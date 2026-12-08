@@ -82,9 +82,18 @@
 //!   When a solve asks for the cache of a face-owned surface (`smsurf_GetSurfaceCache`,
 //!   which builds the face's trimmed cache and may create its UV trim curves), it stops
 //!   with a preparation request; the cache is built on the owner's B-rep
-//!   ([`IntersectorBrep::face_cache_target`]) and the solve runs again from its start,
-//!   once per face. A solve has no other effect, so the last attempt is the solve
-//!   upstream runs with the caches made where it asks for them.
+//!   ([`IntersectorBrep::face_cache_target`]) and the solve runs again from its start.
+//!   A solve has no other effect, so the last attempt is the solve upstream runs with
+//!   the caches made where it asks for them. Not upstream (#26689): a face-cache
+//!   request from the local solve of one object pair does not end the attempt; the
+//!   traversal goes on to the other pairs and records their requests too
+//!   ([`TopologyObjects::defers_preparation`]), and the caches of all of them are built
+//!   before the next attempt (a UV trim request still ends it). One attempt per
+//!   request made 2n + 1 attempts for n faces that need a state and a tree: in a union
+//!   of two 83-face coils the loop closures' 8 coincidence tests took 799 attempts
+//!   together, and their 8 edge imprints 799 more. The caches are not built up front:
+//!   the solve's fast-drop face test decides which faces need a tree, and the solve
+//!   reads the B-reps shared.
 //! - **Pointer maps.** `m_pBToO` / `m_pOToB` (`SmMapPtrToPtr`, an
 //!   `std::unordered_map` keyed by address) are `BTreeMap`s over the handles.
 //!   `GetMappedBrepObjects` lists the map's values in upstream's *hash order*
@@ -173,7 +182,7 @@
 //!   interface.
 //! - **Recursion.** None.
 
-use core::cell::{Cell, RefCell};
+use core::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Most faces the working lists of [`TopologyIntersector::face_face_intersect`] may
@@ -205,6 +214,7 @@ use crate::math::{max2, min2, Point2, Point3, BIG_DOUBLE, EFF_ZERO, PI};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::gamma;
+use crate::query::face::p2::BrepCacheFace;
 use crate::surface::surface::certified_line::LinePasses;
 use crate::surface::surface::p1::SurfaceSolveContext;
 use crate::surface::surface::p2::surface_cache;
@@ -213,9 +223,11 @@ use crate::surface::surface::p2::TsectCurveType;
 use crate::surface::surface::p5::{DropPoint, DropPointOptions};
 use crate::surface::surface::Surface;
 use crate::surface::surface_cache::face_context::{
-    prepare_face_surface_cache, prepare_face_surface_cache_state, FaceQueries, PreparedFaceQueries,
+    face_build_tolerances, prepare_face_surface_cache_state, prepare_face_trim_cache, FaceQueries,
+    PreparedFaceQueries, PreparedTrimCache,
 };
 use crate::surface::surface_cache::{SurfaceCache, SurfaceCacheState};
+use crate::surface::trim_srf_cache::TrimSrfCache;
 use crate::topology::proto_topology::p2::exactly_placed;
 use crate::topology::proto_topology::{ProtoBrep, ProtoTopologyManager, VertexDefId};
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
@@ -4271,11 +4283,12 @@ const OP_FACE_CACHES: &str = "boolean::topology_intersector::p1::solve_with_face
 
 /// The face surface caches a topology solve has asked for, by face handle: each
 /// built once on the face's B-rep by [`solve_with_face_caches`] (or the failure of
-/// that build), and the face the solve is waiting for (with whether it asked for the
-/// tree, a solve's `GetTree`, or only the cache's state bits).
+/// that build), and the faces the attempt asked for that have none yet (with whether
+/// it asked for the tree, a solve's `GetTree`, or only the cache's state bits).
 struct FaceCaches<O> {
-    pending: Cell<Option<(O, bool)>>,
-    built: BTreeMap<O, Result<SurfaceCache<O>>>,
+    pending: RefCell<Vec<(O, bool)>>,
+    /// The whole trimmed caches built for a `GetTree` (the solve reads their base).
+    built: BTreeMap<O, Result<PreparedTrimCache<O>>>,
     /// The caches as `smsurf_GetSurfaceCache` hands them to `GlobalPointSolve`'s
     /// fast-drop face test before any `GetTree` ([`prepare_face_surface_cache_state`]).
     states: BTreeMap<O, Result<SurfaceCache<O>>>,
@@ -4376,7 +4389,7 @@ impl<O: ClassObject + SolutionObject + Ord, G: IntersectorBrep<O> + ?Sized> Surf
             Some(Ok(cache)) => cache.mapped_state(|o| o),
             Some(Err(e)) => Err(e.clone()),
             None => {
-                self.0.caches.pending.set(Some((face, false)));
+                self.0.caches.pending.borrow_mut().push((face, false));
                 Err(SolidError::PreparationRequired {
                     operation: OP_FACE_CACHES,
                 })
@@ -4400,13 +4413,17 @@ impl<O: ClassObject + SolutionObject + Ord, G: IntersectorBrep<O> + ?Sized>
     /// attempt's tree of it was requested), or the request to build it.
     fn built_cache(&self, face: O) -> Result<&SurfaceCache<O>> {
         match self.0.caches.built.get(&face) {
-            Some(Ok(cache)) => {
+            Some(Ok(prepared)) => {
                 self.0.caches.tree_requested.borrow_mut().insert(face);
-                Ok(cache)
+                Ok(prepared.cache.base())
             }
             Some(Err(e)) => Err(e.clone()),
             None => {
-                self.0.caches.pending.set(Some((face, true)));
+                // (not upstream, #26689) the attempt goes on past this request, so its
+                // later reads of the face's state ask for the tree too, as they would
+                // after a `GetTree` that built it
+                self.0.caches.tree_requested.borrow_mut().insert(face);
+                self.0.caches.pending.borrow_mut().push((face, true));
                 Err(SolidError::PreparationRequired {
                     operation: OP_FACE_CACHES,
                 })
@@ -4632,6 +4649,10 @@ impl<O: ClassObject + SolutionObject + Ord, G: IntersectorBrep<O> + ?Sized> Topo
             .uv_trim_preparation()
             .or(Some(&self.caches.trims))
     }
+    fn defers_preparation(&self, error: &SolidError) -> bool {
+        matches!(error, SolidError::PreparationRequired { operation } if *operation == OP_FACE_CACHES)
+            && !self.caches.pending.borrow().is_empty()
+    }
     fn surface_owner(&self, surface: O) -> Result<Option<O>> {
         self.inner().surface_owner(surface)
     }
@@ -4648,15 +4669,19 @@ impl<O: ClassObject + SolutionObject + Ord, G: IntersectorBrep<O> + ?Sized> Topo
 /// a face surface's trimmed cache through `GetFace()` and may create the face's UV
 /// trim curves). The solve reads the B-reps shared, so a cache it asks for is built
 /// on the owner's B-rep between attempts and the solve runs again from its start; a
-/// solve has no other effect, so each attempt repeats the last one up to the request.
-/// Each face's cache is built once per call (the failure of a build is what the
-/// solve's later requests for it return, as upstream's solve sees the failing
+/// solve has no other effect, so the last attempt is the solve with every cache it
+/// asks for. An attempt goes on past the face-cache requests of the local solves of the
+/// topology solver ([`TopologyObjects::defers_preparation`]), so the caches of all the
+/// faces it reached are built before the next one (not upstream, #26689; the module's
+/// Deviations). Each face's cache is built once per call (the failure of a build is
+/// what the solve's later requests for it return, as upstream's solve sees the failing
 /// `smsurf_GetSurfaceCache` there).
 ///
 /// # Errors
 ///
-/// Those of `solve`; [`SolidError::InvalidInput`] when a solve asks again for a face
-/// whose cache it was given.
+/// Those of `solve` (a cancellation or an exhausted budget at once, even from an attempt
+/// that asked for caches); [`SolidError::InvalidInput`] when every request of an attempt
+/// names a face whose cache it was given.
 pub(crate) fn solve_with_face_caches<O, G, R>(
     k: &Kernel,
     geometry: &mut G,
@@ -4691,8 +4716,8 @@ where
 {
     let mut built = Vec::new();
     let result = with_face_caches(k, geometry, Some(&mut built), |objects| solve(objects));
-    for face in built {
-        ignore_soft(keep_face_cache_tree(k, geometry, face))?;
+    for (face, prepared) in built {
+        ignore_soft(keep_face_cache_tree(k, geometry, face, prepared))?;
     }
     result
 }
@@ -4701,7 +4726,18 @@ where
 /// (`smsurf_GetSurfaceCache(pFace->GetSurface())->GetTree()`): the cache is made
 /// when the surface has none, and its tree is built with the face when it has none or
 /// lacks the face's boundary.
-fn keep_face_cache_tree<O, G>(k: &Kernel, geometry: &mut G, face: O) -> Result<()>
+///
+/// Not upstream (T-5008): a new kept cache is not built again when the solve built the
+/// same face's trimmed cache (`prepared`, the build [`prepare_face_trim_cache`] made on the
+/// face as it is now): that build becomes the kept cache, its handles mapped to the face's
+/// topology and its surface the kept surface (owner and cache slot), so each face state's
+/// tree is built once, as upstream's `GetTree` builds it once on the surface's cache.
+fn keep_face_cache_tree<O, G>(
+    k: &Kernel,
+    geometry: &mut G,
+    face: O,
+    prepared: Option<PreparedTrimCache<O>>,
+) -> Result<()>
 where
     O: ClassObject + SolutionObject + Ord,
     G: IntersectorBrep<O> + ?Sized,
@@ -4709,12 +4745,84 @@ where
     let target = geometry.face_cache_target(face)?;
     let mut lease = crate::query::face::p2::face_surface_cache(k, target.brep, target.face)?;
     let built = if lease.trimmed {
-        crate::query::face::p2::face_cache_tree(k, target.brep, target.face, &mut lease.cache)
+        let adopted = prepared.and_then(|prepared| {
+            adopt_prepared_tree(
+                k,
+                target.brep,
+                target.face,
+                target.surface,
+                &*target.entities,
+                &lease.cache,
+                &prepared,
+            )
+        });
+        match adopted {
+            Some(cache) => {
+                lease.cache = cache;
+                Ok(())
+            }
+            None => crate::query::face::p2::face_cache_tree(
+                k,
+                target.brep,
+                target.face,
+                &mut lease.cache,
+            ),
+        }
     } else {
         Ok(())
     };
     lease.release();
     built
+}
+
+/// The solve's build `prepared` of face `f`'s trimmed cache as the cache `f`'s surface
+/// keeps, when `fresh` (the kept cache the lookup just made) has nothing built yet and
+/// `prepared` has its tree: `prepared` with its handles mapped to `f`'s topology
+/// (`surface` names the face's surface, which the kept cache names by the face), its
+/// surface taking the owner and cache slot of `fresh`'s and its face binding `fresh`'s.
+/// `None` when the kept cache must be built: it was reused, its UV domain is not the one
+/// `prepared` had before its tree build (a UV trim made after that build moved it), the
+/// surface's owner is cleared (the kept cache is then built without the face), a
+/// tolerance the build read changed since (a vertex tolerance a later solve raised
+/// widens the vertex extents and the domain), or a handle of `prepared` does not map.
+fn adopt_prepared_tree<O: Copy + PartialEq>(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    surface: O,
+    entities: &dyn Fn(O) -> Result<EntityRef>,
+    fresh: &TrimSrfCache<EntityRef>,
+    prepared: &PreparedTrimCache<O>,
+) -> Option<TrimSrfCache<EntityRef>> {
+    if !fresh.is_unbuilt()
+        || prepared.uv_domain_before_tree != fresh.base().uv_domain()
+        || prepared.cache.base().tree().is_none()
+        || b.is_surface_owner_cleared(f)
+        || !prepared.cache.base().trimmed_dispatch
+        || prepared.build_tolerances.is_none()
+    {
+        return None;
+    }
+    let tolerances = face_build_tolerances(k, &BrepCacheFace { b, f }).ok()?;
+    if prepared.build_tolerances.as_ref() != Some(&tolerances) {
+        return None;
+    }
+    let mut cache = prepared
+        .cache
+        .map_handles(|o| {
+            if o == surface {
+                Ok(EntityRef::Face(f))
+            } else {
+                entities(o)
+            }
+        })
+        .ok()?;
+    let kept = fresh.base().surface();
+    cache.base_mut().surface_mut().adopt_owner_of(kept);
+    cache.base_mut().surface_mut().share_cache_slot_of(kept);
+    // (the face binding is made with the cache, before its tree: the kept one's)
+    cache.base_mut().take_trimmed_face_of(fresh.base());
+    Some(cache)
 }
 
 /// [`solve_with_face_caches`] for a surface solve outside the topology solver: `solve`
@@ -4800,10 +4908,58 @@ fn trim_owner_face<O: Copy>(
     None
 }
 
+/// The faces whose caches a solve built with `GetTree`, in build order, each with that
+/// build when it succeeded.
+type BuiltWithTree<O> = Vec<(O, Option<PreparedTrimCache<O>>)>;
+
 /// The attempts of [`solve_with_face_caches`] and [`surface_solve_with_face_caches`].
+///
+/// `built_with_tree` gets each face whose cache was built with `GetTree`, in build order,
+/// with that build when it succeeded.
 fn with_face_caches<O, G, R>(
     k: &Kernel,
     geometry: &mut G,
+    built_with_tree: Option<&mut BuiltWithTree<O>>,
+    solve: impl FnMut(&FaceCacheObjects<'_, O, G>) -> Result<R>,
+) -> Result<R>
+where
+    O: ClassObject + SolutionObject + Ord,
+    G: IntersectorBrep<O> + ?Sized,
+{
+    let mut order = Vec::new();
+    let mut caches = new_face_caches();
+    let result = face_cache_attempts(
+        k,
+        geometry,
+        &mut caches,
+        built_with_tree.is_some().then_some(&mut order),
+        solve,
+    );
+    if let Some(list) = built_with_tree {
+        for face in order {
+            let built = caches.built.remove(&face).and_then(Result::ok);
+            list.push((face, built));
+        }
+    }
+    result
+}
+
+fn new_face_caches<O>() -> FaceCaches<O> {
+    FaceCaches {
+        pending: RefCell::new(Vec::new()),
+        built: BTreeMap::new(),
+        states: BTreeMap::new(),
+        tree_requested: RefCell::new(BTreeSet::new()),
+        trims: crate::query::brep::RayPreparation::default(),
+        classified_faces: RefCell::new(Vec::new()),
+        line_passes: RefCell::new(LinePasses::default()),
+    }
+}
+
+fn face_cache_attempts<O, G, R>(
+    k: &Kernel,
+    geometry: &mut G,
+    caches: &mut FaceCaches<O>,
     mut built_with_tree: Option<&mut Vec<O>>,
     mut solve: impl FnMut(&FaceCacheObjects<'_, O, G>) -> Result<R>,
 ) -> Result<R>
@@ -4811,22 +4967,18 @@ where
     O: ClassObject + SolutionObject + Ord,
     G: IntersectorBrep<O> + ?Sized,
 {
-    let mut caches = FaceCaches {
-        pending: Cell::new(None),
-        built: BTreeMap::new(),
-        states: BTreeMap::new(),
-        tree_requested: RefCell::new(BTreeSet::new()),
-        trims: crate::query::brep::RayPreparation::default(),
-        classified_faces: RefCell::new(Vec::new()),
-        line_passes: RefCell::new(LinePasses::default()),
-    };
     loop {
         caches.classified_faces.borrow_mut().clear();
         caches.tree_requested.borrow_mut().clear();
         let result = solve(&FaceCacheObjects {
             geometry: &*geometry,
-            caches: &caches,
+            caches: &*caches,
         });
+        // (not upstream, #26689) an attempt that went on past its cache requests may
+        // have stopped later; a stop is never retried
+        if let Err(SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. }) = result {
+            return result;
+        }
         // (a request is answered even when the solve did not stop at it: upstream's
         // solve has the cache there)
         // a UV trim the classification needed is made on the face's B-rep, and the solve
@@ -4834,45 +4986,57 @@ where
         if let (Err(SolidError::PreparationRequired { .. }), Some(request)) =
             (&result, caches.trims.take_request())
         {
-            let face = trim_request_face(geometry, &caches, request)?;
+            let face = trim_request_face(geometry, caches, request)?;
             let target = geometry.face_cache_target(face)?;
             caches.trims.prepare(k, target.brep, request)?;
             continue;
         }
-        let Some((face, get_tree)) = caches.pending.take() else {
+        let pending = core::mem::take(&mut *caches.pending.borrow_mut());
+        if pending.is_empty() {
             return result;
-        };
-        let made = if get_tree {
-            &mut caches.built
-        } else {
-            &mut caches.states
-        };
-        if made.contains_key(&face) {
+        }
+        let mut progress = false;
+        for (face, get_tree) in pending {
+            let made = if get_tree {
+                caches.built.contains_key(&face)
+            } else {
+                caches.states.contains_key(&face)
+            };
+            if made {
+                continue;
+            }
+            k.check_real_cancelled(OP_FACE_CACHES)?;
+            progress = true;
+            if get_tree {
+                if let Some(list) = built_with_tree.as_deref_mut() {
+                    list.push(face);
+                }
+            }
+            if get_tree {
+                let cache = geometry.face_cache_target(face).and_then(|t| {
+                    prepare_face_trim_cache(k, t.brep, t.face, t.surface, &*t.handles, &*t.entities)
+                });
+                caches.built.insert(face, cache);
+            } else {
+                let cache = geometry.face_cache_target(face).and_then(|t| {
+                    prepare_face_surface_cache_state(
+                        k,
+                        t.brep,
+                        t.face,
+                        t.surface,
+                        &*t.handles,
+                        &*t.entities,
+                    )
+                });
+                caches.states.insert(face, cache);
+            }
+        }
+        if !progress {
             return Err(SolidError::invalid_input(
                 OP_FACE_CACHES,
                 "face cache preparation made no progress",
             ));
         }
-        if get_tree {
-            if let Some(list) = built_with_tree.as_deref_mut() {
-                list.push(face);
-            }
-        }
-        let cache = match geometry.face_cache_target(face) {
-            Ok(t) if get_tree => {
-                prepare_face_surface_cache(k, t.brep, t.face, t.surface, &*t.handles, &*t.entities)
-            }
-            Ok(t) => prepare_face_surface_cache_state(
-                k,
-                t.brep,
-                t.face,
-                t.surface,
-                &*t.handles,
-                &*t.entities,
-            ),
-            Err(e) => Err(e),
-        };
-        made.insert(face, cache);
     }
 }
 

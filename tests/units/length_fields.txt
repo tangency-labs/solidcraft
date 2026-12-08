@@ -580,6 +580,7 @@ occurrence.align .to_plane<AlignPlane>.origin<PointExpr3>[] LengthExpr
 occurrence.copy .translate Move3
 occurrence.drag .at Point3
 occurrence.drag .point Point3
+occurrence.drag .rotate<DragRotate>.origin Point3
 occurrence.move .matrix<MoveMatrixExprs> LengthExpr
 occurrence.move .origin PointExpr3
 occurrence.move .origin<PointExpr3>.x LengthExpr
