@@ -389,6 +389,30 @@ fn take_out(d: &mut solidcraft_doc::Document, component: u64, folder: &str, gone
     }
 }
 
+/// Refuse a key that names nothing in a component's folder: stored, it would show nowhere while
+/// the command reports success (#28547). A key the folder's lists already hold stays movable.
+fn known_items(s: &Session, component: u64, folder: &str, items: &[BrowserEntry], cmd: &str) -> Result<()> {
+    let mut known: std::collections::HashSet<String> = match folder {
+        "bodies" => s.model.state().bodies.iter().filter(|b| s.doc.model_body_component(b) == component).map(|b| b.name.clone()).collect(),
+        _ => s
+            .doc
+            .features
+            .iter()
+            .filter(|f| f.component == component)
+            .filter(|f| if folder == "sketches" { matches!(f.kind, FeatureKind::Sketch { .. }) } else { f.kind.is_construction() })
+            .map(|f| f.id.to_string())
+            .collect(),
+    };
+    let grouped = s.doc.browser_groups.iter().filter(|g| g.component == component && g.folder == folder).flat_map(|g| g.item_keys());
+    known.extend(grouped.map(str::to_string));
+    let ordered = s.doc.browser_order.get(&format!("{component}/{folder}")).into_iter().flatten().filter_map(BrowserEntry::as_item);
+    known.extend(ordered.map(str::to_string));
+    match items.iter().filter_map(BrowserEntry::as_item).find(|k| !known.contains(*k)) {
+        None => Ok(()),
+        Some(k) => Err(bad(cmd, format!("component {component} has no `{k}` in its {folder} (pass `component` for an item of another component)"))),
+    }
+}
+
 fn group(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "browser.group";
     let parent = optional_group(s, p, "parent", cmd)?;
@@ -418,6 +442,8 @@ fn group(s: &mut Session, p: &Value) -> Result<Value> {
         Some(items) => items,
         None => return Err(bad(cmd, "`items` are item keys: move groups with browser.move")),
     };
+    let gone: Vec<BrowserEntry> = items.iter().map(|k| BrowserEntry::item(k)).collect();
+    known_items(s, component, &folder, &gone, cmd)?;
     let d = s.doc_mut();
     let id = d.allocate_id()?;
     let name = match str_(p, "name").map(str::trim).filter(|n| !n.is_empty()) {
@@ -425,7 +451,6 @@ fn group(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad(cmd, "`name` is too long")),
         None => format!("Group{}", d.browser_groups.iter().filter(|g| g.folder == folder).count() + 1),
     };
-    let gone: Vec<BrowserEntry> = items.iter().map(|k| BrowserEntry::item(k)).collect();
     take_out(d, component, &folder, &gone);
     let items = gone;
     d.browser_groups.push(solidcraft_doc::BrowserGroup { id, name: name.clone(), component, folder, parent, items });
@@ -506,6 +531,7 @@ fn move_items(s: &mut Session, p: &Value) -> Result<Value> {
             Some(BrowserEntry::Group(id))
         }
     };
+    known_items(s, component, &folder, &items, cmd)?;
     let d = s.doc_mut();
     // Where a group list is silent about its child groups, the ones it names come first: name
     // them all, so `before` can be one of them.
