@@ -141,7 +141,7 @@ fn render_workspace_scene_overview_selection_order_links_and_readiness_are_read_
     let undo = h.app.session.undo.len();
     h.frames(3);
     assert_eq!(selected_editor(&h.app), Editor::Scene);
-    ordered_sections(&["render.scene_stages", "render.scene_ready", "render.scene_reminders"], &h.app);
+    ordered_sections(&["render.scene_stages"], &h.app);
     let mut bottom = f32::NEG_INFINITY;
     for id in ["look", "light", "frame", "output"] {
         let rect = crate::scenario::rect_of(&format!("render:scene:{id}")).unwrap();
@@ -149,9 +149,13 @@ fn render_workspace_scene_overview_selection_order_links_and_readiness_are_read_
         bottom = rect.bottom();
     }
     for id in ["open-check", "check", "render", "all-shots"] {
-        assert!(crate::scenario::rect_of(&format!("render:scene:{id}")).is_some());
+        assert!(crate::scenario::rect_of(&format!("render:scene:{id}")).is_none(), "{id} no longer belongs in normal Scene controls");
     }
-    assert!(crate::scenario::rect_of("dialog:note:render.batch_current_settings_help").is_some());
+    for key in ["render.scene_ready", "render.scene_reminders"] {
+        let handle = format!("dialog:section:{}", h.app.tr_by_id(key));
+        assert!(crate::scenario::rect_of(&handle).is_none());
+    }
+    assert!(crate::scenario::rect_of("dialog:note:render.batch_current_settings_help").is_none());
     assert!(super::super::ribbon::action_ready(&h.app, "render.batch").is_ok());
     h.step(&json!({"click":{"handle":"render:scene:frame"}})).unwrap();
     assert!(matches!(h.app.render_workspace.view.selection, super::super::RenderSelection::Shot(_)));
@@ -162,7 +166,8 @@ fn render_workspace_scene_overview_selection_order_links_and_readiness_are_read_
     assert_eq!(h.app.render_workspace.view.selection, super::super::RenderSelection::Output);
     h.app.run("view.render_select", json!({"kind":"nothing"})).unwrap();
     h.frames(2);
-    h.step(&json!({"click":{"handle":"render:scene:open-check"}})).unwrap();
+    h.app.start("render.status");
+    h.frames(2);
     assert_eq!(selected_editor(&h.app), Editor::Check);
     assert_eq!(h.app.render_workspace.view.selection, super::super::RenderSelection::Check);
     assert!(crate::scenario::rect_of("render:check").is_some());
@@ -308,7 +313,7 @@ fn inspector_dispatch_has_one_editor_per_selection_independent_of_every_stage() 
                     assert!(crate::scenario::rect_of("render:job-footer").is_none());
                     assert!(crate::scenario::rect_of("render:setups").is_none());
                     assert!(crate::scenario::rect_of("render:setup-name").is_none());
-                    assert_eq!(crate::scenario::rect_of("render:output-footer").is_some(), kind == "output");
+                    assert!(crate::scenario::rect_of("render:output-footer").is_none());
                     assert_eq!(crate::scenario::rect_of("render:appearance-footer").is_some(), kind == "appearance");
                     assert!(h.widget(h.app.tr_by_id("render.studio_title")).is_none());
                     assert_eq!(h.app.render_workspace.view.method, ImageMethod::CpuRaytrace);
@@ -1235,7 +1240,7 @@ fn render_stage_bar_keeps_actions_and_personal_preferences_in_both_layouts() {
             let workspace = crate::scenario::rect_of("ribbon:workspace").unwrap();
             assert_eq!(bar.height(), workspace.height());
             assert_eq!(bar.top(), workspace.top());
-            for id in ["render:stage:render.start", "render:stage:render.cancel"] {
+            for id in ["render:stage:render.cancel"] {
                 if let Some(action) = crate::scenario::rect_of(id) {
                     assert!(bar.contains_rect(action));
                 }
@@ -1260,7 +1265,7 @@ fn ribbon_and_sticky_footer_submit_the_current_draft_not_defaults_or_saved_shot(
     assert!(export.info(&h.app.session).enabled, "UI state must not alter direct engine API semantics");
     h.app.start("render.preflight");
     let request = super::super::image_request(&h.app).unwrap();
-    h.step(&json!({"click":{"handle":"render:stage:render.start"}})).unwrap();
+    h.step(&json!({"click":{"handle":"render:shots:render"}})).unwrap();
     let job = h.app.render_workspace.view.job.expect("ribbon submitted an actual job");
     let handle = h.app.session.render_job_handle(job).unwrap();
     assert_eq!((handle.status().unwrap().request.width, handle.status().unwrap().request.height), (32, 24));
@@ -2901,11 +2906,10 @@ fn output_children_select_their_editor_with_all_sections_in_design_order() {
             assert!(Arc::ptr_eq(&doc, &h.app.session.doc));
             assert_eq!(history, (h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len()));
         }
-        h.step(&json!({"click":{"handle":"render:output:check"}})).unwrap();
-        assert_eq!(h.app.render_workspace.view.selection, RenderSelection::Check);
+        assert!(crate::scenario::rect_of("render:output:check").is_none());
         h.app.run("view.render_select", json!({"kind":"output"})).unwrap();
         h.frames(3);
-        h.step(&json!({"click":{"handle":"render:stage:check"}})).unwrap();
+        h.app.run("view.render_select", json!({"kind":"check"})).unwrap();
         assert_eq!(h.app.render_workspace.view.selection, RenderSelection::Check);
         assert!(h.app.render_workspace.view.inspector.checked.is_none(), "opening Check never runs preflight");
         h.frames(3);
@@ -3574,22 +3578,20 @@ fn explicit_revert_and_restore_clean_only_the_saved_camera_and_keep_real_numeric
 }
 
 #[test]
-fn scene_all_shots_readiness_uses_saved_shot_and_limit_reasons_without_starting_on_paint() {
+fn output_all_shots_readiness_uses_saved_shot_and_limit_reasons_without_starting_on_paint() {
     let mut h = fixture();
     h.app.render_workspace.view.live_paused = true;
     let host = solidcraft_engine::render::job::CpuHost::cooperative();
     h.app.session.set_render_job_host(Some(host.clone())).unwrap();
     super::super::select_image_method(&mut h.app, ImageMethod::Raster);
     h.call("ui.resize", json!({"width":1600,"height":2200}));
-    h.app.run("view.render_select", json!({"kind":"nothing"})).unwrap();
+    h.app.run("view.render_select", json!({"kind":"output"})).unwrap();
     h.frames(3);
     assert!(h.app.session.doc.render.setups.is_empty());
-    assert!(
-        h.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == h.app.tr_by_id("render.batch_empty")))
-    );
+    assert_eq!(super::super::ribbon::action_ready(&h.app, "render.batch").unwrap_err(), h.app.tr_by_id("render.batch_empty"));
     let document = h.app.session.doc.clone();
     let history = (h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len());
-    h.step(&json!({"click":{"handle":"render:scene:all-shots"}})).unwrap();
+    h.step(&json!({"click":{"handle":"render:output:section-all-shots"}})).unwrap();
     assert_eq!((h.app.session.render_queue_state().running, h.app.session.render_queue_state().waiting), (0, 0));
     assert_eq!(host.admitted_bytes(), 0);
     assert!(Arc::ptr_eq(&document, &h.app.session.doc));
@@ -3626,13 +3628,11 @@ fn scene_all_shots_readiness_uses_saved_shot_and_limit_reasons_without_starting_
     h.frames(3);
     assert_eq!(h.app.session.doc.render.setups.len(), 33);
     assert_eq!(super::super::ribbon::action_ready(&h.app, "render.batch").unwrap_err(), h.app.tr_by_id("render.batch_limit"));
-    assert!(
-        h.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == h.app.tr_by_id("render.batch_limit")))
-    );
+    assert!(crate::scenario::rect_of("dialog:note:render:batch:reason").is_none());
     assert!(Arc::ptr_eq(&document, &h.app.session.doc));
     assert_eq!((h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len()), history);
     assert_eq!(host.admitted_bytes(), 0);
-    h.step(&json!({"click":{"handle":"render:scene:all-shots"}})).unwrap();
+    h.step(&json!({"click":{"handle":"render:output:section-all-shots"}})).unwrap();
     assert_eq!((h.app.session.render_queue_state().running, h.app.session.render_queue_state().waiting), (0, 0));
     assert_eq!(host.admitted_bytes(), 0);
     assert!(Arc::ptr_eq(&document, &h.app.session.doc));

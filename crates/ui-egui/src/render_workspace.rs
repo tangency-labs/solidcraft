@@ -151,8 +151,6 @@ pub struct State {
     pub path_host: PathHost,
     #[cfg(not(target_arch = "wasm32"))]
     penumbra_host: PathHost,
-    #[cfg(not(target_arch = "wasm32"))]
-    penumbra_manual: bool,
     /// How long the last path tracer setup took, in seconds, per viewport adapter
     /// ([`adapter_key`]); kept in the preferences to estimate the next one.
     pub setup_seconds: std::collections::BTreeMap<String, f64>,
@@ -433,6 +431,8 @@ pub struct ViewState {
     draft: RenderSetup,
     dirty: bool,
     live_paused: bool,
+    // Apply the saved default once; explicit job actions and tab restoration win.
+    live_preview_initialized: bool,
     /// Product framing retained across Design/Render visits, never a saved setting.
     pub(crate) render_camera: Option<Camera>,
     /// The working framing belongs to this view; authored shots and results stay shared.
@@ -442,6 +442,9 @@ pub struct ViewState {
     cpu_sampling_initialized: bool,
     /// An explicit method choice also counts when it equals the opening method.
     explicit_image_method: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    explicit_penumbra: bool,
+    paused_render_source: Option<ribbon::PausedSource>,
     /// The supported numerical baseline of a genuinely new shot in this document session.
     #[cfg(not(target_arch = "wasm32"))]
     automatic_shot: Option<(String, Box<RenderSetup>)>,
@@ -574,11 +577,15 @@ impl Default for ViewState {
             object_query: String::new(),
             draft: RenderSetup::default(),
             dirty: false,
-            live_paused: false,
+            live_paused: true,
+            live_preview_initialized: false,
             render_camera: None,
             framing_view: None,
             framings: Default::default(),
             cpu_sampling_initialized: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            explicit_penumbra: false,
+            paused_render_source: None,
             explicit_image_method: false,
             #[cfg(not(target_arch = "wasm32"))]
             automatic_shot: None,
@@ -625,8 +632,6 @@ impl Default for State {
             path_host: PathHost::default(),
             #[cfg(not(target_arch = "wasm32"))]
             penumbra_host: PathHost::default(),
-            #[cfg(not(target_arch = "wasm32"))]
-            penumbra_manual: false,
             pending_setup: None,
             setup_seconds: Default::default(),
             setup_key: None,
@@ -1186,6 +1191,19 @@ pub fn invalidate_scene(app: &mut SolveApp) {
 const LOOK_ONLY_TOOLS: &[&str] =
     &["inspect.center_of_mass", "inspect.continuity", "inspect.curvature_comb", "inspect.isocurve", "inspect.minimum_radius"];
 
+impl ViewState {
+    fn initialize_live_preview(&mut self, automatic: bool) {
+        if !self.live_preview_initialized {
+            self.set_live_preview_paused(!automatic);
+        }
+    }
+
+    fn set_live_preview_paused(&mut self, paused: bool) {
+        self.live_paused = paused;
+        self.live_preview_initialized = true;
+    }
+}
+
 /// Whether the Render workspace can be entered now: no sketch, dialog or file load is open and
 /// no tool is running, except a look-only Inspect tool, which [`enter`] ends as Esc does.
 pub(crate) fn entry_open(app: &SolveApp) -> bool {
@@ -1264,6 +1282,7 @@ pub fn enter(app: &mut SolveApp, render: bool) -> Result<(), String> {
         if wants_path_host(app) {
             app.render_workspace.start_deferred_path_host();
         }
+        app.render_workspace.view.initialize_live_preview(app.preferences.render_automatic_live_preview);
     } else {
         app.render_workspace.displayed.clear();
         assign::stop(app);
@@ -1425,8 +1444,6 @@ pub(crate) fn job_busy(app: &SolveApp) -> bool {
 }
 pub(crate) fn output_stage_tools(app: &mut SolveApp, ui: &mut egui::Ui) {
     inspector::stage_tools(app, ui);
-    #[cfg(not(target_arch = "wasm32"))]
-    penumbra::controls(app, ui);
 }
 
 pub(crate) fn job_ready(app: &SolveApp, id: &str) -> Result<(), String> {
@@ -1551,7 +1568,7 @@ fn image_params(app: &SolveApp) -> Result<serde_json::Value, String> {
 /// Only an ordinary single-shot Check / Render can use the new-shot default.
 fn single_image_params(app: &SolveApp) -> Result<serde_json::Value, String> {
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(request) = penumbra::automatic_request(app) {
+    if let Some(request) = penumbra::selected_request(app).or_else(|| penumbra::automatic_request(app)) {
         return request;
     }
     image_params(app)
@@ -1705,6 +1722,10 @@ fn switch_volume_method(app: &mut SolveApp, method: ImageMethod, enable_indirect
 }
 
 fn select_image_method(app: &mut SolveApp, method: ImageMethod) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        app.render_workspace.view.explicit_penumbra = false;
+    }
     if method != app.render_workspace.view.method
         && method != ImageMethod::Raster
         && app.render_workspace.view.method != ImageMethod::Raster
@@ -1754,11 +1775,24 @@ fn method_dropdown(app: &mut SolveApp, ui: &mut egui::Ui) -> egui::Response {
     let current = app.render_workspace.view.method;
     let label = app.tr_by_id(current.label()).to_string();
     #[cfg(not(target_arch = "wasm32"))]
-    let label = penumbra::automatic_label(app).unwrap_or(label);
+    let label = if app.render_workspace.view.explicit_penumbra { "Penumbra".into() } else { penumbra::automatic_label(app).unwrap_or(label) };
     let bounded =
         celestial_switch_active(app) || app.render_workspace.view.studio.volume.is_some() || app.render_workspace.view.studio.caustics.is_some();
     let width = ui.available_width().min(solidcraft_theme::Tokens::get().form_card_width);
     let choices = |ui: &mut egui::Ui| {
+        #[cfg(not(target_arch = "wasm32"))]
+        if penumbra::enabled() || penumbra::automatic_label(app).is_some() || app.render_workspace.view.explicit_penumbra {
+            let option = crate::ui_kit::list_picker(ui, "render:method-penumbra", "Penumbra", penumbra::selected(app));
+            crate::scenario::publish_handle("render:method-penumbra", option.rect.center());
+            if option.clicked() {
+                let v = &mut app.render_workspace.view;
+                // The explicit renderer is a launch choice, not a legacy
+                // method conversion or a rewrite of the saved shot.
+                v.explicit_image_method = false;
+                v.explicit_penumbra = true;
+                ui.close();
+            }
+        }
         for (method, handle) in [
             (ImageMethod::Raster, "render:method-raster"),
             (ImageMethod::CpuRaytrace, "render:method-cpu"),
@@ -1766,7 +1800,12 @@ fn method_dropdown(app: &mut SolveApp, ui: &mut egui::Ui) -> egui::Response {
         ] {
             let capability = image_host(app, method).map(|_| ());
             let label = app.tr_by_id(method.label()).to_string();
-            let response = crate::ui_kit::list_picker(ui, handle, &label, method == current);
+            let mut selected = method == current;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                selected &= !penumbra::selected(app);
+            }
+            let response = crate::ui_kit::list_picker(ui, handle, &label, selected);
             crate::scenario::publish_handle(handle, response.rect.center());
             if response.clicked() {
                 select_image_method(app, method);
@@ -2382,6 +2421,7 @@ fn remember_displayed_job(app: &mut SolveApp, preserve_view: bool) {
 }
 
 fn cache_render_images(app: &mut SolveApp, ctx: &egui::Context) {
+    ribbon::discard_paused_on_source_change(app, ctx);
     let preserve_view = app.render_workspace.preview_image.as_ref().is_some_and(|preview| {
         app.render_workspace.view.result_job == Some(preview.info.frame.job) && app.render_workspace.view.job == Some(preview.info.frame.job)
     });

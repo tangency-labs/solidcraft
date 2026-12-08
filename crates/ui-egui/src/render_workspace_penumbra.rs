@@ -1,8 +1,8 @@
 //! Native opt-in Penumbra Studio entry, reusing the normal job and result owner.
-use super::{ImageMethod, PathHost, RenderSetup, materials, prepare, ribbon, studio};
+use super::{ImageMethod, PathHost, RenderSetup, materials, prepare, studio};
 use crate::SolveApp;
 use serde_json::{Value, json};
-use solidcraft_engine::{doc::render_settings::RenderJob, render_preparation::Kind};
+use solidcraft_engine::doc::render_settings::RenderJob;
 
 fn opt_in(flag: &str) -> bool {
     std::env::var_os(flag).as_deref() == Some(std::ffi::OsStr::new("1"))
@@ -19,17 +19,6 @@ fn make_host() -> Result<solidcraft_engine::render::job::ImageHost, String> {
         solidcraft_gpu::wavefront::automatic_host()
     };
     host.map_err(|e| e.to_string())
-}
-
-fn ready(app: &SolveApp) -> bool {
-    prepare::enabled(app)
-        && !ribbon::busy(app)
-        && !app.file_load_holds()
-        && app.file_picker.is_none()
-        && !super::inspector::confirmation_open(app)
-        && !app.session.model.is_stale()
-        && app.render_workspace.view.method == ImageMethod::GpuRaytrace
-        && matches!(&app.render_workspace.penumbra_host, PathHost::Ready(host) if host.is_available())
 }
 
 fn request(app: &SolveApp, manual: bool) -> Result<Value, String> {
@@ -58,61 +47,6 @@ fn request(app: &SolveApp, manual: bool) -> Result<Value, String> {
     // Always retain a scene-linear master in this opt-in path only.
     request["linear_exr"] = json!(true);
     Ok(request)
-}
-
-pub(super) fn controls(app: &mut SolveApp, ui: &mut egui::Ui) {
-    if !enabled() || !prepare::enabled(app) {
-        return;
-    }
-    use crate::ui_kit::{Button, button};
-    let label = tr!(app, "render.penumbra.title");
-    crate::ui_kit::section(ui, "penumbra_experimental", &label, false, |ui| {
-        ui.small(tr!(app, "render.penumbra.help"));
-        if app.render_workspace.view.method != ImageMethod::GpuRaytrace {
-            ui.small(tr!(app, "render.penumbra.method"));
-            return;
-        }
-        match &app.render_workspace.penumbra_host {
-            PathHost::NotStarted => {
-                if button(ui, tr!(app, "render.penumbra.start_device"), Button::Normal).clicked() {
-                    app.render_workspace.penumbra_host.start(make_host);
-                    ui.ctx().request_repaint();
-                }
-                return;
-            }
-            PathHost::Preparing(..) => {
-                ui.small(tr!(app, "render.gpu_path_preparing"));
-                return;
-            }
-            PathHost::Failed(error) => {
-                ui.small(error.as_str());
-                return;
-            }
-            PathHost::Ready(host) if !host.is_available() => {
-                ui.small(tr!(app, "render.gpu_unavailable"));
-                return;
-            }
-            PathHost::Ready(_) => {}
-        }
-        let manual = app.render_workspace.penumbra_manual;
-        let mut next = manual;
-        let manual_label = tr!(app, "render.penumbra.manual");
-        crate::ui_kit::checkbox(ui, &manual_label, &mut next);
-        app.render_workspace.penumbra_manual = next;
-        let enabled = ready(app);
-        let check = button(ui, tr!(app, "cmd.render_preflight"), Button::Enabled(enabled)).clicked();
-        let start = button(ui, tr!(app, "render.penumbra.render"), Button::Enabled(enabled)).clicked();
-        let result = if check {
-            request(app, next).and_then(|params| prepare::begin_ui(app, Kind::Check, params))
-        } else if start {
-            request(app, next).and_then(|params| ribbon::submit_explicit_final(app, params))
-        } else {
-            Ok(())
-        };
-        if let Err(error) = result {
-            app.set_status(error, true);
-        }
-    });
 }
 
 // Keep the initial provenance across autosaves, never across documents or
@@ -216,6 +150,35 @@ fn default_route(app: &SolveApp) -> Option<DefaultRoute> {
     })
 }
 
+pub(super) fn selected(app: &SolveApp) -> bool {
+    app.render_workspace.view.explicit_penumbra || matches!(default_route(app), Some(DefaultRoute::Penumbra))
+}
+
+pub(super) fn selected_request(app: &SolveApp) -> Option<Result<Value, String>> {
+    let v = &app.render_workspace.view;
+    if !v.explicit_penumbra {
+        return None;
+    }
+    Some(match &app.render_workspace.penumbra_host {
+        PathHost::NotStarted | PathHost::Preparing(..) => Err(tr!(app, "render.gpu_path_preparing").to_string()),
+        PathHost::Ready(host)
+            if host.is_available() && host.descriptor().is_ok_and(|d| d.availability == solidcraft_engine::render::Availability::Available) =>
+        {
+            if app.session.model.is_stale() {
+                Err(tr!(app, "render.image_scene_stale").to_string())
+            } else if eligible_new_shot(app) {
+                request_for_automatic_shot(app)
+            } else if v.method == ImageMethod::CpuRaytrace {
+                // Refuse rather than dropping a CPU-only authored option.
+                Err(tr!(app, "render.workflow_penumbra_cpu_shot").to_string())
+            } else {
+                request(app, true)
+            }
+        }
+        _ => Err(tr!(app, "render.gpu_unavailable").to_string()),
+    })
+}
+
 pub(super) fn automatic_request(app: &SolveApp) -> Option<Result<Value, String>> {
     match default_route(app)? {
         DefaultRoute::Preparing => Some(Err(tr!(app, "render.gpu_path_preparing").to_string())),
@@ -241,7 +204,11 @@ pub(super) fn automatic_label(app: &SolveApp) -> Option<String> {
 }
 
 pub(super) fn sync(app: &mut SolveApp) {
-    if super::active(app) && matches!(default_route(app), Some(DefaultRoute::Preparing)) {
+    if super::active(app)
+        && prepare::enabled(app)
+        && (matches!(default_route(app), Some(DefaultRoute::Preparing))
+            || (app.render_workspace.view.explicit_penumbra && app.render_workspace.setup_key.is_some() && !app.render_workspace.setup_crashed()))
+    {
         app.render_workspace.penumbra_host.start(make_host);
     }
     let host = &mut app.render_workspace.penumbra_host;
