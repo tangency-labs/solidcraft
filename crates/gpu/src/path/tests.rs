@@ -6775,6 +6775,63 @@ fn fixed_gpu_previews_match_complete_prefixes_with_finishing_and_final_exr() {
 }
 
 #[test]
+fn a_headless_host_builds_the_glass_program_for_the_first_glass_job_and_renders_the_same_bytes() {
+    let Some(eager) = executor() else { return };
+    let Ok((_, device, queue)) = open_headless() else { return };
+    let lazy = Executor::build(device, queue, false).unwrap();
+    let program = |executor: &Executor| executor.context.scene_pipelines[0].get().is_some();
+    assert!(program(&eager) && !program(&lazy), "only the window's host builds the non-opaque program ahead");
+    let mut glass = sphere(OpaqueSurface::new(Vec3::ZERO, 0.0, 0.1, 1.5).unwrap());
+    glass.meshes[0].transmission = Some(clear_glass());
+    let options = JobOptions { samples: 2, max_depth: 4, seed: 5, ..Default::default() };
+    let render = |executor: &Executor, scene: &ProductScene| {
+        let mut work = executor.begin(scene.clone(), request(16), options, CancelToken::default()).unwrap();
+        for _ in 0..10_000 {
+            if let TaskPoll::Complete(png) = work.step(4096).unwrap() {
+                return png;
+            }
+        }
+        panic!("the job did not complete")
+    };
+    let opaque = sphere_grid(white(), 2, 4);
+    render(&lazy, &opaque);
+    assert!(!program(&lazy), "an opaque scene runs the specialised program and never builds it");
+    assert_eq!(render(&lazy, &glass), render(&eager, &glass));
+    assert!(program(&lazy), "the first glass job built it");
+}
+
+#[test]
+fn a_job_read_for_its_final_image_only_publishes_no_pass_and_keeps_every_final_byte() {
+    let Some(executor) = executor() else { return };
+    let scene = sphere_grid(white(), 8, 16);
+    let request = request(8);
+    let options = JobOptions { samples: 6, max_depth: 3, seed: 47, linear_exr: true, ..Default::default() };
+    let silent = JobOptions { no_previews: true, ..options };
+    assert_eq!(executor.preview_samples(options), Some(6));
+    assert_eq!(executor.preview_samples(silent), None, "no preview slot is prepaid for a silent job");
+    let drive = |options: JobOptions| {
+        let mut work = executor.begin(scene.clone(), request.clone(), options, CancelToken::default()).unwrap();
+        let (mut previews, mut steps) = (0, 0);
+        for _ in 0..10_000 {
+            let poll = work.step(4096).unwrap();
+            steps += 1;
+            previews += usize::from(work.take_preview().is_some()) + usize::from(work.take_raw_preview().is_some());
+            if let TaskPoll::Complete(png) = poll {
+                return (png, work.take_linear_exr().unwrap(), previews, steps);
+            }
+        }
+        panic!("the job did not complete")
+    };
+    let (png, master, previews, steps) = drive(options);
+    let (silent_png, silent_master, silent_previews, silent_steps) = drive(silent);
+    assert_eq!(previews, 5, "every complete non-final pass is published by default");
+    assert_eq!(silent_previews, 0);
+    assert_eq!(silent_png, png, "skipping previews cannot change the final PNG");
+    assert_eq!(silent_master, master, "skipping previews cannot change the raw master");
+    assert!(silent_steps < steps, "a silent job chains its samples instead of stopping after each");
+}
+
+#[test]
 fn adaptive_gpu_checkpoint_target_includes_pilots_without_disabling_final_rendering() {
     let Some(executor) = executor() else { return };
     let options = JobOptions {

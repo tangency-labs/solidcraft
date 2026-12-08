@@ -360,6 +360,15 @@ impl Resources {
         Ok(values)
     }
 
+    /// Filter the complete, unpaged film for the live display resolve and return the buffer that
+    /// holds the filtered colour. It is still the film's sample sum, and nothing is read back.
+    pub(super) fn filter_for_display(&self, task: &Task) -> Result<&wgpu::Buffer> {
+        let window = full_window(task);
+        self.prepare_window(task, window, false)?;
+        self.run_filter_window(task, false, window)?;
+        Ok(self.output(task.options.denoise_settings.passes))
+    }
+
     /// Each core contributes once; filter halos never enter the category counts
     /// or the conservative X2 category resolve.
     pub(super) fn diagnostics(&self, task: &Task) -> Result<(DenoiseDiagnostics, Vec<u8>)> {

@@ -2451,6 +2451,31 @@ fn completed_image_decoder_preserves_alpha_and_rejects_invalid_sizes_and_pngs() 
 }
 
 #[test]
+fn raw_live_preview_image_equals_the_decoded_png_of_the_same_pixels_and_checks_its_size() {
+    let limits = RenderLimits::default();
+    let mut pixels = Vec::new();
+    for index in 0..(5 * 3) {
+        let value = (index * 17) as u8;
+        pixels.extend_from_slice(&[value, 255 - value, value / 2, if index % 4 == 0 { 255 } else { value }]);
+    }
+    for opaque in [true, false] {
+        let mut rgba = pixels.clone();
+        if opaque {
+            rgba.as_chunks_mut::<4>().0.iter_mut().for_each(|pixel| pixel[3] = 255);
+        }
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_raw(5, 3, rgba.clone()).unwrap().write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let decoded = decode_render_image(png.get_ref(), 5, 3, limits, 4096).unwrap();
+        assert_eq!(raw_render_image(&rgba, 5, 3, limits, 4096).unwrap().pixels, decoded.pixels, "opaque {opaque}");
+        // A display cache smaller than the image resizes exactly like the PNG route.
+        let reduced = decode_render_image(png.get_ref(), 5, 3, limits, 3).unwrap();
+        assert_eq!(raw_render_image(&rgba, 5, 3, limits, 3).unwrap().pixels, reduced.pixels, "reduced, opaque {opaque}");
+    }
+    assert!(raw_render_image(&pixels[..pixels.len() - 4], 5, 3, limits, 4096).is_err());
+    assert!(raw_render_image(&pixels, 5, 3, limits, 0).is_err());
+}
+
+#[test]
 fn cpu_checkpoints_replace_only_the_provisional_texture_and_keep_final_export_and_framing() {
     let mut h = Harness::new();
     let ctx = egui::Context::default();

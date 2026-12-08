@@ -458,6 +458,9 @@ pub struct PreviewInfo {
 pub struct RenderPreview {
     pub info: PreviewInfo,
     png: Vec<u8>,
+    /// Live-viewport checkpoints only: raw straight-alpha sRGB RGBA8 at the frame size.
+    /// Such a checkpoint has no PNG and its frame info has no digest.
+    rgba8: Option<Vec<u8>>,
     _reservation: CheckpointLease,
 }
 
@@ -543,8 +546,13 @@ impl Drop for CheckpointLease {
 }
 
 impl RenderPreview {
+    /// The encoded checkpoint; empty for a raw live checkpoint (see [`Self::rgba8`]).
     pub fn png(&self) -> &[u8] {
         &self.png
+    }
+    /// Raw `width * height * 4` bytes of a live-viewport checkpoint. Formal jobs never set this.
+    pub fn rgba8(&self) -> Option<&[u8]> {
+        self.rgba8.as_deref()
     }
 }
 
@@ -1053,6 +1061,8 @@ struct PendingPng {
     png_digest: Option<sha2::digest::Output<Sha256>>,
     hashed: usize,
     preview_samples: Option<u32>,
+    /// `png` holds raw RGBA8 of a live checkpoint: nothing is encoded or hashed.
+    raw: bool,
     exr: Option<Vec<u8>>,
     exr_hashed: usize,
     exr_digest: Option<sha2::digest::Output<Sha256>>,
@@ -1080,6 +1090,7 @@ impl PendingPng {
             png_digest: None,
             hashed: 0,
             preview_samples: None,
+            raw: false,
             exr: None,
             exr_hashed: 0,
             exr_digest: None,
@@ -1093,8 +1104,15 @@ impl PendingPng {
         Self { preview_samples: Some(samples), ..Self::new(png) }
     }
 
+    fn raw_preview(rgba: Vec<u8>, samples: u32) -> Self {
+        Self { preview_samples: Some(samples), raw: true, ..Self::new(rgba) }
+    }
+
     fn step(&mut self, units: usize, cancel: &CancelToken) -> Result<bool> {
         cancel.check()?;
+        if self.raw {
+            return Ok(true);
+        }
         for _ in 0..units.min(PNG_HASH_CHUNKS_PER_ADVANCE) {
             self.finish_digests();
             let (bytes, hashed) = if self.hashed < self.png.len() {
@@ -1181,6 +1199,8 @@ struct Running {
     next_checkpoint_pass: u32,
     checkpoint_target: u32,
     checkpoints: Option<Arc<CheckpointCredits>>,
+    /// Interactive viewport job: raw checkpoints are allowed and passes may be skipped.
+    live_preview: bool,
     // Must remain last: see WorkRelease.
     _work_release: WorkRelease,
 }
@@ -1242,7 +1262,17 @@ enum WorkTask {
 
 enum WorkPoll {
     Existing(TaskPoll),
-    Preview { png: Vec<u8>, samples_per_pixel: u32 },
+    Preview {
+        png: Vec<u8>,
+        samples_per_pixel: u32,
+    },
+    /// Raw RGBA8 checkpoint of a live job; `advance` checks it against the request.
+    RawPreview {
+        rgba: Vec<u8>,
+        width: u32,
+        height: u32,
+        samples_per_pixel: u32,
+    },
 }
 
 impl WorkTask {
@@ -1334,6 +1364,11 @@ impl WorkTask {
                         return Err(JobError::new(ErrorCode::Internal, "executor published provisional and final output together"));
                     }
                     Ok(WorkPoll::Preview { png: preview.png, samples_per_pixel: preview.samples_per_pixel })
+                } else if let Some(raw) = task.take_raw_preview() {
+                    if !matches!(poll, TaskPoll::Pending(_)) {
+                        return Err(JobError::new(ErrorCode::Internal, "executor published provisional and final output together"));
+                    }
+                    Ok(WorkPoll::RawPreview { rgba: raw.rgba, width: raw.width, height: raw.height, samples_per_pixel: raw.samples_per_pixel })
                 } else {
                     Ok(WorkPoll::Existing(poll))
                 }
@@ -1446,6 +1481,7 @@ impl Running {
                 next_checkpoint_pass: 1,
                 checkpoint_target,
                 checkpoints,
+                live_preview: options.live_preview,
                 _work_release: work._work_release,
             }),
             Err(e) => {
@@ -1533,6 +1569,19 @@ impl Running {
                 self.pending_png = Some(pending);
                 Ok(true)
             }
+            WorkPoll::RawPreview { rgba, width, height, samples_per_pixel } => {
+                // Only the interactive viewport asks for raw checkpoints: it never
+                // exports or compares them, so there is nothing to encode or hash.
+                let request = &self.handle.0.request;
+                let expected = u64::from(request.width) * u64::from(request.height) * 4;
+                if !self.live_preview || (width, height) != (request.width, request.height) || rgba.len() as u64 != expected {
+                    return Err(JobError::new(ErrorCode::Internal, "raw preview is not valid for this job"));
+                }
+                let pending = PendingPng::raw_preview(rgba, samples_per_pixel);
+                data.progress = pending.progress();
+                self.pending_png = Some(pending);
+                Ok(true)
+            }
         }
     }
 
@@ -1546,7 +1595,7 @@ impl Running {
             data.progress = progress;
             return Ok(true);
         }
-        let PendingPng { png, png_digest, preview_samples, exr, exr_digest, denoise_mask, denoise_mask_digest, .. } =
+        let PendingPng { mut png, png_digest, preview_samples, raw, exr, exr_digest, denoise_mask, denoise_mask_digest, .. } =
             self.pending_png.take().ok_or_else(|| JobError::new(ErrorCode::Internal, "missing completed PNG digest"))?;
         let info = FrameInfo {
             job: self.handle.0.id,
@@ -1557,8 +1606,13 @@ impl Running {
             height: self.handle.0.request.height,
             encoding: ColourEncoding::Srgb,
             alpha: AlphaConvention::Straight,
-            png_bytes: png.len() as u64,
-            png_sha256: format!("{:x}", png_digest.ok_or_else(|| JobError::new(ErrorCode::Internal, "missing completed PNG digest"))?),
+            // A raw live checkpoint has no encoded image: no size and no digest.
+            png_bytes: if raw { 0 } else { png.len() as u64 },
+            png_sha256: if raw {
+                String::new()
+            } else {
+                format!("{:x}", png_digest.ok_or_else(|| JobError::new(ErrorCode::Internal, "missing completed PNG digest"))?)
+            },
         };
         // Include the working digest/Vec metadata, completed frame layout,
         // actual hex allocation, bounded copied IDs and Arc/header allowance.
@@ -1585,8 +1639,11 @@ impl Running {
         if let Some(samples_per_pixel) = preview_samples {
             let target_samples = self.checkpoint_target;
             let frame_sequence = self.next_preview_sequence;
-            let expected = Some(self.next_checkpoint_pass);
-            if expected != Some(samples_per_pixel) || samples_per_pixel >= target_samples || self.task.is_none() {
+            let expected = self.next_checkpoint_pass;
+            // The interactive viewport publishes at a time-based cadence and skips passes;
+            // every other job publishes each complete pass exactly once, in order.
+            let in_sequence = if self.live_preview { samples_per_pixel >= expected } else { samples_per_pixel == expected };
+            if !in_sequence || samples_per_pixel >= target_samples || self.task.is_none() {
                 return Err(JobError::new(ErrorCode::Internal, "invalid progressive checkpoint sequence"));
             }
             let next_sequence = frame_sequence.checked_add(1).ok_or_else(|| JobError::new(ErrorCode::Internal, "preview sequence exhausted"))?;
@@ -1615,10 +1672,8 @@ impl Running {
                 data = self.handle.0.data.lock().map_err(|_| JobError::new(ErrorCode::Internal, "render preview publication lock poisoned"))?;
                 self.handle.0.cancel.check()?;
             }
-            self.next_checkpoint_pass = self
-                .next_checkpoint_pass
-                .checked_add(1)
-                .ok_or_else(|| JobError::new(ErrorCode::LimitExceeded, "checkpoint pass ordinal exhausted"))?;
+            self.next_checkpoint_pass =
+                samples_per_pixel.checked_add(1).ok_or_else(|| JobError::new(ErrorCode::LimitExceeded, "checkpoint pass ordinal exhausted"))?;
             let Some(mut reservation) = reservation else {
                 data.preview_retention_skips = data
                     .preview_retention_skips
@@ -1647,7 +1702,8 @@ impl Running {
                     },
                     frame: info,
                 },
-                png,
+                png: if raw { Vec::new() } else { std::mem::take(&mut png) },
+                rgba8: raw.then_some(png),
                 _reservation: reservation,
             }));
             self.next_preview_sequence = next_sequence;

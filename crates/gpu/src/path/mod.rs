@@ -23,6 +23,7 @@ use std::{
 mod adaptive;
 mod denoise;
 mod dispatch;
+mod display_resolve;
 mod image_pages;
 mod media_hierarchy;
 mod photons;
@@ -117,7 +118,8 @@ fn checked_creation<T>(device: &wgpu::Device, create: impl FnOnce() -> Result<T>
 pub fn host() -> Result<ImageHost> {
     let (adapter, device, queue) = open_headless()?;
     log::info!("gpu-path adapter: {} ({:?})", adapter.get_info().name, adapter.get_info().device_type);
-    ImageHost::with_executor(Arc::new(Executor::new(device, queue)?))
+    // A headless one-shot process pays for the program a job needs, not for every one it might.
+    ImageHost::with_executor(Arc::new(Executor::build(device, queue, false)?))
 }
 
 /// Open an independent job device on the viewport's selected adapter. In particular,
@@ -230,6 +232,8 @@ struct Context {
     // Optical hard-light connections are specialized away in the legacy program.
     glass: std::sync::OnceLock<GlassPipelines>,
     photon_glass: std::sync::OnceLock<GlassPipelines>,
+    // Built by the first live-viewport preview that the GPU display resolve can produce.
+    display_resolve: std::sync::OnceLock<display_resolve::Pipeline>,
     // The same two with the indirect clamp compiled in, built by the first clamped job needing one.
     clamped_glass: std::sync::OnceLock<GlassPipelines>,
     clamped_photon_glass: std::sync::OnceLock<GlassPipelines>,
@@ -373,6 +377,14 @@ struct Executor {
 }
 impl Executor {
     fn new(device: wgpu::Device, queue: wgpu::Queue) -> Result<Self> {
+        Self::build(device, queue, true)
+    }
+    /// `with_glass_program`: also build the common non-opaque scene program before the host
+    /// advertises readiness (the interactive window does, so its first glass image does not wait
+    /// for a compile). Without it that program is built by the first job that needs it, exactly
+    /// as the mapped and clamped variants are; an opaque scene never needs it (it runs the
+    /// specialised program built here), and a cold driver cache makes it the larger compile.
+    fn build(device: wgpu::Device, queue: wgpu::Queue, with_glass_program: bool) -> Result<Self> {
         device_limits(device.limits())?;
         let healthy = Arc::new(AtomicBool::new(true));
         let scene_cache = Arc::new(std::sync::Mutex::new(scene::PreparedSceneCache::<PreparedScene>::default()));
@@ -451,6 +463,7 @@ impl Executor {
             photons: std::sync::OnceLock::new(),
             glass: std::sync::OnceLock::new(),
             photon_glass: std::sync::OnceLock::new(),
+            display_resolve: std::sync::OnceLock::new(),
             clamped_glass: std::sync::OnceLock::new(),
             clamped_photon_glass: std::sync::OnceLock::new(),
             scene_cache,
@@ -460,7 +473,9 @@ impl Executor {
         });
         // The original host prepared glass before advertising readiness. Keep the
         // common unmapped program out of the first image job's work.
-        context.prepare_scene_pipeline(false, false, false, &CancelToken::default())?;
+        if with_glass_program {
+            context.prepare_scene_pipeline(false, false, false, &CancelToken::default())?;
+        }
         Ok(Self { context })
     }
 }
@@ -923,6 +938,9 @@ impl ImageExecutor for Executor {
         true
     }
     fn preview_samples(&self, options: JobOptions) -> Option<u32> {
+        if options.no_previews {
+            return None;
+        }
         options.preview_target().ok()
     }
     fn supports_aging(&self) -> bool {
@@ -1009,7 +1027,9 @@ impl ImageExecutor for Executor {
     fn begin(&self, scene: ProductScene, request: ImageRequest, options: JobOptions, cancel: CancelToken) -> Result<Box<dyn ImageWork>> {
         self.admit(&scene, &request, options)?;
         let mut task = Task::new(self.context.clone(), scene, request, options, cancel)?;
-        task.preview_enabled = true;
+        // A job whose client reads only the final image chains whole samples between submissions
+        // (`Task::dispatch_batch`) and never reads the film back before the end.
+        task.preview_enabled = !options.no_previews;
         Ok(Box::new(task))
     }
 }
@@ -1130,6 +1150,8 @@ struct Task {
     encoding_preview: bool,
     preview_enabled: bool,
     preview: Option<solidcraft_render::job::ImageWorkPreview>,
+    /// Interactive-viewport preview state (`JobOptions::live_preview`).
+    live: display_resolve::Live,
     exr_work: Option<solidcraft_render::job::linear_exr::ExrTask>,
     bloom_work: Option<solidcraft_render::job::bloom::BloomTask>,
     exr: Option<Vec<u8>>,
@@ -1413,6 +1435,7 @@ impl Task {
             encoding_preview: false,
             preview_enabled: false,
             preview: None,
+            live: Default::default(),
             exr_work: None,
             bloom_work: None,
             exr: None,
@@ -2044,6 +2067,9 @@ impl ImageWork for Task {
     fn take_preview(&mut self) -> Option<solidcraft_render::job::ImageWorkPreview> {
         self.preview.take()
     }
+    fn take_raw_preview(&mut self) -> Option<solidcraft_render::job::ImageWorkRawPreview> {
+        self.live.raw.take()
+    }
     fn sampling_report(&self) -> Option<solidcraft_render::job::adaptive::SamplingReport> {
         self.sampling_report.clone()
     }
@@ -2057,6 +2083,7 @@ impl ImageWork for Task {
         // here never changes accumulated samples or final output. The image host
         // takes every publication immediately after this quantum.
         self.preview = None;
+        self.live.raw = None;
         if let Some(png) = &mut self.denoise_mask_png {
             if let TaskPoll::Complete(bytes) = png.step(units)? {
                 self.denoise_mask = Some(bytes);
@@ -2102,8 +2129,17 @@ impl ImageWork for Task {
         if self.sample < self.target_samples() {
             let before = self.sample;
             // A published checkpoint ends every sample the host follows; only a task that publishes
-            // nothing between samples lets submissions carry several.
-            self.dispatch_batch(if self.preview_enabled { 1 } else { MAX_BATCH_SAMPLES })?;
+            // nothing between samples lets submissions carry several. A live job publishes on
+            // power-of-two ordinals or when its interval is due, so it chains the samples in
+            // between, within the time left before that preview.
+            let wanted = if !self.preview_enabled {
+                MAX_BATCH_SAMPLES
+            } else if self.options.live_preview {
+                self.live.chain(self.sample, Instant::now(), self.sample_cost)
+            } else {
+                1
+            };
+            self.dispatch_batch(wanted)?;
             if self.sample == 0
                 && let Some(resources) = self.photons.as_ref().filter(|resources| !resources.ready())
             {
@@ -2112,8 +2148,33 @@ impl ImageWork for Task {
             if self.preview_enabled && self.sample > before && self.sample < self.target_samples() {
                 // sample advances only after every tile and Fresnel stratum of
                 // the pass. Readback cannot observe a partially updated film.
+                if self.options.live_preview {
+                    // The interactive viewport shows a pass at most every few milliseconds and
+                    // on power-of-two ordinals, as raw RGBA8 whenever the GPU reproduces its
+                    // presentation. Every other pass is only accumulated.
+                    if !self.live.due(self.sample, Instant::now()) {
+                        return Ok(TaskPoll::Pending(Progress {
+                            phase: Phase::Running,
+                            done: u64::from(self.sample),
+                            total: u64::from(self.target_samples()),
+                        }));
+                    }
+                    if self.resolve_live_preview()? {
+                        return Ok(TaskPoll::Pending(Progress {
+                            phase: Phase::Running,
+                            done: u64::from(self.sample),
+                            total: u64::from(self.target_samples()),
+                        }));
+                    }
+                    self.live.published(Instant::now());
+                }
                 self.encoding_preview = true;
-                let linear = self.resolve_output(self.read_checkpoint()?)?;
+                let linear = if self.denoised_replaces_film() {
+                    self.validate_failures(None)?;
+                    Vec::new()
+                } else {
+                    self.resolve_output(self.read_checkpoint()?)?
+                };
                 return self.finish_output(linear);
             }
             return Ok(TaskPoll::Pending(Progress { phase: Phase::Running, done: u64::from(self.sample), total: u64::from(self.target_samples()) }));
@@ -2143,7 +2204,12 @@ impl ImageWork for Task {
             self.exr = Some(bytes);
             pixels
         } else {
-            let pixels = self.resolve_output(self.read_linear()?)?;
+            let pixels = if self.denoised_replaces_film() && !self.options.linear_exr {
+                self.validate_failures(None)?;
+                Vec::new()
+            } else {
+                self.resolve_output(self.read_linear()?)?
+            };
             if self.options.linear_exr {
                 self.exr_work = Some(solidcraft_render::job::linear_exr::ExrTask::new(
                     self.output_request.width,
@@ -2159,6 +2225,13 @@ impl ImageWork for Task {
     }
 }
 impl Task {
+    /// A denoised image is read back only once, from the filter output, which validates it. The raw
+    /// film then needs no readback of its own: every sample is checked shader-side (`failures`),
+    /// and the failure words are still validated. An adaptive film or a raw EXR master needs it.
+    fn denoised_replaces_film(&self) -> bool {
+        self.options.denoise && self.denoiser.is_some() && self.options.adaptive.is_none()
+    }
+
     fn resolve_output(&self, linear: Vec<[f32; 4]>) -> Result<Vec<[f32; 4]>> {
         if self.options.supersampling == 1 {
             return Ok(linear);
@@ -2195,14 +2268,9 @@ impl Task {
         }
         self.encode_output(linear, None)
     }
-    fn encode_output(&mut self, linear: Vec<[f32; 4]>, bloom: Option<Vec<[f32; 3]>>) -> Result<TaskPoll> {
-        let encoded_len = linear.len().checked_mul(4).ok_or_else(|| gpu("display byte length overflow"))?;
-        if bloom.as_ref().is_some_and(|pixels| pixels.len() != linear.len()) {
-            return Err(gpu("bloom and display pixel counts differ"));
-        }
-        let mut rgba = scene::reserved(encoded_len)?;
-        rgba.resize(encoded_len, 0);
-        let display = Display {
+    /// The CPU presentation of this job. The live display resolve reproduces it on the GPU.
+    fn display(&self) -> Display {
+        Display {
             finishing: self.options.finishing,
             backdrop: self.options.backdrop,
             width: self.output_request.width,
@@ -2211,7 +2279,16 @@ impl Task {
             tone_map: self.options.tone_map,
             background: self.request.background.map(solidcraft_viewport::surface::srgb8_to_linear),
             transparent: self.request.transparent_background,
-        };
+        }
+    }
+    fn encode_output(&mut self, linear: Vec<[f32; 4]>, bloom: Option<Vec<[f32; 3]>>) -> Result<TaskPoll> {
+        let encoded_len = linear.len().checked_mul(4).ok_or_else(|| gpu("display byte length overflow"))?;
+        if bloom.as_ref().is_some_and(|pixels| pixels.len() != linear.len()) {
+            return Err(gpu("bloom and display pixel counts differ"));
+        }
+        let mut rgba = scene::reserved(encoded_len)?;
+        rgba.resize(encoded_len, 0);
+        let display = self.display();
         // Pixels are independent: encode contiguous chunks on every core.
         let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 16);
         let chunk = linear.len().div_ceil(workers).max(1);
