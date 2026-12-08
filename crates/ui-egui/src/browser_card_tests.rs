@@ -81,6 +81,24 @@ fn a_new_group_in_a_folder_with_nothing_in_it_yet_shows() {
     assert_eq!(items, 1, "the body went into the group");
 }
 
+/// #27732: New Group on a placed component's menu shows the group it makes. The placement's row
+/// starts closed, and its folder and groups fold under the placement's own key, so the placement,
+/// its Bodies folder and the new group open there.
+#[test]
+fn a_new_group_from_a_placements_menu_shows_under_that_placement() {
+    let (mut h, component, occurrence) = crate::test_support::component_box();
+    h.app.home.open = false;
+    h.settle();
+    let menu = crate::context_menu::items(&h.app, &Target::Occurrence { path: vec![occurrence] });
+    let organize = menu.iter().find(|i| i.label == "Organize").expect("a placement's menu has Organize");
+    let new_group = organize.children.iter().find(|i| i.id == "ui.newGroup").cloned().expect("one placement keeps New Group");
+    crate::context_menu::run_item(&mut h.app, &new_group, Pos2::ZERO);
+    h.settle();
+    let group = h.app.session.doc.browser_groups.first().map(|g| (g.component, g.folder.clone(), g.name.clone())).expect("New Group makes a group");
+    assert_eq!((group.0, group.1.as_str()), (component, "bodies"), "the group is for the component's bodies");
+    assert!(handle_at(&format!("row:{}", group.2)).is_some(), "the new group shows in the Browser: {:?}", crate::scenario::handles("row:"));
+}
+
 /// #10005: F2 on a group picked in the Browser opens its Rename box, as for other rows, and the
 /// typed name renames the group, at the top level and inside a component; a body selected
 /// alongside does not take the rename from the clicked group.
@@ -293,7 +311,9 @@ fn a_component_renamed_to_a_taken_name_takes_the_next_number() {
 
 #[test]
 fn folder_visibility_target_clears_when_the_user_moves_on() {
-    for action in ["body click", "selection command", "empty click", "escape", "design tab", "model edit", "tool"] {
+    for action in
+        ["body click", "selection command", "empty click", "escape", "design tab", "model edit", "tool", "save prompt escape", "save prompt cancel"]
+    {
         let mut h = Harness::new();
         h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"One"})).unwrap();
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
@@ -322,6 +342,19 @@ fn folder_visibility_target_clears_when_the_user_moves_on() {
             "tool" => {
                 h.app.start("file.save_mesh");
                 h.settle();
+            }
+            // A modal card has the keys while it is up, yet the click or Escape that answers it
+            // still ends the folder target.
+            "save prompt escape" | "save prompt cancel" => {
+                h.app.docs.closing = Some(h.app.docs.active);
+                h.frames(3);
+                if action == "save prompt escape" {
+                    h.step(&json!({"key":"Escape"})).unwrap();
+                } else {
+                    h.step(&json!({"click":{"handle":"dialog:Cancel"}})).unwrap();
+                }
+                h.frames(3);
+                assert!(h.app.docs.closing.is_none(), "{action}: the card answered Cancel");
             }
             _ => panic!("unknown test action: {action}"),
         }

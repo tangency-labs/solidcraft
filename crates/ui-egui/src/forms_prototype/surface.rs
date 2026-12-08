@@ -9,7 +9,7 @@ pub(super) enum Element {
     Surface,
 }
 impl Element {
-    pub fn vertices(self, cage: &solidcraft_engine::geom::subdivision::Cage) -> Vec<usize> {
+    pub fn vertices(self, cage: &solidcraft_feature_forms::Cage) -> Vec<usize> {
         match self {
             Self::Vertex(v) => vec![v],
             Self::Edge(e) => e.to_vec(),
