@@ -151,7 +151,10 @@ impl Body {
     /// kernel gives none (the adapter's own fallback).
     #[must_use]
     pub fn size(&self) -> f64 {
-        let d = self.held.bounds().map_or(0.0, |[lo, hi]| ((hi[0] - lo[0]).det_powi(2) + (hi[1] - lo[1]).det_powi(2) + (hi[2] - lo[2]).det_powi(2)).sqrt());
+        let d = self
+            .held
+            .bounds()
+            .map_or(0.0, |[lo, hi]| ((hi[0] - lo[0]).det_powi(2) + (hi[1] - lo[1]).det_powi(2) + (hi[2] - lo[2]).det_powi(2)).sqrt());
         if d.is_finite() && d > 0.0 { d } else { 1.0 }
     }
 
