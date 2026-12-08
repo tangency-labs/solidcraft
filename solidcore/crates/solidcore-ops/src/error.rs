@@ -2713,18 +2713,18 @@ mod remedy_tests {
     use super::*;
     use solidcore::error::ErrorKind;
 
-    fn resize(fit: Option<Fit>) -> Option<Remedy> {
-        Some(Remedy::Resize { fit })
-    }
-
     /// A resize to `size`, which meets the refusing check itself.
     fn closed(size: f64, measure: FitMeasure, bound: Bound, edge: Option<usize>) -> Option<Remedy> {
-        resize(Some(Fit::closed(size, measure, bound, edge)))
+        Some(Remedy::Resize {
+            fit: Some(Fit::closed(size, measure, bound, edge)),
+        })
     }
 
     /// A resize to short of `size`: the refusing check passes only short of it.
     fn open(size: f64, measure: FitMeasure, bound: Bound) -> Option<Remedy> {
-        resize(Some(Fit::open(size, measure, bound, None)))
+        Some(Remedy::Resize {
+            fit: Some(Fit::open(size, measure, bound, None)),
+        })
     }
 
     const UNSUPPORTED: Option<Remedy> = Some(Remedy::Unsupported);
