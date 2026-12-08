@@ -540,7 +540,9 @@ fn plan_with_stations(
                 })
                 .collect();
             let was: Vec<Option<TessError>> = left.clone();
-            let counts: Vec<usize> = nodes.iter().map(|n| n.points.len()).collect();
+            // Each edge's nodes before: an edge whose nodes untangling changes (more of them, or
+            // one moved onto another edge's, see [`touching_nodes`]) has its faces planned again.
+            let before: Vec<Vec<Vec3>> = nodes.iter().map(|n| n.points.clone()).collect();
             let face_boundary = |fi: usize, nodes: &[edges::Nodes]| match (
                 faces.get(fi),
                 evals.get(fi),
@@ -563,7 +565,7 @@ fn plan_with_stations(
                 Some(&moved),
             )?;
             for (e, n) in nodes.iter().enumerate() {
-                if counts.get(e) != Some(&n.points.len()) {
+                if before.get(e).map(Vec::as_slice) != Some(n.points.as_slice()) {
                     // A face left out stays out: its boundary was not built again.
                     for &fi in edge_faces
                         .get(e)
@@ -1426,6 +1428,7 @@ fn untangle(
         // Two curves touching a hair apart become one point first; what still crosses is split
         // in the next round.
         let welds = touching_nodes(&faces, boundaries, evals, nodes, tol);
+        let welded = !welds.is_empty();
         let split = if welds.is_empty() {
             crossing_parameters(&faces, boundaries, evals, nodes)
         } else {
@@ -1442,6 +1445,10 @@ fn untangle(
                 }
             }
             redo.extend(edge_faces.get(e as usize).into_iter().flatten().copied());
+        }
+        // A face whose crossings wait for this round's welds is looked at again in the next.
+        if welded {
+            redo.extend(faces.iter().copied());
         }
         for (e, ts) in split {
             let Some(slot) = nodes.get_mut(e as usize) else {
