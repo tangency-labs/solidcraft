@@ -161,8 +161,15 @@ impl LoopbackKernel {
     /// finished it ([`unhold`]), never as the form it was first held in, which lacks what the
     /// operation set after (its history, so the router renumbers none and the result's faces are
     /// named from geometry).
+    ///
+    /// The result crosses as any body does ([`Loopback::of`]), but what solidcore knows of its
+    /// own results and no interface carries stays on the loopback's form, as another kernel keeps
+    /// its own state on the bodies it made: the rounds a later round re-blends at a corner where
+    /// they meet, and the faces built fast and not proved yet.
     fn hold_made(body: Body) -> Arc<dyn HeldBody> {
-        Arc::new(Loopback::of(&unhold(body)))
+        let made = unhold(body);
+        let Loopback { body: form } = Loopback::of(&made);
+        Arc::new(Loopback { body: Body { rounds: made.rounds, unchecked: made.unchecked, ..form } })
     }
 }
 
@@ -1408,6 +1415,22 @@ mod tests {
         let handed = &handed.as_any().downcast_ref::<Loopback>().unwrap().body;
         assert_eq!(handed.record(), made.record());
         assert!(!Arc::ptr_eq(handed.record.arc(), made.record.arc()));
+    }
+
+    /// A round made by a registered kernel on the rounds it made before, where they meet at a
+    /// corner, blends them again as solidcore does (a ring torus, 10 faces): the loopback keeps
+    /// what solidcore knows of its own rounds on its form, as a kernel keeps its own state.
+    #[test]
+    fn a_registered_kernels_later_round_blends_the_corner_its_rounds_left() {
+        use solidcraft_kernel_api::{FilletTurn, HeldKernel as _};
+        let bx = crate::box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 20.0)).unwrap();
+        let (a, b, c) = (Vec3::new(20.0, 10.0, 20.0), Vec3::new(10.0, 0.0, 20.0), Vec3::new(20.0, 0.0, 10.0));
+        let want = crate::fillet(&crate::fillet(&bx, &[a, b], 2.0).unwrap(), &[c], 3.0).unwrap();
+        let ab = LoopbackKernel.fillet(&*LoopbackKernel::hold_made(bx), &[a, b], 2.0, FilletTurn::Mitre).unwrap().unwrap();
+        let made = LoopbackKernel.fillet(&*ab, &[c], 3.0, FilletTurn::Mitre).unwrap().unwrap();
+        let made = LoopbackKernel::own(&*made).unwrap();
+        assert_eq!(want.face_count(), 10);
+        assert_eq!(made.record(), want.record());
     }
 
     #[test]
