@@ -1161,6 +1161,11 @@ fn trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
         return Err(bad(cmd, "`points` needs at least two positions"));
     }
     if bool_(p, "dry_run").unwrap_or(false) {
+        if let Some(out) = trim_path_preview(s, p, &path)? {
+            return Ok(out);
+        }
+        #[cfg(test)]
+        trim_path_counts::scratch();
         let mut t = s.scratch();
         let mut q = p.clone();
         if let Some(o) = q.as_object_mut() {
@@ -1172,44 +1177,126 @@ fn trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
     }
     let model_edit = !s.sheet_sketching();
     let ((trimmed, removed, skipped), info) = edit(s, p, cmd, false, |sk, doc| {
-        let mut trimmed: Vec<TrimOutcome> = Vec::new();
-        let mut removed: Vec<Vec<[f64; 2]>> = Vec::new();
-        let mut skipped: Vec<String> = Vec::new();
-        let mut after = (0, f64::NEG_INFINITY);
-        for _ in 0..MAX_PATH_TRIMS {
-            let Some((si, t, ci, q)) = next_crossing(sk, &path, after) else { break };
-            after = (si, t);
-            // A piece trim refuses (a closed spline crossed once) stays as it was.
-            let before = sk.clone();
-            let id: Vec<String> = sk.curves.get(ci).map(|c| c.id.clone()).into_iter().collect();
-            let cut =
-                super::sketch_group::refuse_members(sk, &id, cmd).and_then(|()| release_trim_offsets(sk, doc, ci, q, cmd)).and_then(|released| {
-                    let (out, gone) = remove_piece(sk, ci, q, cmd)?;
-                    Ok((out.released(released), gone))
-                });
-            match cut {
-                Ok((out, gone)) => {
-                    trimmed.push(out);
-                    removed.push(gone.iter().map(|v| [v.x, v.y]).collect());
-                }
-                Err(e) => {
-                    *sk = before;
-                    let why = e.to_string().replace(&format!("{cmd}: "), "");
-                    if !skipped.contains(&why) {
-                        skipped.push(why);
-                    }
+        let trims = trim_along(sk, doc, &path, cmd)?;
+        if model_edit {
+            #[cfg(test)]
+            trim_path_counts::prune();
+            doc.prune_model_params();
+        }
+        Ok(trims)
+    })?;
+    Ok(TrimPathResult { trimmed, removed, skipped, sketch: info, dry_run: None, created: None, param_warnings: Vec::new() })
+}
+
+/// What a trim along a path did: each trim's result, each removed piece as a polyline, and why
+/// crossings were passed over, each reason once.
+type PathTrims = (Vec<TrimOutcome>, Vec<Vec<[f64; 2]>>, Vec<String>);
+
+/// Trim each piece of `sk` that `path` crosses, in the order it crosses them; refused when none is.
+fn trim_along(sk: &mut Sketch, doc: &solidcraft_doc::Document, path: &[Vec2], cmd: &str) -> Result<PathTrims> {
+    let mut trimmed: Vec<TrimOutcome> = Vec::new();
+    let mut removed: Vec<Vec<[f64; 2]>> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
+    let mut after = (0, f64::NEG_INFINITY);
+    for _ in 0..MAX_PATH_TRIMS {
+        let Some((si, t, ci, q)) = next_crossing(sk, path, after) else { break };
+        after = (si, t);
+        // A piece trim refuses (a closed spline crossed once) stays as it was.
+        let before = sk.clone();
+        let id: Vec<String> = sk.curves.get(ci).map(|c| c.id.clone()).into_iter().collect();
+        let cut = super::sketch_group::refuse_members(sk, &id, cmd).and_then(|()| release_trim_offsets(sk, doc, ci, q, cmd)).and_then(|released| {
+            let (out, gone) = remove_piece(sk, ci, q, cmd)?;
+            Ok((out.released(released), gone))
+        });
+        match cut {
+            Ok((out, gone)) => {
+                trimmed.push(out);
+                removed.push(gone.iter().map(|v| [v.x, v.y]).collect());
+            }
+            Err(e) => {
+                *sk = before;
+                let why = e.to_string().replace(&format!("{cmd}: "), "");
+                if !skipped.contains(&why) {
+                    skipped.push(why);
                 }
             }
         }
-        if trimmed.is_empty() {
-            return Err(bad(cmd, skipped.first().cloned().unwrap_or_else(|| "the path crosses no curve that can be trimmed".into())));
-        }
-        if model_edit {
-            doc.prune_model_params();
-        }
-        Ok((trimmed, removed, skipped))
+    }
+    if trimmed.is_empty() {
+        return Err(bad(cmd, skipped.first().cloned().unwrap_or_else(|| "the path crosses no curve that can be trimmed".into())));
+    }
+    Ok((trimmed, removed, skipped))
+}
+
+/// A dry run's reply without a scratch session or a copy of the design (#27954): Trim's edit of
+/// the sketch alone, solved as that edit would solve it. `None` where only the scratch session's
+/// edit gives the reply exactly: on a sheet sketch (its own store), while a motion's poses are
+/// previewed (a scratch session doesn't show them to the links it refreshes), or unless the solve
+/// plainly reads no parameter the edit's pruning of model parameters could take away first (it
+/// solves after that pruning; see [`solve_reads_only`]).
+fn trim_path_preview(s: &Session, p: &Value, path: &[Vec2]) -> Result<Option<TrimPathResult>> {
+    let cmd = "sketch.trim.path";
+    if s.sheet_sketching() || s.pending_poses.is_some() {
+        return Ok(None);
+    }
+    let id = sketch_store::target(s, p, cmd)?;
+    let stored = sketch_store::read(&s.doc, id)?;
+    // A design sketch's dimensions keep their parameters from that pruning.
+    let kept: Vec<String> = stored.dimension_params().into_iter().cloned().collect();
+    if s.doc.feature(id).is_none() || !solve_reads_only(stored, &kept) {
+        return Ok(None);
+    }
+    let preview = super::sketch::preview_edit(s, p, cmd, |sk, doc| {
+        let trims = trim_along(sk, doc, path, cmd)?;
+        Ok(solve_reads_only(sk, &kept).then_some(trims))
     })?;
-    Ok(TrimPathResult { trimmed, removed, skipped, sketch: info, dry_run: None, created: None, param_warnings: Vec::new() })
+    Ok(preview.map(|((trimmed, removed, skipped), info)| TrimPathResult {
+        trimmed,
+        removed,
+        skipped,
+        sketch: info,
+        dry_run: Some(true),
+        created: None,
+        param_warnings: Vec::new(),
+    }))
+}
+
+/// Whether solving `sk` reads parameters only as the values of dimensions driven by one of
+/// `params` (the stored sketch's, which the pruning keeps). The other readers are left to the
+/// scratch session rather than matched one by one: points and 3D constraints placed by
+/// expressions, equation curves, patterns, and named driven dimensions (their settling evaluates
+/// every parameter again; a driven dimension without a name reads none).
+fn solve_reads_only(sk: &Sketch, params: &[String]) -> bool {
+    sk.points.iter().all(|p| p.exprs.is_none())
+        && sk.equations.is_empty()
+        && sk.wire_constraints.is_empty()
+        && sk.patterns.is_empty()
+        && sk.driven_dimensions().is_empty()
+        && sk.dimension_params().into_iter().all(|name| params.contains(name))
+}
+
+/// Scratch sessions `sketch.trim.path` dry runs took, and prunes of model parameters its edits
+/// ran, on this thread (#27954).
+#[cfg(test)]
+pub(super) mod trim_path_counts {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNTS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    }
+
+    pub fn scratch() {
+        COUNTS.with(|c| c.set((c.get().0 + 1, c.get().1)));
+    }
+
+    pub fn prune() {
+        COUNTS.with(|c| c.set((c.get().0, c.get().1 + 1)));
+    }
+
+    /// (scratch sessions, prunes) since the last call.
+    pub fn take() -> (usize, usize) {
+        COUNTS.with(|c| c.replace((0, 0)))
+    }
 }
 
 /// Cuts closer than this to a curve's end or to each other are one place (mm).
@@ -5976,3 +6063,7 @@ mod trim_path_tests;
 #[cfg(test)]
 #[path = "offset_param_name_tests.rs"]
 mod offset_param_name_tests;
+
+#[cfg(test)]
+#[path = "sketch_trim_dry_run_tests.rs"]
+mod trim_dry_run_tests;

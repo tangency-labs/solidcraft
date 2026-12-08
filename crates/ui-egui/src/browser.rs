@@ -2419,6 +2419,76 @@ fn occurrence_rows(app: &mut SolveApp, rows: &mut Rows<'_>, path: &[u64], depth:
     cache.occurrences.insert(path, placement);
 }
 
+/// What only paints a placement's row (#28118): its appearance in the Render workspace, its
+/// component's colour bar, and whether it was cut (a cut component has a dashed outline until
+/// Paste moves it).
+///
+/// They are worked out for a row `on_screen` only, so the rows of a long assembly scrolled out of
+/// view no longer each walk the components, the cut placements and, in Render, every body's look,
+/// at every frame. The rows drawn are the same: the panel takes an off-screen row's place without
+/// painting it (`tree_row` returns before it reads the swatch, the colour bar, the face count, the
+/// secondary text or the cut flag), and `on_screen` is the very test it makes, on the same rect:
+/// nothing is laid out between the two and a placement row has no subtitle to change its height.
+/// A search is the one reader of an off-screen row: it matches the secondary text, which is the
+/// appearance's name, so `searching` keeps the appearance. In Render the placement's bodies are
+/// still remembered for its hover, on screen or not, as they were.
+fn placement_paint(
+    app: &SolveApp,
+    path: &[u64],
+    component: u64,
+    hover_bodies: &mut Option<Vec<String>>,
+    on_screen: bool,
+    searching: bool,
+) -> (crate::render_workspace::scene::Decoration, Option<Color32>, bool) {
+    let appearance = if crate::render_workspace::active(app) {
+        let bodies = hover_bodies.get_or_insert_with(|| app.session.occurrence_bodies(path, true).unwrap_or_default());
+        if on_screen || searching {
+            #[cfg(test)]
+            count_placement_row(|work| work.decorated += 1);
+            crate::render_workspace::scene::decoration(app, bodies)
+        } else {
+            crate::render_workspace::scene::Decoration::default()
+        }
+    } else {
+        crate::render_workspace::scene::Decoration::default()
+    };
+    if !on_screen {
+        return (appearance, None, false);
+    }
+    #[cfg(test)]
+    count_placement_row(|work| work.painted += 1);
+    let colour_bar = component_colour_bar(app, component);
+    let cut = app.cut.placements.iter().any(|p| p.as_slice() == path);
+    (appearance, colour_bar, cut)
+}
+
+/// The placement rows emitted, and how many had their paint worked out (#28118), for tests.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PlacementRowWork {
+    /// Placement rows emitted, on screen or not.
+    pub(crate) rows: usize,
+    /// Rows whose colour bar and cut outline were worked out.
+    pub(crate) painted: usize,
+    /// Rows whose Render appearance was worked out.
+    pub(crate) decorated: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PLACEMENT_ROW_WORK: std::cell::Cell<PlacementRowWork> =
+        const { std::cell::Cell::new(PlacementRowWork { rows: 0, painted: 0, decorated: 0 }) };
+}
+
+#[cfg(test)]
+fn count_placement_row(add: impl FnOnce(&mut PlacementRowWork)) {
+    PLACEMENT_ROW_WORK.with(|cell| {
+        let mut work = cell.get();
+        add(&mut work);
+        cell.set(work);
+    });
+}
+
 /// Draws the Browser row of one placement and acts on what was done to it (fold, eye, activate,
 /// select, drag, drop, menu), then, when it is open, the rows below it: its folders, features,
 /// joints and the placements inside it. `placement` is its cached row, which `occurrence_rows`
@@ -2448,8 +2518,6 @@ fn occurrence_rows_inner(
         && (app.session.selection.iter().any(|s| matches!(s, Sel::Occurrence { path: selected } if selected == path))
             || crate::dialogs_move::picked(app, &Sel::Occurrence { path: path.to_vec() }));
     let faded = crate::viewport::outside_work(app, crate::viewport::WorkItem::Placement(path));
-    // A cut component has a dashed outline until Paste moves it.
-    let cut = app.cut.placements.iter().any(|p| p.as_slice() == path);
     let link = app.tree.links.get(placement.component).cloned();
     // A placement a linked design made is locked where that design has it.
     let badges: &[&str] = match (placement.grounded, placement.kept) {
@@ -2460,13 +2528,10 @@ fn occurrence_rows_inner(
     };
     let emphasis = app.tree.search.hits().filter(|_| matches).and_then(|h| h.span(&placement.label));
     app.tree.remember(key);
-    let appearance = if crate::render_workspace::active(app) {
-        let bodies = placement.hover_bodies.get_or_insert_with(|| app.session.occurrence_bodies(path, true).unwrap_or_default());
-        crate::render_workspace::scene::decoration(app, bodies)
-    } else {
-        crate::render_workspace::scene::Decoration::default()
-    };
-    let colour_bar = component_colour_bar(app, placement.component);
+    #[cfg(test)]
+    count_placement_row(|work| work.rows += 1);
+    let (appearance, colour_bar, cut) =
+        placement_paint(app, path, placement.component, &mut placement.hover_bodies, on_screen, rows.searching().is_some());
     let row = Row {
         depth,
         fold: folds.then_some(open),
@@ -4811,3 +4876,7 @@ mod section_browser_tests;
 #[cfg(test)]
 #[path = "browser_card_tests.rs"]
 mod card_tests;
+
+#[cfg(test)]
+#[path = "browser_placement_paint_tests.rs"]
+mod placement_paint_tests;
