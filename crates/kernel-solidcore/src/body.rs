@@ -315,9 +315,6 @@ pub struct Body {
     /// The record's faces as a ray's hit reads them ([`Body::fire_rays`]): read on first use and
     /// shared by clones because they share the record (#24499).
     pub(crate) ray_faces: std::sync::Arc<RayFaces>,
-    /// The edges' polylines a pick reads ([`Body::nearest_edge`]), sampled on first use and
-    /// shared by clones; they answer only for the record they were sampled from.
-    pub(crate) pick_polylines: std::sync::Arc<PickPolylines>,
     /// The exact area of each face ([`Body::face_area`]) once measured, by face index (`None`:
     /// not measured yet), shared by clones because they share the record and by rigidly moved
     /// copies because a rigid motion keeps every face's area (#23681).
@@ -909,22 +906,6 @@ impl std::fmt::Debug for RayFaces {
     }
 }
 
-/// Each edge's polyline at one chord, as [`Body::nearest_edge`] reads it: sampled at the first
-/// pick and kept, where each pick sampled every edge again (#28834). It answers only for the
-/// record it was sampled from (by address, held weakly) and the chord's exact bits; a failed
-/// sampling is not kept.
-#[derive(Default)]
-pub(crate) struct PickPolylines(std::sync::Mutex<Option<KeptPolylines>>);
-
-/// What [`PickPolylines`] keeps: the record, the chord's bits, the polylines.
-type KeptPolylines = (std::sync::Weak<Brep>, u64, std::sync::Arc<Vec<Vec<Vec3>>>);
-
-impl std::fmt::Debug for PickPolylines {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("PickPolylines")
-    }
-}
-
 /// Where a ray first meets a body ([`Body::fire_ray`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RayPick {
@@ -1069,7 +1050,6 @@ impl Body {
             bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
             ray_tolerance: std::sync::Arc::default(),
             ray_faces: std::sync::Arc::default(),
-            pick_polylines: std::sync::Arc::default(),
             face_areas: std::sync::Arc::default(),
             mesh,
             color: None,
@@ -2642,7 +2622,6 @@ impl Body {
             bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
             ray_tolerance: std::sync::Arc::default(),
             ray_faces: std::sync::Arc::default(),
-            pick_polylines: std::sync::Arc::default(),
             face_areas: self.face_areas.clone(),
             mesh: None,
             color: self.color,
@@ -2690,7 +2669,6 @@ impl Body {
             bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
             ray_tolerance: std::sync::Arc::default(),
             ray_faces: std::sync::Arc::default(),
-            pick_polylines: std::sync::Arc::default(),
             face_areas: self.face_areas.clone(),
             mesh: None,
             color: self.color,
@@ -3850,7 +3828,7 @@ impl Body {
 
     /// Index of the edge closest to `p` (by polyline distance).
     pub fn nearest_edge(&self, p: Vec3, tol: f64) -> Result<Option<(usize, f64)>> {
-        let edges = self.pick_polylines(tol)?;
+        let edges = self.edge_polylines(tol)?;
         let mut best: Option<(usize, f64)> = None;
         for (index, points) in edges.iter().enumerate() {
             for w in points.windows(2) {
@@ -3863,27 +3841,6 @@ impl Body {
             }
         }
         Ok(best)
-    }
-
-    /// [`Body::edge_polylines`] at `tol`, kept with the body ([`PickPolylines`]): the same points,
-    /// since [`edge_points`] reads only the record's edge and `tol`, sampled once per record and
-    /// chord rather than on every pick. A mesh body and a body another kernel holds sample each
-    /// time, as before.
-    fn pick_polylines(&self, tol: f64) -> Result<std::sync::Arc<Vec<Vec<Vec3>>>> {
-        if self.mesh.is_some() || matches!(self.record, RecordCell::Held(_)) {
-            return self.edge_polylines(tol).map(std::sync::Arc::new);
-        }
-        let record = self.record.arc();
-        let mut slot = self.pick_polylines.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((of, bits, kept)) = slot.as_ref()
-            && std::ptr::eq(of.as_ptr(), std::sync::Arc::as_ptr(record))
-            && *bits == tol.to_bits()
-        {
-            return Ok(kept.clone());
-        }
-        let kept = std::sync::Arc::new(self.edge_polylines(tol)?);
-        *slot = Some((std::sync::Arc::downgrade(record), tol.to_bits(), kept.clone()));
-        Ok(kept)
     }
 
     /// Where `p` lies against the body, decided exactly on its faces' surfaces and edges' curves
@@ -5126,8 +5083,6 @@ fn edge_mid_length(edge: &brep::Edge, points: &[Vec3]) -> (Vec3, f64) {
 thread_local! {
     /// Test-only (least, per edge) for [`crossed_segment_budget`] on this thread.
     pub(crate) static CROSSED_SEGMENT_BUDGET: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
-    /// Test-only count of the edges [`edge_points`] sampled on this thread (#28834).
-    pub(crate) static EDGE_SAMPLINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The most boundary segments [`Body::crossed_faces`] follows on a face of `edges` edges: 64 an
@@ -5158,8 +5113,6 @@ fn edge_points(e: &brep::Edge, chord: f64) -> Result<Vec<Vec3>> {
     let curve = solidcraft_kernel_services::brep::eval::CurveEval::new(e.parameters()).map_err(|err| KernelError::Invalid(err.to_string()))?;
     let [t0, t1] = e.interval;
     let at = |t: f64| curve.point(t).ok_or_else(|| KernelError::Invalid(format!("edge curve has no point at {t}")));
-    #[cfg(test)]
-    EDGE_SAMPLINGS.with(|c| c.set(c.get() + 1));
     if let Curve::Line { .. } = e.curve {
         return Ok(vec![at(t0)?, at(t1)?]);
     }
