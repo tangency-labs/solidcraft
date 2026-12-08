@@ -601,6 +601,7 @@ mod tests {
                     deviations: Some([0.1, -0.05]),
                     qualifier: None,
                     fit: None,
+                    datum: None,
                 },
                 PmiDimension {
                     measured: PmiMeasured::Distance {
@@ -611,6 +612,7 @@ mod tests {
                     deviations: Some([0.2, -0.2]),
                     qualifier: None,
                     fit: None,
+                    datum: None,
                 },
                 PmiDimension {
                     measured: PmiMeasured::Distance {
@@ -621,6 +623,7 @@ mod tests {
                     deviations: None,
                     qualifier: None,
                     fit: None,
+                    datum: None,
                 },
             ],
             ..StepPmi::default()
@@ -867,6 +870,7 @@ mod tests {
                     deviations: Some([0.5f64.to_radians(), -0.25f64.to_radians()]),
                     qualifier: None,
                     fit: None,
+                    datum: None,
                 }];
             }
         };
@@ -925,6 +929,67 @@ mod tests {
             p.dimensions[0].fit = Some(PmiFit { deviation: "H".into(), grade: "7".into() });
         });
         assert!(matches!(fitted.2, Err(KernelError::Invalid(_))), "a class on an angle");
+    }
+
+    /// A size whose feature is a datum (RFC 0025 S3): the pin's Ø10 with datum A is one
+    /// `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE` naming the pin's cylinder face, related to datum A,
+    /// with its own value; a frame may name A. A datum on a distance, or a letter used twice,
+    /// refuses the export.
+    #[test]
+    fn a_size_on_a_datum_feature_is_one_dimensional_size_with_datum_feature() {
+        let with_datum = |p: &mut StepPmi| {
+            p.dimensions[0].datum = Some("A".into());
+            let pin = crate::cylinder(Vec3::new(60.0, 15.0, 0.0), Vec3::Z, 5.0, 10.0).unwrap();
+            let side = (0..pin.face_count()).find(|f| matches!(crate::face_surface(&pin, *f), Some(crate::FaceSurface::Cylinder { .. }))).unwrap();
+            p.tolerances.push(PmiTolerance {
+                kind: PmiToleranceKind::Coaxiality,
+                name: "F1".into(),
+                value_mm: 0.05,
+                zone: PmiZone::Diameter,
+                material: None,
+                datums: vec![PmiDatumRef { label: "A".into(), material: None }],
+                items: vec![PmiItem::Face(PmiFace { body: 1, face: side })],
+            });
+        };
+        let (_, pin, written) = dimension_export(with_datum);
+        let written = written.unwrap();
+        let ex = p21::parse(&written.text).unwrap();
+        let named = |kind: &str| ex.entities.iter().filter(move |(_, e)| e.name() == kind).map(|(id, e)| (*id, e)).collect::<Vec<_>>();
+        assert!(named("DIMENSIONAL_SIZE").is_empty() && named("DATUM_FEATURE").is_empty(), "{}", written.text);
+        let sized = named("DIMENSIONAL_SIZE_WITH_DATUM_FEATURE");
+        let [(feature, entity)] = sized.as_slice() else { panic!("one size with datum feature\n{}", written.text) };
+        let p = entity.params();
+        assert_eq!((p[0].as_str(), p[3].as_enum(), &p[4], p[5].as_str()), (Some("A"), Some("T"), &p21::Param::Derived, Some("diameter")));
+        let side = (0..pin.face_count()).find(|f| matches!(crate::face_surface(&pin, *f), Some(crate::FaceSurface::Cylinder { .. }))).unwrap();
+        let faces: Vec<u64> = named("GEOMETRIC_ITEM_SPECIFIC_USAGE")
+            .iter()
+            .filter(|(_, u)| u.params()[2].as_ref_id() == Some(*feature))
+            .map(|(_, u)| u.params()[4].as_ref_id().unwrap())
+            .collect();
+        assert_eq!(faces, [written.face_ids[1][side]]);
+        let datums = named("DATUM");
+        let [(datum, _)] = datums.as_slice() else { panic!("one datum") };
+        assert!(
+            named("SHAPE_ASPECT_RELATIONSHIP")
+                .iter()
+                .any(|(_, r)| r.params()[2].as_ref_id() == Some(*feature) && r.params()[3].as_ref_id() == Some(*datum))
+        );
+        assert!(named("DIMENSIONAL_CHARACTERISTIC_REPRESENTATION").iter().any(|(_, d)| d.params()[0].as_ref_id() == Some(*feature)));
+        assert!(named("PLUS_MINUS_TOLERANCE").iter().any(|(_, t)| t.params()[1].as_ref_id() == Some(*feature)));
+        let compartments = named("DATUM_REFERENCE_COMPARTMENT");
+        assert_eq!(compartments.iter().map(|(_, c)| c.params()[4].as_ref_id()).collect::<Vec<_>>(), [Some(*datum)]);
+        assert_eq!(crate::step_import(&written.text).unwrap().bodies.len(), 2);
+        let refused: [(&str, &dyn Fn(&mut StepPmi)); 2] = [
+            ("datum on a distance", &|p| p.dimensions[1].datum = Some("B".into())),
+            ("letter used twice", &|p| p.datums.push(PmiDatum { label: "A".into(), items: vec![PmiItem::Face(PmiFace { body: 1, face: 0 })] })),
+        ];
+        for (what, edit) in refused {
+            let result = dimension_export(|p| {
+                with_datum(p);
+                edit(p);
+            });
+            assert!(matches!(result.2, Err(KernelError::Invalid(_))), "{what}");
+        }
     }
 
     /// A dimension the writer cannot write as given refuses the whole export.

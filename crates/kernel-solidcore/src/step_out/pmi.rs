@@ -21,6 +21,8 @@
 //! - an angle between two features is an `ANGULAR_LOCATION` with its value and limits as
 //!   plane angles in the export's angle unit, `.SMALL.` for an angle under 180°, `.LARGE.` for a
 //!   reflex one and `.EQUAL.` for a straight one;
+//! - a size whose feature is also a datum feature is one `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE`,
+//!   with its `DATUM` as a datum feature has;
 //! - a basic (theoretical) or reference (auxiliary) dimension has a `DESCRIPTIVE_REPRESENTATION_ITEM`
 //!   named `dimensional note` with that word in its value's representation.
 
@@ -251,6 +253,9 @@ pub struct PmiDimension {
     pub qualifier: Option<PmiQualifier>,
     /// Its ISO 286 class, for a dimension toleranced by one in place of deviations.
     pub fit: Option<PmiFit>,
+    /// The letters of the datum a size's feature also establishes: the size is then written as
+    /// one `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE` with its `DATUM`, and frames may name the letters.
+    pub datum: Option<String>,
 }
 
 /// The semantic PMI to write with an export.
@@ -460,72 +465,35 @@ pub fn write_pmi(text: &str, records: &[&Brep], face_ids: &[Vec<u64>], edge_ids:
         datums.insert(&d.label, datum);
     }
 
-    for t in &pmi.tolerances {
-        if t.datums.len() > 3 {
-            return Err(invalid(format!("tolerance `{}` names more than three datums", t.name)));
-        }
-        if t.kind.needs_datums() && t.datums.is_empty() {
-            return Err(invalid(format!("tolerance `{}` ({}) needs a datum", t.name, t.kind.entity())));
-        }
-        if t.kind.takes_no_datums() && !t.datums.is_empty() {
-            return Err(invalid(format!("tolerance `{}` ({}) takes no datum", t.name, t.kind.entity())));
-        }
-        let aspect = out.add(&format!("SHAPE_ASPECT('','',{},.T.)", r(pds)));
-        usages(&mut out, aspect, &t.items)?;
-        let magnitude = out.add(&length(t.value_mm)?);
-        let system = if t.datums.is_empty() {
-            None
-        } else {
-            let mut compartments = Vec::new();
-            for d in &t.datums {
-                let datum = datums
-                    .get(d.label.as_str())
-                    .ok_or_else(|| invalid(format!("tolerance `{}` names datum `{}`, which is not written", t.name, d.label)))?;
-                let modifiers = d.material.map_or("$".to_owned(), |m| format!("(SIMPLE_DATUM_REFERENCE_MODIFIER(.{}.))", m.word()));
-                compartments.push(out.add(&format!("DATUM_REFERENCE_COMPARTMENT('','',{},.F.,{},{modifiers})", r(pds), r(*datum))));
-            }
-            Some(out.add(&format!("DATUM_SYSTEM('','',{},.F.,{})", r(pds), refs(&compartments))))
-        };
-        // A simple instance when its records are one supertype chain (the kind and its datum
-        // reference supertype); otherwise a complex instance, records in alphabetical order.
-        let base = format!("{},'',{},{}", string(&t.name), r(magnitude), r(aspect));
-        let datum_ref = system.map(|system| refs(&[system]));
-        let tolerance = if t.material.is_none() && (datum_ref.is_none() || t.kind.needs_datums()) {
-            let params: Vec<&str> =
-                [Some(base.as_str()), datum_ref.as_deref(), Some(t.kind.own_params())].into_iter().flatten().filter(|p| !p.is_empty()).collect();
-            out.add(&format!("{}({})", t.kind.entity(), params.join(",")))
-        } else {
-            let mut records: Vec<(&str, String)> = vec![("GEOMETRIC_TOLERANCE", base), (t.kind.entity(), t.kind.own_params().to_owned())];
-            if let Some(datum_ref) = datum_ref {
-                records.push(("GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE", datum_ref));
-            }
-            if let Some(m) = t.material {
-                records.push(("GEOMETRIC_TOLERANCE_WITH_MODIFIERS", format!("(.{}.)", m.word())));
-            }
-            records.sort_by(|a, b| a.0.cmp(b.0));
-            let body: String = records.iter().map(|(name, params)| format!("{name}({params})")).collect();
-            out.add(&format!("({body})"))
-        };
-        let form = match t.zone {
-            PmiZone::Width => None,
-            PmiZone::Diameter => Some("cylindrical or circular"),
-            PmiZone::SphericalDiameter => Some("spherical"),
-        };
-        if let Some(form) = form {
-            let form = out.add(&format!("TOLERANCE_ZONE_FORM({})", string(form)));
-            out.add(&format!("TOLERANCE_ZONE('','',{},.F.,({}),{})", r(pds), r(tolerance), r(form)));
-        }
-    }
-
+    // Dimensions before tolerances: a sized feature may establish a datum a frame names.
     for d in &pmi.dimensions {
         let aspect = |out: &mut Lines, items: &[PmiItem]| -> Result<(u64, u64)> {
             let aspect = out.add(&format!("SHAPE_ASPECT('','',{},.T.)", r(pds)));
             Ok((aspect, usages(out, aspect, items)?))
         };
         let (dimension, rep) = match &d.measured {
-            PmiMeasured::Size { size, items } => {
-                let (aspect, rep) = aspect(&mut out, items)?;
-                (out.add(&format!("DIMENSIONAL_SIZE({},{})", r(aspect), string(size.name()))), rep)
+            PmiMeasured::Size { size, items } => match &d.datum {
+                None => {
+                    let (aspect, rep) = aspect(&mut out, items)?;
+                    (out.add(&format!("DIMENSIONAL_SIZE({},{})", r(aspect), string(size.name()))), rep)
+                }
+                // One entity is both the datum feature and the size; its `applies_to` is derived
+                // (itself).
+                Some(label) => {
+                    if label.is_empty() || datums.contains_key(label.as_str()) {
+                        return Err(invalid(format!("datum `{label}` is empty or repeated")));
+                    }
+                    let feature =
+                        out.add(&format!("DIMENSIONAL_SIZE_WITH_DATUM_FEATURE({},'',{},.T.,*,{})", string(label), r(pds), string(size.name())));
+                    let rep = usages(&mut out, feature, items)?;
+                    let datum = out.add(&format!("DATUM({},'',{},.F.,{})", string(label), r(pds), string(label)));
+                    out.add(&format!("SHAPE_ASPECT_RELATIONSHIP('','',{},{})", r(feature), r(datum)));
+                    datums.insert(label, datum);
+                    (feature, rep)
+                }
+            },
+            PmiMeasured::Distance { .. } | PmiMeasured::Angle { .. } if d.datum.is_some() => {
+                return Err(invalid("only a size's feature can establish a datum"));
             }
             PmiMeasured::Distance { from, to } => {
                 let (from, rep) = aspect(&mut out, from)?;
@@ -590,6 +558,63 @@ pub fn write_pmi(text: &str, records: &[&Brep], face_ids: &[Vec<u64>], edge_ids:
             let zone = if fit.deviation == fit.deviation.to_ascii_uppercase() { "hole" } else { "shaft" };
             let class = out.add(&format!("LIMITS_AND_FITS({},'{zone}',{},'')", string(&fit.deviation), string(&fit.grade)));
             out.add(&format!("PLUS_MINUS_TOLERANCE({},{})", r(class), r(dimension)));
+        }
+    }
+
+    for t in &pmi.tolerances {
+        if t.datums.len() > 3 {
+            return Err(invalid(format!("tolerance `{}` names more than three datums", t.name)));
+        }
+        if t.kind.needs_datums() && t.datums.is_empty() {
+            return Err(invalid(format!("tolerance `{}` ({}) needs a datum", t.name, t.kind.entity())));
+        }
+        if t.kind.takes_no_datums() && !t.datums.is_empty() {
+            return Err(invalid(format!("tolerance `{}` ({}) takes no datum", t.name, t.kind.entity())));
+        }
+        let aspect = out.add(&format!("SHAPE_ASPECT('','',{},.T.)", r(pds)));
+        usages(&mut out, aspect, &t.items)?;
+        let magnitude = out.add(&length(t.value_mm)?);
+        let system = if t.datums.is_empty() {
+            None
+        } else {
+            let mut compartments = Vec::new();
+            for d in &t.datums {
+                let datum = datums
+                    .get(d.label.as_str())
+                    .ok_or_else(|| invalid(format!("tolerance `{}` names datum `{}`, which is not written", t.name, d.label)))?;
+                let modifiers = d.material.map_or("$".to_owned(), |m| format!("(SIMPLE_DATUM_REFERENCE_MODIFIER(.{}.))", m.word()));
+                compartments.push(out.add(&format!("DATUM_REFERENCE_COMPARTMENT('','',{},.F.,{},{modifiers})", r(pds), r(*datum))));
+            }
+            Some(out.add(&format!("DATUM_SYSTEM('','',{},.F.,{})", r(pds), refs(&compartments))))
+        };
+        // A simple instance when its records are one supertype chain (the kind and its datum
+        // reference supertype); otherwise a complex instance, records in alphabetical order.
+        let base = format!("{},'',{},{}", string(&t.name), r(magnitude), r(aspect));
+        let datum_ref = system.map(|system| refs(&[system]));
+        let tolerance = if t.material.is_none() && (datum_ref.is_none() || t.kind.needs_datums()) {
+            let params: Vec<&str> =
+                [Some(base.as_str()), datum_ref.as_deref(), Some(t.kind.own_params())].into_iter().flatten().filter(|p| !p.is_empty()).collect();
+            out.add(&format!("{}({})", t.kind.entity(), params.join(",")))
+        } else {
+            let mut records: Vec<(&str, String)> = vec![("GEOMETRIC_TOLERANCE", base), (t.kind.entity(), t.kind.own_params().to_owned())];
+            if let Some(datum_ref) = datum_ref {
+                records.push(("GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE", datum_ref));
+            }
+            if let Some(m) = t.material {
+                records.push(("GEOMETRIC_TOLERANCE_WITH_MODIFIERS", format!("(.{}.)", m.word())));
+            }
+            records.sort_by(|a, b| a.0.cmp(b.0));
+            let body: String = records.iter().map(|(name, params)| format!("{name}({params})")).collect();
+            out.add(&format!("({body})"))
+        };
+        let form = match t.zone {
+            PmiZone::Width => None,
+            PmiZone::Diameter => Some("cylindrical or circular"),
+            PmiZone::SphericalDiameter => Some("spherical"),
+        };
+        if let Some(form) = form {
+            let form = out.add(&format!("TOLERANCE_ZONE_FORM({})", string(form)));
+            out.add(&format!("TOLERANCE_ZONE('','',{},.F.,({}),{})", r(pds), r(tolerance), r(form)));
         }
     }
 
