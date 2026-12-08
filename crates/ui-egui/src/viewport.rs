@@ -623,6 +623,8 @@ pub struct ViewportState {
     pub(crate) occurrence_drag: Option<crate::occurrence_drag::Drag>,
     /// A free part pressed with the right button, turning once the pointer moves.
     pub(crate) occurrence_turn: Option<crate::occurrence_rotate::Turn>,
+    /// Which snaps a part dragged in Assemble mode takes (the mode's snap bar).
+    pub(crate) assemble_snap: crate::assemble_snap::Kinds,
     /// Extrude by pulling a face or profile.
     pub(crate) drag_extrude: crate::drag_extrude::State,
     /// The plane the grid was last drawn on while Preferences ▸ Grid follows the view is on
@@ -13830,6 +13832,12 @@ fn origin_hidden_by_body(app: &SolveApp, proj: &Proj, feedback: Option<&egui::Co
 /// Screen-space dots: the origin point, and hovered or selected body vertices.
 fn points_2d(app: &SolveApp, painter: &egui::Painter, proj: &Proj, navigating: bool) {
     crate::snap_wake::draw(app, painter, proj);
+    // The point a part dragged in Assemble mode snapped to.
+    if let Some(snapped) = app.viewport.occurrence_drag.as_ref().and_then(|d| d.snapped)
+        && let Some(c) = proj.to_screen(snapped.at)
+    {
+        crate::snap_wake::glyph(painter, c, snapped.kind);
+    }
     let t = Tokens::get();
     // An Origin point whose Browser row is under the pointer: lit like a hovered dot, and drawn
     // for the hover only when it is hidden (#15658).

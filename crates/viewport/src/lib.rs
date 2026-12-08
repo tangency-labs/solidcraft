@@ -23,6 +23,7 @@ mod footprint;
 pub mod grid;
 pub mod hatch;
 mod pick;
+pub mod point_snap;
 mod raster;
 mod scene;
 pub mod surface;

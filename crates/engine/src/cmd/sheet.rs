@@ -2758,30 +2758,9 @@ fn export_bend_table(s: &mut Session, p: &Value) -> Result<Value> {
 mod tests;
 
 #[cfg(test)]
-#[path = "sheet_batch_cuts_tests.rs"]
-mod batch_cuts_tests;
-
-#[cfg(test)]
 #[path = "sheet_convert_tests.rs"]
 mod convert_tests;
 
 #[cfg(test)]
 #[path = "sheet_dxf_tests.rs"]
 mod dxf_tests;
-
-#[cfg(test)]
-#[path = "sheet_face_names_tests.rs"]
-mod face_names_tests;
-
-#[cfg(test)]
-#[path = "sheet_parity_tests.rs"]
-mod parity_tests;
-#[cfg(test)]
-#[path = "sheet_surface_jog_tests.rs"]
-mod surface_jog_tests;
-#[cfg(test)]
-#[path = "sheet_surface_tab_tests.rs"]
-mod surface_tab_tests;
-#[cfg(test)]
-#[path = "sheet_upgrade_tests.rs"]
-mod upgrade_tests;

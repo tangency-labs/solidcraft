@@ -64,6 +64,7 @@ pub use design::large_file_text;
 pub use design::read_container_bytes;
 pub use design::read_design_file;
 pub use design::read_design_file_once;
+pub use design::read_design_file_to_show;
 pub use design::read_design_geometry;
 pub use design::read_design_link_paths;
 pub use design::read_design_link_paths_bytes;

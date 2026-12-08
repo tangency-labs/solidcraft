@@ -12,6 +12,7 @@ mod placed_mesh;
 mod placement_reuse;
 
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
@@ -2250,6 +2251,8 @@ struct CachedEval<S> {
     state: S,
     /// Built under `Validation::Off` with its steps recorded ([`UncheckedBuild`]).
     unchecked: Option<Arc<UncheckedBuild>>,
+    /// The kernel families it used ([`FeatureResult::results`]).
+    results: Option<kernel::result_versions::Used>,
 }
 
 /// A feature a live preview built under `Validation::Off` with its steps recorded
@@ -2597,6 +2600,7 @@ impl<S> CachedEval<S> {
             ms: self.ms,
             state,
             unchecked: self.unchecked.clone(),
+            results: self.results,
         }
     }
 }
@@ -3091,6 +3095,11 @@ pub struct FeatureResult {
     pub stale: bool,
     #[serde(skip)]
     pub(crate) fingerprint: u64,
+    /// The kernel families evaluating it used, which its saved result keeps as its tag
+    /// ([`kernel::result_versions`]). `None` when that is not known: taken from a saved model that
+    /// kept no tag, or from a preview's build.
+    #[serde(skip)]
+    pub(crate) results: Option<kernel::result_versions::Used>,
     /// Taken from a saved model that did not keep this feature's state (#3220): `state` only
     /// stands in for it until [`Model::evaluate`] evaluates the feature again, which
     /// [`Model::adopt`] does before the model is used.
@@ -9268,6 +9277,7 @@ impl Model {
                         skipped: true,
                         stale: false,
                         fingerprint: fp,
+                        results: Some(kernel::result_versions::Used::default()),
                         unkept: false,
                         unkept_error: false,
                         state: state.clone(),
@@ -9306,6 +9316,7 @@ impl Model {
                         skipped: false,
                         stale: false,
                         fingerprint: fp,
+                        results: Some(kernel::result_versions::Used::default()),
                         unkept: false,
                         unkept_error: false,
                         state: state.clone(),
@@ -9367,6 +9378,7 @@ impl Model {
                                 ms: r.ms,
                                 state: r.state.clone(),
                                 unchecked: r.unchecked.clone(),
+                                results: r.results,
                             },
                             r.state.added_bytes(&state),
                         );
@@ -9432,6 +9444,7 @@ impl Model {
                         skipped: false,
                         stale: false,
                         fingerprint: fp,
+                        results: c.results,
                         unkept: false,
                         unkept_error: false,
                         state: state.clone(),
@@ -9529,6 +9542,7 @@ impl Model {
                                 ms: r.ms,
                                 state: next.clone(),
                                 unchecked: None,
+                                results: None,
                             };
                             // Held while a check before it, or its own, runs.
                             let entry = CacheEntry { key: key.whole, feature: f.id, bytes: next.added_bytes(&state), whole, change: None };
@@ -9553,6 +9567,7 @@ impl Model {
                             skipped: false,
                             stale: false,
                             fingerprint: fp,
+                            results: None,
                             unkept: false,
                             unkept_error: false,
                             state: state.clone(),
@@ -9629,6 +9644,7 @@ impl Model {
                 let before = state.clone();
                 // A kernel call that failed before this feature is not its failure.
                 kernel::failure::clear();
+                let _ = kernel::result_versions::take_used();
                 let t0 = now();
                 let (mut next, cached, prefetched_change) = match (reused, prefetched_use) {
                     (Some((next, c)), _) => {
@@ -9874,6 +9890,11 @@ impl Model {
                     (None, Some(x)) => x.ms,
                     (None, None) => t0.elapsed().as_secs_f64() * 1000.0,
                 };
+                // What it used, as the evaluation that made it did when it was taken from one.
+                let results = match &cached {
+                    Some(c) => c.results,
+                    None => Some(kernel::result_versions::take_used()),
+                };
                 let internal = matches!(r, Err(kernel::KernelError::Internal(_)));
                 // What it changed, when that is only what it read: kept for whatever the rest of the
                 // model holds, and its bodies are known by what it read.
@@ -10014,6 +10035,7 @@ impl Model {
                         ms,
                         state: state.clone(),
                         unchecked: unchecked.clone(),
+                        results,
                     };
                     // (a change is made again on other bodies: never a build to take unchecked)
                     let change =
@@ -10048,6 +10070,7 @@ impl Model {
                     skipped: false,
                     stale: false,
                     fingerprint: fp,
+                    results,
                     unkept: false,
                     unkept_error: false,
                     state: state.clone(),
@@ -19917,7 +19940,7 @@ fn rotate(groups: &[Vec<kernel::PathSeg>], k: usize) -> Vec<kernel::PathSeg> {
 /// The point of the record curve `c` on `[t0, t1]` nearest `p`, and the parameter there: the
 /// curve sampled and the nearest sample's piece narrowed.
 fn closest_on_curve(c: &solidcraft_kernel::api::record::brep::Curve, [t0, t1]: [f64; 2], p: Vec3) -> Option<(f64, Vec3)> {
-    let eval = solidcraft_kernel::services::brep::eval::CurveEval::new(c).ok()?;
+    let eval = solidcraft_kernel::record_eval().curve(c).ok()?;
     /// Samples along the curve to find the nearest piece.
     const SAMPLES: usize = 64;
     let step = (t1 - t0) / SAMPLES as f64;

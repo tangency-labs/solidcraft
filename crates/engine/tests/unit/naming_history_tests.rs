@@ -992,7 +992,7 @@ fn grooved_disc() -> Value {
 /// lie, so every fresh evaluation gives each face the same name.
 #[test]
 fn split_pieces_keep_their_numbers_across_evaluations() {
-    let torus: Value = serde_json::from_str(include_str!("../../../examples/regressions/closed_sweep_torus_cut.json")).unwrap();
+    let torus: Value = serde_json::from_str(include_str!("../../../../examples/regressions/closed_sweep_torus_cut.json")).unwrap();
     for (script, pieces) in [(torus, false), (grooved_disc(), true)] {
         let mut s = Session::default();
         s.run_script(&script).unwrap();
@@ -1085,7 +1085,8 @@ fn lid_round_at(script: &Value, edge_name: &str, pick: [f64; 3]) -> Value {
 /// lid's centre of mass at z 20.347; at the bottom edge they are at z 40.8 - 22.21 = 18.59.
 #[test]
 fn a_round_saved_on_a_start_offset_caps_edge_stays_on_the_edge_it_was_picked_on() {
-    let script: Value = serde_json::from_str(include_str!("../../../examples/regressions/fillet_saved_on_start_offset_lid_top_edge.json")).unwrap();
+    let script: Value =
+        serde_json::from_str(include_str!("../../../../examples/regressions/fillet_saved_on_start_offset_lid_top_edge.json")).unwrap();
     let at_z = |zs: &[f64], z: f64| zs.iter().all(|c| (c - z).abs() < 5e-3);
     let (com, cylinders) = lid_rounds(&script, &[]);
     assert!((com - 20.347).abs() < 1e-3, "centre of mass z {com}");
@@ -1125,7 +1126,7 @@ fn a_round_saved_on_a_start_offset_caps_edge_stays_on_the_edge_it_was_picked_on(
 /// #23819: a placement of another body cannot change which saved lid edge is rounded.
 #[test]
 fn an_unrelated_body_mirror_does_not_disable_a_saved_rounds_repick() {
-    let base: Value = serde_json::from_str(include_str!("../../../examples/regressions/fillet_saved_on_start_offset_lid_top_edge.json")).unwrap();
+    let base: Value = serde_json::from_str(include_str!("../../../../examples/regressions/fillet_saved_on_start_offset_lid_top_edge.json")).unwrap();
     let (expected, _) = lid_rounds(&base, &[]);
     for before in [44, 45] {
         let mut script = base.clone();
@@ -1154,7 +1155,7 @@ fn an_unrelated_body_mirror_does_not_disable_a_saved_rounds_repick() {
 /// A placement of the picked body still overrides a saved box that happens not to change.
 #[test]
 fn the_lids_own_move_still_disables_a_saved_rounds_repick() {
-    let base: Value = serde_json::from_str(include_str!("../../../examples/regressions/fillet_saved_on_start_offset_lid_top_edge.json")).unwrap();
+    let base: Value = serde_json::from_str(include_str!("../../../../examples/regressions/fillet_saved_on_start_offset_lid_top_edge.json")).unwrap();
     let (expected, _) = lid_rounds(&base, &[]);
     let mut turned = lid_round_at(&base, "F44:side:l1|F44:top#2", [0.0, -37.1, 23.4]);
     let commands = turned["commands"].as_array_mut().unwrap();

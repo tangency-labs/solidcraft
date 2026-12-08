@@ -1079,21 +1079,27 @@ fn taper_envelope(t: &ThreadInfo, groove: &ThreadGroove, radius: f64, ends: [End
 }
 
 /// The groove with what runs past a shoulder's plane taken off ([`End::Shoulder`]), so cutting it
-/// leaves the shoulder whole.
-fn trim_at_shoulders(mut tool: Body, axis: Vec3, ends: [End; 2], face: (f64, f64), k: UnitVec3) -> Result<Body> {
-    for (end, at, keep_positive) in [(ends[0], face.0, true), (ends[1], face.1, false)] {
+/// leaves the shoulder whole. Both shoulders' planes are cut in one boolean (the slab between
+/// them), not one boolean each.
+fn trim_at_shoulders(tool: Body, axis: Vec3, ends: [End; 2], face: (f64, f64), k: UnitVec3) -> Result<Body> {
+    // Each plane's normal points away from the side kept: back along the axis at the face's
+    // start, on along it at its end.
+    let mut planes = Vec::with_capacity(2);
+    for (end, at, away) in [(ends[0], face.0, -*k), (ends[1], face.1, *k)] {
         if end != End::Shoulder {
             continue;
         }
-        let plane = Plane::from_normal(axis + k * at, *k).ok_or_else(|| DocError::Invalid("thread axis".into()))?;
-        // An error of the cut, like the kernel's own: `cut` then falls back to the square stop.
-        let missed = || kernel::KernelError::Failed("the thread's groove misses its face".into());
-        let kept = kernel::half_space(&tool, &plane, keep_positive)?.0;
-        #[cfg(test)]
-        let kept = kept.filter(|_| !tests::EMPTY_TRIM.get());
-        tool = kept.ok_or_else(missed)?;
+        planes.push(Plane::from_normal(axis + k * at, away).ok_or_else(|| DocError::Invalid("thread axis".into()))?);
     }
-    Ok(tool)
+    if planes.is_empty() {
+        return Ok(tool);
+    }
+    // An error of the cut, like the kernel's own: `cut` then falls back to the square stop.
+    let missed = || kernel::KernelError::Failed("the thread's groove misses its face".into());
+    let kept = kernel::behind_planes(&tool, &planes)?.0;
+    #[cfg(test)]
+    let kept = kept.filter(|_| !tests::EMPTY_TRIM.get());
+    Ok(kept.ok_or_else(missed)?)
 }
 
 /// Evaluate a thread feature: a cosmetic thread is listed in the model's threads, a modelled
