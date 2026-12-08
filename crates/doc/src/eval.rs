@@ -13820,25 +13820,8 @@ impl PickLines {
             cost_tests::count(|c| c.pick_samplings += 1);
             self.0.insert(i, (bits, body.edge_polylines(tol).ok()));
         }
-        nearest_on_lines(self.0.get(&i)?.1.as_deref()?, p)
+        Body::nearest_edge_on_lines(self.0.get(&i)?.1.as_deref()?, p)
     }
-}
-
-/// The edge nearest `p` among `edges` and its distance, scanned as [`Body::nearest_edge`] scans
-/// its polylines: edges in order, each segment's distance, only a strictly nearer one replacing it.
-fn nearest_on_lines(edges: &[Vec<Vec3>], p: Vec3) -> Option<(usize, f64)> {
-    let mut best: Option<(usize, f64)> = None;
-    for (index, points) in edges.iter().enumerate() {
-        for w in points.windows(2) {
-            if let [a, b] = w {
-                let d = p.dist_to_segment(*a, *b);
-                if best.is_none_or(|(_, bd)| d < bd) {
-                    best = Some((index, d));
-                }
-            }
-        }
-    }
-    best
 }
 
 /// Edge reference points re-found on the body, preserving each kept pick's index in `pts`: points
