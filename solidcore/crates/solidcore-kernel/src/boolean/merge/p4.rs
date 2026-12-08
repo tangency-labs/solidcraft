@@ -1310,10 +1310,13 @@ fn far_from_hull(
 /// where an operand thins to a knife within the tolerance, its bottom and top faces meet the
 /// other operand along two such edges.
 ///
-/// Only edges with a face count: a wire edge bounds no region, and a mark on it would have no
-/// partner. Before the bound is proved, a candidate is passed over when `e`'s point at the
-/// middle of its interval lies clearly outside the box that holds the candidate's curve
-/// ([`far_from_hull`]), so that, for one, the two arcs of a split circle cost no bound.
+/// Only edges with a face count, and none of `e`'s: a wire edge bounds no region, and a mark on it
+/// would have no partner; two edges of one face at one place are the two sides of a sliver of that
+/// face, not a knife, whose two edges bound faces of their own (fenced, such a sliver where two
+/// rounds are mitred on a sphere made the rounds fail with no room). Before the bound is proved, a
+/// candidate is passed over when `e`'s point at the middle of its interval lies clearly outside the
+/// box that holds the candidate's curve ([`far_from_hull`]), so that, for one, the two arcs of a
+/// split circle cost no bound.
 ///
 /// # Errors
 ///
@@ -1331,6 +1334,7 @@ fn edges_beside(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Vec<EdgeId>> {
     if start == end {
         return Ok(beside);
     }
+    let faces = edge::faces(b, e, None)?;
     for candidate in vertex::edges(b, *start, None)? {
         if candidate == e || beside.contains(&candidate) {
             continue;
@@ -1339,7 +1343,8 @@ fn edges_beside(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Vec<EdgeId>> {
         if !(candidate_ends.contains(&Some(*start)) && candidate_ends.contains(&Some(*end))) {
             continue;
         }
-        if edge::faces(b, candidate, None)?.is_empty() {
+        let candidate_faces = edge::faces(b, candidate, None)?;
+        if candidate_faces.is_empty() || candidate_faces.iter().any(|f| faces.contains(f)) {
             continue;
         }
         let other = b.edge(candidate)?;

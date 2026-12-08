@@ -191,18 +191,19 @@ reads its void flag.
 
 A sector whose faces coincide is the coincident case of §5.
 
-**Two edges at one place.** An operand can hold two edges between the same two vertices, each with a
-face, proved within the sum of their tolerances (`edges_beside`, `merge/p4.rs`): where it thins to a
-knife within the tolerance, or where it touches itself along edges never glued into one. A loft that
-comes down tangent to an insert's floor meets the round of a bin's pocket corner along the edge of
-the insert's bottom and along the edge of its top, 1.66e-5 apart against 2e-5. The relation step
-mates the other operand's edge with one of them only (`mate_stands_beside`), so the radial sector
-read at that common edge holds the faces of one edge and misses those of the other: the sector of
-the knife's bottom faces put the bin's wall, which rises above the knife, in the insert's material.
-In a union, difference or intersection that radial sector classifies no face; the face is classified
-at another of its common edges, or by a point (§4.3), and stays unclassified where every point it
-tries is on the boundary. The coincident-face case of §5 at such an edge is unchanged. The edge left
-unmated lies on the other operand's boundary too, so it stops the flood as a common edge does
+**Two edges at one place.** An operand can hold two edges between the same two vertices, each with
+faces of its own, proved within the sum of their tolerances (`edges_beside`, `merge/p4.rs`): where
+it thins to a knife within the tolerance, or where it touches itself along edges never glued into
+one. Two edges of one face are the sides of a sliver of it and do not count. A loft that comes down
+tangent to an insert's floor meets the round of a bin's pocket corner along the edge of the insert's
+bottom and along the edge of its top, 1.66e-5 apart against 2e-5. The relation step mates the other
+operand's edge with one of them only (`mate_stands_beside`), so the radial sector read at that
+common edge holds the faces of one edge and misses those of the other: the sector of the knife's
+bottom faces put the bin's wall, which rises above the knife, in the insert's material. In a union,
+difference or intersection that radial sector classifies no face; the face is classified at another
+of its common edges, or by a point (§4.3), and stays unclassified where every point it tries is on
+the boundary. The coincident-face case of §5 at such an edge is unchanged. The edge left unmated
+lies on the other operand's boundary too, so it stops the flood as a common edge does
 (`mark_edges_beside_common`): the flood from the insert's bottom inside the bin's corner otherwise
 went on across it to the insert's top and side, outside the bin, and the union deleted them. Last,
 before the other operand's faces are copied, the faces kept on the two sides of such a place are
