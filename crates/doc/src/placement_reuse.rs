@@ -327,7 +327,8 @@ fn local_pattern_kind(doc: &Document, before: &ModelState, components: &HashMap<
             start: _,
             start_fraction: _,
             follow_frame: _,
-            // Reads only where the patterned bodies sit, which the caller requires to be local.
+            // Bodies: where they sit, which the caller requires to be local. Features: their
+            // tools, which `local_replayed_features` requires to be local (#18476).
             from_seed: _,
             skip: _,
             skip_members: _,
