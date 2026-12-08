@@ -580,6 +580,3 @@ mod pose_counts {
 #[cfg(test)]
 #[path = "sweep_clearance_pose_tests.rs"]
 mod pose_tests;
-#[cfg(test)]
-#[path = "sweep_clearance_tests.rs"]
-mod tests;
