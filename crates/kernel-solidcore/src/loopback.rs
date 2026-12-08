@@ -171,7 +171,9 @@ impl LoopbackKernel {
     fn hold_made(body: Body) -> Arc<dyn HeldBody> {
         let made = unhold(body);
         let Loopback { body: form } = Loopback::of(&made);
-        Arc::new(Loopback { body: Body { rounds: made.rounds, splits: made.splits, regularization_protected: made.regularization_protected, ..form } })
+        Arc::new(Loopback {
+            body: Body { rounds: made.rounds, splits: made.splits, regularization_protected: made.regularization_protected, ..form },
+        })
     }
 }
 
