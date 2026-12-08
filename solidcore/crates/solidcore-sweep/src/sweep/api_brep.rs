@@ -285,6 +285,12 @@ fn rotational_sweep(
     // Sweep copies of the inputs: CreateRotationalSweep consumes the curves.
     let curve_copies = copy_curves_for_consuming_sweep(k, curves_to_sweep)?;
 
+    // The primitive's full-turn dispatch precedes its partial-turn axis checks.
+    // A crossing axial section otherwise becomes an annulus, silently losing its centre.
+    if angle_deg >= 359.99999 {
+        super::screw::refuse_overlapping_revolution(&curve_copies, base_pt, axis)?;
+    }
+
     let mut curve_copies: Vec<Option<Curve>> = curve_copies.into_iter().map(Some).collect();
     build(k, |pc, model| match feature_scale {
         Some(scale) => pc.create_partial_rotational_sweep_at_scale(
@@ -878,6 +884,10 @@ pub fn create_rotational_sweep_with_repetitions(
     // Sweep copies of the inputs: CreateRotationalSweep consumes the curves.
     let curve_copies = copy_curves_for_consuming_sweep(k, curves_to_sweep)?;
 
+    if angle_deg >= 359.99999 {
+        super::screw::refuse_overlapping_revolution(&curve_copies, base_pt, axis)?;
+    }
+
     let mut curve_copies: Vec<Option<Curve>> = curve_copies.into_iter().map(Some).collect();
     build(k, |pc, model| {
         pc.create_partial_rotational_sweep(
@@ -1346,6 +1356,8 @@ fn sweep_curves(
 mod tests {
     use super::*;
     use crate::curve::hermite_curve::HermiteCurve;
+    use crate::error::curve::{BaseCurveMethod, CurveFailure};
+    use crate::error::topology::TopologyFailure;
     use crate::geom::axis2_placement::Axis2Placement;
     use crate::geom::geom_utility::p2::ContinuityType;
     use crate::math::det;
@@ -1413,11 +1425,29 @@ mod tests {
             assert!(p.length() < radius - tolerance, "{p:?} inside the circle");
         }
         let e = create_linear_sweep(&mut k, &ok, z, 10.0, true).expect_err("no cap");
-        assert_eq!(e.sm_status(), Some(1001), "{e:?}");
+        assert_eq!(
+            e.topology_failure(),
+            Some(&TopologyFailure::NoPlaneThroughCurves {
+                class: crate::error::ErrorKind::InvalidInput
+            })
+        );
+        assert_eq!(
+            e.root_cause().topology_failure(),
+            Some(&TopologyFailure::LoopWithoutNormal)
+        );
         // no profile curves and caps: no cap can be made either; upstream returned a
         // successful empty sweep, the fork returns the cap's failure (the same `SER`)
         let e = create_linear_sweep(&mut k, &[], z, 10.0, true).expect_err("empty sweep");
-        assert_eq!(e.sm_status(), Some(1001), "{e:?}");
+        assert_eq!(
+            e.topology_failure(),
+            Some(&TopologyFailure::NoPlaneThroughCurves {
+                class: crate::error::ErrorKind::InvalidInput
+            })
+        );
+        assert_eq!(
+            e.root_cause().topology_failure(),
+            Some(&TopologyFailure::NoCurveGiven)
+        );
         assert!(invalid(&create_linear_sweep(
             &mut k,
             &[Some(&c), None],
@@ -1454,7 +1484,12 @@ mod tests {
         // SM_ERR of the Hermite curve's base Copy, before the later NULL is seen
         let err =
             create_rotational_sweep(&mut k, &[Some(&h), None], o, z, 90.0, false).unwrap_err();
-        assert_eq!(err.upstream_status(), Some(crate::error::SM_ERR), "{err:?}");
+        assert_eq!(
+            err.curve_failure(),
+            Some(&CurveFailure::BaseCurveMethod {
+                method: BaseCurveMethod::Copy
+            })
+        );
         assert!(invalid(&create_taper_extrude(
             &mut k,
             &[],
@@ -1493,7 +1528,6 @@ mod tests {
             create_linear_sweep_with_repetitions(&mut k, &ok, z, 5.0, 0, true).is_err_and(|e| {
                 e.primitive_failure()
                     == Some(&crate::error::primitive::PrimitiveFailure::CappedSweepNoRepetition)
-                    && e.upstream_status() == Some(crate::error::SM_ERR)
                     && e.kind() == crate::error::ErrorKind::InvalidInput
             })
         );
@@ -1549,7 +1583,13 @@ mod tests {
         // circle's failure (c8f6a31, `CreatePipeSweep`'s `SER( SmCircle::CreateCanonical(
         // *pContext, sPlace, dPipeRadius, pCircle, &sDomain ) )`)
         let e = create_pipe_sweep(&mut k, f64::NAN, Some(&p), false).expect_err("nan pipe");
-        assert_eq!(e.sm_status(), Some(1001), "{e:?}");
+        assert!(
+            matches!(
+                e.curve_failure(),
+                Some(CurveFailure::RadiusNotPositive { radius }) if radius.is_nan()
+            ),
+            "{e:?}"
+        );
         let b = create_pipe_sweep(&mut k, 1.0, Some(&p), false).expect("pipe");
         assert_eq!(b.face_list().len(), 1);
         let capped = create_pipe_sweep(&mut k, 1.0, Some(&p), true).expect("capped pipe");

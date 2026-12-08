@@ -234,6 +234,7 @@ impl Walk<'_, '_> {
                                 mesh: None,
                                 copy_of: Some(original),
                                 sheet: u.record.sheet,
+                                unchecked_faces: Vec::new(),
                             },
                             None => {
                                 self.first.insert(i, at);

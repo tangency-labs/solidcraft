@@ -59,7 +59,7 @@ use crate::surface::side::BoxSide;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::{p1 as eu, p3 as eu3};
 use crate::topology::{edge, loopuse, Brep, EdgeuseId, FaceId, FaceuseId};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 mod net;
 mod opening;
@@ -2163,6 +2163,7 @@ fn quadric_net_piece(
     quadric: &Implicit,
     net: &net::Net,
     guess: &std::cell::Cell<Option<[f64; 2]>>,
+    boundary_sides: &std::cell::Cell<Option<[bool; 4]>>,
 ) -> Result<PieceBound> {
     // the point and tangent (the point's rate) and their rates, over the piece and at its
     // middle
@@ -2172,7 +2173,15 @@ fn quadric_net_piece(
         t: [t.x.v, t.y.v, t.z.v],
         t_rate: [t.x.d, t.y.d, t.z.d],
     };
-    let found = net::section_quadric_meets(net, quadric, &moving(over), &moving(mid), dt, guess)?;
+    let found = net::section_quadric_meets(
+        net,
+        quadric,
+        &moving(over),
+        &moving(mid),
+        dt,
+        guess,
+        boundary_sides,
+    )?;
     Ok(match found {
         Some((upper, lower)) => PieceBound::Value {
             upper,
@@ -2457,13 +2466,44 @@ fn exact_bits(c: &Exact) -> Option<Vec<u64>> {
 /// rather than bounding the edge again, the same function of the same curve, so the same
 /// bits. Kept by the operation (the offset executive, from its local surfaces being set
 /// until its relations are cleared), never across operations.
+///
+/// (not in the fork, solidcraft#18252) With them, the edges and vertices of the recesses the
+/// move covers (`covered_recess`): a moved face's edges with such a recess, and their ends,
+/// have no image, so they ask for no reach.
 #[derive(Debug, Clone, Default)]
-pub struct EdgeBounds(BTreeMap<(crate::topology::EdgeId, EdgeQuantity), EdgeBound>);
+pub struct EdgeBounds {
+    held: BTreeMap<(crate::topology::EdgeId, EdgeQuantity), EdgeBound>,
+    covered_edges: BTreeSet<crate::topology::EdgeId>,
+    covered_vertices: BTreeSet<crate::topology::VertexId>,
+}
 
 impl EdgeBounds {
-    /// Forgets every bound.
+    /// Forgets every bound and every covered edge and vertex.
     pub fn clear(&mut self) {
-        self.0.clear();
+        self.held.clear();
+        self.covered_edges.clear();
+        self.covered_vertices.clear();
+    }
+
+    /// (solidcraft#18252) Notes `edges` and `vertices` as covered by the move: they have no
+    /// image and ask for no reach.
+    pub(super) fn cover(
+        &mut self,
+        edges: impl IntoIterator<Item = crate::topology::EdgeId>,
+        vertices: impl IntoIterator<Item = crate::topology::VertexId>,
+    ) {
+        self.covered_edges.extend(edges);
+        self.covered_vertices.extend(vertices);
+    }
+
+    /// Whether edge `e` is covered by the move ([`Self::cover`]).
+    fn covers_edge(&self, e: crate::topology::EdgeId) -> bool {
+        self.covered_edges.contains(&e)
+    }
+
+    /// Whether vertex `v` is covered by the move ([`Self::cover`]).
+    fn covers_vertex(&self, v: crate::topology::VertexId) -> bool {
+        self.covered_vertices.contains(&v)
     }
 }
 
@@ -2471,7 +2511,7 @@ impl EdgeBounds {
 impl EdgeBounds {
     /// How many bounds are held.
     pub(super) fn held(&self) -> usize {
-        self.0.len()
+        self.held.len()
     }
 
     /// Holds a bound for edge `e` (its shift by no face, on no inputs).
@@ -2480,7 +2520,7 @@ impl EdgeBounds {
             on: Vec::new(),
             bound: None,
         };
-        self.0.insert((e, EdgeQuantity::Shift(None)), bound);
+        self.held.insert((e, EdgeQuantity::Shift(None)), bound);
     }
 }
 
@@ -2608,13 +2648,13 @@ fn edge_interval_maximum_to(
     };
     let mut on = bound_inputs(&cn, interval, tolerance, surfaces);
     on.push(u64::from(slack == Slack::Attained));
-    if let Some(found) = bounds.0.get(&(e, of)) {
+    if let Some(found) = bounds.held.get(&(e, of)) {
         if found.on == on {
             return Ok(found.bound);
         }
     }
     let bound = interval_maximum(&cn, interval, f, tolerance, slack)?;
-    bounds.0.insert((e, of), EdgeBound { on, bound });
+    bounds.held.insert((e, of), EdgeBound { on, bound });
     Ok(bound)
 }
 
@@ -3157,13 +3197,43 @@ fn kept_straight_edge_corner(
 /// [`OffsetFailure::ReachUncertified`] as above; [`SolidError::InvalidInput`] for a
 /// vanishing plane normal; those of the exact classes' proof ([`implicit::lies_on`]) and
 /// of the Bézier extraction; a cancel; [`SolidError::NotFound`] for a dangling id.
-#[allow(clippy::too_many_lines)] // the edges' and the corners' bounds
 pub fn local_extension_reach(
     k: &Kernel,
     b: &Brep,
     faceuse: FaceuseId,
     moved: &[(FaceId, &Surface)],
     kept: &[(FaceId, &Surface)],
+    tangency_tol_radians: f64,
+    bounds: &mut EdgeBounds,
+) -> Result<Option<LocalReach>> {
+    local_extension_reach_across(
+        k,
+        b,
+        faceuse,
+        moved,
+        kept,
+        &[],
+        tangency_tol_radians,
+        bounds,
+    )
+}
+
+/// [`local_extension_reach`] where the move leaves out the faces `bands` (each with its two
+/// neighbours: a band the move closes, `set_eliminated_bands`): across an edge onto such a
+/// band, the surface met is the band's other neighbour's, which the face's new surface meets
+/// directly once the band is gone (solidcraft#19904).
+///
+/// # Errors
+///
+/// Those of [`local_extension_reach`].
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)] // the edges' and the corners' bounds
+pub fn local_extension_reach_across(
+    k: &Kernel,
+    b: &Brep,
+    faceuse: FaceuseId,
+    moved: &[(FaceId, &Surface)],
+    kept: &[(FaceId, &Surface)],
+    bands: &[(FaceId, [FaceId; 2])],
     tangency_tol_radians: f64,
     bounds: &mut EdgeBounds,
 ) -> Result<Option<LocalReach>> {
@@ -3235,6 +3305,8 @@ pub fn local_extension_reach(
                 Some(vu) => crate::topology::vertexuse::vertex(b, vu)?,
                 None => None,
             };
+            // (solidcraft#18252) a corner of a recess the move covers has no image
+            let start = start.filter(|v| !bounds.covers_vertex(*v));
             if let Some(vertex) = start {
                 let at = Corner {
                     vertex,
@@ -3262,9 +3334,17 @@ pub fn local_extension_reach(
                 Some(r) => eu::face(b, r)?,
                 None => None,
             };
+            // across a band the move leaves out, the face beyond it
+            let other_face = match bands.iter().find(|(g, _)| Some(*g) == other_face) {
+                Some(&(_, [x, y])) if Some(x) == own_face => Some(y),
+                Some(&(_, [x, _])) => Some(x),
+                None => other_face,
+            };
             let other_moved = radial.is_some() && is_moved(other_face);
-            // where both surfaces stay they meet at the edge: nothing to reach
-            if !(own_moved || other_moved) {
+            // where both surfaces stay they meet at the edge: nothing to reach; (solidcraft#18252)
+            // nor at an edge between a moved face and a recess the move covers, which has no
+            // image
+            if !(own_moved || other_moved) || bounds.covers_edge(e) {
                 continue;
             }
             let own = class_of(b, own_face)?;
@@ -3451,8 +3531,9 @@ pub fn local_extension_reach(
                 }
                 (Exact::Quadric(q), Exact::Net(n)) | (Exact::Net(n), Exact::Quadric(q)) => {
                     let guess = std::cell::Cell::new(None);
+                    let boundary_sides = std::cell::Cell::new(None);
                     let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
-                        quadric_net_piece(over, mid, dt, q, n, &guess)
+                        quadric_net_piece(over, mid, dt, q, n, &guess, &boundary_sides)
                     };
                     // recorded under the quadric's bits and the net's ([`net::Net::bits`]),
                     // the same from either face: the second face takes the first's bound

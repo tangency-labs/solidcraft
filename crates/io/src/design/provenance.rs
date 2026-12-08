@@ -1499,7 +1499,7 @@ mod tests {
         let mut doc = Document::new("Plate");
         doc.add_feature(
             solidcraft_doc::FeatureKind::Box {
-                corner: solidcraft_doc::point_expr(solidcraft_kernel::api::record::Vec3::ZERO),
+                corner: solidcraft_doc::point_expr(cad_values::Vec3::ZERO),
                 length: "10".into(),
                 width: "20".into(),
                 height: "5".into(),
@@ -1530,6 +1530,17 @@ mod tests {
         let (read, model) = crate::read_design_with_model(&signed).unwrap();
         assert!(model.is_none(), "a signed design is evaluated from its timeline");
         assert_eq!(read.name, "Plate");
+        // Read for opening, its cache is given only to show while the design is evaluated.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("signed.sc");
+        std::fs::write(&path, &signed).unwrap();
+        let file = crate::read_design_file_once(&path.to_string_lossy(), None::<fn(crate::DesignPreview)>, false).unwrap();
+        assert!(file.signed && file.model.is_none() && file.stale.is_none());
+        assert_eq!(file.shown.map(|m| m.bodies.len()), Some(saved.bodies.len()), "shown as saved");
+        let path = dir.path().join("unsigned.sc");
+        std::fs::write(&path, &unsigned).unwrap();
+        let file = crate::read_design_file_once(&path.to_string_lossy(), None::<fn(crate::DesignPreview)>, false).unwrap();
+        assert!(file.model.is_some() && file.shown.is_none());
     }
 
     #[test]
