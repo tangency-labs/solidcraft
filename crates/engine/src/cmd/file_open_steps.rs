@@ -93,9 +93,11 @@ impl OpenSteps {
         let which = super::super::component_link::LinkedRead::read(p, "doc.open")?;
         let linked = super::super::component_link::read_left_out_bodies(&mut doc, Some(path), validation, which);
         // A cache another build computed is shown while the design is evaluated, as `doc.open`
-        // gives it; never for a signed file, whose signature does not cover a cache.
+        // gives it; for a signed file, whose signature does not cover a cache, the cache it keeps
+        // is only shown so.
+        let shown = file_stale.as_ref().filter(|_| !file.signed && !reused).or(file.shown.as_ref());
         let provisional =
-            file_stale.as_ref().filter(|_| !file.signed && !reused).and_then(|stale| Session::provisional_from(doc.clone(), stale)).map(
+            shown.and_then(|stale| Session::provisional_from(doc.clone(), stale)).map(
                 |provisional| {
                     let mut provisional = provisional.located_with(Some(path), chain.clone());
                     provisional.disk = disk;
