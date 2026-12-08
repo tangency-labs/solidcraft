@@ -35,9 +35,10 @@
 //! intersection's is by `1 / (a d)`.
 //!
 //! **Which mitres take it** is read off the two rounds' definitions before anything is
-//! solved ([`section_pair`]): circular sections of one constant radius, one plane among
-//! their faces, and each one's other face a plane or an extrusion square to it. Cylinders
-//! keep their plane conic ([`super::exact_mitre_curve`]), every other pair its trace.
+//! solved ([`section_pair`]): constant-radius circular or G^n sections of matching order
+//! and thumbweight, one plane among their faces, and each one's other face a plane, an
+//! upright cylinder or an extrusion square to it. Cylinders keep their plane conic
+//! ([`super::exact_mitre_curve`]), every other pair its trace.
 //!
 //! **What is proved.** At every station the two rounds' points agree within [`AGREE`] of
 //! the part's size, and the end stations are the vertices X and S within the corner's
@@ -178,18 +179,19 @@ pub struct SectionPair {
     surfaces: [Surface; 2],
 }
 
-/// The plane a round of constant radius rolls on with a circular section, where its
-/// other face stands upright on that plane: the plane's point and unit normal, and the
-/// radius, for the plane of support `flat`. `None` for any other round.
+/// The plane a constant-radius round (circular or G^n) rolls on, where its other face
+/// stands upright on that plane: the plane's point and unit normal, the radius, the
+/// section order and its thumbweight, for the plane of support `flat`. `None` for any
+/// other round.
 fn upright_round(
     k: &Kernel,
     def: &BlendDefinition,
     flat: usize,
-) -> Result<Option<(Point3, Vec3, f64)>> {
+) -> Result<Option<(Point3, Vec3, f64, u32, f64)>> {
     let [r0, r1] = def.offsets;
     if def.law.is_some()
         || def.chamfer.is_some()
-        || def.order != 1
+        || def.order == 0
         || def.swapped
         || r0.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater)
         || (r0 - r1).abs() > EFF_ZERO * r0
@@ -208,11 +210,18 @@ fn upright_round(
         return Ok(None);
     }
     let normal = normal * (1.0 / length);
-    // square to the plane: a plane whose normal lies in it, or an extrusion along its normal
+    // square to the plane: a plane whose normal lies in it, a cylinder or an extrusion
+    // along its normal
     let upright = match wall.kind() {
         SurfaceKind::Plane(other) => {
             let (_, n, _) = other.is_planar();
             n.dot(normal).abs() <= AGREE * n.length()
+        }
+        SurfaceKind::Cone(cone) if cone.is_cylinder() => {
+            let axis = cone.rev().position().z_axis();
+            let axis_len = axis.length();
+            axis_len.partial_cmp(&0.0) == Some(core::cmp::Ordering::Greater)
+                && axis.cross(normal).length() <= AGREE * axis_len
         }
         SurfaceKind::SurfOfExtrusion(extrusion) => {
             let along = extrusion.extrusion_vector();
@@ -229,14 +238,14 @@ fn upright_round(
         }
         _ => false,
     };
-    Ok(upright.then_some((origin, normal, r0)))
+    Ok(upright.then_some((origin, normal, r0, def.order, def.thumbweight())))
 }
 
 /// Whether the mitre `mitre` is one this module builds, read off the two rounds before
 /// anything is solved (module docs): a Mitre turn's edge between the rails' crossing X and
 /// the side vertex S, on two rounds kept as their definitions, of one constant radius with
-/// circular sections, rolling on one plane, each one's other face square to that plane.
-/// `None` for every other edge, which keeps its own construction.
+/// matching circular or G^n sections, rolling on one plane, each one's other face square
+/// to that plane. `None` for every other edge, which keeps its own construction.
 ///
 /// # Errors
 ///
@@ -290,14 +299,16 @@ pub fn section_pair(k: &Kernel, pseudo: &FilletBrep, mitre: EdgeId) -> Result<Op
     // one plane among the faces of both, each one's other face square to it
     let mut shared = false;
     for (flat0, flat1) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
-        let (Some((o0, n0, r0)), Some((o1, n1, r1))) = (
+        let (Some((o0, n0, r0, ord0, tw0)), Some((o1, n1, r1, ord1, tw1))) = (
             upright_round(k, blend0.definition(), flat0)?,
             upright_round(k, blend1.definition(), flat1)?,
         ) else {
             continue;
         };
         let size = 1.0 + o0.max_dimension() + o1.max_dimension();
-        shared = (r0 - r1).abs() <= EFF_ZERO * r0
+        shared = ord0 == ord1
+            && (tw0 - tw1).abs() <= EFF_ZERO * (1.0 + tw0.abs())
+            && (r0 - r1).abs() <= EFF_ZERO * r0
             && n0.cross(n1).length() <= AGREE
             && (o1 - o0).dot(n0).abs() <= AGREE * size;
         if shared {

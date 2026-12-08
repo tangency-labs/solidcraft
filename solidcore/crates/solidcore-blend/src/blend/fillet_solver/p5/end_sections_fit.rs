@@ -639,6 +639,7 @@ impl FilletSolver {
                 // the rail crosses it
                 let mut end_face: Option<FaceId> = None;
                 let mut cross = [Point3::default(); 2];
+                let mut side_runs: [Vec<EdgeId>; 2] = [Vec::new(), Vec::new()];
                 let mut both = true;
                 for (ii, cross_at) in cross.iter_mut().enumerate() {
                     if !both {
@@ -699,6 +700,9 @@ impl FilletSolver {
                     // the rail's crossing of the side nearest the vertex: of the side edge
                     // or of an edge it runs on into (a side split by a seam is one side)
                     let run = side_run(target, side, v)?;
+                    if let Some(slot) = side_runs.get_mut(ii) {
+                        slot.extend(run.iter().map(|&(r, _)| r));
+                    }
                     let mut cc = CurveClassification::new(k);
                     cc.reset(
                         k,
@@ -973,26 +977,51 @@ impl FilletSolver {
                     // The same boundary event as a rail past its side edge's far end:
                     // the end face no longer holds the section, so its plane cuts the
                     // removal region and the body clips it at the boundary beyond.
-                    let mut leaves = false;
-                    for pc in [&ivl.start, &ivl.end] {
-                        if pc.point_class() != PointClassType::Edge {
-                            continue;
-                        }
-                        let Some(o) = pc.object() else {
-                            continue;
+                    // An excursion that both leaves and re-enters across the same side
+                    // run of this filleted edge's own support face is not a cliff over
+                    // another face of the body (as `boundary_requires_cut_at` excludes
+                    // the side's own `run`): the overflow path cannot clip a blend
+                    // against its own support face.
+                    let edge_of =
+                        |pc: &PointClassification<FilletClassObject>| -> Result<Option<EdgeId>> {
+                            if pc.point_class() != PointClassType::Edge {
+                                return Ok(None);
+                            }
+                            let Some(o) = pc.object() else {
+                                return Ok(None);
+                            };
+                            let EntityRef::Edge(e) = o.target_entity()? else {
+                                return Err(SolidError::blend_solver(
+                                    OP,
+                                    SolverFailure::ClassificationEdgePointNotOnEdge,
+                                ));
+                            };
+                            Ok(Some(e))
                         };
-                        let EntityRef::Edge(e) = o.target_entity()? else {
-                            return Err(SolidError::blend_solver(
-                                OP,
-                                SolverFailure::ClassificationEdgePointNotOnEdge,
-                            ));
-                        };
-                        if boundary_requires_cut(k, target, e, end_face, !concave, tangency_tol)? {
-                            leaves = true;
+                    let start_edge = edge_of(&ivl.start)?;
+                    let end_edge = edge_of(&ivl.end)?;
+                    let same_own_side = matches!(
+                        (start_edge, end_edge),
+                        (Some(a), Some(b))
+                            if side_runs.iter().any(|run| run.contains(&a) && run.contains(&b))
+                    );
+                    if !same_own_side {
+                        let mut leaves = false;
+                        for e in [start_edge, end_edge].into_iter().flatten() {
+                            if boundary_requires_cut(
+                                k,
+                                target,
+                                e,
+                                end_face,
+                                !concave,
+                                tangency_tol,
+                            )? {
+                                leaves = true;
+                            }
                         }
-                    }
-                    if leaves {
-                        fit = false;
+                        if leaves {
+                            fit = false;
+                        }
                     }
                 }
             }

@@ -2342,6 +2342,12 @@ impl<'a> BlendRef<'a> {
 }
 
 impl BlendDefinition {
+    /// `m_dThumbweight`: the G^n section's thumbweight rule (`0.0` for order <= 1).
+    #[must_use]
+    pub const fn thumbweight(&self) -> f64 {
+        self.thumbweight
+    }
+
     /// The wire formats keep a chamfer's signed normal offsets to distinguish cuts whose
     /// centres lie on opposite sides of a support but stand equally far from it.
     pub(crate) fn stored_offsets(&self) -> Result<[f64; 2]> {
