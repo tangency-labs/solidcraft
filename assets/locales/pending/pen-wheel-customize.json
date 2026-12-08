@@ -13,12 +13,27 @@
     "prefs.pen.wheel_slot": "الخانة {number}",
     "prefs.pen.wheel_up": "نقل لأعلى"
   },
+  "ca": {
+    "prefs.pen.wheel_slot": "Posició {number}"
+  },
+  "cs": {
+    "prefs.pen.wheel_slot": "Pozice {number}"
+  },
+  "da": {
+    "prefs.pen.wheel_slot": "Plads {number}"
+  },
   "de": {
     "prefs.pen.wheel_down": "Nach unten",
     "prefs.pen.wheel_hint": "Sieben Plätze, im Uhrzeigersinn von oben. Angepasste Räder behalten Mehr für das vollständige Menü. Zurücksetzen stellt das auswahlbasierte Rad wieder her.",
     "prefs.pen.wheel_selection": "Aus der Auswahl",
     "prefs.pen.wheel_slot": "Platz {number}",
     "prefs.pen.wheel_up": "Nach oben"
+  },
+  "es": {
+    "prefs.pen.wheel_slot": "Posición {number}"
+  },
+  "fr": {
+    "prefs.pen.wheel_slot": "Emplacement {number}"
   },
   "he": {
     "prefs.pen.wheel_down": "הזזה למטה",
@@ -27,6 +42,9 @@
     "prefs.pen.wheel_slot": "משבצת {number}",
     "prefs.pen.wheel_up": "הזזה למעלה"
   },
+  "it": {
+    "prefs.pen.wheel_slot": "Posizione {number}"
+  },
   "ja": {
     "prefs.pen.wheel_down": "下へ移動",
     "prefs.pen.wheel_hint": "上から時計回りに7つのスロットがあります。カスタマイズしたホイールでも「その他」からメニュー全体を開けます。リセットすると選択内容に応じたホイールに戻ります。",
@@ -34,12 +52,30 @@
     "prefs.pen.wheel_slot": "スロット {number}",
     "prefs.pen.wheel_up": "上へ移動"
   },
+  "ka": {
+    "prefs.pen.wheel_slot": "პოზიცია {number}"
+  },
   "ko": {
     "prefs.pen.wheel_down": "아래로 이동",
     "prefs.pen.wheel_hint": "위쪽부터 시계 방향으로 슬롯 7개가 있습니다. 사용자 지정 휠에서도 더 보기를 통해 전체 메뉴를 열 수 있습니다. 초기화하면 선택 항목에 따른 휠로 돌아갑니다.",
     "prefs.pen.wheel_selection": "선택 항목에서",
     "prefs.pen.wheel_slot": "슬롯 {number}",
     "prefs.pen.wheel_up": "위로 이동"
+  },
+  "lv": {
+    "prefs.pen.wheel_slot": "Pozīcija {number}"
+  },
+  "pl": {
+    "prefs.pen.wheel_slot": "Pozycja {number}"
+  },
+  "ru": {
+    "prefs.pen.wheel_slot": "Позиция {number}"
+  },
+  "tr": {
+    "prefs.pen.wheel_slot": "Konum {number}"
+  },
+  "uk": {
+    "prefs.pen.wheel_slot": "Позиція {number}"
   },
   "vi": {
     "prefs.pen.wheel_down": "Chuyển xuống",

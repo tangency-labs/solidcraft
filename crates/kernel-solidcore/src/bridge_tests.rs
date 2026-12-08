@@ -12,7 +12,7 @@ fn nearest_distance_uses_a_point_on_the_curve_not_its_chord() {
     };
     let end = std::f64::consts::FRAC_PI_2;
     let line = ChainLine {
-        curves: vec![(CurveEval::new(&curve).unwrap(), [0.0, end])],
+        curves: vec![(ExactCurve::read(&curve).unwrap(), [0.0, end])],
         samples: vec![
             Sample { p: Vec3::new(1.0, 0.0, 0.0), s: 0.0, edge: 0, t: 0.0 },
             Sample { p: Vec3::new(0.0, 1.0, 0.0), s: 2.0_f64.sqrt(), edge: 0, t: end },
@@ -106,7 +106,7 @@ fn loop_of(body: &Body, face: usize) -> Chain {
 /// The face of `body` (its index) whose surface contains `at`.
 fn face_at(body: &Body, at: Vec3) -> usize {
     let r = body.record();
-    r.faces.iter().position(|f| SurfaceEval::new(&f.surface).unwrap().project(at, None, 1e-6).is_some()).unwrap()
+    r.faces.iter().position(|f| ExactSurface::new(&f.surface).unwrap().project(at, None, 1e-6).is_some()).unwrap()
 }
 
 /// A 600 by 150 mm sheet with crown in both directions. Its height is

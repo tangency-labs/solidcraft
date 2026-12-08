@@ -525,7 +525,10 @@ not read-only, `destructiveHint` and `openWorldHint` are true.
 
 `solidcraft-cli` is on `PATH` after every package install: the Windows installer adds its folder, the deb, rpm and FreeBSD packages install it in `/usr/bin`, the Homebrew cask links it, the AppImage writes a small `solidcraft-cli` launcher into `~/.local/bin` on its first run (also the command SolidCraft and `mcp setup` put into your AI apps when they run from the AppImage; without that launcher they change nothing there), and the macOS app links it into `/opt/homebrew/bin` or `/usr/local/bin` when it starts (Help > Install solidcraft-cli command does it with an administrator prompt when those are not writable). Two packages keep it out of `PATH` by design: Snap exposes it as `solidcraft.cli`, and Flatpak runs it as `flatpak run --command=solidcraft-cli io.tangencylabs.solidcraft`; use those as the client's `command` (with `mcp` as the arguments).
 
-The quickest way: **Help > Connect AI assistants…** in the app, or
+The quickest way: **Help > Connect AI assistants…** in the app. It looks for the assistants
+below each time it opens, shows whether each one has the `solidcraft` server, and has a Connect
+button for each one that does not. For an assistant not in the list it shows the server entry to
+copy into that assistant's MCP settings. From a terminal:
 
 ```sh
 solidcraft-cli mcp setup            # every client found on this computer
@@ -549,6 +552,7 @@ configuration folder exists, and no client program is started. Supported:
 | `windsurf` | `~/.codeium/windsurf/mcp_config.json` |
 | `zed` | Zed's `settings.json` (`context_servers`) |
 | `vscode` | VS Code's user `mcp.json` |
+| `muse` | `$XDG_CONFIG_HOME/muse/settings.json` or `~/.config/muse/settings.json` (Muse Code; a new file gets `"schema_version": 1`) |
 
 Only the `solidcraft` entries change; everything else in the file (other servers, comments, order)
 stays as it was. Updates replace the file atomically and keep the previous version as `<name>.bak`.
