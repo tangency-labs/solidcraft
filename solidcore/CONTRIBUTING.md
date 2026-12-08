@@ -69,18 +69,18 @@ case, replacing the code they supersede. This page is the short version;
 
 ## Goldens
 
-Every unit's cases are checked against its golden, `crates/goldens/expected/<unit>.jsonl`: the
-output solidcore produced for each case when the golden was blessed. CI fails on any case whose
-output changed, any case added or missing, and any case that breaks.
+Every unit's cases run on every pull request and CI compares each result with main's own run of
+the same case: nothing is committed or blessed (`crates/goldens/README.md`, "The results gate").
 
-- **Check:** `cargo run --profile goldens -p goldens -- --unit <id> --goldens` (`--all --jobs 0`
-  for every unit, as CI runs it).
-- **Bless** a change you made on purpose: `... --unit <id> --bless`, then commit the golden with
-  its reason. The commit message and the pull request list the cases that changed with their
-  old and new values, say why the new ones are right, and show pictures before and after for
-  geometry. A golden change without that justification is not reviewed.
-- **A golden proves a result unchanged, not correct.** Correctness comes from closed forms,
-  geometric checks and invariants. Never loosen a tolerance to keep a golden.
+- **A case that breaks** (a harness error or a panic) always fails.
+- **Valid input never becomes a refusal.** A case that built on main and is refused now fails,
+  unless your PR body names it on its own line: `New refusal: <unit>/<case>: <why>`.
+- **Moves are declared.** Any other moved, added or removed case fails unless the PR body has
+  the line `Results change: yes`, with the cases, their old and new values, why the new ones are
+  right, and pictures before and after for geometry. A speed-up or a refactor moves nothing.
+- **Check locally** with the commands in `crates/goldens/README.md`.
+- **A result is right because closed forms, geometric checks and invariants say so**, never
+  because it matches an earlier run. Never loosen a tolerance to hide a move.
 - **The C++ is a reading reference.** `upstream/` is read for inputs, expected values and known
   constructions; nothing here builds, links or runs it.
 

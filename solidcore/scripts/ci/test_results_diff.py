@@ -1,0 +1,78 @@
+"""results_diff.py: refusals, moves and what a PR body declares (result files are synthetic)."""
+import json
+import os
+import tempfile
+import unittest
+
+import results_diff as r
+
+
+def write(d, unit, rows):
+    with open(os.path.join(d, f"{unit}.jsonl"), "w", encoding="utf-8") as f:
+        f.write(json.dumps({"unit": unit, "format": 2}) + "\n")
+        for name, row in sorted(rows.items()):
+            f.write(json.dumps({"case": name, "input_hash": "0", **row}) + "\n")
+
+
+BUILT = {"values": {"volume": [1.0]}, "ints": {"status": [0]}}
+
+
+class ResultsDiff(unittest.TestCase):
+    def dirs(self, base, head):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        b, h = os.path.join(t.name, "b"), os.path.join(t.name, "h")
+        os.mkdir(b)
+        os.mkdir(h)
+        write(b, "u.x", base)
+        write(h, "u.x", head)
+        return b, h
+
+    def test_unchanged_passes_everywhere(self):
+        b, h = self.dirs({"a": BUILT}, {"a": BUILT})
+        self.assertEqual(r.run(b, h, "")[0], False)
+        self.assertEqual(r.run(b, h, None)[0], False)
+
+    def test_an_error_where_main_built_is_a_new_refusal(self):
+        b, h = self.dirs({"a": BUILT}, {"a": {"error": "nl_error"}})
+        self.assertEqual(r.compare(b, h).new_refusals, ["u.x/a"])
+        self.assertTrue(r.run(b, h, "Results change: yes")[0], "a refusal needs its own line")
+        self.assertFalse(r.run(b, h, "Results change: yes\nNew refusal: u.x/a: proved invalid\n")[0])
+
+    def test_a_status_array_turning_non_zero_is_a_refusal(self):
+        b, h = self.dirs({"a": BUILT}, {"a": {"values": {"volume": [1.0]}, "ints": {"status": [-1]}}})
+        self.assertEqual(r.compare(b, h).new_refusals, ["u.x/a"])
+
+    def test_a_long_status_array_kept_as_measures(self):
+        self.assertTrue(r.refused({"values": {"status": {"n": 40, "m": [-3.0, 3.0, 0, 0, -1, 0]}}}))
+        self.assertFalse(r.refused({"values": {"status": {"n": 40, "m": [0.0, 0.0, 0, 0, 0, 0]}}}))
+        self.assertTrue(r.refused({"ints": {"status": {"n": 40, "sum": 2, "moment": 1}}}))
+
+    def test_a_refusal_that_now_builds_is_fixed_never_failed(self):
+        b, h = self.dirs({"a": {"error": "nl_error"}}, {"a": BUILT})
+        self.assertEqual(r.compare(b, h).fixed, ["u.x/a"])
+        self.assertFalse(r.run(b, h, "")[0])
+
+    def test_a_moved_value_fails_a_pr_that_does_not_declare_it(self):
+        b, h = self.dirs({"a": BUILT}, {"a": {"values": {"volume": [2.0]}, "ints": {"status": [0]}}})
+        self.assertTrue(r.run(b, h, "Speed-up only.")[0])
+        self.assertFalse(r.run(b, h, "results change: Yes, the rim is now tangent")[0])
+        self.assertFalse(r.run(b, h, None)[0], "outside a PR it is reported, not failed")
+
+    def test_added_and_removed_cases_are_moves(self):
+        b, h = self.dirs({"a": BUILT}, {"b": BUILT})
+        rep = r.compare(b, h)
+        self.assertEqual((rep.added, rep.removed), (["u.x/b"], ["u.x/a"]))
+        self.assertTrue(r.run(b, h, "")[0])
+
+    def test_input_hash_alone_is_not_a_move(self):
+        b, h = self.dirs({"a": BUILT}, {"a": BUILT})
+        with open(os.path.join(h, "u.x.jsonl"), encoding="utf-8") as f:
+            text = f.read().replace('"input_hash": "0"', '"input_hash": "1"')
+        with open(os.path.join(h, "u.x.jsonl"), "w", encoding="utf-8") as f:
+            f.write(text)
+        self.assertFalse(r.run(b, h, "")[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

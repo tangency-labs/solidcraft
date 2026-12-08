@@ -1,18 +1,47 @@
-# goldens — every unit's cases against their expected outputs
+# goldens — every unit's cases, against main's results
 
-`goldens` runs every case of every unit on solidcore and checks each output against the
-unit's **golden**, `expected/<unit>.jsonl`: the case's status and a few measures of what
-solidcore produced when the golden was blessed. A unit passes when every case it produces is
-in its golden, every case in its golden is produced, no case breaks (a harness error or a
-panic) and every output agrees with the golden (below). CI's `goldens` job runs every unit
-on every pull request.
+`goldens` runs every case of every unit on solidcore and records each output: the case's
+status and a few measures of what solidcore produced (the line format is below). CI no longer
+compares them with outputs committed to the repository. It compares them with **main's own
+run of the same cases**, in the results gate.
 
-A golden proves that a result is unchanged, not that it is correct: correctness is proved
-by closed forms, geometric checks and invariants (`docs/definitions-and-certificates.md`).
-So a golden keeps only what a regression shows in, each measure with a stated tolerance: a
-change in status always fails, a measure that moves by more than its tolerance fails, and a
-rounding-sized move passes without a re-bless. A pull request that changes a golden says
-why, with numbers and, for geometry, pictures.
+## The results gate
+
+* A push to main runs every case, records the results (`--bless` into an empty directory)
+  and keeps them as the `solidcore-results` artifact of its run. Nothing is committed and
+  nothing is ever re-blessed by hand.
+* A pull request, merge group or batch fetches the results of the main commit it is tested
+  on, blesses its own run into a copy of them (a case that agrees with main's within the
+  tolerance below keeps main's line byte for byte), and `scripts/ci/results_diff.py`
+  compares the two.
+* **Always fails:** a case that breaks (a harness error or a panic).
+* **Fails on a pull request:** a case that built on main and is refused now (an error, a
+  rejection, a deferral, or a `status` array that was all zero and no longer is): valid input
+  never becomes a refusal. If the change means it, each case gets its own PR body line,
+  `New refusal: <unit>/<case>: <why>`.
+* **Fails on a pull request:** any other moved, added or removed case, unless the PR body has
+  the line `Results change: yes`, with the cases, why the new results are right and, for
+  geometry, pictures. A speed-up or a refactor says nothing and must leave every result as
+  main has it.
+* A case refused on main that builds now never fails: it is listed as fixed.
+* Merge groups and batches report moves and refusals without failing: their pull requests
+  were held to the gate already.
+
+The body is read when the job runs, so after editing it, re-run the failed job.
+
+To compare locally, run the units you touched on main and on your branch:
+
+```sh
+G="nice -n 10 cargo run --profile goldens -p goldens --"
+git switch main  && $G --unit 'blend.*' --bless --goldens-dir /tmp/base     # main's results
+cp -r /tmp/base /tmp/head
+git switch -      && $G --unit 'blend.*' --bless --goldens-dir /tmp/head     # yours, over main's
+python3 scripts/ci/results_diff.py /tmp/base /tmp/head --body /dev/null      # what CI would say
+```
+
+A result is right because closed forms, geometric checks and invariants say so
+(`docs/definitions-and-certificates.md`), never because it matches an earlier run. The gate
+only shows what a change moved, so a reviewer sees every move and every new refusal.
 
 The cases come from upstream SMLib's tests re-expressed as data (`fixtures/<unit>/`),
 from upstream's `TestFiles` (read from the `upstream/` checkout, see

@@ -133,20 +133,15 @@ regression test that fails without it.
 **The gate.** CI gates on fmt, clippy, the tests, the wasm build and the goldens. A pull
 request is green when they pass.
 
-**Goldens.** Every unit's cases (`fixtures/<unit>/`, upstream's `TestFiles`, each runner's
-seeded generator) run on solidcore in `crates/goldens`, and each output is checked against the
-unit's golden, `crates/goldens/expected/<unit>.jsonl`: the case's status and a few measures of
-what solidcore produced when the golden was blessed. A case fails when its output changed
-(status, deferrals, integers, topology counts and array lengths exactly; float measures within
-`1e-6` relative, as `crates/goldens/README.md` defines, plus an absolute floor only where the
-unit documents one per key in `abs_floors()`), when it is added or missing, and
-when it breaks (a harness error or a panic). Check with
-`cargo run --profile goldens -p goldens -- --unit <id> --goldens` (`--all --jobs 0` for every
-unit). A golden proves a result unchanged, not correct. When your change moves a result on
-purpose, bless the unit (`--unit <id> --bless`) and commit the golden with its justification:
-in the commit message and the pull request, the cases that changed with their old and new
-values, why the new ones are right, and pictures before and after for geometry. A golden
-change without that is not reviewed. Never loosen a tolerance or a floor to keep a golden.
+**The results gate.** Every unit's cases (`fixtures/<unit>/`, upstream's `TestFiles`, each
+runner's seeded generator) run on solidcore in `crates/goldens`, and CI compares each result with
+main's own run of the same case (no outputs are committed; `crates/goldens/README.md`, "The
+results gate"). A case that breaks always fails. On a pull request, a case that built on main and
+is refused now fails unless the body names it on a `New refusal: <unit>/<case>: <why>` line, and
+any other move fails unless the body says `Results change: yes` with the cases, why the new
+results are right, and pictures before and after for geometry. A speed-up or refactor moves
+nothing. A result is right because closed forms, geometric checks and invariants say so, never
+because it matches an earlier run. Never loosen a tolerance or a floor to hide a move.
 
 **The C++ is a reading reference.** `upstream/` is read for test inputs, expected values and
 known constructions (§4b). Nothing in this repository builds, links or runs it.
@@ -198,12 +193,12 @@ the draft and say where the WIP is.
 
 **Verify** (under `nice -n 10`): `cargo fmt --all --check`; `cargo clippy --workspace
 --all-targets -- -D warnings`; `cargo test -p solidcore`; `cargo check -p solidcore --target
-wasm32-unknown-unknown`; and, for kernel changes, the goldens of every unit you touched
-(`cargo run --profile goldens -p goldens -- --unit <id> --goldens`). Every case your change
-moves is fixed, or blessed with the justification §1 asks for.
+wasm32-unknown-unknown`; and, for kernel changes, every unit you touched against
+main's results (`crates/goldens/README.md`, "The results gate"). Every case your change moves is
+fixed, or declared with the justification §1 asks for.
 
 **Finish:** bring the branch up to date with the latest `origin/main` (merging `main` in or rebasing are both fine; merging costs less CI, see the root `CONTRIBUTING.md`; never force-push over someone else's history), re-verify, put the
-goldens summary lines in the description, and mark the PR ready. CI is the merge gate.
+results gate's summary in the description, and mark the PR ready. CI is the merge gate.
 
 **A defect is recorded where it is fixed.** The fix's commit message says what was wrong, where
 (the file and function, or the C++ symbol), what triggered it and how it was confirmed; its

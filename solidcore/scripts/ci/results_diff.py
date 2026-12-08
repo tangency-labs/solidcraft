@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""The results gate: every case's result on this change against main's, with nothing committed.
+
+    results_diff.py BASE HEAD [--body FILE] [--summary FILE]
+
+BASE and HEAD are directories of per-unit result files (`<unit>.jsonl`, the goldens binary's
+line format, `crates/goldens/README.md`). BASE is main's run, written by `goldens --all --bless
+--goldens-dir BASE` into an empty directory; HEAD is this change's run, blessed into a copy of
+BASE, so a case whose result agrees with main's within the harness's tolerance keeps main's line
+byte for byte and only real moves differ.
+
+What fails, and why:
+
+* A case that built on main and is refused here (an operation error, a rejection, a deferral, or
+  a recorded `status` array that was all zero and no longer is): valid input never becomes a
+  refusal. The change may still make it on purpose, naming each case on its own PR body line
+  `New refusal: <unit>/<case>: <why>`, which the reviewer reads.
+* With `--body` (a pull request): any other moved, added or removed case, unless the body has the
+  line `Results change: yes` (with the why and the pictures the PR template asks for). A change
+  that says nothing about its results must not move any.
+* A case refused on main that builds here is never a failure: it is listed as fixed.
+
+Without `--body` (a merge group, a batch, main), moves and refusals are reported, not failed:
+their pull requests were held to this already. Cases that break (a panic or a harness error)
+fail the goldens binary itself before this runs.
+
+Exit status: 0 pass, 1 fail, 2 usage error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+from dataclasses import dataclass, field
+
+MAX_LISTED = 40
+
+
+def load(path: str) -> dict[str, dict]:
+    """Case name to its line (without the name), or {} for a missing file."""
+    cases: dict[str, dict] = {}
+    if not os.path.exists(path):
+        return cases
+    with open(path, encoding="utf-8") as f:
+        for i, line in enumerate(f):
+            if i == 0 or not line.strip():
+                continue
+            row = json.loads(line)
+            name = row.pop("case")
+            row.pop("input_hash", None)
+            cases[name] = row
+    return cases
+
+
+def _nonzero(v) -> bool:
+    """Whether a recorded status array holds a non-zero code (full list or block measures)."""
+    if isinstance(v, list):
+        return any(x not in (0, 0.0) for x in v)
+    if isinstance(v, dict):
+        # a long array kept as its length and measures: {"n", "m": [sum, abs, ...]} or {"n", "sum", ...}
+        measures = v.get("m")
+        if isinstance(measures, list) and len(measures) > 1:
+            return measures[1] not in (0, 0.0)
+        return any(v.get(k) not in (None, 0, 0.0) for k in ("sum", "moment"))
+    return False
+
+
+def refused(row: dict) -> bool:
+    """Whether a case's result is a refusal of any kind (see the module doc)."""
+    if row.get("error") or row.get("rejected") or row.get("deferred"):
+        return True
+    for kind in ("ints", "values"):
+        for key, v in (row.get(kind) or {}).items():
+            if "status" in key and _nonzero(v):
+                return True
+    return False
+
+
+@dataclass
+class Report:
+    new_refusals: list[str] = field(default_factory=list)
+    fixed: list[str] = field(default_factory=list)
+    moved: list[str] = field(default_factory=list)
+    added: list[str] = field(default_factory=list)
+    removed: list[str] = field(default_factory=list)
+
+
+def compare(base_dir: str, head_dir: str) -> Report:
+    rep = Report()
+    files = {f for d in (base_dir, head_dir) for f in os.listdir(d) if f.endswith(".jsonl")}
+    for f in sorted(files):
+        unit = f[: -len(".jsonl")]
+        base, head = load(os.path.join(base_dir, f)), load(os.path.join(head_dir, f))
+        if base == head:
+            continue
+        for case in sorted(set(base) | set(head)):
+            b, h = base.get(case), head.get(case)
+            name = f"{unit}/{case}"
+            if b == h:
+                continue
+            if b is None:
+                rep.added.append(name)
+            elif h is None:
+                rep.removed.append(name)
+            elif not refused(b) and refused(h):
+                rep.new_refusals.append(name)
+            elif refused(b) and not refused(h):
+                rep.fixed.append(name)
+            else:
+                rep.moved.append(name)
+    return rep
+
+
+def declared(body: str) -> tuple[bool, set[str]]:
+    """`Results change: yes` and the cases named on `New refusal:` lines of a PR body."""
+    yes = re.search(r"^\s*Results change:\s*yes\b", body, re.IGNORECASE | re.MULTILINE) is not None
+    refusals = set(re.findall(r"^\s*New refusal:\s*(\S+?):?\s", body + "\n", re.MULTILINE))
+    return yes, refusals
+
+
+def run(base_dir: str, head_dir: str, body: str | None) -> tuple[bool, list[str]]:
+    rep = compare(base_dir, head_dir)
+    out: list[str] = []
+    failed = False
+    yes, named = declared(body) if body is not None else (False, set())
+
+    def section(title: str, names: list[str]) -> None:
+        if not names:
+            return
+        out.append(f"{title}: {len(names)}")
+        out.extend(f"  {n}" for n in names[:MAX_LISTED])
+        if len(names) > MAX_LISTED:
+            out.append(f"  ... {len(names) - MAX_LISTED} more")
+
+    undeclared = [n for n in rep.new_refusals if n not in named]
+    section("valid input now refused (built on main)", rep.new_refusals)
+    if undeclared and body is not None:
+        failed = True
+        out.append(
+            "FAIL: valid input became a refusal. Fix it, or name each case on its own PR body line "
+            "`New refusal: <unit>/<case>: <why>`."
+        )
+    moves = rep.moved + rep.added + rep.removed
+    section("results moved past the tolerance", rep.moved)
+    section("cases added", rep.added)
+    section("cases removed", rep.removed)
+    section("refused on main, built now", rep.fixed)
+    if moves and body is not None and not yes:
+        failed = True
+        out.append(
+            "FAIL: results moved and the PR body does not say `Results change: yes`. A change that "
+            "means to move results says so on that line, with why and the pictures; one that does "
+            "not (a speed-up, a refactor) must leave every result as main has it."
+        )
+    if not (rep.new_refusals or moves or rep.fixed):
+        out.append("every case's result is main's")
+    elif body is None:
+        out.append("report only (no pull request body here)")
+    return failed, out
+
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("base")
+    ap.add_argument("head")
+    ap.add_argument("--body", help="file holding the pull request's body (omit outside a PR)")
+    ap.add_argument("--summary", help="also append the report to this file (GITHUB_STEP_SUMMARY)")
+    a = ap.parse_args(argv)
+    for d in (a.base, a.head):
+        if not os.path.isdir(d):
+            print(f"results_diff: no directory {d}", file=sys.stderr)
+            return 2
+    body = None
+    if a.body:
+        with open(a.body, encoding="utf-8") as f:
+            body = f.read()
+    failed, lines = run(a.base, a.head, body)
+    text = "\n".join(lines) + "\n"
+    sys.stdout.write(text)
+    if a.summary:
+        with open(a.summary, "a", encoding="utf-8") as f:
+            f.write("### Results against main\n\n```\n" + text + "```\n")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
