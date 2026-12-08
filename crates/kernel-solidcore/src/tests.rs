@@ -4775,3 +4775,30 @@ fn offset_face_refusal_names_known_limits_and_smaller_distance_advice() {
     let no_room = crate::offset_backend::refused("offset faces", None, SmError::NoRoom);
     assert!(no_room.to_string().contains("the face may move in too far"), "{no_room}");
 }
+
+/// The faces at many points, measured together, are those each point finds alone (#28832): on,
+/// near and off a hole's wall and its rims, at a corner, repeated, past one pass's worth of
+/// points. A point that is not finite fails the pass, as it fails its own call.
+#[test]
+fn faces_at_many_points_are_those_each_point_finds_alone() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+    let hole = cylinder(Vec3::new(20.0, 15.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 5.0, 12.0).unwrap();
+    let b = crate::boolean(&block, &hole, crate::BoolOp::Cut).unwrap().unwrap();
+    let mut pts: Vec<Vec3> = (0..150)
+        .map(|k: i32| {
+            let (t, d) = (f64::from(k) / 150.0 * 2.0 * PI, [0.0, 1e-9, 1e-4, 0.03, 0.5][k as usize % 5]);
+            Vec3::new(20.0 + (5.0 + d) * t.cos(), 15.0 + (5.0 + d) * t.sin(), 10.0 * f64::from(k % 7) / 6.0)
+        })
+        .collect();
+    pts.extend([Vec3::ZERO, Vec3::new(40.0, 15.0, 5.0), Vec3::new(40.0, 15.0, 5.0), Vec3::new(100.0, 0.0, 0.0)]);
+    let tol = 0.04;
+    let at: Vec<Option<usize>> = pts.iter().map(|p| b.face_at_point(*p).unwrap()).collect();
+    let near: Vec<Option<(f64, usize)>> = pts.iter().map(|p| b.face_and_dist_at(*p, tol)).collect();
+    assert_eq!(b.faces_at_points(&pts).unwrap(), at);
+    assert_eq!(b.faces_and_dists_at(&pts, tol).unwrap(), near);
+    let (on, within) = (at.iter().flatten().count(), near.iter().flatten().count());
+    assert!(on > 30 && within > on && within < pts.len(), "{on} on a face, {within} within reach");
+    pts.push(Vec3::new(f64::NAN, 0.0, 0.0));
+    assert!(b.face_at_point(Vec3::new(f64::NAN, 0.0, 0.0)).is_err());
+    assert!(b.faces_at_points(&pts).is_err() && b.faces_and_dists_at(&pts, tol).is_err());
+}
