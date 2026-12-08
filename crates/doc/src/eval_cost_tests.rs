@@ -91,6 +91,11 @@ pub(crate) struct Counts {
     /// Prior feature states whose bodies `Model::evaluate` read to know which solids they hold
     /// before letting go of a superseded body's forms.
     pub held_states_read: usize,
+    /// Expressions read to tell whether they are just a number ([`crate::expr::is_literal`]).
+    pub literal_reads: usize,
+    /// Parameter values a refingerprint worked out afresh, not taken from the evaluation
+    /// ([`super::Model::refingerprint_from`]).
+    pub refingerprint_values: usize,
 }
 
 thread_local! {
@@ -139,6 +144,8 @@ thread_local! {
             release_states_scanned: 0,
             feature_maps: 0,
             held_states_read: 0,
+            literal_reads: 0,
+            refingerprint_values: 0,
         })
     };
 }
@@ -210,6 +217,16 @@ fn plan_meshes<R>(f: impl FnOnce() -> R) -> (R, usize) {
 /// A search on this thread through all of a design's features for one.
 pub(crate) fn count_feature_search() {
     count(|c| c.feature_searches += 1);
+}
+
+/// An expression read on this thread to tell whether it is just a number.
+pub(crate) fn count_literal_read() {
+    count(|c| c.literal_reads += 1);
+}
+
+/// Parameter values worked out afresh on this thread to fingerprint results again.
+pub(crate) fn count_refingerprint_values() {
+    count(|c| c.refingerprint_values += 1);
 }
 
 /// The flat of a sheet made from surfaces laid out on this thread: its pieces cut.
@@ -291,6 +308,8 @@ pub(crate) fn add(delta: Counts) {
         release_states_scanned,
         feature_maps,
         held_states_read,
+        literal_reads,
+        refingerprint_values,
     } = delta;
     count(|c| {
         c.moved += moved;
@@ -336,6 +355,8 @@ pub(crate) fn add(delta: Counts) {
         c.release_states_scanned += release_states_scanned;
         c.feature_maps += feature_maps;
         c.held_states_read += held_states_read;
+        c.literal_reads += literal_reads;
+        c.refingerprint_values += refingerprint_values;
     });
 }
 
@@ -1730,8 +1751,14 @@ fn pinning_body_names_fingerprints_as_the_full_pass_does() {
         let mut partial = model.clone();
         partial.refingerprint_shared(&new, start);
         let mut full = model.clone();
-        full.refingerprint_shared(&new, 0);
+        let listed = counted(|| full.refingerprint_shared(&new, 0));
         assert_eq!(fps(&partial), fps(&full), "round {round}");
+        // The parameters the evaluation read stand for the pinned design: not worked out again,
+        // and the fingerprints are those of the parameters worked out afresh.
+        assert_eq!(listed.refingerprint_values, 0, "round {round}");
+        let mut fresh = model.clone();
+        assert_eq!(counted(|| fresh.refingerprint_from(&new, 0)).refingerprint_values, 1, "round {round}");
+        assert_eq!(fps(&fresh), fps(&full), "round {round}");
         assert_ne!(fps(&partial), fps(&model), "round {round}: the names are fingerprinted");
         // The pinned fingerprints prove themselves for the next pin, as the full pass's do.
         assert_eq!(partial.fingerprinted.as_ref().map(|(_, d)| *d), full.fingerprinted.as_ref().map(|(_, d)| *d));
@@ -8429,11 +8456,22 @@ fn name_feature_inputs_and_param_defs_preserve_order_and_units() {
     doc.feature_mut(f1).unwrap().param_names = vec![String::new(), "custom_w".into()];
     doc.name_feature_inputs(f1);
     assert_eq!(doc.feature(f1).unwrap().param_names, vec!["d1", "custom_w", "d3"]);
-    let defs = doc.param_defs();
+    let mut defs = Vec::new();
+    let inch = counted(|| defs = doc.param_defs());
     let by_name: BTreeMap<&str, (&str, &str)> = defs.iter().map(|p| (p.name.as_str(), (p.expr.as_str(), p.unit.as_str()))).collect();
     assert_eq!(by_name.get("d1"), Some(&("10", "mm")));
     assert_eq!(by_name.get("custom_w"), Some(&("d2", "in")));
     assert_eq!(by_name.get("d3"), Some(&("30", "mm")));
+    assert_eq!(inch.literal_reads, 3, "a design in inches reads each named length input");
+    // In a design in mm every length input is in mm, a bare number or not: no input is read to
+    // tell (every command builds this list for every named input).
+    doc.units = "mm".into();
+    let mm = counted(|| defs = doc.param_defs());
+    let by_name: BTreeMap<&str, (&str, &str)> = defs.iter().map(|p| (p.name.as_str(), (p.expr.as_str(), p.unit.as_str()))).collect();
+    assert_eq!(by_name.get("d1"), Some(&("10", "mm")));
+    assert_eq!(by_name.get("custom_w"), Some(&("d2", "mm")));
+    assert_eq!(by_name.get("d3"), Some(&("30", "mm")));
+    assert_eq!(mm.literal_reads, 0);
 }
 
 /// `ShapeIndex` (used by `check_kept`, `Checks::detach`, `replaced`, and `added_bytes`) matches
