@@ -202,6 +202,7 @@ mod ray_pick;
 pub mod record;
 #[cfg(test)]
 mod record_eval_tests;
+pub mod record_geometry;
 mod repair;
 pub mod route;
 #[cfg(test)]

@@ -1586,6 +1586,7 @@ mod differential {
     use solidcore_ops::eval_surface::{self as ops, ExactSurface};
     use solidcore_record::Vec3;
     use solidcore_record::brep::{Curve, Frame, Surface};
+    use solidcraft_geom::prelude::*;
     use solidcraft_kernel_services::brep::eval as svc;
     use solidcraft_kernel_services::brep::normal_section as svc_section;
     use std::collections::BTreeMap;
@@ -1766,7 +1767,7 @@ mod differential {
     }
     /// `Some(None)` when both give nothing, `Some(Some(diff))` when both give a value, `None`
     /// when only one does.
-    fn pair<T>(a: Option<T>, b: Option<T>, d: impl Fn(&T, &T) -> f64) -> Option<Option<f64>> {
+    fn pair<A, B>(a: Option<A>, b: Option<B>, d: impl Fn(&A, &B) -> f64) -> Option<Option<f64>> {
         match (a, b) {
             (None, None) => Some(None),
             (Some(a), Some(b)) => Some(Some(d(&a, &b))),
@@ -1781,7 +1782,7 @@ mod differential {
     #[ignore = "differential run by hand before the record evaluator's callers move to solidcore's"]
     fn differential_record_eval_against_solidcore() {
         let cases: u64 = std::env::var("DIFF_CASES").ok().and_then(|s| s.parse().ok()).unwrap_or(400_000);
-        let mut rng = Rng(0x5eed_2849_1u64);
+        let mut rng = Rng(0x0005_eed2_8491_u64);
         let mut stats = BTreeMap::new();
         for case in 0..cases {
             if case % 2 == 0 {
@@ -1803,7 +1804,10 @@ mod differential {
                 note(&mut stats, format!("{name} new"), Some(Some(0.0)));
                 let (da, db) = (a.domain(), b.domain());
                 note(&mut stats, format!("{name} domain"), Some(Some(if format!("{da:?}") == format!("{db:?}") { 0.0 } else { 1.0 })));
-                let span = |r: Option<(f64, f64)>, rng: &mut Rng| r.map_or_else(|| rng.range(-20.0, 20.0), |(lo, hi)| rng.range(lo, hi));
+                let span = |r: Option<(f64, f64)>, rng: &mut Rng| match r {
+                    Some((lo, hi)) => rng.range(lo, hi),
+                    None => rng.range(-20.0, 20.0),
+                };
                 let (u, v) = (span(da.range[0], &mut rng), span(da.range[1], &mut rng));
                 note(
                     &mut stats,
