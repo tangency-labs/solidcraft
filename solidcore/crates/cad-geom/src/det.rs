@@ -1,12 +1,18 @@
 //! The transcendental functions, called through one module.
 //!
 //! solidcore (as `solidcore::math::det`) and cad-geom's own maths call these instead of `f64::sin`, `f64::exp`, `f64::powf` and the other
-//! transcendental methods of `std`. Each one calls the `std` method of the same name, so it
-//! returns the bits `std` returns. `std` calls the platform's C math library: Apple's libm, glibc
+//! transcendental methods of `std`. `std` calls the platform's C math library: Apple's libm, glibc
 //! (whose `x86_64` build picks an FMA variant by CPU), the MSVC CRT and wasm's libm round some
-//! arguments differently, by one to a few ulps, so the same design built on two machines can
-//! differ. With every call here, one pinned libm behind these functions gives every platform the
-//! same bits (#13866).
+//! arguments differently, by one to a few ulps, so the same design built on two machines could
+//! differ. These call the `libm` crate instead (#13866): a pure-Rust port of musl's libm (most
+//! of it from FreeBSD's msun; `cbrt` from CORE-MATH, correctly rounded). `atan2` is this
+//! crate's own (`det/atan2.rs`), within one ulp where the libm crate's is off by up to 1.44.
+//! Both are plain IEEE 754 `f64` arithmetic, which Rust never contracts into FMA or evaluates at
+//! a wider precision on `x86_64`, `aarch64` or `wasm32`. The libm crate's only per-architecture
+//! code is `sqrt`, `fma`, `rint`, `floor`, `ceil`, `trunc` and `fabs`, which are exact on every
+//! one of them, so every platform gets the same bits.
+//! `tests/det_bits.rs` pins a table of results, bit for bit, to run on each platform. NaN
+//! results compare as NaN, not by payload: wasm does not fix a NaN's bits.
 //!
 //! `sqrt`, `mul_add`, `abs`, `floor`, `ceil`, `round`, `trunc`, `min`, `max`, `copysign` and
 //! `rem_euclid` stay `std`'s: IEEE 754 rounds them correctly, or they are exact, so every
@@ -15,7 +21,7 @@
 //!
 //! Not upstream (SMLib calls the platform's C library). Deviations: none. No recursion.
 
-#![allow(clippy::disallowed_methods)] // the one caller of the methods clippy.toml bans
+mod atan2;
 
 /// The correctly rounded IEEE 754 square root, routed through the kernel's math API.
 #[inline]
@@ -28,161 +34,163 @@ pub fn sqrt(x: f64) -> f64 {
 #[inline]
 #[must_use]
 pub fn sin(x: f64) -> f64 {
-    x.sin()
+    libm::sin(x)
 }
 
 /// `cos x`.
 #[inline]
 #[must_use]
 pub fn cos(x: f64) -> f64 {
-    x.cos()
+    libm::cos(x)
 }
 
 /// `(sin x, cos x)`.
 #[inline]
 #[must_use]
 pub fn sin_cos(x: f64) -> (f64, f64) {
-    x.sin_cos()
+    libm::sincos(x)
 }
 
 /// `tan x`.
 #[inline]
 #[must_use]
 pub fn tan(x: f64) -> f64 {
-    x.tan()
+    libm::tan(x)
 }
 
 /// `asin x`, in `[-pi/2, pi/2]`; NaN outside `[-1, 1]`.
 #[inline]
 #[must_use]
 pub fn asin(x: f64) -> f64 {
-    x.asin()
+    libm::asin(x)
 }
 
 /// `acos x`, in `[0, pi]`; NaN outside `[-1, 1]`.
 #[inline]
 #[must_use]
 pub fn acos(x: f64) -> f64 {
-    x.acos()
+    libm::acos(x)
 }
 
 /// `atan x`, in `[-pi/2, pi/2]`.
 #[inline]
 #[must_use]
 pub fn atan(x: f64) -> f64 {
-    x.atan()
+    libm::atan(x)
 }
 
-/// The angle of `(x, y)`, in `[-pi, pi]` (`y.atan2(x)` of `std`: `y` first).
+/// The angle of `(x, y)`, in `[-pi, pi]` (`y.atan2(x)` of `std`: `y` first), within one ulp
+/// (the libm crate's own is off by up to 1.44 ulp; `det/atan2.rs` carries the quotient in two
+/// doubles and rounds once).
 #[inline]
 #[must_use]
 pub fn atan2(y: f64, x: f64) -> f64 {
-    y.atan2(x)
+    atan2::atan2(y, x)
 }
 
 /// `sinh x`.
 #[inline]
 #[must_use]
 pub fn sinh(x: f64) -> f64 {
-    x.sinh()
+    libm::sinh(x)
 }
 
 /// `cosh x`.
 #[inline]
 #[must_use]
 pub fn cosh(x: f64) -> f64 {
-    x.cosh()
+    libm::cosh(x)
 }
 
 /// `tanh x`.
 #[inline]
 #[must_use]
 pub fn tanh(x: f64) -> f64 {
-    x.tanh()
+    libm::tanh(x)
 }
 
 /// `asinh x`.
 #[inline]
 #[must_use]
 pub fn asinh(x: f64) -> f64 {
-    x.asinh()
+    libm::asinh(x)
 }
 
 /// `acosh x`; NaN below 1.
 #[inline]
 #[must_use]
 pub fn acosh(x: f64) -> f64 {
-    x.acosh()
+    libm::acosh(x)
 }
 
 /// `atanh x`; NaN outside `[-1, 1]`.
 #[inline]
 #[must_use]
 pub fn atanh(x: f64) -> f64 {
-    x.atanh()
+    libm::atanh(x)
 }
 
 /// `e^x`.
 #[inline]
 #[must_use]
 pub fn exp(x: f64) -> f64 {
-    x.exp()
+    libm::exp(x)
 }
 
 /// `2^x`.
 #[inline]
 #[must_use]
 pub fn exp2(x: f64) -> f64 {
-    x.exp2()
+    libm::exp2(x)
 }
 
 /// `e^x - 1`, accurate near 0.
 #[inline]
 #[must_use]
 pub fn exp_m1(x: f64) -> f64 {
-    x.exp_m1()
+    libm::expm1(x)
 }
 
 /// The natural logarithm.
 #[inline]
 #[must_use]
 pub fn ln(x: f64) -> f64 {
-    x.ln()
+    libm::log(x)
 }
 
 /// `ln(1 + x)`, accurate near 0.
 #[inline]
 #[must_use]
 pub fn ln_1p(x: f64) -> f64 {
-    x.ln_1p()
+    libm::log1p(x)
 }
 
 /// The base-2 logarithm.
 #[inline]
 #[must_use]
 pub fn log2(x: f64) -> f64 {
-    x.log2()
+    libm::log2(x)
 }
 
 /// The base-10 logarithm.
 #[inline]
 #[must_use]
 pub fn log10(x: f64) -> f64 {
-    x.log10()
+    libm::log10(x)
 }
 
-/// The logarithm of `x` to `base`.
+/// The logarithm of `x` to `base`: `ln x / ln base`, as `std` computes it.
 #[inline]
 #[must_use]
 pub fn log(x: f64, base: f64) -> f64 {
-    x.log(base)
+    libm::log(x) / libm::log(base)
 }
 
 /// `x^y`.
 #[inline]
 #[must_use]
 pub fn powf(x: f64, y: f64) -> f64 {
-    x.powf(y)
+    libm::pow(x, y)
 }
 
 /// `x^n` for an integer `n`: `cad_nurbs::powi`, binary exponentiation, which needs no libm.
@@ -198,14 +206,14 @@ pub fn powi(x: f64, n: i32) -> f64 {
 #[inline]
 #[must_use]
 pub fn cbrt(x: f64) -> f64 {
-    x.cbrt()
+    libm::cbrt(x)
 }
 
 /// `sqrt(x^2 + y^2)` without overflow or underflow in the squares.
 #[inline]
 #[must_use]
 pub fn hypot(x: f64, y: f64) -> f64 {
-    x.hypot(y)
+    libm::hypot(x, y)
 }
 
 #[cfg(test)]
@@ -239,6 +247,7 @@ mod tests {
     /// Where `f64::powi` is `__powidf2`, `powi` agrees with it bit for bit.
     #[cfg(not(target_env = "msvc"))]
     #[test]
+    #[allow(clippy::disallowed_methods)] // `std`'s `powi` is the reference here
     fn powi_is_powidf2_where_std_calls_it() {
         let mut x = 0.1_f64;
         for _ in 0..1000 {

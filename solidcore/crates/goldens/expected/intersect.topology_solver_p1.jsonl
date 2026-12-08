@@ -541,7 +541,7 @@
 {"case":"gen0322","input_hash":"5797a182de1b189e","ints":{"status":[0]},"values":{"out":[3.0,1e+20,0.0]}}
 {"case":"gen0323","input_hash":"3250843556e3c18a","ints":{"status":[0]},"values":{"out":[1.0,1.1854158e-8,1.0,1.0,1.0,1.0,0.0,-1.0,0.0001088768,-0.00038606288]}}
 {"case":"gen0324","input_hash":"f5347d6d26d33c29","ints":{"status":[0]},"values":{"out":[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]}}
-{"case":"gen0325","input_hash":"61bd0914bd4482bb","ints":{"status":[0]},"values":{"out":[1.0,1.0,1.0,1.0,2.0,2.0,3.0,2.0,0.0,1.0,21.749114]}}
+{"case":"gen0325","input_hash":"48bd9d5e1416640e","ints":{"status":[0]},"values":{"out":[1.0,1.0,1.0,1.0,2.0,2.0,3.0,2.0,1.5700925e-16,1.0,21.749114]}}
 {"case":"gen0326","input_hash":"578d3d010c63e86b","ints":{"status":[0]},"values":{"out":[3.0,0.0,0.0]}}
 {"case":"gen0327","input_hash":"1f6602fc718065e7","ints":{"status":[0]},"values":{"out":[2.0,1e+20,1.0,1.0,0.0,1.0,1.0,-1.0,9.9329638e-10]}}
 {"case":"gen0328","input_hash":"9ec2632ad427246e","ints":{"status":[0]},"values":{"out":[1.0,0.0,1.0,1.0,0.0,1.0,0.0,-1.0,947.41807]}}
@@ -2360,7 +2360,7 @@
 {"case":"gen2141","input_hash":"c6766174076b0b05","ints":{"status":[0]},"values":{"out":[4.0,1.4479095,0.0]}}
 {"case":"gen2142","input_hash":"02da6b2fed5de498","ints":{"status":[0]},"values":{"out":[1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0]}}
 {"case":"gen2143","input_hash":"cc6ea45309cc08a2","ints":{"status":[0]},"values":{"out":[1.0,1.0,1.0,1.0,0.0,1.0,1.0,1.0,1.0,1.0]}}
-{"case":"gen2144","input_hash":"672925d8f275fb7d","ints":{"status":[0]},"values":{"out":[2.0,1e+20,0.0]}}
+{"case":"gen2144","input_hash":"fc86035030639fff","ints":{"status":[0]},"values":{"out":[2.0,1e+20,0.0]}}
 {"case":"gen2145","input_hash":"2f58f59762792f06","ints":{"status":[0]},"values":{"out":[1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0]}}
 {"case":"gen2146","input_hash":"ea7ebd2f99eff044","ints":{"status":[1006]},"values":{"out":[1.0,2.0743136,0.0]}}
 {"case":"gen2147","input_hash":"8973d07e9d679212","ints":{"status":[0]},"values":{"out":[1.0,0.000075282162,1.0,1.0,1.0,1.0,0.0,-1.0,0.0086765294,1.0]}}
@@ -2484,7 +2484,7 @@
 {"case":"gen2265","input_hash":"b39209fd86f5c39f","ints":{"status":[0]},"values":{"out":[1.0,1.1093356e-31,1.0,1.0,1.0,1.0,0.0,-1.0,-3.3306691e-16,0.43737364]}}
 {"case":"gen2266","input_hash":"1327d88125860560","ints":{"status":[0]},"values":{"out":[3.0,0.85683944,1.0,1.0,0.0,2.0,1.0,0.0,0.0]}}
 {"case":"gen2267","input_hash":"3317bbe64f3cbde0","ints":{"status":[0]},"values":{"out":[1.0,29716314000.0,0.0]}}
-{"case":"gen2268","input_hash":"63dfab8a57693b0e","ints":{"status":[0]},"values":{"out":[1.0,0.60204083,1.0,1.0,1.0,2.0,1.0,2.0,0.7759129,79.32403]}}
+{"case":"gen2268","input_hash":"bcdb7283e218421e","ints":{"status":[0]},"values":{"out":[1.0,0.60204083,1.0,1.0,1.0,2.0,1.0,2.0,0.7759129,79.32403]}}
 {"case":"gen2269","input_hash":"2fbe84d3903eca5b","ints":{"status":[0]},"values":{"out":[1.0,0.0,1.0,1.0,2.0,2.0,3.0,2.0,0.0,1.0,1.4552053]}}
 {"case":"gen2270","input_hash":"10efcae5c43ceab6","ints":{"status":[0]},"values":{"out":[1.0,1e+20,0.0]}}
 {"case":"gen2271","input_hash":"3bbd1fea07943dfc","ints":{"status":[0]},"values":{"out":[2.0,1e+20,0.0]}}

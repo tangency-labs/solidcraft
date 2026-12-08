@@ -124,7 +124,7 @@
 {"case":"far_rect_offset","input_hash":"9615edb1d62aed3c","values":{"rec":[1001.0]}}
 {"case":"far_rect_trim_width","input_hash":"3d502086edd50507","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,10000000000.0],"n":25}}}
 {"case":"gen0000","input_hash":"440a8bae14588766","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
-{"case":"gen0001","input_hash":"9fe8b3fd995dc489","values":{"rec":{"m":[14505.816,14561.613,1433.8898,922.57325,-6.7835719,14022.0],"n":45}}}
+{"case":"gen0001","input_hash":"754ada1c28ae099d","values":{"rec":{"m":[14505.816,14561.613,1433.8898,922.57325,-6.7835719,14022.0],"n":45}}}
 {"case":"gen0002","input_hash":"fd6d3dde27b96e9d","values":{"rec":[0.0,0.0,0.0,0.0,0.0,0.0]}}
 {"case":"gen0003","input_hash":"d067bcc942c4b4b5","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":56}}}
 {"case":"gen0004","input_hash":"e0cdbfc556c2bca5","values":{"rec":[0.0,0.0,0.0]}}
@@ -141,7 +141,7 @@
 {"case":"gen0015","input_hash":"4342120967819012","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
 {"case":"gen0016","input_hash":"32d8b114e82142ad","values":{"rec":{"m":[14060.707,14343.816,1014.0159,1037.6042,-22.481655,14022.0],"n":55}}}
 {"case":"gen0017","input_hash":"a2394a4b8337a37a","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,2277196.2],"n":54}}}
-{"case":"gen0018","input_hash":"ce276d4c20b68a1d","values":{"rec":{"m":[28125.264,28890.842,8331.4044,1691.1052,-176.14803,14021.0],"n":88}}}
+{"case":"gen0018","input_hash":"88ffc28027da2314","values":{"rec":{"m":[28125.264,28890.842,8331.4044,1691.1052,-176.14803,14021.0],"n":88}}}
 {"case":"gen0019","input_hash":"c594407064d4c654","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
 {"case":"gen0020","input_hash":"e6ed07814a72e70d","values":{"rec":[0.0,1.0,0.0,0.0,0.0,0.0,0.0]}}
 {"case":"gen0021","input_hash":"98d8642defe6b0a5","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
@@ -232,7 +232,7 @@
 {"case":"gen0106","input_hash":"08cc334bff93f210","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
 {"case":"gen0107","input_hash":"444f96771aa2a1e2","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":56}}}
 {"case":"gen0108","input_hash":"da4a270eca9f7a47","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
-{"case":"gen0109","input_hash":"28ede8a39b05ea8b","values":{"rec":{"m":[28383.611,28449.875,7482.768,1873.6331,-3.9839916,14021.0],"n":98}}}
+{"case":"gen0109","input_hash":"bf4897114da6cda5","values":{"rec":{"m":[28383.611,28449.875,7482.768,1873.6331,-3.9839916,14021.0],"n":98}}}
 {"case":"gen0110","input_hash":"1d49f47d4db8c513","values":{"rec":[0.0,0.0,0.0]}}
 {"case":"gen0111","input_hash":"d257cd39f4b86023","values":{"rec":[0.0,0.0]}}
 {"case":"gen0112","input_hash":"bd25245dda02d42f","values":{"rec":[0.0,0.0]}}
@@ -344,7 +344,7 @@
 {"case":"gen0218","input_hash":"9840a7ccce03fb28","values":{"rec":[0.0,0.0,0.0]}}
 {"case":"gen0219","input_hash":"2824fe44515ed1dc","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
 {"case":"gen0220","input_hash":"f3c192545202710d","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
-{"case":"gen0221","input_hash":"05a44d75c5473420","values":{"rec":{"m":[14340.503,14458.13,1367.7292,840.05085,-11.246238,14021.0],"n":45}}}
+{"case":"gen0221","input_hash":"04b3a8fa4c9f6574","values":{"rec":{"m":[14340.503,14458.13,1367.7292,840.05085,-11.246238,14021.0],"n":45}}}
 {"case":"gen0222","input_hash":"fe7ad2f73bd364ab","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
 {"case":"gen0223","input_hash":"179d75f912c5521d","values":{"rec":[0.0,0.0,0.0]}}
 {"case":"gen0224","input_hash":"13969da69a2912f3","values":{"rec":{"m":[14364.162,14369.37,1388.9108,915.98879,-0.89302302,14022.0],"n":45}}}
@@ -486,7 +486,7 @@
 {"case":"gen0360","input_hash":"efe68dc983559849","values":{"rec":[0.0,0.0,0.0,0.0,0.0,0.0]}}
 {"case":"gen0361","input_hash":"258543f358b2cb70","values":{"rec":[0.0,0.0,0.0,0.0,0.0,0.0,0.0]}}
 {"case":"gen0362","input_hash":"cb553fcec3819197","values":{"rec":[0.0,0.0,0.0,0.0,0.0,0.0,0.0]}}
-{"case":"gen0363","input_hash":"68e875ce9a2be74c","values":{"rec":[0.0,0.0]}}
+{"case":"gen0363","input_hash":"7f7db623c10fa810","values":{"rec":[0.0,0.0]}}
 {"case":"gen0364","input_hash":"e5fc7c5bc8badbd9","values":{"rec":[0.0,0.0,0.0]}}
 {"case":"gen0365","input_hash":"f6c1321c7f092a9d","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
 {"case":"gen0366","input_hash":"d5802be764dac412","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
@@ -494,7 +494,7 @@
 {"case":"gen0368","input_hash":"4a2d14ab9f04b7e9","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14010.0],"n":35}}}
 {"case":"gen0369","input_hash":"6867f82ccba134e1","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
 {"case":"gen0370","input_hash":"dbfe4d33f856eea1","values":{"rec":[0.0,0.0]}}
-{"case":"gen0371","input_hash":"a9332019dc38191a","values":{"rec":{"m":[14394.196,14556.598,1383.8844,824.68028,-10.559833,14022.0],"n":45}}}
+{"case":"gen0371","input_hash":"ac99ff32aa0fe54d","values":{"rec":{"m":[14394.196,14556.598,1383.8844,824.68028,-10.559833,14022.0],"n":45}}}
 {"case":"gen0372","input_hash":"a219d072d2144d16","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14010.0],"n":35}}}
 {"case":"gen0373","input_hash":"7f875a016ca1cb1b","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
 {"case":"gen0374","input_hash":"52308ea4ad539e0f","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":56}}}
@@ -510,7 +510,7 @@
 {"case":"gen0384","input_hash":"1ee5945bbcbc6950","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14010.0],"n":35}}}
 {"case":"gen0385","input_hash":"c0b1ceffacdb1698","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
 {"case":"gen0386","input_hash":"419fd2bae6804348","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
-{"case":"gen0387","input_hash":"eeadfdab920ad833","values":{"rec":[0.0,0.0]}}
+{"case":"gen0387","input_hash":"49c1f51d49d9d021","values":{"rec":[0.0,0.0]}}
 {"case":"gen0388","input_hash":"cb11bb3b72b77868","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
 {"case":"gen0389","input_hash":"10b42457e652c54b","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":56}}}
 {"case":"gen0390","input_hash":"6f9eacbb231fa9d9","values":{"rec":[0.0,0.0,0.0]}}
@@ -638,7 +638,7 @@
 {"case":"gen0512","input_hash":"b8f8e3b64b2cc2c1","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,924783.05],"n":54}}}
 {"case":"gen0513","input_hash":"270ef55e215e7712","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,2250450.5],"n":54}}}
 {"case":"gen0514","input_hash":"8a9025a1aedc1d73","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,1596711.2],"n":54}}}
-{"case":"gen0515","input_hash":"1d2a358630e47abd","values":{"rec":{"m":[14510.642,14518.539,897.89633,1466.2188,-0.65417843,14021.0],"n":75}}}
+{"case":"gen0515","input_hash":"84adb8aa87d7f4f5","values":{"rec":{"m":[14510.642,14518.539,897.89633,1466.2188,-0.65417843,14021.0],"n":75}}}
 {"case":"gen0516","input_hash":"ed3b31721fdc8fc8","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14033.0],"n":25}}}
 {"case":"gen0517","input_hash":"acf9d3a005db9fc1","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
 {"case":"gen0518","input_hash":"f8b8858fd417e46b","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
@@ -944,7 +944,7 @@
 {"case":"gen0818","input_hash":"479823ac5ab203cf","values":{"rec":[0.0,0.0,0.0]}}
 {"case":"gen0819","input_hash":"2bdf7f2af9de4c31","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14010.0],"n":35}}}
 {"case":"gen0820","input_hash":"a96c624a46ce4d7f","values":{"rec":{"m":[13935.409,14288.611,987.59603,1032.0743,-88.341486,14022.0],"n":55}}}
-{"case":"gen0821","input_hash":"8bfa73f7215e1fdb","values":{"rec":{"m":[14565.974,14580.012,1207.8196,1017.9216,-2.1860489,14022.0],"n":55}}}
+{"case":"gen0821","input_hash":"3febea2aee1829b1","values":{"rec":{"m":[14565.974,14580.012,1207.8196,1017.9216,-2.1860489,14022.0],"n":55}}}
 {"case":"gen0822","input_hash":"f434dd3b1942b129","values":{"rec":{"m":[14620.128,14621.668,1489.7071,849.50563,-0.63688675,14021.0],"n":45}}}
 {"case":"gen0823","input_hash":"c2af33491718b932","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
 {"case":"gen0824","input_hash":"e221cab1f759a225","values":{"rec":[0.0,0.0,0.0]}}
@@ -1010,7 +1010,7 @@
 {"case":"gen0884","input_hash":"8a258c65fbb2e86d","values":{"rec":[0.0,0.0,0.0]}}
 {"case":"gen0885","input_hash":"0e2d4b113e7df2ac","values":{"rec":[0.0,0.0,0.0,0.0,0.0,0.0]}}
 {"case":"gen0886","input_hash":"2c920f53c6d6d4a5","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
-{"case":"gen0887","input_hash":"760dcf228c44bc62","values":{"rec":{"m":[28879.786,28952.276,8674.7225,1627.7137,-31.12483,14022.0],"n":88}}}
+{"case":"gen0887","input_hash":"b9a0f31d27edd63e","values":{"rec":{"m":[28879.786,28952.276,8674.7225,1627.7137,-31.12483,14022.0],"n":88}}}
 {"case":"gen0888","input_hash":"ec294891db5a5c45","values":{"rec":{"m":[14168.992,14173.435,1071.4339,980.03657,-0.93913719,14022.0],"n":55}}}
 {"case":"gen0889","input_hash":"42441fe5b79016ae","values":{"rec":{"m":[13719.926,14462.961,1130.3371,844.96721,-176.28427,14021.0],"n":45}}}
 {"case":"gen0890","input_hash":"4f8594fd0502799e","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,178062.49],"n":44}}}
@@ -1045,7 +1045,7 @@
 {"case":"gen0919","input_hash":"029917857430a24a","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":56}}}
 {"case":"gen0920","input_hash":"6725c4b06240536d","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
 {"case":"gen0921","input_hash":"eaf1a30b57b45640","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
-{"case":"gen0922","input_hash":"1b753caf1bc70728","values":{"rec":[0.0,0.0]}}
+{"case":"gen0922","input_hash":"30775e7c8e55c5c5","values":{"rec":[0.0,0.0]}}
 {"case":"gen0923","input_hash":"7b0adf5500e098ab","values":{"rec":{"m":[14183.79,14207.421,1088.2995,1136.3558,-2.1899021,14021.0],"n":55}}}
 {"case":"gen0924","input_hash":"747f5d8f8407dcb4","values":{"rec":[0.0,0.0]}}
 {"case":"gen0925","input_hash":"14f67c81b66495b7","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14010.0],"n":35}}}
@@ -1056,7 +1056,7 @@
 {"case":"gen0930","input_hash":"187e93d5b0d0942c","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14010.0],"n":35}}}
 {"case":"gen0931","input_hash":"9ded2988b6bf45c2","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14010.0],"n":35}}}
 {"case":"gen0932","input_hash":"e47a6173e947e032","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
-{"case":"gen0933","input_hash":"d5416d7c5790b973","values":{"rec":[0.0,0.0]}}
+{"case":"gen0933","input_hash":"a51cc533d92296d7","values":{"rec":[0.0,0.0]}}
 {"case":"gen0934","input_hash":"5121b4cbdc985a33","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,1551786.2],"n":44}}}
 {"case":"gen0935","input_hash":"46e92adb365be368","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14010.0],"n":44}}}
 {"case":"gen0936","input_hash":"9538f293fd160c25","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":56}}}
@@ -1125,7 +1125,7 @@
 {"case":"gen0999","input_hash":"effdb2c517cb6e3d","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
 {"case":"gen1000","input_hash":"9d32757b40a33114","values":{"rec":[0.0,0.0,0.0,0.0,0.0,0.0,0.0]}}
 {"case":"gen1001","input_hash":"f6059fe4d611ce68","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
-{"case":"gen1002","input_hash":"5e149c65608ab23a","values":{"rec":[0.0,0.0]}}
+{"case":"gen1002","input_hash":"d9287edd3e3ac6a8","values":{"rec":[0.0,0.0]}}
 {"case":"gen1003","input_hash":"05f0f04ffc2c6da5","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,1427449.5],"n":54}}}
 {"case":"gen1004","input_hash":"b0ecd0bd11dc045f","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14010.0],"n":35}}}
 {"case":"gen1005","input_hash":"180f820a7dfe216e","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
@@ -1135,7 +1135,7 @@
 {"case":"gen1009","input_hash":"421ef77ff0616270","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
 {"case":"gen1010","input_hash":"c3b88dfd1bfe8572","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
 {"case":"gen1011","input_hash":"80d7281aca0f8374","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14033.0],"n":37}}}
-{"case":"gen1012","input_hash":"9cfd282b4a3d37c1","values":{"rec":{"m":[28597.7,28955.854,8545.8601,1710.3875,-97.985043,14022.0],"n":88}}}
+{"case":"gen1012","input_hash":"973cffe35711aa5f","values":{"rec":{"m":[28597.7,28955.854,8545.8601,1710.3875,-97.985043,14022.0],"n":88}}}
 {"case":"gen1013","input_hash":"0c0617f0d3952091","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14010.0],"n":35}}}
 {"case":"gen1014","input_hash":"95ea74fc31b14d95","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
 {"case":"gen1015","input_hash":"e9ef345db628ae7b","values":{"rec":[0.0,0.0]}}
@@ -1148,7 +1148,7 @@
 {"case":"gen1022","input_hash":"c67c4f828a4d1b59","values":{"rec":{"m":[14789.92,14914.531,1260.4958,1143.0509,-11.245594,14021.0],"n":55}}}
 {"case":"gen1023","input_hash":"0a11f3ef5f19d6b2","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14010.0],"n":35}}}
 {"case":"gen1024","input_hash":"60c9256c46fd4337","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14033.0],"n":45}}}
-{"case":"gen1025","input_hash":"27c2bc48902897a8","values":{"rec":{"m":[14090.851,14164.903,1272.9786,790.66022,-8.3412001,14022.0],"n":45}}}
+{"case":"gen1025","input_hash":"35c967fb4c4f28f9","values":{"rec":{"m":[14090.851,14164.903,1272.9786,790.66022,-8.3412001,14022.0],"n":45}}}
 {"case":"gen1026","input_hash":"c574bf66c97a8947","values":{"rec":{"m":[14793.37,14800.46,1556.0646,839.46662,-0.8569189,14021.0],"n":45}}}
 {"case":"gen1027","input_hash":"4512a58f665bece4","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14010.0],"n":35}}}
 {"case":"gen1028","input_hash":"3f4fbd4b88ab9b3d","values":{"rec":[0.0,0.0]}}
@@ -1262,7 +1262,7 @@
 {"case":"gen1136","input_hash":"dde0786afcbe757f","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14010.0],"n":35}}}
 {"case":"gen1137","input_hash":"11614d3738a548d3","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
 {"case":"gen1138","input_hash":"f3687aec84000432","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
-{"case":"gen1139","input_hash":"7ee4d259e27e12a8","values":{"rec":[0.0,0.0]}}
+{"case":"gen1139","input_hash":"d96b96c879e063e9","values":{"rec":[0.0,0.0]}}
 {"case":"gen1140","input_hash":"f65861955174f281","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,1538999.7],"n":54}}}
 {"case":"gen1141","input_hash":"57b1932f003eef74","values":{"rec":[0.0,0.0,0.0,0.0,0.0,0.0,0.0]}}
 {"case":"gen1142","input_hash":"3700bca21eaf0a8d","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
@@ -1299,7 +1299,7 @@
 {"case":"gen1173","input_hash":"b8aa11c1613df4e2","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
 {"case":"gen1174","input_hash":"b0b5aca42854e2a4","values":{"rec":[0.0,0.0,0.0,0.0,0.0,0.0,0.0]}}
 {"case":"gen1175","input_hash":"66f50a7ed5285cc5","values":{"rec":{"m":[610596.59,12859622.0,-110789.23,981.53804,-1642100.6,1573984.5],"n":45}}}
-{"case":"gen1176","input_hash":"2365da0f26b74f6f","values":{"rec":{"m":[14095.728,14173.878,1287.2672,818.75608,-37.20853,14022.0],"n":45}}}
+{"case":"gen1176","input_hash":"3846a3f04c05e084","values":{"rec":{"m":[14095.728,14173.878,1287.2672,818.75608,-37.20853,14022.0],"n":45}}}
 {"case":"gen1177","input_hash":"c125bdc0d4c7d73f","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":56}}}
 {"case":"gen1178","input_hash":"07190161e3f3c0f4","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
 {"case":"gen1179","input_hash":"b775c266e0e727e9","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,1344679.9],"n":54}}}
@@ -1363,7 +1363,7 @@
 {"case":"gen1237","input_hash":"555d2c277597e5d4","values":{"rec":{"m":[14139.44,14232.3,1055.5974,1013.3414,-4.6669255,14022.0],"n":55}}}
 {"case":"gen1238","input_hash":"8943c23318bb0c13","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
 {"case":"gen1239","input_hash":"fdc02817706f7f8c","values":{"rec":{"m":[29234.835,29377.039,9313.4178,1966.8041,-10.151137,14021.0],"n":98}}}
-{"case":"gen1240","input_hash":"69021d71cf4f9afd","values":{"rec":{"m":[28604.548,28637.168,8317.0029,1654.2007,-2.1430238,14022.0],"n":88}}}
+{"case":"gen1240","input_hash":"6ae8efeb214ca3cd","values":{"rec":{"m":[28604.548,28637.168,8317.0029,1654.2007,-2.1430238,14022.0],"n":88}}}
 {"case":"gen1241","input_hash":"48d397068e39bfc5","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
 {"case":"gen1242","input_hash":"6923153ab90d2622","values":{"rec":{"m":[14598.938,14603.978,1049.4803,1347.6077,-0.77630982,14022.0],"n":65}}}
 {"case":"gen1243","input_hash":"2c8809da510328f6","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,582913.46],"n":54}}}
@@ -1414,7 +1414,7 @@
 {"case":"gen1288","input_hash":"7b2d4538aa7e11a9","values":{"rec":[0.0,0.0]}}
 {"case":"gen1289","input_hash":"5363b5a6ae7d08d7","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,1979984.2],"n":54}}}
 {"case":"gen1290","input_hash":"3dc2a28c28fcdee0","values":{"rec":[0.0,0.0,0.0,0.0,0.0,0.0]}}
-{"case":"gen1291","input_hash":"b497fecbb115fe81","values":{"rec":[0.0,0.0]}}
+{"case":"gen1291","input_hash":"f7cc6fc05a9d0ab1","values":{"rec":[0.0,0.0]}}
 {"case":"gen1292","input_hash":"b3f117cf08e72a3c","values":{"rec":[0.0,0.0]}}
 {"case":"gen1293","input_hash":"5df90c767fabd293","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
 {"case":"gen1294","input_hash":"6af09150e9470ab4","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14010.0],"n":35}}}
@@ -1463,7 +1463,7 @@
 {"case":"gen1337","input_hash":"6cc6c9fa997d18c0","values":{"rec":{"m":[28640.633,28982.599,7648.398,1806.1746,-12.569959,14022.0],"n":98}}}
 {"case":"gen1338","input_hash":"ae09ae0938e27ba4","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":56}}}
 {"case":"gen1339","input_hash":"2e47262f027f4bcb","values":{"rec":{"m":[14524.238,14922.465,910.17,1366.6493,-23.3466,14021.0],"n":75}}}
-{"case":"gen1340","input_hash":"dd8c430e818dd4f9","values":{"rec":{"m":[29010.701,29162.503,8595.198,1674.9972,-10.789548,14022.0],"n":88}}}
+{"case":"gen1340","input_hash":"23a6fd0695860300","values":{"rec":{"m":[29010.701,29162.503,8595.198,1674.9972,-10.789548,14022.0],"n":88}}}
 {"case":"gen1341","input_hash":"1b5559285bb9d695","values":{"rec":[0.0,0.0]}}
 {"case":"gen1342","input_hash":"70322c9d2db8131c","values":{"rec":[0.0,0.0]}}
 {"case":"gen1343","input_hash":"6f4d8722f69d08e1","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
@@ -1497,7 +1497,7 @@
 {"case":"gen1371","input_hash":"96983e1875d11c70","values":{"rec":[0.0,0.0,0.0,0.0,0.0,0.0,0.0]}}
 {"case":"gen1372","input_hash":"2becdc5358911c69","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14010.0],"n":43}}}
 {"case":"gen1373","input_hash":"072d6e0f129f770d","values":{"rec":[0.0,0.0]}}
-{"case":"gen1374","input_hash":"f2b54308e7fb9dab","values":{"rec":[0.0,0.0]}}
+{"case":"gen1374","input_hash":"3a57946d442dc29f","values":{"rec":[0.0,0.0]}}
 {"case":"gen1375","input_hash":"471bd2b80bedb862","values":{"rec":[0.0,0.0]}}
 {"case":"gen1376","input_hash":"38d73e5597de3e80","values":{"rec":[0.0,0.0,0.0]}}
 {"case":"gen1377","input_hash":"95f43f0f94b2c892","values":{"rec":[0.0,0.0,0.0,0.0,0.0,0.0,0.0]}}
@@ -1526,7 +1526,7 @@
 {"case":"gen1400","input_hash":"f5406ab8b80abf8e","values":{"rec":[0.0,0.0,0.0,0.0,0.0,0.0]}}
 {"case":"gen1401","input_hash":"7970343a4fb9251e","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
 {"case":"gen1402","input_hash":"0a28bbad4dfb024c","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
-{"case":"gen1403","input_hash":"d7788a318c9483b6","values":{"rec":{"m":[14071.994,14227.734,1268.1695,794.668,-10.405918,14022.0],"n":45}}}
+{"case":"gen1403","input_hash":"25e72bcf9ce58a4f","values":{"rec":{"m":[14071.994,14227.734,1268.1695,794.668,-10.405918,14022.0],"n":45}}}
 {"case":"gen1404","input_hash":"7f1baa2d5dffad21","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,549658.77],"n":54}}}
 {"case":"gen1405","input_hash":"51cf2b96043b76aa","values":{"rec":{"m":[15037.627,15052.258,1266.9203,408.16012,-4.4224244,15011.0],"n":24}}}
 {"case":"gen1406","input_hash":"70fdde61d4345125","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
@@ -1544,7 +1544,7 @@
 {"case":"gen1418","input_hash":"4fabfaf75081fc57","values":{"rec":[0.0,0.0,0.0]}}
 {"case":"gen1419","input_hash":"30968a5c833ab9bf","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
 {"case":"gen1420","input_hash":"34fcfcc30d7b96c3","values":{"rec":{"m":[14420.047,14479.07,1409.9406,822.50385,-7.9883319,14022.0],"n":45}}}
-{"case":"gen1421","input_hash":"3c7484526db31f81","values":{"rec":{"m":[14171.698,14193.712,1312.1507,822.6521,-2.4079043,14022.0],"n":45}}}
+{"case":"gen1421","input_hash":"8039ba888eab105e","values":{"rec":{"m":[14171.698,14193.712,1312.1507,822.6521,-2.4079043,14022.0],"n":45}}}
 {"case":"gen1422","input_hash":"74d938644fcfc94d","values":{"rec":[0.0,0.0,0.0]}}
 {"case":"gen1423","input_hash":"55c7c2a56e7275ec","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14010.0],"n":35}}}
 {"case":"gen1424","input_hash":"420ccbbbb878388a","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14010.0],"n":35}}}
@@ -1675,7 +1675,7 @@
 {"case":"gen1549","input_hash":"2c2fb3f289db7de9","values":{"rec":[0.0,0.0,0.0,0.0,0.0,0.0,0.0]}}
 {"case":"gen1550","input_hash":"dcbf1ae2c49e9429","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
 {"case":"gen1551","input_hash":"4ee5caa94c5cba84","values":{"rec":[0.0,0.0]}}
-{"case":"gen1552","input_hash":"c3f6488d62de2d29","values":{"rec":[0.0,0.0]}}
+{"case":"gen1552","input_hash":"8d12826c6faf9052","values":{"rec":[0.0,0.0]}}
 {"case":"gen1553","input_hash":"22faa92705cb78bc","values":{"rec":{"m":[14331.762,14411.929,1369.7464,925.33557,-9.313348,14021.0],"n":45}}}
 {"case":"gen1554","input_hash":"17532e6acce42e8c","values":{"rec":[0.0,0.0,0.0]}}
 {"case":"gen1555","input_hash":"abcb35907ccfb52d","values":{"rec":[0.0,0.0,0.0,0.0,0.0,0.0,0.0]}}
@@ -1738,7 +1738,7 @@
 {"case":"gen1612","input_hash":"9c4f3b90b04a7045","values":{"rec":[0.0,0.0,0.0]}}
 {"case":"gen1613","input_hash":"9bd2927f32bcca28","values":{"rec":[0.0,0.0]}}
 {"case":"gen1614","input_hash":"0cbd7a0766de54af","values":{"rec":[0.0,0.0,0.0,0.0,0.0,0.0,0.0]}}
-{"case":"gen1615","input_hash":"dcddfe78e55537d2","values":{"rec":[0.0,0.0]}}
+{"case":"gen1615","input_hash":"40856c16528267a6","values":{"rec":[0.0,0.0]}}
 {"case":"gen1616","input_hash":"4909dd1436cbfea4","values":{"rec":[0.0,0.0,0.0,0.0,0.0,0.0,0.0]}}
 {"case":"gen1617","input_hash":"c4826ce6fc7f19d1","values":{"rec":{"m":[28706.437,28941.253,8336.5437,1618.6325,-8.1994388,14022.0],"n":88}}}
 {"case":"gen1618","input_hash":"7091c1677cd6a72c","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":56}}}
@@ -1911,7 +1911,7 @@
 {"case":"gen1785","input_hash":"5f4f16f7486426c4","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
 {"case":"gen1786","input_hash":"168b1100545799c5","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14033.0],"n":25}}}
 {"case":"gen1787","input_hash":"ee85288b7a89b7d4","values":{"rec":[0.0,0.0]}}
-{"case":"gen1788","input_hash":"31416aaad8b0b365","values":{"rec":[0.0,0.0]}}
+{"case":"gen1788","input_hash":"710c06e21582147d","values":{"rec":[0.0,0.0]}}
 {"case":"gen1789","input_hash":"8191e8b730adc813","values":{"rec":[0.0,0.0]}}
 {"case":"gen1790","input_hash":"6a6f2c051b3874dc","values":{"rec":[0.0,0.0,0.0,0.0,0.0,0.0,0.0]}}
 {"case":"gen1791","input_hash":"c638ce1a7a15a14f","values":{"rec":[0.0,0.0]}}
@@ -1934,7 +1934,7 @@
 {"case":"gen1808","input_hash":"dd34b1ed3baa63db","values":{"rec":[0.0,1.0,0.0,0.0,0.0,0.0,0.0]}}
 {"case":"gen1809","input_hash":"cb1beafee57bd5f5","values":{"rec":[0.0,0.0]}}
 {"case":"gen1810","input_hash":"081dca8144d48630","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14033.0],"n":48}}}
-{"case":"gen1811","input_hash":"a67f62b882d53768","values":{"rec":[0.0,0.0]}}
+{"case":"gen1811","input_hash":"f76f8b0627d97588","values":{"rec":[0.0,0.0]}}
 {"case":"gen1812","input_hash":"a2963d15e31951fe","values":{"rec":[0.0,0.0,0.0]}}
 {"case":"gen1813","input_hash":"3d6f1012f12d378b","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
 {"case":"gen1814","input_hash":"5723b1686db1d857","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":56}}}
@@ -2113,10 +2113,10 @@
 {"case":"gen1987","input_hash":"94ef4a152c2f7cba","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
 {"case":"gen1988","input_hash":"42575739e7ddc43d","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14010.0],"n":35}}}
 {"case":"gen1989","input_hash":"3910fe2807dc615f","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,15011.0],"n":54}}}
-{"case":"gen1990","input_hash":"4a17306fa6a13e96","values":{"rec":[0.0,0.0]}}
+{"case":"gen1990","input_hash":"7dca72a3245be347","values":{"rec":[0.0,0.0]}}
 {"case":"gen1991","input_hash":"85c924bdf28d01de","values":{"rec":[0.0,0.0]}}
 {"case":"gen1992","input_hash":"991e3353db0b95c4","values":{"rec":[0.0,0.0]}}
-{"case":"gen1993","input_hash":"a4069302a29f71ed","values":{"rec":[0.0,0.0]}}
+{"case":"gen1993","input_hash":"30ce4d7591bcb62e","values":{"rec":[0.0,0.0]}}
 {"case":"gen1994","input_hash":"83848f766d76ad8d","values":{"rec":[0.0,0.0]}}
 {"case":"gen1995","input_hash":"f1568642f853c5a0","values":{"rec":[0.0,0.0,0.0,0.0,0.0,0.0]}}
 {"case":"gen1996","input_hash":"0d61858ee1be38d7","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14010.0],"n":43}}}

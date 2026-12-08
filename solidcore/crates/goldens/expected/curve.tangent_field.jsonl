@@ -758,7 +758,7 @@
 {"case":"rt0104","input_hash":"9080fbb884b8f3d8","ints":{"status":[0]},"values":{"out":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14033.0],"n":346}}}
 {"case":"rt0105","input_hash":"9170dbd22eeba3a2","ints":{"status":[0]},"values":{"out":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14033.0],"n":11551}}}
 {"case":"rt0106","input_hash":"5b7104ef0d36e777","ints":{"status":[1001]},"values":{"out":[0.0]}}
-{"case":"rt0107","input_hash":"5d36497eb90de6b4","ints":{"status":[0]},"values":{"out":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14033.0],"n":3556}}}
+{"case":"rt0107","input_hash":"5d36497eb90de6b4","ints":{"status":[0]},"values":{"out":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14033.0],"n":3571}}}
 {"case":"rt0108","input_hash":"736580e3eda84194","ints":{"status":[0]},"values":{"out":[-360.07888,327.54427,0.0,-352.35098,334.73617,0.0]}}
 {"case":"rt0109","input_hash":"576fb28294f53038","ints":{"status":[0]},"values":{"out":[-190.36813,0.0,0.0,0.0,950.21762,965.02515]}}
 {"case":"rt0110","input_hash":"477ae85badc41884","ints":{"status":[0]},"values":{"out":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14033.0],"n":346}}}

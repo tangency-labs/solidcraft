@@ -2616,8 +2616,8 @@
 {"case":"torus_e0_face","input_hash":"f06e1746fa79b18e","values":{"state":[4.0,0.0,2.0,1.0]}}
 {"case":"torus_e0_face_null","input_hash":"b93e22b3c2d7c7ba","values":{"state":[-1.0,-1.0,-2.0,0.0]}}
 {"case":"torus_e0_filtered","input_hash":"7ad47953c61bee43","values":{"state":[0.0,1.0,0.0,1.0,0.0,1.0,0.0,0.0,1.0,0.0,0.0]}}
-{"case":"torus_e0_gaps","input_hash":"1f68480700185844","values":{"state":[0.0,0.0,3.9720546e-15,6.0,0.0,3.9720546e-15,0.0,3.9720546e-15,0.0,3.9720546e-15,0.0,3.9720546e-15,1.0,0.0,1.0,0.0]}}
-{"case":"torus_e0_gaps_tol","input_hash":"a24e94353d1fb7d4","values":{"state":[0.0,0.0,3.9720546e-15,0.0]}}
+{"case":"torus_e0_gaps","input_hash":"1f68480700185844","values":{"state":[0.0,0.0,4.7207331e-15,6.0,0.0,4.7207331e-15,0.0,4.7207331e-15,0.0,4.7207331e-15,0.0,4.7207331e-15,1.0,0.0,1.0,0.0]}}
+{"case":"torus_e0_gaps_tol","input_hash":"a24e94353d1fb7d4","values":{"state":[0.0,0.0,4.7207331e-15,0.0]}}
 {"case":"torus_e0_manifold_end_end","input_hash":"dfdc9886cd2246f0","values":{"state":{"m":[325.2843,325.2843,185.79652,1428.3312,0.0,120.0],"n":98}}}
 {"case":"torus_e0_manifold_end_start","input_hash":"a2fa76390adda4bc","values":{"state":{"m":[321.2843,321.2843,186.45978,1405.4529,0.0,120.0],"n":98}}}
 {"case":"torus_e0_move0","input_hash":"8611aab9190439f9","values":{"state":[0.0,1.0,3.9720546e-15]}}
@@ -2671,7 +2671,7 @@
 {"case":"torus_e2_face_null","input_hash":"582fbae79609b064","values":{"state":[-1.0,-1.0,-2.0,0.0]}}
 {"case":"torus_e2_filtered","input_hash":"20a1a8405d497d06","values":{"state":[0.0,1.0,2.0,1.0,0.0,1.0,0.0,0.0,1.0,0.0,0.0]}}
 {"case":"torus_e2_gaps","input_hash":"08d9320de995b424","values":{"state":[0.0,1.0,0.0,2.0,1.0,0.0,1.0,0.0]}}
-{"case":"torus_e2_gaps_tol","input_hash":"1a65e57573f1c2e2","values":{"state":[0.0,0.0,3.9720546e-15,0.0]}}
+{"case":"torus_e2_gaps_tol","input_hash":"1a65e57573f1c2e2","values":{"state":[0.0,0.0,4.7207331e-15,0.0]}}
 {"case":"torus_e2_manifold_end_end","input_hash":"dd842057b21ec59c","values":{"state":{"m":[321.2843,321.2843,185.31692,1406.9771,0.0,120.0],"n":98}}}
 {"case":"torus_e2_manifold_end_start","input_hash":"fae549e4b6f2ddb0","values":{"state":{"m":[321.2843,321.2843,179.60264,1405.4529,0.0,120.0],"n":98}}}
 {"case":"torus_e2_move0","input_hash":"cbe2c5facfd574d7","values":{"state":[0.0,1.0,3.9720546e-15]}}
@@ -2801,8 +2801,8 @@
 {"case":"torus_rb_e0_face","input_hash":"812e62b8d986d907","values":{"state":[4.0,0.0,2.0,1.0]}}
 {"case":"torus_rb_e0_face_null","input_hash":"454ab5dfe0bed349","values":{"state":[-1.0,-1.0,-2.0,0.0]}}
 {"case":"torus_rb_e0_filtered","input_hash":"83a3e0d22d615c2e","values":{"state":[0.0,1.0,0.0,1.0,0.0,1.0,0.0,0.0,1.0,0.0,0.0]}}
-{"case":"torus_rb_e0_gaps","input_hash":"f302a63aeccc3349","values":{"state":[0.0,0.0,3.9720546e-15,6.0,0.0,3.9720546e-15,0.0,3.9720546e-15,0.0,3.9720546e-15,0.0,3.9720546e-15,1.0,0.0,1.0,0.0]}}
-{"case":"torus_rb_e0_gaps_tol","input_hash":"5c9404f43d612341","values":{"state":[0.0,0.0,3.9720546e-15,0.0]}}
+{"case":"torus_rb_e0_gaps","input_hash":"f302a63aeccc3349","values":{"state":[0.0,0.0,4.7207331e-15,6.0,0.0,4.7207331e-15,0.0,4.7207331e-15,0.0,4.7207331e-15,0.0,4.7207331e-15,1.0,0.0,1.0,0.0]}}
+{"case":"torus_rb_e0_gaps_tol","input_hash":"5c9404f43d612341","values":{"state":[0.0,0.0,4.7207331e-15,0.0]}}
 {"case":"torus_rb_e0_manifold_end_end","input_hash":"5a17143251d65391","values":{"state":{"m":[324.2843,324.2843,185.44958,1407.5368,0.0,120.0],"n":98}}}
 {"case":"torus_rb_e0_manifold_end_start","input_hash":"a43dae5525370ab7","values":{"state":{"m":[320.2843,320.2843,186.11284,1384.6584,0.0,120.0],"n":98}}}
 {"case":"torus_rb_e0_notify_merge","input_hash":"836ce82a0190d0c2","values":{"state":{"m":[325.2843,325.2843,186.71488,1427.7922,0.0,120.0],"n":98}}}

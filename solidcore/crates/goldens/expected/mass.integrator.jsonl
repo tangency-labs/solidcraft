@@ -1470,13 +1470,13 @@
 {"case":"review_edge_constant_0.001_[0.5, 0.5]_1","input_hash":"0b5affa4fbe7fcb5","ints":{"status":[0]},"values":{"out":[0.0]}}
 {"case":"review_edge_constant_1e-06_[0, 1]_0","input_hash":"42667a3dddac4cf7","ints":{"status":[0]},"values":{"out":{"m":[1.5680386e-16,1.651168e-16,3.2248486e-17,572.924,-2.2239025e-18,5.0563583e-17],"n":27}}}
 {"case":"review_edge_constant_1e-06_[0, 1]_1","input_hash":"a39ed4e6bdad5256","ints":{"status":[0]},"values":{"out":[0.0]}}
-{"case":"review_edge_constant_1e-06_[0.1, 0.9]_0","input_hash":"96383c87a67776e0","ints":{"status":[0]},"values":{"out":{"m":[1.0573765e-16,1.1134332e-16,2.1746143e-17,562.28506,-1.4996457e-18,3.4096574e-17],"n":27}}}
+{"case":"review_edge_constant_1e-06_[0.1, 0.9]_0","input_hash":"96383c87a67776e0","ints":{"status":[0]},"values":{"out":{"m":[1.1414523e-16,1.2019664e-16,2.3475258e-17,564.35085,-1.618888e-18,3.6807718e-17],"n":27}}}
 {"case":"review_edge_constant_1e-06_[0.1, 0.9]_1","input_hash":"dcbd59ee0ec476d9","ints":{"status":[0]},"values":{"out":[0.0]}}
 {"case":"review_edge_constant_1e-06_[0.5, 0.5]_0","input_hash":"2d4eacfa16e98530","ints":{"status":[0]},"values":{"out":{"m":[0.0,0.0,0.0,0.0,0.0,0.0],"n":27}}}
 {"case":"review_edge_constant_1e-06_[0.5, 0.5]_1","input_hash":"e7588f14c89b5729","ints":{"status":[0]},"values":{"out":[0.0]}}
-{"case":"review_edge_constant_1e-09_[0, 1]_0","input_hash":"d3e3fea7b01eeee0","ints":{"status":[0]},"values":{"out":{"m":[1.553456e-16,1.6358124e-16,3.194858e-17,572.67173,-2.2032205e-18,5.0093348e-17],"n":27}}}
+{"case":"review_edge_constant_1e-09_[0, 1]_0","input_hash":"d3e3fea7b01eeee0","ints":{"status":[0]},"values":{"out":{"m":[1.566242e-16,1.6492762e-16,3.2211538e-17,572.89304,-2.2213545e-18,5.0505651e-17],"n":27}}}
 {"case":"review_edge_constant_1e-09_[0, 1]_1","input_hash":"1a691c0e186beed9","ints":{"status":[0]},"values":{"out":[0.0]}}
-{"case":"review_edge_constant_1e-09_[0.1, 0.9]_0","input_hash":"04bab81dd404d4f7","ints":{"status":[0]},"values":{"out":{"m":[1.0006862e-16,1.0537375e-16,2.0580244e-17,560.79723,-1.4192435e-18,3.2268518e-17],"n":27}}}
+{"case":"review_edge_constant_1e-09_[0.1, 0.9]_0","input_hash":"04bab81dd404d4f7","ints":{"status":[0]},"values":{"out":{"m":[9.8373991e-17,1.0358928e-16,2.0231724e-17,560.33608,-1.3952091e-18,3.1722061e-17],"n":27}}}
 {"case":"review_edge_constant_1e-09_[0.1, 0.9]_1","input_hash":"65f312c6b405da56","ints":{"status":[0]},"values":{"out":[0.0]}}
 {"case":"review_edge_constant_1e-09_[0.5, 0.5]_0","input_hash":"a8fda369a3431fc7","ints":{"status":[0]},"values":{"out":{"m":[0.0,0.0,0.0,0.0,0.0,0.0],"n":27}}}
 {"case":"review_edge_constant_1e-09_[0.5, 0.5]_1","input_hash":"445dbf7858b33266","ints":{"status":[0]},"values":{"out":[0.0]}}

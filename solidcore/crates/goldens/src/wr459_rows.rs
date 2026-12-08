@@ -46,6 +46,13 @@
 //! order: the round's contact arc on the top face (edge 24) comes 19th, its uses from the top
 //! face first, with the same geometry, so only the topology hash and the weighted sum of
 //! geometry block 1 move. Linux values; the trim-count checks stay.
+//! Nine lines carry the platform-independent maths of `cad_geom::det` (libm and det's own
+//! `atan2`, tangency-labs/solidcraft#28481): the five `corner3x2-union-` rows, the two
+//! `stubs3-union-` rows and both `issue_2176_tabbed_plate` rows. Their inputs move by an ulp or
+//! a few, and their mass and geometry blocks follow by at most 6.4e-8 relative.
+//! `corner_arc`'s geometry block 1 keeps its sum and absolute sum to the bit and moves only its
+//! index-weighted sum, so it lists the same geometry in another order again. Statuses and trim
+//! counts are main's. Each line is that branch's run, and the hashes come from those lines.
 
 use std::collections::BTreeMap;
 
@@ -77,7 +84,7 @@ type Row = (&'static str, u64, &'static [(usize, u8, u8)]);
 const ROWS: &[Row] = &[
     (
         "corner3x2-union-inset-side-step-edges1-18-r1",
-        0x8e70_d83e_ed9f_5d45,
+        0xcf59_6b2d_bfe2_7c63,
         &[
             (17, 2, 0),
             (19, 2, 1),
@@ -116,7 +123,7 @@ const ROWS: &[Row] = &[
     ),
     (
         "corner3x2-union-inset-side-step-edges14-27-r1",
-        0x5654_23c8_2981_d8b0,
+        0xd818_2ef2_cb0f_51eb,
         &[
             (5, 2, 1),
             (10, 2, 1),
@@ -131,7 +138,7 @@ const ROWS: &[Row] = &[
     ),
     (
         "corner3x2-union-inset-side-step-edges15-19-r1",
-        0x5fe2_f945_57cc_4392,
+        0x3b6f_31c5_cc0a_dab2,
         &[
             (17, 2, 1),
             (20, 2, 0),
@@ -157,7 +164,7 @@ const ROWS: &[Row] = &[
     ),
     (
         "corner3x2-union-overhang-corner-edges6-12-r1",
-        0xa8a9_81ce_86cd_c0d6,
+        0xba91_7ae9_4523_cdd2,
         &[
             (10, 2, 1),
             (15, 2, 1),
@@ -174,7 +181,7 @@ const ROWS: &[Row] = &[
     ),
     (
         "corner3x2-union-overhang-corner-edges6-13-r1",
-        0xe1ea_65cc_f72c_db8f,
+        0x18ab_f8d4_ce5b_ae0d,
         &[
             (11, 2, 1),
             (12, 2, 1),
@@ -208,12 +215,12 @@ const ROWS: &[Row] = &[
     ),
     (
         "issue_2176_tabbed_plate_corner_arc_r0_5",
-        0x49e5_eede_bf78_f122,
+        0x0635_18ad_e798_beb3,
         &[(0, 2, 1), (2, 2, 1), (8, 2, 1), (9, 2, 1)],
     ),
     (
         "issue_2176_tabbed_plate_disc_wall_r0_5",
-        0x4f7d_71f0_386f_74b1,
+        0x2244_b917_1924_39f2,
         &[
             (1, 2, 1),
             (2, 2, 1),
@@ -711,7 +718,7 @@ const ROWS: &[Row] = &[
     ),
     (
         "stubs3-union-inset-side-step-edges16-22-r1",
-        0xb8bd_6604_0528_af37,
+        0x80eb_0027_962c_a1eb,
         &[
             (14, 2, 1),
             (19, 2, 1),
@@ -783,7 +790,7 @@ const ROWS: &[Row] = &[
     ),
     (
         "stubs3-union-overhang-front-edges14-22-r1",
-        0xc4ac_73f5_afb5_5ed1,
+        0x8365_2826_1af8_caa1,
         &[
             (6, 2, 1),
             (7, 2, 1),
