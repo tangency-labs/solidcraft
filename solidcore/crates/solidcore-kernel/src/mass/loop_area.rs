@@ -15,7 +15,9 @@
 //!   rounded interval arithmetic, [`Ivl`]) and integrated exactly, plus the Lagrange
 //!   remainder `|f^(ORDER)| / ORDER! int |t - m|^ORDER`, the derivative enclosed over the
 //!   whole cell. On a polynomial (non-rational) piece the derivatives past its degree are
-//!   0 and the remainder vanishes: the cell is exact up to rounding.
+//!   0 and the remainder vanishes: the cell is exact up to rounding. Where every weight of
+//!   the piece is 1 (and `2 p <= ORDER`) the cell is computed so directly: the point
+//!   derivatives with no quotient and no remainder term.
 //! - **Closing segments.** From `P` to `Q`, `((P_x - x0) + (Q_x - x0)) (Q_y - P_y) / 2`
 //!   exactly, with `P` and `Q` the curves' end points enclosed.
 //!
@@ -50,6 +52,7 @@ use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::series::V3;
 use crate::blend::fillet_section::station::knot;
 use crate::kernel::Kernel;
+use crate::nurbs::curve_enclosure::ders_basis_flat;
 use crate::{Result, SolidError};
 
 const OP: &str = "mass::loop_area";
@@ -165,8 +168,70 @@ fn f_derivative(d: &[V3<Ivl>], x0: Ivl, n: usize) -> Ivl {
     s
 }
 
+/// The point derivatives `D[0..=p]` at `m` of the curve's piece `span` where that piece is a
+/// polynomial: every weight of its `p + 1` control points is exactly 1, so `w = sum N_j = 1`
+/// on the span and the curve is `sum N_j P_j` itself, with no quotient. Its derivatives past
+/// `p` are 0. `None` for a rational piece (or a span the control points do not cover).
+fn polynomial_derivs_at(cn: &NurbsCurve, span: usize, m: f64) -> Option<Vec<V3<Ivl>>> {
+    let p = cn.p;
+    let first = span.checked_sub(p)?;
+    for j in first..=first + p {
+        if cn.pw.get(4 * j + 3)?.to_bits() != 1.0_f64.to_bits() {
+            return None;
+        }
+    }
+    let nb = ders_basis_flat(&cn.u, span, p, Ivl::from(m), p);
+    let mut d = Vec::new();
+    for r in 0..=p {
+        let (mut x, mut y) = (Ivl::from(0.0), Ivl::from(0.0));
+        for j in 0..=p {
+            let n = nb.at(r as isize, j as isize);
+            x = x + n * Ivl::from(*cn.pw.get(4 * (first + j))?);
+            y = y + n * Ivl::from(*cn.pw.get(4 * (first + j) + 1)?);
+        }
+        d.push(V3 {
+            x,
+            y,
+            z: Ivl::from(0.0),
+        });
+    }
+    Some(d)
+}
+
 /// The enclosure of `int (x - x0) y' dt` over `[a, b]` on the curve's piece `span`.
+///
+/// On a polynomial piece ([`polynomial_derivs_at`]) of degree `p` with `2 p <= ORDER`,
+/// `f = (x - x0) y'` is a polynomial of degree `2 p - 1`, below `ORDER`: its Taylor
+/// polynomial at `m` is `f` itself and there is no remainder, so the cell is that sum alone,
+/// from the exact point derivatives (rounding only) and `f`'s derivatives past `2 p - 1`,
+/// which are 0, left out. The general form encloses the same integral with the weights'
+/// rounding carried through the quotient and a remainder of that rounding's size.
 fn piece_integral(cn: &NurbsCurve, span: usize, a: f64, b: f64, x0: Ivl) -> Result<Ivl> {
+    let m = 0.5 * (a + b);
+    if 2 * cn.p <= ORDER {
+        if let Some(at_m) = polynomial_derivs_at(cn, span, m) {
+            let (xl, xh) = (Ivl::from(a) - Ivl::from(m), Ivl::from(b) - Ivl::from(m));
+            let zero = V3 {
+                x: Ivl::from(0.0),
+                y: Ivl::from(0.0),
+                z: Ivl::from(0.0),
+            };
+            let mut d = at_m;
+            d.resize(2 * cn.p + 1, zero);
+            let mut sum = Ivl::from(0.0);
+            for j in 0..2 * cn.p {
+                sum = sum + f_derivative(&d, x0, j) * inverse_factorial(j) * moment(xl, xh, j);
+            }
+            return Ok(sum);
+        }
+    }
+    taylor_cell(cn, span, a, b, x0)
+}
+
+/// [`piece_integral`] in its general form: the Taylor polynomial of degree `ORDER - 1` at the
+/// cell's middle, through the rational quotient, plus the Lagrange remainder enclosed over
+/// the cell.
+fn taylor_cell(cn: &NurbsCurve, span: usize, a: f64, b: f64, x0: Ivl) -> Result<Ivl> {
     let m = 0.5 * (a + b);
     let at_m = curve_derivs_over(cn, Ivl::from(m), ORDER + 1, Some(span))?;
     let over = curve_derivs_over(cn, Ivl::new(a, b), ORDER + 1, Some(span))?;
@@ -529,6 +594,40 @@ mod tests {
 
     fn holds(a: &LoopArea, v: f64) -> bool {
         a.lo <= v && v <= a.hi
+    }
+
+    /// A polynomial piece's cell is its Taylor sum alone: for the cubic Bezier through
+    /// (0,0) (1,2) (3,-1) (4,1), `int x y' dt` over `[0, 1]` is exactly 2 (from its power
+    /// form), and the cell, and its two halves added, hold 2, each no wider than the general
+    /// form's enclosure of the same cell. The rational quarter arc is no polynomial piece
+    /// and takes the general form.
+    #[test]
+    fn a_polynomial_piece_is_its_taylor_sum() {
+        let cubic = NurbsCurve {
+            p: 3,
+            n: 4,
+            u: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            pw: vec![
+                0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 0.0, 1.0, 3.0, -1.0, 0.0, 1.0, 4.0, 1.0, 0.0, 1.0,
+            ],
+        };
+        assert!(polynomial_derivs_at(&cubic, 3, 0.5).is_some());
+        let x0 = Ivl::from(0.0);
+        let cell = |a: f64, b: f64| {
+            let fast = piece_integral(&cubic, 3, a, b, x0).unwrap();
+            let general = taylor_cell(&cubic, 3, a, b, x0).unwrap();
+            assert!(
+                fast.hi - fast.lo <= general.hi - general.lo,
+                "{fast:?} {general:?}"
+            );
+            fast
+        };
+        let whole = cell(0.0, 1.0);
+        let halves = cell(0.0, 0.5) + cell(0.5, 1.0);
+        for e in [whole, halves] {
+            assert!(e.lo <= 2.0 && 2.0 <= e.hi, "{e:?}");
+        }
+        assert!(polynomial_derivs_at(&quarter_arc(0.0, 0.0, 1.0), 2, 0.5).is_none());
     }
 
     /// A square decides positive counter-clockwise and negative clockwise, its enclosure
