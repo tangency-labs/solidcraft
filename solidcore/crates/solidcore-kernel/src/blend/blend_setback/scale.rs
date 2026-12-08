@@ -443,7 +443,7 @@ impl Model<'_> {
         // the steps' tree, breadth first: node k's verdicts lead to 2k + 1 (fails) and
         // 2k + 2 (certifies)
         let nodes = (1_usize << depth.max(1)) - 1;
-        let mut tree: Vec<Search> = Vec::with_capacity(nodes);
+        let mut tree: Vec<Search> = Vec::new();
         tree.push(search);
         while tree.len() < nodes {
             let parent = *tree
