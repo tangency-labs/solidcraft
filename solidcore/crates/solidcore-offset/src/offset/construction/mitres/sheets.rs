@@ -257,6 +257,11 @@ fn cone_axial_span(k: &Kernel, cone: &Cone, tol: f64) -> Result<(f64, f64)> {
         }
     }
     if !z_min.is_finite() || !z_max.is_finite() || z_max - z_min <= tol {
+        let bh = cone.bot_height();
+        let th = cone.top_height();
+        if bh.is_finite() && th.is_finite() && th - bh > tol {
+            return Ok((bh, th));
+        }
         let h = cone.height(k)?.abs();
         if h <= tol {
             return Err(SolidError::invalid_input(
@@ -264,7 +269,8 @@ fn cone_axial_span(k: &Kernel, cone: &Cone, tol: f64) -> Result<(f64, f64)> {
                 "cone axial extent does not exceed model tolerance",
             ));
         }
-        return Ok((0.0, h));
+        let z0 = if bh.is_finite() { bh } else { 0.0 };
+        return Ok((z0, z0 + h));
     }
     Ok((z_min, z_max))
 }
@@ -283,11 +289,10 @@ fn offset_cone(
     let sin = det::sin(cone.semi_angle_deg * PI / 180.0);
     let dr = cos * sign * signed_surf_d;
     let off_z_dist = -sin * sign * signed_surf_d;
-    let r_bot = cone.bot_radius() + dr;
-    let r_top = cone.top_radius() + dr;
 
     // Cylinder (equal radii).
     if cone.is_cylinder() {
+        let r_bot = cone.bot_radius() + dr;
         match classify_radius(r_bot, tol) {
             SheetClass::Spine => return Ok(None),
             SheetClass::Regular => {
@@ -323,27 +328,47 @@ fn offset_cone(
         }
     }
 
-    // Non-cylindrical cone: both ends <= 0 means collapsed/inverted; one end >= tol truncates at apex.
-    let c_bot = classify_radius(r_bot, tol);
-    let c_top = classify_radius(r_top, tol);
+    // Non-cylindrical cone: evaluate radii at the cone's actual axial span `[z_min, z_max]`
+    // so placement, height, and end radii always agree even when the domain does not start
+    // at `cone.rev.position.origin()`.
+    let (z_min, z_max) = cone_axial_span(k, cone, tol)?;
+    let r_min = cone.radius(z_min) + dr;
+    let r_max = cone.radius(z_max) + dr;
+    let c_bot = classify_radius(r_min, tol);
+    let c_top = classify_radius(r_max, tol);
     if c_bot == SheetClass::Spine && c_top == SheetClass::Spine {
         return Ok(None);
     }
-    if r_bot >= tol || r_top >= tol {
+    if r_min >= tol || r_max >= tol {
         let Some(off) = cone.create_offset_surface(k, signed_surf_d, tol)? else {
             return Ok(None);
         };
         return Ok(Some((Surface::from(off), SheetClass::Regular)));
     }
-    // Both ends strictly negative: full 360-degree inverted cone (exact swallowtail).
-    let target_bot = r_bot.abs();
-    let target_top = r_top.abs();
-    let (z_min, z_max) = cone_axial_span(k, cone, tol)?;
+    // Both ends past the axis (or one at the apex within `tol` and the other strictly past
+    // it): full 360-degree inverted cone (exact swallowtail) placed at `z0 + off_z_dist`
+    // with height `z1 - z0` and radii `|cone.radius(z) + dr|`.
+    let mut z0 = z_min;
+    let mut z1 = z_max;
+    let mut target_bot = r_min.abs();
+    let mut target_top = r_max.abs();
+    let tan_alpha = cone.tan_semi_angle();
+    if r_min > 0.0 && tan_alpha.abs() > 0.0 {
+        z0 = z_min - r_min / tan_alpha;
+        target_bot = 0.0;
+    }
+    if r_max > 0.0 && tan_alpha.abs() > 0.0 {
+        z1 = z_max - r_max / tan_alpha;
+        target_top = 0.0;
+    }
+    let height = z1 - z0;
+    if height <= tol {
+        return Ok(None);
+    }
     let mut pos = cone.rev.position;
     let origin = pos.origin();
     let z_axis = pos.z_axis();
-    pos.set_origin(origin + z_axis * (z_min + off_z_dist));
-    let height = (z_max - z_min).max(cone.height(k)?.abs());
+    pos.set_origin(origin + z_axis * (z0 + off_z_dist));
     let off = Cone::create_canonical(
         k,
         &pos,

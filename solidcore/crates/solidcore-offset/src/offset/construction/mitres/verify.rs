@@ -11,10 +11,10 @@
 //! Deviations: not upstream. Checks both combinatorial closure (`∂Σ = 0`: no dangling
 //! references, every mitre edge used exactly once forward and once reversed, and every sheet
 //! loop chained end-to-end) and geometric closure:
-//! - edge endpoints lie within their stored tolerance budget `τ_e + τ_v`;
+//! - edge endpoints lie within their stored tolerance budget `max(τ_e + τ_v, raw.tolerance)`;
 //! - every mitre edge curve is **proved** to lie on both incident sheets' surfaces over its
-//!   entire trimmed interval within `τ_e + τ_f` via
-//!   [`crate::offset::curve_on_surfaces::curve_on_surfaces`].
+//!   entire trimmed interval within `max(τ_e + τ_f, raw.tolerance)` via a single
+//!   [`crate::offset::curve_on_surfaces::curve_on_surfaces`] call per edge.
 //!
 //! For sheets carrying an [`OffsetDefinition`](solidcore_kernel::surface::offset_definition::OffsetDefinition),
 //! incidence is proved against the underlying exact offset definition (`S + d n`). For
@@ -94,7 +94,8 @@ pub enum ClosednessDefect {
         /// Number of `Reversed` uses across all sheet loops.
         reversed_uses: usize,
     },
-    /// An edge's 3D curve endpoint lies farther from its assigned vertex than `τ_e + τ_v`.
+    /// An edge's 3D curve endpoint lies farther from its assigned vertex than
+    /// `max(τ_e + τ_v, raw.tolerance)`.
     EndpointMismatch {
         /// The edge whose endpoint diverges.
         edge: MitreEdgeId,
@@ -102,17 +103,17 @@ pub enum ClosednessDefect {
         at_start: bool,
         /// Measured Euclidean gap between the curve endpoint and the vertex point.
         gap: f64,
-        /// Stored tolerance budget `τ_e + τ_v`.
+        /// Tolerance budget `max(τ_e + τ_v, raw.tolerance)`.
         limit: f64,
     },
-    /// An edge curve could not be proved within `τ_e + τ_f` of an incident sheet's surface
-    /// over its trimmed interval via [`curve_on_surfaces`].
+    /// An edge curve could not be proved within `max(τ_e + τ_f, raw.tolerance)` of its incident
+    /// sheet surface(s) over its trimmed interval via [`curve_on_surfaces`].
     CurveOffSheet {
         /// The edge that failed certified incidence.
         edge: MitreEdgeId,
-        /// The incident sheet.
-        sheet: SheetId,
-        /// Stored tolerance budget `τ_e + τ_f`.
+        /// The incident sheet(s) against which certified incidence failed.
+        sheets: Vec<SheetId>,
+        /// Tolerance budget `max(τ_e + τ_f, raw.tolerance)`.
         limit: f64,
     },
 }
@@ -175,8 +176,9 @@ fn surface_for_incidence_proof(k: &Kernel, surface: &Surface) -> Result<Option<S
 
 /// Verifies that `raw` (`Σ`) is topologically closed (`∂Σ = 0`: no dangling references,
 /// every mitre edge used once forward and once reversed, every loop chained end-to-end) and
-/// geometrically certified (endpoints within `τ_e + τ_v` and every edge proved on both
-/// incident sheets within `τ_e + τ_f` via [`curve_on_surfaces`]).
+/// geometrically certified (endpoints within `max(τ_e + τ_v, raw.tolerance)` and every edge
+/// proved on both incident sheets within `max(τ_e + τ_f, raw.tolerance)` via
+/// [`curve_on_surfaces`]).
 ///
 /// # Errors
 ///
@@ -278,8 +280,9 @@ pub fn verify_closed(k: &Kernel, raw: &RawOffsetSurface) -> Result<ClosednessRep
         sheet_proof_surfs.push(surface_for_incidence_proof(k, &sheet.surface)?);
     }
 
-    // 2. Geometric endpoint checks (exact `τ_e + τ_v`) and certified surface-incidence proofs
-    //    (exact `τ_e + τ_f` via `curve_on_surfaces`).
+    // 2. Geometric endpoint checks (`max(τ_e + τ_v, raw.tolerance)`) and certified
+    //    surface-incidence proofs (`max(τ_e + τ_f, raw.tolerance)` via a single
+    //    `curve_on_surfaces` call per edge across its two incident sheets).
     let mut max_endpoint_gap: f64 = 0.0;
     for edge in &raw.edges {
         k.check_cancelled(OP)?;
@@ -290,7 +293,7 @@ pub fn verify_closed(k: &Kernel, raw: &RawOffsetSurface) -> Result<ClosednessRep
             Some(vs) => {
                 let gap = p_start.distance(vs.point);
                 max_endpoint_gap = max_endpoint_gap.max(gap);
-                let limit = edge.tolerance + vs.tolerance;
+                let limit = (edge.tolerance + vs.tolerance).max(raw.tolerance);
                 if gap > limit {
                     defects.push(ClosednessDefect::EndpointMismatch {
                         edge: edge.id,
@@ -313,7 +316,7 @@ pub fn verify_closed(k: &Kernel, raw: &RawOffsetSurface) -> Result<ClosednessRep
             Some(ve) => {
                 let gap = p_end.distance(ve.point);
                 max_endpoint_gap = max_endpoint_gap.max(gap);
-                let limit = edge.tolerance + ve.tolerance;
+                let limit = (edge.tolerance + ve.tolerance).max(raw.tolerance);
                 if gap > limit {
                     defects.push(ClosednessDefect::EndpointMismatch {
                         edge: edge.id,
@@ -333,29 +336,98 @@ pub fn verify_closed(k: &Kernel, raw: &RawOffsetSurface) -> Result<ClosednessRep
         }
 
         if let Some(sheets) = edge_sheets.get(&edge.id) {
-            // Deduplicate seam edges (same sheet referenced twice) so each sheet is proved once.
-            let mut checked_sheets: Vec<SheetId> = Vec::new();
+            let mut unique_sids: Vec<SheetId> = Vec::new();
             for &sid in sheets {
-                if checked_sheets.contains(&sid) {
-                    continue;
+                if !unique_sids.contains(&sid) {
+                    unique_sids.push(sid);
                 }
-                checked_sheets.push(sid);
+            }
+
+            let mut provable: Vec<(SheetId, f64, &Surface)> = Vec::new();
+            for sid in unique_sids {
                 let Some(sheet) = raw.sheets.get(sid.0).filter(|s| s.id == sid) else {
                     continue;
                 };
-                let limit = edge.tolerance + sheet.tolerance;
-                let proved = match sheet_proof_surfs.get(sid.0).and_then(Option::as_ref) {
-                    Some(surf) => {
-                        curve_on_surfaces(k, &edge.curve_3d, edge.interval, [surf, surf], limit)?
-                    }
-                    None => false,
-                };
-                if !proved {
-                    defects.push(ClosednessDefect::CurveOffSheet {
+                // Floor at `raw.tolerance` so exact edges (`τ_e = 0`) on exact analytic sheets
+                // (`τ_f = 0`) pass `curve_on_surfaces`, which rejects `tol <= 0`.
+                let limit = (edge.tolerance + sheet.tolerance).max(raw.tolerance);
+                match sheet_proof_surfs.get(sid.0).and_then(Option::as_ref) {
+                    Some(surf) => provable.push((sid, limit, surf)),
+                    None => defects.push(ClosednessDefect::CurveOffSheet {
                         edge: edge.id,
-                        sheet: sid,
+                        sheets: vec![sid],
                         limit,
-                    });
+                    }),
+                }
+            }
+
+            for pair in provable.chunks(2) {
+                match pair {
+                    [(sid_a, limit_a, surf_a), (sid_b, limit_b, surf_b)] => {
+                        let shared_limit = limit_a.min(*limit_b);
+                        let proved = curve_on_surfaces(
+                            k,
+                            &edge.curve_3d,
+                            edge.interval,
+                            [*surf_a, *surf_b],
+                            shared_limit,
+                        )?;
+                        if !proved {
+                            if limit_a.to_bits() == limit_b.to_bits() {
+                                defects.push(ClosednessDefect::CurveOffSheet {
+                                    edge: edge.id,
+                                    sheets: vec![*sid_a, *sid_b],
+                                    limit: shared_limit,
+                                });
+                            } else {
+                                // Asymmetric budgets above `raw.tolerance`: check each side at its
+                                // own `max(τ_e + τ_f, raw.tolerance)` before failing.
+                                if !curve_on_surfaces(
+                                    k,
+                                    &edge.curve_3d,
+                                    edge.interval,
+                                    [*surf_a, *surf_a],
+                                    *limit_a,
+                                )? {
+                                    defects.push(ClosednessDefect::CurveOffSheet {
+                                        edge: edge.id,
+                                        sheets: vec![*sid_a],
+                                        limit: *limit_a,
+                                    });
+                                }
+                                if !curve_on_surfaces(
+                                    k,
+                                    &edge.curve_3d,
+                                    edge.interval,
+                                    [*surf_b, *surf_b],
+                                    *limit_b,
+                                )? {
+                                    defects.push(ClosednessDefect::CurveOffSheet {
+                                        edge: edge.id,
+                                        sheets: vec![*sid_b],
+                                        limit: *limit_b,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    [(sid, limit, surf)]
+                        // Seam edge (one sheet referenced twice) or unbalanced single-sheet edge.
+                        if !curve_on_surfaces(
+                            k,
+                            &edge.curve_3d,
+                            edge.interval,
+                            [*surf, *surf],
+                            *limit,
+                        )? =>
+                    {
+                        defects.push(ClosednessDefect::CurveOffSheet {
+                            edge: edge.id,
+                            sheets: vec![*sid],
+                            limit: *limit,
+                        });
+                    }
+                    _ => {}
                 }
             }
         }

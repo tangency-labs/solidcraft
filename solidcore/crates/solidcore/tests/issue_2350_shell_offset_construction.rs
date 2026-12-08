@@ -997,22 +997,29 @@ fn unmerged_inset_whose_crossing_check_runs_out_after_a_crossing_is_refused() {
 fn s2a_sheets_analytic_exact_inverted_spine_and_derived_reach() {
     use offset_fixture::planar_faces_at;
     use solidcore::blend::fillet_executive::api::fillet_edges;
-    use solidcore::math::Point3;
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::geom::extent2d::Extent2d;
+    use solidcore::math::{Point3, Vec3};
     use solidcore::offset::construction::mitres::sheets::{build_offset_sheets, sheet_plane};
     use solidcore::offset::construction::mitres::{MitreOptions, OffsetSpec, SheetSide};
     use solidcore::offset::construction::sheets::SheetClass;
     use solidcore::primitive::api_primitives::{
         create_box, create_cone, create_cylinder, create_sphere, create_torus,
     };
+    use solidcore::query::api_queries::surface_closest_point;
+    use solidcore::surface::cone::Cone;
+    use solidcore::surface::surface::p2::SurfaceKind;
     use std::collections::BTreeSet;
+    use std::f64::consts::PI;
 
     let mut k = Kernel {
         fixes: solidcore::kernel::UpstreamFixes::all(),
         ..Default::default()
     };
 
-    // 1. Box open on top (z=10) shelled -2: exact planes (tolerance == 0) and derived reach
-    //    on both moved faces and the unmoved open face.
+    // 1. Box open on top (z=10) shelled -2: exact planes (tolerance == 0), sheets lie 2
+    //    inside (except the unmoved open top at z=10), and derived reach on both moved faces
+    //    and the unmoved open face.
     let mut box_body = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 30.0, 10.0).unwrap();
     box_body.refresh_cached_topology();
     let top = planar_faces_at(&k, &box_body, 2, 10.0);
@@ -1030,10 +1037,35 @@ fn s2a_sheets_analytic_exact_inverted_spine_and_derived_reach() {
     .unwrap();
     assert_eq!(plan.sheets.len(), 6);
     assert!(plan.spine_faces.is_empty());
+    let mut plane_coords: Vec<(usize, f64)> = Vec::new();
     for s in &plan.sheets {
         assert_eq!(s.class, SheetClass::Regular);
         assert_eq!(s.tolerance, 0.0);
-        assert!(sheet_plane(s).is_some());
+        let (p, n) = sheet_plane(s).expect("box sheet must be planar");
+        let (axis, coord) = if n.x.abs() > 0.5 {
+            (0usize, p.x)
+        } else if n.y.abs() > 0.5 {
+            (1usize, p.y)
+        } else {
+            (2usize, p.z)
+        };
+        plane_coords.push((axis, coord));
+    }
+    plane_coords.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    let expected_planes = [
+        (0usize, 2.0),
+        (0, 38.0),
+        (1, 2.0),
+        (1, 28.0),
+        (2, 2.0),
+        (2, 10.0),
+    ];
+    for ((got_axis, got_c), (exp_axis, exp_c)) in plane_coords.iter().zip(expected_planes.iter()) {
+        assert_eq!(got_axis, exp_axis);
+        assert!(
+            (got_c - exp_c).abs() < 1e-12,
+            "box sheet plane axis {got_axis}: got {got_c}, expected {exp_c}"
+        );
     }
     let top_sheet = &plan.sheets[plan.by_face[&(top_face, SheetSide::Forward)].0];
     assert_eq!(top_sheet.displacement, 0.0);
@@ -1042,7 +1074,8 @@ fn s2a_sheets_analytic_exact_inverted_spine_and_derived_reach() {
         "unmoved face must derive positive reach from adjacent moved walls"
     );
 
-    // 2. Cylinder, cone frustum, sphere (regular, spine collapse, inverted), and torus.
+    // 2. Cylinder, cone frustum (regular + inverted past axis at both ends, both untrimmed
+    //    and trimmed away from origin), sphere (regular, spine collapse, inverted), and torus.
     let mut cyl = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 20.0).unwrap();
     cyl.refresh_cached_topology();
     let cyl_plan = build_offset_sheets(
@@ -1054,6 +1087,15 @@ fn s2a_sheets_analytic_exact_inverted_spine_and_derived_reach() {
     .unwrap();
     assert_eq!(cyl_plan.sheets.len(), 3);
     assert!(cyl_plan.sheets.iter().all(|s| s.tolerance == 0.0));
+    let cyl_side = cyl_plan
+        .sheets
+        .iter()
+        .find_map(|s| match s.base_surface.kind() {
+            SurfaceKind::Cone(c) => Some(c),
+            _ => None,
+        })
+        .expect("cylinder lateral sheet");
+    assert!((cyl_side.bot_radius() - 8.0).abs() < 1e-12);
 
     let mut cone = create_cone(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 4.0, 15.0).unwrap();
     cone.refresh_cached_topology();
@@ -1066,6 +1108,169 @@ fn s2a_sheets_analytic_exact_inverted_spine_and_derived_reach() {
     .unwrap();
     assert_eq!(cone_plan.sheets.len(), 3);
     assert!(cone_plan.sheets.iter().all(|s| s.tolerance == 0.0));
+    let reg_cone_sheet = cone_plan
+        .sheets
+        .iter()
+        .find(|s| matches!(s.base_surface.kind(), SurfaceKind::Cone(_)))
+        .expect("regular cone sheet");
+    let alpha = det::atan2(4.0 - 10.0, 15.0);
+    let cos_a = det::cos(alpha);
+    let sin_a = det::sin(alpha);
+    let SurfaceKind::Cone(reg_c) = reg_cone_sheet.base_surface.kind() else {
+        panic!("expected Cone");
+    };
+    assert!((reg_c.bot_radius() - (10.0 - cos_a)).abs() < 1e-12);
+    assert!((reg_c.top_radius() - (4.0 - cos_a)).abs() < 1e-12);
+
+    // Inverted frustum offset past its axis at both ends (d = -15):
+    // radii `|r + d cos α|` and axial shift `-d sin α`.
+    let d_inv = -15.0;
+    let cone_inv_plan = build_offset_sheets(
+        &k,
+        &mut cone,
+        &OffsetSpec::SolidOffset { distance: d_inv },
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    let inv_cone_sheet = cone_inv_plan
+        .sheets
+        .iter()
+        .find(|s| matches!(s.base_surface.kind(), SurfaceKind::Cone(_)))
+        .expect("inverted cone sheet");
+    assert_eq!(inv_cone_sheet.class, SheetClass::Inverted);
+    assert_eq!(inv_cone_sheet.tolerance, 0.0);
+    assert_ne!(
+        inv_cone_sheet.outward_reversed,
+        reg_cone_sheet.outward_reversed
+    );
+    let SurfaceKind::Cone(inv_c) = inv_cone_sheet.base_surface.kind() else {
+        panic!("expected Cone");
+    };
+    let want_bot = (10.0 + d_inv * cos_a).abs();
+    let want_top = (4.0 + d_inv * cos_a).abs();
+    let want_z_shift = -d_inv * sin_a;
+    assert!(
+        (inv_c.bot_radius() - want_bot).abs() < 1e-12,
+        "got {}, expected {want_bot}",
+        inv_c.bot_radius()
+    );
+    assert!(
+        (inv_c.top_radius() - want_top).abs() < 1e-12,
+        "got {}, expected {want_top}",
+        inv_c.top_radius()
+    );
+    assert!((inv_c.height(&k).unwrap() - 15.0).abs() < 1e-12);
+    let inv_bot_z = inv_c.rev.position.origin().z + inv_c.bot_height();
+    assert!(
+        (inv_bot_z - want_z_shift).abs() < 1e-12,
+        "got bot z {inv_bot_z}, expected {want_z_shift}"
+    );
+    // Point-wise check: `S(u, v) + d_inv * n_out` lies on `inv_c` everywhere.
+    for v in [0.0, 7.5, 15.0] {
+        let r = 10.0 + (4.0 - 10.0) * (v / 15.0);
+        for deg in [0.0, 90.0, 210.0] {
+            let rad = deg * PI / 180.0;
+            let (ct, st) = (det::cos(rad), det::sin(rad));
+            let p = Point3::new(r * ct, r * st, v);
+            let n_out = Vec3::new(cos_a * ct, cos_a * st, -sin_a);
+            let q = p + n_out * d_inv;
+            let cp = surface_closest_point(&k, &inv_cone_sheet.base_surface, q).unwrap();
+            assert!(
+                cp.closest.distance < 1e-11,
+                "inverted frustum off by {} at v={v}, deg={deg}",
+                cp.closest.distance
+            );
+        }
+    }
+
+    // Trimmed frustum whose domain starts away from its cone origin (`z in [5, 15]` on a
+    // cone with origin at `z = 0`, `r(0) = 10`, `r(15) = 4`, so `r(5) = 8`, `r(15) = 4`):
+    // offset past its axis at both ends must still place `|r(5) + d cos α|` at `5 - d sin α`
+    // with height `10` (not `15`).
+    let mut trimmed_cone =
+        Cone::create_canonical(&k, &Axis2Placement::IDENTITY, 10.0, 4.0, 15.0, false, false)
+            .unwrap();
+    let full_dom = trimmed_cone.rev.base().natural_uv_domain();
+    let trimmed_dom = Extent2d::from_bounds(
+        full_dom.min().x,
+        full_dom.min().y + (full_dom.max().y - full_dom.min().y) / 3.0,
+        full_dom.max().x,
+        full_dom.max().y,
+    );
+    trimmed_cone.trim_with_domain(&k, &trimmed_dom).unwrap();
+    assert!((trimmed_cone.bot_height() - 5.0).abs() < 1e-12);
+    assert!((trimmed_cone.top_height() - 15.0).abs() < 1e-12);
+    let trimmed_surf = Surface::from(trimmed_cone);
+    let trimmed_nurb_dom = trimmed_surf.natural_uv_domain_with_nurb(&k).unwrap();
+    let mut trimmed_brep = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+    {
+        let this_face = |f: FaceId| -> ObjectRef { notify_ref(EntityRef::Face(f)) };
+        let mut state = ArenaNotifyState::new(&trimmed_brep);
+        let mut env = state.env(None);
+        let mut marks = Marks::default();
+        let mut fenv = FaceBuildEnv {
+            env: &mut env,
+            marks: &mut marks,
+            this_face: &this_face,
+        };
+        create_face_from_surface(
+            &mut k,
+            &mut trimmed_brep,
+            Some(trimmed_surf),
+            &trimmed_nurb_dom,
+            &mut fenv,
+        )
+        .unwrap();
+    }
+    trimmed_brep.refresh_cached_topology();
+    let trimmed_inv_plan = build_offset_sheets(
+        &k,
+        &mut trimmed_brep,
+        &OffsetSpec::SolidOffset { distance: d_inv },
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(trimmed_inv_plan.sheets.len(), 1);
+    assert_eq!(trimmed_inv_plan.sheets[0].class, SheetClass::Inverted);
+    assert_eq!(trimmed_inv_plan.sheets[0].tolerance, 0.0);
+    let SurfaceKind::Cone(t_inv_c) = trimmed_inv_plan.sheets[0].base_surface.kind() else {
+        panic!("expected Cone");
+    };
+    let want_t_bot = (8.0 + d_inv * cos_a).abs();
+    let want_t_top = (4.0 + d_inv * cos_a).abs();
+    let want_t_z = 5.0 + want_z_shift;
+    assert!(
+        (t_inv_c.bot_radius() - want_t_bot).abs() < 1e-12,
+        "trimmed got {}, expected {want_t_bot}",
+        t_inv_c.bot_radius()
+    );
+    assert!(
+        (t_inv_c.top_radius() - want_t_top).abs() < 1e-12,
+        "trimmed got {}, expected {want_t_top}",
+        t_inv_c.top_radius()
+    );
+    assert!(
+        (t_inv_c.height(&k).unwrap() - 10.0).abs() < 1e-12,
+        "trimmed height got {}, expected 10.0",
+        t_inv_c.height(&k).unwrap()
+    );
+    let t_bot_z = t_inv_c.rev.position.origin().z + t_inv_c.bot_height();
+    assert!(
+        (t_bot_z - want_t_z).abs() < 1e-12,
+        "trimmed bot z got {t_bot_z}, expected {want_t_z}"
+    );
+    for v in [5.0, 10.0, 15.0] {
+        let r = 10.0 + (4.0 - 10.0) * (v / 15.0);
+        let p = Point3::new(r, 0.0, v);
+        let n_out = Vec3::new(cos_a, 0.0, -sin_a);
+        let q = p + n_out * d_inv;
+        let cp = surface_closest_point(&k, &trimmed_inv_plan.sheets[0].base_surface, q).unwrap();
+        assert!(
+            cp.closest.distance < 1e-11,
+            "trimmed inverted frustum off by {} at v={v}",
+            cp.closest.distance
+        );
+    }
 
     let mut sph = create_sphere(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0).unwrap();
     sph.refresh_cached_topology();
@@ -1078,6 +1283,10 @@ fn s2a_sheets_analytic_exact_inverted_spine_and_derived_reach() {
     .unwrap();
     assert_eq!(sph_reg.sheets.len(), 1);
     assert_eq!(sph_reg.sheets[0].class, SheetClass::Regular);
+    let SurfaceKind::Sphere(s_reg) = sph_reg.sheets[0].base_surface.kind() else {
+        panic!("expected Sphere");
+    };
+    assert!((s_reg.radius() - 8.0).abs() < 1e-12);
 
     let sph_err = build_offset_sheets(
         &k,
@@ -1103,6 +1312,14 @@ fn s2a_sheets_analytic_exact_inverted_spine_and_derived_reach() {
         sph_inv.sheets[0].outward_reversed,
         sph_reg.sheets[0].outward_reversed
     );
+    let SurfaceKind::Sphere(s_inv) = sph_inv.sheets[0].base_surface.kind() else {
+        panic!("expected Sphere");
+    };
+    assert!(
+        (s_inv.radius() - 2.0).abs() < 1e-12,
+        "sphere r10 at -12 must give radius 2, got {}",
+        s_inv.radius()
+    );
 
     let mut tor = create_torus(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 3.0).unwrap();
     tor.refresh_cached_topology();
@@ -1125,6 +1342,15 @@ fn s2a_sheets_analytic_exact_inverted_spine_and_derived_reach() {
     )
     .unwrap();
     assert_eq!(tor_inv.sheets[0].class, SheetClass::Inverted);
+    let SurfaceKind::Torus(t_inv) = tor_inv.sheets[0].base_surface.kind() else {
+        panic!("expected Torus");
+    };
+    assert!(
+        (t_inv.minor_radius() - 1.0).abs() < 1e-12,
+        "torus minor 3 at -4 must give minor 1, got {}",
+        t_inv.minor_radius()
+    );
+    assert!((t_inv.major_radius() - 10.0).abs() < 1e-12);
 
     // 3. `316` filleted bottom rounds: r=2.4 Regular, r=2.0 Spine (4 dropped), r=1.5 Inverted.
     for (r, expect_spines, expect_inverted) in
@@ -1255,11 +1481,35 @@ fn s2a_sheets_parabolic_certified_repeated_offset_and_fold_refusal() {
             .base_surface
             .offset_definition()
             .expect("repeated offset must keep OffsetDefinition");
+        let second_tol = second_brep.tolerance();
         assert!(
-            (repeated_def.distance().abs() - (first_d.abs() + 1.0)).abs() < 1e-9,
-            "repeated offset must accumulate on original definition: got {}, expected {}",
+            (repeated_def.distance() - (first_d + 1.0)).abs() < 1e-9,
+            "repeated offset must accumulate with sign on original definition: got {}, expected {}",
             repeated_def.distance(),
-            first_d.abs() + 1.0
+            first_d + 1.0
+        );
+        // Sample points across the repeated sheet's UV domain and check `distance_to_arc == 2`.
+        let rep_dom = second_plan.sheets[0]
+            .base_surface
+            .natural_uv_domain_with_nurb(&k)
+            .unwrap();
+        let mut worst_err: f64 = 0.0;
+        for i in 0..=12 {
+            for j in 0..=4 {
+                let uv = solidcore::math::Point2::new(
+                    rep_dom.min().x + (rep_dom.max().x - rep_dom.min().x) * f64::from(i) / 12.0,
+                    rep_dom.min().y + (rep_dom.max().y - rep_dom.min().y) * f64::from(j) / 4.0,
+                );
+                let p = second_plan.sheets[0]
+                    .base_surface
+                    .evaluate_point(&k, uv)
+                    .unwrap();
+                worst_err = worst_err.max((distance_to_arc(p.x, p.y) - 2.0).abs());
+            }
+        }
+        assert!(
+            worst_err <= second_tol,
+            "repeated offset sample points off distance 2 by {worst_err} (tol {second_tol})"
         );
 
         // D5 fold refusal at t=11 toward center of curvature (apex radius == 10).
@@ -1286,8 +1536,8 @@ fn s2a_sheets_parabolic_certified_repeated_offset_and_fold_refusal() {
         };
         assert_eq!(fold_err.kind(), ErrorKind::OffsetFolds);
         assert!(
-            (largest - 10.0).abs() < 1e-2,
-            "two_spans={two_spans}: expected largest ~ 10, got {largest}"
+            (largest - 10.0).abs() < 1e-9,
+            "two_spans={two_spans}: expected largest == 10 within 1e-9, got {largest}"
         );
     }
 }
@@ -1461,6 +1711,26 @@ fn s2a_verify_closed_certifies_via_curve_on_surfaces_and_detects_defects() {
         report.is_closed(),
         "exact cube must pass certified curve_on_surfaces verify_closed: {:?}",
         report.defects
+    );
+
+    // 0. Exact zero tolerances on edges, vertices, and analytic sheets (`τ_e = τ_v = τ_f = 0`)
+    //    must still pass by flooring the budget at `raw.tolerance` (otherwise `curve_on_surfaces`
+    //    rejects `tol <= 0`).
+    let mut zero_tol = base.clone();
+    for e in &mut zero_tol.edges {
+        e.tolerance = 0.0;
+    }
+    for v in &mut zero_tol.vertices {
+        v.tolerance = 0.0;
+    }
+    for s in &mut zero_tol.sheets {
+        s.tolerance = 0.0;
+    }
+    let rep_zero = zero_tol.verify_closed(&k).unwrap();
+    assert!(
+        rep_zero.is_closed(),
+        "exact zero-tolerance cube must pass with raw.tolerance floor: {:?}",
+        rep_zero.defects
     );
 
     // 1. Exact tolerance budget `τ_e + τ_v = 2 * tol`: moving a vertex by `5 * tol` must fail.
