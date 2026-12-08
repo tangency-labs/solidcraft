@@ -4867,6 +4867,7 @@ mod seam_completion_fault_tests {
         use crate::eval::{Curve as RecordCurve, Surface as Record};
         use crate::nurbs::b_spline_curve::p1::BSplineCurve;
         use crate::nurbs::crv_basic::Curve as Net;
+        use crate::nurbs::math::{CPoint, NOW, NOZ};
         let mut k = Kernel::default();
         let (mut b, face) = wall_of_a_cylinder(&mut k);
         let record = Record::PlacedRevolution {
@@ -4922,10 +4923,9 @@ mod seam_completion_fault_tests {
         b.edge_mut(e).unwrap().curve = Some(edge);
         b.edge_mut(e).unwrap().interval = ivl;
         b.face_mut(face).unwrap().surface = Some(surface);
-        use crate::nurbs::math::{CPoint, NOW, NOZ};
         // Greville abscissae reproduce an affine UV line exactly on ten cubic spans.
         let mut knots = vec![0.0; 4];
-        knots.extend((1..10).map(|i| i as f64 / 10.0));
+        knots.extend((1..10).map(|i| f64::from(i) / 10.0));
         knots.extend([1.0; 4]);
         let controls = (0..13)
             .map(|i| {
