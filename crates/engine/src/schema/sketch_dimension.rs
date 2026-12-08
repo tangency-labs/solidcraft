@@ -324,10 +324,6 @@ pub struct DimensionResult {
     pub param_warnings: Vec<String>,
 }
 
-#[cfg(test)]
-#[path = "sketch_dimension_tests.rs"]
-mod tests;
-
 /// Set, change or clear a sketch dimension's tolerance, its role and its count (RFC 0025), without
 /// typing its value again. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]

@@ -314,6 +314,18 @@ impl CacheFace<EntityRef> for BrepCacheFace<'_> {
         })
     }
 
+    fn edgeuse_uv_trim_memo(
+        &self,
+        edgeuse: EntityRef,
+    ) -> Result<Option<crate::surface::trim_srf_cache::TrimCurveMemo>> {
+        let EntityRef::Edgeuse(eu) = edgeuse else {
+            return Err(cache_face_entity("not an edge use"));
+        };
+        Ok(eu1::uv_trim_curve(self.b, eu)?
+            .0
+            .map(crate::surface::trim_srf_cache::TrimCurveMemo::of))
+    }
+
     fn vertexuse_uv_point(&mut self, k: &Kernel, vertexuse: EntityRef) -> Result<Point2> {
         let EntityRef::Vertexuse(vu) = vertexuse else {
             return Err(cache_face_entity("not a vertex use"));
