@@ -26,11 +26,21 @@ fn finish_setup_scopes(validation: wgpu::ErrorScopeGuard, allocation: wgpu::Erro
 fn aging_program() -> Result<&'static str> {
     // Reuse the exact periodic mask code; the subsequent legacy closure is
     // specific to the other Triangle ABI and is never imported here.
-    include_str!("../path/aging.wgsl").split_once("fn aged_surface(")
-        .map(|(shared, _)| shared).ok_or_else(|| "missing legacy aging mask boundary".into())
+    include_str!("../path/aging.wgsl")
+        .split_once("fn aged_surface(")
+        .map(|(shared, _)| shared)
+        .ok_or_else(|| "missing legacy aging mask boundary".into())
 }
 
-const SHADER: &str = concat!(include_str!("wavefront.wgsl"), "\n", include_str!("smooth_interface.wgsl"), "\n", include_str!("rough_interface.wgsl"), "\n", include_str!("hdr_stub.wgsl"));
+const SHADER: &str = concat!(
+    include_str!("wavefront.wgsl"),
+    "\n",
+    include_str!("smooth_interface.wgsl"),
+    "\n",
+    include_str!("rough_interface.wgsl"),
+    "\n",
+    include_str!("hdr_stub.wgsl")
+);
 pub(super) const LIGHT_CAP: usize = 16;
 pub(super) const TRIANGLE_BYTES: u64 = 144;
 pub(super) const NODE_BYTES: u64 = 32;
@@ -38,7 +48,7 @@ pub(super) const NODE_BYTES: u64 = 32;
 #[derive(Clone, Copy)]
 pub(super) enum Light {
     Rectangle { position: V3, half_u: V3, half_v: V3, radiance: V3 },
-    Punctual { position: V3, strength: V3, reference_sq: f32, minimum_sq: f32, axis: V3, cone: Option<[f32;2]> },
+    Punctual { position: V3, strength: V3, reference_sq: f32, minimum_sq: f32, axis: V3, cone: Option<[f32; 2]> },
 }
 pub(super) struct Studio {
     pub(super) environment: V3,
@@ -150,11 +160,15 @@ fn pack_triangles(len: usize, triangles: impl IntoIterator<Item = Triangle>) -> 
         words(&mut geom, t.color);
         words(&mut geom, t.brush);
         for (index, n) in t.normals.into_iter().enumerate() {
-            vec4(&mut geom, n, match index {
-                0 => t.dielectric_f0,
-                1 => f32::from(u8::from(t.passive_stage)),
-                _ => 0.0,
-            });
+            vec4(
+                &mut geom,
+                n,
+                match index {
+                    0 => t.dielectric_f0,
+                    1 => f32::from(u8::from(t.passive_stage)),
+                    _ => 0.0,
+                },
+            );
         }
         words(&mut geom, t.optics_or_coat);
     }
@@ -295,7 +309,7 @@ mod layout_tests {
         b[13].color = [0.6, 0.2, 0.1, 0.0];
         b[13].ggx_alpha = 0.25;
         b[13].dielectric_f0 = 0.04;
-        b[13].optics_or_coat = [0.70,0.12_f32.powi(2),0.04,0.0];
+        b[13].optics_or_coat = [0.70, 0.12_f32.powi(2), 0.04, 0.0];
         b[13].normals = [[1.0, 0.0, 0.0]; 3];
         let hit = cache.pack(b.clone(), true).unwrap();
         assert_ne!(data.0, hit.0);
@@ -351,10 +365,14 @@ pub(super) fn pack_lights(studio: Option<&Studio>) -> Result<Vec<u8>> {
         }
         for light in &studio.lights {
             if let Light::Punctual { position, strength, reference_sq, minimum_sq, axis, cone } = *light {
-                if !bounded(position) || !nonnegative(strength)
-                    || !reference_sq.is_finite() || !minimum_sq.is_finite()
-                    || minimum_sq <= 0.0 || reference_sq < minimum_sq || !bounded(axis)
-                    || cone.is_some_and(|[out,inner]| !out.is_finite() || !inner.is_finite() || inner <= out)
+                if !bounded(position)
+                    || !nonnegative(strength)
+                    || !reference_sq.is_finite()
+                    || !minimum_sq.is_finite()
+                    || minimum_sq <= 0.0
+                    || reference_sq < minimum_sq
+                    || !bounded(axis)
+                    || cone.is_some_and(|[out, inner]| !out.is_finite() || !inner.is_finite() || inner <= out)
                 {
                     return Err("invalid or unrepresentable punctual emitter".into());
                 }
@@ -363,8 +381,8 @@ pub(super) fn pack_lights(studio: Option<&Studio>) -> Result<Vec<u8>> {
                 vec4(&mut data, position, 0.0);
                 vec4(&mut data, strength, 0.0);
                 vec4(&mut data, axis, minimum_sq);
-                let [out,inner]=cone.unwrap_or([0.0,1.0]);
-                vec4(&mut data, [reference_sq,out,inner], f32::from(u8::from(cone.is_some())));
+                let [out, inner] = cone.unwrap_or([0.0, 1.0]);
+                vec4(&mut data, [reference_sq, out, inner], f32::from(u8::from(cone.is_some())));
                 continue;
             }
             let (pos, rgb, u, v, area) = match *light {
@@ -410,29 +428,27 @@ impl Device {
         Self::open_with_storage_buffers(6)
     }
     pub(super) fn open_normal() -> Result<Self> {
-        Self::open_device(8,6)
+        Self::open_device(8, 6)
     }
     pub(super) fn open_importance_lights() -> Result<Self> {
-        let mut engine=Self::open_normal()?;
-        engine.importance_lights=true;
+        let mut engine = Self::open_normal()?;
+        engine.importance_lights = true;
         Ok(engine)
     }
-    pub(super) fn open_panel_benchmark(
-        panels: Box<[solidcraft_render::job::AreaLight]>, weighted: bool, occlusion_hint: bool,
-    ) -> Result<Self> {
-        let mut engine=Self::open_normal()?;
-        engine.importance_lights=weighted;
-        engine.occlusion_hint=weighted&&occlusion_hint;
-        engine.benchmark_panels=Some(panels);
+    pub(super) fn open_panel_benchmark(panels: Box<[solidcraft_render::job::AreaLight]>, weighted: bool, occlusion_hint: bool) -> Result<Self> {
+        let mut engine = Self::open_normal()?;
+        engine.importance_lights = weighted;
+        engine.occlusion_hint = weighted && occlusion_hint;
+        engine.benchmark_panels = Some(panels);
         Ok(engine)
     }
     pub(super) fn open_optical_fixture() -> Result<Self> {
         Self::open_with_storage_buffers(7)
     }
     fn open_with_storage_buffers(storage_buffers: u32) -> Result<Self> {
-        Self::open_device(storage_buffers,storage_buffers)
+        Self::open_device(storage_buffers, storage_buffers)
     }
-    fn open_device(preferred:u32,minimum:u32) -> Result<Self> {
+    fn open_device(preferred: u32, minimum: u32) -> Result<Self> {
         let policy = crate::env::policy()?;
         let (adapter, _) =
             solidcraft_viewport_gpu::select::pick_path(policy, |_| true).ok_or("no Vulkan or Metal device satisfies SOLIDCRAFT_GPU policy")?;
@@ -460,7 +476,7 @@ impl Device {
         self.device.limits().max_storage_buffers_per_shader_stage >= 7 + u32::from(textures)
     }
     pub(super) fn supports_texture_storage(&self) -> bool {
-        self.device.limits().max_storage_buffers_per_shader_stage>=7
+        self.device.limits().max_storage_buffers_per_shader_stage >= 7
     }
     pub(super) fn geometry_binding_limit(&self) -> u64 {
         let limits = self.device.limits();
@@ -484,8 +500,9 @@ impl Device {
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Penumbra pinhole guide"),
-            source: wgpu::ShaderSource::Wgsl([SHADER, "\n", include_str!("guide_primary.wgsl"), "\n",
-               aging_program()?, include_str!("aging_wavefront.wgsl")].concat().into()),
+            source: wgpu::ShaderSource::Wgsl(
+                [SHADER, "\n", include_str!("guide_primary.wgsl"), "\n", aging_program()?, include_str!("aging_wavefront.wgsl")].concat().into(),
+            ),
         });
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("Penumbra pinhole guide"),
@@ -598,8 +615,8 @@ impl Run {
         geometry: Vec<Triangle>,
         pixels: u32,
         depth: u32,
-        layout:Option<(&LayoutCache,bool)>,
-        texture_data:Option<Vec<u8>>,
+        layout: Option<(&LayoutCache, bool)>,
+        texture_data: Option<Vec<u8>>,
         adaptive: Option<Arc<[u8]>>,
         aging: bool,
         hdr_data: Option<Vec<u8>>,
@@ -607,8 +624,8 @@ impl Run {
         gpu.ensure_available()?;
         let device = &gpu.device;
         let (geo, node) = match layout {
-            Some((cache,eligible))=>cache.pack(geometry,eligible)?,
-            None=>pack(geometry)?,
+            Some((cache, eligible)) => cache.pack(geometry, eligible)?,
+            None => pack(geometry)?,
         };
         let binding_limit = gpu.geometry_binding_limit();
         if geo.len() as u64 > binding_limit || node.len() as u64 > binding_limit {
@@ -617,12 +634,12 @@ impl Run {
         if texture_data.is_some() && (caustic_data.is_some() || !gpu.supports_texture_storage()) {
             return Err("unsupported Penumbra texture storage combination".into());
         }
-        if let Some(budgets)=adaptive.as_ref(){
-            let irradiance=caustic_data.as_mut().ok_or("adaptive qualification needs the caustic fixture")?;
-            if budgets.len()!=pixels as usize || irradiance.len()!=16+128*128*4 {
+        if let Some(budgets) = adaptive.as_ref() {
+            let irradiance = caustic_data.as_mut().ok_or("adaptive qualification needs the caustic fixture")?;
+            if budgets.len() != pixels as usize || irradiance.len() != 16 + 128 * 128 * 4 {
                 return Err("unmatched adaptive fixture buffer".into());
             }
-            irradiance.extend(budgets.iter().flat_map(|&b|f32::from(b).to_le_bytes()));
+            irradiance.extend(budgets.iter().flat_map(|&b| f32::from(b).to_le_bytes()));
         }
         let selected = 0;
         let source = if caustic_data.is_some() {
@@ -637,46 +654,64 @@ impl Run {
             std::borrow::Cow::Borrowed(SHADER)
         };
         let source = if gpu.importance_lights {
-            let from="const IMPORTANCE_LIGHTS: bool = false;";
-            if !source.contains(from) {return Err("missing light selection probe switch".into());}
-            let mut selected=source.replace(from,"const IMPORTANCE_LIGHTS: bool = true;");
+            let from = "const IMPORTANCE_LIGHTS: bool = false;";
+            if !source.contains(from) {
+                return Err("missing light selection probe switch".into());
+            }
+            let mut selected = source.replace(from, "const IMPORTANCE_LIGHTS: bool = true;");
             if gpu.occlusion_hint {
-                let from="const OCCLUSION_LIGHTS: bool = false;";
-                if !selected.contains(from) {return Err("missing occlusion proposal switch".into());}
-                selected=selected.replace(from,"const OCCLUSION_LIGHTS: bool = true;");
+                let from = "const OCCLUSION_LIGHTS: bool = false;";
+                if !selected.contains(from) {
+                    return Err("missing occlusion proposal switch".into());
+                }
+                selected = selected.replace(from, "const OCCLUSION_LIGHTS: bool = true;");
             }
             std::borrow::Cow::Owned(selected)
-        } else {source};
-        let source = if adaptive.is_some(){
-            let src=source.into_owned();
-            let limit="    let i=id.x;if i>=camera.dims.x*camera.dims.y{return;}";
-            let filtered=format!("{limit}\n    if camera.dims.w>=u32(optical_receiver.irradiance[16384u+i]) {{return;}}");
-            let mut s=src;
-            for entry in ["primary","accumulate"] {
-                let key=format!("fn {entry}(@builtin(global_invocation_id) id: vec3<u32>) {{\n{limit}");
-                if !s.contains(&key){return Err("adaptive shader remap cannot find stage".into());}
-                let value=format!("fn {entry}(@builtin(global_invocation_id) id: vec3<u32>) {{\n{filtered}");
-                s=s.replace(&key,&value);
+        } else {
+            source
+        };
+        let source = if adaptive.is_some() {
+            let src = source.into_owned();
+            let limit = "    let i=id.x;if i>=camera.dims.x*camera.dims.y{return;}";
+            let filtered = format!("{limit}\n    if camera.dims.w>=u32(optical_receiver.irradiance[16384u+i]) {{return;}}");
+            let mut s = src;
+            for entry in ["primary", "accumulate"] {
+                let key = format!("fn {entry}(@builtin(global_invocation_id) id: vec3<u32>) {{\n{limit}");
+                if !s.contains(&key) {
+                    return Err("adaptive shader remap cannot find stage".into());
+                }
+                let value = format!("fn {entry}(@builtin(global_invocation_id) id: vec3<u32>) {{\n{filtered}");
+                s = s.replace(&key, &value);
             }
-            let old="    incoming.ids[i]=i;\n    if i==0u {atomicStore(&incoming.size,camera.dims.x*camera.dims.y);}";
-            if !s.contains(old){return Err("adaptive shader remap cannot find queue".into());}
-            let new="    if camera.dims.w<24u {\n        incoming.ids[i]=i;\n        if i==0u {atomicStore(&incoming.size,camera.dims.x*camera.dims.y);}\n    } else {\n        let offset=atomicAdd(&incoming.size,1u);\n        incoming.ids[offset]=i;\n    }";
-            std::borrow::Cow::Owned(s.replace(old,new))
-        }else{source};
+            let old = "    incoming.ids[i]=i;\n    if i==0u {atomicStore(&incoming.size,camera.dims.x*camera.dims.y);}";
+            if !s.contains(old) {
+                return Err("adaptive shader remap cannot find queue".into());
+            }
+            let new = "    if camera.dims.w<24u {\n        incoming.ids[i]=i;\n        if i==0u {atomicStore(&incoming.size,camera.dims.x*camera.dims.y);}\n    } else {\n        let offset=atomicAdd(&incoming.size,1u);\n        incoming.ids[offset]=i;\n    }";
+            std::borrow::Cow::Owned(s.replace(old, new))
+        } else {
+            source
+        };
         let source = if hdr_data.is_some() {
             if caustic_data.is_some() || !gpu.supports_hdr_storage(texture_data.is_some()) {
                 return Err("unsupported Penumbra HDRI binding combination".into());
             }
             let stub = include_str!("hdr_stub.wgsl");
             let switch = "const HDR_ENABLED: bool = false;";
-            if !source.contains(stub) || !source.contains(switch) { return Err("missing HDRI shader markers".into()); }
-            let binding=8+u32::from(texture_data.is_some());
-            let hdr=include_str!("hdr_environment.wgsl").replace("HDR_BINDING",&binding.to_string());
-            std::borrow::Cow::Owned(source.replace(stub,&hdr).replace(switch,"const HDR_ENABLED: bool = true;"))
-        } else {source};
+            if !source.contains(stub) || !source.contains(switch) {
+                return Err("missing HDRI shader markers".into());
+            }
+            let binding = 8 + u32::from(texture_data.is_some());
+            let hdr = include_str!("hdr_environment.wgsl").replace("HDR_BINDING", &binding.to_string());
+            std::borrow::Cow::Owned(source.replace(stub, &hdr).replace(switch, "const HDR_ENABLED: bool = true;"))
+        } else {
+            source
+        };
         let source = if aging {
             let switch = "const AGING_ENABLED: bool = false;";
-            if !source.contains(switch) { return Err("missing aging support switch".into()); }
+            if !source.contains(switch) {
+                return Err("missing aging support switch".into());
+            }
             let mut active = source.replace(switch, "const AGING_ENABLED: bool = true;");
             active.push_str(aging_program()?);
             active.push_str(include_str!("aging_wavefront.wgsl"));
@@ -706,9 +741,11 @@ impl Run {
         let film = empty("linear film", film_bytes, B::STORAGE | B::COPY_SRC | B::COPY_DST);
         let readback = empty("readback", film_bytes, B::COPY_DST | B::MAP_READ);
         let lights = init("studio lights", &light_data, B::UNIFORM);
-        let auxiliary = caustic_data.as_ref().map(|data| init("fixture caustic irradiance", data, B::STORAGE))
-            .or_else(||texture_data.as_ref().map(|data|init("immutable planar textures",data,B::STORAGE)));
-        let hdr = hdr_data.as_ref().map(|data|init("immutable HDRI table",data,B::STORAGE));
+        let auxiliary = caustic_data
+            .as_ref()
+            .map(|data| init("fixture caustic irradiance", data, B::STORAGE))
+            .or_else(|| texture_data.as_ref().map(|data| init("immutable planar textures", data, B::STORAGE)));
+        let hdr = hdr_data.as_ref().map(|data| init("immutable HDRI table", data, B::STORAGE));
         let entries: Vec<_> = (0..(8 + u32::from(auxiliary.is_some()) + u32::from(hdr.is_some())))
             .map(|binding| wgpu::BindGroupLayoutEntry {
                 binding,
@@ -754,13 +791,31 @@ impl Run {
         let shadow = pipe("shadow");
         let sum = pipe("accumulate");
         finish_setup_scopes(validation, allocation)?;
-        Ok(Self { gpu, params, q0, q1, film, readback, film_bytes, even, odd, primary, intersect, shade, shadow, sum, pixels, depth, adaptive, sample: 0 })
+        Ok(Self {
+            gpu,
+            params,
+            q0,
+            q1,
+            film,
+            readback,
+            film_bytes,
+            even,
+            odd,
+            primary,
+            intersect,
+            shade,
+            shadow,
+            sum,
+            pixels,
+            depth,
+            adaptive,
+            sample: 0,
+        })
     }
     // Keep shader pipelines, scene buffers and flight scratch across all tiles.
     pub(super) fn reset_tile(&mut self, camera: &[u8], pixels: u32) -> Result<()> {
         self.gpu.ensure_available()?;
-        if self.adaptive.is_some() || pixels == 0 || u64::from(pixels)*16 > self.film_bytes
-            || camera.len() as u64 != self.params.size() {
+        if self.adaptive.is_some() || pixels == 0 || u64::from(pixels) * 16 > self.film_bytes || camera.len() as u64 != self.params.size() {
             return Err("invalid wavefront tile reset".into());
         }
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
@@ -790,7 +845,9 @@ impl Run {
         let queue = &self.gpu.queue;
         queue.write_buffer(&self.params, 124, &self.sample.to_le_bytes());
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
-        if self.adaptive.is_some() && self.sample>=24 {encoder.clear_buffer(&self.q0,0,Some(4));}
+        if self.adaptive.is_some() && self.sample >= 24 {
+            encoder.clear_buffer(&self.q0, 0, Some(4));
+        }
         dispatch(&mut encoder, &self.even, &self.primary);
         for b in 0..self.depth {
             let (bind, next) = if b % 2 == 0 { (&self.even, &self.q1) } else { (&self.odd, &self.q0) };
@@ -809,7 +866,7 @@ impl Run {
             return Err("wavefront film contains no completed pass".into());
         }
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
-        let read_bytes = u64::from(self.pixels)*16;
+        let read_bytes = u64::from(self.pixels) * 16;
         encoder.copy_buffer_to_buffer(&self.film, 0, &self.readback, 0, read_bytes);
         let index = self.gpu.queue.submit([encoder.finish()]);
         let slice = self.readback.slice(..read_bytes);
@@ -824,12 +881,17 @@ impl Run {
         image.try_reserve_exact(self.pixels as usize)?;
         for (i, pixel) in mapped.as_chunks::<16>().0.iter().enumerate() {
             let mut v = [0.0; 4];
-            let denom=self.adaptive.as_ref().map_or(self.sample,|a|self.sample.min(u32::from(a[i]))) as f32;
+            let denom = self.adaptive.as_ref().map_or(self.sample, |a| self.sample.min(u32::from(a[i]))) as f32;
             for (value, bytes) in v.iter_mut().zip(pixel.as_chunks::<4>().0) {
                 *value = f32::from_le_bytes(*bytes) / denom;
             }
             if !v.iter().all(|x| x.is_finite() && *x >= 0.0) || v[3] > 1.0 {
-                return Err(format!("wavefront invalid linear film or diagnostics at pixel {i} after {} passes: {:?}", self.sample, v.map(|x| x*self.sample as f32)).into());
+                return Err(format!(
+                    "wavefront invalid linear film or diagnostics at pixel {i} after {} passes: {:?}",
+                    self.sample,
+                    v.map(|x| x * self.sample as f32)
+                )
+                .into());
             }
             debug_assert!(i < self.pixels as usize);
             image.push(v);

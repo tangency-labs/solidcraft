@@ -35,9 +35,9 @@ mod light_union_tests;
 mod lighting;
 pub mod linear_exr;
 mod linear_exr_decode;
+pub mod looks;
 #[doc(hidden)]
 pub mod master_derivative;
-pub mod looks;
 #[cfg(feature = "raytrace-cpu")]
 pub(crate) mod output;
 pub mod photographic;

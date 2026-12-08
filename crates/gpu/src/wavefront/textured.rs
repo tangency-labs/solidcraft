@@ -28,17 +28,24 @@ impl AtlasPolicy {
             Self::ExtendedAuthored => EXTENDED_AUTHORED_MAX_PACKED_BYTES,
         }
     }
-    fn bindings(self) -> (usize,&'static str) {
+    fn bindings(self) -> (usize, &'static str) {
         match self {
-            Self::Standard => (MAX_BINDINGS,"Penumbra planar map pilot accepts at most sixteen body bindings"),
-            Self::Benchmark => (BENCHMARK_MAX_BINDINGS,"Penumbra large-atlas benchmark accepts at most thirty-two body bindings"),
-            Self::ExtendedAuthored => (EXTENDED_AUTHORED_MAX_BINDINGS,"Penumbra extended authored benchmark accepts at most 104 body bindings"),
+            Self::Standard => (MAX_BINDINGS, "Penumbra planar map pilot accepts at most sixteen body bindings"),
+            Self::Benchmark => (BENCHMARK_MAX_BINDINGS, "Penumbra large-atlas benchmark accepts at most thirty-two body bindings"),
+            Self::ExtendedAuthored => (EXTENDED_AUTHORED_MAX_BINDINGS, "Penumbra extended authored benchmark accepts at most 104 body bindings"),
         }
     }
 }
 const LEGACY_SAMPLER: &str = include_str!("../path/textures.wgsl");
 
-pub(super) fn validate(gpu: &Device, maps: &RuntimeTextures, scene: &ProductScene, origin: Vec3, options: JobOptions, policy: AtlasPolicy) -> Result<u64> {
+pub(super) fn validate(
+    gpu: &Device,
+    maps: &RuntimeTextures,
+    scene: &ProductScene,
+    origin: Vec3,
+    options: JobOptions,
+    policy: AtlasPolicy,
+) -> Result<u64> {
     if !gpu.supports_texture_storage() {
         return Err(invalid("Penumbra texture maps require seven compute storage buffers"));
     }
@@ -56,8 +63,7 @@ pub(super) fn validate(gpu: &Device, maps: &RuntimeTextures, scene: &ProductScen
         let body = &scene.meshes[b.body_index];
         let conductor = body.surface.is_some_and(|s| s.metallic() == 1.0);
         let dielectric = body.surface.is_some_and(super::is_opaque_dielectric);
-        if conductor && b.metallic.is_some()
-            && body.surface.and_then(|s| s.clear_coat()).is_some_and(|coat| coat.weight() > 0.0 && coat.ior() != 1.0)
+        if conductor && b.metallic.is_some() && body.surface.and_then(|s| s.clear_coat()).is_some_and(|coat| coat.weight() > 0.0 && coat.ior() != 1.0)
         {
             return Err(invalid("Penumbra coated conductor requires scalar metallic 1; mixed metallic maps are unsupported"));
         }
@@ -75,9 +81,7 @@ pub(super) fn validate(gpu: &Device, maps: &RuntimeTextures, scene: &ProductScen
             return Err(scene_error("Penumbra map origin is outside the camera-relative coordinate envelope"));
         }
         for m in [&b.base_color, &b.normal, &b.roughness, &b.metallic].into_iter().flatten() {
-            if policy == AtlasPolicy::ExtendedAuthored
-                && (m.gpu_mip_filtering() || m.dimensions() != [512,512])
-            {
+            if policy == AtlasPolicy::ExtendedAuthored && (m.gpu_mip_filtering() || m.dimensions() != [512, 512]) {
                 return Err(invalid("Penumbra extended authored benchmark requires legacy 512x512 studio maps"));
             }
             if m.dimensions().into_iter().any(|d| d > MAX_DIMENSION) {
@@ -123,7 +127,10 @@ fn atlas_layout(gpu: &Device, maps: &RuntimeTextures, count: usize, policy: Atla
     let compact = crate::path::textures::atlas_plan(maps, count, true);
     let bytes = compact.packed_bytes();
     if bytes > limit {
-        return Err(invalid(format!("Penumbra packed planar atlas exceeds its {} MiB/device binding limit ({bytes} > {limit} bytes after compact legacy packing)", cap >> 20)));
+        return Err(invalid(format!(
+            "Penumbra packed planar atlas exceeds its {} MiB/device binding limit ({bytes} > {limit} bytes after compact legacy packing)",
+            cap >> 20
+        )));
     }
     Ok((true, compact))
 }
