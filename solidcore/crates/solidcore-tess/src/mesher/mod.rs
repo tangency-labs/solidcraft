@@ -1314,8 +1314,9 @@ struct Boundary {
 /// such a boundary. The edge segments whose chords cross another of the face (in its loop or
 /// another, see [`tangle::crossing`]) are split at their crossing fractions, on the edge,
 /// so every face of the edge gets the new nodes; the faces of every edge split are checked again,
-/// until no chords cross. Boundaries that still cross after [`MAX_UNTANGLE`] rounds, or would
-/// put more than [`edges::MAX_EDGE_NODES`] on an edge, are an error naming the face and edges.
+/// until no chords cross. Where two curves touch a hair apart, their nodes there are made one
+/// point first (see [`touching_nodes`]). Boundaries that still cross after [`MAX_UNTANGLE`]
+/// rounds, or would put more than [`edges::MAX_EDGE_NODES`] on an edge, are an error naming the face and edges.
 /// `only`: the faces looked at first (every face where `None`); every face of an edge split is
 /// looked at again, whichever it is.
 #[allow(clippy::too_many_arguments)]
