@@ -4553,21 +4553,24 @@ impl Session {
                 }
             }
             let (Some(before), Some(k)) = (solved_before.get(&r.id), r.state.sketch(r.id)) else { continue };
-            // A sketch that failed keeps its last solved geometry, so its own values read as
-            // before: what the edit asked of it is the design's sketch with the new values
-            // (#23248, a fillet's corner that would flip left the parameter changed and the
-            // old solid standing).
+            // A sketch that failed keeps its last solved geometry, so its own values and the
+            // points placed by parameters read as before: what the edit asked of it is the
+            // design's sketch with the new values (#23248: a rectangle's corner placed by `E`,
+            // its rounds turning over, left `E` changed and the old solid standing).
             let asked = || {
                 let mut trial = self.doc.sketch(r.id).ok()?.clone();
-                self.doc.apply_dimension_values(&self.doc.evaluation_values(), &mut trial).ok()?;
-                Some(own_values(&trial))
+                let vals = self.doc.evaluation_values();
+                self.doc.apply_dimension_values(&vals, &mut trial).ok()?;
+                self.doc.apply_point_values(&vals, &mut trial).ok()?;
+                Some((own_values(&trial), placed_points(&trial)))
             };
-            let kept = own_values(&k.sketch) == *before;
-            if kept && (r.error.is_none() || asked().is_none_or(|v| v == *before)) {
-                continue;
-            }
-            if kept && let Some(e) = &r.error {
-                return Err(EngineError::Other(format!("sketch `{}`: {e}; the values were not changed", r.name)));
+            let failed = r.error.is_some() || !k.report.keeps_orientation();
+            if own_values(&k.sketch) == *before {
+                if !failed || asked().is_none_or(|(v, p)| v == *before && p == placed_points(&k.sketch)) {
+                    continue;
+                }
+                let why = r.error.clone().unwrap_or_else(|| k.report.failure(|f| format!("its constraints would conflict ({f})")));
+                return Err(EngineError::Other(format!("sketch `{}`: {why}; the values were not changed", r.name)));
             }
             if !k.report.keeps_orientation() {
                 let why = k.report.failure(|f| format!("its constraints would conflict ({f})"));
@@ -6993,6 +6996,11 @@ pub(crate) fn as_saved<'a>(doc: &'a Document, visibility: &Visibility, dimension
     }
     copy.keep_last_good(dimension_values);
     std::borrow::Cow::Owned(copy)
+}
+
+/// Where the points placed by parameters are (`SPoint::exprs`), by id.
+fn placed_points(sk: &solidcraft_sketch::Sketch) -> std::collections::BTreeMap<String, (f64, f64)> {
+    sk.points.iter().filter(|p| p.exprs.is_some()).map(|p| (p.id.clone(), (p.pos.x, p.pos.y))).collect()
 }
 
 /// The values of a sketch's driving dimensions that come from parameters: what a value edit
