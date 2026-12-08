@@ -145,12 +145,43 @@ pub(super) fn add_geometry(sk: &mut Sketch, geom: &[Geom2], f: &dyn Fn(Vec2) -> 
                 let (a, b) = (pt(sk, *a)?, pt(sk, *b)?);
                 (a != b).then_some(CurveKind::Line { a, b })
             }
-            Geom2::Circle(c, r) => Some(CurveKind::Circle { c: pt(sk, *c)?, r: r * k }),
+            Geom2::Circle(c, r) => Some(CurveKind::Circle { c: sk.add_point(f(*c), None)?, r: r * k }),
             Geom2::Arc { c, a, b } => {
-                let (c, a, b) = (pt(sk, *c)?, pt(sk, *a)?, pt(sk, *b)?);
-                (a != b && c != a).then_some(CurveKind::Arc { c, a, b })
+                // Only curve ends join in the weld map; an arc's centre stays its own point and
+                // moves onto the perpendicular bisector of the (possibly welded) ends so both ends
+                // remain at the same radius even when every point is fixed (#27979).
+                let (a_i, b_i) = (pt(sk, *a)?, pt(sk, *b)?);
+                let fc = f(*c);
+                if a_i != b_i
+                    && fc.dist(f(*a)) > 1e-12
+                    && let (Some(pa), Some(pb)) = (sk.sketch().point(a_i), sk.sketch().point(b_i))
+                {
+                    let c_pos = if fc.x.is_finite() && fc.y.is_finite() {
+                        solidcraft_kernel::planar::bisector_centre([pa.x, pa.y], [pb.x, pb.y], [fc.x, fc.y])
+                            .map(|[x, y]| Vec2::new(x, y))
+                            .filter(|q| q.x.is_finite() && q.y.is_finite())
+                            .unwrap_or(fc)
+                    } else {
+                        fc
+                    };
+                    if c_pos.dist(pa) > 1e-12 {
+                        let c_i = sk.add_point(c_pos, None)?;
+                        Some(CurveKind::Arc { c: c_i, a: a_i, b: b_i })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
             }
-            Geom2::Ellipse { c, major, minor } => Some(CurveKind::Ellipse { c: pt(sk, *c)?, m: pt(sk, *major)?, r: minor * k }),
+            Geom2::Ellipse { c, major, minor } => {
+                let (fc, fm) = (f(*c), f(*major));
+                if fc.dist(fm) > 1e-12 {
+                    Some(CurveKind::Ellipse { c: sk.add_point(fc, None)?, m: sk.add_point(fm, None)?, r: minor * k })
+                } else {
+                    None
+                }
+            }
             Geom2::Spline { pts, control, degree } => {
                 let mut idx = Vec::new();
                 // A spline past the cap keeps every n-th point and always its last, so a loop stays
@@ -218,8 +249,17 @@ pub(super) fn add_geometry(sk: &mut Sketch, geom: &[Geom2], f: &dyn Fn(Vec2) -> 
                 }
             }
             Geom2::Conic { a, apex, b, rho } => {
-                let (a, x, b) = (pt(sk, *a)?, pt(sk, *apex)?, pt(sk, *b)?);
-                (a != b && x != a && x != b).then_some(CurveKind::Conic { a, b, apex: x, rho: *rho })
+                let (a_i, b_i) = (pt(sk, *a)?, pt(sk, *b)?);
+                let fx = f(*apex);
+                if a_i != b_i
+                    && sk.sketch().point(a_i).is_some_and(|pa| fx.dist(pa) > 1e-12)
+                    && sk.sketch().point(b_i).is_some_and(|pb| fx.dist(pb) > 1e-12)
+                {
+                    let x_i = sk.add_point(fx, None)?;
+                    Some(CurveKind::Conic { a: a_i, b: b_i, apex: x_i, rho: *rho })
+                } else {
+                    None
+                }
             }
             Geom2::Text { text, at, height, angle } => {
                 texts.push(Geom2::Text { text: text.clone(), at: f(*at), height: height * k, angle: *angle });
@@ -2849,5 +2889,90 @@ EOF
         let written = std::fs::read_to_string(&file).unwrap();
         let _ = std::fs::remove_file(&file);
         assert!(written.contains("width=\"12mm\" height=\"8mm\""), "{written}");
+    }
+
+    /// #27979: `sketch.insert_dxf` with `fixed: true` must keep arc centres out of the endpoint
+    /// weld map and refit each arc's centre onto the perpendicular bisector of its welded ends,
+    /// so every arc keeps equal endpoint radii and extrudes cleanly into a closed solid.
+    #[test]
+    fn fixed_dxf_import_with_close_arc_centres_and_welded_ends_extrudes() {
+        let dxf = concat!(
+            "0\nSECTION\n2\nENTITIES\n",
+            "0\nLINE\n8\n0\n10\n-7.26568\n20\n11.63431\n30\n0\n11\n15.0\n21\n6.3\n31\n0\n",
+            "0\nLINE\n8\n0\n10\n15.0\n20\n6.3\n30\n0\n11\n-13.5\n21\n-15.0\n31\n0\n",
+            "0\nLINE\n8\n0\n10\n-13.5\n20\n-15.0\n30\n0\n11\n-13.5\n21\n15.0\n31\n0\n",
+            "0\nLINE\n8\n0\n10\n-13.5\n20\n15.0\n30\n0\n11\n-7.26568\n21\n11.63431\n31\n0\n",
+            "0\nLINE\n8\n0\n10\n-5.58516\n20\n7.83247\n30\n0\n11\n-13.2\n21\n-13.0\n31\n0\n",
+            "0\nLINE\n8\n0\n10\n-13.2\n20\n-13.0\n30\n0\n11\n-5.627781297906303\n21\n-7.087353703686732\n31\n0\n",
+            "0\nARC\n8\n0\n10\n-2e-05\n20\n-1e-05\n30\n0\n40\n9.04998\n50\n206.90713\n51\n231.54839\n",
+            "0\nLINE\n8\n0\n10\n-8.070260213697678\n20\n-4.0955393789224415\n30\n0\n11\n-5.58516\n21\n7.83247\n31\n0\n",
+            "0\nLINE\n8\n0\n10\n5.69513\n20\n2.8667\n30\n0\n11\n-6.25326\n21\n3.42484\n31\n0\n",
+            "0\nLINE\n8\n0\n10\n-6.25326\n20\n3.42484\n30\n0\n11\n-2.8667036374200174\n21\n5.695126856233642\n31\n0\n",
+            "0\nARC\n8\n0\n10\n-2.51315\n20\n6.04868\n30\n0\n40\n0.5\n50\n224.99996\n51\n270.0\n",
+            "0\nARC\n8\n0\n10\n-2.51316\n20\n6.04868\n30\n0\n40\n0.50001\n50\n270.00089\n51\n292.56303\n",
+            "0\nARC\n8\n0\n10\n0.0\n20\n1e-05\n30\n0\n40\n6.04999\n50\n90.0\n51\n112.56229\n",
+            "0\nLINE\n8\n0\n10\n3.704550444186748e-16\n20\n6.05\n30\n0\n11\n5.69513\n21\n2.8667\n31\n0\n",
+            "0\nENDSEC\n0\nEOF\n",
+        );
+
+        let run_case = |fixed: bool| -> Vec<f64> {
+            let mut s = Session::default();
+            s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+            let ins = s.execute("sketch.insert_dxf", &json!({"text": dxf, "fixed": fixed})).unwrap();
+            assert_eq!(ins["info"]["solved"], json!(true), "fixed={fixed}: {ins}");
+            if fixed {
+                assert_eq!(ins["info"]["dof"], json!(0), "{ins}");
+            }
+            let sk = solved_sketch(&s);
+            let mut arc_centres = Vec::new();
+            for curve in &sk.curves {
+                if let solidcraft_sketch::CurveKind::Arc { c, a, b } = curve.kind {
+                    arc_centres.push(c);
+                    let (cp, ap, bp) = (sk.point(c).unwrap(), sk.point(a).unwrap(), sk.point(b).unwrap());
+                    assert!((cp.dist(ap) - cp.dist(bp)).abs() < 1e-12, "arc {} radii mismatch", curve.id);
+                }
+            }
+            arc_centres.sort_unstable();
+            arc_centres.dedup();
+            assert_eq!(arc_centres.len(), 4, "each arc keeps its own centre point");
+            let fin = s.execute("sketch.finish", &json!({})).unwrap();
+            assert_eq!(fin["profiles"], json!(3), "{fin}");
+            (0..3)
+                .map(|profile| {
+                    s.execute("solid.extrude", &json!({"sketch": 1, "profiles": [profile], "distance": 10.0, "operation": "new"})).unwrap();
+                    let body = &s.model.state().bodies[profile];
+                    let m = solidcraft_kernel::measure(&body.body).unwrap();
+                    assert!(m.shells >= 1 && m.volume > 0.0, "fixed={fixed} profile={profile}: {m:?}");
+                    m.volume
+                })
+                .collect()
+        };
+
+        let free_vols = run_case(false);
+        let fixed_vols = run_case(true);
+        assert!((fixed_vols[0] - 3491.3585).abs() < 0.01, "fixed={fixed_vols:?}");
+        for (a, b) in fixed_vols.iter().zip(&free_vols) {
+            assert!((a - b).abs() < 1e-3, "fixed={fixed_vols:?} vs free={free_vols:?}");
+        }
+
+        // Also check an arc whose endpoint welds by 5e-5 mm (within default 1e-4 mm tolerance,
+        // well above the 1e-5 mm kernel tolerance) when inserted with `fixed: true`.
+        let welded_arc_dxf = concat!(
+            "0\nSECTION\n2\nENTITIES\n",
+            "0\nLINE\n8\n0\n10\n0\n20\n0\n11\n10.00005\n21\n0\n",
+            "0\nARC\n8\n0\n10\n0\n20\n0\n40\n10\n50\n0\n51\n90\n",
+            "0\nLINE\n8\n0\n10\n0\n20\n10\n11\n0\n21\n0\n",
+            "0\nENDSEC\n0\nEOF\n",
+        );
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        let ins = s.execute("sketch.insert_dxf", &json!({"text": welded_arc_dxf, "fixed": true})).unwrap();
+        assert_eq!(ins["info"]["solved"], json!(true), "{ins}");
+        assert_eq!(ins["info"]["dof"], json!(0), "{ins}");
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.extrude", &json!({"sketch": 1, "profiles": [0], "distance": 5.0})).unwrap();
+        let m = solidcraft_kernel::measure(&s.model.state().bodies[0].body).unwrap();
+        let expected_vol = std::f64::consts::FRAC_PI_4 * 100.0 * 5.0;
+        assert!(m.shells >= 1 && (m.volume - expected_vol).abs() < 0.05, "got {m:?} vs expected {expected_vol}");
     }
 }

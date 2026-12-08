@@ -37,7 +37,7 @@ fn held_checked<T>(
     if let Err(e) = check() {
         return Some(Err(e));
     }
-    Some(crate::held_kernel::ask(op.name(), |k| ask(k, held))?.and_then(|(made, extra)| adopt::made_from(made, body).map(|b| (b, extra))))
+    Some(crate::held_kernel::ask(op.name(), |k| ask(k, held.held()))?.and_then(|(made, extra)| adopt::made_from(made, body).map(|b| (b, extra))))
 }
 
 /// [`held_checked`] for an operation that gives back the body alone.

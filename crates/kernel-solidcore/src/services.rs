@@ -1,4 +1,4 @@
-//! The solidcore services that stay outside the kernel interface's families (`crate::route`), and
+//! The solidcore services that stay outside the kernel interface's families (the router's), and
 //! the midsurface helpers that are still on their way into one:
 //!
 //! - `constraint`, an exception by decision: the sketch solver's forward-mode dual numbers and the
