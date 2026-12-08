@@ -672,7 +672,7 @@ mod tests {
         server
             .write_all(b"{\"t\":\"hello\",\"server\":\"MAKMOUSE\",\"device\":\"MAKMOUSE\"}\n{\"t\":\"axis\",\"x\":2,\"y\":1}\n{\"t\":\"view\",\"name\":\"top\"}\n")
             .unwrap();
-        wait_for("the stream", || shared.lock().is_ok_and(|s| queued_as(s, [2.0, 1.0], [0.0; 2], 0.0, 0.0) && s.views == ["top"]));
+        wait_for("the stream", || shared.lock().is_ok_and(|s| queued_as(&s, [2.0, 1.0], [0.0; 2], 0.0, 0.0) && s.views == ["top"]));
         assert_eq!(shared.lock().unwrap().connected.as_deref(), Some("MAKMOUSE"));
         // Switched off: the connection ends and what it had is forgotten.
         shared.lock().unwrap().wanted = None;
