@@ -1452,7 +1452,19 @@ fn arc_tangent(s: &mut Session, p: &Value) -> Result<Value> {
         let a = if ccw {
             sk.add_arc(center, s0, end, [None, Some(pi), end_point], None)?
         } else {
-            let a = sk.add_arc(center, end, s0, [None, end_point, Some(pi)], None)?;
+            // Stored counter-clockwise from the end and reversed. The new point is the arc's end
+            // as drawn and is named so: left to `add_arc` it would take the stored start's name,
+            // `<id>.start`, and that id would then be found before the arc's drawn start (#28343).
+            let id = sk.fresh("a")?;
+            let end_point = match end_point {
+                Some(q) => q,
+                // A name something else already has gives way to a numbered one, as `add_arc` does.
+                None => match sk.add_point(end, Some(&format!("{id}.end"))) {
+                    Ok(q) => q,
+                    Err(_) => sk.add_point(end, None)?,
+                },
+            };
+            let a = sk.add_arc(center, end, s0, [None, Some(end_point), Some(pi)], Some(&id))?;
             if let Some(c) = sk.curves.get_mut(a) {
                 c.reversed = true;
             }
