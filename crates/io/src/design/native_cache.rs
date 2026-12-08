@@ -25,9 +25,16 @@ pub(super) fn max_manifest() -> usize {
     MIN_MANIFEST.max(max_design() / 8)
 }
 
-/// The build that wrote a cache (recorded; earlier builds read only their own caches).
+/// The build that wrote a cache (recorded; earlier builds read only their own caches). A program
+/// that never set its commit (a test or an example, `crate::set_source_commit`) is a build of its
+/// own for each run, so it never takes the import caches of another build.
 fn build() -> String {
-    format!("{}/{}-{}", env!("SOLIDCRAFT_SOURCE_COMMIT"), std::env::consts::ARCH, std::env::consts::OS)
+    static UNSET: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        use std::hash::BuildHasher as _;
+        format!("unset-{:016x}", std::collections::hash_map::RandomState::new().hash_one(0_u8))
+    });
+    let commit = crate::source_commit_set().unwrap_or(UNSET.as_str());
+    format!("{commit}/{}-{}", std::env::consts::ARCH, std::env::consts::OS)
 }
 
 /// What computed a cache: the same evaluation source (build.rs), compiled for the same platform,
