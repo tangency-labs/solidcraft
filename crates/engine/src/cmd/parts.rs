@@ -2677,17 +2677,7 @@ fn hole_wall_in(scene: Option<&HoleScene>, a: Vec3) -> Result<Option<(HoleWall, 
     // Project `a` onto the exact cylindrical wall `c`, inset slightly from either rim so
     // `joint.create` binds to the cylinder cleanly.
     let project = |c: solidcraft_kernel::CylinderFace| -> Option<Vec3> {
-        let v = a - c.axis_point;
-        let along = v.dot(c.axis);
-        let radial = v - c.axis * along;
-        let r_len = radial.len();
-        if r_len <= 1e-12 || c.end <= c.start {
-            return None;
-        }
-        let margin = ((c.end - c.start) * 0.01).min(1e-3);
-        let inset = (c.end - c.start).min(1.0) * 0.1;
-        let along_on = if along > c.start + margin && along < c.end - margin { along } else { along.clamp(c.start + inset, c.end - inset) };
-        Some(c.axis_point + c.axis * along_on + radial * (c.radius / r_len))
+        cad_geom::cylinder::wall_point(a.into(), c.axis_point.into(), Vec3::from(c.axis).into(), c.radius, c.start, c.end).map(Vec3::from)
     };
     let Some((world, body_paths)) = scene else {
         return Ok(None);
@@ -2994,6 +2984,8 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     let sh = shape(&part.family, &size, length).map_err(|e| bad(cmd, e))?;
     let mode = thread_mode(p, cmd, &part.family, ThreadMode::of(&part))?;
     check_turns(&part.family, &sh, mode).map_err(|e| bad(cmd, e))?;
+    // A feature already failing is not the resize's to answer for (#28328).
+    let failing: std::collections::HashSet<u64> = s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.id).collect();
     // Later features can use the body by name. Build its replacement at the original slot
     // and give the new producer that name before evaluating the rest of the timeline.
     // The component's name before the resize: it follows the size only while it is still the library default (#24143).
@@ -3054,7 +3046,7 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     }
     run(s, "component.activate", json!({"component": active}))?;
     s.refresh();
-    if let Some(e) = s.model.results.iter().find_map(|r| r.error.clone()) {
+    if let Some(e) = s.model.results.iter().filter(|r| !failing.contains(&r.id)).find_map(|r| r.error.clone()) {
         return Err(EngineError::Other(e));
     }
     let thread = threaded(&part.family).then(|| mode.id().to_string());
@@ -4378,6 +4370,23 @@ mod tests {
         let measured = run(&mut s, "inspect.measure", json!({"bodies":["Body2"]}));
         let tip_z = measured["bodies"][0]["bbox"]["min"][2].as_f64().unwrap();
         assert!((tip_z + 25.0).abs() < 1e-6, "{measured}");
+    }
+
+    /// #28328: a sketch elsewhere that already fails does not refuse a screw's new size.
+    #[test]
+    fn a_feature_already_failing_does_not_refuse_a_resize() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "SketchA"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [50, 0], "p1": [60, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "SketchA", "distance": 5, "name": "ExtrudeA"}));
+        run(&mut s, "timeline.reorder", json!({"feature": "ExtrudeA", "position": 0, "allow_errors": true}));
+        let part = run(&mut s, "parts.insert", json!({"family":"socket_head_cap_screw","size":"M6","length":20}));
+        let failed = |s: &Session| -> Vec<String> { s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.name.clone()).collect() };
+        assert_eq!(failed(&s), ["ExtrudeA"]);
+        let resized = run(&mut s, "parts.resize", json!({"component":part["component"],"size":"M8","length":25}));
+        assert_eq!(resized["size"], "M8");
+        assert_eq!(failed(&s), ["ExtrudeA"]);
     }
 
     #[test]

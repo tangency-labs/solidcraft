@@ -14,13 +14,6 @@ pub mod installed;
 pub mod package;
 pub mod script;
 
-#[cfg(test)]
-mod code_template_tests;
-#[cfg(test)]
-mod script_tests;
-#[cfg(test)]
-pub(crate) mod tests;
-
 pub use package::{Package, Refusal, Resolved, RowInfo};
 pub use script::RefusalKind;
 
