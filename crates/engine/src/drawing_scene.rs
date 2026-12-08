@@ -204,6 +204,9 @@ pub struct ViewState {
     pub label: Option<LabelState>,
     /// A section view's hatching, per body it hatches ([`crate::drawing_view::hatches`]).
     pub hatches: Vec<HatchState>,
+    /// The records its lines count toward the sheet's [`MAX_RECORDS`], when it has lines: whether
+    /// they are on the sheet or were refused at that limit.
+    pub records: Option<usize>,
 }
 
 /// One body's hatching in a section view (#13046).
@@ -2872,7 +2875,7 @@ fn assemble<D: Borrow<Drawn>>(
     for (view, centre, drawn) in views {
         let drawn: &Drawn = drawn.borrow();
         let mut status = drawn.status.clone();
-        let mut lines = None;
+        let (mut lines, mut records) = (None, None);
         if let Some(group) = &drawn.group {
             let compacted;
             let group = match drawn.chord_mm.filter(|_| compact_sheet) {
@@ -2882,6 +2885,7 @@ fn assemble<D: Borrow<Drawn>>(
                 }
                 None => group.as_ref(),
             };
+            records = Some(group.records());
             match assembly.add(group, &[], centre, DrawnFor::View) {
                 Ok(bounds) => {
                     lines = Some(bounds);
@@ -2890,8 +2894,11 @@ fn assemble<D: Borrow<Drawn>>(
                     }
                 }
                 Err(LeftOut::TooManyRecords) => {
+                    // The counts show that the sheet is full, not that this view alone is too big.
                     status = Status::Failed(format!(
-                        "with its lines the sheet is more than a paper scene's {MAX_RECORDS} records: put it on another sheet, or choose a smaller scale"
+                        "its lines need {} records and the sheet already holds {} of a paper scene's {MAX_RECORDS}: put it on another sheet, or choose a smaller scale",
+                        group.records(),
+                        assembly.records
                     ));
                 }
                 // Named by the line it refuses, rather than a guess that another scale mends it.
@@ -2903,7 +2910,15 @@ fn assemble<D: Borrow<Drawn>>(
             .objects
             .extend(SheetObject::on_paper(view, ObjectKind::View, lines.unwrap_or(Aabb2::EMPTY), boundary_mm).map(banded(DrawnFor::View)));
         assembly.around.push((centre, drawn.boundary));
-        assembly.states.push(ViewState { view, status, stats: drawn.stats, why: drawn.why.clone(), label: None, hatches: drawn.hatches.clone() });
+        assembly.states.push(ViewState {
+            view,
+            status,
+            stats: drawn.stats,
+            why: drawn.why.clone(),
+            label: None,
+            hatches: drawn.hatches.clone(),
+            records,
+        });
     }
     Ok(assembly)
 }

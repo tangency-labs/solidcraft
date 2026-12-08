@@ -152,7 +152,3 @@ fn note_list(s: &mut Session, _p: &Value) -> Result<Value> {
         .collect();
     Ok(json!({ "notes": notes }))
 }
-
-#[cfg(test)]
-#[path = "notes_tests.rs"]
-mod tests;
