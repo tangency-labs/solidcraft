@@ -61,6 +61,7 @@ use crate::surface::surface::Surface;
 use crate::surface::surface_cache::p1::FaceContainment;
 use crate::surface::trim_srf_cache::TrimSrfCache;
 use crate::EntityRef;
+use std::cell::OnceCell;
 
 use super::p1::missing_defect;
 use crate::error::intersect::IntersectFailure;
@@ -609,7 +610,7 @@ impl<O: ClassObject> CurveClassification<O> {
         // the source curve's cache and native support, kept across the edges (see
         // `edge_solutions`)
         let mut source_cache = None;
-        let mut source_support = None;
+        let mut source_support = OnceCell::new();
         for edge in edges {
             if edge.seam.is_some() && self.source_reach().is_none() {
                 // read once, for the first seam
@@ -629,7 +630,7 @@ impl<O: ClassObject> CurveClassification<O> {
             )?;
             if !solutions.is_empty() {
                 source_cache = None;
-                source_support = None;
+                source_support = OnceCell::new();
                 insert_solutions(
                     k,
                     geometry,
@@ -682,7 +683,7 @@ impl<O: ClassObject> CurveClassification<O> {
         // the source curve's cache and native support, kept across the edges (see
         // `edge_solutions`)
         let mut source_cache = None;
-        let mut source_support = None;
+        let mut source_support = OnceCell::new();
         for edge in edges {
             let (mut solutions, tolerance) = {
                 let working = match &lift {
@@ -737,7 +738,7 @@ impl<O: ClassObject> CurveClassification<O> {
             if !solutions.is_empty() {
                 // the insertion's surf/surf/surf refinement may edit the source curve
                 source_cache = None;
-                source_support = None;
+                source_support = OnceCell::new();
                 insert_solutions_mut(
                     k,
                     geometry,
@@ -769,7 +770,7 @@ impl<O: ClassObject> CurveClassification<O> {
         edge: &BoundaryEdge<O>,
         options: IntersectEdgesOptions,
         source_cache: &mut Option<CurveCache<Side>>,
-        source_support: &mut Option<Option<NativeSupport<'w>>>,
+        source_support: &mut OnceCell<Option<NativeSupport<'w>>>,
     ) -> Result<(Vec<Solution<O>>, f64)> {
         let target = curve(geometry, edge.curve)?;
         let edge_zone = edge.zone_tol_3d;
@@ -802,7 +803,7 @@ impl<O: ClassObject> CurveClassification<O> {
         );
         if ordinary && edge.seam.is_none() && native_pair {
             let source = source_support
-                .get_or_insert_with(|| NativeSupport::curve(working, &self.interval()))
+                .get_or_init(|| NativeSupport::curve(working, &self.interval()))
                 .as_ref();
             if let (Some(source), Some(target)) =
                 (source, NativeSupport::curve(target, &edge.interval))
@@ -860,7 +861,7 @@ impl<O: ClassObject> CurveClassification<O> {
                             continue;
                         };
                         let Some(source) = source_support
-                            .get_or_insert_with(|| NativeSupport::curve(working, &self.interval()))
+                            .get_or_init(|| NativeSupport::curve(working, &self.interval()))
                         else {
                             continue;
                         };
@@ -1670,6 +1671,7 @@ mod tests {
         let source_zone = src_zone_tol_3d_of(&k, Some(&cc));
         let working = &geometry.source;
         let mut kept = None;
+        let mut kept_support = OnceCell::new();
         let (mut hits, mut reused) = (0, 0);
         for (i, target) in geometry.targets.iter().enumerate() {
             let interval = target.natural_interval();
@@ -1681,7 +1683,7 @@ mod tests {
                 zone_tol_3d: 1e-6,
                 seam: None,
             };
-            let solve = |cache: &mut Option<CurveCache<Side>>| {
+            let solve = |cache: &mut Option<CurveCache<Side>>, support: &mut OnceCell<_>| {
                 cc.edge_solutions(
                     &k,
                     &geometry,
@@ -1691,19 +1693,21 @@ mod tests {
                     &edge,
                     IntersectEdgesOptions::default(),
                     cache,
+                    support,
                 )
                 .unwrap()
             };
-            let fresh = solve(&mut None);
+            let fresh = solve(&mut None, &mut OnceCell::new());
             if kept.is_some() {
                 reused += 1;
             }
-            let with_kept = solve(&mut kept);
+            let with_kept = solve(&mut kept, &mut kept_support);
             assert!(kept.is_some());
             assert_eq!(format!("{with_kept:?}"), format!("{fresh:?}"), "edge {i}");
             if !with_kept.0.is_empty() {
                 hits += 1;
                 kept = None;
+                kept_support = OnceCell::new();
             }
         }
         assert_eq!(hits, 3);
