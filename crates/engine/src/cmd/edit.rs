@@ -1674,7 +1674,7 @@ fn numbers_as_expressions(mut set: Value, before: &Value) -> Value {
 /// `profiles` (also a loft section's) given as the feature commands take it (`"all"`,
 /// `[index]`, `[{curves}]`, `[{point}]`...) becomes the stored form; the stored form passes. A
 /// list that mixes forms is read with its sketch (the one `set` gives, else the feature's), as the
-/// feature commands read it, and becomes the indices of the regions it names.
+/// feature commands read it, and becomes a mixed selection of its entries ([`solidcraft_doc::ProfileSel::Mixed`]).
 fn command_profiles(s: &mut Session, set: &Value, before: &Value, cmd: &str) -> Result<Value> {
     fn conv(s: &mut Session, v: &mut Value, before: Option<&Value>, cmd: &str) -> Result<()> {
         let Some(pv) = v.get("profiles").filter(|x| x.get("type").is_none()) else { return Ok(()) };

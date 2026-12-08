@@ -864,6 +864,11 @@ pub(super) fn stable_profiles(s: &Session, kind: &mut FeatureKind, exact: bool) 
 /// a point by the point, a curve pick by its curves.
 fn stable_one(s: &Session, sketch: u64, ss: &solidcraft_doc::SolvedSketch, sel: &mut ProfileSel, exact: bool) -> Result<()> {
     use solidcraft_doc::sketch::profile_at_point;
+    if matches!(sel, ProfileSel::Mixed { .. }) {
+        // Checked by the resolver evaluation uses before any pick is captured: a bounded,
+        // non-empty list, no list inside another, each pick naming its region.
+        solidcraft_doc::profile_selection_indices(ss, sel)?;
+    }
     if let ProfileSel::Mixed { picks } = sel {
         for pick in picks.iter_mut() {
             if matches!(pick, ProfileSel::Mixed { .. }) {
