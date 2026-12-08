@@ -420,6 +420,17 @@ impl Document {
             .unwrap_or_else(|| base.to_string())
     }
 
+    /// The first of `base`, `base2`, `base3`, … that names nothing yet: no parameter, text
+    /// parameter, feature input or driven dimension. Suggests a name a person can keep.
+    pub fn free_param_name(&self, base: &str) -> String {
+        // One candidate more than there are names, so one of them is free.
+        let names = self.params.len() + self.text_params.len() + self.features.iter().map(|f| f.param_names.len()).sum::<usize>();
+        (1..=names + self.driven_params().len() + 1)
+            .map(|n| if n == 1 { base.to_string() } else { format!("{base}{n}") })
+            .find(|name| !self.name_taken(name))
+            .unwrap_or_else(|| base.to_string())
+    }
+
     /// The next free `dN` name.
     pub fn next_d_name(&self) -> String {
         self.free_d_names().next().unwrap_or_else(|| "d1".into())
@@ -1137,6 +1148,8 @@ pub enum ParamUser {
     Rule { kind: String, name: String, field: String },
     /// The plane a canvas lies on (`input` is its label, e.g. `Offset`).
     Canvas { canvas: u64, name: String, input: String },
+    /// The plane a mirrored occurrence is placed across (`input` is its label, e.g. `Offset`).
+    Mirror { occurrence: u64, name: String, input: String },
     /// An occurrence moved by an expression (`input` names the axis, e.g. `translate y`).
     Occurrence { occurrence: u64, name: String, input: String },
 }
@@ -1157,6 +1170,7 @@ impl ParamUser {
             ParamUser::PartNumber { name, .. } => format!("component {name} (part number)"),
             ParamUser::Rule { kind, name, field } => format!("{kind} rule {name} ({field})"),
             ParamUser::Canvas { name, input, .. } => format!("canvas {name} ({input})"),
+            ParamUser::Mirror { name, input, .. } => format!("mirror plane of {name} ({input})"),
             ParamUser::Occurrence { name, input, .. } => format!("occurrence {name} ({input})"),
         }
     }
@@ -1541,6 +1555,14 @@ impl Document {
                 }
             });
         }
+        for m in &self.assembly.mirrors {
+            m.plane.walk_exprs(&mut |(label, e, _, _)| {
+                if uses(e) {
+                    let name = self.occurrences.iter().find(|o| o.id == m.occurrence).map_or_else(|| m.occurrence.to_string(), |o| o.name.clone());
+                    out.push(ParamUser::Mirror { occurrence: m.occurrence, name, input: label.into() });
+                }
+            });
+        }
         out
     }
 
@@ -1737,10 +1759,30 @@ impl Document {
         }
         // A text parameter's cells are texts, not expressions.
         let texts: BTreeSet<String> = self.text_params.iter().map(|p| p.name.clone()).collect();
+        // Rows another snapshot shares are copied only when one of their cells changes.
         for r in &mut self.configs.rows {
-            for (column, cell) in self.configs.columns.iter().zip(&mut r.cells) {
-                if !text && matches!(column, crate::config::Column::Param(c) if !texts.contains(c)) {
-                    *cell = rename(cell, old, new);
+            if text {
+                break;
+            }
+            let changed: Vec<(usize, String)> = self
+                .configs
+                .columns
+                .iter()
+                .zip(&r.cells)
+                .enumerate()
+                .filter(|(_, (column, _))| matches!(column, crate::config::Column::Param(c) if !texts.contains(c)))
+                .filter_map(|(i, (_, cell))| {
+                    let renamed = rename(cell, old, new);
+                    (renamed != *cell).then_some((i, renamed))
+                })
+                .collect();
+            if changed.is_empty() {
+                continue;
+            }
+            let r = std::sync::Arc::make_mut(r);
+            for (i, renamed) in changed {
+                if let Some(cell) = r.cells.get_mut(i) {
+                    *cell = renamed;
                 }
             }
         }
@@ -1810,8 +1852,10 @@ impl Document {
                 n += 1;
             }
         }
-        for c in &mut self.canvases {
-            c.plane.walk_exprs_mut(&mut |(_, e, _, _)| {
+        // Canvas planes, and the planes mirrored occurrences are placed across.
+        let planes = self.canvases.iter_mut().map(|c| &mut c.plane).chain(self.assembly.mirrors.iter_mut().map(|m| &mut m.plane));
+        for plane in planes {
+            plane.walk_exprs_mut(&mut |(_, e, _, _)| {
                 let r = rename(e, old, new);
                 if r != *e {
                     *e = r.into();
@@ -2282,8 +2326,8 @@ pub(crate) mod param_rows_tests {
     use std::cell::Cell;
     use std::collections::{BTreeMap, BTreeSet};
 
+    use cad_values::Vec3;
     use serde_json::json;
-    use solidcore_record::Vec3;
     use solidcraft_sketch::{Link, Sketch};
 
     use super::{ParamRow, thread_size_references};

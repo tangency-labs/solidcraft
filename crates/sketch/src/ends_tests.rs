@@ -1,7 +1,7 @@
 //! Open and untied ends of profile curves.
 
+use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::Vec2;
 
 use crate::{ConstraintKind, CurveKind, EndTouch, Sketch, find_profiles, loose_ends};
 

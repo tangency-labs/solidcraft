@@ -178,6 +178,22 @@ pub struct DocJobs {
     pub(crate) chat_jobs: ChatJobs,
 }
 
+impl DocJobs {
+    /// Whether this tab has no queued or in-flight background work.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.deferred.is_none()
+            && self.queue.is_empty()
+            && self.start_after_roll.is_none()
+            && self.delete_check.is_none()
+            && !self.chat_jobs.is_busy()
+            && !self.chat_jobs.has_chat_work()
+    }
+
+    pub(crate) fn is_busy(&self) -> bool {
+        self.deferred.is_some() || !self.queue.is_empty() || self.delete_check.is_some()
+    }
+}
+
 /// How a command asked to run off the window thread goes.
 enum Start {
     /// It computes off the window thread (never in the browser build, which has one thread).
