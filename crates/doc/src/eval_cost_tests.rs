@@ -46,6 +46,8 @@ pub(crate) struct Counts {
     pub faces_at: usize,
     /// Kernel asks [`ModelBody::smooth_edges`] made for the edges it did not know yet.
     pub smooth_edges: usize,
+    /// Stored edge names looked up by [`crate::name_lookup::locate_projected_edge`].
+    pub edge_lookups: usize,
     pub measures: usize,
     pub body_searches: usize,
     pub feature_searches: usize,
@@ -116,6 +118,7 @@ thread_local! {
             joint_faces: 0,
             faces_at: 0,
             smooth_edges: 0,
+            edge_lookups: 0,
             measures: 0,
             body_searches: 0,
             feature_searches: 0,
@@ -282,6 +285,7 @@ pub(crate) fn add(delta: Counts) {
         joint_faces,
         faces_at,
         smooth_edges,
+        edge_lookups,
         measures,
         body_searches,
         feature_searches,
@@ -331,6 +335,7 @@ pub(crate) fn add(delta: Counts) {
         c.joint_faces += joint_faces;
         c.faces_at += faces_at;
         c.smooth_edges += smooth_edges;
+        c.edge_lookups += edge_lookups;
         c.measures += measures;
         c.body_searches += body_searches;
         c.feature_searches += feature_searches;
@@ -16028,4 +16033,66 @@ mod driven_steps {
         assert_eq!(taken[1], taken[0], "and as many before a driven sketch: {taken:?}");
         assert_eq!(taken[2], 0, "and none after one: {taken:?}");
     }
+}
+
+/// A chamfer of every edge of a box whose stored edge names no longer resolve fails asking to
+/// reselect, and looks each name up a fixed number of times: once to find it, and once more, for
+/// the whole blend, to tell the edges the other names still find from the lost ones. It once
+/// looked every other edge up again for each lost name, so the work grew with the square of the
+/// edges picked (#27928).
+#[test]
+fn a_chamfer_of_many_lost_edge_names_looks_each_name_up_a_fixed_number_of_times() {
+    let mut doc = Document::new("lost names");
+    let bx = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::ZERO),
+                length: "40".into(),
+                width: "30".into(),
+                height: "20".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("Box1"),
+        )
+        .unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let mid = |a: [f64; 3], b: [f64; 3]| Vec3::new((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0);
+    let (x, y, z) = (40.0, 30.0, 20.0);
+    let mut picks = Vec::new();
+    for (py, pz) in [(0.0, 0.0), (y, 0.0), (0.0, z), (y, z)] {
+        picks.push(mid([0.0, py, pz], [x, py, pz]));
+    }
+    for (px, pz) in [(0.0, 0.0), (x, 0.0), (0.0, z), (x, z)] {
+        picks.push(mid([px, 0.0, pz], [px, y, pz]));
+    }
+    for (px, py) in [(0.0, 0.0), (x, 0.0), (0.0, y), (x, y)] {
+        picks.push(mid([px, py, 0.0], [px, py, z]));
+    }
+    let names = crate::naming::edge_names_at(&model.state().bodies[0], &picks);
+    let dead = format!("F{}", bx + 1000);
+    let names: Vec<String> = names.iter().map(|n| n.replace(&format!("F{bx}"), &dead)).collect();
+    assert!(names.iter().all(|n| n.contains(&dead)), "names of the box's edges, made dead: {names:?}");
+    let edges = picks.len();
+    let chf = doc
+        .add_feature(
+            FeatureKind::Chamfer {
+                edges: picks.into_iter().map(Position).collect(),
+                distance: "1".into(),
+                distance2: None,
+                angle: None,
+                flip: false,
+                body: None,
+                tangent_chain: false,
+            },
+            Some("Chamfer1"),
+        )
+        .unwrap();
+    doc.feature_mut(chf).unwrap().edge_names = names;
+    let work = counted(|| model.evaluate(&doc));
+    let error = model.result(chf).unwrap().error.clone().unwrap_or_default();
+    assert!(error.contains("no longer exists"), "the chamfer asks for its edges to be picked again: {error}");
+    assert!(work.edge_lookups <= 2 * edges, "{} lookups for {edges} lost names: {work:?}", work.edge_lookups);
 }
