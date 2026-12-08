@@ -1574,3 +1574,323 @@ mod segments {
         }
     }
 }
+
+/// The record evaluator (`solidcraft_kernel_services::brep::eval`) against solidcore's through
+/// `solidcore_ops` ([`solidcore_ops::eval_surface::ExactSurface`], [`solidcore_ops::eval_curve::ExactCurve`])
+/// on random records of every kind: the gate before callers move. Run by hand
+/// (`cargo test -p solidcraft-kernel-solidcore --release differential -- --ignored --nocapture`);
+/// prints, per kind and quantity, the cases whose outcome differs (one gives a value, the other
+/// none), the largest relative difference and how many differ at all.
+mod differential {
+    use solidcore_ops::eval_curve::ExactCurve;
+    use solidcore_ops::eval_surface::{self as ops, ExactSurface};
+    use solidcore_record::Vec3;
+    use solidcore_record::brep::{Curve, Frame, Surface};
+    use solidcraft_kernel_services::brep::eval as svc;
+    use solidcraft_kernel_services::brep::normal_section as svc_section;
+    use std::collections::BTreeMap;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> f64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64
+        }
+        fn range(&mut self, a: f64, b: f64) -> f64 {
+            a + (b - a) * self.next()
+        }
+        fn point(&mut self, r: f64) -> [f64; 3] {
+            [self.range(-r, r), self.range(-r, r), self.range(-r, r)]
+        }
+        fn unit(&mut self) -> Vec3 {
+            loop {
+                let p = Vec3::from(self.point(1.0));
+                if p.len() > 0.1 && p.len() < 1.0 {
+                    return p * (1.0 / p.len());
+                }
+            }
+        }
+        fn frame(&mut self) -> Frame {
+            let x = self.unit();
+            let y = loop {
+                let t = self.unit();
+                let y = t - x * t.dot(x);
+                if y.len() > 0.1 {
+                    break y * (1.0 / y.len());
+                }
+            };
+            Frame { origin: self.point(50.0), x_axis: [x.x, x.y, x.z], y_axis: [y.x, y.y, y.z] }
+        }
+        fn knots(&mut self, n: usize, p: usize) -> Vec<f64> {
+            let inner = n - p - 1;
+            let mut k = vec![0.0; p + 1];
+            let mut t: Vec<f64> = (0..inner).map(|_| self.range(0.05, 0.95)).collect();
+            t.sort_by(f64::total_cmp);
+            k.extend(t);
+            k.extend(vec![1.0; p + 1]);
+            k
+        }
+        fn surface(&mut self, kind: usize) -> Surface {
+            match kind {
+                0 => Surface::Plane { origin: self.point(50.0), u_axis: self.point(2.0), v_axis: self.point(2.0) },
+                1 => Surface::Cylinder { frame: self.frame(), radius: self.range(0.1, 40.0) },
+                2 => Surface::Cone { frame: self.frame(), radius_at_origin: self.range(0.0, 30.0), half_angle: self.range(0.05, 1.4) },
+                3 => Surface::Sphere { frame: self.frame(), radius: self.range(0.1, 40.0) },
+                4 => {
+                    let minor = self.range(0.1, 10.0);
+                    Surface::Torus {
+                        frame: self.frame(),
+                        major_radius: minor + self.range(0.1, 30.0),
+                        minor_radius: minor,
+                        tube_start: self.range(-3.0, 3.0),
+                    }
+                }
+                5 | 6 => {
+                    let (pu, pv) = (1 + (self.next() * 3.0) as usize, 1 + (self.next() * 3.0) as usize);
+                    let (nu, nv) = (pu + 1 + (self.next() * 4.0) as usize, pv + 1 + (self.next() * 4.0) as usize);
+                    let (u_knots, v_knots) = (self.knots(nu, pu), self.knots(nv, pv));
+                    if kind == 5 {
+                        let points = (0..nu)
+                            .map(|i| {
+                                (0..nv)
+                                    .map(|j| {
+                                        let q = self.point(3.0);
+                                        [i as f64 * 10.0 + q[0], j as f64 * 10.0 + q[1], q[2] * 5.0]
+                                    })
+                                    .collect()
+                            })
+                            .collect();
+                        Surface::Spline { u_knots, v_knots, points }
+                    } else {
+                        let homogeneous = (0..nu)
+                            .map(|i| {
+                                (0..nv)
+                                    .map(|j| {
+                                        let q = self.point(3.0);
+                                        let w = self.range(0.5, 2.0);
+                                        [(i as f64 * 10.0 + q[0]) * w, (j as f64 * 10.0 + q[1]) * w, q[2] * 5.0 * w, w]
+                                    })
+                                    .collect()
+                            })
+                            .collect();
+                        Surface::RationalSpline { u_knots, v_knots, homogeneous }
+                    }
+                }
+                _ => {
+                    let p = 1 + (self.next() * 3.0) as usize;
+                    let n = p + 1 + (self.next() * 3.0) as usize;
+                    let knots = self.knots(n, p);
+                    let points = (0..n).map(|i| [self.range(2.0, 20.0), 0.0, i as f64 * 5.0 + self.range(-1.0, 1.0)]).collect();
+                    let identity = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]];
+                    Surface::PlacedRevolution {
+                        profile: Box::new(Curve::Spline { knots, points }),
+                        origin: [0.0; 3],
+                        axis: [0.0, 0.0, 1.0],
+                        matrix: identity,
+                        forward: self.next() < 0.5,
+                    }
+                }
+            }
+        }
+        fn curve(&mut self, kind: usize) -> Curve {
+            match kind {
+                0 => Curve::Line { start: self.point(50.0), end: self.point(50.0) },
+                1 => Curve::Circle { frame: self.frame(), radius: self.range(0.1, 40.0) },
+                2 => Curve::Ellipse { frame: self.frame(), radii: [self.range(0.1, 40.0), self.range(0.1, 40.0)] },
+                3 => Curve::Polyline { points: (0..2 + (self.next() * 5.0) as usize).map(|_| self.point(50.0)).collect() },
+                4 | 5 => {
+                    let p = 1 + (self.next() * 4.0) as usize;
+                    let n = p + 1 + (self.next() * 5.0) as usize;
+                    let knots = self.knots(n, p);
+                    if kind == 4 {
+                        Curve::Spline { knots, points: (0..n).map(|_| self.point(50.0)).collect() }
+                    } else {
+                        Curve::RationalSpline {
+                            knots,
+                            homogeneous: (0..n)
+                                .map(|_| {
+                                    let q = self.point(50.0);
+                                    let w = self.range(0.5, 2.0);
+                                    [q[0] * w, q[1] * w, q[2] * w, w]
+                                })
+                                .collect(),
+                        }
+                    }
+                }
+                _ => {
+                    // A plane through a cylinder's axis: the two lines it cuts, traced from a
+                    // polyline near one of them.
+                    let r = self.range(1.0, 20.0);
+                    let cyl = Surface::Cylinder { frame: Frame { origin: [0.0; 3], x_axis: [1., 0., 0.], y_axis: [0., 1., 0.] }, radius: r };
+                    let a = self.range(0.0, std::f64::consts::TAU);
+                    let (s, c) = a.sin_cos();
+                    let plane = Surface::Plane { origin: [0.0; 3], u_axis: [c, s, 0.0], v_axis: [0.0, 0.0, 1.0] };
+                    let near = |h: f64| [r * c * 1.001, r * s * 1.001, h];
+                    Curve::SurfaceIntersection {
+                        surfaces: [Box::new(plane), Box::new(cyl)],
+                        leader: Box::new(Curve::Polyline { points: vec![near(-10.0), near(10.0)] }),
+                        tolerance: 1e-6,
+                    }
+                }
+            }
+        }
+    }
+
+    #[derive(Default, Debug)]
+    struct Stat {
+        cases: u64,
+        outcome: u64,
+        differ: u64,
+        worst: f64,
+    }
+
+    fn rel(a: f64, b: f64) -> f64 {
+        if a == b { 0.0 } else { (a - b).abs() / a.abs().max(b.abs()).max(1.0) }
+    }
+    fn rel3(a: Vec3, b: Vec3) -> f64 {
+        rel(a.x, b.x).max(rel(a.y, b.y)).max(rel(a.z, b.z))
+    }
+    fn note(stats: &mut BTreeMap<String, Stat>, key: String, d: Option<Option<f64>>) {
+        let s = stats.entry(key).or_default();
+        s.cases += 1;
+        match d {
+            None => s.outcome += 1,
+            Some(None) => {}
+            Some(Some(d)) => {
+                if d > 0.0 {
+                    s.differ += 1;
+                }
+                s.worst = s.worst.max(d);
+            }
+        }
+    }
+    /// `Some(None)` when both give nothing, `Some(Some(diff))` when both give a value, `None`
+    /// when only one does.
+    fn pair<T>(a: Option<T>, b: Option<T>, d: impl Fn(&T, &T) -> f64) -> Option<Option<f64>> {
+        match (a, b) {
+            (None, None) => Some(None),
+            (Some(a), Some(b)) => Some(Some(d(&a, &b))),
+            _ => None,
+        }
+    }
+
+    const SURFACE_KINDS: [&str; 8] = ["plane", "cylinder", "cone", "sphere", "torus", "spline", "rational", "revolution"];
+    const CURVE_KINDS: [&str; 7] = ["line", "circle", "ellipse", "polyline", "spline", "rational", "intersection"];
+
+    #[test]
+    #[ignore = "differential run by hand before the record evaluator's callers move to solidcore's"]
+    fn differential_record_eval_against_solidcore() {
+        let cases: u64 = std::env::var("DIFF_CASES").ok().and_then(|s| s.parse().ok()).unwrap_or(400_000);
+        let mut rng = Rng(0x5eed_2849_1u64);
+        let mut stats = BTreeMap::new();
+        for case in 0..cases {
+            if case % 2 == 0 {
+                let kind = (case / 2) as usize % SURFACE_KINDS.len();
+                let name = SURFACE_KINDS[kind];
+                let s = rng.surface(kind);
+                let (a, b) = (svc::SurfaceEval::new(&s), ExactSurface::new(&s));
+                let (a, b) = match (a, b) {
+                    (Ok(a), Ok(b)) => (a, b),
+                    (Err(_), Err(_)) => {
+                        note(&mut stats, format!("{name} new"), Some(None));
+                        continue;
+                    }
+                    _ => {
+                        note(&mut stats, format!("{name} new"), None);
+                        continue;
+                    }
+                };
+                note(&mut stats, format!("{name} new"), Some(Some(0.0)));
+                let (da, db) = (a.domain(), b.domain());
+                note(&mut stats, format!("{name} domain"), Some(Some(if format!("{da:?}") == format!("{db:?}") { 0.0 } else { 1.0 })));
+                let span = |r: Option<(f64, f64)>, rng: &mut Rng| r.map_or_else(|| rng.range(-20.0, 20.0), |(lo, hi)| rng.range(lo, hi));
+                let (u, v) = (span(da.range[0], &mut rng), span(da.range[1], &mut rng));
+                note(
+                    &mut stats,
+                    format!("{name} derivs"),
+                    pair(a.derivs(u, v), b.derivs(u, v), |x, y| rel3(x.0, y.0).max(rel3(x.1, y.1)).max(rel3(x.2, y.2))),
+                );
+                note(
+                    &mut stats,
+                    format!("{name} second"),
+                    pair(a.second(u, v), b.second(u, v), |x, y| rel3(x.0, y.0).max(rel3(x.1, y.1)).max(rel3(x.2, y.2))),
+                );
+                let (pa, pb) = (a.partials(u, v), b.partials(u, v));
+                note(
+                    &mut stats,
+                    format!("{name} partials"),
+                    pair(pa, pb, |x, y| x.iter().flatten().zip(y.iter().flatten()).map(|(p, q)| rel3(*p, *q)).fold(0.0, f64::max)),
+                );
+                if let (Some(pa), Some(pb)) = (pa, pb) {
+                    let n = pa[1][0].cross(pa[0][1]);
+                    if n.len() > 1e-9 {
+                        let n = n * (1.0 / n.len());
+                        let w = pa[1][0] * (1.0 / pa[1][0].len().max(1e-300));
+                        note(
+                            &mut stats,
+                            format!("{name} normal_section"),
+                            pair(svc_section::normal_section(&pa, n, w), ops::normal_section(&pb, n, w), |x, y| {
+                                x.values().iter().zip(y.values()).map(|(p, q)| rel(*p, q)).fold(0.0, f64::max)
+                            }),
+                        );
+                    }
+                }
+                if let Some(p) = a.point([u, v]) {
+                    let q = p + Vec3::from(rng.point(1e-7));
+                    note(
+                        &mut stats,
+                        format!("{name} project"),
+                        pair(a.project(q, None, 1e-6), b.project(q, None, 1e-6), |x, y| {
+                            // Compare the points, not the parameters: a periodic or polar parameter may differ by a period.
+                            match (a.point(*x), b.point(*y)) {
+                                (Some(px), Some(py)) => rel3(px, py),
+                                _ => 1.0,
+                            }
+                        }),
+                    );
+                }
+                let (pole_a, pole_b) = (a.pole([u, v]), b.pole([u, v]).ok());
+                note(&mut stats, format!("{name} pole"), pair(Some(pole_a), pole_b, |x, y| if x == y { 0.0 } else { 1.0 }));
+            } else {
+                let kind = (case / 2) as usize % CURVE_KINDS.len();
+                let name = CURVE_KINDS[kind];
+                let c = rng.curve(kind);
+                let (a, b) = match (svc::CurveEval::new(&c), ExactCurve::read(&c)) {
+                    (Ok(a), Ok(b)) => (a, b),
+                    (Err(_), Err(_)) => {
+                        note(&mut stats, format!("{name} new"), Some(None));
+                        continue;
+                    }
+                    _ => {
+                        note(&mut stats, format!("{name} new"), None);
+                        continue;
+                    }
+                };
+                note(&mut stats, format!("{name} new"), Some(Some(0.0)));
+                let t = match &c {
+                    Curve::Polyline { points } => rng.range(0.0, (points.len() - 1) as f64),
+                    Curve::Spline { .. } | Curve::RationalSpline { .. } => rng.range(0.0, 1.0),
+                    Curve::SurfaceIntersection { .. } => rng.range(0.0, 1.0),
+                    Curve::Line { .. } => rng.range(-2.0, 3.0),
+                    _ => rng.range(-7.0, 7.0),
+                };
+                note(&mut stats, format!("{name} point"), pair(a.point(t), b.point(t).map(Vec3::from), |x, y| rel3(*x, *y)));
+                note(&mut stats, format!("{name} derivs"), pair(a.derivs(t), b.derivs(t), |x, y| rel3(x.0, y.0).max(rel3(x.1, y.1))));
+                note(
+                    &mut stats,
+                    format!("{name} jet"),
+                    pair(a.jet(t), b.jet(t), |x, y| rel3(x.point, y.point).max(rel3(x.tangent, y.tangent)).max(rel3(x.curvature, y.curvature))),
+                );
+            }
+        }
+        let mut real = Vec::new();
+        println!("{:<26} {:>8} {:>8} {:>8} {:>10}", "kind quantity", "cases", "outcome", "differ", "worst rel");
+        for (k, s) in &stats {
+            println!("{k:<26} {:>8} {:>8} {:>8} {:>10.3e}", s.cases, s.outcome, s.differ, s.worst);
+            if s.outcome > 0 || s.worst > 1e-9 {
+                real.push(k.clone());
+            }
+        }
+        println!("beyond last bits (an outcome differs or a value by more than 1e-9 relative): {real:?}");
+    }
+}
