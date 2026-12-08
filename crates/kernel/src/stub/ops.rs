@@ -1833,3 +1833,27 @@ pub fn repair(
 ) -> Result<(Body, solidcraft_kernel_api::op_values::RepairReport)> {
     refused("repair")
 }
+
+/// The faces `faces` sewn into a closed solid.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn sew(_faces: &[solidcraft_kernel_api::op_values::FaceSpec]) -> Result<Body> {
+    refused("sew")
+}
+
+/// The faces `faces` sewn into a closed solid that may touch itself.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn sew_touching(_faces: &[solidcraft_kernel_api::op_values::FaceSpec]) -> Result<Body> {
+    refused("sew touching")
+}
+
+/// [`sew_touching`], with the face of `faces` each face of the body was sewn from.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn sew_touching_traced(_faces: &[solidcraft_kernel_api::op_values::FaceSpec]) -> Result<(Body, Option<Vec<usize>>)> {
+    refused("sew touching")
+}

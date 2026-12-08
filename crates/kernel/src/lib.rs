@@ -145,10 +145,11 @@ pub use solidcraft_kernel_api::hlr::OUTLINE_TRIM_SAMPLES;
 /// The values of operations kernel-api's families do not hold yet, in every build.
 pub use solidcraft_kernel_api::op_values::{
     Boundary, BridgedWalls, ChannelFill, Contact, ContactKind, Contour, CornerFill, CornerOption, CornerRefusal, CornerReport, CurveCuspHeal,
-    ExtendMode, FaceOffset, FairOptions, FairReport, FillFailure, FillNote, FillOptions, FillRefusal, FillSide, Frame, GapRepair, Growth, Hole,
-    IsoLine, LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, MAX_FAIR_ITERATIONS, MeetingEdge, OffsetFrom, OpenStretch,
-    PatchReport, PatchSpec, RadiusSpline, RebuiltFace, RefusedFace, RepairOptions, RepairReport, Ruled, RuledCorners, RuledMode, RunArc, RunningOn,
-    SeamHeal, SectionNearest, SewnGap, SpaceLoftSection, SurfaceKind, Taper, ToleranceHeal, UntrimHoles,
+    EdgeSpec, ExtendMode, FaceOffset, FaceSpec, FairOptions, FairReport, FillFailure, FillNote, FillOptions, FillRefusal, FillSide, Frame, GapRepair,
+    Growth, Hole, IsoLine, LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, MAX_CHAIN_DEGREE, MAX_CHAIN_POINTS,
+    MAX_FAIR_ITERATIONS, MeetingEdge, OffsetFrom, OpenStretch, PatchReport, PatchSpec, RadiusSpline, RebuiltFace, RefusedFace, RepairOptions,
+    RepairReport, Ruled, RuledCorners, RuledMode, RunArc, RunningOn, SeamHeal, SectionNearest, SewnGap, SpaceLoftSection, SurfSpec, SurfaceKind,
+    Taper, ToleranceHeal, UntrimHoles,
 };
 /// The record's planar region boundaries and their history, as solidcore's adapter names them.
 pub use solidcraft_kernel_api::record::{BoundaryLoop, InputBoundary, RegionWithHistory};

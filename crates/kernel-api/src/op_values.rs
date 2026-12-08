@@ -1369,3 +1369,65 @@ impl RepairReport {
             || self.holes.iter().any(|h| h.patched)
     }
 }
+
+/// Most control points of one Bézier chain edge.
+pub const MAX_CHAIN_POINTS: usize = 3 * 1024 + 1;
+/// Highest degree of a Bézier chain's pieces.
+pub const MAX_CHAIN_DEGREE: usize = 9;
+
+/// A boundary edge.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EdgeSpec {
+    Line {
+        a: Vec3,
+        b: Vec3,
+    },
+    /// A circular arc from `a` to `b` through `mid`.
+    Arc {
+        a: Vec3,
+        b: Vec3,
+        mid: Vec3,
+    },
+    /// A chain of Bézier pieces of degree `degree` (1…[`MAX_CHAIN_DEGREE`]): `degree`·n + 1
+    /// control points (n ≥ 1); the curve passes through `ctrl[0]`, `ctrl[degree]`, …
+    /// `ctrl[degree·n]`. For curves with no exact line, arc or conic form, such as a font's
+    /// outline (cubic) or a cut-out edge traced across a sheet metal bend.
+    Chain {
+        degree: usize,
+        ctrl: std::sync::Arc<[Vec3]>,
+    },
+}
+
+impl EdgeSpec {
+    /// The same edge, run the other way.
+    pub fn reversed(&self) -> EdgeSpec {
+        match self {
+            EdgeSpec::Line { a, b } => EdgeSpec::Line { a: *b, b: *a },
+            EdgeSpec::Arc { a, b, mid } => EdgeSpec::Arc { a: *b, b: *a, mid: *mid },
+            EdgeSpec::Chain { degree, ctrl } => EdgeSpec::Chain { degree: *degree, ctrl: ctrl.iter().rev().copied().collect() },
+        }
+    }
+}
+
+/// A face's surface.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SurfSpec {
+    /// The plane of the boundary.
+    Plane,
+    /// The surface the line `a`→`b` sweeps turning `angle` about the axis.
+    Revolved { a: Vec3, b: Vec3, axis_origin: Vec3, axis: Vec3, angle: f64 },
+    /// The surface an arc sweeps moving along `dir`.
+    Extruded { a: Vec3, b: Vec3, mid: Vec3, dir: Vec3 },
+    /// The straight lines joining equal parameters of two Bézier chains of one degree with the
+    /// same number of pieces, `a` and `b` running the same way; both chains lie on it as
+    /// boundary edges.
+    Ruled { a: EdgeSpec, b: EdgeSpec },
+}
+
+/// A face: boundary loops, surface, and a point on it with its outward normal (curved faces).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FaceSpec {
+    pub loops: Vec<Vec<EdgeSpec>>,
+    pub surface: SurfSpec,
+    pub probe: Option<(Vec3, Vec3)>,
+}
