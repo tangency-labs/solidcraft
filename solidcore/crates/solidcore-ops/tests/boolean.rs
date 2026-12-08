@@ -155,7 +155,7 @@ fn union_all_never_returns_a_union_the_check_refuses() {
             let report = united.check(CheckLevel::All).unwrap();
             assert!(report.is_valid(), "{}", report.text);
         }
-        Err(e) => assert!(matches!(e, Error::NotSolidBecause(_)), "{e:?}"),
+        Err(e) => assert!(e.not_solid_test().is_some(), "{e:?}"),
     }
 }
 
