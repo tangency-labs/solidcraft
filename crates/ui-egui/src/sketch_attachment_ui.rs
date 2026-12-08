@@ -5,8 +5,9 @@ use crate::tool_form::{Control, Field};
 use cad_values::{Plane, Vec3};
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
+use solidcraft_engine::doc::expr::Kind;
 use solidcraft_engine::doc::face_anchor::plane_face_anchor;
-use solidcraft_engine::doc::{EmbossFace, FaceAttachmentStatus, FeatureKind, PlaneRef, mat_inverse};
+use solidcraft_engine::doc::{Document, EmbossFace, FaceAttachmentStatus, FeatureKind, PlaneRef, mat_inverse};
 use solidcraft_engine::geom::prelude::*;
 
 use crate::SolveApp;
@@ -91,7 +92,7 @@ impl Draft {
         self.error = None;
     }
 
-    pub fn commands(&self) -> Option<Vec<(String, Value)>> {
+    pub fn commands(&self, doc: &Document) -> Option<Vec<(String, Value)>> {
         let plane = self.candidate.as_ref()?;
         let mut params = json!({"sketch":self.sketch,"plane":plane});
         if let Some(path) = &self.author_path {
@@ -104,7 +105,8 @@ impl Draft {
         }
         let offset = self.offset.trim();
         if !offset.is_empty() {
-            params["offset"] = json!(offset);
+            // A bare number is in the design's unit; the command reads bare lengths as mm.
+            params["offset"] = json!(crate::length_input::expression(doc, offset, Kind::Length));
         }
         Some(vec![("sketch.redefine".into(), params)])
     }
@@ -141,7 +143,7 @@ pub fn clear(app: &mut SolveApp) {
 
 pub fn commands(app: &SolveApp) -> Option<Vec<(String, Value)>> {
     let draft = app.tree.redefine_draft.as_ref()?;
-    (app.tree.redefine == Some(draft.sketch)).then(|| draft.commands()).flatten()
+    (app.tree.redefine == Some(draft.sketch)).then(|| draft.commands(&app.session.doc)).flatten()
 }
 
 fn attachment(app: &SolveApp, sketch: u64) -> FaceAttachmentStatus {
@@ -302,7 +304,7 @@ pub fn panel(app: &mut SolveApp, ctx: &egui::Context) {
         cancel = true;
         app.esc_handled = true;
     }
-    if apply && let Some(commands) = draft.commands() {
+    if apply && let Some(commands) = draft.commands(&app.session.doc) {
         for (command, params) in commands {
             match app.run(&command, params) {
                 Ok(_) => cancel = true,
