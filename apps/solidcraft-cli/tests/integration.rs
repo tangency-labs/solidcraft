@@ -51,6 +51,8 @@ mod run_results;
 mod run_strict;
 #[path = "script_roundtrip.rs"]
 mod script_roundtrip;
+#[path = "serve.rs"]
+mod serve;
 #[path = "snapshot_appearance.rs"]
 mod snapshot_appearance;
 #[path = "snapshot_camera.rs"]

@@ -310,7 +310,7 @@ fn route(config: &Config, head: &Head, stream: &mut TcpStream) -> Result<Respons
             200,
             &json!({
                 "version": env!("CARGO_PKG_VERSION"),
-                "commit": solidcraft_engine::io::SOURCE_COMMIT,
+                "commit": solidcraft_engine::io::source_commit(),
                 "mcp": mcp::info(&config.session_config),
                 "max_upload": config.max_upload,
                 "open": config.open,

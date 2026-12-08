@@ -477,10 +477,8 @@ fn no_token_is_only_for_this_computer() {
 #[test]
 fn a_reverse_proxy_may_serve_it_under_several_names() {
     let get = |addr: &str, host: &str, origin: &str| {
-        let req = format!(
-            "GET /api/v1/folder HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\nAuthorization: {}\r\nContent-Length: 0\r\n\r\n",
-            bearer()
-        );
+        let req =
+            format!("GET /api/v1/folder HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\nAuthorization: {}\r\nContent-Length: 0\r\n\r\n", bearer());
         raw(addr, req.as_bytes()).status
     };
     let names = ["https://solidcraft.prusausa", "https://cad.prusausa"];
