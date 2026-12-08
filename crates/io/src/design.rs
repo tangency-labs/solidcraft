@@ -7163,8 +7163,9 @@ mod tests {
         let mut corrupted = valid_bytes.clone();
         let (start, length) = {
             let mut zip = zip::ZipArchive::new(Cursor::new(corrupted.as_slice())).unwrap();
-            let step_name =
-                (0..zip.len()).find_map(|i| zip.name_for_index(i).and_then(|n| n.ok()).filter(|n| n.ends_with(".step")).map(std::borrow::Cow::into_owned)).unwrap();
+            let step_name = (0..zip.len())
+                .find_map(|i| zip.name_for_index(i).and_then(|n| n.ok()).filter(|n| n.ends_with(".step")).map(std::borrow::Cow::into_owned))
+                .unwrap();
             let part = zip.by_name(&step_name).unwrap();
             (part.data_start().unwrap() as usize, part.compressed_size() as usize)
         };
