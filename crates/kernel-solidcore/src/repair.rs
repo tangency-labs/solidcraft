@@ -223,7 +223,7 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
     let gap_repaired = if body_step0.smlib().is_ok() && report.healed.as_ref().is_none_or(|h| h.check.is_some()) {
         let own = report.healed.as_ref().and_then(|h| h.check.as_ref());
         match crate::tolerance_heal::repair_bad_gaps(body_step0, opts.gap, own) {
-            Ok(crate::tolerance_heal::GapRepairOutcome::Healed(repaired, gap_report)) => Some((*repaired, gap_report)),
+            Ok(crate::tolerance_heal::GapRepairOutcome::Healed(repaired, gap_report, _)) => Some((*repaired, gap_report)),
             Ok(crate::tolerance_heal::GapRepairOutcome::Unchanged { refused }) => {
                 gap_refused = refused;
                 gap_unchanged = true;
@@ -330,7 +330,9 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
         // SMLib glues the lamina pairs within the stitch tolerance: just past the widest pair, so
         // each of them glues and nothing farther apart does.
         let tol = (widest * 1.05).max(current.tolerance() * 2.0);
-        current = crate::surfaces::stitch_no_worse(&[&current], tol, &TOLERANCE_BOUND_TESTS)?;
+        let (stitched, post_gap) = crate::surfaces::stitch_no_worse(&[&current], tol, opts.gap, &TOLERANCE_BOUND_TESTS)?;
+        current = stitched;
+        merge_gap_report(&mut report.gap_repaired, post_gap);
     }
     // Compute holes from the post-stitch free edges: stitch_no_worse can close additional
     // unpaired free edges that lie within its stitch tolerance.
@@ -339,7 +341,9 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
         report.holes.push(hole(current.record(), l));
     }
     if opts.patch_holes && !report.holes.is_empty() {
-        current = patch_holes(current, &mut report.holes)?;
+        let (patched, post_gap) = patch_holes(current, &mut report.holes, opts.gap)?;
+        current = patched;
+        merge_gap_report(&mut report.gap_repaired, post_gap);
     }
     if !report.changed() {
         let holes = hole_descriptions(&report.holes, opts.patch_holes);
@@ -527,14 +531,13 @@ fn rebuilt_face(r: &Brep, f: usize) -> Result<Option<b::Face>> {
         .iter()
         .map(|&v| r.vertices.get(v as usize).map(|v| v.point).ok_or_else(|| invalid(format!("no vertex {v}"))))
         .collect::<Result<Vec<_>>>()?;
-    let extent = solidcraft_kernel_services::brep::form::extent(&face.surface, &boundary)
+    // The face's tolerance: its edges' and the record's.
+    let reach = local.iter().filter_map(|&e| r.edges.get(e as usize)).map(|e| e.tolerance).fold(r.tolerance, f64::max);
+    let extent = solidcore_ops::eval_surface::extent(&face.surface, &boundary, reach)
+        .map_err(|e| invalid(e.to_string()))?
         .ok_or_else(|| invalid("its boundary does not lie on its surface"))?;
-    let (form, domain) = solidcraft_kernel_services::brep::form::surface_on_own_arcs(
-        &face.surface,
-        extent,
-        local.iter().filter_map(|&e| r.edges.get(e as usize)).map(|e| e.tolerance).fold(r.tolerance, f64::max),
-    )
-    .ok_or_else(|| invalid("no NURBS form of its surface over its boundary"))?;
+    let (form, domain) = solidcraft_kernel_services::brep::form::surface_on_own_arcs(&face.surface, extent, reach)
+        .ok_or_else(|| invalid("no NURBS form of its surface over its boundary"))?;
     // No vertex reach: the repaired face keeps its edges' tolerances, so SMLib may not move an
     // edge's end farther than they cover.
     let trim = TrimFace {
@@ -893,9 +896,26 @@ fn hole_descriptions(holes: &[Hole], patch_asked: bool) -> Vec<String> {
         .collect()
 }
 
+/// Merge a post-stitch bad-gap repair summary into `slot`.
+fn merge_gap_report(slot: &mut Option<crate::GapRepair>, next: Option<crate::GapRepair>) {
+    let Some(next) = next else { return };
+    match slot {
+        None => *slot = Some(next),
+        Some(prev) => {
+            prev.moved_vertices += next.moved_vertices;
+            prev.grown_edges += next.grown_edges;
+            prev.grown_vertices += next.grown_vertices;
+            prev.largest_gap = prev.largest_gap.max(next.largest_gap);
+            prev.largest_tolerance = prev.largest_tolerance.max(next.largest_tolerance);
+            prev.failed[1] = next.failed[1];
+            prev.check = next.check;
+        }
+    }
+}
+
 /// `body` with each hole patched (Patch on its loop, at its continuity) and the patches sewn in
 /// along the hole's own edges; a hole whose patch fails keeps why.
-fn patch_holes(body: Body, holes: &mut [Hole]) -> Result<Body> {
+fn patch_holes(body: Body, holes: &mut [Hole], repair_gap: f64) -> Result<(Body, Option<crate::GapRepair>)> {
     let mut patches = Vec::new();
     let mut tol = body.tolerance();
     for h in holes.iter_mut() {
@@ -910,12 +930,12 @@ fn patch_holes(body: Body, holes: &mut [Hole]) -> Result<Body> {
         }
     }
     if patches.is_empty() {
-        return Ok(body);
+        return Ok((body, None));
     }
     let mut all: Vec<&Body> = vec![&body];
     all.extend(patches.iter());
     // A patch's edges are the hole's own: they meet within those edges' tolerances.
-    crate::surfaces::stitch_no_worse(&all, tol * 2.0, &TOLERANCE_BOUND_TESTS)
+    crate::surfaces::stitch_no_worse(&all, tol * 2.0, repair_gap, &TOLERANCE_BOUND_TESTS)
 }
 
 #[cfg(test)]
@@ -1893,6 +1913,43 @@ mod tests {
             }
             other => panic!("expected GapRepairRefused, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn post_stitch_gap_repair_merges_report_and_sews_cleanly() {
+        let faces = box_faces();
+        let open = open_box(&faces);
+        let lid = transform(&faces[1], Vec3::new(0.0, 0.0, 0.03), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+        let mut part_r = stitch(&[&open, &lid], 1e-6).unwrap().record().clone();
+        // Introduce a small 3e-4 mm edge gap on the open shell (healed in step 0b) alongside
+        // the 0.03 mm lid gap sewn by stitch_no_worse.
+        let mut moved = false;
+        for e in &mut part_r.edges {
+            if let b::Curve::Line { start, end } = &mut e.curve
+                && start[2].abs() < 1e-6
+                && end[2].abs() < 1e-6
+            {
+                start[2] += 3.0e-4;
+                end[2] += 3.0e-4;
+                moved = true;
+                break;
+            }
+        }
+        assert!(moved);
+        let part = Body::from_record(part_r).unwrap();
+        let (fixed, report) = repair(&part, &RepairOptions { gap: 0.2, patch_holes: false, heal_first: true }).unwrap();
+        assert!(report.closed && report.modelling, "{report:?}");
+        assert_eq!(report.sewn.len(), 4, "{report:?}");
+        let gap_rep = report.gap_repaired.as_ref().expect("gap_repaired recorded");
+        assert!(gap_rep.grown_edges >= 1, "{gap_rep:?}");
+        // Only tolerance-bound tests (#59/#82 from the 0.03 mm sewn gap) may remain.
+        if let Some(fail) = crate::validation::failing_check(&fixed).unwrap() {
+            assert!(
+                fail.tests.iter().all(|t| t.number.is_some_and(|n| TOLERANCE_BOUND_TESTS.contains(&n))),
+                "unexpected non-tolerance-bound failures: {fail:?}"
+            );
+        }
+        assert!(fixed.history().is_some(), "repaired stitched body retains face history");
     }
 
     #[test]
