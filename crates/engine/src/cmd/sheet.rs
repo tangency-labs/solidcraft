@@ -5,7 +5,7 @@ use cad_values::{Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::hardware_catalog::{HOLE_TOLERANCE, HardwareKind, hardware_size, hardware_sizes_of};
-use solidcraft_doc::sheet::{self, SheetRule};
+use solidcraft_doc::sheet::{self, SheetRule, compact_number as compact};
 use solidcraft_doc::sheet_library as library;
 use solidcraft_doc::{BodyName, CornerJoinKind, SheetEdgeName, SketchId};
 use solidcraft_doc::{FacePick, Position};
@@ -2102,13 +2102,6 @@ fn dxf_layer(
     file.declare_layer(name, color, linetype, None)
 }
 
-/// A number in a bend note: at most `digits` decimals, none when they are zeros (`90`, `2.5`).
-fn compact(v: f64, digits: usize) -> String {
-    let t = format!("{v:.digits$}");
-    let t = t.trim_end_matches('0').trim_end_matches('.');
-    if t.is_empty() || t == "-0" { "0".into() } else { t.into() }
-}
-
 /// The note beside a bend line, `B1 UP 90° R2.5` (number, direction, angle as `display` reads
 /// it, inner radius): as high as `height`, centred half a height beside the middle of the line,
 /// parallel to it and readable from below or from the right. The radius is in the drawing's units.
@@ -2129,13 +2122,7 @@ fn bend_note(b: &solidcraft_doc::sheet::BendInfo, height: f64, display: sheet::A
         at: (b.start + b.end) * 0.5 + beside * (height * 0.5),
         height,
         angle_deg: angle,
-        text: format!(
-            "B{} {} {}° R{}",
-            b.index,
-            if b.up { "UP" } else { "DOWN" },
-            compact(display.of(b.angle_deg), 3),
-            compact(b.radius * units.scale(), digits)
-        ),
+        text: b.note(display, units.scale(), digits),
     }
 }
 
