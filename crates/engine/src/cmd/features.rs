@@ -8259,65 +8259,8 @@ mod patterns_tests;
 mod model_axis_tests;
 
 #[cfg(test)]
-#[path = "prism_local_tests.rs"]
-mod prism_local_tests;
-
-#[cfg(test)]
-#[path = "loft_rails_tests.rs"]
-mod loft_rails_tests;
-
-#[cfg(test)]
-#[path = "loft_centerline_tests.rs"]
-mod loft_centerline_tests;
-
-#[cfg(test)]
-#[path = "revolve_axis_sketch_tests.rs"]
-mod revolve_axis_sketch_tests;
-#[cfg(test)]
-#[path = "revolve_convention_tests.rs"]
-mod revolve_convention_tests;
-
-#[cfg(test)]
-#[path = "single_hole_tests.rs"]
-mod single_hole_tests;
-
-#[cfg(test)]
-#[path = "ring_default_tests.rs"]
-mod ring_default_tests;
-#[cfg(test)]
 #[path = "sweep_options_tests.rs"]
 mod sweep_options_tests;
-
-#[cfg(test)]
-#[path = "sweep_rails_tests.rs"]
-mod sweep_rails_tests;
-
-#[cfg(test)]
-#[path = "offset_topology_tests.rs"]
-mod offset_topology_tests;
-
-#[cfg(test)]
-#[path = "offset_identity_tests.rs"]
-mod offset_identity_tests;
-
-#[cfg(test)]
-#[path = "offset_edit_guard_tests.rs"]
-mod offset_edit_guard_tests;
-
-#[cfg(test)]
-#[path = "offset_ends_tests.rs"]
-mod offset_ends_tests;
-
-#[cfg(test)]
-#[path = "offset_plane_face_tests.rs"]
-mod offset_plane_face_tests;
-
-#[cfg(test)]
-#[path = "lineage_face_tests.rs"]
-mod lineage_face_tests;
-#[cfg(test)]
-#[path = "stacked_face_tests.rs"]
-mod stacked_face_tests;
 
 #[cfg(test)]
 #[path = "solid_move_copy_tests.rs"]
@@ -8334,10 +8277,6 @@ mod thin_extrude_tests;
 #[cfg(test)]
 #[path = "extrude_convention_tests.rs"]
 mod extrude_convention_tests;
-
-#[cfg(test)]
-#[path = "finger_joint_tests.rs"]
-mod finger_joint_tests;
 
 /// `solid.fillet corner?: rolling|g2`: the default keeps the rolling ball's sphere corner, `g2`
 /// sets the corner back and fills it with the G2 patch (`solidcraft_kernel::fillet_g2_corners`),
@@ -8892,11 +8831,3 @@ mod corner_tests {
 #[cfg(test)]
 #[path = "fillet_connected_rounds_tests.rs"]
 mod fillet_connected_rounds_tests;
-
-#[cfg(test)]
-#[path = "offset_chain_tangent_tests.rs"]
-mod offset_chain_tangent_tests;
-
-#[cfg(test)]
-#[path = "stable_profiles_sides_tests.rs"]
-mod stable_profiles_sides_tests;

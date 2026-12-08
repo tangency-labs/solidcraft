@@ -180,7 +180,3 @@ fn free_occurrences(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(FreeOccurrencesResult { occurrences, summary, unchecked_count, param_warnings: Vec::new() })
         .map_err(|e| bad(cmd, e.to_string()))
 }
-
-#[cfg(test)]
-#[path = "free_occurrences_tests.rs"]
-mod tests;

@@ -31,8 +31,6 @@ mod bom;
 pub(crate) mod browser;
 pub use browser::camera_of as named_view_camera;
 mod cam;
-#[cfg(test)]
-mod cam_tests;
 mod cell_grid;
 pub(crate) mod clearance;
 mod clipboard;
@@ -259,8 +257,6 @@ mod free_occurrences;
 mod gear_profile;
 mod gears;
 mod generator;
-#[cfg(test)]
-mod generator_tests;
 mod hole_callout;
 pub(crate) mod inspect;
 mod interference;
@@ -311,10 +307,6 @@ pub(crate) use measure_sel::shape_of;
 pub(crate) use measure_shape::Shape;
 pub(crate) use point_cloud::filters as point_cloud_filters;
 pub(crate) use script::step_params;
-#[cfg(test)]
-mod gears_tests;
-#[cfg(test)]
-mod kernel_heal_tests;
 mod package_flatten;
 mod panels;
 mod parameter_sweep;

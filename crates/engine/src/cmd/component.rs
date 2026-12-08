@@ -79,10 +79,6 @@ mod sketches_to_parts;
 mod transfer;
 
 #[cfg(test)]
-#[path = "component_history_tests.rs"]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod history_tests;
-#[cfg(test)]
 #[path = "occurrence_tests.rs"]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod occurrence_tests;

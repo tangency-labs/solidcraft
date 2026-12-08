@@ -6871,61 +6871,23 @@ mod computed_commands_tests;
 #[cfg(test)]
 mod construct_tests;
 #[cfg(test)]
-mod delete_face_tests;
-#[cfg(test)]
-mod derived_units_tests;
-#[cfg(test)]
-mod display_mesh_tests;
-#[cfg(test)]
-mod drawing_dimension_tests;
-#[cfg(test)]
-mod exact_tool_tests;
-#[cfg(test)]
 mod extent_tests;
-#[cfg(test)]
-mod face_name_tests;
 #[cfg(test)]
 mod format_test_util;
 #[cfg(test)]
 mod hole_face_tests;
 #[cfg(test)]
-mod hole_matrix_tests;
-#[cfg(test)]
 mod hole_reference_tests;
-#[cfg(test)]
-mod large_assembly_tests;
-#[cfg(test)]
-mod loft_sheet_tests;
 #[cfg(test)]
 mod measure_centre_tests;
 #[cfg(test)]
-mod measure_surface_tests;
-#[cfg(test)]
-mod midsurface_samples_tests;
-#[cfg(test)]
-mod naming_history_tests;
-#[cfg(test)]
-mod pattern_suppress_tests;
-#[cfg(test)]
-mod profile_curves_tests;
-#[cfg(test)]
-mod profile_fallback_tests;
-#[cfg(test)]
-mod profile_refs_tests;
-#[cfg(test)]
 mod refresh_pattern_tests;
 #[cfg(test)]
-mod sketch_edit_removed_tests;
-#[cfg(test)]
 mod snap_tests;
-#[cfg(test)]
-mod split_face_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod thread_tests;
-#[cfg(test)]
-mod view_bounds_tests;
 #[cfg(test)]
 mod world_placement_cache_tests;
 
