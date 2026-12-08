@@ -133,14 +133,18 @@ fn a_finish_judge_runs_as_the_blend_runs_and_never_refuses_a_valid_result() {
             .unwrap()
             .push((faces, cancel::current().is_some(), fuel::current()));
     }
+    // (each has the judge's signature, `fn(Body) -> Option<bool>`)
+    #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
     fn passes(copy: Body) -> Option<bool> {
         seen(&copy);
         Some(true)
     }
+    #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
     fn fails(copy: Body) -> Option<bool> {
         seen(&copy);
         Some(false)
     }
+    #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
     fn stops(copy: Body) -> Option<bool> {
         seen(&copy);
         cancel::current().unwrap().cancel();
