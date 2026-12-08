@@ -102,11 +102,22 @@ impl App {
         Some(self.control_dir()?.join("current.port"))
     }
 
-    /// Record `port` as the running app's discovery file. Holds only the port (no secret), so on
-    /// Windows it does not spawn `icacls` to rewrite per-file ACLs.
+    /// Record `port` as the running app's discovery file. In the default folder (the user's own
+    /// local app data) on Windows it skips `icacls` because other users cannot write there; when
+    /// `CONTROL_DIR` names a custom folder whose permissions are unknown, it restricts the
+    /// temporary file with `restrict_to_user` before writing the port and renaming it into place.
     pub fn write_current_port(&self, port: u16) -> Result<PathBuf> {
+        #[cfg(windows)]
+        let restrict = |p: &Path| restrict_to_user(p, true);
+        #[cfg(not(windows))]
+        let restrict = |_: &Path| Ok(());
+        self.write_current_port_with(port, restrict)
+    }
+
+    fn write_current_port_with(&self, port: u16, restrict: impl FnOnce(&Path) -> Result<()>) -> Result<PathBuf> {
+        let custom_folder = self.custom_control_dir().is_some();
         let path = self.current_port_path().ok_or_else(|| Error::new(ErrorKind::NotFound, "no data folder"))?;
-        write_port_file(&path, port)?;
+        write_port_file_with(&path, port, |p| if custom_folder { restrict(p) } else { Ok(()) })?;
         Ok(path)
     }
 
@@ -351,10 +362,9 @@ fn write_token_file_with(path: &Path, token: &str, restrict: impl FnOnce(&Path) 
 }
 
 /// Write `port` to the discovery file `path` atomically: create the parent folder (`0700` on
-/// Unix), write to a unique sibling temporary file (`create_new`, `0600` on Unix) and rename it
-/// over `path`, avoiding symlink traversal and skipping Windows `icacls` because the file holds
-/// no secret.
-fn write_port_file(path: &Path, port: u16) -> Result<()> {
+/// Unix), create a unique sibling temporary file (`create_new`, `0600` on Unix), apply `restrict`
+/// before writing the port, then rename it over `path`, avoiding symlink traversal.
+fn write_port_file_with(path: &Path, port: u16, restrict: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let dir = path.parent().ok_or_else(|| Error::new(ErrorKind::InvalidInput, "no folder"))?;
     std::fs::create_dir_all(dir)?;
@@ -372,32 +382,40 @@ fn write_port_file(path: &Path, port: u16) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut tmp = None;
+    let mut created = None;
     for _ in 0..64 {
         let seq = NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let candidate = dir.join(format!(".{name}.{pid}.{seq}.tmp"));
         match opts.open(&candidate) {
-            Ok(mut f) => {
-                let write_res = (|| -> Result<()> {
-                    writeln!(f, "{port}")?;
-                    f.sync_all()?;
-                    Ok(())
-                })();
-                drop(f);
-                if let Err(e) = write_res {
-                    let _ = std::fs::remove_file(&candidate);
-                    return Err(e);
-                }
-                tmp = Some(candidate);
+            Ok(opened) => {
+                created = Some((candidate, opened));
                 break;
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
     }
-    let Some(tmp) = tmp else {
+    let Some((tmp, opened)) = created else {
         return Err(Error::new(ErrorKind::AlreadyExists, "could not create temporary port file"));
     };
+    // On a refusal the file goes with the closure, so it is closed before it is removed.
+    let mut f = match restrict(&tmp).map(|()| opened) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    };
+    let write_res = (|| -> Result<()> {
+        writeln!(f, "{port}")?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    drop(f);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     if let Err(e) = rename_with_retry(|| std::fs::rename(&tmp, path), cfg!(windows), std::thread::sleep) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
@@ -632,7 +650,7 @@ mod tests {
         assert_eq!(parse_port("nope"), None);
         let dir = std::env::temp_dir().join(format!("solidcraft-current-port-{}", std::process::id()));
         let path = dir.join("current.port");
-        write_port_file(&path, 27881).unwrap();
+        write_port_file_with(&path, 27881, |_| Ok(())).unwrap();
         assert_eq!(parse_port(&std::fs::read_to_string(&path).unwrap()), Some(27881));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -806,6 +824,9 @@ mod tests {
         assert_eq!(scoped.read_current_port(), Some(27879));
         #[cfg(windows)]
         assert_eq!(RESTRICT_CALLS.with(|c| c.get()), 0, "updating current.port must not invoke icacls");
+        // Default folder skips `restrict` completely (never calls `restrict_to_user` / `icacls`).
+        scoped.write_current_port_with(27880, |_| panic!("restrict must not be invoked in default folder")).unwrap();
+        assert_eq!(scoped.read_current_port(), Some(27880));
         let entries: Vec<_> = std::fs::read_dir(port_path.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(entries, vec![std::ffi::OsString::from("current.port")]);
 
@@ -819,7 +840,7 @@ mod tests {
 
         // Token files still go through restricted permissions (icacls on Windows, 0600 on Unix).
         let token = "0123456789abcdef0123456789abcdef";
-        let token_path = scoped.token_path(27879).unwrap();
+        let token_path = scoped.token_path(27880).unwrap();
         scoped.write_token_file(&token_path, token).unwrap();
         #[cfg(windows)]
         assert_eq!(RESTRICT_CALLS.with(|c| c.get()), 1, "write_token_file must still invoke restrict_to_user");
@@ -832,9 +853,66 @@ mod tests {
 
         // Clearing removes the discovery file after the launch's token file is removed.
         remove_token_file(&token_path, token);
-        scoped.remove_current_port(27879, token);
+        scoped.remove_current_port(27880, token);
         assert_eq!(scoped.read_current_port(), None);
         assert!(!port_path.exists());
+    }
+
+    #[test]
+    fn write_current_port_in_custom_control_dir_restricts_temp_file_before_write_and_rename() {
+        thread_local! {
+            static CUSTOM_DIR: std::cell::RefCell<Option<OsString>> = const { std::cell::RefCell::new(None) };
+        }
+        let scoped_custom = App {
+            name: "TestCraft",
+            data_dir: || None,
+            env: |k| CUSTOM_DIR.with(|d| if k == "CONTROL_DIR" { d.borrow().clone() } else { None }),
+            utc: |secs| format!("t{secs}"),
+            default_port: 27878,
+        };
+        struct CustomDirGuard(PathBuf);
+        impl Drop for CustomDirGuard {
+            fn drop(&mut self) {
+                CUSTOM_DIR.with(|d| *d.borrow_mut() = None);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("solidcraft-control-custom-port-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        CUSTOM_DIR.with(|d| *d.borrow_mut() = Some(dir.as_os_str().to_os_string()));
+        let _guard = CustomDirGuard(dir.clone());
+
+        let expected_port_path = dir.join("current.port");
+        let mut restricted_paths = Vec::new();
+        let written_path = scoped_custom
+            .write_current_port_with(27881, |p| {
+                assert_ne!(p, expected_port_path, "restriction must run on sibling temp file before rename");
+                assert_eq!(std::fs::metadata(p).unwrap().len(), 0, "temp file must be restricted before port is written");
+                restricted_paths.push(p.to_path_buf());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(written_path, expected_port_path);
+        assert_eq!(restricted_paths.len(), 1);
+        assert_eq!(scoped_custom.read_current_port(), Some(27881));
+        let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("current.port")]);
+
+        // Restriction failure deletes the temporary file and preserves any existing `current.port`.
+        let err =
+            scoped_custom.write_current_port_with(27882, |_p| Err(Error::new(ErrorKind::TimedOut, "icacls did not finish in time"))).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TimedOut);
+        assert_eq!(scoped_custom.read_current_port(), Some(27881));
+        let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("current.port")]);
+
+        #[cfg(windows)]
+        RESTRICT_CALLS.with(|c| c.set(0));
+        scoped_custom.write_current_port(27883).unwrap();
+        assert_eq!(scoped_custom.read_current_port(), Some(27883));
+        #[cfg(windows)]
+        assert_eq!(RESTRICT_CALLS.with(|c| c.get()), 1, "custom CONTROL_DIR must invoke restrict_to_user");
     }
 
     #[cfg(unix)]
@@ -848,7 +926,7 @@ mod tests {
         std::fs::write(&target, "untouched").unwrap();
         std::os::unix::fs::symlink(&target, &port_path).unwrap();
 
-        write_port_file(&port_path, 27880).unwrap();
+        write_port_file_with(&port_path, 27880, |_| Ok(())).unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
         assert!(!std::fs::symlink_metadata(&port_path).unwrap().file_type().is_symlink());
         assert_eq!(parse_port(&std::fs::read_to_string(&port_path).unwrap()), Some(27880));
