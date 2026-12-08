@@ -25,6 +25,18 @@ pub const KERNEL_ENV: &str = "SOLIDCRAFT_KERNEL";
 /// and the loopback and Open CASCADE of builds with those features.
 const BUILT_IN: &[&str] = &["solidcore", "loopback", "occt"];
 
+/// Whether this binary has the kernel the router handles itself by `name` ([`BUILT_IN`]):
+/// solidcore always, the loopback and Open CASCADE only in builds with their features. A run
+/// that names one this build lacks runs on solidcore, so a measurement must check this first.
+pub fn built_in(name: &str) -> bool {
+    match name.trim() {
+        "solidcore" => true,
+        "loopback" => cfg!(feature = "backend-loopback"),
+        "occt" => cfg!(feature = "backend-occt"),
+        _ => false,
+    }
+}
+
 /// Of the kernels a binary is built with (`compiled`), the one `name` asks for; `None` for no
 /// name, a kernel the router handles itself ([`BUILT_IN`]), or one this binary does not have.
 pub fn choose(name: Option<&str>, compiled: &[Arc<dyn HeldKernel>]) -> Option<Arc<dyn HeldKernel>> {
@@ -117,6 +129,9 @@ pub fn install_with(compiled: Vec<Arc<dyn HeldKernel>>, kernel: Option<&str>, ro
         return Some(NAME);
     }
     let kernel = kernel.map(str::to_owned).or_else(|| std::env::var(KERNEL_ENV).ok());
+    if let Some(name) = kernel.as_deref().map(str::trim).filter(|k| BUILT_IN.contains(k) && !built_in(k)) {
+        log::warn!("{KERNEL_ENV}={name}: this build has no {name} kernel (its feature is off); solidcore runs everything");
+    }
     let route = [std::env::var(ROUTE_ENV).ok(), route.map(str::to_owned)].into_iter().flatten().collect::<Vec<_>>().join(",");
     #[cfg_attr(not(feature = "backend-loopback"), expect(unused_mut))]
     let (route, mut kernels, mut notes) = route_of(kernel.as_deref(), Some(&route), &compiled);
@@ -288,6 +303,18 @@ mod tests {
         let (route, kernels, notes) = route_of(Some("loopback"), Some("fillet=loopback"), &compiled);
         assert!(kernels.is_empty() && notes.is_empty(), "the router registers the loopback itself: {notes:?}");
         assert_eq!((route.kernel_for("fillet"), route.kernel_for("shell")), (Some("loopback"), None));
+    }
+
+    /// solidcore is always built in; the loopback and Open CASCADE only with their features; any
+    /// other name is not the router's own.
+    #[test]
+    fn the_routers_own_kernels_are_built_in_only_with_their_features() {
+        assert!(built_in("solidcore") && built_in(" solidcore "));
+        assert_eq!(built_in("loopback"), cfg!(feature = "backend-loopback"));
+        assert_eq!(built_in("occt"), cfg!(feature = "backend-occt"));
+        for other in ["probe", "missing", ""] {
+            assert!(!built_in(other), "{other:?}");
+        }
     }
 
     /// The fallback reads `solidcore` (or nothing) and `refuse`, and says what else it left out.
