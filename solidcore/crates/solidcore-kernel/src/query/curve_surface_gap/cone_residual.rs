@@ -1465,7 +1465,7 @@ fn enclose(
         }
         let before = pieces;
         k.work_counters.add_cone_residual_piece();
-        let (b, budget_cut) = bisect(k, &setup, piece, sweep, &mut pieces, cancelled)?;
+        let (b, budget_cut) = bisect(k, &setup, piece, sweep, worst, &mut pieces, cancelled)?;
         worst = worst.max(b);
         if let (Some([bound_key, cuts_key]), false) = (keys, budget_cut) {
             certificates::keep_proved(k, bound_key, b);
@@ -1478,14 +1478,21 @@ fn enclose(
 /// The largest bound over the part of `piece` in the window's sweep range `sweep` (all of it
 /// for none), cutting it in halves where [`Setup::piece`] asks (halves outside the range
 /// dropped), with `pieces` the count of pieces so far (each cut adds one; no cut past
-/// [`MAX_PIECES`]). Also whether the budget may have stopped a cut: some piece was bounded with
-/// the count at the budget, so the answer may differ from one with room left. `None` (and
-/// `cancelled` set) where the kernel was cancelled.
+/// [`MAX_PIECES`]). `floor` is the largest bound of the pieces before it. A piece whose cap is
+/// at most the larger of `floor` and the bounds found so far is not bounded: every bound under
+/// it is taken at most at its cap, so it cannot raise the answer. That ends the halving toward
+/// a window's end once the halves' caps fall below the rest of the window's bounds (halved to
+/// depth [`MAX_DEPTH`], a window's end took about a hundred piece bounds). A piece inside the
+/// window has no cap and is never skipped, so its own bound, which [`enclose`] keeps, is whole.
+/// Also whether the budget may have stopped a cut: some piece was bounded with the count at the
+/// budget, so the answer may differ from one with room left. `None` (and `cancelled` set)
+/// where the kernel was cancelled.
 fn bisect(
     k: &Kernel,
     setup: &Setup<'_>,
     piece: [f64; 2],
     sweep: Option<[f64; 2]>,
+    floor: f64,
     pieces: &mut usize,
     cancelled: &mut bool,
 ) -> Option<(f64, bool)> {
@@ -1505,6 +1512,11 @@ fn bisect(
             return None;
         }
         first = false;
+        // (`worst` and `floor` only grow, and a piece's halves take its cap or less)
+        if cap <= worst.max(floor) {
+            continue;
+        }
+        k.work_counters.add_cone_residual_evaluation();
         let m = 0.5 * (s0 + s1);
         budget_cut |= *pieces + 1 >= MAX_PIECES;
         let can_split = depth < MAX_DEPTH && *pieces + 1 < MAX_PIECES && s0 < m && m < s1;

@@ -314,6 +314,7 @@ pub struct WorkCounters {
     fitted_trim_bisections: Cell<u64>,
     cone_net_residuals: Cell<u64>,
     cone_residual_pieces: Cell<u64>,
+    cone_residual_evaluations: Cell<u64>,
     band_face_solves: Cell<u64>,
     band_edge_solves: Cell<u64>,
     band_pairs_sampled: Cell<u64>,
@@ -769,6 +770,13 @@ impl WorkCounters {
         self.cone_residual_pieces.get()
     }
 
+    /// Bounds of single pieces taken in those bisections (each piece and each half bounded).
+    /// Not the fork's.
+    #[must_use]
+    pub fn cone_residual_evaluations(&self) -> u64 {
+        self.cone_residual_evaluations.get()
+    }
+
     /// Intersections of a convex blend's section with a face of the part, run to learn whether
     /// the blend cuts the part or breaks through it
     /// (`blend::fillet_executive::session::band_cuts`). Not the fork's (#21434).
@@ -934,6 +942,7 @@ impl WorkCounters {
         self.fitted_trim_bisections.set(0);
         self.cone_net_residuals.set(0);
         self.cone_residual_pieces.set(0);
+        self.cone_residual_evaluations.set(0);
         self.band_face_solves.set(0);
         self.band_edge_solves.set(0);
         self.band_pairs_sampled.set(0);
@@ -1082,6 +1091,12 @@ impl WorkCounters {
     pub(crate) fn add_cone_residual_piece(&self) {
         self.cone_residual_pieces
             .set(self.cone_residual_pieces.get().saturating_add(1));
+    }
+
+    /// Counts one piece bound taken in a cone net's bisection.
+    pub(crate) fn add_cone_residual_evaluation(&self) {
+        self.cone_residual_evaluations
+            .set(self.cone_residual_evaluations.get().saturating_add(1));
     }
 
     /// Counts one edge or vertex asked whether it is a seam or a pole of a face.
