@@ -51,6 +51,13 @@ pub(crate) fn fillet_setback(body: &Body, edges: &[Vec3], radius: f64, setbacks:
     imp::blend_setback(body, edges, &vec![radius; edges.len()], setbacks)
 }
 
+/// Where the rounds' contact lines meet at the corner nearest `corner` with rounds of `radius`
+/// on `edges` (its edges), as solidcore names it refusing a setback short of that
+/// ([`crate::fillet_least_setback`]). `None` where solidcore names none.
+pub(crate) fn least_setback(body: &Body, edges: &[Vec3], radius: f64, corner: Vec3) -> Result<Option<f64>> {
+    imp::least_setback(body, edges, radius, corner)
+}
+
 /// A set-back blend whose corners SMLib leaves open ([`fillet_setback_open`]): the sheet, its
 /// history over the body it was made from, and per corner the edges round its hole in order,
 /// each its index in the sheet's edge order with whether the face beside it runs it forwards
@@ -149,7 +156,7 @@ mod imp {
     use crate::{KernelError, Result, guard, record};
 
     fn failed(what: &str, step: &str, e: impl crate::Cause) -> KernelError {
-        KernelError::smlib(format!("SMLib {what}: {step}"), e)
+        crate::smlib_error(format!("SMLib {what}: {step}"), e)
     }
 
     /// How far a pick may lie from its edge.
@@ -221,7 +228,7 @@ mod imp {
         const SAMPLES: usize = 512;
         let record = body.kernel_record();
         let e = record.edges.get(i)?;
-        let eval = solidcraft_kernel_services::brep::eval::CurveEval::new(e.nurbs.as_ref().unwrap_or(&e.curve)).ok()?;
+        let eval = solidcore_ops::eval_curve::ExactCurve::read(e.nurbs.as_ref().unwrap_or(&e.curve)).ok()?;
         let [t0, t1] = e.interval;
         let at = |k: usize| eval.point(t0 + (t1 - t0) * k as f64 / SAMPLES as f64);
         let mut best = f64::INFINITY;
@@ -245,7 +252,7 @@ mod imp {
         // SMLib's own form of the body: the record it blends (an op internal, as for the picks).
         let record = body.kernel_record();
         let e = record.edges.get(i)?;
-        let eval = solidcraft_kernel_services::brep::eval::CurveEval::new(e.nurbs.as_ref().unwrap_or(&e.curve)).ok()?;
+        let eval = solidcore_ops::eval_curve::ExactCurve::read(e.nurbs.as_ref().unwrap_or(&e.curve)).ok()?;
         let [t0, t1] = e.interval;
         eval.point(t0 + (t1 - t0) * 0.5)
     }
@@ -306,10 +313,6 @@ mod imp {
         if let Some(done) = turns {
             return Ok(done);
         }
-        let next = crate::blend::unfinished_chain(body, edges, &picked.edges, &picked.hidden)?;
-        if matches!(kind, Kind::Round(_)) {
-            crate::blend::rounds_too_small(body, edges, &picked.edges, sizes)?;
-        }
         let tol = pick_tolerance(body);
         let Kind::Round(turn) = kind else {
             let kind = blend_kind(kind);
@@ -318,7 +321,7 @@ mod imp {
                 None => b.blend_dropping(kind, Turn::Mitre, &picked.points, sizes, tol),
             })
             .map(|(out, dropped, _)| (out, dropped))
-            .map_err(|e| crate::blend::with_continuation(e, next));
+            .map_err(|e| crate::blend::noting_continuation(e, body, &picked.edges, &picked.hidden));
         };
         // Constant-radius rounds: the body keeps what they were made on, and a later round at a
         // corner where they meet blends them again with it (crate::blend_corner).
@@ -342,7 +345,7 @@ mod imp {
                 (out.with_rounds(body, picked.edges.iter().copied().zip(sizes.iter().copied()).collect(), fillet_turn), dropped)
             }),
         };
-        out.map_err(|e| crate::blend::with_continuation(e, next))
+        out.map_err(|e| crate::blend::noting_continuation(e, body, &picked.edges, &picked.hidden))
     }
 
     /// Where two picked edges end at a vertex where both their creases close up
@@ -447,8 +450,6 @@ mod imp {
             return Err(KernelError::Invalid(format!("{what}: each corner is a finite point with a positive, finite setback")));
         }
         let picked = resolve(body, edges)?;
-        let next = crate::blend::unfinished_chain(body, edges, &picked.edges, &picked.hidden)?;
-        crate::blend::rounds_too_small(body, edges, &picked.edges, sizes)?;
         let corners = corner_vertices(body, setbacks.iter().map(|(p, _)| *p))?;
         let distances: Vec<f64> = setbacks.iter().map(|(_, d)| *d).collect();
         let tol = pick_tolerance(body);
@@ -461,7 +462,32 @@ mod imp {
             .map(|r| (r, ()))
         })
         .map(|(out, (), _)| out)
-        .map_err(|e| crate::blend::with_continuation(e, next))
+        .map_err(|e| crate::blend::noting_continuation(e, body, &picked.edges, &picked.hidden))
+    }
+
+    /// [`super::least_setback`]: the set-back blend asked with a setback of a thousandth of the
+    /// radius, which stops short of where any corner's rounds meet; its refusal names where they
+    /// do, before any fill is made.
+    pub(super) fn least_setback(body: &Body, edges: &[Vec3], radius: f64, corner: Vec3) -> Result<Option<f64>> {
+        let what = "fillet with corner setbacks";
+        body.require_brep(what)?;
+        sizes_ok(what, &[radius])?;
+        let picked = resolve(body, edges)?;
+        let corners = corner_vertices(body, std::iter::once(corner))?;
+        let tol = pick_tolerance(body);
+        let sizes = vec![radius; picked.points.len()];
+        let distances = [radius * 1e-3];
+        let (sb, order) = smlib_body_ordered(body)?;
+        let edge_ids = smlib_edges_for_blend(&picked.edges, order.as_ref());
+        let tagged = sb.tagged(0).map_err(|e| failed(what, "tag", e))?;
+        let made = match edge_ids {
+            Some(edge_ids) => tagged.blend_setback_edges(Blend::Round, &edge_ids, &sizes, &corners, &distances, tol),
+            None => tagged.blend_setback(Blend::Round, &picked.points, &sizes, &corners, &distances, tol),
+        };
+        Ok(match made {
+            Err(SmError::SetbackTooShort { rails_cross, .. }) => rails_cross,
+            _ => None,
+        })
     }
 
     /// [`blend_setback`] with the set-back corners left open (`super::OpenCorners`).
@@ -476,7 +502,6 @@ mod imp {
             return Err(KernelError::Invalid(format!("{what}: each corner is a finite point with a positive, finite setback")));
         }
         let picked = resolve(body, edges)?;
-        let next = crate::blend::unfinished_chain(body, edges, &picked.edges, &picked.hidden)?;
         let corners = corner_vertices(body, setbacks.iter().map(|(p, _)| *p))?;
         let distances: Vec<f64> = setbacks.iter().map(|(_, d)| *d).collect();
         let at: Vec<Vec3> = setbacks.iter().map(|(p, _)| *p).collect();
@@ -485,7 +510,7 @@ mod imp {
             Some(edge_ids) => b.blend_setback_open_edges(blend_kind(kind), edge_ids, sizes, &corners, &distances, tol),
             None => b.blend_setback_open(blend_kind(kind), &picked.points, sizes, &corners, &distances, tol),
         })
-        .map_err(|e| crate::blend::with_continuation(e, next))?;
+        .map_err(|e| crate::blend::noting_continuation(e, body, &picked.edges, &picked.hidden))?;
         // SMLib's indices in the sheet's own orders.
         let place = |list: &[usize], i: usize| if list.is_empty() { Some(i) } else { list.get(i).copied() };
         let renumber = |hole: &solidcraft_smlib::Hole| -> Result<Vec<(usize, bool)>> {
@@ -534,7 +559,6 @@ mod imp {
         if let Some((done, _)) = in_turns(body, &picked, |b, _, at| sides_along(b, at, d1, side, first).map(|b| (b, Vec::new())))? {
             return Ok(done);
         }
-        let next = crate::blend::unfinished_chain(body, edges, &picked.edges, &picked.hidden)?;
         let second = match side {
             crate::ChamferSide::Distance(d) => ChamferSecond::Distance(d),
             crate::ChamferSide::Angle(a) => ChamferSecond::Angle(a),
@@ -544,7 +568,7 @@ mod imp {
             Some(edge_ids) => b.chamfer_sides_edges(edge_ids, d1, second, [first.x, first.y, first.z]),
             None => b.chamfer_sides(&picked.points, tol, d1, second, [first.x, first.y, first.z]),
         })
-        .map_err(|e| crate::blend::with_continuation(e, next))
+        .map_err(|e| crate::blend::noting_continuation(e, body, &picked.edges, &picked.hidden))
     }
 
     pub(super) fn two_distances(body: &Body, edges: &[Vec3], distances: [f64; 2], flip: bool) -> Result<Body> {
@@ -562,14 +586,13 @@ mod imp {
             return Err(KernelError::Invalid("the start point must be finite".into()));
         }
         let picked = resolve(body, &[edge_at])?;
-        let next = crate::blend::unfinished_chain(body, &[edge_at], &picked.edges, &picked.hidden)?;
         let [at] = picked.points[..] else { return Err(KernelError::Invalid("one edge".into())) };
         let tol = pick_tolerance(body);
         run(body, "variable fillet", &picked.edges, |b, edge_ids| match edge_ids {
             Some([edge]) => b.fillet_variable_edge(*edge, [start.x, start.y, start.z], spline.degree, &spline.knots, &spline.radii),
             _ => b.fillet_variable(at, tol, [start.x, start.y, start.z], spline.degree, &spline.knots, &spline.radii),
         })
-        .map_err(|e| crate::blend::with_continuation(e, next))
+        .map_err(|e| crate::blend::noting_continuation(e, body, &picked.edges, &picked.hidden))
     }
 
     pub(super) fn variable_chain(body: &Body, edges: &[Vec3], start: Vec3, spline: &RadiusSpline) -> Result<Body> {
@@ -600,6 +623,21 @@ mod imp {
             .collect()
     }
 
+    /// `(x, y, z)`, the middle of the record edge of `body` that SMLib's edge `edge` is (`order`
+    /// maps SMLib's edges to the record's), or `edge N` where it is none.
+    fn edge_at(body: &Body, order: Option<&solidcraft_smlib::history::Order>, edge: usize) -> String {
+        let record = match order {
+            Some(o) if !(o.edges.is_empty() && o.pieces.is_empty()) => {
+                o.pieces.iter().find(|p| p.edge == edge).map(|p| p.canonical).or_else(|| o.edges.get(edge).copied())
+            }
+            _ => Some(edge),
+        };
+        match record.and_then(|e| crate::blend::edge_point(body, e)) {
+            Some(p) => format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z),
+            None => format!("edge {edge}"),
+        }
+    }
+
     /// `op` on `body` in SMLib, tagged as operand 0, checked, decoded, with its history.
     fn run(body: &Body, what: &str, edges: &[usize], op: impl FnOnce(&Brep, Option<&[usize]>) -> solidcraft_smlib::Result<Brep>) -> Result<Body> {
         run_with(body, what, edges, &[], |b, edge_ids| op(b, edge_ids).map(|r| (r, ()))).map(|(out, (), _)| out)
@@ -625,6 +663,24 @@ mod imp {
                 SmError::Refused(solidcore_ops::Error::EdgeNotBlendable { reason: solidcore_ops::Unblendable::NotTwoFaces, .. }) => {
                     KernelError::Invalid("This open rim belongs to only one face. Pick an edge shared by two faces, or thicken the surface first.".into())
                 }
+                // solidcore's refusals of an edge, named by a point on it (its record edge, by `order`).
+                SmError::Refused(solidcore_ops::Error::EdgeNotBlendable { edge, reason: solidcore_ops::Unblendable::Smooth }) => KernelError::Invalid(format!(
+                    "the edge at {} is smooth: its faces meet tangentially, so there is nothing to round",
+                    edge_at(body, order.as_ref(), edge)
+                )),
+                SmError::Refused(solidcore_ops::Error::ContinuesInto { edge, continues_into }) => KernelError::Invalid(format!(
+                    "the {what} cannot end on the edge at {}: it continues tangentially into the edge at {}, which is not blended with it (with \
+                     tangent propagation on, tangent_chain: true, its tangent chain is blended as one)",
+                    edge_at(body, order.as_ref(), edge),
+                    edge_at(body, order.as_ref(), continues_into)
+                )),
+                SmError::Refused(solidcore_ops::Error::RoundTooSmall { edge, turn, tolerance, smallest }) => KernelError::Invalid(format!(
+                    "the round on the edge at {} is too small: its faces turn only {:.2}° across the edge, so the round stays within the \
+                     model's tolerance ({tolerance} mm) of it and changes nothing; the smallest radius that rounds this edge is {:.3} mm",
+                    edge_at(body, order.as_ref(), edge),
+                    turn.to_degrees(),
+                    (smallest * 1e3).ceil() / 1e3
+                )),
                 SmError::CornerRefused { corner } => match corners.get(corner) {
                     // The same words as `super::unsupported`, the reason after them.
                     Some(p) => KernelError::Invalid(format!(
@@ -684,13 +740,23 @@ mod imp {
                 // Not too large: a longer setback. Named as building only where solidcore's fill
                 // is the corner; where another patch replaces it (a G2 corner) it is what
                 // solidcore's corner needs, which that patch may not fit.
-                SmError::SetbackTooShort { least, at, builds } => {
+                // Short of where the rounds' contact lines meet (solidcore's `RailsCross`): that
+                // point (solidcore names no setback that builds there).
+                SmError::SetbackTooShort { at, rails_cross: Some(cross), .. } => {
+                    let corner = at.map(|[x, y, z]| format!(" at the corner ({x:.3}, {y:.3}, {z:.3})")).unwrap_or_default();
+                    let cross = crate::blend::trimmed_mm(cross);
+                    KernelError::Invalid(format!(
+                        "the setback must be more than {cross} mm{corner}: the rounds' contact lines meet {cross} mm from it along its edges, \
+                         and the corner's patch starts past that"
+                    ))
+                }
+                SmError::SetbackTooShort { least, at, builds, rails_cross: None } => {
                     let at = at.map(|[x, y, z]| format!(" at ({x:.3}, {y:.3}, {z:.3})")).unwrap_or_default();
-                    let least = crate::blend::trimmed_mm(least);
+                    let shown = crate::blend::trimmed_mm(least);
                     KernelError::Invalid(if builds {
-                        format!("the setback{at} of the {what} is too short for its corner's fill; {}{least} mm", crate::blend::SETBACK_AT_LEAST)
+                        format!("the setback{at} of the {what} is too short for its corner's fill; {}{shown} mm", crate::blend::SETBACK_AT_LEAST)
                     } else {
-                        format!("the setback{at} of the {what} is too short for its corner's fill: solidcore's corner needs a setback of at least {least} mm")
+                        format!("the setback{at} of the {what} is too short for its corner's fill: solidcore's corner needs a setback of at least {shown} mm")
                     })
                 }
                 e => failed(what, "operation", e),

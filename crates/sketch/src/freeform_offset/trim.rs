@@ -483,32 +483,35 @@ thread_local! {
     static BOX_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// For each box `a`, the boxes `b >= a` overlapping it, in order: the pairs a full scan would not skip.
-/// A sweep over `x` only avoids testing pairs that cannot overlap; non-finite boxes use the full scan.
-fn overlapping_boxes(boxes: &[(Vec2, Vec2)]) -> Vec<Vec<usize>> {
-    let hit = |a: &(Vec2, Vec2), b: &(Vec2, Vec2)| {
-        #[cfg(test)]
-        BOX_TESTS.with(|n| n.set(n.get() + 1));
-        !(a.1.x < b.0.x || b.1.x < a.0.x || a.1.y < b.0.y || b.1.y < a.0.y)
-    };
+/// Whether two chunk boxes overlap (boxes that touch do).
+fn boxes_overlap(a: &(Vec2, Vec2), b: &(Vec2, Vec2)) -> bool {
+    #[cfg(test)]
+    BOX_TESTS.with(|n| n.set(n.get() + 1));
+    !(a.1.x < b.0.x || b.1.x < a.0.x || a.1.y < b.0.y || b.1.y < a.0.y)
+}
+
+/// For each box `a`, the boxes `b >= a` overlapping it, in order: the pairs the full scan does not
+/// skip, from a sweep over `x` that only avoids testing pairs that cannot overlap. `None` where the
+/// full scan must run instead: on non-finite boxes, and where there are more pairs than
+/// `MAX_PAIR_WORK`, so the scan stops on its budget at the same pair as ever. The sweep thus never
+/// tests or holds more pairs than that budget.
+fn overlapping_boxes(boxes: &[(Vec2, Vec2)]) -> Option<Vec<Vec<usize>>> {
+    let finite = boxes.iter().all(|(lo, hi)| [lo.x, lo.y, hi.x, hi.y].iter().all(|v| v.is_finite()));
+    if !finite || boxes.len().saturating_mul(boxes.len() + 1) / 2 > MAX_PAIR_WORK {
+        return None;
+    }
     let mut rows = vec![Vec::new(); boxes.len()];
-    if boxes.iter().all(|(lo, hi)| [lo.x, lo.y, hi.x, hi.y].iter().all(|v| v.is_finite())) {
-        let mut order: Vec<usize> = (0..boxes.len()).collect();
-        order.sort_by(|&i, &j| boxes[i].0.x.total_cmp(&boxes[j].0.x));
-        for (n, &i) in order.iter().enumerate() {
-            for &j in order.iter().skip(n).take_while(|&&j| boxes[j].0.x <= boxes[i].1.x) {
-                if hit(&boxes[i], &boxes[j]) {
-                    rows[i.min(j)].push(i.max(j));
-                }
+    let mut order: Vec<usize> = (0..boxes.len()).collect();
+    order.sort_by(|&i, &j| boxes[i].0.x.total_cmp(&boxes[j].0.x));
+    for (n, &i) in order.iter().enumerate() {
+        for &j in order.iter().skip(n).take_while(|&&j| boxes[j].0.x <= boxes[i].1.x) {
+            if boxes_overlap(&boxes[i], &boxes[j]) {
+                rows[i.min(j)].push(i.max(j));
             }
-        }
-    } else {
-        for (a, row) in rows.iter_mut().enumerate() {
-            row.extend((a..boxes.len()).filter(|&b| hit(&boxes[a], &boxes[b])));
         }
     }
     rows.iter_mut().for_each(|row| row.sort_unstable());
-    rows
+    Some(rows)
 }
 
 /// Every crossing of the plain offset with itself, from a dense polyline (pruned by chunk
@@ -523,42 +526,56 @@ fn crossings(raw: &Raw, us: &[f64], pts: &[Vec2]) -> Result<Vec<Crossing>> {
         })
         .collect();
     let mut found: Vec<Crossing> = Vec::new();
-    for (ca, partners) in overlapping_boxes(&boxes).iter().enumerate() {
-        for &cb in partners {
-            // The full scan counted every pair `(ca, cb)` it passed, tested or not: this is that count.
-            if ca * (2 * boxes.len() - ca + 1) / 2 + cb - ca + 1 > MAX_PAIR_WORK {
-                return Err(bad("offset crossing search work limit exceeded"));
-            }
-            for j in ca * CHUNK..((ca + 1) * CHUNK).min(segments) {
-                for k in (cb * CHUNK).max(j + 2)..((cb + 1) * CHUNK).min(segments) {
-                    if raw.closed && j == 0 && k + 1 == segments {
-                        continue;
+    // The segments of chunks `ca` and `cb`, whose boxes overlap, against each other.
+    let mut search = |ca: usize, cb: usize| -> Result<()> {
+        for j in ca * CHUNK..((ca + 1) * CHUNK).min(segments) {
+            for k in (cb * CHUNK).max(j + 2)..((cb + 1) * CHUNK).min(segments) {
+                if raw.closed && j == 0 && k + 1 == segments {
+                    continue;
+                }
+                let (Some(a0), Some(a1), Some(b0), Some(b1)) = (pts.get(j), pts.get(j + 1), pts.get(k), pts.get(k + 1)) else { continue };
+                let Some((s, t)) = segment_crossing(*a0, *a1, *b0, *b1) else { continue };
+                let (Some(uj), Some(uj1), Some(uk), Some(uk1)) = (us.get(j), us.get(j + 1), us.get(k), us.get(k + 1)) else { continue };
+                // Chords either side of a fold's tip, or of a tiny corner arc, can touch
+                // without the offset crossing itself there: Newton then collapses onto
+                // one point or stalls on a tangential contact. Such a candidate is not
+                // a corner to trim at. Skipping a real one is safe: the result is
+                // proven free of crossings before it is accepted.
+                let crossing = match refine_crossing(raw, uj + (uj1 - uj) * s, uk + (uk1 - uk) * t) {
+                    Ok(crossing) if raw.gap(crossing.u, crossing.w) >= 1e-4 => crossing,
+                    _ => continue,
+                };
+                if !found.iter().any(|c| same_crossing(raw, c, &crossing)) {
+                    if found.len() >= MAX_CROSSINGS {
+                        return Err(bad("the offset crosses itself too many times"));
                     }
-                    let (Some(a0), Some(a1), Some(b0), Some(b1)) = (pts.get(j), pts.get(j + 1), pts.get(k), pts.get(k + 1)) else { continue };
-                    let Some((s, t)) = segment_crossing(*a0, *a1, *b0, *b1) else { continue };
-                    let (Some(uj), Some(uj1), Some(uk), Some(uk1)) = (us.get(j), us.get(j + 1), us.get(k), us.get(k + 1)) else { continue };
-                    // Chords either side of a fold's tip, or of a tiny corner arc, can touch
-                    // without the offset crossing itself there: Newton then collapses onto
-                    // one point or stalls on a tangential contact. Such a candidate is not
-                    // a corner to trim at. Skipping a real one is safe: the result is
-                    // proven free of crossings before it is accepted.
-                    let crossing = match refine_crossing(raw, uj + (uj1 - uj) * s, uk + (uk1 - uk) * t) {
-                        Ok(crossing) if raw.gap(crossing.u, crossing.w) >= 1e-4 => crossing,
-                        _ => continue,
-                    };
-                    if !found.iter().any(|c| same_crossing(raw, c, &crossing)) {
-                        if found.len() >= MAX_CROSSINGS {
-                            return Err(bad("the offset crosses itself too many times"));
-                        }
-                        found.push(crossing);
-                    }
+                    found.push(crossing);
                 }
             }
         }
-    }
-    // The skipped pairs still count towards the limit, as in the full scan.
-    if boxes.len() * (boxes.len() + 1) / 2 > MAX_PAIR_WORK {
-        return Err(bad("offset crossing search work limit exceeded"));
+        Ok(())
+    };
+    if let Some(rows) = overlapping_boxes(&boxes) {
+        // Every pair is within the budget: the overlapping ones, in the full scan's order.
+        for (ca, partners) in rows.iter().enumerate() {
+            for &cb in partners {
+                search(ca, cb)?;
+            }
+        }
+    } else {
+        // The full scan, which counts every pair it passes, tested or not.
+        let mut work = 0usize;
+        for (ca, a) in boxes.iter().enumerate() {
+            for (cb, b) in boxes.iter().enumerate().skip(ca) {
+                work += 1;
+                if work > MAX_PAIR_WORK {
+                    return Err(bad("offset crossing search work limit exceeded"));
+                }
+                if boxes_overlap(a, b) {
+                    search(ca, cb)?;
+                }
+            }
+        }
     }
     // At an inner corner the offsets either side always cross close to it; a small corner's
     // overlap can be far finer than the samples, so it is looked for from the corner itself.
@@ -1512,6 +1529,18 @@ fn verify_trimmed(fitted: &[Fitted]) -> Result<()> {
     Ok(())
 }
 
+/// Whether the plain offset folds at one of a few points of each piece (32 per piece, evenly):
+/// the distance at least the radius of the bend there on the offset's side. A point found is a
+/// fold; a fold between the points is not looked for (the caller then goes on as if none).
+fn folds_at_a_sample(raw: &Raw) -> bool {
+    const PER: usize = 32;
+    let n = raw.pieces.len();
+    (0..=n * PER).any(|j| {
+        let u = (j as f64 / PER as f64).min(raw.span());
+        matches!(raw.local(u), Ok(Some((_, k))) if raw.d * k >= 1.0)
+    })
+}
+
 /// The tightest bend on the offset side (radius and the source point there), if the
 /// distance is larger than it.
 fn tightest_fold(raw: &Raw, us: &[f64]) -> Option<(f64, Vec2)> {
@@ -1593,8 +1622,12 @@ impl Sketch {
     pub fn offset_freeform(&mut self, source: usize, forward: bool, distance: f64) -> Result<FreeformOffsetOutput> {
         // A fold stops the compact fit's certificate and a crossing its proof that it is simple:
         // either leaves it to the offsets below.
+        // A plain offset that folds runs backwards there, which no compact fit certifies: it
+        // refined until it ran out of nodes (40-50 ms) before the offsets below made the result.
+        // Checked at a few points of each piece; a fold between them is left to the fit as before.
+        let folds = Raw::chain(self, &[(source, forward)], distance).is_ok_and(|raw| folds_at_a_sample(&raw));
         let mut compact = self.clone();
-        if let Ok(curves) = compact.add_smooth_offset(source, forward, distance) {
+        if !folds && let Ok(curves) = compact.add_smooth_offset(source, forward, distance) {
             *self = compact;
             return Ok(FreeformOffsetOutput::Unlinked(curves));
         }

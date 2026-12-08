@@ -11,6 +11,7 @@
 //! The two-curve bridge with G0–G3 against a sketch's plane is [`crate::boundary`]; this is the
 //! general case: three or four sides, interior curves, 3D curves and edges.
 
+use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::network::{
     self as ops_net, Beside, BoundaryCurve as OpsCurve, CurveId, EdgePiece, Family, Fitted, NetworkSurfaceRefusal, SourceRefusal,
 };
@@ -18,7 +19,6 @@ use solidcore_record::brep::Brep;
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::bspline::NurbsSurface;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_services::brep::eval::CurveEval;
 
 use crate::body::Body;
 use crate::continuity_order::{Construction, Continuity};
@@ -401,7 +401,7 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
         // [`flat_corner_refusal`]). The surface of a loop of one sketch's curves is that sketch's
         // plane, whatever the corners: the face is the plane bounded by the loop, exact. Any
         // other loop with such a corner has no surface here.
-        let flat = made.smlib()?.face_flat_corners(0).map_err(|e| KernelError::smlib("SMLib flat corners", e))?;
+        let flat = made.smlib()?.face_flat_corners(0).map_err(|e| crate::smlib_error("SMLib flat corners", e))?;
         if let Some(&[x, y, z]) = flat.first() {
             if let Some(face) = flat_loop(u.len() + v.len(), &boundary)? {
                 return Ok(face);
@@ -543,7 +543,7 @@ fn input_gap(c: &BoundaryCurve, made: &Body, zone: f64) -> Result<Option<([Vec3;
     let smlib = made.smlib()?;
     let mut gap = 0.0_f64;
     for (curve, interval) in &curves {
-        let bound = smlib.curve_face_gap_bound(curve, *interval, 0, 1e-2 * zone).map_err(|e| KernelError::smlib("SMLib curve/face gap", e))?;
+        let bound = smlib.curve_face_gap_bound(curve, *interval, 0, 1e-2 * zone).map_err(|e| crate::smlib_error("SMLib curve/face gap", e))?;
         gap = gap.max(proved_or_refused(&c.label, bound)?);
     }
     match free_ends(&c.label, &curves)?.as_slice() {
@@ -558,7 +558,7 @@ fn input_gap(c: &BoundaryCurve, made: &Body, zone: f64) -> Result<Option<([Vec3;
 fn free_ends(label: &str, curves: &[(solidcore_record::brep::Curve, [f64; 2])]) -> Result<Vec<Vec3>> {
     let mut ends: Vec<Vec3> = Vec::new();
     for (curve, interval) in curves {
-        let eval = CurveEval::new(curve).map_err(|e| KernelError::Failed(format!("boundary surface: {e}")))?;
+        let eval = ExactCurve::read(curve).map_err(|e| KernelError::Failed(format!("boundary surface: {e}")))?;
         for t in *interval {
             let p = eval.point(t).ok_or_else(|| unproved(label, "an end is not evaluated"))?;
             // a piece's end another piece starts or ends at is inside the chain
@@ -779,7 +779,7 @@ fn face_of(s: &NurbsSurface, corners: &[Vec3], inputs: &[([Vec3; 2], f64)]) -> R
         }
         let tolerance = side_tolerance.get(k).copied().unwrap_or(base);
         let (curve, [t0, t1]) = spline_curve(&ctrl, knots)?;
-        let eval = CurveEval::new(&curve).map_err(|e| fail(&e.to_string()))?;
+        let eval = ExactCurve::read(&curve).map_err(|e| fail(&e.to_string()))?;
         let cuts = cuts_on(&eval, [t0, t1], corners);
         let mut breaks = vec![t0];
         breaks.extend(cuts.iter().map(|(t, _)| *t));
@@ -818,7 +818,7 @@ fn face_of(s: &NurbsSurface, corners: &[Vec3], inputs: &[([Vec3; 2], f64)]) -> R
 /// The points of `corners` on a side's curve (within [`CROSS_TOLERANCE`]) strictly between its
 /// ends, with their parameters, in order: each found from its nearest of 256 samples by
 /// golden-section search.
-fn cuts_on(c: &CurveEval, [t0, t1]: [f64; 2], corners: &[Vec3]) -> Vec<(f64, Vec3)> {
+fn cuts_on(c: &ExactCurve, [t0, t1]: [f64; 2], corners: &[Vec3]) -> Vec<(f64, Vec3)> {
     const SAMPLES: usize = 256;
     let margin = (t1 - t0) * 1e-6;
     let mut cuts: Vec<(f64, Vec3)> = corners
@@ -854,8 +854,8 @@ fn index(i: usize) -> Result<u32> {
 mod tests {
     use super::*;
     use crate::patch_region;
+    use solidcore_ops::eval_surface::ExactSurface;
     use solidcore_record::{Loop2, Region2};
-    use solidcraft_kernel_services::brep::eval::SurfaceEval;
 
     fn sketch(label: &str, plane: Plane, segs: Vec<Seg2>) -> BoundaryCurve<'static> {
         BoundaryCurve { label: label.into(), source: CurveSource::Sketch { plane, segs }, continuity: Continuity::G0, strength: 1.0 }
@@ -865,8 +865,8 @@ mod tests {
         BoundaryCurve { label: label.into(), source: CurveSource::Points(vec![a, b]), continuity: Continuity::G0, strength: 1.0 }
     }
 
-    fn face_surface(b: &Body) -> SurfaceEval {
-        SurfaceEval::new(&b.record().faces[0].surface).unwrap()
+    fn face_surface(b: &Body) -> ExactSurface {
+        ExactSurface::new(&b.record().faces[0].surface).unwrap()
     }
 
     /// The flat sheet y ∈ [−10, 0], x ∈ [0, 10] in z = 0, its edge along y = 0 open.
@@ -1262,8 +1262,8 @@ mod tests {
     }
 
     /// The angle between the two faces' normals across the edge at `p`.
-    fn normal_angle(a: &SurfaceEval, b: &SurfaceEval, p: Vec3) -> f64 {
-        let n = |s: &SurfaceEval| {
+    fn normal_angle(a: &ExactSurface, b: &ExactSurface, p: Vec3) -> f64 {
+        let n = |s: &ExactSurface| {
             let [u, v] = s.project(p, None, f64::INFINITY).unwrap();
             let (_, su, sv) = s.derivs(u, v).unwrap();
             su.cross(sv).normalized().unwrap()
@@ -1413,7 +1413,7 @@ mod tests {
 
     /// Normal curvature of `s` at the point nearest `p` in the direction `w` (projected into the
     /// tangent plane), signed against the unit normal `n`.
-    fn normal_curvature(s: &SurfaceEval, p: Vec3, w: Vec3, n: Vec3) -> f64 {
+    fn normal_curvature(s: &ExactSurface, p: Vec3, w: Vec3, n: Vec3) -> f64 {
         let [u, v] = s.project(p, None, f64::INFINITY).unwrap();
         let (_, su, sv) = s.derivs(u, v).unwrap();
         let (suu, suv, svv) = s.second(u, v).unwrap();
@@ -1671,7 +1671,7 @@ mod tests {
             // Half a turn of the cylinder: π r h.
             let area: f64 = made.faces(0.01).unwrap().iter().map(|f| f.area).sum();
             assert!((area - PI * r * h).abs() < 1e-3 * PI * r * h, "picked at {picked}: area {area}");
-            let faces: Vec<SurfaceEval> = made.record().faces.iter().map(|f| SurfaceEval::new(&f.surface).unwrap()).collect();
+            let faces: Vec<ExactSurface> = made.record().faces.iter().map(|f| ExactSurface::new(&f.surface).unwrap()).collect();
             for z in [0.0, h] {
                 for k in 0..=90 {
                     let p = at(PI * k as f64 / 90.0, z);
