@@ -5834,6 +5834,7 @@ impl Session {
             placement_index_cache: Default::default(),
             dirty_cache: Default::default(),
             clearance_cache: Default::default(),
+            interference_cache: Default::default(),
             body_renames: Vec::new(),
             body_name_change: None,
             contact_meshes: Default::default(),

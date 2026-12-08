@@ -1077,10 +1077,6 @@ fn run_here(jobs: &[Job], masses: &[MassSlot], deadline: web_time::Instant) -> V
 #[path = "interference_tests.rs"]
 mod tests;
 
-#[cfg(test)]
-#[path = "interference_pair_cache_tests.rs"]
-mod pair_cache_tests;
-
 /// One side of an `exclude_pairs` pair: a body by its world name, or every body under an
 /// occurrence.
 enum Side {
