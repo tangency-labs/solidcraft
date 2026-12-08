@@ -2077,6 +2077,93 @@ fn mirror_and_patterns_split_preselected_construction_features_from_features() {
     assert!(app.session.active_sketch.is_some(), "empty Extrude + History plane click starts a sketch");
 }
 
+/// #28549: opening a pattern or Mirror at its default Bodies Object Type and picking features in
+/// History or Browser Features switches Object Type to Features and takes them, instead of
+/// silently ignoring the pick. Sketches are still refused, construction features are not put in
+/// Features, and picking a feature while another input (Axis/Direction/Plane) is active leaves
+/// Object Type alone.
+#[test]
+fn pattern_and_mirror_switch_from_bodies_to_features_on_feature_pick() {
+    let mut app = app_with(json!([
+        {"command": "solid.box", "params": {"length": 60, "width": 40, "height": 10}},
+        {"command": "sketch.create", "params": {"plane": "XY", "name": "Sk1"}},
+        {"command": "sketch.rectangle.two_point", "params": {"p0": [5, 5], "p1": [15, 15]}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "solid.extrude", "params": {"sketch": "Sk1", "distance": 15, "operation": "join", "name": "Extrude1"}},
+        {"command": "sketch.create", "params": {"plane": "XY", "name": "Sk2"}},
+        {"command": "sketch.rectangle.two_point", "params": {"p0": [25, 5], "p1": [35, 15]}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "solid.extrude", "params": {"sketch": "Sk2", "distance": 15, "operation": "join", "name": "Extrude2"}},
+        {"command": "construct.axis.two_points", "params": {"a": {"point": [30, 20, 0]}, "b": {"point": [30, 20, 10]}, "name": "CenterAxis"}}
+    ]));
+    let sketch = app.session.doc.find_feature("Sk1").unwrap().id;
+    let extrude1 = app.session.doc.find_feature("Extrude1").unwrap().id;
+    let extrude2 = app.session.doc.find_feature("Extrude2").unwrap().id;
+    let axis = app.session.doc.find_feature("CenterAxis").unwrap().id;
+
+    for cmd in ["solid.pattern.circular", "solid.pattern.rectangular", "solid.pattern.path", "solid.mirror"] {
+        let d = start(&mut app, vec![], cmd);
+        assert_eq!(d.inputs[0].accept, crate::selection::BODIES, "{cmd} starts in Bodies");
+        app.dialog = Some(d);
+
+        // A sketch is still refused and keeps Bodies mode.
+        assert!(crate::timeline::pick_feature_into_dialog(&mut app, sketch, egui::Modifiers::NONE));
+        let d = app.dialog.as_ref().unwrap();
+        assert_eq!(d.inputs[0].accept, crate::selection::BODIES, "{cmd}: sketch must not switch to Features");
+        assert!(d.inputs[0].items.is_empty());
+        assert!(d.error.is_some());
+
+        // A construction axis when Objects (active == 0) is active must not switch to Features.
+        assert!(!crate::timeline::pick_feature_into_dialog(&mut app, axis, egui::Modifiers::NONE));
+        assert_eq!(app.dialog.as_ref().unwrap().inputs[0].accept, crate::selection::BODIES, "{cmd}: construction axis must not switch to Features");
+
+        // Picking two Extrude features switches to Features and collects both.
+        assert!(crate::timeline::pick_feature_into_dialog(&mut app, extrude1, egui::Modifiers::NONE));
+        assert!(crate::timeline::pick_feature_into_dialog(&mut app, extrude2, egui::Modifiers::NONE));
+        let d = app.dialog.as_ref().unwrap();
+        assert_eq!(d.inputs[0].accept, crate::selection::FEATURES, "{cmd} switched to Features");
+        assert_eq!(d.inputs[0].label, "Features", "{cmd} updated Objects label");
+        assert_eq!(d.inputs[0].items, vec![Sel::Feature { id: extrude1 }, Sel::Feature { id: extrude2 }], "{cmd} took both features");
+        assert!(d.error.is_none(), "{cmd} cleared prior sketch hint");
+
+        // Ctrl-click toggles a picked feature back off.
+        assert!(crate::timeline::pick_feature_into_dialog(&mut app, extrude1, egui::Modifiers::CTRL));
+        assert_eq!(app.dialog.as_ref().unwrap().inputs[0].items, vec![Sel::Feature { id: extrude2 }]);
+    }
+
+    // Circular Pattern executes with the picked features and a picked construction axis.
+    let mut d = start(&mut app, vec![], "solid.pattern.circular");
+    app.dialog = Some(d);
+    assert!(crate::timeline::pick_feature_into_dialog(&mut app, extrude1, egui::Modifiers::NONE));
+    assert!(crate::timeline::pick_feature_into_dialog(&mut app, extrude2, egui::Modifiers::NONE));
+    app.dialog.as_mut().unwrap().active = 1;
+    assert!(crate::timeline::pick_feature_into_dialog(&mut app, axis, egui::Modifiers::NONE));
+    d = app.dialog.take().unwrap();
+    let cmds = apply_commands(&app, &d).unwrap();
+    assert_eq!(cmds[0].0, "solid.pattern.circular");
+    assert_eq!(cmds[0].1["features"], json!(["Extrude1", "Extrude2"]));
+    assert_eq!(cmds[0].1["axis"], json!("CenterAxis"));
+
+    // Picking a feature while Axis (active == 1) is active must not switch Bodies to Features.
+    let mut d = start(&mut app, vec![Sel::Body { name: "Body1".into() }], "solid.pattern.circular");
+    d.active = 1;
+    app.dialog = Some(d);
+    assert!(!crate::timeline::pick_feature_into_dialog(&mut app, extrude1, egui::Modifiers::NONE));
+    let d = app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].accept, crate::selection::BODIES);
+    assert_eq!(d.inputs[0].items, vec![Sel::Body { name: "Body1".into() }]);
+    assert_eq!(d.active, 1);
+
+    // When Bodies already holds a body and active == 0, picking a feature switches to Features
+    // and keeps the body in other_objects[0] so switching back to Bodies restores it.
+    app.dialog.as_mut().unwrap().active = 0;
+    assert!(crate::timeline::pick_feature_into_dialog(&mut app, extrude1, egui::Modifiers::NONE));
+    let d = app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].accept, crate::selection::FEATURES);
+    assert_eq!(d.inputs[0].items, vec![Sel::Feature { id: extrude1 }]);
+    assert_eq!(d.other_objects[0], vec![Sel::Body { name: "Body1".into() }]);
+}
+
 /// The canvas names the G2 size correctly and edits the same value when the feature is reopened.
 #[test]
 fn curvature_canvas_value_uses_equivalent_radius_when_created_and_reopened() {
