@@ -121,7 +121,7 @@ pub(crate) fn options(rest: &[&str], out: &str) -> Result<Options, String> {
             .into());
     }
     if base_cli.is_some() && (arg("--cli").is_none() || arg("--accepted-base").is_none()) {
-        return Err("--base-cli needs --cli (the gate compares two builds, both given) and --accepted-base FILE (the base's                     tests/kernel-cases/SLOWDOWNS_ACCEPTED, a missing file for none), so that only this change's lines accept a slowdown"
+        return Err("--base-cli needs --cli (the gate compares two builds, both given) and --accepted-base FILE (the base's tests/kernel-cases/SLOWDOWNS_ACCEPTED, a missing file for none), so that only this change's lines accept a slowdown"
             .into());
     }
     let accepted_base = arg("--accepted-base")
