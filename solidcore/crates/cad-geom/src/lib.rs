@@ -10,6 +10,7 @@
 
 pub mod aabb2;
 pub mod affine;
+pub mod bezier;
 pub mod box2;
 pub mod chain;
 pub mod constraint;
@@ -21,11 +22,14 @@ pub mod forms;
 pub mod frame;
 pub mod interval;
 pub mod mass;
+pub mod path;
 pub mod planar;
 pub mod ray_frame;
 pub mod rigid;
 pub mod ring;
 pub mod run;
+pub mod sketch;
+pub mod surf;
 pub mod values;
 pub mod vec_geom;
 pub mod vector;
