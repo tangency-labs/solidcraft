@@ -1106,6 +1106,51 @@ fn own_direction(placement: &Transform, axis: Vec3) -> Result<Vec3, AxisRefusal>
     }
 }
 
+/// Not upstream: ray `i` (0, 1 or 2) of the three skew rays a closed shell's facing is read by
+/// ([`faces_against_ray`]): its start and unit direction, aimed at the middle of the box
+/// `min`..`max` from outside it (one diagonal and one beyond from the middle). The directions
+/// are skew to the axes, so a ray along a box's edge or face is unlikely. `None` for `i` past 2
+/// or a box not finite.
+#[must_use]
+pub fn skew_ray_at_box(min: Point3, max: Point3, i: usize) -> Option<(Point3, Vec3)> {
+    const SKEW: [[f64; 3]; 3] = [
+        [0.5773, 0.5774, 0.5776],
+        [-0.6123, 0.3141, 0.7254],
+        [0.2718, -0.8414, 0.4673],
+    ];
+    let [x, y, z] = *SKEW.get(i)?;
+    if !finite3(min) || !finite3(max) {
+        return None;
+    }
+    let dir = Vec3::new(x, y, z).unitize().ok()?;
+    let middle = (min + max) * 0.5;
+    let reach = (max - min).length() + 1.0;
+    Some((middle - dir * reach, dir))
+}
+
+/// Not upstream: the point `t` along the ray from `origin` with unit direction `dir`.
+#[must_use]
+pub fn ray_point(origin: Point3, dir: Vec3, t: f64) -> Point3 {
+    origin + dir * t
+}
+
+/// Not upstream: whether a face whose outward unit normal is `normal` (within `bound` of the
+/// exact one) faces against the unit direction `dir` (`Some(true)`) or along it
+/// (`Some(false)`), clear of grazing it by `1e-3` past the bound; `None` where it is within that
+/// of grazing.
+#[must_use]
+pub fn faces_against_ray(normal: Vec3, bound: f64, dir: Vec3) -> Option<bool> {
+    let along = normal.dot(dir);
+    let clear = 1e-3 + bound;
+    if along < -clear {
+        Some(true)
+    } else if along > clear {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// Not upstream: how far a body's box `min`..`max` (in the body's own frame), placed in the outer
 /// frame by `placement`, reaches along the outer direction `axis` (any length): the box's
 /// [`crate::geom::extent3d::Extent3d::span_along`] along the unit direction that `axis` is in the
