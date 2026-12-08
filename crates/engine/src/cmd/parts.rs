@@ -2677,17 +2677,7 @@ fn hole_wall_in(scene: Option<&HoleScene>, a: Vec3) -> Result<Option<(HoleWall, 
     // Project `a` onto the exact cylindrical wall `c`, inset slightly from either rim so
     // `joint.create` binds to the cylinder cleanly.
     let project = |c: solidcraft_kernel::CylinderFace| -> Option<Vec3> {
-        let v = a - c.axis_point;
-        let along = v.dot(c.axis);
-        let radial = v - c.axis * along;
-        let r_len = radial.len();
-        if r_len <= 1e-12 || c.end <= c.start {
-            return None;
-        }
-        let margin = ((c.end - c.start) * 0.01).min(1e-3);
-        let inset = (c.end - c.start).min(1.0) * 0.1;
-        let along_on = if along > c.start + margin && along < c.end - margin { along } else { along.clamp(c.start + inset, c.end - inset) };
-        Some(c.axis_point + c.axis * along_on + radial * (c.radius / r_len))
+        cad_geom::cylinder::wall_point(a.into(), c.axis_point.into(), Vec3::from(c.axis).into(), c.radius, c.start, c.end).map(Vec3::from)
     };
     let Some((world, body_paths)) = scene else {
         return Ok(None);
