@@ -3018,7 +3018,14 @@ fn blend_impl_in(
 ) -> Result<Blended> {
     let turn = options.turn;
     let one_size = sizes.len() == 1;
+    // an index repeated is refused here, before any early construction (the threaded rim's
+    // cone, the turns) that does not go through `each_once`
+    let repeated = edges
+        .iter()
+        .enumerate()
+        .any(|(i, e)| edges.iter().take(i).any(|x| x == e));
     if edges.is_empty()
+        || repeated
         || !(one_size || sizes.len() == edges.len())
         || !(edge_turns.is_empty() || edge_turns.len() == edges.len())
         || !sizes.iter().all(|&s| size_ok(s))
@@ -3052,6 +3059,20 @@ fn blend_impl_in(
         };
         if let Some(made) = turned_over_in_turns(body, asked, options)? {
             return Ok(made);
+        }
+        // (not upstream, #12993) an equal chamfer of a bore's rim (or a boss's) that a modelled
+        // thread's groove crosses, an event of the geometry ([`rim_cone::chamfer_by_cone`]: the
+        // kernel's plan). The executives refuse every such rim, where the flat face narrows to
+        // a point beside the groove, so there the chamfer is the cut by its cone and nothing
+        // else is tried; on any other edge the plan does not apply and the blend goes on as
+        // before
+        if let Some(made) = rim_cone::chamfer_by_cone(body, order, edges, &each, options.contract)?
+        {
+            return Ok(Blended {
+                dropped: vec![false; edges.len()],
+                holes: Vec::new(),
+                made,
+            });
         }
     }
     // (#26813) rounds whose chain passes a vertex where two plane faces only touch: the round
@@ -3206,7 +3227,7 @@ fn blend_impl_in(
         }
         other => other,
     };
-    let blended = match blended {
+    match blended {
         // (not upstream) An equal chamfer or a constant round the kernel refuses as too large
         // for a face beside an edge or fails to build: where every picked edge is straight
         // between flat faces and the part falls away past its ends, the blend is carried on
@@ -3280,45 +3301,6 @@ fn blend_impl_in(
                 }
             }
             Err(refused)
-        }
-        other => other,
-    };
-    // (not upstream, #12993) An equal chamfer of a bore's rim (or a boss's) that a thread's
-    // groove crosses, which the kernel refuses where the flat face narrows to a point beside
-    // the groove, or as too large for the strips of face the groove leaves beside the crest,
-    // and which no pass above builds: the cut by the chamfer's cone
-    // ([`rim_cone::chamfer_by_cone`]), where the kernel's plan applies (a rim a thread's
-    // groove crosses, nothing else) and the cone holds only the ring; elsewhere, or where it
-    // does not build, the refusal stands. It runs last, so a chamfer the passes above build is
-    // built as before.
-    match blended {
-        Err(refused)
-            if kind == Blend::Chamfer
-                && in_turn == InTurn::No
-                && corners == Corners::Filled
-                && setbacks.is_empty()
-                && (refused.is_generic_kernel_failure()
-                    || matches!(
-                        refused,
-                        Error::FaceClosesToPoint { .. }
-                            | Error::BlendFailed { .. }
-                            | Error::Unsupported(..)
-                            | Error::CornerUnsupported { .. }
-                            | Error::NoRoom
-                            | Error::TooLarge { .. }
-                    )) =>
-        {
-            match rim_cone::chamfer_by_cone(body, order, edges, &each, options.contract) {
-                Ok(Some(made)) => Ok(Blended {
-                    dropped: vec![false; edges.len()],
-                    holes: Vec::new(),
-                    made,
-                }),
-                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
-                    Err(e)
-                }
-                Ok(None) | Err(_) => Err(refused),
-            }
         }
         other => other,
     }
@@ -4274,8 +4256,9 @@ fn sharp_edge_of_made(k: &Kernel, b: &mut Brep, e: EdgeId) -> solidcore::Result<
 /// some of them have no length: a plate's upright edges rounded at half its thickness, whose
 /// two corner balls are one ([`exact_round::full_round_shorts`]). Built in two turns on a copy
 /// of `body`: those short edges first, then the rest with the arcs the first turn left on the
-/// faces it rounds to, so no round of no length is ever asked. Here (one radius, convex edges,
-/// square corners whose balls coincide) either order takes the same solid. One fillet session
+/// faces it rounds to, so no round of no length is ever asked. Here (one radius, convex short
+/// edges square to the planes they end on, corners whose balls coincide) either order takes the
+/// same solid, whatever angle the short edges' own faces make (solidcore#3577). One fillet session
 /// merges once, and the arcs the second turn rounds do not exist until the first is merged, so
 /// this is two turns, not one kernel form. `body` takes the result. `None`, `body` untouched,
 /// where the rounds are not such, an asked edge is not found again or a turn is refused.

@@ -1280,6 +1280,62 @@ fn revolve_a_spherical_shell_off_the_origin() {
     }
 }
 
+/// #15647: a bulb profile (a line along the base, one up the side, four three-point arcs to a tip
+/// on the axis, and a line back down the axis) revolved a full turn about an edge on the axis
+/// failed with "a face between two material regions or two empty ones". It builds about a line
+/// drawn over that edge and past both ends, the same line as construction, or the edge itself:
+/// one closed body of 6 faces (the base disk, the side cylinder and the four arcs' surfaces),
+/// `V = pi ∮ r² dz` around the profile, each arc's share in closed form.
+#[test]
+fn a_profile_revolved_about_its_own_edge_on_the_axis_builds() {
+    // ∫ r² dz along the arc through `a`, `b` and `c` in (r, z): with r = cx + R cos t and
+    // z = cz + R sin t, R ∫ (cx + R cos t)² cos t dt.
+    let arc = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
+        let d = 2.0 * (a[0] * (b[1] - c[1]) + b[0] * (c[1] - a[1]) + c[0] * (a[1] - b[1]));
+        let sq = |p: [f64; 2]| p[0] * p[0] + p[1] * p[1];
+        let cx = (sq(a) * (b[1] - c[1]) + sq(b) * (c[1] - a[1]) + sq(c) * (a[1] - b[1])) / d;
+        let cz = (sq(a) * (c[0] - b[0]) + sq(b) * (a[0] - c[0]) + sq(c) * (b[0] - a[0])) / d;
+        let r = (a[0] - cx).hypot(a[1] - cz);
+        let at = |p: [f64; 2]| (p[1] - cz).atan2(p[0] - cx);
+        let (ta, tb, tc) = (at(a), at(b), at(c));
+        let ccw = (tc - ta).rem_euclid(2.0 * PI);
+        let sweep = if (tb - ta).rem_euclid(2.0 * PI) < ccw { ccw } else { ccw - 2.0 * PI };
+        let f = |t: f64| cx * cx * t.sin() + 2.0 * cx * r * (t / 2.0 + (2.0 * t).sin() / 4.0) + r * r * (t.sin() - t.sin().powi(3) / 3.0);
+        r * (f(ta + sweep) - f(ta))
+    };
+    let arcs = [
+        [[10., 20.], [13., 31.], [20., 40.]],
+        [[20., 40.], [21., 51.], [15., 60.]],
+        [[15., 60.], [11., 67.], [5., 72.]],
+        [[5., 72.], [2.5, 73.5], [0., 74.]],
+    ];
+    // The side line r = 10 from z = 0 to 20, then the arcs; the base and the axis add nothing.
+    let want = PI * (100.0 * 20.0 + arcs.iter().map(|[a, b, c]| arc(*a, *b, *c)).sum::<f64>());
+    for (axis, line) in [("l3", Some(false)), ("l3", Some(true)), ("l7", None)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Bulb"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0], [10, 20]], "ids": ["l1", "l2"]}));
+        for (i, [a, b, c]) in arcs.iter().enumerate() {
+            run(&mut s, "sketch.arc.three_point", json!({"start": a, "through": b, "end": c, "id": format!("a{}", i + 1)}));
+        }
+        run(&mut s, "sketch.line", json!({"points": [[0, 74], [0, 0]], "ids": ["l7"]}));
+        if let Some(construction) = line {
+            run(&mut s, "sketch.line", json!({"points": [[0, -10], [0, 85]], "ids": ["l3"], "construction": construction}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let p = json!({"sketch": "Bulb", "profiles": [0], "axis": axis, "angle": "360 deg", "exact_regions": true, "operation": "new"});
+        if let Err(e) = s.execute("solid.revolve", &p) {
+            panic!("about {axis} ({line:?}): {e}");
+        }
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["body_count"], 1, "{axis} ({line:?}): {m}");
+        assert_eq!(m["bodies"][0]["closed"], json!(true), "{axis} ({line:?}): {m}");
+        assert_eq!(m["bodies"][0]["faces"].as_u64(), Some(6), "{axis} ({line:?}): {m}");
+        let v = m["total"]["volume_mm3"].as_f64().unwrap();
+        assert!(rel(v, want) < 1e-6, "{axis} ({line:?}): {v} vs {want}");
+    }
+}
+
 fn split_revolve_profile(s: &mut Session) {
     run(s, "sketch.create", json!({"plane": "XZ", "flip": true, "name": "Pot"}));
     run(s, "sketch.line", json!({"points": [[0, 0], [66.14378277661477, 0]], "ids": ["base"]}));
@@ -9803,6 +9859,39 @@ fn an_unequal_chamfer_beside_a_notch_at_a_spline_s_seam_builds() {
     assert!((removed - 84.15670).abs() < 0.002, "{removed}");
 }
 
+/// #14965: a rectangular frame with a 0.75 mm wall, 4.5 mm tall (a sketch of two nested
+/// rectangles extruded from z = 1), its inside vertical corner chamfered 1 mm, was refused as
+/// "1 mm is too large for this chamfer". A chamfer of a concave corner adds a triangular prism of
+/// legs 1 and 1 along the 4.5 mm edge, 2.25 mm^3, and one face; the four inside corners add four.
+#[test]
+fn a_chamfer_of_a_thin_frame_s_inside_corner_adds_its_prism() {
+    let frame = || {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 1, "name": "Frame"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-14.7, -10.55], "p1": [26.9, 12.05]}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-13.95, -9.8], "p1": [26.15, 11.3]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Frame", "distance": 4.5, "operation": "new", "body_name": "Frame"}));
+        s
+    };
+    // outer 41.6 x 22.6 less inner 40.1 x 21.1, 4.5 tall
+    let ring = (41.6 * 22.6 - 40.1 * 21.1) * 4.5;
+    let corners = [[-13.95, 11.3, 3.25], [26.15, 11.3, 3.25], [26.15, -9.8, 3.25], [-13.95, -9.8, 3.25]];
+    for picked in [&corners[..1], &corners[..]] {
+        let mut s = frame();
+        assert!(rel(volume(&mut s), ring) < 1e-9, "{}", volume(&mut s));
+        if let Err(e) = s.execute("solid.chamfer", &json!({"body": "Frame", "edges": picked, "distance": "1 mm"})) {
+            panic!("{} corners: {e}", picked.len());
+        }
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let body = &m["bodies"][0];
+        assert_eq!(body["closed"], json!(true), "{m}");
+        assert_eq!(body["faces"].as_u64(), Some(10 + picked.len() as u64), "{m}");
+        let want = ring + 2.25 * picked.len() as f64;
+        assert!(rel(volume(&mut s), want) < 1e-9, "{} corners: {} vs {want}", picked.len(), volume(&mut s));
+    }
+}
+
 /// #18823: a block whose front half slopes at 45 degrees, a groove down the slope (a cylinder of
 /// radius 3, its axis 2.5 above the slope) with both edges rounded 1 mm, and a slot slanted 65
 /// degrees in plan whose inner wall runs into the round and the groove. The wall's top edge, where
@@ -10203,6 +10292,36 @@ fn tapered_extrude_of_a_profile_mixing_lines_and_an_arc() {
     let (a0, p, k) = (7.4 * 9.2 + PI * 4.6 * 4.6 / 2.0, 2.0 * 7.4 + 9.2 + PI * 4.6, 2.0 + PI / 2.0);
     let expect = a0 * h + p * t * h * h / 2.0 + k * t * t * h.powi(3) / 3.0;
     assert!(rel(volume(&mut s), expect) < 1e-3, "{} vs {expect}", volume(&mut s));
+}
+
+/// #15679: a circle extruded 3 mm with an inward taper of 45° narrows by 3 mm over the 3 mm.
+/// Radius 2 reaches its axis 2 mm up and radius 3 at the far end: they were refused (the body
+/// was not closed, or the taper failed outright). Each is now its cone, π r² · r / 3, ending at
+/// its apex; radius 10 is the frustum π · 3 · (10² + 10 · 7 + 7²) / 3 and 45° outward from
+/// radius 2 the frustum π · 3 · (2² + 2 · 5 + 5²) / 3. The report's case, the radius 3 circle
+/// pulled down from the bottom of a 30 x 30 x 10 block and joined, adds its cone to the block.
+#[test]
+fn a_circle_extruded_with_a_45_degree_inward_taper_closes_to_a_cone() {
+    for (r, taper, expect) in [(2.0, -45.0, PI * 8.0 / 3.0), (3.0, -45.0, PI * 9.0), (10.0, -45.0, 219.0 * PI), (2.0, 45.0, 39.0 * PI)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": r}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": "3 mm", "taper": format!("{taper} deg"), "operation": "new", "body_name": "Tapered"}));
+        let got = volume(&mut s);
+        assert!(rel(got, expect) < 1e-6, "r {r} taper {taper}: {got} vs {expect}");
+        let state = s.model.state();
+        let body = &state.body("Tapered").unwrap().body;
+        assert!(body.validity().is_empty(), "r {r} taper {taper}: {:?}", body.validity());
+    }
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 10}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [15, 15], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "3 mm", "direction": "negative", "taper": "-45 deg", "operation": "join"}));
+    assert_eq!(s.model.state().bodies.len(), 1);
+    assert!(rel(volume(&mut s), 9000.0 + 9.0 * PI) < 1e-6, "{}", volume(&mut s));
 }
 
 /// A tapered extrude To a curved face ends on that face, as an untapered one does (#15820),
