@@ -108,6 +108,21 @@ impl Aabb2 {
     pub fn overlaps(&self, o: &Aabb2) -> bool {
         self.min.x < o.max.x && o.min.x < self.max.x && self.min.y < o.max.y && o.min.y < self.max.y
     }
+    /// The box of `size` centred on `centre`, shrunk evenly (never grown) until it fits inside
+    /// `limit`, as a picture is placed on a sheet. `None` unless `centre` is finite and `size`,
+    /// `limit` and the box are finite and above zero on both axes.
+    pub fn centred_within(centre: Vec2, size: Vec2, limit: Vec2) -> Option<Aabb2> {
+        let positive = |v: Vec2| v.is_finite() && v.x > 0.0 && v.y > 0.0;
+        if !centre.is_finite() || !positive(size) || !positive(limit) {
+            return None;
+        }
+        let fit = (limit.x / size.x).min(limit.y / size.y).min(1.0);
+        let half = size * (fit * 0.5);
+        positive(half).then(|| Aabb2 {
+            min: centre - half,
+            max: centre + half,
+        })
+    }
     /// Where `p` sits in the box: (0, 0) at `min`, (1, 1) at `max`, each side taken as at least
     /// 1e-9 long so a flat box still divides.
     pub fn relative(&self, p: Vec2) -> Vec2 {
@@ -180,5 +195,36 @@ mod tests {
         );
         assert_eq!(b.union(&far).max, Vec2::new(3.0, 2.0));
         assert_eq!(b.relative(Vec2::new(0.0, 1.0)), Vec2::new(0.5, 0.5));
+    }
+
+    #[test]
+    fn a_centred_box_shrinks_evenly_to_fit_and_never_grows() {
+        let at = Vec2::new(10.0, 20.0);
+        let small = Aabb2::centred_within(at, Vec2::new(4.0, 2.0), Vec2::new(100.0, 100.0));
+        assert_eq!(
+            small.map(|b| (b.min, b.max)),
+            Some((Vec2::new(8.0, 19.0), Vec2::new(12.0, 21.0))),
+            "a box that fits keeps its size"
+        );
+        let wide = Aabb2::centred_within(at, Vec2::new(400.0, 100.0), Vec2::new(200.0, 200.0));
+        assert_eq!(
+            wide.map(|b| (b.min, b.max)),
+            Some((Vec2::new(-90.0, -5.0), Vec2::new(110.0, 45.0))),
+            "the tighter side sets one scale for both"
+        );
+        for (size, limit) in [
+            (Vec2::ZERO, Vec2::new(1.0, 1.0)),
+            (Vec2::new(-1.0, 1.0), Vec2::new(1.0, 1.0)),
+            (Vec2::new(1.0, 1.0), Vec2::new(0.0, 1.0)),
+            (Vec2::new(f64::NAN, 1.0), Vec2::new(1.0, 1.0)),
+            (Vec2::new(1.0, 1.0), Vec2::new(f64::INFINITY, 1.0)),
+            (Vec2::new(f64::MAX, 1.0), Vec2::new(f64::MIN_POSITIVE, 1.0)),
+        ] {
+            assert_eq!(Aabb2::centred_within(at, size, limit), None, "{size:?} in {limit:?}");
+        }
+        assert_eq!(
+            Aabb2::centred_within(Vec2::new(f64::NAN, 0.0), Vec2::new(1.0, 1.0), Vec2::new(1.0, 1.0)),
+            None
+        );
     }
 }
