@@ -44,6 +44,7 @@ impl Modelling for Solidcore {
             RevolveSides::AsDrawn => crate::build::revolve(plane, regions, o, d, angle),
             RevolveSides::JoinArcs => crate::build::revolve_joining_arcs(plane, regions, o, d, angle),
             RevolveSides::JoinFreeForm(one_curve) => crate::build::revolve_whole_sides(plane, regions, o, d, angle, one_curve),
+            RevolveSides::JoinArcsAndFreeForm(one_curve) => crate::build::revolve_joining_arcs_and_curves(plane, regions, o, d, angle, one_curve),
         }
     }
 

@@ -3558,15 +3558,89 @@ fn linked_body_slots(s: &Session, feature: u64) -> Vec<(String, usize)> {
 /// Hides each body of a newly linked component whose source body the design saved hidden, as
 /// opening the design shows it (#25107). Only a new link: Update Links keeps the eyes set here.
 fn hide_hidden_sources(s: &mut Session, feature: u64, sources: &[SourceProperties]) {
+    hide_hidden_source_slots(s, feature, sources, None);
+}
+
+/// Hides every placement of each linked body of `feature` whose source body was saved hidden
+/// (`#25107`, `#28246`). When `only_slots` is `Some`, only slots flagged `true` (newly introduced
+/// or unmatched bodies during relink) are hidden, leaving surviving bodies' assembly visibility
+/// untouched.
+fn hide_hidden_source_slots(s: &mut Session, feature: u64, sources: &[SourceProperties], only_slots: Option<&[bool]>) {
+    let st = s.model.state();
+    let world_names = solidcraft_doc::WorldNames::new(&s.doc, &st);
+    let mut placements_by_component: std::collections::HashMap<u64, Vec<Vec<u64>>> = std::collections::HashMap::new();
+    for (component, path, _) in s.doc.placements() {
+        placements_by_component.entry(component).or_default().push(path);
+    }
     let mut hid = false;
     for (name, slot) in linked_body_slots(s, feature) {
-        if sources.get(slot).is_some_and(|source| source.hidden) && !s.visibility.hidden_bodies.contains(&name) {
-            s.visibility.hidden_bodies.push(name);
-            hid = true;
+        if !only_slots.is_none_or(|flags| flags.get(slot).copied().unwrap_or(true)) {
+            continue;
+        }
+        if !sources.get(slot).is_some_and(|source| source.hidden) {
+            continue;
+        }
+        let component = st.body(&name).map_or(0, |b| s.doc.model_body_component(b));
+        let paths = placements_by_component.get(&component).map(Vec::as_slice).unwrap_or(&[]);
+        if paths.is_empty() {
+            if !s.visibility.hidden_bodies.contains(&name) {
+                s.visibility.hidden_bodies.push(name);
+                hid = true;
+            }
+        } else {
+            for path in paths {
+                let world = world_names.name(&name, component, path);
+                if !s.visibility.hidden_bodies.contains(&world) {
+                    s.visibility.hidden_bodies.push(world);
+                    hid = true;
+                }
+            }
         }
     }
     if hid {
         s.refresh_display();
+    }
+}
+
+/// Remove dead hidden-body entries (across all placements) for linked bodies removed by a relink.
+fn prune_removed_hidden_bodies(
+    s: &mut Session,
+    feature: u64,
+    removed: &[String],
+    other_bodies: &std::collections::HashSet<String>,
+    previous_world_names: &std::collections::HashMap<String, Vec<String>>,
+) {
+    if removed.is_empty() || s.visibility.hidden_bodies.is_empty() {
+        return;
+    }
+    let still_used: std::collections::HashSet<&str> = s
+        .doc
+        .features
+        .iter()
+        .filter(|f| f.id != feature)
+        .flat_map(|f| f.body_names.iter().map(String::as_str))
+        .chain(s.doc.feature(feature).into_iter().flat_map(|f| f.body_names.iter().map(String::as_str)))
+        .chain(other_bodies.iter().map(String::as_str))
+        .chain(s.doc.body_components.keys().map(String::as_str))
+        .collect();
+    let mut dead: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for name in removed {
+        if still_used.contains(name.as_str()) {
+            continue;
+        }
+        dead.insert(name.as_str());
+        if let Some(worlds) = previous_world_names.get(name) {
+            for world in worlds {
+                dead.insert(world.as_str());
+            }
+        }
+    }
+    if !dead.is_empty() {
+        let before = s.visibility.hidden_bodies.len();
+        s.visibility.hidden_bodies.retain(|name| !dead.contains(name.as_str()));
+        if s.visibility.hidden_bodies.len() != before {
+            s.refresh_display();
+        }
     }
 }
 
@@ -5673,6 +5747,35 @@ fn realign_linked_bodies(
     new_names: &[String],
     other_bodies: &std::collections::HashSet<String>,
 ) -> RealignedBodies {
+    realign_linked_bodies_with_records(
+        old_source_names,
+        old_step,
+        old_records,
+        None,
+        file,
+        naming,
+        flat_names,
+        old_names,
+        old_inherited,
+        new_names,
+        other_bodies,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn realign_linked_bodies_with_records(
+    old_source_names: &[String],
+    old_step: &str,
+    old_records: Option<&solidcraft_kernel::ImportRecords>,
+    new_records: Option<&solidcraft_kernel::ImportRecords>,
+    file: &str,
+    naming: solidcraft_io::StepNames,
+    flat_names: bool,
+    old_names: &[String],
+    old_inherited: &[LinkedBodyProperties],
+    new_names: &[String],
+    other_bodies: &std::collections::HashSet<String>,
+) -> RealignedBodies {
     let parsed_source: Option<Vec<String>>;
     let old_source: Option<&[String]> = if !old_source_names.is_empty() && old_source_names.len() == old_names.len() {
         Some(old_source_names)
@@ -5753,6 +5856,36 @@ fn realign_linked_bodies(
             matches.push(Some((k, kept_name)));
         } else {
             matches.push(None);
+        }
+    }
+
+    // Pass 1b: when relinking a `.sc` design whose filename changed (e.g. `Battery.sc` ->
+    // `Battery PAP 20 B3.sc`), generic solid names such as `Body3` take the file stem under
+    // `StepNames::Auto`, so Pass 1a sees `"Battery"` vs `"Battery PAP 20 B3"`. Match any still-
+    // unmatched slot by the raw solid name stored in the native B-rep records (falling back to
+    // `old_names` for legacy STEP-backed links) so the body keeps its assembly name, overrides,
+    // and hidden visibility instead of being replaced with the new filename (#28246).
+    if let Some(new_recs) = new_records.filter(|r| r.bodies.len() == new_names.len()) {
+        let old_solids: Vec<&str> = match old_records.filter(|r| r.bodies.len() == old_names.len()) {
+            Some(old_recs) => old_recs.bodies.iter().map(|b| b.name.as_str()).collect(),
+            None => old_names.iter().map(String::as_str).collect(),
+        };
+        for (j, slot) in matches.iter_mut().enumerate() {
+            if slot.is_some() {
+                continue;
+            }
+            let raw = new_recs.bodies[j].name.as_str();
+            if raw.is_empty() {
+                continue;
+            }
+            if let Some(k) = (0..old_solids.len()).find(|k| !claimed.contains(k) && old_solids[*k] == raw) {
+                claimed.insert(k);
+                let kept_name = old_names.get(k).filter(|n| !n.is_empty()).cloned();
+                if let Some(ref kept) = kept_name {
+                    claimed_names.insert(kept.clone());
+                }
+                *slot = Some((k, kept_name));
+            }
         }
     }
 
@@ -6793,14 +6926,36 @@ fn take_design(
     // The model before the link's bodies are replaced: a joint that stays where it is when the
     // link starts to keep components was found on these bodies ([`tree::sync`]).
     let as_it_was = s.model.state();
+    let previous_world_names: std::collections::HashMap<String, Vec<String>> = {
+        let names = solidcraft_doc::WorldNames::new(&s.doc, &as_it_was);
+        let mut placements_by_component: std::collections::HashMap<u64, Vec<Vec<u64>>> = std::collections::HashMap::new();
+        for (component, path, _) in s.doc.placements() {
+            placements_by_component.entry(component).or_default().push(path);
+        }
+        as_it_was
+            .bodies
+            .iter()
+            .filter(|b| b.feature == link.feature)
+            .map(|b| {
+                let component = s.doc.model_body_component(b);
+                let worlds = placements_by_component
+                    .get(&component)
+                    .map(|paths| paths.iter().map(|path| names.name(&b.name, component, path)).collect())
+                    .unwrap_or_else(|| vec![b.name.clone()]);
+                (b.name.clone(), worlds)
+            })
+            .collect()
+    };
     let mut inherited = link.inherited.clone();
     let mut removed = Vec::new();
+    let mut unmatched_slots: Option<Vec<bool>> = None;
     let (old_names, other_bodies) = feature_body_context(s, link.feature);
     let mut unpinned_inherited = if old_names.is_empty() { realign_unpinned_inherited(&s.doc, &inherited, &sf.body_names) } else { None };
     if let Some(f) = s.doc_mut().feature_mut(link.feature) {
         // Both name modes start by preserving surviving bodies' assembly names and overrides; `sync`
         // renames them to the new source's names below.
         if old_names.is_empty() {
+            unmatched_slots = Some(vec![true; sf.body_names.len()]);
             f.body_names = sf.body_names;
             if let Some(next_inherited) = unpinned_inherited.take() {
                 inherited = next_inherited;
@@ -6810,10 +6965,15 @@ fn take_design(
                 FeatureKind::Import { step, records, .. } => (step.as_ref(), records.as_deref()),
                 _ => ("", None),
             };
-            let out = realign_linked_bodies(
+            let new_records = match &sf.kind {
+                FeatureKind::Import { records, .. } => records.as_deref(),
+                _ => None,
+            };
+            let out = realign_linked_bodies_with_records(
                 &link.source_names,
                 old_step,
                 old_records,
+                new_records,
                 &file.display().to_string(),
                 solidcraft_io::StepNames::default(),
                 false,
@@ -6831,6 +6991,7 @@ fn take_design(
                     f.body_names = old_names;
                 }
             } else {
+                unmatched_slots = Some(out.old_slots.iter().map(Option::is_none).collect());
                 f.body_names = out.body_names;
                 inherited = out.inherited;
                 removed = out.removed;
@@ -6871,10 +7032,14 @@ fn take_design(
     } else {
         tree::Synced::default()
     };
+    prune_removed_hidden_bodies(s, link.feature, &removed, &other_bodies, &previous_world_names);
     if sync {
         sync_names(s, comp, link.feature, &source_name, &source_names, &mut warnings);
     }
     inherit_properties(s, comp, &properties)?;
+    if let Some(slots) = unmatched_slots.as_deref() {
+        hide_hidden_source_slots(s, link.feature, &properties, Some(slots));
+    }
     let (_, kept_metadata) = inherit_metadata(s, comp, &metadata);
     warnings.extend(kept_metadata);
     s.refresh();

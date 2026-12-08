@@ -4,6 +4,7 @@
 
 use solidcore::geom::form_pipe as kernel;
 use solidcore::geom::spline_interpolation;
+pub use solidcore::geom::spline_interpolation::closed_curve as interpolate_closed_curve;
 pub use solidcore::geom::spline_interpolation::curve as interpolate_curve;
 use solidcore_convert::{record_vec3, vec3};
 use solidcore_record::Vec3;

@@ -60,7 +60,13 @@
 //! points, which the fit keeps exactly, on the line) has its box cut to that side, and the fit
 //! must keep to it too over the span's parameters (each fit span meeting them, its polygon on
 //! that side alike), so both points of every segment the bound reads are on that side, where
-//! the offset reads that side's net alone; a span on both sides is left to the bound's refusal.
+//! the offset reads that side's net alone. A span on both sides (a trace that crosses the crease,
+//! or ends a rounding past it) is kept as it is: no fit could follow its image across the
+//! crease's jump (the offset's normal turning there, `|d| |n+ - n-|`, far past any budget), so
+//! where it starts and ends on knots the members hold `p` times (the trace's C0 joints) the
+//! members are cut there exactly, the span kept and the parts either side refitted on their
+//! own ([`refit_round_spans`]); a kept span is its source exactly, its ends included. A span
+//! on both sides that cannot be cut so is left to the bound's refusal.
 //! Proof that the image bound holds: at each parameter `t` the source's point `c(t)` is in its
 //! span's polygon box `B`, the fit's `f(t)` is within the UV budget `<= g` of it, so both are in
 //! `B` grown by `g`; the source's and the fit's control points are all in the domain (checked;
@@ -255,6 +261,7 @@ pub fn refit_trace_or_skip(
     // each member's budget in its own coordinates, and for a UV member its speed and domain
     let mut budgets = Vec::new();
     let mut images: Vec<Option<(f64, Extent2d, Vec<CreaseSide>)>> = Vec::new();
+    let mut kept_spans: Vec<(f64, f64, TraceSkip)> = Vec::new();
     for (member, (m, (c, _))) in members.iter().zip(&sources).enumerate() {
         match m {
             TraceMember::Space(_) => {
@@ -268,8 +275,14 @@ pub fn refit_trace_or_skip(
                 };
                 budgets.push(b.uv);
                 images.push(Some((b.speed, b.domain, b.sides)));
+                kept_spans.extend(b.kept_spans);
             }
         }
+    }
+    if !kept_spans.is_empty() {
+        return Ok(refit_round_spans(
+            k, members, &sources, kept_spans, budget, min_span,
+        ));
     }
     let curves: Vec<NlCurve> = sources.iter().map(|(c, _)| c.clone()).collect();
     let held = corners(&curves)?;
@@ -322,6 +335,217 @@ pub fn refit_trace_or_skip(
         before: first.cpts().len(),
         after,
     }))
+}
+
+/// The family fitted round spans kept as they are ([`UvBudget::kept_spans`]: a UV member's
+/// span on both sides of a crease of an offset's net, whose image the fit could only follow
+/// across the crease's jump): where each run of such spans starts and ends on a knot the
+/// members hold `p` times (a C0 joint of the trace, or the curve's end), the members are cut
+/// there exactly (a slice of their control points and knots), the runs kept as they are and
+/// each part between refitted on its own ([`refit_trace_or_skip`], its own budgets and boxes),
+/// a part not refitted kept as it is too, and the pieces joined again at the joints. A kept
+/// span is the source's own control points on the source's own knots there (the members
+/// hold the joints `p` times, so its evaluation reads nothing past them), so it is its
+/// source exactly: no bound, no end moved. Each fit keeps its part's ends exactly, so the
+/// joined members meet where their sources did; a member's bound is the largest of its parts'.
+/// Where a run cannot be cut so, or no part is refitted, the first span's refusal stands.
+fn refit_round_spans(
+    k: &Kernel,
+    members: &[TraceMember<'_>],
+    sources: &[(NlCurve, u64)],
+    mut spans: Vec<(f64, f64, TraceSkip)>,
+    budget: f64,
+    min_span: f64,
+) -> core::result::Result<TraceRefit, TraceSkip> {
+    let Some(&(_, _, refusal)) = spans.first() else {
+        return Err(TraceSkip::NotFewer);
+    };
+    let Some((first, _)) = sources.first() else {
+        return Err(refusal);
+    };
+    let (p, knots) = (first.degree(), first.knots());
+    let (Some(&start), Some(&end)) = (knots.first(), knots.last()) else {
+        return Err(refusal);
+    };
+    // the runs of kept spans, in order
+    spans.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let mut runs: Vec<[f64; 2]> = Vec::new();
+    for &(a, b, _) in &spans {
+        match runs.last_mut() {
+            Some(r) if a <= r[1] => r[1] = r[1].max(b),
+            _ => runs.push([a, b]),
+        }
+    }
+    // each cut on a joint held p times (or an end)
+    let joint = |x: f64| x == start || x == end || knots.iter().filter(|&&q| q == x).count() == p;
+    if runs.iter().any(|r| !(joint(r[0]) && joint(r[1]))) {
+        return Err(refusal);
+    }
+    // the pieces: (from, to, kept)
+    let mut pieces: Vec<(f64, f64, bool)> = Vec::new();
+    let mut at = start;
+    for r in &runs {
+        if at < r[0] {
+            pieces.push((at, r[0], false));
+        }
+        pieces.push((r[0], r[1], true));
+        at = r[1];
+    }
+    if at < end {
+        pieces.push((at, end, false));
+    }
+    let mut joined: Vec<Option<NlCurve>> = vec![None; sources.len()];
+    let mut bounds = vec![0.0_f64; sources.len()];
+    let mut fitted = false;
+    for &(x, y, kept) in &pieces {
+        let mut slices = Vec::new();
+        for (c, dim) in sources {
+            let Some(sl) = slice(c, x, y) else {
+                return Err(refusal);
+            };
+            slices.push((sl, *dim));
+        }
+        let mut parts: Vec<NlCurve> = slices.iter().map(|(c, _)| c.clone()).collect();
+        if !kept {
+            let curves: Vec<Curve> = slices
+                .iter()
+                .map(|(c, dim)| Curve::from(BSplineCurve::from_nurb(c.clone(), *dim, false)))
+                .collect();
+            let part_members: Vec<TraceMember<'_>> = members
+                .iter()
+                .zip(&curves)
+                .map(|(m, c)| match m {
+                    TraceMember::Space(_) => TraceMember::Space(c),
+                    TraceMember::OnSurface(_, s) => TraceMember::OnSurface(c, s),
+                })
+                .collect();
+            // (a part the fitter does not take, or fails on, stays as it is: nothing that was
+            // left as it was before refuses now)
+            if let Ok(Ok(fit)) = refit_trace_or_skip(k, &part_members, budget, min_span) {
+                let fits: Option<Vec<NlCurve>> = fit
+                    .curves
+                    .iter()
+                    .zip(&parts)
+                    .map(|(f, src)| {
+                        let (f, _) = polynomial_form(f)?;
+                        same_ends(&f, src).then_some(f)
+                    })
+                    .collect();
+                if let Some(fits) = fits {
+                    for (b, &fb) in bounds.iter_mut().zip(&fit.bounds) {
+                        *b = b.max(fb);
+                    }
+                    parts = fits;
+                    fitted = true;
+                }
+            }
+        }
+        for (slot, part) in joined.iter_mut().zip(parts) {
+            *slot = match slot.take() {
+                None => Some(part),
+                Some(c) => match join(&c, &part) {
+                    Some(j) => Some(j),
+                    None => return Err(refusal),
+                },
+            };
+        }
+    }
+    if !fitted {
+        return Err(refusal);
+    }
+    let Some(out) = joined.into_iter().collect::<Option<Vec<NlCurve>>>() else {
+        return Err(refusal);
+    };
+    let after = out.first().map_or(0, |c| c.cpts().len());
+    if after >= first.cpts().len() {
+        return Err(TraceSkip::NotFewer);
+    }
+    for (member, &bound) in bounds.iter().enumerate() {
+        if bound.is_nan() || bound > budget {
+            return Err(TraceSkip::PastBudget {
+                member,
+                bound,
+                budget,
+            });
+        }
+    }
+    Ok(TraceRefit {
+        curves: out
+            .into_iter()
+            .zip(sources)
+            .map(|(c, (_, dim))| Curve::from(BSplineCurve::from_nurb(c, *dim, false)))
+            .collect(),
+        bounds,
+        before: first.cpts().len(),
+        after,
+    })
+}
+
+/// The part of the clamped curve `c` over `[x, y]`, each a knot it holds `p` times or an end
+/// of it: its own control points and knots there, the ends clamped (exact, no knot inserted);
+/// `None` for any other cut.
+fn slice(c: &NlCurve, x: f64, y: f64) -> Option<NlCurve> {
+    let (p, kv, pts) = (c.degree(), c.knots(), c.cpts());
+    let n = pts.len();
+    let clamped = |r: &[f64]| r.iter().all(|&q| Some(&q) == r.first());
+    if !(x < y && kv.len() == n + p + 1 && clamped(kv.get(..=p)?) && clamped(kv.get(n..)?)) {
+        return None;
+    }
+    // (f: the knot index after which the part's inner knots start, s its first point)
+    let (s, inner_from) = if Some(&x) == kv.first() {
+        (0, p + 1)
+    } else {
+        let f = kv.iter().position(|&q| q == x)?;
+        if kv.iter().filter(|&&q| q == x).count() != p {
+            return None;
+        }
+        (f.checked_sub(1)?, f + p)
+    };
+    let (e, inner_to) = if Some(&y) == kv.last() {
+        (n - 1, n)
+    } else {
+        let g = kv.iter().position(|&q| q == y)?;
+        if kv.iter().filter(|&&q| q == y).count() != p {
+            return None;
+        }
+        (g.checked_sub(1)?, g)
+    };
+    if !(s < e && inner_from <= inner_to) {
+        return None;
+    }
+    let mut knots = vec![x; p + 1];
+    knots.extend_from_slice(kv.get(inner_from..inner_to)?);
+    knots.extend(core::iter::repeat_n(y, p + 1));
+    NlCurve::new(pts.get(s..=e)?.to_vec(), p, knots).ok()
+}
+
+/// Whether `f` runs over the same parameters as `src`, from the same point to the same point.
+fn same_ends(f: &NlCurve, src: &NlCurve) -> bool {
+    f.degree() == src.degree()
+        && f.knots().first() == src.knots().first()
+        && f.knots().last() == src.knots().last()
+        && f.cpts().first() == src.cpts().first()
+        && f.cpts().last() == src.cpts().last()
+}
+
+/// `a` then `b` (both clamped, of one degree, `b` starting where `a` ends, at the same point) as
+/// one curve, the joint held `p` times; `None` where they do not meet so.
+fn join(a: &NlCurve, b: &NlCurve) -> Option<NlCurve> {
+    let p = a.degree();
+    let (ka, kb) = (a.knots(), b.knots());
+    let (Some(&ya), Some(&xb), Some(&qa), Some(qb)) =
+        (ka.last(), kb.first(), a.cpts().last(), b.cpts().first())
+    else {
+        return None;
+    };
+    if b.degree() != p || ya != xb || qa != *qb {
+        return None;
+    }
+    let mut pts = a.cpts().to_vec();
+    pts.extend_from_slice(b.cpts().get(1..)?);
+    let mut knots = ka.get(..ka.len().checked_sub(1)?)?.to_vec();
+    knots.extend_from_slice(kb.get(p + 1..)?);
+    NlCurve::new(pts, p, knots).ok()
 }
 
 /// `x` rounded up by a few units in its last place (a product's and a square root's rounding).
@@ -410,6 +634,7 @@ fn uv_budget(
     let (mut lu, mut lv) = (0.0_f64, 0.0_f64);
     let mut jump = 0.0_f64;
     let mut sides: Vec<CreaseSide> = Vec::new();
+    let mut kept_spans: Vec<(f64, f64, TraceSkip)> = Vec::new();
     let ends = [pts.first().copied(), pts.last().copied()];
     // span i (knots[i] < knots[i + 1], p <= i < number of points) is held by points i - p ..= i
     for i in p..pts.len() {
@@ -433,8 +658,10 @@ fn uv_budget(
         // normal jumps): the span's polygon on one side of it, the box is cut to that side and
         // the fit must stay there too over the span (checked after the fit, `sides`); a polygon
         // on both sides is left to the bound's refusal
+        let mut straddles = false;
         for (dir, kn) in speed.unproved_knot_lines(ub, vb, budget) {
             let range = if dir == 0 { &mut ub } else { &mut vb };
+            let mut kept = false;
             for above in [true, false] {
                 let side = CreaseSide {
                     span: [*a, *b],
@@ -449,9 +676,11 @@ fn uv_budget(
                         range[1] = range[1].min(kn);
                     }
                     sides.push(side);
+                    kept = true;
                     break;
                 }
             }
+            straddles |= !kept;
         }
         // (a box holding a knot line where the offset's net is only C0: cut there, the
         // offset's jump across proved small and taken off the budget, module docs)
@@ -472,16 +701,27 @@ fn uv_budget(
             Err((part, why)) => {
                 let [u0, u1] = ub;
                 let [v0, v1] = vb;
-                return Ok(Err(TraceSkip::SpeedUnproved {
+                let skip = TraceSkip::SpeedUnproved {
                     member,
                     boxed: [u0, u1, v0, v1],
                     part,
                     why,
-                }));
+                };
+                // (a span on both sides of a crease: kept as it is if the family can be cut
+                // round it, `refit_round_spans`; its box holds no bound the rest needs)
+                if straddles {
+                    kept_spans.push((*a, *b, skip));
+                    continue;
+                }
+                return Ok(Err(skip));
             }
         };
         lu = lu.max(su);
         lv = lv.max(sv);
+    }
+    // (every span on both sides of a crease: nothing between them to refit)
+    if let (Some(&(_, _, skip)), true) = (kept_spans.first(), lu == 0.0 && lv == 0.0) {
+        return Ok(Err(skip));
     }
     let hyp = up(det::hypot(lu, lv));
     // (budget / hyp rounded down, so that hyp times it, rounded up, stays within the budget)
@@ -495,6 +735,7 @@ fn uv_budget(
         speed: hyp,
         domain,
         sides,
+        kept_spans,
     }))
 }
 
@@ -533,6 +774,9 @@ struct UvBudget {
     speed: f64,
     domain: Extent2d,
     sides: Vec<CreaseSide>,
+    /// The spans (their parameters) whose polygons lie on both sides of a crease, unbounded,
+    /// with the refusal each box's bound gave: the family is fitted round them or not at all.
+    kept_spans: Vec<(f64, f64, TraceSkip)>,
 }
 
 /// Whether the fit `c` keeps to each side over its span: the control points of every fit span
