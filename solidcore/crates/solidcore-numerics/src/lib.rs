@@ -2,7 +2,7 @@
 //! call, with no kernel type and no dependency. Applications may depend on it directly.
 //!
 //! Today it holds the one-ulp steps certified bounds round outward with (`next_up`,
-//! `next_down`), moved here unchanged from `cad-nurbs`, which re-exports them.
+//! `next_down`), moved here unchanged from `solidcore-nurbs`, which re-exports them.
 #![forbid(unsafe_code)]
 
 /// The next double above `x` (`f64::next_up` needs Rust 1.86; the MSRV is 1.85). The
