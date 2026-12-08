@@ -186,6 +186,219 @@ fn the_line_drag_preference_saves_and_follows_the_sketch_page() {
     assert!(h.app.preferences.line_drag_draws_one);
 }
 
+// ---- Press and drag on the Line chain's last point draws a tangent arc ----
+
+/// Press on sketch point `from`, drag to `to` and let go.
+fn drag_on(h: &mut Harness, from: [f64; 2], to: [f64; 2]) {
+    let a = h.call("ui.at", json!({"sketch":from}))["result"].clone();
+    let b = h.call("ui.at", json!({"sketch":to}))["result"].clone();
+    h.call("ui.drag", json!({"x0":a[0],"y0":a[1],"x1":b[0],"y1":b[1],"steps":8}));
+    h.frames(2);
+}
+
+/// The sweep of the arc last drawn, in radians, unsigned.
+fn last_arc_sweep(sk: &solidcraft_engine::sketch::Sketch) -> f64 {
+    let (index, _) = sk.curves.iter().enumerate().rfind(|(_, c)| matches!(c.kind, CurveKind::Arc { .. })).expect("an arc");
+    match sk.shape(index) {
+        Some(solidcraft_engine::sketch::Shape::Round { sweep, .. }) => sweep.abs(),
+        other => panic!("not an arc: {other:?}"),
+    }
+}
+
+#[test]
+fn a_press_and_drag_on_the_last_point_draws_a_tangent_arc_and_goes_back_to_lines() {
+    // Out of the box: no preference asks for it.
+    let mut h = chain_with_a_line(false);
+    let undo_before = h.app.session.undo.len();
+    drag_on(&mut h, [0.0, 0.0], [10.0, 10.0]);
+    assert_eq!(curves(&h), 2, "{:?}", h.app.status);
+    // The line runs along +X into (0, 0): the tangent arc to (10, 10) has its centre on the
+    // normal there, (0, 10), at radius 10, a quarter turn leaving along +X.
+    let sk = sketch(&h);
+    let (centre, radius, start, end) = last_arc(&sk);
+    assert!(centre.dist(cad_values::Vec2::new(0.0, 10.0)) < 1e-6, "centre {centre:?}");
+    assert!((radius - 10.0).abs() < 1e-6, "radius {radius}");
+    assert!(start.dist(cad_values::Vec2::ZERO) < 1e-6 && end.dist(cad_values::Vec2::new(10.0, 10.0)) < 1e-6);
+    assert!((last_arc_sweep(&sk) - std::f64::consts::FRAC_PI_2).abs() < 1e-6, "a quarter turn");
+    let (line, arc) = (sk.curves.first().unwrap(), sk.curves.get(1).unwrap());
+    assert_eq!(sk.resolve_point(&format!("{}.end", line.id)), sk.resolve_point(&format!("{}.start", arc.id)), "on the line's own end");
+    assert!(
+        sk.constraints.iter().any(|c| matches!(c.kind, solidcraft_engine::sketch::ConstraintKind::Tangent { a: 0, b: 1 })),
+        "tangent to the line: {:?}",
+        sk.constraints
+    );
+    assert_eq!(h.app.session.undo.len(), undo_before + 1, "the arc is one undo step");
+    // The tool is the Line tool again, its chain on at the arc's end.
+    let t = h.app.tool.as_ref().expect("the Line tool stays out");
+    assert_eq!((t.cmd, t.pts.len()), ("sketch.line", 1));
+    assert!(t.pts[0].0.dist(cad_values::Vec2::new(10.0, 10.0)) < 1e-6, "{:?}", t.pts);
+    assert!(!crate::sketch_line_arc::in_arc_mode(t));
+
+    // A click is a line from there.
+    click_at(&mut h, [10.0, 30.0]);
+    assert_eq!(curves(&h), 3, "{:?}", h.app.status);
+    let sk = sketch(&h);
+    let (arc, next) = (sk.curves.get(1).unwrap(), sk.curves.get(2).unwrap());
+    assert!(matches!(next.kind, CurveKind::Line { .. }));
+    assert_eq!(sk.resolve_point(&format!("{}.end", arc.id)), sk.resolve_point(&format!("{}.start", next.id)), "from the arc's end");
+
+    // A drag that starts away from the last point is still a click that moved on the way (#2448).
+    moving_click(&mut h, [30.0, 30.0], 12.0);
+    assert_eq!(curves(&h), 4, "{:?}", h.app.status);
+    assert!(matches!(sketch(&h).curves[3].kind, CurveKind::Line { .. }), "a line");
+    assert_eq!(tool(&h), Some("sketch.line"));
+}
+
+/// Whether the arc `arc` leaves its as-drawn start running along `dir`: the radius there is
+/// square to `dir` and the arc turns the way `dir` points, not back against it.
+fn arc_leaves_along(sk: &solidcraft_engine::sketch::Sketch, arc: &str, dir: cad_values::Vec2) -> bool {
+    let i = sk.curve_index(arc).unwrap();
+    let curve = &sk.curves[i];
+    let CurveKind::Arc { c, a, b } = curve.kind else { return false };
+    let (centre, start) = (sk.point(c).unwrap(), sk.point(if curve.reversed { b } else { a }).unwrap());
+    let r = start - centre;
+    // Counter-clockwise the arc leaves along r turned left; drawn clockwise, along r turned right.
+    let leaving = if curve.reversed { cad_values::Vec2::new(r.y, -r.x) } else { cad_values::Vec2::new(-r.y, r.x) };
+    let leaving = leaving * (1.0 / r.len());
+    leaving.dist(dir) < 1e-6
+}
+
+fn tangent_between(sk: &solidcraft_engine::sketch::Sketch, a: usize, b: usize) -> bool {
+    sk.constraints
+        .iter()
+        .any(|c| matches!(c.kind, solidcraft_engine::sketch::ConstraintKind::Tangent { a: x, b: y } if (x, y) == (a, b) || (x, y) == (b, a)))
+}
+
+/// Arc after arc: each drag-arc leaves the last one's end running the way that arc ran there, so
+/// the chain stays smooth. A line along +X into (0, 0); a drag to (10, 10) is the quarter turn
+/// about (0, 10), reaching (10, 10) running +Y. From there a drag to (20, 20) leaves running +Y
+/// and bends right: the quarter turn about (20, 10), an S with the first.
+#[test]
+fn arc_after_arc_each_is_tangent_to_the_one_before() {
+    let mut h = chain_with_a_line(false);
+    drag_on(&mut h, [0.0, 0.0], [10.0, 10.0]);
+    drag_on(&mut h, [10.0, 10.0], [20.0, 20.0]);
+    assert_eq!(curves(&h), 3, "{:?}", h.app.status);
+    let sk = sketch(&h);
+    let (first, second) = (sk.curves[1].id.clone(), sk.curves[2].id.clone());
+    assert!(matches!(sk.curves[2].kind, CurveKind::Arc { .. }));
+    let (centre, radius, start, end) = last_arc(&sk);
+    assert!(centre.dist(cad_values::Vec2::new(20.0, 10.0)) < 1e-6 && (radius - 10.0).abs() < 1e-6, "centre {centre:?} radius {radius}");
+    assert!(start.dist(cad_values::Vec2::new(10.0, 10.0)) < 1e-6 && end.dist(cad_values::Vec2::new(20.0, 20.0)) < 1e-6);
+    assert!((last_arc_sweep(&sk) - std::f64::consts::FRAC_PI_2).abs() < 1e-6);
+    // The same direction where they meet: the first ends running +Y, the second leaves running +Y.
+    assert!(arc_leaves_along(&sk, &first, cad_values::Vec2::new(1.0, 0.0)), "the first leaves the line running +X");
+    assert!(arc_leaves_along(&sk, &second, cad_values::Vec2::new(0.0, 1.0)), "the second leaves running +Y, as the first ran there");
+    assert!(tangent_between(&sk, 1, 2), "tangent to the arc before it: {:?}", sk.constraints);
+    let CurveKind::Arc { a, b, .. } = sk.curves[2].kind else { panic!("not an arc") };
+    let drawn_start = if sk.curves[2].reversed { b } else { a };
+    assert_eq!(sk.resolve_point(&format!("{first}.end")), Some(drawn_start), "on the first arc's own end");
+    assert_eq!(tool(&h), Some("sketch.line"));
+}
+
+/// Line, arc, arc, line: both arcs tangent to what comes before them, a click between them a
+/// line from the arc's end. A drag toward a place behind the last segment still carries on from
+/// it, tangent, the long way round: never a cusp back against it.
+#[test]
+fn a_line_arc_arc_line_chain_stays_tangent_and_a_drag_behind_goes_the_long_way_round() {
+    let mut h = chain_with_a_line(false);
+    drag_on(&mut h, [0.0, 0.0], [10.0, 10.0]);
+    // From (10, 10), running +Y: (0, 20) is up and to the left, the quarter turn about (0, 10)
+    // continued; (20, 0) is behind and to the right.
+    drag_on(&mut h, [10.0, 10.0], [20.0, 0.0]);
+    assert_eq!(curves(&h), 3, "{:?}", h.app.status);
+    let sk = sketch(&h);
+    let second = sk.curves[2].id.clone();
+    assert!(arc_leaves_along(&sk, &second, cad_values::Vec2::new(0.0, 1.0)), "it leaves running +Y, as the first arc ran there");
+    assert!(tangent_between(&sk, 1, 2));
+    // Leaving (10, 10) running +Y and bending right to (20, 0): centre (20, 10), radius 10, three
+    // quarters round.
+    let (centre, radius, _, end) = last_arc(&sk);
+    assert!(centre.dist(cad_values::Vec2::new(20.0, 10.0)) < 1e-6 && (radius - 10.0).abs() < 1e-6, "centre {centre:?} radius {radius}");
+    assert!(end.dist(cad_values::Vec2::new(20.0, 0.0)) < 1e-6);
+    assert!((last_arc_sweep(&sk) - 3.0 * std::f64::consts::FRAC_PI_2).abs() < 1e-6, "the long way round");
+    // A click is a line from its end.
+    click_at(&mut h, [40.0, 0.0]);
+    assert_eq!(curves(&h), 4, "{:?}", h.app.status);
+    let sk = sketch(&h);
+    assert!(matches!(sk.curves[3].kind, CurveKind::Line { .. }));
+    assert_eq!(sk.resolve_point(&format!("{second}.end")), sk.resolve_point(&format!("{}.start", sk.curves[3].id)));
+    assert!(tangent_between(&sk, 0, 1) && tangent_between(&sk, 1, 2), "{:?}", sk.constraints);
+}
+
+#[test]
+fn esc_while_dragging_drops_the_arc_and_the_chain_goes_on() {
+    use egui::{Event, Modifiers, PointerButton};
+    let mut h = chain_with_a_line(false);
+    let at = |h: &mut Harness, p: [f64; 2]| {
+        let r = h.call("ui.at", json!({"sketch":p}))["result"].clone();
+        egui::pos2(r[0].as_f64().unwrap() as f32, r[1].as_f64().unwrap() as f32)
+    };
+    let (a, b) = (at(&mut h, [0.0, 0.0]), at(&mut h, [10.0, 10.0]));
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let esc = |pressed| Event::Key { key: egui::Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    h.frame_with(vec![Event::PointerMoved(a)]);
+    h.frame_with(vec![button(a, true)]);
+    for k in 1..=6 {
+        h.frame_with(vec![Event::PointerMoved(a + (b - a) * (k as f32 / 6.0))]);
+    }
+    assert!(h.app.tool.as_ref().is_some_and(crate::sketch_line_arc::in_arc_mode), "the arc follows the drag: {:?}", tool(&h));
+    assert!(crate::sketch_line_arc::dragging(&h.app));
+    h.frame_with(vec![esc(true)]);
+    h.frame_with(vec![esc(false)]);
+    assert!(!crate::sketch_line_arc::dragging(&h.app), "Esc dropped the arc");
+    let t = h.app.tool.as_ref().expect("the Line tool stays out");
+    assert_eq!((t.cmd, t.pts.len()), ("sketch.line", 1), "the chain is still on the line's end");
+    // Letting go afterwards places nothing.
+    h.frame_with(vec![Event::PointerMoved(b)]);
+    h.frame_with(vec![button(b, false)]);
+    h.frames(2);
+    assert_eq!(curves(&h), 1, "{:?}", h.app.status);
+    // The chain goes on from (0, 0) as lines.
+    click_at(&mut h, [0.0, 20.0]);
+    assert_eq!(curves(&h), 2, "{:?}", h.app.status);
+    assert!(sketch(&h).curves.iter().all(|c| matches!(c.kind, CurveKind::Line { .. })));
+    // A second Esc ends the chain as ever, and a third leaves the tool.
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.tool.as_ref().map(|t| (t.cmd, t.pts.len())), Some(("sketch.line", 0)));
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(2);
+    assert_eq!(tool(&h), None);
+}
+
+#[test]
+fn letting_go_back_on_the_point_or_before_any_segment_draws_no_arc() {
+    // Dragged out and brought back onto the point: no arc, and the chain is lines again.
+    let mut h = chain_with_a_line(false);
+    let a = h.call("ui.at", json!({"sketch":[0.0, 0.0]}))["result"].clone();
+    let (x, y) = (a[0].as_f64().unwrap(), a[1].as_f64().unwrap());
+    h.call("ui.drag", json!({"x0":x,"y0":y,"x1":x,"y1":y,"via":[[x + 40.0, y - 40.0]],"steps":6}));
+    h.frames(2);
+    assert_eq!(curves(&h), 1, "{:?}", h.app.status);
+    assert_eq!(h.app.tool.as_ref().map(|t| (t.cmd, t.pts.len())), Some(("sketch.line", 1)));
+
+    // The first point alone has nothing to be tangent to: a drag from it is a line, as before.
+    let mut h = harness("sketch.line");
+    click_at(&mut h, [-20.0, 0.0]);
+    drag_on(&mut h, [-20.0, 0.0], [0.0, 10.0]);
+    assert_eq!(curves(&h), 1, "{:?}", h.app.status);
+    assert!(matches!(sketch(&h).curves[0].kind, CurveKind::Line { .. }));
+}
+
+#[test]
+fn with_the_rest_switch_on_a_drag_in_arc_mode_keeps_drawing_arcs() {
+    let mut h = chain_with_a_line(true);
+    leave_and_rest(&mut h, [0.0, 0.0], REST);
+    assert_eq!(tool(&h), Some("sketch.arc.tangent"));
+    drag_on(&mut h, [0.0, 0.0], [10.0, 10.0]);
+    assert_eq!(curves(&h), 2, "{:?}", h.app.status);
+    assert_eq!(tool(&h), Some("sketch.arc.tangent"), "the chain was drawing arcs and still does");
+    click_at(&mut h, [20.0, 0.0]);
+    assert_eq!(curves(&h), 3, "{:?}", h.app.status);
+    assert!(matches!(sketch(&h).curves[2].kind, CurveKind::Arc { .. }));
+}
+
 // ---- The Line tool's switch to tangent arcs and back (#9489) ----
 
 /// The Line tool in a sketch with one segment drawn, (-20, 0) to (0, 0), the pointer on its end.

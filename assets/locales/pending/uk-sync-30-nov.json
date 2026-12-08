@@ -1688,8 +1688,6 @@
         "ui.plugin_panel_newer": "Для цієї панелі потрібна новіша версія SolidCraft.",
         "ui.plugin_panel_selection": "Вибране",
         "ui.point_cloud_up": "Вісь «Вгору» файлу",
-        "ui.project_link_tools": "Відображення проєкції та вибір",
-        "ui.project_link_tools_note": "Лише для цього сеансу. Групувати дії проєкції, показувати рядки проєкції та проєктувати геометрію іншого ескізу під час додавання обмежень або розмірів. Якщо вимкнено, наявні меню та вибір залишаються.",
         "ui.properties.frame": "Система координат",
         "ui.properties.frame_in_parent": "У батьківській",
         "ui.properties.frame_world": "Світова",
