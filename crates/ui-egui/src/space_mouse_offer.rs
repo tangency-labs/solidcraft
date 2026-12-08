@@ -263,7 +263,7 @@ mod tests {
         assert!(!should_offer(Some("3dxware"), false, &none, true));
         // Nor has a device app's 3D mouse: its app sends calibrated motion.
         for device in [crate::space_mouse::bridge_device("Rotatrix"), crate::space_mouse::openaxis_device("Rotatrix")] {
-            assert!(!should_offer(Some(&device), false, &none, true), "{device}");
+            assert!(!super::should_offer(Some(&device), false, &none, true, false), "{device}");
         }
     }
 

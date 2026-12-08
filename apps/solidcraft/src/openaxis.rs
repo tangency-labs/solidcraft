@@ -671,10 +671,8 @@ impl Socket {
                         if so_far.len() > MAX_MESSAGE {
                             return Err(broken("message too long"));
                         }
-                        if fin {
-                            if let Some((0x2, whole)) = self.partial.take() {
-                                return Ok(Some(whole));
-                            }
+                        if fin && let Some((0x2, whole)) = self.partial.take() {
+                            return Ok(Some(whole));
                         }
                     }
                     0x1 | 0x2 if fin => {
