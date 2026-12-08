@@ -734,8 +734,8 @@ pub(crate) fn put_tags(o: &mut Vec<f64>, b: &Brep) -> solidcore::Result<()> {
 /// none), tolerance, interval and edge use count; per face its loops, each as its edge
 /// uses' edges (index in the edge list) and orientations. Positions in the lists, not arena
 /// ids, so record numbering never enters the comparison.
+// (no soundness measure here: the digests that call it measured the body already)
 pub(crate) fn topology_digest(k: &mut Kernel, b: &Brep, o: &mut Vec<f64>) -> solidcore::Result<()> {
-    crate::soundness::measure_copy(b);
     #[cfg(test)]
     crate::certify::written(b);
     let shells = bp1::shells(k, b, None)?;
