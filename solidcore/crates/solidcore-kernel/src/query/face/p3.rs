@@ -2456,13 +2456,15 @@ fn directed_value(k: &Kernel, surface: &Surface, uv: Point2, dir: Vec3) -> Resul
 /// otherwise it is divided. A piece stops, and counts with its own bound
 /// ([`unsolved_cell_top`]), when:
 /// - its control values are level to [`EFF_ZERO_SQRT`] (its values are within that of its
-///   middle's). Its middle is then not inside the face (2. would have taken it), and it is
-///   no more than the zone tolerance above `best` (else 3. would have, unless its middle's
-///   classification failed or it is beside a trim, `clear` being false): its bound exceeds
-///   `best` by at most the zone tolerance, [`EFF_ZERO_SQRT`] and twice the subpatch's
-///   rounding, the margin 3. keeps for a trim, as a cell beside a trim does. A procedural
-///   blend's piece adds its net's certified distance from the definition, twice, as its
-///   bounds do;
+///   middle's). Its middle is then not inside the face (2. would have taken it). Outside, the
+///   piece meets the face only across a trim, whose edges the face's box holds, within the
+///   piece's level of its values there: it adds nothing (beside a trim, where 3. can't decide
+///   it, that bound would be the zone tolerance above `best`, a box looser than the face).
+///   Only a piece whose middle's classification failed is no more than the zone tolerance
+///   above `best` (else 3. would have taken it): its bound exceeds `best` by at most the zone
+///   tolerance, [`EFF_ZERO_SQRT`] and twice the subpatch's rounding, the margin 3. keeps for
+///   a trim, as a cell beside a trim does. A procedural blend's piece adds its net's
+///   certified distance from the definition, twice, as its bounds do;
 /// - it no longer divides, or is past [`SIDE_MAX_DEPTH`] or the cell limit (the pieces of
 ///   every side `searched` count against `limits.max_cells` among themselves): it counts as
 ///   a cell at the search's limits does, with its row's bound.
@@ -2545,6 +2547,11 @@ fn side_directed_max(
             *searched += 1;
             *searched > limits.max_cells
         };
+        // A level piece whose middle is outside the face meets the face only across a trim,
+        // where the face's edges are held: its values there are within its level of theirs.
+        if level && class == Some(PointClassType::Unknown) {
+            continue;
+        }
         if exhausted {
             let hull = row.map(|(_, most)| most);
             held = held.max(unsolved_cell_top(k, lb, f, surface, &cell, hull, dir)?);
