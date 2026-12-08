@@ -12,7 +12,7 @@ use solidcraft_kernel_api::record::brep::{Curve, Curve2};
 use solidcraft_kernel_api::record::projection::PlanarSpline;
 use solidcraft_kernel_api::record::{Plane, Seg2, Vec2};
 
-pub use solidcraft_kernel_api::curves::{CurveAt, CurveOrder, CurveRefused, CurveSample, RimError};
+pub use solidcraft_kernel_api::curves::{BezierChain, CurveAt, CurveOrder, CurveRefused, CurveSample, EllipseArc, RimError};
 pub use solidcraft_kernel_api::record::curve_query::{
     Crossing, CubicPiece, CubicStanding, CurvePoint, CurveRayPoint, FitSplineBounds, PlanarBsplineClosest, PlanePart, PlaneSection,
 };
@@ -118,6 +118,17 @@ pub fn join_curves(a: &Curve, b: &Curve, tolerance: f64) -> Result<Curve, CurveR
     }
 }
 
+/// The elliptical arc a rational quadratic conic runs on, or `None`
+/// ([`Curves::conic_ellipse_arc`]).
+pub fn conic_ellipse_arc(a: Vec2, apex: Vec2, b: Vec2, w: f64) -> Option<EllipseArc> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.conic_ellipse_arc(a, apex, b, w),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
+    }
+}
+
 /// Planar Bézier `pieces` of one degree joined into one spline with the joints it does not need
 /// taken out, the moves' certified bounds adding up to at most `tolerance`
 /// ([`Curves::join_bezier_pieces`]).
@@ -127,6 +138,19 @@ pub fn join_bezier_pieces(pieces: &[Vec<[f64; 2]>], tolerance: f64) -> Result<Cu
         Which::Solidcore => Solidcore.join_bezier_pieces(pieces, tolerance),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
+    }
+}
+
+/// Loose planar Bézier `pieces` sorted into the chains that run on smoothly, each joined into
+/// one spline with the joints it does not need taken out ([`Curves::join_bezier_chains`]).
+pub fn join_bezier_chains(pieces: &[Vec<[f64; 2]>], tolerance: f64) -> Vec<BezierChain> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.join_bezier_chains(pieces, tolerance),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => {
+            pieces.iter().enumerate().map(|(i, _)| BezierChain { pieces: vec![(i, false)], curve: Err(CurveRefused(NO_KERNEL.into())) }).collect()
+        }
     }
 }
 

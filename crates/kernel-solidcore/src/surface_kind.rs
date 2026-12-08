@@ -3,13 +3,13 @@
 
 pub use solidcore_ops::axial_section::AxialPiece;
 use solidcore_ops::axial_section::Revolved;
+use solidcore_ops::eval_surface::ExactSurface as RecordSurfaceEval;
 use solidcore_ops::face_surface::{Exact, FaceSurface as ExactSurface};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Brep, Curve, Face, Surface};
 use solidcraft_geom::UnitVec3;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel_api::HeldSurface;
-use solidcraft_kernel_services::brep::eval::SurfaceEval;
 
 use crate::offset::{Surf, surf_of};
 use crate::{Body, KernelError, Result};
@@ -22,23 +22,9 @@ pub fn face_surface(b: &Body, face: usize) -> Option<FaceSurface> {
         return None;
     }
     if let Some(held) = b.held_face_surface(face) {
-        return of_held(held);
+        return FaceSurface::from_held(held);
     }
     surface_of(b.record(), face).or_else(|| torus_of_face(b, face))
-}
-
-/// The analytic surface a held body's kernel gave ([`Body::held_face_surface`]); `None` for a
-/// spline or other surface, or a direction with no length.
-fn of_held(s: HeldSurface) -> Option<FaceSurface> {
-    let unit = |v: [f64; 3]| UnitVec3::from_unit(Vec3::from(v));
-    Some(match s {
-        HeldSurface::Plane { point, normal } => FaceSurface::Plane { normal: unit(normal)?, point: Vec3::from(point) },
-        HeldSurface::Cylinder { origin, axis, radius } => FaceSurface::Cylinder { origin: Vec3::from(origin), axis: unit(axis)?, radius },
-        HeldSurface::Cone { apex, axis, half_angle } => FaceSurface::Cone { apex: Vec3::from(apex), axis: unit(axis)?, half_angle },
-        HeldSurface::Sphere { center, radius } => FaceSurface::Sphere { center: Vec3::from(center), radius },
-        HeldSurface::Torus { center, axis, major, minor } => FaceSurface::Torus { center: Vec3::from(center), axis: unit(axis)?, major, minor },
-        HeldSurface::Spline | HeldSurface::Other => return None,
-    })
 }
 
 /// `s` as a held body's kernel gives it ([`HeldSurface`]), for the loopback kernel.
@@ -121,18 +107,7 @@ fn label_kind(surface: &Surface) -> FaceSurfaceKind {
     }
 }
 
-/// What kind of surface a face is held as, by its kernel's own label ([`face_label`]): a face
-/// labelled a plane, a B-spline or NURBS surface, or anything else. Unlike [`face_surface_kind`]
-/// no surface is recognised in another (a flat spline is a spline).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FaceLabel {
-    /// A plane whose outward side the kernel reads.
-    Plane,
-    /// A B-spline or NURBS surface.
-    Spline,
-    /// Any other surface, a face of a mesh body, or an index past the body's faces.
-    Other,
-}
+pub use solidcraft_kernel_api::body_values::FaceLabel;
 
 /// The label of face `face` of `b` ([`FaceLabel`]). A body another kernel holds gives it
 /// ([`solidcraft_kernel_api::HeldBody::face_surface`]) with no record read when its kernel
@@ -179,7 +154,7 @@ pub fn face_surface_kind(b: &Body, face: usize) -> FaceSurfaceKind {
     // A held body's kernel is asked once, not again for the label of a face with no analytic
     // surface.
     if let Some(held) = (!b.is_mesh()).then(|| b.held_face_surface(face)).flatten() {
-        return match (of_held(held), held) {
+        return match (FaceSurface::from_held(held), held) {
             (Some(surface), _) if well_formed(&surface) => FaceSurfaceKind::Analytic(surface),
             (None, HeldSurface::Spline) => FaceSurfaceKind::Spline,
             _ => FaceSurfaceKind::Other,
@@ -297,7 +272,7 @@ fn torus_of_face(b: &Body, face: usize) -> Option<FaceSurface> {
         solidcore_record::brep::Surface::RationalSpline { .. } | solidcore_record::brep::Surface::Spline { .. } => {}
         _ => return None,
     }
-    let eval = SurfaceEval::new(f.parameters()).ok()?;
+    let eval = RecordSurfaceEval::new(f.parameters()).ok()?;
     let [ru, rv] = f.domain;
     if !(ru[0].is_finite() && ru[1].is_finite() && rv[0].is_finite() && rv[1].is_finite()) {
         return None;
@@ -313,7 +288,7 @@ fn torus_of_face(b: &Body, face: usize) -> Option<FaceSurface> {
 
 /// Test if iso-curves in one parameter at stations of the other are circles of equal radius whose
 /// centers lie on a circular axis of the torus.
-fn find_torus(eval: &SurfaceEval, u0: f64, u1: f64, v0: f64, v1: f64, tol: f64, swapped: bool) -> Option<FaceSurface> {
+fn find_torus(eval: &RecordSurfaceEval, u0: f64, u1: f64, v0: f64, v1: f64, tol: f64, swapped: bool) -> Option<FaceSurface> {
     const N_STATIONS: usize = 5;
     const N_ARC: usize = 16;
     let (s0, s1, t0, t1) = if swapped { (v0, v1, u0, u1) } else { (u0, u1, v0, v1) };
@@ -477,6 +452,25 @@ pub fn common_axis(faces: &[(&Body, usize)]) -> Result<CommonAxis> {
         surfaces.push((revolved(surface_of(b.record(), face)), box_corners(b)?));
     }
     Ok(solidcore_ops::axial_section::common_axis(&surfaces, tol))
+}
+
+/// A whole round hole or boss of a body: solidcore's
+/// [`solidcore_ops::like_features::RoundFeature`], its faces the body's face indices.
+pub use solidcore_ops::like_features::RoundFeature;
+
+/// The whole round holes and bosses of `b`, grouped into like features (same way, radius and
+/// length within the body's tolerance): solidcore's [`solidcore_ops::like_features::like_features`],
+/// whose documentation gives the rules. Groups are in face order; a group of one is a feature no
+/// other is like.
+///
+/// # Errors
+///
+/// [`KernelError::Failed`] for a mesh body and the kernel's refusals.
+pub fn like_features(b: &Body) -> Result<Vec<Vec<RoundFeature>>> {
+    if b.is_mesh() {
+        return Err(KernelError::Failed("like features: a mesh body".into()));
+    }
+    solidcore_ops::like_features::like_features(b.record()).map_err(|e| KernelError::Failed(format!("like features: {e}")))
 }
 
 /// A face's analytic surface as ops' surface of revolution (a plane included).
@@ -838,6 +832,20 @@ mod tests {
         // samples' spacing: its nearest and farthest points fall between them).
         let s = faces_about_axis(&cyl, &[side], Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)).unwrap();
         assert!((s.near - 5.0).abs() < 0.02 && (s.far - 15.0).abs() < 0.02 && s.gap > 4.0, "{s:?}");
+    }
+
+    /// Two like through holes of a plate are one group, a bigger one its own.
+    #[test]
+    fn a_plate_s_like_holes_are_one_group() {
+        let mut plate = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 6.0)).unwrap();
+        for (x, r) in [(8.0, 2.0), (20.0, 3.0), (32.0, 2.0)] {
+            let tool = crate::cylinder(Vec3::new(x, 10.0, -1.0), Vec3::new(0.0, 0.0, 1.0), r, 8.0).unwrap();
+            plate = crate::boolean(&plate, &tool, crate::BoolOp::Cut).unwrap().unwrap();
+        }
+        let groups = like_features(&plate).unwrap();
+        let mut counts: Vec<_> = groups.iter().map(|g| (g.len(), (g[0].radius * 1e3).round() as i64, g[0].inward)).collect();
+        counts.sort_unstable();
+        assert_eq!(counts, [(1, 3000, true), (2, 2000, true)]);
     }
 
     /// #11876: A constant-radius fillet (held as a rational spline from SMLib) is recognized as a

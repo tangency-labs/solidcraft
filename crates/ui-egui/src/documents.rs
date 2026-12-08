@@ -109,12 +109,20 @@ impl DocSlot {
         self.session.active_sketch.is_some() || self.pending_feature_edit.is_some() || self.work.is_working() || self.jobs.chat_jobs.is_busy()
     }
 
-    fn is_idle_for_background_release(&self) -> bool {
+    pub(crate) fn is_idle_for_background_release(&self) -> bool {
         self.session.active_sketch.is_none()
             && self.pending_feature_edit.is_none()
             && !self.work.is_working()
             && self.jobs.is_idle()
             && !self.agent_chat.has_active_turn()
+    }
+
+    /// Release cached kernel forms held by this background slot when it has no active sketch,
+    /// pending edit, open dialog/tool, background job, or Assistant turn targeting it.
+    pub(crate) fn release_background_forms_if_idle(&mut self, busy_elsewhere: bool) {
+        if !busy_elsewhere && self.is_idle_for_background_release() {
+            self.session.release_background_forms();
+        }
     }
 }
 
@@ -366,6 +374,9 @@ pub(crate) fn give_up_renames_of_other_designs(app: &mut SolveApp) {
 
 struct SaveGroup {
     rows: Vec<(usize, bool)>,
+    /// Each row's preview picture once it is drawn (#28477), by tab: `None` for a design with
+    /// nothing to draw. A row not listed here yet waits for its picture.
+    previews: Vec<(usize, Option<crate::ui_kit::PreviewTextures>)>,
     pending: Vec<usize>,
     /// A row save restores the shown tab and prompt on cancellation or failure.
     saving_row: Option<(usize, usize)>,
@@ -382,7 +393,7 @@ fn start_group(app: &mut SolveApp, tabs: &[usize]) -> bool {
     }
     app.docs.closing = rows.first().map(|(i, _)| *i);
     app.docs.choice = Answer::Save;
-    app.docs.group = Some(SaveGroup { rows, pending: Vec::new(), saving_row: None });
+    app.docs.group = Some(SaveGroup { rows, previews: Vec::new(), pending: Vec::new(), saving_row: None });
     true
 }
 
@@ -452,6 +463,12 @@ fn close_group_row(app: &mut SolveApp, i: usize) {
             *row -= 1;
         }
     }
+    group.previews.retain(|(row, _)| *row != i);
+    for (row, _) in &mut group.previews {
+        if *row > i {
+            *row -= 1;
+        }
+    }
     for indices in [&mut batch, &mut quitting].into_iter().flatten() {
         indices.retain(|row| *row != i);
         for row in indices {
@@ -516,6 +533,10 @@ impl Documents {
     /// The designs in the tabs not shown.
     pub(crate) fn background(&self) -> impl Iterator<Item = &Session> {
         self.slots.iter().filter_map(Option::as_ref).map(|slot| &slot.session)
+    }
+
+    fn is_other_slot_busy_on_tab(&self, tab: u64) -> bool {
+        self.slots.iter().enumerate().any(|(idx, slot)| idx != self.active && slot.as_ref().is_some_and(|s| s.agent_chat.is_busy_on_tab(tab)))
     }
 
     /// The shown tab's number: a file operation for its design waits for it to be shown again.
@@ -697,6 +718,7 @@ fn swap_in(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> DocSlot {
         // A joint drag's shown frame stands for this design: it must not stay with the
         // session, and no drag goes on into the design that comes in.
         crate::joint_drag::leave(app);
+        crate::occurrence_rotate::stop(app);
         crate::control_joint_drive::discard(app);
     }
     let work = take_work(app, presenting);
@@ -862,13 +884,15 @@ pub fn switch(app: &mut SolveApp, i: usize) {
     crate::linked_source::note_unread(app);
     let fit = incoming.fit;
     let mut out = swap_in(app, incoming, false);
-    if out.is_idle_for_background_release() && !app.agent_chat.is_busy_on_tab(out.tab) {
-        out.session.release_background_forms();
-    }
+    let busy_elsewhere = is_tab_busy_elsewhere(app, out.tab, out.session.uid);
+    out.release_background_forms_if_idle(busy_elsewhere);
     // Showing the tab is seeing what its Assistant finished meanwhile.
     app.agent_chat.unread_done = false;
     // Give up the old design's renames now, before an editor drawn later in this frame commits one.
     give_up_renames_of_other_designs(app);
+    // A network question pending for the old design is about its links; its answer must not act
+    // on this one.
+    app.network_prompt = None;
     if fit && !app.docs.restore_views {
         app.fit_view();
     }
@@ -2747,14 +2771,25 @@ pub fn adopt_in_new_tab(app: &mut SolveApp, session: Session) -> bool {
 pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Result<Value, String> {
     // A design already open in a tab is shown, as the control channel's loader shows it: opening
     // it again would make a second copy and could lose the unsaved edits of the first.
+    let request_read_only = params.get("read_only").and_then(Value::as_bool) == Some(true);
     if id == "doc.open"
         && let Some(path) = params.get("path").and_then(Value::as_str)
-        && params.as_object().is_some_and(|p| p.iter().all(|(key, value)| key == "path" || value.is_null()))
+        && params
+            .as_object()
+            .is_some_and(|p| p.iter().all(|(key, value)| key == "path" || value.is_null() || (key == "read_only" && value.is_boolean())))
+        && !(request_read_only && session_at(app, path).is_some_and(Session::is_dirty))
         && reuse_path(app, path)?
     {
+        if request_read_only && let Some(s) = session_at_mut(app, path) {
+            s.read_only = true;
+        }
         let s = session_at(app, path).unwrap_or(&app.session);
-        return Ok(json!({"path": path, "features": s.doc.features.len(),
-            "errors": s.model.results.iter().filter(|r| r.error.is_some()).count(), "name": s.doc.name}));
+        let mut reply = json!({"path": path, "features": s.doc.features.len(),
+            "errors": s.model.results.iter().filter(|r| r.error.is_some()).count(), "name": s.doc.name});
+        if s.read_only {
+            reply["read_only"] = json!(true);
+        }
+        return Ok(reply);
     }
     if app.agent_chat.following_document && !app.preferences.agent_follow_opened_tabs {
         open_tab_behind(app, Session::default())?;
@@ -3288,6 +3323,51 @@ pub(crate) fn reset_chat(app: &mut SolveApp) {
     app.agent_chat.swap_document(&mut crate::agent_chat::AgentChat::default());
 }
 
+/// Whether `tab` (with design `uid`) is still targeted by an active Assistant turn outside its
+/// own slot or by an off-thread sketch refresh.
+fn is_tab_busy_elsewhere(app: &SolveApp, tab: u64, uid: u64) -> bool {
+    app.agent_chat.is_busy_on_tab(tab) || app.docs.is_other_slot_busy_on_tab(tab) || app.sketch_refreshes.contains_key(&uid)
+}
+
+fn release_slot_if_idle(app: &mut SolveApp, idx: usize) {
+    if idx == app.docs.active {
+        return;
+    }
+    let Some((tab, uid)) = app.docs.slots.get(idx).and_then(|s| s.as_ref()).map(|s| (s.tab, s.session.uid)) else {
+        return;
+    };
+    let busy_elsewhere = is_tab_busy_elsewhere(app, tab, uid);
+    if let Some(slot) = app.docs.slots.get_mut(idx).and_then(Option::as_mut) {
+        slot.release_background_forms_if_idle(busy_elsewhere);
+    }
+}
+
+/// Retry [`solidcraft_engine::Session::release_background_forms`] on background tab `tab` when it
+/// becomes idle after an Assistant turn or background job finishes.
+pub(crate) fn release_background_forms_for_tab(app: &mut SolveApp, tab: u64) {
+    if tab == 0 {
+        return;
+    }
+    let Some(idx) = app
+        .docs
+        .slots
+        .iter()
+        .enumerate()
+        .find_map(|(idx, slot)| (idx != app.docs.active && slot.as_ref().is_some_and(|s| s.tab == tab)).then_some(idx))
+    else {
+        return;
+    };
+    release_slot_if_idle(app, idx);
+}
+
+/// Retry [`solidcraft_engine::Session::release_background_forms`] across every parked background
+/// tab that is now idle.
+pub(crate) fn release_idle_background_forms(app: &mut SolveApp) {
+    for idx in 0..app.docs.slots.len() {
+        release_slot_if_idle(app, idx);
+    }
+}
+
 /// Hidden conversations must also stop when AI is disabled or the application quits.
 pub(crate) fn disconnect_background_chats(app: &mut SolveApp, wait: bool) {
     if let Some(chat) = app.docs.parked_agent_chat.as_mut() {
@@ -3296,6 +3376,9 @@ pub(crate) fn disconnect_background_chats(app: &mut SolveApp, wait: bool) {
     for slot in app.docs.background_mut() {
         slot.agent_chat.disconnect_document(&mut slot.session, wait);
         slot.jobs.chat_jobs.cancel_all();
+    }
+    if !wait {
+        release_idle_background_forms(app);
     }
 }
 
@@ -3323,10 +3406,15 @@ pub(crate) fn disconnect_background_endpoint(app: &mut SolveApp, id: &str) {
     if let Some(chat) = app.docs.parked_agent_chat.as_mut() {
         chat.disconnect_endpoint(&mut app.session, id);
     }
+    let mut disconnected = false;
     for slot in app.docs.background_mut() {
         if slot.agent_chat.disconnect_endpoint(&mut slot.session, id) {
             slot.jobs.chat_jobs.cancel_all();
+            disconnected = true;
         }
+    }
+    if disconnected {
+        release_idle_background_forms(app);
     }
 }
 
@@ -4703,11 +4791,27 @@ pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
         .show(ctx, true, |ui| {
             if let Some(group) = app.docs.group.as_mut() {
                 let t = solidcraft_theme::Tokens::get();
-                let row_height = t.control_height + t.font_small + t.space_8 + t.space_8;
+                // Each row leads with the design's picture, as Home shows it (#28477), so
+                // several "Untitled" designs can be told apart.
+                let picture = egui::vec2(t.control_height * 2.0 * 4.0 / 3.0, t.control_height * 2.0);
+                let SaveGroup { rows, previews, .. } = group;
+                // One picture a frame: the prompt opens at once, and a large design holds up
+                // one frame, not the whole list.
+                if let Some(index) = rows.iter().map(|(index, _)| *index).find(|index| !previews.iter().any(|(row, _)| row == index)) {
+                    let session = if index == app.docs.active {
+                        Some(&app.session)
+                    } else {
+                        app.docs.slots.get(index).and_then(Option::as_ref).map(|s| &s.session)
+                    };
+                    let image = session.and_then(crate::home::thumbnail);
+                    previews.push((index, image.map(|image| crate::ui_kit::PreviewTextures::load(ctx, &format!("save_many:{index}"), image))));
+                    ctx.request_repaint();
+                }
+                let row_height = picture.y.max(t.control_height + t.font_small + t.space_8) + t.space_8;
                 let chrome = t.form_close_size + t.form_footer_height + t.space_24 * 3.0;
                 let height = (row_height * 8.0).min((ctx.content_rect().height() - chrome).max(t.control_height));
                 let list = egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
-                    for (index, checked) in &mut group.rows {
+                    for (index, checked) in rows.iter_mut() {
                         let session = if *index == app.docs.active {
                             Some(&app.session)
                         } else {
@@ -4737,6 +4841,14 @@ pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
                                                 )
                                             });
                                             crate::scenario::publish_target(&format!("save_many:tick:{index}"), tick.rect);
+                                            let (frame, hover) = ui.allocate_exact_size(picture, egui::Sense::hover());
+                                            let art = previews
+                                                .iter()
+                                                .find(|(row, _)| row == index)
+                                                .and_then(|(_, made)| made.as_ref())
+                                                .map(|made| made.art());
+                                            ui_kit::file_preview(ui, hover.id.with("preview"), frame, art, hover.hovered(), 1.0);
+                                            crate::scenario::publish_rect(&format!("save_many:preview:{index}"), frame);
                                             ui.vertical(|ui| {
                                                 ui.spacing_mut().item_spacing.y = 0.0;
                                                 ui.spacing_mut().button_padding.x = 0.0;
@@ -6437,7 +6549,8 @@ mod tests {
         h.ctx.enable_accesskit();
         let mut textures = std::collections::HashMap::new();
         let mut output = egui::FullOutput::default();
-        for _ in 0..3 {
+        // A picture is drawn each frame (#28477): enough frames for all three rows.
+        for _ in 0..6 {
             output = h.ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
@@ -6464,6 +6577,9 @@ mod tests {
             let path = crate::scenario::rect_of(&format!("save_many:path:{index}")).unwrap();
             assert!((name.left() - path.left()).abs() < 1.0, "path aligns with the name");
             assert!(path.top() >= name.bottom(), "path is below its own name");
+            // The design's picture leads its row, before the name (#28477).
+            let preview = crate::scenario::rect_of(&format!("save_many:preview:{index}")).unwrap();
+            assert!(preview.right() <= name.left() && preview.height() > name.height(), "the picture is before the name: {preview:?} {name:?}");
             let save = crate::scenario::rect_of(&format!("save_many:save:{index}")).unwrap();
             let discard = crate::scenario::rect_of(&format!("save_many:discard:{index}")).unwrap();
             assert!(save.left() >= name.right(), "row actions follow the name");
@@ -6474,6 +6590,11 @@ mod tests {
             }
             previous_path = Some(path);
         }
+        // Every design here has a body, so every row has its picture; the two "Untitled" rows
+        // show different ones.
+        let previews = &h.app.docs.group.as_ref().unwrap().previews;
+        assert_eq!(previews.len(), 3, "a picture for each row");
+        assert!(previews.iter().all(|(_, made)| made.is_some()), "each design draws");
         if let Ok(dir) = std::env::var("SOLIDCRAFT_SAVE_MANY_EVIDENCE") {
             let bounds = crate::scenario::rect_of("dialog:window").unwrap().expand(Tokens::get().space_24);
             let image = ui_kit::raster_test_shapes(&h.ctx, output.shapes, output.pixels_per_point, bounds, &textures);
@@ -9229,5 +9350,64 @@ mod tests {
         assert_eq!(a.docs.count(), 2);
         request_quit(&mut a);
         assert!(a.docs.quitting.is_none());
+    }
+
+    #[test]
+    fn background_forms_wait_until_turn_or_sketch_becomes_idle_and_never_release_active_tab() {
+        let mut a = app();
+        a.home.open = false;
+        a.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        assert!(a.session.model.state().bodies.iter().all(|b| b.body.holds_kernel_form()));
+
+        // Active tab forms are never released prematurely when retrying idle background tabs.
+        open_tab(&mut a, Session::default()).unwrap();
+        assert!(!a.docs.slot(0).unwrap().session.model.state().bodies[0].body.holds_kernel_form());
+        a.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        assert!(a.session.model.state().bodies[0].body.holds_kernel_form());
+        release_idle_background_forms(&mut a);
+        assert!(a.session.model.state().bodies[0].body.holds_kernel_form(), "active tab forms must never be released");
+
+        // Leaving tab 1 while a sketch is active does not release its forms; once the sketch
+        // exits and the tab is idle, the retry helper releases them.
+        a.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        assert!(a.session.active_sketch.is_some());
+        switch(&mut a, 0);
+        a.run("solid.box", json!({"length": 6, "width": 6, "height": 6, "corner": [20, 0, 0]})).unwrap();
+        assert!(a.docs.slot(1).unwrap().session.model.state().bodies[0].body.holds_kernel_form(), "active sketch keeps forms on switch");
+        release_idle_background_forms(&mut a);
+        assert!(a.docs.slot(1).unwrap().session.model.state().bodies[0].body.holds_kernel_form(), "retry must not release while sketch is open");
+        a.docs.slot_mut(1).unwrap().session.execute("sketch.cancel", &json!({})).unwrap();
+        assert!(a.docs.slot(1).unwrap().session.active_sketch.is_none());
+        release_idle_background_forms(&mut a);
+        assert!(
+            a.docs.slot(1).unwrap().session.model.state().bodies.iter().all(|b| !b.body.holds_kernel_form()),
+            "retry releases forms once background sketch closes"
+        );
+        assert!(a.session.model.state().bodies.iter().any(|b| b.body.holds_kernel_form()), "active tab 0 keeps its forms");
+
+        // Leaving tab 0 while a shared-session Assistant turn is busy on it keeps its forms
+        // until the turn ends.
+        a.preferences.agent_shared_session = true;
+        let tab0 = a.docs.active_tab();
+        a.agent_chat.start_test_turn(&a.session, Some(tab0));
+        switch(&mut a, 1);
+        a.run("solid.box", json!({"length": 7, "width": 7, "height": 7, "corner": [40, 0, 0]})).unwrap();
+        assert!(a.agent_chat.is_busy_on_tab(tab0));
+        assert!(
+            a.docs.slot(0).unwrap().session.model.state().bodies.iter().any(|b| b.body.holds_kernel_form()),
+            "busy shared turn keeps forms on switch"
+        );
+        release_idle_background_forms(&mut a);
+        assert!(
+            a.docs.slot(0).unwrap().session.model.state().bodies.iter().any(|b| b.body.holds_kernel_form()),
+            "retry must not release while shared turn is busy"
+        );
+        crate::agent_chat::disconnect(&mut a);
+        assert!(!a.agent_chat.is_busy_on_tab(tab0));
+        assert!(
+            a.docs.slot(0).unwrap().session.model.state().bodies.iter().all(|b| !b.body.holds_kernel_form()),
+            "finishing shared turn retries release for idle background tab"
+        );
+        assert!(a.session.model.state().bodies.iter().any(|b| b.body.holds_kernel_form()), "active tab 1 keeps its forms");
     }
 }

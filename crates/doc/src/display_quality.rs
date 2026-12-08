@@ -144,6 +144,7 @@ pub fn set_current(q: DisplayQuality) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solidcraft_kernel::api::DisplayPlan as _;
 
     #[test]
     fn normal_is_the_application_tolerance_and_levels_get_finer() {
