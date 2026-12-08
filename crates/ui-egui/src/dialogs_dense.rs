@@ -740,6 +740,7 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
     match &mut d.kind {
         Kind::Part(part) => crate::dialogs_parts::prepare_preview(ctx, app, part),
         Kind::SaveMesh(mesh) => crate::dialogs_save_mesh::prepare_images(ctx, app, mesh),
+        Kind::Sheet(sheet @ crate::dialogs_sheet::Sm::Flange { .. }) => crate::dialogs_sheet::remember_profile_sketch(app, ctx, sheet, false),
         Kind::Motion(motion @ crate::dialogs_motion::Mo::Configurations { .. }) => {
             crate::dialogs_motion::window_rows(app, ui, motion);
             error_rows(app, ctx, d, ui);
@@ -765,6 +766,9 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
         crate::tool_form::groups::stack(ui, body);
     } else {
         body(ui);
+    }
+    if let Kind::Sheet(sheet) = &mut d.kind {
+        crate::dialogs_sheet::remember_profile_sketch(app, ctx, sheet, true);
     }
     error_rows(app, ctx, d, ui);
     enter
@@ -3572,7 +3576,7 @@ mod tests {
         assert!(flagged(), "1.5 mm is not past the least, the 2 mm radius");
         let mut copy = solidcraft_engine::Session::new((*h.app.session.doc).clone());
         let refused = copy.execute("solid.fillet", &parameters(&h)).unwrap_err().to_string();
-        assert!(refused.contains("setback must be more than the radius (2 mm)"), "the kernel refuses what the field flags: {refused}");
+        assert!(refused.contains("setback must be more than 2 mm"), "the kernel refuses what the field flags: {refused}");
         assert_eq!(
             crate::dialogs::fillet_plain_error(&refused, true),
             Some(crate::dialogs::FilletRefusal::InField),

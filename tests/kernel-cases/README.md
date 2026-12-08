@@ -133,7 +133,7 @@ Every area is a regression suite: each case is one small case of one issue, with
 answer. `.github/workflows/kernel-rig.yml` runs them, and the ladder, on pull requests (not
 drafts; once approved for CI) and merge groups: CI (`ci.yml`) calls it, and the required `ci`
 check fails when it does. A plan job (`scripts/ci/kernel_rig_plan.py`) picks the areas from the
-changed files, one job builds `solidcraft-cli` (release) and the rig's runner, and a matrix of
+changed files, one job builds `solidcraft-cli` (the profiling profile: release without LTO) and the rig's runner, and a matrix of
 shards runs them in parallel: the ladder in one, the selected areas in up to three (each runs its
 areas one after another, every one even after a failure); the rig's summary job
 (`Kernel rig / kernel-rig`) passes when every selected shard does (and when none was selected).
