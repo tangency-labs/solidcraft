@@ -271,7 +271,7 @@ impl ModelBody {
         if self.body.is_mesh() {
             return Err(DocError::Invalid("a mesh body has no exact faces: its cutting line cannot be closed by its tolerance".into()));
         }
-        Ok(self.body.record().tolerance)
+        Ok(self.body.tolerance())
     }
 
     /// The cutting line this body is cut along: `line` with each step no longer than
@@ -324,7 +324,7 @@ impl ModelBody {
                 match shortest {
                     Some(step) if !kernel::watch::cancelled() => DocError::Invalid(format!(
                         "the cutting line has a step of {step:.3e} mm, longer than the body's tolerance ({:.3e} mm) but too short, next to a part {:.3e} mm across, for the kernel to cut as two separate ends: lengthen the step or remove it",
-                        self.body.record().tolerance,
+                        self.body.tolerance(),
                         self.body.exact_bounds().map_or(f64::NAN, |b| b.diagonal())
                     )),
                     _ => e.into(),
@@ -3115,6 +3115,12 @@ pub struct FeatureResult {
 }
 
 impl FeatureResult {
+    /// Whether this result's state was omitted from a thinned model cache and has not been
+    /// reconstructed by [`Model::evaluate`] yet.
+    pub fn is_unkept(&self) -> bool {
+        self.unkept
+    }
+
     /// Distance in mm the hole's start moved from its position to the entry face, if it moved.
     pub fn hole_start_distance(&self) -> Option<f64> {
         if self.skipped || self.error.is_some() {
@@ -8486,6 +8492,12 @@ impl Model {
         self.import_digests.heal_digest(id)
     }
 
+    /// Whether any feature result still holds a stand-in state from a thinned model cache
+    /// ([`Model::adopt_final_only`]) rather than its own evaluated state.
+    pub fn has_unkept(&self) -> bool {
+        self.results.iter().any(|r| r.unkept)
+    }
+
     /// The final model state, with the design's weld beads ([`Model::lay_weld_beads`]).
     pub fn state(&self) -> Arc<ModelState> {
         let base = self.state_without_beads();
@@ -8828,7 +8840,7 @@ impl Model {
                     s.advance(&mut resolved_joints, vals, f, &prev_state, &state);
                 }
             }
-            r.id == f.id && r.fingerprint == prev && posed
+            !r.unkept && r.id == f.id && r.fingerprint == prev && posed
         })
     }
 
@@ -8847,7 +8859,7 @@ impl Model {
     /// fingerprint leaves the placement out, and `ahead` may be a model built before the bodies
     /// it places moved (another configuration row's).
     pub fn prime_also(&mut self, ahead: &Model) {
-        let results = ahead.results.iter().filter(|r| !r.skipped && !r.stale).map(|r| (r.id, r.clone())).collect();
+        let results = ahead.results.iter().filter(|r| !r.skipped && !r.stale && !r.unkept).map(|r| (r.id, r.clone())).collect();
         self.primed.push(Primed {
             context: ahead.context,
             validation: ahead.validation,
@@ -9891,6 +9903,11 @@ impl Model {
                 // What it used, as the evaluation that made it did when it was taken from one.
                 let results = match &cached {
                     Some(c) => c.results,
+                    // An import is a file read, whether or not this evaluation read it again
+                    // (an import kept from an earlier read calls no exchange operation).
+                    None if matches!(f.kind, FeatureKind::Import { .. }) => {
+                        Some(kernel::result_versions::take_used().with(kernel::result_versions::Family::Exchange))
+                    }
                     None => Some(kernel::result_versions::take_used()),
                 };
                 let internal = matches!(r, Err(kernel::KernelError::Internal(_)));
@@ -10180,10 +10197,7 @@ impl Model {
 
 fn bodies_changed(a: &ModelState, b: &ModelState) -> bool {
     a.bodies.len() != b.bodies.len()
-        || a.bodies
-            .iter()
-            .zip(&b.bodies)
-            .any(|(x, y)| x.name != y.name || x.component != y.component || !std::ptr::eq(x.body.record(), y.body.record()))
+        || a.bodies.iter().zip(&b.bodies).any(|(x, y)| x.name != y.name || x.component != y.component || !x.body.same_shape(&y.body))
 }
 
 fn solve_step_joints_with(d: &mut Document, state: &ModelState, has_base_joints: bool, moved_occs: &std::collections::BTreeSet<u64>) -> bool {
@@ -10540,8 +10554,7 @@ impl CaptureStepper {
     fn joint_inputs_change(&self, a: &ModelState, b: &ModelState) -> JointInputChange {
         let mut change = JointInputChange::None;
         if bodies_changed(a, b) {
-            let same_body =
-                |x: &ModelBody, y: &ModelBody| x.name == y.name && x.component == y.component && std::ptr::eq(x.body.record(), y.body.record());
+            let same_body = |x: &ModelBody, y: &ModelBody| x.name == y.name && x.component == y.component && x.body.same_shape(&y.body);
             let mut body_change = if self.any_component_dirty {
                 diff_iter(a.bodies.iter(), b.bodies.iter(), same_body)
             } else if !self.joint_components.is_empty() {
@@ -15271,7 +15284,7 @@ fn free_start_in(st: &ModelState, scope: &[String], p: Vec3, dir: Vec3) -> FreeS
     let (mut edge, mut grazed) = (None, false);
     for b in st.bodies.iter().filter(|b| in_hole_scope(scope, b)) {
         let Ok(bounds) = b.body.exact_bounds() else { continue };
-        if !line_meets_box(p, dir, &bounds.inflated(b.body.record().tolerance.max(HOLE_EDGE_BAND))) {
+        if !line_meets_box(p, dir, &bounds.inflated(b.body.tolerance().max(HOLE_EDGE_BAND))) {
             continue;
         }
         match b.body.classify_point(p) {
@@ -19859,7 +19872,6 @@ fn from_profile_on_closed_edge_path(
     start: Vec3,
 ) -> Vec<kernel::PathSeg> {
     let flat = |groups: &[Vec<kernel::PathSeg>]| groups.iter().flatten().copied().collect::<Vec<_>>();
-    let record = body.record();
     let size: f64 = groups.iter().flatten().filter_map(kernel::PathSeg::length).sum();
     if !start.is_finite() || !(size > 0.0 && size.is_finite()) {
         return flat(&groups);
@@ -19867,7 +19879,7 @@ fn from_profile_on_closed_edge_path(
     // The chain's point nearest the profile: the edge it is on, and the parameter there.
     let mut best: Option<(usize, f64, Vec3)> = None;
     for (k, (edge, _)) in chain.iter().enumerate() {
-        let Some(e) = record.edges.get(*edge) else { continue };
+        let Some(e) = body.edge_exact(*edge) else { continue };
         let Some((t, q)) = closest_on_curve(e.parameters(), e.interval, start) else { continue };
         if best.as_ref().is_none_or(|(_, _, bq)| q.dist(start) < bq.dist(start)) {
             best = Some((k, t, q));
@@ -19879,7 +19891,7 @@ fn from_profile_on_closed_edge_path(
     if profile.is_some_and(|profile| profile.height(q).abs() > near) {
         return flat(&groups);
     }
-    let (Some(g), Some(e)) = (groups.get(k), record.edges.get(chain[k].0)) else { return flat(&groups) };
+    let (Some(g), Some(e)) = (groups.get(k), body.edge_exact(chain[k].0)) else { return flat(&groups) };
     let Some(last) = g.last() else { return flat(&groups) };
     // The crossing at a joint, within the same distance: an end of the edge, or where two of the
     // exact pieces it is made of meet (a circle's quarter turns). The chain is begun there, its
@@ -20449,7 +20461,7 @@ fn drop_scaled_threads(st: &mut ModelState, bodies: &[crate::BodyName], origin: 
 }
 
 /// Reflection in a plane (column-major).
-fn mirror_matrix(pl: &Plane) -> Mat {
+pub(crate) fn mirror_matrix(pl: &Plane) -> Mat {
     let n = pl.normal();
     let d = pl.origin.dot(n);
     let m = |i: usize, j: usize| {
@@ -22107,7 +22119,7 @@ fn source_pattern_transforms(
                 Some(body) => {
                     let start = path_edges.first().map(|p| p.0).unwrap_or(Vec3::new(f64::NAN, f64::NAN, f64::NAN));
                     let segs = kernel::PathSeg::flattened(&edge_path_segments(st, body, path_edges, start, None)?);
-                    let normal = kernel::PathSeg::plane_normal(&segs, 1e-6);
+                    let normal = kernel::path_plane_normal(&segs, 1e-6);
                     if *orient && normal.is_none() {
                         return Err(DocError::Invalid("copies turn with the path only along a path in one plane".into()));
                     }
@@ -22357,7 +22369,7 @@ fn wrap_along(d: f64, total: f64) -> f64 {
 
 /// How far along `segs` the point nearest `q` is (#22097).
 fn nearest_along(segs: &[kernel::PathSeg], q: Vec3) -> f64 {
-    let Some((i, f)) = kernel::PathSeg::nearest(segs, q) else { return 0.0 };
+    let Some((i, f)) = kernel::path_nearest(segs, q) else { return 0.0 };
     let before: f64 = segs.iter().take(i).map(seg_len).sum();
     let at = before + f.clamp(0.0, 1.0) * segs.get(i).map_or(0.0, seg_len);
     if at.is_finite() { at } else { 0.0 }
@@ -25741,7 +25753,7 @@ fn height_at(end: ObjectEnd, st: &ModelState, face: Option<(usize, usize)>, plan
         if !b.body.is_mesh()
             && let Ok(hits) = b.body.face_hits_by_ray([centre.x, centre.y, centre.z], [dir.x, dir.y, dir.z])
         {
-            let on_face = b.body.record().tolerance;
+            let on_face = b.body.tolerance();
             let (near, beyond) = hits.split_at(hits.partition_point(|hit| hit.distance <= on_face));
             hits_centre |= near.iter().any(|hit| hit.face == fi);
             return beyond.iter().find(|hit| hit.face == fi).map(|hit| h(centre + dir * hit.distance));
@@ -27614,10 +27626,13 @@ fn eval_feature_kind(
             // as the copies of a tapped hole do.
             let unthreaded = hole_threads(doc, vals, st, f, f.id, spots.iter().map(|spot| spot.at), dir, &reaches, removed_nothing, None)?;
             if unthreaded > 0 {
-                let note = if unthreaded == 1 {
+                // The wording follows the spot count: one unthreaded spot of several is not the
+                // whole feature unthreaded.
+                let total = spots.len();
+                let note = if total <= 1 {
                     "the hole is not threaded: its wall cannot take the thread".to_string()
                 } else {
-                    format!("{unthreaded} holes are not threaded: their walls cannot take the thread")
+                    format!("{unthreaded} of {total} holes are not threaded: their walls cannot take the thread")
                 };
                 append_warning(warning, note);
             }

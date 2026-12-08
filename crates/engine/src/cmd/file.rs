@@ -3665,7 +3665,19 @@ impl Session {
         path: Option<&str>,
         validation: solidcraft_kernel::Validation,
     ) -> (Self, Vec<String>) {
-        Self::opened_at_validating_inner(doc, saved, path, validation, true)
+        Self::opened_at_validating_inner(doc, saved, path, validation, false, true)
+    }
+
+    /// Read-only linked-design open: adopts a thinned cache's final state without re-evaluating
+    /// omitted intermediate states when the final state is already cached and valid (#27286),
+    /// and skips provenance chain disk reads that linked-design loading does not use.
+    pub(crate) fn opened_at_validating_with_repairs_final_only(
+        doc: Document,
+        saved: Option<&solidcraft_doc::SavedModel>,
+        path: Option<&str>,
+        validation: solidcraft_kernel::Validation,
+    ) -> (Self, Vec<String>) {
+        Self::opened_at_validating_inner(doc, saved, path, validation, true, false)
     }
 
     /// [`Self::opened_at_validating_with_repairs`] without re-opening the container on disk to read
@@ -3677,7 +3689,7 @@ impl Session {
         path: Option<&str>,
         validation: solidcraft_kernel::Validation,
     ) -> (Self, Vec<String>) {
-        Self::opened_at_validating_inner(doc, saved, path, validation, false)
+        Self::opened_at_validating_inner(doc, saved, path, validation, false, false)
     }
 
     fn opened_at_validating_inner(
@@ -3685,6 +3697,7 @@ impl Session {
         saved: Option<&solidcraft_doc::SavedModel>,
         path: Option<&str>,
         validation: solidcraft_kernel::Validation,
+        final_only: bool,
         read_provenance: bool,
     ) -> (Self, Vec<String>) {
         // A design saved without linked bodies: what could not be read is said by its feature.
@@ -3697,8 +3710,32 @@ impl Session {
             super::component_link::LinkedRead::All,
             &mut repairs,
         );
-        let session = Self::opened_validating(doc, saved, validation);
-        let opened = if read_provenance { session.located(path) } else { session.located_with(path, None) };
+        // Body-name pinning and dropped-link-name pinning (`#17229`) inspect per-feature results;
+        // fall back to full validation when the document statically needs either, or when the
+        // adopted final state reveals unpinned/unreserved body names.
+        let opened = if final_only && !Self::doc_needs_body_name_pinning(&doc) && !Self::doc_has_dropped_link_names(&doc) {
+            let mut session = Self::opened_validating_final_only(doc, saved, validation);
+            if session.model.has_unkept() {
+                if session.final_state_needs_body_name_pinning() {
+                    let fallback = Self::opened_validating((*session.doc).clone(), saved, validation);
+                    if read_provenance { fallback.located(path) } else { fallback.located_with(path, None) }
+                } else {
+                    session.path = path.map(str::to_owned);
+                    // `follow_design_token` reads only `Arc::downgrade(&self.doc)` (no intermediate
+                    // feature results); pinning checks already ran above or fell back.
+                    session.follow_design_token();
+                    session.saved = session.doc.clone();
+                    session
+                }
+            } else if read_provenance {
+                session.located(path)
+            } else {
+                session.located_with(path, None)
+            }
+        } else {
+            let session = Self::opened_validating(doc, saved, validation);
+            if read_provenance { session.located(path) } else { session.located_with(path, None) }
+        };
         for warning in warnings {
             log::warn!("{}: {warning}", path.unwrap_or("design"));
         }
@@ -7611,9 +7648,21 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(opened.recheck_waiting(), "once the window is idle: not before");
         assert_eq!(volumes(&opened), volumes(&s));
         assert!(opened.settle_recheck(true).is_empty(), "the same bodies: nothing to say");
-        assert!(opened.model.recomputed > 0 && !opened.rechecking() && !opened.is_dirty());
+        // That build numbered every result as this one does: its results are kept, nothing evaluated.
+        assert!(opened.model.recomputed == 0 && !opened.rechecking() && !opened.is_dirty());
         assert_eq!(opened.doc.features.len(), 2);
         assert_eq!(volumes(&opened), volumes(&s));
+        // That build's fillets were numbered otherwise: the rebuild evaluates the fillet alone.
+        let mut fillets_otherwise = s.model.saved(&s.doc).unwrap();
+        let blend = &mut fillets_otherwise.records["features"][1]["results"]["blend"];
+        *blend = json!(blend.as_u64().unwrap() + 1);
+        let refilleted = with_stale_model(dir.path(), "fillets-otherwise.sc", &s.doc, &fillets_otherwise);
+        let mut rebuilt = windowed();
+        rebuilt.execute("doc.open", &json!({"path": refilleted})).unwrap();
+        assert_eq!(rebuilt.model.recomputed, 0, "taken at once");
+        assert!(rebuilt.settle_recheck(true).is_empty());
+        assert_eq!(rebuilt.model.recomputed, 1, "only the fillet is evaluated beside the window");
+        assert_eq!(volumes(&rebuilt), volumes(&s));
         // That build wrote its fingerprints otherwise (a field added since, a hash worked out
         // another way): the same document's model is taken all the same.
         let mut refingerprinted = s.model.saved(&s.doc).unwrap();
@@ -7648,6 +7697,8 @@ Shape { geometry Box { size 2 2 2 } }",
         other.execute("solid.fillet", &json!({"edges": [[10, 10, 40]], "radius": 2})).unwrap();
         let mut differs = s.model.saved(&s.doc).unwrap();
         differs.bodies = other.model.saved(&other.doc).unwrap().bodies;
+        // A build that makes other bodies of the same features numbers its results otherwise.
+        bump_result_numbers(&mut differs);
         let path = with_stale_model(dir.path(), "differs.sc", &s.doc, &differs);
         let mut opened = windowed();
         opened.execute("doc.open", &json!({"path": path})).unwrap();
@@ -7678,6 +7729,8 @@ Shape { geometry Box { size 2 2 2 } }",
         failed.records["features"][1]["errored"] = json!(true);
         failed.records["features"][1]["error"] = json!("it failed in that build");
         failed.records["features"][1]["state"] = before;
+        // A failure is saved without a tag of the kernel families it used: never kept as made the same.
+        failed.records["features"][1].as_object_mut().unwrap().remove("results");
         let path_failed = with_stale_model(dir.path(), "failed.sc", &s.doc, &failed);
         let mut opened = windowed();
         opened.execute("doc.open", &json!({"path": path_failed})).unwrap();
@@ -7746,6 +7799,23 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(opened.settle_recheck(true).is_empty());
         assert!(!opened.rechecking() && !opened.is_dirty());
         assert_eq!(volumes(&opened), volumes(&s));
+
+        // That build read the file otherwise (its exchange number differs), after a feature this
+        // build makes the same: the import is not evaluated again without the realign, the design
+        // is rebuilt whole.
+        let mut after = Session::default();
+        after.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "body_name": "Base"})).unwrap();
+        after.execute("file.insert_step", &json!({"path": step})).unwrap();
+        let mut read_otherwise = after.model.saved(&after.doc).unwrap();
+        let exchange = &mut read_otherwise.records["features"][1]["results"]["exchange"];
+        *exchange = json!(exchange.as_u64().unwrap() + 1);
+        let path = with_stale_model(dir.path(), "read-otherwise.sc", &after.doc, &read_otherwise);
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        assert_eq!(opened.model.recomputed, 0);
+        let _ = opened.settle_recheck(true);
+        assert_eq!(opened.model.recomputed, after.doc.features.len(), "rebuilt whole");
+        assert_eq!(volumes(&opened), volumes(&after));
     }
 
     /// An edit made before the rebuild beside the window lands keeps the model another build saved
@@ -7767,6 +7837,8 @@ Shape { geometry Box { size 2 2 2 } }",
         other.execute("solid.fillet", &json!({"edges": [[10, 10, 40]], "radius": 2})).unwrap();
         let mut differs = s.model.saved(&s.doc).unwrap();
         differs.bodies = other.model.saved(&other.doc).unwrap().bodies;
+        // A build that makes other bodies of the same features numbers its results otherwise.
+        bump_result_numbers(&mut differs);
         let path = with_stale_model(dir.path(), "differs.sc", &s.doc, &differs);
         let fillet = s.doc.features[1].id;
         let close = |a: &[(String, f64)], b: &[(String, f64)]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x.1 - y.1).abs() < 1e-6);
@@ -7885,6 +7957,18 @@ Shape { geometry Box { size 2 2 2 } }",
 
     /// The model a design file keeps, computed by another build, as `doc.open` reads it: the
     /// bytes of `doc` saved with `saved` as its model cache, stamped as another build's.
+    /// `saved` as a build that numbers each kernel family's results one higher wrote it: none of
+    /// its results is one this build makes the same.
+    fn bump_result_numbers(saved: &mut solidcraft_doc::SavedModel) {
+        for feature in saved.records["features"].as_array_mut().unwrap() {
+            if let Some(tag) = feature.get_mut("results").and_then(Value::as_object_mut) {
+                for number in tag.values_mut() {
+                    *number = json!(number.as_u64().unwrap() + 1);
+                }
+            }
+        }
+    }
+
     fn with_stale_model(dir: &std::path::Path, name: &str, doc: &Document, saved: &solidcraft_doc::SavedModel) -> std::path::PathBuf {
         use std::io::{Read as _, Write as _};
         let bytes = solidcraft_io::write_design_container_with_cache(doc, solidcraft_io::DesignCompression::Fast, None, Some(saved)).unwrap();

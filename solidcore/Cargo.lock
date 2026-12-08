@@ -36,14 +36,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cad-mesh"
-version = "0.1.0"
-dependencies = [
- "cad-values",
- "serde",
-]
-
-[[package]]
 name = "cad-geom"
 version = "0.1.0"
 dependencies = [
@@ -53,8 +45,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "cad-mesh"
+version = "0.1.0"
+dependencies = [
+ "cad-values",
+ "serde",
+]
+
+[[package]]
 name = "cad-nurbs"
 version = "0.1.0"
+dependencies = [
+ "solidcore-numerics",
+]
 
 [[package]]
 name = "cad-refusals"
@@ -447,6 +450,7 @@ dependencies = [
  "serde_json",
  "solidcore-blend",
  "solidcore-kernel",
+ "solidcore-numerics",
  "solidcore-offset",
  "solidcore-sweep",
 ]
@@ -500,6 +504,10 @@ dependencies = [
  "spade",
  "thiserror",
 ]
+
+[[package]]
+name = "solidcore-numerics"
+version = "0.1.0"
 
 [[package]]
 name = "solidcore-offset"

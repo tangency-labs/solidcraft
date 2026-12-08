@@ -601,7 +601,3 @@ pub struct BomRow {
 fn item_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type": ["integer", "string"]})
 }
-
-#[cfg(test)]
-#[path = "bom_tests.rs"]
-mod tests;
