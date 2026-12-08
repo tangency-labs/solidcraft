@@ -777,15 +777,19 @@ impl Error {
     ///
     /// One arm per variant and no wildcard, so a new variant does not compile until it states
     /// its remedy. Each follows the variant's doc comment:
-    /// - a size the variant names is the remedy's [`Fit`]: what it sizes, which way a size must
-    ///   move, and whether the size itself meets the refusing check, as the doc states them. A
-    ///   refusal a different size is the way out of that names none (or names one that is not
-    ///   finite and positive) is a resize with no size.
+    /// - a size the variant names, where the refusing check bounds the sizes at it, is the
+    ///   remedy's [`Fit`]: what it sizes, which way a size must move, and whether the size itself
+    ///   meets the check. A size that is not finite and positive says no size builds: no remedy.
+    ///   A refusal a different size is the way out of that names no size it bounds is a resize
+    ///   with no size.
     /// - a variant that carries the kernel's kind ([`Error::BlendFailed`], [`Error::Invariant`],
     ///   [`OffsetRefusal::Phrase`]) has that kind's remedy
     ///   ([`solidcore::error::ErrorKind::remedy`]).
-    /// - a missed intersection, a caught panic, a built body that fails what its input passed
-    ///   and a failure the kernel marks as a defect are the kernel's fault: [`Remedy::Report`].
+    /// - an offset's reason takes the remedy of the kernel's kind for it, except where ops names
+    ///   a size the kind does not ([`OffsetRefusal::PastSide`]) or the doc says no size helps
+    ///   ([`OffsetRefusal::NotCertified`]).
+    /// - a missed intersection, a caught panic and a failure the kernel marks as a defect are
+    ///   the kernel's fault: [`Remedy::Report`].
     /// - every other variant has none: no remedy is invented. [`Error::NoRoom`] is one: a blend
     ///   larger than its faces allow gives it, and so does a weld bead where no leg builds.
     #[must_use]
@@ -794,10 +798,10 @@ impl Error {
         use FitMeasure::{Distance, Radius, Setback, Wall};
         // a different size, with no size named
         const SOME_SIZE: Option<Remedy> = Some(Remedy::Resize { fit: None });
-        // `size` as the fit, where it is finite and positive; a different size otherwise
+        // `size` as the fit, where it is finite and positive; otherwise no size builds
         let resize = |size: f64, measure, bound, inclusive: bool, edge| {
             if !(size.is_finite() && size > 0.0) {
-                return SOME_SIZE;
+                return None;
             }
             let fit = if inclusive {
                 Fit::closed(size, measure, bound, edge)
@@ -827,12 +831,20 @@ impl Error {
             | Error::CornerRefused { .. }
             | Error::TaperEndUnsupported { .. }
             | Error::BlendsNotFollowed { exact: true, .. }
-            | Error::DraftCornerRefused { .. }
+            | Error::DraftCornerRefused {
+                why: crate::sweep::CornerRefusal::Apart | crate::sweep::CornerRefusal::NotExact,
+                ..
+            }
             | Error::Unported(..) => Some(Remedy::Unsupported),
             // the refusing check meets its own size (`builds` says whether the whole blend
-            // did, which a weld bead's closed fit leaves false)
+            // did, which a weld bead's closed fit leaves false); 0 where a blend of one size was
+            // built at the kernel's estimate and refused, so no size is named
             Error::TooLarge { size, kind, .. } => {
-                resize(*size, kind.measure(), Bound::AtMost, true, None)
+                if *size == 0.0 {
+                    SOME_SIZE
+                } else {
+                    resize(*size, kind.measure(), Bound::AtMost, true, None)
+                }
             }
             Error::RoundsCross { fit, .. } => at_most(*fit, Radius),
             Error::RoomRunsOut { largest, .. } => at_most(Some(*largest), Radius),
@@ -840,12 +852,12 @@ impl Error {
             Error::RoundTooSmall { edge, smallest, .. } => {
                 resize(*smallest, Radius, Bound::AtLeast, true, Some(*edge))
             }
-            // `least` builds where the fill's test named it; past the rails' crossing, a
-            // setback must reach beyond it
-            Error::SetbackTooShort { least, builds, .. } => {
-                resize(*least, Setback, Bound::AtLeast, *builds, None)
-            }
-            // one below `largest` fits
+            // the fill's test is met at `least`; past the rails' crossing, a setback must reach
+            // beyond it
+            Error::SetbackTooShort {
+                least, rails_cross, ..
+            } => resize(*least, Setback, Bound::AtLeast, rails_cross.is_none(), None),
+            // one below `largest` fits (on the safe side where a check is met at it)
             Error::SetbackTooLong { largest, .. } => {
                 resize(*largest, Setback, Bound::AtMost, false, None)
             }
@@ -855,6 +867,10 @@ impl Error {
             Error::WallLeavesNoRoom { .. }
             | Error::WallFolds { .. }
             | Error::DraftCutsThrough { .. }
+            | Error::DraftCornerRefused {
+                why: crate::sweep::CornerRefusal::WallCloses,
+                ..
+            }
             | Error::SectionPastCorner { .. }
             | Error::ChamferAngleTooLarge { .. } => SOME_SIZE,
             Error::ContinuesInto { continues_into, .. } => Some(Remedy::ChangeInput {
@@ -863,11 +879,20 @@ impl Error {
                 },
             }),
             Error::OffsetRefused { why, .. } => match why {
-                OffsetRefusal::Phrase { defect: true, .. } | OffsetRefusal::Unsound { .. } => {
-                    Some(Remedy::Report)
-                }
+                OffsetRefusal::Phrase { defect: true, .. } => Some(Remedy::Report),
                 OffsetRefusal::Phrase { class, .. } => class.remedy(None),
+                // the kernel's kind `Unsupported` (`OffsetWallsTouch`, `OffsetLoopsCross`,
+                // `OffsetEdgeVanishes` for three of them)
                 OffsetRefusal::LoopsCross { .. }
+                | OffsetRefusal::SeamOpened
+                | OffsetRefusal::ExactCurveUncut
+                | OffsetRefusal::FacesApart
+                | OffsetRefusal::FaceCloses { .. }
+                | OffsetRefusal::DraftClosesWall { .. }
+                | OffsetRefusal::LoopGapUncertified
+                | OffsetRefusal::TangentGapUncertified
+                | OffsetRefusal::VoidsTouch { .. }
+                | OffsetRefusal::Unsound { .. }
                 | OffsetRefusal::ReachUncertified
                 | OffsetRefusal::SideMissesFace { .. }
                 | OffsetRefusal::FeatureOverhangsOpening { .. }
@@ -879,26 +904,17 @@ impl Error {
                 OffsetRefusal::PastSide { largest } => {
                     resize(*largest, Distance, Bound::AtMost, true, None)
                 }
-                // a smaller wall, whose largest the kernel bounds only within the resolution
-                // (a collapse) or only near one width (walls meeting across, which build again
-                // past it); a smaller move or wall (a face closing names a move's distance and a
-                // shell's wall alike); a smaller draft angle (an angle's bound names no measure
-                // yet); any wall but half the dome's radius
+                // the kernel's `OffsetCollapses`, whose wall it bounds only within the
+                // resolution (a collapse) or only near one width (walls meeting across, which
+                // build again past it); a smaller draft angle
                 OffsetRefusal::Collapses { .. }
                 | OffsetRefusal::WallsMeetAcross { .. }
-                | OffsetRefusal::FaceCloses { .. }
-                | OffsetRefusal::DraftClosesWall { .. }
-                | OffsetRefusal::DraftConeCloses
-                | OffsetRefusal::VoidsTouch { .. } => SOME_SIZE,
-                // no wall size helps; the extension is the kernel's, not a size the caller asks
+                | OffsetRefusal::DraftConeCloses => SOME_SIZE,
+                // no wall size helps (the face bends nowhere the kernel's sizing looked); the
+                // extension is the kernel's, not a size the caller asks
                 OffsetRefusal::NotCertified { .. }
                 | OffsetRefusal::ToleranceUnresolved { .. }
-                | OffsetRefusal::SeamOpened
-                | OffsetRefusal::ExactCurveUncut
-                | OffsetRefusal::FacesApart
                 | OffsetRefusal::DraftNeutralPlanePastApex
-                | OffsetRefusal::LoopGapUncertified
-                | OffsetRefusal::TangentGapUncertified
                 | OffsetRefusal::NotExtended { .. } => None,
             },
             // no way out the error names
@@ -2869,13 +2885,13 @@ mod remedy_tests {
                 },
                 closed(1.25, Radius, Bound::AtMost, None),
             ),
-            // a size that is not finite and positive names none
+            // a size that is not finite and positive: no size builds
             (
                 Error::RoomRunsOut {
                     at: 0.5,
                     largest: f64::NAN,
                 },
-                SOME_SIZE,
+                None,
             ),
             (Error::NoEffect, None),
             (Error::CurveDoesNotCut, None),
@@ -2913,6 +2929,20 @@ mod remedy_tests {
                 Error::DraftCornerRefused {
                     why: crate::sweep::CornerRefusal::WallCloses,
                     at: Some(p),
+                },
+                SOME_SIZE,
+            ),
+            (
+                Error::DraftCornerRefused {
+                    why: crate::sweep::CornerRefusal::Apart,
+                    at: None,
+                },
+                UNSUPPORTED,
+            ),
+            (
+                Error::DraftCornerRefused {
+                    why: crate::sweep::CornerRefusal::NotExact,
+                    at: None,
                 },
                 UNSUPPORTED,
             ),
@@ -2970,6 +3000,16 @@ mod remedy_tests {
                 closed(4.0, Distance, Bound::AtMost, None),
             ),
             (Error::TooFar { largest: None }, SOME_SIZE),
+            (Error::TooFar { largest: Some(0.0) }, None),
+            (
+                Error::RoundTooSmall {
+                    edge: 3,
+                    turn: 0.01,
+                    tolerance: 1e-6,
+                    smallest: -1.0,
+                },
+                None,
+            ),
             (
                 Error::OffsetPastTolerance {
                     tolerance: 0.01,
@@ -3079,6 +3119,17 @@ mod remedy_tests {
                 },
                 closed(2.5, Setback, Bound::AtLeast, None),
             ),
+            // the fill's test refused it, under open corners where no patch is the corner
+            (
+                Error::SetbackTooShort {
+                    vertex: Some(1),
+                    least: 2.5,
+                    at: None,
+                    builds: false,
+                    rails_cross: None,
+                },
+                closed(2.5, Setback, Bound::AtLeast, None),
+            ),
             // past the rails' crossing: a setback must reach past `least`
             (
                 Error::SetbackTooShort {
@@ -3138,26 +3189,26 @@ mod remedy_tests {
                 offset(OffsetRefusal::ToleranceUnresolved { tolerance: 1e-14 }),
                 None,
             ),
-            (offset(OffsetRefusal::SeamOpened), None),
-            (offset(OffsetRefusal::ExactCurveUncut), None),
-            (offset(OffsetRefusal::FacesApart), None),
+            (offset(OffsetRefusal::SeamOpened), UNSUPPORTED),
+            (offset(OffsetRefusal::ExactCurveUncut), UNSUPPORTED),
+            (offset(OffsetRefusal::FacesApart), UNSUPPORTED),
             (
                 offset(OffsetRefusal::PastSide { largest: 0.8 }),
                 closed(0.8, Distance, Bound::AtMost, None),
             ),
             (
                 offset(OffsetRefusal::FaceCloses { largest: 0.4 }),
-                SOME_SIZE,
+                UNSUPPORTED,
             ),
-            // an angle: no measure names it yet
+            // the kernel's kind `Unsupported`
             (
                 offset(OffsetRefusal::DraftClosesWall { largest: 0.1 }),
-                SOME_SIZE,
+                UNSUPPORTED,
             ),
             (offset(OffsetRefusal::DraftConeCloses), SOME_SIZE),
             (offset(OffsetRefusal::DraftNeutralPlanePastApex), None),
             (offset(OffsetRefusal::ReachUncertified), UNSUPPORTED),
-            (offset(OffsetRefusal::LoopGapUncertified), None),
+            (offset(OffsetRefusal::LoopGapUncertified), UNSUPPORTED),
             (
                 offset(OffsetRefusal::SideMissesFace {
                     side: Some(2),
@@ -3166,18 +3217,17 @@ mod remedy_tests {
                 }),
                 UNSUPPORTED,
             ),
-            (offset(OffsetRefusal::TangentGapUncertified), None),
+            (offset(OffsetRefusal::TangentGapUncertified), UNSUPPORTED),
             (
                 offset(OffsetRefusal::FeatureOverhangsOpening { at: p }),
                 UNSUPPORTED,
             ),
-            // any wall but exactly half the dome's radius
             (
                 offset(OffsetRefusal::VoidsTouch {
                     face: Some(1),
                     at: p,
                 }),
-                SOME_SIZE,
+                UNSUPPORTED,
             ),
             (
                 offset(OffsetRefusal::SeamIncidence {
@@ -3196,12 +3246,12 @@ mod remedy_tests {
                 }),
                 None,
             ),
-            // the body built fails what the input did not: the kernel's fault
+            // the kernel's kind `Unsupported`, not a defect
             (
                 offset(OffsetRefusal::Unsound {
                     what: Unsoundness::GeometryUnchecked,
                 }),
-                REPORT,
+                UNSUPPORTED,
             ),
             (
                 offset(OffsetRefusal::Phrase {
