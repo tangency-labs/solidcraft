@@ -28,8 +28,8 @@
 // the fork's NaN-safe tests (`!(a > b)`) are kept as written
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 use crate::blend::fillet_executive::session::ball_regular::{
-    ball_law, ball_section_at, rolls_a_ball, section_symmetry, set_ball_radius, SectionSymmetry,
-    SymmetryDomains,
+    ball_law, ball_section_at, ball_section_from, rolls_a_ball, section_symmetry, set_ball_radius,
+    SectionSymmetry, SymmetryDomains,
 };
 use crate::blend::fillet_executive::session::SolverObject;
 use crate::blend::fillet_solver::p1::{FilletSurfaceGeneratorType, SeamDomain};
@@ -389,24 +389,24 @@ fn keeps_material_behind(
         (Some((rho, e1, e2, phi)), middle)
     };
     let zone = brep_zone_tol_3d(k, body, SmallTopoType::default());
-    // Fast path: classify region by ray fire first, skipping the boundary proximity solve
-    // whenever `middle` lies in a solid region. For any point strictly off the boundary,
-    // `do_boundary_intersections = false` runs the exact same ray fire as `true`; for a
-    // point on the boundary, `keeps_material_behind` returns `true` either way. If the ray
-    // fire fails or lands in a void region, fall back to full boundary+region classification.
-    let fast_solid =
-        match crate::error::ignored(cache.query.point_3d_classify(k, body, middle, zone, false))? {
-            Some(class) if class.point_class() == PointClassType::Region => {
-                if let Some(EntityRef::Region(region)) = class.object() {
-                    body.region(region)?.is_void() == 0
-                } else {
-                    false
+    // The middle in the part's material keeps material, and so does a middle on the part's
+    // boundary. The full classification first solves the point against every vertex, edge and
+    // face for the boundary (nearly all of this check's time on curved parts), and only off
+    // the boundary fires a ray for the region; that ray, fired alone, gives the same region.
+    // So a region in the material answers as the full classification would, on or off the
+    // boundary; any other answer (a void, a failed ray) is judged by the full classification.
+    match cache.query.point_3d_classify(k, body, middle, zone, false) {
+        Ok(fast) => {
+            if fast.point_class() == PointClassType::Region {
+                if let Some(EntityRef::Region(region)) = fast.object() {
+                    if body.region(region)?.is_void() == 0 {
+                        return Ok(true);
+                    }
                 }
             }
-            _ => false,
-        };
-    if fast_solid {
-        return Ok(true);
+        }
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => {}
     }
     let class = cache.query.point_3d_classify(k, body, middle, zone, true)?;
     if class.point_class() != PointClassType::Region {
@@ -547,11 +547,16 @@ struct Section {
     keeps: bool,
     /// `rdSetbackHere`: the distance from the edge to the first rail.
     setback: f64,
+    /// The distance from the edge's point to the ball's centre (not the fork's): which of two
+    /// sections in the station's plane is the band's own ([`keeps_material_nearest`]).
+    reach: f64,
 }
 
 /// The ball's section at the edge's `t` (`near` the guess): the solve, and the ball's
 /// centre and its two rails (on the base surfaces, or on their extensions past their
 /// domains, as the offsets evaluate them). `None` where the solve finds no section.
+/// `from_near`: solved from `near` alone ([`ball_section_from`]), not from the edge's point
+/// first ([`ball_section_at`]).
 fn section_points(
     k: &Kernel,
     target: &mut Brep,
@@ -559,53 +564,114 @@ fn section_points(
     edge_curve: &Curve,
     t: f64,
     near: Option<&TsectPnt>,
+    from_near: bool,
 ) -> Result<Option<(TsectPnt, [Point3; 3])>> {
-    let Some(pnt) = ball_section_at(k, target, solver, edge_curve, t, near, SeamDomain::Wrapped)?
-    else {
+    let solved = match (from_near, near) {
+        (false, _) => ball_section_at(k, target, solver, edge_curve, t, near, SeamDomain::Wrapped)?,
+        (true, Some(g)) => {
+            ball_section_from(k, target, solver, edge_curve, t, g, SeamDomain::Wrapped)?
+        }
+        (true, None) => None,
+    };
+    let Some(pnt) = solved else {
         return Ok(None);
     };
     let uvs = [pnt.uv_pos(SrfIndex::First), pnt.uv_pos(SrfIndex::Second)];
     let base = solver.base_mut();
     let mut at = [Point3::UNDEF; 3];
-    {
-        let slot = base
-            .surface_mut(0)?
-            .ok_or_else(|| null_defect(BALL_OFFSETS))?;
-        at[0] = slot.surface.surface.evaluate_point_extending(k, uvs[0])?;
-    }
     for (rail, uv) in uvs.into_iter().enumerate() {
         let slot = base
-            .surface(rail)?
+            .surface_mut(rail)?
             .ok_or_else(|| null_defect(BALL_OFFSETS))?;
-        let offset = &slot.surface.surface;
-        let p = offset.base_surface().evaluate_point(k, uv)?;
+        let offset = &mut slot.surface.surface;
+        let q = offset.evaluate_point_extending(k, uv)?;
+        if rail == 0 {
+            at[0] = q;
+        }
+        // Read each rail point where its offset read its base — wrapped across any periodic
+        // seam (`evaluated_uv`, #19679) and on the extension just made — so `|rail - centre| == R`
+        // holds instead of clamping raw wrapped UV onto the base domain boundary.
+        let at_uv = offset.evaluated_uv(k, uv)?;
+        let base_srf = offset.base_surface();
+        let p = offset
+            .with_extended_base_surface(|ext| ext.unwrap_or(base_srf).evaluate_point(k, at_uv))?;
         if let Some(dst) = at.get_mut(rail + 1) {
             *dst = p;
-        }
-        // a rail past its base surface's domain lies on its extension, as the offset
-        // evaluates it
-        if let Some(extended) = offset.extended_base_surface() {
-            if !offset
-                .base_surface()
-                .natural_uv_domain_with_nurb(k)?
-                .contains_point(uv, 0.0)
-                && extended
-                    .natural_uv_domain_with_nurb(k)?
-                    .contains_point(uv, 0.0)
-            {
-                let p = extended.evaluate_point(k, uv)?;
-                if let Some(dst) = at.get_mut(rail + 1) {
-                    *dst = p;
-                }
-            }
         }
     }
     Ok(Some((pnt, at)))
 }
 
+/// [`keeps`] judging material kept behind the section (`sm_KeepsMaterialBehind`), at a
+/// section that is the band's own (not the fork's, T-4812). The solve from the edge's point
+/// can converge on another section in the station's plane, a ball touching the faces' far
+/// extensions well away from the edge, which lies wholly outside the part and so reads as a
+/// cut. So where the section found takes all of the part between its rails, the section is
+/// solved again from `near` (the neighbouring station's section, or this station's at the
+/// last radius tried), and of the two the one whose centre lies nearer the edge's point is
+/// judged: the band's own section is the one continued along the edge from its neighbours,
+/// and a ball touching both faces near their common edge lies nearer it than one touching
+/// them far away. A section that cuts the part from either start keeps its verdict when the
+/// other is not nearer, so a real cut (the bridge over a slot, where every section near the
+/// edge lies outside the part) still cuts.
+#[allow(clippy::too_many_arguments)]
+fn keeps_material_nearest(
+    k: &Kernel,
+    target: &mut Brep,
+    cache: &mut BandCutCache,
+    solver: &mut SolverObject,
+    edge_curve: &Curve,
+    chord: bool,
+    own: f64,
+    t: f64,
+    trial: f64,
+    crossings: &mut PlaneCrossings,
+    near: &mut Option<TsectPnt>,
+) -> Result<Section> {
+    let previous = near.clone();
+    let first = keeps(
+        k,
+        target,
+        cache,
+        solver,
+        edge_curve,
+        chord,
+        own,
+        t,
+        trial,
+        Judge::KeepsMaterial(&mut *crossings),
+        near,
+        false,
+    )?;
+    if !first.found || first.keeps || previous.is_none() {
+        return Ok(first);
+    }
+    let mut continued = previous;
+    let other = keeps(
+        k,
+        target,
+        cache,
+        solver,
+        edge_curve,
+        chord,
+        own,
+        t,
+        trial,
+        Judge::KeepsMaterial(crossings),
+        &mut continued,
+        true,
+    )?;
+    if other.found && other.reach < first.reach {
+        *near = continued;
+        return Ok(other);
+    }
+    Ok(first)
+}
+
 /// The `Keeps` lambda of `BandCutsThePart`: at the edge's `t` with the ball's radius
 /// `trial` (0: the solver's own, restored to `own` after), whether material is kept behind
-/// the section; `near` is the guess, then this section if found.
+/// the section; `near` is the guess, then this section if found. `from_near`: the section
+/// solved from `near` alone ([`section_points`]).
 #[allow(clippy::too_many_arguments)]
 fn keeps(
     k: &Kernel,
@@ -619,16 +685,19 @@ fn keeps(
     trial: f64,
     judge: Judge<'_>,
     near: &mut Option<TsectPnt>,
+    from_near: bool,
 ) -> Result<Section> {
     let mut out = Section {
         found: false,
         keeps: true,
         setback: 0.0,
+        reach: 0.0,
     };
     if trial > 0.0 && !set_ball_radius(solver, trial)? {
         return Ok(out);
     }
-    let inputs: Option<SectionInputs> = if trial > 0.0 {
+    // a solve from `near` alone is asked only where a section seems to cut: not kept
+    let inputs: Option<SectionInputs> = if trial > 0.0 || from_near {
         None
     } else {
         let guess = near.as_ref().map(|g| {
@@ -652,7 +721,7 @@ fn keeps(
     let evaluated = if let Some(found) = cached {
         Ok(found)
     } else {
-        let solved = section_points(k, target, solver, edge_curve, t, near.as_ref());
+        let solved = section_points(k, target, solver, edge_curve, t, near.as_ref(), from_near);
         if let (Some(key), Ok(found)) = (inputs, &solved) {
             cache.sections.insert(key, found.clone());
         }
@@ -669,6 +738,7 @@ fn keeps(
     out.found = true;
     let p = edge_curve.evaluate_point(k, t)?;
     out.setback = p.distance(rail1);
+    out.reach = p.distance(centre);
     out.keeps = match judge {
         Judge::KeepsMaterial(crossings) => {
             keeps_material_behind(k, target, &*cache, centre, [rail1, rail2], chord, crossings)?
@@ -955,7 +1025,8 @@ impl ConcaveFill {
         }
         let ivl = edge::interval(target, edge_id)?;
         let t = ivl.evaluate(0.5);
-        let Some((_, [centre, rail0, rail1])) = section_points(k, target, solver, &curve, t, None)?
+        let Some((_, [centre, rail0, rail1])) =
+            section_points(k, target, solver, &curve, t, None, false)?
         else {
             return Ok(None);
         };
@@ -1517,16 +1588,49 @@ impl Band {
 ///
 /// # Errors
 /// Those of the topology queries, the section's solve and the evaluations.
+/// Looks up or solves the solver's section at `t` (at its own radius `own`, with no `near`
+/// guess), sharing `cache.sections` across [`SymmetricSection::try_new`] and
+/// [`band_with_events`] so the break-through check reuses the cut check's midpoint solve.
+#[allow(clippy::too_many_arguments)]
+fn cached_section_at_own_radius(
+    k: &Kernel,
+    target: &mut Brep,
+    cache: &mut BandCutCache,
+    solver: &mut SolverObject,
+    edge_curve: &Curve,
+    t: f64,
+    own: f64,
+) -> Result<Option<(TsectPnt, [Point3; 3])>> {
+    let base = solver.base();
+    let key: SectionInputs = (
+        base.edgeuse(0)?,
+        [
+            base.surface(0)?.map(|s| s.key),
+            base.surface(1)?.map(|s| s.key),
+        ],
+        t.to_bits(),
+        own.to_bits(),
+        None,
+    );
+    if let Some(found) = cache.sections.get(&key).cloned() {
+        return Ok(found);
+    }
+    let solved = section_points(k, target, solver, edge_curve, t, None, false)?;
+    cache.sections.insert(key, solved.clone());
+    Ok(solved)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn band_with_events(
     k: &Kernel,
     target: &mut Brep,
-    cache: &BandCutCache,
+    cache: &mut BandCutCache,
     solver: &mut SolverObject,
     curve: &Curve,
     ivl: &Extent1d,
     chord: bool,
     edge_id: crate::topology::EdgeId,
+    own: f64,
     tol: f64,
 ) -> Result<Option<(Band, Vec<f64>)>> {
     if !matches!(curve.kind(), CurveKind::Line(_)) {
@@ -1540,7 +1644,8 @@ fn band_with_events(
         }
     }
     let t = ivl.evaluate(0.5);
-    let Some((_, [centre, rail1, rail2])) = section_points(k, target, solver, curve, t, None)?
+    let Some((_, [centre, rail1, rail2])) =
+        cached_section_at_own_radius(k, target, cache, solver, curve, t, own)?
     else {
         return Ok(None);
     };
@@ -1948,18 +2053,22 @@ struct SymmetricSection {
 }
 
 impl SymmetricSection {
+    #[allow(clippy::too_many_arguments)]
     fn try_new(
         k: &Kernel,
         target: &mut Brep,
+        cache: &mut BandCutCache,
         solver: &mut SolverObject,
         curve: &Curve,
         ivl: &Extent1d,
+        own: f64,
     ) -> Result<Option<Self>> {
         let Some(sym) = section_symmetry(solver, curve, ivl)? else {
             return Ok(None);
         };
         let t_mid = ivl.evaluate(0.5);
-        let Some((pnt_mid, pts_mid)) = section_points(k, target, solver, curve, t_mid, None)?
+        let Some((pnt_mid, pts_mid)) =
+            cached_section_at_own_radius(k, target, cache, solver, curve, t_mid, own)?
         else {
             return Ok(None);
         };
@@ -2131,7 +2240,7 @@ pub(crate) fn band_sections(
         Some(c) => c,
         None => cache_slot.insert(BandCutCache::new(k, target)?),
     };
-    let sym_sec = SymmetricSection::try_new(k, target, solver, &curve, &ivl)?;
+    let sym_sec = SymmetricSection::try_new(k, target, cache, solver, &curve, &ivl, own)?;
 
     // each section: its parameter, plane crossings and section found near, and whether it keeps
     // material behind it (0), takes all of the part between the rails (1), or is not judged (2)
@@ -2139,6 +2248,7 @@ pub(crate) fn band_sections(
     let mut all_crossings: Vec<PlaneCrossings> = Vec::new();
     let mut nears: Vec<Option<TsectPnt>> = Vec::new();
     let mut states: Vec<u8> = Vec::new();
+    let mut reaches: Vec<f64> = Vec::new();
     let mut near: Option<TsectPnt> = None;
     for j in 0..STEPS {
         let t = ivl.evaluate((j as f64 + 0.5) / STEPS as f64);
@@ -2154,6 +2264,7 @@ pub(crate) fn band_sections(
             all_crossings.push(PlaneCrossings::new(point, tangent));
             nears.push(None);
             states.push(2);
+            reaches.push(0.0);
             continue;
         }
         let normal = tangent.unitize()?;
@@ -2171,9 +2282,10 @@ pub(crate) fn band_sections(
             all_crossings.push(crossings);
             nears.push(None);
             states.push(u8::from(!keeps_mat));
+            reaches.push(point.distance(centre));
             continue;
         }
-        let judged = keeps(
+        let judged = keeps_material_nearest(
             k,
             target,
             cache,
@@ -2183,7 +2295,7 @@ pub(crate) fn band_sections(
             own,
             t,
             0.0,
-            Judge::KeepsMaterial(&mut crossings),
+            &mut crossings,
             &mut near,
         )?;
         all_crossings.push(crossings);
@@ -2193,7 +2305,9 @@ pub(crate) fn band_sections(
         } else {
             2
         });
+        reaches.push(judged.reach);
     }
+    leave_foreign_sections_unjudged(&mut states, &reaches);
     let mut ends = [Point3::default(); 2];
     for (end, t) in ends.iter_mut().zip([ivl.min(), ivl.max()]) {
         *end = curve
@@ -2217,6 +2331,61 @@ pub(crate) fn band_sections(
         nears,
         states,
     }))
+}
+
+/// How many times farther from the edge's point than the band's sections either side of it a
+/// section's ball centre may lie and still be the band's own ([`leave_foreign_sections_unjudged`]).
+///
+/// Measured basis (T-4812's sliver rim, r 2 along an r 10 round over a spline wall, 32
+/// stations, 2026-12-07): along the edge the band's centres lie 4.75 to 7.47 from the edge,
+/// the largest step between neighbouring stations 1.19 times (6.27 next to 5.27); the
+/// foreign solutions lay 31.78 (Certify geometry on, station 26, neighbours 6.49 and 5.86)
+/// and 31.32 (the closed form, station 27, neighbours 6.17 and 5.57) out, 4.9 and 5.1 times
+/// the larger neighbour. A run through a bridge (`wr696_band_cuts`) is the band's
+/// own and lies as far out as the sections either side (ratio 1). Twice the larger neighbour
+/// sits between the two with room on both sides: a centre that moves continuously with the
+/// edge does not double its distance between stations 1/32 of the edge apart past both
+/// neighbours, unless the faces' angle closes to near tangent there, where the band's
+/// section is no cut to judge anyway (its rails run together).
+const FOREIGN_REACH: f64 = 2.0;
+
+/// Not the fork's (T-4812): a section that takes all of the part between its rails, but whose
+/// ball centre lies more than [`FOREIGN_REACH`] times as far from the edge's point as the
+/// centres of the nearest sections either side of it that keep material, is not the band's
+/// section there: it is a ball touching the faces' extensions far from the edge, another
+/// solution of the station's plane solve, which [`keeps_material_nearest`] could not leave by
+/// solving again from the neighbouring section. The band's section moves continuously along
+/// the edge (the ball rolls on both faces), so between stations 1/32 of the edge apart its
+/// centre's distance from the edge does not double past both neighbours; the station is left
+/// unjudged (`2`), as one whose section is not found. Its neighbours are those that keep
+/// material, so a run of such sections side by side is judged against the band either side
+/// of the run. A real cut keeps its run: a section that cuts through a bridge is the band's
+/// own, as far from the edge as the sections that keep material either side of it.
+fn leave_foreign_sections_unjudged(states: &mut [u8], reaches: &[f64]) {
+    let kept = |i: usize| states.get(i) == Some(&0);
+    let mut foreign: Vec<usize> = Vec::new();
+    for (i, (&state, &reach)) in states.iter().zip(reaches).enumerate() {
+        if state != 1 {
+            continue;
+        }
+        let before = (0..i).rev().find(|&j| kept(j)).and_then(|j| reaches.get(j));
+        let after = (i + 1..states.len())
+            .find(|&j| kept(j))
+            .and_then(|j| reaches.get(j));
+        let near = match (before, after) {
+            (Some(&a), Some(&b)) => smos_max(a, b),
+            (Some(&a), None) | (None, Some(&a)) => a,
+            (None, None) => continue,
+        };
+        if near > 0.0 && reach > FOREIGN_REACH * near {
+            foreign.push(i);
+        }
+    }
+    for i in foreign {
+        if let Some(s) = states.get_mut(i) {
+            *s = 2;
+        }
+    }
 }
 
 /// [`band_cuts_the_part`] from the blend's sections `s` ([`band_sections`]): the largest
@@ -2278,18 +2447,8 @@ pub(crate) fn band_cut_of(
             let (mut lo, mut hi, mut lo_setback) = (0.0_f64, radius, 0.0);
             let mut tr = 0.5 * radius;
             while tr > 1.0e-6 * radius {
-                let judged = keeps(
-                    k,
-                    target,
-                    cache,
-                    solver,
-                    curve,
-                    chord,
-                    own,
-                    t,
-                    tr,
-                    Judge::KeepsMaterial(crossings),
-                    &mut at,
+                let judged = keeps_material_nearest(
+                    k, target, cache, solver, curve, chord, own, t, tr, crossings, &mut at,
                 )?;
                 if judged.found && judged.keeps {
                     lo = tr;
@@ -2302,18 +2461,8 @@ pub(crate) fn band_cut_of(
             let mut i = 0;
             while i < BISECTIONS && lo > 0.0 {
                 let mid = 0.5 * (lo + hi);
-                let judged = keeps(
-                    k,
-                    target,
-                    cache,
-                    solver,
-                    curve,
-                    chord,
-                    own,
-                    t,
-                    mid,
-                    Judge::KeepsMaterial(crossings),
-                    &mut at,
+                let judged = keeps_material_nearest(
+                    k, target, cache, solver, curve, chord, own, t, mid, crossings, &mut at,
                 )?;
                 if judged.found && judged.keeps {
                     lo = mid;
@@ -2423,7 +2572,9 @@ pub(crate) fn band_breaks_through_the_part_cached(
         .map(|j| ivl.evaluate((j as f64 + 0.5) / STEPS as f64))
         .collect();
     let tol = target.tolerance();
-    let band = band_with_events(k, target, cache, solver, &curve, &ivl, chord, edge_id, tol)?;
+    let band = band_with_events(
+        k, target, cache, solver, &curve, &ivl, chord, edge_id, own, tol,
+    )?;
     match &band {
         Some((band, events)) => {
             let [sa, sb] = band.span;
@@ -2442,7 +2593,7 @@ pub(crate) fn band_breaks_through_the_part_cached(
     }
     let mut out: Option<BandCut> = None;
     let mut near: Option<TsectPnt> = None;
-    let sym_sec = SymmetricSection::try_new(k, target, solver, &curve, &ivl)?;
+    let sym_sec = SymmetricSection::try_new(k, target, cache, solver, &curve, &ivl, own)?;
     for t in stations {
         k.check_cancelled(OP)?;
         faces.usable.clear();
@@ -2478,11 +2629,35 @@ pub(crate) fn band_breaks_through_the_part_cached(
                 0.0,
                 Judge::StaysInside(&faces),
                 &mut near,
+                false,
             )?;
             judged.found && !judged.keeps
         };
         if !breaks_through {
             continue;
+        }
+        // a station whose section at the least radius found so far stays inside the part has
+        // its own largest no less (the radii that stay inside run from 0 up to it), so it
+        // cannot lower that least: its search is skipped
+        if let Some(least) = out.filter(|c| c.radius > 0.0) {
+            let mut probe = near.clone();
+            let s = keeps(
+                k,
+                target,
+                cache,
+                solver,
+                &curve,
+                chord,
+                own,
+                t,
+                least.radius,
+                Judge::StaysInside(&faces),
+                &mut probe,
+                false,
+            )?;
+            if s.found && s.keeps {
+                continue;
+            }
         }
         // the largest radius whose section here stays inside the part
         let mut at = near.clone();
@@ -2501,6 +2676,7 @@ pub(crate) fn band_breaks_through_the_part_cached(
                 tr,
                 Judge::StaysInside(&faces),
                 &mut at,
+                false,
             )?;
             if s.found && s.keeps {
                 lo = tr;
@@ -2525,6 +2701,7 @@ pub(crate) fn band_breaks_through_the_part_cached(
                 mid,
                 Judge::StaysInside(&faces),
                 &mut at,
+                false,
             )?;
             if s.found && s.keeps {
                 lo = mid;
@@ -2546,7 +2723,10 @@ pub(crate) fn band_breaks_through_the_part_cached(
 
 #[cfg(test)]
 mod tests {
-    use super::{least_on_arc, segment_enters_triangle, Band, ConcaveFill, SectionShape};
+    use super::{
+        least_on_arc, leave_foreign_sections_unjudged, segment_enters_triangle, Band, ConcaveFill,
+        SectionShape,
+    };
     use crate::math::det;
     use crate::math::{Point3, Vec3};
     use crate::topology::FaceId;
@@ -2686,5 +2866,60 @@ mod tests {
                 "{error:?}"
             );
         }
+    }
+
+    /// T-4812's sliver rim, rounded 2 on its edge along a round 10 (the reaches measured there,
+    /// to 0.01): 32 sections whose ball centres lie 4.75 to 7.47 from the edge, but the one at
+    /// station 26 solved to a ball touching the faces' extensions 31.8 away, wholly outside the
+    /// part. It is not the band's section: left unjudged, the band does not cut the part there.
+    #[test]
+    fn a_section_far_past_both_neighbours_is_not_judged_a_cut() {
+        let mut reaches = vec![
+            4.81, 4.87, 4.94, 5.03, 5.12, 5.21, 5.27, 5.29, 5.30, 5.28, 5.21, 5.10, 5.00, 4.94,
+            4.95, 5.05, 5.27, 5.66, 6.41, 6.05, 6.33, 6.59, 7.12, 6.78, 7.47, 6.49, 6.27, 5.86,
+            5.57, 6.27, 5.27, 4.75,
+        ];
+        reaches[26] = 31.78;
+        let mut states = vec![0_u8; 32];
+        states[26] = 1;
+        leave_foreign_sections_unjudged(&mut states, &reaches);
+        assert_eq!(states[26], 2);
+        assert!(states.iter().enumerate().all(|(i, &s)| i == 26 || s == 0));
+    }
+
+    /// Two foreign sections side by side are each judged against the sections that keep
+    /// material either side of the pair, not against each other.
+    #[test]
+    fn foreign_sections_side_by_side_are_judged_against_the_band_around_them() {
+        let mut reaches = vec![5.0; 8];
+        reaches[3] = 30.0;
+        reaches[4] = 29.0;
+        let mut states = vec![0_u8; 8];
+        states[3] = 1;
+        states[4] = 1;
+        leave_foreign_sections_unjudged(&mut states, &reaches);
+        assert_eq!(states, vec![0, 0, 0, 2, 2, 0, 0, 0]);
+    }
+
+    /// A real cut stays a cut: the run of sections through a bridge (the round r 9 of
+    /// `wr696_band_cuts`) is the band's own, its ball centres as far from the edge as those of
+    /// the sections that keep material either side; so is a section whose centre is somewhat
+    /// farther (under twice), and one at an end with no section kept beyond it.
+    #[test]
+    fn a_cutting_run_as_far_out_as_its_neighbours_stays_a_cut() {
+        let reaches = vec![12.7; 8];
+        let mut states = vec![0, 0, 1, 1, 1, 0, 0, 1];
+        let before = states.clone();
+        leave_foreign_sections_unjudged(&mut states, &reaches);
+        assert_eq!(states, before);
+        let mut reaches = vec![5.0; 6];
+        reaches[2] = 9.9;
+        let mut states = vec![0, 0, 1, 0, 0, 0];
+        leave_foreign_sections_unjudged(&mut states, &reaches);
+        assert_eq!(states[2], 1);
+        // no section keeps material: nothing to judge the run against
+        let mut states = vec![1_u8; 4];
+        leave_foreign_sections_unjudged(&mut states, &[5.0, 50.0, 5.0, 5.0]);
+        assert_eq!(states, vec![1; 4]);
     }
 }
