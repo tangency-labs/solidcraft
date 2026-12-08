@@ -470,6 +470,9 @@ fn make_unless(key: &str, stopped: &dyn Fn() -> bool) -> Made {
             s.mark_saved();
             ok
         }),
+        // A recent STEP file that may need more memory than the machine can spare is not imported
+        // for its picture: Home's card shows its placeholder, and opening it stays the person's choice (#28021).
+        None if too_big_for_a_picture(key) => false,
         None => s.execute("doc.open", &serde_json::json!({ "path": key })).is_ok(),
     };
     if !built || stopped() {
@@ -484,6 +487,12 @@ fn make_unless(key: &str, stopped: &dyn Fn() -> bool) -> Made {
         None => remember_file(&s, key),
     };
     (key.to_string(), img, sample.map(|_| s))
+}
+
+/// A file Home must not import just to draw its card: a STEP file the machine may not have the
+/// memory to read ([`solidcraft_engine::io::limits::memory_short`]). The same file still opens when asked for.
+fn too_big_for_a_picture(key: &str) -> bool {
+    solidcraft_engine::io::vfs::len(key).ok().and_then(|size| solidcraft_engine::io::limits::memory_short(key, size)).is_some()
 }
 
 /// Send every readable picture before starting any cold model work. A portable picture in a
