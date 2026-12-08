@@ -23,7 +23,10 @@ impl Default for Aabb2 {
 
 impl Aabb2 {
     /// The box that holds nothing.
-    pub const EMPTY: Aabb2 = Aabb2 { min: Vec2::new(f64::INFINITY, f64::INFINITY), max: Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY) };
+    pub const EMPTY: Aabb2 = Aabb2 {
+        min: Vec2::new(f64::INFINITY, f64::INFINITY),
+        max: Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+    };
     /// Whether it holds nothing.
     pub fn is_empty(&self) -> bool {
         !(self.min.x <= self.max.x && self.min.y <= self.max.y)
@@ -44,15 +47,26 @@ impl Aabb2 {
         if o.is_empty() {
             return *self;
         }
-        Aabb2 { min: Vec2::new(self.min.x.min(o.min.x), self.min.y.min(o.min.y)), max: Vec2::new(self.max.x.max(o.max.x), self.max.y.max(o.max.y)) }
+        Aabb2 {
+            min: Vec2::new(self.min.x.min(o.min.x), self.min.y.min(o.min.y)),
+            max: Vec2::new(self.max.x.max(o.max.x), self.max.y.max(o.max.y)),
+        }
     }
     /// Its middle; the origin for an empty box.
     pub fn center(&self) -> Vec2 {
-        if self.is_empty() { Vec2::ZERO } else { (self.min + self.max) * 0.5 }
+        if self.is_empty() {
+            Vec2::ZERO
+        } else {
+            (self.min + self.max) * 0.5
+        }
     }
     /// Its sides, nothing for an empty box.
     pub fn size(&self) -> Vec2 {
-        if self.is_empty() { Vec2::ZERO } else { self.max - self.min }
+        if self.is_empty() {
+            Vec2::ZERO
+        } else {
+            self.max - self.min
+        }
     }
     /// The length of its diagonal.
     pub fn diagonal(&self) -> f64 {
@@ -65,7 +79,10 @@ impl Aabb2 {
             return *self;
         }
         let d = Vec2::new(by, by);
-        Aabb2 { min: self.min - d, max: self.max + d }
+        Aabb2 {
+            min: self.min - d,
+            max: self.max + d,
+        }
     }
     /// Whether `p` lies in the box, its sides included (never in an empty box, never for NaN).
     pub fn contains(&self, p: Vec2) -> bool {
@@ -74,11 +91,17 @@ impl Aabb2 {
     /// The box both hold: empty when they do not meet.
     #[must_use]
     pub fn intersection(&self, o: &Aabb2) -> Aabb2 {
-        Aabb2 { min: Vec2::new(self.min.x.max(o.min.x), self.min.y.max(o.min.y)), max: Vec2::new(self.max.x.min(o.max.x), self.max.y.min(o.max.y)) }
+        Aabb2 {
+            min: Vec2::new(self.min.x.max(o.min.x), self.min.y.max(o.min.y)),
+            max: Vec2::new(self.max.x.min(o.max.x), self.max.y.min(o.max.y)),
+        }
     }
     /// Whether the two boxes share a point (never when either is empty).
     pub fn meets(&self, o: &Aabb2) -> bool {
-        self.min.x <= o.max.x && o.min.x <= self.max.x && self.min.y <= o.max.y && o.min.y <= self.max.y
+        self.min.x <= o.max.x
+            && o.min.x <= self.max.x
+            && self.min.y <= o.max.y
+            && o.min.y <= self.max.y
     }
     /// Whether the two boxes share some area, not only an edge or a corner (never when either is
     /// empty).
@@ -88,7 +111,10 @@ impl Aabb2 {
     /// Where `p` sits in the box: (0, 0) at `min`, (1, 1) at `max`, each side taken as at least
     /// 1e-9 long so a flat box still divides.
     pub fn relative(&self, p: Vec2) -> Vec2 {
-        Vec2::new((p.x - self.min.x) / (self.max.x - self.min.x).max(1e-9), (p.y - self.min.y) / (self.max.y - self.min.y).max(1e-9))
+        Vec2::new(
+            (p.x - self.min.x) / (self.max.x - self.min.x).max(1e-9),
+            (p.y - self.min.y) / (self.max.y - self.min.y).max(1e-9),
+        )
     }
 }
 
@@ -115,16 +141,43 @@ mod tests {
 
     #[test]
     fn a_box_from_points_holds_them_and_grows() {
-        let b: Aabb2 = [Vec2::new(1.0, 2.0), Vec2::new(-1.0, 0.0), Vec2::new(f64::INFINITY, 0.0)].into_iter().collect();
-        assert_eq!((b.min, b.max), (Vec2::new(-1.0, 0.0), Vec2::new(1.0, 2.0)), "the infinite point is skipped");
-        assert!(b.contains(Vec2::new(0.0, 1.0)) && !b.contains(Vec2::new(0.0, 3.0)) && !b.contains(Vec2::new(f64::NAN, 1.0)));
+        let b: Aabb2 = [
+            Vec2::new(1.0, 2.0),
+            Vec2::new(-1.0, 0.0),
+            Vec2::new(f64::INFINITY, 0.0),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            (b.min, b.max),
+            (Vec2::new(-1.0, 0.0), Vec2::new(1.0, 2.0)),
+            "the infinite point is skipped"
+        );
+        assert!(
+            b.contains(Vec2::new(0.0, 1.0))
+                && !b.contains(Vec2::new(0.0, 3.0))
+                && !b.contains(Vec2::new(f64::NAN, 1.0))
+        );
         assert!(b.inflated(1.0).contains(Vec2::new(0.0, 3.0)));
         assert!(Aabb2::EMPTY.inflated(1e9).is_empty() && !Aabb2::EMPTY.contains(Vec2::ZERO));
-        let far = Aabb2 { min: Vec2::new(2.0, 0.0), max: Vec2::new(3.0, 1.0) };
+        let far = Aabb2 {
+            min: Vec2::new(2.0, 0.0),
+            max: Vec2::new(3.0, 1.0),
+        };
         assert!(!b.meets(&far) && b.inflated(1.0).meets(&far) && !b.meets(&Aabb2::EMPTY));
-        let beside = Aabb2 { min: Vec2::new(1.0, 0.0), max: Vec2::new(2.0, 2.0) };
-        assert!(b.meets(&beside) && !b.overlaps(&beside), "an edge shared is no overlap");
-        assert!(b.inflated(0.5).overlaps(&beside) && !b.overlaps(&Aabb2::EMPTY) && !Aabb2::EMPTY.overlaps(&b));
+        let beside = Aabb2 {
+            min: Vec2::new(1.0, 0.0),
+            max: Vec2::new(2.0, 2.0),
+        };
+        assert!(
+            b.meets(&beside) && !b.overlaps(&beside),
+            "an edge shared is no overlap"
+        );
+        assert!(
+            b.inflated(0.5).overlaps(&beside)
+                && !b.overlaps(&Aabb2::EMPTY)
+                && !Aabb2::EMPTY.overlaps(&b)
+        );
         assert_eq!(b.union(&far).max, Vec2::new(3.0, 2.0));
         assert_eq!(b.relative(Vec2::new(0.0, 1.0)), Vec2::new(0.5, 0.5));
     }
