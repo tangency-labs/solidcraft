@@ -81,6 +81,7 @@
 //! - `N_SrfIsFlatCheap` leaves its outputs unwritten when `N_PlanePtNormalToImplicit`
 //!   fails; [`Surface::is_flat_cheap`] returns only the error then.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::error::{nurbs::NurbsFailure, Result, SolidError};
@@ -446,6 +447,18 @@ impl Surface {
     #[must_use]
     pub fn cpts(&self) -> Vec<Vec<CPoint>> {
         self.rows().map(<[CPoint]>::to_vec).collect()
+    }
+
+    /// The control net in use, the same `(n+1) x (m+1)` rows as [`Surface::cpts`]:
+    /// borrowed from the storage when its rows in use hold exactly `m + 1` points (the
+    /// usual case), copied otherwise.
+    #[must_use]
+    pub(crate) fn cpts_borrowed(&self) -> Cow<'_, [Vec<CPoint>]> {
+        let width = self.m.saturating_add(1);
+        match self.net.get(..=self.n) {
+            Some(rows) if rows.iter().all(|row| row.len() == width) => Cow::Borrowed(rows),
+            _ => Cow::Owned(self.cpts()),
+        }
     }
 
     /// Moves control points by fractions of one displacement (not upstream): each
