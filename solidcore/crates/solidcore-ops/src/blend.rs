@@ -584,6 +584,8 @@ pub enum Refusal {
         at: Option<[f64; 3]>,
         /// Whether a setback of `least` builds the corner.
         builds: bool,
+        /// [`Error::SetbackTooShort::rails_cross`].
+        rails_cross: Option<f64>,
     },
     /// [`Error::NoRoom`]: larger than its faces allow, unsized.
     NoRoom,
@@ -619,11 +621,13 @@ impl From<Refusal> for Error {
                 least,
                 at,
                 builds,
+                rails_cross,
             } => Error::SetbackTooShort {
                 vertex,
                 least,
                 at,
                 builds,
+                rails_cross,
             },
             Refusal::NoRoom => Error::NoRoom,
             Refusal::CornerUnsupported { why, at } => Error::CornerUnsupported { why, at },
@@ -727,6 +731,7 @@ fn session_refusal_in(
             least,
             at: info.location.map(|p| [p.x, p.y, p.z]),
             builds: fill && !call.patches,
+            rails_cross: (why == SetbackTooShortWhy::RailsCross).then_some(least),
         };
         return Ok(SessionRefusal {
             refusal,
@@ -1821,7 +1826,7 @@ fn separated_end_passes(
     groups.build(k, b, pass_group).map(Some)
 }
 
-/// Chamfers whose Ends meet across an unblended edge, built in the kernel's two passes
+/// Chamfers whose Ends meet across an unblended edge, built in the kernel's passes
 /// ([`solidcore::blend::blend_corner::crossing_ends`]), each the ordinary chamfer pass;
 /// `None` where the kernel plans no passes.
 fn crossing_end_passes(
@@ -1834,7 +1839,8 @@ fn crossing_end_passes(
     contract: Contract,
     trim: &ConcaveTrim,
 ) -> solidcore::Result<Option<Result<()>>> {
-    let CrossingEndPlan::Passes(passes) = crossing_end_plan(k, b, picked, sizes)? else {
+    let facet = chamfer_corner == ChamferCorner::Facet;
+    let CrossingEndPlan::Passes(passes) = crossing_end_plan(k, b, picked, sizes, facet)? else {
         return Ok(None);
     };
     let pass_group = |k: &mut Kernel, b: &mut Brep, edges: &[EdgeId], sizes: &[f64]| {
@@ -4514,7 +4520,7 @@ fn blend_on_body_inner(
         Blend::Curvature => |s| Section::Curvature(s),
         Blend::Chord => |s| Section::Chord(s),
         Blend::Chamfer => {
-            // chamfers whose Ends meet across an unblended edge: two passes (#17026)
+            // chamfers whose Ends meet across an unblended edge: in passes (#17026)
             if let Some(made) = crossing_end_passes(
                 k,
                 b,

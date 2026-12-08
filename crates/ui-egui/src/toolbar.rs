@@ -3463,6 +3463,17 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         app.viewport.key_hold = None;
         return;
     }
+    // A modal card such as "Save changes?" has the keyboard: its arrows, Enter and Escape, and its
+    // buttons' first letters when that preference is on. No shortcut reaches the design behind it,
+    // and none takes a letter's text the card answers to (S was Search Commands, not Save).
+    if ui_kit::Container::modal_input_blocked(ctx) {
+        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            app.escape_owner = Some(crate::EscapeOwner::Overlay);
+        }
+        app.last_escape = None;
+        app.viewport.key_hold = None;
+        return;
+    }
     if crate::view_window_drag::keyboard_active(app, ctx) {
         return;
     }

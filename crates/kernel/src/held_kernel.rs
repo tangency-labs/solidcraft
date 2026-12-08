@@ -148,13 +148,29 @@ pub fn install_with(compiled: Vec<Arc<dyn HeldKernel>>, kernel: Option<&str>, ro
 /// ([`solidcraft_kernel_api::asked::fell_back`]). `Some(Err(..))` when the kernel did not make it
 /// and the run refuses solidcore's answer instead ([`Fallback::Refuse`],
 /// [`crate::KernelError::Refused`]).
-///
-/// The adapter keeps the same ask for the operations whose choice it still makes (its `route/`
-/// and the operations that ask mid-way), until those move up here too.
 #[cfg(feature = "solidcore")]
 pub(crate) fn ask<T>(
     what: &str,
     ask: impl FnOnce(&dyn HeldKernel) -> Option<Result<T, solidcraft_kernel_api::BackendError>>,
+) -> Option<crate::Result<T>> {
+    asked(what, ask, true)
+}
+
+/// The body the kernel registered as `kernel` stored as `stored`, held by it again: `None` when
+/// no such kernel is asked, or it refuses the bytes or fails (logged, counted). Never refused for
+/// the run's fallback policy: a miss is a cache miss, and the design replays.
+#[cfg(feature = "solidcore")]
+pub(crate) fn restore(kernel: &str, stored: &solidcraft_kernel_api::StoredBody) -> Option<Arc<dyn solidcraft_kernel_api::HeldBody>> {
+    let ask = |k: &dyn HeldKernel| if k.backend().0 == kernel { k.restore(stored) } else { None };
+    asked("restore a stored body", ask, false).and_then(crate::Result::ok)
+}
+
+/// [`ask`], refusing solidcore's answer under [`Fallback::Refuse`] only when `may_refuse`.
+#[cfg(feature = "solidcore")]
+fn asked<T>(
+    what: &str,
+    ask: impl FnOnce(&dyn HeldKernel) -> Option<Result<T, solidcraft_kernel_api::BackendError>>,
+    may_refuse: bool,
 ) -> Option<crate::Result<T>> {
     use solidcraft_kernel_api::asked::{Outcome, counted};
     let kernel = solidcraft_kernel_api::asked::active_for(what)?;
@@ -179,7 +195,7 @@ pub(crate) fn ask<T>(
             format!("failed ({e})")
         }
     };
-    (fallback() == Fallback::Refuse).then(|| Err(crate::KernelError::Refused { op: what.to_owned(), kernel: name.to_owned(), why }))
+    (may_refuse && fallback() == Fallback::Refuse).then(|| Err(crate::KernelError::Refused { op: what.to_owned(), kernel: name.to_owned(), why }))
 }
 
 /// Whether the kernel the route asks for operation `what` holds every body of `bodies`, so it
