@@ -798,8 +798,8 @@ impl core::fmt::Debug for Origin {
 ///
 /// Build one with [`Failure::new`] and its `at` and `caused_by` methods, then make it a
 /// [`SolidError`] with [`Failure::into_error`]. Its message is
-/// `"{operation}: {reason}"`, followed by the site and the fit when known and
-/// `"; caused by {cause}"` when it keeps the error of the stage it comes from, then
+/// `"{operation}: {reason}"`, followed by the site and the fit (or that no size builds) when
+/// known and `"; caused by {cause}"` when it keeps the error of the stage it comes from, then
 /// `"; {what}: {retry}"` when a retry that ran after it was refused too ([`Failure::retry`]).
 /// The cause is also its [`std::error::Error::source`].
 ///
@@ -823,7 +823,8 @@ pub struct Failure {
     pub fit: Option<Fit>,
     /// What the check sizes, where it found that no size builds (then `fit` is `None`): a
     /// weld bead's leg on a face narrower than the smallest leg the body builds, a sagitta
-    /// whose bound is not above 0. Set by [`Failure::with_fit`] and [`Failure::set_fit`] from
+    /// whose bound is not above 0, a fillet corner's radius whose join rail's margin leaves
+    /// none. Set by [`Failure::with_fit`] and [`Failure::set_fit`] from
     /// a fit that names no size.
     pub none_builds: Option<FitMeasure>,
     /// The error of the stage this failure comes from, kept where a caller reports a

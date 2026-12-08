@@ -94,7 +94,8 @@ impl From<FitKind> for FitMeasure {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct Fit<E> {
-    /// The size, finite and positive.
+    /// The size: one that builds where it is finite and positive ([`Fit::names_a_size`]); a
+    /// refusal keeps no other as its fit.
     pub size: f64,
     /// What it sizes.
     pub measure: FitMeasure,

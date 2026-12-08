@@ -781,8 +781,12 @@ pub fn beads_apart(
     frames.iter().map(|f| f.sweep(k, 0.0, f.length)).collect()
 }
 
-/// The sagitta that fits, where `refused` is a refusal with one.
+/// The sagitta that fits, where `refused` is a refusal with one, and 0 where it found that no
+/// sagitta builds ([`crate::error::Failure::none_builds`]): none fits below it.
 fn sagitta_fit_of(refused: &SolidError) -> Option<f64> {
+    if refused.none_builds() == Some(FitMeasure::Sagitta) {
+        return Some(0.0);
+    }
     refused
         .fit()
         .filter(|f| matches!(f.measure, FitMeasure::Sagitta))
@@ -2311,7 +2315,8 @@ fn carried_beads(
 /// parameters.
 type JointBlend = ([f64; 2], crate::blend::foot_blend::FootBlend, Vec<[f64; 2]>);
 
-/// `refused` as it is, unless it names a sagitta that fits and, at that sagitta, a span of
+/// `refused` as it is, unless it names a sagitta that fits (0 where no sagitta builds,
+/// [`sagitta_fit_of`]) and, at that sagitta, a span of
 /// one of `joints` (each its legs, foot blend and spans as leader parameters) is too short
 /// for its shaped `ends`: then that span's refusal, the one a retry at the fit would meet, in
 /// its place (#23931). An end's zone is the bead's height (a taper) or reach (a rounded end),
@@ -2327,13 +2332,10 @@ fn ends_at_sagitta_fit(
     if ends == [BeadEnd::Square; 2] {
         return refused;
     }
-    let Some(fit) = refused
-        .fit()
-        .filter(|f| matches!(f.measure, FitMeasure::Sagitta))
-    else {
+    let Some(fit) = sagitta_fit_of(&refused) else {
         return refused;
     };
-    let at = fit.size.copysign(sagitta);
+    let at = fit.copysign(sagitta);
     for (legs, blend, params) in joints {
         if let Err(short) = blend.ends_fit(k, *legs, at, params, ends) {
             return short;
@@ -4104,12 +4106,9 @@ mod tests {
         }
         let below = f64::from_bits(1.5f64.to_bits() - 1);
         assert_eq!(sagitta_fit_of(&sagitta_refusal(edge, 1.5)), Some(below));
-        let no_leg = Failure::new(
-            OP,
-            BlendFailure::NoRoom(super::NoRoomReason::NoToeAtLeg),
-        )
-        .with_fit(Fit::closed(0.0, FitMeasure::Leg, Bound::AtMost, None))
-        .into_error();
+        let no_leg = Failure::new(OP, BlendFailure::NoRoom(super::NoRoomReason::NoToeAtLeg))
+            .with_fit(Fit::closed(0.0, FitMeasure::Leg, Bound::AtMost, None))
+            .into_error();
         let kept = no_leg_below_resolution(1e-6, no_leg);
         assert_eq!((kept.fit(), kept.none_builds()), (None, None));
     }
