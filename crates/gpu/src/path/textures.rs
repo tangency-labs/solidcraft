@@ -116,6 +116,44 @@ fn pixels(
     shared.insert(map.identity(), record);
     Ok(record)
 }
+/// Content identity of the packed buffer [`flatten`] builds for these inputs: every field it reads
+/// (map content digests and roles, frames, strengths, filtering policy, body count) and the rebase
+/// origin its frames are relative to. The packed bytes are a pure function of it, so equal keys
+/// may share one device buffer. Hashes descriptors only, never pixels.
+pub(super) fn cache_key(resources: &RuntimeTextures, body_count: usize, origin: Vec3) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for value in [origin.x, origin.y, origin.z] {
+        hasher.update(value.to_bits().to_le_bytes());
+    }
+    for binding in resources.bindings() {
+        let frame = [binding.frame.origin, binding.frame.u, binding.frame.v];
+        for value in frame.into_iter().flatten().chain([binding.normal_strength]) {
+            hasher.update(value.to_bits().to_le_bytes());
+        }
+    }
+    hasher.update((body_count as u64).to_le_bytes());
+    hasher.update([u8::from(resources.filtering())]);
+    hasher.update((resources.bindings().len() as u64).to_le_bytes());
+    for binding in resources.bindings() {
+        hasher.update((binding.body_index as u64).to_le_bytes());
+        hasher.update([u8::from(binding.flip_v), u8::from(binding.base_color_mode == BaseColorMode::Replace)]);
+        for map in [&binding.base_color, &binding.normal, &binding.roughness, &binding.metallic] {
+            match map {
+                None => hasher.update([0u8]),
+                Some(map) => {
+                    let (digest, role) = map.identity();
+                    hasher.update([1u8, role]);
+                    hasher.update(digest);
+                    for extent in map.dimensions() {
+                        hasher.update(extent.to_le_bytes());
+                    }
+                }
+            }
+        }
+    }
+    hasher.finalize().into()
+}
 pub(super) fn flatten(resources: Option<&RuntimeTextures>, body_count: usize, origin: Vec3, cancel: &CancelToken) -> Result<Vec<u8>> {
     let Some(resources) = resources else {
         return Ok(vec![0; 16]);
@@ -135,7 +173,7 @@ pub(super) fn flatten(resources: Option<&RuntimeTextures>, body_count: usize, or
         write_word(&mut bytes, 4 + binding.body_index + 1, record as u32)?;
         let delta = vector(binding.frame.origin) - origin;
         if [delta.x, delta.y, delta.z].iter().any(|v| v.abs() > 1e7) {
-            return Err(JobError::new(ErrorCode::InvalidScene, "texture frame must be within 1e7 mm of camera target"));
+            return Err(JobError::new(ErrorCode::InvalidScene, "texture frame must be within 1e7 mm of the scene centre (rebase origin)"));
         }
         let u = vector(binding.frame.u);
         let v = vector(binding.frame.v);

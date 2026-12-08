@@ -45,6 +45,13 @@ impl Identity {
     }
 }
 
+/// The picture a live job published: an encoded PNG, or the raw RGBA8 of the GPU display resolve.
+#[derive(Clone, Copy)]
+enum Pixels<'a> {
+    Png(&'a [u8]),
+    Rgba8(&'a [u8]),
+}
+
 struct OwnedJob {
     // Keep the scratch session alive: dropping its Jobs cancels its live handles.
     _owner: Session,
@@ -168,7 +175,7 @@ impl State {
                 super::captured_image_limits(&status.request)
             };
             let current = self.picture.as_ref().filter(|picture| picture.generation == job.generation && picture.job == job.handle.id());
-            let load = |info: &solidcraft_engine::render::job::FrameInfo, png: &[u8], sequence, samples, complete, adaptive| {
+            let load = |info: &solidcraft_engine::render::job::FrameInfo, pixels: Pixels, sequence, samples, complete, adaptive| {
                 if info.job != job.handle.id()
                     || info.scene_generation != job.revision
                     || info.executor != status.resolved.executor
@@ -176,7 +183,21 @@ impl State {
                 {
                     return Err(tr!("render.error_provisional_identity").to_string());
                 }
-                let image = super::decode_render_image(png, info.width, info.height, limits, ctx.input(|i| i.max_texture_side))?;
+                let max_side = ctx.input(|i| i.max_texture_side);
+                let image = match pixels {
+                    Pixels::Png(png) => super::decode_render_image(png, info.width, info.height, limits, max_side)?,
+                    Pixels::Rgba8(rgba) => super::raw_render_image(rgba, info.width, info.height, limits, max_side)?,
+                };
+                // One texture serves the whole job: later passes replace its pixels in place instead
+                // of allocating, uploading and freeing a new texture on every preview.
+                let texture = match current {
+                    Some(picture) => {
+                        let mut texture = picture.texture.clone();
+                        texture.set(image, egui::TextureOptions::LINEAR);
+                        texture
+                    }
+                    None => ctx.load_texture("sc_render_live", image, egui::TextureOptions::LINEAR),
+                };
                 Ok(Picture {
                     generation: job.generation,
                     camera: status.request.camera,
@@ -188,7 +209,7 @@ impl State {
                     executor: info.executor.clone(),
                     scene_generation: info.scene_generation,
                     size: [info.width, info.height],
-                    texture: ctx.load_texture("sc_render_live", image, egui::TextureOptions::LINEAR),
+                    texture,
                 })
             };
             if let Some(frame) = job.handle.frame().map_err(|e| e.to_string())? {
@@ -196,7 +217,8 @@ impl State {
                     return Ok(None);
                 }
                 let adaptive = super::captured_adaptive_preview(&status, job.target)?;
-                return load(&frame.info, frame.png(), current.map_or(1, |picture| picture.sequence), job.target, true, adaptive).map(Some);
+                return load(&frame.info, Pixels::Png(frame.png()), current.map_or(1, |picture| picture.sequence), job.target, true, adaptive)
+                    .map(Some);
             }
             if let Some(preview) = job.handle.preview().map_err(|e| e.to_string())? {
                 if current.is_some_and(|picture| picture.sequence >= preview.info.frame_sequence) {
@@ -210,8 +232,9 @@ impl State {
                 {
                     return Err(tr!("render.error_provisional_identity").into());
                 }
-                return load(&preview.info.frame, preview.png(), preview.info.frame_sequence, preview.info.samples_per_pixel, false, adaptive)
-                    .map(Some);
+                // The live GPU job publishes raw RGBA8; any other producer a PNG.
+                let pixels = preview.rgba8().map_or_else(|| Pixels::Png(preview.png()), Pixels::Rgba8);
+                return load(&preview.info.frame, pixels, preview.info.frame_sequence, preview.info.samples_per_pixel, false, adaptive).map(Some);
             }
             if let Some(reason) = status.preview_unavailable_reason {
                 return Err(reason.into());
@@ -364,6 +387,8 @@ fn capture(app: &SolveApp, identity: &Identity, generation: u64) -> Result<Pendi
                 if stop.load(Ordering::Acquire) {
                     return Err(tr!("render.live.stopped").to_string());
                 }
+                // This private session only serves the viewport: its previews skip PNG encoding.
+                owner.set_render_live_preview(true);
                 let reply = owner.execute("render.start", &request).map_err(|e| e.to_string())?;
                 let id = serde_json::from_value(reply["job"].clone()).map_err(|e| format!("{e}"))?;
                 let handle = owner.render_job_handle(id).map_err(|e| e.to_string())?;

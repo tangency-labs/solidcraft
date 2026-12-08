@@ -91,6 +91,21 @@ fn triangle(index: u32) -> Triangle {
     if has_model {glass=vector_at(material+20u);}
     return Triangle(vector_at(a),vector_at(b),vector_at(c),vector_at(a+4u),vector_at(b+4u),vector_at(c+4u),vector_at(material),vector_at(material+4u),vector_at(material+8u),vector_at(material+12u),vector_at(material+16u),glass,vec4<f32>(0.0,0.0,0.0,1.0));
 }
+// The BVH walks test candidates on positions alone: three vec4 loads (48 bytes) instead of the
+// twelve (192 bytes) of `triangle`, which only the hit needs, once, after the walk. A candidate's
+// material words are read singly, and only after it passes the intersection test.
+struct Corners { p0: vec3<f32>, p1: vec3<f32>, p2: vec3<f32> };
+fn triangle_corners(index: u32) -> Corners {
+    let word = 4u+index*4u;
+    let vertices = geometry[1];
+    return Corners(vector_at(vertices+geometry[word]*8u).xyz,vector_at(vertices+geometry[word+1u]*8u).xyz,vector_at(vertices+geometry[word+2u]*8u).xyz);
+}
+// One word of a triangle's material record, as the float `triangle` would read it: base.w is
+// word 3, parameters.w 7, optics.w 11 and coat.w 15.
+fn material_scalar(index: u32, offset: u32) -> f32 {
+    let has_model=(geometry[2]&0x80000000u)!=0u;
+    return bitcast<f32>(geometry[(geometry[2]&0x3fffffffu)+geometry[4u+index*4u+3u]*select(20u,24u,has_model)+offset]);
+}
 
 // Exact s/p power reflectance and transmitted cosine; -1 denotes TIR.
 fn dielectric(c: f32, ni: f32, nt: f32) -> vec3<f32> {
@@ -383,29 +398,43 @@ fn ray_segment_precise(o: vec3<f32>, o_low: vec3<f32>, previous: vec3<f32>, prev
 
 // Explicit parallel slab handling avoids 0*infinity/NaN at box boundaries.
 // Returns the entry distance into the padded box within [0, limit], or -1.
+// A ray's slab constants, computed once per ray: its reciprocal direction, and the axes it is
+// parallel to (|d| < 1e-20), whose reciprocal is a placeholder 1 that is never used.
+struct Slab { inverse: vec3<f32>, parallel: vec3<bool> };
+fn slab(d: vec3<f32>) -> Slab {
+    let parallel = abs(d) < vec3<f32>(1e-20);
+    return Slab(vec3<f32>(1.0)/select(d,vec3<f32>(1.0),parallel),parallel);
+}
+// All three slabs at once, without a branch: a parallel axis constrains nothing (its near
+// distance is the initial 0 and its far distance the initial limit) unless the origin lies outside
+// its padded bounds, which rejects the box.
+fn box_entry_slab(node: Node, o: vec3<f32>, s: Slab, limit: f32, pad: f32) -> f32 {
+    let lo = node.lo-vec3<f32>(pad);
+    let hi = node.hi+vec3<f32>(pad);
+    let a = (lo-o)*s.inverse;
+    let b = (hi-o)*s.inverse;
+    let near_axes = select(min(a,b),vec3<f32>(0.0),s.parallel);
+    let far_axes = select(max(a,b),vec3<f32>(limit),s.parallel);
+    let near = max(max(near_axes.x,near_axes.y),max(near_axes.z,0.0));
+    let far = min(min(far_axes.x,far_axes.y),min(far_axes.z,limit));
+    let outside = any(s.parallel & ((o < lo) | (o > hi)));
+    return select(-1.0,near,(far >= near) & !outside);
+}
 fn box_entry_padded(node: Node, o: vec3<f32>, d: vec3<f32>, limit: f32, pad: f32) -> f32 {
-    var near = 0.0;
-    var far = limit;
-    for (var k = 0u; k < 3u; k += 1u) {
-        if abs(d[k]) < 1e-20 {
-            if o[k] < node.lo[k]-pad || o[k] > node.hi[k]+pad { return -1.0; }
-        } else {
-            let a = (node.lo[k]-pad-o[k])/d[k];
-            let b = (node.hi[k]+pad-o[k])/d[k];
-            near = max(near, min(a,b)); far = min(far, max(a,b));
-        }
-    }
-    return select(-1.0,near,far >= near);
+    return box_entry_slab(node,o,slab(d),limit,pad);
 }
 // A strictly positive ray cannot reach a triangle when any coordinate starts
 // on/outside its exact stored bound and moves away. These comparisons introduce
 // no epsilon or rounded division; padded BVH bounds remain only broad phase.
-fn triangle_ahead(t: Triangle, o: vec3<f32>, d: vec3<f32>) -> bool {
-    let lo=min(t.p0.xyz,min(t.p1.xyz,t.p2.xyz));
-    let hi=max(t.p0.xyz,max(t.p1.xyz,t.p2.xyz));
+fn corners_ahead(c: Corners, o: vec3<f32>, d: vec3<f32>) -> bool {
+    let lo=min(c.p0,min(c.p1,c.p2));
+    let hi=max(c.p0,max(c.p1,c.p2));
     if any((o<=lo)&(d<vec3<f32>(0.0))) || any((o>=hi)&(d>vec3<f32>(0.0))) { return false; }
     if any((d==vec3<f32>(0.0))&((o<lo)|(o>hi))) { return false; }
     return true;
+}
+fn triangle_ahead(t: Triangle, o: vec3<f32>, d: vec3<f32>) -> bool {
+    return corners_ahead(Corners(t.p0.xyz,t.p1.xyz,t.p2.xyz),o,d);
 }
 // The same test from the bounds' integer-defined deltas to an anchored origin.
 fn deltas_ahead(lo: vec3<f32>, hi: vec3<f32>, d: vec3<f32>) -> bool {
@@ -527,13 +556,28 @@ fn repeated_crossing(t: Triangle, source: Triangle, d: vec3<f32>, inside: bool, 
     let front=dot(cross(t.p1.xyz-t.p0.xyz,t.p2.xyz-t.p0.xyz),d)<0.0;
     return adjacent && front==inside;
 }
+// repeated_crossing for candidate `index` and producing triangle `source`, from their positions,
+// reading each material word only if the distance test before it passes.
+fn corners_repeated_crossing(index: u32, c: Corners, source: u32, d: vec3<f32>, inside: bool, distance: f32, tolerance: f32) -> bool {
+    if distance>tolerance || material_scalar(index,3u)<=0.0 || material_scalar(index,7u)>=0.0 || material_scalar(index,11u)!=material_scalar(source,11u) { return false; }
+    let s=triangle_corners(source);
+    let a=array<vec3<f32>,3>(c.p0,c.p1,c.p2);
+    let b=array<vec3<f32>,3>(s.p0,s.p1,s.p2);
+    var adjacent=false;
+    for (var i=0u; i<3u; i+=1u) { for (var j=0u; j<3u; j+=1u) { adjacent = adjacent || all(a[i]==b[j]); } }
+    let front=dot(cross(c.p1-c.p0,c.p2-c.p0),d)<0.0;
+    return adjacent && front==inside;
+}
 // Hits are ordered by the unscaled dominant-axis depth: scaling by 1/d[kz]
 // can round a sharp-rim entry and exit to one distance. On an exact depth tie
 // prefer the face that changes the current medium state: the entry from
 // outside, the exit from inside. Traversal order must not choose it.
-fn tie_preferred(t: Triangle, d: vec3<f32>, inside: bool) -> bool {
-    let front=dot(cross(t.p1.xyz-t.p0.xyz,t.p2.xyz-t.p0.xyz),d)<0.0;
+fn corners_tie_preferred(c: Corners, d: vec3<f32>, inside: bool) -> bool {
+    let front=dot(cross(c.p1-c.p0,c.p2-c.p0),d)<0.0;
     return front!=inside;
+}
+fn tie_preferred(t: Triangle, d: vec3<f32>, inside: bool) -> bool {
+    return corners_tie_preferred(Corners(t.p0.xyz,t.p1.xyz,t.p2.xyz),d,inside);
 }
 fn trace_precise(o: vec3<f32>, o_low: vec3<f32>, d: vec3<f32>, any_hit: bool, excluded: u32, minimum: f32, inside: bool) -> Hit {
     // Without a low part, trace_precise_within is the ordered walk: the same
@@ -543,7 +587,10 @@ fn trace_precise(o: vec3<f32>, o_low: vec3<f32>, d: vec3<f32>, any_hit: bool, ex
 // Only hits closer than `limit` are reported, and nodes beyond it are culled.
 // An opaque or shadow-blocking hit closer than `blocker` ends traversal at once:
 // a shadow connection is blocked whichever such hit is closest.
-fn trace_precise_within(o: vec3<f32>, o_low: vec3<f32>, d: vec3<f32>, any_hit: bool, excluded: u32, minimum: f32, inside: bool, limit: f32, blocker: f32) -> Hit {
+fn trace_precise_within(o: vec3<f32>, o_low: vec3<f32>, d: vec3<f32>, any_hit: bool, requested: u32, minimum: f32, inside: bool, limit: f32, blocker: f32) -> Hit {
+    // Only a closed-glass continuation excludes its producing triangle, so an opaque scene's
+    // walk drops the exclusion tests and the repeated-crossing arithmetic altogether.
+    let excluded=select(requested,0xffffffffu,OPAQUE_SCENE);
     // One shared walk bounds native inlining for primary, surface and volume
     // connections. The ordinary branch retains its original candidate arithmetic;
     // only a retained low origin selects the compensated candidate policy.
@@ -573,15 +620,14 @@ fn trace_precise_within(o: vec3<f32>, o_low: vec3<f32>, d: vec3<f32>, any_hit: b
     let origin_error=scale*(1.0/1048576.0);
     var pad=u.lighting.x;
     if has_origin_residual { pad=u.lighting.x+origin_error; }
-    var source: Triangle;
-    if excluded!=0xffffffffu { source=triangle(excluded); }
     let near_radius=scale*(1.0/256.0);
+    let ray_slab=slab(d);
     // Children are tested at their parent and visited near-first. The build
     // bounds tree depth to 30, so at most 31 nodes are pending.
     var stack: array<u32, 32>;
     var entry: array<f32, 32>;
     if nodes[0].first == 0xffffffffu { return hit; }
-    entry[0] = box_entry_padded(nodes[0], rounded, d, hit.distance, pad);
+    entry[0] = box_entry_slab(nodes[0], rounded, ray_slab, hit.distance, pad);
     if entry[0] < 0.0 { return hit; }
     stack[0] = 0u;
     var size = 1u;
@@ -592,8 +638,8 @@ fn trace_precise_within(o: vec3<f32>, o_low: vec3<f32>, d: vec3<f32>, any_hit: b
         let node = nodes[stack[size]];
         if node.count == 0u {
             if size + 2u > 32u { break; }
-            let left = box_entry_padded(nodes[node.first], rounded, d, hit.distance, pad);
-            let right = box_entry_padded(nodes[node.first+1u], rounded, d, hit.distance, pad);
+            let left = box_entry_slab(nodes[node.first], rounded, ray_slab, hit.distance, pad);
+            let right = box_entry_slab(nodes[node.first+1u], rounded, ray_slab, hit.distance, pad);
             var near_child = node.first; var near_entry = left;
             var far_child = node.first+1u; var far_entry = right;
             if right >= 0.0 && (left < 0.0 || right < left) {
@@ -610,9 +656,9 @@ fn trace_precise_within(o: vec3<f32>, o_low: vec3<f32>, d: vec3<f32>, any_hit: b
             // IDs join only connected, exactly coplanar uploaded f32 triangles
             // of one body; curved facets and other bodies remain candidates.
             if excluded!=0xffffffffu && geometry[geometry[3]+i]==geometry[geometry[3]+excluded] { continue; }
-            let t = triangle(i);
-            let lo=min(t.p0.xyz,min(t.p1.xyz,t.p2.xyz));
-            let hi=max(t.p0.xyz,max(t.p1.xyz,t.p2.xyz));
+            let t = triangle_corners(i);
+            let lo=min(t.p0,min(t.p1,t.p2));
+            let hi=max(t.p0,max(t.p1,t.p2));
             // Native compilers inline the candidate arithmetic once per call site,
             // so one candidate test serves three policies, each evaluated exactly
             // as on its own:
@@ -625,9 +671,9 @@ fn trace_precise_within(o: vec3<f32>, o_low: vec3<f32>, d: vec3<f32>, any_hit: b
             if has_origin_residual { policy=select(2u,1u,any(max(lo-rounded,rounded-hi)>vec3<f32>(near_radius))); }
             // Each pass ends with break (next candidate) or, once, continue (policy 2).
             loop {
-                var p=array<vec3<f32>,3>(t.p0.xyz-rounded,t.p1.xyz-rounded,t.p2.xyz-rounded);
+                var p=array<vec3<f32>,3>(t.p0-rounded,t.p1-rounded,t.p2-rounded);
                 if policy==0u {
-                    if !triangle_ahead(t,o,d) { break; }
+                    if !corners_ahead(t,o,d) { break; }
                 } else if policy==1u {
                     // The rounded origin is within origin_error of the true one on each
                     // axis. Bound and edge decisions that close to their threshold could
@@ -642,7 +688,7 @@ fn trace_precise_within(o: vec3<f32>, o_low: vec3<f32>, d: vec3<f32>, any_hit: b
                     var low=vec3<f32>(0.0);
                     var ahead=true;
                     for (var k=0u; k<5u; k+=1u) {
-                        let point=select(select(select(t.p2.xyz,t.p1.xyz,k==3u),t.p0.xyz,k==2u),select(hi,lo,k==0u),k<2u);
+                        let point=select(select(select(t.p2,t.p1,k==3u),t.p0,k==2u),select(hi,lo,k==0u),k<2u);
                         let delta=precise_point_delta(point,vec3<f32>(0.0),o,o_low);
                         if k==0u { low=delta; }
                         else if k==1u { if !deltas_ahead(low,delta,d) { ahead=false; break; } }
@@ -666,14 +712,16 @@ fn trace_precise_within(o: vec3<f32>, o_low: vec3<f32>, d: vec3<f32>, any_hit: b
                 // small corner clearance when the other two weights sum to one.
                 let bary=weights/det;
                 var depth=0.0;
-                if policy==2u { depth=surface_ray_depth_precise(t,bary,o,o_low,kz); }
-                else { depth=surface_ray_depth(t,bary,rounded,kz); }
+                if policy==2u { depth=corners_ray_depth_precise(t,bary,o,o_low,kz); }
+                else { depth=corners_ray_depth(t,bary,rounded,kz); }
                 let distance=depth*shear.z;
                 let key=depth*order;
-                if policy!=1u && excluded!=0xffffffffu && repeated_crossing(t,source,d,inside,distance,origin_error) { break; }
-                if distance > minimum && distance < limit && (key < best || (key == best && tie_preferred(t,d,inside))) {
+                if policy!=1u && excluded!=0xffffffffu && corners_repeated_crossing(i,t,excluded,d,inside,distance,origin_error) { break; }
+                if distance > minimum && distance < limit && (key < best || (key == best && corners_tie_preferred(t,d,inside))) {
                     hit = Hit(distance,i,bary); best=key;
-                    if any_hit || (distance < blocker && (t.base.w<=0.0 || t.coat.w<=0.0)) { return hit; }
+                    // Only an accepted candidate reads its material: a closer opaque or
+                    // shadow-blocking hit ends the walk. No triangle of an opaque scene is glass.
+                    if any_hit || (distance < blocker && (OPAQUE_SCENE || material_scalar(i,3u)<=0.0 || material_scalar(i,15u)<=0.0)) { return hit; }
                 }
                 break;
             }
@@ -688,8 +736,6 @@ fn trace_bounded(o: vec3<f32>, d: vec3<f32>, any_hit: bool, excluded: u32, minim
 fn trace_ordered_within(o: vec3<f32>, d: vec3<f32>, any_hit: bool, excluded: u32, minimum: f32, inside: bool, limit: f32, blocker: f32) -> Hit {
     var hit = Hit(limit, 0xffffffffu, vec3<f32>(0.0));
     let origin_error=max(max(abs(o.x),max(abs(o.y),abs(o.z))),1.0)*(1.0/1048576.0);
-    var source: Triangle;
-    if excluded!=0xffffffffu { source=triangle(excluded); }
     // Project every candidate into the same ray-aligned 2D coordinate system.
     // Shared edges then use identical products with opposite signs, avoiding the
     // independently rounded barycentric comparisons of Moller-Trumbore.
@@ -700,12 +746,13 @@ fn trace_ordered_within(o: vec3<f32>, d: vec3<f32>, any_hit: bool, excluded: u32
     let shear=vec3<f32>(d[kx]/d[kz],d[ky]/d[kz],1.0/d[kz]);
     let order=select(-1.0,1.0,d[kz]>0.0);
     var best=FAR;
+    let ray_slab=slab(d);
     // Children are tested at their parent and visited near-first. The build
     // bounds tree depth to 30, so at most 31 nodes are pending.
     var stack: array<u32, 32>;
     var entry: array<f32, 32>;
     if nodes[0].first == 0xffffffffu { return hit; }
-    entry[0] = box_entry_padded(nodes[0], o, d, hit.distance, u.lighting.x);
+    entry[0] = box_entry_slab(nodes[0], o, ray_slab, hit.distance, u.lighting.x);
     if entry[0] < 0.0 { return hit; }
     stack[0] = 0u;
     var size = 1u;
@@ -716,8 +763,8 @@ fn trace_ordered_within(o: vec3<f32>, d: vec3<f32>, any_hit: bool, excluded: u32
         let node = nodes[stack[size]];
         if node.count == 0u {
             if size + 2u > 32u { break; }
-            let left = box_entry_padded(nodes[node.first], o, d, hit.distance, u.lighting.x);
-            let right = box_entry_padded(nodes[node.first+1u], o, d, hit.distance, u.lighting.x);
+            let left = box_entry_slab(nodes[node.first], o, ray_slab, hit.distance, u.lighting.x);
+            let right = box_entry_slab(nodes[node.first+1u], o, ray_slab, hit.distance, u.lighting.x);
             var near_child = node.first; var near_entry = left;
             var far_child = node.first+1u; var far_entry = right;
             if right >= 0.0 && (left < 0.0 || right < left) {
@@ -734,9 +781,9 @@ fn trace_ordered_within(o: vec3<f32>, d: vec3<f32>, any_hit: bool, excluded: u32
             // IDs join only connected, exactly coplanar uploaded f32 triangles
             // of one body; curved facets and other bodies remain candidates.
             if excluded!=0xffffffffu && geometry[geometry[3]+i]==geometry[geometry[3]+excluded] { continue; }
-            let t = triangle(i);
-            if !triangle_ahead(t,o,d) { continue; }
-            let pa=t.p0.xyz-o; let pb=t.p1.xyz-o; let pc=t.p2.xyz-o;
+            let t = triangle_corners(i);
+            if !corners_ahead(t,o,d) { continue; }
+            let pa=t.p0-o; let pb=t.p1-o; let pc=t.p2-o;
             let a=vec2<f32>(pa[kx]-shear.x*pa[kz],pa[ky]-shear.y*pa[kz]);
             let b=vec2<f32>(pb[kx]-shear.x*pb[kz],pb[ky]-shear.y*pb[kz]);
             let c=vec2<f32>(pc[kx]-shear.x*pc[kz],pc[ky]-shear.y*pc[kz]);
@@ -747,13 +794,13 @@ fn trace_ordered_within(o: vec3<f32>, d: vec3<f32>, any_hit: bool, excluded: u32
             // Retain all three directly evaluated weights: 1-u-v can erase a
             // small corner clearance when the other two weights sum to one.
             let bary=weights/det;
-            let depth=surface_ray_depth(t,bary,o,kz);
+            let depth=corners_ray_depth(t,bary,o,kz);
             let distance=depth*shear.z;
             let key=depth*order;
-            if excluded!=0xffffffffu && repeated_crossing(t,source,d,inside,distance,origin_error) { continue; }
-            if distance > minimum && distance < limit && (key < best || (key == best && tie_preferred(t,d,inside))) {
+            if excluded!=0xffffffffu && corners_repeated_crossing(i,t,excluded,d,inside,distance,origin_error) { continue; }
+            if distance > minimum && distance < limit && (key < best || (key == best && corners_tie_preferred(t,d,inside))) {
                 hit = Hit(distance,i,bary); best=key;
-                if any_hit || (distance < blocker && (t.base.w<=0.0 || t.coat.w<=0.0)) { return hit; }
+                if any_hit || (distance < blocker && (material_scalar(i,3u)<=0.0 || material_scalar(i,15u)<=0.0)) { return hit; }
             }
         }
     }
@@ -938,23 +985,32 @@ fn surface_point(t: Triangle, bary: vec3<f32>) -> vec3<f32> {
     let a=dominant_vertex(bary); let b=next_vertex(a); let c=next_vertex(b);
     return p[a]+((p[b]-p[a])*bary[b]+(p[c]-p[a])*bary[c]);
 }
-fn surface_point_precise(t: Triangle, bary: vec3<f32>) -> PrecisePoint {
-    let p=array<vec3<f32>,3>(t.p0.xyz,t.p1.xyz,t.p2.xyz);
+fn corners_point_precise(k: Corners, bary: vec3<f32>) -> PrecisePoint {
+    let p=array<vec3<f32>,3>(k.p0,k.p1,k.p2);
     let a=dominant_vertex(bary); let b=next_vertex(a); let c=next_vertex(b);
     // Keep the world anchor separate from its local displacement.
     return PrecisePoint(p[a],(p[b]-p[a])*bary[b]+(p[c]-p[a])*bary[c]);
 }
-fn surface_ray_depth_precise(t: Triangle, bary: vec3<f32>, origin: vec3<f32>, origin_low: vec3<f32>, axis: u32) -> f32 {
-    if all(origin_low==vec3<f32>(0.0)) { return surface_ray_depth(t,bary,origin,axis); }
-    let point=surface_point_precise(t,bary);
+fn surface_point_precise(t: Triangle, bary: vec3<f32>) -> PrecisePoint {
+    return corners_point_precise(Corners(t.p0.xyz,t.p1.xyz,t.p2.xyz),bary);
+}
+fn corners_ray_depth_precise(k: Corners, bary: vec3<f32>, origin: vec3<f32>, origin_low: vec3<f32>, axis: u32) -> f32 {
+    if all(origin_low==vec3<f32>(0.0)) { return corners_ray_depth(k,bary,origin,axis); }
+    let point=corners_point_precise(k,bary);
     return anchored_delta_component(point.hi[axis],point.lo[axis],origin[axis],origin_low[axis]);
 }
-fn surface_ray_depth(t: Triangle, bary: vec3<f32>, origin: vec3<f32>, axis: u32) -> f32 {
-    let p=array<vec3<f32>,3>(t.p0.xyz,t.p1.xyz,t.p2.xyz);
+fn surface_ray_depth_precise(t: Triangle, bary: vec3<f32>, origin: vec3<f32>, origin_low: vec3<f32>, axis: u32) -> f32 {
+    return corners_ray_depth_precise(Corners(t.p0.xyz,t.p1.xyz,t.p2.xyz),bary,origin,origin_low,axis);
+}
+fn corners_ray_depth(k: Corners, bary: vec3<f32>, origin: vec3<f32>, axis: u32) -> f32 {
+    let p=array<vec3<f32>,3>(k.p0,k.p1,k.p2);
     let a=dominant_vertex(bary); let b=next_vertex(a); let c=next_vertex(b);
     // Original vertex differences avoid subtracting two rounded ray-relative
     // coordinates; adding the anchor last preserves distant thin-hit ordering.
     return (p[a][axis]-origin[axis])+((p[b][axis]-p[a][axis])*bary[b]+(p[c][axis]-p[a][axis])*bary[c]);
+}
+fn surface_ray_depth(t: Triangle, bary: vec3<f32>, origin: vec3<f32>, axis: u32) -> f32 {
+    return corners_ray_depth(Corners(t.p0.xyz,t.p1.xyz,t.p2.xyz),bary,origin,axis);
 }
 
 fn from_local(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
@@ -1313,7 +1369,12 @@ fn sample_path_lane(pixel: u32, lane: u32) -> vec4<f32> {
         // Closed-glass continuations set an excluded producing triangle; every
         // other launch (camera, opaque or thin-sheet surface) does not.
         let continued = ray_excluded != 0xffffffffu;
-        let hit = trace_precise(o,o_low,d,false,ray_excluded,ray_minimum,medium_count>0u);
+        // An opaque scene's path ray has no low origin, no exclusion and no medium: the ordered
+        // walk is then exactly trace_precise's (same origin, pad and candidate test), without the
+        // compensated candidate policies.
+        var hit: Hit;
+        if OPAQUE_SCENE { hit = trace_ordered_within(o,d,false,0xffffffffu,ray_minimum,false,FAR,-1.0); }
+        else { hit = trace_precise(o,o_low,d,false,ray_excluded,ray_minimum,medium_count>0u); }
         // The complete origin query exclusively owns primary classification.
         // Retain the established fallback for later opaque/thin surface launches.
         if !OPAQUE_SCENE && u.lighting.w>0.0 && bounce>0u && medium_count==0u && hit.triangle!=0xffffffffu {

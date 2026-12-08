@@ -1,10 +1,11 @@
-//! Sixteen-bin SAH BVH and immutable scene upload packing. World geometry is rebased around the camera target for f32.
+//! Sixteen-bin SAH BVH and immutable scene upload packing. World geometry is rebased around the scene centre (the camera target only when the scene cannot be centred) for f32.
 #[path = "planar_patches.rs"]
 mod planar_patches;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use solidcraft_kernel_api::Vec3;
 use solidcraft_render::{
@@ -88,7 +89,7 @@ pub(super) fn flake_parameters(layers: &[solidcraft_viewport::flakes::FlakeLayer
     for layer in layers {
         let q = origin / layer.size_mm();
         if !q.is_finite() || q.x.abs().max(q.y.abs()).max(q.z.abs()) > 1.0e12 {
-            return Err(invalid("the camera target is beyond the paint flake pattern's reach"));
+            return Err(invalid("the rebase origin is beyond the paint flake pattern's reach"));
         }
         let whole = Vec3::new(q.x.floor(), q.y.floor(), q.z.floor());
         let fraction = q - whole;
@@ -106,16 +107,151 @@ pub(super) fn flake_parameters(layers: &[solidcraft_viewport::flakes::FlakeLayer
 
 const HASH_CHUNK_ITEMS: usize = 8192;
 
+/// Largest distance (mm) between the camera target and the rebase origin for which the camera
+/// offset is passed to the shader as an f32 eye offset; beyond it geometry is rebased on the
+/// camera target again, as before the origin became camera independent.
+pub(super) const MAX_CAMERA_OFFSET_MM: f64 = 1e6;
+/// Largest half-extent (mm) of the vertex box around a scene-centred origin: the upload limit is
+/// 1e7 mm, kept with margin so a centred origin never rejects what the camera origin accepted.
+const MAX_CENTRED_HALF_EXTENT_MM: f64 = 9e6;
+
+/// The point all GPU geometry, punctual lights, aging, volume and texture frames are expressed
+/// relative to. It is the centre of the scene's vertex box, so an orbit, pan or zoom (a different
+/// `camera.target`) keeps the prepared scene valid and only the uniform eye offset changes.
+/// Falls back to `camera_target` when the scene has no finite vertices, is too large to centre,
+/// or the camera is farther than [`MAX_CAMERA_OFFSET_MM`] from the centre. `pixel_mm` is the world
+/// size of one traced pixel at the target; see [`origin_from_extent`].
+pub(super) fn rebase_origin(scene: &ProductScene, camera_target: Vec3, pixel_mm: f64) -> Vec3 {
+    let extent = scene.meshes.iter().map(|body| vertex_extent(&body.mesh.positions)).fold(NO_VERTICES, merge_extent);
+    origin_from_extent(extent, camera_target, pixel_mm)
+}
+
+/// Box of the vertices, `None` when any is non-finite. [`NO_VERTICES`] is the neutral element.
+type Extent = Option<(Vec3, Vec3)>;
+const NO_VERTICES: Extent =
+    Some((Vec3 { x: f64::INFINITY, y: f64::INFINITY, z: f64::INFINITY }, Vec3 { x: f64::NEG_INFINITY, y: f64::NEG_INFINITY, z: f64::NEG_INFINITY }));
+
+fn vertex_extent(positions: &[Vec3]) -> Extent {
+    let mut extent = NO_VERTICES;
+    for p in positions {
+        extent = merge_extent(extent, if p.x.is_finite() && p.y.is_finite() && p.z.is_finite() { Some((*p, *p)) } else { None });
+    }
+    extent
+}
+
+fn merge_extent(a: Extent, b: Extent) -> Extent {
+    let ((alo, ahi), (blo, bhi)) = (a?, b?);
+    Some((Vec3::new(alo.x.min(blo.x), alo.y.min(blo.y), alo.z.min(blo.z)), Vec3::new(ahi.x.max(bhi.x), ahi.y.max(bhi.y), ahi.z.max(bhi.z))))
+}
+
+/// Largest distance (mm) from a grid origin to the farthest vertex: the upload limit, with margin.
+const MAX_GRID_ORIGIN_EXTENT_MM: f64 = 9.9e6;
+/// Relative spacing of f32 values (2^-23): a coordinate of magnitude `m` is stored in steps of up to `m` times this.
+const F32_RELATIVE_STEP: f64 = 1.0 / 8_388_608.0;
+/// The scene centre is kept as the origin while the f32 step of the camera's offset from it stays
+/// below this fraction of a pixel; past it the geometry the camera looks at, and the eye, are
+/// quantized in whole pixels.
+const CENTRE_STEP_PIXELS: f64 = 0.25;
+/// With the origin on the grid, the camera target is at most half a cell from it and its f32 step
+/// is at most this fraction of a pixel.
+const GRID_STEP_PIXELS: f64 = 1.0 / 16.0;
+
+/// The size of the origin grid cells (mm), a power of two, for traced pixels of `pixel_mm`.
+fn grid_cell(pixel_mm: f64) -> f64 {
+    let cell = pixel_mm * GRID_STEP_PIXELS / (0.5 * F32_RELATIVE_STEP);
+    2f64.powi(cell.log2().floor() as i32)
+}
+
+fn origin_from_extent(extent: Extent, camera_target: Vec3, pixel_mm: f64) -> Vec3 {
+    let Some((lo, hi)) = extent.filter(|(lo, hi)| lo.x <= hi.x && lo.y <= hi.y && lo.z <= hi.z) else { return camera_target };
+    let centre = Vec3::new((lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5, (lo.z + hi.z) * 0.5);
+    let half = (hi.x - lo.x).max(hi.y - lo.y).max(hi.z - lo.z) * 0.5;
+    let offset = camera_target - centre;
+    let reach = offset.x.abs().max(offset.y.abs()).max(offset.z.abs());
+    let near = reach <= MAX_CAMERA_OFFSET_MM;
+    if !(half <= MAX_CENTRED_HALF_EXTENT_MM && near) {
+        return camera_target;
+    }
+    // Far from the centre of a large scene and zoomed in, an f32 position relative to the centre is
+    // coarser than a pixel: the rays' origins and the vertices around the target would be quantized in
+    // steps of several pixels. Then the origin is the camera target rounded to a grid, whose cell shrinks
+    // with the pixel. The prepared scene stays valid for every camera whose target rounds to the same
+    // point, so a pan inside a cell still reuses it.
+    if !(pixel_mm.is_finite() && pixel_mm > 0.0) || reach * F32_RELATIVE_STEP <= pixel_mm * CENTRE_STEP_PIXELS {
+        return centre;
+    }
+    let cell = grid_cell(pixel_mm);
+    let snap = |value: f64| (value / cell).round() * cell;
+    let origin = Vec3::new(snap(camera_target.x), snap(camera_target.y), snap(camera_target.z));
+    // The upload accepts positions up to 1e7 mm from the origin: keep the vertex box inside it, with margin.
+    let spread = |axis: fn(&Vec3) -> f64| (axis(&lo) - axis(&origin)).abs().max((axis(&hi) - axis(&origin)).abs());
+    let farthest = spread(|p| p.x).max(spread(|p| p.y)).max(spread(|p| p.z));
+    if origin.is_finite() && farthest <= MAX_GRID_ORIGIN_EXTENT_MM { origin } else { centre }
+}
+
 /// Exact immutable preparation identity for GPU geometry, BVH and optical certificates.
 ///
 /// Keyed on every captured mesh/appearance/optical field read by [`flatten_with_media`],
-/// the exact `f64` rebase origin (`camera.target`), and `nested_media`, so a cache hit
-/// is guaranteed bit-for-bit identical to a fresh build.
+/// the exact `f64` rebase origin (see [`rebase_origin`]: independent of the camera while the
+/// camera stays near the scene), and `nested_media`, so a cache hit is guaranteed bit-for-bit
+/// identical to a fresh build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct PreparedKey {
     scene_hash: [u8; 32],
     origin_bits: [u64; 3],
     nested_media: bool,
+}
+
+/// Content digest and vertex box of one immutable mesh, remembered by the identity of its `Arc`.
+/// A `Weak` keeps the allocation (so its address cannot be reused by another mesh) without
+/// keeping the vertex data alive; the mesh cannot change while an `Arc` to it exists.
+struct MeshFacts {
+    mesh: std::sync::Weak<solidcraft_geom::Mesh>,
+    digest: [u8; 32],
+    extent: Extent,
+}
+
+/// Per-device memory of mesh digests, so that restarting a job over the same meshes (camera
+/// moves, validation followed by the job itself) hashes no geometry again.
+#[derive(Default)]
+pub(super) struct MeshMemo {
+    entries: std::sync::Mutex<HashMap<usize, MeshFacts>>,
+    /// Entries left after the last purge of dead meshes: the next purge waits until the table
+    /// has doubled, so inserting n meshes costs O(n) amortized instead of a full scan each.
+    swept: std::sync::atomic::AtomicUsize,
+}
+
+const MESH_MEMO_LIMIT: usize = 1 << 16;
+/// Below this many entries a purge of dead meshes is not worth a scan.
+const MESH_MEMO_SWEEP_FLOOR: usize = 64;
+
+impl MeshMemo {
+    fn facts(&self, mesh: &Arc<solidcraft_geom::Mesh>, cancel: &CancelToken) -> Result<([u8; 32], Extent)> {
+        let id = Arc::as_ptr(mesh) as usize;
+        if let Some(found) = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&id)
+            && found.mesh.strong_count() > 0
+        {
+            return Ok((found.digest, found.extent));
+        }
+        let mut hasher = Sha256::new();
+        hash_slice_parallel(&mut hasher, &mesh.positions, cancel, hash_vec3_chunk)?;
+        hash_slice_parallel(&mut hasher, &mesh.normals, cancel, hash_vec3_chunk)?;
+        hash_slice_parallel(&mut hasher, &mesh.triangles, cancel, hash_tri_chunk)?;
+        hash_slice_parallel(&mut hasher, &mesh.tri_face, cancel, hash_u32_chunk)?;
+        let digest: [u8; 32] = hasher.finalize().into();
+        let extent = vertex_extent(&mesh.positions);
+        let mut entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if entries.len() >= MESH_MEMO_LIMIT {
+            entries.clear();
+            self.swept.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        if entries.len() >= self.swept.load(std::sync::atomic::Ordering::Relaxed).saturating_mul(2).max(MESH_MEMO_SWEEP_FLOOR) {
+            entries.retain(|_, facts| facts.mesh.strong_count() > 0);
+            self.swept.store(entries.len(), std::sync::atomic::Ordering::Relaxed);
+        }
+        entries.insert(id, MeshFacts { mesh: Arc::downgrade(mesh), digest, extent });
+        Ok((digest, extent))
+    }
 }
 
 fn hash_vec3(hasher: &mut Sha256, v: Vec3) {
@@ -279,7 +415,13 @@ fn hash_slice_parallel<T: Sync>(hasher: &mut Sha256, slice: &[T], cancel: &Cance
 }
 
 impl PreparedKey {
+    /// Key for an explicit `origin`, hashing every mesh (no memo): tests and one-off callers.
+    #[cfg(test)]
     pub(super) fn from_scene(scene: &ProductScene, origin: Vec3, nested_media: bool, cancel: &CancelToken) -> Result<Self> {
+        Self::with_memo(scene, origin, nested_media, cancel, &MeshMemo::default())
+    }
+
+    pub(super) fn with_memo(scene: &ProductScene, origin: Vec3, nested_media: bool, cancel: &CancelToken, memo: &MeshMemo) -> Result<Self> {
         cancel.check()?;
         let mut hasher = Sha256::new();
         hasher.update((scene.meshes.len() as u64).to_le_bytes());
@@ -302,13 +444,28 @@ impl PreparedKey {
                 hash_option_surface(&mut hasher, face.surface);
                 hash_option_transmission(&mut hasher, face.transmission);
             }
-            let mesh = &body.mesh;
-            hash_slice_parallel(&mut hasher, &mesh.positions, cancel, hash_vec3_chunk)?;
-            hash_slice_parallel(&mut hasher, &mesh.normals, cancel, hash_vec3_chunk)?;
-            hash_slice_parallel(&mut hasher, &mesh.triangles, cancel, hash_tri_chunk)?;
-            hash_slice_parallel(&mut hasher, &mesh.tri_face, cancel, hash_u32_chunk)?;
+            hasher.update(memo.facts(&body.mesh, cancel)?.0);
         }
         Ok(Self { scene_hash: hasher.finalize().into(), origin_bits: [origin.x.to_bits(), origin.y.to_bits(), origin.z.to_bits()], nested_media })
+    }
+
+    /// The rebase origin for `camera_target` (see [`rebase_origin`]) and the key of the scene
+    /// prepared around it. Mesh digests and boxes are memoized, so a repeat costs no hashing.
+    pub(super) fn identify(
+        scene: &ProductScene,
+        camera_target: Vec3,
+        pixel_mm: f64,
+        nested_media: bool,
+        cancel: &CancelToken,
+        memo: &MeshMemo,
+    ) -> Result<(Vec3, Self)> {
+        let mut extent = NO_VERTICES;
+        for body in &scene.meshes {
+            cancel.check()?;
+            extent = merge_extent(extent, memo.facts(&body.mesh, cancel)?.1);
+        }
+        let origin = origin_from_extent(extent, camera_target, pixel_mm);
+        Ok((origin, Self::with_memo(scene, origin, nested_media, cancel, memo)?))
     }
 }
 
@@ -327,7 +484,8 @@ impl<T> Default for PreparedSceneCache<T> {
 }
 
 impl<T> PreparedSceneCache<T> {
-    /// Non-mutating lookup for read-only preflight validation.
+    /// Non-mutating lookup.
+    #[cfg(test)]
     pub(super) fn peek(&self, key: &PreparedKey) -> Option<&T> {
         self.entry.as_ref().filter(|(cached, _)| cached == key).map(|(_, value)| value)
     }
@@ -427,7 +585,7 @@ pub(super) fn flatten_with_media(scene: &ProductScene, origin: Vec3, cancel: &Ca
             }
             let position = *position - origin;
             if !position.is_finite() || [position.x, position.y, position.z].iter().any(|x| x.abs() > 1e7) {
-                return Err(invalid("path geometry must be finite and within 1e7 mm of the camera target"));
+                return Err(invalid("path geometry must be finite and within 1e7 mm of the scene centre (rebase origin)"));
             }
             let normal = solidcraft_viewport::surface::unit_direction(*normal).map_err(|_| invalid("invalid mesh normal"))?;
             vector(&mut vertices, position, 0.0);
@@ -458,7 +616,7 @@ pub(super) fn flatten_with_media(scene: &ProductScene, origin: Vec3, cancel: &Ca
             for (corner, &vertex) in indices.iter().enumerate() {
                 let position = *mesh.positions.get(vertex as usize).ok_or_else(|| invalid("triangle index out of bounds"))? - origin;
                 if !position.is_finite() || [position.x, position.y, position.z].iter().any(|x| x.abs() > 1e7) {
-                    return Err(invalid("path geometry must be finite and within 1e7 mm of the camera target"));
+                    return Err(invalid("path geometry must be finite and within 1e7 mm of the scene centre (rebase origin)"));
                 }
                 if let Some(v) = p.get_mut(corner) {
                     *v = position;
