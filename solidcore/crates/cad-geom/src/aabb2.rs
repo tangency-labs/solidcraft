@@ -9,7 +9,9 @@ use cad_values::Vec2;
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Aabb2 {
+    /// The least corner.
     pub min: Vec2,
+    /// The greatest corner.
     pub max: Vec2,
 }
 
@@ -20,7 +22,9 @@ impl Default for Aabb2 {
 }
 
 impl Aabb2 {
+    /// The box that holds nothing.
     pub const EMPTY: Aabb2 = Aabb2 { min: Vec2::new(f64::INFINITY, f64::INFINITY), max: Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY) };
+    /// Whether it holds nothing.
     pub fn is_empty(&self) -> bool {
         !(self.min.x <= self.max.x && self.min.y <= self.max.y)
     }
@@ -31,6 +35,7 @@ impl Aabb2 {
             self.max = Vec2::new(self.max.x.max(p.x), self.max.y.max(p.y));
         }
     }
+    /// The box that holds both.
     pub fn union(&self, o: &Aabb2) -> Aabb2 {
         if self.is_empty() {
             return *o;
@@ -40,12 +45,15 @@ impl Aabb2 {
         }
         Aabb2 { min: Vec2::new(self.min.x.min(o.min.x), self.min.y.min(o.min.y)), max: Vec2::new(self.max.x.max(o.max.x), self.max.y.max(o.max.y)) }
     }
+    /// Its middle; the origin for an empty box.
     pub fn center(&self) -> Vec2 {
         if self.is_empty() { Vec2::ZERO } else { (self.min + self.max) * 0.5 }
     }
+    /// Its sides, nothing for an empty box.
     pub fn size(&self) -> Vec2 {
         if self.is_empty() { Vec2::ZERO } else { self.max - self.min }
     }
+    /// The length of its diagonal.
     pub fn diagonal(&self) -> f64 {
         self.size().len()
     }

@@ -12,6 +12,7 @@ use cad_values::{Vec2, Vec3};
 
 /// Whether a chain's last item joins its first.
 pub trait Ends: sealed::Sealed {
+    /// Whether the last item joins the first.
     const CLOSED: bool;
 }
 
@@ -51,6 +52,7 @@ pub type Ring<T> = Chain<T, Closed>;
 pub type Path<T> = Chain<T, Open>;
 
 impl<T, E: Ends> Chain<T, E> {
+    /// The chain of `items`, in order.
     pub fn new(items: Vec<T>) -> Chain<T, E> {
         Chain { items, ends: PhantomData }
     }
@@ -62,6 +64,7 @@ impl<T, E: Ends> Chain<T, E> {
         self.items.iter().zip(self.items.iter().cycle().skip(1)).take(n)
     }
 
+    /// Its items, in order.
     pub fn into_vec(self) -> Vec<T> {
         self.items
     }
@@ -92,6 +95,7 @@ impl<E: Ends> Chain<Vec2, E> {
 
 /// A point in a plane, whichever type holds it.
 pub trait Planar: Copy {
+    /// Its two coordinates.
     fn xy(self) -> (f64, f64);
 }
 
@@ -144,8 +148,8 @@ impl Ring<Vec3> {
 }
 
 /// [`Ring::edges`] of items held elsewhere, for a type that keeps a closed ring in a field of its
-/// own ([`cad_values::Loop2::joints`]).
-pub(crate) fn around<T>(items: &[T]) -> impl Iterator<Item = (&T, &T)> + Clone {
+/// own (a profile loop's joints).
+pub fn around<T>(items: &[T]) -> impl Iterator<Item = (&T, &T)> + Clone {
     items.iter().zip(items.iter().cycle().skip(1))
 }
 
