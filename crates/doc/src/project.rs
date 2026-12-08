@@ -2842,14 +2842,14 @@ pub(crate) fn relay_path_texts(sk: &mut Sketch) -> Vec<String> {
     let mut warn = Vec::new();
     for (id, source) in texts {
         match sk.saved_text_source_geometry(&source) {
-            Ok((geom, _)) if geom.is_empty() => warn.push(format!("the {} makes no outline", source.describe_with(&|id| doc.feature_label(id)))),
+            Ok((geom, _)) if geom.is_empty() => warn.push(format!("the {} makes no outline", source.describe())),
             // (A missing font was told when the links were set, before the solve.)
             Ok((geom, _)) => {
                 if let Err(e) = sk.update_link(&id, &geom) {
-                    warn.push(format!("{}: {e}", source.describe_with(&|id| doc.feature_label(id))));
+                    warn.push(format!("{}: {e}", source.describe()));
                 }
             }
-            Err(e) => warn.push(format!("{}: {e}", source.describe_with(&|id| doc.feature_label(id)))),
+            Err(e) => warn.push(format!("{}: {e}", source.describe())),
         }
     }
     warn
