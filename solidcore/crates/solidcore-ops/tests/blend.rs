@@ -123,16 +123,23 @@ fn a_slotted_sphere_with_rounded_rims_can_round_its_floor_ring() {
         let brep = body.kernel();
         let mut cylinders = 0;
         let mut turns = 0;
-        for index in rounded.made {
-            let surface = face::surface(&brep, brep.face_list()[index])
-                .unwrap()
-                .unwrap();
+        for &face_id in brep.face_list() {
+            let surface = face::surface(&brep, face_id).unwrap().unwrap();
             match surface.procedural_blend() {
                 Some(BlendRef::Exact { round, .. }) if round.class == ExactClass::Line => {
+                    assert_eq!(round.radius().to_bits(), radius.to_bits());
                     cylinders += 1;
                 }
-                Some(BlendRef::Procedural(_)) => turns += 1,
-                _ => panic!("unexpected floor blend face {index}"),
+                Some(BlendRef::Procedural(round)) => {
+                    for side in [0, 1] {
+                        assert_eq!(
+                            round.offset(side).unwrap().abs().to_bits(),
+                            radius.to_bits()
+                        );
+                    }
+                    turns += 1;
+                }
+                _ => {}
             }
         }
         assert_eq!([cylinders, turns], [2, 4]);
