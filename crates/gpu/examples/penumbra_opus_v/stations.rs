@@ -183,7 +183,7 @@ pub fn race_optic(kind: &str, center: Vec3) -> R<Vec<ProductMesh>> {
     };
     let optic = super::vehicle::translate(glass(&format!("Opus V | chicane {label}"), mesh, ior, absorb)?, center - mid);
     let mount = super::vehicle::translate(
-        solid(&format!("Opus V | chicane {label} mount"), block([0., 0., -26.], [13., 12., 15.]), [90, 111, 135], 1., 0.32, 1.5)?,
+        solid(format!("Opus V | chicane {label} mount"), block([0., 0., -26.], [13., 12., 15.]), [90, 111, 135], 1., 0.32, 1.5)?,
         center,
     );
     Ok(vec![optic, mount])

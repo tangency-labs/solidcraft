@@ -1625,29 +1625,29 @@ fn camera_window(
         let [r, g_ext, blue, ior] = g.map_or([0.0; 4], |g| g.attenuation_ior);
         vec4(&mut b, [r, g_ext, blue], ior);
         let mut planes = g.and_then(|g| g.prism_planes).unwrap_or([[0.0; 4]; 5]);
-        if let Some(g) = g {
-            if let Some([lo, hi]) = g.ideal_opaque_box {
-                // Box-only descriptor; prism plane interpretation is unchanged.
-                planes[0] = [lo[0], lo[1], lo[2], f32::from(g.ideal_contact_mode)];
-                planes[1] = [hi[0], hi[1], hi[2], 0.0];
-                if let Some(occurrence) = g.crossing_opaque_occurrence {
-                    planes[4] = [occurrence as f32, 0.0, 0.0, 1.0];
+        if let Some(g) = g
+            && let Some([lo, hi]) = g.ideal_opaque_box
+        {
+            // Box-only descriptor; prism plane interpretation is unchanged.
+            planes[0] = [lo[0], lo[1], lo[2], f32::from(g.ideal_contact_mode)];
+            planes[1] = [hi[0], hi[1], hi[2], 0.0];
+            if let Some(occurrence) = g.crossing_opaque_occurrence {
+                planes[4] = [occurrence as f32, 0.0, 0.0, 1.0];
+            }
+            match g.ideal_contact_mode {
+                // Prescribed passive power fractions.
+                2 => planes[2] = [0.25, 0.5, 0.75, 0.0],
+                // Explicit synthetic absolute complex indices n+i*k, not
+                // a reconstruction from a material's existing RGB F0.
+                3 => {
+                    planes[2] = [0.20, 0.82, 1.35, 0.0];
+                    planes[3] = [3.1, 2.4, 1.9, 0.0];
                 }
-                match g.ideal_contact_mode {
-                    // Prescribed passive power fractions.
-                    2 => planes[2] = [0.25, 0.5, 0.75, 0.0],
-                    // Explicit synthetic absolute complex indices n+i*k, not
-                    // a reconstruction from a material's existing RGB F0.
-                    3 => {
-                        planes[2] = [0.20, 0.82, 1.35, 0.0];
-                        planes[3] = [3.1, 2.4, 1.9, 0.0];
-                    }
-                    4 => {
-                        let material = g.rough_bond_material.ok_or_else(|| scene_error("Penumbra rough bond has no explicit optical material"))?;
-                        [planes[2], planes[3]] = material.gpu_planes();
-                    }
-                    _ => {}
+                4 => {
+                    let material = g.rough_bond_material.ok_or_else(|| scene_error("Penumbra rough bond has no explicit optical material"))?;
+                    [planes[2], planes[3]] = material.gpu_planes();
                 }
+                _ => {}
             }
         }
         for [x, y, z, offset] in planes {
@@ -2068,7 +2068,7 @@ impl ImageExecutor for Executor {
         if let Some(maps) = request.textures.as_deref() {
             textured::certify_dielectric_metallic(maps, scene, cancel)?;
         }
-        let (studio, d, rgb) = benchmark_lighting(image_lighting_options(o, &request), request.camera.target, &self.gpu)?;
+        let (studio, d, rgb) = benchmark_lighting(image_lighting_options(o, request), request.camera.target, &self.gpu)?;
         let mut glass = optical_volumes(scene, request, o, self.workload)?;
         let _ = core::pack_lights(Some(&studio)).map_err(|e| invalid(e.to_string()))?;
         let mut geometry = lower_scene_profile(
