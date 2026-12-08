@@ -7480,7 +7480,7 @@ pub(super) fn sweep_options(s: &Session, p: &Value, cmd: &str) -> Result<(SweepO
         Some(_) => {
             let t = expr(p, "twist").ok_or_else(|| bad(cmd, "`twist` must be an angle or an expression"))?;
             let v = s.doc.eval(&t, Kind::Angle).map_err(|e| bad(cmd, format!("twist: {e}")))?;
-            if !(v.is_finite() && v.abs() <= solidcraft_kernel::SweepControl::MAX_TWIST) {
+            if !(v.is_finite() && v.abs() <= solidcraft_kernel::SweepOptions::MAX_TWIST) {
                 return Err(bad(cmd, "`twist` must be within four turns (1440 deg)"));
             }
             Some(t)
@@ -7491,7 +7491,7 @@ pub(super) fn sweep_options(s: &Session, p: &Value, cmd: &str) -> Result<(SweepO
         Some(_) => {
             let k = req_expr(cmd, p, "scale")?;
             let v = s.doc.eval(&k, Kind::Unitless).map_err(|e| bad(cmd, format!("scale: {e}")))?;
-            let range = solidcraft_kernel::SweepControl::MIN_SCALE..=solidcraft_kernel::SweepControl::MAX_SCALE;
+            let range = solidcraft_kernel::SweepOptions::MIN_SCALE..=solidcraft_kernel::SweepOptions::MAX_SCALE;
             if !(v.is_finite() && range.contains(&v)) {
                 return Err(bad(cmd, "`scale` (the end scale) must be between 0.01 and 100"));
             }

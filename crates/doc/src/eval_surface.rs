@@ -1168,7 +1168,7 @@ fn sheet_swept(
     ss: &SolvedSketch,
     chains: &[Vec<Seg2>],
     path: &[kernel::PathSeg],
-    ctl: &kernel::SweepControl,
+    ctl: &kernel::SweepOptions,
     whole_curves: bool,
 ) -> Result<kernel::Body> {
     if !whole_curves {

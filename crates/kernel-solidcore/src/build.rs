@@ -1863,7 +1863,7 @@ fn smlib_sweep(
     plane: &Plane,
     region: &Region2,
     path: &[PathSeg],
-    ctl: &crate::SweepControl,
+    ctl: &crate::SweepOptions,
     one_curve: Option<&dyn Fn(&Seg2, &Seg2) -> bool>,
 ) -> Result<Body> {
     ctl.check()?;
@@ -1902,13 +1902,13 @@ pub fn path_polyline(path: &[PathSeg]) -> Result<Vec<Vec3>> {
 /// Sweep a planar region along a chain of path segments, keeping the profile perpendicular to
 /// the path; at sharp corners the walls meet in mitres. [`sweep_with`] with the default options.
 pub fn sweep(plane: &Plane, region: &Region2, path: &[PathSeg]) -> Result<Body> {
-    sweep_with(plane, region, path, &crate::SweepControl::default())
+    sweep_with(plane, region, path, &crate::SweepOptions::default())
 }
 
 /// Sweep a planar region along a chain of path segments, keeping the profile perpendicular to
 /// the path (at sharp corners the walls meet in mitres), with sweep options: a twist, an end
 /// scale, guide rails or an orientation direction place the profile at stations along the path.
-pub fn sweep_with(plane: &Plane, region: &Region2, path: &[PathSeg], ctl: &crate::SweepControl) -> Result<Body> {
+pub fn sweep_with(plane: &Plane, region: &Region2, path: &[PathSeg], ctl: &crate::SweepOptions) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "sweep_with");
     smlib_sweep(plane, region, path, ctl, None)
 }
@@ -1922,7 +1922,7 @@ pub fn sweep_whole_sides(
     plane: &Plane,
     region: &Region2,
     path: &[PathSeg],
-    ctl: &crate::SweepControl,
+    ctl: &crate::SweepOptions,
     one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
 ) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "sweep_whole_sides");

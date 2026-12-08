@@ -1662,7 +1662,7 @@ mod tests {
 
     /// The 3D sketch path of one drawn spline through `fit`.
     fn drawn(fit: Vec<Vec3>) -> PointPath {
-        PointPath { pieces: vec![crate::PathPiece::Spline { fit, reversed: false }] }
+        PointPath { pieces: vec![crate::PointPiece::Spline { fit, reversed: false }] }
     }
 
     fn on_path<'a>(label: &str, path: &'a PointPath) -> BoundaryCurve<'a> {
@@ -1731,9 +1731,9 @@ mod tests {
             let circle = solidcore_record::brep::Curve::Circle { frame, radius: 10.0 };
             PointPath {
                 pieces: vec![
-                    crate::PathPiece::Spans(crate::curve_path(&circle, [0.0, FRAC_PI_2]).unwrap()),
-                    crate::PathPiece::Polyline(vec![Vec3::new(0.0, 10.0, z), Vec3::new(-10.0, 10.0, z)]),
-                    crate::PathPiece::Spline {
+                    crate::PointPiece::Spans(crate::curve_path(&circle, [0.0, FRAC_PI_2]).unwrap()),
+                    crate::PointPiece::Polyline(vec![Vec3::new(0.0, 10.0, z), Vec3::new(-10.0, 10.0, z)]),
+                    crate::PointPiece::Spline {
                         fit: vec![Vec3::new(-10.0, 10.0, z), Vec3::new(-20.0, 8.0, z), Vec3::new(-30.0, 2.0, z)],
                         reversed: false,
                     },
@@ -1758,7 +1758,7 @@ mod tests {
         // an arc that turns nothing has no length: it is no curve to prove
         let still = PathSeg::Arc { a: Vec3::new(10.0, 0.0, 0.0), center: Vec3::ZERO, axis: Vec3::new(0.0, 0.0, 1.0), angle: 0.0 };
         let mut with_still = low.clone();
-        with_still.pieces.insert(0, crate::PathPiece::Spans(vec![still]));
+        with_still.pieces.insert(0, crate::PointPiece::Spans(vec![still]));
         assert_eq!(path_pieces(&with_still).unwrap().len(), pieces.len());
         let body = boundary_surface(&[on_path("U1", &low), on_path("U2", &high)], &[]).unwrap();
         assert_eq!((body.face_count(), body.edge_count()), (1, 4));

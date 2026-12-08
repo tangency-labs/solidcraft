@@ -1635,13 +1635,13 @@ fn revolved_sheet(
 /// revolution, exactly); at a corner the walls meet in a mitre, as the solid sweep's do. The
 /// walls form one surface body with no caps; its history has no operands: every face is new.
 pub fn sweep_sheet(plane: &Plane, chains: &[Vec<Seg2>], path: &[crate::PathSeg]) -> Result<Body> {
-    sweep_sheet_with(plane, chains, path, &crate::SweepControl::default())
+    sweep_sheet_with(plane, chains, path, &crate::SweepOptions::default())
 }
 
 /// [`sweep_sheet`] with sweep options: orientation, twist, end scale and guide rails place the
 /// chains at stations along the path by [`crate::sweep_path`]'s laws (each section the chain's
 /// exact image) for SMLib to skin the walls through.
-pub fn sweep_sheet_with(plane: &Plane, chains: &[Vec<Seg2>], path: &[crate::PathSeg], ctl: &crate::SweepControl) -> Result<Body> {
+pub fn sweep_sheet_with(plane: &Plane, chains: &[Vec<Seg2>], path: &[crate::PathSeg], ctl: &crate::SweepOptions) -> Result<Body> {
     swept_sheet(plane, chains, path, ctl, None)
 }
 
@@ -1655,7 +1655,7 @@ pub fn sweep_sheet_whole_curves(
     plane: &Plane,
     chains: &[Vec<Seg2>],
     path: &[crate::PathSeg],
-    ctl: &crate::SweepControl,
+    ctl: &crate::SweepOptions,
     one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
 ) -> Result<Body> {
     swept_sheet(plane, chains, path, ctl, Some(&joining(one_curve)))
@@ -1666,7 +1666,7 @@ pub fn sweep_sheet_point_path_whole_curves(
     plane: &Plane,
     chains: &[Vec<Seg2>],
     path: &crate::PointPath,
-    ctl: &crate::SweepControl,
+    ctl: &crate::SweepOptions,
     one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
 ) -> Result<Body> {
     sweep_sheet_whole_curves(plane, chains, &crate::point_path::path_segs(path)?, ctl, one_curve)
@@ -1676,7 +1676,7 @@ fn swept_sheet(
     plane: &Plane,
     chains: &[Vec<Seg2>],
     path: &[crate::PathSeg],
-    ctl: &crate::SweepControl,
+    ctl: &crate::SweepOptions,
     joins: Option<&dyn Fn(&Seg2, &Seg2) -> bool>,
 ) -> Result<Body> {
     crate::checks::sweep_sheet(plane, chains, path, ctl)?;
@@ -1726,11 +1726,11 @@ fn smooth_runs(path: &[crate::PathSeg]) -> Result<Vec<std::ops::Range<usize>>> {
 /// A surface swept from chains of sketch segments on `plane` along a 3D polyline path: along the
 /// lines between its points, as [`sweep_sheet`] sweeps them.
 pub fn sweep_sheet_points(plane: &Plane, chains: &[Vec<Seg2>], path: &[Vec3]) -> Result<Body> {
-    sweep_sheet_points_with(plane, chains, path, &crate::SweepControl::default())
+    sweep_sheet_points_with(plane, chains, path, &crate::SweepOptions::default())
 }
 
 /// [`sweep_sheet_points`] with sweep options (see [`sweep_sheet_with`]).
-pub fn sweep_sheet_points_with(plane: &Plane, chains: &[Vec<Seg2>], path: &[Vec3], ctl: &crate::SweepControl) -> Result<Body> {
+pub fn sweep_sheet_points_with(plane: &Plane, chains: &[Vec<Seg2>], path: &[Vec3], ctl: &crate::SweepOptions) -> Result<Body> {
     sweep_sheet_with(plane, chains, &crate::adopt::polyline_path(path)?, ctl)
 }
 
@@ -1738,7 +1738,7 @@ pub fn sweep_sheet_points_with(plane: &Plane, chains: &[Vec<Seg2>], path: &[Vec3
 /// ([`crate::PointPath`]): each drawn 3D spline exactly, as its spans, and each polyline as the
 /// lines between its points, as the solid sweep follows them ([`crate::sweep_point_path_with`]).
 /// A smooth spline is one smooth run, so each chain sweeps to one wall along it (#17828).
-pub fn sweep_sheet_point_path_with(plane: &Plane, chains: &[Vec<Seg2>], path: &crate::PointPath, ctl: &crate::SweepControl) -> Result<Body> {
+pub fn sweep_sheet_point_path_with(plane: &Plane, chains: &[Vec<Seg2>], path: &crate::PointPath, ctl: &crate::SweepOptions) -> Result<Body> {
     sweep_sheet_with(plane, chains, &crate::point_path::path_segs(path)?, ctl)
 }
 
@@ -2882,7 +2882,7 @@ mod imp {
     /// The chain carried through stations along `path` placed by [`crate::sweep_path`]'s laws for
     /// `ctl` (a station per degree the path and the twist turn), SMLib skinning its walls through
     /// the sections with open ends (`smlib_sweep_stations`).
-    pub(super) fn swept_stations(plane: &Plane, chain: &[Numbered], path: &[crate::PathSeg], ctl: &crate::SweepControl) -> Result<Brep> {
+    pub(super) fn swept_stations(plane: &Plane, chain: &[Numbered], path: &[crate::PathSeg], ctl: &crate::SweepOptions) -> Result<Brep> {
         let turn: f64 = path.iter().map(turn_of).sum::<f64>() + ctl.twist.abs();
         let rail_points = ctl.rails.iter().map(Vec::len).max().unwrap_or(0);
         let n = ((turn / 1f64.to_radians()).ceil() as usize).max(rail_points.saturating_sub(1)).clamp(MIN_STATIONS, MAX_STATIONS);
@@ -3286,7 +3286,7 @@ mod tests {
     fn sweep_sheet_whole_curves_sweeps_one_wall_over_the_spans_of_one_curve() {
         let chain = vec![three_spans().to_vec()];
         let up = [crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 10.0) }];
-        let plain = crate::SweepControl::default();
+        let plain = crate::SweepOptions::default();
         let apart = sweep_sheet_with(&Plane::XY, &chain, &up, &plain).unwrap();
         assert_eq!(apart.record().faces.len(), 3);
         let whole = sweep_sheet_whole_curves(&Plane::XY, &chain, &up, &plain, &|_, _| true).unwrap();
@@ -3302,7 +3302,7 @@ mod tests {
         assert_eq!(whole.record().faces.len(), 2, "one wall each side of the mitre");
         let (a, w) = (measure(&apart).unwrap(), measure(&whole).unwrap());
         assert!((a.area - w.area).abs() < 1e-6 * a.area, "the same surface: {} and {}", a.area, w.area);
-        let twisted = crate::SweepControl { twist: 0.5, ..crate::SweepControl::default() };
+        let twisted = crate::SweepOptions { twist: 0.5, ..crate::SweepOptions::default() };
         let stations = sweep_sheet_whole_curves(&Plane::XY, &chain, &up, &twisted, &|_, _| true).unwrap();
         let before = sweep_sheet_with(&Plane::XY, &chain, &up, &twisted).unwrap();
         assert_eq!(stations.record().faces.len(), before.record().faces.len(), "a twist sweeps as before");
@@ -3539,7 +3539,7 @@ mod tests {
     /// line's length times the spline's: its length from its exact spans, not its samples.
     #[test]
     fn sweep_sheet_along_a_closed_spline_is_one_closed_wall() {
-        use crate::{PathPiece, PointPath, SpaceBezier, SweepControl};
+        use crate::{PointPath, PointPiece, SpaceBezier, SweepOptions};
         let ring = |z: &dyn Fn(usize) -> f64| -> Vec<Vec3> {
             (0..=8)
                 .map(|i| {
@@ -3550,10 +3550,10 @@ mod tests {
         };
         let line = vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(0.0, 5.0) }];
         let flat = ring(&|_| 0.0);
-        let path = PointPath { pieces: vec![PathPiece::Spline { fit: flat.clone(), reversed: false }] };
+        let path = PointPath { pieces: vec![PointPiece::Spline { fit: flat.clone(), reversed: false }] };
         // The profile stands on the path's start, square to it: x out from the centre, y up.
         let plane = Plane { origin: Vec3::new(20.0, 0.0, 0.0), x: Vec3::X, y: Vec3::Z };
-        let band = sweep_sheet_point_path_with(&plane, std::slice::from_ref(&line), &path, &SweepControl::default()).unwrap();
+        let band = sweep_sheet_point_path_with(&plane, std::slice::from_ref(&line), &path, &SweepOptions::default()).unwrap();
         let length: f64 =
             solidcraft_geom::catmull_rom::beziers(&flat).unwrap().into_iter().map(|p| SpaceBezier::cubic(p).unwrap().length().unwrap()).sum();
         // One wall, its two ends one seam: the seam and the line's two ends round the path.
@@ -3563,10 +3563,10 @@ mod tests {
         // As the reported path: the fit points up and down by 5 in turn, a line out from it in
         // the plane of the path's start. Its frame closes round the path, so the wall does too.
         let wavy = ring(&|i| if i % 2 == 0 { 9.0 } else { 4.0 });
-        let path = PointPath { pieces: vec![PathPiece::Spline { fit: wavy, reversed: false }] };
+        let path = PointPath { pieces: vec![PointPiece::Spline { fit: wavy, reversed: false }] };
         let flat_at = Plane { origin: Vec3::new(0.0, 0.0, 9.0), x: Vec3::X, y: Vec3::Y };
         let radial = vec![Seg2::Line { a: Vec2::new(20.0, 0.0), b: Vec2::new(28.0, 0.0) }];
-        let wall = sweep_sheet_point_path_with(&flat_at, &[radial], &path, &SweepControl::default()).unwrap();
+        let wall = sweep_sheet_point_path_with(&flat_at, &[radial], &path, &SweepOptions::default()).unwrap();
         assert!(wall.is_surface() && wall.face_count() == 1 && wall.edge_count() == 3, "{} faces, {} edges", wall.face_count(), wall.edge_count());
     }
 
@@ -3583,7 +3583,7 @@ mod tests {
         assert!(sweep_sheet_points(&Plane::XY, std::slice::from_ref(&line), &[Vec3::ZERO]).is_err());
         assert!(sweep_sheet_points(&Plane::XY, std::slice::from_ref(&line), &[Vec3::ZERO, Vec3::new(f64::NAN, 0.0, 0.0)]).is_err());
         let nan = crate::PointPath::polyline(vec![Vec3::ZERO, Vec3::new(0.0, 0.0, f64::NAN), Vec3::new(0.0, 0.0, 5.0), Vec3::new(0.0, 0.0, 10.0)]);
-        assert!(sweep_sheet_point_path_with(&Plane::XY, std::slice::from_ref(&line), &nan, &crate::SweepControl::default()).is_err());
+        assert!(sweep_sheet_point_path_with(&Plane::XY, std::slice::from_ref(&line), &nan, &crate::SweepOptions::default()).is_err());
     }
 
     /// A lofted sheet's walls face the side Surface Extrude's would at the first section: a cone

@@ -17,7 +17,7 @@ use solidcraft_geom::catmull_rom;
 use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
-use crate::{KernelError, PathSeg, Result, SweepControl};
+use crate::{KernelError, PathSeg, Result, SweepOptions};
 
 /// The point `t` of the way along polyline `line` (0 its first point, 1 its last), by length; `None`
 /// for a line of no length. A drawing leader's end on an edge (#22195).
@@ -65,23 +65,23 @@ pub fn polyline_fraction_at(line: &[Vec3], at: Vec3) -> Option<f64> {
 
 /// A sweep path through 3D sketch curves and its pieces: kernel-api's
 /// [`solidcraft_kernel_api::PointPath`] and [`solidcraft_kernel_api::PointPiece`] (a curve the
-/// kernel holds exactly is [`PathPiece::Spans`] of [`PathSeg`]s: a sketch curve,
+/// kernel holds exactly is [`PointPiece::Spans`] of [`PathSeg`]s: a sketch curve,
 /// [`PathSeg::of_sketch`], or a body edge, [`edge_path`]).
-pub use solidcraft_kernel_api::{PointPath, PointPiece as PathPiece};
+pub use solidcraft_kernel_api::{PointPath, PointPiece};
 
 /// The piece's points in its direction of travel: the polyline, or the spline's samples
 /// ([`catmull_rom::samples`]).
-pub fn piece_points(piece: &PathPiece) -> Vec<Vec3> {
+pub fn piece_points(piece: &PointPiece) -> Vec<Vec3> {
     match piece {
-        PathPiece::Polyline(pts) => pts.clone(),
-        PathPiece::Spline { fit, reversed } => {
+        PointPiece::Polyline(pts) => pts.clone(),
+        PointPiece::Spline { fit, reversed } => {
             let mut pts = catmull_rom::samples(fit);
             if *reversed {
                 pts.reverse();
             }
             pts
         }
-        PathPiece::Spans(segs) => {
+        PointPiece::Spans(segs) => {
             let mut pts: Vec<Vec3> = segs.first().map(PathSeg::start).into_iter().collect();
             for s in segs {
                 pts.extend(s.points_after_start(1e-2));
@@ -94,11 +94,11 @@ pub fn piece_points(piece: &PathPiece) -> Vec<Vec3> {
 /// The piece's exact segments in the direction of travel: a spline of three or more fit points
 /// as its spans ([`PathSeg::Bezier`]), a curve held exactly as its segments; `None` for a
 /// polyline (and a spline of one or two points, a point or a line).
-pub fn piece_spans(piece: &PathPiece) -> Result<Option<Vec<PathSeg>>> {
+pub fn piece_spans(piece: &PointPiece) -> Result<Option<Vec<PathSeg>>> {
     let (fit, reversed) = match piece {
-        PathPiece::Spline { fit, reversed } => (fit, reversed),
-        PathPiece::Spans(segs) => return Ok(Some(segs.clone())),
-        PathPiece::Polyline(_) => return Ok(None),
+        PointPiece::Spline { fit, reversed } => (fit, reversed),
+        PointPiece::Spans(segs) => return Ok(Some(segs.clone())),
+        PointPiece::Polyline(_) => return Ok(None),
     };
     let spans = catmull_rom::beziers(fit).ok_or_else(|| KernelError::Invalid("the 3D sketch spline is not finite".into()))?;
     if spans.is_empty() {
@@ -159,7 +159,7 @@ pub(crate) fn path_segs_by_piece(path: &PointPath) -> Result<Vec<(PathSeg, usize
 
 /// Sweep a planar region along a path through 3D sketch curves: its splines exactly, its
 /// polylines as lines (through SMLib).
-pub fn sweep_point_path_with(plane: &Plane, region: &Region2, path: &PointPath, ctl: &SweepControl) -> Result<Body> {
+pub fn sweep_point_path_with(plane: &Plane, region: &Region2, path: &PointPath, ctl: &SweepOptions) -> Result<Body> {
     ctl.check()?;
     crate::sweep_path::smlib_sweep_points(plane, region, path, ctl)
 }

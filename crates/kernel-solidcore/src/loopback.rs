@@ -412,8 +412,8 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         path: &[solidcraft_kernel_api::PathSpan],
         options: &solidcraft_kernel_api::SweepOptions,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
-        let made = crate::sweep_api::segs(path)
-            .and_then(|path| crate::held_kernel::bypassed(|| crate::sweep_sheet_with(plane, chains, &path, &crate::sweep_api::control(options))));
+        let made =
+            crate::sweep_api::segs(path).and_then(|path| crate::held_kernel::bypassed(|| crate::sweep_sheet_with(plane, chains, &path, options)));
         Self::held(made)
     }
 

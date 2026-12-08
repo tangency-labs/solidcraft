@@ -11,7 +11,7 @@ use solidcraft_kernel_api::{BoolOp, ChamferSide, Continuity, DomeShape, DraftCor
 
 use super::body::{Body, SplitTool, refused};
 use super::unanswered;
-use crate::{PathPiece, PathSeg, PointPath, RegionWithHistory, Result, SweepControl};
+use crate::{PathSeg, PointPath, PointPiece, RegionWithHistory, Result, SweepOptions};
 
 /// `body` with the corner at each vertex of `vertices` cut off by the plane through the points
 /// `distances` along its three straight edges.
@@ -1555,7 +1555,7 @@ pub fn sweep_whole_sides(
     _plane: &Plane,
     _region: &Region2,
     _path: &[PathSeg],
-    _ctl: &SweepControl,
+    _ctl: &SweepOptions,
     _one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
 ) -> Result<Body> {
     refused("sweep whole sides")
@@ -1566,7 +1566,7 @@ pub fn sweep_whole_sides(
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn sweep_with(_plane: &Plane, _region: &Region2, _path: &[PathSeg], _ctl: &SweepControl) -> Result<Body> {
+pub fn sweep_with(_plane: &Plane, _region: &Region2, _path: &[PathSeg], _ctl: &SweepOptions) -> Result<Body> {
     refused("sweep with")
 }
 
@@ -1574,7 +1574,7 @@ pub fn sweep_with(_plane: &Plane, _region: &Region2, _path: &[PathSeg], _ctl: &S
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn sweep_sheet_points_with(_plane: &Plane, _chains: &[Vec<Seg2>], _path: &[Vec3], _ctl: &SweepControl) -> Result<Body> {
+pub fn sweep_sheet_points_with(_plane: &Plane, _chains: &[Vec<Seg2>], _path: &[Vec3], _ctl: &SweepOptions) -> Result<Body> {
     refused("sweep sheet points with")
 }
 
@@ -1587,7 +1587,7 @@ pub fn sweep_sheet_whole_curves(
     _plane: &Plane,
     _chains: &[Vec<Seg2>],
     _path: &[PathSeg],
-    _ctl: &SweepControl,
+    _ctl: &SweepOptions,
     _one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
 ) -> Result<Body> {
     refused("sweep sheet whole curves")
@@ -1597,7 +1597,7 @@ pub fn sweep_sheet_whole_curves(
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn sweep_sheet_with(_plane: &Plane, _chains: &[Vec<Seg2>], _path: &[PathSeg], _ctl: &SweepControl) -> Result<Body> {
+pub fn sweep_sheet_with(_plane: &Plane, _chains: &[Vec<Seg2>], _path: &[PathSeg], _ctl: &SweepOptions) -> Result<Body> {
     refused("sweep sheet with")
 }
 
@@ -1606,7 +1606,7 @@ pub fn sweep_sheet_with(_plane: &Plane, _chains: &[Vec<Seg2>], _path: &[PathSeg]
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn sweep_point_path_with(_plane: &Plane, _region: &Region2, _path: &PointPath, _ctl: &SweepControl) -> Result<Body> {
+pub fn sweep_point_path_with(_plane: &Plane, _region: &Region2, _path: &PointPath, _ctl: &SweepOptions) -> Result<Body> {
     refused("sweep point path with")
 }
 
@@ -1618,7 +1618,7 @@ pub fn sweep_sheet_point_path_whole_curves(
     _plane: &Plane,
     _chains: &[Vec<Seg2>],
     _path: &PointPath,
-    _ctl: &SweepControl,
+    _ctl: &SweepOptions,
     _one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
 ) -> Result<Body> {
     refused("sweep sheet point path whole curves")
@@ -1629,7 +1629,7 @@ pub fn sweep_sheet_point_path_whole_curves(
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn sweep_sheet_point_path_with(_plane: &Plane, _chains: &[Vec<Seg2>], _path: &PointPath, _ctl: &SweepControl) -> Result<Body> {
+pub fn sweep_sheet_point_path_with(_plane: &Plane, _chains: &[Vec<Seg2>], _path: &PointPath, _ctl: &SweepOptions) -> Result<Body> {
     refused("sweep sheet point path with")
 }
 
@@ -1637,7 +1637,7 @@ pub fn sweep_sheet_point_path_with(_plane: &Plane, _chains: &[Vec<Seg2>], _path:
 ///
 /// Unanswered in the stub build ([`super::unanswered`]).
 #[must_use]
-pub fn piece_points(_piece: &PathPiece) -> Vec<Vec3> {
+pub fn piece_points(_piece: &PointPiece) -> Vec<Vec3> {
     unanswered("piece_points", Vec::new())
 }
 
@@ -1645,7 +1645,7 @@ pub fn piece_points(_piece: &PathPiece) -> Vec<Vec3> {
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn piece_spans(_piece: &PathPiece) -> Result<Option<Vec<PathSeg>>> {
+pub fn piece_spans(_piece: &PointPiece) -> Result<Option<Vec<PathSeg>>> {
     refused("piece spans")
 }
 
