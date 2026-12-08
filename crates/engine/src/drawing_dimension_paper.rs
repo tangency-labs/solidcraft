@@ -17,6 +17,7 @@ use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::dimension::{Dimension, DimensionKind, LabelKind, Resolved, ResolvedTolerance, TextPlace};
 use solidcraft_doc::drawing::line_maths::{LineCoords, covers, spread_along};
 use solidcraft_doc::drawing::measure::LinearDirection;
+use solidcraft_geom::drawing_break::BreakMap;
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::gdt::Standard;
 use solidcraft_geom::paper::annotate::{ArrowShape, Terminator};
@@ -255,6 +256,7 @@ pub fn paper_group(
     resolved: &Resolved,
     frame: &ViewFrame,
     rotation: f64,
+    breaks: Option<&BreakMap>,
     group: LineGroup,
     text_direction: TextDirection,
     lettering: &PaperFonts,
@@ -262,7 +264,7 @@ pub fn paper_group(
 ) -> Option<OnPaper> {
     let line_mm = LineKind::Thin.width_mm(group);
     let turn = Turn::of(rotation);
-    let on: Vec<Vec2> = resolved.points.iter().map(|p| turn.back(frame.to_paper(*p))).collect();
+    let on = anchor_points(resolved, frame, turn, breaks)?;
     let set = |text: Option<&str>| Text::set(text, TEXT_MM, lettering, &TextStyle::default());
     let sizes = text_direction.sizes();
     // Unidirectional text stays horizontal on the sheet even on a rotated view, so non-ordinate
@@ -301,6 +303,23 @@ pub fn paper_group(
         item
     }));
     Some(OnPaper { group: Group { object: dimension.id, kind: ObjectKind::Dimension, items }, fonts, why, pending, layout: laid })
+}
+
+/// Measurements and text come from the original model. Only their anchors move on paper.
+/// A point removed by a cut has no position where an extension line could attach.
+fn anchor_points(resolved: &Resolved, frame: &ViewFrame, turn: Turn, breaks: Option<&BreakMap>) -> Option<Vec<Vec2>> {
+    resolved
+        .points
+        .iter()
+        .map(|p| {
+            let paper = frame.to_paper(*p);
+            let shown = match breaks {
+                Some(map) => solidcraft_feature_drawing::view_break::paper_point(frame, map, paper).ok()??,
+                None => paper,
+            };
+            Some(turn.back(shown))
+        })
+        .collect()
 }
 
 /// The box of a text `half` in size centred on `centre` and running along `dir`, its corners as
@@ -488,13 +507,14 @@ pub(crate) fn dragged(
     resolved: &Resolved,
     frame: &ViewFrame,
     rotation: f64,
+    breaks: Option<&BreakMap>,
     text_direction: TextDirection,
     lettering: &PaperFonts,
     drag: Drag,
 ) -> Result<(f64, TextPlace), NotDragged> {
     let sizes = text_direction.sizes();
     let turn = Turn::of(rotation);
-    let on: Vec<Vec2> = resolved.points.iter().map(|p| turn.back(frame.to_paper(*p))).collect();
+    let on = anchor_points(resolved, frame, turn, breaks).ok_or(NotDragged::NoPlace)?;
     let drag = match drag {
         Drag::Text(p) => Drag::Text(turn.back(p)),
         Drag::Line(p) => Drag::Line(turn.back(p)),
