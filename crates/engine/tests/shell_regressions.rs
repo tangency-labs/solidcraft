@@ -132,6 +132,39 @@ fn an_outside_shell_of_a_round_tangent_to_a_pocket_wall_builds() {
     sound(&s);
 }
 
+/// #15640: a cup turned about a vertical axis: a flat base (radius 26.5 at z 6.5), a short
+/// upright wall, a 45° flare out to a 12.5 radius bulge, and a cone in to a flat top (radius 26.5
+/// at z 83). Shelling it 2 mm inward with the top open was refused, "not supported yet: SMLib
+/// shell for this geometry". It builds one closed sound body. The wall is about 2 mm everywhere,
+/// so its volume is close to 2 × the area left closed (the solid's area less the top's
+/// π · 26.5²): a little less, since the surface is convex but for the base's step.
+#[test]
+fn an_inward_shell_of_a_turned_cup_open_at_its_top_builds() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "CupProfile"}));
+    // XZ's second axis points down: v = -z. The axis is the line x = -55.
+    let (flare_top, bulge_bottom) = ([-96.33883476483184, -23.08916523516816], [-99.18784819126171, -36.36017831974531]);
+    run(&mut s, "sketch.line", json!({"points": [flare_top, [-81.5, -8.25], [-81.5, -6.5], [-55, -6.5], [-55, -83], [-81.5, -83], bulge_bottom]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [-87.5, -31.928], "start": flare_top, "end": bulge_bottom}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.revolve",
+        json!({"sketch": "CupProfile", "axis": {"origin": [-55, 0, 0], "dir": [0, 0, 1]}, "angle": "360 deg", "body_name": "Cup"}),
+    );
+    sound(&s);
+    let area = solidcraft_kernel::measure(&s.model.state().bodies[0].body).unwrap().area;
+    let closed = area - std::f64::consts::PI * 26.5 * 26.5;
+    run(
+        &mut s,
+        "solid.shell",
+        json!({"body": "Cup", "faces": [[-47.87092139840698, -7.380682529403202, 83.0]], "tangent_chain": true, "thickness": "2 mm"}),
+    );
+    sound(&s);
+    let shelled = volume(&s);
+    assert!(shelled > 0.9 * 2.0 * closed && shelled < 2.0 * closed, "{shelled} vs 2 × {closed}");
+}
+
 /// #17210: a disc with two circles swept down slanting lines onto it from either side, both
 /// ending on one circle on the disc's top (oblique cylinders, mirror images, tangent to each
 /// other where their crossing curve meets the disc). Shelled with the bottom open, the two
