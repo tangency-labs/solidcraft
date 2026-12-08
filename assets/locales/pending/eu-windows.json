@@ -50,7 +50,7 @@
     "document.not_saved_yet": "Oraindik gorde gabe",
     "document.open_anyway": "Ireki hala ere",
     "document.open_elsewhere": "{name} dagoeneko irekita dago",
-    "document.open_elsewhere_detail": "{name} irekita dago {who} erabiltzailearen SolidCraft {app} aplikazioan, {when} irekia. Biek gordetzen baduzue, batek lana galduko du. Ireki irakurtzeko soilik, gainidatzi gabe begiratzeko.",
+    "document.open_elsewhere_detail": "{name} irekita dago SolidCraft {app} aplikazioan, hemen: {who} ({when} irekia). Biek gordetzen baduzue, batek lana galduko du. Ireki irakurtzeko soilik, gainidatzi gabe begiratzeko.",
     "document.open_read_only": "Ireki irakurtzeko soilik",
     "document.opened_read_only": "Irakurtzeko soilik ireki da: «Gorde» aukerak fitxategi berri bat eskatzen du",
     "document.overwrite": "Gainidatzi",
