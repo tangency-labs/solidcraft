@@ -1271,6 +1271,8 @@ pub struct Session {
     pub(crate) sketch_entry: Option<SketchEntry>,
     /// Annotate mode, while it is open (`annotation.begin`).
     pub(crate) annotating: Option<cmd::annotation_mode::AnnotateEntry>,
+    /// Assemble mode, while it is open (`assemble.begin`): the design it was entered in.
+    pub(crate) assembling: Option<String>,
     /// Sketch temporarily shown while editing a feature that consumes it. View state only.
     pub feature_edit_sketch: Option<u64>,
     pub selection: Vec<Sel>,
@@ -2304,6 +2306,7 @@ impl Session {
             model_focus: false,
             sketch_entry: None,
             annotating: None,
+            assembling: None,
             feature_edit_sketch: None,
             selection: Vec::new(),
             selection_all_bodies: false,
@@ -3621,6 +3624,10 @@ impl Session {
         self.model.set_background_checks(self.background_checks && !self.is_copy);
         let evaluated = self.model.evaluate_shared(&self.doc);
         self.model.set_background_checks(false);
+        // A weld change alone does not evaluate the timeline: its beads are laid here.
+        if !evaluated {
+            self.model.lay_weld_beads(&self.doc);
+        }
         if evaluated {
             self.evaluations = self.evaluations.saturating_add(1);
         }
@@ -5538,6 +5545,7 @@ impl Session {
             model_focus: self.model_focus,
             sketch_entry: self.sketch_entry.clone(),
             annotating: self.annotating.clone(),
+            assembling: self.assembling.clone(),
             feature_edit_sketch: self.feature_edit_sketch,
             selection: self.selection.clone(),
             selection_all_bodies: self.selection_all_bodies,
@@ -5724,6 +5732,7 @@ impl Session {
             model_focus: false,
             sketch_entry: None,
             annotating: None,
+            assembling: None,
             feature_edit_sketch: None,
             selection: Vec::new(),
             selection_all_bodies: false,
@@ -6295,6 +6304,13 @@ impl Session {
         }
     }
 
+    /// Drops the model's evaluation from every undo and redo step: taking a step evaluates it.
+    pub(crate) fn forget_step_evaluations(&mut self) {
+        for step in self.undo.iter_mut().chain(&mut self.redo) {
+            step.evaluated = None;
+        }
+    }
+
     /// Total bytes of superseded `FeatureKind::Import` payloads (`Arc<str>` STEP text and
     /// `SharedRecords`) retained in `self.undo` that are not shared with `self.doc`, deduplicated
     /// by `Arc` pointer.
@@ -6512,6 +6528,11 @@ impl Session {
         self.design_revision = computed.design_revision;
         self.ids = computed.ids;
         self.model = computed.model;
+        // A copy taken while the design was rebuilt beside the window, back after that rebuild
+        // landed: its model is built on the other build's, so the design is rebuilt again.
+        if computed.recheck.is_some() && self.recheck.is_none() {
+            self.recheck = cmd::open_saved_model::Recheck::start(self.doc.clone(), None, self.model.state(), self.validation());
+        }
         let prev_world_cache = std::mem::replace(&mut self.world_cache, computed.world_cache);
         // The joints in error for that model, as the computation's own refresh found them (#27039).
         self.joint_issues = computed.joint_issues;
