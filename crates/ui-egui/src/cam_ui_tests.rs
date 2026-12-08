@@ -75,6 +75,35 @@ fn toolbar_forms_make_a_job_and_its_toolpath_is_drawn() {
 }
 
 #[test]
+fn disable_an_operation_and_recalculate_cam_paths() {
+    let mut h = sketched();
+    define_tool(&mut h);
+    fill(&mut h, "cam.setup.create", |_| {});
+    fill(&mut h, "cam.op.pocket", |f| {
+        let Form::Op(op) = f else { panic!("not an operation form") };
+        op.bottom = "-3 mm".into();
+    });
+    h.frames(3);
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    assert!(!segments(&h.app, &proj).is_empty());
+    h.step(&json!({"widget": "Disable"})).unwrap();
+    h.frames(2);
+    assert!(h.app.session.doc.manufacture.setups[0].operations[0].disabled);
+    assert!(h.widget("Disabled").is_some() && h.widget("Enable").is_some());
+    assert!(segments(&h.app, &proj).is_empty());
+    h.step(&json!({"widget": "Enable"})).unwrap();
+    h.frames(2);
+    h.app.manufacture.show_paths = false;
+    h.app.manufacture.show_setups = false;
+    h.app.manufacture.cache = None;
+    let revision = h.app.session.revision;
+    h.step(&json!({"widget": "Recalculate All"})).unwrap();
+    assert_eq!(h.app.session.revision, revision);
+    assert!(h.app.manufacture.show_paths);
+    assert!(h.app.manufacture.cache.as_ref().is_some_and(|(_, paths, _)| paths.len() == 1));
+}
+
+#[test]
 fn toolpath_follows_the_design_and_errors_stay_in_the_window() {
     let mut h = sketched();
     h.app.run("parameters.add", json!({"name": "depth", "expression": "2 mm"})).unwrap();

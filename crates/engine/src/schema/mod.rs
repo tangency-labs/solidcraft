@@ -137,6 +137,7 @@ pub mod markups;
 pub mod mass_properties;
 pub mod material_properties;
 pub mod materials;
+pub mod manufacture;
 pub mod mesh;
 pub mod metadata;
 pub mod motion;

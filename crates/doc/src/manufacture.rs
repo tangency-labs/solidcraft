@@ -96,6 +96,8 @@ impl Default for StockDef {
 pub struct CamOperation {
     pub id: u64,
     pub name: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
     /// Tool number in the library.
     pub tool: u32,
     pub spindle_rpm: f64,
@@ -192,5 +194,46 @@ impl CamOperationKind {
             CamOperationKind::Pocket { .. } => "pocket",
             CamOperationKind::Drill { .. } => "drill",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cam_disabled_operation_survives_saving_and_defaults_to_enabled() {
+        let mut doc = crate::Document::default();
+        doc.manufacture.setups.push(Setup {
+            id: 1,
+            name: "Top".into(),
+            axis: world_up(),
+            origin: SetupOrigin::Point { at: Vec3::ZERO },
+            stock: StockDef::default(),
+            post: "rs274".into(),
+            operations: vec![CamOperation {
+                id: 2,
+                name: "Drill".into(),
+                disabled: true,
+                tool: 1,
+                spindle_rpm: 12000.0,
+                coolant: false,
+                cut_feed: 500.0,
+                plunge_feed: 100.0,
+                clearance: None,
+                retract: None,
+                top: None,
+                bottom: None,
+                stepdown: "1 mm".into(),
+                geometry: CamGeometry::Stock,
+                kind: CamOperationKind::Drill { peck: None, dwell: 0.0 },
+            }],
+        });
+        let saved = doc.to_json();
+        assert!(crate::Document::from_json(&saved).unwrap().manufacture.setups[0].operations[0].disabled);
+        doc.manufacture.setups[0].operations[0].disabled = false;
+        let enabled = doc.to_json();
+        assert!(!enabled.contains("\"disabled\""));
+        assert!(!crate::Document::from_json(&enabled).unwrap().manufacture.setups[0].operations[0].disabled);
     }
 }

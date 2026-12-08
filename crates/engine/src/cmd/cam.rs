@@ -13,6 +13,8 @@ use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
 use crate::params::{bad, bool_, expr, num, req_expr, str_, vec3};
+use crate::schema::manufacture::{OpSetEnabledParams, OpSetEnabledResult};
+use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session, toollib};
 
 const MAX_TOOLS: usize = toollib::MAX_TOOLS;
@@ -23,6 +25,7 @@ const MAX_NAME: usize = 128;
 const TOLERANCE: f64 = 0.01;
 /// Most toolpath points `cam.toolpath` returns for one operation.
 const MAX_POINTS: usize = 500_000;
+const OP_SET_ENABLED_CONTRACT: TypedContract<OpSetEnabledParams> = TypedContract::new();
 
 /// Parameter documentation of an operation: its own inputs, then what every operation takes.
 macro_rules! op_doc {
@@ -88,23 +91,29 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("cam.op.move", "Move Operation", op_move).icon("move")
         .params("op: id or name; to: position in the setup's order (0 is cut first) — or by: places later (negative: earlier); setup?: id or name → order: the setup's operation names"),
     CommandSpec::new("cam.op.remove", "Remove Operation", op_remove).params("op: id or name; setup?: id or name").icon("delete"),
+    CommandSpec::new("cam.op.set_enabled", "Enable or Disable Operation", crate::checked!("cam.op.set_enabled", op_set_enabled))
+        .doc_only()
+        .icon("edit")
+        .contract(&OP_SET_ENABLED_CONTRACT)
+        .output(output_schema_for::<OpSetEnabledResult>)
+        .params("op: id or name; enabled: bool; setup?: id or name → operation, name, enabled"),
     CommandSpec::new("cam.list", "Manufacture", list)
         .at("MANUFACTURE", "ACTIONS")
         .icon("cam_setup")
         .noundo()
         .params("→ tools and setups with their operations; each operation with its toolpath's lengths and time, or the error that stops it"),
     CommandSpec::new("cam.toolpath", "Show Toolpaths", toolpath).at("MANUFACTURE", "ACTIONS").icon("cam_contour").noundo().params(
-        "setup?: id or name; op?: id or name (default every operation); points?: bool (default true) → operations: [{id, name, cut_length, \
-         rapid_length, cut_minutes, lowest_z, points: [[x, y, z, cutting]] in world coordinates}]",
+        "setup?: id or name; op?: id or name (default every enabled operation); points?: bool (default true) → operations: [{id, name, cut_length, \
+         rapid_length, cut_minutes, lowest_z, disabled?: true when a disabled operation is named, points: [[x, y, z, cutting]] in world coordinates}]",
     ),
     CommandSpec::new("cam.simulate", "Simulate", simulate).at("MANUFACTURE", "ACTIONS").icon("cam_setup").noundo().params(
         "setup?: id or name; stock?: {min: [x, y, z], max: [x, y, z]} in the setup's work coordinates (default: the setup's stock); cell?: column \
-         width in mm (default: the stock's longer side / 300) → per operation removed_volume, rapid_collisions, max_engagement and warnings; and \
+         width in mm (default: the stock's longer side / 300) → per enabled operation removed_volume, rapid_collisions, max_engagement and warnings; and \
          against the bodies: max_gouge, gouge_area (cut into the part), max_leftover, leftover_volume (left on it); field?: bool, also the cut stock as columns {frame, origin, cell, nx, ny, floor, z: [nx × ny heights], \
          deviation: [per column: below 0 cut into the part, above 0 left on it]} in work coordinates, with the frame that places them. Top-down: undercuts are not seen",
     ),
     CommandSpec::new("cam.post", "Post Process", post).at("MANUFACTURE", "ACTIONS").icon("cam_post").noundo().params(
-        "setup?: id or name; op?: id or name, to write that operation alone (default: every operation, in order); post?: rs274|grbl|lnc|lnc_atc or a post definition object (default: the setup's); path?: file to write → lines, extension, \
+        "setup?: id or name; op?: id or name, to write that enabled operation alone (default: every enabled operation, in order); post?: rs274|grbl|lnc|lnc_atc or a post definition object (default: the setup's); path?: file to write → lines, extension, \
          cut_minutes, and gcode (the program text) when no path is given",
     ),
 ];
@@ -1045,6 +1054,7 @@ fn add_op(s: &mut Session, p: &Value, cmd: &str, label: &str, kind: impl FnOnce(
     let mut op = CamOperation {
         id: 0,
         name,
+        disabled: false,
         tool: tool.number,
         spindle_rpm,
         coolant: bool_(p, "coolant").unwrap_or(false),
@@ -1321,6 +1331,23 @@ fn op_remove(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "removed": removed.map(|o| o.id) }))
 }
 
+fn op_set_enabled(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "cam.op.set_enabled";
+    let k = key(p, "op").ok_or_else(|| bad(cmd, "`op` is required"))?;
+    let enabled = p.get("enabled").and_then(Value::as_bool).ok_or_else(|| bad(cmd, "`enabled` must be a boolean"))?;
+    let si = setup_index(s, p, cmd)?;
+    let oi = s.doc.manufacture.setups.get(si).and_then(|x| op_position(x, &k)).ok_or_else(|| bad(cmd, format!("no operation `{k}`")))?;
+    let op = s
+        .doc_mut()
+        .manufacture
+        .setups
+        .get_mut(si)
+        .and_then(|setup| setup.operations.get_mut(oi))
+        .ok_or_else(|| bad(cmd, format!("no operation `{k}`")))?;
+    op.disabled = !enabled;
+    Ok(json!(OpSetEnabledResult { operation: op.id, name: op.name.clone(), enabled }))
+}
+
 fn list(s: &mut Session, _: &Value) -> Result<Value> {
     let m = &s.doc.manufacture;
     let setups: Vec<Value> = m
@@ -1371,7 +1398,7 @@ fn toolpath(s: &mut Session, p: &Value) -> Result<Value> {
     let at = resolve(s, setup).map_err(|e| bad(cmd, e))?;
     let mut out = Vec::new();
     for (i, op) in setup.operations.iter().enumerate() {
-        if only.is_some_and(|o| o != i) {
+        if only.map_or(op.disabled, |o| o != i) {
             continue;
         }
         let path = build_in(s, &at, op)?;
@@ -1380,6 +1407,9 @@ fn toolpath(s: &mut Session, p: &Value) -> Result<Value> {
         v["name"] = json!(op.name);
         v["kind"] = json!(op.kind.label());
         v["tool"] = json!(op.tool);
+        if op.disabled {
+            v["disabled"] = json!(true);
+        }
         if with_points {
             let points = path.points(TOLERANCE);
             if points.len() > MAX_POINTS {
@@ -1406,8 +1436,8 @@ const MAX_PART_WORK: u64 = 500_000;
 fn simulate(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "cam.simulate";
     let setup = setup(s, p, cmd)?;
-    if setup.operations.is_empty() {
-        return Err(bad(cmd, format!("setup `{}` has no operation", setup.name)));
+    if setup.operations.iter().all(|op| op.disabled) {
+        return Err(bad(cmd, format!("setup `{}` has no enabled operation", setup.name)));
     }
     let at = resolve(s, setup).map_err(|e| bad(cmd, e))?;
     let state = s.model.state();
@@ -1427,7 +1457,7 @@ fn simulate(s: &mut Session, p: &Value) -> Result<Value> {
     let mut ops = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut removed = 0.0;
-    for op in &setup.operations {
+    for op in setup.operations.iter().filter(|op| !op.disabled) {
         let path = build_in(s, &at, op)?;
         let tool = s.doc.manufacture.tool(op.tool).ok_or_else(|| bad(cmd, format!("no tool {}", op.tool)))?;
         let report = cam::simulate(&mut stock, &path, tool).map_err(cam_error)?;
@@ -1501,22 +1531,23 @@ fn post(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v @ Value::Object(_)) => serde_json::from_value(v.clone()).map_err(|e| bad(cmd, format!("post definition: {e}")))?,
         Some(_) => return Err(bad(cmd, "`post` must be a post name or a post definition object")),
     };
-    if setup.operations.is_empty() {
-        return Err(bad(cmd, format!("setup `{}` has no operation", setup.name)));
-    }
     // One operation on its own, or the setup's whole program.
     let only = match key(p, "op") {
         Some(k) => Some(op_position(setup, &k).ok_or_else(|| bad(cmd, format!("no operation `{k}`")))?),
         None => None,
     };
     let name = match only.and_then(|i| setup.operations.get(i)) {
+        Some(op) if op.disabled => return Err(bad(cmd, format!("operation `{}` is disabled", op.name))),
         Some(op) => format!("{} {} {}", s.doc.name, setup.name, op.name),
+        None if setup.operations.iter().all(|op| op.disabled) => {
+            return Err(bad(cmd, format!("setup `{}` has no enabled operation", setup.name)));
+        }
         None => format!("{} {}", s.doc.name, setup.name),
     };
     let mut program = cam::Program { name, operations: Vec::new() };
     let mut minutes = 0.0;
     let at = resolve(s, setup).map_err(|e| bad(cmd, e))?;
-    for (_, op) in setup.operations.iter().enumerate().filter(|(i, _)| only.is_none_or(|o| o == *i)) {
+    for (_, op) in setup.operations.iter().enumerate().filter(|(i, op)| !op.disabled && only.is_none_or(|o| o == *i)) {
         let path = build_in(s, &at, op)?;
         minutes += path.stats().cut_minutes;
         let tool = s.doc.manufacture.tool(op.tool).cloned().ok_or_else(|| bad(cmd, format!("no tool {}", op.tool)))?;
