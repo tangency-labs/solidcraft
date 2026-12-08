@@ -420,6 +420,17 @@ impl Document {
             .unwrap_or_else(|| base.to_string())
     }
 
+    /// The first of `base`, `base2`, `base3`, … that names nothing yet: no parameter, text
+    /// parameter, feature input or driven dimension. Suggests a name a person can keep.
+    pub fn free_param_name(&self, base: &str) -> String {
+        // One candidate more than there are names, so one of them is free.
+        let names = self.params.len() + self.text_params.len() + self.features.iter().map(|f| f.param_names.len()).sum::<usize>();
+        (1..=names + self.driven_params().len() + 1)
+            .map(|n| if n == 1 { base.to_string() } else { format!("{base}{n}") })
+            .find(|name| !self.name_taken(name))
+            .unwrap_or_else(|| base.to_string())
+    }
+
     /// The next free `dN` name.
     pub fn next_d_name(&self) -> String {
         self.free_d_names().next().unwrap_or_else(|| "d1".into())
@@ -668,11 +679,13 @@ impl Document {
                 return Err(DocError::Invalid(format!("`{name}` is a read-only driven dimension parameter and cannot be edited")));
             }
             if let Some(p) = next.text_params.iter_mut().find(|p| p.name == *name) {
-                let text = crate::text_params::unquote(expression);
-                if p.text != text {
+                let built = crate::text_params::is_built(expression);
+                let text = if built { expression.trim().to_string() } else { crate::text_params::unquote(expression) };
+                if p.text != text || p.built != built {
                     changed.insert(name.clone());
                 }
                 p.text = text;
+                p.built = built;
                 continue;
             }
             if let Some(p) = next.params.iter_mut().find(|p| p.name == *name) {
@@ -695,10 +708,17 @@ impl Document {
             }
             *target = normalized.into();
         }
-        let (_, errors) = next.param_values();
+        let (vals, errors) = next.param_values();
         for (name, error) in errors {
             if changed.contains(&name) || !before_errors.contains_key(&name) {
                 return Err(DocError::Expr(format!("parameter `{name}`: {error}")));
+            }
+        }
+        // A text built from parameters must come to a text, read with this batch's numbers: an unknown
+        // name or a circle is refused here as it is for one change (#26038).
+        for p in next.text_params.iter().filter(|p| p.built && changed.contains(&p.name)) {
+            if let Err(e) = next.text_value(&p.name, &vals) {
+                return Err(DocError::Expr(format!("parameter `{}`: {}", p.name, e.to_string().trim_start_matches("expression: "))));
             }
         }
         next.check_driven_timeline()?;
@@ -724,6 +744,9 @@ impl Document {
 
     fn param_rows_inner(&self, live_driven: Option<&BTreeMap<String, Value>>, with_usage: bool) -> Vec<ParamRow> {
         let (vals, errs) = self.param_values_with(live_driven);
+        // The names each text parameter built from parameters reads (#26038).
+        let text_refs: BTreeMap<String, Vec<String>> =
+            self.text_params.iter().filter(|p| p.built).map(|p| (p.name.clone(), crate::text_params::references(&p.text))).collect();
         let (refs, users, text_readers): (BTreeMap<String, Vec<String>>, BTreeMap<String, Vec<String>>, BTreeMap<String, Vec<String>>) = if with_usage
         {
             let all = self.all_param_exprs();
@@ -731,7 +754,7 @@ impl Document {
             // Who uses each name, in name order: one pass over the references (a design an agent
             // built names every feature input, so a search per row was quadratic).
             let mut users: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            for (k, r) in &refs {
+            for (k, r) in refs.iter().chain(&text_refs) {
                 for x in r {
                     users.entry(x.clone()).or_default().push(k.clone());
                 }
@@ -844,21 +867,33 @@ impl Document {
             }
         }
         for p in &self.text_params {
+            // A text built from parameters shows what it comes to now, or why it can't. A plain text
+            // shows its own text: looking it up by name would show another row's when two share a name.
+            let (text, error) = if !p.built {
+                (p.text.clone(), None)
+            } else {
+                match self.text_value(&p.name, &vals) {
+                    Ok(text) => (text, None),
+                    Err(e) => (p.text.clone(), Some(e.to_string())),
+                }
+            };
+            let mut readers = text_readers.get(&p.name).cloned().unwrap_or_default();
+            readers.extend(text_refs.iter().filter(|(_, r)| r.contains(&p.name)).map(|(n, _)| n.clone()));
             rows.push(ParamRow {
                 name: p.name.clone(),
                 expression: p.text.clone(),
                 unit: crate::text_params::TEXT_UNIT.into(),
                 value: None,
                 display_value: None,
-                error: None,
+                error,
                 comment: p.comment.clone(),
                 source: "user",
                 feature: None,
                 input: None,
                 favorite: self.favorites.contains(&p.name),
-                uses: Vec::new(),
-                used_by: text_readers.get(&p.name).cloned().unwrap_or_default(),
-                text: Some(p.text.clone()),
+                uses: text_refs.get(&p.name).cloned().unwrap_or_default(),
+                used_by: readers,
+                text: Some(text),
                 read_only: false,
             });
         }
@@ -903,11 +938,12 @@ impl Document {
         let q = crate::csv::field;
         let mut out = String::from("name,unit,expression,value,comment,favorite\n");
         for r in self.param_rows().into_iter().filter(|r| r.source == "user") {
+            let expression = self.text_param(&r.name).map_or_else(|| r.expression.clone(), |p| crate::text_params::exported(&p.text, p.built));
             out += &format!(
                 "{},{},{},{},{},{}\n",
                 q(&r.name),
                 q(&r.unit),
-                q(&r.expression),
+                q(&expression),
                 r.display_value.or(r.value).map(|v| format!("{v}")).unwrap_or_default(),
                 q(&r.comment),
                 r.favorite
@@ -1112,6 +1148,8 @@ pub enum ParamUser {
     Rule { kind: String, name: String, field: String },
     /// The plane a canvas lies on (`input` is its label, e.g. `Offset`).
     Canvas { canvas: u64, name: String, input: String },
+    /// The plane a mirrored occurrence is placed across (`input` is its label, e.g. `Offset`).
+    Mirror { occurrence: u64, name: String, input: String },
     /// An occurrence moved by an expression (`input` names the axis, e.g. `translate y`).
     Occurrence { occurrence: u64, name: String, input: String },
 }
@@ -1132,6 +1170,7 @@ impl ParamUser {
             ParamUser::PartNumber { name, .. } => format!("component {name} (part number)"),
             ParamUser::Rule { kind, name, field } => format!("{kind} rule {name} ({field})"),
             ParamUser::Canvas { name, input, .. } => format!("canvas {name} ({input})"),
+            ParamUser::Mirror { name, input, .. } => format!("mirror plane of {name} ({input})"),
             ParamUser::Occurrence { name, input, .. } => format!("occurrence {name} ({input})"),
         }
     }
@@ -1374,6 +1413,11 @@ impl Document {
                 out.push(ParamUser::Parameter { name: p.name.clone() });
             }
         }
+        for p in &self.text_params {
+            if p.built && p.name != name && crate::text_params::references(&p.text).iter().any(|r| r == name) {
+                out.push(ParamUser::Parameter { name: p.name.clone() });
+            }
+        }
         for f in &self.features {
             for (k, (label, e, _)) in f.kind.inputs().into_iter().enumerate() {
                 if expr::references(&e).iter().any(|r| r == name) {
@@ -1511,6 +1555,14 @@ impl Document {
                 }
             });
         }
+        for m in &self.assembly.mirrors {
+            m.plane.walk_exprs(&mut |(label, e, _, _)| {
+                if uses(e) {
+                    let name = self.occurrences.iter().find(|o| o.id == m.occurrence).map_or_else(|| m.occurrence.to_string(), |o| o.name.clone());
+                    out.push(ParamUser::Mirror { occurrence: m.occurrence, name, input: label.into() });
+                }
+            });
+        }
         out
     }
 
@@ -1636,6 +1688,13 @@ impl Document {
             if p.name == old {
                 p.name = new.to_string();
             }
+            if p.built {
+                let r = crate::text_params::rename_reference(&p.text, old, new);
+                if r != p.text {
+                    p.text = r;
+                    n += 1;
+                }
+            }
         }
         for p in &mut self.params {
             if p.name == old {
@@ -1700,10 +1759,30 @@ impl Document {
         }
         // A text parameter's cells are texts, not expressions.
         let texts: BTreeSet<String> = self.text_params.iter().map(|p| p.name.clone()).collect();
+        // Rows another snapshot shares are copied only when one of their cells changes.
         for r in &mut self.configs.rows {
-            for (column, cell) in self.configs.columns.iter().zip(&mut r.cells) {
-                if !text && matches!(column, crate::config::Column::Param(c) if !texts.contains(c)) {
-                    *cell = rename(cell, old, new);
+            if text {
+                break;
+            }
+            let changed: Vec<(usize, String)> = self
+                .configs
+                .columns
+                .iter()
+                .zip(&r.cells)
+                .enumerate()
+                .filter(|(_, (column, _))| matches!(column, crate::config::Column::Param(c) if !texts.contains(c)))
+                .filter_map(|(i, (_, cell))| {
+                    let renamed = rename(cell, old, new);
+                    (renamed != *cell).then_some((i, renamed))
+                })
+                .collect();
+            if changed.is_empty() {
+                continue;
+            }
+            let r = std::sync::Arc::make_mut(r);
+            for (i, renamed) in changed {
+                if let Some(cell) = r.cells.get_mut(i) {
+                    *cell = renamed;
                 }
             }
         }
@@ -1773,8 +1852,10 @@ impl Document {
                 n += 1;
             }
         }
-        for c in &mut self.canvases {
-            c.plane.walk_exprs_mut(&mut |(_, e, _, _)| {
+        // Canvas planes, and the planes mirrored occurrences are placed across.
+        let planes = self.canvases.iter_mut().map(|c| &mut c.plane).chain(self.assembly.mirrors.iter_mut().map(|m| &mut m.plane));
+        for plane in planes {
+            plane.walk_exprs_mut(&mut |(_, e, _, _)| {
                 let r = rename(e, old, new);
                 if r != *e {
                     *e = r.into();
@@ -2245,8 +2326,8 @@ pub(crate) mod param_rows_tests {
     use std::cell::Cell;
     use std::collections::{BTreeMap, BTreeSet};
 
+    use cad_values::Vec3;
     use serde_json::json;
-    use solidcore_record::Vec3;
     use solidcraft_sketch::{Link, Sketch};
 
     use super::{ParamRow, thread_size_references};
@@ -2490,7 +2571,7 @@ pub(crate) mod param_rows_tests {
         for i in 0..n {
             let (expr, unit) = (pick.from(&exprs).into(), pick.from(&["mm", "in", "", "deg"]).into());
             doc.params.push(Param { name: name(&mut pick, "p", i), expr, unit, comment: format!("c{i}"), model: pick.of(4) == 0 });
-            doc.text_params.push(TextParam { name: name(&mut pick, "t", i), text: format!("T{i}"), comment: String::new() });
+            doc.text_params.push(TextParam { name: name(&mut pick, "t", i), text: format!("T{i}"), comment: String::new(), built: false });
         }
         let template = template();
         let words = ["t0", "t1 + '-' + t0", "'A' + t2", "nobody", "'x'", "t0 + number(a)", "t3 + t3", "'open"];
@@ -2579,7 +2660,8 @@ pub(crate) mod param_rows_tests {
         doc.params = (0..params)
             .map(|i| Param { name: format!("p{i}"), expr: "1 mm".into(), unit: "mm".into(), comment: String::new(), model: false })
             .collect();
-        doc.text_params = (0..texts).map(|i| TextParam { name: format!("t{i}"), text: String::new(), comment: String::new() }).collect();
+        doc.text_params =
+            (0..texts).map(|i| TextParam { name: format!("t{i}"), text: String::new(), comment: String::new(), built: false }).collect();
         let template = template();
         doc.features =
             (0..sketches).map(|i| feature(&template, i as u64 + 1, &format!("S{i}"), sketch(vec![text_link(0, "t0", "5")]), Vec::new())).collect();

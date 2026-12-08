@@ -65,6 +65,13 @@
 //!   point, and their trims end on the degenerate boundary, before
 //!   `StepBackFromSingularity` places the singular parameter along the curve's tangent
 //!   (part 1).
+//! - **An end of a grazing curve that cannot be classified (not upstream,
+//!   solidcraft#27907).** `DoBoundaryPlaneTest` types a shared boundary curve from the
+//!   types of its two ends and ignores the status of their `ComputePointValues`. Here an
+//!   end the singularity handling refuses as a tangent contact it cannot trace through
+//!   counts as a point of a tangent curve (`SurfaceIntersector::grazing_end_type`): the
+//!   curve is already found, so the refusal no longer fails the whole intersection. Any
+//!   other error is passed on.
 //! - **Not ported here.** The `SM_DEBUG_CODE` blocks (graphics, dumps) and the
 //!   `SM_ASSERT`s (no-ops in release builds).
 
@@ -215,7 +222,7 @@ fn not_le(a: f64, b: f64) -> bool {
 }
 
 /// `smsurf_DropVectors(du, dv, 1, &CrvDeriv, &UVDeriv(srf))` for both surfaces.
-fn drop_crv_deriv(p: &mut TsectPnt) -> Result<()> {
+pub(super) fn drop_crv_deriv(p: &mut TsectPnt) -> Result<()> {
     for s in [SrfIndex::First, SrfIndex::Second] {
         let v = drop_vectors(p.srf_du(s), p.srf_dv(s), &[p.crv_deriv()])?;
         *p.uv_deriv_mut(s) = v.first().copied().unwrap_or(Vec2::new(0.0, 0.0));
@@ -434,19 +441,18 @@ impl SurfaceIntersector<'_> {
                                 )
                             };
 
-                            // get endPoint SurfaceValues (statuses ignored)
-                            let mut start_pnt = TsectPnt::new();
-                            let mut end_pnt = TsectPnt::new();
-                            self.compute_point_values(k, [s0, s1], &mut start_pnt, None, None)?;
-                            self.compute_point_values(k, [e0, e1], &mut end_pnt, None, None)?;
+                            // get endPoint SurfaceValues (upstream ignores the statuses;
+                            // see `grazing_end_type`)
+                            let start_type = self.grazing_end_type(k, [s0, s1])?;
+                            let end_type = self.grazing_end_type(k, [e0, e1])?;
 
                             // classify IntersectionCurve from its endPoint classifications
-                            let ty = if start_pnt.point_type == IntersectionPointType::Coincidence
-                                && end_pnt.point_type == IntersectionPointType::Coincidence
+                            let ty = if start_type == IntersectionPointType::Coincidence
+                                && end_type == IntersectionPointType::Coincidence
                             {
                                 TsectCurveType::Coincident
-                            } else if start_pnt.point_type >= IntersectionPointType::TangentCurve
-                                && end_pnt.point_type >= IntersectionPointType::TangentCurve
+                            } else if start_type >= IntersectionPointType::TangentCurve
+                                && end_type >= IntersectionPointType::TangentCurve
                             {
                                 TsectCurveType::Tangent
                             } else {
@@ -472,6 +478,34 @@ impl SurfaceIntersector<'_> {
         Ok(BoundaryPlaneTestResult::Unknown)
     }
 
+    /// The type of the point at `uv_values`, an end of a boundary curve that
+    /// [`SurfaceIntersector::do_boundary_plane_test`] found lying on both surfaces
+    /// ([`SurfaceIntersector::compute_point_values`] with no previous point). Not upstream
+    /// (solidcraft#27907): an end where the normals are parallel and the singularity
+    /// handling finds no direction to pursue ([`IntersectFailure::Tangent`]) is a point of
+    /// a tangent curve. That refusal says a curve cannot be traced through the contact,
+    /// and none is traced here: the curve through the point is the boundary the two
+    /// surfaces share, and they are tangent at this point of it. An advanced
+    /// intersector reports every failure of its singularity handling as that refusal
+    /// and keeps the failure as its cause, so only a refusal with no other cause
+    /// counts ([`is_tangent_refusal`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`SurfaceIntersector::compute_point_values`] but that refusal.
+    fn grazing_end_type(
+        &self,
+        k: &Kernel,
+        uv_values: [Point2; 2],
+    ) -> Result<IntersectionPointType> {
+        let mut point = TsectPnt::new();
+        match self.compute_point_values(k, uv_values, &mut point, None, None) {
+            Ok(()) => Ok(point.point_type),
+            Err(e) if is_tangent_refusal(&e) => Ok(IntersectionPointType::TangentCurve),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Evaluates the intersection point at the UV points `uv_values` into `point`
     /// (`ComputePointValues`; upstream defaults `previous = NULL`, `step_size =
     /// NULL`): both surfaces' evaluation matrices (to second order) and unit normals,
@@ -493,7 +527,6 @@ impl SurfaceIntersector<'_> {
     /// Those of the surface evaluations and the vector drops; `SM_ERR` for a surface
     /// without a normal and from the (unimplemented) singularity point; the errors of
     /// `AngleBetween`; [`SolidError::Unported`] from unported callees.
-    #[allow(clippy::too_many_lines)]
     pub fn compute_point_values(
         &self,
         k: &Kernel,
@@ -502,22 +535,51 @@ impl SurfaceIntersector<'_> {
         previous: Option<&TsectPnt>,
         step_size: Option<f64>,
     ) -> Result<()> {
+        let left = (Side::Left, Side::Left);
+        self.compute_point_values_on(k, uv_values, point, previous, step_size, [left; 2])
+    }
+
+    /// [`SurfaceIntersector::compute_point_values`] with each surface evaluated from the
+    /// sides `sides` (its u side, its v side) of the knots at its UV point (not upstream,
+    /// #18488: the two sides of a `C0` knot line the trace turns a corner on;
+    /// upstream evaluates from the left, the span starting at the knot).
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn compute_point_values_on(
+        &self,
+        k: &Kernel,
+        uv_values: [Point2; 2],
+        point: &mut TsectPnt,
+        previous: Option<&TsectPnt>,
+        step_size: Option<f64>,
+        sides: [(Side, Side); 2],
+    ) -> Result<()> {
         // 1. For each surface, store UVPoint values and compute and save surface
         //    values (pos, 1st & 2nd derivs, and unitized normal).
-        for (s, uv) in [SrfIndex::First, SrfIndex::Second]
+        for ((s, uv), (u_side, v_side)) in [SrfIndex::First, SrfIndex::Second]
             .into_iter()
             .zip(uv_values)
+            .zip(sides)
         {
             *point.uv_pos_mut(s) = uv;
+            let flags = EvaluateFlags {
+                u_side,
+                v_side,
+                ..LEFT_UPPER
+            };
+            let exact = EvaluateFlags {
+                u_side,
+                v_side,
+                ..LEFT_UPPER_EXACT
+            };
 
             // load Surface eval matrix into the point
-            let m = match self.surface(s).evaluate(k, uv, 2, 2, LEFT_UPPER) {
+            let m = match self.surface(s).evaluate(k, uv, 2, 2, flags) {
                 Ok(m) => m,
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
                 Err(e) => {
                     // upstream evaluates into the point's matrix before the zero
                     // tangent replacement fails: those exact derivatives stay
-                    if let Ok(raw) = self.surface(s).evaluate(k, uv, 2, 2, LEFT_UPPER_EXACT) {
+                    if let Ok(raw) = self.surface(s).evaluate(k, uv, 2, 2, exact) {
                         copy_upper_half(point.srf_eval_matrix_mut(s), &raw, 2);
                     }
                     return Err(e);
@@ -529,7 +591,8 @@ impl SurfaceIntersector<'_> {
             let mut norm = point.srf_du(s).cross(point.srf_dv(s));
             if norm.length_squared() < EFF_ZERO_SQ {
                 // try to evaluate a normal for pole and singularity points
-                norm = surface_evaluate_normal(k, self.surface(s), uv)?;
+                // (`crSurface.EvaluateNormal(uv, TRUE, TRUE, ..)`, from the sides asked for)
+                norm = self.surface(s).evaluate_normal(k, uv, u_side, v_side)?;
 
                 // error case - surface point has no normal
                 if norm.length_squared() < EFF_ZERO_SQ {
@@ -1020,11 +1083,23 @@ impl SurfaceIntersector<'_> {
                 // span keeps the trace's accuracy. The trace tested the two spans it made,
                 // not the one the merge makes, which can leave the 3D curve and a UV curve
                 // further apart than the tolerance
-                if t_delta_final / t_delta < 0.1 && self.span_keeps_accuracy(k, prev, fin)? {
+                // (not the second point of a corner, #18488, which ends no span)
+                if !fin.corner
+                    && t_delta_final / t_delta < 0.1
+                    && self.span_keeps_accuracy(k, prev, fin)?
+                {
                     // skip next to last xsect point
                     curr = fin;
                     rest.next();
                 }
+            }
+
+            // Not upstream (#18488): the two points of a corner on a C0 knot line share
+            // their curve parameter; the span after it starts at the second, with the
+            // tangents of the line's other side
+            if curr.corner {
+                prev = curr;
+                continue;
             }
 
             // Collect maximum tangent plane angle and deviation
@@ -1853,6 +1928,16 @@ fn set3<T>(a: &mut [T; 3], i: usize, v: T) {
     }
 }
 
+/// Whether `e` is the refusal of a tangent contact that cannot be traced through
+/// ([`IntersectFailure::Tangent`]) and nothing else: it keeps no cause, or its cause is
+/// such a refusal too. An advanced intersector's `compute_point_values` reports any
+/// failure of its singularity handling as that refusal with the failure as its cause; an
+/// evaluation that failed there is not a tangent contact.
+fn is_tangent_refusal(e: &SolidError) -> bool {
+    e.intersect_failure() == Some(&IntersectFailure::Tangent)
+        && e.cause().is_none_or(is_tangent_refusal)
+}
+
 /// `ComputeSingularityPoint` (virtual) on points outside the arena: the basic
 /// intersector does not handle singular or tangent points (`SM_ERR`).
 fn compute_singularity_point_base(
@@ -1944,12 +2029,6 @@ impl SolutionObject for BoundaryCurve {
 }
 
 // ---- unported callees --------------------------------------------------------------------------
-
-/// `crSurface.EvaluateNormal(uv, TRUE, TRUE, ..)` (virtual: the plane override, the
-/// curve-bounded surface's basis surface, `SmSurface::EvaluateNormal` otherwise).
-fn surface_evaluate_normal(k: &Kernel, surface: &Surface, uv: Point2) -> Result<Vec3> {
-    surface.evaluate_normal(k, uv, Side::Left, Side::Left)
-}
 
 /// `crSurface.IsSingularity(uv, eSingDir)`: the plane override (none); other kinds
 /// run `SmSurface::IsSingularity`.
@@ -2539,6 +2618,54 @@ mod tests {
         let mut q = p.clone();
         q.curve_pv[0] = Vec3::new(0.0, 0.0, 1e-4);
         assert!(!is_point_unique(k, Vec3::new(0.0, 0.0, 0.0), &[&q], &[], 1e-3).unwrap());
+    }
+
+    /// Only the refusal of a tangent contact counts as one: bare, or reported for a
+    /// refusal of the singularity handling. The same refusal reported for another
+    /// failure (an evaluation that failed) does not.
+    #[test]
+    fn a_tangent_refusal_with_another_cause_is_not_one() {
+        let refusal = || SolidError::intersect(OP_SING, IntersectFailure::Tangent);
+        let wrap = |cause| {
+            Failure::new(OP_SING, IntersectFailure::Tangent)
+                .caused_by(cause)
+                .into_error()
+        };
+        assert!(is_tangent_refusal(&refusal()));
+        assert!(is_tangent_refusal(&wrap(refusal())));
+        let other = SolidError::intersect(OP_SING, IntersectFailure::Failed("evaluation"));
+        assert!(!is_tangent_refusal(&other));
+        assert!(!is_tangent_refusal(&wrap(other)));
+    }
+
+    /// Two unit squares in the plane z = 0 that share the edge y = 1, 0 <= x <= 1: the
+    /// boundary test answers with that edge, a tangent curve from (0, 1, 0) to (1, 1, 0).
+    /// The normals are parallel at both ends, where the basic intersector refuses the
+    /// point; that refusal used to fail the test.
+    #[test]
+    fn two_coplanar_squares_sharing_an_edge_graze_in_that_edge() {
+        let k = &Kernel::default();
+        let a = plane([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let b = plane([0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let d = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let si = SurfaceIntersector::new(k, &a, &d, &b, &d, false).unwrap();
+        let mut p1 = PatchBoundaryBoundingPlanes::new(d);
+        let mut p2 = PatchBoundaryBoundingPlanes::new(d);
+        let mut out = TsectCurves::default();
+        let bbox = Extent3d::from_bounds(0.0, 0.0, 0.0, 1.0, 2.0, 0.0);
+        let r = si.do_boundary_plane_test(k, &mut p1, &mut p2, 1e-3, &bbox, &mut out);
+        assert_eq!(r.unwrap(), BoundaryPlaneTestResult::Graze);
+        assert_eq!(out.curve_types, vec![TsectCurveType::Tangent]);
+        let edge = &out.curves_3d[0];
+        let (knots, _) = edge.knots(k, None).unwrap();
+        let mut ends =
+            [knots[0], knots[knots.len() - 1]].map(|t| edge.evaluate_point(k, t).unwrap());
+        ends.sort_by(|p, q| p.x.total_cmp(&q.x));
+        for (end, x) in ends.iter().zip([0.0, 1.0]) {
+            assert!((*end - Vec3::new(x, 1.0, 0.0)).length() < 1e-12, "{end:?}");
+        }
+        let mid = edge.evaluate_point(k, 0.5 * (knots[0] + knots[knots.len() - 1]));
+        assert!((mid.unwrap() - Vec3::new(0.5, 1.0, 0.0)).length() < 1e-12);
     }
 
     #[test]

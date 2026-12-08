@@ -807,6 +807,71 @@ impl TrimCoverRaises {
 #[derive(Debug)]
 pub struct Snapshot(Brep);
 
+/// A B-rep lent to a query that reads it and may make lazy edits on it (not upstream): it is
+/// read through `Deref`, and written only through [`BrepEdit::edit`], so code that writes
+/// without asking does not compile. Lent by [`Brep::with_rollback_on_write`], the first
+/// [`BrepEdit::edit`] takes the B-rep's snapshot before handing it out; made from a plain
+/// `&mut Brep` ([`BrepEdit::new`]), `edit` hands it out as it is.
+#[derive(Debug)]
+pub struct BrepEdit<'a> {
+    brep: &'a mut Brep,
+    /// The rollback's snapshot slot ([`Brep::with_rollback_on_write`]), filled by the first
+    /// write; `None` for a B-rep lent with no rollback.
+    saved: Option<&'a mut Option<Snapshot>>,
+}
+
+impl<'a> BrepEdit<'a> {
+    /// `brep`, written in place by [`BrepEdit::edit`] (no snapshot).
+    #[must_use]
+    pub fn new(brep: &'a mut Brep) -> Self {
+        Self { brep, saved: None }
+    }
+
+    /// This B-rep for a shorter borrow: its writes still take the one snapshot first.
+    #[must_use]
+    pub fn reborrow(&mut self) -> BrepEdit<'_> {
+        BrepEdit {
+            brep: &mut *self.brep,
+            saved: self.saved.as_deref_mut(),
+        }
+    }
+
+    /// The B-rep to write: under [`Brep::with_rollback_on_write`], its snapshot is taken
+    /// first, once.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Brep::snapshot`], with nothing changed.
+    pub fn edit(&mut self) -> Result<&mut Brep> {
+        if let Some(saved) = self.saved.as_deref_mut() {
+            if saved.is_none() {
+                *saved = Some(self.brep.snapshot()?);
+            }
+        }
+        Ok(&mut *self.brep)
+    }
+
+    /// Whether a write was asked for under a rollback (its snapshot taken).
+    #[must_use]
+    pub fn wrote(&self) -> bool {
+        self.saved.as_deref().is_some_and(Option::is_some)
+    }
+}
+
+impl<'a> From<&'a mut Brep> for BrepEdit<'a> {
+    fn from(brep: &'a mut Brep) -> Self {
+        Self::new(brep)
+    }
+}
+
+impl core::ops::Deref for BrepEdit<'_> {
+    type Target = Brep;
+
+    fn deref(&self) -> &Brep {
+        self.brep
+    }
+}
+
 impl Brep {
     /// The copy constructor; with `share` the edge and edge use arenas (the bulk of a
     /// clone: their curves) are shared copy-on-write instead of copied, so their curves
@@ -1293,7 +1358,8 @@ impl Brep {
     /// B-rep (not upstream): the same ids and geometry owners, but each face surface's
     /// top-level cache slot is its own ([`Surface::detach_for_edit`]), holding a copy of
     /// what this B-rep's holds ([`Surface::copy_cache_slot_of`]: its trimmed surface
-    /// cache), so that the trial starts from this B-rep's cache state and
+    /// cache, copied when the trial or this B-rep first uses the face's slot,
+    /// [`Surface::defer_cache_copy_of`]), so that the trial starts from this B-rep's cache state and
     /// no cache built on the edited copy reaches this B-rep's face surfaces. Nested
     /// surfaces (an offset's or a STEP surface's base) and the surfaces of edge curves
     /// still share their slots.
@@ -1333,7 +1399,7 @@ impl Brep {
                 copy.face(id)?.surface.as_ref(),
                 self.face(id)?.surface.as_ref(),
             ) {
-                surface.copy_cache_slot_of(original, Ok)?;
+                surface.defer_cache_copy_of(original)?;
             }
         }
         Ok(copy)
@@ -1458,6 +1524,50 @@ impl Brep {
             }
             Err(p) => {
                 self.restore(saved);
+                resume_unwind(p)
+            }
+        }
+    }
+
+    /// [`Brep::with_rollback`] for a query whose only writes are its lazy edits (UV trim
+    /// curves, gap caches, an edge tolerance raised by a classification, the trimmed cache's
+    /// tolerance growth), copy on write (not upstream): `edit` reads the B-rep through
+    /// [`BrepEdit`], whose only mutable access, [`BrepEdit::edit`], takes the snapshot the
+    /// first time it is called, before anything is written. A refused or panicking `edit` puts
+    /// back that snapshot, so the B-rep is again exactly the one that came in, as
+    /// [`Brep::with_rollback`] leaves it; one that wrote nothing has nothing to put back and
+    /// took no snapshot.
+    ///
+    /// # Errors
+    ///
+    /// `edit`'s, among them those of [`Brep::snapshot`] at its first write, with nothing
+    /// changed.
+    pub fn with_rollback_on_write<T>(
+        &mut self,
+        edit: impl FnOnce(BrepEdit<'_>) -> Result<T>,
+        keep: impl FnOnce(&Result<T>) -> bool,
+    ) -> Result<T> {
+        use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+        let mut saved = None;
+        let run = catch_unwind(AssertUnwindSafe(|| {
+            edit(BrepEdit {
+                brep: &mut *self,
+                saved: Some(&mut saved),
+            })
+        }));
+        match run {
+            Ok(r) => {
+                if !keep(&r) {
+                    if let Some(saved) = saved {
+                        self.restore(saved);
+                    }
+                }
+                r
+            }
+            Err(p) => {
+                if let Some(saved) = saved {
+                    self.restore(saved);
+                }
                 resume_unwind(p)
             }
         }
@@ -2534,6 +2644,60 @@ mod tests {
         ));
         assert!(b.add_loop(f, Vec::new()).is_err());
         assert!(b.loops().is_empty());
+    }
+
+    /// [`Brep::with_rollback_on_write`]: a run that only reads takes no snapshot and leaves
+    /// the B-rep; a refused or panicking run that wrote is put back to the B-rep that came in
+    /// (the snapshot taken at its first write, before it); a kept one keeps its writes.
+    #[test]
+    fn a_rollback_on_write_snapshots_at_the_first_write_only() {
+        let start = || {
+            let mut b = Brep::new();
+            b.add_vertex(Vec3::ZERO).unwrap();
+            b
+        };
+        let value = |b: &Brep| format!("{:?}", b.snapshot().unwrap());
+        let before = value(&start());
+        let mut b = start();
+        let read = b.with_rollback_on_write(|e| Ok((e.vertices().len(), e.wrote())), |_| false);
+        assert_eq!(read.unwrap(), (1, false));
+        assert_eq!(value(&b), before);
+        for keep in [false, true] {
+            let mut b = start();
+            let wrote = b.with_rollback_on_write(
+                |mut e| {
+                    let n = e.vertices().len();
+                    e.edit()?.add_vertex(Vec3::X)?;
+                    let mut inner = e.reborrow();
+                    inner.edit()?.add_vertex(Vec3::Y)?;
+                    Ok((n, inner.wrote()))
+                },
+                |_| keep,
+            );
+            assert_eq!(wrote.unwrap(), (1, true));
+            assert_eq!(b.vertices().len(), if keep { 3 } else { 1 });
+            if !keep {
+                assert_eq!(value(&b), before);
+            }
+        }
+        let mut b = start();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = b.with_rollback_on_write(
+                |mut e| -> Result<()> {
+                    e.edit()?.add_vertex(Vec3::X)?;
+                    panic!("mid edit")
+                },
+                |_| true,
+            );
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(value(&b), before);
+        // a plain lend writes in place, with no snapshot
+        let mut b = start();
+        let mut e = BrepEdit::new(&mut b);
+        e.edit().unwrap().add_vertex(Vec3::X).unwrap();
+        assert!(!e.wrote());
+        assert_eq!(b.vertices().len(), 2);
     }
 
     #[test]

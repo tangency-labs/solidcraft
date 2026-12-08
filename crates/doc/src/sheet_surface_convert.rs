@@ -53,13 +53,13 @@
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use solidcore_record::brep::Loop as Bounds;
-use solidcore_record::brep::history::FaceOrigin;
-use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_sheet_metal::{
     Anchor, Bend, Corner, CornerRelief, Cut, Datum, Development, Fold, Joint, JointKind, Lap, Panel, Query, Relief, Rigid2, Rigid3, Rip, Sheet,
     Surface, Tail, ZoneEnds, curve_through, develop, fold, tear_slit,
 };
+use solidcraft_kernel::api::record::brep::Loop as Bounds;
+use solidcraft_kernel::api::record::brep::history::FaceOrigin;
 use solidcraft_kernel::{Body, FaceSurface, face_surface};
 
 use crate::sheet::FlatWork;
@@ -177,6 +177,14 @@ pub struct SurfaceConversion {
     pub modelled_radii: Vec<(usize, f64)>,
     /// The rule's bend radius, every bend's.
     pub rule_radius: f64,
+    /// The widest gap (mm) the rule can have at the body's corners where two flanges stand apart
+    /// and close, without cutting the body's flanges back: the least over those corners, where the
+    /// body's flanges lie within it of the corner's mitre line (see [`solidcraft_feature_sheet_metal::flat::rip_gap_limit`]). None where
+    /// no corner closed, or one's flanges are not straight-sided.
+    pub own_gap: Option<f64>,
+    /// Where Recognize cut flanges back, each as `at` shows it: the corners whose flanges stand
+    /// closer than the rule's gap lets them.
+    pub cut_corners: Vec<String>,
     /// The flat's pieces, cut once for both the flat and the folded solid.
     pieces: std::sync::OnceLock<Pieces>,
     origins: Vec<RegionOrigins>,
@@ -386,7 +394,7 @@ fn face_chart(b: &Body, q: &Query, shape: &Shape, f: usize, sag: f64, tol: f64) 
             let mean = |l: &Loop2| l.segs.iter().map(|s| s.start().y).sum::<f64>() / l.segs.len().max(1) as f64;
             let shift = ((mean(&outer) - mean(&hole)) / tau).round() * tau;
             if shift != 0.0 {
-                hole = solidcraft_feature_sheet_metal::Rigid2 { cos: 1.0, sin: 0.0, shift: Vec2::new(0.0, shift) }.loop2(&hole);
+                hole = solidcraft_feature_sheet_metal::Rigid2::shifted(Vec2::new(0.0, shift)).loop2(&hole);
                 for u in &mut hole_uses {
                     for c in &mut u.chart {
                         c.y += shift;
@@ -1087,6 +1095,45 @@ fn level_of(f: &Shape, g: &Shape, tol: f64) -> Option<(f64, bool)> {
     }
 }
 
+/// Recognizing, the steps that are a strip of a larger face, among a plane face's edges (`meets`,
+/// each with the face across it), as `(e1, g1, e2, g2)` in the order the pairs come: two edges to
+/// faces `level` with the face and `beside` each other, not already `joined` by a step, whose
+/// points (`along`) all lie `low` on the first face's plane, `e1` lying `on` `e2`.
+///
+/// Each test is pure, so the cheap ones go first and an edge's points are read last, once, the
+/// first time a pair needs them: the pairs kept, their order and each test's answer are those
+/// of testing everything for every pair.
+fn strip_steps<P>(
+    meets: &[(usize, usize)],
+    level: impl Fn(usize) -> Option<P>,
+    joined: impl Fn(usize, usize) -> bool,
+    beside: impl Fn(usize, usize) -> bool,
+    along: impl Fn(usize) -> Option<Vec<Vec3>>,
+    low: impl Fn(&P, &Vec3) -> bool,
+    on: impl Fn(usize, &[Vec3]) -> bool,
+) -> Vec<(usize, usize, usize, usize)> {
+    let read: Vec<std::cell::OnceCell<Option<Vec<Vec3>>>> = meets.iter().map(|_| std::cell::OnceCell::new()).collect();
+    let mut found = Vec::new();
+    for (i, (&(ex, gx), rx)) in meets.iter().zip(&read).enumerate() {
+        for (&(ey, gy), ry) in meets.iter().zip(&read).skip(i + 1) {
+            let (Some(plane), Some(_)) = (level(gx), level(gy)) else { continue };
+            if joined(gx, gy) || !beside(gx, gy) {
+                continue;
+            }
+            let (Some(px), Some(py)) = (rx.get_or_init(|| along(ex)).as_deref(), ry.get_or_init(|| along(ey)).as_deref()) else { continue };
+            if !px.iter().chain(py).all(|p| low(&plane, p)) {
+                continue;
+            }
+            if on(ex, py) {
+                found.push((ex, gx, ey, gy));
+            } else if on(ey, px) {
+                found.push((ey, gy, ex, gx));
+            }
+        }
+    }
+    found
+}
+
 /// How to chart a face on shape `g`, level with `f` (see [`level_of`]), in `f`'s parameters, each
 /// point where the normal through it meets `f`: the shape to chart it with, and the shift that
 /// then puts it in `f`'s chart.
@@ -1217,6 +1264,19 @@ pub fn measure_sheet_body(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], to_
     match read_surfaces(plain.as_ref().map_or(mb, |(p, _)| p), None, &[], SheetFaces::Sheet { face, skip }, &[], false, to_world)? {
         Reading::Measured(m) => Ok(m),
         Reading::Converted(_) => err("the body was converted, not measured"),
+    }
+}
+
+/// The gap `rule` can have where `mb`'s flanges stand apart at a corner without cutting them back
+/// (#24293): the least over the corners Recognize closes, read as [`convert_surfaces`] closes them
+/// (see [`SurfaceConversion::own_gap`]). `None` where it closes none, or the body does not convert
+/// under `rule`.
+pub fn recognized_gap(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], rule: ConvertRule, to_world: &crate::Mat) -> Option<f64> {
+    let plain = crate::sheet_plain_threads::plain_threads(mb);
+    let source = plain.as_ref().map_or(mb, |(p, _)| p);
+    match read_surfaces(source, Some(&|_| Ok(rule)), &[], SheetFaces::Sheet { face, skip }, &[], false, to_world) {
+        Ok(Reading::Converted(c)) => c.own_gap,
+        _ => None,
     }
 }
 
@@ -1388,26 +1448,13 @@ fn read_surfaces(
         }
         let along = |e: usize| q.edge_points(e, sag).map(|v| v.into_iter().map(|(_, p)| p).collect::<Vec<Vec3>>());
         let on = |e: usize, ps: &[Vec3]| ps.iter().all(|p| q.edge_distance(e, *p, sag).is_some_and(|d| d <= tol * 10.0));
+        let low = |(plane, out): &(Plane, Vec3), p: &Vec3| (*p - plane.origin).dot(*out).abs() <= tol * 10.0;
         for (r, meets) in around.iter().enumerate() {
             if risers.contains(&r) || !matches!(probe(r), Some(Shape::Plane { .. })) {
                 continue;
             }
-            let mut found = Vec::new();
-            for (i, &(ex, gx)) in meets.iter().enumerate() {
-                for &(ey, gy) in meets.iter().skip(i + 1) {
-                    let joined = stepped.values().any(|&(a, b, _)| (a, b) == (gx, gy) || (a, b) == (gy, gx));
-                    let (Some((p1, n1)), Some(_), Some(px), Some(py)) = (level(r, gx), level(r, gy), along(ex), along(ey)) else { continue };
-                    let low = px.iter().chain(&py).all(|p| (*p - p1.origin).dot(n1).abs() <= tol * 10.0);
-                    if joined || !beside(gx, gy) || !low {
-                        continue;
-                    }
-                    if on(ex, &py) {
-                        found.push((ex, gx, ey, gy));
-                    } else if on(ey, &px) {
-                        found.push((ey, gy, ex, gx));
-                    }
-                }
-            }
+            let joined = |gx: usize, gy: usize| stepped.values().any(|&(a, b, _)| (a, b) == (gx, gy) || (a, b) == (gy, gx));
+            let found = strip_steps(meets, |g| level(r, g), joined, beside, along, low, on);
             let [(e1, g1, e2, g2)] = found.as_slice() else { continue };
             if meets.iter().filter(|(_, g)| g == g1 || g == g2).count() != 2 {
                 continue;
@@ -1496,11 +1543,11 @@ fn read_surfaces(
         let (twin, shift) = charted_on(&sf, &sg)?;
         let (rg, _) = face_chart(b, &q, &twin, g, sag, tol).ok()?;
         if !sf.angular() {
-            return Some(Rigid2 { cos: 1.0, sin: 0.0, shift }.region(&rg));
+            return Some(Rigid2::shifted(shift).region(&rg));
         }
         [0.0, -std::f64::consts::TAU, std::f64::consts::TAU]
             .iter()
-            .map(|k| Rigid2 { cos: 1.0, sin: 0.0, shift: shift + Vec2::new(0.0, *k) }.region(&rg))
+            .map(|k| Rigid2::shifted(shift + Vec2::new(0.0, *k)).region(&rg))
             .map(|r| {
                 let on = cut(std::slice::from_ref(rf), std::slice::from_ref(&r), solidcraft_kernel::BoolOp::Intersect).map_or(0.0, |x| area(&x));
                 (on, r)
@@ -2092,7 +2139,7 @@ fn read_surfaces(
                     Some((depth, true)) if depth > near && depth < t => {
                         let (twin, shift) = charted_on(sf, &sg).ok_or_else(|| unread("no chart on the face's plane".into()))?;
                         let (floor, _) = face_chart(b, &q, &twin, g, sag, tol).map_err(unread)?;
-                        floors.push((depth, Rigid2 { cos: 1.0, sin: 0.0, shift }.region(&floor)));
+                        floors.push((depth, Rigid2::shifted(shift).region(&floor)));
                     }
                     Some((depth, true)) if depth > near => {
                         return err(format!(
@@ -2746,11 +2793,19 @@ fn read_surfaces(
     };
     let before: Vec<Option<(Vec2, Vec2)>> = model.joints.iter().map(ends_of).collect();
     let body_joints = model.joints.clone();
+    let (mut own_gap, mut cut_corners) = (None::<f64>, Vec::new());
     for j in 0..made {
         if before.get(j).copied().flatten().is_some() {
-            let (_, next_origins) =
-                crate::sheet_surface_features::close_corners_on(&mut model, &panel_origins, &framed, rule.gap, j, Some(&body_joints), &|_, _| false)?;
-            panel_origins = next_origins;
+            let closed = close_body_corners(&mut model, &panel_origins, &framed, rule.gap, j, &body_joints, tol)?;
+            panel_origins = closed.origins;
+            own_gap = match (own_gap, closed.limit) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            if recognizing {
+                cut_corners
+                    .extend(closed.cut.iter().map(|(panel, c)| places.get(*panel).map_or(String::new(), |place| at(place.point(c.extend(0.0))))));
+            }
         }
     }
     // A point on each new rip's edge, as each joint has.
@@ -2780,10 +2835,10 @@ fn read_surfaces(
         let p = places.get(*panel).map_or(Vec3::default(), |place| place.point(corner.extend(0.0)));
         let n = opening_corners.len();
         let (corners, are) = if n == 1 { ("corner", "is") } else { ("corners", "are") };
+        let (volume, less) = ((given_up * t).abs(), if given_up < 0.0 { "more" } else { "less" });
         notes.push(format!(
-            "{n} {corners} where walls round an opening meet (one at {}) {are} cut on the diagonal, as the flat needs: {:.3} mm³ less",
-            at(p),
-            given_up * t
+            "{n} {corners} where walls round an opening meet (one at {}) {are} cut on the diagonal, as the flat needs: {volume:.3} mm³ {less}",
+            at(p)
         ));
     }
     // Where the rule's tooling changes the body, say so.
@@ -2889,6 +2944,8 @@ fn read_surfaces(
         recesses,
         modelled_radii,
         rule_radius: rule.bend_radius,
+        own_gap,
+        cut_corners,
         pieces: std::sync::OnceLock::new(),
         origins: panel_origins,
         rip_origins,
@@ -2961,6 +3018,57 @@ fn ring_tol(dev: &Development) -> f64 {
     (size * 1e-6).max(1e-6)
 }
 
+/// What closing the corners of one bend left (see [`close_body_corners`]).
+struct ClosedCorners {
+    origins: Vec<RegionOrigins>,
+    /// The widest gap the corners' rips could have without cutting the body's flanges back.
+    limit: Option<f64>,
+    /// Each corner whose flanges the rule's gap cuts back: its panel, and the corner there.
+    cut: Vec<(usize, Vec2)>,
+}
+
+/// The corners where the bend `j` meets a bend of the body's, closed as [`close_corners_on`] closes
+/// a flanged sheet's, its rips the rule's `gap` wide: only a corner the body left open closes, and
+/// the body's flanges stand some way apart there already. A rip of the rule's gap cuts each flange
+/// back from the corner's mitre line by a length that grows with the gap (see
+/// [`solidcraft_feature_sheet_metal::Lap::cuts`]), so a gap wider than the body's own cuts the body's
+/// flanges back, and a gap the body's own to within `tol` would leave a step of that size where the
+/// cut meets the flange's end, a sliver no face is built from. The gap is the body's own where it
+/// lies within `tol` of it (the cut moves a flange's end by less than `tol`: the geometry's own
+/// tolerance, a millionth of the body's size). Wider, the rule's gap stands and the corner is said
+/// to be cut back.
+#[allow(clippy::too_many_arguments)]
+fn close_body_corners(
+    model: &mut Sheet,
+    origins: &[RegionOrigins],
+    places: &[Option<Rigid3>],
+    gap: f64,
+    j: usize,
+    body_joints: &[Joint],
+    tol: f64,
+) -> Result<ClosedCorners> {
+    let t = model.thickness;
+    let before = model.clone();
+    let (_, next) = crate::sheet_surface_features::close_corners_on(model, origins, places, gap, j, Some(body_joints), &|_, _| false)?;
+    let limits: Vec<(f64, f64, usize, Vec2)> = model
+        .joints
+        .iter()
+        .skip(before.joints.len())
+        .filter_map(|joint| solidcraft_feature_sheet_metal::flat::rip_gap_limit(&before, joint, t))
+        .collect();
+    let Some(&(limit, slope, ..)) = limits.iter().min_by(|x, y| x.0.total_cmp(&y.0)) else {
+        return Ok(ClosedCorners { origins: next, limit: None, cut: Vec::new() });
+    };
+    // A flange end moves by `slope` for each mm of gap.
+    if gap != limit && (gap - limit).abs() * slope <= tol {
+        *model = before;
+        let (_, next) = crate::sheet_surface_features::close_corners_on(model, origins, places, limit, j, Some(body_joints), &|_, _| false)?;
+        return Ok(ClosedCorners { origins: next, limit: Some(limit), cut: Vec::new() });
+    }
+    let cut = limits.iter().filter(|(l, s, ..)| gap > *l && (gap - *l) * *s > tol).map(|(_, _, panel, c)| (*panel, *c)).collect();
+    Ok(ClosedCorners { origins: next, limit: Some(limit), cut })
+}
+
 /// The corners of an opening that two walls of `model` meet at, cut on their diagonals (#11903):
 /// two bends standing on one panel whose lines on it end at one corner of it that its material
 /// does not fill (a corner of a hole, or one the outline turns in at), as a collar's walls stand
@@ -2973,9 +3081,15 @@ fn ring_tol(dev: &Development) -> f64 {
 /// across the bend ([`solidcraft_feature_sheet_metal::flat::slit_side_across`]). Settled, each
 /// bend's zone ends along its panels' outlines there (see `settle`): the walls part as they rise,
 /// the corner opening into a V, as #11903's flat with its slits drawn folds up. A rip that closed
-/// the corner between the walls goes.
+/// the corner between the walls goes. Walls standing apart at the corner, each ending on the
+/// other's inner face, have lines that stop short of it, the sheet's thickness or less: the square
+/// of the panel between their ends goes with the slit (the kernel's
+/// [`solidcraft_feature_sheet_metal::flat::opening_corner_apart`]), and each wall runs on to the
+/// corner before it is cut, as walls meeting there do
+/// ([`solidcraft_feature_sheet_metal::flat::wall_to_corner`]): the corner is cut as theirs is.
 ///
-/// The rips gone, in order; each corner cut, with its panel; and the area the walls gave up.
+/// The rips gone, in order; each corner cut, with its panel; and the area the walls and the
+/// squares between them gave up.
 fn cut_opening_corners(model: &mut Sheet, panel_origins: &mut [RegionOrigins], gap: f64, tol: f64) -> Result<(Vec<usize>, Vec<(usize, Vec2)>, f64)> {
     let t = model.thickness;
     let k = model.k_factor;
@@ -2999,31 +3113,33 @@ fn cut_opening_corners(model: &mut Sheet, panel_origins: &mut [RegionOrigins], g
                 continue;
             }
             let Some(panel) = model.panels.get(*p) else { continue };
-            let found = solidcraft_feature_sheet_metal::flat::opening_corner_slit(
-                &panel.region.outer,
-                &panel.region.holes,
-                (on1, bend1),
-                (on2, bend2),
-                t,
-                k,
-                gap,
-                tol * 100.0,
-            );
-            let Some((corner, slit, end1, end2)) = found else { continue };
+            let (outer, holes, near) = (&panel.region.outer, &panel.region.holes, tol * 100.0);
+            let found = solidcraft_feature_sheet_metal::flat::opening_corner_slit(outer, holes, (on1, bend1), (on2, bend2), t, k, gap, near)
+                .map(|(corner, slit, end1, end2)| (corner, slit, end1, end2, None))
+                .or_else(|| {
+                    // Walls standing apart at the corner: the square of the panel between their
+                    // ends goes with the slit, and each wall runs on to the corner (below).
+                    solidcraft_feature_sheet_metal::flat::opening_corner_apart(outer, holes, (on1, bend1), (on2, bend2), t, k, gap, near)
+                        .map(|c| (c.corner, c.slit, c.at_end.0, c.at_end.1, Some((c.square, c.short))))
+                });
+            let Some((corner, slit, end1, end2, apart)) = found else { continue };
             // Each bend's end lies at one corner: one already cut (three walls meeting there) is cut once.
             if used.contains(&(*j1, end1)) || used.contains(&(*j2, end2)) {
                 continue;
             }
             let region = panel.region.clone();
-            // The slit, cut from the panel.
-            let cutter = Region2 { outer: Loop2::polygon(&slit).ccw(), holes: Vec::new() };
+            // The slit, cut from the panel, and the square between walls standing apart.
+            let quad = |q: [Vec2; 4]| Region2 { outer: Loop2::polygon(&q).ccw(), holes: Vec::new() };
+            let square = apart.map(|(square, _)| quad(square));
+            given_up += square.as_ref().map_or(0.0, |r| r.area().abs());
+            let cutters: Vec<Region2> = std::iter::once(quad(slit)).chain(square).collect();
             let origins = panel_origins.get(*p).cloned().unwrap_or_else(|| RegionOrigins::unknown(&region));
             let left = crate::sheet_surface::planar_boolean(
                 &[region],
-                std::slice::from_ref(&cutter),
+                &cutters,
                 solidcraft_kernel::BoolOp::Cut,
                 &[origins],
-                &[RegionOrigins::unknown(&cutter)],
+                &cutters.iter().map(RegionOrigins::unknown).collect::<Vec<_>>(),
                 &mut FlatWork::new(),
             )?;
             let ([kept], [kept_origins]) = (left.geometry.as_slice(), left.origins.as_slice()) else {
@@ -3038,47 +3154,81 @@ fn cut_opening_corners(model: &mut Sheet, panel_origins: &mut [RegionOrigins], g
                 *o = kept_origins.clone();
             }
             // Each wall cut back along the slit's side facing it, carried on across its bend: what
-            // lies on the corner's side of that line goes.
-            for (j, on, side, w, an, wside, bend, at_end) in
-                [(j1, on1, side1, w1, an1, wside1, bend1, end1), (j2, on2, side2, w2, an2, wside2, bend2, end2)]
-            {
+            // lies on the corner's side of that line goes. A wall standing apart first runs on to
+            // the corner, as walls meeting there do: the cut leaves it what its bend needs to run
+            // on to the slit's side.
+            let shorts = apart.map(|(_, short)| short);
+            for (j, on, side, w, an, wside, bend, at_end, short) in [
+                (j1, on1, side1, w1, an1, wside1, bend1, end1, shorts.map(|s| s.0)),
+                (j2, on2, side2, w2, an2, wside2, bend2, end2, shorts.map(|s| s.1)),
+            ] {
                 let Some((along, slant)) = solidcraft_feature_sheet_metal::flat::slit_side_across(&slit, on.origin, on.dir, *side, at_end) else {
                     return err("not supported yet: a wall at a corner of an opening whose bend meets the slit there nowhere");
                 };
-                if !(along > tol && along < bend.length - tol) {
+                // The side crosses the line short of its far end (before the line's near end, for
+                // a wall standing apart: its bend runs on to the side).
+                let inside = if at_end { along > tol } else { along < bend.length - tol };
+                if !inside {
                     return err("not supported yet: a wall at a corner of an opening too short for the slit there");
                 }
                 let Some(wall) = model.panels.get(*w).map(|panel| panel.region.clone()) else { continue };
+                let worigins = panel_origins.get(*w).cloned().unwrap_or_else(|| RegionOrigins::unknown(&wall));
+                let (grown, gorigins) = match short {
+                    Some(short) => {
+                        let strip =
+                            solidcraft_feature_sheet_metal::flat::wall_to_corner(&wall.outer, an.origin, an.dir, *wside, bend.length, short, at_end)
+                                .map(quad);
+                        let Some(strip) = strip else {
+                            return err("not supported yet: a wall standing apart at a corner of an opening that cannot run on to it");
+                        };
+                        let joined = crate::sheet_surface::planar_boolean(
+                            std::slice::from_ref(&wall),
+                            std::slice::from_ref(&strip),
+                            solidcraft_kernel::BoolOp::Union,
+                            std::slice::from_ref(&worigins),
+                            &[RegionOrigins::unknown(&strip)],
+                            &mut FlatWork::new(),
+                        )?;
+                        let ([grown], [gorigins]) = (joined.geometry.as_slice(), joined.origins.as_slice()) else {
+                            return err("not supported yet: a wall standing apart at a corner of an opening that cannot run on to it");
+                        };
+                        (grown.clone(), gorigins.clone())
+                    }
+                    None => (wall.clone(), worigins),
+                };
                 let Some(beyond) =
-                    solidcraft_feature_sheet_metal::flat::wall_beyond_slit(&wall.outer, an.origin, an.dir, *wside, along, slant, at_end)
+                    solidcraft_feature_sheet_metal::flat::wall_beyond_slit(&grown.outer, an.origin, an.dir, *wside, along, slant, at_end)
                 else {
                     continue;
                 };
                 let corner_side = Region2 { outer: Loop2::polygon(&beyond).ccw(), holes: Vec::new() };
-                let worigins = panel_origins.get(*w).cloned().unwrap_or_else(|| RegionOrigins::unknown(&wall));
                 let left = crate::sheet_surface::planar_boolean(
-                    std::slice::from_ref(&wall),
+                    std::slice::from_ref(&grown),
                     std::slice::from_ref(&corner_side),
                     solidcraft_kernel::BoolOp::Cut,
-                    &[worigins],
+                    &[gorigins],
                     &[RegionOrigins::unknown(&corner_side)],
                     &mut FlatWork::new(),
                 )?;
                 let ([trimmed], [torigins]) = (left.geometry.as_slice(), left.origins.as_slice()) else {
                     return err("not supported yet: a wall at a corner of an opening that cutting it on the corner's diagonal leaves in pieces");
                 };
-                given_up += (wall.area().abs() - trimmed.area().abs()).max(0.0);
+                // What the wall had less what it keeps: a wall standing apart may keep more of
+                // the strip it ran on with than the cut takes of its own.
+                given_up += wall.area().abs() - trimmed.area().abs();
                 if let Some(panel) = model.panels.get_mut(*w) {
                     panel.region = trimmed.clone();
                 }
                 if let Some(o) = panel_origins.get_mut(*w) {
                     *o = torigins.clone();
                 }
+                // Each end of a bend lies at one corner (see `used`): it moves to the slit's side,
+                // back toward the corner or on to it.
                 let span = spans.entry(*j).or_insert((0.0, bend.length));
                 if at_end {
-                    span.1 = span.1.min(along);
+                    span.1 = along;
                 } else {
-                    span.0 = span.0.max(along);
+                    span.0 = along;
                 }
             }
             // The rip that closed the corner between them, if one did.
@@ -3848,7 +3998,8 @@ pub(crate) fn flat_anchors(sheet: &Sheet, places: &[Option<Rigid3>], flat: &Rigi
             let m = at.then(&back);
             let level = m.z.dist(Vec3::Z) <= IN_FLAT && m.shift.z.abs() <= IN_FLAT * reach();
             let turn = Vec2::new(m.x.x, m.x.y).normalized()?;
-            level.then_some((i, Rigid2 { cos: turn.x, sin: turn.y, shift: Vec2::new(m.shift.x, m.shift.y) }))
+            let place = Rigid2::along_unit(turn, Vec2::new(m.shift.x, m.shift.y));
+            level.then_some((i, place))
         })
         .collect()
 }
@@ -4975,6 +5126,24 @@ impl SurfaceSheet {
         Ok(fold_onto(&self.sheet, &dev, &self.places)?.places)
     }
 
+    /// Each of [`Self::bend_infos`] where the sheet folds it now (see [`crate::sheet::FoldedBend`]):
+    /// the middle of its line wrapped onto the sheet's own fold, so no folding is worked out
+    /// twice. A bend the fold does not place is left out.
+    pub fn folded_bends(&self) -> crate::Result<Vec<crate::sheet::FoldedBend>> {
+        let dev = self.develop().map_err(|e| crate::DocError::Invalid(e.to_string()))?;
+        let fold = fold_onto(&self.sheet, &dev, &self.places)?;
+        Ok(self
+            .bend_infos()
+            .into_iter()
+            .filter_map(|info| {
+                let joint = self.bends.get(info.index.checked_sub(1)?)?.joint;
+                let bent = fold.bends.get(joint).copied().flatten()?;
+                let at = bent.point(info.start.lerp(info.end, 0.5), 0.0);
+                Some(crate::sheet::FoldedBend { info, at, axis: bent.axis() })
+            })
+            .collect())
+    }
+
     /// `regions` of a plane parallel to a flat panel, seen through it along the plane's normal,
     /// in the flat: through the panel nearest the plane of those that hold the first region's
     /// inner point (of two as near, the one with more material, then the first by name: never by
@@ -5687,12 +5856,13 @@ impl SurfaceSheet {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::f64::consts::PI;
 
-    use solidcore_record::{Loop2, Region2, Seg2, Vec2};
+    use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
     use solidcraft_geom::{PlaneGeom, Seg2Geom};
 
-    use super::extent_across;
+    use super::{extent_across, strip_steps};
 
     /// A plate whose side runs at a slant to its bend has the side cut in two where it crosses the
     /// tangent line (a cut-out's corner there). The two pieces are one line, wherever the loop
@@ -5704,7 +5874,7 @@ mod tests {
     /// sharp and crosses the flange's tangent line 3 along.
     #[test]
     fn a_side_split_where_its_loop_starts_still_crosses_the_tangent_line() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         use solidcraft_feature_sheet_metal::{Anchor, Bend, Datum, Panel, Relief, Sheet, Tail, ZoneEnds};
 
         use super::{BendEdge, outline_ends};
@@ -5784,7 +5954,7 @@ mod tests {
     /// solid volume and producing the expected annular-sector flat pattern.
     #[test]
     fn cone_roll_recognizes_and_converts_at_any_sweep_angle() {
-        use solidcore_record::{Plane, Vec3};
+        use cad_values::{Plane, Vec3};
         use solidcraft_geom::Region2Geom;
         use solidcraft_kernel::{revolve, revolve_sheet};
 
@@ -5857,7 +6027,7 @@ mod tests {
 
     #[test]
     fn multi_cutout_bent_bracket_recognizes_and_converts_with_exact_flat_area() {
-        use solidcore_record::{Plane, Vec3};
+        use cad_values::{Plane, Vec3};
         use solidcraft_geom::Region2Geom;
         use solidcraft_kernel::{BoolOp, boolean, extrude};
 
@@ -5952,7 +6122,7 @@ mod tests {
         };
         let region =
             Region2 { outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(20.0, 0.0), Vec2::new(20.0, 10.0), Vec2::new(0.0, 10.0)]), holes: Vec::new() };
-        crate::SurfaceSheet::base("Plate", "Rule", &rule, solidcore_record::Plane::XY, region, &[], 1).unwrap().0
+        crate::SurfaceSheet::base("Plate", "Rule", &rule, cad_values::Plane::XY, region, &[], 1).unwrap().0
     }
 
     #[test]
@@ -6181,6 +6351,310 @@ mod tests {
                 ),
                 other => panic!("alike {alike}: {:?}", other.map(|f| f.loops)),
             }
+        }
+    }
+
+    // `strip_steps`, which reads an edge's points once and only for a pair its cheap tests keep,
+    // against the original pair loop of `read_surfaces` kept below, which read both edges' points
+    // for every pair before testing anything.
+    //
+    // `strip_steps_bench` (ignored; run with `--ignored --nocapture`) prints the edge readings each
+    // one makes on a plate face with holes, on a strip step, and on the seeded random cases.
+
+    type Found = Vec<(usize, usize, usize, usize)>;
+
+    /// The original pair loop of `read_surfaces`, its closures passed in as `strip_steps` takes them
+    /// (`level` with the plane face already given): both edges' points read for every pair, then
+    /// every test.
+    fn strip_steps_old<P>(
+        meets: &[(usize, usize)],
+        level: impl Fn(usize) -> Option<P>,
+        joined: impl Fn(usize, usize) -> bool,
+        beside: impl Fn(usize, usize) -> bool,
+        along: impl Fn(usize) -> Option<Vec<Vec3>>,
+        low: impl Fn(&P, &Vec3) -> bool,
+        on: impl Fn(usize, &[Vec3]) -> bool,
+    ) -> Found {
+        let mut found = Vec::new();
+        for (i, &(ex, gx)) in meets.iter().enumerate() {
+            for &(ey, gy) in meets.iter().skip(i + 1) {
+                let is_joined = joined(gx, gy);
+                let (Some(p1), Some(_), Some(px), Some(py)) = (level(gx), level(gy), along(ex), along(ey)) else { continue };
+                let is_low = px.iter().chain(&py).all(|p| low(&p1, p));
+                if is_joined || !beside(gx, gy) || !is_low {
+                    continue;
+                }
+                if on(ex, &py) {
+                    found.push((ex, gx, ey, gy));
+                } else if on(ey, &px) {
+                    found.push((ey, gy, ex, gx));
+                }
+            }
+        }
+        found
+    }
+
+    /// One plane face's edges and what each test answers. A face's `level` is the depth its points
+    /// must lie within (`low`: `|z| <= level`); an edge lies `on` another when every point's `y` is at
+    /// most the other's `reach`.
+    #[derive(Clone, Debug, Default)]
+    struct Case {
+        meets: Vec<(usize, usize)>,
+        level: Vec<Option<f64>>,
+        joined: Vec<(usize, usize)>,
+        beside: Vec<Vec<bool>>,
+        points: Vec<Option<Vec<Vec3>>>,
+        reach: Vec<f64>,
+    }
+
+    /// How often each test ran.
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    struct Counts {
+        along: usize,
+        beside: usize,
+        on: usize,
+    }
+
+    /// `case` through `strip_steps` (or, `old`, the original), with how often each test ran.
+    fn run(case: &Case, old: bool) -> (Found, Counts) {
+        let (along_n, beside_n, on_n) = (Cell::new(0), Cell::new(0), Cell::new(0));
+        let level = |g: usize| case.level.get(g).copied().flatten();
+        let joined = |gx: usize, gy: usize| case.joined.iter().any(|&(a, b)| (a, b) == (gx, gy) || (a, b) == (gy, gx));
+        let beside = |gx: usize, gy: usize| {
+            beside_n.set(beside_n.get() + 1);
+            case.beside.get(gx).and_then(|row| row.get(gy)).copied().unwrap_or(false)
+        };
+        let along = |e: usize| {
+            along_n.set(along_n.get() + 1);
+            case.points.get(e).cloned().flatten()
+        };
+        let low = |t: &f64, p: &Vec3| p.z.abs() <= *t;
+        let on = |e: usize, ps: &[Vec3]| {
+            on_n.set(on_n.get() + 1);
+            case.reach.get(e).is_some_and(|r| ps.iter().all(|p| p.y <= *r))
+        };
+        let found = if old {
+            strip_steps_old(&case.meets, level, joined, beside, along, low, on)
+        } else {
+            strip_steps(&case.meets, level, joined, beside, along, low, on)
+        };
+        (found, Counts { along: along_n.get(), beside: beside_n.get(), on: on_n.get() })
+    }
+
+    /// Both, checked to agree: the same steps in the same order, and `on` asked the same number of
+    /// times. The new one reads each edge of `meets` at most once.
+    fn both(case: &Case) -> (Found, Counts, Counts) {
+        let (old, before) = run(case, true);
+        let (new, after) = run(case, false);
+        assert_eq!(new, old, "{case:?}");
+        assert_eq!(after.on, before.on, "{case:?}");
+        assert!(after.along <= case.meets.len() && after.along <= before.along, "{case:?}: {before:?} → {after:?}");
+        (new, before, after)
+    }
+
+    /// A small deterministic generator for seeded test data.
+    struct Lcg(u64);
+    impl Lcg {
+        fn bits(&mut self) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 >> 11
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.bits() % n.max(1) as u64) as usize
+        }
+        fn chance(&mut self, p: f64) -> bool {
+            (self.bits() as f64 / (1u64 << 53) as f64) < p
+        }
+        /// Mostly within ±2, sometimes exactly at a depth or reach, not a number, infinite or huge.
+        fn coord(&mut self) -> f64 {
+            match self.below(20) {
+                0 => f64::NAN,
+                1 => f64::INFINITY,
+                2 => f64::NEG_INFINITY,
+                3 => 1e300,
+                4 => 1.0,
+                5 => -1.0,
+                6 => 0.5,
+                _ => self.bits() as f64 / (1u64 << 53) as f64 * 4.0 - 2.0,
+            }
+        }
+    }
+
+    fn random_case(rng: &mut Lcg) -> Case {
+        let (faces, edges) = (1 + rng.below(7), 1 + rng.below(12));
+        let meets: Vec<(usize, usize)> = (0..rng.below(14)).map(|_| (rng.below(edges), rng.below(faces))).collect();
+        let depths = [0.5, 1.0, 2.0, f64::NAN, f64::INFINITY];
+        let level: Vec<Option<f64>> =
+            (0..faces).map(|_| if rng.chance(0.75) { depths.get(rng.below(depths.len())).copied() } else { None }).collect();
+        let joined: Vec<(usize, usize)> = (0..rng.below(3)).map(|_| (rng.below(faces), rng.below(faces))).collect();
+        let beside: Vec<Vec<bool>> = (0..faces).map(|_| (0..faces).map(|_| rng.chance(0.6)).collect::<Vec<bool>>()).collect();
+        let points: Vec<Option<Vec<Vec3>>> = (0..edges)
+            .map(|_| {
+                if rng.chance(0.1) {
+                    return None;
+                }
+                Some((0..rng.below(5)).map(|_| Vec3::new(rng.coord(), rng.coord(), rng.coord() * 0.5)).collect())
+            })
+            .collect();
+        let reach: Vec<f64> = (0..edges).map(|_| rng.coord()).collect();
+        Case { meets, level, joined, beside, points, reach }
+    }
+
+    /// A plate's top face with `holes` round holes through it: its four sides, planes square to it,
+    /// and each hole's wall, a cylinder (no level), met along two half circles. No two sides are
+    /// beside each other (neighbours are square, opposite ones a plate's width apart).
+    fn plate(holes: usize) -> Case {
+        let sides = 4;
+        let faces = 1 + sides + holes;
+        let mut case = Case { level: vec![None; faces], beside: vec![vec![false; faces]; faces], ..Case::default() };
+        for s in 0..sides {
+            case.meets.push((s, 1 + s));
+            case.level[1 + s] = Some(1.0);
+            case.points.push(Some(vec![Vec3::new(s as f64, 0.0, 0.0), Vec3::new(s as f64 + 1.0, 0.0, 0.0)]));
+        }
+        for h in 0..holes {
+            for _ in 0..2 {
+                case.meets.push((case.points.len(), 1 + sides + h));
+                case.points.push(Some((0..16).map(|k| Vec3::new(h as f64, k as f64, 0.0)).collect()));
+            }
+        }
+        case.reach = vec![0.0; case.points.len()];
+        case
+    }
+
+    /// A wall's end (the plane face) with four edges round it: to faces 1 and 3, level with each
+    /// other and beside each other, along edges 0 and 2, which lie low and one along the other, and
+    /// to faces 2 and 4 across its ends.
+    fn strip() -> Case {
+        let mut beside = vec![vec![false; 5]; 5];
+        beside[1][3] = true;
+        beside[3][1] = true;
+        let line = |z: f64| Some(vec![Vec3::new(0.0, 0.0, z), Vec3::new(10.0, 0.0, z)]);
+        Case {
+            meets: vec![(0, 1), (1, 2), (2, 3), (3, 4)],
+            level: vec![None, Some(1.0), Some(1.0), Some(1.0), Some(1.0)],
+            joined: Vec::new(),
+            beside,
+            points: vec![line(0.0), line(5.0), line(0.0), line(5.0)],
+            reach: vec![0.0; 4],
+        }
+    }
+
+    #[test]
+    fn seeded_random_faces_find_the_same_steps_in_the_same_order() {
+        let mut rng = Lcg(0x2813_9000_5EED_0001);
+        let (mut kept, mut several) = (0, 0);
+        for _ in 0..4000 {
+            let case = random_case(&mut rng);
+            let (found, _, _) = both(&case);
+            kept += usize::from(!found.is_empty());
+            several += usize::from(found.len() > 1);
+        }
+        // Not vacuous: steps are found (1317 faces), and many faces find more than one (951), where
+        // their order counts.
+        assert!(kept > 1000 && several > 500, "{kept} faces with a step, {several} with more than one");
+    }
+
+    #[test]
+    fn no_pair_reads_nothing() {
+        for meets in [vec![], vec![(0, 1)]] {
+            let case = Case { meets, level: vec![None, Some(1.0)], beside: vec![vec![true; 2]; 2], points: vec![line_at(0.0)], ..Case::default() };
+            let (found, before, after) = both(&case);
+            assert!(found.is_empty());
+            assert_eq!((before.along, after.along), (0, 0));
+        }
+    }
+
+    fn line_at(z: f64) -> Option<Vec<Vec3>> {
+        Some(vec![Vec3::new(0.0, 0.0, z), Vec3::new(1.0, 0.0, z)])
+    }
+
+    /// The edge cases each test decides: points exactly at the depth (kept), just past it, not a
+    /// number or infinite (dropped); an edge whose points cannot be read (`None`); an edge read as no
+    /// points (`Some` of an empty list, which every `all` keeps); a joined pair; a level that is not a
+    /// number; one face met twice, and the same edge twice; faces not beside; an edge and a face that
+    /// are not there.
+    #[test]
+    fn edge_cases_match_the_original() {
+        let base = || {
+            let mut c = strip();
+            c.beside = vec![vec![true; 5]; 5];
+            c
+        };
+        let mut cases = Vec::new();
+        for z in [1.0, 1.0 + f64::EPSILON, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e300] {
+            let mut c = base();
+            c.points[2] = line_at(z);
+            cases.push(c);
+        }
+        for reach in [0.0, -f64::MIN_POSITIVE, f64::NAN, f64::INFINITY] {
+            let mut c = base();
+            c.reach[0] = reach;
+            cases.push(c);
+        }
+        let mut c = base();
+        c.points[2] = None;
+        cases.push(c);
+        let mut c = base();
+        c.points[1] = Some(Vec::new());
+        cases.push(c);
+        let mut c = base();
+        c.joined = vec![(3, 1)];
+        cases.push(c);
+        let mut c = base();
+        c.level[3] = Some(f64::NAN);
+        cases.push(c);
+        let mut c = base();
+        c.meets = vec![(0, 1), (2, 1), (0, 1), (2, 3), (2, 3)];
+        cases.push(c);
+        let mut c = base();
+        c.beside[1][3] = false;
+        cases.push(c);
+        let mut c = base();
+        c.meets.push((7, 9));
+        cases.push(c);
+        let mut found_any = false;
+        for c in &cases {
+            found_any |= !both(c).0.is_empty();
+        }
+        assert!(found_any);
+    }
+
+    /// The plate face's pairs are all turned away by the cheap tests, so no edge is read, where the
+    /// original read both edges of every pair; the strip step reads only its own two edges.
+    #[test]
+    fn edges_are_read_only_for_pairs_the_cheap_tests_keep() {
+        let (found, before, after) = both(&plate(40));
+        assert!(found.is_empty());
+        assert_eq!((before.along, after.along), (84 * 83, 0));
+        assert_eq!(before.beside, after.beside);
+        let (found, before, after) = both(&strip());
+        assert_eq!(found, vec![(0, 1, 2, 3)]);
+        assert_eq!((before.along, after.along), (12, 2));
+        assert!(after.along * 6 <= before.along);
+    }
+
+    #[test]
+    #[ignore = "bench: prints the edge readings before and after"]
+    fn strip_steps_bench() {
+        let mut rng = Lcg(0x2813_9000_5EED_0001);
+        let random: Vec<Case> = (0..4000).map(|_| random_case(&mut rng)).collect();
+        let rows = [
+            ("plate face, 40 holes (84 edges)", vec![plate(40)]),
+            ("wall's end strip step (4 edges)", vec![strip()]),
+            ("4000 seeded random faces", random),
+        ];
+        println!("| Scenario | Before | After | Speedup |");
+        println!("|---|---|---|---|");
+        for (name, cases) in rows {
+            let (mut before, mut after) = (0, 0);
+            for c in &cases {
+                let (_, b, a) = both(c);
+                before += b.along;
+                after += a.along;
+            }
+            let speedup = if after == 0 { "no edge read".to_string() } else { format!("{:.1}x", before as f64 / after as f64) };
+            println!("| {name}: edge readings | {before} | {after} | {speedup} |");
         }
     }
 }

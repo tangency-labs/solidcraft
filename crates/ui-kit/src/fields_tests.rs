@@ -2101,6 +2101,37 @@ fn a_track_number_adds_up_and_a_sign_adds_to_the_value_now() {
     assert_eq!(typed("0-5", 100.0), Some(-5.0));
     assert_eq!(typed("1e-3+1", 0.0), Some(1.001));
     assert_eq!(typed("abc", 1.0), None);
+    // A fraction or mixed number is one term: its space is not dropped ("11/2" would be 5.5).
+    assert_eq!(typed("1 1/2", 7.0), Some(1.5));
+    assert_eq!(typed("3/4", 7.0), Some(0.75));
+    assert_eq!(typed("+1 1/2", 1.0), Some(2.5));
+    assert_eq!(typed("- 1/2", 1.0), Some(0.5));
+    assert_eq!(typed("1 1/2 + 1/4", 0.0), Some(1.75));
+    assert_eq!(typed("2 -1 1/2", 0.0), Some(0.5));
+    assert_eq!(typed("1 000", 0.0), Some(1000.0));
+    assert_eq!(typed("1 1 1/2", 0.0), None);
+}
+
+#[test]
+fn a_mixed_number_typed_into_a_track_field_is_stored_as_its_value() {
+    for (typed, expected) in [("1 1/2", 1.5), ("3/4", 0.75), ("1 000", 1000.0)] {
+        let ctx = context();
+        let value = std::cell::Cell::new(7.0);
+        let rect = std::cell::Cell::new(egui::Rect::NOTHING);
+        let mut draw = |ui: &mut Ui| {
+            let mut v = value.get();
+            rect.set(super::track_number(ui, &mut v, 0.1, 2).rect);
+            value.set(v);
+        };
+        frame(&ctx, vec![], &mut draw);
+        // A click (no drag) focuses the field with its text selected, so typing replaces it.
+        frame(&ctx, pointer(rect.get().center(), true), &mut draw);
+        frame(&ctx, pointer(rect.get().center(), false), &mut draw);
+        frame(&ctx, vec![egui::Event::Text(typed.into())], &mut draw);
+        frame(&ctx, key(egui::Key::Enter), &mut draw);
+        frame(&ctx, vec![], &mut draw);
+        assert_eq!(value.get(), expected, "{typed}");
+    }
 }
 
 #[test]
@@ -2151,6 +2182,23 @@ fn dropdown_marks_response_changed_only_when_selection_changes() {
         frame(&ctx, vec![], &mut draw);
         assert!(!changed.get(), "{variant}: subsequent idle frame clears changed");
     }
+}
+
+#[test]
+fn a_typed_fraction_or_mixed_number_is_its_value() {
+    use super::parse_number;
+    assert_eq!(parse_number("3/4"), Some(0.75));
+    assert_eq!(parse_number(" 3 / 4 "), None, "a fraction is written together");
+    assert_eq!(parse_number("1 1/2"), Some(1.5));
+    assert_eq!(parse_number("-1 1/2"), Some(-1.5));
+    assert_eq!(parse_number("\u{2212}3/8"), Some(-0.375));
+    assert_eq!(parse_number("0,5/2"), Some(0.25), "a decimal comma still works in a part");
+    for bad in ["3/0", "3/", "/4", "1/2/3", "1 1 1/2", "1/2 1", "1 -1/2", "a/b"] {
+        assert_eq!(parse_number(bad), None, "{bad}");
+    }
+    // Plain numbers are as before.
+    assert_eq!(parse_number("1 000"), Some(1000.0));
+    assert_eq!(parse_number("2,5"), Some(2.5));
 }
 
 /// Lengths shown in a design unit as SolidCraft shows them: `scale` units per millimetre,
