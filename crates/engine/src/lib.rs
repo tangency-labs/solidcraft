@@ -3602,6 +3602,10 @@ impl Session {
         self.model.set_background_checks(self.background_checks && !self.is_copy);
         let evaluated = self.model.evaluate_shared(&self.doc);
         self.model.set_background_checks(false);
+        // A weld change alone does not evaluate the timeline: its beads are laid here.
+        if !evaluated {
+            self.model.lay_weld_beads(&self.doc);
+        }
         if evaluated {
             self.evaluations = self.evaluations.saturating_add(1);
         }
