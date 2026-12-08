@@ -61,17 +61,21 @@ fn a_setback_not_past_the_radius_is_refused_naming_the_least() {
         assert!(why.contains("setback must be more than 5 mm") && why.contains("contact lines meet 5 mm from it"), "{why}");
         assert!(!why.contains(SETBACK_AT_LEAST), "{why}");
     }
-    let least = match corner_case(Some(5.5)) {
-        Err(KernelError::Invalid(why)) => {
-            let named = why.split_once(SETBACK_AT_LEAST).and_then(|(_, rest)| rest.split_once(" mm")).and_then(|(n, _)| n.parse::<f64>().ok());
-            named.unwrap_or_else(|| panic!("no least setback named: {why}"))
-        }
-        other => panic!("setback 5.5: {:?}", other.map(|b| b.face_count())),
-    };
-    eprintln!("setback 5.5 refused: the smallest that builds is {least}");
-    assert!(least > 5.5 && least <= 11.0, "{least}");
-    let out = corner_case(Some(least)).unwrap();
-    assert!(out.validity().is_empty(), "{:?}", out.validity());
+    // Just past the crossing too: there the model's rounds certify 5.935005935, which the fill
+    // on the real rounds does not; solidcore names the setback its real fill certifies.
+    for asked in [5.000005, 5.5] {
+        let least = match corner_case(Some(asked)) {
+            Err(KernelError::Invalid(why)) => {
+                let named = why.split_once(SETBACK_AT_LEAST).and_then(|(_, rest)| rest.split_once(" mm")).and_then(|(n, _)| n.parse::<f64>().ok());
+                named.unwrap_or_else(|| panic!("no least setback named: {why}"))
+            }
+            other => panic!("setback {asked}: {:?}", other.map(|b| b.face_count())),
+        };
+        eprintln!("setback {asked} refused: the smallest that builds is {least}");
+        assert!(least > asked && least <= 2.0 * asked, "{least}");
+        let out = corner_case(Some(least)).unwrap();
+        assert!(out.validity().is_empty(), "{:?}", out.validity());
+    }
     // The least the refusal names, for a form to show before it runs; none at no vertex.
     let b = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(60.0, 40.0, 20.0)).unwrap();
     let least = crate::fillet_least_setback(&b, Vec3::new(60.0, 40.0, 20.0), 5.0).unwrap();
