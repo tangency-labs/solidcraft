@@ -127,6 +127,12 @@ pub trait Backend {
     fn design_state(&mut self) -> Option<DesignState> {
         None
     }
+    /// The design as it is now, for a step's `delta`, worked out in the session itself
+    /// (`solidcraft_engine::step_delta`). `None`: the design is elsewhere (a bridged app), and
+    /// the delta reads it through the control channel instead.
+    fn step_state(&mut self) -> Option<std::sync::Arc<solidcraft_engine::step_delta::StepState>> {
+        None
+    }
 }
 
 /// How a tool error starts when a request is still running in the app after the wait: the
@@ -157,6 +163,9 @@ pub struct Headless {
     pub view: StandardView,
     /// Application layout persists across calls, outside Session/document undo.
     pub panels: solidcraft_engine::panels::PanelResult<solidcraft_engine::panels::commands::InMemoryPanelBackend>,
+    /// The design as the last step's `delta` left it ([`Backend::step_state`]): the next one
+    /// measures only the bodies that are not the very same as there.
+    last_step: Option<std::sync::Arc<solidcraft_engine::step_delta::StepState>>,
 }
 
 impl Default for Headless {
@@ -175,7 +184,7 @@ impl Headless {
             }
             Err(e) => session.log.push(format!("image host unavailable: {e}")),
         }
-        Headless { session, view: StandardView::Iso, panels: solidcraft_engine::panels::commands::InMemoryPanelBackend::empty() }
+        Headless { session, view: StandardView::Iso, panels: solidcraft_engine::panels::commands::InMemoryPanelBackend::empty(), last_step: None }
     }
     pub fn with_panels(mut self, panels: solidcraft_engine::panels::commands::InMemoryPanelBackend) -> Self {
         self.panels = Ok(panels);
@@ -373,6 +382,11 @@ impl Backend for Headless {
     }
     fn in_process(&self) -> bool {
         true
+    }
+    fn step_state(&mut self) -> Option<std::sync::Arc<solidcraft_engine::step_delta::StepState>> {
+        let now = std::sync::Arc::new(solidcraft_engine::step_delta::StepState::take(&self.session, self.last_step.as_deref()));
+        self.last_step = Some(now.clone());
+        Some(now)
     }
     fn param_check(&self) -> ParamCheck {
         self.session.param_check
