@@ -99,6 +99,7 @@ use crate::{Error, FitKind, Result, RoomReason, Unblendable};
 
 mod carry_on;
 mod exact_round;
+mod rim_cone;
 mod room;
 pub use carry_on::{
     carry_on, fill_past_rim, Carried, CarryOnBool, CarryOnOps, StepCause, StepFailure,
@@ -2650,7 +2651,11 @@ const NO_COMMENT: &str = "<no comment>";
 /// block's top edges where a sphere trims its corners) are built in turns and mitred where they
 /// cross; so are rounds whose rails lie on each other's run-ons past free ends of their edges
 /// (rounds of one radius either side of a notch in one edge, on one surface), where built
-/// together they fail.
+/// together they fail. An equal chamfer of one rim of a bore or a boss that a modelled
+/// thread's groove crosses, which the kernel refuses, is the cut by the chamfer's cone
+/// ([`solidcore::blend::rim_cone`]): it takes the whole rim, whichever of its edges are
+/// picked, and its distance runs from the crest's circle (the bore or the shaft as the thread
+/// left it) along the flat face and down the crest's wall.
 ///
 /// # Errors
 /// [`Error::Argument`] for no edges, an index past its list or repeated, sizes neither one nor
@@ -3201,7 +3206,7 @@ fn blend_impl_in(
         }
         other => other,
     };
-    match blended {
+    let blended = match blended {
         // (not upstream) An equal chamfer or a constant round the kernel refuses as too large
         // for a face beside an edge or fails to build: where every picked edge is straight
         // between flat faces and the part falls away past its ends, the blend is carried on
@@ -3275,6 +3280,45 @@ fn blend_impl_in(
                 }
             }
             Err(refused)
+        }
+        other => other,
+    };
+    // (not upstream, #12993) An equal chamfer of a bore's rim (or a boss's) that a thread's
+    // groove crosses, which the kernel refuses where the flat face narrows to a point beside
+    // the groove, or as too large for the strips of face the groove leaves beside the crest,
+    // and which no pass above builds: the cut by the chamfer's cone
+    // ([`rim_cone::chamfer_by_cone`]), where the kernel's plan applies (a rim a thread's
+    // groove crosses, nothing else) and the cone holds only the ring; elsewhere, or where it
+    // does not build, the refusal stands. It runs last, so a chamfer the passes above build is
+    // built as before.
+    match blended {
+        Err(refused)
+            if kind == Blend::Chamfer
+                && in_turn == InTurn::No
+                && corners == Corners::Filled
+                && setbacks.is_empty()
+                && (refused.is_generic_kernel_failure()
+                    || matches!(
+                        refused,
+                        Error::FaceClosesToPoint { .. }
+                            | Error::BlendFailed { .. }
+                            | Error::Unsupported(..)
+                            | Error::CornerUnsupported { .. }
+                            | Error::NoRoom
+                            | Error::TooLarge { .. }
+                    )) =>
+        {
+            match rim_cone::chamfer_by_cone(body, order, edges, &each, options.contract) {
+                Ok(Some(made)) => Ok(Blended {
+                    dropped: vec![false; edges.len()],
+                    holes: Vec::new(),
+                    made,
+                }),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    Err(e)
+                }
+                Ok(None) | Err(_) => Err(refused),
+            }
         }
         other => other,
     }

@@ -3139,20 +3139,39 @@ pub fn build_setback_fill<S: SetbackSolvers>(
         (surfaces, sides)
     };
     let mut stats = FillStats::default();
+    let model_named = corner.setback.as_ref().and_then(|sb| sb.model_named);
     // a corner left open derives its face curves from the fill without building it, and
-    // does not demand its convexity certificate
-    let first = fill_hole_counted(
-        k,
-        &planes.planes,
-        &rounds_of(&surfaces, &sides),
-        order,
-        tol,
-        !open,
-        &mut stats,
-    );
+    // does not demand its convexity certificate. One the model named a setback for (a G1
+    // corner between planes, never open) reads only whether some degree is certified: the
+    // probe stops at the first that is (9, tried first) and builds no fill, where the fill
+    // would go on to try 4..8 for the least degree; where none is, the probe has tried the
+    // same degrees as the fill and refuses as it does.
+    let first = if model_named.is_some() {
+        fill_hole_probe(
+            k,
+            &planes.planes,
+            &rounds_of(&surfaces, &sides),
+            tol,
+            &mut Probe {
+                fill: true,
+                certify_only: true,
+                ..Probe::default()
+            },
+            &mut stats,
+        )
+    } else {
+        fill_hole_counted(
+            k,
+            &planes.planes,
+            &rounds_of(&surfaces, &sides),
+            order,
+            tol,
+            !open,
+            &mut stats,
+        )
+    };
     // whether the fill that builds is certified convex
     let mut certified = false;
-    let model_named = corner.setback.as_ref().and_then(|sb| sb.model_named);
     // asked too short by the model's certificate, and its fill on the real rounds is
     // certified at the setback the model named: refused naming that one
     if let (Ok(_), Some(asked)) = (&first, model_named) {
