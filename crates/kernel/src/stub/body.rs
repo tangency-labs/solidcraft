@@ -86,7 +86,7 @@ impl KernelForms {
     /// Whether these are `body`'s forms.
     #[must_use]
     pub fn of(&self, body: &Body) -> bool {
-        std::ptr::addr_eq(self.0.as_ptr(), Arc::as_ptr(&body.0))
+        std::ptr::addr_eq(self.0.as_ptr(), Arc::as_ptr(&body.held))
     }
 }
 
@@ -258,7 +258,7 @@ impl Body {
     /// The body's kernel forms, to let go later without keeping the body ([`KernelForms`]).
     #[must_use]
     pub fn kernel_forms(&self) -> KernelForms {
-        KernelForms(Arc::downgrade(&self.0))
+        KernelForms(Arc::downgrade(&self.held))
     }
 
     /// Edges with polylines.
