@@ -1245,6 +1245,12 @@ fn a_plan_through_its_plain_data_is_the_same_plan() {
         let bits = |m: &Mesh| m.positions.iter().chain(&m.normals).flat_map(|v| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()]).collect::<Vec<_>>();
         assert_eq!(bits(&a), bits(&b));
         assert_eq!(a.triangles, b.triangles);
+        // The data evaluated and moved where it is gives what the plan does, bit for bit.
+        let c = TessPlan::evaluate_data(&data).0;
+        assert_eq!((bits(&a), &a.triangles, &a.tri_face, &a.edges, &a.edge_faces), (bits(&c), &c.triangles, &c.tri_face, &c.edges, &c.edge_faces));
+        let m = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [3.0, -2.0, 7.5, 1.0]];
+        assert_eq!(TessPlan::transformed_data(&data, &m), plan.transformed(&m).to_data());
+        assert_eq!(plan.clone().into_data(), data);
     }
     assert!(kinds[0] > 0 && kinds[1] + kinds[2] > 0, "surface kinds covered: {kinds:?}");
 }
