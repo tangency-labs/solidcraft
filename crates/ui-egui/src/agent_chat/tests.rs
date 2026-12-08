@@ -461,14 +461,20 @@ fn streamed_text_joins_and_tool_updates_change_their_call() {
 #[test]
 fn a_sign_in_request_keeps_the_question_for_after_the_login() {
     let mut c = chat();
-    c.last = Some(("make a cube".into(), false, None, vec![attach::Attachment::imported("motor.step".into())]));
+    c.last = Some(SavedPrompt {
+        text: "make a cube".into(),
+        image: false,
+        at: None,
+        files: vec![attach::Attachment::imported("motor.step".into())],
+        target_tab: None,
+    });
     c.state = Some(State::Busy);
     assert!(c.on_event(Event::TurnEnded { reason: "auth".into() }).is_some());
     c.on_event(Event::AuthRequired { methods: vec![] });
     assert_eq!(c.state(), State::NeedsAuth);
-    let (text, image, _, files) = c.queued.clone().expect("queued for after the login");
-    assert_eq!((text.as_str(), image), ("make a cube", false));
-    assert_eq!(files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["motor.step"], "its files go again too");
+    let saved = c.queued.clone().expect("queued for after the login");
+    assert_eq!((saved.text.as_str(), saved.image), ("make a cube", false));
+    assert_eq!(saved.files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["motor.step"], "its files go again too");
 }
 
 #[test]
@@ -4375,7 +4381,7 @@ fn modern_model_restore_then_mode_restore_are_acknowledged_before_queued_prompt(
     app.agent_chat.running_id = "modern".into();
     app.preferences.agent_models.insert("modern".into(), "smart".into());
     app.agent_chat.restore_mode = Some("plan".into());
-    app.agent_chat.queued = Some(("describe the model".into(), false, None, Vec::new()));
+    app.agent_chat.queued = Some(SavedPrompt { text: "describe the model".into(), image: false, at: None, files: Vec::new(), target_tab: None });
     script.report(Event::ConfigOptions(modern_options("fast")));
     script.report(Event::Ready { agent: "modern".into(), images: false });
     poll(&mut app, &ctx);
@@ -5991,14 +5997,22 @@ fn a_message_sent_again_after_sign_in_stays_the_message_it_was() {
     app.agent_chat.attach_view = true;
     send(&mut app, &ctx, "the new one".into());
     let place = app.agent_chat.items.len() - 1;
-    assert_eq!(app.agent_chat.last, Some(("the new one".into(), true, Some(place), Vec::new())), "the turn knows its message");
+    assert_eq!(
+        app.agent_chat.last.as_ref().map(|s| (s.text.as_str(), s.image, s.at, s.files.as_slice())),
+        Some(("the new one", true, Some(place), [].as_slice())),
+        "the turn knows its message"
+    );
     // The agent asked for a sign-in; after it the message goes again, as it is done on a sign-in.
     ended(&script, "");
     poll(&mut app, &ctx);
     app.agent_chat.queued = app.agent_chat.last.take();
     script.report(Event::Ready { agent: "fake".into(), images: true });
     poll(&mut app, &ctx);
-    assert_eq!(app.agent_chat.last, Some(("the new one".into(), true, Some(place), Vec::new())), "sent again, still for the same message");
+    assert_eq!(
+        app.agent_chat.last.as_ref().map(|s| (s.text.as_str(), s.image, s.at, s.files.as_slice())),
+        Some(("the new one", true, Some(place), [].as_slice())),
+        "sent again, still for the same message"
+    );
     assert_eq!(app.agent_chat.items.iter().filter(|i| matches!(i, Item::User { .. })).count(), 2, "not a new message");
     // Its picture goes there, once; the older message gets none.
     app.agent_chat.keep_picture(Some(place), test_png([1, 2, 3, 255], 4));
@@ -9737,7 +9751,7 @@ fn the_assistant_button_counts_the_designs_that_work() {
     assert_eq!(crate::toolbar::assistant_state(&h.app), Mark::Stopped, "the failure behind wins over the shown design's finished turn");
     h.app.docs.slot_mut(0).unwrap().agent_chat.state = Some(State::NeedsAuth);
     h.app.agent_chat.unread_done = false;
-    h.app.agent_chat.unfinished = Some(("make a plate".into(), false, None, Vec::new()));
+    h.app.agent_chat.unfinished = Some(SavedPrompt { text: "make a plate".into(), image: false, at: None, files: Vec::new(), target_tab: None });
     assert_eq!(crate::toolbar::assistant_state(&h.app), Mark::Stopped, "the shown design's turn ended with an error");
 }
 
@@ -11613,4 +11627,68 @@ fn queued_message_pauses_if_its_target_tab_was_closed() {
     assert!(app.agent_chat.turn.is_none(), "must not auto-start queued prompt on Tab 0 after Tab 1 closed");
     assert!(app.agent_chat.stopped, "queue must pause cleanly");
     assert_eq!(app.agent_chat.pending.len(), 1);
+
+    // Manually pressing Send / calling send_now must also leave the closed-tab message queued
+    // instead of falling back to Tab 0.
+    send_now(&mut app, &ctx);
+    assert!(app.agent_chat.turn.is_none(), "send_now must not fall back to Tab 0 for closed target tab");
+    assert!(app.agent_chat.stopped);
+    assert_eq!(app.agent_chat.pending.len(), 1);
+}
+
+/// Recovery paths (`Continue` on error and auth replay) preserve a background turn's
+/// `target_tab` and pause cleanly instead of falling back to the active tab if it closed.
+#[test]
+fn continue_and_auth_replay_preserve_target_tab_and_reject_closed_target() {
+    let (mut app, script, ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    app.home.open = false;
+    app.session.doc_mut().name = "TabZero".into();
+
+    let mut tab_one = solidcraft_engine::Session::default();
+    tab_one.doc_mut().name = "TabOne".into();
+    crate::documents::open_tab_behind(&mut app, tab_one).unwrap();
+    let tab_one_id = app.docs.slot(1).expect("Tab 1").tab;
+
+    // Start a turn on Tab 0, queue a prompt from Tab 1, return to Tab 0, and chain to Tab 1.
+    send(&mut app, &ctx, "tab zero".into());
+    crate::documents::switch(&mut app, 1);
+    send(&mut app, &ctx, "recover on tab one".into());
+    crate::documents::switch(&mut app, 0);
+    ended(&script, "");
+    poll(&mut app, &ctx);
+    assert_eq!(app.agent_chat.target_tab(), Some(tab_one_id));
+    assert_eq!(app.agent_chat.last.as_ref().and_then(|s| s.target_tab), Some(tab_one_id));
+
+    // Error recovery via Continue must preserve Tab 1 as target while Tab 0 is displayed.
+    ended(&script, "error");
+    poll(&mut app, &ctx);
+    assert_eq!(app.agent_chat.unfinished.as_ref().and_then(|s| s.target_tab), Some(tab_one_id));
+    let before = script.prompts().len();
+    continue_task(&mut app);
+    assert_eq!(app.agent_chat.target_tab(), Some(tab_one_id));
+    assert_eq!(script.prompts().len(), before + 1);
+
+    // Auth replay preserves Tab 1 as target too.
+    script.report(Event::AuthRequired { methods: Vec::new() });
+    ended(&script, "auth");
+    poll(&mut app, &ctx);
+    assert_eq!(app.agent_chat.queued.as_ref().and_then(|s| s.target_tab), Some(tab_one_id));
+    let before_auth = script.prompts().len();
+    script.report(Event::Ready { agent: "Script".into(), images: false });
+    poll(&mut app, &ctx);
+    assert_eq!(app.agent_chat.target_tab(), Some(tab_one_id));
+    assert_eq!(script.prompts().len(), before_auth + 1);
+
+    // If Tab 1 closes while unfinished holds its task, Continue must pause cleanly without
+    // rerouting to Tab 0.
+    ended(&script, "error");
+    poll(&mut app, &ctx);
+    crate::documents::close(&mut app, 1, true);
+    let before_closed = script.prompts().len();
+    continue_task(&mut app);
+    assert!(app.agent_chat.turn.is_none());
+    assert!(app.agent_chat.stopped);
+    assert!(app.agent_chat.unfinished.is_some());
+    assert_eq!(script.prompts().len(), before_closed);
 }

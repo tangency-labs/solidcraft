@@ -446,6 +446,17 @@ struct Turn {
     current_stage: Option<String>,
 }
 
+/// A prompt retained to resend after startup/sign-in (`queued`), auth replay (`last`), or
+/// `Continue` after an error (`unfinished`), preserving the originating/target tab.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct SavedPrompt {
+    pub(super) text: String,
+    pub(super) image: bool,
+    pub(super) at: Option<usize>,
+    pub(super) files: Vec<attach::Attachment>,
+    pub(super) target_tab: Option<u64>,
+}
+
 /// A message typed while the agent works: shown in the transcript as "Queued" until it is sent.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pending {
@@ -653,8 +664,8 @@ pub struct AgentChat {
     auth: Vec<acp::AuthMethod>,
     auth_status: Option<String>,
     /// A message typed before the agent was ready: its text, whether the view goes with it, its
-    /// place in the conversation, and its files.
-    queued: Option<(String, bool, Option<usize>, Vec<attach::Attachment>)>,
+    /// place in the conversation, its files, and its target tab.
+    queued: Option<SavedPrompt>,
     /// Messages typed while the agent works, in order. They go as one prompt when the turn ends
     /// (or at once with Send now); after Stop they wait for Send.
     pub pending: Vec<Pending>,
@@ -693,11 +704,11 @@ pub struct AgentChat {
     keyboard_owned: bool,
     /// Select All (Ctrl+A) in the transcript took the whole conversation (#10676).
     all_selected: bool,
-    /// The last message sent, kept to send again after a sign-in (its files too).
-    last: Option<(String, bool, Option<usize>, Vec<attach::Attachment>)>,
+    /// The last message sent, kept to send again after a sign-in (its files and target tab too).
+    last: Option<SavedPrompt>,
     /// The task of a turn the agent could not finish (the provider's usage limit, or any other
-    /// error): it waits to be continued, with its files, when the agent can work again (#16318).
-    unfinished: Option<(String, bool, Option<usize>, Vec<attach::Attachment>)>,
+    /// error): it waits to be continued, with its files and target tab, when the agent can work again (#16318).
+    unfinished: Option<SavedPrompt>,
     /// Files for the next message (pictures, text files, imported parts), shown as chips.
     pub(crate) attachments: Vec<attach::Attachment>,
     /// Pictures pasted so far, to name the next one.
@@ -2416,12 +2427,23 @@ pub(crate) fn leave_document(app: &mut SolveApp) {
     chat.unfinished = None;
     // A prompt waiting for startup or sign-in has not reached the backend yet. Keep it
     // with the explicit queue so a late Ready event cannot send it on returning to the tab.
-    if let Some((text, image, at, files)) = chat.queued.take() {
-        if let Some(at) = at.filter(|&at| matches!(chat.items.get(at), Some(Item::User { .. }))) {
+    if let Some(saved) = chat.queued.take() {
+        if let Some(at) = saved.at.filter(|&at| matches!(chat.items.get(at), Some(Item::User { .. }))) {
             chat.remove_item(at);
         }
         // The text already carries the selection and quotes, so there is no context to show again.
-        chat.pending.insert(0, Pending { text, image, view_png: None, target_tab: None, context: Context::default(), files, quotes: Vec::new() });
+        chat.pending.insert(
+            0,
+            Pending {
+                text: saved.text,
+                image: saved.image,
+                view_png: None,
+                target_tab: saved.target_tab,
+                context: Context::default(),
+                files: saved.files,
+                quotes: Vec::new(),
+            },
+        );
     }
     if !chat.pending.is_empty() {
         chat.stopped = true;
@@ -3063,46 +3085,10 @@ fn submit_on_tab(
     let text = context::with_context(&prompt, &context);
     match app.agent_chat.state() {
         State::Ready => {
-            let current_tab = app.docs.current_tab();
-            let viewport_dark = app.viewport_dark();
-            let show_grid = app.ui.show_grid;
-            if let Some(tab) = target_tab.filter(|&t| t != current_tab)
-                && let Some(slot) = app.docs.slot_for_tab(tab)
-            {
-                let view_png = view_png.or_else(|| {
-                    image.then(|| {
-                        crate::control::view_png_for(&slot.session, &slot.cam, &app.preferences, viewport_dark, show_grid, VIEW_IMAGE.0, VIEW_IMAGE.1)
-                    })
-                });
-                start_turn_with_on(
-                    &mut app.agent_chat,
-                    &slot.session,
-                    Some(tab),
-                    text,
-                    image,
-                    at,
-                    files,
-                    interrupted.then_some(INTERRUPT_NOTE),
-                    view_png,
-                );
-            } else {
-                let view_png = view_png.or_else(|| image.then(|| crate::control::view_png(app, VIEW_IMAGE.0, VIEW_IMAGE.1)));
-                let active_tab = Some(app.docs.active_tab());
-                start_turn_with_on(
-                    &mut app.agent_chat,
-                    &app.session,
-                    active_tab,
-                    text,
-                    image,
-                    at,
-                    files,
-                    interrupted.then_some(INTERRUPT_NOTE),
-                    view_png,
-                );
-            }
+            start_turn_for_target(app, target_tab, view_png, text, image, at, files, interrupted.then_some(INTERRUPT_NOTE));
         }
         s => {
-            app.agent_chat.queued = Some((text, image, at, files));
+            app.agent_chat.queued = Some(SavedPrompt { text, image, at, files, target_tab: target_tab.or_else(|| Some(app.docs.active_tab())) });
             #[cfg(not(target_arch = "wasm32"))]
             if !s.running() {
                 connect(app, ctx);
@@ -3113,15 +3099,58 @@ fn submit_on_tab(
     }
 }
 
+/// Start a turn on `target_tab` (when open in the background or active) without falling back to
+/// the active tab if an explicit `target_tab` has already been closed.
+#[allow(clippy::too_many_arguments)]
+fn start_turn_for_target(
+    app: &mut SolveApp,
+    target_tab: Option<u64>,
+    view_png: Option<Result<Vec<u8>, String>>,
+    text: String,
+    image: bool,
+    at: Option<usize>,
+    files: Vec<attach::Attachment>,
+    note: Option<&str>,
+) -> bool {
+    let current_tab = app.docs.current_tab();
+    if let Some(tab) = target_tab.filter(|&t| t != current_tab) {
+        let viewport_dark = app.viewport_dark();
+        let show_grid = app.ui.show_grid;
+        let Some(slot) = app.docs.slot_for_tab(tab) else {
+            app.agent_chat.stopped = true;
+            return false;
+        };
+        let view_png = view_png.or_else(|| {
+            image.then(|| {
+                crate::control::view_png_for(&slot.session, &slot.cam, &app.preferences, viewport_dark, show_grid, VIEW_IMAGE.0, VIEW_IMAGE.1)
+            })
+        });
+        start_turn_with_on(&mut app.agent_chat, &slot.session, Some(tab), text, image, at, files, note, view_png);
+    } else {
+        let view_png = view_png.or_else(|| image.then(|| crate::control::view_png(app, VIEW_IMAGE.0, VIEW_IMAGE.1)));
+        let active_tab = Some(app.docs.active_tab());
+        start_turn_with_on(&mut app.agent_chat, &app.session, active_tab, text, image, at, files, note, view_png);
+    }
+    true
+}
+
 /// Send the leading contiguous batch of queued messages targeting the same tab as one prompt, in order.
 fn send_queue(app: &mut SolveApp, ctx: &egui::Context, interrupted: bool) {
     let max = if takes_paths(app) { attach::MAX_ON_MESSAGE } else { attach::MAX_FILES };
+    let batch_tab = app.agent_chat.pending.first().and_then(|p| p.target_tab);
+    if let Some(tab) = batch_tab
+        && tab != app.docs.current_tab()
+        && app.docs.slot_for_tab(tab).is_none()
+    {
+        app.agent_chat.pending_edit = None;
+        app.agent_chat.stopped = true;
+        return;
+    }
     let chat = &mut app.agent_chat;
     chat.pending_edit = None;
     if chat.pending.is_empty() {
         return;
     }
-    let batch_tab = chat.pending.first().and_then(|p| p.target_tab);
     let batch_len = chat.pending.iter().take_while(|p| p.target_tab == batch_tab).count().max(1);
     let mut all: Vec<Pending> = chat.pending.drain(..batch_len).collect();
     let captured_png = all.iter_mut().rev().find_map(|p| p.view_png.take());
@@ -3193,13 +3222,15 @@ pub fn continue_task(app: &mut SolveApp) {
     if app.agent_chat.state() != State::Ready {
         return;
     }
-    let Some((text, image, at, files)) = app.agent_chat.unfinished.take() else {
+    let Some(saved) = app.agent_chat.unfinished.take() else {
         return;
     };
     // The task's place in the conversation is where its picture is kept: it is only still there
     // when the conversation has not changed since.
-    let at = at.filter(|&at| matches!(app.agent_chat.items.get(at), Some(Item::User { .. })));
-    start_turn_with(app, text, image, at, files, Some(CONTINUE_NOTE));
+    let at = saved.at.filter(|&at| matches!(app.agent_chat.items.get(at), Some(Item::User { .. })));
+    if !start_turn_for_target(app, saved.target_tab, None, saved.text.clone(), saved.image, at, saved.files.clone(), Some(CONTINUE_NOTE)) {
+        app.agent_chat.unfinished = Some(saved);
+    }
 }
 /// New chat: stop what runs (as Stop does), clear the conversation and the queue, and start a
 /// fresh session with the selected agent; the agent and its mode stay, the design's undo
@@ -3327,6 +3358,7 @@ fn after_turn(app: &mut SolveApp, ctx: &egui::Context, ended_on_other_tab: bool)
     }
 }
 
+#[cfg(test)]
 fn start_turn(app: &mut SolveApp, text: String, image: bool, at: Option<usize>, files: Vec<attach::Attachment>) {
     start_turn_with(app, text, image, at, files, None);
 }
@@ -3335,6 +3367,7 @@ fn start_turn(app: &mut SolveApp, text: String, image: bool, at: Option<usize>, 
 /// does what changed in the design since the agent's last turn ([`changed_note`]). The
 /// files are named after the text (text files in full), and pictures go as images to an agent
 /// that takes them. `at` is the message's place in the conversation, where its picture is kept.
+#[cfg(test)]
 fn start_turn_with(app: &mut SolveApp, text: String, image: bool, at: Option<usize>, files: Vec<attach::Attachment>, note: Option<&str>) {
     let view_png = image.then(|| crate::control::view_png(app, VIEW_IMAGE.0, VIEW_IMAGE.1));
     let target_tab = Some(app.docs.active_tab());
@@ -3410,7 +3443,7 @@ fn start_turn_with_on(
         heard: now,
         current_stage: None,
     });
-    chat.last = Some((text, image, at, files));
+    chat.last = Some(SavedPrompt { text, image, at, files, target_tab });
     chat.unfinished = None;
     chat.state = Some(State::Busy);
     chat.stopped = false;
@@ -4480,11 +4513,11 @@ fn poll_background_events(
         }
         if (ready || configured)
             && !chat.config_pending
-            && let Some((text, image, at, files)) = chat.queued.take()
+            && let Some(saved) = chat.queued.take()
         {
             let view_png =
-                image.then(|| crate::control::view_png_for(session, cam, preferences, viewport_dark, show_grid, VIEW_IMAGE.0, VIEW_IMAGE.1));
-            start_turn_with_on(chat, session, None, text, image, at, files, None, view_png);
+                saved.image.then(|| crate::control::view_png_for(session, cam, preferences, viewport_dark, show_grid, VIEW_IMAGE.0, VIEW_IMAGE.1));
+            start_turn_with_on(chat, session, None, saved.text, saved.image, saved.at, saved.files, None, view_png);
         }
     }
     turn_ended
@@ -4782,9 +4815,9 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
         }
         if (ready || configured)
             && !app.agent_chat.config_pending
-            && let Some((text, image, at, files)) = app.agent_chat.queued.take()
+            && let Some(saved) = app.agent_chat.queued.take()
         {
-            start_turn(app, text, image, at, files);
+            start_turn_for_target(app, saved.target_tab, None, saved.text, saved.image, saved.at, saved.files, None);
         }
     }
     // Looking at the panel is seeing a turn's end, however long ago it came (or just now).

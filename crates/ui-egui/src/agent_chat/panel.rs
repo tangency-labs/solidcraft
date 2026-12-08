@@ -4192,7 +4192,7 @@ mod tests {
         let ctx = crate::fonts::test_context();
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
         app.agent_chat.state = Some(State::Ready);
-        app.agent_chat.unfinished = Some(("make a gearbox".into(), false, None, Vec::new()));
+        app.agent_chat.unfinished = Some(SavedPrompt { text: "make a gearbox".into(), image: false, at: None, files: Vec::new(), target_tab: None });
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(440.0, 720.0));
         let frame = |app: &mut SolveApp, events: Vec<egui::Event>| {
             solidcraft_ui_registry::clear_handles();
