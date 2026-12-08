@@ -3,6 +3,21 @@
 #[allow(unused_imports)]
 pub use solidcraft_engine::cmd::*;
 
+/// [`solidcraft_engine::cmd::command_specs`], with every command family installed first (a test
+/// that lists the commands before making a session would otherwise see the lookup panic).
+#[allow(dead_code)]
+pub(crate) fn command_specs() -> Vec<&'static CommandSpec> {
+    solidcraft_engine_app::install();
+    solidcraft_engine::cmd::command_specs()
+}
+
+/// [`solidcraft_engine::cmd::find_command`], with every command family installed first.
+#[allow(dead_code)]
+pub(crate) fn find_command(id: &str) -> Option<&'static CommandSpec> {
+    solidcraft_engine_app::install();
+    solidcraft_engine::cmd::find_command(id)
+}
+
 #[path = "."]
 pub(crate) mod assembly_stability {
     #[allow(unused_imports)]

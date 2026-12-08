@@ -45,7 +45,7 @@ pub(super) fn target(s: &Session, p: &Value, cmd: &str) -> Result<u64> {
 }
 
 /// The sketch being edited, if any; each command keeps its own refusal when there is none.
-pub(super) fn active(s: &Session) -> Option<u64> {
+pub fn active(s: &Session) -> Option<u64> {
     s.active_sketch
 }
 
@@ -56,7 +56,7 @@ pub(super) fn is_annotation(s: &Session, id: u64) -> bool {
 }
 
 /// Sketch `id`, to read.
-pub(super) fn read(doc: &Document, id: u64) -> Result<&Sketch> {
+pub fn read(doc: &Document, id: u64) -> Result<&Sketch> {
     Ok(doc.sketch(id)?)
 }
 

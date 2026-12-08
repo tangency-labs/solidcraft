@@ -619,6 +619,11 @@ pub(crate) mod where_used {
     #[path = "where_used_tests.rs"]
     mod tests;
 }
+/// A new session for the shared helpers (test_helpers.rs), with every command family installed.
+fn new_session() -> solidcraft_engine::Session {
+    crate::session()
+}
+
 /// The helpers the schema tests share, at the path the tests in src/ use them by.
 #[path = "../../../src/schema/test_helpers.rs"]
 pub(crate) mod tests;

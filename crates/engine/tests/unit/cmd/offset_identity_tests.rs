@@ -11,7 +11,7 @@ fn run(session: &mut Session, command: &str, params: Value) -> Value {
 }
 
 fn rounded_offset(radius: f64) -> (Session, u64, String, String) {
-    let mut session = Session::default();
+    let mut session = crate::session();
     run(&mut session, "sketch.create", json!({"plane":"XY","name":"Rounded"}));
     let sketch = session.active_sketch.unwrap();
     run(&mut session, "sketch.rectangle.two_point", json!({"p0":[-37.-radius,-32.-radius],"p1":[37.+radius,32.+radius]}));
@@ -53,7 +53,7 @@ fn a_pick_of_an_offset_loop_and_a_drawn_loop_saves_sides_for_the_drawn_loop() {
     assert_eq!(sides.iter().filter(|sided| sided.is_empty()).count(), 1, "the offset loop has no sides: {sides:?}");
     let drawn = sides.iter().find(|sided| !sided.is_empty()).cloned().unwrap();
     let saved = session.doc.to_json();
-    let reopened = Session::new(Document::from_json(&saved).unwrap());
+    let reopened = crate::session_new(Document::from_json(&saved).unwrap());
     healthy(&reopened);
     assert_eq!(reopened.doc.to_json(), saved);
     // Breaking the offset renames the curves of its loop: that loop stays without sides, and the
@@ -78,7 +78,7 @@ fn legacy_offset_capture_persists_reserved_curves_without_a_transient_associatio
     assert_eq!(reserved.len(), 8);
     raw.offsets[0].topology = None;
     document.format = "solidcraft/11".into();
-    let mut session = Session::new(Document::from_json(&document.to_json()).unwrap());
+    let mut session = crate::session_new(Document::from_json(&document.to_json()).unwrap());
     assert!(session.doc.sketch(sketch).unwrap().offsets[0].topology.is_none());
     let state = session.model.state();
     let solved = state.sketch(sketch).unwrap();
@@ -102,7 +102,7 @@ fn legacy_offset_capture_persists_reserved_curves_without_a_transient_associatio
         session.model.state().bodies.last().unwrap().mesh().bounds()
     );
     let saved = session.doc.to_json();
-    let mut reopened = Session::new(Document::from_json(&saved).unwrap());
+    let mut reopened = crate::session_new(Document::from_json(&saved).unwrap());
     healthy(&reopened);
     assert_eq!(reopened.doc.to_json(), saved);
     assert!(reopened.doc.sketch(sketch).unwrap().offsets[0].topology.is_none());
@@ -162,7 +162,7 @@ fn pasted_offset_boundary_has_scoped_identity_and_independent_dimensions_and_mat
     );
     assert_eq!(session.doc.materials.get(&source_body).map(String::as_str), Some("Brass"));
     assert_eq!(session.doc.materials.get(&copied_body).map(String::as_str), Some("Aluminum"));
-    let reopened = Session::new(Document::from_json(&session.doc.to_json()).unwrap());
+    let reopened = crate::session_new(Document::from_json(&session.doc.to_json()).unwrap());
     healthy(&reopened);
     assert!((volume(&reopened, extrusion) - sharp).abs() < 1e-6);
     assert!((volume(&reopened, copied_extrusion) - rounded).abs() < 0.002);
@@ -184,7 +184,7 @@ fn offsets_of_a_design_saved_before_closed_picks_joined_replay_as_saved() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures");
     let path = dir.join("sketch-offsets-0.46.2.sc");
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    let mut session = Session::default();
+    let mut session = crate::session();
     run(&mut session, "doc.open", json!({"path": path.to_string_lossy()}));
     healthy(&session);
 
@@ -262,7 +262,7 @@ fn offsets_of_a_design_saved_before_closed_picks_joined_replay_as_saved() {
     assert_eq!(names(&session), recorded);
 
     // Saved and opened again, or a sketch opened for editing and finished, it is the same.
-    let mut reopened = Session::new(Document::from_json(&session.doc.to_json()).unwrap());
+    let mut reopened = crate::session_new(Document::from_json(&session.doc.to_json()).unwrap());
     healthy(&reopened);
     assert_eq!(replays_as_saved(&reopened), unjoined);
     assert_eq!(names(&reopened), recorded);

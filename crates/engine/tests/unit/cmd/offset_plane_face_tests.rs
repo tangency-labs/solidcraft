@@ -25,7 +25,7 @@ fn volume(s: &Session) -> f64 {
 
 #[test]
 fn offset_plane_follows_a_3d_spline_node_after_moving_and_reopening() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let sketch = run(&mut s, "sketch.create", json!({"plane":{"origin":[100,200,300],"x_dir":[0,1,0],"y_dir":[0,0,1]}}))["sketch"].as_u64().unwrap();
     run(&mut s, "sketch.options", json!({"sketch_3d":true}));
     let wire =
@@ -39,7 +39,7 @@ fn offset_plane_follows_a_3d_spline_node_after_moving_and_reopening() {
     run(&mut s, "sketch.move3d", json!({"wire":wire,"index":2,"by":[0,0,7]}));
     run(&mut s, "sketch.finish", json!({}));
     assert!((plane(&s, "Tip").origin.z - 367.0).abs() < 1e-9);
-    let reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    let reopened = crate::session_new(Document::from_json(&s.doc.to_json()).unwrap());
     assert!((plane(&reopened, "Tip").origin.z - 367.0).abs() < 1e-9);
     assert!((plane(&reopened, "Middle").origin.z - 330.0).abs() < 1e-9);
     for index in ["9999", "-1", "not-an-index"] {
@@ -59,7 +59,7 @@ fn offset_plane_follows_a_3d_spline_node_after_moving_and_reopening() {
 
 #[test]
 fn offset_plane_from_a_planar_face_follows_the_face() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "name": "Base"}));
 
     // Top face (z = 20), 5 mm out along its normal.
@@ -94,14 +94,14 @@ fn offset_plane_from_a_planar_face_follows_the_face() {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 
     // Saved and reopened, the attachment still resolves.
-    let reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    let reopened = crate::session_new(Document::from_json(&s.doc.to_json()).unwrap());
     assert!((plane(&reopened, "Above").origin.z - 35.0).abs() < 1e-9);
     assert!((plane(&reopened, "Side").origin.x - 53.0).abs() < 1e-9);
 }
 
 #[test]
 fn offset_plane_rejects_bad_face_picks_without_panicking() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
     for base in [
         json!({"face": [100, 100, 100]}),
@@ -122,7 +122,7 @@ fn offset_plane_rejects_bad_face_picks_without_panicking() {
 /// refused with a plain message, and the plane is left as it was.
 #[test]
 fn offset_plane_redefined_on_itself_is_refused() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [10, 0, 0]}));
     run(&mut s, "construct.plane.offset", json!({"base": {"face": [30, 0, 10]}, "offset": 10, "name": "Side"}));
     assert!((plane(&s, "Side").origin.y + 10.0).abs() < 1e-9, "{:?}", plane(&s, "Side"));
@@ -141,7 +141,7 @@ fn offset_plane_redefined_on_itself_is_refused() {
 /// was picked).
 #[test]
 fn offset_plane_from_a_sheet_flange_face_follows_the_flange() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sheet.manage_rules", json!({"name": "R1", "thickness": "1 mm", "bend_radius": "1 mm", "active": true}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [320, 200]}));
@@ -170,7 +170,7 @@ fn offset_plane_from_a_sheet_flange_face_follows_the_flange() {
     assert!((moved.origin.x - x0 - 80.0).abs() < 1e-9, "{x0} -> {moved:?}");
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     // Reopened, the attachment still resolves where the face is.
-    let reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    let reopened = crate::session_new(Document::from_json(&s.doc.to_json()).unwrap());
     assert!((plane(&reopened, "Out").origin.x - x0 - 80.0).abs() < 1e-9);
 }
 
@@ -181,7 +181,7 @@ fn offset_plane_from_a_sheet_flange_face_follows_the_flange() {
 /// refusal came back).
 #[test]
 fn offset_plane_from_a_far_face_piece_beside_a_tab_takes_the_fixed_plane_the_refusal_offers() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [300, 300]}));
     run(&mut s, "sketch.finish", json!({}));
@@ -224,7 +224,7 @@ fn offset_plane_from_a_far_face_piece_beside_a_tab_takes_the_fixed_plane_the_ref
 
 #[test]
 fn plane_at_angle_from_a_planar_face_follows_the_face() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "name": "Base"}));
 
     // Top face (z = 20), 45 degrees about X axis.
@@ -253,7 +253,7 @@ fn plane_at_angle_from_a_planar_face_follows_the_face() {
     assert!((slanted2.normal().z - half).abs() < 1e-9, "{slanted2:?}");
 
     // Saved and reopened, the attachment still resolves.
-    let reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    let reopened = crate::session_new(Document::from_json(&s.doc.to_json()).unwrap());
     let reopened_slanted = plane(&reopened, "Slanted");
     assert!((reopened_slanted.origin.y - -30.0 * half).abs() < 1e-9, "{reopened_slanted:?}");
     assert!((reopened_slanted.origin.z - 30.0 * half).abs() < 1e-9, "{reopened_slanted:?}");
@@ -264,7 +264,7 @@ fn plane_at_angle_from_a_planar_face_follows_the_face() {
 /// keeps doing so as the edge moves; without it the base turns about the edge where it is (#6180).
 #[test]
 fn plane_at_angle_through_an_edge_off_the_base_goes_through_the_edge() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "name": "Base"}));
     // The top front edge, along X at y = 0, z = 20; the base XY is 20 below it.
     let edge = json!({"edge": [20, 0, 20]});
@@ -284,7 +284,7 @@ fn plane_at_angle_through_an_edge_off_the_base_goes_through_the_edge() {
     run(&mut s, "timeline.edit", json!({"feature": "Base", "set": {"height": "30"}}));
     let moved = plane(&s, "Through");
     assert!(on_edge(&moved, 30.0).iter().all(|h| *h < 1e-9), "{moved:?}");
-    let reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    let reopened = crate::session_new(Document::from_json(&s.doc.to_json()).unwrap());
     assert!(on_edge(&plane(&reopened, "Through"), 30.0).iter().all(|h| *h < 1e-9));
     let FeatureKind::ConstructionPlane { plane: PlaneRef::AtAngle { through_axis, .. } } = &reopened.doc.find_feature("Turned").unwrap().kind else {
         panic!("at_angle plane")
@@ -297,7 +297,7 @@ fn plane_at_angle_through_an_edge_off_the_base_goes_through_the_edge() {
 /// mixed with `direction_only` (#6180).
 #[test]
 fn plane_at_angle_through_a_slanted_axis_holds_it_and_refuses_a_square_one() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let axis = json!({"origin": [0, 0, 10], "dir": [1, 0, 1]});
     for (name, angle) in [("Flat", "0 deg"), ("Steep", "90 deg"), ("Odd", "33 deg")] {
         run(&mut s, "construct.plane.at_angle", json!({"base": "XY", "axis": axis, "angle": angle, "through_axis": true, "name": name}));
@@ -342,7 +342,7 @@ fn plane_at_angle_through_a_slanted_axis_holds_it_and_refuses_a_square_one() {
 
 #[test]
 fn plane_at_angle_rejects_bad_face_picks_without_panicking() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
     for base in [
         json!({"face": [100, 100, 100]}),

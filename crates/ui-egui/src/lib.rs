@@ -1436,6 +1436,9 @@ impl SolveApp {
     }
 
     pub fn new(mut session: Session, services: Services) -> Self {
+    // The command families that live in crates of their own, before the first command lookup (every program and
+    // test that opens a window comes through here; a second call does nothing).
+    solidcraft_engine_app::install();
         session.model_focus = true;
         // Long work asked for on this thread is left to workers ([`thickness_job`]).
         solidcraft_engine::mark_window_thread();

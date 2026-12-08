@@ -5,7 +5,6 @@ use super::{
     TabViewActivateParams, TabViewBesideParams, TabViewCloseGroupParams, TabViewCollapseParams, TabViewIdParams, TabViewLayoutParams,
     TabViewLinkParams, TabViewMoveParams, TabViewNoParams, TabViewOpenParams, TabViewRenameParams, TabViewReply, TabViewWindowParams,
 };
-use crate::Session;
 use crate::schema::tab_windows::{
     TabViewMoveToWindowParams, TabWindowCleanParams, TabWindowCloseReply, TabWindowIdParams, TabWindowListParams, TabWindowListReply,
     TabWindowMoveReply, TabWindowOptionParams, TabWindowOptionsReply, TabWindowSetOptionsParams,
@@ -235,7 +234,7 @@ fn window_schemas_cover_host_replies() {
 
 #[test]
 fn window_commands_refuse_malformed_requests() {
-    let mut session = Session::default();
+    let mut session = crate::session();
     for (command, params) in [
         ("tab.view.move_to_window", json!({})),
         ("tab.view.move_to_window", json!({"view": -1})),
