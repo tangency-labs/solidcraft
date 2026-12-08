@@ -1,0 +1,94 @@
+{
+  "en": {
+    "prefs.pen.wheel_down": "Move down",
+    "prefs.pen.wheel_hint": "Seven slots, clockwise from the top. Custom wheels keep More for the full menu. Reset restores the selection-based wheel.",
+    "prefs.pen.wheel_selection": "From the selection",
+    "prefs.pen.wheel_slot": "Slot {number}",
+    "prefs.pen.wheel_up": "Move up"
+  },
+  "ar": {
+    "prefs.pen.wheel_down": "نقل لأسفل",
+    "prefs.pen.wheel_hint": "سبع خانات باتجاه عقارب الساعة من الأعلى. تحتفظ العجلة المخصصة بخيار المزيد لفتح القائمة الكاملة. تعيد إعادة الضبط العجلة حسب التحديد.",
+    "prefs.pen.wheel_selection": "من التحديد",
+    "prefs.pen.wheel_slot": "الخانة {number}",
+    "prefs.pen.wheel_up": "نقل لأعلى"
+  },
+  "ca": {
+    "prefs.pen.wheel_slot": "Posició {number}"
+  },
+  "cs": {
+    "prefs.pen.wheel_slot": "Pozice {number}"
+  },
+  "da": {
+    "prefs.pen.wheel_slot": "Plads {number}"
+  },
+  "de": {
+    "prefs.pen.wheel_down": "Nach unten",
+    "prefs.pen.wheel_hint": "Sieben Plätze, im Uhrzeigersinn von oben. Angepasste Räder behalten Mehr für das vollständige Menü. Zurücksetzen stellt das auswahlbasierte Rad wieder her.",
+    "prefs.pen.wheel_selection": "Aus der Auswahl",
+    "prefs.pen.wheel_slot": "Platz {number}",
+    "prefs.pen.wheel_up": "Nach oben"
+  },
+  "es": {
+    "prefs.pen.wheel_slot": "Posición {number}"
+  },
+  "fr": {
+    "prefs.pen.wheel_slot": "Emplacement {number}"
+  },
+  "he": {
+    "prefs.pen.wheel_down": "הזזה למטה",
+    "prefs.pen.wheel_hint": "שבע משבצות, עם כיוון השעון מלמעלה. בגלגל מותאם נשארת האפשרות עוד לתפריט המלא. איפוס משחזר את הגלגל המבוסס על הבחירה.",
+    "prefs.pen.wheel_selection": "מתוך הבחירה",
+    "prefs.pen.wheel_slot": "משבצת {number}",
+    "prefs.pen.wheel_up": "הזזה למעלה"
+  },
+  "it": {
+    "prefs.pen.wheel_slot": "Posizione {number}"
+  },
+  "ja": {
+    "prefs.pen.wheel_down": "下へ移動",
+    "prefs.pen.wheel_hint": "上から時計回りに7つのスロットがあります。カスタマイズしたホイールでも「その他」からメニュー全体を開けます。リセットすると選択内容に応じたホイールに戻ります。",
+    "prefs.pen.wheel_selection": "選択内容から",
+    "prefs.pen.wheel_slot": "スロット {number}",
+    "prefs.pen.wheel_up": "上へ移動"
+  },
+  "ka": {
+    "prefs.pen.wheel_slot": "პოზიცია {number}"
+  },
+  "ko": {
+    "prefs.pen.wheel_down": "아래로 이동",
+    "prefs.pen.wheel_hint": "위쪽부터 시계 방향으로 슬롯 7개가 있습니다. 사용자 지정 휠에서도 더 보기를 통해 전체 메뉴를 열 수 있습니다. 초기화하면 선택 항목에 따른 휠로 돌아갑니다.",
+    "prefs.pen.wheel_selection": "선택 항목에서",
+    "prefs.pen.wheel_slot": "슬롯 {number}",
+    "prefs.pen.wheel_up": "위로 이동"
+  },
+  "lv": {
+    "prefs.pen.wheel_slot": "Pozīcija {number}"
+  },
+  "pl": {
+    "prefs.pen.wheel_slot": "Pozycja {number}"
+  },
+  "ru": {
+    "prefs.pen.wheel_slot": "Позиция {number}"
+  },
+  "tr": {
+    "prefs.pen.wheel_slot": "Konum {number}"
+  },
+  "uk": {
+    "prefs.pen.wheel_slot": "Позиція {number}"
+  },
+  "vi": {
+    "prefs.pen.wheel_down": "Chuyển xuống",
+    "prefs.pen.wheel_hint": "Bảy ô theo chiều kim đồng hồ từ phía trên. Bánh xe tùy chỉnh luôn giữ mục Thêm để mở toàn bộ trình đơn. Đặt lại khôi phục bánh xe theo vùng chọn.",
+    "prefs.pen.wheel_selection": "Từ vùng chọn",
+    "prefs.pen.wheel_slot": "Ô {number}",
+    "prefs.pen.wheel_up": "Chuyển lên"
+  },
+  "zh": {
+    "prefs.pen.wheel_down": "下移",
+    "prefs.pen.wheel_hint": "七个位置，从顶部开始顺时针排列。自定义轮盘保留“更多”以打开完整菜单。重置可恢复根据选择内容生成的轮盘。",
+    "prefs.pen.wheel_selection": "来自选择内容",
+    "prefs.pen.wheel_slot": "位置 {number}",
+    "prefs.pen.wheel_up": "上移"
+  }
+}

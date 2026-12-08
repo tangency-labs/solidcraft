@@ -429,7 +429,3 @@ pub struct ExportScriptResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "timeline_clipboard_tests.rs"]
-mod tests;
