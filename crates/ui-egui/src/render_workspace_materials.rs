@@ -1,6 +1,6 @@
 //! Shared body-level optical editing: transient request overlays and explicit
 //! stable saved bindings. Engineering geometry/materials never change here.
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use std::sync::{Arc, Weak};
 
 use serde::Deserialize;

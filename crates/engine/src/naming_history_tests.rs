@@ -3,8 +3,9 @@
 //! names, or says it could not. It never quietly attaches to another face, which is what finding
 //! names again by sampling geometry could do.
 
-use serde_json::{Value, json};
-use solidcore_record::Vec3;
+use cad_values::Vec3;
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::MeshGeom;
 
 use crate::Session;
@@ -165,6 +166,57 @@ fn edges_numbered_between_two_faces_are_not_all_taken_for_the_one_left_there() {
     change(&mut s, "channel_floor", "5 mm");
     assert_eq!(error(&s, "Chamfer"), None);
     assert_eq!(chamfered(&s), [true; 3]);
+}
+
+/// The design of [`edges_numbered_between_two_faces_are_not_all_taken_for_the_one_left_there`]
+/// (its channel joining the pockets' floors) with its chamfer on one edge only, stored as
+/// `edge_name` and picked at `pick`, opened again.
+fn pocket_chamfer_reopened(edge_name: &str, pick: [f64; 3]) -> Session {
+    let mut s = Session::default();
+    block(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "PocketSketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [3, -5], "p1": [9, 6]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "PocketSketch", "distance": 12, "start_offset": 5, "operation": "cut", "name": "Pocket"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Pocket"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 12, "name": "Row"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "ChannelSketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [3, 3], "p1": [33, 9]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "ChannelSketch", "distance": 12, "start_offset": 5, "operation": "cut", "name": "Channel"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[18, 0, 5]], "distance": 1, "name": "Chamfer"}));
+    let (block, pocket) = (id(&s, "Block"), id(&s, "Pocket"));
+    let edge_name = edge_name.replace("{block}", &block.to_string()).replace("{pocket}", &pocket.to_string());
+    let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let chamfer = doc["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Chamfer").expect("the chamfer");
+    chamfer["edge_names"] = json!([edge_name]);
+    chamfer["edges"] = json!([pick]);
+    Session::new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap())
+}
+
+/// A design saved before #22623 can number pieces of an edge past the last one a build makes
+/// now: where a boolean left a counterbore's rim in fifteen pieces, each named for the top and
+/// the counterbore's wall and told apart only by a number along where they lie, the boolean now
+/// merges what it cut apart and leaves fewer, and a chamfer saved on piece 14 found no edge.
+/// Three pocket edges between the block's front wall and the floor a channel joins stand in for
+/// the rim's pieces here: a chamfer saved on edge `~7` of them, picked partway along the middle
+/// pocket's edge, chamfers that edge, the one its pick lies on, and no other. A pick on none of
+/// them, or on an edge between other faces, says nothing, and the chamfer asks for its edge again.
+#[test]
+fn a_numbered_edge_past_the_last_piece_is_the_piece_its_pick_lies_on() {
+    let chamfered = |s: &Session| [6.0, 17.0, 30.0].map(|x| !solid_at(s, [x, 0.2, 4.8]));
+    let saved = "F{block}:side:l1|F{pocket}:top~7";
+
+    let s = pocket_chamfer_reopened(saved, [17.0, 0.0, 5.0]);
+    assert_eq!(error(&s, "Chamfer"), None);
+    assert_eq!(chamfered(&s), [false, true, false]);
+
+    // Between the pockets, on the front wall's top edge (another pair of faces), and in the
+    // middle of the front wall (on no edge): nothing tells which piece was meant.
+    for pick in [[12.0, 0.0, 10.0], [12.0, 0.0, 7.0]] {
+        let s = pocket_chamfer_reopened(saved, pick);
+        assert!(reselect(&s, "Chamfer").is_some_and(|name| name.ends_with("~7")), "{pick:?}: {:?}", error(&s, "Chamfer"));
+        assert_eq!(chamfered(&s), [false; 3], "{pick:?}");
+    }
 }
 
 #[test]
@@ -814,6 +866,41 @@ fn a_shell_fillet_does_not_follow_a_gone_edge_onto_a_smooth_seam() {
     let message = error(&s, "Fillet2").or_else(|| edited.err().map(|e| e.to_string())).unwrap_or_default();
     assert!(message.contains("no longer exists"), "{message}");
     assert!(!message.contains("smooth edge"), "{message}");
+}
+
+/// A chamfer of a pocket's four corners, two of them where the pocket opens through the block's
+/// right wall. Moving the pocket inside the block takes it off that wall: both faces of those two
+/// corners' names are still there, but no longer meet, and the pocket's moved end took their
+/// place. The chamfer keeps four corners, saying so, rather than failing or bevelling the edge
+/// the old pick now lies near (the block's top right edge) or a corner where three edges meet.
+#[test]
+fn a_blend_on_a_cut_moved_off_a_wall_takes_the_corners_that_replaced_its_edges() {
+    let mut s = Session::default();
+    block(&mut s);
+    run(&mut s, "parameters.add", json!({"name": "pocket_x", "expression": "30 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "PocketSketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [30, 10], "p1": [50, 20]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "p1"], "type": "horizontal", "value": "pocket_x"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "20 mm"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "PocketSketch", "distance": 12, "start_offset": 5, "operation": "cut", "name": "Pocket"}));
+    let corners = [[30.0, 10.0, 7.5], [30.0, 20.0, 7.5], [40.0, 10.0, 7.5], [40.0, 20.0, 7.5]];
+    run(&mut s, "solid.chamfer", json!({"edges": corners, "distance": 1, "name": "Bevel"}));
+    assert_eq!(error(&s, "Bevel"), None);
+    let block = id(&s, "Block");
+    let names = s.doc.find_feature("Bevel").unwrap().edge_names.clone();
+    assert_eq!(names.iter().filter(|n| n.contains(&format!("F{block}:side:l2"))).count(), 2, "{names:?}");
+
+    change(&mut s, "pocket_x", "12 mm");
+    assert_eq!(error(&s, "Bevel"), None);
+    let w = warning(&s, "Bevel").unwrap_or_default();
+    assert!(w.contains("took its place"), "{w}");
+    // All four corners of the pocket, now at x = 12 and 32, are bevelled (a concave corner's
+    // bevel fills it), and the block's top right edge is not.
+    for (x, y) in [(12.2, 10.2), (12.2, 19.8), (31.8, 10.2), (31.8, 19.8)] {
+        assert!(solid_at(&s, [x, y, 7.5]), "corner near ({x}, {y}) is bevelled");
+    }
+    assert!(solid_at(&s, [39.9, 15.0, 9.9]), "the block's top right edge stays sharp");
 }
 
 /// The faces `model.faces` lists for `body`: name, whether it is exact, and centroid.
@@ -1483,6 +1570,44 @@ fn a_sketch_on_a_thickened_surface_follows_the_face() {
     let (volume, min_y) = slab(&cold);
     assert!((volume - (4800.0 + boss)).abs() < 0.05 && (min_y - (-8.0)).abs() < 1e-6, "reopened: {volume} {min_y}");
     assert_eq!(error(&cold, "Boss"), None);
+}
+
+/// A symmetric Thicken's two skins each keep a name of their own (#16784). Both lie half the
+/// thickness from the sheet, so its history gave both the same origin and neither could take
+/// an attachment ("this face can't keep an attachment"). Each takes a sketch now, through a
+/// later Join too, and the sketch follows its skin when the thickness changes.
+#[test]
+fn both_skins_of_a_symmetric_thicken_take_a_sketch() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "thick", "expression": "2 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Line"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Line", "curves": ["l1"], "distance": 30, "body_name": "Sheet"}));
+    run(&mut s, "surface.thicken", json!({"bodies": ["Sheet"], "thickness": "thick", "symmetric": true, "body_name": "Slab"}));
+    let named = names(&s, "Slab");
+    assert!(named.iter().all(|(_, exact)| *exact), "every face of the wall is named exactly: {named:?}");
+    let distinct: std::collections::BTreeSet<&String> = named.iter().map(|(n, _)| n).collect();
+    assert_eq!(distinct.len(), named.len(), "no two faces share a name: {named:?}");
+    for (y, name) in [(1.0, "Front"), (-1.0, "Back")] {
+        let made = run(&mut s, "sketch.create", json!({"plane": {"face": [30.0, y, 10.0]}, "name": name}));
+        assert_eq!(made["attachment"], "exact_face", "{name}: {made}");
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    // A block joined onto the wall, as in the report: the skins keep their names through it.
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 30, "corner": [-10, -5, 0], "body_name": "Tab"}));
+    run(&mut s, "solid.combine", json!({"target": "Slab", "tools": ["Tab"], "operation": "join", "name": "Join"}));
+    for (y, name) in [(1.0, "AfterFront"), (-1.0, "AfterBack")] {
+        let made = run(&mut s, "sketch.create", json!({"plane": {"face": [30.0, y, 10.0]}, "name": name}));
+        assert_eq!(made["attachment"], "exact_face", "{name}: {made}");
+        run(&mut s, "sketch.circle.center", json!({"center": [20, 15], "radius": 3}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    change(&mut s, "thick", "4 mm");
+    for name in ["Front", "Back", "Join", "AfterFront", "AfterBack"] {
+        assert_eq!(error(&s, name), None, "{name}");
+        assert_eq!(warning(&s, name), None, "{name}");
+    }
 }
 
 /// A fillet replaces the edge between two faces with a face of its own, named after that edge: the
@@ -2186,4 +2311,48 @@ fn multi_body_blend_skips_suppressed_body_without_jumping_to_surviving_body() {
     assert_eq!(warning(&s, "Both"), None);
     assert!(has_volume(&s, "Body1", 12000.0 - strip));
     assert!(has_volume(&s, "Body2", 12000.0 - strip));
+}
+
+/// #26245: a round whose edges an upstream edit removed fails on the first of them it meets, and
+/// its editor needs all of them at once. A 100 x 60 x 20 block with a 20 x 20 x 10 lug on its left
+/// side, from a sketch of its own; the round takes two edges of the block, the lug's join to it
+/// and the lug's far top edge, and a piece of the block's bottom left edge beside the lug. Deleting
+/// the lug's rectangle takes its two edges, and `lost_blend_picks` names exactly those, the join
+/// too, though its point lies 5 mm from the block's bottom edge, which a pick by point would take
+/// instead. The bottom edge's piece is whole again, and still found.
+#[test]
+fn a_round_lists_every_edge_an_upstream_edit_removed() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "BaseSketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-50, -30], "p1": [50, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "BaseSketch", "distance": 20, "operation": "new"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "LugSketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-70, -10], "p1": [-50, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"name": "Lugs", "sketch": "LugSketch", "distance": 10, "operation": "join"}));
+    let edges = json!([[-50, 0, 20], [-50, -10, 5], [-70, 0, 10], [0, -30, 20], [-50, -20, 0]]);
+    run(&mut s, "solid.fillet", json!({"name": "Round", "body": "Body1", "radius": 1, "edges": edges}));
+    assert_eq!(error(&s, "Round"), None);
+    // Looked up as the editor does, on the bodies as they are before the round.
+    let lost = |s: &mut Session| {
+        let round = s.doc.find_feature("Round").cloned().unwrap();
+        run(s, "timeline.roll_to", json!({"feature": "Lugs"}));
+        let lost = solidcraft_doc::lost_blend_picks(&s.doc, &s.model.state(), &round).unwrap();
+        run(s, "timeline.roll_to", json!({}));
+        lost
+    };
+    assert_eq!(lost(&mut s), Vec::<usize>::new(), "nothing is lost yet");
+
+    run(&mut s, "sketch.edit", json!({"sketch": "LugSketch"}));
+    run(&mut s, "sketch.delete", json!({"entities": ["l1", "l2", "l3", "l4"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert!(reselect(&s, "Round").is_some(), "{:?}", error(&s, "Round"));
+    assert_eq!(lost(&mut s), vec![1, 2]);
+
+    // Given the picks that are left, the round builds again.
+    let kept = json!([[-50, 0, 20], [0, -30, 20], [-50, -20, 0]]);
+    let params = json!({"body": "Body1", "radius": 1, "edges": kept});
+    run(&mut s, "timeline.redefine", json!({"feature": "Round", "command": "solid.fillet", "params": params}));
+    assert_eq!(error(&s, "Round"), None);
 }

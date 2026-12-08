@@ -464,6 +464,53 @@ fn hostile_gltf_never_panics() {
 }
 
 #[test]
+fn json_preflight_counts_collection_entries_and_all_nested_values() {
+    let input = br#"{"nodes":[{},{}],"extras":"[not a list]"}"#;
+    assert!(check_json_budget(input, 2, 5).is_ok());
+    assert!(check_json_budget(input, 2, 4).unwrap_err().to_string().contains("value budget"));
+    assert!(check_json_budget(br#"{"nodes":[{},{},{}]}"#, 2, 20).unwrap_err().to_string().contains("collection limit"));
+    assert!(check_json_budget(br#"{"a":0,"a":1,"a":2}"#, 2, 20).unwrap_err().to_string().contains("collection limit"));
+    assert!(check_json_budget(b"[[0,1],[2,3]]", 2, 7).is_ok());
+    assert!(check_json_budget(b"[[0,1],[2,3]]", 2, 6).is_err());
+    assert!(check_json_budget(b"{} {}", 2, 10).is_err());
+    assert!(check_json_budget(br#"{"v":[null,true,false,-2,1,1.5,"text"]}"#, 7, 9).is_ok());
+    assert!(check_json_budget(br#"[1e400,-1e400]"#, 2, 3).is_ok());
+    assert!(check_json_budget(br#"[1e400,-1e400]"#, 1, 3).is_err());
+    assert!(check_json_budget(br#"[1e400,-1e400]"#, 2, 2).is_err());
+    assert!(check_json_budget(br#"{"a":1e+}"#, 2, 3).is_err());
+    let escaped = br#"{"a\"[]{}:": ["\\", "\"[,]:", {"b": 1e400}]}"#;
+    assert!(check_json_budget(escaped, 3, 6).is_ok());
+    assert!(check_json_budget(escaped, 3, 5).is_err());
+}
+
+#[test]
+fn gltf_document_rejects_nodes_past_the_json_collection_limit() {
+    let valid = br#"{"asset":{"version":"2.0"},"nodes":[{}]}"#;
+    assert_eq!(parse_document(valid).unwrap().nodes().len(), 1);
+    let mut large = String::from(r#"{"asset":{"version":"2.0"},"nodes":["#);
+    for _ in 0..MAX_JSON_ITEMS {
+        large.push_str("{},");
+    }
+    large.push_str("{}]}");
+    let error = parse_document(large.as_bytes()).err().unwrap();
+    assert!(error.to_string().contains("glTF JSON collection limit"), "{error}");
+}
+
+#[test]
+fn gltf_import_ignores_out_of_range_unknown_numbers() {
+    let mut f = Fixture::default();
+    let mesh = f.cube_mesh("Cube", 0.01);
+    let node = f.node(json!({"mesh": mesh}));
+    f.roots = vec![node];
+    let mut json = f.json(None).to_string();
+    json.insert_str(1, r#""unknown":{"magnitude":1e400},"extras":{"negative":-1e400},"#);
+    let imported = read(&glb_container(json.as_bytes(), &f.bin)).unwrap();
+    assert_eq!(meshes(&imported).len(), 1);
+    assert_eq!(meshes(&imported)[0].triangles.len(), 36);
+    assert!(parse_document(br#"{"asset":{"version":"2.0"},"nodes":[{"translation":[1e400,0,0]}]}"#).is_err());
+}
+
+#[test]
 fn component_key_budget_refuses_incomplete_keys() {
     let mut f = Fixture::default();
     let mesh = f.cube_mesh("Box", 0.01);

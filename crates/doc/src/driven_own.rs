@@ -79,7 +79,14 @@ pub(crate) fn own_users(sk: &Sketch, refs: &BTreeMap<String, Vec<String>>) -> st
         }
     }
     for pattern in &sk.patterns {
-        others.extend(pattern.count_expression.iter().chain(pattern.expressions.values()).map(|x| (format!("pattern {}", pattern.id), x)));
+        others.extend(
+            pattern
+                .count_expression
+                .iter()
+                .chain(pattern.expressions.values())
+                .chain(pattern.kind.row_expressions())
+                .map(|x| (format!("pattern {}", pattern.id), x)),
+        );
     }
     others.extend(sk.text_exprs().into_iter().map(|(what, x)| (format!("text {what}"), x)));
     for eq in &sk.equations {
@@ -96,44 +103,116 @@ pub(crate) fn own_users(sk: &Sketch, refs: &BTreeMap<String, Vec<String>>) -> st
     Ok(users)
 }
 
-/// A dimension that depends on itself through a driven dimension of its sketch: nudged, it
-/// changes what that driven dimension measures. `sk` is solved. (Its parameter, the refusal.)
+/// The sketch's own driven dimensions that each dimension in `users` moves: nudged, it changes
+/// what they measure. `sk` is solved. By constraint index.
+fn moved_by(sk: &Sketch, users: &[(usize, String, String)]) -> BTreeMap<usize, BTreeSet<String>> {
+    let before = measured(sk);
+    let mut moves: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+    for (ci, _, _) in users {
+        if moves.contains_key(ci) {
+            continue;
+        }
+        let mut moved = BTreeSet::new();
+        if let Some(v) = sk.constraints.get(*ci).and_then(|c| c.kind.value()).filter(|v| v.is_finite()) {
+            let step = 1e-3 * v.abs().max(1.0);
+            let mut nudged = sk.clone();
+            if let Some(c) = nudged.constraints.get_mut(*ci) {
+                c.kind.set_value(v + step);
+                let kind = c.kind.clone();
+                // A nudge the sketch can't take tells nothing.
+                if nudged.validate(&kind).is_ok()
+                    && solidcraft_sketch::solve_with(&mut nudged, &Hold::default(), None, Analysis::StatusOnly, None).ok()
+                {
+                    let after = measured(&nudged);
+                    moved.extend(
+                        before.iter().filter(|(d, w)| after.get(*d).is_some_and(|a| (a.v - w.v).abs() > 1e-4 * step)).map(|(d, _)| d.clone()),
+                    );
+                }
+            }
+        }
+        moves.insert(*ci, moved);
+    }
+    moves
+}
+
+/// A loop among the edges `d → e` (`p` uses driven dimension `d` and moves driven dimension `e`):
+/// its edges in order, as (p, d, e).
+fn find_loop<'a>(edges: &BTreeMap<&'a str, Vec<(&'a str, &'a str)>>) -> Option<Vec<(&'a str, &'a str, &'a str)>> {
+    let mut done: BTreeSet<&str> = BTreeSet::new();
+    for &start in edges.keys() {
+        if done.contains(start) {
+            continue;
+        }
+        // Depth first without recursion: (node, next edge to follow), the edges taken, the nodes on
+        // the way.
+        let mut frames: Vec<(&str, usize)> = vec![(start, 0)];
+        let mut taken: Vec<(&str, &str, &str)> = Vec::new();
+        let mut on_way: BTreeSet<&str> = BTreeSet::from([start]);
+        while let Some(&(node, i)) = frames.last() {
+            let out = edges.get(node).map_or(&[][..], Vec::as_slice);
+            match out.get(i) {
+                Some(&(next, p)) => {
+                    if let Some(f) = frames.last_mut() {
+                        f.1 += 1;
+                    }
+                    if on_way.contains(next) {
+                        taken.push((p, node, next));
+                        let from = taken.iter().position(|(_, d, _)| *d == next).unwrap_or(0);
+                        return Some(taken.split_off(from));
+                    }
+                    if !done.contains(next) {
+                        on_way.insert(next);
+                        taken.push((p, node, next));
+                        frames.push((next, 0));
+                    }
+                }
+                None => {
+                    frames.pop();
+                    on_way.remove(node);
+                    done.insert(node);
+                    taken.pop();
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Dimensions of a sketch that depend on themselves through its own driven dimensions: one that
+/// moves what the driven dimension it uses measures, or several that each move what the next
+/// one uses (#23774). `sk` is solved. (The first such dimension's parameter, the refusal.)
 pub(crate) fn self_dependence(sk: &Sketch, users: &[(usize, String, String)]) -> Option<(String, String)> {
-    let at = |s: &Sketch, d: &str| measured(s).get(d).map(|v| v.v);
+    let moves = moved_by(sk, users);
     for (ci, p, d) in users {
-        let (Some(v), Some(before)) = (sk.constraints.get(*ci).and_then(|c| c.kind.value()), at(sk, d)) else { continue };
-        if !v.is_finite() {
-            continue;
-        }
-        let step = 1e-3 * v.abs().max(1.0);
-        let mut nudged = sk.clone();
-        let Some(c) = nudged.constraints.get_mut(*ci) else { continue };
-        c.kind.set_value(v + step);
-        let kind = c.kind.clone();
-        if nudged.validate(&kind).is_err() {
-            continue;
-        }
-        let r = solidcraft_sketch::solve_with(&mut nudged, &Hold::default(), None, Analysis::StatusOnly, None);
-        // A nudge the sketch can't take tells nothing.
-        if !r.ok() {
-            continue;
-        }
-        if let Some(after) = at(&nudged, d)
-            && (after - before).abs() > 1e-4 * step
-        {
+        if moves.get(ci).is_some_and(|m| m.contains(d)) {
             return Some((
                 p.clone(),
                 format!("circular reference: `{p}` would depend on itself through driven dimension `{d}`, which measures geometry `{p}` moves"),
             ));
         }
     }
-    None
+    let mut edges: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
+    for (ci, p, d) in users {
+        for e in moves.get(ci).into_iter().flatten() {
+            edges.entry(d.as_str()).or_default().push((e.as_str(), p.as_str()));
+        }
+    }
+    let found = find_loop(&edges)?;
+    let first = found.first().map(|(p, _, _)| p.to_string()).unwrap_or_default();
+    let links: Vec<String> = found.iter().map(|(p, d, e)| format!("`{p}` uses `{d}` and moves `{e}`")).collect();
+    Some((first, format!("circular reference: dimensions of this sketch depend on each other through its driven dimensions: {}", links.join(", "))))
 }
 
 impl Document {
     /// `vals` with the driven dimensions in `measured` at those values, and the parameters that
-    /// use them evaluated again.
-    pub(crate) fn with_driven_values(&self, vals: &BTreeMap<String, Value>, measured: &BTreeMap<String, Value>) -> BTreeMap<String, Value> {
+    /// use them evaluated again. A parameter that had a value and fails with these keeps it for
+    /// now, and the failure comes back: the error, if the driven dimensions measure the same
+    /// once the sketch settles (#25097).
+    pub(crate) fn with_driven_values(
+        &self,
+        vals: &BTreeMap<String, Value>,
+        measured: &BTreeMap<String, Value>,
+    ) -> (BTreeMap<String, Value>, Option<String>) {
         let mut driven = BTreeMap::new();
         let mut unavailable = BTreeMap::new();
         for d in self.driven_params() {
@@ -148,12 +227,16 @@ impl Document {
             }
         }
         let doc_len = expr::unit_info(self.units.trim()).filter(|(k, _)| *k == expr::Kind::Length).map_or(1.0, |(_, s)| s);
-        let (mut out, _) = expr::eval_params_with_driven(&self.param_defs(), &driven, &unavailable, doc_len);
-        // What is not a parameter (the design's length unit) stays as it was.
+        let (mut out, errors) = expr::eval_params_with_driven(&self.param_defs(), &driven, &unavailable, doc_len);
+        let failed = errors
+            .iter()
+            .find(|(name, _)| vals.contains_key(*name))
+            .map(|(name, e)| format!("`{name}` with what the sketch's driven dimensions measure now: {e}"));
+        // What is not a parameter (the design's length unit), and what failed, stays as it was.
         for (k, v) in vals {
             out.entry(k.clone()).or_insert(*v);
         }
-        out
+        (out, failed)
     }
 
     /// After the first solve of `sk` (`report`, with `vals`): when its own dimensions use its own
@@ -166,7 +249,7 @@ impl Document {
         mut report: SolveReport,
         analysis: Analysis,
     ) -> Result<SolveReport> {
-        if !sk.constraints.iter().any(|c| c.driven && c.driven_param.is_some()) {
+        if sk.driven_dimensions().is_empty() {
             return Ok(report);
         }
         let refs = reference_map(self);
@@ -180,16 +263,22 @@ impl Document {
         }
         let used: BTreeSet<&str> = users.iter().map(|(_, _, d)| d.as_str()).collect();
         let mut vals = vals.clone();
+        // An expression that failed with what the driven dimensions measured on the last pass: it
+        // may only be waiting for another one to settle, so it is the error only once they have.
+        let mut failed: Option<String> = None;
         for pass in 1..=MAX_PASSES {
             let now: BTreeMap<String, Value> = measured(sk).into_iter().filter(|(n, _)| used.contains(n.as_str())).collect();
             let stale = now.iter().any(|(n, v)| vals.get(n).is_none_or(|w| !close(w.v, v.v)));
             if !stale || !report.ok() || !report.keeps_orientation() {
-                return Ok(report);
+                return match failed {
+                    Some(e) => Err(DocError::Expr(e)),
+                    None => Ok(report),
+                };
             }
             if pass == MAX_PASSES {
                 break;
             }
-            vals = self.with_driven_values(&vals, &now);
+            (vals, failed) = self.with_driven_values(&vals, &now);
             let here = sk.driving_values();
             report = self.solve_sketch_once(&vals, sk, &here, None, analysis)?;
         }
@@ -200,13 +289,13 @@ impl Document {
         )))
     }
 
-    /// The first dimension of a sketch that depends on itself through a driven dimension of the
+    /// The first dimension of a sketch that depends on itself through driven dimensions of the
     /// same sketch, or another input of a sketch that uses one: (the parameter, when it is one,
     /// and the refusal). Checked on the sketches as stored (solved).
     pub(crate) fn own_driven_problem(&self, refs: &BTreeMap<String, Vec<String>>) -> Option<(Option<String>, String)> {
         for f in &self.features {
             let crate::FeatureKind::Sketch { sketch, .. } = &f.kind else { continue };
-            if !sketch.constraints.iter().any(|c| c.driven && c.driven_param.is_some()) {
+            if sketch.driven_dimensions().is_empty() {
                 continue;
             }
             let users = match own_users(sketch, refs) {

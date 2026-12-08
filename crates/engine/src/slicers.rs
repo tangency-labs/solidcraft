@@ -965,7 +965,14 @@ impl Slicer {
     fn spawn(&self, args: Vec<String>) -> std::io::Result<()> {
         use std::process::{Command, Stdio};
         let program = self.command.first().ok_or_else(|| std::io::Error::other("no program to start"))?;
-        Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(drop)
+        let mut child = Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+        // A launcher that hands the file to an open slicer exits at once: reap it so it never lingers as a
+        // zombie. Only when the system gives a thread: the slicer is started either way, and an unreaped
+        // launcher costs less than an app that crashed on a busy machine.
+        let _ = std::thread::Builder::new().name("slicer reaper".into()).spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
     }
 
     /// Start the slicer on its own, with no file. Does not wait for it to exit or to be ready.
@@ -2073,6 +2080,37 @@ mod tests {
         let found = detect_in(&Env { path_dirs: vec![bin.clone()], ..Env::default() });
         assert_eq!(resolve_in(found.clone(), &[], "prusa#prusa29"), None);
         assert!(resolve_in(found, &[], "prusa").is_some());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Bambu Studio's second launch hands over to the open window and exits at once, as does any
+    /// launcher that forwards a file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_slicer_that_exits_at_once_is_not_left_a_zombie() {
+        let root = scratch("reaped");
+        let pid_file = root.join("pid");
+        let program = fake_program(&root, "bambu-studio", &format!("echo $$ > {}", super::test_support::sh_quote(&pid_file)));
+        let slicer = Slicer { id: "bambu".into(), name: "Bambu Studio".into(), command: vec![program], icon: None, prusa_major: None };
+        slicer.open("/nowhere/part.stl", false).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let pid: u32 = loop {
+            if let Some(pid) = std::fs::read_to_string(&pid_file).ok().and_then(|s| s.trim().parse().ok()) {
+                break pid;
+            }
+            assert!(std::time::Instant::now() < deadline, "the slicer never ran");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        // Its stat line is `pid (name) state ppid ...`; a pid taken again by another process has another parent.
+        let ours = || {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            let after_name = stat.rsplit_once(')').map_or("", |(_, rest)| rest);
+            after_name.split_whitespace().nth(1).and_then(|p| p.parse::<u32>().ok()) == Some(std::process::id())
+        };
+        while ours() {
+            assert!(std::time::Instant::now() < deadline, "process {pid} was left a zombie");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 }

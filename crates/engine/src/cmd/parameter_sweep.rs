@@ -7,8 +7,8 @@
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 
 use super::CommandSpec;
 use crate::params::{bad, num, str_};

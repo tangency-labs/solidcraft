@@ -1,0 +1,220 @@
+//! Contract and reply types for `inspect.sweep_clearance` in `cmd/sweep_clearance.rs` (#24073).
+
+use std::borrow::Cow;
+
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+
+use super::types::{Direction3, IdOrName, StringList};
+use crate::params;
+
+/// Most positions one sweep takes: each is a clearance check.
+pub const MAX_STEPS: usize = 1000;
+/// Most entries `ignore_after_contact` lists.
+pub const MAX_IGNORED: usize = 10_000;
+
+/// A finite number below 1e9 in size, as the handler reads it (`params::num`).
+fn number<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    Value::deserialize(d)?.as_f64().and_then(params::finite).ok_or_else(|| D::Error::custom("must be a finite number"))
+}
+
+fn number_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type": "number", "exclusiveMinimum": -1e9, "exclusiveMaximum": 1e9})
+}
+
+/// A number above 0 and below 1e9, as the handler reads `step`.
+fn step<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    Value::deserialize(d)?.as_f64().and_then(params::finite).filter(|x| *x > 0.0).ok_or_else(|| D::Error::custom("must be a number above 0"))
+}
+
+fn step_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1e9})
+}
+
+/// An optional number from 0 to `max` (`null` as left out), or above 0 when `above` is set.
+macro_rules! optional_up_to {
+    ($read:ident, $schema:ident, $key:literal, $max:expr, $above:expr) => {
+        fn $read<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+            match Value::deserialize(d)? {
+                Value::Null => Ok(None),
+                v => v
+                    .as_f64()
+                    .and_then(params::finite)
+                    .filter(|x| (0.0..=$max).contains(x) && (!$above || *x > 0.0))
+                    .map(Some)
+                    .ok_or_else(|| {
+                        D::Error::custom(if $above {
+                            format!("`{}` must be a number above 0 and at most {}", $key, $max)
+                        } else {
+                            format!("`{}` must be a number from 0 to {}", $key, $max)
+                        })
+                    }),
+            }
+        }
+
+        fn $schema(_: &mut SchemaGenerator) -> Schema {
+            if $above {
+                json_schema!({"type": ["number", "null"], "exclusiveMinimum": 0, "maximum": f64::min($max, 1e9), "exclusiveMaximum": 1e9})
+            } else {
+                json_schema!({"type": ["number", "null"], "minimum": 0, "maximum": f64::min($max, 1e9), "exclusiveMaximum": 1e9})
+            }
+        }
+    };
+}
+
+optional_up_to!(clearance, clearance_schema, "clearance", super::clearance::MAX_CLEARANCE, false);
+optional_up_to!(contact_tolerance, contact_tolerance_schema, "contact_tolerance", 1e6_f64, true);
+
+/// Slide an occurrence along a direction, or drive one of its joints, in steps, and report at
+/// each step which bodies it overlaps or comes closer to than `clearance`. The design is not
+/// changed: every position is tried on a copy. Give `direction` or `joint`, not both.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SweepClearanceParams {
+    /// The occurrence that moves: its id or name.
+    pub occurrence: IdOrName,
+    /// The direction of a pure translation, `[x, y, z]`: `from`, `to` and `step` are then
+    /// distances along it, in mm, from where the occurrence is.
+    #[serde(default)]
+    pub direction: Option<Direction3>,
+    /// The joint to drive instead: its id or name. `from`, `to` and `step` are then values of
+    /// its first coordinate, as `joint.drive` takes them (degrees for an angle, mm for a distance).
+    #[serde(default)]
+    pub joint: Option<IdOrName>,
+    /// Where the sweep starts (a distance along `direction`, or a joint value).
+    #[serde(deserialize_with = "number")]
+    #[schemars(schema_with = "number_schema")]
+    pub from: f64,
+    /// Where the sweep ends.
+    #[serde(deserialize_with = "number")]
+    #[schemars(schema_with = "number_schema")]
+    pub to: f64,
+    /// The distance between two tried positions, above 0; the last is `to`, even when it is not
+    /// a whole number of steps away. At most 1000 positions.
+    #[serde(deserialize_with = "step")]
+    #[schemars(schema_with = "step_schema")]
+    pub step: f64,
+    /// What the occurrence is checked against: bodies, or occurrences (each means the bodies
+    /// under it), by name. Default: every other body.
+    #[serde(default)]
+    pub against: Option<StringList>,
+    /// A pair counts as in contact when it overlaps or is closer than this, in mm: 0 to
+    /// 1 000 000 (default 0: overlaps only).
+    #[serde(default, deserialize_with = "clearance")]
+    #[schemars(schema_with = "clearance_schema")]
+    pub clearance: Option<f64>,
+    /// Refine the position of each pair's first contact by bisection between the last position
+    /// that was clear and the first that was not, until the interval is no longer than this, in mm
+    /// (or degrees for a joint that turns).
+    #[serde(default, deserialize_with = "contact_tolerance")]
+    #[schemars(schema_with = "contact_tolerance_schema")]
+    pub contact_tolerance: Option<f64>,
+    /// Bodies, occurrences or `[a, b]` pairs of them that are not reported after their first
+    /// contact: such a pair is not tried again once it touched.
+    #[serde(default)]
+    pub ignore_after_contact: Option<IgnoreList>,
+}
+
+/// `ignore_after_contact`: names, and `[a, b]` pairs of names, at most [`MAX_IGNORED`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct IgnoreList(pub Vec<Value>);
+
+impl<'de> Deserialize<'de> for IgnoreList {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let fail = || D::Error::custom("must be a list of names and [a, b] pairs of names");
+        let entries = match Value::deserialize(d)? {
+            Value::String(s) => vec![Value::String(s)],
+            Value::Array(a) if a.len() > MAX_IGNORED => return Err(D::Error::custom(format!("must have at most {MAX_IGNORED} items"))),
+            Value::Array(a) => a,
+            _ => return Err(fail()),
+        };
+        for v in &entries {
+            let ok = match v {
+                Value::String(_) => true,
+                Value::Array(two) => matches!(two.as_slice(), [Value::String(_), Value::String(_)]),
+                _ => false,
+            };
+            if !ok {
+                return Err(fail());
+            }
+        }
+        Ok(IgnoreList(entries))
+    }
+}
+
+impl JsonSchema for IgnoreList {
+    fn schema_name() -> Cow<'static, str> {
+        "IgnoreList".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "Names, and [a, b] pairs of names.",
+            "anyOf": [
+                {"type": "string"},
+                {
+                    "type": "array",
+                    "items": {
+                        "anyOf": [
+                            {"type": "string"},
+                            {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 2}
+                        ]
+                    },
+                    "maxItems": MAX_IGNORED
+                }
+            ]
+        })
+    }
+}
+
+/// What `inspect.sweep_clearance` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SweepClearance {
+    /// The pairs tested (a body of the moving occurrence and another body), the nearest first.
+    pub pairs: Vec<SweepPair>,
+    /// How many positions the sweep tried.
+    pub steps: usize,
+    /// How many pairs were tested: those whose swept boxes meet.
+    pub pairs_tested: usize,
+    /// How many pairs were left out because their swept boxes stay apart by more than the
+    /// clearance.
+    pub pairs_culled: usize,
+    /// How many pair measurements were made in all (a pair at a position, bisection included).
+    pub measurements: usize,
+    /// Present, true, when the measurements ran out before every `first_contact` was refined to
+    /// `contact_tolerance`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refinement_truncated: bool,
+    /// How long it took (ms).
+    pub elapsed_ms: f64,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// One pair over the sweep.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SweepPair {
+    /// The body of the moving occurrence.
+    pub a: String,
+    /// The other body.
+    pub b: String,
+    /// The least distance between them over the positions tried, in mm (0 when they overlap or
+    /// touch); `null` when no position could be measured.
+    pub min_clearance: Option<f64>,
+    /// The first position, along the sweep, where `min_clearance` is reached.
+    pub at: Option<f64>,
+    /// The runs of consecutive tried positions where they overlap or are closer than `clearance`:
+    /// `[first, last]` in sweep order.
+    pub overlap_intervals: Vec<[f64; 2]>,
+    /// Where they first touch: the first tried position in contact, refined by bisection with
+    /// `contact_tolerance` (the middle of the last interval); `null` when they never touch.
+    pub first_contact: Option<f64>,
+    /// How many positions could not be measured for this pair.
+    pub unchecked_steps: usize,
+}
+
+#[cfg(test)]
+#[path = "sweep_clearance_tests.rs"]
+mod tests;

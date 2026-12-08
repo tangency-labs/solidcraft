@@ -38,7 +38,8 @@ view.
   `Bracket — SolidCraft`. Unsaved changes add an asterisk: `Bracket * — SolidCraft`.
   Taskbars and window switchers use this title; the application bar itself is unchanged.
   With no design open, the title is `SolidCraft`.
-- **Toolbar.** The workspace switcher (DESIGN) sits on the left. The tabs (MODEL, SURFACE,
+- **Toolbar.** The workspace switcher (DESIGN) sits on the left: click it to change workspace,
+  or right-click it to pick, save or reset the workspace's panel layout. The tabs (MODEL, SURFACE,
   ASSEMBLE, INSERT, INSPECT, MANAGE, VIEW and SHEET METAL) hold sections of commands. SKETCH appears while
   editing a sketch; SHEET METAL is always there and is highlighted for the active sheet body. Both select automatically
   when entered, and the other tabs remain available. Click a
@@ -56,12 +57,13 @@ view.
 - **Browser** (left). The design as a tree: document settings and units, named views, the
   origin, bodies, sketches, construction planes, canvases, joints and components. The eye at the
   row's right end shows or hides an item (**Preferences › Interface › Eye next to the fold arrow**
-  puts it back beside the fold arrow; press an eye and drag up or down over other eyes to show or hide them all at once, as one undo step), a component's radio button makes it the active component,
+  puts it back beside the fold arrow; press an eye and drag up or down over other eyes to show or hide them all at once, as one undo step). Alt-click a group's eye (Option-click on macOS) to show everything in the group, the groups inside it included. When all of it already shows, the same click hides it all. **Show Group Contents** and **Hide Group Contents** in the group's menu do the same. A component's radio button makes it the active component,
   and right-clicking any row gives that item's menu. Right-click the design or a component and choose
   **Organize → Collapse All** to close every component, folder and group in the whole tree, at
   every level (the design row stays open, so its first level stays listed). On the design,
-  **Organize → Expand All** opens everything; on a component, **Expand Below** and **Collapse
-  Below** open or close only the rows under it. Components start closed, so a large assembly opens as a
+  **Organize → Expand All** opens everything; on a component, folder or group, **Expand Below** and **Collapse
+  Below** open or close only the rows under it. **Expand All** (`Alt+Shift+E`) and **Collapse All** (`Alt+Shift+C`) for the whole
+  tree are also in the Browser panel's **⋯** menu and can be rebound in **Preferences › Keyboard Shortcuts**. Browser search (`Ctrl+F`) matches group names too. Components start closed, so a large assembly opens as a
   short list; open one with its fold arrow, or use **Find in Browser** on a body to open the rows
   down to it (**Preferences › Interface › Components start open** opens every component from the
   start, as before). **Preferences › Layout › Browser rows start closed** (off by default) starts
@@ -97,11 +99,11 @@ view.
   off: scroll zooms like the wheel); mouse wheels zoom and the thumb wheel pans sideways.
   On Linux, pinch needs the native Wayland window system
   (see [Troubleshooting](troubleshooting.md)).
-  In the web app, turn on **Pencil mode** in **Preferences › Sketch** to work with a pen such as
-  Apple Pencil and your fingers. A pen tap adds an item to the selection or removes it. A pen
-  double-tap selects the item's whole body, or its whole sketch. A pen tap on empty space clears
-  the selection. Fingers in the view only move the view, and a finger double-tap on a flat face
-  starts a sketch on it. Buttons and panels take finger taps as usual.
+  In the web app, a pen tap adds an item to the selection or removes it. A pen double-tap
+  selects the item's whole body, or its whole sketch. A pen tap on empty space clears the
+  selection. These pen gestures work with **Pencil mode** on or off. Turn on **Pencil mode**
+  in **Preferences › Pen & Touch** to use fingers to move the view. A finger double-tap on a
+  flat face starts a sketch on it. Buttons and panels take finger taps as usual.
   To zoom with vertical two-finger scroll while holding a key, choose the key in Navigation › Zoom with two-finger scroll while holding (Cmd on macOS or Ctrl on Windows/Linux, Alt, or Control). It is off until you choose one.
   With the **Fusion (Middle pan, Shift orbit)** preset and two-finger pan enabled, hold **Shift**
   while scrolling with two fingers to orbit freely instead of panning. No click is needed. Releasing Shift returns
@@ -134,6 +136,16 @@ view.
   preset turned it off.
   With this preset, right-drag orbits, middle-drag or Ctrl+right-drag (Cmd also works on macOS)
   pans, and the wheel zooms. **Free orbit** remains a separate preference.
+
+  **CATIA (Middle pan, two-button orbit)** navigation holds the middle button for everything: on
+  its own it pans; with the left or right button held too it turns the view; letting that button
+  go while the middle one stays down zooms (drag up to zoom in), and pressing it again turns the
+  view again. The drag changes between turning and zooming without being let go of. A middle
+  click brings the point under the pointer to the middle of the view, and orbits turn about that
+  point until Home, Fit or a standard view; zooming and panning keep it. Each view keeps its own
+  point, unless the views' orientations are linked: then they share it. A middle double-click
+  fits. A left or right click pressed while the middle button is held is part of the gesture: it
+  selects nothing and opens no menu, whichever button is let go first.
 
   **Mouse gestures** (Preferences › Navigation, off by default) work with **SolidWorks (Middle orbit, Shift zoom)**
   only (the wheel orbits, Ctrl + wheel pans) and take over the right button, which then no longer
@@ -560,19 +572,21 @@ malformed values are refused with the overlay's one-based position. An overlay m
 `colors`, `radii`, `borders` and `icon_palette`; all their existing key and value checks apply.
 Overlays only select literal tables: there are no scripts, expressions or interpolation.
 
-The optional boolean `accepts_accent` (default `false`) lets the Accent preference apply over the
-theme. Under the themes, **Accent** then puts another accent colour over it: the theme's own (the
-default), one of eight presets, or any colour from the colour picker. It recolours the accent, the
-selected row, the primary buttons, the selection in the view and the File view's primary action;
-the Sketch, Surface and other tabs keep their own colours. A theme without the field shows the
-row disabled, with the reason "This theme keeps its own accent", and ignores a saved accent, which
-is kept for a theme that accepts one. The built-in Light and Dark accept an accent, as do the
-built-in themes Akari, Blueprint, Catppuccin Mocha, Clay, Clay Dark, Cupertino, Graphite, Gruvbox
-Dark and Light, Nord, Nosferatu, Okibi, One Dark, Onyx and Tokyo Night. The others keep their own
-accent: the 1-bit themes, CGA, High Contrast, the green and amber phosphor themes, Platinum 9,
-SolidCraft 95 and the Solarized themes, whose colours are the theme's identity or a fixed standard.
+Every theme has an **Accent** option among its theme options. Its colour buttons are the theme's own
+accent (first, and the default), a neutral, four hues and **Custom**, whose popover has a hue strip and a
+vividness slider. The theme sets the lightness, so every choice keeps text on the accent and on the selected
+row at 4.5:1 and the accent itself at 3:1 on the panel; error, warning, axis and tab colours are never
+touched. A choice recolours the accent, the selected row, the primary buttons, the selection and manipulators
+in the view, the icons' base colour and the File view's primary action. A theme opts out with
+`{"id": "accent", "type": "none"}` in `options`, or overrides any part with
+`{"id": "accent", "type": "accent", ...}`: `swatches` (up to 8: `"own"`, `"#rrggbb"`, `{"hue", "vividness"}`
+or `{"colour", "colors", "icon_palette"}` with overlays for that swatch), `custom` (`false`, or limits
+`hue`, `vividness`, `lightness` and `default`), `default`, `reach` (`controls`, `selection`, `viewport`,
+`logo`, `icons`, `file`), `recipe`, `pin` and `floors` (raise only). The saved value is a swatch position or
+`{"hue", "vividness"}`. The 1-bit themes, CGA and the phosphor themes opt out; High Contrast, Platinum 9,
+SolidCraft 95 and Onyx override.
 
-The optional integer `requires` defaults to 1; this app supports levels through 2. A larger level
+The optional integer `requires` defaults to 1; this app supports levels through 3. A larger level
 loads the authored base value tables, disables options and overlays, and exposes a
 `needs_newer` flag through the theme API for future UI. The theme-definition API can export
 options and overlays intact; the existing token snapshot export keeps its previous shape.

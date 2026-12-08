@@ -1,5 +1,6 @@
-use serde_json::{Value, json};
-use solidcore_record::Vec3;
+use cad_values::Vec3;
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_doc::joints::JointKind;
 
 use super::{
@@ -25,6 +26,7 @@ fn schemas_and_the_key_check_agree() {
             "b_alignment",
             "flip",
             "joint",
+            "keep_in_place",
             "name",
             "offset",
             "offset_x",
@@ -2021,4 +2023,17 @@ fn a_conflict_with_its_loop_matches_the_output_schemas() {
     let inspected = run("joint.inspect", json!({}));
     matches(output_schema_for::<InspectJointResult>(), "joint.inspect", &inspected);
     assert!(inspected["joints"].as_array().is_some_and(|j| j.iter().any(|j| j.get("conflict_details").is_some())), "{inspected}");
+}
+
+#[test]
+fn joint_edit_keep_in_place_schema_and_contract() {
+    let schema = serde_json::to_value(input_schema_for::<EditJointParams>()).unwrap();
+    for valid in [json!({"joint": 1}), json!({"joint": 1, "keep_in_place": false}), json!({"joint": 1, "keep_in_place": true})] {
+        assert!(conforms(&schema, &schema, &valid), "{valid}");
+        assert!(serde_json::from_value::<EditJointParams>(valid).is_ok());
+    }
+    for invalid in [json!({"joint": 1, "keep_in_place": null}), json!({"joint": 1, "keep_in_place": "true"})] {
+        assert!(!conforms(&schema, &schema, &invalid), "{invalid}");
+        assert!(serde_json::from_value::<EditJointParams>(invalid).is_err());
+    }
 }

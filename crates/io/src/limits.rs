@@ -7,6 +7,10 @@
 //!
 //! A point cloud file ([`Kind::PointCloud`]) follows the limit for import files and is never read
 //! under the 1 GiB it has always had: the preference raises that limit, never lowers it.
+//!
+//! A DXF or SVG drawing inserted into a sketch has a fixed limit, [`crate::MAX_DRAWING_BYTES`],
+//! which neither the preference nor the flag raises: [`read_drawing`] refuses a larger file with
+//! its size and that limit (#26631).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -273,7 +277,7 @@ pub fn memory_short(path: &str, size: u64) -> Option<(u64, u64)> {
         return None;
     }
     match solidcraft_kernel::step_check_memory(usize::try_from(size).unwrap_or(usize::MAX)) {
-        Err(solidcore_record::step::p21::Error::NeedsMemory { needed, available }) => Some((needed as u64, available as u64)),
+        Err(solidcraft_kernel::api::record::step::p21::Error::NeedsMemory { needed, available }) => Some((needed as u64, available as u64)),
         _ => None,
     }
 }
@@ -285,7 +289,7 @@ pub fn memory_warning(path: &str, size: u64) -> Option<String> {
     let (needed, available) = memory_short(path, size)?;
     let message = format!(
         "{}; opening it anyway, but SolidCraft may slow down or run out of memory",
-        solidcore_record::step::p21::Error::NeedsMemory { needed: needed as usize, available: available as usize }
+        solidcraft_kernel::api::record::step::p21::Error::NeedsMemory { needed: needed as usize, available: available as usize }
     );
     log::warn!("{path}: {message}");
     Some(message)
@@ -309,6 +313,43 @@ pub fn explain(kind: Kind, error: std::io::Error) -> std::io::Error {
     } else {
         error
     }
+}
+
+/// What a refusal of a DXF or SVG drawing adds after the limit: neither the preference nor
+/// `--max-file-size` raises [`crate::MAX_DRAWING_BYTES`], so the message says so instead of how to
+/// raise it (#26631).
+fn drawing_limit_note() -> &'static str {
+    if ADJUSTABLE { " Largest file to open and --max-file-size don't change it." } else { "" }
+}
+
+/// The message refusing a `size`-byte DXF or SVG drawing: over [`crate::MAX_DRAWING_BYTES`], a
+/// fixed limit, as the DXF and SVG readers size their own budgets from it.
+pub fn drawing_too_large(size: u64) -> String {
+    format!(
+        "file too large ({}; the limit for DXF and SVG drawings is {}).{}",
+        describe(size),
+        describe(crate::MAX_DRAWING_BYTES as u64),
+        drawing_limit_note()
+    )
+}
+
+/// [`crate::vfs::read`] of a DXF or SVG drawing. A file over [`crate::MAX_DRAWING_BYTES`] is
+/// refused before it is read, with [`drawing_too_large`]'s message.
+pub fn read_drawing(path: &str) -> std::io::Result<Vec<u8>> {
+    let limit = crate::MAX_DRAWING_BYTES;
+    if let Ok(size) = crate::vfs::len(path)
+        && size > limit as u64
+    {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, drawing_too_large(size)));
+    }
+    crate::vfs::read(path, limit).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::InvalidData && error.to_string() == "file too large" {
+            let message = format!("file too large (over the {} limit for DXF and SVG drawings).{}", describe(limit as u64), drawing_limit_note());
+            std::io::Error::new(std::io::ErrorKind::InvalidData, message)
+        } else {
+            error
+        }
+    })
 }
 
 /// A size as people write it: whole gigabytes as `2 GB`, anything else in megabytes.
@@ -461,7 +502,7 @@ mod tests {
     /// measured this way.
     #[test]
     fn a_step_file_that_may_need_more_memory_than_there_is_is_warned_about() {
-        let peak = solidcore_record::step::p21::PEAK_PER_BYTE as u64;
+        let peak = solidcraft_kernel::api::record::step::p21::PEAK_PER_BYTE as u64;
         // As if the machine could spare 64 MB: a 2 MB file is over it.
         solidcraft_kernel::step_with_memory_to_spare(64 << 20, || {
             assert_eq!(memory_short("small.step", MB), None);

@@ -1,5 +1,6 @@
-use serde_json::{Value, json};
-use solidcore_record::Vec2;
+use cad_values::Vec2;
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{ConstraintKind, CurveKind, LinkKind, Sketch};
 

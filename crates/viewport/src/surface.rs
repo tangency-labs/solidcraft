@@ -4,7 +4,7 @@
 use crate::vec::Vec3Ops;
 use std::f64::consts::{PI, TAU};
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 
 /// Lowest admitted perceptual roughness. Perfect delta mirrors need another integrator.
 pub const MIN_ROUGHNESS: f64 = 0.045;

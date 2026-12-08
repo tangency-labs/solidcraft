@@ -47,7 +47,8 @@ pub struct ParamAddParams {
     pub value: Option<Value>,
     /// The unit: a unit expressions know (`mm`, `in`, `deg`, `kg`, `mm³`, `m²`…; each is listed in
     /// docs/book/src/guide/parameters.md), `""` (no unit) or `text` (a text parameter, whose
-    /// expression is its text). Default: the expression's own unit, a length in the design's units.
+    /// expression is its text, or a words expression it is built from, such as
+    /// `'STRIP-' + number(k, 0)`). Default: the expression's own unit, a length in the design's units.
     #[serde(default)]
     pub unit: Option<String>,
     /// A note to show with it.
@@ -108,6 +109,22 @@ fn new_name<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
         Value::String(name) => Ok(name),
         _ => Err(D::Error::custom(whole("`new_name` is required"))),
     }
+}
+
+/// Give a driven dimension that has no name one, so it is listed as a parameter (#25214). Works
+/// outside sketch editing. One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ParamNameDrivenParams {
+    /// The sketch feature's id.
+    pub sketch: u64,
+    /// The driven dimension's constraint id.
+    #[schemars(length(min = 1))]
+    pub constraint: String,
+    /// The name to give it, as for a new parameter. Spaces at either end are dropped.
+    #[serde(deserialize_with = "param_name")]
+    #[schemars(length(min = 1))]
+    pub name: String,
 }
 
 /// Delete a user parameter. It's refused while an expression, a feature input or a dimension
@@ -269,6 +286,20 @@ pub struct ParamDeleted {
     pub param_warnings: Vec<String>,
 }
 
+/// What `parameters.name_driven` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ParamDrivenNamed {
+    /// The sketch feature's id.
+    pub sketch: u64,
+    /// The driven dimension's constraint id.
+    pub constraint: String,
+    /// The name it now has.
+    pub name: String,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// What `parameters.comment` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ParamCommented {
@@ -352,7 +383,8 @@ pub struct ParamChangeKeys {
     #[schemars(with = "String", length(min = 1))]
     pub name: Option<String>,
     /// The new value: a number, or an expression as text (`25 mm`, `W / 2`). A text
-    /// parameter's expression is its text, quotes round it optional. `name = value` renames
+    /// parameter's expression is its text, quotes round it optional, or a words expression it is
+    /// built from (`'STRIP-' + number(k, 0)`). `name = value` renames
     /// the parameter to `name` and sets the value (or sets `name` when the value is just
     /// `name`). Needed unless `new_name`, `favorite` or `comment` is given.
     #[serde(default, deserialize_with = "expression")]
@@ -512,9 +544,25 @@ pub struct FailedFeature {
 }
 
 impl FailedFeature {
+    /// A failed sketch solve can retain its previous geometry and have a warning
+    /// instead of a feature error. Include it in rebuild diagnostics as well.
+    pub(crate) fn message(r: &solidcraft_doc::FeatureResult) -> Option<String> {
+        if let Some(error) = &r.error {
+            return Some(error.clone());
+        }
+        if r.skipped || r.stale {
+            return None;
+        }
+        let sketch = r.state.sketch(r.id)?;
+        if sketch.report.ok() {
+            return None;
+        }
+        Some(r.warning.clone().unwrap_or_else(|| sketch.report.failure(|f| format!("sketch constraints could not be satisfied ({f})"))))
+    }
+
     /// The features of `results` that failed.
     pub fn of(results: &[solidcraft_doc::FeatureResult]) -> Vec<FailedFeature> {
-        results.iter().filter_map(|r| r.error.as_ref().map(|e| FailedFeature { feature: r.name.clone(), error: e.clone() })).collect()
+        results.iter().filter_map(|r| Self::message(r).map(|error| FailedFeature { feature: r.name.clone(), error })).collect()
     }
 }
 
@@ -769,6 +817,9 @@ pub enum ParameterUser {
     Canvas { canvas: u64, name: String, input: String },
     /// An occurrence moved by an expression (`input` names the axis, e.g. `translate y`).
     Occurrence { occurrence: u64, name: String, input: String },
+    /// A part number built from an expression (its `part_number_expression`): a component's, or
+    /// the design's own (component 0).
+    PartNumber { component: u64, name: String },
 }
 
 impl From<ParamUser> for ParameterUser {
@@ -783,6 +834,7 @@ impl From<ParamUser> for ParameterUser {
             ParamUser::Rule { kind, name, field } => ParameterUser::Rule { kind, name, field },
             ParamUser::Canvas { canvas, name, input } => ParameterUser::Canvas { canvas, name, input },
             ParamUser::Occurrence { occurrence, name, input } => ParameterUser::Occurrence { occurrence, name, input },
+            ParamUser::PartNumber { component, name } => ParameterUser::PartNumber { component, name },
         }
     }
 }
@@ -1089,9 +1141,9 @@ pub enum ExprEvaluatedBody {
         ok: bool,
         /// Always `text`.
         kind: String,
-        /// The text, without the quotes round it.
+        /// The text, without the quotes round it, or what a words expression comes to.
         text: String,
-        /// Always empty.
+        /// The parameters a words expression names; empty for a text as typed.
         references: Vec<String>,
     },
     /// The expression evaluated.

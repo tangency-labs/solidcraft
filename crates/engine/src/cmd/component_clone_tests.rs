@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)]
 use crate::Session;
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 fn run(s: &mut Session, cmd: &str, p: Value) -> Value {
     s.execute(cmd, &p).unwrap()
@@ -355,7 +356,7 @@ fn configuration_rows_follow_copied_parameters_material_and_strict_face_lineage(
         body: "Cube".into(),
         origin_feature: source,
         name: format!("F{source}:+z"),
-        point: solidcore_record::Vec3::new(1.0, 1.0, 2.0),
+        point: cad_values::Vec3::new(1.0, 1.0, 2.0),
         certificate: None,
     };
     run(&mut s, "config.configure", json!({"params":[length],"materials":["Cube"],"component_appearances":[part],"face_appearances":[target]}));
@@ -393,7 +394,7 @@ fn configured_extrude_cap_copy_keeps_independent_semantic_lineage() {
         body: body_name,
         origin_feature: feature,
         name: format!("F{feature}:top"),
-        point: solidcore_record::Vec3::new(1.0, 1.0, 2.0),
+        point: cad_values::Vec3::new(1.0, 1.0, 2.0),
         certificate: None,
     };
     run(&mut s, "config.configure", json!({"face_appearances":[target]}));
@@ -577,7 +578,7 @@ fn reassigned_sample_plate_paste_new_preserves_complex_frozen_geometry() {
     run(&mut s, "occurrence.ground", json!({"occurrence":occurrence,"grounded":true}));
     let original_volume = volume(&mut s, part);
     let source_mesh = s.model.state().body(&body).unwrap().mesh();
-    let boss_probe = solidcore_record::Vec3::new(40.0, 35.0, 12.0);
+    let boss_probe = cad_values::Vec3::new(40.0, 35.0, 12.0);
     let source_boss = source_mesh.contains(boss_probe);
     let copied = run(&mut s, "component.paste_new", json!({"component":part,"translate":[10,10,0]}));
     assert_eq!(s.doc.components.len(), 2);
@@ -592,7 +593,7 @@ fn reassigned_sample_plate_paste_new_preserves_complex_frozen_geometry() {
     for (point, expected) in
         [([5.0, 25.0, 4.0], true), ([12.0, 25.0, 4.0], false), ([68.0, 25.0, 4.0], false), ([40.0, 25.0, 12.0], false), ([0.0, 0.0, 4.0], false)]
     {
-        assert_eq!(mesh.contains(solidcore_record::Vec3::new(point[0], point[1], point[2])), expected, "{point:?}");
+        assert_eq!(mesh.contains(cad_values::Vec3::new(point[0], point[1], point[2])), expected, "{point:?}");
     }
     assert_eq!(mesh.contains(boss_probe), source_boss);
     assert_eq!(state.body(&body).unwrap().mesh().contains(boss_probe), source_boss);
@@ -690,10 +691,9 @@ fn transferred_frozen_face_paint_ignores_consumed_legacy_offset() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length":2,"width":2,"height":2,"body_name":"Foreign"}));
     run(&mut s, "appearance.assign", json!({"body":"Foreign","faces":[[1,1,2]],"color":"#00ff00"}));
-    s.doc_mut().body_offsets.insert(
-        "Foreign".into(),
-        solidcraft_doc::rigid(solidcore_record::Vec3::new(7.0, 0.0, 0.0), solidcore_record::Vec3::ZERO, solidcore_record::Vec3::Z, 0.0),
-    );
+    s.doc_mut()
+        .body_offsets
+        .insert("Foreign".into(), solidcraft_doc::rigid(cad_values::Vec3::new(7.0, 0.0, 0.0), cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0));
     s.refresh();
     let part = component(&mut s, "Part");
     run(&mut s, "component.move_bodies", json!({"component":part,"bodies":["Foreign"]}));
@@ -706,7 +706,7 @@ fn transferred_frozen_face_paint_ignores_consumed_legacy_offset() {
 
 #[test]
 fn boundary_material_proof_requires_resolvable_stock_and_void() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let a = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.)).unwrap().mesh(&solidcraft_kernel::MeshTolerance::chord(1e-3)).unwrap();
     let b = solidcraft_kernel::box_solid(Vec3::new(1e-5, 0., 0.), Vec3::new(10.00001, 10., 10.))
         .unwrap()
@@ -735,7 +735,7 @@ fn boundary_material_proof_requires_resolvable_stock_and_void() {
 
 #[test]
 fn frozen_bore_boundary_copy_preserves_stock_void_and_reopen() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let bore = |center: f64| {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length":30,"width":20,"height":10,"body_name":"Drilled"}));
@@ -771,7 +771,7 @@ fn frozen_bore_boundary_copy_preserves_stock_void_and_reopen() {
 
 #[test]
 fn frozen_r6_bore_copy_uses_current_geometry_despite_mesh_measure_bias() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length":20,"width":20,"height":10,"body_name":"Drilled"}));
     run(&mut s, "solid.cylinder", json!({"base":[10,10,0],"radius":6,"height":10,"operation":"cut"}));
@@ -1198,4 +1198,96 @@ fn paste_new_of_an_imported_assembly_copies_its_rigid_group() {
     assert_eq!(s.doc.rigid_group_members(first).len(), s.doc.rigid_group_members(second).len());
     run(&mut s, "component.unlock", json!({"component": import}));
     assert!(s.doc.rigid_group_of(copied).is_some() && s.doc.rigid_group_of(import).is_none());
+}
+
+/// #11088: Component2 inside Component1 holds a disc (a Ø20 circle on XY extruded 3 mm) and a
+/// sketch on the disc's top face with a concentric Ø6 circle cut 3 mm back through it. Paste (a
+/// second placement) worked; Paste New of Component2 failed, "copied feature failed: selected
+/// cylinder placement no longer exists". Pasted as a new component, from the second placement
+/// and from the first, the copy builds with no failing feature, its sketch still attached to
+/// its own disc's top, and holds the same holed disc: π (10² - 3²) 3 = 273π mm³.
+#[test]
+fn paste_new_copies_a_component_whose_sketch_sits_on_its_own_extruded_face() {
+    let mut s = Session::default();
+    let outer = component(&mut s, "Component1");
+    let part = component(&mut s, "Component2");
+    let base = run(&mut s, "sketch.create", json!({"plane":"XY","name":"Sketch1"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":base,"distance":3,"body_name":"Body1"}));
+    let top = run(&mut s, "sketch.create", json!({"plane":{"face":[5,0,3]},"name":"Sketch2"}));
+    assert_eq!(top["attachment"], json!("exact_face"), "{top}");
+    let hole = top["sketch"].as_u64().unwrap();
+    let plane = s.model.state().sketch(hole).unwrap().plane;
+    let centre = solidcraft_kernel::api::Vec3::new(0.0, 0.0, 3.0) - plane.origin;
+    run(&mut s, "sketch.circle.center", json!({"center":[centre.dot(plane.x),centre.dot(plane.y)],"radius":3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":hole,"distance":-3,"operation":"cut"}));
+    let disc = 273.0 * std::f64::consts::PI;
+    near(volume(&mut s, part), disc);
+    let first = s.doc.occurrence_of(part).unwrap().id;
+    let parent = s.doc.occurrence_of(outer).unwrap().id;
+    let second = run(&mut s, "occurrence.copy", json!({"component":part,"translate":[40,0,0]}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component":outer,"occurrence":parent,"path":[parent]}));
+    for (occurrence, path) in [(second, vec![parent, second]), (first, vec![parent, first])] {
+        let copied = run(&mut s, "component.paste_new", json!({"component":part,"occurrence":occurrence,"path":path,"translate":[0,40,0]}));
+        let new = copied["component"].as_u64().unwrap();
+        assert_ne!(new, part);
+        let failing: Vec<String> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name))).collect();
+        assert!(failing.is_empty(), "{failing:?}");
+        // The copy's second sketch, the one on its disc's top.
+        let sketches: Vec<u64> = s
+            .doc
+            .features
+            .iter()
+            .filter(|f| f.component == new && matches!(f.kind, solidcraft_doc::FeatureKind::Sketch { .. }))
+            .map(|f| f.id)
+            .collect();
+        assert_eq!(sketches.len(), 2, "{sketches:?}");
+        let sketch = sketches[1];
+        assert!(matches!(s.placed_document().sketch_face_attachment(sketch, &s.model), solidcraft_doc::FaceAttachmentStatus::Healthy { .. }));
+        near(volume(&mut s, new), disc);
+    }
+}
+
+/// Paste New of a component whose face feature names no body (the only body of the design when the
+/// feature was made, so a script or agent left it out). The copy starts exactly where its source
+/// is, and its feature used to take the source's body, the first one under the pick: "copied
+/// feature failed: no face at". Each copy holds what its source holds, its feature names the
+/// copy's own body, and changing its size changes the copy alone.
+#[test]
+fn paste_new_copies_face_features_that_name_no_body() {
+    for (cmd, params) in [
+        ("solid.shell", json!({"faces":[[30,30,5]],"thickness":1})),
+        ("solid.shell", json!({"faces":[],"thickness":1})),
+        ("solid.offset_face", json!({"faces":[[30,30,5]],"distance":2})),
+        ("solid.draft", json!({"faces":[[0,30,2.5]],"neutral":"XY","angle":5})),
+        ("solid.dome", json!({"face":[30,30,5],"height":3})),
+        ("solid.split_face", json!({"faces":[[30,30,5]],"plane":{"origin":[20,0,0],"normal":[1,0,0]}})),
+        ("face.delete", json!({"faces":[[30,59.5,4.5]]})),
+    ] {
+        let mut s = Session::default();
+        let part = component(&mut s, "Post");
+        run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":60,"width":60,"height":5,"body_name":"Body"}));
+        run(&mut s, "solid.chamfer", json!({"edges":[[30,60,5]],"distance":1}));
+        let feature = run(&mut s, cmd, params)["feature"].as_u64().unwrap();
+        let name = |s: &Session, id: u64| s.doc.feature(id).unwrap().kind.face_body().map(str::to_string);
+        assert_eq!(name(&s, feature), None, "{cmd} named its body");
+        let built = volume(&mut s, part);
+        run(&mut s, "component.activate", json!({"component":0}));
+        let copied = s.execute("component.paste_new", &json!({"component":part})).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+        let new = copied["component"].as_u64().unwrap();
+        near(volume(&mut s, new), built);
+        let kind = std::mem::discriminant(&s.doc.feature(feature).unwrap().kind);
+        let own = s.doc.features.iter().find(|f| f.component == new && std::mem::discriminant(&f.kind) == kind).unwrap();
+        let (id, parameter) = (own.id, own.param_names.first().cloned());
+        let body = s.model.state().bodies.iter().find(|b| s.doc.model_body_component(b) == new).unwrap().name.clone();
+        assert_eq!(name(&s, id), Some(body), "{cmd}");
+        // Split Face and Delete Face have no size.
+        let Some(parameter) = parameter else { continue };
+        run(&mut s, "parameters.change", json!({"name":parameter,"expression":"1.5"}));
+        near(volume(&mut s, part), built);
+        let changed = volume(&mut s, new);
+        assert!((changed - built).abs() > 1.0, "{cmd}: {changed}");
+    }
 }

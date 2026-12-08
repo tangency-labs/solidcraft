@@ -2,7 +2,7 @@
 
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU};
 
-use solidcore_record::{Loop2, MAX_BEZIER_CTRL, Seg2, Vec2};
+use cad_values::{Loop2, MAX_BEZIER_CTRL, Seg2, Vec2};
 use solidcraft_geom::bezier;
 use solidcraft_geom::prelude::*;
 use solidcraft_io::{DxfFile, DxfPath, DxfPathStyle, DxfShape, DxfVertex, Geom2, IoError, path_shapes, read_dxf, write_dxf_file};
@@ -1143,7 +1143,8 @@ fn nonzero_edge_or_arc_and_disjoint_or_conic_sliver_edge_cases_in_dxf_export() {
 
 #[test]
 fn long_path_with_zero_length_lines_and_slivers_exports_in_linear_time() {
-    use std::time::{Duration, Instant};
+    use solidcraft_testkit::CpuClock;
+    use std::time::Duration;
 
     let n = 99_999usize;
     let cell_pt = |i: usize| Vec2::new(1.0 + (i as f64) * 1e-15, 1.0);
@@ -1162,7 +1163,7 @@ fn long_path_with_zero_length_lines_and_slivers_exports_in_linear_time() {
         }
         block.push(Seg2::Line { a: end, b: q });
 
-        let start = Instant::now();
+        let start = CpuClock::start();
         let block_shapes = path_shapes(DxfPath::Open(&block), DxfPathStyle::Polyline).unwrap();
         let elapsed = start.elapsed();
         let block_verts = one_polyline(&block_shapes, false);
@@ -1182,7 +1183,7 @@ fn long_path_with_zero_length_lines_and_slivers_exports_in_linear_time() {
         }
         interleaved.push(Seg2::Line { a: end, b: q });
 
-        let start = Instant::now();
+        let start = CpuClock::start();
         let interleaved_shapes = path_shapes(DxfPath::Open(&interleaved), DxfPathStyle::Polyline).unwrap();
         let elapsed = start.elapsed();
         let interleaved_verts = one_polyline(&interleaved_shapes, false);
@@ -1194,6 +1195,6 @@ fn long_path_with_zero_length_lines_and_slivers_exports_in_linear_time() {
 
     assert!(
         block_elapsed < Duration::from_millis(2_500) && interleaved_elapsed < Duration::from_millis(2_500),
-        "expected linear-time export (< 2500 ms), got block={block_elapsed:?}, interleaved={interleaved_elapsed:?}"
+        "expected linear-time export (< 2500 ms of CPU time), got block={block_elapsed:?}, interleaved={interleaved_elapsed:?}"
     );
 }

@@ -1,0 +1,35 @@
+[package]
+name = "solidcraft-math"
+description = "SolidCraft's shared maths on plain values: vectors, unit vectors and their measures, for the feature crates and the layers above"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# The plain values (points, planes, profiles), which belong to no kernel.
+cad-values = { workspace = true }
+# The neutral placement maths, whose value types (the unit vector, the box) this crate re-exports.
+cad-geom = { workspace = true }
+serde = { workspace = true, features = ["alloc"] }
+
+# Compile time only, from here to the end: math uses none of what follows except serde above (its
+# `alloc` is the same request). Every crate that builds solidcore depends on math, so these
+# entries give every such build the features the app's build turns on for these crates. Without
+# them `cargo build -p solidcraft-cli`, or `cargo test -p` of kernel-solidcore, geom or a feature
+# crate, got different features from the app build, so serde_derive, rayon, spade and every crate
+# above them, solidcore-kernel included, were compiled a second time in the same target directory.
+# The app and the CLI build exactly what they did before. Math has no build script, so nothing is
+# compiled for the build dependencies; they only line up the features.
+either = { version = "1", default-features = false, features = ["use_std"] }
+memchr = { version = "2" }
+num-traits = { version = "0.2", features = ["i128", "libm"] }
+smallvec = { version = "1", features = ["const_generics", "const_new", "serde", "union", "write"] }
+
+[build-dependencies]
+# The app's build scripts get serde without `rc` (that is the window's, on the target side).
+serde = { version = "1", features = ["alloc", "derive"] }
+syn2 = { package = "syn", version = "2", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
+syn3 = { package = "syn", version = "3", features = ["extra-traits", "fold", "full", "visit-mut"] }

@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use serde_json::{Map, Value, json};
 use solidcraft_engine::io::vfs;
+use solidcraft_engine::schema::ParamCheck;
 use solidcraft_engine::timing;
 
 use solidcraft_mcp_server::{Effect, object, string, tool};
@@ -63,6 +64,12 @@ fn expect_schema() -> Value {
 pub const CORE_TOOLS: &[&str] =
     &["find_commands", "call_command", "batch", "inspect_design", "measure", "body_topology", "pending", "skill_reference"];
 
+/// External-client tools for driving the desktop app's built-in per-tab Assistant.
+/// Unlike CAD commands, these are not in the engine command registry (so `find_commands`
+/// never discovers them); they are listed alongside [`CORE_TOOLS`] when bridged to the
+/// desktop app for external MCP clients.
+pub const ASSISTANT_TOOLS: &[&str] = &["assistant_list", "assistant_read", "assistant_send", "assistant_stop", "assistant_reset", "assistant_wait"];
+
 /// Every tool, with its JSON schema, as the server has them by default. The same list serves the
 /// headless and the bridged backend.
 pub fn tool_definitions() -> Vec<Value> {
@@ -72,7 +79,7 @@ pub fn tool_definitions() -> Vec<Value> {
 /// Every tool, with its JSON schema, for these [`Options`] (`compact` changes `inspect_design`'s
 /// arguments).
 pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
-    vec![
+    let mut defs = vec![
         tool(
             "version",
             "SolidCraft version",
@@ -192,7 +199,10 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              list_commands (engine.commands, narrowed by its arguments), describe_command (engine.describe), execute ({command, params}), \
              measure (inspect.measure), compare_picture (inspect.compare_picture, numbers only: no overlay PNG), \
              inspect_design (document.inspect), undo, redo, export, save, open, new_design, crash_reports; screenshot, \
-             body_topology, batch and pending can't be steps. On an error the steps already run are undone (unless \
+             body_topology, batch and pending can't be steps. Before the first step runs, every step's params are checked \
+             against its command's schema as call_command checks them: a mismatch refuses the batch, naming the step and \
+             the field (a server run with --param-check warn runs such steps and adds param_warnings instead). On an \
+             error the steps already run are undone (unless \
              rollback: false). Connected to the desktop, rollback batches refuse known commands that open or switch design tabs. \
              If the steps must run one at a time, this server must recognize every command in a rollback batch. \
              The reply names the failing step (index from 0), its error, \
@@ -273,6 +283,11 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                 json!({
                     "body": string("Body name, e.g. \"Body1\""),
                     "faces": {"type": "string", "enum": ["all", "cylinders"], "description": "\"all\" (default): every edge and face. \"cylinders\": only the cylindrical faces, merged, with their extent along the axis, and no edges"},
+                    "face_normal": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "Only planar faces with this outward normal [x,y,z]; omit edges unless requested"},
+                    "edges": {"type": "object", "properties": {
+                        "min_length": {"type": "number", "minimum": 0},
+                        "max_length": {"type": "number", "minimum": 0}
+                    }, "additionalProperties": false, "minProperties": 1, "description": "Edge length range in mm, inclusive; omit faces unless requested"},
                 }),
                 &["body"],
             ),
@@ -332,19 +347,23 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
         tool(
             "screenshot",
             "Look at the design",
-            "Render the design and return it as a PNG image. Headless: a CPU render of the model, fitted to the view. \
+            "Render the design and return it as a PNG image. Headless: a render of the model, fitted to the view, drawn on a GPU \
+             with the viewport's pipelines (a software GPU driver where there is no GPU), or by the CPU rasterizer, without \
+             analysis colours, where no GPU driver can draw it or SOLIDCRAFT_GPU=cpu. \
              Connected to the app: a screenshot of the window (source \"window\", the default) or a render of the model \
              with the app's camera (source \"model\"). Both show an active section (inspect.section) with its cut face \
-             capped. `view` first turns the camera to a standard view or a saved named view (view.save), `camera` to              any camera (as view.apply). \
+             capped. A model render's reply names what drew it in `renderer` (`gpu`, `gpu-software` or `cpu`, with a \
+             `warning` for `cpu`). `view` first turns the camera to a standard view or a saved named view (view.save), \
+             `camera` to any camera (as view.apply). \
              `grid: false` and `axes: false` leave the ground grid (on Z 0) and the origin's axes out of a model render. \
              A body whose appearance is see-through (appearance.assign with an `opacity` below 1) is drawn see-through, \
              so what is inside it shows: that is how to look at the body a cut would remove inside the material it meets.",
             object(
                 json!({
                     "view": string(
-                        "Standard view (iso, home, front, back, top, bottom, left, right, fit) or the name of a saved named view                          (default: keep the current one; headless starts at iso)"
+                        "Standard view (iso, home, front, back, top, bottom, left, right, fit) or the name of a saved named view (default: keep the current one; headless starts at iso)"
                     ),
-                    "camera": {"type": "object", "description": "Look from this camera instead: {target: [x,y,z], yaw, pitch, distance, fov?}                         (radians, mm; as view.save and view.apply)"},
+                    "camera": {"type": "object", "description": "Look from this camera instead: {target: [x,y,z], yaw, pitch, distance, fov?} (radians, mm; as view.save and view.apply)"},
                     "path": string("Also keep the PNG at this path"),
                     "width": {"type": "integer", "description": "Render width in pixels (model renders; default 960)"},
                     "height": {"type": "integer", "description": "Render height in pixels (model renders; default 600)"},
@@ -399,11 +418,12 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              format naming another encoding is refused. URDF (.urdf) exports the whole assembly for robot simulators: a link per \
              component placement with mass and inertia, joints from the assembly's joints, and STL meshes in metres written \
              next to it, or where mesh_prefix points with place_meshes (docs/urdf.md); RViz needs mesh_prefix such as package://robot/meshes/. SDF (.sdf) writes a Gazebo \
-             model folder at the path (a .sdf ending dropped): model.config, model.sdf, an STL per body and each decal's image \
-             on a textured quad, the image also its visual's albedo map (docs/sdf.md). MJCF (format mjcf, any path such as robot.xml) exports the whole \
+             model folder at the path (a .sdf ending dropped): model.config, model.sdf, meshes/ with an STL per body and an OBJ quad \
+             per decal, and textures/ with each decal's image, its visual's albedo map (docs/sdf.md). MJCF (format mjcf, any path such as robot.xml) exports the whole \
              assembly as a MuJoCo model at its current joint values: a body per component placement with mass and inertia, a \
              joint per joint value (ball joints as one), loops and motion links as equality constraints, and STL meshes written next to it \
-             (docs/mjcf.md).",
+             (docs/mjcf.md). With expand_linked, pose or kinematics a robot export's reply also carries report: the joints expanded from \
+             linked designs, the joints left out with their reasons, and the components held as one welded block.",
             object(
                 json!({
                     "path": string("Output file"),
@@ -425,8 +445,11 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "exact_brep": {"type": "boolean", "description": "usd: write each body's exact shape beside its mesh (default: true for interchange, false for distribution)"},
                     "mimic": {"type": "boolean", "description": "urdf: write <mimic> for motion links (default false)"},
                     "name": string("sdf: the model's name (default: the folder's name)"),
-                    "static": {"type": "boolean", "description": "sdf: scenery Gazebo never moves (default true); false gives it the bodies' mass"},
+                    "static": {"type": "boolean", "description": "sdf: scenery Gazebo never moves (default true; false with kinematics); false gives it the bodies' mass"},
                     "model_uris": {"type": "boolean", "description": "sdf: name files as model://<folder>/<file> (default false: relative to model.sdf)"},
+                    "expand_linked": {"type": "boolean", "description": "urdf, mjcf and sdf: read the designs linked components name and put their links, joints, motion links, joint dynamics and mass overrides in the robot, each element named behind its placement path, instead of one welded block each (default false; a design that cannot be read stays welded, its reason in the reply's report; sdf: implies kinematics)"},
+                    "pose": {"type": "string", "enum": ["current", "reference"], "description": "urdf, mjcf and sdf: the joint values the file is written at: current (default) or reference, every joint at its zero moved into its limits (a urdf has no starting pose: both give the same file)"},
+                    "kinematics": {"type": "boolean", "description": "sdf: write every link and joint of the assembly with limits and dynamics, an STL per link, instead of one link (default false; static then defaults to false)"},
                 }),
                 &["path"],
             ),
@@ -657,10 +680,16 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              \"still running:\"), without waiting for it. One still waiting its turn will not run; a design change or \
              export computing off the app's window thread is stopped (Preferences > AI): the design stays as it was, \
              though a stopped export may still write its file. One already applying on the window thread can't be \
-             cancelled: the error says so, and it will still finish. Only \
-             this server's own request can be cancelled. Headless calls always run to their end, so there is nothing to \
-             cancel.",
-            object(json!({}), &[]),
+             cancelled: the error says so, and it will still finish. With `connection` (and `id`) from `running`, \
+             cancels that request of another client of the same app instead (one a lost session left running). \
+             Headless calls always run to their end, so there is nothing to cancel.",
+            object(
+                json!({
+                    "connection": {"type": "integer", "description": "Another client's connection, from `running`"},
+                    "id": {"type": "integer", "description": "That connection's request id, from `running`"}
+                }),
+                &[],
+            ),
             Effect::Edits,
         ),
         tool("undo", "Undo", "Undo the last change to the design.", object(json!({}), &[]), Effect::Edits),
@@ -744,7 +773,43 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             ),
             Effect::ReadOnly,
         ),
-    ]
+    ];
+    for def in &mut defs {
+        if let Some(name) = def["name"].as_str()
+            && is_document_targeted_tool(name)
+            && let Some(props) = def.pointer_mut("/inputSchema/properties").and_then(Value::as_object_mut)
+        {
+            props.entry("document").or_insert_with(document_arg);
+        }
+    }
+    defs
+}
+
+pub(crate) fn is_document_targeted_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "call_command"
+            | "execute"
+            | "batch"
+            | "inspect_design"
+            | "measure"
+            | "body_topology"
+            | "set_parameter"
+            | "check_parameters"
+            | "screenshot"
+            | "compare_picture"
+            | "export"
+            | "undo"
+            | "redo"
+            | "save"
+    )
+}
+
+fn document_arg() -> Value {
+    json!({
+        "anyOf": [{"type": "string"}, {"type": "integer"}],
+        "description": "Target open tab by `document_id`, `tab_id`, file path, or title (default: active tab)"
+    })
 }
 
 /// `inspect_design`'s definition: as it always was, or with compact output its sketch summaries,
@@ -888,6 +953,49 @@ impl CallContext {
     }
 }
 
+/// Engine/control commands that only read design or document state (never mutate the design,
+/// undo history, or files). Used by `server::side_call` so concurrent read-only inspections never
+/// stall behind an in-flight call on the primary connection.
+#[cfg(not(target_arch = "wasm32"))]
+const READ_ONLY_COMMANDS: &[&str] = &[
+    "document.list",
+    "document.revision",
+    "document.selection",
+    "document.inspect",
+    "doc.info",
+    "engine.commands",
+    "engine.describe",
+    "body.list",
+    "body.topology",
+    "component.list",
+    "component.links",
+    "feature.list",
+    "timeline.list",
+    "parameter.list",
+    "material.list",
+    "joint.list",
+    "joint.inspect",
+    "configuration.list",
+    "view.list",
+    "inspect.measure",
+    "model.edges",
+    "model.faces",
+    "sketch.inspect",
+];
+
+/// Whether `command` (resolved case-insensitively and trimmed as the engine does, or matched
+/// directly for control-only command names) is a pure read-only command.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn is_read_only_command(command: &str) -> bool {
+    let Some(trimmed) = solidcraft_engine::normalize_command_id(command) else {
+        return false;
+    };
+    if let Some(spec) = solidcraft_engine::find_command(trimmed) {
+        return READ_ONLY_COMMANDS.contains(&spec.id);
+    }
+    READ_ONLY_COMMANDS.iter().any(|candidate| candidate.eq_ignore_ascii_case(trimmed))
+}
+
 pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> Value {
     call_tool_with(b, name, args, Options::default())
 }
@@ -895,6 +1003,85 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> Value {
 /// [`call_tool`] with these [`Options`].
 pub fn call_tool_with(b: &mut dyn Backend, name: &str, args: &Value, opts: Options) -> Value {
     call_tool_with_context(b, name, args, opts, &CallContext::default())
+}
+
+/// [`Backend`] wrapper injecting a `document` tab selector into design/view control requests.
+struct DocumentScopedBackend<'a> {
+    inner: &'a mut dyn Backend,
+    document: Value,
+}
+
+impl Backend for DocumentScopedBackend<'_> {
+    fn call(&mut self, method: &str, mut params: Value) -> Result<Value, String> {
+        if matches!(
+            method,
+            "engine.execute"
+                | "command"
+                | "engine.batch"
+                | "engine.script"
+                | "engine.commands"
+                | "document.inspect"
+                | "document.revision"
+                | "document.selection"
+                | "ui.render"
+                | "ui.view"
+                | "ui.help"
+                | "mcp.options"
+        ) && let Some(o) = params.as_object_mut()
+        {
+            o.entry("document").or_insert_with(|| self.document.clone());
+        }
+        self.inner.call(method, params)
+    }
+
+    fn supports_plugin_tools(&mut self) -> bool {
+        self.inner.supports_plugin_tools()
+    }
+
+    fn has_ui(&self) -> bool {
+        self.inner.has_ui()
+    }
+
+    fn describe(&self) -> String {
+        self.inner.describe()
+    }
+
+    fn design_path(&self) -> Option<String> {
+        self.inner.design_path()
+    }
+
+    fn in_process(&self) -> bool {
+        self.inner.in_process()
+    }
+
+    fn notice(&self) -> Option<String> {
+        self.inner.notice()
+    }
+
+    fn param_check(&self) -> solidcraft_engine::schema::ParamCheck {
+        self.inner.param_check()
+    }
+
+    fn app_options(&mut self) -> Result<Option<Value>, String> {
+        self.inner.app_options()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn side_channel(&self) -> Option<crate::backend::Remote> {
+        self.inner.side_channel()
+    }
+
+    fn set_progress(&mut self, progress: Option<solidcraft_mcp_server::ProgressReporter>) {
+        self.inner.set_progress(progress);
+    }
+
+    fn set_cancel_flag(&mut self, cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
+        self.inner.set_cancel_flag(cancel);
+    }
+
+    fn design_state(&mut self) -> Option<crate::backend::DesignState> {
+        self.inner.design_state()
+    }
 }
 
 /// [`call_tool_with`] carrying an MCP [`CallContext`] (progress reporting and out-of-band
@@ -905,6 +1092,32 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
     }
     let empty = Map::new();
     let a = args.as_object().unwrap_or(&empty);
+    if let Some(doc) = a.get("document").filter(|v| !v.is_null())
+        && !matches!(name, "assistant_read" | "assistant_wait" | "assistant_send" | "assistant_stop" | "assistant_reset")
+    {
+        if !is_document_targeted_tool(name) {
+            return text_result(&Value::String(format!("`{name}` does not support `document`")), true, opts);
+        }
+        let valid = match doc {
+            Value::String(s) => !s.trim().is_empty(),
+            Value::Number(n) => n.as_u64().is_some_and(|n| n > 0),
+            _ => false,
+        };
+        if !valid {
+            return text_result(
+                &Value::String("`document` must be a non-empty string (document_id, path, or title) or positive tab id".into()),
+                true,
+                opts,
+            );
+        }
+        let target = if name == "batch" { if let Some(active) = b.batch_backend() { active } else { b } } else { b };
+        let mut scoped = DocumentScopedBackend { inner: target, document: doc.clone() };
+        return call_tool_inner(&mut scoped, name, args, a, opts, ctx);
+    }
+    call_tool_inner(b, name, args, a, opts, ctx)
+}
+
+fn call_tool_inner(b: &mut dyn Backend, name: &str, args: &Value, a: &Map<String, Value>, opts: Options, ctx: &CallContext) -> Value {
     let r = match name {
         _ if crate::plugin_tools::is_plugin_tool(name) => match args.as_object() {
             Some(args) => crate::plugin_tools::call(b, name, args),
@@ -1365,12 +1578,68 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
         }
         "body_topology" => {
             let p = pick(a, &["body"]);
-            let edges = exec(b, "model.edges", p.clone())?;
-            let faces = exec(b, "model.faces", p)?;
-            Ok(match str_arg(a, "faces") {
-                Some("cylinders") => json!({"body": a.get("body"), "cylinders": topology_cylinders(&faces["faces"], &edges["edges"])}),
-                _ => json!({"body": a.get("body"), "edges": edges["edges"], "faces": faces["faces"]}),
-            })
+            let normal_filter = a.get("face_normal").filter(|v| !v.is_null());
+            let length_filter = a.get("edges").filter(|v| !v.is_null());
+            if normal_filter.is_some() && a.get("faces").is_some_and(|v| !v.is_null()) {
+                return Err("face_normal cannot be combined with faces".into());
+            }
+            if normal_filter.is_none() && length_filter.is_none() {
+                let edges = exec(b, "model.edges", p.clone())?;
+                let faces = exec(b, "model.faces", p)?;
+                return Ok(match str_arg(a, "faces") {
+                    Some("cylinders") => json!({"body": a.get("body"), "cylinders": topology_cylinders(&faces["faces"], &edges["edges"])}),
+                    _ => json!({"body": a.get("body"), "edges": edges["edges"], "faces": faces["faces"]}),
+                });
+            }
+            if str_arg(a, "faces") == Some("cylinders") {
+                return Err("cylinders cannot be combined with an edge length filter".into());
+            }
+            let mut result = json!({"body": a.get("body")});
+            if let Some(filter) = normal_filter {
+                let normal = xyz(filter).ok_or("face_normal must have three finite coordinates")?;
+                let cosine = solidcraft_engine::kernel::direction_cosine;
+                if cosine(normal, normal).is_none() {
+                    return Err("normal must be a nonzero vector".into());
+                }
+                let faces = exec(b, "model.faces", p.clone())?;
+                result["faces"] = faces["faces"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|f| xyz(&f["plane_normal"]).and_then(|v| cosine(v, normal)).is_some_and(|d| d >= 1.0 - 1e-6))
+                    .cloned()
+                    .collect::<Vec<Value>>()
+                    .into();
+            } else if str_arg(a, "faces") == Some("all") {
+                let faces = exec(b, "model.faces", p.clone())?;
+                result["faces"] = faces["faces"].clone();
+            }
+            if let Some(filter) = length_filter {
+                let fields = filter.as_object().ok_or("edges must be a length range")?;
+                if fields.is_empty() || fields.keys().any(|k| k != "min_length" && k != "max_length") {
+                    return Err("edges needs min_length, max_length, or both".into());
+                }
+                let bound = |key: &str, default: f64| -> Result<f64, String> {
+                    fields.get(key).map_or(Ok(default), |value| {
+                        value.as_f64().filter(|n| n.is_finite() && *n >= 0.0).ok_or_else(|| format!("{key} must be a finite nonnegative length"))
+                    })
+                };
+                let min = bound("min_length", 0.0)?;
+                let max = bound("max_length", f64::INFINITY)?;
+                if min > max {
+                    return Err("min_length must not exceed max_length".into());
+                }
+                let edges = exec(b, "model.edges", p)?;
+                result["edges"] = edges["edges"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|e| e["length"].as_f64().is_some_and(|length| length >= min && length <= max))
+                    .cloned()
+                    .collect::<Vec<Value>>()
+                    .into();
+            }
+            Ok(result)
         }
         "set_parameter" => {
             let mut p = pick(a, &["name", "unit", "comment"]);
@@ -1404,6 +1673,9 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
                     "name",
                     "static",
                     "model_uris",
+                    "expand_linked",
+                    "pose",
+                    "kinematics",
                 ],
             ),
         ),
@@ -1413,7 +1685,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
         },
         "skill_reference" => crate::skill_reference::read(a),
         "running" => b.call("control.running", json!({})),
-        "cancel" => b.call("control.cancel", json!({})),
+        "cancel" => b.call("control.cancel", pick(a, &["connection", "id"])),
         "documents" => {
             if !b.has_ui() {
                 return Err("documents: needs the desktop app (headless has no design tabs)".into());
@@ -1753,6 +2025,9 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
                     "name",
                     "static",
                     "model_uris",
+                    "expand_linked",
+                    "pose",
+                    "kinematics",
                 ],
             ),
         ),
@@ -2094,7 +2369,13 @@ impl BatchOutcome {
 /// Commands that write to disk, trigger external actions, or mutate state outside a document
 /// checkpoint, and therefore cannot run inside a `batch` with `dry_run: true`.
 fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String> {
-    let canonical = solidcraft_engine::find_command(id).map_or(id, |spec| spec.id);
+    let Some(spec) = solidcraft_engine::find_command(id) else {
+        if id.eq_ignore_ascii_case("view.pick") {
+            return None;
+        }
+        return Some(format!("unknown command `{id}` cannot run in a `dry_run` batch"));
+    };
+    let canonical = spec.id;
     if canonical.split('.').next().is_some_and(|area| area.eq_ignore_ascii_case("panel") || area.eq_ignore_ascii_case("layout")) {
         return Some(format!("`{canonical}` changes application layout outside document checkpoints and cannot run in a `dry_run` batch"));
     }
@@ -2105,6 +2386,7 @@ fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String> {
     let always_side_effect = matches!(
         canonical,
         "file.save"
+            | "file.save_all"
             | "file.save_as"
             | "file.save_mesh"
             | "file.stl_to_step"
@@ -2458,11 +2740,22 @@ fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, report:
     let steps = &mapped;
     let atomic_layout = rollback && steps.iter().any(layout_step);
     // A step the batch would refuse at its turn refuses it now, before anything runs (#5853).
-    // Only where the commands run in this process: a running app may be another version, with
-    // commands this one lacks, and checks the batch against its own registry when it gets it.
-    if b.in_process()
-        && let Some(refusal) = solidcraft_engine::batch_preflight::check(steps, b.param_check(), &[])
-    {
+    // Unknown command ids only where the commands run in this process: a running app may be
+    // another version, with commands this one lacks, and checks the batch against its own
+    // registry when it gets it.
+    // At the default level, `off`, every step's parameters are also checked against its
+    // command's contract, as `call_command` checks a call: otherwise a key the command doesn't
+    // take is dropped and the step builds something else (`solid.box` with `centred`, the key a
+    // stored box has, placed the box by its corner). `warn` runs such a step and reports it,
+    // and `strict` refuses it here or in the app, as before.
+    let level = b.param_check();
+    let refusal = match (b.in_process(), level) {
+        (true, ParamCheck::Off) => solidcraft_engine::batch_preflight::check(steps, ParamCheck::Strict, &[]),
+        (true, level) => solidcraft_engine::batch_preflight::check(steps, level, &[]),
+        (false, ParamCheck::Off) => solidcraft_engine::batch_preflight::contracts(steps),
+        (false, _) => None,
+    };
+    if let Some(refusal) = refusal {
         return preflight_refusal(refusal, steps.len(), rollback, dry_run);
     }
     // A tool step's result as the tool would reply it: a `list_commands` step's catalog filtered,
@@ -3393,13 +3686,14 @@ fn compare_picture(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -
 fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Value), String> {
     // `grid` and `axes` shape a model render; the window shows what it shows.
     let guides: Vec<(&str, bool)> = ["grid", "axes"].into_iter().filter_map(|k| a.get(k).and_then(Value::as_bool).map(|v| (k, v))).collect();
+    let targeted_document = a.get("document").is_some_and(|v| !v.is_null());
     let window = match str_arg(a, "source") {
         Some("model") => false,
         Some("window") if !guides.is_empty() => {
             return Err("screenshot: `grid` and `axes` apply to model renders; use source \"model\" (the window shows what it shows)".into());
         }
         Some("window") => true,
-        _ => b.has_ui() && guides.is_empty(),
+        _ => b.has_ui() && guides.is_empty() && !targeted_document,
     };
     let apply = |b: &mut dyn Backend, params: Value| b.call("engine.execute", json!({"command": "view.apply", "params": params}));
     match (str_arg(a, "view"), a.get("camera").filter(|c| !c.is_null())) {

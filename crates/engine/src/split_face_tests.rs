@@ -1,6 +1,7 @@
 //! Split Face: the top of a box divided by a plane, by another body's face and by sketch curves.
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 
@@ -55,6 +56,32 @@ fn split_a_face_by_sketch_curves() {
     assert!((v - 24000.0).abs() < 1e-6 * 24000.0, "{v}");
 }
 
+/// A spline splits the top along its exact shape, one edge per span, not along the polyline it is
+/// drawn with. A split saved before that (`drawn_polylines`) rebuilds along the polyline still.
+#[test]
+fn split_a_face_by_a_spline_along_its_exact_shape() {
+    let mut s = boxed();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wave"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[-5, 10], [10, 20], [20, 8], [30, 22], [45, 15]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.split_face", json!({"faces": [[20, 2, 20]], "body": "B", "sketch": "Wave"}));
+    let edges = |s: &mut Session| run(s, "model.edges", json!({"body": "B"}))["edges"].as_array().map_or(0, Vec::len);
+    let (f, v) = faces_volume(&mut s, "B");
+    assert_eq!(f, 7, "one spline makes two pieces of the top");
+    assert!((v - 24000.0).abs() < 1e-6 * 24000.0, "{v}");
+    // The box's 12 edges, the two sides the spline crosses cut in two, and one edge for each of
+    // the spline's 4 spans across the top.
+    assert_eq!(edges(&mut s), 18);
+    // The same design with the split as one saved before: it splits along the drawn polyline's
+    // many short lines, as it was saved.
+    let mut doc: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let split = doc["features"].as_array_mut().unwrap().iter_mut().rev().find(|f| f["type"] == "split_face").unwrap();
+    split["drawn_polylines"] = Value::Bool(true);
+    let mut old = Session::new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap());
+    assert!(edges(&mut old) > 40, "{}", edges(&mut old));
+    assert_eq!(faces_volume(&mut old, "B").0, 7);
+}
+
 /// A triangle of three lines on the top: by default each side is extended across the face; with
 /// `loops` the sides are joined first and the closed loop cuts out the triangle only. Open curves
 /// are extended either way.
@@ -87,6 +114,26 @@ fn a_tool_that_misses_is_refused() {
     let mut s = boxed();
     let n = s.doc.features.len();
     assert!(s.execute("solid.split_face", &json!({"faces": [[10, 15, 20]], "plane": {"origin": [100, 0, 0], "normal": [1, 0, 0]}})).is_err());
+    assert_eq!(s.doc.features.len(), n);
+}
+
+/// #15583: with several faces picked, the faces the tool crosses are split and those it misses
+/// (here the box's ends, parallel to the plane) are left whole, with a warning naming them; a
+/// tool that misses every picked face is still refused.
+#[test]
+fn faces_the_tool_misses_are_left_whole_beside_those_it_splits() {
+    let mut s = boxed();
+    let plane = json!({"origin": [20, 0, 0], "normal": [1, 0, 0]});
+    let r = run(&mut s, "solid.split_face", json!({"faces": [[10, 15, 20], [40, 15, 10], [0, 15, 10]], "body": "B", "plane": plane}));
+    let warning = r["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains("does not cross 2 of the 3 picked faces"), "{r}");
+    assert!(warning.contains("(40.000, 15.000, 10.000)") && warning.contains("(0.000, 15.000, 10.000)"), "{warning}");
+    let (f, v) = faces_volume(&mut s, "B");
+    assert_eq!(f, 7, "only the top is split");
+    assert!((v - 24000.0).abs() < 1e-6 * 24000.0, "{v}");
+    let n = s.doc.features.len();
+    let ends = json!({"faces": [[40, 15, 10], [0, 15, 10]], "body": "B", "plane": {"origin": [20, 0, 0], "normal": [1, 0, 0]}});
+    assert!(s.execute("solid.split_face", &ends).is_err_and(|e| e.to_string().contains("does not cross")));
     assert_eq!(s.doc.features.len(), n);
 }
 
@@ -129,7 +176,7 @@ fn split_pieces_count_and_move_apart() {
 fn face_at(s: &Session, b: &str, p: [f64; 3]) -> (usize, String) {
     let st = s.model.state();
     let body = st.body(b).unwrap();
-    let i = solidcraft_doc::appearance::face_index_at(body, solidcore_record::Vec3::new(p[0], p[1], p[2])).unwrap();
+    let i = solidcraft_doc::appearance::face_index_at(body, solidcraft_kernel::api::record::Vec3::new(p[0], p[1], p[2])).unwrap();
     (i, solidcraft_doc::naming::face_names(body)[i].clone())
 }
 
@@ -242,9 +289,54 @@ fn a_design_saved_before_finds_split_pieces_by_their_former_names() {
     let mut sides: Vec<String> = [[0., 15., 10.], [40., 15., 10.], [20., 0., 10.], [20., 30., 10.]].iter().map(|p| face_at(&s, "B", *p).1).collect();
     sides.sort();
     let ring_old = format!("{top}#[{}]", sides.join(","));
-    let at = |n: &str, p: [f64; 3]| solidcraft_doc::naming::locate_face(&st, n, solidcore_record::Vec3::new(p[0], p[1], p[2])).map(|h| h.face);
+    let at = |n: &str, p: [f64; 3]| {
+        solidcraft_doc::naming::locate_face(&st, n, solidcraft_kernel::api::record::Vec3::new(p[0], p[1], p[2])).map(|h| h.face)
+    };
     assert_eq!(at(&ring_old, [2., 2., 20.]), Some(ring));
     assert_eq!(at(&top, [20., 15., 22.]), Some(disc));
+}
+
+/// A design the 0.49.1 release saved (its document as that build wrote it): a cylinder's side,
+/// slotted by two boxes, split by a tilted plane; the two upper pieces split again by a vertical
+/// plane; then one piece of each of those split by a diagonal one. The last two Split Faces hold
+/// the names 0.49 gave those pieces of pieces (`F1:side#[F1:top,F2:-y,F3:-y]#1`).
+const SPLIT_TWICE_049: &str = r#"{"features":[{"axis":[0.0,0.0,1.0],"base":[0.0,0.0,0.0],"body_names":["C"],"height":"30","id":1,"name":"Cylinder1","operation":"new_body","param_names":["d1","d2"],"radius":"20","suppressed":false,"type":"cylinder"},{"corner":[15.0,-3.0,10.0],"height":"30","id":2,"length":"10","name":"Box1","operation":"cut","param_names":["d3","d4","d5"],"suppressed":false,"type":"box","width":"6"},{"corner":[-25.0,-3.0,10.0],"height":"30","id":3,"length":"10","name":"Box2","operation":"cut","param_names":["d6","d7","d8"],"suppressed":false,"type":"box","width":"6"},{"body":"C","face_names":["F1:side"],"faces":[[0.0,-20.0,5.0]],"id":4,"name":"SplitFace1","plane":{"plane":{"origin":[0.0,0.0,15.0],"x_dir":[1.0,0.0,0.0],"y_dir":[0.0,0.9578262852211514,-0.28734788556634544]},"type":"custom"},"suppressed":false,"type":"split_face"},{"body":"C","face_names":["F1:side#[F1:top,F2:-y,F3:-y]","F1:side#[F1:top,F3:+y]"],"faces":[[0.0,-20.0,25.0],[0.0,20.0,25.0]],"id":5,"name":"SplitFace2","plane":{"plane":{"origin":[0.0,0.0,0.0],"x_dir":[0.0,1.0,0.0],"y_dir":[0.0,0.0,1.0]},"type":"custom"},"suppressed":false,"type":"split_face"},{"body":"C","face_names":["F1:side#[F1:top,F2:-y,F3:-y]#1"],"faces":[[-14.1,-14.1,25.0]],"id":6,"name":"SplitFace3","plane":{"plane":{"origin":[0.0,0.0,0.0],"x_dir":[0.7071067811865476,0.7071067811865476,-0.0],"y_dir":[0.0,0.0,1.0]},"type":"custom"},"suppressed":false,"type":"split_face"},{"body":"C","face_names":["F1:side#[F1:top,F3:+y]#2"],"faces":[[14.1,14.1,25.0]],"id":7,"name":"SplitFace4","plane":{"plane":{"origin":[0.0,0.0,0.0],"x_dir":[0.7071067811865476,0.7071067811865476,-0.0],"y_dir":[0.0,0.0,1.0]},"type":"custom"},"suppressed":false,"type":"split_face"}],"format":"solidcraft/68","name":"v6","next_component_color_index":0,"next_id":8,"params":[],"units":"mm"}"#;
+
+/// The pieces of a piece of a split face answer to the names a design saved before Split Face
+/// named its pieces holds (#24956): the 0.49 design rebuilds as the same features built today do.
+/// The diagonal plane crosses only the piece each name was given to (the other piece of each pair
+/// lies on the other side of x = 0, which the diagonal plane misses), so a name that found the
+/// wrong piece would fail. A name both pieces of a pair answer to still asks for the piece to
+/// be picked again.
+#[test]
+fn a_design_saved_before_finds_pieces_of_split_pieces_by_their_former_names() {
+    let old = solidcraft_doc::Document::from_json(SPLIT_TWICE_049).unwrap();
+    let mut t = Session::new(old.clone());
+    t.refresh();
+    let errors: Vec<_> = t.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 30, "body_name": "C"}));
+    run(&mut s, "solid.box", json!({"corner": [15, -3, 10], "length": 10, "width": 6, "height": 30, "operation": "cut"}));
+    run(&mut s, "solid.box", json!({"corner": [-25, -3, 10], "length": 10, "width": 6, "height": 30, "operation": "cut"}));
+    run(&mut s, "solid.split_face", json!({"faces": [[0, -20, 5]], "body": "C", "plane": {"origin": [0, 0, 15], "normal": [0, 0.3, 1]}}));
+    run(&mut s, "solid.split_face", json!({"faces": [[0, -20, 25], [0, 20, 25]], "body": "C", "plane": {"origin": [0, 0, 0], "normal": [1, 0, 0]}}));
+    let halves = faces_volume(&mut s, "C").0;
+    run(&mut s, "solid.split_face", json!({"faces": [[-14.1, -14.1, 25]], "body": "C", "plane": {"origin": [0, 0, 0], "normal": [1, -1, 0]}}));
+    run(&mut s, "solid.split_face", json!({"faces": [[14.1, 14.1, 25]], "body": "C", "plane": {"origin": [0, 0, 0], "normal": [1, -1, 0]}}));
+    let (now, volume) = faces_volume(&mut s, "C");
+    assert_eq!(now, halves + 2, "each of the last two Split Faces cuts one piece in two");
+    let (then, v) = faces_volume(&mut t, "C");
+    assert_eq!(then, now);
+    assert!((v - volume).abs() < 1e-9 * volume, "{v} {volume}");
+    // Without its number the name is either piece of the lower half's pair.
+    let k = old.features.iter().position(|f| f.name == "SplitFace3").unwrap();
+    let mut both = old;
+    both.features[k].face_names = vec!["F1:side#[F1:top,F2:-y,F3:-y]".to_string()];
+    let mut u = Session::new(both);
+    u.refresh();
+    let error = u.model.results.get(k).and_then(|r| r.error.clone()).unwrap_or_default();
+    assert!(error.contains("reselect"), "{error}");
 }
 
 // Split Face by 3D curves (#22414), on the scratch sheet: a circular arc 40 mm wide with an 8 mm
@@ -330,7 +422,7 @@ fn split_face_by_a_3d_spline_across_a_curved_sheet() {
     assert!(near_enough(a[0], near) && near_enough(a[1], sheet_area() - near), "{a:?} against {near} and {}", sheet_area() - near);
     assert!(close(a[0] + a[1], sheet_area()));
     let solidcraft_doc::FeatureKind::SplitFace { wires, direction, .. } = &s.doc.features.last().unwrap().kind else { panic!("a Split Face") };
-    assert_eq!((wires.clone(), direction.map(|d| d.0)), (vec![w], Some(solidcore_record::Vec3::Y)));
+    assert_eq!((wires.clone(), direction.map(|d| d.0)), (vec![w], Some(solidcraft_kernel::api::record::Vec3::Y)));
 }
 
 /// The sheet's own cross-section at z = 15 as a 3D arc from edge to edge: swept along the mean
@@ -386,7 +478,7 @@ fn split_face_by_3d_curves_refuses_a_tangent_sweep_and_a_miss() {
 /// and 30 · 30 = 900 mm². The curve is read in the body's stored frame, not at its world x = 110.
 #[test]
 fn split_face_by_a_3d_line_on_a_placed_body() {
-    use solidcore_record::Vec3;
+    use solidcraft_kernel::api::record::Vec3;
     let mut s = boxed();
     s.doc_mut().body_offsets.insert("B".into(), solidcraft_doc::rigid(Vec3::new(100.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
     s.refresh();
@@ -417,7 +509,7 @@ fn body_faces(s: &mut Session, b: &str) -> Vec<f64> {
 /// Moving another body, or setting the same offset again, leaves the split as it was.
 #[test]
 fn split_face_by_a_3d_line_follows_its_body_offset() {
-    use solidcore_record::Vec3;
+    use solidcraft_kernel::api::record::Vec3;
     let mut s = boxed();
     run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Other"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Marks"}));
@@ -444,4 +536,57 @@ fn split_face_by_a_3d_line_follows_its_body_offset() {
     assert_eq!(s.model.last_recomputed, 0, "an unchanged placement of B reuses the split");
     let a = body_faces(&mut s, "B");
     assert!(close(a[0], 240.0) && close(a[5], 960.0), "{a:?}");
+}
+
+/// A canopy-like boundary surface from a 5 × 4 network of 3D sketch splines, its top split by a
+/// closed 3D spline of 23 points swept along +Y. Each boundary curve of a strip of the tool's sheet
+/// meets the face through a copy of the face's cache tree, and each copy used to compute again the
+/// polar boxes (a pass over the whole control net each) its first copy had: 636 of them. The count
+/// is the check, not the time, so the test holds under any load. A box depends only on the surface, its patch and the box asked for, so the copies
+/// share the ones computed: 173 distinct boxes. The pieces are the same: 234 388.72 and
+/// 1 807 848.90 mm² (measured before the change; the split's geometry is not touched by it).
+#[test]
+fn a_canopy_split_by_a_closed_3d_spline_computes_each_polar_box_once() {
+    let surface = |s: f64, t: f64| [550.0 * s * (1.0 - 0.05 * t), 1780.0 * t, 1200.0 - 70.0 * s * s - 20.0 * t - 390.0 * t.powi(5)];
+    let (nu, nv) = (5, 4);
+    let ts: Vec<f64> = (0..nu).map(|i| 1.0 - (1.0 - f64::from(i) / f64::from(nu - 1)).powf(1.6)).collect();
+    let ss: Vec<f64> = (0..nv).map(|j| -1.0 + 2.0 * f64::from(j) / f64::from(nv - 1)).collect();
+    let mut s = Session::default();
+    run(&mut s, "sketch.create3d", json!({"name": "Net"}));
+    for &t in &ts {
+        run(&mut s, "sketch.spline3d", json!({"points": ss.iter().map(|&u| surface(u, t)).collect::<Vec<_>>()}));
+    }
+    for &u in &ss {
+        run(&mut s, "sketch.spline3d", json!({"points": ts.iter().map(|&t| surface(u, t)).collect::<Vec<_>>()}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let curve = |k: i32| json!({"sketch": "Net", "curves": [format!("w{}", k + 1)]});
+    let u: Vec<Value> = (0..nu).map(curve).collect();
+    let v: Vec<Value> = (0..nv).map(|j| curve(nu + j)).collect();
+    run(&mut s, "surface.boundary", json!({"u": u, "v": v, "body_name": "Canopy"}));
+    run(&mut s, "sketch.create3d", json!({"name": "Window"}));
+    let n = 23;
+    let mut pts: Vec<[f64; 3]> = (0..n)
+        .map(|k| {
+            let a = 2.0 * std::f64::consts::PI * f64::from(k) / f64::from(n);
+            let (c, sn) = (a.cos(), a.sin());
+            [380.0 * c.abs().sqrt().copysign(c), 1900.0, 950.0 + 90.0 * sn.abs().sqrt().copysign(sn)]
+        })
+        .collect();
+    pts.push(pts[0]);
+    run(&mut s, "sketch.spline3d", json!({"points": pts}));
+    run(&mut s, "sketch.finish", json!({}));
+    let built = solidcraft_kernel::polar_boxes_built();
+    run(
+        &mut s,
+        "solid.split_face",
+        json!({"faces": [[0.0, 890.0, 1200.0 - 10.0 - 390.0 / 32.0]], "body": "Canopy", "sketch": "Window", "loops": true, "direction": [0, 1, 0]}),
+    );
+    let boxes = solidcraft_kernel::polar_boxes_built() - built;
+    let f = run(&mut s, "model.faces", json!({"body": "Canopy"}));
+    let mut a: Vec<f64> = f["faces"].as_array().cloned().unwrap_or_default().iter().map(|x| x["area"].as_f64().unwrap_or(f64::NAN)).collect();
+    a.sort_by(f64::total_cmp);
+    assert_eq!(a.len(), 2, "{a:?}");
+    assert!((a[0] - 234_388.724).abs() < 1e-2 && (a[1] - 1_807_848.896).abs() < 1e-2, "{a:?}");
+    assert!(boxes <= 173, "the split computed {boxes} polar boxes, 173 are distinct");
 }

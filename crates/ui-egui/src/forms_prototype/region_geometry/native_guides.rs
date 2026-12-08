@@ -2,10 +2,7 @@
 //! Native edge intervals are intrinsic; analytic conic angles are mapped through
 //! the public exact form adapter, never used as rational spline parameters.
 use super::curve_pieces;
-use solidcore_record::{
-    Vec3,
-    brep::{Curve, Curve2, Loop, Surface},
-};
+use cad_values::Vec3;
 use solidcraft_engine::{
     doc::{
         forms::{NativeGuide, NativeGuides},
@@ -17,6 +14,7 @@ use solidcraft_engine::{
         tess::{EvalSurface, from_kernel},
     },
 };
+use solidcraft_kernel::api::record::brep::{Curve, Curve2, Loop, Surface};
 use solidcraft_kernel::curves::pcurve_eval;
 use std::collections::{BTreeMap, btree_map::Entry};
 
@@ -289,15 +287,13 @@ fn source_curve(source: &Curve, range: [f64; 2], remaining: &mut usize) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_record::brep::Frame;
-    use solidcraft_engine::geom::Vec3Geom as _;
-    use solidcraft_engine::{
-        doc::{
-            forms::NativeGuide,
-            kernel::{self, DisplayGuide},
-        },
-        geom::brep::eval::CurveEval,
+    use solidcraft_engine::doc::{
+        forms::NativeGuide,
+        kernel::{self, DisplayGuide},
     };
+    use solidcraft_engine::geom::Vec3Geom as _;
+    use solidcraft_kernel::api::record::brep::Frame;
+    use solidcraft_kernel::services::brep::eval::CurveEval;
 
     fn frame() -> Frame {
         Frame { origin: [3.0, -2.0, 1.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }
