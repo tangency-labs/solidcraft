@@ -1932,6 +1932,9 @@ mod tests {
         assert!((above.x - root_above).abs() < 1e-6, "{above:?}");
         assert!((below.x - root_below).abs() < 1e-6, "{below:?}");
 
+        // The fold keeps the whole-domain shortcut off, so the search for a second hit runs.
+        assert!(map.direction_global_contraction(&k).unwrap().is_none());
+
         let (x0, y0) = (tie - 1e-4, y - 1e-4);
         let cell = [(x0, tie + 3e-4), (y0, y + 1e-4), (0.5, 0.5)];
         assert!(
@@ -1962,5 +1965,90 @@ mod tests {
             !matches!(outcome, Ok(CertOutcome::Certified(_))),
             "a fit over two roots was certified"
         );
+    }
+
+    /// Along `+Z` a line meets the dome once, so the whole-domain contraction skips the
+    /// search for a second hit; the box enclosure still holds every `map_point`.
+    #[test]
+    fn directional_projection_onto_a_dome_encloses_without_the_search() {
+        let k = Kernel::new(&KernelOptions::default());
+        let dome = dome_surface(10.0, 10.0, 3.0);
+        let flat = flat_sheet_surface(10.0, 10.0);
+        let unit = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let map = SurfaceToSurfaceMap::new(
+            &dome,
+            unit,
+            &flat,
+            unit,
+            SurfaceToSurfaceOptions {
+                projection: ProjectionMode::Direction(Vec3::new(0.0, 0.0, 1.0)),
+                map_mode: MapMode::Translate,
+                scale: 1.0,
+                ..SurfaceToSurfaceOptions::default()
+            },
+        )
+        .unwrap();
+        let found = map.direction_global_contraction(&k).unwrap();
+        assert!(found.is_some_and(|(_, q)| q < 1e-6), "{found:?}");
+        let cell = [(4.0, 4.2), (3.0, 3.2), (0.5, 0.7)];
+        let phi = map.enclose_box(&k, cell).unwrap().expect("enclosed");
+        for x in [4.0, 4.1, 4.2] {
+            for y in [3.0, 3.2] {
+                for z in [0.5, 0.7] {
+                    let q = map.map_point(&k, Point3::new(x, y, z)).unwrap();
+                    for (c, (lo, hi)) in [q.x, q.y, q.z].into_iter().zip(phi) {
+                        assert!(lo <= c && c <= hi, "{q:?} outside {phi:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Cost of the hit proof: a 2 × 2 × 1 box under the dome of #27905 (peak 3 over
+    /// [0, 10]²) flattened along `+Z` onto the xy sheet, `Φ = (x, y, z - h(x, y))`, at
+    /// 1e-3 and 1e-4 mm, three runs each. Run by hand, one thread:
+    /// `cargo test -p solidcore-kernel --profile goldens --lib -- dome_flatten_direction_timing --ignored --nocapture --test-threads=1`.
+    #[test]
+    #[ignore = "timing, run by hand"]
+    fn dome_flatten_direction_timing() {
+        let mut k = Kernel::new(&KernelOptions::default());
+        let dome = dome_surface(10.0, 10.0, 3.0);
+        let flat = flat_sheet_surface(10.0, 10.0);
+        let unit = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let map = SurfaceToSurfaceMap::new(
+            &dome,
+            unit,
+            &flat,
+            unit,
+            SurfaceToSurfaceOptions {
+                projection: ProjectionMode::Direction(Vec3::new(0.0, 0.0, 1.0)),
+                map_mode: MapMode::Translate,
+                scale: 1.0,
+                ..SurfaceToSurfaceOptions::default()
+            },
+        )
+        .unwrap();
+        let bx = create_box(&mut k, Point3::new(4.0, 4.0, 0.0), 2.0, 2.0, 1.0).unwrap();
+        for tolerance in [1e-3, 1e-4] {
+            let options = DeformOptions {
+                tolerance,
+                faces: None,
+            };
+            for run in 1..=3 {
+                let start = std::time::Instant::now();
+                let result = deform_brep(&mut k, &bx, &map, &options);
+                let secs = start.elapsed().as_secs_f64();
+                let outcome = match result {
+                    Ok(mut out) => match brep_volume_default(&k, &mut out, 1e-9) {
+                        Ok(vol) => format!("certified, volume {vol:.6}"),
+                        Err(e) => format!("certified, volume failed ({e})"),
+                    },
+                    Err(e) => format!("refused ({e})"),
+                };
+                println!(
+                    "TIMING dome flatten Direction, tolerance {tolerance:e}, run {run}: {outcome} in {secs:.3} s"
+                );
+            }
+        }
     }
 }

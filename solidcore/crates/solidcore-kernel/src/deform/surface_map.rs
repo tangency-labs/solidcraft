@@ -136,6 +136,9 @@ pub struct SurfaceToSurfaceMap<'a> {
     dir_frame: Option<(Vec3, Vec3, Vec3)>,
     base_prep: std::sync::OnceLock<Option<PreparedSurface<'a>>>,
     control_prep: std::sync::OnceLock<Option<PreparedSurface<'a>>>,
+    /// `(‖C‖∞, q)` when the directional residual contracts over the whole base domain
+    /// ([`Self::direction_global_contraction`]); `None` when it can't be shown.
+    dir_global: std::sync::OnceLock<Option<(f64, f64)>>,
 }
 
 /// Enclosed base-domain UV projection over a 3D box `X`.
@@ -205,6 +208,7 @@ impl<'a> SurfaceToSurfaceMap<'a> {
             dir_frame,
             base_prep: std::sync::OnceLock::new(),
             control_prep: std::sync::OnceLock::new(),
+            dir_global: std::sync::OnceLock::new(),
         })
     }
 
@@ -1000,6 +1004,32 @@ impl<'a> SurfaceToSurfaceMap<'a> {
             Ivl::new((i.lo - by).max(lo), (i.hi + by).min(hi))
         };
         let big = [widen(y[0], u0, u1), widen(y[1], v0, v1)];
+        // Also fills `base_prep` (through `base_jet`), read next.
+        let global = self.direction_global_contraction(k)?;
+
+        // `map_point` accepts a float residual up to `tol`, and that residual can sit below
+        // the exact one by the evaluator's rounding, which grows with the coordinates. So a
+        // piece is excluded only when its exact residual passes `tol` plus that rounding.
+        let Some(Some(prep)) = self.base_prep.get() else {
+            return Ok(false);
+        };
+        let far = x.iter().fold(0.0_f64, |m, i| m.max(i.mag()));
+        let slip = prep.float_residual_error(Ivl::new(u0, u1), Ivl::new(v0, v1), far);
+        let miss = round_up(tol + slip);
+        if !miss.is_finite() {
+            return Ok(false);
+        }
+
+        // Over the whole (convex) domain `‖I − C_g F′‖∞ ≤ q_g < 1` gives, for an accepted hit
+        // `a` and this root `b` of the same `P`, `‖a − b‖∞ ≤ ‖C_g‖∞ ‖F(a) − F(b)‖∞ / (1 − q_g)`
+        // with `‖F(a) − F(b)‖∞ ≤ miss`. Within `reach` of `b ∈ y` the hit lies in `big`: no
+        // search needed (a base a line along `d` meets once, such as a dome along its axis).
+        if let Some((cg, qg)) = global {
+            let off = round_up(round_up(cg * miss) / round_down(1.0 - qg));
+            if off <= reach {
+                return Ok(true);
+            }
+        }
 
         let e1v = v3_vec(e1);
         let e2v = v3_vec(e2);
@@ -1027,18 +1057,6 @@ impl<'a> SurfaceToSurfaceMap<'a> {
             let m2 = Ivl::from(v3_dot(r, e2v).mig());
             (m1 * m1 + m2 * m2).lo
         };
-        // `map_point` accepts a float residual up to `tol`, and that residual can sit below
-        // the exact one by the evaluator's rounding, which grows with the coordinates. So a
-        // piece is excluded only when its exact residual passes `tol` plus that rounding.
-        let Some(Some(prep)) = self.base_prep.get() else {
-            return Ok(false);
-        };
-        let far = x.iter().fold(0.0_f64, |m, i| m.max(i.mag()));
-        let slip = prep.float_residual_error(Ivl::new(u0, u1), Ivl::new(v0, v1), far);
-        let miss = round_up(tol + slip);
-        if !miss.is_finite() {
-            return Ok(false);
-        }
         let miss2 = round_up(miss * miss);
         let inside = |pc: [f64; 4]| {
             pc[0] >= big[0].lo && pc[1] <= big[0].hi && pc[2] >= big[1].lo && pc[3] <= big[1].hi
@@ -1092,6 +1110,55 @@ impl<'a> SurfaceToSurfaceMap<'a> {
             ]);
         }
         Ok(true)
+    }
+
+    /// `(‖C_g‖∞, q_g)` with `q_g = ‖I − C_g F′‖∞ < 1` over the whole base domain, `F` the
+    /// directional residual `(S·e1, S·e2)` and `C_g` the inverse of `F′` at the domain's
+    /// middle; worked out once per map. `None` when the base folds back along the direction
+    /// or the jet over the domain can't be enclosed, and for closest-point projection.
+    ///
+    /// shortcut: one jet over the whole domain, so a base whose jet is refused over it (or
+    /// whose enclosure is too loose for `q_g < 1`) always takes the search; split the domain
+    /// at its knots if such bases turn out slow.
+    pub(crate) fn direction_global_contraction(&self, k: &Kernel) -> Result<Option<(f64, f64)>> {
+        if let Some(found) = self.dir_global.get() {
+            return Ok(*found);
+        }
+        let Some((e1, e2, _)) = self.dir_frame else {
+            return Ok(None);
+        };
+        let d = &self.base_domain;
+        let u = Ivl::new(d.u_min(), d.u_max());
+        let v = Ivl::new(d.v_min(), d.v_max());
+        let e1v = v3_vec(e1);
+        let e2v = v3_vec(e2);
+        let found = 'f: {
+            let Some(mid) = self.base_jet(k, Ivl::from(u.mid()), Ivl::from(v.mid()), 1)? else {
+                break 'f None;
+            };
+            let cols = [
+                [v3_dot(mid.su, e1v).mid(), v3_dot(mid.su, e2v).mid()],
+                [v3_dot(mid.sv, e1v).mid(), v3_dot(mid.sv, e2v).mid()],
+            ];
+            let Some(c) = inverse_of_columns2(&cols) else {
+                break 'f None;
+            };
+            let Some(jet) = self.base_jet(k, u, v, 1)? else {
+                break 'f None;
+            };
+            let rows = [
+                [v3_dot(jet.su, e1v), v3_dot(jet.sv, e1v)],
+                [v3_dot(jet.su, e2v), v3_dot(jet.sv, e2v)],
+            ];
+            let (_, q) = contraction(&c, &rows);
+            let c_norm = round_up(
+                round_up(c[0][0].abs() + c[0][1].abs())
+                    .max(round_up(c[1][0].abs() + c[1][1].abs())),
+            );
+            (q < 1.0 && c_norm.is_finite()).then_some((c_norm, q))
+        };
+        let _ = self.dir_global.set(found);
+        Ok(found)
     }
 }
 
