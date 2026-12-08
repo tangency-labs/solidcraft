@@ -546,12 +546,14 @@ fn sample<T: Copy>(v: &[T], max: usize) -> Vec<T> {
 /// An origin plane (XY, XZ, YZ) or a construction plane's point and normal.
 pub(super) fn plane_named(s: &Session, name: &str, feature: Option<u64>) -> Option<(Vec3, Vec3)> {
     match (name, feature) {
-        // The construction plane picked, by its id: another can share its name (#28984).
-        (_, Some(id)) => crate::view::construction_planes(s).into_iter().find(|(f, ..)| *f == id).map(|(_, _, p)| (p.origin, p.x.cross(p.y))),
         ("XY", None) => Some((Vec3::ZERO, Vec3::Z)),
         ("XZ", None) => Some((Vec3::ZERO, Vec3::Y)),
         ("YZ", None) => Some((Vec3::ZERO, Vec3::X)),
-        _ => crate::view::construction_planes(s).into_iter().find(|(_, n, _)| n == name).map(|(_, _, p)| (p.origin, p.x.cross(p.y))),
+        // The construction plane picked, by its id: another can share its name (#28984).
+        _ => crate::view::construction_planes(s)
+            .into_iter()
+            .find(|(f, n, _)| feature.map_or(n == name, |id| *f == id))
+            .map(|(_, _, p)| (p.origin, p.x.cross(p.y))),
     }
 }
 
