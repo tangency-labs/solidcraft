@@ -11,6 +11,8 @@ workspace = true
 [dependencies]
 # The kernel interface every kernel's adapter implements (docs/design/kernel-layer.md §1).
 solidcraft-kernel-api = { workspace = true }
+# The placement maths every build has, kernel or none (docs/design/kernel-layer.md §3): neutral.
+cad-geom = { workspace = true }
 # solidcore's adapter, the kernel we ship (docs/design/kernel-layer.md §1, §12 step 10), with the
 # `solidcore` feature (on by default). This crate names no solidcore crate itself; `cargo xtask
 # layers` keeps it that way.

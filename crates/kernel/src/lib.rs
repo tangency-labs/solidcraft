@@ -10,7 +10,11 @@
 //! ([`affine`], [`curves`], [`developables`], [`dxf`], exchange ([`step_string`],
 //! [`step_brep_with_forms`]), [`hatch`], [`nets`], [`planar`], [`points`], [`probe`], [`profiles`],
 //! [`projection`], [`query`], [`runtime`], [`sections`], [`tessellate`], [`threads`]; the
-//! primitives, [`box_solid`] and its kind),
+//! primitives, [`box_solid`] and its kind; the extrusions and revolutions, [`extrude`], [`revolve`]
+//! and their kinds; the [`boolean`]; the fillets and chamfers, [`fillet`], [`chamfer`] and their
+//! kinds; [`shell`], [`thicken`], [`offset_faces`], [`transform_face`], [`draft`]; the splits and
+//! [`trim_keep`]; the sweeps, [`sweep`] and its kinds, and the lofts, [`loft`] and its kinds; the
+//! blends solidcore's adapter used to route part-way through, [`fillet_g2`] and its kin),
 //! each calling a kernel's adapter through the kernel interface. Every other item is still the
 //! adapter's, re-exported under the path it always had (§12, step 10: the split moved the code and
 //! changed no caller); an item defined here shadows the adapter's of the same name. The rest of
@@ -26,8 +30,14 @@
 #[cfg(feature = "solidcore")]
 pub use solidcraft_kernel_solidcore::*;
 
-#[cfg(feature = "solidcore")]
 pub mod affine;
+#[cfg(feature = "solidcore")]
+mod blends;
+#[cfg(feature = "solidcore")]
+pub use blends::{
+    chamfer_vertices, fillet_chord, fillet_g2, fillet_g2_corners, fillet_g2_with_g2_corners, fillet_radii, fillet_tapered, fillet_two_distances,
+    fillet_variable, fillet_variable_points, fillet_variable_spline, fillet_variable_spline_chain,
+};
 pub mod continuity;
 pub mod curves;
 pub mod developables;
@@ -43,7 +53,14 @@ pub mod held_kernel;
 #[cfg(feature = "solidcore")]
 mod modelling;
 #[cfg(feature = "solidcore")]
-pub use modelling::{box_solid, cylinder, sphere, torus, wedge};
+pub use modelling::{
+    boolean, box_solid, chamfer, chamfer_carrying_face, chamfer_sides, chamfer_sides_carrying_face, cylinder, draft, extrude, extrude_planar_regions,
+    extrude_tapered, extrude_tapered_between, extrude_whole_sides, fillet, fillet_each, fillet_removing, fillet_setback, loft, loft_regions,
+    loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, loft_with_rails, offset_faces, revolve, revolve_joining_arcs,
+    revolve_joining_arcs_and_curves, revolve_whole, revolve_whole_sides, shell, sphere, split_body, split_body_by_faces,
+    split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map, sweep, sweep_helix, sweep_helix_radial,
+    sweep_point_path_with, sweep_whole_sides, sweep_with, swept_volume, thicken, torus, transform_face, trim_keep, wedge,
+};
 
 /// SolidCraft's kernel interface: the trait each kernel's adapter implements, its operations,
 /// inputs and errors. The router's own, so the stub build has it too.
