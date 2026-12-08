@@ -46,7 +46,7 @@ fn weld_picks_in_the_view_are_saved_as_references_and_edit_brings_them_back() {
     chips(&mut d, true);
     assert_eq!(d.inputs[0].items, vec![face.clone()]);
     // Edit Weld opens the panel on the weld with its picks and replaces it on OK.
-    app.run("weld.create", json!({"weld_type":"spot","size":{"d":"7 mm"}})).unwrap();
+    app.run("weld.create", json!({"weld_type":"spot","size":{"d":"7 mm"},"density":"7850"})).unwrap();
     let id = app.session.doc.welds[0].id;
     edit(&mut app, id);
     let d = app.dialog.as_ref().expect("Edit Weld opens the Weld panel");
@@ -55,7 +55,10 @@ fn weld_picks_in_the_view_are_saved_as_references_and_edit_brings_them_back() {
     assert_eq!(state.panel.weld_type, crate::weld_panel::WeldType::Spot);
     assert_eq!(state.panel.size.d, "7");
     assert_eq!(state.panel.number, "W1");
-    assert_eq!(request(d).unwrap()["replace"], id);
+    let again = request(d).unwrap();
+    assert_eq!(again["replace"], id);
+    // density is not in the panel: a saved weld's is kept as it is
+    assert_eq!(again["density"], "7850");
 }
 
 #[test]
@@ -163,6 +166,37 @@ fn weld_new_bead_preserves_settings_and_cancel_does_not_run() {
     assert!(app.session.doc.welds[0].symbol.is_some(), "the engine builds the symbol after evaluating 6 mm");
     assert!(!event(&mut app, &mut d, WeldPanelEvent::Cancel));
     assert_eq!(app.session.doc.welds.len(), 1);
+}
+
+#[test]
+fn weld_panel_lists_the_welds_made_and_opens_one_again() {
+    use crate::weld_panel::WeldType;
+    crate::i18n::install();
+    let mut app = app();
+    let mut d = Dialog::for_command(&app, "weld.create").unwrap();
+    assert!(event(&mut app, &mut d, WeldPanelEvent::NewBead));
+    let Kind::Weld(state) = &mut d.kind else { panic!() };
+    state.panel.pick_type(WeldType::Spot);
+    assert!(event(&mut app, &mut d, WeldPanelEvent::NewBead));
+    let ids: Vec<u64> = app.session.doc.welds.iter().map(|w| w.id).collect();
+    assert_eq!(ids.len(), 2);
+    let listed = |app: &SolveApp, d: &mut Dialog| {
+        let Kind::Weld(state) = &mut d.kind else { panic!() };
+        list_made(app, state);
+        state.panel.made.iter().map(|(id, name, current)| (*id, name.clone(), *current)).collect::<Vec<_>>()
+    };
+    let fillet = solidcraft_ui_text::tr_by_id("ui.weld.type.fillet");
+    let spot = solidcraft_ui_text::tr_by_id("ui.weld.type.spot");
+    assert_eq!(listed(&app, &mut d), [(ids[0], format!("W1 {fillet}"), false), (ids[1], format!("W2 {spot}"), false)]);
+    // the first one opened again in the same panel, the list kept
+    assert!(event(&mut app, &mut d, WeldPanelEvent::EditMade(ids[0])));
+    let Kind::Weld(state) = &d.kind else { panic!() };
+    assert_eq!((state.editing, state.panel.weld_type), (Some(ids[0]), WeldType::Fillet));
+    assert_eq!(listed(&app, &mut d).iter().map(|row| row.2).collect::<Vec<_>>(), [true, false]);
+    // placed again: the same weld, not a new row
+    assert!(event(&mut app, &mut d, WeldPanelEvent::NewBead));
+    assert_eq!(app.session.doc.welds.len(), 2);
+    assert_eq!(listed(&app, &mut d).len(), 2);
 }
 
 #[test]

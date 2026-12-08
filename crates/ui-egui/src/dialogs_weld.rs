@@ -37,6 +37,9 @@ pub struct WeldDialog {
     /// The groove the plates of the last preview were read as (a butt weld), to see them read
     /// as another.
     read_groove: Option<&'static str>,
+    /// The welds placed with this panel while it is open (New weld bead), in order: listed in it,
+    /// each one opened again by a click.
+    made: Vec<u64>,
 }
 
 /// A result coming from another thread: empty until it is done.
@@ -706,13 +709,23 @@ fn chips(d: &mut Dialog, removed: bool) {
 /// Edit Weld: the Weld panel opened on weld `id` with its type, sizes, face, groove, side and
 /// process, and its picks picked. OK replaces the weld (same id and number).
 pub(crate) fn edit(app: &mut SolveApp, id: u64) {
-    use crate::weld_panel::TYPES;
-    let Some(w) = app.session.doc.welds.iter().find(|w| w.id == id).cloned() else { return };
+    if !app.session.doc.welds.iter().any(|w| w.id == id) {
+        return;
+    }
     if app.dialog.is_some() {
         crate::dialogs::cancel(app);
     }
-    let Some(mut d) = Dialog::for_command(app, "weld.create") else { return };
-    let Kind::Weld(state) = &mut d.kind else { return };
+    if let Some(d) = opened_on(app, id) {
+        app.dialog = Some(d);
+    }
+}
+
+/// A Weld panel opened on weld `id`, as Edit Weld opens it.
+fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
+    use crate::weld_panel::TYPES;
+    let w = app.session.doc.welds.iter().find(|w| w.id == id).cloned()?;
+    let mut d = Dialog::for_command(app, "weld.create")?;
+    let Kind::Weld(state) = &mut d.kind else { return None };
     let (s, p) = (&w.settings, &mut state.panel);
     p.number = w.name();
     if let Some(info) = TYPES.iter().find(|t| t.label.strip_prefix("ui.weld.type.") == Some(s.weld_type.as_str())) {
@@ -751,6 +764,8 @@ pub(crate) fn edit(app: &mut SolveApp, id: u64) {
     if let Some(overlap) = s.overlap {
         p.overlap = overlap.to_string();
     }
+    // not in the panel (the weld table's): kept as saved when the weld is edited
+    p.density = s.density.map(|density| density.to_string()).unwrap_or_default();
     p.groove = solidcraft_engine::doc::weld::GROOVES.iter().position(|g| *g == s.groove).unwrap_or(p.groove);
     p.root = solidcraft_engine::doc::weld::ROOTS.iter().position(|r| *r == s.root).unwrap_or(p.root);
     p.partial_penetration = s.penetration == "partial";
@@ -793,7 +808,35 @@ pub(crate) fn edit(app: &mut SolveApp, id: u64) {
         input.items = items;
     }
     chips(&mut d, false);
-    app.dialog = Some(d);
+    Some(d)
+}
+
+/// A weld of the list of welds made with this panel, opened in it to be edited: the weld being
+/// set up and not placed yet is dropped; the list stays.
+fn edit_made(app: &SolveApp, d: &mut Dialog, id: u64) {
+    let Kind::Weld(state) = &d.kind else { return };
+    let made = state.made.clone();
+    let Some(mut opened) = opened_on(app, id) else { return };
+    if let Kind::Weld(state) = &mut opened.kind {
+        state.made = made;
+    }
+    *d = opened;
+}
+
+/// The welds made with this panel, for its list: each one's name and type, and whether it is the
+/// one edited now. A weld deleted since (an undo) leaves the list.
+fn list_made(app: &SolveApp, state: &mut WeldDialog) {
+    let welds = &app.session.doc.welds;
+    state.made.retain(|id| welds.iter().any(|w| w.id == *id));
+    state.panel.made = state
+        .made
+        .iter()
+        .filter_map(|id| welds.iter().find(|w| w.id == *id))
+        .map(|w| {
+            let kind = type_named(&w.settings.weld_type).map_or(w.settings.weld_type.as_str(), |t| solidcraft_ui_text::tr_by_id(t.info().label));
+            (w.id, format!("{} {kind}", w.name()), state.editing == Some(w.id))
+        })
+        .collect();
 }
 
 /// The fillet's size measured once up to the last pick (an edge or a face the weld should
@@ -852,8 +895,13 @@ pub(crate) fn event(app: &mut SolveApp, d: &mut Dialog, event: WeldPanelEvent) -
             let result = request(d).and_then(|p| app.run("weld.create", p));
             match result {
                 Ok(_) if event == WeldPanelEvent::Done => return false,
-                Ok(_) => {
+                Ok(created) => {
                     if let Kind::Weld(state) = &mut d.kind {
+                        if let Some(id) = created.get("id").and_then(Value::as_u64)
+                            && !state.made.contains(&id)
+                        {
+                            state.made.push(id);
+                        }
                         state.editing = None;
                         applied_again(app, state);
                     }
@@ -869,6 +917,7 @@ pub(crate) fn event(app: &mut SolveApp, d: &mut Dialog, event: WeldPanelEvent) -
         WeldPanelEvent::Pick(_) | WeldPanelEvent::PickAgain(_) => app.set_status(tr!(app, "ui.weld.pick_in_view").to_string(), false),
         WeldPanelEvent::PicksChanged => chips(d, true),
         WeldPanelEvent::SizeUpTo => size_up_to(app, d),
+        WeldPanelEvent::EditMade(id) => edit_made(app, d, id),
         _ => {}
     }
     true
@@ -918,6 +967,7 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl crate::di
         if state.editing.is_none() {
             state.panel.number = next_number(app);
         }
+        list_made(app, state);
         // why the weld cannot be placed yet, in red above the fields (never scrolls the panel)
         if let Some(why) = &state.why {
             host.show([crate::tool_form::Field::warning("weld_why", why)]);

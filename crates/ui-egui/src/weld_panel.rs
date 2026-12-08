@@ -266,6 +266,9 @@ pub struct WeldPanelState {
     pub ndt_note: String,
     /// A saved weld's testing methods with their extents, kept as they are when it is edited.
     pub ndt_methods: std::collections::BTreeMap<String, f64>,
+    /// The welds placed with this panel while it is open, listed in it: id, name ("W2 Fillet")
+    /// and whether it is the one edited now. The dialog fills it.
+    pub made: Vec<(u64, String, bool)>,
 }
 
 impl Default for WeldPanelState {
@@ -329,6 +332,7 @@ impl Default for WeldPanelState {
             tail_text: String::new(),
             ndt_note: String::new(),
             ndt_methods: std::collections::BTreeMap::new(),
+            made: Vec::new(),
         }
     }
 }
@@ -516,6 +520,8 @@ pub enum WeldPanelEvent {
     WeldStretch(usize, usize),
     /// The fillet's size measured up to the last pick.
     SizeUpTo,
+    /// A weld of the "Welds made" list (its id) opened in the panel to be edited.
+    EditMade(u64),
 }
 
 pub(super) fn tr(id: &str) -> &str {
