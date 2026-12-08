@@ -1105,6 +1105,64 @@ pub(crate) fn gn_enclose_over_using(
     }
 }
 
+/// The feet over `at` (piecewise, no definitions, order `order_s` in s and 0 in tau) where
+/// their first box crosses a face's knot line below [`FEET_BOX_CONTINUITY`] (T-4812): each
+/// face whose part of the box crosses such a line taken on the one polynomial piece the
+/// point `held` (its `(u, v)`) lies in, continued over the box; the other face as
+/// [`gn_enclose_over_using`] takes it, the hull of its parts. One solve, no cells: the
+/// continued piece is smooth, so Krawczyk's operator is exact on its system at any order.
+///
+/// Only for a caller that knows every foot over `at.s` lies in that piece's closed span,
+/// where the continued piece is the face: the definition box's net piece, between two of
+/// its stations (`partials_on` in [`super::definition_box`] states why). `None` where no
+/// face's first box crosses such a line (not this case), where Krawczyk's test fails, or
+/// where the root it proves does not meet the piece's closed span (not on the face).
+///
+/// # Errors
+///
+/// As [`gn_enclose_over`]; a box past a face's end its kind does not continue is refused
+/// by name (`FootPastDomainEnd`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gn_enclose_on_held_pieces(
+    k: &Kernel,
+    faces_n: [&Nurbs; 2],
+    leader_n: &NurbsCurve,
+    at: &SpanAt,
+    r: [f64; 2],
+    side: [f64; 2],
+    order_s: usize,
+    ends: [EndContinuation; 2],
+    held: [[f64; 2]; 2],
+) -> Result<Option<Enclosure>> {
+    let (_, x0) = guess_box(at);
+    let low = low_lines_in(faces_n, &x0);
+    if !low.iter().any(|&l| l) {
+        return Ok(None);
+    }
+    let [n0, n1] = faces_n;
+    let [[u0, v0], [u1, v1]] = held;
+    let cell = |n: &Nurbs, low: bool, u: f64, v: f64| {
+        if low {
+            FaceCell::Piece(span(&n.u, n.p, n.nu, u), span(&n.v, n.q, n.nv, v))
+        } else {
+            FaceCell::Hull
+        }
+    };
+    let [l0, l1] = low;
+    let cells = [cell(n0, l0, u0, v0), cell(n1, l1, u1, v1)];
+    match enclose_over_cells(
+        k, faces_n, leader_n, at, r, side, 0, order_s, None, None, ends, cells, None, false,
+    )? {
+        Inner::Proved(e) => {
+            let (enc, b) = *e;
+            let [c0, c1] = cells;
+            let on = meets_own_cell(n0, c0, &b, 0) && meets_own_cell(n1, c1, &b, 1);
+            Ok(on.then_some(enc))
+        }
+        Inner::Excluded | Inner::Straddles(_) | Inner::Crosses(_) | Inner::Unproved => Ok(None),
+    }
+}
+
 /// Whether each face's part of the box `x` crosses one of its knot lines below
 /// [`FEET_BOX_CONTINUITY`].
 fn low_lines_in(faces_n: [&Nurbs; 2], x: &[Ivl; 4]) -> [bool; 2] {
@@ -2396,10 +2454,14 @@ pub fn gn_row_terms_over(
         if !below_one {
             break;
         }
-        let d1 = vary.cells.over(k, w).at(1);
+        // `held`: the interval (holding w, so the guess) over which `d1` holds I'; off the
+        // cells' grid the wider one the sum is kept by (#13383), where the root's
+        // interval Newton test is taken: `nn` inside it holds the root for every s
+        let (series, held) = vary.cells.over_held(k, w);
+        let d1 = series.at(1);
         if d1.hi < 0.0 {
             let nn = Ivl::from(guess) - phi / d1;
-            if nn.lo > w.lo && nn.hi < w.hi {
+            if nn.lo > held.lo && nn.hi < held.hi {
                 w0 = nn;
                 root = true;
             }
@@ -3802,6 +3864,53 @@ fn tighten_feet(
     Ok(())
 }
 
+/// A floor under every level's certified bound on a span whose equal-area thumbweight
+/// varies (#13383): no level of the span goes under it, so over the target no level
+/// certifies the span. `n` the section's order, `bar` the fixed form the rows are taken
+/// against (the span's first station's), `rows` a proved level's row terms: their `w` the
+/// thumbweight's proved enclosure over the level's pieces (their union,
+/// [`GnRowTerms::w`]), and their rows the ones a level's bound counts; `da_lo` the jets'
+/// least term (`h^4 / 384` times the least fourth s-derivatives at the pieces' middles, as
+/// the non-varying floor takes it); 0 where `w` holds no thumbweight.
+///
+/// A level's bound ([`close_level`]'s `level_bound`) counts the rows j of `bar` that its
+/// row terms have (every level's [`LevelAcc`] has one per row of `bar`, so all of them)
+/// up to the first with `den_j <= 0`, where it is infinite and over any floor. On the rows
+/// it counts it is at least `num_j / den_j` with `num_j = wbar_j da + kh (X_j + Y_j R)` and
+/// `0 < den_j = lj - kh Y_j <= lj`, `wbar_j` the high end of `bar`'s weight, `da` the
+/// level's jets' term, `lj` its least weight `W_j` and `X_j, Y_j, R >= 0`. Where
+/// `wbar_j >= 0` (`da >= 0`), the bound is then at least `wbar_j da / lj`; a row with
+/// `wbar_j <= 0` gives no floor and is skipped (with it the term is not under the bound).
+/// And:
+/// - `da >= da_lo` at every level: a level's piece that holds a piece middle bounds the
+///   jets' fourth derivatives there from above, and those are at least the least values
+///   `da_lo` is taken from (the non-varying floor's argument);
+/// - `lj <= W_j(s)` for every s of the span at every level: `lj` is the least of the low
+///   ends of the pieces' enclosures of `W_j`, and each holds `W_j` over its piece. Take any
+///   s: `w(s)` lies in `rows.w`, which holds every piece's thumbweight, so `W_j(s)`, the
+///   form's normalized weight at `w(s)`, is at most the high end of that weight enclosed
+///   over all of `rows.w`, `wup_j` (interval arithmetic is inclusion monotone).
+///
+/// Every level's bound is then at least `wbar_j da_lo / wup_j` for each j. Outward
+/// rounding is left to the caller's `1 - 1e-12` (a product and a quotient, each within a
+/// few units in the last place).
+fn varying_rows_floor(n: usize, bar: &GnSectionFormT<Ivl>, rows: &GnRowTerms, da_lo: f64) -> f64 {
+    let [lo, hi] = rows.w;
+    let held = lo <= hi && lo.is_finite() && hi.is_finite() && da_lo >= 0.0;
+    if !held {
+        return 0.0;
+    }
+    let up = gn_form_normalized(n, Ivl::new(lo, hi));
+    let mut floor = 0.0_f64;
+    for (wb, wu) in bar.w.iter().zip(&up.w).take(rows.w_lo.len()) {
+        let positive = wu.hi > 0.0 && wu.hi.is_finite() && wb.hi > 0.0 && wb.hi.is_finite();
+        if positive {
+            floor = cmax(floor, wb.hi * da_lo / wu.hi);
+        }
+    }
+    floor
+}
+
 /// What a level tells [`gn_certify_span_reusing`]: go on to the next level, stop there, or
 /// skip this level (its bound by the fork's term is not finite).
 enum Flow {
@@ -3832,6 +3941,12 @@ enum Flow {
 /// bound, which is never over theirs (each term is the tighter of the two, or theirs): so
 /// a span the interval terms certify from a given level, these certify at the same level
 /// or a coarser one, and a span takes no more levels than it did.
+///
+/// Not the fork's (#13383), on an equal area section: the interval row terms are the
+/// fork's form, but their area sums off the cells' grid are taken over the interval
+/// widened by `tay::snap_out` (a superset, so the terms may be a little wider
+/// than the fork's), and a span with varying rows also stops at [`varying_rows_floor`]
+/// over the target, which the fork does not port. Neither changes what certifies a level.
 ///
 /// # Errors
 ///
@@ -3941,24 +4056,30 @@ fn close_level(
     }
     let bound = round_up(level_bound(&acc.m4_old, &acc.rows_old, &acc.uv4_old) * (1.0 + 1.0e-12));
     // the bound no finer level goes under: over the target, no level certifies the span
-    // (the jets' least terms only where the bound takes the jets' sum, not with
-    // varying rows, whose own least terms are not ported: the fork's f916a8d). Steering,
-    // the uv curves' least term is the fork's form, as the levels are the fork's; to the
-    // target, it is each parameter's own (#2690), the form the certified bound takes: the
-    // fork's is not under that bound, and stopped a re-certificate a level short of the
-    // bound its construction proved on the span's halves (#15010)
+    // (the jets' least terms where the bound takes the jets' sum; with a varying
+    // thumbweight, through its rows, `varying_rows_floor`; the fork's f916a8d ports no
+    // least terms for varying rows). Steering, the uv curves' least term is the fork's
+    // form, as the levels are the fork's; to the target, it is each parameter's own
+    // (#2690), the form the certified bound takes: the fork's is not under that bound, and
+    // stopped a re-certificate a level short of the bound its construction proved on the
+    // span's halves (#15010)
     let k4 = h * h * h * h / 384.0;
     let uv_lo = match ctx.halving {
         Halving::Steers => &acc.uv4_lo_fork,
         Halving::Ignored => &acc.uv4_lo,
     };
     let mut lower = 0.0_f64;
+    let mut da_lo = 0.0_f64;
     for (m4lf, &uvl) in acc.m4_lo.iter().zip(uv_lo) {
         let mut sum = 0.0_f64;
         for &m in m4lf.iter().take(l_jets + 1) {
             sum += k4 * m;
         }
+        da_lo = cmax(da_lo, sum);
         lower = cmax(lower, cmax(if rows_vary { 0.0 } else { sum }, k4 * uvl));
+    }
+    if let (true, false, Some(v)) = (rows_vary, arc, vary.as_deref()) {
+        lower = cmax(lower, varying_rows_floor(v.n, bar, &acc.rows_old, da_lo));
     }
     if round_down(lower * (1.0 - 1.0e-12)) > ctx.target {
         return Ok((Flow::Stop, certified));
@@ -3992,6 +4113,10 @@ fn close_level(
 /// (`|S_u| |du| + |S_v| |dv|`), never larger than the fork's; the levels are steered (that
 /// least value, and going on only where a level halved the bound) by the fork's term, so
 /// a span takes at most the fork's levels and is certified at the same level or sooner.
+/// With an equal area thumbweight (#13383) the fork's row terms take their area sums off
+/// the cells' grid over a widened interval, which can make them a little wider than the
+/// fork's (see [`close_level`]): there the comparison with the fork's levels holds where
+/// the widening changes no level's verdict, as on the cases measured in #13383.
 ///
 /// # Errors
 ///
@@ -4402,6 +4527,68 @@ mod tests {
 
     fn nurbs(k: &Kernel, s: &Surface) -> Nurbs {
         Nurbs::of(&as_b_spline(k, s).unwrap().unwrap()).unwrap()
+    }
+
+    /// #13383: `varying_rows_floor`. With the thumbweight's enclosure the first station's
+    /// own w, every row's weight over it is `bar`'s, so the floor is `da_lo` itself (0.5,
+    /// exact: `x * 0.5 / x`). Over a wider enclosure each row's high weight is at least
+    /// its weight at every w in it (what the proof needs, checked at 11 points), so the
+    /// floor is under `da_lo` and under the least term a level whose rows sat at any of
+    /// those w could have. No enclosure (`[inf, -inf]`), a NaN end, a negative `da_lo`, no
+    /// rows, or rows with no positive weight give 0.
+    #[test]
+    fn the_varying_rows_floor_is_under_every_row_s_least_term() {
+        let n = 2;
+        let wbar = -0.52;
+        let bar = gn_form_normalized(n, Ivl::from(wbar));
+        let rows_over = |lo: f64, hi: f64| GnRowTerms {
+            w: [lo, hi],
+            ..no_rows(bar.w.len())
+        };
+        // degree 3n + 1: 3n + 2 weights
+        assert_eq!(bar.w.len(), 3 * n + 2);
+        assert_eq!(
+            varying_rows_floor(n, &bar, &rows_over(wbar, wbar), 0.5),
+            0.5
+        );
+        let (lo, hi) = (-0.53, -0.52);
+        let floor = varying_rows_floor(n, &bar, &rows_over(lo, hi), 0.5);
+        assert!(floor > 0.45 && floor <= 0.5, "{floor}");
+        let up = gn_form_normalized(n, Ivl::new(lo, hi));
+        for i in 0..=10 {
+            let ws = lo + (hi - lo) * f64::from(i) / 10.0;
+            let pt = gn_form_normalized(n, Ivl::from(ws));
+            let mut least = 0.0_f64;
+            for ((u, p), b) in up.w.iter().zip(&pt.w).zip(&bar.w) {
+                assert!(u.hi >= p.hi, "w {ws}: {u:?} under {p:?}");
+                if p.lo > 0.0 && b.hi > 0.0 {
+                    least = least.max(b.hi * 0.5 / p.lo);
+                }
+            }
+            assert!(floor <= least, "w {ws}: floor {floor} over {least}");
+        }
+        assert_eq!(
+            varying_rows_floor(n, &bar, &rows_over(f64::INFINITY, f64::NEG_INFINITY), 0.5),
+            0.0
+        );
+        assert_eq!(
+            varying_rows_floor(n, &bar, &rows_over(f64::NAN, hi), 0.5),
+            0.0
+        );
+        assert_eq!(varying_rows_floor(n, &bar, &rows_over(lo, hi), -0.5), 0.0);
+        let none = GnRowTerms {
+            w: [lo, hi],
+            ..no_rows(0)
+        };
+        assert_eq!(varying_rows_floor(n, &bar, &none, 0.5), 0.0);
+        let negative = GnSectionFormT {
+            w: vec![Ivl::from(-1.0); 3 * n + 2],
+            g: [Vec::new(), Vec::new()],
+        };
+        assert_eq!(
+            varying_rows_floor(n, &negative, &rows_over(lo, hi), 0.5),
+            0.0
+        );
     }
 
     fn station(
@@ -6976,6 +7163,143 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// T-4812: a span whose feet end on a face's knot line below `C^2` (a station there, as a
+    /// definition's net has one where a foot crosses a line), enclosed to order 2 in s, which
+    /// the cell path does not take. The face is a floor folded at x = 0 (degree 1, a simple
+    /// knot: `C^0` by count), flat for x <= 0 and falling for x >= 0; the other the wall
+    /// y = -r. The ball's centre runs along `(x, 0, r)`, x from -0.004 to 0, its feet
+    /// `(x, -r, r)` and `(x, 0, 0)`, all on the flat piece. The one solve is not proved (its
+    /// box crosses the fold); on the piece the feet at the span's middle are in, continued,
+    /// it is proved and holds the feet. Held on the falling piece the continued root is off
+    /// that piece and nothing is proved; a span whose box crosses no such line is not this
+    /// case.
+    #[test]
+    fn feet_ending_on_a_low_knot_line_are_proved_on_the_held_piece() {
+        let k = Kernel::default();
+        let r = 1.0;
+        let net = |u: Vec<f64>, rows: &[[f64; 3]]| {
+            let mut pw = Vec::new();
+            for row in rows {
+                pw.extend([row[0], row[1], row[2], 1.0]);
+            }
+            Nurbs {
+                p: 1,
+                q: 1,
+                nu: rows.len() / 2,
+                nv: 2,
+                u,
+                v: vec![-3.0, -3.0, 3.0, 3.0],
+                pw,
+            }
+        };
+        let wall = net(
+            vec![-3.0, -3.0, 3.0, 3.0],
+            &[
+                [-3.0, -r, -3.0],
+                [-3.0, -r, 3.0],
+                [3.0, -r, -3.0],
+                [3.0, -r, 3.0],
+            ],
+        );
+        let floor = net(
+            vec![-1.0, -1.0, 0.0, 1.0, 1.0],
+            &[
+                [-1.0, -3.0, 0.0],
+                [-1.0, 3.0, 0.0],
+                [0.0, -3.0, 0.0],
+                [0.0, 3.0, 0.0],
+                [1.0, -3.0, -0.5],
+                [1.0, 3.0, -0.5],
+            ],
+        );
+        let (x0, x1) = (-0.004, 0.0);
+        let ln = NurbsCurve {
+            p: 1,
+            n: 2,
+            u: vec![0.0, 0.0, 1.0, 1.0],
+            pw: vec![x0, 0.0, r, 1.0, x1, 0.0, r, 1.0],
+        };
+        let x = |s: f64| x0 + (x1 - x0) * s;
+        let (rr, side) = ([r, r], [-1.0, 1.0]);
+        let ends = [EndContinuation::default(); 2];
+        let piece = |lo: f64, hi: f64| SpanAt {
+            s: Ivl::new(lo, hi),
+            xa: [x(lo), r, x(lo), 0.0],
+            xb: [x(hi), r, x(hi), 0.0],
+            ku: [0; 2],
+            kv: [0; 2],
+            leader: None,
+            piecewise: true,
+        };
+        let at = piece(0.0, 1.0);
+        let (_, b) = guess_box(&at);
+        assert_eq!(low_lines_in([&wall, &floor], &b), [false, true]);
+        // the one solve at order 2: its box crosses the fold, not proved
+        let one = gn_enclose_over_using(
+            &k,
+            [&wall, &floor],
+            &ln,
+            &at,
+            rr,
+            side,
+            0,
+            2,
+            None,
+            None,
+            ends,
+            2,
+        );
+        assert!(
+            matches!(one, Ok(None)),
+            "{:?}",
+            one.map(|e| e.map(|e| e.x[2].at(0, 0)))
+        );
+        let held = |u: f64| {
+            gn_enclose_on_held_pieces(
+                &k,
+                [&wall, &floor],
+                &ln,
+                &at,
+                rr,
+                side,
+                2,
+                ends,
+                [[x(0.5), r], [u, 0.0]],
+            )
+        };
+        // on the flat piece, the feet at the span's middle there
+        let e = held(x(0.5)).unwrap().expect("proved on the held piece");
+        for s in [0.0, 1.0] {
+            let want = [Vec3::new(x(s), -r, r), Vec3::new(x(s), 0.0, 0.0)];
+            for (f, w) in want.into_iter().enumerate() {
+                let xs = &e.f[f];
+                let got = V3 {
+                    x: xs.a[0].c[0][0],
+                    y: xs.a[1].c[0][0],
+                    z: xs.a[2].c[0][0],
+                };
+                assert!(holds(got, w), "foot {f} at s {s}: {w:?} not in {got:?}");
+            }
+        }
+        let u = e.x[2].at(0, 0);
+        assert!(u.lo <= x0 && 0.0 <= u.hi && u.hi < 1.0e-6, "floor u {u:?}");
+        // held on the falling piece: its continued root is off that piece
+        assert!(matches!(held(0.5), Ok(None)));
+        // a span whose box stays on the flat piece: not this case
+        let away = gn_enclose_on_held_pieces(
+            &k,
+            [&wall, &floor],
+            &ln,
+            &piece(0.0, 0.25),
+            rr,
+            side,
+            2,
+            ends,
+            [[x(0.1), r], [x(0.1), 0.0]],
+        );
+        assert!(matches!(away, Ok(None)));
     }
 
     /// #15183: a root on the circle's quarter knot just outside the guesses' box. The ball and

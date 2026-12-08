@@ -978,7 +978,7 @@ mod tests {
     use super::*;
     use solidcore::blend::fillet_executive::NoRoomReason;
     use solidcore::error::blend::BlendFailure;
-    use solidcore::error::{Failure, Fit};
+    use solidcore::error::{Bound, Failure, Fit};
     use solidcore::primitive::api_primitives::create_box;
     use solidcore::Point3;
 
@@ -995,7 +995,7 @@ mod tests {
         ] {
             for size in [0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
                 let e = Failure::new("test", BlendFailure::NoRoom(reason))
-                    .with_fit(Fit::new(size, measure, None))
+                    .with_fit(Fit::closed(size, measure, Bound::AtMost, None))
                     .into_error();
                 assert!(
                     matches!(refused(&k, &b, e), Ok(Error::NoRoom)),
