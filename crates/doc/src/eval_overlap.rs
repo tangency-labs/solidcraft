@@ -176,6 +176,9 @@ pub(super) struct Checks {
     refused: HashMap<usize, Failure>,
     /// The batch's stop and progress, shared with the window once the evaluation returns.
     cancel: Arc<CheckCancel>,
+    /// Stops the checks started since the last refusal: a refusal drops what they find, so it
+    /// stops those still running ([`Checks::settle`]). The batch's own stop is the window's Cancel.
+    pass: kernel::Stop,
 }
 
 /// Most feature checks running beside the evaluation at once. Leaving one slot of SMLib's
@@ -193,6 +196,7 @@ impl Checks {
             held: Vec::new(),
             refused: HashMap::new(),
             cancel: Arc::new(CheckCancel::new()),
+            pass: kernel::Stop::new(),
         }
     }
 
@@ -205,28 +209,30 @@ impl Checks {
     /// the features after it ([`kernel::detach_kept`]); `None` when it runs in line.
     pub fn detach(&self, before: &ModelState, after: &ModelState) -> Option<Vec<(String, kernel::KeptCheck)>> {
         // The detached checks keep this token, so the window's Cancel stops them too (and the
-        // evaluation's own token still does).
+        // evaluation's own token still does), and so does a refusal of a check before them.
         self.on.then(|| {
             self.cancel.stop.within(|| {
-                let prior = super::ShapeIndex::new(&before.bodies);
-                after
-                    .bodies
-                    .iter()
-                    .filter(|b| !prior.contains(&b.body))
-                    .filter(|b| {
-                        let reused = super::checked_thread_output(&b.body);
-                        #[cfg(test)]
-                        if reused {
-                            super::cost_tests::count(|c| c.reused_checks += 1);
-                        }
-                        !reused
-                    })
-                    .map(|b| {
-                        #[cfg(test)]
-                        super::cost_tests::count(|c| c.detached_checks += 1);
-                        (b.name.clone(), kernel::detach_kept(&b.body))
-                    })
-                    .collect()
+                self.pass.within(|| {
+                    let prior = super::ShapeIndex::new(&before.bodies);
+                    after
+                        .bodies
+                        .iter()
+                        .filter(|b| !prior.contains(&b.body))
+                        .filter(|b| {
+                            let reused = super::checked_thread_output(&b.body);
+                            #[cfg(test)]
+                            if reused {
+                                super::cost_tests::count(|c| c.reused_checks += 1);
+                            }
+                            !reused
+                        })
+                        .map(|b| {
+                            #[cfg(test)]
+                            super::cost_tests::count(|c| c.detached_checks += 1);
+                            (b.name.clone(), kernel::detach_kept(&b.body))
+                        })
+                        .collect()
+                })
             })
         })
     }
@@ -257,19 +263,21 @@ impl Checks {
         // Taken by whichever runs it: the thread, or this one when the thread cannot start.
         let shared = Arc::new(Mutex::new(Some(check)));
         let taken = shared.clone();
-        let stop = self.cancel.stop.clone();
+        let (stop, pass) = (self.cancel.stop.clone(), self.pass.clone());
         let finished = self.cancel.clone();
         // The worker does not inherit this thread's rigor, and a kernel outside `with_rigor`
         // certifies. A fast feature's deferred check has to stay fast.
         let rigor = kernel::rigor::rigor();
         let started = kernel::kernel_thread("feature-check").spawn(move || {
             kernel::with_rigor(rigor, || {
-                stop.within(|| match taken.lock().ok().and_then(|mut c| c.take()) {
-                    Some(check) => {
-                        let _finished = Finished(finished.clone());
-                        check()
-                    }
-                    None => Ok(()),
+                stop.within(|| {
+                    pass.within(|| match taken.lock().ok().and_then(|mut c| c.take()) {
+                        Some(check) => {
+                            let _finished = Finished(finished.clone());
+                            check()
+                        }
+                        None => Ok(()),
+                    })
                 })
             })
         });
@@ -331,7 +339,9 @@ impl Checks {
             }
             if let Err(error) = passed {
                 // What came after it was evaluated on bodies the check refuses: none of it stands.
-                // The checks still running are left to end on their own.
+                // The checks still running, all of features after it, are dropped unjoined and
+                // stopped; the checks started from here on take a new token.
+                std::mem::replace(&mut self.pass, kernel::Stop::new()).stop();
                 self.running.clear();
                 self.held.retain(|(i, _)| *i < r.index);
                 return Some(Settlement::Refused(Box::new(Refused {
@@ -565,7 +575,15 @@ mod tests {
     }
 
     fn checks() -> Checks {
-        Checks { on: true, most: 4, running: VecDeque::new(), held: Vec::new(), refused: HashMap::new(), cancel: Arc::new(CheckCancel::new()) }
+        Checks {
+            on: true,
+            most: 4,
+            running: VecDeque::new(),
+            held: Vec::new(),
+            refused: HashMap::new(),
+            cancel: Arc::new(CheckCancel::new()),
+            pass: kernel::Stop::new(),
+        }
     }
 
     /// Only an exact checked shape is excluded before detaching can copy its native form.
@@ -840,5 +858,42 @@ mod tests {
     fn overlap_checks_are_capped_to_pool_size() {
         let c = Checks::new(kernel::Validation::EachFeature);
         assert!(c.most >= 1 && c.most <= MAX_OVERLAP_CHECKS, "most={} exceeds cap {}", c.most, MAX_OVERLAP_CHECKS);
+    }
+
+    /// A refusal stops the checks still running after it, whose results it drops (they used to
+    /// run to their end): one detached before the refusal is stopped, one detached after it runs.
+    /// The refusal and what is stored are as before.
+    #[test]
+    fn a_refusal_stops_the_checks_after_it() {
+        let (cache, kept) = (Mutex::new(EvalCache::default()), KeptSlot(None));
+        let body = kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(2.0, 2.0, 2.0)).unwrap();
+        let after = ModelState { bodies: vec![ModelBody::new("Part".into(), body, 1)], ..ModelState::default() };
+        let _scope = super::super::EvalValidationGuard::new(kernel::Validation::EachFeature);
+        let mut c = checks();
+        assert!(c.start(0, 100, 10, saved(), failure(), later(Err(KernelError::Failed("refused".into())))).is_ok());
+        // Feature 1's check, detached while feature 0's runs: it runs once the refusal is settled.
+        let detached = c.detach(&ModelState::default(), &after).unwrap();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (found, seen) = std::sync::mpsc::channel();
+        let check = move || {
+            let _ = wait.recv();
+            let r = super::super::run_kept(detached, Vec::new());
+            let _ = found.send(r.clone());
+            r
+        };
+        assert!(c.start(1, 101, 11, saved(), failure(), check).is_ok());
+        c.store(1, entry(11), &cache, &kept);
+        let Settlement::Refused(refused) = c.settle(true, &cache, &kept).expect("refused") else { panic!("refused") };
+        assert_eq!((refused.index, &refused.failure.error), (0, &KernelError::Failed("refused".into())));
+        assert!(!c.running() && cache.lock().unwrap().is_empty());
+        let _ = go.send(());
+        let stopped = seen.recv().unwrap();
+        assert!(stopped.as_ref().is_err_and(|e| e.to_string().contains("cancelled")), "{stopped:?}");
+        // The checks started after the refusal run to their end.
+        let again = c.detach(&ModelState::default(), &after).unwrap();
+        assert!(c.start(1, 101, 11, saved(), failure(), move || super::super::run_kept(again, Vec::new())).is_ok());
+        c.store(1, entry(11), &cache, &kept);
+        assert!(c.settle(true, &cache, &kept).is_none());
+        assert_eq!(cache.lock().unwrap().len(), 1);
     }
 }
