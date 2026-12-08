@@ -53,6 +53,43 @@ pub struct Body {
 static NO_TOPOLOGY: Topology =
     Topology { faces: Vec::new(), edges: Vec::new(), vertices: 0, material_regions: 0, shells: 0, face_shells: 0, shell_members: Vec::new() };
 
+/// Which kernel forms a body held at a point in time ([`Body::kernel_forms_snapshot`]): the stub
+/// keeps none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KernelFormMask;
+
+/// A body's kernel forms without the body ([`Body::kernel_forms`]). The stub keeps no form of its
+/// own, so there is nothing to let go; it tells whether the body is gone and whose forms these are.
+#[derive(Clone, Debug)]
+pub struct KernelForms(std::sync::Weak<dyn HeldBody>);
+
+impl KernelForms {
+    /// Lets the forms go: the stub keeps none.
+    pub fn release(&self) {}
+
+    /// Whether a form is kept now: never in the stub.
+    #[must_use]
+    pub fn held(&self) -> bool {
+        false
+    }
+
+    /// Whether the body, with every clone of it, is gone.
+    #[must_use]
+    pub fn gone(&self) -> bool {
+        self.0.strong_count() == 0
+    }
+
+    /// Has `count` go up whenever a form is kept again after it was let go: the stub keeps none,
+    /// so it never does.
+    pub fn tell(&self, _count: &Arc<std::sync::atomic::AtomicU64>) {}
+
+    /// Whether these are `body`'s forms.
+    #[must_use]
+    pub fn of(&self, body: &Body) -> bool {
+        std::ptr::addr_eq(self.0.as_ptr(), Arc::as_ptr(&body.0))
+    }
+}
+
 /// An edge's curve, as the kernel holding its body gives it.
 #[derive(Debug)]
 pub struct EdgeCurve(Box<dyn HeldCurve>);
@@ -208,6 +245,21 @@ impl Body {
 
     /// Drops the kernel forms kept for the body. The stub keeps none.
     pub fn release_kernel_form(&self) {}
+
+    /// Which kernel forms the body holds now: none in the stub.
+    #[must_use]
+    pub fn kernel_forms_snapshot(&self) -> KernelFormMask {
+        KernelFormMask
+    }
+
+    /// Releases the kernel forms made since `before`: the stub made none.
+    pub fn release_kernel_forms_since(&self, _before: KernelFormMask) {}
+
+    /// The body's kernel forms, to let go later without keeping the body ([`KernelForms`]).
+    #[must_use]
+    pub fn kernel_forms(&self) -> KernelForms {
+        KernelForms(Arc::downgrade(&self.0))
+    }
 
     /// Edges with polylines.
     ///
