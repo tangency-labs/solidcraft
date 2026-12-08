@@ -1,4 +1,5 @@
 //! Preview view breaks on supplied lines or save them on an open drawing's view.
+use cad_values::Vec2;
 use serde_json::Value;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::dimension::{Dimension, Resolved};
@@ -6,7 +7,6 @@ use solidcraft_doc::drawing::view::ViewBreaks;
 use solidcraft_doc::ids;
 use solidcraft_geom::drawing_break::{Band, BreakMap, MAX_BREAKS};
 use solidcraft_geom::drawing_view::{Scale, ViewFrame};
-use solidcraft_kernel::api::record::Vec2;
 
 use super::CommandSpec;
 use crate::params::bad;

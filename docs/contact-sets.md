@@ -36,6 +36,15 @@ along sampled face directions. This handles tilted thin plates while keeping cur
 practical to drive. It is not exact continuous collision detection: locally thin walls in
 a larger body, unsampled face directions and very small geometric details remain limitations.
 
+Flat parts are decided on their exact outlines instead of by intersecting their solids, which is
+much faster. A part is flat when every face is either square to one direction (at any number of
+levels) or a flat or cylindrical wall along it: plates, pins, shouldered pins, counterbored holes,
+pockets and bosses. A pair is checked this way wherever both parts are flat along the same
+direction, either way up. A countersink, a hole across the others or a part tilted out of the plane
+leaves the pair to its solids. A contact less than 0.00002 mm deep counts as touching. Flat parts
+come to rest just short of contact: within two millionths of the largest part's size, and never
+more than 0.002 mm.
+
 When a motion or assembly exceeds the sampling, geometry or collision-work budget, the
 command returns an error and restores the document. Use smaller drive increments or a
 smaller contact set. Mesh bodies in contact sets are currently rejected for swept driving.

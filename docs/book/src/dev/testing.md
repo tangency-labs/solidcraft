@@ -7,6 +7,12 @@ matrix sample to the merge queue (`SOLIDCRAFT_TEST_HEAVY=1` runs them), and it b
 shared crate on its own only when the change can affect it, without running its tests there
 (the workspace's test run runs them; `cargo xtask shared` runs them on their own).
 
+It numbers each step as it starts and times it as it ends (`ci: [7/17] clippy -D warnings: ok in
+3m12s`), counting only the steps this run makes, and a failure names its step.
+`--status-file PATH` also keeps one line of JSON about the current step in that file
+(`{"step":7,"total":17,"name":"clippy -D warnings","state":"running","seconds":0}`; the state is
+`running`, `ok` or `failed`), for a script or an agent that watches a long run.
+
 Clippy builds in a target directory of its own (`target/clippy`), so it and the test build don't
 rebuild each other's crates.
 
@@ -48,7 +54,7 @@ not show that those pass.
 |---|---|---|
 | Unit and engine tests | next to the code, `*_tests.rs` | measured results: volume, area, topology counts against derived values |
 | Hostile input | `hostile_params_never_panic`, `crates/engine/src/tests.rs` | every command × every documented parameter × junk values: errors, never panics |
-| Sketch fuzz | `crates/engine/src/cmd/sketch_fuzz_tests.rs` | random sketches through the solver and profile finder |
+| Sketch fuzz | `crates/engine/tests/unit/cmd/sketch_fuzz_tests.rs` | random sketches through the solver and profile finder |
 | UI scenarios | `crates/ui-egui/tests/scenarios/*.json` | the real app, headless: clicks, keys, drags, assertions |
 | Layout tests | `crates/ui-egui/tests/ui_layout.rs`, `window_widths.rs` | panels and dialogs at every window width |
 | Design-file corpus | `apps/solidcraft-cli/tests/corpus` | every saved file version still opens and evaluates the same |

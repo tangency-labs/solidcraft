@@ -553,7 +553,7 @@ pub(crate) fn host_uniforms(
     const HALF_HEIGHT: f64 = 0.5;
     let (right, up, back) = cam.basis();
     let aspect = f64::from(size[0]) / f64::from(size[1].max(1));
-    let axis = |v: solidcore_record::Vec3, by: f64| [(v.x * by) as f32, (v.y * by) as f32, (v.z * by) as f32, 0.0];
+    let axis = |v: cad_values::Vec3, by: f64| [(v.x * by) as f32, (v.y * by) as f32, (v.z * by) as f32, 0.0];
     let dark = egui::Rgba::from(t.viewport_bottom).intensity() < 0.25;
     let mut f: Vec<f32> = vec![size[0] as f32, size[1] as f32, time, scale];
     f.extend(axis(right, HALF_HEIGHT * aspect));

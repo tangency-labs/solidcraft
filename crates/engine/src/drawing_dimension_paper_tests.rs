@@ -1,4 +1,4 @@
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_doc::drawing::dimension::{Member, ModelEdge, ModelFace, ModelPoint, Silhouette, Status};
 use solidcraft_doc::drawing::measure::{Measured, Reading, SilhouetteSide};
 use solidcraft_geom::Aabb2;
@@ -25,7 +25,14 @@ fn edge() -> ModelEdge {
 }
 
 fn corner() -> ModelPoint {
-    ModelPoint { body: "B".into(), origin_feature: 1, edges: vec!["e".into(), "f".into()], centre: false, end_of_first: None, path: Vec::new() }
+    ModelPoint::Body(solidcraft_doc::drawing::dimension::BodyPoint {
+        body: "B".into(),
+        origin_feature: 1,
+        edges: vec!["e".into(), "f".into()],
+        centre: false,
+        end_of_first: None,
+        path: Vec::new(),
+    })
 }
 
 fn face() -> ModelFace {
