@@ -4044,3 +4044,15 @@ fn disabling_a_placement_keeps_it_in_the_assembly_and_undoes() {
     }
     assert!(s.visibility.disabled_occurrences.is_empty(), "back to before the first Disable");
 }
+
+#[test]
+fn a_copy_of_a_suppressed_pattern_is_not_mirrored() {
+    let (mut s, _, _) = mirror_parts();
+    let r = run(&mut s, "solid.pattern.rectangular", json!({"components": ["Plate"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 20}));
+    run(&mut s, "timeline.suppress", json!({"feature": r["feature"], "suppressed": true}));
+    let copy = *s.doc.inactive_pattern_occurrences().iter().next().unwrap();
+    let count = s.doc.occurrences.len();
+    let e = s.execute("component.mirror", &json!({"components": [copy.to_string()], "plane": "YZ"})).unwrap_err();
+    assert!(e.to_string().contains("suppressed"), "{e}");
+    assert_eq!(s.doc.occurrences.len(), count);
+}

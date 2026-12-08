@@ -66,6 +66,9 @@ pub(crate) fn mirror(s: &mut Session, p: &Value, cmd: &str, frame: u64) -> Resul
     let mut sources: Vec<u64> = Vec::new();
     for n in &names {
         let id = source_occurrence(s, n).ok_or_else(|| bad(cmd, format!("no component or occurrence `{n}`")))?;
+        if s.doc.inactive_pattern_occurrences().contains(&id) {
+            return Err(bad(cmd, format!("`{n}` is a copy of a suppressed or rolled-back pattern")));
+        }
         if !sources.contains(&id) {
             sources.push(id);
         }

@@ -2383,7 +2383,7 @@ pub struct MoveSketchesResult {
 #[schemars(deny_unknown_fields)]
 pub struct MirrorComponentsParams {
     /// What to mirror: occurrence names (`Bracket:2`) or ids, or component names or ids (their
-    /// first occurrence). Not the design's root.
+    /// first occurrence), each as text (an id as `"17"`). Not the design's root.
     pub components: StringList,
     /// The mirror plane, in world coordinates: XY, XZ, YZ (or Top, Front, Right), a construction
     /// plane's name or id (followed when it changes), `{origin, normal}` or

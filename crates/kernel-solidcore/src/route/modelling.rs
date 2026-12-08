@@ -297,6 +297,13 @@ fn revolved(plane: &Plane, regions: &[Region2], origin: Vec2, dir: Vec2, angle: 
     }
 }
 
+/// Whether the material of the solids `parts`, placed in one frame, is its own mirror image in
+/// the plane through `origin` square to `normal` ([`Modelling::mirror_symmetric`]): `None` where
+/// the kernel does not decide it.
+pub fn mirror_symmetric(parts: &[&Body], origin: Vec3, normal: Vec3) -> Result<Option<bool>> {
+    Solidcore.mirror_symmetric(parts, origin, normal)
+}
+
 /// Boolean of two bodies. The result may be empty (`Ok(None)`) for a cut that removes
 /// everything or an intersection of disjoint bodies. The result carries its exact history
 /// ([`Body::history`]) over the operands `[a, b]` where the kernel reports it.

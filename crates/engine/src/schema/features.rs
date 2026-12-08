@@ -1158,8 +1158,8 @@ pub struct MirrorParams {
     /// Omit to resolve placements from `bodies` names.
     #[serde(default)]
     pub placements: Option<Vec<Vec<u64>>>,
-    /// Whole components to mirror: occurrence or component names or ids. Not with `features`,
-    /// `bodies` or what only those take. The plane is then read in the active component's frame.
+    /// Whole components to mirror: occurrence or component names or ids, each as text (an id as
+    /// `"17"`). Not with `features`, `bodies` or what only those take. The plane is then read in the active component's frame.
     #[serde(default)]
     pub components: Option<StringList>,
     /// With `components`: `instance` (the same part, the default) or `opposite_hand` (a new

@@ -559,6 +559,7 @@ pub use route::loft_to_point_with_rails;
 pub use route::loft_with_rails;
 pub use route::loft_with_rails_joined;
 pub use route::loft_with_rails_shaped;
+pub use route::mirror_symmetric;
 pub use route::offset_faces;
 pub use route::query;
 pub use route::revolve;

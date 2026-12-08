@@ -14,7 +14,7 @@
 use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::{Body, PointClass};
+use solidcraft_kernel::Body;
 
 use crate::{DocError, Document, Mat, ModelState, PlaneRef, Result};
 
@@ -130,31 +130,18 @@ pub fn follow(doc: &Document, st: Option<&ModelState>) -> (Vec<(u64, Mat)>, Vec<
 /// those of the components inside it, each with where it stands in the component's own frame.
 #[derive(Default)]
 pub struct ComponentShape<'a> {
-    parts: Vec<ShapePart<'a>>,
-}
-
-struct ShapePart<'a> {
-    body: &'a Body,
-    /// The body's frame to the component's.
-    at: Mat,
-    /// The component's frame to the body's.
-    back: Mat,
+    /// Each body with its frame to the component's.
+    parts: Vec<(&'a Body, Mat)>,
 }
 
 /// The most bodies a component's shape gathers.
 const MAX_SHAPE_BODIES: usize = 10_000;
-/// The most points [`symmetric_about`] reflects (vertices and points along edges).
-const MAX_SAMPLES: usize = 256;
 
 impl<'a> ComponentShape<'a> {
     /// The shape of `parts`: bodies, each with its frame to the component's. A body placed by a
     /// singular matrix is left out.
     pub fn new(parts: impl IntoIterator<Item = (&'a Body, Mat)>) -> Self {
-        let parts = parts
-            .into_iter()
-            .take(MAX_SHAPE_BODIES)
-            .filter_map(|(body, at)| crate::mat_inverse(&at).map(|back| ShapePart { body, at, back }))
-            .collect();
+        let parts = parts.into_iter().take(MAX_SHAPE_BODIES).filter(|(_, at)| crate::mat_inverse(at).is_some()).collect();
         Self { parts }
     }
 
@@ -163,82 +150,22 @@ impl<'a> ComponentShape<'a> {
         self.parts.is_empty()
     }
 
-    /// The box of the shape in the component's frame: each body's exact box, placed.
+    /// Each body placed in the component's frame, by the kernel.
+    fn placed(&self) -> Option<Vec<Body>> {
+        self.parts.iter().map(|(body, at)| solidcraft_kernel::transform_matrix(body, *at).ok()).collect()
+    }
+
+    /// The box of the shape in the component's frame: each placed body's exact box.
     fn bounds(&self) -> Option<(Vec3, Vec3)> {
         let mut out: Option<(Vec3, Vec3)> = None;
-        for part in &self.parts {
-            let b = part.body.exact_bounds().unwrap_or_else(|_| part.body.outline_bounds());
+        for body in self.placed()? {
+            let b = body.exact_bounds().unwrap_or_else(|_| body.outline_bounds());
             if !(b.min.is_finite() && b.max.is_finite()) || b.min.x > b.max.x || b.min.y > b.max.y || b.min.z > b.max.z {
                 continue;
             }
-            for k in 0..8 {
-                let corner = Vec3::new(
-                    if k & 1 == 0 { b.min.x } else { b.max.x },
-                    if k & 2 == 0 { b.min.y } else { b.max.y },
-                    if k & 4 == 0 { b.min.z } else { b.max.z },
-                );
-                let p = crate::apply_point(&part.at, corner);
-                out = Some(out.map_or((p, p), |(lo, hi)| (lo.min(p), hi.max(p))));
-            }
+            out = Some(out.map_or((b.min, b.max), |(lo, hi)| (lo.min(b.min), hi.max(b.max))));
         }
         out
-    }
-
-    /// Where `p` (in the component's frame) lies against the shape: inside when inside a body,
-    /// else on the boundary when on one, else outside. `None` when a body cannot tell.
-    fn class(&self, p: Vec3) -> Option<PointClass> {
-        let mut on = false;
-        for part in &self.parts {
-            match part.body.classify_point(crate::apply_point(&part.back, p)).ok()? {
-                PointClass::Inside => return Some(PointClass::Inside),
-                PointClass::OnBoundary => on = true,
-                PointClass::Outside => {}
-            }
-        }
-        Some(if on { PointClass::OnBoundary } else { PointClass::Outside })
-    }
-
-    /// Whether `p` lies within `tol` of the shape's boundary: on it, or with material on one
-    /// side of it and none on another within `tol`.
-    fn near_boundary(&self, p: Vec3, tol: f64) -> bool {
-        let (mut inside, mut outside) = (false, false);
-        let probes = [Vec3::ZERO, Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z];
-        for d in probes {
-            match self.class(p + d * tol) {
-                Some(PointClass::OnBoundary) => return true,
-                Some(PointClass::Inside) => inside = true,
-                Some(PointClass::Outside) => outside = true,
-                None => return false,
-            }
-            if inside && outside {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Points on the shape's boundary, in the component's frame: its bodies' vertices and points
-    /// along their edges' curves (a sample of them on a big shape).
-    fn samples(&self) -> Vec<Vec3> {
-        let mut out = Vec::new();
-        for part in &self.parts {
-            let record = part.body.record();
-            out.extend(record.vertices.iter().map(|v| {
-                let [x, y, z] = v.point;
-                crate::apply_point(&part.at, Vec3::new(x, y, z))
-            }));
-            for e in &record.edges {
-                let Ok(curve) = solidcraft_geom::brep::eval::CurveEval::new(e.parameters()) else { continue };
-                let [t0, t1] = e.interval;
-                for f in [0.25, 0.5, 0.75] {
-                    if let Some(p) = curve.point(t0 + (t1 - t0) * f) {
-                        out.push(crate::apply_point(&part.at, p));
-                    }
-                }
-            }
-        }
-        let step = (out.len() / MAX_SAMPLES).max(1);
-        out.into_iter().step_by(step).filter(|p| p.is_finite()).collect()
     }
 }
 
@@ -275,35 +202,12 @@ pub fn mid_plane(shape: &ComponentShape, axis: usize) -> Option<Plane> {
     Plane::from_normal(c, n)
 }
 
-/// Whether the part `shape` shows is its own mirror image in `pl`, decided on its exact faces
-/// and edges: every reflected vertex and edge point (a sample of them on a big part) lies on its
-/// boundary, and a grid of points through its box is in its material exactly where the
-/// reflected points are.
+/// Whether the part `shape` shows is its own mirror image in `pl`, as the kernel decides on its
+/// exact faces and edges. A shape the kernel cannot decide (a mesh body) is not.
 pub fn symmetric_about(shape: &ComponentShape, pl: &Plane) -> bool {
-    let Some((lo, hi)) = shape.bounds() else { return false };
-    let size = (hi - lo).len();
-    if !(size.is_finite() && size > 0.0) {
-        return false;
-    }
-    let tol = (size * 1e-5).max(1e-6);
-    let m = reflection(pl);
-    let on_boundary = shape.samples().into_iter().all(|p| {
-        let q = crate::apply_point(&m, p);
-        shape.class(q) == Some(PointClass::OnBoundary) || shape.near_boundary(q, tol)
-    });
-    if !on_boundary {
-        return false;
-    }
-    const STEPS: usize = 4;
-    let at = |k: usize, lo: f64, hi: f64| lo + (hi - lo) * (k as f64 + 0.5) / STEPS as f64;
-    (0..STEPS * STEPS * STEPS).all(|k| {
-        let p = Vec3::new(at(k % STEPS, lo.x, hi.x), at(k / STEPS % STEPS, lo.y, hi.y), at(k / (STEPS * STEPS), lo.z, hi.z));
-        match (shape.class(p), shape.class(crate::apply_point(&m, p))) {
-            (Some(PointClass::OnBoundary), Some(_)) | (Some(_), Some(PointClass::OnBoundary)) => true,
-            (Some(a), Some(b)) => a == b,
-            _ => false,
-        }
-    })
+    let Some(placed) = shape.placed() else { return false };
+    let parts: Vec<&Body> = placed.iter().collect();
+    !parts.is_empty() && solidcraft_kernel::mirror_symmetric(&parts, pl.origin, pl.normal()).ok().flatten() == Some(true)
 }
 
 #[cfg(test)]
@@ -348,6 +252,24 @@ mod tests {
         assert!(!symmetric_about(&l, &mid_plane(&l, 0).unwrap()));
         assert!(symmetric_about(&l, &mid_plane(&l, 1).unwrap()));
         assert!(!symmetric_about(&l, &mid_plane(&l, 2).unwrap()));
+        // A body wholly inside another, off centre, changes nothing the part shows.
+        let nested = [block(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)), block(Vec3::new(1.0, 2.0, 3.0), Vec3::new(4.0, 5.0, 6.0))];
+        let nested = shape(&nested);
+        for axis in 0..3 {
+            assert!(symmetric_about(&nested, &mid_plane(&nested, axis).unwrap()), "nested, axis {axis}");
+        }
+        // A small off-centre hole, far finer than any sampling, breaks the symmetry across it.
+        let drilled = solidcraft_kernel::boolean(
+            &block(Vec3::new(0.0, 0.0, 0.0), Vec3::new(100.0, 100.0, 10.0)),
+            &block(Vec3::new(31.0, 49.95, -1.0), Vec3::new(31.1, 50.05, 11.0)),
+            solidcraft_kernel::BoolOp::Cut,
+        )
+        .unwrap()
+        .unwrap();
+        let drilled = [drilled];
+        let drilled = shape(&drilled);
+        assert!(!symmetric_about(&drilled, &mid_plane(&drilled, 0).unwrap()));
+        assert!(symmetric_about(&drilled, &mid_plane(&drilled, 1).unwrap()));
         assert!(!symmetric_about(&ComponentShape::default(), &Plane::XY));
         assert!(mid_plane(&ComponentShape::default(), 0).is_none());
     }
