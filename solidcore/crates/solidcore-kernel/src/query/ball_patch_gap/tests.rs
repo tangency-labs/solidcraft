@@ -3,6 +3,7 @@
 //! caller fuel spent when declined.
 
 use super::*;
+use crate::curve::curve::Curve;
 use crate::error::SolidError;
 use crate::geom::extent1d::Extent1d;
 use crate::kernel::CancelToken;
@@ -361,8 +362,8 @@ fn a_declined_closed_bound_spends_none_of_the_callers_fuel() {
     assert!(alone.is_some_and(|g| g >= 1.9e-6), "{alone:?}");
     // `curve_face_gap_bound` enters `curve_face_gap_bound_within_counted`, which adds 1 outer
     // `check_cancelled` poll before calling `ball_patch_gap_bound` and `bisected_face_gap_bound`.
-    // Because `ball_patch_gap_bound` uses `real_cancel_view()`, it spends 0 caller fuel when
-    // declined, so `polls + 1` is exact.
+    // Because `ball_patch_gap_bound` runs on `optional_proof_view` (`observation_only`), it
+    // spends 0 caller fuel when declined, so `polls + 1` is exact.
     let (mut k, b, f) = octant_sheet();
     k.set_cancel_token(CancelToken::with_fuel(polls + 1));
     let gap = curve_face_gap_bound(&k, &b, (&curve, &whole), f, TOL, target).unwrap();

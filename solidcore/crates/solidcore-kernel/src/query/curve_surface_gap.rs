@@ -4561,9 +4561,9 @@ pub(super) fn bezier_chain(k: &[f64], p: usize, n: usize) -> bool {
     first == p + 1 && last == p + 1 && interior.iter().all(|&(_, m)| m == p)
 }
 
-/// Not upstream (#22930, #21124): the largest degree of the difference [`composed_trim_gap_bound`]
-/// and `query::ball_patch_gap` compose (their work grows with the square of it).
-pub(super) const COMPOSED_MAX_DEGREE: usize = 40;
+/// Not upstream (#22930): the largest degree of the difference [`composed_trim_gap_bound`]
+/// composes (its work grows with the square of it).
+const COMPOSED_MAX_DEGREE: usize = 32;
 
 /// Not upstream (#22930): the third case of [`structured_trim_gap_bound_as`], a bound at equal
 /// parameters, `max |C(s) - S(W(s))|` over `range` (with `ψ` the identity, also one of the
@@ -5089,12 +5089,16 @@ fn patch_speeds(
     (lu.is_finite() && lv.is_finite()).then_some((lu, lv))
 }
 
-/// Pascal's triangle up to [`COMPOSED_MAX_DEGREE`] (0 past each row's end), made once. Each
+/// Largest binomial row stored in [`BINOMIALS`]: [`composed_trim_gap_bound`] stops at
+/// [`COMPOSED_MAX_DEGREE`] (`32`), while `query::ball_patch_gap` composes up to `40`.
+pub(super) const BINOMIAL_MAX_DEGREE: usize = 40;
+
+/// Pascal's triangle up to [`BINOMIAL_MAX_DEGREE`] (0 past each row's end), made once. Each
 /// `C(n, k)` is the product `Π_{i=1..k} (n - k + i) / i` in integers: after `i` factors it is
 /// `C(n - k + i, i)`, so each division is exact, and the largest value before one,
 /// `i C(n - k + i, i)`, is at most `40 C(40, 20)` (`~5.5e12`), far below `2^53` (each is exact as
 /// an `f64`).
-static BINOMIALS: std::sync::LazyLock<[[f64; COMPOSED_MAX_DEGREE + 1]; COMPOSED_MAX_DEGREE + 1]> =
+static BINOMIALS: std::sync::LazyLock<[[f64; BINOMIAL_MAX_DEGREE + 1]; BINOMIAL_MAX_DEGREE + 1]> =
     std::sync::LazyLock::new(|| {
         core::array::from_fn(|n| {
             core::array::from_fn(|k| {
@@ -5106,7 +5110,7 @@ static BINOMIALS: std::sync::LazyLock<[[f64; COMPOSED_MAX_DEGREE + 1]; COMPOSED_
         })
     });
 
-/// `C(n, k)`, exactly; `None` past [`COMPOSED_MAX_DEGREE`] or for `k > n`.
+/// `C(n, k)`, exactly; `None` past [`BINOMIAL_MAX_DEGREE`] or for `k > n`.
 pub(super) fn binomial(n: usize, k: usize) -> Option<f64> {
     if k > n {
         return None;

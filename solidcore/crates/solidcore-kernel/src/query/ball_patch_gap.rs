@@ -56,21 +56,19 @@
 //! Deviations: no recursion (an explicit stack, depth-bounded by [`MAX_DEPTH`]).
 
 use super::curve_surface_gap::{
-    bezier_chain, binomial, composed_piece_bound, split_bezier, COMPOSED_MAX_DEGREE,
+    bezier_chain, binomial, composed_piece_bound, split_bezier, BINOMIAL_MAX_DEGREE,
 };
 use crate::blend::fillet_section::certificate::NurbsCurve;
 use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::station::Nurbs;
-use crate::curve::curve::Curve;
-use crate::error::ignored;
+use crate::error::SolidError;
+use crate::geom::context::ProofWork;
 use crate::geom::extent2d::Extent2d;
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::Point2;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::math::{NOW, NOZ};
-use crate::surface::surface::p4::NoObject;
-use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::Result;
 
@@ -79,6 +77,13 @@ const OP: &str = "query::ball_patch_gap";
 
 /// The degree of the witness `psi` on each piece.
 const WITNESS_DEGREE: usize = 5;
+
+/// Largest composed degree bounded for a ball patch (`WITNESS_DEGREE * (p + q) + d`):
+/// `ball_triangle_patch` builds a degree `(4, 2)` patch (`p + q = 6`), so with a degree-5
+/// witness a quadratic arc reaches `32` and a cubic B-spline rail reaches `33` (and higher-
+/// degree curves up to degree `10` stay within `40`), while `(2, 2)` `sphere_zone` patches
+/// reach `22`–`23`.
+const BALL_PATCH_MAX_DEGREE: usize = BINOMIAL_MAX_DEGREE;
 
 /// The deepest halving of a curve segment.
 const MAX_DEPTH: u32 = 4;
@@ -91,11 +96,245 @@ const MAX_PIECES: usize = 64;
 /// it, and its control points' indices.
 type Side = (bool, f64, Vec<(usize, usize)>);
 
-/// A curve piece's homogeneous Bezier points, its parameter range and depth.
+/// A curve piece's homogeneous Bezier points and depth.
 struct Piece {
     points: Vec<[Ivl; 4]>,
-    range: [f64; 2],
     depth: u32,
+}
+
+fn de_casteljau_1d(pts: &[[f64; 4]], s: f64) -> Option<([f64; 4], [f64; 4])> {
+    let n = pts.len();
+    if n == 0 {
+        return None;
+    }
+    if n == 1 {
+        return Some((*pts.first()?, [0.0; 4]));
+    }
+    let d = n - 1;
+    let om = 1.0 - s;
+    let mut work = pts.to_vec();
+    for len in (2..n).rev() {
+        for i in 0..len {
+            let [a0, a1, a2, a3] = *work.get(i)?;
+            let [b0, b1, b2, b3] = *work.get(i + 1)?;
+            let slot = work.get_mut(i)?;
+            *slot = [
+                om * a0 + s * b0,
+                om * a1 + s * b1,
+                om * a2 + s * b2,
+                om * a3 + s * b3,
+            ];
+        }
+    }
+    let [a0, a1, a2, a3] = *work.first()?;
+    let [b0, b1, b2, b3] = *work.get(1)?;
+    let deg = u32::try_from(d).ok().map(f64::from)?;
+    let val = [
+        om * a0 + s * b0,
+        om * a1 + s * b1,
+        om * a2 + s * b2,
+        om * a3 + s * b3,
+    ];
+    let der = [
+        deg * (b0 - a0),
+        deg * (b1 - a1),
+        deg * (b2 - a2),
+        deg * (b3 - a3),
+    ];
+    Some((val, der))
+}
+
+fn eval_curve_piece(points: &[[Ivl; 4]], s: f64) -> Option<[f64; 3]> {
+    let pts: Vec<[f64; 4]> = points
+        .iter()
+        .map(|p| [p[0].mid(), p[1].mid(), p[2].mid(), p[3].mid()])
+        .collect();
+    let (h, _) = de_casteljau_1d(&pts, s)?;
+    let w = h[3];
+    if !(w.is_finite() && w > 0.0) {
+        return None;
+    }
+    let p = [h[0] / w, h[1] / w, h[2] / w];
+    p.iter().all(|x| x.is_finite()).then_some(p)
+}
+
+fn eval_patch_and_derivs(
+    patch: &Patch<'_>,
+    u: f64,
+    v: f64,
+) -> Option<([f64; 3], [f64; 3], [f64; 3])> {
+    let du_span = patch.u[1] - patch.u[0];
+    let dv_span = patch.v[1] - patch.v[0];
+    if !(du_span > 0.0 && dv_span > 0.0) {
+        return None;
+    }
+    let su = ((u - patch.u[0]) / du_span).clamp(0.0, 1.0);
+    let sv = ((v - patch.v[0]) / dv_span).clamp(0.0, 1.0);
+    let mut row_val = Vec::with_capacity(patch.p + 1);
+    let mut row_dv = Vec::with_capacity(patch.p + 1);
+    let mut row = Vec::with_capacity(patch.q + 1);
+    for i in 0..=patch.p {
+        row.clear();
+        for j in 0..=patch.q {
+            let at = i.checked_mul(patch.nv)?.checked_add(j)?;
+            let slice = patch.pw.get(4 * at..4 * at + 4)?;
+            row.push([
+                *slice.first()?,
+                *slice.get(1)?,
+                *slice.get(2)?,
+                *slice.get(3)?,
+            ]);
+        }
+        let (hv, hdv) = de_casteljau_1d(&row, sv)?;
+        row_val.push(hv);
+        row_dv.push(hdv);
+    }
+    let (h, h_su) = de_casteljau_1d(&row_val, su)?;
+    let (h_sv, _) = de_casteljau_1d(&row_dv, su)?;
+    let w = h[3];
+    if !(w.is_finite() && w > 0.0) {
+        return None;
+    }
+    let s = [h[0] / w, h[1] / w, h[2] / w];
+    let s_u = [
+        (h_su[0] - h_su[3] * s[0]) / (w * du_span),
+        (h_su[1] - h_su[3] * s[1]) / (w * du_span),
+        (h_su[2] - h_su[3] * s[2]) / (w * du_span),
+    ];
+    let s_v = [
+        (h_sv[0] - h_sv[3] * s[0]) / (w * dv_span),
+        (h_sv[1] - h_sv[3] * s[1]) / (w * dv_span),
+        (h_sv[2] - h_sv[3] * s[2]) / (w * dv_span),
+    ];
+    (s.iter().all(|x| x.is_finite())
+        && s_u.iter().all(|x| x.is_finite())
+        && s_v.iter().all(|x| x.is_finite()))
+    .then_some((s, s_u, s_v))
+}
+
+fn dot3_arr(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn sub3_arr(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn drop_on_patch(
+    patch: &Patch<'_>,
+    win_u: [f64; 2],
+    win_v: [f64; 2],
+    target: [f64; 3],
+    guess: Option<Point2>,
+) -> Option<Point2> {
+    let du_win = win_u[1] - win_u[0];
+    let dv_win = win_v[1] - win_v[0];
+    let mut best_u = 0.5 * (win_u[0] + win_u[1]);
+    let mut best_v = 0.5 * (win_v[0] + win_v[1]);
+    let mut best_d2 = f64::INFINITY;
+    if let Some(g) = guess {
+        let gu = g.x.clamp(win_u[0], win_u[1]);
+        let gv = g.y.clamp(win_v[0], win_v[1]);
+        if let Some((p, _, _)) = eval_patch_and_derivs(patch, gu, gv) {
+            let r = sub3_arr(target, p);
+            let d2 = dot3_arr(r, r);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_u = gu;
+                best_v = gv;
+            }
+        }
+    }
+    for iu in 0..=8_u32 {
+        let u = win_u[0] + (f64::from(iu) / 8.0) * du_win;
+        for iv in 0..=8_u32 {
+            let v = win_v[0] + (f64::from(iv) / 8.0) * dv_win;
+            if let Some((p, _, _)) = eval_patch_and_derivs(patch, u, v) {
+                let r = sub3_arr(target, p);
+                let d2 = dot3_arr(r, r);
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_u = u;
+                    best_v = v;
+                }
+            }
+        }
+    }
+    if !best_d2.is_finite() {
+        return None;
+    }
+    let eps_u = 1.0e-12 * du_win;
+    let eps_v = 1.0e-12 * dv_win;
+    let (mut u, mut v, mut d2) = (best_u, best_v, best_d2);
+    for _ in 0..32 {
+        let Some((s, su, sv)) = eval_patch_and_derivs(patch, u, v) else {
+            break;
+        };
+        let r = sub3_arr(target, s);
+        let gu = dot3_arr(su, r);
+        let gv = dot3_arr(sv, r);
+        let auu = dot3_arr(su, su);
+        let auv = dot3_arr(su, sv);
+        let avv = dot3_arr(sv, sv);
+        let reg = 1.0e-14 * (auu + avv + 1.0);
+        // Only lock a boundary direction if its gradient is strictly nonzero and pushes outward;
+        // at a collapsed pole (`su == 0` or `sv == 0`) the coordinate stays unlocked.
+        let u_locked = (u <= win_u[0] + eps_u && gu < 0.0) || (u >= win_u[1] - eps_u && gu > 0.0);
+        let v_locked = (v <= win_v[0] + eps_v && gv < 0.0) || (v >= win_v[1] - eps_v && gv > 0.0);
+        if u_locked && v_locked {
+            break;
+        }
+        let (du, dv) = if u_locked {
+            (0.0, gv / (avv + reg))
+        } else if v_locked {
+            (gu / (auu + reg), 0.0)
+        } else {
+            let a00 = auu + reg;
+            let a11 = avv + reg;
+            let det = a00 * a11 - auv * auv;
+            if det.abs() > 1.0e-28 * (a00 * a11 + 1.0) {
+                ((a11 * gu - auv * gv) / det, (a00 * gv - auv * gu) / det)
+            } else {
+                (gu / a00, gv / a11)
+            }
+        };
+        let mut try_step = |step_u: f64, step_v: f64, max_halves: usize| -> bool {
+            if !(step_u.is_finite() && step_v.is_finite()) {
+                return false;
+            }
+            let mut alpha = 1.0;
+            for _ in 0..max_halves {
+                let nu = (u + alpha * step_u).clamp(win_u[0], win_u[1]);
+                let nv = (v + alpha * step_v).clamp(win_v[0], win_v[1]);
+                if (nu - u).abs() <= 1.0e-15 * du_win && (nv - v).abs() <= 1.0e-15 * dv_win {
+                    break;
+                }
+                if let Some((np, _, _)) = eval_patch_and_derivs(patch, nu, nv) {
+                    let nr = sub3_arr(target, np);
+                    let nd2 = dot3_arr(nr, nr);
+                    if nd2 < d2 {
+                        u = nu;
+                        v = nv;
+                        d2 = nd2;
+                        return true;
+                    }
+                }
+                alpha *= 0.5;
+            }
+            false
+        };
+        if !try_step(du, dv, 12) {
+            // Projected steepest-descent fallback: guaranteed descent on box constraints even when
+            // boundary clamping misaligned the 2x2 Gauss-Newton step.
+            let scale = 1.0 / (auu + avv + reg);
+            let sd_u = if u_locked { 0.0 } else { gu * scale };
+            let sd_v = if v_locked { 0.0 } else { gv * scale };
+            if !try_step(sd_u, sd_v, 24) {
+                break;
+            }
+        }
+    }
+    Some(Point2::new(u, v))
 }
 
 /// The patch as one rational Bezier patch: degrees, parameter box, homogeneous points `(x w,
@@ -308,9 +547,9 @@ fn stored_curve(c: &BSplineCurve) -> Option<NurbsCurve> {
 /// the structure is not met or the bound is not reached within the pieces allowed (the caller
 /// bisects then).
 ///
-/// Its polls see a real cancellation ([`crate::kernel::CancelToken::cancel`]) and spend none of
-/// a fuel budget ([`crate::kernel::CancelToken::with_fuel`]): it is a shortcut the caller may
-/// decline to bisect, and a decline leaves the bisection the fuel it had.
+/// Runs on [`Kernel::optional_proof_view`] with a [`ProofWork`] allowance, so polls see real
+/// cancellation without spending any of the caller's fuel budget: a decline leaves the bisection
+/// the fuel it had.
 ///
 /// # Errors
 ///
@@ -346,7 +585,7 @@ pub(super) fn ball_patch_gap_bound(
         (Some(&d0), Some(&d1)) if d0 <= lo && hi <= d1
     );
     if !inside
-        || degree > COMPOSED_MAX_DEGREE
+        || degree > BALL_PATCH_MAX_DEGREE
         || cn.pw.len() != 4 * cn.n
         || cn.n < cn.p + 1
         || (cn.n - 1).checked_rem(cn.p) != Some(0)
@@ -369,15 +608,6 @@ pub(super) fn ball_patch_gap_bound(
     if !bounds.iter().all(|x| x.is_finite()) {
         return Ok(none);
     }
-    // (polls that see a real cancellation only: a copy of the kernel whose token counts nothing)
-    let quiet;
-    let k = if k.cancel_token().is_some() {
-        quiet = k.real_cancel_view();
-        &quiet
-    } else {
-        k
-    };
-    let surface = surface.clone_for_evaluation()?;
     // (the witness lies in the face's part of the net's box: the gap to a face whose parameters
     // are a part of the net's is not the gap to the whole patch)
     let win_u = [
@@ -391,157 +621,154 @@ pub(super) fn ball_patch_gap_bound(
     if !(win_u[0] < win_u[1] && win_v[0] < win_v[1]) {
         return Ok(none);
     }
-    let domain = Extent2d::from_bounds(win_u[0], win_v[0], win_u[1], win_v[1]);
-    let evaluated = Curve::from(curve.clone_exact());
-    // (the nearest point of the curve's point at `t` from `guess`: only the witness' quality
-    // depends on it)
-    let drop_at = |t: f64, guess: Option<Point2>| -> Result<Option<Point2>> {
-        let Some(point) =
-            ignored(evaluated.evaluate(k, t, 0, true, false))?.and_then(|v| v.into_iter().next())
-        else {
+    // Polls see real cancellation on `optional_proof_view` metered by `ProofWork`, without spending
+    // the caller's fuel budget (`Curve::proved_together_with_work` pattern).
+    k.check_real_cancelled(OP)?;
+    let work = ProofWork::new(crate::prism::sheet::READ_WORK);
+    let mut pieces = 0_usize;
+    let result = (|| -> Result<Option<f64>> {
+        let Some(query) = k.optional_proof_view(&work) else {
             return Ok(None);
         };
-        let opts = DropPointOptions {
-            guess_uv: guess,
-            ..DropPointOptions::default()
-        };
-        let drop = ignored(surface.drop_point::<NoObject>(k, point, &domain, &opts))?;
-        Ok(drop.filter(|x| x.success).map(|x| x.result_uv))
-    };
-    let r = WITNESS_DEGREE;
-    let nodes: Vec<f64> = (0..=r)
-        .map(|i| 0.5 * (1.0 - det::cos(std::f64::consts::PI * (i as f64) / (r as f64))))
-        .collect();
-    let mut starts: Vec<f64> = Vec::new();
-    for &x in &cn.u {
-        if starts.last() != Some(&x) {
-            starts.push(x);
+        let r = WITNESS_DEGREE;
+        let nodes: Vec<f64> = (0..=r)
+            .map(|i| 0.5 * (1.0 - det::cos(std::f64::consts::PI * (i as f64) / (r as f64))))
+            .collect();
+        let mut starts: Vec<f64> = Vec::new();
+        for &x in &cn.u {
+            if starts.last() != Some(&x) {
+                starts.push(x);
+            }
         }
-    }
-    // the segments meeting `range`, counted before any is copied: past [`MAX_PIECES`] of them
-    // the proof cannot finish (each is one piece at least), and the caller bisects at once
-    let meets = |ends: &[f64]| matches!(ends, &[a, b] if a < hi && lo < b);
-    let mut roots = 0_usize;
-    for ends in starts.windows(2) {
-        k.check_cancelled(OP)?;
-        roots += usize::from(meets(ends));
-    }
-    if roots > MAX_PIECES {
-        return Ok(none);
-    }
-    // the segments meeting `range`, as pieces
-    let mut stack: Vec<Piece> = Vec::new();
-    for (j, ends) in starts.windows(2).enumerate() {
-        k.check_cancelled(OP)?;
-        let &[a, b] = ends else {
-            return Ok(none);
-        };
-        if !meets(ends) {
-            continue;
+        // the segments meeting `range`, counted before any is copied: past [`MAX_PIECES`] of them
+        // the proof cannot finish (each is one piece at least), and the caller bisects at once
+        let meets = |ends: &[f64]| matches!(ends, &[a, b] if a < hi && lo < b);
+        let mut roots = 0_usize;
+        for ends in starts.windows(2) {
+            query.check_cancelled(OP)?;
+            roots += usize::from(meets(ends));
         }
-        let mut points = Vec::new();
-        for i in 0..=cn.p {
-            let at = j * cn.p + i;
-            let Some(s) = cn.pw.get(4 * at..4 * at + 4) else {
-                return Ok(none);
-            };
-            let &[x, y, z, w] = s else {
-                return Ok(none);
-            };
-            points.push([x, y, z, w].map(Ivl::from));
+        if roots > MAX_PIECES {
+            return Ok(None);
         }
-        stack.push(Piece {
-            points,
-            range: [a, b],
-            depth: 0,
-        });
-    }
-    stack.reverse();
-    let patch_knots = [vec![patch.u[0], patch.u[1]], vec![patch.v[0], patch.v[1]]];
-    let mut worst = 0.0_f64;
-    let mut pieces = 0_usize;
-    while let Some(piece) = stack.pop() {
-        k.check_cancelled(OP)?;
-        if pieces >= MAX_PIECES {
-            return Ok((None, pieces));
+        // the segments meeting `range`, as pieces
+        let mut stack: Vec<Piece> = Vec::new();
+        for (j, ends) in starts.windows(2).enumerate() {
+            query.check_cancelled(OP)?;
+            if !meets(ends) {
+                continue;
+            }
+            let mut points = Vec::new();
+            for i in 0..=cn.p {
+                let at = j * cn.p + i;
+                let Some(s) = cn.pw.get(4 * at..4 * at + 4) else {
+                    return Ok(None);
+                };
+                let &[x, y, z, w] = s else {
+                    return Ok(None);
+                };
+                points.push([x, y, z, w].map(Ivl::from));
+            }
+            stack.push(Piece { points, depth: 0 });
         }
-        pieces += 1;
-        let [ta, tb] = piece.range;
-        // the witness: the nearest points at the nodes, a polynomial through them
-        let mut uvs: Vec<Point2> = Vec::new();
-        let mut guess = None;
-        let mut found = true;
-        for &s in &nodes {
-            let Some(uv) = drop_at(ta + s * (tb - ta), guess)? else {
-                found = false;
-                break;
-            };
-            guess = Some(uv);
-            uvs.push(uv);
-        }
-        if found {
-            free_collapsed_parameter(&patch, &mut uvs);
-        }
-        let bound = if found {
-            let us: Vec<f64> = uvs.iter().map(|w| w.x).collect();
-            let vs: Vec<f64> = uvs.iter().map(|w| w.y).collect();
-            match (interpolate(&nodes, &us), interpolate(&nodes, &vs)) {
-                (Some(cu), Some(cv)) => {
-                    // (polynomial trim with weights 1, clamped into the face window of the patch)
-                    let tw: Vec<[Ivl; 3]> = cu
-                        .iter()
-                        .zip(&cv)
-                        .map(|(&u, &v)| {
-                            [
-                                Ivl::from(u.clamp(win_u[0], win_u[1])),
-                                Ivl::from(v.clamp(win_v[0], win_v[1])),
-                                Ivl::from(1.0),
-                            ]
+        stack.reverse();
+        let patch_knots = [vec![patch.u[0], patch.u[1]], vec![patch.v[0], patch.v[1]]];
+        let mut worst = 0.0_f64;
+        while let Some(piece) = stack.pop() {
+            query.check_cancelled(OP)?;
+            if pieces >= MAX_PIECES {
+                return Ok(None);
+            }
+            pieces += 1;
+            // the witness: the nearest points at the nodes, a polynomial through them
+            let mut uvs: Vec<Point2> = Vec::new();
+            let mut guess = None;
+            let mut found = true;
+            for &s in &nodes {
+                query.check_cancelled(OP)?;
+                let Some(uv) = eval_curve_piece(&piece.points, s)
+                    .and_then(|target| drop_on_patch(&patch, win_u, win_v, target, guess))
+                else {
+                    found = false;
+                    break;
+                };
+                guess = Some(uv);
+                uvs.push(uv);
+            }
+            if found {
+                free_collapsed_parameter(&patch, &mut uvs);
+            }
+            let bound = if found {
+                let us: Vec<f64> = uvs.iter().map(|w| w.x).collect();
+                let vs: Vec<f64> = uvs.iter().map(|w| w.y).collect();
+                match (interpolate(&nodes, &us), interpolate(&nodes, &vs)) {
+                    (Some(cu), Some(cv)) => {
+                        // (polynomial trim with weights 1, clamped into the face window of the patch)
+                        let tw: Vec<[Ivl; 3]> = cu
+                            .iter()
+                            .zip(&cv)
+                            .map(|(&u, &v)| {
+                                [
+                                    Ivl::from(u.clamp(win_u[0], win_u[1])),
+                                    Ivl::from(v.clamp(win_v[0], win_v[1])),
+                                    Ivl::from(1.0),
+                                ]
+                            })
+                            .collect();
+                        let reference = piece.points.first().and_then(|first| {
+                            let w0 = first[3];
+                            let r = [
+                                (first[0] / w0).mid(),
+                                (first[1] / w0).mid(),
+                                (first[2] / w0).mid(),
+                            ];
+                            r.iter().all(|x| x.is_finite()).then(|| r.map(Ivl::from))
+                        });
+                        let mut cuts = 0_usize;
+                        reference.and_then(|r| {
+                            composed_piece_bound(
+                                &piece.points,
+                                tw,
+                                &net,
+                                &patch_knots,
+                                r,
+                                &mut cuts,
+                            )
                         })
-                        .collect();
-                    let reference = piece.points.first().and_then(|first| {
-                        let w0 = first[3];
-                        let r = [
-                            (first[0] / w0).mid(),
-                            (first[1] / w0).mid(),
-                            (first[2] / w0).mid(),
-                        ];
-                        r.iter().all(|x| x.is_finite()).then(|| r.map(Ivl::from))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            match bound {
+                Some(b) if b <= enough => worst = worst.max(b),
+                _ => {
+                    let hopeless = bound.is_some_and(|b| piece.depth >= 2 && b > 64.0 * enough);
+                    if piece.depth >= MAX_DEPTH || hopeless {
+                        return Ok(None);
+                    }
+                    let (left, right) = split_bezier(&piece.points, 0.5);
+                    stack.push(Piece {
+                        points: right,
+                        depth: piece.depth + 1,
                     });
-                    let mut cuts = 0_usize;
-                    reference.and_then(|r| {
-                        composed_piece_bound(&piece.points, tw, &net, &patch_knots, r, &mut cuts)
-                    })
+                    stack.push(Piece {
+                        points: left,
+                        depth: piece.depth + 1,
+                    });
                 }
-                _ => None,
-            }
-        } else {
-            None
-        };
-        match bound {
-            Some(b) if b <= enough => worst = worst.max(b),
-            _ => {
-                let hopeless = bound.is_some_and(|b| piece.depth >= 2 && b > 64.0 * enough);
-                if piece.depth >= MAX_DEPTH || hopeless {
-                    return Ok((None, pieces));
-                }
-                let (left, right) = split_bezier(&piece.points, 0.5);
-                let mid = 0.5 * (ta + tb);
-                stack.push(Piece {
-                    points: right,
-                    range: [mid, tb],
-                    depth: piece.depth + 1,
-                });
-                stack.push(Piece {
-                    points: left,
-                    range: [ta, mid],
-                    depth: piece.depth + 1,
-                });
             }
         }
+        Ok((worst <= enough && worst <= over && worst.is_finite()).then_some(worst))
+    })();
+    k.check_real_cancelled(OP)?;
+    match result {
+        Err(error @ SolidError::Cancelled { .. }) => Err(error),
+        _ if work.is_disabled() => Ok((None, pieces)),
+        Ok(answer) => Ok((answer, pieces)),
+        Err(error) => Err(error),
     }
-    let answer = (worst <= enough && worst <= over && worst.is_finite()).then_some(worst);
-    Ok((answer, pieces))
 }
 
 #[cfg(test)]
