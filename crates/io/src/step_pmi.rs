@@ -14,11 +14,12 @@
 //!   theoretical or auxiliary.
 //! - A datum on a Ø or R dimension that is written becomes part of that size: one size with
 //!   datum feature and its datum.
+//! - A distance's end projected from a model corner is written on that corner's `VERTEX_POINT`.
 //! - A datum or a frame on a model edge is written on that edge's `EDGE_CURVE`.
 //! - Not written yet, each listed with why: a frame on a dimension
 //!   that is not a Ø or R of a model circle, a projected zone, annotations on parts placed in an
 //!   assembly, frames naming a datum that is not written, frames the standard's grammar refuses,
-//!   an angle from the sketch's own axes, arc sweeps and other dimension kinds, distances from a circle's centre or a model corner, counts
+//!   an angle from the sketch's own axes, arc sweeps and other dimension kinds, distances from a circle's centre, counts
 //!   of like features, a basic dimension with a tolerance, and a fit between two classes.
 
 use solidcraft_doc::ModelBody;
@@ -27,7 +28,7 @@ use solidcraft_doc::model_ref::{ModelEdge, ModelFace};
 use solidcraft_geom::gdt::{Characteristic, MaterialModifier, ZoneShape};
 use solidcraft_kernel::{
     FaceSurface, PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier, PmiSize,
-    PmiTolerance, PmiToleranceKind, PmiZone, StepPmi,
+    PmiTolerance, PmiToleranceKind, PmiVertex, PmiZone, StepPmi,
 };
 use solidcraft_sketch::{Constraint, ConstraintKind, CurveKind, DimensionRole, DimensionTolerance, LinkSource, Sketch};
 
@@ -162,7 +163,7 @@ fn end_edge(bodies: &[&ModelBody], sketch: &Sketch, link: &str, curve: Option<us
             let index = curve.and_then(|c| sketch.link_curves(&link.id).iter().position(|x| *x == c));
             (body, *at, index.and_then(|i| link.curve_edges.get(i)).filter(|n| !n.is_empty()).cloned())
         }
-        LinkSource::Vertex { .. } => return Err("one of its ends is a model corner; PMI on corners is not written yet".into()),
+        LinkSource::Vertex { body, at } => return end_vertex(bodies, body, *at, link.vertex_name.as_deref()),
         _ => return Err("one of its ends is not on a model edge or face".into()),
     };
     let (index, b) = bodies.iter().enumerate().find(|(_, b)| b.name == *body).ok_or_else(|| format!("body `{body}` is not in the export"))?;
@@ -184,6 +185,20 @@ fn end_edge(bodies: &[&ModelBody], sketch: &Sketch, link: &str, curve: Option<us
         _ => return Err(format!("the edge of `{body}` one of its ends was projected from is not found by name")),
     };
     Ok(PmiItem::Edge(PmiEdge { body: index, edge }))
+}
+
+/// The model vertex a dimension's end was projected from: the one vertex with its persistent name,
+/// else the vertex at its saved point.
+fn end_vertex(bodies: &[&ModelBody], body: &str, at: cad_values::Vec3, name: Option<&str>) -> Result<PmiItem, String> {
+    let (index, b) = bodies.iter().enumerate().find(|(_, b)| b.name == body).ok_or_else(|| format!("body `{body}` is not in the export"))?;
+    let names = solidcraft_doc::naming::vertex_names(b);
+    let mut named = names.iter().enumerate().filter(|(_, n)| Some(n.as_str()) == name).map(|(i, _)| i);
+    let vertex = match (named.next(), named.next()) {
+        (Some(found), None) => found,
+        _ => solidcraft_doc::naming::vertex_index_at(b, at)
+            .ok_or_else(|| format!("no corner of `{body}` is found where one of its ends was projected from"))?,
+    };
+    Ok(PmiItem::Vertex(PmiVertex { body: index, vertex }))
 }
 
 /// A plane dimension as a STEP dimension: a Ø or R on the faces of its circle, or a distance or

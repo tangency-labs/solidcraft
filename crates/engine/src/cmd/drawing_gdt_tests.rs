@@ -767,8 +767,8 @@ fn step_export_with_pmi_writes_an_angle_between_two_model_edges() {
 
 /// RFC 0025 S3: `file.export_step {pmi: true}` writes plane dimensions as AP242 dimensions: the
 /// hole's Ø12 +0.1/-0.05 as a diameter size on its cylinder face, the 80 ±0.2 between the box's
-/// two side edges as a linear distance between those very edges, and lists a vertex-to-vertex
-/// height as not written. Then the Ø gets the class H7 and the 80 becomes basic: the class is a
+/// two side edges as a linear distance between those very edges, and the vertex-to-vertex height
+/// as a linear distance between the two corners' `VERTEX_POINT`s. Then the Ø gets the class H7 and the 80 becomes basic: the class is a
 /// limits-and-fits tolerance and the 80 is qualified as theoretical, with no tolerance.
 #[test]
 fn step_export_with_pmi_writes_plane_dimensions_on_their_faces_and_edges() {
@@ -803,10 +803,8 @@ fn step_export_with_pmi_writes_plane_dimensions_on_their_faces_and_edges() {
     let reply = run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
     let text = std::fs::read_to_string(&path).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
-    assert_eq!(reply["pmi"]["dimensions"].as_u64(), Some(2), "{reply}");
-    let not_written = reply["pmi"]["not_written"].as_array().unwrap();
-    assert_eq!(not_written.len(), 1, "{reply}");
-    assert!(not_written[0].as_str().unwrap().contains("corner"), "{reply}");
+    assert_eq!(reply["pmi"]["dimensions"].as_u64(), Some(3), "{reply}");
+    assert!(reply["pmi"].get("not_written").is_none(), "{reply}");
     let ex = solidcraft_kernel::api::record::step::p21::parse(&text).unwrap();
     let named = |kind: &str| ex.entities.iter().filter(|(_, e)| e.name() == kind).map(|(id, e)| (*id, e)).collect::<Vec<_>>();
     // The entity each shape aspect's usage identifies.
@@ -823,9 +821,11 @@ fn step_export_with_pmi_writes_plane_dimensions_on_their_faces_and_edges() {
     let faces = items(sizes[0].1.params()[0].as_ref_id().unwrap());
     assert!(!faces.is_empty() && faces.iter().all(|f| f == "ADVANCED_FACE"), "{faces:?}");
     let locations = named("DIMENSIONAL_LOCATION");
-    assert_eq!(locations.len(), 1, "{text}");
+    assert_eq!(locations.len(), 2, "{text}");
     for end in [2, 3] {
         assert_eq!(items(locations[0].1.params()[end].as_ref_id().unwrap()), ["EDGE_CURVE"], "{text}");
+        // The height is between the two corners it was projected from.
+        assert_eq!(items(locations[1].1.params()[end].as_ref_id().unwrap()), ["VERTEX_POINT"], "{text}");
     }
     // Each end is the vertical side edge it was projected from: x 0 and x 80 at y 0.
     let xs: Vec<f64> = [2, 3]
@@ -848,7 +848,7 @@ fn step_export_with_pmi_writes_plane_dimensions_on_their_faces_and_edges() {
     sorted.sort_by(f64::total_cmp);
     assert_eq!(sorted, [0.0, 80.0], "{xs:?}");
     // Limits: Ø12 -0.05/+0.1 and 80 -0.2/+0.2.
-    for (entity, count) in [("PLUS_MINUS_TOLERANCE(", 2), ("TOLERANCE_VALUE(", 2), ("SHAPE_DIMENSION_REPRESENTATION(", 2)] {
+    for (entity, count) in [("PLUS_MINUS_TOLERANCE(", 2), ("TOLERANCE_VALUE(", 2), ("SHAPE_DIMENSION_REPRESENTATION(", 3)] {
         assert_eq!(text.matches(entity).count(), count, "{entity}\n{text}");
     }
     for limit in ["LENGTH_MEASURE(-0.05)", "LENGTH_MEASURE(0.1)", "LENGTH_MEASURE(-0.2)", "LENGTH_MEASURE(0.2)"] {
@@ -862,7 +862,7 @@ fn step_export_with_pmi_writes_plane_dimensions_on_their_faces_and_edges() {
     let reply = run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
     let text = std::fs::read_to_string(&path).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
-    assert_eq!(reply["pmi"]["dimensions"].as_u64(), Some(2), "{reply}");
+    assert_eq!(reply["pmi"]["dimensions"].as_u64(), Some(3), "{reply}");
     assert!(text.contains("LIMITS_AND_FITS('H','hole','7','')"), "{text}");
     assert!(text.contains("DESCRIPTIVE_REPRESENTATION_ITEM('dimensional note','theoretical')"), "{text}");
     assert_eq!((text.matches("PLUS_MINUS_TOLERANCE(").count(), text.matches("TOLERANCE_VALUE(").count()), (1, 0), "{text}");
