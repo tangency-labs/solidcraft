@@ -26,7 +26,7 @@ use solidcore_record::brep::Brep;
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::api::brep_values::face_edges;
 use solidcraft_kernel::offset::{Surf, surf_of};
-use solidcraft_kernel::{BoolOp, Body, KernelError, Result, guard};
+use solidcraft_kernel::{Body, BoolOp, KernelError, Result, guard};
 
 /// Which way an emboss raises its profiles: along the sketch's normal (the default) or the face's.
 pub use crate::ops::emboss_direction::Direction as EmbossDirection;

@@ -376,11 +376,8 @@ fn emboss(s: &mut Session, p: &Value) -> Result<Value> {
         let at = solidcraft_feature_plastic::emboss::emboss_anchor(body, index, at).map_err(|e| bad(cmd, e.to_string()))?;
         // A pick on a tangent ring stands for the ring's face under the text, unless the emboss
         // stops at the edge of the face picked (#21423): that edge is the one it trims at.
-        let pick = if stop_at_edge {
-            RingPick::Keep
-        } else {
-            ring_face_under_text(s, sketch, &profiles, &placement, &depth, deboss, selected, index)?
-        };
+        let pick =
+            if stop_at_edge { RingPick::Keep } else { ring_face_under_text(s, sketch, &profiles, &placement, &depth, deboss, selected, index)? };
         let (index, at) = match pick {
             RingPick::Under(under, point) => (under, point),
             RingPick::Keep => (index, at),
