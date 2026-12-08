@@ -4949,7 +4949,7 @@ impl Session {
         let mut mapped = if outermost { frames::prepare_world_picks(self, spec.id, params)? } else { None };
         let _copy_context = outermost.then(|| frames::copy_context(spec.id, mapped.as_mut()));
         let params = mapped.as_ref().unwrap_or(params);
-        let journal_form = outermost && self.crash_journal && crash::enabled();
+        let journal_form = outermost && (self.crash_journal || compute_run.is_some()) && crash::enabled();
         let form_replay_before = journal_form.then(|| self.form_replay_revision()).flatten();
         if outermost {
             crash::command_begin(self, spec.id, given);
@@ -5296,7 +5296,7 @@ impl Session {
             // document, so the next command does not mistake that work for an outside edit
             // and discard the replay. Failed commands have restored their document by now.
             if let Some(run) = compute_run {
-                crash::compute_done(self, run, changed && failed.is_none());
+                crash::compute_done(self, run, changed, failed.is_none());
             }
             crash::command_done(self.crash_journal, changed, &before, &self.doc, (spec.id, given, seed), failed.map_or(Ok(()), Err));
         }

@@ -1053,12 +1053,12 @@ pub(crate) fn compute_begin(s: &mut Session, id: &str, params: &Value) -> Option
     if s.crash_journal {
         return None;
     }
-    let compute = s.crash_compute.as_mut()?;
+    let detached = s.crash_compute.as_ref()?.fresh;
     let state = STATE.get()?;
     let (path, base) = {
         let j = state.journal.lock().ok()?;
         let fresh = j.last_doc == 0 && !s.is_dirty() && s.path.is_none() && s.doc.features.is_empty();
-        let base = if compute.fresh || fresh {
+        let base = if detached || fresh {
             Some(ComputeBase::Fresh { ids: s.ids.seed() })
         } else if !j.full && j.last_doc == std::sync::Arc::as_ptr(&s.doc) as usize {
             Some(ComputeBase::Journal { generation: j.generation, bytes: j.running_at.unwrap_or(j.bytes) })
@@ -1069,6 +1069,7 @@ pub(crate) fn compute_begin(s: &mut Session, id: &str, params: &Value) -> Option
         (j.path.as_ref()?.with_extension(format!("compute-{seq}")), base)
     };
     let doc = std::sync::Arc::downgrade(&s.doc);
+    let compute = s.crash_compute.as_mut()?;
     let trace = compute.trace.get_or_insert_with(|| Box::new(ComputeTrace { base, doc: doc.clone(), commands: Vec::new(), bytes: 0 }));
     if !trace.doc.ptr_eq(&doc) {
         trace.forget_replay();
@@ -1097,10 +1098,14 @@ pub(crate) fn compute_begin(s: &mut Session, id: &str, params: &Value) -> Option
     Some(run)
 }
 
-pub(crate) fn compute_done(s: &mut Session, mut run: ComputeCommand, changed: bool) {
+pub(crate) fn compute_done(s: &mut Session, mut run: ComputeCommand, changed: bool, succeeded: bool) {
     if let Some(trace) = s.crash_compute.as_mut().and_then(|compute| compute.trace.as_mut()) {
-        trace.doc = std::sync::Arc::downgrade(&s.doc);
-        if changed && trace.base.is_some() {
+        let doc = std::sync::Arc::downgrade(&s.doc);
+        if !succeeded && !trace.doc.ptr_eq(&doc) {
+            trace.forget_replay();
+        }
+        trace.doc = doc;
+        if succeeded && changed && trace.base.is_some() {
             trace.commands.push(std::mem::take(&mut run.command));
             trace.bytes += run.bytes;
         }
