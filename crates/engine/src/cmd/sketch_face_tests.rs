@@ -927,6 +927,42 @@ fn a_flat_side_of_a_three_section_loft_takes_a_sketch_and_an_extrude() {
     assert!((added - area).abs() < 1e-6 * area, "{added} vs {area}");
 }
 
+/// #15084: a 100 × 50 rectangle patched as a surface and thickened 5 mm has flat side faces, 5
+/// mm wide, that the thicken made. Pulling one with Extrude (join, 20 mm) was refused, "the
+/// selected planar face no longer exists". Each side face now pulls, on XY and on a plane tilted
+/// and far from the origin as in the report, and adds 20 × its area to the 100 · 50 · 5 slab:
+/// 50 · 5 · 20 = 5000 for an end, 100 · 5 · 20 = 10000 for a long side.
+#[test]
+fn a_side_face_of_a_thickened_surface_takes_an_extrude() {
+    let tilted = json!({"origin": [600, -10, 500], "x_dir": [0, 1, 0], "y_dir": [0.6, 0, 0.8]});
+    // Points on side faces: the end x = 100 on XY; on the tilted plane, the long side v = 0 and
+    // the ends u = 0 and u = 100 (the slab lies 0..5 along the plane's normal (0.8, 0, -0.6)).
+    let cases = [
+        (json!("XY"), json!([100, 25, 2.5]), 5000.0),
+        (tilted.clone(), json!([601.95, -7.562, 498.537]), 10000.0),
+        (tilted.clone(), json!([603.325, -10, 500.475]), 5000.0),
+        (tilted, json!([630.475, 90, 536.675]), 5000.0),
+    ];
+    for (plane, face, added) in cases {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": plane}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 0], [100, 50], [0, 50]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": 1, "body_name": "Surf"}));
+        run(&mut s, "surface.thicken", json!({"bodies": ["Surf"], "thickness": "5 mm"}));
+        let slab = exact_volume(&s, "Body1");
+        assert!((slab - 25000.0).abs() < 1e-6 * 25000.0, "{face}: slab {slab}");
+        run(
+            &mut s,
+            "solid.extrude",
+            json!({"face": face, "face_body": "Body1", "distance": "20 mm", "direction": "positive", "operation": "join", "targets": ["Body1"]}),
+        );
+        let pulled = exact_volume(&s, "Body1");
+        assert!((pulled - 25000.0 - added).abs() < 1e-6 * 25000.0, "{face}: {pulled}");
+        assert!(timeline_errors(&s).is_empty(), "{face}: {:?}", timeline_errors(&s));
+    }
+}
+
 /// Attaching a sketch to a flat face of a large imported body with many B-spline faces meshed
 /// the whole body twice, at a tenth of the chord the model meshes it at, to find where the point
 /// lies: tens of seconds a click. The capture reads the model's own mesh of the body, which a
