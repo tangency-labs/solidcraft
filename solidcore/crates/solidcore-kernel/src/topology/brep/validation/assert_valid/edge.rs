@@ -1189,7 +1189,7 @@ fn edgeuse(
                 c,
                 list,
                 level,
-                geometry_key(20003, eu.index()),
+                super::uv_trim_reporter(eu),
                 geometry_key(20005, eu.index()),
                 trim_surface,
                 ends,

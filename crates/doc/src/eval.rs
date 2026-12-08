@@ -208,6 +208,64 @@ pub struct ModelBody {
     _clone_counter: cost_tests::CountedBodyClone,
 }
 
+/// Show a face only when it resolves exactly on the original body, not the refused result.
+#[cfg(feature = "solidcore")]
+fn name_grazing_cut_face<'a>(error: kernel::KernelError, inputs: impl IntoIterator<Item = &'a ModelBody>) -> kernel::KernelError {
+    let kernel::KernelError::GrazingCut { target_id, face, .. } = &error else { return error };
+    let mut matches = inputs.into_iter().filter(|body| body.body.solid_id() == *target_id);
+    let Some(body) = matches.next() else { return error };
+    if matches.next().is_some() || !crate::naming::face_name_exact(body, *face) {
+        return error;
+    }
+    let names = crate::naming::face_names(body);
+    let Some(name) = names.get(*face).filter(|name| !name.is_empty()) else { return error };
+    if names.iter().filter(|other| *other == name).count() != 1 {
+        return error;
+    }
+    let note = format!(
+        "\nNear-tangent cut at face `{name}` of body `{}`: try moving or resizing the tool so it clears the face or cuts through it.",
+        body.name,
+    );
+    error.failed_and(&note)
+}
+
+#[cfg(not(feature = "solidcore"))]
+fn name_grazing_cut_face<'a>(error: kernel::KernelError, _inputs: impl IntoIterator<Item = &'a ModelBody>) -> kernel::KernelError {
+    error
+}
+
+#[cfg(all(test, feature = "solidcore"))]
+mod grazing_cut_face_tests {
+    use super::*;
+
+    #[test]
+    fn grazing_cut_does_not_name_an_ambiguous_face() {
+        let shape = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let mut body = ModelBody::new("Body1".into(), shape, 1);
+        let names = (0..body.body.face_count()).map(|i| format!("F1:wall:{i}")).collect::<Vec<_>>();
+        assert!(names.len() >= 2);
+        body.names = crate::naming::NameCell::known(Arc::new(names.clone()));
+        let refusal = || kernel::KernelError::GrazingCut { detail: "Bad CurveCusp".into(), target_id: body.body.solid_id(), face: 0 };
+        let named = name_grazing_cut_face(refusal(), [&body]).to_string();
+        assert!(named.contains("Bad CurveCusp"));
+        assert_eq!(named.matches("Near-tangent cut at face `F1:wall:0` of body `Body1`").count(), 1);
+
+        let mut ambiguous = body.clone();
+        let mut duplicated = names;
+        duplicated[1] = duplicated[0].clone();
+        ambiguous.names = crate::naming::NameCell::known(Arc::new(duplicated));
+        assert!(crate::naming::face_name_exact(&ambiguous, 0));
+
+        let original = refusal().to_string();
+        assert_eq!(name_grazing_cut_face(refusal(), [&ambiguous]).to_string(), original);
+        assert_eq!(name_grazing_cut_face(refusal(), [&body, &ambiguous]).to_string(), original);
+        assert_eq!(name_grazing_cut_face(refusal(), std::iter::empty::<&ModelBody>()).to_string(), original);
+        let kept = kept_refused_with_faces("Body1", refusal(), &[(ambiguous, false)]).to_string();
+        assert!(kept.contains(&original));
+        assert!(!kept.contains("Near-tangent cut at face"));
+    }
+}
+
 /// A cut remembered by a body: the recipe of the tools and the body's name (its faces are
 /// named after it) and what was left.
 #[derive(Clone, Debug)]
@@ -240,7 +298,9 @@ impl ModelBody {
         let mut left = Some(self.traced());
         for t in tools {
             left = match left {
-                Some(a) => kernel::boolean(&a.body, &t.body, bop)?.map(|r| Traced::step(r, &[&a, t])),
+                Some(a) => kernel::boolean(&a.body, &t.body, bop)
+                    .map_err(|e| name_grazing_cut_face(e, std::iter::once(self)))?
+                    .map(|r| Traced::step(r, &[&a, t])),
                 None => None,
             };
         }
@@ -4724,7 +4784,7 @@ fn check_kept(before: &ModelState, after: &ModelState) -> kernel::Result<()> {
             cost_tests::count(|c| c.reused_checks += 1);
             continue;
         }
-        check_feature_body(&b.body).map_err(|e| kept_refused(&b.name, &e, &replaced(before, after)))?;
+        check_feature_body(&b.body).map_err(|e| kept_refused_with_faces(&b.name, e, &replaced(before, after)))?;
     }
     Ok(())
 }
@@ -4732,9 +4792,9 @@ fn check_kept(before: &ModelState, after: &ModelState) -> kernel::Result<()> {
 /// [`check_kept`] of bodies whose checks were detached from them ([`kernel::detach_kept`]), by
 /// body name, in order: the first that fails is the feature's error, as there. `inputs` are the
 /// bodies the feature replaced ([`replaced`]), for that error.
-fn run_kept(checks: Vec<(String, kernel::KeptCheck)>, inputs: Vec<(String, Body, bool)>) -> kernel::Result<()> {
+fn run_kept(checks: Vec<(String, kernel::KeptCheck)>, inputs: Vec<(ModelBody, bool)>) -> kernel::Result<()> {
     for (name, check) in checks {
-        check.run().map_err(|e| kept_refused(&name, &e, &inputs))?;
+        check.run().map_err(|e| kept_refused_with_faces(&name, e, &inputs))?;
     }
     Ok(())
 }
@@ -4744,15 +4804,16 @@ fn run_kept(checks: Vec<(String, kernel::KeptCheck)>, inputs: Vec<(String, Body,
 /// feature used it up (no body of `after` has its name, as a join's tools), so that a refusal of
 /// one result is blamed on its own former self or on bodies it consumed, never on another body
 /// the same feature changed beside it.
-fn replaced(before: &ModelState, after: &ModelState) -> Vec<(String, Body, bool)> {
+fn replaced(before: &ModelState, after: &ModelState) -> Vec<(ModelBody, bool)> {
     let kept = ShapeIndex::new(&after.bodies);
     let after_names: std::collections::HashSet<&str> = after.bodies.iter().map(|b| b.name.as_str()).collect();
-    before
-        .bodies
-        .iter()
-        .filter(|old| !kept.contains(&old.body))
-        .map(|old| (old.name.clone(), old.body.clone(), !after_names.contains(old.name.as_str())))
-        .collect()
+    before.bodies.iter().filter(|old| !kept.contains(&old.body)).map(|old| (old.clone(), !after_names.contains(old.name.as_str()))).collect()
+}
+
+fn kept_refused_with_faces(name: &str, error: kernel::KernelError, inputs: &[(ModelBody, bool)]) -> kernel::KernelError {
+    let e = name_grazing_cut_face(error, inputs.iter().map(|(body, _)| body));
+    let before: Vec<_> = inputs.iter().map(|(b, used)| (b.name.clone(), b.body.clone(), *used)).collect();
+    kept_refused(name, &e, &before)
 }
 
 /// The feature's error when the check of body `name`, which it keeps, refused it (`e`): naming
@@ -9732,7 +9793,7 @@ impl Model {
                 // A parameter with an error fails the features using it, with that error.
                 let bad_param = param_names(f).into_iter().find_map(|n| perr.get(&n).map(|e| format!("parameter `{n}`: {e}")));
                 // The bodies whose check runs beside the features after this one.
-                let mut apart: Option<(Vec<(String, kernel::KeptCheck)>, Vec<(String, Body, bool)>)> = None;
+                let mut apart: Option<(Vec<(String, kernel::KeptCheck)>, Vec<(ModelBody, bool)>)> = None;
                 let refused = checks.refused(i);
                 let was_refused = refused.is_some();
                 // Capture the code only if the returned error matches the failed call.
