@@ -80,7 +80,7 @@ fn primitive(p: &Primitive) -> Result<Body> {
         return made;
     }
     match which(op) {
-        Which::Solidcore => Solidcore.primitive(p),
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || Solidcore.primitive(p)),
     }
 }
 
@@ -116,7 +116,7 @@ fn extruded(plane: &Plane, regions: &[Region2], start: f64, end: f64, sides: Ext
         return made;
     }
     match which(op) {
-        Which::Solidcore => Solidcore.extrude(plane, regions, start, end, sides),
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || Solidcore.extrude(plane, regions, start, end, sides)),
     }
 }
 
@@ -131,7 +131,7 @@ pub fn extrude_planar_regions(plane: &Plane, regions: &[Region2], start: f64, en
         return made.and_then(adopt::made_from_nothing);
     }
     match which(op) {
-        Which::Solidcore => Solidcore.extrude_material(plane, regions, start, end),
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || Solidcore.extrude_material(plane, regions, start, end)),
     }
 }
 
@@ -166,7 +166,7 @@ pub fn extrude_tapered_between(
         return made.and_then(adopt::made_from_nothing);
     }
     match which(op) {
-        Which::Solidcore => Solidcore.extrude_tapered(plane, region, &taper),
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || Solidcore.extrude_tapered(plane, region, &taper)),
     }
 }
 
@@ -240,7 +240,7 @@ fn revolved(plane: &Plane, regions: &[Region2], axis: Axis2, angle: f64, whole: 
         return made;
     }
     match which(op) {
-        Which::Solidcore => Solidcore.revolve(plane, regions, axis, angle, whole, sides),
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || Solidcore.revolve(plane, regions, axis, angle, whole, sides)),
     }
 }
 
@@ -259,7 +259,7 @@ pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         return made;
     }
     match which(OpKind::Boolean) {
-        Which::Solidcore => Solidcore.boolean(a, b, op),
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Boolean.name(), || Solidcore.boolean(a, b, op)),
     }
 }
 
@@ -270,13 +270,15 @@ pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
 fn held_boolean(a: &Body, b: &Body, op: BoolOp) -> Option<Result<Option<Body>>> {
     let what = OpKind::Boolean.name();
     // An operand another kernel's (or solidcore's): solidcore runs it, counted as a fallback.
-    if let Err(e) = crate::held_kernel::holds_all(&[a, b], what)? {
-        return Some(Err(e));
-    }
+    let operands = match crate::held_kernel::holds_all(&[a, b], what)? {
+        Ok(operands) => operands,
+        Err(e) => return Some(Err(e)),
+    };
     if let Some(apart) = adopt::boolean_apart(a, b, op) {
         return Some(apart);
     }
-    let made = crate::held_kernel::ask(what, |k| k.boolean(a.held_body()?, b.held_body()?, op))?;
+    let [oa, ob] = &operands[..] else { return None };
+    let made = crate::held_kernel::ask(what, |k| k.boolean(oa.held(), ob.held(), op))?;
     Some(made.and_then(|made| adopt::boolean(a, b, op, made)))
 }
 
@@ -297,7 +299,7 @@ fn held_one<T>(
         Ok(held) => held,
         Err(e) => return Some(Err(e)),
     };
-    Some(crate::held_kernel::ask(op.name(), |k| ask(k, held))?.and_then(|(made, extra)| adopt::made_from(made, body).map(|b| (b, extra))))
+    Some(crate::held_kernel::ask(op.name(), |k| ask(k, held.held()))?.and_then(|(made, extra)| adopt::made_from(made, body).map(|b| (b, extra))))
 }
 
 /// [`held_one`] for an operation that gives back the body alone, adopted by `adopt` (for what
@@ -313,7 +315,7 @@ fn held_body_as(
         Ok(held) => held,
         Err(e) => return Some(Err(e)),
     };
-    Some(crate::held_kernel::ask(op.name(), |k| ask(k, held))?.and_then(adopt))
+    Some(crate::held_kernel::ask(op.name(), |k| ask(k, held.held()))?.and_then(adopt))
 }
 
 /// [`held_one`] for an operation that gives back the body alone.
@@ -340,7 +342,7 @@ pub fn fillet(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body> {
         return made;
     }
     match which(OpKind::Fillet) {
-        Which::Solidcore => Solidcore.fillet(body, edges, radius, FilletTurn::Mitre),
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Fillet.name(), || Solidcore.fillet(body, edges, radius, FilletTurn::Mitre)),
     }
 }
 
@@ -360,7 +362,7 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
         return made;
     }
     match which(OpKind::Fillet) {
-        Which::Solidcore => Solidcore.fillet_removing(body, edges, radius, turn),
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Fillet.name(), || Solidcore.fillet_removing(body, edges, radius, turn)),
     }
 }
 
@@ -377,7 +379,7 @@ pub fn fillet_each(body: &Body, edges: &[Vec3], radii: &[f64], turn: FilletTurn)
         return made;
     }
     match which(OpKind::Fillet) {
-        Which::Solidcore => Solidcore.fillet_each(body, edges, radii, turn),
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Fillet.name(), || Solidcore.fillet_each(body, edges, radii, turn)),
     }
 }
 
@@ -391,7 +393,7 @@ pub fn fillet_setback(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec
         return made;
     }
     match which(OpKind::Fillet) {
-        Which::Solidcore => Solidcore.fillet_setback(body, edges, radius, setbacks),
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Fillet.name(), || Solidcore.fillet_setback(body, edges, radius, setbacks)),
     }
 }
 
@@ -409,7 +411,7 @@ pub fn chamfer_carrying_face(body: &Body, edges: &[Vec3], distance: f64) -> Resu
         return made;
     }
     match which(OpKind::Chamfer) {
-        Which::Solidcore => Solidcore.chamfer_carrying_face(body, edges, distance),
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Chamfer.name(), || Solidcore.chamfer_carrying_face(body, edges, distance)),
     }
 }
 
@@ -422,7 +424,7 @@ pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: C
         return made;
     }
     match which(OpKind::Chamfer) {
-        Which::Solidcore => Solidcore.chamfer_sides_carrying_face(body, edges, d1, side, flip),
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Chamfer.name(), || Solidcore.chamfer_sides_carrying_face(body, edges, d1, side, flip)),
     }
 }
 
@@ -439,7 +441,7 @@ pub fn chamfer(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
         return made;
     }
     match which(OpKind::Chamfer) {
-        Which::Solidcore => Solidcore.chamfer(body, edges, distance),
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Chamfer.name(), || Solidcore.chamfer(body, edges, distance)),
     }
 }
 
@@ -453,7 +455,7 @@ pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, fl
         return made;
     }
     match which(OpKind::Chamfer) {
-        Which::Solidcore => Solidcore.chamfer_sides(body, edges, d1, side, flip),
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Chamfer.name(), || Solidcore.chamfer_sides(body, edges, d1, side, flip)),
     }
 }
 
@@ -470,7 +472,7 @@ pub fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
         return made;
     }
     match which(OpKind::Shell) {
-        Which::Solidcore => Solidcore.shell(b, open, thickness),
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Shell.name(), || Solidcore.shell(b, open, thickness)),
     }
 }
 
@@ -487,7 +489,7 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
         return made;
     }
     match which(OpKind::Thicken) {
-        Which::Solidcore => Solidcore.thicken(body, thickness, symmetric),
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Thicken.name(), || Solidcore.thicken(body, thickness, symmetric)),
     }
 }
 
@@ -504,7 +506,7 @@ pub fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
         return made;
     }
     match which(OpKind::OffsetFaces) {
-        Which::Solidcore => Solidcore.offset_faces(b, at, distance),
+        Which::Solidcore => crate::held_kernel::reran(OpKind::OffsetFaces.name(), || Solidcore.offset_faces(b, at, distance)),
     }
 }
 
@@ -518,7 +520,9 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
         return made;
     }
     match which(OpKind::TransformFace) {
-        Which::Solidcore => Solidcore.transform_face(b, at, translate, origin, axis, angle),
+        Which::Solidcore => {
+            crate::held_kernel::reran(OpKind::TransformFace.name(), || Solidcore.transform_face(b, at, translate, origin, axis, angle))
+        }
     }
 }
 
@@ -536,7 +540,7 @@ pub fn draft(b: &Body, faces: &[Vec3], neutral: &Plane, pull: Vec3, angle: f64) 
         return made;
     }
     match which(OpKind::Draft) {
-        Which::Solidcore => Solidcore.draft(b, faces, neutral, pull, angle),
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Draft.name(), || Solidcore.draft(b, faces, neutral, pull, angle)),
     }
 }
 
@@ -554,7 +558,33 @@ fn held_as<M, T>(
         Ok(held) => held,
         Err(e) => return Some(Err(e)),
     };
-    Some(crate::held_kernel::ask(op.name(), |k| ask(k, held))?.and_then(adopt))
+    Some(crate::held_kernel::ask(op.name(), |k| ask(k, held.held()))?.and_then(adopt))
+}
+
+/// `sheet` as kernel `k` holds it for a split: its own body, or imported (solidcore's, or
+/// another kernel's) as an operand is (`held_kernel::operand`); `None` when it imports nothing
+/// or failed to (logged): the kernel is not asked then, and solidcore splits, counted.
+fn held_sheet<'a>(sheet: &'a Body, k: &dyn HeldKernel) -> Option<crate::held_kernel::Operand<'a>> {
+    crate::held_kernel::operand(sheet, k, OpKind::Split.name()).ok().flatten()
+}
+
+/// The body of a face tool as kernel `k` holds it for a split ([`held_sheet`]); `None` for any
+/// other tool, or a sheet it does not hold and does not import.
+fn tool_sheet<'a>(tool: &'a SplitTool, k: &dyn HeldKernel) -> Option<crate::held_kernel::Operand<'a>> {
+    match tool {
+        SplitTool::Face { body, .. } => held_sheet(body, k),
+        _ => None,
+    }
+}
+
+/// `tool` as kernel `k` names it (`adopt::split_tool`), a face tool's body as `sheet`
+/// ([`tool_sheet`]).
+fn held_tool<'a>(
+    tool: &'a SplitTool,
+    sheet: Option<&'a crate::held_kernel::Operand<'_>>,
+    k: &dyn HeldKernel,
+) -> Option<solidcraft_kernel_api::HeldSplitTool<'a>> {
+    adopt::split_tool(tool, sheet.map(crate::held_kernel::Operand::held), k.backend().0)
 }
 
 /// Split the given faces (indices in `body`'s face order) where the tool meets them, with the
@@ -564,12 +594,15 @@ fn held_as<M, T>(
 /// # Errors
 /// The kernel's refusal (a listed face the tool misses, a tool that ends inside the faces).
 pub fn split_faces_with_map(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<usize>)> {
-    let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| k.split_faces(h, &adopt::face_ids(body, faces)?, &adopt::split_tool(tool, h)?);
+    let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| {
+        let sheet = tool_sheet(tool, k);
+        k.split_faces(h, &adopt::face_ids(body, k.backend().0, faces)?, &held_tool(tool, sheet.as_ref(), k)?)
+    };
     if let Some(made) = held_as(body, OpKind::Split, ask, |made| adopt::split_faces(made, body)) {
         return made;
     }
     match which(OpKind::Split) {
-        Which::Solidcore => Solidcore.split_faces(body, faces, tool),
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Split.name(), || Solidcore.split_faces(body, faces, tool)),
     }
 }
 
@@ -581,19 +614,24 @@ pub fn split_faces_with_map(body: &Body, faces: &[usize], tool: &SplitTool) -> R
 /// # Errors
 /// As [`split_faces_with_map`], or a tool that misses every face.
 pub fn split_faces_where_crossed(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<usize>, Vec<usize>)> {
-    let ids = adopt::face_ids(body, faces);
+    // The ids of `faces` are the asked kernel's, known once it is asked.
     let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| {
-        let (ids, tool) = (ids.as_deref()?, adopt::split_tool(tool, h)?);
-        k.split_faces_where_crossed(h, ids, &tool).or_else(|| k.split_faces(h, ids, &tool).map(|r| r.map(|b| (b, Vec::new()))))
+        let ids = adopt::face_ids(body, k.backend().0, faces)?;
+        let sheet = tool_sheet(tool, k);
+        let tool = held_tool(tool, sheet.as_ref(), k)?;
+        let made = k.split_faces_where_crossed(h, &ids, &tool).or_else(|| k.split_faces(h, &ids, &tool).map(|r| r.map(|b| (b, Vec::new()))));
+        made.map(|r| r.map(|(b, missed)| (b, (missed, ids))))
     };
-    let adopt = |(made, missed): (std::sync::Arc<dyn HeldBody>, Vec<u64>)| {
-        adopt::split_faces_where_crossed(made, &missed, body, faces, ids.as_deref().unwrap_or_default())
+    let adopt = |(made, (missed, ids)): (std::sync::Arc<dyn HeldBody>, (Vec<u64>, Vec<u64>))| {
+        adopt::split_faces_where_crossed(made, &missed, body, faces, &ids)
     };
     if let Some(made) = held_as(body, OpKind::Split, ask, adopt) {
         return made;
     }
     match which(OpKind::Split) {
-        Which::Solidcore => solidcraft_kernel_solidcore::split_faces_where_crossed(body, faces, tool),
+        Which::Solidcore => {
+            crate::held_kernel::reran(OpKind::Split.name(), || solidcraft_kernel_solidcore::split_faces_where_crossed(body, faces, tool))
+        }
     }
 }
 
@@ -611,7 +649,10 @@ pub fn split_faces(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<Bod
 /// # Errors
 /// The kernel's refusal (a tool it cannot split by).
 pub fn split_body(body: &Body, tool: &SplitTool) -> Result<Vec<Body>> {
-    let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| k.split_body(h, &adopt::split_tool(tool, h)?);
+    let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| {
+        let sheet = tool_sheet(tool, k);
+        k.split_body(h, &held_tool(tool, sheet.as_ref(), k)?)
+    };
     if let Some(made) = held_as(body, OpKind::Split, ask, |made| adopt::pieces(made, body)) {
         return made;
     }
@@ -620,7 +661,7 @@ pub fn split_body(body: &Body, tool: &SplitTool) -> Result<Vec<Body>> {
         return made;
     }
     match which(OpKind::Split) {
-        Which::Solidcore => Solidcore.split_body(body, tool),
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Split.name(), || Solidcore.split_body(body, tool)),
     }
 }
 
@@ -632,14 +673,15 @@ pub fn split_body(body: &Body, tool: &SplitTool) -> Result<Vec<Body>> {
 /// The kernel's refusal (faces that do not cut it into closed solids).
 pub fn split_body_by_faces(body: &Body, sheet: &Body, face: usize, faces: &[usize]) -> Result<Vec<Body>> {
     let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| {
-        let ids = adopt::face_ids(sheet, faces)?;
-        k.split_body_by_faces(h, adopt::held_sheet(sheet, h)?, adopt::face_ids(sheet, &[face])?.first().copied()?, &ids)
+        let held = held_sheet(sheet, k)?;
+        let ids = adopt::face_ids(sheet, k.backend().0, faces)?;
+        k.split_body_by_faces(h, held.held(), adopt::face_ids(sheet, k.backend().0, &[face])?.first().copied()?, &ids)
     };
     if let Some(made) = held_as(body, OpKind::Split, ask, |made| adopt::pieces(made, body)) {
         return made;
     }
     match which(OpKind::Split) {
-        Which::Solidcore => Solidcore.split_body_by_faces(body, sheet, face, faces),
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Split.name(), || Solidcore.split_body_by_faces(body, sheet, face, faces)),
     }
 }
 
@@ -650,14 +692,15 @@ pub fn split_body_by_faces(body: &Body, sheet: &Body, face: usize, faces: &[usiz
 /// The kernel's refusal.
 pub fn split_body_by_sheet_where_it_cuts(body: &Body, sheet: &Body, face: usize) -> Result<Option<Vec<Body>>> {
     let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| {
-        k.split_body_by_sheet_where_it_cuts(h, adopt::held_sheet(sheet, h)?, adopt::face_ids(sheet, &[face])?.first().copied()?)
+        let tool = held_sheet(sheet, k)?;
+        k.split_body_by_sheet_where_it_cuts(h, tool.held(), adopt::face_ids(sheet, k.backend().0, &[face])?.first().copied()?)
     };
     let adopt = |made: Option<Vec<std::sync::Arc<dyn HeldBody>>>| made.map(|parts| adopt::pieces(parts, body)).transpose();
     if let Some(made) = held_as(body, OpKind::Split, ask, adopt) {
         return made;
     }
     match which(OpKind::Split) {
-        Which::Solidcore => Solidcore.split_body_by_sheet_where_it_cuts(body, sheet, face),
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Split.name(), || Solidcore.split_body_by_sheet_where_it_cuts(body, sheet, face)),
     }
 }
 
@@ -667,7 +710,10 @@ pub fn split_body_by_sheet_where_it_cuts(body: &Body, sheet: &Body, face: usize)
 /// # Errors
 /// The kernel's refusal (a tool that misses the sheet).
 pub fn trim_keep(body: &Body, tool: &SplitTool, keep: TrimKeep) -> Result<Body> {
-    let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| k.trim_keep(h, &adopt::split_tool(tool, h)?, keep);
+    let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| {
+        let sheet = tool_sheet(tool, k);
+        k.trim_keep(h, &held_tool(tool, sheet.as_ref(), k)?, keep)
+    };
     if let Some(made) = held_as(body, OpKind::Split, ask, |made| adopt::made_from(made, body)) {
         return made;
     }
@@ -676,7 +722,7 @@ pub fn trim_keep(body: &Body, tool: &SplitTool, keep: TrimKeep) -> Result<Body> 
         return made;
     }
     match which(OpKind::Split) {
-        Which::Solidcore => Solidcore.trim_keep(body, tool, keep),
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Split.name(), || Solidcore.trim_keep(body, tool, keep)),
     }
 }
 
@@ -725,7 +771,7 @@ fn swept(plane: &Plane, region: &Region2, path: &[PathSeg], ctl: &SweepControl, 
         return made.and_then(adopt::made_from_nothing);
     }
     match which(op) {
-        Which::Solidcore => Solidcore.sweep(plane, region, &path, &options, sides),
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || Solidcore.sweep(plane, region, &path, &options, sides)),
     }
 }
 
@@ -736,7 +782,9 @@ fn swept(plane: &Plane, region: &Region2, path: &[PathSeg], ctl: &SweepControl, 
 /// As [`sweep`].
 pub fn sweep_point_path_with(plane: &Plane, region: &Region2, path: &PointPath, ctl: &SweepControl) -> Result<Body> {
     match which(OpKind::Sweep) {
-        Which::Solidcore => Solidcore.sweep_points(plane, region, &adopt::point_path(path), &adopt::sweep_options(ctl)),
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Sweep.name(), || {
+            Solidcore.sweep_points(plane, region, &adopt::point_path(path), &adopt::sweep_options(ctl))
+        }),
     }
 }
 
@@ -778,7 +826,7 @@ fn helical(plane: &Plane, region: &Region2, helix: &Helix<'_>) -> Result<Body> {
         return made.and_then(adopt::made_from_nothing);
     }
     match which(op) {
-        Which::Solidcore => Solidcore.sweep_helix(plane, region, helix),
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || Solidcore.sweep_helix(plane, region, helix)),
     }
 }
 
@@ -788,7 +836,7 @@ fn helical(plane: &Plane, region: &Region2, helix: &Helix<'_>) -> Result<Body> {
 /// The kernel's refusal (a motion it cannot follow).
 pub fn swept_volume(b: &Body, motion: &solidcraft_kernel_api::sweep::SolidMotion) -> Result<Body> {
     match which(OpKind::Sweep) {
-        Which::Solidcore => Solidcore.swept_volume(b, motion),
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Sweep.name(), || Solidcore.swept_volume(b, motion)),
     }
 }
 
@@ -816,7 +864,7 @@ pub fn loft_with_rails(sections: &[(Plane, Loop2)], rails: &[Vec<Vec3>], fit: Ra
         return made;
     }
     match which(op) {
-        Which::Solidcore => Solidcore.loft(sections, rails, fit),
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || Solidcore.loft(sections, rails, fit)),
     }
 }
 
@@ -831,7 +879,7 @@ pub fn loft_regions(sections: &[(Plane, Region2)]) -> Result<Body> {
         return made.and_then(adopt::made_from_nothing);
     }
     match which(op) {
-        Which::Solidcore => Solidcore.loft_regions(sections),
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || Solidcore.loft_regions(sections)),
     }
 }
 
@@ -854,7 +902,7 @@ pub fn loft_to_point_tangent(plane: &Plane, lp: &Loop2, apex: Vec3) -> Result<Bo
         return made.and_then(adopt::made_from_nothing);
     }
     match which(op) {
-        Which::Solidcore => Solidcore.loft_to_point_tangent(plane, lp, apex),
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || Solidcore.loft_to_point_tangent(plane, lp, apex)),
     }
 }
 
@@ -873,7 +921,7 @@ pub fn loft_to_point_with_rails(plane: &Plane, lp: &Loop2, apex: Vec3, rails: &[
         return made;
     }
     match which(op) {
-        Which::Solidcore => Solidcore.loft_to_point(plane, lp, apex, rails, fit),
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || Solidcore.loft_to_point(plane, lp, apex, rails, fit)),
     }
 }
 
@@ -1283,6 +1331,133 @@ mod tests {
             assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
         }
         assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+    }
+
+    /// A body solidcore made, which the loopback does not hold, sent to the loopback for a fillet,
+    /// a chamfer and a shell, as a route of single operations does: imported once from its record
+    /// and kept for all three (and the body's clones), and each result held by the loopback with
+    /// the history solidcore gives the same operation, renumbered over the operand's record
+    /// through the import's ids.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn a_routed_kernel_imports_a_solidcore_operand_once_and_its_results_name_as_solidcore() {
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME};
+        let edge = [Vec3::new(5.0, 0.0, 0.0)];
+        let top = [Vec3::new(5.0, 10.0, 30.0)];
+        let solid = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        assert!(solid.held_body().is_none());
+        let want = [fillet(&solid, &edge, 2.0).unwrap(), chamfer(&solid, &edge, 2.0).unwrap(), shell(&solid, &top, 1.0).unwrap()];
+        let got = crate::held_kernel::with(std::sync::Arc::new(LoopbackKernel), || {
+            let first = fillet(&solid, &edge, 2.0).unwrap();
+            let kept = adopt::kept_import(&solid, NAME).expect("imported");
+            let rest = [chamfer(&solid, &edge, 2.0).unwrap(), shell(&solid.clone(), &top, 1.0).unwrap()];
+            let again = adopt::kept_import(&solid, NAME).expect("kept");
+            assert!(std::ptr::addr_eq(kept.held(), again.held()), "one import serves every operation on the body and its clones");
+            [first, rest[0].clone(), rest[1].clone()]
+        });
+        for (what, got, want) in [("fillet", &got[0], &want[0]), ("chamfer", &got[1], &want[1]), ("shell", &got[2], &want[2])] {
+            assert!(got.held_body().is_some_and(|b| b.backend().0 == NAME), "{what}: the loopback holds the result");
+            assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
+            assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered through the import");
+        }
+        // An equal body with a record of its own (built again) finds none kept.
+        let other = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        assert!(adopt::kept_import(&other, NAME).is_none());
+    }
+
+    /// A body another kernel holds, standing in for one: the loopback's body behind another
+    /// name, giving only what any kernel gives (its record in canonical order, its topology).
+    #[cfg(feature = "backend-loopback")]
+    #[derive(Debug)]
+    struct Elsewhere(Body);
+
+    #[cfg(feature = "backend-loopback")]
+    impl HeldBody for Elsewhere {
+        fn backend(&self) -> solidcraft_kernel_api::BackendId {
+            solidcraft_kernel_api::BackendId("elsewhere")
+        }
+        fn export(&self) -> std::result::Result<solidcraft_kernel_api::Exported, solidcraft_kernel_api::BackendError> {
+            self.0.held_body().expect("held").export()
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn topology(&self) -> Option<std::result::Result<solidcraft_kernel_api::HeldTopology, solidcraft_kernel_api::BackendError>> {
+            self.0.held_body()?.topology()
+        }
+    }
+
+    /// A body another kernel holds, sent to the loopback for a fillet and a chamfer, as a route of
+    /// two kernels does: imported once from the record its kernel exports (in canonical order),
+    /// and the results held by the loopback with the history solidcore gives the same fillet.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn a_routed_kernel_imports_a_body_another_kernel_holds_and_its_results_name_as_solidcore() {
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME, hold};
+        let edge = [Vec3::new(5.0, 0.0, 0.0)];
+        let solid = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let elsewhere = Body::held(std::sync::Arc::new(Elsewhere(hold(solid.clone()))));
+        let want = fillet(&solid, &edge, 2.0).unwrap();
+        let (got, again) = crate::held_kernel::with(std::sync::Arc::new(LoopbackKernel), || {
+            let got = fillet(&elsewhere, &edge, 2.0).unwrap();
+            let kept = adopt::kept_import(&elsewhere, NAME).expect("imported");
+            let again = chamfer(&elsewhere.clone(), &edge, 2.0).unwrap();
+            assert!(std::ptr::addr_eq(kept.held(), adopt::kept_import(&elsewhere, NAME).expect("kept").held()), "imported once");
+            (got, again)
+        });
+        assert!(got.held_body().is_some_and(|b| b.backend().0 == NAME), "the loopback holds the result");
+        assert!(again.held_body().is_some_and(|b| b.backend().0 == NAME), "and the chamfer's");
+        assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()));
+        assert_eq!(got.history(), want.history(), "solidcore's history, renumbered through the import");
+        assert_eq!(elsewhere.held_record_reads().map(|(made, _)| made), Some(true), "its record was exported for the import");
+    }
+
+    /// A split by a face of a sheet the loopback does not hold (solidcore's) imports the sheet
+    /// too, so the loopback makes the split: the same parts, with the same history, as
+    /// solidcore's split.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn a_routed_split_imports_the_sheet_of_its_face_tool() {
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME};
+        let solid = box_solid(Vec3::new(-20.0, -20.0, 0.0), Vec3::new(20.0, 20.0, 30.0)).unwrap();
+        let tube = cylinder(Vec3::new(0.0, 0.0, -5.0), Vec3::new(0.0, 0.0, 1.0), 10.0, 40.0).unwrap();
+        let side = tube
+            .record()
+            .faces
+            .iter()
+            .position(|f| matches!(f.surface, solidcraft_kernel_api::record::brep::Surface::Cylinder { .. }))
+            .expect("a side");
+        let tool = SplitTool::Face { body: &tube, face: side };
+        let want = split_body(&solid, &tool).unwrap();
+        let got = crate::held_kernel::with(std::sync::Arc::new(LoopbackKernel), || {
+            let got = split_body(&solid, &tool).unwrap();
+            assert!(adopt::kept_import(&tube, NAME).is_some(), "the tool's body was imported");
+            got
+        });
+        assert_eq!(got.len(), want.len());
+        for (got, want) in got.iter().zip(&want) {
+            assert!(got.held_body().is_some_and(|b| b.backend().0 == NAME), "the loopback made the split");
+            assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()));
+            assert_eq!(got.history(), want.history());
+        }
+    }
+
+    /// A fillet the loopback fails and solidcore's rerun refuses too (at a point on no edge) is
+    /// counted as a refusal both make, not as a fallback to solidcore.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn a_failure_solidcore_refuses_too_is_a_refusal_not_a_fallback() {
+        use solidcraft_kernel_api::asked::{counts, fallbacks};
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME, hold};
+        let refused = || counts().into_iter().find(|((op, by), _)| op == "fillet" && by == NAME).map_or(0, |(_, c)| c.refused_too);
+        let fell = || fallbacks().into_iter().find(|(what, _)| what == "fillet: loopback failed").map_or(0, |(_, n)| n);
+        let solid = hold(box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap());
+        let (refused_before, fell_before) = (refused(), fell());
+        crate::held_kernel::with(std::sync::Arc::new(LoopbackKernel), || {
+            assert!(fillet(&solid, &[Vec3::new(100.0, 100.0, 100.0)], 2.0).is_err(), "neither makes it");
+        });
+        assert!(refused() > refused_before, "counted as refused by solidcore too");
+        assert_eq!(fell(), fell_before, "and not as a fallback");
     }
 
     /// With no kernel registered, every routed shell and face move is solidcore's own.
