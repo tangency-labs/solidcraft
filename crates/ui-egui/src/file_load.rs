@@ -1356,7 +1356,7 @@ fn start(app: &mut SolveApp) {
     } else if insert || update || request.kind == Kind::ExportMesh {
         app.session.scratch()
     } else {
-        Session::default()
+        app.session.fresh_for_background_work()
     };
     // Save the positions shown by a motion preview, as the direct export does.
     if request.kind == Kind::ExportMesh {
@@ -1941,7 +1941,7 @@ fn compute(
     if export {
         // A successful export has already published its complete file. A Cancel arriving
         // after that commit must not turn a completed save into a misleading cancellation.
-        return Ok(Made { session, result, thumbnail: false });
+        return Ok(Made { session: session.finish_background_work(), result, thumbnail: false });
     }
     if progress.is_cancelled() {
         return cancelled();
@@ -1967,7 +1967,7 @@ fn compute(
             began.elapsed().as_secs_f64() * 1000.0
         );
     }
-    Ok(Made { session, result, thumbnail })
+    Ok(Made { session: session.finish_background_work(), result, thumbnail })
 }
 
 /// A sheet export's line on the card: the PNG's rows drawn so far, once its band loop reports them.

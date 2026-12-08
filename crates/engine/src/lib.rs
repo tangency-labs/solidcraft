@@ -1606,6 +1606,8 @@ pub struct Session {
     /// Record this session's top-level commands in the crash journal (the app's own design;
     /// never previews or other scratch sessions). See [`crash`].
     pub crash_journal: bool,
+    /// Crash attribution for isolated work that may be discarded.
+    pub(crate) crash_compute: Option<crash::Compute>,
     /// Count the commands the person runs in this session for the app's usage statistics
     /// ([`usage`]): the app's own design only, like [`Session::crash_journal`].
     #[cfg(feature = "usage-stats")]
@@ -2442,6 +2444,7 @@ impl Session {
             last_link_stamps: Default::default(),
             command_check: None,
             crash_journal: false,
+            crash_compute: None,
             #[cfg(feature = "usage-stats")]
             count_usage: false,
         };
@@ -2496,6 +2499,7 @@ impl Session {
         // The design on screen stays journaled for crash reports at once, not from the app's
         // next frame, so commands sent right after `doc.open` or `file.new` are kept.
         let crash_journal = self.crash_journal;
+        let crash_compute = self.crash_compute.take();
         #[cfg(feature = "usage-stats")]
         let count_usage = self.count_usage;
         let replacements = self.replacements.wrapping_add(1);
@@ -2505,6 +2509,7 @@ impl Session {
         let redo_watch = self.redo_watch.take();
         *self = fresh;
         self.crash_journal = crash_journal;
+        self.crash_compute = crash_compute;
         #[cfg(feature = "usage-stats")]
         {
             self.count_usage = count_usage;
@@ -4845,6 +4850,7 @@ impl Session {
         }
         // The command, the evaluation it causes and the refresh after it: one profiler span.
         let _span = solidcraft_profile::span("command", spec.id);
+        let compute_run = (!frames::Nested::active()).then(|| crash::compute_begin(self, spec.id, params)).flatten();
         let host_viewport = self.render_viewport.clone();
         let model_focus = self.model_focus;
         let host_jobs = self.render_jobs.host.clone();
@@ -5289,6 +5295,9 @@ impl Session {
             // Refresh and body-name pinning can copy the shared document. Remember the final
             // document, so the next command does not mistake that work for an outside edit
             // and discard the replay. Failed commands have restored their document by now.
+            if let Some(run) = compute_run {
+                crash::compute_done(self, run, changed && failed.is_none());
+            }
             crash::command_done(self.crash_journal, changed, &before, &self.doc, (spec.id, given, seed), failed.map_or(Ok(()), Err));
         }
         // An operation's or a failure's time, and the failure's kind (never its message).
@@ -5524,7 +5533,7 @@ impl Session {
     }
 
     /// A scratch copy of the session (same design and model, no history or log) to try
-    /// commands on without touching this one.
+    /// commands on without touching this one. An active command can be named in a crash report.
     pub fn scratch(&self) -> Session {
         let mut redo_watch: RedoWatch = self.redo_watch.as_ref().map(|watch| watch.keys().map(|part| (*part, false)).collect()).unwrap_or_default();
         for step in &self.redo {
@@ -5694,9 +5703,26 @@ impl Session {
             last_link_stamps: Default::default(),
             command_check: self.command_check.clone(),
             crash_journal: false,
+            crash_compute: self.crash_copy_enabled().then(crash::Compute::default),
             #[cfg(feature = "usage-stats")]
             count_usage: false,
         }
+    }
+
+    fn crash_copy_enabled(&self) -> bool {
+        self.crash_journal || self.crash_compute.is_some()
+    }
+
+    /// A blank session for work such as opening a file beside the window.
+    /// It records active commands for crash diagnosis and has no recovery history of its own.
+    pub fn fresh_for_background_work(&self) -> Session {
+        Session { crash_compute: self.crash_copy_enabled().then(crash::Compute::fresh), ..Default::default() }
+    }
+
+    /// End the copy's crash trace before its design is adopted into an app tab.
+    pub fn finish_background_work(mut self) -> Self {
+        self.crash_compute = None;
+        self
     }
 
     /// [`Session::scratch`], showing the drawing open as this session does: a deferred drawing held
@@ -5876,6 +5902,7 @@ impl Session {
             last_link_stamps: Default::default(),
             command_check: self.command_check.clone(),
             crash_journal: false,
+            crash_compute: self.crash_copy_enabled().then(crash::Compute::default),
             #[cfg(feature = "usage-stats")]
             count_usage: false,
         }

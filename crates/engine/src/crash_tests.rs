@@ -297,6 +297,9 @@ fn child() {
             let mut discarded = s.scratch();
             discarded.execute("solid.box", &json!({"length": 40, "width": 50, "height": 60})).unwrap();
             drop(discarded);
+            let live = read_live_journal(STATE.get().unwrap());
+            assert!(live.in_flight.is_none());
+            assert_eq!(live.replay, [json!({"command":"solid.box","params":{"length":10,"width":20,"height":30}})]);
             let mut copy = s.scratch();
             copy.execute("solid.box", &json!({"length": 70, "width": 80, "height": 90})).unwrap();
             println!("SCRATCH_READY");
@@ -724,7 +727,7 @@ fn a_scratch_abort_names_the_command_and_replays_its_copy() {
     assert!(ok, "{out}");
     let (summary, report) = only_report(&dir);
     assert_eq!(summary.kind, "unclean_exit");
-    assert_eq!(report["command"]["command"], "diagnostics.crash_test");
+    assert_eq!(report["command"], json!({"command": "diagnostics.crash_test"}));
     assert!(summary.message.contains("while computing `diagnostics.crash_test` beside the window"), "{}", summary.message);
     let replay: Value = serde_json::from_slice(&fs::read(report["replay_path"].as_str().unwrap()).unwrap()).unwrap();
     assert_eq!(
@@ -736,6 +739,32 @@ fn a_scratch_abort_names_the_command_and_replays_its_copy() {
         ])
     );
     assert_eq!(replay["ids"], json!(printed_seed(&started, "BASE_IDS ")));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_copy_keeps_its_command_if_the_live_journal_rebases() {
+    let dir = fresh_dir("copy-rebase");
+    fs::create_dir_all(dir.join("sessions")).unwrap();
+    let mut journal = Journal::open(&dir, &build(), now());
+    let path = journal.path.clone().unwrap();
+    let base = ComputeBase::Journal { generation: journal.generation, bytes: journal.bytes };
+    journal.rebase(&json!({"file": "different.sc"}), 0, Some(99));
+    drop(journal);
+
+    let record = |id| json!({"base":base,"commands":[],"running":{"command":id,"params":{"path":"private.sc"}}}).to_string();
+    fs::write(path.with_extension("compute-1"), record("file.export")).unwrap();
+    fs::write(path.with_extension("compute-2"), record("doc.open")).unwrap();
+    fs::write(path.with_extension("compute-3"), "{\"running\":").unwrap();
+
+    unclean_exit(&dir, &build(), &path);
+    let (summary, report) = only_report(&dir);
+    assert!(summary.message.contains("while computing `doc.open` beside the window"), "{}", summary.message);
+    assert_eq!(report["command"], json!({"command":"doc.open"}));
+    assert!(!summary.replayable);
+    assert!(report.get("replay_path").is_none());
+    assert!(!report.to_string().contains("private.sc"));
+    assert!(!report.to_string().contains("different.sc"));
     let _ = fs::remove_dir_all(dir);
 }
 

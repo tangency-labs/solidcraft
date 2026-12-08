@@ -928,6 +928,10 @@ pub fn inner_undoable() -> bool {
 pub struct Nested;
 
 impl Nested {
+    pub(crate) fn active() -> bool {
+        DEPTH.with(std::cell::Cell::get) != 0
+    }
+
     /// Enter command `id`; true when it is the outermost one.
     pub fn enter(id: &str) -> (Nested, bool) {
         let outer = DEPTH.with(|d| {
