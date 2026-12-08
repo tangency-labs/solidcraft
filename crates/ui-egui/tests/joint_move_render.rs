@@ -1,9 +1,8 @@
 //! Review the real Move overlay and its readouts over the app's headless model render.
-#[path = "support/raster.rs"]
-mod raster;
+use crate::raster;
+use cad_values::Vec3;
 use egui::{ColorImage, Event, PointerButton, Pos2, Rect, TextureId, vec2};
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_ui_egui::{
