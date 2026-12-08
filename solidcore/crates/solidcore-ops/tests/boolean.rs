@@ -9487,10 +9487,12 @@ fn large_near_equal_crossing_cylinders_intersect_and_cut() {
     assert!(check_c.is_valid(), "cut invalid: {check_c:?}");
     let vol_a = PI * r_big * r_big * 30_000.0;
     let vol_c = volume(&cut);
+    let vol_tol = 1e-6 * vol_a;
     assert!(
-        (vol_c - (vol_a - vol_i)).abs() < 1e-2 * vol_i.abs(),
-        "cut vol {vol_c} vs expected {}",
-        vol_a - vol_i
+        vol_c >= (vol_a - hi) - vol_tol && vol_c <= (vol_a - lo) + vol_tol,
+        "cut vol {vol_c} outside [{}, {}]",
+        vol_a - hi,
+        vol_a - lo
     );
 
     // Also verify the same pair shifted far from the origin and rotated obliquely
