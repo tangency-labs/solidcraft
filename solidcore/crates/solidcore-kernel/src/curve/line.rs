@@ -2107,25 +2107,27 @@ impl Line {
             return Ok(());
         }
 
-        // Get Anal StartPoint and Line(1.0) point.
+        // Transform the start point and direction vector directly rather than subtracting
+        // two transformed points `T(point + scale * vector) - T(point)`: far from the
+        // origin, subtracting two nearly-equal large points suffers catastrophic
+        // cancellation and tilts `self.vector` off analytic surface seams.
         let mut start = self.point;
-        let mut end = self.evaluate_step_point(1.0);
+        let mut dir = self.vector * self.scale;
 
-        // scale the points
+        // scale the point and direction
         if let Some(s) = scale {
             start = start.multiply(s);
-            end = end.multiply(s);
+            dir = dir.multiply(s);
         }
 
-        // rotate and move the points
+        // rotate and move
         start = rotate_n_move.transform_point(start);
-        end = rotate_n_move.transform_point(end);
+        dir = rotate_n_move.transform_vector(dir);
 
         // reset the analytic parameters
         self.point = start;
-        self.vector = end - start;
-        self.scale = self.vector.length();
-        self.vector = self.vector.unitize_or_z();
+        self.scale = dir.length();
+        self.vector = dir.unitize_or_z();
 
         // transform the nurb curve
         if self.base.nurb.is_some() {
@@ -2312,8 +2314,17 @@ impl Line {
         let rebuilt = rebuild_status.is_ok();
         ignore_status(rebuild_status)?;
 
-        // Set Nurb Parameterization
-        let parameter_status = self.base.edit_parameterization(trim_interval);
+        // Set Nurb Parameterization: `edit_parameterization` skips intervals within scaled
+        // zero (`EFF_ZERO * (1 + |t|)`), which at large parameters can exceed `SmEdge`
+        // Test #2's unscaled `EFF_ZERO` containment check; snap the rebuilt NURB's knots
+        // onto `trim_interval` when they still differ.
+        let mut parameter_status = self.base.edit_parameterization(trim_interval);
+        if parameter_status.is_ok()
+            && self.base.nurb.is_some()
+            && self.natural_interval() != *trim_interval
+        {
+            parameter_status = self.base.reparam_to(trim_interval);
+        }
         if collect_source
             && domain_status.is_ok()
             && rebuilt
@@ -2995,5 +3006,37 @@ mod tests {
         assert!(lo.0.x.abs() <= lo.1);
         // still tight: about 8 ulps of the parameter, times the scale
         assert!(hi.1 < 1e-2);
+    }
+
+    /// solidcraft#28439: translating or rotating a line far from the origin keeps its unit
+    /// direction accurate (no catastrophic cancellation from subtracting two large points),
+    /// and trimming a line onto a large-parameter sub-interval preserves exact end knots.
+    #[test]
+    fn off_origin_transform_keeps_direction_and_large_trim_keeps_exact_interval() {
+        let dir = Vec3::new(1.0 / 3.0, 2.0 / 3.0, -2.0 / 3.0);
+        let start = Point3::new(50_000.0, -40_000.0, 30_000.0);
+        let full = Extent1d::from_min_max(0.0, 30_000.0);
+        let mut line = Line::bounded(start, dir, &full, &BoundedLineOptions::default());
+
+        let mut shift = Axis2Placement::IDENTITY;
+        shift.translate(Vec3::new(-25_000.0, 30_000.0, -15_000.0));
+        line.transform(&shift, None).unwrap();
+        let mut back = Axis2Placement::IDENTITY;
+        back.translate(Vec3::new(25_000.0, -30_000.0, 15_000.0));
+        line.transform(&back, None).unwrap();
+        assert!(
+            (line.line_vector() - dir).length() < 1e-15,
+            "direction drifted: {:?} vs {dir:?}",
+            line.line_vector()
+        );
+        assert!(
+            (line.line_scale() - 1.0).abs() < 1e-15,
+            "scale drifted: {}",
+            line.line_scale()
+        );
+
+        let sub = Extent1d::from_min_max(10_910.659_026_113_644, 19_089.340_973_886_33);
+        line.trim(&sub, TrimMode::Notify).unwrap();
+        assert_eq!(line.natural_interval(), sub);
     }
 }

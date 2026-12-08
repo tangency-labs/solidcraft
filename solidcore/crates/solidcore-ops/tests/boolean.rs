@@ -9423,3 +9423,115 @@ fn a_cut_tangent_to_a_flat_at_a_point_of_its_spline_outline_makes_one_vertex_the
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// solidcraft#28439: two large crossing cylinders whose radii differ by 4 parts in 10^9
+/// (5000 mm along X and 4999.99998 mm along Y, both 30000 mm long) intersect and cut cleanly
+/// without failing SMLib's `Test #36` ("Face Surface Seam has suspicious Edge near seam").
+#[test]
+fn large_near_equal_crossing_cylinders_intersect_and_cut() {
+    all_fixes();
+    let cyl = |base: [f64; 3], axis: [f64; 3], reference: [f64; 3], radius: f64| {
+        let seam = 0.6131;
+        let circle = Curve::Arc {
+            center: base,
+            axis,
+            reference,
+            radius,
+            start: seam,
+            end: seam + TAU,
+        };
+        extrude(&[circle], axis, 30_000.0, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    let a = || {
+        cyl(
+            [-15_000.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            5_000.0,
+        )
+    };
+    let b = || {
+        cyl(
+            [0.0, -15_000.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            4_999.999_98,
+        )
+    };
+
+    let r_big = 5_000.0_f64;
+    let r_small = 4_999.999_98_f64;
+    let lo = 16.0 * (r_small * r_small * r_small) / 3.0;
+    let hi = 16.0 * (r_big * r_big * r_big) / 3.0;
+
+    let inter = boolean(a(), b(), BooleanOp::Intersect)
+        .unwrap_or_else(|e| {
+            panic!(
+                "intersect failed: {e} ({:?})",
+                session::take_failure_detail()
+            )
+        })
+        .expect("non-empty intersection");
+    let check_i = inter.check(CheckLevel::All).unwrap();
+    assert!(check_i.is_valid(), "intersect invalid: {check_i:?}");
+    let vol_i = volume(&inter);
+    assert!(
+        vol_i >= lo - 1.0 && vol_i <= hi + 1.0,
+        "intersect vol {vol_i} outside [{lo}, {hi}]"
+    );
+
+    let cut = boolean(a(), b(), BooleanOp::Subtract)
+        .unwrap_or_else(|e| panic!("cut failed: {e} ({:?})", session::take_failure_detail()))
+        .expect("non-empty cut");
+    let check_c = cut.check(CheckLevel::All).unwrap();
+    assert!(check_c.is_valid(), "cut invalid: {check_c:?}");
+    let vol_a = PI * r_big * r_big * 30_000.0;
+    let vol_c = volume(&cut);
+    assert!(
+        (vol_c - (vol_a - vol_i)).abs() < 1e-2 * vol_i.abs(),
+        "cut vol {vol_c} vs expected {}",
+        vol_a - vol_i
+    );
+
+    // Also verify the same pair shifted far from the origin and rotated obliquely
+    // (exact rational orthonormal matrix, det = +1).
+    let rotate = |v: [f64; 3]| -> [f64; 3] {
+        [
+            (v[0] + 2.0 * v[1] + 2.0 * v[2]) / 3.0,
+            (2.0 * v[0] + v[1] - 2.0 * v[2]) / 3.0,
+            (-2.0 * v[0] + 2.0 * v[1] - v[2]) / 3.0,
+        ]
+    };
+    let shift = [25_000.0, -30_000.0, 15_000.0];
+    let place = |p: [f64; 3]| -> [f64; 3] {
+        let r = rotate(p);
+        [r[0] + shift[0], r[1] + shift[1], r[2] + shift[2]]
+    };
+    let a_moved = cyl(
+        place([-15_000.0, 0.0, 0.0]),
+        rotate([1.0, 0.0, 0.0]),
+        rotate([0.0, 1.0, 0.0]),
+        r_big,
+    );
+    let b_moved = cyl(
+        place([0.0, -15_000.0, 0.0]),
+        rotate([0.0, 1.0, 0.0]),
+        rotate([-1.0, 0.0, 0.0]),
+        r_small,
+    );
+    let inter_moved = boolean(a_moved, b_moved, BooleanOp::Intersect)
+        .unwrap_or_else(|e| {
+            panic!(
+                "moved intersect failed: {e} ({:?})",
+                session::take_failure_detail()
+            )
+        })
+        .expect("non-empty moved intersection");
+    let check_m = inter_moved.check(CheckLevel::All).unwrap();
+    assert!(check_m.is_valid(), "moved intersect invalid: {check_m:?}");
+    let vol_m = volume(&inter_moved);
+    assert!(
+        vol_m >= lo - 1.0 && vol_m <= hi + 1.0,
+        "moved intersect vol {vol_m} outside [{lo}, {hi}]"
+    );
+}
