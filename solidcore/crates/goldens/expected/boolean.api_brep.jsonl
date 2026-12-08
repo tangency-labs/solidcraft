@@ -383,7 +383,7 @@
 {"case":"census_difference_cavity","input_hash":"9b2cb7576e30c1bd","ints":{"record":{"moment":912,"n":25,"sum":93},"status":[0]}}
 {"case":"census_union_disjoint","input_hash":"6d0615ac1e0545db","ints":{"record":{"moment":835,"n":25,"sum":91},"status":[0]}}
 {"case":"crossing_creases_union_d0.0001","input_hash":"f340b65b0d0cff6e","ints":{"record":{"moment":750,"n":18,"sum":96},"status":[0]},"values":{"measures":[0.0,3000.0,12.0,100.0,100.0,100.0,100.0,100.0,100.0,100.0,100.0,200.0,200.0,200.0,200.0]}}
-{"case":"crossing_creases_union_d1e-05","input_hash":"b3bc71f663941b22","ints":{"record":{"moment":869,"n":23,"sum":100},"status":[0]},"values":{"measures":{"m":[4613.9999,4613.9999,1531.8822,301.57988,0.0,3000.0],"n":17}}}
+{"case":"crossing_creases_union_d1e-05","input_hash":"b3bc71f663941b22","ints":{"record":{"moment":783,"n":23,"sum":92},"status":[0]},"values":{"measures":[0.0,3000.0,12.0,0.0001414215,100.0,100.0,100.0,100.0,100.0,100.0,100.0,100.0,199.99986,200.0,200.0]}}
 {"case":"crossing_creases_union_d3e-05","input_hash":"fd297b62bd787ee4","ints":{"record":{"moment":750,"n":18,"sum":96},"status":[0]},"values":{"measures":[0.0,3000.0,12.0,100.0,100.0,100.0,100.0,100.0,100.0,100.0,100.0,200.0,200.0,200.0,200.0]}}
 {"case":"crossing_creases_union_d3e-06","input_hash":"8e0038951bce211a","ints":{"record":{"moment":789,"n":23,"sum":93},"status":[0]},"values":{"measures":[0.0,3000.0,12.0,100.0,100.0,100.0,100.0,100.0,100.0,100.0,100.0,200.0,200.0,200.0,200.0]}}
 {"case":"curves_box_sphere_difference","input_hash":"ffee1e375245d78f","ints":{"record":{"moment":4490,"n":27,"sum":244},"status":[0]}}

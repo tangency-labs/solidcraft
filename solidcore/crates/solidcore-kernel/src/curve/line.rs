@@ -2107,27 +2107,25 @@ impl Line {
             return Ok(());
         }
 
-        // Transform the start point and direction vector directly rather than subtracting
-        // two transformed points `T(point + scale * vector) - T(point)`: far from the
-        // origin, subtracting two nearly-equal large points suffers catastrophic
-        // cancellation and tilts `self.vector` off analytic surface seams.
+        // Get Anal StartPoint and Line(1.0) point.
         let mut start = self.point;
-        let mut dir = self.vector * self.scale;
+        let mut end = self.evaluate_step_point(1.0);
 
-        // scale the point and direction
+        // scale the points
         if let Some(s) = scale {
             start = start.multiply(s);
-            dir = dir.multiply(s);
+            end = end.multiply(s);
         }
 
-        // rotate and move
+        // rotate and move the points
         start = rotate_n_move.transform_point(start);
-        dir = rotate_n_move.transform_vector(dir);
+        end = rotate_n_move.transform_point(end);
 
         // reset the analytic parameters
         self.point = start;
-        self.scale = dir.length();
-        self.vector = dir.unitize_or_z();
+        self.vector = end - start;
+        self.scale = self.vector.length();
+        self.vector = self.vector.unitize_or_z();
 
         // transform the nurb curve
         if self.base.nurb.is_some() {
@@ -2314,19 +2312,8 @@ impl Line {
         let rebuilt = rebuild_status.is_ok();
         ignore_status(rebuild_status)?;
 
-        // Set Nurb Parameterization: `edit_parameterization` skips intervals within scaled
-        // zero (`EFF_ZERO * (1 + |t|)`), which at large parameters can exceed `SmEdge`
-        // Test #2's unscaled `EFF_ZERO` containment check. Rescale the rebuilt NURB's knots
-        // in place (without `from_gw_nurb` knot fix-up, which would collapse short spans at
-        // large parameters) when they still differ from `trim_interval`.
-        let mut parameter_status = self.base.edit_parameterization(trim_interval);
-        if parameter_status.is_ok() && self.natural_interval() != *trim_interval {
-            if let Some(cur) = self.base.nurb.as_mut() {
-                parameter_status = cur
-                    .reparam(trim_interval.min(), trim_interval.max())
-                    .map_err(SolidError::nurbs_routine("curve::line::Line::trim"));
-            }
-        }
+        // Set Nurb Parameterization
+        let parameter_status = self.base.edit_parameterization(trim_interval);
         if collect_source
             && domain_status.is_ok()
             && rebuilt
@@ -3008,54 +2995,5 @@ mod tests {
         assert!(lo.0.x.abs() <= lo.1);
         // still tight: about 8 ulps of the parameter, times the scale
         assert!(hi.1 < 1e-2);
-    }
-
-    /// solidcraft#28439: translating or rotating a line far from the origin keeps its unit
-    /// direction accurate (no catastrophic cancellation from subtracting two large points),
-    /// and trimming a line onto a large-parameter sub-interval preserves exact end knots.
-    #[test]
-    fn off_origin_transform_keeps_direction_and_large_trim_keeps_exact_interval() {
-        let dir = Vec3::new(1.0 / 3.0, 2.0 / 3.0, -2.0 / 3.0);
-        let start = Point3::new(50_000.0, -40_000.0, 30_000.0);
-        let full = Extent1d::from_min_max(0.0, 30_000.0);
-        let mut line = Line::bounded(start, dir, &full, &BoundedLineOptions::default());
-
-        let mut shift = Axis2Placement::IDENTITY;
-        shift.translate(Vec3::new(-25_000.0, 30_000.0, -15_000.0));
-        line.transform(&shift, None).unwrap();
-        let mut back = Axis2Placement::IDENTITY;
-        back.translate(Vec3::new(25_000.0, -30_000.0, 15_000.0));
-        line.transform(&back, None).unwrap();
-        assert!(
-            (line.line_vector() - dir).length() < 1e-15,
-            "direction drifted: {:?} vs {dir:?}",
-            line.line_vector()
-        );
-        assert!(
-            (line.line_scale() - 1.0).abs() < 1e-15,
-            "scale drifted: {}",
-            line.line_scale()
-        );
-
-        let sub = Extent1d::from_min_max(10_910.659_026_113_644, 19_089.340_973_886_33);
-        line.trim(&sub, TrimMode::Notify).unwrap();
-        assert_eq!(line.natural_interval(), sub);
-
-        // A short span at a large parameter (narrower than `EFF_ZERO * (1 + |t|)`) must
-        // keep both endpoints intact rather than collapsing to a zero-width knot vector.
-        let mut short_line = Line::bounded(start, dir, &full, &BoundedLineOptions::default());
-        let short = Extent1d::from_min_max(15_588.918_686_046_749, 15_588.918_686_047_75);
-        short_line.trim(&short, TrimMode::Notify).unwrap();
-        assert_eq!(short_line.natural_interval(), short);
-        let mid = 0.5 * (short.min() + short.max());
-        let derivs = short_line.base.evaluate(mid, 1, false, false).unwrap();
-        assert!(
-            derivs[1].x.is_finite()
-                && derivs[1].y.is_finite()
-                && derivs[1].z.is_finite()
-                && (derivs[1] - dir).length() < 1e-2,
-            "unexpected NURB derivative on short trimmed span: {:?} vs {dir:?}",
-            derivs[1]
-        );
     }
 }

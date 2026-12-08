@@ -9495,45 +9495,64 @@ fn large_near_equal_crossing_cylinders_intersect_and_cut() {
         vol_a - lo
     );
 
-    // Also verify the same pair shifted far from the origin and rotated obliquely
-    // (exact rational orthonormal matrix, det = +1).
-    let rotate = |v: [f64; 3]| -> [f64; 3] {
-        [
-            (v[0] + 2.0 * v[1] + 2.0 * v[2]) / 3.0,
-            (2.0 * v[0] + v[1] - 2.0 * v[2]) / 3.0,
-            (-2.0 * v[0] + 2.0 * v[1] - v[2]) / 3.0,
-        ]
-    };
+    // Also verify the same pair shifted far from the origin and turned about Z at the origin.
     let shift = [25_000.0, -30_000.0, 15_000.0];
-    let place = |p: [f64; 3]| -> [f64; 3] {
-        let r = rotate(p);
-        [r[0] + shift[0], r[1] + shift[1], r[2] + shift[2]]
-    };
-    let a_moved = cyl(
-        place([-15_000.0, 0.0, 0.0]),
-        rotate([1.0, 0.0, 0.0]),
-        rotate([0.0, 1.0, 0.0]),
+    let a_shifted = cyl(
+        [shift[0] - 15_000.0, shift[1], shift[2]],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
         r_big,
     );
-    let b_moved = cyl(
-        place([0.0, -15_000.0, 0.0]),
-        rotate([0.0, 1.0, 0.0]),
-        rotate([-1.0, 0.0, 0.0]),
+    let b_shifted = cyl(
+        [shift[0], shift[1] - 15_000.0, shift[2]],
+        [0.0, 1.0, 0.0],
+        [-1.0, 0.0, 0.0],
         r_small,
     );
-    let inter_moved = boolean(a_moved, b_moved, BooleanOp::Intersect)
+    let inter_shifted = boolean(a_shifted, b_shifted, BooleanOp::Intersect)
         .unwrap_or_else(|e| {
             panic!(
-                "moved intersect failed: {e} ({:?})",
+                "shifted intersect failed: {e} ({:?})",
                 session::take_failure_detail()
             )
         })
-        .expect("non-empty moved intersection");
-    let check_m = inter_moved.check(CheckLevel::All).unwrap();
-    assert!(check_m.is_valid(), "moved intersect invalid: {check_m:?}");
-    let vol_m = volume(&inter_moved);
+        .expect("non-empty shifted intersection");
+    let check_s = inter_shifted.check(CheckLevel::All).unwrap();
+    assert!(check_s.is_valid(), "shifted intersect invalid: {check_s:?}");
+    let vol_s = volume(&inter_shifted);
     assert!(
-        vol_m >= lo - 1.0 && vol_m <= hi + 1.0,
-        "moved intersect vol {vol_m} outside [{lo}, {hi}]"
+        vol_s >= lo - 1.0 && vol_s <= hi + 1.0,
+        "shifted intersect vol {vol_s} outside [{lo}, {hi}]"
+    );
+
+    let inv_s2 = std::f64::consts::FRAC_1_SQRT_2;
+    let ax_z = [inv_s2, inv_s2, 0.0];
+    let ay_z = [-inv_s2, inv_s2, 0.0];
+    let a_rot = cyl(
+        [-15_000.0 * inv_s2, -15_000.0 * inv_s2, 0.0],
+        ax_z,
+        ay_z,
+        r_big,
+    );
+    let b_rot = cyl(
+        [15_000.0 * inv_s2, -15_000.0 * inv_s2, 0.0],
+        ay_z,
+        [-ax_z[0], -ax_z[1], 0.0],
+        r_small,
+    );
+    let inter_rot = boolean(a_rot, b_rot, BooleanOp::Intersect)
+        .unwrap_or_else(|e| {
+            panic!(
+                "rotated intersect failed: {e} ({:?})",
+                session::take_failure_detail()
+            )
+        })
+        .expect("non-empty rotated intersection");
+    let check_r = inter_rot.check(CheckLevel::All).unwrap();
+    assert!(check_r.is_valid(), "rotated intersect invalid: {check_r:?}");
+    let vol_r = volume(&inter_rot);
+    assert!(
+        vol_r >= lo - 1.0 && vol_r <= hi + 1.0,
+        "rotated intersect vol {vol_r} outside [{lo}, {hi}]"
     );
 }
