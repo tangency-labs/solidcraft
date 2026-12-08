@@ -1222,6 +1222,60 @@ pub fn faces_closest(_a: &Body, _faces: &[usize], _b: &Body, _to: &[usize]) -> R
     refused("the closest points between faces")
 }
 
+/// A body made ready for distance queries. The stub build keeps the body's mesh and its chord
+/// tolerance, which give the box around the body, and answers no exact query ([`body_distance`],
+/// [`overlap_witness`]).
+pub struct DistanceShape<'a> {
+    body: std::marker::PhantomData<&'a Body>,
+    mesh: &'a solidcraft_kernel_api::Mesh,
+    chord: f64,
+}
+
+impl<'a> DistanceShape<'a> {
+    /// `mesh` is `body`'s mesh, within `chord` (mm) of its faces.
+    pub fn new(_body: &'a Body, mesh: &'a solidcraft_kernel_api::Mesh, chord: f64) -> DistanceShape<'a> {
+        let chord = if chord.is_finite() && chord > 0.0 { chord } else { 0.0 };
+        DistanceShape { body: std::marker::PhantomData, mesh, chord }
+    }
+
+    /// The box around the body: its mesh's, grown by the chord tolerance.
+    pub fn bounds(&self) -> cad_geom::Aabb3 {
+        self.mesh_bounds().inflated(self.chord)
+    }
+
+    /// The box around the mesh's finite triangle corners.
+    pub fn mesh_bounds(&self) -> cad_geom::Aabb3 {
+        let mut b = cad_geom::Aabb3::EMPTY;
+        for p in self.mesh.triangles.iter().flatten().filter_map(|&i| self.mesh.positions.get(i as usize)) {
+            if p.is_finite() {
+                b.add(*p);
+            }
+        }
+        b
+    }
+
+    /// How far the mesh may lie from the faces (mm).
+    pub fn chord(&self) -> f64 {
+        self.chord
+    }
+}
+
+/// The minimum distance between the bodies of `a` and `b`, when it is within `limit`.
+///
+/// # Errors
+/// Always, in the stub build: it measures no body.
+pub fn body_distance(_a: &DistanceShape, _b: &DistanceShape, _limit: f64) -> Result<Option<BodyDistance>> {
+    refused("the distance between bodies")
+}
+
+/// A point inside both bodies of `a` and `b`, when their interiors overlap.
+///
+/// # Errors
+/// Always, in the stub build: it measures no body.
+pub fn overlap_witness(_a: &DistanceShape, _b: &DistanceShape) -> Result<Option<Vec3>> {
+    refused("an overlap between bodies")
+}
+
 /// Every planar face of `body` lying in `plane` within `tolerance`.
 ///
 /// # Errors
