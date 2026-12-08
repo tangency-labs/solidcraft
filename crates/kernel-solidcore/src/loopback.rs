@@ -165,11 +165,20 @@ impl LoopbackKernel {
     /// The result crosses as any body does ([`Loopback::of`]), but what solidcore knows of its
     /// own results and no interface carries stays on the loopback's form, as another kernel keeps
     /// its own state on the bodies it made: the rounds a later round re-blends at a corner where
-    /// they meet, and the faces built fast and not proved yet.
+    /// they meet, the faces built fast and not proved yet, and the lines faces were split along on
+    /// purpose, which keep solidcore from merging the coplanar pieces back (another kernel keeps
+    /// such faces apart by itself).
     fn hold_made(body: Body) -> Arc<dyn HeldBody> {
         let made = unhold(body);
         let Loopback { body: form } = Loopback::of(&made);
-        Arc::new(Loopback { body: Body { rounds: made.rounds, unchecked: made.unchecked, ..form } })
+        let form = Body {
+            rounds: made.rounds,
+            unchecked: made.unchecked,
+            splits: made.splits,
+            regularization_protected: made.regularization_protected,
+            ..form
+        };
+        Arc::new(Loopback { body: form })
     }
 }
 
@@ -1436,6 +1445,27 @@ mod tests {
         let made = LoopbackKernel::own(&*made).unwrap();
         assert_eq!(want.face_count(), 10);
         assert_eq!(made.record(), want.record());
+    }
+
+    /// A face the loopback split stays in two pieces on its own form: Offset Face on one piece
+    /// moves that piece alone, as on solidcore's split, not the whole face it came from.
+    #[test]
+    fn a_loopback_split_keeps_its_pieces_apart_on_its_form() {
+        use solidcraft_kernel_api::HeldKernel as _;
+        let solid = boxed();
+        let top = solid.face_at(Vec3::new(5.0, 10.0, 30.0), 1e-6).unwrap();
+        let plane = solidcore_record::Plane { origin: Vec3::new(5.0, 0.0, 0.0), x: Vec3::new(0.0, 1.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
+        let want = crate::split_faces(&solid, &[top], &crate::SplitTool::Plane(plane)).unwrap();
+        let tool = solidcraft_kernel_api::HeldSplitTool::Plane(plane);
+        let made = LoopbackKernel.split_faces(&*LoopbackKernel::hold_made(solid), &[top as u64], &tool).unwrap().unwrap();
+        let piece = Vec3::new(2.0, 10.0, 30.0);
+        let moved = LoopbackKernel.offset_faces(&*made, &[piece], 2.0).unwrap().unwrap();
+        let form = LoopbackKernel::own(&*made).unwrap();
+        assert_eq!(form.split_keep(), want.split_keep());
+        assert!(form.regularization_protected, "an authored boundary");
+        let want_moved = crate::offset_faces(&want, &[piece], 2.0).unwrap();
+        assert_eq!(want_moved.face_count(), 8, "the piece stands 2 mm above the rest of the top");
+        assert_eq!(LoopbackKernel::own(&*moved).unwrap().record(), want_moved.record());
     }
 
     #[test]
