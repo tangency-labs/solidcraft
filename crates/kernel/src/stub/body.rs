@@ -218,6 +218,68 @@ impl Body {
         refused("the faces of the body")
     }
 
+    /// The face nearest `p` and how far it is; none (counted) in the stub build.
+    #[must_use]
+    pub fn nearest_face(&self, _p: Vec3) -> Option<(f64, usize)> {
+        unanswered("Body::nearest_face", None)
+    }
+
+    /// The face's plane, when it is planar; none (counted) in the stub build.
+    #[must_use]
+    pub fn face_plane(&self, _index: usize) -> Option<Plane> {
+        unanswered("Body::face_plane", None)
+    }
+
+    /// The body's volume at a tolerance; none (counted) in the stub build.
+    #[must_use]
+    pub fn volume_at(&self, _tol: f64) -> Option<f64> {
+        unanswered("Body::volume_at", None)
+    }
+
+    /// The memory the body keeps. The stub keeps no geometry of its own: none (counted).
+    #[must_use]
+    pub fn retained_bytes(&self) -> usize {
+        unanswered("Body::retained_bytes", 0)
+    }
+
+    /// Each edge's faces and polyline; none (counted) in the stub build.
+    #[must_use]
+    pub fn edge_faces_and_points(&self) -> Vec<(Vec<u32>, Vec<Vec3>)> {
+        unanswered("Body::edge_faces_and_points", Vec::new())
+    }
+
+    /// The edge nearest `p` and how far it is.
+    ///
+    /// # Errors
+    /// The stub's refusal: no kernel meshes its edges.
+    pub fn nearest_edge(&self, _p: Vec3, _tol: f64) -> Result<Option<(usize, f64)>> {
+        refused("the edge nearest a point")
+    }
+
+    /// The face `p` lies on.
+    ///
+    /// # Errors
+    /// The stub's refusal: no kernel places a point on a face.
+    pub fn face_at_point(&self, _p: Vec3) -> Result<Option<usize>> {
+        refused("the face at a point")
+    }
+
+    /// Each edge as a polyline.
+    ///
+    /// # Errors
+    /// The stub's refusal: no kernel meshes its edges.
+    pub fn edge_polylines(&self, _tol: f64) -> Result<Vec<Vec<Vec3>>> {
+        refused("the edges of the body as polylines")
+    }
+
+    /// Where the line through `through` along `direction` meets face `face_index`.
+    ///
+    /// # Errors
+    /// The stub's refusal: no kernel meets a line with a face.
+    pub fn face_line_hit(&self, _face_index: usize, _through: Vec3, _direction: Vec3) -> Result<Option<Vec3>> {
+        refused("where a line meets a face")
+    }
+
     /// How many shells of faces the body has, from the topology its kernel gives (none, counted,
     /// where it gives none).
     #[must_use]
