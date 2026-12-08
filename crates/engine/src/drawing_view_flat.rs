@@ -185,7 +185,7 @@ pub fn bend_note_items(flat: &Flat, frame: &ViewFrame, notes: &[(usize, String)]
     for (number, text) in notes {
         let Some(&(a, b, _, _)) = flat.bends.iter().find(|bend| bend.3 == *number) else { continue };
         let (a, b) = (map.apply(a), map.apply(b));
-        let Some(along) = solidcraft_feature_drawing::bend_note::reading_way(a, b) else { continue };
+        let Some(along) = cad_geom::vec_geom::reading_way(a, b) else { continue };
         let set = Text::set(Some(text), TEXT_MM, lettering, &TextStyle::default());
         if set.runs.is_empty() {
             continue;
