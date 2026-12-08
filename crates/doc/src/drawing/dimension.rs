@@ -153,7 +153,11 @@ pub fn reading_label_in(kind: LabelKind, value: f64, units: &str, decimals: u8, 
     let length = || {
         let zero = length_in_format(0.0, units, decimals, format);
         // A length before its origin that reads as zero is at it: `0`, never `-0`.
-        if value < 0.0 && length_in_format(-value, units, decimals, format) == zero { zero } else { length_in_format(value, units, decimals, format) }
+        if value <= 0.0 && length_in_format(-value, units, decimals, format) == zero {
+            zero
+        } else {
+            length_in_format(value, units, decimals, format)
+        }
     };
     match kind {
         LabelKind::Length => length(),
