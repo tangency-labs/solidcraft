@@ -949,7 +949,7 @@ fn without_t_junctions(c: Canonical, offsets: &Offsets, tol: f64) -> Result<Cano
     if splits.is_empty() {
         return Ok(c);
     }
-    let split = solidcraft_geom::brep::split_edges(r, &splits, &crate::services::brep::eval::RecordGeometry)
+    let split = solidcraft_geom::brep::split_edges(r, &splits, &crate::record_geometry::RecordGeometry)
         .map_err(|e| failed(format!("stitch: splitting edges at the other sheets' vertices: {e}")))?;
     let faces =
         split.faces.iter().map(|f| c.faces.get(*f as usize).copied().ok_or_else(|| failed("stitch: a face reference"))).collect::<Result<_>>()?;
@@ -2922,7 +2922,7 @@ mod imp {
         ends: [solidcore_ops::sweep::LoftEnd; 2],
     ) -> Result<(Brep, Option<Vec<Vec<usize>>>)> {
         let (curves, _) = sheet_skin(sections);
-        let (body, sources) = solidcore_ops::sweep::loft_sheet_with_ends(&curves, ends).map_err(|e| match e {
+        let (body, sources) = crate::watch::under_stop(|| solidcore_ops::sweep::loft_sheet_with_ends(&curves, ends)).map_err(|e| match e {
             solidcore_ops::Error::Argument => invalid("surface loft: a section or an end refused"),
             e => failed(format!("surface loft: {e}")),
         })?;
@@ -2941,7 +2941,7 @@ mod imp {
     ) -> Result<(Brep, Option<Vec<Vec<usize>>>)> {
         let (curves, degree) = sheet_skin(sections);
         let ops = |e: solidcore_ops::Error| failed(format!("surface loft: {e}"));
-        let (body, sources) = solidcore_ops::sweep::loft_sheet_leaving(&curves, degree, leaves)
+        let (body, sources) = crate::watch::under_stop(|| solidcore_ops::sweep::loft_sheet_leaving(&curves, degree, leaves))
             .map_err(|e| crate::loft_shape::leave_refused(&e, reversed).unwrap_or_else(|| ops(e)))?;
         let (r, _) = body.to_record().map_err(ops)?;
         let check = SmBrep::from_record(&r, true).and_then(|b| b.check(CheckLevel::All)).map_err(sm("surface loft"))?;
