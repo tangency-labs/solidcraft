@@ -111,6 +111,8 @@ pub struct Input {
     /// The device app connected over the navigation bridge, by the name it gave (or "?" before it
     /// gave one); none while no app is connected, and in builds without a bridge.
     pub bridge: Option<String>,
+    /// Drops emulated mouse-button events that 3DxWare emits alongside mapped 3D mouse buttons.
+    button_guard: ButtonGuard,
 }
 
 /// What the Linux reader found: smed's socket, the spacenavd socket and a direct (hidraw) 3D mouse,
@@ -290,9 +292,46 @@ fn measured_ids(device: &str) -> Option<(u16, u16)> {
 /// from 0, not by 3Dconnexion's ids as the table does. Keys with no job here (Roll, the rotation
 /// lock, which a driver that keeps one handles itself) start empty, and so does an Enterprise read
 /// without smed (`measured_ids`).
+/// The SpaceMouse Enterprise read through smed also starts with SolidCraft's commands on its keys
+/// 1–12 (`ENTERPRISE_COMMANDS`).
 pub fn default_button_jobs(device: &str) -> std::collections::BTreeMap<u8, ButtonJob> {
     let table = measured_ids(device).and_then(|(vendor, product)| solidcraft_space_mouse::buttons::defaults(vendor, product));
-    table.unwrap_or_default().into_iter().filter_map(|(number, action)| Some((number, job_of(action)?))).collect()
+    let mut jobs: std::collections::BTreeMap<u8, ButtonJob> =
+        table.unwrap_or_default().into_iter().filter_map(|(number, action)| Some((number, job_of(action)?))).collect();
+    if device.starts_with("smed ") && device_ids(device) == Some(ENTERPRISE) {
+        jobs.extend(ENTERPRISE_COMMANDS.iter().map(|&(number, id)| (number, ButtonJob::Command(id.into()))));
+    }
+    jobs
+}
+
+/// The SpaceMouse Enterprise's vendor and product ids.
+const ENTERPRISE: (u16, u16) = (0x256f, 0xc633);
+
+/// SolidCraft's commands on the SpaceMouse Enterprise's keys 1–12 read through smed, by button
+/// number (13 to 22 are printed "1" to "10", 77 and 78 "11" and "12"). 3Dconnexion's driver gives
+/// these keys a job per application, so they are SolidCraft's choice rather than a measurement
+/// (`solidcraft_space_mouse::buttons` holds those): the display's top row sketches, its bottom row
+/// models, and 11 and 12 undo and redo. The views have keys of their own (T, R, F, ISO, Fit).
+const ENTERPRISE_COMMANDS: &[(u8, &str)] = &[
+    (13, "sketch.create"),
+    (14, "sketch.line"),
+    (15, "sketch.rectangle.two_point"),
+    (16, "sketch.circle.center"),
+    (17, "sketch.dimension"),
+    (18, "sketch.finish"),
+    (19, "solid.extrude"),
+    (20, "solid.revolve"),
+    (21, "solid.fillet"),
+    (22, "solid.hole"),
+    (77, "edit.undo"),
+    (78, "edit.redo"),
+];
+
+/// The buttons the Buttons section lists for `device` before any is pressed: every key we have
+/// measured on it, with or without a job. None for a device we haven't measured, or for an
+/// Enterprise read without smed (`measured_ids`), whose buttons show once pressed, as before.
+pub fn known_buttons(device: &str) -> Vec<u8> {
+    measured_ids(device).map(|(vendor, product)| solidcraft_space_mouse::buttons::measured(vendor, product)).unwrap_or_default()
 }
 
 /// The measured long-press jobs of `device` (the Enterprise's T, R and F give the opposite views).
@@ -303,8 +342,9 @@ pub fn default_long_button_jobs(device: &str) -> std::collections::BTreeMap<u8, 
 
 /// Whether a button may do anything now: only where navigation and the keyboard shortcuts would
 /// work (`navigate_frame`, `toolbar::shortcuts`), so a press in the background, with a picker open
-/// or while a field takes the keyboard doesn't move the view or run a command.
-fn buttons_active(app: &SolveApp, ctx: &egui::Context, focused: bool) -> bool {
+/// or while a field takes the keyboard doesn't move the view or run a command. The display says
+/// "paused" while this is false for a window with the focus.
+pub fn buttons_active(app: &SolveApp, ctx: &egui::Context, focused: bool) -> bool {
     app.preferences.space_mouse_enabled
         && focused
         && !app.prefs_window.shell.open
@@ -376,6 +416,7 @@ pub fn buttons_hook(app: &mut SolveApp, ctx: &egui::Context, seen: Buttons, raw:
     // Each button with a job for either kind of press: its short job, and its long job (the short
     // one when it has none of its own).
     let numbers: std::collections::BTreeSet<u8> = jobs.keys().chain(long_jobs.keys()).copied().collect();
+    let mut non_modifier_active = false;
     for number in numbers {
         let short = jobs.get(&number);
         let long = long_jobs.get(&number).or(short);
@@ -391,11 +432,19 @@ pub fn buttons_hook(app: &mut SolveApp, ctx: &egui::Context, seen: Buttons, raw:
                 }
                 _ => {}
             }
+            if !is_modifier_job(job) && (down.contains(number) || active.contains(number)) {
+                non_modifier_active = true;
+            }
             if active.contains(number) {
                 run_button_job(app, job, keyboard, raw);
             }
         }
     }
+    if !app.preferences.space_mouse_enabled {
+        app.space_mouse.button_guard.active_at = None;
+    }
+    let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
+    app.space_mouse.button_guard.filter(non_modifier_active, now, ctx, &mut raw.events);
     app.space_mouse.held = held;
     let add = |modifiers: &mut egui::Modifiers| {
         modifiers.shift |= held.shift;
@@ -446,10 +495,75 @@ pub(crate) fn run_button_job(app: &mut SolveApp, job: &ButtonJob, modifiers: egu
         }
         ButtonJob::Key(_) => {}
         ButtonJob::Command(id) => {
-            if solidcraft_engine::find_command(id).is_some_and(|c| c.info(&app.session).enabled) {
+            if job_runs_now(app, job) {
                 app.start(id);
             }
         }
+    }
+}
+
+/// Whether a key with `job` would run it now: a command only when the engine lets it start in the
+/// current state (a sketch tool only in a sketch); views, keys and Settings always.
+/// The display greys what this is false for, so it shows what the keys do.
+pub fn job_runs_now(app: &SolveApp, job: &ButtonJob) -> bool {
+    match job {
+        ButtonJob::Command(id) => solidcraft_engine::find_command(id).is_some_and(|c| c.info(&app.session).enabled),
+        ButtonJob::Settings | ButtonJob::View(_) | ButtonJob::Key(_) => true,
+    }
+}
+
+/// Whether `job` acts as a held keyboard modifier rather than a standalone action.
+fn is_modifier_job(job: &ButtonJob) -> bool {
+    matches!(job, ButtonJob::Key(ButtonKey::Shift | ButtonKey::Ctrl | ButtonKey::Alt))
+}
+
+/// 3DxWare turns a 3D mouse's side buttons into mouse-button clicks or menus for programs it has
+/// no profile for (its keyboard and mouse emulation, as it does for the wheel; #1380, #25764).
+/// While a SpaceMouse button with a non-modifier SolidCraft job is active and for [`WHEEL_QUIET_S`]
+/// after, drop emulated secondary, middle, and extra pointer-button events so the button runs its
+/// mapped job only without also opening a context or radial menu. Held modifier buttons
+/// (`Shift`, `Ctrl`, `Alt`) and real mouse buttons already held down keep their pointer events.
+#[derive(Debug, Default)]
+struct ButtonGuard {
+    active_at: Option<f64>,
+    suppressed: [bool; 4],
+}
+
+impl ButtonGuard {
+    fn slot(button: egui::PointerButton) -> Option<usize> {
+        match button {
+            egui::PointerButton::Secondary => Some(0),
+            egui::PointerButton::Middle => Some(1),
+            egui::PointerButton::Extra1 => Some(2),
+            egui::PointerButton::Extra2 => Some(3),
+            _ => None,
+        }
+    }
+
+    fn filter(&mut self, active: bool, now: f64, ctx: &egui::Context, events: &mut Vec<egui::Event>) {
+        if active {
+            self.active_at = Some(now);
+        }
+        let recent = self.active_at.is_some_and(|at| (0.0..=WHEEL_QUIET_S).contains(&(now - at)));
+        events.retain(|event| {
+            let egui::Event::PointerButton { button, pressed, .. } = event else { return true };
+            let Some(slot) = Self::slot(*button) else { return true };
+            if *pressed {
+                if recent {
+                    self.suppressed[slot] = true;
+                    return false;
+                }
+                return true;
+            }
+            if self.suppressed[slot] {
+                self.suppressed[slot] = false;
+                return false;
+            }
+            if recent && !ctx.input(|i| i.pointer.button_down(*button)) {
+                return false;
+            }
+            true
+        });
     }
 }
 
@@ -815,6 +929,65 @@ pub fn bridge_frame(app: &mut SolveApp, ctx: &egui::Context, motion: BridgeMotio
     moved || viewed
 }
 
+/// The 3D mouse key a device app's `motion` and `button` are read and saved under (calibration,
+/// button jobs): `bridge ` and the name it gave for its device, else for itself.
+pub fn bridge_device(name: &str) -> String {
+    format!("{BRIDGE_DEVICE_PREFIX}{name}")
+}
+
+/// What every [`bridge_device`] key starts with.
+pub const BRIDGE_DEVICE_PREFIX: &str = "bridge ";
+
+/// The 3D mouse key a device read over OpenAxis (Rotatrix's ball, through its desktop app) is read
+/// and saved under: `openaxis ` and the name its server gave.
+pub fn openaxis_device(name: &str) -> String {
+    format!("{OPENAXIS_DEVICE_PREFIX}{name}")
+}
+
+/// What every [`openaxis_device`] key starts with.
+pub const OPENAXIS_DEVICE_PREFIX: &str = "openaxis ";
+
+/// Whether `device` is a 3D mouse that another program reads and hands on already calibrated (the
+/// navigation bridge's, or one read over OpenAxis): there is nothing to calibrate here.
+pub fn read_by_device_app(device: &str) -> bool {
+    device.starts_with(BRIDGE_DEVICE_PREFIX) || device.starts_with(OPENAXIS_DEVICE_PREFIX)
+}
+
+/// One axis of a cap read by another program (a device app's `motion`), a share of the cap's full deflection (-1 to 1; a value
+/// past that is the cap at the end of its travel, and one that isn't a finite number is none), in
+/// the raw units a cap reports: 0 stays 0, and any other value lands past the dead zone by its share
+/// of the travel there is beyond it, so [`DriverMapping::apply`] reads back the share sent. Shares
+/// under about 0.0015 round to rest.
+pub fn cap_units(share: f64) -> i16 {
+    let share = bridge_step(share).clamp(-1.0, 1.0);
+    if share == 0.0 {
+        return 0;
+    }
+    // Within ±FULL_TRAVEL, so the cast is exact.
+    (share.signum() * (DEAD_ZONE + share.abs() * (FULL_TRAVEL - DEAD_ZONE))).round() as i16
+}
+
+/// A device app's six `motion` shares (tx, ty, tz, rx, ry, rz) as a cap's reading.
+pub fn share_axes(shares: [f64; 6]) -> Axes {
+    shares.map(cap_units).into()
+}
+
+/// One frame of a 3D mouse that another program reads and hands on as shares of full deflection
+/// (the navigation bridge's `motion`, or any other client of a device's own program): the device,
+/// keyed `device` (for the bridge, [`bridge_device`]), is the 3D mouse read this frame, and
+/// `shares` (tx, ty, tz, rx, ry, rz, see [`cap_units`]) its reading, zeros at rest. Call it every
+/// frame while that device is the one read, as the HID reader calls [`navigate_frame`]. It goes
+/// through [`navigate_frame`] as a cap read without a driver profile does (3DxWare's object mode),
+/// so calibration, axis assignment, invert, speed, the motion model, the Traced pivot and its rest,
+/// horizon lock and the sketch rules all apply. `arrived` says whether a reading came since the
+/// last frame (the calibration window needs it). Its keys go to [`buttons_hook`] with the same
+/// `device`. Returns whether the view got motion.
+pub fn cap_shares_frame(app: &mut SolveApp, ctx: &egui::Context, device: String, shares: [f64; 6], arrived: bool, seconds: f64) -> bool {
+    app.space_mouse.device = Some(device);
+    app.space_mouse.retained = !arrived;
+    navigate_frame(app, ctx, DriverMapping::object_mode(), share_axes(shares), seconds)
+}
+
 /// The cap's `motion` as the chosen motion model moves the view. Object moves the model the way
 /// the cap goes. Target camera moves the camera that way instead, so the model goes the other way
 /// along every axis; the view still turns around the same point. The user's per-axis Invert is
@@ -830,8 +1003,13 @@ pub fn moved_as(motion: Motion, model: crate::prefs::SpaceMouseMotion) -> Motion
 /// per second to pan and about two radians per second to turn, independent of frame rate.
 fn normalized(value: i16) -> f64 {
     let v = f64::from(value);
-    if v.abs() <= 20.0 { 0.0 } else { v.signum() * ((v.abs() - 20.0) / 330.0).min(1.0) }
+    if v.abs() <= DEAD_ZONE { 0.0 } else { v.signum() * ((v.abs() - DEAD_ZONE) / (FULL_TRAVEL - DEAD_ZONE)).min(1.0) }
 }
+
+/// The raw reading, either way of 0, that counts as rest.
+const DEAD_ZONE: f64 = 20.0;
+/// The raw reading of a full deflection ([`FULL_SCALE`]).
+const FULL_TRAVEL: f64 = 350.0;
 
 #[cfg(test)]
 mod tests {
@@ -1124,6 +1302,60 @@ mod tests {
         raw.events.iter().filter(|e| matches!(e, egui::Event::Key { key: k, pressed: true, .. } if *k == key)).count()
     }
 
+    /// The Enterprise read through smed starts with SolidCraft's commands on its keys 1–12, each a
+    /// command the app has, by the key printed on it; no other device or reader gets them.
+    #[test]
+    fn an_enterprise_through_smed_starts_with_commands_on_keys_1_to_12() {
+        let jobs = default_button_jobs("smed 256f:c633");
+        let printed = |key: &str| jobs.get(&smed_key(key)).cloned();
+        let command = |id: &str| Some(ButtonJob::Command(id.into()));
+        assert_eq!(printed("1"), command("sketch.create"));
+        assert_eq!(printed("2"), command("sketch.line"));
+        assert_eq!(printed("6"), command("sketch.finish"));
+        assert_eq!(printed("7"), command("solid.extrude"));
+        assert_eq!(printed("10"), command("solid.hole"));
+        assert_eq!(printed("11"), command("edit.undo"));
+        assert_eq!(printed("12"), command("edit.redo"));
+        for &(number, id) in ENTERPRISE_COMMANDS {
+            assert!(solidcraft_engine::find_command(id).is_some(), "{id} is a command");
+            assert!(button_name("smed 256f:c633", number, false).parse::<u8>().is_ok_and(|key| (1..=12).contains(&key)), "{number}");
+        }
+        for device in ["hid 256f:c633", "web 256f:c633", "hid 046d:c62b", "smed 046d:c62b", "spacenavd"] {
+            assert!(!default_button_jobs(device).values().any(|job| matches!(job, ButtonJob::Command(_))), "{device} starts with no commands");
+        }
+    }
+
+    /// A measured device lists all its keys before any is pressed; an unknown one and an
+    /// Enterprise read without smed list none.
+    #[test]
+    fn known_buttons_are_the_measured_keys_of_a_measured_device() {
+        let enterprise = known_buttons("smed 256f:c633");
+        for number in [9, 27, 103, 104, 105] {
+            assert!(enterprise.contains(&number), "{number}: no job, still listed");
+        }
+        assert!(known_buttons("hid 046d:c62b").contains(&13), "the Pro's key 1");
+        for device in ["hid 256f:c633", "hid 1234:5678", "spacenavd"] {
+            assert!(known_buttons(device).is_empty(), "{device}");
+        }
+    }
+
+    /// The button number of the Enterprise key printed `key`.
+    fn smed_key(key: &str) -> u8 {
+        (1..=u8::MAX).find(|&number| button_name("smed 256f:c633", number, false) == key).unwrap_or_else(|| panic!("no key {key}"))
+    }
+
+    /// A command job runs only when the engine lets its command start now; the other jobs always do.
+    #[test]
+    fn a_job_runs_now_unless_its_command_cannot_start() {
+        let app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        assert!(!job_runs_now(&app, &ButtonJob::Command("sketch.line".into())), "no sketch is open");
+        assert!(job_runs_now(&app, &ButtonJob::Command("edit.undo".into())), "the engine lets Undo start");
+        assert!(!job_runs_now(&app, &ButtonJob::Command("no.such.command".into())));
+        for job in [ButtonJob::Settings, ButtonJob::View("top".into()), ButtonJob::Key(ButtonKey::Esc)] {
+            assert!(job_runs_now(&app, &job), "{job:?}");
+        }
+    }
+
     /// An Enterprise through smed: T, R and F held give the opposite views, its keys past 32 and the
     /// four keyboard keys do their jobs, and a long press does the button's long job instead of its
     /// short one; a button without a long job does its short job when held.
@@ -1150,6 +1382,8 @@ mod tests {
             (176, key(ButtonKey::Space)),
         ]
         .into();
+        let mut short = short;
+        short.extend(ENTERPRISE_COMMANDS.iter().map(|&(number, id)| (number, ButtonJob::Command(id.into()))));
         assert_eq!(default_button_jobs(device), short);
         // Read without smed, the Enterprise keeps its old default: no jobs, short or long.
         for direct in ["hid 256f:c633", "web 256f:c633"] {
@@ -1902,6 +2136,61 @@ mod tests {
         assert_eq!(events.len(), 1);
     }
 
+    /// #25764: pressing a mapped SpaceMouse side button (e.g. Button 1 = Fit, Button 2 = Home)
+    /// drops emulated secondary/middle/extra pointer-button events while keeping modifier-button
+    /// mouse chords and real mouse buttons that were already held down.
+    #[test]
+    fn mapped_non_modifier_buttons_drop_emulated_pointer_buttons_only() {
+        let device = "hid 256f:c635";
+        let pos = egui::pos2(400.0, 300.0);
+        let ptr = |button, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE };
+        let run_at = |app: &mut SolveApp, ctx: &egui::Context, time: f64, down: u32, taps: u32, events: Vec<egui::Event>| -> egui::RawInput {
+            let mut raw = egui::RawInput { focused: true, time: Some(time), events, ..Default::default() };
+            let seen =
+                Buttons { device: Some(device.into()), down: ButtonSet::from_mask(down), taps: ButtonSet::from_mask(taps), ..Default::default() };
+            buttons_hook(app, ctx, seen, &mut raw);
+            ctx.run_ui(raw.clone(), |_| {}).textures_delta.clear();
+            raw
+        };
+
+        let mut app = app();
+        app.space_mouse.device = Some(device.into());
+        app.preferences.radial_context_menu = false;
+        app.preferences.space_mouse_buttons.insert(
+            device.into(),
+            [(1, ButtonJob::View("fit".into())), (2, ButtonJob::View("home".into())), (3, ButtonJob::Key(ButtonKey::Shift))].into(),
+        );
+        let ctx = window(true);
+
+        // Button 1 (Fit) pressed alongside emulated Secondary press + release: Fit runs, Secondary is dropped.
+        let raw =
+            run_at(&mut app, &ctx, 1.0, 0b001, 0b001, vec![ptr(egui::PointerButton::Secondary, true), ptr(egui::PointerButton::Secondary, false)]);
+        assert!(!raw.events.iter().any(|e| matches!(e, egui::Event::PointerButton { .. })), "{:?}", raw.events);
+        assert!(app.cam_anim.is_some(), "Fit animation started");
+
+        // Button 2 (Home) tap with delayed Secondary release inside quiet window: dropped; Primary click kept.
+        let raw = run_at(&mut app, &ctx, 1.5, 0, 0b010, vec![ptr(egui::PointerButton::Primary, true), ptr(egui::PointerButton::Primary, false)]);
+        assert_eq!(raw.events.len(), 2, "Primary clicks are never dropped");
+        let raw = run_at(&mut app, &ctx, 1.55, 0, 0, vec![ptr(egui::PointerButton::Secondary, false)]);
+        assert!(raw.events.is_empty(), "trailing emulated release within quiet window is dropped");
+
+        // Once the quiet window passes, a normal Secondary click works again.
+        let raw = run_at(&mut app, &ctx, 2.0, 0, 0, vec![ptr(egui::PointerButton::Secondary, true), ptr(egui::PointerButton::Secondary, false)]);
+        assert_eq!(raw.events.len(), 2, "real Secondary click after quiet window is kept");
+
+        // Held modifier button (Shift) does not drop Secondary mouse clicks.
+        let raw =
+            run_at(&mut app, &ctx, 3.0, 0b100, 0b100, vec![ptr(egui::PointerButton::Secondary, true), ptr(egui::PointerButton::Secondary, false)]);
+        assert_eq!(raw.events.iter().filter(|e| matches!(e, egui::Event::PointerButton { .. })).count(), 2);
+
+        // A real Secondary button already held down keeps its release even if a mapped button is tapped.
+        run_at(&mut app, &ctx, 4.0, 0, 0, vec![ptr(egui::PointerButton::Secondary, true)]);
+        assert!(ctx.input(|i| i.pointer.secondary_down()));
+        let raw = run_at(&mut app, &ctx, 4.05, 0b001, 0b001, vec![ptr(egui::PointerButton::Secondary, false)]);
+        assert_eq!(raw.events.len(), 1, "release of already-held real mouse button is kept");
+        assert!(!ctx.input(|i| i.pointer.secondary_down()));
+    }
+
     /// A homemade device that sends push forward/back as its fifth axis, the other way round, at
     /// ten times 3Dconnexion's range.
     fn homemade() -> solidcraft_space_mouse::Calibration {
@@ -2280,6 +2569,83 @@ mod tests {
         let summed = (0..10).fold(BridgeMotion::default(), |sum, _| sum.plus(BridgeMotion { pan: [f64::MAX, 1.0], ..Default::default() }));
         assert_eq!(summed.pan, [BRIDGE_MAX_STEP, 10.0]);
         assert_eq!(BridgeMotion { zoom: f64::NAN, ..Default::default() }.plus(BridgeMotion::default()), BridgeMotion::default());
+    }
+
+    /// A device app's `motion` shares read back as the cap's: 1 is full deflection, a share is that
+    /// share of the travel past the dead zone, and values past the travel or not numbers are clamped.
+    #[test]
+    fn a_device_apps_motion_shares_are_the_caps_deflection() {
+        for share in [0.0, 0.25, -0.5, 1.0, -1.0, 0.003] {
+            let read = DriverMapping::default().apply(share_axes([share; 6]));
+            for value in read.translation.into_iter().chain(read.rotation) {
+                // Rounded to a whole raw unit: within half of one of the 330 past the dead zone.
+                assert!((value - share).abs() <= 0.5 / 330.0 + 1e-12, "{share} read as {value}");
+            }
+        }
+        assert_eq!(cap_units(1.0), FULL_SCALE);
+        assert_eq!(cap_units(5.0), FULL_SCALE, "past full deflection is full deflection");
+        assert_eq!(cap_units(f64::NAN), 0);
+        assert_eq!(cap_units(-f64::INFINITY), 0);
+        assert!(!share_axes([0.001; 6]).moving(), "a share too small to see is rest");
+    }
+
+    /// A device app's `motion` moves the view exactly as the same values from a 3D mouse on HID,
+    /// read without a driver profile: in both motion models, with an axis inverted and with the horizon
+    /// kept level.
+    #[test]
+    fn a_device_apps_motion_moves_the_view_as_the_same_cap_does() {
+        use crate::prefs::SpaceMouseMotion;
+        // Shares whose raw units are whole, so both paths read the same numbers: (raw - 20) / 330.
+        let shares = [0.5, -0.25, 0.1, 0.4, -0.3, 0.2];
+        let cap = Axes { translation: [185, -103, 53], rotation: [152, -119, 86] };
+        assert_eq!(share_axes(shares), cap);
+        for model in [SpaceMouseMotion::Object, SpaceMouseMotion::TargetCamera] {
+            for reverse in [[false; 6], [true, false, false, false, true, false]] {
+                for lock in [false, true] {
+                    let ctx = window(true);
+                    let setup = || {
+                        let mut app = app();
+                        app.preferences.space_mouse_motion = model;
+                        app.preferences.space_mouse_reverse = reverse;
+                        app.preferences.space_mouse_horizon_lock = lock;
+                        app.preferences.space_mouse_model_pivot = true;
+                        app.preferences.nav_bridge_enabled = true;
+                        app
+                    };
+                    let page = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+                    let mut hid = setup();
+                    hid.space_mouse.device = Some("hid 046d:c62b".into());
+                    let mut from_app = setup();
+                    for _ in 0..5 {
+                        assert!(frame(&mut hid, &ctx, DriverMapping::object_mode(), cap, 0.016));
+                        assert!(cap_shares_frame(&mut from_app, &ctx, bridge_device("Rotatrix"), shares, true, 0.016));
+                        crate::navigation::device(&mut from_app, page, crate::navigation::NavCaps::MODEL);
+                    }
+                    let what = format!("{model:?} reverse {reverse:?} lock {lock}");
+                    assert_ne!(hid.cam, app().cam, "{what}: the cap moved the view");
+                    assert_eq!(from_app.cam, hid.cam, "{what}");
+                    assert_eq!(from_app.viewport.device_pivot, hid.viewport.device_pivot, "{what}: the same Traced point");
+                    assert_eq!(from_app.space_mouse.device.as_deref(), Some("bridge Rotatrix"));
+                    // Rest from the app lets go of the turning point, as the cap's does.
+                    cap_shares_frame(&mut from_app, &ctx, bridge_device("Rotatrix"), [0.0; 6], true, 0.016);
+                    assert_eq!(from_app.viewport.device_pivot, None, "{what}");
+                }
+            }
+        }
+    }
+
+    /// A device app's keys run the jobs set for them in the Buttons section, as a 3D mouse's do.
+    #[test]
+    fn a_device_apps_keys_run_their_button_jobs() {
+        let mut app = app();
+        let ctx = window(true);
+        let device = bridge_device("Rotatrix");
+        app.preferences.space_mouse_buttons.insert(device.clone(), [(2, ButtonJob::Key(ButtonKey::Esc))].into_iter().collect());
+        let seen = |down: ButtonSet, taps: ButtonSet| Buttons { device: Some(device.clone()), down, taps, ..Default::default() };
+        press_seen(&mut app, &ctx, seen(ButtonSet::EMPTY, ButtonSet::EMPTY));
+        assert_eq!(escapes(&press_seen(&mut app, &ctx, seen(ButtonSet::of(2), ButtonSet::of(2)))), 1, "pressed once");
+        assert!(app.space_mouse.seen.contains(2), "the Buttons section lists it");
+        assert_eq!(escapes(&press_seen(&mut app, &ctx, seen(ButtonSet::of(2), ButtonSet::EMPTY))), 0, "held, not pressed again");
     }
 
     #[test]

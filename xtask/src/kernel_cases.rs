@@ -23,13 +23,14 @@ const DEFAULT_TIMEOUT_S: u64 = 180;
 /// How many cases ended in each status.
 type StatusCounts = BTreeMap<String, usize>;
 
+#[derive(Clone, Debug)]
 pub(crate) struct Options {
-    cli: Option<String>,
-    area: Option<String>,
+    pub(crate) cli: Option<String>,
+    pub(crate) area: Option<String>,
     timeout: Duration,
     pub(crate) jobs: usize,
     /// The run's output folder: `results.json` and the kernel's dumps (`dumps/`).
-    out: PathBuf,
+    pub(crate) out: PathBuf,
     /// `--known-failing FILE`: run as a regression gate against that baseline (see [`gate`]).
     known_failing: Option<PathBuf>,
     /// `--validation MODE`: when SMLib's full check runs on the cases' features (each_step,
@@ -38,6 +39,39 @@ pub(crate) struct Options {
     /// `--export DIR`: each case's corpus entry for solidcore's rig into DIR (`solidcraft-cli
     /// kernel-cases --export`), then DIR/manifest.json; no report is written.
     pub(crate) export: Option<PathBuf>,
+    /// `--base-cli PATH`: the base's build (`main`), which every case also runs on for the speed
+    /// and quality gate (`kernel_perf`).
+    pub(crate) base_cli: Option<String>,
+    /// `--base-results FILE`: the results main recorded for these cases on its own rig run (its
+    /// `results.json`), compared with this run's instead of running a base build (CI: no second
+    /// build per pull request).
+    pub(crate) base_results: Option<PathBuf>,
+    /// `--accepted-base FILE`: the base's `SLOWDOWNS_ACCEPTED`, whose lines are history, not this
+    /// change's acceptances (required with `--base-cli` or `--base-results`; a missing file has none).
+    pub(crate) accepted_base: Option<String>,
+    /// The run is the ladder's (`--ladder`), for the gate's report.
+    pub(crate) ladder: bool,
+    /// This tree's list of accepted slowdowns (`tests/kernel-cases/SLOWDOWNS_ACCEPTED`).
+    pub(crate) accepted: PathBuf,
+    /// `--kernel NAME`: every case runs with `SOLIDCRAFT_KERNEL=NAME` (a CLI built with that
+    /// kernel, `--cli`), its results in their own folder, and no report written
+    /// (`docs/design/kernel-layer.md` §8, "One comparison table").
+    pub(crate) kernel: Option<String>,
+    /// `--strict` (with `--kernel`): a case whose commands fell back to solidcore anywhere is
+    /// `fallback`, not a pass, the fallbacks its error.
+    pub(crate) strict: bool,
+}
+
+impl Options {
+    /// The same run with another build, its output in `out`.
+    pub(crate) fn with_cli(&self, cli: &str, out: PathBuf) -> Options {
+        Options { cli: Some(cli.to_string()), out, ..self.clone() }
+    }
+
+    /// The same run, `jobs` cases at a time.
+    pub(crate) fn with_jobs(&self, jobs: usize) -> Options {
+        Options { jobs, ..self.clone() }
+    }
 }
 
 /// The run's options; `out` is its output folder unless `--out` gives one.
@@ -45,9 +79,25 @@ pub(crate) fn options(rest: &[&str], out: &str) -> Result<Options, String> {
     let arg = |name: &str| rest.iter().position(|a| *a == name).and_then(|i| rest.get(i + 1)).map(|s| s.to_string());
     let secs = arg("--timeout").map(|t| t.parse::<u64>().map_err(|e| format!("--timeout: {e}"))).transpose()?.unwrap_or(DEFAULT_TIMEOUT_S);
     let jobs = arg("--jobs").map(|j| j.parse::<usize>().map_err(|e| format!("--jobs: {e}"))).transpose()?.unwrap_or(4).clamp(1, 32);
-    let out = arg("--out").map_or_else(|| root().join(out), PathBuf::from);
-    if rest.contains(&"--route") || rest.contains(&"--kernel") {
-        return Err("--route and --kernel are gone: the cases run on solidcore, the only kernel".into());
+    let kernel = arg("--kernel").map(|k| k.trim().to_string()).filter(|k| !k.is_empty() && !k.starts_with("--"));
+    if rest.contains(&"--kernel") && kernel.is_none() {
+        return Err("--kernel needs a kernel's name (SOLIDCRAFT_KERNEL's: loopback, probe, …)".into());
+    }
+    if kernel.is_some() && arg("--cli").is_none() {
+        return Err("--kernel needs --cli: a solidcraft-cli built with that kernel (the loopback's or the probe's feature)".into());
+    }
+    if rest.contains(&"--strict") && kernel.is_none() {
+        return Err("--strict grades the fallbacks to solidcore of a run on another kernel: give --kernel NAME".into());
+    }
+    let out = arg("--out").map_or_else(
+        || match &kernel {
+            Some(k) => root().join(format!("{out}-{k}")),
+            None => root().join(out),
+        },
+        PathBuf::from,
+    );
+    if rest.contains(&"--route") {
+        return Err("--route is gone: a run takes one kernel, --kernel NAME".into());
     }
     let known_failing = arg("--known-failing").map(|p| {
         let p = PathBuf::from(p);
@@ -61,7 +111,45 @@ pub(crate) fn options(rest: &[&str], out: &str) -> Result<Options, String> {
         let p = PathBuf::from(p);
         if p.is_absolute() { p } else { root().join(p) }
     });
-    Ok(Options { cli: arg("--cli"), area: arg("--area"), timeout: Duration::from_secs(secs), jobs, out, known_failing, validation, export })
+    let base_cli = arg("--base-cli");
+    let base_results = arg("--base-results").map(PathBuf::from);
+    if base_cli.is_some() && base_results.is_some() {
+        return Err("--base-cli and --base-results are two ways to give the base: give one".into());
+    }
+    if base_results.is_some() && (arg("--cli").is_none() || arg("--accepted-base").is_none()) {
+        return Err("--base-results needs --cli (the build whose cases are compared) and --accepted-base FILE (the base's \
+                    tests/kernel-cases/SLOWDOWNS_ACCEPTED, a missing file for none), so that only this change's lines accept a slowdown"
+            .into());
+    }
+    if base_cli.is_some() && (arg("--cli").is_none() || arg("--accepted-base").is_none()) {
+        return Err("--base-cli needs --cli (the gate compares two builds, both given) and --accepted-base FILE (the base's                     tests/kernel-cases/SLOWDOWNS_ACCEPTED, a missing file for none), so that only this change's lines accept a slowdown"
+            .into());
+    }
+    let accepted_base = arg("--accepted-base")
+        .map(|p| match std::fs::read_to_string(&p) {
+            Ok(t) => Ok(t),
+            // A base without the list has accepted nothing yet.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Err(e) => Err(format!("--accepted-base {p}: {e}")),
+        })
+        .transpose()?;
+    Ok(Options {
+        cli: arg("--cli"),
+        area: arg("--area"),
+        timeout: Duration::from_secs(secs),
+        jobs,
+        out,
+        known_failing,
+        validation,
+        export,
+        base_cli,
+        base_results,
+        accepted_base,
+        ladder: rest.contains(&"--ladder"),
+        accepted: root().join(crate::kernel_perf::ACCEPTED),
+        strict: rest.contains(&"--strict"),
+        kernel,
+    })
 }
 
 /// Every case's full result as JSON, into the run's output folder.
@@ -70,7 +158,7 @@ pub(crate) fn save_results(o: &Options, results: &[Value]) -> Result<(), String>
 }
 
 /// `value` as pretty JSON into `dir/name`.
-fn save_json<T: serde::Serialize + ?Sized>(dir: &Path, name: &str, value: &T) -> Result<(), String> {
+pub(crate) fn save_json<T: serde::Serialize + ?Sized>(dir: &Path, name: &str, value: &T) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let path = dir.join(name);
     let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
@@ -102,11 +190,32 @@ fn cases(dir: &Path, only: Option<&str>) -> Result<Vec<PathBuf>, String> {
 
 /// One case, in its own process, killed after the timeout; `path` is the case's directory under
 /// `tests/kernel-cases/`.
+pub(crate) fn run_case_once(o: &Options, case: &Path) -> Value {
+    run_one(o, case)
+}
+
 fn run_one(o: &Options, case: &Path) -> Value {
     let mut r = run_case(o, case);
     let base = root().join("tests/kernel-cases");
     r["path"] = json!(case.strip_prefix(&base).unwrap_or(case).to_string_lossy().replace('\\', "/"));
+    if o.strict {
+        strict(&mut r);
+    }
     r
+}
+
+/// `--strict`: a case that passed while some of its work fell back to solidcore is `fallback`,
+/// with what fell back (kind and count, most first) as its error.
+fn strict(r: &mut Value) {
+    let Some(fell) = r["fallbacks"].as_object().filter(|f| !f.is_empty()) else { return };
+    if r["status"] != "pass" {
+        return;
+    }
+    let mut kinds: Vec<(&String, u64)> = fell.iter().map(|(k, n)| (k, n.as_u64().unwrap_or(0))).collect();
+    kinds.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    let words: Vec<String> = kinds.iter().map(|(k, n)| format!("{n}x {k}")).collect();
+    r["status"] = json!("fallback");
+    r["error"] = json!(format!("fell back to solidcore: {}", words.join("; ")));
 }
 
 /// Waits for `child` for at most `timeout` while reading its stdout and stderr, so a child that
@@ -155,6 +264,9 @@ fn run_case(o: &Options, case: &Path) -> Value {
     let mut dumps = std::ffi::OsString::from("--dumps=");
     dumps.push(o.out.join("dumps"));
     cmd.current_dir(root()).args(["kernel-cases", "--json"]).arg(dumps);
+    if let Some(k) = &o.kernel {
+        cmd.env("SOLIDCRAFT_KERNEL", k);
+    }
     if let Some(v) = &o.validation {
         cmd.arg(format!("--validation={v}"));
     }
@@ -435,6 +547,9 @@ pub fn run(rest: &[&str]) -> Result<(), String> {
         println!("{}", crate::kernel_corpus::manifest(d, &results, None)?);
         return Ok(());
     }
+    // The speed and quality gate against the base build, when one is given: it runs beside the
+    // known-failing gate, and the run fails when either does.
+    let perf = crate::kernel_perf::gate(&o, &list, &results);
     if let Some(file) = &o.known_failing {
         // A gate run grades the run against its baseline, and writes no report; its results.json
         // is still saved above.
@@ -442,11 +557,46 @@ pub fn run(rest: &[&str]) -> Result<(), String> {
         let base = file.parent().unwrap_or(&dir);
         let paths: Vec<String> = list.iter().map(|c| c.strip_prefix(base).unwrap_or(c).to_string_lossy().replace('\\', "/")).collect();
         let statuses: Vec<&str> = results.iter().map(|r| r["status"].as_str().unwrap_or("?")).collect();
-        println!("{}", gate(&text, &paths, &statuses).map_err(|e| format!("{}: {e}", file.display()))?);
-        return Ok(());
+        let known = gate(&text, &paths, &statuses).map_err(|e| format!("{}: {e}", file.display()));
+        return both(known, perf);
+    }
+    if o.base_cli.is_some() {
+        // A comparison only (`cargo xtask perf`): the report stays the last full run's.
+        return both(Ok(String::new()), perf);
+    }
+    if let Some(k) = &o.kernel {
+        // Another kernel's run: its results.json is the comparison's input; the report stays
+        // solidcore's.
+        return both(Ok(kernel_summary(k, &results, &o.out)), perf);
     }
     println!("{}", write_report(&dir, &list, &results, Path::new("docs/kernel-cases.md"))?);
     Ok(())
+}
+
+/// One line per status of a run on `kernel` (`--kernel`), with how many cases fell back to
+/// solidcore at all, and where its results are.
+fn kernel_summary(kernel: &str, results: &[Value], out: &Path) -> String {
+    let mut counts = StatusCounts::new();
+    for r in results {
+        *counts.entry(r["status"].as_str().unwrap_or("?").to_string()).or_insert(0) += 1;
+    }
+    let fell = results.iter().filter(|r| r["fallbacks"].as_object().is_some_and(|f| !f.is_empty())).count();
+    let statuses: Vec<String> = counts.iter().map(|(s, n)| format!("{n} {s}")).collect();
+    format!(
+        "kernel-cases on {kernel}: {} cases: {}; {fell} fell back to solidcore somewhere; results in {}",
+        results.len(),
+        statuses.join(", "),
+        out.join("results.json").display()
+    )
+}
+
+/// Two gates' verdicts: both are printed, and the run fails when either fails.
+pub(crate) fn both(a: Result<String, String>, b: Result<String, String>) -> Result<(), String> {
+    for ok in [&a, &b].into_iter().flatten().filter(|m| !m.is_empty()) {
+        println!("{ok}");
+    }
+    let errors: Vec<String> = [a, b].into_iter().filter_map(Result::err).collect();
+    if errors.is_empty() { Ok(()) } else { Err(errors.join("\n\n")) }
 }
 
 /// The cases a known-failing baseline lists, with their causes: one per line, `<case> <cause>`,
@@ -734,13 +884,17 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(20));
     }
 
-    /// `--route`, the old per-family run, and `--kernel`, the old choice of kernel, are no options:
-    /// passed anyway, they are refused rather than run as something else.
+    /// `--route`, the old per-family run, is no option: passed anyway, it is refused rather than
+    /// run as something else. `--kernel` needs a name and a CLI built with that kernel, and
+    /// `--strict` a kernel; a kernel's results go to their own folder.
     #[test]
-    fn route_and_kernel_are_refused() {
+    fn route_is_refused_and_kernel_needs_its_build() {
         assert!(options(&["--route", "boolean=solidcore"], "x").is_err());
         assert!(options(&["--kernel", "smlib"], "x").is_err());
-        assert!(options(&["--kernel", "solidcore", "--known-failing", "/k"], "x").is_err());
+        assert!(options(&["--kernel", "--cli", "/b"], "x").is_err());
+        assert!(options(&["--strict", "--cli", "/b"], "x").is_err());
+        let o = options(&["--kernel", "loopback", "--cli", "/b", "--strict"], "target/kernel-cases").unwrap();
+        assert_eq!((o.kernel.as_deref(), o.strict, o.out), (Some("loopback"), true, root().join("target/kernel-cases-loopback")));
         let dir = std::env::current_dir().unwrap();
         let known = dir.join("known.txt");
         let out = dir.join("result");
@@ -748,6 +902,21 @@ mod tests {
         assert_eq!((o.known_failing, o.out), (Some(known), out));
         let o = options(&["--known-failing", "known.txt", "--out", "result"], "x").unwrap();
         assert_eq!((o.known_failing, o.out), (Some(root().join("known.txt")), PathBuf::from("result")));
+    }
+
+    /// `--strict`: a pass with fallbacks to solidcore is `fallback`, most fallbacks first; a pass
+    /// with none, and a failure, stay as they are.
+    #[test]
+    fn strict_grades_a_pass_that_fell_back() {
+        let mut fell = json!({"status": "pass", "fallbacks": {"fillet: probe does not take it": 2, "boolean: probe failed": 5}});
+        strict(&mut fell);
+        assert_eq!(fell["status"], "fallback");
+        assert_eq!(fell["error"], "fell back to solidcore: 5x boolean: probe failed; 2x fillet: probe does not take it");
+        for before in [json!({"status": "pass"}), json!({"status": "pass", "fallbacks": {}}), json!({"status": "fail", "fallbacks": {"x": 1}})] {
+            let mut after = before.clone();
+            strict(&mut after);
+            assert_eq!(after, before);
+        }
     }
 
     fn gate_on(text: &str, cases: &[(&str, &str)]) -> Result<String, String> {

@@ -1,0 +1,170 @@
+[
+  {
+    "call": {
+      "command": "sketch.include_3d",
+      "params": {
+        "ref": {
+          "edge": [
+            "$V",
+            0,
+            0
+          ]
+        }
+      }
+    },
+    "field": ".ref<ProjectRefs><ProjectRef>.edge",
+    "note": "a pick on the box; the reading does not scale",
+    "read": {
+      "path": "dof",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 0.0,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.include_3d): invalid parameters for `sketch.include_3d`: cannot project {\"edge\":[\"0.25 in\",0,0]}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "4 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "sketch.include_3d",
+      "params": {
+        "ref": {
+          "face": [
+            "$V",
+            "$V",
+            0
+          ]
+        }
+      }
+    },
+    "field": ".ref<ProjectRefs><ProjectRef>.face",
+    "note": "a pick on the box; the reading does not scale",
+    "read": {
+      "path": "dof",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 0.0,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.include_3d): invalid parameters for `sketch.include_3d`: cannot project {\"face\":[\"0.25 in\",\"0.25 in\",0]}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "4 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "sketch.include_3d",
+      "params": {
+        "ref": {
+          "vertex": [
+            101.6,
+            "$V",
+            0
+          ]
+        }
+      }
+    },
+    "field": ".ref<ProjectRefs><ProjectRef>.vertex",
+    "note": "a pick on the box; the reading does not scale",
+    "read": {
+      "path": "dof",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 0.0,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.include_3d): invalid parameters for `sketch.include_3d`: cannot project {\"vertex\":[101.6,\"0.25 in\",0]}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "4 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

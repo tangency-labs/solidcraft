@@ -1,7 +1,7 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{FRAC_PI_2, PI};
 
-use solidcraft_kernel::api::record::{Plane, Seg2, Vec2, Vec3};
+use cad_values::{Plane, Seg2, Vec2, Vec3};
 
 use crate::*;
 
@@ -1344,18 +1344,9 @@ fn curves_lying_on_one_another_do_not_chain_past_the_tolerance() {
 
 #[test]
 fn merging_adjacent_regions() {
-    let a = solidcraft_kernel::api::record::Region2 {
-        outer: solidcraft_kernel::api::record::Loop2::polygon(&[v(0.0, 0.0), v(10.0, 0.0), v(10.0, 10.0), v(0.0, 10.0)]),
-        holes: vec![],
-    };
-    let b = solidcraft_kernel::api::record::Region2 {
-        outer: solidcraft_kernel::api::record::Loop2::polygon(&[v(10.0, 0.0), v(20.0, 0.0), v(20.0, 10.0), v(10.0, 10.0)]),
-        holes: vec![],
-    };
-    let c = solidcraft_kernel::api::record::Region2 {
-        outer: solidcraft_kernel::api::record::Loop2::polygon(&[v(50.0, 0.0), v(60.0, 0.0), v(60.0, 10.0)]),
-        holes: vec![],
-    };
+    let a = cad_values::Region2 { outer: cad_values::Loop2::polygon(&[v(0.0, 0.0), v(10.0, 0.0), v(10.0, 10.0), v(0.0, 10.0)]), holes: vec![] };
+    let b = cad_values::Region2 { outer: cad_values::Loop2::polygon(&[v(10.0, 0.0), v(20.0, 0.0), v(20.0, 10.0), v(10.0, 10.0)]), holes: vec![] };
+    let c = cad_values::Region2 { outer: cad_values::Loop2::polygon(&[v(50.0, 0.0), v(60.0, 0.0), v(60.0, 10.0)]), holes: vec![] };
     let m = merge_regions(&[a, b, c]);
     assert_eq!(m.len(), 2);
     let mut areas: Vec<f64> = m.iter().map(|r| r.area()).collect();
@@ -1376,8 +1367,8 @@ fn merging_adjacent_regions() {
 fn regions_sharing_an_arc_whose_tangent_end_is_split_merge_without_a_slit() {
     let delta: f64 = 5e-6; // radians on r 10: 5e-5 mm
     let q = v(10.0 * delta.cos(), 10.0 * delta.sin());
-    let quarter = solidcraft_kernel::api::record::Region2 {
-        outer: solidcraft_kernel::api::record::Loop2 {
+    let quarter = cad_values::Region2 {
+        outer: cad_values::Loop2 {
             segs: vec![
                 Seg2::Line { a: v(0.0, 0.0), b: v(10.0, 0.0) },
                 Seg2::Arc { center: v(0.0, 0.0), radius: 10.0, start: 0.0, sweep: FRAC_PI_2 },
@@ -1386,8 +1377,8 @@ fn regions_sharing_an_arc_whose_tangent_end_is_split_merge_without_a_slit() {
         },
         holes: vec![],
     };
-    let rest = solidcraft_kernel::api::record::Region2 {
-        outer: solidcraft_kernel::api::record::Loop2 {
+    let rest = cad_values::Region2 {
+        outer: cad_values::Loop2 {
             segs: vec![
                 Seg2::Line { a: q, b: v(20.0, 0.0) },
                 Seg2::Line { a: v(20.0, 0.0), b: v(20.0, 20.0) },
@@ -1562,7 +1553,7 @@ fn links_update_in_place_rebuild_and_break() {
 /// end in "face of " with nothing after the "of" (#4929).
 #[test]
 fn a_source_without_a_body_name_names_its_kind_alone() {
-    use solidcraft_kernel::api::record::Vec3;
+    use cad_values::Vec3;
     let at = Vec3::ZERO;
     for (source, expected) in [
         (LinkSource::Edge { body: String::new(), at }, "edge"),
@@ -1627,7 +1618,7 @@ fn a_boundary_segment_becomes_the_same_link_curve() {
         LinkGeom::from_seg(&Seg2::Cubic { p0: pts[0], p1: pts[1], p2: pts[2], p3: pts[3] }),
         Some(LinkGeom::Spline { pts: pts.to_vec(), control: true, degree: 3, periodic: false, nurbs: None })
     );
-    let mut p = [Vec2::ZERO; solidcraft_kernel::api::record::MAX_BEZIER_CTRL];
+    let mut p = [Vec2::ZERO; cad_values::MAX_BEZIER_CTRL];
     for (i, q) in p.iter_mut().enumerate() {
         *q = v(i as f64, (i % 2) as f64);
     }
@@ -1635,7 +1626,7 @@ fn a_boundary_segment_becomes_the_same_link_curve() {
         LinkGeom::from_seg(&Seg2::Bezier { n: 4, p }),
         Some(LinkGeom::Spline { pts: p[..=4].to_vec(), control: true, degree: 4, periodic: false, nurbs: None })
     );
-    assert_eq!(LinkGeom::from_seg(&Seg2::Bezier { n: solidcraft_kernel::api::record::MAX_BEZIER_CTRL as u8, p }), None);
+    assert_eq!(LinkGeom::from_seg(&Seg2::Bezier { n: cad_values::MAX_BEZIER_CTRL as u8, p }), None);
 }
 
 /// Many independent constrained rectangles solve quickly (per-component work).
@@ -1653,7 +1644,8 @@ fn large_sketch_solves_fast() {
         sk.add_constraint(Length { l: l[0], value: 40.0 }, None).unwrap();
         sk.add_constraint(Length { l: l[1], value: 30.0 }, None).unwrap();
     }
-    let t = std::time::Instant::now();
+    // CPU time: other tests running beside this one stretch wall-clock time, not this.
+    let t = solidcraft_testkit::CpuClock::start();
     let rep = solve(&mut sk);
     let ms = t.elapsed().as_millis();
     assert!(rep.ok());
@@ -1725,7 +1717,9 @@ fn long_connected_chain_solves() {
         sk.add_constraint(ConstraintKind::Length { l, value: 10.0 }, None).unwrap();
         prev = p;
     }
-    let t = std::time::Instant::now();
+    // CPU time: other tests running beside this one stretch wall-clock time (70 s against this
+    // 10 s bound with every test binary running at once), not this.
+    let t = solidcraft_testkit::CpuClock::start();
     let rep = solve(&mut sk);
     let ms = t.elapsed().as_millis();
     eprintln!("chain: {ms} ms, iters {}", rep.iterations);
@@ -1738,7 +1732,7 @@ fn long_connected_chain_solves() {
 /// cut in two by a line through it (each side gets an exact sub-curve ending on the line).
 #[test]
 fn exact_profiles_for_high_degree_and_cut_free_form_curves() {
-    use solidcraft_kernel::api::record::Seg2;
+    use cad_values::Seg2;
     let exact_loop = |p: &Profile| p.region.outer.segs.iter().all(|s| !matches!(s, Seg2::Line { .. }) || s.length() > 1.0);
     let closed = |p: &Profile| p.region.outer.joints().all(|(a, b)| a.end().dist(b.start()) < 1e-9);
     // Degree 5 over six points, closed by a line.
@@ -1991,6 +1985,89 @@ fn a_degree_nine_control_spline_stays_exact_and_closes_a_profile_exactly() {
     assert!(
         sk.add_curve(CurveKind::Spline { pts: high, control: true, degree: 10, periodic: false, nurbs: None, handles: Vec::new() }, None).is_err()
     );
+}
+
+#[test]
+fn point_on_high_degree_control_spline_solves_accurately_across_open_periodic_and_c0_nurbs() {
+    // #25984: 10 points constrained onto a 28-control-point degree-5 spline plus 10 free points
+    // must solve accurately onto the exact spline while leaving unrelated free points untouched.
+    let mut sk = Sketch::new();
+    let ctrl: Vec<usize> = (0..28)
+        .map(|i| {
+            let x = i as f64 * 4.0;
+            let y = 12.0 * ((i as f64) * 0.45).sin();
+            sk.add_point(v(x, y), None).unwrap()
+        })
+        .collect();
+    let spline = sk
+        .add_curve(CurveKind::Spline { pts: ctrl.clone(), control: true, degree: 5, periodic: false, nurbs: None, handles: Vec::new() }, None)
+        .unwrap();
+    let mut constrained = Vec::new();
+    for j in 0..10 {
+        let x = 8.0 + j as f64 * 10.0;
+        let y = 12.0 * ((x / 4.0) * 0.45).sin() + if j % 2 == 0 { 1.5 } else { -1.5 };
+        let p = sk.add_point(v(x, y), None).unwrap();
+        sk.add_constraint(ConstraintKind::PointOnCurve { p, c: spline }, None).unwrap();
+        constrained.push(p);
+    }
+    let free_starts: Vec<(usize, Vec2)> = (0..10)
+        .map(|j| {
+            let pos = v(5.0 + j as f64 * 9.0, 40.0 + j as f64);
+            (sk.add_point(pos, None).unwrap(), pos)
+        })
+        .collect();
+    let solved = solve(&mut sk);
+    assert_eq!(solved.status, SolveStatus::Solved, "{solved:?}");
+    assert!(solved.max_residual < 1e-6, "residual={}", solved.max_residual);
+    for &p in &constrained {
+        let q = sk.point(p).unwrap();
+        assert!(off_curve(&sk, spline, q) < 1e-6, "point {p} at {q:?} off spline");
+    }
+    for (p, start) in free_starts {
+        assert!(sk.point(p).unwrap().dist(start) < 1e-12, "free point {p} drifted");
+    }
+
+    // Closed periodic degree-5 control spline.
+    let mut periodic_sk = Sketch::new();
+    let loop_pts: Vec<usize> = (0..10)
+        .map(|i| {
+            let a = std::f64::consts::TAU * (i as f64) / 10.0;
+            let r = 20.0 + 3.0 * (2.0 * a).cos();
+            periodic_sk.add_point(v(r * a.cos(), r * a.sin()), None).unwrap()
+        })
+        .collect();
+    let periodic_spline = periodic_sk
+        .add_curve(CurveKind::Spline { pts: loop_pts, control: true, degree: 5, periodic: true, nurbs: None, handles: Vec::new() }, None)
+        .unwrap();
+    let qp = periodic_sk.add_point(v(24.0, 2.0), None).unwrap();
+    periodic_sk.add_constraint(ConstraintKind::PointOnCurve { p: qp, c: periodic_spline }, None).unwrap();
+    let periodic_solved = solve(&mut periodic_sk);
+    assert_eq!(periodic_solved.status, SolveStatus::Solved, "{periodic_solved:?}");
+    assert!(off_curve(&periodic_sk, periodic_spline, periodic_sk.point(qp).unwrap()) < 1e-6);
+
+    // Non-rational custom-knot NURBS with a C0 triple interior knot at u = 0.5 and an open-end
+    // point: both the C0 corner and open-end fallbacks must solve cleanly.
+    let mut nurbs_sk = Sketch::new();
+    let npts_pos = [v(0.0, 0.0), v(4.0, 6.0), v(8.0, 6.0), v(12.0, 0.0), v(16.0, 6.0), v(20.0, 6.0), v(24.0, 0.0)];
+    let npts: Vec<usize> = npts_pos.iter().map(|q| nurbs_sk.add_point(*q, None).unwrap()).collect();
+    for &p in &npts {
+        nurbs_sk.points[p].fixed = true;
+    }
+    let nurbs = crate::nurbs::Nurbs { knots: vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0], weights: vec![1.0; npts.len()] };
+    let ncurve = nurbs_sk
+        .add_curve(CurveKind::Spline { pts: npts, control: true, degree: 3, periodic: false, nurbs: Some(nurbs), handles: Vec::new() }, None)
+        .unwrap();
+    let p_corner = nurbs_sk.add_point(v(12.0, -1.0), None).unwrap();
+    let p_end = nurbs_sk.add_point(v(-1.0, 0.5), None).unwrap();
+    let p_mid = nurbs_sk.add_point(v(6.0, 3.0), None).unwrap();
+    for p in [p_corner, p_end, p_mid] {
+        nurbs_sk.add_constraint(ConstraintKind::PointOnCurve { p, c: ncurve }, None).unwrap();
+    }
+    let nurbs_solved = solve(&mut nurbs_sk);
+    assert_eq!(nurbs_solved.status, SolveStatus::Solved, "{nurbs_solved:?}");
+    for p in [p_corner, p_end, p_mid] {
+        assert!(off_curve(&nurbs_sk, ncurve, nurbs_sk.point(p).unwrap()) < 1e-6, "nurbs point {p} off curve");
+    }
 }
 
 /// How far apart two curves run: the largest distance from a sample of either to the other.
@@ -2680,6 +2757,60 @@ fn a_spline_with_its_own_knots_is_its_spans_exactly() {
     );
 }
 
+/// T-4688: a projected rim the kernel carries as a rational cubic (an ellipse's quarters raised
+/// from conics, each joint knot three times) is its conics exactly, one a span, not 24 chords a
+/// span: an extrusion of the chords had a flat wall each (11,522 faces, 144 s). A rational cubic
+/// that is not a raised conic still has no exact pieces.
+#[test]
+fn a_rational_cubic_raised_from_conics_is_its_conics() {
+    let mut sk = Sketch::new();
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    // Two quarters of the ellipse of semi-axes 5 and 2 about (9, 1), each the conic (a, apex, b)
+    // of middle weight w, raised to a cubic in homogeneous points.
+    let (c, a, b) = (v(9.0, 1.0), v(5.0, 0.0), v(0.0, 2.0));
+    let quarters = [[c + a, c + a + b, c + b], [c + b, c + b - a, c - a]];
+    let mut ctrl = Vec::new();
+    let mut weights = Vec::new();
+    for (k, [p0, p1, p2]) in quarters.iter().enumerate() {
+        let h = [(*p0, 1.0), (*p1, w), (*p2, 1.0)];
+        let raised = [h[0], blend(h[0], h[1], 2.0 / 3.0), blend(h[1], h[2], 1.0 / 3.0), h[2]];
+        for (i, (p, wt)) in raised.iter().enumerate() {
+            if k == 1 && i == 0 {
+                continue; // the joint, shared
+            }
+            ctrl.push(*p);
+            weights.push(*wt);
+        }
+    }
+    fn blend((p, wp): (Vec2, f64), (q, wq): (Vec2, f64), t: f64) -> (Vec2, f64) {
+        let wt = wp * (1.0 - t) + wq * t;
+        ((p * (wp * (1.0 - t)) + q * (wq * t)) * (1.0 / wt), wt)
+    }
+    let nurbs = Nurbs { knots: vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0], weights };
+    let pts: Vec<usize> = ctrl.iter().map(|q| sk.add_point(*q, None).unwrap()).collect();
+    let s = sk
+        .add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: Some(nurbs.clone()), handles: Vec::new() }, None)
+        .unwrap();
+    let pieces = sk.exact_pieces(s);
+    assert_eq!(pieces.len(), 2, "one conic a span: {pieces:?}");
+    for (piece, [p0, p1, p2]) in pieces.iter().zip(&quarters) {
+        let Seg2::Conic { a, apex, b, w: cw } = *piece else { panic!("{piece:?}") };
+        for (got, want) in [(a, *p0), (apex, *p1), (b, *p2)] {
+            assert!(got.dist(want) < 1e-12, "{got:?} {want:?}");
+        }
+        assert!((cw - w).abs() < 1e-12, "{cw}");
+    }
+    // Every point of the spline lies on the ellipse.
+    for k in 0..=40 {
+        let q = nurbs.point(&ctrl, 3, k as f64 / 40.0).unwrap() - c;
+        assert!(((q.x / 5.0).powi(2) + (q.y / 2.0).powi(2) - 1.0).abs() < 1e-12, "{k}");
+    }
+    // One weight moved: a cubic no conic was raised to, which keeps no exact pieces.
+    let mut bent = nurbs.clone();
+    bent.weights[1] *= 1.01;
+    assert!(bent.segs(&ctrl, 3).is_none());
+}
+
 /// #8639: two rounded rectangles drawn as closed control-point splines with the same straight
 /// sides and different corners (as a DXF can carry an outline twice). Where the sides lie on each
 /// other the two curves' sampled pieces end a few millionths apart; every profile must still close
@@ -2904,7 +3035,17 @@ fn sketch_naming_its_last_ids(n: usize, m: usize) -> Sketch {
     let (point, curve) = (sk.points[a].clone(), sk.curves[line].clone());
     sk.points.extend((0..n).map(|i| SPoint { id: format!("q{i}"), ..point.clone() }));
     sk.curves.extend((0..n).map(|i| Curve { id: format!("c{i}"), ..curve.clone() }));
-    let constraint = |id: String, kind| Constraint { id, kind, param: None, driven: false, driven_param: None, text: None };
+    let constraint = |id: String, kind| Constraint {
+        id,
+        kind,
+        param: None,
+        driven: false,
+        driven_param: None,
+        text: None,
+        tolerance: None,
+        role: Default::default(),
+        count: None,
+    };
     sk.constraints.extend((0..2 * n - 1).map(|i| constraint(format!("k{i}"), ConstraintKind::Fix { p: a })));
     let relation = ConstraintKind::PatternPoint { p: 0, q: a, center: Some(0), angle: PI, offset: Vec2::ZERO, directions: [None, None] };
     sk.constraints.push(constraint("kz".into(), relation));
@@ -3065,6 +3206,9 @@ fn pruning_drops_exactly_the_patterns_that_lost_a_curve() {
         driven: false,
         driven_param: None,
         text: None,
+        tolerance: None,
+        role: Default::default(),
+        count: None,
     }));
     sk.patterns.extend((0..m).map(|i| SketchPattern {
         id: format!("pat{i}"),
@@ -5173,4 +5317,141 @@ fn spline_variants_round_trip_after_deleting_guides_and_points() {
             assert!(deleted.curve_index("s1").is_none());
         }
     }
+}
+
+/// Curvature continuity (G2) between two cubic control point splines that share an end solves,
+/// for a tightly and a gently curved pair, and for one that starts tangent already. The pair
+/// turns through a fuselage outline 51 mm long; its second spline is free. The constraint asked
+/// for the whole curvature difference, along the tangent too, where both curves' measured
+/// curvatures differ by their finite step: the rows had no common zero, the solve stopped at
+/// 2e-6 (8e-6 at a tenth of the size) and the edit was refused as over-constrained.
+#[test]
+fn curvature_continuity_between_two_control_splines_solves_at_any_size() {
+    let user = [[0.0, 0.0], [13.5, -10.0], [42.5, -2.0], [51.0, 9.5], [58.5, 19.0], [61.0, 28.0], [61.0, 41.0]];
+    let mut tangent = user;
+    let l = 7.5f64.hypot(9.5) / 8.5f64.hypot(11.5);
+    tangent[4] = [51.0 + 8.5 * l, 9.5 + 11.5 * l];
+    for (what, scale, pts) in [("as drawn", 1.0, user), ("a tenth", 0.1, user), ("ten times", 10.0, user), ("tangent", 1.0, tangent)] {
+        let mut sk = Sketch::new();
+        let ids: Vec<usize> = pts.iter().map(|p| sk.add_point(v(p[0] * scale, p[1] * scale), None).unwrap()).collect();
+        let spline =
+            |pts: &[usize]| CurveKind::Spline { pts: pts.to_vec(), control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() };
+        let a = sk.add_curve(spline(&ids[..4]), None).unwrap();
+        let b = sk.add_curve(spline(&ids[3..]), None).unwrap();
+        for i in &ids[..4] {
+            sk.add_constraint(ConstraintKind::Fix { p: *i }, None).unwrap();
+        }
+        sk.add_constraint(ConstraintKind::Smooth { a, b }, None).unwrap();
+        let rep = solve(&mut sk);
+        assert_eq!(rep.status, SolveStatus::Solved, "{what}: {rep:?}");
+        // Bezier ends: the tangent along the end legs; the signed curvature 2/3 of the next leg's
+        // reach across the end leg over the end leg squared. The solve matches the curvatures as
+        // measured with a finite step, a few parts in a million off these.
+        let p = |i: usize| sk.points[ids[i]].pos;
+        let (ta, tb) = ((p(3) - p(2)).normalized().unwrap(), (p(4) - p(3)).normalized().unwrap());
+        assert!(ta.cross(tb).abs() < 1e-9 && ta.dot(tb) > 0.0, "{what}: not tangent, {ta:?} {tb:?}");
+        let ka = 2.0 / 3.0 * ta.cross(p(1) - p(2)) / (p(3) - p(2)).len2();
+        let kb = 2.0 / 3.0 * tb.cross(p(5) - p(4)) / (p(4) - p(3)).len2();
+        assert!((ka - kb).abs() < 1e-5 * ka.abs().max(kb.abs()), "{what}: curvature {ka} vs {kb}");
+        for (i, q) in pts.iter().enumerate().take(4) {
+            assert!(p(i).dist(v(q[0] * scale, q[1] * scale)) < 1e-9, "{what}: the fixed spline moved");
+        }
+    }
+}
+
+/// Curvature continuity between two control point splines whose end legs at the joint have no
+/// length: neither has a tangent there, so there is no direction to measure the curvature across,
+/// and the constraint still asks for both components of the curvature difference. The second
+/// spline is the first turned half a turn about the joint, so their curvatures point opposite ways.
+#[test]
+fn curvature_continuity_without_a_tangent_at_the_joint_still_compares_the_curvatures() {
+    let mut sk = Sketch::new();
+    let pts = [[-2.0, 1.0], [-1.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [1.0, 0.0], [2.0, -1.0]];
+    let ids: Vec<usize> = pts.iter().map(|p| sk.add_point(v(p[0], p[1]), None).unwrap()).collect();
+    let spline = |pts: &[usize]| CurveKind::Spline { pts: pts.to_vec(), control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() };
+    let a = sk.add_curve(spline(&ids[..4]), None).unwrap();
+    let b = sk.add_curve(spline(&ids[3..]), None).unwrap();
+    let r = kind_residual(&sk, &ConstraintKind::Smooth { a, b });
+    assert!(r > CONSISTENT, "opposite curvatures at a joint without a tangent read as continuous: {r}");
+}
+
+#[test]
+fn unchanged_sketch_clones_share_point_and_curve_storage() {
+    let mut sketch = Sketch::new();
+    sketch.add_line(Vec2::ZERO, Vec2::new(10.0, 0.0), None, None, None).unwrap();
+    let mut copy = sketch.clone();
+    // One unchanged sketch in history must retain one allocation per array,
+    // independent of the number of document snapshots.
+    assert_eq!(sketch.points.as_ptr(), copy.points.as_ptr());
+    assert_eq!(sketch.curves.as_ptr(), copy.curves.as_ptr());
+    copy.points[1].pos.x = 20.0;
+    assert_ne!(sketch.points[1].pos.x, copy.points[1].pos.x);
+    copy.curves[0].construction = true;
+    assert!(!sketch.curves[0].construction);
+    assert_eq!(serde_json::to_value(&sketch).unwrap(), serde_json::to_value(sketch.clone()).unwrap());
+}
+
+#[test]
+fn a_dimension_keeps_its_tolerance_role_and_count_and_an_older_one_reads_with_none() {
+    // RFC 0025: one tolerance record for sketch, model and drawing dimensions, saved as drawings
+    // always saved it.
+    let mut c = Constraint {
+        id: "c1".into(),
+        kind: ConstraintKind::Radius { c: 0, value: 5.0 },
+        param: Some("d1".into()),
+        driven: false,
+        driven_param: None,
+        text: None,
+        tolerance: Some(DimensionTolerance::PlusMinus { plus: 0.05, minus: 0.05 }),
+        role: DimensionRole::Normal,
+        count: Some(4),
+    };
+    let json = serde_json::to_value(&c).unwrap();
+    assert_eq!(json["tolerance"], serde_json::json!({"plus": 0.05, "minus": 0.05}));
+    assert_eq!(json["count"], 4);
+    assert!(json.get("role").is_none(), "a normal role is not written: {json}");
+    assert_eq!(serde_json::from_value::<Constraint>(json).unwrap(), c);
+    c.role = DimensionRole::Exact;
+    c.tolerance = None;
+    let json = serde_json::to_value(&c).unwrap();
+    assert_eq!(json["role"], "exact");
+    assert_eq!(serde_json::from_value::<Constraint>(json).unwrap(), c);
+    // A constraint an older build saved has none of them.
+    let old: Constraint = serde_json::from_value(serde_json::json!({"id": "c2", "type": "radius", "c": 0, "value": 5.0})).unwrap();
+    assert_eq!((old.tolerance, old.role, old.count), (None, DimensionRole::Normal, None));
+    // Limits and fits write the drawing's shapes.
+    for (t, shape) in [
+        (DimensionTolerance::Limits { upper: 20.1, lower: 19.9 }, serde_json::json!({"upper": 20.1, "lower": 19.9})),
+        (DimensionTolerance::Fit { fit: "H7".into() }, serde_json::json!({"fit": "H7"})),
+    ] {
+        assert_eq!(serde_json::to_value(&t).unwrap(), shape);
+        assert_eq!(serde_json::from_value::<DimensionTolerance>(shape).unwrap(), t);
+    }
+}
+
+#[test]
+fn a_tolerance_follows_the_dimension_rules_whatever_holds_it() {
+    use crate::tolerance::check_annotation;
+    let pm = |plus, minus| DimensionTolerance::PlusMinus { plus, minus };
+    assert!(check_annotation(DimensionRole::Normal, Some(&pm(0.1, 0.1)), None, false).is_ok());
+    assert!(check_annotation(DimensionRole::Normal, Some(&pm(0.1, -0.2)), None, false).unwrap_err().contains("greater than"));
+    assert!(check_annotation(DimensionRole::Normal, Some(&pm(2e6, 0.0)), None, false).unwrap_err().contains("at most 1e6"));
+    assert!(check_annotation(DimensionRole::Normal, Some(&pm(f64::NAN, 0.1)), None, false).is_err());
+    assert!(check_annotation(DimensionRole::Exact, Some(&pm(0.1, 0.1)), None, false).unwrap_err().contains("no tolerance"));
+    assert!(check_annotation(DimensionRole::Auxiliary, None, None, false).is_ok());
+    let fit = DimensionTolerance::Fit { fit: "H7".into() };
+    assert!(check_annotation(DimensionRole::Normal, Some(&fit), None, false).is_ok());
+    assert!(check_annotation(DimensionRole::Normal, Some(&fit), None, true).unwrap_err().contains("angle"));
+    assert!(check_annotation(DimensionRole::Normal, Some(&DimensionTolerance::Fit { fit: "Hq7".into() }), None, false).is_err());
+    let limits = DimensionTolerance::Limits { upper: 19.9, lower: 20.1 };
+    assert!(check_annotation(DimensionRole::Normal, Some(&limits), None, false).unwrap_err().contains("upper limit"));
+    assert!(check_annotation(DimensionRole::Normal, None, Some(1), false).is_err());
+    assert!(check_annotation(DimensionRole::Normal, None, Some(4), false).is_ok());
+    // Each deviation is written with its own sign; both may lie above (or below) the nominal.
+    let mm = |v: f64| v;
+    assert_eq!(pm(0.05, 0.05).suffix(mm), " ±0.05");
+    assert_eq!(pm(0.1, 0.05).suffix(mm), " +0.1/-0.05");
+    assert_eq!(pm(0.1, -0.05).suffix(mm), " +0.1/+0.05");
+    assert_eq!(pm(-0.05, 0.1).suffix(mm), " -0.05/-0.1");
+    assert_eq!(pm(0.1, 0.0).suffix(mm), " +0.1/0");
 }

@@ -249,6 +249,14 @@ pub struct SelectionDeleteResult {
     /// A drawing's delete: the ids of the placed symbols that went, with their views or on their own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placed_symbols: Option<Vec<String>>,
+    /// A drawing's delete: the ids of the feature control frames that went, with their views or
+    /// dimensions or on their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature_frames: Option<Vec<String>>,
+    /// A drawing's delete: the ids of the datum features that went. Frames naming their letters stay
+    /// and need attention.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub datum_features: Option<Vec<String>>,
     /// A drawing's delete: the ids of the sketches that went with their views.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sketches: Option<Vec<String>>,

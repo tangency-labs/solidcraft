@@ -11,7 +11,9 @@
 //!   surface by more than the tolerance gets a point at its circumcentre: the centre of its 3D
 //!   circle, put on the surface at its closest point (from the parameters the triangle's own
 //!   map from its plane gives it), so the point is chosen in 3D, and (u, v) only locates it.
-//!   A point nearer a node than [`CROWDED`] of the triangle's longest side is not added.
+//!   A point nearer a node than [`CROWDED`] of the triangle's longest side is not added. Its sag
+//!   is measured from its corners' points on the surface: a boundary node is its edge's point,
+//!   off the face by up to the edge's tolerance, a gap no point added in the face narrows.
 //! - A point that would encroach on a boundary side (lie within the ball the side is a diameter
 //!   of, or past it) is not added: the side is split instead, which the face cannot do alone,
 //!   since the side is an edge's segment its neighbour shares. The sides are returned, to be put
@@ -375,6 +377,12 @@ pub(crate) fn shape(
             }
         }
     }
+    // Each boundary node's point on the surface, at its parameters. A boundary node is its edge's
+    // point, which may stand off the face by as much as the edge's tolerance ([`super::boundary`]):
+    // a gap of the record that no split narrows. A triangle's sag is measured from its corners'
+    // points on the surface, so it is refined for how far it cuts across the surface, not for
+    // that gap, which every triangle along the edge would otherwise keep however small it got.
+    let on_surface: Vec<Option<Vec3>> = (0..boundary).map(|i| uv.get(i).and_then(|&q| point(q))).collect();
     let stuck = vec![false; tris.len()];
     let frozen: Vec<bool> = (0..tris.len()).map(|t| fans.contains(&t)).collect();
     let ring: std::collections::BTreeMap<(u32, u32), u8> = ring_sides.iter().map(|&(a, b)| (key(a, b), 0)).collect();
@@ -413,14 +421,18 @@ pub(crate) fn shape(
         // Its angles, sides, and how far its middle and its inner sides' middles lie off the surface.
         let angles = [angle(a, b, c), angle(b, c, a), angle(c, a, b)];
         let (sharpest, at) = angles.iter().copied().enumerate().map(|(k, x)| (x, k)).fold((f64::INFINITY, 0), |best, x| if x.0 < best.0 { x } else { best });
-        let centroid = (a + b + c) * (1.0 / 3.0);
+        // An inner node is its point on the surface; a boundary node where the surface does not
+        // evaluate is taken where it is, as `off` takes a middle that does not evaluate.
+        let on = |i: u32, p: Vec3| on_surface.get(i as usize).copied().flatten().unwrap_or(p);
+        let (sa, sb, sc) = (on(t[0], a), on(t[1], b), on(t[2], c));
+        let centroid = (sa + sb + sc) * (1.0 / 3.0);
         let middle = [(qa[0] + qb[0] + qc[0]) / 3.0, (qa[1] + qb[1] + qc[1]) / 3.0];
         let off = |q: [f64; 2], x: Vec3| point(q).map_or(0.0, |s| s.dist(x));
         let long = [(a, b), (b, c), (c, a)].iter().any(|(x, y)| x.dist(*y) > LONG * h_at((*x + *y) * 0.5));
         let sags = off(middle, centroid) > rules.tol
             || (0..3).any(|k| {
                 let [i, j, _] = super::rot3(t, k);
-                let ([pi, pj, _], [ui, uj, _]) = (super::rot3([a, b, c], k), super::rot3([qa, qb, qc], k));
+                let ([pi, pj, _], [ui, uj, _]) = (super::rot3([sa, sb, sc], k), super::rot3([qa, qb, qc], k));
                 !m.kept(key(i, j)) && off([(ui[0] + uj[0]) * 0.5, (ui[1] + uj[1]) * 0.5], (pi + pj) * 0.5) > rules.tol
             });
         let sharp = sharpest < rules.min_angle;

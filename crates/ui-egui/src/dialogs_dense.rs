@@ -27,6 +27,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::ViewNavigator(_) => Some("view.navigator"),
         Kind::InsertDrawing(p) => Some(if p.command.ends_with("dxf") { "sketch.insert_dxf" } else { "sketch.insert_svg" }),
         Kind::InsertAirfoil(_) => Some("sketch.insert_airfoil"),
+        Kind::Gear(g) => Some(crate::dialogs_gear::command_id(g)),
         Kind::ShaftSpline(_) => Some(crate::dialogs_shaft_spline::COMMAND),
         Kind::InsertDesign(_) => Some("component.insert_design"),
         Kind::Sketch => Some("sketch.create"),
@@ -105,6 +106,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         },
         Kind::Frame(_) => Some("frame.member"),
         Kind::EndCap(_) => Some("frame.end_cap"),
+        Kind::EndPlate(_) => Some("frame.end_plate"),
         Kind::Dogbone(_) => Some("solid.dogbone"),
         Kind::TabSlot(_) => Some("solid.tab_slot"),
         Kind::CellGrid(_) => Some("solid.cell_grid"),
@@ -116,6 +118,8 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::CapturePosition(_) => Some("component.capture_position"),
         Kind::Pulley(_) => Some("pulley.insert"),
         Kind::Generator(_) => Some("generator.insert"),
+        Kind::Note(_) => Some(crate::model_notes::ADD),
+        Kind::ModelGdt(k) => k.dialog_command(),
         Kind::Plastic(k) => match k {
             crate::dialogs_plastic::Pl::SnapFit { .. } => Some("plastic.snap_fit"),
             crate::dialogs_plastic::Pl::Assign { .. } => Some("plastic.assign_rule"),
@@ -135,18 +139,47 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
             crate::dialogs_assembly::Asm::Trace(_) => Some("motion.trace"),
             crate::dialogs_assembly::Asm::Drive { .. } => Some("joint.drive"),
             crate::dialogs_assembly::Asm::Interference { .. } => Some("inspect.interference"),
+            crate::dialogs_assembly::Asm::SocketReach { .. } => Some("inspect.socket_reach"),
         },
         _ => kind.simple_metadata().map(|(command, _)| command),
     }
 }
 
-const FILLET_TYPES: [(&str, &str); 5] = [
+const FILLET_TYPES: [(&str, &str); 6] = [
     ("Constant radius", "constant"),
     ("Chord length", "chord"),
     ("Variable radius", "variable"),
     ("ui.fillet_type_curvature", "curvature"),
     ("Spline", "spline"),
+    ("ui.fillet_two_distance", "two_distance"),
 ];
+
+/// The index in [`FILLET_TYPES`] of the constant (circular) round and of the curvature continuous
+/// one: the same round at Tangent (G1) and at Curvature (G2) in the Continuity row.
+const FILLET_CONSTANT: usize = 0;
+const FILLET_CURVATURE: usize = 3;
+
+/// The types the Type row lists, as indices into [`FILLET_TYPES`]: every section type but the
+/// curvature continuous round, which is Constant radius at Curvature (G2).
+const FILLET_SHOWN_TYPES: [usize; 5] = [0, 1, 2, 4, 5];
+
+/// The continuity levels of a constant round, as the active kernel builds them
+/// (`Construction::Fillet`): Tangent (G1), the circular round (the default, not sent), and
+/// Curvature (G2), `type: curvature`, in solidcore. `saved` stays shown.
+fn fillet_levels(saved: usize) -> solidcraft_panel_layout::continuity::Levels {
+    crate::dialogs_surface::offered_keeping(solidcraft_engine::kernel::Construction::Fillet, Some(saved))
+}
+
+/// The type `rtype` as the Type row lists it: the curvature continuous round as Constant radius.
+fn shown_type_index(rtype: usize) -> usize {
+    if rtype == FILLET_CURVATURE { FILLET_CONSTANT } else { rtype }
+}
+
+/// The Type row's option for `rtype`.
+fn shown_fillet_type(rtype: usize) -> usize {
+    let shown = shown_type_index(rtype);
+    FILLET_SHOWN_TYPES.iter().position(|k| *k == shown).unwrap_or(0)
+}
 
 /// How a fillet's corners where three or more rounded edges meet continue the rounds, with the
 /// hover line that says what each builds: tangent (a rolling ball, the `corner` default) or
@@ -160,25 +193,32 @@ fn setback_factor() -> String {
     solidcraft_engine::doc::kernel::DEFAULT_SETBACK_FACTOR.to_string()
 }
 
-/// The Corners row's hover text: a line for each choice.
-fn fillet_corner_tip() -> String {
+/// The Corners row's levels, as the active kernel builds a fillet's corners
+/// (`Construction::FilletCorner`): Tangent (G1) and Curvature (G2) in solidcore. `saved` stays
+/// shown.
+fn fillet_corner_levels(saved: usize) -> solidcraft_panel_layout::continuity::Levels {
+    crate::dialogs_surface::offered_keeping(solidcraft_engine::kernel::Construction::FilletCorner, Some(saved))
+}
+
+/// The Corners row's hover text: a line for each choice `levels` offers.
+fn fillet_corner_tip(levels: solidcraft_panel_layout::continuity::Levels) -> String {
     let factor = setback_factor();
-    FILLET_CORNERS.map(|(_, tip)| solidcraft_ui_text::format(tip, &[("factor", &factor)])).join("\n")
+    let lines: Vec<String> = FILLET_CORNERS
+        .iter()
+        .filter(|(g, _)| levels.contains(g.order()))
+        .map(|(_, tip)| solidcraft_ui_text::format(tip, &[("factor", &factor)]))
+        .collect();
+    lines.join("\n")
 }
 
 /// What `solid.fillet` does with a radius too large for the faces beside an edge (`fit`): stop
 /// and say so (the default), round every edge with the largest radius that fits, or keep the
 /// radius and narrow it only where the faces run out.
-const FILLET_FITS: [(&str, &str); 4] = [
-    ("ui.fillet_fit_exact", "exact"),
-    ("ui.fillet_fit_reduce", "reduce"),
-    ("ui.fillet_fit_taper", "taper"),
-    ("ui.fillet_fit_keep_edge", "keep_edge"),
-];
+const FILLET_FITS: [(&str, &str); 3] = [("ui.fillet_fit_exact", "exact"), ("ui.fillet_fit_reduce", "reduce"), ("ui.fillet_fit_taper", "taper")];
 
-/// How two rounds turn where they meet at a sharp corner edge (`turn`): swept round the edge
-/// where the rolling ball can pass it and mitred elsewhere (the default, `auto`, not sent), in a
-/// mitre, or swept round the edge.
+/// How two rounds turn where they meet at a sharp corner edge (`turn`): mitred, swept round the
+/// edge only where the mitre is not built (the default, `auto`, not sent), in a mitre, or swept
+/// round the edge where the rolling ball can pass it and mitred elsewhere.
 const FILLET_TURNS: [(&str, &str); 3] = [("ui.fillet_turn_auto", "auto"), ("ui.fillet_turn_mitre", "mitre"), ("ui.fillet_turn_swept", "swept")];
 
 /// Which fillet options apply together, exactly as `solid.fillet` takes them (`fillet` in
@@ -232,11 +272,17 @@ fn fillet_corner_rows(
     }
     let mut enter = false;
     let available = fillet_option_applies(extra, "corner");
-    let mut selected = usize::from(patch);
-    let labels = FILLET_CORNERS.map(|(g, _)| g.label_id());
-    render(host, [Field::choice("fi_corner", "ui.corners", &mut selected, &labels).enabled(available).with_help(&fillet_corner_tip())]);
-    if available && (selected == 1) != patch {
-        if selected == 1 {
+    // The continuity picker over what the active kernel builds at a corner: Tangent (G1), a
+    // rolling ball, and Curvature (G2), a smooth patch.
+    let mut level = if patch { Continuity::G2 } else { Continuity::G1 }.order();
+    let levels = fillet_corner_levels(level);
+    // Its hover text says what each level builds at a corner, naming the codes as the labels do.
+    solidcraft_panel_layout::continuity::field("fi_corner", "ui.corners", &mut level, levels, &fillet_corner_tip(levels), |field| {
+        render(host, [field.enabled(available)])
+    });
+    let smooth = level == Continuity::G2.order();
+    if available && smooth != patch {
+        if smooth {
             extra.insert("corner".into(), json!("g2"));
         } else {
             extra.remove("corner");
@@ -285,8 +331,7 @@ fn fillet_corner_rows(
 
 /// A Constant radius fillet's "Face limits" row (`fit`), with the radius a reduced fillet used.
 fn fillet_fit_rows(app: &SolveApp, host: &mut impl ToolBody, extra: &mut serde_json::Map<String, Value>) {
-    let tip = format!("{}\n{}", tr!("ui.fillet_fit_tip"), tr!("ui.fillet_fit_keep_edge_tip"));
-    let fit = fillet_choice(host, extra, "fi_fit", "ui.fillet_fit", "fit", &FILLET_FITS, &tip);
+    let fit = fillet_choice(host, extra, "fi_fit", "ui.fillet_fit", "fit", &FILLET_FITS, tr!("ui.fillet_fit_tip"));
     if fit == 1
         && let Some((lo, hi)) = app.preview.applied
     {
@@ -367,14 +412,14 @@ fn finger_joint_count_row(host: &mut impl ToolBody, app: &SolveApp, value: &mut 
 }
 
 /// One rectangular pattern direction (`index` 0 or 1) as its own titled group: the direction's
-/// pick, its Distance Type, the values that type takes (Quantity, Spacing, Extent, Spacing List,
+/// pick, its Distance Type, the values that type takes (Quantity, Pitch, Extent, Spacing List,
 /// Copy at the end) and (for features) Alignment, in the same order for both directions, so a direction's
 /// settings sit together (#9634, #8523).
 fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody, index: usize) -> bool {
     let (key, title, quantity_label, spacing_label) = if index == 0 {
-        ("pattern_direction1", "Direction 1", "Quantity", "Spacing")
+        ("pattern_direction1", "Direction 1", "Quantity", "ui.pattern_pitch")
     } else {
-        ("pattern_direction2", "Direction 2", "Quantity 2", "Spacing 2")
+        ("pattern_direction2", "Direction 2", "Quantity 2", "ui.pattern_pitch_2")
     };
     let (type_label, extent_label, end_label, type_key, end_key) = if index == 0 {
         ("ui.pattern_distance_type", "ui.pattern_extent", "ui.pattern_copy_at_end", "distance1", "copy_at_end1")
@@ -383,7 +428,10 @@ fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolB
     };
     let list_label = if index == 0 { "ui.pattern_spacing_list" } else { "ui.pattern_spacing_list_2" };
     let features = d.inputs.first().is_some_and(|i| i.accept == selection::FEATURES);
+    let Some(&reference_label) = PATTERN_REFERENCE_LABELS.get(index) else { return false };
     if !host.expanded(key, title, true) {
+        // A closed group keeps its reference out of sight with it.
+        host.hide_picks(&[reference_label]);
         return false;
     }
     {
@@ -401,7 +449,7 @@ fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolB
         let [first, second, third, fourth] = PATTERN_DISTANCES.map(|(_, label)| label);
         let labels = [first, second, third, fourth, "ui.pattern_up_to_reference"];
         let options = if references { &labels[..] } else { &labels[..reference_choice] };
-        render(host, [Field::choice(type_key, type_label, &mut chosen, options)]);
+        render(host, [Field::choice(type_key, type_label, &mut chosen, options).reveals(&[reference_label])]);
         let to_reference = chosen == reference_choice;
         if had_reference != to_reference {
             set_pattern_reference(d, index, to_reference);
@@ -409,7 +457,7 @@ fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 host.clear_focus();
             }
         }
-        if let Some(input) = d.pattern_reference_input(index) {
+        if d.pattern_reference_input(index).is_some() {
             if let Kind::PatternRect { count, count2, .. } = &mut d.kind {
                 enter |= quantity_row(
                     host,
@@ -419,7 +467,6 @@ fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     if index == 0 { count } else { count2 },
                 );
             }
-            picks_range(host, d, &app.session, input..input + 1, PickLayout::Inline);
             let key = PATTERN_OFFSETS[index];
             let label = if index == 0 { "ui.pattern_offset_from" } else { "ui.pattern_offset_from_2" };
             let mut offset = d.extra.get(key).and_then(Value::as_str).unwrap_or("0").to_owned();
@@ -567,6 +614,35 @@ fn choose_fillet_type(extra: &mut serde_json::Map<String, Value>, index: usize, 
     }
 }
 
+/// Delete's two modes, side by side at the top of Remove and Delete Face (#22513): Bodies removes
+/// whole bodies, Faces takes faces out and heals the gap. Choosing the other mode turns the dialog
+/// into the other command, its picks starting again, and Repeat then repeats that command. An edit
+/// of either feature keeps its command.
+fn delete_mode_row(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
+    let faces = match d.kind {
+        Kind::Remove => false,
+        Kind::DeleteFaces { .. } => true,
+        _ => return,
+    };
+    if d.editing.is_some() {
+        return;
+    }
+    let mut selected = usize::from(faces);
+    render(host, [Field::segments("delete_mode", "ui.delete_mode", &mut selected, &["Bodies", "Faces"], &[])]);
+    if selected == usize::from(faces) {
+        return;
+    }
+    let command = if selected == 1 { "face.delete" } else { "solid.remove" };
+    let Some(other) = Dialog::for_command(app, command) else { return };
+    if let Some(spec) = solidcraft_engine::find_command(command) {
+        app.last_command = Some((spec.id.to_string(), spec.label.to_string()));
+    }
+    d.kind = other.kind;
+    d.inputs = other.inputs;
+    d.active = 0;
+    d.error = None;
+}
+
 /// Variable and spline radii have separate field and parameter identities.
 fn variable_fillet_rows(
     host: &mut impl ToolBody,
@@ -664,6 +740,7 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
     match &mut d.kind {
         Kind::Part(part) => crate::dialogs_parts::prepare_preview(ctx, app, part),
         Kind::SaveMesh(mesh) => crate::dialogs_save_mesh::prepare_images(ctx, app, mesh),
+        Kind::Sheet(sheet @ crate::dialogs_sheet::Sm::Flange { .. }) => crate::dialogs_sheet::remember_profile_sketch(app, ctx, sheet, false),
         Kind::Motion(motion @ crate::dialogs_motion::Mo::Configurations { .. }) => {
             crate::dialogs_motion::window_rows(app, ui, motion);
             error_rows(app, ctx, d, ui);
@@ -689,6 +766,9 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
         crate::tool_form::groups::stack(ui, body);
     } else {
         body(ui);
+    }
+    if let Kind::Sheet(sheet) = &mut d.kind {
+        crate::dialogs_sheet::remember_profile_sketch(app, ctx, sheet, true);
     }
     error_rows(app, ctx, d, ui);
     enter
@@ -733,11 +813,14 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     if let Some(key) = manage_hint {
         render(host, [crate::tool_form::Field::hint("manage", tr(key))]);
     }
-    // Plane, Axis or Point: which method its picks chose, and that more picks choose again.
+    // Plane, Axis or Point: which method the window stands in for, and the Type row to change it
+    // here rather than cancelling the window and running another command (#17274).
     if let Some(hint) = d.auto.as_ref().map(super::auto::hint) {
         render(host, [crate::tool_form::Field::hint("auto", &hint)]);
+        super::auto::type_row(app, d, host);
     }
     placement_row(d, host, app);
+    delete_mode_row(app, d, host);
     crate::dialogs_sweep::grow_loft_rails(d);
     if crate::hole_refs::takes(d) {
         // Each reference edge with its distance (#37, #6380).
@@ -786,10 +869,17 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         // The group switcher determines which path the pick row edits.
         crate::dialogs_frame::group_rows(host, d);
         picks_range(host, d, &app.session, 0..2, PickLayout::Inline);
-    } else if matches!(d.kind, Kind::Loft { .. } | Kind::Surface(crate::dialogs_surface::Surf::Loft { .. })) && d.inputs.len() > 5 {
-        let n = d.inputs.len();
+    } else if matches!(d.kind, Kind::Loft { .. } | Kind::Surface(crate::dialogs_surface::Surf::Loft { .. }))
+        && super::targets::own_inputs_end(&d.inputs) > 5
+    {
+        let n = super::targets::own_inputs_end(&d.inputs);
         picks_range(host, d, &app.session, 0..1, PickLayout::Inline);
         picks_range(host, d, &app.session, 1..n, PickLayout::Scroll { visible_rows: 4.5 });
+    } else if matches!(d.kind, Kind::Assembly(crate::dialogs_assembly::Asm::JointOrigin { .. })) {
+        // The Mode first: the picks below are the ones it chooses.
+        crate::dialogs_assembly::joint_origin_mode_row(app, host, d);
+        let range = 0..d.inputs.len();
+        picks_range(host, d, &app.session, range, PickLayout::Group);
     } else {
         let range = 0..d.inputs.len();
         if !range.is_empty() {
@@ -799,6 +889,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     }
     host.advance_focus(d);
     d.sync_material(&app.session);
+    // The pick boxes a control shows, each presented right under the field that reveals it.
+    let picks = crate::dialogs::PickSlots::new(d, &app.session, app.preferences.origin_plane_names, host.keyboard_elsewhere());
+    let mut picks = host.hold_picks(picks);
     // The Hole dialog's dropdowns preview each choice on a copy of the form as it stands.
     let hole_form = matches!(d.kind, Kind::Hole { .. }).then(|| (d.kind.clone(), to_object_on(&d.inputs)));
     let project_tool = matches!(d.kind, Kind::SketchProject { .. });
@@ -813,6 +906,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         Kind::ViewNavigator(form) => crate::view_gizmo::rows(app, host, form, &d.inputs),
         Kind::InsertDrawing(p) => crate::dialogs_insert_drawing::rows(app, host, p),
         Kind::InsertAirfoil(a) => crate::dialogs_insert_airfoil::rows(host, a),
+        Kind::Gear(g) => crate::dialogs_gear::rows(host, g),
         Kind::ShaftSpline(k) => {
             // A face taken by a row it does not belong in goes to its own row (a bore out of Shaft, a shaft out
             // of Bore, a start face out of a round face's row). After any change of the picks the row that
@@ -855,13 +949,6 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let project = project_tool;
             let mut selected = usize::from(*bodies);
             let mut fields = Vec::new();
-            if project {
-                fields.push(
-                    Field::toggle("link_tools", tr!("ui.project_link_tools"), &mut app.ui.project_link_tools)
-                        .with_help(tr!("ui.project_link_tools_note"))
-                        .target("project:link-tools"),
-                );
-            }
             fields.extend([
                 Field::segments("filter", tr!("ui.sketch_intersect_selection_filter"), &mut selected, &["Geometry", "Bodies"], &[]),
                 Field::toggle("projection_link", tr!("ui.sketch_intersect_projection_link"), projection_link),
@@ -897,28 +984,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 [Field::accessory("edit_parameter", crate::tool_form::Accessory::InitialFocus { label: name, text: expr, expression: true })],
             );
         }
-        Kind::Extrude {
-            distance,
-            direction,
-            operation,
-            auto_op,
-            smart,
-            distance2,
-            taper,
-            taper_present,
-            taper2,
-            to_offset,
-            start,
-            offset_start,
-            symmetric_offset,
-            all,
-            all2,
-            to_offset2,
-            thin,
-            wall,
-            wall_side,
-            wall2,
-        } => {
+        Kind::Extrude { distance, direction, operation, auto_op, smart, distance2, to_offset, all, all2, to_offset2, .. } => {
             let mut name = d.extra.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
             let old_name = name.clone();
             let reversed = matches!(*direction, 1 | TWO_SIDES_REVERSED);
@@ -932,7 +998,8 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 [
                     Field::text("name", "Name", &mut name, ""),
                     Field::choice("ex_dir", "Direction", &mut new_mode, &["One Side", "Two Sides", "Symmetric"]),
-                    Field::pick_choice("ex_ext", "Extent Type", &mut extent, &["Distance", "To Object", "All"], &mut picked_extent),
+                    Field::pick_choice("ex_ext", "Extent Type", &mut extent, &["Distance", "To Object", "All"], &mut picked_extent)
+                        .reveals(&[TO_OBJECT]),
                 ],
             );
             if name != old_name {
@@ -991,7 +1058,10 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     d.mode_drafts.object(&mut d.inputs, &mut d.active, TO_OBJECT2, true);
                 }
                 let mut extent2 = if object_on(&d.inputs, TO_OBJECT2) { 1 } else { usize::from(*all2) * 2 };
-                render(host, [Field::choice("ex_ext2", "ui.extrude_extent_type_2", &mut extent2, &["Distance", "To Object", "All"])]);
+                render(
+                    host,
+                    [Field::choice("ex_ext2", "ui.extrude_extent_type_2", &mut extent2, &["Distance", "To Object", "All"]).reveals(&[TO_OBJECT2])],
+                );
                 *all2 = extent2 == 2;
                 d.mode_drafts.object(&mut d.inputs, &mut d.active, TO_OBJECT2, extent2 == 1);
                 match extent2 {
@@ -1002,14 +1072,39 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             } else {
                 d.mode_drafts.object(&mut d.inputs, &mut d.active, TO_OBJECT2, false);
             }
-            if crate::op_auto::op_row(host, "ex_op", operation, &mut d.op_auto) {
+            if crate::op_auto::component_op_row(host, "ex_op", operation, &mut d.op_auto) {
                 *auto_op = false;
                 smart.point_cut = OPS.get(*operation) == Some(&"cut") && !smart.manual_dir;
             }
-            set_extrude_targets(&mut d.inputs, &mut d.active, &mut d.extra, *operation);
-            if d.inputs.iter().any(|i| i.label == EXTRUDE_TARGETS && !i.items.is_empty()) {
+            // Join, Cut and Intersect take their bodies in Target Bodies. A body picked there is a
+            // choice by hand, so Extrude's automatic operation stops changing it.
+            super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, *operation);
+            if super::targets::picked_by_hand(&d.inputs, &d.auto_targets) {
                 *auto_op = false;
             }
+            enter |= crate::dialogs_new_component::name_row(d, host);
+            // Reborrow the draft after the host has presented the pick role. The shared
+            // Field renderer keys Options and Advanced independently of conditional picks.
+            let Kind::Extrude {
+                direction,
+                auto_op,
+                smart,
+                taper,
+                taper_present,
+                taper2,
+                all2,
+                start,
+                offset_start,
+                symmetric_offset,
+                thin,
+                wall,
+                wall_side,
+                wall2,
+                ..
+            } = &mut d.kind
+            else {
+                return enter;
+            };
 
             let was_thin = *thin;
             let was_reversed = matches!(*direction, 1 | TWO_SIDES_REVERSED);
@@ -1051,7 +1146,8 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let old_start = if object_on(&d.inputs, FROM_OBJECT) { 2 } else { usize::from(*offset_start) };
             let mut start_mode = old_start;
             let expanded = old_start != 0 || *taper_present || !taper2.trim().is_empty();
-            let mut fields = vec![Field::choice("ex_start", "Start", &mut start_mode, &["Profile Plane", "Offset", "From Object"])];
+            let mut fields =
+                vec![Field::choice("ex_start", "Start", &mut start_mode, &["Profile Plane", "Offset", "From Object"]).reveals(&[FROM_OBJECT])];
             if old_start != 0 {
                 fields.push(Field::expr("start_offset", "Offset", start, ""));
             }
@@ -1089,15 +1185,30 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let mut rtype = fillet_type(&d.extra);
             if !*chamfer {
                 let previous = rtype;
-                render(
-                    host,
-                    [Field::choice("fi_type", "Type", &mut rtype, &FILLET_TYPES.map(|(label, _)| label))
-                        .with_help(tr!("ui.fillet_type_choices_tip"))],
-                );
+                // The Type row lists the section types; how a constant round meets its faces,
+                // tangent (the circular round) or curvature continuous, is the Continuity row's.
+                let labels = FILLET_SHOWN_TYPES.map(|k| FILLET_TYPES[k].0);
+                let mut shown = shown_fillet_type(rtype);
+                render(host, [Field::choice("fi_type", "Type", &mut shown, &labels).with_help(tr!("ui.fillet_types_tip"))]);
+                let picked = FILLET_SHOWN_TYPES.get(shown).copied().unwrap_or(FILLET_CONSTANT);
+                if picked != shown_type_index(rtype) {
+                    rtype = picked;
+                }
+                if matches!(rtype, FILLET_CONSTANT | FILLET_CURVATURE) {
+                    let mut level = if rtype == FILLET_CURVATURE { 2 } else { 1 };
+                    let note = tr!("ui.fillet_continuity_curvature_note");
+                    let levels = fillet_levels(level);
+                    let help = crate::dialogs_surface::continuity_help(levels, Some(note));
+                    solidcraft_panel_layout::continuity::field("fi_continuity", "Continuity", &mut level, levels, &help, |field| {
+                        render(host, [field])
+                    });
+                    rtype = if level >= 2 { FILLET_CURVATURE } else { FILLET_CONSTANT };
+                }
                 if previous != rtype {
                     choose_fillet_type(&mut d.extra, rtype, radius, &fillet_radius_default(app));
                 }
             }
+            let two_distance_fillet = !*chamfer && rtype == 5;
             let (size_key, size_label) = if *chamfer {
                 ("chamfer_distance", if *ctype == 0 { "Distance" } else { "Distance 1" })
             } else {
@@ -1106,6 +1217,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     2 => ("variable_start_radius", "Radius"),
                     3 => ("equivalent_radius", "Equivalent Radius"),
                     4 => ("spline_start_radius", "Radius"),
+                    5 => ("fillet_distance_1", "ui.distance_1"),
                     _ => ("radius", "Radius"),
                 }
             };
@@ -1124,6 +1236,10 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             }
             if let Some(k) = editing.filter(|_| *chamfer && *ctype == 1) {
                 crate::canvas::note_chamfer_editing(&mut d.extra, k);
+            }
+            if two_distance_fillet {
+                enter |= render(host, [Field::positive("fillet_distance_2", "ui.distance_2", distance2, "")]);
+                render(host, [Field::toggle("fillet_flip_sides", "ui.fillet_flip_sides", flip).with_help(tr!("ui.fillet_flip_sides_tip"))]);
             }
             if *chamfer && *ctype == 2 {
                 enter |= render(host, [Field::expr("angle", "Angle", angle, "")]);
@@ -1184,7 +1300,8 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     "hole_ext",
                     HoleChoices { label: "Extents", selected: &mut extent, options: &["Distance", "To Object", "All"], preview: &extent_preview },
                 )
-                .with_help(extent_help),
+                .with_help(extent_help)
+                .reveals(&[TO_OBJECT]),
             ];
             if opts.multiple {
                 fields.extend([Field::toggle("all_points", "All Sketch Points", &mut all_points), Field::toggle("flip", "Flip", &mut flip)]);
@@ -1273,23 +1390,49 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         }
         _ => enter |= additional_rows(app, d, host),
     }
+    if let Some(picks) = picks.take().or_else(|| host.release_picks()) {
+        picks.finish(d, host, &app.session);
+    }
     enter |= edit_name_row(d, host);
     crate::hole_presets::options(app, host, d);
     enter |= body_name_row(d, host);
     enter
 }
 
+// Endplate Connector shows the name under its Member Ends.
 pub(super) fn edit_name_row(d: &mut Dialog, host: &mut impl ToolBody) -> bool {
-    if d.editing.is_some()
-        && !matches!(d.kind, Kind::Extrude { .. })
-        && let Some(name) = d.extra.get("feature_edit_name").and_then(Value::as_str)
-    {
-        let mut name = name.to_string();
+    // Editing, the row holds the feature's name. Making one of `names_when_new`, it starts empty.
+    let name = d.extra.get("feature_edit_name").and_then(Value::as_str);
+    if !matches!(d.kind, Kind::Extrude { .. } | Kind::EndPlate(_)) && (d.editing.is_some() && name.is_some() || names_when_new(d)) {
+        let mut name = name.unwrap_or_default().to_string();
         let enter = render(host, [Field::text("name", "Name", &mut name, "")]);
         d.extra.insert("feature_edit_name".into(), json!(name));
         return enter;
     }
     false
+}
+
+/// The Name row of a feature being edited: Enter in it.
+pub(crate) fn name_row(host: &mut impl ToolBody, extra: &mut serde_json::Map<String, Value>) -> bool {
+    let Some(name) = extra.get("feature_edit_name").and_then(Value::as_str) else { return false };
+    let mut name = name.to_string();
+    let enter = render(host, [Field::text("name", "Name", &mut name, "")]);
+    extra.insert("feature_edit_name".into(), json!(name));
+    enter
+}
+
+/// The windows besides Extrude whose Name row is shown while the feature is made (#18668).
+/// Hole is left out: its window is already as tall as it can be without pushing its refusals out of
+/// view.
+pub(super) fn names_when_new(d: &Dialog) -> bool {
+    if d.editing.is_some() {
+        return false;
+    }
+    // Mirrored components are placements, with no feature to name.
+    if matches!(d.kind, Kind::Mirror) && d.inputs.first().is_some_and(|i| i.accept == selection::OCCURRENCES) {
+        return false;
+    }
+    matches!(d.kind, Kind::Fillet { .. } | Kind::Shell { .. } | Kind::Mirror | Kind::OffsetFaces { .. })
 }
 
 /// The Body Name row of a feature that makes a body of its own (New Body): empty names it as the
@@ -1543,7 +1686,10 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
     }
     let mut enter = false;
     if let Some(fields) = super::tool_definitions::fields(d) {
-        let enter = render(host, fields);
+        let mut enter = render(host, fields);
+        if matches!(d.kind, Kind::Pipe { .. }) {
+            enter |= crate::dialogs_new_component::name_row(d, host);
+        }
         // The faces a Delete Face pick takes with it where the healer refused it alone, said before OK.
         if matches!(d.kind, Kind::DeleteFaces { .. })
             && let Some(grown) = &app.preview.grown
@@ -1551,7 +1697,6 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             let notice = crate::i18n::tr_diagnostic(&grown.notice());
             render(host, [Field::warning("delete_face_grown", &notice)]);
         }
-        crate::cut_bodies::rows(app, d, host);
         return enter;
     }
     if crate::dialogs_move::several_destinations(d) {
@@ -1560,6 +1705,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
     }
     // Move/Copy of a component without Create Copy moves its placement (`dialogs_move::placements`).
     let placing = !crate::dialogs_move::placements(d).is_empty();
+    let move_constraint = if placing { crate::dialogs_move::constraint(app, d) } else { crate::dialogs_move::MoveConstraint::Free };
     let shared = placing && crate::dialogs_move::moves_shared(app, d);
     // A component just pasted is placed, not copied.
     let pasted = crate::dialogs_move::pasted(d);
@@ -1570,7 +1716,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Revolve { angle, operation, .. } => {
             let cur = usize::from(to_object_on(&d.inputs));
             let mut ty = cur;
-            render(host, [Field::segments("revolve_type", "Type", &mut ty, &["Angle", "To Object"], &[])]);
+            render(host, [Field::segments("revolve_type", "Type", &mut ty, &["Angle", "To Object"], &[]).reveals(&[TO_OBJECT])]);
             if ty != cur {
                 d.mode_drafts.object(&mut d.inputs, &mut d.active, TO_OBJECT, ty == 1);
             }
@@ -1611,7 +1757,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                     }
                 }
             }
-            crate::op_auto::op_row(host, "rv_op", operation, &mut d.op_auto);
+            crate::op_auto::component_op_row(host, "rv_op", operation, &mut d.op_auto);
+            enter |= crate::dialogs_new_component::name_row(d, host);
         }
         Kind::Shell { thickness } => {
             // The direction below says which side the wall grows to; the label stays short enough
@@ -1622,7 +1769,32 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         }
         Kind::Mirror => {
             // Feature replay retains the source operation; Join is for body copies.
-            if !d.inputs.first().is_some_and(|i| i.accept == selection::FEATURES) {
+            if d.inputs.first().is_some_and(|i| i.accept == selection::OCCURRENCES) {
+                let current = usize::from(d.extra.get("as").and_then(Value::as_str) == Some("opposite_hand"));
+                let mut selected = current;
+                render(
+                    host,
+                    [Field::choice(
+                        "mirror_as",
+                        tr!("ui.mirror_copy_as"),
+                        &mut selected,
+                        &[tr!("ui.mirror_same_part"), tr!("ui.mirror_opposite_hand")],
+                    )],
+                );
+                if selected != current {
+                    if selected == 1 {
+                        d.extra.insert("as".into(), json!("opposite_hand"));
+                    } else {
+                        d.extra.remove("as");
+                    }
+                }
+                let mut follow = d.extra.get("follow").and_then(Value::as_bool).unwrap_or(true);
+                let before = follow;
+                render(host, [Field::toggle("mirror_follow", tr!("ui.mirror_keep_mirrored"), &mut follow)]);
+                if follow != before {
+                    d.extra.insert("follow".into(), json!(follow));
+                }
+            } else if !d.inputs.first().is_some_and(|i| i.accept == selection::FEATURES) {
                 let mut selected = usize::from(d.extra.get("combine").and_then(Value::as_bool).unwrap_or(false));
                 let mut picked = false;
                 render(host, [Field::segments_picked("mirror_operation", "Operation", &mut selected, &["New Body", "Join"], &mut picked)]);
@@ -1638,7 +1810,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             render(
                 host,
                 [Field::choice("plane_axis_relation", "Axis", &mut reference, &["Default", "Through the axis", "Use axis direction only"])
-                    .target("dialog:plane_axis_relation")],
+                    .target("dialog:plane_axis_relation")
+                    .reveals(&["Pivot"])],
             );
             *through_axis = reference == 1;
             *direction_only = reference == 2;
@@ -1651,7 +1824,10 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             let face_tool = d.inputs.get(1).and_then(|inp| inp.items.first()).is_some_and(|sel| matches!(sel, Sel::Face { .. }));
             if face_tool {
                 let options = SPLIT_SHEETS.map(solidcraft_ui_text::tr_by_id);
-                render(host, [Field::choice("split_sheet", tr!("ui.split_body.cut_with"), sheet, &options)]);
+                render(
+                    host,
+                    [Field::choice("split_sheet", tr!("ui.split_body.cut_with"), sheet, &options).reveals(&[SPLIT_TOOL_FACES, SPLIT_TOOL_BODIES])],
+                );
             }
             let more = face_tool && *sheet == 1;
             d.mode_drafts.pick(&mut d.inputs, &mut d.active, SPLIT_TOOL_FACES, FACES, more);
@@ -1725,8 +1901,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                     render(host, [Field::toggle(&format!("cell_{key:?}"), label, on).target(&format!("dialog:Cell {}", i + 1))]);
                 }
             }
-            render(host, [Field::choice("bf_op", "Operation", operation, &OP_LABELS)]);
+            crate::op_auto::component_op_row(host, "bf_op", operation, &mut d.op_auto);
             extra_options(host, "boundary_options", &mut d.extra, &[("Remove Tools", "remove_tools")]);
+            enter |= crate::dialogs_new_component::name_row(d, host);
         }
         Kind::PathPattern { count, spacing, start, start_fraction, fraction } => {
             enter |= quantity_row(host, &app.session.doc, "quantity", "Quantity", count);
@@ -1778,25 +1955,33 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             }
             crate::dialogs_thread::sync_inputs(&mut d.inputs, &mut d.active, options, &app.session.doc, &mut d.mode_drafts);
         }
-        Kind::Loft { operation, rail_fit, rail_type, tip } => {
-            crate::op_auto::op_row(host, "lf_op", operation, &mut d.op_auto);
-            // How the loft closes at a sketch point, once one is among the profiles (#12195).
-            if d.inputs.first().is_some_and(|inp| inp.items.iter().any(|x| matches!(x, Sel::SketchPoint { .. }))) {
-                render(host, [Field::choice("lf_tip", "ui.loft_tip", tip, &["ui.loft_tip_pointed", "ui.loft_tip_tangent"])]);
-            }
-            crate::dialogs_sweep::rail_type_row(host, "lf", rail_type);
-            // A centerline carries the sections as they are: it has no fit.
-            if !crate::dialogs_sweep::is_centerline(*rail_type) {
-                crate::dialogs_sweep::rail_fit_row(host, "lf", rail_fit);
+        Kind::Loft { operation, .. } => {
+            crate::op_auto::component_op_row(host, "lf_op", operation, &mut d.op_auto);
+            enter |= crate::dialogs_new_component::name_row(d, host);
+            if let Kind::Loft { rail_fit, rail_type, tip, continuity, .. } = &mut d.kind {
+                // How the loft closes at a sketch point, once one is among the profiles (#12195).
+                if d.inputs.first().is_some_and(|inp| inp.items.iter().any(|x| matches!(x, Sel::SketchPoint { .. }))) {
+                    render(host, [Field::choice("lf_tip", "ui.loft_tip", tip, &["ui.loft_tip_pointed", "ui.loft_tip_tangent"])]);
+                }
+                crate::dialogs_sweep::rail_type_row(host, "lf", rail_type);
+                // A centerline carries the sections as they are: it has no fit.
+                if !crate::dialogs_sweep::is_centerline(*rail_type) {
+                    crate::dialogs_sweep::rail_fit_row(host, "lf", rail_fit);
+                }
+                // How smoothly each end meets its section's extrusion (#20545).
+                crate::dialogs_surface::loft_continuity_rows(host, "lf", continuity);
             }
         }
         Kind::Sweep { operation, opts } => {
-            enter |= crate::dialogs_sweep::rows_with(host, opts, "sw", |host| {
-                crate::op_auto::op_row(host, "sw_op", operation, &mut d.op_auto);
-            });
+            crate::dialogs_sweep::orientation_row(host, opts, "sw");
+            crate::op_auto::component_op_row(host, "sw_op", operation, &mut d.op_auto);
+            enter |= crate::dialogs_new_component::name_row(d, host);
+            if let Kind::Sweep { opts, .. } = &mut d.kind {
+                enter |= crate::dialogs_sweep::advanced_rows(host, opts, "sw");
+            }
         }
         k @ Kind::Move { .. } => {
-            enter |= crate::dialogs_move::rows(host, k);
+            enter |= crate::dialogs_move::rows(host, k, &move_constraint);
             crate::dialogs_move::kept_axis_note(host, &d.inputs, &d.extra);
             if shared {
                 render(
@@ -1897,7 +2082,12 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                     }
                 }
             }
-            crate::op_auto::op_row(host, "pr_op", operation, &mut d.op_auto);
+            if crate::dialogs_new_component::primitive_offers(cmd) {
+                crate::op_auto::component_op_row(host, "pr_op", operation, &mut d.op_auto);
+                enter |= crate::dialogs_new_component::name_row(d, host);
+            } else {
+                crate::op_auto::op_row(host, "pr_op", operation, &mut d.op_auto);
+            }
         }
         Kind::Combine { operation, keep_tools, offset, round_edges, picked_faces, radius, placement } => {
             let mut op = operation.saturating_sub(1);
@@ -1914,7 +2104,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                         "ui.combine_offset_which",
                         &mut which,
                         &["ui.combine_offset_all_faces", "ui.combine_offset_picked_faces"],
-                    )],
+                    )
+                    .reveals(&[crate::dialogs::COMBINE_OFFSET_FACES])],
                 );
                 *picked_faces = which == 1;
                 render(host, [Field::toggle("round_edges", "ui.combine_offset_round_edges", round_edges)]);
@@ -1960,14 +2151,20 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             {
                 d.extra.insert("up_to".into(), Value::Null);
             }
+            if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::Thicken { .. })) {
+                enter |= crate::dialogs_new_component::name_row(d, host);
+            }
         }
         Kind::Sheet(k) => enter |= crate::dialogs_sheet::rows(app, host, k, &mut d.inputs, &d.extra),
         Kind::Plastic(k) => enter |= crate::dialogs_plastic::rows(app, host, k, &d.inputs),
         Kind::Frame(_) => enter |= crate::dialogs_frame::rows(app, host, d),
         Kind::EndCap(k) => enter |= crate::dialogs_end_cap::rows(app, host, k, &d.inputs),
+        Kind::EndPlate(k) => enter |= crate::dialogs_end_plate::rows(app, host, k, &mut d.inputs, &mut d.extra, &mut d.drag_undo),
         Kind::Dogbone(k) => enter |= crate::dialogs_dogbone::rows(app, host, k, &mut d.extra),
         Kind::Pulley(k) => enter |= crate::dialogs_pulley::rows(app, host, k),
         Kind::Generator(k) => enter |= crate::dialogs_generator::rows(app, host, k),
+        Kind::Note(k) => enter |= crate::model_notes::rows(app, host, k, &d.inputs),
+        Kind::ModelGdt(k) => enter |= crate::model_gdt::rows(app, host, k, &d.inputs),
         Kind::TabSlot(k) => enter |= crate::dialogs_tab_slot::rows(app, host, k, &mut d.inputs),
         Kind::CellGrid(k) => enter |= crate::dialogs_cell_grid::rows(app, host, k, &d.inputs),
         Kind::RotateMember(k) => enter |= crate::dialogs_rotate_member::rows(app, host, k, &mut d.inputs),
@@ -2029,8 +2226,6 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
     if crate::loft_handles::applies(d) {
         enter |= crate::loft_handles::rows(app, host, d);
     }
-    // A Cut with bodies in several components lists the ones it may cut (#20647).
-    crate::cut_bodies::rows(app, d, host);
     enter
 }
 
@@ -2753,7 +2948,7 @@ mod tests {
         sample(&mut h);
         h.step(&json!({"start":"solid.fillet"})).unwrap();
         h.frames(4);
-        choose(&mut h, "Type", "ui.fillet_type_curvature");
+        choose(&mut h, "Continuity", "Curvature (G2)");
         assert_eq!(h.app.dialog.as_ref().unwrap().extra.get("type"), Some(&json!("curvature")));
         h.step(&json!({"click":{"handle":"dialog:Tangent Chain"}})).unwrap();
         assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::Fillet { chain: false, .. }));
@@ -2807,6 +3002,77 @@ mod tests {
         assert_ne!(redefined(&h)["tangent_chain"], json!(false));
     }
 
+    /// #26245: an upstream edit removed two of a round's edges (a lug's rectangle deleted from its
+    /// sketch). Edit Feature lists the two apart, first, with their points; it keeps them out of
+    /// what OK sends, so the lug's join, 5 mm from the block's bottom edge, does not round that
+    /// edge instead; a row's remove button drops one; OK with one left asks first, and Drop
+    /// missing edges and apply applies the round on the edges that are left.
+    #[test]
+    fn edit_feature_lists_the_edges_an_upstream_edit_removed_and_drops_them_on_request() {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width":1400,"height":1000}));
+        let run = |h: &mut Harness, command: &str, p: Value| {
+            h.app.run(command, p).unwrap_or_else(|e| panic!("{command}: {e}"));
+        };
+        run(&mut h, "sketch.create", json!({"plane":"XY","name":"BaseSketch"}));
+        run(&mut h, "sketch.rectangle.two_point", json!({"p0":[-50,-30],"p1":[50,30]}));
+        run(&mut h, "sketch.finish", json!({}));
+        run(&mut h, "solid.extrude", json!({"sketch":"BaseSketch","distance":20,"operation":"new"}));
+        run(&mut h, "sketch.create", json!({"plane":"XY","name":"LugSketch"}));
+        run(&mut h, "sketch.rectangle.two_point", json!({"p0":[-70,-10],"p1":[-50,10]}));
+        run(&mut h, "sketch.finish", json!({}));
+        run(&mut h, "solid.extrude", json!({"sketch":"LugSketch","distance":10,"operation":"join"}));
+        let edges = json!([[-50, 0, 20], [-50, -10, 5], [-70, 0, 10], [0, -30, 20], [-50, -20, 0]]);
+        run(&mut h, "solid.fillet", json!({"name":"Round","body":"Body1","radius":1,"edges":edges}));
+        let round = h.app.session.doc.find_feature("Round").unwrap().id;
+        run(&mut h, "sketch.edit", json!({"sketch":"LugSketch"}));
+        run(&mut h, "sketch.delete", json!({"entities":["l1","l2","l3","l4"]}));
+        run(&mut h, "sketch.finish", json!({}));
+        let error = |h: &Harness| h.app.session.model.result(round).and_then(|r| r.error.clone());
+        assert!(error(&h).is_some_and(|e| e.contains("reselect")), "{:?}", error(&h));
+
+        h.app.edit_feature(round);
+        h.frames(4);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(d.missing_edges, vec![Vec3::new(-50.0, -10.0, 5.0), Vec3::new(-70.0, 0.0, 10.0)]);
+        assert_eq!(d.listed, Some(0), "the list opens to show them");
+        assert_eq!(d.inputs[0].items.len(), 3);
+        assert_eq!(missing_edge_label(&h.app.session, Vec3::new(-70.0, 0.0, 10.0)), "Missing edge at (-70 mm, 0 mm, 10 mm)");
+        // Two red rows, then the three edges.
+        assert!(scenario::rect_of("dialog:list:Edges:4").is_some() && scenario::rect_of("dialog:list:Edges:5").is_none());
+        let sent = redefined(&h)["edges"].as_array().cloned().unwrap();
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        let near = |p: &Value, q: [f64; 3]| (0..3).all(|k| (p[k].as_f64().unwrap() - q[k]).abs() < 1.0);
+        assert!(!sent.iter().any(|p| near(p, [-50.0, -10.0, 5.0]) || near(p, [-70.0, 0.0, 10.0])), "{sent:?}");
+
+        // A row's remove button drops that missing edge alone.
+        h.step(&json!({"click":{"handle":"dialog:list:Edges:0:remove"}})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.dialog.as_ref().unwrap().missing_edges, vec![Vec3::new(-70.0, 0.0, 10.0)]);
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), 3);
+
+        // OK asks first, and changes nothing yet.
+        h.step(&json!({"widget":"OK"})).unwrap();
+        h.frames(3);
+        let d = h.app.dialog.as_ref().expect("the dialog stays open");
+        assert_eq!(d.error.as_deref(), Some(MISSING_EDGES));
+        assert!(scenario::handle_at("dialog:create_issue").is_none(), "guidance, not a failure to report");
+        assert_eq!(h.app.session.doc.feature(round).map(|f| f.edge_names.len()), Some(5));
+        h.step(&json!({"click":{"handle":"dialog:drop_missing_edges"}})).unwrap();
+        for _ in 0..200 {
+            if h.app.dialog.is_none() {
+                break;
+            }
+            h.frames(1);
+        }
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+        assert_eq!(error(&h), None);
+        match &h.app.session.doc.feature(round).unwrap().kind {
+            FeatureKind::Fillet { edges, .. } => assert_eq!(edges.len(), 3, "{edges:?}"),
+            k => panic!("{k:?}"),
+        }
+    }
+
     fn fillet_harness() -> Harness {
         let mut h = Harness::new();
         h.call("ui.resize", json!({"width":1400,"height":1000}));
@@ -2831,22 +3097,20 @@ mod tests {
         h.app.session.selection = vec![face];
         h.step(&json!({"start":"solid.fillet"})).unwrap();
         h.frames(4);
+        // A face pick is sent as the face (#25469); the rebuild reads its edges.
         let p = parameters(&h);
-        let edges = p["edges"].as_array().unwrap();
-        assert!(!edges.is_empty(), "{p}");
-        for e in edges {
-            let (x, y) = (e[0].as_f64().unwrap(), e[1].as_f64().unwrap());
-            assert!(((x - 5.0).hypot(y - 5.0) - 1.0).abs() < 1e-3, "an edge off the hole's rim: {e}");
-        }
-        // The edges the dialog's corners and bodies are read from leave them out too.
+        assert_eq!(p["faces"].as_array().map(Vec::len), Some(1), "{p}");
+        assert!(p.get("edges").is_none(), "{p}");
+        // The edges the dialog's corners and bodies are read from leave the round-met edges out.
         let items = h.app.dialog.as_ref().unwrap().items();
         let ids = super::super::fillet_edge_ids(&h.app.session, &items);
         let world = crate::open_meshing::session_world(&h.app.session);
-        assert_eq!(ids.len(), edges.len(), "{ids:?}");
+        assert!(!ids.is_empty(), "{ids:?}");
         for (body, i) in &ids {
             let mid = polyline_mid(&world.body(body).unwrap().mesh().edges[*i]);
             assert!(((mid.x - 5.0).hypot(mid.y - 5.0) - 1.0).abs() < 1e-3, "an edge off the hole's rim: {mid:?}");
         }
+        // Fillet refuses a round's smooth joins, so this builds only if the rebuild leaves them out too.
         h.app.run("solid.fillet", p).unwrap();
     }
 
@@ -2867,10 +3131,17 @@ mod tests {
         h.app.session.selection = vec![face];
         h.step(&json!({"start":"solid.fillet"})).unwrap();
         h.frames(4);
+        // A face pick is sent as the face (#25469); the dialog's edges for it keep the crease.
         let p = parameters(&h);
-        let edges = p["edges"].as_array().unwrap();
-        let crease = |e: &Value| (e[0].as_f64().unwrap() - 10.0).abs() < 1e-6 && (e[1].as_f64().unwrap() - 5.0).abs() < 1e-6;
-        assert!(edges.iter().any(crease), "the 1° crease at x = 10 left out: {p}");
+        assert_eq!(p["faces"].as_array().map(Vec::len), Some(1), "{p}");
+        let items = h.app.dialog.as_ref().unwrap().items();
+        let ids = super::super::fillet_edge_ids(&h.app.session, &items);
+        let world = crate::open_meshing::session_world(&h.app.session);
+        let crease = ids.iter().any(|(body, i)| {
+            let mid = polyline_mid(&world.body(body).unwrap().mesh().edges[*i]);
+            (mid.x - 10.0).abs() < 1e-6 && (mid.y - 5.0).abs() < 1e-6
+        });
+        assert!(crease, "the 1° crease at x = 10 left out: {ids:?}");
     }
 
     fn parameters(h: &Harness) -> Value {
@@ -2892,6 +3163,20 @@ mod tests {
         h.step(&json!({"click":{"handle":format!("dialog:{row}")}})).unwrap();
         h.step(&json!({"click":{"handle":format!("dialog:{row}:{option}")}})).unwrap();
         h.frames(2);
+    }
+
+    /// Choose the fillet type labelled `label` as a user does: the curvature continuous round is
+    /// Constant radius at Curvature (G2) in the Continuity row, any other a Type.
+    fn choose_type(h: &mut Harness, label: &str) {
+        if label == FILLET_TYPES[FILLET_CURVATURE].0 {
+            choose(h, "Type", FILLET_TYPES[FILLET_CONSTANT].0);
+            choose(h, "Continuity", "Curvature (G2)");
+        } else {
+            choose(h, "Type", label);
+            if label == FILLET_TYPES[FILLET_CONSTANT].0 {
+                choose(h, "Continuity", "Tangent (G1)");
+            }
+        }
     }
 
     #[test]
@@ -3018,10 +3303,17 @@ mod tests {
             let original = parameters(&h);
             h.frames(3);
             assert_eq!(parameters(&h), original, "merely drawing the default form is lossless");
-            choose(&mut h, "Type", label);
+            choose_type(&mut h, label);
             let p = parameters(&h);
             assert_eq!(p.get("type").and_then(Value::as_str).unwrap_or("constant"), key, "{p}");
-            assert_eq!(p["radius"], original["radius"]);
+            if key == "two_distance" {
+                assert_eq!(p["distance"], original["radius"]);
+                assert!(p["distance2"].is_string());
+                assert_eq!(p["flip"], json!(false));
+                assert!(p.get("radius").is_none());
+            } else {
+                assert_eq!(p["radius"], original["radius"]);
+            }
             assert_eq!(p["edges"], original["edges"]);
             assert!(p.get("preview").is_none() && p.get("preview_enabled").is_none());
             if key == "variable" {
@@ -3033,8 +3325,11 @@ mod tests {
                 assert_eq!(p["knots"].as_array().unwrap().len(), 9);
                 assert!(p["start"].is_array());
             }
-            // Type is the one place the section is chosen: no second Continuity control.
-            assert!(scenario::handle_at("dialog:Continuity").is_none());
+            // The round's Continuity row goes with the constant round only (owner's decision of
+            // 2026-12-06): Constant radius at Tangent (G1) is the circular round, at Curvature (G2)
+            // `type: curvature`. Every other type chooses its section in Type alone.
+            let round = matches!(key, "constant" | "curvature");
+            assert_eq!(scenario::handle_at("dialog:Continuity").is_some(), round, "{label}");
         }
     }
 
@@ -3068,10 +3363,10 @@ mod tests {
         assert_eq!(h.app.dialog.as_ref().unwrap().extra["turn"], "swept");
         choose(&mut h, "ui.fillet_fit", "ui.fillet_fit_exact");
         assert_eq!(parameters(&h)["turn"], "swept", "returning to exact restores the authored turn");
-        choose(&mut h, "ui.corners", Continuity::G2.label_id());
+        choose(&mut h, "ui.corners", "Curvature (G2)");
         assert!(parameters(&h).get("turn").is_none());
         assert_eq!(h.app.dialog.as_ref().unwrap().extra["turn"], "swept");
-        choose(&mut h, "ui.corners", Continuity::G1.label_id());
+        choose(&mut h, "ui.corners", "Tangent (G1)");
         assert_eq!(parameters(&h)["turn"], "swept");
         choose(&mut h, "ui.fillet_turn", "ui.fillet_turn_mitre");
         assert_eq!(parameters(&h)["turn"], json!("mitre"), "Mitre is sent: it is not the default");
@@ -3145,12 +3440,7 @@ mod tests {
     /// the design). Unavailable choices remain in the draft.
     #[test]
     fn no_reachable_fillet_option_state_is_refused_for_its_options() {
-        let refused_for_options = |e: &str| {
-            e.contains("take a constant radius")
-                || e.contains("is built for")
-                || e.contains("are built for")
-                || e.contains(solidcraft_engine::doc::SWEPT_TAKES)
-        };
+        let refused_for_options = |e: &str| e.contains("take a constant radius") || e.contains("is built for") || e.contains("are built for");
         // Each distinct command is run once.
         let ran = std::cell::RefCell::new(std::collections::BTreeSet::new());
         let check = |h: &Harness, what: &str| {
@@ -3176,7 +3466,7 @@ mod tests {
                     set_edges(&mut h, 3);
                     let what = format!("{label}, {fit}, corner first: {corner_first}");
                     if corner_first {
-                        choose(&mut h, "ui.corners", Continuity::G2.label_id());
+                        choose(&mut h, "ui.corners", "Curvature (G2)");
                         check(&h, &what);
                         choose(&mut h, "ui.fillet_fit", fit);
                         if fit != "ui.fillet_fit_exact" {
@@ -3186,14 +3476,14 @@ mod tests {
                         choose(&mut h, "ui.fillet_fit", fit);
                         check(&h, &what);
                         if fit == "ui.fillet_fit_exact" {
-                            choose(&mut h, "ui.corners", Continuity::G2.label_id());
+                            choose(&mut h, "ui.corners", "Curvature (G2)");
                             assert_eq!(parameters(&h)["corner"], "g2");
                         } else {
                             assert!(parameters(&h).get("corner").is_none(), "{what}: corners are inactive with a fitted radius");
                         }
                     }
                     check(&h, &what);
-                    choose(&mut h, "Type", label);
+                    choose_type(&mut h, label);
                     check(&h, &what);
                 }
             }
@@ -3249,7 +3539,7 @@ mod tests {
         assert!(scenario::handle_at("dialog:ui.corners").is_some(), "three rounded edges meet at (10, 0, 5)");
         assert!(scenario::handle_at("dialog:ui.fillet_setback").is_none(), "Setback goes with a smooth patch");
         assert!(parameters(&h).get("corner").is_none(), "Ball is the default and writes nothing");
-        choose(&mut h, "ui.corners", Continuity::G2.label_id());
+        choose(&mut h, "ui.corners", "Curvature (G2)");
         let p = parameters(&h);
         assert_eq!(p["corner"], json!("g2"));
         assert!(p.get("setbacks").is_none(), "an empty Setback leaves the command's default: {p}");
@@ -3258,12 +3548,12 @@ mod tests {
             *setback = Some("3 mm".into());
         }
         assert_eq!(parameters(&h)["setbacks"], json!([{"vertex": [10.0, 0.0, 5.0], "distance": "3 mm"}]));
-        choose(&mut h, "ui.corners", Continuity::G1.label_id());
+        choose(&mut h, "ui.corners", "Tangent (G1)");
         let p = parameters(&h);
         assert!(p.get("corner").is_none() && p.get("setbacks").is_none(), "{p}");
         assert!(scenario::handle_at("dialog:ui.fillet_setback").is_none());
         // Other types omit the patch from the command and hide its controls.
-        choose(&mut h, "ui.corners", Continuity::G2.label_id());
+        choose(&mut h, "ui.corners", "Curvature (G2)");
         choose(&mut h, "Type", "Chord length");
         let p = parameters(&h);
         assert!(p.get("corner").is_none() && p.get("setbacks").is_none(), "{p}");
@@ -3278,7 +3568,7 @@ mod tests {
     fn setback_shows_its_default_keeps_a_typed_value_and_flags_one_too_small() {
         let mut h = fillet_harness();
         set_edges(&mut h, 3);
-        choose(&mut h, "ui.corners", Continuity::G2.label_id());
+        choose(&mut h, "ui.corners", "Curvature (G2)");
         let radius = |h: &mut Harness, r: &str| {
             if let Some(Dialog { kind: Kind::Fillet { radius, .. }, .. }) = h.app.dialog.as_mut() {
                 *radius = r.into();
@@ -3315,7 +3605,7 @@ mod tests {
         assert!(flagged(), "1.5 mm is not past the least, the 2 mm radius");
         let mut copy = solidcraft_engine::Session::new((*h.app.session.doc).clone());
         let refused = copy.execute("solid.fillet", &parameters(&h)).unwrap_err().to_string();
-        assert!(refused.contains("setback must be more than the radius (2 mm)"), "the kernel refuses what the field flags: {refused}");
+        assert!(refused.contains("setback must be more than 2 mm"), "the kernel refuses what the field flags: {refused}");
         assert_eq!(
             crate::dialogs::fillet_plain_error(&refused, true),
             Some(crate::dialogs::FilletRefusal::InField),
@@ -3342,30 +3632,32 @@ mod tests {
         assert!(st.bodies.iter().all(|b| b.body.validity().is_empty()), "a 3 mm setback on 2 mm rounds builds");
     }
 
-    /// No visible label of the fillet dialog names a continuity by its code (G0 … G3): the words
-    /// are on the controls, the codes only in hover texts. Every section open, the corner row shown.
+    /// The fillet's continuity choices are the shared continuity picker: the round's Continuity and
+    /// the Corners rows name each level by its word and then its code ("Curvature (G2)", owner's
+    /// decision of 2026-12-06), and the Type row lists the section types only. Every section open,
+    /// the corner row shown.
     #[test]
-    fn fillet_labels_use_words_not_continuity_codes() {
+    fn fillet_continuity_rows_name_the_level_then_its_code() {
         crate::i18n::install();
-        let coded = |text: &str| ["G0", "G1", "G2", "G3"].iter().any(|code| text.contains(code));
-        for label in FILLET_TYPES.map(|(label, _)| label).into_iter().chain(FILLET_CORNERS.map(|(g, _)| g.label_id())) {
-            assert!(!coded(solidcraft_ui_text::tr_label(label)), "{label}: {}", solidcraft_ui_text::tr_label(label));
-        }
+        let shown_types: Vec<&str> = FILLET_SHOWN_TYPES.iter().map(|k| FILLET_TYPES[*k].0).collect();
+        assert!(!shown_types.contains(&FILLET_TYPES[FILLET_CURVATURE].0), "{shown_types:?}");
+        // solidcore's levels (the default kernel): the round's and the corners' alike.
+        assert_eq!(fillet_levels(1).labels(), &["Tangent (G1)", "Curvature (G2)"]);
+        assert_eq!(fillet_corner_levels(1).labels(), &["Tangent (G1)", "Curvature (G2)"]);
         for (g, tip) in FILLET_CORNERS {
-            assert!(solidcraft_ui_text::tr_by_id(tip).contains(g.code()), "the hover text keeps the code for those who know it: {tip}");
+            assert!(solidcraft_ui_text::tr_by_id(tip).contains(g.code()), "the hover text keeps the code: {tip}");
         }
-        let tip = fillet_corner_tip();
+        let tip = fillet_corner_tip(fillet_corner_levels(1));
         assert!(tip.contains("rolling") && tip.contains("1.5") && tip.contains("Setback"), "what each corner builds: {tip}");
         let mut h = fillet_harness();
         set_edges(&mut h, 3);
-        choose(&mut h, "ui.corners", Continuity::G2.label_id());
+        choose(&mut h, "ui.corners", "Curvature (G2)");
         h.frames(3);
         assert!(scenario::handle_at("dialog:ui.fillet_setback").is_some() && scenario::handle_at("dialog:ui.fillet_fit").is_some());
         let tree = h.output.accesskit_update.as_ref().unwrap();
         let labels: Vec<String> = tree.nodes.iter().flat_map(|(_, node)| [node.label(), node.value()]).flatten().map(str::to_string).collect();
-        assert!(labels.iter().any(|l| l == "Curvature"), "{labels:?}");
-        let shown: Vec<&String> = labels.iter().filter(|l| coded(l)).collect();
-        assert!(shown.is_empty(), "labels with a continuity code: {shown:?}");
+        assert!(labels.iter().any(|l| l == "Curvature (G2)"), "{labels:?}");
+        assert!(labels.iter().any(|l| l == "Tangent (G1)"), "the round's Continuity row: {labels:?}");
     }
 
     /// A smooth-patch fillet reopens with its corner and setback, and OK writes them as saved; a
@@ -3397,6 +3689,25 @@ mod tests {
             crate::dialogs::fillet_plain_error(none, false),
             Some(crate::dialogs::FilletRefusal::Plain(solidcraft_ui_text::tr_by_id("ui.fillet_error_no_radius").to_string()))
         );
+        // #28674: a corner the kernel refuses at any size (a convex and a concave round meeting at a
+        // vertex, #10876) or a face that narrows to a point is not told to try another radius either.
+        for any_size in [
+            "invalid input: not supported yet: a convex and a concave round meeting at a vertex of four edges are not supported \
+             unless one continues the other across a tangent seam: they lie on opposite sides of their faces there and have no \
+             crossing to mitre on, at any size (#10876)",
+            "body `Body1`: the operation failed: SMLib fillet: a face beside its edge narrows to a point at (-33.000, -13.000, \
+             12.000), where the edge touches another edge of that face tangentially, so no blend of any size fits there",
+        ] {
+            assert_eq!(
+                crate::dialogs::fillet_plain_error(any_size, false),
+                Some(crate::dialogs::FilletRefusal::Plain(solidcraft_ui_text::tr_by_id("ui.fillet_error_no_radius").to_string())),
+                "{any_size}"
+            );
+        }
+        // The kernel's own words already name the point, so the dialog shows them as they are.
+        let narrows = "invalid input: the fillet cannot be built: a face beside its edge narrows to a point at (-33.000, -13.000, \
+                       12.000), where the edge touches another edge of that face tangentially, so no fillet of any size fits there";
+        assert_eq!(crate::dialogs::fillet_plain_error(narrows, false), None);
     }
 
     /// #10849: an oversized fillet refusal carrying SMLib's largest fitting size names that size
@@ -3443,7 +3754,8 @@ mod tests {
         }
         let mut copy = solidcraft_engine::Session::new((*h.app.session.doc).clone());
         let refused = copy.execute("solid.fillet", &parameters(&h)).unwrap_err().to_string();
-        assert!(refused.contains("the largest radius that fits is 3 mm"), "{refused}");
+        // the two rounds on each 6 mm end face meet at r = 3 (a full round): solidcore built that size before naming it
+        assert!(refused.contains("it builds at a radius of 3 mm"), "{refused}");
         let mut dialog = h.app.dialog.take().unwrap();
         dialog.refuse(&h.app, refused);
         h.app.dialog = Some(dialog);

@@ -54,7 +54,7 @@ fn render_fields<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Field<'
         }
         fields
     };
-    for Field { id, mut element, help, target, enabled } in fields {
+    for Field { id, mut element, help, target, enabled, .. } in fields {
         // The kit already publishes each editor. Only look up its subrectangle when a
         // caller requests an additional target, after the editor has actually been drawn.
         let scoped = match parent {
@@ -118,10 +118,7 @@ fn render_fields<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Field<'
             if ui.ctx().has_accesskit_node(row.response.id) {
                 ui.ctx().accesskit_node_builder(row.response.id, |node| node.set_description(help));
             }
-            row.response.backing_on_hover_ui(|ui| {
-                ui.set_max_width(ui.spacing().tooltip_width);
-                ui.label(help);
-            });
+            row.response.backing_on_hover_help(help);
         }
     }
     enter
