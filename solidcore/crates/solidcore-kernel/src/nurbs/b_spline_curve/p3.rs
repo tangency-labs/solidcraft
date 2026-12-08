@@ -684,7 +684,7 @@ fn is_zero_speed_tangent_end(
         return Ok(false);
     }
 
-    // (#26442, above) the boundary of a planar face
+    // A planar boundary permits zero speed; UV radius exemptions still require a surface certificate.
     if edge.bounds_plane {
         return Ok(true);
     }
@@ -2935,9 +2935,15 @@ impl BSplineCurve {
                     let scaled_zero = EFF_ZERO * (1.0 + end_cpt.max_dimension());
                     if is_zero_speed_tangent_end(self, end, scaled_zero, ovr.edge_ends)? {
                         if let Some(s) = zero_speed_radius_stretch(copy_curve, end, radius_tol)? {
-                            if ovr.trim_surface.is_some()
-                                || stretch_clears(k, copy_curve, None, &domain, end, s, radius_tol)?
-                            {
+                            let certified = match ovr.trim_surface {
+                                Some(surface) => stretch_clears_on_surface(
+                                    k, self, surface, &domain, end, s, radius_tol,
+                                )?,
+                                None => stretch_clears(
+                                    k, copy_curve, None, &domain, end, s, radius_tol,
+                                )?,
+                            };
+                            if certified {
                                 *slot = s;
                             }
                         }
@@ -5049,6 +5055,54 @@ mod tests {
         };
         let failures = edge_failed_tests(&Kernel::default(), &c, Some(&planar));
         assert!(failures.contains(&14), "{failures:?}");
+    }
+
+    #[test]
+    fn a_surface_trim_reports_a_turn_inside_its_zero_speed_stretch() {
+        let k = Kernel::default();
+        let plane = Surface::from(
+            crate::nurbs::b_spline_surface::BSplineSurface::create_bilinear_surface(
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(1.0, 1.0, 0.0),
+            )
+            .unwrap(),
+        );
+        // The plane is isometric: the image is exactly (t², t³-2500t⁴+1995t⁵).
+        let sharp = uv_bezier(&[
+            [0.0, 0.0],
+            [0.0, 0.0],
+            [0.1, 0.0],
+            [0.3, 0.1],
+            [0.6, -499.6],
+            [1.0, -504.0],
+        ]);
+        let planar = EdgeEnds {
+            bounds_plane: true,
+            ..ends((0.0, 1.0), false)
+        };
+        let failures = |trim: &BSplineCurve| {
+            let mut list = AssertArray::new();
+            trim.assert_valid_on_edge(
+                &k,
+                Some(&mut list),
+                true,
+                ObjectKey(7),
+                Some(&plane),
+                Some(&planar),
+            )
+            .unwrap();
+            (0..list.len())
+                .filter_map(|i| list.get(i).map(|r| r.test_index))
+                .collect::<Vec<_>>()
+        };
+        let bad = failures(&sharp);
+        assert!(bad.contains(&13), "{bad:?}");
+        // Genuine collapsed cubic: its vanishing endpoint radius is legitimate.
+        let trim = uv_bezier(&[[0.0, 0.0], [0.0, 0.0], [1.0 / 3.0, 0.0], [1.0, 1.0]]);
+        let good = failures(&trim);
+        assert!(good.is_empty(), "{good:?}");
     }
 
     #[test]
