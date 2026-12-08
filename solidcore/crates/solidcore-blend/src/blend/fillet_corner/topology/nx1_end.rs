@@ -27,6 +27,7 @@
 use std::collections::BTreeMap;
 
 use super::shape_not_built;
+use crate::blend::fillet_cliff_overflow::continued_surface;
 use crate::blend::fillet_corner::p1::face_by_two_edgeuses;
 use crate::blend::fillet_corner::p3::FilletCorner;
 use crate::blend::fillet_executive::session::{FilletBody, FilletObject, SolverObject};
@@ -99,6 +100,50 @@ fn face_holds_edge(
             ],
             None,
             &mut services,
+        )?
+        .is_some())
+}
+
+/// Whether the surface of `side`'s face, continued as itself as far as the edge of `other`
+/// reaches ([`continued_surface`]: over its own domain where that holds the edge, a cylinder,
+/// cone, sphere or torus continued exactly), holds that whole edge within `tol_3d` (the
+/// surface's coincidence check, as [`face_holds_edge`] runs it on the face's own domain). A
+/// surface that does not continue exactly as far as the edge does not hold it.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for an edge use without face, edge or curve; those of the
+/// continuation and of the coincidence check.
+pub(super) fn continued_face_holds_edge(
+    k: &Kernel,
+    target: &Brep,
+    side: EdgeuseId,
+    other: EdgeuseId,
+    tol_3d: f64,
+) -> Result<bool> {
+    let face = need(eu1::face(target, side)?, "side edge use without face")?;
+    let other_edge = need(eu1::edge(target, other)?, "side edge use without edge")?;
+    let curve = need(edge::curve(target, other_edge)?, "side edge without curve")?
+        .clone_for_evaluation()?;
+    let interval = edge::interval(target, other_edge)?;
+    // the continuation reaches the edge's ends and middle; the check below is over all of it
+    let mut reach = Vec::new();
+    for at in [0.0, 0.5, 1.0] {
+        reach.push(curve.evaluate_point(k, interval.evaluate(at))?);
+    }
+    let continued = continued_surface(k, target, face, &reach, tol_3d)?;
+    if !continued.exact || continued.gap > tol_3d {
+        return Ok(false);
+    }
+    let surface = continued.surface;
+    Ok(surface
+        .simple_coincidence_checker::<crate::surface::surface::p4::NoObject>(
+            k,
+            &surface.natural_uv_domain_with_nurb(k)?,
+            &curve,
+            &interval,
+            tol_3d,
+            false,
+            [None, None],
         )?
         .is_some())
 }

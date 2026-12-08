@@ -161,6 +161,7 @@ fn overhang_report_marks_a_mesh_as_unchecked() {
         triangles: vec![0, 1, 2].into(),
         color: None,
         corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
     };
     doc.add_feature(solidcraft_doc::FeatureKind::MeshImport { file: "triangle.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
     let mut s = Session::new(doc);

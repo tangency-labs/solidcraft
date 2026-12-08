@@ -3,11 +3,11 @@
 
 use std::borrow::Cow;
 
+use cad_values::Vec2;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 
 use super::check::whole;
 use super::sketch_ends::SketchTarget;

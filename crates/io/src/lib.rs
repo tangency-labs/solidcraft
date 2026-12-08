@@ -58,6 +58,7 @@ pub use design::design_text;
 pub use design::file_kind;
 pub use design::has_design_provenance;
 pub use design::has_form_recovery_draft;
+pub use design::inspect_design_links_and_content_sha256;
 pub use design::is_design_container;
 pub use design::large_file_text;
 pub use design::read_container_bytes;
@@ -315,10 +316,10 @@ pub use vrml_in::VrmlMesh;
 pub use vrml_in::is_vrml_path;
 pub use vrml_in::read_vrml;
 
+use cad_values::Vec3;
 use solidcraft_doc::{Document, Metadata, ModelState};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{MassProperties, Mesh, weld_distance};
-use solidcraft_kernel::api::record::Vec3;
 
 /// Source commit of the checkout at build time, or `"unknown"` without Git.
 /// Identifies committed source; uncommitted changes are not marked.
@@ -917,7 +918,7 @@ pub fn native_records_import_feature(design_name: &str, bodies: &[solidcraft_ker
             records: Some(records),
             body_index: None,
         },
-        warnings: Vec::new(),
+        warnings: imp.warnings.clone(),
         import: imp,
     })
 }
@@ -1034,6 +1035,7 @@ pub fn mesh_import_feature_in_prepared(
             triangles: object.triangles.into_iter().flatten().collect(),
             color: object.color,
             corner_normals: object.corner_normals.into_iter().flatten().flat_map(<[f64; 3]>::from).collect(),
+            fan_diagonals: object.fan_diagonals.into_iter().flatten().collect(),
         })
         .collect();
     // Check every mesh now, so the command fails rather than the timeline.
@@ -1852,7 +1854,7 @@ fn shared_placements(sel: &[&solidcraft_doc::ModelBody]) -> Vec<Placed> {
                 None => {
                     let share = std::sync::Arc::new(PartMesh::new(b.body.clone()));
                     let size = b.body.size();
-                    leaders.insert((name.clone(), key), (share.clone(), b.source_transform, size));
+                    leaders.insert((name.clone(), key), (share.clone(), *b.source_transform, size));
                     (b.body.clone(), size, Some((share, solidcraft_doc::IDENTITY)))
                 }
                 Some((share, first, size)) => {
@@ -2241,6 +2243,8 @@ fn mesh_object(b: &solidcraft_doc::ModelBody, body: &Placed, tagged: bool, quali
         tri_faces,
         faces,
         corner_normals: Vec::new(),
+        // Export writes triangles; a fan diagonal is a reader's mark on a polygon's split.
+        fan_diagonals: Vec::new(),
     };
     Ok((object, notes))
 }
@@ -2559,8 +2563,8 @@ mod test_unmeshable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_values::Vec3;
     use solidcraft_doc::{FeatureKind, Model, Operation, point_expr};
-    use solidcraft_kernel::api::record::Vec3;
 
     #[test]
     fn blend_editable_cages_preserve_units_faces_creases_and_multiple_objects() {

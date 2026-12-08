@@ -112,8 +112,8 @@ impl OffsetSource {
         body.component = mb.component;
         body.transferred = mb.transferred;
         body.source_name = mb.source_name.clone();
-        body.source_transform = mb.source_transform;
-        body.support_frame = mb.support_frame;
+        body.source_transform = mb.source_transform.clone();
+        body.support_frame = mb.support_frame.clone();
         body.sheet = mb.sheet;
         Ok(OffsetSource::Refitted { body: Box::new(body), history, points: moved })
     }

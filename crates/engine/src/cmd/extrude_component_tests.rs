@@ -359,3 +359,345 @@ fn a_moved_part_inside_the_component_does_not_keep_the_extrude_in_it() {
     assert_eq!(s.doc.find_feature("E").unwrap().component, 0);
     assert!(s.doc.components.iter().any(|c| c.id == outer), "the outer component stays because it holds the inner one");
 }
+
+/// A 10 × 10 square on XY from x = 10 to 20, turned about the sketch's y axis: a ring of volume
+/// π × (20² − 10²) × 10.
+fn ring_sketch() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+const RING: f64 = std::f64::consts::PI * 300.0 * 10.0;
+
+fn redefine_revolve(s: &mut Session, feature: &str, params: Value) -> crate::Result<Value> {
+    s.execute("timeline.redefine", &json!({"feature": feature, "command": "solid.revolve", "params": params}))
+}
+
+#[test]
+fn a_revolve_in_a_new_component_follows_the_component_save_and_undo() {
+    let mut s = ring_sketch();
+    let before = s.doc.clone();
+    let undo = s.undo.len();
+    let r = run(&mut s, "solid.revolve", json!({"axis": "y", "operation": "new_component", "component_name": "Ring", "name": "R"}));
+    let component = r["component"].as_u64().unwrap();
+    assert_eq!(component_name(&s, component), "Ring");
+    assert_eq!(s.active_component, 0, "the active component stays");
+    assert_eq!(s.undo.len(), undo + 1, "one step to undo");
+    assert_eq!(s.doc.find_feature("R").unwrap().component, component);
+    assert_eq!(component_of(&s, "Body1"), component);
+    assert!((volume(&s, "Body1") - RING).abs() < 1.0, "{}", volume(&s, "Body1"));
+
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(component_of(&reopened, "Body1"), component);
+    assert_eq!(reopened.doc.component_started_by(reopened.doc.find_feature("R").unwrap().id), Some(component));
+
+    run(&mut s, "timeline.suppress", json!({"feature": "R"}));
+    assert_eq!(errors(&s), Vec::<String>::new());
+    assert!(s.model.state().bodies.is_empty());
+    for _ in 0..2 {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert_eq!(*s.doc, *before);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(component_of(&s, "Body1"), component);
+}
+
+#[test]
+fn a_revolve_goes_between_new_body_and_new_component_and_back() {
+    let mut s = ring_sketch();
+    run(&mut s, "solid.revolve", json!({"axis": "y", "name": "R"}));
+    let before = s.doc.clone();
+
+    redefine_revolve(&mut s, "R", json!({"axis": "y", "operation": "new_component", "component_name": "Ring"})).unwrap();
+    let component = s.doc.find_component("Ring").unwrap();
+    assert_eq!(component_of(&s, "Body1"), component);
+    assert!((volume(&s, "Body1") - RING).abs() < 1.0);
+    assert_eq!(s.doc.component_started_by(s.doc.find_feature("R").unwrap().id), Some(component));
+
+    redefine_revolve(&mut s, "R", json!({"axis": "y", "operation": "new_component", "component_name": "Washer"})).unwrap();
+    assert_eq!(component_name(&s, component), "Washer");
+
+    redefine_revolve(&mut s, "R", json!({"axis": "y", "operation": "new", "new_component": false})).unwrap();
+    assert_eq!(component_of(&s, "Body1"), 0);
+    assert_eq!(s.doc.components.len(), before.components.len(), "the emptied component is gone");
+    assert!((volume(&s, "Body1") - RING).abs() < 1.0);
+    assert_eq!(errors(&s), Vec::<String>::new());
+}
+
+#[test]
+fn refused_revolve_new_component_calls_leave_nothing_behind() {
+    let mut s = ring_sketch();
+    for params in [
+        json!({"axis": "y", "operation": "join", "new_component": true}),
+        json!({"axis": "y", "operation": "new_component", "new_component": false}),
+        json!({"axis": "y", "component_name": "Loose"}),
+        json!({"axis": "y", "angle": "0 deg", "operation": "new_component"}),
+    ] {
+        let before = s.doc.to_json();
+        assert!(s.execute("solid.revolve", &params).is_err(), "{params}");
+        assert_eq!(s.doc.to_json(), before, "{params}");
+        assert_eq!(s.active_component, 0, "{params}");
+    }
+}
+
+#[test]
+fn a_revolve_that_joins_becomes_a_new_body_in_a_new_component() {
+    let mut s = ring_sketch();
+    run(&mut s, "solid.extrude", json!({"distance": 5, "name": "E"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [12, 0], "p1": [18, 3]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Sketch2", "axis": "y", "operation": "new", "name": "J"}));
+    let bodies = s.model.state().bodies.len();
+    redefine_revolve(&mut s, "J", json!({"axis": "y", "sketch": "Sketch2", "operation": "new_component", "component_name": "Hub"})).unwrap();
+    let component = s.doc.find_component("Hub").unwrap();
+    assert_eq!(s.model.state().bodies.len(), bodies);
+    assert_eq!(s.doc.component_started_by(s.doc.find_feature("J").unwrap().id), Some(component));
+    assert_eq!(errors(&s), Vec::<String>::new());
+}
+
+#[test]
+fn a_new_component_made_behind_the_history_marker_still_reopens_as_new_component() {
+    let mut s = one_profile();
+    run(&mut s, "solid.extrude", json!({"distance": 3, "operation": "new", "body_name": "Later"}));
+    run(&mut s, "timeline.rollback", json!({"position": 1}));
+    let component = run(&mut s, "solid.extrude", json!({"distance": 5, "operation": "new_component", "name": "E"}))["component"].as_u64().unwrap();
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    let id = s.doc.find_feature("E").unwrap().id;
+    assert_eq!(s.doc.component_started_by(id), Some(component));
+    redefine(&mut s, "E", json!({"distance": 5, "operation": "new", "new_component": false})).unwrap();
+    assert_eq!(s.doc.find_feature("E").unwrap().component, 0);
+}
+
+/// A 4 × 4 square on XY and a 3D path straight up from its middle: a sweep of it is 4 × 4 × 20.
+fn sweep_setup() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [4, 4]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let curve = run(&mut s, "sketch.line3d", json!({"points": [[2, 2, 0], [2, 2, 20]]}))["curves"][0].as_str().unwrap().to_string();
+    assert_eq!(curve, PATH_CURVE);
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+fn sweep_params(extra: Value) -> Value {
+    let wire = "Path";
+    let mut p = json!({"sketch": "Profile", "path_sketch": wire, "path": [PATH_CURVE], "name": "W"});
+    if let (Some(base), Some(more)) = (p.as_object_mut(), extra.as_object()) {
+        base.extend(more.clone());
+    }
+    p
+}
+
+/// The id of the one curve of the sweep path.
+const PATH_CURVE: &str = "w1";
+const SWEPT: f64 = 4.0 * 4.0 * 20.0;
+const LOFTED: f64 = 4.0 * 4.0 * 10.0;
+
+fn loft_setup() -> Session {
+    let mut s = Session::default();
+    for (name, z) in [("Start", 0), ("End", 10)] {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [4, 4]}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    s
+}
+
+fn loft_params(extra: Value) -> Value {
+    let mut p = json!({"sections": [{"sketch": "Start"}, {"sketch": "End"}], "name": "L"});
+    if let (Some(base), Some(more)) = (p.as_object_mut(), extra.as_object()) {
+        base.extend(more.clone());
+    }
+    p
+}
+
+fn redefine_with(s: &mut Session, command: &str, feature: &str, params: Value) -> crate::Result<Value> {
+    s.execute("timeline.redefine", &json!({"feature": feature, "command": command, "params": params}))
+}
+
+/// What a feature that makes one body does with New Component, for Sweep and Loft alike:
+/// it follows the component through save, undo and suppress, and the edit moves it between
+/// New Body and New Component and back.
+fn new_component_round_trip(mut s: Session, command: &str, params: &dyn Fn(Value) -> Value, feature: &str, body: &str, volume_of_body: f64) {
+    let before = s.doc.clone();
+    let undo = s.undo.len();
+    let r = run(&mut s, command, params(json!({"operation": "new_component", "component_name": "Part"})));
+    let component = r["component"].as_u64().unwrap();
+    assert_eq!(component_name(&s, component), "Part");
+    assert_eq!(s.active_component, 0, "the active component stays");
+    assert_eq!(s.undo.len(), undo + 1, "one step to undo");
+    assert_eq!(s.doc.find_feature(feature).unwrap().component, component);
+    assert_eq!(component_of(&s, body), component);
+    assert!((volume(&s, body) - volume_of_body).abs() < 1.0, "{}", volume(&s, body));
+
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(component_of(&reopened, body), component);
+    assert_eq!(reopened.doc.component_started_by(reopened.doc.find_feature(feature).unwrap().id), Some(component));
+
+    run(&mut s, "timeline.suppress", json!({"feature": feature}));
+    assert_eq!(errors(&s), Vec::<String>::new());
+    assert!(s.model.state().body(body).is_none(), "suppressed, the feature makes no body");
+    run(&mut s, "edit.undo", json!({}));
+
+    redefine_with(&mut s, command, feature, params(json!({"operation": "new_component", "component_name": "Renamed"}))).unwrap();
+    assert_eq!(component_name(&s, component), "Renamed");
+
+    redefine_with(&mut s, command, feature, params(json!({"operation": "new", "new_component": false}))).unwrap();
+    assert_eq!(component_of(&s, body), 0);
+    assert_eq!(s.doc.components.len(), before.components.len(), "the emptied component is gone");
+    assert!((volume(&s, body) - volume_of_body).abs() < 1.0);
+
+    redefine_with(&mut s, command, feature, params(json!({"operation": "new_component", "component_name": "Again"}))).unwrap();
+    let again = s.doc.find_component("Again").unwrap();
+    assert_eq!(component_of(&s, body), again);
+    assert_eq!(errors(&s), Vec::<String>::new());
+}
+
+#[test]
+fn a_sweep_in_a_new_component_follows_the_component_and_goes_between_the_operations() {
+    new_component_round_trip(sweep_setup(), "solid.sweep", &sweep_params, "W", "Body1", SWEPT);
+}
+
+#[test]
+fn a_loft_in_a_new_component_follows_the_component_and_goes_between_the_operations() {
+    new_component_round_trip(loft_setup(), "solid.loft", &loft_params, "L", "Body1", LOFTED);
+}
+
+#[test]
+fn a_sweep_or_loft_that_joins_or_cuts_refuses_new_component_true() {
+    let mut s = loft_setup();
+    let err = s.execute("solid.loft", &loft_params(json!({"operation": "join", "new_component": true}))).unwrap_err();
+    assert!(err.to_string().contains("new_component"), "{err}");
+    assert!(s.doc.features.iter().all(|f| !matches!(f.kind, solidcraft_doc::FeatureKind::Loft { .. })));
+    let mut s = sweep_setup();
+    let err = s.execute("solid.sweep", &sweep_params(json!({"operation": "cut", "new_component": true}))).unwrap_err();
+    assert!(err.to_string().contains("new_component"), "{err}");
+}
+
+/// The volume of the body a plain (New Body) `command` makes from `shape`.
+fn plain_volume(command: &str, shape: &Value) -> f64 {
+    let mut s = Session::default();
+    let mut params = shape.clone();
+    if let Some(map) = params.as_object_mut() {
+        map.insert("body_name".into(), json!("Part"));
+    }
+    run(&mut s, command, params);
+    volume(&s, "Part")
+}
+
+fn primitive(shape: Value) -> impl Fn(Value) -> Value {
+    move |extra: Value| {
+        let mut p = shape.clone();
+        if let (Some(base), Some(more)) = (p.as_object_mut(), extra.as_object()) {
+            base.extend(more.clone());
+        }
+        p
+    }
+}
+
+#[test]
+fn each_primitive_in_a_new_component_follows_the_component_and_goes_between_the_operations() {
+    use std::f64::consts::PI;
+    let cases = [
+        ("solid.box", json!({"length": 10, "width": 10, "height": 10}), 1000.0),
+        ("solid.cylinder", json!({"radius": 5, "height": 10}), PI * 25.0 * 10.0),
+        ("solid.sphere", json!({"radius": 5}), 4.0 / 3.0 * PI * 125.0),
+        ("solid.torus", json!({"major": 10, "minor": 2}), 2.0 * PI * PI * 10.0 * 4.0),
+        ("solid.cone", json!({"radius": 5, "height": 10}), PI * 25.0 * 10.0 / 3.0),
+        ("solid.coil", json!({"diameter": 40, "revolutions": 2, "pitch": 8, "section_size": 4}), f64::NAN),
+        // The coil's and the wedge's volumes are read from a plain one made the same way.
+        ("solid.wedge", json!({"length": 10, "width": 10, "height": 10, "top_x_min": 0, "top_x_max": 10, "top_z_min": 0, "top_z_max": 5}), f64::NAN),
+    ];
+    for (command, shape, volume) in cases {
+        let volume = if volume.is_nan() { plain_volume(command, &shape) } else { volume };
+        let mut shape = shape;
+        if let Some(map) = shape.as_object_mut() {
+            map.insert("name".into(), json!("P"));
+            map.insert("body_name".into(), json!("Part"));
+        }
+        let params = primitive(shape);
+        new_component_round_trip(Session::default(), command, &params, "P", "Part", volume);
+    }
+}
+
+#[test]
+fn a_primitive_that_joins_refuses_new_component_true() {
+    let mut s = Session::default();
+    let err = s.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1, "operation": "join", "new_component": true})).unwrap_err();
+    assert!(err.to_string().contains("new_component"), "{err}");
+    assert!(s.doc.features.is_empty());
+}
+
+#[test]
+fn a_pipe_in_a_new_component_follows_the_component_and_goes_between_the_operations() {
+    let pipe = |extra: Value| {
+        let mut p = json!({"path_sketch": "Path", "path": [PATH_CURVE], "diameter": 4, "name": "P"});
+        if let (Some(base), Some(more)) = (p.as_object_mut(), extra.as_object()) {
+            base.extend(more.clone());
+        }
+        p
+    };
+    new_component_round_trip(sweep_setup(), "solid.pipe", &pipe, "P", "Body1", std::f64::consts::PI * 4.0 * 20.0);
+}
+
+/// A surface 20 by 10 that Thicken makes 2 thick.
+fn sheet_setup() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": 10, "body_name": "Sheet"}));
+    s
+}
+
+fn thicken_params(extra: Value) -> Value {
+    let mut p = json!({"bodies": ["Sheet"], "thickness": 2, "name": "T", "body_name": "Slab"});
+    if let (Some(base), Some(more)) = (p.as_object_mut(), extra.as_object()) {
+        base.extend(more.clone());
+    }
+    p
+}
+
+#[test]
+fn a_thicken_in_a_new_component_follows_the_component_and_goes_between_the_operations() {
+    new_component_round_trip(sheet_setup(), "surface.thicken", &thicken_params, "T", "Slab", 20.0 * 10.0 * 2.0);
+}
+
+/// Two boxes 20 mm across that overlap by 10 mm: their lens is 10 by 20 by 20.
+fn lens_setup() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"corner": [10, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "B"}));
+    s
+}
+
+fn fill_params(extra: Value) -> Value {
+    let mut p = json!({"tools": ["A", "B"], "cells": [[15, 10, 10]], "name": "F", "body_name": "Lens"});
+    if let (Some(base), Some(more)) = (p.as_object_mut(), extra.as_object()) {
+        base.extend(more.clone());
+    }
+    p
+}
+
+#[test]
+fn a_boundary_fill_in_a_new_component_follows_the_component_and_goes_between_the_operations() {
+    new_component_round_trip(lens_setup(), "solid.boundary_fill", &fill_params, "F", "Lens", 10.0 * 20.0 * 20.0);
+}
+
+#[test]
+fn a_pipe_thicken_or_fill_that_joins_refuses_new_component_true() {
+    let mut s = lens_setup();
+    let err = s.execute("solid.boundary_fill", &fill_params(json!({"operation": "join", "new_component": true}))).unwrap_err();
+    assert!(err.to_string().contains("new_component"), "{err}");
+    assert!(s.doc.features.iter().all(|f| !matches!(f.kind, solidcraft_doc::FeatureKind::BoundaryFill { .. })));
+    let mut s = sheet_setup();
+    let err = s.execute("surface.thicken", &thicken_params(json!({"operation": "cut", "new_component": true}))).unwrap_err();
+    assert!(err.to_string().contains("new_component"), "{err}");
+}

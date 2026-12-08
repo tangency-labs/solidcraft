@@ -31,7 +31,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<PlaneTwoEdgesParams>(), &["a", "b", "name", "participants"]);
     assert_keys(input_schema_for::<PlaneThreePointsParams>(), &["a", "b", "c", "name", "participants"]);
     assert_keys(input_schema_for::<PlaneTangentParams>(), &["angle", "at", "face", "name", "participants", "reference"]);
-    assert_keys(input_schema_for::<PlaneAlongPathParams>(), &["chain", "name", "participants", "path", "t"]);
+    assert_keys(input_schema_for::<PlaneAlongPathParams>(), &["chain", "name", "orientation", "participants", "path", "t"]);
     assert_keys(input_schema_for::<PlanePerpendicularParams>(), &["line", "name", "participants", "plane"]);
 }
 
@@ -100,6 +100,7 @@ fn construction_features_reply_with_feature_result() {
         run("construct.plane.tangent", json!({"face": {"face": [30, 5, 5]}, "at": [30, 6, 5], "participants": ["Body1"]})),
         run("construct.plane.along_path", json!({"path": {"edge": [5, 0, 0]}})),
         run("construct.plane.along_path", json!({"path": {"edge": [5, 0, 0]}, "t": 0.25, "chain": true})),
+        run("construct.plane.along_path", json!({"path": {"edge": [35, 0, 10]}, "orientation": "along"})),
         run("construct.plane.perpendicular", json!({"plane": "XY", "line": {"edge": [5, 0, 0]}})),
         // The offset and at-angle planes' contracts are in schema/features.rs; they run here
         // because they use this design's `Top`, its faces and the `Bore` axis.

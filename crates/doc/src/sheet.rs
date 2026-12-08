@@ -10,8 +10,8 @@
 //! face of its body was made for (`face_names`). The `sheet:` face names designs saved before
 //! keep ([`sheet_face_name`]) are read here too; no sheet names a face so now.
 
+use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, Ring};
 

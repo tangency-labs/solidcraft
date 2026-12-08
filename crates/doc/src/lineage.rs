@@ -12,7 +12,7 @@
 use solidcraft_geom::prelude::*;
 use std::sync::{Arc, OnceLock};
 
-use solidcore_record::{Region2, Vec3};
+use cad_values::{Region2, Vec3};
 use solidcraft_feature_mesh_fit::ops::mesh::{FACE_ORDER_VERSION, ReconstructionKind};
 use solidcraft_kernel::Body;
 use solidcraft_kernel::history::{BodyHistory, Change, EdgeProv, FaceOrigin, FaceProv, History};
@@ -429,7 +429,7 @@ impl<'a> ProfileRoles<'a> {
         if history.operands != 0 {
             return None;
         }
-        let segments: Vec<&solidcore_record::Seg2> =
+        let segments: Vec<&cad_values::Seg2> =
             self.region.map(|r| std::iter::once(&r.outer).chain(&r.holes).flat_map(|l| &l.segs).collect()).unwrap_or_default();
         let curves = self.sketch.map(crate::config::ExactSketchCurves::new);
         // Every curve the segment is drawn on (one, or several coincident or collinear ones).
@@ -499,7 +499,7 @@ impl<'a> ProfileRoles<'a> {
 /// numbered through the chains in order. It has no caps.
 pub(crate) struct ChainRoles<'a> {
     pub sketch: &'a SolvedSketch,
-    pub chains: &'a [Vec<solidcore_record::Seg2>],
+    pub chains: &'a [Vec<cad_values::Seg2>],
 }
 
 impl ChainRoles<'_> {
@@ -510,7 +510,7 @@ impl ChainRoles<'_> {
     }
 
     fn of(&self, history: &History) -> Vec<Vec<String>> {
-        let segments: Vec<&solidcore_record::Seg2> = self.chains.iter().flatten().collect();
+        let segments: Vec<&cad_values::Seg2> = self.chains.iter().flatten().collect();
         let curves = crate::config::ExactSketchCurves::new(self.sketch);
         history
             .faces
@@ -541,7 +541,7 @@ impl ChainRoles<'_> {
 /// answering to the others; its caps `start` and `end`.
 pub(crate) struct SectionRoles<'a> {
     /// Each section's sketch and loops (outer, then holes), in the order given.
-    pub sections: Vec<(&'a SolvedSketch, Vec<&'a solidcore_record::Loop2>)>,
+    pub sections: Vec<(&'a SolvedSketch, Vec<&'a cad_values::Loop2>)>,
 }
 
 impl SectionRoles<'_> {
@@ -1309,8 +1309,8 @@ impl crate::ModelBody {
         remade.component = self.component;
         remade.transferred = self.transferred;
         remade.source_name = self.source_name.clone();
-        remade.source_transform = self.source_transform;
-        remade.support_frame = self.support_frame;
+        remade.source_transform = self.source_transform.clone();
+        remade.support_frame = self.support_frame.clone();
         // A surface stays a surface through a change to its shape (#21969).
         remade.sheet = self.sheet;
         remade

@@ -5,10 +5,10 @@ use crate::ui_kit::BackingTooltipExt as _;
 use solidcraft_engine::geom::prelude::*;
 use std::collections::BTreeMap;
 
+use cad_values::Vec3;
 use egui::{Modifiers, Pos2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 pub use solidcraft_engine::doc::display_units::{format_length, format_mass, length_number, length_precision, unit_scale};
 use solidcraft_engine::doc::drawing::template;
 use solidcraft_engine::geom::cell::Projection;
@@ -220,6 +220,7 @@ impl NavKeys {
     const CTRL: NavKeys = NavKeys { shift: false, ctrl: true, alt: false };
     const ALT: NavKeys = NavKeys { shift: false, ctrl: false, alt: true };
     const SHIFT_ALT: NavKeys = NavKeys { shift: true, ctrl: false, alt: true };
+    const SHIFT_CTRL: NavKeys = NavKeys { shift: true, ctrl: true, alt: false };
 
     /// All of these keys are held (Ctrl is Cmd on macOS).
     fn held(self, m: Modifiers) -> bool {
@@ -282,12 +283,17 @@ pub const NAV_PRESETS: &[NavPreset] = &[
     NavPreset {
         id: "fusion",
         label_id: "nav.preset.fusion",
-        help: "Middle drag pans, Shift+middle orbits, right drag orbits",
+        help: "Middle drag pans, Shift+middle orbits, Ctrl+Shift+middle zooms, right drag orbits",
         reverse_zoom: false,
         reverse_drag_zoom: false,
         middle_double_click: None,
         right_drag_orbits: None,
-        bindings: &[bind(Middle, NavKeys::SHIFT, Orbit), bind(Middle, NavKeys::NONE, Pan), bind(Right, NavKeys::NONE, Orbit)],
+        bindings: &[
+            bind(Middle, NavKeys::SHIFT_CTRL, Zoom),
+            bind(Middle, NavKeys::SHIFT, Orbit),
+            bind(Middle, NavKeys::NONE, Pan),
+            bind(Right, NavKeys::NONE, Orbit),
+        ],
         chords: &[],
         chord_release: None,
         middle_click_centres: false,
@@ -4647,6 +4653,9 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     }
     if !accepted::mass_decimals(&p) {
         p.mass_decimals = Prefs::default().mass_decimals;
+    }
+    if !accepted::arcball_sensitivity(&p) {
+        p.arcball_sensitivity = Prefs::default().arcball_sensitivity;
     }
     if p.orbit_cursor {
         p.orbit_around = OrbitAround::Cursor;
@@ -14215,6 +14224,24 @@ mod tests {
     }
 
     #[test]
+    fn fusion_preset_zooms_with_ctrl_shift_middle_drag_and_keeps_its_other_bindings() {
+        // #26242
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        set(&mut app, &json!({"nav": "fusion"})).unwrap();
+        let none = Modifiers::default();
+        let shift = Modifiers { shift: true, ..Default::default() };
+        let ctrl = Modifiers { ctrl: true, ..Default::default() };
+        let ctrl_shift = Modifiers { shift: true, ctrl: true, command: true, ..Default::default() };
+        let cmd_shift = Modifiers { shift: true, command: true, mac_cmd: true, ..Default::default() };
+        assert_eq!(nav_mode(&app, NavButton::Middle, ctrl_shift), Some(NavMode::Zoom));
+        assert_eq!(nav_mode(&app, NavButton::Middle, cmd_shift), Some(NavMode::Zoom), "Cmd on macOS");
+        assert_eq!(nav_mode(&app, NavButton::Middle, none), Some(NavMode::Pan));
+        assert_eq!(nav_mode(&app, NavButton::Middle, shift), Some(NavMode::Orbit));
+        assert_eq!(nav_mode(&app, NavButton::Middle, ctrl), Some(NavMode::Pan));
+        assert_eq!(nav_mode(&app, NavButton::Right, none), Some(NavMode::Orbit));
+    }
+
+    #[test]
     fn presets_map_the_mouse_and_prefs_round_trip() {
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         let shift = Modifiers { shift: true, ..Default::default() };
@@ -14911,9 +14938,9 @@ mod tests {
 
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         app.preferences.orbit_around = OrbitAround::Cursor;
-        app.cam.target = solidcore_record::Vec3::new(5.0, -3.0, 2.0);
+        app.cam.target = cad_values::Vec3::new(5.0, -3.0, 2.0);
         orbit(&mut app, rect, 40.0, 25.0, Some(corner));
-        assert_eq!(app.viewport.orbit_pivot, Some(solidcore_record::Vec3::new(5.0, -3.0, 2.0)));
+        assert_eq!(app.viewport.orbit_pivot, Some(cad_values::Vec3::new(5.0, -3.0, 2.0)));
     }
 
     /// The Y up preference turns the view: the camera's up axis follows it, startup included.
@@ -16373,7 +16400,8 @@ mod settings_search_tests {
         let search = crate::scenario::handle_at("prefs:search").expect("search field");
         let hit = h.widget("Reverse zoom direction").expect("zoom row");
         let gap = hit[1] - f64::from(search.y);
-        assert!(gap < 520.0, "search results leave a {gap:.0}px gap under the field");
+        // The mouse-mapping legend's zoom rows come first: the wheel and Fusion's Ctrl+Shift+middle drag.
+        assert!(gap < 560.0, "search results leave a {gap:.0}px gap under the field");
         assert!(h.widget("Translation X").is_none(), "unmatched pages do not stack on the result");
         h.app.prefs_window.shell.filter = "extrude".into();
         h.frames(20);

@@ -3,8 +3,8 @@
 //! names, or says it could not. It never quietly attaches to another face, which is what finding
 //! names again by sampling geometry could do.
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_derive::json;
 use solidcraft_geom::MeshGeom;
 
@@ -866,6 +866,41 @@ fn a_shell_fillet_does_not_follow_a_gone_edge_onto_a_smooth_seam() {
     let message = error(&s, "Fillet2").or_else(|| edited.err().map(|e| e.to_string())).unwrap_or_default();
     assert!(message.contains("no longer exists"), "{message}");
     assert!(!message.contains("smooth edge"), "{message}");
+}
+
+/// A chamfer of a pocket's four corners, two of them where the pocket opens through the block's
+/// right wall. Moving the pocket inside the block takes it off that wall: both faces of those two
+/// corners' names are still there, but no longer meet, and the pocket's moved end took their
+/// place. The chamfer keeps four corners, saying so, rather than failing or bevelling the edge
+/// the old pick now lies near (the block's top right edge) or a corner where three edges meet.
+#[test]
+fn a_blend_on_a_cut_moved_off_a_wall_takes_the_corners_that_replaced_its_edges() {
+    let mut s = Session::default();
+    block(&mut s);
+    run(&mut s, "parameters.add", json!({"name": "pocket_x", "expression": "30 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "PocketSketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [30, 10], "p1": [50, 20]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "p1"], "type": "horizontal", "value": "pocket_x"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "20 mm"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "PocketSketch", "distance": 12, "start_offset": 5, "operation": "cut", "name": "Pocket"}));
+    let corners = [[30.0, 10.0, 7.5], [30.0, 20.0, 7.5], [40.0, 10.0, 7.5], [40.0, 20.0, 7.5]];
+    run(&mut s, "solid.chamfer", json!({"edges": corners, "distance": 1, "name": "Bevel"}));
+    assert_eq!(error(&s, "Bevel"), None);
+    let block = id(&s, "Block");
+    let names = s.doc.find_feature("Bevel").unwrap().edge_names.clone();
+    assert_eq!(names.iter().filter(|n| n.contains(&format!("F{block}:side:l2"))).count(), 2, "{names:?}");
+
+    change(&mut s, "pocket_x", "12 mm");
+    assert_eq!(error(&s, "Bevel"), None);
+    let w = warning(&s, "Bevel").unwrap_or_default();
+    assert!(w.contains("took its place"), "{w}");
+    // All four corners of the pocket, now at x = 12 and 32, are bevelled (a concave corner's
+    // bevel fills it), and the block's top right edge is not.
+    for (x, y) in [(12.2, 10.2), (12.2, 19.8), (31.8, 10.2), (31.8, 19.8)] {
+        assert!(solid_at(&s, [x, y, 7.5]), "corner near ({x}, {y}) is bevelled");
+    }
+    assert!(solid_at(&s, [39.9, 15.0, 9.9]), "the block's top right edge stays sharp");
 }
 
 /// The faces `model.faces` lists for `body`: name, whether it is exact, and centroid.

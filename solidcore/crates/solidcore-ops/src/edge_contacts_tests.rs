@@ -7,7 +7,8 @@
 //! cutting its run; a run passing a body closer than the tolerance asked but clear of it kept
 //! whole; an air direction of any finite size; a blocker thinner than the tolerance cutting the
 //! run and one beside it leaving it whole; a thin blocker in the corner of large parts; the gap
-//! at a cut end.
+//! at a cut end; every contact of a lap in order, and a box corner's two corners each once; two
+//! bodies cutting a run in turn.
 
 #![allow(
     clippy::unwrap_used,
@@ -505,5 +506,101 @@ fn a_cut_end_takes_the_run_s_gap_along_it() {
         for (p, g) in o.run.iter().zip(o.gap) {
             close(g, 1.0 + 2.0 * (p[0] + 60.0) / 120.0);
         }
+    }
+}
+
+fn contacts_of(a: &Body, b: &Body) -> Vec<Contact> {
+    contacts((a, &order(a)), (b, &order(b)), REACH, TOL).unwrap()
+}
+
+#[test]
+fn a_lap_s_contacts_are_its_corners_each_way_then_its_flush_sides() {
+    use ContactKind::{Flush, InsideCorner};
+    let lower = make_box([0.0, 0.0, 0.0], [60.0, 40.0, 3.0]).unwrap();
+    let upper = make_box([40.0, 0.0, 3.0], [60.0, 40.0, 3.0]).unwrap();
+    let found = contacts_of(&lower, &upper);
+    let kinds: Vec<ContactKind> = found.iter().map(|c| c.kind).collect();
+    assert_eq!(
+        kinds,
+        [InsideCorner, InsideCorner, Flush, Flush],
+        "{found:?}"
+    );
+    // The lower plate's edge under the upper one first, then the upper plate's edge on it.
+    let (up, down) = (
+        on_faces(&lower, &upper, REACH),
+        on_faces(&upper, &lower, REACH),
+    );
+    assert_eq!(found[0].faces, [(1, up[0].face), (0, up[0].rising)]);
+    assert_eq!((found[0].edge, found[0].run), ((0, up[0].edge), up[0].run));
+    assert_eq!(found[1].faces, [(0, down[0].face), (1, down[0].rising)]);
+    assert_eq!(
+        (found[1].edge, found[1].run),
+        ((1, down[0].edge), down[0].run)
+    );
+    for (c, j) in found[2..].iter().zip(flush(&lower, &upper, REACH)) {
+        assert_eq!(c.faces, [(0, j.flush[0]), (1, j.flush[1])]);
+        assert_eq!((c.edge, c.run, c.gap), ((0, j.edges[0]), j.run, j.gap));
+    }
+}
+
+#[test]
+fn plates_edge_to_edge_give_each_corner_once() {
+    // A box corner's bottom and a wall on its edge: the inside and the outside corner lie along
+    // the one line, each found from an edge of each plate, and each is given once.
+    let bottom = make_box([0.0, 0.0, -10.0], [100.0, 100.0, 10.0]).unwrap();
+    let wall = make_box([-10.0, 0.0, 0.0], [10.0, 100.0, 100.0]).unwrap();
+    let found = contacts_of(&bottom, &wall);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(found.iter().all(|c| c.kind == ContactKind::InsideCorner));
+    let pair = |c: &Contact| {
+        let mut f = c.faces;
+        f.sort_unstable();
+        f
+    };
+    assert_ne!(pair(&found[0]), pair(&found[1]));
+    for c in &found {
+        close(length(c.run), 100.0);
+    }
+}
+
+#[test]
+fn each_body_among_several_cuts_what_the_ones_before_left_open() {
+    // The wall's front corner, 120 long, cut by the plate at x -5..5 and a block at x 20..30.
+    let (_, _, plate) = wall_and_plate();
+    let block = make_box([20.0, 10.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
+    let front = front_corner();
+    let others = [&plate, &block];
+    let open = open_stretches_among(&others, front.run, front.gap, front.air, TOL).unwrap();
+    let x = xs(&open);
+    assert_eq!(x.len(), 3, "{open:?}");
+    for (got, want) in x.iter().zip([[-60.0, -5.0], [5.0, 20.0], [30.0, 60.0]]) {
+        close(got[0], want[0]);
+        close(got[1], want[1]);
+    }
+    // Each stretch's t is along the whole run, not the piece it was cut from.
+    let [a, b] = front.run;
+    for o in &open {
+        for (p, t) in o.run.iter().zip(o.t) {
+            for ((&q, s), e) in p.iter().zip(a).zip(b) {
+                close(q, s + t * (e - s));
+            }
+        }
+    }
+    let whole = open_stretches_among(&[], front.run, front.gap, front.air, TOL).unwrap();
+    assert_eq!(whole.len(), 1);
+    assert_eq!((whole[0].t, whole[0].run), ([0.0, 1.0], front.run));
+}
+
+#[test]
+fn open_stretches_among_no_bodies_refuses_what_is_not_finite() {
+    let front = front_corner();
+    let (run, gap, air) = (front.run, front.gap, front.air);
+    let bad_point = [[f64::NAN, run[0][1], run[0][2]], run[1]];
+    let far_point = [run[0], [f64::INFINITY, run[1][1], run[1][2]]];
+    for (run, tol) in [(run, f64::NAN), (bad_point, TOL), (far_point, TOL)] {
+        assert!(matches!(
+            open_stretches_among(&[], run, gap, air, tol),
+            Err(Error::Argument)
+        ));
     }
 }

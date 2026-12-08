@@ -662,6 +662,15 @@ pub fn press(app: &mut SolveApp, key: &str, repeat: bool) {
             }
             return;
         }
+        if app.preferences.shortcut_cycles_modes
+            && !repeat
+            && id == "sketch.dimension"
+            && app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension)
+            && !crate::dim_view::editing()
+        {
+            crate::dim_view::cycle_dimension_orientation(app);
+            return;
+        }
         let resolved = variant_for_key(app, id);
         if app.preferences.shortcut_again_ends_tool {
             if repeat {

@@ -215,7 +215,7 @@ fn not_le(a: f64, b: f64) -> bool {
 }
 
 /// `smsurf_DropVectors(du, dv, 1, &CrvDeriv, &UVDeriv(srf))` for both surfaces.
-fn drop_crv_deriv(p: &mut TsectPnt) -> Result<()> {
+pub(super) fn drop_crv_deriv(p: &mut TsectPnt) -> Result<()> {
     for s in [SrfIndex::First, SrfIndex::Second] {
         let v = drop_vectors(p.srf_du(s), p.srf_dv(s), &[p.crv_deriv()])?;
         *p.uv_deriv_mut(s) = v.first().copied().unwrap_or(Vec2::new(0.0, 0.0));

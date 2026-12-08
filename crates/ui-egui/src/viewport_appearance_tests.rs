@@ -1,7 +1,7 @@
 use super::build_scene;
 use crate::{Services, SolveApp};
+use cad_values::Vec3;
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::geom::{Vec2Geom as _, Vec3Geom as _};
 use solidcraft_engine::{Session, doc, kernel};
 
@@ -691,7 +691,7 @@ fn bodies_out_of_the_view_are_not_drawn() {
     frames.frame(crate::scale_tests::view_frame(&app, SIZE, (1, &slot), (0, &none)));
     let both = frames.stats().triangles;
     assert_eq!(both, near + far, "both boxes in view");
-    app.cam.target = solidcore_record::Vec3::new(5.0, 5.0, 5.0);
+    app.cam.target = cad_values::Vec3::new(5.0, 5.0, 5.0);
     app.cam.distance = 40.0;
     frames.frame(crate::scale_tests::view_frame(&app, SIZE, (1, &slot), (0, &none)));
     assert_eq!(frames.stats().triangles, near, "the far box is not drawn");

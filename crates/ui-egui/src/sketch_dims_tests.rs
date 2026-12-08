@@ -170,7 +170,7 @@ fn two_point_circle_takes_a_typed_diameter() {
     assert!(sk.radius(0).is_some_and(|r| (r - 15.0).abs() < 1e-6), "{:?}", sk.radius(0));
     let c = sk.center(0).unwrap();
     // From the first point (the origin) toward the cursor at (20, 10).
-    let dir = solidcore_record::Vec2::new(20.0, 10.0).normalized().unwrap();
+    let dir = cad_values::Vec2::new(20.0, 10.0).normalized().unwrap();
     assert!((c - dir * 15.0).len() < 1e-6, "{c:?}");
 }
 
@@ -200,7 +200,7 @@ fn an_ellipse_takes_a_typed_major_and_minor_radius() {
     };
     let (c, m) = (sk.point(c).unwrap(), sk.point(m).unwrap());
     // From the centre (the origin) toward the cursor at (20, 10).
-    let dir = solidcore_record::Vec2::new(20.0, 10.0).normalized().unwrap();
+    let dir = cad_values::Vec2::new(20.0, 10.0).normalized().unwrap();
     assert!(c.len() < 1e-6 && (m - dir * 25.0).len() < 1e-6, "{c:?} {m:?}");
     assert!((r - 8.0).abs() < 1e-6, "{r}");
     let doc = &h.app.session.doc;
@@ -270,7 +270,7 @@ fn a_typed_rho_shapes_the_conic_whose_apex_is_placed_next() {
         .expect("the typed value placed a conic");
     assert!((rho - 0.8).abs() < 1e-9, "typed rho reached the command: {rho}");
     // The apex lands where the cursor was, within the pixel the cursor was converted through.
-    assert!(sketch.point(apex).unwrap().dist(solidcore_record::Vec2::new(20.0, 20.0)) < 0.5, "{:?}", sketch.point(apex));
+    assert!(sketch.point(apex).unwrap().dist(cad_values::Vec2::new(20.0, 20.0)) < 0.5, "{:?}", sketch.point(apex));
 }
 
 /// A rho the command would refuse stays in its box to be corrected, and places nothing.
@@ -615,7 +615,7 @@ fn a_line_end_on_a_spline_snaps_on_it_and_stays_on_it() {
         sk.constraints
     );
     let end = sk.point(b).unwrap();
-    let to_segment = |a: solidcore_record::Vec2, b: solidcore_record::Vec2| {
+    let to_segment = |a: cad_values::Vec2, b: cad_values::Vec2| {
         let ab = b - a;
         let t = ((end - a).dot(ab) / ab.len2().max(1e-300)).clamp(0.0, 1.0);
         (a + ab * t).dist(end)
@@ -631,7 +631,7 @@ fn a_line_end_on_a_spline_snaps_on_it_and_stays_on_it() {
 /// snaps to horizontal or vertical, so the click must place exactly that line, on the circle.
 #[test]
 fn a_line_end_on_a_circle_within_the_axis_snap_lands_on_the_quadrant_the_preview_shows() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_engine::sketch::{ConstraintKind, CurveKind};
     let r = 30.0_f64;
     for (deg, end, horizontal) in [(-1.5_f64, Vec2::new(r, 0.0), true), (91.8, Vec2::new(0.0, r), false), (178.0, Vec2::new(-r, 0.0), true)] {
@@ -675,7 +675,7 @@ fn a_line_end_on_a_circle_within_the_axis_snap_lands_on_the_quadrant_the_preview
 /// Outside the axis snap a line end on a circle stays where the cursor meets the circle.
 #[test]
 fn a_line_end_on_a_circle_outside_the_axis_snap_stays_at_the_cursor() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_engine::sketch::CurveKind;
     let mut h = Harness::new();
     h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
@@ -1586,7 +1586,7 @@ fn edge_center_rectangle_typed_length_and_width_become_dimensions() {
 /// `1 - cos` would round to zero and leave the three points on one line.
 #[test]
 fn a_tiny_typed_sweep_keeps_the_third_point_off_the_chord() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     let (s, e, h) = (Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(0.5, 1.0));
     let ordinary = super::arc_through(s, e, h, None, Some(std::f64::consts::FRAC_PI_2)).unwrap();
     assert!((ordinary.x - 0.5).abs() < 1e-12 && (ordinary.y - (0.5f64.sqrt() * (1.0 - 0.5f64.sqrt()))).abs() < 1e-12, "{ordinary:?}");
@@ -1599,7 +1599,7 @@ fn a_tiny_typed_sweep_keeps_the_third_point_off_the_chord() {
 /// with, and only those.
 #[test]
 fn the_arc_centre_guides_join_the_ends_it_lines_up_with() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     let at = Vec2::new;
     // The corner of an L: level with one end and plumb with the other.
     let l = super::centre_guides(at(0.0, 0.0), [at(0.0, 50.0), at(50.0, 0.0)], 0.1);
