@@ -13,8 +13,8 @@ use std::sync::{Arc, OnceLock};
 use serde::{Deserialize, Serialize};
 use solidcore_record::brep::Brep;
 
-use crate::body_values::Paint;
 use crate::import::{ImportIssue, StepNode};
+use crate::look::Paint;
 
 /// Most body instances in one import.
 pub const MAX_BODIES: usize = 10_000;
