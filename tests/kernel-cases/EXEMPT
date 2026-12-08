@@ -11,6 +11,7 @@
 
 annotation.begin                  model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.cancel                 model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.check                  model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.choices                model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.datum.add              model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.datum.delete           model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs

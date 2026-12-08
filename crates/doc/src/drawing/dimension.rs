@@ -2309,6 +2309,7 @@ fn axis_refusal(why: solidcraft_kernel::affine::AxisRefusal) -> DocError {
             AxisRefusal::ZeroAxis => "the view's axis is zero",
             AxisRefusal::FlatMap => "the occurrence its body is placed through flattens it",
             AxisRefusal::NotFinite => "the body's box is not finite",
+            AxisRefusal::NoKernel => "this build has no geometry kernel",
         }
         .into(),
     )
