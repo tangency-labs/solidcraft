@@ -957,6 +957,7 @@ fn feature_mirror_picks_clear_preview_and_replay_the_source_cut() {
         h.app.run(cmd, p).unwrap();
     }
     let source = Sel::Feature { id: h.app.session.doc.find_feature("Hole").unwrap().id };
+    let mid = Sel::Plane { name: "Mid".into(), feature: Some(h.app.session.doc.find_feature("Mid").unwrap().id) };
     h.app.session.selection = vec![source.clone()];
     h.step(&json!({"start":"solid.mirror"})).unwrap();
     let saved = h.app.session.doc.to_json();
@@ -967,7 +968,7 @@ fn feature_mirror_picks_clear_preview_and_replay_the_source_cut() {
     assert!(d.inputs[0].items.is_empty());
     d.pick(&h.app.session, source);
     d.active = 1;
-    d.pick(&h.app.session, Sel::Plane { name: "Mid".into(), feature: None });
+    d.pick(&h.app.session, mid.clone());
     wait_feature_preview(&mut h);
     assert_eq!(h.app.session.doc.to_json(), saved);
     assert_eq!(h.app.session.undo.len(), undo);
@@ -975,7 +976,7 @@ fn feature_mirror_picks_clear_preview_and_replay_the_source_cut() {
     assert!(h.app.dialog.as_ref().unwrap().inputs[1].items.is_empty());
     assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).is_err());
     let d = h.app.dialog.as_mut().unwrap();
-    d.pick(&h.app.session, Sel::Plane { name: "Mid".into(), feature: None });
+    d.pick(&h.app.session, mid.clone());
     wait_feature_preview(&mut h);
     h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
     h.step(&json!({"until":{"dialog":null,"features":4}})).unwrap();
@@ -985,7 +986,7 @@ fn feature_mirror_picks_clear_preview_and_replay_the_source_cut() {
     let mirror = h.app.session.doc.features.last().unwrap().id;
     let reopened = crate::dialogs::for_feature(&h.app, mirror, None).unwrap();
     assert_eq!(reopened.inputs[0].accept, crate::selection::FEATURES);
-    assert_eq!(reopened.inputs[1].items, vec![Sel::Plane { name: "Mid".into(), feature: None }]);
+    assert_eq!(reopened.inputs[1].items, vec![mid]);
 }
 
 #[test]
@@ -2031,10 +2032,10 @@ fn mirror_and_patterns_split_preselected_construction_features_from_features() {
         let d = start(&mut app, sel.clone(), "solid.mirror");
         assert_eq!(d.inputs[0].accept, crate::selection::FEATURES);
         assert_eq!(d.inputs[0].items, vec![Sel::Feature { id: hole }], "plane must not enter Features: {sel:?}");
-        assert_eq!(d.inputs[1].items, vec![Sel::Plane { name: "MidPlane".into(), feature: None }], "plane fills Mirror Plane: {sel:?}");
+        assert_eq!(d.inputs[1].items, vec![Sel::Plane { name: "MidPlane".into(), feature: Some(plane) }], "plane fills Mirror Plane: {sel:?}");
         let cmds = apply_commands(&app, &d).unwrap();
         assert_eq!(cmds[0].0, "solid.mirror");
-        assert_eq!(cmds[0].1["plane"], json!("MidPlane"));
+        assert_eq!(cmds[0].1["plane"], json!(plane.to_string()));
         assert_eq!(cmds[0].1["features"], json!(["Hole1"]));
         app.session.execute(&cmds[0].0, &cmds[0].1).unwrap();
         app.session.execute("edit.undo", &json!({})).unwrap();
@@ -2044,7 +2045,7 @@ fn mirror_and_patterns_split_preselected_construction_features_from_features() {
     let d = start(&mut app, vec![Sel::Body { name: "Body1".into() }, Sel::Feature { id: plane }], "solid.mirror");
     assert_eq!(d.inputs[0].accept, crate::selection::BODIES);
     assert_eq!(d.inputs[0].items, vec![Sel::Body { name: "Body1".into() }]);
-    assert_eq!(d.inputs[1].items, vec![Sel::Plane { name: "MidPlane".into(), feature: None }]);
+    assert_eq!(d.inputs[1].items, vec![Sel::Plane { name: "MidPlane".into(), feature: Some(plane) }]);
 
     // Rectangular & circular patterns split a History-selected construction axis to Direction/Axis,
     // and never put an unused construction plane into Features.
@@ -2052,7 +2053,7 @@ fn mirror_and_patterns_split_preselected_construction_features_from_features() {
         let d = start(&mut app, vec![Sel::Feature { id: hole }, Sel::Feature { id: axis }], cmd);
         assert_eq!(d.inputs[0].accept, crate::selection::FEATURES);
         assert_eq!(d.inputs[0].items, vec![Sel::Feature { id: hole }], "{cmd}: axis must not enter Features");
-        assert_eq!(d.inputs[1].items, vec![Sel::Axis { name: "CenterAxis".into(), feature: None }], "{cmd}: axis fills Direction/Axis");
+        assert_eq!(d.inputs[1].items, vec![Sel::Axis { name: "CenterAxis".into(), feature: Some(axis) }], "{cmd}: axis fills Direction/Axis");
     }
     let rect_with_plane = start(&mut app, vec![Sel::Feature { id: hole }, Sel::Feature { id: plane }], "solid.pattern.rectangular");
     assert_eq!(rect_with_plane.inputs[0].items, vec![Sel::Feature { id: hole }]);
@@ -2067,7 +2068,7 @@ fn mirror_and_patterns_split_preselected_construction_features_from_features() {
     assert_eq!(app.dialog.as_ref().unwrap().inputs[0].items, vec![Sel::Feature { id: hole }]);
     app.dialog.as_mut().unwrap().active = 1;
     assert!(crate::timeline::pick_feature_into_dialog(&mut app, plane, egui::Modifiers::NONE));
-    assert_eq!(app.dialog.as_ref().unwrap().inputs[1].items, vec![Sel::Plane { name: "MidPlane".into(), feature: None }]);
+    assert_eq!(app.dialog.as_ref().unwrap().inputs[1].items, vec![Sel::Plane { name: "MidPlane".into(), feature: Some(plane) }]);
 
     // Clicking a construction plane in History while Extrude's Profiles input is empty starts a
     // sketch on that plane, matching a viewport click instead of putting a plane into Profiles.
@@ -2142,7 +2143,7 @@ fn pattern_and_mirror_switch_from_bodies_to_features_on_feature_pick() {
     let cmds = apply_commands(&app, &d).unwrap();
     assert_eq!(cmds[0].0, "solid.pattern.circular");
     assert_eq!(cmds[0].1["features"], json!(["Extrude1", "Extrude2"]));
-    assert_eq!(cmds[0].1["axis"], json!("CenterAxis"));
+    assert_eq!(cmds[0].1["axis"], json!(axis.to_string()));
 
     // Picking a feature while Axis (active == 1) is active must not switch Bodies to Features.
     let mut d = start(&mut app, vec![Sel::Body { name: "Body1".into() }], "solid.pattern.circular");
@@ -6522,8 +6523,13 @@ fn a_pipe_is_hollow_when_its_window_says_so() {
 fn construction_points_fill_three_point_plane_dialog() {
     let mut h = crate::scenario::Harness::new();
     let points = [[20, 15, 10], [40, 15, 10], [20, 35, 10]];
+    let mut ids = Vec::new();
     for (i, point) in points.iter().enumerate() {
-        h.app.run("construct.point.vertex", json!({"point":{"point":point},"name":format!("Point{}", i+1)})).unwrap();
+        ids.push(
+            h.app.run("construct.point.vertex", json!({"point":{"point":point},"name":format!("Point{}", i+1)})).unwrap()["feature"]
+                .as_u64()
+                .unwrap(),
+        );
     }
     h.app.start("construct.plane.three_points");
     let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0));
@@ -6537,9 +6543,9 @@ fn construction_points_fill_three_point_plane_dialog() {
         h.app.dialog = Some(d);
     }
     let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
-    assert_eq!(commands[0].1["a"], json!({"construct_point":"Point1"}));
-    assert_eq!(commands[0].1["b"], json!({"construct_point":"Point2"}));
-    assert_eq!(commands[0].1["c"], json!({"construct_point":"Point3"}));
+    for (key, id) in ["a", "b", "c"].into_iter().zip(ids) {
+        assert_eq!(commands[0].1[key], json!({"construct_point": id.to_string()}), "the pick goes by its id (#28984)");
+    }
     for (cmd, params) in commands {
         h.app.run(&cmd, params).unwrap();
     }

@@ -286,13 +286,15 @@ fn point_at_edge_and_plane_picks_a_construction_axis() {
         let mut h = Harness::new();
         h.app.home.open = false;
         h.app.tree.collapsed.insert("c0/features".into());
-        h.app.run("construct.axis.two_points", json!({"a":{"point":[20,10,-20]},"b":{"point":[20,10,20]},"name":"TestAxis"})).unwrap();
+        let id =
+            h.app.run("construct.axis.two_points", json!({"a":{"point":[20,10,-20]},"b":{"point":[20,10,20]},"name":"TestAxis"})).unwrap()["feature"]
+                .as_u64();
         h.app.session.selection = vec![Sel::Plane { name: "XY".into(), feature: None }];
         h.app.start("construct.point.edge_plane");
         h.frames(4);
-        let axis = Sel::Axis { name: "TestAxis".into(), feature: None };
+        let axis = Sel::Axis { name: "TestAxis".into(), feature: id };
         let d = h.app.dialog.as_ref().unwrap();
-        assert_eq!(d.candidate(&h.app.session, &Hit::Axis { name: "TestAxis".into(), feature: None }), Some(axis.clone()));
+        assert_eq!(d.candidate(&h.app.session, &Hit::Axis { name: "TestAxis".into(), feature: id }), Some(axis.clone()));
         assert!(fits(d.inputs[0].accept, &Sel::Edge { body: "Body1".into(), index: 0, point: Vec3::ZERO }));
         assert!(fits(d.inputs[0].accept, &Sel::SketchCurve { id: "l1".into(), sketch: None }));
         let target = if browser { json!({"handle":"row:TestAxis"}) } else { json!({"world":[20,10,-20]}) };
@@ -1086,7 +1088,7 @@ fn mirror_object_type_switch_back_restores_preselected_feature() {
 }
 
 /// A construction plane picked for Mirror goes to the command by its feature id, and the mirror
-/// keeps the plane by its own name (#28984).
+/// keeps that plane (#28984).
 #[test]
 fn mirror_sends_a_picked_construction_plane_by_its_id() {
     let (mut h, _) = mirror_preselection();
@@ -1099,7 +1101,7 @@ fn mirror_sends_a_picked_construction_plane_by_its_id() {
     }
     let mirror = h.app.session.doc.features.last().unwrap();
     let kept = serde_json::to_string(mirror).unwrap();
-    assert!(kept.contains("\"Mid\"") && !kept.contains(&format!("\"{mid}\"")), "{kept}");
+    assert!(kept.contains(&format!("\"plane\":{{\"type\":\"construction\",\"feature\":{mid}}}")), "{kept}");
 }
 
 #[test]
@@ -3377,16 +3379,19 @@ fn coil_picks_reference_axes_in_the_browser_and_viewport() {
         h.app.home.open = false;
         h.app.preferences.placement_handles = true;
         h.app.tree.collapsed.insert("c0/features".into());
-        h.app.run("construct.axis.two_points", json!({"a":{"point":[20,10,-20]},"b":{"point":[20,10,20]},"name":"CoilAxis"})).unwrap();
+        let axis =
+            h.app.run("construct.axis.two_points", json!({"a":{"point":[20,10,-20]},"b":{"point":[20,10,20]},"name":"CoilAxis"})).unwrap()["feature"]
+                .as_u64()
+                .unwrap();
         h.app.start("solid.coil");
         h.call("ui.dialogInput", json!({"index":1}));
         h.frames(4);
         let target = if browser { json!({"handle":"row:CoilAxis"}) } else { json!({"world":[20,10,-20]}) };
         h.step(&json!({"click":target})).unwrap();
         let d = h.app.dialog.as_ref().unwrap();
-        assert_eq!(d.inputs[1].items, vec![Sel::Axis { name: "CoilAxis".into(), feature: None }], "browser: {browser}");
+        assert_eq!(d.inputs[1].items, vec![Sel::Axis { name: "CoilAxis".into(), feature: Some(axis) }], "browser: {browser}");
         let commands = apply_commands(&h.app, d).unwrap();
-        assert_eq!(commands[0].1["axis"], "CoilAxis");
+        assert_eq!(commands[0].1["axis"], axis.to_string());
         assert_eq!(commands[0].1["base"], json!([20.0, 10.0, -20.0]));
         h.call("ui.dialogInput", json!({"index":0}));
         h.frames(2);
