@@ -5,7 +5,7 @@
 //! joint between parts [`angle_between`]). The parts are only read.
 //! Edges and faces are named by their indices in the body's record, as every other pick is.
 
-pub use solidcore_ops::bead::{Between, CutShort, End, Meet, MeetRead, Placed, Run, Size, legs_and_throat};
+pub use solidcore_ops::bead::{AngleRange, Between, CutShort, End, Meet, MeetRead, Placed, Run, Size, legs_and_throat};
 use solidcore_record::Vec3;
 
 use crate::body::Body;
@@ -71,6 +71,17 @@ pub fn angle(body: &Body, edge: usize, faces: Option<[usize; 2]>) -> Result<f64>
     let form = ops_of(body)?;
     let (ops, order) = &*form;
     guard(WHAT, || solidcore_ops::bead::pair_angle(ops, order, edge, faces).map_err(kernel_error))
+}
+
+/// The least and the greatest angle between the two faces a bead on record edge `edge` of
+/// `body` lies between, along the whole edge, each with where it is read; faces as [`angle`]'s.
+///
+/// # Errors
+/// As [`angle`]'s; faces that do not meet in an inside corner all along the edge.
+pub fn angle_range(body: &Body, edge: usize, faces: Option<[usize; 2]>) -> Result<AngleRange> {
+    let form = ops_of(body)?;
+    let (ops, order) = &*form;
+    guard(WHAT, || solidcore_ops::bead::pair_angle_range(ops, order, edge, faces).map_err(kernel_error))
 }
 
 /// One weld's beads along `runs` of `body`, as one body: profile `sagitta` (`> 0` convex, `< 0`

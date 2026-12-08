@@ -116,6 +116,11 @@ const PROVED_LEG_STEPS: usize = 16;
 /// the leg. Chosen with [`PROVED_LEG_STEPS`]: ten halvings reach it.
 const PROVED_LEG_BRACKET: f64 = 1e-3;
 
+/// How many steps [`FootBlend::angle_range`] reads the angle at along the joint. Round a whole
+/// saddle a step is under 6 degrees of the tube, where an extreme reads short by under a
+/// thousandth of its swing (`1 - cos(3 degrees)`). Chosen for that, not derived from the faces.
+pub const ANGLE_SAMPLES: u32 = 64;
+
 /// One support of a foot blend: its surface, the face it is on the part (where the blend was
 /// made from one), and the face's side.
 #[derive(Debug, Clone)]
@@ -883,7 +888,52 @@ impl FootBlend {
     /// Native invalid input for a support the middle of the leader does not lie on, or with no
     /// normal there; those of the evaluations.
     pub fn middle_angle(&self, k: &Kernel) -> Result<f64> {
-        let (root, tangent) = self.root_at(k, self.interval.evaluate(0.5))?;
+        self.angle_at(k, self.interval.evaluate(0.5))
+    }
+
+    /// The least and the greatest angle (radians) between the two supports along the joint,
+    /// each with the root it is read at, least first: [`FootBlend::angle_at`] at
+    /// [`ANGLE_SAMPLES`] stations evenly over the leader's interval, ends included. Round a
+    /// tube on a tube (a saddle) the angle changes all the way round. (not upstream, #24180
+    /// W20.)
+    ///
+    /// shortcut: sampled, not enclosed, so an extreme between two stations reads up to its
+    /// change over one step short; enclose it if the reading ever refuses or sizes a bead.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`FootBlend::angle_at`].
+    pub fn angle_range(&self, k: &Kernel) -> Result<[(f64, Point3); 2]> {
+        let mut range: Option<[(f64, Point3); 2]> = None;
+        for i in 0..=ANGLE_SAMPLES {
+            let t = self
+                .interval
+                .evaluate(f64::from(i) / f64::from(ANGLE_SAMPLES));
+            let angle = self.angle_at(k, t)?;
+            let (root, _) = self.root_at(k, t)?;
+            range = Some(match range {
+                None => [(angle, root); 2],
+                Some([least, most]) => [
+                    if angle < least.0 {
+                        (angle, root)
+                    } else {
+                        least
+                    },
+                    if angle > most.0 { (angle, root) } else { most },
+                ],
+            });
+        }
+        range.ok_or_else(|| defect("an angle range read at no station"))
+    }
+
+    /// The angle (radians) between the two supports at the leader's parameter `t`, as
+    /// [`FootBlend::middle_angle`] reads it at the middle.
+    ///
+    /// # Errors
+    ///
+    /// As [`FootBlend::middle_angle`]'s, at `t`.
+    pub fn angle_at(&self, k: &Kernel, t: f64) -> Result<f64> {
+        let (root, tangent) = self.root_at(k, t)?;
         let mut into = [Vec3::ZERO; 2];
         for (slot, side) in into.iter_mut().zip(&self.sides) {
             let domain = side.surface.natural_uv_domain_with_nurb(k)?;
