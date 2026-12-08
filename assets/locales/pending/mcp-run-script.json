@@ -1,0 +1,29 @@
+{
+  "en": {
+    "ui.agent_tool.run_script": "Script"
+  },
+  "ar": {
+    "ui.agent_tool.run_script": "برنامج نصي"
+  },
+  "de": {
+    "ui.agent_tool.run_script": "Skript"
+  },
+  "es": {
+    "ui.agent_tool.run_script": "Script"
+  },
+  "fr": {
+    "ui.agent_tool.run_script": "Script"
+  },
+  "he": {
+    "ui.agent_tool.run_script": "סקריפט"
+  },
+  "ja": {
+    "ui.agent_tool.run_script": "スクリプト"
+  },
+  "vi": {
+    "ui.agent_tool.run_script": "Tập lệnh"
+  },
+  "zh": {
+    "ui.agent_tool.run_script": "脚本"
+  }
+}

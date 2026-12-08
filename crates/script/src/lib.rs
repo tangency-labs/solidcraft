@@ -131,12 +131,14 @@ pub struct Profile {
     limits: Limits,
     maths: Option<Maths>,
     functions: Vec<(String, usize, HostFn)>,
+    /// Functions inside namespaces: the path's segments, then the function.
+    namespaced: Vec<(Vec<String>, HostFn)>,
 }
 
 impl Profile {
     /// A profile with these limits, no transcendental maths and no host functions.
     pub fn new(limits: Limits) -> Profile {
-        Profile { limits, maths: None, functions: Vec::new() }
+        Profile { limits, maths: None, functions: Vec::new(), namespaced: Vec::new() }
     }
 
     /// The transcendental functions and float `**` scripts see. Without them, `sin` and the rest
@@ -159,6 +161,16 @@ impl Profile {
         self
     }
 
+    /// Add a function inside namespaces: `"sketch::rectangle::two_point"` is called as
+    /// `sketch::rectangle::two_point()` or `sketch::rectangle::two_point(value)`, with no
+    /// argument or one (the host sees an empty or a one-item list). Each segment must be a script
+    /// identifier that is not reserved: [`script_name`] makes one from any word. Each call counts
+    /// toward [`Limits::host_calls`], and its time toward the wall time, as for [`Profile::function`].
+    pub fn namespaced(mut self, path: &str, f: impl Fn(&Call<'_>, &[Json]) -> Result<Json, HostError> + Send + Sync + 'static) -> Profile {
+        self.namespaced.push((path.split("::").map(str::to_owned).collect(), Arc::new(f)));
+        self
+    }
+
     pub fn limits(&self) -> &Limits {
         &self.limits
     }
@@ -169,14 +181,7 @@ impl Profile {
         self.limits.check()?;
         let mut seen = std::collections::BTreeSet::new();
         for (name, arity, _) in &self.functions {
-            let ident = name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-            if !ident {
-                return Err(ProfileError::BadName { name: name.clone() });
-            }
-            if RESERVED.contains(&name.as_str()) {
-                return Err(ProfileError::ReservedName { name: name.clone() });
-            }
+            check_name(name, name)?;
             if *arity > MAX_HOST_ARITY {
                 return Err(ProfileError::TooManyArguments { name: name.clone(), arity: *arity });
             }
@@ -184,6 +189,46 @@ impl Profile {
                 return Err(ProfileError::DuplicateFunction { name: name.clone(), arity: *arity });
             }
         }
+        let mut paths = std::collections::BTreeSet::new();
+        for (path, _) in &self.namespaced {
+            let full = path.join("::");
+            if path.len() < 2 {
+                return Err(ProfileError::BadName { name: full });
+            }
+            for segment in path {
+                check_name(segment, &full)?;
+            }
+            if !paths.insert(full.clone()) {
+                return Err(ProfileError::DuplicateFunction { name: full, arity: 1 });
+            }
+        }
         Ok(())
     }
+}
+
+/// Refuse `word` (part of `name`) unless a script can write it as a name.
+fn check_name(word: &str, name: &str) -> Result<(), ProfileError> {
+    let ident =
+        word.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !ident {
+        return Err(ProfileError::BadName { name: name.to_owned() });
+    }
+    if RESERVED.contains(&word) {
+        return Err(ProfileError::ReservedName { name: name.to_owned() });
+    }
+    Ok(())
+}
+
+/// `word` as a script can write it in a name: a keyword or reserved word, or one of the runtime's
+/// own, gets a trailing `_` (`export` is `export_`, `thread` is `thread_`); any other character
+/// than a letter, digit or `_` becomes `_`, and a leading digit gets a `_` before it.
+pub fn script_name(word: &str) -> String {
+    let mut name: String = word.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
+    if name.chars().next().is_none_or(|c| c.is_ascii_digit()) {
+        name.insert(0, '_');
+    }
+    if RESERVED.contains(&name.as_str()) {
+        name.push('_');
+    }
+    name
 }

@@ -5,6 +5,7 @@ skills/solidcraft-mechanisms/SKILL.md
 skills/solidcraft-mechanisms/reference.md
 skills/solidcraft-modeling/SKILL.md
 skills/solidcraft-modeling/reference.md
+skills/solidcraft-modeling/scripting.md
 skills/solidcraft-reporting/SKILL.md
 skills/solidcraft-reporting/reference/report-template.md
 skills/solidcraft-sheetmetal/SKILL.md

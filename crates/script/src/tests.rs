@@ -681,3 +681,98 @@ fn random_scripts_never_panic() {
         }
     });
 }
+
+/// A runtime with namespaced functions, as an agent profile binds commands: `solid::extrude`,
+/// `sketch::rectangle::two_point`, and a namespace that is also a function's name.
+fn namespaced(calls: Arc<AtomicU64>) -> Runtime {
+    let count = calls.clone();
+    Runtime::new(
+        Profile::new(Limits::generator())
+            .maths(std_maths())
+            .namespaced("solid::extrude", move |_, args| {
+                count.fetch_add(1, Ordering::Relaxed);
+                Ok(json!({"args": args.len(), "distance": args.first().and_then(|a| a.get("distance")).cloned()}))
+            })
+            .namespaced("solid::fillet", |_, _| Err(HostError::Command { command: "solid.fillet".into(), error: json!("no edges") }))
+            .namespaced("solid::fillet::variable", |_, _| Ok(json!("variable")))
+            .namespaced("sketch::rectangle::two_point", |_, args| Ok(args.first().cloned().unwrap_or(Json::Null)))
+            .namespaced(&format!("file::{}", crate::script_name("export")), |_, _| Ok(json!("exported"))),
+    )
+    .unwrap()
+}
+
+#[test]
+fn namespaced_functions_take_no_argument_or_one_and_nest() {
+    let calls = Arc::new(AtomicU64::new(0));
+    let rt = namespaced(calls.clone());
+    let v = rt
+        .run(
+            "let a = solid::extrude(#{ distance: 8 }); let b = solid::extrude(); \
+             [a.distance, a.args, b.args, sketch::rectangle::two_point(#{ p: [1, 2] }).p[1], solid::fillet::variable(), file::export_()]",
+            &quiet(),
+        )
+        .unwrap();
+    assert_eq!(v.value, json!([8, 1, 0, 2, "variable", "exported"]));
+    // A call whose result is unused still runs: the optimiser never drops or folds a command.
+    calls.store(0, Ordering::Relaxed);
+    rt.run("solid::extrude(#{ distance: 1 }); solid::extrude(#{ distance: 1 }); 0", &quiet()).unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn a_namespaced_command_failure_has_its_position_and_can_be_caught() {
+    let rt = namespaced(Arc::new(AtomicU64::new(0)));
+    match rt.run("let a = 1;\n  solid::fillet(#{ radius: 2 })", &quiet()) {
+        Err(ScriptError::Command { line, column, command, error }) => {
+            // The column is the function name's, after its namespace.
+            assert_eq!((line, column, command.as_str()), (Some(2), Some(10), "solid.fillet"));
+            assert_eq!(error, json!("no edges"));
+        }
+        other => panic!("{other:?}"),
+    }
+    let caught = rt.run("let r = (); try { solid::fillet(#{}) } catch (e) { r = e.error; } r", &quiet()).unwrap();
+    assert_eq!(caught.value, json!("no edges"));
+}
+
+#[test]
+fn an_unknown_namespaced_name_or_namespace_names_the_closest() {
+    let rt = namespaced(Arc::new(AtomicU64::new(0)));
+    match rt.run("solid::extrud(#{})", &quiet()) {
+        Err(ScriptError::Runtime { message, line, .. }) => {
+            assert!(message.contains("`solid::extrude`"), "{message}");
+            assert_eq!(line, Some(1));
+        }
+        other => panic!("{other:?}"),
+    }
+    // An unknown namespace is found before anything runs.
+    match rt.run("soild::extrude(#{})", &quiet()) {
+        Err(ScriptError::Compile { message, line, .. }) => {
+            assert!(message.contains("no namespace `soild`") && message.contains("`solid`"), "{message}");
+            assert_eq!(line, Some(1));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn script_names_rename_reserved_words_and_profiles_refuse_bad_paths() {
+    assert_eq!(crate::script_name("export"), "export_");
+    assert_eq!(crate::script_name("thread"), "thread_");
+    assert_eq!(crate::script_name("two_point"), "two_point");
+    assert_eq!(crate::script_name("3mf"), "_3mf");
+    assert_eq!(crate::script_name("a-b"), "a_b");
+    let f = |_: &crate::Call<'_>, _: &[Json]| Ok(Json::Null);
+    for bad in ["solid", "file::export", "solid::", "a::b c"] {
+        assert!(Runtime::new(Profile::new(Limits::generator()).namespaced(bad, f)).is_err(), "{bad}");
+    }
+    assert!(Runtime::new(Profile::new(Limits::generator()).namespaced("a::b", f).namespaced("a::b", f)).is_err());
+    assert!(Limits::agent().check().is_ok());
+}
+
+#[test]
+fn pi_and_e_are_constants_and_functions_everywhere() {
+    let v = run("fn half_turn() { PI } [PI, PI(), E, half_turn(), 2.0 * PI]").unwrap();
+    let pi = std::f64::consts::PI;
+    assert_eq!(v, json!([pi, pi, std::f64::consts::E, pi, 2.0 * pi]));
+    assert!(matches!(run("PI = 3.0"), Err(ScriptError::Compile { .. }) | Err(ScriptError::Runtime { .. })));
+}

@@ -12,7 +12,12 @@ use rhai::packages::{
     BasicArrayPackage, BasicFnPackage, BasicIteratorPackage, BasicMapPackage, BasicStringPackage, BitFieldPackage, LanguageCorePackage, LogicPackage,
     MoreStringPackage, Package,
 };
-use rhai::{AST, CallFnOptions, Dynamic, Engine, EvalAltResult, FLOAT, INT, Map, ParseError, ParseErrorType, Position, Scope};
+use std::collections::BTreeMap;
+
+use rhai::{
+    AST, CallFnOptions, Dynamic, Engine, EvalAltResult, FLOAT, FuncRegistration, INT, Map, Module, NativeCallContext, ParseError, ParseErrorType,
+    Position, Scope,
+};
 use serde_json::Value as Json;
 
 use crate::error::{CancelReason, HostError, ProfileError, ScriptError};
@@ -350,6 +355,17 @@ impl Runtime {
             names.push(name.clone());
             register_host(&mut engine, &state, &limits, name, arity, f);
         }
+        let mut modules: BTreeMap<String, Module> = BTreeMap::new();
+        for (path, f) in profile.namespaced {
+            let full = path.join("::");
+            names.push(full.clone());
+            let invoke = invoker(&state, &limits, full, f);
+            insert_namespaced(&mut modules, &path, invoke);
+        }
+        for (name, module) in modules {
+            names.push(name.clone());
+            engine.register_static_module(name, module.into());
+        }
         names.sort();
         names.dedup();
         Ok(Runtime { engine, state, limits, names, gate: Mutex::new(()) })
@@ -404,7 +420,17 @@ impl Runtime {
         if source.len() > self.limits.source_bytes {
             return Err(ScriptError::Limit { limit: Limit::SourceSize, value: self.limits.source_bytes as u64, call: None });
         }
-        self.engine.compile(source).map_err(|e| compile_error(&e, &self.limits))
+        let mut constants = Scope::new();
+        for (name, value) in maths::CONSTANTS {
+            constants.push_constant(*name, *value);
+        }
+        self.engine.compile_with_scope(&constants, source).map_err(|e| {
+            let mut error = compile_error(&e, &self.limits);
+            if let (ParseErrorType::ModuleUndefined(name), ScriptError::Compile { message, .. }) = (e.err_type(), &mut error) {
+                *message = format!("no namespace `{name}`{}", hint(&closest(name, &self.names)));
+            }
+            error
+        })
     }
 
     fn begin(&self, run: &Run) {
@@ -491,13 +517,23 @@ impl Runtime {
             EvalAltResult::ErrorFunctionNotFound(sig, _) => {
                 let name = sig.split([' ', '(']).next().unwrap_or(&sig).to_owned();
                 // Only names are suggested: an operator on the wrong types has no near miss.
-                let near = if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') { closest(&name, &self.names) } else { Vec::new() };
+                let near =
+                    if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':') { closest(&name, &self.names) } else { Vec::new() };
                 let hint = if near.is_empty() {
                     String::new()
                 } else {
                     format!("; did you mean {}?", near.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(" or "))
                 };
                 ScriptError::Runtime { line, column, message: format!("no function `{sig}`{hint}{inside}") }
+            }
+            EvalAltResult::ErrorModuleNotFound(name, _) => {
+                let near = closest(&name, &self.names);
+                let hint = if near.is_empty() {
+                    String::new()
+                } else {
+                    format!("; did you mean {}?", near.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(" or "))
+                };
+                ScriptError::Runtime { line, column, message: format!("no namespace `{name}`{hint}{inside}") }
             }
             mut other => {
                 other.clear_position();
@@ -562,6 +598,15 @@ fn compile_error(e: &ParseError, l: &Limits) -> ScriptError {
     ScriptError::Compile { line: pos.line(), column: pos.position(), message: parse_message(e.err_type(), l) }
 }
 
+/// "; did you mean `a` or `b`?", or nothing.
+fn hint(near: &[String]) -> String {
+    if near.is_empty() {
+        String::new()
+    } else {
+        format!("; did you mean {}?", near.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(" or "))
+    }
+}
+
 /// The names closest to `name` (edit distance at most 2, or a third of its length).
 fn closest(name: &str, names: &[String]) -> Vec<String> {
     let most = (name.len() / 3).max(2);
@@ -586,11 +631,13 @@ fn distance(a: &str, b: &str) -> usize {
     row.last().copied().unwrap_or(0)
 }
 
-/// Register one host function: arguments to JSON, the call, its result back, every step bounded.
-fn register_host(engine: &mut Engine, state: &Arc<State>, limits: &Limits, name: String, arity: usize, f: HostFn) {
-    let (state, limits, fname) = (state.clone(), limits.clone(), name.clone());
-    let types = vec![std::any::TypeId::of::<Dynamic>(); arity];
-    engine.register_raw_fn(name, types, move |_ctx, args| -> Result<Dynamic, Box<EvalAltResult>> {
+/// One host function as the runtime calls it: arguments to JSON, the call, its result back, every
+/// step bounded.
+type Invoke = Arc<dyn Fn(&[&Dynamic]) -> Result<Dynamic, Box<EvalAltResult>> + Send + Sync>;
+
+fn invoker(state: &Arc<State>, limits: &Limits, name: String, f: HostFn) -> Invoke {
+    let (state, limits, fname) = (state.clone(), limits.clone(), name);
+    Arc::new(move |args: &[&Dynamic]| -> Result<Dynamic, Box<EvalAltResult>> {
         let calls = state.host_calls.fetch_add(1, Ordering::Relaxed).saturating_add(1);
         if calls > limits.host_calls {
             return Err(state.stop(Stopped::Limit(Limit::HostCalls, limits.host_calls, None)));
@@ -625,5 +672,65 @@ fn register_host(engine: &mut Engine, state: &Arc<State>, limits: &Limits, name:
             }
             Err(HostError::Refused { kind, message }) => Err(state.stop(Stopped::Refused { kind, message })),
         }
+    })
+}
+
+/// Register one host function in the global namespace.
+fn register_host(engine: &mut Engine, state: &Arc<State>, limits: &Limits, name: String, arity: usize, f: HostFn) {
+    let invoke = invoker(state, limits, name.clone(), f);
+    let types = vec![std::any::TypeId::of::<Dynamic>(); arity];
+    engine.register_raw_fn(name, types, move |_ctx, args| -> Result<Dynamic, Box<EvalAltResult>> {
+        let args: Vec<&Dynamic> = args.iter().map(|a| &**a).collect();
+        invoke(&args)
     });
+}
+
+/// A host function's error at the call that made it: a qualified call doesn't place it itself.
+fn placed(result: Result<Dynamic, Box<EvalAltResult>>, at: Position) -> Result<Dynamic, Box<EvalAltResult>> {
+    result.map_err(|mut e| {
+        if e.position().is_none() {
+            e.set_position(at);
+        }
+        e
+    })
+}
+
+/// Put a namespaced host function into its module tree (`path` is the namespaces, then the
+/// function), called with no argument or one. It is volatile and impure, so the optimiser never
+/// calls it ahead of the run or drops a call whose result is unused.
+fn insert_namespaced(root: &mut BTreeMap<String, Module>, path: &[String], invoke: Invoke) {
+    let [first, rest @ ..] = path else { return };
+    let module = root.entry(first.clone()).or_default();
+    insert_into(module, rest, invoke);
+}
+
+fn insert_into(module: &mut Module, path: &[String], invoke: Invoke) {
+    match path {
+        [] => {}
+        [name] => {
+            let none = invoke.clone();
+            FuncRegistration::new(name.clone())
+                .in_internal_namespace()
+                .with_purity(false)
+                .with_volatility(true)
+                .set_into_module(module, move |ctx: NativeCallContext| -> Result<Dynamic, Box<EvalAltResult>> {
+                    placed(none(&[]), ctx.call_position())
+                });
+            FuncRegistration::new(name.clone())
+                .in_internal_namespace()
+                .with_purity(false)
+                .with_volatility(true)
+                .set_into_module(module, move |ctx: NativeCallContext, a: Dynamic| -> Result<Dynamic, Box<EvalAltResult>> {
+                    placed(invoke(&[&a]), ctx.call_position())
+                });
+        }
+        [first, rest @ ..] => {
+            let mut sub = match module.get_sub_module(first) {
+                Some(m) => m.clone(),
+                None => Module::new(),
+            };
+            insert_into(&mut sub, rest, invoke);
+            module.set_sub_module(first.clone(), sub);
+        }
+    }
 }

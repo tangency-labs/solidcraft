@@ -130,6 +130,27 @@ impl Limits {
         }
     }
 
+    /// An agent's script over MCP (`run_script`, docs/design/scripting.md, section 4): many
+    /// commands and the maths between them in one call. Command results come back as values, so
+    /// arrays, maps and strings are sized for a whole design's `document.inspect`.
+    pub fn agent() -> Limits {
+        Limits {
+            operations: 10_000_000,
+            call_depth: 32,
+            expression_depth: 64,
+            function_expression_depth: 32,
+            string_bytes: 4 * 1024 * 1024,
+            array_items: 200_000,
+            map_entries: 200_000,
+            variables: 1024,
+            source_bytes: 64 * 1024,
+            value_depth: 48,
+            output_bytes: 64 * 1024,
+            host_calls: 5_000,
+            wall_ms: 60_000,
+        }
+    }
+
     /// Refuse a value of zero (Rhai reads it as "unlimited") or one above [`CEILING`].
     pub fn check(&self) -> Result<(), ProfileError> {
         let fields: [(&'static str, u64, u64); 13] = [

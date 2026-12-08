@@ -4,7 +4,29 @@ use serde_json::{Map, Value};
 
 struct Skill {
     name: &'static str,
-    files: &'static [(&'static str, &'static str)],
+    files: &'static [(&'static str, Text)],
+}
+
+/// A skill file: written by hand, or generated from the code once, the first time it is read.
+#[derive(Clone, Copy)]
+enum Text {
+    Fixed(&'static str),
+    Built(fn() -> &'static str),
+}
+
+impl Text {
+    fn text(self) -> &'static str {
+        match self {
+            Text::Fixed(text) => text,
+            Text::Built(build) => build(),
+        }
+    }
+}
+
+/// `solidcraft-modeling/script-commands.md`: every command a script can call, from the registry.
+fn script_commands() -> &'static str {
+    static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TEXT.get_or_init(solidcraft_engine::script_api::commands_reference)
 }
 
 // Exact names only: these are embedded documents, never filesystem paths to open.
@@ -12,50 +34,55 @@ const SKILLS: &[Skill] = &[
     Skill {
         name: "solidcraft-checking",
         files: &[
-            ("SKILL.md", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-checking/SKILL.md"))),
-            ("reference/porting.md", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-checking/reference/porting.md"))),
+            ("SKILL.md", Text::Fixed(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-checking/SKILL.md")))),
+            (
+                "reference/porting.md",
+                Text::Fixed(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-checking/reference/porting.md"))),
+            ),
         ],
     },
     Skill {
         name: "solidcraft-editing",
-        files: &[("SKILL.md", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-editing/SKILL.md")))],
+        files: &[("SKILL.md", Text::Fixed(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-editing/SKILL.md"))))],
     },
     Skill {
         name: "solidcraft-mechanisms",
         files: &[
-            ("SKILL.md", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-mechanisms/SKILL.md"))),
-            ("reference.md", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-mechanisms/reference.md"))),
+            ("SKILL.md", Text::Fixed(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-mechanisms/SKILL.md")))),
+            ("reference.md", Text::Fixed(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-mechanisms/reference.md")))),
         ],
     },
     Skill {
         name: "solidcraft-modeling",
         files: &[
-            ("SKILL.md", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-modeling/SKILL.md"))),
-            ("reference.md", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-modeling/reference.md"))),
+            ("SKILL.md", Text::Fixed(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-modeling/SKILL.md")))),
+            ("reference.md", Text::Fixed(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-modeling/reference.md")))),
+            ("scripting.md", Text::Fixed(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-modeling/scripting.md")))),
+            ("script-commands.md", Text::Built(script_commands)),
         ],
     },
     Skill {
         name: "solidcraft-reporting",
         files: &[
-            ("SKILL.md", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-reporting/SKILL.md"))),
+            ("SKILL.md", Text::Fixed(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-reporting/SKILL.md")))),
             (
                 "reference/report-template.md",
-                include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-reporting/reference/report-template.md")),
+                Text::Fixed(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-reporting/reference/report-template.md"))),
             ),
         ],
     },
     Skill {
         name: "solidcraft-sheetmetal",
         files: &[
-            ("SKILL.md", include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-sheetmetal/SKILL.md"))),
-            ("reference.md", solidcraft_engine::doc::develop::SHEETMETAL_REFERENCE),
+            ("SKILL.md", Text::Fixed(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-sheetmetal/SKILL.md")))),
+            ("reference.md", Text::Fixed(solidcraft_engine::doc::develop::SHEETMETAL_REFERENCE)),
         ],
     },
 ];
 
 pub(crate) fn get(skill: &str, file: &str) -> Option<&'static str> {
     let entry = SKILLS.iter().find(|s| s.name == skill)?;
-    entry.files.iter().find(|(name, _)| *name == file).map(|(_, text)| *text)
+    entry.files.iter().find(|(name, _)| *name == file).map(|(_, text)| text.text())
 }
 
 pub(crate) fn skill_names() -> Vec<String> {
@@ -94,7 +121,7 @@ fn find(name: &str) -> Result<&'static Skill, String> {
 }
 
 fn file_of(skill: &'static Skill, file: &str) -> Result<&'static str, String> {
-    skill.files.iter().find(|(name, _)| *name == file).map(|(_, text)| *text).ok_or_else(|| {
+    skill.files.iter().find(|(name, _)| *name == file).map(|(_, text)| text.text()).ok_or_else(|| {
         format!("Unknown file for {}. Available files: {}", skill.name, skill.files.iter().map(|(name, _)| *name).collect::<Vec<_>>().join(", "))
     })
 }

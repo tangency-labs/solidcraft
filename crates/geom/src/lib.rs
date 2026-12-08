@@ -85,6 +85,9 @@ pub use bvh::Bvh;
 pub use bvh::MeshIndex;
 pub use bvh::MeshIndexWire;
 pub use bvh::PointCloudIndex;
+/// Deterministic transcendental maths (the same bits on every machine), for app code such as
+/// the script runtime's `sin` and `cos`.
+pub use cad_geom::det;
 pub use grid::Grid;
 pub use mesh::Aabb3;
 pub use mesh::BoxedTriangle;

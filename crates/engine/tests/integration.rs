@@ -11,6 +11,8 @@ mod mesh_export_regressions;
 mod pleat_regressions;
 #[path = "save_as_cache.rs"]
 mod save_as_cache;
+#[path = "script_api.rs"]
+mod script_api;
 #[path = "sheetmetal_documented_examples.rs"]
 mod sheetmetal_documented_examples;
 #[path = "shell_opening_regressions.rs"]
