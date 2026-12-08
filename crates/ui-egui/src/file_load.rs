@@ -996,13 +996,9 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> Option<Result<(), String
         solidcraft_engine::io::vfs::check(&request.path).map_err(|e| e.to_string())?;
         // Let the command validate import-specific options, even for an existing tab. The
         // caller's own `verify` is such an option; the Verify preference's automatic one and a
-        // control-channel `doc.open`'s boolean `read_only` flag do not block showing a design
-        // already open in a tab (while desktop `open_path_async_with_options` with `read_only`
-        // still opens read-only as requested).
+        // boolean `read_only` flag do not block showing a clean design already open in a tab.
         let only_reuse_safe = request.options.iter().all(|(key, value)| {
-            value.is_null()
-                || (key == "verify" && request.auto_verify && value.as_bool() == Some(true))
-                || (request.reply.is_some() && key == "read_only" && value.is_boolean())
+            value.is_null() || (key == "verify" && request.auto_verify && value.as_bool() == Some(true)) || (key == "read_only" && value.is_boolean())
         });
         if !only_reuse_safe {
             return Ok(None);
@@ -1016,6 +1012,10 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> Option<Result<(), String
         } else {
             request.path.clone()
         };
+        let request_read_only = request.options.get("read_only").and_then(Value::as_bool) == Some(true);
+        if request_read_only && crate::documents::session_at(app, &design).is_some_and(Session::is_dirty) {
+            return Ok(None);
+        }
         let pending_edit = app.edit_in_place.pending_matches(&design);
         let reused = crate::agent_chat::with_tool_request(app, request.chat_turn.as_ref(), |app| crate::documents::reuse_path(app, &design))?;
         Ok(reused.then_some((design, pending_edit)))
@@ -1026,6 +1026,11 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> Option<Result<(), String
             if pending_edit && let Some(err) = app.edit_in_place.take_attach_error() {
                 request.answer(Err(err.clone()));
                 return Some(Err(err));
+            }
+            if request.options.get("read_only").and_then(Value::as_bool) == Some(true)
+                && let Some(s) = crate::documents::session_at_mut(app, &design)
+            {
+                s.read_only = true;
             }
             let on_active = crate::documents::tab_for_path(app, &design) == Some(app.docs.current_tab());
             // The session is already open; its saved file still gets the check the preference
@@ -3689,28 +3694,37 @@ M30
         tick(&mut app, &egui::Context::default());
         let reply = rx.try_recv().unwrap();
         assert_eq!(reply["ok"], true, "{reply}");
-        assert_eq!((app.docs.count(), app.docs.active), (2, 0), "must reuse open tab without creating a duplicate");
-        assert!(!app.session.read_only, "reusing an already-writable tab keeps its writable state");
-
-        // When the open tab itself is read-only, reusing it reports `read_only: true` and keeps saves refused.
-        let ro_file = dir.join("readonly.sc").to_string_lossy().into_owned();
-        part.execute("file.save_as", &json!({"path": ro_file})).unwrap();
-        let mut ro_session = Session::default();
-        ro_session.execute("doc.open", &json!({"path": ro_file, "read_only": true})).unwrap();
-        crate::documents::open_tab(&mut app, ro_session).unwrap();
-        crate::documents::new_tab(&mut app);
-        let (req_ro, rx_ro) = crate::control::ControlRequest::new(
-            "engine.execute",
-            json!({"command": "doc.open", "params": {"path": ro_file, "new_tab": false, "read_only": true}}),
-        );
-        assert!(control(&mut app, req_ro).is_none());
-        tick(&mut app, &egui::Context::default());
-        let reply_ro = rx_ro.try_recv().unwrap();
-        assert_eq!(reply_ro["ok"], true, "{reply_ro}");
-        assert_eq!(reply_ro["result"]["read_only"], true, "{reply_ro}");
-        assert_eq!((app.docs.count(), app.docs.active), (4, 2));
-        assert!(app.session.read_only);
+        assert_eq!(reply["result"]["read_only"], true, "{reply}");
+        assert_eq!((app.docs.count(), app.docs.active), (2, 0), "must reuse clean open tab without creating a duplicate");
+        assert!(app.session.read_only, "reusing a clean open tab with read_only: true sets it read-only");
         assert!(app.run("file.save", json!({})).is_err());
+
+        // When an already-open tab has unsaved edits, `read_only: true` opens a separate read-only tab instead of clobbering it.
+        let mut h = crate::scenario::Harness::new();
+        let dirty_file = h.dir.join("dirty.sc").to_string_lossy().into_owned();
+        h.app.run("solid.box", json!({"length": 3, "width": 4, "height": 5})).unwrap();
+        h.app.run("file.save_as", json!({"path": dirty_file})).unwrap();
+        h.app.run("solid.sphere", json!({"diameter": 2})).unwrap();
+        assert!(h.app.session.is_dirty());
+        crate::documents::new_tab(&mut h.app);
+        h.app.run("solid.box", json!({"length": 1, "width": 1, "height": 1})).unwrap();
+        assert_eq!((h.app.docs.count(), h.app.docs.active), (2, 1));
+
+        let (req_dirty, rx_dirty) = crate::control::ControlRequest::new(
+            "engine.execute",
+            json!({"command": "doc.open", "params": {"path": dirty_file, "new_tab": false, "read_only": true}}),
+        );
+        assert!(control(&mut h.app, req_dirty).is_none());
+        h.settle();
+        let reply_dirty = rx_dirty.try_recv().unwrap();
+        assert_eq!(reply_dirty["ok"], true, "{reply_dirty}");
+        assert_eq!(reply_dirty["result"]["read_only"], true, "{reply_dirty}");
+        assert_eq!(h.app.docs.count(), 3, "dirty open tab must not be reused for read_only open");
+        assert!(h.app.session.read_only, "separate tab opened as read-only");
+        assert_eq!(h.app.session.doc.features.len(), 1, "separate read-only tab loads saved state");
+        crate::documents::switch(&mut h.app, 0);
+        assert!(h.app.session.is_dirty() && !h.app.session.read_only, "dirty tab keeps its unsaved edits and writable state");
+        assert_eq!(h.app.session.doc.features.len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
