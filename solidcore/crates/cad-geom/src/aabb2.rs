@@ -36,6 +36,7 @@ impl Aabb2 {
         }
     }
     /// The box that holds both.
+    #[must_use]
     pub fn union(&self, o: &Aabb2) -> Aabb2 {
         if self.is_empty() {
             return *o;
@@ -58,6 +59,7 @@ impl Aabb2 {
         self.size().len()
     }
     /// The box grown by `by` on every side; an empty box stays empty.
+    #[must_use]
     pub fn inflated(&self, by: f64) -> Aabb2 {
         if self.is_empty() {
             return *self;
@@ -70,6 +72,7 @@ impl Aabb2 {
         p.x >= self.min.x && p.y >= self.min.y && p.x <= self.max.x && p.y <= self.max.y
     }
     /// The box both hold: empty when they do not meet.
+    #[must_use]
     pub fn intersection(&self, o: &Aabb2) -> Aabb2 {
         Aabb2 { min: Vec2::new(self.min.x.max(o.min.x), self.min.y.max(o.min.y)), max: Vec2::new(self.max.x.min(o.max.x), self.max.y.min(o.max.y)) }
     }
