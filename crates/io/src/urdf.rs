@@ -561,13 +561,13 @@ impl Names {
 /// One body's mass properties in its component's frame: (mass kg, centre mm, inertia kg mm²).
 pub(crate) type BodyMass = solidcraft_geom::inertia::BodyMass;
 
-/// Match the assembly mass measurement: exact volume and centroid, with gyration
-/// from the standard inertia mesh. Export tessellation only affects visual/collision geometry.
+/// Use the same mass properties as the assembly report. Export tessellation only affects
+/// visual and collision geometry.
 pub(crate) fn measured_body_mass(doc: &Document, state: &ModelState, b: &solidcraft_doc::ModelBody) -> Result<Option<BodyMass>> {
     if !b.is_closed() {
         return Ok(None);
     }
-    let Some(mut moments) = crate::mass_properties(&b.body)? else {
+    let Some(mut moments) = crate::inertia_properties(&b.body)? else {
         return Err(IoError::Invalid("inertia mesh does not close".into()));
     };
     let (volume, centroid) =
