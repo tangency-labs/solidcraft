@@ -2760,6 +2760,242 @@ fn meet_lines(sk: &mut Sketch, p: &Value, cmd: &str) -> Result<()> {
     Ok(())
 }
 
+/// Interior parameter of `pt` on bounded line or arc `sh` (strictly away from both ends).
+fn interior_param(sh: &Shape, pt: Vec2) -> Option<f64> {
+    let t = on_bounded(sh, pt)?;
+    let (t0, t1) = sh.range();
+    if t <= t0 || t >= t1 {
+        return None;
+    }
+    let on = sh.point(t);
+    if on.dist(sh.point(t0)) <= BREAK_GAP || on.dist(sh.point(t1)) <= BREAK_GAP {
+        return None;
+    }
+    Some(t)
+}
+
+/// Whether curve `c` is an editable line or arc that can be split or trimmed at a corner.
+fn editable_line_or_arc(sk: &Sketch, c: usize) -> Option<(usize, usize)> {
+    if sk.is_linked_curve(c) || sk.is_ellipse_axis(c) {
+        return None;
+    }
+    let curve = sk.curves.get(c)?;
+    if curve.infinite || sk.offset_distance(&curve.id).is_some() {
+        return None;
+    }
+    match curve.kind {
+        CurveKind::Line { a, b } | CurveKind::Arc { a, b, .. } => Some((a, b)),
+        _ => None,
+    }
+}
+
+/// Arc or line lengths of the two pieces of `sh` on either side of parameter `t`.
+fn split_piece_lengths(sh: &Shape, t: f64) -> (f64, f64) {
+    let (t0, t1) = sh.range();
+    match *sh {
+        Shape::Line { a, b } => {
+            let len = a.dist(b);
+            ((t - t0) * len, (t1 - t) * len)
+        }
+        Shape::Round { r, .. } => ((t - t0) * r, (t1 - t) * r),
+    }
+}
+
+/// Whether endpoint `e` of curve `ci` is attached to another curve or pinned in place.
+fn end_attached(sk: &Sketch, ci: usize, e: usize) -> bool {
+    e == 0
+        || sk.curves.iter().enumerate().any(|(i, c)| i != ci && c.kind.uses(e))
+        || sk.points.get(e).is_some_and(|q| q.fixed || q.exprs.is_some() || q.link.is_some())
+}
+
+/// Whether the non-filleted side of `ci` past `t` is a free overhang that can be discarded cleanly.
+fn other_piece_is_free_overhang(sk: &Sketch, ci: usize, sh: &Shape, t: f64, keep_first: bool) -> bool {
+    let Some((end0, end1)) = editable_line_or_arc(sk, ci) else { return false };
+    let other_end = if keep_first { end1 } else { end0 };
+    if end_attached(sk, ci, other_end) {
+        return false;
+    }
+    if sk.constraints.iter().any(|k| !k.driven && k.kind.refers_to_point(other_end)) {
+        return false;
+    }
+    let at_t = sh.point(t);
+    for (_, pos) in boundary_points(sk, ci) {
+        if pos.dist(at_t) <= BREAK_GAP {
+            continue;
+        }
+        if let Some(pt) = on_bounded(sh, pos)
+            && (pt < t) != keep_first
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Pick which side of `ci` (piece 0 before `t`, or piece 1 after `t`) forms the corner to round:
+/// an attached side wins over a free overhang, otherwise the longer piece wins; `far_end` flips it.
+fn choose_keep_first(sk: &Sketch, ci: usize, sh: &Shape, t: f64, far_end: bool) -> bool {
+    let Some((end0, end1)) = editable_line_or_arc(sk, ci) else { return !far_end };
+    let (att0, att1) = (end_attached(sk, ci, end0), end_attached(sk, ci, end1));
+    let (len0, len1) = split_piece_lengths(sh, t);
+    let default_first = match (att0, att1) {
+        (true, false) => true,
+        (false, true) => false,
+        _ => len0 >= len1,
+    };
+    if far_end { !default_first } else { default_first }
+}
+
+/// Split curve `ci` at interior parameter `t`, keeping the chosen side on `ci` (so it retains its
+/// curve id and radius constraints) and ending it on `shared_end` (or on the new split point).
+/// Discards the other piece when it is a free overhang; otherwise keeps it attached to the corner.
+/// Returns the corner point's index after any cleanup.
+fn split_or_trim_at(sk: &mut Sketch, ci: usize, t: f64, shared_end: Option<usize>, keep_first: bool, cmd: &str) -> Result<usize> {
+    let sh = sk.shape(ci).ok_or_else(|| bad(cmd, "curve"))?;
+    let discard_other = other_piece_is_free_overhang(sk, ci, &sh, t, keep_first);
+    let is_line = matches!(sk.curves.get(ci).map(|c| &c.kind), Some(CurveKind::Line { .. }));
+    loosen_along(sk, ci);
+    release_extent(sk, ci);
+    let tangencies = endpoint_tangencies(sk, ci);
+    let (pieces, pts) = split_at(sk, ci, &[t], cmd)?;
+    let second = pieces.get(1).copied().ok_or_else(|| bad(cmd, "curve"))?;
+    let mid = pts.first().copied().ok_or_else(|| bad(cmd, "point"))?;
+    if !keep_first {
+        let ka = sk.curves.get(ci).map(|c| c.kind.clone());
+        let kb = sk.curves.get(second).map(|c| c.kind.clone());
+        if let (Some(ka), Some(kb)) = (ka, kb) {
+            if let Some(c) = sk.curves.get_mut(ci) {
+                c.kind = kb;
+            }
+            if let Some(c) = sk.curves.get_mut(second) {
+                c.kind = ka;
+            }
+        }
+    }
+    rebind_endpoint_tangencies(sk, ci, &pieces, &tangencies);
+    let corner_pt = if let Some(q) = shared_end {
+        for &piece in &pieces {
+            if let Some(c) = sk.curves.get_mut(piece) {
+                c.kind.map_points(&|x| if x == mid { q } else { x });
+            }
+        }
+        sk.remove_points(&[mid]);
+        q
+    } else {
+        mid
+    };
+    let corner_id = sk.points.get(corner_pt).map(|pt| pt.id.clone()).unwrap_or_default();
+    if discard_other {
+        rebind_attached_points(sk, ci, &[ci]);
+        sk.remove_curves(&[second]);
+    } else {
+        rebind_attached_points(sk, ci, &pieces);
+        if is_line {
+            tie(sk, &pieces)?;
+        }
+    }
+    Ok(sk.resolve_point(&corner_id).unwrap_or(corner_pt))
+}
+
+/// Bring a line or arc that ends on another line or arc's middle (a T-junction left by Trim,
+/// #28556), or an arc crossing another line or arc, to a shared corner point so `fillet_corner` /
+/// `round_corner` can round it. Returns the two curve ids naming the corner when it split or
+/// trimmed a curve.
+fn meet_touching_or_crossing(sk: &mut Sketch, p: &Value, far_end: bool, cmd: &str) -> Result<Option<(String, String)>> {
+    if let Some(r) = str_(p, "point") {
+        let Some(q) = sk.resolve_point(r) else { return Ok(None) };
+        let Some(pq) = sk.point(q) else { return Ok(None) };
+        let sides = corner_sides(sk, q);
+        let [stem] = sides[..] else { return Ok(None) };
+        if editable_line_or_arc(sk, stem).is_none() {
+            return Ok(None);
+        }
+        let mut hits: Vec<(usize, f64)> = (0..sk.curves.len())
+            .filter(|&c| c != stem && editable_line_or_arc(sk, c).is_some())
+            .filter_map(|c| Some((c, interior_param(&sk.shape(c)?, pq)?)))
+            .collect();
+        if hits.len() > 1 {
+            let solid: Vec<_> = hits.iter().copied().filter(|(c, _)| sk.curves.get(*c).is_some_and(|cv| !cv.construction)).collect();
+            if !solid.is_empty() {
+                hits = solid;
+            }
+        }
+        if hits.len() > 1 {
+            let pinned: Vec<_> = hits
+                .iter()
+                .copied()
+                .filter(|(c, _)| {
+                    sk.constraints.iter().any(|k| !k.driven && matches!(k.kind, ConstraintKind::PointOnCurve { p: x, c: y } if x == q && y == *c))
+                })
+                .collect();
+            if !pinned.is_empty() {
+                hits = pinned;
+            }
+        }
+        let [(bar, t_bar)] = hits[..] else { return Ok(None) };
+        let stem_id = sk.curves.get(stem).map(|c| c.id.clone()).unwrap_or_default();
+        let bar_id = sk.curves.get(bar).map(|c| c.id.clone()).unwrap_or_default();
+        super::sketch_group::refuse_members(sk, std::slice::from_ref(&bar_id), cmd)?;
+        let Some(sh_bar) = sk.shape(bar) else { return Ok(None) };
+        let keep_first = choose_keep_first(sk, bar, &sh_bar, t_bar, far_end);
+        split_or_trim_at(sk, bar, t_bar, Some(q), keep_first, cmd)?;
+        return Ok(Some((stem_id, bar_id)));
+    }
+
+    let (Some(id_a), Some(id_b)) = (str_(p, "a"), str_(p, "b")) else { return Ok(None) };
+    let (Some(ca), Some(cb)) = (sk.curve_index(id_a), sk.curve_index(id_b)) else { return Ok(None) };
+    if ca == cb {
+        return Ok(None);
+    }
+    let (Some((a0, a1)), Some((b0, b1))) = (editable_line_or_arc(sk, ca), editable_line_or_arc(sk, cb)) else { return Ok(None) };
+    if [a0, a1].iter().any(|e| *e == b0 || *e == b1) {
+        return Ok(None);
+    }
+    let (Some(sa), Some(sb)) = (sk.shape(ca), sk.shape(cb)) else { return Ok(None) };
+    let both_lines = matches!(sk.curves.get(ca).map(|c| &c.kind), Some(CurveKind::Line { .. }))
+        && matches!(sk.curves.get(cb).map(|c| &c.kind), Some(CurveKind::Line { .. }));
+
+    // Case 1: T-junction — an end of one curve lies on the interior of the other.
+    let end_on = |ends: [usize; 2], target_shape: &Shape| -> Option<(usize, f64)> {
+        ends.into_iter().find_map(|e| Some((e, interior_param(target_shape, sk.point(e)?)?)))
+    };
+    let junction = end_on([a0, a1], &sb).map(|(q, t)| (cb, q, t)).or_else(|| end_on([b0, b1], &sa).map(|(q, t)| (ca, q, t)));
+    if let Some((bar, q, t_bar)) = junction {
+        let Some(sh_bar) = sk.shape(bar) else { return Ok(None) };
+        let keep_first = choose_keep_first(sk, bar, &sh_bar, t_bar, far_end);
+        // For two lines with a free overhang, leave `meet_lines` in charge so length-held refusals
+        // and messages stay unchanged.
+        if both_lines && other_piece_is_free_overhang(sk, bar, &sh_bar, t_bar, keep_first) {
+            return Ok(None);
+        }
+        split_or_trim_at(sk, bar, t_bar, Some(q), keep_first, cmd)?;
+        return Ok(Some((id_a.to_string(), id_b.to_string())));
+    }
+
+    // Case 2: an arc crossing another line or arc in both curves' interiors.
+    if both_lines {
+        return Ok(None);
+    }
+    let mut hits: Vec<(Vec2, f64, f64)> = Vec::new();
+    for x in intersections_within(&sa, &sb, TOL * 10.0) {
+        if let (Some(ta), Some(tb)) = (interior_param(&sa, x), interior_param(&sb, x))
+            && !hits.iter().any(|(o, _, _)| o.dist(x) <= BREAK_GAP)
+        {
+            hits.push((x, ta, tb));
+        }
+    }
+    if hits.is_empty() {
+        return Ok(None);
+    }
+    let (_, ta, tb) = if far_end && hits.len() > 1 { hits[1] } else { hits[0] };
+    let keep_a = choose_keep_first(sk, ca, &sa, ta, false);
+    let keep_b = choose_keep_first(sk, cb, &sb, tb, false);
+    let q = split_or_trim_at(sk, ca, ta, None, keep_a, cmd)?;
+    let cb = sk.curve_index(id_b).ok_or_else(|| bad(cmd, "curve"))?;
+    split_or_trim_at(sk, cb, tb, Some(q), keep_b, cmd)?;
+    Ok(Some((id_a.to_string(), id_b.to_string())))
+}
+
 /// What a curve is called in a message about a corner's sides.
 fn kind_name(c: &Curve) -> &'static str {
     match c.kind {
@@ -3236,7 +3472,12 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         // The arcs by id: a fillet that takes a whole line removes it, which renumbers the curves.
         let (mut arcs, mut cons, mut kept): (Vec<String>, _, _) = (Vec::new(), Vec::new(), Vec::new());
         for q in &corners {
-            let (arc, mut c, k) = fillet_corner(sk, q, r, cmd)?;
+            let entry_far_end = match str_(q, "end") {
+                Some("end") => true,
+                Some("start") => false,
+                _ => far_end,
+            };
+            let (arc, mut c, k) = fillet_corner(sk, q, r, entry_far_end, cmd)?;
             kept.push(k);
             // One radius for them all: the first carries the dimension, the rest are equal to it.
             match arcs.first().and_then(|first| sk.curve_index(first)) {
@@ -3437,7 +3678,7 @@ fn spent_line_support(sk: &mut Sketch, line: usize, cmd: &str) -> Result<usize> 
 
 /// Round one corner (`point` or `a`, `b`) with an arc of radius `r` tangent to both curves:
 /// the arc, the tangent constraints and what became of the corner point.
-fn fillet_corner(sk: &mut Sketch, p: &Value, r: f64, cmd: &str) -> Result<(usize, Vec<String>, CornerKept)> {
+fn fillet_corner(sk: &mut Sketch, p: &Value, r: f64, far_end: bool, cmd: &str) -> Result<(usize, Vec<String>, CornerKept)> {
     // Nested so this direction test stays on `fillet_corner`'s existing geometry site.
     fn end_direction(sk: &Sketch, curve: usize, at: usize) -> Option<Vec2> {
         match sk.curves.get(curve)?.kind {
@@ -3478,6 +3719,8 @@ fn fillet_corner(sk: &mut Sketch, p: &Value, r: f64, cmd: &str) -> Result<(usize
     refuse_infinite_corner(sk, p, cmd)?;
     refuse_offset_corner(sk, p, cmd)?;
     weld_corner(sk, p);
+    let resolved = meet_touching_or_crossing(sk, p, far_end, cmd)?.map(|(a, b)| json!({ "a": a, "b": b }));
+    let p = resolved.as_ref().unwrap_or(p);
     meet_lines(sk, p, cmd)?;
     let (la, lb, c, fa, fb) = match corner(sk, p, cmd) {
         Ok(x) => x,
