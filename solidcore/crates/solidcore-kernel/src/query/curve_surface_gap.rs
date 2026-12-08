@@ -7552,6 +7552,22 @@ fn bound_trim_pair(
                 return finish(memo_key, TrimBoundOutcome::Proved(bound));
             }
         }
+        // (a structured bound above `enough`, for a caller that takes the bound itself (`over`
+        // infinite: `keep_trim_covered` raises an edge's tolerance to it): where the bound is
+        // within [`CLOSE_RELATIVE`] of the gap at an end of the range, it is the answer. The
+        // bisection's answer is at least that end value (every piece's bound is at least its
+        // end values, and its first and last pieces hold the range's ends, where `ψ` is fixed),
+        // and it closes its pieces at the same relative cut, so cutting the trim gives no
+        // tighter bound than this one by more than that cut. A trim on a plane a boolean refit
+        // 9e-5 off its edge (the showcase's GlandThread groove) took 684 pieces and 15 ms to
+        // reach its end value plus 4e-11, which the control points give at once.)
+        if over == f64::INFINITY {
+            if let Some(bound) = structured.filter(|&b| b > enough) {
+                if structured_meets_an_end(cn, wn, net, range, bound, enough)? {
+                    return finish(memo_key, TrimBoundOutcome::Proved(bound));
+                }
+            }
+        }
     }
     if fitted {
         k.work_counters.add_fitted_trim_bisection();
@@ -7859,6 +7875,35 @@ fn bound_trim_pair(
         None => TrimBoundOutcome::Unproved,
     };
     finish(memo_key, outcome)
+}
+
+/// Whether the structured bound `bound` (above `enough`) of the pair `cn`, `wn` on `net` over
+/// `range` is within [`CLOSE_RELATIVE`] of the larger of its gaps at the range's two ends
+/// ([`end_value`], each rounded up), and that end gap is above `enough` too: then no bisection
+/// of the pair proves a bound smaller than the end gap ([`bound_trim_pair`]), and none stops on
+/// its budget (that holds only while every end value seen is at most `enough`). `false` where
+/// an end value is not enclosed.
+///
+/// # Errors
+///
+/// Those of [`end_value`].
+fn structured_meets_an_end(
+    cn: &NurbsCurve,
+    wn: &NurbsCurve,
+    net: &NetSurface,
+    [lo, hi]: [f64; 2],
+    bound: f64,
+    enough: f64,
+) -> Result<bool> {
+    let mut end = f64::NEG_INFINITY;
+    for t in [lo, hi] {
+        let Some(g) = end_value(cn, wn, net, t)? else {
+            return Ok(false);
+        };
+        end = end.max(g);
+    }
+    let reach = (Ivl::from(end) * (Ivl::from(1.0) + Ivl::from(CLOSE_RELATIVE))).lo;
+    Ok(end > enough && bound <= reach)
 }
 
 /// Not upstream (WR-450, #18923): [`trim_image_gap_bound`] for an edge curve that is a curve
@@ -11253,6 +11298,91 @@ mod tests {
             planes >= 2 && sides >= 2,
             "{planes} cap and {sides} side trims structured"
         );
+    }
+
+    /// A circle lifted `2e-5` off its plane cap is that far from its trim everywhere, above
+    /// `enough = 1e-5`. For a caller that takes the bound itself (`over` infinite) the
+    /// control points' bound is the answer at once: it is within [`CLOSE_RELATIVE`] of the gap
+    /// at the trim's ends, the least any bisection proves. A caller with a finite `over`
+    /// still gets the bisection's answer, and the bisection alone is no tighter than the
+    /// relative cut.
+    #[test]
+    fn a_structured_bound_at_its_end_gap_above_enough_is_the_answer() {
+        use crate::surface::surface::SurfaceKind;
+        let (k, trims) = cylinder_trims();
+        let lift = 2e-5;
+        let mut caps = 0;
+        for (s, curve, trim, range) in &trims {
+            if !matches!(s.kind(), SurfaceKind::Plane(_))
+                || !matches!(curve.kind(), crate::curve::curve::CurveKind::Ellipse(_))
+            {
+                continue;
+            }
+            let (cn, wn, net) = trim_data(&k, s, curve, trim, *range);
+            if structured_trim_gap_bound(&cn, &wn, &net, *range).is_none() {
+                continue;
+            }
+            let off = Curve::from(moved(&cn, lift));
+            let at_once = structured_trim_image_gap_bound(&k, s, &off, trim, *range)
+                .unwrap()
+                .unwrap();
+            assert!(
+                at_once >= lift && at_once <= lift * (1.0 + 1e-6),
+                "{at_once:e}"
+            );
+            let before = k.work_counters.fitted_trim_bisections();
+            let taken = trim_image_gap_bound_within_any(
+                &k,
+                s,
+                &off,
+                trim,
+                *range,
+                1e-8,
+                [1e-5, f64::INFINITY],
+                Some(64),
+            )
+            .unwrap();
+            assert_eq!(taken, Some(at_once));
+            assert_eq!(
+                k.work_counters.fitted_trim_bisections(),
+                before,
+                "no bisection"
+            );
+            let capped = trim_image_gap_bound_within_any(
+                &k,
+                s,
+                &off,
+                trim,
+                *range,
+                1e-8,
+                [1e-5, 1e-3],
+                Some(64),
+            )
+            .unwrap();
+            assert!(
+                k.work_counters.fitted_trim_bisections() > before,
+                "bisected"
+            );
+            let bisected = trim_image_gap_bound_within(
+                &k,
+                s,
+                &off,
+                trim,
+                *range,
+                1e-8,
+                [f64::NEG_INFINITY, f64::INFINITY],
+                None,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(capped.is_some_and(|g| g >= lift), "{capped:?}");
+            assert!(
+                at_once <= bisected * (1.0 + CLOSE_RELATIVE),
+                "{at_once:e} against {bisected:e}"
+            );
+            caps += 1;
+        }
+        assert!(caps >= 2, "{caps} cap trims");
     }
 
     /// The cap on a structured trim's answer on `s`: `1e-9` off a cone, and on the full-turn
