@@ -83,6 +83,12 @@ impl Family {
         }
     }
 
+    /// The family a saved tag names `name`.
+    #[must_use]
+    pub fn named(name: &str) -> Option<Family> {
+        Family::ALL.into_iter().find(|f| f.name() == name)
+    }
+
     const fn bit(self) -> u8 {
         1 << self as u8
     }
@@ -145,6 +151,21 @@ pub fn tag(used: Used) -> Vec<(&'static str, u32)> {
     used.families().map(|f| (f.name(), version(f))).collect()
 }
 
+/// The families a saved tag names, when every number in it is this build's: a result this build
+/// makes the same. `None` when a family is not this build's number or not known to it.
+#[must_use]
+pub fn from_tag<'a>(tag: impl IntoIterator<Item = (&'a str, u64)>) -> Option<Used> {
+    let mut used = 0;
+    for (name, number) in tag {
+        let family = Family::named(name)?;
+        if u64::from(version(family)) != number {
+            return None;
+        }
+        used |= family.bit();
+    }
+    Some(Used(used))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,5 +188,17 @@ mod tests {
         assert_eq!(used.families().collect::<Vec<_>>(), vec![Family::Boolean, Family::Blend]);
         assert_eq!(tag(used), vec![("boolean", 1), ("blend", 1)]);
         assert!(take_used().is_empty());
+    }
+
+    #[test]
+    fn a_tag_holds_only_with_this_builds_numbers() {
+        let _ = take_used();
+        mark(OpKind::Shell);
+        let used = take_used();
+        let saved: Vec<(&str, u64)> = tag(used).into_iter().map(|(f, v)| (f, u64::from(v))).collect();
+        assert_eq!(from_tag(saved.iter().copied()), Some(used));
+        assert_eq!(from_tag([("offset", u64::from(version(Family::Offset)) + 1)]), None, "another number");
+        assert_eq!(from_tag([("warp", 1)]), None, "a family this build does not know");
+        assert_eq!(from_tag([]), Some(Used::default()));
     }
 }
