@@ -582,7 +582,8 @@ pub fn write_pmi(
         if let Some(fit) = &d.fit {
             let letters = !fit.deviation.is_empty() && fit.deviation.len() <= 2 && fit.deviation.chars().all(|c| c.is_ascii_alphabetic());
             let one_case = fit.deviation == fit.deviation.to_ascii_uppercase() || fit.deviation == fit.deviation.to_ascii_lowercase();
-            let grade = !fit.grade.is_empty() && fit.grade.len() <= 2 && fit.grade.chars().all(|c| c.is_ascii_digit());
+            // ISO 286-1 grades: IT01, IT0 and IT1 to IT18.
+            let grade = fit.grade == "01" || fit.grade.parse::<u8>().is_ok_and(|g| g <= 18 && fit.grade == g.to_string());
             if !(letters && one_case && grade) {
                 return Err(invalid(format!("`{}{}` is not an ISO 286 tolerance class", fit.deviation, fit.grade)));
             }

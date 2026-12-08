@@ -842,11 +842,13 @@ mod tests {
             .collect();
         assert_eq!(locations, [vec!["theoretical".to_owned()], vec!["auxiliary".to_owned()]]);
         assert_eq!(crate::step_import(&text).unwrap().bodies.len(), 2);
-        let refused: [(&str, &dyn Fn(&mut StepPmi)); 4] = [
+        let refused: [(&str, &dyn Fn(&mut StepPmi)); 6] = [
             ("basic with a tolerance", &|p| p.dimensions[1].deviations = Some([0.1, -0.1])),
             ("fit and deviations", &|p| p.dimensions[0].deviations = Some([0.1, -0.1])),
             ("not a class", &|p| p.dimensions[0].fit = Some(PmiFit { deviation: "H".into(), grade: "x".into() })),
             ("mixed case", &|p| p.dimensions[0].fit = Some(PmiFit { deviation: "Js".into(), grade: "6".into() })),
+            ("grade past 18", &|p| p.dimensions[0].fit = Some(PmiFit { deviation: "H".into(), grade: "19".into() })),
+            ("grade with a leading zero", &|p| p.dimensions[0].fit = Some(PmiFit { deviation: "H".into(), grade: "07".into() })),
         ];
         for (what, edit) in refused {
             let result = dimension_export(|p| {
