@@ -793,17 +793,16 @@ pub fn assistants(env: &Env, exe: &str) -> Vec<Assistant> {
 }
 
 /// Add (or refresh) the `solidcraft` entry in one assistant's file, as [`assistants`] found it.
-/// The result line names what changed.
-pub fn connect(env: &Env, exe: &str, client: &str, file: &Path) -> Result<String, String> {
+pub fn connect(env: &Env, exe: &str, client: &str, file: &Path) -> Result<(), String> {
     let t = detect(env, Some(client)).into_iter().find(|t| t.file == file).ok_or_else(|| format!("{client}: not found on this machine"))?;
-    configure_file(&t, exe, false, false, Mode::Add).map(|(m, _)| m)
+    configure_file(&t, exe, false, false, Mode::Add).map(|_| ())
 }
 
 /// The server entry to paste into an assistant [`assistants`] does not know, in the
 /// `mcpServers` form most of them read.
 pub fn snippet(exe: &str) -> String {
-    let (name, args) = ("solidcraft", ["mcp"]);
-    serde_json::to_string_pretty(&json!({"mcpServers": {name: Shape::McpServers.entry(exe, &args)}})).unwrap_or_default()
+    let exe = serde_json::to_string(exe).unwrap_or_default();
+    format!("{{\n  \"mcpServers\": {{\n    \"solidcraft\": {{ \"command\": {exe}, \"args\": [\"mcp\"] }}\n  }}\n}}\n")
 }
 
 /// What a quiet run did: the clients that got a new entry, and the ones that took one out.
