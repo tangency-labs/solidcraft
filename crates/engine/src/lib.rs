@@ -2067,7 +2067,7 @@ fn collect_doc_import_payloads(
             if let Some(records) = records
                 && seen_records.insert(Arc::as_ptr(records.as_arc()) as usize)
             {
-                let bytes = records.digest().map_or(0, |d| d.bytes);
+                let bytes = solidcraft_kernel::records_digest(records).map_or(0, |d| d.bytes);
                 added = added.saturating_add(bytes);
             }
         }

@@ -857,7 +857,7 @@ pub fn usd_import_feature(bytes: &[u8], file: &str, names: StepNames) -> Result<
 /// the one cadmpeg detects in the contents, not the file's name.
 fn records_import_feature(read: RecordsRead, file: &str, names: StepNames) -> Result<StepFeature> {
     let RecordsRead { records, warnings: decode_warnings, freecad, preprocessor, description } = read;
-    design::check_step_importable_bytes(records.digest()?.bytes)?;
+    design::check_step_importable_bytes(solidcraft_kernel::records_digest(&records)?.bytes)?;
     let mut imp = solidcraft_kernel::records_import_shared(&records)?;
     // The rest of a STEP header, which the records do not keep, as a STEP import has it: with the
     // program (the records' `system`) it says whether the file has Y up. A copy, so the shared
@@ -911,7 +911,7 @@ fn records_import_feature(read: RecordsRead, file: &str, names: StepNames) -> Re
 pub fn native_records_import_feature(design_name: &str, bodies: &[solidcraft_kernel::NativeRecordBody<'_>], file: &str) -> Result<StepFeature> {
     let _span = solidcraft_profile::span("import", "native_records_import_feature");
     let (records, imp) = solidcraft_kernel::records_from_bodies(design_name, bodies)?;
-    design::check_step_importable_bytes(records.digest()?.bytes)?;
+    design::check_step_importable_bytes(solidcraft_kernel::records_digest(&records)?.bytes)?;
     if imp.bodies.is_empty() {
         return Err(IoError::Invalid(format!("{file}: no bodies could be made of this file")));
     }

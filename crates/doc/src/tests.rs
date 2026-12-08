@@ -6972,7 +6972,7 @@ fn shared_records_in_feature_import_wire_format_digest_and_ptr_eq() {
 
     // Streaming SHA-256 matches `config::payload_digest(&records_text(&raw))` bit-for-bit.
     let text = solidcraft_kernel::records_text(&raw).unwrap();
-    assert_eq!(shared.digest().unwrap().sha256, crate::config::payload_digest(&text));
+    assert_eq!(solidcraft_kernel::records_digest(&shared).unwrap().sha256, crate::config::payload_digest(&text));
 
     // Wire format inside `FeatureKind::Import` is identical to raw `ImportRecords` JSON.
     let kind = FeatureKind::Import {

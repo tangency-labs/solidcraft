@@ -2,13 +2,14 @@
 //! import's report carries no run ([`ImportChecks::default`]): nothing to check, nothing found,
 //! nothing healed. The tests' runs (an ended run with what it found, a run its caller ends) are
 //! kept as a kernel keeps them, so a window's handling of a run reads the same in this build.
-//! Reading a STEP file is refused: only a kernel makes its bodies.
+//! Reading a STEP file or an import kept as records is refused: only a kernel makes its bodies.
 // The refused reads answer without reading their arguments.
 #![allow(unused_variables)]
 
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use solidcraft_kernel_api::import::{ImportCheckProgress, ImportCheckRun, ImportIssue};
+use solidcraft_kernel_api::import_records::{ImportRecords, RecordsDigest, SharedRecords};
 
 use crate::{Body, KernelError, Result, StepImport};
 
@@ -230,4 +231,63 @@ pub fn step_import_selection_shared(text: &str, body_index: Option<usize>) -> Re
 /// Always: no kernel.
 pub fn step_import_shared_with_workers(text: &str, workers: usize) -> Result<Arc<StepImport>> {
     unread("STEP import")
+}
+
+/// One body packaged directly as an import record, over the stub's body.
+pub type NativeRecordBody<'a> = solidcraft_kernel_api::import_records::NativeRecordBody<'a, Body>;
+
+/// The records' digest: refused. A kernel computes it from the records' serialised form.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn records_digest(records: &ImportRecords) -> Result<&RecordsDigest> {
+    unread("import records digest")
+}
+
+/// The records' serialised form: refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn records_text(records: &ImportRecords) -> Result<String> {
+    unread("import records")
+}
+
+/// The bodies an import kept as records makes: refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn records_import(records: &ImportRecords) -> Result<StepImport> {
+    unread("records import")
+}
+
+/// [`records_import`], shared: refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn records_import_shared(records: &ImportRecords) -> Result<Arc<StepImport>> {
+    unread("records import")
+}
+
+/// [`records_import_shared`] on `workers` threads: refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn records_import_shared_with_workers(records: &ImportRecords, workers: usize) -> Result<Arc<StepImport>> {
+    unread("records import")
+}
+
+/// Records and their import made from evaluated bodies: refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> Result<(SharedRecords, Arc<StepImport>)> {
+    unread("records import")
+}
+
+/// `records` with `notes` added to their warnings, and their import: refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn records_noted(records: ImportRecords, imp: &StepImport, notes: Vec<String>) -> Result<(ImportRecords, Arc<StepImport>)> {
+    unread("records import")
 }

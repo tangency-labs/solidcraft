@@ -47,8 +47,9 @@ pub use stub::hlr;
 /// The stub build's check of an import's parts and its heals, under the solidcore build's names.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::import::{
-    HealedBody, ImportChecks, ImportHeals, step_import, step_import_selection_shared, step_import_shared, step_import_shared_with_workers,
-    step_import_unchecked,
+    HealedBody, ImportChecks, ImportHeals, NativeRecordBody, records_digest, records_from_bodies, records_import, records_import_shared,
+    records_import_shared_with_workers, records_noted, records_text, step_import, step_import_selection_shared, step_import_shared,
+    step_import_shared_with_workers, step_import_unchecked,
 };
 /// The stub build's analytic surfaces of a record's faces, as `solidcraft_kernel::offset`.
 #[cfg(not(feature = "solidcore"))]
@@ -123,6 +124,8 @@ pub use solidcraft_kernel_api::{ChamferSide, Construction, Continuity, DraftCorn
 pub use solidcraft_kernel_api::{DomeRefusal, DomeShape};
 /// What a file import brought in and its warnings, as values (kernel-api's), in every build.
 pub use solidcraft_kernel_api::{ImportCheckProgress, ImportCheckStage, ImportIssue, IssueKind, LeftOut, StepMetadata, StepNode};
+/// An import kept as records, its bodies and the cache of its digest, as values, in every build.
+pub use solidcraft_kernel_api::{ImportRecords, RecordBody, RecordMesh, RecordsDigest, SharedRecords};
 /// What an import made of the file's parts, over this build's check of them.
 pub type ImportReport = solidcraft_kernel_api::import::ImportReport<ImportChecks>;
 /// What a STEP import read, over this build's body and check of the parts.

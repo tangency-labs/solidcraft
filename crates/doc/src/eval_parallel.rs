@@ -269,7 +269,7 @@ pub(super) fn prefetch_imports(
                 if kernel::watch::cancelled() {
                     return None;
                 }
-                let digest = records.digest().ok()?.sha256.clone();
+                let digest = solidcraft_kernel::records_digest(records).ok()?.sha256.clone();
                 Some((imp, digest))
             }
         }
