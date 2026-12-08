@@ -1,22 +1,32 @@
-//! The Detail View tool (Drawing › Layout › Views › Detail View): three clicks on the sheet. The
-//! first, inside a view, is the centre of the region; the region follows the pointer, a circle
-//! through it (or a rectangle with a corner on it), and the second click fixes it; the detail, at
-//! twice its parent's scale, follows the pointer, and the third click places it there
-//! (`drawing.view.detail`). The right panel chooses Circle or Rectangle and says what the next
-//! click does. Esc, like every tool's, puts the tool away; nothing is made until the last click.
+//! The Detail View tool (Drawing › Layout › Views › Detail View) and a detail view's card (#25423).
+//! The tool is three clicks on the sheet. The first, inside a view, is the centre of the region;
+//! the region follows the pointer, a circle through it (or a rectangle with a corner on it), and
+//! the second click fixes it; the detail, at twice its parent's scale, follows the pointer, and the
+//! third click places it there (`drawing.view.detail`). Its card chooses Circle or Rectangle and
+//! says what the next click does; Finish, Cancel and Esc put the tool away, and nothing is made
+//! until the last click. The new view's card then opens, as editing a detail view opens it: the
+//! region's shape, centre and size on the parent's plane and its border, with Cancel, Apply and OK
+//! (D08), one undo step for each Apply or OK. View settings… opens Edit View for the view's other
+//! settings.
 
 use cad_values::Vec2;
 use egui::{Pos2, Stroke};
 use serde_json::json;
+use solidcraft_engine::doc::drawing::view::{DetailBoundary, ViewKind};
 use solidcraft_engine::doc::ids;
 use solidcraft_engine::drawing_scene::SheetObject;
 use solidcraft_engine::geom::paper::ObjectKind;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_theme::Tokens;
 
+use super::panels::Tool;
+use super::tool_card::{self, Card};
 use crate::SolveApp;
+use crate::dialogs::tool_body::ToolBody;
 use crate::drawing_sheet_page::OnScreen;
-use crate::ui_kit;
+use crate::tool_form::host::{SecondaryAction, ToolActions};
+use crate::tool_form::{Control, Field};
+use crate::ui_kit::Action;
 
 /// What the tool has so far, kept while it is in hand.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -30,6 +40,11 @@ pub(crate) struct Draft {
     /// The sheet the clicks are on: another sheet shown starts the tool again.
     pub(crate) sheet: Option<u64>,
 }
+
+/// The card's key: its window, its remembered drag and its scenario handles.
+const CARD: &str = "drawing:detail";
+/// The shape icons, in the order of [`shape_field`]'s choices: Circle, Rectangle.
+const SHAPE_ICONS: [&str; 2] = ["drawing_detail_circle", "drawing_detail_rect"];
 
 fn tr(id: &'static str) -> &'static str {
     solidcraft_ui_text::tr_by_id(id)
@@ -83,7 +98,8 @@ pub(crate) fn follow_sheet(app: &mut SolveApp, sheet: u64) {
     }
 }
 
-/// The tool on the sheet, the pointer at `point`: its preview, and what a click does.
+/// The tool on the sheet, the pointer at `point`: its preview, and what a click does. The last
+/// click opens the new view's card.
 pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen, objects: &[SheetObject], sheet: u64, point: Vec2, clicked: bool) {
     follow_sheet(app, sheet);
     let mut draft = app.drawing_workspace.detail.unwrap_or_default();
@@ -109,9 +125,9 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
             outline(painter, at, draft.rectangle, point, half * 2.0);
             if clicked {
                 match app.run("drawing.view.detail", params(parent, draft.rectangle, centre, half, point)) {
-                    Ok(_) => {
-                        app.drawing_workspace.detail = None;
+                    Ok(made) => {
                         super::close_panel(app);
+                        app.drawing_workspace.options = made["view"].as_str().and_then(ids::decode).map(|view| Tool::Detail(Some(view)));
                         return;
                     }
                     Err(error) => app.set_status(error, true),
@@ -122,31 +138,189 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
     app.drawing_workspace.detail = Some(draft);
 }
 
-/// The right panel: the region's shape, and what the next click does. True when it closes.
-pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
-    let mut draft = app.drawing_workspace.detail.unwrap_or_default();
-    let cancel = super::inset(ui, |ui| {
-        let mut shape = usize::from(draft.rectangle);
-        let options = [tr!("ui.drawing_detail.circle"), tr!("ui.drawing_detail.rectangle")];
-        ui_kit::choice_row(ui, tr!("ui.drawing_detail.shape"), "drawing:detail:shape", &mut shape, &options);
-        // The shape changes the region still being drawn, never one already fixed.
-        if draft.half.is_none() {
-            draft.rectangle = shape == 1;
-        }
-        let step = match (draft.centre, draft.half) {
-            (None, _) => "ui.drawing_detail.step_centre",
-            (Some(_), None) => "ui.drawing_detail.step_size",
-            (Some(_), Some(_)) => "ui.drawing_detail.step_place",
-        };
-        ui_kit::text(ui, tr(step), ui_kit::Text::Note(step));
-        ui.separator();
-        ui_kit::button(ui, tr!("ui.cancel"), ui_kit::Button::Normal).clicked()
-    });
-    app.drawing_workspace.detail = Some(draft);
-    if cancel {
-        app.drawing_workspace.detail = None;
+/// Whether `view` is a detail view of the open drawing.
+pub(super) fn is_detail(app: &SolveApp, view: u64) -> bool {
+    saved(app, view).is_some()
+}
+
+/// Detail view `view`'s region and border as saved; none when it is gone or isn't a detail view.
+fn saved(app: &SolveApp, view: u64) -> Option<(DetailBoundary, bool)> {
+    match app.session.drawing("drawing.inspect").ok()?.view(view)?.kind {
+        ViewKind::Detail { boundary, border, .. } => Some((boundary, border)),
+        _ => None,
     }
-    cancel
+}
+
+/// The region's shape as icons: Circle, then Rectangle.
+fn shape_field(selected: &mut usize) -> Field<'_> {
+    const LABELS: [&str; 2] = ["ui.drawing_detail.circle", "ui.drawing_detail.rectangle"];
+    static NAMES: std::sync::LazyLock<[&'static str; 2]> = std::sync::LazyLock::new(|| LABELS.map(tr));
+    Field::control(
+        "drawing:detail:shape",
+        Control::Icons { leading: None, label: tr!("ui.drawing_detail.shape"), selected, labels: &*NAMES, icons: &SHAPE_ICONS },
+    )
+}
+
+/// The tool's card, or detail view `view`'s while it is edited: drawn every frame either is open.
+pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, view: Option<u64>) {
+    match view {
+        None => placing(app, ctx),
+        Some(view) => editing(app, ctx, view),
+    }
+}
+
+/// The tool's card: the shape, which changes the region still being drawn (never one already
+/// fixed), and what the next click does. Finish, like Cancel, puts the tool away.
+fn placing(app: &mut SolveApp, ctx: &egui::Context) {
+    let mut draft = app.drawing_workspace.detail.unwrap_or_default();
+    let step = match (draft.centre, draft.half) {
+        (None, _) => "ui.drawing_detail.step_centre",
+        (Some(_), None) => "ui.drawing_detail.step_size",
+        (Some(_), Some(_)) => "ui.drawing_detail.step_place",
+    };
+    let actions = ToolActions { accept: None, cancel: "ui.drawing_panel.finish", secondary: None, valid: true, applying: false };
+    let card = Card { key: CARD, command: "drawing.view.detail", title: tr!("ui.drawing_detail.title"), actions };
+    let mut shape = usize::from(draft.rectangle);
+    let answer = tool_card::show(app, ctx, card, |_, body| body.fields(vec![shape_field(&mut shape), Field::hint(step, tr(step))]));
+    if draft.half.is_none() {
+        draft.rectangle = shape == 1;
+    }
+    app.drawing_workspace.detail = Some(draft);
+    if answer.is_some() {
+        super::close_panel(app);
+    }
+}
+
+/// Detail view `view`'s card. It reads the view again whenever the saved region or border changes
+/// (an Apply, an undo), so OK never writes back a value the view no longer has.
+fn editing(app: &mut SolveApp, ctx: &egui::Context, view: u64) {
+    let Some(read) = saved(app, view) else {
+        super::close_panel(app);
+        return;
+    };
+    let mut edit =
+        app.drawing_workspace.detail_edit.take().filter(|edit| edit.view == view && edit.read == read).unwrap_or_else(|| DetailEdit::of(view, read));
+    // Labels are keys or English labels: the card's footer translates them, as a feature form's.
+    let actions =
+        ToolActions { secondary: Some(SecondaryAction::ApplyAndContinue("Apply")), ..ToolActions::confirm(edit.region.boundary().is_some()) };
+    let card = Card { key: CARD, command: "drawing.view.detail", title: tr!("ui.drawing_detail.edit_title"), actions };
+    let mut settings = false;
+    let answer = tool_card::show(app, ctx, card, |_, body| edit.fields(body, &mut settings));
+    if answer == Some(Action::Cancel) {
+        super::close_panel(app);
+        return;
+    }
+    if matches!(answer, Some(Action::Ok | Action::Apply))
+        && let Some(set) = edit.set()
+        && let Err(error) = app.run("drawing.view.edit", json!({"view": ids::encode(view), "set": set}))
+    {
+        app.set_status(error, true);
+        app.drawing_workspace.detail_edit = Some(edit);
+        return;
+    }
+    if answer == Some(Action::Ok) {
+        super::close_panel(app);
+    } else if settings {
+        // The view's other settings: Edit View, in the drawing's panel. Unsaved typing is dropped,
+        // as Cancel drops it.
+        super::close_panel(app);
+        app.drawing_workspace.options = Some(Tool::Edit(Some(view)));
+    } else {
+        app.drawing_workspace.detail_edit = Some(edit);
+    }
+}
+
+/// A detail view's region and border as its card edits them: the shape, and its centre and size as
+/// typed, on the parent's plane.
+pub(super) struct DetailEdit {
+    view: u64,
+    /// The region and border as saved when the card read them.
+    read: (DetailBoundary, bool),
+    region: RegionRows,
+    /// The rows as the card first showed them: while they still read so, the region is left as it
+    /// is, since centre and size read back into corners need not give the same numbers.
+    shown: RegionRows,
+    border: bool,
+}
+
+#[derive(Clone, PartialEq)]
+struct RegionRows {
+    circle: bool,
+    /// The centre's X and Y.
+    centre: [String; 2],
+    /// A circle's radius (twice: the second unused), or a rectangle's width and height.
+    size: [String; 2],
+}
+
+impl RegionRows {
+    fn of(boundary: DetailBoundary) -> RegionRows {
+        let (circle, centre, size) = match boundary {
+            DetailBoundary::Circle { centre, radius } => (true, centre, [radius, radius]),
+            DetailBoundary::Rectangle { min, max } => (false, [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5], [max[0] - min[0], max[1] - min[1]]),
+        };
+        RegionRows { circle, centre: centre.map(|v| v.to_string()), size: size.map(|v| v.to_string()) }
+    }
+
+    /// The region as typed; none while a number doesn't read or the region isn't one
+    /// ([`DetailBoundary::geometry`], the rule `drawing.view.edit` keeps).
+    fn boundary(&self) -> Option<DetailBoundary> {
+        let number = |text: &str| text.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+        let [x, y, a, b] = [number(&self.centre[0])?, number(&self.centre[1])?, number(&self.size[0])?, number(&self.size[1])?];
+        let typed = if self.circle {
+            DetailBoundary::Circle { centre: [x, y], radius: a }
+        } else {
+            DetailBoundary::Rectangle { min: [x - a * 0.5, y - b * 0.5], max: [x + a * 0.5, y + b * 0.5] }
+        };
+        typed.geometry().is_ok().then_some(typed)
+    }
+}
+
+impl DetailEdit {
+    fn of(view: u64, read: (DetailBoundary, bool)) -> DetailEdit {
+        let region = RegionRows::of(read.0);
+        DetailEdit { view, read, shown: region.clone(), region, border: read.1 }
+    }
+
+    /// The region to save: none while the rows read as first shown, or don't read.
+    fn changed(&self) -> Option<DetailBoundary> {
+        (self.region != self.shown).then(|| self.region.boundary()).flatten()
+    }
+
+    /// The `drawing.view.edit` changes the card holds; none when it holds none.
+    fn set(&self) -> Option<serde_json::Value> {
+        let mut set = serde_json::Map::new();
+        if let Some(typed) = self.changed().filter(|typed| *typed != self.read.0) {
+            set.insert("boundary".into(), json!(typed));
+        }
+        if self.border != self.read.1 {
+            set.insert("border".into(), json!(self.border));
+        }
+        (!set.is_empty()).then_some(serde_json::Value::Object(set))
+    }
+
+    /// The card's fields: shape, centre, size, border and View settings…. Switching the shape keeps
+    /// the centre and size ([`DetailBoundary::switched`]).
+    fn fields(&mut self, body: &mut impl ToolBody, settings: &mut bool) {
+        let mut shape = usize::from(!self.region.circle);
+        let circle = self.region.circle;
+        let RegionRows { centre: [x, y], size: [a, b], .. } = &mut self.region;
+        let centre = Control::Pair { label: tr!("ui.center"), values: [x, y], axes: ["X", "Y"], names: None };
+        let mut fields = vec![shape_field(&mut shape), Field::control("drawing:detail:centre", centre)];
+        if circle {
+            fields.push(Field::expr("drawing:detail:radius", tr!("ui.radius"), a, "10"));
+        } else {
+            fields.push(Field::expr("drawing:detail:width", tr!("ui.width"), a, "20"));
+            fields.push(Field::expr("drawing:detail:height", tr!("ui.height"), b, "20"));
+        }
+        fields.push(Field::toggle("drawing:detail:border", tr!("ui.drawing_panel.border"), &mut self.border));
+        fields.push(Field::action("drawing:detail:view_settings", tr!("ui.drawing_detail.view_settings"), true, settings));
+        body.fields(fields);
+        if (shape == 0) != circle
+            && let Some(typed) = self.region.boundary()
+        {
+            self.region = RegionRows::of(typed.switched());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -172,7 +346,7 @@ mod tests {
         h.frames(4);
         h.step(&json!({"click":{"handle":"button:drawing.view.detail.planned"}})).unwrap();
         h.frames(2);
-        assert_eq!(h.app.drawing_workspace.options, Some(super::super::Tool::Detail));
+        assert_eq!(h.app.drawing_workspace.options, Some(Tool::Detail(None)));
         let d = h.app.session.drawing("drawing.inspect").unwrap().clone();
         let sheet = d.sheets[0].id;
         let objects = solidcraft_engine::drawing_scene::build(&h.app.session, &d, sheet).unwrap().objects;
@@ -186,8 +360,10 @@ mod tests {
         let d = h.app.session.drawing("drawing.inspect").unwrap().clone();
         let detail =
             d.views.iter().find(|v| matches!(v.kind, solidcraft_engine::doc::drawing::view::ViewKind::Detail { parent, .. } if parent == front));
+        let detail = detail.map(|view| view.id);
         assert!(detail.is_some(), "a detail of the front view");
-        assert!(h.app.drawing_workspace.options.is_none(), "the tool is put away");
+        assert_eq!(h.app.drawing_workspace.options, detail.map(|view| Tool::Detail(Some(view))), "the tool gives way to the new view's card");
+        assert_eq!(h.app.drawing_workspace.detail, None, "with no clicks left over");
         // Begun on one sheet, the tool starts again on another: no region joins a point there.
         h.step(&json!({"click":{"handle":"button:drawing.view.detail.planned"}})).unwrap();
         on_sheet(&mut h.app, &painter, at, &objects, sheet, centre, true);
@@ -229,7 +405,7 @@ mod tests {
         assert_eq!(h.app.drawing_workspace.options, None, "Esc puts the tool away");
         h.step(&json!({"click":{"handle":"button:drawing.view.detail.planned"}})).unwrap();
         h.frames(2);
-        assert_eq!(h.app.drawing_workspace.options, Some(super::super::Tool::Detail));
+        assert_eq!(h.app.drawing_workspace.options, Some(Tool::Detail(None)));
         assert_eq!(h.app.drawing_workspace.detail.and_then(|d| d.centre), None, "started again, the tool asks for a centre");
     }
 
@@ -249,5 +425,43 @@ mod tests {
         );
         assert_eq!(half_to(false, c, c), Vec2::new(0.5, 0.5), "a region is never nothing");
         assert_eq!(half_to(true, c, Vec2::new(14.0, 17.0)), Vec2::new(4.0, 3.0));
+    }
+
+    /// The card leaves a region alone until a region row changes: centre and size read back into
+    /// corners need not give the same numbers (0.1 comes back as 0.10000000000000002).
+    #[test]
+    fn a_detail_region_is_saved_only_when_its_rows_change() {
+        let shown = DetailBoundary::Rectangle { min: [0.1, 0.0], max: [0.3, 1.0] };
+        let mut edit = DetailEdit::of(1, (shown, false));
+        assert_eq!((edit.changed(), edit.set()), (None, None), "untouched");
+        edit.border = true;
+        assert_eq!(edit.changed(), None, "the border alone leaves the region");
+        assert_eq!(edit.set(), Some(json!({"border": true})));
+        edit.region.size[0] = "0.4".into();
+        assert_eq!(edit.changed(), Some(DetailBoundary::Rectangle { min: [0.0, 0.0], max: [0.4, 1.0] }));
+        edit.region.centre[1] = "1".into();
+        assert_eq!(edit.changed(), Some(DetailBoundary::Rectangle { min: [0.0, 0.5], max: [0.4, 1.5] }), "Y moves only the centre's Y");
+    }
+
+    /// A region `drawing.view.edit` refuses doesn't read, so Apply and OK stay off for it: no size,
+    /// and any box, X and Y included, that isn't a finite number.
+    #[test]
+    fn a_detail_region_of_no_size_does_not_read() {
+        let mut rows = RegionRows::of(DetailBoundary::Circle { centre: [0.0, 0.0], radius: 5.0 });
+        assert_eq!(rows.centre, ["0", "0"].map(String::from));
+        for radius in ["0", "-1"] {
+            rows.size[0] = radius.into();
+            assert_eq!(rows.boundary(), None, "radius {radius}");
+        }
+        let mut rows = RegionRows::of(DetailBoundary::Rectangle { min: [0.0, 0.0], max: [4.0, 2.0] });
+        rows.size[1] = "0".into();
+        assert_eq!(rows.boundary(), None, "no height");
+        for axis in 0..2 {
+            for typed in ["", "abc", "1e400", "NaN", "inf"] {
+                let mut rows = RegionRows::of(DetailBoundary::Circle { centre: [1.0, 2.0], radius: 5.0 });
+                rows.centre[axis] = typed.into();
+                assert_eq!(rows.boundary(), None, "centre {axis} {typed:?}");
+            }
+        }
     }
 }
