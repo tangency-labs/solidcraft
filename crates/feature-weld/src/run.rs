@@ -2,7 +2,6 @@
 //! it, the way across it, the points beside its middle a face pick is looked for at, and runs
 //! joined end to end.
 
-use solidcraft_math::det::DetMath;
 use cad_values::Vec3;
 use solidcraft_math::prelude::*;
 
@@ -130,6 +129,7 @@ pub fn joined(runs: &[[[f64; 3]; 2]], tol: f64) -> Vec<Vec<(usize, bool)>> {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     #[test]

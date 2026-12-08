@@ -6,7 +6,6 @@
 //! is sharp when the cosine of its angle is below the caller's bound; where two points coincide
 //! the turn has no angle and counts as sharp.
 
-use solidcraft_math::det::DetMath;
 use std::borrow::Cow;
 
 use cad_values::Vec2;
@@ -105,6 +104,7 @@ fn split_open(mut points: impl Iterator<Item = [f64; 2]>, smooth_turn_cos: f64) 
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     /// 30 degrees: the turn a regular 12-gon makes at each corner.

@@ -24,7 +24,6 @@
 //! solidcore's (`solidcraft_kernel::services::{face_pair, mid_joint, mid_sheet}`); this module chooses and
 //! sequences.
 
-use solidcraft_math::det::DetMath;
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::Loop as Bounds;
@@ -3211,6 +3210,7 @@ pub fn surface_bodies(sheets: &[Sheet], sew: bool) -> Result<Vec<Body>> {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use cad_values::{Loop2, Vec2};
     use solidcraft_kernel::extrude;

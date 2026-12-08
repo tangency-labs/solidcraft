@@ -1,7 +1,6 @@
 //! Surface commands: Patch, Stitch, Thicken and Trim (surface bodies and turning them into
 //! solids), and the planned surface toolset (`planned!`: registered, not built yet).
 
-use solidcraft_math::det::DetMath;
 use serde_json::Value;
 use solidcraft_doc::{
     BlendSide, EdgeContinuity, Expr, ExtendMode, ExtendTo, FaceAt, FeatureKind, FilletTrim, PatchContinuity, PlaneRef, ProfileSel, RuledCorners,
@@ -1359,6 +1358,7 @@ fn fair(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::Session;
     use serde_json::json;

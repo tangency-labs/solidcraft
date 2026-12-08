@@ -1,7 +1,6 @@
 //! Inspection: curvature combs and minimum radius on sketch curves, model edges and faces;
 //! centre of mass of bodies.
 
-use solidcraft_math::det::DetMath;
 use cad_values::{Seg2, Vec2, Vec3};
 use serde_json::Value;
 use solidcraft_geom::Aabb3;
@@ -518,6 +517,7 @@ fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use serde_json::{Value, json};
     use solidcraft_geom::prelude::*;
 

@@ -13,7 +13,6 @@
 //! So what the pieces stand for is exactly the curve as given, whatever rounding happened on the
 //! way; their `f64` control points are numbers inside those intervals.
 
-use solidcraft_math::det::DetMath;
 use super::interval::{HInterval, Interval};
 use super::{Blend, HPoint, MAX_KNOTS, MAX_SPLINE_DEGREE, SplineError, SplineResult, check_knots, clamp_row, invalid};
 
@@ -157,6 +156,7 @@ impl CurvePiece {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::super::tests::Lcg;
     use super::*;
     use crate::prelude::*;

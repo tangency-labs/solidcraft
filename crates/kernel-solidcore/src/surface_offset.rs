@@ -6,7 +6,6 @@
 //! close up make a solid. An offset SMLib cannot make (one that would fold a face over) is its
 //! error, never a fitted surface.
 
-use solidcraft_math::det::DetMath;
 use crate::body::Body;
 use crate::{KernelError, Result};
 
@@ -40,6 +39,7 @@ pub fn offset_surface(body: &Body, faces: &[usize], distance: f64, tolerance: f6
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::{box_solid, cylinder, measure, sphere};
     use solidcore_record::Vec3;

@@ -5,7 +5,6 @@
 //! are retained. Texture coordinates and materials are not consumed. The file is
 //! untrusted: counts are capped and bad lines become warnings.
 
-use solidcraft_math::det::DetMath;
 use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
 
@@ -202,6 +201,7 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     #[test]

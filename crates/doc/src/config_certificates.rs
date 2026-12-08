@@ -1,5 +1,4 @@
 //! Certificates are producer identities, never a nearest-surface selection.
-use solidcraft_math::det::DetMath;
 use crate::{DocError, Document, FeatureKind, ModelBody, Result, SolvedSketch};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
@@ -1075,6 +1074,7 @@ mod shell_tests;
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::config::FaceCertificate;
     use crate::points::FacePick;

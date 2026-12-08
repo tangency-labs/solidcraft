@@ -15,7 +15,6 @@
 //! Input is hostile: constructors check sizes and finiteness and return [`SplineError`]; no
 //! function here panics.
 
-use solidcraft_math::det::DetMath;
 use crate::bspline::{HPoint, SplineError, SplineResult};
 use cad_values::Vec3;
 
@@ -212,6 +211,7 @@ pub fn embed<T: Linear>(from: &Space, ctrl: &[T], to: &Space) -> SplineResult<Ve
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::prelude::*;
 

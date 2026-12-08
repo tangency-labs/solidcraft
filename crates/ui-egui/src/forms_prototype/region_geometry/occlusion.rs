@@ -1,6 +1,5 @@
 //! Frozen display occlusion only. No triangle identity leaves this helper.
 //! False means no hull certificate; it never means that a hull is visible.
-use solidcraft_math::det::DetMath;
 use super::super::{context, controls, live_cad};
 use crate::{SolveApp, viewport::Proj};
 use solidcraft_engine::geom::{Mesh, MeshIndex, Vec3Geom as _, bspline::HPoint};
@@ -1872,6 +1871,7 @@ fn covered(bounds: Bounds, polygons: &[Polygon], budget: &mut usize) -> Result<b
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use solidcraft_engine::geom::MeshGeom as _;
     fn projection(perspective: bool) -> Proj {

@@ -1,7 +1,6 @@
 //! Stable face projection order: outer boundary first, then holes by geometry.
 //! B-rep edge indices depend on face enumeration and must not choose sketch curve IDs.
 
-use solidcraft_math::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -188,6 +187,7 @@ fn boundary_edges(mesh: &Mesh, mut edges: Vec<usize>, faces: &BTreeSet<usize>, p
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     /// A cube's outline from above is its four sides whatever normals its mesh carries: none, too

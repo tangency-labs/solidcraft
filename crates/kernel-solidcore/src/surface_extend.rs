@@ -38,7 +38,6 @@
 //! surface's bounds: a strip that leaves the surface has no point of them to stop at. See [`ExtendMode::Law`] and the
 //! notes at [`law_strip`].
 
-use solidcraft_math::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -701,6 +700,7 @@ fn failed(what: &str, e: impl crate::Cause) -> KernelError {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::{measure, patch_region};
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};

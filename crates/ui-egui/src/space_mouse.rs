@@ -6,7 +6,6 @@
 //! through that program instead: the desktop app reads it over the navigation bridge and hands
 //! its motion to [`bridge_frame`], which goes to the same page.
 
-use solidcraft_math::det::DetMath;
 use std::time::Duration;
 
 pub use solidcraft_space_mouse::ButtonSet;
@@ -950,6 +949,7 @@ fn normalized(value: i16) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::Services;
     use solidcraft_engine::Session;

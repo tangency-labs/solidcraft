@@ -28,7 +28,6 @@
 //! When none of that applies, SMLib's full check (the one operations run on their results)
 //! decides the answer: "nothing to repair" only when it passes, else the tests it fails.
 
-use solidcraft_math::det::DetMath;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b, Brep};
 use solidcraft_geom::prelude::*;
@@ -908,6 +907,7 @@ fn patch_holes(body: Body, holes: &mut [Hole]) -> Result<Body> {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::{box_solid, copy_faces, measure, stitch, transform};
 

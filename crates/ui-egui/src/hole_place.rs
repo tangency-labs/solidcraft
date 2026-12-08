@@ -19,7 +19,6 @@
 //! Create Hole › Group holes made together (`hole_group`): the holes one Hole dialog makes, two or
 //! more, go into a feature folder in History, closed at first.
 
-use solidcraft_math::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -454,6 +453,7 @@ pub(crate) fn marks(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use cad_values::Vec3;
 

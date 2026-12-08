@@ -6,7 +6,6 @@
 //! All fitting, residual, projection, orthonormal frame, and rigid matrix math lives in
 //! `solidcraft_feature_mesh_fit::scan_frame` and is invoked through `solidcraft_feature_mesh_fit::ops::scan_align`.
 
-use solidcraft_math::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_doc::joints::AxisRef;
@@ -506,6 +505,7 @@ mod overlap_tests;
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use cad_values::Vec3;
     use serde_json::{Value, json};
     use solidcraft_doc::point_cloud::{ColorBy, Colors, Complex, PointCloud, Points};

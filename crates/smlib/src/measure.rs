@@ -2,7 +2,6 @@
 //! surfaces rather than a tessellation; the exact box; how far an edge lies from a face's surface;
 //! where a point lies against a body.
 
-use solidcraft_math::det::DetMath;
 use crate::{Brep, Result, core};
 
 /// The accuracy [`Brep::mass_properties`] and [`Brep::area`] use unless told otherwise: the
@@ -104,6 +103,7 @@ impl Brep {
 /// The closed forms of the primitives' measures, for the tests.
 #[cfg(test)]
 pub(crate) mod closed {
+    use solidcraft_math::det::DetMath;
     use std::f64::consts::PI;
 
     /// Area, volume, centroid, Ixx, Iyy, Izz about it (products are 0 for all), and the exact box.

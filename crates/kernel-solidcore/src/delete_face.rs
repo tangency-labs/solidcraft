@@ -16,7 +16,6 @@
 //! flat face whose curved neighbour cannot move (a top between a groove's wall and a round or
 //! spline side) goes to SolidCore, which extends every neighbour on its own surface to meet.
 
-use solidcraft_math::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -1677,6 +1676,7 @@ fn delete_fillet_chain(body: &Body, selected: &BTreeSet<usize>) -> Result<Option
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use solidcore_record::Vec3;
     use solidcraft_geom::MeshGeom;
 

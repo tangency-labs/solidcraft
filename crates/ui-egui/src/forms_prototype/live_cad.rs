@@ -1,5 +1,4 @@
 //! A release preview of the actual fitted CAD body, separate from saved design state.
-use solidcraft_math::det::DetMath;
 use super::*;
 type WorkerOutcome = Result<Computed, String>;
 const MAX_SELECTION_ELEMENTS: usize = 262_144;
@@ -888,6 +887,7 @@ pub(super) fn try_install_for_test(app: &mut SolveApp) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use solidcraft_engine::geom::tess::from_kernel;
 

@@ -1,5 +1,4 @@
 //! Forms editor fields and topology actions. Geometry changes go through engine commands.
-use solidcraft_math::det::DetMath;
 use super::*;
 use crate::ui_kit::BackingTooltipExt as _;
 use solidcraft_engine::doc::expr::Kind;
@@ -597,6 +596,7 @@ fn transform(app: &mut SolveApp, ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1046,6 +1046,7 @@ mod tests {
 
 #[cfg(test)]
 mod soft_transform_tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     fn plane() -> SolveApp {

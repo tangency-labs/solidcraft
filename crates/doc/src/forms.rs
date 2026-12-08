@@ -1,5 +1,4 @@
 //! Editable Forms source data and conversion through the existing kernel boundary.
-use solidcraft_math::det::DetMath;
 use crate::{DocError, Result};
 use serde::{Deserialize, Serialize};
 use solidcraft_feature_forms::{Cage, primitives::Parameters};
@@ -439,6 +438,7 @@ impl crate::walk::Walk for Definition {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::kernel::history::BodyHistory;
 

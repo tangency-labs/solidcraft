@@ -3,8 +3,6 @@
 //! (`solidcraft-cli snapshot`, MCP screenshots, `ui.render`) use the same pipelines; this is the
 //! glue that hands them egui's device and render pass.
 
-use solidcraft_math::det::DetMath;
-
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use std::sync::{Arc, Mutex};
 
@@ -1165,6 +1163,7 @@ impl OffscreenFrames {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     /// #26214: a background picture the operating system has no thread to read is reported like
     /// one that can't be read, in the same frame, and only once. Started with `std::thread::spawn`, it
     /// ended the app.

@@ -1,7 +1,6 @@
 //! Configurations: the design's configuration table (rows of parameter values and feature
 //! suppressions) and switching between its rows.
 
-use solidcraft_math::det::DetMath;
 use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
@@ -960,6 +959,7 @@ mod style_tests;
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use serde_json::{Value, json};
 
     use crate::Session;

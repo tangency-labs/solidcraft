@@ -1,5 +1,4 @@
 //! Editable Forms sessions, surface edits and persistent CAD feature creation.
-use solidcraft_math::det::DetMath;
 use super::CommandSpec;
 #[cfg(test)]
 use crate::forms_prototype::validation::validity_checks;
@@ -1338,6 +1337,7 @@ fn close(s: &mut Session, _: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     #[test]

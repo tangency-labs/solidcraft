@@ -2,7 +2,6 @@
 //! colours and layers, written by solidcore-step ([`solidcore_step::write::product`]) from each body's
 //! record and paint.
 
-use solidcraft_math::det::DetMath;
 use solidcore_step::write::product::{self, Colour, ExportError};
 
 use crate::body::{Body, colour_name};
@@ -129,6 +128,7 @@ pub fn step_export_bodies_with_face_names(
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use solidcore_record::Vec3;
     use solidcore_step::p21;

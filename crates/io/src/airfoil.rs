@@ -14,7 +14,6 @@
 //! placeholder (`......`), a third column or a point off the chord is an error naming the line.
 //! The points come back in Selig order, so the sketch gets one loop whatever the file's layout.
 
-use solidcraft_math::det::DetMath;
 use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
 
@@ -244,6 +243,7 @@ fn number(token: &str, line: usize) -> Result<f64> {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     /// NACA 00xx thickness (the public four-digit formula, trailing edge open), `n` points per

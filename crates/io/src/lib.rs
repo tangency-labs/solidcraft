@@ -8,8 +8,6 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
-use solidcraft_math::det::DetMath;
-
 mod airfoil;
 pub mod blend;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -2583,6 +2581,7 @@ mod test_unmeshable {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use cad_values::Vec3;
     use solidcraft_doc::{FeatureKind, Model, Operation, point_expr};

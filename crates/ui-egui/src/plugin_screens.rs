@@ -7,7 +7,6 @@
 //! the last frame it finished. While the screen has the keys, every key goes to it; Escape takes
 //! them back and pauses it, and so does a click on empty space.
 
-use solidcraft_math::det::DetMath;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -908,6 +907,7 @@ fn corners(app: &SolveApp, plugin: &str, aspect: f32) -> Result<Placement, Strin
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use serde_json::json;
 
     fn app() -> crate::SolveApp {

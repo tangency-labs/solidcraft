@@ -1,4 +1,3 @@
-use solidcraft_math::det::DetMath;
 use serde::Serialize;
 use solidcore_record::Vec3;
 use solidcraft_geom::Aabb3;
@@ -350,6 +349,7 @@ pub fn reach_past(b: &Body, end: solidcore_record::Vec3, toward: solidcore_recor
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::{BoolOp, boolean, cylinder, torus};
 

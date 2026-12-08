@@ -11,8 +11,6 @@
 //! state; [`items`] lists them and [`run_item`] runs one, so the control channel (`ui.menu`,
 //! `ui.menuPick`) and tests reach everything a click does.
 
-use solidcraft_math::det::DetMath;
-
 #[cfg(test)]
 use crate::ui_kit::LIST_W;
 use crate::ui_kit::{Container, Item, Menu, MenuAnchor, Surface};
@@ -3945,6 +3943,7 @@ fn workspace_rows(list: Vec<Item>) -> Vec<Item> {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     #[test]

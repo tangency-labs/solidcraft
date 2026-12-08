@@ -3,7 +3,6 @@
 //! requested continuity, while the boundary opposite it keeps its place. The body keeps its name:
 //! a match is a modify, like Trim, Extend and Fair.
 
-use solidcraft_math::det::DetMath;
 use serde_json::Value;
 use solidcraft_doc::{BodyName, FacePick, FeatureKind, Position};
 use solidcraft_kernel::{Construction, Continuity};
@@ -71,6 +70,7 @@ fn match_surface(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::Session;
     use serde_json::json;

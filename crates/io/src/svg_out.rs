@@ -7,7 +7,6 @@
 //! is the sketch as it looks on screen), and a closed profile is one `<path>` ending in `Z` with
 //! its holes as further sub-paths, so the receiving program sees a closed contour.
 
-use solidcraft_math::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::fmt::Write as _;
 
@@ -343,6 +342,7 @@ pub fn write_svg(shapes: &[SvgShape<'_>], unit: &str, per_mm: f64) -> Result<Str
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     fn rect(w: f64, h: f64) -> Loop2 {

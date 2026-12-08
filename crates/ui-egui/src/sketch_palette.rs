@@ -13,7 +13,6 @@
 //! The shared host owns panel placement. In Classic, the palette docks at the right edge and its
 //! header drags it, like a command dialog's title (#8923).
 
-use solidcraft_math::det::DetMath;
 use crate::i18n::LocaleNames as _;
 use crate::ui_kit::BackingTooltipExt as _;
 use std::cell::Cell;
@@ -987,6 +986,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     #[test]

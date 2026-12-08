@@ -1,7 +1,6 @@
 //! The smallest ball holding a set of points (Welzl's algorithm): a measure of a point set's size
 //! that does not move with the points, whatever rigid motion carries them.
 
-use solidcraft_math::det::DetMath;
 use crate::prelude::*;
 use cad_values::Vec3;
 
@@ -147,6 +146,7 @@ fn shuffle(p: &mut [Vec3]) {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     /// Points from a fixed generator in the cube [-1, 1]³.

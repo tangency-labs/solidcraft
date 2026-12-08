@@ -21,7 +21,6 @@
 //! URDF export's links, and each placement of such a component is a rigid body, joined or not.
 //! The design's own bodies get none: they never move.
 
-use solidcraft_math::det::DetMath;
 use std::collections::HashMap;
 
 use cadmpeg_ir::features::FinitePoint3;
@@ -403,6 +402,7 @@ pub(crate) fn principal(t: [[f64; 3]; 3]) -> Option<([f64; 3], Option<Transform>
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::articulations;
     use cadmpeg_ir::ids::OccurrenceId;
     use cadmpeg_ir::physics::PhysicsTarget;

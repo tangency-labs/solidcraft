@@ -1,7 +1,5 @@
 //! Documents and files: new, open designs, CAD files and drawings, insert STEP, save, export.
 
-use solidcraft_math::det::DetMath;
-
 #[path = "file_easyprint.rs"]
 mod easyprint;
 
@@ -5767,6 +5765,7 @@ mod robot_links_tests;
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     /// #9449: a 3MF export carries a picture of the part as its package thumbnail.

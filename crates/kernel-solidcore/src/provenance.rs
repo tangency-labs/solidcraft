@@ -8,7 +8,6 @@
 //! name the same one. Operations that know more (which profile segment a side face sweeps,
 //! which edge a blend replaces) fill in generated faces' origins themselves.
 
-use solidcraft_math::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 
@@ -376,6 +375,7 @@ pub fn compose(prov: &mut History, operand: usize, tool: &[FaceOrigin]) {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use solidcore_record::Vec3;
     use solidcraft_geom::prelude::*;
 

@@ -8,7 +8,6 @@
 //! a dimension to it, a third curve joined there) goes to a 3D point kept at the corner on both
 //! lines, the way the planar Fillet keeps a virtual corner.
 
-use solidcraft_math::det::DetMath;
 use cad_geom::constraint::values as constraint;
 use solidcraft_geom::prelude::*;
 
@@ -220,6 +219,7 @@ impl Sketch {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use cad_values::Vec3;
 

@@ -1,5 +1,4 @@
 //! Opt-in local Forms editing experiment, inside SolidCraft's normal viewport shell.
-use solidcraft_math::det::DetMath;
 use crate::gpu::{Frame, GpuScene, SceneSlot};
 use crate::{SolveApp, viewport::Proj};
 use egui::{Pos2, Sense, Stroke};
@@ -1497,6 +1496,7 @@ fn fallback(ui: &egui::Ui, proj: &Proj, mesh: &Mesh, color: egui::Color32) {
 }
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     #[cfg(not(target_arch = "wasm32"))]

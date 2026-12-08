@@ -3,7 +3,6 @@
 //! once as the body's line and once as the sketch's. A cutting service reads the second copy as
 //! another kind of line (#19507), so the body's line draws that stretch and the sketch's is
 //! left out.
-use solidcraft_math::det::DetMath;
 use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
 
@@ -249,6 +248,7 @@ impl Grid {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     fn line(a: (f64, f64), b: (f64, f64), hidden: bool) -> Line {

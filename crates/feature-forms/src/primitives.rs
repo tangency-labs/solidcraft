@@ -1,5 +1,4 @@
 //! Parametric all-quad layouts for the Forms primitive families.
-use solidcraft_math::det::DetMath;
 use super::{Cage, Result, bad};
 use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
@@ -56,6 +55,7 @@ impl Parameters {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     #[test]
     fn network_pipe_junctions_share_quad_rims_for_three_to_six_branches_and_overrides() {

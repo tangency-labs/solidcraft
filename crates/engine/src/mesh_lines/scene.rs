@@ -2,7 +2,6 @@
 //! triangle hierarchy per shared mesh. Per-placement node bounds are small; projected
 //! triangle coordinates are evaluated only in visited leaves. Covered line intervals prune
 //! subsequent nodes and instances, including the entire query once coverage is complete.
-use solidcraft_math::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -821,6 +820,7 @@ pub(crate) fn drawing_from(scene: &Scene, index: &Index, sketch: &[Part], view: 
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use solidcraft_viewport::Camera;
     #[test]

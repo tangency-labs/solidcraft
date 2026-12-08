@@ -3,7 +3,6 @@
 //! continuity seams, isocurves and curvature combs) are one group: one at a time is on, and
 //! `inspect.analysis` says which or turns it off.
 
-use solidcraft_math::det::DetMath;
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_feature_fabrication::overhang::{Settings, report_body};
@@ -1401,6 +1400,7 @@ impl Summary {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use serde_json::{Value, json};
 
     use super::{THICKNESS_FACE_TESTS, THICKNESS_GENERAL_RAYS, THICKNESS_SLOW_RAYS, ThicknessBudget, measuring_order, spread_order};

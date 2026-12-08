@@ -1,5 +1,4 @@
 //! Transactional topology edits. Invalid, nonmanifold results never replace the source cage.
-use solidcraft_math::det::DetMath;
 use super::{Cage, Result, bad, key};
 use cad_values::Vec3;
 #[cfg(test)]
@@ -342,6 +341,7 @@ impl Cage {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::super::primitives::Parameters;
     #[test]
     fn hierarchical_face_extrusion_replays_after_serialization_and_refinement() {

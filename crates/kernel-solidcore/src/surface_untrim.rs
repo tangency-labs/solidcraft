@@ -10,7 +10,6 @@
 //! own edges. The body goes to SMLib tagged as operand 0, so the result's history comes from
 //! SMLib's tags: the untrimmed face is the face it was, trimmed differently.
 
-use solidcraft_math::det::DetMath;
 use solidcore_record::Vec3;
 use solidcraft_smlib::trim::Holes;
 
@@ -121,6 +120,7 @@ pub(crate) fn face_point(body: &Body, face: usize) -> Result<Vec3> {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::{extrude, measure};
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};

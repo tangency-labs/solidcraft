@@ -3,7 +3,6 @@
 //! than half a step from the exact one (normal, subnormal or underflowed to zero alike). This is
 //! what the bounds of [`super::curve`] are computed in, so they are proven, not estimated.
 
-use solidcraft_math::det::DetMath;
 use super::{Blend, HPoint};
 
 /// The numbers from `lo` to `hi`.
@@ -98,6 +97,7 @@ impl Blend for HInterval {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     /// Each operation holds its exact result (checked with a fused multiply-add, which rounds

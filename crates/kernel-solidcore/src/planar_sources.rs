@@ -1,6 +1,5 @@
 //! Exact oriented planar support lineage through a trim and an inside shell.
 //! No tessellated face names, centroids, or nearest-plane choices are used.
-use solidcraft_math::det::DetMath;
 use super::{Body, FaceSource};
 use crate::{KernelError, Result, guard};
 use solidcore_record::brep::{self, Surface};
@@ -513,6 +512,7 @@ impl Body {
 }
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::{box_solid, fillet, shell, transform_matrix};
 

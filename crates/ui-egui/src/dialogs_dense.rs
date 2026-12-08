@@ -1,5 +1,4 @@
 //! Dense ports of the common feature forms. Commands and parameter construction stay in dialogs.
-use solidcraft_math::det::DetMath;
 use super::tool_body::{PickLayout, ToolBody, picks_range, render};
 use super::*;
 use crate::tool_form::Field;
@@ -2492,6 +2491,7 @@ pub(crate) fn edge_on_origin_planes(cam: &solidcraft_viewport::Camera) -> Vec<&'
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::scenario::{self, Harness};
 

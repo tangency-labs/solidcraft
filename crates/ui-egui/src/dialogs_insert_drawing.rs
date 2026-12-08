@@ -2,7 +2,6 @@
 //! its middle or the file's origin goes, its size in millimetres or as a factor, and an angle)
 //! with a live preview, and OK adds it (#2605, #3443, #22057).
 
-use solidcraft_math::det::DetMath;
 use crate::dialogs::tool_body::ToolBody;
 use crate::tool_form::{Accessory, Field, Numeric};
 use cad_values::{Seg2, Vec2};
@@ -461,6 +460,7 @@ pub fn commands(p: &Place) -> Result<Vec<(String, Value)>, String> {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::scenario::{Harness, handle_at};
     use solidcraft_engine::geom::prelude::*;

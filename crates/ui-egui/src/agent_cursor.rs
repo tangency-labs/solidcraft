@@ -19,7 +19,6 @@
 //! settings on the navigation bar, or `ui.agent_cursor {show, speed, follow_camera}`); a call
 //! with `"animate": false` skips it.
 
-use solidcraft_math::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -671,6 +670,7 @@ pub fn paint(app: &SolveApp, ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::Services;
     use solidcraft_engine::Session;

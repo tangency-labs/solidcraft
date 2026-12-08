@@ -1,5 +1,4 @@
 //! Exact profile references through analytic offset topology transitions.
-use solidcraft_math::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 
@@ -1099,6 +1098,7 @@ pub fn capture_profile_selection(ss: &SolvedSketch, indices: &[usize]) -> Result
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
     use cad_values::{Plane, Vec2};

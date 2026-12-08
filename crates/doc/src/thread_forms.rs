@@ -23,7 +23,6 @@
 //! extents at a radius, its section for the sweep and its place along a taper are the service's
 //! (`solidcraft_kernel::threads::groove_width`, `groove_section`, `groove_at_major`, ...).
 
-use solidcraft_math::det::DetMath;
 use serde::{Deserialize, Serialize};
 use solidcraft_kernel::threads as kernel_threads;
 use solidcraft_kernel::threads::{CatalogueThread, TapDrillFrom, ThreadClass, ThreadDimensions, ThreadRefusal};
@@ -759,6 +758,7 @@ fn show(v: f64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use solidcraft_kernel::threads::ThreadProfile;
 

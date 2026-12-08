@@ -3,7 +3,6 @@
 //! of a point or the regions points pick; and Mutual Trim: two surfaces cut by each other, each
 //! keeping its picked side, extended to meet first when one stops short of the other.
 
-use solidcraft_math::det::DetMath;
 use solidcore_record::{Plane, Seg2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel_services::brep::eval::CurveEval;
@@ -396,6 +395,7 @@ fn nearest_boundary_edge(x: &Body, side: &ToolSide) -> Result<Vec3> {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::PointClass::{OnBoundary, Outside};
     use crate::history::{Change, FaceOrigin};
