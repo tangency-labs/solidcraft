@@ -63,7 +63,7 @@ pub fn spot_settings(point: [f64; 3], diameter: f64) -> WeldSettings {
     // The record's default carries a fillet's size: a spot takes its diameter and nothing else.
     settings.size.clear();
     settings.size.insert("d".into(), diameter);
-    let pick = WeldPick { point: Some(point), edge: None, face: None, body: None, index: None, name: None, from_edges: None };
+    let pick = WeldPick { point: Some(point), edge: None, face: None, body: None, index: None, name: None, from_edges: None, source: None };
     settings.picks.insert("point".into(), vec![pick]);
     settings
 }
