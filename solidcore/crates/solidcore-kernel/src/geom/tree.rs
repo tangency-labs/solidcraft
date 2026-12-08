@@ -869,6 +869,16 @@ impl<O: Copy + PartialEq> Tree<O> {
         &self,
         map: impl Fn(O) -> Result<P>,
     ) -> Result<Tree<P>> {
+        self.map_objects_with_surface(&map, |surface| map(surface).map(Some))
+    }
+
+    /// Maps surface references separately from topology references, even when
+    /// both are represented by the same handle in the source tree.
+    pub(crate) fn map_objects_with_surface<P: Copy + PartialEq>(
+        &self,
+        map: impl Fn(O) -> Result<P>,
+        map_surface: impl Fn(O) -> Result<Option<P>>,
+    ) -> Result<Tree<P>> {
         let mut lists = Vec::new();
         for item in &self.lists {
             lists.push(ObjectList {
@@ -888,7 +898,7 @@ impl<O: Copy + PartialEq> Tree<O> {
                     is_marked: aux.is_marked,
                     node_class: aux.node_class,
                     face: aux.face.map(&map).transpose()?,
-                    surface: aux.surface.map(&map).transpose()?,
+                    surface: aux.surface.map(&map_surface).transpose()?.flatten(),
                     slot: aux.slot,
                 }),
             };
@@ -912,7 +922,7 @@ impl<O: Copy + PartialEq> Tree<O> {
             lists,
             curve_data: self.curve_data.clone(),
             owner_curve: self.owner_curve.map(&map).transpose()?,
-            owner_surface: self.owner_surface.map(map).transpose()?,
+            owner_surface: self.owner_surface.map(map_surface).transpose()?.flatten(),
             surface_boxes_exact: self.surface_boxes_exact,
             boxes_hold_pieces: self.boxes_hold_pieces,
         })
