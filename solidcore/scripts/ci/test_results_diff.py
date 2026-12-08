@@ -73,6 +73,13 @@ class ResultsDiff(unittest.TestCase):
             f.write(text)
         self.assertFalse(r.run(b, h, "")[0])
 
+    def test_prune_known_drops_only_listed_cases(self):
+        b, h = self.dirs({"a": BUILT, "b": BUILT}, {"a": BUILT, "b": BUILT})
+        with open(os.path.join(h, "known_failing.json"), "w", encoding="utf-8") as f:
+            json.dump({"u.x": {"b": "#1: wrong"}}, f)
+        self.assertEqual(r.prune_known(h), 1)
+        self.assertEqual(sorted(r.load(os.path.join(h, "u.x.jsonl"))), ["a"])
+
 
 if __name__ == "__main__":
     unittest.main()

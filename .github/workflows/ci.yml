@@ -2150,6 +2150,7 @@ jobs:
           # tolerance, so every other line stays main's byte for byte. It fails on a broken case.
           cp -r base head
           cp crates/goldens/expected/known_failing.json head/
+          python3 -I scripts/ci/results_diff.py --prune-known head
           dist/goldens --all --bless --goldens-dir head --jobs 0 --no-report
           body=()
           if [ -n "$PR" ]; then

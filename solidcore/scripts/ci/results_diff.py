@@ -2,6 +2,11 @@
 """The results gate: every case's result on this change against main's, with nothing committed.
 
     results_diff.py BASE HEAD [--body FILE] [--summary FILE]
+    results_diff.py --prune-known DIR
+
+`--prune-known DIR` drops from DIR's result files the cases DIR/known_failing.json lists, so a
+change that lists a new known failure can bless over main's results (the goldens binary refuses
+a known-failing case that has a line).
 
 BASE and HEAD are directories of per-unit result files (`<unit>.jsonl`, the goldens binary's
 line format, `crates/goldens/README.md`). BASE is main's run, written by `goldens --all --bless
@@ -162,7 +167,31 @@ def run(base_dir: str, head_dir: str, body: str | None) -> tuple[bool, list[str]
     return failed, out
 
 
+def prune_known(d: str) -> int:
+    """Drops the listed known failures' lines from `d`'s result files; returns how many."""
+    path = os.path.join(d, "known_failing.json")
+    if not os.path.exists(path):
+        return 0
+    with open(path, encoding="utf-8") as f:
+        known = json.load(f)
+    dropped = 0
+    for unit, cases in known.items():
+        p = os.path.join(d, f"{unit}.jsonl")
+        if not os.path.exists(p):
+            continue
+        with open(p, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+        kept = lines[:1] + [l for l in lines[1:] if json.loads(l).get("case") not in cases]
+        dropped += len(lines) - len(kept)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("\n".join(kept) + "\n")
+    return dropped
+
+
 def main(argv: list[str]) -> int:
+    if argv[:1] == ["--prune-known"] and len(argv) == 2:
+        print(f"results_diff: dropped {prune_known(argv[1])} known-failing line(s)")
+        return 0
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("base")
     ap.add_argument("head")
