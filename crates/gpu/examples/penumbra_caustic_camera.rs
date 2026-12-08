@@ -54,7 +54,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     if bytes.len() != 128 * 128 * 4 {
         return Err("invalid binary fixture map length".into());
     }
-    let flux = bytes.chunks_exact(4).map(|p| f32::from_le_bytes(p.try_into().unwrap())).collect::<Vec<_>>();
+    let flux = bytes.as_chunks::<4>().0.iter().map(|p| f32::from_le_bytes(*p)).collect::<Vec<_>>();
     fs::create_dir(out)?;
     let out = fs::canonicalize(out)?;
     let mut scene = Session::default();
@@ -86,9 +86,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "hit_count":expected_hits, "projection":"orthographic", "width":208, "height":208
         }))?,
     )?;
-    let mut mat = solidcraft_render::job::JobOptions::default();
-    mat.samples = 4;
-    mat.max_depth = 2;
+    let mat = solidcraft_render::job::JobOptions { samples: 4, max_depth: 2, ..Default::default() };
     let matched = wavefront::capture_matched_matte_preview(&captured, &request, mat, &Default::default())?;
     let immutable = matched.master().to_vec();
     let identity = matched.protected_derivative(&Default::default(), |size, raw| {
