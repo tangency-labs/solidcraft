@@ -176,14 +176,22 @@ const MAX_CACHED: usize = 2 * MAX_PAIRS;
 
 /// Pairs measured before, by the two bodies' geometry where they stood
 /// ([`solidcraft_doc::ModelBody::geometry_key`]) and the settings that shape the result
-/// (clearance, smallest overlap, tolerance); and the bodies' triangle sets ([`SetCache`]).
+/// (clearance, smallest overlap, tolerance). A sweep's own cache ([`PairCache::keeping_sets`])
+/// also keeps the bodies' triangle sets ([`SetCache`]); the session's keeps pairs only.
 #[derive(Default)]
-pub(crate) struct PairCache(HashMap<(u64, u64, [u64; 3]), PairResult>, SetCache);
+pub(crate) struct PairCache(HashMap<(u64, u64, [u64; 3]), PairResult>, Option<SetCache>);
 
 impl PairCache {
+    /// A cache that also keeps the triangle sets, for one sweep: they go with it when it ends.
+    pub(crate) fn keeping_sets() -> PairCache {
+        PairCache(HashMap::new(), Some(SetCache::default()))
+    }
+
     pub(crate) fn clear(&mut self) {
         self.0.clear();
-        self.1 = SetCache::default();
+        if let Some(sets) = &mut self.1 {
+            *sets = SetCache::default();
+        }
     }
 }
 
@@ -191,9 +199,9 @@ impl PairCache {
 /// placement that moved it (`None`: unmoved).
 type SetKey = (usize, Option<[[u64; 4]; 4]>);
 
-/// The triangle sets `inspect.clearance` indexed its bodies' meshes into, by the mesh and the
-/// placement they were built from, so a body that neither changed nor moved since (one that
-/// stays put at each step of a sweep) is not indexed again.
+/// The triangle sets `inspect.clearance` indexed its bodies' meshes into during a sweep, by the
+/// mesh and the placement they were built from, so a body that neither changed nor moved since
+/// (one that stays put at each step of the sweep) is not indexed again.
 ///
 /// Why a set taken from here is the set a new build would make, bit for bit: a set is a function
 /// of the mesh's points, triangles and faces and of the placement's bits alone
@@ -203,12 +211,10 @@ type SetKey = (usize, Option<[[u64; 4]; 4]>);
 /// moves it to a new address. So the mesh found at an entry's address is the very one its set
 /// was built from.
 ///
-/// It holds at most the live shapes' budget ([`shape_cache_budget`]): the sets of meshes that are
-/// gone are dropped, and it starts over when full.
+/// It shares the live shapes' budget ([`shape_cache_budget`], see [`SetCache::trim`]).
 #[derive(Default)]
 struct SetCache {
     sets: HashMap<SetKey, (std::sync::Weak<Mesh>, Arc<TriangleSet>)>,
-    bytes: usize,
     /// Sets built, and sets taken from here instead.
     #[cfg(test)]
     built: usize,
@@ -232,29 +238,28 @@ impl SetCache {
         Some(set.clone())
     }
 
-    /// Keeps sets just built, each with the mesh and placement it was built from, within `budget`
-    /// bytes.
-    fn keep<'m>(&mut self, fresh: impl IntoIterator<Item = (&'m Arc<Mesh>, Option<&'m solidcraft_doc::Mat>, Arc<TriangleSet>)>, budget: usize) {
-        // A set whose mesh is gone can never be asked for again.
-        self.sets.retain(|_, (held, _)| held.strong_count() > 0);
-        self.bytes = self.sets.values().fold(0, |sum, (_, set)| sum.saturating_add(set.estimated_bytes()));
+    /// Keeps sets just built, each with the mesh and placement it was built from.
+    fn keep<'m>(&mut self, fresh: impl IntoIterator<Item = (&'m Arc<Mesh>, Option<&'m solidcraft_doc::Mat>, Arc<TriangleSet>)>) {
         for (mesh, transform, set) in fresh {
             #[cfg(test)]
             {
                 self.built += 1;
             }
-            let bytes = set.estimated_bytes();
-            if bytes > budget {
-                continue;
-            }
-            if self.bytes.saturating_add(bytes) > budget {
-                self.sets.clear();
-                self.bytes = 0;
-            }
-            if let Some((_, old)) = self.sets.insert(Self::key(mesh, transform), (Arc::downgrade(mesh), set)) {
-                self.bytes = self.bytes.saturating_sub(old.estimated_bytes());
-            }
-            self.bytes = self.bytes.saturating_add(bytes);
+            self.sets.insert(Self::key(mesh, transform), (Arc::downgrade(mesh), set));
+        }
+    }
+
+    /// Keeps the sets that only this cache holds within `room`, what the live shapes leave of
+    /// their budget: a set a live shape holds too is counted once, with that shape. The sets of
+    /// meshes that are gone are dropped, and the others that only this cache holds go when they
+    /// do not fit.
+    fn trim(&mut self, room: usize) {
+        // A set whose mesh is gone can never be asked for again.
+        self.sets.retain(|_, (held, _)| held.strong_count() > 0);
+        let alone = |set: &Arc<TriangleSet>| Arc::strong_count(set) == 1;
+        let bytes = self.sets.values().filter(|(_, set)| alone(set)).fold(0usize, |sum, (_, set)| sum.saturating_add(set.estimated_bytes()));
+        if bytes > room {
+            self.sets.retain(|_, entry| !alone(&entry.1));
         }
     }
 }
@@ -629,13 +634,13 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let missing: Vec<usize> = chunk_bodies.iter().copied().filter(|&i| shapes.get(i).is_some_and(Option::is_none)).collect();
         if !missing.is_empty() {
-            // A body whose mesh and placement an earlier chunk or call indexed (one that stays put
-            // at each step of a sweep) takes that triangle set again ([`SetCache`]); the others
-            // are built.
+            // In a sweep, a body whose mesh and placement an earlier chunk or step indexed (one that
+            // stays put) takes that triangle set again ([`SetCache`]); the others are built.
             let placed = |i: usize| placed_meshes.get(i).and_then(Option::as_ref);
             let known: Vec<Option<Arc<TriangleSet>>> = {
                 let mut cache = s.clearance_cache.lock().ok();
-                missing.iter().map(|&i| cache.as_mut().zip(placed(i)).and_then(|(c, (m, mat))| c.1.get(m, mat.as_ref()))).collect()
+                let mut sets = cache.as_mut().and_then(|c| c.1.as_mut());
+                missing.iter().map(|&i| sets.as_mut().zip(placed(i)).and_then(|(c, (m, mat))| c.get(m, mat.as_ref()))).collect()
             };
             let jobs: Vec<(usize, Option<Arc<TriangleSet>>)> = missing.iter().copied().zip(known).collect();
             let build_threads = clearance_worker_limit(jobs.iter().filter(|(_, set)| set.is_none()).count(), avail);
@@ -666,8 +671,9 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
             }
             if !fresh.is_empty()
                 && let Ok(mut cache) = s.clearance_cache.lock()
+                && let Some(sets) = &mut cache.1
             {
-                cache.1.keep(fresh, shape_cache_budget(avail));
+                sets.keep(fresh);
             }
         }
 
@@ -744,6 +750,12 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
             trim_shapes(&keep_next, budget, &mut shapes, &mut active_shape_bytes);
+        }
+        // The sets a sweep keeps share that budget with the live shapes.
+        if let Ok(mut cache) = s.clearance_cache.lock()
+            && let Some(sets) = &mut cache.1
+        {
+            sets.trim(budget.saturating_sub(active_shape_bytes));
         }
         offset = end;
     }

@@ -1971,9 +1971,10 @@ fn a_surface_body_through_a_solid_is_unchecked_not_clear() {
     assert_ne!(r["unchecked_count"], json!(0), "{r}");
 }
 
-/// The triangle sets `inspect.clearance` keeps between calls (`SetCache`, #28214): a body that
-/// stays put while another moves, step after step as in a sweep, is indexed once, and every reply
-/// is the one the code before (each set built anew at each call) gives, bit for bit.
+/// The triangle sets a sweep's `inspect.clearance` calls keep (`SetCache`, #28214): a body that
+/// stays put while another moves, step after step, is indexed once, and every reply is the one
+/// the code before (each set built anew at each call) gives, bit for bit. The session's cache
+/// keeps none.
 mod set_cache {
     use std::sync::{Arc, Mutex};
 
@@ -1996,6 +1997,11 @@ mod set_cache {
     /// they hold the same values (an `f64` prints the shortest text that reads back to its bits).
     fn fields(set: &TriangleSet) -> String {
         format!("{set:?}")
+    }
+
+    /// The sets a sweep's cache keeps.
+    fn sets(cache: &mut PairCache) -> &mut SetCache {
+        cache.1.as_mut().unwrap()
     }
 
     fn occurrence(s: &Session, name: &str) -> u64 {
@@ -2070,20 +2076,20 @@ mod set_cache {
     }
 
     fn sweep(s: &Session, fixed: &[String], steps: usize) -> Sweep {
-        let kept_cache: Arc<Mutex<PairCache>> = Arc::default();
-        let anew_cache: Arc<Mutex<PairCache>> = Arc::default();
+        let kept_cache = Arc::new(Mutex::new(PairCache::keeping_sets()));
+        let anew_cache = Arc::new(Mutex::new(PairCache::keeping_sets()));
         let (mut kept, mut anew, mut built_anew) = (Vec::new(), Vec::new(), 0);
         for k in 0..steps {
             // Never 0: each position is a move.
             let x = -97.5 + 25.0 * k as f64;
             kept.push(step(&mut at(s, x, &kept_cache), fixed));
-            anew_cache.lock().unwrap().1 = SetCache::default();
+            *sets(&mut anew_cache.lock().unwrap()) = SetCache::default();
             anew.push(step(&mut at(s, x, &anew_cache), fixed));
-            built_anew += anew_cache.lock().unwrap().1.built;
+            built_anew += sets(&mut anew_cache.lock().unwrap()).built;
         }
         let (built_kept, reused_kept) = {
-            let c = kept_cache.lock().unwrap();
-            (c.1.built, c.1.reused)
+            let mut c = kept_cache.lock().unwrap();
+            (sets(&mut c).built, sets(&mut c).reused)
         };
         Sweep { kept, anew, built_kept, reused_kept, built_anew, cache: kept_cache }
     }
@@ -2113,9 +2119,9 @@ mod set_cache {
     fn every_kept_set_is_the_set_a_new_build_makes() {
         let (s, names) = scene(3, 3);
         let r = sweep(&s, &names, 4);
-        let cache = r.cache.lock().unwrap();
+        let mut cache = r.cache.lock().unwrap();
         let mut checked = 0;
-        for ((_, bits), (held, set)) in &cache.1.sets {
+        for ((_, bits), (held, set)) in &sets(&mut cache).sets {
             let Some(mesh) = held.upgrade() else { continue };
             let mat = bits.map(|m| m.map(|column| column.map(f64::from_bits)));
             assert_eq!(fields(set), fields(&old_set(&mesh, mat.as_ref())));
@@ -2141,8 +2147,8 @@ mod set_cache {
         m
     }
 
-    fn keep_one(cache: &mut SetCache, mesh: &Arc<Mesh>, mat: Option<&solidcraft_doc::Mat>, budget: usize) {
-        cache.keep([(mesh, mat, Arc::new(old_set(mesh, mat)))], budget);
+    fn keep_one(cache: &mut SetCache, mesh: &Arc<Mesh>, mat: Option<&solidcraft_doc::Mat>) {
+        cache.keep([(mesh, mat, Arc::new(old_set(mesh, mat)))]);
     }
 
     /// Placements are told apart by their bits: no placement and the identity, `0.0` and `-0.0`, are
@@ -2153,12 +2159,12 @@ mod set_cache {
         let placements = [None, Some(solidcraft_doc::IDENTITY), Some(moved(0.0)), Some(moved(-0.0)), Some(moved(f64::NAN)), Some(moved(1e300))];
         let mut cache = SetCache::default();
         // Only the unmoved one kept: the others are not found.
-        keep_one(&mut cache, &mesh, None, usize::MAX);
+        keep_one(&mut cache, &mesh, None);
         for p in placements.iter().skip(1) {
             assert!(cache.get(&mesh, p.as_ref()).is_none(), "{p:?}");
         }
         for p in &placements {
-            keep_one(&mut cache, &mesh, p.as_ref(), usize::MAX);
+            keep_one(&mut cache, &mesh, p.as_ref());
         }
         // Identity and `moved(0.0)` are the same bits: one entry.
         assert_eq!(cache.sets.len(), placements.len() - 1);
@@ -2175,60 +2181,77 @@ mod set_cache {
     fn an_empty_mesh_has_its_set_kept_as_built() {
         let mesh = Arc::new(Mesh::default());
         let mut cache = SetCache::default();
-        keep_one(&mut cache, &mesh, None, usize::MAX);
+        keep_one(&mut cache, &mesh, None);
         let set = cache.get(&mesh, None).unwrap();
         assert!(set.is_empty());
         assert_eq!(fields(&set), fields(&old_set(&mesh, None)));
     }
 
     /// Another mesh is never taken for one that is gone, even with the same points; the set of a
-    /// mesh that is gone is dropped at the next keep.
+    /// mesh that is gone is dropped at the next trim.
     #[test]
     fn a_mesh_that_is_gone_is_never_matched() {
         let mut cache = SetCache::default();
         let first = triangle(0.0);
-        keep_one(&mut cache, &first, None, usize::MAX);
+        keep_one(&mut cache, &first, None);
         drop(first);
         let second = triangle(0.0);
         assert!(cache.get(&second, None).is_none());
-        keep_one(&mut cache, &second, None, usize::MAX);
+        keep_one(&mut cache, &second, None);
+        cache.trim(usize::MAX);
         assert_eq!(cache.sets.len(), 1);
         assert!(cache.get(&second, None).is_some());
     }
 
-    /// It holds no more than its budget: it starts over when full, and a set larger than the budget
-    /// is not kept.
+    /// The sets only the cache holds stay within the room the live shapes leave, and go when they
+    /// do not fit; a set a live shape holds too is counted with that shape, not again.
     #[test]
-    fn the_cache_stays_within_its_budget() {
+    fn the_kept_sets_share_the_shapes_budget() {
         let (a, b) = (triangle(0.0), triangle(1.0));
-        let one = old_set(&a, None).estimated_bytes();
+        let (size_a, size_b) = (old_set(&a, None).estimated_bytes(), old_set(&b, None).estimated_bytes());
         let mut cache = SetCache::default();
-        keep_one(&mut cache, &a, None, one);
-        keep_one(&mut cache, &b, None, one);
-        assert_eq!(cache.sets.len(), 1);
-        assert!(cache.bytes <= one);
-        assert!(cache.get(&b, None).is_some());
-        assert!(cache.get(&a, None).is_none());
-        let mut small = SetCache::default();
-        keep_one(&mut small, &a, None, one - 1);
-        assert!(small.sets.is_empty());
-        assert_eq!(small.bytes, 0);
-        // A set kept again under the same key is counted once.
-        let mut again = SetCache::default();
-        keep_one(&mut again, &a, None, usize::MAX);
-        keep_one(&mut again, &a, None, usize::MAX);
-        assert_eq!((again.sets.len(), again.bytes), (1, one));
+        keep_one(&mut cache, &a, None);
+        keep_one(&mut cache, &b, None);
+        cache.trim(size_a + size_b);
+        assert_eq!(cache.sets.len(), 2);
+        cache.trim(size_a + size_b - 1);
+        assert!(cache.sets.is_empty());
+        keep_one(&mut cache, &a, None);
+        keep_one(&mut cache, &b, None);
+        // A live shape holds `a`'s set: only `b`'s counts.
+        let live = cache.get(&a, None).unwrap();
+        cache.trim(size_b);
+        assert_eq!(cache.sets.len(), 2);
+        cache.trim(size_b - 1);
+        assert!(cache.get(&a, None).is_some());
+        assert!(cache.get(&b, None).is_none());
+        drop(live);
+        cache.trim(size_a - 1);
+        assert!(cache.sets.is_empty());
     }
 
     /// `timeline.compute_all` forgets the sets with the pairs.
     #[test]
     fn clearing_the_pairs_forgets_the_sets() {
         let mesh = triangle(0.0);
-        let mut cache = PairCache::default();
-        keep_one(&mut cache.1, &mesh, None, usize::MAX);
+        let mut cache = PairCache::keeping_sets();
+        keep_one(sets(&mut cache), &mesh, None);
         cache.clear();
-        assert!(cache.1.sets.is_empty());
-        assert_eq!(cache.1.bytes, 0);
+        assert!(sets(&mut cache).sets.is_empty());
+    }
+
+    /// A plain `inspect.clearance` and a sweep leave no triangle set in the session's cache, only
+    /// pairs: the sets live in the sweep's own cache and go with it.
+    #[test]
+    fn the_session_keeps_no_sets() {
+        let (mut s, names) = scene(5, 3);
+        let pairs: Vec<Value> = names.iter().map(|f| json!(["M", f])).collect();
+        run(&mut s, "inspect.clearance", json!({"pairs": pairs, "clearance": MAX_CLEARANCE}));
+        let moving = occurrence(&s, "Moving");
+        run(&mut s, "inspect.sweep_clearance", json!({"occurrence": moving, "direction": [1, 0, 0], "from": -100, "to": 100, "step": 25}));
+        let cache = s.clearance_cache.lock().unwrap();
+        assert!(!cache.0.is_empty());
+        assert!(cache.1.is_none());
     }
 
     /// Sets built over a sweep, before and after (`cargo test -p solidcraft-engine --lib
