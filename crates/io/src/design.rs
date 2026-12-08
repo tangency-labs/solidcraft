@@ -299,7 +299,7 @@ pub fn write_design_container_with_thumbnail(
 /// The design as it is, for a report (a crash, a bug report): written even when this build would
 /// not open it again, since that may be the fault being reported. Saving uses the writers above.
 pub fn write_design_container_as_is(doc: &Document) -> Result<Vec<u8>> {
-    write_container(doc, DesignCompression::Fast, None, None, None, max_design(), ContainerContents::Design, None)
+    write_container(doc, DesignCompression::Fast, None, None, None, max_design(), ContainerContents::DesignUnchecked, None)
 }
 
 /// How container payload blobs are validated when reading a design back.
@@ -362,7 +362,7 @@ pub(crate) fn reopens(bytes: Vec<u8>) -> Result<Vec<u8>> {
         if is_design_container(&bytes) {
             let mut reader = DesignContainerReader::new(Cursor::new(bytes.as_slice()))?;
             check_written_container_parts(&mut reader.reader)?;
-            read_document_with_mode(&mut reader.reader, MAX_RECORD_BODIES, BlobReadMode::WrittenStructureOnly)
+            read_document_within(&mut reader.reader, MAX_RECORD_BODIES, BlobReadMode::WrittenStructureOnly)
         } else {
             crate::read_design(&bytes)
         }
@@ -421,6 +421,7 @@ pub fn write_design_container_with_provenance(
 
 enum ContainerContents<'a> {
     Design,
+    DesignUnchecked,
     Recovery(Option<&'a [u8]>),
     Signed(&'a ProvenanceSave<'a>),
 }
@@ -444,6 +445,9 @@ fn write_container(
     if matches!(contents, ContainerContents::Signed(_)) {
         writer.track_parts(provenance::is_authoritative);
     }
+    let enforce_record_limits = !matches!(contents, ContainerContents::DesignUnchecked);
+    let mut record_bodies = 0usize;
+    let mut seen_record_blobs = std::collections::BTreeSet::<String>::new();
     let mut features = Vec::with_capacity(doc.features.len());
     for feature in &doc.features {
         let replacements = match &feature.kind {
@@ -454,9 +458,22 @@ fn write_container(
                 let mut replaced = fields([("step", Value::String(String::new())), ("step_blob", blob)]);
                 // An import kept as records: they go in a part of their own, compressed as STEP.
                 if let Some(r) = records {
+                    if enforce_record_limits && r.bodies.len() > solidcraft_kernel::IMPORT_MAX_BODIES {
+                        return Err(invalid(format!("import has more than {} bodies", solidcraft_kernel::IMPORT_MAX_BODIES)));
+                    }
                     let text = solidcraft_kernel::records_text(r)?;
+                    let rec_blob = blob_reusing(&mut writer, reuse.as_mut(), text.as_bytes(), "records", true)?;
+                    if enforce_record_limits
+                        && let Some(name) = rec_blob.as_str()
+                        && seen_record_blobs.insert(name.to_owned())
+                    {
+                        record_bodies = record_bodies.saturating_add(r.bodies.len());
+                        if record_bodies > MAX_RECORD_BODIES {
+                            return Err(invalid(format!("imports of more than {} bodies in all", MAX_RECORD_BODIES)));
+                        }
+                    }
                     replaced.insert("records".into(), Value::Null);
-                    replaced.insert("records_blob".into(), blob_reusing(&mut writer, reuse.as_mut(), text.as_bytes(), "records", true)?);
+                    replaced.insert("records_blob".into(), rec_blob);
                 }
                 replaced
             }
@@ -604,7 +621,7 @@ fn write_container(
     match contents {
         ContainerContents::Recovery(Some(draft)) => writer.part(FORM_DRAFT_ENTRY, draft, true)?,
         ContainerContents::Signed(save) => provenance::write(save, &mut writer, &metadata, &container_bytes, &doc.format, &doc.format_pending)?,
-        ContainerContents::Design | ContainerContents::Recovery(None) => {}
+        ContainerContents::Design | ContainerContents::DesignUnchecked | ContainerContents::Recovery(None) => {}
     }
     // The model cache is optional: one that does not fit the container keeps fewer states, or is
     // left out, never a failed save. Encoding it is a save's longest step: not begun once cancelled.
@@ -1907,16 +1924,12 @@ pub(crate) fn is_container_version(format: &str) -> bool {
 }
 
 fn read_document<R: Read + Seek>(reader: &mut PackageReader<R>) -> Result<Document> {
-    read_document_within(reader, MAX_RECORD_BODIES)
+    read_document_within(reader, MAX_RECORD_BODIES, BlobReadMode::Full)
 }
 
 /// [`read_document`] with at most `record_bodies` bodies in the import records parts it keeps
 /// (tests read with fewer than [`MAX_RECORD_BODIES`]).
-fn read_document_within<R: Read + Seek>(reader: &mut PackageReader<R>, record_bodies: usize) -> Result<Document> {
-    read_document_with_mode(reader, record_bodies, BlobReadMode::Full)
-}
-
-fn read_document_with_mode<R: Read + Seek>(reader: &mut PackageReader<R>, record_bodies: usize, mode: BlobReadMode) -> Result<Document> {
+fn read_document_within<R: Read + Seek>(reader: &mut PackageReader<R>, record_bodies: usize, mode: BlobReadMode) -> Result<Document> {
     if drawing::container_kind(reader)? == FileKind::Drawing {
         return Err(IoError::Invalid("this file is a SolidCraft drawing, not a design: open it as a drawing".into()));
     }
@@ -5535,7 +5548,7 @@ mod tests {
         let metadata: Value = serde_json::from_slice(&written["document.json"]).unwrap();
         let last = metadata["features"][parts_count - 1]["records_blob"].as_str().unwrap().to_string();
         let open = |entries: &BTreeMap<String, Vec<u8>>, limit: usize| {
-            read_document_within(&mut PackageReader::new(Cursor::new(package(entries))).unwrap(), limit)
+            read_document_within(&mut PackageReader::new(Cursor::new(package(entries))).unwrap(), limit, BlobReadMode::Full)
         };
         for newer in [false, true] {
             let mut entries = written.clone();
@@ -7176,5 +7189,15 @@ mod tests {
         assert!(reopens(corrupted.clone()).is_ok());
         assert_eq!(reopens_blobs_inflated(), 0);
         assert!(crate::read_design(&corrupted).is_err());
+    }
+
+    #[test]
+    fn write_design_rejects_import_records_above_body_limit() {
+        let max = solidcraft_kernel::IMPORT_MAX_BODIES;
+        let records = Arc::new(tiny_records(max + 1, "oversized"));
+        let mut doc = Document::new("Records");
+        doc.add_feature(records_import(&records), Some("Too many")).unwrap();
+        let err = write_design_container(&doc).unwrap_err().to_string();
+        assert!(err.contains(&format!("more than {max} bodies")), "{err}");
     }
 }
