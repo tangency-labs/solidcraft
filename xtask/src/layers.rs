@@ -67,6 +67,9 @@ pub const TABLE: &[(&str, Class)] = &[
     // kernel only through the adapter's router (above it in the same layer, INTRA_LAYER_ORDER)
     ("feature-sheet-metal", Class::Layer(1)),
     ("feature-cam", Class::Layer(1)),
+    // Forms: editable subdivision cages, their fitting, Match and pipes, on geom alone (its kernel
+    // services through geom), so the kernel adapter's tests can build Form cages
+    ("feature-forms", Class::Layer(1)),
     ("feature-cell-grid", Class::Layer(1)),
     ("feature-contact", Class::Layer(1)),
     ("feature-drawing", Class::Layer(1)),
@@ -169,6 +172,8 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["gpu", "mcp"],
     // the adapter uses smlib and step; the router uses only the adapter
     &["smlib", "kernel-solidcore"],
+    // the adapter's subdivision chart tests fit Form cages (dev only)
+    &["feature-forms", "kernel-solidcore"],
     &["step", "kernel-solidcore"],
     &["kernel-solidcore", "kernel"],
     &["kernel", "sketch"],

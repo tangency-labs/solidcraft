@@ -181,6 +181,13 @@ fn holding_still_in_the_dimension_tool_picks_the_line_underneath() {
     h.step(&json!({"click": {"handle": format!("select_other:{row}")}})).unwrap();
     assert!(!crate::select_other::is_open(&h.app));
     assert_eq!(h.app.tool.as_ref().map(|t| t.picks.clone()), Some(vec!["l2".to_string()]));
+    // Parallel takes curves only: at the lines' shared end, no point is listed.
+    crate::tools::finish(&mut h.app);
+    h.app.start("sketch.constraint.parallel");
+    h.settle();
+    let end = h.call("ui.at", json!({"sketch":[0,10]}))["result"].clone();
+    h.step(&json!({"hold": end})).unwrap();
+    assert_eq!(labels(&h), ["Line 1", "Line 2"]);
 }
 
 #[test]
