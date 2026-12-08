@@ -195,7 +195,7 @@ fn creased_face_pairs(definition: &Definition, patch_roots: Option<&[usize]>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_geom::subdivision::{EdgeCrease, primitives::Parameters};
+    use solidcraft_feature_forms::{EdgeCrease, primitives::Parameters};
 
     /// A Form of the 2×2 flat sheet's points with `faces` and these cage edges creased.
     fn sheet(faces: Vec<Vec<usize>>, creased: &[[usize; 2]]) -> Definition {
