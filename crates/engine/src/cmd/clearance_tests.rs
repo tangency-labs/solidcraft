@@ -1990,7 +1990,8 @@ fn two_cylinders_side_by_side_report_the_gap_between_them() {
     for gap in [0.0, 0.001, 0.5] {
         let mut s = Session::default();
         run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "base": [0, 0, 0], "axis": [0, 0, 1], "operation": "new", "body_name": "A"}));
-        run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "base": [10.0 + gap, 0, 0], "axis": [0, 0, 1], "operation": "new", "body_name": "B"}));
+        let b = json!({"radius": 5, "height": 20, "base": [10.0 + gap, 0, 0], "axis": [0, 0, 1], "operation": "new", "body_name": "B"});
+        run(&mut s, "solid.cylinder", b);
         let c = run(&mut s, "inspect.clearance", json!({"clearance": 1}));
         assert!((f(&c["near"][0]["distance_mm"]) - gap).abs() < 1e-6, "gap {gap}: {c}");
     }
