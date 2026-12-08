@@ -115,6 +115,7 @@ pub mod file_library;
 pub mod file_locks;
 pub mod forms_prototype;
 pub mod frame;
+pub mod frame_cut_list;
 pub mod frame_plate;
 pub mod free_occurrences;
 pub mod gears;

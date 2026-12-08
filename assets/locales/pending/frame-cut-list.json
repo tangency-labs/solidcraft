@@ -1,0 +1,10 @@
+{
+  "en": { "cmd.frame.cut_list": "Frame Cut List" },
+  "ar": { "cmd.frame.cut_list": "قائمة قطع الإطار" },
+  "de": { "cmd.frame.cut_list": "Zuschnittliste Rahmen" },
+  "he": { "cmd.frame.cut_list": "רשימת חיתוך למסגרת" },
+  "ja": { "cmd.frame.cut_list": "フレーム切断リスト" },
+  "pl": { "cmd.frame.cut_list": "Wykaz cięć ramy" },
+  "vi": { "cmd.frame.cut_list": "Danh sách cắt khung" },
+  "zh": { "cmd.frame.cut_list": "框架切割清单" }
+}
