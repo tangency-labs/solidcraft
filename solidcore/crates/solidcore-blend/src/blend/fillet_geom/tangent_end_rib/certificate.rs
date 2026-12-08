@@ -66,7 +66,8 @@ use crate::error::Result;
 use crate::geom::certified::{next_down, next_up};
 use crate::geom::expansion::two_sum;
 use crate::geom::krawczyk::{
-    contraction, inverse_of_columns3, krawczyk, krawczyk_region, newton, plus_c_times, Linearised,
+    contraction_in, inverse_of_columns3, krawczyk, krawczyk_region, newton, plus_c_times, radii_in,
+    Linearised,
 };
 use crate::geom::vector3d::sqrt;
 use crate::kernel::Kernel;
@@ -379,24 +380,47 @@ fn norm(a: V3<Ivl>) -> f64 {
     (sq(a.x) + sq(a.y) + sq(a.z)).sqrt().hi
 }
 
-/// The solutions `x` of `J x = b` for every matrix of the columns `cols` and every `b`,
-/// enclosed: with `C` the inverse of `J`'s middle and `q = ||I − C J|| < 1`,
-/// `|x| <= |C b| / (1 − q)` and `x ∈ C b + (I − C J) x`. `None` where `q >= 1`.
-fn solve_over(cols: [V3<Ivl>; 3], b: V3<Ivl>) -> Option<[Ivl; 3]> {
-    let mid = cols.map(|c| [c.x.mid(), c.y.mid(), c.z.mid()]);
-    let c = inverse_of_columns3(&mid)?;
+/// `I − C J` over the matrices of the columns `cols` and its norm `q`, for `C` the inverse
+/// of their middle `mid`: [`contraction_in`], the maximum norm where that is below 1, else
+/// the maximum norm scaled by the unknowns' own scales where that is smaller (#13692), with
+/// those scales. The rib's unknowns are the fillet surface's `alpha` and the end surface's
+/// `u` and `v`: on a large round a unit of `alpha` moves the fillet by hundreds of
+/// millimetres and a unit of `u` the end by one, and the plain row sums add the two
+/// (#28037).
+fn contraction_of(
+    c: &[[f64; 3]; 3],
+    cols: [V3<Ivl>; 3],
+    mid: &[[f64; 3]; 3],
+) -> ([[Ivl; 3]; 3], f64, Option<[f64; 3]>) {
     let cols = cols.map(arr);
     let rows: [[Ivl; 3]; 3] =
         core::array::from_fn(|r| cols.map(|col| col.get(r).copied().unwrap_or(ZERO)));
-    let (cm, q) = contraction(&c, &rows);
+    let jm: [[f64; 3]; 3] =
+        core::array::from_fn(|r| mid.map(|col| col.get(r).copied().unwrap_or(f64::NAN)));
+    contraction_in(c, &rows, &jm)
+}
+
+/// The solutions `x` of `J x = b` for every matrix of the columns `cols` and every `b`,
+/// enclosed: with `C` the inverse of `J`'s middle and `q = ||I − C J|| < 1` in the norm
+/// [`contraction_of`] takes, `|x| <= |C b| / (1 − q)` in that norm ([`radii_in`]) and
+/// `x ∈ C b + (I − C J) x`. `None` where `q >= 1`.
+fn solve_over(cols: [V3<Ivl>; 3], b: V3<Ivl>) -> Option<[Ivl; 3]> {
+    let mid = cols.map(|c| [c.x.mid(), c.y.mid(), c.z.mid()]);
+    let c = inverse_of_columns3(&mid)?;
+    let (cm, q, scales) = contraction_of(&c, cols, &mid);
     (q < 1.0).then_some(())?;
     let cb = times(&c, arr(b));
-    let size = cb.iter().fold(0.0_f64, |m, x| cmax(m, x.mag()));
-    let r = (Ivl::from(size) / (Ivl::from(1.0) - Ivl::from(q))).hi;
-    if !r.is_finite() {
+    let r = match scales {
+        None => {
+            let size = cb.iter().fold(0.0_f64, |m, x| cmax(m, x.mag()));
+            [(Ivl::from(size) / (Ivl::from(1.0) - Ivl::from(q))).hi; 3]
+        }
+        Some(d) => radii_in(&cb.map(Ivl::mag), (Ivl::from(1.0) - Ivl::from(q)).lo, Some(&d)),
+    };
+    if !r.iter().all(|x| x.is_finite()) {
         return None;
     }
-    Some(plus_c_times(cb, &cm, &[Ivl::new(-r, r); 3]))
+    Some(plus_c_times(cb, &cm, &r.map(|ri| Ivl::new(-ri, ri))))
 }
 
 /// The rib's definition and its three curves, for the certificate of its spans.
@@ -896,19 +920,17 @@ impl Rib<'_, '_> {
     }
 
     /// `q = ||I − C J||` of the rib's Jacobian `J = [S_alpha, −E_u, −E_v]` over the piece `t`
-    /// (its root in the box `y`), `C` the inverse of `J` at the box's middle, as
-    /// [`solve_over`] takes it: the solves over the box hold only below 1. `None` where `J`
-    /// is not enclosed or its middle is singular.
+    /// (its root in the box `y`), `C` the inverse of `J` at the box's middle, in the norm
+    /// [`contraction_of`] takes, as [`solve_over`] takes it: the solves over the box hold
+    /// only below 1. `None` where `J` is not enclosed or its middle is singular.
     fn contraction_over(&self, t: Ivl, y: [Ivl; 3]) -> Option<f64> {
         let [a, u, v] = y;
         let s = self.fillet_over(self.sigma(t).0, a, 1)?;
         let e = partials_over(self.end, u, v, 1)?;
         let cols = [s(0, 1), neg(e.at(1, 0)), neg(e.at(0, 1))];
-        let c = inverse_of_columns3(&cols.map(|c| [c.x.mid(), c.y.mid(), c.z.mid()]))?;
-        let cols = cols.map(arr);
-        let rows: [[Ivl; 3]; 3] =
-            core::array::from_fn(|r| cols.map(|col| col.get(r).copied().unwrap_or(ZERO)));
-        let (_, q) = contraction(&c, &rows);
+        let mid = cols.map(|c| [c.x.mid(), c.y.mid(), c.z.mid()]);
+        let c = inverse_of_columns3(&mid)?;
+        let (_, q, _) = contraction_of(&c, cols, &mid);
         q.is_finite().then_some(q)
     }
 

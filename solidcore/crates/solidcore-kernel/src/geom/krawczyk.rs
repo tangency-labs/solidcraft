@@ -243,7 +243,7 @@ pub(crate) fn scaled_contraction<T: KNumber, const N: usize>(c: &[[T; N]; N], d:
 /// narrow the box, while `C` contracts by far less than 1 in the norm that weighs each
 /// unknown by its own scale. Both are norms, so either proves the theorem; a caller bounds
 /// `x = b + C x` in the norm `q` was taken in ([`radii_in`]).
-pub(crate) fn contraction_in<T: KNumber, const N: usize>(
+pub fn contraction_in<T: KNumber, const N: usize>(
     y: &[[f64; N]; N],
     jac: &[[T; N]; N],
     jm: &[[f64; N]; N],
@@ -268,7 +268,7 @@ pub(crate) fn contraction_in<T: KNumber, const N: usize>(
 /// the maximum norm (`None`) every radius is `max_i |b_i| / gap`, the certificate's and the
 /// tube's bound as before; in the scaled one `r_j = d_j max_i (|b_i| / d_i) / gap`. Every
 /// operation is rounded up.
-pub(crate) fn radii_in<const N: usize>(
+pub fn radii_in<const N: usize>(
     b_mag: &[f64; N],
     gap: f64,
     scales: Option<&[f64; N]>,
