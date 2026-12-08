@@ -11,17 +11,17 @@
 //! sampled arguments, against a 60-digit reference.
 //!
 //! Zeros, infinities, NaNs and quotients beyond `2^60` either way go to the libm crate's
-//! `atan2`, which is exact or correctly rounded there. Every operation is IEEE 754 `f64`
+//! `atan2`, which is exact or within half an ulp there. Every operation is IEEE 754 `f64`
 //! arithmetic or `libm::fma`, so every platform gets the same bits. Not upstream. No recursion.
 //!
-//! The polynomial is FreeBSD's `s_atan.c`, whose notice follows:
-//!
-//! Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
-//!
-//! Developed at SunPro, a Sun Microsystems, Inc. business.
-//! Permission to use, copy, modify, and distribute this
-//! software is freely granted, provided that this notice
-//! is preserved.
+//! The polynomial is FreeBSD's `s_atan.c`; its notice is below.
+
+// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+//
+// Developed at SunPro, a Sun Microsystems, Inc. business.
+// Permission to use, copy, modify, and distribute this
+// software is freely granted, provided that this notice
+// is preserved.
 
 /// `atan(t) = t - t^3 (AT[0] - AT[1] t^2 + ...)` on `|t| <= 7/16` (`s_atan.c`'s `aT`).
 const AT: [f64; 11] = [
