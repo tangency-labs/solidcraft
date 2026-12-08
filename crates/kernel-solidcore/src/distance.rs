@@ -6,7 +6,7 @@
 //! points, each body offers the face there and the edges of that face that pass close by; the
 //! points are moved in turn to the nearest point of one feature from the other (alternating
 //! projection) until they settle, on analytic surfaces in closed form, on other surfaces through
-//! the record's point inversion ([`SurfaceEval::project`]) and on curves by a bracketed search of
+//! the record's point inversion ([`ExactSurface::project`]) and on curves by a bracketed search of
 //! the record curve's own points. A point that settles off its face (past the
 //! face's boundary) is dropped: the face's edges, offered too, then carry the minimum.
 
@@ -14,11 +14,12 @@ use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+use solidcore_ops::eval_curve::ExactCurve;
+use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
 use solidcore_record::brep::Curve;
 use solidcraft_geom::mesh_distance::{MeshClosest, TriangleSet};
 use solidcraft_geom::{Aabb3, Mesh};
-use solidcraft_kernel_services::brep::eval::{CurveEval, SurfaceEval};
 
 use crate::body::{Body, PointClass};
 use crate::surface_kind::{FaceSurface, surface_of};
@@ -37,8 +38,8 @@ pub struct DistanceShape<'a> {
     mesh_transform: Option<[[f64; 4]; 4]>,
     set: TriangleSet,
     chord: f64,
-    faces: OnceLock<Vec<OnceLock<Option<SurfaceEval>>>>,
-    edges: OnceLock<Vec<OnceLock<Option<(CurveEval, [f64; 2])>>>>,
+    faces: OnceLock<Vec<OnceLock<Option<ExactSurface>>>>,
+    edges: OnceLock<Vec<OnceLock<Option<(ExactCurve, [f64; 2])>>>>,
     surfaces: OnceLock<Vec<OnceLock<Option<FaceSurface>>>>,
 }
 
@@ -88,8 +89,8 @@ impl<'a> DistanceShape<'a> {
 
     /// Rough heap footprint of this shape's triangle hierarchy and lazy evaluator tables in bytes.
     pub fn estimated_bytes(&self) -> usize {
-        let face_slots = self.faces.get().map_or(0, |v| v.capacity().saturating_mul(std::mem::size_of::<OnceLock<Option<SurfaceEval>>>()));
-        let edge_slots = self.edges.get().map_or(0, |v| v.capacity().saturating_mul(std::mem::size_of::<OnceLock<Option<(CurveEval, [f64; 2])>>>()));
+        let face_slots = self.faces.get().map_or(0, |v| v.capacity().saturating_mul(std::mem::size_of::<OnceLock<Option<ExactSurface>>>()));
+        let edge_slots = self.edges.get().map_or(0, |v| v.capacity().saturating_mul(std::mem::size_of::<OnceLock<Option<(ExactCurve, [f64; 2])>>>()));
         let surf_slots = self.surfaces.get().map_or(0, |v| v.capacity().saturating_mul(std::mem::size_of::<OnceLock<Option<FaceSurface>>>()));
         self.set.estimated_bytes().saturating_add(face_slots).saturating_add(edge_slots).saturating_add(surf_slots)
     }
@@ -104,16 +105,16 @@ impl<'a> DistanceShape<'a> {
         self.set.closest(&other.set, limit)
     }
 
-    fn face_eval(&self, face: usize) -> Option<&SurfaceEval> {
+    fn face_eval(&self, face: usize) -> Option<&ExactSurface> {
         let slots = self.faces.get_or_init(|| (0..self.body.face_count()).map(|_| OnceLock::new()).collect());
-        slots.get(face)?.get_or_init(|| self.body.record().faces.get(face).and_then(|f| SurfaceEval::new(f.parameters()).ok())).as_ref()
+        slots.get(face)?.get_or_init(|| self.body.record().faces.get(face).and_then(|f| ExactSurface::new(f.parameters()).ok())).as_ref()
     }
 
-    fn edge_eval(&self, edge: usize) -> Option<&(CurveEval, [f64; 2])> {
+    fn edge_eval(&self, edge: usize) -> Option<&(ExactCurve, [f64; 2])> {
         let slots = self.edges.get_or_init(|| (0..self.body.edge_count()).map(|_| OnceLock::new()).collect());
         slots
             .get(edge)?
-            .get_or_init(|| self.body.record().edges.get(edge).and_then(|e| CurveEval::new(e.parameters()).ok().map(|c| (c, e.interval))))
+            .get_or_init(|| self.body.record().edges.get(edge).and_then(|e| ExactCurve::read(e.parameters()).ok().map(|c| (c, e.interval))))
             .as_ref()
     }
 

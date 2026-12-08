@@ -6832,6 +6832,8 @@ version = "0.58.3"
 dependencies = [
  "cad-geom",
  "log",
+ "serde",
+ "serde_json",
  "solidcraft-kernel-api",
  "solidcraft-kernel-probe",
  "solidcraft-kernel-solidcore",

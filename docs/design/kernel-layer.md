@@ -670,6 +670,18 @@ lazy, so a body another kernel made exports it only when something asks for it.
   record anyway, for names and display.
 - **Backends don't convert directly into each other.** They always go through the record, so N
   backends need N adapters, not N².
+- **Built (2026-12-07): an operation routed to a kernel imports its operands.** A kernel the
+  route asks for an operation on a body it did not make imports that body from its record
+  (`HeldKernel::import`, which gives the kernel's id of each record face and edge). The import
+  happens once per record and kernel, kept by the record's identity while the record lives. The
+  result's history is renumbered through those ids exactly. An import that does not map the
+  record one to one is refused, so solidcore runs the operation, counted. A body another kernel
+  holds is imported the same way, from the record that kernel exports (canonical order), and so
+  is the sheet of a split's face tool. A failure that solidcore's rerun refuses too is counted as
+  a refusal both make, not as a fallback. The router decides what to import and counts it
+  (`crates/kernel`, `held_kernel::holds_all`); the adapter makes and keeps the import and
+  renumbers through it (`adopt::import`). One operation at a time is measured this way with
+  `cargo xtask naming-corpus --kernel loopback --route fillet=loopback`.
 
 ### Exact bodies: crossing in memory
 

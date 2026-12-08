@@ -3,11 +3,11 @@
 
 use super::*;
 use crate::bridge::{bridge, sample_grid};
-use solidcraft_kernel_services::brep::eval::SurfaceEval;
+use solidcore_ops::eval_surface::ExactSurface;
 
 /// The blend's surface: it is one face.
-fn surface_of(body: &Body) -> SurfaceEval {
-    SurfaceEval::new(&body.record().faces[0].surface).unwrap()
+fn surface_of(body: &Body) -> ExactSurface {
+    ExactSurface::new(&body.record().faces[0].surface).unwrap()
 }
 
 /// Position and the run direction's first three derivatives at `(t, v)` of the face, read with the
