@@ -1068,7 +1068,12 @@ fn contextual_scope_notes_wrap_with_native_tokens_instead_of_clipping() {
     let mut h = fixture();
     select_editor(&mut h.app, Editor::Scene);
     h.frames(3);
-    let rect = crate::scenario::rect_of("dialog:note:render.scene_preserves_design").unwrap();
+    let top = "dialog:note:render.scene_preserves_design";
+    let bottom = "dialog:note:render.scene_reminder";
+    for id in [top, bottom] {
+        assert_eq!(crate::scenario::rects(id).iter().filter(|(name, _)| name == id).count(), 1, "{id} has a single publisher");
+    }
+    let rect = crate::scenario::rect_of(top).unwrap();
     let inspector = crate::scenario::rect_of("render:inspector").unwrap();
     assert!(rect.height() > Tokens::get().font_small + Tokens::get().space_8, "long scope notice must have more than one line");
     assert!(inspector.contains_rect(rect));

@@ -406,7 +406,7 @@ pub(super) fn scene_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
     });
     let title = tr!(app, "render.scene_reminders").to_string();
     ui_kit::section(ui, "render_scene_reminders", &title, true, |ui| {
-        ui_kit::text(ui, tr!(app, "render.scene_reminder"), ui_kit::Text::Note("render.scene_preserves_design"));
+        ui_kit::text(ui, tr!(app, "render.scene_reminder"), ui_kit::Text::Note("render.scene_reminder"));
     });
 }
 
