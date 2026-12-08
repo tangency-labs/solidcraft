@@ -468,6 +468,15 @@ maths in kernel-neutral `cad-*` crates and left a feature's maths in its feature
     an interface family; the kernel only builds the bodies it asks for. Since 2026-12-07 the fits
     it runs on the mesh's points (planes, cylinders, spheres and the rest) are solidcore's maths;
     the feature keeps the choices.
+  - **Forms maths is solidcore's (2026-12-07).** Catmull-Clark subdivision and everything computed
+    on a control cage (the subdivision stencils and limit evaluation, Match, cage fitting,
+    symmetry, pipe networks and the form services) is geometry any CAD app with subdivision
+    modelling needs, so it lives in a solidcore crate: where it is in `solidcore-kernel` today,
+    and in its own crate when the split reaches it. `crates/feature-forms` keeps only the feature
+    glue: the commands and their parameters, the cage as document state, which cage elements an
+    edit picks, naming, and the calls into solidcore through `kernel-api`. The maths that came into
+    `crates/feature-forms` from `crates/geom` moves into that solidcore crate too, and nothing more
+    moves out of solidcore into the app.
 
 #### The neutral crate: `cad-values` (amendment, 2026-12-01)
 
