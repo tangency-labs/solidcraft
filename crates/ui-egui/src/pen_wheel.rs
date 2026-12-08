@@ -265,8 +265,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, at: Pos2, list: &[It
     let inner = !wheel.levels.is_empty();
     // With category rings off, the root More hands over to the full list, as before rings existed.
     let rings = app.preferences.pen_wheel_categories;
-    let transition =
-        hot.and_then(|k| wedges.get(k)).is_some_and(|item| item.enabled && (!item.children.is_empty() || (item.id == MORE && rings)));
+    let transition = hot.and_then(|k| wedges.get(k)).is_some_and(|item| item.enabled && (!item.children.is_empty() || (item.id == MORE && rings)));
     let released_back = released && wheel.flick && wheel.anchor.is_some() && choice_offset.is_some();
     let step = if tapped && offset.is_none_or(|o| !o.is_finite() || o.length() > crate::ui_kit::RADIAL_RADIUS) {
         Step::Close
