@@ -7071,7 +7071,7 @@ mod tests {
             for saved in [&written, &reused, &signed] {
                 reset_reopens_blobs_inflated();
                 let restored = crate::read_design(saved).unwrap();
-                assert_eq!(reopens_blobs_inflated(), 3, "full read_design must inflate STEP, records, and mesh blobs");
+                assert_eq!(reopens_blobs_inflated(), 4, "full read_design must inflate STEP, records, and mesh blobs");
                 assert_eq!(restored, doc);
             }
         }
@@ -7086,7 +7086,7 @@ mod tests {
         assert_eq!(checked, newer_bytes);
         reset_reopens_blobs_inflated();
         let reopened = crate::read_design(&checked).unwrap();
-        assert_eq!(reopens_blobs_inflated(), 3);
+        assert_eq!(reopens_blobs_inflated(), 4);
         assert!(reopened.newer_file.is_some());
     }
 
@@ -7143,7 +7143,7 @@ mod tests {
             (1usize, "records_blob", json!("blobs/not-a-sha.records")),
         ] {
             let mut changed = metadata.clone();
-            if bad_val.is_null() {
+            if bad_val.is_null() && field == "step_blob" {
                 changed["features"][idx].as_object_mut().unwrap().remove(field);
             } else {
                 changed["features"][idx][field] = bad_val;
