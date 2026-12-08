@@ -32,6 +32,7 @@ const NDT_COLUMNS: [&str; 5] = ["VT", "PT", "MT", "UT", "RT"];
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Export Welds", crate::checked!("weld.export", export))
     .icon("weld")
     .noundo()
+    .doc_only()
     .contract(&CONTRACT)
     .output(output_schema_for::<WeldExported>)
     .params(concat!(
@@ -263,7 +264,11 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let mut reply = WeldExported { format, welds, rows, path: None, text: None, param_warnings: Vec::new() };
     match request.path {
         Some(path) => {
-            solidcraft_io::vfs::write(&path, text.as_bytes()).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+            // Checked just before writing, then written whole or not at all: a failed write
+            // leaves the list that was there, as the sheet export does.
+            solidcraft_io::vfs::check(&path).map_err(|e| EngineError::Other(e.to_string()))?;
+            solidcraft_io::write_atomic(std::path::Path::new(&path), text.as_bytes(), false)
+                .map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
             reply.path = Some(path);
         }
         None => reply.text = Some(text),
