@@ -14,6 +14,15 @@ pub const MAX_PARTIAL_ORDER: usize = 4;
 /// `i + j ≤` [`MAX_PARTIAL_ORDER`] and zero past it.
 pub type Partials = [[Vec3; MAX_PARTIAL_ORDER + 1]; MAX_PARTIAL_ORDER + 1];
 
+/// A surface's parameter box and periods, per parameter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ParamDomain {
+    /// Bounded ranges (`None`: unbounded, as a plane's).
+    pub range: [Option<(f64, f64)>; 2],
+    /// Periods (`None`: not periodic).
+    pub period: [Option<f64>; 2],
+}
+
 /// A curve record ready to evaluate. `None` when the point cannot be had (outside the curve's
 /// domain, a vanishing weight, a step that does not converge).
 pub trait CurveEval {
@@ -31,6 +40,10 @@ pub trait SurfaceEval {
     fn derivs(&self, u: f64, v: f64) -> Option<(Vec3, Vec3, Vec3)>;
     /// The partials up to [`MAX_PARTIAL_ORDER`] at (u, v).
     fn partials(&self, u: f64, v: f64) -> Option<Partials>;
+    /// The parameter box and periods.
+    fn domain(&self) -> ParamDomain;
+    /// The parameters of `p`, a point within `accept` of the surface, from `near` when given.
+    fn project(&self, p: Vec3, near: Option<[f64; 2]>, accept: f64) -> Option<[f64; 2]>;
 }
 
 /// Why a record's curve or surface was not made ready to evaluate.
@@ -81,6 +94,12 @@ impl SurfaceEval for NoEval {
         match *self {}
     }
     fn partials(&self, _: f64, _: f64) -> Option<Partials> {
+        match *self {}
+    }
+    fn domain(&self) -> ParamDomain {
+        match *self {}
+    }
+    fn project(&self, _: Vec3, _: Option<[f64; 2]>, _: f64) -> Option<[f64; 2]> {
         match *self {}
     }
 }
