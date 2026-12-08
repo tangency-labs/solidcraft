@@ -60,6 +60,22 @@ pub(crate) fn open(app: &mut SolveApp, id: u64) -> Result<(), String> {
     let first = *ids.first().ok_or("the folder holds no holes")?;
     crate::dialogs::cancel(app);
     let mut d = crate::dialogs::for_feature(app, first, None).ok_or("the hole can't be edited here")?;
+    // It opens as a clearance hole only when every hole is one (#17948): a new bolt size, fit or
+    // head then goes to each as the bolt it is sized for. A hole made from its numbers (or a
+    // tapped one) would keep them and take the size as a record only, so a folder with any such
+    // hole opens from the first hole's numbers, as Edit Hole opened every hole before.
+    let all_clearance = ids.iter().all(|id| {
+        matches!(
+            app.session.doc.feature(*id).map(|f| &f.kind),
+            Some(solidcraft_engine::doc::FeatureKind::Hole { clearance: Some(_), thread: None, .. })
+        )
+    });
+    if !all_clearance && let crate::dialogs::Kind::Hole { opts, .. } = &mut d.kind {
+        opts.clearance = false;
+        opts.clearance_diameter = None;
+        opts.head = 0;
+        opts.head_filled = None;
+    }
     d.editing = None;
     d.inputs.clear();
     d.active = 0;

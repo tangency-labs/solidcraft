@@ -698,6 +698,59 @@ fn edit_holes_on_a_folder_changes_what_was_edited_in_every_hole_and_keeps_the_re
     assert!(h.step(&json!({"call": "ui.editFolder", "params": {"folder": "Mixed"}})).is_err());
 }
 
+/// #17948: a folder of clearance holes opens as one, and a new bolt size sizes each hole and its
+/// counterbore for that bolt: ISO 273 normal fit M5 5.5 mm, ISO 4762 M5 (dk 8.5, k 5) with the
+/// 0.5 mm gap Ø9.5 × 5.5. A folder that also holds a hole made from its numbers opens from the
+/// first hole's numbers, as before, so that hole never takes a bolt size it would keep only as a
+/// record.
+#[test]
+fn edit_holes_on_a_folder_of_clearance_holes_sizes_each_for_a_new_bolt() {
+    use solidcraft_engine::doc::HoleKind;
+    let mut h = block_as_installed();
+    for (name, x, y) in [("C1", 25, 8), ("C2", 25, 22), ("C3", 35, 15)] {
+        h.app.run("solid.hole", json!({"position": [x, y, 20], "clearance": "M3", "head": "ISO 4762", "name": name})).unwrap();
+    }
+    h.app
+        .run("solid.hole", json!({"position": [10, 24, 20], "diameter": 3.4, "type": "counterbore", "cb_diameter": 7, "cb_depth": 3, "name": "P"}))
+        .unwrap();
+    h.app.run("timeline.group", json!({"name": "Bolts", "features": ["C1", "C2"]})).unwrap();
+    h.app.run("timeline.group", json!({"name": "Mixed", "features": ["C3", "P"]})).unwrap();
+    let opened = |h: &mut Harness, folder: &str| {
+        h.step(&json!({"call": "ui.editFolder", "params": {"folder": folder}})).unwrap();
+        h.frames(3);
+        match h.app.dialog.as_ref().map(|d| &d.kind) {
+            Some(Kind::Hole { opts, .. }) => (opts.clearance, opts.head),
+            _ => panic!("the Hole dialog is open"),
+        }
+    };
+    assert_eq!(opened(&mut h, "Mixed"), (false, 0), "P is made from its numbers");
+    crate::dialogs::cancel(&mut h.app);
+    assert_eq!(opened(&mut h, "Bolts"), (true, 1), "both are M3 socket head clearance holes");
+    match h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        Some(Kind::Hole { opts, .. }) => opts.clearance_size = "M5".into(),
+        _ => panic!("the Hole dialog is open"),
+    }
+    h.frames(3);
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    let doc = &h.app.session.doc;
+    let sizes = |name: &str| {
+        let f = doc.features.iter().find(|f| f.name == name).unwrap();
+        let mm = |e: &solidcraft_engine::doc::Expr| doc.eval(e, solidcraft_engine::doc::expr::Kind::Length).unwrap();
+        match &f.kind {
+            FeatureKind::Hole { diameter, hole: HoleKind::Counterbore { cb_diameter, cb_depth, .. }, clearance, .. } => {
+                (clearance.as_ref().map(|c| c.size.clone()), [mm(diameter), mm(cb_diameter), mm(cb_depth)])
+            }
+            other => panic!("{name}: not a counterbore: {other:?}"),
+        }
+    };
+    for name in ["C1", "C2"] {
+        assert_eq!(sizes(name), (Some("M5".to_string()), [5.5, 9.5, 5.5]), "{name}");
+    }
+    assert_eq!(sizes("C3"), (Some("M3".to_string()), [3.4, 6.5, 3.5]), "not in the folder");
+}
+
 /// Single holes on the block's top and front faces, made with OK; the new Hole features' ids.
 fn holes_on_two_faces(h: &mut Harness) -> Vec<u64> {
     let before = h.app.session.doc.features.len();
