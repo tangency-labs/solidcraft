@@ -231,8 +231,9 @@ fn picked_rounds(
 /// (#23551) The places in `picked` of the rounds that have no length at `radii`: both ends are
 /// corners of three rounds whose balls are one ball (a plate's upright edge at half its
 /// thickness). `None` unless every round is one [`round`] reads, at least one is such a short
-/// round, each short is convex, no corner holds two, and the three planes at each short's
-/// corners are square to each other.
+/// round, each short is convex, no corner holds two, and each short's edge is square to the
+/// plane at each of its corners that it does not lie on (its own two planes may meet at any
+/// angle, solidcore#3577).
 pub(crate) fn full_round_shorts(
     rec: &r::Brep,
     picked: &[u32],
@@ -278,21 +279,21 @@ pub(crate) fn full_round_shorts(
             if three.len() != 3 || three.iter().filter(|q| shorts.contains(q)).count() > 1 {
                 return None;
             }
-            // the three planes are square to each other exactly when each round's edge is
-            // square to the plane it does not lie on
+            // the short's edge is square to the cap, the corner's plane it does not lie on:
+            // rounded first, it leaves a cylinder whose axis is square to the cap, so the
+            // ball touching the cap and that cylinder stands still on the axis, and the cap's
+            // rounds over the cylinder's arc are that ball's sphere whatever angle the short's
+            // own two planes make (solidcore#3577)
             let at = input.point(v)?;
-            for q in three {
-                let rq = rounds.get(*q)?;
-                let own = rq.uses.map(|u| u.face);
-                let third = three
-                    .iter()
-                    .filter_map(|o| rounds.get(*o))
-                    .flat_map(|o| o.uses)
-                    .map(|u| u.face)
-                    .find(|f| !own.contains(f))?;
-                let (plane, outward) = input.plane(third)?;
-                rq.round.open_end(at, plane, outward)?;
-            }
+            let own = rd.uses.map(|u| u.face);
+            let cap = three
+                .iter()
+                .filter_map(|o| rounds.get(*o))
+                .flat_map(|o| o.uses)
+                .map(|u| u.face)
+                .find(|f| !own.contains(f))?;
+            let (plane, outward) = input.plane(cap)?;
+            rd.round.open_end(at, plane, outward)?;
         }
     }
     Some(shorts)
