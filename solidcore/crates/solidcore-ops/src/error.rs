@@ -784,8 +784,8 @@ impl Error {
     /// - a variant that carries the kernel's kind ([`Error::BlendFailed`], [`Error::Invariant`],
     ///   [`OffsetRefusal::Phrase`]) has that kind's remedy
     ///   ([`solidcore::error::ErrorKind::remedy`]).
-    /// - a missed intersection, a caught panic and a built body that fails what its input
-    ///   passed are the kernel's fault: [`Remedy::Report`].
+    /// - a missed intersection, a caught panic, a built body that fails what its input passed
+    ///   and a failure the kernel marks as a defect are the kernel's fault: [`Remedy::Report`].
     /// - every other variant has none: no remedy is invented. [`Error::NoRoom`] is one: a blend
     ///   larger than its faces allow gives it, and so does a weld bead where no leg builds.
     #[must_use]
@@ -811,7 +811,11 @@ impl Error {
             None => SOME_SIZE,
         };
         match self {
-            Error::EmptyRefuted { .. } | Error::Internal(..) => Some(Remedy::Report),
+            // a missed intersection, a caught panic, and a failure the kernel marks as its own
+            // fault whatever its kind
+            Error::EmptyRefuted { .. }
+            | Error::Internal(..)
+            | Error::Invariant { defect: true, .. } => Some(Remedy::Report),
             Error::OutOfFuel { .. } => Some(Remedy::MoreFuel),
             Error::BlendFailed { class, .. } | Error::Invariant { class, .. } => class.remedy(None),
             // what this kernel does not build: its own words say so
@@ -825,10 +829,11 @@ impl Error {
             | Error::BlendsNotFollowed { exact: true, .. }
             | Error::DraftCornerRefused { .. }
             | Error::Unported(..) => Some(Remedy::Unsupported),
-            Error::TooLarge {
-                size, kind, builds, ..
-            } => resize(*size, kind.measure(), Bound::AtMost, *builds, None),
-            Error::WallFolds { largest, .. } => at_most(*largest, Wall),
+            // the refusing check meets its own size (`builds` says whether the whole blend
+            // did, which a weld bead's closed fit leaves false)
+            Error::TooLarge { size, kind, .. } => {
+                resize(*size, kind.measure(), Bound::AtMost, true, None)
+            }
             Error::RoundsCross { fit, .. } => at_most(*fit, Radius),
             Error::RoomRunsOut { largest, .. } => at_most(Some(*largest), Radius),
             Error::TooFar { largest } => at_most(*largest, Distance),
@@ -844,9 +849,11 @@ impl Error {
             Error::SetbackTooLong { largest, .. } => {
                 resize(*largest, Setback, Bound::AtMost, false, None)
             }
-            // a thinner wall, a shallower draft, a section within its arc's radius; an angle's
-            // bound names no measure yet
+            // a thinner wall (the largest a fold leaves is a radius the kernel found, not one it
+            // proved), a shallower draft, a section within its arc's radius; an angle's bound
+            // names no measure yet
             Error::WallLeavesNoRoom { .. }
+            | Error::WallFolds { .. }
             | Error::DraftCutsThrough { .. }
             | Error::SectionPastCorner { .. }
             | Error::ChamferAngleTooLarge { .. } => SOME_SIZE,
@@ -856,34 +863,31 @@ impl Error {
                 },
             }),
             Error::OffsetRefused { why, .. } => match why {
+                OffsetRefusal::Phrase { defect: true, .. } | OffsetRefusal::Unsound { .. } => {
+                    Some(Remedy::Report)
+                }
                 OffsetRefusal::Phrase { class, .. } => class.remedy(None),
-                OffsetRefusal::Unsound { .. } => Some(Remedy::Report),
                 OffsetRefusal::LoopsCross { .. }
                 | OffsetRefusal::ReachUncertified
                 | OffsetRefusal::SideMissesFace { .. }
                 | OffsetRefusal::FeatureOverhangsOpening { .. }
                 | OffsetRefusal::SeamIncidence { .. }
                 | OffsetRefusal::EdgeVanishes => Some(Remedy::Unsupported),
-                // the offset collapses at `radius` itself
-                OffsetRefusal::Collapses { radius, .. } => {
-                    resize(*radius, Wall, Bound::AtMost, false, None)
-                }
-                OffsetRefusal::WallsMeetAcross { largest, .. } => {
-                    resize(*largest, Wall, Bound::AtMost, true, None)
-                }
                 OffsetRefusal::DistanceUnresolved { resolution, .. } => {
                     resize(*resolution, Wall, Bound::AtLeast, true, None)
                 }
                 OffsetRefusal::PastSide { largest } => {
                     resize(*largest, Distance, Bound::AtMost, true, None)
                 }
-                // the face closes at `largest` itself
-                OffsetRefusal::FaceCloses { largest } => {
-                    resize(*largest, Distance, Bound::AtMost, false, None)
-                }
-                // a smaller draft angle (an angle's bound names no measure yet); any wall but
-                // half the dome's radius
-                OffsetRefusal::DraftClosesWall { .. }
+                // a smaller wall, whose largest the kernel bounds only within the resolution
+                // (a collapse) or only near one width (walls meeting across, which build again
+                // past it); a smaller move or wall (a face closing names a move's distance and a
+                // shell's wall alike); a smaller draft angle (an angle's bound names no measure
+                // yet); any wall but half the dome's radius
+                OffsetRefusal::Collapses { .. }
+                | OffsetRefusal::WallsMeetAcross { .. }
+                | OffsetRefusal::FaceCloses { .. }
+                | OffsetRefusal::DraftClosesWall { .. }
                 | OffsetRefusal::DraftConeCloses
                 | OffsetRefusal::VoidsTouch { .. } => SOME_SIZE,
                 // no wall size helps; the extension is the kernel's, not a size the caller asks
@@ -2769,7 +2773,7 @@ mod remedy_tests {
                     why: Some(RoomReason::BallDoesNotFit),
                     builds: false,
                 },
-                open(1.5, FitMeasure::Chord, Bound::AtMost),
+                closed(1.5, FitMeasure::Chord, Bound::AtMost, None),
             ),
             // 0: the estimate was built and refused, so no size is named
             (
@@ -2795,7 +2799,7 @@ mod remedy_tests {
                     largest: Some(0.5),
                     at: Some(p),
                 },
-                closed(0.5, Wall, Bound::AtMost, None),
+                SOME_SIZE,
             ),
             (
                 Error::WallFolds {
@@ -2992,6 +2996,15 @@ mod remedy_tests {
                 REPORT,
             ),
             (
+                Error::Invariant {
+                    class: ErrorKind::Failed,
+                    defect: true,
+                    operation: "op",
+                    reason: "why",
+                },
+                REPORT,
+            ),
+            (
                 Error::ContactUndecided {
                     other: 0,
                     lower: 0.1,
@@ -3099,14 +3112,14 @@ mod remedy_tests {
                     distance: -2.0,
                     radius: 1.5,
                 }),
-                open(1.5, Wall, Bound::AtMost),
+                SOME_SIZE,
             ),
             (
                 offset(OffsetRefusal::WallsMeetAcross {
                     distance: 3.0,
                     largest: 2.0,
                 }),
-                closed(2.0, Wall, Bound::AtMost, None),
+                SOME_SIZE,
             ),
             (
                 offset(OffsetRefusal::LoopsCross {
@@ -3134,7 +3147,7 @@ mod remedy_tests {
             ),
             (
                 offset(OffsetRefusal::FaceCloses { largest: 0.4 }),
-                open(0.4, Distance, Bound::AtMost),
+                SOME_SIZE,
             ),
             // an angle: no measure names it yet
             (
@@ -3198,6 +3211,15 @@ mod remedy_tests {
                 }),
                 None,
             ),
+            // a consistency check of the kernel's own that did not hold, of kind `Failed`
+            (
+                offset(OffsetRefusal::Phrase {
+                    class: ErrorKind::Failed,
+                    defect: true,
+                    phrase: "why".into(),
+                }),
+                REPORT,
+            ),
             (
                 Error::BlendFailed {
                     class: ErrorKind::FilletTooLarge,
@@ -3227,18 +3249,18 @@ mod remedy_tests {
         }
     }
 
-    /// Each variant's remedy, as its doc comment says; the rows name every variant.
+    /// Each variant's remedy, as its doc comment says; the rows name all 72 variants.
     #[test]
     fn every_variant_says_what_to_do_about_it() {
         let rows = rows();
         for (e, remedy) in &rows {
             assert_eq!(e.remedy(), *remedy, "{e:?}");
         }
-        let mut names: Vec<_> = rows.iter().map(|(e, _)| e.name()).collect();
-        names.sort_unstable();
-        names.dedup();
-        // every name of `Error::name`: `WallLeavesNoRoom` shares `NoRoom`'s
-        assert_eq!(names.len(), 71, "{names:?}");
+        let variants: std::collections::HashSet<_> = rows
+            .iter()
+            .map(|(e, _)| std::mem::discriminant(e))
+            .collect();
+        assert_eq!(variants.len(), 72);
     }
 
     /// A variant that carries the kernel's kind has that kind's remedy, whatever the kind.
