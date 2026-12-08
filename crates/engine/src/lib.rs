@@ -4553,10 +4553,11 @@ impl Session {
                 }
             }
             let (Some(before), Some(k)) = (solved_before.get(&r.id), r.state.sketch(r.id)) else { continue };
-            // A sketch that failed keeps its last solved geometry, so its own values and the
-            // points placed by parameters read as before: what the edit asked of it is the
-            // design's sketch with the new values (#23248: a rectangle's corner placed by `E`,
-            // its rounds turning over, left `E` changed and the old solid standing).
+            // A sketch that failed keeps its last solved geometry, so its own values read as
+            // before. What the edit asked of it is the design's sketch with the new values, and
+            // the points placed by parameters are compared with where they were before the edit
+            // (#23248: a rectangle's corner placed by `E`, its rounds turning over, left `E`
+            // changed and the old solid standing).
             let asked = || {
                 let mut trial = self.doc.sketch(r.id).ok()?.clone();
                 let vals = self.doc.evaluation_values();
@@ -4566,7 +4567,7 @@ impl Session {
             };
             let failed = r.error.is_some() || !k.report.keeps_orientation();
             if own_values(&k.sketch) == *before {
-                if !failed || asked().is_none_or(|(v, p)| v == *before && p == placed_points(&k.sketch)) {
+                if !failed || asked().is_none_or(|(v, p)| v == *before && solved_geometry.get(&r.id).is_none_or(|was| p == placed_points(was))) {
                     continue;
                 }
                 let why = r.error.clone().unwrap_or_else(|| k.report.failure(|f| format!("its constraints would conflict ({f})")));
