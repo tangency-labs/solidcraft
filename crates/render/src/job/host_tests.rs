@@ -1233,18 +1233,31 @@ mod native_pause {
         assert_eq!(image::load_from_memory(job.frame().unwrap().unwrap().png()).unwrap().to_rgba8().as_raw(), &[5; 16]);
     }
 
-    #[test]
-    fn native_pause_does_not_block_cancel_or_shutdown() {
-        let (host, job, _) = park_with_visible_preview();
-        assert!(!job.cancel().unwrap().pause_requested);
-        let result = job.wait_timeout(Duration::from_secs(5)).unwrap();
+    fn assert_cancelled_and_released(job: &JobHandle) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let result = job.wait_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
         assert_eq!(result.progress.phase, Phase::Cancelled);
         assert!(job.preview().unwrap().is_none());
-        assert!(host.close(Duration::from_secs(5)));
+        assert!(job.frame().unwrap().is_none());
+        // Terminal status can precede release of the native worker's capture.
+        while !job.work_released() {
+            assert!(Instant::now() < deadline, "cancelled native work did not release its resources");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn native_pause_does_not_block_cancel() {
+        let (_host, job, _) = park_with_visible_preview();
+        assert!(!job.cancel().unwrap().pause_requested);
+        assert_cancelled_and_released(&job);
+    }
+
+    #[test]
+    fn dropping_the_last_host_releases_parked_native_work() {
         let (host, job, _) = park_with_visible_preview();
-        assert!(host.close(Duration::from_secs(5)));
-        assert_eq!(job.status().unwrap().progress.phase, Phase::Cancelled);
-        assert!(job.work_released());
+        drop(host);
+        assert_cancelled_and_released(&job);
     }
 }
 
