@@ -1657,8 +1657,47 @@ fn sketch_color(t: &Tokens, c: Rgb) -> [u8; 4] {
 /// The colour a sketch outline is drawn in over a body of colour `body`: `ink`, unless that is
 /// too close to the body's colour to read (#28149), then the theme's sketch colour that stands out
 /// most against it.
-fn outline_over_body(ink: [u8; 4], _body: Color32, _t: &Tokens) -> [u8; 4] {
-    ink
+fn outline_over_body(ink: [u8; 4], body: Color32, t: &Tokens) -> [u8; 4] {
+    const MIN_CONTRAST: f64 = 3.0;
+    let contrast = |c: [u8; 4]| solidcraft_theme::contrast_ratio(Color32::from_rgb(c[0], c[1], c[2]), body);
+    if contrast(ink) >= MIN_CONTRAST {
+        return ink;
+    }
+    let best = [t.sketch, t.sketch_fixed, t.sketch_halo, t.sketch_locked]
+        .into_iter()
+        .map(|c| {
+            let [r, g, b, _] = c4(c);
+            [r, g, b, ink[3]]
+        })
+        .max_by(|a, b| contrast(*a).total_cmp(&contrast(*b)));
+    best.filter(|c| contrast(*c) > contrast(ink)).unwrap_or(ink)
+}
+
+/// The display colour and box of each body of `st`, to tell what lies under a sketch's outline.
+/// A body whose display box is not worked out yet is left out rather than meshed for this.
+fn body_grounds(app: &SolveApp, st: &solidcraft_engine::doc::ModelState, t: &Tokens) -> Vec<(solidcraft_engine::geom::Aabb3, Color32)> {
+    st.bodies
+        .iter()
+        .filter(|b| b.mesh_bounds_made())
+        .map(|b| (b.mesh_bounds(), body_color(&app.session.doc, b).unwrap_or(t.body)))
+        .collect()
+}
+
+/// The colour of the body whose box holds `p` (a sketch outline's first point), if any.
+fn ground_at(grounds: &[(solidcraft_engine::geom::Aabb3, Color32)], p: Vec3) -> Option<Color32> {
+    const PAD: f64 = 1e-3;
+    grounds
+        .iter()
+        .find(|(b, _)| {
+            !b.is_empty()
+                && p.x >= b.min.x - PAD
+                && p.x <= b.max.x + PAD
+                && p.y >= b.min.y - PAD
+                && p.y <= b.max.y + PAD
+                && p.z >= b.min.z - PAD
+                && p.z <= b.max.z + PAD
+        })
+        .map(|(_, c)| *c)
 }
 
 /// Something in the design that can lie outside what you are working in ([`outside_work`]).
@@ -4848,6 +4887,7 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         // All the halos go first, so one curve's halo never cuts into another where they meet.
         let unit = grid_step(app.cam.half_height()).0;
         let mut strokes = Vec::new();
+        let grounds = body_grounds(app, &st, &tk);
         // The open sketch's curves a failing constraint holds take the conflict colour (#7244).
         // The lines come curve by curve, each curve's parts in the order its sampler returned
         // them, before the virtual corners and 3D curves: `owners` names each part's curve.
@@ -4874,6 +4914,10 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
             let haloed = (app.preferences.sketch_halo && !active && !faded && col != colors::SKETCH_PROJECTED && col != colors::SKETCH_LOST)
                 || (app.preferences.dimension_rim && !faded && col == colors::SKETCH_FIXED);
             let colour = if conflicting { c4(tk.sketch_conflict) } else { sketch_color(&tk, col) };
+            let colour = match pts.first().and_then(|p| ground_at(&grounds, *p)) {
+                Some(body) if !conflicting => outline_over_body(colour, body, &tk),
+                _ => colour,
+            };
             // Lost projections and constraint conflicts keep their diagnostic colour while another sketch is edited.
             let colour = if faded && !conflicting && col != colors::SKETCH_LOST { faded_colour(colour) } else { colour };
             strokes.push((segs, sc.color(colour), if cons { 1.2 } else { 2.0 }, haloed));
