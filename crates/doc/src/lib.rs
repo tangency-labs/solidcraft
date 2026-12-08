@@ -176,6 +176,7 @@ pub use sheet_surface_profile::PROFILE_OFF_PLANE;
 pub mod text_params;
 pub mod thread_forms;
 pub mod tolerance;
+pub mod weld_beads;
 pub mod weld_build;
 pub mod weld_edge;
 pub mod weld_fillet;
