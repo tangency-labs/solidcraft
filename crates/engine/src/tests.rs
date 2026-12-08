@@ -191,6 +191,35 @@ mod weld_tests {
         assert!(s.execute("weld.create", &json!({"weld_type":"fillet","picks":{"line":[{"edge":[0,0,0],"body":body,"index":999999}]}})).is_err());
         assert_eq!(s.doc, before);
     }
+    #[test]
+    fn a_built_weld_s_bead_is_shown_measured_and_exported() {
+        // #15131: a fillet weld in a tee's corner is a body of the design: in the volume and the
+        // STEP file, gone with an undo or a delete
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":100,"width":100,"height":10,"corner":[0,0,0],"body_name":"Base"})).unwrap();
+        s.execute("solid.box", &json!({"length":100,"width":10,"height":60,"corner":[0,45,10],"operation":"new","body_name":"Stem"})).unwrap();
+        let volume = |s: &mut Session| s.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+        let parts = volume(&mut s);
+        let picks = json!({"line":[{"face":[50,30,10],"body":"Base","index":0},{"face":[50,45,40],"body":"Stem","index":3}]});
+        let id =
+            s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":"4 mm"},"face":"flat","picks":picks})).unwrap()["id"].as_u64().unwrap();
+        let names: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+        assert_eq!(names, ["Base", "Stem", "W1 bead"]);
+        // a flat 4 mm throat: legs of 4√2, a triangle of 16 mm² along the 100 mm joint
+        let bead = volume(&mut s) - parts;
+        assert!((bead - 1600.0).abs() < 1.0, "{bead}");
+        let dir = super::Folder::new("weld-bead-step");
+        let path = dir.0.join("tee.step");
+        s.execute("file.export_step", &json!({"path": path.to_string_lossy()})).unwrap();
+        let step = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(step.matches("MANIFOLD_SOLID_BREP(").count(), 3);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.world_state().unwrap().bodies.len(), 2);
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.world_state().unwrap().bodies.len(), 3);
+        s.execute("weld.delete", &json!({"id":id})).unwrap();
+        assert!((volume(&mut s) - parts).abs() < 1e-6);
+    }
 }
 
 /// A folder of the test's own, removed when dropped.

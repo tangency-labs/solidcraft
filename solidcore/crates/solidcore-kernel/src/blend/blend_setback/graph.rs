@@ -978,6 +978,10 @@ pub(super) fn graph_gk(
         if certified_convex(&nets, &plane_sides, e, GRAPH_DEPTH)?.is_err() {
             continue;
         }
+        // only whether a degree certifies: this one does
+        if probe.as_ref().is_some_and(|p| p.certify_only) {
+            return Ok(Fill::default());
+        }
         if d == 9 {
             top = nets;
             top_degree = d;

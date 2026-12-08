@@ -93,6 +93,14 @@ pub(crate) fn follow_pen(app: &mut SolveApp, replay: &[crate::input_sources::Poi
     for e in replay.iter().chain(&app.pointers.frame().events) {
         detected += app.viewport.pen_line_wiggle.switches(e);
     }
+    // A normal press-drag can already be previewing main's temporary tangent arc.
+    // Shake toggles the persistent mode the drag started in, regardless of whether
+    // reported samples arrived in one frame or several.
+    if detected > 0
+        && let Some(drag) = app.tool.as_mut().and_then(|tool| tool.chain.drag.take())
+    {
+        after_drag(app, drag);
+    }
     for _ in 0..detected {
         switch(app);
         app.viewport.pen_line_wiggle.switched = true;
@@ -210,7 +218,7 @@ pub fn in_arc_mode(t: &Tool) -> bool {
 }
 
 /// Whether the tool has a chain to switch: a segment drawn, and nothing typed for the next one.
-fn can_switch(t: &Tool) -> bool {
+pub(crate) fn can_switch(t: &Tool) -> bool {
     (t.cmd == LINE || in_arc_mode(t)) && t.chain.curve.is_some() && t.pts.len() == 1 && !t.dims.iter().any(|b| b.locked)
 }
 

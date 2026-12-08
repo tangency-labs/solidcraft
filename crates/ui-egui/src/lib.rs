@@ -25,6 +25,7 @@ pub mod agent_cursor;
 pub mod agent_label;
 pub mod ai_connect;
 pub use solidcraft_ui_kit::app_bar;
+pub(crate) mod assemble_snap;
 #[cfg(feature = "bench-support")]
 #[doc(hidden)]
 pub mod bench_support;
@@ -206,6 +207,7 @@ pub(crate) mod model_notes;
 pub(crate) mod model_weld_symbols;
 pub(crate) mod motion;
 pub mod occurrence_drag;
+pub mod occurrence_rotate;
 #[cfg(test)]
 mod pattern_arrow_tests;
 #[cfg(test)]
@@ -324,6 +326,7 @@ mod pattern_skip;
 pub mod pen_buttons;
 pub mod pen_detection;
 pub mod pen_offer;
+pub(crate) mod pen_wheel;
 pub mod pencil;
 pub mod personal_sheet_rules;
 pub(crate) mod pick_index;
@@ -1013,6 +1016,9 @@ pub struct SolveApp {
     pub(crate) remembered_commands: Vec<dialogs::RememberedCommand>,
     /// Radius of the last new Fillet applied this session, for the next new Fillet dialog.
     pub(crate) last_fillet_radius: String,
+    /// The Flange window's last Profile Sketch choice for a new edge flange, read once from
+    /// egui's persisted memory (where it is kept across sessions) when the window first draws.
+    pub(crate) flange_profile_sketch: Option<bool>,
     /// The Change Parameters window, when open.
     pub params: Option<params_dialog::ParamsDialog>,
     /// The Design Properties window, when open.
@@ -1519,6 +1525,7 @@ impl SolveApp {
             snaps: Default::default(),
             remembered_commands: Vec::new(),
             last_fillet_radius: String::new(),
+            flange_profile_sketch: None,
             params: None,
             design_properties: None,
             existing_drawing: None,
@@ -3016,7 +3023,8 @@ impl SolveApp {
     pub(crate) fn repeat_refusal(&self) -> Option<String> {
         let (id, label) = self.last_command.as_ref()?;
         let spec = solidcraft_engine::find_command(id)?;
-        if workspace::starts_a_sketch(self, id) {
+        // On the ANNOTATE tab, Dimension dimensions the model: it needs no sketch.
+        if workspace::starts_a_sketch(self, id) || (id == "sketch.dimension" && model_gdt::dimensions_on_a_plane(self)) {
             return None;
         }
         // The refusal is compared, not the predicate: the 3D sketch tools give the same one.
@@ -5804,18 +5812,32 @@ impl SolveApp {
 
     /// A lost stroke is discarded before painting: its owning tile may be hidden.
     fn pen_line_input(&mut self, taps: &pencil::PlatformTaps) {
-        if taps.lost {
+        let owner = self.viewport.pen_line_stroke.as_ref().and_then(|(view, _)| *view);
+        let hidden = owner.is_some_and(|view| {
+            if self.docs.views.get(view).is_some() {
+                self.docs.views.active().id != view
+                    && !(self.docs.views.is_tiled() && self.docs.views.tiles().is_some_and(|tiles| tiles.contains(view)))
+            } else {
+                !crate::view_windows::layout_views(self).iter().any(|(_, shown)| shown.id == view)
+            }
+        });
+        self.viewport.pen_line_lost = false;
+        if taps.lost || hidden {
             self.viewport.pen_line_press = None;
             self.held_pen_line_press = None;
-        }
-        self.viewport.pen_line_lost = taps.lost && self.viewport.pen_line_stroke.is_some();
-        if self.viewport.pen_line_lost {
-            self.pen_release = None;
-            if let Some((_, _, previous)) = self.viewport.pen_line_stroke.take()
-                && self.tool.as_ref().is_some_and(|t| (t.cmd == "sketch.line" || crate::sketch_line_arc::in_arc_mode(t)) && t.pts.len() == 1)
-            {
-                self.tool = Some(previous);
+            let switched = self.viewport.pen_line_wiggle.switched;
+            let stroke = self.viewport.pen_line_stroke.take();
+            self.viewport.pen_line_lost = switched && stroke.is_some();
+            if switched {
+                self.pen_release = None;
+                if let Some((_, previous)) = stroke
+                    && self.tool.as_ref().is_some_and(|t| (t.cmd == "sketch.line" || crate::sketch_line_arc::in_arc_mode(t)) && t.pts.len() == 1)
+                {
+                    self.tool = Some(previous);
+                }
             }
+            self.viewport.pen_line_wiggle = Default::default();
+            pencil::cancel_sketch_stroke(self);
         }
     }
 

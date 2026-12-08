@@ -556,10 +556,14 @@ pub(crate) fn overlay(app: &mut SolveApp, ui: &mut egui::Ui, viewport: Rect) {
     let aspect = ASPECTS.get(index).map(|(key, ..)| *key).unwrap_or("custom");
     let aspect = if aspect == "custom" { tr!(app, "render.frame_custom") } else { aspect };
     let label = format!("{aspect} · {} × {}", saved.width, saved.height);
+    // The frame reaches up behind the step bar: the chip starts where the panels' room does, so
+    // it covers no step (#28321).
+    let top =
+        app.universal_panel_frame().map_or(frame.top(), |panels| frame.top().max(crate::panel_runtime::egui_rect(panels.layout.capacity).top()));
     ui_kit::Container::navigation_card(
         ui.ctx(),
         egui::Id::unique("render_frame_size_chip"),
-        frame.left_top() + vec2(t.space_8, t.space_8),
+        pos2(frame.left() + t.space_8, top + t.space_8),
         egui::Align2::LEFT_TOP,
         |ui| {
             ui_kit::text(ui, &label, ui_kit::Text::Inline);
