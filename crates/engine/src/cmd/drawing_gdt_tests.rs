@@ -654,6 +654,70 @@ fn step_export_with_pmi_writes_datums_and_frames_on_edges_on_their_edge_curves()
     }
 }
 
+/// RFC 0025 S3: `file.export_step {pmi: true}` writes an angle between two projected model edges
+/// as an AP242 angular location between those very edges: the 90° +0.5°/-0.25° between the box's
+/// left side edge and its bottom front edge, value and limits in radians, `.SMALL.`.
+#[test]
+fn step_export_with_pmi_writes_an_angle_between_two_model_edges() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": plane, "entities": [{"edge": [0, 0, 15], "body": "Box"}, {"edge": [40, 0, 0], "body": "Box"}], "type": "angle", "text_at": [10, 10], "tolerance": {"plus": 0.5, "minus": 0.25}}),
+    );
+    let dir = std::env::temp_dir().join(format!("solidcraft-pmi-angle-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Box.step");
+    let reply = run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(reply["pmi"]["dimensions"].as_u64(), Some(1), "{reply}");
+    assert!(reply["pmi"].get("not_written").is_none(), "{reply}");
+    let ex = solidcraft_kernel::api::record::step::p21::parse(&text).unwrap();
+    let named = |kind: &str| ex.entities.iter().filter(|(_, e)| e.name() == kind).map(|(id, e)| (*id, e)).collect::<Vec<_>>();
+    let angles = named("ANGULAR_LOCATION");
+    let [(angle, location)] = angles.as_slice() else { panic!("one angle\n{text}") };
+    assert_eq!(location.params()[4].as_enum(), Some("SMALL"), "{text}");
+    // Each end is one EDGE_CURVE: the vertical side edge and the horizontal bottom edge.
+    let mut ends: Vec<bool> = [2, 3]
+        .iter()
+        .map(|end| {
+            let aspect = location.params()[*end].as_ref_id().unwrap();
+            let usages = named("GEOMETRIC_ITEM_SPECIFIC_USAGE");
+            let [(_, usage)] = usages.iter().filter(|(_, u)| u.params()[2].as_ref_id() == Some(aspect)).copied().collect::<Vec<_>>()[..] else {
+                panic!("one usage per end\n{text}")
+            };
+            let edge = ex.get(usage.params()[4].as_ref_id().unwrap()).unwrap();
+            assert_eq!(edge.name(), "EDGE_CURVE");
+            let point = |at: usize| {
+                let vertex = ex.get(edge.params()[at].as_ref_id().unwrap()).unwrap();
+                let xyz = ex.get(vertex.params()[1].as_ref_id().unwrap()).unwrap().params()[1].as_list().unwrap().to_vec();
+                xyz.iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>()
+            };
+            let (a, b) = (point(1), point(2));
+            assert!(a[1].abs() < 1e-9 && b[1].abs() < 1e-9, "{a:?} {b:?}");
+            (a[0] - b[0]).abs() < 1e-9
+        })
+        .collect();
+    ends.sort();
+    assert_eq!(ends, [false, true], "one vertical and one horizontal edge");
+    // Nominal 90° and limits -0.25° / +0.5°, as plane angles in radians.
+    let (_, dcr) = named("DIMENSIONAL_CHARACTERISTIC_REPRESENTATION").into_iter().find(|(_, d)| d.params()[0].as_ref_id() == Some(*angle)).unwrap();
+    let shape = ex.get(dcr.params()[1].as_ref_id().unwrap()).unwrap();
+    let radians = |id: u64| {
+        let e = ex.get(id).unwrap();
+        assert!(e.has("PLANE_ANGLE_MEASURE_WITH_UNIT"), "{text}");
+        e.record("MEASURE_WITH_UNIT").unwrap()[0].as_f64().unwrap()
+    };
+    assert!((radians(shape.params()[1].as_list().unwrap()[0].as_ref_id().unwrap()) - std::f64::consts::FRAC_PI_2).abs() < 1e-9, "{text}");
+    let tolerances = named("PLUS_MINUS_TOLERANCE");
+    let [(_, tolerance)] = tolerances.as_slice() else { panic!("one tolerance\n{text}") };
+    let range = ex.get(tolerance.params()[0].as_ref_id().unwrap()).unwrap();
+    let limits = [radians(range.params()[0].as_ref_id().unwrap()), radians(range.params()[1].as_ref_id().unwrap())];
+    assert!((limits[0] + 0.25f64.to_radians()).abs() < 1e-12 && (limits[1] - 0.5f64.to_radians()).abs() < 1e-12, "{limits:?}");
+}
+
 /// RFC 0025 S3: `file.export_step {pmi: true}` writes plane dimensions as AP242 dimensions: the
 /// hole's Ø12 +0.1/-0.05 as a diameter size on its cylinder face, the 80 ±0.2 between the box's
 /// two side edges as a linear distance between those very edges, and lists a vertex-to-vertex

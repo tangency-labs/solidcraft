@@ -8,14 +8,15 @@
 //!   datums as a datum system, Ⓜ and Ⓛ as modifiers, and a Ø or SØ zone as its zone form.
 //! - A Ø or R dimension becomes a `diameter` or `radius` size on the same faces; a distance
 //!   between two projected model edges (or faces seen edge-on) a linear distance between those
-//!   edges. ± deviations and limits become the dimension's lower and upper limits, an ISO 286
+//!   edges. An angle between two projected model edges (or faces seen edge-on) becomes an
+//!   angular location between those edges, in radians. ± deviations and limits become the dimension's lower and upper limits, an ISO 286
 //!   class its limits-and-fits class; an exact (basic) or auxiliary dimension is qualified as
 //!   theoretical or auxiliary.
 //! - A datum or a frame on a model edge is written on that edge's `EDGE_CURVE`.
 //! - Not written yet, each listed with why: a frame on a dimension
 //!   that is not a Ø or R of a model circle, a projected zone, annotations on parts placed in an
 //!   assembly, frames naming a datum that is not written, frames the standard's grammar refuses,
-//!   angles and other dimension kinds, distances from a circle's centre or a model corner, counts
+//!   an angle from the sketch's own axes, arc sweeps and other dimension kinds, distances from a circle's centre or a model corner, counts
 //!   of like features, a basic dimension with a tolerance, and a fit between two classes.
 
 use solidcraft_doc::ModelBody;
@@ -183,8 +184,8 @@ fn end_edge(bodies: &[&ModelBody], sketch: &Sketch, link: &str, curve: Option<us
     Ok(PmiItem::Edge(PmiEdge { body: index, edge }))
 }
 
-/// A plane dimension as a STEP dimension: a Ø or R on the faces of its circle, or a distance
-/// between the model edges its two ends lie on.
+/// A plane dimension as a STEP dimension: a Ø or R on the faces of its circle, or a distance or
+/// an angle between the model edges its two ends lie on.
 fn dimension(bodies: &[&ModelBody], plane: &AnnotationPlane, c: &Constraint) -> Result<PmiDimension, String> {
     let qualifier = match c.role {
         DimensionRole::Normal => None,
@@ -232,12 +233,23 @@ fn dimension(bodies: &[&ModelBody], plane: &AnnotationPlane, c: &Constraint) -> 
             (PmiMeasured::Distance { from: vec![point_end(p)?], to: vec![point_end(q)?] }, value)
         }
         ConstraintKind::PointLineDistance { p, l, value } => (PmiMeasured::Distance { from: vec![point_end(p)?], to: vec![curve_end(l)?] }, value),
-        _ => return Err("only Ø, R and linear distances are written yet".into()),
+        ConstraintKind::Angle { a, b, value, .. } => {
+            let value = value.abs();
+            if !(value > 0.0 && value < std::f64::consts::TAU) {
+                return Err(format!("its angle {}° is not between 0 and 360°", value.to_degrees()));
+            }
+            if matches!(c.tolerance, Some(DimensionTolerance::Fit { .. })) {
+                return Err("an ISO 286 class is for a length, not an angle".into());
+            }
+            (PmiMeasured::Angle { from: vec![curve_end(a)?], to: vec![curve_end(b)?] }, value)
+        }
+        ConstraintKind::LineAngle { .. } => return Err("it is an angle from the sketch's own axis, which is not on the model".into()),
+        _ => return Err("only Ø, R, linear distances and angles between two edges are written yet".into()),
     };
-    if let PmiMeasured::Distance { from, to } = &measured
+    if let PmiMeasured::Distance { from, to } | PmiMeasured::Angle { from, to } = &measured
         && from == to
     {
-        return Err("both its ends are on one edge; the length of an edge is not written yet".into());
+        return Err("both its ends are on one model edge; an edge's own length is not written yet".into());
     }
     let (deviations, fit) = match &c.tolerance {
         None => (None, None),
@@ -245,7 +257,7 @@ fn dimension(bodies: &[&ModelBody], plane: &AnnotationPlane, c: &Constraint) -> 
         Some(DimensionTolerance::Limits { upper, lower }) => (Some([upper - value, lower - value]), None),
         Some(DimensionTolerance::Fit { fit }) => (None, Some(fit_class(fit)?)),
     };
-    Ok(PmiDimension { measured, value_mm: value, deviations, qualifier, fit })
+    Ok(PmiDimension { measured, value, deviations, qualifier, fit })
 }
 
 /// An ISO 286 class (`H7`, `js6`) split into its deviation letters and its grade.

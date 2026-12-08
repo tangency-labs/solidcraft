@@ -25,12 +25,13 @@ What is written:
 | Ø or SØ zone | `TOLERANCE_ZONE` with `TOLERANCE_ZONE_FORM` `cylindrical or circular` or `spherical` |
 | Ø or R dimension on a plane | `DIMENSIONAL_SIZE` named `diameter` or `radius` on a `SHAPE_ASPECT` of the cylinder, cone or sphere faces its circle lies on |
 | Distance between two projected model edges, or faces seen edge-on | `DIMENSIONAL_LOCATION` named `linear distance` between two `SHAPE_ASPECT`s, each with a `GEOMETRIC_ITEM_SPECIFIC_USAGE` of the `EDGE_CURVE` the end was projected from |
+| Angle between two projected model edges, or faces seen edge-on | `ANGULAR_LOCATION` named `angular location` between two `SHAPE_ASPECT`s of the edges' `EDGE_CURVE`s, angle selection `.SMALL.` under 180°, `.EQUAL.` at 180° and `.LARGE.` above; its value and limits are `PLANE_ANGLE_MEASURE_WITH_UNIT`s in the file's radian unit |
 | Dimension value | `DIMENSIONAL_CHARACTERISTIC_REPRESENTATION` with a `SHAPE_DIMENSION_REPRESENTATION` holding the `nominal value` |
 | ± deviations or limits | `PLUS_MINUS_TOLERANCE` with a `TOLERANCE_VALUE` of the `lower limit` and `upper limit` as deviations from the nominal (limits 20.1 / 19.9 on 20 are written as +0.1 / -0.1) |
 | ISO 286 class (`H7`, `g6`) | `PLUS_MINUS_TOLERANCE` of a `LIMITS_AND_FITS` with the deviation letters, `hole` or `shaft` by their case, and the grade |
 | Exact (basic) or auxiliary dimension | a `DESCRIPTIVE_REPRESENTATION_ITEM` named `dimensional note`, `theoretical` or `auxiliary`, among the items of its `SHAPE_DIMENSION_REPRESENTATION`; a basic dimension has no tolerance |
 
-Not written yet, each listed in `not_written`: frames on a dimension other than Ø or R, projected zones, annotations on parts placed in an assembly, frames naming a datum that is not written, angles and other dimension kinds, distances from a circle's centre or to a model corner, dimensions with a count of like features, and fits between two classes (`H7/g6`).
+Not written yet, each listed in `not_written`: frames on a dimension other than Ø or R, projected zones, annotations on parts placed in an assembly, frames naming a datum that is not written, angles from the sketch's own axes, arc sweeps and other dimension kinds, distances from a circle's centre or to a model corner, dimensions with a count of like features, and fits between two classes (`H7/g6`).
 
 The export is flat: for a design with components, list the bodies in `bodies`. `face_names` and `stamp` work with `pmi`.
 
