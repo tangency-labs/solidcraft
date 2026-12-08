@@ -585,6 +585,21 @@ opposes the old round's though both face out, and the round came back inside out
 is read where the new surface passes nearest the old face's middle (the domain middle when that
 drop fails or there is no normal at the nearest point, as at a cone's apex).
 
+**A full turn given a coaxial cone or cylinder** (solidcraft#13721). A moved face's UV loops are
+copied onto the surface it takes, so they keep the old surface's parameters. A cylinder's sweep
+parameter is its arc length, of period `2π r`: a side of radius 1 copied onto a coaxial cylinder
+of radius 1.5 runs two thirds of the way round, and its seam's two lines lift to two rulings, so
+the seam has no edge (`keeps_seams` refuses it as `OffsetFailure::SeamOpened`). A face that meets
+itself across its seam, on a bare cone or cylinder, given a bare coaxial one of its semi-angle
+(another radius), takes its own surface offset onto the given one instead
+(`coaxial_cone_on_own_parameters`): `Cone::create_offset_surface` keeps the net's knots and
+weights, so each parameter lands at its own angle and the loops and the seam lift whole. The
+offset is taken only where its net, cut to the face's domain, is proved within the body's
+tolerance of the given cone's equation (`implicit::off_surface_bound`), and for a cone on its own
+nappe (`implicit::cone_radius_floor`). A cone of another semi-angle is no offset of the face's
+surface and stays refused. A face that does not meet itself keeps its given surface: its edges
+are made again by the mitre, which gives them UV curves from their mates.
+
 **Moving faces** (`offset/offset_faces.rs`, `OffsetFacesExecutive`): the tangent blends on the
 named faces are taken off, the faces moved by a local operation onto their offset surfaces, and the
 blends put back (`take_off`, `move_faces`, `reblend`); refusals are `OffsetFacesRefusal`. A named
