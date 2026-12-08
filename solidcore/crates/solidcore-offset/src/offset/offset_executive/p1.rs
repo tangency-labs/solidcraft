@@ -2658,6 +2658,64 @@ impl OffsetExecutive {
     ///
     /// Those of the stitch and of the merge; [`SolidError::InvalidInput`] for a merge
     /// without `notifications` or without their merge identities.
+    /// Certified global collar univalence gate for single-face laminar thickened sheets:
+    /// when proved globally injective on `uv_box x [-|d|, +|d|]`, the base face, offset face,
+    /// and ruled side walls meet only along their shared boundary edges, so stitching
+    /// directly produces the identical closed solid without pairwise SSI merging.
+    fn can_skip_merge_by_univalent_collar(&self, kernel: &Kernel, original: &Brep) -> Result<bool> {
+        if !self.create_offset_solid {
+            return Ok(false);
+        }
+        if !self.edge_to_faces.all_firsts().is_empty()
+            || !self.vertex_to_faces.all_firsts().is_empty()
+            || !self.blend_to_faces.all_firsts().is_empty()
+        {
+            return Ok(false);
+        }
+        let orig_faces = original.face_list();
+        if orig_faces.len() != 1 {
+            return Ok(false);
+        }
+        let Some(&face) = orig_faces.first() else {
+            return Ok(false);
+        };
+        let fus = self.faceuse_to_faces.all_firsts();
+        if fus.len() != 1 {
+            return Ok(false);
+        }
+        let Some(&fu) = fus.first() else {
+            return Ok(false);
+        };
+        if self.faceuse_to_faces.seconds(fu).len() != 1 {
+            return Ok(false);
+        }
+        let edges = face_edges(original, face)?;
+        if edges.is_empty() {
+            return Ok(false);
+        }
+        for edge_id in edges {
+            if edge::edgeuses(original, edge_id, None, None)?.len() != 1 {
+                return Ok(false);
+            }
+        }
+        let d_abs = self.offset_distance.abs();
+        if !(d_abs.is_finite() && d_abs > 100.0 * self.approximation_tol_3d) {
+            return Ok(false);
+        }
+        let Some(surf) = face::surface(original, face)? else {
+            return Ok(false);
+        };
+        let Some(nurb) = crate::topology::brep::p3::with_nurb(kernel, surf)? else {
+            return Ok(false);
+        };
+        let Some(base) = nurb.gw_nurb() else {
+            return Ok(false);
+        };
+        let domain = crate::topology::face::p2::uv_domain(original, face)?;
+        let uv_box = [domain.min.x, domain.max.x, domain.min.y, domain.max.y];
+        crate::offset::construction::sheets::certify_collar_univalent(base, d_abs, Some(uv_box))
+    }
+
     pub fn piecewise_merge(
         &mut self,
         kernel: &mut Kernel,
@@ -2665,7 +2723,9 @@ impl OffsetExecutive {
         notifications: Option<&mut OffsetNotifications<'_>>,
     ) -> Result<Brep> {
         self.mark_offset_roles(original)?;
-        if !self.merge_results {
+        let skip_merge =
+            !self.merge_results || self.can_skip_merge_by_univalent_collar(kernel, original)?;
+        if skip_merge {
             self.clear_relations();
             let mut result = present(self.offset_brep.take(), NO_OFFSET)?;
             // the stitch statuses are ignored upstream and passed on here (WR-658). Its edits notify the offset's

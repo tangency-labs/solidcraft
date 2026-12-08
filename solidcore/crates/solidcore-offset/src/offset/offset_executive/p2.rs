@@ -382,6 +382,14 @@ fn prove_offset_neither_collapses_nor_folds(
     let distance = offset.offset_distance();
     let resolution = original.tolerance();
     check_reach(distance, resolution)?;
+    if crate::offset::construction::sheets::fast_certify_regular_with_margin(
+        base,
+        distance,
+        resolution,
+        Some(uv_box),
+    )? {
+        return Ok(());
+    }
     let least = least_wall(base, distance, Some(uv_box))?;
     if let Some(singular) = least.and_then(|radius| singular_at(radius, distance, resolution)) {
         if singular.collapses {

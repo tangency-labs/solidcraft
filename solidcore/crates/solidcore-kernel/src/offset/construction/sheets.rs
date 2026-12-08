@@ -2173,6 +2173,636 @@ fn patch_bound(
     patch_proof(spatch, sub, gpatch, d, tol, b, mid).map(|p| (p.bound, p.splits))
 }
 
+// --- sc3579 certified fast-path helpers (probe) ---
+
+#[inline]
+fn ivl_sq(x: Ivl) -> Ivl {
+    if !x.is_finite() {
+        return Ivl::whole();
+    }
+    let p = x * x;
+    if x.lo <= 0.0 && x.hi >= 0.0 {
+        Ivl::new(0.0, p.hi)
+    } else {
+        Ivl::new(p.lo.max(0.0), p.hi)
+    }
+}
+
+#[inline]
+fn ivl_dot3(a: [Ivl; 3], b: [Ivl; 3]) -> Ivl {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn ivl_norm2(a: [Ivl; 3]) -> Ivl {
+    ivl_sq(a[0]) + ivl_sq(a[1]) + ivl_sq(a[2])
+}
+
+#[inline]
+fn ivl_cross3(a: [Ivl; 3], b: [Ivl; 3]) -> [Ivl; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn ivl_add3(a: [Ivl; 3], b: [Ivl; 3]) -> [Ivl; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+#[inline]
+fn ivl_sub3(a: [Ivl; 3], b: [Ivl; 3]) -> [Ivl; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+fn ivl_scale3(a: [Ivl; 3], s: Ivl) -> [Ivl; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+#[inline]
+fn ivl_hull3(a: [Ivl; 3], b: [Ivl; 3]) -> [Ivl; 3] {
+    [a[0].hull(b[0]), a[1].hull(b[1]), a[2].hull(b[2])]
+}
+
+#[inline]
+fn ivl_box_from_vec3_pad(v: Vec3, pad: f64) -> [Ivl; 3] {
+    let p = Ivl::new(-pad, pad);
+    [Ivl::from(v.x) + p, Ivl::from(v.y) + p, Ivl::from(v.z) + p]
+}
+
+/// Outward-rounded interval hulls of local derivatives `(P_u, P_v, P_uu, P_uv, P_vv)`
+/// for a non-rational Bezier patch, computed directly from its control net.
+fn patch_deriv_hulls(patch: &Patch) -> Option<([Ivl; 3], [Ivl; 3], [Ivl; 3], [Ivl; 3], [Ivl; 3])> {
+    if patch.w.is_some() {
+        return None;
+    }
+    let [px, py, pz] = &patch.p;
+    let (du, dv) = px.degrees();
+    if du == 0 || dv == 0 {
+        return None;
+    }
+    let (cx, cy, cz) = (px.coefficients(), py.coefficients(), pz.coefficients());
+    let stride = dv + 1;
+    let pt = |i: usize, j: usize| -> Option<[Ivl; 3]> {
+        let idx = i.checked_mul(stride)?.checked_add(j)?;
+        let x = *cx.get(idx)?;
+        let y = *cy.get(idx)?;
+        let z = *cz.get(idx)?;
+        if !(x.is_finite() && y.is_finite() && z.is_finite()) {
+            return None;
+        }
+        Some([Ivl::from(x), Ivl::from(y), Ivl::from(z)])
+    };
+
+    #[allow(clippy::cast_precision_loss)]
+    let (du_f, dv_f) = (du as f64, dv as f64);
+    let su = Ivl::from(du_f);
+    let sv = Ivl::from(dv_f);
+
+    let mut pu_hull: Option<[Ivl; 3]> = None;
+    for i in 0..du {
+        for j in 0..=dv {
+            let d = ivl_scale3(ivl_sub3(pt(i + 1, j)?, pt(i, j)?), su);
+            pu_hull = Some(match pu_hull {
+                None => d,
+                Some(h) => ivl_hull3(h, d),
+            });
+        }
+    }
+
+    let mut pv_hull: Option<[Ivl; 3]> = None;
+    for i in 0..=du {
+        for j in 0..dv {
+            let d = ivl_scale3(ivl_sub3(pt(i, j + 1)?, pt(i, j)?), sv);
+            pv_hull = Some(match pv_hull {
+                None => d,
+                Some(h) => ivl_hull3(h, d),
+            });
+        }
+    }
+
+    let zero3 = [Ivl::from(0.0); 3];
+    let puu_hull = if du >= 2 {
+        #[allow(clippy::cast_precision_loss)]
+        let suu = Ivl::from((du * (du - 1)) as f64);
+        let mut hull: Option<[Ivl; 3]> = None;
+        for i in 0..(du - 1) {
+            for j in 0..=dv {
+                let d1 = ivl_sub3(pt(i + 2, j)?, pt(i + 1, j)?);
+                let d0 = ivl_sub3(pt(i + 1, j)?, pt(i, j)?);
+                let d = ivl_scale3(ivl_sub3(d1, d0), suu);
+                hull = Some(match hull {
+                    None => d,
+                    Some(h) => ivl_hull3(h, d),
+                });
+            }
+        }
+        hull?
+    } else {
+        zero3
+    };
+
+    let pvv_hull = if dv >= 2 {
+        #[allow(clippy::cast_precision_loss)]
+        let svv = Ivl::from((dv * (dv - 1)) as f64);
+        let mut hull: Option<[Ivl; 3]> = None;
+        for i in 0..=du {
+            for j in 0..(dv - 1) {
+                let d1 = ivl_sub3(pt(i, j + 2)?, pt(i, j + 1)?);
+                let d0 = ivl_sub3(pt(i, j + 1)?, pt(i, j)?);
+                let d = ivl_scale3(ivl_sub3(d1, d0), svv);
+                hull = Some(match hull {
+                    None => d,
+                    Some(h) => ivl_hull3(h, d),
+                });
+            }
+        }
+        hull?
+    } else {
+        zero3
+    };
+
+    let suv = Ivl::from(du_f * dv_f);
+    let mut puv_hull: Option<[Ivl; 3]> = None;
+    for i in 0..du {
+        for j in 0..dv {
+            let d1 = ivl_sub3(pt(i + 1, j + 1)?, pt(i, j + 1)?);
+            let d0 = ivl_sub3(pt(i + 1, j)?, pt(i, j)?);
+            let d = ivl_scale3(ivl_sub3(d1, d0), suv);
+            puv_hull = Some(match puv_hull {
+                None => d,
+                Some(h) => ivl_hull3(h, d),
+            });
+        }
+    }
+
+    Some((pu_hull?, pv_hull?, puu_hull, puv_hull?, pvv_hull))
+}
+
+/// Certified Stage-0 regularity & curvature-margin test over `uv_box`.
+///
+/// Proves with outward-rounded interval arithmetic that on every Bezier patch of `s`
+/// overlapping `uv_box`, `|S_u x S_v|^2 > 0`, `tr(I - d' W) > 0`, and `det(I - d' W) > 0`
+/// for `|d'| > |d| + resolution` (same sign as `d`). That proves both eigenvalues
+/// `1 - d' k_i > 0`, certifying simultaneously that no point collapses within `resolution`
+/// (`r > |d| + resolution` on the displaced side) and no point folds (`(1 - d k_1)(1 - d k_2) > 0`).
+/// Returns `Ok(false)` whenever any patch is rational, polar, borderline, or non-finite,
+/// leaving the existing `least_wall` + `certify_regular` path unchanged.
+pub fn fast_certify_regular_with_margin(
+    s: &Nurb,
+    d: f64,
+    resolution: f64,
+    uv_box: Option<[f64; 4]>,
+) -> Result<bool> {
+    if !(d.is_finite() && positive(d.abs()) && resolution.is_finite() && resolution >= 0.0) {
+        return Ok(false);
+    }
+    if s.is_rational() {
+        return Ok(false);
+    }
+    let d_reach = Ivl::from(d.abs()) + Ivl::from(resolution) * Ivl::from(1.0 + 1e-6);
+    if !d_reach.is_finite() || !positive(d_reach.hi) {
+        return Ok(false);
+    }
+    let dm = Ivl::from(d.signum() * d_reach.hi);
+    let dm2 = ivl_sq(dm);
+    let region = patches_in(s, uv_box)?;
+    if region.is_empty() {
+        return Ok(false);
+    }
+    for patch in &region {
+        let Some((pu, pv, puu, puv, pvv)) = patch_deriv_hulls(patch) else {
+            return Ok(false);
+        };
+        let n = ivl_cross3(pu, pv);
+        let x2 = ivl_norm2(n);
+        if !(x2.is_finite() && x2.lo > 0.0) {
+            return Ok(false);
+        }
+        let x = x2.sqrt();
+        let e1 = ivl_norm2(pu);
+        let f1 = ivl_dot3(pu, pv);
+        let g1 = ivl_norm2(pv);
+        let l = ivl_dot3(puu, n);
+        let m = ivl_dot3(puv, n);
+        let nn = ivl_dot3(pvv, n);
+        let h = e1 * nn + g1 * l - Ivl::from(2.0) * f1 * m;
+        let k = l * nn - ivl_sq(m);
+        let trace = Ivl::from(2.0) * x2 * x - dm * h;
+        let q = ivl_sq(x2) - dm * x * h + dm2 * k;
+        if !(trace.is_finite() && q.is_finite() && trace.lo > 0.0 && q.lo > 0.0) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// 1D cubic de Casteljau split of 4 control points at `t`, returning left `[0, t]` or right `[t, 1]`.
+#[inline]
+fn dc3_split(p: [Vec3; 4], t: f64, right: bool) -> [Vec3; 4] {
+    let u = 1.0 - t;
+    let a0 = p[0] * u + p[1] * t;
+    let a1 = p[1] * u + p[2] * t;
+    let a2 = p[2] * u + p[3] * t;
+    let b0 = a0 * u + a1 * t;
+    let b1 = a1 * u + a2 * t;
+    let c0 = b0 * u + b1 * t;
+    if right {
+        [c0, b1, a2, p[3]]
+    } else {
+        [p[0], a0, b0, c0]
+    }
+}
+
+#[inline]
+fn dc3_restrict(mut p: [Vec3; 4], lo: f64, hi: f64) -> Option<[Vec3; 4]> {
+    if !(lo.is_finite() && hi.is_finite() && lo >= 0.0 && hi <= 1.0 && hi > lo) {
+        return None;
+    }
+    if hi < 1.0 {
+        p = dc3_split(p, hi, false);
+    }
+    if lo > 0.0 {
+        p = dc3_split(p, lo / hi, true);
+    }
+    Some(p)
+}
+
+/// Fast certified low-degree (<= 6x6) stack-allocated Elber-Cohen patch bound for a
+/// non-rational bicubic patch. Pure function of `(spatch, sub, gpatch, d)` with no tolerance.
+/// Returns `None` on rational, non-bicubic, polar, or non-certified patches so callers
+/// fall back to full `ErrorForms`.
+fn fast_certified_patch_bound(
+    spatch: &Patch,
+    sub: [f64; 4],
+    gpatch: &Bernstein3,
+    d: f64,
+) -> Option<f64> {
+    if spatch.w.is_some() || !(d.is_finite() && positive(d.abs())) {
+        return None;
+    }
+    let [spx, spy, spz] = &spatch.p;
+    let [gpx, gpy, gpz] = gpatch;
+    if spx.degrees() != (3, 3) || gpx.degrees() != (3, 3) {
+        return None;
+    }
+    let (scx, scy, scz) = (spx.coefficients(), spy.coefficients(), spz.coefficients());
+    let (gcx, gcy, gcz) = (gpx.coefficients(), gpy.coefficients(), gpz.coefficients());
+    if scx.len() != 16 || gcx.len() != 16 {
+        return None;
+    }
+
+    let mut sp = [[Vec3::ZERO; 4]; 4];
+    let mut gp = [[Vec3::ZERO; 4]; 4];
+    let mut s_mag: f64 = 0.0;
+    for i in 0..4 {
+        for j in 0..4 {
+            let idx = i * 4 + j;
+            let sv = Vec3::new(*scx.get(idx)?, *scy.get(idx)?, *scz.get(idx)?);
+            let gv = Vec3::new(*gcx.get(idx)?, *gcy.get(idx)?, *gcz.get(idx)?);
+            if !(sv.x.is_finite()
+                && sv.y.is_finite()
+                && sv.z.is_finite()
+                && gv.x.is_finite()
+                && gv.y.is_finite()
+                && gv.z.is_finite())
+            {
+                return None;
+            }
+            s_mag = s_mag.max(sv.x.abs().max(sv.y.abs()).max(sv.z.abs()));
+            sp[i][j] = sv;
+            gp[i][j] = gv;
+        }
+    }
+
+    let [a, bb, c, e] = sub;
+    let (s0, t0) = local(spatch.range, a, c);
+    let (s1, t1) = local(spatch.range, bb, e);
+    let restricted = s0 != 0.0 || s1 != 1.0 || t0 != 0.0 || t1 != 1.0;
+    if restricted {
+        if s0 != 0.0 || s1 != 1.0 {
+            for j in 0..4 {
+                let col = dc3_restrict([sp[0][j], sp[1][j], sp[2][j], sp[3][j]], s0, s1)?;
+                for i in 0..4 {
+                    sp[i][j] = col[i];
+                }
+            }
+        }
+        if t0 != 0.0 || t1 != 1.0 {
+            for row in &mut sp {
+                *row = dc3_restrict(*row, t0, t1)?;
+            }
+        }
+    }
+    let restrict_err = if restricted {
+        gamma(48) * s_mag + f64::MIN_POSITIVE
+    } else {
+        0.0
+    };
+
+    let mut dn = [[Vec3::ZERO; 4]; 4];
+    let mut dn_box: Option<[Ivl; 3]> = None;
+    let mut dn_mag: f64 = 0.0;
+    for i in 0..4 {
+        for j in 0..4 {
+            let v = gp[i][j] - sp[i][j];
+            dn[i][j] = v;
+            dn_mag = dn_mag.max(v.length());
+            let b = ivl_sub3(
+                ivl_box_from_vec3_pad(gp[i][j], 0.0),
+                ivl_box_from_vec3_pad(sp[i][j], restrict_err),
+            );
+            dn_box = Some(match dn_box {
+                None => b,
+                Some(h) => ivl_hull3(h, b),
+            });
+        }
+    }
+
+    let mut au = [[Vec3::ZERO; 4]; 3];
+    let mut au_box: Option<[Ivl; 3]> = None;
+    let mut au_mag: f64 = 0.0;
+    let three = Ivl::from(3.0);
+    for i in 0..3 {
+        for j in 0..4 {
+            let v = (sp[i + 1][j] - sp[i][j]) * 3.0;
+            au[i][j] = v;
+            au_mag = au_mag.max(v.length());
+            let b = ivl_scale3(
+                ivl_sub3(
+                    ivl_box_from_vec3_pad(sp[i + 1][j], restrict_err),
+                    ivl_box_from_vec3_pad(sp[i][j], restrict_err),
+                ),
+                three,
+            );
+            au_box = Some(match au_box {
+                None => b,
+                Some(h) => ivl_hull3(h, b),
+            });
+        }
+    }
+
+    let mut av = [[Vec3::ZERO; 3]; 4];
+    let mut av_box: Option<[Ivl; 3]> = None;
+    let mut av_mag: f64 = 0.0;
+    for i in 0..4 {
+        for j in 0..3 {
+            let v = (sp[i][j + 1] - sp[i][j]) * 3.0;
+            av[i][j] = v;
+            av_mag = av_mag.max(v.length());
+            let b = ivl_scale3(
+                ivl_sub3(
+                    ivl_box_from_vec3_pad(sp[i][j + 1], restrict_err),
+                    ivl_box_from_vec3_pad(sp[i][j], restrict_err),
+                ),
+                three,
+            );
+            av_box = Some(match av_box {
+                None => b,
+                Some(h) => ivl_hull3(h, b),
+            });
+        }
+    }
+
+    let (dn_box, au_box, av_box) = (dn_box?, au_box?, av_box?);
+    let ax_box = ivl_cross3(au_box, av_box);
+    let x2_box = ivl_norm2(ax_box);
+    if !(x2_box.is_finite() && x2_box.lo > 0.0) {
+        return None;
+    }
+    let side_box = ivl_dot3(dn_box, ax_box) * Ivl::from(d.signum());
+    if !(side_box.is_finite() && side_box.lo > 0.0) {
+        return None;
+    }
+
+    const C2: [f64; 3] = [1.0, 2.0, 1.0];
+    const C3: [f64; 4] = [1.0, 3.0, 3.0, 1.0];
+    const C5: [f64; 6] = [1.0, 5.0, 10.0, 10.0, 5.0, 1.0];
+    const C6: [f64; 7] = [1.0, 6.0, 15.0, 20.0, 15.0, 6.0, 1.0];
+
+    let mut e_acc = [[0.0_f64; 7]; 7];
+    for i in 0..4 {
+        for j in 0..4 {
+            let di = dn[i][j];
+            let wij = C3[i] * C3[j];
+            for k in 0..4 {
+                for l in 0..4 {
+                    e_acc[i + k][j + l] += (wij * C3[k] * C3[l]) * di.dot(dn[k][l]);
+                }
+            }
+        }
+    }
+    let d2 = d * d;
+    let mut e_max = 0.0_f64;
+    for p in 0..7 {
+        for q in 0..7 {
+            let val = e_acc[p][q] / (C6[p] * C6[q]) - d2;
+            if !val.is_finite() {
+                return None;
+            }
+            e_max = e_max.max(val.abs());
+        }
+    }
+    e_max += gamma(64) * (dn_mag * dn_mag + d2)
+        + 2.0 * dn_mag * restrict_err
+        + restrict_err * restrict_err
+        + f64::MIN_POSITIVE;
+
+    let mut ru_acc = [[0.0_f64; 7]; 6];
+    for i in 0..4 {
+        for j in 0..4 {
+            let di = dn[i][j];
+            let wij = C3[i] * C3[j];
+            for k in 0..3 {
+                for l in 0..4 {
+                    ru_acc[i + k][j + l] += (wij * C2[k] * C3[l]) * di.dot(au[k][l]);
+                }
+            }
+        }
+    }
+    let mut ru_max = 0.0_f64;
+    for p in 0..6 {
+        for q in 0..7 {
+            let val = ru_acc[p][q] / (C5[p] * C6[q]);
+            if !val.is_finite() {
+                return None;
+            }
+            ru_max = ru_max.max(val.abs());
+        }
+    }
+    ru_max +=
+        gamma(64) * dn_mag * au_mag + (au_mag + 6.0 * dn_mag) * restrict_err + f64::MIN_POSITIVE;
+
+    let mut rv_acc = [[0.0_f64; 6]; 7];
+    for i in 0..4 {
+        for j in 0..4 {
+            let di = dn[i][j];
+            let wij = C3[i] * C3[j];
+            for k in 0..4 {
+                for l in 0..3 {
+                    rv_acc[i + k][j + l] += (wij * C3[k] * C2[l]) * di.dot(av[k][l]);
+                }
+            }
+        }
+    }
+    let mut rv_max = 0.0_f64;
+    for p in 0..7 {
+        for q in 0..6 {
+            let val = rv_acc[p][q] / (C6[p] * C5[q]);
+            if !val.is_finite() {
+                return None;
+            }
+            rv_max = rv_max.max(val.abs());
+        }
+    }
+    rv_max +=
+        gamma(64) * dn_mag * av_mag + (av_mag + 6.0 * dn_mag) * restrict_err + f64::MIN_POSITIVE;
+
+    let e1_hi = Ivl::from(ivl_norm2(au_box).hi);
+    let g1_hi = Ivl::from(ivl_norm2(av_box).hi);
+    let f1_mag = Ivl::from(ivl_dot3(au_box, av_box).mag());
+    let ru_i = Ivl::new(0.0, ru_max);
+    let rv_i = Ivl::new(0.0, rv_max);
+    let t_hi = g1_hi * ivl_sq(ru_i) + Ivl::from(2.0) * f1_mag * ru_i * rv_i + e1_hi * ivl_sq(rv_i);
+    let tau2 = t_hi / Ivl::from(x2_box.lo);
+    let e_i = Ivl::new(0.0, e_max);
+    let bound_ivl = tau2.sqrt() + (e_i + tau2) / Ivl::from(d.abs());
+    bound_ivl.is_finite().then_some(bound_ivl.hi)
+}
+
+/// Certified global collar univalence (Gale-Nikaido / Mean-Value Theorem + Gershgorin):
+/// proves that `Phi(u, v, t) = S(u, v) + t * n(u, v)` is globally injective on
+/// `uv_box x [-d_abs, +d_abs]`.
+///
+/// Requires a C^1 non-rational B-spline surface (all interior knot multiplicities strictly
+/// below degree) and verifies strict diagonal dominance of the symmetric part of the
+/// preconditioned interval Jacobian `J = A * [(S_u + t n_u)/L_u, (S_v + t n_v)/L_v, n]`
+/// on every patch in `uv_box`. Returns `Ok(false)` whenever not proved.
+pub fn certify_collar_univalent(s: &Nurb, d_abs: f64, uv_box: Option<[f64; 4]>) -> Result<bool> {
+    if !(d_abs.is_finite() && d_abs >= 0.0) || s.is_rational() {
+        return Ok(false);
+    }
+    let (p, q) = s.degrees();
+    if p == 0 || q == 0 {
+        return Ok(false);
+    }
+    let (_, umults) = breakpoints(s.u_knots(), p)?;
+    let (_, vmults) = breakpoints(s.v_knots(), q)?;
+    if umults.iter().any(|&m| m >= p) || vmults.iter().any(|&m| m >= q) {
+        return Ok(false);
+    }
+    let region = patches_in(s, uv_box)?;
+    let Some(mid_patch) = region.get(region.len() / 2) else {
+        return Ok(false);
+    };
+    let du_mid = mid_patch.range[1] - mid_patch.range[0];
+    let dv_mid = mid_patch.range[3] - mid_patch.range[2];
+    if !(positive(du_mid) && positive(dv_mid) && du_mid.is_finite() && dv_mid.is_finite()) {
+        return Ok(false);
+    }
+    let ps_mid = eval3(&deriv_u3(&mid_patch.p), 0.5, 0.5);
+    let pr_mid = eval3(&deriv_v3(&mid_patch.p), 0.5, 0.5);
+    let su_mid = ps_mid * (1.0 / du_mid);
+    let sv_mid = pr_mid * (1.0 / dv_mid);
+    let lu = su_mid.length();
+    let lv = sv_mid.length();
+    let n_raw = su_mid.cross(sv_mid);
+    let ln = n_raw.length();
+    if !(positive(lu)
+        && positive(lv)
+        && positive(ln)
+        && lu.is_finite()
+        && lv.is_finite()
+        && ln.is_finite())
+    {
+        return Ok(false);
+    }
+    let b0 = su_mid * (1.0 / lu);
+    let b1 = sv_mid * (1.0 / lv);
+    let b2 = n_raw * (1.0 / ln);
+    let det_b = b0.dot(b1.cross(b2));
+    if !(det_b.is_finite() && det_b.abs() > 1e-6) {
+        return Ok(false);
+    }
+    let inv_det = 1.0 / det_b;
+    let a_rows_v = [
+        b1.cross(b2) * inv_det,
+        b2.cross(b0) * inv_det,
+        b0.cross(b1) * inv_det,
+    ];
+    let a_rows: [[Ivl; 3]; 3] = a_rows_v.map(|v| [Ivl::from(v.x), Ivl::from(v.y), Ivl::from(v.z)]);
+    let t_ivl = Ivl::new(-d_abs, d_abs);
+    let lu_i = Ivl::from(lu);
+    let lv_i = Ivl::from(lv);
+    let half = Ivl::from(0.5);
+
+    for patch in &region {
+        let [a, bb, c, e] = patch.range;
+        let span_u = Ivl::from(bb) - Ivl::from(a);
+        let span_v = Ivl::from(e) - Ivl::from(c);
+        if !(span_u.is_finite() && span_u.lo > 0.0 && span_v.is_finite() && span_v.lo > 0.0) {
+            return Ok(false);
+        }
+        let Some((ps, pr, pss, psr, prr)) = patch_deriv_hulls(patch) else {
+            return Ok(false);
+        };
+        let n_loc = ivl_cross3(ps, pr);
+        let x2 = ivl_norm2(n_loc);
+        if !(x2.is_finite() && x2.lo > 0.0) {
+            return Ok(false);
+        }
+        let x = x2.sqrt();
+        let inv_x = Ivl::from(1.0) / x;
+        let n_hat = ivl_scale3(n_loc, inv_x);
+        let ns_loc = ivl_add3(ivl_cross3(pss, pr), ivl_cross3(ps, psr));
+        let nr_loc = ivl_add3(ivl_cross3(psr, pr), ivl_cross3(ps, prr));
+        let ns = ivl_scale3(
+            ivl_sub3(ns_loc, ivl_scale3(n_hat, ivl_dot3(ns_loc, n_hat))),
+            inv_x,
+        );
+        let nr = ivl_scale3(
+            ivl_sub3(nr_loc, ivl_scale3(n_hat, ivl_dot3(nr_loc, n_hat))),
+            inv_x,
+        );
+        let inv_u = Ivl::from(1.0) / (span_u * lu_i);
+        let inv_v = Ivl::from(1.0) / (span_v * lv_i);
+        let cols = [
+            ivl_scale3(ivl_add3(ps, ivl_scale3(ns, t_ivl)), inv_u),
+            ivl_scale3(ivl_add3(pr, ivl_scale3(nr, t_ivl)), inv_v),
+            n_hat,
+        ];
+        let mut j_mat = [[Ivl::from(0.0); 3]; 3];
+        for r in 0..3 {
+            for col in 0..3 {
+                j_mat[r][col] = ivl_dot3(a_rows[r], cols[col]);
+            }
+        }
+        for i in 0..3 {
+            let diag = j_mat[i][i];
+            if !diag.is_finite() {
+                return Ok(false);
+            }
+            let mut off = Ivl::from(0.0);
+            for j in 0..3 {
+                if j != i {
+                    let sym = half * (j_mat[i][j] + j_mat[j][i]);
+                    if !sym.is_finite() {
+                        return Ok(false);
+                    }
+                    off = off + Ivl::from(sym.mag());
+                }
+            }
+            if !(off.is_finite() && diag.lo > off.hi) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// What [`patch_proof`] proves of one offset patch.
 #[derive(Debug, Clone, Copy)]
 struct PatchProof {
@@ -2180,8 +2810,10 @@ struct PatchProof {
     bound: f64,
     /// The splits a patch above the tolerance asks for.
     splits: [Option<f64>; 2],
-    /// The patch's own certificate (`ErrorForms::bound`).
-    whole: f64,
+    /// The fast stack certified bound, where applicable.
+    fast: Option<f64>,
+    /// The patch's own certificate (`ErrorForms::bound`), where computed.
+    whole: Option<f64>,
     /// Its quarter patches' certificate, where it was taken.
     quarters: Option<f64>,
 }
@@ -2197,9 +2829,21 @@ fn patch_proof(
     b: &Binomials,
     mid: (f64, f64),
 ) -> Result<PatchProof> {
+    let fast = fast_certified_patch_bound(spatch, sub, gpatch, d);
+    if let Some(fb) = fast {
+        if fb <= tol {
+            return Ok(PatchProof {
+                bound: fb,
+                splits: [None, None],
+                fast: Some(fb),
+                whole: None,
+                quarters: None,
+            });
+        }
+    }
     let forms = error_forms_for_patch(spatch, sub, gpatch, d, b)?;
-    let whole = forms.bound(d);
-    let mut bound = whole;
+    let whole_val = forms.bound(d);
+    let mut bound = fast.map_or(whole_val, |fb| fb.min(whole_val));
     let mut taken = None;
     let mut splits = [None, None];
     if bound > tol {
@@ -2223,7 +2867,8 @@ fn patch_proof(
     Ok(PatchProof {
         bound,
         splits,
-        whole,
+        fast,
+        whole: Some(whole_val),
         quarters: taken,
     })
 }
@@ -2279,18 +2924,28 @@ fn record_bound(
             let same_patch =
                 span_of(ub, 0.5 * (a0 + b0)) == ui && span_of(vb, 0.5 * (c0 + e0)) == vi;
             let sub = [a, bb, c, e];
-            // `include_patch_bound`, with a quarter certificate that may have to be taken here
-            // (and may fail, where the record's own proof would fail too)
-            let again = if same_patch && sub == [a0, b0, c0, e0] {
+            let exact_same = same_patch && sub == [a0, b0, c0, e0];
+            let fast = if exact_same {
+                proof.fast
+            } else {
+                fast_certified_patch_bound(spatch, sub, gpatch, d)
+            };
+            if let Some(fb) = fast {
+                if fb <= worst {
+                    continue;
+                }
+            }
+            let cached_whole = if exact_same { proof.whole } else { None };
+            let again = if cached_whole.is_some() {
                 None
             } else {
                 Some(error_forms_for_patch(spatch, sub, gpatch, d, b).ok()?)
             };
-            let (whole, quarters) = match &again {
-                None => (proof.whole, proof.quarters),
+            let (whole_raw, quarters) = match &again {
+                None => (cached_whole?, proof.quarters),
                 Some(forms) => (forms.bound(d), None),
             };
-            // (quarters only where `include_patch_bound` reads them: NaN reads them too)
+            let whole = fast.map_or(whole_raw, |fb| fb.min(whole_raw));
             if whole <= worst {
                 continue;
             }
@@ -2473,8 +3128,15 @@ fn prove_offset_net_bound(
             // patches. The minimum of two upper bounds is an upper bound, so the smaller is taken
             // rigorously, not as a tuning. No tolerance enters, so a writer and a reader prove the
             // same value.
+            let fast = fast_certified_patch_bound(spatch, [a, bb, c, e], gpatch, d);
+            if let Some(fb) = fast {
+                if fb <= worst {
+                    continue;
+                }
+            }
             let forms = error_forms_for_patch(spatch, [a, bb, c, e], gpatch, d, &b)?;
-            worst = include_patch_bound(worst, forms.bound(d), || forms.quarter_bound(d).0);
+            let whole = fast.map_or(forms.bound(d), |fb| fb.min(forms.bound(d)));
+            worst = include_patch_bound(worst, whole, || forms.quarter_bound(d).0);
         }
     }
     Ok(worst)
@@ -2732,16 +3394,37 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
                         proofs.push(proof);
                         (proof.bound, proof.splits)
                     }
-                    Judge::Sampled => sampled_patch_bound(
-                        &ub,
-                        &vb,
-                        &evals,
-                        [a, bb, c, e],
-                        gpatch,
-                        d,
-                        tol,
-                        (um, vm),
-                    )?,
+                    Judge::Sampled => {
+                        if let Some(fb) =
+                            fast_certified_patch_bound(spatch, [a, bb, c, e], gpatch, d)
+                        {
+                            if fb <= tol {
+                                (fb, [None, None])
+                            } else {
+                                sampled_patch_bound(
+                                    &ub,
+                                    &vb,
+                                    &evals,
+                                    [a, bb, c, e],
+                                    gpatch,
+                                    d,
+                                    tol,
+                                    (um, vm),
+                                )?
+                            }
+                        } else {
+                            sampled_patch_bound(
+                                &ub,
+                                &vb,
+                                &evals,
+                                [a, bb, c, e],
+                                gpatch,
+                                d,
+                                tol,
+                                (um, vm),
+                            )?
+                        }
+                    }
                 };
                 split_u.extend(splits[0]);
                 split_v.extend(splits[1]);
@@ -3379,11 +4062,15 @@ fn patches_in(s: &Nurb, uv_box: Option<[f64; 4]>) -> Result<Vec<Patch>> {
         }
         let (s0, t0) = local(patch.range, lo_u, lo_v);
         let (s1, t1) = local(patch.range, hi_u, hi_v);
-        out.push(Patch {
-            range: [lo_u, hi_u, lo_v, hi_v],
-            p: restrict3(&patch.p, s0, s1, t0, t1),
-            w: patch.w.as_ref().map(|w| w.restrict(s0, s1, t0, t1)),
-        });
+        if s0 == 0.0 && s1 == 1.0 && t0 == 0.0 && t1 == 1.0 {
+            out.push(patch);
+        } else {
+            out.push(Patch {
+                range: [lo_u, hi_u, lo_v, hi_v],
+                p: restrict3(&patch.p, s0, s1, t0, t1),
+                w: patch.w.as_ref().map(|w| w.restrict(s0, s1, t0, t1)),
+            });
+        }
     }
     Ok(out)
 }
