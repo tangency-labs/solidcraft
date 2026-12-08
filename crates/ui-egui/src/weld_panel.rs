@@ -550,8 +550,6 @@ pub(super) struct Measurements {
     pub notice_actions: Vec<(usize, Rect)>,
     #[cfg(test)]
     pub type_choices: Vec<ChoiceMeasurements>,
-    #[cfg(test)]
-    pub more_button: Option<Rect>,
     pub header: Option<Rect>,
     pub body: Option<Rect>,
     pub preview: Option<Rect>,

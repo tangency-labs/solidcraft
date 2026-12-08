@@ -56,6 +56,13 @@ fn weld_picks_in_the_view_are_saved_as_references_and_edit_brings_them_back() {
     assert_eq!(state.panel.size.d, "7");
     assert_eq!(state.panel.number, "W1");
     assert_eq!(request(d).unwrap()["replace"], id);
+    // a weld saved on a backing strip (no longer offered, 8a) opens as welded
+    app.run("weld.create", json!({"weld_type":"butt","size":{"h":"8 mm"},"root":"backing_permanent"})).unwrap();
+    let id = app.session.doc.welds[1].id;
+    edit(&mut app, id);
+    let d = app.dialog.as_ref().expect("Edit Weld opens the Weld panel");
+    let Kind::Weld(state) = &d.kind else { panic!() };
+    assert_eq!(state.panel.root, 0);
 }
 
 #[test]
@@ -78,14 +85,12 @@ fn weld_picks_go_to_the_group_the_builder_reads_them_from() {
     assert_eq!(p["ring"].as_array().map(Vec::len), Some(1));
     assert_eq!(p["ring"][0]["edge"], json!([1.0, 0.0, 0.0]));
     assert_eq!(p["area"][0]["face"], json!([2.0, 0.0, 0.0]));
-    // a butt weld on a backing strip: the two plates, then the strip
-    let p = picks(WeldType::Butt, 3, vec![face("A", 1.0), face("B", 2.0), face("Strip", 3.0)]);
-    assert_eq!(p["groove"].as_array().map(Vec::len), Some(2));
-    assert_eq!(p["backing"][0]["body"], "Strip");
-    // without a backing root a third part stays in the groove
-    let p = picks(WeldType::Butt, 0, vec![face("A", 1.0), face("B", 2.0), face("Strip", 3.0)]);
-    assert_eq!(p["groove"].as_array().map(Vec::len), Some(3));
-    assert!(p.get("backing").is_none());
+    // a butt weld: a third part stays in the groove (no backing strip is offered, 8a)
+    for root in [0, 3] {
+        let p = picks(WeldType::Butt, root, vec![face("A", 1.0), face("B", 2.0), face("Strip", 3.0)]);
+        assert_eq!(p["groove"].as_array().map(Vec::len), Some(3));
+        assert!(p.get("backing").is_none());
+    }
     // a vertex is a fixed point; a spot's face pick is its place
     let vertex = Sel::Vertex { body: String::new(), point: at(4.0) };
     let p = picks(WeldType::Tack, 0, vec![face("A", 1.0), face("B", 2.0), vertex]);
@@ -194,12 +199,7 @@ fn weld_done_errors_stay_in_the_dialog_and_programmatic_calls_do_not_open_it() {
     assert!(event(&mut app, &mut d, WeldPanelEvent::Done));
     assert!(d.error.is_some());
     assert!(app.session.doc.welds.is_empty());
-    let Kind::Weld(state) = &mut d.kind else { panic!() };
-    state.panel.size.a = "3 mm".into();
-    state.panel.picks.line.push("local edge label".into());
-    assert!(event(&mut app, &mut d, WeldPanelEvent::Done));
-    assert!(d.error.is_some());
-    assert!(app.session.doc.welds.is_empty());
+    // (the picks are the dialog's own selections now, never typed labels: no bad label to refuse)
     app.session.execute("weld.create", &json!({"weld_type":"fillet"})).unwrap();
     assert!(app.dialog.is_none());
 }
@@ -309,7 +309,8 @@ fn weld_params_save_type_sizes_names_optional_values_and_symbols() {
     dialog.panel.advanced_open = true;
     dialog.panel.size.z1 = "4".into();
     dialog.panel.size.z2 = "6".into();
-    assert_eq!(params(&dialog).unwrap()["size"].as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>(), ["z", "z1", "z2"]);
+    // unequal legs replace the equal leg
+    assert_eq!(params(&dialog).unwrap()["size"].as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>(), ["z1", "z2"]);
     dialog.panel.spans = true;
     dialog.panel.size.z1.clear();
     dialog.panel.size.z2.clear();

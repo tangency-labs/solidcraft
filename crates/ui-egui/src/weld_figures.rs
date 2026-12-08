@@ -464,12 +464,6 @@ impl Drawing<'_> {
             // the root of a joint welded through from one face
             let (from, to) = (GROOVE_CENTRE - left.half(1.0), GROOVE_CENTRE + right.half(1.0));
             match self.state.root {
-                3 => self.part(pos2(GROOVE_CENTRE - 24.0, GROOVE_BOTTOM), pos2(GROOVE_CENTRE + 24.0, GROOVE_BOTTOM + 7.0)),
-                4 => {
-                    // a backing that is taken away again: its outline only
-                    let (a, b) = (pos2(GROOVE_CENTRE - 24.0, GROOVE_BOTTOM), pos2(GROOVE_CENTRE + 24.0, GROOVE_BOTTOM + 7.0));
-                    self.polyline(&[a, pos2(a.x, b.y), b, pos2(b.x, a.y)], DIMENSION, t.text_dim);
-                }
                 2 => self.root_bead(from, to, 7.0, 5.0),
                 // both sides of a joint prepared from one face: a backing run on the far face
                 _ if both => self.root_bead(from, to, 7.0, 5.0),
@@ -709,6 +703,12 @@ impl Drawing<'_> {
             self.dimension("t", pos2(160.0, top), pos2(160.0, SURFACE), false);
             self.label("t", pos2(165.0, (top + SURFACE) / 2.0), 0.0);
         }
+        if self.shows("n") {
+            // the number of layers: a count, so a letter at the layer rather than a dimension
+            let middle = (top + SURFACE) / 2.0;
+            self.leader(pos2(20.0, middle), pos2(12.0, middle));
+            self.label("n", pos2(10.0, middle), 1.0);
+        }
         if self.state.rows {
             let row_end = 14.0 + ROW;
             if self.shows("w") {
@@ -746,6 +746,20 @@ impl Drawing<'_> {
         self.strip(&face, &pool, t.accent);
         self.polyline(&pool, OUTLINE, t.icon);
         self.polyline(&face, OUTLINE, t.icon);
+        if self.shows("w") {
+            // the weld's width across the two plate ends
+            self.leader(pos2(60.0, ENDS - 2.0), pos2(60.0, 21.0));
+            self.leader(pos2(112.0, ENDS - 2.0), pos2(112.0, 21.0));
+            self.dimension("w", pos2(60.0, 24.0), pos2(112.0, 24.0), false);
+            self.label("w", pos2(117.0, 24.0), 0.0);
+        }
+        if self.shows("h") && rise != 0.0 {
+            // beside the face: the width's letter is above it
+            let crown = pos2(86.0, ENDS - rise);
+            self.dimension("h", pos2(86.0, ENDS), crown, true);
+            self.leader(crown, pos2(126.0, crown.y));
+            self.label("h", pos2(128.0, crown.y), 0.0);
+        }
     }
 
     fn seam(&self) {

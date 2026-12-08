@@ -252,7 +252,7 @@ pub(super) fn marks(host: &mut impl ToolBody, state: &mut WeldPanelState, event:
     group_titled(host, "symbol_weld", "Weld", |sink| weld_type(sink, state, event));
 }
 
-/// The weld's type, and a groove weld's backing strip.
+/// The weld's type.
 fn weld_type(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState, event: &mut WeldPanelEvent) {
     let names: Vec<&str> = TYPES.iter().map(|info| tr(info.label)).collect();
     let current = TYPES.iter().position(|info| info.weld_type == state.weld_type).unwrap_or(0);
@@ -263,26 +263,6 @@ fn weld_type(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState, event: &mut 
     {
         state.pick_type(info.weld_type);
         *event = WeldPanelEvent::TypePicked(info.weld_type);
-    }
-    // a groove weld's backing strip: ISO 2553's M (left in place) and MR (taken off)
-    if state.weld_type == WeldType::Butt {
-        let current = match state.root {
-            3 => 1,
-            4 => 2,
-            _ => 0,
-        };
-        let mut selected = current;
-        render(sink, [Field::choice("symbol_backing", "Backing", &mut selected, &["None", "M: strip left in place", "MR: strip taken off"])]);
-        if selected != current {
-            state.root = match selected {
-                1 => 3,
-                2 => 4,
-                _ => 0,
-            };
-        }
-        if selected > 0 {
-            render(sink, [Field::hint("symbol_backing_hint", "Backing strip: click the strip as a third part.")]);
-        }
     }
 }
 

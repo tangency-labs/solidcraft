@@ -141,4 +141,9 @@ fn dashes_follow_the_pattern_start_part_way_through_it_and_refuse_a_bad_one() {
     }
     assert!(dashed(&line, stroke, &pattern(vec![1.0, 1.0], f64::NAN)).is_empty());
     assert_eq!(dashed(&[pos2(0.0, 0.0), pos2(1.0e9, 0.0)], stroke, &pattern(vec![0.001, 0.001], 0.0)).len(), 100_000);
+    // 2.2 and 1.1 leave f32 rounding crumbs smaller than the position's last digit: they end
+    // their dash instead of looping for ever (this hung every panel test drawing the symbol)
+    let crumbs = xs(dashed(&line, stroke, &pattern(vec![2.2, 1.1], 0.0)));
+    assert_eq!(crumbs.len(), 4);
+    assert_eq!(crumbs[3][1], 10.0);
 }

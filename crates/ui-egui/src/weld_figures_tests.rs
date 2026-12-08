@@ -181,7 +181,8 @@ fn groove_sketch_shows_depth_cap_root_and_sides() {
     assert_ne!(plain, check(&WeldPanelState { face: Face::Concave, ..panel(WeldType::Butt) }));
     assert_ne!(plain, check(&WeldPanelState { side: 1, ..panel(WeldType::Butt) }), "the other side is the plates' other face");
     assert_ne!(plain, check(&WeldPanelState { both_sides: true, ..panel(WeldType::Butt) }), "both sides: a run from each face");
-    for root in 1..5 {
+    // melt-through and backing run (no backing strip is offered: 8a)
+    for root in 1..3 {
         assert_ne!(plain, check(&WeldPanelState { root, ..panel(WeldType::Butt) }), "root {root}");
     }
 }
@@ -189,10 +190,11 @@ fn groove_sketch_shows_depth_cap_root_and_sides() {
 #[test]
 fn surfacing_sketch_is_one_layer_or_rows() {
     let layer = panel(WeldType::Surfacing);
-    assert_eq!(from_panel(&layer).shown.into_iter().collect::<Vec<_>>(), ["t"]);
+    // the thickness and the number of layers
+    assert_eq!(from_panel(&layer).shown.into_iter().collect::<Vec<_>>(), ["n", "t"]);
     let mut rows = WeldPanelState { surfacing_rows: true, ..panel(WeldType::Surfacing) };
     rows.size.w = "6".into();
-    assert_eq!(from_panel(&rows).shown.into_iter().collect::<Vec<_>>(), ["o", "t", "w"]);
+    assert_eq!(from_panel(&rows).shown.into_iter().collect::<Vec<_>>(), ["n", "o", "t", "w"]);
     assert_ne!(check(&layer), check(&rows));
     // rows that lap further over each other lie closer together
     let lapped = WeldPanelState { overlap: "4".into(), ..rows.clone() };
@@ -243,12 +245,13 @@ fn a_click_on_a_letter_asks_for_its_box() {
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(600., 500.));
     let mut focus = None;
     let run = |events: Vec<egui::Event>, focus: &mut Option<&'static str>| {
-        let _ = ctx.run_ui(RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+        let mut output = ctx.run_ui(RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
             ui.add_space(20.);
             if let Some(letter) = paint_size_figure(ui, &tokens, SizeFigure::Fillet, &state, 176.).focus {
                 *focus = Some(letter);
             }
         });
+        output.textures_delta.clear();
     };
     run(Vec::new(), &mut focus);
     let at = solidcraft_ui_registry::rect_of("weld:dimension:a").expect("the throat's letter is a click target").center();
