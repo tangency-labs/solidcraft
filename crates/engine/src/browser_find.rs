@@ -178,8 +178,9 @@ pub struct Found {
     pub item: Option<Sel>,
 }
 
-/// The groups of `component` that `found` is listed inside, outermost first.
-fn holding_groups(s: &Session, component: u64, found: &Found) -> Vec<u64> {
+/// The groups `found` is listed inside, outermost first. `held` maps its component's grouped
+/// items, by folder and key, to the group each is in.
+fn holding_groups(s: &Session, held: &HashMap<(&str, &str), u64>, found: &Found) -> Vec<u64> {
     let folder = match found.kind {
         Kind::Body => "bodies",
         Kind::Sketch => "sketches",
@@ -190,7 +191,7 @@ fn holding_groups(s: &Session, component: u64, found: &Found) -> Vec<u64> {
     let holder = if found.kind == Kind::Group {
         found.key.parse().ok().and_then(|id| s.doc.browser_group(id)).and_then(|g| g.parent)
     } else {
-        s.doc.browser_groups.iter().find(|g| g.component == component && g.folder == folder && g.has_item(&found.key)).map(|g| g.id)
+        held.get(&(folder, found.key.as_str())).copied()
     };
     let mut ids: Vec<u64> =
         std::iter::successors(holder, |id| s.doc.browser_group(*id).and_then(|g| g.parent)).take(solidcraft_doc::MAX_GROUP_NESTING + 1).collect();
@@ -326,8 +327,18 @@ impl Walk<'_> {
         {
             self.hit(Kind::Group, &g.name, || (g.id.to_string(), None), path);
         }
+        if first == self.out.found.len() {
+            return;
+        }
+        // Which group holds each item, read once however many items are listed.
+        let mut held: HashMap<(&str, &str), u64> = HashMap::new();
+        for g in s.doc.browser_groups.iter().filter(|g| g.component == component) {
+            for key in g.item_keys() {
+                held.entry((g.folder.as_str(), key)).or_insert(g.id);
+            }
+        }
         for found in self.out.found.iter_mut().skip(first) {
-            found.groups = holding_groups(s, component, found);
+            found.groups = holding_groups(s, &held, found);
         }
     }
 
