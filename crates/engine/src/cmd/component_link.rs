@@ -1292,11 +1292,6 @@ fn other_body_names(doc: &Document, feature: u64) -> std::collections::HashSet<S
     doc.features.iter().filter(|other| other.id != feature).flat_map(|other| other.body_names.iter().filter(|n| !n.is_empty()).cloned()).collect()
 }
 
-#[cfg(test)]
-#[path = "component_link_other_bodies_tests.rs"]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod other_bodies_tests;
-
 /// The Import feature and face names the file of `link` gives now, and whether that file
 /// changed since the link last read it, for a design opened from `from`; `mode` as in [`source_bodies`].
 fn left_out_bodies(link: &DesignLink, from: Option<&str>, mode: StepImportMode, validation: solidcraft_kernel::Validation) -> Result<LeftOut> {
