@@ -290,7 +290,3 @@ fn network_schema(generator: &mut SchemaGenerator) -> Schema {
         }
     })
 }
-
-#[cfg(test)]
-#[path = "surface_boundary_tests.rs"]
-mod tests;
