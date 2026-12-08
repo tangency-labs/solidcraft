@@ -1863,10 +1863,11 @@ impl<'n> RibbonPanels<'n> {
             let NodeKind::Group { label: Some(label), children: sets, .. } = &section.kind else { continue };
             let key = section.id.as_str().rsplit('/').next().unwrap_or_default().replace('_', " ").replace(":26", "&").to_ascii_uppercase();
             let Some(&(panel, ref commands, _)) = layout.iter().find(|(name, ..)| *name == key) else { continue };
-            let commands = commands
-                .iter()
-                .copied()
-                .filter(|c| app.preferences.sketch_construction_lines || solidcraft_engine::cmd::construction_line_mode(c.id).is_none());
+            let three_d = tab == "SKETCH" && crate::sketch3d::active(app);
+            let commands = commands.iter().copied().filter(|c| {
+                (app.preferences.sketch_construction_lines || solidcraft_engine::cmd::construction_line_mode(c.id).is_none())
+                    && (tab != "SKETCH" || three_d || !solidcraft_engine::cmd::is_3d_constraint_command(c.id))
+            });
             let first_command = commands.clone().next();
             let commands: Vec<_> = commands.map(|c| c.id).collect();
             let mut large = Vec::new();
@@ -2143,6 +2144,7 @@ pub(crate) type PanelList = (&'static str, Vec<&'static solidcraft_engine::Comma
 
 /// Ordered sections, all menu commands and promoted buttons, before the host fits its width.
 pub(crate) fn ribbon_panels(app: &SolveApp, tab: &str) -> Vec<PanelList> {
+    let three_d = tab == "SKETCH" && crate::sketch3d::active(app);
     crate::toolbar_custom::panel_lists_for(app, tab)
         .into_iter()
         .filter(|(panel, _, _)| panel_shown(app, tab, panel))
@@ -2152,7 +2154,21 @@ pub(crate) fn ribbon_panels(app: &SolveApp, tab: &str) -> Vec<PanelList> {
             if !app.preferences.sketch_construction_lines {
                 cmds.retain(|c| solidcraft_engine::cmd::construction_line_mode(c.id).is_none());
             }
+            if tab == "SKETCH" && !three_d {
+                cmds.retain(|c| !solidcraft_engine::cmd::is_3d_constraint_command(c.id));
+            }
             let mut shown = crate::toolbar_custom::buttons(app, tab, panel, &cmds, promote);
+            if tab == "SKETCH" && !three_d {
+                shown.retain(|c| !solidcraft_engine::cmd::is_3d_constraint_command(c.id));
+            } else if three_d && panel == "CONSTRAIN" && !crate::toolbar_custom::panel_customized(app, tab, panel) {
+                for id in ["sketch.constraint.along_x", "sketch.constraint.along_y", "sketch.constraint.along_z", "sketch.constraint.on_plane"] {
+                    if let Some(c) = cmds.iter().find(|c| c.id == id).copied()
+                        && !shown.iter().any(|s| s.id == id)
+                    {
+                        shown.push(c);
+                    }
+                }
+            }
             // Gallery cells are painted together after the large buttons, in their order.
             let cells = crate::toolbar_custom::gallery_cells(app, tab, panel, &shown);
             shown.sort_by_key(|c| cells.iter().position(|g| g.id == c.id).map_or(0, |i| i + 1));
@@ -9835,5 +9851,36 @@ mod quick_access_tests {
             "sketch.rectangle.three_point",
             "the ribbon's Rectangle button still starts its remembered choice"
         );
+    }
+
+    #[test]
+    fn three_d_constraints_stay_off_2d_ribbon_and_appear_in_3d_sketches() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1600, "height": 1000}));
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.settle();
+
+        let only_3d = ["sketch.constraint.along_x", "sketch.constraint.along_y", "sketch.constraint.along_z", "sketch.constraint.on_plane"];
+        // Plain 2D sketch keeps the 2D CONSTRAIN ribbon completely free of 3D-only commands.
+        for id in only_3d {
+            assert!(rect_of(&format!("ribbon:constraint:{id}")).is_none(), "2D ribbon must not show {id}");
+            assert!(rect_of(&format!("button:{id}")).is_none(), "2D ribbon button must not show {id}");
+        }
+        assert!(rect_of("ribbon:constraint:sketch.constraint.horizontal_vertical").is_some());
+
+        // Switching the active sketch to 3D promotes the 3D-only commands into CONSTRAIN.
+        h.app.run("sketch.options", json!({"sketch_3d": true})).unwrap();
+        h.settle();
+        for id in only_3d {
+            assert!(rect_of(&format!("ribbon:constraint:{id}")).is_some(), "3D ribbon should show {id}");
+        }
+
+        // Turning 3D Sketch back off removes them again.
+        h.app.run("sketch.options", json!({"sketch_3d": false})).unwrap();
+        h.settle();
+        for id in only_3d {
+            assert!(rect_of(&format!("ribbon:constraint:{id}")).is_none(), "2D ribbon after toggling off must hide {id}");
+        }
     }
 }

@@ -605,25 +605,67 @@ fn handles(app: &SolveApp, proj: &Proj) -> Vec<(Option<Vec3>, Pos2, Pos2)> {
     out
 }
 
-/// A click without a tool: a drawn 3D point is selected (true: handled).
-pub fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2) -> bool {
-    if handles(app, proj).iter().any(|(_, tip, _)| tip.distance(pos) < 9.0) {
-        return true;
-    }
-    let hit = if active(app) { drawn_at(app, proj, pos) } else { None };
-    SELECTED.with(|t| *t.borrow_mut() = hit.as_ref().map(|(w, i, _)| (w.clone(), *i)));
-    let Some((w, _, p)) = hit else { return false };
+fn set_point_hint(app: &mut SolveApp, wire: &str, at: Vec3) {
     let how = if app.preferences.sketch_move_classic {
         "drag an arrow (X, Y, Z) or the square (in the sketch plane)"
     } else {
         "drag it to move it in the plane of the view, or use Move/Copy to move it along X, Y or Z"
     };
     app.set_tool_hint(format!(
-        "{w} at {}, {}, {}: {how}; Delete removes it",
-        crate::prefs::show_mm(app, p.x, 1),
-        crate::prefs::show_mm(app, p.y, 1),
-        crate::prefs::show_mm(app, p.z, 1)
+        "{wire} at {}, {}, {}: {how}; Delete removes it",
+        crate::prefs::show_mm(app, at.x, 1),
+        crate::prefs::show_mm(app, at.y, 1),
+        crate::prefs::show_mm(app, at.z, 1)
     ));
+}
+
+/// Classic triad handle (axis or plane square) within click range of `pos`, if any.
+fn classic_handle_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<Option<Vec3>> {
+    let h = handles(app, proj);
+    let idx = solidcraft_viewport::nearest_screen_point(
+        (f64::from(pos.x), f64::from(pos.y)),
+        h.iter().map(|(_, tip, _)| (f64::from(tip.x), f64::from(tip.y))),
+        9.0,
+    )?;
+    Some(h[idx].0)
+}
+
+/// Whether `pos` clicks one of the classic triad handles of a selected drawn 3D point.
+pub fn handle_click(app: &SolveApp, proj: &Proj, pos: Pos2) -> bool {
+    classic_handle_at(app, proj, pos).is_some()
+}
+
+/// Sync the active drawn 3D point handle state from `app.session.selection`.
+pub fn sync_selection(app: &mut SolveApp, clicked_hit: Option<&crate::viewport::Hit>) {
+    let next = (active(app)).then_some(app.session.active_sketch).flatten().and_then(|sid| {
+        let st = crate::open_meshing::session_world(&app.session);
+        let sk = &st.sketch(sid)?.sketch;
+        app.session.selection.iter().rev().find_map(|sel| {
+            let solidcraft_engine::Sel::SketchPoint { id } = sel else { return None };
+            let (wp, _) = sk.resolve_wire_point_ref(Some(sid), id)?;
+            let at = sk.wire_point_at(&wp)?;
+            Some((sid, id.clone(), wp.wire, wp.index, at))
+        })
+    });
+    SELECTED.with(|t| *t.borrow_mut() = next.as_ref().map(|(_, _, w, i, _)| (w.clone(), *i)));
+    if let (Some((sid, _, w, _, at)), Some(crate::viewport::Hit::SketchPoint3d { sketch, id: hit_id, .. })) = (&next, clicked_hit)
+        && sid == sketch
+        && let Some((wire, idx)) = hit_id.rsplit_once(':')
+        && next.as_ref().is_some_and(|(_, _, nw, ni, _)| nw == wire && idx.parse::<usize>().ok() == Some(*ni))
+    {
+        set_point_hint(app, w, *at);
+    }
+}
+
+/// A click without a tool: a drawn 3D point is selected (true: handled).
+pub fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2) -> bool {
+    if handle_click(app, proj, pos) {
+        return true;
+    }
+    let hit = if active(app) { drawn_at(app, proj, pos) } else { None };
+    SELECTED.with(|t| *t.borrow_mut() = hit.as_ref().map(|(w, i, _)| (w.clone(), *i)));
+    let Some((w, _, p)) = hit else { return false };
+    set_point_hint(app, &w, p);
     true
 }
 
@@ -655,7 +697,7 @@ pub fn drag_start(app: &SolveApp, proj: &Proj, press: Pos2) -> bool {
     // The view direction at the press: the drag plane faces the camera for the whole drag.
     let view = proj.ray(press).1;
     let (axis, normal, p) = if app.preferences.sketch_move_classic {
-        let Some((axis, _, _)) = handles(app, proj).into_iter().find(|(_, tip, _)| tip.distance(press) < 9.0) else { return false };
+        let Some(axis) = classic_handle_at(app, proj, press) else { return false };
         let Some((_, _, p)) = selected(app) else { return false };
         // The older handles' square stays in the sketch plane, as its hint says.
         (axis, sketch_normal(app).unwrap_or(view), p)
@@ -718,9 +760,18 @@ pub fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         }
     }
     let sel = SELECTED.with(|t| t.borrow().clone());
+    let st = crate::open_meshing::shown_world(app);
+    let active_sk = app.session.active_sketch.and_then(|sid| st.sketch(sid).map(|ss| (sid, &ss.sketch)));
+    let in_selection = |w: &str, i: usize| -> bool {
+        let Some((sid, sk)) = active_sk else { return false };
+        app.session.selection.iter().any(|item| {
+            matches!(item, solidcraft_engine::Sel::SketchPoint { id }
+                if sk.resolve_wire_point_ref(Some(sid), id).is_some_and(|(wp, _)| wp.wire == w && wp.index == i))
+        })
+    };
     for (w, i, p) in drawn_points(app) {
         if let Some(s) = proj.to_screen(p) {
-            let on = sel.as_ref().is_some_and(|(sw, si)| *sw == w && *si == i);
+            let on = sel.as_ref().is_some_and(|(sw, si)| *sw == w && *si == i) || in_selection(&w, i);
             painter.rect_filled(Rect::from_center_size(s, vec2(6.0, 6.0)), 0.0, if on { tk.accent } else { tk.sketch_point_free });
             // The selected point wears the ring a planar sketch point's selection wears (#26634),
             // so a click on it reads as selected from any distance.

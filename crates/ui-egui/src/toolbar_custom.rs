@@ -283,6 +283,11 @@ fn key(tab: &str, panel: &str) -> String {
     format!("{WORKSPACE}/{tab}/{panel}")
 }
 
+/// Whether the user customized a ribbon panel's button list.
+pub fn panel_customized(app: &SolveApp, tab: &str, panel: &str) -> bool {
+    app.toolbar_custom.panels.contains_key(&key(tab, panel))
+}
+
 /// A command is a small gallery cell by default: in the panel's default gallery (the small-icon
 /// ribbon's, or the constraint gallery), or a constraint the user pinned to Constrain
 /// (`pinned`: the `pinned_constraints_in_grid` preference).

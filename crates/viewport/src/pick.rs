@@ -108,6 +108,23 @@ pub fn nearest_on_screen_segment(p: (f64, f64), a: (f64, f64), b: (f64, f64)) ->
     (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / length2).clamp(0.0, 1.0)
 }
 
+/// The index in `points` of the screen point nearest `pointer` within `max_gap` pixels (ties go
+/// to the earlier point); `None` when none lies strictly inside `max_gap` or `max_gap` is
+/// non-positive.
+pub fn nearest_screen_point(pointer: (f64, f64), points: impl IntoIterator<Item = (f64, f64)>, max_gap: f64) -> Option<usize> {
+    if !(max_gap > 0.0 && max_gap.is_finite()) {
+        return None;
+    }
+    let mut best: Option<(usize, f64)> = None;
+    for (i, pt) in points.into_iter().enumerate() {
+        let gap = distance(pointer, pt);
+        if gap < max_gap && best.is_none_or(|(_, best_gap)| gap < best_gap) {
+            best = Some((i, gap));
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
 /// Whether a pointer has moved at least `reach` screen points from where it was pressed (a flick
 /// or a drag, not a tap).
 pub fn moved_past(pointer: (f64, f64), press: (f64, f64), reach: f64) -> bool {
@@ -216,5 +233,15 @@ mod tests {
         let line = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0)];
         let found = nearest_drawn_point(&c, W, H, pixel(&c, Vec3::new(5.0, 0.0, 0.0)), [(1u8, &line[..]), (2u8, &line[..])]);
         assert_eq!(found.map(|f| f.line), Some(1));
+    }
+
+    #[test]
+    fn nearest_screen_point_picks_closest_within_gap() {
+        let pts = [(10.0, 10.0), (20.0, 10.0), (14.0, 10.0)];
+        assert_eq!(nearest_screen_point((13.0, 10.0), pts, 9.0), Some(2));
+        assert_eq!(nearest_screen_point((15.0, 10.0), [(10.0, 10.0), (20.0, 10.0)], 9.0), Some(0));
+        assert_eq!(nearest_screen_point((19.0, 10.0), [(10.0, 10.0)], 9.0), None);
+        assert_eq!(nearest_screen_point((10.0, 10.0), [(10.0, 10.0)], 0.0), None);
+        assert_eq!(nearest_screen_point((10.0, 10.0), [], 9.0), None);
     }
 }

@@ -2578,8 +2578,6 @@ crates/ui-egui/src/selection.rs:inside_polygon components=6
 crates/ui-egui/src/selection.rs:ray_quad cross=1,dot=7
 crates/ui-egui/src/selection.rs:segments_cross components=7
 crates/ui-egui/src/shortcut_box.rs:show components=1
-crates/ui-egui/src/sketch3d.rs:click distance=1
-crates/ui-egui/src/sketch3d.rs:drag_start distance=1
 crates/ui-egui/src/sketch3d.rs:drawn_at distance=1
 crates/ui-egui/src/sketch3d.rs:point_at cross=2,distance=2
 crates/ui-egui/src/sketch3d.rs:seg_ray_closest dot=5

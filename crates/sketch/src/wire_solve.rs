@@ -14,9 +14,13 @@
 
 use std::collections::HashMap;
 
+use cad_values::{Seg2, Vec2};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::Vec3;
+use solidcraft_kernel::api::record::{
+    Plane, Vec3,
+    brep::{Curve, Frame},
+};
 
 use crate::linalg::{self, Mat};
 use crate::model::{CEILING_CONSTRAINTS, Result, Sketch, SketchError, in_range3};
@@ -426,6 +430,34 @@ impl WireConstraintKind {
     /// Whether it can be solved now: a model plane it is held to has been resolved.
     fn resolved(&self) -> bool {
         self.plane().is_none_or(|p| p.frame().is_some())
+    }
+
+    /// Display name matching planar `ConstraintKind::name` where shared, plus 3D-specific kinds.
+    pub fn name(&self) -> &'static str {
+        match self {
+            WireConstraintKind::Coincident { .. } => "Coincident",
+            WireConstraintKind::PointOnLine { .. } => "Coincident",
+            WireConstraintKind::PointOnCurve { .. } => "Coincident",
+            WireConstraintKind::Fix { .. } => "Fix",
+            WireConstraintKind::AlongAxis { axis: Axis::X, .. } => "Along X",
+            WireConstraintKind::AlongAxis { axis: Axis::Y, .. } => "Along Y",
+            WireConstraintKind::AlongAxis { axis: Axis::Z, .. } => "Along Z",
+            WireConstraintKind::Distance { .. } => "Distance",
+            WireConstraintKind::AxisDistance { axis: Axis::X, .. } => "Distance X",
+            WireConstraintKind::AxisDistance { axis: Axis::Y, .. } => "Distance Y",
+            WireConstraintKind::AxisDistance { axis: Axis::Z, .. } => "Distance Z",
+            WireConstraintKind::Angle { .. } => "Angle",
+            WireConstraintKind::Radius { .. } => "Radius",
+            WireConstraintKind::Parallel { .. } => "Parallel",
+            WireConstraintKind::ParallelToPlane { .. } => "Parallel",
+            WireConstraintKind::Perpendicular { .. } => "Perpendicular",
+            WireConstraintKind::Collinear { .. } => "Collinear",
+            WireConstraintKind::Equal { .. } => "Equal",
+            WireConstraintKind::Tangent { .. } => "Tangent",
+            WireConstraintKind::OnPlane { .. } => "On Plane",
+            WireConstraintKind::PlaneDistance { .. } => "Plane Distance",
+            WireConstraintKind::PlaneAngle { .. } => "Plane Angle",
+        }
     }
 
     /// Whether it is a dimension (it has a value).
@@ -892,6 +924,232 @@ impl Sketch {
         self.drawn_wire(&p.wire).and_then(|w| w.fit.get(p.index)).copied()
     }
 
+    /// Resolve a UI `Sel::SketchPoint` or canonical wire-point reference to a drawn [`WirePoint`]
+    /// and its canonical command ref (`"<wire>.<index>"` or `"<wire>"` for a 1-point wire).
+    /// Accepts `"{sketch}:{wire}:{index}"` only when `active_sketch` matches (or is `None`),
+    /// after ruling out any planar point whose own custom id matches `r`.
+    pub fn resolve_wire_point_ref(&self, active_sketch: Option<u64>, r: &str) -> Option<(WirePoint, String)> {
+        if self.point_index(r).is_some() {
+            return None;
+        }
+        if let Some(p) = self.wire_point(r) {
+            return Some((p, r.to_string()));
+        }
+        let local = strip_sketch_wire_prefix(active_sketch, r)?;
+        let (wire, idx) = local.rsplit_once(':')?;
+        let dot_ref = format!("{wire}.{idx}");
+        let p = self.wire_point(&dot_ref)?;
+        let canonical = if self.drawn_wire(&p.wire).is_some_and(|w| w.fit.len() == 1) { p.wire.clone() } else { format!("{}.{}", p.wire, p.index) };
+        Some((p, canonical))
+    }
+
+    /// Resolve a 3D point operand from either canonical wire notation (`"<wire>.<idx>"`, `"<wire>.start"`,
+    /// `"<wire>.end"`, `"<wire>"`) or viewport selection encoding (`"{sketch}:{wire}:{idx}"`),
+    /// including 1-point included wires whose `"fit"` list is empty. Returns `None` for planar 2D points.
+    pub fn wire_point_operand_ref(&self, active_sketch: Option<u64>, r: &str) -> Option<String> {
+        if self.point_index(r).is_some() {
+            return None;
+        }
+        if let Some((_, canonical)) = self.resolve_wire_point_ref(active_sketch, r) {
+            return Some(canonical);
+        }
+        if self.linked_wire(r).is_some_and(|w| w.pts.len() == 1) {
+            return Some(r.to_string());
+        }
+        if let Some((id, role)) = r.rsplit_once('.')
+            && self.linked_wire(id).is_some()
+            && matches!(role, "start" | "end")
+        {
+            return Some(r.to_string());
+        }
+        let local = strip_sketch_wire_prefix(active_sketch, r)?;
+        let (wire, idx) = local.rsplit_once(':')?;
+        (idx == "0" && self.linked_wire(wire).is_some_and(|w| w.pts.len() == 1)).then(|| wire.to_string())
+    }
+
+    /// Resolve a `WirePoint` naming either a 2D point id or an endpoint (`0 | 1`) of a 2D line.
+    fn planar_point_index(&self, p: &WirePoint) -> Option<usize> {
+        if p.index == 0
+            && let Some(pi) = self.point_index(&p.wire)
+        {
+            return Some(pi);
+        }
+        if p.index <= 1
+            && let Some(ci) = self.curve_index(&p.wire)
+            && let Some(crate::model::CurveKind::Line { a, b }) = self.curves.get(ci).map(|c| &c.kind)
+        {
+            return Some(if p.index == 0 { *a } else { *b });
+        }
+        None
+    }
+
+    /// Where any 3D point operand (`"w1.0"`, `"w1"`, linked `"w2.start"`, or planar point id) is in world space.
+    pub fn wire_operand_world_at(&self, p: &WirePoint, plane: &Plane) -> Option<Vec3> {
+        if let Some(at) = self.operand(&Ids::of(self), p).map(|op| match op {
+            Op::Moving(v) | Op::Fixed(v) => v,
+        }) {
+            return Some(at);
+        }
+        if let Some(pos2) = self.planar_point_index(p).and_then(|i| self.point(i)) {
+            return Some(plane.to_world(pos2));
+        }
+        self.wire_point_at(p)
+    }
+
+    /// World midpoint and unit direction of a 3D curve (`Wire`), linked 3D curve, or 2D sketch curve.
+    /// Measures exact arc length and samples the midpoint + unit tangent via `solidcraft_kernel::curves`.
+    pub fn wire_curve_mid_world_at(&self, id: &str, plane: &Plane) -> Option<(Vec3, Option<Vec3>)> {
+        if let Some(wi) = self.wire_index(id)
+            && let Some(w) = self.wires.get(wi)
+        {
+            if let Some(res) = pieces_mid_and_tangent(&wire_record_pieces(w)) {
+                return Some(res);
+            }
+            // Fallback for traced intersection wires (`Curve::SurfaceIntersection`) or degenerate single points.
+            let pts = if w.pts.len() >= 2 { &w.pts } else { &w.fit };
+            if pts.len() >= 2
+                && let Some(poly) = polyline_record(pts)
+                && let Some(res) = pieces_mid_and_tangent(&[poly])
+            {
+                return Some(res);
+            }
+            return pts.first().map(|p| (*p, None));
+        }
+        let ci = self.curve_index(id)?;
+        let (pieces, fallback_pt) = self.planar_record_pieces(ci);
+        if let Some((mid, dir)) = pieces_mid_and_tangent(&pieces) {
+            let world_mid = plane.to_world(Vec2::new(mid.x, mid.y));
+            let mut world_dir = dir.and_then(|d| plane.dir_to_world(Vec2::new(d.x, d.y)).unit().map(Vec3::from));
+            if self.curves.get(ci).is_some_and(|c| c.reversed) {
+                world_dir = world_dir.map(|d| -d);
+            }
+            return Some((world_mid, world_dir));
+        }
+        fallback_pt.map(|p| (plane.to_world(p), None))
+    }
+
+    /// World position of the corner shared by perpendicular line operands `a` and `b` according to
+    /// the sketch's own coincidence (shared 2D vertex, 2D `Coincident` constraint, or 3D
+    /// `Coincident` constraint), or `None` when they do not share a coincident corner.
+    pub fn wire_perpendicular_corner_world_at(&self, a: &str, b: &str, plane: &Plane) -> Option<Vec3> {
+        #[derive(Clone, PartialEq, Eq, Hash)]
+        enum CornerNode {
+            Planar(usize),
+            Wire(String, usize),
+        }
+
+        let canon = |p: &WirePoint| -> CornerNode {
+            self.planar_point_index(p).map_or_else(|| CornerNode::Wire(p.wire.clone(), p.index), CornerNode::Planar)
+        };
+
+        let mut ids: HashMap<CornerNode, usize> = HashMap::new();
+        let mut parent: Vec<usize> = Vec::new();
+        let join = |ids: &mut HashMap<CornerNode, usize>, parent: &mut Vec<usize>, u: CornerNode, v: CornerNode| {
+            let mut slot = |n: CornerNode| {
+                *ids.entry(n).or_insert_with(|| {
+                    let id = parent.len();
+                    parent.push(id);
+                    id
+                })
+            };
+            let (iu, iv) = (slot(u), slot(v));
+            union(parent, iu, iv);
+        };
+
+        for c in &self.constraints {
+            if let crate::model::ConstraintKind::Coincident { p, q } = &c.kind {
+                join(&mut ids, &mut parent, CornerNode::Planar(*p), CornerNode::Planar(*q));
+            }
+        }
+        for wc in &self.wire_constraints {
+            if let WireConstraintKind::Coincident { a: p, b: q } = &wc.kind {
+                join(&mut ids, &mut parent, canon(p), canon(q));
+            }
+        }
+
+        for ia in 0..=1 {
+            let pa = WirePoint { wire: a.to_string(), index: ia };
+            let na = canon(&pa);
+            for ib in 0..=1 {
+                let nb = canon(&WirePoint { wire: b.to_string(), index: ib });
+                let joined =
+                    na == nb || (ids.get(&na).copied().zip(ids.get(&nb).copied())).is_some_and(|(u, v)| find(&mut parent, u) == find(&mut parent, v));
+                if joined {
+                    return self.wire_operand_world_at(&pa, plane);
+                }
+            }
+        }
+        None
+    }
+
+    /// Parametric record curves (`Curve` + optional interval) for 2D curve `ci` in local sketch XY
+    /// coordinates, along with a fallback start point for degenerate zero-length geometry.
+    fn planar_record_pieces(&self, ci: usize) -> (Vec<(Curve, Option<[f64; 2]>)>, Option<Vec2>) {
+        let Some(cu) = self.curves.get(ci) else {
+            return (Vec::new(), None);
+        };
+        let fallback = cu.kind.point_ids().into_iter().next().and_then(|pi| self.point(pi));
+        let pieces = match &cu.kind {
+            crate::model::CurveKind::Circle { c, r } => self
+                .point(*c)
+                .filter(|_| r.is_finite() && *r > 1e-12)
+                .map(|c| {
+                    let frame = Frame { origin: [c.x, c.y, 0.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+                    vec![(Curve::Circle { frame, radius: *r }, None)]
+                })
+                .unwrap_or_default(),
+            crate::model::CurveKind::Ellipse { c, m, r } => self
+                .point(*c)
+                .zip(self.point(*m))
+                .and_then(|(c, m)| {
+                    let u = m - c;
+                    let rx = u.len();
+                    if rx > 1e-12
+                        && *r > 1e-12
+                        && let Some(ux) = u.unit_above(cad_geom::vec_geom::EPS)
+                    {
+                        let uy = ux.perp();
+                        let frame = Frame { origin: [c.x, c.y, 0.0], x_axis: [ux.x, ux.y, 0.0], y_axis: [uy.x, uy.y, 0.0] };
+                        Some(vec![(Curve::Ellipse { frame, radii: [rx, *r] }, None)])
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_default(),
+            crate::model::CurveKind::Spline { pts, control, degree, periodic, nurbs, .. } => {
+                let mut p: Vec<Vec2> = pts.iter().filter_map(|i| self.point(*i)).collect();
+                if *periodic
+                    && !*control
+                    && let Some(first) = p.first().copied()
+                    && let Some(last) = p.last_mut()
+                {
+                    *last = first;
+                }
+                if let Some(record) = nurbs.as_ref().and_then(|n| n.rational_record(&p, *degree)) {
+                    vec![(record, None)]
+                } else if let Some(segs) = self.exact_segs(ci) {
+                    segs.iter().filter_map(seg2_to_record_curve).collect()
+                } else if *control {
+                    let p3: Vec<Vec3> = p.iter().map(|q| Vec3::new(q.x, q.y, 0.0)).collect();
+                    crate::wire::control_curve(&p3, *degree).map(|wc| vec![(wc.curve, Some(wc.interval))]).unwrap_or_default()
+                } else {
+                    let poly3: Vec<Vec3> = self.polyline(ci).into_iter().map(|q| Vec3::new(q.x, q.y, 0.0)).collect();
+                    polyline_record(&poly3).into_iter().collect()
+                }
+            }
+            _ => {
+                if let Some(seg) = self.line_or_arc_seg(ci) {
+                    seg2_to_record_curve(&seg).into_iter().collect()
+                } else if let Some(segs) = self.exact_segs(ci) {
+                    segs.iter().filter_map(seg2_to_record_curve).collect()
+                } else {
+                    Vec::new()
+                }
+            }
+        };
+        (pieces, fallback)
+    }
+
     /// A point a 3D constraint may be held to (#10616), by reference: a drawn 3D point
     /// ([`Sketch::wire_point`]), the start or end of a 3D curve included from the model
     /// (`<curve>.start`, `.end`, or an included point's own id), or a 2D point of the sketch.
@@ -928,7 +1186,8 @@ impl Sketch {
         self.curve_operand(&Ids::of(self), id).is_some()
     }
 
-    fn is_drawn_arc(&self, id: &str) -> bool {
+    /// Whether `id` is a drawn 3D arc.
+    pub fn is_drawn_arc(&self, id: &str) -> bool {
         self.drawn_wire(id).is_some_and(|w| w.arc.is_some())
     }
 
@@ -2313,6 +2572,143 @@ fn group_rank(blocks: &[Block], n: usize, rows: usize, x: &[f64], work: &mut f64
         }
     }
     linalg::rank_counted(&j, 1e-8, work, WORK_BUDGET)
+}
+
+/// Sample total arc length and midpoint + unit tangent via `solidcraft_kernel::curves`.
+fn pieces_mid_and_tangent(pieces: &[(Curve, Option<[f64; 2]>)]) -> Option<(Vec3, Option<Vec3>)> {
+    let mut lengths = Vec::with_capacity(pieces.len());
+    let mut total = 0.0;
+    for (curve, interval) in pieces {
+        let len = solidcraft_kernel::curves::arc_length(curve, *interval).ok()?;
+        if !(len.is_finite() && len >= 0.0) {
+            return None;
+        }
+        lengths.push(len);
+        total += len;
+    }
+    if !(total.is_finite() && total > 0.0) {
+        return None;
+    }
+    let mut remaining = total * 0.5;
+    let last = pieces.len().checked_sub(1)?;
+    for (i, ((curve, interval), &len)) in pieces.iter().zip(&lengths).enumerate() {
+        if remaining <= len || i == last {
+            let sample = solidcraft_kernel::curves::point_at_arc_length(curve, *interval, false, remaining.min(len)).ok()?;
+            let mid = Vec3::from(sample.point);
+            let dir = sample.tangent.map(Vec3::from).filter(|v| v.is_finite());
+            return mid.is_finite().then_some((mid, dir));
+        }
+        remaining -= len;
+    }
+    None
+}
+
+/// Exact parametric curve pieces of a 3D `Wire`, in order.
+fn wire_record_pieces(w: &Wire) -> Vec<(Curve, Option<[f64; 2]>)> {
+    if !w.exact.is_empty() {
+        return w.exact.iter().map(|wc| (wc.curve.clone(), Some(wc.interval))).collect();
+    }
+    if let Some(arc) = &w.arc {
+        let sweep = crate::wire::arc_sweep(arc);
+        if arc.radius.is_finite()
+            && arc.radius > 1e-12
+            && sweep.is_finite()
+            && sweep > 1e-12
+            && let Some(x_axis) = cad_geom::vector::unit(xyz(arc.start - arc.center))
+            && let Some(y_axis) = cad_geom::vector::unit(cad_geom::vector::cross(xyz(arc.normal), x_axis))
+        {
+            let frame = Frame { origin: xyz(arc.center), x_axis, y_axis };
+            return vec![(Curve::Circle { frame, radius: arc.radius }, Some([0.0, sweep]))];
+        }
+    }
+    if let Some(wc) = w.control_curve() {
+        return vec![(wc.curve, Some(wc.interval))];
+    }
+    if w.link.is_none() && w.fit.len() >= 3 {
+        return fit_spline_record(&w.fit).into_iter().collect();
+    }
+    if let [a, b] = w.fit.as_slice() {
+        return if a.dist(*b) > 1e-12 { vec![(Curve::Line { start: xyz(*a), end: xyz(*b) }, Some([0.0, 1.0]))] } else { Vec::new() };
+    }
+    polyline_record(&w.pts).into_iter().collect()
+}
+
+fn fit_spline_record(fit: &[Vec3]) -> Option<(Curve, Option<[f64; 2]>)> {
+    let spans = solidcraft_geom::catmull_rom::beziers(fit)?;
+    let first = spans.first()?;
+    let mut points = Vec::with_capacity(spans.len() * 3 + 1);
+    let mut knots = Vec::with_capacity(spans.len() * 3 + 5);
+    points.push(xyz(first[0]));
+    let mut u = 0.0;
+    knots.extend([u; 4]);
+    for (i, span) in spans.iter().enumerate() {
+        for p in &span[1..] {
+            points.push(xyz(*p));
+        }
+        u += span[0].dist(span[3]).sqrt().max(1e-9);
+        let mult = if i + 1 == spans.len() { 4 } else { 3 };
+        knots.extend(std::iter::repeat_n(u, mult));
+    }
+    (u > 1e-12).then_some((Curve::Spline { knots, points }, Some([0.0, u])))
+}
+
+fn polyline_record(pts: &[Vec3]) -> Option<(Curve, Option<[f64; 2]>)> {
+    let mut clean: Vec<[f64; 3]> = Vec::with_capacity(pts.len());
+    for &p in pts {
+        let last = clean.last().map(|q| Vec3::from(*q));
+        if last.is_none_or(|prev| prev.dist(p) > 1e-12) {
+            clean.push(xyz(p));
+        }
+    }
+    (clean.len() >= 2).then_some((Curve::Polyline { points: clean }, None))
+}
+
+/// Convert a planar [`Seg2`] into its local XY `solidcraft_kernel::api::record::brep::Curve` + interval.
+fn seg2_to_record_curve(seg: &Seg2) -> Option<(Curve, Option<[f64; 2]>)> {
+    match *seg {
+        Seg2::Line { a, b } => (a.dist(b) > 1e-12).then_some((Curve::Line { start: [a.x, a.y, 0.0], end: [b.x, b.y, 0.0] }, None)),
+        Seg2::Arc { center, radius, start, sweep } => {
+            if !(radius.is_finite() && radius > 0.0 && start.is_finite() && sweep.is_finite() && sweep.abs() > 1e-12) {
+                return None;
+            }
+            if sweep >= 0.0 {
+                let frame = Frame { origin: [center.x, center.y, 0.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+                Some((Curve::Circle { frame, radius }, Some([start, start + sweep])))
+            } else {
+                let frame = Frame { origin: [center.x, center.y, 0.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, -1.0, 0.0] };
+                Some((Curve::Circle { frame, radius }, Some([-start, -(start + sweep)])))
+            }
+        }
+        Seg2::Cubic { p0, p1, p2, p3 } => Some((
+            Curve::Spline {
+                knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                points: vec![[p0.x, p0.y, 0.0], [p1.x, p1.y, 0.0], [p2.x, p2.y, 0.0], [p3.x, p3.y, 0.0]],
+            },
+            None,
+        )),
+        Seg2::Conic { a, apex, b, w } => Some((
+            Curve::RationalSpline {
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                homogeneous: vec![[a.x, a.y, 0.0, 1.0], [apex.x * w, apex.y * w, 0.0, w], [b.x, b.y, 0.0, 1.0]],
+            },
+            None,
+        )),
+        Seg2::Bezier { n, p } => {
+            let deg = usize::from(n);
+            let mut knots = vec![0.0; deg + 1];
+            knots.extend(std::iter::repeat_n(1.0, deg + 1));
+            let points: Vec<[f64; 3]> = p.get(0..=deg)?.iter().map(|q| [q.x, q.y, 0.0]).collect();
+            Some((Curve::Spline { knots, points }, None))
+        }
+    }
+}
+
+/// Strip an optional numeric `{sketch}:` prefix from a wire point reference, rejecting another sketch's points.
+pub fn strip_sketch_wire_prefix(active_sketch: Option<u64>, r: &str) -> Option<&str> {
+    let Some((owner, rest)) = r.split_once(':') else {
+        return Some(r);
+    };
+    if let Ok(owner_id) = owner.parse::<u64>() { active_sketch.is_none_or(|a| a == owner_id).then_some(rest) } else { Some(r) }
 }
 
 #[cfg(test)]
