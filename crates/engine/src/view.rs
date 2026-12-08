@@ -1066,8 +1066,8 @@ impl<'a> SketchPointVisibility<'a> {
             .map(|p| p.id.as_str())
             .collect();
         // A projected (linked) control point spline is fixed to its source and its control points
-        // lie off the curve, so they only cluttered it: it shows as the curve and its two ends, as
-        // other CAD platforms such as Fusion or SolidWorks show projected splines.
+        // lie off the curve and cannot be moved, so they only cluttered it: it shows as the curve
+        // and its two ends.
         let projected = |c: &&solidcraft_sketch::Curve| c.link.is_some() && matches!(c.kind, CurveKind::Spline { control: true, .. });
         for curve in sk.curves.iter().filter(|c| outputs.contains(c.id.as_str()) || projected(c)) {
             let ends = curve.kind.ends();
