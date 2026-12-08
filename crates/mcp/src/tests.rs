@@ -7707,6 +7707,30 @@ fn core_listing_is_short_and_reaches_every_tool() {
     assert!(init["result"]["instructions"].as_str().unwrap().contains("list_commands"), "the full listing keeps its instructions");
 }
 
+/// An agent asked for a picture of the design finds this server's own `screenshot` in the default
+/// listing and the instructions, and it answers headless with the picture as an image block. With
+/// it left out, agents given a second server that lists a `screenshot` called that one instead.
+#[test]
+fn core_listing_offers_a_headless_picture() {
+    let mut s = core_server();
+    let listed = call(&mut s, 1, "tools/list", json!({}));
+    let shot = listed["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "screenshot").expect("screenshot is listed");
+    let description = shot["description"].as_str().unwrap();
+    assert!(description.starts_with("A picture of the SolidCraft design") && description.contains("no arguments"), "{description}");
+    assert!(shot["inputSchema"].get("required").is_none_or(|r| r.as_array().is_some_and(Vec::is_empty)), "nothing required: {shot}");
+    let init = call(&mut s, 2, "initialize", json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": {}}));
+    assert!(init["result"]["instructions"].as_str().unwrap().contains("`screenshot {}`"));
+    tool(&mut s, "call_command", json!({"id": "solid.box", "params": {"length": 40, "width": 30, "height": 20}}));
+    if renders() {
+        let r = raw_tool(&mut s, "screenshot", json!({}));
+        assert_ne!(r["result"]["isError"], json!(true), "{r}");
+        let image = &r["result"]["content"][0];
+        assert_eq!((image["type"].as_str(), image["mimeType"].as_str()), (Some("image"), Some("image/png")), "{r}");
+        let size: Value = serde_json::from_str(r["result"]["content"][1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!((size["width"].as_u64(), size["height"].as_u64(), size["source"].as_str()), (Some(960), Some(600), Some("model")), "{size}");
+    }
+}
+
 /// Connected external desktop clients get the six `assistant_*` tools alongside `CORE_TOOLS`,
 /// while headless sessions and the in-app Assistant keep only `CORE_TOOLS`.
 #[test]

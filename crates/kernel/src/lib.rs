@@ -177,7 +177,7 @@ pub mod projection;
 #[cfg(feature = "solidcore")]
 pub mod query;
 pub mod record_eval;
-pub use record_eval::{RecordCurve, RecordEvaluator, RecordSurface, record_eval};
+pub use record_eval::{RecordCurve, RecordEvaluator, RecordSurface, record_curve, record_eval, record_surface};
 mod report;
 pub mod result_versions;
 pub mod rigor;

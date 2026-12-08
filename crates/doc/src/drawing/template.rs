@@ -60,12 +60,12 @@ const SIZES: [(PaperSize, &str); 5] =
 /// The general tolerances a part's built-ins carry.
 pub const PART_NOTE: &str = "Unless stated: linear ±0.2 mm, angles ±0.5°. Break sharp edges 0.2 mm.";
 /// The general tolerances an assembly's built-ins carry.
-pub const ASSEMBLY_NOTE: &str = "Unless stated: assembled positions ±0.5 mm, angles ±1°. Part tolerances are on the part drawings.";
+pub const ASSEMBLY_NOTE: &str = "Unless stated: positions ±0.5 mm, angles ±1°. Part tolerances: part drawings.";
 /// The title block cell the notes are typed over.
 const TOLERANCES_CELL: &str = "general_tolerances";
 /// What a part's built-ins and an assembly's call their document, typed over the block's type cell.
 pub const PART_TYPE: &str = "Part drawing";
-pub const ASSEMBLY_TYPE: &str = "Assembly drawing";
+pub const ASSEMBLY_TYPE: &str = "Assembly";
 const TYPE_CELL: &str = "document_type";
 
 /// The built-in a new drawing starts from when nothing else is chosen: ISO A3 for a part, ISO A2 for

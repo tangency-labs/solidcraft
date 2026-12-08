@@ -720,6 +720,9 @@ is drawn: input checks, tool schemas and the values the plugin receives stay the
   still drawn.
 - `x-solidcraft-unit-from` on a number field names a string choice in the same schema. The
   choice's current value (for example `mm` or `in`) is drawn after the number instead of `unit`.
+- A number field whose `unit` is `"mm"` (without `x-solidcraft-unit-from`) is a length, drawn as
+  the built-in tools draw theirs: in the design's units, and it takes typed arithmetic and units
+  (`2*3`, `1/4 in`). The plugin still gets millimetres.
 - `x-solidcraft-help` on a field adds a "More about this field" link under it, opening the page
   in the browser. It must be an https URL with a domain name (not an IP address), and nothing opens
   until the link is clicked.
