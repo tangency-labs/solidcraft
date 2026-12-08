@@ -2228,6 +2228,11 @@ struct SetAside<'a> {
     wrap_v: Option<(f64, f64)>,
 }
 
+/// The set-aside cells by one of their sides, as [`hold_set_aside_sides`] matches them:
+/// keyed by whether the side is `u = at` and the bits of `at`, each the cell's span along the
+/// side and its index in [`SetAside::cells`].
+type Spans = BTreeMap<(bool, u64), Vec<(f64, f64, usize)>>;
+
 /// How many times [`side_directed_max`] divides a piece of a side at most. A piece stops
 /// before, once its control values are level to [`EFF_ZERO_SQRT`] or its middle is one of its
 /// ends (a side from 0 would take about 1074 halvings to that), and this bounds the explicit
@@ -2298,25 +2303,36 @@ fn hold_set_aside_sides(
     };
     // The set-aside cells by their lesser and by their greater sides: (whether the side is
     // `u = at`, `at`).
-    let mut by_lesser_side: BTreeMap<(bool, u64), Vec<usize>> = BTreeMap::new();
-    let mut by_greater_side: BTreeMap<(bool, u64), Vec<usize>> = BTreeMap::new();
+    // (the cells on one side of a line do not overlap, so their spans along it are disjoint:
+    // sorted by where they start, they are sorted by where they end too, and the spans
+    // meeting one are a run of them)
+    let mut by_lesser_side: Spans = BTreeMap::new();
+    let mut by_greater_side: Spans = BTreeMap::new();
     for (i, (cell, _)) in set_aside.cells.iter().enumerate() {
+        k.check_cancelled(OP_TIGHT)?;
         for along_v in [false, true] {
-            let (lesser, greater, _, _) = ends(cell, along_v);
+            let (lesser, greater, from, to) = ends(cell, along_v);
             by_lesser_side
                 .entry((!along_v, key(lesser)))
                 .or_default()
-                .push(i);
+                .push((from, to, i));
             by_greater_side
                 .entry((!along_v, key(greater)))
                 .or_default()
-                .push(i);
+                .push((from, to, i));
         }
+    }
+    for spans in by_lesser_side
+        .values_mut()
+        .chain(by_greater_side.values_mut())
+    {
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
     }
     let mut sides: Vec<OpenSide> = Vec::new();
     let mut corners: BTreeSet<(u64, u64)> = BTreeSet::new();
     let mut corner_points: Vec<Point2> = Vec::new();
     for (cell, rises) in &set_aside.cells {
+        k.check_cancelled(OP_TIGHT)?;
         for rise in rises {
             let (lesser, greater, from, to) = ends(cell, rise.along_v);
             let at = if rise.up { greater } else { lesser };
@@ -2326,11 +2342,19 @@ fn hold_set_aside_sides(
             } else {
                 by_greater_side.get(&(!rise.along_v, shared))
             };
-            for &j in across.into_iter().flatten() {
-                let Some((other, other_rises)) = set_aside.cells.get(j) else {
+            let spans = across.map_or(&[][..], Vec::as_slice);
+            // (the first span ending past this one's start, then on while they start before
+            // its end)
+            let first = spans.partition_point(|&(_, other_to, _)| other_to <= from);
+            let meeting = spans
+                .get(first..)
+                .unwrap_or(&[])
+                .iter()
+                .take_while(|&&(other_from, _, _)| other_from < to);
+            for &(other_from, other_to, j) in meeting {
+                let Some((_, other_rises)) = set_aside.cells.get(j) else {
                     continue;
                 };
-                let (_, _, other_from, other_to) = ends(other, rise.along_v);
                 let (lo, hi) = (from.max(other_from), to.min(other_to));
                 if lo >= hi {
                     continue;
