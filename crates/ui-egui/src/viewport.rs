@@ -1654,47 +1654,23 @@ fn sketch_color(t: &Tokens, c: Rgb) -> [u8; 4] {
     }
 }
 
-/// The colour a sketch outline is drawn in over a body of colour `body`: `ink`, unless that is
-/// too close to the body's colour to read (#28149), then the theme's sketch colour that stands out
-/// most against it.
-fn outline_over_body(ink: [u8; 4], body: Color32, t: &Tokens) -> [u8; 4] {
-    const MIN_CONTRAST: f64 = 3.0;
-    let contrast = |c: [u8; 4]| solidcraft_theme::contrast_ratio(Color32::from_rgb(c[0], c[1], c[2]), body);
-    if contrast(ink) >= MIN_CONTRAST {
-        return ink;
+/// Whether a sketch curve in `ink` is too close to the colour `body` behind it to read (#28149).
+fn blends_into(ink: [u8; 4], body: Color32) -> bool {
+    solidcraft_theme::contrast_ratio(Color32::from_rgb(ink[0], ink[1], ink[2]), body) < 3.0
+}
+
+/// The appearance colour of the shown body that sketch `sid` is drawn on, if it has one: the
+/// theme's own body colour is left out, as the theme's sketch colours are made for it. None for
+/// a sketch on a plane, and for a host that is hidden.
+fn sketch_host_colour(app: &SolveApp, st: &solidcraft_engine::doc::ModelState, sid: u64) -> Option<Color32> {
+    let doc = &app.session.doc;
+    let solidcraft_engine::doc::FeatureKind::Sketch { plane, .. } = &doc.feature(sid)?.kind else { return None };
+    let anchor = solidcraft_engine::doc::face_anchor::plane_face_anchor(plane)?;
+    let name = solidcraft_engine::doc::WorldNames::new(doc, st).name(&anchor.target.body, anchor.component, &anchor.path);
+    if !body_shown(app, &name) {
+        return None;
     }
-    let best = [t.sketch, t.sketch_fixed, t.sketch_halo, t.sketch_locked]
-        .into_iter()
-        .map(|c| {
-            let [r, g, b, _] = c4(c);
-            [r, g, b, ink[3]]
-        })
-        .max_by(|a, b| contrast(*a).total_cmp(&contrast(*b)));
-    best.filter(|c| contrast(*c) > contrast(ink)).unwrap_or(ink)
-}
-
-/// The appearance colour and box of each body of `st` that has a colour of its own, to tell what
-/// lies under a sketch's outline. A body in the theme's own colour is left out: the theme's sketch
-/// colours are made for it.
-fn body_grounds(app: &SolveApp, st: &solidcraft_engine::doc::ModelState) -> Vec<(solidcraft_engine::geom::Aabb3, Color32)> {
-    st.bodies.iter().filter_map(|b| Some((b.mesh_bounds(), body_color(&app.session.doc, b)?))).collect()
-}
-
-/// The colour of the body whose box holds `p` (a sketch outline's first point), if any.
-fn ground_at(grounds: &[(solidcraft_engine::geom::Aabb3, Color32)], p: Vec3) -> Option<Color32> {
-    const PAD: f64 = 1e-3;
-    grounds
-        .iter()
-        .find(|(b, _)| {
-            !b.is_empty()
-                && p.x >= b.min.x - PAD
-                && p.x <= b.max.x + PAD
-                && p.y >= b.min.y - PAD
-                && p.y <= b.max.y + PAD
-                && p.z >= b.min.z - PAD
-                && p.z <= b.max.z + PAD
-        })
-        .map(|(_, c)| *c)
+    body_color(doc, st.body(&name)?)
 }
 
 /// Something in the design that can lie outside what you are working in ([`outside_work`]).
@@ -4884,7 +4860,9 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         // All the halos go first, so one curve's halo never cuts into another where they meet.
         let unit = grid_step(app.cam.half_height()).0;
         let mut strokes = Vec::new();
-        let grounds = body_grounds(app, &st);
+        // A curve that blends into the coloured body it is drawn on gets the halo, whatever the
+        // sketch's state; the copies on other occurrences keep their plain look.
+        let host = if frames.len() == 1 && own.contains(&sid) { sketch_host_colour(app, &st, sid) } else { None };
         // The open sketch's curves a failing constraint holds take the conflict colour (#7244).
         // The lines come curve by curve, each curve's parts in the order its sampler returned
         // them, before the virtual corners and 3D curves: `owners` names each part's curve.
@@ -4909,12 +4887,9 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
                 .map_or((u8::from(cons), 0.0), |&curve| crate::sketch_display::stroke_pattern_drawn(app, sid, &ss.sketch, curve, &ss.plane, &pts));
             let segs = sketch_segments(&pts, mode, unit, phase);
             let haloed = (app.preferences.sketch_halo && !active && !faded && col != colors::SKETCH_PROJECTED && col != colors::SKETCH_LOST)
-                || (app.preferences.dimension_rim && !faded && col == colors::SKETCH_FIXED);
+                || (app.preferences.dimension_rim && !faded && col == colors::SKETCH_FIXED)
+                || (!conflicting && !faded && col != colors::SKETCH_LOST && host.is_some_and(|body| blends_into(sketch_color(&tk, col), body)));
             let colour = if conflicting { c4(tk.sketch_conflict) } else { sketch_color(&tk, col) };
-            let colour = match pts.first().and_then(|p| ground_at(&grounds, *p)) {
-                Some(body) if !conflicting => outline_over_body(colour, body, &tk),
-                _ => colour,
-            };
             // Lost projections and constraint conflicts keep their diagnostic colour while another sketch is edited.
             let colour = if faded && !conflicting && col != colors::SKETCH_LOST { faded_colour(colour) } else { colour };
             strokes.push((segs, sc.color(colour), if cons { 1.2 } else { 2.0 }, haloed));

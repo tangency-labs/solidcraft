@@ -1795,22 +1795,42 @@ fn a_thin_stroke_keeps_its_shaded_colour_at_board_scale() {
     assert_eq!(super::base_scene_key_with_names(&app, &renamed, Some(&previous_names)), before_rename);
 }
 
-/// An outline the colour of the body under it disappears (#28149): it is redrawn in the theme's
-/// sketch colour that contrasts most with the body, in every theme; one that reads is left alone.
+/// A curve that blends into the coloured part its sketch is drawn on gets the halo and keeps its
+/// state colour (#28149); over an uncoloured or a hidden part nothing changes.
 #[test]
-fn a_sketch_outline_matching_its_body_colour_is_drawn_in_a_contrasting_theme_colour() {
-    for t in [solidcraft_theme::Tokens::light(), solidcraft_theme::Tokens::dark()] {
-        let ratio = |a: [u8; 4], b: egui::Color32| solidcraft_theme::contrast_ratio(egui::Color32::from_rgb(a[0], a[1], a[2]), b);
-        for ink in [t.sketch, t.sketch_fixed, t.sketch_locked, t.sketch_projected] {
-            let ink = super::c4(ink);
-            let body = egui::Color32::from_rgb(ink[0], ink[1], ink[2]);
-            let drawn = super::outline_over_body(ink, body, &t);
-            assert!(ratio(drawn, body) >= 3.0, "{ink:?} over its own colour is drawn as {drawn:?}");
-            let themed = [t.sketch, t.sketch_fixed, t.sketch_halo, t.sketch_locked].map(super::c4);
-            assert!(themed.contains(&drawn), "the replacement is a theme token, not a new colour");
-        }
-        let far = if t.sketch_fixed.r() > 128 { egui::Color32::BLACK } else { egui::Color32::WHITE };
-        let ink = super::c4(t.sketch_fixed);
-        assert_eq!(super::outline_over_body(ink, far, &t), ink, "an outline that reads keeps its colour");
+fn a_sketch_curve_blending_into_its_coloured_host_gets_a_halo_and_keeps_its_colour() {
+    let original_dark = solidcraft_theme::is_dark();
+    for dark in [false, true] {
+        solidcraft_theme::set_dark(dark);
+        let tokens = solidcraft_theme::Tokens::get();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let halo = super::c4(tokens.sketch_halo);
+        let ink = super::c4(tokens.sketch);
+        // (halo lines, lines in the sketch colour) of an open sketch on the top face.
+        let drawn = |colour: Option<[u8; 3]>, hidden: bool| {
+            let mut app = SolveApp::new(Session::default(), Services::default());
+            app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+            if let Some(c) = colour {
+                app.run("appearance.assign", json!({"bodies":["Body1"],"color":c})).unwrap();
+            }
+            if hidden {
+                app.run("browser.visibility", json!({"items":["Body1"],"visible":false})).unwrap();
+                assert!(!super::body_shown(&app, "Body1"));
+            }
+            app.run("sketch.create", json!({"plane":{"face":[20,15,20]}})).unwrap();
+            app.run("sketch.line", json!({"points":[[-4,0],[4,0]]})).unwrap();
+            let scene = super::build_sketch_scene(&app, &super::projection(&app, rect));
+            let (lines, _) = scene.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>();
+            let count = |c: [u8; 4]| lines.iter().filter(|line| line_color(&scene, *line) == c).count();
+            (count(halo), count(ink))
+        };
+        let on_ink = [ink[0], ink[1], ink[2]];
+        let (halos, cores) = drawn(Some(on_ink), false);
+        assert!(halos > 0 && cores > 0, "dark {dark}: a curve over its own colour gets a halo and keeps its colour ({halos}, {cores})");
+        let far = if dark { [10, 10, 10] } else { [250, 250, 250] };
+        assert_eq!(drawn(Some(far), false).0, 0, "dark {dark}: a curve that reads gets none");
+        assert_eq!(drawn(None, false).0, 0, "dark {dark}: an uncoloured host changes nothing");
+        assert_eq!(drawn(Some(on_ink), true).0, 0, "dark {dark}: a hidden host changes nothing");
     }
+    solidcraft_theme::set_dark(original_dark);
 }
