@@ -222,38 +222,12 @@ mod weld_tests {
     }
 }
 
-/// A folder of the test's own, removed when dropped.
-pub(crate) struct Folder(pub std::path::PathBuf);
-
-impl Folder {
-    pub(crate) fn new(name: &str) -> Folder {
-        let dir = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        Folder(dir)
-    }
-    pub(crate) fn path(&self, file: &str) -> String {
-        self.0.join(file).to_str().unwrap().to_string()
-    }
-}
-
-impl Drop for Folder {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+// The helpers other modules' tests use: one file, also built by tests/integration.rs.
+#[path = "test_helpers.rs"]
+mod helpers;
+pub(crate) use helpers::*;
 
 pub(crate) mod mesh_convert;
-
-/// Writes `bytes` to an image file of its own for a test and returns its path: an image is given
-/// to `canvas.insert` and `canvas.decal` as a file, never as text.
-pub(crate) fn image_file(bytes: &[u8]) -> String {
-    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let dir = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-test-images-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join(format!("{}.img", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-    std::fs::write(&path, bytes).unwrap();
-    path.to_string_lossy().into_owned()
-}
 
 /// Counts the copies `Session::doc_mut` makes of a shared document.
 pub(crate) mod doc_copies {
@@ -271,12 +245,6 @@ pub(crate) mod doc_copies {
     pub fn take() -> usize {
         COUNT.with(|c| c.replace(0))
     }
-}
-
-/// A PNG's width and height (its IHDR).
-pub(crate) fn png_size(png: &[u8]) -> (u32, u32) {
-    let be = |i: usize| u32::from_be_bytes([png[i], png[i + 1], png[i + 2], png[i + 3]]);
-    (be(16), be(20))
 }
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
@@ -1517,41 +1485,6 @@ fn script_runs_commands() {
 /// Keys no command's contract allows, which [`hostile_params_never_panic`] gives every command
 /// with a contract alongside its own keys.
 const UNKNOWN_KEYS: [&str; 2] = ["", "not_a_key_of_any_command"];
-
-pub(crate) fn hostile_values() -> Vec<Value> {
-    vec![
-        Value::Null,
-        json!(true),
-        json!(-1),
-        json!(0),
-        json!(1e308),
-        json!(-1e308),
-        json!(""),
-        json!("nope"),
-        json!("1/0"),
-        json!("((((((((((1"),
-        json!("w = 20"),
-        json!("w ="),
-        json!("= 20"),
-        json!("mm = 5"),
-        json!("w = w"),
-        json!("w == 1/0"),
-        // Every value input reads `name = expression` (#4071).
-        json!("a = = 3"),
-        json!("é = 1e308 * 10"),
-        json!(format!("{} = 1", "n".repeat(5000))),
-        json!("7.85 g/cm³ * 1 kg^17"),
-        json!([]),
-        json!([1e308, -1e308]),
-        json!([0, 0, 0]),
-        json!([[0, 0], [0, 0]]),
-        json!(["origin", "origin"]),
-        json!({}),
-        json!({"x": 1}),
-        json!([{"point": [0, 0]}]),
-        json!([{"body": "Body1", "index": 999999}]),
-    ]
-}
 
 /// A copy of `s` as it stands: its design and model (sharing their bodies, as undo does), its
 /// undo and redo, its open sketch and the design it was entered from, and its log.
@@ -11390,23 +11323,6 @@ fn a_notched_half_torus_rounds_its_flat_face_loops() {
         let v = volume(&mut s);
         assert!((v - want).abs() < 0.2, "notch {with_notch}: volume {v}, want {want}");
     }
-}
-
-/// Shared W23 assembly fixture (#11773): run the same command script for BOM,
-/// balloon, drawing-view and table tests. Each `as` name maps to the occurrence
-/// returned by that step, so all four suites use one set of names and results.
-pub(crate) fn w23_assembly_sheet() -> (Session, std::collections::BTreeMap<String, u64>) {
-    let script: Value = serde_json::from_str(include_str!("../../../tests/fixtures/w23-assembly-sheet/assembly.json")).unwrap();
-    let mut session = Session::default();
-    let results = session.run_script(&script).unwrap();
-    let mut occurrences = std::collections::BTreeMap::new();
-    for (command, reply) in script["commands"].as_array().unwrap().iter().zip(results.iter()) {
-        if let Some(name) = command["as"].as_str() {
-            let id = reply["occurrence"].as_u64().unwrap_or_else(|| panic!("assembly step {name} did not return an occurrence"));
-            assert!(occurrences.insert(name.to_owned(), id).is_none(), "duplicate assembly fixture name: {name}");
-        }
-    }
-    (session, occurrences)
 }
 
 /// Regression (#27301): checkpoints clone undo/redo document snapshots without retaining

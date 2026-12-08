@@ -553,6 +553,15 @@ impl CurveMemo {
         Self(shared)
     }
 
+    /// Whether `other` shares this memo: a clone of the same curve value, with no edit
+    /// of either since (an edit replaces the memo, [`Curve::kind_mut`]).
+    pub(crate) fn is_shared_with(&self, other: &Self) -> bool {
+        match (self.0.get(), other.0.get()) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
     /// The memoised cache for `key`, as a copy naming `handle`.
     fn lookup<O: Copy + PartialEq>(
         &self,

@@ -37,6 +37,8 @@ use super::diagnostics::ProfileReport;
 use super::file::{HistoryParam, NamesParam, ReaderParam, UpParam};
 use super::types::not_blank_pattern;
 
+/// What `pmi` says when it is neither true nor false; the handler says the same.
+pub(crate) const PMI_MESSAGE: &str = "`pmi` must be true (the file's semantic PMI comes in as model annotations) or false";
 /// What `folder` says when it is neither true nor false, as `step_options` has it.
 const FOLDER_MESSAGE: &str =
     "`folder` must be true (an import that brings more than one item goes into a `Group #N` history folder) or false (no folder)";
@@ -69,6 +71,15 @@ fn link_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
         return Ok(None);
     }
     value.as_bool().map(Some).ok_or_else(|| D::Error::custom(whole("`link` must be a boolean")))
+}
+
+/// `pmi`: true or false, `null` as left out, with the handler's message for anything else.
+fn pmi_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    let value = Value::deserialize(d)?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    value.as_bool().map(Some).ok_or_else(|| D::Error::custom(whole(PMI_MESSAGE)))
 }
 
 /// `flatten`: true or false, `null` as left out, with the handler's message for anything else.
@@ -217,6 +228,12 @@ pub struct InsertStepKeys {
     /// past the last, or a file or reader that cannot select, is refused. Default: every body.
     #[serde(default)]
     pub body_index: Option<usize>,
+    /// For a STEP file read by SolidCraft's own reader: true brings its AP242 semantic PMI in as
+    /// model annotations (datums and geometric tolerances on the imported faces and edges, on a
+    /// new annotation plane), as `file.export_step` with `pmi: true` writes it. Default: false.
+    #[serde(default, deserialize_with = "pmi_key", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<bool>")]
+    pub pmi: Option<bool>,
     /// Keep a STEP source link for Update Links (default true). False keeps an independent
     /// copy; without a disk path the web app keeps a copy.
     #[serde(default, deserialize_with = "link_key", skip_serializing_if = "Option::is_none")]
@@ -283,6 +300,7 @@ fn leave_unread(value: &mut Value) {
             "envelope",
             "link",
             "body_index",
+            "pmi",
             "split_to_files",
             "split_folder",
             "overwrite",
@@ -445,6 +463,24 @@ pub struct StepInserted {
     /// `step.import`. Only for a STEP file read by SolidCraft's own reader.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_import: Option<StepImportHeader>,
+    /// With `pmi: true`: what of the file's semantic PMI came in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pmi: Option<PmiRead>,
+}
+
+/// What `file.insert_step` with `pmi: true` brought in of the file's semantic PMI.
+#[derive(Debug, Default, Serialize, JsonSchema)]
+pub struct PmiRead {
+    /// The annotation plane they were put on; none when nothing came in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plane: Option<u64>,
+    /// Datums added, each on its datum feature's faces or edges.
+    pub datums: usize,
+    /// Feature control frames added.
+    pub tolerances: usize,
+    /// Each datum, tolerance or dimension of the file not brought in, with why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_read: Vec<String>,
 }
 
 /// The STEP header fields a split writes into the top-level `.sc` as `step.import`.

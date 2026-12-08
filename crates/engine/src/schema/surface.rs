@@ -971,7 +971,7 @@ fn patch_word() -> Value {
 
 /// The words a patch's `continuity` may be, as the handler spells them out when it is neither.
 fn patch_continuity_words() -> String {
-    let levels = solidcraft_kernel::solidcore_levels(Construction::Patch);
+    let levels = solidcraft_kernel::continuity_levels(Construction::Patch);
     solidcraft_kernel::Continuity::words(levels.lowest, levels.highest)
 }
 

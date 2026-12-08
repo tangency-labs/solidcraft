@@ -83,7 +83,7 @@ fn dimensioning_another_sketchs_curve_projects_it() {
     h.app.run("sketch.line", json!({"points":[[20,20],[60,40]],"infer":false})).unwrap();
     h.call("ui.view", json!({"view":"top"}));
     h.app.cam.distance = 120.0;
-    h.app.cam.target = solidcore_record::Vec3::new(15.0, 10.0, 0.0);
+    h.app.cam.target = cad_values::Vec3::new(15.0, 10.0, 0.0);
     h.settle();
     h.step(&json!({"start":"sketch.dimension"})).unwrap();
     // An off-midpoint line pick measures its angle to the next line. A midpoint pick
