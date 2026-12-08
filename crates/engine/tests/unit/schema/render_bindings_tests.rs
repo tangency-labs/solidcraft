@@ -9,7 +9,7 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 /// A design with one box, `Lens`, and a saved render setup, `Studio`, that renders with the GPU
 /// path tracer, at the parameter-check level `level`.
 fn with_a_studio(level: ParamCheck) -> Session {
-    let mut s = Session { param_check: level, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(level);
     for (id, p) in [
         ("solid.box", json!({"length": 10, "width": 10, "height": 4, "body_name": "Lens"})),
         ("render.settings.set", json!({"name": "Studio", "set": {"job": {"method": "gpu_path"}}})),
