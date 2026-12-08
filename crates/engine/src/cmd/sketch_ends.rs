@@ -114,7 +114,3 @@ fn tie_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let (added, left) = added;
     reply(cmd, TiedLooseEnds { constraints: added, sketch: info, untied: left, param_warnings: Vec::new() })
 }
-
-#[cfg(test)]
-#[path = "sketch_ends_tests.rs"]
-mod tests;

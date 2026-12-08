@@ -652,6 +652,14 @@ fn handle(prefix: &str, key: &str) -> String {
     format!("{prefix}{key}")
 }
 
+/// The side of a button's icon: the room around it, so the icon reads at a glance (#22061). 28
+/// points above a label, where the icon, centred 16 points down, ends where a two-line label
+/// (raised to fit the button, [`label_top`]) starts, and 32 points in an icon-only button, which
+/// fits its 36 points of height. The exit button takes the same room as the others.
+pub fn button_icon_side(labels: bool) -> f32 {
+    if labels { 28.0 } else { 32.0 }
+}
+
 /// Draws the groups in `rect`, fitting them to its width. Overflow groups are shared menu
 /// definitions; `more_items` may provide entries in place of each group's default commands.
 pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut(usize) -> Option<Vec<crate::Item>>) -> Out {
@@ -801,7 +809,7 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
                 paint_reveal(&painter, whole, &accent, r.strength, true);
                 solidcraft_ui_registry::publish_rect(h.reveal, whole);
             }
-            let side = if exit { 30.0 } else { 26.0 };
+            let side = button_icon_side(labels);
             let icon_rect =
                 Rect::from_center_size(pos2(br.center().x, whole.top() + if labels { 16.0 } else { button_height / 2.0 }), vec2(side, side));
             crate::tint::button(&painter, whole, t.radius_sm, t.toolbar, b.enabled);

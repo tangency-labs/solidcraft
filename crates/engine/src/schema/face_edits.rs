@@ -34,6 +34,11 @@ pub struct DeleteFaceParams {
     /// surface body. Default: true.
     #[serde(default)]
     pub heal: Option<bool>,
+    /// True: where the faces around cannot close the gap the picked faces leave, the faces a
+    /// larger pick needs go too (a blind hole's floor with its wall). False: such a pick is
+    /// refused. Default: true.
+    #[serde(default)]
+    pub grow: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }

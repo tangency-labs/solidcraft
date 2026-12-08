@@ -2,8 +2,8 @@
 //! construction, measured, kept on its side of the line through edits, and refused on other
 //! kinds of curve.
 
+use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::Vec2;
 
 use crate::tests::v;
 use crate::*;
