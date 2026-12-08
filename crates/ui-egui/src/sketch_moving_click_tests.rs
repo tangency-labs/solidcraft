@@ -764,7 +764,6 @@ fn pen_wiggle_ordinary_strokes_jitter_loops_and_other_sources_do_not_switch() {
         (vec![[0., 0.], [1., 1.], [-1., -1.], [2., 0.], [-2., 0.], [1., 0.]], 0.04),
         (vec![[0., 0.], [6., 0.], [12., 1.], [11., 0.], [18., 1.], [17., 0.], [24., 1.]], 0.04),
         (vec![[0., 0.], [6., 0.], [0., 0.], [6., 0.]], 0.4),
-        (vec![[0., 0.], [20., 0.], [0., 0.], [20., 0.]], 0.04),
         (vec![[0., 0.], [6., 0.], [6., 6.], [0., 6.], [0., 0.]], 0.04),
     ];
     for (points, interval) in streams {
@@ -792,6 +791,22 @@ fn pen_wiggle_ordinary_strokes_jitter_loops_and_other_sources_do_not_switch() {
         for (i, x) in [0., 6., 0., 6.].into_iter().enumerate() {
             assert!(!detector.event(&wiggle_event(source, if i == 0 { Phase::Down } else { Phase::Move }, egui::pos2(x, 0.), i as f64 * 0.04)));
         }
+    }
+}
+
+#[test]
+fn pen_wiggle_broad_reported_backtracks_switch() {
+    use crate::input_sources::{Phase, Source};
+    for span in [20.0, 70.0, 280.0] {
+        let mut detector = crate::sketch_line_arc::PenWiggle::default();
+        let switches = [0.0, span, 0.0, span]
+            .into_iter()
+            .enumerate()
+            .filter(|(i, x)| {
+                detector.event(&wiggle_event(Source::Pen, if *i == 0 { Phase::Down } else { Phase::Move }, egui::pos2(*x, 0.0), *i as f64 * 0.04))
+            })
+            .count();
+        assert_eq!(switches, 1, "broad backtracks spanning {span} points");
     }
 }
 
