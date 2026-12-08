@@ -19,7 +19,7 @@ pub mod plan;
 pub mod tolerance;
 
 pub use guide::{DisplayGuide, DisplayGuidePoint, GuidedMesh};
-pub use plan::{DisplayPlan, FacePlan, PlanCurve, PlanSurface, PoleNode, PoleRule};
+pub use plan::{DisplayPlan, FacePlan, PlanCurve, PlanSurface, PoleNode, PoleRule, TessPlan};
 pub use tolerance::{DISPLAY_ANGLE, MeshTolerance};
 
 /// Counts accepted by a consumer of display buffers and their face labels.
