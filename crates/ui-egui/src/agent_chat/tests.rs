@@ -11342,13 +11342,16 @@ fn background_tab_releases_kernel_forms_only_after_assistant_turn_and_jobs_finis
 
     // Finish the background job via `poll_control_jobs`; now tab 0 is idle and releases forms.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while reply.try_recv().is_err() {
+    let done = loop {
+        if let Ok(v) = reply.try_recv() {
+            break v;
+        }
         app.poll_control_jobs(&ctx);
         assert!(std::time::Instant::now() < deadline, "background job did not finish");
         std::thread::yield_now();
-    }
+    };
+    assert_eq!(done["ok"], false, "ending the turn cancels its in-flight chat job: {done}");
     assert!(app.docs.slot(0).unwrap().jobs.is_idle());
-    assert_eq!(app.docs.slot(0).unwrap().session.doc.features.len(), 2);
     assert!(
         app.docs.slot(0).unwrap().session.model.state().bodies.iter().all(|b| !b.body.holds_kernel_form()),
         "background tab forms are released once the last background job completes"

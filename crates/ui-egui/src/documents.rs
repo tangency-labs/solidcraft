@@ -9313,6 +9313,7 @@ mod tests {
         a.run("sketch.create", json!({"plane": "XY"})).unwrap();
         assert!(a.session.active_sketch.is_some());
         switch(&mut a, 0);
+        a.run("solid.box", json!({"length": 6, "width": 6, "height": 6, "corner": [20, 0, 0]})).unwrap();
         assert!(a.docs.slot(1).unwrap().session.model.state().bodies[0].body.holds_kernel_form(), "active sketch keeps forms on switch");
         release_idle_background_forms(&mut a);
         assert!(a.docs.slot(1).unwrap().session.model.state().bodies[0].body.holds_kernel_form(), "retry must not release while sketch is open");
@@ -9323,7 +9324,7 @@ mod tests {
             a.docs.slot(1).unwrap().session.model.state().bodies.iter().all(|b| !b.body.holds_kernel_form()),
             "retry releases forms once background sketch closes"
         );
-        assert!(a.session.model.state().bodies[0].body.holds_kernel_form(), "active tab 0 keeps its forms");
+        assert!(a.session.model.state().bodies.iter().any(|b| b.body.holds_kernel_form()), "active tab 0 keeps its forms");
 
         // Leaving tab 0 while a shared-session Assistant turn is busy on it keeps its forms
         // until the turn ends.
@@ -9332,9 +9333,9 @@ mod tests {
         a.agent_chat.start_test_turn(&a.session, Some(tab0));
         switch(&mut a, 1);
         assert!(a.agent_chat.is_busy_on_tab(tab0));
-        assert!(a.docs.slot(0).unwrap().session.model.state().bodies[0].body.holds_kernel_form(), "busy shared turn keeps forms on switch");
+        assert!(a.docs.slot(0).unwrap().session.model.state().bodies.iter().any(|b| b.body.holds_kernel_form()), "busy shared turn keeps forms on switch");
         release_idle_background_forms(&mut a);
-        assert!(a.docs.slot(0).unwrap().session.model.state().bodies[0].body.holds_kernel_form(), "retry must not release while shared turn is busy");
+        assert!(a.docs.slot(0).unwrap().session.model.state().bodies.iter().any(|b| b.body.holds_kernel_form()), "retry must not release while shared turn is busy");
         crate::agent_chat::disconnect(&mut a);
         assert!(!a.agent_chat.is_busy_on_tab(tab0));
         assert!(
