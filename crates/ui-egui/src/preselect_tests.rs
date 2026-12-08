@@ -5699,10 +5699,7 @@ fn axis_edit_does_not_take_a_preselection_for_a_saved_plane() {
     h.app.home.open = false;
     let made = h
         .app
-        .run(
-            "construct.axis.two_planes",
-            json!({"a": {"plane": {"origin": [0, 0, 0], "normal": [0, 0, 1]}}, "b": "YZ", "name": "Corner"}),
-        )
+        .run("construct.axis.two_planes", json!({"a": {"plane": {"origin": [0, 0, 0], "normal": [0, 0, 1]}}, "b": "YZ", "name": "Corner"}))
         .unwrap();
     let before = h.app.session.doc.to_json();
     h.app.run("select.set", json!({"items": [{"type": "plane", "name": "XZ"}]})).unwrap();
