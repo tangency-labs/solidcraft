@@ -36,6 +36,15 @@ fn near(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1e-7 * b.abs().max(1.0)
 }
 
+/// The body in a gzipped `.smb` file.
+fn smb_gz(gz: &[u8]) -> Body {
+    let mut smb = Vec::new();
+    flate2::read::GzDecoder::new(gz)
+        .read_to_end(&mut smb)
+        .unwrap();
+    Body::from_smb(smb, false).unwrap()
+}
+
 #[test]
 fn two_overlapping_boxes() {
     all_fixes();
@@ -104,17 +113,10 @@ fn a_list_unions_level_by_level() {
 #[test]
 fn union_all_unites_two_crossing_coil_stacks_as_boolean_does() {
     all_fixes();
-    let read = |gz: &[u8]| {
-        let mut smb = Vec::new();
-        flate2::read::GzDecoder::new(gz)
-            .read_to_end(&mut smb)
-            .unwrap();
-        Body::from_smb(smb, false).unwrap()
-    };
     let pair = || {
         [
-            read(include_bytes!("data/issue_26689_coils_a.smb.gz")),
-            read(include_bytes!("data/issue_26689_coils_b.smb.gz")),
+            smb_gz(include_bytes!("data/issue_26689_coils_a.smb.gz")),
+            smb_gz(include_bytes!("data/issue_26689_coils_b.smb.gz")),
         ]
     };
     let [a, b] = pair();
@@ -132,6 +134,29 @@ fn union_all_unites_two_crossing_coil_stacks_as_boolean_does() {
     let reversed = union_all(vec![b, a]).unwrap_or_else(|e| panic!("union_all b, a: {e:?}"));
     assert_eq!(reversed.solid_count().unwrap(), 1);
     assert!(near(volume(&reversed), v));
+}
+
+/// #26689: the join of the first 14 of those coils meets at the last level of `union_all` as
+/// these two bodies (93 and 53 faces), each of which passes the validity check. Their union
+/// builds a 2D curve that fails `SmBSplineCurve` Test #13 (Bad CurveCusp), a failure despite
+/// the word "Warning" in its text (`labels.rs`, `WARNINGS`). `union_all` must give a valid
+/// body or refuse with the test the result fails, never return a body the check refuses.
+#[test]
+fn union_all_never_returns_a_union_the_check_refuses() {
+    all_fixes();
+    let a = smb_gz(include_bytes!("data/issue_26689_coils14_a.smb.gz"));
+    let b = smb_gz(include_bytes!("data/issue_26689_coils14_b.smb.gz"));
+    for operand in [&a, &b] {
+        let report = operand.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{}", report.text);
+    }
+    match union_all(vec![a, b]) {
+        Ok(united) => {
+            let report = united.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{}", report.text);
+        }
+        Err(e) => assert!(matches!(e, Error::NotSolidBecause(_)), "{e:?}"),
+    }
 }
 
 /// #27212: a torus of radii 300 and 80 about z cut by a box over y > -1e-5, whose face passes
