@@ -112,6 +112,10 @@ const LIMIT_SLACK: f64 = 1.0e-13;
 /// whole limit's bracket end at.
 const RESOLUTION: f64 = 1.0 / (1u64 << (BISECTIONS + 4)) as f64;
 
+/// Not the fork's: how closely (relative) the two sections of a regular solver's margin search
+/// agree once that search has found the margin's least to its rounding.
+const MARGIN_SETTLED: f64 = 1.0e-10;
+
 /// Not the fork's: the sections the stretch about the failing section is tried at, a ball of
 /// the least limit less [`LIMIT_SLACK`], before its golden-section search.
 const REFINE_PROBES: usize = 16;
@@ -821,6 +825,41 @@ pub(crate) fn ball_section_at(
     guess: Option<&TsectPnt>,
     seam: SeamDomain,
 ) -> Result<Option<TsectPnt>> {
+    ball_section_solved(k, target, solver, edge_curve, t, guess, seam, true)
+}
+
+/// [`ball_section_at`] solved from `guess`'s contacts alone, not from the edge's point dropped
+/// on each face first: the section the band reaches from a neighbouring section, where the
+/// solve from the edge's point can converge on another section in the same plane (one far
+/// along the faces' extensions, T-4812). `None` without a guess or where it finds none.
+///
+/// # Errors
+/// As [`ball_section_at`].
+pub(crate) fn ball_section_from(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &mut SolverObject,
+    edge_curve: &Curve,
+    t: f64,
+    guess: &TsectPnt,
+    seam: SeamDomain,
+) -> Result<Option<TsectPnt>> {
+    ball_section_solved(k, target, solver, edge_curve, t, Some(guess), seam, false)
+}
+
+/// [`ball_section_at`] (`seeded`: from the edge's point dropped on each face first) or
+/// [`ball_section_from`] (from `guess` alone).
+#[allow(clippy::too_many_arguments)]
+fn ball_section_solved(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &mut SolverObject,
+    edge_curve: &Curve,
+    t: f64,
+    guess: Option<&TsectPnt>,
+    seam: SeamDomain,
+    seeded: bool,
+) -> Result<Option<TsectPnt>> {
     k.work_counters.add_ball_section();
     let ops = ops_of(solver);
     let bases: [Surface; 2] = {
@@ -853,21 +892,68 @@ pub(crate) fn ball_section_at(
         return Ok(None);
     }
     let normal = tangent.unitize()?;
+    let mut guesses = [Point2::UNDEF; 2];
+    let mut dropped = seeded;
+    if seeded {
+        seed_guesses(
+            k,
+            target,
+            &mut *ops,
+            &bases,
+            &domains,
+            point,
+            &mut guesses,
+            &mut dropped,
+        )?;
+    }
+    // the plane solves on the caller's domain (`FilletSolver::seam_domain`): wrapped, a closed
+    // base across its seam, as a contact just past the seam lies on the same surface, where the
+    // domain extended past the seam is no longer it; the solver's own flag back after, whatever
+    // the solves did
+    let saved = ops.solver().seam_domain;
+    ops.solver_mut().seam_domain = seam;
+    let solved = solve_section(
+        ops,
+        k,
+        target,
+        (point, normal),
+        &domains,
+        dropped.then_some(guesses),
+        guess,
+    );
+    ops.solver_mut().seam_domain = saved;
+    solved
+}
+
+/// [`ball_section_at`]'s guesses: where a ball of radius 0 touches each face, dropped on its
+/// base; `dropped` false where a drop fails.
+///
+/// # Errors
+/// Those of the seeds and the drops.
+#[allow(clippy::too_many_arguments)]
+fn seed_guesses(
+    k: &Kernel,
+    target: &mut Brep,
+    ops: &mut dyn FilletSolverOps,
+    bases: &[Surface; 2],
+    domains: &[Extent2d; 2],
+    point: Point3,
+    guesses: &mut [Point2; 2],
+    dropped: &mut bool,
+) -> Result<()> {
     // where a ball of radius 0 touches each face: the edge's point, or for a rail rolled over a
     // smooth far edge of its face (`fillet_tangent_rollover`) that edge's point nearest it, on
     // the face beyond
     let seeds =
         crate::blend::fillet_tangent_rollover::section_seeds(k, target, ops.solver(), point)?;
-    let mut guesses = [Point2::UNDEF; 2];
-    let mut dropped = true;
     for (rail, (((base, domain), g), seed)) in bases
         .iter()
-        .zip(&domains)
+        .zip(domains)
         .zip(guesses.iter_mut())
         .zip(seeds)
         .enumerate()
     {
-        if !dropped {
+        if !*dropped {
             break;
         }
         let fan = ops
@@ -892,26 +978,10 @@ pub(crate) fn ball_section_at(
                 ..DropPointOptions::default()
             },
         )?;
-        dropped = drop.success;
+        *dropped = drop.success;
         *g = drop.result_uv;
     }
-    // the plane solves on the caller's domain (`FilletSolver::seam_domain`): wrapped, a closed
-    // base across its seam, as a contact just past the seam lies on the same surface, where the
-    // domain extended past the seam is no longer it; the solver's own flag back after, whatever
-    // the solves did
-    let saved = ops.solver().seam_domain;
-    ops.solver_mut().seam_domain = seam;
-    let solved = solve_section(
-        ops,
-        k,
-        target,
-        (point, normal),
-        &domains,
-        dropped.then_some(guesses),
-        guess,
-    );
-    ops.solver_mut().seam_domain = saved;
-    solved
+    Ok(())
 }
 
 /// [`ball_section_at`]'s plane solves through `plane` (its point and normal) on `domains`: from
@@ -1507,6 +1577,18 @@ fn ball_is_regular_scan(
         let (mut f2, mut s2) = margin(solver, target, x2)?;
         let mut i = 0;
         while i < BISECTIONS && f1 > -BIG_DOUBLE && f2 > -BIG_DOUBLE {
+            // Not the fork's: after half the steps, two regular sections whose margins agree
+            // to [`MARGIN_SETTLED`] have found the margin's least to its rounding; the steps
+            // left would only move the section, some 40 solves per margin of every regular
+            // solver. A dip to a failing section between them is narrower than the bracket
+            // left, some 1e-4 of the spacing between sections (0.618^20 of two spacings).
+            if 2 * i >= BISECTIONS
+                && f1 > 0.0
+                && f2 > 0.0
+                && (f1 - f2).abs() <= MARGIN_SETTLED * smos_max(f1, f2)
+            {
+                break;
+            }
             if f1 < f2 {
                 db = x2;
                 x2 = x1;
@@ -2002,6 +2084,11 @@ fn dips(wedges: &[f64], closed: bool) -> Vec<usize> {
 /// cylinders, cones, spheres and tori about it. Each margin [`ball_is_regular`] judges is then
 /// the same at every section, so no section between its stations is lower.
 ///
+/// An edge whose curve is another kind (a B-spline) between a plane and a cylinder or cone
+/// square to it is an arc of a circle about the cone's axis all the same: the plane meets that
+/// surface of revolution only in circles about its axis, and the edge lies on both. It turns
+/// about that axis like a circular edge ([`circle_axis_of_faces`]).
+///
 /// # Errors
 /// Those of the solver's surfaces.
 fn section_moves_rigidly(solver: &SolverObject, curve: &Curve) -> Result<bool> {
@@ -2023,7 +2110,10 @@ fn section_moves_rigidly(solver: &SolverObject, curve: &Curve) -> Result<bool> {
         CurveKind::Ellipse(e) if e.radius_x == e.radius_y => {
             (e.position.origin(), e.position.z_axis(), true)
         }
-        _ => return Ok(false),
+        _ => match circle_axis_of_faces(solver)? {
+            Some((centre, axis)) => (centre, axis, true),
+            None => return Ok(false),
+        },
     };
     let Ok(dir) = dir.unitize() else {
         return Ok(false);
@@ -2063,6 +2153,30 @@ fn section_moves_rigidly(solver: &SolverObject, curve: &Curve) -> Result<bool> {
         }
     }
     Ok(true)
+}
+
+/// The axis of the circles a plane meets a cylinder or cone square to it in: the cone's axis
+/// (a point on it and its direction), for a solver whose two faces are such a plane and cone
+/// (either way round); `None` for any other pair. [`section_moves_rigidly`] then checks that a
+/// turn about that axis carries both faces onto themselves, as for a circular edge.
+///
+/// # Errors
+/// Those of the solver's surfaces.
+fn circle_axis_of_faces(solver: &SolverObject) -> Result<Option<(Point3, Vec3)>> {
+    let base = solver.base();
+    let (Some(a), Some(b)) = (base.surface(0)?, base.surface(1)?) else {
+        return Ok(None);
+    };
+    let ((SurfaceKind::Plane(_), SurfaceKind::Cone(cone))
+    | (SurfaceKind::Cone(cone), SurfaceKind::Plane(_))) = (
+        a.surface.base_surface().kind(),
+        b.surface.base_surface().kind(),
+    )
+    else {
+        return Ok(None);
+    };
+    let frame = cone.canonical().origin;
+    Ok(Some((frame.origin(), frame.z_axis())))
 }
 
 #[cfg(test)]
