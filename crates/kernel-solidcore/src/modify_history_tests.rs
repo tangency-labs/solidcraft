@@ -327,7 +327,7 @@ fn offset_moves_a_face() {
     // Into the body by its whole height: nothing is left behind the face.
     let e = crate::offset_faces(&b, &[top], -20.0).unwrap_err();
     assert!(e.to_string().contains("no room"), "{e}");
-    assert!(e.to_string().contains("the face moves in too far"), "{e}");
+    assert!(e.to_string().contains("the face may move in too far"), "{e}");
 }
 
 #[test]
@@ -658,6 +658,7 @@ mod smlib {
         for t in [8.8, 9.5, 12.0] {
             let e = offset_backend::shell(&b, &[], t).unwrap_err().to_string();
             assert!(e.contains("no room"), "{t}: {e}");
+            assert!(e.contains("shell: the wall may be too thick: no room for a cavity could be shown inside the body: "), "{t}: {e}");
             let deepest =
                 e.split("the deepest point the search found is ").nth(1).and_then(|r| r.split(" mm").next()).and_then(|d| d.parse::<f64>().ok());
             assert!(deepest.is_some_and(|d| d > 8.78 && d <= inradius), "{t}: {e}");
@@ -668,6 +669,7 @@ mod smlib {
         assert!(!e.contains("no room") && e.contains("closes to nothing"), "{e}");
         let e = offset_backend::shell(&b, &[Vec3::new(5.0, 5.0, 20.0)], 8.8).unwrap_err();
         assert!(e.to_string().contains("no room"), "{e}");
+        assert!(e.to_string().contains("shell: the wall may be too thick: no room for a cavity could be shown inside the body"), "{e}");
     }
 
     /// A hole's wall is stored as two halves; a pick on the line between them opens the whole
@@ -752,6 +754,21 @@ mod smlib {
         );
     }
 
+    /// The bound a fold refusal names is the face's least radius rounded up to a hundredth of a
+    /// millimetre (two significant figures under 0.1 mm). Every wall at or past the radius folds,
+    /// and the bound is at or over the radius, so "the wall must be thinner than" it is true.
+    #[test]
+    fn a_fold_names_a_bound_at_or_over_the_radius() {
+        use solidcraft_kernel_api::error::fold_wall_bound;
+        for (radius, bound) in
+            [(0.668634, 0.67), (0.6747217659156589, 0.68), (0.25, 0.25), (1.457435, 1.46), (2.0, 2.0), (0.0834, 0.084), (0.005, 0.005)]
+        {
+            let named = fold_wall_bound(radius);
+            assert!((named - bound).abs() < 1e-12, "{radius}: {named}");
+            assert!(named >= radius * (1.0 - 1e-12), "{radius}: {named}");
+        }
+    }
+
     /// A wall refused for folding says where the fold is proved and the largest wall that works
     /// on that side; one that rounds to 0 mm says that no wall works on that side, because the
     /// face comes to a crease there, rather than naming a 0 mm wall.
@@ -760,7 +777,7 @@ mod smlib {
         let folds = |largest, at| crate::KernelError::WallFolds { op: "thicken".into(), largest, at }.to_string();
         assert_eq!(
             folds(Some(0.25), Some([1.0, -2.5, 3.0])),
-            "invalid input: thicken: the wall is thicker than the face curves at (1, -2.5, 3), so the face's offset would fold there; the largest wall that works on that side is 0.25 mm"
+            "invalid input: thicken: the wall is thicker than the face curves at (1, -2.5, 3), so the face's offset would fold there; on that side the wall must be thinner than 0.25 mm"
         );
         let crease = folds(Some(1e-9), Some([1.0, 2.0, 3.0]));
         assert!(crease.contains("comes to a sharp crease or point at (1, 2, 3)") && crease.contains("at any wall on that side"), "{crease}");
