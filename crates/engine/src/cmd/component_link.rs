@@ -2309,13 +2309,65 @@ fn clear_file_digests() {
     }
 }
 
-/// Drop cached file digests after SolidCraft writes a file, invalidating any path aliases and
-/// preventing an overlapping [`file_sha256`] read from publishing a stale digest under the same
-/// timestamp tick and size.
-pub(super) fn forget_file_digests() {
+impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
+    /// Drop the entries `keep` refuses; the others keep their place in the use order.
+    fn retain(&mut self, mut keep: impl FnMut(&K, &V) -> bool) {
+        let mut at = self.head;
+        while let Some(idx) = at {
+            let Some((next, kept)) = self.nodes.get(idx).and_then(Option::as_ref).map(|node| (node.next, keep(&node.key, &node.value))) else {
+                break;
+            };
+            if !kept {
+                self.detach(idx);
+                if let Some(node) = self.nodes.get_mut(idx).and_then(Option::take) {
+                    self.map.remove(&node.key);
+                }
+                self.free.push(idx);
+            }
+            at = next;
+        }
+    }
+}
+
+impl DigestCache {
+    /// Forget what a save wrote (`written`: each file with its length on disk once written).
+    ///
+    /// Why the entries kept are still right (#28206). An entry is used only while its file has the
+    /// time and length it was stored with ([`lookup_cached_sha256`], [`lookup_cached_for_bytes`]).
+    /// Every file whose bytes the save changed is still named by a written path when this runs (the
+    /// design and the drawing files, each also where its link led before the save, and the `.bak`),
+    /// and every other name of that file (a symbolic or hard link, another spelling or share of the
+    /// path) reports the same length. So an entry about such a file, under whatever path it was
+    /// stored, either has a written length, and goes here, or has another length than its file has
+    /// now, and misses on its next lookup as it would after a clear. The entries under a written
+    /// path go too. Files no save wrote keep the time and length check they had before. The
+    /// generation still moves on, so a read that overlapped the save publishes nothing.
+    fn forget_written(&mut self, written: &[(PathBuf, u64)]) {
+        self.generation = self.generation.wrapping_add(1);
+        let paths: Vec<PathBuf> = written.iter().map(|(path, _)| absolute(path)).collect();
+        self.entries.retain(|(file, _), entry| !(paths.contains(file) || written.iter().any(|&(_, len)| len == entry.stamp.1)));
+    }
+}
+
+/// [`DigestCache::forget_written`] on the cache; `None` (a written file could not be measured)
+/// forgets every entry.
+fn forget_written_digests(written: Option<&[(PathBuf, u64)]>) {
+    let Some(written) = written else {
+        clear_file_digests();
+        return;
+    };
+    if let Ok(mut cache) = digests_cache().lock() {
+        cache.forget_written(written);
+    }
+}
+
+/// Drop the cached file digests a save of SolidCraft's could have made wrong, under any path
+/// alias of the files it wrote ([`forget_written_digests`]), and prevent an overlapping
+/// [`file_sha256`] read from publishing a stale digest under the same timestamp tick and size.
+pub(super) fn forget_file_digests(written: Option<&[(PathBuf, u64)]>) {
     #[cfg(test)]
     let _guard = FILE_DIGEST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    clear_file_digests();
+    forget_written_digests(written);
 }
 
 /// Only STEP has a source link; other formats accepted by Insert STEP keep their old behaviour.
