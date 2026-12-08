@@ -733,7 +733,49 @@ pub fn face_cache_tree(
             && base.surface().face()?.is_some()
             && base.face_containment_done != FaceContainment::UnderConstruction)
     {
+        // (not upstream, T-5008: a fresh cache of an unchanged face built before, by its
+        // digest; the state bits a fresh cache starts with are part of the key)
+        let state = base.tree().is_none().then(|| {
+            (
+                base.have_t_surface_cache,
+                base.face_containment_done,
+                base.process_boundary_curves,
+                base.point_test_enabled,
+                base.face_was_modified,
+                base.trimmed_dispatch,
+                base.surface_handle().is_some(),
+                base.surface().face().ok().flatten().is_some(),
+                base.uv_domain(),
+                cache.is_unbuilt(),
+            )
+        });
+        let memo = match &state {
+            Some(state) if state.9 => {
+                super::tree_memo::face_key(k, b, f, super::tree_memo::Site::Kept, state).and_then(
+                    |key| {
+                        let surface_handle = base.surface_handle().unwrap_or(EntityRef::Face(f));
+                        Some((key.handles(surface_handle, &|e| Ok(e)).ok()?, key))
+                    },
+                )
+            }
+            _ => None,
+        };
+        if let Some((handles, key)) = &memo {
+            if let Some(kept) =
+                super::tree_memo::lookup_kept(k, key, handles, cache.base().surface())
+            {
+                *cache = kept;
+                return Ok(());
+            }
+        }
         cache.build_tree_with_face(k, &mut BrepCacheFace { b, f })?;
+        if let (Some((handles, key)), Some(state)) = (&memo, &state) {
+            if key.same(
+                super::tree_memo::face_key(k, b, f, super::tree_memo::Site::Kept, state).as_ref(),
+            ) {
+                super::tree_memo::insert_kept(k, key, handles, cache);
+            }
+        }
     }
     Ok(())
 }

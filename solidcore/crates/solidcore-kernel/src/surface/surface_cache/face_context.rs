@@ -24,6 +24,7 @@ use crate::kernel::Kernel;
 use crate::math::Point2;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::query::face::p2::{point_classify_prepared, BrepCacheFace, PointClassifyOptions};
+use crate::query::face::tree_memo;
 use crate::surface::surface::p1::get_surface_cache_with_face;
 use crate::surface::surface_cache::p1::{FaceContainment, SurfaceCache};
 use crate::surface::trim_srf_cache::CacheFace;
@@ -398,8 +399,49 @@ fn face_surface_cache<O: Copy + PartialEq>(
         .as_ref()
         .ok_or_else(|| SolidError::surface(OP, SurfaceFailure::FaceHasNoSurface))?
         .clone_for_evaluation()?;
+    // (not upstream, T-5008: an unchanged face's cache built before, by its digest)
+    let memo = if get_tree {
+        tree_memo::face_key(k, b, face, tree_memo::Site::Prepared, &())
+            .and_then(|key| Some((key.handles(surface_handle, handle_of).ok()?, key)))
+    } else {
+        None
+    };
+    if let Some((handles, key)) = &memo {
+        if let Some(cache) = tree_memo::lookup_prepared(k, key, handles, &surface) {
+            return Ok(cache);
+        }
+    }
+    let built = build_face_surface_cache(
+        k,
+        b,
+        face,
+        &surface,
+        surface_handle,
+        handle_of,
+        entity_of,
+        get_tree,
+    )?;
+    if let Some((handles, key)) = &memo {
+        if key.same(tree_memo::face_key(k, b, face, tree_memo::Site::Prepared, &()).as_ref()) {
+            tree_memo::insert_prepared(k, key, handles, &built);
+        }
+    }
+    Ok(built)
+}
+
+#[allow(clippy::too_many_arguments)] // face_surface_cache's own arguments
+fn build_face_surface_cache<O: Copy + PartialEq>(
+    k: &Kernel,
+    b: &mut Brep,
+    face: FaceId,
+    surface: &crate::surface::surface::Surface,
+    surface_handle: O,
+    handle_of: &dyn Fn(EntityRef) -> Result<O>,
+    entity_of: &dyn Fn(O) -> Result<EntityRef>,
+    get_tree: bool,
+) -> Result<SurfaceCache<O>> {
     let mut mapped = MappedCacheFace::new(BrepCacheFace { b, f: face }, handle_of, entity_of)?;
-    let mut cache = get_surface_cache_with_face(k, &surface, Some(surface_handle), &mut mapped)?;
+    let mut cache = get_surface_cache_with_face(k, surface, Some(surface_handle), &mut mapped)?;
     // A Boolean operation can defer the factory's tree build until GetTree.
     if get_tree
         && (cache.base().tree().is_none()

@@ -1730,6 +1730,13 @@ impl Surface {
         Ok(())
     }
 
+    /// Gives this surface a cache slot of its own, empty: a copy kept apart from the surface
+    /// it was made from (a built cache kept for a later face with the same content), so
+    /// that it neither reaches nor keeps alive that surface's cache.
+    pub(crate) fn detach_cache_slot(&mut self) {
+        self.cache_slot = CacheSlot::default();
+    }
+
     /// Makes this surface share `other`'s cache slot: `self` is a copy that stands for
     /// the same surface object (a private snapshot of a B-rep standing for the B-rep
     /// itself).
