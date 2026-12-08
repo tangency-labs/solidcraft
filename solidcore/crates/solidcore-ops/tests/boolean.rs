@@ -978,6 +978,7 @@ fn two_far_nearly_parallel_cylinders_cut_each_other() {
 /// 16 r³ / 3 for each radius, and the intersection and the difference make up the first
 /// cylinder, π r² · 0.3.
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's operands (the app's seam angle) and checks, not ops computing geometry
 fn two_small_crossing_cylinders_with_close_seams_close_their_loop() {
     all_fixes();
     let (s, c) = det::sin_cos(0.6131_f64);
@@ -999,7 +1000,10 @@ fn two_small_crossing_cylinders_with_close_seams_close_their_loop() {
         let a = || cylinder([-0.15, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, c, s], r1);
         let b = || cylinder([0.0, -0.15, 0.0], [0.0, 1.0, 0.0], [-c, 0.0, s], r2);
         let mut got = [0.0; 2];
-        for (slot, op) in [BooleanOp::Intersect, BooleanOp::Subtract].into_iter().enumerate() {
+        for (slot, op) in [BooleanOp::Intersect, BooleanOp::Subtract]
+            .into_iter()
+            .enumerate()
+        {
             let out = boolean(a(), b(), op)
                 .unwrap_or_else(|e| panic!("{r2} {op:?}: {e}"))
                 .unwrap();
