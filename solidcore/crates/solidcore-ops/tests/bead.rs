@@ -1355,6 +1355,50 @@ fn a_weld_stops_where_the_part_under_it_ends() {
     }
 }
 
+/// A slot in the base under a web's foot (#24180 W19): a web from y = 0 to 100 on a base with a
+/// slot through it from y = 30 to 50 under the web, their faces picked ([`Meet`]). [`meet_read`]
+/// gives both joints, each with its ends and its length (30 and 50), and says each was cut at a
+/// gap at the slot, not where the base ends.
+#[test]
+fn a_meet_read_gives_every_joint_and_its_gap() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    let base = make_box([0.0; 3], [100.0, LENGTH, 10.0]).unwrap();
+    let slot = make_box([40.0, 30.0, -1.0], [20.0, 20.0, 12.0]).unwrap();
+    let base = boolean(base, slot, BooleanOp::Subtract).unwrap().unwrap();
+    let web = make_box([45.0, 0.0, 10.0], [10.0, LENGTH, 50.0]).unwrap();
+    let (side, web_order) = record_face_at(&web, [45.0, 50.0, 35.0]);
+    let (top, base_order) = record_face_at(&base, [20.0, 10.0, 10.0]);
+    let parts = [(&web, &web_order), (&base, &base_order)];
+    let meet = Meet {
+        parts: [0, 1],
+        faces: [side, top],
+        size: Size::Legs([LEG, LEG]),
+    };
+    let read = meet_read(&parts, &meet).unwrap().unwrap();
+    assert_eq!(read.joints, 2, "{read:?}");
+    assert_eq!(read.each.len(), 2, "{read:?}");
+    let mut lengths: Vec<f64> = read.each.iter().map(|j| j.length).collect();
+    lengths.sort_by(f64::total_cmp);
+    assert!(
+        (lengths[0] - 30.0).abs() <= 1e-3 && (lengths[1] - 50.0).abs() <= 1e-3,
+        "{lengths:?}"
+    );
+    for joint in &read.each {
+        let ys = joint.ends.map(|p| p[1]);
+        let span = (ys[1] - ys[0]).abs();
+        assert!((span - joint.length).abs() <= 1e-9, "{joint:?}");
+    }
+    assert_eq!(read.cut_short.len(), 2, "{read:?}");
+    for cut in &read.cut_short {
+        assert_eq!(
+            [0, 1].map(|i| cut.ends[i] && !cut.gaps[i]),
+            [false; 2],
+            "{cut:?}"
+        );
+        assert!(cut.gaps.iter().any(|&g| g), "{cut:?}");
+    }
+}
+
 /// A turn of a test part: its name, the turn (rows the images of x, y and z) and the shift.
 type Turn = (&'static str, [[f64; 3]; 3], [f64; 3]);
 
