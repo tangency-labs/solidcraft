@@ -1,9 +1,9 @@
 //! A perforated spherical quad grid attached to the ordered branch rings.
 
 use super::{bad, validate_branch_count};
-use crate::eval::vec::VecExt;
-use crate::geom::form_cage::{CageGeometry, MAX_FACES, MAX_POINTS};
-use crate::{Result, Vec3};
+use crate::form_cage::{CageGeometry, MAX_FACES, MAX_POINTS};
+use solidcore_kernel::eval::vec::VecExt;
+use solidcore_kernel::{Result, Vec3};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// An ordered port with existing control indices and their coordinates.
