@@ -704,7 +704,7 @@ fn step_export_with_pmi_writes_plane_dimensions_on_their_faces_and_edges() {
     }
     // A fit code is listed, not written.
     let id = s.doc.annotations.planes[0].sketch.constraints.iter().find(|c| c.kind.is_dimension()).unwrap().id.clone();
-    run(&mut s, "sketch.dimension_tolerance", json!({"dimension": id, "tolerance": {"fit": "H7"}}));
+    run(&mut s, "sketch.dimension_tolerance", json!({"sketch": plane, "dimension": id, "tolerance": {"fit": "H7"}}));
     std::fs::create_dir_all(&dir).unwrap();
     let reply = run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
     std::fs::remove_dir_all(&dir).unwrap();
