@@ -20,7 +20,9 @@
 //! and thickness (starting at the board's own, read from its file) and whether the board is a solid
 //! or a mesh. A board always asks, whatever the preference says: it had its own window before the
 //! preference existed, and turning the preference off must not take its choices away. A board
-//! chosen to insert opens as a design of its own, as it always has (`doc.open` reads boards).
+//! opened, or dropped into a design, opens as a design of its own, as it always has (`doc.open`
+//! reads boards); a board chosen with Insert PCB goes into the design being worked in instead,
+//! beside the window, which is the same board component linked to the same file.
 //!
 //! Only interactive entry points ask ([`crate::file_load::begin`]): a script, the control channel
 //! or MCP calls the commands with their own options and never meets this dialog.
@@ -174,6 +176,16 @@ fn parse(o: &OptionSpec, v: &Value) -> Option<Choice> {
     }
 }
 
+/// Hover text for a row: what the option does. Text fields already hover their hint.
+fn option_hover_help(param: &str) -> Option<&'static str> {
+    Some(match param {
+        "names" => tr!("import_options.names_help"),
+        "split_to_files" => tr!("import_options.split_to_files_help"),
+        "structure" => tr!("import_options.structure_help"),
+        _ => return None,
+    })
+}
+
 /// The command parameter for a row's value.
 fn to_json(o: &OptionSpec, v: &Choice) -> Option<Value> {
     match (&o.kind, v) {
@@ -196,11 +208,16 @@ pub fn option_rows(ui: &mut egui::Ui, values: &mut Values) {
             continue;
         };
         let handle = format!("import_options:{}", field.param);
-        let response = match (&spec.kind, &mut field.value) {
+        let help = option_hover_help(field.param);
+        let mut response = match (&spec.kind, &mut field.value) {
             (OptionKind::Bool { .. }, Choice::Bool(on)) => ui_kit::checkbox(ui, solidcraft_ui_text::tr_label(spec.label), on),
             (OptionKind::Choice { choices, .. }, Choice::Choice(index)) => {
                 let labels: Vec<&str> = choices.iter().map(|(_, label)| *label).collect();
-                ui_kit::choice_row(ui, spec.label, &handle, index, &labels)
+                let mut add = |ui: &mut egui::Ui| ui_kit::choice_row(ui, spec.label, &handle, index, &labels);
+                match help {
+                    Some(help) => ui_kit::with_row_label_tooltip(ui, help, add),
+                    None => add(ui),
+                }
             }
             (OptionKind::Text { hint, .. }, Choice::Text(text)) => {
                 ui_kit::row(ui, spec.label, |ui| ui_kit::text_field_reserving(ui, text, hint, 0.0).1)
@@ -213,6 +230,10 @@ pub fn option_rows(ui: &mut egui::Ui, values: &mut Values) {
             (OptionKind::Color { .. }, Choice::Color(rgb)) => ui_kit::row(ui, spec.label, |ui| ui_kit::color_field(ui, rgb)),
             _ => continue,
         };
+        if let Some(help) = help {
+            use ui_kit::BackingTooltipExt as _;
+            response = response.backing_on_hover_text(help);
+        }
         crate::scenario::publish_handle(&handle, response.rect.center());
     }
 }
@@ -258,6 +279,20 @@ fn next_prompt(app: &mut SolveApp) {
 /// while the preference is off (see the module docs). A file asked while another waits (several
 /// dropped at once) waits its turn, and is asked once that one is answered.
 pub fn ask(app: &mut SolveApp, path: &str, insert: bool) -> bool {
+    ask_about(app, path, insert, false)
+}
+
+/// Ask a KiCad board's import options before Insert PCB inserts it into the design being worked
+/// in: the same rows File → Open shows for the board, and the board goes in beside the window with
+/// the values chosen, linked to its file as an opened one is. Returns whether the board was held
+/// for the answer.
+pub fn ask_board_insert(app: &mut SolveApp, path: &str) -> bool {
+    ask_about(app, path, true, true)
+}
+
+/// Ask for `path`'s import options: an insert, or an open; `board_inserts`: a KiCad board is
+/// inserted into the design being worked in rather than opened as a design of its own.
+fn ask_about(app: &mut SolveApp, path: &str, insert: bool, board_inserts: bool) -> bool {
     let Some(target) = formats::import_for_path(path).and_then(|f| f.import.as_ref()).map(|i| i.target) else { return false };
     let board = target == ImportTarget::Kicad;
     if !app.preferences.ask_import_options && !board {
@@ -268,8 +303,9 @@ pub fn ask(app: &mut SolveApp, path: &str, insert: bool) -> bool {
     if values.fields.is_empty() {
         return false;
     }
-    // A board chosen to insert opens as a design of its own (see the module docs).
-    let insert = insert && !board;
+    // A board opened, or dropped into a design, opens as a design of its own (see the module
+    // docs): only Insert PCB puts it into the design being worked in.
+    let insert = insert && (board_inserts || !board);
     let tab = insert.then(|| app.docs.active_tab());
     enqueue(app, Prompt::Options(Ask { path: path.into(), insert, values, tab }));
     true
@@ -283,6 +319,9 @@ fn request(app: &SolveApp, ask: &Ask) -> file_load::Request {
     let mut request = file_load::Request::new(&ask.path, kind);
     request.options = ask.values.params_now(&ask.path, &file_load::preferred_options(app, &ask.path));
     request.tab = ask.tab;
+    // Insert PCB takes a board as it takes a board's fabrication files: one command, with the
+    // picked file as its `set`.
+    request.pcb = ask.insert && ask.values.format == "kicad";
     request
 }
 
@@ -322,7 +361,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     match action {
         ui_kit::Action::Ok => {
             let r = request(app, &ask);
-            let _ = file_load::begin_request(app, r);
+            // A refused insert says why: the browser refuses a board whose design is gone, and the
+            // request has no reply channel to carry it (#26309).
+            if let Err(error) = file_load::begin_request(app, r) {
+                app.set_localized_status(error, true);
+            }
         }
         ui_kit::Action::None if !closed => {
             app.import_options = Some(ask);
@@ -347,7 +390,7 @@ mod tests {
         let none = Map::new();
         let step = Values::for_path("part.STEP", &[], &none).expect("STEP imports");
         let params: Vec<&str> = step.fields.iter().map(|f| f.param).collect();
-        assert_eq!(params, ["names", "split_to_files", "split_folder"], "the up axis stays with the stand-up offer");
+        assert_eq!(params, ["names", "split_to_files", "split_folder", "structure"], "the up axis stays with the stand-up offer");
         assert!(step.params().is_empty(), "untouched, the import is as before");
 
         let mut solids = Map::new();
@@ -370,6 +413,7 @@ mod tests {
             let v = Values::for_path(path, &[], &none).expect("imports");
             assert!(v.fields.iter().all(|f| f.param != "up"), "{path}: its up axis is the stand-up offer's");
             assert!(v.fields.iter().all(|f| f.param != "split_to_files"), "{path}: split is STEP only");
+            assert!(v.fields.iter().all(|f| f.param != "structure"), "{path}: structure is STEP split only");
         }
         let board = Values::for_path("b.kicad_pcb", &["components", "copper", "silkscreen", "holes", "color"], &none).unwrap();
         assert_eq!(board.fields.iter().map(|f| f.param).collect::<Vec<_>>(), ["thickness", "representation"], "`skip` leaves options out");
@@ -396,6 +440,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Hover help on STEP split rows is in the catalogs, so the tooltip is translated.
+    #[test]
+    fn step_import_options_have_translated_hover_help() {
+        crate::i18n::install();
+        let mut english = std::collections::HashSet::new();
+        solidcraft_ui_text::each_english_message(|_, text| {
+            english.insert(text.to_string());
+        });
+        for param in ["names", "split_to_files", "structure"] {
+            let help = super::option_hover_help(param);
+            assert!(help.is_some_and(|h| english.contains(h)), "{param} hover help missing from catalogs: {help:?}");
+        }
+        assert!(super::option_hover_help("split_folder").is_none(), "the folder row already hovers its hint");
     }
 
     #[test]

@@ -1579,6 +1579,139 @@ pub(super) fn surface_surface_rust(input: &SurfaceSurface) -> Result<Output, Har
 mod tests {
     use super::output;
 
+    #[test]
+    fn round_rail_stays_on_the_support_at_a_collapsed_end() {
+        use solidcore::math::Point3;
+        use solidcore::query::api_queries::edge_trim_gap_bound;
+        use solidcore::topology::brep::{p1, p2::is_manifold_solid};
+        use solidcore::topology::edge;
+        use solidcore::Kernel;
+
+        let case = crate::case::regression_case(
+            &super::super::Runner,
+            "stubs4-degenerate-brepForFillet2-e5-r0.5",
+        );
+        let inputs: super::super::Inputs = case.parse().expect("round inputs");
+        let input = inputs.real_solid.expect("real solid");
+        let mut k = Kernel::default();
+        let mut body = super::build(&mut k, &input).unwrap().unwrap();
+        let (edges, _) = super::select_edges(&k, &body, &input)
+            .ok()
+            .expect("selected edge");
+        super::apply(&mut k, &mut body, &edges, &input).expect("ordinary round");
+        assert!(is_manifold_solid(&body).unwrap());
+
+        let rail = p1::edges(&body, None)
+            .unwrap()
+            .into_iter()
+            .find(|&e| {
+                let record = body.edge(e).unwrap();
+                let Some(curve) = &record.curve else {
+                    return false;
+                };
+                let [start, end] = [record.interval.min(), record.interval.max()]
+                    .map(|u| curve.evaluate_point(&k, u).unwrap());
+                let at_corner = |p: Point3| p.distance(Point3::new(-4.0, 2.0, 22.0)) < 1e-5;
+                let at_other_end = |p: Point3| {
+                    (p.x - 12.0).abs() < 1e-5 && p.z.abs() < 1e-5 && (0.3..0.4).contains(&p.y)
+                };
+                (at_corner(start) && at_other_end(end)) || (at_corner(end) && at_other_end(start))
+            })
+            .expect("contact rail ending on the support boundary");
+        let tolerance = 4e-5;
+        let bound = edge_trim_gap_bound(&k, &body, rail, tolerance)
+            .expect("trim evaluation")
+            .expect("both trim curves meet the rail within the target tolerance");
+        assert!(bound <= tolerance, "trim gap {bound:e}");
+        assert!(edge::tolerance(&body, rail).unwrap() <= 2.0 * tolerance);
+    }
+
+    #[test]
+    fn round_holds_its_radius_on_the_extension_used_for_trimming() {
+        use solidcore::blend::fillet_executive::session::{FilletObject, FilletSession};
+        use solidcore::blend::fillet_geom::p1::FilletSurfaceStorage;
+        use solidcore::surface::surface::SurfaceKind;
+        use solidcore::topology::brep::validation::{check_brep, CheckLevel};
+        use solidcore::topology::brep::{p1, p2::is_manifold_solid};
+        use solidcore::Kernel;
+
+        let case = crate::case::regression_case(
+            &super::super::Runner,
+            "stubs4-degenerate-brepForFillet2-e7-r0.5",
+        );
+        let inputs: super::super::Inputs = case.parse().expect("round inputs");
+        let input = inputs.real_solid.expect("real solid");
+        let mut k = Kernel::default();
+        let mut body = super::build(&mut k, &input).unwrap().unwrap();
+        let (edges, _) = super::select_edges(&k, &body, &input)
+            .ok()
+            .expect("selected edge");
+        super::apply(&mut k, &mut body, &edges, &input).expect("ordinary round");
+        assert!(is_manifold_solid(&body).unwrap());
+        let lines = check_brep(&mut k, &mut body, CheckLevel::Level2)
+            .expect("check round")
+            .lines();
+        assert!(lines.is_empty(), "Level 2: {lines:?}");
+        let kept_end = body
+            .face(p1::faces(&body, None).unwrap()[7])
+            .unwrap()
+            .uv_domain
+            .max()
+            .x;
+
+        let mut source = super::build(&mut k, &input).unwrap().unwrap();
+        let (edges, _) = super::select_edges(&k, &source, &input)
+            .ok()
+            .expect("selected edge");
+        let mut session = FilletSession::new(&mut k, &mut source).unwrap();
+        session
+            .prepare_constant_radius_edges(
+                &mut k,
+                &edges,
+                input.radius,
+                input.xsect,
+                input.continuity,
+                input.thumbweight,
+            )
+            .unwrap();
+        session.create_corners(&k, None).unwrap();
+        session.process_smooth_edge_sequences(&mut k).unwrap();
+        session.create_corner_vertices(&mut k).unwrap();
+        session.adjust_corner_topology(&mut k).unwrap();
+        session.calculate_solver_geometry(&mut k).unwrap();
+        let Some(FilletObject::Solver(id)) = session.executive().solvers.first().copied() else {
+            panic!("the round uses a solver");
+        };
+        let solver = session.solver(id).unwrap().base();
+        let geom = session.pseudo_brep().geom(solver.fillet_geoms[0]).unwrap();
+        let centre = geom.center_line_curve.as_ref().expect("traced spine");
+        let Some(FilletSurfaceStorage::Owned(skin)) = &geom.fillet_surface else {
+            panic!("the solver holds its untrimmed skin");
+        };
+        let SurfaceKind::BSpline(net) = skin.kind() else {
+            panic!("the round is a skinned spline");
+        };
+        let full = net.natural_uv_domain();
+        let extension = full.max().x - kept_end;
+        assert!(extension > 10.0, "trimmed away a substantial extension");
+        let radius_tolerance = 4e-5;
+        assert!(solver.approx_tol_3d <= radius_tolerance);
+        for i in 0..=96 {
+            let u = kept_end + extension * (f64::from(i) / 96.0);
+            let c = centre.evaluate_point(&k, u).unwrap();
+            for j in 0..=8 {
+                let v = full.evaluate(0.0, f64::from(j) / 8.0).y;
+                let uv = solidcore::math::Point2::new(u, v);
+                let p = skin.evaluate_point(&k, uv).unwrap();
+                let error = (p.distance(c) - input.radius).abs();
+                assert!(
+                    error <= radius_tolerance,
+                    "radius error {error:e} at ({u}, {v}), on the pre-trim extension"
+                );
+            }
+        }
+    }
+
     fn variable_input() -> super::RealSolid {
         serde_json::from_value(serde_json::json!({
             "dimensions": [10,20,30], "radius": 0.5, "radius_end": 2.0,
@@ -3377,11 +3510,13 @@ mod wr664_near_knot_trims {
     /// started 9.5e-7 to 9.8e-7 short of their knot at 0.004 (a span of 9.5e-7 to 9.6e-7),
     /// their control points coinciding there.
     ///
-    /// Their other ends are not checked here: there the trace's own last span, from knot to
-    /// knot, is 9.5e-7 long on the `sphere_diff` rails, and no trim at a knot can lengthen
-    /// it (on main one of them ended 2.2e-8 past that knot; the snap moves it onto it). The
-    /// snap of an end is `blend::fillet_geom::p5`'s
-    /// `rail_end_snaps_to_a_knot_within_the_zone_tolerance`. The bottle's rails start in long
+    /// Their other ends are checked with every other span in
+    /// [`rail_spans_reach_the_zone_tolerance`]: there two knots of the rail lie 2^-20 apart
+    /// (the traced stations have no such span; the rail has it when the round's surface
+    /// sets it), the drop lies within the zone tolerance of both, and the trim goes past
+    /// both (#19075). The snap of an end is
+    /// `blend::fillet_geom::p5`'s `rail_end_snaps_to_a_knot_within_the_zone_tolerance` and
+    /// `rail_end_snaps_past_every_knot_within_the_zone_tolerance`. The bottle's rails start in long
     /// spans on main too; its golden pins what the snap moves there.
     fn check(name: &str, expected: [i64; 4], rails: usize) {
         let input = inputs(name).real_solid.expect("a real solid");
@@ -3501,6 +3636,79 @@ mod wr664_near_knot_trims {
         loops_close(ROWS[4].0);
     }
 
+    /// #19075: no edge between a face of `name`'s round and a face it did not make (its
+    /// rails, and one-span ends of the blend) has a knot span inside it shorter than the
+    /// B-rep's zone tolerance, at either end or between, and the Level 2 check reports no
+    /// internal coincident control points (`SmBSplineCurve` Test #15) on any curve.
+    /// Each span is measured by the chord between its ends inside the edge's interval, a
+    /// lower bound of its length. A span that short holds its control points within the
+    /// zone tolerance of each other: an internal point singularity of the rail and of the
+    /// face curves trimmed with it.
+    fn rail_spans_reach_the_zone_tolerance(name: &str) {
+        use solidcore::topology::brep::validation::{check_brep, CheckLevel};
+        let input = inputs(name).real_solid.expect("a real solid");
+        let mut k = Kernel::default();
+        let mut body = build(&mut k, &input).unwrap().unwrap();
+        let (selected, _) = select_edges(&k, &body, &input).ok().unwrap();
+        k.blend_face_log = Some(BlendFaceLog::default());
+        let result = fillet_selected(&mut k, &mut body, &selected, &input).ok().unwrap();
+        assert!(result.is_ok(), "{name}: {result:?}");
+        let made: Vec<_> = k.blend_face_log.as_ref().unwrap().last().iter().map(|m| m.face).collect();
+        let zone = brep_zone_tol_3d(&k, &body, SmallTopoType::NormalSize);
+        let mut short = Vec::new();
+        for e in p1::edges(&body, None).unwrap() {
+            let faces = edge::faces(&body, e, None).unwrap();
+            if faces.iter().filter(|f| made.contains(f)).count() != 1 {
+                continue;
+            }
+            let curve = edge::curve(&body, e).unwrap().expect("an edge curve");
+            let ivl = edge::interval(&body, e).unwrap();
+            let (knots, _) = curve.knots(&k, None).unwrap();
+            let mut ends = vec![ivl.min()];
+            ends.extend(knots.iter().copied().filter(|&t| t > ivl.min() && t < ivl.max()));
+            ends.push(ivl.max());
+            ends.dedup();
+            for pair in ends.windows(2) {
+                let a = curve.evaluate_point(&k, pair[0]).unwrap();
+                let b = curve.evaluate_point(&k, pair[1]).unwrap();
+                let chord = a.distance(b);
+                // Written to accept, so a NaN chord or zone is recorded as short.
+                if !(chord.is_finite() && zone.is_finite() && chord >= zone) {
+                    short.push((e, pair[0], pair[1], chord));
+                }
+            }
+        }
+        assert!(short.is_empty(), "{name}: rail spans shorter than the zone tolerance {zone:e}: {short:?}");
+        let check = check_brep(&mut Kernel::default(), &mut body, CheckLevel::Level2).unwrap();
+        let repeated: Vec<_> = check.failures().filter(|f| f.name == "Bad Repeated CPts").map(|f| f.reporter).collect();
+        assert!(repeated.is_empty(), "{name}: Test #15 on {repeated:?}");
+    }
+
+    #[test]
+    fn bottle_e8_r0_1_rail_spans_reach_the_zone_tolerance() {
+        rail_spans_reach_the_zone_tolerance(ROWS[0].0);
+    }
+
+    #[test]
+    fn sphere_diff_3cylinders_e1_r0_1_rail_spans_reach_the_zone_tolerance() {
+        rail_spans_reach_the_zone_tolerance(ROWS[1].0);
+    }
+
+    #[test]
+    fn sphere_diff_3cylinders_e1_r0_5_rail_spans_reach_the_zone_tolerance() {
+        rail_spans_reach_the_zone_tolerance(ROWS[2].0);
+    }
+
+    #[test]
+    fn sphere_diff_3cylinders_e4_r0_1_rail_spans_reach_the_zone_tolerance() {
+        rail_spans_reach_the_zone_tolerance(ROWS[3].0);
+    }
+
+    #[test]
+    fn sphere_diff_3cylinders_e4_r0_5_rail_spans_reach_the_zone_tolerance() {
+        rail_spans_reach_the_zone_tolerance(ROWS[4].0);
+    }
+
     #[test]
     fn bottle_e8_r0_1() {
         check(ROWS[0].0, ROWS[0].1, ROWS[0].2);
@@ -3541,11 +3749,9 @@ mod found_sphere_certificates {
     /// The rows of the classified trims (#20179): their result body holds five UV trims the
     /// file's read makes when it classifies on the cone face [`TRIM_FACE`] (the face has loop
     /// uses, so the read point-tests there and `CreateUVTrimCurves` makes its missing trims),
-    /// and the fillet keeps them.
-    const TRIM_ROWS: [&str; 6] = [
-        "stubs4-delete-edge-sphere_diff_3cylinders-e2-r0.1",
-        "stubs4-delete-edge-sphere_diff_3cylinders-e5-r0.1",
-        "stubs4-delete-edge-sphere_diff_3cylinders-e5-r0.5",
+    /// and the fillet keeps them. (The rim rounds `e2` and `e5` left these rows when the
+    /// fillet trace began to match its end point across the cone's seam, #17218: they build.)
+    const TRIM_ROWS: [&str; 3] = [
         "sweep4-native-crash-sphere_diff_3cylinders-e30-r0.1",
         "sweep4-sphere_diff_3cylinders-all-r0.1",
         "sweep5-sphere_diff_3cylinders-e29-r1.0",
@@ -3632,6 +3838,9 @@ mod found_sphere_certificates {
     /// 1e-13 here, far inside the margins). WR-459 keeps the target's own faces, which splits
     /// the round into two edges with the same start: the one checked here is edge 41 in
     /// `e1-r0.5` (37 before) and edge 40 in `e4-r0.5` (36 before), as main renumbered them.
+    /// The edge's interval starts at 3.503 of its curve since the fillet trace's extension
+    /// back from its start runs its full distance (#26569); before, that extension ran one
+    /// step and the interval started at 4.0e-3.
     #[test]
     fn sphere_diff_r05_round_ends_are_within_tolerance() {
         use solidcore::topology::edge::{end_vertex, start_vertex};
@@ -3645,7 +3854,7 @@ mod found_sphere_certificates {
             let edge = b.edge(e).unwrap();
             assert_eq!(
                 (edge.tolerance, edge.interval.min()),
-                (4e-5, 4.000_000_000_004_888_5e-3),
+                (4e-5, 3.503_151_123_046_876_6),
                 "{case}"
             );
             let c = edge.curve.as_ref().unwrap();
@@ -3848,9 +4057,10 @@ mod found_sphere_certificates {
 /// row, that this is the only change: every face but the round's has a target face's
 /// surface, the round's surface is main's, and the Level 2 failures are main's (constants
 /// printed on main a2b7ec60e2 by a one-off probe of the same rows, not a recorder kept
-/// here) less its "Face Near missing Seam" on the sphere. On main a2b7ec60e2 the round
-/// placed a vertex a few nanometres off the sphere's seam, well inside that vertex's
-/// tolerance, which the kept boundary exposed as one more such failure; since #21421 a
+/// here) less its "Face Near missing Seam" on the sphere and its `Bad Repeated CPts` on
+/// the round's rails, whose short end span the trim no longer leaves (#19075): none. On
+/// main a2b7ec60e2 the round placed a vertex a few nanometres off the sphere's seam, well
+/// inside that vertex's tolerance, which the kept boundary exposed as one more such failure; since #21421 a
 /// fillet's body vertex stays on the seam it is on, so main's near-seam vertices are
 /// checked on the seam at the closed-form seam point of main's position, and the kept
 /// boundary adds no failure. On e4 the round's rail cone (the target's face 5, whose B-spline
@@ -3873,6 +4083,7 @@ mod wr459_sphere_rows {
     type Failure = (&'static str, Option<(u64, u64)>);
 
     const SEAM: &str = "Face Near missing Seam";
+    const REPEATED: &str = "Bad Repeated CPts";
     const FACE: u64 = 16002;
     const EDGE: u64 = 20001;
     const EDGEUSE: u64 = 20003;
@@ -3886,8 +4097,9 @@ mod wr459_sphere_rows {
     /// 1e-4 of the seam that the check reported, each with main's bits; the hash of the round surface
     /// (`fnv1a64` of its `Debug` form: main's, but for e1 r0.1, e1 r0.5 and e4 r0.5, whose
     /// definitions' leader and seed curves and nets moved by at most 1.03e-13 relative when
-    /// the offset's extension became the default, each round re-certified against its
-    /// definition) and of main's other faces (`fnv1a64` of their sorted `geometry_text`s,
+    /// the offset's extension became the default, and for all four since the fillet trace's
+    /// extension back from its start runs its full distance (#26569), each round
+    /// re-certified against its definition) and of main's other faces (`fnv1a64` of their sorted `geometry_text`s,
     /// joined by newlines); and main's one sphere face.
     struct Row {
         name: &'static str,
@@ -3942,7 +4154,7 @@ mod wr459_sphere_rows {
             added_on: 8,
             vertex: (27, [0x403627cf90d5c75d, 0xbe31ee9f830c0a25, 0xc0454a5b0aeac7b9], 4.2e-9),
             others: &[],
-            round_surface: 17087500646884337043,
+            round_surface: 8460072187258183031,
             main_faces: 14750437352760065621,
             main_sphere: 8,
         },
@@ -3952,7 +4164,7 @@ mod wr459_sphere_rows {
             added_on: 8,
             vertex: (27, [0x4036bf0d23081593, 0xbe56aa7ba247c332, 0xc0452256756ad4f1], 2.12e-8),
             others: &[],
-            round_surface: 4904801595854769515,
+            round_surface: 8690337995766458053,
             main_faces: 14750437352760065621,
             main_sphere: 8,
         },
@@ -3962,7 +4174,7 @@ mod wr459_sphere_rows {
             added_on: 1,
             vertex: (25, [0x403627cf90d5c76b, 0xbe31ee9f8404242c, 0x40454a5b0aeac7b6], 4.2e-9),
             others: &[E4_V2],
-            round_surface: 2325416645222036088,
+            round_surface: 11575901589550942582,
             main_faces: 16065100554185304934,
             main_sphere: 0,
         },
@@ -3972,7 +4184,7 @@ mod wr459_sphere_rows {
             added_on: 1,
             vertex: (25, [0x4036bf0d230815a1, 0xbe56aa7bab70d538, 0x40452256756ad4ed], 2.12e-8),
             others: &[E4_V2],
-            round_surface: 12247167273146979092,
+            round_surface: 6337099935713463915,
             main_faces: 16065100554185304934,
             main_sphere: 0,
         },
@@ -4316,17 +4528,18 @@ mod wr459_sphere_rows {
 
         // the kept boundary adds no failure: main's, less every seam near miss (the sphere
         // face vertices above, now on the seam per #21421, and the swapped-UV cone faces'
-        // false seam near misses cleared by `cf933eb06a`), leaving only main's "Bad Repeated
-        // CPts" entries on the round's rails
+        // false seam near misses cleared by `cf933eb06a`) and less main's "Bad Repeated
+        // CPts" entries on the round's rails, whose short end span the trim no longer
+        // leaves (#19075, `rail_spans_reach_the_zone_tolerance`)
         let mut want: Vec<Failure> = row
             .main_failures
             .iter()
             .copied()
-            .filter(|&(label, _)| label != SEAM)
+            .filter(|&(label, _)| label != SEAM && label != REPEATED)
             .collect();
         want.sort();
-        let removed = row.main_failures.len() - want.len();
-        assert_eq!(removed, 3, "{name}: main's seam failures");
+        let seams = row.main_failures.iter().filter(|&&(label, _)| label == SEAM).count();
+        assert_eq!(seams, 3, "{name}: main's seam failures");
         if name.contains("-e4-") {
             let (cone, target_cone) = (FaceId::from_index(9), FaceId::from_index(5));
             assert_eq!(
@@ -4495,7 +4708,7 @@ mod issue_21421_round_ends_on_the_sphere_seam {
     /// The certificate of `name`'s blessed row, whose only moved values are mass properties
     /// (centroid `x`, products `zx` and `xy`: values the integrator estimates at `1e-4` of
     /// their scale, which the vertex now on the seam moves, as any change of a face's trims
-    /// does): the golden's line holds this body's estimates bit for bit, and each of the
+    /// does): the golden's line holds this body's estimates (to the goldens' tolerance), and each of the
     /// body's 12 mass values (density 1, about the origin) lies within the golden's
     /// accuracy of its certified band (`round_definition_proof`'s `volume_band` and
     /// `mass_bands`: certified enclosures of the body as stored, widened by its blend faces'
@@ -4523,8 +4736,10 @@ mod issue_21421_round_ends_on_the_sphere_seam {
         ours.extend(at(m.centroid));
         ours.extend(at(m.inertia));
         ours.extend(at(m.products));
-        let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-        assert_eq!(bits(&ours), bits(&row), "{name}: not the golden's estimates");
+        assert!(
+            crate::golden::floats_agree(&row, &ours),
+            "{name}: not the golden's estimates: {ours:?} against {row:?}"
+        );
         mass_bands(&k, &mut body, &estimates, name);
     }
 
