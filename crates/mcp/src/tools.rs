@@ -1179,7 +1179,7 @@ fn execute(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -> Value 
     match dispatch(b, "execute", a) {
         Ok(mut v) => {
             if let Some(before) = &before {
-                let d = crate::step_delta::delta(b, before, &v);
+                let d = crate::step_delta::delta(b, str_arg(a, "command").unwrap_or_default(), before, &v);
                 if !v.is_object() {
                     v = json!({"result": v});
                 }

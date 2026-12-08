@@ -207,10 +207,17 @@ fn total_volume(bodies: &BTreeMap<String, Figures>) -> f64 {
     bodies.values().filter(|f| f.error.is_none()).filter_map(|f| f.volume).filter(|v| v.is_finite()).sum()
 }
 
+/// Whether `note` in `command`'s reply names or holds a note (`note.add`, `drawing.note.add`,
+/// `markup.*`) rather than telling the caller something about the command.
+fn note_is_content(command: &str) -> bool {
+    command.starts_with("markup.") || command.split('.').any(|part| part == "note")
+}
+
 /// The command's own warnings: `warning`, `note` and `notice.message` of its reply.
-fn reply_warnings(reply: &Value) -> Vec<String> {
+fn reply_warnings(command: &str, reply: &Value) -> Vec<String> {
     let mut out = Vec::new();
-    for v in [&reply["warning"], &reply["note"], &reply["notice"]["message"]] {
+    let note = if note_is_content(command) { &Value::Null } else { &reply["note"] };
+    for v in [&reply["warning"], note, &reply["notice"]["message"]] {
         if let Some(s) = v.as_str().filter(|s| !s.is_empty()) {
             out.push(s.to_string());
         }
@@ -222,11 +229,11 @@ fn reply_warnings(reply: &Value) -> Vec<String> {
 }
 
 /// The delta between `before` and the design as it is now, for a command whose reply is `reply`.
-pub(crate) fn delta(b: &mut dyn Backend, before: &Snapshot, reply: &Value) -> Value {
+pub(crate) fn delta(b: &mut dyn Backend, command: &str, before: &Snapshot, reply: &Value) -> Value {
     let after = Snapshot::take(b);
     let mut unavailable = Vec::new();
     let mut problems: Vec<String> = Vec::new();
-    let mut warnings = reply_warnings(reply);
+    let mut warnings = reply_warnings(command, reply);
     let mut out = Map::new();
     match (&before.bodies, &after.bodies) {
         (Ok(old), Ok(new)) => {
@@ -268,6 +275,9 @@ pub(crate) fn delta(b: &mut dyn Backend, before: &Snapshot, reply: &Value) -> Va
         }
         (Err(e), _) | (_, Err(e)) => unavailable.push(format!("bodies: {e}")),
     }
+    if !(before.failures.is_read() && after.failures.is_read()) {
+        unavailable.push("features: the timeline could not be read, so a feature this step broke would go unseen".to_string());
+    }
     for f in before.failures.newly_failing(&after.failures) {
         let name = f["name"].as_str().unwrap_or("a feature");
         let error = f["error"].as_str().unwrap_or("it fails");
@@ -280,4 +290,18 @@ pub(crate) fn delta(b: &mut dyn Backend, before: &Snapshot, reply: &Value) -> Va
         out.insert("unavailable".into(), json!(unavailable));
     }
     Value::Object(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A note's id or text in `note` is what the command made, not a warning about it.
+    #[test]
+    fn a_note_command_s_note_is_not_a_warning() {
+        let reply = json!({"note": "n:3f", "warning": "w"});
+        assert_eq!(reply_warnings("drawing.note.add", &reply), ["w"]);
+        assert_eq!(reply_warnings("markup.add", &json!({"note": "fix the hole"})), Vec::<String>::new());
+        assert_eq!(reply_warnings("solid.hole", &json!({"note": "measured from the entry face"})), ["measured from the entry face"]);
+    }
 }
