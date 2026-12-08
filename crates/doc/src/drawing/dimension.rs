@@ -295,13 +295,19 @@ pub enum ModelDimension {
     Sketch { sketch: u64, constraint: String },
     /// A feature's parameter: the feature and the parameter's label (`Distance`).
     Feature { feature: u64, param: String },
+    /// A dimension on an annotation plane of the model (RFC 0025 S2): the plane and the
+    /// constraint's own id. Its tolerance is the model dimension's, read on every resolve, so an
+    /// edit on either side is the same edit; the drawing keeps only where it sits.
+    Annotation { plane: u64, constraint: String },
 }
 
 impl ModelDimension {
     /// The constraint id or the parameter label.
     pub fn name(&self) -> &str {
         match self {
-            ModelDimension::Sketch { constraint: name, .. } | ModelDimension::Feature { param: name, .. } => name,
+            ModelDimension::Sketch { constraint: name, .. }
+            | ModelDimension::Feature { param: name, .. }
+            | ModelDimension::Annotation { constraint: name, .. } => name,
         }
     }
 }
@@ -1589,6 +1595,21 @@ impl<'a> Lookup<'a> {
     }
 
     fn resolve(&mut self, d: &Dimension, basis: &Plane, units: &str, format: LengthFormat) -> Resolved {
+        // A model annotation's dimension shows the model's tolerance, never one of its own.
+        let from_annotation;
+        let d = match &d.from_model {
+            Some(ModelDimension::Annotation { plane, constraint }) => {
+                let tolerance = self
+                    .doc
+                    .annotations
+                    .plane(*plane)
+                    .and_then(|p| p.sketch.constraints.iter().find(|c| &c.id == constraint))
+                    .and_then(|c| c.tolerance.clone());
+                from_annotation = Dimension { tolerance, ..d.clone() };
+                &from_annotation
+            }
+            _ => d,
+        };
         let (status, found) = match self.measure(d, basis) {
             // A text that shows the measured number follows the model, as a plain dimension does:
             // only one that hides the number is typed over it.

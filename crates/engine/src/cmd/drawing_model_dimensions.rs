@@ -20,7 +20,7 @@ use solidcraft_doc::drawing::dimension::{CornerPick, Dimension, DimensionKind, E
 use solidcraft_doc::drawing::measure::{LinearDirection, Reading};
 use solidcraft_doc::{Feature, FeatureKind, ModelState, SolvedSketch, ids, naming};
 use solidcraft_geom::prelude::*;
-use solidcraft_sketch::{Constraint, ConstraintKind, CurveKind};
+use solidcraft_sketch::{Constraint, ConstraintKind, CurveKind, LinkSource};
 
 use super::CommandSpec;
 use super::drawing_dimension::{NewDimension, Refused, placed};
@@ -36,6 +36,9 @@ const CONTRACT: TypedContract<FromModelParams> = TypedContract::new();
 const AGREES: f64 = 1e-6;
 /// How near the sketch's normal is to the view's for the view to see the sketch face on.
 const FACE_ON: f64 = 1e-9;
+/// How near an annotation plane's normal is to the view's for the view to bring its dimensions
+/// in: within a degree, as a standard view (RFC 0025 §7).
+const FACING_COS: f64 = 0.999_847_695_156_391_2;
 /// Where a whole circle is picked, in radians from its sketch's x: off the quarter turns, where a
 /// circle's side face may have its seam.
 const ON_CIRCLE: f64 = 1.0;
@@ -56,7 +59,9 @@ pub static COMMANDS: &[CommandSpec] =
              narrow together → {added: [{dimension, from}], skipped: [{from, reason, why, shown_as?}]}, in timeline order, then the \
              sketch's own order: the model's own dimensions brought into the view as dimensions of the drawing, each placed where \
              drawing.dimension.add places one (they can overlap: nothing is laid out). from is {kind: sketch, sketch, constraint} or \
-             {kind: feature, feature, param}. A sketch's Length, Distance, DistanceX, DistanceY, Radius, Diameter and Angle come in on a \
+             {kind: feature, feature, param} or {kind: annotation, plane, constraint}. A model annotation plane's Length, Ø, R and distances between \
+             projected corners come in, without filters or with body, on a view facing the plane within 1°, picked where their model edges and \
+             corners are, showing the model dimension's tolerance. A sketch's Length, Distance, DistanceX, DistanceY, Radius, Diameter and Angle come in on a \
              view that sees the sketch face on, found at the sketch's points on the model; an extrude's Distance comes in as the \
              distance between its two caps, a box's Length, Width and Height as the distance between its two faces along x, y or z, a \
              fillet's Radius and a hole's Diameter as the radial dimension of a circular edge of that size on a face it made. Each is kept only when it reads the model dimension's value. reason is one \
@@ -198,7 +203,14 @@ fn candidates(s: &Session, request: &FromModelParams, basis: &Plane) -> Result<V
             let solved = state.sketch(f.id);
             let constraints = solved.map_or(&drawn.constraints, |ss| &ss.sketch.constraints);
             for c in constraints.iter().filter(|c| c.kind.is_dimension()) {
-                let from = ModelSource { kind: SourceKind::Sketch, sketch: Some(f.id), constraint: Some(c.id.clone()), feature: None, param: None };
+                let from = ModelSource {
+                    kind: SourceKind::Sketch,
+                    sketch: Some(f.id),
+                    plane: None,
+                    constraint: Some(c.id.clone()),
+                    feature: None,
+                    param: None,
+                };
                 let plan = match solved {
                     _ if f.component != 0 => Err(in_component()),
                     Some(ss) => sketch_measure(s, ss, c, basis),
@@ -217,7 +229,14 @@ fn candidates(s: &Session, request: &FromModelParams, basis: &Plane) -> Result<V
                 .into_iter()
                 .filter(|(_, _, kind)| matches!(kind, solidcraft_doc::expr::Kind::Length | solidcraft_doc::expr::Kind::Angle));
             for (label, _, _) in lengths {
-                let from = ModelSource { kind: SourceKind::Feature, sketch: None, constraint: None, feature: Some(f.id), param: Some(label.into()) };
+                let from = ModelSource {
+                    kind: SourceKind::Feature,
+                    sketch: None,
+                    plane: None,
+                    constraint: None,
+                    feature: Some(f.id),
+                    param: Some(label.into()),
+                };
                 let plan = match &f.kind {
                     _ if f.component != 0 => Err(in_component()),
                     FeatureKind::Extrude { .. } if label == EXTRUDE_DISTANCE => extrude_distance(s, &state, f),
@@ -230,7 +249,116 @@ fn candidates(s: &Session, request: &FromModelParams, basis: &Plane) -> Result<V
             }
         }
     }
+    // The model's annotation planes' dimensions, after the features' (RFC 0025 S2): only without a
+    // sketch or feature filter, and with a body filter only those measuring that body.
+    if sketch.is_none() && feature.is_none() {
+        for plane in &s.doc.annotations.planes {
+            let now = super::annotation::plane_now(s, plane);
+            let frame = s.doc.annotation_plane_frame(&s.doc.param_values().0, &state, plane);
+            for c in now.sketch.constraints.iter().filter(|c| c.kind.is_dimension()) {
+                if let Some(body) = &request.body
+                    && !link_bodies(&now.sketch, c).iter().any(|b| b == body)
+                {
+                    continue;
+                }
+                let from = ModelSource {
+                    kind: SourceKind::Annotation,
+                    sketch: None,
+                    plane: Some(plane.id),
+                    constraint: Some(c.id.clone()),
+                    feature: None,
+                    param: None,
+                };
+                let plan = match &frame {
+                    _ if plane.component != 0 => Err(in_component()),
+                    _ if now.is_lost(&c.id) => Err((SkipReason::NotFound, "what it measures is lost on the model".into())),
+                    Ok(frame) => annotation_measure(s, frame, &now.sketch, c, basis),
+                    Err(e) => Err((SkipReason::NotFound, format!("its plane isn't found: {e}"))),
+                };
+                out.push(Candidate { from, model: ModelDimension::Annotation { plane: plane.id, constraint: c.id.clone() }, plan });
+            }
+        }
+    }
     Ok(out)
+}
+
+/// The model points dimension `c` of an annotation plane's `sketch` was projected from, by the
+/// links of its points and curves: where each link found its body edge, corner or face.
+fn link_points<'a>(sketch: &'a solidcraft_sketch::Sketch, c: &Constraint) -> (Vec<Option<&'a LinkSource>>, Vec<Option<&'a LinkSource>>) {
+    let link = |id: Option<&str>| id.and_then(|id| sketch.links.iter().find(|l| l.id == id)).map(|l| &l.source);
+    let (points, curves) = c.kind.indices();
+    let points = points.iter().map(|i| link(sketch.points.get(*i).and_then(|p| p.link.as_deref()))).collect();
+    let curves = curves.iter().map(|i| link(sketch.curves.get(*i).and_then(|cu| cu.link.as_deref()))).collect();
+    (points, curves)
+}
+
+/// The bodies dimension `c` of an annotation plane's sketch measures.
+fn link_bodies(sketch: &solidcraft_sketch::Sketch, c: &Constraint) -> Vec<String> {
+    let (points, curves) = link_points(sketch, c);
+    points
+        .into_iter()
+        .chain(curves)
+        .flatten()
+        .filter_map(|source| match source {
+            LinkSource::Edge { body, .. } | LinkSource::Face { body, .. } | LinkSource::Vertex { body, .. } => Some(body.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// How dimension `c` of an annotation plane's `sketch`, on its plane `frame`, becomes a drawing
+/// dimension on a view looking along `basis`: the plane faces the view within a degree, and the
+/// model edges and corners its links were projected from are picked where they found them.
+fn annotation_measure(
+    s: &Session,
+    frame: &Plane,
+    sketch: &solidcraft_sketch::Sketch,
+    c: &Constraint,
+    basis: &Plane,
+) -> std::result::Result<Measure, (SkipReason, String)> {
+    if solidcraft_kernel::direction_cosine(frame.normal().into(), basis.normal().into()).is_none_or(|c| c.abs() < FACING_COS) {
+        return Err((SkipReason::NotFaceOn, "the view doesn't look along the annotation plane's normal".into()));
+    }
+    let not_supported = || (SkipReason::NotSupported, "not supported yet: this kind of annotation plane dimension".to_string());
+    let lost = |what: &str| (SkipReason::NotFound, format!("{what} isn't projected from a model edge or corner"));
+    let (doc, model) = (&s.doc, &s.model);
+    let (points, curves) = link_points(sketch, c);
+    let edge = |source: Option<&LinkSource>| match source {
+        Some(LinkSource::Edge { at, .. }) => doc.edge_reference(model, &EdgePick::Point(*at), &[]).map_err(|e| (SkipReason::NotFound, e.to_string())),
+        _ => Err(lost("its curve")),
+    };
+    let corner = |source: Option<&LinkSource>| match source {
+        Some(LinkSource::Vertex { at, .. }) => {
+            doc.corner_reference(model, &CornerPick::Point(*at), &[]).map_err(|e| (SkipReason::NotFound, e.to_string()))
+        }
+        _ => Err(lost("its point")),
+    };
+    let length = |kind, expected: f64| Ok(Measure { kind, expected: expected.abs(), angle: false });
+    match &c.kind {
+        ConstraintKind::Length { value, .. } => length(
+            DimensionKind::Length {
+                edge: edge(curves.first().copied().flatten())?,
+                direction: LinearDirection::Aligned,
+                reading: Reading::Projected,
+            },
+            *value,
+        ),
+        ConstraintKind::Radius { value, .. } | ConstraintKind::Diameter { value, .. } => {
+            let diameter = matches!(c.kind, ConstraintKind::Diameter { .. });
+            length(DimensionKind::Radial { edge: edge(curves.first().copied().flatten())?, diameter }, *value)
+        }
+        ConstraintKind::Distance { value, .. } | ConstraintKind::DistanceX { value, .. } | ConstraintKind::DistanceY { value, .. } => {
+            let [Some(p), Some(q)] = [points.first().copied().flatten(), points.get(1).copied().flatten()] else { return Err(lost("an end")) };
+            let (a, b) = (corner(Some(p))?, corner(Some(q))?);
+            let direction = match c.kind {
+                ConstraintKind::DistanceX { .. } => along(frame.x, basis),
+                ConstraintKind::DistanceY { .. } => along(frame.y, basis),
+                _ => LinearDirection::Aligned,
+            };
+            length(DimensionKind::Linear { a, b, direction, reading: Reading::Projected }, *value)
+        }
+        _ => Err(not_supported()),
+    }
 }
 
 fn in_component() -> (SkipReason, String) {
