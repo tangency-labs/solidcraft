@@ -377,11 +377,11 @@ fn face_name_match(b: &ModelBody, names: &crate::history_names::Names, f: usize,
 
 /// Faces of `b` sharing a B-rep edge with `face` (other than `face` itself), as `(other_face, edge)`.
 fn adjacent_faces(b: &ModelBody, face: usize) -> Vec<(usize, usize)> {
-    let record = b.body.record();
+    let topology = b.body.topology();
     let mut out = Vec::new();
     for edge in solidcraft_kernel::face_edge_indices(&b.body, face) {
-        let Some(e) = record.edges.get(edge) else { continue };
-        for u in &e.uses {
+        let Some(uses) = topology.edge_uses(edge) else { continue };
+        for u in uses {
             let other = u.face as usize;
             if other != face {
                 out.push((other, edge));
@@ -625,7 +625,7 @@ fn end_named(b: &ModelBody, face: usize, own: &RoundFace, name: &str) -> Option<
 fn alignment_face<'a>(doc: &Document, st: &'a ModelState, component: u64, name: &str) -> Result<(&'a ModelBody, usize)> {
     let mut found = None;
     for body in component_bodies(doc, st, component) {
-        for index in 0..body.body.record().faces.len() {
+        for index in 0..body.body.topology().face_count() {
             if crate::naming::face_has_name(body, index, name) {
                 if !crate::naming::face_name_exact(body, index) {
                     return Err(DocError::Invalid("alignment needs an exact persistent face identity".into()));
@@ -659,13 +659,12 @@ fn alignment_edge<'a>(doc: &Document, st: &'a ModelState, component: u64, name: 
         faces.push(face);
     }
     let body = owning.ok_or_else(|| DocError::Invalid("alignment edge has no incident face".into()))?;
-    let mut found = body.body.record().edges.iter().enumerate().filter(|(_, e)| {
-        let mut uses: Vec<_> = e.uses.iter().map(|u| u.face as usize).collect();
-        uses.sort_unstable();
-        uses.dedup();
+    let topology = body.body.topology();
+    let mut found = (0..topology.edge_count()).filter(|&e| {
+        let uses = topology.edge_faces(e);
         uses.len() == faces.len() && faces.iter().all(|f| uses.contains(f))
     });
-    let (edge, _) = found.next().ok_or_else(|| DocError::Invalid("alignment edge no longer exists".into()))?;
+    let edge = found.next().ok_or_else(|| DocError::Invalid("alignment edge no longer exists".into()))?;
     if found.next().is_some() {
         return Err(DocError::Invalid("alignment edge identity is ambiguous".into()));
     }
@@ -694,7 +693,7 @@ pub(super) fn alignment_direction(doc: &Document, st: &ModelState, reference: &s
             let ends = solidcraft_kernel::face_edge_indices(&body.body, end);
             let mut shared = solidcraft_kernel::face_edge_indices(&body.body, face).into_iter().filter(|e| {
                 ends.contains(e)
-                    && body.body.record().edges.get(*e).is_some_and(|e| matches!(e.curve, solidcraft_kernel::api::record::brep::Curve::Circle { .. }))
+                    && body.body.edge_exact(*e).is_some_and(|e| matches!(e.curve, solidcraft_kernel::api::record::brep::Curve::Circle { .. }))
             });
             let edge = shared.next().ok_or_else(|| bad("alignment circle rim no longer exists"))?;
             if shared.next().is_some() {
@@ -706,8 +705,8 @@ pub(super) fn alignment_direction(doc: &Document, st: &ModelState, reference: &s
         }
         AlignmentRef::Edge { name } => {
             let (body, edge) = alignment_edge(doc, st, component, name)?;
-            let direction = match body.body.record().edges.get(edge).map(|e| &e.curve) {
-                Some(solidcraft_kernel::api::record::brep::Curve::Line { start, end }) => Vec3::from(*end) - Vec3::from(*start),
+            let direction = match body.body.edge_exact(edge).map(|e| e.curve) {
+                Some(solidcraft_kernel::api::record::brep::Curve::Line { start, end }) => Vec3::from(end) - Vec3::from(start),
                 Some(solidcraft_kernel::api::record::brep::Curve::Circle { .. }) => {
                     let c = solidcraft_kernel::edge_circle(&body.body, edge).ok_or_else(|| bad("alignment circle is unavailable"))?;
                     *c.axis
