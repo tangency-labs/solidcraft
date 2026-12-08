@@ -7163,7 +7163,7 @@ impl Document {
 
     /// Rename body `old` to `new` where the design keeps things by body name outside its
     /// features: materials, print faces, appearances, plastic rules, configuration columns, offsets, components and the
-    /// browser's groups and order. (The features are the rename command's to change.)
+    /// browser's groups and order, and drawing references. (The features are the rename command's to change.)
     ///
     /// A name the design numbered (`Body1`) is not used again after the rename: the design's
     /// counter starts over at every evaluation, so without this a design that is evaluated
@@ -7172,6 +7172,9 @@ impl Document {
     /// that has not been through a command since then. `new` may be a reserved name: a rename
     /// is deliberate, and the body then has what the design keeps under it.
     pub fn rename_body_keys(&mut self, old: &str, new: &str) {
+        for drawing in &mut self.drawings {
+            std::sync::Arc::make_mut(drawing).rename_body(old, new);
+        }
         if is_counted_body_name(old) {
             self.reserved_body_names.insert(old.to_string());
         }

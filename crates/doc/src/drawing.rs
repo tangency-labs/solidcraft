@@ -1404,3 +1404,122 @@ impl crate::Document {
 #[cfg(test)]
 #[path = "drawing_tests.rs"]
 mod tests;
+
+impl Drawing {
+    /// Follow a body rename in every saved model reference, including closed drawings.
+    pub(crate) fn rename_body(&mut self, old: &str, new: &str) {
+        use dimension::{DimensionKind as K, ModelLine, ModelPoint};
+        use note::{Anchor, Branch};
+        fn name(body: &mut String, old: &str, new: &str) {
+            if body == old {
+                *body = new.to_string();
+            }
+        }
+        fn point(p: &mut ModelPoint, old: &str, new: &str) {
+            match p {
+                ModelPoint::Body(p) => name(&mut p.body, old, new),
+                ModelPoint::Intersection(p) => {
+                    for line in [&mut p.intersection.a, &mut p.intersection.b] {
+                        match line {
+                            ModelLine::Edge(e) => name(&mut e.body, old, new),
+                            ModelLine::Axis(f) => name(&mut f.body, old, new),
+                        }
+                    }
+                }
+            }
+        }
+        fn anchor(a: &mut Anchor, old: &str, new: &str) {
+            match a {
+                Anchor::Edge { edge, .. } => name(&mut edge.body, old, new),
+                Anchor::Corner { point: p, .. } => point(p, old, new),
+                Anchor::Sheet(_) | Anchor::View(_) => {}
+            }
+        }
+        fn controls(c: &mut gdt::Controls, old: &str, new: &str) {
+            match c {
+                gdt::Controls::Edge { edge, .. } => name(&mut edge.body, old, new),
+                gdt::Controls::Face { face, .. } => name(&mut face.body, old, new),
+                gdt::Controls::Dimension(_) => {}
+            }
+        }
+        for view in &mut self.views {
+            let v = Arc::make_mut(view);
+            if let view::ViewKind::Flat { body, .. } = &mut v.kind {
+                name(body, old, new);
+            }
+            if let Some(hidden) = &mut v.settings.hide_bodies {
+                for b in Arc::make_mut(hidden) {
+                    name(&mut b.body, old, new);
+                }
+            }
+            if let Some(marks) = &mut v.centre_marks {
+                for e in &mut marks.exclude {
+                    name(&mut e.body, old, new);
+                }
+            }
+        }
+        for d in &mut self.dimensions {
+            match &mut Arc::make_mut(d).kind {
+                K::Linear { a, b, .. } => {
+                    point(a, old, new);
+                    point(b, old, new);
+                }
+                K::Length { edge, .. } | K::Radial { edge, .. } => name(&mut edge.body, old, new),
+                K::Angle { a, b, .. } => {
+                    name(&mut a.body, old, new);
+                    name(&mut b.body, old, new);
+                }
+                K::Chain { points, .. } => {
+                    for p in points {
+                        point(p, old, new);
+                    }
+                }
+                K::Baseline { origin, targets, .. } | K::Ordinate { origin, targets, .. } => {
+                    point(origin, old, new);
+                    for p in targets {
+                        point(p, old, new);
+                    }
+                }
+                K::Cylinder { face } | K::Sphere { face } | K::Cone { face } => name(&mut face.body, old, new),
+                K::Faces { a, b, .. } => {
+                    name(&mut a.body, old, new);
+                    name(&mut b.body, old, new);
+                }
+                K::Silhouettes { a, b, .. } => {
+                    name(&mut a.face.body, old, new);
+                    name(&mut b.face.body, old, new);
+                }
+            }
+        }
+        for b in self.balloons.iter_mut() {
+            name(&mut Arc::make_mut(b).edge.body, old, new);
+        }
+        for m in self.centre_marks.iter_mut() {
+            name(&mut Arc::make_mut(m).edge.body, old, new);
+        }
+        for l in self.centre_lines.iter_mut() {
+            let l = Arc::make_mut(l);
+            point(&mut l.a, old, new);
+            point(&mut l.b, old, new);
+        }
+        for n in self.notes.iter_mut() {
+            let n = Arc::make_mut(n);
+            anchor(&mut n.anchor, old, new);
+            for b in &mut n.branches {
+                match b {
+                    Branch::Edge(e) => name(&mut e.body, old, new),
+                    Branch::Corner(p) => point(p, old, new),
+                }
+            }
+        }
+        for s in self.placed_symbols.iter_mut() {
+            anchor(&mut Arc::make_mut(s).anchor, old, new);
+        }
+        for f in self.feature_frames.iter_mut() {
+            controls(&mut Arc::make_mut(f).controls, old, new);
+        }
+        for d in self.datum_features.iter_mut() {
+            controls(&mut Arc::make_mut(d).controls, old, new);
+        }
+    }
+}
