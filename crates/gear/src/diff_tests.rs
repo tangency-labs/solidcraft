@@ -104,6 +104,24 @@ fn every_mesh_is_proved() {
         ("torsen A", spec(Diff { drive: DriveKind::None, ..Diff::defaults_for(Style::TorsenA) })),
     ] {
         let p = plan(&s).unwrap_or_else(|e| panic!("{label}: {e}"));
+        // Every mesh the set must have is there (a missing one would leave the rest passing).
+        let (n, torsen) = match label {
+            "open 4 pinions" => (4, false),
+            "torsen B" | "torsen B backlash" => (3, true),
+            "torsen A" => (2, true),
+            _ => (2, false),
+        };
+        let want: Vec<String> = (1..=n)
+            .flat_map(|k| {
+                if torsen {
+                    vec![format!("side gear A / element {k}a"), format!("element {k}a / element {k}b"), format!("element {k}b / side gear B")]
+                } else {
+                    vec![format!("side gear A / pinion {k}"), format!("pinion {k} / side gear B")]
+                }
+            })
+            .collect();
+        let got: Vec<String> = p.meshes3d.iter().map(|mp| mp.labels.clone().unwrap_or_default().join(" / ")).collect();
+        assert_eq!(got, want, "{label}");
         let m = s.diff.module;
         for mp in &p.meshes3d {
             let MeshPair3 { bodies: Some([a, b]), ratio, period, gap, labels, .. } = mp else { panic!("{label}: mesh without bodies") };
@@ -346,6 +364,11 @@ fn each_part_alone_builds_its_bodies() {
     // An integral ring without its case is built as a separate ring.
     let r = plan(&spec(Diff { mount: Mount::Integral, parts: Parts { ring: true, ..none.clone() }, ..Diff::defaults_for(Style::Open) })).unwrap();
     assert_eq!(names(&r), vec!["Ring gear z41"]);
+    // The same when `only` leaves the case out: the drive keeps its ring and its mesh.
+    let helical = Diff { mount: Mount::Integral, drive: DriveKind::Helical, ..Diff::defaults_for(Style::Open) };
+    let o = plan(&Spec { only: 3, ..spec(helical) }).unwrap();
+    assert!(names(&o).iter().any(|n| n.starts_with("Ring gear")), "{:?}", names(&o));
+    assert!(!o.meshes3d.is_empty() || !o.meshes.is_empty(), "the drive mesh dropped out");
     // Nothing at all is refused; the keep-out body comes whatever is built.
     assert!(plan(&spec(Diff { parts: none.clone(), ..Diff::defaults_for(Style::Open) })).is_err());
     let k = plan(&spec(Diff { keep_out: true, parts: Parts { case: true, ..none }, ..Diff::defaults_for(Style::Open) })).unwrap();
@@ -438,6 +461,34 @@ fn case_envelope_bands_stay_bounded() {
 }
 
 #[test]
+fn a_torsen_a_bias_goal_is_refused_not_ignored() {
+    let base = Spec::defaults_for(Kind::Differential);
+    let goal = Goal { style: Style::TorsenA, drive: DriveKind::None, axle_diameter: 16.0, ..Goal::default() };
+    solve(&goal, &base).unwrap_or_else(|e| panic!("{e}"));
+    let e = solve(&Goal { bias: 2.0, ..goal }, &base).unwrap_err();
+    assert!(e.contains("type A"), "{e}");
+}
+
+#[test]
+fn case_envelope_bands_take_the_most_within_reach() {
+    // Each band the most of the bands within reach of it, as a scan of every window gives.
+    let pts: Vec<(f64, f64)> = (0..40).map(|i| (f64::from(i) * 0.37, f64::from((i * 7) % 11))).collect();
+    let (dz, reach) = (0.25, 0.8);
+    let b = crate::diff::bands(&pts, dz, reach, 0.5);
+    let w = (reach / dz).ceil() as usize;
+    let lo = pts[0].0 - reach;
+    let mut own = vec![0.0f64; b.len()];
+    for (z, r) in &pts {
+        let k = (((z - lo) / dz).floor() as usize).min(b.len() - 1);
+        own[k] = own[k].max(*r);
+    }
+    for (k, (_, r)) in b.iter().enumerate() {
+        let most = own[k.saturating_sub(w)..=(k + w).min(b.len() - 1)].iter().fold(0.0f64, |a, x| a.max(*x));
+        assert_eq!(*r, if most > 0.0 { most + 0.5 } else { 0.0 }, "band {k}");
+    }
+}
+
+#[test]
 fn a_huge_torque_split_is_refused_not_overflowed() {
     let base = Spec::defaults_for(Kind::Differential);
     let e = solve(&Goal { style: Style::Biased, bias: 1e300, ..Goal::default() }, &base).unwrap_err();
@@ -449,9 +500,8 @@ fn simple_mode_says_when_the_torque_goes_unrated() {
     // A style the plan rates must not carry the note; one it doesn't must.
     let base = Spec::defaults_for(Kind::Differential);
     for style in [Style::Open, Style::TorsenA] {
-        let Ok(sol) = solve(&Goal { style, drive: DriveKind::None, axle_diameter: 16.0, torque: 40.0, ..Goal::default() }, &base) else {
-            continue;
-        };
+        let sol = solve(&Goal { style, drive: DriveKind::None, axle_diameter: 16.0, torque: 40.0, ..Goal::default() }, &base)
+            .unwrap_or_else(|e| panic!("{style:?}: {e}"));
         let p = plan(&sol.spec).unwrap();
         let rated = p.facts.iter().any(|f| f.label.ends_with("bending safety SF"));
         let noted = sol.notes.iter().any(|n| n.contains("aren't load rated"));

@@ -1616,12 +1616,28 @@ pub(crate) fn bands(pts: &[(f64, f64)], dz: f64, reach: f64, grow: f64) -> Vec<(
         }
     }
     let w = (reach / dz).ceil() as usize;
-    (0..n)
-        .map(|k| {
-            let r = own.iter().take(k.saturating_add(w).saturating_add(1).min(n)).skip(k.saturating_sub(w)).fold(0.0f64, |a, b| a.max(*b));
-            (lo + dz * k as f64, if r > 0.0 { r + grow } else { 0.0 })
-        })
-        .collect()
+    // The most within `w` bands either side of each: a sliding maximum (the window's band
+    // indices, their radii falling), so the work grows with the bands, not times the window.
+    let at = |j: usize| own.get(j).copied().unwrap_or(0.0);
+    let mut window = std::collections::VecDeque::new();
+    let mut next = 0;
+    let mut out = Vec::with_capacity(n);
+    for k in 0..n {
+        let end = k.saturating_add(w).min(n - 1);
+        while next <= end {
+            while window.back().is_some_and(|&j| at(j) <= at(next)) {
+                window.pop_back();
+            }
+            window.push_back(next);
+            next += 1;
+        }
+        while window.front().is_some_and(|&j| j < k.saturating_sub(w)) {
+            window.pop_front();
+        }
+        let r = window.front().map_or(0.0, |&j| at(j)).max(0.0);
+        out.push((lo + dz * k as f64, if r > 0.0 { r + grow } else { 0.0 }));
+    }
+    out
 }
 
 /// The surface points of every part that adds material to a body (each part on its own: a
@@ -1844,8 +1860,9 @@ fn case_body(s: &Spec, core: &Core, lay: &Layout, drive: Option<&Drive>, p: &mut
     profile.dedup_by(|b, a| (a.x - b.x).abs() < 1e-9 && (a.y - b.y).abs() < 1e-9);
     let mut steps = Vec::new();
     if let (Some(dr), Mount::Integral) = (drive, d.mount) {
-        // The ring's teeth first (its own bore and holes left out), its middle taken out inside
-        // the case's wall; the case then joins round it.
+        // The ring's teeth first, trimmed to its back and front cones as the separate ring is
+        // (its own bore and holes left out), its middle taken out inside the case's wall; the
+        // case then joins round it.
         for st in &dr.ring.steps {
             let op = match st {
                 Step::Prism { op, .. }
@@ -1859,11 +1876,13 @@ fn case_body(s: &Spec, core: &Core, lay: &Layout, drive: Option<&Drive>, p: &mut
                     return Err("the integral mount can't take this ring gear's details (a step in its own frame): use the separate ring".into());
                 }
             };
-            if op == Op::Cut || op == Op::Intersect {
+            if op == Op::Cut {
                 continue;
             }
             let mut st = st.clone();
-            set_op(&mut st, if steps.is_empty() { Op::New } else { Op::Join });
+            if op != Op::Intersect {
+                set_op(&mut st, if steps.is_empty() { Op::New } else { Op::Join });
+            }
             steps.push(Step::Placed { frame: dr.ring.frame, step: Box::new(st) });
         }
         let r_in = r_o - 0.5 * wall;
@@ -2058,10 +2077,13 @@ fn rate(s: &Spec, core: &Core, drive: Option<&Drive>, p: &mut Plan) {
 
 /// Plans a differential (`Spec::kind` = [`Kind::Differential`]).
 pub(crate) fn build(s: &Spec, p: &mut Plan) -> Result<(), String> {
-    // An integral ring with the case or the ring left out: planned as a separate ring, so the one
-    // that is built stands on its own.
+    // An integral ring with the case or the ring left out (by the parts, or by `only`: 2 builds
+    // the case and its pins, 3 and on the ring and the drive pinion): planned as a separate
+    // ring, so the one that is built stands on its own.
+    let case_built = s.diff.parts.case && matches!(s.only, 0 | 2);
+    let ring_built = s.diff.parts.ring && (s.only == 0 || s.only >= 3);
     let adjusted;
-    let s = if s.diff.mount == Mount::Integral && s.diff.drive != DriveKind::None && (!s.diff.parts.case || !s.diff.parts.ring) {
+    let s = if s.diff.mount == Mount::Integral && s.diff.drive != DriveKind::None && (!case_built || !ring_built) {
         p.warn("the integral ring is planned as a separate ring here, since the case or the ring is left out");
         adjusted = Spec { diff: Diff { mount: Mount::Bolted, ..s.diff.clone() }, ..s.clone() };
         &adjusted
@@ -2418,6 +2440,9 @@ fn min_sf(p: &Plan) -> f64 {
 /// Picks teeth, modules and angles for a goal; `base` gives everything else (name, origin,
 /// placement, clearance).
 pub fn solve(goal: &Goal, base: &Spec) -> Result<Solved, String> {
+    if goal.style == Style::TorsenA && goal.bias != 0.0 {
+        return Err("a Torsen type A's bias can't be sized to a goal yet: leave the bias at 0 for the style's own, or use Torsen type B".into());
+    }
     let mut notes = Vec::new();
     let axle = if goal.axle_diameter > 0.0 { goal.axle_diameter } else { 16.0 };
     let ratio = if goal.ratio > 0.0 { goal.ratio } else { 3.9 };
@@ -2533,6 +2558,7 @@ pub fn solve(goal: &Goal, base: &Spec) -> Result<Solved, String> {
                 }
             }
         }
+        // (No Type A bias estimate yet: a bias asked is refused up front, not ignored.)
         Style::TorsenA => {}
     }
     // The smallest module that takes the axle and (with a torque) the load.

@@ -309,6 +309,19 @@ fn the_widest_goal_gathers_a_bounded_number_of_candidates() {
         max_teeth: 2000,
         ..Goal::default()
     };
+    // The collection stops at its cap (reached here), apart from the limit on what is returned.
+    assert_eq!(gather(&goal).len(), MOST_CANDIDATES);
     let out = suggest(&goal);
     assert!(!out.is_empty() && out.len() <= goal.limit);
+}
+
+#[test]
+fn speed_increasing_splits_rank_by_the_tolerance_of_the_ratio_asked() {
+    // 0.865 with 3 to 4 teeth: 3:4 is 13.3% under it (within 15%), 1:1 15.6% over (outside),
+    // though inverted (1.156) 1:1 is the nearer.
+    let l = StageLimits { min_teeth: 3, max_teeth: 4, tolerance: 0.15, ..StageLimits::default() };
+    let out = split_ratio(0.865, 1, &l);
+    let first = out.first().expect("a split");
+    assert!((first.ratio - 0.75).abs() < 1e-12, "{out:?}");
+    assert!(first.error.abs() <= 0.15);
 }

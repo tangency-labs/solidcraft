@@ -742,13 +742,15 @@ fn warn_member(p: &mut Plan, name: &str, mat: Material, r: &MemberRating) {
 }
 
 /// Facts and warnings for one rated mesh; `pre` names the mesh in a set with several.
-fn mesh_facts(p: &mut Plan, pre: &str, l: &MeshLoad, r: &MeshRating) {
+/// Herringbone (`herring`) halves' axial forces cancel: no net force is given (the caller gives
+/// each half's).
+fn mesh_facts(p: &mut Plan, pre: &str, l: &MeshLoad, r: &MeshRating, herring: bool) {
     let pre = if pre.is_empty() { String::new() } else { format!("{pre}: ") };
     f(p, format!("{pre}pitch line velocity (m/s)"), l.v);
     f(p, format!("{pre}tangential force Ft (N)"), l.ft);
     let g1 = &l.members[0].gear;
     f(p, format!("{pre}radial force Fr (N)"), l.ft * det::tan(l.mesh.working_pressure_angle));
-    if g1.helix != 0.0 {
+    if g1.helix != 0.0 && !herring {
         f(p, format!("{pre}axial force Fa (N)"), l.ft * det::tan(g1.helix).abs());
     }
     f(p, format!("{pre}dynamic factor KV"), r.kv);
@@ -831,6 +833,16 @@ pub(crate) fn rate(s: &Spec, p: &mut Plan) {
             }
             let g2 = s.involute(s.teeth2, x2, -helix);
             let herring = s.kind == Kind::Herringbone;
+            // A pair's mesh carries the load on the face its gears share: gear 2's own face,
+            // centred on gear 1's mid plane unless offset (as the planner places it).
+            let face = if s.kind == Kind::Pair {
+                let face2 = s.face_width_of2();
+                let dz2 = (s.face_width - face2) / 2.0 + s.face_offset2;
+                let shared = s.face_width.min(dz2 + face2) - dz2.max(0.0);
+                if shared > 0.0 { shared } else { face }
+            } else {
+                face
+            };
             let mesh = mesh_external(&g1, &g2, face);
             let overlap = if herring { mesh.overlap_ratio / 2.0 } else { mesh.overlap_ratio };
             let n2 = n * g1.z() / g2.z();
@@ -851,7 +863,7 @@ pub(crate) fn rate(s: &Spec, p: &mut Plan) {
                 k_beta: 1.0,
             };
             let r = rate_mesh(&ml);
-            mesh_facts(p, "", &ml, &r);
+            mesh_facts(p, "", &ml, &r, herring);
             if herring {
                 // Each half carries half the tangential load, so half the axial force.
                 f(p, "axial force per half, cancelling (N)", 0.5 * ml.ft * det::tan(g1.helix).abs());
@@ -881,7 +893,7 @@ pub(crate) fn rate(s: &Spec, p: &mut Plan) {
                 k_beta: 1.0,
             };
             let r = rate_mesh(&ml);
-            mesh_facts(p, "", &ml, &r);
+            mesh_facts(p, "", &ml, &r, false);
             summary(p, &[r], &[l.material, l.material2]);
         }
         Kind::Planetary => planetary(s, p),
@@ -959,8 +971,8 @@ fn planetary(s: &Spec, p: &mut Plan) {
     );
     let ra = rate_mesh(&a);
     let rb = rate_mesh(&b);
-    mesh_facts(p, "sun–planet", &a, &ra);
-    mesh_facts(p, "planet–ring", &b, &rb);
+    mesh_facts(p, "sun–planet", &a, &ra, false);
+    mesh_facts(p, "planet–ring", &b, &rb, false);
     summary(p, &[ra, rb], &[l.material, l.material2, ring_mat]);
 }
 
@@ -1017,7 +1029,7 @@ fn bevel(s: &Spec, p: &mut Plan) {
         k_beta: 1.5,
     };
     let r = rate_mesh(&ml);
-    mesh_facts(p, "", &ml, &r);
+    mesh_facts(p, "", &ml, &r, false);
     p.warn("bevel rating: virtual cylindrical gears at mid face (simplified ISO 10300: 0.85 × face width, KHβ = 1.5); check a production design to ISO 10300 or AGMA 2003");
     summary(p, &[r], &[l.material, l.material2]);
 }
@@ -1061,7 +1073,10 @@ fn worm(s: &Spec, p: &mut Plan) {
         virtual_teeth: 0.0,
     };
     let ra1 = d1 / 2.0 + s.rack.addendum * m;
-    let face = s.face_width.min(2.0 * (ra1 * ra1 - (d1 / 2.0 - m) * (d1 / 2.0 - m)).max(0.0).sqrt() + m).max(s.face_width.min(d1));
+    // The face the planner built (narrowed to what the worm's threads wrap), else an estimate.
+    let built = p.facts.iter().find(|f| f.label == "wheel face width").map(|f| f.value);
+    let face =
+        built.unwrap_or_else(|| s.face_width.min(2.0 * (ra1 * ra1 - (d1 / 2.0 - m) * (d1 / 2.0 - m)).max(0.0).sqrt() + m).max(s.face_width.min(d1)));
     let t1 = l.torque_nm();
     let n1 = l.speed;
     let vs = PI * d1 * n1 / (60_000.0 * det::cos(gamma));

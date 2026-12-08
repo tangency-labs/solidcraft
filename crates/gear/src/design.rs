@@ -368,6 +368,13 @@ pub fn suggest(goal: &Goal) -> Vec<Suggestion> {
     if check(goal).is_err() || goal.limit == 0 {
         return Vec::new();
     }
+    let found = gather(goal);
+    rank(goal, &found)
+}
+
+/// Every pair that meets `goal`, module by module, smaller pinions first: at most
+/// [`MOST_CANDIDATES`], before any ranking.
+fn gather(goal: &Goal) -> Vec<Candidate> {
     let beta = goal.helix.to_radians();
     let tol = goal.ratio_tolerance + 1e-12;
     let mut found: Vec<Candidate> = Vec::new();
@@ -450,6 +457,11 @@ pub fn suggest(goal: &Goal) -> Vec<Suggestion> {
             }
         }
     }
+    found
+}
+
+/// The gathered pairs best first by `goal`'s preference, `goal.limit` of them at most.
+fn rank(goal: &Goal, found: &[Candidate]) -> Vec<Suggestion> {
     let room = |c: &Candidate| c.mesh.center_distance + c.g1.ra() + c.g2.ra();
     // With no load given, "strongest" is judged under a nominal one.
     let given = goal.load.rated();
@@ -586,6 +598,43 @@ type Partial = (Vec<(u32, u32)>, f64, f64);
 /// where that costs little. Best first: splits within the tolerance, the most even and
 /// hunting-toothed, then the most accurate. Empty when the limits can't reach the total.
 pub fn split_ratio(total: f64, stages: u32, limits: &StageLimits) -> Vec<Split> {
+    // A speed increaser: the reducer's splits for 1 / total, run backwards, ranked against the
+    // total asked for (their error, and so which are within the tolerance, is its own).
+    let mut out = if total > 0.0 && total < 1.0 {
+        let mut back = splits(1.0 / total, stages, limits);
+        for (s, _) in &mut back {
+            for st in &mut s.stages {
+                *st = Stage { teeth: st.teeth2, teeth2: st.teeth, ratio: 1.0 / st.ratio, hunting: st.hunting };
+            }
+            s.stages.reverse();
+            s.ratio = 1.0 / s.ratio;
+            s.error = s.ratio / total - 1.0;
+        }
+        back
+    } else {
+        splits(total, stages, limits)
+    };
+    // Within the tolerance first; there, evenness and hunting teeth decide, with the error only
+    // to break ties. Outside it, the error decides.
+    let rank = |(s, c): &(Split, f64)| {
+        if s.error.abs() <= limits.tolerance + 1e-12 { c + s.error.abs() } else { 1e3 + s.error.abs() * 1e3 + c }
+    };
+    out.sort_by(|a, b| rank(a).total_cmp(&rank(b)));
+    let mut best: Vec<Split> = Vec::new();
+    for (s, _) in out {
+        if !best.iter().any(|b| b.stages == s.stages) {
+            best.push(s);
+            if best.len() == 8 {
+                break;
+            }
+        }
+    }
+    best
+}
+
+/// Every split of `total` (1 or more) [`split_ratio`] weighs, with its cost: how far its stages
+/// are from even, with a little for common factors and size.
+fn splits(total: f64, stages: u32, limits: &StageLimits) -> Vec<(Split, f64)> {
     let l = limits;
     // (At most 2000 teeth, as for a pair: the searches below run over every tooth count.)
     if !(total.is_finite() && total > 0.0)
@@ -597,20 +646,6 @@ pub fn split_ratio(total: f64, stages: u32, limits: &StageLimits) -> Vec<Split> 
         || !(l.max_stage_ratio >= 1.0)
     {
         return Vec::new();
-    }
-    if total < 1.0 {
-        // A speed increaser: the reducer for 1 / total, run backwards (that total is over 1, so
-        // this calls itself once at most).
-        let mut out = split_ratio(1.0 / total, stages, limits);
-        for s in &mut out {
-            for st in &mut s.stages {
-                *st = Stage { teeth: st.teeth2, teeth2: st.teeth, ratio: 1.0 / st.ratio, hunting: st.hunting };
-            }
-            s.stages.reverse();
-            s.ratio = 1.0 / s.ratio;
-            s.error = s.ratio / total - 1.0;
-        }
-        return out;
     }
     let n = stages as usize;
     let even = det::powf(total, 1.0 / f64::from(stages));
@@ -681,25 +716,11 @@ pub fn split_ratio(total: f64, stages: u32, limits: &StageLimits) -> Vec<Split> 
                 let mut stages: Vec<Stage> =
                     all.iter().map(|&(a, b)| Stage { teeth: a, teeth2: b, ratio: f64::from(b) / f64::from(a), hunting: gcd(a, b) == 1 }).collect();
                 stages.sort_by(|a, b| a.ratio.total_cmp(&b.ratio).then(a.teeth.cmp(&b.teeth)));
-                // Within the tolerance first; there, evenness and hunting teeth decide, with the
-                // error only to break ties. Outside it, the error decides.
-                let within = error.abs() <= l.tolerance + 1e-12;
-                let rank = if within { c + cost(z1, z2) + error.abs() } else { 1e3 + error.abs() * 1e3 + c + cost(z1, z2) };
-                out.push((Split { stages, ratio, error }, rank));
+                out.push((Split { stages, ratio, error }, c + cost(z1, z2)));
             }
         }
     }
-    out.sort_by(|a, b| a.1.total_cmp(&b.1));
-    let mut best: Vec<Split> = Vec::new();
-    for (s, _) in out {
-        if !best.iter().any(|b| b.stages == s.stages) {
-            best.push(s);
-            if best.len() == 8 {
-                break;
-            }
-        }
-    }
-    best
+    out
 }
 
 #[cfg(test)]
