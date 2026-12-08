@@ -1619,27 +1619,26 @@ impl<'a, O: SolutionObject> LocalSolver<'a, O> {
             let face_surface = objects.face_surface(face)?;
             let uv_domain = objects.face_uv_domain(face)?;
             let face_tol = objects.face_tolerance(face)?;
+            // pFace->GetSurface()->GlobalLineIntersect(uv_domain, point, line_vec, NULL,
+            // ray_fire, tol, solutions) (SER)
+            let mut context = objects.surface_solve_context();
             // (not upstream) a ray against a cylinder face that is its own surface's owner:
             // the crossings in closed form, where they are the general solve's to rounding
             // (`Cone::ray_crossings`); `None` runs the general solve
-            let closed = if op == SolverOperation::Rayfire {
-                cylinder_ray_solutions(
+            let closed = match context.as_deref_mut() {
+                Some(context) if op == SolverOperation::Rayfire => cylinder_ray_solutions(
                     ts.kernel,
                     objects,
+                    context,
                     face,
                     face_surface,
                     &uv_domain,
                     self.point,
                     line_vec,
                     tol + face_tol,
-                    self.point_vertex,
-                )?
-            } else {
-                None
+                )?,
+                _ => None,
             };
-            // pFace->GetSurface()->GlobalLineIntersect(uv_domain, point, line_vec, NULL,
-            // ray_fire, tol, solutions) (SER)
-            let mut context = objects.surface_solve_context();
             let solutions = if let Some(solutions) = closed {
                 solutions
             } else if let Some(context) = context.as_deref_mut() {
@@ -2458,23 +2457,23 @@ pub(super) fn vertex_zone_tol_3d<O>(
 /// cylinder it owns, from [`crate::surface::cone::Cone::ray_crossings`]; `None` where
 /// the general line solve must run.
 ///
-/// The general solve keeps the nearest crossing ahead of the ray, nearest among those
-/// its trimmed cache counts valid when that cache tests points. The closed form gives
-/// every crossing in the face's box; when the nearer of two fails the face
-/// classification the ray fire applies next, the answer depends on whether the general
-/// solve tested points, and the general solve runs. Otherwise the nearest crossing is the
-/// answer either way.
+/// The general solve lends the face's cache from `context` (building the face's trimmed
+/// cache the first time, which later solves on the face then share) and keeps the
+/// nearest crossing ahead of the ray among those that cache's point test keeps. This
+/// lends the same cache and runs the same point test on the nearest closed-form
+/// crossing: when it is kept, it is the general solve's answer. Otherwise (and when the
+/// cache cannot be lent) the general solve runs, over the cache already built.
 #[allow(clippy::too_many_arguments)]
 fn cylinder_ray_solutions<O: SolutionObject>(
     k: &Kernel,
     objects: &dyn TopologyObjects<O>,
+    context: &mut dyn crate::surface::surface::p1::SurfaceSolveContext<O>,
     face: O,
     face_surface: O,
     uv_domain: &Extent2d,
     point: Point3,
     line_vec: Vec3,
     distance_tolerance: f64,
-    point_vertex: Option<O>,
 ) -> Result<Option<SolutionArray<O>>> {
     let surface = objects.surface(face_surface)?;
     let SurfaceKind::Cone(cone) = surface.kind() else {
@@ -2488,24 +2487,32 @@ fn cylinder_ray_solutions<O: SolutionObject>(
     else {
         return Ok(None);
     };
+    // the general solve's cache, with the side effects of lending it (the face's
+    // trimmed cache is built now, against the face's current trims, as there)
+    let cache = match context.lend_surface_cache(k, surface, Some(face_surface)) {
+        Ok(cache) => cache,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let Some(tree) = cache.tree() else {
+        return Ok(None);
+    };
     let mut solutions = SolutionArray::new();
     let Some(&(t, uv)) = crossings.first() else {
         return Ok(Some(solutions));
     };
-    if crossings.len() > 1 {
-        let src_zone_tol = vertex_zone_tol_3d(k, objects, point_vertex)?;
-        let class = face_point_classify(
-            k,
-            objects,
-            face,
-            Vec2::new(uv.x, uv.y),
-            src_zone_tol,
-            true,
-            true,
-        )?;
-        if class == POINT_CLASS_UNKNOWN {
-            return Ok(None);
-        }
+    // the leaf solve's test (`sm_IsPointValid`), in the cache's own modes as there
+    let in_face = crate::surface::surface::p1::is_point_valid_with(
+        k,
+        tree.owner(),
+        &cache,
+        cache.solve_modes(),
+        uv,
+        None,
+        context.face_queries(),
+    )?;
+    if !in_face {
+        return Ok(None);
     }
     let mut sol = Solution::new();
     sol.num_variables = 3;
