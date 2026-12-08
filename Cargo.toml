@@ -38,6 +38,7 @@ solidcraft-feature-shaft-spline = { path = "crates/feature-shaft-spline", defaul
 solidcraft-feature-weld = { path = "crates/feature-weld", default-features = false }
 solidcraft-feature-plastic = { path = "crates/feature-plastic", default-features = false }
 solidcraft-feature-cam = { path = "crates/feature-cam" }
+solidcraft-feature-forms = { path = "crates/feature-forms" }
 solidcraft-feature-contact = { path = "crates/feature-contact", default-features = false }
 solidcraft-sketch = { path = "crates/sketch", default-features = false }
 # The kernel router, and each crate that calls the kernel (the feature-*, sketch, io, exchange,
@@ -382,6 +383,8 @@ opt-level = 3
 [profile.web-release.package.solidcraft-feature-sheet-metal]
 opt-level = 3
 [profile.web-release.package.solidcraft-feature-cam]
+opt-level = 3
+[profile.web-release.package.solidcraft-feature-forms]
 opt-level = 3
 [profile.web-release.package.solidcraft-feature-cell-grid]
 opt-level = 3
