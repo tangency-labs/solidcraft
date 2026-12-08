@@ -1,0 +1,63 @@
+{
+  "scope": "native experimental isolated optical shell with original saved orthographic camera and diagnostic lighting",
+  "scene_wide_qualification": false,
+  "normal_render_profiles_unchanged": true,
+  "coordinate_horizon_mm": 512,
+  "previous_optical_coordinate_horizon_mm": 256,
+  "resolution": [
+    384,
+    216
+  ],
+  "samples": 24,
+  "limits": {
+    "maximum_glass_bodies": 1,
+    "maximum_triangles_per_glass_body": 100000
+  },
+  "axis_lattice_is_exact": true,
+  "backends": {
+    "radeon": {
+      "placed_shells_prepared": 29,
+      "outside_previous_horizon_prepared": 17,
+      "self_intersecting_shells_rejected": 1,
+      "dense_shells_recovered_by_axis_lattice": 2,
+      "prior_exports_byte_identical": 26
+    },
+    "software": {
+      "placed_shells_prepared": 29,
+      "outside_previous_horizon_prepared": 17,
+      "self_intersecting_shells_rejected": 1,
+      "dense_shells_recovered_by_axis_lattice": 2,
+      "prior_exports_byte_identical": 26
+    }
+  },
+  "render_pairs": [
+    {
+      "triangle_count": 5880,
+      "alpha_pixel_exact_cross_backend": true,
+      "max_linear_rgb_absolute_difference": 3.8743019104003906e-07,
+      "visible_rendered_footprint_pixels": [
+        8,
+        7
+      ],
+      "raw_linear_exr_sha256": {
+        "radeon": "d070c8ccb784f835aed29f905ccf79d7c5941c7e9b3777cc3964e91c157c8fb7",
+        "software": "1387ee4337c64e32c94e9774d9dc33cd0cd0a24a0bd7ff8e36c0c1245c191c74"
+      }
+    },
+    {
+      "triangle_count": 89600,
+      "alpha_pixel_exact_cross_backend": true,
+      "max_linear_rgb_absolute_difference": 9.892880916595459e-05,
+      "visible_rendered_footprint_pixels": [
+        43,
+        43
+      ],
+      "raw_linear_exr_sha256": {
+        "radeon": "05d093d5ffd28effd59ce733150b661855d79b750d55698ba38698b1602dea17",
+        "software": "02631618a25b81e21f6c21ef1e1bc9903961df52469a759bd6cf6d9e5e574a80"
+      }
+    }
+  ],
+  "cpu_module_and_origin_guard_tests_passed": 18,
+  "gallery_sha256": "ff4046d572bffbb8c430308253d2b70afa6b3edc59f167bd1008f471f7b1ff41"
+}

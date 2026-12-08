@@ -117,6 +117,7 @@ impl SolveApp {
     pub(crate) fn poll_feature_edit(&mut self, ctx: &egui::Context) {
         // A tab switch cancels opening the editor, but its original model still belongs
         // to that design. Finish its guarded restoration in its own inactive slot.
+        let mut finished_background = false;
         for slot in self.docs.background_mut() {
             let Some(pending) = slot.pending_feature_edit.take() else { continue };
             match pending.result() {
@@ -126,9 +127,15 @@ impl SolveApp {
                 }
                 Some(Ok((original, _))) => {
                     let _ = slot.session.restore_editor(&pending.source, original);
+                    finished_background = true;
                 }
-                Some(Err(_)) => {}
+                Some(Err(_)) => {
+                    finished_background = true;
+                }
             }
+        }
+        if finished_background {
+            crate::documents::release_idle_background_forms(self);
         }
         let Some(mut pending) = self.pending_feature_edit.take() else { return };
         if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
