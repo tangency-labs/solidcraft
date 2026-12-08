@@ -2311,8 +2311,8 @@ impl Body {
     /// cannot measure near any of the points): each point's own call still answers then.
     pub fn faces_and_dists_at(&self, pts: &[Vec3], tol: f64) -> Result<Vec<Option<(f64, usize)>>> {
         let finite: Vec<Vec3> = pts.iter().copied().filter(|p| p.is_finite()).collect();
-        let mut near = self.face_distances_near_each(&finite, tol)?.into_iter();
-        Ok(pts.iter().map(|p| if p.is_finite() { near.next().and_then(|n| nearest_within(n, tol)) } else { None }).collect())
+        let mut near = self.face_distances_near_each(&finite, tol, |near| nearest_within(near, tol))?.into_iter();
+        Ok(pts.iter().map(|p| if p.is_finite() { near.next().flatten() } else { None }).collect())
     }
 
     /// The face holding `p` within the body's modelling tolerance. Distances are to the exact
@@ -2329,7 +2329,7 @@ impl Body {
     /// for a point that is not finite, as `face_at_point` fails for it.
     pub fn faces_at_points(&self, pts: &[Vec3]) -> Result<Vec<Option<usize>>> {
         let tolerance = self.tolerance();
-        Ok(self.face_distances_near_each(pts, tolerance)?.into_iter().map(|near| holding(near, tolerance)).collect())
+        self.face_distances_near_each(pts, tolerance, |near| holding(near, tolerance))
     }
 
     /// The face nearest `p` by exact trimmed-face distance, provided it lies within `reach`.
@@ -2351,14 +2351,15 @@ impl Body {
     /// The faces the kernel answers a distance for from `p` within `reach`, in face order: every
     /// face within the reach, and perhaps others past it (the nearest is always answered).
     fn face_distances_near(&self, p: Vec3, reach: f64) -> Result<Vec<(usize, f64)>> {
-        Ok(self.face_distances_near_each(&[p], reach)?.pop().unwrap_or_default())
+        Ok(self.face_distances_near_each(&[p], reach, |near| near)?.pop().unwrap_or_default())
     }
 
-    /// [`Body::face_distances_near`] of each of `pts`, in order, a kernel pass per
+    /// `answer` of [`Body::face_distances_near`] for each of `pts`, in order, a kernel pass per
     /// [`NEAR_POINTS_PER_PASS`] points. The kernel measures each point on its own (which faces'
-    /// boxes it reaches, its distance to each), so a point answers as it does alone.
-    fn face_distances_near_each(&self, pts: &[Vec3], reach: f64) -> Result<Vec<Vec<(usize, f64)>>> {
-        let Some(form) = self.ops_body() else { return Ok(vec![Vec::new(); pts.len()]) };
+    /// boxes it reaches, its distance to each), so a point answers as it does alone. Each pass is
+    /// reduced to its points' answers before the next, so its distances are held for one pass only.
+    fn face_distances_near_each<T>(&self, pts: &[Vec3], reach: f64, answer: impl Fn(Vec<(usize, f64)>) -> T) -> Result<Vec<T>> {
+        let Some(form) = self.ops_body() else { return Ok(pts.iter().map(|_| answer(Vec::new())).collect()) };
         let (ops, order) = &*form;
         let mut out = Vec::new();
         for chunk in pts.chunks(NEAR_POINTS_PER_PASS) {
@@ -2372,7 +2373,7 @@ impl Body {
                     }
                 }
             }
-            out.extend(near);
+            out.extend(near.into_iter().map(&answer));
         }
         Ok(out)
     }

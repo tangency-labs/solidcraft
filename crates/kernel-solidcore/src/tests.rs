@@ -4844,3 +4844,29 @@ fn faces_at_many_points_are_those_each_point_finds_alone() {
     assert_eq!(b.faces_and_dists_at(&[Vec3::new(f64::NAN, 0.0, 0.0)], tol).unwrap(), [None]);
     assert!(b.face_at_point(Vec3::new(f64::NAN, 0.0, 0.0)).is_err() && b.faces_at_points(&pts).is_err());
 }
+
+/// Over a body of many faces (a plate with 25 holes), 300 points, five passes' worth, answer as
+/// each point does alone (#28832): each pass is reduced to its points' answers before the next.
+#[test]
+fn faces_at_many_points_on_a_many_faced_body_are_those_each_point_finds_alone() {
+    let mut b = box_solid(Vec3::ZERO, Vec3::new(100.0, 100.0, 10.0)).unwrap();
+    for (i, j) in (0..5).flat_map(|i| (0..5).map(move |j| (f64::from(i), f64::from(j)))) {
+        let hole = cylinder(Vec3::new(10.0 + 20.0 * i, 10.0 + 20.0 * j, -1.0), Vec3::new(0.0, 0.0, 1.0), 4.0, 12.0).unwrap();
+        b = crate::boolean(&b, &hole, crate::BoolOp::Cut).unwrap().unwrap();
+    }
+    assert!(b.face_count() > 30, "{} faces", b.face_count());
+    let pts: Vec<Vec3> = (0..300)
+        .map(|k: i32| {
+            let (i, j) = (f64::from(k % 5), f64::from(k / 5 % 5));
+            let (t, d) = (f64::from(k) * 0.7, [0.0, 1e-9, 0.05, 0.5][k as usize % 4]);
+            Vec3::new(10.0 + 20.0 * i + (4.0 + d) * t.cos(), 10.0 + 20.0 * j + (4.0 + d) * t.sin(), 10.0 * f64::from(k % 3) / 2.0)
+        })
+        .collect();
+    let tol = 0.1;
+    let at: Vec<Option<usize>> = pts.iter().map(|p| b.face_at_point(*p).unwrap()).collect();
+    let near: Vec<Option<(f64, usize)>> = pts.iter().map(|p| b.face_and_dist_at(*p, tol)).collect();
+    assert_eq!(b.faces_at_points(&pts).unwrap(), at);
+    assert_eq!(b.faces_and_dists_at(&pts, tol).unwrap(), near);
+    let faces: std::collections::BTreeSet<usize> = at.iter().flatten().copied().collect();
+    assert!(faces.len() > 20, "{} faces found", faces.len());
+}
