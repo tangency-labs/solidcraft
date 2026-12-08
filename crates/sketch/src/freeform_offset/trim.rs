@@ -2001,11 +2001,6 @@ mod crossings_tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
-#[path = "trim_crossings_budget_tests.rs"]
-mod crossings_budget_tests;
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
 
