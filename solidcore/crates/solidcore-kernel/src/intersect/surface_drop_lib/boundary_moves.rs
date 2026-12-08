@@ -1221,6 +1221,7 @@ fn fix_interior(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::det;
     use crate::nurbs::b_spline_surface::p1::BSplineSurface;
     use crate::nurbs::math::CPoint;
 
@@ -1363,7 +1364,7 @@ mod tests {
         let a = Point3::new(-1.0, 0.0, 0.0);
         let at = |deg: f64, len: f64| {
             let r = deg.to_radians();
-            Point3::new(len * r.cos(), len * r.sin(), 0.0)
+            Point3::new(len * det::cos(r), len * det::sin(r), 0.0)
         };
         for (more, less) in [(10.0, 5.0), (95.0, 85.0), (170.0, 100.0), (5.0, 0.0)] {
             let (big, small) = (
