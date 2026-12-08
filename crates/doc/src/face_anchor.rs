@@ -2,9 +2,9 @@
 //! fallback is an extrude cap whose sketch loop changed (`Document::anchored_face_indices`).
 use crate::config::ConfigFaceTarget;
 use crate::{DocError, Document, EmbossFace, FeatureKind, Model, ModelBody, ModelState, PlaneRef, Result};
+use cad_values::Plane;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use solidcore_record::Plane;
 use solidcraft_geom::prelude::*;
 
 #[cfg(test)]
@@ -459,7 +459,7 @@ impl Document {
         &self,
         anchor: &FaceAnchor,
         name: Option<&str>,
-        at: solidcore_record::Vec3,
+        at: cad_values::Vec3,
         saved: &Plane,
         state: &ModelState,
     ) -> Option<(Plane, Option<String>)> {

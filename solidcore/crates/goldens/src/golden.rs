@@ -91,6 +91,14 @@ pub fn default_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("expected")
 }
 
+/// Rows whose values are proved right (a certificate or a closed form), kept for the tests
+/// that check a computation against them: `crates/goldens/certified/<unit>.jsonl`, in the
+/// golden line format. Never re-blessed: a test failing on one is a wrong result or a wrong
+/// proof.
+pub fn certified_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("certified")
+}
+
 /// The golden file of `unit` in `dir`.
 pub fn path_of(dir: &Path, unit: &str) -> PathBuf {
     dir.join(format!("{unit}.jsonl"))
@@ -539,11 +547,20 @@ pub fn check_unit(
         let line = match rust {
             Ok(out) => {
                 let mut line = encode(&case.name, &out);
+                let sound = opts
+                    .soundness
+                    .then(|| crate::soundness::field(&crate::soundness::take()))
+                    .flatten();
                 if let Some(fields) = line.as_object_mut() {
                     fields.insert(
                         "input_hash".to_string(),
                         json!(input_hash(&ctx.root, &case.inputs)),
                     );
+                    // not compared by `diff`: the nightly results check reads it (a body
+                    // that turned unsound fails there)
+                    if let Some(s) = sound {
+                        fields.insert("soundness".to_string(), s);
+                    }
                 }
                 line
             }
