@@ -62,9 +62,30 @@ const PAIRS: [(f64, f64); 18] = [
 ];
 
 const UNARY: [&str; 24] = [
-    "sin", "cos", "sin_cos.0", "sin_cos.1", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh",
-    "asinh", "acosh", "atanh", "exp", "exp2", "exp_m1", "ln", "ln_1p", "log2", "log10", "cbrt",
-    "sqrt", "powi2",
+    "sin",
+    "cos",
+    "sin_cos.0",
+    "sin_cos.1",
+    "tan",
+    "asin",
+    "acos",
+    "atan",
+    "sinh",
+    "cosh",
+    "tanh",
+    "asinh",
+    "acosh",
+    "atanh",
+    "exp",
+    "exp2",
+    "exp_m1",
+    "ln",
+    "ln_1p",
+    "log2",
+    "log10",
+    "cbrt",
+    "sqrt",
+    "powi2",
 ];
 
 const BINARY: [&str; 5] = ["atan2", "powf", "hypot", "log", "powi"];
@@ -136,7 +157,11 @@ fn unary_results_are_pinned() {
             }
         }
     }
-    assert!(bad.is_empty(), "det results differ from the pinned bits:\n{}", bad.join("\n"));
+    assert!(
+        bad.is_empty(),
+        "det results differ from the pinned bits:\n{}",
+        bad.join("\n")
+    );
 }
 
 #[test]
@@ -154,7 +179,11 @@ fn binary_results_are_pinned() {
             }
         }
     }
-    assert!(bad.is_empty(), "det results differ from the pinned bits:\n{}", bad.join("\n"));
+    assert!(
+        bad.is_empty(),
+        "det results differ from the pinned bits:\n{}",
+        bad.join("\n")
+    );
 }
 
 /// Prints `UNARY_BITS` and `BINARY_BITS` as they are on this machine.
@@ -162,7 +191,11 @@ fn binary_results_are_pinned() {
 #[ignore = "prints the table; run by hand after a deliberate change of det"]
 #[allow(clippy::print_stdout)]
 fn print_table() {
-    println!("const UNARY_BITS: [[u64; {}]; {}] = [", ARGS.len(), UNARY.len());
+    println!(
+        "const UNARY_BITS: [[u64; {}]; {}] = [",
+        ARGS.len(),
+        UNARY.len()
+    );
     for name in UNARY {
         println!("    // {name}");
         print!("    [");
@@ -172,12 +205,19 @@ fn print_table() {
         println!("],");
     }
     println!("];");
-    println!("const BINARY_BITS: [[u64; {}]; {}] = [", PAIRS.len(), BINARY.len());
+    println!(
+        "const BINARY_BITS: [[u64; {}]; {}] = [",
+        PAIRS.len(),
+        BINARY.len()
+    );
     for name in BINARY {
         println!("    // {name}");
         print!("    [");
         for (a, b) in PAIRS {
-            print!("{:#018x}, ", binary(name, a, b).unwrap_or(f64::NAN).to_bits());
+            print!(
+                "{:#018x}, ",
+                binary(name, a, b).unwrap_or(f64::NAN).to_bits()
+            );
         }
         println!("],");
     }
