@@ -1423,6 +1423,9 @@ pub struct Assembly {
     /// occurrences inside them ([`placed`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub poses: Vec<PlacedPose>,
+    /// Occurrences placed as the mirror image of others, following them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mirrors: Vec<crate::occurrence_mirror::OccurrenceMirror>,
 }
 
 impl Assembly {
@@ -1549,6 +1552,7 @@ impl Assembly {
             && self.rigid_groups.is_empty()
             && self.item_numbers.is_empty()
             && self.poses.is_empty()
+            && self.mirrors.is_empty()
     }
 }
 

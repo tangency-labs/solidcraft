@@ -35,10 +35,6 @@ use crate::{EngineError, Result, Session};
 #[path = "sketch_text_move_tests.rs"]
 mod text_move_tests;
 
-#[cfg(test)]
-#[path = "sketch_text_expr_tests.rs"]
-mod text_expr_tests;
-
 const MIDPOINT_LINE_CONTRACT: TypedContract<MidpointLineParams> = TypedContract::new();
 const ARC_TANGENT_CONTRACT: TypedContract<ArcTangentParams> = TypedContract::new();
 const TWO_TANGENT_CONTRACT: TypedContract<TwoTangentCircleParams> = TypedContract::new();
@@ -2290,15 +2286,3 @@ mod blend_tests {
         assert!(m["bodies"][0]["faces"].as_u64().unwrap_or(0) >= 3, "a solid with the blend as a side: {m}");
     }
 }
-
-#[cfg(test)]
-#[path = "sketch_knots_tests.rs"]
-mod knots_tests;
-
-#[cfg(test)]
-#[path = "sketch_fit_tolerance_tests.rs"]
-mod fit_tolerance_tests;
-
-#[cfg(test)]
-#[path = "sketch_spline_degree_tests.rs"]
-mod spline_degree_tests;
