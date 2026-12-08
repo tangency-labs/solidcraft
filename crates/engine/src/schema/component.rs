@@ -3,11 +3,11 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
+use cad_values::Vec3;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::Occurrence;
 
 use super::check::{located, whole};
@@ -1641,8 +1641,15 @@ fn occurrence_or_component_required(schema: &mut Schema) {
 
 fn drag_schema(schema: &mut Schema) {
     schema.insert("anyOf".into(), json!([{"required": ["occurrence"]}, {"required": ["path"]}]));
-    require(schema, "at");
-    require(schema, "point");
+    // A move by `at` and `point`, or a turn by `rotate`: one or the other.
+    schema.insert(
+        "allOf".into(),
+        json!([
+            {"anyOf": [{"required": ["at", "point"]}, {"required": ["rotate"]}]},
+            {"not": {"required": ["rotate", "at"]}},
+            {"not": {"required": ["rotate", "point"]}}
+        ]),
+    );
 }
 
 fn move_schema(schema: &mut Schema) {
@@ -2187,10 +2194,39 @@ pub struct DragKeys {
     #[serde(default, deserialize_with = "point_key", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Point3")]
     pub point: Option<Point3>,
+    /// Turn the placement instead of moving it by `point - at` (the viewport's right-button
+    /// drag): by `angle` radians about the world line through `origin` along `axis`. Not with
+    /// `at` and `point`.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "DragRotate")]
+    pub rotate: Option<DragRotate>,
     /// Reply `continuous`, for a drag that goes on over several calls (the viewport's). It
     /// changes nothing else. Default: `false`.
     #[serde(default)]
     pub continuous: Option<bool>,
+}
+
+/// The turn a drag made, as its reply gives it back.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DragTurned {
+    /// A point on the line turned about, in world coordinates (mm).
+    pub origin: [f64; 3],
+    /// The line's direction, in world coordinates.
+    pub axis: [f64; 3],
+    /// How far it turned, in radians (right-handed about `axis`).
+    pub angle: f64,
+}
+
+/// `occurrence.drag`'s `rotate`: a turn about a world line.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DragRotate {
+    /// A point on the line turned about, in world coordinates (mm).
+    pub origin: Point3,
+    /// The line's direction, in world coordinates; its largest component above 1e-9 and below 1e150.
+    pub axis: Direction3,
+    /// How far to turn, in radians (right-handed about `axis`).
+    pub angle: f64,
 }
 
 /// `occurrence.drag`'s parameters: [`DragKeys`], read as the handler reads them: `path` stands
@@ -2206,11 +2242,15 @@ impl<'de> Deserialize<'de> for DragParams {
                 return Err(D::Error::custom(whole("give `occurrence` or `path` (1..64 occurrence ids)")));
             }
             read_stages::<DragKeys, D::Error>(&value, &[&["occurrence", "path"]])?;
-            if value.get("at").is_none() || value.get("point").is_none() {
+            if value.get("rotate").is_some() {
+                if value.get("at").is_some() || value.get("point").is_some() {
+                    return Err(D::Error::custom(whole("give either `rotate` or `at` and `point`, not both")));
+                }
+            } else if value.get("at").is_none() || value.get("point").is_none() {
                 return Err(D::Error::custom(whole("`at` and `point` must both be given")));
             }
         }
-        staged(&value, &[&["at"], &["point"]]).map(DragParams)
+        staged(&value, &[&["at"], &["point"], &["rotate"]]).map(DragParams)
     }
 }
 
@@ -2225,8 +2265,11 @@ pub struct DragResult {
     pub path: Vec<u64>,
     /// The occurrences moved: it first, then those a chain of joints carries with it.
     pub moved: Vec<u64>,
-    /// How far they moved, `point - at` (mm).
+    /// How far they moved, `point - at` (mm); zero for a turn.
     pub translate: [f64; 3],
+    /// The turn given as `rotate`, when the call turned the placement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotate: Option<DragTurned>,
     /// What the call gave as `continuous`.
     pub continuous: bool,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
@@ -2444,6 +2487,34 @@ pub struct BodyEdgeLinesResult {
     /// The bodies set.
     pub bodies: Vec<String>,
     /// Whether they now draw their edge lines.
+    pub show: bool,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Draw mesh bodies with or without their triangles' sides as faint lines.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct BodyTriangleEdgesParams {
+    /// The mesh body, by name. Give this or `bodies`.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// Several mesh bodies, by name. Give this or `body`.
+    #[serde(default)]
+    pub bodies: Option<Vec<String>>,
+    /// `true` (the default) draws each side of the bodies' triangles as a faint line, in every
+    /// visual style and with their edge lines hidden too; `false` draws only their outlines.
+    #[serde(default)]
+    pub show: Option<bool>,
+}
+
+/// What `body.triangle_edges` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BodyTriangleEdgesResult {
+    /// The bodies set.
+    pub bodies: Vec<String>,
+    /// Whether they now draw their triangle edges.
     pub show: bool,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

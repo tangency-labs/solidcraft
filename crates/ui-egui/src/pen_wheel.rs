@@ -115,7 +115,8 @@ fn slot(offset: Vec2) -> Option<usize> {
 
 /// A flick must move from the press, even when the displayed wheel was moved away from an edge.
 fn flick_offset(pointer: Option<Pos2>, press: Pos2, center: Pos2) -> Option<Vec2> {
-    pointer.filter(|p| p.distance(press) >= DEAD_ZONE).map(|p| p - center)
+    let from = |p: Pos2| (f64::from(p.x), f64::from(p.y));
+    pointer.filter(|&p| solidcraft_viewport::moved_past(from(p), from(press), f64::from(DEAD_ZONE))).map(|p| p - center)
 }
 
 /// What this frame's input does. `offset`: the pointer from the centre. `released`: the opening

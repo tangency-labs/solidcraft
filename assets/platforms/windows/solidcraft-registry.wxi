@@ -31,6 +31,10 @@
   <RegistryValue Root="HKMU" Key="Software\Classes\Applications\solidcraft.exe\shell\open\command" Value="&quot;[#SolidcraftExe]&quot; &quot;%1&quot;" Type="string" />
   <RegistryValue Root="HKMU" Key="Software\Classes\Applications\solidcraft.exe\SupportedTypes" Name=".sc" Value="" Type="string" />
   <RegistryValue Root="HKMU" Key="Software\Classes\Applications\solidcraft.exe\SupportedTypes" Name=".solidcraft" Value="" Type="string" />
+  <RegistryValue Root="HKMU" Key="Software\Classes\Applications\solidcraft.exe\SupportedTypes" Name=".scprt" Value="" Type="string" />
+  <RegistryValue Root="HKMU" Key="Software\Classes\Applications\solidcraft.exe\SupportedTypes" Name=".scasm" Value="" Type="string" />
+  <RegistryValue Root="HKMU" Key="Software\Classes\Applications\solidcraft.exe\SupportedTypes" Name=".scdwg" Value="" Type="string" />
+  <RegistryValue Root="HKMU" Key="Software\Classes\Applications\solidcraft.exe\SupportedTypes" Name=".scdwgt" Value="" Type="string" />
   <RegistryValue Root="HKMU" Key="Software\Classes\Applications\solidcraft.exe\SupportedTypes" Name=".step" Value="" Type="string" />
   <RegistryValue Root="HKMU" Key="Software\Classes\Applications\solidcraft.exe\SupportedTypes" Name=".stp" Value="" Type="string" />
   <RegistryValue Root="HKMU" Key="Software\Classes\Applications\solidcraft.exe\SupportedTypes" Name=".igs" Value="" Type="string" />

@@ -5,10 +5,19 @@
 # 1-14 are the kernel; `solidcore-kernel` holds what is not cut out of it yet.
 #
 # [facade]: `crate` is the kernel's one public crate. The crates in `behind` are the kernel's
-# own: only the facade and other crates in `behind` may depend on them.
+# own: only the facade and other crates in `behind` may depend on them. The open maths crates stay
+# out of `behind`: solidcore-numerics, solidcore-geom and solidcore-nurbs when they are cut, and
+# cad-geom and cad-nurbs until they fold into them. Any crate may name those, SolidCraft's app crates
+# included (docs/layers.md). SolidCraft's kernel adapter (crates/kernel-solidcore, crates/smlib) may
+# also name the crates in `behind`; SolidCraft's `cargo xtask layers` checks that side.
 
 [layers]
 "cad-values" = 0
+"cad-mesh" = 1
+"cad-geom" = 1
+"cad-nurbs" = 0
+"cad-refusals" = 0
+"solidcore-failure" = 0
 "solidcore-kernel" = 8
 "solidcore-sweep" = 9
 "solidcore-blend" = 11
