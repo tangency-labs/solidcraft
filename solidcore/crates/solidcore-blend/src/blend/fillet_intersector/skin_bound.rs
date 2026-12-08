@@ -87,13 +87,13 @@
 //! Deviations: not upstream. No recursion: the pieces wait on a work list, at most
 //! [`MAX_PIECES`] per span.
 
-use crate::geom::certified::above;
+use crate::geom::certified::{above, next_down, next_up};
 use crate::geom::extent2d::Extent2d;
 use crate::kernel::Kernel;
 use crate::math::{Point3, EFF_ZERO};
 use crate::nurbs::math::gamma;
 use crate::offset::construction::bernstein::{Bernstein2, Binomials};
-use crate::query::distance_bound::{pieces_about, Piece};
+use crate::query::distance_bound::{pieces_about, BezierPatches, Piece};
 use crate::surface::surface::Surface;
 use crate::{Result, SolidError};
 
@@ -418,6 +418,128 @@ fn quotient_range(n: &Poly, d: &Poly, bi: &Binomials) -> Result<Option<(f64, f64
         hi = hi.max(q_hi + gamma(1) * q_hi.abs());
     }
     Ok((lo.is_finite() && hi.is_finite()).then_some((lo, hi)))
+}
+
+/// Encloses the radius about the stored centre curve at the same longitudinal
+/// parameter over the skin's full natural domain. This checks the NURBS fit
+/// against the traced spine, including the portions used for trimming.
+pub(crate) fn round_within_radius(
+    k: &Kernel,
+    skin: &crate::nurbs::b_spline_surface::BSplineSurface,
+    centre: &crate::nurbs::b_spline_curve::BSplineCurve,
+    radius: f64,
+    tolerance: f64,
+) -> Result<bool> {
+    use crate::nurbs::b_spline_surface::BSplineSurface;
+    use crate::nurbs::srf_basic::Surface as Net;
+    if !(tolerance > 0.0 && radius > tolerance && radius.is_finite()) {
+        return Ok(false);
+    }
+    let Some(curve) = centre.gw_nurb() else {
+        return Ok(false);
+    };
+    let extent = skin.natural_uv_domain();
+    let span = centre.natural_interval();
+    if extent.min().x < span.min() || extent.max().x > span.max() {
+        return Ok(false);
+    }
+    // A tensor net constant in v represents the centre in its original u
+    // parameters, without fitting or reparameterising it.
+    let net = Net::new(
+        curve.cpts().iter().map(|&p| vec![p, p]).collect(),
+        curve.degree(),
+        1,
+        curve.knots().to_vec(),
+        vec![
+            extent.min().y,
+            extent.min().y,
+            extent.max().y,
+            extent.max().y,
+        ],
+    )?;
+    let origin = centre.evaluate_point(span.min())?;
+    let (skin, _) = pieces_about(k, &Surface::from(skin.copy()), None, origin)?;
+    let (mut spine, _) = pieces_about(
+        k,
+        &Surface::from(BSplineSurface::from_nurb(net, false)),
+        None,
+        origin,
+    )?;
+    spine.sort_by(|a, b| a.uv[1].total_cmp(&b.uv[1]));
+    let lower = next_up(radius - tolerance);
+    let upper = next_down(radius + tolerance);
+    let limit_lo = next_up(lower * lower);
+    let limit_hi = next_down(upper * upper);
+    let bi = Binomials::new();
+    let mut pairs = 0;
+    for patch in &skin {
+        k.check_cancelled(OP)?;
+        let [start, end, _, _] = patch.uv;
+        let mut covered = start;
+        for axis in spine
+            .iter()
+            .skip(spine.partition_point(|p| p.uv[1] <= start))
+        {
+            if axis.uv[0] >= end {
+                break;
+            }
+            let lo = start.max(axis.uv[0]);
+            let hi = end.min(axis.uv[1]);
+            pairs += 1;
+            if lo > covered || hi <= lo || pairs > crate::query::distance_bound::MAX_PATCHES {
+                return Ok(false);
+            }
+            let [x, y, z, w] = over_radius_span(patch, lo, hi);
+            let [a, b, c, d] = over_radius_span(axis, lo, hi);
+            let weight = w.mul(&d, &bi)?;
+            let square = |p: &Poly, q: &Poly| -> Result<Poly> {
+                let delta = p.mul(&d, &bi)?.add_scaled(&w.mul(q, &bi)?, -1.0, &bi)?;
+                delta.mul(&delta, &bi)
+            };
+            let distance = square(&x, &a)?
+                .add_scaled(&square(&y, &b)?, 1.0, &bi)?
+                .add_scaled(&square(&z, &c)?, 1.0, &bi)?;
+            if !quotient_range(&distance, &weight.mul(&weight, &bi)?, &bi)?
+                .is_some_and(|(min, max)| min >= limit_lo && max <= limit_hi)
+            {
+                return Ok(false);
+            }
+            covered = hi;
+        }
+        if covered != end {
+            return Ok(false);
+        }
+    }
+    Ok(!skin.is_empty())
+}
+
+/// Restriction to the common knot span. The two ratios used by de Casteljau
+/// carry the rounding of a difference and division. Two splits of a degree-p
+/// row, including the relative coordinate of the second split, are covered by
+/// gamma(24(p+1)) of the original coefficient magnitude.
+fn over_radius_span(piece: &Piece, lo: f64, hi: f64) -> [Poly; 4] {
+    let [start, end, _, _] = piece.uv;
+    let u = |t: f64| ((t - start) / (end - start)).clamp(0.0, 1.0);
+    let (a, b) = (u(lo), u(hi));
+    piece.h.each_ref().map(|p| {
+        if (lo, hi) == (start, end) {
+            return Poly {
+                p: p.clone(),
+                e: piece.err,
+            };
+        }
+        // Use the larger range for the first split. The next relative
+        // parameter then divides by at least 1/2, even next to a knot.
+        let restricted = if b >= 0.5 {
+            p.split_u(b).0.split_u(a / b).1
+        } else {
+            p.split_u(a).1.split_u((b - a) / (1.0 - a)).0
+        };
+        Poly {
+            p: restricted,
+            e: piece.err + gamma(24 * (p.degrees().0 + 1)) * (p.max_abs_coefficient() + piece.err),
+        }
+    })
 }
 
 impl BallFamily {
@@ -843,34 +965,41 @@ fn combine(phi_lo: f64, phi_hi: f64) -> f64 {
     }
 }
 
-/// The proved bound of `|phi|` (module docs) over the skin `skin` on the rectangle `u` x `v`
-/// of its parameters, against the family `family`: every piece is bounded, and a piece over
-/// `tol` is quartered while fewer than [`MAX_PIECES`] are made; the largest bound over the
-/// pieces left. Infinite where a piece is not proved, or the skin has no Bézier pieces with
-/// positive weights.
+/// The proved bound of `|phi|` (module docs) over the skin, decomposed once into its Bézier
+/// patches `skin` ([`BezierPatches::of`], which the caller takes for an unsupported skin as
+/// one with no proved bound), on the rectangle `u` x `v` of its parameters, against the
+/// family `family`: every piece is bounded, and a piece over `tol` is quartered while fewer
+/// than [`MAX_PIECES`] are made; the largest bound over the pieces left. Infinite where a
+/// piece is not proved, or the skin has no Bézier pieces with positive weights.
 ///
 /// # Errors
 ///
 /// A cancellation; those of the pieces' construction other than their being unsupported.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn span_bound(
     k: &Kernel,
-    skin: &Surface,
+    skin: &BezierPatches,
     family: &BallFamily,
     u: [f64; 2],
     v: [f64; 2],
     tol: f64,
     bi: &Binomials,
+    proved: &mut SpanProofs,
 ) -> Result<f64> {
     let [u0, u1] = u;
     let [v0, v1] = v;
     let rect = Extent2d::from_bounds(u0, v0, u1, v1);
-    let (mut work, slack) = match pieces_about(k, skin, Some(&rect), family.origin) {
+    let (mut work, slack) = match skin.pieces_about(Some(&rect), family.origin) {
         Ok(found) => found,
         Err(SolidError::Unsupported { .. }) => return Ok(f64::INFINITY),
         Err(e) => return Err(e),
     };
     if work.is_empty() {
         return Ok(f64::INFINITY);
+    }
+    let key = proof_key(family, &work, slack, tol);
+    if let Some(&bound) = proved.get(&key) {
+        return Ok(bound);
     }
     let mut made = work.len();
     let mut worst = 0.0_f64;
@@ -900,7 +1029,46 @@ pub(super) fn span_bound(
             work.extend(piece.quarters()?);
         }
     }
+    proved.insert(key, worst + slack);
     Ok(worst + slack)
+}
+
+/// The bounds [`span_bound`] proved on one curve's skins, kept across the skin check's rounds
+/// (each round builds the skin again from its stations, and a span whose stations, skin and
+/// balls did not change is the same proof): by [`proof_key`].
+pub(super) type SpanProofs = std::collections::HashMap<Vec<u64>, f64>;
+
+/// Everything [`span_bound`]'s bound is a function of, by its bits: the family (its origin,
+/// its correspondence's knots, its centre's and radius's coefficients and its range), the
+/// pieces in their order (their coefficients, their error and their rectangle), the slack
+/// and the tolerance. Two spans with one key have one bound, to the bit.
+fn proof_key(family: &BallFamily, pieces: &[Piece], slack: f64, tol: f64) -> Vec<u64> {
+    let mut key = Vec::new();
+    let mut put = |x: f64| key.push(x.to_bits());
+    let o = family.origin;
+    [o.x, o.y, o.z, slack, tol].into_iter().for_each(&mut put);
+    for (t, tau) in &family.knots {
+        put(*t);
+        put(*tau);
+    }
+    for poly in family.c.iter().chain([&family.r]) {
+        // (each polynomial's length, so the coefficients of one cannot pass for another's)
+        #[allow(clippy::cast_precision_loss)]
+        put(poly.len() as f64);
+        poly.iter().copied().for_each(&mut put);
+    }
+    family.range.into_iter().for_each(&mut put);
+    for piece in pieces {
+        put(piece.err);
+        piece.uv.into_iter().for_each(&mut put);
+        for h in &piece.h {
+            let (du, dv) = h.degrees();
+            #[allow(clippy::cast_precision_loss)]
+            [du as f64, dv as f64].into_iter().for_each(&mut put);
+            h.coefficients().iter().copied().for_each(&mut put);
+        }
+    }
+    key
 }
 
 /// The two halves of a piece in its first parameter (de Casteljau at one half), each with the
@@ -982,6 +1150,39 @@ pub(super) mod tests {
         )
     }
 
+    #[test]
+    fn radius_fit_checks_between_sections_and_at_spine_knots() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::surface::surface::SurfaceKind;
+        let spine = Curve::new(
+            vec![
+                CPoint::new(0.0, 0.0, 0.0, NOW),
+                CPoint::new(0.8, 0.0, 0.0, NOW),
+                CPoint::new(0.9999999999, 0.0, 0.0, NOW),
+                CPoint::new(1.0, 0.0, 0.0, NOW),
+            ],
+            1,
+            vec![0.0, 0.0, 0.8, 0.9999999999, 1.0, 1.0],
+        )
+        .unwrap();
+        let spine = BSplineCurve::from_gw_nurb(3, &spine);
+        let k = Kernel::default();
+        // A cubic bulge vanishes at both ends and at the midpoint.
+        let exact = bulged_tube(0.5, 0.0);
+        let wrong = bulged_tube(0.5, 0.004);
+        for (surface, inside) in [(exact, true), (wrong, false)] {
+            let SurfaceKind::BSpline(surface) = surface.kind() else {
+                panic!("the tube has a B-spline net");
+            };
+            assert_eq!(
+                round_within_radius(&k, surface, &spine, 0.5, 4e-5).unwrap(),
+                inside
+            );
+        }
+    }
+
     fn ball(x: f64, r: f64) -> Ball {
         Ball {
             c: Point3::new(x, 0.0, 0.0),
@@ -1000,14 +1201,74 @@ pub(super) mod tests {
         let k = &Kernel::default();
         span_bound(
             k,
-            skin,
+            &BezierPatches::of(k, skin).unwrap(),
             family,
             [0.0, 1.0],
             [0.0, 1.0],
             tol,
             &Binomials::new(),
+            &mut SpanProofs::new(),
         )
         .unwrap()
+    }
+
+    /// A proof kept from an earlier round is the bound the span proves afresh, to the bit,
+    /// and is taken only for the same skin, family and tolerance: another tube, other balls or
+    /// another tolerance are proved again (and keep their own bounds).
+    #[test]
+    fn a_kept_proof_is_the_fresh_bound_of_the_same_span() {
+        fn bound(skin: &Surface, family: &BallFamily, tol: f64, proved: &mut SpanProofs) -> f64 {
+            let k = &Kernel::default();
+            span_bound(
+                k,
+                &BezierPatches::of(k, skin).unwrap(),
+                family,
+                [0.0, 1.0],
+                [0.0, 1.0],
+                tol,
+                &Binomials::new(),
+                proved,
+            )
+            .unwrap()
+        }
+        let r0 = 2.0;
+        let mut proved = SpanProofs::new();
+        let cases = [
+            (
+                bulged_tube(r0 + 1e-3, 0.0),
+                family(&[0.0, 0.5, 1.0], |_| r0),
+                4e-5,
+            ),
+            (
+                bulged_tube(r0 + 2e-3, 0.0),
+                family(&[0.0, 0.5, 1.0], |_| r0),
+                4e-5,
+            ),
+            (
+                bulged_tube(r0 + 1e-3, 0.0),
+                family(&[0.0, 0.5, 1.0], |x| r0 + 1e-3 * x),
+                4e-5,
+            ),
+            (
+                bulged_tube(r0 + 1e-3, 0.0),
+                family(&[0.0, 0.5, 1.0], |_| r0),
+                1e-2,
+            ),
+        ];
+        let first: Vec<f64> = cases
+            .iter()
+            .map(|(s, f, t)| bound(s, f, *t, &mut proved))
+            .collect();
+        assert_eq!(proved.len(), cases.len());
+        let again: Vec<f64> = cases
+            .iter()
+            .map(|(s, f, t)| bound(s, f, *t, &mut proved))
+            .collect();
+        assert_eq!(proved.len(), cases.len());
+        for ((s, f, t), (a, b)) in cases.iter().zip(first.iter().zip(&again)) {
+            assert_eq!(a.to_bits(), b.to_bits());
+            assert_eq!(a.to_bits(), bound_of(s, f, *t).to_bits());
+        }
     }
 
     /// A tube of radius `r0 + delta` about balls of radius `r0` is `delta` outside their

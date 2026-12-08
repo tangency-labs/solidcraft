@@ -18,8 +18,8 @@ use solidcraft_geom::prelude::*;
 use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
+use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Plane, Vec3};
 use solidcraft_geom::Aabb3;
 
 use solidcraft_sketch::linalg;
@@ -1080,6 +1080,13 @@ impl JointExprs {
 /// Largest offset or value an expression may give a joint (mm, or radians for an angle).
 pub(crate) const MAX_EXPR_VALUE: f64 = 1e9;
 
+#[cfg(test)]
+thread_local! {
+    /// Test counters: asks of [`Params::values`] (each was a `param_values()` before) and evaluations.
+    pub(crate) static PARAM_USES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static PARAM_EVALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A design's parameter values, worked out the first time an expression names one and kept for
 /// the next: a pass over the joints works out every joint's expressions again, and each would
 /// otherwise evaluate every parameter of the design anew.
@@ -1093,20 +1100,31 @@ impl<'a> Params<'a> {
         Params { doc, vals: std::cell::OnceCell::new() }
     }
 
+    /// Every parameter's value, as `doc.param_values()` gives them, worked out once (`doc` is
+    /// borrowed for as long as `self` lives, so it cannot change in between).
+    pub(crate) fn values(&self) -> &BTreeMap<String, crate::expr::Value> {
+        #[cfg(test)]
+        PARAM_USES.with(|n| n.set(n.get() + 1));
+        self.once()
+    }
+
+    fn once(&self) -> &BTreeMap<String, crate::expr::Value> {
+        self.vals.get_or_init(|| {
+            #[cfg(test)]
+            PARAM_EVALS.with(|n| n.set(n.get() + 1));
+            self.doc.param_values().0
+        })
+    }
+
     /// What [`Document::eval`] gives for `e`.
     pub fn eval(&self, e: &str, kind: crate::expr::Kind) -> Result<f64> {
-        crate::expr::eval_with(e, &|n| {
-            self.vals.get_or_init(|| self.doc.param_values().0).get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`")))
-        })?
-        .to_kind(kind)
+        crate::expr::eval_with(e, &|n| self.once().get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`"))))?.to_kind(kind)
     }
 
     /// Evaluate `e` to `kind` with extra local bindings (e.g. `step`, `t`) shadowing parameters.
     pub fn eval_with_vars(&self, e: &str, kind: crate::expr::Kind, vars: &[(&str, crate::expr::Value)]) -> Result<f64> {
-        crate::expr::eval_with_vars(e, vars, &|n| {
-            self.vals.get_or_init(|| self.doc.param_values().0).get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`")))
-        })?
-        .to_kind(kind)
+        crate::expr::eval_with_vars(e, vars, &|n| self.once().get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`"))))?
+            .to_kind(kind)
     }
 }
 
@@ -1405,6 +1423,9 @@ pub struct Assembly {
     /// occurrences inside them ([`placed`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub poses: Vec<PlacedPose>,
+    /// Occurrences placed as the mirror image of others, following them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mirrors: Vec<crate::occurrence_mirror::OccurrenceMirror>,
 }
 
 impl Assembly {
@@ -1531,6 +1552,7 @@ impl Assembly {
             && self.rigid_groups.is_empty()
             && self.item_numbers.is_empty()
             && self.poses.is_empty()
+            && self.mirrors.is_empty()
     }
 }
 
@@ -1679,13 +1701,13 @@ fn in_side(doc: &Document, occurrence: u64, inside: &[u64]) -> Result<Mat> {
 /// in the component that owns it (no cross-component fallback), and a placement's datum resolves
 /// in the world ([`crate::construct::resolve_datum`]) and is mapped into the side's frame.
 pub fn resolve_axis_ref(doc: &Document, st: &ModelState, occurrence: u64, axis: &AxisRef) -> Result<(Vec3, Vec3)> {
-    axis_ref(doc, st, occurrence, (occurrence, &[]), axis)
+    axis_ref(doc, st, occurrence, (occurrence, &[]), axis, &Params::new(doc))
 }
 
 /// [`resolve_axis_ref`] for `occurrence`, the part of a joint side that is on `side`: its
 /// occurrence and the occurrences inside it down to the part, which is where a placement's
 /// datum is mapped into the part's frame from ([`in_side`]).
-fn axis_ref(doc: &Document, st: &ModelState, occurrence: u64, side: (u64, &[u64]), axis: &AxisRef) -> Result<(Vec3, Vec3)> {
+fn axis_ref(doc: &Document, st: &ModelState, occurrence: u64, side: (u64, &[u64]), axis: &AxisRef, params: &Params) -> Result<(Vec3, Vec3)> {
     let comp = component_of(doc, occurrence)?;
     match axis {
         AxisRef::Target(AxisTarget::Origin { axis }) => {
@@ -1729,8 +1751,7 @@ fn axis_ref(doc: &Document, st: &ModelState, occurrence: u64, side: (u64, &[u64]
             }
         }
         AxisRef::Target(AxisTarget::Geo { geo }) => {
-            let (vals, _) = doc.param_values();
-            let ctx = crate::construct::Ctx { doc, vals: &vals, st, depth: 0, component: comp };
+            let ctx = crate::construct::Ctx { doc, vals: params.values(), st, depth: 0, component: comp };
             crate::construct::line(&ctx, geo)
         }
     }
@@ -1739,14 +1760,14 @@ fn axis_ref(doc: &Document, st: &ModelState, occurrence: u64, side: (u64, &[u64]
 /// Resolve a joint origin to a frame in its component's coordinates (its `occurrence`'s: an
 /// origin with occurrences `inside` is resolved on its part and carried up through them).
 pub fn resolve_origin(doc: &Document, st: &ModelState, o: &JointOrigin) -> Result<Mat> {
-    origin_frame(doc, st, o, false, &|comp| component_bodies(doc, st, comp))
+    origin_frame(doc, st, o, false, &|comp| component_bodies(doc, st, comp), &Params::new(doc))
 }
 
 /// [`resolve_origin`] with the occurrences `inside` where the design itself has them, whatever
 /// pose a flexible occurrence of a linked subassembly shows its copies of them in: what a
 /// feature reads, so that what it builds does not depend on where a joint stands.
 pub fn resolve_origin_as_designed(doc: &Document, st: &ModelState, o: &JointOrigin) -> Result<Mat> {
-    origin_frame(doc, st, o, true, &|comp| component_bodies(doc, st, comp))
+    origin_frame(doc, st, o, true, &|comp| component_bodies(doc, st, comp), &Params::new(doc))
 }
 
 /// [`resolve_origin`] with `bodies_for` giving a component's bodies: the solver groups them once
@@ -1757,7 +1778,7 @@ fn resolve_origin_with<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
     o: &JointOrigin,
     bodies_for: &impl Fn(u64) -> B,
 ) -> Result<Mat> {
-    origin_frame(doc, st, o, false, bodies_for)
+    origin_frame(doc, st, o, false, bodies_for, &Params::new(doc))
 }
 
 /// What `resolve_origin`, `resolve_origin_as_designed` and `resolve_origin_with` share: the
@@ -1769,8 +1790,9 @@ fn origin_frame<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
     o: &JointOrigin,
     designed: bool,
     bodies_for: &impl Fn(u64) -> B,
+    params: &Params,
 ) -> Result<Mat> {
-    let on_part = resolve_on_part(doc, st, o, bodies_for)?;
+    let on_part = resolve_on_part_with(doc, st, o, bodies_for, params)?;
     if o.inside.is_empty() {
         return Ok(on_part);
     }
@@ -1784,6 +1806,17 @@ pub(crate) fn resolve_on_part<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
     st: &ModelState,
     side: &JointOrigin,
     bodies_for: &impl Fn(u64) -> B,
+) -> Result<Mat> {
+    resolve_on_part_with(doc, st, side, bodies_for, &Params::new(doc))
+}
+
+/// [`resolve_on_part`] with the design's parameter values shared with the caller's other origins.
+fn resolve_on_part_with<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
+    doc: &Document,
+    st: &ModelState,
+    side: &JointOrigin,
+    bodies_for: &impl Fn(u64) -> B,
+    params: &Params,
 ) -> Result<Mat> {
     let part;
     let o = if side.inside.is_empty() {
@@ -1801,14 +1834,14 @@ pub(crate) fn resolve_on_part<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
         {
             return Ok(found);
         }
-        let made = resolve_snap(doc, st, o, side)?;
+        let made = resolve_snap(doc, st, o, side, params)?;
         st.origin_frames.note_resolved();
         if let Some((key, bodies)) = kept {
             st.origin_frames.put(key, made, bodies);
         }
         return Ok(made);
     }
-    resolve_snap(doc, st, o, side)
+    resolve_snap(doc, st, o, side, params)
 }
 
 /// What [`ModelState::origin_frames`] keys an origin by: its definition, its component, and each
@@ -1837,7 +1870,7 @@ fn origin_key<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
 }
 
 /// [`resolve_origin`] of an origin on one part, from the bodies.
-fn resolve_snap(doc: &Document, st: &ModelState, o: &JointOrigin, side: &JointOrigin) -> Result<Mat> {
+fn resolve_snap(doc: &Document, st: &ModelState, o: &JointOrigin, side: &JointOrigin, params: &Params) -> Result<Mat> {
     let bad = || {
         DocError::Invalid(
             if o.snap.strict_alignment() {
@@ -1884,7 +1917,6 @@ fn resolve_snap(doc: &Document, st: &ModelState, o: &JointOrigin, side: &JointOr
         }
         Snap::Plane { plane, pick, x } => {
             let comp = component_of(doc, o.occurrence)?;
-            let (vals, _) = doc.param_values();
             // A construction plane is kept evaluated in its owning component's frame and stays
             // bound to it: a plane of another component is refused, and the side reads its own
             // component's as it is. Every other kind resolves in the world (the root's origin
@@ -1895,11 +1927,11 @@ fn resolve_snap(doc: &Document, st: &ModelState, o: &JointOrigin, side: &JointOr
                     if doc.feature(feature.0).map(|f| f.component) != Some(comp) {
                         return Err(DocError::Unknown(format!("construction plane is not on this component (occurrence {})", o.occurrence)));
                     }
-                    doc.resolve_plane_in(&vals, plane, 0, comp, Some(st))?
+                    doc.resolve_plane_in(params.values(), plane, 0, comp, Some(st))?
                 }
                 _ => {
                     let inv = in_side(doc, side.occurrence, &side.inside)?;
-                    let world = doc.resolve_plane_in(&vals, plane, 0, 0, Some(st))?;
+                    let world = doc.resolve_plane_in(params.values(), plane, 0, 0, Some(st))?;
                     Plane::new(apply_point(&inv, world.origin), apply_vector(&inv, world.x), apply_vector(&inv, world.y)).ok_or_else(bad)?
                 }
             };
@@ -1938,7 +1970,7 @@ fn resolve_snap(doc: &Document, st: &ModelState, o: &JointOrigin, side: &JointOr
                         return Err(DocError::Invalid("between-faces snap cannot nest another between-faces reference".into()));
                     }
                     let inner_origin = JointOrigin::new(o.occurrence, inner.as_ref().clone());
-                    let inner_frame = resolve_snap(doc, st, &inner_origin, side)?;
+                    let inner_frame = resolve_snap(doc, st, &inner_origin, side, params)?;
                     let at = Vec3::new(inner_frame[3][0], inner_frame[3][1], inner_frame[3][2]);
                     let inner_x = Vec3::new(inner_frame[0][0], inner_frame[0][1], inner_frame[0][2]);
                     (at, Some(inner_x), inner.strict_alignment())
@@ -1954,7 +1986,7 @@ fn resolve_snap(doc: &Document, st: &ModelState, o: &JointOrigin, side: &JointOr
         }
         Snap::Axis { axis, pick, x } => {
             let comp = component_of(doc, o.occurrence)?;
-            let (line_origin, line_dir) = axis_ref(doc, st, o.occurrence, (side.occurrence, &side.inside), axis)?;
+            let (line_origin, line_dir) = axis_ref(doc, st, o.occurrence, (side.occurrence, &side.inside), axis, params)?;
             let z = line_dir.normalized().ok_or_else(bad)?;
             let origin = match pick {
                 Some(p) => line_origin + z * (*p - line_origin).dot(z),
@@ -2193,6 +2225,12 @@ pub struct Solution {
     pub pair_dof: BTreeMap<(u64, u64), usize>,
     /// Occurrences fixed in place (grounded, or the root's).
     pub fixed: Vec<u64>,
+    /// Occurrences the solve places only through a hold of a joined group nothing fixed reaches:
+    /// afloat, however their group's joints place them, so asking whether driving them moves
+    /// anything still answers as before (#26373). Solver ids; [`placed`'s fold] maps the copies
+    /// of linked subassemblies to their occurrence.
+    #[serde(skip)]
+    pub ungrounded: BTreeSet<u64>,
     /// New world transforms of the copies that flexible occurrences of linked subassemblies have
     /// of the occurrences inside them: the flexible occurrence, the inner occurrence, and where
     /// the joints place that copy ([`placed`]).
@@ -2209,6 +2247,24 @@ impl Solution {
             || self.world.contains_key(&occurrence)
             || self.fixed.binary_search(&occurrence).is_ok()
             || self.placed.iter().any(|copy| copy.occurrence == occurrence)
+    }
+
+    /// Whether the solve places `occurrence` from anything fixed — the root or a grounded part —
+    /// rather than through a hold of a joined group nothing fixed reaches ([#26373]): an afloat
+    /// part is placed, but driving it moves nothing but its own group.
+    pub fn reaches_ground(&self, occurrence: u64) -> bool {
+        occurrence == 0 || (self.reaches(occurrence) && !self.ungrounded.contains(&occurrence))
+    }
+
+    /// The same solve with the placements of the joined groups nothing fixed reaches left out: a
+    /// drive moves nothing there, though any other solve places the groups ([#26373]). What the
+    /// solve says of them stays (`ungrounded`, and their `dof`), so a reply reads the solve's
+    /// answer, not the drive's.
+    pub fn grounded_placements(&self) -> Solution {
+        let mut sol = self.clone();
+        sol.world.retain(|occ, _| !self.ungrounded.contains(occ));
+        sol.placed.retain(|copy| !self.ungrounded.contains(&copy.occurrence));
+        sol
     }
 }
 
@@ -2609,19 +2665,76 @@ type Group = (Vec<u64>, BTreeSet<u64>, BTreeSet<(u64, usize)>);
 /// sides; loops that share a value (of a joint, or one feeding them through links) are solved
 /// together.
 fn loop_groups(tree: &Tree, closing: &[u64], asm: &Assembly, linked: &BTreeSet<(u64, usize)>) -> Vec<Group> {
-    let mut groups: Vec<Group> = Vec::new();
-    for id in closing {
-        let Some((mut around, mut touches)) = one_loop(tree, *id, asm, linked) else { continue };
-        let mut members = vec![*id];
-        groups.retain(|(c, a, t)| {
-            if t.is_disjoint(&touches) {
-                return true;
+    group_loops(closing.iter().filter_map(|id| one_loop(tree, *id, asm, linked).map(|(around, touches)| (*id, around, touches))).collect())
+}
+
+/// Group loops (closing joint, joints around, values touched) taken in order: each one joins every
+/// earlier group it shares a value with. A group lists its newest loop's closing joint, then those
+/// of the groups that loop joined, oldest first; the groups come in the order of their newest
+/// loop. The newest loop stands for its group: each value leads to the first loop that touched it
+/// and each loop to a later one of its group, so a loop finds the groups it shares a value with
+/// without testing every group, and each loop's sets join its group's once, at the end (#27953).
+fn group_loops(loops: Vec<(u64, BTreeSet<u64>, BTreeSet<(u64, usize)>)>) -> Vec<Group> {
+    /// The newest loop of `k`'s group, pointing each loop on the way two steps further.
+    fn newest(up: &mut [usize], mut k: usize) -> usize {
+        while let Some(&next) = up.get(k).filter(|&&next| next != k) {
+            let skip = up.get(next).copied().unwrap_or(next);
+            if let Some(slot) = up.get_mut(k) {
+                *slot = skip;
             }
-            members.extend(c.iter().copied());
+            k = skip;
+        }
+        k
+    }
+    // Each loop's later loop of its group (itself when it is the newest), the newest loops of the
+    // groups each loop joined (oldest first), and the first loop to touch each value.
+    let mut up: Vec<usize> = (0..loops.len()).collect();
+    let mut joined: Vec<Vec<usize>> = vec![Vec::new(); loops.len()];
+    let mut first: HashMap<(u64, usize), usize> = HashMap::new();
+    for (k, (_, _, touches)) in loops.iter().enumerate() {
+        let mut heads = BTreeSet::new();
+        for v in touches {
+            #[cfg(test)]
+            tests::PROBES.with(|n| n.set(n.get() + 1));
+            match first.entry(*v) {
+                std::collections::hash_map::Entry::Occupied(m) => {
+                    heads.insert(newest(&mut up, *m.get()));
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(k);
+                }
+            }
+        }
+        for h in &heads {
+            if let Some(slot) = up.get_mut(*h) {
+                *slot = k;
+            }
+        }
+        if let Some(slot) = joined.get_mut(k) {
+            *slot = heads.into_iter().collect();
+        }
+    }
+    // Each group from its newest loop down through the groups each loop joined.
+    let mut groups = Vec::new();
+    for k in 0..loops.len() {
+        if up.get(k) != Some(&k) {
+            continue;
+        }
+        let (mut members, mut around, mut touches) = (Vec::new(), BTreeSet::new(), BTreeSet::new());
+        let mut stack = vec![k];
+        while let Some(m) = stack.pop() {
+            let Some((id, a, t)) = loops.get(m) else { continue };
+            #[cfg(test)]
+            tests::COPIES.with(|n| n.set(n.get() + 1 + a.len() + t.len()));
+            members.push(*id);
+            // Each element inserted on its own: `append` would rebuild the group's growing sets
+            // for every loop of a long chain.
             around.extend(a.iter().copied());
             touches.extend(t.iter().copied());
-            false
-        });
+            if let Some(next) = joined.get(m) {
+                stack.extend(next.iter().rev());
+            }
+        }
         groups.push((members, around, touches));
     }
     groups
@@ -3796,10 +3909,13 @@ pub fn solve_holding_with_analysis(doc: &Document, st: &ModelState, held: &Held,
 /// not have is a copy `expand` gave a place of its own.
 fn solve_as_given(doc: &Document, asm: &Assembly, st: &ModelState, held: &Held, analysis: Analysis, start: Start) -> Solution {
     let mut sol = Solution::default();
-    let mut vals = joint_values(asm);
     // The rigid groups' joints, after the design's own.
     let held_contents = doc.rigid_group_joints();
-    let Built { mut tree, mut placed, closing, mut dof, pattern_placed } = build(doc, asm, st, &held_contents, &vals, &mut sol, start);
+    // Two occurrences that several joints lock together solve as one rigid joint ([`rigid_pairs`]).
+    let collapsed = rigid_pairs::collapse(doc, asm, st, held, &held_contents);
+    let asm = collapsed.as_ref().map_or(asm, |c| &c.assembly);
+    let mut vals = joint_values(asm);
+    let Built { mut tree, mut placed, closing, mut dof, afloat, pattern_placed } = build(doc, asm, st, &held_contents, &vals, &mut sol, start);
     let mut stuck = BTreeSet::new();
     if !closing.is_empty() {
         (sol.values, stuck) = close_loops(&tree, &closing, asm, held, &mut vals);
@@ -3923,6 +4039,10 @@ fn solve_as_given(doc: &Document, asm: &Assembly, st: &ModelState, held: &Held, 
     }
     sol.world = placed;
     sol.dof = dof;
+    sol.ungrounded = afloat;
+    if let Some(collapsed) = &collapsed {
+        collapsed.fold(&mut sol, analysis);
+    }
     sol
 }
 
@@ -3934,6 +4054,7 @@ struct Built<'a> {
     placed: BTreeMap<u64, Mat>,
     closing: Vec<u64>,
     dof: BTreeMap<u64, usize>,
+    afloat: BTreeSet<u64>,
     pattern_placed: Vec<(u64, u64)>,
 }
 
@@ -4025,12 +4146,13 @@ fn build<'a>(
         groups
     });
     let bodies_for = |comp| by_component.get(&comp).into_iter().flatten().copied();
+    let params = Params::new(doc);
     let mut resolve = |o: &JointOrigin| -> Result<Mat> {
         // A frame given as it is needs nothing found: it is not looked up, nor kept.
         if let (Snap::Frame { origin, z, x }, true) = (&o.snap, o.inside.is_empty()) {
             return frame(*origin, *z, *x).ok_or_else(|| DocError::Invalid("joint origin: degenerate frame".into()));
         }
-        let Ok(comp) = component_of(doc, o.occurrence) else { return resolve_origin_with(doc, st, o, &bodies_for) };
+        let Ok(comp) = component_of(doc, o.occurrence) else { return origin_frame(doc, st, o, false, &bodies_for, &params) };
         // A plane or axis side resolves in the world and is mapped into the side's exact
         // occurrence's frame (`in_occurrence`), so its frame depends on the occurrence, not just
         // on the component: two placements of one component whose sides name the same datum must
@@ -4045,11 +4167,10 @@ fn build<'a>(
         };
         found
             .entry((keyed, format!("{:?}", (&o.inside, &o.snap))))
-            .or_insert_with(|| resolve_origin_with(doc, st, o, &bodies_for).map_err(|e| e.to_string()))
+            .or_insert_with(|| origin_frame(doc, st, o, false, &bodies_for, &params).map_err(|e| e.to_string()))
             .clone()
             .map_err(DocError::Invalid)
     };
-    let params = Params::new(doc);
     for j in &joints {
         if !j.offset_xy.iter().all(|v| v.is_finite() && v.abs() < MAX_EXPR_VALUE) {
             sol.errors.push((j.id, j.name.clone(), "joint lateral offsets must be finite and smaller than 1e9 mm".into()));
@@ -4095,16 +4216,62 @@ fn build<'a>(
         placed.insert(o.id, occurrence_world(doc, o.id));
         dof.insert(o.id, 0);
     }
-    let involved: BTreeSet<u64> = joints.iter().flat_map(|j| [j.a.occurrence, j.b.occurrence]).collect();
-    // With nothing fixed among them, the first joint's A side is: the design's own occurrence
-    // there (`start`), not a copy a flexible subassembly has of an occurrence inside it, which
-    // would hold that copy still and swing its subassembly about it.
-    let first = start.anchor.or_else(|| joints.first().map(|j| j.a.occurrence));
-    if !involved.iter().any(|o| placed.contains_key(o))
-        && let Some(first) = first
-    {
-        placed.insert(first, occurrence_world(doc, first));
-        dof.insert(first, 0);
+    // The joints group the occurrences they join. A group no fixed occurrence (the root, a
+    // grounded or held part) reaches keeps one of its own where the design has it, as the whole
+    // design was kept when nothing joined was fixed: the first joint's A side, or, in a design
+    // of linked flexible subassemblies, the anchor, the design's own occurrence there (`start`)
+    // — never a copy, which would hold that copy still and swing its subassembly about it, and
+    // never a component-pattern copy, which its pattern places from its seed. The group the
+    // design kept this way before is kept the same way still; every other hold is `afloat`: its
+    // group's joints place its parts (they used to be left where they were, holding and saying
+    // nothing, #26373), but nothing fixed reaches it, so what asks whether driving it moves
+    // anything still answers as it did. A group left without a hold solves nothing: its joints
+    // say so instead.
+    let pattern_seeds = doc.pattern_occurrence_seeds();
+    let keep_first = !joints.iter().flat_map(|j| [j.a.occurrence, j.b.occurrence]).any(|o| placed.contains_key(&o));
+    let mut joined: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for j in &joints {
+        joined.entry(j.a.occurrence).or_default().push(j.b.occurrence);
+        if j.a.occurrence != j.b.occurrence {
+            joined.entry(j.b.occurrence).or_default().push(j.a.occurrence);
+        }
+    }
+    let mut afloat: BTreeSet<u64> = BTreeSet::new();
+    let mut grouped: BTreeSet<u64> = BTreeSet::new();
+    for (nth, from) in joints.iter().flat_map(|j| [j.a.occurrence, j.b.occurrence]).enumerate() {
+        if grouped.contains(&from) {
+            continue;
+        }
+        let mut group: Vec<u64> = Vec::new();
+        let mut walk = std::collections::VecDeque::from([from]);
+        while let Some(occ) = walk.pop_front() {
+            if !grouped.insert(occ) {
+                continue;
+            }
+            group.push(occ);
+            walk.extend(joined.get(&occ).into_iter().flatten().copied());
+        }
+        if group.iter().any(|occ| placed.contains_key(occ)) {
+            continue;
+        }
+        // A group a component-pattern copy belongs to is placed from the copy, its pattern
+        // placing it from its seed; holding another of its own would cut it off from that.
+        if group.iter().any(|occ| pattern_seeds.contains_key(occ)) {
+            continue;
+        }
+        let hold = group.iter().copied().find(|&occ| Some(occ) == start.anchor).or_else(|| {
+            joints
+                .iter()
+                .flat_map(|j| [j.a.occurrence, j.b.occurrence])
+                .find(|occ| group.contains(occ) && doc.occurrences.iter().any(|o| o.id == *occ))
+        });
+        if let Some(hold) = hold {
+            placed.insert(hold, occurrence_world(doc, hold));
+            dof.insert(hold, 0);
+            if !(keep_first && nth == 0) {
+                afloat.insert(hold);
+            }
+        }
     }
     sol.fixed = placed.keys().copied().collect();
     let mut tree =
@@ -4189,6 +4356,11 @@ fn build<'a>(
             depths.insert(other, depth);
             tree.parent.insert(other, (occ, j_id, from_a));
             tree.order.push(other);
+            // Afloat flows along the joint that places a part: what a hold afloat places is
+            // afloat with it, and so is everything the joints place from that (#26373).
+            if afloat.contains(&occ) {
+                afloat.insert(other);
+            }
             let (mut own, mut common) = moved_by.get(&occ).cloned().unwrap_or_default();
             if let Some(j) = tree.joints.get(&j_id) {
                 for v in (0..j.kind.dofs().len()).map(|i| (j.id, i)) {
@@ -4225,7 +4397,6 @@ fn build<'a>(
     // Active component-pattern copies inherit placement and DOF from their seed occurrence
     // when no explicit joint already places them. Any explicit joints attached downstream of
     // a placed copy then continue the spanning tree from it.
-    let pattern_seeds = doc.pattern_occurrence_seeds();
     let mut pattern_placed: Vec<(u64, u64)> = Vec::new();
     if !pattern_seeds.is_empty() {
         let occ_index = OccurrenceIndex::new(doc);
@@ -4246,6 +4417,10 @@ fn build<'a>(
                 depths.insert(copy, seed_depth);
                 if let Some(&seed_dof) = dof.get(&seed) {
                     dof.insert(copy, seed_dof);
+                }
+                // The seed carries its mark already: the traversal that placed it set it.
+                if afloat.contains(&seed) {
+                    afloat.insert(copy);
                 }
                 if let Some(seed_moved) = moved_by.get(&seed).cloned() {
                     moved_by.insert(copy, seed_moved);
@@ -4279,6 +4454,9 @@ fn build<'a>(
                 depths.insert(other, depth);
                 tree.parent.insert(other, (occ, j_id, from_a));
                 tree.order.push(other);
+                if afloat.contains(&occ) {
+                    afloat.insert(other);
+                }
                 let (mut own, mut common) = moved_by.get(&occ).cloned().unwrap_or_default();
                 if let Some(j) = tree.joints.get(&j_id) {
                     for v in (0..j.kind.dofs().len()).map(|i| (j.id, i)) {
@@ -4321,7 +4499,20 @@ fn build<'a>(
         .filter(|j| placed.contains_key(&j.a.occurrence) && placed.contains_key(&j.b.occurrence))
         .map(|j| j.id)
         .collect();
-    Built { tree, placed, closing, dof, pattern_placed }
+    // A joint with a frame that the tree places nothing of and no loop closes is not solved at
+    // all, though both its parts exist: say so, instead of leaving it to hold and report
+    // nothing (#26373).
+    for j in &joints {
+        if tree.frames.contains_key(&j.id)
+            && !used.contains(&j.id)
+            && !(placed.contains_key(&j.a.occurrence) && placed.contains_key(&j.b.occurrence))
+            && doc.occurrences.iter().any(|o| o.id == j.a.occurrence)
+            && doc.occurrences.iter().any(|o| o.id == j.b.occurrence)
+        {
+            sol.errors.push((j.id, j.name.clone(), "nothing fixed or held reaches its parts, so the joint places neither".into()));
+        }
+    }
+    Built { tree, placed, closing, dof, afloat, pattern_placed }
 }
 
 impl Document {
@@ -4437,6 +4628,12 @@ pub use relations::relation_values;
 #[path = "joints_rigid_groups.rs"]
 mod rigid_groups;
 pub use rigid_groups::RigidGroup;
+#[path = "joints_rigid_pairs.rs"]
+mod rigid_pairs;
+
+#[cfg(test)]
+#[path = "joints_params_tests.rs"]
+mod params_tests;
 
 /// The rest angle that turns B least as joint `j` is made, as B sits now: `j`'s own angle within
 /// a half turn, or that half turn more, about the joint's z. Origins whose x is chosen for them
@@ -4465,6 +4662,51 @@ pub fn least_turn_angle(doc: &Document, st: &ModelState, j: &Joint) -> f64 {
         (Some(none), Some(half)) if half + 1e-9 < none => base + pi,
         _ => base,
     }
+}
+
+/// The values of joint `j` that come nearest to holding both its parts where the design places
+/// them now, with its origins where the model `st` has them now (#26624). A Move/Copy that moves
+/// the body an origin is on moves the origin inside its part; with the values the joint has, the
+/// solve would put the part back by that move. With these it keeps the part where it was moved
+/// in the directions the joint leaves free, and undoes only what the joint does not allow. Values
+/// that follow an expression keep theirs, the others stay within their limits. None when a side
+/// can't be placed, or for a joint that has no values.
+pub fn values_holding_poses(doc: &Document, st: &ModelState, j: &Joint) -> Option<Vec<f64>> {
+    let n = j.kind.dofs().len();
+    if n == 0 {
+        return None;
+    }
+    let fa = j.offset_frame_a(resolve_origin(doc, st, &j.a).ok()?);
+    let fb = resolve_origin(doc, st, &j.b).ok()?;
+    let world = |occ: u64| if occ == 0 { IDENTITY } else { occurrence_world(doc, occ) };
+    let (ta, tb) = (world(j.a.occurrence), world(j.b.occurrence));
+    let mut x = j.values.clone();
+    x.resize(n, 0.0);
+    clamp(j, &mut x);
+    let bounds: Vec<(f64, f64)> = x
+        .iter()
+        .enumerate()
+        .map(|(i, v)| match j.limits.get(i) {
+            _ if j.exprs.value(i).is_some() => (*v, *v),
+            Some(Some((lo, hi))) => (lo.min(*hi), hi.max(*lo)),
+            _ => (f64::NEG_INFINITY, f64::INFINITY),
+        })
+        .collect();
+    // Where B's frame is for the values against where it is: its origin, and its axes at 10 mm
+    // so that a turn weighs about as much as a move across a small part.
+    let mut gaps = |q: &[f64]| -> Option<Vec<f64>> {
+        let m = through(j, &(fa, fb), q, true, &ta)?;
+        let mut out = Vec::with_capacity(12);
+        for (row, weight) in [(3, 1.0), (0, 10.0), (1, 10.0), (2, 10.0)] {
+            for c in 0..3 {
+                out.push((m[row][c] - tb[row][c]) * weight);
+            }
+        }
+        out.iter().all(|v| v.is_finite()).then_some(out)
+    };
+    // The fit need not close: what is left over is what the joint does not allow.
+    least_squares(&mut gaps, &mut x, &bounds, 1e-9);
+    x.iter().all(|v| v.is_finite()).then_some(x)
 }
 
 /// The frame matrix for an explicit origin / z / x (public for commands).
@@ -4769,6 +5011,7 @@ mod tests {
     use super::*;
     use crate::FeatureKind;
     use crate::construct::DatumItem;
+    use std::cell::Cell;
 
     thread_local! {
         pub(super) static PLACEMENT_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -5441,5 +5684,312 @@ mod tests {
             snap: Some(Box::new(legacy)),
         };
         assert!(!nested.is_finite());
+    }
+
+    // `loop_groups` against the grouping it replaced (#27953): the same groups in the same order, the
+    // same closing joints in each in the same order, and the same sets, on random loops and random
+    // assemblies; and the work it saves, counted.
+
+    thread_local! {
+        /// Values `group_loops` looked up, and closing joints and set elements it gathered into groups.
+        pub(super) static PROBES: Cell<usize> = const { Cell::new(0) };
+        pub(super) static COPIES: Cell<usize> = const { Cell::new(0) };
+        /// Groups the grouping before tested a loop against, and closing joints and set elements it
+        /// copied from the groups a loop joined.
+        static TESTS_BEFORE: Cell<usize> = const { Cell::new(0) };
+        static COPIES_BEFORE: Cell<usize> = const { Cell::new(0) };
+    }
+
+    type Loop = (u64, BTreeSet<u64>, BTreeSet<(u64, usize)>);
+
+    /// `loop_groups` before #27953, as it was but for its counters: each loop tested against every
+    /// group so far, and the groups it joins copied into it.
+    fn loop_groups_before(tree: &Tree, closing: &[u64], asm: &Assembly, linked: &BTreeSet<(u64, usize)>) -> Vec<Group> {
+        let mut groups: Vec<Group> = Vec::new();
+        for id in closing {
+            let Some((mut around, mut touches)) = one_loop(tree, *id, asm, linked) else { continue };
+            let mut members = vec![*id];
+            groups.retain(|(c, a, t)| {
+                TESTS_BEFORE.with(|n| n.set(n.get() + 1));
+                if t.is_disjoint(&touches) {
+                    return true;
+                }
+                COPIES_BEFORE.with(|n| n.set(n.get() + c.len() + a.len() + t.len()));
+                members.extend(c.iter().copied());
+                around.extend(a.iter().copied());
+                touches.extend(t.iter().copied());
+                false
+            });
+            groups.push((members, around, touches));
+        }
+        groups
+    }
+
+    /// The same grouping over loops already made (`one_loop` reads nothing the grouping changes).
+    fn group_loops_before(loops: Vec<Loop>) -> Vec<Group> {
+        let mut groups: Vec<Group> = Vec::new();
+        for (id, mut around, mut touches) in loops {
+            let mut members = vec![id];
+            groups.retain(|(c, a, t)| {
+                if t.is_disjoint(&touches) {
+                    return true;
+                }
+                members.extend(c.iter().copied());
+                around.extend(a.iter().copied());
+                touches.extend(t.iter().copied());
+                false
+            });
+            groups.push((members, around, touches));
+        }
+        groups
+    }
+
+    /// SplitMix64, seeded: the same numbers on every run.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        /// 0 to `n` - 1 (0 for 0).
+        fn below(&mut self, n: u64) -> u64 {
+            if n == 0 { 0 } else { self.next() % n }
+        }
+    }
+
+    /// `n` loops over `universe` joints: closing joints that repeat, and up to 4 values each (none for
+    /// some), the fewer joints the more they share.
+    fn random_loops(rng: &mut Rng, n: usize, universe: u64) -> Vec<Loop> {
+        let mut loops = Vec::new();
+        for _ in 0..n {
+            let id = rng.below(n as u64 / 2 + 1);
+            let mut around = BTreeSet::new();
+            for _ in 0..rng.below(4) {
+                around.insert(rng.below(universe));
+            }
+            let mut touches = BTreeSet::new();
+            for _ in 0..rng.below(5) {
+                touches.insert((rng.below(universe), rng.below(3) as usize));
+            }
+            loops.push((id, around, touches));
+        }
+        loops
+    }
+
+    /// Loops of closing joint `id` touching joint values `touches` (joint `id` + 100 around each).
+    fn loops_of(spec: &[(u64, &[(u64, usize)])]) -> Vec<Loop> {
+        spec.iter().map(|(id, touches)| (*id, BTreeSet::from([*id + 100]), touches.iter().copied().collect())).collect()
+    }
+
+    type Rig = (Assembly, BTreeMap<u64, (u64, u64, bool)>, Vec<u64>, Vec<u64>);
+
+    /// The tree the solver would place `built`'s occurrences along (no joint frames: grouping reads
+    /// only the joints and the tree's paths).
+    fn tree_of(built: &Rig) -> Tree<'_> {
+        let (asm, parent, order, _) = built;
+        Tree {
+            joints: asm.joints.iter().map(|j| (j.id, j)).collect(),
+            frames: BTreeMap::new(),
+            fixed: BTreeMap::from([(0, IDENTITY)]),
+            parent: parent.clone(),
+            order: order.clone(),
+        }
+    }
+
+    /// Revolute joints: joint `k` (from 1) places occurrence `k` from occurrence `from[k - 1]`, and
+    /// closing joints after them join the occurrence pairs `between`. No motion links.
+    fn revolutes(from: &[u64], between: &[(u64, u64)]) -> Rig {
+        let placed = from.len() as u64;
+        let mut asm = chain(placed + between.len() as u64, 0.0);
+        asm.links.clear();
+        let mut parent = BTreeMap::new();
+        for (j, &f) in asm.joints.iter_mut().zip(from) {
+            parent.insert(j.id, (f, j.id, true));
+            (j.a.occurrence, j.b.occurrence) = (f, j.id);
+        }
+        for (j, &(a, b)) in asm.joints.iter_mut().skip(from.len()).zip(between) {
+            (j.a.occurrence, j.b.occurrence) = (a, b);
+        }
+        (asm, parent, (1..=placed).collect(), (placed + 1..=placed + between.len() as u64).collect())
+    }
+
+    /// A frame of `n` profiles: each placed from the base and held to it by a joint of its own, so
+    /// every loop is a group of its own.
+    fn profile_frame(n: u64) -> Rig {
+        revolutes(&vec![0; n as usize], &(1..=n).map(|k| (k, 0)).collect::<Vec<_>>())
+    }
+
+    /// A chain of hinged parts, each part also joined to the one two along it: each loop shares a
+    /// hinge with the next, so they all make one group, joined one loop at a time.
+    fn ring(n: u64) -> Rig {
+        revolutes(&(0..n + 2).collect::<Vec<_>>(), &(1..=n).map(|k| (k, k + 2)).collect::<Vec<_>>())
+    }
+
+    /// `placed` occurrences, each placed from an earlier one (or the fixed base, 0) by a joint of a
+    /// random kind (rigid ones have no values), `closing` more joints between random occurrences
+    /// (some between an occurrence and itself, some to one that isn't placed), `links` random motion
+    /// links (some from or to values a joint doesn't have, or joints that don't exist), and the
+    /// closing joints in a random order, some twice, with one that doesn't exist.
+    fn random_assembly(rng: &mut Rng, placed: u64, closing: u64, links: usize) -> Rig {
+        const KINDS: [JointKind; 7] = [
+            JointKind::Rigid,
+            JointKind::Revolute,
+            JointKind::Slider,
+            JointKind::Cylindrical,
+            JointKind::Planar,
+            JointKind::Ball,
+            JointKind::Revolute,
+        ];
+        let mut asm = chain(placed + closing, 0.0);
+        let template = asm.links.first().cloned();
+        let mut parent = BTreeMap::new();
+        for j in asm.joints.iter_mut() {
+            j.kind = KINDS[rng.below(KINDS.len() as u64) as usize];
+            if j.id <= placed {
+                let from = rng.below(j.id);
+                parent.insert(j.id, (from, j.id, rng.below(2) == 0));
+                (j.a.occurrence, j.b.occurrence) = (from, j.id);
+            } else {
+                (j.a.occurrence, j.b.occurrence) = (rng.below(placed + 2), rng.below(placed + 2));
+            }
+        }
+        asm.links.clear();
+        if let Some(t) = template {
+            let joints = placed + closing + 2;
+            for _ in 0..links {
+                let (a, ia, b, ib) = (rng.below(joints), rng.below(4) as usize, rng.below(joints), rng.below(4) as usize);
+                asm.links.push(MotionLink { a, ia, b, ib, ..t.clone() });
+            }
+        }
+        let mut ids: Vec<u64> = (placed + 1..=placed + closing).collect();
+        for _ in 0..closing / 8 {
+            ids.push(placed + 1 + rng.below(closing.max(1)));
+        }
+        ids.push(placed + closing + 50);
+        for k in (1..ids.len()).rev() {
+            ids.swap(k, rng.below(k as u64 + 1) as usize);
+        }
+        (asm, parent, (1..=placed).collect(), ids)
+    }
+
+    /// The grouping of `built`'s loops before and after, checked to be the same: the work before
+    /// (groups tested, values copied) and after (values looked up, values gathered).
+    fn work(built: &Rig) -> ((usize, usize), (usize, usize)) {
+        let tree = tree_of(built);
+        let (asm, _, _, closing) = built;
+        let linked = set_values(asm);
+        for counter in [&TESTS_BEFORE, &COPIES_BEFORE, &PROBES, &COPIES] {
+            counter.with(|n| n.set(0));
+        }
+        let before = loop_groups_before(&tree, closing, asm, &linked);
+        let after = loop_groups(&tree, closing, asm, &linked);
+        assert_eq!(after, before);
+        let count = |c: &'static std::thread::LocalKey<Cell<usize>>| c.with(Cell::get);
+        ((count(&TESTS_BEFORE), count(&COPIES_BEFORE)), (count(&PROBES), count(&COPIES)))
+    }
+
+    /// Random loops, few to many and sharing few to many values, group as before: same groups in the
+    /// same order, same closing joints in each in the same order, same sets.
+    #[test]
+    fn random_loops_group_as_before() {
+        let mut rng = Rng(27953);
+        for trial in 0..600 {
+            let n = rng.below(if trial % 20 == 0 { 400 } else { 40 }) as usize;
+            let universe = 1 + rng.below(3 * n as u64 + 1);
+            let loops = random_loops(&mut rng, n, universe);
+            assert_eq!(group_loops(loops.clone()), group_loops_before(loops), "trial {trial}");
+        }
+    }
+
+    /// A loop that joins several groups lists its own closing joint, then theirs, oldest group first
+    /// and each as it was; the groups come in the order of their newest loop. Loops with no values
+    /// join nothing; a closing joint twice is two loops; one value shared by all makes one group,
+    /// newest loop first. No loops, no groups.
+    #[test]
+    fn groups_keep_their_order_at_the_edges() {
+        let (a, b, c, z) = ((1, 0), (2, 0), (3, 1), (9, 2));
+        let spec: [(u64, &[(u64, usize)]); 7] = [(10, &[a]), (11, &[b]), (12, &[c]), (13, &[c, a]), (14, &[b, a]), (15, &[]), (10, &[z])];
+        let loops = loops_of(&spec);
+        let groups = group_loops(loops.clone());
+        let members: Vec<Vec<u64>> = groups.iter().map(|g| g.0.clone()).collect();
+        assert_eq!(members, [vec![14, 11, 13, 10, 12], vec![15], vec![10]]);
+        assert_eq!(groups[0].1, BTreeSet::from([110, 111, 112, 113, 114]));
+        assert_eq!(groups[0].2, BTreeSet::from([a, b, c]));
+        assert_eq!(groups, group_loops_before(loops));
+
+        let one = [a];
+        let shared: Vec<(u64, &[(u64, usize)])> = (0..5).map(|id| (id, &one[..])).collect();
+        let groups = group_loops(loops_of(&shared));
+        assert_eq!(groups.iter().map(|g| g.0.clone()).collect::<Vec<_>>(), [vec![4, 3, 2, 1, 0]]);
+        assert_eq!(groups, group_loops_before(loops_of(&shared)));
+
+        let alone: Vec<(u64, &[(u64, usize)])> = (0..5).map(|id| (id, &[][..])).collect();
+        assert_eq!(group_loops(loops_of(&alone)), group_loops_before(loops_of(&alone)));
+        assert_eq!(group_loops(loops_of(&alone)).len(), 5);
+        assert!(group_loops(Vec::new()).is_empty());
+
+        // The callers drop groups of more than `MAX_LOOPS` loops: a group at the cap and one just over
+        // it are the same size as before.
+        for n in [MAX_LOOPS, MAX_LOOPS + 1] {
+            let built = ring(n as u64);
+            let tree = tree_of(&built);
+            let linked = set_values(&built.0);
+            let groups = loop_groups(&tree, &built.3, &built.0, &linked);
+            assert_eq!(groups.iter().map(|g| g.0.len()).collect::<Vec<_>>(), [n]);
+            assert_eq!(groups, loop_groups_before(&tree, &built.3, &built.0, &linked));
+        }
+    }
+
+    /// Random assemblies group their loops as before: joints of every kind (rigid ones touch no
+    /// value), loops through motion links (some broken), closing joints repeated, missing, between an
+    /// occurrence and itself or to one that isn't placed.
+    #[test]
+    fn random_assemblies_group_as_before() {
+        let mut rng = Rng(0x2795_3000);
+        for trial in 0..120 {
+            let placed = 1 + rng.below(if trial % 10 == 0 { 200 } else { 25 });
+            let closing = 1 + rng.below(placed * 2);
+            let links = rng.below(placed + 1) as usize;
+            work(&random_assembly(&mut rng, placed, closing, links));
+        }
+        work(&profile_frame(1));
+        work(&ring(1));
+    }
+
+    /// Grouping a frame of independent profiles no longer tests each loop against every group so far,
+    /// and grouping a chain of loops no longer copies the growing group into each new loop.
+    #[test]
+    fn grouping_work_drops() {
+        for (name, built) in [("frame", profile_frame(600)), ("ring", ring(300))] {
+            let ((tests, copies), (probes, gathered)) = work(&built);
+            let (before, after) = (tests + copies, probes + gathered);
+            assert!(before >= 20 * after, "{name}: {before} before, {after} after");
+        }
+    }
+
+    /// The grouping's work before and after on large inputs (counts, not times):
+    /// `cargo test -p solidcraft-doc --lib loop_groups_bench -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn loop_groups_bench() {
+        let mut rng = Rng(27953);
+        let scenarios = [
+            ("frame of 2000 profiles", profile_frame(2000)),
+            ("chain of 1000 loops", ring(1000)),
+            ("random, 3000 loops", random_assembly(&mut rng, 3000, 3000, 750)),
+        ];
+        println!("Work: groups tested + values copied (before), values looked up + values gathered (after).");
+        println!("| Scenario | Before | After | Speedup |");
+        println!("|---|---:|---:|---:|");
+        for (name, built) in &scenarios {
+            let ((tests, copies), (probes, gathered)) = work(built);
+            let (before, after) = (tests + copies, probes + gathered);
+            println!("| {name} | {before} ({tests} + {copies}) | {after} ({probes} + {gathered}) | {:.1}x |", before as f64 / after.max(1) as f64);
+        }
     }
 }

@@ -719,13 +719,16 @@ pub fn remove_feature_with_crossing_patches(
     remove_extended_feature(body, order, faces, true)
 }
 
-/// Remove a connected group of rolling-ball faces by extending their neighbours
-/// into its single boundary loop. The caller identifies the round and its end caps.
-/// Return `None` when the selection is disconnected or the loop cannot be closed.
+/// Remove a connected group of faces bounded by a single loop by extending their
+/// neighbours, each on its own surface (plane, cylinder, B-spline...), into that loop and
+/// trimming them where they meet: a straight round with its rolling-ball end caps, or a
+/// flat top beside a groove whose wall and curved side extend to meet. The extended
+/// neighbours are joined back to the faces they came from. Return `None` when the
+/// selection is disconnected or the loop cannot be closed.
 ///
 /// # Errors
 /// As [`remove_feature_with_crossing_patches`].
-pub fn remove_round_junction(
+pub fn remove_extending_neighbours(
     body: &Body,
     order: &Order,
     faces: &[usize],
@@ -754,7 +757,7 @@ fn remove_extended_feature(
     let operation = if crossing_pair {
         "remove_feature_with_crossing_patches"
     } else {
-        "remove_round_junction"
+        "remove_extending_neighbours"
     };
     let boundary_count = if crossing_pair { 2 } else { 1 };
     let mut trimmed = false;
@@ -901,6 +904,117 @@ pub fn remove_ring_groove(
         finish_proved(k, result.take_held().0, Expect::SOLID)
     })??;
     Ok(Some((Body::held(solid, proof), history)))
+}
+
+/// Most cuts one [`split_edges_at`] takes.
+const MAX_EDGE_CUTS: usize = 4096;
+
+/// Each edge given (by its index in `order`) cut at the point given with it, a point of the
+/// edge strictly inside it: a vertex put there and the edge made two pieces on its own curve.
+/// The faces, their surfaces and the other edges are not changed. An edge may be given more
+/// than once, each point cutting the piece it lies on. Returns the new solid and its face and
+/// edge history in record order, each piece from its edge; `None` where no point cut an edge
+/// (each at an end of its edge, or off it by more than the edge's tolerance). The operand is
+/// unchanged.
+///
+/// # Errors
+/// [`Error::Argument`] for no cuts, more than [`MAX_EDGE_CUTS`], an edge index past the edges
+/// or a point that is not finite; the kernel's edit, or a result that is not a valid solid.
+pub fn split_edges_at(
+    body: &Body,
+    order: &Order,
+    cuts: &[(usize, [f64; 3])],
+) -> Result<Option<(Body, History)>> {
+    if cuts.is_empty()
+        || cuts.len() > MAX_EDGE_CUTS
+        || cuts
+            .iter()
+            .any(|(i, p)| *i >= order.edges.len() || p.iter().any(|x| !x.is_finite()))
+    {
+        return Err(Error::Argument);
+    }
+    let (result, mapped) = body.copy_with_order(order)?;
+    let picked = cuts
+        .iter()
+        .map(|&(i, [x, y, z])| {
+            Ok((
+                order::edge(&mapped, i)?,
+                solidcore::math::Point3::new(x, y, z),
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let history = history::recorded_if_changed(&result, &mapped, Made::Plain, || {
+        with_body("split_edges_at", &result, |k, b| cut_edges(k, b, &picked))
+    })?;
+    let Some(history) = history else {
+        return Ok(None);
+    };
+    let (solid, proof) = run_taking("finish_split_edges", &[("brep", &result)], |k| {
+        finish_proved(k, result.take_held().0, Expect::SOLID)
+    })??;
+    Ok(Some((Body::held(solid, proof), history)))
+}
+
+/// [`split_edges_at`]'s edit: each edge of `cuts` cut at its point, on the piece of it the point
+/// lies on, strictly inside that piece (its ends' points more than the piece's tolerance away).
+/// Whether any cut was made.
+fn cut_edges(
+    k: &mut Kernel,
+    b: &mut Brep,
+    cuts: &[(EdgeId, solidcore::math::Point3)],
+) -> solidcore::Result<bool> {
+    // each edge given and the pieces the cuts so far made of it
+    let mut pieces: BTreeMap<EdgeId, Vec<EdgeId>> = BTreeMap::new();
+    let mut made = false;
+    let editing = b.editing_enabled();
+    b.set_editing_enabled(true);
+    let mut run = || -> solidcore::Result<()> {
+        for &(e, p) in cuts {
+            let on: Vec<EdgeId> = pieces.entry(e).or_insert_with(|| vec![e]).clone();
+            let mut best: Option<(EdgeId, f64, f64)> = None;
+            for x in on {
+                let Some(c) = solidcore::query::edge::closest_point(k, b, x, p)? else {
+                    continue;
+                };
+                let tol = b.edge(x)?.tolerance.max(b.tolerance());
+                let (s, z) = edge::start_end_vertices(b, x)?;
+                let mut off_ends = true;
+                for v in [s, z].into_iter().flatten() {
+                    off_ends &= solidcore::query::vertex_meet::points_meet(
+                        vertex::point(b, v)?,
+                        tol,
+                        p,
+                        0.0,
+                    )
+                    .is_none();
+                }
+                if c.distance <= tol && off_ends && best.is_none_or(|(_, _, d)| c.distance < d) {
+                    best = Some((x, c.parameter, c.distance));
+                }
+            }
+            let Some((x, t, _)) = best else {
+                continue;
+            };
+            let out = with_kernel_callbacks(k, b, |k, b, env| {
+                solidcore::topology::brep::p9::make_vertex_split_edge(k, b, x, t, env, &curve_ref)
+            })?;
+            b.refresh_cached_topology();
+            if let (true, Some(two)) = (out.split, out.edges) {
+                if let Some(list) = pieces.get_mut(&e) {
+                    for n in two {
+                        if !list.contains(&n) {
+                            list.push(n);
+                        }
+                    }
+                }
+                made = true;
+            }
+        }
+        Ok(())
+    };
+    let r = run();
+    b.set_editing_enabled(editing);
+    r.map(|()| made)
 }
 
 /// Try an annular closure on the selected faces of the copy.

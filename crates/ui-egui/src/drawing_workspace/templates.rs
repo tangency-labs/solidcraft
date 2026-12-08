@@ -1,13 +1,13 @@
 //! Apply Drawing Template and Save as Drawing Template (#19035), on the Browser's drawing row.
 //! Apply opens a window that lists this design's kind of built-ins and a template file, and shows
 //! what a dry run of the one picked says before anything changes; its Apply is one undo step. Save
-//! asks for a `.scdwg` file with the save picker, as the engine always writes one. The menu items and `ui.start` of either command
+//! asks for a `.scdwgt` file with the save picker, as the engine always writes one. The menu items and `ui.start` of either command
 //! open them; `engine.execute` never does.
 
 use serde_json::{Value, json};
 use solidcraft_engine::doc::drawing::{Drawing, Sheet, template};
 use solidcraft_engine::doc::ids;
-use solidcraft_engine::io::DRAWING_EXT;
+use solidcraft_engine::io::{DRAWING_EXT, TEMPLATE_EXT};
 use solidcraft_theme::Tokens;
 
 use crate::SolveApp;
@@ -198,10 +198,10 @@ fn cell_label<'a>(sheet: &'a Sheet, name: &'a str) -> &'a str {
 /// Asks for a template file, then runs `then` with its path: only when one was picked and the same
 /// design is still open in Drawing, so a cancel or a tab switch while the picker was open does
 /// nothing. The first-sheet card's template button and the Apply window's file button use it.
-/// Templates are `.scdwg` files; older `.json` ones still open.
+/// Templates are `.scdwgt` files; a `.scdwg` drawing and older `.json` templates still open.
 pub(super) fn pick_template_file(app: &mut SolveApp, then: impl FnOnce(&mut SolveApp, String) + 'static) {
     let uid = app.session.uid;
-    app.pick_open_for(&[DRAWING_EXT, "json"], move |app, path| {
+    app.pick_open_for(&[TEMPLATE_EXT, DRAWING_EXT, "json"], move |app, path| {
         if super::active(app)
             && app.session.uid == uid
             && let Some(path) = path
@@ -216,14 +216,14 @@ pub(super) fn pick_template_file(app: &mut SolveApp, then: impl FnOnce(&mut Solv
 pub(super) fn save(app: &mut SolveApp) {
     let Ok(drawing) = app.session.drawing(SAVE) else { return };
     let owner = (app.session.uid, drawing.id);
-    let name = format!("{} template.{DRAWING_EXT}", drawing.name);
-    app.pick_save(&name, &[DRAWING_EXT], move |app, path| {
+    let name = format!("{} template.{TEMPLATE_EXT}", drawing.name);
+    app.pick_save(&name, &[TEMPLATE_EXT], move |app, path| {
         let Some(path) = path else { return };
         if !super::active(app) || app.session.open_drawing.map(|id| (app.session.uid, id)) != Some(owner) {
             return;
         }
         match app.run(SAVE, json!({"path": path})) {
-            // A `.json` name went beside it as `.scdwg`, and `run` already said so.
+            // A `.json` or `.scdwg` name went beside it as `.scdwgt`, and `run` already said so.
             Ok(reply) if reply.get("renamed_from").is_some_and(|from| !from.is_null()) => {}
             Ok(reply) => {
                 let written = reply["path"].as_str().unwrap_or(&path);
