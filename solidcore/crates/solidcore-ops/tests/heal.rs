@@ -4373,3 +4373,306 @@ fn a_degenerate_end_piece_longer_than_edge_tolerance_is_refused() {
         "expected over-budget bound > 1e-7, got {over_budget:e}"
     );
 }
+
+#[test]
+fn short_rational_arc_edge_far_from_origin_squeezes_cleanly() {
+    let shift = [110.0, 117.0, 107.0];
+    let step = 3e-4;
+    let h = 10.0 + step;
+    let base_corners = [
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, 10.0, 0.0],
+        [0.0, 10.0, 0.0],
+        [0.0, 0.0, 10.0],
+        [10.0, 0.0, 10.0],
+        [10.0, 5.0, 10.0],
+        [0.0, 5.0, 10.0],
+        [0.0, 5.0, h],
+        [10.0, 5.0, h],
+        [10.0, 10.0, h],
+        [0.0, 10.0, h],
+    ];
+    let corners: Vec<[f64; 3]> = base_corners
+        .iter()
+        .map(|p| [p[0] + shift[0], p[1] + shift[1], p[2] + shift[2]])
+        .collect();
+    let cycles: [&[usize]; 8] = [
+        &[0, 3, 2, 1],
+        &[4, 5, 6, 7],
+        &[7, 6, 9, 8],
+        &[8, 9, 10, 11],
+        &[0, 1, 5, 4],
+        &[2, 3, 11, 10],
+        &[1, 2, 10, 9, 6, 5],
+        &[0, 4, 7, 8, 11, 3],
+    ];
+    let mut rec = polyhedron(&corners, &cycles, TOLS);
+    // Replace one short vertical riser edge (between corner 6 and 9) with a weighted rational arc
+    // bowed by 1e-4 mm (well under TOLS.edge = 1e-3) far from the origin.
+    let v6 = rec
+        .vertices
+        .iter()
+        .position(|v| v.point == corners[6])
+        .unwrap() as u32;
+    let v9 = rec
+        .vertices
+        .iter()
+        .position(|v| v.point == corners[9])
+        .unwrap() as u32;
+    let short_ei = rec
+        .edges
+        .iter()
+        .position(|e| {
+            (e.vertices[0] == v6 && e.vertices[1] == v9)
+                || (e.vertices[0] == v9 && e.vertices[1] == v6)
+        })
+        .unwrap();
+    let p_a = rec.vertices[rec.edges[short_ei].vertices[0] as usize].point;
+    let p_b = rec.vertices[rec.edges[short_ei].vertices[1] as usize].point;
+    let w = core::f64::consts::FRAC_1_SQRT_2;
+    let mid = [
+        0.5 * (p_a[0] + p_b[0]) + 1e-4,
+        0.5 * (p_a[1] + p_b[1]) + 1e-4,
+        0.5 * (p_a[2] + p_b[2]),
+    ];
+    rec.edges[short_ei].curve = Curve::RationalSpline {
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        homogeneous: vec![
+            [p_a[0], p_a[1], p_a[2], 1.0],
+            [mid[0] * w, mid[1] * w, mid[2] * w, w],
+            [p_b[0], p_b[1], p_b[2], 1.0],
+        ],
+    };
+
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    assert!(!body.check(CheckLevel::All).unwrap().is_valid());
+    let (healed, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+    let healed = healed.expect("far rational short edge must squeeze");
+    assert_eq!(report.squeezed_edges, 2, "{report:?}");
+    assert_eq!(report.collapsed_faces, 1, "{report:?}");
+    assert!(report.after.as_ref().unwrap().is_valid(), "{report:?}");
+    assert!(healed.body.check(CheckLevel::All).unwrap().is_valid());
+    no_tolerance_grew(&rec, &healed.record, report.largest_bound + 1e-12);
+}
+
+#[test]
+fn planar_uv_domain_grows_when_rebuilt_trim_moves_past_tight_domain() {
+    let step = 3e-4;
+    let h = 10.0 + step;
+    // Upper edge of the riser protrudes in +y by `step`, so squeezing it moves the surviving
+    // vertex past the front-top face's original UV boundary by 1.5e-4 mm.
+    let corners = [
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, 10.0, 0.0],
+        [0.0, 10.0, 0.0],
+        [0.0, 0.0, 10.0],
+        [10.0, 0.0, 10.0],
+        [10.0, 5.0, 10.0],
+        [0.0, 5.0, 10.0],
+        [0.0, 5.0 + step, h],
+        [10.0, 5.0 + step, h],
+        [10.0, 10.0, h],
+        [0.0, 10.0, h],
+    ];
+    let cycles: [&[usize]; 8] = [
+        &[0, 3, 2, 1],
+        &[4, 5, 6, 7],
+        &[7, 6, 9, 8],
+        &[8, 9, 10, 11],
+        &[0, 1, 5, 4],
+        &[2, 3, 11, 10],
+        &[1, 2, 10, 9, 6, 5],
+        &[0, 4, 7, 8, 11, 3],
+    ];
+    let mut rec = polyhedron(&corners, &cycles, TOLS);
+    rec.faces[1].domain = [[0.0, 10.0], [0.0, 5.0]];
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let (healed, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+    let healed = healed.expect("short step moving outside tight plane domain must heal");
+    assert_eq!(report.squeezed_edges, 2, "{report:?}");
+    assert_eq!(report.collapsed_faces, 1, "{report:?}");
+    assert!(report.after.as_ref().unwrap().is_valid(), "{report:?}");
+    no_tolerance_grew(&rec, &healed.record, report.largest_bound + 1e-12);
+}
+
+#[test]
+fn planar_sliver_with_opposite_surface_sense_and_bow_collapses() {
+    let mut rec = hair_step_box(3e-4, TOLS);
+    // Bow the shared top edge of the riser slightly (5e-6 mm) as a degree-2 spline so the
+    // collapsed two-edge loop carries a nonzero inverted UV area within edge tolerance.
+    let v8 = rec
+        .vertices
+        .iter()
+        .position(|v| v.point == [0.0, 5.0, 10.0 + 3e-4])
+        .unwrap() as u32;
+    let v9 = rec
+        .vertices
+        .iter()
+        .position(|v| v.point == [10.0, 5.0, 10.0 + 3e-4])
+        .unwrap() as u32;
+    let top_ei = rec
+        .edges
+        .iter()
+        .position(|e| {
+            (e.vertices[0] == v8 && e.vertices[1] == v9)
+                || (e.vertices[0] == v9 && e.vertices[1] == v8)
+        })
+        .unwrap();
+    let pa = rec.vertices[rec.edges[top_ei].vertices[0] as usize].point;
+    let pb = rec.vertices[rec.edges[top_ei].vertices[1] as usize].point;
+    let mid = [
+        0.5 * (pa[0] + pb[0]),
+        0.5 * (pa[1] + pb[1]) + 5e-6,
+        0.5 * (pa[2] + pb[2]),
+    ];
+    rec.edges[top_ei].curve = Curve::Spline {
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        points: vec![pa, mid, pb],
+    };
+    for u in &rec.edges[top_ei].uses {
+        let face = &mut rec.faces[u.face as usize];
+        let Surface::Plane {
+            origin,
+            u_axis,
+            v_axis,
+        } = face.surface
+        else {
+            unreachable!()
+        };
+        let uv_pts: Vec<[f64; 2]> = [pa, mid, pb]
+            .iter()
+            .map(|&p| [dot(sub(p, origin), u_axis), dot(sub(p, origin), v_axis)])
+            .collect();
+        let Loop::Edges { edges } = &mut face.loops[u.r#loop as usize] else {
+            unreachable!()
+        };
+        edges[u.position as usize].pcurve = Curve2::Spline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            points: uv_pts,
+        };
+    }
+
+    // Flip face 3's surface sense so adjacent faces of the sliver have opposite upward faceuses.
+    if let Surface::Plane { u_axis, .. } = &mut rec.faces[3].surface {
+        *u_axis = [-u_axis[0], -u_axis[1], -u_axis[2]];
+        rec.faces[3].domain[0] = [-rec.faces[3].domain[0][1], -rec.faces[3].domain[0][0]];
+    }
+    let Loop::Edges { edges } = &mut rec.faces[3].loops[0] else {
+        unreachable!()
+    };
+    for oe in edges.iter_mut() {
+        let Curve2::Spline { points, .. } = &mut oe.pcurve else {
+            unreachable!()
+        };
+        for p in points.iter_mut() {
+            p[0] = -p[0];
+        }
+    }
+    edges.reverse();
+    for oe in edges.iter_mut() {
+        oe.forward = !oe.forward;
+    }
+    for (pos, oe) in edges.iter().enumerate() {
+        for u in &mut rec.edges[oe.edge as usize].uses {
+            if u.face == 3 {
+                u.position = pos as u32;
+                u.upper = !oe.forward;
+            }
+        }
+    }
+    if let Shell::Faces { faces, .. } = &mut rec.shells[0] {
+        faces[3].forward = false;
+    }
+
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let (healed, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+    let healed = healed.expect("bowed opposite-sense planar sliver must collapse");
+    assert_eq!(report.collapsed_faces, 1, "{report:?}");
+    assert!(report.after.as_ref().unwrap().is_valid(), "{report:?}");
+    no_tolerance_grew(&rec, &healed.record, report.largest_bound + 1e-12);
+}
+
+#[test]
+fn partially_coincident_hairpin_notch_folds_cleanly() {
+    // Closed prism with a 2 mm-deep notched corner where a 2 mm edge folds nearly straight back
+    // (1.5e-4 mm offset, under TOLS.edge = 1e-3) along a 10 mm side edge, triggering
+    // SmFace::Test #34 and SmLoop::Test #2 with zero short edges.
+    let corners = [
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, 10.0, 0.0],
+        [10.0 - 1.5e-4, 8.0, 0.0],
+        [0.0, 8.0, 0.0],
+        [0.0, 0.0, 5.0],
+        [10.0, 0.0, 5.0],
+        [10.0, 10.0, 5.0],
+        [10.0 - 1.5e-4, 8.0, 5.0],
+        [0.0, 8.0, 5.0],
+    ];
+    let cycles: [&[usize]; 7] = [
+        &[0, 4, 3, 2, 1],
+        &[5, 6, 7, 8, 9],
+        &[0, 1, 6, 5],
+        &[1, 2, 7, 6],
+        &[2, 3, 8, 7],
+        &[3, 4, 9, 8],
+        &[4, 0, 5, 9],
+    ];
+    let rec = polyhedron(&corners, &cycles, TOLS);
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let before = body.check(CheckLevel::All).unwrap();
+    assert!(
+        !before.is_valid(),
+        "expected partially coincident edge check failure"
+    );
+    let (healed, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+    let healed = healed.unwrap_or_else(|| {
+        panic!("partially coincident hairpin notch must fold cleanly: {report:?}")
+    });
+    assert!(report.after.as_ref().unwrap().is_valid(), "{report:?}");
+    assert!(healed.body.check(CheckLevel::All).unwrap().is_valid());
+    let max_v_tol = rec.vertices.iter().map(|v| v.tolerance).fold(0.0, f64::max);
+    let max_e_tol = rec.edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
+    assert!(healed
+        .record
+        .vertices
+        .iter()
+        .all(|v| v.tolerance <= max_v_tol));
+    assert!(healed.record.edges.iter().all(|e| e.tolerance <= max_e_tol));
+    assert!(healed.record.tolerance <= rec.tolerance);
+}
+
+#[test]
+fn zero_length_uv_trim_on_valid_edge_rebuilds_cleanly() {
+    let corners = box_corners(10.0, 10.0, 10.0);
+    let mut rec = polyhedron(&corners, BOX_CYCLES, TOLS);
+    let u0 = rec.edges[0].uses[0];
+    if let Loop::Edges { edges } = &mut rec.faces[u0.face as usize].loops[u0.r#loop as usize] {
+        let Curve2::Spline { points, .. } = &edges[u0.position as usize].pcurve else {
+            unreachable!()
+        };
+        let p = points[0];
+        edges[u0.position as usize].pcurve = Curve2::Spline {
+            knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![p, p],
+        };
+    }
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let before = body.check(CheckLevel::All).unwrap();
+    assert!(
+        !before.is_valid(),
+        "expected failure before heal, got {}",
+        before.text
+    );
+    let (healed, report) = solidcore_ops::heal::heal_tolerance_defects(&body, &order).unwrap();
+    let healed = healed.unwrap_or_else(|| panic!("zero-length UV trim must rebuild: {report:?}"));
+    assert!(
+        report.after.as_ref().unwrap().is_valid(),
+        "before={}\nreport={report:?}",
+        before.text
+    );
+    assert!(healed.body.check(CheckLevel::All).unwrap().is_valid());
+    no_tolerance_grew(&rec, &healed.record, 1e-12);
+}
