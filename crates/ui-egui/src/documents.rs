@@ -366,6 +366,9 @@ pub(crate) fn give_up_renames_of_other_designs(app: &mut SolveApp) {
 
 struct SaveGroup {
     rows: Vec<(usize, bool)>,
+    /// Each row's preview picture once it is drawn (#28477), by tab: `None` for a design with
+    /// nothing to draw. A row not listed here yet waits for its picture.
+    previews: Vec<(usize, Option<crate::ui_kit::PreviewTextures>)>,
     pending: Vec<usize>,
     /// A row save restores the shown tab and prompt on cancellation or failure.
     saving_row: Option<(usize, usize)>,
@@ -382,7 +385,7 @@ fn start_group(app: &mut SolveApp, tabs: &[usize]) -> bool {
     }
     app.docs.closing = rows.first().map(|(i, _)| *i);
     app.docs.choice = Answer::Save;
-    app.docs.group = Some(SaveGroup { rows, pending: Vec::new(), saving_row: None });
+    app.docs.group = Some(SaveGroup { rows, previews: Vec::new(), pending: Vec::new(), saving_row: None });
     true
 }
 
@@ -448,6 +451,12 @@ fn close_group_row(app: &mut SolveApp, i: usize) {
     close(app, i, true);
     group.rows.retain(|(row, _)| *row != i);
     for (row, _) in &mut group.rows {
+        if *row > i {
+            *row -= 1;
+        }
+    }
+    group.previews.retain(|(row, _)| *row != i);
+    for (row, _) in &mut group.previews {
         if *row > i {
             *row -= 1;
         }
@@ -4715,11 +4724,27 @@ pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
         .show(ctx, true, |ui| {
             if let Some(group) = app.docs.group.as_mut() {
                 let t = solidcraft_theme::Tokens::get();
-                let row_height = t.control_height + t.font_small + t.space_8 + t.space_8;
+                // Each row leads with the design's picture, as Home shows it (#28477), so
+                // several "Untitled" designs can be told apart.
+                let picture = egui::vec2(t.control_height * 2.0 * 4.0 / 3.0, t.control_height * 2.0);
+                let SaveGroup { rows, previews, .. } = group;
+                // One picture a frame: the prompt opens at once, and a large design holds up
+                // one frame, not the whole list.
+                if let Some(index) = rows.iter().map(|(index, _)| *index).find(|index| !previews.iter().any(|(row, _)| row == index)) {
+                    let session = if index == app.docs.active {
+                        Some(&app.session)
+                    } else {
+                        app.docs.slots.get(index).and_then(Option::as_ref).map(|s| &s.session)
+                    };
+                    let image = session.and_then(crate::home::thumbnail);
+                    previews.push((index, image.map(|image| crate::ui_kit::PreviewTextures::load(ctx, &format!("save_many:{index}"), image))));
+                    ctx.request_repaint();
+                }
+                let row_height = picture.y.max(t.control_height + t.font_small + t.space_8) + t.space_8;
                 let chrome = t.form_close_size + t.form_footer_height + t.space_24 * 3.0;
                 let height = (row_height * 8.0).min((ctx.content_rect().height() - chrome).max(t.control_height));
                 let list = egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
-                    for (index, checked) in &mut group.rows {
+                    for (index, checked) in rows.iter_mut() {
                         let session = if *index == app.docs.active {
                             Some(&app.session)
                         } else {
@@ -4749,6 +4774,14 @@ pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
                                                 )
                                             });
                                             crate::scenario::publish_target(&format!("save_many:tick:{index}"), tick.rect);
+                                            let (frame, hover) = ui.allocate_exact_size(picture, egui::Sense::hover());
+                                            let art = previews
+                                                .iter()
+                                                .find(|(row, _)| row == index)
+                                                .and_then(|(_, made)| made.as_ref())
+                                                .map(|made| made.art());
+                                            ui_kit::file_preview(ui, hover.id.with("preview"), frame, art, hover.hovered(), 1.0);
+                                            crate::scenario::publish_rect(&format!("save_many:preview:{index}"), frame);
                                             ui.vertical(|ui| {
                                                 ui.spacing_mut().item_spacing.y = 0.0;
                                                 ui.spacing_mut().button_padding.x = 0.0;
@@ -6449,7 +6482,8 @@ mod tests {
         h.ctx.enable_accesskit();
         let mut textures = std::collections::HashMap::new();
         let mut output = egui::FullOutput::default();
-        for _ in 0..3 {
+        // A picture is drawn each frame (#28477): enough frames for all three rows.
+        for _ in 0..6 {
             output = h.ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
@@ -6476,6 +6510,9 @@ mod tests {
             let path = crate::scenario::rect_of(&format!("save_many:path:{index}")).unwrap();
             assert!((name.left() - path.left()).abs() < 1.0, "path aligns with the name");
             assert!(path.top() >= name.bottom(), "path is below its own name");
+            // The design's picture leads its row, before the name (#28477).
+            let preview = crate::scenario::rect_of(&format!("save_many:preview:{index}")).unwrap();
+            assert!(preview.right() <= name.left() && preview.height() > name.height(), "the picture is before the name: {preview:?} {name:?}");
             let save = crate::scenario::rect_of(&format!("save_many:save:{index}")).unwrap();
             let discard = crate::scenario::rect_of(&format!("save_many:discard:{index}")).unwrap();
             assert!(save.left() >= name.right(), "row actions follow the name");
@@ -6486,6 +6523,11 @@ mod tests {
             }
             previous_path = Some(path);
         }
+        // Every design here has a body, so every row has its picture; the two "Untitled" rows
+        // show different ones.
+        let previews = &h.app.docs.group.as_ref().unwrap().previews;
+        assert_eq!(previews.len(), 3, "a picture for each row");
+        assert!(previews.iter().all(|(_, made)| made.is_some()), "each design draws");
         if let Ok(dir) = std::env::var("SOLIDCRAFT_SAVE_MANY_EVIDENCE") {
             let bounds = crate::scenario::rect_of("dialog:window").unwrap().expand(Tokens::get().space_24);
             let image = ui_kit::raster_test_shapes(&h.ctx, output.shapes, output.pixels_per_point, bounds, &textures);
