@@ -989,20 +989,22 @@ mod tests {
     /// The Annotate tab shows Finish and Cancel only while Annotate mode is open (#28812).
     #[test]
     fn the_annotate_tab_shows_finish_and_cancel_only_in_annotate_mode() {
+        let finish_shown = |h: &Harness| crate::toolbar::ribbon_panels(&h.app, "ANNOTATE").iter().any(|(panel, _, _)| *panel == "FINISH ANNOTATE");
         let mut h = Harness::new();
         h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
         h.app.ui.tab = "ANNOTATE".into();
         h.frames(3);
         assert!(!h.app.session.annotating());
-        assert!(crate::scenario::rect_of("panel:ANNOTATE:FINISH ANNOTATE").is_none(), "no command runs: nothing to finish");
-        assert!(crate::scenario::rect_of("panel:ANNOTATE:NOTES").is_some(), "the tab's tools stay");
+        assert!(!finish_shown(&h), "no command runs: nothing to finish");
+        assert!(crate::scenario::rect_of("panel:ANNOTATE:FINISH ANNOTATE").is_none());
+        assert!(crate::toolbar::ribbon_panels(&h.app, "ANNOTATE").iter().any(|(panel, _, _)| *panel == "NOTES"), "the tab's tools stay");
         h.app.run("annotation.begin", json!({"plane": null})).unwrap();
         h.frames(3);
         assert!(h.app.session.annotating());
-        assert!(crate::scenario::rect_of("panel:ANNOTATE:FINISH ANNOTATE").is_some(), "in the mode, Finish and Cancel show");
+        assert!(finish_shown(&h), "in the mode, Finish and Cancel show");
         h.app.run("annotation.cancel", json!({})).unwrap();
         h.frames(3);
-        assert!(crate::scenario::rect_of("panel:ANNOTATE:FINISH ANNOTATE").is_none());
+        assert!(!finish_shown(&h));
     }
 
     /// A refused add takes the plane it made away again and leaves no undo step.
