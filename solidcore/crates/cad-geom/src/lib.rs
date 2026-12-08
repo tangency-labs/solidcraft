@@ -8,7 +8,9 @@
 //! and in the same order, so its results are bit-identical; solidcore's tests pin that.
 #![forbid(unsafe_code)]
 
+pub mod aabb2;
 pub mod affine;
+pub mod box2;
 pub mod chain;
 pub mod constraint;
 pub mod cylinder;
@@ -21,6 +23,7 @@ pub mod interval;
 pub mod mass;
 pub mod planar;
 pub mod ray_frame;
+pub mod ring;
 pub mod run;
 pub mod values;
 pub mod vec_geom;
@@ -35,6 +38,8 @@ pub mod prelude {
     pub use crate::vec_geom::Vec3Geom as _;
 }
 
+pub use aabb2::Aabb2;
+pub use box2::Box2;
 pub use values::{Aabb3, UnitVec3};
 
 /// A computation refused for its input (numbers that are not finite, a map that cannot be

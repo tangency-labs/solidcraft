@@ -2,7 +2,7 @@
 
 use cad_values::Vec2;
 
-use crate::Vec2Geom;
+use crate::vec_geom::Vec2Geom;
 
 /// A box in the plane, grown round finite points; empty (its least corner above its greatest)
 /// until it holds one.
