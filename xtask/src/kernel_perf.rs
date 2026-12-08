@@ -670,10 +670,13 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
         }
         let mut finding = if recorded { compare_recorded(&rel(case), pr, b, &pr_runs) } else { compare(&rel(case), pr, b, &pr_runs, &base_runs) };
         let mut b = b.clone();
-        if let Some(base_one) = base_one.as_ref().filter(|_| recheck && !(finding.fails.is_empty() && finding.warns.is_empty())) {
+        // Every difference from the recorded run, better ones too: faster than an older main run
+        // can still be slower than the base, where main got faster since.
+        let differs = !(finding.fails.is_empty() && finding.warns.is_empty() && finding.better.is_empty());
+        if let Some(base_one) = base_one.as_ref().filter(|_| recheck && differs) {
             match on_base_build(base_one, &pr_one, case, &rel(case), pr, &mut pr_runs) {
                 Some((checked, base_first, runs_there)) => (finding, b, base_runs) = (checked, base_first, runs_there),
-                None => unchecked(&mut finding),
+                None => unchecked(&mut finding, &rel(case)),
             }
         }
         finding.case = rel(case);
@@ -691,7 +694,9 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
     // fillet cases 7 to 18 times slower, and main got them).
     let mode = gate_mode(std::env::var("KERNEL_PERF_GATE").ok(), recheck);
     let blocking = blocks(mode.as_deref());
-    let (mut md, mut pass) = verdict_with(&what, &findings, &accepted, list.len(), recorded, blocking);
+    // Rechecked, every failure was measured on main's build of the base, alternating, not against
+    // the recorded results; the explanation says so.
+    let (mut md, mut pass) = verdict_with(&what, &findings, &accepted, list.len(), recorded && !recheck, blocking);
     if recheck {
         md = format!("{RECHECK_NOTE}\n\n{md}");
     }
@@ -761,9 +766,12 @@ fn on_base_build(
 
 /// A difference from main's older recorded run that main's build of the base could not check (the
 /// case did not run to its end there): it may be main's own, so it is shown and fails nothing.
-fn unchecked(finding: &mut Finding) {
+fn unchecked(finding: &mut Finding, case: &str) {
     finding.unchecked = true;
-    let why = ", not checked: the case did not run to its end on main's build of the base, so this may be main's own";
+    let area = case.split('/').next().unwrap_or(case);
+    let why = format!(
+        ", not checked: the case did not run to its end on main's build of the base, so this may be main's own;          nothing is required, and `cargo xtask perf --area {area}` compares it with main on your machine"
+    );
     let moved: Vec<String> = finding.fails.drain(..).map(|m| format!("{m}{why}")).collect();
     finding.warns.extend(moved);
 }
@@ -1226,15 +1234,20 @@ echo 'RESULT'
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("area/case")).unwrap();
         let list = vec![dir.join("area/case")];
-        let recorded = dir.join("main-results.json");
-        std::fs::write(
-            &recorded,
-            json!([{"area": "area", "case": "case", "status": "pass", "seconds": 1.0,
-                    "mesh": {"triangles": 12, "open_edges": 0, "over_shared_edges": 0, "unmeshed": 0}}])
-            .to_string(),
-        )
-        .unwrap();
-        let run = |pr: &[f64], base: &[f64], tag: &str| {
+        // main's recorded run of an older commit, at `seconds`
+        let recorded_at = |seconds: f64, tag: &str| {
+            let recorded = dir.join(format!("main-results-{tag}.json"));
+            std::fs::write(
+                &recorded,
+                json!([{"area": "area", "case": "case", "status": "pass", "seconds": seconds,
+                        "mesh": {"triangles": 12, "open_edges": 0, "over_shared_edges": 0, "unmeshed": 0}}])
+                .to_string(),
+            )
+            .unwrap();
+            recorded
+        };
+        let run_against = |recorded_seconds: f64, pr: &[f64], base: &[f64], tag: &str| {
+            let recorded = recorded_at(recorded_seconds, tag);
             let (pr, base) = (fake_cli(&dir, &format!("pr-{tag}"), pr, &json!({})), fake_cli(&dir, &format!("base-{tag}"), base, &json!({})));
             let args = [
                 "--cli",
@@ -1254,11 +1267,14 @@ echo 'RESULT'
             let runs = |cli: &str| std::fs::read_to_string(format!("{cli}.runs")).unwrap_or_default().trim().to_string();
             (verdict, runs(&pr), runs(&base))
         };
+        let run = |pr: &[f64], base: &[f64], tag: &str| run_against(1.0, pr, base, tag);
         // This change's slowdown: 3 s here, 1 s on the base build as in the recorded run.
         let (slow, pr_runs, base_runs) = run(&[3.0], &[1.0], "slow");
         let slow = slow.unwrap_err();
         assert!(slow.contains("slower: 3.00 s vs 1.00 s (3.0×), fastest of 4 runs each, checked on main's build of the base"), "{slow}");
         assert!(slow.starts_with(RECHECK_NOTE), "{slow}");
+        // Its explanation is of the comparison made: with main's build, not main's recorded results.
+        assert!(slow.contains("builds with your branch and with main, on the same machine") && !slow.contains("what main recorded"), "{slow}");
         // 4 runs against the recorded run, then 4 more alternating with the base build's 4.
         assert_eq!((pr_runs.as_str(), base_runs.as_str()), ("8", "4"));
         // Main's own slowdown since its recorded run: as slow on the base build, so not this change's.
@@ -1270,6 +1286,15 @@ echo 'RESULT'
         let (quieter, pr_runs, base_runs) = run(&[3.0, 3.0, 3.0, 3.0, 1.0], &[1.0], "quieter");
         assert!(quieter.is_ok(), "{quieter:?}");
         assert_eq!((pr_runs.as_str(), base_runs.as_str()), ("8", "4"));
+        // Faster than main's older recorded run (9 s), but slower than the base, where main got
+        // faster since (1 s): checked there, it fails.
+        let (faster_than_old, pr_runs, base_runs) = run_against(9.0, &[3.0], &[1.0], "better");
+        let faster_than_old = faster_than_old.unwrap_err();
+        assert!(
+            faster_than_old.contains("slower: 3.00 s vs 1.00 s (3.0×), fastest of 4 runs each, checked on main's build of the base"),
+            "{faster_than_old}"
+        );
+        assert_eq!((pr_runs.as_str(), base_runs.as_str()), ("5", "4"));
         // As the recorded run: nothing to check, the base build never runs.
         let (same, pr_runs, base_runs) = run(&[1.0], &[1.0], "same");
         assert!(same.is_ok(), "{same:?}");
@@ -1283,10 +1308,12 @@ echo 'RESULT'
     #[test]
     fn a_difference_the_base_build_could_not_check_fails_nothing() {
         let mut f = Finding { case: "a/b".into(), fails: vec!["slower: 3.00 s vs 1.00 s (3.0×)".into()], ..Finding::default() };
-        unchecked(&mut f);
+        unchecked(&mut f, "a/b");
         assert!(f.fails.is_empty() && f.unchecked, "{f:?}");
         assert_eq!(f.warns.len(), 1);
         assert!(f.warns[0].starts_with("slower: 3.00 s vs 1.00 s (3.0×), not checked"), "{f:?}");
+        // The warning keeps the way to see it on one's own machine, as a failure's explanation does.
+        assert!(f.warns[0].ends_with("nothing is required, and `cargo xtask perf --area a` compares it with main on your machine"), "{f:?}");
         let accepted = BTreeMap::from([("a/b".to_string(), "4x the change needs it".to_string())]);
         let (md, pass) = verdict_with("a", &[f], &accepted, 1, true, true);
         assert!(pass && !md.contains("not slower or worse"), "{md}");
