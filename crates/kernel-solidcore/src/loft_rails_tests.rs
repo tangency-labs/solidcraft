@@ -69,7 +69,7 @@ fn off_faces(b: &crate::Body, p: Vec3, keep: impl Fn(&solidcore_record::brep::Su
         .iter()
         .filter(|f| keep(f.nurbs.as_ref().unwrap_or(&f.surface)))
         .filter_map(|f| {
-            let s = solidcraft_kernel_services::brep::eval::SurfaceEval::new(&f.surface).ok()?;
+            let s = solidcore_ops::eval_surface::ExactSurface::new(&f.surface).ok()?;
             let uv = s.project(p, None, f64::INFINITY)?;
             Some(s.point(uv)?.dist(p))
         })
@@ -453,7 +453,7 @@ fn a_cubic_section_and_an_arc_section_take_three_rails() {
                         !matches!(f.surface, solidcore_record::brep::Surface::Plane { .. } | solidcore_record::brep::Surface::PlaneThrough { .. })
                     })
                     .filter_map(|f| {
-                        let s = solidcraft_kernel_services::brep::eval::SurfaceEval::new(&f.surface).ok()?;
+                        let s = solidcore_ops::eval_surface::ExactSurface::new(&f.surface).ok()?;
                         let uv = s.project(Vec3::new(x, y, 0.0), None, f64::INFINITY)?;
                         Some(s.point(uv)?.dist(Vec3::new(x, y, 0.0)))
                     })
@@ -865,7 +865,7 @@ pub(crate) fn knot_crease(b: &crate::Body) -> f64 {
 }
 
 /// The unit normal of `e` at (u, v), by solidcore's normal of a surface's partials.
-fn surface_normal(e: &solidcraft_kernel_services::brep::eval::SurfaceEval, u: f64, v: f64) -> Option<Vec3> {
+fn surface_normal(e: &solidcore_ops::eval_surface::ExactSurface, u: f64, v: f64) -> Option<Vec3> {
     e.derivs(u, v).and_then(|(_, du, dv)| solidcore_ops::form_curves::selection_normal(du, dv))
 }
 
@@ -873,9 +873,9 @@ fn normal_angle(a: Vec3, b: Vec3) -> f64 {
     a.dot(b).abs().min(1.0).acos().to_degrees()
 }
 
-fn knot_creases(b: &crate::Body) -> (f64, Vec<solidcraft_kernel_services::brep::eval::SurfaceEval>) {
+fn knot_creases(b: &crate::Body) -> (f64, Vec<solidcore_ops::eval_surface::ExactSurface>) {
+    use solidcore_ops::eval_surface::ExactSurface;
     use solidcore_record::brep as rb;
-    use solidcraft_kernel_services::brep::eval::SurfaceEval;
     let (normal, angle) = (surface_normal, normal_angle);
     let mut worst = 0.0f64;
     let mut evals = Vec::new();
@@ -889,7 +889,7 @@ fn knot_creases(b: &crate::Body) -> (f64, Vec<solidcraft_kernel_services::brep::
             rb::Surface::RationalSpline { u_knots, v_knots, homogeneous } => (u_knots, v_knots, homogeneous.len(), homogeneous[0].len()),
             other => panic!("a loft face that is not a spline: {other:?}"),
         };
-        let e = SurfaceEval::new(s).unwrap();
+        let e = ExactSurface::new(s).unwrap();
         let range = |k: &Vec<f64>, n: usize| (k[k.len() - n - 1], k[n]);
         let (u0, u1) = range(uk, rows);
         let (v0, v1) = range(vk, cols);
@@ -937,13 +937,13 @@ fn knot_creases(b: &crate::Body) -> (f64, Vec<solidcraft_kernel_services::brep::
 
 /// The largest angle (degrees) between the normals of two of the surfaces `evals` where an edge
 /// of `b` lies on both.
-fn edge_creases(b: &crate::Body, evals: &[solidcraft_kernel_services::brep::eval::SurfaceEval]) -> f64 {
+fn edge_creases(b: &crate::Body, evals: &[solidcore_ops::eval_surface::ExactSurface]) -> f64 {
     let (normal, angle) = (surface_normal, normal_angle);
     let mut worst = 0.0f64;
     // Where two faces meet: each edge's points with the normals of the faces they lie on.
     for edge in &b.record().edges {
         let curve = edge.nurbs.as_ref().unwrap_or(&edge.curve);
-        let Ok(c) = solidcraft_kernel_services::brep::eval::CurveEval::new(curve) else { continue };
+        let Ok(c) = solidcore_ops::eval_curve::ExactCurve::read(curve) else { continue };
         for j in 1..32 {
             let t = edge.interval[0] + (edge.interval[1] - edge.interval[0]) * f64::from(j) / 32.0;
             let Some(p) = c.point(t) else { continue };

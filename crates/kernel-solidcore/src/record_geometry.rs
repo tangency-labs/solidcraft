@@ -18,6 +18,11 @@ pub struct RecordCurve(pub ExactCurve);
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecordSurface(pub ExactSurface);
 
+/// A borrowed record surface behind kernel-api's [`api::SurfaceEval`], for code below the
+/// router that takes the trait (geom's linkage jets).
+#[derive(Clone, Copy, Debug)]
+pub struct SurfaceRef<'a>(pub &'a ExactSurface);
+
 const _: () = assert!(api::MAX_PARTIAL_ORDER == MAX_PARTIAL_ORDER);
 
 impl api::RecordEval for RecordGeometry {
@@ -33,7 +38,7 @@ impl api::RecordEval for RecordGeometry {
 
 impl api::CurveEval for RecordCurve {
     fn point(&self, t: f64) -> Option<Vec3> {
-        self.0.point(t).map(Vec3::from)
+        self.0.point(t)
     }
     fn derivs(&self, t: f64) -> Option<(Vec3, Vec3)> {
         self.0.derivs(t)
@@ -41,6 +46,18 @@ impl api::CurveEval for RecordCurve {
 }
 
 impl api::SurfaceEval for RecordSurface {
+    fn point(&self, uv: [f64; 2]) -> Option<Vec3> {
+        self.0.point(uv)
+    }
+    fn derivs(&self, u: f64, v: f64) -> Option<(Vec3, Vec3, Vec3)> {
+        self.0.derivs(u, v)
+    }
+    fn partials(&self, u: f64, v: f64) -> Option<api::Partials> {
+        self.0.partials(u, v)
+    }
+}
+
+impl api::SurfaceEval for SurfaceRef<'_> {
     fn point(&self, uv: [f64; 2]) -> Option<Vec3> {
         self.0.point(uv)
     }

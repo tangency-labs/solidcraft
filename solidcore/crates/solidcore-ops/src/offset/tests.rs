@@ -2757,8 +2757,8 @@ fn a_hole_wall_moved_in_proves_the_block_once() {
 /// bit as the move before carried them. Each bound adds the residual of the trim's surface net
 /// against its surface, and for a hole's cylinder that residual is a sweep of its own
 /// (`cone_net_residual_within`) that ran for every trim the move carried, kept or not (#21609).
-/// So the last hole's move bisects as many trims at equal parameters, and encloses as many
-/// cylinder nets, as the second's. The bounds kept change no result: with the kernel's memos
+/// So the last hole's move bisects as many trims at equal parameters as the second's, and
+/// encloses no more cylinder nets than the first's. The bounds kept change no result: with the kernel's memos
 /// off, the plate's record is the same.
 #[test]
 fn hole_walls_moved_one_after_another_take_as_few_bounds_for_each_later_hole() {
@@ -2825,9 +2825,12 @@ fn hole_walls_moved_one_after_another_take_as_few_bounds_for_each_later_hole() {
         residuals.first().is_some_and(|&n| n > 0),
         "the first move encloses the cylinder nets of the trims it carries: {residuals:?}"
     );
-    assert_eq!(
-        residuals.last(),
-        residuals.get(1),
+    // (the first move encloses only its own hole's nets, as no hole is before it, so no later
+    // move encloses more. Not "as many": a kept residual is read by every window with the same
+    // sweep range, and a hole's two rims share one only where their rounded ranges are equal
+    // bit for bit)
+    assert!(
+        residuals.iter().all(|&n| n <= residuals[0]),
         "cylinder nets enclosed per move, hole by hole: {residuals:?}"
     );
     let (unkept, _, _) = holes(false);

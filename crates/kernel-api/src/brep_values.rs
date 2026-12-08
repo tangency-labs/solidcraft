@@ -13,7 +13,7 @@ use solidcore_record::{Plane, Vec3};
 pub fn sketch_record_curve(plane: &Plane, s: &solidcore_record::Seg2) -> Option<(brep::Curve, [f64; 2])> {
     use solidcore_record::Seg2;
     let w = |p: solidcore_record::Vec2| {
-        let q = plane.origin + plane.x * p.x + plane.y * p.y;
+        let q = cad_geom::sketch::plane_to_world(plane, p);
         [q.x, q.y, q.z]
     };
     let d = |v: Vec3| [v.x, v.y, v.z];
@@ -25,17 +25,14 @@ pub fn sketch_record_curve(plane: &Plane, s: &solidcore_record::Seg2) -> Option<
     let out = match *s {
         Seg2::Line { a, b } => (brep::Curve::Line { start: w(a), end: w(b) }, [0.0, 1.0]),
         Seg2::Arc { center, radius, start, sweep } => {
-            let (y, t0) = if sweep >= 0.0 { (plane.y, start) } else { (plane.y * -1.0, -start) };
+            let (y, t0) = if sweep >= 0.0 { (plane.y, start) } else { (cad_geom::sketch::plane_turned_over(plane).y, -start) };
             let frame = brep::Frame { origin: w(center), x_axis: d(plane.x), y_axis: d(y) };
             (brep::Curve::Circle { frame, radius }, [t0, t0 + sweep.abs()])
         }
         Seg2::Cubic { p0, p1, p2, p3 } => bezier(&[p0, p1, p2, p3])?,
         Seg2::Bezier { n, p } => bezier(p.get(..=usize::from(n))?)?,
         Seg2::Conic { a, apex, b, w: wt } => {
-            let h = |p: solidcore_record::Vec2, k: f64| {
-                let q = w(p);
-                [q[0] * k, q[1] * k, q[2] * k, k]
-            };
+            let h = |p: solidcore_record::Vec2, k: f64| cad_geom::sketch::plane_to_world_weighted(plane, p, k);
             (
                 brep::Curve::RationalSpline { knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], homogeneous: vec![h(a, 1.0), h(apex, wt), h(b, 1.0)] },
                 [0.0, 1.0],
