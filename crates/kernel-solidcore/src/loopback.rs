@@ -637,7 +637,12 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Self::held_profile(crate::backend::Solidcore.planar_faces(loops))
     }
 
-    fn ball(&self, center: [f64; 3], radius: f64, place: Option<&solidcraft_kernel_api::affine::Matrix>) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+    fn ball(
+        &self,
+        center: [f64; 3],
+        radius: f64,
+        place: Option<&solidcraft_kernel_api::affine::Matrix>,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         use solidcraft_kernel_api::Profiles as _;
         Self::held_profile(crate::backend::Solidcore.ball(center, radius, place))
     }

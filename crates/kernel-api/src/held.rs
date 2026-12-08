@@ -1249,7 +1249,12 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     /// A ball of `radius` about `center`, moved by `place` when given
     /// ([`crate::profiles::Profiles::ball`]). Held by this kernel, with its history over no
     /// operands. `None`: the router runs solidcore's.
-    fn ball(&self, _center: [f64; 3], _radius: f64, _place: Option<&crate::affine::Matrix>) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+    fn ball(
+        &self,
+        _center: [f64; 3],
+        _radius: f64,
+        _place: Option<&crate::affine::Matrix>,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
 

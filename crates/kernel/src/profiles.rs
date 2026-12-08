@@ -107,7 +107,9 @@ pub fn revolve_curves(
 pub fn extrude_curves(profile: &[ProfileCurve], direction: [f64; 3], distance: f64, cap: bool) -> Result<Body, ProfileRefused> {
     match which(OpKind::Profiles) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => held(|k| k.extrude_curves(profile, direction, distance, cap), || Solidcore.extrude_curves(profile, direction, distance, cap)),
+        Which::Solidcore => {
+            held(|k| k.extrude_curves(profile, direction, distance, cap), || Solidcore.extrude_curves(profile, direction, distance, cap))
+        }
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(ProfileRefused(NO_KERNEL.into())),
     }
