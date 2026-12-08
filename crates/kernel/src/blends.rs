@@ -61,7 +61,7 @@ pub fn fillet_g2(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body> {
         return made;
     }
     match which(op) {
-        Which::Solidcore => adapter::fillet_g2(body, edges, radius),
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || adapter::fillet_g2(body, edges, radius)),
     }
 }
 
@@ -91,8 +91,8 @@ fn g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]
         return made;
     }
     match (which(op), curvature) {
-        (Which::Solidcore, false) => adapter::fillet_g2_corners(body, edges, radius, setbacks),
-        (Which::Solidcore, true) => adapter::fillet_g2_with_g2_corners(body, edges, radius, setbacks),
+        (Which::Solidcore, false) => crate::held_kernel::reran(op.name(), || adapter::fillet_g2_corners(body, edges, radius, setbacks)),
+        (Which::Solidcore, true) => crate::held_kernel::reran(op.name(), || adapter::fillet_g2_with_g2_corners(body, edges, radius, setbacks)),
     }
 }
 
@@ -107,7 +107,7 @@ pub fn fillet_two_distances(body: &Body, edges: &[Vec3], distances: [f64; 2], fl
         return made;
     }
     match which(op) {
-        Which::Solidcore => adapter::fillet_two_distances(body, edges, distances, flip),
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || adapter::fillet_two_distances(body, edges, distances, flip)),
     }
 }
 
@@ -122,7 +122,7 @@ pub fn fillet_chord(body: &Body, edges: &[Vec3], chord: f64) -> Result<Body> {
         return made;
     }
     match which(op) {
-        Which::Solidcore => adapter::fillet_chord(body, edges, chord),
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || adapter::fillet_chord(body, edges, chord)),
     }
 }
 
@@ -155,7 +155,7 @@ pub fn fillet_variable_spline(body: &Body, edge_at: Vec3, start: Vec3, spline: &
         return made;
     }
     match which(op) {
-        Which::Solidcore => adapter::fillet_variable_spline(body, edge_at, start, spline),
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || adapter::fillet_variable_spline(body, edge_at, start, spline)),
     }
 }
 
@@ -171,7 +171,7 @@ pub fn fillet_variable_spline_chain(body: &Body, edges: &[Vec3], start: Vec3, sp
         return made;
     }
     match which(op) {
-        Which::Solidcore => adapter::fillet_variable_spline_chain(body, edges, start, spline),
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || adapter::fillet_variable_spline_chain(body, edges, start, spline)),
     }
 }
 
@@ -186,7 +186,7 @@ pub fn fillet_tapered(body: &Body, edges: &[Vec3], radius: f64) -> Result<(Body,
         return made.map(|(b, tapers)| (b, tapers.into_iter().map(|t| t.map(|t| Taper { start: t.start, spline: t.law.into() })).collect()));
     }
     match which(op) {
-        Which::Solidcore => adapter::fillet_tapered(body, edges, radius),
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || adapter::fillet_tapered(body, edges, radius)),
     }
 }
 
@@ -200,7 +200,7 @@ pub fn fillet_radii(body: &Body, edges: &[(Vec3, f64)]) -> Result<Body> {
         return made;
     }
     match which(op) {
-        Which::Solidcore => adapter::fillet_radii(body, edges),
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || adapter::fillet_radii(body, edges)),
     }
 }
 
@@ -217,13 +217,32 @@ pub fn chamfer_vertices(body: &Body, vertices: &[Vec3], distances: [f64; 3]) -> 
         return made;
     }
     match which(op) {
-        Which::Solidcore => adapter::chamfer_vertices(body, vertices, distances),
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || adapter::chamfer_vertices(body, vertices, distances)),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A curvature fillet the loopback fails and solidcore's rerun refuses too (at a point on no
+    /// edge) is counted as a refusal both make, not as a fallback to solidcore, as for the
+    /// constant fillet.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn a_blend_solidcore_refuses_too_is_a_refusal_not_a_fallback() {
+        use solidcraft_kernel_api::asked::{counts, fallbacks};
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME, hold};
+        let refused = || counts().into_iter().find(|((op, by), _)| op == "fillet" && by == NAME).map_or(0, |(_, c)| c.refused_too);
+        let fell = || fallbacks().into_iter().find(|(what, _)| what == "fillet: loopback failed").map_or(0, |(_, n)| n);
+        let solid = hold(crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap());
+        let (refused_before, fell_before) = (refused(), fell());
+        crate::held_kernel::with(std::sync::Arc::new(LoopbackKernel), || {
+            assert!(fillet_g2(&solid, &[Vec3::new(100.0, 100.0, 100.0)], 2.0).is_err(), "neither makes it");
+        });
+        assert!(refused() > refused_before, "counted as refused by solidcore too");
+        assert_eq!(fell(), fell_before, "and not as a fallback");
+    }
 
     /// An operation routed to a kernel on a body that kernel does not hold (solidcore made it)
     /// runs on solidcore counted, never silently; a run that takes no fallback refuses it, and
