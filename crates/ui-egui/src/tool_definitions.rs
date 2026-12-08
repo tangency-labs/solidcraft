@@ -51,9 +51,11 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
                 Field::section("feature_options", "Options", true, options),
             ]
         }
-        Kind::Emboss { depth, deboss, offset_x, offset_y, angle } => vec![
+        Kind::Emboss { depth, deboss, offset_x, offset_y, angle, direction, stop_at_edge } => vec![
             Field::expr("depth", "Depth", depth, ""),
             Field::binary("type", "Type", deboss, ["Emboss", "Deboss"]),
+            Field::choice("direction", "ui.emboss_direction", direction, &["ui.emboss_normal_to_sketch", "ui.emboss_normal_to_face"]),
+            Field::section("feature_options", "Options", true, vec![Field::toggle("stop_at_edge", "ui.emboss_stop_at_edge", stop_at_edge)]),
             Field::expr("offset_x", "Offset X", offset_x, solidcraft_ui_text::tr_label("none")),
             Field::expr("offset_y", "Offset Y", offset_y, solidcraft_ui_text::tr_label("none")),
             Field::expr("angle", "Angle", angle, solidcraft_ui_text::tr_label("none")),
