@@ -314,6 +314,16 @@ fn a_tangent_arcs_start_and_end_name_its_drawn_ends_whichever_way_it_turns() {
         assert_eq!(start_of("l2"), Some((10.0, 0.0)), "y {y}");
         assert_eq!(start_of("l3"), Some((20.0, y)), "y {y}");
     }
+
+    // A point that already has the name the new end would take does not stop the arc.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "connect": false, "infer": false}));
+    run(&mut s, "sketch.point", json!({"id": "a1.end", "point": [99, 99], "connect": false}));
+    let r = run(&mut s, "sketch.arc.tangent", json!({"start": "l1.end", "curve": "l1", "end": [20, -10]}));
+    assert_eq!(strs(&r["created"]["curves"]), ["a1"]);
+    let sk = sketch(&s);
+    assert_eq!(sk.point_by_ref("a1.end").map(|p| (p.pos.x, p.pos.y)), Some((99.0, 99.0)), "the named point is kept");
+    assert_eq!(sk.point_by_ref("a1.start").map(|p| (p.pos.x, p.pos.y)), Some((10.0, 0.0)));
 }
 
 #[test]

@@ -1453,7 +1453,11 @@ fn arc_tangent(s: &mut Session, p: &Value) -> Result<Value> {
             let id = sk.fresh("a")?;
             let end_point = match end_point {
                 Some(q) => q,
-                None => sk.add_point(end, Some(&format!("{id}.end")))?,
+                // A name something else already has gives way to a numbered one, as `add_arc` does.
+                None => match sk.add_point(end, Some(&format!("{id}.end"))) {
+                    Ok(q) => q,
+                    Err(_) => sk.add_point(end, None)?,
+                },
             };
             let a = sk.add_arc(center, end, s0, [None, Some(end_point), Some(pi)], Some(&id))?;
             if let Some(c) = sk.curves.get_mut(a) {
