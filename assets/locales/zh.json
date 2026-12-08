@@ -6841,7 +6841,7 @@
   "sketch.hint.erase_ink": "单击或拖过笔画以将其擦除。选择颜色即可继续绘制。",
   "sketch.hint.extend": "延伸：单击曲线靠近端点的位置进行延伸（Shift：依次单击两条曲线，将两者延伸到相交处）",
   "sketch.hint.fallback": "在草图中单击",
-  "sketch.hint.line": "直线：依次单击各点；右键单击或按 Esc 结束",
+  "sketch.hint.line": "直线：依次单击各点；从最后一点拖动可绘制相切圆弧；右键单击或按 Esc 结束",
   "sketch.hint.line3d": "三维直线：依次单击空间中的点；右键单击或按 Esc 结束（点可以离开草图平面）",
   "sketch.hint.open_done": "开放轮廓已完成",
   "sketch.hint.point3d": "三维点：单击三维点的位置",
