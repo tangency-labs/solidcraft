@@ -1279,6 +1279,7 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     rays[i]=ray;
 }
+const SHADOW_CROSSING_ERROR: u32 = 32u;
 struct ShadowVisibility { transmission: vec3<f32>, error: u32 };
 fn straight_shadow_visibility(origin:vec3<f32>, d:vec3<f32>, limit:f32, source:u32) -> ShadowVisibility {
     let blocked=ShadowVisibility(vec3<f32>(0.0),0u);
@@ -1287,16 +1288,26 @@ fn straight_shadow_visibility(origin:vec3<f32>, d:vec3<f32>, limit:f32, source:u
     var remaining=limit;
     var medium=0.0;
     var excluded=source;
+    var penultimate=MISS;
+    var last_stalled=false;
     // The branch is nonphysical by design: fixed ray, external-angle
     // reciprocal interface Fresnel, unshifted Beer chords, no extra RNG.
-    for (var cross_index=0u; cross_index<=64u; cross_index++) {
+    // Every transmitting hit is on an uploaded planar mesh triangle.
+    // A straight line intersects each plane at most once. Allow one final
+    // miss/occlusion query after the last possible crossing, even if a
+    // nonconvex shell produced more than two crossings on this ray.
+    let crossing_budget=arrayLength(&triangles);
+    for (var cross_index=0u; cross_index<=crossing_budget; cross_index++) {
         let h=trace(o,d,remaining,false,medium,excluded,vec3(0.0));
         if h.error!=0u {return ShadowVisibility(vec3<f32>(0.0),h.error);}
         if h.index==MISS {
             if medium!=0.0 {return blocked;}
             return ShadowVisibility(result,0u);
         }
-        if cross_index==64u || h.index>=arrayLength(&triangles) {return blocked;}
+        if h.index>=crossing_budget {return blocked;}
+        // More hits than uploaded triangles imply numerical re-hits, not
+        // physical occlusion. Preserve the diagnostic instead of painting black.
+        if cross_index==crossing_budget {return ShadowVisibility(vec3<f32>(0.0), SHADOW_CROSSING_ERROR);}
         let t=triangles[h.index];
         if t.glass.w<1.0 || t.brush.x<=0.0 {return blocked;}
         var marked=false;
@@ -1322,11 +1333,21 @@ fn straight_shadow_visibility(origin:vec3<f32>, d:vec3<f32>, limit:f32, source:u
         if !any(result>vec3<f32>(0.0)) {return blocked;}
         // No arbitrary offset, so a thin but valid chord remains measurable.
         // trace already suppresses only the last plane within this shell.
-        o+=d*h.distance;
+        let next_o=o+d*h.distance;
+        let stalled=all(next_o==o);
+        // Distinct coincident/rounded entry and exit triangles may each be
+        // valid. Returning immediately to the identical primitive without
+        // moving on either step is not a new crossing of a straight ray.
+        if stalled && last_stalled && h.index==penultimate {
+            return ShadowVisibility(vec3<f32>(0.0), SHADOW_CROSSING_ERROR);
+        }
+        o=next_o;
         remaining-=h.distance;
+        penultimate=excluded;
         excluded=h.index;
+        last_stalled=stalled;
     }
-    return blocked;
+    return ShadowVisibility(vec3<f32>(0.0), SHADOW_CROSSING_ERROR);
 }
 
 @compute @workgroup_size(64)
