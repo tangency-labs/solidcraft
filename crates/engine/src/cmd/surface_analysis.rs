@@ -534,9 +534,17 @@ impl ThicknessBudget {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Bodies [`thickness_shares`] has read on this thread: the work a test counts.
+    static SHARED_BODIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The share of a Thickness analysis's work each of `bodies` (the ones it measures) may do ([`ThicknessBudget::shares`]): a body that is not a closed solid needs
 /// none.
 fn thickness_shares(bodies: &[&solidcraft_doc::ModelBody]) -> Vec<ThicknessBudget> {
+    #[cfg(test)]
+    SHARED_BODIES.with(|n| n.set(n.get() + bodies.len()));
     let needs: Vec<usize> = bodies
         .iter()
         .map(|b| {
@@ -634,6 +642,12 @@ impl Session {
     pub fn thickness_map(&self, b: &solidcraft_doc::ModelBody) -> Option<std::sync::Arc<crate::ThicknessMap>> {
         if crate::on_window_thread() {
             return self.thickness_kept(b);
+        }
+        // What is kept is answered before the share is worked out: `thickness_map_within` hands
+        // a kept map back without reading its budget, and the share reads every shown body's
+        // faces, which a view asking for each body in turn would do once per body.
+        if let Some(m) = self.thickness_kept(b) {
+            return Some(m);
         }
         let budget = self.world_state().ok().and_then(|st| {
             let shown = self.thickness_bodies(&st);
@@ -2592,3 +2606,7 @@ mod tests {
         assert!(body["skipped"].is_string() && body["measured"].as_u64() == Some(0) && body["thinnest"].is_null(), "{body}");
     }
 }
+
+#[cfg(test)]
+#[path = "surface_analysis_thickness_tests.rs"]
+mod thickness_tests;

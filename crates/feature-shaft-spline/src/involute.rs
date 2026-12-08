@@ -29,8 +29,8 @@ use crate::outline::{Outline, Piece, Point, Role, checked_tolerance, curve_toler
 use crate::pair::{Motion, Pair, Part};
 use crate::teeth_error::{FILLET_SEPARATION, TeethFailure, Why};
 use crate::{MAX_LENGTH, MAX_TEETH, in_range, zero_up_to};
-use solidcraft_math::interval::Ivl;
-use solidcraft_math::interval::next_up;
+use cad_geom::interval::Ivl;
+use cad_geom::interval::next_up;
 
 /// The involute function `tan a - a` of an angle in radians.
 pub fn inv(angle: f64) -> f64 {

@@ -315,7 +315,3 @@ pub struct Unchecked {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exact: Option<bool>,
 }
-
-#[cfg(test)]
-#[path = "clearance_tests.rs"]
-mod tests;

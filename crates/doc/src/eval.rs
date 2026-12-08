@@ -3115,6 +3115,12 @@ pub struct FeatureResult {
 }
 
 impl FeatureResult {
+    /// Whether this result's state was omitted from a thinned model cache and has not been
+    /// reconstructed by [`Model::evaluate`] yet.
+    pub fn is_unkept(&self) -> bool {
+        self.unkept
+    }
+
     /// Distance in mm the hole's start moved from its position to the entry face, if it moved.
     pub fn hole_start_distance(&self) -> Option<f64> {
         if self.skipped || self.error.is_some() {
@@ -8486,6 +8492,12 @@ impl Model {
         self.import_digests.heal_digest(id)
     }
 
+    /// Whether any feature result still holds a stand-in state from a thinned model cache
+    /// ([`Model::adopt_final_only`]) rather than its own evaluated state.
+    pub fn has_unkept(&self) -> bool {
+        self.results.iter().any(|r| r.unkept)
+    }
+
     /// The final model state, with the design's weld beads ([`Model::lay_weld_beads`]).
     pub fn state(&self) -> Arc<ModelState> {
         let base = self.state_without_beads();
@@ -8828,7 +8840,7 @@ impl Model {
                     s.advance(&mut resolved_joints, vals, f, &prev_state, &state);
                 }
             }
-            r.id == f.id && r.fingerprint == prev && posed
+            !r.unkept && r.id == f.id && r.fingerprint == prev && posed
         })
     }
 
@@ -8847,7 +8859,7 @@ impl Model {
     /// fingerprint leaves the placement out, and `ahead` may be a model built before the bodies
     /// it places moved (another configuration row's).
     pub fn prime_also(&mut self, ahead: &Model) {
-        let results = ahead.results.iter().filter(|r| !r.skipped && !r.stale).map(|r| (r.id, r.clone())).collect();
+        let results = ahead.results.iter().filter(|r| !r.skipped && !r.stale && !r.unkept).map(|r| (r.id, r.clone())).collect();
         self.primed.push(Primed {
             context: ahead.context,
             validation: ahead.validation,

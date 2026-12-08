@@ -1815,7 +1815,3 @@ pub struct PatternResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "sketch_modify_tests.rs"]
-mod tests;

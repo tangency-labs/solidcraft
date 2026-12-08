@@ -6,16 +6,78 @@
 //! ([`kinds_fit`]: two lines for Parallel, a circle or arc for Concentric…), so a menu offers only
 //! constraints that apply. The commands still validate the geometry.
 
+use std::collections::HashMap;
+
 use serde_json::{Value, json};
 
 use solidcraft_doc::SolvedSketch;
 
 use crate::Sel;
 use crate::Session;
-use crate::sketch::{Shape, Sketch};
+use crate::sketch::{Curve, Shape, Sketch};
 
 /// Most entities a selection-wide constraint (Fix, Polygon, Equal) takes from the selection.
 const MOST: usize = 200;
+
+/// Up to this many selected curves of the sketch are each found by a search of its curves. More
+/// index its curve ids once instead (#28124): a box over a dense drawing would otherwise search
+/// the whole sketch for each selected curve, several times over, for each command a menu offers.
+const SEARCHED_MOST: usize = 8;
+
+#[cfg(test)]
+thread_local! {
+    /// Curves visited finding selected curves by id: one per curve a search passes, one per curve
+    /// an index takes in, one per indexed lookup.
+    static CURVES_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_visits(n: usize) {
+    CURVES_VISITED.with(|c| c.set(c.get() + n));
+}
+
+#[cfg(test)]
+fn curves_visited() -> usize {
+    CURVES_VISITED.with(std::cell::Cell::get)
+}
+
+/// The selected curves of a sketch by id, as [`Sketch::curve_index`] finds them: the first curve
+/// with that id, or none.
+struct CurveIds<'a> {
+    sketch: &'a Sketch,
+    /// Each id's first curve, when the selection names more than [`SEARCHED_MOST`] curves.
+    first: Option<HashMap<&'a str, usize>>,
+}
+
+impl<'a> CurveIds<'a> {
+    fn new(sketch: &'a Sketch, selection: &[Sel], active: Option<u64>) -> Self {
+        let picked = selection.iter().filter(|s| own_curve(s, active).is_some()).count();
+        let first: Option<HashMap<&str, usize>> = (picked > SEARCHED_MOST).then(|| {
+            #[cfg(test)]
+            count_visits(sketch.curves.len());
+            // Taken in from the last curve to the first, so a repeated id keeps its first curve,
+            // the one `curve_index` finds.
+            sketch.curves.iter().enumerate().rev().map(|(i, c)| (c.id.as_str(), i)).collect()
+        });
+        Self { sketch, first }
+    }
+
+    fn index(&self, id: &str) -> Option<usize> {
+        let Some(first) = &self.first else {
+            let found = self.sketch.curve_index(id);
+            #[cfg(test)]
+            count_visits(found.map_or(self.sketch.curves.len(), |i| i + 1));
+            return found;
+        };
+        #[cfg(test)]
+        count_visits(1);
+        first.get(id).copied()
+    }
+
+    fn curve(&self, id: &str) -> Option<&'a Curve> {
+        self.sketch.curves.get(self.index(id)?)
+    }
+}
 
 /// Whether `sel` names a curve of the active sketch (`active` is `None` when callers pass no
 /// session, where `sketch: None` is treated as the active sketch).
@@ -246,10 +308,10 @@ enum Kind {
     ExternalCurve,
 }
 
-fn kind(sketch: &Sketch, sel: &Sel, active: Option<u64>) -> Option<Kind> {
+fn kind(curves: &CurveIds<'_>, sel: &Sel, active: Option<u64>) -> Option<Kind> {
     use crate::sketch::CurveKind;
     if let Some(id) = own_curve(sel, active) {
-        return Some(match sketch.curves.get(sketch.curve_index(id)?)?.kind {
+        return Some(match curves.curve(id)?.kind {
             CurveKind::Line { .. } => Kind::Line,
             CurveKind::Circle { .. } | CurveKind::Arc { .. } => Kind::Round,
             CurveKind::Ellipse { .. } => Kind::Ellipse,
@@ -273,11 +335,11 @@ fn kind(sketch: &Sketch, sel: &Sel, active: Option<u64>) -> Option<Kind> {
 /// round curves, or a point with any curve; Horizontal/Vertical a
 /// single line. An origin axis counts as a line. Entities of no sketch never fit.
 pub fn kinds_fit(command: &str, selection: &[Sel], sketch: &Sketch) -> bool {
-    kinds_fit_in(command, selection, sketch, None)
+    kinds_fit_in(command, selection, &CurveIds::new(sketch, selection, None), None)
 }
 
-fn kinds_fit_in(command: &str, selection: &[Sel], sketch: &Sketch, active: Option<u64>) -> bool {
-    let Some(kinds) = selection.iter().map(|s| kind(sketch, s, active)).collect::<Option<Vec<Kind>>>() else { return false };
+fn kinds_fit_in(command: &str, selection: &[Sel], curves: &CurveIds<'_>, active: Option<u64>) -> bool {
+    let Some(kinds) = selection.iter().map(|s| kind(curves, s, active)).collect::<Option<Vec<Kind>>>() else { return false };
     let count = |k: Kind| kinds.iter().filter(|x| **x == k).count();
     let (n, p, l, r, e, ec) =
         (kinds.len(), count(Kind::Point), count(Kind::Line), count(Kind::Round), count(Kind::Ellipse), count(Kind::ExternalCurve));
@@ -293,10 +355,7 @@ fn kinds_fit_in(command: &str, selection: &[Sel], sketch: &Sketch, active: Optio
         // A point with a line, or with an arc (#16860: it sits halfway along it; a circle has no ends).
         "midpoint" => {
             let arc = selection.iter().any(|s| {
-                own_curve(s, active)
-                    .and_then(|id| sketch.curve_index(id))
-                    .and_then(|i| sketch.curves.get(i))
-                    .is_some_and(|c| matches!(c.kind, crate::sketch::CurveKind::Arc { .. }))
+                own_curve(s, active).and_then(|id| curves.curve(id)).is_some_and(|c| matches!(c.kind, crate::sketch::CurveKind::Arc { .. }))
             });
             p == n || l + ec == n - p || (n == 2 && p == 1 && r == 1 && arc)
         }
@@ -322,14 +381,21 @@ pub fn params_for(command: &str, s: &Session, selection: &[Sel]) -> Option<Value
     let active = super::sketch_store::active(s)?;
     let solved = state.sketch(active)?;
     let sketch = &solved.sketch;
-    // A selected curve the sketch no longer has says nothing of its kind: the command names it
-    // in its error, where a pick tool would start over a selection that cannot be completed.
-    let stale = selection.iter().any(|sel| own_curve(sel, Some(active)).is_some_and(|id| sketch.curve_index(id).is_none()));
-    // Fix reads its own selection: a box's dimensions and constraint icons come along (#11663).
-    if command != "sketch.constraint.fix" && !stale && !kinds_fit_in(command, selection, sketch, Some(active)) {
+    if !kinds_allow(command, selection, sketch, active) {
         return None;
     }
     params_with_axes(command, selection, Some(sketch), Some(active), &|name| own_axis(solved, name))
+}
+
+/// Whether [`params_for`] goes on to read `selection` of the `active` sketch for `command`: the
+/// selected kinds suit it ([`kinds_fit`]), or it is Fix, or a selected curve is gone.
+fn kinds_allow(command: &str, selection: &[Sel], sketch: &Sketch, active: u64) -> bool {
+    let curves = CurveIds::new(sketch, selection, Some(active));
+    // A selected curve the sketch no longer has says nothing of its kind: the command names it
+    // in its error, where a pick tool would start over a selection that cannot be completed.
+    let stale = selection.iter().any(|sel| own_curve(sel, Some(active)).is_some_and(|id| curves.index(id).is_none()));
+    // Fix reads its own selection: a box's dimensions and constraint icons come along (#11663).
+    command == "sketch.constraint.fix" || stale || kinds_fit_in(command, selection, &curves, Some(active))
 }
 
 /// `x` or `y` when origin axis `name` (`X`, `Y` or `Z`) is the sketch's own x or y axis: along it,
@@ -577,3 +643,7 @@ pub fn symmetry_args(picks: &[Value], sketch: Option<&Sketch>) -> Option<Value> 
     let (a, b, line) = (picks.get(a)?, picks.get(b)?, picks.get(about)?);
     (a != b).then(|| json!({"a": a, "b": b, "line": line}))
 }
+
+#[cfg(test)]
+#[path = "sketch_selection_lookup_tests.rs"]
+mod lookup_tests;
