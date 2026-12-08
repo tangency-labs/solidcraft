@@ -9,7 +9,6 @@ use solidcraft_doc::midsurface::{
     Analysis, Confidence, Options, Reason, analyze, completeness, confident, report, sheets, surface_body, thickness_clusters,
 };
 
-
 fn reasons(a: &Analysis) -> String {
     let (mut planar, mut range, mut none, mut rim, mut unchecked) = (0, 0, 0, 0, 0);
     for l in &a.leftovers {

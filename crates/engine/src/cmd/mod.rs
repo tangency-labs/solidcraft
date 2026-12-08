@@ -800,8 +800,7 @@ pub fn install(families: &[(&'static str, &'static [CommandSpec])]) {
     want.sort_unstable();
     assert_eq!(keys, want, "install(): the command families handed over are not the ones the registry reads");
     let installed = FAMILIES.get_or_init(|| families.to_vec());
-    let same = installed.len() == families.len()
-        && installed.iter().zip(families).all(|((a, ac), (b, bc))| a == b && std::ptr::eq(*ac, *bc));
+    let same = installed.len() == families.len() && installed.iter().zip(families).all(|((a, ac), (b, bc))| a == b && std::ptr::eq(*ac, *bc));
     assert!(same, "install(): called again with different commands");
 }
 
