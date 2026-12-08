@@ -1,0 +1,38 @@
+{
+  "en": {
+    "prefs.render_automatic_live_preview": "Start live render preview automatically",
+    "prefs.render_automatic_live_preview_help": "For new Render views. When off, the CAD preview stays active until you start rendering."
+  },
+  "es": {
+    "prefs.render_automatic_live_preview": "Iniciar automáticamente la vista previa de renderizado",
+    "prefs.render_automatic_live_preview_help": "Se aplica a las vistas de Render nuevas. Desactivado, se mantiene la vista CAD hasta que inicies el renderizado."
+  },
+  "de": {
+    "prefs.render_automatic_live_preview": "Live-Render-Vorschau automatisch starten",
+    "prefs.render_automatic_live_preview_help": "Gilt für neue Renderansichten. Ist die Option aus, bleibt die CAD-Vorschau bis zum Renderstart aktiv."
+  },
+  "ko": {
+    "prefs.render_automatic_live_preview": "실시간 렌더링 미리보기 자동 시작",
+    "prefs.render_automatic_live_preview_help": "새 렌더링 뷰에 적용됩니다. 끄면 렌더링을 시작할 때까지 CAD 미리보기가 표시됩니다."
+  },
+  "ar": {
+    "prefs.render_automatic_live_preview": "بدء معاينة التصيير المباشرة تلقائيًا",
+    "prefs.render_automatic_live_preview_help": "ينطبق على عروض التصيير الجديدة. عند إيقافه، تبقى معاينة CAD حتى تبدأ التصيير."
+  },
+  "he": {
+    "prefs.render_automatic_live_preview": "הפעלה אוטומטית של תצוגה מקדימה חיה",
+    "prefs.render_automatic_live_preview_help": "חל על תצוגות רינדור חדשות. כשהאפשרות כבויה, תצוגת ה־CAD נשארת עד שמתחילים לרנדר."
+  },
+  "ja": {
+    "prefs.render_automatic_live_preview": "ライブレンダリングプレビューを自動で開始",
+    "prefs.render_automatic_live_preview_help": "新しいレンダー ビューに適用されます。オフの場合は、レンダリングを開始するまで CAD プレビューが表示されます。"
+  },
+  "vi": {
+    "prefs.render_automatic_live_preview": "Tự động bắt đầu xem trước kết xuất trực tiếp",
+    "prefs.render_automatic_live_preview_help": "Áp dụng cho khung nhìn Kết xuất mới. Khi tắt, chế độ xem trước CAD vẫn hoạt động đến khi bạn bắt đầu kết xuất."
+  },
+  "zh": {
+    "prefs.render_automatic_live_preview": "自动启动实时渲染预览",
+    "prefs.render_automatic_live_preview_help": "适用于新的渲染视图。关闭时，启动渲染前会一直显示 CAD 预览。"
+  }
+}

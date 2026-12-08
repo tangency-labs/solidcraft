@@ -39,6 +39,8 @@ pub(crate) fn stage_bar(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
     ui.ctx().data_mut(|d| d.remove::<Rect>(egui::Id::unique("sc_ribbon_search")));
     let labels: Vec<_> = Stage::ALL.iter().map(|stage| app.tr_by_id(stage.label()).to_string()).collect();
     let selected = Stage::ALL.iter().position(|s| *s == app.render_workspace.view.stage).unwrap_or(0);
+    // Keep Render reachable when the modern Shots strip is hidden.
+    let shots_owns_start = app.preferences.render_shots_strip && !app.preferences.render_legacy_image_defaults;
     let catalog = app.ribbon_catalog(ui.ctx());
     let jobs: Vec<_> = catalog
         .iter()
@@ -48,7 +50,7 @@ pub(crate) fn stage_bar(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
         .filter_map(|node| {
             let crate::ui_intent::NodeKind::Action(a) = &node.kind else { return None };
             let crate::ui_intent::ActionRef::Command { id, .. } = &a.action else { return None };
-            (a.availability != crate::ui_intent::Availability::Hidden)
+            (a.availability != crate::ui_intent::Availability::Hidden && !(shots_owns_start && id.as_str() == "render.start"))
                 .then(|| (node, id, a, ui_kit::present::resolve(&a.label), crate::toolbar::disabled_reason(a)))
         })
         .collect();
@@ -96,7 +98,9 @@ pub(crate) fn stage_bar(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
                 let _ = app.run("view.render_select", serde_json::json!({"kind":"output"}));
             }
         }
-        crate::render_workspace::live::controls(app, ui);
+        if crate::render_workspace::live::has_picture(app) {
+            crate::render_workspace::live::controls(app, ui);
+        }
         stage_tools(app, ui);
     });
 }

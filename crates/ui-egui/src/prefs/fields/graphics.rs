@@ -73,6 +73,8 @@ macro_rules! graphics_preferences {
             /// Draw reference geometry such as inactive sketches and datum planes through shaded bodies.
             /// Off by default to preserve the depth-tested viewport behaviour.
             reference_geometry_through_bodies: bool = false, PAGE_GRAPHICS => check_id("prefs.graphics_page.reference_geometry_through_bodies");
+            /// Start the live ray-traced preview on the first visit to a Render view.
+            render_automatic_live_preview: bool = false, PAGE_GRAPHICS => check_id("prefs.render_automatic_live_preview");
             /// Restore Raster for new Render setups, fixed CPU sampling and its mode selector.
             /// Refit on entry and keep shot activation camera-neutral, with the previous preview
             /// framing, navigation, picking and selection overlays. Disable automatic live feedback

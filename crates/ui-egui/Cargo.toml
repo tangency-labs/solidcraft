@@ -46,6 +46,7 @@ cad-values = { workspace = true }
 solidcraft-kernel = { workspace = true }
 solidcraft-engine = { workspace = true }
 solidcraft-feature-forms = { workspace = true }
+solidcraft-io = { workspace = true }
 solidcraft-control = { workspace = true }
 solidcraft-control-egui = { workspace = true }
 # The UI kit and its components (ribbon, app bar, history bar, navigation bar, view compass,
@@ -107,7 +108,6 @@ winreg = "0.56"
 [dev-dependencies]
 craft-plugin-wasm = { workspace = true }
 dhat = "0.3.3"
-solidcraft-io = { workspace = true }
 # Tests report a context locked inside its own lock (#21091).
 egui = { workspace = true, features = ["lock_nesting_report"] }
 # The kit's test fixtures for SolidCraft's tests of the kit with its data.

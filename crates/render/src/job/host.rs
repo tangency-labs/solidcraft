@@ -587,11 +587,29 @@ pub struct JobStatus {
     pub request: ImageRequest,
     pub resolved: crate::ResolvedRequest,
     pub progress: Progress,
+    /// The caller asked to stop at the next bounded work boundary.
+    #[serde(skip_serializing_if = "is_false")]
+    pub pause_requested: bool,
+    /// No more work quanta are being submitted for this job until it resumes.
+    #[serde(skip_serializing_if = "is_false")]
+    pub paused: bool,
     pub error: Option<JobError>,
     pub frame: Option<FrameInfo>,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PauseState {
+    Running,
+    Requested,
+    Parked,
+}
+
 struct Data {
+    pause: PauseState,
     denoise_diagnostics: Option<super::DenoiseDiagnostics>,
     preview_retention_skips: u32,
     completed_duration: Option<std::time::Duration>,
@@ -604,6 +622,7 @@ struct Data {
 }
 struct Record {
     work_released: AtomicBool,
+    can_pause: bool,
     preview_unavailable_reason: Option<&'static str>,
     started: web_time::Instant,
     presentation: Option<Arc<RetainedPresentation>>,
@@ -667,6 +686,10 @@ impl JobHandle {
     pub fn completed_duration(&self) -> Result<Option<std::time::Duration>> {
         self.0.data.lock().map(|data| data.completed_duration).map_err(|_| JobError::new(ErrorCode::Internal, "render duration lock poisoned"))
     }
+    /// The immutable camera captured at submission, without cloning status resources.
+    pub fn captured_camera(&self) -> solidcraft_viewport::Camera {
+        self.0.request.camera
+    }
     pub fn status(&self) -> Result<JobStatus> {
         let data = self.0.data.lock().map_err(|_| JobError::new(ErrorCode::Internal, "render status lock poisoned"))?;
         Ok(JobStatus {
@@ -687,10 +710,66 @@ impl JobHandle {
             request: self.0.request.clone(),
             resolved: self.0.resolved.clone(),
             progress: data.progress,
+            pause_requested: data.pause != PauseState::Running && !self.0.cancel.is_cancelled() && !data.progress.phase.terminal(),
+            paused: data.pause == PauseState::Parked && !self.0.cancel.is_cancelled() && !data.progress.phase.terminal(),
             error: data.error.clone(),
             frame: data.frame.as_ref().map(|f| f.info.clone()),
         })
     }
+    /// Pause a native worker job at a work boundary without discarding its
+    /// integrator, accumulated samples, reservations, or last published image.
+    /// The request takes effect after the current quantum returns.
+    pub fn pause(&self) -> Result<JobStatus> {
+        self.set_paused(true)
+    }
+
+    /// Continue the same captured job; no scene or film is rebuilt.
+    pub fn resume(&self) -> Result<JobStatus> {
+        self.set_paused(false)
+    }
+
+    /// Whether this host supports pausing, independently of the current phase.
+    pub fn can_pause(&self) -> bool {
+        self.0.can_pause
+    }
+
+    fn set_paused(&self, pause: bool) -> Result<JobStatus> {
+        if !self.can_pause() {
+            return Err(JobError::new(ErrorCode::InvalidRequest, "pausing requires a native image worker"));
+        }
+        {
+            let mut data = self.0.data.lock().map_err(|_| JobError::new(ErrorCode::Internal, "render status lock poisoned"))?;
+            // A final result, cancellation or failure wins over a racing click.
+            if !self.0.cancel.is_cancelled() && !data.progress.phase.terminal() {
+                if !pause {
+                    data.pause = PauseState::Running;
+                } else if data.pause == PauseState::Running {
+                    data.pause = PauseState::Requested;
+                }
+            }
+        }
+        self.0.notify();
+        self.status()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wait_if_paused(&self, stop: &AtomicBool) -> Result<()> {
+        let mut data = self.0.data.lock().map_err(|_| JobError::new(ErrorCode::Internal, "render pause lock poisoned"))?;
+        while data.pause != PauseState::Running && !stop.load(Ordering::Acquire) && !self.0.cancel.is_cancelled() {
+            data.pause = PauseState::Parked;
+            // Normal cancellation and resume signal the same condition under
+            // this mutex. Bounded rechecks also cover a nonblocking shutdown
+            // whose try_lock missed the transition into this wait (#26384).
+            (data, _) = self
+                .0
+                .done
+                .wait_timeout(data, std::time::Duration::from_millis(100))
+                .map_err(|_| JobError::new(ErrorCode::Internal, "render pause lock poisoned"))?;
+        }
+        data.pause = PauseState::Running;
+        Ok(())
+    }
+
     pub fn cancel(&self) -> Result<JobStatus> {
         {
             let mut data = self.0.data.lock().map_err(|_| JobError::new(ErrorCode::Internal, "render status lock poisoned"))?;
@@ -2716,6 +2795,7 @@ impl ImageHost {
         } = prepared;
         let handle = JobHandle(Arc::new(Record {
             work_released: AtomicBool::new(false),
+            can_pause: self.kind() == HostKind::NativeWorker,
             preview_unavailable_reason: self.0.executor.as_ref().and_then(|executor| executor.preview_unavailable_reason(options)),
             started: web_time::Instant::now(),
             presentation: None,
@@ -2729,6 +2809,7 @@ impl ImageHost {
             resolved,
             cancel,
             data: Mutex::new(Data {
+                pause: PauseState::Running,
                 denoise_diagnostics: None,
                 preview_retention_skips: 0,
                 completed_duration: None,
@@ -2856,6 +2937,7 @@ impl ImageHost {
             .settle()?;
         let mut handle = JobHandle(Arc::new(Record {
             work_released: AtomicBool::new(false),
+            can_pause: self.kind() == HostKind::NativeWorker,
             preview_unavailable_reason: None,
             started: web_time::Instant::now(),
             presentation: Some(origin),
@@ -2869,6 +2951,7 @@ impl ImageHost {
             resolved,
             cancel: CancelToken::default(),
             data: Mutex::new(Data {
+                pause: PauseState::Running,
                 denoise_diagnostics,
                 preview_retention_skips: 0,
                 completed_duration: None,
@@ -2965,6 +3048,10 @@ fn native_worker(shared: Arc<Shared>) {
             *active = Some(Arc::downgrade(&running.handle.0));
         }
         loop {
+            if let Err(error) = running.handle.wait_if_paused(&shared.stop) {
+                terminal(&running.handle, error);
+                break;
+            }
             if shared.stop.load(Ordering::Acquire) {
                 let _ = running.handle.cancel();
             }

@@ -169,6 +169,17 @@ fn perform_action(app: &mut SolveApp, action: PendingAction) -> Result<(), Strin
         }
         PendingAction::Remove(name) => {
             app.run("render.shot.remove", json!({"name":name,"expected_revision":app.session.revision}))?;
+            let through = app
+                .render_workspace
+                .view
+                .retained
+                .iter()
+                .filter(|result| result.shot.as_deref() == Some(name.as_str()))
+                .map(|result| result.frame.job.serial)
+                .chain(app.render_workspace.view.job.filter(|_| app.render_workspace.view.job_shot.as_ref() == Some(&name)).map(|job| job.serial))
+                .max()
+                .unwrap_or(0);
+            app.render_workspace.thumbnails.forget_shot(app.session.uid, &name, through);
             if name == app.render_workspace.view.name {
                 app.render_workspace.view.name = app.session.doc.render.setups.keys().next().cloned().unwrap_or_else(|| "Studio".into());
                 setups::load(app);
@@ -228,23 +239,16 @@ fn browse_button(app: &mut SolveApp, ui: &mut egui::Ui, kind: &str, key: &str) {
     }
 }
 /// All visible batch entry points share readiness and the captured, live-draining action.
-fn all_shots_button(app: &mut SolveApp, ui: &mut egui::Ui, label: &str, target: &str) -> Option<String> {
+fn all_shots_button(app: &mut SolveApp, ui: &mut egui::Ui, label: &str, target: &str) {
     let ready = super::ribbon::action_ready(app, "render.batch");
     let button = ui_kit::button(ui, label, ui_kit::Button::Enabled(ready.is_ok()));
-    let button = if let Err(reason) = &ready { button.backing_on_disabled_hover_text(reason) } else { button };
+    let button = if let Err(reason) = ready { button.backing_on_disabled_hover_text(reason) } else { button };
     crate::scenario::publish_target(target, button.rect);
     if button.clicked()
         && let Err(error) = super::ribbon::perform_job(app, "render.batch")
     {
         app.set_status(error, true);
     }
-    ready.err()
-}
-fn batch_explanation(app: &SolveApp, ui: &mut egui::Ui, reason: Option<&str>) {
-    if let Some(reason) = reason {
-        ui_kit::text(ui, reason, ui_kit::Text::Note("render:batch:reason"));
-    }
-    ui_kit::text(ui, tr!(app, "render.batch_current_settings_help"), ui_kit::Text::Note("render.batch_current_settings_help"));
 }
 
 const QUICK_ENVIRONMENTS: &[(&str, &str, &str)] = &[
@@ -318,7 +322,6 @@ fn quick_setup(app: &mut SolveApp, ui: &mut egui::Ui) {
 }
 
 pub(super) fn scene_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
-    ui_kit::text(ui, tr!(app, "render.scene_preserves_design"), ui_kit::Text::Note("render.scene_preserves_design"));
     let label = tr!(app, "render.children.method").to_string();
     ui_kit::row(ui, &label, |ui| super::method_dropdown(app, ui));
     gpu_status(app, ui);
@@ -357,56 +360,6 @@ pub(super) fn scene_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
                 scene_stage(app, stage);
             }
         }
-    });
-    let title = tr!(app, "render.scene_ready").to_string();
-    ui_kit::section(ui, "render_scene_ready", &title, true, |ui| {
-        let state = match &app.render_workspace.view.inspector.checked {
-            Some(check) if check.current(app) && super::single_image_params(app).as_ref().ok() == Some(&check.request) => {
-                tr!("render.scene_check_passed", notes = &check.reply.get("warnings").and_then(Value::as_array).map_or(0, Vec::len).to_string())
-            }
-            Some(_) => tr!(app, "render.scene_check_stale").to_string(),
-            None => tr!(app, "render.scene_check_unchecked").to_string(),
-        };
-        ui.horizontal_wrapped(|ui| {
-            ui_kit::text(ui, &state, ui_kit::Text::Inline);
-            let response = ui_kit::button(ui, tr!(app, "render.scene_open_check"), ui_kit::Button::Normal);
-            crate::scenario::publish_target("render:scene:open-check", response.rect);
-            if response.clicked() {
-                app.start("render.status");
-            }
-        });
-        if app.render_workspace.view.method == ImageMethod::GpuRaytrace && !matches!(app.render_workspace.path_host, super::PathHost::Ready(_)) {
-            gpu_status(app, ui);
-        } else {
-            let state = super::ribbon::action_ready(app, "render.start");
-            let text =
-                state.err().unwrap_or_else(|| tr!("render.scene_renderer_ready", renderer = app.tr_by_id(app.render_workspace.view.method.label())));
-            ui_kit::text(ui, &text, ui_kit::Text::Note("render:scene:renderer"));
-        }
-        ui.horizontal_wrapped(|ui| {
-            for (id, label, command, primary) in
-                [("check", "render.scene_check_now", "render.preflight", false), ("render", "render.frame_render_shot", "render.start", true)]
-            {
-                let ready = super::ribbon::action_ready(app, command);
-                let response = ui_kit::icon_label_action(ui, app.tr_by_id(label), None, ready.is_ok(), primary);
-                crate::scenario::publish_target(&format!("render:scene:{id}"), response.rect);
-                if let Err(reason) = ready {
-                    response.clone().backing_on_disabled_hover_text(reason);
-                }
-                if response.clicked()
-                    && let Err(error) = super::ribbon::perform_job(app, command)
-                {
-                    app.set_status(error, true);
-                }
-            }
-        });
-        let label = tr!("render.scene_all_shots", count = &app.session.doc.render.setups.len().to_string());
-        let reason = all_shots_button(app, ui, &label, "render:scene:all-shots");
-        batch_explanation(app, ui, reason.as_deref());
-    });
-    let title = tr!(app, "render.scene_reminders").to_string();
-    ui_kit::section(ui, "render_scene_reminders", &title, true, |ui| {
-        ui_kit::text(ui, tr!(app, "render.scene_reminder"), ui_kit::Text::Note("render.scene_reminder"));
     });
 }
 
@@ -509,12 +462,6 @@ fn editor_section(app: &mut SolveApp, ui: &mut egui::Ui, id: &'static str, key: 
     ui_kit::section(ui, id, &title, true, |ui| draw(app, ui));
 }
 pub(super) fn output_editor(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let summary = check_summary(app);
-    let notes = ui_kit::button(ui, &summary, ui_kit::Button::Normal);
-    crate::scenario::publish_target("render:output:check", notes.rect);
-    if notes.clicked() {
-        let _ = app.run("view.render_select", json!({"kind":"check"}));
-    }
     for (id, key, draw) in [
         ("render_output_renderer", "render.children.renderer", renderer_controls as fn(&mut SolveApp, &mut egui::Ui)),
         ("render_output_image", "render.output_image", output_controls),
@@ -688,20 +635,8 @@ fn render_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
         super::progress_pill(app, ui, "render:output-progress");
         return;
     }
-    let mut batch_reason = None;
-    ui.horizontal_wrapped(|ui| {
-        let ready = super::ribbon::action_ready(app, "render.start");
-        let button = ui_kit::button(ui, tr!(app, "render.children.render_shot"), ui_kit::Button::Enabled(ready.is_ok()));
-        if button.clicked() {
-            app.start("render.start");
-        }
-        if let Err(reason) = ready {
-            button.backing_on_disabled_hover_text(reason);
-        }
-        let label = tr!(app, "render.children.all_shots").to_string();
-        batch_reason = all_shots_button(app, ui, &label, "render:output:section-all-shots");
-    });
-    batch_explanation(app, ui, batch_reason.as_deref());
+    let label = tr!(app, "render.children.all_shots").to_string();
+    all_shots_button(app, ui, &label, "render:output:section-all-shots");
     if ui_kit::button(ui, tr!(app, "render.output_view_image"), ui_kit::Button::Enabled(app.render_workspace.view.completed.is_some())).clicked() {
         let _ = app.run("render.result.view", json!({"view":"image"}));
     }
@@ -1394,12 +1329,6 @@ pub(super) fn stage_tools(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::scenario::publish_target("render:stage:size", dropdown.rect);
     studio::format_choices(app, ui);
     quality_choices(app, ui);
-    let summary = check_summary(app);
-    let response = ui_kit::button(ui, &summary, ui_kit::Button::Normal).backing_on_hover_text(tr!(app, "render.output_check_help"));
-    crate::scenario::publish_target("render:stage:check", response.rect);
-    if response.clicked() {
-        let _ = app.run("view.render_select", json!({"kind":"check"}));
-    }
 }
 
 struct CheckLine {

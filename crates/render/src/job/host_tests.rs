@@ -1146,6 +1146,123 @@ impl ImageExecutor for CheckpointExecutor {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+mod native_pause {
+    use super::*;
+    use std::{
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+
+    struct Gate {
+        entered: mpsc::SyncSender<()>,
+        proceed: mpsc::Receiver<()>,
+    }
+    struct Executor(Mutex<Option<Gate>>);
+    struct Task {
+        inner: CheckpointWork,
+        gate: Option<Gate>,
+    }
+    impl ImageExecutor for Executor {
+        fn descriptor(&self) -> Result<ExecutorDescriptor> {
+            CheckpointExecutor.descriptor()
+        }
+        fn preview_samples(&self, options: JobOptions) -> Option<u32> {
+            CheckpointExecutor.preview_samples(options)
+        }
+        fn admit(&self, scene: &ProductScene, request: &ImageRequest, options: JobOptions) -> Result<Admission> {
+            CheckpointExecutor.admit(scene, request, options)
+        }
+        fn begin(&self, _: ProductScene, request: ImageRequest, options: JobOptions, cancel: CancelToken) -> Result<Box<dyn ImageWork>> {
+            Ok(Box::new(Task {
+                inner: CheckpointWork { request, cancel, samples: 0, target: options.samples, preview: None },
+                gate: self.0.lock().unwrap().take(),
+            }))
+        }
+    }
+    impl ImageWork for Task {
+        fn take_preview(&mut self) -> Option<super::super::super::ImageWorkPreview> {
+            self.inner.take_preview()
+        }
+        fn step(&mut self, units: usize) -> Result<TaskPoll> {
+            // Let the first preview publish, then deliberately hold a quantum
+            // while the caller requests a pause.
+            if self.inner.samples == 1
+                && let Some(gate) = self.gate.take()
+            {
+                gate.entered.send(()).unwrap();
+                gate.proceed.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            self.inner.step(units)
+        }
+    }
+
+    fn park_with_visible_preview() -> (ImageHost, JobHandle, Arc<RenderPreview>) {
+        let (entered, at_gate) = mpsc::sync_channel(1);
+        let (proceed, waiting) = mpsc::sync_channel(1);
+        let host = ImageHost::with_executor(Arc::new(Executor(Mutex::new(Some(Gate { entered, proceed: waiting }))))).unwrap();
+        let request = ImageRequest { width: 2, height: 2, ..request() };
+        let options = JobOptions { samples: 5, ..Default::default() };
+        let job = host.submit_with_options(id(9030, 1), 19, empty(), request, options).unwrap();
+        at_gate.recv_timeout(Duration::from_secs(5)).unwrap();
+        let preview = job.preview().unwrap().expect("first checkpoint was already published");
+        assert_eq!(preview.info.samples_per_pixel, 1);
+        let pending = job.pause().unwrap();
+        assert!(pending.pause_requested && !pending.paused, "an in-flight quantum is not parked");
+        proceed.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !job.status().unwrap().paused {
+            assert!(Instant::now() < deadline, "worker did not park at a quantum boundary");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        (host, job, preview)
+    }
+
+    #[test]
+    fn native_pause_keeps_checkpoint_and_resumes_same_accumulation() {
+        let (host, job, preview) = park_with_visible_preview();
+        let parked = job.pause().unwrap();
+        assert!(parked.paused && parked.pause_requested);
+        let admission = host.admitted_bytes();
+        assert_eq!(job.wait_timeout(Duration::from_millis(25)).unwrap_err().code, ErrorCode::TimedOut);
+        assert!(Arc::ptr_eq(&preview, &job.preview().unwrap().unwrap()));
+        assert_eq!(host.admitted_bytes(), admission);
+        assert!(!job.work_released());
+        assert!(!job.resume().unwrap().pause_requested);
+        let result = job.wait_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(result.progress.phase, Phase::Completed);
+        assert!(!result.paused && !result.pause_requested);
+        assert_eq!(image::load_from_memory(job.frame().unwrap().unwrap().png()).unwrap().to_rgba8().as_raw(), &[5; 16]);
+    }
+
+    fn assert_cancelled_and_released(job: &JobHandle) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let result = job.wait_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
+        assert_eq!(result.progress.phase, Phase::Cancelled);
+        assert!(job.preview().unwrap().is_none());
+        assert!(job.frame().unwrap().is_none());
+        // Terminal status can precede release of the native worker's capture.
+        while !job.work_released() {
+            assert!(Instant::now() < deadline, "cancelled native work did not release its resources");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn native_pause_does_not_block_cancel() {
+        let (_host, job, _) = park_with_visible_preview();
+        assert!(!job.cancel().unwrap().pause_requested);
+        assert_cancelled_and_released(&job);
+    }
+
+    #[test]
+    fn dropping_the_last_host_releases_parked_native_work() {
+        let (host, job, _) = park_with_visible_preview();
+        drop(host);
+        assert_cancelled_and_released(&job);
+    }
+}
+
 /// A valid registered producer need not use the built-in dimension-based PNG bound.
 struct BoundedCheckpointExecutor {
     encoded_limit: usize,

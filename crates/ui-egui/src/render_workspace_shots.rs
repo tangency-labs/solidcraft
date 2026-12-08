@@ -5,7 +5,7 @@ use serde_json::json;
 use solidcraft_engine::{
     doc::render_settings::RenderSettings,
     panels::{Direction, Flow},
-    render::job::Phase,
+    render::job::{JobId, Phase},
 };
 use solidcraft_theme::Tokens;
 
@@ -13,6 +13,48 @@ pub(super) const SIZE_PRESETS: [(&str, u32, u32); 3] = [("HD", 1280, 720), ("Ful
 
 pub(super) fn camera_modified(app: &SolveApp, name: &str) -> bool {
     app.session.doc.render.setups.get(name).is_some_and(|setup| setup.camera != app.cam)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ImageSource {
+    Completed(JobId),
+    Provisional,
+}
+
+pub(super) fn completed_shot_job(app: &SolveApp, shot: &str) -> Option<JobId> {
+    let camera = app.session.doc.render.setups.get(shot)?.camera;
+    // Retention is oldest first. Never substitute either the global selection or
+    // an unrelated job after eviction; only consider explicit shot associations.
+    app.render_workspace
+        .view
+        .retained
+        .iter()
+        .rev()
+        .find(|image| {
+            image.shot.as_deref() == Some(shot)
+                && app.render_workspace.thumbnails.completed_after_delete(app.session.uid, shot, image.frame.job.serial)
+                && app.session.render_job_handle(image.frame.job).ok().is_some_and(|handle| handle.captured_camera() == camera)
+        })
+        .map(|image| image.frame.job)
+}
+
+fn image_source(app: &SolveApp, shot: &str) -> Option<ImageSource> {
+    completed_shot_job(app, shot)
+        .map(ImageSource::Completed)
+        .or_else(|| app.render_workspace.thumbnails.has_provisional(app.session.uid, shot).then_some(ImageSource::Provisional))
+}
+
+pub(super) fn shot_menu(app: &SolveApp, shot: &str, source: Option<ImageSource>) -> [ui_kit::Item; 2] {
+    let mut delete = ui_kit::Item::action("render.shot.remove", tr!(app, "ui.delete"), "delete");
+    delete.danger = true;
+    delete.aliases.push(format!("render:shots:delete:{shot}"));
+    let mut export = ui_kit::Item::action("render.export", tr!(app, "render.export_image_label"), "export");
+    export.enabled = source.is_some();
+    export.aliases.push(format!("render:shots:export:{shot}"));
+    if source == Some(ImageSource::Provisional) {
+        export.tip = Some(tr!(app, "render.shots_export_provisional").to_string());
+    }
+    [delete, export]
 }
 
 pub(crate) fn shared_shots(app: &mut SolveApp, ui: &mut egui::Ui, flow: Flow, inline: bool) {
@@ -44,7 +86,11 @@ pub(crate) fn shared_shots(app: &mut SolveApp, ui: &mut egui::Ui, flow: Flow, in
     let queue = app.session.render_queue_state();
     let queue_label = tr!("render.batch_status", running = &queue.running.to_string(), waiting = &queue.waiting.to_string());
     let (mut hide, mut start, mut save, mut chosen, mut size) = (false, false, false, None, None);
+    let mut pause = None;
+    let mut render_all = false;
     let mut visible = Vec::new();
+    let mut delete = None;
+    let mut export = None;
     let controls = |ui: &mut egui::Ui| {
         if inline {
             let response = ui_kit::strip_toggle(ui, true, solidcraft_ui_text::tr_label("Hide Shots strip"));
@@ -53,11 +99,26 @@ pub(crate) fn shared_shots(app: &mut SolveApp, ui: &mut egui::Ui, flow: Flow, in
         }
         let response = ui_kit::completion_text(ui, &queue_label, false);
         crate::scenario::publish_rect("render:shots:queue", response.rect);
-        let response = ui_kit::icon_label_action(ui, tr!(app, "cmd.render_start"), Some("play"), ready.is_ok(), true);
+        let response = ui_kit::icon_label_action(ui, tr!(app, "render.children.render_shot"), Some("play"), ready.is_ok(), true);
         let response = if let Err(reason) = &ready { response.backing_on_disabled_hover_text(reason) } else { response };
         crate::panel_runtime::register_content_focus(ui.ctx(), &response);
         crate::scenario::publish_target("render:shots:render", response.rect);
         start = response.clicked();
+        pause = super::ribbon::pause_control(app, ui);
+        let batch = ui_kit::compact_dropdown_menu(ui, "render_shots_actions", "⋯", |ui| {
+            let ready = super::job_ready(app, "render.batch");
+            let action = ui_kit::button(ui, tr!(app, "render.shots_render_all"), ui_kit::Button::Enabled(ready.is_ok()));
+            crate::scenario::publish_target("render:shots:render-all", action.rect);
+            render_all = action.clicked();
+            if let Err(reason) = ready {
+                action.backing_on_disabled_hover_text(reason);
+            }
+        });
+        let actions = tr!(app, "render.shots_actions");
+        batch.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), actions));
+        let batch = batch.backing_on_hover_text(actions);
+        crate::panel_runtime::register_content_focus(ui.ctx(), &batch);
+        crate::scenario::publish_target("render:shots:actions", batch.rect);
         let response = ui_kit::compact_dropdown_menu(ui, "render_shots_size", &size_label, |ui| {
             for (label, width, height) in SIZE_PRESETS {
                 let text = format!("{label} · {width} × {height}");
@@ -78,16 +139,25 @@ pub(crate) fn shared_shots(app: &mut SolveApp, ui: &mut egui::Ui, flow: Flow, in
         crate::scenario::publish_rect("render:shots:status", response.rect);
     };
     let choices = |ui: &mut egui::Ui| {
-        let response = ui.add_enabled_ui(super::setups::snapshot(app).is_ok(), |ui| ui_kit::add_choice(ui, tr!(app, "render.shots_save"))).inner;
+        let label = tr!(app, "render.shots_new");
+        let enabled = super::setups::snapshot(app).is_ok();
+        let width = ui.available_width().min(ui.clip_rect().right() - ui.cursor().left());
+        let response = if ui_kit::icon_label_width(ui, label, Some("plus"), false) > width {
+            ui.add_enabled_ui(enabled, |ui| ui_kit::add_choice(ui, label)).inner
+        } else {
+            ui_kit::icon_label_action(ui, label, Some("plus"), enabled, false)
+        };
         crate::panel_runtime::register_content_focus(ui.ctx(), &response);
         crate::scenario::publish_target("render:shots:save", response.rect);
         save = response.clicked();
         for name in app.session.doc.render.setups.keys() {
             let active = name == &app.render_workspace.view.name;
+            let source = image_source(app, name);
+            let provisional_label = (source == Some(ImageSource::Provisional)).then(|| format!("{name} · {}", tr!(app, "render.result_provisional")));
             let response = ui_kit::thumbnail_choice(
                 ui,
                 &format!("shot:{name}"),
-                name,
+                provisional_label.as_deref().unwrap_or(name),
                 ui_kit::ThumbnailChoice {
                     texture: app.render_workspace.thumbnails.texture(name),
                     selected: active,
@@ -102,6 +172,14 @@ pub(crate) fn shared_shots(app: &mut SolveApp, ui: &mut egui::Ui, flow: Flow, in
             }
             if response.clicked() {
                 chosen = Some(name.clone());
+            }
+            let response = if let Some(label) = provisional_label { response.backing_on_hover_text(label) } else { response };
+            if let Some(picked) = ui_kit::Menu::context_items(&response, &shot_menu(app, name, source)) {
+                match picked.id.as_str() {
+                    "render.shot.remove" => delete = Some(name.clone()),
+                    "render.export" => export = source.map(|source| (name.clone(), source)),
+                    _ => {}
+                }
             }
         }
     };
@@ -131,11 +209,28 @@ pub(crate) fn shared_shots(app: &mut SolveApp, ui: &mut egui::Ui, flow: Flow, in
     if start {
         app.start("render.start");
     }
+    if let Some(paused) = pause
+        && let Err(error) = super::ribbon::perform_pause(app, paused)
+    {
+        app.set_status(error, true);
+    }
+    if render_all {
+        app.start("render.batch");
+    }
     if save {
         app.start("render.settings.set");
     }
     if let Some(name) = chosen {
         super::switch_shot(app, name);
+    }
+    if let Some(name) = delete {
+        super::inspector::shot_row_action(app, name, "render.shot.remove");
+    }
+    if let Some((name, source)) = export {
+        match source {
+            ImageSource::Completed(job) => super::export_image(app, job, false),
+            ImageSource::Provisional => super::thumbnails::export_provisional(app, &name),
+        }
     }
     if let Some((width, height)) = size {
         app.render_workspace.view.draft.width = width;

@@ -4,6 +4,24 @@ use egui::Color32;
 use solidcraft_engine::Session;
 
 #[test]
+fn live_preview_default_does_not_override_explicit_pause_or_tab_restore() {
+    let mut fresh = ViewState::default();
+    fresh.initialize_live_preview(false);
+    assert!(fresh.live_paused);
+    let mut opt_in = ViewState::default();
+    opt_in.initialize_live_preview(true);
+    assert!(!opt_in.live_paused);
+    opt_in.set_live_preview_paused(true);
+    let mut restored = opt_in.clone();
+    restored.initialize_live_preview(true);
+    assert!(restored.live_paused);
+    let mut explicit = ViewState::default();
+    explicit.set_live_preview_paused(false);
+    explicit.initialize_live_preview(false);
+    assert!(!explicit.live_paused);
+}
+
+#[test]
 fn scoped_render_projection_uses_pending_view_options_before_paint() {
     let mut app = SolveApp::new(Session::default(), Default::default());
     app.ui.perspective = false;
@@ -1570,7 +1588,7 @@ fn clicked_image_controls_complete_cancel_and_export_without_dirtying_the_design
         let doc = h.app.session.doc.clone();
         let undo = h.app.session.undo.len();
         click_render_check(&mut h);
-        h.step(&json!({"click":{"handle":"render:stage:render.start"}})).unwrap();
+        h.step(&json!({"click":{"handle":"render:shots:render"}})).unwrap();
         assert_eq!(h.app.render_workspace.view.result, !legacy, "Render must make its image visible unless the previous workflow is requested");
         for _ in 0..50 {
             h.frames(1);
@@ -1587,7 +1605,7 @@ fn clicked_image_controls_complete_cancel_and_export_without_dirtying_the_design
         assert!(h.dir.join("render.png").is_file());
         h.app.render_workspace.view.draft.width = 1024;
         h.app.render_workspace.view.draft.height = 768;
-        h.step(&json!({"click":{"handle":"render:stage:render.start"}})).unwrap();
+        h.step(&json!({"click":{"handle":"render:shots:render"}})).unwrap();
         assert!(job_ready(&h.app, "render.cancel").is_ok());
         h.step(&json!({"click":{"handle":"render:stage:render.cancel"}})).unwrap();
         h.frames(5);
@@ -1849,7 +1867,7 @@ fn progressive_image_controls_route_to_the_registered_host() {
     h.app.run("render.preflight", checked.clone()).unwrap();
     assert_eq!(image_params(&h.app).unwrap(), checked);
 
-    h.step(&json!({"click":{"handle":"render:stage:render.start"}})).unwrap();
+    h.step(&json!({"click":{"handle":"render:shots:render"}})).unwrap();
     let job = h.app.render_workspace.view.job.unwrap();
     let handle = h.app.session.render_job_handle(job).unwrap();
     // The first mapped render compiles a separate pipeline on a cold Vulkan cache.
@@ -2333,7 +2351,11 @@ fn host_profiles_advertise_only_installed_opaque_pbr_not_hdri_refraction_or_fina
 }
 
 fn completed_preview(h: &mut Harness, background: [u8; 3]) -> solidcraft_engine::render::job::JobId {
-    let reply = h.app.session.execute("render.start", &json!({"settings":{"width":16,"height":16,"background":background}})).unwrap();
+    completed_preview_with_camera(h, background, RenderSetup::default().camera)
+}
+
+fn completed_preview_with_camera(h: &mut Harness, background: [u8; 3], camera: Camera) -> solidcraft_engine::render::job::JobId {
+    let reply = h.app.session.execute("render.start", &json!({"settings":{"width":16,"height":16,"background":background,"camera":camera}})).unwrap();
     let job = serde_json::from_value(reply["job"].clone()).unwrap();
     let host = h.app.session.render_job_host().unwrap().clone();
     for _ in 0..100 {
@@ -3164,7 +3186,7 @@ fn native_cpu_controls_check_and_start_the_same_capture_and_keep_it_exportable()
     assert_eq!(checked.request, params);
     assert_eq!(checked.environment, preflight["environment"]);
 
-    h.step(&json!({"click":{"handle":"render:stage:render.start"}})).unwrap();
+    h.step(&json!({"click":{"handle":"render:shots:render"}})).unwrap();
     let id = h.app.render_workspace.view.job.unwrap();
     let handle = h.app.session.render_job_handle(id).unwrap();
     // The job owns the source bytes captured by Start, even if the file changes.
@@ -4896,7 +4918,7 @@ fn stage_actions_and_workspace_return_stay_visible_with_long_render_controls() {
     select_image_method(&mut h.app, ImageMethod::CpuRaytrace);
     h.frames(3);
     let bar = crate::scenario::rect_of("render:stage_bar").unwrap();
-    for id in ["render:stage:render.start", "render:stage:render.cancel"] {
+    for id in ["render:stage:render.cancel"] {
         assert!(bar.contains_rect(crate::scenario::rect_of(id).unwrap()));
     }
     for key in ["render.save_setup", "render.reload_settings"] {
@@ -7142,7 +7164,8 @@ fn output_viewer_check_lists_preflight_results_without_starting_and_marks_edits_
     let host = h.app.session.render_job_host().unwrap().clone();
     let document = h.app.session.doc.clone();
     let undo = h.app.session.undo.len();
-    h.step(&json!({"click":{"handle":"render:stage:check"}})).unwrap();
+    h.app.run("view.render_select", json!({"kind":"check"})).unwrap();
+    h.frames(2);
     assert!(h.app.render_workspace.view.inspector.checked.is_none());
     h.step(&json!({"click":{"handle":"render:check"}})).unwrap();
     assert!(h.app.render_workspace.view.job.is_none());
@@ -7709,15 +7732,13 @@ fn output_viewer_has_sections_and_shared_footer_without_pages_and_selected_row_r
             assert!(crate::scenario::rect_of(&format!("dialog:section:{}", h.app.tr_by_id(key))).is_some(), "{key}");
         }
         assert!(crate::scenario::rect_of("render:job-footer").is_none());
-        let footer = crate::scenario::rect_of("render:output-footer").unwrap();
-        for target in ["render:output:render", "render:output:all-shots"] {
-            assert!(footer.contains_rect(crate::scenario::rect_of(target).unwrap()));
-        }
+        assert!(crate::scenario::rect_of("render:output-footer").is_none());
+        assert!(crate::scenario::rect_of("render:shots:render").is_some());
         for page in ["output", "effects", "all"] {
             assert!(crate::scenario::rect_of(&format!("render:page:{page}")).is_none());
         }
         let tools = crate::scenario::rect_of("render:stage_tools").unwrap();
-        for target in ["render:stage:size", "render:stage:check"] {
+        for target in ["render:stage:size"] {
             assert!(tools.contains_rect(crate::scenario::rect_of(target).unwrap()));
         }
         h.app.run("view.render_stage", json!({"stage":"look"})).unwrap();
@@ -8723,42 +8744,107 @@ fn render_results_batch_fixture() -> Harness {
 }
 
 #[test]
-fn scene_and_output_section_all_shots_use_pointer_queue_actions_and_keep_saved_camera_policy() {
-    for (kind, target) in [("nothing", "render:scene:all-shots"), ("output", "render:output:section-all-shots")] {
-        let mut h = render_results_batch_fixture();
-        h.call("ui.resize", json!({"width":1600,"height":2200}));
-        h.app.render_workspace.view.live_paused = true;
-        h.app.run("view.render_select", json!({"kind":kind})).unwrap();
-        h.app.render_workspace.view.draft.width = 128;
-        h.app.render_workspace.view.draft.height = 128;
-        h.app.render_workspace.view.draft.background = [31, 51, 71];
-        h.app.render_workspace.view.dirty = true;
-        h.frames(3);
-        assert_eq!((h.app.session.render_queue_state().running, h.app.session.render_queue_state().waiting), (0, 0));
-        assert!(h.app.render_workspace.view.job.is_none(), "painting {kind} must not submit a batch");
-        let document = h.app.session.doc.clone();
-        let history = (h.app.session.undo.len(), h.app.session.redo.len(), h.app.session.revision);
-        let saved_camera = h.app.session.doc.render.setups.values().next().unwrap().camera;
-        let navigation = h.app.cam;
-        h.step(&json!({"click":{"handle":target}})).unwrap();
-        h.frames(1);
-        let queue = h.app.session.render_queue_state();
-        assert_eq!((queue.running, queue.waiting), (1, 2), "{kind}");
-        let handle = h.app.session.render_job_handle(queue.job.unwrap()).unwrap();
-        let status = handle.status().unwrap();
-        assert_eq!((status.request.width, status.request.height), (128, 128));
-        assert_eq!(status.request.background, [31, 51, 71]);
-        assert_eq!(status.request.camera, saved_camera, "the existing batch policy replaces only each saved camera");
-        assert_eq!(h.app.session.doc.render.setups.values().next().unwrap().width, 8);
-        assert!(ribbon::perform_job(&mut h.app, "render.batch").is_err(), "an active queue cannot be duplicated");
-        h.step(&json!({"click":{"handle":"render:stage:render.cancel"}})).unwrap();
-        h.frames(3);
-        assert_eq!((h.app.session.render_queue_state().running, h.app.session.render_queue_state().waiting), (0, 0));
-        assert!(h.app.session.render_retained_results().unwrap().is_empty());
-        assert_eq!(h.app.cam, navigation);
-        assert!(Arc::ptr_eq(&document, &h.app.session.doc));
-        assert_eq!((h.app.session.undo.len(), h.app.session.redo.len(), h.app.session.revision), history);
+fn shot_card_export_uses_the_named_completed_image_and_never_the_selected_global_result() {
+    use crate::picker_test_support::{Slot, save};
+    let mut h = render_results_batch_fixture();
+    let ctx = crate::fonts::test_context();
+    let mut shots = Vec::new();
+    for (name, shade) in [("Front", 20), ("Front", 40), ("Hero", 80)] {
+        let saved_camera = h.app.session.doc.render.setups[name].camera;
+        let job = completed_preview_with_camera(&mut h, [shade, 30, 60], saved_camera);
+        h.app.render_workspace.view.job = Some(job);
+        h.app.render_workspace.view.job_shot = Some(name.into());
+        cache_render_images(&mut h.app, &ctx);
+        shots.push(job);
     }
+    assert_eq!(h.app.render_workspace.view.completed, Some(shots[2]));
+    assert_eq!(shots::completed_shot_job(&h.app, "Front"), Some(shots[1]));
+    assert_eq!(shots::completed_shot_job(&h.app, "Top"), None);
+    assert_eq!(shots::completed_shot_job(&h.app, "Missing"), None);
+    let menu = shots::shot_menu(&h.app, "Top", None);
+    assert_eq!([menu[0].id.as_str(), menu[1].id.as_str()], ["render.shot.remove", "render.export"]);
+    assert!(menu[0].enabled && menu[0].danger && !menu[1].enabled);
+    let provisional = shots::shot_menu(&h.app, "Top", Some(shots::ImageSource::Provisional));
+    assert!(provisional[1].enabled && provisional[1].tip.is_some());
+
+    let slot: Slot = Default::default();
+    save(&mut h.app, &slot);
+    h.frames(3);
+    let active = h.app.render_workspace.view.name.clone();
+    h.step(&json!({"click":{"handle":"render:shots:setup:Front"},"button":"right"})).unwrap();
+    assert_eq!(h.app.render_workspace.view.name, active, "opening a menu must not activate its shot");
+    assert!(h.app.session.doc.render.setups.contains_key("Front"));
+    h.step(&json!({"click":{"handle":"render:shots:export:Front"}})).unwrap();
+    crate::file_picker::tick(&mut h.app, &ctx);
+    let path = h.dir.join("front-card.png");
+    *slot.borrow_mut() = Some(Some(path.to_string_lossy().into_owned()));
+    crate::file_picker::tick(&mut h.app, &ctx);
+    let frame = h.app.session.render_job_handle(shots[1]).unwrap().frame().unwrap().unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), frame.png());
+    assert_eq!(h.app.render_workspace.view.completed, Some(shots[2]));
+
+    h.step(&json!({"click":{"handle":"render:shots:setup:Front"},"button":"right"})).unwrap();
+    h.step(&json!({"click":{"handle":"render:shots:delete:Front"}})).unwrap();
+    assert!(inspector::confirmation_open(&h.app), "card deletion goes through the guarded confirmation");
+    assert!(h.app.session.doc.render.setups.contains_key("Front"), "clicking Delete alone must not change the document");
+}
+
+#[test]
+fn shots_overflow_render_all_uses_the_existing_batch_owner() {
+    let mut h = render_results_batch_fixture();
+    h.app.render_workspace.view.live_paused = true;
+    h.app.render_workspace.view.draft.width = 128;
+    h.app.render_workspace.view.draft.height = 128;
+    h.app.render_workspace.view.dirty = true;
+    h.frames(3);
+    assert!(crate::scenario::rect_of("render:shots:render").is_some());
+    assert!(crate::scenario::rect_of("render:shots:render-all").is_none());
+    assert!(h.app.session.render_queue_state().job.is_none());
+    h.step(&json!({"click":{"handle":"render:shots:actions"}})).unwrap();
+    assert!(h.app.session.render_queue_state().job.is_none(), "opening the menu must not render");
+    h.step(&json!({"click":{"handle":"render:shots:render-all"}})).unwrap();
+    let queue = h.app.session.render_queue_state();
+    assert_eq!((queue.running, queue.waiting), (1, 2));
+    assert!(queue.job.is_some());
+}
+
+#[test]
+fn output_section_all_shots_use_pointer_queue_actions_and_keep_saved_camera_policy() {
+    let kind = "output";
+    let target = "render:output:section-all-shots";
+    let mut h = render_results_batch_fixture();
+    h.call("ui.resize", json!({"width":1600,"height":2200}));
+    h.app.render_workspace.view.live_paused = true;
+    h.app.run("view.render_select", json!({"kind":kind})).unwrap();
+    h.app.render_workspace.view.draft.width = 128;
+    h.app.render_workspace.view.draft.height = 128;
+    h.app.render_workspace.view.draft.background = [31, 51, 71];
+    h.app.render_workspace.view.dirty = true;
+    h.frames(3);
+    assert_eq!((h.app.session.render_queue_state().running, h.app.session.render_queue_state().waiting), (0, 0));
+    assert!(h.app.render_workspace.view.job.is_none(), "painting {kind} must not submit a batch");
+    let document = h.app.session.doc.clone();
+    let history = (h.app.session.undo.len(), h.app.session.redo.len(), h.app.session.revision);
+    let saved_camera = h.app.session.doc.render.setups.values().next().unwrap().camera;
+    let navigation = h.app.cam;
+    h.step(&json!({"click":{"handle":target}})).unwrap();
+    h.frames(1);
+    let queue = h.app.session.render_queue_state();
+    assert_eq!((queue.running, queue.waiting), (1, 2), "{kind}");
+    let handle = h.app.session.render_job_handle(queue.job.unwrap()).unwrap();
+    let status = handle.status().unwrap();
+    assert_eq!((status.request.width, status.request.height), (128, 128));
+    assert_eq!(status.request.background, [31, 51, 71]);
+    assert_eq!(status.request.camera, saved_camera, "the existing batch policy replaces only each saved camera");
+    assert_eq!(h.app.session.doc.render.setups.values().next().unwrap().width, 8);
+    assert!(ribbon::perform_job(&mut h.app, "render.batch").is_err(), "an active queue cannot be duplicated");
+    h.step(&json!({"click":{"handle":"render:stage:render.cancel"}})).unwrap();
+    h.frames(3);
+    assert_eq!((h.app.session.render_queue_state().running, h.app.session.render_queue_state().waiting), (0, 0));
+    assert!(h.app.session.render_retained_results().unwrap().is_empty());
+    assert_eq!(h.app.cam, navigation);
+    assert!(Arc::ptr_eq(&document, &h.app.session.doc));
+    assert_eq!((h.app.session.undo.len(), h.app.session.redo.len(), h.app.session.revision), history);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -8812,7 +8898,7 @@ fn render_results_batch_output_footer_only_starts_on_click_and_cancel_drops_wait
     let document = h.app.session.doc.clone();
     let before = (h.app.session.undo.len(), h.app.session.redo.len(), h.app.session.revision);
     let camera = h.app.cam;
-    h.step(&json!({"click":{"handle":"render:output:all-shots"}})).unwrap();
+    h.step(&json!({"click":{"handle":"render:output:section-all-shots"}})).unwrap();
     h.frames(1);
     let queue = h.app.session.render_queue_state();
     assert_eq!((queue.running, queue.waiting), (1, 2));
@@ -8842,6 +8928,7 @@ fn live_cpu_fixture() -> Option<Harness> {
     }
     h.app.run("solid.box", json!({"length":10,"width":20,"height":5,"body_name":"Subject"})).unwrap();
     enter(&mut h.app, true).unwrap();
+    live::set_paused(&mut h.app, false);
     h.app.render_workspace.view.raytrace.progressive = Some(CpuProgressiveOptions { samples_per_pixel: 3, seed: 81 });
     h.app.viewport.rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(8.0, 8.0)));
     Some(h)
@@ -9892,7 +9979,7 @@ fn native_cpu_output_ui_capture_keeps_common_effects_and_exports_its_actual_raw_
     let checked = image_params(&h.app).unwrap();
     let document = h.app.session.doc.clone();
     let undo = h.app.session.undo.len();
-    h.step(&json!({"click":{"handle":"render:stage:render.start"}})).unwrap();
+    h.step(&json!({"click":{"handle":"render:shots:render"}})).unwrap();
     let job: JobId = h.app.render_workspace.view.job.expect("the real UI Render action must capture the CPU setup");
     let handle = h.app.session.render_job_handle(job).unwrap();
     let status = handle.wait_timeout(std::time::Duration::from_secs(180)).unwrap();
@@ -10379,7 +10466,7 @@ fn clicked_cpu_alpha_saves_reopens_and_exports_exact_straight_png_with_unchanged
         let runtime=h.app.session.execute("render.preflight",&json!({"integrator":"raytrace","settings":{"width":1,"height":1,"camera":camera,"background":[255,255,255]},"transparent_background":true,"raytrace":checked["request"]["raytrace"]})).unwrap();
         assert_eq!(checked["request"], runtime["request"]);
         h.frames(2);
-        h.step(&json!({"click":{"handle":"render:stage:render.start"}})).unwrap();
+        h.step(&json!({"click":{"handle":"render:shots:render"}})).unwrap();
         let job = h.app.render_workspace.view.job.unwrap();
         let handle = h.app.session.render_job_handle(job).unwrap();
         let status = handle.wait_timeout(std::time::Duration::from_secs(10)).unwrap();
@@ -10584,7 +10671,7 @@ fn cpu_glass_ui_save_reopen_workflow(general: bool) {
     let checked = h.app.session.execute("render.preflight", &temporary).unwrap();
     assert_eq!(checked["request"]["raytrace"]["dielectrics"][0]["boundary"], if general { "closed_mesh" } else { "closed_box" });
     assert_eq!(checked["request"]["raytrace"]["dielectrics"][0]["ior"], 1.51);
-    h.step(&json!({"click":{"handle":"render:stage:render.start"}})).unwrap();
+    h.step(&json!({"click":{"handle":"render:shots:render"}})).unwrap();
     let job = h.app.render_workspace.view.job.unwrap();
     let handle = h.app.session.render_job_handle(job).unwrap();
     let terminal = handle.wait_timeout(std::time::Duration::from_secs(10)).unwrap();
@@ -12280,7 +12367,7 @@ fn cpu_subsurface_real_glass_pointer_enable_render_save_undo_and_cold_hydration_
     assert_eq!(h.app.session.undo.len(), undo);
     let old_pixels = if available {
         h.app.session.execute("render.preflight", &temporary).unwrap();
-        h.step(&json!({"click":{"handle":"render:stage:render.start"}})).unwrap();
+        h.step(&json!({"click":{"handle":"render:shots:render"}})).unwrap();
         let handle = h.app.session.render_job_handle(h.app.render_workspace.view.job.unwrap()).unwrap();
         let status = handle.wait_timeout(std::time::Duration::from_secs(60)).unwrap();
         assert_eq!(status.progress.phase, Phase::Completed, "{:?}", status.error);
@@ -12322,7 +12409,7 @@ fn cpu_subsurface_real_glass_pointer_enable_render_save_undo_and_cold_hydration_
     assert_eq!(image_request(&h.app).unwrap()["settings"]["optics"], temporary["settings"]["optics"]);
     assert!(h.app.render_workspace.view.materials.bindings.is_empty(), "hydration is not a new temporary override");
     if let Some(expected) = old_pixels {
-        h.step(&json!({"click":{"handle":"render:stage:render.start"}})).unwrap();
+        h.step(&json!({"click":{"handle":"render:shots:render"}})).unwrap();
         let handle = h.app.session.render_job_handle(h.app.render_workspace.view.job.unwrap()).unwrap();
         let status = handle.wait_timeout(std::time::Duration::from_secs(60)).unwrap();
         assert_eq!(status.progress.phase, Phase::Completed, "{:?}", status.error);
@@ -12895,7 +12982,7 @@ fn clicked_cpu_atmosphere_start_captures_saved_box_and_reopens_identical_png_and
     let request = image_params(&h.app).unwrap();
     let checked = h.app.session.execute("render.preflight", &request).unwrap();
     assert_eq!(checked["request"]["raytrace"]["volume"]["extinction_per_mm"], 0.001);
-    h.step(&json!({"click":{"handle":"render:stage:render.start"}})).unwrap();
+    h.step(&json!({"click":{"handle":"render:shots:render"}})).unwrap();
     let handle = h.app.session.render_job_handle(h.app.render_workspace.view.job.unwrap()).unwrap();
     let terminal = handle.wait_timeout(std::time::Duration::from_secs(180)).unwrap();
     assert_eq!(terminal.progress.phase, Phase::Completed, "{:?}", terminal.error);
@@ -13178,7 +13265,7 @@ fn clicked_cpu_atmosphere_sun_sky_start_and_cold_saved_capture_keep_identical_pn
     assert_eq!(check["request"]["raytrace"]["volume"], json!(h.app.render_workspace.view.studio.volume));
     assert_eq!(check["request"]["raytrace"]["sun"], json!(h.app.render_workspace.view.studio.sun));
     assert_eq!(check["request"]["raytrace"]["sky"]["rotation_rad"], 0.731);
-    h.step(&json!({"click":{"handle":"render:stage:render.start"}})).unwrap();
+    h.step(&json!({"click":{"handle":"render:shots:render"}})).unwrap();
     let handle = h.app.session.render_job_handle(h.app.render_workspace.view.job.unwrap()).unwrap();
     let terminal = handle.wait_timeout(std::time::Duration::from_secs(60)).unwrap();
     assert_eq!(terminal.progress.phase, Phase::Completed, "{:?}", terminal.error);
@@ -13199,7 +13286,7 @@ fn clicked_cpu_atmosphere_sun_sky_start_and_cold_saved_capture_keep_identical_pn
     assert_eq!(image_params(&h.app).unwrap(), request);
     inspector::select_editor(&mut h.app, inspector::Editor::Output);
     h.frames(3);
-    h.step(&json!({"click":{"handle":"render:stage:render.start"}})).unwrap();
+    h.step(&json!({"click":{"handle":"render:shots:render"}})).unwrap();
     let handle = h.app.session.render_job_handle(h.app.render_workspace.view.job.unwrap()).unwrap();
     let terminal = handle.wait_timeout(std::time::Duration::from_secs(60)).unwrap();
     assert_eq!(terminal.progress.phase, Phase::Completed, "{:?}", terminal.error);
@@ -13755,17 +13842,17 @@ fn native_batch_defers_first_reply_then_uses_one_common_request_and_each_exact_s
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn native_batch_scene_all_shots_pointer_prepares_without_submitting_during_paint() {
+fn native_batch_output_all_shots_pointer_prepares_without_submitting_during_paint() {
     let (mut h, host, gate, ready, retired, _) = native_batch_fixture(false);
     h.call("ui.resize", json!({"width":1600,"height":2200}));
-    h.app.run("view.render_select", json!({"kind":"nothing"})).unwrap();
+    h.app.run("view.render_select", json!({"kind":"output"})).unwrap();
     h.frames(3);
     let document = h.app.session.doc.clone();
     let camera = h.app.cam;
     let history = (h.app.session.undo.len(), h.app.session.redo.len());
     assert!(prepare::inspect_batches(&h.app)["owners"].as_array().unwrap().is_empty());
     assert!(h.app.session.render_queue_state().job.is_none());
-    h.step(&json!({"click":{"handle":"render:scene:all-shots"}})).unwrap();
+    h.step(&json!({"click":{"handle":"render:output:section-all-shots"}})).unwrap();
     native_batch_ready(&mut h, &ready);
     assert!(h.app.session.render_queue_state().job.is_none());
     assert!(host.admitted_bytes() > 0);
