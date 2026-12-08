@@ -1085,6 +1085,12 @@ impl<R: Read + Seek> DesignContainerReader<R> {
         native_cache::read_geometry_with(&mut self.reader, &document).ok()
     }
 
+    /// [`Self::geometry`], a model cache another build computed too, saying which it read.
+    pub fn geometry_any_build(&mut self) -> Option<(solidcraft_doc::SavedModel, CacheStanding)> {
+        let document = self.reader.document(16 << 20).ok()?;
+        native_cache::read_geometry_any_build(&mut self.reader, &document).ok()
+    }
+
     /// Consume the reader, resolving every required blob before returning a document.
     pub fn read_document(mut self) -> Result<Document> {
         read_document(&mut self.reader)

@@ -34,6 +34,15 @@ const HARDWARE_OWN_KEYS: [&str; 5] = ["single_point", "flip", "position_exprs", 
 
 const CORNER_KINDS: [CornerJoinKind; 3] = [CornerJoinKind::Butt, CornerJoinKind::PartialOverlap, CornerJoinKind::FullOverlap];
 
+/// The id of the Jog window's "Measure" row (how the offset is measured). Its own id (#28027):
+/// the bare label "Measure" is the Measure command's. A language that has no text for the row
+/// yet shows its word for Measure, as it did before, not the English one.
+pub(crate) fn jog_measure_label() -> &'static str {
+    const OWN: &str = "ui.sheet_jog.measure";
+    let untranslated = solidcraft_ui_text::tr_by_id(OWN) == solidcraft_ui_text::Locale::for_language("en").text(OWN);
+    if untranslated && solidcraft_ui_text::language() != "en" { "ui.measure" } else { OWN }
+}
+
 const FOLD_POSITIONS: [&str; 4] = ["centerline", "start", "end", "mould"];
 const FOLD_POSITION_LABELS: [&str; 4] = ["Centerline", "Start of Bend", "End of Bend", "Outside Mould Line"];
 const JOG_MEASURES: [&str; 3] = ["outside", "inside", "faces"];
@@ -1507,7 +1516,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Sm, inputs: &m
                 host,
                 [
                     Field::expr("sm_jog_offset", "Offset", offset, ""),
-                    Field::choice("sm_jog_measure", "Measure", measure, &JOG_MEASURE_LABELS),
+                    Field::choice("sm_jog_measure", jog_measure_label(), measure, &JOG_MEASURE_LABELS),
                     Field::expr("sm_jog_angle", "Angle", angle, ""),
                     Field::choice("sm_jog_pos", "Bend Line Position", position, &JOG_POSITION_LABELS),
                     Field::expr("sm_jog_radius", "Bend Radius", radius, solidcraft_ui_text::tr_label("from the rule")),

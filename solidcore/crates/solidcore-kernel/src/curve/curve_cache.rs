@@ -1007,7 +1007,14 @@ impl<O: Copy + PartialEq> CurveCache<O> {
         }
 
         // combine the ordered leaf spans into a binary tree
-        self.build_tree(k, &leaf_beziers)
+        self.build_tree(k, &leaf_beziers)?;
+        // (not upstream, #27545) the boxes of spans cut from the curve's own NURB hold the
+        // curve; those of the cubic Hermite fits of the other kinds hold the fit, which is
+        // only sampled against the curve (and not at all on a span too short to split)
+        if let Some(tree) = self.tree.as_mut() {
+            tree.set_boxes_hold_pieces(is_bspline);
+        }
+        Ok(())
     }
 
     /// The largest leaf interval: the cache interval split into

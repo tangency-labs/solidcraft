@@ -588,12 +588,16 @@ impl TreeState {
 // ---------------------------------------------------------------------------------------------
 
 /// Is a sketch shown itself (its eye)? A hidden Sketches folder or component still keeps it out
-/// of the viewport (`solidcraft_engine::view::sketch_shown`).
+/// of the viewport (`solidcraft_engine::view::sketch_shown`). A used sketch the open dialog
+/// shows for its feature counts as shown, so one click on its eye hides it, and nothing is kept
+/// shown after the dialog closes.
 pub fn sketch_visible(app: &SolveApp, id: u64) -> bool {
     if app.session.visibility.hidden_sketches.contains(&id) {
         return false;
     }
-    app.session.visibility.shown_sketches.contains(&id) || !solidcraft_engine::view::sketch_consumed(&app.session, id)
+    app.session.feature_edit_sketch == Some(id)
+        || app.session.visibility.shown_sketches.contains(&id)
+        || !solidcraft_engine::view::sketch_consumed(&app.session, id)
 }
 
 pub fn set_sketch_visible(app: &mut SolveApp, id: u64, on: bool) {
@@ -807,7 +811,10 @@ pub fn group_items(app: &SolveApp, id: u64, scope: &str) -> Vec<Item> {
     }
     // A group inside this one, unless it is already as deep as groups go.
     if app.session.doc.group_level(id) < solidcraft_engine::doc::MAX_GROUP_NESTING {
-        v.push(Item::action("ui.newGroup", "New Group", "folder").with(json!({ "component": g.component, "folder": g.folder, "parent": id })));
+        v.push(
+            Item::action("ui.newGroup", "New Group", "folder")
+                .with(json!({ "component": g.component, "folder": g.folder, "parent": id, "path": scope_path(scope) })),
+        );
     }
     v.extend([
         Item::action("ui.rename", "Rename", "rename").key("F2").with(json!({ "group": id })),
@@ -863,15 +870,18 @@ pub fn folder_items(app: &SolveApp, component: u64, folder: &str, scope: &str) -
             v.push(sketches_to_parts_item(sketches));
         }
     }
-    v.push(Item::action("ui.newGroup", "New Group", "folder").with(json!({ "component": component, "folder": folder })));
+    let path = scope_path(scope);
+    v.push(Item::action("ui.newGroup", "New Group", "folder").with(json!({ "component": component, "folder": folder, "path": path })));
     if sel.len() > 1 {
-        v.push(Item::action("ui.groupSelected", "Group Selected", "folder").with(json!({ "component": component, "folder": folder, "items": sel })));
+        v.push(
+            Item::action("ui.groupSelected", "Group Selected", "folder")
+                .with(json!({ "component": component, "folder": folder, "items": sel, "path": path })),
+        );
     }
     v.push(Item::sep());
     v.push(Item::action("ui.folderVisible", "Show/Hide", "eye").key("V").with(json!({ "key": format!("{scope}/{folder}") })));
     v.push(Item::action("ui.showAll", "Show All", "eye"));
     if matches!(folder, "bodies" | "sketches" | "construction") {
-        let path = scope_path(scope);
         let fold_params =
             if path.is_empty() { json!({ "component": component, "folder": folder }) } else { json!({ "path": path, "folder": folder }) };
         v.push(Item::sep());
@@ -1056,16 +1066,27 @@ pub fn group_action(app: &mut SolveApp, action: &str, p: &Value) {
             let comp = p.get("component").and_then(Value::as_u64).unwrap_or(0);
             let items = p.get("items").cloned().unwrap_or(json!([]));
             let parent = p.get("parent").and_then(Value::as_u64);
+            // The placement whose menu it was (`path`): its rows fold under its own key, `o:<ids>`.
+            let path: Vec<u64> =
+                p.get("path").and_then(Value::as_array).map(|ids| ids.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
             if let Ok(r) = app.run("browser.group", json!({ "component": comp, "folder": folder, "items": items, "parent": parent }))
                 && let Some(g) = r.get("group").and_then(Value::as_u64)
             {
-                // The new group shows open, in its open folder and group.
+                // The new group shows open, in its open folder and group, under its placement's
+                // row and the placements above that one, which start closed (#27732).
                 let start_open = rows_start_open(app);
-                if let Some(parent) = parent {
-                    set_open(app, &format!("c{comp}/g{parent}"), start_open, true);
+                let placement_start_open = app.preferences.browser_components_open && start_open;
+                for depth in 1..=path.len() {
+                    if let Some(above) = path.get(..depth) {
+                        set_open(app, &occurrence_key(above), placement_start_open, true);
+                    }
                 }
-                set_open(app, &format!("c{comp}/{folder}"), start_open, true);
-                set_open(app, &format!("c{comp}/g{g}"), start_open, true);
+                let scope = if path.is_empty() { format!("c{comp}") } else { occurrence_key(&path) };
+                if let Some(parent) = parent {
+                    set_open(app, &format!("{scope}/g{parent}"), start_open, true);
+                }
+                set_open(app, &format!("{scope}/{folder}"), start_open, true);
+                set_open(app, &format!("{scope}/g{g}"), start_open, true);
             }
         }
         "ui.ungroup" => {
@@ -2398,6 +2419,76 @@ fn occurrence_rows(app: &mut SolveApp, rows: &mut Rows<'_>, path: &[u64], depth:
     cache.occurrences.insert(path, placement);
 }
 
+/// What only paints a placement's row (#28118): its appearance in the Render workspace, its
+/// component's colour bar, and whether it was cut (a cut component has a dashed outline until
+/// Paste moves it).
+///
+/// They are worked out for a row `on_screen` only, so the rows of a long assembly scrolled out of
+/// view no longer each walk the components, the cut placements and, in Render, every body's look,
+/// at every frame. The rows drawn are the same: the panel takes an off-screen row's place without
+/// painting it (`tree_row` returns before it reads the swatch, the colour bar, the face count, the
+/// secondary text or the cut flag), and `on_screen` is the very test it makes, on the same rect:
+/// nothing is laid out between the two and a placement row has no subtitle to change its height.
+/// A search is the one reader of an off-screen row: it matches the secondary text, which is the
+/// appearance's name, so `searching` keeps the appearance. In Render the placement's bodies are
+/// still remembered for its hover, on screen or not, as they were.
+fn placement_paint(
+    app: &SolveApp,
+    path: &[u64],
+    component: u64,
+    hover_bodies: &mut Option<Vec<String>>,
+    on_screen: bool,
+    searching: bool,
+) -> (crate::render_workspace::scene::Decoration, Option<Color32>, bool) {
+    let appearance = if crate::render_workspace::active(app) {
+        let bodies = hover_bodies.get_or_insert_with(|| app.session.occurrence_bodies(path, true).unwrap_or_default());
+        if on_screen || searching {
+            #[cfg(test)]
+            count_placement_row(|work| work.decorated += 1);
+            crate::render_workspace::scene::decoration(app, bodies)
+        } else {
+            crate::render_workspace::scene::Decoration::default()
+        }
+    } else {
+        crate::render_workspace::scene::Decoration::default()
+    };
+    if !on_screen {
+        return (appearance, None, false);
+    }
+    #[cfg(test)]
+    count_placement_row(|work| work.painted += 1);
+    let colour_bar = component_colour_bar(app, component);
+    let cut = app.cut.placements.iter().any(|p| p.as_slice() == path);
+    (appearance, colour_bar, cut)
+}
+
+/// The placement rows emitted, and how many had their paint worked out (#28118), for tests.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PlacementRowWork {
+    /// Placement rows emitted, on screen or not.
+    pub(crate) rows: usize,
+    /// Rows whose colour bar and cut outline were worked out.
+    pub(crate) painted: usize,
+    /// Rows whose Render appearance was worked out.
+    pub(crate) decorated: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PLACEMENT_ROW_WORK: std::cell::Cell<PlacementRowWork> =
+        const { std::cell::Cell::new(PlacementRowWork { rows: 0, painted: 0, decorated: 0 }) };
+}
+
+#[cfg(test)]
+fn count_placement_row(add: impl FnOnce(&mut PlacementRowWork)) {
+    PLACEMENT_ROW_WORK.with(|cell| {
+        let mut work = cell.get();
+        add(&mut work);
+        cell.set(work);
+    });
+}
+
 /// Draws the Browser row of one placement and acts on what was done to it (fold, eye, activate,
 /// select, drag, drop, menu), then, when it is open, the rows below it: its folders, features,
 /// joints and the placements inside it. `placement` is its cached row, which `occurrence_rows`
@@ -2427,8 +2518,6 @@ fn occurrence_rows_inner(
         && (app.session.selection.iter().any(|s| matches!(s, Sel::Occurrence { path: selected } if selected == path))
             || crate::dialogs_move::picked(app, &Sel::Occurrence { path: path.to_vec() }));
     let faded = crate::viewport::outside_work(app, crate::viewport::WorkItem::Placement(path));
-    // A cut component has a dashed outline until Paste moves it.
-    let cut = app.cut.placements.iter().any(|p| p.as_slice() == path);
     let link = app.tree.links.get(placement.component).cloned();
     // A placement a linked design made is locked where that design has it.
     let badges: &[&str] = match (placement.grounded, placement.kept) {
@@ -2439,13 +2528,10 @@ fn occurrence_rows_inner(
     };
     let emphasis = app.tree.search.hits().filter(|_| matches).and_then(|h| h.span(&placement.label));
     app.tree.remember(key);
-    let appearance = if crate::render_workspace::active(app) {
-        let bodies = placement.hover_bodies.get_or_insert_with(|| app.session.occurrence_bodies(path, true).unwrap_or_default());
-        crate::render_workspace::scene::decoration(app, bodies)
-    } else {
-        crate::render_workspace::scene::Decoration::default()
-    };
-    let colour_bar = component_colour_bar(app, placement.component);
+    #[cfg(test)]
+    count_placement_row(|work| work.rows += 1);
+    let (appearance, colour_bar, cut) =
+        placement_paint(app, path, placement.component, &mut placement.hover_bodies, on_screen, rows.searching().is_some());
     let row = Row {
         depth,
         fold: folds.then_some(open),
@@ -3030,6 +3116,17 @@ pub fn restore_view(app: &mut SolveApp, name: &str) {
     if app.run("view.apply", json!({ "view": name })).is_ok() {
         app.follow_view_request(true);
     }
+}
+
+/// Turn the camera to the saved view called `name`, by its own camera: `view.apply` reads a
+/// name as a standard view first, so a view saved as `Top` would restore the standard one. The
+/// camera is set as `view.apply` sets it (it refuses a camera that carries its own `up`).
+pub fn restore_saved_view(app: &mut SolveApp, name: &str) {
+    let frame = app.session.doc.view_frame;
+    let saved = app.session.doc.named_views.iter().find(|v| v.name == name);
+    let Some(camera) = saved.map(|v| solidcraft_engine::named_view_camera(v).in_frame(frame)) else { return };
+    app.session.camera = Some(camera);
+    app.follow_view_request(true);
 }
 
 /// Save the current camera as a named view.
@@ -4611,6 +4708,8 @@ pub(crate) fn sketch_dims(
     if fade <= 0.0 {
         return;
     }
+    let doc = &app.session.doc;
+    let asme = doc.annotations.standard_in_use(doc.sketch_component(id), units) == solidcraft_engine::geom::gdt::Standard::AsmeY14_5_2018;
     for c in sk.constraints.iter().filter(|c| !hidden.contains(c.id.as_str())) {
         let Some(frame) = crate::dim_view::shown_frame(app.preferences.ellipse_axes, sk, &c.kind, c.text) else { continue };
         let anchor = match frame {
@@ -4620,7 +4719,10 @@ pub(crate) fn sketch_dims(
         };
         let Some(px) = crate::dim_view::mm_per_pixel(to, anchor) else { continue };
         let expr = c.param.as_ref().and_then(|p| app.session.doc.param(p)).map(|p| p.expr.as_str());
-        let reference = c.driven && !annotation;
+        // An auxiliary dimension reads in parentheses as a reference one does; an exact (basic) one
+        // is boxed below.
+        let reference = (c.driven && !annotation) || c.role == solidcraft_engine::sketch::DimensionRole::Auxiliary;
+        let basic = c.role == solidcraft_engine::sketch::DimensionRole::Exact;
         let col = if failing.contains(&c.id) {
             crate::viewport::Conflict::glyph_colour(app, &tk)
         } else {
@@ -4632,7 +4734,9 @@ pub(crate) fn sketch_dims(
         let label =
             crate::dim_view::frame_label(&frame, &c.kind, expr, reference, units, app.preferences.length_decimals, app.preferences.angle_decimals);
         let galley = painter.layout_no_wrap(
-            crate::dim_view::canvas_label(label, units, app.ui.dimension_hide_design_unit) + tolerance.as_str(),
+            crate::dim_view::count_prefix(c.count, asme)
+                + crate::dim_view::canvas_label(label, units, app.ui.dimension_hide_design_unit).as_str()
+                + tolerance.as_str(),
             FontId::proportional(tk.font_caption * crate::prefs::dimension_text_scale(&app.preferences)),
             col,
         );
@@ -4653,6 +4757,9 @@ pub(crate) fn sketch_dims(
         let r = if angle == 0.0 {
             let r = Rect::from_center_size(tc, size);
             painter.rect_filled(r, tk.radius_sm / 2, back);
+            if basic {
+                painter.rect_stroke(r, 0, Stroke::new(1.0, col), egui::StrokeKind::Inside);
+            }
             painter.galley(r.min + vec2(3.0, 1.0), galley, col);
             r
         } else {
@@ -4661,7 +4768,7 @@ pub(crate) fn sketch_dims(
             let corners: Vec<Pos2> =
                 [vec2(-h.x, -h.y), vec2(h.x, -h.y), vec2(h.x, h.y), vec2(-h.x, h.y)].into_iter().map(|v| tc + turn * v).collect();
             let r = Rect::from_points(&corners);
-            painter.add(egui::Shape::convex_polygon(corners, back, Stroke::NONE));
+            painter.add(egui::Shape::convex_polygon(corners, back, if basic { Stroke::new(1.0, col) } else { Stroke::NONE }));
             let mut text = egui::epaint::TextShape::new(tc + turn * vec2(3.0 - h.x, 1.0 - h.y), galley, col);
             text.angle = angle;
             painter.add(text);
@@ -4779,3 +4886,7 @@ mod section_browser_tests;
 #[cfg(test)]
 #[path = "browser_card_tests.rs"]
 mod card_tests;
+
+#[cfg(test)]
+#[path = "browser_placement_paint_tests.rs"]
+mod placement_paint_tests;

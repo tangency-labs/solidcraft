@@ -1779,6 +1779,6 @@ fn a_similarity_moves_each_kind_of_segment_exactly() {
 #[test]
 fn the_display_mesh_and_its_levels_are_the_shared_types() {
     let mesh: cad_mesh::Mesh = crate::Mesh { positions: vec![Vec3::X], ..Default::default() };
-    let level: solidcraft_kernel_services::simplify::Level = crate::simplify::Level { error: 0.5, ..Default::default() };
+    let level = crate::simplify::Level { error: 0.5, ..Default::default() };
     assert_eq!((mesh.positions, level.error), (vec![Vec3::X], 0.5));
 }

@@ -1011,6 +1011,12 @@ fn with_start(s: &Seg2, x: Vec2) -> Seg2 {
 /// Points a free curve is sampled at by [`meet`].
 const MEET_SAMPLES: usize = 48;
 
+/// `region` extruded `length` along `dir_sign` × the plane's normal with its sides sloping by
+/// `taper` (radians), sharp corners closed as `corner` says: [`extrude_tapered_between`] from 0.
+pub fn extrude_tapered(plane: &Plane, region: &Region2, length: f64, dir_sign: f64, taper: f64, corner: DraftCorner) -> Result<Body> {
+    extrude_tapered_between(plane, region, 0.0, length, 0.0, dir_sign, taper, corner)
+}
+
 /// One region extruded with a taper angle (radians; positive grows the profile), its sharp
 /// corners closed by `corner` ([`crate::draft_corners`] says what each rule gives at each corner),
 /// from `from` to `to` along `dir_sign` × the plane normal, the region
@@ -1298,13 +1304,7 @@ pub fn loft_with_rails_joined(sections: &[(Plane, Loop2)], joins: &[bool], rails
 /// the sections, and its ends leave as it says (refused with rails). With one or two rails, each
 /// rail's point on a section pairs with its point on the next: the rails turn the pairing of
 /// smooth sections without cutting any.
-pub(crate) fn loft_with_rails_shaped(
-    sections: &[(Plane, Loop2)],
-    joins: &[bool],
-    rails: &[Vec<Vec3>],
-    fit: RailFit,
-    shape: &LoftShape,
-) -> Result<Body> {
+pub fn loft_with_rails_shaped(sections: &[(Plane, Loop2)], joins: &[bool], rails: &[Vec<Vec3>], fit: RailFit, shape: &LoftShape) -> Result<Body> {
     loft_with_rails_by(sections, Some(joins), rails, fit, shape)
 }
 
@@ -1361,7 +1361,7 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
 /// The end frames of the loft [`loft_with_rails_shaped`] builds through `sections` without rails
 /// ([`crate::loft_end_frames`]): planned and skinned through the same curves, the frames turned
 /// back into the order the sections are given.
-pub(crate) fn loft_end_frames(sections: &[(Plane, Loop2)], joins: &[bool], shape: &LoftShape) -> Result<[crate::LoftEndFrame; 2]> {
+pub fn loft_end_frames(sections: &[(Plane, Loop2)], joins: &[bool], shape: &LoftShape) -> Result<[crate::LoftEndFrame; 2]> {
     let pins = Pins { connectors: &shape.connectors, guides: &[] };
     let (pieces, first) = loft_plan_by(sections, Some(joins), pins)?;
     // The loft is built from the section given last when its first section is not the first given.
@@ -1395,7 +1395,7 @@ pub fn loft_regions_joined(sections: &[(Plane, Region2)], joins: &[bool]) -> Res
 
 /// [`loft_regions_joined`] with its shape control (#16528), as [`loft_with_rails_shaped`] takes
 /// it: connectors on sections with holes are refused.
-pub(crate) fn loft_regions_shaped(sections: &[(Plane, Region2)], joins: &[bool], shape: &LoftShape) -> Result<Body> {
+pub fn loft_regions_shaped(sections: &[(Plane, Region2)], joins: &[bool], shape: &LoftShape) -> Result<Body> {
     loft_regions_by(sections, Some(joins), shape)
 }
 
@@ -2063,6 +2063,12 @@ pub fn path_polyline(path: &[PathSeg]) -> Result<Vec<Vec3>> {
         pts.extend(seg.points_after_start(1e-2));
     }
     Ok(pts)
+}
+
+/// Sweep a planar region along a chain of path segments, keeping the profile perpendicular to
+/// the path; at sharp corners the walls meet in mitres. [`sweep_with`] with the default options.
+pub fn sweep(plane: &Plane, region: &Region2, path: &[PathSeg]) -> Result<Body> {
+    sweep_with(plane, region, path, &crate::SweepControl::default())
 }
 
 /// Sweep a planar region along a chain of path segments, keeping the profile perpendicular to

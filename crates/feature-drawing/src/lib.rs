@@ -7,6 +7,7 @@ pub mod arc_span;
 pub mod drawing_centre_mark;
 pub mod gdt_leader;
 pub mod leader;
+pub mod line_intersection;
 pub mod ops;
 pub mod paper_gaps;
 pub mod polyline_thin;

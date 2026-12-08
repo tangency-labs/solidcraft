@@ -350,7 +350,9 @@ pub fn morph_surface(
     base.require_brep("Morph base surface")?;
     control.require_brep("Morph target surface")?;
     let record = crate::guard("Morph", || {
-        solidcore_ops::morph::morph_by_surface(target.record(), base.record(), base_face, control.record(), control_face, options)
+        // Closed: the result becomes a record here and SolidCraft checks the feature's body itself
+        let closed = solidcore_ops::Contract::Closed;
+        solidcore_ops::morph::morph_by_surface_with(target.record(), base.record(), base_face, control.record(), control_face, options, closed)
             .map_err(|e| KernelError::Failed(format!("Morph: {e}")))
     })?;
     Body::from_record(record)
@@ -2127,7 +2129,7 @@ fn sheet_rows(
 
 /// The end frames of the sheet [`loft_sheet_shaped`] builds ([`crate::loft_sheet_end_frames`]):
 /// matched and skinned through the same rows, the frames in the order the sections are given.
-pub(crate) fn loft_sheet_end_frames(
+pub fn loft_sheet_end_frames(
     sections: &[(Plane, Vec<Seg2>)],
     joins: &[Vec<bool>],
     rails: &[Vec<Vec3>],
@@ -2347,7 +2349,7 @@ fn flat_joins(sections: &[(Plane, Vec<Seg2>)], joins: &[Vec<bool>]) -> Vec<bool>
 
 /// The connectors a loft through `sections` (closed or open, in the order given) shows
 /// ([`crate::loft_shown`]).
-pub(crate) fn loft_shown(sections: &[(Plane, Vec<Seg2>)], joins: &[Vec<bool>], rails: &[Vec<Vec3>], shape: &LoftShape) -> Result<Vec<LoftShown>> {
+pub fn loft_shown(sections: &[(Plane, Vec<Seg2>)], joins: &[Vec<bool>], rails: &[Vec<Vec3>], shape: &LoftShape) -> Result<Vec<LoftShown>> {
     if !sheet_sections_closed(sections)? {
         return open_shown(sections, joins, &shape.connectors);
     }
@@ -3132,6 +3134,26 @@ mod tests {
 
     fn rel(a: f64, b: f64) -> f64 {
         (a - b).abs() / b.abs().max(1e-9)
+    }
+
+    /// Morph's kernel call runs under `Contract::Closed`: the result is tested by topology alone
+    /// and no proof is made. A block morphed from a square sheet on z = 0 onto the same square at
+    /// z = 5 is the body the proved contract gives, record for record.
+    #[test]
+    fn a_morph_under_closed_gives_the_proved_body() {
+        use solidcore_ops::Contract::{Closed, Proved};
+        use solidcore_ops::morph::{MorphOptions, morph_by_surface_with};
+        let sheet_at = |z: f64| {
+            let square = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0), Vec2::new(0.0, 10.0)]);
+            crate::patch_region(&Plane { origin: Vec3::new(0.0, 0.0, z), ..Plane::XY }, &Region2 { outer: square, holes: vec![] }).unwrap()
+        };
+        let block = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 2.0)).unwrap();
+        let (low, high) = (sheet_at(0.0), sheet_at(5.0));
+        let options = MorphOptions { tolerance: 0.05, ..Default::default() };
+        let morph = |contract| morph_by_surface_with(block.record(), low.record(), 0, high.record(), 0, &options, contract).unwrap();
+        let closed = morph(Closed);
+        assert_eq!(closed, morph(Proved));
+        assert!(crate::Body::from_record(closed).unwrap().volume_at(1e-8).unwrap() > 199.0);
     }
 
     #[test]

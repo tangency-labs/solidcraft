@@ -91,8 +91,8 @@ use crate::blend::blend_corner::{BlendCorner, BlendCornerEvent};
 use crate::blend::blend_refusal::{BlendRefusal, SetbackTooLongWhy, SetbackTooShortWhy};
 use crate::blend::blend_setback::{
     bisect_thousandths, certified_scale, containment_kept, distances, fill_hole_counted,
-    fill_hole_probe, model_end_reversal, model_rounds, spring_curve, unequal_radii, Edge, Face,
-    FaceKind, FacePlane, Fill, FillStats, Probe, Round, SpringCurve,
+    fill_hole_probe, model_end_reversal, model_rounds, past_crossing, spring_curve, unequal_radii,
+    Edge, Face, FaceKind, FacePlane, Fill, FillStats, Probe, Round, SpringCurve,
 };
 use crate::blend::fillet_corner::p1::{face_by_two_edgeuses, test_g1_continuity};
 use crate::blend::fillet_corner::p3::{CornerPatchEnv, FilletCorner, FilletCornerKind};
@@ -1197,7 +1197,10 @@ fn set_backs(
             if a.setback + a.ease >= r - tol {
                 fits = false;
             }
-            if a.setback < least_i - tol {
+            // planar, the least is where the rails cross (`distances`' closed form, to its
+            // rounding), and a setback there leaves no corner region between them: it must be
+            // past it (`past_crossing`)
+            if a.setback < least_i - tol || (!curved && a.setback < past_crossing(least_i)) {
                 short = true;
             }
             *sb = a.setback;
@@ -1552,7 +1555,7 @@ pub fn make_setback_topology(
                 most = smax(most, l);
             }
             return Ok(Err(SetbackRefusal::not_built(format!(
-                "Fillet Error: a setback of {} stops short of where the rails of the rounds beside an edge cross it, {} from the vertex",
+                "Fillet Error: a setback of {} does not reach past where the rails of the rounds beside an edge cross it, {} from the vertex",
                 fmt_g(a.setback),
                 fmt_g(most)
             ))

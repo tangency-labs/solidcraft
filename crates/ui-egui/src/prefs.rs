@@ -22,6 +22,9 @@ pub fn stored(get: impl Fn(&str) -> Option<String>) -> Option<String> {
     get(STORAGE_KEY)
 }
 
+#[cfg(test)]
+#[path = "prefs_button_job_lists_tests.rs"]
+mod button_job_lists_tests;
 mod design;
 #[macro_use]
 mod fields;
@@ -3424,6 +3427,7 @@ fn space_mouse_buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
         columns.push(ui_kit::Column::new(tr!("ui.3d_mouse_buttons_held"), 2.0).flex());
     }
     let mut shown = Vec::new();
+    let job_lists = ButtonJobLists::default();
     ui_kit::table_fitted(ui, "space_mouse_buttons", &columns, tr!("ui.3d_mouse_buttons_hint"), |ui, table| {
         if !ui_kit::settings_search::suppress_chrome(ui) {
             table.headers(ui, |_, _| false);
@@ -3454,17 +3458,18 @@ fn space_mouse_buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
                 let (mut choice, mut long_choice) = (None, None);
                 let response = table.row(ui, &number.to_string(), false, |row| {
                     row.cell(|ui| ui_kit::text(ui, &name, ui_kit::Text::Cell));
-                    choice = row.cell(|ui| ui_kit::named_control(ui, &name, |ui| button_job_picker(app, ui, number, false, current.as_ref())));
+                    choice =
+                        row.cell(|ui| ui_kit::named_control(ui, &name, |ui| button_job_picker(app, ui, &job_lists, number, false, current.as_ref())));
                     if has_held {
                         long_choice = row.cell(|ui| {
                             ui_kit::named_control(ui, &long_name, |ui| {
                                 if locked {
-                                    ui.add_enabled_ui(false, |ui| button_job_picker(app, ui, number, true, None))
+                                    ui.add_enabled_ui(false, |ui| button_job_picker(app, ui, &job_lists, number, true, None))
                                         .response
                                         .backing_on_disabled_hover_text(tr!("ui.3d_mouse_buttons_held_modifier"));
                                     None
                                 } else {
-                                    button_job_picker(app, ui, number, true, current_long.as_ref())
+                                    button_job_picker(app, ui, &job_lists, number, true, current_long.as_ref())
                                 }
                             })
                         });
@@ -3597,10 +3602,39 @@ fn picked_label(entries: &[(String, String)], current: &str, fallback: impl FnOn
     entries.iter().find(|(value, _)| value == current).map_or_else(fallback, |(_, label)| label.clone())
 }
 
+/// A button picker's jobs with each job's (value, label), as `button_job_entries` lists them.
+type ButtonJobList = (Vec<Option<crate::space_mouse::ButtonJob>>, Vec<(String, String)>);
+
+#[cfg(test)]
+thread_local! {
+    /// How often a picker's rows were built, and how many pickers were drawn (the tests count both).
+    static BUTTON_JOB_LISTS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BUTTON_JOB_PICKERS_DRAWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The pickers' rows for one Buttons table, built on first use and shared by all its pickers: one
+/// list for the press column and one for the held column, instead of one per picker each frame
+/// (#28119). The rows depend only on `long`, on `app`, which the table only reads while it draws,
+/// and on the fixed command list, so each picker gets the very rows it used to build itself.
+#[derive(Default)]
+struct ButtonJobLists {
+    press: std::cell::OnceCell<ButtonJobList>,
+    held: std::cell::OnceCell<ButtonJobList>,
+}
+
+impl ButtonJobLists {
+    fn get(&self, app: &SolveApp, long: bool) -> &ButtonJobList {
+        let cell = if long { &self.held } else { &self.press };
+        cell.get_or_init(|| button_job_entries(app, long))
+    }
+}
+
 /// A button's jobs, in the order its picker offers them (nothing, the 3D mouse settings, the
 /// views, the keys, then any command), with each job's (value, label).
-fn button_job_entries(app: &SolveApp, long: bool) -> (Vec<Option<crate::space_mouse::ButtonJob>>, Vec<(String, String)>) {
+fn button_job_entries(app: &SolveApp, long: bool) -> ButtonJobList {
     use crate::space_mouse::{ButtonJob, ButtonKey};
+    #[cfg(test)]
+    BUTTON_JOB_LISTS_BUILT.with(|built| built.set(built.get() + 1));
     let views = ["home", "fit", "top", "front", "right", "left", "back", "bottom", "iso"].map(|view| ButtonJob::View(view.into()));
     let keys =
         [ButtonKey::Esc, ButtonKey::Shift, ButtonKey::Ctrl, ButtonKey::Alt, ButtonKey::Enter, ButtonKey::Delete, ButtonKey::Tab, ButtonKey::Space]
@@ -3612,25 +3646,34 @@ fn button_job_entries(app: &SolveApp, long: bool) -> (Vec<Option<crate::space_mo
     (jobs, distinct_job_labels(app, entries))
 }
 
-/// A button's job, chosen in the kit's searchable dropdown from `button_job_entries`. `Some` with
-/// the new job when one is picked.
+/// The job a picker's chosen `value` names: the first of `jobs` whose `button_job_value` it is,
+/// else `None`.
+fn picked_job(jobs: &[Option<crate::space_mouse::ButtonJob>], value: &str) -> Option<Option<crate::space_mouse::ButtonJob>> {
+    jobs.iter().find(|job| button_job_value(job.as_ref()) == value).cloned()
+}
+
+/// A button's job, chosen in the kit's searchable dropdown from `button_job_entries`, shared
+/// through `lists`. `Some` with the new job when one is picked.
 fn button_job_picker(
     app: &SolveApp,
     ui: &mut egui::Ui,
+    lists: &ButtonJobLists,
     number: u8,
     long: bool,
     current: Option<&crate::space_mouse::ButtonJob>,
 ) -> Option<Option<crate::space_mouse::ButtonJob>> {
-    let (jobs, entries) = button_job_entries(app, long);
+    #[cfg(test)]
+    BUTTON_JOB_PICKERS_DRAWN.with(|drawn| drawn.set(drawn.get() + 1));
+    let (jobs, entries) = lists.get(app, long);
     let options: Vec<_> = entries.iter().map(|(value, label)| ui_kit::SearchOption { value, label, handle: None }).collect();
     let filter_id = egui::Id::unique(("sc_space_mouse_button_filter", number, long));
     let mut filter: String = ui.data_mut(|data| data.get_temp(filter_id).unwrap_or_default());
     let id = if long { format!("sc_space_mouse_button_{number}_long") } else { format!("sc_space_mouse_button_{number}") };
-    let shown = picked_label(&entries, &button_job_value(current), || button_job_label(app, long, current));
+    let shown = picked_label(entries, &button_job_value(current), || button_job_label(app, long, current));
     let chosen = ui_kit::searchable_dropdown(ui, &id, &shown, &mut filter, &options, None, None);
     ui.data_mut(|data| data.insert_temp(filter_id, filter));
     let chosen = chosen?;
-    jobs.into_iter().find(|job| button_job_value(job.as_ref()) == chosen)
+    picked_job(jobs, &chosen)
 }
 
 /// The control channel's `ui.prefs`: `open` (a page name) opens the dialog there, `button`

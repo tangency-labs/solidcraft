@@ -1103,6 +1103,7 @@ sketch.slot.overall .p1 Point2
 sketch.slot.overall .width LengthExpr
 sketch.snap .at Point2
 sketch.snap .from Point2
+sketch.spline.biarc .nodes[]<BiarcNodeParams>.point Point2
 sketch.spline.control_knots .points<SplinePoints>[]<SnapPoint> Point2
 sketch.spline.control_knots .points<SplinePoints>[]<SnapPoint>.at Point2
 sketch.spline.control_knots .points<SplinePoints>[]<SnapPoint>.on_edge Point3

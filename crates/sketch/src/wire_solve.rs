@@ -26,9 +26,9 @@ use crate::wire::{Wire, arc_from_3_points, arc_polyline};
 
 #[path = "wire_dual.rs"]
 mod dual;
+use cad_geom::constraint::values::{arc_circle_points, circle_points, plane_normal, plane_point};
+use cad_geom::constraint::{self, circumcenter, circumradius, size, unit, weight};
 use dual::{Dual, Num, V};
-use solidcraft_kernel::planar::{arc_circle_points, circle_points, plane_normal, plane_point};
-use solidcraft_kernel::services::constraint::{self, circumcenter, circumradius, size, unit, weight};
 
 /// Every residual below this (mm) ends the solve.
 const TOL: f64 = 1e-10;
@@ -523,7 +523,7 @@ impl WireConstraintKind {
         match self {
             WireConstraintKind::Coincident { .. } => out.extend((p(0) - p(1)).xyz()),
             WireConstraintKind::PointOnLine { .. } => {
-                out.extend(constraint::point_on_curve(p(0), at.get(1..).unwrap_or(&[])));
+                out.extend(constraint::values::point_on_curve(p(0), at.get(1..).unwrap_or(&[])));
             }
             WireConstraintKind::Fix { at, .. } => out.extend((p(0) - dual::of(*at)).xyz()),
             WireConstraintKind::AlongAxis { axis, .. } => {
@@ -609,7 +609,7 @@ impl WireConstraintKind {
                 out.push(if *reversed { -d } else { d } - T::num(*value));
             }
             WireConstraintKind::PointOnCurve { .. } => {
-                out.extend(constraint::point_on_curve(p(0), at.get(1..).unwrap_or(&[])));
+                out.extend(constraint::values::point_on_curve(p(0), at.get(1..).unwrap_or(&[])));
             }
             WireConstraintKind::PlaneAngle { plane, reversed, value, .. } => {
                 out.extend(constraint::plane_angle_residual(p(0), p(1), dual::of(plane_frame(plane).1), *reversed, *value));

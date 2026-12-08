@@ -701,3 +701,68 @@ fn a_pipe_thicken_or_fill_that_joins_refuses_new_component_true() {
     let err = s.execute("surface.thicken", &thicken_params(json!({"operation": "cut", "new_component": true}))).unwrap_err();
     assert!(err.to_string().contains("new_component"), "{err}");
 }
+
+fn finish_form(s: &mut Session, params: Value) -> Value {
+    run(s, "form.prototype.create", json!({"size": 10, "segments": [1, 1, 1]}));
+    run(s, "form.prototype.commit", params)
+}
+
+#[test]
+fn finish_form_can_start_a_new_component_and_an_edit_can_leave_and_return() {
+    let mut s = Session::default();
+    let made = finish_form(&mut s, json!({"tolerance": 0.05, "operation": "new_component", "component_name": "Grip", "name": "F"}));
+    let component = made["component"].as_u64().unwrap();
+    assert_eq!(component_name(&s, component), "Grip");
+    assert_eq!(s.active_component, 0, "the active component stays");
+    assert_eq!(s.doc.find_feature("F").unwrap().component, component);
+    let feature = s.doc.find_feature("F").unwrap().id;
+    assert_eq!(s.doc.component_started_by(feature), Some(component));
+    let body = s.model.state().bodies[0].name.clone();
+    assert_eq!(component_of(&s, &body), component);
+
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(reopened.doc.component_started_by(feature), Some(component));
+
+    // Saying nothing about the component keeps it.
+    run(&mut s, "form.edit", json!({"feature": feature}));
+    run(&mut s, "form.prototype.commit", json!({}));
+    assert_eq!(s.doc.component_started_by(feature), Some(component));
+
+    run(&mut s, "form.edit", json!({"feature": feature}));
+    run(&mut s, "form.prototype.commit", json!({"new_component": false}));
+    assert_eq!(s.doc.feature(feature).unwrap().component, 0);
+    assert!(s.doc.components.iter().all(|c| c.id != component));
+
+    run(&mut s, "form.edit", json!({"feature": feature}));
+    run(&mut s, "form.prototype.finish_options", json!({"operation": "new_component"}));
+    run(&mut s, "form.prototype.commit", json!({}));
+    assert!(s.doc.component_started_by(feature).is_some(), "the staged choice applies");
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+}
+
+#[test]
+fn a_refused_new_component_finish_keeps_the_form_open_and_the_design_unchanged() {
+    let mut s = Session::default();
+    run(&mut s, "form.prototype.create", json!({"size": 10, "segments": [1, 1, 1]}));
+    let before = s.doc.clone();
+    for params in [json!({"operation": "join", "new_component": true}), json!({"component_name": "X"})] {
+        assert!(s.execute("form.prototype.commit", &params).is_err(), "{params}");
+        assert_eq!(s.doc.components.len(), before.components.len());
+        assert_eq!(s.doc.features.len(), before.features.len());
+        assert!(s.forms_prototype.is_some());
+    }
+}
+
+#[test]
+fn editing_a_new_component_form_to_join_joins_in_the_parent() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "body_name": "Base"}));
+    let made = finish_form(&mut s, json!({"tolerance": 0.05, "new_component": true, "name": "F"}));
+    let component = made["component"].as_u64().unwrap();
+    let feature = s.doc.find_feature("F").unwrap().id;
+    run(&mut s, "form.edit", json!({"feature": feature}));
+    run(&mut s, "form.prototype.commit", json!({"operation": "join", "new_component": false, "targets": ["Base"]}));
+    assert_eq!(s.doc.feature(feature).unwrap().component, 0);
+    assert!(s.doc.components.iter().all(|c| c.id != component));
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+}

@@ -247,14 +247,18 @@ impl Catalog {
 /// a hole clearance fit rather than a Close button, `ui.cell_grid.web` is cell wall width
 /// rather than the Web command, `ui.properties.frame` / `render.stage_frame` are coordinate
 /// or stage frames rather than camera framing, `ui.tab_slot.layout` / `ui.drawing_panel.layout`
-/// are sub-section layouts rather than the Layout tab, and `update.button` is the app updater
-/// rather than a document update action.
+/// are sub-section layouts rather than the Layout tab, `update.button` is the app updater
+/// rather than a document update action, and `ui.sheet_jog.measure` (how a jog's offset is
+/// measured) and `ui.model_gdt.measure` (what a model dimension measures) are rows of their
+/// dialogs rather than the Measure command (#28027).
 const READ_BY_ID_ONLY: &[&str] = &[
     "ui.weld.",
     "ui.fit_close",
     "ui.fit_normal",
     "ui.cell_grid.web",
     "ui.properties.frame",
+    "ui.sheet_jog.measure",
+    "ui.model_gdt.measure",
     "render.stage_frame",
     "ui.tab_slot.layout",
     "ui.drawing_panel.layout",

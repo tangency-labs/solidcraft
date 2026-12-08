@@ -113,6 +113,48 @@ impl ImportCache {
         )
     }
 
+    /// A cache of its own in the folder `name` inside this one, with the same budget: entries
+    /// there never evict this cache's, nor these theirs.
+    pub fn within(&self, name: &str) -> Self {
+        Self { directory: self.directory.join(name), budget: self.budget }
+    }
+
+    /// The key of the model this build evaluated for the design `document` (its JSON as read from
+    /// the file) opened from `file`: what an open that had to rebuild the design keeps, so the next
+    /// open of the same design in this build takes it instead of rebuilding again. The file's path
+    /// is part of it (a design may read files beside it, a font), as are the cache's format and
+    /// the kernel by name ([`native_cache::kept_identity`]): never the build's version, commit or
+    /// source, so a later build takes it as it takes a design's own saved model.
+    pub fn design_key(document: &[u8], file: &str) -> String {
+        digest(json!(["opened-design", digest(document), file, native_cache::kept_identity()]).to_string().as_bytes())
+    }
+
+    /// The model kept for a design as `key` ([`Self::design_key`], [`Self::write`]), and whether
+    /// this build computed it (else another build did: [`CacheStanding::Stale`]). Any absent,
+    /// incompatible or damaged entry is a miss; a write of it still pending is waited for first.
+    pub fn read_design(&self, key: &str) -> Option<(solidcraft_doc::SavedModel, bool)> {
+        let path = self.path(key)?;
+        self.join_pending(Some(&path));
+        if !std::fs::symlink_metadata(&path).ok()?.file_type().is_file() {
+            return None;
+        }
+        let file = std::fs::File::open(path).ok()?;
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file() || metadata.len() > self.budget.min(max_design() as u64) {
+            return None;
+        }
+        let mut reader = DesignContainerReader::new(file).ok()?;
+        let binding: Value = serde_json::from_slice(&reader.reader.limited_part(BINDING, MAX_BINDING).ok()?).ok()?;
+        if binding.get("key").and_then(Value::as_str) != Some(key) {
+            return None;
+        }
+        let (model, standing) = reader.geometry_any_build()?;
+        let doc = reader.read_document().ok()?;
+        // No partial acceptance: feature fingerprints and every saved state must match too.
+        solidcraft_doc::Model::adopt(&doc, &model).ok()?;
+        Some((model, standing == native_cache::CacheStanding::Current))
+    }
+
     fn path(&self, key: &str) -> Option<PathBuf> {
         self.entry(key, "sc")
     }
@@ -314,6 +356,11 @@ impl ImportCache {
         for done in mine {
             done.wait();
         }
+    }
+
+    /// Wait for every write of this cache still pending ([`Self::write_after`]).
+    pub fn wait_for_writes(&self) {
+        self.join_pending(None);
     }
 
     /// How many wait for the pending writes of the entry at `path`.

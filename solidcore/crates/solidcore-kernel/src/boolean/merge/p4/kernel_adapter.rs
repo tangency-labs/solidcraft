@@ -1731,6 +1731,125 @@ mod tests {
         assert!(!adapter.topology_deleted());
     }
 
+    /// The attempts `solve_with_face_caches` makes for the edge/B-rep solve of `edge`
+    /// against its own B-rep, and the solve's count of answers; `after` runs after the
+    /// solve of each attempt, with its number (#26689).
+    fn edge_brep_solve_attempts(
+        k: &mut Kernel,
+        brep: &mut Brep,
+        edge: EdgeId,
+        mut after: impl FnMut(&Kernel, usize) -> Result<()>,
+    ) -> (usize, Result<usize>) {
+        use crate::boolean::topology_intersector::p1::{solve_with_face_caches, IntersectorBrep};
+        use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+        use crate::intersect::topology_solver::p1::{CurveRef, TopologySolver};
+        use crate::intersect::topology_solver::p2::TopologySolveOptions;
+        use crate::math::BIG_DOUBLE;
+
+        Context::with_notification_context(k, |k, context| {
+            let mut curves = Vec::new();
+            let mut extra = Vec::new();
+            let mut records = crate::topology::topology::NotifyRecords::new();
+            let mut attrs = AttributeStore::new();
+            let settings = cache_kernels(k, None, context);
+            let mut pair = ArenaPair::new(
+                &mut *brep,
+                None,
+                &mut curves,
+                &mut extra,
+                &mut records,
+                &mut attrs,
+                settings,
+                context,
+                None,
+                NotificationKeys::Namespace(4),
+            );
+            let target = arena_pair::brep_h(0);
+            let edge = arena_pair::encode(EntityRef::Edge(edge), false);
+            let old_edit = pair.set_editing_enabled(target, false)?;
+            let mut attempts = 0_usize;
+            let solved = solve_with_face_caches(k, &mut pair, |objects| {
+                attempts += 1;
+                let curve = objects.edge_curve(edge)?.unwrap();
+                let interval = objects.edge_interval(edge)?;
+                let solved = TopologySolver::brep_curve_solve(
+                    k,
+                    objects,
+                    Some(target),
+                    CurveRef {
+                        curve: objects.curve(curve)?,
+                        handle: curve,
+                    },
+                    &interval,
+                    TopologySolveOptions {
+                        operation: SolverOperation::Intersect,
+                        requested: SolutionRequested::All,
+                        tolerance_3d: objects.edge_tolerance(edge)?,
+                        best_answer_so_far_sq: BIG_DOUBLE,
+                        opt_vectors: &[],
+                    },
+                );
+                after(k, attempts)?;
+                solved
+            });
+            pair.set_editing_enabled(target, old_edit)?;
+            Ok((attempts, solved.map(|s| s.as_slice().len())))
+        })
+        .and_then(|out| out)
+        .unwrap()
+    }
+
+    // #26689: an edge/B-rep solve asks for the cache of each face its curve's box meets,
+    // first its state (the fast-drop face test), then its tree. One attempt per request
+    // made 2n + 1 attempts for n faces; now one attempt asks for the states of all of
+    // them, the next for their trees, and the third has them, however many faces.
+    #[test]
+    fn an_edge_brep_solve_asks_for_its_face_caches_together() {
+        use crate::primitive::api_primitives::create_cylinder;
+
+        let mut k = Kernel::default();
+        let mut brep = create_cylinder(&mut k, Vec3::ZERO, 3.0, 10.0).unwrap();
+        k.context.set_doing_boolean(true);
+        let mut most = 0_usize;
+        let edges: Vec<EdgeId> = brep.edges().ids().collect();
+        for edge in edges {
+            let (attempts, solved) =
+                edge_brep_solve_attempts(&mut k, &mut brep, edge, |_, _| Ok(()));
+            // the edge lies on its own B-rep: the solve finds it
+            assert!(solved.unwrap() > 0, "edge {edge:?}");
+            assert!(attempts <= 3, "edge {edge:?}: {attempts} attempts");
+            most = most.max(attempts);
+        }
+        // two states, two trees: three attempts (not five) on a cylinder's rim
+        assert_eq!(most, 3);
+    }
+
+    // #26689: an attempt goes on past its cache requests, so it can also be cancelled; the
+    // cancel ends the solve at once, not after the caches and another attempt
+    #[test]
+    fn an_edge_brep_solve_stops_at_a_cancel_after_its_cache_requests() {
+        use crate::kernel::CancelToken;
+        use crate::primitive::api_primitives::create_cylinder;
+
+        let mut k = Kernel::default();
+        let mut brep = create_cylinder(&mut k, Vec3::ZERO, 3.0, 10.0).unwrap();
+        k.context.set_doing_boolean(true);
+        let edges: Vec<EdgeId> = brep.edges().ids().collect();
+        for edge in edges {
+            let token = CancelToken::new();
+            k.set_cancel_token(token.clone());
+            let (attempts, solved) = edge_brep_solve_attempts(&mut k, &mut brep, edge, |k, _| {
+                token.cancel();
+                k.check_cancelled("an_edge_brep_solve_stops_at_a_cancel")
+            });
+            assert_eq!(attempts, 1, "edge {edge:?}");
+            assert!(
+                matches!(solved, Err(SolidError::Cancelled { .. })),
+                "edge {edge:?}: {solved:?}"
+            );
+        }
+    }
+
     #[test]
     fn canonical_relationships_drive_lists_and_face_helpers() {
         let mut adapter = KernelManifoldIntersector::new(7).unwrap();

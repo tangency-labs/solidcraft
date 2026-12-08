@@ -1028,6 +1028,16 @@ pub struct Setbacks {
     pub least: Vec<f64>,
 }
 
+/// The setback just past rails that cross `least` along an edge from its corner: a millionth
+/// of `least` past it (of a unit, below one). A setback at the crossing leaves the rails
+/// crossing at their ends, with no corner region between them, and the corner's graph finds
+/// the crossing from the rails as traced, to their accuracy: one a millionth past it is the
+/// least to try for a corner refused as short of the crossing.
+#[must_use]
+pub fn past_crossing(least: f64) -> f64 {
+    least + 1.0e-6 * least.abs().max(1.0)
+}
+
 /// `SmBlendSetback::Distances`: each edge's setback, the owner's rule: the larger of `1.5 r`
 /// and its least setback plus `0.25 r`. Its least setback is the farthest along it, over its
 /// two faces, that its rail crosses the rail of the other edge on that face: a round between

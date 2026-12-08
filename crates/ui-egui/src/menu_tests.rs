@@ -885,6 +885,48 @@ fn browser_hide_applies_to_selected_components_and_occurrences() {
     assert_eq!(crate::browser::selected_occurrence_paths(&app, &[u64::MAX]), vec![vec![u64::MAX]]);
 }
 
+/// #27732: New Group on a component's menu makes a group for that component's bodies; no group
+/// holds components. So the menu of a row in a selection of several components or placements
+/// leaves New Group out, where it read as a way to group the selection and added an empty group
+/// to one component instead. One selected row, a row outside the selection and the design keep it.
+#[test]
+fn new_group_is_left_off_the_menu_of_several_selected_components() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    for (name, x) in [("Base", 0), ("Lid", 25), ("Pin", 50)] {
+        app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"operation":"new_body","body_name":name})).unwrap();
+    }
+    for name in ["Base", "Lid", "Pin"] {
+        app.run("component.from_bodies", json!({"bodies":[name]})).unwrap();
+    }
+    let ids: Vec<u64> = app.session.doc.components.iter().map(|c| c.id).collect();
+    assert_eq!(ids.len(), 3);
+    let offered =
+        |app: &SolveApp, target: &Target| find(&context_menu::items(app, target), "Organize").children.iter().any(|i| i.id == "ui.newGroup");
+    let component = |id: u64| Target::Component { id };
+
+    app.tree.picked_components = vec![ids[0]];
+    assert!(offered(&app, &component(ids[0])), "one selected component keeps New Group");
+    app.tree.picked_components = vec![ids[0], ids[1]];
+    assert!(!offered(&app, &component(ids[0])) && !offered(&app, &component(ids[1])), "no New Group for several selected components");
+    assert!(offered(&app, &component(ids[2])), "a component outside the selection keeps New Group");
+    assert!(offered(&app, &component(0)), "the design keeps New Group");
+    app.tree.picked_components.clear();
+
+    // The same for placements, which the selection holds by path.
+    let paths: Vec<Vec<u64>> = ids.iter().map(|id| app.session.doc.first_path(*id)).collect();
+    let placement = |i: usize| Target::Occurrence { path: paths[i].clone() };
+    let select = |app: &mut SolveApp, picked: &[usize]| {
+        let items: Vec<_> = picked.iter().map(|i| json!({"type":"occurrence","path":paths[*i]})).collect();
+        app.run("select.set", json!({ "items": items })).unwrap();
+    };
+    select(&mut app, &[0]);
+    assert!(offered(&app, &placement(0)), "one selected placement keeps New Group");
+    select(&mut app, &[0, 1]);
+    assert!(!offered(&app, &placement(0)) && !offered(&app, &placement(1)), "no New Group for several selected placements");
+    assert!(offered(&app, &placement(2)), "a placement outside the selection keeps New Group");
+    assert!(app.session.doc.browser_groups.is_empty(), "reading the menus adds no group");
+}
+
 #[test]
 fn move_shortcut_uses_the_selected_nested_instance_and_pending_position() {
     let mut app = SolveApp::new(Session::default(), Services::default());

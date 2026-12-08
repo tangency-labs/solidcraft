@@ -8762,3 +8762,78 @@ fn a_round_pocket_whose_wall_the_file_leaves_out_gets_it_back() {
         assert!(check.is_valid(), "{depth}: {check}");
     }
 }
+
+/// Control lines whose reversal has equal-length steps (`[A, B, A, A]`) or a multi-point zigzag
+/// within `tol` are straightened by the chord-straightening pass within `tol`, while keeping every
+/// point within `tol` of the original control net and clearing non-monotonicity checks.
+#[test]
+fn an_equal_length_foldback_and_zigzag_in_control_net_are_unfolded() {
+    use solidcore::math::Point3;
+    use solidcore::surface::surface::assert_valid::grid_has_non_monotonic_points_to_rounding;
+
+    let tol = 1e-3;
+    let check_case = |row: Vec<[f64; 3]>| {
+        let straight = vec![[0.0, 2.0, 0.0], [1.0, 2.0, 0.0], [2.0, 2.0, 0.0], [3.0, 2.0, 0.0], [4.0, 2.0, 0.0], [5.0, 2.0, 0.0]];
+        let net = BSurface::Spline {
+            u_knots: vec![0.0, 0.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 0.0, 0.0, 0.25, 0.5, 1.0, 1.0, 1.0, 1.0],
+            points: vec![straight, row.clone()],
+        };
+        let (unfolded, moved) = unfolded_surface(&net, tol).expect("foldback within tolerance");
+        assert!(moved >= 1);
+        let BSurface::Spline { points, .. } = &unfolded else { panic!("a spline") };
+        for (p, orig) in points[1].iter().zip(&row) {
+            let d = (det::powi(p[0] - orig[0], 2) + det::powi(p[1] - orig[1], 2) + det::powi(p[2] - orig[2], 2)).sqrt();
+            assert!(d <= tol + 1e-12, "point moved {d} > {tol}");
+        }
+        let flat: Vec<Point3> = points.iter().flatten().map(|p| Point3::new(p[0], p[1], p[2])).collect();
+        assert!(!grid_has_non_monotonic_points_to_rounding(&flat, 6, false, false).unwrap());
+        assert!(unfolded_surface(&unfolded, tol).is_none());
+    };
+
+    // Equal-length out-and-back foldback (`x = 2.0 -> 2.0005 -> 2.0 -> 2.0`).
+    check_case(vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0005, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 0.0, 0.0], [5.0, 0.0, 0.0]]);
+
+    // Multi-point zigzag whose returning step exceeds the prior step, all within `tol`.
+    check_case(vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0004, 0.0, 0.0], [1.9997, 0.0, 0.0], [2.0005, 0.0, 0.0], [5.0, 0.0, 0.0]]);
+
+    // An equal-length out-and-back exceeding `tol` is left untouched.
+    let far_net = BSurface::Spline {
+        u_knots: vec![0.0, 0.0, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, 0.0, 0.0, 0.25, 0.5, 1.0, 1.0, 1.0, 1.0],
+        points: vec![
+            vec![[0.0, 2.0, 0.0], [1.0, 2.0, 0.0], [2.0, 2.0, 0.0], [3.0, 2.0, 0.0], [4.0, 2.0, 0.0], [5.0, 2.0, 0.0]],
+            vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.002, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 0.0, 0.0], [5.0, 0.0, 0.0]],
+        ],
+    };
+    assert!(unfolded_surface(&far_net, tol).is_none());
+
+    // Overflowing homogeneous rehomogenization (`q * w_h -> inf`) must be rejected.
+    let overflow_knots = vec![0.0, 0.0, 0.0, 0.0, 0.25, 0.5, 1.0, 1.0, 1.0, 1.0];
+    let w_big = 8.988e307;
+    let overflow_curve = BCurve::RationalSpline {
+        knots: overflow_knots.clone(),
+        homogeneous: vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [2.0, 0.0, 0.0, 1.0],
+            [2.0004, 0.0, 0.0, 1.0],
+            [1.9997 * w_big, 0.0, 0.0, w_big],
+            [2.0005, 0.0, 0.0, 1.0],
+            [5.0, 0.0, 0.0, 1.0],
+        ],
+    };
+    if let Some((BCurve::RationalSpline { homogeneous, .. }, _)) = unfolded_curve(&overflow_curve, tol) {
+        assert!(homogeneous.iter().flatten().all(|v| v.is_finite()), "produced non-finite pole: {homogeneous:?}");
+    }
+
+    // Long unfixable polygon stays bounded and returns cleanly.
+    let n = 2_000usize;
+    let long_pts: Vec<[f64; 3]> = (0..n).map(|i| [i as f64 + if i % 2 == 1 { -0.5 } else { 0.0 }, 0.0, 0.0]).collect();
+    let mut long_knots = vec![0.0, 0.0, 0.0, 0.0];
+    for i in 1..=(n - 4) {
+        long_knots.push(i as f64 / (n - 3) as f64);
+    }
+    long_knots.extend([1.0, 1.0, 1.0, 1.0]);
+    let long_curve = BCurve::Spline { knots: long_knots, points: long_pts };
+    assert!(unfolded_curve(&long_curve, tol).is_none());
+}

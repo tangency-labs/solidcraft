@@ -42,6 +42,7 @@ pub mod dxf;
 pub mod exact;
 pub mod exchange;
 pub mod face_sources;
+pub mod face_surface;
 pub mod faces;
 pub mod foot_blend;
 pub mod hatch;

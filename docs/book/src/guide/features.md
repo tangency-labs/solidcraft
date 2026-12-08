@@ -107,6 +107,10 @@ that has been moved or turned, by a step in the history or now, or has a joint. 
 it when you edit it. Choosing another operation takes it back to the parent component, and removes
 the component if nothing else uses it.
 
+Finish Form offers New Component too, in the Form panel's Operation list. Form Surface does not,
+because it replaces a face of its source body, and neither does a Form with Unweld or Weld objects
+still to finish.
+
 **Target Bodies** shows the bodies a Join, Cut or Intersect will use, in Extrude, Revolve, Sweep,
 Loft, Coil, Pipe, Thicken and the Box, Cylinder, Sphere, Torus and Cone, and OK stores exactly
 those. In Extrude, Revolve, Sweep and Loft it starts with the body the profile is sketched on (or

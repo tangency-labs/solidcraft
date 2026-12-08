@@ -26,7 +26,7 @@ use super::check::{located, parse_issue, whole};
 use super::motion::require;
 use super::sketch_ends::SketchTarget;
 use super::sketch_shapes::{CornerPoint, Created, SlotWidth};
-use super::types::{AngleExpr, LengthExpr, Point2, Point3, SketchRef, not_blank_pattern, present};
+use super::types::{AngleExpr, Direction2, LengthExpr, Point2, Point3, SketchRef, not_blank_pattern, present};
 use crate::params;
 
 /// A point on a Biarc Spline and its tangent in the direction of traversal.
@@ -36,7 +36,7 @@ pub struct BiarcNodeParams {
     /// Point on the sketch plane, in mm.
     pub point: Point2,
     /// Nonzero tangent direction [dx, dy]. Its magnitude is immaterial.
-    pub tangent: Point2,
+    pub tangent: Direction2,
     /// An existing sketch point or a drawing snap such as "mid:l1", "on:c1:x,y", "x:l1+l2:x,y",
     /// or "vertex:x,y,z". Places the fit point at the reference and keeps the relationship.
     #[schemars(length(min = 1, max = 512))]

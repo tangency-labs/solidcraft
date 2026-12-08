@@ -113,3 +113,91 @@ fn a_flag_that_is_not_a_boolean_is_refused() {
         assert!(e.contains("ignore_thread_engagement"), "{id}: {e}");
     }
 }
+
+/// The report's script (#27481): a 10 mm block with an M4 tapped hole along z through its middle,
+/// and a 20 mm M4 rod in it on the same axis, each thread cut into its body (`modeled`) or
+/// cosmetic. `rod` is the rod's diameter and thread.
+fn block_and_rod(hole_modeled: bool, rod_modeled: bool, rod: (f64, &str)) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "center": [0, 0, 5], "name": "Block", "body_name": "Block"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"diameter": 3.3, "height": 10, "base": [0, 0, 0], "operation": "cut", "targets": ["Block"], "name": "TapDrill"}),
+    );
+    run(&mut s, "solid.thread", json!({"face": [1.65, 0, 5], "designation": "M4x0.7", "modeled": hole_modeled, "name": "TapM4"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": rod.0, "height": 20, "base": [0, 0, 0], "name": "Rod", "body_name": "Screw"}));
+    run(&mut s, "solid.thread", json!({"face": [rod.0 / 2.0, 0, 15], "designation": rod.1, "modeled": rod_modeled, "name": "ScrewThread"}));
+    s
+}
+
+#[test]
+fn modelled_threads_engage_as_cosmetic_ones_do() {
+    // Both modelled, one of the two modelled, and both cosmetic: one answer.
+    for (hole_modeled, rod_modeled) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut s = block_and_rod(hole_modeled, rod_modeled, (4.0, "M4x0.7"));
+        let why = format!("hole modelled {hole_modeled}, rod modelled {rod_modeled}");
+        let i = run(&mut s, "inspect.interference", json!({}));
+        assert_eq!(i["count"], 1, "reported as any interference by default ({why}): {i}");
+        let engagements = i["thread_engagements"].as_array().unwrap_or_else(|| panic!("{why}: {i}"));
+        assert_eq!(engagements.len(), 1, "{why}: {i}");
+        let e = &engagements[0];
+        assert_eq!((e["a"].as_str(), e["b"].as_str(), e["designation"].as_str()), (Some("Screw"), Some("Block"), Some("M4")), "{why}: {i}");
+        let length = e["engagement_length_mm"].as_f64().unwrap();
+        assert!((length - 10.0).abs() < 1e-6, "the block's 10 mm ({why}): {i}");
+        let c = run(&mut s, "inspect.clearance", json!({}));
+        assert_eq!(c["thread_engagements"], i["thread_engagements"], "both commands classify alike ({why})");
+
+        let i = run(&mut s, "inspect.interference", json!({"ignore_thread_engagement": true}));
+        assert_eq!((i["count"].as_u64(), len(&i, "interferences"), len(&i, "thread_engagements")), (Some(0), 0, 1), "{why}: {i}");
+        let c = run(&mut s, "inspect.clearance", json!({"ignore_thread_engagement": true, "clearance": 1}));
+        assert_eq!((len(&c, "overlaps"), len(&c, "near"), len(&c, "thread_engagements")), (0, 0, 1), "{why}: {c}");
+    }
+}
+
+#[test]
+fn another_modelled_thread_is_still_a_collision() {
+    // A modelled M5 rod forced into the modelled M4 tapped hole.
+    let mut s = block_and_rod(true, true, (5.0, "M5x0.8"));
+    let i = run(&mut s, "inspect.interference", json!({"ignore_thread_engagement": true}));
+    assert_eq!(i["count"], 1, "{i}");
+    assert!(i.get("thread_engagements").is_none(), "{i}");
+    let c = run(&mut s, "inspect.clearance", json!({"ignore_thread_engagement": true}));
+    assert_eq!(len(&c, "overlaps"), 1, "{c}");
+    assert!(c.get("thread_engagements").is_none(), "{c}");
+}
+
+#[test]
+fn a_moved_modelled_screw_takes_its_thread_record_along() {
+    // Along the axis the rod stays in its hole: still the engagement, over the block's 10 mm.
+    let mut s = block_and_rod(true, true, (4.0, "M4x0.7"));
+    run(&mut s, "solid.move", json!({"bodies": ["Screw"], "translate": [0, 0, -5]}));
+    let i = run(&mut s, "inspect.interference", json!({"ignore_thread_engagement": true}));
+    assert_eq!((i["count"].as_u64(), len(&i, "thread_engagements")), (Some(0), 1), "{i}");
+    let length = i["thread_engagements"][0]["engagement_length_mm"].as_f64().unwrap();
+    assert!((length - 10.0).abs() < 1e-6, "{i}");
+    // Off the hole's axis it cuts into the wall: a collision, in both commands.
+    run(&mut s, "solid.move", json!({"bodies": ["Screw"], "translate": [1.5, 0, 0]}));
+    let i = run(&mut s, "inspect.interference", json!({"ignore_thread_engagement": true}));
+    assert_eq!(i["count"], 1, "{i}");
+    assert!(i.get("thread_engagements").is_none(), "{i}");
+    let c = run(&mut s, "inspect.clearance", json!({"ignore_thread_engagement": true}));
+    assert_eq!(len(&c, "overlaps"), 1, "{c}");
+    assert!(c.get("thread_engagements").is_none(), "{c}");
+}
+
+#[test]
+fn a_scaled_modelled_screw_is_no_longer_its_thread() {
+    // Twice the size about a point on the axis: an 8 mm rod in the M4 tapped hole.
+    let mut s = block_and_rod(true, true, (4.0, "M4x0.7"));
+    run(&mut s, "solid.scale", json!({"bodies": ["Screw"], "factor": 2, "origin": [0, 0, 0]}));
+    let t = run(&mut s, "model.threads", json!({}));
+    let on_screw = t["threads"].as_array().unwrap().iter().filter(|t| t["body"] == "Screw").count();
+    assert_eq!(on_screw, 0, "the scaled rod carries no M4 record: {t}");
+    let i = run(&mut s, "inspect.interference", json!({"ignore_thread_engagement": true}));
+    assert_eq!(i["count"], 1, "{i}");
+    assert!(i.get("thread_engagements").is_none(), "{i}");
+    let c = run(&mut s, "inspect.clearance", json!({"ignore_thread_engagement": true}));
+    assert_eq!(len(&c, "overlaps"), 1, "{c}");
+    assert!(c.get("thread_engagements").is_none(), "{c}");
+}

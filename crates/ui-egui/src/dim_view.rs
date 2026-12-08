@@ -1612,6 +1612,12 @@ fn label_marked(k: &ConstraintKind, radius_mark: bool, expr: Option<&str>, drive
 /// Remove only the current design unit from a displayed length dimension. The editor
 /// retains its units; angle labels keep their degree symbol. Driven labels end in a
 /// closing parenthesis, so the unit is removed from just before that mark (#16315).
+/// How many like features a dimension measures, before its text: `4X ` under ASME Y14.5, `4× `
+/// under ISO, nothing for one.
+pub(crate) fn count_prefix(count: Option<u32>, asme: bool) -> String {
+    count.filter(|n| *n > 1).map(|n| format!("{n}{} ", if asme { 'X' } else { '×' })).unwrap_or_default()
+}
+
 pub(crate) fn canvas_label(label: String, design_unit: &str, hide_design_unit: bool) -> String {
     if !hide_design_unit {
         return label;
@@ -3507,6 +3513,14 @@ mod tests {
 
     /// Display labels can omit just the design's length unit. Inputs and the existing
     /// unmodified label helper still retain their unit; angular dimensions keep degrees.
+    #[test]
+    fn a_count_reads_4x_under_asme_and_4_times_under_iso_and_nothing_for_one() {
+        assert_eq!(count_prefix(Some(4), true), "4X ");
+        assert_eq!(count_prefix(Some(4), false), "4× ");
+        assert_eq!(count_prefix(Some(1), true), "");
+        assert_eq!(count_prefix(None, false), "");
+    }
+
     #[test]
     fn canvas_labels_hide_only_the_design_length_unit_when_requested() {
         let length = ConstraintKind::Length { l: 0, value: 25.4 };

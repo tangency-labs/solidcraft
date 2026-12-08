@@ -1283,7 +1283,8 @@ pub struct OpenParams {
     #[serde(default)]
     pub structure: Option<bool>,
     /// For a STEP or IGES file: false recomputes the import without reading or writing the local
-    /// saved-model cache. Default: true.
+    /// saved-model cache. For a design whose file keeps no model this build takes: false rebuilds
+    /// it without reading or writing the model this build kept for it. Default: true.
     #[serde(default)]
     pub reuse_import: Option<bool>,
     /// For a design: verify its signature (if it has one) and report it. Default: false: the

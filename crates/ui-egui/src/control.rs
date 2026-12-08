@@ -1740,7 +1740,7 @@ fn ui_set(app: &mut SolveApp, p: &Value) -> Outcome {
             {
                 return err(error);
             }
-            u.ribbon_context = app.ui.ribbon_context.clone();
+            u.keep_session_only(&app.ui);
             app.ui = u;
             if !same_visibility(&v, &app.session.visibility) {
                 crate::control_joint_drive::discard(app);

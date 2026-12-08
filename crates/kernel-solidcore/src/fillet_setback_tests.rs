@@ -45,17 +45,21 @@ fn a_setback_off_the_rounded_corner_is_refused() {
 }
 
 /// A setback that does not reach past where the corner's rounds meet without one (on faces square
-/// to each other, the radius) is refused before SMLib runs, naming that least setback. Past it, a
+/// to each other, the radius) is refused by solidcore before any fill is made, naming that
+/// crossing and no setback that builds. Past it, a
 /// setback still too short for the corner fill (certified convex only from a setback on, as SMLib
 /// f916a8d's setback corner does) is refused naming the smallest that builds,
 /// at most twice the one asked for (the certificate scales the setbacks up to 2); that one builds.
 #[test]
 fn a_setback_not_past_the_radius_is_refused_naming_the_least() {
+    // 5 itself too: there the rails would cross at their ends.
     for s in [2.0, 5.0] {
-        match corner_case(Some(s)) {
-            Err(KernelError::Invalid(why)) => assert!(why.contains("setback must be more than the radius (5 mm)"), "{why}"),
+        let why = match corner_case(Some(s)) {
+            Err(KernelError::Invalid(why)) => why,
             other => panic!("setback {s}: {:?}", other.map(|b| b.face_count())),
-        }
+        };
+        assert!(why.contains("setback must be more than 5 mm") && why.contains("contact lines meet 5 mm from it"), "{why}");
+        assert!(!why.contains(SETBACK_AT_LEAST), "{why}");
     }
     let least = match corner_case(Some(5.5)) {
         Err(KernelError::Invalid(why)) => {

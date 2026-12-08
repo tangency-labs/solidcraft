@@ -232,17 +232,40 @@ fn report(app: &mut SolveApp, result: &Value, done: &str) {
 /// not allowed, or the platform keeps no times).
 pub(crate) type Stamp = Option<(std::time::SystemTime, u64)>;
 
-fn stamp(file: &str) -> Stamp {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let meta = std::fs::metadata(file).ok()?;
-        Some((meta.modified().ok()?, meta.len()))
+/// Run `component.links` once when disk link tracking is active (`on`, non-wasm, and the design
+/// has links).
+fn query_links(session: &mut solidcraft_engine::Session, on: bool) -> Option<Value> {
+    if cfg!(target_arch = "wasm32") || !on || session.doc.links.is_empty() {
+        return None;
     }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = file;
-        None
-    }
+    session.execute("component.links", &json!({})).ok()
+}
+
+/// Extract `(component, Stamp)` entries from a `component.links` reply using the exact file
+/// stamps captured by the engine in the same pass that decided `changed`.
+fn stamps_from(session: &solidcraft_engine::Session, links: &Value) -> Vec<(u64, Stamp)> {
+    links["links"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|l| {
+            let component = l["component"].as_u64()?;
+            let found = l["found"].as_bool() == Some(true);
+            let stamp = if found { session.last_link_stamps().get(&component).copied().flatten() } else { None };
+            Some((component, stamp))
+        })
+        .collect()
+}
+
+/// Extract component ids whose files are no longer what the design last read (`changed: true`)
+/// from a `component.links` reply (#9739).
+fn changed_from(links: &Value) -> Vec<u64> {
+    links["links"].as_array().into_iter().flatten().filter(|l| l["changed"].as_bool() == Some(true)).filter_map(|l| l["component"].as_u64()).collect()
+}
+
+/// Extract resolved `(component, PathBuf)` entries from a `component.links` reply.
+fn files_from(links: &Value) -> Vec<(u64, PathBuf)> {
+    links["links"].as_array().into_iter().flatten().filter_map(|l| Some((l["component"].as_u64()?, PathBuf::from(l["file"].as_str()?)))).collect()
 }
 
 /// The shown design's linked components with their files as they are on disk now: `None` for a
@@ -255,19 +278,7 @@ fn disk_stamps(app: &mut SolveApp) -> Vec<(u64, Stamp)> {
 
 /// [`disk_stamps`] for any open design (`on`: the preference `update_changed_links`).
 pub(crate) fn stamps_of(session: &mut solidcraft_engine::Session, on: bool) -> Vec<(u64, Stamp)> {
-    if cfg!(target_arch = "wasm32") || !on || session.doc.links.is_empty() {
-        return Vec::new();
-    }
-    let Ok(links) = session.execute("component.links", &json!({})) else { return Vec::new() };
-    links["links"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|l| {
-            let found = l["found"].as_bool() == Some(true);
-            Some((l["component"].as_u64()?, if found { stamp(l["file"].as_str()?) } else { None }))
-        })
-        .collect()
+    query_links(session, on).as_ref().map(|links| stamps_from(session, links)).unwrap_or_default()
 }
 
 /// Set `component`'s entry in `stamps` (each link's file as the design last read it).
@@ -278,20 +289,6 @@ pub(crate) fn record(stamps: &mut Vec<(u64, Stamp)>, component: u64, stamp: Stam
     }
 }
 
-/// The shown design's linked components whose files are no longer what the design last read
-/// (`component.links` `changed`), as when one changed while the design was closed (#9739).
-fn changed_since_read(session: &mut solidcraft_engine::Session) -> Vec<u64> {
-    let Ok(links) = session.execute("component.links", &json!({})) else { return Vec::new() };
-    links["links"].as_array().into_iter().flatten().filter(|l| l["changed"].as_bool() == Some(true)).filter_map(|l| l["component"].as_u64()).collect()
-}
-
-/// The shown design's linked components with the files they read, as the engine resolves them
-/// (`component.links` `file`).
-fn read_files(session: &mut solidcraft_engine::Session) -> Vec<(u64, PathBuf)> {
-    let Ok(links) = session.execute("component.links", &json!({})) else { return Vec::new() };
-    links["links"].as_array().into_iter().flatten().filter_map(|l| Some((l["component"].as_u64()?, PathBuf::from(l["file"].as_str()?)))).collect()
-}
-
 /// The links of the shown design it holds no record of yet (it was just opened, a link was just
 /// made) are taken as their files are now, except a file that changed since the design last read
 /// it (#9739): that one counts as not read yet, so [`update_changed`] reads it.
@@ -299,8 +296,9 @@ pub(crate) fn note_unread(app: &mut SolveApp) {
     if app.session.doc.links.keys().all(|c| app.docs.link_stamps.iter().any(|(k, _)| k == c)) {
         return;
     }
-    let now = disk_stamps(app);
-    let stale = if now.is_empty() { Vec::new() } else { changed_since_read(&mut app.session) };
+    let Some(links) = query_links(&mut app.session, app.preferences.update_changed_links) else { return };
+    let now = stamps_from(&app.session, &links);
+    let stale = if now.is_empty() { Vec::new() } else { changed_from(&links) };
     for (c, s) in now {
         if !app.docs.link_stamps.iter().any(|(k, _)| *k == c) {
             app.docs.link_stamps.push((c, if stale.contains(&c) { None } else { s }));
@@ -316,11 +314,12 @@ pub(crate) fn update_changed(app: &mut SolveApp) {
     if app.docs.keep_saved_links_on_open {
         return;
     }
-    let now = disk_stamps(app);
+    let links = query_links(&mut app.session, app.preferences.update_changed_links);
+    let now = links.as_ref().map(|l| stamps_from(&app.session, l)).unwrap_or_default();
     // Links met here for the first time: those whose files changed since the design last read
     // them (#9739) are read again too.
     let first: Vec<u64> = now.iter().map(|(c, _)| *c).filter(|c| !app.docs.link_stamps.iter().any(|(k, _)| k == c)).collect();
-    let stale = if first.is_empty() { Vec::new() } else { changed_since_read(&mut app.session) };
+    let stale = if first.is_empty() { Vec::new() } else { links.as_ref().map(changed_from).unwrap_or_default() };
     // Only links inside the design's own folder, or in a folder the user allowed linked files from
     // (`linked_file_folders`), are read unasked, when the design is met or when their files change
     // later: a design received from someone else names what it likes as "changed since last read",
@@ -328,12 +327,13 @@ pub(crate) fn update_changed(app: &mut SolveApp) {
     // others the user is asked whether to load them (`link_folders_prompt`); after Not now they stay
     // out of date until their folder is allowed, and Update Links reads them anyway.
     let design = app.session.path.clone();
+    let design_folder = DesignFolder::of(design.as_deref());
     let outside: Vec<u64> = now
         .iter()
         .map(|(c, _)| *c)
-        .filter(|c| !app.session.doc.links.get(c).is_some_and(|l| inside_design_folder(design.as_deref(), &l.path)))
+        .filter(|c| !app.session.doc.links.get(c).is_some_and(|l| design_folder.as_ref().is_some_and(|f| f.contains(&l.path))))
         .collect();
-    let files = if outside.is_empty() { Vec::new() } else { read_files(&mut app.session) };
+    let files = if outside.is_empty() { Vec::new() } else { links.as_ref().map(files_from).unwrap_or_default() };
     let mut allowed: Vec<u64> = Vec::new();
     let mut ask: Vec<(u64, String)> = Vec::new();
     for &c in &outside {
@@ -467,32 +467,39 @@ fn lexical(p: &Path) -> PathBuf {
     out
 }
 
+/// The folder a saved design lives in, with its lexical absolute path computed once and its
+/// canonical path resolved at most once across all links of the design.
+struct DesignFolder {
+    dir: PathBuf,
+    real: std::cell::OnceCell<Option<PathBuf>>,
+}
+
+impl DesignFolder {
+    fn of(design: Option<&str>) -> Option<Self> {
+        let dir = design.and_then(|d| Path::new(d).parent()).filter(|d| !d.as_os_str().is_empty())?;
+        let dir = lexical(&std::path::absolute(dir).ok()?);
+        Some(Self { dir, real: std::cell::OnceCell::new() })
+    }
+
+    /// Whether `link` names a file inside this folder or below it, judged from the link's text
+    /// (`..` is followed, the link itself is not asked of the disk). Counts both the folder as the
+    /// design's path names it and as the disk resolves it (for symlinked folders).
+    fn contains(&self, link: &str) -> bool {
+        let target = lexical(&self.dir.join(link));
+        if target.starts_with(&self.dir) {
+            return true;
+        }
+        let real = self.real.get_or_init(|| std::fs::canonicalize(&self.dir).ok());
+        real.as_ref().is_some_and(|real| target.starts_with(real))
+    }
+}
+
 /// Whether `link`, as the design saved at `design` keeps it, names a file in the design's own
 /// folder or below it, judged from the link's text (`..` is followed, the link itself is not
-/// asked of the disk). The folder counts both as the design's path names it and as the disk
-/// resolves it: a link is kept with its symlinks resolved, so a design opened through a symlink
-/// (`/var` → `/private/var` on macOS, a linked home folder) still finds its own links inside.
-/// An unsaved design has no folder.
+/// asked of the disk). An unsaved design has no folder.
+#[cfg(test)]
 fn inside_design_folder(design: Option<&str>, link: &str) -> bool {
-    use std::path::{Component, Path, PathBuf};
-    let Some(dir) = design.and_then(|d| Path::new(d).parent()).filter(|d| !d.as_os_str().is_empty()) else { return false };
-    let lexical = |p: &Path| {
-        let mut out = PathBuf::new();
-        for c in p.components() {
-            match c {
-                Component::ParentDir => {
-                    out.pop();
-                }
-                Component::CurDir => {}
-                c => out.push(c),
-            }
-        }
-        out
-    };
-    let Ok(dir) = std::path::absolute(dir) else { return false };
-    let dir = lexical(&dir);
-    let target = lexical(&dir.join(link));
-    target.starts_with(&dir) || std::fs::canonicalize(&dir).is_ok_and(|real| target.starts_with(real))
+    DesignFolder::of(design).is_some_and(|folder| folder.contains(link))
 }
 
 /// Whether `folder` is `allowed` or below it. Windows paths compare without case, as Windows does,
@@ -2015,5 +2022,40 @@ mod tests {
         settle(&mut app);
         assert!((volume(&app) - 3000.0).abs() < 1e-6);
         let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn note_unread_and_update_changed_query_component_links_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (root, case, folder) = outside_link("single-query");
+        let mut opened = Session::default();
+        opened.execute("doc.open", &json!({"path": &case})).unwrap();
+        let mut app = SolveApp::new(opened, Default::default());
+        let link_queries = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&link_queries);
+        app.session.set_command_check(Some(Arc::new(move |id, _, _| {
+            if id == "component.links" {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        })));
+        app.docs.link_stamps.clear();
+
+        note_unread(&mut app);
+        assert_eq!(link_queries.swap(0, Ordering::Relaxed), 1, "note_unread must execute component.links at most once");
+        assert_eq!(app.docs.link_stamps.len(), 1);
+        assert_eq!(app.docs.link_stamps[0].1, None, "stale link recorded as unread");
+
+        app.docs.link_stamps.clear();
+        update_changed(&mut app);
+        assert_eq!(
+            link_queries.swap(0, Ordering::Relaxed),
+            1,
+            "update_changed must execute component.links at most once even with first-seen outside links"
+        );
+        let prompt = app.link_folders_prompt.first().cloned().expect("outside stale link asks once");
+        assert_eq!(prompt.folders, std::slice::from_ref(&folder));
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

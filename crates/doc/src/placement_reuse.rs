@@ -1071,6 +1071,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         kernel: _,
         // Weld graphics do not feed feature evaluation.
         welds: _,
+        bend_notes: _,
     } = a;
     (Arc::ptr_eq(render, &b.render) || *render == b.render)
         && *format == b.format

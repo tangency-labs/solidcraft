@@ -32,8 +32,6 @@
 //!
 //! Input is hostile: orders are capped at [`MAX_CONTINUITY`], and every evaluation is checked.
 
-#[cfg(test)]
-use crate::prelude::*;
 pub use cad_nurbs::form_fill::linkage::{Jet, MAX_CONTINUITY, Target};
 use cad_values::Vec3;
 use solidcraft_kernel_services::brep::eval::SurfaceEval;

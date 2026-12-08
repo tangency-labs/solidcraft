@@ -260,7 +260,7 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     let slowest: Vec<PairTime> = timed.into_iter().take(SLOWEST).map(|t| t.1).collect();
     // A threaded part in a tapped hole of its own thread is told apart (and left out when asked).
     let mut thread_engagements = Vec::new();
-    let hits = super::thread_engagement::ThreadIndex::new(&st.threads).sift(
+    let hits = super::thread_engagement::ThreadIndex::new(&st).sift(
         hits,
         |h| (h.overlap.a.as_str(), h.overlap.b.as_str()),
         ignore_engaged,

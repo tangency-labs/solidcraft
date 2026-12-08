@@ -103,6 +103,7 @@ use crate::nurbs::crv_basic::Curve as NurbCurve;
 use crate::nurbs::crv_fit::p1::{interp_given_params, interp_knot_vector};
 use crate::nurbs::knots::{KnotVector, Side};
 use crate::nurbs::math::{CPoint, NOW};
+use crate::query::distance_bound::BezierPatches;
 use crate::sweep::api_surfaces::{create_skin_primitive, SkinPrimitive};
 use crate::sweep::stations::{apply, rail_crossing, rail_frame, Map, RailFit};
 
@@ -1723,6 +1724,9 @@ fn certify(
                 .and_then(|face| face.surface.as_ref())
         })
         .collect();
+    // each surface's Bézier patches, decomposed on its first span and kept for every span and
+    // rail after it (#25084: decomposing the whole skin for each span cost more than the bounds)
+    let mut patches: Vec<Option<BezierPatches>> = vec![None; surfaces.len()];
     for (r, rail) in rails.iter().enumerate() {
         let nurb = Plain::of(rail)?.nurb()?;
         // each wire's rail point found on every skin surface: (surface, parameters, distance)
@@ -1763,10 +1767,20 @@ fn certify(
             let (si, uva, uvb, _) =
                 pick.ok_or_else(|| unsupported("a rail point with no foot on the loft"))?;
             let surf = surfaces.get(si).ok_or_else(|| invalid("a skin surface"))?;
+            let slot = patches
+                .get_mut(si)
+                .ok_or_else(|| invalid("a skin surface"))?;
+            if slot.is_none() {
+                *slot = Some(BezierPatches::of(k, surf)?);
+            }
+            let patches = slot
+                .as_ref()
+                .ok_or_else(|| invalid("a skin surface's patches"))?;
             let spans = certificate::RailSpans::about(&nurb, qa)?;
             let bound = certificate::span_bound(
                 k,
                 surf,
+                patches,
                 rail,
                 &spans,
                 qa,

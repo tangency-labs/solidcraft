@@ -22,6 +22,7 @@ use solidcraft_geom::Vec3Geom as _;
 
 use super::remove_history::{Frozen, FrozenPayload, freeze, moved};
 use crate::{Session, Snapshot};
+use std::sync::{Arc, Condvar, Mutex};
 
 /// The undo step's label: Undo gives the rebuilt bodies back.
 const LABEL: &str = "Keep Saved Model";
@@ -618,6 +619,240 @@ fn keep_body(doc: &mut Document, body: &ModelBody, still_built: bool, frozen: &F
     map.retain(|_, new| new.is_some());
     *doc = next;
     Ok(Kept { index: 0, body: body.name.clone(), why: String::new(), base: base_name, base_id: base, map })
+}
+
+/// The rebuild of a design that opened as another build's saved model ([`Session::recheck`]):
+/// the design is the user's to look at and edit at once, while this build evaluates it on a
+/// thread of its own and compares it there, body by body, with what the design shows (the exact
+/// comparison takes seconds on a large design). When it ends the window takes it
+/// ([`Session::settle_recheck`]): the design's model becomes this build's, and a body that came
+/// out differently is kept as it was saved, as an open that rebuilt first keeps it
+/// ([`keep_saved_model`]), saying which. Shared with the session's copies, so a save on a copy
+/// waits for it and saves this build's model.
+pub struct Recheck {
+    /// The design the rebuild evaluates.
+    doc: Arc<Document>,
+    progress: Arc<solidcraft_doc::progress::Progress>,
+    /// The rebuild once it ended (`Some(None)` when it was cut short), with the bodies of it that
+    /// differ from what the design showed (name, feature, how), and its end's signal.
+    done: Arc<(Mutex<Option<Option<Rebuilt>>>, Condvar)>,
+    /// Called once, on the rebuild's thread, when it ends: the window asks for a frame.
+    on_end: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    /// The rebuild until it starts ([`Session::begin_recheck`]): the window starts it once it
+    /// is idle, so it never competes with what the user does first.
+    waiting: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+/// Whether the design `now` is another one than `rebuilt` for the rebuild: anything but its name
+/// (which a save gives it) differs.
+fn edited(rebuilt: &Document, now: &Document) -> bool {
+    if rebuilt.name == now.name {
+        return rebuilt != now;
+    }
+    let mut renamed = rebuilt.clone();
+    renamed.name.clone_from(&now.name);
+    renamed != *now
+}
+
+/// A rebuild and the bodies of it that differ from what the design showed: name, the feature
+/// that made it, and how. Against a saved model, the design with the bodies that differ kept as
+/// saved ([`keep_saved_model`]), worked out on the rebuild's thread: the design, its model and
+/// what to say.
+#[derive(Clone)]
+struct Rebuilt {
+    model: solidcraft_doc::Model,
+    differs: Vec<(String, u64, String)>,
+    kept: Option<(Document, solidcraft_doc::Model, Vec<String>)>,
+}
+
+impl Drop for Recheck {
+    /// A rebuild nobody takes any more stops at its next feature.
+    fn drop(&mut self) {
+        self.progress.cancel();
+    }
+}
+
+impl Recheck {
+    /// A rebuild of `doc` under `validation`, compared with `shown`, what the design shows: for a
+    /// design whose model is `saved` (another build's), or `None` for one edited since it opened
+    /// or a model this machine kept. It starts when [`Session::begin_recheck`] says (a save that
+    /// waits for it starts it too).
+    pub(crate) fn start(
+        doc: Arc<Document>,
+        saved: Option<SavedModel>,
+        shown: Arc<ModelState>,
+        validation: solidcraft_kernel::Validation,
+    ) -> Option<Arc<Recheck>> {
+        let progress = Arc::new(solidcraft_doc::progress::Progress::default());
+        let done: Arc<(Mutex<Option<Option<Rebuilt>>>, Condvar)> = Default::default();
+        let on_end: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> = Default::default();
+        let (watched, design, ended, slot, against) = (progress.clone(), doc.clone(), on_end.clone(), done.clone(), saved);
+        let rebuild = move || {
+            solidcraft_io::vfs::install_checks();
+            let mut model = solidcraft_doc::Model::new();
+            model.set_validation(validation);
+            solidcraft_doc::progress::watch(watched.clone(), || model.evaluate_shared(&design));
+            // A cancelled rebuild may have been cut short: it is never taken.
+            let rebuilt = (!watched.is_cancelled()).then(|| {
+                let differs: Vec<(String, u64, String)> = differing(&shown, &model.state())
+                    .into_iter()
+                    .map(|(body, why, _)| (body.name.clone(), body.feature, why.unwrap_or_default()))
+                    .collect();
+                // The bodies that differ are kept as saved here, not on the window's thread: the
+                // comparison, freezing each body and evaluating the features that keep it take
+                // seconds on a large design.
+                let kept = against.as_ref().filter(|_| !differs.is_empty()).map(|saved| {
+                    let mut on = Session::with_model(design.clone(), solidcraft_doc::Visibility::default(), model.clone());
+                    let said = solidcraft_doc::progress::watch(watched.clone(), || keep_saved_model(&mut on, saved));
+                    ((*on.doc).clone(), on.model, said)
+                });
+                Rebuilt { model, differs, kept }
+            });
+            let rebuilt = rebuilt.filter(|_| !watched.is_cancelled());
+            if let Ok(mut done) = slot.0.lock() {
+                *done = Some(rebuilt);
+            }
+            slot.1.notify_all();
+            if let Some(wake) = ended.lock().ok().and_then(|f| f.clone()) {
+                wake();
+            }
+        };
+        let failed = done.clone();
+        let spawn = move || {
+            if let Err(e) = std::thread::Builder::new().name("open-rebuild".into()).spawn(rebuild) {
+                log::info!("the design is not rebuilt beside the window: {e}");
+                // Nothing to wait for: the design keeps the model it shows.
+                if let Ok(mut done) = failed.0.lock() {
+                    *done = Some(None);
+                }
+                failed.1.notify_all();
+            }
+        };
+        let waiting: Box<dyn FnOnce() + Send> = Box::new(spawn);
+        Some(Arc::new(Recheck { doc, progress, done, on_end, waiting: Mutex::new(Some(waiting)) }))
+    }
+
+    /// Start the rebuild, once.
+    fn begin(&self) {
+        if let Some(spawn) = self.waiting.lock().ok().and_then(|mut w| w.take()) {
+            spawn();
+        }
+    }
+
+    /// Whether the rebuild has started.
+    fn begun(&self) -> bool {
+        self.waiting.lock().map(|w| w.is_none()).unwrap_or(true)
+    }
+
+    /// The rebuild: `None` while it runs (with `wait`, waiting for it to end first), `Some(None)`
+    /// when it was cut short.
+    fn rebuilt(&self, wait: bool) -> Option<Option<Rebuilt>> {
+        let (slot, ended) = &*self.done;
+        let mut done = slot.lock().ok()?;
+        while wait && done.is_none() {
+            done = ended.wait(done).ok()?;
+        }
+        done.as_ref().map(Clone::clone)
+    }
+}
+
+impl Session {
+    /// Whether this design opened as another build's saved model and is being rebuilt beside
+    /// the window ([`Session::settle_recheck`]).
+    pub fn rechecking(&self) -> bool {
+        self.recheck.is_some()
+    }
+
+    /// Start the rebuild beside the window ([`Session::settle_recheck`]), if it has not started:
+    /// for the window once it is idle.
+    pub fn begin_recheck(&self) {
+        if let Some(recheck) = &self.recheck {
+            recheck.begin();
+        }
+    }
+
+    /// Whether a rebuild is waiting for the window to be idle before it starts.
+    pub fn recheck_waiting(&self) -> bool {
+        self.recheck.as_ref().is_some_and(|r| !r.begun())
+    }
+
+    /// Call `wake` when the rebuild ends, so the window takes it. Set before
+    /// [`Session::settle_recheck`] looks: a rebuild that ends between the two still wakes it.
+    pub fn on_recheck_end(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        let Some(recheck) = &self.recheck else { return };
+        if let Ok(mut slot) = recheck.on_end.lock() {
+            *slot = Some(wake);
+        }
+    }
+
+    /// Take the rebuild of a design that opened as another build's saved model, once it has
+    /// ended (with `wait`, waiting for it): the design's model becomes this build's, and what
+    /// came out differently is said, per body and the feature that made it. Against the saved
+    /// model, a body that differs is kept as it was saved, as an open that rebuilt first keeps it
+    /// ([`keep_saved_model`]). A design edited meanwhile is rebuilt again as it is now, beside
+    /// the window, and compared with what it shows then. Nothing during a live edit or an open
+    /// sketch, which a refresh would end (a later call does it). Returns what to say: empty when
+    /// nothing differed or nothing was taken. Taking a rebuild that matches costs the window
+    /// only a refresh that reuses every result.
+    pub fn settle_recheck(&mut self, wait: bool) -> Vec<String> {
+        let Some(recheck) = self.recheck.take() else { return Vec::new() };
+        if self.live_links.is_some() || self.active_sketch.is_some() || self.provisional {
+            self.recheck = Some(recheck);
+            return Vec::new();
+        }
+        if wait {
+            recheck.begin();
+        }
+        let Rebuilt { model: mut rebuilt, differs, kept } = match recheck.rebuilt(wait) {
+            None => {
+                self.recheck = Some(recheck);
+                return Vec::new();
+            }
+            Some(None) => return Vec::new(),
+            Some(Some(rebuilt)) => rebuilt,
+        };
+        // Any change to the design meanwhile (a feature, a parameter, the timeline marker, a link)
+        // can change what it builds, and the design the bodies were kept in is the one rebuilt.
+        if !Arc::ptr_eq(&recheck.doc, &self.doc) && edited(&recheck.doc, &self.doc) {
+            // Edited meanwhile: rebuilt again as it is now, compared with what it shows then.
+            self.recheck = Recheck::start(self.doc.clone(), None, self.model.state(), self.validation());
+            return if wait { self.settle_recheck(true) } else { Vec::new() };
+        }
+        if let Some((mut doc, mut model, said)) = kept {
+            // Named after the file a save gave it meanwhile, as the design is now.
+            doc.name.clone_from(&self.doc.name);
+            // The bodies that differ, kept as saved on the rebuild's thread: one undo step that
+            // gives the rebuilt bodies back, and a design that is another one for plugins.
+            let changed = doc != *self.doc;
+            let before = Snapshot::of(self, LABEL);
+            if changed {
+                self.set_doc(doc);
+                self.commit_design_token();
+            }
+            model.set_validation(self.validation());
+            model.evaluate_shared(&self.doc);
+            self.model = model;
+            self.refresh();
+            if changed {
+                self.undo.push(before);
+                self.trim_undo_history();
+            }
+            return said;
+        }
+        // The rebuild's results become the model's (on the design as it is now: every result is
+        // reused).
+        rebuilt.set_validation(self.validation());
+        rebuilt.evaluate_shared(&self.doc);
+        self.model = rebuilt;
+        self.refresh();
+        differs
+            .into_iter()
+            .map(|(body, feature, why)| {
+                let feature = self.doc.feature(feature).map_or_else(|| format!("F{feature}"), |f| f.name.clone());
+                format!("{body} ({feature}) came out differently when this version of SolidCraft rebuilt the design ({why}): it is shown as rebuilt")
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]

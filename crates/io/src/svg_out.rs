@@ -38,8 +38,10 @@ pub enum SvgShape<'a> {
         /// Where the arc ends.
         b: Vec2,
     },
-    /// Connected straight pieces, open (a free-form curve sampled).
-    Polyline(Vec<Vec2>),
+    /// One curve's exact pieces end to end (a spline, a conic or an ellipse), closed with `Z`
+    /// when it ends where it starts. Cubic pieces are written as SVG cubics and parabolas as
+    /// quadratics; the rest (elliptic and hyperbolic conics, Béziers above cubic) as lines.
+    Curve(Vec<Seg2>),
     /// A closed profile: the outline and the holes cut out of it.
     Region {
         /// The outline.
@@ -91,7 +93,11 @@ impl Bounds {
     }
 
     fn add_loop(&mut self, lp: &Loop2) {
-        for s in &lp.segs {
+        self.add_segs(&lp.segs);
+    }
+
+    fn add_segs(&mut self, segs: &[Seg2]) {
+        for s in segs {
             match *s {
                 Seg2::Line { a, b } => {
                     self.add(a);
@@ -151,44 +157,57 @@ impl Page {
 
     /// One closed loop as sub-path data.
     fn loop_d(&self, lp: &Loop2) -> String {
-        let mut d = String::new();
-        let mut first = true;
-        for s in &lp.segs {
-            let start = match *s {
-                Seg2::Line { a, .. } => a,
-                Seg2::Arc { center, radius, start, .. } => center + Vec2::from_angle(start) * radius,
-                _ => s.polyline(FLATTEN_TOL).first().copied().unwrap_or_default(),
-            };
-            if first {
-                let _ = write!(d, "M{}", self.xy(start));
-                first = false;
-            }
-            match *s {
-                Seg2::Line { b, .. } => {
-                    let _ = write!(d, "L{}", self.xy(b));
-                }
-                Seg2::Arc { center, radius, start, sweep } => {
-                    if (sweep.abs() - TAU).abs() < 1e-9 {
-                        // A full circle is two half turns: SVG cannot draw one from a point to itself.
-                        let way = if sweep >= 0.0 { PI } else { -PI };
-                        let mid = center + Vec2::from_angle(start + way) * radius;
-                        let _ = write!(d, "{}{}", self.arc_to(radius, way, mid), self.arc_to(radius, way, start_point(center, radius, start)));
-                    } else {
-                        let end = center + Vec2::from_angle(start + sweep) * radius;
-                        let _ = write!(d, "{}", self.arc_to(radius, sweep, end));
-                    }
-                }
-                _ => {
-                    for p in s.polyline(FLATTEN_TOL).into_iter().skip(1) {
-                        let _ = write!(d, "L{}", self.xy(p));
-                    }
-                }
-            }
-        }
+        let mut d = self.segs_d(&lp.segs);
         if !d.is_empty() {
             d.push('Z');
         }
         d
+    }
+
+    /// Pieces end to end as sub-path data: a move to the first piece's start, then each piece.
+    fn segs_d(&self, segs: &[Seg2]) -> String {
+        let mut d = String::new();
+        if let Some(first) = segs.first() {
+            let _ = write!(d, "M{}", self.xy(first.start()));
+        }
+        for s in segs {
+            self.piece_d(s, &mut d);
+        }
+        d
+    }
+
+    /// One piece from its start (where the path already is) to its end, exactly where SVG has a
+    /// form for it: lines, circular arcs, cubics (`C`) and parabolas (`Q`).
+    fn piece_d(&self, s: &Seg2, d: &mut String) {
+        match *s {
+            Seg2::Line { b, .. } => {
+                let _ = write!(d, "L{}", self.xy(b));
+            }
+            Seg2::Arc { center, radius, start, sweep } => {
+                if (sweep.abs() - TAU).abs() < 1e-9 {
+                    // A full circle is two half turns: SVG cannot draw one from a point to itself.
+                    let way = if sweep >= 0.0 { PI } else { -PI };
+                    let mid = center + Vec2::from_angle(start + way) * radius;
+                    let _ = write!(d, "{}{}", self.arc_to(radius, way, mid), self.arc_to(radius, way, start_point(center, radius, start)));
+                } else {
+                    let end = center + Vec2::from_angle(start + sweep) * radius;
+                    let _ = write!(d, "{}", self.arc_to(radius, sweep, end));
+                }
+            }
+            Seg2::Cubic { p1, p2, p3, .. } => {
+                let _ = write!(d, "C{} {} {}", self.xy(p1), self.xy(p2), self.xy(p3));
+            }
+            Seg2::Conic { apex, b, w: 1.0, .. } => {
+                let _ = write!(d, "Q{} {}", self.xy(apex), self.xy(b));
+            }
+            // SVG has no rational curves: an elliptic or hyperbolic conic and a Bézier above cubic
+            // stay sampled (the kernel has no conic-to-SVG-arc route yet).
+            _ => {
+                for p in s.polyline(FLATTEN_TOL).into_iter().skip(1) {
+                    let _ = write!(d, "L{}", self.xy(p));
+                }
+            }
+        }
     }
 }
 
@@ -215,7 +234,7 @@ pub fn write_svg(shapes: &[SvgShape<'_>], unit: &str, per_mm: f64) -> Result<Str
                 let (start, sweep) = arc_angles(*c, *a, *end);
                 b.add_arc(*c, c.dist(*a), start, sweep);
             }
-            SvgShape::Polyline(points) => points.iter().for_each(|p| b.add(*p)),
+            SvgShape::Curve(segs) => b.add_segs(segs),
             SvgShape::Region { outer, holes } => {
                 b.add_loop(outer);
                 holes.iter().for_each(|h| b.add_loop(h));
@@ -267,13 +286,14 @@ pub fn write_svg(shapes: &[SvgShape<'_>], unit: &str, per_mm: f64) -> Result<Str
                     let _ = writeln!(out, "<path d=\"M{}{}\"/>", page.xy(*a), page.arc_to(r, sweep, *c + Vec2::from_angle(start + sweep) * r));
                 }
             }
-            SvgShape::Polyline(points) => {
-                let mut it = points.iter();
-                if let Some(first) = it.next() {
-                    let mut d = format!("M{}", page.xy(*first));
-                    for p in it {
-                        let _ = write!(d, "L{}", page.xy(*p));
-                    }
+            SvgShape::Curve(segs) => {
+                let mut d = page.segs_d(segs);
+                let closed =
+                    segs.first().zip(segs.last()).is_some_and(|(first, last)| first.start().dist(last.end()) <= 1e-9 * (1.0 + first.start().len()));
+                if closed && !d.is_empty() {
+                    d.push('Z');
+                }
+                if !d.is_empty() {
                     let _ = writeln!(out, "<path d=\"{d}\"/>");
                 }
             }
@@ -367,5 +387,50 @@ mod tests {
         assert!(!geom.is_empty());
         let (min, max) = crate::svg_sheet(&svg).unwrap();
         assert!((max.x - min.x - 30.0).abs() < 1e-6 && (max.y - min.y - 20.0).abs() < 1e-6, "{min:?} {max:?}");
+    }
+
+    /// The path data of the one `<path>` in `svg`.
+    fn path_d(svg: &str) -> &str {
+        let start = svg.find(" d=\"").unwrap() + 4;
+        &svg[start..start + svg[start..].find('"').unwrap()]
+    }
+
+    /// The numbers after each `cmd` in path data.
+    fn commands(d: &str, cmd: char) -> Vec<Vec<f64>> {
+        d.split(cmd)
+            .skip(1)
+            .map(|rest| {
+                let end = rest.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(rest.len());
+                rest[..end].split_whitespace().map(|n| n.parse().unwrap()).collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_spline_piece_is_one_cubic_not_lines() {
+        let (p0, p1, p2, p3) = (Vec2::new(0.0, 0.0), Vec2::new(10.0, 20.0), Vec2::new(30.0, -20.0), Vec2::new(40.0, 0.0));
+        let svg = write_svg(&[SvgShape::Curve(vec![Seg2::Cubic { p0, p1, p2, p3 }])], "mm", 1.0).unwrap();
+        let d = path_d(&svg);
+        assert!(!d.contains('L') && !d.contains('Z'), "{d}");
+        let [c] = commands(d, 'C').try_into().unwrap();
+        // The page's origin is the drawing's lower left with Y down: x - left, top - y.
+        let (left, top) = (0.0, commands(d, 'M')[0][1]);
+        let page = |p: Vec2| [p.x - left, top - p.y];
+        let want: Vec<f64> = [p1, p2, p3].into_iter().flat_map(page).collect();
+        assert!(c.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-4), "{c:?} {want:?}");
+    }
+
+    #[test]
+    fn a_parabola_is_a_quadratic_and_an_other_conic_stays_lines() {
+        let (a, apex, b) = (Vec2::new(0.0, 0.0), Vec2::new(10.0, 10.0), Vec2::new(20.0, 0.0));
+        let svg = write_svg(&[SvgShape::Curve(vec![Seg2::Conic { a, apex, b, w: 1.0 }])], "mm", 1.0).unwrap();
+        let d = path_d(&svg);
+        assert_eq!(commands(d, 'Q').len(), 1, "{d}");
+        assert!(!d.contains('L'), "{d}");
+        // SVG has no rational curves.
+        for w in [0.5, 2.0] {
+            let svg = write_svg(&[SvgShape::Curve(vec![Seg2::Conic { a, apex, b, w }])], "mm", 1.0).unwrap();
+            assert!(commands(path_d(&svg), 'L').len() > 2, "{svg}");
+        }
     }
 }

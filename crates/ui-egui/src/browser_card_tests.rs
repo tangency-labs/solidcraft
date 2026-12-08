@@ -81,6 +81,24 @@ fn a_new_group_in_a_folder_with_nothing_in_it_yet_shows() {
     assert_eq!(items, 1, "the body went into the group");
 }
 
+/// #27732: New Group on a placed component's menu shows the group it makes. The placement's row
+/// starts closed, and its folder and groups fold under the placement's own key, so the placement,
+/// its Bodies folder and the new group open there.
+#[test]
+fn a_new_group_from_a_placements_menu_shows_under_that_placement() {
+    let (mut h, component, occurrence) = crate::test_support::component_box();
+    h.app.home.open = false;
+    h.settle();
+    let menu = crate::context_menu::items(&h.app, &Target::Occurrence { path: vec![occurrence] });
+    let organize = menu.iter().find(|i| i.label == "Organize").expect("a placement's menu has Organize");
+    let new_group = organize.children.iter().find(|i| i.id == "ui.newGroup").cloned().expect("one placement keeps New Group");
+    crate::context_menu::run_item(&mut h.app, &new_group, Pos2::ZERO);
+    h.settle();
+    let group = h.app.session.doc.browser_groups.first().map(|g| (g.component, g.folder.clone(), g.name.clone())).expect("New Group makes a group");
+    assert_eq!((group.0, group.1.as_str()), (component, "bodies"), "the group is for the component's bodies");
+    assert!(handle_at(&format!("row:{}", group.2)).is_some(), "the new group shows in the Browser: {:?}", crate::scenario::handles("row:"));
+}
+
 /// #10005: F2 on a group picked in the Browser opens its Rename box, as for other rows, and the
 /// typed name renames the group, at the top level and inside a component; a body selected
 /// alongside does not take the rename from the clicked group.

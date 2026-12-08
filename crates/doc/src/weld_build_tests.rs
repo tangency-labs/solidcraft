@@ -493,6 +493,57 @@ fn a_resistance_seam_builds_from_its_record() {
     same_moved(&build(false), &build(true), "seam");
 }
 
+/// T353: a resistance seam's nugget is saved with it: `marks_ball` adds the nugget to the six
+/// marks, `ball` draws it alone, and its depth follows `nugget_depth` (a deeper nugget is larger).
+#[test]
+fn a_resistance_seam_s_nugget_builds_from_its_record() {
+    let [lower, upper] = sheets(false);
+    let parts = [("lower", &lower), ("upper", &upper)];
+    let top = face_at(&upper, UP, SEAM[0]);
+    let build = |look: &str, depth: Option<f64>| {
+        let picks = SEAM.iter().map(|&p| face("upper", top, p)).collect();
+        let area = vec![face("lower", face_at(&lower, UP, [0.0; 3]), [0.0; 3])];
+        let s = saved("seam", &[("w", 5.0)], vec![("line", picks), ("area", area)], |s| {
+            s.spot_look = look.into();
+            s.nugget_depth = depth;
+        });
+        built(&s, &parts)
+    };
+    assert_eq!(build("marks", None).len(), 6);
+    assert_eq!(build("marks_ball", None).len(), 7);
+    let (half, deeper) = (build("ball", None), build("ball", Some(0.8)));
+    let ([half], [deeper]) = (&half[..], &deeper[..]) else { panic!("the nugget alone is one body") };
+    let volume = |b: &Body| b.volume_at(1e-9).unwrap();
+    assert!(volume(deeper) > volume(half), "{} <= {}", volume(deeper), volume(half));
+}
+
+/// T343: a resistance seam picked along the outside of two lapped cylinder shells builds from its
+/// record on the curved faces: three mark zones on each outer face.
+#[test]
+fn a_resistance_seam_on_curved_sheets_builds_from_its_record() {
+    let shell = |ri: f64, ro: f64| {
+        let l = |a: [f64; 3], b: [f64; 3]| Curve::Line { start: a, end: b };
+        let p = [
+            l([ri, 0.0, -15.0], [ro, 0.0, -15.0]),
+            l([ro, 0.0, -15.0], [ro, 0.0, 15.0]),
+            l([ro, 0.0, 15.0], [ri, 0.0, 15.0]),
+            l([ri, 0.0, 15.0], [ri, 0.0, -15.0]),
+        ];
+        profiles::revolve_curves(&p, [0.0; 3], UP, 1.0, true, None).unwrap()
+    };
+    let (lower, upper) = (shell(50.0, 51.5), shell(51.5, 52.5));
+    let on = |r: f64, z: f64| [r * 0.5f64.cos(), r * 0.5f64.sin(), z];
+    let hit = |b: &Body, p: [f64; 3]| {
+        let out = on(1.0, 0.0);
+        b.face_hits_by_ray([p[0] + 5.0 * out[0], p[1] + 5.0 * out[1], p[2]], out.map(|v| -v)).unwrap()[0].face
+    };
+    let top = hit(&upper, on(52.5, 0.0));
+    let picks = [on(52.5, -10.0), on(52.5, 10.0)].iter().map(|&p| face("upper", top, p)).collect();
+    let area = vec![face("lower", hit(&lower, on(51.5, 0.0)), on(51.5, 0.0))];
+    let s = saved("seam", &[("w", 5.0)], vec![("line", picks), ("area", area)], |_| {});
+    assert_eq!(built(&s, &[("lower", &lower), ("upper", &upper)]).len(), 6);
+}
+
 #[test]
 fn a_fusion_seam_builds_from_its_record() {
     let build = |there| on_sheets("seam", Some("52"), &[("w", 3.0)], "line", &SEAM, there);
@@ -900,4 +951,17 @@ fn a_plug_weld_from_its_wall_alone_takes_the_part_down_its_hole_not_the_part_nea
     let built = build_weld(&s, &[("top", &top), ("beside", &beside), ("below", &below)]).unwrap();
     assert_eq!(built.bodies.len(), 1);
     assert!(matches!(built.notices[..], [WeldNotice::PlugGap { gap }] if (gap - 1.5).abs() < 1e-6), "{:?}", built.notices);
+}
+
+/// T353: a resistance seam on two lapped sheets, built from its record with no process picked,
+/// is marked on both outer faces: the upper sheet's top and the lower sheet's underside.
+#[test]
+fn a_resistance_seam_is_marked_on_both_outer_faces() {
+    use solidcraft_kernel::PointClass;
+    let bodies = on_sheets("seam", None, &[("w", 5.0)], "line", &SEAM, false);
+    // the marks are 0.006 w = 0.03 thick; probe half that off each outer face, under the path
+    for (p, what) in [([-5.0, 0.0, 2.5 + 0.015], "on the top"), ([-5.0, 0.0, -0.015], "under the lower sheet")] {
+        let hit = bodies.iter().any(|b| b.classify_point(p.into()).unwrap() == PointClass::Inside);
+        assert!(hit, "no seam mark {what} at {p:?}");
+    }
 }

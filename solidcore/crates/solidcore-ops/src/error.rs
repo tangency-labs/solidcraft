@@ -502,6 +502,11 @@ pub enum Error {
         /// rails', which `least` passes only), and the kernel's fill is the corner (no other
         /// patch replaces it).
         builds: bool,
+        /// Where the rails (contact lines) of the rounds beside the corner's edges cross
+        /// them, the farthest from the vertex, when that test refused the setback asked (the
+        /// kernel's `SetbackTooShortWhy::RailsCross`); `None` where the fill's test refused
+        /// it. A setback must reach past it; `least` is this crossing then.
+        rails_cross: Option<f64>,
     },
     /// A corner's setback that does not fit on its edges, or on its rounds where a far
     /// corner cuts one (the kernel's `BlendRefusal::SetbackTooLong`): one below `largest`
@@ -1721,6 +1726,7 @@ fn typed(e: SolidError) -> Error {
     use solidcore::error::mass::MassFailure;
     use solidcore::error::{SM_ERR, SM_ERR_NOT_CONVERGING};
     if let Some(d) = e.datum_failure() {
+        use crate::datum::DatumRefusalExt as _;
         return Error::Datum(crate::datum::DatumRefusal::of_kernel(d));
     }
     if let Some(d) = e.develop_failure() {

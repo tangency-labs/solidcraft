@@ -321,3 +321,34 @@ fn compact_offset_follows_a_live_drag_of_its_source() {
     run(&mut s, "sketch.drag_end", json!({}));
     follows(&s, sketch, &output);
 }
+
+#[test]
+fn offset_guard_unfix_refuses_offset_pinned_point_until_broken() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let sketch = s.active_sketch.unwrap();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-20, -12], "p1": [20, 12]}));
+    let off = run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 5, "side": [0, 25]}));
+    let out_curve = off["curves"][0].as_str().unwrap().to_string();
+    let sk = solved(&s, sketch);
+    let CurveKind::Line { a, .. } = sk.curves[sk.curve_index(&out_curve).unwrap()].kind else { panic!("offset line") };
+    let pt_id = sk.points[a].id.clone();
+    assert_eq!(sk.offset_pinned_point_curve(a), Some(out_curve.as_str()));
+
+    // Both explicit unfix and toggle Fix/Unfix refuse atomically with guidance to break the offset.
+    let err = refuses_atomically(&mut s, "sketch.constraint.fix", json!({"entities": [pt_id.as_str()], "fixed": false}));
+    assert!(err.contains("Break Offset Association"), "{err}");
+    let toggle_err = refuses_atomically(&mut s, "sketch.constraint.fix", json!({"entities": [pt_id.as_str()]}));
+    assert!(toggle_err.contains("Break Offset Association"), "{toggle_err}");
+
+    // Breaking the offset frees its points so Fix/Unfix and constraint deletion work normally.
+    run(&mut s, "sketch.offset.break", json!({"curve": out_curve.as_str()}));
+    let broken = solved(&s, sketch);
+    assert_eq!(broken.offset_pinned_point_curve(a), None);
+    assert!(!broken.points[a].fixed);
+    run(&mut s, "sketch.constraint.fix", json!({"entities": [pt_id.as_str()], "fixed": true}));
+    let fixed = solved(&s, sketch);
+    let fix_id = fixed.constraints.iter().find(|c| matches!(c.kind, solidcraft_sketch::ConstraintKind::Fix { p } if p == a)).unwrap().id.clone();
+    run(&mut s, "sketch.delete", json!({"entities": [fix_id.as_str()]}));
+    assert!(!solved(&s, sketch).point_locked(a));
+}

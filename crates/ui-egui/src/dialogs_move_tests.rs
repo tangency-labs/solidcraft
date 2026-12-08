@@ -4020,3 +4020,49 @@ fn empty_taps_leave_pattern_markers_available_for_selection() {
         assert_eq!(h.app.dialog.is_none(), source != Source::Mouse, "only a tap away from the pattern markers finishes");
     }
 }
+
+/// #28157: clearing X/Y/Z, RX/RY/RZ, or Angle in Move must treat the empty field as 0 instead of
+/// failing with `expression: empty expression`.
+#[test]
+fn clearing_move_fields_defaults_to_zero_without_error() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    let app = SolveApp::new(s, Services::default());
+
+    // Translate: cleared X and Z default to 0 mm while Y stays 15 mm.
+    let mut translate = move_dialog(TRANSLATE);
+    if let Kind::Move { x, y, z, .. } = &mut translate.kind {
+        x.clear();
+        *y = "15 mm".into();
+        z.clear();
+    }
+    let p = params(&app, &translate).expect("Translate with cleared X/Z must not error");
+    assert_eq!(p["translate"], json!(["0 mm", "15 mm", "0 mm"]));
+    assert_eq!(len(&app, "").unwrap(), 0.0);
+
+    // Free Move: cleared translation and rotation axes default to 0.
+    let mut free = move_dialog(FREE);
+    if let Kind::Move { x, y, z, rx, ry, rz, .. } = &mut free.kind {
+        x.clear();
+        *y = "5 mm".into();
+        z.clear();
+        rx.clear();
+        *ry = "30 deg".into();
+        rz.clear();
+    }
+    let steps = commands(&app, &free).expect("Free Move with cleared axes must not error");
+    assert_eq!(steps.len(), 1, "Free Move emits one combined solid.move step");
+    assert_eq!(steps[0].1["translate"], json!(["0 mm", "5 mm", "0 mm"]));
+    assert_eq!(steps[0].1["axis"], json!([0, 1, 0]));
+    assert_eq!(steps[0].1["angle"], json!("30 deg"));
+
+    // Rotate: cleared Angle defaults to 0 deg.
+    let mut rotate = move_dialog(ROTATE);
+    rotate.inputs[1].items = vec![Sel::Axis { name: "Z".into() }];
+    if let Kind::Move { angle, .. } = &mut rotate.kind {
+        angle.clear();
+    }
+    let p = params(&app, &rotate).expect("Rotate with cleared Angle must not error");
+    assert_eq!(p["angle"], json!("0 deg"));
+    assert_eq!(ang(&app, "").unwrap(), 0.0);
+}

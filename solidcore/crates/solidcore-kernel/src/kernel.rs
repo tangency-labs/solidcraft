@@ -312,6 +312,7 @@ pub struct WorkCounters {
     face_intersections: Cell<u64>,
     same_parameter_bisections: Cell<u64>,
     fitted_trim_bisections: Cell<u64>,
+    cone_net_residuals: Cell<u64>,
     band_face_solves: Cell<u64>,
     band_edge_solves: Cell<u64>,
     band_pairs_sampled: Cell<u64>,
@@ -750,6 +751,15 @@ impl WorkCounters {
         self.fitted_trim_bisections.get()
     }
 
+    /// Enclosures of a cone's (or cylinder's) net against the cone as it evaluates its points
+    /// (`query::curve_surface_gap::cone_residual::cone_net_residual_within`, the residual every
+    /// bound of a trim or curve on the face adds): the sweeps actually run, not the answers the
+    /// kernel's certificates gave back. Not the fork's (#21609).
+    #[must_use]
+    pub fn cone_net_residuals(&self) -> u64 {
+        self.cone_net_residuals.get()
+    }
+
     /// Intersections of a convex blend's section with a face of the part, run to learn whether
     /// the blend cuts the part or breaks through it
     /// (`blend::fillet_executive::session::band_cuts`). Not the fork's (#21434).
@@ -913,6 +923,7 @@ impl WorkCounters {
         self.face_intersections.set(0);
         self.same_parameter_bisections.set(0);
         self.fitted_trim_bisections.set(0);
+        self.cone_net_residuals.set(0);
         self.band_face_solves.set(0);
         self.band_edge_solves.set(0);
         self.band_pairs_sampled.set(0);
@@ -1049,6 +1060,12 @@ impl WorkCounters {
     pub(crate) fn add_fitted_trim_bisection(&self) {
         self.fitted_trim_bisections
             .set(self.fitted_trim_bisections.get().saturating_add(1));
+    }
+
+    /// Counts one enclosure of a cone's net against the cone that runs its sweep.
+    pub(crate) fn add_cone_net_residual(&self) {
+        self.cone_net_residuals
+            .set(self.cone_net_residuals.get().saturating_add(1));
     }
 
     /// Counts one edge or vertex asked whether it is a seam or a pole of a face.

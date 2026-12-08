@@ -134,8 +134,9 @@ use crate::topology::topology::Topology;
 use crate::topology::topology_traverser::Marks;
 use crate::topology::vertexuse as vu1;
 use crate::topology::{
-    vertex, Brep, BrepId, Edge, EdgeId, Edgeuse, EdgeuseId, EdgeuseOwner, FaceId, ObjectHandle,
-    RegionId, Shell, ShellId, Vertex, VertexId, Vertexuse, VertexuseId, VertexuseOwner,
+    vertex, Brep, BrepEdit, BrepId, Edge, EdgeId, Edgeuse, EdgeuseId, EdgeuseOwner, FaceId,
+    ObjectHandle, RegionId, Shell, ShellId, Vertex, VertexId, Vertexuse, VertexuseId,
+    VertexuseOwner,
 };
 
 const OP: &str = "topology::brep::p2";
@@ -1872,14 +1873,19 @@ fn edgeuse_region(b: &Brep, eu: EdgeuseId) -> Result<Option<RegionId>> {
 /// use; errors of the curve evaluations and sectoring; [`SolidError::InvalidInput`]
 /// where upstream dereferences null; [`SolidError::Unported`] from
 /// the sectoring callees.
-pub fn local_curve_sector(
+///
+/// A face hit is sectored from its (u, v) and only reads `b`; an edge's radial sectoring and
+/// a vertex's write through [`BrepEdit::edit`] (so under
+/// [`Brep::with_rollback_on_write`] they take the snapshot first).
+pub fn local_curve_sector<'e>(
     k: &Kernel,
-    b: &mut Brep,
+    b: impl Into<BrepEdit<'e>>,
     curve: &Curve,
     interval: &Extent1d,
     orientation: OrientType,
     hit: &PointClassification<EntityRef>,
 ) -> Result<Option<RegionId>> {
+    let mut b = b.into();
     // Do this thing by stepping off the curve end a little and finding
     // the closest face point.  Compute the normals of the found face
     // and see which one is toward the point.
@@ -1912,20 +1918,20 @@ pub fn local_curve_sector(
             // Just find the local sectoring of this one face.
             let uv_guess = hit.uv_param();
             let (_dist, region) =
-                p1::find_sector_of_face(k, b, f, Some(uv_guess), test_pnt, test_dir)?;
+                p1::find_sector_of_face(k, b.reborrow(), f, Some(uv_guess), test_pnt, test_dir)?;
             Ok(region)
         }
         (PointClassType::Edge, Some(EntityRef::Edge(e))) => {
             // when intersecting a wire - the region is just the wire's region
-            if edge::is_wire(b, e)? {
-                let eu = eu1::primary_edgeuse(b, e)?.ok_or(null_deref("edge without edge use"))?;
-                return edgeuse_region(b, eu);
+            if edge::is_wire(&b, e)? {
+                let eu = eu1::primary_edgeuse(&b, e)?.ok_or(null_deref("edge without edge use"))?;
+                return edgeuse_region(&b, eu);
             }
 
             // classify the curve against the radial sectors of the intersected edge
             let sector = edge::find_radial_sector_of_curve(
                 k,
-                b,
+                b.edit()?,
                 e,
                 hit.t_param(),
                 curve,
@@ -1938,15 +1944,15 @@ pub fn local_curve_sector(
                 .ok_or_else(|| SolidError::topology(OP, TopologyFailure::NoRadialSector))?;
 
             // region of point is region of classification sector
-            edgeuse_region(b, found)
+            edgeuse_region(&b, found)
         }
         (PointClassType::Vertex, Some(EntityRef::Vertex(v))) => {
             // when intersecting a shellVertex - the region is just the vertex's region
-            if vertex::is_shell_vertex(b, v)? {
+            if vertex::is_shell_vertex(&b, v)? {
                 let vu =
-                    vertex::primary_vertexuse(b, v)?.ok_or(null_deref("vertex without use"))?;
-                let s = vu1::shell(b, vu)?.ok_or(null_deref("vertex use without shell"))?;
-                return shell_region(b, s);
+                    vertex::primary_vertexuse(&b, v)?.ok_or(null_deref("vertex without use"))?;
+                let s = vu1::shell(&b, vu)?.ok_or(null_deref("vertex use without shell"))?;
+                return shell_region(&b, s);
             }
 
             // Find the local sectoring of all of the faces around
@@ -1955,10 +1961,10 @@ pub fn local_curve_sector(
             let mut votes: Vec<u64> = Vec::new();
 
             // for every vertexuse
-            for vu in vertex::vertexuses(b, v)? {
-                if vu1::is_edge_vertexuse(b, vu)? {
+            for vu in vertex::vertexuses(&b, v)? {
+                if vu1::is_edge_vertexuse(&b, vu)? {
                     // vertex connects to an edge
-                    let Some(eu) = vu1::edgeuse(b, vu)? else {
+                    let Some(eu) = vu1::edgeuse(&b, vu)? else {
                         continue;
                     };
 
@@ -1975,7 +1981,7 @@ pub fn local_curve_sector(
                     };
                     let sector = edge::find_radial_sector_of_curve(
                         k,
-                        b,
+                        b.edit()?,
                         e,
                         edge_t,
                         curve,
@@ -1986,20 +1992,20 @@ pub fn local_curve_sector(
                     let Some(found) = sector.radial_edgeuse else {
                         continue;
                     };
-                    let region = edgeuse_region(b, found)?;
+                    let region = edgeuse_region(&b, found)?;
                     p1::vote_for_region(&mut regions, &mut votes, region);
                 } else {
                     // when vertex DOES NOT connect to an edge
-                    if vu1::is_loop_vertexuse(b, vu)? {
+                    if vu1::is_loop_vertexuse(&b, vu)? {
                         // TestPnt can be classified against vertexuse->Face
-                        let fu = vu1::faceuse(b, vu)?
+                        let fu = vu1::faceuse(&b, vu)?
                             .ok_or(null_deref("vertex use without face use"))?;
                         let f = b
                             .faceuse(fu)?
                             .face
                             .ok_or(null_deref("face use without face"))?;
                         let (_dist, found) =
-                            p1::find_sector_of_face(k, b, f, None, test_pnt, test_dir)?;
+                            p1::find_sector_of_face(k, b.reborrow(), f, None, test_pnt, test_dir)?;
                         p1::vote_for_region(&mut regions, &mut votes, found);
                     } else {
                         return Err(SolidError::topology(
@@ -2165,33 +2171,85 @@ pub fn ray_fire(
         direction,
         ray_zone_tol_3d,
         answer_limit,
+        |mut b, point, options| {
+            let identity = crate::query::brep::BrepIdentity {
+                brep_id,
+                keys,
+                owner_of,
+            };
+            crate::query::brep::solve_mutable_brep_point(
+                k,
+                b.edit()?,
+                &identity,
+                cache,
+                point,
+                options,
+            )
+        },
+    )
+}
+
+/// [`ray_fire`] whose solve finds the face surface caches `faces` holds from earlier solves
+/// of `b` in the same state, and keeps those it makes for the next
+/// ([`crate::query::brep::solve_mutable_brep_point_kept`]; upstream's
+/// `smsurf_GetSurfaceCache` finds a face's cache an earlier ray fire made): the same answer,
+/// without each face's trimmed cache made again for each ray.
+///
+/// # Errors
+///
+/// As [`ray_fire`].
+#[allow(clippy::too_many_arguments)] // one upstream routine
+pub fn ray_fire_kept<'e>(
+    k: &Kernel,
+    b: impl Into<BrepEdit<'e>>,
+    brep_id: BrepId,
+    cache: &BrepCache,
+    faces: &crate::query::brep::KeptFaceCaches,
+    keys: &dyn Fn(CacheObject) -> ObjectRef,
+    owner_of: &dyn Fn(ObjectRef) -> Option<ObjectRef>,
+    start: Point3,
+    direction: Vec3,
+    ray_zone_tol_3d: f64,
+    answer_limit: Option<f64>,
+) -> Result<RayFireResult> {
+    ray_fire_with_solver(
+        k,
+        b,
+        start,
+        direction,
+        ray_zone_tol_3d,
+        answer_limit,
         |b, point, options| {
             let identity = crate::query::brep::BrepIdentity {
                 brep_id,
                 keys,
                 owner_of,
             };
-            crate::query::brep::solve_mutable_brep_point(k, b, &identity, cache, point, options)
+            crate::query::brep::solve_mutable_brep_point_kept(
+                k, b, &identity, cache, faces, point, options,
+            )
         },
     )
 }
 
 /// Shared numeric ray selection and sector classification; the caller supplies the
 /// solve's geometry access, including mutable lazy preparation when available.
-pub(crate) fn ray_fire_with_solver(
+pub(crate) fn ray_fire_with_solver<'e>(
     k: &Kernel,
-    b: &mut Brep,
+    b: impl Into<BrepEdit<'e>>,
     start: Point3,
     direction: Vec3,
     ray_zone_tol_3d: f64,
     answer_limit: Option<f64>,
     solve: impl FnOnce(
-        &mut Brep,
+        BrepEdit<'_>,
         Point3,
         TopologySolveOptions<'_>,
     ) -> Result<crate::geom::solution_array::SolutionArray<CacheObject>>,
 ) -> Result<RayFireResult> {
-    let bbox = qbrep::calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?;
+    let b = b.into();
+    // (the loose box, `tight` off: it only reads the B-rep)
+    let bbox = qbrep::calculate_bounding_box(k, &*b, BoundingBoxOptions::default())?;
     ray_fire_with_bbox_and_solver(
         k,
         b,
@@ -2204,20 +2262,21 @@ pub(crate) fn ray_fire_with_solver(
     )
 }
 
-pub(crate) fn ray_fire_with_bbox_and_solver(
+pub(crate) fn ray_fire_with_bbox_and_solver<'e>(
     k: &Kernel,
-    b: &mut Brep,
+    b: impl Into<BrepEdit<'e>>,
     bbox: Extent3d,
     start: Point3,
     direction: Vec3,
     ray_zone_tol_3d: f64,
     answer_limit: Option<f64>,
     solve: impl FnOnce(
-        &mut Brep,
+        BrepEdit<'_>,
         Point3,
         TopologySolveOptions<'_>,
     ) -> Result<crate::geom::solution_array::SolutionArray<CacheObject>>,
 ) -> Result<RayFireResult> {
+    let mut b = b.into();
     let sphere = bbox.sphere_bound();
     let radius = sphere.radius;
 
@@ -2229,7 +2288,7 @@ pub(crate) fn ray_fire_with_bbox_and_solver(
     let best_sq = answer_limit.map_or(BIG_DOUBLE, |l| l * l);
     let vectors = [ray];
     let solutions = solve(
-        b,
+        b.reborrow(),
         start,
         TopologySolveOptions {
             operation: SolverOperation::Rayfire,
@@ -2326,7 +2385,7 @@ pub(crate) fn ray_fire_with_bbox_and_solver(
             .collect();
         if !others.is_empty() {
             let point = start + best.start.solution_value * ray;
-            if let Some(found) = shared_boundary_of_faces(k, b, face, &others, point)? {
+            if let Some(found) = shared_boundary_of_faces(k, &b, face, &others, point)? {
                 intersection.set_class_object(found.class, Some(found.object));
                 intersection.set_gap_3d(best.start.solution_value);
                 intersection.set_t_param(found.parameter, false);
@@ -2339,7 +2398,7 @@ pub(crate) fn ray_fire_with_bbox_and_solver(
     if let (PointClassType::Edge, Some(EntityRef::Edge(e))) =
         (intersection.point_class(), intersection.object())
     {
-        if ray_grazes_edge(k, b, e, intersection.t_param(), ray, ray_zone_tol_3d)? {
+        if ray_grazes_edge(k, &b, e, intersection.t_param(), ray, ray_zone_tol_3d)? {
             return Err(SolidError::query(OP, QueryFailure::TangentAlongEdge));
         }
     }

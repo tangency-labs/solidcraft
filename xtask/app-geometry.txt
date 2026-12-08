@@ -515,7 +515,7 @@ crates/engine/src/cmd/parameter_sweep.rs:degrees dot,normalized
 crates/engine/src/cmd/parts.rs:HoleWall::same_hole cross,dot
 crates/engine/src/cmd/parts.rs:crown hypot
 crates/engine/src/cmd/parts.rs:head_direction normalized
-crates/engine/src/cmd/parts.rs:hole_wall dot
+crates/engine/src/cmd/parts.rs:hole_wall_in dot
 crates/engine/src/cmd/parts.rs:insert cross,dot,normalized
 crates/engine/src/cmd/parts.rs:outward_normal dot,normalized
 crates/engine/src/cmd/parts.rs:picked_wall dot

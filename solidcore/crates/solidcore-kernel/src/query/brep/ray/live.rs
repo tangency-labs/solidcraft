@@ -44,7 +44,7 @@ use crate::surface::surface::Surface;
 use crate::surface::surface_cache::face_context::FaceQueries;
 use crate::surface::surface_cache::{SurfaceCache, SurfaceCacheState};
 use crate::topology::brep_cache::{BrepCache, BrepObjects, CacheObject};
-use crate::topology::{Brep, FaceId};
+use crate::topology::{Brep, BrepEdit, FaceId};
 
 const OP: &str = "query::brep::ray::live";
 fn borrow_conflict(_: impl core::fmt::Debug) -> SolidError {
@@ -82,17 +82,17 @@ pub fn solve_mutable_brep_point(
 /// cache made by an earlier ray fire, so each face's cache is made once.
 pub fn solve_mutable_brep_point_kept(
     k: &Kernel,
-    brep: &mut Brep,
+    mut brep: BrepEdit<'_>,
     identity: &BrepIdentity<'_>,
     cache: &BrepCache,
     kept: &KeptFaceCaches,
     point: Point3,
     options: TopologySolveOptions<'_>,
 ) -> Result<SolutionArray<CacheObject>> {
-    let key = FaceCacheKey::of(k, brep);
+    let key = FaceCacheKey::of(k, &brep);
     let caches = kept.take(&key);
     let built_before: Vec<FaceId> = built_faces(&caches).collect();
-    let objects = LiveBrepObjects::with_face_caches(brep, identity, Some(cache), caches);
+    let objects = LiveBrepObjects::with_face_caches(brep.reborrow(), identity, Some(cache), caches);
     let solved =
         TopologySolver::brep_point_solve(k, &objects, Some(CacheObject::Brep), point, options);
     let caches = objects.into_face_caches();
@@ -164,9 +164,16 @@ impl core::fmt::Debug for KeptFaceCaches {
     }
 }
 
+impl Default for KeptFaceCaches {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl KeptFaceCaches {
     /// None kept yet.
-    pub(crate) const fn new() -> Self {
+    #[must_use]
+    pub const fn new() -> Self {
         Self {
             kept: Cell::new(None),
             builds: Cell::new(0),
@@ -220,7 +227,7 @@ impl KeptFaceCaches {
     ) -> Result<()> {
         let key = FaceCacheKey::of(k, brep);
         let caches = self.take(&key);
-        let res = point_classify_live(k, brep, face, uv, pc, options, caches.get(&face));
+        let res = point_classify_live(k, brep.into(), face, uv, pc, options, caches.get(&face));
         self.put(&key, caches, 0);
         res
     }
@@ -249,7 +256,7 @@ impl<'a, 'i> LiveBrepObjects<'a, 'i> {
         cache: Option<&'a BrepCache>,
     ) -> Result<Self> {
         Ok(Self::with_face_caches(
-            brep,
+            brep.into(),
             identity,
             cache,
             FaceCaches::new(),
@@ -259,7 +266,7 @@ impl<'a, 'i> LiveBrepObjects<'a, 'i> {
     /// [`LiveBrepObjects::new`] with the face caches earlier solves of the same
     /// unchanged B-rep made ([`BrepFaceServices::with_caches`]).
     fn with_face_caches(
-        brep: &'a mut Brep,
+        brep: BrepEdit<'a>,
         identity: &'a BrepIdentity<'i>,
         cache: Option<&'a BrepCache>,
         face_caches: FaceCaches,
@@ -281,7 +288,7 @@ impl<'a, 'i> LiveBrepObjects<'a, 'i> {
             }
         }
         Self {
-            faces: BrepFaceServices::with_caches(brep, face_caches),
+            faces: BrepFaceServices::with_edit(brep, face_caches),
             identity,
             cache,
             curves,
@@ -401,12 +408,14 @@ impl TopologyObjects<CacheObject> for LiveBrepObjects<'_, '_> {
             let CacheObject::Face(face) = face else {
                 return Err(SolidError::invalid_input(OP, "expected face handle"));
             };
-            let mut brep = self.faces.brep.try_borrow_mut().map_err(borrow_conflict)?;
+            // the B-rep lent on: written only where the classification makes a lazy edit
+            // (a face's first trimmed cache, a missing UV trim)
+            let mut door = self.faces.brep.try_borrow_mut().map_err(borrow_conflict)?;
             let mut pc = PointClassification::new(tolerance);
             for tol in [tolerance, tolerance * 100.0] {
-                match crate::query::face::p1::point_3d_classify(
+                match crate::query::face::p1::point_3d_classify_edit(
                     k,
-                    &mut brep,
+                    door.reborrow(),
                     face,
                     point,
                     tol,
@@ -414,7 +423,7 @@ impl TopologyObjects<CacheObject> for LiveBrepObjects<'_, '_> {
                     &mut pc,
                     Point3dClassifyOptions::default(),
                 ) {
-                    Ok(()) => {
+                    Ok(_) => {
                         return Ok(
                             pc.point_class() == crate::intersect::point_class::PointClassType::Face
                         )
@@ -516,7 +525,7 @@ impl TopologyObjects<CacheObject> for LiveBrepObjects<'_, '_> {
             // tolerance growth) stay on the B-rep, as upstream's; they are queries, so
             // the kept face caches stay
             let mut brep = self.faces.brep.try_borrow_mut().map_err(borrow_conflict)?;
-            f(&mut brep, face)
+            f(brep.edit()?, face)
         })())
     }
     fn surface_owner(&self, surface: CacheObject) -> Result<Option<CacheObject>> {
@@ -632,7 +641,8 @@ impl FaceQueries<CacheObject> for LiveSurfaceContext<'_, '_, '_> {
 /// face classifications run on the B-rep with it. Handles are
 /// [`CacheObject::Surface`] of a face; a surface without handle gets its own cache.
 pub struct BrepFaceServices<'a> {
-    brep: RefCell<&'a mut Brep>,
+    /// The B-rep, written only through [`BrepEdit::edit`] (its lazy edits).
+    brep: RefCell<BrepEdit<'a>>,
     caches: RefCell<FaceCaches>,
 }
 
@@ -712,6 +722,13 @@ impl<'a> BrepFaceServices<'a> {
     /// B-rep made (see [`FaceCaches`]); the B-rep must not have changed since.
     #[must_use]
     pub fn with_caches(brep: &'a mut Brep, caches: FaceCaches) -> Self {
+        Self::with_edit(BrepEdit::new(brep), caches)
+    }
+
+    /// [`BrepFaceServices::with_caches`] of a lent B-rep: its lazy edits go through
+    /// [`BrepEdit::edit`] (copy on write under [`Brep::with_rollback_on_write`]).
+    #[must_use]
+    pub fn with_edit(brep: BrepEdit<'a>, caches: FaceCaches) -> Self {
         Self {
             brep: RefCell::new(brep),
             caches: RefCell::new(caches),
@@ -760,7 +777,10 @@ impl<'a> BrepFaceServices<'a> {
         }
         let cache = prepare_surface_cache(
             k,
-            &mut **self.brep.try_borrow_mut().map_err(borrow_conflict)?,
+            self.brep
+                .try_borrow_mut()
+                .map_err(borrow_conflict)?
+                .edit()?,
             face,
         )?;
         let result = cache.map_handles(map)?;
@@ -822,7 +842,10 @@ impl<'a> BrepFaceServices<'a> {
         }
         let cache = face_surface_cache(
             k,
-            &mut **self.brep.try_borrow_mut().map_err(borrow_conflict)?,
+            self.brep
+                .try_borrow_mut()
+                .map_err(borrow_conflict)?
+                .edit()?,
             face,
             false,
         )?;
@@ -851,7 +874,10 @@ impl<'a> BrepFaceServices<'a> {
         let caches = self.caches.try_borrow().map_err(borrow_conflict)?;
         let status = point_classify_live(
             k,
-            &mut **self.brep.try_borrow_mut().map_err(borrow_conflict)?,
+            self.brep
+                .try_borrow_mut()
+                .map_err(borrow_conflict)?
+                .reborrow(),
             face,
             uv,
             &mut pc,

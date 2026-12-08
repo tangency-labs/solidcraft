@@ -203,8 +203,8 @@ fn directions_and_moves_accept_what_points_accept() {
 /// so the walk follows properties, items, alternatives and `$ref`s into `$defs`.
 #[test]
 fn no_command_publishes_a_direction_as_a_point() {
-    const DIRECTION_KEYS: [&str; 13] =
-        ["along", "axis", "dir", "dir1", "dir2", "direction", "direction2", "hook", "normal", "pull", "rotate_axis", "x_dir", "y_dir"];
+    const DIRECTION_KEYS: [&str; 14] =
+        ["along", "axis", "dir", "dir1", "dir2", "direction", "direction2", "hook", "normal", "pull", "rotate_axis", "tangent", "x_dir", "y_dir"];
     let refs = |property: &Value| -> Vec<String> {
         let mut found: Vec<String> = property.get("$ref").and_then(Value::as_str).map(str::to_string).into_iter().collect();
         for key in ["anyOf", "oneOf"] {

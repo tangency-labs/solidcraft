@@ -645,7 +645,7 @@ pub fn face_properties(
 ) -> Result<PreciseProperties> {
     face_properties_in(
         k,
-        &mut QueryTopology::Mutable(b),
+        &mut QueryTopology::Mutable(b.into()),
         f,
         orientation,
         accuracy,
@@ -2070,7 +2070,8 @@ fn gap_closure(
             if eu1::uv_trim_curve(b, eu)?.0.is_none() {
                 match b {
                     QueryTopology::Mutable(b) => {
-                        eu3::get_or_create_uv_trim_curve(k, b, eu, false, false, true)?.status?;
+                        eu3::get_or_create_uv_trim_curve(k, b.edit()?, eu, false, false, true)?
+                            .status?;
                     }
                     QueryTopology::Prepared(_) | QueryTopology::Requested(..) => {
                         return Err(SolidError::PreparationRequired { operation: OP });
@@ -2426,7 +2427,7 @@ pub fn brep_properties_in_box(
 ) -> Result<PreciseProperties> {
     properties_in_box(
         k,
-        &mut QueryTopology::Mutable(b),
+        &mut QueryTopology::Mutable(b.into()),
         accuracy,
         origin,
         behavior,
@@ -2457,7 +2458,7 @@ pub fn brep_properties_in_box_terms(
     let mut terms = Vec::new();
     let total = properties_in_box(
         k,
-        &mut QueryTopology::Mutable(b),
+        &mut QueryTopology::Mutable(b.into()),
         accuracy,
         origin,
         behavior,
@@ -2689,7 +2690,7 @@ fn area_estimate(bbox: &Extent3d) -> f64 {
 }
 /// `SmApiFaceComputeArea`: rejects a non-finite accuracy and integrates only area.
 pub fn face_area(k: &Kernel, b: &mut Brep, f: FaceId, accuracy: f64) -> Result<f64> {
-    face_area_in(k, &mut QueryTopology::Mutable(b), f, accuracy)
+    face_area_in(k, &mut QueryTopology::Mutable(b.into()), f, accuracy)
 }
 
 /// [`face_area`] of a B-rep read only, whose UV trim curves exist: the same area, bit for
@@ -2726,7 +2727,7 @@ fn face_area_in(k: &Kernel, b: &mut QueryTopology<'_>, f: FaceId, accuracy: f64)
 /// `SmApiFaceComputeCentroid`: rejects a non-finite accuracy; one area/first-moment
 /// integration.
 pub fn face_centroid(k: &Kernel, b: &mut Brep, f: FaceId, accuracy: f64) -> Result<(f64, Point3)> {
-    face_centroid_in(k, &mut QueryTopology::Mutable(b), f, accuracy)
+    face_centroid_in(k, &mut QueryTopology::Mutable(b.into()), f, accuracy)
 }
 
 /// [`face_centroid`] of a B-rep read only, whose UV trim curves exist: the same area and
@@ -2778,7 +2779,7 @@ fn face_centroid_in(
 pub fn brep_area(k: &Kernel, b: &mut Brep, accuracy: f64) -> Result<f64> {
     area_about(
         k,
-        &mut QueryTopology::Mutable(b),
+        &mut QueryTopology::Mutable(b.into()),
         accuracy,
         AreaAbout::FaceMiddle,
     )
@@ -2806,7 +2807,7 @@ pub enum AreaAbout {
 pub fn brep_area_about(k: &Kernel, b: &mut Brep, accuracy: f64, about: AreaAbout) -> Result<f64> {
     area_about(
         k,
-        &mut QueryTopology::Mutable(b),
+        &mut QueryTopology::Mutable(b.into()),
         estimate_accuracy(accuracy)?,
         about,
     )
@@ -3032,7 +3033,7 @@ pub fn brep_mass_properties(
 ) -> Result<MassProperties> {
     let r = estimate(
         k,
-        &mut QueryTopology::Mutable(b),
+        &mut QueryTopology::Mutable(b.into()),
         accuracy,
         &MassPropertyRequest::api(density, origin),
         attributes,
@@ -3182,7 +3183,7 @@ pub fn brep_mass_properties_estimated(
     no_unsure_region(b)?;
     estimate(
         k,
-        &mut QueryTopology::Mutable(b),
+        &mut QueryTopology::Mutable(b.into()),
         accuracy,
         request,
         attributes,
@@ -3284,7 +3285,7 @@ fn estimate(
         return Err(SolidError::invalid_input(OP, "not a manifold solid"));
     }
     let bbox = match b {
-        QueryTopology::Mutable(b) => qbrep::calculate_tight_bounding_box(k, &mut **b)?,
+        QueryTopology::Mutable(b) => qbrep::calculate_tight_bounding_box(k, b.edit()?)?,
         QueryTopology::Prepared(b) | QueryTopology::Requested(b, _) => {
             qbrep::calculate_tight_bounding_box(k, LazyBrep::Prepared(b))?
         }
@@ -3480,7 +3481,7 @@ fn estimate_moved(
     };
     let mut r = estimate(
         &work,
-        &mut QueryTopology::Mutable(&mut copy),
+        &mut QueryTopology::Mutable((&mut copy).into()),
         accuracy,
         &moved,
         &attributes,
@@ -3784,7 +3785,8 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .clone();
-            let trims = boundary(&k, &mut QueryTopology::Mutable(&mut cylinder), f).unwrap();
+            let trims =
+                boundary(&k, &mut QueryTopology::Mutable((&mut cylinder).into()), f).unwrap();
             if !matches!(surface.kind(), SurfaceKind::Plane(_)) {
                 assert!(!polynomial_iso_lines(&surface, &trims, 0.0, 0.0));
                 continue;

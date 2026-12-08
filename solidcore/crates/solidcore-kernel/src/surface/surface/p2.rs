@@ -1604,6 +1604,19 @@ impl Surface {
         self.cache_slot.with(|s| s.trim = TrimCacheSlot::CheckedOut);
     }
 
+    /// Whether this surface's cache slot holds a stored trimmed surface cache (not in use)
+    /// for which `keep` holds; the slot is only read (not upstream: lets a lookup that
+    /// would reuse that cache as it is tell so before it takes it).
+    pub fn stored_trim_cache_is(
+        &self,
+        keep: impl FnOnce(&TrimSrfCache<EntityRef>) -> bool,
+    ) -> bool {
+        self.cache_slot.with(|s| match &s.trim {
+            TrimCacheSlot::Stored(cache) => keep(cache),
+            TrimCacheSlot::Empty | TrimCacheSlot::CheckedOut => false,
+        })
+    }
+
     /// Deletes this surface's trimmed surface cache (`SmCacheMgr::DeleteObjectsCache(
     /// SM_OC_TRIMSRF, ..)`), or ends a checkout without returning a cache (a build that
     /// failed).
@@ -8457,6 +8470,13 @@ impl Surface {
                     stack.push(&pb.def.supports[1]);
                     stack.push(&pb.def.supports[0]);
                 }
+                // check-once: an offset (a shell's or a thicken's face), as it evaluates: its
+                // distance, flags and extension, then its base
+                SurfaceKind::OffsetSurface(s) => {
+                    d.tag(9);
+                    s.content_head(d, Surface::eval_content)?;
+                    stack.push(s.base_surface());
+                }
                 _ => return None,
             }
         }
@@ -8471,7 +8491,8 @@ impl Surface {
 /// neighbourhood writes the face's tolerance itself. The cache slot and the memos are caches.
 /// A surface that keeps a corner's, a draft's or a section blend's definition, and the kinds
 /// that hold other surfaces or volumes with state of their own, have no digest yet; a surface
-/// of revolution or extrusion has its generator curve's (none for a curve kind with none).
+/// of revolution or extrusion has its generator curve's (none for a curve kind with none), and
+/// an offset its base's (none for a base with none).
 impl crate::geom::content::Content for Surface {
     fn content(&self, d: &mut crate::geom::content::Digest) -> Option<()> {
         let Self {
@@ -8562,6 +8583,15 @@ impl crate::geom::content::Content for Surface {
                     support.content(d)?;
                 }
                 Some(())
+            }
+            // check-once: an offset (a shell's or a thicken's face): its distance, flags and
+            // extension ([`OffsetSurface::content_head`]) and its base's own digest, under the
+            // tag [`Surface::eval_content`] writes it with. So an edge's gap to such a face is
+            // sampled once (`FitGapMemo`) and the body check keeps the face clean.
+            SurfaceKind::OffsetSurface(s) => {
+                d.tag(9);
+                s.content_head(d, crate::geom::content::Content::content)?;
+                s.base_surface().content(d)
             }
             _ => None,
         }
