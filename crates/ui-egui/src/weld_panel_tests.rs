@@ -36,7 +36,7 @@ fn weld_panel_fillet_board_section_heights_and_order() {
     let ctx = context();
     let mut state = WeldPanelState::specimen(WeldType::Fillet, false);
     let (_, m) = render(&ctx, &mut state, false, vec![]);
-    let board = ["type", "where", "size", "advanced", "face", "extent", "process", "look", "notices"];
+    let board = ["type", "where", "size", "face", "advanced", "notices", "process"];
     println!(
         "Weld fillet measured heights: {:?}; total {}",
         m.sections.iter().map(|(key, rect)| (*key, rect.height())).collect::<Vec<_>>(),
@@ -47,16 +47,15 @@ fn weld_panel_fillet_board_section_heights_and_order() {
     for key in board {
         assert!(section(&m, key).height() > 0.0);
     }
-    assert!(section(&m, "size").contains_rect(section(&m, "advanced")));
-    let outer: Vec<_> = m.sections.iter().filter(|(key, _)| *key != "advanced").collect();
-    for pair in outer.windows(2) {
+    // Advanced is its own section now, between the finish and the process
+    for pair in m.sections.windows(2) {
         close(pair[0].1.bottom(), pair[1].1.top(), 0.5);
     }
     close(m.card.expect("card").height(), 3600.0, 0.5);
 }
 
 #[test]
-fn weld_panel_size_columns_align_centre_and_have_seven_point_gaps() {
+fn weld_panel_size_sketch_sits_on_top_and_its_boxes_line_up() {
     for typ in [WeldType::Fillet, WeldType::Butt, WeldType::Spot, WeldType::Plug, WeldType::Stud, WeldType::Surfacing] {
         for advanced in [false, true] {
             let ctx = context();
@@ -65,19 +64,20 @@ fn weld_panel_size_columns_align_centre_and_have_seven_point_gaps() {
             let figure = m.figure.expect("figure");
             let content = m.content.expect("size content");
             let column = m.field_column.expect("field column");
-            close(figure.width(), 164.0, 0.5);
-            close(figure.left(), section(&m, "size").left() + 14.0, 0.5);
-            close(figure.left(), content.left(), 0.5);
-            close(column.left() - figure.right(), 12.0, 0.5);
-            close(column.center().y, figure.center().y, 2.0);
-            for field in &m.fields {
-                close(field.left(), column.left(), 0.5);
-                close(field.right(), content.right(), 0.5);
-                assert!(!field.intersects(figure));
-                assert!(column.expand(0.5).contains_rect(*field));
+            // the sketch centred at the top, the rows under it across the whole width
+            close(figure.top(), content.top(), 0.5);
+            close(figure.center().x, content.center().x, 0.5);
+            assert!(column.top() >= figure.bottom() - 0.5, "{typ:?}");
+            close(column.width(), content.width(), 0.5);
+            // (the Advanced section's own rows are elsewhere)
+            let rows: Vec<_> = m.fields.iter().filter(|row| column.expand(0.5).contains_rect(**row)).collect();
+            for row in &rows {
+                close(row.left(), column.left(), 0.5);
+                close(row.right(), column.right(), 0.5);
+                assert!(!row.intersects(figure));
             }
-            for fields in m.fields.windows(2) {
-                close(fields[1].top() - fields[0].bottom(), 7.0, 0.5);
+            for pair in rows.windows(2) {
+                close(pair[1].top() - pair[0].bottom(), Tokens::get().space_6, 0.5);
             }
         }
     }
@@ -100,12 +100,13 @@ fn weld_panel_widgets_do_not_overlap_or_escape_the_card() {
 }
 
 #[test]
-fn weld_panel_spot_unused_sections_are_one_grey_line() {
+fn weld_panel_spot_leaves_out_the_sections_it_does_not_use() {
     let ctx = context();
     let mut state = WeldPanelState::specimen(WeldType::Spot, false);
     let (_, m) = render(&ctx, &mut state, false, vec![]);
-    close(section(&m, "face").height(), 35.0, 2.0);
-    close(section(&m, "extent").height(), 35.0, 2.0);
+    // a spot has no finish to choose and nothing under Advanced
+    let keys: Vec<_> = m.sections.iter().map(|(key, _)| *key).collect();
+    assert!(!keys.contains(&"face") && !keys.contains(&"advanced"), "{keys:?}");
 }
 
 #[test]
@@ -255,13 +256,14 @@ fn weld_panel_advanced_header_is_frameless_and_stays_inside_the_card() {
             output.textures_delta.clear();
             let m = measured.expect("card");
             let card = m.card.expect("card rect");
-            let row = section(&m, "advanced");
+            // the Advanced section's disclosure row (the section's caption is above it)
+            let row = crate::scenario::rect_of("weld:advanced").expect("Advanced row");
             let mut bounds = Rect::NOTHING;
             let mut text = Vec::new();
             for shape in &output.shapes {
                 inspect(&shape.shape, card, row, shape.clip_rect, &mut bounds, &mut text);
             }
-            assert_eq!(text.iter().map(|(label, _)| label.as_str()).collect::<Vec<_>>(), [tr!("ui.weld.section.advanced")]);
+            assert_eq!(text.iter().map(|(label, _)| label.as_str()).collect::<Vec<_>>(), ["Penetration, density"]);
             close(row.height(), 36.0, 0.5);
             println!("dark={dark}, open={open}: card {card:?}, painted {bounds:?}, Advanced {row:?}, text {text:?}");
         }
@@ -272,12 +274,12 @@ fn weld_panel_advanced_header_is_frameless_and_stays_inside_the_card() {
 fn weld_panel_whole_advanced_row_toggles_from_either_state() {
     for open in [false, true] {
         // Include the leading padding, chevron, title, hint and trailing padding.
-        for offset in [2.0, 20.0, 60.0, 180.0, 300.0] {
+        for offset in [2.0_f32, 20.0, 60.0, 180.0, 300.0] {
             let ctx = context();
             let mut state = WeldPanelState::specimen(WeldType::Fillet, open);
-            let (_, m) = render(&ctx, &mut state, false, vec![]);
-            let row = section(&m, "advanced");
-            click(&ctx, &mut state, egui::pos2(row.left() + offset, row.center().y));
+            render(&ctx, &mut state, false, vec![]);
+            let row = crate::scenario::rect_of("weld:advanced").expect("Advanced row");
+            click(&ctx, &mut state, egui::pos2(row.left() + offset.min(row.width() - 2.0), row.center().y));
             assert_eq!(state.advanced_open, !open, "click {offset} in open={open} header");
         }
     }
@@ -309,48 +311,6 @@ fn weld_panel_type_labels_have_their_own_two_line_slot_in_both_themes() {
             groove.lines,
             groove.label.top() - groove.icon.bottom()
         );
-    }
-}
-
-#[test]
-fn weld_panel_more_types_paints_a_full_width_dashed_outline() {
-    for dark in [false, true] {
-        let ctx = context();
-        solidcraft_theme::set_dark(dark);
-        solidcraft_theme::apply(&ctx);
-        let t = Tokens::get();
-        let mut state = WeldPanelState::specimen(WeldType::Fillet, false);
-        let mut measured = None;
-        let mut output =
-            ctx.run_ui(RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 3600.0))), ..Default::default() }, |ui| {
-                ui.set_width(344.0);
-                measured = Some(sections::show_measured(ui, &mut state, &t).1);
-            });
-        output.textures_delta.clear();
-        let m = measured.expect("card");
-        let button = m.more_button.expect("More types");
-        close(button.width(), 314.0, 0.5);
-        close(button.height(), 30.0, 0.5);
-        let dashes: Vec<_> = output
-            .shapes
-            .iter()
-            .filter_map(|shape| match shape.shape {
-                egui::Shape::LineSegment { points, stroke } if stroke.color == t.control_border && points.iter().all(|p| button.contains(*p)) => {
-                    Some(points)
-                }
-                _ => None,
-            })
-            .collect();
-        assert!(dashes.len() > 20, "expected separate dash strokes, got {}", dashes.len());
-        assert!(dashes.iter().all(|pair| pair[0].distance(pair[1]) <= 3.1));
-        assert!(
-            !output
-                .shapes
-                .iter()
-                .any(|shape| matches!(&shape.shape, egui::Shape::Rect(r) if r.rect == button && r.stroke.width > 0.0 && r.stroke.color.a() > 0)),
-            "no solid button border underneath the dashes"
-        );
-        println!("dark={dark}: More types {} x {}, {} separate dashes", button.width(), button.height(), dashes.len());
     }
 }
 
@@ -870,7 +830,8 @@ fn weld_body_exposes_dimension_edits_to_a_host_without_a_canvas() {
     let mut state = WeldPanelState::default();
     let mut host = Host::default();
     assert_eq!(show_body(&mut host, &mut state), WeldPanelEvent::None);
-    assert_eq!(host.groups, ["type", "where", "size", "face", "extent", "process", "look", "notices"]);
+    // (the extent and look sections are gone; notices show only when there is one)
+    assert_eq!(host.groups, ["type", "where", "size", "face", "advanced", "process"]);
     assert_eq!(host.dimensions, ["a"]);
     state.size_by_leg = true;
     assert_eq!(
@@ -929,7 +890,8 @@ fn weld_sketch_dimension_click_focuses_the_corresponding_field() {
     state.size.z1 = "4".into();
     state.size.z2 = "6".into();
     render(&ctx, &mut state, false, vec![]);
-    for letter in ["a", "z1", "z2"] {
+    // unequal legs typed: their two letters replace the throat's
+    for letter in ["z1", "z2"] {
         let rect = solidcraft_ui_registry::rect_of(&format!("weld:dimension:{letter}")).unwrap();
         click(&ctx, &mut state, rect.center());
         assert!(ctx.memory(|m| m.focused().is_some()), "{letter} focuses an expression editor");

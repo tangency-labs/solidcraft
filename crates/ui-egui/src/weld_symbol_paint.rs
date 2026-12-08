@@ -160,15 +160,21 @@ fn dashed(points: &[egui::Pos2], stroke: Stroke, pattern: &Dashes) -> Vec<Shape>
         let mut along = 0.0;
         while along < length {
             let end = (along + remaining).min(length);
-            if index.is_multiple_of(2) {
+            if index.is_multiple_of(2) && end > along {
                 if shapes.len() >= MAX_DASHES {
                     return shapes;
                 }
                 shapes.push(Shape::line_segment([pair[0] + vector * (along / length), pair[0] + vector * (end / length)], stroke));
             }
-            remaining -= end - along;
+            let step = end - along;
+            if step <= 0.0 && remaining >= lengths[index] {
+                // a whole dash or gap is below f32's step this far along: nothing finer can be drawn
+                return shapes;
+            }
+            remaining -= step;
             along = end;
-            if remaining <= 0.0 {
+            // a rounding leftover below `along`'s last digit adds nothing: end the dash, or this never ends
+            if remaining <= 0.0 || step <= 0.0 {
                 index = (index + 1) % lengths.len();
                 remaining = lengths[index];
             }

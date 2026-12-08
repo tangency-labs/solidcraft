@@ -200,12 +200,7 @@ fn weld_done_errors_stay_in_the_dialog_and_programmatic_calls_do_not_open_it() {
     assert!(event(&mut app, &mut d, WeldPanelEvent::Done));
     assert!(d.error.is_some());
     assert!(app.session.doc.welds.is_empty());
-    let Kind::Weld(state) = &mut d.kind else { panic!() };
-    state.panel.size.a = "3 mm".into();
-    state.panel.picks.line.push("local edge label".into());
-    assert!(event(&mut app, &mut d, WeldPanelEvent::Done));
-    assert!(d.error.is_some());
-    assert!(app.session.doc.welds.is_empty());
+    // (the picks are the dialog's own selections now, never typed labels: no bad label to refuse)
     app.session.execute("weld.create", &json!({"weld_type":"fillet"})).unwrap();
     assert!(app.dialog.is_none());
 }
@@ -315,7 +310,8 @@ fn weld_params_save_type_sizes_names_optional_values_and_symbols() {
     dialog.panel.advanced_open = true;
     dialog.panel.size.z1 = "4".into();
     dialog.panel.size.z2 = "6".into();
-    assert_eq!(params(&dialog).unwrap()["size"].as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>(), ["z", "z1", "z2"]);
+    // unequal legs replace the equal leg
+    assert_eq!(params(&dialog).unwrap()["size"].as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>(), ["z1", "z2"]);
     dialog.panel.spans = true;
     dialog.panel.size.z1.clear();
     dialog.panel.size.z2.clear();

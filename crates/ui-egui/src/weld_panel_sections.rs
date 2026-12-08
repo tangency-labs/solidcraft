@@ -713,11 +713,10 @@ fn measure_body(rects: &[(String, Rect)]) -> Measurements {
         content: find("weld:size:content"),
         figure: find("weld:size:figure"),
         field_column: find("weld:size:column"),
-        more_button: find("weld_type:more"),
         ..Default::default()
     };
     // the sections in the order the panel shows them; a type has only the ones it uses
-    for key in ["type", "where", "size", "face", "process", "look", "advanced", "symbol", "notices"] {
+    for key in ["type", "where", "size", "face", "advanced", "notices", "look", "process", "symbol"] {
         if let Some(rect) = find(&format!("dialog:group:{key}")) {
             m.sections.push((key, rect));
         }
