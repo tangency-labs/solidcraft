@@ -415,7 +415,8 @@ mod tests {
             (1e-3, -2.5),
             (1e3, std::f64::consts::PI),
         ] {
-            let (c, s) = (angle.cos() * scale, angle.sin() * scale);
+            let (sin, cos) = crate::det::sin_cos(angle);
+            let (c, s) = (cos * scale, sin * scale);
             for q in [
                 Vec2::new(0.0, 0.0),
                 Vec2::new(-40.0, 10.0),
@@ -423,9 +424,9 @@ mod tests {
             ] {
                 let p = Vec2::new(c * q.x - s * q.y + shift.x, s * q.x + c * q.y + shift.y);
                 let back = similarity_preimage(c, s, shift, p);
-                let error = (back.x - q.x).hypot(back.y - q.y);
+                let error = crate::det::hypot(back.x - q.x, back.y - q.y);
                 assert!(
-                    error <= 1e-9 * q.x.hypot(q.y).max(1.0),
+                    error <= 1e-9 * crate::det::hypot(q.x, q.y).max(1.0),
                     "{scale} {angle}: {q:?} -> {back:?}"
                 );
             }
