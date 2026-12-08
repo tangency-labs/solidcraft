@@ -264,6 +264,10 @@ mod tests {
             "invalid input: shell: the face comes to a sharp crease or point, where it curves with a radius under 0.000001 mm on that side, so the face's offset would fold there at any wall on that side (control points that coincide make such a crease); make the face smooth there by moving those control points apart"
         );
         assert_eq!(fold(None, None), "invalid input: shell: the wall is thicker than a face curves, so the face's offset would fold there");
+        assert_eq!(
+            words(KernelError::Refused { op: "fillet".into(), kernel: "probe".into(), why: "does not take it".into() }),
+            "the operation failed: fillet: the kernel probe does not take it, and this run takes no fallback to solidcore"
+        );
 
         // The readers.
         assert_eq!(wrapper.failed_words().as_deref(), Some("SMLib chamfer: operation: SMLib status 1001; try a smaller size"));

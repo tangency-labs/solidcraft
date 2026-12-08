@@ -810,17 +810,21 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
             // A tool option, not a Preferences row. Face preserves the existing
             // reopen behaviour; remembered cameras are only kept while the design is open.
-            crate::ui_kit::row(ui, tr!("ui.palette_sketch_open_view"), |ui| {
-                let mut selected = SketchOpenView::ALL.iter().position(|choice| *choice == open_view).unwrap_or(0);
-                let choices = SketchOpenView::ALL.map(|choice| solidcraft_ui_text::tr_by_id(choice.label_id()));
-                let response = crate::ui_kit::dropdown(ui, "sketch_open_view", &mut selected, &choices)
-                    .backing_on_hover_text(tr!("ui.palette_sketch_open_view_note"));
-                crate::scenario::publish_target("sketch_palette:open_view", response.rect);
-                if let Some(&choice) = SketchOpenView::ALL.get(selected)
-                    && choice != open_view
-                {
-                    chosen_open_view = Some(choice);
-                }
+            // Its long label gets a label column of its own (#27973): in the palette's shared
+            // column it would narrow the Line Type buttons whenever More is open.
+            crate::ui_kit::scope(ui, |ui| {
+                crate::ui_kit::row(ui, tr!("ui.palette_sketch_open_view"), |ui| {
+                    let mut selected = SketchOpenView::ALL.iter().position(|choice| *choice == open_view).unwrap_or(0);
+                    let choices = SketchOpenView::ALL.map(|choice| solidcraft_ui_text::tr_by_id(choice.label_id()));
+                    let response = crate::ui_kit::dropdown(ui, "sketch_open_view", &mut selected, &choices)
+                        .backing_on_hover_text(tr!("ui.palette_sketch_open_view_note"));
+                    crate::scenario::publish_target("sketch_palette:open_view", response.rect);
+                    if let Some(&choice) = SketchOpenView::ALL.get(selected)
+                        && choice != open_view
+                    {
+                        chosen_open_view = Some(choice);
+                    }
+                });
             });
         });
         section_alias("sketch_palette:options_fold", more);
@@ -999,6 +1003,12 @@ mod tests {
         let at = crate::scenario::handle_at("sketch_palette:toggle:dimension_hide_design_unit").unwrap();
         h.call("ui.click", json!({"x": at.x, "y": at.y}));
         assert!(!h.app.ui.dimension_hide_design_unit);
+        // `ui.set` changes only what it names: the palette's choice stays through a projection
+        // switch and a layout change.
+        h.app.ui.dimension_hide_design_unit = true;
+        h.call("ui.set", json!({"perspective": false}));
+        h.call("ui.set", json!({"layout": "docked"}));
+        assert!(h.app.ui.dimension_hide_design_unit, "ui.set keeps the palette's display choice");
     }
 
     #[test]
