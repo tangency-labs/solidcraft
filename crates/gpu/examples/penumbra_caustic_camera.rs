@@ -3,9 +3,9 @@
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
 use solidcraft_gpu::wavefront;
-use solidcraft_render::job::{CpuHost, JobId};
 #[cfg(target_os = "linux")]
 use solidcraft_render::job::{CancelToken, ErrorCode, JobError};
+use solidcraft_render::job::{CpuHost, JobId};
 #[cfg(target_os = "linux")]
 #[path = "penumbra_caustic_camera/oidn_preview_backend.rs"]
 mod oidn_preview_backend;
@@ -36,7 +36,9 @@ fn filter_if_useful(
     executable: &Path,
 ) -> solidcraft_render::job::Result<Vec<[f32; 4]>> {
     cancel.check()?;
-    if !matte_shadow::has_resolvable_rgb_variation(preview.master()) { return Ok(preview.master().to_vec()); }
+    if !matte_shadow::has_resolvable_rgb_variation(preview.master()) {
+        return Ok(preview.master().to_vec());
+    }
     preview.protected_derivative(cancel, |size, raw| {
         oidn_preview_backend::filter(executable, size, raw, || cancel.is_cancelled())
             .map_err(|e| JobError::new(ErrorCode::Internal, format!("OIDN preview failed: {e}")))
@@ -181,12 +183,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         write_preview_rgba(&out.join("matte-raw-4spp.rgba32f"), &immutable)?;
         write_preview_rgba(&out.join("matte-oidn-4spp.rgba32f"), &filtered)?;
         write_preview_rgba(&out.join("matte-reference-32spp.rgba32f"), reference.master())?;
-        fs::write(out.join("oidn-preview.json"), serde_json::to_vec_pretty(&json!({
-            "immutable_master":true, "coverage_bitwise":true, "changed_rgb_pixels":changes,
-            "backend":"OIDN CPU color-only, guarded derivative",
-            "width":request.width, "height":request.height, "raw_samples":mat.samples,
-            "reference_samples":reference_options.samples, "encoding":"little-endian premultiplied RGBA32F"
-        }))?)?;
+        fs::write(
+            out.join("oidn-preview.json"),
+            serde_json::to_vec_pretty(&json!({
+                "immutable_master":true, "coverage_bitwise":true, "changed_rgb_pixels":changes,
+                "backend":"OIDN CPU color-only, guarded derivative",
+                "width":request.width, "height":request.height, "raw_samples":mat.samples,
+                "reference_samples":reference_options.samples, "encoding":"little-endian premultiplied RGBA32F"
+            }))?,
+        )?;
     }
     Ok(())
 }
