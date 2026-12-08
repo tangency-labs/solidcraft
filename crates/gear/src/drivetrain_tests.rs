@@ -417,6 +417,16 @@ fn unsized_shafts_filled_in_turn_keep_clear_of_the_earlier_fills() {
     assert_eq!(notes[1], "member 3: Ø140 fills the spacing to member 2");
 }
 
+/// An unsized shaft is filled to the nearest pitch circle's edge: a Ø20 gear 40 mm off leaves
+/// 30 mm, a Ø70 one 50 mm off only 15 mm, so the shaft gets Ø30, touching the Ø70.
+#[test]
+fn an_unsized_shaft_is_filled_to_the_nearest_pitch_circle_edge() {
+    let mut items = vec![line([0.0; 3], [0.0, 0.0, 1.0]), circle([40.0, 0.0, 0.0], Z, 10.0), circle([0.0, 50.0, 0.0], Z, 35.0)];
+    let notes = crate::drivetrain::fill_unsized_shafts(&mut items);
+    assert_eq!(items[0].ask.pitch_diameter, Some(30.0), "{notes:?}");
+    assert_eq!(notes, vec!["member 1: Ø30 fills the spacing to member 3".to_string()]);
+}
+
 /// Helical teeth asked of either member of a bevel pair make spiral bevels, whichever circle was
 /// drawn first (only the first one read used to count).
 #[test]
@@ -435,15 +445,59 @@ fn helical_asked_of_either_bevel_member_makes_spiral_bevels() {
     }
 }
 
+/// Bevel circles at the same cone distance that don't touch on the cone are refused.
+#[test]
+fn bevel_circles_apart_on_the_cone_are_refused() {
+    let items = vec![
+        line([0.0; 3], [0.0, 0.0, -60.0]),
+        line([0.0; 3], [60.0, 0.0, 0.0]),
+        circle([0.0, 0.0, -30.0], Z, 20.0),
+        circle([30.0, 0.0, 0.0], [1.0, 0.0, 0.0], 20.0),
+    ];
+    let o = read(&items, None, &Simple::default(), &Spec::default());
+    assert!(o.members.iter().any(|m| m.error.as_deref().is_some_and(|e| e.contains("are apart"))), "{:?}", o.members);
+}
+
+/// A face width asked of the second bevel member sizes the pair; two different widths are refused.
+#[test]
+fn a_face_width_asked_of_either_bevel_member_is_kept() {
+    let items = vec![
+        line([0.0; 3], [0.0, 0.0, -60.0]),
+        line([0.0; 3], [60.0, 0.0, 0.0]),
+        circle([0.0, 0.0, -30.0], Z, 20.0),
+        circle([20.0, 0.0, 0.0], [1.0, 0.0, 0.0], 30.0),
+    ];
+    let mut asked = items.clone();
+    asked[3].ask.face_width = Some(7.0);
+    let o = read(&asked, None, &Simple::default(), &Spec::default());
+    assert_eq!(o.solved.as_ref().map(|s| s.spec.face_width), Some(7.0), "{:?}", o.members);
+    asked[2].ask.face_width = Some(9.0);
+    let o = read(&asked, None, &Simple::default(), &Spec::default());
+    assert!(o.members.iter().any(|m| m.error.as_deref().is_some_and(|e| e.contains("one face width"))), "{:?}", o.members);
+}
+
 /// Crossed gears touch where their shafts pass closest: gear 1 on the z axis, gear 2's shaft
 /// along x through (0, 30, 0), the common perpendicular the y axis from (0, 0, 0) to (0, 30, 0).
 /// Radii 20 + 10 = 30 fit the offset; gear 2 centred 6 mm along its shaft from (0, 30, 0)
 /// meets gear 1 nowhere.
 #[test]
 fn crossed_gears_must_sit_where_their_shafts_pass_closest() {
-    let at = |x: f64| vec![circle([0.0; 3], Z, 20.0), circle([x, 30.0, 0.0], [1.0, 0.0, 0.0], 10.0)];
+    // Crossed helicals asked: at 90° with no family the selector would make a worm and wheel.
+    let at = |x: f64| {
+        let mut items = vec![circle([0.0; 3], Z, 20.0), circle([x, 30.0, 0.0], [1.0, 0.0, 0.0], 10.0)];
+        items[0].ask.role = Some(Role::Gear(Kind::CrossedHelical));
+        items
+    };
     let o = read(&at(0.0), None, &Simple::default(), &Spec::default());
     assert!(o.members.iter().all(|m| m.error.is_none()), "{:?}", o.members);
+    let s = &o.solved.as_ref().expect("solved").spec;
+    assert_eq!(s.kind, Kind::CrossedHelical);
+    // The members' pitch diameters are the transverse ones, module / cos β a tooth.
+    let b2 = s.shaft_angle - s.helix;
+    for (m, z, b) in [(&o.members[0], s.teeth, s.helix), (&o.members[1], s.teeth2, b2)] {
+        let want = s.module * f64::from(z) / b.to_radians().cos().abs();
+        assert!((m.pitch_diameter.unwrap() - want).abs() < 1e-9, "{:?} vs {want}", m.pitch_diameter);
+    }
     let o = read(&at(6.0), None, &Simple::default(), &Spec::default());
     let e = o.members[1].error.as_deref().unwrap_or_default();
     assert!(e.contains("member 2 is 6 mm along its shaft from where the shafts pass closest"), "{:?}", o.members);
