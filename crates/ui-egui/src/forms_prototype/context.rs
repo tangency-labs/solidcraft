@@ -77,7 +77,7 @@ const BROWSER_LIMIT: &str = "forms.context.browser_limit";
 
 #[cfg(any(target_arch = "wasm32", test))]
 fn browser_simple_body(body: &doc::kernel::Body) -> bool {
-    use solidcore_record::brep::{Curve, Curve2, Loop, Surface};
+    use solidcraft_kernel::api::record::brep::{Curve, Curve2, Loop, Surface};
 
     let record = body.record();
     !body.is_mesh()

@@ -1,4 +1,5 @@
 use super::*;
+use solidcraft_derive::json;
 
 fn run(s: &mut Session, command: &str, params: Value) -> Value {
     s.execute(command, &params).unwrap()
@@ -845,4 +846,424 @@ fn move_sketches_takes_a_name_that_looks_like_an_id_as_the_name() {
         let component = |id: u64| s.doc.feature(id).map(|f| f.component);
         assert_eq!((component(named) == Some(part), component(numbered) == Some(part)), (moves_named, !moves_named), "{key}");
     }
+}
+
+/// A 40 × 30 × 6 plate (a sketched rectangle, extruded) with a 4 mm through-bore at (9, 8), all made in the design. When `turn`
+/// is given, a component turned about X by that many degrees exists, and `component.move_features`
+/// moves the sketch, plate and bore into it. A rigid move keeps the world, so the volume stays
+/// 40·30·6 − π·2²·6 = 7200 − 24π ≈ 7124.602 for every turn, and the bore stays at (9, 8).
+fn moved_bored_plate(turn: Option<f64>, boxed: bool) -> (Session, u64) {
+    let mut s = Session::default();
+    if boxed {
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 6, "body_name": "Plate"}));
+    } else {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 6, "body_name": "Plate"}));
+    }
+    run(&mut s, "solid.hole", json!({"position": [9, 8, 6], "direction": [0, 0, -1], "diameter": 4, "name": "Bore"}));
+    let part = run(&mut s, "component.create", json!({"name": "Destination", "grounded": false}));
+    let component = part["component"].as_u64().unwrap();
+    if let Some(angle) = turn {
+        run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "axis": [1, 0, 0], "angle": format!("{angle} deg")}));
+    }
+    let names: Vec<String> = s.doc.features.iter().map(|f| f.name.clone()).collect();
+    run(&mut s, "component.move_features", json!({"features": names, "component": component}));
+    (s, component)
+}
+
+fn assert_moved_bore(s: &Session, component: u64, what: &str) {
+    assert_bore_of(s, "Plate", component, what);
+}
+
+fn assert_bore_of(s: &Session, name: &str, component: u64, what: &str) {
+    use solidcraft_kernel::PointClass::{Inside, Outside};
+
+    let state = s.world_state().unwrap();
+    let plate = state.body(name).unwrap();
+    assert_eq!(plate.component, component, "{what}");
+    let expected = 40.0 * 30.0 * 6.0 - std::f64::consts::PI * 2.0 * 2.0 * 6.0;
+    let actual = plate.measure().unwrap().volume;
+    assert!((actual - expected).abs() < 1e-6, "{what}: plate volume {actual}, expected {expected}");
+    let probe = |x: f64, y: f64| plate.body.classify_point(Vec3::new(x, y, 3.0)).unwrap();
+    assert_eq!(probe(9.0, 8.0), Outside, "{what}: the bore is at its place in the world");
+    assert_eq!(probe(13.0, 8.0), Inside, "{what}: material beside the bore");
+    assert_eq!(probe(9.0, 12.0), Inside, "{what}: material beside the bore");
+}
+
+/// Moving a body with its hole into a component turned about X keeps the bore where it was in
+/// the world, as moving into an unturned one does, through undo, redo and reopening.
+#[test]
+fn move_features_keeps_a_bore_in_a_component_turned_about_x() {
+    for (turn, boxed) in [None, Some(0.0), Some(30.0), Some(90.0)].into_iter().flat_map(|t| [(t, false), (t, true)]) {
+        let what = format!("turn {turn:?}, primitive box {boxed}");
+        let (mut s, component) = moved_bored_plate(turn, boxed);
+        assert_moved_bore(&s, component, &what);
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.redo", json!({}));
+        assert_moved_bore(&s, component, &format!("{what} after undo and redo"));
+        let reopened = Session { doc: solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into(), ..Session::default() };
+        let mut reopened = reopened;
+        reopened.refresh();
+        assert_moved_bore(&reopened, component, &format!("{what} reopened"));
+    }
+}
+
+/// Pasting a body with its bore into a component turned about X puts the copy where the original
+/// is in the world, the same as moving them does, through undo, redo and reopening.
+#[test]
+fn paste_keeps_a_bore_in_a_component_turned_about_x() {
+    for (turn, boxed) in [None, Some(0.0), Some(30.0), Some(90.0)].into_iter().flat_map(|t| [(t, false), (t, true)]) {
+        let what = format!("paste, turn {turn:?}, primitive box {boxed}");
+        let mut s = Session::default();
+        if boxed {
+            run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 6, "body_name": "Plate"}));
+        } else {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 6, "body_name": "Plate"}));
+        }
+        run(&mut s, "solid.hole", json!({"position": [9, 8, 6], "direction": [0, 0, -1], "diameter": 4, "name": "Bore"}));
+        let part = run(&mut s, "component.create", json!({"name": "Destination", "grounded": false}));
+        let component = part["component"].as_u64().unwrap();
+        if let Some(angle) = turn {
+            run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "axis": [1, 0, 0], "angle": format!("{angle} deg")}));
+        }
+        let names: Vec<String> = s.doc.features.iter().map(|f| f.name.clone()).collect();
+        run(&mut s, "timeline.copy", json!({"features": names}));
+        run(&mut s, "timeline.paste", json!({"component": component}));
+        assert_bore_of(&s, "Plate (2)", component, &what);
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.redo", json!({}));
+        assert_bore_of(&s, "Plate (2)", component, &format!("{what} after undo and redo"));
+        let mut reopened = Session { doc: solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into(), ..Session::default() };
+        reopened.refresh();
+        assert_bore_of(&reopened, "Plate (2)", component, &format!("{what} reopened"));
+    }
+}
+
+/// A box made while a component turned 30 degrees about X is active is square to that component,
+/// as it was before boxes could carry a turn: it stores no turn, and in the world its edges run
+/// along the component's axes (a 10 mm cube then spans 10 in X and 10 (cos 30 + sin 30) in Y and Z).
+#[test]
+fn a_new_box_in_a_turned_component_is_square_to_the_component() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Destination", "grounded": false}));
+    let component = part["component"].as_u64().unwrap();
+    run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "axis": [1, 0, 0], "angle": "30 deg"}));
+    run(&mut s, "component.activate", json!({"component": component}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
+    let feature = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Box { .. })).unwrap();
+    assert!(matches!(feature.kind, solidcraft_doc::FeatureKind::Box { turn: None, .. }), "a new box carries no turn: {:?}", feature.kind);
+    let bounds = s.world_state().unwrap().body("Cube").unwrap().mesh().bounds();
+    let span = 10.0 * (30f64.to_radians().cos() + 30f64.to_radians().sin());
+    let (dx, dy, dz) = (bounds.max.x - bounds.min.x, bounds.max.y - bounds.min.y, bounds.max.z - bounds.min.z);
+    assert!(
+        (dx - 10.0).abs() < 1e-6 && (dy - span).abs() < 1e-6 && (dz - span).abs() < 1e-6,
+        "world extent {dx} x {dy} x {dz}, expected 10 x {span} x {span}"
+    );
+}
+
+/// Editing a box that was moved into a turned component keeps its turn: lengthening the plate
+/// from 40 to 50 leaves the bore at (9, 8) in the world and the plate 50 x 30 x 6 less the bore.
+#[test]
+fn editing_a_moved_box_keeps_its_turn_and_its_bore() {
+    use solidcraft_kernel::PointClass::{Inside, Outside};
+
+    let (mut s, component) = moved_bored_plate(Some(30.0), true);
+    let name = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Box { .. })).unwrap().name.clone();
+    let turn_of = |s: &Session| match &s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Box { .. })).unwrap().kind {
+        solidcraft_doc::FeatureKind::Box { turn, .. } => *turn,
+        _ => None,
+    };
+    let before = turn_of(&s);
+    assert!(before.is_some(), "the move turned the box");
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": name, "command": "solid.box", "params": {"corner": [0, 0, 0], "length": 50, "width": 30, "height": 6, "body_name": "Plate"}}),
+    );
+    assert_eq!(turn_of(&s), before, "the edit keeps the turn");
+    let state = s.world_state().unwrap();
+    let plate = state.body("Plate").unwrap();
+    assert_eq!(plate.component, component);
+    let expected = 50.0 * 30.0 * 6.0 - std::f64::consts::PI * 2.0 * 2.0 * 6.0;
+    let actual = plate.measure().unwrap().volume;
+    assert!((actual - expected).abs() < 1e-6, "plate volume {actual}, expected {expected}");
+    let probe = |x: f64, y: f64| plate.body.classify_point(Vec3::new(x, y, 3.0)).unwrap();
+    assert_eq!(probe(9.0, 8.0), Outside, "the bore stays at (9, 8) in the world");
+    assert_eq!(probe(13.0, 8.0), Inside, "material beside the bore");
+    assert_eq!(probe(45.0, 8.0), Inside, "the lengthened end is material");
+}
+
+/// The step that puts a new feature's world geometry into the active component's frame
+/// (`to_active_frame_geometry`) leaves a box square to the component: its corner moves, its turn
+/// stays as it was (none for a new box). Only a move or paste turns a box.
+#[test]
+fn putting_a_new_box_into_a_turned_active_component_adds_no_turn() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Destination", "grounded": false}));
+    let component = part["component"].as_u64().unwrap();
+    run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "axis": [1, 0, 0], "angle": "30 deg"}));
+    run(&mut s, "component.activate", json!({"component": component}));
+    let e = |v: &str| solidcraft_doc::Expr::new(v.to_string());
+    let mut kind = solidcraft_doc::FeatureKind::Box {
+        corner: [e("0"), e("10"), e("0")],
+        length: e("10"),
+        width: e("10"),
+        height: e("10"),
+        operation: solidcraft_doc::Operation::NewBody,
+        centred: false,
+        turn: None,
+    };
+    crate::cmd::component::to_active_frame_geometry(&s, &mut kind);
+    assert!(matches!(kind, solidcraft_doc::FeatureKind::Box { turn: None, .. }), "a new box carries no turn: {kind:?}");
+}
+
+/// A box's `turn` is a rotation. Whatever else is written there (a scale, a mirror, a shear,
+/// NaN, a translation) is refused where it enters, by name, and the design is left as it was;
+/// real rotations, with the float noise a saved design carries, are still taken.
+#[test]
+fn a_box_turn_must_be_a_rotation() {
+    let turn_of = |s: &Session| match &s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Box { .. })).unwrap().kind {
+        solidcraft_doc::FeatureKind::Box { turn, .. } => *turn,
+        _ => None,
+    };
+    let rot_x = |deg: f64| {
+        let (sin, cos) = deg.to_radians().sin_cos();
+        json!([[1, 0, 0, 0], [0, cos, sin, 0], [0, -sin, cos, 0], [0, 0, 0, 1]])
+    };
+    let (mut s, component) = moved_bored_plate(Some(30.0), true);
+    let name = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Box { .. })).unwrap().name.clone();
+    let hostile = [
+        ("scale 2x", json!([[2, 0, 0, 0], [0, 2, 0, 0], [0, 0, 2, 0], [0, 0, 0, 1]])),
+        ("mirror", json!([[-1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]])),
+        ("shear", json!([[1, 0.5, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]])),
+        ("translation", json!([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [5, 0, 0, 1]])),
+    ];
+    let before = s.doc.to_json();
+    for (what, turn) in &hostile {
+        let e = s.execute("timeline.edit", &json!({"feature": name, "set": {"turn": turn}}));
+        let message = format!("{:?}", e.as_ref().err());
+        assert!(e.is_err() && message.contains("turn") && message.contains("rotation"), "{what}: {message}");
+        assert_eq!(s.doc.to_json(), before, "{what}: the design is unchanged");
+    }
+    // JSON cannot carry NaN or infinity, but a feature built in code can: refused where it is added.
+    for bad in [f64::NAN, f64::INFINITY] {
+        let mut kind = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Box { .. })).unwrap().kind.clone();
+        if let solidcraft_doc::FeatureKind::Box { turn: Some(t), .. } = &mut kind {
+            t[1][1] = bad;
+        }
+        let e = (*s.doc).clone().add_feature(kind, None);
+        let message = format!("{:?}", e.as_ref().err());
+        assert!(e.is_err() && message.contains("turn") && message.contains("rotation"), "{bad}: {message}");
+    }
+    // The same through a saved design: refused on open, naming the turn.
+    let mut json_doc: Value = serde_json::from_str(&before).unwrap();
+    for (what, turn) in &hostile[..] {
+        let features = json_doc["features"].as_array_mut().unwrap();
+        let feature = features.iter_mut().find(|f| f.to_string().contains("\"turn\"")).unwrap();
+        let holder = if feature.get("turn").is_some() { feature } else { &mut feature["kind"] };
+        holder["turn"] = turn.clone();
+        let text = json_doc.to_string();
+        let e = solidcraft_doc::Document::from_json(&text);
+        let message = format!("{:?}", e.as_ref().err());
+        assert!(e.is_err() && message.contains("turn") && message.contains("rotation"), "open with {what}: {message}");
+    }
+    // Real rotations are taken: 30 degrees about X, a quarter turn, and one with 1e-12 noise.
+    let mut noisy = rot_x(30.0);
+    noisy[1][1] = json!(noisy[1][1].as_f64().unwrap() + 1e-12);
+    for (what, turn) in [("30 degrees", rot_x(30.0)), ("90 degrees", rot_x(90.0)), ("noisy", noisy)] {
+        let e = s.execute("timeline.edit", &json!({"feature": name, "set": {"turn": turn}}));
+        assert!(e.is_ok(), "{what} is a rotation: {:?}", e.err());
+        assert!(turn_of(&s).is_some(), "{what}: stored");
+        let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json());
+        assert!(reopened.is_ok(), "{what}: reopens: {:?}", reopened.err());
+    }
+    let _ = component;
+    // `solid.box` and a redefine take no `turn` (a stray one is not read): none is ever stored.
+    let _ = s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "turn": hostile[0].1}));
+    let _ = s.execute(
+        "timeline.redefine",
+        &json!({"feature": name, "command": "solid.box", "params": {"corner": [0, 0, 0], "length": 50, "width": 30, "height": 6, "turn": hostile[0].1}}),
+    );
+    for f in s.doc.features.iter() {
+        if let solidcraft_doc::FeatureKind::Box { turn: Some(t), .. } = &f.kind {
+            assert!(solidcraft_doc::is_turn(t), "`{}` holds a turn that is not a rotation: {t:?}", f.name);
+        }
+    }
+}
+
+fn rot_x_matrix(deg: f64) -> solidcraft_doc::Mat {
+    let (sin, cos) = deg.to_radians().sin_cos();
+    [[1.0, 0.0, 0.0, 0.0], [0.0, cos, sin, 0.0], [0.0, -sin, cos, 0.0], [0.0, 0.0, 0.0, 1.0]]
+}
+
+/// A saved design text with the first box's `turn` replaced by `turn`.
+fn with_saved_turn(text: &str, turn: &Value) -> String {
+    let mut doc: Value = serde_json::from_str(text).unwrap();
+    let features = doc["features"].as_array_mut().unwrap();
+    let feature = features.iter_mut().find(|f| f.to_string().contains("\"turn\"")).unwrap();
+    let holder = if feature.get("turn").is_some() { feature } else { &mut feature["kind"] };
+    holder["turn"] = turn.clone();
+    doc.to_string()
+}
+
+fn box_turn_of(s: &Session) -> solidcraft_doc::Mat {
+    s.doc.features.iter().find_map(|f| if let solidcraft_doc::FeatureKind::Box { turn, .. } = &f.kind { *turn } else { None }).unwrap()
+}
+
+fn plate_volume(s: &Session) -> f64 {
+    s.world_state().unwrap().body("Plate").unwrap().measure().unwrap().volume
+}
+
+/// One measure and one tolerance decide whether a matrix is a rotation, for a placement and for
+/// a box's turn alike: a uniform scale of 1 + 5e-7 is both, and one of 1 + 1e-2 is neither.
+#[test]
+fn a_placement_and_a_box_turn_share_one_rotation_tolerance() {
+    let scaled = |by: f64| {
+        let mut m = rot_x_matrix(30.0);
+        for row in m.iter_mut().take(3) {
+            for v in row.iter_mut().take(3) {
+                *v *= by;
+            }
+        }
+        m
+    };
+    for by in [1.0, 1.0 + 5e-7, 1.0 - 5e-7, 1.0 + 1.6e-6] {
+        let m = scaled(by);
+        assert!(solidcraft_doc::is_placement(&m), "a placement scaled by {by}");
+        assert!(solidcraft_doc::is_turn(&m), "a turn scaled by {by}");
+    }
+    let m = scaled(1.0 + 1e-2);
+    assert!(!solidcraft_doc::is_placement(&m) && !solidcraft_doc::is_turn(&m), "scaled by 1.01 is neither");
+}
+
+/// A saved design whose turn drifted a little (1.6e-6 in a column length) reopens as the nearest
+/// rotation: the same body, the same volume to 1e-9. One that drifted 1e-2 is refused, by name.
+#[test]
+fn a_drifted_saved_turn_reopens_as_the_nearest_rotation() {
+    let (s, component) = moved_bored_plate(Some(30.0), true);
+    let saved = s.doc.to_json();
+    let expected = plate_volume(&s);
+    let exact = box_turn_of(&s);
+    let mut drifted = exact;
+    for (row, by) in [(0, 1.0 + 1.6e-6), (1, 1.0 - 1.6e-6)] {
+        for v in drifted[row].iter_mut().take(3) {
+            *v *= by;
+        }
+    }
+    drifted[2][0] += 1.0e-6;
+    drifted[0][2] += 1.0e-6;
+    assert!(solidcraft_doc::rotation_deviation(&drifted) > 1.5e-6);
+    let text = with_saved_turn(&saved, &json!(drifted));
+    let reopened_doc = solidcraft_doc::Document::from_json(&text);
+    assert!(reopened_doc.is_ok(), "a drift of 1.6e-6 reopens: {:?}", reopened_doc.err());
+    let mut reopened = Session { doc: reopened_doc.unwrap().into(), ..Session::default() };
+    reopened.refresh();
+    let volume = plate_volume(&reopened);
+    assert!(((volume - expected) / expected).abs() < 1e-9, "same volume: {volume} vs {expected}");
+    assert_bore_of(&reopened, "Plate", component, "drifted turn reopened");
+    // What it saves again is an exact rotation.
+    let again = solidcraft_doc::Document::from_json(&reopened.doc.to_json());
+    assert!(again.is_ok(), "{:?}", again.err());
+
+    // Far from a rotation: refused, in words naming `turn`.
+    let mut far = exact;
+    far[1][1] *= 1.0 + 1e-2;
+    let e = solidcraft_doc::Document::from_json(&with_saved_turn(&saved, &json!(far)));
+    let message = format!("{:?}", e.as_ref().err());
+    assert!(e.is_err() && message.contains("turn"), "a drift of 1e-2 is refused: {message}");
+}
+
+/// Entered through `timeline.edit`, a turn within the tolerance is stored as the nearest rotation,
+/// so what is saved is exact.
+#[test]
+fn a_turn_within_the_tolerance_is_stored_as_the_nearest_rotation() {
+    let (mut s, _) = moved_bored_plate(Some(30.0), true);
+    let name = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Box { .. })).unwrap().name.clone();
+    let expected = plate_volume(&s);
+    let exact = box_turn_of(&s);
+    let mut drifted = exact;
+    for v in drifted[1].iter_mut().take(3) {
+        *v *= 1.0 + 3e-6;
+    }
+    run(&mut s, "timeline.edit", json!({"feature": name, "set": {"turn": drifted}}));
+    let stored = box_turn_of(&s);
+    for (a, b) in stored.iter().flatten().zip(exact.iter().flatten()) {
+        assert!((a - b).abs() < 1e-12, "stored {stored:?}");
+    }
+    s.refresh();
+    assert!(((plate_volume(&s) - expected) / expected).abs() < 1e-9);
+}
+
+/// Moving a box composes its turn with the frame it moves by. A frame within the tolerance (each
+/// axis scaled by 1 + 4e-7) must not let the stored turn drift out of it: 1000 such moves still
+/// save and reopen, and so do two (each step stays a rotation).
+#[test]
+fn composing_noisy_frames_keeps_the_box_turn_a_rotation() {
+    let e = |v: &str| solidcraft_doc::Expr::new(v.to_string());
+    let mut kind = solidcraft_doc::FeatureKind::Box {
+        corner: [e("0"), e("0"), e("0")],
+        length: e("10"),
+        width: e("10"),
+        height: e("10"),
+        operation: solidcraft_doc::Operation::NewBody,
+        centred: false,
+        turn: None,
+    };
+    let mut frame =
+        solidcraft_doc::rigid(Vec3::new(1.0, 2.0, 3.0), Vec3::ZERO, Vec3::new(1.0, 2.0, 3.0) * (1.0 / 14.0_f64.sqrt()), 0.35_f64.to_radians());
+    for row in frame.iter_mut().take(3) {
+        for v in row.iter_mut().take(3) {
+            *v *= 1.0 + 4e-7;
+        }
+    }
+    assert!(solidcraft_doc::is_placement(&frame), "the frame is within the placement tolerance");
+    for step in 1..=1000 {
+        kind.transform_geometry(&frame);
+        let solidcraft_doc::FeatureKind::Box { turn: Some(turn), .. } = &kind else {
+            assert!(step == 0, "step {step}: the box has a turn");
+            continue;
+        };
+        let turn = *turn;
+        assert!(solidcraft_doc::is_turn(&turn), "step {step}: {turn:?}");
+        if step <= 3 || step == 1000 {
+            let mut doc = solidcraft_doc::Document::default();
+            let added = doc.add_feature(kind.clone(), None);
+            assert!(added.is_ok(), "step {step}: add: {:?}", added.err());
+            let reopened = solidcraft_doc::Document::from_json(&doc.to_json());
+            assert!(reopened.is_ok(), "step {step}: reopens: {:?}", reopened.err());
+        }
+    }
+}
+
+/// A turn written in the wrong shape (3 x 3, five elements, text) is refused in words that name
+/// `turn`, through a command and through a saved design. `null` still means no turn.
+#[test]
+fn a_box_turn_of_the_wrong_shape_is_refused_naming_turn() {
+    let (mut s, _) = moved_bored_plate(Some(30.0), true);
+    let name = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Box { .. })).unwrap().name.clone();
+    let saved = s.doc.to_json();
+    let shapes = [
+        ("3 x 3", json!([[1, 0, 0], [0, 1, 0], [0, 0, 1]])),
+        ("five elements", json!([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1], [0, 0, 0, 0]])),
+        ("text", json!("identity")),
+        ("number", json!(1)),
+        ("NaN as text", json!([["NaN", 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]])),
+    ];
+    for (what, turn) in &shapes {
+        let e = s.execute("timeline.edit", &json!({"feature": name, "set": {"turn": turn}}));
+        let message = format!("{:?}", e.as_ref().err());
+        assert!(e.is_err() && message.contains("turn"), "edit with {what}: {message}");
+        let e = solidcraft_doc::Document::from_json(&with_saved_turn(&saved, turn));
+        let message = format!("{:?}", e.as_ref().err());
+        assert!(e.is_err() && message.contains("turn"), "open with {what}: {message}");
+    }
+    assert_eq!(s.doc.to_json(), saved, "the design is unchanged");
+    // `null` is no turn, as older files wrote it.
+    let e = solidcraft_doc::Document::from_json(&with_saved_turn(&saved, &Value::Null));
+    assert!(e.is_ok(), "null is no turn: {:?}", e.err());
 }

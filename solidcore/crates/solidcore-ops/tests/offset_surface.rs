@@ -115,10 +115,139 @@ fn bad_arguments_are_refused() {
     assert!(offset_surface(&b, &o, &[0], 1.0, 0.0).is_err());
 }
 
-/// Offsetting a `TightCorner` face directly on `main`: `d = 0` copies the exact patch (identical
-/// concave/convex area), while non-zero offsets (`±0.5`) across the smooth order-1 apex `P` are
-/// cleanly refused on `main` (the separate smooth-pole offset PR upgrades both directions to
-/// valid offset sheets).
+/// A smooth order-1 polar rational NURBS cap (an octant of a radius-10 sphere stripped of its
+/// analytic `Sphere` tag so it offsets through the general rational-spline certified offsetter
+/// across its `(0, 0, 10)` pole):
+/// - direct face offset in both directions (`±2`) yields valid sheets with exact area
+///   `(pi/2) * (10 ± 2)^2`, and past the centre (`-10.5`) is refused;
+/// - shelling the 4-face octant solid in both directions (`±1`, opening the three planar faces
+///   or opening `z = 0` alone) yields valid solids matching closed-form spherical-shell volume.
+#[test]
+fn smooth_order1_polar_rational_cap_offsets_and_shells_in_both_directions() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{BooleanOp, CheckLevel};
+    use solidcore_record::brep::Surface;
+
+    all_fixes();
+
+    let sphere = make_sphere([0.0; 3], 10.0).unwrap();
+    let box_oct = make_box([0.0; 3], [12.0; 3]).unwrap();
+    let octant = boolean(sphere, box_oct, BooleanOp::Intersect)
+        .unwrap()
+        .unwrap();
+    let (mut rec, _) = octant.to_record().unwrap();
+
+    // Strip the analytic `Sphere` wrapper so the octant cap is a plain rational NURBS surface
+    // with a smooth order-1 pole at (0, 0, 10) and must pass through certified spline offsetting.
+    let mut cap_idx = None;
+    for (i, f) in rec.faces.iter_mut().enumerate() {
+        if matches!(f.surface, Surface::Sphere { .. }) {
+            let nurbs = f.nurbs.take().unwrap();
+            assert!(
+                matches!(nurbs, Surface::RationalSpline { .. }),
+                "expected rational spline NURBS form, got {nurbs:?}"
+            );
+            f.surface = nurbs;
+            cap_idx = Some(i);
+        }
+    }
+    let cap = cap_idx.unwrap();
+
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    body.check_solid().unwrap();
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+
+    // 1. Direct face offset of the rational-spline polar cap in both directions.
+    for (dist, want_r) in [(-2.0_f64, 8.0_f64), (2.0_f64, 12.0_f64)] {
+        let (off, closed) = offset_surface(&body, &order, &[cap], dist, 0.01)
+            .unwrap_or_else(|e| panic!("octant cap offset d={dist} failed: {e}"));
+        assert!(!closed);
+        let check = off.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "d={dist}: {check}");
+        let want_area = 0.5 * PI * want_r * want_r;
+        let got_area = off.area(1e-8).unwrap();
+        assert!(
+            rel(got_area, want_area) < 1e-6,
+            "d={dist}: area {got_area} vs {want_area}"
+        );
+        // Record v5 offset definition round-trip: re-importing re-certifies `offset_net_bound`.
+        let (off_rec, _) = off.to_record().unwrap();
+        let (reimported, _) = Body::from_record(&off_rec, false).unwrap();
+        assert!(
+            reimported.check(CheckLevel::All).unwrap().is_valid(),
+            "d={dist}: reimported offset record invalid"
+        );
+        assert!(rel(reimported.area(1e-8).unwrap(), want_area) < 1e-6);
+    }
+    // Past the centre of curvature (R = 10): cleanly refused.
+    assert!(offset_surface(&body, &order, &[cap], -10.5, 0.01).is_err());
+
+    // 2. Shell opening all three planar faces: exact spherical octant shell volume
+    //    (pi/6) * |10^3 - (10 + t)^3|.
+    let planes: Vec<usize> = (0..order.faces.len()).filter(|&i| i != cap).collect();
+    assert_eq!(planes.len(), 3);
+    for (thickness, want_vol) in [
+        (-1.0_f64, (PI / 6.0) * (1000.0 - 729.0)),
+        (1.0_f64, (PI / 6.0) * (1331.0 - 1000.0)),
+    ] {
+        let (sh, ord) = Body::from_record(&rec, true).unwrap();
+        solidcore_ops::shell(&sh, &ord, &planes, thickness)
+            .unwrap_or_else(|e| panic!("3-open shell t={thickness} failed: {e}"));
+        sh.check_solid().unwrap();
+        let report = sh.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "3-open shell t={thickness}: {report}");
+        let got_vol = sh.volume(1e-8).unwrap();
+        assert!(
+            rel(got_vol, want_vol) < 1e-6,
+            "3-open shell t={thickness}: vol {got_vol} vs {want_vol}"
+        );
+    }
+
+    // 3. Cylinder (r = 10, h = 10) topped by a rational-NURBS hemispherical dome (r = 10, smooth
+    //    order-1 pole at (0, 0, 20)), shelled opening the z = 0 base in both directions (+-1):
+    //    exact closed-form volumes (1112/3)*pi inward and (1292/3)*pi outward.
+    let cyl = make_cylinder([0.0; 3], 10.0, 10.0).unwrap();
+    let dome_sphere = make_sphere([0.0, 0.0, 10.0], 10.0).unwrap();
+    let capsule = boolean(cyl, dome_sphere, BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let (mut cap_rec, _) = capsule.to_record().unwrap();
+    let mut stripped_dome = 0usize;
+    for f in &mut cap_rec.faces {
+        if matches!(f.surface, Surface::Sphere { .. }) {
+            let nurbs = f.nurbs.take().unwrap();
+            assert!(matches!(nurbs, Surface::RationalSpline { .. }));
+            f.surface = nurbs;
+            stripped_dome += 1;
+        }
+    }
+    assert!(stripped_dome >= 1, "capsule has a hemispherical dome face");
+    for (thickness, want_vol) in [
+        (-1.0_f64, (1112.0 / 3.0) * PI),
+        (1.0_f64, (1292.0 / 3.0) * PI),
+    ] {
+        let (sh, ord) = Body::from_record(&cap_rec, true).unwrap();
+        let bottom = face_at(&sh, &ord, [0.0, 0.0, 0.0]);
+        solidcore_ops::shell(&sh, &ord, &[bottom], thickness)
+            .unwrap_or_else(|e| panic!("dome-capsule shell t={thickness} failed: {e}"));
+        sh.check_solid().unwrap();
+        let report = sh.check(CheckLevel::All).unwrap();
+        assert!(
+            report.is_valid(),
+            "dome-capsule shell t={thickness}: {report}"
+        );
+        let got_vol = sh.volume(1e-8).unwrap();
+        assert!(
+            rel(got_vol, want_vol) < 1e-6,
+            "dome-capsule shell t={thickness}: vol {got_vol} vs {want_vol}"
+        );
+    }
+}
+
+/// Offsetting a `TightCorner` face directly across its smooth order-1 apex `P`: `d = 0` copies
+/// the exact patch (identical concave/convex area), and non-zero offsets (`±0.5`) produce valid
+/// offset sheets on both concave and convex corners whose areas match across the normal-flip
+/// symmetry (`concave(+0.5) == convex(-0.5)` and `concave(-0.5) == convex(+0.5)`).
 #[test]
 fn tight_corner_face_offsets_in_both_directions() {
     use solidcore_ops::blend::{blend, Blend, Corners};
@@ -204,6 +333,7 @@ fn tight_corner_face_offsets_in_both_directions() {
     .unwrap();
 
     let mut base_areas = Vec::new();
+    let mut offset_areas = Vec::new();
     for (label, body, want_tc) in [("concave", &concave, 2usize), ("convex", &convex, 4usize)] {
         let (rec, order) = body.to_record().unwrap();
         let tc_faces: Vec<usize> = rec
@@ -228,15 +358,43 @@ fn tight_corner_face_offsets_in_both_directions() {
         let base_area = copy.area(1e-7).unwrap();
         assert!(base_area > 1.0, "{label}: base area {base_area}");
 
-        for dist in [-0.5_f64, 0.5_f64] {
-            let err = offset_surface(body, &order, &[tc], dist, 0.01).unwrap_err();
+        let mut pair = [0.0_f64; 2];
+        for (idx, dist) in [-0.5_f64, 0.5_f64].into_iter().enumerate() {
+            let (off, closed) = offset_surface(body, &order, &[tc], dist, 0.01)
+                .unwrap_or_else(|e| panic!("{label} d={dist} offset failed: {e}"));
+            assert!(!closed);
+            let check = off.check(CheckLevel::All).unwrap();
+            assert!(check.is_valid(), "{label} d={dist}: check {check}");
+            let area = off.area(1e-7).unwrap();
+            assert!(area > 0.5, "{label} d={dist}: area {area}");
+            let (off_rec, _) = off.to_record().unwrap();
+            let (reimported, _) = Body::from_record(&off_rec, false).unwrap();
             assert!(
-                !err.to_string().is_empty(),
-                "{label} d={dist}: empty refusal"
+                reimported.check(CheckLevel::All).unwrap().is_valid(),
+                "{label} d={dist}: reimported offset record invalid"
             );
+            assert!(rel(reimported.area(1e-7).unwrap(), area) < 1e-6);
+            pair[idx] = area;
         }
+        assert!(
+            pair[0] != pair[1] && (pair[0] - base_area) * (pair[1] - base_area) < 0.0,
+            "{label}: offset areas {pair:?} should bracket base area {base_area}"
+        );
         base_areas.push(base_area);
+        offset_areas.push(pair);
     }
     // Concave and convex TightCorner patches have identical geometry with opposite normal signs.
     assert!(rel(base_areas[0], base_areas[1]) < 1e-7);
+    assert!(
+        rel(offset_areas[0][0], offset_areas[1][1]) < 1e-6,
+        "concave(-0.5) {} vs convex(+0.5) {}",
+        offset_areas[0][0],
+        offset_areas[1][1]
+    );
+    assert!(
+        rel(offset_areas[0][1], offset_areas[1][0]) < 1e-6,
+        "concave(+0.5) {} vs convex(-0.5) {}",
+        offset_areas[0][1],
+        offset_areas[1][0]
+    );
 }

@@ -15,7 +15,9 @@ fn main() {
     };
     let body = std::fs::read(file)
         .ok()
-        .and_then(|b| step_export::import(&b, &step_export::Limits::default()).ok())
+        .and_then(|b| {
+            solidcore_step_export::import(&b, &solidcore_step_export::Limits::default()).ok()
+        })
         .and_then(|m| m.bodies.into_iter().nth(index));
     let Some(body) = body else {
         eprintln!("no body {index} in {file}");

@@ -6,8 +6,8 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
 
+use cad_values::Vec3;
 use common::*;
-use solidcore_record::Vec3;
 use solidcraft_doc::{Document, FeatureKind, Model, Operation, UserMaterial, dir_expr, point_expr};
 use solidcraft_exchange::{
     BodyName, Elasticity, Error, FaceName, Grams, MaterialAxes, Mm, Mm2, Mm3, Options, Override, ParameterValue, Point, Property, Quantity, Radians,
@@ -102,6 +102,7 @@ fn a_torus_and_a_cone_are_their_analytic_surfaces() {
             top_radius: "5".into(),
             height: "10".into(),
             operation: Operation::NewBody,
+            references: Vec::new(),
         },
         None,
     )
@@ -336,7 +337,7 @@ fn hostile_input_is_refused_without_panicking() {
     assert!(matches!(open(b"not a design"), Err(Error::Read(_))));
     assert!(matches!(open(&[0xff, 0xfe, 0x00]), Err(Error::Read(_))));
     let mut doc = box_doc("20 mm");
-    doc.text_params.push(solidcraft_doc::text_params::TextParam { name: "label".into(), text: "A".into(), comment: String::new() });
+    doc.text_params.push(solidcraft_doc::text_params::TextParam { name: "label".into(), text: "A".into(), comment: String::new(), built: false });
     let design = open(&bytes(&doc)).unwrap();
     let with = |name: &str, value: Override| design.snapshot(&Options::default().with_override(name, value));
     let length = |v: f64| Override::Value(Quantity::Length(Mm(v)));
@@ -473,6 +474,7 @@ fn mass_size_shells_and_failures_come_when_asked() {
             height: "1".into(),
             operation: Operation::NewBody,
             centred: false,
+            turn: None,
         },
         None,
     )

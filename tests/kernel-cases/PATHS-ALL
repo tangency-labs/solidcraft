@@ -2,50 +2,53 @@
 # (scripts/ci/kernel_rig_plan.py). One git pathspec glob a line, relative to the repository root:
 # `*` stays within a folder, `**` crosses folders. Each area's own sources are in <area>/PATHS.
 #
-# The kernel: solidcore's wrapper and the schema 4 record bridge.
-crates/smlib/**
 # The kernel itself, vendored in this repository (SolidCore): a change to its source reruns every
 # area, as a solidcore pin change did before it was vendored (#13153).
 solidcore/**
+# The kernel: solidcore's wrapper and the schema 4 record bridge.
+crates/smlib/**
 # SolidCraft's mesher and its plan evaluator, moved into it (RFC 0003, item 1.1; within the line
 # above, named so the move is visible here).
 solidcore/crates/solidcore-tess/src/mesher/**
-solidcore/crates/solidcore/src/eval/plan.rs
-solidcore/crates/solidcore/src/eval/plan/**
+solidcore/crates/solidcore-kernel/src/eval/plan.rs
+solidcore/crates/solidcore-kernel/src/eval/plan/**
 # The geometry every body is made of: B-rep record, curves, surfaces, meshes.
 crates/geom/**
 # The kernel's core, which every case goes through: bodies, extrude/revolve/primitives, booleans
 # and placements, the planar prisms, the sweeps and booleans, history and provenance, the
 # native bridge to the kernel, tessellation, and what the grader measures (measure, validity, counts).
+# The router crate, solidcraft-kernel: its manifest forwards the adapter's features, and its lib re-exports the adapter.
 crates/kernel/Cargo.toml
-crates/kernel/src/body.rs
-crates/kernel/src/boolean_record.rs
-crates/kernel/src/build.rs
-crates/kernel/src/freeform.rs
-crates/kernel/src/heal.rs
-crates/kernel/src/history.rs
 crates/kernel/src/lib.rs
-crates/kernel/src/measure.rs
-crates/kernel/src/native.rs
-crates/kernel/src/native/**
-crates/kernel/src/numbered.rs
-crates/kernel/src/ops.rs
-crates/kernel/src/par.rs
-crates/kernel/src/planar_regularize.rs
-crates/kernel/src/planar_sources.rs
-crates/kernel/src/plane_fit.rs
-crates/kernel/src/prism.rs
-crates/kernel/src/prism_curve.rs
-crates/kernel/src/prism_measure.rs
-crates/kernel/src/profile.rs
-crates/kernel/src/provenance.rs
-crates/kernel/src/record.rs
-crates/kernel/src/shell_groups.rs
-crates/kernel/src/smlib_boolean.rs
-crates/kernel/src/smlib_sweeps.rs
-crates/kernel/src/topo.rs
-crates/kernel/src/validity.rs
-crates/kernel/src/watch.rs
+crates/kernel-solidcore/Cargo.toml
+crates/kernel-solidcore/src/body.rs
+crates/kernel-solidcore/src/boolean_record.rs
+crates/kernel-solidcore/src/build.rs
+crates/kernel-solidcore/src/freeform.rs
+crates/kernel-solidcore/src/heal.rs
+crates/kernel-solidcore/src/history.rs
+crates/kernel-solidcore/src/lib.rs
+crates/kernel-solidcore/src/measure.rs
+crates/kernel-solidcore/src/native.rs
+crates/kernel-solidcore/src/native/**
+crates/kernel-solidcore/src/numbered.rs
+crates/kernel-solidcore/src/ops.rs
+crates/kernel-solidcore/src/par.rs
+crates/kernel-solidcore/src/planar_regularize.rs
+crates/kernel-solidcore/src/planar_sources.rs
+crates/kernel-solidcore/src/plane_fit.rs
+crates/kernel-solidcore/src/prism.rs
+crates/kernel-solidcore/src/prism_curve.rs
+crates/kernel-solidcore/src/prism_measure.rs
+crates/kernel-solidcore/src/profile.rs
+crates/kernel-solidcore/src/provenance.rs
+crates/kernel-solidcore/src/record.rs
+crates/kernel-solidcore/src/shell_groups.rs
+crates/kernel-solidcore/src/smlib_boolean.rs
+crates/kernel-solidcore/src/smlib_sweeps.rs
+crates/kernel-solidcore/src/topo.rs
+crates/kernel-solidcore/src/validity.rs
+crates/kernel-solidcore/src/watch.rs
 # Timeline evaluation and the model cache, which every feature is evaluated through.
 crates/doc/src/eval.rs
 crates/doc/src/model_cache.rs
@@ -61,3 +64,6 @@ apps/solidcraft-cli/src/kernel_cases.rs
 scripts/ci/kernel_rig_plan.py
 xtask/src/kernel_cases.rs
 xtask/src/kernel_ladder.rs
+# The speed and quality gate (every area runs on two builds) and the slowdowns it accepts.
+tests/kernel-cases/SLOWDOWNS_ACCEPTED
+xtask/src/kernel_perf.rs

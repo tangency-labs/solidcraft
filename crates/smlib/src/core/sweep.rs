@@ -48,6 +48,7 @@ use solidcore::topology::brep::p8::{FaceBuildEnv, create_planar_face_with_3d_cur
 use solidcore::topology::topology_traverser::Marks;
 use solidcore::topology::{Brep, FaceId};
 use solidcore::{EntityRef, SolidError};
+use solidcore_ops::sweep::skin_with_round_walls;
 
 use super::blend::status;
 use super::{Body, run};
@@ -876,6 +877,13 @@ pub(crate) fn loft_to_point(section: &[Profile], apex: [f64; 3]) -> Result<Body>
     super::call::ops_as("smlib_loft_to_point", &[], sweep_error, || solidcore_ops::sweep::loft_to_point(&curves, apex))
 }
 
+/// The planar closed `section` lofted to `apex` (off its plane) with a tangent tip, a dome: the
+/// base and one curved wall on each curve ([`solidcore_ops::sweep::loft_to_point_tangent`]).
+pub(crate) fn loft_to_point_tangent(section: &[Profile], apex: [f64; 3]) -> Result<Body> {
+    let curves = ops_curves(section);
+    super::call::ops_as("smlib_loft_to_point_tangent", &[], sweep_error, || solidcore_ops::sweep::loft_to_point_tangent(&curves, apex))
+}
+
 /// The planar first section of `sections` lofted through the rest (stations) to `apex`: a loft
 /// to a point that follows guide rails (#20985). solidcore-ops builds it
 /// ([`solidcore_ops::sweep::loft_to_point_through`]).
@@ -970,8 +978,19 @@ pub(crate) fn sweep_stations(profile: &[Profile], stations: &[Affine], end: Ends
         }
         let degree = (stations.len() - 1).min(3);
         let refs: Vec<Option<&Curve>> = sections.iter().map(Some).collect();
-        let mut r = match create_skin_primitive(k, &counts, &refs, degree, end == Ends::Capped) {
-            Ok(r) => r.brep,
+        // A profile arc every station carries onto one cylinder (a twisted straight sweep's rim):
+        // its wall is made that exact cylinder once the skin is built and the wall proved on it
+        // ([`solidcore_ops::sweep::skin_with_round_walls`]).
+        let arcs: Vec<_> = profile
+            .iter()
+            .map(|c| match c {
+                Profile::Arc { center, axis, radius, .. } => Some((*center, *axis, *radius)),
+                _ => None,
+            })
+            .collect();
+        let maps: Vec<_> = stations.iter().map(|s| (s.m, s.t)).collect();
+        let mut r = match skin_with_round_walls(k, &counts, &refs, degree, end == Ends::Capped, &arcs, &maps) {
+            Ok(r) => r,
             Err(e) => return Ok(Err(status(e))),
         };
         if end == Ends::Joined {

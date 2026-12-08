@@ -6,8 +6,8 @@
 //! picks behave as before. Either way the dialog shows the hole's sizes beside a
 //! section of it.
 
+use cad_values::Vec3;
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::FeatureKind;
 use solidcraft_engine::geom::prelude::*;

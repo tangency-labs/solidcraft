@@ -14,7 +14,7 @@
 //! Built-in cases: solids from prisms (cubes, polygons, boxes with square and polygonal
 //! holes through them), cylinders (seam edges), a vertex-loop sphere, a box with a void,
 //! open shells, a non-manifold fan of three faces on one edge, the hand-written STEP
-//! tetrahedron and disk of `step-export`'s import tests, each with limits from vertex points or curve
+//! tetrahedron and disk of `solidcore-step-export`'s import tests, each with limits from vertex points or curve
 //! parameters, reversed faces, and as separate edges stitched by `EndShell(TRUE)`; faces
 //! bounded by lifted UV lines and B-splines; and malformed call sequences (calls out of
 //! state, null curves, decreasing limits, missing curves). Generated cases: random shapes,
@@ -621,7 +621,7 @@ fn reverse_plane(b: &mut Body, fi: usize) {
 const TETRA_STEP: &str = include_str!("topology_brep_constructor_tetra.stp");
 
 fn step_bodies() -> Vec<Body> {
-    step_export::import(TETRA_STEP.as_bytes(), &step_export::Limits::default())
+    solidcore_step_export::import(TETRA_STEP.as_bytes(), &solidcore_step_export::Limits::default())
         .map(|m| m.bodies)
         .unwrap_or_default()
 }

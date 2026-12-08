@@ -294,6 +294,22 @@ fn begin_refresh(
     Ok(ModelRefresh { done, started: crate::now_ms(), progress })
 }
 
+/// The refresh's result if it comes within `wait`. In the browser the refresh ran on this
+/// thread ([`begin_refresh`]), so its result is in already, and `recv_timeout` must not be used
+/// there: it reads `std::time::Instant`, which panics on wasm32 (#24836).
+fn receive_within<T>(done: &std::sync::mpsc::Receiver<T>, wait: std::time::Duration) -> Result<T, std::sync::mpsc::RecvTimeoutError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = wait;
+        done.try_recv().map_err(|error| match error {
+            std::sync::mpsc::TryRecvError::Empty => std::sync::mpsc::RecvTimeoutError::Timeout,
+            std::sync::mpsc::TryRecvError::Disconnected => std::sync::mpsc::RecvTimeoutError::Disconnected,
+        })
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    done.recv_timeout(wait)
+}
+
 /// A small global cap bounds native rebuild memory even with many open designs.
 const MAX_REFRESHES: usize = 2;
 
@@ -313,7 +329,7 @@ pub(crate) fn refresh_model(app: &mut SolveApp) {
         Ok(job) => {
             let wait = app.apply_off_thread.unwrap_or(crate::dialogs::APPLY_AT_ONCE);
             if !wait.is_zero() {
-                match job.done.recv_timeout(wait) {
+                match receive_within(&job.done, wait) {
                     Ok(Ok(prepared)) => {
                         let _ = app.session.accept_refreshed_sketch_model(prepared);
                         return;
@@ -341,6 +357,7 @@ pub(crate) fn poll_refreshes(app: &mut SolveApp, ctx: &egui::Context) {
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
         }
     }
+    let mut finished_background = false;
     for (uid, result) in completed {
         let cancelled = app.sketch_refreshes.remove(&uid).is_some_and(|job| job.progress.is_cancelled());
         if cancelled {
@@ -355,8 +372,10 @@ pub(crate) fn poll_refreshes(app: &mut SolveApp, ctx: &egui::Context) {
                 let _ = app.session.accept_refreshed_sketch_model(prepared);
             }
             Some(Ok(prepared)) => {
-                if let Some(slot) = app.docs.background_slot_mut(uid) {
-                    let _ = slot.session.accept_refreshed_sketch_model(prepared);
+                if let Some(slot) = app.docs.background_slot_mut(uid)
+                    && slot.session.accept_refreshed_sketch_model(prepared)
+                {
+                    finished_background = true;
                 }
             }
             Some(Err(error)) if uid == app.session.uid => app.set_status(error, true),
@@ -376,6 +395,9 @@ pub(crate) fn poll_refreshes(app: &mut SolveApp, ctx: &egui::Context) {
         {
             app.sketch_refreshes.insert(session.uid, job);
         }
+    }
+    if finished_background {
+        crate::documents::release_idle_background_forms(app);
     }
     if !app.sketch_refreshes.is_empty()
         || (app.session.needs_sketch_finish_evaluation() && !app.stopped_sketch_refreshes.contains(&app.session.uid))

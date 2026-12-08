@@ -1,16 +1,17 @@
 use solidcraft_geom::prelude::*;
 use std::sync::Arc;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{
     ActivateParams, ActivateResult, CapturePositionParams, CapturePositionResult, CopyParams, CopyResult, CreateParams, CreateResult,
     CycleColorParams, CycleColorResult, DeleteParams, DeleteResult, DragParams, DragResult, EditInPlaceParams, FinishEditParams, FromBodiesParams,
-    FromBodiesResult, GroundParams, GroundResult, HistoryVisibilityParams, HistoryVisibilityResult, ListParams, ListResult, MoveBodiesParams,
-    MoveBodiesResult, MoveFeaturesParams, MoveParams, MoveResult, MoveSketchesParams, MoveSketchesResult, MoveSketchesToPartsParams,
-    OccurrenceAlignParams, OccurrenceAlignResult, OccurrencePropertiesParams, OccurrencePropertiesResult, PasteNewParams, PasteNewResult,
-    PropertiesParams, PropertiesResult, RenameParams, RenameResult, ReparentItemsParams, RevertPositionParams, RevertPositionResult, UnlockParams,
-    UnlockResult,
+    FromBodiesResult, GroundParams, GroundResult, HistoryVisibilityParams, HistoryVisibilityResult, ListParams, ListResult, MirrorComponentsParams,
+    MirrorComponentsResult, MoveBodiesParams, MoveBodiesResult, MoveFeaturesParams, MoveParams, MoveResult, MoveSketchesParams, MoveSketchesResult,
+    MoveSketchesToPartsParams, OccurrenceAlignParams, OccurrenceAlignResult, OccurrencePropertiesParams, OccurrencePropertiesResult, PasteNewParams,
+    PasteNewResult, PropertiesParams, PropertiesResult, RenameParams, RenameResult, ReparentItemsParams, RevertPositionParams, RevertPositionResult,
+    SetColorParams, SetColorResult, UnlockParams, UnlockResult,
 };
 use crate::Session;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
@@ -20,6 +21,7 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<EditInPlaceParams>(), &["component", "path"]);
     assert_keys(input_schema_for::<FinishEditParams>(), &[]);
+    assert_keys(input_schema_for::<MirrorComponentsParams>(), &["as", "components", "follow", "plane", "symmetry"]);
     assert_keys(
         input_schema_for::<OccurrenceAlignParams>(),
         &[
@@ -51,6 +53,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<UnlockParams>(), &["component"]);
     assert_keys(input_schema_for::<HistoryVisibilityParams>(), &["component"]);
     assert_keys(input_schema_for::<CycleColorParams>(), &["component"]);
+    assert_keys(input_schema_for::<SetColorParams>(), &["color", "component"]);
     assert_keys(input_schema_for::<CapturePositionParams>(), &["joints", "moves", "name"]);
     assert_keys(input_schema_for::<RevertPositionParams>(), &["occurrences"]);
     assert_keys(input_schema_for::<GroundParams>(), &["grounded", "occurrence", "path"]);
@@ -76,7 +79,7 @@ fn schemas_and_the_key_check_agree() {
             "translate",
         ],
     );
-    assert_keys(input_schema_for::<DragParams>(), &["at", "continuous", "occurrence", "path", "point"]);
+    assert_keys(input_schema_for::<DragParams>(), &["at", "continuous", "occurrence", "path", "point", "rotate"]);
     assert_keys(input_schema_for::<OccurrencePropertiesParams>(), &["about", "descendants", "occurrence", "path"]);
     assert_keys(input_schema_for::<MoveBodiesParams>(), &["bodies", "component", "component_path", "from_path"]);
     assert_keys(input_schema_for::<MoveSketchesParams>(), &["component", "sketches"]);
@@ -139,6 +142,9 @@ fn strict_keeps_todays_errors() {
         ("component.hide_history", json!({"component": false})),
         ("component.hide_history", json!({"component": [0]})),
         ("component.show_history", json!({"component": "no such part"})),
+        ("component.mirror", json!({"components": ["Part"], "plane": "YZ", "as": "sideways"})),
+        ("component.mirror", json!({"components": ["Part"], "plane": "YZ", "as": 3})),
+        ("component.mirror", json!({"components": ["Part"], "plane": "YZ", "symmetry": "W"})),
         ("component.cycle_color", json!({})),
         ("component.cycle_color", json!({"component": false})),
         ("component.cycle_color", json!({"component": "no such part"})),
@@ -400,6 +406,49 @@ fn cycle_color_answers_the_component_and_its_colour() {
     assert!(conforms(&schema, &schema, &warned), "{warned} doesn't match {schema}");
 }
 
+/// #16677: `component.set_color` answers the component, the colour it shows now and whether that
+/// colour is its own; the published schema requires the component and takes the colour either way.
+#[test]
+fn set_color_answers_the_colour_and_whether_it_is_the_components_own() {
+    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let id = s.execute("component.create", &json!({"name": "Arm"})).unwrap()["component"].as_u64().unwrap();
+    let schema = output_schema_for::<SetColorResult>().as_value().clone();
+    let described = s.execute("engine.describe", &json!({"command": "component.set_color"})).unwrap();
+    assert_eq!(described["input"]["required"], json!(["component"]), "the handler refuses a call without it");
+    assert_eq!(described["input"]["additionalProperties"], false);
+    let spec = crate::find_command("component.set_color").unwrap();
+    assert!(spec.contract.is_some() && spec.output.is_some() && spec.undoable, "the command describes itself and undoes");
+
+    // Both the name and the id are calls the command takes, and both colour forms are one colour.
+    for (key, color) in [(json!("Arm"), json!([12, 34, 56])), (json!(id), json!("#0c2238"))] {
+        let r = s.execute("component.set_color", &json!({"component": key, "color": color})).unwrap_or_else(|e| panic!("{key}: {e}"));
+        assert_eq!(r, json!({"component": id, "color": [12, 34, 56], "own": true}), "set_color changed the JSON it returned");
+        matches(output_schema_for::<SetColorResult>(), "component.set_color", &r);
+        assert_eq!(s.doc.component_identification_color(id), [12, 34, 56], "the design holds the colour it answered");
+    }
+    assert!(s.colored_components.is_none(), "the Component Colors flag is left as the window had it");
+    // No colour: the automatic one of its place in the palette, which is not the component's own.
+    let r = s.execute("component.set_color", &json!({"component": id})).unwrap();
+    assert_eq!(r, json!({"component": id, "color": s.doc.component_identification_color(id), "own": false}));
+    assert_ne!(r["color"], json!([12, 34, 56]), "the component no longer holds the colour it was given");
+    matches(output_schema_for::<SetColorResult>(), "component.set_color", &r);
+    // The design itself has no colour, a component that isn't there is refused, and so is a
+    // colour that is no colour.
+    for p in [
+        json!({"component": 0}),
+        json!({"component": "no such part"}),
+        json!({"component": id, "color": [12, 34]}),
+        json!({"component": id, "color": [12, 34, 560]}),
+        json!({"component": id, "color": "cornflower"}),
+    ] {
+        assert!(s.execute("component.set_color", &p).is_err(), "{p} should be refused");
+    }
+    // A key the command doesn't take is a warning, not a refusal, and the reply still matches.
+    let warned = s.execute("component.set_color", &json!({"component": id, "colour": [1, 2, 3]})).unwrap_or_else(|e| panic!("{e}"));
+    assert!(warned["param_warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.contains("colour")))), "{warned}");
+    assert!(conforms(&schema, &schema, &warned), "{warned} doesn't match {schema}");
+}
+
 /// A glTF file whose node `rig` holds a `Part` (one cube): imported, it is a component held
 /// together by a rigid group that `component.unlock` releases.
 fn rig_file(name: &str) -> String {
@@ -595,6 +644,43 @@ fn replies_match_the_output_schema() {
         .unwrap_or_else(|e| panic!("{e}"));
     assert!(r2.get("param_warnings").is_some(), "{r2}");
     assert!(conforms(schema, schema, &r2), "{r2} doesn't match {schema}");
+}
+
+#[test]
+fn mirror_replies_match_the_output_schema() {
+    let schema = output_schema_for::<MirrorComponentsResult>();
+    let schema = schema.as_value();
+    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap();
+    s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 4, "corner": [20, 0, 0]})).unwrap();
+    s.execute("component.activate", &json!({"component": "root"})).unwrap();
+    for p in [
+        json!({"components": ["Part"], "plane": "YZ"}),
+        json!({"components": "Part:1", "plane": {"origin": [0, 0, 0], "normal": [0, 1, 0]}, "symmetry": "auto", "follow": false}),
+        json!({"components": ["Part"], "plane": "XZ", "as": "opposite_hand", "symmetry": "Z"}),
+        json!({"components": ["Part"], "plane": "XY", "as": "instance", "follow": true}),
+    ] {
+        let r = s.execute("component.mirror", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
+        assert_eq!(r.get("param_warnings"), None, "{r}");
+    }
+    assert!(!conforms(schema, schema, &json!({"occurrences": "1"})));
+}
+
+/// A mirror plane placed by a parameter shows in `parameters.users` as the output schema says.
+#[test]
+fn a_mirror_plane_user_matches_the_parameter_users_schema() {
+    let schema = output_schema_for::<crate::schema::parameters::ParamUsersResult>();
+    let schema = schema.as_value();
+    let mut s = Session::default();
+    s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap();
+    s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 4, "corner": [20, 0, 0]})).unwrap();
+    s.execute("component.activate", &json!({"component": "root"})).unwrap();
+    s.execute("parameters.add", &json!({"name": "gap", "expression": "5 mm"})).unwrap();
+    s.execute("component.mirror", &json!({"components": ["Part"], "plane": {"origin": ["gap", 0, 0], "normal": [1, 0, 0]}})).unwrap();
+    let users = s.execute("parameters.users", &json!({"name": "gap"})).unwrap();
+    assert_eq!(users["users"][0]["type"], "mirror", "{users}");
+    assert!(conforms(schema, schema, &users), "{users} doesn't match {schema}");
 }
 
 fn sketch_square(s: &mut Session) {

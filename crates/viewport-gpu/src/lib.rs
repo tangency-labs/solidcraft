@@ -3,7 +3,8 @@
 //! ([`capture`]), and display tessellation plans evaluated in a compute shader.
 //!
 //! Plan evaluation: the surface point and normal at every vertex's parameters, in a compute
-//! shader (`tess.wgsl`), the GPU twin of [`TessPlan::evaluate`]. Shared edge nodes keep their
+//! shader (`tess.wgsl`), the GPU twin of the kernel's CPU evaluation of the same plan
+//! (`cad_mesh::DisplayPlan`, solidcore-tess's `TessPlan::evaluate`). Shared edge nodes keep their
 //! exact positions, so faces still meet exactly; evaluation runs in f32.
 //!
 //! Use [`TessGpu::new`] with the application's device, or [`TessGpu::headless`] (native only)
@@ -13,11 +14,12 @@
 //! with [`GpuMesh::indices`]; nothing comes back to the CPU.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
-use solidcore_record::Vec3;
+/// The plan a viewport evaluates, as its kernel hands it (re-exported for hosts that pass plans).
+pub use cad_mesh::DisplayPlan;
 #[cfg(not(target_arch = "wasm32"))]
-use solidcore_tess::Mesh;
-use solidcore_tess::TessPlan;
-use solidcore_tess::{EvalCurve, EvalSurface};
+use cad_mesh::Mesh;
+use cad_mesh::{FacePlan, PlanCurve, PlanSurface};
+use cad_values::Vec3;
 
 pub mod capture;
 pub mod concurrent;
@@ -95,8 +97,29 @@ fn popped(f: impl std::future::Future<Output = Option<wgpu::Error>>) -> Option<w
 }
 
 /// Error scopes catching what GPU work may raise (popped by [`caught`]).
-fn error_scopes(device: &wgpu::Device) -> [wgpu::ErrorScopeGuard; 3] {
-    [wgpu::ErrorFilter::OutOfMemory, wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::Validation].map(|f| device.push_error_scope(f))
+fn error_scopes(device: &wgpu::Device) -> ErrorScopes {
+    ErrorScopes(
+        [wgpu::ErrorFilter::OutOfMemory, wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::Validation].map(|f| device.push_error_scope(f)).into(),
+    )
+}
+
+/// Error scopes that pop last-pushed first however they end: popped by [`caught`], or dropped by
+/// an early return (`?`). wgpu panics on a scope popped out of order, and an array of guards drops
+/// first-pushed first, so a refused buffer between push and pop failed the whole command, a
+/// save included (#24983).
+struct ErrorScopes(Vec<wgpu::ErrorScopeGuard>);
+
+impl ErrorScopes {
+    /// The scopes, last-pushed first; none are left to pop on drop.
+    fn take(&mut self) -> impl Iterator<Item = wgpu::ErrorScopeGuard> {
+        std::mem::take(&mut self.0).into_iter().rev()
+    }
+}
+
+impl Drop for ErrorScopes {
+    fn drop(&mut self) {
+        self.take().for_each(drop);
+    }
 }
 
 /// The error to report from several that scopes caught: running out of memory when any scope
@@ -123,8 +146,10 @@ pub fn describe_error(error: &wgpu::Error) -> String {
 }
 
 /// The error the scopes caught ([`preferred_error`]), described.
-fn caught(scopes: [wgpu::ErrorScopeGuard; 3]) -> Option<String> {
-    preferred_error(scopes.into_iter().rev().filter_map(|scope| popped(scope.pop()))).as_ref().map(describe_error)
+fn caught(mut scopes: ErrorScopes) -> Option<String> {
+    // All popped before choosing, so none is left to drop out of order.
+    let errors: Vec<_> = scopes.take().filter_map(|scope| popped(scope.pop())).collect();
+    preferred_error(errors).as_ref().map(describe_error)
 }
 
 /// As `create_buffer_init`, without its panic when the device refuses the buffer (out of memory,
@@ -179,7 +204,8 @@ pub fn buffer_write(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, con
 /// crate: DXC from the `dxcompiler.dll` beside the program, by its full path, else FXC.
 /// wgpu's own `auto` loads `dxcompiler.dll` by name, so Windows takes the first one on `PATH`,
 /// whichever program put it there, and DXC 1.8.2505 from such folders (Obsidian's, NVIDIA SDK
-/// Manager's) crashed every start. `WGPU_DX12_COMPILER=dxc` still loads it that way. Looked up
+/// Manager's) crashed every start. On Windows explicit dynamic DXC choices use the same
+/// bundle check, including its companion `dxil.dll`, rather than searching PATH. Looked up
 /// once: neither the variable nor the program's folder changes while the app runs.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn dx12_compiler() -> wgpu::Dx12Compiler {
@@ -191,7 +217,13 @@ pub fn dx12_compiler() -> wgpu::Dx12Compiler {
 /// program, if there is one.
 #[cfg(not(target_arch = "wasm32"))]
 fn dx12_compiler_for(setting: Option<&str>, beside_program: Option<std::path::PathBuf>) -> wgpu::Dx12Compiler {
-    match setting.map(str::parse::<wgpu::Dx12Compiler>) {
+    let parsed = setting.map(str::parse::<wgpu::Dx12Compiler>);
+    // Even an explicit dynamic compiler must not opt Windows back into DLL search by name.
+    #[cfg(target_os = "windows")]
+    if matches!(&parsed, Some(Ok(wgpu::Dx12Compiler::DynamicDxc { .. }))) {
+        return dx12_compiler_for(None, beside_program);
+    }
+    match parsed {
         Some(Ok(wgpu::Dx12Compiler::Auto) | Err(_)) | None => match beside_program.as_deref().and_then(std::path::Path::to_str) {
             Some(dxc_path) => wgpu::Dx12Compiler::DynamicDxc { dxc_path: dxc_path.to_string() },
             None => wgpu::Dx12Compiler::Fxc,
@@ -204,8 +236,18 @@ fn dx12_compiler_for(setting: Option<&str>, beside_program: Option<std::path::Pa
 #[cfg(not(target_arch = "wasm32"))]
 fn dxc_beside_program() -> Option<std::path::PathBuf> {
     let program = std::env::current_exe().ok()?;
-    let dll = program.parent()?.join("dxcompiler.dll");
-    dll.is_file().then_some(dll)
+    bundled_dxc(program.parent()?, std::path::Path::is_file, cfg!(target_os = "windows"))
+}
+
+/// Pure bundle selection: no working directory or PATH lookup, and an incomplete Windows
+/// bundle cannot supply a compiler. The caller provides the file probe for deterministic tests.
+#[cfg(not(target_arch = "wasm32"))]
+fn bundled_dxc(dir: &std::path::Path, is_file: impl Fn(&std::path::Path) -> bool, windows: bool) -> Option<std::path::PathBuf> {
+    if !dir.is_absolute() {
+        return None;
+    }
+    let dll = dir.join("dxcompiler.dll");
+    (is_file(&dll) && (!windows || is_file(&dir.join("dxil.dll")))).then_some(dll)
 }
 
 /// wgpu's instance settings from the environment, with the D3D12 shader compiler chosen here
@@ -273,7 +315,7 @@ pub enum GpuError {
     #[error("not supported yet: {0}")]
     Unsupported(String),
     /// The GPU evaluation has no rule for a plan's pole nodes (a node emitted once per incident
-    /// triangle, [`solidcore_tess::PoleNode`]): such a plan is drawn from its CPU mesh.
+    /// triangle, [`cad_mesh::PoleNode`]): such a plan is drawn from its CPU mesh.
     #[error("face {face} has pole nodes, which the GPU evaluation does not support yet")]
     PoleNodes { face: u32 },
     #[error("the GPU device was lost (the graphics driver was reset); it can't draw again")]
@@ -412,10 +454,10 @@ impl TessGpu {
         &self.queue
     }
 
-    /// Evaluate `plan` on the GPU into the same mesh [`TessPlan::evaluate`] gives (positions
+    /// Evaluate `plan` on the GPU into the same mesh the kernel's CPU evaluation gives (positions
     /// and normals in f32, fixed edge nodes exact). Blocks until the GPU is done (native).
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn evaluate(&self, plan: &TessPlan) -> Result<Mesh> {
+    pub fn evaluate(&self, plan: &dyn DisplayPlan) -> Result<Mesh> {
         let packed = pack(&[plan])?;
         let mut mesh = Mesh::default();
         let mut base = 0usize;
@@ -439,7 +481,7 @@ impl TessGpu {
             }
         }
         let mut offset = 0u32;
-        for f in &plan.faces {
+        for f in plan.faces() {
             let n = u32::try_from(f.uv.len()).map_err(|_| GpuError::Failed("too many vertices".into()))?;
             for t in &f.triangles {
                 if t.iter().all(|&i| i < n) {
@@ -449,22 +491,22 @@ impl TessGpu {
             }
             offset += n;
         }
-        mesh.edges = plan.edges.clone();
-        mesh.edge_faces = plan.edge_faces.clone();
+        mesh.edges = plan.edges().to_vec();
+        mesh.edge_faces = plan.edge_faces().to_vec();
         Ok(mesh)
     }
 
     /// Upload `plan` and create the buffers its evaluation writes; nothing runs until
     /// [`TessGpu::record`]. Refused (so the caller draws its CPU mesh) for a plan with more than
     /// [`MAX_BATCH`] vertices or a face without an evaluable surface.
-    pub fn prepare(&self, plan: &TessPlan) -> Result<GpuMesh> {
+    pub fn prepare(&self, plan: &dyn DisplayPlan) -> Result<GpuMesh> {
         self.prepare_many(&[plan])
     }
 
     /// Like [`TessGpu::prepare`] for several plans at once: one upload, one buffer and one
     /// dispatch for all of them (a viewport's whole scene), each plan's vertices and triangles in
     /// [`GpuMesh::parts`]. Refused past [`MAX_BATCH`] vertices in all.
-    pub fn prepare_many(&self, plans: &[&TessPlan]) -> Result<GpuMesh> {
+    pub fn prepare_many(&self, plans: &[&dyn DisplayPlan]) -> Result<GpuMesh> {
         let packed = pack(plans)?;
         if packed.count > MAX_BATCH {
             return Err(GpuError::Unsupported(format!("{} vertices in one dispatch", packed.count)));
@@ -489,7 +531,7 @@ impl TessGpu {
         let mut offset = 0u32;
         for plan in plans {
             let (v0, i0) = (offset, word(tri.len())?);
-            for f in &plan.faces {
+            for f in plan.faces() {
                 let n = word(f.uv.len())?;
                 for t in f.triangles.iter().filter(|t| t.iter().all(|&i| i < n)) {
                     tri.extend([offset + t[0], offset + t[1], offset + t[2]]);
@@ -634,26 +676,26 @@ impl PackedPlans {
     /// `plans` packed as one: their surfaces one after another, each face's surface index offset
     /// by the surfaces of the plans before it. Refused for a face without an evaluable surface or
     /// with pole nodes ([`GpuError::PoleNodes`]), and for a surface index past its plan's.
-    pub fn of(plans: &[&TessPlan]) -> Result<PackedPlans> {
+    pub fn of(plans: &[&dyn DisplayPlan]) -> Result<PackedPlans> {
         pack(plans)
     }
 }
 
 /// Check that the GPU evaluator supports every face without packing the plan's vertices.
 /// Hosts call this before choosing GPU tessellation, so unsupported plans keep their CPU mesh.
-pub fn validate_plan(plan: &TessPlan) -> Result<()> {
-    for face in &plan.faces {
+pub fn validate_plan(plan: &dyn DisplayPlan) -> Result<()> {
+    for face in plan.faces() {
         face_surface(plan, face)?;
     }
     Ok(())
 }
 
-fn face_surface(plan: &TessPlan, face: &solidcore_tess::FacePlan) -> Result<u32> {
+fn face_surface(plan: &dyn DisplayPlan, face: &FacePlan) -> Result<u32> {
     if !face.poles.is_empty() {
         return Err(GpuError::PoleNodes { face: face.face });
     }
     let surface = face.surface.ok_or_else(|| GpuError::Unsupported("a face without an evaluable surface".into()))?;
-    if surface as usize >= plan.surfaces.len() {
+    if surface as usize >= plan.surface_count() {
         return Err(GpuError::Failed("surface index out of range".into()));
     }
     Ok(surface)
@@ -667,7 +709,7 @@ fn push3(data: &mut Vec<f32>, v: Vec3) {
     data.extend([v.x as f32, v.y as f32, v.z as f32]);
 }
 
-fn push_curve(data: &mut Vec<f32>, c: &EvalCurve) -> Result<(u32, u32)> {
+fn push_curve(data: &mut Vec<f32>, c: &PlanCurve<'_>) -> Result<(u32, u32)> {
     let knots = word(data.len())?;
     data.extend(c.knots.iter().map(|k| *k as f32));
     let ctrl = word(data.len())?;
@@ -677,20 +719,20 @@ fn push_curve(data: &mut Vec<f32>, c: &EvalCurve) -> Result<(u32, u32)> {
 
 /// Several plans as one: their surfaces one after another, each face's surface index offset by
 /// the surfaces of the plans before it.
-fn pack(plans: &[&TessPlan]) -> Result<PackedPlans> {
-    let mut surfaces = Vec::with_capacity(plans.iter().map(|p| p.surfaces.len()).sum::<usize>() * SURFACE_WORDS);
+fn pack(plans: &[&dyn DisplayPlan]) -> Result<PackedPlans> {
+    let mut surfaces = Vec::with_capacity(plans.iter().map(|p| p.surface_count()).sum::<usize>() * SURFACE_WORDS);
     let mut data: Vec<f32> = Vec::new();
-    for s in plans.iter().flat_map(|p| &p.surfaces) {
+    for s in plans.iter().flat_map(|p| (0..p.surface_count()).filter_map(|i| p.surface(i))) {
         let mut head = [0u32; SURFACE_WORDS];
         match s {
-            EvalSurface::Plane { origin, du, dv } => {
+            PlanSurface::Plane { origin, du, dv } => {
                 head[0] = 0;
                 head[8] = word(data.len())?;
-                push3(&mut data, solidcore_tess::record_vec3(*origin));
-                push3(&mut data, solidcore_tess::record_vec3(*du));
-                push3(&mut data, solidcore_tess::record_vec3(*dv));
+                push3(&mut data, origin);
+                push3(&mut data, du);
+                push3(&mut data, dv);
             }
-            EvalSurface::Nurbs { degree, knots, count, ctrl, closed } => {
+            PlanSurface::Nurbs { degree, knots, count, ctrl, closed } => {
                 head[0] = 1;
                 head[11] = u32::from(closed[0]) | (u32::from(closed[1]) << 1);
                 head[1] = word(degree[0])?;
@@ -704,18 +746,18 @@ fn pack(plans: &[&TessPlan]) -> Result<PackedPlans> {
                 head[7] = word(data.len())?;
                 data.extend(ctrl.iter().flat_map(|h| h.map(|x| x as f32)));
             }
-            EvalSurface::Revolved { profile, origin, axis, transform, swap } => {
+            PlanSurface::Revolved { profile, origin, axis, transform, swap } => {
                 head[0] = 2;
                 head[1] = word(profile.degree)?;
                 head[3] = word(profile.ctrl.len())?;
-                let (k, c) = push_curve(&mut data, profile)?;
+                let (k, c) = push_curve(&mut data, &profile)?;
                 head[5] = k;
                 head[7] = c;
                 head[8] = word(data.len())?;
-                push3(&mut data, solidcore_tess::record_vec3(*origin));
-                push3(&mut data, solidcore_tess::record_vec3(*axis));
+                push3(&mut data, origin);
+                push3(&mut data, axis);
                 data.extend(transform.iter().flatten().map(|x| *x as f32));
-                head[9] = u32::from(*swap);
+                head[9] = u32::from(swap);
                 let m = transform;
                 let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
                     + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
@@ -730,8 +772,8 @@ fn pack(plans: &[&TessPlan]) -> Result<PackedPlans> {
     let mut count = 0usize;
     let mut base = 0u32;
     for plan in plans {
-        for f in &plan.faces {
-            let surface = base + face_surface(plan, f)?;
+        for f in plan.faces() {
+            let surface = base + face_surface(*plan, f)?;
             for (k, uv) in f.uv.iter().enumerate() {
                 let pinned = f.fixed.get(k).copied();
                 let flags = u32::from(f.flip) | if pinned.is_some() { 2 } else { 0 };
@@ -755,7 +797,7 @@ fn pack(plans: &[&TessPlan]) -> Result<PackedPlans> {
                 count += 1;
             }
         }
-        base += word(plan.surfaces.len())?;
+        base += word(plan.surface_count())?;
     }
     Ok(PackedPlans {
         surfaces,

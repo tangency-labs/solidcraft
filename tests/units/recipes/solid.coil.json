@@ -1,0 +1,660 @@
+[
+  {
+    "call": {
+      "command": "solid.coil",
+      "params": {
+        "axis": {
+          "at": [
+            25.4,
+            0,
+            "$V"
+          ],
+          "body": "Cyl",
+          "name": "F1:bottom|F1:side",
+          "path": [
+            1
+          ],
+          "type": "placed_edge"
+        },
+        "pitch": "2 in",
+        "revolutions": 2,
+        "section_size": "0.1 in"
+      }
+    },
+    "field": ".axis<CoilAxis>.at",
+    "note": "not measured: the placed_edge form needs an edge on a placed component occurrence (path of occurrence ids); on a root body the kernel answers that the reference F1:bottom|F1:side no longer exists as it was picked. The `at` is a pick; not tried with a component setup",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "rejected",
+      "reads": {
+        "number": "refused",
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "rejected",
+      "why": "call step 1 (solid.coil): invalid parameters for `solid.coil`: `axis`: invalid type: string \"0.25 in\", expected f64"
+    },
+    "setup": [
+      {
+        "command": "solid.cylinder",
+        "params": {
+          "body_name": "Cyl",
+          "height": "1 in",
+          "radius": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.coil",
+      "params": {
+        "axis": {
+          "edge": [
+            25.4,
+            0,
+            "$V"
+          ]
+        },
+        "pitch": "2 in",
+        "revolutions": 2,
+        "section_size": "0.1 in"
+      }
+    },
+    "field": ".axis<CoilAxis><RevolveAxis>.edge",
+    "note": "axis is a circular edge of cylinder Cyl; the diameter follows the edge",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 53.34,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.coil): invalid parameters for `solid.coil`: `axis` must be {face|edge|vertex|point: [x,y,z]} | {plane: XY|name|{origin, normal}} | {axis: X|Y|Z|name} | {construct_point: name} | {sketch, point|curve}"
+    },
+    "setup": [
+      {
+        "command": "solid.cylinder",
+        "params": {
+          "body_name": "Cyl",
+          "height": "1 in",
+          "radius": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.coil",
+      "params": {
+        "axis": {
+          "face": [
+            25.4,
+            0,
+            "$V"
+          ]
+        },
+        "pitch": "2 in",
+        "revolutions": 2,
+        "section_size": "0.1 in"
+      }
+    },
+    "field": ".axis<CoilAxis><RevolveAxis>.face",
+    "note": "axis is the cylinder face of Cyl; the diameter follows the face",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 53.34,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.coil): invalid parameters for `solid.coil`: `axis` must be {face|edge|vertex|point: [x,y,z]} | {plane: XY|name|{origin, normal}} | {axis: X|Y|Z|name} | {construct_point: name} | {sketch, point|curve}"
+    },
+    "setup": [
+      {
+        "command": "solid.cylinder",
+        "params": {
+          "body_name": "Cyl",
+          "height": "1 in",
+          "radius": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.coil",
+      "params": {
+        "axis": {
+          "dir": [
+            0,
+            0,
+            1
+          ],
+          "origin": [
+            "$V",
+            0,
+            0
+          ]
+        },
+        "diameter": "2 in",
+        "pitch": "2 in",
+        "revolutions": 2,
+        "section_size": "0.1 in"
+      }
+    },
+    "field": ".axis<CoilAxis><RevolveAxis>.origin",
+    "read": {
+      "bbox": "x",
+      "stat": "center"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.coil",
+      "params": {
+        "axis": {
+          "dir": [
+            0,
+            0,
+            1
+          ],
+          "origin": {
+            "x": "$V",
+            "y": 0,
+            "z": 0
+          }
+        },
+        "diameter": "2 in",
+        "pitch": "2 in",
+        "revolutions": 2,
+        "section_size": "0.1 in"
+      }
+    },
+    "field": ".axis<CoilAxis><RevolveAxis>.origin<PointExpr3>.x",
+    "read": {
+      "bbox": "x",
+      "stat": "center"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.coil",
+      "params": {
+        "axis": {
+          "dir": [
+            0,
+            0,
+            1
+          ],
+          "origin": {
+            "x": 0,
+            "y": "$V",
+            "z": 0
+          }
+        },
+        "diameter": "2 in",
+        "pitch": "2 in",
+        "revolutions": 2,
+        "section_size": "0.1 in"
+      }
+    },
+    "field": ".axis<CoilAxis><RevolveAxis>.origin<PointExpr3>.y",
+    "read": {
+      "bbox": "y",
+      "stat": "center"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.coil",
+      "params": {
+        "axis": {
+          "dir": [
+            0,
+            0,
+            1
+          ],
+          "origin": {
+            "x": 0,
+            "y": 0,
+            "z": "$V"
+          }
+        },
+        "diameter": "2 in",
+        "pitch": "2 in",
+        "revolutions": 2,
+        "section_size": "0.1 in"
+      }
+    },
+    "field": ".axis<CoilAxis><RevolveAxis>.origin<PointExpr3>.z",
+    "read": {
+      "bbox": "z",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": -1.02,
+        "text": -1.02,
+        "unit": 5.08
+      },
+      "text": "mm"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.coil",
+      "params": {
+        "axis": {
+          "dir": [
+            0,
+            0,
+            1
+          ],
+          "origin": [
+            "$V",
+            0,
+            0
+          ]
+        },
+        "diameter": "2 in",
+        "pitch": "2 in",
+        "revolutions": 2,
+        "section_size": "0.1 in"
+      }
+    },
+    "field": ".axis<CoilAxis><RevolveAxis>.origin<PointExpr3>[]",
+    "read": {
+      "bbox": "x",
+      "stat": "center"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.coil",
+      "params": {
+        "axis": "Z",
+        "base": [
+          "$V",
+          0,
+          0
+        ],
+        "diameter": "2 in",
+        "pitch": "2 in",
+        "revolutions": 2,
+        "section_size": "0.1 in"
+      }
+    },
+    "field": ".base",
+    "read": {
+      "bbox": "x",
+      "stat": "center"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.coil",
+      "params": {
+        "axis": "Z",
+        "base": {
+          "x": "$V",
+          "y": 0,
+          "z": 0
+        },
+        "diameter": "2 in",
+        "pitch": "2 in",
+        "revolutions": 2,
+        "section_size": "0.1 in"
+      }
+    },
+    "field": ".base<PointExpr3>.x",
+    "read": {
+      "bbox": "x",
+      "stat": "center"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.coil",
+      "params": {
+        "axis": "Z",
+        "base": {
+          "x": 0,
+          "y": "$V",
+          "z": 0
+        },
+        "diameter": "2 in",
+        "pitch": "2 in",
+        "revolutions": 2,
+        "section_size": "0.1 in"
+      }
+    },
+    "field": ".base<PointExpr3>.y",
+    "read": {
+      "bbox": "y",
+      "stat": "center"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.coil",
+      "params": {
+        "axis": "Z",
+        "base": {
+          "x": 0,
+          "y": 0,
+          "z": "$V"
+        },
+        "diameter": "2 in",
+        "pitch": "2 in",
+        "revolutions": 2,
+        "section_size": "0.1 in"
+      }
+    },
+    "field": ".base<PointExpr3>.z",
+    "read": {
+      "bbox": "z",
+      "stat": "center"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 51.05,
+        "text": 51.05,
+        "unit": 57.15
+      },
+      "text": "mm"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.coil",
+      "params": {
+        "axis": "Z",
+        "base": [
+          "$V",
+          0,
+          0
+        ],
+        "diameter": "2 in",
+        "pitch": "2 in",
+        "revolutions": 2,
+        "section_size": "0.1 in"
+      }
+    },
+    "field": ".base<PointExpr3>[]",
+    "read": {
+      "bbox": "x",
+      "stat": "center"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.coil",
+      "params": {
+        "axis": "Z",
+        "diameter": "$V",
+        "pitch": "2 in",
+        "revolutions": 2,
+        "section_size": "0.001 in"
+      }
+    },
+    "field": ".diameter",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 6.3754,
+        "text": 6.3754,
+        "unit": 6.3754
+      },
+      "text": "design"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.coil",
+      "params": {
+        "axis": "Z",
+        "diameter": "2 in",
+        "height": "$V",
+        "revolutions": 2,
+        "section_size": "0.1 in"
+      }
+    },
+    "field": ".height",
+    "note": "height with revolutions: the coil's z size is the height plus the section",
+    "read": {
+      "bbox": "z",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 8.89,
+        "text": 8.89,
+        "unit": 8.89
+      },
+      "text": "design"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.coil",
+      "params": {
+        "axis": "Z",
+        "diameter": "2 in",
+        "pitch": "$V",
+        "revolutions": 2,
+        "section_size": "0.001 in"
+      }
+    },
+    "field": ".pitch",
+    "read": {
+      "bbox": "z",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 12.7254,
+        "text": 12.7254,
+        "unit": 12.7254
+      },
+      "text": "design"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.coil",
+      "params": {
+        "axis": "Z",
+        "pitch": "2 in",
+        "profiles": [
+          {
+            "point": [
+              50.8,
+              "$V"
+            ]
+          }
+        ],
+        "revolutions": 2,
+        "sketch": "S"
+      }
+    },
+    "field": ".profiles<Profiles>[].point",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 127.0,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.coil): invalid parameters for `solid.coil`: profile point must be [x, y]"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "S",
+          "plane": "XZ"
+        }
+      },
+      {
+        "command": "sketch.circle.center",
+        "params": {
+          "center": [
+            "2 in",
+            0
+          ],
+          "radius": "0.5 in"
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.coil",
+      "params": {
+        "axis": "Z",
+        "diameter": "2 in",
+        "pitch": "2 in",
+        "revolutions": 2,
+        "section_size": "$V"
+      }
+    },
+    "field": ".section_size",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 57.15,
+        "text": 57.15,
+        "unit": 57.15
+      },
+      "text": "design"
+    },
+    "value": 0.25
+  }
+]

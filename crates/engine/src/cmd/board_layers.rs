@@ -7,8 +7,8 @@
 //! The image is display only; nothing is decided from it.
 
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 use solidcraft_io::{Geom2, MAX_DRAWING_BYTES};
+use solidcraft_kernel::api::record::Vec2;
 use tiny_skia::{FillRule, Mask, Path, PathBuilder, Transform};
 
 use super::board_import::{CMD, fetch, run};
