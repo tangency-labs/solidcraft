@@ -22,7 +22,7 @@ use solidcraft_derive::json;
 
 use crate::Session;
 
-const KNOWN_FAILURES: &str = include_str!("../../../tests/hole_matrix/known_failures.txt");
+const KNOWN_FAILURES: &str = include_str!("../../../../tests/hole_matrix/known_failures.txt");
 
 fn run(s: &mut Session, id: &str, p: Value) -> Result<Value, String> {
     s.execute(id, &p).map_err(|e| format!("{id} {p}: {e}"))
@@ -721,11 +721,11 @@ fn cases() -> Vec<Case> {
 
 fn old_design(name: &str) -> Option<&'static str> {
     Some(match name {
-        "top_blind" => include_str!("../../../tests/hole_matrix/old-0.9/top_blind.json"),
-        "points_top_blind" => include_str!("../../../tests/hole_matrix/old-0.9/points_top_blind.json"),
-        "mirror_bottom_blind" => include_str!("../../../tests/hole_matrix/old-0.9/mirror_bottom_blind.json"),
-        "neighbour_top_blind" => include_str!("../../../tests/hole_matrix/old-0.9/neighbour_top_blind.json"),
-        "thin_plate_bottom_blind" => include_str!("../../../tests/hole_matrix/old-0.9/thin_plate_bottom_blind.json"),
+        "top_blind" => include_str!("../../../../tests/hole_matrix/old-0.9/top_blind.json"),
+        "points_top_blind" => include_str!("../../../../tests/hole_matrix/old-0.9/points_top_blind.json"),
+        "mirror_bottom_blind" => include_str!("../../../../tests/hole_matrix/old-0.9/mirror_bottom_blind.json"),
+        "neighbour_top_blind" => include_str!("../../../../tests/hole_matrix/old-0.9/neighbour_top_blind.json"),
+        "thin_plate_bottom_blind" => include_str!("../../../../tests/hole_matrix/old-0.9/thin_plate_bottom_blind.json"),
         _ => return None,
     })
 }
