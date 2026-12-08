@@ -387,7 +387,7 @@ fn optical_line_png_alpha(case: OpticalLineCase, samples: u32, seed: u32, png: &
 
 #[test]
 fn gpu_orthographic_volume_signed_line_absorption_matches_every_complete_prefix() {
-    let Some(executor) = executor() else { return };
+    let Some(executor) = camera_origin_executor() else { return };
     let cases = [
         OpticalLineCase {
             name: "empty_origin_inside_slab",

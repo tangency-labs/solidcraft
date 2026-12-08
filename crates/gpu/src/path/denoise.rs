@@ -21,6 +21,8 @@ pub(super) struct Pipelines {
     filter: wgpu::ComputePipeline,
     classify: wgpu::ComputePipeline,
     filter_layout: wgpu::BindGroupLayout,
+    // The adaptive display normalization, compiled by the first adaptive job and then shared.
+    adaptive: std::sync::OnceLock<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>,
 }
 
 impl Pipelines {
@@ -84,7 +86,49 @@ impl Pipelines {
         warm_up(device, &context.queue, &guide, &placeholder_bind(device, &context.layout, 7)?, &context.healthy)?;
         warm_up(device, &context.queue, &filter, &placeholder_bind(device, &filter_layout, 4)?, &context.healthy)?;
         warm_up(device, &context.queue, &classify, &placeholder_bind(device, &filter_layout, 4)?, &context.healthy)?;
-        Ok(Self { guide, filter, classify, filter_layout })
+        Ok(Self { guide, filter, classify, filter_layout, adaptive: std::sync::OnceLock::new() })
+    }
+
+    // Built once per device by the first adaptive job (the compile is not free), not once per job.
+    fn adaptive(&self, device: &wgpu::Device) -> &(wgpu::BindGroupLayout, wgpu::ComputePipeline) {
+        self.adaptive.get_or_init(|| {
+            let entries: Vec<_> = (0..3)
+                .map(|binding| wgpu::BindGroupLayoutEntry {
+                    binding,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: if binding == 0 {
+                            wgpu::BufferBindingType::Uniform
+                        } else {
+                            wgpu::BufferBindingType::Storage { read_only: binding == 1 }
+                        },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                })
+                .collect();
+            let layout = device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("adaptive preview normalization"), entries: &entries });
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("adaptive preview normalization"),
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            });
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("adaptive preview normalization"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("adaptive_preview.wgsl").into()),
+            });
+            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("adaptive preview normalization"),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+            (layout, pipeline)
+        })
     }
 
     // The guide program inlines the path tracer's BVH walks, so it compiles under the
@@ -142,7 +186,8 @@ impl Resources {
         size: u64,
         adaptive_preview: bool,
     ) -> Result<Self> {
-        Self::build(context, path_uniform, scene, accumulation, size, adaptive_preview, None, &CancelToken::default())
+        let mut lease = super::FilmLease::default();
+        Self::build(context, path_uniform, scene, accumulation, size, adaptive_preview, None, &mut lease, &CancelToken::default())
     }
 
     pub(super) fn new_for_layout(
@@ -152,9 +197,11 @@ impl Resources {
         accumulation: &wgpu::Buffer,
         adaptive_preview: bool,
         layout: super::image_pages::Layout,
+        lease: &mut super::FilmLease,
         cancel: &CancelToken,
     ) -> Result<Self> {
-        Self::build(context, path_uniform, scene, accumulation, u64::from(layout.max_window_pixels()) * 16, adaptive_preview, Some(layout), cancel)
+        let size = u64::from(layout.max_window_pixels()) * 16;
+        Self::build(context, path_uniform, scene, accumulation, size, adaptive_preview, Some(layout), lease, cancel)
     }
 
     fn build(
@@ -165,18 +212,14 @@ impl Resources {
         size: u64,
         adaptive_preview: bool,
         layout: Option<super::image_pages::Layout>,
+        lease: &mut super::FilmLease,
         cancel: &CancelToken,
     ) -> Result<Self> {
         let pipelines = Pipelines::shared(context, cancel)?;
         let device = &context.device;
         let error_scopes = scopes(device);
-        let buffer = |label, bytes| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: bytes,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
+        let mut buffer = |label, bytes| {
+            lease.take(device, label, bytes, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST)
         };
         let input = layout.filter(|layout| layout.is_paged()).map(|layout| buffer("denoise gathered film window", size * u64::from(layout.planes)));
         let accumulation = input.as_ref().unwrap_or(accumulation);
@@ -358,6 +401,15 @@ impl Resources {
         }
         task.validate_failures(None)?;
         Ok(values)
+    }
+
+    /// Filter the complete, unpaged film for the live display resolve and return the buffer that
+    /// holds the filtered colour. It is still the film's sample sum, and nothing is read back.
+    pub(super) fn filter_for_display(&self, task: &Task) -> Result<&wgpu::Buffer> {
+        let window = full_window(task);
+        self.prepare_window(task, window, false)?;
+        self.run_filter_window(task, false, window)?;
+        Ok(self.output(task.options.denoise_settings.passes))
     }
 
     /// Each core contributes once; filter halos never enter the category counts
@@ -555,47 +607,13 @@ impl AdaptiveInput {
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         )
         .map_err(gpu)?;
-        let entries: Vec<_> = (0..3)
-            .map(|binding| wgpu::BindGroupLayoutEntry {
-                binding,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: if binding == 0 { wgpu::BufferBindingType::Uniform } else { wgpu::BufferBindingType::Storage { read_only: binding == 1 } },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            })
-            .collect();
-        let layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("adaptive preview normalization"), entries: &entries });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("adaptive preview normalization"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("adaptive preview normalization"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("adaptive_preview.wgsl").into()),
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("adaptive preview normalization"),
-            layout: Some(&pipeline_layout),
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let (layout, pipeline) = pipelines.adaptive(device);
         let entries: Vec<_> = [&uniform, accumulation, &pixels]
             .into_iter()
             .enumerate()
             .map(|(binding, buffer)| wgpu::BindGroupEntry { binding: binding as u32, resource: buffer.as_entire_binding() })
             .collect();
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("adaptive preview normalization"),
-            layout: &layout,
-            entries: &entries,
-        });
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("adaptive preview normalization"), layout, entries: &entries });
         let entries: Vec<_> = [filter_uniform, guides, &pixels, output]
             .into_iter()
             .enumerate()
@@ -606,7 +624,7 @@ impl AdaptiveInput {
             layout: &pipelines.filter_layout,
             entries: &entries,
         });
-        Ok(Self { _pixels: pixels, uniform, pipeline, bind, filter_bind })
+        Ok(Self { _pixels: pixels, uniform, pipeline: pipeline.clone(), bind, filter_bind })
     }
     fn words(&self, task: &Task, window: Window, offset: u32, count: u32) -> Result<[u8; 32]> {
         let options = task.options.adaptive.ok_or_else(|| super::gpu("missing adaptive preview options"))?;

@@ -19,6 +19,13 @@ fn executor() -> Option<Executor> {
     eprintln!("gpu-path tests on {} ({:?}, {:?})", adapter.get_info().name, adapter.get_info().device_type, adapter.get_info().backend);
     Some(Executor::new(device, queue).unwrap())
 }
+/// An executor that rebases geometry on `camera.target`, the historical origin, for the exact
+/// oracles that hand-write shader inputs in that frame. Production rebases on the scene centre.
+fn camera_origin_executor() -> Option<Executor> {
+    let executor = executor()?;
+    executor.context.rebase_on_camera_target.store(true, Ordering::Relaxed);
+    Some(executor)
+}
 fn request(size: u32) -> ImageRequest {
     let mut camera = Camera { distance: 4.0, ..Default::default() };
     camera.set_view(StandardView::Top);
@@ -1566,7 +1573,7 @@ fn guided_photons_preserve_parallel_point_spot_and_area_power_at_a_translated_ap
         AreaLight, AreaLights, CausticOptions, DirectionalLightOptions, DirectionalLights, PunctualLightOptions, PunctualLights, SpotConeOptions,
         StudioLighting,
     };
-    let Some(executor) = executor() else { return };
+    let Some(executor) = camera_origin_executor() else { return };
     if executor.context.device.limits().max_storage_buffers_per_shader_stage < 7 {
         return;
     }
@@ -1802,7 +1809,7 @@ fn environment_photon_caustics_preserve_sun_and_analytic_rectangle_visibility() 
 #[test]
 fn photon_subsurface_flight_precedes_a_closer_analytic_emitter() {
     use solidcraft_render::job::{AreaLight, AreaLights, CausticOptions, PunctualLightOptions, PunctualLights, SpotConeOptions, StudioLighting};
-    let Some(executor) = executor() else { return };
+    let Some(executor) = camera_origin_executor() else { return };
     if executor.context.device.limits().max_storage_buffers_per_shader_stage < 7 {
         return;
     }
@@ -2996,6 +3003,10 @@ fn path_performance() {
     );
     assert_eq!(centre[3], 1.0);
     assert!(centre[0] > 0.01, "benchmark must actually shade the sphere: {centre:?}");
+    if let Ok(path) = std::env::var("SOLIDCRAFT_PATH_BENCH_DUMP") {
+        let bytes: Vec<u8> = linear.iter().flat_map(|p| p.iter().flat_map(|v| v.to_le_bytes())).collect();
+        std::fs::write(path, bytes).unwrap();
+    }
     eprintln!("PATH_BENCH_IMAGE coverage={coverage:.6} centre={centre:?}");
     eprintln!(
         "PATH_BENCH input_triangles={} resolution=1920x1080 spp={} bvh_ms={:.3} upload_bytes={} upload_ms={:.3} admitted_bytes={} render_seconds={:.6} ms_per_spp={:.3}",
@@ -3256,7 +3267,7 @@ fn flake_reference(context: &Arc<Context>, task: &mut Task, entry: &str, params:
 #[test]
 fn gpu_paint_flake_lookup_matches_the_f64_flake_oracle_away_from_the_camera_target() {
     use solidcraft_viewport::flakes::FlakeLayer;
-    let Some(executor) = executor() else { return };
+    let Some(executor) = camera_origin_executor() else { return };
     let context = &executor.context;
     let flakes = FlakeLayer::new(0.6, 0.05, 0.9, 0.7, Vec3::new(0.9, 0.7, 0.4), 1.0, 0.2).unwrap();
     let surface = OpaqueSurface::new(Vec3::new(0.1, 0.2, 0.5), 0.0, 0.5, 1.5).unwrap().with_flakes(flakes);
@@ -3892,7 +3903,7 @@ fn gpu_shadow_sheets_solids_endpoints_and_invalid_crossings_match_oracles() {
 
 #[test]
 fn gpu_shadow_interface_walk_is_bounded_and_stacked_sheet_pdf_matches() {
-    let Some(executor) = executor() else { return };
+    let Some(executor) = camera_origin_executor() else { return };
     for count in [2_u32, 64, 65] {
         let mut scene = glass_slab(true);
         let base = scene.meshes[0].mesh.clone();
@@ -4657,7 +4668,7 @@ fn gpu_secondary_closed_corner_exits_are_not_skipped() {
 
 #[test]
 fn gpu_triangle_bound_away_rejects_rounded_behind_origin_hit() {
-    let Some(executor) = executor() else { return };
+    let Some(executor) = camera_origin_executor() else { return };
     let context = &executor.context;
     let shader = context.device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("positive triangle oracle"),
@@ -4718,7 +4729,7 @@ fn gpu_triangle_bound_away_rejects_rounded_behind_origin_hit() {
 
 #[test]
 fn gpu_oblique_coplanar_grazing_reflection_does_not_rehit() {
-    let Some(executor) = executor() else { return };
+    let Some(executor) = camera_origin_executor() else { return };
     let context = &executor.context;
     let shader = context.device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("coplanar boundary oracle"),
@@ -4804,7 +4815,7 @@ fn gpu_shadow_endpoint_near_interfaces_uses_true_distance() {
 
 #[test]
 fn gpu_long_ray_thin_corner_orders_entry_before_exit() {
-    let Some(executor) = executor() else { return };
+    let Some(executor) = camera_origin_executor() else { return };
     let origin = Vec3::new(f64::from(f32::from_bits(0x43ad5626)), f64::from(f32::from_bits(0x44737912)), f64::from(f32::from_bits(0xc2dd2710)));
     let direction = Vec3::new(f64::from(f32::from_bits(0xbe341340)), f64::from(f32::from_bits(0xbf762fdb)), f64::from(f32::from_bits(0x3e577470)));
     // Captured stored-f32 tank side entry and top exit. Independent f64 plane
@@ -4816,7 +4827,7 @@ fn gpu_long_ray_thin_corner_orders_entry_before_exit() {
 
 #[test]
 fn gpu_camera_ray_sharp_rim_tie_orders_entry_before_exit() {
-    let Some(executor) = executor() else { return };
+    let Some(executor) = camera_origin_executor() else { return };
     let origin = Vec3::new(f64::from(f32::from_bits(0xc409ad54)), f64::from(f32::from_bits(0xc45c5451)), f64::from(f32::from_bits(0x44160000)));
     let direction = Vec3::new(f64::from(f32::from_bits(0x3eac85fe)), f64::from(f32::from_bits(0x3f3d52db)), f64::from(f32::from_bits(0xbf152b54)));
     // Captured 64-spp coffee camera ray across the bin rim. Exact ray
@@ -4829,7 +4840,7 @@ fn gpu_camera_ray_sharp_rim_tie_orders_entry_before_exit() {
 
 #[test]
 fn gpu_exact_rim_tie_prefers_entry_from_outside() {
-    let Some(executor) = executor() else { return };
+    let Some(executor) = camera_origin_executor() else { return };
     // The ray crosses the shared rim edge itself: both faces report the same
     // exact depth, so only the medium-state tie preference can order them.
     let top = [Vec3::new(0., 0., 0.), Vec3::new(0.5, -1., 0.), Vec3::new(1., 0., 0.)];
@@ -4909,7 +4920,7 @@ fn assert_entry_before_exit(context: &Arc<Context>, origin: Vec3, direction: Vec
 }
 #[test]
 fn gpu_far_rib_reentry_near_an_edge_is_not_lost_between_paths() {
-    let Some(executor) = executor() else { return };
+    let Some(executor) = camera_origin_executor() else { return };
     let context = &executor.context;
     let shader = context
         .device
@@ -4972,7 +4983,7 @@ fn gpu_far_rib_reentry_near_an_edge_is_not_lost_between_paths() {
 }
 #[test]
 fn gpu_entry_at_a_shared_edge_does_not_reenter_the_adjacent_face() {
-    let Some(executor) = executor() else { return };
+    let Some(executor) = camera_origin_executor() else { return };
     let context = &executor.context;
     let shader = context
         .device
@@ -5036,7 +5047,7 @@ fn gpu_entry_at_a_shared_edge_does_not_reenter_the_adjacent_face() {
 }
 #[test]
 fn gpu_long_ray_near_corner_refraction_keeps_real_exit() {
-    let Some(executor) = executor() else { return };
+    let Some(executor) = camera_origin_executor() else { return };
     let context = &executor.context;
     let shader = context.device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("refracted corner oracle"),
@@ -5143,7 +5154,7 @@ fn gpu_long_ray_near_corner_refraction_keeps_real_exit() {
 }
 #[test]
 fn gpu_rib_total_internal_reflection_retains_origin_residual() {
-    let Some(executor) = executor() else { return };
+    let Some(executor) = camera_origin_executor() else { return };
     let context = &executor.context;
     let shader = context
         .device
@@ -6775,6 +6786,63 @@ fn fixed_gpu_previews_match_complete_prefixes_with_finishing_and_final_exr() {
 }
 
 #[test]
+fn a_headless_host_builds_the_glass_program_for_the_first_glass_job_and_renders_the_same_bytes() {
+    let Some(eager) = executor() else { return };
+    let Ok((_, device, queue)) = open_headless() else { return };
+    let lazy = Executor::build(device, queue, false).unwrap();
+    let program = |executor: &Executor| executor.context.scene_pipelines[0].get().is_some();
+    assert!(program(&eager) && !program(&lazy), "only the window's host builds the non-opaque program ahead");
+    let mut glass = sphere(OpaqueSurface::new(Vec3::ZERO, 0.0, 0.1, 1.5).unwrap());
+    glass.meshes[0].transmission = Some(clear_glass());
+    let options = JobOptions { samples: 2, max_depth: 4, seed: 5, ..Default::default() };
+    let render = |executor: &Executor, scene: &ProductScene| {
+        let mut work = executor.begin(scene.clone(), request(16), options, CancelToken::default()).unwrap();
+        for _ in 0..10_000 {
+            if let TaskPoll::Complete(png) = work.step(4096).unwrap() {
+                return png;
+            }
+        }
+        panic!("the job did not complete")
+    };
+    let opaque = sphere_grid(white(), 2, 4);
+    render(&lazy, &opaque);
+    assert!(!program(&lazy), "an opaque scene runs the specialised program and never builds it");
+    assert_eq!(render(&lazy, &glass), render(&eager, &glass));
+    assert!(program(&lazy), "the first glass job built it");
+}
+
+#[test]
+fn a_job_read_for_its_final_image_only_publishes_no_pass_and_keeps_every_final_byte() {
+    let Some(executor) = executor() else { return };
+    let scene = sphere_grid(white(), 8, 16);
+    let request = request(8);
+    let options = JobOptions { samples: 6, max_depth: 3, seed: 47, linear_exr: true, ..Default::default() };
+    let silent = JobOptions { no_previews: true, ..options };
+    assert_eq!(executor.preview_samples(options), Some(6));
+    assert_eq!(executor.preview_samples(silent), None, "no preview slot is prepaid for a silent job");
+    let drive = |options: JobOptions| {
+        let mut work = executor.begin(scene.clone(), request.clone(), options, CancelToken::default()).unwrap();
+        let (mut previews, mut steps) = (0, 0);
+        for _ in 0..10_000 {
+            let poll = work.step(4096).unwrap();
+            steps += 1;
+            previews += usize::from(work.take_preview().is_some()) + usize::from(work.take_raw_preview().is_some());
+            if let TaskPoll::Complete(png) = poll {
+                return (png, work.take_linear_exr().unwrap(), previews, steps);
+            }
+        }
+        panic!("the job did not complete")
+    };
+    let (png, master, previews, steps) = drive(options);
+    let (silent_png, silent_master, silent_previews, silent_steps) = drive(silent);
+    assert_eq!(previews, 5, "every complete non-final pass is published by default");
+    assert_eq!(silent_previews, 0);
+    assert_eq!(silent_png, png, "skipping previews cannot change the final PNG");
+    assert_eq!(silent_master, master, "skipping previews cannot change the raw master");
+    assert!(silent_steps < steps, "a silent job chains its samples instead of stopping after each");
+}
+
+#[test]
 fn adaptive_gpu_checkpoint_target_includes_pilots_without_disabling_final_rendering() {
     let Some(executor) = executor() else { return };
     let options = JobOptions {
@@ -8376,9 +8444,11 @@ fn gpu_scene_preparation_cache_reuses_buffers_and_preserves_bit_identical_output
     let image = request(8);
     let options = JobOptions { samples: 2, max_depth: 3, seed: 19, ..Default::default() };
 
-    // Preflight on a cold cache validates without populating GPU cache state.
+    // Preflight on a cold cache prepares and uploads once; the job that follows reuses it.
     executor.validate_prepared(&scene, &image, options, &CancelToken::default()).unwrap();
-    assert!(executor.context.scene_cache.lock().unwrap().is_empty(), "preflight must not retain GPU buffers on a miss");
+    assert!(!executor.context.scene_cache.lock().unwrap().is_empty(), "preflight keeps what it prepared for the job that follows");
+    executor.context.clear_scene_cache();
+    assert!(executor.context.scene_cache.lock().unwrap().is_empty());
 
     // First job misses and populates the single-entry cache.
     let mut cold = Task::new(executor.context.clone(), scene.clone(), image.clone(), options, CancelToken::default()).unwrap();
@@ -8409,11 +8479,11 @@ fn gpu_scene_preparation_cache_reuses_buffers_and_preserves_bit_identical_output
     let orbited_task = Task::new(executor.context.clone(), scene.clone(), orbited, options, CancelToken::default()).unwrap();
     assert!(orbited_task.scene_cache_hit);
 
-    // Moving camera.target changes the rebase origin -> miss and evict.
+    // The rebase origin is the scene centre, not camera.target: panning hits the cache too.
     let mut panned = image.clone();
     panned.camera.target += Vec3::new(0.25, 0.0, 0.0);
     let panned_task = Task::new(executor.context.clone(), scene.clone(), panned.clone(), options, CancelToken::default()).unwrap();
-    assert!(!panned_task.scene_cache_hit);
+    assert!(panned_task.scene_cache_hit);
 
     // Changing surface appearance invalidates the cache too.
     let mut repainted = scene;
@@ -8447,6 +8517,253 @@ fn quantum_size_never_changes_the_film_or_the_filtered_image() {
     let small = render(dispatch::Budget::default());
     let whole = render(dispatch::Budget::starting_at(dispatch::MAX_PATHS, dispatch::MAX_PATHS));
     assert!(small == whole, "tile size changed the image");
+}
+
+fn restart_hdr(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes =
+        format!("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\nPRIMARIES=0.64 0.33 0.30 0.60 0.15 0.06 0.3127 0.3290\n\n-Y {height} +X {width}\n").into_bytes();
+    for index in 0..width * height {
+        bytes.extend_from_slice(&[100 + (index % 17) as u8, 120, 140 + (index % 5) as u8, 129]);
+    }
+    bytes
+}
+fn restart_textures(size: u32) -> Arc<solidcraft_render::job::textures::RuntimeTextures> {
+    use image::ImageEncoder;
+    use solidcraft_render::{
+        job::textures::{PlanarFrame, RuntimeTextures, TextureBinding, TextureMap},
+        texture_input::MapRole,
+    };
+    let pixels: Vec<u8> = (0..size * size).flat_map(|i| [(i % 251) as u8, ((i / size) % 253) as u8, ((i * 7) % 255) as u8, 255]).collect();
+    let mut bytes = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut bytes).write_image(&pixels, size, size, image::ExtendedColorType::Rgba8).unwrap();
+    Arc::new(
+        RuntimeTextures::new(vec![TextureBinding {
+            body_index: 0,
+            body_name: "original sphere".into(),
+            frame: PlanarFrame { origin: [0.0; 3], u: [2.0, 0.0, 0.0], v: [0.0, 2.0, 0.0] },
+            normal_strength: 1.0,
+            base_color: Some(TextureMap::new(bytes, MapRole::BaseColor).unwrap()),
+            normal: None,
+            roughness: None,
+            metallic: None,
+            base_color_mode: Default::default(),
+            flip_v: false,
+        }])
+        .unwrap(),
+    )
+}
+#[test]
+fn gpu_camera_restart_reuses_prepared_scene_textures_and_environment() {
+    use solidcraft_render::lighting::environment::EnvironmentSource;
+    let Some(executor) = executor() else { return };
+    let scene = sphere_grid(white(), 256, 512);
+    let mut image = request(8);
+    image.environment = Some(Arc::new(EnvironmentSource::hdr(restart_hdr(512, 256), 0.3, 1.0, true).unwrap()));
+    image.textures = Some(restart_textures(1024));
+    let options = JobOptions { samples: 1, max_depth: 2, seed: 5, ..Default::default() };
+    let token = CancelToken::default();
+    let restart = |request: &ImageRequest| {
+        let validating = Instant::now();
+        executor.validate_prepared(&scene, request, options, &token).unwrap();
+        let validate = validating.elapsed();
+        let starting = Instant::now();
+        let task = Task::new(executor.context.clone(), scene.clone(), request.clone(), options, token.clone()).unwrap();
+        (validate, starting.elapsed(), task)
+    };
+
+    assert!(executor.context.scene_cache.lock().unwrap().is_empty());
+    let (validate, new, cold) = restart(&image);
+    // Validation prepares and uploads once; Task::new reuses it instead of preparing it a second time.
+    assert!(cold.scene_cache_hit, "Task::new must reuse the scene validate_prepared built");
+    assert_eq!(cold.resident_uploads, (0, 0, 0), "Task::new must reuse what validate_prepared prepared");
+    eprintln!("RESTART cold: validate {validate:?}, Task::new {new:?}");
+
+    let mut orbit = image.clone();
+    orbit.camera.yaw += 0.5;
+    orbit.camera.pitch -= 0.2;
+    let mut pan = image.clone();
+    pan.camera.target += Vec3::new(0.25, -0.1, 0.05);
+    let mut zoom = image.clone();
+    zoom.camera.distance *= 0.7;
+    let mut orbit_and_pan = orbit.clone();
+    orbit_and_pan.camera.target = pan.camera.target;
+    let mut exposure = image.clone();
+    exposure.environment = Some(Arc::new(EnvironmentSource::hdr(restart_hdr(512, 256), 1.1, 0.5, true).unwrap()));
+    for (name, moved) in
+        [("orbit", &orbit), ("pan", &pan), ("zoom", &zoom), ("orbit+pan", &orbit_and_pan), ("environment rotation/intensity", &exposure)]
+    {
+        let (validate, new, task) = restart(moved);
+        eprintln!("RESTART {name}: validate {validate:?}, Task::new {new:?}, uploaded {:?} (BVH {:.1} ms)", task.resident_uploads, task.metrics.0);
+        assert!(task.scene_cache_hit, "{name}: the BVH must not be rebuilt");
+        assert_eq!(task.resident_uploads, (0, 0, 0), "{name}: geometry, BVH, textures and HDRI stay resident");
+        assert!(task.metrics.1 < 4096, "{name}: only placeholders and per-job buffers, got {} bytes", task.metrics.1);
+    }
+    // Changing the texture content or the HDRI itself uploads that resource again, and only it.
+    // (Task::new directly: validate_prepared would do the upload and leave the job nothing to send.)
+    let job = |request: &ImageRequest| Task::new(executor.context.clone(), scene.clone(), request.clone(), options, token.clone()).unwrap();
+    let mut retextured = image.clone();
+    retextured.textures = Some(restart_textures(512));
+    let task = job(&retextured);
+    assert!(task.scene_cache_hit && task.resident_uploads.0 == 0 && task.resident_uploads.1 > 0 && task.resident_uploads.2 == 0);
+    let mut relit = retextured.clone();
+    relit.environment = Some(Arc::new(EnvironmentSource::hdr(restart_hdr(256, 128), 0.3, 1.0, true).unwrap()));
+    let task = job(&relit);
+    assert!(task.scene_cache_hit && task.resident_uploads.0 == 0 && task.resident_uploads.1 == 0 && task.resident_uploads.2 > 0);
+    let task = job(&relit);
+    assert_eq!(task.resident_uploads, (0, 0, 0));
+}
+
+/// Rebasing on the scene centre instead of `camera.target` only changes the f32 rounding of the
+/// uploaded positions. Same scene, camera and seed rendered both ways must agree to rounding noise.
+#[test]
+fn scene_centre_and_camera_target_rebases_render_the_same_image_to_rounding_noise() {
+    use solidcraft_render::job::{PunctualLightOptions, PunctualLights, StudioLighting};
+    use solidcraft_render::lighting::environment::EnvironmentSource;
+    let Some(executor) = executor() else { return };
+    let lighting = StudioLighting {
+        punctual_lights: PunctualLights::new(&[PunctualLightOptions {
+            position_mm: [2.0, -3.0, 4.0],
+            color: [1.0; 3],
+            intensity: 30.0,
+            reference_distance_mm: 1.0,
+            minimum_distance_mm: 0.001,
+            cone: None,
+        }])
+        .unwrap(),
+        ..Default::default()
+    };
+    let mut image = request(48);
+    image.camera.target = Vec3::new(0.7, -0.3, 0.2);
+    image.camera.distance = 5.0;
+    image.camera.fov = 0.7;
+    image.camera.yaw = 0.6;
+    image.camera.pitch = 0.4;
+    let options = JobOptions { samples: 16, max_depth: 3, seed: 11, ..Default::default() };
+    let with_lights = JobOptions { lighting: Some(lighting), ..options };
+    let mut environment = image.clone();
+    environment.environment = Some(Arc::new(EnvironmentSource::hdr(restart_hdr(64, 32), 0.3, 1.0, true).unwrap()));
+    environment.textures = Some(restart_textures(256));
+    let mut ortho = image.clone();
+    ortho.camera.target = Vec3::new(3.0, 0.0, 0.5);
+    ortho.camera.fov = 0.0;
+    ortho.camera.distance = 3.0;
+    let cases = [
+        ("studio sphere", sphere(white()), image.clone(), options),
+        ("punctual sphere", sphere(white()), image, with_lights),
+        ("HDRI and texture", sphere(white()), environment, options),
+        ("orthographic rough glass", rough_shadow_overlap_scene(true), ortho, with_lights),
+    ];
+    let render = |scene: &ProductScene, image: &ImageRequest, options: JobOptions, camera_origin: bool| {
+        executor.context.rebase_on_camera_target.store(camera_origin, Ordering::Relaxed);
+        let mut task = Task::new(executor.context.clone(), scene.clone(), image.clone(), options, CancelToken::default()).unwrap();
+        for _ in 0..options.samples {
+            task.complete_sample().unwrap();
+        }
+        (task.origin, task.read_linear().unwrap())
+    };
+    for (name, scene, image, options) in cases {
+        let (centre, new) = render(&scene, &image, options, false);
+        let (target, old) = render(&scene, &image, options, true);
+        assert_ne!(centre, target, "{name}: the two policies must rebase on different points");
+        assert_eq!(target, image.camera.target);
+        let (mut max_diff, mut squared, mut peak) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for (a, b) in new.iter().flatten().zip(old.iter().flatten()) {
+            let diff = f64::from(*a - *b).abs();
+            max_diff = max_diff.max(diff);
+            squared += diff * diff;
+            peak = peak.max(f64::from(a.abs()));
+        }
+        let mse = squared / (new.len() * 4) as f64;
+        let psnr = if mse == 0.0 { f64::INFINITY } else { 10.0 * (peak * peak / mse).log10() };
+        eprintln!("rebase delta {name}: max abs diff {max_diff:e}, PSNR {psnr:.1} dB");
+        assert!(max_diff < 1e-4, "{name}: max abs difference {max_diff}");
+        assert!(psnr > 100.0, "{name}: PSNR {psnr} dB");
+    }
+}
+
+/// A 100 m scene seen orthographically, zoomed on a 0.06 mm detail 50 m from its centre: an f32 position
+/// relative to the centre moves in steps of 4 microns, several pixels. The rebase origin must follow the
+/// camera there, so the film agrees with the one rendered around the camera target itself.
+#[test]
+fn far_off_centre_orthographic_zoom_renders_like_the_camera_target_frame() {
+    let Some(executor) = executor() else { return };
+    // Two small spheres at opposite ends of the scene: its centre is the origin, the detail is far from it.
+    let detail = Vec3::new(50_000.0, 21_000.0, 7.0);
+    let unit = sphere(white());
+    let unit = &unit.meshes[0].mesh;
+    let mut mesh = Mesh::default();
+    for (centre, radius) in [(detail, 0.03), (-detail, 1.0)] {
+        let first = mesh.positions.len() as u32;
+        mesh.positions.extend(unit.positions.iter().map(|p| *p * radius + centre));
+        mesh.normals.extend(unit.normals.iter().copied());
+        mesh.triangles.extend(unit.triangles.iter().map(|t| t.map(|i| i + first)));
+        mesh.tri_face.extend(unit.tri_face.iter().copied());
+    }
+    let bounds = mesh.bounds();
+    let scene = ProductScene {
+        meshes: vec![ProductMesh {
+            name: "far detail".into(),
+            mesh: Arc::new(mesh),
+            color: [255; 3],
+            opacity: 1.0,
+            surface: Some(white()),
+            transmission: None,
+            faces: Vec::new(),
+        }],
+        bounds,
+    };
+    let mut image = request(64);
+    image.camera.fov = 0.0;
+    image.camera.distance = 0.2; // half height 0.08 mm: a pixel is 2.5 microns
+    image.camera.target = detail;
+    let options = JobOptions { samples: 8, max_depth: 2, seed: 5, ..Default::default() };
+    let render = |image: &ImageRequest, camera_origin: bool| {
+        executor.context.rebase_on_camera_target.store(camera_origin, Ordering::Relaxed);
+        let mut task = Task::new(executor.context.clone(), scene.clone(), image.clone(), options, CancelToken::default()).unwrap();
+        for _ in 0..options.samples {
+            task.complete_sample().unwrap();
+        }
+        (task.origin, task.read_linear().unwrap())
+    };
+    let (origin, film) = render(&image, false);
+    let (target, reference) = render(&image, true);
+    assert_eq!(target, detail);
+    let centre = scene::rebase_origin(&scene, detail, f64::NAN);
+    assert_ne!(origin, centre, "the origin must have left the scene centre");
+    let (mut squared, mut peak, mut covered) = (0.0_f64, 0.0_f64, 0_usize);
+    for (a, b) in film.iter().flatten().zip(reference.iter().flatten()) {
+        squared += f64::from(*a - *b).powi(2);
+        peak = peak.max(f64::from(a.abs()));
+    }
+    for (a, b) in film.iter().zip(&reference) {
+        covered += usize::from(a != b);
+    }
+    let mse = squared / (film.len() * 4) as f64;
+    let psnr = if mse == 0.0 { f64::INFINITY } else { 10.0 * (peak * peak / mse).log10() };
+    eprintln!("far orthographic zoom: origin {origin:?}, PSNR {psnr:.1} dB, {covered} of {} pixels differ", film.len());
+    assert!(peak > 0.1, "the detail must be in view");
+    assert!(psnr > 50.0, "PSNR {psnr} dB against the camera target frame");
+
+    // Panning inside a grid cell keeps the prepared geometry; leaving it prepares again.
+    let mut pan = image.clone();
+    pan.camera.target += Vec3::new(30.0, -20.0, 0.0);
+    render(&image, false);
+    executor.context.rebase_on_camera_target.store(false, Ordering::Relaxed);
+    let task = Task::new(executor.context.clone(), scene.clone(), pan, options, CancelToken::default()).unwrap();
+    assert_eq!(task.origin, origin);
+    assert!(task.scene_cache_hit, "a pan inside the grid cell must reuse the BVH");
+    let mut leave = image.clone();
+    leave.camera.target += Vec3::new(5_000.0, 0.0, 0.0);
+    let task = Task::new(executor.context.clone(), scene.clone(), leave, options, CancelToken::default()).unwrap();
+    assert_ne!(task.origin, origin);
+    // A wide view of the same scene keeps the centre, and with it the BVH across the whole pan.
+    let mut wide = image.clone();
+    wide.camera.distance = 200_000.0;
+    let task = Task::new(executor.context.clone(), scene.clone(), wide.clone(), options, CancelToken::default()).unwrap();
+    assert_eq!(task.origin, centre);
+    wide.camera.target += Vec3::new(500.0, 0.0, 0.0);
+    let task = Task::new(executor.context.clone(), scene, wide, options, CancelToken::default()).unwrap();
+    assert!(task.scene_cache_hit && task.origin == centre);
 }
 
 #[test]
@@ -8567,6 +8884,64 @@ fn sample_batching_benchmark() {
     }
 }
 
+/// The film and denoiser buffers of a finished job serve the next one of the same shape, and the
+/// film it renders is the one a fresh allocation gives, bit for bit, even when the buffers were
+/// dirtied by a job that was dropped in the middle of its samples. Jobs alive together never
+/// share a buffer.
+#[test]
+fn film_pool_hands_buffers_to_the_next_job_without_changing_its_film() {
+    let Some(executor) = executor() else { return };
+    let context = &executor.context;
+    let scene = sphere(white());
+    let image = request(40);
+    for denoise in [false, true] {
+        let options = JobOptions { samples: 6, max_depth: 3, seed: 9, denoise, ..Default::default() };
+        let render = |image: &ImageRequest, options: JobOptions, samples: u32| {
+            let mut task = Task::new(context.clone(), scene.clone(), image.clone(), options, CancelToken::default()).unwrap();
+            for _ in 0..samples {
+                task.complete_sample().unwrap();
+            }
+            task
+        };
+        let bits = |task: &Task| {
+            let film = task.read_linear().unwrap();
+            let mut bits: Vec<u32> = film.iter().flatten().map(|v| v.to_bits()).collect();
+            if let Some(denoiser) = &task.denoiser {
+                bits.extend(denoiser.read_filtered(task, false).unwrap().iter().flatten().map(|v| v.to_bits()));
+            }
+            bits
+        };
+        context.clear_scene_cache();
+        assert!(context.film_pool.lock().unwrap().entries.is_empty());
+        let fresh = render(&image, options, options.samples);
+        let expected = bits(&fresh);
+        assert!(!fresh.film.is_empty());
+        drop(fresh);
+        assert!(!context.film_pool.lock().unwrap().entries.is_empty(), "denoise={denoise}: a finished job leaves its buffers behind");
+        // A job that stops after two samples (a cancelled drain) leaves dirty buffers.
+        let mut other = image.clone();
+        other.camera.yaw += 0.7;
+        let abandoned = render(&other, JobOptions { seed: 4, ..options }, 2);
+        let dirty: Vec<_> = abandoned.film.iter().map(|entry| entry.buffer.clone()).collect();
+        drop(abandoned);
+        let reused = render(&image, options, options.samples);
+        assert!(reused.film.iter().all(|entry| dirty.contains(&entry.buffer)), "denoise={denoise}: the next job takes the pooled buffers");
+        assert!(context.film_pool.lock().unwrap().entries.is_empty(), "the pool gives everything it holds to one job");
+        assert_eq!(bits(&reused), expected, "denoise={denoise}: a reused film must equal a fresh one exactly");
+        // While `reused` is alive, a second job gets buffers of its own.
+        let beside = render(&image, options, options.samples);
+        assert!(beside.film.iter().all(|entry| !reused.film.iter().any(|other| other.buffer == entry.buffer)));
+        assert_eq!(bits(&beside), expected, "denoise={denoise}: so does a job that runs next to another");
+        // A different size frees the pool instead of keeping both sets.
+        let larger = ImageRequest { width: 48, height: 48, ..image.clone() };
+        drop((reused, beside));
+        assert!(!context.film_pool.lock().unwrap().entries.is_empty());
+        let resized = render(&larger, options, 1);
+        assert!(resized.film.iter().all(|entry| dirty.iter().all(|old| *old != entry.buffer)));
+        assert!(context.film_pool.lock().unwrap().entries.is_empty());
+    }
+}
+
 /// Every film page is dispatched under error scopes once, its first time, and never again: a
 /// paged film validates its later pages too, and a sample costs no scope push or pop.
 #[test]
@@ -8590,4 +8965,319 @@ fn error_scopes_cover_each_film_page_once_per_job() {
         single.dispatch_batch(MAX_BATCH_SAMPLES).unwrap();
     }
     assert_eq!(single.scoped_submissions, 2, "the first dispatch and the first batch, then nothing");
+}
+/// Divergent, fully covered benchmark scene and BVH diagnostics (all `#[ignore]`d, manual).
+mod room_bench {
+    use super::*;
+    use image::ImageEncoder;
+    use solidcraft_render::{
+        job::{
+            AreaLight, AreaLights, PunctualLightOptions, PunctualLights, StudioLighting,
+            textures::{PlanarFrame, RuntimeTextures, TextureBinding, TextureMap},
+        },
+        texture_input::MapRole,
+    };
+
+    const HALF: f64 = 6.0;
+    const HEIGHT: f64 = 4.0;
+
+    /// Deterministic xorshift stream: the scene must be identical on every run.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn unit(&mut self) -> f64 {
+            (self.next() >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    fn product(name: &str, mesh: Mesh, color: [u8; 3], surface: OpaqueSurface) -> ProductMesh {
+        ProductMesh { name: name.into(), mesh: Arc::new(mesh), color, opacity: 1.0, surface: Some(surface), transmission: None, faces: Vec::new() }
+    }
+
+    /// Quad whose winding is made counter-clockwise about `normal`.
+    fn quad(mesh: &mut Mesh, corners: [Vec3; 4], normal: Vec3) {
+        let flip = (corners[1] - corners[0]).cross(corners[2] - corners[0]).dot(normal) < 0.0;
+        let offset = mesh.positions.len() as u32;
+        let order = if flip { [0, 3, 2, 1] } else { [0, 1, 2, 3] };
+        for i in order {
+            mesh.positions.push(corners[i]);
+            mesh.normals.push(normal);
+        }
+        mesh.triangles.extend([[offset, offset + 1, offset + 2], [offset, offset + 2, offset + 3]]);
+        mesh.tri_face.extend([0, 0]);
+    }
+
+    fn floor(cells: u32) -> Mesh {
+        let mut mesh = Mesh::default();
+        for i in 0..=cells {
+            for j in 0..=cells {
+                mesh.positions.push(Vec3::new(
+                    -HALF + 2.0 * HALF * f64::from(j) / f64::from(cells),
+                    -HALF + 2.0 * HALF * f64::from(i) / f64::from(cells),
+                    0.0,
+                ));
+                mesh.normals.push(Vec3::Z);
+            }
+        }
+        for i in 0..cells {
+            for j in 0..cells {
+                let a = i * (cells + 1) + j;
+                let b = a + cells + 1;
+                mesh.triangles.extend([[a, a + 1, b], [a + 1, b + 1, b]]);
+                mesh.tri_face.extend([0, 0]);
+            }
+        }
+        mesh
+    }
+
+    fn checker_textures() -> Arc<RuntimeTextures> {
+        let size = 64u32;
+        let pixels: Vec<u8> = (0..size * size)
+            .flat_map(|k| {
+                let (x, y) = (k % size, k / size);
+                if (x / 8 + y / 8) % 2 == 0 { [214, 200, 176, 255] } else { [74, 64, 56, 255] }
+            })
+            .collect();
+        let mut bytes = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut bytes).write_image(&pixels, size, size, image::ExtendedColorType::Rgba8).unwrap();
+        Arc::new(
+            RuntimeTextures::new(vec![TextureBinding {
+                body_index: 0,
+                body_name: "room floor".into(),
+                frame: PlanarFrame { origin: [0.0; 3], u: [4.0, 0.0, 0.0], v: [0.0, 4.0, 0.0] },
+                normal_strength: 1.0,
+                base_color: Some(TextureMap::new(bytes, MapRole::BaseColor).unwrap()),
+                normal: None,
+                roughness: None,
+                metallic: None,
+                base_color_mode: Default::default(),
+                flip_v: false,
+            }])
+            .unwrap(),
+        )
+    }
+
+    /// A closed room (12 x 12 x 4) seen from inside, holding a 12 x 10 grid of non-touching spheres of
+    /// varied radius and tessellation (about 1M triangles in total) in six material families.
+    /// With `glass`, every sixth object is clear rough glass; otherwise it is a diffuse white one.
+    /// Only every `stride`-th object is kept (1 = all, 0 = an empty room), which scales the triangle count
+    /// while the shaded surfaces stay the same: the difference isolates traversal from shading.
+    pub(super) fn room_scene(glass: bool, stride: usize) -> ProductScene {
+        let rough = |r: f64, g: f64, b: f64, metallic: f64, roughness: f64| OpaqueSurface::new(Vec3::new(r, g, b), metallic, roughness, 1.5).unwrap();
+        let mut meshes = vec![product("room floor", floor(128), [200; 3], rough(0.8, 0.75, 0.7, 0.0, 0.7))];
+        let (lo, hi, h) = (-HALF, HALF, HEIGHT);
+        let mut shell = Mesh::default();
+        quad(&mut shell, [Vec3::new(lo, lo, h), Vec3::new(hi, lo, h), Vec3::new(hi, hi, h), Vec3::new(lo, hi, h)], -Vec3::Z);
+        quad(&mut shell, [Vec3::new(lo, hi, 0.0), Vec3::new(hi, hi, 0.0), Vec3::new(hi, hi, h), Vec3::new(lo, hi, h)], -Vec3::Y);
+        quad(&mut shell, [Vec3::new(lo, lo, 0.0), Vec3::new(hi, lo, 0.0), Vec3::new(hi, lo, h), Vec3::new(lo, lo, h)], Vec3::Y);
+        meshes.push(product("room shell", shell, [230; 3], rough(0.75, 0.75, 0.72, 0.0, 0.9)));
+        let mut left = Mesh::default();
+        quad(&mut left, [Vec3::new(lo, lo, 0.0), Vec3::new(lo, hi, 0.0), Vec3::new(lo, hi, h), Vec3::new(lo, lo, h)], Vec3::X);
+        meshes.push(product("room left", left, [200, 60, 60], rough(0.7, 0.12, 0.1, 0.0, 0.9)));
+        let mut right = Mesh::default();
+        quad(&mut right, [Vec3::new(hi, lo, 0.0), Vec3::new(hi, hi, 0.0), Vec3::new(hi, hi, h), Vec3::new(hi, lo, h)], -Vec3::X);
+        meshes.push(product("room right", right, [60, 200, 60], rough(0.12, 0.6, 0.15, 0.0, 0.9)));
+        let mut rng = Lcg(0x9E37_79B9_7F4A_7C15);
+        let mut index = 0u32;
+        for row in 0..10 {
+            for column in 0..12 {
+                let radius = 0.22 + 0.24 * rng.unit();
+                let rows = 24 + (rng.next() % 40) as u32;
+                let lift = if rng.next().is_multiple_of(3) { 0.0 } else { 1.6 * rng.unit() };
+                let jitter = (0.5 - radius).max(0.0) * 0.5;
+                let centre = Vec3::new(
+                    -HALF + 0.5 + f64::from(column) + jitter * (2.0 * rng.unit() - 1.0),
+                    -3.5 + 0.5 + f64::from(row) + jitter * (2.0 * rng.unit() - 1.0),
+                    radius + lift,
+                );
+                let family = index % 6;
+                let surface = match family {
+                    0 => rough(0.75, 0.2, 0.15, 0.0, 0.8),
+                    1 => rough(1.0, 0.77, 0.34, 1.0, 0.35),
+                    2 => rough(0.2, 0.3, 0.8, 0.0, 0.9),
+                    3 if glass => OpaqueSurface::new(Vec3::ZERO, 0.0, 0.1, 1.5).unwrap(),
+                    3 => rough(0.9, 0.9, 0.9, 0.0, 0.9),
+                    4 => rough(0.95, 0.64, 0.54, 1.0, 0.15),
+                    _ => rough(0.2, 0.65, 0.3, 0.0, 0.2),
+                };
+                let mut body = sphere_section(surface, rows, 2 * rows, rows).meshes.remove(0);
+                for p in &mut Arc::make_mut(&mut body.mesh).positions {
+                    *p = *p * radius + centre;
+                }
+                body.name = format!("object {index}");
+                if glass && family == 3 {
+                    body.transmission = Some(clear_glass());
+                }
+                if stride != 0 && (index as usize).is_multiple_of(stride) {
+                    meshes.push(body);
+                }
+                index += 1;
+            }
+        }
+        let bounds = meshes.iter().fold(Aabb3::EMPTY, |a, m| a.union(&m.mesh.bounds()));
+        ProductScene { meshes, bounds }
+    }
+
+    fn room_request() -> ImageRequest {
+        let mut image = request(1920);
+        image.height = 1080;
+        image.camera = Camera { target: Vec3::new(0.0, 1.5, 1.6), yaw: 0.0, pitch: 0.12, distance: 6.5, fov: 1.0, ..Default::default() };
+        image.textures = Some(checker_textures());
+        image
+    }
+
+    fn room_lighting(lit: bool) -> StudioLighting {
+        if !lit {
+            return StudioLighting { environment: [0.0; 3], ..Default::default() };
+        }
+        let point = |position_mm, intensity| PunctualLightOptions {
+            position_mm,
+            color: [1.0, 0.95, 0.85],
+            intensity,
+            reference_distance_mm: 1.0,
+            minimum_distance_mm: 0.01,
+            cone: None,
+        };
+        StudioLighting {
+            punctual_lights: PunctualLights::new(&[point([-3.5, -2.0, 3.4], 30.0), point([3.0, 2.5, 3.0], 30.0)]).unwrap(),
+            area_lights: AreaLights::new(&[AreaLight { center: [0.0, 0.5, 3.95], u: [1.5, 0.0, 0.0], v: [0.0, 1.5, 0.0], radiance: [6.0; 3] }])
+                .unwrap(),
+            environment: [0.0; 3],
+            ..Default::default()
+        }
+    }
+
+    struct Stats {
+        nodes: usize,
+        covered: usize,
+        leaves: usize,
+        histogram: [usize; 5],
+        mean_depth: f64,
+        max_depth: usize,
+        sah_cost: f64,
+    }
+
+    /// Walk the uploaded node bytes (shader layout: lo.xyz, first, hi.xyz, count; 32 bytes each).
+    fn bvh_stats(bytes: &[u8], triangles: usize) -> Stats {
+        let word = |node: usize, k: usize| u32::from_le_bytes(bytes[node * 32 + 4 * k..node * 32 + 4 * k + 4].try_into().unwrap());
+        let float = |node: usize, k: usize| f32::from_bits(word(node, k));
+        let area = |node: usize| {
+            let e = [0, 1, 2].map(|a| f64::from((float(node, 4 + a) - float(node, a)).max(0.0)));
+            e[0] * e[1] + e[1] * e[2] + e[2] * e[0]
+        };
+        let root = area(0).max(f64::MIN_POSITIVE);
+        let mut stats = Stats { nodes: bytes.len() / 32, covered: 0, leaves: 0, histogram: [0; 5], mean_depth: 0.0, max_depth: 0, sah_cost: 0.0 };
+        let (mut covered, mut depth_sum) = (0usize, 0usize);
+        let mut pending = vec![(0usize, 0usize)];
+        while let Some((node, depth)) = pending.pop() {
+            let (first, count) = (word(node, 3) as usize, word(node, 7) as usize);
+            if count == 0 && word(node, 3) != u32::MAX {
+                stats.sah_cost += area(node) / root; // traversal cost 1 per inner node
+                pending.extend([(first, depth + 1), (first + 1, depth + 1)]);
+            } else if count > 0 {
+                stats.leaves += 1;
+                stats.histogram[count.min(4)] += 1;
+                covered += count;
+                depth_sum += depth;
+                stats.max_depth = stats.max_depth.max(depth);
+                stats.sah_cost += area(node) / root * count as f64; // intersection cost 1 per triangle
+            }
+        }
+        // Degenerate pole triangles are dropped at upload, so leaves hold at most the input count.
+        assert!(covered <= triangles && covered * 100 >= triangles * 95, "leaves hold {covered} of {triangles} triangles");
+        stats.covered = covered;
+        stats.mean_depth = depth_sum as f64 / stats.leaves as f64;
+        stats
+    }
+
+    fn fnv(linear: &[[f32; 4]]) -> u64 {
+        linear.iter().flatten().fold(0xcbf2_9ce4_8422_2325u64, |h, v| (h ^ u64::from(v.to_bits())).wrapping_mul(0x0100_0000_01b3))
+    }
+
+    /// `SOLIDCRAFT_PATH_BENCH_CASES` is a comma list of `scene:depth[:nolights]` with scene one of
+    /// `sphere` (the legacy grid), `room_glass`, `room_opaque`, `room_opaque_x10` (a tenth of the objects), `room_empty` (walls and floor only); default `room_glass:8,room_opaque:8,sphere:8`.
+    /// `SOLIDCRAFT_PATH_BENCH_PASSES` repeats the whole list (default 1). Depth 1 with `nolights` is the
+    /// primary-ray cost (closest-hit traversal + material fetch, no shadow rays, no bounces).
+    #[test]
+    #[ignore = "manual 1M-triangle 1920x1080 divergent GPU performance measurement"]
+    fn path_performance_room() {
+        let executor = executor().expect("benchmark requires an adapter");
+        let samples = std::env::var("SOLIDCRAFT_PATH_BENCH_SAMPLES").ok().map(|s| s.parse::<u32>().unwrap()).unwrap_or(1);
+        let cases = std::env::var("SOLIDCRAFT_PATH_BENCH_CASES").unwrap_or_else(|_| "room_glass:8,room_opaque:8,sphere:8".into());
+        let passes = std::env::var("SOLIDCRAFT_PATH_BENCH_PASSES").ok().map(|s| s.parse::<u32>().unwrap()).unwrap_or(1);
+        let mut reported = std::collections::BTreeSet::new();
+        for pass in 0..passes {
+            for case in cases.split(',') {
+                let mut parts = case.split(':');
+                let (name, depth) = (parts.next().unwrap(), parts.next().map_or(8, |d| d.parse::<u32>().unwrap()));
+                let lit = parts.next() != Some("nolights");
+                let (scene, mut image, lighting) = match name {
+                    "room_glass" | "room_opaque" | "room_opaque_x10" | "room_empty" => {
+                        let stride = match name {
+                            "room_opaque_x10" => 10,
+                            "room_empty" => 0,
+                            _ => 1,
+                        };
+                        (room_scene(name == "room_glass", stride), room_request(), Some(room_lighting(lit)))
+                    }
+                    "sphere" => {
+                        let surface = OpaqueSurface::new(Vec3::new(0.8, 0.4, 0.2), 0.25, 0.4, 1.5).unwrap();
+                        let mut image = request(1920);
+                        image.height = 1080;
+                        (sphere_grid(surface, 512, 1024), image, None)
+                    }
+                    other => panic!("unknown benchmark scene {other}"),
+                };
+                image.width = 1920;
+                let options = JobOptions { samples, max_depth: depth, seed: 1948, lighting, ..Default::default() };
+                options.validate().unwrap();
+                let admitted = executor.admit(&scene, &image, options).unwrap();
+                if reported.insert(name) {
+                    let upload = scene::flatten(&scene, Vec3::ZERO, &CancelToken::default()).unwrap();
+                    let s = bvh_stats(&upload.nodes, admitted.triangles as usize);
+                    eprintln!(
+                        "BVH_STATS scene={name} input_triangles={} bvh_triangles={} meshes={} nodes={} node_bytes={} leaves={} tris_per_leaf={:.3} leaf_hist[1,2,3,4+]={:?} mean_leaf_depth={:.2} max_depth={} sah_cost={:.2}",
+                        admitted.triangles,
+                        s.covered,
+                        scene.meshes.len(),
+                        s.nodes,
+                        upload.nodes.len(),
+                        s.leaves,
+                        s.covered as f64 / s.leaves as f64,
+                        &s.histogram[1..],
+                        s.mean_depth,
+                        s.max_depth,
+                        s.sah_cost
+                    );
+                }
+                let mut task = Task::new(executor.context.clone(), scene, image, options, CancelToken::default()).unwrap();
+                let started = Instant::now();
+                while task.sample < samples {
+                    task.complete_sample().unwrap();
+                }
+                let seconds = started.elapsed().as_secs_f64();
+                let linear = task.read_linear().unwrap();
+                assert!(linear.iter().all(|p| p.iter().all(|v| v.is_finite())));
+                let coverage = linear.iter().map(|p| f64::from(p[3])).sum::<f64>() / linear.len() as f64;
+                let mean = linear.iter().map(|p| f64::from(p[0] + p[1] + p[2]) / 3.0).sum::<f64>() / linear.len() as f64;
+                if name != "sphere" {
+                    assert!(coverage > 0.9999, "the room is closed: every pixel must be covered ({coverage})");
+                    assert!(!lit || mean > 1e-4, "the room must be lit ({mean}) unless nolights");
+                }
+                eprintln!(
+                    "PATH_BENCH_ROOM pass={pass} case={case} triangles={} spp={samples} depth={depth} coverage={coverage:.4} mean={mean:.5} hash={:016x} prep_ms={:.1} render_seconds={:.4} ms_per_spp={:.3}",
+                    admitted.triangles,
+                    fnv(&linear),
+                    task.metrics.0,
+                    seconds,
+                    seconds * 1000.0 / f64::from(samples)
+                );
+            }
+        }
+    }
 }
