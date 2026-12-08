@@ -770,6 +770,9 @@ dependencies = [
 [[package]]
 name = "cad-nurbs"
 version = "0.1.0"
+dependencies = [
+ "solidcore-numerics",
+]
 
 [[package]]
 name = "cad-refusals"
@@ -6137,6 +6140,7 @@ version = "1.0.1"
 dependencies = [
  "solidcore-blend",
  "solidcore-kernel",
+ "solidcore-numerics",
  "solidcore-offset",
  "solidcore-sweep",
 ]
@@ -6184,6 +6188,10 @@ dependencies = [
  "spade",
  "thiserror 2.0.21",
 ]
+
+[[package]]
+name = "solidcore-numerics"
+version = "0.1.0"
 
 [[package]]
 name = "solidcore-offset"
@@ -6663,6 +6671,7 @@ dependencies = [
 name = "solidcraft-feature-shaft-spline"
 version = "0.58.2"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "serde",
  "serde_json",
@@ -6845,6 +6854,7 @@ dependencies = [
 name = "solidcraft-kernel-services"
 version = "0.58.2"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "solidcore-ops",
  "solidcore-record",
@@ -6858,6 +6868,7 @@ dependencies = [
 name = "solidcraft-kernel-solidcore"
 version = "0.58.2"
 dependencies = [
+ "cad-geom",
  "log",
  "occt-capi",
  "proptest",

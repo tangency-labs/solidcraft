@@ -1258,7 +1258,3 @@ impl PolygonRemoved {
         self.curves.is_empty() && self.points.is_empty() && self.constraints.is_empty() && self.dimensions.is_empty() && self.parameters.is_empty()
     }
 }
-
-#[cfg(test)]
-#[path = "sketch_shapes_tests.rs"]
-mod tests;

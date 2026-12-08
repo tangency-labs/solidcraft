@@ -1034,6 +1034,13 @@ impl Backend for DocumentScopedBackend<'_> {
         self.inner.call(method, params)
     }
 
+    fn call_batch(&mut self, mut params: Value) -> Result<Value, crate::backend::BatchCallError> {
+        if let Some(o) = params.as_object_mut() {
+            o.entry("document").or_insert_with(|| self.document.clone());
+        }
+        self.inner.call_batch(params)
+    }
+
     fn supports_plugin_tools(&mut self) -> bool {
         self.inner.supports_plugin_tools()
     }
@@ -1940,7 +1947,15 @@ impl Narrow {
 /// `Ok((command, params, narrow))`: `narrow` cuts the step's result down as the tool would; an empty
 /// `command` means the step is an engine command already.
 fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
-    let command = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).ok_or("missing `command`")?;
+    let command = match step.get("command").or_else(|| step.get("id")).and_then(Value::as_str) {
+        Some(c) if !c.trim().is_empty() => c,
+        _ => {
+            if let Some(other) = ["cmd", "tool", "name"].into_iter().find(|k| step.get(k).is_some()) {
+                return Err(format!("missing `command` (found `{other}`): a step is {{command, params}}"));
+            }
+            return Err("missing `command`".into());
+        }
+    };
     // Any other key would be dropped and the command run without its parameters, failing (if at
     // all) with an error about a parameter that seems to be there: `args` for `params`.
     if let Some(k) = step.as_object().into_iter().flat_map(Map::keys).find(|k| !matches!(k.as_str(), "command" | "id" | "params")) {
@@ -2714,8 +2729,6 @@ fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, report:
                 }
                 mapped.push(json!({"command": command, "params": params}));
             }
-            // A step without a command fails where it stands, as before.
-            Err(e) if e == "missing `command`" => mapped.push(step.clone()),
             Err(e) => {
                 let command = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str);
                 // Nothing ran: the design is where the batch started, as a rollback leaves it (#10749).
@@ -2815,7 +2828,7 @@ fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, report:
     // leaves (taken after the checkpoint, so a dry run's rollback covers nothing it changed).
     let before = report.then(|| crate::batch_report::Snapshot::take(b));
     if fits_transport {
-        match b.call("engine.batch", params) {
+        match b.call_batch(params) {
             Ok(mut r) => {
                 if let Some(failed) = r.get_mut("failed")
                     && let (Some(command), Some(error)) = (failed.get("command").and_then(Value::as_str), failed.get("error").and_then(Value::as_str))
@@ -2847,29 +2860,25 @@ fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, report:
                 };
             }
             // A newer app may know about tab-switching commands this server cannot preflight.
-            Err(e) if rollback && e.starts_with("engine.batch unavailable:") && e.ends_with("switches to another design") => {
+            Err(crate::backend::BatchCallError::AppRefused(e) | crate::backend::BatchCallError::Transport(e))
+                if rollback && e.starts_with("engine.batch unavailable:") && e.ends_with("switches to another design") =>
+            {
                 forget_checkpoint(b, dry_checkpoint);
                 return BatchOutcome::err(Value::String(e));
             }
             // Older apps and the headless session, or the app wants the steps one by one.
-            Err(e) if e.starts_with("unknown method") || e.starts_with("engine.batch unavailable") => {}
-            Err(e) if solidcraft_engine::panels::commands::structured_error(&e).is_some() => {
-                forget_checkpoint(b, dry_checkpoint);
-                return BatchOutcome::err(Value::String(e));
-            }
-            // Never sent: no app to send it to. Refused unrun: every connection the app serves is
-            // taken (#10967). Or sent and still running (it was not cancelled): the `pending` tool
-            // gets its result.
-            Err(e) if e.starts_with(crate::backend::NOT_RUNNING) || e.starts_with(STILL_RUNNING) || e.contains(crate::backend::REFUSED_UNRUN) => {
-                return BatchOutcome::err(Value::String(e));
-            }
-            // The app said it ran nothing (the user declined the call), or the call was cancelled.
-            Err(e) if e.starts_with(solidcraft_control::NOT_RUN) || e.starts_with("cancelled:") || e.starts_with("stopped:") => {
-                forget_checkpoint(b, dry_checkpoint);
+            Err(crate::backend::BatchCallError::AppRefused(e) | crate::backend::BatchCallError::Transport(e))
+                if e.starts_with("unknown method") || e.starts_with("engine.batch unavailable") => {}
+            // Explicit refusal or error returned by the app (`{"ok": false, "error": ...}`):
+            // the app answered and did not lose the request.
+            Err(crate::backend::BatchCallError::AppRefused(e)) => {
+                if !e.starts_with(crate::backend::NOT_RUNNING) && !e.starts_with(STILL_RUNNING) && !e.contains(crate::backend::REFUSED_UNRUN) {
+                    forget_checkpoint(b, dry_checkpoint);
+                }
                 return BatchOutcome::err(Value::String(e));
             }
             // The app may have run it: sending the steps again would apply them twice.
-            Err(e) => {
+            Err(crate::backend::BatchCallError::Transport(e)) => {
                 let msg = if dry_run {
                     format!(
                         "the app did not answer engine.batch ({e}); the dry run may have run without rolling back: inspect the design before sending it again"
