@@ -73,7 +73,16 @@ impl Draft {
             _ if feature.component == app.session.active_component => app.session.active_occurrence_path.clone(),
             _ => None,
         });
-        Self { sketch, candidate: None, label: String::new(), error: None, author_path, flip: Flip::Auto, offset: String::new(), taken: picked_plane(app) }
+        Self {
+            sketch,
+            candidate: None,
+            label: String::new(),
+            error: None,
+            author_path,
+            flip: Flip::Auto,
+            offset: String::new(),
+            taken: picked_plane(app),
+        }
     }
 
     fn choose(&mut self, plane: Value, label: String) {
