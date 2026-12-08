@@ -115,17 +115,32 @@ fn record(body: &Body) -> Result<Brep> {
     solidcraft_kernel::brep_record(body)
 }
 
+/// How many faces `body` has, read from its kernel rather than its record. A mesh body is
+/// refused as reading its record refuses it.
+fn brep_face_count(body: &Body) -> Result<usize> {
+    if body.is_mesh() {
+        return Err(KernelError::Invalid("native B-rep: mesh bodies are source blobs, not B-rep".into()));
+    }
+    Ok(body.face_count())
+}
+
+/// The analytic surface face `face` of `body` lies on, with its outward side, from the body's
+/// exact surface and side ([`Body::face_exact`], [`Body::face_sense`]): what [`surf_of`] reads
+/// from the record, without the record.
+fn face_surf(body: &Body, face: usize) -> Option<Surf> {
+    solidcraft_kernel::api::brep_values::surf_from(&body.face_exact(face)?.surface, body.face_sense(face)?)
+}
+
 /// Certify a tessellated pick and project it onto the cylinder used by emboss.
 pub fn cylinder_emboss_anchor(body: &Body, face: usize, at: Vec3) -> Result<Vec3> {
     if !at.is_finite() || at.len() > 1e9 {
         return Err(fail("invalid selected face point"));
     }
     guard("cylinder emboss anchor", || {
-        let rec = record(body)?;
-        if face >= rec.faces.len() {
+        if face >= brep_face_count(body)? {
             return Err(fail("selected face"));
         }
-        let Some(Surf::Cylinder { o, a, r, .. }) = surf_of(&rec, face) else {
+        let Some(Surf::Cylinder { o, a, r, .. }) = face_surf(body, face) else {
             return Err(fail("selected face is not a cylindrical wall"));
         };
         let w = at - o;
@@ -144,8 +159,7 @@ pub fn emboss_anchor(body: &Body, face: usize, at: Vec3) -> Result<Vec3> {
         return Err(refuse("invalid selected face point"));
     }
     guard("emboss anchor", || {
-        let rec = record(body)?;
-        if face >= rec.faces.len() {
+        if face >= brep_face_count(body)? {
             return Err(refuse("selected face"));
         }
         let near = (body.size() * 1e-3).max(1e-3);
@@ -155,7 +169,7 @@ pub fn emboss_anchor(body: &Body, face: usize, at: Vec3) -> Result<Vec3> {
             }
             Ok(c + w.normalized().ok_or_else(|| refuse("radial point"))? * r)
         };
-        match surf_of(&rec, face) {
+        match face_surf(body, face) {
             Some(Surf::Plane { n, d }) => {
                 let off = at.dot(n) - d;
                 if off.abs() > near {
@@ -501,11 +515,11 @@ pub fn has_cylinder_emboss_wall(body: &Body) -> Result<bool> {
         return Ok(false);
     }
     guard("cylinder emboss target", || {
-        let rec = record(body)?;
-        if rec.faces.len() > 50_000 {
+        let faces = brep_face_count(body)?;
+        if faces > 50_000 {
             return Err(fail("target search exceeds face work limit"));
         }
-        Ok((0..rec.faces.len()).any(|face| matches!(surf_of(&rec, face), Some(Surf::Cylinder { .. }))))
+        Ok((0..faces).any(|face| matches!(face_surf(body, face), Some(Surf::Cylinder { .. }))))
     })
 }
 
@@ -2955,6 +2969,26 @@ mod tests {
         let rec = record(body).unwrap();
         (0..rec.faces.len()).find(|f| surf_of(&rec, *f).is_some_and(&which)).unwrap()
     }
+
+    #[test]
+    fn the_face_reads_give_the_surfaces_the_record_gives() {
+        // Planes, a bore (concave cylinder) and an outer wall (convex cylinder): the body's own
+        // face reads give each face the surface and side its record gives, face for face.
+        let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(40., 40., 40.)).unwrap();
+        let tool = solidcraft_kernel::cylinder(Vec3::new(20., 0., 40.), Vec3::Y, 15., 40.).unwrap();
+        let trough = solidcraft_kernel::boolean(&block, &tool, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
+        let rod = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 20., 40.).unwrap();
+        for body in [&block, &trough, &rod] {
+            let rec = record(body).unwrap();
+            assert_eq!(brep_face_count(body).unwrap(), rec.faces.len());
+            for f in 0..rec.faces.len() {
+                assert_eq!(format!("{:?}", face_surf(body, f)), format!("{:?}", surf_of(&rec, f)), "face {f}");
+            }
+        }
+        assert!(has_cylinder_emboss_wall(&trough).unwrap() && has_cylinder_emboss_wall(&rod).unwrap());
+        assert!(!has_cylinder_emboss_wall(&block).unwrap());
+    }
+
     fn square(h: f64) -> Region2 {
         Region2 { outer: Loop2::polygon(&[Vec2::new(-h, -h), Vec2::new(h, -h), Vec2::new(h, h), Vec2::new(-h, h)]), holes: vec![] }
     }

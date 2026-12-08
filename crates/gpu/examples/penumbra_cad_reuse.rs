@@ -99,7 +99,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         s.register_render_job_host(host)?;
         Ok((s, stats))
     };
-    let (mut reference, refstats) = cold(&*scene.doc)?;
+    let (mut reference, refstats) = cold(&scene.doc)?;
     let expected = capture(&start(&mut reference, &p)?, &out, "recolored-uncached")?;
     assert!(expected == colored, "cached result differs from the uncached result");
     assert_eq!(refstats.snapshot()?.bvh_builds, 1);
@@ -156,7 +156,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let fourth = stats.snapshot()?;
     assert_eq!(fourth.bvh_builds, 2);
     assert_eq!(fourth.layout_hits, 2);
-    let (mut control, _) = cold(&*scene.doc)?;
+    let (mut control, _) = cold(&scene.doc)?;
     let verified = capture(&start(&mut control, &p)?, &out, "chamfered-uncached")?;
     assert!(verified == updated, "new layout does not match the uncached result");
     drop(control);

@@ -163,8 +163,18 @@ fn on_the_design(app: &SolveApp) -> bool {
 }
 
 /// Begin a drag on the part under `p` when joints place it and leave it free to move (it is
-/// neither grounded nor fixed to what is). True when one began.
+/// neither grounded nor fixed to what is). True when the press is on such a part. Parts move only
+/// in Assemble mode (#28099): outside it the press starts no drag and the part stays put (Drive
+/// Joints and the joint's own handles still move it).
 pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
+    let began = begin(app, proj, p);
+    if began && !app.session.assembling() {
+        app.viewport.joint_drag = None;
+    }
+    began
+}
+
+fn begin(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     let Some((body, at)) = crate::occurrence_drag::grabbed_face(app, proj, p) else { return false };
     let s = &app.session;
     let Some(occurrence) = crate::dialogs_assembly::occurrence_of_body(s, &body).filter(|o| *o != 0) else { return false };
@@ -499,12 +509,28 @@ mod tests {
         run(&mut h, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
         let at = |o: &str| json!({"occurrence": o, "point": [0, 0, 5], "z": [0, 0, 1]});
         run(&mut h, "joint.create", json!({"type": "revolute", "a": at("Base"), "b": at("Arm"), "flip": true, "name": "Hinge"}));
+        // Parts move by dragging in Assemble mode (#28099).
+        run(&mut h, "assemble.begin", json!({}));
         h.call("ui.view", json!({"view": "top"}));
         h.app.cam.distance = 200.0;
         h.frames(3);
         let end = Vec3::new(55.0, 0.0, 10.0);
         let (a, b) = (screen(&mut h, end), screen(&mut h, Vec3::new(0.0, 55.0, 10.0)));
         (h, end, a, b)
+    }
+
+    /// Outside Assemble mode (#28099) a drag on the hinged arm moves nothing: no joint drag, no undo
+    /// step, the arm where it was.
+    #[test]
+    fn outside_assemble_mode_a_drag_on_a_jointed_part_moves_nothing() {
+        let (mut h, end, a, b) = hinged_arm();
+        run(&mut h, "assemble.finish", json!({}));
+        let undo = h.app.session.undo.len();
+        press_and_move(&mut h, a, b);
+        assert!(h.app.viewport.joint_drag.is_none(), "no joint drag");
+        release(&mut h, b);
+        assert!(arm_at(&h, end).dist(end) < 1e-9, "{:?}", arm_at(&h, end));
+        assert_eq!(h.app.session.undo.len(), undo);
     }
 
     /// Press at `a` and move to `b` in 12 frames, holding the button there.
@@ -571,11 +597,17 @@ mod tests {
 
     /// A drag that began on the canvas keeps turning the arm while the pointer is over a floating
     /// panel (the Bill of Materials), and the release there points the arm at the pointer (#25872).
+    /// In Assemble mode the snap options take the top of the right bar and the Bill of Materials
+    /// floats beside them, over the arm's far end, so the arm is grabbed on its centreline 35 mm
+    /// from the hinge, still on the canvas.
     #[test]
     fn a_jointed_part_keeps_turning_with_the_pointer_over_a_floating_panel() {
-        let (mut h, end, a, _) = hinged_arm();
+        let (mut h, end, ..) = hinged_arm();
         h.call("ui.start", json!({"command": "assembly.bom"}));
         h.frames(3);
+        assert!(h.app.session.assembling(), "opening the Bill of Materials keeps Assemble mode");
+        let a = screen(&mut h, Vec3::new(35.0, 0.0, 10.0));
+        assert!(!crate::shell::covered(&h.app, a), "the drag starts on the canvas");
         let hinge = screen(&mut h, Vec3::new(0.0, 0.0, 10.0));
         let panel = crate::shell::covered_rects(&h.app)
             .into_iter()
@@ -652,6 +684,7 @@ mod tests {
         let at = |o: &str| json!({"occurrence": o, "point": [0, 0, 0], "z": [0, 0, 1]});
         run(&mut h, "joint.create", json!({"type": "ball", "a": at("Socket"), "b": at("Ball"), "flip": true, "name": "Ball joint"}));
         run(&mut h, "joint.limits", json!({"joint": "Ball joint", "index": 1, "min": -28, "max": 28}));
+        run(&mut h, "assemble.begin", json!({}));
         h.call("ui.view", json!({"view": "front"}));
         h.app.cam.distance = 150.0;
         h.frames(3);
@@ -1447,6 +1480,7 @@ mod tests {
         run(&mut h, "joint.create", json!({"type": "revolute", "a": at(base), "b": at(arm), "flip": true, "name": "Hinge"}));
         run(&mut h, "explode.create", json!({"name": "Apart", "moves": [{"occurrence": group, "translate": [30, 0, 0]}]}));
         run(&mut h, "explode.show", json!({"view": "Apart"}));
+        run(&mut h, "assemble.begin", json!({}));
         h.call("ui.view", json!({"view": "top"}));
         h.app.cam.distance = 200.0;
         h.frames(3);
