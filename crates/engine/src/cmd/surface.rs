@@ -282,7 +282,7 @@ fn patch_continuity(p: &Value, cmd: &str) -> Result<PatchContinuity> {
             Ok(PatchContinuity { all, edges })
         }
         Some(_) => {
-            let levels = solidcraft_kernel::solidcore_levels(Construction::Patch);
+            let levels = solidcraft_kernel::continuity_levels(Construction::Patch);
             Err(bad(cmd, format!("`continuity` must be {}, or a list of {{edge, g}}", Continuity::words(levels.lowest, levels.highest))))
         }
     }
@@ -3467,7 +3467,7 @@ mod tests {
     #[test]
     fn surface_loft_through_3d_sketch_curves_with_guide_rails() {
         use solidcraft_geom::prelude::*;
-        use solidcraft_kernel::services::brep::eval::SurfaceEval;
+        use solidcraft_kernel::api::eval::SurfaceEval as _;
 
         let mut s = Session::default();
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Space"}));
@@ -3513,7 +3513,7 @@ mod tests {
                 .faces
                 .iter()
                 .filter_map(|f| {
-                    let ev = SurfaceEval::new(&f.surface).ok()?;
+                    let ev = solidcraft_kernel::record_surface(&f.surface).ok()?;
                     let uv = ev.project(p, None, f64::INFINITY)?;
                     Some(ev.point(uv)?.dist(p))
                 })

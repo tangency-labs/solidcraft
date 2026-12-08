@@ -416,6 +416,15 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// The bytes the kernel keeps for the body's geometry: its surfaces, curves and points (a
+    /// spline its knots, weights and control points), for the evaluation cache's byte budget,
+    /// which charges the body its topology besides. A body with large spline faces (a modelled
+    /// thread) must cost what its splines hold, or the budget binds far from where the memory
+    /// goes. `None`: the kernel gives no figure, and the body is charged its topology alone.
+    fn geometry_bytes(&self) -> Option<usize> {
+        None
+    }
+
     /// The body's triangles, no facet standing off its surface by more than `chord` (mm), nor
     /// turning more than `angle` (radians) where one is given. `None`: the router meshes the
     /// record.
@@ -1200,10 +1209,83 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// The closed `profile` (curves in space) turned `angle` (radians) about the line through
+    /// `origin` along `axis`, `cap` closing the ends of a turn short of a whole one, then moved by
+    /// `place` when given ([`crate::profiles::Profiles::revolve_curves`]). Held by this kernel,
+    /// with its history over no operands. `None`: the router runs solidcore's.
+    #[allow(clippy::too_many_arguments)]
+    fn revolve_curves(
+        &self,
+        _profile: &[crate::profiles::ProfileCurve],
+        _origin: [f64; 3],
+        _axis: [f64; 3],
+        _angle: f64,
+        _cap: bool,
+        _place: Option<&crate::affine::Matrix>,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// The closed `profile` moved `distance` along `direction`, its walls straight, `cap`
+    /// closing both ends ([`crate::profiles::Profiles::extrude_curves`]). Held by this kernel,
+    /// with its history over no operands. `None`: the router runs solidcore's.
+    fn extrude_curves(
+        &self,
+        _profile: &[crate::profiles::ProfileCurve],
+        _direction: [f64; 3],
+        _distance: f64,
+        _cap: bool,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// A sheet of planar faces bounded by the closed `loops`
+    /// ([`crate::profiles::Profiles::planar_faces`]). Held by this kernel, with its history over
+    /// no operands. `None`: the router runs solidcore's.
+    fn planar_faces(&self, _loops: &[crate::profiles::ProfileCurve]) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// A ball of `radius` about `center`, moved by `place` when given
+    /// ([`crate::profiles::Profiles::ball`]). Held by this kernel, with its history over no
+    /// operands. `None`: the router runs solidcore's.
+    fn ball(
+        &self,
+        _center: [f64; 3],
+        _radius: f64,
+        _place: Option<&crate::affine::Matrix>,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
     /// A body this kernel stored ([`HeldBody::store`]), held by it again: what opening a design
     /// from its model cache reads. An error (another version of the kernel wrote it, say) is a
     /// cache miss: the design replays. `None`: the kernel reads no stored bodies back.
     fn restore(&self, _stored: &StoredBody) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
+
+    /// A body solidcore made (or another kernel), given as its record (`exported`, the exchange
+    /// format: `docs/design/kernel-layer.md` §3), held by this kernel so an operation the route
+    /// sends here runs on it. The router imports a body once and keeps what this gives with it.
+    /// The [`Imported`] maps give this kernel's id of each record face and edge, so the router
+    /// renumbers an operation's history over the body's record exactly. `None`: this kernel
+    /// imports nothing, and an operation on a body it does not hold runs on solidcore, counted.
+    fn import(&self, _exported: &Exported) -> Option<Result<Imported, BackendError>> {
+        None
+    }
+}
+
+/// A body a kernel imported from a record ([`HeldKernel::import`]): the body as it holds it, and
+/// its id of each face and edge of the record, by record index. Each id is one of the body's
+/// topology's ([`HeldBody::topology`]), and no two are the same; the router refuses an import
+/// that maps otherwise, never guessing a face.
+#[derive(Clone, Debug)]
+pub struct Imported {
+    /// The body, held by the kernel.
+    pub body: std::sync::Arc<dyn HeldBody>,
+    /// Per record face index, the kernel's id of that face.
+    pub faces: Vec<u64>,
+    /// Per record edge index, the kernel's id of that edge.
+    pub edges: Vec<u64>,
 }

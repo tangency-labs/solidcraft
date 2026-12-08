@@ -152,6 +152,10 @@ pub struct MoveBound {
     refused: Cell<bool>,
     /// The pending polygon contains a span proved within tolerance before its fix-up.
     proved_span: Cell<bool>,
+    /// `Some((L_u, L_v))` for a plane, or an offset of one ([`MoveBound::of_refit`]): its
+    /// partials are constant, so these bound them over every box, and `net` (empty) is not
+    /// read.
+    exact: Option<(f64, f64)>,
 }
 
 type IV3 = V3<Ivl>;
@@ -260,6 +264,7 @@ impl MoveBound {
                 spent: Cell::new(0.0),
                 refused: Cell::new(false),
                 proved_span: Cell::new(false),
+                exact: None,
             }),
             SurfaceKind::OffsetSurface(o) => {
                 if o.base_surface().procedural_definition().is_some() {
@@ -280,10 +285,86 @@ impl MoveBound {
                         spent: Cell::new(0.0),
                         refused: Cell::new(false),
                         proved_span: Cell::new(false),
+                        exact: None,
                     })
             }
             _ => None,
         }
+    }
+
+    /// The bound for a refit ([`crate::intersect::trace_refit`]): [`MoveBound::of`]; for an
+    /// offset sheet's net, the net's own; and for a plane `O + u su X + v sv Y` (an offset of
+    /// one is the plane moved along its constant normal, at the same parameters) its exact
+    /// bound, `|S_u| = |su| |X|` and `|S_v| = |sv| |Y|` (rounded up) over every box: the
+    /// partials are constant, and where the plane clamps a point into its domain they are zero
+    /// or one of these. Not used by the drop, whose fix-up on a plane stays upstream's
+    /// ([`MoveBound::of`] has none).
+    #[must_use]
+    pub fn of_refit(k: &Kernel, surface: &Surface) -> Option<Self> {
+        if let Some(bound) = Self::of(k, surface, 0.0) {
+            return Some(bound);
+        }
+        // an offset sheet's net (`surface::offset_definition`): the surface evaluates its net,
+        // the definition `S + d n` is only kept beside it (for its certified bound), so the
+        // net's own bound holds for what a refit moves on it
+        if let (Some(_), SurfaceKind::BSpline(b)) = (surface.offset_definition(), surface.kind()) {
+            return Nurbs::of(b).ok().map(|net| Self {
+                net,
+                offset: None,
+                budget: 0.0,
+                spent: Cell::new(0.0),
+                refused: Cell::new(false),
+                proved_span: Cell::new(false),
+                exact: None,
+            });
+        }
+        if surface.procedural_definition().is_some() {
+            return None;
+        }
+        let plane = match surface.kind() {
+            SurfaceKind::Plane(p) => p,
+            SurfaceKind::OffsetSurface(o) if o.offset_distance().is_finite() => {
+                match o.base_surface().kind() {
+                    SurfaceKind::Plane(p) => p,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        let point = |x: f64| Ivl::new(x, x);
+        let speed = |scale: f64, axis: crate::geom::vector3d::Vec3| {
+            let n = norm_up(V3 {
+                x: point(axis.x),
+                y: point(axis.y),
+                z: point(axis.z),
+            });
+            round_up(scale.abs() * n)
+        };
+        let scale = plane.uv_scale();
+        let at = plane.position();
+        let (lu, lv) = (speed(scale.x, at.x_axis()), speed(scale.y, at.y_axis()));
+        if !(lu.is_finite() && lv.is_finite()) {
+            return None;
+        }
+        // (a plane holds no net of its own: an empty one, never read with `exact` set)
+        let net = Nurbs {
+            p: 0,
+            q: 0,
+            nu: 0,
+            nv: 0,
+            u: Vec::new(),
+            v: Vec::new(),
+            pw: Vec::new(),
+        };
+        Some(Self {
+            net,
+            offset: None,
+            budget: 0.0,
+            spent: Cell::new(0.0),
+            refused: Cell::new(false),
+            proved_span: Cell::new(false),
+            exact: Some((lu, lv)),
+        })
     }
 
     /// For an offset of a B-spline base that evaluates past its base's domain on the extended
@@ -324,6 +405,7 @@ impl MoveBound {
                     spent: Cell::new(0.0),
                     refused: Cell::new(false),
                     proved_span: Cell::new(false),
+                    exact: None,
                 },
                 base,
             ))
@@ -628,6 +710,9 @@ impl MoveBound {
 
     /// [`MoveBound::lipschitz`], saying why a bound is not proved ([`SpeedRefusal`]).
     fn lipschitz_or_why(&self, u: Ivl, v: Ivl) -> core::result::Result<(f64, f64), SpeedRefusal> {
+        if let Some(exact) = self.exact {
+            return Ok(exact);
+        }
         let order = if self.offset.is_some() { 2 } else { 1 };
         if let Some((_, dom)) = &self.offset {
             if u.lo < dom.u_min() || u.hi > dom.u_max() || v.lo < dom.v_min() || v.hi > dom.v_max()
@@ -827,7 +912,7 @@ pub fn fix_boundary_curves_bounded(
     } else {
         bound.budget
     };
-    if !flattens_monotone_crossing(&traced, &upstream, uv_domain) {
+    if !flattens_monotone_crossing(&traced, &upstream, uv_domain, (uv_tol_x, uv_tol_y)) {
         if let Some(spent) = polygon_bound(k, bound, &traced, &upstream, uv_domain, limit)? {
             for (p, q) in ctrl_poly.iter_mut().zip(upstream) {
                 *p = q;
@@ -888,6 +973,7 @@ pub fn fix_boundary_curves_bounded(
                 (l, h),
                 (h_prev, h_next),
                 uv_domain,
+                (uv_tol_x, uv_tol_y),
                 bound,
             )?;
         }
@@ -951,11 +1037,28 @@ fn polygon_bound(
 /// (and symmetrically `3 * db_along^2 / (2 * |b - kc|)` on the next span). A crossing whose
 /// induced radius falls below `1e-4` of the along-axis domain extent (Test #13's cusp scale)
 /// is kept from flattening; gentle isolines and sub-tolerance numerical drift are not.
+///
+/// Test #13 measures that radius on the surface, not in (u, v): a move across of `c` is
+/// `L_across c` there and a step along of `d` is `L_along d` (`L` the parameter's speed), so
+/// the induced radius is `L_along^2 / L_across` times the one in (u, v) and the cusp scale
+/// `L_along` times. Where the surface is faster across the knot's coordinate than along it the
+/// (u, v) estimate overstates the radius by `L_across / L_along`, which the drop's UV
+/// tolerances give: `uv_tol = approx_tol_3d / (L + 1)` per parameter, so `ratio` is
+/// `uv_tol_along / uv_tol_across`. The cusp scale is widened by that ratio only on a strongly
+/// uneven surface ([`uneven_widening`]); everywhere else the (u, v) estimate stands as upstream.
+///
+/// On such a surface a knot where one side already lies on the knot's coordinate (`a == kc` or
+/// `b == kc`: a span that arrives along the boundary, its tangent across zeroed by
+/// [`super::p1::DropPt::fix_boundary_tangents`]) and the other side crosses away from it does
+/// not turn back either: that is the corner the drop puts on a C0 knot line of the surface,
+/// where the span leaving the line takes the other side's tangent. Only the crossing side can
+/// then induce the radius.
 fn flattening_would_cusp(
     prev_span: [Point3; 4],
     next_span: [Point3; 4],
     axis: Axis,
     dom: &Extent2d,
+    (uv_tol_x, uv_tol_y): (f64, f64),
 ) -> bool {
     let (lo, hi) = (dom.min(), dom.max());
     let (l, h, along_axis, along_dom) = match axis {
@@ -968,12 +1071,24 @@ fn flattening_would_cusp(
     let [_, _, a_pt, k_pt] = prev_span;
     let [_, b_pt, _, _] = next_span;
     let (a, kc, b) = (coord(a_pt, axis), coord(k_pt, axis), coord(b_pt, axis));
+    let widen = match axis {
+        Axis::U => uneven_widening(uv_tol_y, uv_tol_x),
+        Axis::V => uneven_widening(uv_tol_x, uv_tol_y),
+    };
+    // A flat side (`a == kc` or `b == kc`) counts as not turning back only on a strongly
+    // uneven surface (the corner below); elsewhere the crossing must be strict, as upstream.
+    let turn = (kc - a) * (b - kc);
+    let not_turning_back = if widen.is_some() {
+        turn >= 0.0
+    } else {
+        turn > 0.0
+    };
     let monotone_in_domain =
-        l < kc && kc < h && l <= a && a <= h && l <= b && b <= h && (kc - a) * (b - kc) > 0.0;
+        l < kc && kc < h && l <= a && a <= h && l <= b && b <= h && not_turning_back;
     if !monotone_in_domain {
         return false;
     }
-    let cusp_scale = along_dom * 1e-4;
+    let cusp_scale = along_dom * 1e-4 * widen.unwrap_or(1.0);
     let da_along = (coord(k_pt, along_axis) - coord(a_pt, along_axis)).abs();
     let db_along = (coord(b_pt, along_axis) - coord(k_pt, along_axis)).abs();
     let a_move = (kc - a).abs();
@@ -982,9 +1097,28 @@ fn flattening_would_cusp(
         || 3.0 * db_along * db_along < 2.0 * b_move * cusp_scale
 }
 
+/// Least `uv_tol_along / uv_tol_across` at which the boundary fix-ups measure their cusp guard
+/// on the surface instead of in (u, v). The drop's UV tolerances are `approx_tol_3d / (L + 1)`
+/// per parameter (`L` its speed), so the ratio is how much faster the surface is across a
+/// boundary than along it. Below this the (u, v) estimate is close enough and ordinary drops
+/// keep upstream's flattening exactly; T-5017's shell faces run at 24.
+pub(super) const UNEVEN_SURFACE_RATIO: f64 = 4.0;
+
+/// The factor a boundary fix-up widens its cusp scale by, `tol_along / tol_across`, when that
+/// reaches [`UNEVEN_SURFACE_RATIO`]; `None` (keep the (u, v) estimate) otherwise.
+pub(super) fn uneven_widening(tol_along: f64, tol_across: f64) -> Option<f64> {
+    let ratio = tol_along / tol_across;
+    (ratio.is_finite() && ratio >= UNEVEN_SURFACE_RATIO).then_some(ratio)
+}
+
 /// Whether `moved` flattened at least one interior knot of `traced` where doing so would bend a
 /// strictly monotone in-domain crossing into a cusp-scale curve ([`flattening_would_cusp`]).
-fn flattens_monotone_crossing(traced: &[Point3], moved: &[Point3], dom: &Extent2d) -> bool {
+fn flattens_monotone_crossing(
+    traced: &[Point3],
+    moved: &[Point3],
+    dom: &Extent2d,
+    uv_tol: (f64, f64),
+) -> bool {
     let num_spans = traced.len() / 3;
     for ii in 1..num_spans {
         let idx = 3 * ii;
@@ -998,7 +1132,7 @@ fn flattens_monotone_crossing(traced: &[Point3], moved: &[Point3], dom: &Extent2
             continue;
         };
         for axis in [Axis::U, Axis::V] {
-            if flattening_would_cusp(prev_span, next_span, axis, dom)
+            if flattening_would_cusp(prev_span, next_span, axis, dom, uv_tol)
                 && (coord(ma, axis) == coord(mk, axis) || coord(mb, axis) == coord(mk, axis))
             {
                 return true;
@@ -1028,6 +1162,7 @@ fn fix_interior(
     (l, h): (f64, f64),
     (h_prev, h_next): (f64, f64),
     dom: &Extent2d,
+    uv_tol: (f64, f64),
     bound: &MoveBound,
 ) -> Result<()> {
     let bad = || SolidError::invalid_input(OP, "control point index");
@@ -1064,7 +1199,8 @@ fn fix_interior(
 
     // 2. upstream's move: both neighbours onto the knot's coordinate, except where doing so
     // would bend a strictly monotone in-domain crossing into a cusp-scale curve
-    if !flattening_would_cusp(prev_span, next_span, axis, dom) {
+    let cusp = flattening_would_cusp(prev_span, next_span, axis, dom, uv_tol);
+    if !cusp {
         let flat_a = fits(old_prev, with(prev_span, 2, kc))?;
         let flat_b = fits(old_next, with(next_span, 1, kc))?;
         if flat_a.is_some() && flat_b.is_some() {
@@ -1072,6 +1208,19 @@ fn fix_interior(
             set(ctrl_poly, this_pt + 1, kc)?;
             return Ok(());
         }
+    }
+
+    // A cusp with one side on the knot's coordinate is a corner: a span along the boundary
+    // meets one crossing away from it. Collinear through the knot would put the crossing side
+    // on the coordinate (step 2's flattening) or tilt the side along the boundary onto the
+    // crossing's slope, so the corner stays as traced.
+    let uneven = match axis {
+        Axis::U => uneven_widening(uv_tol.1, uv_tol.0),
+        Axis::V => uneven_widening(uv_tol.0, uv_tol.1),
+    }
+    .is_some();
+    if cusp && uneven && (a == kc || b == kc) {
+        return Ok(());
     }
 
     // 3. collinear through the knot again, C1 with the knots' spacing
@@ -1258,6 +1407,72 @@ mod tests {
         let mut p = poly(0, (0.45, 2e-6), (0.5, 1e-7), (0.55, 2e-6));
         let r = fix_boundary_curves_bounded(&k, &mut p, &[0.0, 1.0, 2.0], &DOM, TOL, TOL, &b);
         assert!(matches!(r, Err(SolidError::Cancelled { .. })), "{r:?}");
+    }
+
+    /// A plane `O + u su X + v sv Y` has no bound for the drop (its fix-up stays upstream's)
+    /// but the exact one for a refit: `|S_u| = 3`, `|S_v| = 0.5` over any box, inside its
+    /// domain or past it; an offset of it the same.
+    #[test]
+    fn a_plane_has_its_exact_bound_for_a_refit() {
+        use crate::math::{Vec2, Vec3};
+        use crate::surface::offset_surface::OffsetSurface;
+        use crate::surface::plane::Plane;
+        let k = Kernel::default();
+        let dom = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let plane = Surface::from(Plane::new(
+            Point3::new(1.0, 2.0, 3.0),
+            Vec3::new(0.0, 2.0, 0.0),
+            Vec3::new(0.0, 0.0, 7.0),
+            Vec2::new(3.0, 0.5),
+            &dom,
+        ));
+        assert!(MoveBound::of(&k, &plane, 1e-3).is_none());
+        let b = MoveBound::of_refit(&k, &plane).expect("plane bound");
+        assert!(b.offset_domain().is_none());
+        for (u, v) in [([0.0, 1.0], [0.0, 1.0]), ([-0.5, 0.1], [0.9, 1.5])] {
+            let (lu, lv) = b.speed_over(u, v).expect("speed");
+            assert!((3.0..3.0 + 1e-12).contains(&lu), "{lu}");
+            assert!((0.5..0.5 + 1e-12).contains(&lv), "{lv}");
+            assert_eq!(b.speed_over_across_knots(u, v).map(|s| s.2), Ok(0.0));
+            assert!(b.unproved_knot_lines(u, v, 1e-3).is_empty());
+        }
+        assert!(b.speed_over([1.0, 0.0], [0.0, 1.0]).is_none());
+        let off = Surface::from(OffsetSurface::new(&k, 0.25, plane, true, 0).expect("offset"));
+        if matches!(off.kind(), SurfaceKind::OffsetSurface(_)) {
+            let (lu, lv) = MoveBound::of_refit(&k, &off)
+                .expect("offset bound")
+                .speed_over([0.0, 1.0], [0.0, 1.0])
+                .expect("speed");
+            assert!((3.0..3.0 + 1e-12).contains(&lu) && (0.5..0.5 + 1e-12).contains(&lv));
+        }
+    }
+
+    /// An offset sheet's net (its definition `S + d n` kept beside it) has no bound for the
+    /// drop, but a refit reads the net's own: the surface evaluates the net.
+    #[test]
+    fn an_offset_sheet_net_has_its_net_bound_for_a_refit() {
+        use crate::surface::offset_definition::OffsetDefinition;
+        let k = Kernel::default();
+        let net = |z: f64| {
+            let pw = vec![
+                vec![CPoint::new(0.0, 0.0, z, 1.0), CPoint::new(0.0, 2.0, z, 1.0)],
+                vec![CPoint::new(4.0, 0.0, z, 1.0), CPoint::new(4.0, 2.0, z, 1.0)],
+            ];
+            BSplineSurface::from_data(1, 1, 1, 1, 3, 3, &pw, &[0., 0., 1., 1.], &[0., 0., 1., 1.])
+                .expect("net")
+        };
+        let mut sheet = Surface::from(net(0.5));
+        sheet.set_offset_definition(
+            OffsetDefinition::new(Surface::from(net(0.0)), 0.5, 1e-9).expect("definition"),
+        );
+        assert!(sheet.procedural_definition().is_some());
+        assert!(MoveBound::of(&k, &sheet, 1e-3).is_none());
+        let (lu, lv) = MoveBound::of_refit(&k, &sheet)
+            .expect("net bound")
+            .speed_over([0.0, 1.0], [0.0, 1.0])
+            .expect("speed");
+        assert!((4.0..4.0 + 1e-9).contains(&lu), "{lu}");
+        assert!((2.0..2.0 + 1e-9).contains(&lv), "{lv}");
     }
 
     /// A net carrying a procedural definition is evaluated exactly, not through its net:
@@ -1541,6 +1756,50 @@ mod tests {
                 "side {side}: bounded fix-up must preserve a cusp-scale monotone crossing"
             );
             assert!(!b.refused(), "side {side}");
+
+            // A corner at the knot: the previous side runs along the boundary (its neighbour
+            // already on the knot's coordinate, as a span arriving along it is zeroed across
+            // it) and the next side leaves it with the same cusp-scale crossing. Upstream
+            // flattens the leaving side, and so does the fix-up on an even surface; where the
+            // surface is 24 times faster across the boundary than along it (the UV tolerance
+            // along 24 times the one across, T-5017's shell) the corner stays as traced.
+            let corner_poly = || poly(side, (0.5 - 1e-6, 2e-7), (0.5, 2e-7), (0.5 + 1e-6, 4e-7));
+            let corner_traced = corner_poly();
+            let mut corner_up = corner_poly();
+            assert!(fix_boundary_curves(&mut corner_up, &DOM, TOL, TOL).expect("upstream"));
+            assert_ne!(
+                corner_up, corner_traced,
+                "side {side}: upstream flattens the leaving side"
+            );
+            let b_even = plane(1.0, 1.0, 1e-2);
+            let mut even = corner_poly();
+            let _ = fix(&mut even, &[0.0, 1.0, 2.0], &b_even);
+            assert_eq!(
+                even, corner_up,
+                "side {side}: on an even surface the corner flattens as upstream"
+            );
+            let (tol_x, tol_y) = if side < 2 {
+                (24.0 * TOL, TOL)
+            } else {
+                (TOL, 24.0 * TOL)
+            };
+            let b_corner = plane(1.0, 1.0, 1e-2);
+            let mut corner = corner_poly();
+            let _ = fix_boundary_curves_bounded(
+                &Kernel::default(),
+                &mut corner,
+                &[0.0, 1.0, 2.0],
+                &DOM,
+                tol_x,
+                tol_y,
+                &b_corner,
+            )
+            .expect("fix");
+            assert_eq!(
+                corner, corner_traced,
+                "side {side}: the leaving side of a corner keeps its crossing"
+            );
+            assert!(!b_corner.refused(), "side {side}");
 
             // Gentle isoline with tiny monotone drift (large flattened curvature radius):
             // still flattened as upstream.

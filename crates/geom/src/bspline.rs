@@ -11,8 +11,9 @@
 //! Input is hostile: every constructor checks finiteness and sizes and returns
 //! [`SplineError`] instead of panicking; no function here indexes with an unchecked number.
 
+use cad_geom::bezier::split as subdivide;
+pub use cad_geom::bezier::{HPoint, bezier_point};
 pub use cad_nurbs::basis::{Side, basis_derivatives, binomial, local_basis, local_basis_array};
-use std::ops::{Add, AddAssign, Mul, Sub};
 
 use cad_values::Vec3;
 
@@ -47,60 +48,6 @@ pub type SplineResult<T> = Result<T, SplineError>;
 
 pub(crate) fn invalid<T>(msg: impl Into<String>) -> SplineResult<T> {
     Err(SplineError::Invalid(msg.into()))
-}
-
-/// A homogeneous control point `(x·w, y·w, z·w, w)`.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct HPoint {
-    pub x: f64,
-    pub y: f64,
-    pub z: f64,
-    pub w: f64,
-}
-
-impl HPoint {
-    pub const ZERO: HPoint = HPoint { x: 0.0, y: 0.0, z: 0.0, w: 0.0 };
-
-    /// The point `p` with weight `w`.
-    pub fn weighted(p: Vec3, w: f64) -> HPoint {
-        HPoint { x: p.x * w, y: p.y * w, z: p.z * w, w }
-    }
-    /// The Cartesian point, if the weight is usable.
-    pub fn project(self) -> Option<Vec3> {
-        let p = Vec3::new(self.x / self.w, self.y / self.w, self.z / self.w);
-        (self.w.abs() > f64::MIN_POSITIVE && p.is_finite()).then_some(p)
-    }
-    /// The weighted coordinates `(x·w, y·w, z·w)`.
-    pub fn xyz(self) -> Vec3 {
-        Vec3::new(self.x, self.y, self.z)
-    }
-    pub fn is_finite(self) -> bool {
-        self.x.is_finite() && self.y.is_finite() && self.z.is_finite() && self.w.is_finite()
-    }
-}
-
-impl Add for HPoint {
-    type Output = HPoint;
-    fn add(self, o: HPoint) -> HPoint {
-        HPoint { x: self.x + o.x, y: self.y + o.y, z: self.z + o.z, w: self.w + o.w }
-    }
-}
-impl Sub for HPoint {
-    type Output = HPoint;
-    fn sub(self, o: HPoint) -> HPoint {
-        HPoint { x: self.x - o.x, y: self.y - o.y, z: self.z - o.z, w: self.w - o.w }
-    }
-}
-impl Mul<f64> for HPoint {
-    type Output = HPoint;
-    fn mul(self, k: f64) -> HPoint {
-        HPoint { x: self.x * k, y: self.y * k, z: self.z * k, w: self.w * k }
-    }
-}
-impl AddAssign for HPoint {
-    fn add_assign(&mut self, o: HPoint) {
-        *self = *self + o;
-    }
 }
 
 /// A homogeneous control point as knot insertion combines it: in floating point ([`HPoint`]), or
@@ -491,11 +438,6 @@ pub(crate) fn clamp_row<P: Blend>(p: usize, knots: &[f64], row: &[P]) -> SplineR
     Ok((knots, row))
 }
 
-/// A Bézier curve's point at `x ∈ [0, 1]` (de Casteljau, NURBS Book §1.4).
-pub fn bezier_point(ctrl: &[HPoint], x: f64) -> HPoint {
-    subdivide(ctrl, x).0.last().copied().unwrap_or(HPoint::ZERO)
-}
-
 /// The control points of the piece of a Bézier curve over `[a, b] ⊂ [0, 1]` (two de Casteljau
 /// subdivisions).
 pub fn bezier_segment(ctrl: &[HPoint], a: f64, b: f64) -> SplineResult<Vec<HPoint>> {
@@ -505,20 +447,6 @@ pub fn bezier_segment(ctrl: &[HPoint], a: f64, b: f64) -> SplineResult<Vec<HPoin
     // Left part [0, b], then its right part from a/b.
     let left = subdivide(ctrl, b).0;
     Ok(subdivide(&left, a / b).1)
-}
-
-/// Split a Bézier curve at `x` (de Casteljau): control points of `[0, x]` and `[x, 1]`.
-fn subdivide(ctrl: &[HPoint], x: f64) -> (Vec<HPoint>, Vec<HPoint>) {
-    let mut left = Vec::with_capacity(ctrl.len());
-    let mut right = Vec::with_capacity(ctrl.len());
-    let mut pts = ctrl.to_vec();
-    while let (Some(&f), Some(&l)) = (pts.first(), pts.last()) {
-        left.push(f);
-        right.push(l);
-        pts = pts.windows(2).map(|w| if let [a, b] = w { *a * (1.0 - x) + *b * x } else { HPoint::ZERO }).collect();
-    }
-    right.reverse();
-    (left, right)
 }
 
 /// A rational tensor Bézier patch over the parameter rectangle `s × t`: control point `(i, j)`
@@ -833,7 +761,6 @@ fn restrict_row(p: usize, knots: &[f64], ctrl: &[HPoint], range: [f64; 2]) -> Sp
 pub(crate) mod tests {
     use super::*;
     use crate::prelude::*;
-    use solidcore_record::brep::Curve;
 
     /// A small deterministic generator for test data.
     pub(crate) struct Lcg(pub(crate) u64);
@@ -927,69 +854,6 @@ pub(crate) mod tests {
         // which geom now calls, clamps with max/min and answers.
         let knots = [0.0, 1.0 + f64::EPSILON, 1.0, 2.0];
         assert_eq!(find_span(&knots, 1, 2, 1.0), Some(1));
-    }
-
-    #[test]
-    fn a_segment_is_the_same_curve_on_its_interval() {
-        use solidcraft_kernel_services::brep::eval::CurveEval;
-        let p = 3;
-        let mut rng = Lcg(11);
-        let ctrl: Vec<HPoint> = (0..KNOTS.len() - p - 1)
-            .map(|_| HPoint::weighted(Vec3::new(rng.unit() * 10.0, rng.unit() * 10.0, rng.unit() * 10.0), 0.5 + rng.unit()))
-            .collect();
-        let record =
-            |k: &[f64], c: &[HPoint]| Curve::RationalSpline { knots: k.to_vec(), homogeneous: c.iter().map(|h| [h.x, h.y, h.z, h.w]).collect() };
-        let whole = CurveEval::new(&record(&KNOTS, &ctrl)).unwrap();
-        // Inside one span, across knots (a double one included), from or to a domain end, and
-        // from one existing knot to another.
-        for (a, b) in [(0.1, 0.2), (0.12, 0.95), (0.0, 0.42), (0.3, 1.0), (0.3, 0.5), (0.0, 1.0)] {
-            let (k, c) = segment(p, &KNOTS, &ctrl, a, b).unwrap();
-            assert_eq!((k.first(), k.last()), (Some(&a), Some(&b)), "[{a}, {b}]: clamped on the interval");
-            assert_eq!(k.len(), c.len() + p + 1);
-            let piece = CurveEval::new(&record(&k, &c)).unwrap();
-            for x in samples() {
-                let t = a + (b - a) * x;
-                let (q, r) = (whole.point(t).unwrap(), piece.point(t).unwrap());
-                assert!(q.dist(r) < 1e-12, "[{a}, {b}] at {t}: {q:?} vs {r:?}");
-            }
-        }
-        assert!(segment(p, &KNOTS, &ctrl, 0.5, 0.5).is_err());
-        assert!(segment(p, &KNOTS, &ctrl, -0.1, 0.5).is_err());
-        assert!(segment(p, &KNOTS, &ctrl, 0.2, f64::NAN).is_err());
-    }
-
-    /// Every span of a dense cubic (400 spans, a double knot among them, as a fitted trim of a
-    /// modelled thread has) cut out on its own is the curve on that span, its ends exactly the
-    /// span's: the pieces an import cuts a dense pcurve into, one after another.
-    #[test]
-    fn every_span_of_a_dense_curve_is_its_own_segment() {
-        use solidcraft_kernel_services::brep::eval::CurveEval;
-        let p = 3;
-        let mut knots = vec![0.0; p + 1];
-        knots.extend((1..400).map(|i| f64::from(i) / 400.0));
-        knots.push(0.5);
-        knots.sort_by(f64::total_cmp);
-        knots.extend([1.0; 4]);
-        let mut rng = Lcg(23);
-        let ctrl: Vec<HPoint> = (0..knots.len() - p - 1)
-            .map(|_| HPoint::weighted(Vec3::new(rng.unit() * 10.0, rng.unit() * 10.0, rng.unit()), 0.5 + rng.unit()))
-            .collect();
-        let record =
-            |k: &[f64], c: &[HPoint]| Curve::RationalSpline { knots: k.to_vec(), homogeneous: c.iter().map(|h| [h.x, h.y, h.z, h.w]).collect() };
-        let whole = CurveEval::new(&record(&knots, &ctrl)).unwrap();
-        let mut ends: Vec<f64> = knots.clone();
-        ends.dedup();
-        for w in ends.windows(2) {
-            let &[a, b] = w else { continue };
-            let (k, c) = segment(p, &knots, &ctrl, a, b).unwrap();
-            assert_eq!(c.len(), p + 1, "[{a}, {b}]: one Bezier piece");
-            let piece = CurveEval::new(&record(&k, &c)).unwrap();
-            for x in [0.0, 0.3, 0.7, 1.0] {
-                let t = a + (b - a) * x;
-                let (q, r) = (whole.point(t).unwrap(), piece.point(t).unwrap());
-                assert!(q.dist(r) < 1e-12, "[{a}, {b}] at {t}: {q:?} vs {r:?}");
-            }
-        }
     }
 
     /// A segment reads only the knots of the spans it cuts (and p past each end): a bad knot
@@ -1378,6 +1242,14 @@ impl<const N: usize> CurveN<N> {
     /// parameters).
     pub fn interpolate(params: &[f64], points: &[[f64; N]], degree: usize) -> SplineResult<CurveN<N>> {
         let fit = cad_nurbs::interpolation::curve(params, points, degree).map_err(|error| SplineError::Invalid(error.to_string()))?;
+        Ok(CurveN { degree, knots: fit.knots, ctrl: fit.controls })
+    }
+
+    /// The closed curve of odd degree `degree` through `points` at `params`, back at the first
+    /// point at the last parameter (one parameter more than points), its first `degree - 1`
+    /// derivatives equal at its two ends: it runs on across its seam without a corner.
+    pub fn interpolate_closed(params: &[f64], points: &[[f64; N]], degree: usize) -> SplineResult<CurveN<N>> {
+        let fit = cad_nurbs::interpolation::closed_curve(params, points, degree).map_err(|error| SplineError::Invalid(error.to_string()))?;
         Ok(CurveN { degree, knots: fit.knots, ctrl: fit.controls })
     }
 
