@@ -122,6 +122,72 @@ fn a_block_joined_across_a_shelled_circle_to_rectangle_loft_builds() {
     assert!(v > shell && v < shell + 70.0 * 25.0 * 29.5, "{v} against the shell's {shell}");
 }
 
+/// #24633: a ring segment's section (lines, two arcs of radius about 124.6 about centres 95 mm
+/// below and a 0.1 mm round), on the plane y = 0 about 204 … 251 mm from Z, revolved 9° about Z,
+/// and its start face then revolved 9° the other way and joined. The join was refused by the
+/// kernel's check of the torus faces ("SmSurfOfRevolution ... Bad Analytic and NURB GenCurve
+/// midPoint values"). It joins into one valid body; a revolve's volume grows with its angle, so
+/// the 18° body holds twice the 9° one, as one revolve of 18° does.
+#[test]
+fn a_revolved_ring_segment_joins_its_face_revolved_the_other_way() {
+    // The section in the sketch's (u, v): world (−u, 0, v).
+    let p = |i: usize| -> [f64; 2] {
+        [
+            [-204.16, 29.307688],
+            [-204.16, 42.94],
+            [-206.86884443409, 31.14],
+            [-247.351865, 42.94],
+            [-207.36884443409, 31.14],
+            [-209.15211, 29.361620607654],
+            [-214.9517521832, 29.259984648092],
+            [-214.95582423513, 29.259830247345],
+            [-207.69417031662312, -95.20848012399767],
+            [-233.28052162329, 26.81787166585501],
+            [-207.70593962189807, -95.15234998771936],
+            [-238.60403148333, 25.57917917550499],
+            [-238.67427930699, 24.73280777394],
+            [-240.39281883845, 24.127311980473],
+            [-240.29659394877, 24.985055469321],
+            [-243.522482253, 24.579217908462],
+            [-242.59997964169, -1.5],
+            [-242.59997964169, -0.1],
+            [-250.59997964169, -1.5],
+            [-245.59997964169, -0.1],
+            [-243.50999999999854, 24.47999999999963],
+            [-243.6096739885, 24.488068210201],
+            [-250.59997964169, -0.1],
+            [-247.351865, 2.048115],
+        ][i - 1]
+    };
+    let section = || {
+        let mut steps = vec![
+            json!({"command": "sketch.create", "params": {"plane": {"origin": [0, 0, 0], "x_dir": [-1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Section"}}),
+            json!({"command": "sketch.line", "params": {"points": [p(8), p(7), p(6), p(5), p(3), p(1), p(2), p(4), p(24), p(23), p(19), p(17), p(18), p(20), p(22)]}}),
+            json!({"command": "sketch.line", "params": {"points": [p(16), p(15), p(14), p(13), p(12)]}}),
+        ];
+        for (start, centre, end) in [(8, 9, 10), (10, 11, 12), (16, 21, 22)] {
+            steps.push(json!({"command": "sketch.arc.center_point", "params": {"center": p(centre), "start": p(start), "end": p(end)}}));
+        }
+        steps.push(json!({"command": "sketch.finish", "params": {}}));
+        let mut s = Session::default();
+        s.run_script(&Value::Array(steps)).unwrap();
+        s
+    };
+    let mut s = section();
+    s.run_script(&json!([{"command": "solid.revolve", "params": {"sketch": "Section", "axis": "Z", "angle": "9 deg", "body_name": "Body1"}}]))
+        .unwrap();
+    let nine = volume(&s, "Body1");
+    s.run_script(&json!([{"command": "solid.revolve", "params": {"angle": "9 deg", "axis": "Z", "face": [234.7708341243822, 0, 33.90317822940949], "face_body": "Body1", "operation": "join"}}])).unwrap();
+    let [only] = &s.model.state().bodies[..] else { panic!("one body") };
+    assert!(only.body.validity().is_empty(), "{:?}", only.body.validity());
+    let joined = volume(&s, "Body1");
+    assert!((joined - 2.0 * nine).abs() < 1e-6 * joined, "{joined} vs 2 × {nine}");
+    let mut once = section();
+    once.run_script(&json!([{"command": "solid.revolve", "params": {"sketch": "Section", "axis": "Z", "angle": "18 deg", "body_name": "Body1"}}]))
+        .unwrap();
+    assert!((volume(&once, "Body1") - joined).abs() < 1e-6 * joined, "{} vs {joined}", volume(&once, "Body1"));
+}
+
 /// #14182: a region bounded in part by two arcs that cross almost tangentially, 0.44 micron apart,
 /// was found with the lens between the two crossings in it, so its loop used one arc twice and
 /// SMLib's check refused the extrude (Bad Gap). The lens is no part of the region: the extrude builds.
