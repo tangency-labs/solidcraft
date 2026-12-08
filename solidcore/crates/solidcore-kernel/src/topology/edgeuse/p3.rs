@@ -1315,6 +1315,7 @@ fn create_uv_trim_curve_fitted(
                 // successfully constructed and selected a UVTrimCurve for this Edgeuse -
                 // set output
                 finish(
+                    k,
                     b,
                     e,
                     ii,
@@ -1469,6 +1470,7 @@ fn create_uv_trim_curve_fitted(
 
             // successfully constructed and set a UVTrimCurve for this Edgeuse
             finish(
+                k,
                 b,
                 e,
                 ii,
@@ -1554,7 +1556,9 @@ fn set_create_fail(
 
 /// The end of a successful `CreateUVTrimCurve`: sets the outputs and, when a larger
 /// tolerance was needed (`ii > 1`), the edge tolerance from the actual gaps.
+#[allow(clippy::too_many_arguments)]
 fn finish(
+    k: &Kernel,
     b: &mut Brep,
     e: EdgeId,
     ii: u32,
@@ -1574,7 +1578,9 @@ fn finish(
 
     // If we had to use a bigger tolerance, update the Edge's tolerance according to the
     // actual gaps.
-    if ii > 1 {
+    // Not upstream (#21131): hold the tolerance raise during a check's trim build
+    // (`Kernel::with_held_trim_raise`) or on a validate-only body, matching `get_or_create_uv_trim_curve`.
+    if ii > 1 && !k.caches.hold_trim_raise.get() && !b.validate_only() {
         let error = if want_deviation {
             crate::geom::vector3d::sqrt(
                 *max_dist_to_surf * *max_dist_to_surf + max_drop_approx_dev * max_drop_approx_dev,
@@ -7498,5 +7504,36 @@ mod tests {
         )
         .unwrap();
         assert_eq!(format!("{:?}", kept.curve), format!("{trim:?}"));
+    }
+
+    #[test]
+    fn finish_respects_hold_trim_raise_and_validate_only() {
+        let call_finish = |k: &Kernel, b: &mut Brep, e: EdgeId| {
+            let mut max_dist = 1.0e-2;
+            let mut max_dev = None;
+            finish(k, b, e, 2, false, &mut max_dist, &mut max_dev, 0.0).unwrap();
+            b.edge(e).unwrap().tolerance
+        };
+
+        let (k, mut held_brep, edges) = sphere_edges(Point3::ZERO);
+        let (e, _, _) = edges[0];
+        let orig_tol = held_brep.edge(e).unwrap().tolerance;
+        assert_eq!(orig_tol, 1e-5);
+        let held_tol = k.with_held_trim_raise_ref(|k| call_finish(k, &mut held_brep, e));
+        assert_eq!(held_tol, orig_tol);
+
+        let (k, mut val_brep, edges) = sphere_edges(Point3::ZERO);
+        let (e, _, _) = edges[0];
+        val_brep.set_validate_only(true);
+        let val_tol = call_finish(&k, &mut val_brep, e);
+        assert_eq!(val_tol, orig_tol);
+
+        let (k, mut normal_brep, edges) = sphere_edges(Point3::ZERO);
+        let (e, _, _) = edges[0];
+        let normal_tol = call_finish(&k, &mut normal_brep, e);
+        assert!(
+            normal_tol > orig_tol,
+            "expected ordinary finish(ii=2) to raise tolerance from {orig_tol}, got {normal_tol}"
+        );
     }
 }
