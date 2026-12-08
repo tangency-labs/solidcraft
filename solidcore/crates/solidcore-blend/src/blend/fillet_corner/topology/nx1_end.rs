@@ -1303,6 +1303,100 @@ pub struct Nx1GapCheck {
     pub other_side_edgeuse: Option<EdgeuseId>,
 }
 
+/// Not upstream: an End at a vertex of four edges where one side edge is a tangent seam
+/// between the blend's face G and a wall W, the other side edge lies between the blend's
+/// other face F and an end face E, and the fourth edge is E's edge on W. So a chamfer on an
+/// arc that runs on tangent into a straight wall ends, where an earlier chamfer took the
+/// wall's top edge off exactly up to the arc: that chamfer's face is E, its top edge F's side
+/// edge. The end face is E (the rail on F ends on it, where F's side edge crosses the rail),
+/// not F, which the side edge's use there lies on: taken as the end face, the rail lay in it
+/// and its end was found at the rail's own start, off the part. The rail on G ends on the
+/// seam. Past the seam the blend meets W only at that rail end, so the rib and the cap are
+/// not on E's surface: the End is square, on the plane through the vertex and both rail ends
+/// (every edge of the cap lies on it: the rib, F's side edge and the seam), and the cap is
+/// that plane's.
+#[derive(Debug, Clone, Copy)]
+struct SquareEndPastSeam {
+    /// E.
+    end_face: FaceId,
+    /// The side edge use on F (whose radial is on E).
+    pick: EdgeuseId,
+}
+
+/// The [`SquareEndPastSeam`] at `vertex`, `None` wherever the corner is not that one.
+///
+/// # Errors
+/// Those of the topology lookups.
+#[allow(clippy::too_many_arguments)] // the corner's end as `finish_nx1_end` holds it
+fn square_end_past_seam(
+    target: &Brep,
+    filleted: EdgeuseId,
+    vertex: VertexId,
+    mixed: bool,
+    total: usize,
+    end_face: Option<FaceId>,
+    seam_side: [bool; 2],
+    sides: [EdgeuseId; 2],
+) -> Result<Option<SquareEndPastSeam>> {
+    if !mixed || total != 4 || end_face.is_some() || seam_side[0] == seam_side[1] {
+        return Ok(None);
+    }
+    let [first, second] = sides;
+    if face_by_two_edgeuses(target, Some(first), Some(second), None)?.is_some() {
+        return Ok(None);
+    }
+    let (pick, seam) = if seam_side[1] {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    // F's side edge: its use on F, the end face E across it
+    if !super::is_fillet_side_face(target, filleted, eu1::face(target, pick)?)? {
+        return Ok(None);
+    }
+    let Some(e_face) = eu1::face(target, super::radial(target, pick)?)? else {
+        return Ok(None);
+    };
+    // the seam: G on one side, W on the other
+    let near = eu1::face(target, seam)?;
+    let w_face = if super::is_fillet_side_face(target, filleted, near)? {
+        eu1::face(target, super::radial(target, seam)?)?
+    } else {
+        near
+    };
+    let Some(w_face) = w_face else {
+        return Ok(None);
+    };
+    if w_face == e_face || super::is_fillet_side_face(target, filleted, Some(w_face))? {
+        return Ok(None);
+    }
+    // the fourth edge is E's edge on W
+    let blended = need(
+        eu1::edge(target, filleted)?,
+        "filleted edge use without edge",
+    )?;
+    let side_edges = [
+        need(eu1::edge(target, first)?, "side edge use without edge")?,
+        need(eu1::edge(target, second)?, "side edge use without edge")?,
+    ];
+    let at_vertex = crate::topology::vertex::edges(target, vertex, None)?;
+    let mut rest = at_vertex
+        .iter()
+        .copied()
+        .filter(|&e| e != blended && !side_edges.contains(&e));
+    let (Some(middle), None) = (rest.next(), rest.next()) else {
+        return Ok(None);
+    };
+    let faces = edge::faces(target, middle, None)?;
+    if faces.len() != 2 || !faces.contains(&e_face) || !faces.contains(&w_face) {
+        return Ok(None);
+    }
+    Ok(Some(SquareEndPastSeam {
+        end_face: e_face,
+        pick,
+    }))
+}
+
 fn pseudo_edge(edge: EdgeId) -> FilletObject {
     FilletObject::Topology(FilletBody::Pseudo, EntityRef::Edge(edge))
 }
@@ -1416,6 +1510,31 @@ impl FilletCorner {
             extend_edge,
             turned_back,
         )?;
+
+        // Not upstream: the End past a tangent seam into an end face that meets the wall
+        // beyond the seam at the vertex (`square_end_past_seam`) ends on the plane through the
+        // vertex and the rail ends
+        let square_end = if seam.is_none() {
+            square_end_past_seam(
+                target, filleted, vertex, mixed, total, end_face, seam_side, sides,
+            )?
+        } else {
+            None
+        };
+        if let Some(se) = square_end {
+            end_face = Some(se.end_face);
+            extend_edge = eu1::edge(target, se.pick)?;
+            // F's rail ends where it crosses F's side edge itself (the rail meets the side
+            // edge inside it: E's top edge, on E's surface), so the cap's edge from the vertex
+            // runs along that edge: not on its continuation, where it would be a second edge
+            // over the side edge's own
+            let rail = usize::from(se.pick == sides[1]);
+            if let Some(&fv) = self.vertices.get(rail) {
+                pseudo
+                    .fillet_vertex_mut(fv)?
+                    .set_fillet_vertex_type(FilletVertexType::RailXEdgeuse);
+            }
+        }
 
         let start = self.vertices.first().copied();
         let end = self.vertices.get(1).copied();
@@ -1596,6 +1715,14 @@ impl FilletCorner {
             pseudo
                 .fillet_edge_mut(piece)?
                 .set_original_face(face.or(end_face));
+        }
+        if square_end.is_some() {
+            // its rib and cap are on that plane, not on the end face's surface continued: the
+            // rib has no face of the target to be inserted on
+            self.extended_surface_patch = false;
+            for &(piece, _) in &ribs {
+                pseudo.fillet_edge_mut(piece)?.set_original_face(None);
+            }
         }
 
         // compute how much to extend the sideSurface to make sure it covers the 'hole'

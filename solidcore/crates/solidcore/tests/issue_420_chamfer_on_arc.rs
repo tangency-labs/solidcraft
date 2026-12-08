@@ -491,3 +491,66 @@ fn a_chamfer_of_setbacks_is_a_record_kind_refused_when_read() {
         "setbacks by a distance and an angle"
     );
 }
+
+// ---- a chamfer on an arc into an earlier chamfer that ends where the arc does -------------
+
+use solidcore::boolean::api_brep::{boolean_difference, boolean_union};
+use solidcore::kernel::UpstreamFixes;
+use solidcore::query::api_queries::edge_closest_point;
+
+/// The nearest edge of `b` to `q`, within 0.1.
+fn edge_near(k: &Kernel, b: &Brep, q: Point3) -> EdgeId {
+    b.edges()
+        .ids()
+        .filter_map(|e| {
+            edge_closest_point(k, b, e, q)
+                .ok()
+                .map(|c| (e, c.closest.distance))
+        })
+        .filter(|&(_, d)| d <= 0.1)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .expect("an edge near the point")
+        .0
+}
+
+/// A D 12 high: the box x 0..3, y 0..10 joined to the half disc r 5 about (3, 5), so each
+/// straight side runs 3 and then tangent into the arc at x = 3. Its flat end's top edge is
+/// chamfered 3, so the chamfer's top edges on y = 0 and y = 10 end exactly where the
+/// straight sides meet the arc. There the arc's top edge, chamfered 0.75 next, ends at a
+/// vertex of four edges: the arc, the tangent seam down the side, the first chamfer's top
+/// edge and its edge on the side wall. The blend corner took the top face (its own rail's
+/// face) as the end face there, found the rail's end off the part, and the chamfer failed
+/// ("failure to calculate intersection of fillet surface with side face"). The end is
+/// square, on the plane x = 3. The closed form: the D, `360 + 150 pi`, less the first
+/// chamfer, `3 * 3 / 2 * 10`, less the second, its triangle of legs 0.75 revolved half way
+/// round about its centroid at radius 4.75 (Pappus): `0.75^2 / 2 * 4.75 * pi`.
+#[test]
+fn a_chamfer_on_an_arc_ends_square_on_a_chamfer_ending_at_its_tangent_point() {
+    let mut k = Kernel {
+        fixes: UpstreamFixes::all(),
+        ..Kernel::default()
+    };
+    let block = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 3.0, 10.0, 12.0).unwrap();
+    let disc = create_cylinder(&mut k, Point3::new(3.0, 5.0, 0.0), 5.0, 12.0).unwrap();
+    let back = create_box(&mut k, Point3::new(-3.0, -1.0, -1.0), 6.0, 12.0, 14.0).unwrap();
+    let half = boolean_difference(&mut k, disc, back).unwrap();
+    let mut b = boolean_union(&mut k, block, half).unwrap();
+    let flat_end = edge_near(&k, &b, Point3::new(0.0, 5.0, 12.0));
+    fillet_edges(&mut k, &mut b, &[flat_end], 3.0, 0, 1, 0.0).unwrap();
+    // the arc's top edge, in as many pieces as the half disc's seam leaves it
+    let h = 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let mut arc = vec![
+        edge_near(&k, &b, Point3::new(3.0 + h, 5.0 - h, 12.0)),
+        edge_near(&k, &b, Point3::new(3.0 + h, 5.0 + h, 12.0)),
+    ];
+    arc.dedup();
+    fillet_edges(&mut k, &mut b, &arc, 0.75, 0, 1, 0.0).unwrap();
+    let check = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
+    assert!(check.lines().is_empty(), "check_brep: {:?}", check.lines());
+    let want = 360.0 + 150.0 * PI - 45.0 - 0.75 * 0.75 / 2.0 * 4.75 * PI;
+    let got = volume(&k, &mut b);
+    assert!(
+        (got - want).abs() < 1e-3 * want,
+        "volume {got}, want {want}"
+    );
+}
