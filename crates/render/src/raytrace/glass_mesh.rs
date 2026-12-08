@@ -217,8 +217,89 @@ impl Task {
     pub(super) fn step(&mut self, scene: &ProductScene, options: &RaytraceOptions, work: &mut WorkBudget, cancel: &CancelToken) -> job::Result<()> {
         work.tick(cancel).map_err(super::image::error)?;
         match self.stage {
-            Stage::Index => self.step_index(scene, options)?,
-            Stage::Load => self.step_load(scene, options)?,
+            Stage::Index => {
+                if let Some(body) = scene.meshes.get(self.medium) {
+                    for (index, input) in options.dielectrics.iter().enumerate() {
+                        if input.body_index == self.medium {
+                            let region = self.regions.get_mut(index).ok_or_else(|| invalid("CPU glass primitive range"))?;
+                            region.primitive_begin = self.i;
+                            region.primitive_end = self.i.checked_add(body.mesh.triangles.len()).ok_or_else(memory)?;
+                            match input.boundary {
+                                // Path sheets use this task's charged planar/manifold proof.
+                                DielectricBoundary::ThinSheet => {}
+                                DielectricBoundary::ClosedBox => {
+                                    if !(12..=crate::raytrace::dielectric::MAX_BOX_TRIANGLES).contains(&body.mesh.triangles.len()) {
+                                        return Err(invalid("unsupported dielectric boundary tessellation"));
+                                    }
+                                }
+                                DielectricBoundary::ClosedMesh => {}
+                            }
+                        }
+                    }
+                    self.i = self.i.checked_add(body.mesh.triangles.len()).ok_or_else(memory)?;
+                    self.medium += 1;
+                } else {
+                    self.i = 0;
+                    self.medium = 0;
+                    self.stage = Stage::Load;
+                }
+            }
+            Stage::Load => {
+                let Some(input) = options.dielectrics.get(self.medium) else {
+                    self.i = 0;
+                    self.stage = if options.dielectrics.iter().any(|input| input.boundary == DielectricBoundary::ClosedBox) {
+                        Stage::BoxAxes
+                    } else {
+                        Stage::Edges
+                    };
+                    return Ok(());
+                };
+                let body =
+                    scene.meshes.get(input.body_index).filter(|b| b.name == input.body_name).ok_or_else(|| invalid("CPU glass target changed"))?;
+                let region = self.regions.get_mut(self.medium).ok_or_else(|| invalid("CPU glass region index"))?;
+                if self.triangle == 0 {
+                    region.begin = self.faces.len();
+                }
+                let Some(indices) = body.mesh.triangles.get(self.triangle) else {
+                    region.end = self.faces.len();
+                    if region.end == region.begin {
+                        return Err(invalid("CPU glass boundary has no triangles"));
+                    }
+                    self.medium += 1;
+                    self.triangle = 0;
+                    return Ok(());
+                };
+                let mut p = [Vec3::ZERO; 3];
+                for (v, index) in p.iter_mut().zip(indices) {
+                    *v = *body.mesh.positions.get(*index as usize).ok_or_else(|| invalid("CPU glass vertex index"))?;
+                }
+                crate::optical_boundary::predicate_domain(&p)?;
+                if super::Triangle::new(p).map_err(super::image::error)?.geometric_normal().is_none() {
+                    return Err(invalid("CPU glass boundary contains a degenerate triangle"));
+                }
+                region.bounds = region.bounds.include(super::Triangle::new(p).map_err(super::image::error)?.bounds());
+                if input.boundary == DielectricBoundary::ThinSheet
+                    && let Some(first) = self.faces.get(region.begin)
+                {
+                    if !same_plane(first.p, p) {
+                        return Err(invalid("CPU thin sheet must have one exact planar boundary"));
+                    }
+                    let drop = crate::optical_boundary::projection(first.p);
+                    let a = first.p.map(|p| crate::optical_boundary::project(p, drop));
+                    let b = p.map(|p| crate::optical_boundary::project(p, drop));
+                    let winding = robust::orient2d(b[0], b[1], b[2]);
+                    if winding == 0.0 || crate::optical_boundary::opposite(robust::orient2d(a[0], a[1], a[2]), winding) {
+                        return Err(invalid("CPU thin sheet triangles must have consistent winding"));
+                    }
+                }
+                if self.faces.len() == self.faces.capacity() {
+                    return Err(memory());
+                }
+                self.parents.push(self.faces.len());
+                self.ranks.push(0);
+                self.faces.push(Face { p, medium: self.medium });
+                self.triangle += 1;
+            }
             Stage::BoxAxes => self.step_box_axes(options)?,
             Stage::Edges => self.step_edges(options)?,
             Stage::Sort => self.step_sort()?,
@@ -230,7 +311,52 @@ impl Task {
             Stage::VertexLinks => self.step_vertex_links()?,
             Stage::ContactBuild => self.step_contact_build(cancel)?,
             Stage::Contact => self.step_contact(options, cancel)?,
-            Stage::Sources => self.step_sources(scene, options)?,
+            Stage::Sources => {
+                let Some(input) = options.dielectrics.get(self.medium) else {
+                    self.stage = Stage::Volume;
+                    self.medium = 0;
+                    self.vertex = 0;
+                    return Ok(());
+                };
+                let body = scene.meshes.get(input.body_index).ok_or_else(|| invalid("CPU glass source-contact body"))?;
+                let Some(indices) = body.mesh.triangles.get(self.triangle) else {
+                    self.medium += 1;
+                    self.triangle = 0;
+                    self.vertex = 0;
+                    return Ok(());
+                };
+                let mut p = [Vec3::ZERO; 3];
+                for (p, index) in p.iter_mut().zip(indices) {
+                    *p = *body.mesh.positions.get(*index as usize).ok_or_else(|| invalid("CPU glass source-contact vertex"))?;
+                }
+                let areas = options.area_lights.as_ref().map_or(0, Vec::len);
+                if let Some(light) = options.area_lights.as_ref().and_then(|lights| lights.get(self.vertex)) {
+                    let vector = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
+                    let c = vector(light.center_mm);
+                    let u = vector(light.edge_u_mm) * 0.5;
+                    let v = vector(light.edge_v_mm) * 0.5;
+                    let q = [c - u - v, c + u - v, c + u + v, c - u + v];
+                    crate::optical_boundary::predicate_domain(&q)?;
+                    if forbidden_contact(p, [q[0], q[1], q[2]], false) || forbidden_contact(p, [q[0], q[2], q[3]], false) {
+                        return Err(invalid("CPU glass cannot touch an analytic area emitter"));
+                    }
+                    self.vertex += 1;
+                } else if let Some(light) =
+                    self.vertex.checked_sub(areas).and_then(|at| options.punctual_lights.as_ref().and_then(|lights| lights.get(at)))
+                {
+                    let q = Vec3::new(light.position_mm[0], light.position_mm[1], light.position_mm[2]);
+                    crate::optical_boundary::predicate_domain(&[q])?;
+                    if crate::optical_boundary::side(p, q) == 0.0
+                        && crate::optical_boundary::in_triangle(p, q, crate::optical_boundary::projection(p))
+                    {
+                        return Err(invalid("CPU point or spot source lies on a glass boundary"));
+                    }
+                    self.vertex += 1;
+                } else {
+                    self.triangle += 1;
+                    self.vertex = 0;
+                }
+            }
             Stage::Volume => self.step_volume(options)?,
             Stage::Parents => self.step_parents(options)?,
             Stage::WindingA => self.step_winding(false)?,
