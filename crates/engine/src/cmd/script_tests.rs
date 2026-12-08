@@ -1209,4 +1209,22 @@ fn timeline_add_captures_persistent_face_and_edge_picks_when_omitted() {
     assert!(r3["error"].is_null(), "{r3}");
     let id = r3["feature"].as_u64().unwrap();
     assert_eq!(legacy.doc.feature(id).unwrap().face_names, vec![String::new()]);
+
+    // 4. Explicit `edge_names` with omitted `edge_refs` must not recapture current body bounds,
+    //    so a named edge whose recorded pick point sits outside the resized box still resolves.
+    let mut named_edge = Session::default();
+    run(&mut named_edge, "solid.box", json!({"length": 80, "width": 50, "height": 30, "body_name": "B"}));
+    run(&mut named_edge, "solid.fillet", json!({"edges": [[40, 0, 30]], "radius": 1, "body": "B", "name": "Round"}));
+    let edge_name = named_edge.doc.find_feature("Round").unwrap().edge_names[0].clone();
+
+    let mut shorter = Session::default();
+    run(&mut shorter, "solid.box", json!({"length": 80, "width": 50, "height": 10, "body_name": "B"}));
+    let r4 = run(
+        &mut shorter,
+        "timeline.add",
+        json!({"feature": {"type": "fillet", "name": "Round", "body": "B", "edges": [[40, 0, 30]], "edge_names": [edge_name], "radius": "1"}}),
+    );
+    assert!(r4["error"].is_null(), "explicit edge_names with omitted edge_refs must resolve on resized box: {r4}");
+    let round_id = r4["feature"].as_u64().unwrap();
+    assert!(shorter.doc.feature(round_id).unwrap().edge_refs.is_empty());
 }

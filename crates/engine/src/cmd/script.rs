@@ -192,8 +192,8 @@ fn recorded_feature(cmd: &str, raw: &Map<String, Value>) -> Result<Feature> {
 /// Any `face_names`, `edge_names`, or `edge_refs` explicitly present in the recorded step (and
 /// `plain_face_names: true`) are kept verbatim so exported scripts replay unchanged.
 fn capture_pick_names(s: &mut Session, step_raw: &Map<String, Value>, f: &mut Feature) {
-    let need_edge_refs = !step_raw.contains_key("edge_refs") && f.edge_refs.is_empty();
     let need_edge_names = !step_raw.contains_key("edge_names") && f.edge_names.is_empty();
+    let need_edge_refs = need_edge_names && !step_raw.contains_key("edge_refs") && f.edge_refs.is_empty();
     let need_face_names = !step_raw.contains_key("face_names") && !f.plain_face_names && f.face_names.is_empty() && !f.kind.face_points().is_empty();
     let has_edge_picks = match &f.kind {
         FeatureKind::Fillet { edges, .. }
@@ -286,9 +286,8 @@ fn capture_pick_names(s: &mut Session, step_raw: &Map<String, Value>, f: &mut Fe
             FeatureKind::Emboss { face: Some(face), .. } => st.body(&face.body).and_then(|body| {
                 let frame = face.body_frame(&s.doc, body).ok()?;
                 let inverse = solidcraft_doc::mat_inverse(&frame)?;
-                let comp_frame =
-                    if f.component == s.active_component { s.active_component_frame() } else { s.placed_document().component_transform(f.component) };
-                let at = solidcraft_doc::apply_point(&solidcraft_doc::mat_mul(&inverse, &comp_frame), face.at.0);
+                let author_frame = solidcraft_doc::EmbossFace::component_frame(&s.doc, f.component, &face.author_path).ok()?;
+                let at = solidcraft_doc::apply_point(&solidcraft_doc::mat_mul(&inverse, &author_frame), face.at.0);
                 let mut scoped = solidcraft_doc::ModelState::default();
                 scoped.bodies.push(body.clone());
                 Some(solidcraft_doc::naming::face_names_at(&scoped, &[at]))
