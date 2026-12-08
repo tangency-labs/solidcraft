@@ -1502,6 +1502,7 @@ fn unclean_exit(dir: &Path, build: &Build, journal: &Path) {
     let signature_command = doing.map(|c| if j.computing { format!("copy {c}") } else { c.to_string() });
     // A run that never got to drawing died while starting up: say at which step.
     let starting = j.phase.as_ref().filter(|(p, _)| p != RUNNING).map(|(p, ms)| (p.clone(), *ms));
+    let startup_signature = starting.as_ref().filter(|_| !j.computing);
     let during = match (&starting, doing) {
         (_, Some(c)) if j.computing => format!("while computing `{c}` beside the window"),
         (Some((p, ms)), _) => format!("during startup ({p}, {:.1} s after launch)", *ms as f64 / 1000.0),
@@ -1544,7 +1545,7 @@ fn unclean_exit(dir: &Path, build: &Build, journal: &Path) {
             (
                 format!("SolidCraft {was} (started {when}) crashed with {name} ({code}) in {at} {during}"),
                 format!("native exception in {at}"),
-                format!("{code} {short} {}", starting.as_ref().map_or(signature_command.as_deref().unwrap_or("idle"), |(p, _)| p.as_str())),
+                format!("{code} {short} {}", startup_signature.map_or(signature_command.as_deref().unwrap_or("idle"), |(p, _)| p.as_str())),
                 frames,
             )
         }
@@ -1554,7 +1555,7 @@ fn unclean_exit(dir: &Path, build: &Build, journal: &Path) {
                 (Some((p, _)), _) => format!("unclean exit during startup: {p}"),
                 (None, c) => format!("unclean exit in {}", c.unwrap_or("(between commands)")),
             },
-            match &starting {
+            match startup_signature {
                 Some((p, _)) => format!("startup: {p}"),
                 None => signature_command.unwrap_or_else(|| "idle".to_string()),
             },

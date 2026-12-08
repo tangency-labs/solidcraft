@@ -750,6 +750,7 @@ fn a_copy_keeps_its_command_if_the_live_journal_rebases() {
     let path = journal.path.clone().unwrap();
     let base = ComputeBase::Journal { generation: journal.generation, bytes: journal.bytes };
     journal.rebase(&json!({"file": "different.sc"}), 0, Some(99));
+    journal.record(&json!({"phase": "opening file", "ms": 50}));
     drop(journal);
 
     let record = |id| json!({"base":base,"commands":[],"running":{"command":id,"params":{"path":"private.sc"}}}).to_string();
@@ -760,6 +761,7 @@ fn a_copy_keeps_its_command_if_the_live_journal_rebases() {
     unclean_exit(&dir, &build(), &path);
     let (summary, report) = only_report(&dir);
     assert!(summary.message.contains("while computing `doc.open` beside the window"), "{}", summary.message);
+    assert_eq!(sig_of(&summary.id), Some(signature("unclean exit", "copy doc.open")));
     assert_eq!(report["command"], json!({"command":"doc.open"}));
     assert!(!summary.replayable);
     assert!(report.get("replay_path").is_none());
