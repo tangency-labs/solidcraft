@@ -194,6 +194,10 @@ pub struct SaveResult {
     /// Save notices shown in the desktop app, including an omitted model cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warnings: Option<Vec<String>>,
+    /// Saving to a new file: the component link check stopped at a link graph limit, as opening
+    /// the file will say. Also the last of `warnings`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_warning: Option<String>,
     /// A newer file: what could not be kept, one item each, when something could not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_kept: Option<Vec<String>>,

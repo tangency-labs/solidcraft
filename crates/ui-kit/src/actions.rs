@@ -200,8 +200,25 @@ fn icon_button_presentation(
     ink: Option<egui::Color32>,
     presentation: IconPresentation,
 ) -> Response {
+    let id = ui.make_persistent_id(("icon_button", icon, label));
+    icon_button_with_id(ui, id, rect, icon, label, ink, presentation)
+}
+
+pub(super) fn quiet_icon_button_with_id(ui: &mut Ui, id: egui::Id, rect: egui::Rect, icon: &str, label: &str) -> Response {
+    icon_button_with_id(ui, id, rect, icon, label, None, IconPresentation::Quiet)
+}
+
+fn icon_button_with_id(
+    ui: &mut Ui,
+    id: egui::Id,
+    rect: egui::Rect,
+    icon: &str,
+    label: &str,
+    ink: Option<egui::Color32>,
+    presentation: IconPresentation,
+) -> Response {
     let t = Tokens::get();
-    let response = ui.interact(rect, ui.make_persistent_id(("icon_button", icon, label)), egui::Sense::click());
+    let response = ui.interact(rect, id, egui::Sense::click());
     if response.clicked() {
         response.request_focus();
     }
@@ -390,6 +407,7 @@ pub(super) fn draw_footer(
     if !no_rule {
         t.secondary_hline(ui.painter(), band.x_range(), band.top(), t.dialog_rule);
     }
+    crate::container::remember_dialog_footer(ui, band);
     solidcraft_ui_registry::publish_rect("dialog:footer", band);
     solidcraft_ui_registry::publish_count("dialog:ok:enabled", f64::from(ok_enabled && ui.is_enabled()));
     let stacked = stacked_height.is_some();
@@ -789,6 +807,20 @@ pub fn button(ui: &mut Ui, label: impl Into<egui::WidgetText>, options: Button) 
     pointer_on_hover(ui, &response);
     let key = if matches!(options, Button::Enabled(_)) { solidcraft_ui_text::tr_label(&key) } else { &key };
     publish_button(ui, &response, key);
+    response
+}
+
+/// A named icon on the standard button, including its selected and disabled appearances.
+pub(crate) fn named_icon_button(ui: &mut Ui, label: &str, icon: &str, style: Button) -> Response {
+    let response = button(ui, super::fields::leading_icon_text(label), style);
+    let tone = match style {
+        Button::SmallSelected => ButtonTone::Selected,
+        Button::Primary => ButtonTone::Primary,
+        Button::DangerOutlined => ButtonTone::DangerOutlined,
+        _ => ButtonTone::Normal,
+    };
+    let ink = button_appearance(ui, Some(&response), tone).ink;
+    crate::icons::paint_ink(ui.painter(), super::fields::leading_icon_rect(ui, response.rect), icon, ink);
     response
 }
 

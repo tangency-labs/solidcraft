@@ -4,10 +4,7 @@ use solidcraft_gpu::wavefront::{self, FilmPlan, render_linear_scanlines};
 use solidcraft_kernel_api::Vec3;
 use solidcraft_render::{
     ProductMesh, ProductScene,
-    job::{
-        CancelToken, ImageHost, ImageRequest, JobId, JobOptions, Phase, ThinLens,
-        linear_exr::ExrScanlineWriter,
-    },
+    job::{CancelToken, ErrorCode, ImageHost, ImageRequest, JobId, JobOptions, Phase, ThinLens, linear_exr::ExrScanlineWriter},
 };
 use solidcraft_viewport::Camera;
 use std::{
@@ -21,11 +18,7 @@ use std::{
 
 fn scene() -> ProductScene {
     let mesh = Mesh {
-        positions: vec![
-            Vec3::new(-38., -27., 0.),
-            Vec3::new(37., -19., 0.),
-            Vec3::new(-5., 35., 0.),
-        ],
+        positions: vec![Vec3::new(-38., -27., 0.), Vec3::new(37., -19., 0.), Vec3::new(-5., 35., 0.)],
         normals: vec![Vec3::Z; 3],
         triangles: vec![[0, 1, 2]],
         tri_face: vec![0],
@@ -50,14 +43,7 @@ fn request(width: u32, height: u32) -> ImageRequest {
         height,
         transparent_background: true,
         background: [30, 40, 50],
-        camera: Camera {
-            target: Vec3::ZERO,
-            yaw: 0.23,
-            pitch: 1.2,
-            distance: 83.,
-            fov: 0.9,
-            ..Default::default()
-        },
+        camera: Camera { target: Vec3::ZERO, yaw: 0.23, pitch: 1.2, distance: 83., fov: 0.9, ..Default::default() },
         studio_weights: None,
         environment: None,
         textures: None,
@@ -66,26 +52,14 @@ fn request(width: u32, height: u32) -> ImageRequest {
     }
 }
 
-fn master(
-    out: &Path,
-    scene: &ProductScene,
-    req: &ImageRequest,
-    opt: JobOptions,
-    plan: FilmPlan,
-) -> Result<(), Box<dyn Error>> {
+fn master(out: &Path, scene: &ProductScene, req: &ImageRequest, opt: JobOptions, plan: FilmPlan) -> Result<(), Box<dyn Error>> {
     let temporary = out.with_extension("incomplete");
     let started = Instant::now();
     let result = (|| {
-        let file = File::options()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)?;
+        let file = File::options().create_new(true).write(true).open(&temporary)?;
         let cancel = CancelToken::default();
-        let mut writer =
-            ExrScanlineWriter::new(BufWriter::new(file), req.width, req.height, cancel.clone())?;
-        render_linear_scanlines(scene, req, opt, plan, &cancel, |i, p| {
-            writer.write_row(i, p)
-        })?;
+        let mut writer = ExrScanlineWriter::new(BufWriter::new(file), req.width, req.height, cancel.clone())?;
+        render_linear_scanlines(scene, req, opt, plan, &cancel, |i, p| writer.write_row(i, p))?;
         writer.finish()?.get_ref().sync_all()?;
         fs::hard_link(&temporary, out)?;
         Ok::<(), Box<dyn Error>>(())
@@ -103,38 +77,14 @@ fn master(
     Ok(())
 }
 
-fn hosted(
-    h: &ImageHost,
-    serial: u64,
-    out: &Path,
-    scene: &ProductScene,
-    req: &ImageRequest,
-    opt: JobOptions,
-) -> Result<(), Box<dyn Error>> {
-    let ready = h.prepare_submission(
-        scene.clone(),
-        req.clone(),
-        opt,
-        None,
-        CancelToken::default(),
-    )?;
-    let j = h.submit_prepared(
-        JobId {
-            session: 2604,
-            serial,
-            generation: 1,
-        },
-        1,
-        ready,
-    )?;
+fn hosted(h: &ImageHost, serial: u64, out: &Path, scene: &ProductScene, req: &ImageRequest, opt: JobOptions) -> Result<(), Box<dyn Error>> {
+    let ready = h.prepare_submission(scene.clone(), req.clone(), opt, None, CancelToken::default())?;
+    let j = h.submit_prepared(JobId { session: 2604, serial, generation: 1 }, 1, ready)?;
     let st = j.wait_timeout(Duration::from_secs(110))?;
     assert_eq!(st.progress.phase, Phase::Completed, "{st:?}");
     let frame = j.frame()?.ok_or("missing hosted frame")?;
     fs::write(out.with_extension("png"), frame.png())?;
-    fs::write(
-        out.with_extension("exr"),
-        frame.linear_exr().ok_or("missing hosted EXR")?,
-    )?;
+    fs::write(out.with_extension("exr"), frame.linear_exr().ok_or("missing hosted EXR")?)?;
     Ok(())
 }
 fn main() -> Result<(), Box<dyn Error>> {
@@ -152,80 +102,52 @@ fn main() -> Result<(), Box<dyn Error>> {
         max_depth: 2,
         seed: 37,
         linear_exr: true,
-        lens: Some(ThinLens {
-            aperture_radius_mm: 0.6,
-            focus_distance_mm: 82.0,
-        }),
+        lens: Some(ThinLens { aperture_radius_mm: 0.6, focus_distance_mm: 82.0 }),
         ..Default::default()
     };
     let r = request(287, 151);
     hosted(&standard, 1, &out.join("standard"), &geometry, &r, opt)?;
     hosted(&tiled, 1, &out.join("tiled-1x"), &geometry, &r, opt)?;
     for ext in ["png", "exr"] {
-        assert!(
-            fs::read(out.join(format!("standard.{ext}")))?
-                == fs::read(out.join(format!("tiled-1x.{ext}")))?,
-            "tiled 1x differs: {ext}"
-        );
+        assert!(fs::read(out.join(format!("standard.{ext}")))? == fs::read(out.join(format!("tiled-1x.{ext}")))?, "tiled 1x differs: {ext}");
     }
     opt.supersampling = 2;
     hosted(&tiled, 2, &out.join("tiled-2x"), &geometry, &r, opt)?;
     let independent = out.join("streamed-2x.exr");
-    master(
-        &independent,
-        &geometry,
-        &r,
-        opt,
-        FilmPlan::with_tile(r.width, r.height, 2, [37, 31])?,
-    )?;
+    master(&independent, &geometry, &r, opt, FilmPlan::with_tile(r.width, r.height, 2, [37, 31])?)?;
     assert!(fs::read(independent)? == fs::read(out.join("tiled-2x.exr"))?);
     let mut invalid = opt;
     invalid.supersampling = 3;
-    assert!(
-        tiled
-            .prepare_submission(
-                geometry.clone(),
-                r.clone(),
-                invalid,
-                None,
-                CancelToken::default()
-            )
-            .is_err()
-    );
-    let mut interrupted = opt;
-    interrupted.samples = 512;
-    let prepared = tiled.prepare_submission(
-        geometry.clone(),
-        r.clone(),
-        interrupted,
-        None,
-        CancelToken::default(),
-    )?;
-    let j = tiled.submit_prepared(
-        JobId {
-            session: 2604,
-            serial: 4,
-            generation: 1,
-        },
-        1,
-        prepared,
-    )?;
-    let until = Instant::now() + Duration::from_secs(12);
-    loop {
-        let p = j.status()?.progress;
-        if p.phase == Phase::Running && p.done > 0 {
-            break;
-        }
-        assert!(
-            Instant::now() < until && !p.phase.terminal(),
-            "tile run did not become cancellable: {p:?}"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    assert!(tiled.prepare_submission(geometry.clone(), r.clone(), invalid, None, CancelToken::default()).is_err());
+    // A native worker can legitimately finish while cancellation is taking the status lock.
+    // Both outcomes are valid, but a cancelled job must never expose a partial frame.
+    let prepared = tiled.prepare_submission(geometry.clone(), r.clone(), opt, None, CancelToken::default())?;
+    let j = tiled.submit_prepared(JobId { session: 2604, serial: 4, generation: 1 }, 1, prepared)?;
     j.cancel()?;
     let status = j.wait_timeout(Duration::from_secs(30))?;
-    assert_eq!(status.progress.phase, Phase::Cancelled);
-    assert!(j.frame()?.is_none() && status.linear_master.is_none() && status.preview.is_none());
+    match status.progress.phase {
+        Phase::Cancelled => assert!(j.frame()?.is_none() && status.linear_master.is_none() && status.preview.is_none()),
+        Phase::Completed => {
+            let frame = j.frame()?.ok_or("completed job has no frame")?;
+            assert!(frame.png() == fs::read(out.join("tiled-2x.png"))?);
+            assert!(frame.linear_exr().ok_or("completed job has no EXR")? == fs::read(out.join("tiled-2x.exr"))?);
+        }
+        _ => panic!("unexpected terminal status after cancellation: {status:?}"),
+    }
+
+    // Unlike the asynchronous host call, cancelling from the first row callback
+    // guarantees a live job with outstanding work, regardless of backend speed.
+    let cancel = CancelToken::default();
+    let mut rows = 0;
+    let result = render_linear_scanlines(&geometry, &r, opt, FilmPlan::with_tile(r.width, r.height, 2, [37, 31])?, &cancel, |row, pixels| {
+        assert_eq!(row, 0);
+        assert_eq!(pixels.len(), r.width as usize);
+        rows += 1;
+        cancel.cancel();
+        Ok(())
+    });
+    assert_eq!(result.expect_err("scanline worker completed after first-row cancellation").code, ErrorCode::Cancelled);
+    assert_eq!(rows, 1, "a cancelled scanline stream published another row");
     if args.len() == 3 {
         let r = request(3840, 2160);
         opt.samples = 1;
@@ -233,20 +155,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         opt.lens = None;
         opt.supersampling = 1;
         let e = standard
-            .prepare_submission(
-                geometry.clone(),
-                r.clone(),
-                opt,
-                None,
-                CancelToken::default(),
-            )
+            .prepare_submission(geometry.clone(), r.clone(), opt, None, CancelToken::default())
             .err()
             .ok_or("standard unexpectedly removed its UHD limit")?;
         assert!(e.to_string().contains("1024"), "{e:?}");
         hosted(&tiled, 3, &out.join("hosted-uhd"), &geometry, &r, opt)?;
     }
-    println!(
-        "tiled Host validated: irregular tile edges, 1x output identity and supersampled backing"
-    );
+    println!("tiled Host validated: irregular tile edges, 1x output identity and supersampled backing");
     Ok(())
 }

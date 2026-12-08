@@ -21,10 +21,7 @@ struct Basis {
 }
 fn vec(v: &Value) -> R<Vec3> {
     let [a, b, c]: [f64; 3] = serde_json::from_value(v.clone())?;
-    if [a, b, c]
-        .iter()
-        .any(|q| !q.is_finite() || q.abs() > 10_000.)
-    {
+    if [a, b, c].iter().any(|q| !q.is_finite() || q.abs() > 10_000.) {
         return Err("invalid stage vector".into());
     }
     Ok(Vec3::new(a, b, c))
@@ -64,25 +61,9 @@ impl Part {
         self.tri([p[0], p[2], p[3]]);
     }
     fn box_at(&mut self, p: Vec3, f: Basis, length: f64, width: f64, height: f64) {
-        let t = [
-            [-1., -1., -1.],
-            [1., -1., -1.],
-            [1., 1., -1.],
-            [-1., 1., -1.],
-            [-1., -1., 1.],
-            [1., -1., 1.],
-            [1., 1., 1.],
-            [-1., 1., 1.],
-        ]
-        .map(|[a, b, c]| f.offset(p, a * length * 0.5, b * width * 0.5, c * height * 0.5));
-        for face in [
-            [0, 3, 2, 1],
-            [4, 5, 6, 7],
-            [0, 1, 5, 4],
-            [1, 2, 6, 5],
-            [2, 3, 7, 6],
-            [3, 0, 4, 7],
-        ] {
+        let t = [[-1., -1., -1.], [1., -1., -1.], [1., 1., -1.], [-1., 1., -1.], [-1., -1., 1.], [1., -1., 1.], [1., 1., 1.], [-1., 1., 1.]]
+            .map(|[a, b, c]| f.offset(p, a * length * 0.5, b * width * 0.5, c * height * 0.5));
+        for face in [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]] {
             self.quad(face.map(|i| t[i]));
         }
     }
@@ -112,25 +93,15 @@ impl Part {
             mesh: Arc::new(self.0),
             color,
             opacity: 1.,
-            surface: Some(OpaqueSurface::new(
-                Vec3::new(a, b, c),
-                metal,
-                roughness,
-                1.52,
-            )?),
+            surface: Some(OpaqueSurface::new(Vec3::new(a, b, c), metal, roughness, 1.52)?),
             transmission: None,
             faces: Vec::new(),
         })
     }
 }
 pub fn scene(parts: Vec<ProductMesh>) -> ProductScene {
-    let bounds = parts
-        .iter()
-        .fold(Aabb3::EMPTY, |b, p| b.union(&p.mesh.bounds()));
-    ProductScene {
-        meshes: parts,
-        bounds,
-    }
+    let bounds = parts.iter().fold(Aabb3::EMPTY, |b, p| b.union(&p.mesh.bounds()));
+    ProductScene { meshes: parts, bounds }
 }
 pub fn translate(mut p: ProductMesh, by: Vec3) -> ProductMesh {
     if by != Vec3::ZERO {
@@ -140,14 +111,7 @@ pub fn translate(mut p: ProductMesh, by: Vec3) -> ProductMesh {
     }
     p
 }
-pub fn checkerboard(
-    cx: f64,
-    cy: f64,
-    z: f64,
-    side: f64,
-    nx: usize,
-    ny: usize,
-) -> R<Vec<ProductMesh>> {
+pub fn checkerboard(cx: f64, cy: f64, z: f64, side: f64, nx: usize, ny: usize) -> R<Vec<ProductMesh>> {
     if !side.is_finite() || side <= 0. || nx == 0 || ny == 0 || nx > 64 || ny > 64 {
         return Err("invalid studio checkerboard size".into());
     }
@@ -159,23 +123,11 @@ pub fn checkerboard(
         for i in 0..nx {
             let x = x0 + i as f64 * side;
             let y = y0 + j as f64 * side;
-            let p = if (i + j) % 2 == 0 {
-                &mut dark
-            } else {
-                &mut light
-            };
-            p.quad([
-                Vec3::new(x, y, z),
-                Vec3::new(x + side, y, z),
-                Vec3::new(x + side, y + side, z),
-                Vec3::new(x, y + side, z),
-            ]);
+            let p = if (i + j) % 2 == 0 { &mut dark } else { &mut light };
+            p.quad([Vec3::new(x, y, z), Vec3::new(x + side, y, z), Vec3::new(x + side, y + side, z), Vec3::new(x, y + side, z)]);
         }
     }
-    Ok(vec![
-        dark.finish("Studio floor graphite", [43, 47, 58], 0.88, 0.)?,
-        light.finish("Studio floor slate", [87, 96, 112], 0.88, 0.)?,
-    ])
+    Ok(vec![dark.finish("Studio floor graphite", [43, 47, 58], 0.88, 0.)?, light.finish("Studio floor slate", [87, 96, 112], 0.88, 0.)?])
 }
 
 #[derive(Clone, Copy)]
@@ -197,12 +149,7 @@ fn roadway(v: &Value) -> R<Vec<Road>> {
         if y.dot(z).abs() > 1e-4 {
             return Err("invalid road basis".into());
         }
-        path.push(Road {
-            p: vec(&q["position_mm"])?,
-            y,
-            z,
-            grounded: q["on_track"].as_bool().ok_or("missing road or gap flag")?,
-        });
+        path.push(Road { p: vec(&q["position_mm"])?, y, z, grounded: q["on_track"].as_bool().ok_or("missing road or gap flag")? });
     }
     Ok(path)
 }
@@ -231,10 +178,7 @@ fn track_chunk(parts: &mut Vec<ProductMesh>, chunk: Option<usize>, bins: [&mut P
         if part.0.triangles.is_empty() {
             continue;
         }
-        let name = chunk.map_or_else(
-            || label.to_string(),
-            |i| format!("{label} | interval {i:02}"),
-        );
+        let name = chunk.map_or_else(|| label.to_string(), |i| format!("{label} | interval {i:02}"));
         parts.push(part.finish(&name, color, roughness, metallic)?);
     }
     Ok(())
@@ -242,37 +186,25 @@ fn track_chunk(parts: &mut Vec<ProductMesh>, chunk: Option<usize>, bins: [&mut P
 
 fn track(v: &Value, support_floor: Option<f64>) -> R<(Vec<ProductMesh>, Aabb3)> {
     let data = roadway(v)?;
-    let width = v["track_width_mm"]
-        .as_f64()
-        .filter(|w| (45. ..=90.).contains(w))
-        .ok_or("invalid track width")?;
+    let width = v["track_width_mm"].as_f64().filter(|w| (45. ..=90.).contains(w)).ok_or("invalid track width")?;
     let mut road = Part::default();
     let mut rails = Part::default();
     let mut lines = Part::default();
     let mut truss = Part::default();
-    let floor = support_floor
-        .unwrap_or_else(|| data.iter().map(|p| p.p.z).fold(f64::INFINITY, f64::min) - 50.);
+    let floor = support_floor.unwrap_or_else(|| data.iter().map(|p| p.p.z).fold(f64::INFINITY, f64::min) - 50.);
     // The exported body starts just above the physical stage so its
     // stanchions neither protrude through it nor become coincident.
     if !floor.is_finite() {
         return Err("invalid support floor".into());
     }
-    let fixed = Basis {
-        x: Vec3::X,
-        y: Vec3::Y,
-        z: Vec3::Z,
-    };
+    let fixed = Basis { x: Vec3::X, y: Vec3::Y, z: Vec3::Z };
     let mut bounds = Aabb3::EMPTY;
     let mut parts = Vec::new();
     let split = support_floor.is_some();
     const CHUNK_POINTS: usize = 18;
     for i in 0..data.len() {
         if split && i != 0 && i % CHUNK_POINTS == 0 {
-            track_chunk(
-                &mut parts,
-                Some(i / CHUNK_POINTS - 1),
-                [&mut road, &mut rails, &mut lines, &mut truss],
-            )?;
+            track_chunk(&mut parts, Some(i / CHUNK_POINTS - 1), [&mut road, &mut rails, &mut lines, &mut truss])?;
         }
         let a = data[i];
         let b = data[(i + 1) % data.len()];
@@ -294,10 +226,7 @@ fn track(v: &Value, support_floor: Option<f64>) -> R<(Vec<ProductMesh>, Aabb3)> 
         if i % 7 < 3 {
             ribbon(&mut lines, a, b, -1.1, 1.1, 0.10);
         }
-        if i % 14 == 0
-            && a.z.z > 0.72
-            && a.p.z - floor > if support_floor.is_some() { 12. } else { 24. }
-        {
+        if i % 14 == 0 && a.z.z > 0.72 && a.p.z - floor > if support_floor.is_some() { 12. } else { 24. } {
             let top = at(a, 0., -3.);
             let foot = Vec3::new(top.x, top.y, floor);
             truss.beam(foot, top, 4., 7)?;
@@ -307,11 +236,7 @@ fn track(v: &Value, support_floor: Option<f64>) -> R<(Vec<ProductMesh>, Aabb3)> 
             truss.box_at(foot + Vec3::Z * 1.6, fixed, 13., 18., 3.2);
         }
     }
-    track_chunk(
-        &mut parts,
-        split.then_some((data.len() - 1) / CHUNK_POINTS),
-        [&mut road, &mut rails, &mut lines, &mut truss],
-    )?;
+    track_chunk(&mut parts, split.then_some((data.len() - 1) / CHUNK_POINTS), [&mut road, &mut rails, &mut lines, &mut truss])?;
     for p in &parts {
         bounds = bounds.union(&p.mesh.bounds());
     }
@@ -346,49 +271,19 @@ fn shell(m: &mut Part, p: Vec3, f: Basis, stations: &[(f64, [[f64; 2]; 8])]) {
     }
 }
 fn profile(w: f64, bottom: f64, top: f64) -> [[f64; 2]; 8] {
-    [
-        [-w * 0.78, bottom],
-        [-w, bottom + 1.5],
-        [-w, top - 3.],
-        [-w * 0.8, top],
-        [w * 0.8, top],
-        [w, top - 3.],
-        [w, bottom + 1.5],
-        [w * 0.78, bottom],
-    ]
+    [[-w * 0.78, bottom], [-w, bottom + 1.5], [-w, top - 3.], [-w * 0.8, top], [w * 0.8, top], [w, top - 3.], [w, bottom + 1.5], [w * 0.78, bottom]]
 }
-fn wheel(
-    tire: &mut Part,
-    rim: &mut Part,
-    tread: &mut Part,
-    p: Vec3,
-    f: Basis,
-    a: f64,
-    r: f64,
-    side: f64,
-) -> R<()> {
+fn wheel(tire: &mut Part, rim: &mut Part, tread: &mut Part, p: Vec3, f: Basis, a: f64, r: f64, side: f64) -> R<()> {
     let ring = |s: f64, rad: f64, k: usize, n: usize| {
         let angle = a + TAU * (k % n) as f64 / n as f64;
         f.offset(p, rad * angle.cos(), s, rad * angle.sin())
     };
-    let section = [
-        (-5., r * 0.74),
-        (-5.4, r * 0.91),
-        (-4.2, r),
-        (4.2, r),
-        (5.4, r * 0.91),
-        (5., r * 0.74),
-    ];
+    let section = [(-5., r * 0.74), (-5.4, r * 0.91), (-4.2, r), (4.2, r), (5.4, r * 0.91), (5., r * 0.74)];
     for j in 0..section.len() {
         let (s0, r0) = section[j];
         let (s1, r1) = section[(j + 1) % section.len()];
         for k in 0..32 {
-            tire.quad([
-                ring(s0, r0, k, 32),
-                ring(s1, r1, k, 32),
-                ring(s1, r1, k + 1, 32),
-                ring(s0, r0, k + 1, 32),
-            ]);
+            tire.quad([ring(s0, r0, k, 32), ring(s1, r1, k, 32), ring(s1, r1, k + 1, 32), ring(s0, r0, k + 1, 32)]);
         }
     }
     let hub = f.offset(p, 0., side * 5.25, 0.);
@@ -397,12 +292,7 @@ fn wheel(
         rim.beam(hub, ring(side * 5.05, r * 0.78, k, 6), 0.65, 5)?;
     }
     for k in (0..32).step_by(2) {
-        tread.quad([
-            ring(-4.5, r + 0.1, k, 32),
-            ring(4.5, r + 0.1, k, 32),
-            ring(4.5, r + 0.1, k + 1, 32),
-            ring(-4.5, r + 0.1, k + 1, 32),
-        ]);
+        tread.quad([ring(-4.5, r + 0.1, k, 32), ring(4.5, r + 0.1, k, 32), ring(4.5, r + 0.1, k + 1, 32), ring(-4.5, r + 0.1, k + 1, 32)]);
     }
     Ok(())
 }
@@ -412,20 +302,11 @@ fn car(v: &Value, index: usize) -> R<(Vec<ProductMesh>, Vec3, Basis)> {
         return Err("invalid car frame number".into());
     }
     let q = &frames[index];
-    let radius = v["wheel_radius_mm"]
-        .as_f64()
-        .filter(|x| (6. ..=17.).contains(x))
-        .ok_or("invalid wheel radius")?;
-    let ride = v["ride_height_mm"]
-        .as_f64()
-        .filter(|x| (10. ..=25.).contains(x))
-        .ok_or("invalid ride height")?;
+    let radius = v["wheel_radius_mm"].as_f64().filter(|x| (6. ..=17.).contains(x)).ok_or("invalid wheel radius")?;
+    let ride = v["ride_height_mm"].as_f64().filter(|x| (10. ..=25.).contains(x)).ok_or("invalid ride height")?;
     let p = vec(&q["position_mm"])?;
     let f = basis(vec(&q["forward"])?, vec(&q["up"])?)?;
-    let a = q["wheel_angle_rad"]
-        .as_f64()
-        .filter(|x| x.is_finite())
-        .ok_or("invalid rolling angle")?;
+    let a = q["wheel_angle_rad"].as_f64().filter(|x| x.is_finite()).ok_or("invalid rolling angle")?;
     let spring: [f64; 4] = serde_json::from_value(q["suspension_mm"].clone())?;
     if spring.iter().any(|x| !x.is_finite() || x.abs() > 12.) {
         return Err("invalid suspension travel".into());
@@ -457,12 +338,7 @@ fn car(v: &Value, index: usize) -> R<(Vec<ProductMesh>, Vec3, Basis)> {
         &mut window,
         p,
         f,
-        &[
-            (-24., profile(16., 13., 15.)),
-            (-12., profile(14., 12.5, 24.)),
-            (3., profile(13., 12., 23.)),
-            (16., profile(15., 10.5, 11.8)),
-        ],
+        &[(-24., profile(16., 13., 15.)), (-12., profile(14., 12.5, 24.)), (3., profile(13., 12., 23.)), (16., profile(15., 10.5, 11.8))],
     );
     shell_mesh.box_at(f.offset(p, -5., 0., 23.2), f, 12., 22., 1.8);
     shell_mesh.box_at(f.offset(p, -33., 0., 20.), f, 7., 41., 1.9);
@@ -471,21 +347,9 @@ fn car(v: &Value, index: usize) -> R<(Vec<ProductMesh>, Vec3, Basis)> {
         decals.box_at(f.offset(p, 20., side * 3.4, 11.45), f, 12., 1.3, 0.6);
         lamps.box_at(f.offset(p, 41., side * 9., 7.), f, 2.4, 7., 1.4);
     }
-    for (i, (x, y)) in [(25., 22.), (25., -22.), (-25., 22.), (-25., -22.)]
-        .into_iter()
-        .enumerate()
-    {
+    for (i, (x, y)) in [(25., 22.), (25., -22.), (-25., 22.), (-25., -22.)].into_iter().enumerate() {
         let p_wheel = f.offset(p, x, y, -ride + radius + spring[i]);
-        wheel(
-            &mut tire,
-            &mut rim,
-            &mut tread,
-            p_wheel,
-            f,
-            a,
-            radius,
-            y.signum(),
-        )?;
+        wheel(&mut tire, &mut rim, &mut tread, p_wheel, f, a, radius, y.signum())?;
         let upper = f.offset(p, x, y * 0.67, 5.25);
         let lower = f.offset(p, x, y * 0.84, -ride + radius + spring[i] + 1.0);
         springs.beam(upper, lower, 1.0, 7)?;
@@ -521,33 +385,16 @@ pub fn station(v: &Value, index: usize, overview: bool, backdrop: bool) -> R<Sta
     station_on_floor(v, index, overview, backdrop, None)
 }
 
-pub fn station_on_floor(
-    v: &Value,
-    index: usize,
-    overview: bool,
-    backdrop: bool,
-    floor: Option<f64>,
-) -> R<Stage> {
+pub fn station_on_floor(v: &Value, index: usize, overview: bool, backdrop: bool, floor: Option<f64>) -> R<Stage> {
     let (mut parts, bounds) = track(v, floor)?;
     let (car, p, f) = car(v, index)?;
     parts.extend(car);
     let center = (bounds.min + bounds.max) * 0.5;
     // Matte graphite/slate, beneath all modules, not a generated image backplate.
     if backdrop {
-        parts.extend(checkerboard(
-            center.x,
-            center.y,
-            bounds.min.z - 0.1,
-            90.,
-            28,
-            18,
-        )?);
+        parts.extend(checkerboard(center.x, center.y, bounds.min.z - 0.1, 90., 28, 18)?);
     }
-    let look = if overview {
-        center + Vec3::Z * 22.
-    } else {
-        p + f.x * 18.
-    };
+    let look = if overview { center + Vec3::Z * 22. } else { p + f.x * 18. };
     let camera = Camera {
         target: look,
         yaw: if overview { -0.33 } else { -0.58 },
@@ -558,12 +405,10 @@ pub fn station_on_floor(
     };
     let light_base = if overview { center } else { p };
     let [x, y, z] = [light_base.x, light_base.y, light_base.z];
-    let opts = serde_json::from_value(
-        json!({"samples":16,"max_depth":8,"seed":2036,"linear_exr":true,"tone_map":"aces_fitted",
-        "lighting":{"environment":[0.46,0.52,0.65],"area_lights":[
-            {"center":[x-145.,y-115.,z+280.],"u":[150.,0.,0.],"v":[0.,-85.,0.],"radiance":[5.0,4.6,4.0]},
-            {"center":[x+125.,y+170.,z+170.],"u":[108.,0.,0.],"v":[0.,-82.,0.],"radiance":[2.3,3.8,5.1]}
-        ]}}),
-    )?;
+    let opts = serde_json::from_value(json!({"samples":16,"max_depth":8,"seed":2036,"linear_exr":true,"tone_map":"aces_fitted",
+    "lighting":{"environment":[0.46,0.52,0.65],"area_lights":[
+        {"center":[x-145.,y-115.,z+280.],"u":[150.,0.,0.],"v":[0.,-85.,0.],"radiance":[5.0,4.6,4.0]},
+        {"center":[x+125.,y+170.,z+170.],"u":[108.,0.,0.],"v":[0.,-82.,0.],"radiance":[2.3,3.8,5.1]}
+    ]}}))?;
     Ok((scene(parts), camera, opts))
 }
