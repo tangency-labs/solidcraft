@@ -7071,47 +7071,12 @@ fn body_with_face_at(
 
 /// Whether no face of a body whose display mesh has the box `bounds` is within `tolerance` of `p`.
 ///
-/// `true` when `p` lies beyond the box ([`solidcraft_doc::ModelBody::mesh_bounds`]) by more than
-/// the tolerance on one axis. `false` (read every triangle) for a point, box or tolerance that
+/// `true` when `p` lies outside the box ([`solidcraft_doc::ModelBody::mesh_bounds`]) grown by
+/// the tolerance and a margin. `false` (read every triangle) for a point, box or tolerance that
 /// is not finite, an empty box and values past 1e60.
 ///
-/// Why a `true` is exact. `nearest_face` keeps the least distance `d = |q - p|` over the
-/// triangles, `q = closest_on_triangle(p, a, b, c)`, and the body is picked only when
-/// `d <= tolerance`. With `p` and the box finite and below 1e60, every `q` is either not finite
-/// or within `32 eps * scale` of the box (`eps = 2^-53`, `scale` the largest coordinate):
-/// - A corner that is not finite enters `q` only as itself or in a sum with a term that is not
-///   finite (`inf * 0` is NaN), so `d` is +inf or NaN, never within a finite tolerance. Any
-///   other `q` is a corner or an edge point of finite corners, as below.
-/// - Finite corners lie in `bounds` (the box holds every finite point of `mesh()`), and no dot
-///   product (<= 1.2e121) or product of two (< 2e243) overflows. `q` is then a corner; or
-///   `a + (b - a) t` on an edge with `t` in [0, 1] or NaN (`d1 >= 0 >= d3` give
-///   `d1 - d3 >= d1`, and the other two edges alike); or `a + ab v + ac w` inside, with
-///   `v = vb / den`, `w = vc / den`, `den = va + vb + vc`. Inside, `va`, `vb`, `vc >= 0`
-///   (below), so `v, w >= 0` and `v + w <= 1 + 4 eps`: a convex combination of the corners,
-///   up to rounding.
-/// - Inside means the six region tests failed. Rounding is monotone, so `vc > 0` gives
-///   `VC = d1 d4 - d3 d2 > 0` exactly and `VC >= 0` gives `vc >= 0` (`va`, `vb` alike), and a
-///   difference of floats has the sign of the exact one. Then, exactly:
-///   (A) `d1 > 0 | d2 > 0`, (B) `d3 < 0 | d4 > d3`, (C) `VC > 0 | d1 < 0 | d3 > 0`,
-///   (D) `d6 < 0 | d5 > d6`, (E) `VB > 0 | d2 < 0 | d6 > 0`, (F) `VA > 0 | d4 < d3 | d5 < d6`,
-///   with `(VA, VB, VC) = (d1, d3, d5) x (d2, d4, d6)`, so (I) `d1 VA + d3 VB + d5 VC = 0`
-///   and (J) `d2 VA + d4 VB + d6 VC = 0`. Swapping `b` and `c` (`d1-d2`, `d3-d6`, `d4-d5`) maps
-///   (A)-(F) onto themselves and `VC` onto `VB`, so `VC >= 0` gives `VB >= 0`.
-///   `VC < 0` fails. By (C), `d1 < 0` or `d3 > 0`. If `d1 < 0`: (A) `d2 > 0`; `d4 < d3` would
-///   give `d3 < 0` (B) and `VC > 0`, so `d4 >= d3`. If `d6 > 0`, (D) `d5 > d6`, so (F) `VA > 0`:
-///   with `d3 < 0` that needs `d4 < 0` and `VC > 0`; with `d4 > d3 >= 0`, `d5 d4 > d6 d3` and
-///   `VA < 0`. If `d6 <= 0`, (E) `VB > 0` so `d5 > 0`, (F) `VA > 0`, (I) `d3 VB > 0` so
-///   `d3 > 0`, `d4 > 0` and `VA < 0`. If `d1 >= 0` and `d3 > 0`: (B) `d4 > d3`, and `VC < 0`
-///   needs `d2 > 0`. If `d6 > 0`, (D) `d5 > d6` and `VA < 0`, against (F). If `d6 <= 0`, (E)
-///   `VB > 0`, (J) `VA < 0`, (F) `d5 < d6`, then `VB > 0` needs `d1 > d2` and `VC > 0`.
-///   `VA < 0` fails: by (F) and the swap, say `d4 < d3`, so (B) `d4 < d3 < 0`. `VC >= 0` or (A)
-///   gives `d2 > 0`; (J) then needs `d6 VC > 0`, so `d6 > 0`, (D) `d5 > d6`, and
-///   `VA = d5 |d4| - d6 |d3| > 0`.
-///
-/// So a gap beyond `reach` on one axis puts that coordinate of `q - p`, and with it `d`, beyond
-/// the tolerance: the margin, 1e-9 of the scale and of the tolerance (1e-100 against
-/// underflow), dwarfs the rounding of the gap, of `q` and of `d`. A body dropped here is one
-/// the scan drops too, so the bodies compared, their order and the tie-break are unchanged.
+/// The nearest point `nearest_face` measures each triangle to lies in its corners' box up to a
+/// few eps of the scale; the margin, 1e-9 of the scale and of the tolerance, dwarfs that rounding.
 fn out_of_pick_reach(bounds: &solidcraft_geom::Aabb3, p: Vec3, tolerance: f64) -> bool {
     const LARGEST: f64 = 1e60;
     if bounds.is_empty() || !tolerance.is_finite() || !p.is_finite() || !bounds.min.is_finite() || !bounds.max.is_finite() {
@@ -7122,8 +7087,7 @@ fn out_of_pick_reach(bounds: &solidcraft_geom::Aabb3, p: Vec3, tolerance: f64) -
         return false;
     }
     let reach = tolerance + (tolerance.abs() + scale) * 1e-9 + 1e-100;
-    let beyond = |lo: f64, hi: f64, x: f64| (lo - x).max(x - hi) > reach;
-    beyond(bounds.min.x, bounds.max.x, p.x) || beyond(bounds.min.y, bounds.max.y, p.y) || beyond(bounds.min.z, bounds.max.z, p.z)
+    !bounds.inflated(reach).contains(p)
 }
 
 #[cfg(test)]

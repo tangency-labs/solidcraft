@@ -302,7 +302,7 @@ fn no_nearest_point_of_a_triangle_lies_in_reach_of_a_point_said_out_of_reach() {
         let far = 10f64.powf(rng.range(-3.0, 1.0));
         let p = bounds.center() + rng.vec((bounds.diagonal() + 1e-9) * far);
         let q = closest_on_triangle(p, a, b, c);
-        // The point lies in the corners' box, up to rounding: what the proof rests on.
+        // The point lies in the corners' box, up to rounding: what `out_of_pick_reach` rests on.
         let scale = [a, b, c].iter().fold(0.0_f64, |m, v| m.max(v.x.abs()).max(v.y.abs()).max(v.z.abs()));
         // (NaN where two corners are one point: 0 / 0 on their edge.)
         assert!(!q.is_finite() || bounds.inflated(1e-13 * scale + 1e-300).contains(q), "{a:?} {b:?} {c:?} at {p:?}: {q:?}");
@@ -344,8 +344,8 @@ fn a_triangle_with_a_corner_that_is_not_finite_never_comes_in_reach() {
     assert!(skipped > 10_000, "only {skipped} skipped");
 }
 
-/// The sign lemma in `out_of_pick_reach`'s proof, on every six numbers in -3..=3: where the
-/// six region tests of `closest_on_triangle` all fail, no weight is negative.
+/// Why the nearest point inside a triangle lies in its corners' box, on every six numbers in
+/// -3..=3: where the six region tests of `closest_on_triangle` all fail, no weight is negative.
 #[test]
 fn the_interior_weights_are_never_negative() {
     let mut inside = 0;
