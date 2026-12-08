@@ -2482,7 +2482,7 @@ fn a_half_sphere_lune_is_the_half_on_its_loops_left() {
 }
 
 /// A parameter line on an open spline has the end span's derivatives at the corner, the
-/// partials combined along its direction (d1 = S_u u' + S_v v', d2 and d3 by the binomial
+/// partials combined along its direction (`d1 = S_u u' + S_v v'`, `d2` and `d3` by the binomial
 /// expansion); an interior knot is left to the caller, and an analytic surface has none.
 #[test]
 fn a_spline_parameter_line_has_its_end_span_derivatives_and_other_kinds_none() {
