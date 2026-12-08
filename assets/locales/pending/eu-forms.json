@@ -343,7 +343,7 @@
     "forms.selection.none": "Ez dago ezer hautatuta",
     "forms.selection.point_one": "puntu {count}",
     "forms.selection.points": "{count} puntu",
-    "forms.selection.separator": ",",
+    "forms.selection.separator": ", ",
     "forms.selection.summary": "Hautatuta: {items}",
     "forms.selection.surface_one": "gainazal {count}",
     "forms.selection.surfaces": "{count} gainazal",
