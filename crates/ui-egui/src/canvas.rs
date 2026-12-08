@@ -1870,17 +1870,16 @@ fn dropped(ctx: &egui::Context) -> Option<Pos2> {
 
 /// How near the navigation bar (px, edge to edge) a dropped value box docks to it (#25568).
 const DOCK_SNAP: f32 = 24.0;
-/// The gap between a docked value box and the navigation bar (px).
+/// The gap between a docked value box or command dialog and the navigation bar (px).
 const DOCK_GAP: f32 = 8.0;
 
-/// The side of the navigation bar the main value box is docked to (#25568), kept in the
-/// `value_box_dock` preference: every command's box opens there until it is dragged away.
+/// The side of the navigation bar a value box (#25568) or a command dialog is docked to. The
+/// value box's is kept in the `value_box_dock` preference, a dialog's per command in
+/// `dialog_dock`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BarDock {
     Left,
     Right,
-    /// Beside the bar on the view's side of it: above a bar at the bottom, below one at the top.
-    Inward,
 }
 
 impl BarDock {
@@ -1888,7 +1887,6 @@ impl BarDock {
         match s {
             "left" => Some(BarDock::Left),
             "right" => Some(BarDock::Right),
-            "inward" => Some(BarDock::Inward),
             _ => None,
         }
     }
@@ -1897,47 +1895,46 @@ impl BarDock {
         match dock {
             Some(BarDock::Left) => "left",
             Some(BarDock::Right) => "right",
-            Some(BarDock::Inward) => "inward",
             None => "",
         }
     }
 
-    /// The side a box dropped at `rect` docks to, when it was dropped within [`DOCK_SNAP`] of `bar`.
-    fn near(bar: egui::Rect, rect: egui::Rect) -> Option<BarDock> {
+    fn other(self) -> BarDock {
+        match self {
+            BarDock::Left => BarDock::Right,
+            BarDock::Right => BarDock::Left,
+        }
+    }
+
+    /// The side `rect` was dropped beside `bar` on: its edge facing the bar within `snap` of the
+    /// bar's end (a little over it too), and level with the bar give or take `snap`.
+    pub(crate) fn beside(bar: egui::Rect, rect: egui::Rect, snap: f32) -> Option<BarDock> {
         if !bar.is_positive() || !rect.is_finite() {
             return None;
         }
-        let dx = (bar.left() - rect.right()).max(rect.left() - bar.right()).max(0.0);
-        let dy = (bar.top() - rect.bottom()).max(rect.top() - bar.bottom()).max(0.0);
-        if dx.hypot(dy) > DOCK_SNAP {
-            return None;
-        }
-        Some(if rect.center().x < bar.left() {
-            BarDock::Left
-        } else if rect.center().x > bar.right() {
-            BarDock::Right
-        } else {
-            BarDock::Inward
-        })
+        let (side, gap) =
+            if rect.center().x < bar.center().x { (BarDock::Left, bar.left() - rect.right()) } else { (BarDock::Right, rect.left() - bar.right()) };
+        let level = rect.bottom() + snap >= bar.top() && rect.top() <= bar.bottom() + snap;
+        (gap.abs() <= snap && level).then_some(side)
+    }
+
+    /// The side a box dropped at `rect` docks to, when it was dropped beside `bar`.
+    fn near(bar: egui::Rect, rect: egui::Rect) -> Option<BarDock> {
+        BarDock::beside(bar, rect, DOCK_SNAP)
     }
 
     /// Where a box of `size` sits docked to `bar` on this side, inside `view`, with the point of
     /// it that faces the bar: a value that grows keeps that edge in place.
     fn place(self, bar: egui::Rect, size: egui::Vec2, view: egui::Rect) -> (egui::Rect, egui::Align2) {
-        let middle = bar.center().y - size.y / 2.0;
-        let (min, pivot) = match self {
-            BarDock::Left => (egui::pos2(bar.left() - DOCK_GAP - size.x, middle), egui::Align2::RIGHT_CENTER),
-            BarDock::Right => (egui::pos2(bar.right() + DOCK_GAP, middle), egui::Align2::LEFT_CENTER),
-            BarDock::Inward if bar.center().y < view.center().y => {
-                (egui::pos2(bar.center().x - size.x / 2.0, bar.bottom() + DOCK_GAP), egui::Align2::CENTER_TOP)
-            }
-            BarDock::Inward => (egui::pos2(bar.center().x - size.x / 2.0, bar.top() - DOCK_GAP - size.y), egui::Align2::CENTER_BOTTOM),
+        let (at, pivot) = match self {
+            BarDock::Left => (egui::pos2(bar.left() - DOCK_GAP, bar.center().y), egui::Align2::RIGHT_CENTER),
+            BarDock::Right => (egui::pos2(bar.right() + DOCK_GAP, bar.center().y), egui::Align2::LEFT_CENTER),
         };
-        (keep_in_view(egui::Rect::from_min_size(min, size), Some(view)), pivot)
+        (keep_in_view(pivot.anchor_size(at, size), Some(view)), pivot)
     }
 
-    /// The docked place: this side, or another one when this side would cover the bar (a bar in
-    /// a corner, a narrow view), the command window or the manipulator's handles. None: no side
+    /// The docked place: this side, or the other one when this side would cover the bar (a bar in
+    /// a corner, a narrow view), the command window or the manipulator's handles. None: neither
     /// is clear, and the box takes its usual place this frame.
     fn clear_place(self, bar: egui::Rect, size: egui::Vec2, view: egui::Rect, place: BoxPlace<'_>) -> Option<(egui::Rect, egui::Align2)> {
         let blocked = |r: egui::Rect| {
@@ -1946,7 +1943,7 @@ impl BarDock {
                 || place.handles.is_some_and(|h| r.intersects(h))
                 || place.handle_obstacles.iter().any(|h| r.intersects(*h))
         };
-        [self, BarDock::Left, BarDock::Right, BarDock::Inward].into_iter().map(|side| side.place(bar, size, view)).find(|(r, _)| !blocked(*r))
+        [self, self.other()].into_iter().map(|side| side.place(bar, size, view)).find(|(r, _)| !blocked(*r))
     }
 }
 
@@ -1982,7 +1979,7 @@ pub(crate) fn note_nav_bar(ctx: &egui::Context, rect: egui::Rect) {
 
 /// The navigation bar in `view` drawn this frame or the last (the latest), if any. The bar is
 /// drawn after the value boxes, so mostly the last frame's.
-fn nav_bar_in(ctx: &egui::Context, view: egui::Rect) -> Option<egui::Rect> {
+pub(crate) fn nav_bar_in(ctx: &egui::Context, view: egui::Rect) -> Option<egui::Rect> {
     let frame = ctx.cumulative_frame_nr();
     let bars = ctx.data(|d| d.get_temp::<Vec<(u64, egui::Rect)>>(box_dock_id().with(("bars", ctx.viewport_id())))).unwrap_or_default();
     bars.into_iter().rev().find(|(f, r)| f.saturating_add(1) >= frame && r.is_positive() && view.intersects(*r)).map(|(_, r)| r)
@@ -1990,32 +1987,23 @@ fn nav_bar_in(ctx: &egui::Context, view: egui::Rect) -> Option<egui::Rect> {
 
 /// How near the navigation bar (px, edge to edge) a command dialog dropped by its title docks
 /// beside it.
-const DIALOG_DOCK_SNAP: f32 = 32.0;
+pub(crate) const DIALOG_DOCK_SNAP: f32 = 32.0;
 
-/// The side of the navigation bar a command dialog dropped at `rect` docks to: beside it on the
-/// left or right, its near edge within [`DIALOG_DOCK_SNAP`] of the bar's end (a little over it
-/// too) and level with the bar. None: no bar, or not dropped beside it.
-pub(crate) fn dialog_bar_side(ctx: &egui::Context, view: egui::Rect, rect: egui::Rect) -> Option<BarDock> {
-    let bar = nav_bar_in(ctx, view)?;
-    let (side, gap) =
-        if rect.center().x < bar.center().x { (BarDock::Left, bar.left() - rect.right()) } else { (BarDock::Right, rect.left() - bar.right()) };
-    let level = rect.top() <= bar.center().y && rect.bottom() + DIALOG_DOCK_SNAP >= bar.center().y;
-    (rect.is_finite() && gap.abs() <= DIALOG_DOCK_SNAP && level).then_some(side)
-}
-
-/// The top-right corner of a command dialog of `size` docked to `side` of the navigation bar:
-/// beside the bar, its bottom level with the bar's, growing upward. The other side when this
-/// one has no room in `view`; None when neither has, or there is no bar.
-pub(crate) fn dialog_by_bar(ctx: &egui::Context, view: egui::Rect, side: BarDock, size: egui::Vec2) -> Option<egui::Pos2> {
-    let bar = nav_bar_in(ctx, view)?;
-    let other = if side == BarDock::Left { BarDock::Right } else { BarDock::Left };
-    [side, other].into_iter().find_map(|s| {
-        let right = match s {
-            BarDock::Left => bar.left() - DOCK_GAP,
-            BarDock::Right => bar.right() + DOCK_GAP + size.x,
-            BarDock::Inward => return None,
+/// Where a command dialog of `size` docked to `side` of `bar` sits: beside the bar, level with
+/// the bar's outer edge (its bottom for a bar at the bottom of `view`, its top for one at the
+/// top), growing away from it. The other side when this one has no room in `view`; None when
+/// neither has.
+pub(crate) fn dialog_by_bar(bar: egui::Rect, view: egui::Rect, side: BarDock, size: egui::Vec2) -> Option<egui::Rect> {
+    let top = bar.center().y < view.center().y;
+    [side, side.other()].into_iter().find_map(|s| {
+        let (x, pivot) = match (s, top) {
+            (BarDock::Left, false) => (bar.left() - DOCK_GAP, egui::Align2::RIGHT_BOTTOM),
+            (BarDock::Right, false) => (bar.right() + DOCK_GAP, egui::Align2::LEFT_BOTTOM),
+            (BarDock::Left, true) => (bar.left() - DOCK_GAP, egui::Align2::RIGHT_TOP),
+            (BarDock::Right, true) => (bar.right() + DOCK_GAP, egui::Align2::LEFT_TOP),
         };
-        (right - size.x >= view.left() && right <= view.right()).then(|| egui::pos2(right, (bar.bottom() - size.y).max(view.top())))
+        let r = pivot.anchor_size(egui::pos2(x, if top { bar.top() } else { bar.bottom() }), size);
+        (r.left() >= view.left() && r.right() <= view.right()).then_some(r)
     })
 }
 
@@ -4757,6 +4745,29 @@ mod tests {
         let dialog = left.expand(10.0);
         let (r, _) = BarDock::Left.clear_place(centred, size, view, BoxPlace { dialog: Some(dialog), ..Default::default() }).expect("a clear side");
         assert!(!r.intersects(dialog) && !r.intersects(centred), "{r:?}");
+    }
+
+    /// A dialog docked beside a bar at the bottom of the view sits level with its bottom and grows
+    /// upward; beside a bar at the top, level with its top, growing downward; without room on its
+    /// side it takes the other one, and with room on neither it is not docked.
+    #[test]
+    fn a_docked_dialog_sits_level_with_the_bars_outer_edge_on_a_side_with_room() {
+        let view = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1200.0, 800.0));
+        let size = egui::vec2(300.0, 400.0);
+        let bottom = egui::Rect::from_min_size(egui::pos2(400.0, 740.0), egui::vec2(400.0, 40.0));
+        let r = dialog_by_bar(bottom, view, BarDock::Left, size).unwrap();
+        assert_eq!((r.right(), r.bottom(), r.size()), (bottom.left() - DOCK_GAP, bottom.bottom(), size));
+        let r = dialog_by_bar(bottom, view, BarDock::Right, size).unwrap();
+        assert_eq!((r.left(), r.bottom()), (bottom.right() + DOCK_GAP, bottom.bottom()));
+        let top = egui::Rect::from_min_size(egui::pos2(400.0, 20.0), egui::vec2(400.0, 40.0));
+        let r = dialog_by_bar(top, view, BarDock::Left, size).unwrap();
+        assert_eq!((r.right(), r.top()), (top.left() - DOCK_GAP, top.top()));
+        let in_corner = egui::Rect::from_min_size(egui::pos2(100.0, 740.0), egui::vec2(400.0, 40.0));
+        let r = dialog_by_bar(in_corner, view, BarDock::Left, size).unwrap();
+        assert_eq!(r.left(), in_corner.right() + DOCK_GAP, "no room on the left: the right");
+        let narrow = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(700.0, 800.0));
+        assert!(dialog_by_bar(egui::Rect::from_min_size(egui::pos2(150.0, 740.0), egui::vec2(400.0, 40.0)), narrow, BarDock::Left, size).is_none());
+        assert_eq!(BarDock::from_pref("inward"), None, "only the bar's sides");
     }
 
     /// One frame in which `key` is pressed, with no frame of its own before or after it.

@@ -270,9 +270,18 @@ pub fn panel(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let side = crate::frame::Side::Right;
     let top = crate::shell::panel_top(app, viewport, viewport.bottom(), side);
-    let docked = egui::pos2(side.anchor_x(viewport), top);
+    let edge = egui::pos2(side.anchor_x(viewport), top);
     let moved = crate::frame::dock_offset(ctx, "sc_redefine");
     let drag_bounds = crate::shell::tool_drag_rect(app, viewport);
+    let by_bar = crate::dialogs::bar_docked(
+        app,
+        ctx,
+        "sketch.redefine",
+        egui::Id::unique("sc_redefine"),
+        drag_bounds,
+        egui::vec2(crate::frame::DIALOG_MIN_W, 200.0),
+    );
+    let docked = by_bar.map_or(edge, |(at, _)| at);
     let anchor = crate::frame::offset_anchor(docked, moved, drag_bounds, side);
     let frame = ui_kit::Panel::feature_frame(ctx, app.ui.layout, side);
     let spec = solidcraft_engine::find_command("sketch.redefine");
@@ -294,6 +303,11 @@ pub fn panel(app: &mut SolveApp, ctx: &egui::Context) {
         apply |= action == ui_kit::Action::Ok;
     });
     app.viewport.dialog_rect = response.filter(|_| painted).map(|r| r.response.rect);
+    crate::dialogs::settle_bar_docked(ctx, by_bar, moved, app.viewport.dialog_rect);
+    if let (Some(by), Some(rect)) = (crate::frame::dock_dropped(ctx, "sc_redefine"), app.viewport.dialog_rect) {
+        let offset = crate::frame::dock_offset(ctx, "sc_redefine");
+        crate::dialogs::bar_drop(app, ctx, ("sketch.redefine", "sc_redefine"), drag_bounds, rect.translate(by), offset, docked - edge);
+    }
     if let Some(rect) = app.viewport.dialog_rect {
         crate::scenario::publish_rect("dialog:outer", rect);
         crate::scenario::publish_rect("dialog:card", rect);

@@ -6599,21 +6599,62 @@ pub(crate) fn action_labels(kind: &Kind) -> (&'static str, &'static str) {
     }
 }
 
-/// A dialog dropped by its title at `dropped`: beside the navigation bar it docks there for this
-/// tool, and opens there next time; dropped away from it, it floats where it was dropped and the
-/// next opens at the view's edge. `docked`: how far from the view's edge its docked place was.
-fn dock_by_bar(app: &mut SolveApp, ctx: &egui::Context, (d, key): (&Dialog, &str), dropped: egui::Rect, docked: egui::Vec2) {
-    let tool = title_of(d);
-    let view = app.viewport.rect.unwrap_or_else(|| ctx.content_rect());
-    match crate::canvas::dialog_bar_side(ctx, view, dropped) {
+/// The key a tool dialog's place beside the navigation bar is kept under in `dialog_dock`: its
+/// command (`solid.extrude`), else its title.
+fn bar_dock_key(d: &Dialog) -> &'static str {
+    if press_pull_extrude(d) { "solid.press_pull" } else { d.command().unwrap_or(title_of(d)) }
+}
+
+/// A tool dialog docked beside the navigation bar: its anchor (top-right corner) there and the
+/// size it was placed for, the size it had when last drawn (`guess` before it ever was). None:
+/// the tool `key` is not docked, or there is no bar or no room in `bounds`.
+pub(crate) fn bar_docked(
+    app: &SolveApp,
+    ctx: &egui::Context,
+    key: &str,
+    window: egui::Id,
+    bounds: egui::Rect,
+    guess: egui::Vec2,
+) -> Option<(egui::Pos2, egui::Vec2)> {
+    let side = app.preferences.dialog_dock.get(key).and_then(|s| crate::canvas::BarDock::from_pref(s))?;
+    let bar = crate::canvas::nav_bar_in(ctx, bounds)?;
+    let size = ctx.memory(|m| m.area_rect(window)).map_or(guess, |r| r.size());
+    let r = crate::canvas::dialog_by_bar(bar, bounds, side, size)?;
+    Some((egui::pos2(r.right(), r.top().max(bounds.top())), size))
+}
+
+/// After a dialog docked beside the bar is drawn at `rect`: placed for another size (it grew or
+/// shrank, or opened for the first time), it is drawn again this frame at its new size, so its
+/// edge never leaves the bar's for a frame.
+pub(crate) fn settle_bar_docked(ctx: &egui::Context, placed: Option<(egui::Pos2, egui::Vec2)>, moved: egui::Vec2, rect: Option<egui::Rect>) {
+    if let (Some((_, size)), Some(rect)) = (placed, rect)
+        && moved == egui::Vec2::ZERO
+        && (rect.size() - size).abs().max_elem() > 0.5
+    {
+        ctx.request_discard("docked dialog resized");
+    }
+}
+
+/// A tool dialog dropped by its title at `dropped`: beside the navigation bar it docks there for
+/// its tool `key`, and opens there next time; dropped away from it, it floats where it was dropped
+/// and the next opens at the view's edge. With the bar hidden a drop keeps the docked side.
+/// `offset`: its drag offset now; `shift`: how far its docked place was from the view's edge.
+pub(crate) fn bar_drop(
+    app: &mut SolveApp,
+    ctx: &egui::Context,
+    (key, drag_key): (&str, &str),
+    bounds: egui::Rect,
+    dropped: egui::Rect,
+    offset: egui::Vec2,
+    shift: egui::Vec2,
+) {
+    let Some(bar) = crate::canvas::nav_bar_in(ctx, bounds) else { return };
+    match crate::canvas::BarDock::beside(bar, dropped, crate::canvas::DIALOG_DOCK_SNAP) {
         Some(side) => {
-            app.preferences.dialog_dock.insert(tool.to_owned(), crate::canvas::BarDock::pref(Some(side)).to_owned());
-            crate::frame::set_dock_offset(ctx, key, egui::Vec2::ZERO);
+            app.preferences.dialog_dock.insert(key.to_owned(), crate::canvas::BarDock::pref(Some(side)).to_owned());
+            crate::frame::set_dock_offset(ctx, drag_key, egui::Vec2::ZERO);
         }
-        None if app.preferences.dialog_dock.remove(tool).is_some() => {
-            let to = crate::frame::dock_offset_of(ctx, key, d.opened);
-            crate::frame::set_dock_offset(ctx, key, to + docked);
-        }
+        None if app.preferences.dialog_dock.remove(key).is_some() => crate::frame::set_dock_offset(ctx, drag_key, offset + shift),
         None => {}
     }
 }
@@ -6722,12 +6763,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // Endplate Connector's dialog ends above History (the shared bounds let a tool sheet cover it).
     let drag_bounds = if matches!(d.kind, Kind::EndPlate(_)) { crate::shell::bottom_readout_rect(app, drag_bounds) } else { drag_bounds };
     let window_id = egui::Id::unique(("sc_dialog", title_of(&d)));
-    // A dialog dropped beside the navigation bar opens there, for this tool, until dragged away.
-    let by_bar = app.preferences.dialog_dock.get(title_of(&d)).and_then(|s| crate::canvas::BarDock::from_pref(s)).and_then(|dock| {
-        let size = ctx.memory(|m| m.area_rect(window_id)).map_or(egui::vec2(card_width(&d), 300.0), |r| r.size());
-        crate::canvas::dialog_by_bar(ctx, drag_bounds, dock, size)
-    });
-    let docked = by_bar.unwrap_or(edge);
+    let dock_key = bar_dock_key(&d);
+    let by_bar = bar_docked(app, ctx, dock_key, window_id, drag_bounds, egui::vec2(card_width(&d), 300.0));
+    let docked = by_bar.map_or(edge, |(at, _)| at);
     let anchor = crate::frame::offset_anchor(docked, moved, drag_bounds, side);
     let mut keep = true;
     let mut ok = false;
@@ -6932,8 +6970,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             size.apply(ctx, resize, host.panel.width, host.panel.last_body_height(ctx), vp);
         }
         app.viewport.dialog_rect = response.filter(|_| painted).map(|r| r.response.rect);
+        settle_bar_docked(ctx, by_bar, moved, app.viewport.dialog_rect);
         if let (Some(by), Some(rect)) = (crate::frame::dock_dropped(ctx, drag_key), app.viewport.dialog_rect) {
-            dock_by_bar(app, ctx, (&d, drag_key), rect.translate(by), docked - edge);
+            let offset = crate::frame::dock_offset_of(ctx, drag_key, d.opened);
+            bar_drop(app, ctx, (dock_key, drag_key), drag_bounds, rect.translate(by), offset, docked - edge);
         }
         // OK and Cancel in the view's corner do what the dialog's own do (#6709).
         if app.issue_report.draft.is_none() {

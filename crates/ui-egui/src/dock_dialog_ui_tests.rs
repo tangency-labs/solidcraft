@@ -309,3 +309,71 @@ fn a_dialog_dropped_beside_the_navigation_bar_docks_there_for_its_tool() {
         assert!((next.min - rest.min).length() < 2.0, "{mode:?}: opens at the edge again: {rest:?} -> {next:?}");
     }
 }
+
+/// Drag the open dialog by its title so its top-left corner lands at `to`.
+fn drop_dialog_at(h: &mut crate::scenario::Harness, to: egui::Pos2) -> egui::Rect {
+    let from = h.app.viewport.dialog_rect.unwrap();
+    let title = crate::scenario::handle_at("dialog:title").unwrap();
+    let end = title + (to - from.min);
+    h.call("ui.drag", serde_json::json!({"x0":title.x,"y0":title.y,"x1":end.x,"y1":end.y,"steps":8}));
+    h.frames(10);
+    h.app.viewport.dialog_rect.unwrap()
+}
+
+/// A dialog docked beside the navigation bar that grows or shrinks (Hole's form changes with its
+/// type) keeps its bottom level with the bar's on the very frame it changes size.
+#[test]
+fn a_docked_dialog_stays_level_with_the_bar_as_it_grows_and_shrinks() {
+    use crate::scenario::Harness;
+    use serde_json::json;
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width":1600.0,"height":1000.0}));
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[10,10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.step(&json!({"start":"solid.hole"})).unwrap();
+    h.frames(8);
+    let rest = h.app.viewport.dialog_rect.unwrap();
+    let bar = crate::scenario::rect_of("nav:outer").expect("the navigation bar");
+    let docked = drop_dialog_at(&mut h, egui::pos2(bar.left() - rest.width() - 20.0, bar.bottom() - rest.height() - 10.0));
+    let level = |r: egui::Rect| (r.bottom() - bar.bottom()).abs() < 1.0 && (r.right() - (bar.left() - 8.0)).abs() < 1.0;
+    assert!(level(docked), "docked left of the bar {bar:?}: {docked:?}");
+    for tapped in [true, false, true] {
+        if let Some(crate::dialogs::Dialog { kind: crate::dialogs::Kind::Hole { kind, opts, .. }, .. }) = h.app.dialog.as_mut() {
+            *kind = usize::from(tapped);
+            opts.tapped = tapped;
+        }
+        h.frame();
+        let now = h.app.viewport.dialog_rect.unwrap();
+        assert!(level(now), "tapped={tapped}: level with the bar {bar:?} on the frame it resized: {now:?} (was {docked:?})");
+    }
+    assert_ne!(h.app.viewport.dialog_rect.unwrap().height(), docked.height(), "the form changed height");
+}
+
+/// Redefine Sketch's dialog docks beside the navigation bar like a tool's, and opens there again.
+#[test]
+fn redefine_sketch_docks_beside_the_navigation_bar() {
+    use crate::scenario::Harness;
+    use serde_json::json;
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width":1600.0,"height":1000.0}));
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[10,10],"p1":[30,20]})).unwrap();
+    h.app.finish_sketch();
+    h.settle();
+    let open = |h: &mut Harness| {
+        crate::browser::redefine_sketch(&mut h.app, sketch);
+        h.frames(8);
+        h.app.viewport.dialog_rect.unwrap()
+    };
+    let rest = open(&mut h);
+    let bar = crate::scenario::rect_of("nav:outer").expect("the navigation bar");
+    let docked = drop_dialog_at(&mut h, egui::pos2(bar.right() + 20.0, bar.bottom() - rest.height() - 10.0));
+    let level = |r: egui::Rect| (r.bottom() - bar.bottom()).abs() < 1.0 && (r.left() - (bar.right() + 8.0)).abs() < 1.0;
+    assert!(level(docked), "docked right of the bar {bar:?}: {docked:?}");
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(3);
+    assert!(h.app.tree.redefine.is_none());
+    let again = open(&mut h);
+    assert!(level(again), "opens docked again: {again:?}");
+}
