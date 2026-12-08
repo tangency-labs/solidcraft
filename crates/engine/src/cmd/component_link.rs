@@ -6207,7 +6207,8 @@ fn sync_names(s: &mut Session, comp: u64, feature: u64, source_name: &str, sourc
             continue;
         }
         let before = s.doc.clone();
-        match super::browser::rename_one(s, "component.relink", old, target) {
+        // Syncing a linked body's name doesn't move a body local history removed (#28147).
+        match super::browser::rename_one(s, "component.relink", old, target, false) {
             Ok(_) => s.refresh(),
             Err(e) => {
                 s.doc = before;
