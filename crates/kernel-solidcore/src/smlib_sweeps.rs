@@ -567,8 +567,8 @@ mod imp {
     /// on its edge in the start plane, or whose point in `inside` lies on it. Each point names
     /// the nearest edges or faces: one where SMLib split a curve or a wall lies on both.
     fn roles(body: &Body, start: &Plane, end: Option<&Plane>, edges: &[Seed], inside: &[Seed], rest_is_end: bool) -> Result<Vec<Role>> {
+        use solidcore_ops::eval_curve::ExactCurve;
         use solidcore_record::brep::{Curve as RecordCurve, Surface};
-        use solidcraft_kernel_services::brep::eval::CurveEval;
         let r = body.kernel_record();
         let size = body.size().max(1e-9);
         // A cap lies on its plane to the evaluation's precision. Sized to the body, that can exceed
@@ -605,7 +605,7 @@ mod imp {
             if start.height(a).abs() > reach || start.height(b).abs() > reach {
                 continue;
             }
-            let curve = CurveEval::new(e.parameters()).map_err(|err| KernelError::Failed(format!("extrude history: edge {i}: {err}")))?;
+            let curve = ExactCurve::read(e.parameters()).map_err(|err| KernelError::Failed(format!("extrude history: edge {i}: {err}")))?;
             let [t0, t1] = e.interval;
             let mid = curve.point(0.5 * (t0 + t1)).ok_or_else(|| KernelError::Failed(format!("extrude history: edge {i} has no middle")))?;
             if start.height(mid).abs() > reach {

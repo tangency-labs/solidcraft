@@ -523,6 +523,15 @@ fn each_status_gives_its_kind() {
         view_finding(7, &ViewState { view: 9, status: ViewStatus::Drawn, stats: None, why: None, label: None, hatches: Vec::new(), records: None })
             .is_none()
     );
+    // A table the sheet leaves out is a finding with its reason; one drawn with a remark is none.
+    let table = |drawn, failed, why: &str| TableState { table: 4, drawn, failed, why: Some(why.into()) };
+    for left_out in [table(false, true, "its parts list is gone"), table(false, false, "too many records")] {
+        let finding = table_finding(7, &left_out).unwrap();
+        assert_eq!((finding.kind, finding.object, finding.sheet), (FindingKind::Failed, object_of(CheckedKind::Table, 4), ids::encode(7)));
+        assert_eq!(Some(finding.why), left_out.why);
+    }
+    assert!(table_finding(7, &table(true, false, "two rows are hidden")).is_none());
+    assert!(!table_finding(7, &TableState { table: 4, drawn: false, failed: true, why: None }).unwrap().why.is_empty());
 }
 
 /// A note on the chamfer's edge is lost with it; a note on the sheet reads no model.
