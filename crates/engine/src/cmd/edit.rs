@@ -1950,7 +1950,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     // Names become ids before the fields are checked: `def.a.name` is read as `def.a.feature`.
-    resolve_feature_names(&mut set, &s.doc, cmd)?;
+    resolve_feature_names(&mut set, &s.doc, f.component, cmd)?;
     let set = &set;
     let mut v = before.clone();
     merge(&mut v, set, 0);
