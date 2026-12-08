@@ -689,9 +689,23 @@ impl Recheck {
         let (watched, design, ended, slot, against) = (progress.clone(), doc.clone(), on_end.clone(), done.clone(), saved);
         let rebuild = move || {
             solidcraft_io::vfs::install_checks();
-            let mut model = solidcraft_doc::Model::new();
-            model.set_validation(validation);
-            solidcraft_doc::progress::watch(watched.clone(), || model.evaluate_shared(&design));
+            // That build's results are kept up to the first feature this build may make otherwise
+            // (its kernel families' numbers differ, `SavedModel::up_to_first_changed`): only that
+            // feature and those after it are evaluated. Else the design is evaluated whole.
+            let taken = against
+                .as_ref()
+                .and_then(SavedModel::up_to_first_changed)
+                .and_then(|kept| solidcraft_doc::progress::watch(watched.clone(), || solidcraft_doc::Model::adopt(&design, &kept)).ok())
+                .filter(|model| model.validation() == validation && model.heals() == solidcraft_kernel::heals_tolerance_defects());
+            let model = match taken {
+                Some(model) => model,
+                None => {
+                    let mut model = solidcraft_doc::Model::new();
+                    model.set_validation(validation);
+                    solidcraft_doc::progress::watch(watched.clone(), || model.evaluate_shared(&design));
+                    model
+                }
+            };
             // A cancelled rebuild may have been cut short: it is never taken.
             let rebuilt = (!watched.is_cancelled()).then(|| {
                 let differs: Vec<(String, u64, String)> = differing(&shown, &model.state())
