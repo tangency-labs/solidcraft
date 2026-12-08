@@ -617,6 +617,12 @@ fn compute_constraint(app: &SolveApp, places: &[Vec<u64>]) -> MoveConstraint {
     let mut blocked: Vec<(&[u64], u64, String)> = Vec::new();
     for path in places {
         let Some(&occ_id) = path.last() else { continue };
+        // Move/Copy places a component on purpose, so a grounded one moves and stays grounded
+        // (`move_grounded`). Grounding stops drags and joints, not this dialog. A design's
+        // first component is grounded when it is made, so without this it could never move here.
+        if is_grounded(app, occ_id) && s.held_by_rigid_group(occ_id).is_none() {
+            continue;
+        }
         if let Err(err) = s.drag_group(path) {
             blocked.push((path.as_slice(), occ_id, err.to_string()));
         }
@@ -875,6 +881,9 @@ pub fn commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, Stri
                     "space": "world",
                     "capture": false,
                 });
+                if is_grounded(app, occurrence) {
+                    cmd_params["move_grounded"] = json!(true);
+                }
                 if let Some(ref matrix) = matrix {
                     cmd_params["matrix"] = json!(matrix);
                     cmd_params["tolerance"] = json!(1e-6);
@@ -901,6 +910,11 @@ pub fn commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, Stri
         out.push(("solid.move".to_string(), p));
     }
     Ok(out)
+}
+
+/// Whether the occurrence `id` is grounded.
+fn is_grounded(app: &SolveApp, id: u64) -> bool {
+    app.session.doc.occurrences.iter().any(|o| o.id == id && o.grounded)
 }
 
 /// Expand floating joint chains so moving or previewing any member carries its free connected group.
