@@ -15146,7 +15146,10 @@ fn an_older_patterns_copies_keep_their_names_by_place_for_a_later_pick() {
     let (names, centres) = ((*crate::naming::face_names(b)).clone(), crate::naming::face_centres(b).unwrap());
     let at = centres.iter().position(|c| (*c - copy2).length() < 0.2).expect("copy 2's round");
     let name = names[at].clone();
-    assert!(name.starts_with(&format!("F{pattern}:face:")), "copy 2's round is named by its place, as before: {name}");
+    // The name the one-by-one blends give copy 2's round on main: its place in the body. Blended
+    // together, the round is made earlier and would be `face:2`, so a design saved on main would
+    // pick another face.
+    assert_eq!(name, format!("F{pattern}:face:6"), "copy 2's round keeps the name by place main gives it");
     let unround = FeatureKind::DeleteFace { faces: vec![crate::FacePick(copy3)], body: None, heal: true, grow: false };
     let unround = doc.add_feature(unround, Some("Unround")).unwrap();
     doc.feature_mut(unround).unwrap().face_names = vec![name.clone()];
