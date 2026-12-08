@@ -717,10 +717,10 @@ fn a_butt_weld_round_two_tubes_whose_face_is_too_high_names_the_height_that_fits
 }
 
 #[test]
-fn a_built_weld_s_beads_are_bodies_of_the_final_state() {
-    // #15131: the tee's fillet weld is a body of the model after every feature, in the bead colour,
-    // named after the weld; a weld that does not build adds nothing, and an unchanged weld is
-    // not built again
+fn a_built_weld_s_beads_are_shown_apart_from_the_bodies() {
+    // #15131: the tee's fillet weld builds its bead after every feature, in the bead colour, named
+    // after the weld, for the Welds folder only: the model's state keeps the two parts. A weld
+    // that does not build has no bead, and an unchanged weld is not built again
     let features = tee(0.0, 60.0);
     let mut doc = crate::Document { features: serde_json::from_value(Value::Array(features)).unwrap(), ..crate::Document::default() };
     doc = crate::format::read(&doc.to_json()).unwrap();
@@ -728,37 +728,38 @@ fn a_built_weld_s_beads_are_bodies_of_the_final_state() {
     model.evaluate(&doc);
     let st = model.state();
     assert_eq!(st.bodies.len(), 2);
+    assert!(model.weld_beads().is_empty());
     let weld = fillet(&st, 0.0);
     doc.welds = vec![WeldRecord { id: 3, number: 1, label: None, settings: weld.clone(), symbol: None, symbol_place: None }];
     model.lay_weld_beads(&doc);
-    let welded = model.state();
-    assert_eq!(welded.bodies.len(), 3);
-    let bead = &welded.bodies[2];
+    // the state is the timeline's own: the bead is not a body of the model
+    assert!(std::sync::Arc::ptr_eq(&model.state(), &st));
+    let beads = model.weld_beads();
+    assert_eq!(beads.len(), 1);
+    let bead = &beads[0];
     assert_eq!((bead.name.as_str(), bead.feature), ("W1 bead", 3));
     assert_eq!(bead.body.color(), Some(crate::weld_beads::BEAD_COLOR));
     // the bead is the weld's own body: the builder's, as weld.status builds it
     let (_, built) = built(&weld, &st);
     let volume = |b: &solidcraft_kernel::Body| b.volume_at(1e-6).unwrap();
     assert!((volume(&bead.body) - volume(&built[0])).abs() < 1e-6 * volume(&built[0]));
-    // the timeline's own state is left as it was: no feature reads a bead
-    assert_eq!(model.results.last().unwrap().state.bodies.len(), 2);
-    // laid again on the same model and welds: the same state, nothing built
+    // laid again on the same model and welds: the same beads, nothing built
     model.lay_weld_beads(&doc);
-    assert!(std::sync::Arc::ptr_eq(&welded, &model.state()));
+    assert!(std::sync::Arc::ptr_eq(&beads, &model.weld_beads()));
     // evaluated again with the timeline unchanged: the weld's parts are the same, its bead kept
     model.evaluate(&doc);
-    let again = model.state();
-    assert_eq!(again.bodies[2].body.solid_id(), bead.body.solid_id());
+    assert_eq!(model.state().bodies.len(), 2);
+    assert_eq!(model.weld_beads()[0].body.solid_id(), bead.body.solid_id());
     // a label names the bead
     doc.welds[0].label = Some("Rail".into());
     model.lay_weld_beads(&doc);
-    assert_eq!(model.state().bodies[2].name, "Rail bead");
+    assert_eq!(model.weld_beads()[0].name, "Rail bead");
     // a weld too large for its joint builds nothing: no bead
     doc.welds[0].settings.size.insert("z".into(), 500.0);
     model.lay_weld_beads(&doc);
-    assert_eq!(model.state().bodies.len(), 2);
-    // no welds: the timeline's state itself
+    assert!(model.weld_beads().is_empty());
+    // no welds: no beads
     doc.welds.clear();
     model.lay_weld_beads(&doc);
-    assert!(std::sync::Arc::ptr_eq(&model.state(), &model.results.last().unwrap().state));
+    assert!(model.weld_beads().is_empty());
 }

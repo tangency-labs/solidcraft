@@ -3269,7 +3269,7 @@ pub struct Model {
     placement_local: bool,
     /// A failed sketch shown while it is edited ([`Model::hold_failed_sketch`]).
     held: Option<HeldSketch>,
-    /// The design's weld beads laid on the final state ([`Model::lay_weld_beads`]).
+    /// The design's weld beads, display only, built on the final state ([`Model::lay_weld_beads`]).
     beads: crate::weld_beads::Beads,
     /// The [`placement_digest`] each [`pose_only`] feature was last evaluated at, by feature id.
     /// Their fingerprints leave it out, so a pose change doesn't reach the features after them.
@@ -8527,14 +8527,9 @@ impl Model {
         self.results.iter().any(|r| r.unkept)
     }
 
-    /// The final model state, with the design's weld beads ([`Model::lay_weld_beads`]).
+    /// The final model state. The welds' beads are not in it: they are shown apart, in the
+    /// Welds folder ([`Model::weld_beads`]).
     pub fn state(&self) -> Arc<ModelState> {
-        let base = self.state_without_beads();
-        self.beads.shown_on(&base).unwrap_or(base)
-    }
-
-    /// The final model state without the weld beads: what the welds are built on.
-    pub(crate) fn state_without_beads(&self) -> Arc<ModelState> {
         let last = self.evaluated_state();
         match &self.held {
             Some(held) if Arc::ptr_eq(&held.base, &last) => held.shown.clone(),
@@ -8542,16 +8537,23 @@ impl Model {
         }
     }
 
-    /// Lays the beads of `doc`'s welds on the final state ([`crate::weld_beads`]): each weld built
-    /// where its picks' names find its parts. [`Model::evaluate`] does it; call it again when only
-    /// the welds changed and the timeline was not evaluated. A weld whose settings and parts did
-    /// not change is not built again.
+    /// Builds the beads of `doc`'s welds on the final state ([`crate::weld_beads`]): each weld
+    /// built where its picks' names find its parts. [`Model::evaluate`] does it; call it again
+    /// when only the welds changed and the timeline was not evaluated. A weld whose settings and
+    /// parts did not change is not built again.
     pub fn lay_weld_beads(&mut self, doc: &Document) {
         if self.shown_only {
             return;
         }
-        let base = self.state_without_beads();
+        let base = self.state();
         self.beads.lay(doc, &base);
+    }
+
+    /// The welds' beads on the final state, shown in the Welds folder: display only, not bodies
+    /// of the model. They are not in [`Model::state`], so mass properties and exports leave
+    /// them out. Empty until [`Model::lay_weld_beads`] has laid them on the current state.
+    pub fn weld_beads(&self) -> Arc<[ModelBody]> {
+        self.beads.on(&self.state()).unwrap_or_else(|| Arc::from([]))
     }
 
     /// The state after the last feature evaluated, without a failed sketch held for its editor.

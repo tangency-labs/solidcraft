@@ -1,17 +1,20 @@
-//! Weld beads as bodies of the model (#15131): each weld of the design is built where its picks'
+//! Weld beads in the Welds folder (#15131): each weld of the design is built where its picks'
 //! names find its parts ([`crate::weld_follow::follow_weld`], through the one builder,
-//! [`crate::weld_build::build_weld`]) and its beads are added to the model's final state after
-//! every feature, as a weldment's beads come after its members. So they are shown, measured,
-//! exported and drawn as the design's other bodies are.
+//! [`crate::weld_build::build_weld`]), on the model's final state after every feature.
+//!
+//! A bead is display only, for the Welds folder: it is not listed under Bodies and the model's
+//! state does not hold it, so mass properties, assembly mass and exports leave it out.
+//! Most of the time a weld needs no real body. Beads become bodies of the model only through
+//! "Convert welds to bodies" (not built yet, #24180 W78), when the user asks for it.
 //!
 //! - A bead is named after its weld: `W1 bead`, or the weld's label (`Rail weld bead`); a weld
 //!   built as several bodies gives `W1 bead`, `W1 bead (2)`… A name a body of the design already
-//!   has is never taken: the bead gets the next number.
+//!   has is never taken: the bead gets the next number, so a bead can keep its name as a body.
 //! - Its `feature` is the weld's id, which no feature has (welds and features draw their ids from
 //!   the one counter).
-//! - It is shown in [`BEAD_COLOR`] unless the design gives that body a look of its own.
-//! - Only the final state has them: no feature is evaluated on a bead, and a weld that does not
-//!   build (lost, failed, its part suppressed) adds nothing; `weld.status` says why.
+//! - It is shown in [`BEAD_COLOR`].
+//! - A weld that does not build (lost, failed, its part suppressed) has no bead; `weld.status`
+//!   says why.
 //! - A weld is built again only when its settings or one of the parts its picks name change; a
 //!   weld with a pick that names no part (a fixed point) is built again when any part changes.
 
@@ -24,14 +27,14 @@ use crate::weld::WeldRecord;
 use crate::weld_follow::{WeldStatus, follow_weld};
 use crate::{Document, ModelBody, ModelState};
 
-/// The colour a weld bead is shown and exported in when the design gives it no look of its own
-/// (sRGB, 0–1): a dark bronze, apart from the default grey of the parts.
+/// The colour a weld bead is shown in (sRGB, 0–1): a dark bronze, apart from the default grey of
+/// the parts.
 pub const BEAD_COLOR: [f32; 3] = [0.70, 0.45, 0.22];
 
-/// The beads laid on a model's final state, and each weld's beads as last built.
+/// The beads built on a model's final state, and each weld's beads as last built.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Beads {
-    /// The final state they were laid on, the welds they were laid for, and that state with them.
+    /// The final state they were built on, the welds they were built for, and the beads.
     laid: Option<Laid>,
     /// Each weld's beads by its id, with what they were built from.
     built: BTreeMap<u64, Built>,
@@ -41,7 +44,7 @@ pub(crate) struct Beads {
 struct Laid {
     base: Arc<ModelState>,
     welds: Vec<WeldRecord>,
-    shown: Arc<ModelState>,
+    beads: Arc<[ModelBody]>,
 }
 
 /// One weld's beads, none when it does not build, and the inputs they were built from: its
@@ -54,12 +57,12 @@ struct Built {
 }
 
 impl Beads {
-    /// `base` with the beads of `doc`'s welds, when they are laid on it.
-    pub(crate) fn shown_on(&self, base: &Arc<ModelState>) -> Option<Arc<ModelState>> {
-        self.laid.as_ref().filter(|l| Arc::ptr_eq(&l.base, base)).map(|l| l.shown.clone())
+    /// The beads of the welds on `base`, when they were built on it.
+    pub(crate) fn on(&self, base: &Arc<ModelState>) -> Option<Arc<[ModelBody]>> {
+        self.laid.as_ref().filter(|l| Arc::ptr_eq(&l.base, base)).map(|l| l.beads.clone())
     }
 
-    /// Lays the beads of `doc`'s welds on `base`, the model's final state. Nothing is built when
+    /// Builds the beads of `doc`'s welds on `base`, the model's final state. Nothing is built when
     /// the welds and the state are those of the last call; a weld whose settings and parts are
     /// unchanged keeps its beads.
     pub(crate) fn lay(&mut self, doc: &Document, base: &Arc<ModelState>) {
@@ -73,7 +76,7 @@ impl Beads {
         let _span = solidcraft_profile::span("doc", "weld beads");
         let parts: Vec<&ModelBody> = base.bodies.iter().collect();
         let mut taken: BTreeSet<String> = base.bodies.iter().map(|b| b.name.clone()).chain(base.reserved_body_names.iter().cloned()).collect();
-        let mut bodies = base.bodies.clone();
+        let mut shown = Vec::new();
         let mut built = BTreeMap::new();
         for record in &doc.welds {
             let read = parts_read(record, base);
@@ -86,13 +89,12 @@ impl Beads {
             for bead in beads.iter() {
                 let name = free_name(&stem, &taken);
                 taken.insert(name.clone());
-                bodies.push(ModelBody::new(name, bead.clone(), record.id));
+                shown.push(ModelBody::new(name, bead.clone(), record.id));
             }
             built.insert(record.id, Built { settings: record.settings.clone(), parts: read, beads });
         }
-        let shown = Arc::new(base.with_bodies(bodies));
         self.built = built;
-        self.laid = Some(Laid { base: base.clone(), welds: doc.welds.clone(), shown });
+        self.laid = Some(Laid { base: base.clone(), welds: doc.welds.clone(), beads: shown.into() });
     }
 }
 
