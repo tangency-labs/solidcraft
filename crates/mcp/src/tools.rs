@@ -61,9 +61,8 @@ fn expect_schema() -> Value {
 /// The `delta` argument of `execute` and `call_command`: what the command did, to check one step
 /// before the next (`crate::step_delta`). `step_mode`: the server adds it unless told not to.
 fn delta_schema(step_mode: bool) -> Value {
-    json!({
-        "type": "boolean",
-        "description": ["Add `delta`: what the command did to the design, measured before and after. {bodies: {added: [{name, closed, \
+    let description = [
+        "Add `delta`: what the command did to the design, measured before and after. {bodies: {added: [{name, closed, \
                         volume_mm3, area_mm2, faces, edges, bbox}], removed: [names], changed: [{name, and of each figure that moved its new \
                         value and change: volume_mm3 and volume_change_mm3, area_mm2 and area_change_mm2, faces and faces_change, edges and \
                         edges_change, bbox, closed}]}, total: {bodies, volume_mm3, volume_change_mm3}, valid, problems: [a body that no longer \
@@ -71,8 +70,12 @@ fn delta_schema(step_mode: bool) -> Value {
                         command's warning, note or notice and the measure's notes on the bodies it touched]}. A command that keeps no undo \
                         step (a read, a view change) gets none. Costs one measure and one timeline read before and after; bodies the \
                         command did not touch keep their measure, so on a design measured at the step before only new geometry is \
-                        measured (default ", default_word(step_mode), ")"].concat(),
-    })
+                        measured (default ",
+        default_word(step_mode),
+        ")",
+    ]
+    .concat();
+    json!({"type": "boolean", "description": description})
 }
 
 /// How a tool description gives the default of `delta`.
