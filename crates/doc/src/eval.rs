@@ -758,7 +758,7 @@ impl ModelBody {
                         return Some(reference.clone());
                     }
                     #[cfg(test)]
-                    plan_mesh_once_tests::count_evaluation();
+                    cost_tests::count_plan_mesh();
                     self.body.mesh_of(&plan).ok().map(Arc::new)
                 }
             })
@@ -1095,10 +1095,6 @@ impl ModelBody {
         edges.iter().map(|e| known.get(e).copied().flatten()).collect()
     }
 }
-
-#[cfg(test)]
-#[path = "eval_plan_mesh_once_tests.rs"]
-mod plan_mesh_once_tests;
 
 /// A solved sketch in the evaluated model.
 #[derive(Clone, Debug)]
