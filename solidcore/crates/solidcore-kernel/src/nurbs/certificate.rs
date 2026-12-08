@@ -499,10 +499,28 @@ fn across_seam(seg: Segment, seams: &[Option<[f64; 2]>; 2]) -> Option<Vec<Segmen
     None
 }
 
-/// `seg` cut where it crosses a knot line of the patches (`rects`, their rectangles) or a knot
-/// of `rail_knots`, the cut's crossing coordinate set to the knot itself (so a cut is not cut
+/// The knot lines of the patches (`rects`, their rectangles): each value once, the u lines,
+/// then the v lines, in order. A line is the end of the patch before it and the start of the
+/// one after it, and of every patch across the other direction: once each, a piece is cut
+/// once where it crosses it, not into points between cuts at the same line.
+fn knot_lines(rects: &[[f64; 4]]) -> [Vec<f64>; 2] {
+    let mut lines = [Vec::new(), Vec::new()];
+    for &[u0, u1, v0, v1] in rects {
+        let [us, vs] = &mut lines;
+        us.extend([u0, u1]);
+        vs.extend([v0, v1]);
+    }
+    for line in &mut lines {
+        line.sort_by(f64::total_cmp);
+        line.dedup();
+    }
+    lines
+}
+
+/// `seg` cut where it crosses a knot line of the patches (`lines`, [`knot_lines`]) or a knot of
+/// `rail_knots`, the cut's crossing coordinate set to the knot itself (so a cut is not cut
 /// again); `None` where it crosses none.
-fn cut(seg: Segment, rects: &[[f64; 4]], rail_knots: &[f64]) -> Option<Vec<Segment>> {
+fn cut(seg: Segment, lines: &[Vec<f64>; 2], rail_knots: &[f64]) -> Option<Vec<Segment>> {
     // each crossing: its fraction along the segment, and which coordinate is the knot
     let mut cuts: Vec<(f64, usize, f64)> = Vec::new();
     let mut cross = |x0: f64, x1: f64, knot: f64, which: usize| {
@@ -510,13 +528,12 @@ fn cut(seg: Segment, rects: &[[f64; 4]], rail_knots: &[f64]) -> Option<Vec<Segme
             cuts.push(((knot - x0) / (x1 - x0), which, knot));
         }
     };
-    for &[u0, u1, v0, v1] in rects {
-        for knot in [u0, u1] {
-            cross(seg.uv0.x, seg.uv1.x, knot, 0);
-        }
-        for knot in [v0, v1] {
-            cross(seg.uv0.y, seg.uv1.y, knot, 1);
-        }
+    let [us, vs] = lines;
+    for &knot in us {
+        cross(seg.uv0.x, seg.uv1.x, knot, 0);
+    }
+    for &knot in vs {
+        cross(seg.uv0.y, seg.uv1.y, knot, 1);
     }
     for &knot in rail_knots {
         cross(seg.t0, seg.t1, knot, 2);
@@ -562,8 +579,8 @@ fn cut(seg: Segment, rects: &[[f64; 4]], rail_knots: &[f64]) -> Option<Vec<Segme
 /// `rail_curve` (its spans about `p`, [`RailSpans::about`]) between the nodes `a` and `b`
 /// (module docs).
 /// A patch is translated about `p` only when a piece of the correspondence lies in it: a span
-/// meets a few of a surface's patches, and the pieces it bounds are the same bits as those of
-/// every patch translated ([`BezierPatches::pieces_about`] without a box).
+/// meets a few of a surface's patches, and each piece is the same bits as among every patch
+/// translated ([`BezierPatches::pieces_about`] without a box).
 /// The correspondence starts as the line between them (the short way across a closed
 /// surface's seam where they lie on either side of it); a piece whose bound is above `tol` is
 /// halved at the rail's middle parameter, its new node the rail's point there found on the
@@ -608,6 +625,7 @@ fn bound_reaching(
     // the patches translated about `p`, each on the first piece that lies in it
     let mut reached: BTreeMap<usize, Piece> = BTreeMap::new();
     let seams = seams(k, surf, &rects, k.tolerances.zone_tol_3d)?;
+    let lines = knot_lines(&rects);
     let bi = Binomials::new();
     let rail_knots = rail.knots();
     let mut worst = 0.0_f64;
@@ -630,7 +648,7 @@ fn bound_reaching(
             work.extend(parts);
             continue;
         }
-        if let Some(parts) = cut(seg, &rects, &rail_knots) {
+        if let Some(parts) = cut(seg, &lines, &rail_knots) {
             work.extend(parts);
             continue;
         }
@@ -2394,7 +2412,7 @@ mod halving_tests {
             t1: 1.0,
             depth: 0,
         };
-        let parts = cut(seg, &rects, &[]).unwrap();
+        let parts = cut(seg, &knot_lines(&rects), &[]).unwrap();
         let ends: Vec<f64> = parts.iter().map(|p| p.uv1.x).collect();
         assert_eq!(ends, [4.0 / 64.0, 5.0 / 64.0, 6.0 / 64.0, 7.0 / 64.0, 0.12]);
         assert_eq!(parts.first().unwrap().uv0.x, 0.055);
