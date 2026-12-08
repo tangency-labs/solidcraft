@@ -375,7 +375,7 @@ pub(in crate::cmd) struct SurfacePick {
     /// The face, as an index in the body.
     pub face: usize,
     /// The pick, in the body's own coordinates (millimetres).
-    pub point: solidcore_record::Vec3,
+    pub point: crate::doc::kernel::api::Vec3,
 }
 
 /// The curved face a `{face}` pick lies on, if any. Mirrors [`capture_impl`]'s search, but stops

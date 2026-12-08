@@ -81,7 +81,7 @@ impl crate::Document {
         let chart = crate::kernel::surface_chart::SurfaceChart::from_axes(record, face, axes.origin, axes.u_axis, axes.v_axis, TOLERANCE)
             .map_err(|error| crate::DocError::Invalid(format!("no chart on that face: {error}")))?;
         let origin = chart.point(0.0, 0.0).unwrap_or(pick);
-        let target = self.strong_face_target(body, face, solidcore_record::Vec3::new(origin[0], origin[1], origin[2]))?;
+        let target = self.strong_face_target(body, face, crate::kernel::api::Vec3::new(origin[0], origin[1], origin[2]))?;
         let surface =
             SurfaceRef { target, chart: SurfaceChart { origin: axes.origin, u_axis: axes.u_axis, v_axis: axes.v_axis, tolerance: TOLERANCE } };
         self.add_feature(crate::document::FeatureKind::SurfaceSketch { surface, sketch: solidcraft_sketch::Sketch::new() }, name)
@@ -189,7 +189,7 @@ mod tests {
     #[test]
     fn a_saved_chart_is_found_again_and_its_sketch_solves_in_it() {
         use crate::document::{FeatureKind, Operation};
-        use solidcore_record::Vec3;
+        use crate::kernel::api::Vec3;
 
         let mut doc = crate::Document::new("p");
         doc.add_feature(
@@ -232,8 +232,8 @@ mod tests {
 
         // A sketch on that wall solves in the chart and lifts to millimetres on the cylinder.
         let mut sketch = solidcraft_sketch::Sketch::new();
-        let a = sketch.add_point(solidcore_record::Vec2::new(0.0, 0.0), Some("a")).expect("a point");
-        let b = sketch.add_point(solidcore_record::Vec2::new(3.0, 1.0), Some("b")).expect("a point");
+        let a = sketch.add_point(crate::kernel::api::Vec2::new(0.0, 0.0), Some("a")).expect("a point");
+        let b = sketch.add_point(crate::kernel::api::Vec2::new(3.0, 1.0), Some("b")).expect("a point");
         sketch.add_line_pts(a, b, Some("l")).expect("a line");
         doc.add_feature(FeatureKind::SurfaceSketch { surface: saved, sketch }, None).expect("a surface sketch feature");
         let mut model = crate::Model::new();
