@@ -62,6 +62,7 @@ pub mod held;
 pub mod history;
 pub mod lines;
 pub mod look;
+pub mod measure;
 pub mod modelling;
 pub mod nets;
 pub mod picks;
@@ -101,6 +102,7 @@ pub use held::{
     HeldMorph, HeldPlane, HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology, RadiusLaw, StoredBody, Validity,
 };
 pub use lines::Lines;
+pub use measure::{BodyMeasure, MassMeasure, Measures, TopoCounts};
 pub use modelling::{
     Axis2, BoolOp, ChamferSide, DraftCorner, ExtrudeSides, FilletTurn, Modelling, OneCurve, Primitive, RevolveSides, SpaceSeg, SplitTool, SweptCurve,
     Taper, TrimKeep,
@@ -218,6 +220,9 @@ pub enum OpKind {
     /// Datum constructions: planes, axes and points from planes, lines, points, surfaces and
     /// edges ([`Datums`]).
     Datum,
+    /// Bodies measured: volume, area, centre, box, topology counts, inertia and reaches
+    /// ([`Measures`]).
+    Measure,
 }
 
 impl OpKind {
@@ -259,6 +264,7 @@ impl OpKind {
         OpKind::ControlNets,
         OpKind::Assemble,
         OpKind::Datum,
+        OpKind::Measure,
     ];
 
     /// The operation's stable name, as the support matrix and route files spell it.
@@ -300,6 +306,7 @@ impl OpKind {
             OpKind::ControlNets => "control_nets",
             OpKind::Assemble => "assemble",
             OpKind::Datum => "datum",
+            OpKind::Measure => "measure",
         }
     }
 
