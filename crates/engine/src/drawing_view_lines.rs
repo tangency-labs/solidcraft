@@ -371,11 +371,10 @@ pub fn paper_lines(lines: &Lines, object: u64, group: LineGroup) -> (Group, Vec<
     let strokes = |reference: bool, visibility: Visibility, width_mm: f64| {
         let pieces = lines.lines.iter().enumerate().filter(move |(_, line)| line.reference == reference);
         pieces.flat_map(move |(at, line)| {
-            let mut phase_mm = 0.0;
-            let mut previous_end: Option<Vec2> = None;
+            let mut phase = cad_geom::path::DashPhase::default();
             line.pieces.iter().filter_map(move |piece| {
                 if piece.visibility != visibility {
-                    previous_end = None;
+                    phase.reset();
                     return None;
                 }
                 let mut item = drawn(piece, width_mm)?;
@@ -384,22 +383,20 @@ pub fn paper_lines(lines: &Lines, object: u64, group: LineGroup) -> (Group, Vec<
                 if let Item::Stroke { path, closed, pattern: Some(pattern), .. } = &mut item {
                     // The finest shared paper grid may give two HLR seam endpoints
                     // the same printed cell. Carry phase only; keep both points as made.
-                    let connected = !*closed
-                        && previous_end.zip(path.first()).is_some_and(|(previous, first)| {
-                            let next = first.start();
-                            previous.dist(next) <= EPS
-                                || Grid::NANOMETRE.point(previous).ok().zip(Grid::NANOMETRE.point(next).ok()).is_some_and(|(a, b)| a == b)
+                    let ends = path.first().zip(path.last()).map(|(first, last)| [first.start(), last.end()]);
+                    if let Some(ends) = ends {
+                        let same_cell = phase.end().is_some_and(|previous| {
+                            Grid::NANOMETRE.point(previous).ok().zip(Grid::NANOMETRE.point(ends[0]).ok()).is_some_and(|(a, b)| a == b)
                         });
-                    if !connected {
-                        phase_mm = 0.0;
+                        // Invalid input keeps the original stroke for scene validation; it never
+                        // disappears merely because a phase cannot be carried to the next piece.
+                        pattern.phase_mm =
+                            phase.advance(ends, *closed, path.iter().map(Seg2::length), &pattern.lengths_mm, EPS, same_cell).unwrap_or(0.0);
+                    } else {
+                        phase.reset();
                     }
-                    pattern.phase_mm = phase_mm;
-                    let length: f64 = path.iter().map(Seg2::length).sum();
-                    let period: f64 = pattern.lengths_mm.iter().sum();
-                    phase_mm = (phase_mm + length).rem_euclid(period);
-                    previous_end = if *closed { None } else { path.last().map(Seg2::end) };
                 } else {
-                    previous_end = None;
+                    phase.reset();
                 }
                 Some((item, Some(at)))
             })
