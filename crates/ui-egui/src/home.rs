@@ -1769,6 +1769,26 @@ mod tests {
         std::fs::remove_file(png).unwrap();
     }
 
+    /// #28021: a recent STEP file that may need more memory than there is for it is not imported
+    /// at startup to draw its card; its card settles on the placeholder.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_recent_step_file_too_big_for_the_memory_is_not_imported_for_its_picture() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("solidcraft-too-big-{}-{nonce}.step", std::process::id()));
+        let key = path.to_string_lossy().into_owned();
+        let mut part = Session::default();
+        part.execute("solid.box", &serde_json::json!({"length":10,"width":20,"height":30})).unwrap();
+        part.execute("file.export", &serde_json::json!({"path":key})).unwrap();
+        let stop = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+        // As if the machine could spare 1 MB: the file is over it.
+        let (made, _, rebuilt) = solidcraft_kernel::step_with_memory_to_spare(1, || make_watched(&key, &stop));
+        assert_eq!(made, key);
+        assert!(rebuilt.is_none());
+        assert_eq!(stop.features().1, 0, "the file was imported for its picture");
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn portable_pictures_are_sent_before_any_cold_recent_is_built() {
