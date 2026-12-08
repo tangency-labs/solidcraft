@@ -751,6 +751,14 @@ impl core::fmt::Display for Site {
 /// blend of an edge of the caller's body.
 pub type Fit = solidcore_failure::Fit<TargetEdge>;
 
+/// What to do about a failure ([`solidcore_failure::Remedy`], [`Failure::remedy`]), naming
+/// the edges of the caller's body.
+pub type Remedy = solidcore_failure::Remedy<TargetEdge>;
+
+/// The part of the input to change ([`solidcore_failure::InputChange`]), naming the edges of
+/// the caller's body.
+pub type InputChange = solidcore_failure::InputChange<TargetEdge>;
+
 /// Where a [`Failure`] was built in solidcore's source (`#[track_caller]`): a diagnostic, so
 /// a reported defect can be traced without a debugger. It is compile-time data (file, line,
 /// column), so deterministic and wasm-safe; it is not part of what failed, so two failures
@@ -891,6 +899,20 @@ impl Failure {
     #[must_use]
     pub fn kind(&self) -> ErrorKind {
         self.reason.kind()
+    }
+
+    /// What to do about this failure ([`ErrorKind::remedy`]), derived and never stored. The
+    /// error that decides the failure's class decides its remedy too, with that error's own
+    /// fit: the deepest classed error in the chain of its causes, as for
+    /// [`SolidError::is_defect`] and [`SolidError::sized`], so a stage failure kept over a
+    /// refusal has the refusal's remedy. With no classed cause it is the remedy of the
+    /// failure's own kind and fit.
+    #[must_use]
+    pub fn remedy(&self) -> Option<Remedy> {
+        match self.cause.as_ref().and_then(SolidError::deciding) {
+            Some(cause) => cause.kind().remedy(cause.fit()),
+            None => self.kind().remedy(self.fit),
+        }
     }
 
     /// The entity a site not yet moved onto [`Failure::site`] names (see
@@ -1722,13 +1744,18 @@ impl SolidError {
     /// ([`blend::BlendFailure::is_phrase`]) is neither until its site is converted, whatever
     /// its status's kind; `None` when no error in the chain is classed.
     fn deciding_class(&self) -> Option<ErrorKind> {
+        self.deciding().map(Self::kind)
+    }
+
+    /// The error in this error's cause chain whose kind decides its class: the deepest classed
+    /// one, a blend phrase cause not counting ([`SolidError::is_defect`]).
+    fn deciding(&self) -> Option<&Self> {
         std::iter::successors(Some(self), |e| e.cause())
             .filter(|e| {
                 !e.blend_failure()
                     .is_some_and(blend::BlendFailure::is_phrase)
             })
-            .map(Self::kind)
-            .filter(|k| k.is_defect() || k.is_refusal())
+            .filter(|e| e.kind().is_defect() || e.kind().is_refusal())
             .last()
     }
 
