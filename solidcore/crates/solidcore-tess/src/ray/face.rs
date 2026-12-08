@@ -9,13 +9,20 @@ const MAX_TRIM_EDGES: usize = 4_096;
 type Result<T> = std::result::Result<T, FaceError>;
 type Rect = [[f64; 2]; 2];
 
+/// Why one face could not be prepared or proved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FaceError {
+    /// The face is not in the record, or its domain is not a finite rectangle.
     InvalidFace,
+    /// The face's surface has no chart the proof reads.
     UnsupportedSurface,
+    /// The face's spline is outside the proof's limits.
     UnsupportedSpline,
+    /// The face's trim does not close into loops the proof can classify.
     UnqualifiedTrim,
+    /// The face is larger than the proof's caps.
     GeometryBudget,
+    /// The proof stopped ([`ProofError`] says why).
     Proof(ProofError),
 }
 
@@ -35,12 +42,16 @@ impl From<SplineError> for FaceError {
     }
 }
 
+/// What a ray meets on one face.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FaceProof {
+    /// The ray does not meet the face's material in its interval.
     Miss,
     /// Raw face (u,v) and t in `origin + t * direction`.
     Unique {
+        /// The enclosure of the hit's (u, v).
         uv: Rect,
+        /// The enclosure of the hit's ray parameter.
         depth: [f64; 2],
     },
     /// At least two distinct certified material hits in different open spans.
@@ -49,6 +60,7 @@ pub enum FaceProof {
     Unresolved,
 }
 
+/// One face's chart and trim, ready to prove rays against.
 pub struct PreparedFace {
     surface: Sheet,
     trim: Trim,
@@ -68,6 +80,7 @@ impl PreparedFace {
         Ok(Self { surface, trim })
     }
 
+    /// Prove what `origin + t * direction` meets on the face for t in `ray_parameter`.
     pub fn prove(&self, origin: [f64; 3], direction: [f64; 3], ray_parameter: [f64; 2], work: &mut usize) -> Result<FaceProof> {
         let [u, v] = &self.surface.spans;
         let degree = self.surface.degree;

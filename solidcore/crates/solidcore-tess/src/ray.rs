@@ -12,34 +12,49 @@ use tensor::{Interval as I, spend};
 pub use face::{FaceError, FaceProof, PreparedFace};
 pub use tensor::ProofError;
 
+/// The most faces a [`Scene`] holds, the edited record's and its context's together.
 pub const MAX_FACES: usize = 8_192;
+/// The most context records a [`Scene`] holds beside the edited one.
 pub const MAX_CONTEXT: usize = 64;
 
+/// What a ray meets first in a [`Scene`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Front<Owner> {
+    /// No face of the scene meets the ray in its interval.
     Miss,
     /// The depth encloses the nearest hit of the proven owner. This can cover
     /// several native patches and does not identify a single native hit point.
     Hit {
+        /// The owner of the faces hit.
         owner: Owner,
+        /// The enclosure of the hit's ray parameter.
         depth: [f64; 2],
     },
     /// The front native material has no qualified logical owner.
     Foreign {
+        /// The enclosure of the hit's ray parameter.
         depth: [f64; 2],
     },
     /// The front material belongs to one of the retained context records.
     Occluded {
+        /// The enclosure of the hit's ray parameter.
         depth: [f64; 2],
     },
+    /// A face might be hit first but no proof settled which.
     Unresolved,
 }
 
+/// Why a [`Scene`] could not be prepared or a ray could not be answered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrontError {
+    /// The ray's origin, direction or interval is not finite, or the interval is empty or
+    /// starts behind the origin.
     InvalidRay,
+    /// The owners do not match the edited record's faces one to one.
     InvalidOwnerMap,
+    /// The scene has more faces or context records than its caps allow.
     GeometryBudget,
+    /// A face's proof stopped ([`ProofError`] says why).
     Proof(ProofError),
 }
 
