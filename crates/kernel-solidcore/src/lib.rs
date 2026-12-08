@@ -202,6 +202,7 @@ mod ray_pick;
 pub mod record;
 #[cfg(test)]
 mod record_eval_tests;
+pub mod record_geometry;
 mod repair;
 pub mod route;
 #[cfg(test)]
@@ -358,6 +359,8 @@ pub use build::PathSeg;
 pub use build::canonical_revolve_axis;
 pub use build::level_on_plane;
 pub use build::offset_loop;
+pub use build::path_nearest;
+pub use build::path_plane_normal;
 pub use build::path_polyline;
 pub use build::planar_face_record;
 pub use build::plane_gap;
@@ -681,9 +684,11 @@ pub use step_out::PmiDatumRef;
 pub use step_out::PmiDimension;
 pub use step_out::PmiEdge;
 pub use step_out::PmiFace;
+pub use step_out::PmiFit;
 pub use step_out::PmiItem;
 pub use step_out::PmiMaterial;
 pub use step_out::PmiMeasured;
+pub use step_out::PmiQualifier;
 pub use step_out::PmiSize;
 pub use step_out::PmiTolerance;
 pub use step_out::PmiToleranceKind;
