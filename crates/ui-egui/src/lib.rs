@@ -1213,6 +1213,9 @@ pub struct SolveApp {
     /// The operations under way, in the view's corner ([`operations`]).
     pub operations: operations::Panel,
     pub synthetic: Vec<egui::Event>,
+    /// The window's time and the time egui was given in the last frame that took queued input
+    /// ([`SolveApp::synthetic_input`]); none between bursts.
+    synthetic_clock: Option<(f64, f64)>,
     /// Whether this frame's control-channel input began a primary gesture.
     synthetic_primary_press: bool,
     /// The modifiers of the synthetic press in progress (a Ctrl-drag keeps Ctrl while it moves).
@@ -1568,6 +1571,7 @@ impl SolveApp {
             portable_prefs: std::sync::Mutex::new(None),
             operations: operations::Panel::default(),
             synthetic: Vec::new(),
+            synthetic_clock: None,
             synthetic_primary_press: false,
             synthetic_mods: egui::Modifiers::default(),
             held_click: Vec::new(),
@@ -5607,10 +5611,21 @@ impl SolveApp {
     fn synthetic_input(&mut self, raw: &mut egui::RawInput) {
         self.synthetic_primary_press = false;
         if self.synthetic.is_empty() {
+            self.synthetic_clock = None;
             return;
         }
+        // Queued input keeps a clock of its own: a frame that takes it comes at most one 60 Hz step
+        // after the last frame that did, as a window drawing at 60 Hz sees it. So a slow window (safe
+        // graphics) can't spread a click past egui's click time, or a double-click's second click past
+        // its double-click delay. The clock never runs ahead of the window's, so time never goes back.
+        if let Some(window) = raw.time {
+            let given =
+                self.synthetic_clock.map_or(window, |(last_window, last_given)| last_given + (window - last_window).clamp(0.0, SYNTHETIC_STEP));
+            raw.time = Some(given);
+            self.synthetic_clock = Some((window, given));
+        }
         // Text and modifier prefixes may precede a pointer event. Never drain past that event.
-        let mut n = self
+        let n = self
             .synthetic
             .iter()
             .position(|e| {
@@ -5624,11 +5639,6 @@ impl SolveApp {
                 )
             })
             .map_or(self.synthetic.len(), |i| i + 1);
-        // A double-click goes in whole: egui counts its second click only within its delay of the
-        // first, and a slow window (safe graphics) taking a frame per click let that delay pass.
-        if self.synthetic.get(n - 1..n + 3).is_some_and(is_double_click) {
-            n += 3;
-        }
         let follow = self.ui.agent_cursor.show;
         for event in self.synthetic.drain(..n) {
             // The agent cursor shows the agent's own pointer input too, not only its commands.
@@ -6239,14 +6249,8 @@ fn finite_input(raw: &mut egui::RawInput) {
     });
 }
 
-/// `ui.click`'s double-click as it queues it: press, release, press, release of one button at one spot.
-fn is_double_click(events: &[egui::Event]) -> bool {
-    let Some(&egui::Event::PointerButton { pos, button, .. }) = events.first() else { return false };
-    events.len() == 4
-        && events.iter().zip([true, false, true, false]).all(|(event, down)| {
-            matches!(event, egui::Event::PointerButton { pos: p, button: b, pressed, .. } if *p == pos && *b == button && *pressed == down)
-        })
-}
+/// How far apart two frames of queued input are at most, in seconds: one frame at 60 Hz.
+const SYNTHETIC_STEP: f64 = 1.0 / 60.0;
 
 /// After a sketch Move that let go of constraints tying the moved geometry to what stays (a
 /// corner on the origin; #2980): the status line names them, and its Undo button undoes the move.
