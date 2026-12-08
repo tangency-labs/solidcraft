@@ -6147,11 +6147,12 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
     if let Ok(target) = sketch_store::target(s, p, cmd)
         && let Ok(sk) = sketch_store::read(&s.doc, target)
     {
+        let cut = sk.cut_sources();
         let sources: Vec<String> = sk
             .curves
             .iter()
             .enumerate()
-            .filter(|(i, c)| sk.cut_source_of(*i) && !ids.contains(&c.id))
+            .filter(|(i, c)| cut.get(*i).copied().unwrap_or(false) && !ids.contains(&c.id))
             .filter(|(_, c)| sk.curves.iter().filter(|q| q.cut_from.as_deref() == Some(c.id.as_str())).all(|q| ids.contains(&q.id)))
             .map(|(_, c)| c.id.clone())
             .collect();

@@ -1085,6 +1085,7 @@ fn a_live_trimmed_edge_undoes_reloads_and_breaks_free() {
     let undo = s.undo.len();
     let r = run(&mut s, "sketch.trim", json!({"curve": bottom, "at": [5, 0]}));
     let piece = r["result"]["trimmed"].as_str().unwrap().to_string();
+    let after = s.doc.to_json();
     assert_eq!(s.undo.len(), undo + 1, "one undo step");
     // Save and reload: the piece still names its source, and the source stays hidden.
     let mut reloaded = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
@@ -1098,6 +1099,10 @@ fn a_live_trimmed_edge_undoes_reloads_and_breaks_free() {
     // Undo puts the edge back whole.
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc.to_json(), before);
+    // Redo makes the same cut again, in one step.
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.to_json(), after);
+    run(&mut s, "edit.undo", json!({}));
     run(&mut s, "sketch.trim", json!({"curve": bottom, "at": [5, 0]}));
     // Deleting the only piece takes the hidden source with it, and the link stays for the rest.
     run(&mut s, "sketch.delete", json!({"entities": [piece]}));
@@ -1112,6 +1117,161 @@ fn a_live_trimmed_edge_undoes_reloads_and_breaks_free() {
     assert!(sk.curves.iter().all(|c| c.link.is_none() && c.cut_from.is_none()), "plain geometry now");
     assert!(sk.curve_index(&bottom).is_none(), "the hidden source is gone");
     assert!(sk.curve_index(&piece).is_some(), "the piece stays where it was");
+}
+
+/// The ids of the curves cut from `source` (#8979), in sketch order.
+fn pieces_of(sk: &solidcraft_sketch::Sketch, source: &str) -> Vec<String> {
+    sk.curves.iter().filter(|c| c.cut_from.as_deref() == Some(source)).map(|c| c.id.clone()).collect()
+}
+
+/// How many Collinear or Equal constraints tie curve `piece` to curve `source` directly.
+fn source_ties(sk: &solidcraft_sketch::Sketch, piece: &str, source: &str) -> usize {
+    use solidcraft_sketch::ConstraintKind::{Collinear, Equal};
+    let (p, q) = (sk.curve_index(piece), sk.curve_index(source));
+    sk.constraints
+        .iter()
+        .filter(|k| matches!(k.kind, Collinear { a, b } | Equal { a, b } if (Some(a) == p && Some(b) == q) || (Some(a) == q && Some(b) == p)))
+        .count()
+}
+
+/// The sketch solves (the ties do not over-define it).
+fn assert_solved(s: &mut Session) {
+    let si = inspect(s);
+    assert_eq!(si["status"], "solved", "{si}");
+}
+
+/// Every piece cut from `source` has exactly one tie to it (#8979), and none is tied to a sibling
+/// as well, which would over-define the sketch.
+fn assert_each_piece_tied(sk: &solidcraft_sketch::Sketch, source: &str) {
+    let pieces = pieces_of(sk, source);
+    for piece in &pieces {
+        assert_eq!(source_ties(sk, piece, source), 1, "{piece} carries its own tie to {source}");
+        for other in pieces.iter().filter(|o| *o != piece) {
+            assert_eq!(source_ties(sk, piece, other), 0, "{piece} is tied to {other} as well as to {source}");
+        }
+    }
+}
+
+/// Both halves of a projected edge broken mid-edge follow the model when the edge moves sideways
+/// (#8979), not only the half that kept the original id; same for an arc and its radius.
+#[test]
+fn breaking_a_projected_edge_keeps_both_halves_on_it() {
+    let mut s = Session::default();
+    let (sid, _, right) = top_face_sketch(&mut s);
+    let r = run(&mut s, "sketch.break", json!({"curve": right, "points": [[40, 12]]}));
+    assert_eq!(r["curves"].as_array().unwrap().len(), 2, "{r}");
+    assert_eq!(pieces_of(s.doc.sketch(sid).unwrap(), &right).len(), 2);
+    assert_solved(&mut s);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.change", json!({"name": "width", "expression": "50 mm"}));
+    let sk = evaluated(&s, sid);
+    for piece in pieces_of(&sk, &right) {
+        let ends = piece_ends(&sk, &piece);
+        assert!(ends.iter().all(|e| (e[0] - 50.0).abs() < 1e-6), "{piece} follows the edge: {ends:?}");
+    }
+    assert_each_piece_tied(&sk, &right);
+}
+
+#[test]
+fn breaking_a_projected_arc_keeps_both_halves_on_its_circle() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "10 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Source"}));
+    let arc = run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "sweep": 180}))["created"]["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{arc}.center"), "b": "origin"}));
+    run(&mut s, "sketch.dimension", json!({"entities": [arc], "type": "radius", "value": "r"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let target = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Target"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.project", json!({"refs": [{"sketch": "Source", "curve": arc}]}));
+    let projected = s.doc.sketch(target).unwrap().curves.iter().find(|c| c.link.is_some()).unwrap().id.clone();
+    let r = run(&mut s, "sketch.break", json!({"curve": projected, "points": [[0, 10]]}));
+    assert_eq!(r["curves"].as_array().unwrap().len(), 2, "{r}");
+    assert_solved(&mut s);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "15 mm"}));
+    let sk = evaluated(&s, target);
+    let pieces = pieces_of(&sk, &projected);
+    assert_eq!(pieces.len(), 2);
+    for piece in pieces {
+        let solidcraft_sketch::CurveKind::Arc { c, a, b } = sk.curves[sk.curve_index(&piece).unwrap()].kind else { panic!("{piece} is not an arc") };
+        let c = sk.point(c).unwrap();
+        for end in [sk.point(a).unwrap(), sk.point(b).unwrap()] {
+            assert!(((end - c).len() - 15.0).abs() < 1e-6, "{piece} keeps to the source's circle: {end:?}");
+        }
+    }
+    assert_each_piece_tied(&sk, &projected);
+}
+
+/// Trimming the middle out of a projected edge, and then a piece of a piece, leaves every piece
+/// following the edge (#8979).
+#[test]
+fn every_piece_of_a_trimmed_projected_edge_follows_it() {
+    let mut s = Session::default();
+    let (sid, _, right) = top_face_sketch(&mut s);
+    for (id, y) in [("lo", 10), ("hi", 20), ("under", 5)] {
+        run(&mut s, "sketch.line", json!({"points": [[30, y], [60, y]], "ids": [id]}));
+        run(&mut s, "sketch.constraint.fix", json!({"entity": id, "fixed": true}));
+    }
+    run(&mut s, "sketch.trim", json!({"curve": right, "at": [40, 15]}));
+    assert_eq!(pieces_of(s.doc.sketch(sid).unwrap(), &right).len(), 2, "two pieces are left");
+    // Trim a piece of a piece: the bottom 5 mm of the lower piece.
+    let lower = pieces_of(s.doc.sketch(sid).unwrap(), &right)[0].clone();
+    run(&mut s, "sketch.trim", json!({"curve": lower, "at": [40, 2]}));
+    assert_solved(&mut s);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.change", json!({"name": "width", "expression": "50 mm"}));
+    let sk = evaluated(&s, sid);
+    let pieces = pieces_of(&sk, &right);
+    assert_eq!(pieces.len(), 2, "{pieces:?}");
+    for piece in pieces {
+        let ends = piece_ends(&sk, &piece);
+        assert!(ends.iter().all(|e| (e[0] - 50.0).abs() < 1e-6), "{piece} follows the edge: {ends:?}");
+    }
+    assert_each_piece_tied(&sk, &right);
+}
+
+/// Deleting the piece that was first tied to the source leaves its sibling following it (#8979).
+#[test]
+fn deleting_the_anchor_piece_leaves_its_sibling_following_the_edge() {
+    let mut s = Session::default();
+    let (sid, _, right) = top_face_sketch(&mut s);
+    run(&mut s, "sketch.break", json!({"curve": right, "points": [[40, 12]]}));
+    let sk = s.doc.sketch(sid).unwrap();
+    let pieces = pieces_of(sk, &right);
+    // The anchor is the piece with the oldest (lowest numbered) id: the copy detach made.
+    let anchor = pieces[0].clone();
+    run(&mut s, "sketch.delete", json!({"entities": [anchor.clone()]}));
+    let sk = s.doc.sketch(sid).unwrap();
+    let left = pieces_of(sk, &right);
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_ne!(left[0], anchor);
+    assert_solved(&mut s);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.change", json!({"name": "width", "expression": "50 mm"}));
+    let sk = evaluated(&s, sid);
+    let ends = piece_ends(&sk, &left[0]);
+    assert!(ends.iter().all(|e| (e[0] - 50.0).abs() < 1e-6), "the sibling follows the edge: {ends:?}");
+    assert_each_piece_tied(&sk, &right);
+}
+
+/// Deleting the hidden source of cut pieces by id releases them to plain curves at once, not
+/// at the next reload (#8979).
+#[test]
+fn deleting_a_cut_source_releases_its_pieces() {
+    let mut s = Session::default();
+    let (sid, bottom, _) = top_face_sketch(&mut s);
+    run(&mut s, "sketch.line", json!({"points": [[10, -5], [10, 10]], "ids": ["cut"]}));
+    let r = run(&mut s, "sketch.trim", json!({"curve": bottom, "at": [5, 0]}));
+    let piece = r["result"]["trimmed"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.delete", json!({"entities": [bottom.clone()]}));
+    let sk = s.doc.sketch(sid).unwrap();
+    if let Some(i) = sk.curve_index(&piece) {
+        assert!(sk.curves[i].cut_from.is_none(), "an orphan piece names no source");
+    }
+    assert!(sk.curves.iter().all(|c| c.cut_from.as_deref() != Some(bottom.as_str())));
 }
 
 /// A projected spline and projected text are refused for a live cut, with the way out named.

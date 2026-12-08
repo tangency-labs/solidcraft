@@ -2449,8 +2449,10 @@ impl Sketch {
         }
         // The hidden sources of cut pieces (#8979) go: the pieces stand for them, and become
         // ordinary geometry where they lie.
-        let sources: Vec<usize> =
-            (0..self.curves.len()).filter(|&i| self.curves.get(i).is_some_and(|c| c.link.as_deref() == Some(id)) && self.cut_source_of(i)).collect();
+        let cut = self.cut_sources();
+        let sources: Vec<usize> = (0..self.curves.len())
+            .filter(|&i| self.curves.get(i).is_some_and(|c| c.link.as_deref() == Some(id)) && cut.get(i).copied().unwrap_or(false))
+            .collect();
         if !sources.is_empty() {
             let gone: Vec<String> = sources.iter().filter_map(|&i| self.curves.get(i).map(|c| c.id.clone())).collect();
             for c in &mut self.curves {
