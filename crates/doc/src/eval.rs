@@ -18812,7 +18812,19 @@ fn feature_tools_with_constructor(
                     }
                 };
                 let plane = resolve().map_err(|e| DocError::Invalid(format!("revolve to plane `{name}`: {e}")))?;
-                return revolve_to_plane(&ss, &regions, (o, d), &plane).map_err(|e| {
+                // The same sides as a Revolve by angle makes (`join_profile_arcs` is on here).
+                let curves = crate::config::ExactSketchCurves::new(&ss);
+                let one_curve = |s: &cad_values::Seg2, t: &cad_values::Seg2| {
+                    curves.find_free_form(s).is_some_and(|id| curves.find_free_form(t).is_some_and(|other| other == id))
+                };
+                let revolve = |plane: &Plane, regions: &[Region2], o: Vec2, d: Vec2, angle: f64| {
+                    if *join_profile_curves {
+                        kernel::revolve_joining_arcs_and_curves(plane, regions, o, d, angle, &one_curve)
+                    } else {
+                        kernel::revolve_joining_arcs(plane, regions, o, d, angle)
+                    }
+                };
+                return revolve_to_plane(&ss, &regions, (o, d), &plane, &revolve).map_err(|e| {
                     let why = match e {
                         DocError::Kernel(kernel::KernelError::HalfSpaceOutOfRange) => plane_out_of_range(&doc.units),
                         e => e.to_string(),
@@ -26572,7 +26584,13 @@ fn plane_out_of_range(units: &str) -> String {
 /// the first extremum of signed plane distance, then retain the sketch side. The angle is
 /// [`kernel::revolve_plane::sweep_to_plane`]. Every point of a one-sided region shares a
 /// starting radial ray, so at the extremum the region has had one chance to cross the target.
-fn revolve_to_plane(ss: &SolvedSketch, regions: &[Region2], (origin, axis): (Vec2, Vec2), target: &Plane) -> Result<Vec<Traced>> {
+fn revolve_to_plane(
+    ss: &SolvedSketch,
+    regions: &[Region2],
+    (origin, axis): (Vec2, Vec2),
+    target: &Plane,
+    revolve: &dyn Fn(&Plane, &[Region2], Vec2, Vec2, f64) -> kernel::Result<Vec<Body>>,
+) -> Result<Vec<Traced>> {
     use kernel::history::{Change, FaceOrigin};
     use kernel::revolve_plane::{Fallback, SweepToPlane};
 
@@ -26592,7 +26610,7 @@ fn revolve_to_plane(ss: &SolvedSketch, regions: &[Region2], (origin, axis): (Vec
     for region in regions {
         let decision = kernel::revolve_plane::sweep_to_plane(&ss.plane, origin, axis, region, target.origin, normal);
         let build = |sweep| -> Result<Traced> {
-            let body = kernel::revolve(&ss.plane, std::slice::from_ref(region), origin, axis, sweep)?.pop().ok_or_else(misses)?;
+            let body = revolve(&ss.plane, std::slice::from_ref(region), origin, axis, sweep)?.pop().ok_or_else(misses)?;
             Ok(crate::lineage::ProfileRoles::swept(Some(ss), Some(region)).tool(body, None))
         };
         // The sweep did reach the plane, so a part the cut leaves empty is a plane nearer the

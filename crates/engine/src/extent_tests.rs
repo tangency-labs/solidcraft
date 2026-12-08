@@ -244,6 +244,26 @@ fn revolve_to_yz_stops_at_a_quarter_turn() {
 }
 
 #[test]
+fn revolve_of_a_spline_to_a_plane_turns_it_into_one_side_face() {
+    for to in ["YZ", "Stop"] {
+        let mut s = Session::default();
+        run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": 2, "name": "Stop"}));
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "R"}));
+        // A fit point spline of three spans from (5, 0) to (5, 4), closed by a line.
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[5, 0], [8, 1], [6, 3], [5, 4]]}));
+        run(&mut s, "sketch.line", json!({"points": [[5, 4], [5, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", revolve_stop_params(json!(to)));
+
+        // As a Revolve by angle joins a spline's spans, the spline sweeps to one face: with
+        // the line's cylinder, the start face and the end face on the plane, four faces.
+        let state = s.model.state();
+        let swept = &state.body("B").unwrap().body;
+        assert_eq!(swept.face_count(), 4, "To {to}");
+    }
+}
+
+#[test]
 fn revolve_to_an_angled_plane_through_the_axis_stops_at_its_first_crossing() {
     use std::f64::consts::FRAC_1_SQRT_2;
 
