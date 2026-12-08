@@ -152,6 +152,10 @@ pub struct MoveBound {
     refused: Cell<bool>,
     /// The pending polygon contains a span proved within tolerance before its fix-up.
     proved_span: Cell<bool>,
+    /// `Some((L_u, L_v))` for a plane, or an offset of one ([`MoveBound::of_refit`]): its
+    /// partials are constant, so these bound them over every box, and `net` (empty) is not
+    /// read.
+    exact: Option<(f64, f64)>,
 }
 
 type IV3 = V3<Ivl>;
@@ -260,6 +264,7 @@ impl MoveBound {
                 spent: Cell::new(0.0),
                 refused: Cell::new(false),
                 proved_span: Cell::new(false),
+                exact: None,
             }),
             SurfaceKind::OffsetSurface(o) => {
                 if o.base_surface().procedural_definition().is_some() {
@@ -280,10 +285,86 @@ impl MoveBound {
                         spent: Cell::new(0.0),
                         refused: Cell::new(false),
                         proved_span: Cell::new(false),
+                        exact: None,
                     })
             }
             _ => None,
         }
+    }
+
+    /// The bound for a refit ([`crate::intersect::trace_refit`]): [`MoveBound::of`]; for an
+    /// offset sheet's net, the net's own; and for a plane `O + u su X + v sv Y` (an offset of
+    /// one is the plane moved along its constant normal, at the same parameters) its exact
+    /// bound, `|S_u| = |su| |X|` and `|S_v| = |sv| |Y|` (rounded up) over every box: the
+    /// partials are constant, and where the plane clamps a point into its domain they are zero
+    /// or one of these. Not used by the drop, whose fix-up on a plane stays upstream's
+    /// ([`MoveBound::of`] has none).
+    #[must_use]
+    pub fn of_refit(k: &Kernel, surface: &Surface) -> Option<Self> {
+        if let Some(bound) = Self::of(k, surface, 0.0) {
+            return Some(bound);
+        }
+        // an offset sheet's net (`surface::offset_definition`): the surface evaluates its net,
+        // the definition `S + d n` is only kept beside it (for its certified bound), so the
+        // net's own bound holds for what a refit moves on it
+        if let (Some(_), SurfaceKind::BSpline(b)) = (surface.offset_definition(), surface.kind()) {
+            return Nurbs::of(b).ok().map(|net| Self {
+                net,
+                offset: None,
+                budget: 0.0,
+                spent: Cell::new(0.0),
+                refused: Cell::new(false),
+                proved_span: Cell::new(false),
+                exact: None,
+            });
+        }
+        if surface.procedural_definition().is_some() {
+            return None;
+        }
+        let plane = match surface.kind() {
+            SurfaceKind::Plane(p) => p,
+            SurfaceKind::OffsetSurface(o) if o.offset_distance().is_finite() => {
+                match o.base_surface().kind() {
+                    SurfaceKind::Plane(p) => p,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        let point = |x: f64| Ivl::new(x, x);
+        let speed = |scale: f64, axis: crate::geom::vector3d::Vec3| {
+            let n = norm_up(V3 {
+                x: point(axis.x),
+                y: point(axis.y),
+                z: point(axis.z),
+            });
+            round_up(scale.abs() * n)
+        };
+        let scale = plane.uv_scale();
+        let at = plane.position();
+        let (lu, lv) = (speed(scale.x, at.x_axis()), speed(scale.y, at.y_axis()));
+        if !(lu.is_finite() && lv.is_finite()) {
+            return None;
+        }
+        // (a plane holds no net of its own: an empty one, never read with `exact` set)
+        let net = Nurbs {
+            p: 0,
+            q: 0,
+            nu: 0,
+            nv: 0,
+            u: Vec::new(),
+            v: Vec::new(),
+            pw: Vec::new(),
+        };
+        Some(Self {
+            net,
+            offset: None,
+            budget: 0.0,
+            spent: Cell::new(0.0),
+            refused: Cell::new(false),
+            proved_span: Cell::new(false),
+            exact: Some((lu, lv)),
+        })
     }
 
     /// For an offset of a B-spline base that evaluates past its base's domain on the extended
@@ -324,6 +405,7 @@ impl MoveBound {
                     spent: Cell::new(0.0),
                     refused: Cell::new(false),
                     proved_span: Cell::new(false),
+                    exact: None,
                 },
                 base,
             ))
@@ -628,6 +710,9 @@ impl MoveBound {
 
     /// [`MoveBound::lipschitz`], saying why a bound is not proved ([`SpeedRefusal`]).
     fn lipschitz_or_why(&self, u: Ivl, v: Ivl) -> core::result::Result<(f64, f64), SpeedRefusal> {
+        if let Some(exact) = self.exact {
+            return Ok(exact);
+        }
         let order = if self.offset.is_some() { 2 } else { 1 };
         if let Some((_, dom)) = &self.offset {
             if u.lo < dom.u_min() || u.hi > dom.u_max() || v.lo < dom.v_min() || v.hi > dom.v_max()
@@ -1258,6 +1343,72 @@ mod tests {
         let mut p = poly(0, (0.45, 2e-6), (0.5, 1e-7), (0.55, 2e-6));
         let r = fix_boundary_curves_bounded(&k, &mut p, &[0.0, 1.0, 2.0], &DOM, TOL, TOL, &b);
         assert!(matches!(r, Err(SolidError::Cancelled { .. })), "{r:?}");
+    }
+
+    /// A plane `O + u su X + v sv Y` has no bound for the drop (its fix-up stays upstream's)
+    /// but the exact one for a refit: `|S_u| = 3`, `|S_v| = 0.5` over any box, inside its
+    /// domain or past it; an offset of it the same.
+    #[test]
+    fn a_plane_has_its_exact_bound_for_a_refit() {
+        use crate::math::{Vec2, Vec3};
+        use crate::surface::offset_surface::OffsetSurface;
+        use crate::surface::plane::Plane;
+        let k = Kernel::default();
+        let dom = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let plane = Surface::from(Plane::new(
+            Point3::new(1.0, 2.0, 3.0),
+            Vec3::new(0.0, 2.0, 0.0),
+            Vec3::new(0.0, 0.0, 7.0),
+            Vec2::new(3.0, 0.5),
+            &dom,
+        ));
+        assert!(MoveBound::of(&k, &plane, 1e-3).is_none());
+        let b = MoveBound::of_refit(&k, &plane).expect("plane bound");
+        assert!(b.offset_domain().is_none());
+        for (u, v) in [([0.0, 1.0], [0.0, 1.0]), ([-0.5, 0.1], [0.9, 1.5])] {
+            let (lu, lv) = b.speed_over(u, v).expect("speed");
+            assert!((3.0..3.0 + 1e-12).contains(&lu), "{lu}");
+            assert!((0.5..0.5 + 1e-12).contains(&lv), "{lv}");
+            assert_eq!(b.speed_over_across_knots(u, v).map(|s| s.2), Ok(0.0));
+            assert!(b.unproved_knot_lines(u, v, 1e-3).is_empty());
+        }
+        assert!(b.speed_over([1.0, 0.0], [0.0, 1.0]).is_none());
+        let off = Surface::from(OffsetSurface::new(&k, 0.25, plane, true, 0).expect("offset"));
+        if matches!(off.kind(), SurfaceKind::OffsetSurface(_)) {
+            let (lu, lv) = MoveBound::of_refit(&k, &off)
+                .expect("offset bound")
+                .speed_over([0.0, 1.0], [0.0, 1.0])
+                .expect("speed");
+            assert!((3.0..3.0 + 1e-12).contains(&lu) && (0.5..0.5 + 1e-12).contains(&lv));
+        }
+    }
+
+    /// An offset sheet's net (its definition `S + d n` kept beside it) has no bound for the
+    /// drop, but a refit reads the net's own: the surface evaluates the net.
+    #[test]
+    fn an_offset_sheet_net_has_its_net_bound_for_a_refit() {
+        use crate::surface::offset_definition::OffsetDefinition;
+        let k = Kernel::default();
+        let net = |z: f64| {
+            let pw = vec![
+                vec![CPoint::new(0.0, 0.0, z, 1.0), CPoint::new(0.0, 2.0, z, 1.0)],
+                vec![CPoint::new(4.0, 0.0, z, 1.0), CPoint::new(4.0, 2.0, z, 1.0)],
+            ];
+            BSplineSurface::from_data(1, 1, 1, 1, 3, 3, &pw, &[0., 0., 1., 1.], &[0., 0., 1., 1.])
+                .expect("net")
+        };
+        let mut sheet = Surface::from(net(0.5));
+        sheet.set_offset_definition(
+            OffsetDefinition::new(Surface::from(net(0.0)), 0.5, 1e-9).expect("definition"),
+        );
+        assert!(sheet.procedural_definition().is_some());
+        assert!(MoveBound::of(&k, &sheet, 1e-3).is_none());
+        let (lu, lv) = MoveBound::of_refit(&k, &sheet)
+            .expect("net bound")
+            .speed_over([0.0, 1.0], [0.0, 1.0])
+            .expect("speed");
+        assert!((4.0..4.0 + 1e-9).contains(&lu), "{lu}");
+        assert!((2.0..2.0 + 1e-9).contains(&lv), "{lv}");
     }
 
     /// A net carrying a procedural definition is evaluated exactly, not through its net:

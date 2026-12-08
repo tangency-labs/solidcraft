@@ -293,18 +293,29 @@ fn report_kernel(kernel: &str) {
     }
     for ((op, by), c) in solidcraft_engine::kernel::held_kernel::counts() {
         solidcraft_engine::note!(
-            "  {op} on {by}: {} made, {} declined, {} failed, {} on operands not its own",
+            "  {op} on {by}: {} made, {} declined, {} failed ({} refused by solidcore too), {} on operands not its own, {} operand(s) imported in {:.3} s",
             c.made,
             c.declined,
             c.failed,
-            c.not_held
+            c.refused_too,
+            c.not_held,
+            c.imported,
+            std::time::Duration::from_nanos(c.import_nanos).as_secs_f64()
         );
     }
     let reads = solidcraft_engine::kernel::record_reads();
     solidcraft_engine::note!("kernel {kernel}: records of held bodies: {} made, {} reads", reads.conversions, reads.reads);
 }
 
+/// The commit this program was built from, `"unknown"` without Git (build_stamp.rs).
+pub const COMMIT: &str = env!("SOLIDCRAFT_COMMIT");
+/// The short commit, with `+` when the tree had uncommitted changes (build_stamp.rs).
+pub const SHORT_COMMIT: &str = env!("SOLIDCRAFT_SHORT_COMMIT");
+/// The UTC build date, `YYYY-MM-DD` (build_stamp.rs).
+pub const BUILD_DATE: &str = env!("SOLIDCRAFT_BUILD_DATE");
+
 pub fn run() -> ExitCode {
+    solidcraft_engine::io::set_source_commit(COMMIT);
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     // The app bundle's `solidcraft-cli` starts the app's own executable with `--cli`, so one
     // binary serves both the window and the CLI.

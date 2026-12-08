@@ -11,8 +11,8 @@
 //! straight and which way it runs, and whether two directions run parallel ([`directions_parallel`]).
 
 use solidcore_record::brep;
-use solidcore_record::{MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Plane, Region2, Vec3};
-use solidcraft_geom::bspline::{HPoint, bezier_point, segment};
+use solidcore_record::{MAX_BEZIER_DEGREE, Plane, Region2, Vec3};
+use solidcraft_geom::bspline::{HPoint, segment};
 use solidcraft_geom::catmull_rom;
 use solidcraft_geom::prelude::*;
 
@@ -52,8 +52,7 @@ pub fn polyline_fraction_at(line: &[Vec3], at: Vec3) -> Option<f64> {
         let l = a.dist(w[1]);
         if l > 0.0 {
             // How far along the segment the pick's foot is, by solidcore's projection.
-            let s =
-                (solidcraft_kernel_api::Affine::distance_along(&crate::backend::Solidcore, a.into(), d.into(), at.into()) / (l * l)).clamp(0.0, 1.0);
+            let s = (solidcore_ops::affine::distance_along(a.into(), d.into(), at.into()) / (l * l)).clamp(0.0, 1.0);
             let gap = (a + d * s).dist(at);
             if best.is_none_or(|(g, _)| gap < g) {
                 best = Some((gap, (acc + s * l) / total));
@@ -262,9 +261,9 @@ pub fn project_onto_face(
 /// the face's normal there (its exact normal from the record) and `along`: SMLib's section curves
 /// on that face, as record curves on their intervals.
 pub fn face_section_along(body: &Body, face: usize, at: Vec3, along: Vec3) -> Result<Vec<(brep::Curve, [f64; 2])>> {
-    use solidcraft_kernel_services::brep::eval::SurfaceEval;
+    use solidcore_ops::eval_surface::ExactSurface;
     let f = body.record().faces.get(face).ok_or_else(|| KernelError::Invalid(format!("the body has no face {face}")))?;
-    let eval = SurfaceEval::new(f.parameters()).map_err(|e| KernelError::Failed(format!("face section: {e}")))?;
+    let eval = ExactSurface::new(f.parameters()).map_err(|e| KernelError::Failed(format!("face section: {e}")))?;
     let [[u0, u1], [v0, v1]] = f.domain;
     let size = body.size().max(1e-9);
     let uv = eval
@@ -418,52 +417,9 @@ pub fn directions_parallel(a: Vec3, b: Vec3, angle: f64) -> bool {
     solidcore_ops::affine::direction_cosine(arr(a), arr(b)).is_some_and(|c| c.abs() >= angle.cos())
 }
 
-/// A sketch segment on `plane` as the record curve that is it, on its interval, running the
-/// segment's way: a line, a circle (an arc's; clockwise ones on the frame turned over), a cubic
-/// or Bézier as a spline of its degree, a conic as a rational quadratic. `None` for a segment
-/// with non-finite numbers.
-pub fn sketch_record_curve(plane: &Plane, s: &solidcore_record::Seg2) -> Option<(brep::Curve, [f64; 2])> {
-    use solidcore_record::Seg2;
-    let w = |p: solidcore_record::Vec2| {
-        let q = plane.to_world(p);
-        [q.x, q.y, q.z]
-    };
-    let d = |v: Vec3| [v.x, v.y, v.z];
-    let bezier = |pts: &[solidcore_record::Vec2]| {
-        let n = pts.len().checked_sub(1)?;
-        let knots = std::iter::repeat_n(0.0, n + 1).chain(std::iter::repeat_n(1.0, n + 1)).collect();
-        Some((brep::Curve::Spline { knots, points: pts.iter().map(|p| w(*p)).collect() }, [0.0, 1.0]))
-    };
-    let out = match *s {
-        Seg2::Line { a, b } => (brep::Curve::Line { start: w(a), end: w(b) }, [0.0, 1.0]),
-        Seg2::Arc { center, radius, start, sweep } => {
-            let (y, t0) = if sweep >= 0.0 { (plane.y, start) } else { (plane.y * -1.0, -start) };
-            let frame = brep::Frame { origin: w(center), x_axis: d(plane.x), y_axis: d(y) };
-            (brep::Curve::Circle { frame, radius }, [t0, t0 + sweep.abs()])
-        }
-        Seg2::Cubic { p0, p1, p2, p3 } => bezier(&[p0, p1, p2, p3])?,
-        Seg2::Bezier { n, p } => bezier(p.get(..=usize::from(n))?)?,
-        Seg2::Conic { a, apex, b, w: wt } => {
-            let h = |p: solidcore_record::Vec2, k: f64| {
-                let q = w(p);
-                [q[0] * k, q[1] * k, q[2] * k, k]
-            };
-            (
-                brep::Curve::RationalSpline { knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], homogeneous: vec![h(a, 1.0), h(apex, wt), h(b, 1.0)] },
-                [0.0, 1.0],
-            )
-        }
-    };
-    let finite = |q: &[f64]| q.iter().all(|x| x.is_finite());
-    let ok = match &out.0 {
-        brep::Curve::Line { start, end } => finite(start) && finite(end),
-        brep::Curve::Circle { frame, radius } => finite(&frame.origin) && radius.is_finite() && *radius > 0.0,
-        brep::Curve::Spline { points, .. } => points.iter().all(|q| finite(q)),
-        brep::Curve::RationalSpline { homogeneous, .. } => homogeneous.iter().all(|q| finite(q) && q[3] > 0.0),
-        _ => false,
-    };
-    (ok && out.1.iter().all(|t| t.is_finite())).then_some(out)
-}
+/// A sketch segment on `plane` as the record curve that is it: kernel-api's, under the path its
+/// callers always used.
+pub use solidcraft_kernel_api::brep_values::sketch_record_curve;
 
 /// The B-spline (homogeneous `ctrl` on `knots`) on `[t0, t1]` as its Bézier spans, one per knot
 /// span: each the piece of the spline between two neighbouring knots ([`segment`]), exactly.
@@ -488,153 +444,6 @@ fn spline_spans(knots: &[f64], ctrl: &[HPoint], t0: f64, t1: f64) -> Result<Vec<
         .collect()
 }
 
-/// A rational Bézier span in space (a [`PathSeg::Bezier`]): degree 1…[`MAX_BEZIER_DEGREE`],
-/// homogeneous control points `(x·w, y·w, z·w, w)` with positive weights, on 0…1. A drawn 3D
-/// spline's spans are cubics of weight one; an edge's NURBS curve and an ellipse are spans of
-/// their degree, exactly.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SpaceBezier {
-    n: u8,
-    p: [HPoint; MAX_BEZIER_CTRL],
-}
-
-/// Pieces a span's length is integrated over (8-point Gauss–Legendre on each).
-const LENGTH_PIECES: usize = 16;
-
-/// Nodes and weights of the 8-point Gauss–Legendre rule on [-1, 1].
-const GAUSS_8: [(f64, f64); 8] = [
-    (-0.960_289_856_497_536_2, 0.101_228_536_290_376_26),
-    (-0.796_666_477_413_626_7, 0.222_381_034_453_374_47),
-    (-0.525_532_409_916_329, 0.313_706_645_877_887_3),
-    (-0.183_434_642_495_649_8, 0.362_683_783_378_362),
-    (0.183_434_642_495_649_8, 0.362_683_783_378_362),
-    (0.525_532_409_916_329, 0.313_706_645_877_887_3),
-    (0.796_666_477_413_626_7, 0.222_381_034_453_374_47),
-    (0.960_289_856_497_536_2, 0.101_228_536_290_376_26),
-];
-
-impl SpaceBezier {
-    /// The span over `ctrl` (2…[`MAX_BEZIER_CTRL`] finite homogeneous points, positive weights).
-    pub fn new(ctrl: &[HPoint]) -> Option<SpaceBezier> {
-        let n = u8::try_from(ctrl.len().checked_sub(1)?).ok()?;
-        if !(1..=MAX_BEZIER_DEGREE as u8).contains(&n) || ctrl.iter().any(|q| !q.is_finite() || !(q.w > 0.0)) {
-            return None;
-        }
-        let mut p = [HPoint::ZERO; MAX_BEZIER_CTRL];
-        p.get_mut(..ctrl.len())?.copy_from_slice(ctrl);
-        Some(SpaceBezier { n, p })
-    }
-
-    /// The cubic over `p` (weights one).
-    pub fn cubic(p: [Vec3; 4]) -> Option<SpaceBezier> {
-        SpaceBezier::new(&p.map(|q| HPoint::weighted(q, 1.0)))
-    }
-
-    pub fn degree(&self) -> usize {
-        usize::from(self.n)
-    }
-
-    /// The homogeneous control points.
-    pub fn ctrl(&self) -> &[HPoint] {
-        self.p.get(..=self.degree()).unwrap_or(&[])
-    }
-
-    /// The point at `x` (0…1).
-    pub fn point(&self, x: f64) -> Option<Vec3> {
-        bezier_point(self.ctrl(), x).project()
-    }
-
-    pub fn start(&self) -> Vec3 {
-        self.ctrl().first().and_then(|q| q.project()).unwrap_or_default()
-    }
-
-    pub fn end(&self) -> Vec3 {
-        self.ctrl().last().and_then(|q| q.project()).unwrap_or_default()
-    }
-
-    /// The derivative at `x`: the quotient rule on the homogeneous curve and its hodograph.
-    pub fn derivative(&self, x: f64) -> Option<Vec3> {
-        let c = self.ctrl();
-        let n = self.degree() as f64;
-        let hodograph: Vec<HPoint> = c.windows(2).map(|w| (w[1] - w[0]) * n).collect();
-        let (h, d) = (bezier_point(c, x), bezier_point(&hodograph, x));
-        (h.w.abs() > f64::MIN_POSITIVE).then(|| (d.xyz() * h.w - h.xyz() * d.w) * (1.0 / (h.w * h.w))).filter(|v| v.is_finite())
-    }
-
-    /// The span the other way round.
-    pub fn reversed(&self) -> SpaceBezier {
-        let mut r = *self;
-        if let Some(c) = r.p.get_mut(..=self.degree()) {
-            c.reverse();
-        }
-        r
-    }
-
-    /// The span carried by the affine map `f` of points (weights kept: an affine image of a
-    /// rational Bézier is the Bézier of the images of its control points).
-    pub fn mapped(&self, f: impl Fn(Vec3) -> Vec3) -> Option<SpaceBezier> {
-        let ctrl: Vec<HPoint> = self.ctrl().iter().map(|q| q.project().map(|p| HPoint::weighted(f(p), q.w))).collect::<Option<_>>()?;
-        SpaceBezier::new(&ctrl)
-    }
-
-    /// The control points as SMLib takes them: (x, y, z, weight).
-    pub(crate) fn weighted_points(&self) -> Option<Vec<[f64; 4]>> {
-        self.ctrl().iter().map(|q| q.project().map(|p| [p.x, p.y, p.z, q.w])).collect()
-    }
-
-    fn speed(&self, x: f64) -> Option<f64> {
-        self.derivative(x).map(Vec3::len)
-    }
-
-    /// The length from `a` to `b` (8-point Gauss–Legendre).
-    fn length_between(&self, a: f64, b: f64) -> Option<f64> {
-        let (mid, half) = (0.5 * (a + b), 0.5 * (b - a));
-        GAUSS_8.iter().try_fold(0.0, |sum, (x, w)| Some(sum + w * half * self.speed(mid + half * x)?))
-    }
-
-    /// The length before each of the [`LENGTH_PIECES`] pieces, and the whole length last.
-    fn lengths(&self) -> Option<Vec<f64>> {
-        let mut out = vec![0.0];
-        for i in 0..LENGTH_PIECES {
-            let (a, b) = (i as f64 / LENGTH_PIECES as f64, (i + 1) as f64 / LENGTH_PIECES as f64);
-            out.push(out.last().copied().unwrap_or(0.0) + self.length_between(a, b)?);
-        }
-        out.last().is_some_and(|t| t.is_finite()).then_some(out)
-    }
-
-    /// Its length (`None` for a span that does not evaluate).
-    pub fn length(&self) -> Option<f64> {
-        self.lengths()?.last().copied()
-    }
-
-    /// The point `f` (0…1) of the way along the span by length, and the unit direction there.
-    pub fn along(&self, f: f64) -> Option<(Vec3, Vec3)> {
-        let table = self.lengths()?;
-        let want = table.last()? * f.clamp(0.0, 1.0);
-        let k = table.partition_point(|l| *l <= want).saturating_sub(1).min(LENGTH_PIECES - 1);
-        let (a, before) = (k as f64 / LENGTH_PIECES as f64, *table.get(k)?);
-        let (mut lo, mut hi) = (a, (k + 1) as f64 / LENGTH_PIECES as f64);
-        for _ in 0..60 {
-            let x = 0.5 * (lo + hi);
-            if before + self.length_between(a, x)? < want {
-                lo = x;
-            } else {
-                hi = x;
-            }
-        }
-        let x = 0.5 * (lo + hi);
-        Some((self.point(x)?, self.derivative(x)?.normalized()?))
-    }
-
-    /// Points along the span, without its start, every chord within `tol` of it (by the bound
-    /// on the homogeneous second differences, as for a polynomial span of weight one; a rational
-    /// span's homogeneous bound over its smallest weight).
-    pub fn polyline(&self, tol: f64) -> Vec<Vec3> {
-        let c = self.ctrl();
-        let n = self.degree() as f64;
-        let wmin = c.iter().map(|q| q.w).fold(f64::INFINITY, f64::min).max(1e-12);
-        let bend = c.windows(3).map(|w| (w[0] - w[1] * 2.0 + w[2]).xyz().len()).fold(0.0, f64::max) * n * (n - 1.0).max(1.0) / wmin;
-        let k = ((bend / (8.0 * tol.max(1e-9))).sqrt().ceil() as usize).clamp(1, 512);
-        (1..=k).filter_map(|i| self.point(i as f64 / k as f64)).collect()
-    }
-}
+/// A rational Bézier span in space (a [`PathSeg::Bezier`]): the kernel interface's one type,
+/// with its maths in `cad-geom`.
+pub use solidcraft_kernel_api::SpaceBezier;
