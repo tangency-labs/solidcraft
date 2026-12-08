@@ -663,6 +663,8 @@ jobs:
         run: |
           cargo xtask ui-containers
           cargo test -p xtask ui_containers --locked
+          cargo xtask ui-modules
+          cargo test -p xtask ui_modules --locked
       - name: Sorted lists
         run: cargo xtask lists
       # New UI text must reach every complete catalog; report it here, before review (#8542).
@@ -700,6 +702,8 @@ jobs:
         run: python3 -I scripts/ci/test_affected.py
       - name: Merge-of-main detection self-test
         run: python3 -I scripts/ci/test_main_merge.py
+      - name: SolidCore publish-list self-test
+        run: python3 -I scripts/ci/test_solidcore_publish.py
       # Static acceptance recipes are checked on every non-draft CI run; tests/fixtures
       # are introduced by separate Drawing PRs, so run each validator when present.
       - name: Drawing acceptance fixture contracts
@@ -1043,7 +1047,7 @@ jobs:
           if [ "$EVENT_NAME" != pull_request ]; then
             # The boolean property tests draw new random inputs every run; they run only in the
             # nightly property-tests job, so a known kernel bug cannot turn main red at random.
-            base='not (package(solidcraft-kernel) & binary(boolean_props))'
+            base='not (package(solidcraft-kernel-solidcore) & binary(boolean_props))'
           fi
           junit=${CARGO_TARGET_DIR:-target}/nextest/ci/junit.xml
           rm -f "$junit"
@@ -1615,6 +1619,8 @@ jobs:
       batch_base: ${{ needs.changes.outputs.batch_base }}
     permissions:
       contents: read
+      # The rig's speed and quality gate downloads main's recorded results (another run's artifacts).
+      actions: read
 
   # A build without the `usage-stats` feature (distribution packagers, universities; see
   # docs/privacy.md) compiles usage statistics out: the app and the web app build, and the app's
@@ -1650,8 +1656,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
       - name: Build the app and the web app without the feature
         run: |
-          cargo build -p solidcraft --no-default-features --profile ci --locked
-          cargo check -p solidcraft-web --target wasm32-unknown-unknown --no-default-features --locked
+          cargo build -p solidcraft --no-default-features --features solidcore --profile ci --locked
+          cargo check -p solidcraft-web --target wasm32-unknown-unknown --no-default-features --features solidcore --locked
       - name: The binary has no usage statistics endpoint
         run: |
           endpoint=$(sed -n 's/^pub const ENDPOINT: &str = "\(.*\)";$/\1/p' crates/ui-egui/src/usage_stats.rs)
@@ -2092,10 +2098,13 @@ jobs:
         if: matrix.check == 'deny'
         run: cargo deny --locked check --warn unmaintained advisories
 
-      # The packaging check SolidCore's release workflow runs before publishing (no secrets).
+      # The packaging check SolidCore's release workflow runs before publishing (no secrets). The
+      # crates come from `cargo metadata` of the merged tree (scripts/ci/solidcore_publish.py), not a
+      # list here: a pull request's run reads this file from its refs/pull/N/merge, which can be
+      # older than main, so a list here broke every open PR when main added a crate (#26861).
       - name: Publish dry run
         if: matrix.check == 'publish dry run'
-        run: cargo publish -p solidcore-kernel -p solidcore-sweep -p solidcore-blend -p solidcore-offset -p solidcore --locked --dry-run
+        run: python3 -I ../scripts/ci/solidcore_publish.py --locked --dry-run
 
   # SolidCore's tests, split so a merge group does not wait 35 minutes on one job: one build (a
   # nextest archive of the workspace's tests, goldens profile), six shards that each run a sixth of

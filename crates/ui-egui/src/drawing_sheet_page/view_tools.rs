@@ -1,9 +1,9 @@
 //! Selection and move interaction on a drawing sheet. What is selected is the session's
 //! selection (`Sel::Drawing`), picked with the same click, Shift/Ctrl and box rules as the model,
 //! so Delete, Escape and Select All work on it through the shared paths.
+use cad_values::Vec2;
 use egui::{Align2, PointerButton, Rect, Stroke, pos2};
 use serde_json::json;
-use solidcore_record::Vec2;
 use solidcraft_engine::{
     Sel,
     doc::{drawing::Drawing, ids::encode},
@@ -51,6 +51,7 @@ pub(super) fn owns_drag(app: &SolveApp, response: &egui::Response, at: OnScreen,
     !matches!(app.viewport.nav, Some(crate::viewport::NavMode::Pan | crate::viewport::NavMode::Zoom))
         && !drawing_workspace::placing_view(app)
         && !drawing_workspace::placing_note(app)
+        && !drawing_workspace::placing_break(app)
         && ((!tool && app.drawing_workspace.page.view_tools.drag.is_some())
             || dragging_dimension()
             || (response.dragged_by(PointerButton::Primary)
@@ -99,7 +100,7 @@ fn dragged(hit: &drawing_scene::Hit) -> crate::dim_view::Dragged {
 /// Whether something on the sheet is being dragged by the drag sketch dimensions use: a
 /// dimension's text, a note, or a selection of things together.
 pub(super) fn dragging_dimension() -> bool {
-    crate::dim_view::dragged().is_some_and(|item| !matches!(item, crate::dim_view::Dragged::Sketch(_)))
+    crate::dim_view::dragged().is_some_and(|item| !matches!(item, crate::dim_view::Dragged::Sketch(_) | crate::dim_view::Dragged::Plane { .. }))
 }
 
 /// A selected object of the sheet a drag starts on, and where on paper.

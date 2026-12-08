@@ -12,7 +12,7 @@
 //! are compared with the patch's domain. No distance decides anything.
 
 use crate::patches::field::{relate_field, Field, Relation};
-use crate::patches::intersect::{CurvePoint, Param};
+use crate::patches::intersect::{Arc, CurveKind, CurvePoint, Param};
 use crate::patches::invert::Side;
 use crate::patches::patch::Patch;
 use crate::patches::piece::{dot, norm, sub, Piece, V3};
@@ -43,7 +43,7 @@ pub(crate) fn boundary(
     fb: Option<Field>,
     pb: &[Piece],
     spacing: &Spacing,
-) -> Result<Option<Vec<Vec<CurvePoint>>>, Error> {
+) -> Result<Option<Vec<Arc>>, Error> {
     // A piece's corners and middle off the surface prove it not on it, before
     // any composition (a degree-8 form's with a free-form piece, only to say
     // no, was 8 ms of a pair that is not coincident, ssi-corpus y23_fig1b).
@@ -99,7 +99,14 @@ pub(crate) fn boundary(
         }
     }
     arcs.extend(from_b);
-    Ok(Some(arcs))
+    Ok(Some(
+        arcs.into_iter()
+            .map(|points| Arc {
+                kind: CurveKind::RegionBoundary,
+                points,
+            })
+            .collect(),
+    ))
 }
 
 /// The runs of one edge of `own` whose points invert inside `other` (margin
