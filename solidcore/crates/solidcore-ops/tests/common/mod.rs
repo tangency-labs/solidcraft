@@ -95,15 +95,17 @@ pub fn edge_at(b: &Body, p: [f64; 3]) -> usize {
     let gaps: Vec<f64> = brep
         .edge_list()
         .iter()
-        .map(|&e| edge_closest_point(&k, &brep, e, q).unwrap().closest.distance)
+        .map(|&e| {
+            edge_closest_point(&k, &brep, e, q)
+                .unwrap()
+                .closest
+                .distance
+        })
         .collect();
     gaps.iter()
         .position(|&d| d < 1e-9)
         .or_else(|| {
-            let (i, d) = gaps
-                .iter()
-                .enumerate()
-                .min_by(|a, b| a.1.total_cmp(b.1))?;
+            let (i, d) = gaps.iter().enumerate().min_by(|a, b| a.1.total_cmp(b.1))?;
             (*d < 1e-6).then_some(i)
         })
         .unwrap()
