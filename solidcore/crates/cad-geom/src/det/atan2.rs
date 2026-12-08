@@ -39,11 +39,23 @@ const AT: [f64; 11] = [
 ];
 
 /// `atan(1/2)` and `atan(1)`, each as `hi + lo` (`s_atan.c`'s `atanhi`, `atanlo`).
-const ATAN_HALF: (f64, f64) = (f64::from_bits(0x3fdd_ac67_0561_bb4f), f64::from_bits(0x3c7a_2b7f_222f_65e2));
-const ATAN_ONE: (f64, f64) = (f64::from_bits(0x3fe9_21fb_5444_2d18), f64::from_bits(0x3c81_a626_3314_5c07));
+const ATAN_HALF: (f64, f64) = (
+    f64::from_bits(0x3fdd_ac67_0561_bb4f),
+    f64::from_bits(0x3c7a_2b7f_222f_65e2),
+);
+const ATAN_ONE: (f64, f64) = (
+    f64::from_bits(0x3fe9_21fb_5444_2d18),
+    f64::from_bits(0x3c81_a626_3314_5c07),
+);
 /// `pi` and `pi/2` as `hi + lo`.
-const PI: (f64, f64) = (f64::from_bits(0x4009_21fb_5444_2d18), f64::from_bits(0x3ca1_a626_3314_5c07));
-const PI_2: (f64, f64) = (f64::from_bits(0x3ff9_21fb_5444_2d18), f64::from_bits(0x3c91_a626_3314_5c07));
+const PI: (f64, f64) = (
+    f64::from_bits(0x4009_21fb_5444_2d18),
+    f64::from_bits(0x3ca1_a626_3314_5c07),
+);
+const PI_2: (f64, f64) = (
+    f64::from_bits(0x3ff9_21fb_5444_2d18),
+    f64::from_bits(0x3c91_a626_3314_5c07),
+);
 
 /// `a + b` exactly, as the rounded sum and its error (Knuth's two-sum).
 fn two_sum(a: f64, b: f64) -> (f64, f64) {
