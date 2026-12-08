@@ -8,9 +8,17 @@
     "animation.workspace.timeline": "Timeline",
     "animation.workspace.preview_stopped": "The animation preview stopped.",
     "animation.workspace.previous_key": "Previous keyframe",
-    "animation.workspace.next_key": "Next keyframe"
+    "animation.workspace.next_key": "Next keyframe",
+    "animation.workspace.export_settings": "Export settings",
+    "animation.workspace.export_cad": "CAD viewport",
+    "animation.workspace.export_scene": "Use scene lighting",
+    "animation.workspace.export_penumbra_unavailable": "Penumbra video export is not connected in this build."
   },
   "ar": {
+    "animation.workspace.export_settings": "إعدادات التصدير",
+    "animation.workspace.export_cad": "نافذة عرض CAD",
+    "animation.workspace.export_scene": "استخدم إضاءة المشهد",
+    "animation.workspace.export_penumbra_unavailable": "تصدير الفيديو باستخدام Penumbra غير متاح في هذه البنية.",
     "animation.workspace.empty": "لا يوجد مقطع محفوظ",
     "animation.workspace.edit_keys": "تحرير إطارات المفاصل",
     "animation.workspace.export_viewport": "تصدير عرض المشهد…",
@@ -56,7 +64,11 @@
     "animation.workspace.timeline": "Línia de temps",
     "animation.workspace.preview_stopped": "La previsualització de l’animació s’ha aturat.",
     "animation.workspace.previous_key": "Fotograma clau anterior",
-    "animation.workspace.next_key": "Fotograma clau següent"
+    "animation.workspace.next_key": "Fotograma clau següent",
+    "animation.workspace.export_settings": "Ajustos d’exportació",
+    "animation.workspace.export_cad": "Vista CAD",
+    "animation.workspace.export_scene": "Fes servir la il·luminació de l’escena",
+    "animation.workspace.export_penumbra_unavailable": "L’exportació de vídeo amb Penumbra encara no està connectada en aquesta compilació."
   },
   "cs": {
     "animation.workspace.empty": "Žádný uložený klip",
@@ -120,7 +132,11 @@
     "animation.workspace.timeline": "Línea de tiempo",
     "animation.workspace.preview_stopped": "La vista previa de la animación se ha detenido.",
     "animation.workspace.previous_key": "Clave anterior",
-    "animation.workspace.next_key": "Clave siguiente"
+    "animation.workspace.next_key": "Clave siguiente",
+    "animation.workspace.export_settings": "Ajustes de exportación",
+    "animation.workspace.export_cad": "Vista CAD",
+    "animation.workspace.export_scene": "Usar la iluminación de la escena",
+    "animation.workspace.export_penumbra_unavailable": "La exportación de vídeo con Penumbra aún no está conectada en esta build."
   },
   "eu": {
     "animation.workspace.empty": "Ez dago gordetako klipik",
@@ -175,6 +191,10 @@
     "animation.workspace.next_key": "Seguinte fotograma clave"
   },
   "he": {
+    "animation.workspace.export_settings": "הגדרות ייצוא",
+    "animation.workspace.export_cad": "תצוגת CAD",
+    "animation.workspace.export_scene": "השתמש בתאורת הסצנה",
+    "animation.workspace.export_penumbra_unavailable": "ייצוא וידאו באמצעות Penumbra אינו זמין בגרסה זו.",
     "animation.workspace.empty": "אין קטע שמור",
     "animation.workspace.edit_keys": "עריכת פריימי מפתח של מפרקים",
     "animation.workspace.export_viewport": "ייצוא התצוגה…",
@@ -233,6 +253,10 @@
     "animation.workspace.next_key": "Fotogramma chiave successivo"
   },
   "ja": {
+    "animation.workspace.export_settings": "書き出し設定",
+    "animation.workspace.export_cad": "CAD ビューポート",
+    "animation.workspace.export_scene": "シーンのライティングを使用",
+    "animation.workspace.export_penumbra_unavailable": "このビルドでは Penumbra での動画書き出しは利用できません。",
     "animation.workspace.empty": "保存済みクリップなし",
     "animation.workspace.edit_keys": "ジョイントのキーフレームを編集",
     "animation.workspace.export_viewport": "ビューをエクスポート…",
@@ -429,6 +453,10 @@
     "animation.workspace.next_key": "Наступний ключовий кадр"
   },
   "vi": {
+    "animation.workspace.export_settings": "Cài đặt xuất",
+    "animation.workspace.export_cad": "Khung nhìn CAD",
+    "animation.workspace.export_scene": "Dùng ánh sáng của cảnh",
+    "animation.workspace.export_penumbra_unavailable": "Bản dựng này chưa hỗ trợ xuất video bằng Penumbra.",
     "animation.workspace.empty": "Không có đoạn đã lưu",
     "animation.workspace.edit_keys": "Sửa khung hình chính của khớp",
     "animation.workspace.export_viewport": "Xuất khung nhìn…",
@@ -440,6 +468,10 @@
     "animation.workspace.next_key": "Khung hình chính tiếp theo"
   },
   "zh": {
+    "animation.workspace.export_settings": "导出设置",
+    "animation.workspace.export_cad": "CAD 视口",
+    "animation.workspace.export_scene": "使用场景灯光",
+    "animation.workspace.export_penumbra_unavailable": "此构建版本暂不支持使用 Penumbra 导出视频。",
     "animation.workspace.empty": "没有已保存的片段",
     "animation.workspace.edit_keys": "编辑关节关键帧",
     "animation.workspace.export_viewport": "导出视图…",

@@ -10,6 +10,9 @@ macro_rules! graphics_preferences {
         $next! { $($rest),* ; $($fields)*
             /// Soft contact shading in the GPU viewport; optional and applied immediately.
             ambient_occlusion: bool = false, PAGE_GRAPHICS;
+            /// Start new Animation workspaces at the previous 800 × 500 export resolution.
+            /// Never alters an existing workspace selection or command defaults.
+            animation_legacy_export_resolution: bool = false, PAGE_GRAPHICS => check_id("prefs.animation_legacy_export_resolution");
             /// Optional schematic markings on threaded cylindrical walls; off for new and older preferences.
             cosmetic_threads: bool = false, PAGE_GRAPHICS;
             /// A preview that removes material shows the removed shape as a red see-through ghost. Off:

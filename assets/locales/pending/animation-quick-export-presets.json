@@ -1,0 +1,168 @@
+{
+  "ar": {
+    "animation.workspace.quick_environment_dark": "استوديو مظلم",
+    "animation.workspace.quick_environment_overcast": "سماء غائمة",
+    "animation.workspace.quick_environment_studio": "استوديو",
+    "animation.workspace.quick_environment_workbench": "منضدة عمل",
+    "animation.workspace.quick_quality_final": "نهائي",
+    "animation.workspace.quick_quality_quick": "سريع",
+    "animation.workspace.quick_quality_standard": "قياسي",
+    "animation.workspace.quick_resolution": "الدقة"
+  },
+  "bg": {
+    "animation.workspace.quick_resolution": "Резолюция"
+  },
+  "bs": {
+    "animation.workspace.quick_resolution": "Rezolucija"
+  },
+  "ca": {
+    "animation.workspace.quick_resolution": "Resolució"
+  },
+  "cs": {
+    "animation.workspace.quick_resolution": "Rozlišení"
+  },
+  "da": {
+    "animation.workspace.quick_resolution": "Opløsning"
+  },
+  "de": {
+    "animation.workspace.quick_resolution": "Auflösung"
+  },
+  "en-GB": {
+    "animation.workspace.quick_resolution": "Resolution"
+  },
+  "en": {
+    "animation.workspace.quick_environment_dark": "Dark Studio",
+    "animation.workspace.quick_environment_overcast": "Overcast",
+    "animation.workspace.quick_environment_studio": "Studio",
+    "animation.workspace.quick_environment_workbench": "Workbench",
+    "animation.workspace.quick_quality_final": "Final",
+    "animation.workspace.quick_quality_quick": "Quick",
+    "animation.workspace.quick_quality_standard": "Standard",
+    "animation.workspace.quick_resolution": "Resolution"
+  },
+  "es": {
+    "animation.workspace.quick_resolution": "Resolución",
+    "animation.workspace.quick_environment_dark": "Estudio oscuro",
+    "animation.workspace.quick_environment_overcast": "Cielo cubierto",
+    "animation.workspace.quick_environment_studio": "Estudio",
+    "animation.workspace.quick_environment_workbench": "Mesa de trabajo",
+    "animation.workspace.quick_quality_final": "Final",
+    "animation.workspace.quick_quality_quick": "Rápida",
+    "animation.workspace.quick_quality_standard": "Estándar"
+  },
+  "eu": {
+    "animation.workspace.quick_resolution": "Bereizmena"
+  },
+  "fi": {
+    "animation.workspace.quick_resolution": "Resoluutio"
+  },
+  "fr": {
+    "animation.workspace.quick_resolution": "Résolution"
+  },
+  "gl": {
+    "animation.workspace.quick_resolution": "Resolución"
+  },
+  "he": {
+    "animation.workspace.quick_environment_dark": "אולפן חשוך",
+    "animation.workspace.quick_environment_overcast": "עננות",
+    "animation.workspace.quick_environment_studio": "אולפן",
+    "animation.workspace.quick_environment_workbench": "שולחן עבודה",
+    "animation.workspace.quick_quality_final": "סופי",
+    "animation.workspace.quick_quality_quick": "מהיר",
+    "animation.workspace.quick_quality_standard": "רגיל",
+    "animation.workspace.quick_resolution": "רזולוציה"
+  },
+  "hr": {
+    "animation.workspace.quick_resolution": "Razlučivost"
+  },
+  "hu": {
+    "animation.workspace.quick_resolution": "Felbontás"
+  },
+  "id": {
+    "animation.workspace.quick_resolution": "Resolusi"
+  },
+  "it": {
+    "animation.workspace.quick_resolution": "Risoluzione"
+  },
+  "ja": {
+    "animation.workspace.quick_environment_dark": "暗いスタジオ",
+    "animation.workspace.quick_environment_overcast": "曇天",
+    "animation.workspace.quick_environment_studio": "スタジオ",
+    "animation.workspace.quick_environment_workbench": "作業台",
+    "animation.workspace.quick_quality_final": "最終",
+    "animation.workspace.quick_quality_quick": "高速",
+    "animation.workspace.quick_quality_standard": "標準",
+    "animation.workspace.quick_resolution": "解像度"
+  },
+  "ka": {
+    "animation.workspace.quick_resolution": "გარჩევადობა"
+  },
+  "ko": {
+    "animation.workspace.quick_resolution": "해상도"
+  },
+  "lo": {
+    "animation.workspace.quick_resolution": "ຄວາມລະອຽດ"
+  },
+  "lv": {
+    "animation.workspace.quick_resolution": "Izšķirtspēja"
+  },
+  "ms": {
+    "animation.workspace.quick_resolution": "Resolusi"
+  },
+  "nb": {
+    "animation.workspace.quick_resolution": "Oppløsning"
+  },
+  "nl": {
+    "animation.workspace.quick_resolution": "Resolutie"
+  },
+  "pl": {
+    "animation.workspace.quick_resolution": "Rozdzielczość"
+  },
+  "pt-BR": {
+    "animation.workspace.quick_resolution": "Resolução"
+  },
+  "pt-PT": {
+    "animation.workspace.quick_resolution": "Resolução"
+  },
+  "ro": {
+    "animation.workspace.quick_resolution": "Rezoluție"
+  },
+  "ru": {
+    "animation.workspace.quick_resolution": "Разрешение"
+  },
+  "sr": {
+    "animation.workspace.quick_resolution": "Резолуција"
+  },
+  "sv": {
+    "animation.workspace.quick_resolution": "Upplösning"
+  },
+  "tr": {
+    "animation.workspace.quick_resolution": "Çözünürlük"
+  },
+  "uk": {
+    "animation.workspace.quick_resolution": "Роздільна здатність"
+  },
+  "vi": {
+    "animation.workspace.quick_environment_dark": "Studio tối",
+    "animation.workspace.quick_environment_overcast": "Trời nhiều mây",
+    "animation.workspace.quick_environment_studio": "Studio",
+    "animation.workspace.quick_environment_workbench": "Bàn làm việc",
+    "animation.workspace.quick_quality_final": "Hoàn thiện",
+    "animation.workspace.quick_quality_quick": "Nhanh",
+    "animation.workspace.quick_quality_standard": "Tiêu chuẩn",
+    "animation.workspace.quick_resolution": "Độ phân giải"
+  },
+  "zh-TW": {
+    "animation.workspace.quick_resolution": "解析度"
+  },
+  "zh": {
+    "animation.workspace.quick_environment_dark": "暗调摄影棚",
+    "animation.workspace.quick_environment_overcast": "阴天",
+    "animation.workspace.quick_environment_studio": "摄影棚",
+    "animation.workspace.quick_environment_workbench": "工作台",
+    "animation.workspace.quick_quality_final": "最终",
+    "animation.workspace.quick_quality_quick": "快速",
+    "animation.workspace.quick_quality_standard": "标准",
+    "animation.workspace.quick_resolution": "分辨率"
+  }
+}

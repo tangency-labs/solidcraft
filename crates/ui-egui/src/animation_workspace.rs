@@ -3,6 +3,7 @@
 //! timeline semantics. This module owns only selection and workspace navigation.
 
 use crate::SolveApp;
+use crate::animation_export_settings::{self, ExportSettings};
 use crate::ui_kit::{self, BackingTooltipExt as _, HistoryTransport};
 use serde_json::{Value, json};
 use solidcraft_engine::panels::Direction;
@@ -82,6 +83,7 @@ pub(crate) struct Pose {
 pub(crate) struct State {
     owner: Option<(u64, u64)>,
     selected: Option<Clip>,
+    export: ExportSettings,
     back: bool,
     cursor: f64,
     playing: bool,
@@ -89,6 +91,20 @@ pub(crate) struct State {
     pending: Option<(PoseKey, mpsc::Receiver<Result<Pose, String>>)>,
     shown: Option<(PoseKey, Pose)>,
     failed: Option<PoseKey>,
+}
+
+impl State {
+    fn enter_owner(&mut self, owner: (u64, u64), legacy_size: bool) {
+        if self.owner != Some(owner) {
+            // Keep only an in-flight reply to drain the worker. Never show its pose in a different view.
+            *self = Self {
+                owner: Some(owner),
+                pending: self.pending.take(),
+                export: ExportSettings::with_legacy_initial_resolution(legacy_size),
+                ..Self::default()
+            };
+        }
+    }
 }
 
 fn frame_at(cursor: f64, duration_steps: u32) -> (usize, usize) {
@@ -311,10 +327,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let owner = (app.session.uid, app.docs.views.active().id);
     let id = ui.scope_id().with(("native_animation", owner));
     let mut state = std::mem::take(&mut app.animation_workspace_state);
-    if state.owner != Some(owner) {
-        // Keep only an in-flight reply to drain the worker. Never show its pose in a different view.
-        state = State { owner: Some(owner), pending: state.pending.take(), ..State::default() };
-    }
+    state.enter_owner(owner, app.preferences.animation_legacy_export_resolution);
     let prior = state.selected;
     let was_back = state.back;
     state.selected = choose(&clips, prior);
@@ -365,15 +378,15 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 if clip_action(ui, tr!(app, "cmd.explode_create"), "explode", idle, row_width).clicked() {
                     app.start("explode.create");
                 }
-                if clip_action(ui, tr!(app, "animation.workspace.export_viewport"), "export", idle && state.selected.is_some(), row_width).clicked()
-                    && let Some((clip, name)) = state.selected.and_then(|id| clips.iter().find(|(clip, _)| *clip == id))
-                {
-                    crate::dialogs_motion::export_saved_animation(app, clip.selector(state.back), name);
-                }
                 if matches!(state.selected, Some(Clip::Exploded(_))) {
                     ui.add_enabled_ui(idle, |ui| ui_kit::checkbox(ui, tr!(app, "animation.workspace.reassemble"), &mut state.back));
                 }
             });
+            if animation_export_settings::show(app, ui, id, &mut state.export, idle && state.selected.is_some())
+                && let Some((clip, name)) = state.selected.and_then(|id| clips.iter().find(|(clip, _)| *clip == id))
+            {
+                crate::dialogs_motion::export_saved_animation(app, clip.selector(state.back), name, state.export.size);
+            }
             if prior != state.selected || was_back != state.back {
                 state.cursor = 0.0;
                 state.playing = false;
@@ -526,6 +539,21 @@ mod tests {
         assert_eq!(choose(&clips[..1], Some(study)), Some(exploded));
         assert_eq!(choose(&[], Some(study)), None);
     }
+    #[test]
+    fn fresh_workspace_resolution_respects_preference_without_overwriting_active_export() {
+        let mut state = State::default();
+        state.enter_owner((7, 12), false);
+        assert_eq!(state.export.size, (1920, 1080));
+        state.export.size = (1366, 768);
+
+        state.enter_owner((7, 12), true);
+        assert_eq!(state.export.size, (1366, 768));
+        state.enter_owner((7, 13), true);
+        assert_eq!(state.export.size, (800, 500));
+        state.enter_owner((7, 14), false);
+        assert_eq!(state.export.size, (1920, 1080));
+    }
+
     #[test]
     fn bounded_interactive_frames_preserve_time_endpoints() {
         assert_eq!(frame_at(0.0, 1440), (0, 120));

@@ -873,14 +873,19 @@ fn study_model_preview(
 /// background. Drawn on a scratch copy, so the dialog's keys need not be saved first and the
 /// design is not changed.
 fn export_animation(app: &mut SolveApp, params: Value, name: &str) {
-    save_animation(app, name, move |sc| sc.execute("motion.study", &params).map(|r| json!({"study":r["study"]})));
+    save_animation(app, name, None, move |sc| sc.execute("motion.study", &params).map(|r| json!({"study":r["study"]})));
 }
 
-pub(crate) fn export_saved_animation(app: &mut SolveApp, selector: Value, name: &str) {
-    save_animation(app, name, move |_| Ok(selector));
+pub(crate) fn export_saved_animation(app: &mut SolveApp, selector: Value, name: &str, size: (u32, u32)) {
+    save_animation(app, name, Some(size), move |_| Ok(selector));
 }
 
-fn save_animation(app: &mut SolveApp, name: &str, motion: impl FnOnce(&mut Session) -> solidcraft_engine::Result<Value> + 'static) {
+fn save_animation(
+    app: &mut SolveApp,
+    name: &str,
+    size: Option<(u32, u32)>,
+    motion: impl FnOnce(&mut Session) -> solidcraft_engine::Result<Value> + 'static,
+) {
     // The view as the viewport shows it: its camera, its background/theme, and its grid and axes.
     let (camera, guides) = (app.cam, crate::control::window_guides(app));
     let bg = match app.preferences.viewport_background_colours() {
@@ -912,7 +917,11 @@ fn save_animation(app: &mut SolveApp, name: &str, motion: impl FnOnce(&mut Sessi
         // Cut as the viewport is (a copy leaves the section out).
         sc.section = app.session.section.clone();
         let made = motion(&mut sc).and_then(|mut request| {
-            let capture = json!({"path":path,"camera":camera,"grid":guides.grid,"axes":guides.axes,"fps":STEPS_PER_S,"background":bg});
+            let mut capture = json!({"path":path,"camera":camera,"grid":guides.grid,"axes":guides.axes,"fps":STEPS_PER_S,"background":bg});
+            if let Some((width, height)) = size {
+                capture["width"] = json!(width);
+                capture["height"] = json!(height);
+            }
             if let (Some(request), Some(capture)) = (request.as_object_mut(), capture.as_object()) {
                 request.extend(capture.clone());
             }
