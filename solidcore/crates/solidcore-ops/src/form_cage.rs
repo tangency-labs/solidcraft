@@ -8,6 +8,7 @@ pub use kernel::extrusion::{Selection as ExtrusionSelection, Wall as ExtrusionWa
 pub use kernel::projection::Projection;
 pub use kernel::{Primitive, MAX_FACES, MAX_POINTS};
 use solidcore::geom::spline_interpolation;
+pub use solidcore::geom::spline_interpolation::closed_curve as interpolate_closed_curve;
 pub use solidcore::geom::spline_interpolation::curve as interpolate_curve;
 
 /// Coordinates and oriented quad faces of a generated control cage.
