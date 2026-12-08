@@ -573,14 +573,7 @@ pub fn polyline(points: &[Point3]) -> Result<Curve> {
 /// A section curve given as homogeneous numbers as a [`Plain`]: each point's coordinates over its
 /// weight.
 fn plain_of(c: &SectionCurve) -> Result<Plain> {
-    if c.points.is_empty()
-        || c.knots.len() != c.points.len() + c.degree + 1
-        || c.points
-            .iter()
-            .any(|h| !h.iter().all(|x| x.is_finite()) || h[3] <= 0.0)
-    {
-        return Err(invalid("a section curve that is not a valid NURBS curve"));
-    }
+    crate::sweep::loft_sections::runs::check(c)?;
     let (points, weights) = c
         .points
         .iter()
@@ -678,6 +671,9 @@ pub fn warp_rail_station(
         || size <= 0.0
     {
         return Err(invalid("a station warped by three to sixteen guide rails"));
+    }
+    if !(normal.x.is_finite() && normal.y.is_finite() && normal.z.is_finite()) {
+        return Err(invalid("a station's plane's normal is not finite"));
     }
     let normal = normal
         .unitize()
@@ -2011,6 +2007,13 @@ mod tests {
         }
         // two rails do not warp a station
         assert!(warp_rail_station(&refined, &gs[..2], &half[..2], Vec3::Z, 20.0).is_err());
+        // a normal not finite is refused, not turned into points not finite
+        let nan = Vec3::new(f64::NAN, 0.0, 1.0);
+        assert!(warp_rail_station(&refined, &gs, &half, nan, 20.0).is_err());
+        // a line whose knots span nothing is not a curve to refine
+        let mut flat = square[0].clone();
+        flat.knots = vec![0.0; 4];
+        assert!(refine_for_rails(&[vec![flat]], 4).is_err());
     }
 
     #[test]
