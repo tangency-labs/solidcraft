@@ -2413,6 +2413,71 @@ impl Dialog {
         self.skipped_pattern_members = members;
     }
 
+    /// A non-sketch, non-construction feature clicked in History or Browser Features while a
+    /// pattern or Mirror is picking its objects (`active == 0`) switches Object Type to Features
+    /// so the pick is taken rather than silently ignored (#28549).
+    pub(crate) fn switch_pattern_to_features(&mut self, s: &Session, id: u64) -> bool {
+        if self.active != 0
+            || !is_pattern(&self.kind)
+            || !self.inputs.first().is_some_and(|i| i.accept == BODIES || i.accept == selection::OCCURRENCES)
+            || !s.doc.feature(id).is_some_and(|f| !matches!(f.kind, FeatureKind::Sketch { .. }) && !f.kind.is_construction())
+        {
+            return false;
+        }
+        self.set_pattern_object_type(s, 1);
+        true
+    }
+
+    /// Switch a pattern or Mirror dialog's Object Type (`0` Bodies, `1` Features, `2` Components),
+    /// preserving each type's existing picks in `other_objects`.
+    fn set_pattern_object_type(&mut self, s: &Session, ty: usize) {
+        let Some(inp) = self.inputs.first_mut() else { return };
+        let cur = match inp.accept {
+            selection::FEATURES => 1,
+            selection::OCCURRENCES => 2,
+            _ => 0,
+        };
+        if ty == cur {
+            return;
+        }
+        let from_bodies = cur == 0;
+        inp.accept = match ty {
+            1 => selection::FEATURES,
+            2 => selection::OCCURRENCES,
+            _ => BODIES,
+        };
+        inp.label = objects_label(inp.accept);
+        // The pre-selection moved into this input when the dialog opened, so switching back
+        // restores what that type held instead of losing it; each type keeps its own. Bodies
+        // changed since Components was left become the placements they are in; Bodies left as
+        // they came back (or giving no placement) give the Components kept back; and Components
+        // with none kept take the placements of the Bodies kept.
+        let saved = self.other_objects.get_mut(ty).map(std::mem::take).unwrap_or_default();
+        let items = std::mem::take(&mut inp.items);
+        let next = if ty == 2 {
+            let unchanged = from_bodies && items == self.other_objects[0];
+            if !saved.is_empty() && (!from_bodies || unchanged) {
+                saved
+            } else {
+                let placed = crate::pattern_components::as_placements(s, if from_bodies { &items } else { &self.other_objects[0] });
+                if placed.is_empty() { saved } else { placed }
+            }
+        } else {
+            saved
+        };
+        if let Some(slot) = self.other_objects.get_mut(cur) {
+            *slot = items;
+        }
+        // Bodies keeps a copy of what it came back with, so that leaving it unchanged for
+        // Components can tell (the slot is written again when Bodies is left).
+        if ty == 0 {
+            self.other_objects[0].clone_from(&next);
+        }
+        inp.items = next;
+        self.active = 0;
+        self.error = None;
+    }
+
     /// The chat's picker takes a step or a body clicked in the History or the Browser into the
     /// list that takes it, whichever list is active (#11318): make that list the active one.
     /// Other dialogs keep their active input.
@@ -4503,8 +4568,9 @@ fn is_pattern(k: &Kind) -> bool {
 /// timeline, e.g. a hole), or, for a pattern (not a mirror), components (placed again).
 fn object_type_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, s: &Session) {
     // Components creates placements directly, while Edit Feature must redefine a timeline feature.
-    let components = !matches!(d.kind, Kind::Mirror) && d.editing.is_none();
-    let Some(inp) = d.inputs.first_mut() else { return };
+    let components = d.editing.is_none();
+    let mirror = matches!(d.kind, Kind::Mirror);
+    let Some(inp) = d.inputs.first() else { return };
     let cur = match inp.accept {
         selection::FEATURES => 1,
         selection::OCCURRENCES => 2,
@@ -4518,48 +4584,14 @@ fn object_type_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, s: &Sess
         [crate::tool_form::Field::choice("pat_obj", "Object Type", &mut ty, choices).with_help(tr!("ui.pattern_object_type_tip"))],
     );
     if ty != cur {
-        let from_bodies = cur == 0;
-        inp.accept = match ty {
-            1 => selection::FEATURES,
-            2 => selection::OCCURRENCES,
-            _ => BODIES,
-        };
-        inp.label = objects_label(inp.accept);
-        // The pre-selection moved into this input when the dialog opened, so switching back
-        // restores what that type held instead of losing it; each type keeps its own. Bodies
-        // changed since Components was left become the placements they are in; Bodies left as
-        // they came back (or giving no placement) give the Components kept back; and Components
-        // with none kept take the placements of the Bodies kept.
-        let saved = d.other_objects.get_mut(ty).map(std::mem::take).unwrap_or_default();
-        let items = std::mem::take(&mut inp.items);
-        let next = if ty == 2 {
-            let unchanged = from_bodies && items == d.other_objects[0];
-            if !saved.is_empty() && (!from_bodies || unchanged) {
-                saved
-            } else {
-                let placed = crate::pattern_components::as_placements(s, if from_bodies { &items } else { &d.other_objects[0] });
-                if placed.is_empty() { saved } else { placed }
-            }
-        } else {
-            saved
-        };
-        if let Some(slot) = d.other_objects.get_mut(cur) {
-            *slot = items;
-        }
-        // Bodies keeps a copy of what it came back with, so that leaving it unchanged for
-        // Components can tell (the slot is written again when Bodies is left).
-        if ty == 0 {
-            d.other_objects[0].clone_from(&next);
-        }
-        inp.items = next;
-        d.active = 0;
-        d.error = None;
+        d.set_pattern_object_type(s, ty);
     }
-    if components && ty == 0 {
+    if components && !mirror && ty == 0 {
         crate::pattern_components::offer_row(d, host, s);
     }
     // Placements that are not a component's first one are placed once, with no timeline feature.
     if components
+        && !mirror
         && ty == 2
         && let Some(inp) = d.inputs.first()
         && !inp.items.is_empty()
@@ -4930,7 +4962,12 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
             | "construct.plane.three_points"
             | "construct.plane.perpendicular"
             | "construct.plane.square_to_line"
-            | "construct.point.along_path",
+            | "construct.point.along_path"
+            | "construct.axis.through_cylinder"
+            | "construct.axis.normal_to_face"
+            | "construct.axis.two_planes"
+            | "construct.axis.two_points"
+            | "construct.axis.edge",
         keys,
         ..
     } = &d.kind
@@ -9579,7 +9616,14 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                 }
             };
             let mut p = json!({"plane": plane});
-            pattern_objects(s, sels(d, 0), false, &mut p);
+            if d.pattern_uses_components() {
+                // Each picked placement is mirrored itself, whichever of its component it is.
+                let ids: Vec<String> =
+                    sels(d, 0).iter().filter_map(|x| if let Sel::Occurrence { path } = x { path.last().map(u64::to_string) } else { None }).collect();
+                p["components"] = json!(ids);
+            } else {
+                pattern_objects(s, sels(d, 0), false, &mut p);
+            }
             ("solid.mirror", p)
         }
         Kind::PatternRect { count, spacing, count2, spacing2, extent, extent2, list, list2 } => {
@@ -9903,6 +9947,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                 // The edge itself, so the command finds the face along it and the plane follows
                 // the edge (`axis_param` gives a straight edge as a fixed line).
                 Some(Sel::Edge { point, .. }) if edge_only => json!({"edge": pt(*point)}),
+                // A sketch line by reference, so the plane follows the line when its sketch
+                // changes (#28545): as a fixed line it stayed where the line had been. A sketch
+                // circle or arc has no line; its axis goes on as before.
+                Some(line @ Sel::SketchCurve { .. }) if round_axis(&app.session, line).is_none() => construct_ref(app, line)?,
                 Some(x) => axis_param(app, x)?,
                 None => d.extra.get("axis").cloned().ok_or("pick an axis")?,
             };
@@ -10755,6 +10803,12 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             }
             // The Component name goes with New Component only (`dialogs_new_component::apply`).
             if k == crate::dialogs_new_component::NAME {
+                continue;
+            }
+            // Join goes with bodies, the copy's kind and whether it follows with components.
+            if matches!(d.kind, Kind::Mirror)
+                && (if d.pattern_uses_components() { k == "combine" || k == "name" || k == "feature_edit_name" } else { k == "as" || k == "follow" })
+            {
                 continue;
             }
             // Saved selection mode is editor state, not a command parameter.
@@ -13296,6 +13350,29 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             }
             d
         }
+        // Every axis is made of picks: its own form comes back with each one shown, and the exact
+        // saved references are kept until a new pick replaces them (#28024).
+        FeatureKind::ConstructionAxis { .. } => {
+            let mut world = f.kind.clone();
+            world.transform_geometry(&feature_frame(s, f.component));
+            let FeatureKind::ConstructionAxis { def } = &world else { return None };
+            let (command, refs) = solidcraft_engine::cmd::picked_axis_refs(def);
+            let mut d = start(command)?;
+            let keys = match &d.kind {
+                Kind::Construct { keys, .. } => keys.clone(),
+                _ => return None,
+            };
+            for (key, reference) in refs {
+                // Keep the exact saved references when no new pick has replaced them. Fixed
+                // points also need a visible pick to keep the shared form complete; a reference
+                // that cannot be shown now leaves its row empty to pick again.
+                let Some(input) = keys.iter().position(|k| *k == key).and_then(|i| d.inputs.get_mut(i)) else { continue };
+                let (Some(pick), Ok(saved)) = (saved_pick(s, reference), serde_json::to_value(reference)) else { continue };
+                input.items = vec![pick];
+                d.extra.insert(key.into(), saved);
+            }
+            d
+        }
         FeatureKind::ConstructionPlane { plane: PlaneRef::Tangent { face, reference, .. } } => {
             let mut d = start("construct.plane.tangent")?;
             d.kind = Kind::simple_restore(&f.kind)?;
@@ -14313,6 +14390,36 @@ mod refused_ok_tests {
         session.execute(id, params).expect("the command makes the plane from the edge");
         dialog.inputs[1].items = vec![Sel::Axis { name: "X".into() }];
         assert_eq!(preview_commands(&app, &dialog).err().as_deref(), Some("select a plane first"));
+    }
+
+    /// #28545: with a plane picked too, a sketch line as the axis goes to the command by
+    /// reference, not as the fixed line it lies on now, so the plane follows the sketch. Edit
+    /// Feature shows the line again.
+    #[test]
+    fn a_plane_and_a_sketch_line_build_a_plane_that_keeps_the_line() {
+        let mut session = Session::default();
+        let sketch = session.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        session.execute("sketch.line", &json!({"points":[[0,10],[30,10]],"ids":["hinge"]})).unwrap();
+        session.execute("sketch.finish", &json!({})).unwrap();
+        let mut app = SolveApp::new(session, Default::default());
+        let mut dialog = Dialog::for_command(&app, "construct.plane.at_angle").expect("the command has a dialog");
+        dialog.inputs[0].items = vec![Sel::Plane { name: "XZ".into() }];
+        dialog.inputs[1].items = vec![Sel::SketchCurve { id: "hinge".into(), sketch: Some(sketch) }];
+        let commands = preview_commands(&app, &dialog).expect("a plane and a sketch line form a command");
+        let (id, params) = commands.first().unwrap();
+        assert_eq!(params["axis"], json!({"sketch": sketch, "curve": "hinge"}), "the line by reference: {params}");
+        assert_eq!(params["base"], json!("XZ"), "{params}");
+        app.session.execute(id, params).expect("the command makes the plane");
+        let made = app.session.doc.features.last().unwrap();
+        let FeatureKind::ConstructionPlane { plane: solidcraft_engine::doc::PlaneRef::AtAngle { line, .. } } = &made.kind else {
+            panic!("{:?}", made.kind)
+        };
+        assert!(
+            matches!(line.as_deref(), Some(solidcraft_engine::doc::construct::GeoRef::SketchCurve { curve, .. }) if curve == "hinge"),
+            "the feature keeps the line: {line:?}"
+        );
+        let edit = for_feature(&app, made.id, None).expect("the plane edits");
+        assert!(matches!(&edit.inputs[1].items[..], [Sel::SketchCurve { id, .. }] if id == "hinge"), "{:?}", edit.inputs[1].items);
     }
 
     /// A box, and a hole dialog with a position picked on its top.

@@ -104,9 +104,17 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
         "ui.origin" => app.set_origin_shown(!app.origin_shown()),
         "ui.unsection" => drop(app.run("inspect.section", json!({"clear": true}))),
         "ui.analysisVisible" => crate::browser::set_analysis_shown(app, app.session.section_folder.is_some()),
+        "ui.nameDimension" => {
+            if let Some(constraint) = p.get("constraint").and_then(Value::as_str) {
+                crate::dim_view::name_driven(app, constraint);
+            }
+        }
         "ui.sectionView" => {
-            if let Some(face) = p.get("face").and_then(|f| serde_json::from_value::<Sel>(f.clone()).ok()) {
-                section_view(app, face);
+            // A face, or an origin or construction plane by its name (#28448).
+            let face = p.get("face").and_then(|f| serde_json::from_value::<Sel>(f.clone()).ok());
+            let plane = p.get("plane").and_then(Value::as_str).map(|name| Sel::Plane { name: name.to_string() });
+            if let Some(on) = face.or(plane) {
+                section_view(app, on);
             }
         }
         // Removing a section's last plane turns it off.
@@ -301,11 +309,12 @@ fn ids_of(p: &Value, k: &str) -> Option<Vec<u64>> {
     (!ids.is_empty()).then_some(ids)
 }
 
-/// Section View on a face: the Section Analysis dialog on the face's plane (its outward normal,
-/// unflipped, so a positive distance cuts into the part). With a section on (its planes shown or
+/// Section View on a face, or on an origin or construction plane: the Section Analysis dialog
+/// on the face's plane (its outward normal, unflipped, so a positive distance cuts into the
+/// part) or on the plane itself. With a section on (its planes shown or
 /// hidden) the plane joins it, keeping the section's hatch: at 0 it hides nothing more, and moved in it cuts away its
 /// own side as well, the other planes' cuts staying.
-fn section_view(app: &mut SolveApp, face: Sel) {
+fn section_view(app: &mut SolveApp, on: Sel) {
     let adding = !app.session.section.is_empty() || !app.session.section_hidden.is_empty();
     let section_hatch = app.session.section_hatch;
     app.start_section_edit();
@@ -318,7 +327,7 @@ fn section_view(app: &mut SolveApp, face: Sel) {
             *hatch = section_hatch;
         }
         if let Some(plane) = d.inputs.first_mut() {
-            plane.items = vec![face];
+            plane.items = vec![on];
         }
     }
 }

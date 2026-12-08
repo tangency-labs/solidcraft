@@ -204,6 +204,62 @@ fn clicking_an_unnamed_driven_dimension_asks_for_its_name_and_inserts_it() {
     crate::dim_view::cancel();
 }
 
+/// #28554: a driven dimension without a name offers Name Dimension in its right-click menu. It
+/// opens the naming prompt with the suggested name, without a value being typed, and Enter gives
+/// the dimension that name as one undo step. A named or a driving dimension has no such item.
+#[test]
+fn a_driven_dimension_is_named_from_its_right_click_menu() {
+    use crate::context_menu::{Target, items, run_item};
+    let mut h = line([20., 0.]);
+    let r = h.app.run("sketch.dimension", json!({"entities":["l1.start","l1.end"],"driven":true,"text_at":[10,20]})).unwrap();
+    let driven = r["created"]["dimensions"][0].as_str().expect("the driven dimension's id").to_owned();
+    let sketch = h.app.session.active_sketch.expect("the sketch being edited");
+    let suggested = format!("{}_distance", h.app.session.doc.feature(sketch).unwrap().name.to_lowercase());
+    let name_of =
+        |h: &Harness| h.app.session.doc.sketch(sketch).unwrap().constraints.iter().find(|c| c.id == driven).and_then(|c| c.driven_param.clone());
+    h.settle();
+    h.app.session.selection = vec![solidcraft_engine::Sel::SketchConstraint { id: driven.clone() }];
+    let menu = items(&h.app, &Target::Viewport);
+    let item = menu.iter().find(|i| i.id == "ui.nameDimension").expect("an unnamed driven dimension offers Name Dimension");
+    assert_eq!(item.params, Some(json!({"constraint": driven})));
+    run_item(&mut h.app, item, egui::pos2(0.0, 0.0));
+    h.frames(5);
+    assert!(h.widget("Name the driven dimension").is_some(), "the item asks for a name");
+    assert!(!crate::dim_view::editing(), "no value is opened for typing");
+    assert_eq!(name_of(&h), None, "nothing is named before the name is given");
+    // Esc closes the prompt and names nothing.
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(3);
+    assert!(h.widget("Name the driven dimension").is_none());
+    assert_eq!(name_of(&h), None);
+    assert!(h.app.session.active_sketch.is_some(), "Esc closes the prompt, not the sketch");
+    // Hiding the dimensions closes the prompt: it would wait unseen and keep clicks from the view.
+    run_item(&mut h.app, item, egui::pos2(0.0, 0.0));
+    h.frames(5);
+    assert!(h.widget("Name the driven dimension").is_some());
+    h.app.run("sketch.options", json!({"show_dimensions": false})).unwrap();
+    h.frames(3);
+    assert!(h.widget("Name the driven dimension").is_none(), "hidden with the dimensions");
+    h.app.run("sketch.options", json!({"show_dimensions": true})).unwrap();
+    h.frames(3);
+    assert!(h.widget("Name the driven dimension").is_none(), "and not back when they show again");
+    // Enter takes the suggested name.
+    run_item(&mut h.app, item, egui::pos2(0.0, 0.0));
+    h.frames(5);
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    assert_eq!(name_of(&h).as_deref(), Some(suggested.as_str()), "{:?}", h.app.status);
+    assert!(h.widget("Name the driven dimension").is_none(), "the prompt closes");
+    assert!(h.app.session.doc.is_driven_param(&suggested), "the name is a read-only parameter other sketches can use");
+    // Named now: the item is gone; a driving dimension never has it.
+    h.app.session.selection = vec![solidcraft_engine::Sel::SketchConstraint { id: driven.clone() }];
+    assert!(!items(&h.app, &Target::Viewport).iter().any(|i| i.id == "ui.nameDimension"), "a named dimension has its name");
+    // One undo step takes the name away again.
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(name_of(&h), None, "naming is one undo step");
+    crate::dim_view::cancel();
+}
+
 /// A new dimension's value keeps what was typed when a driven dimension is named from it: the
 /// naming changes the design the draft was made on, and the draft was dropped with its value.
 /// Esc in the prompt goes back to the value and names nothing.
