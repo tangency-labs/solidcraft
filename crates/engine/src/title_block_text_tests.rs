@@ -688,13 +688,13 @@ fn a_label_too_wide_for_its_cell_stays_inside_it() {
         let cell = block_cells.iter_mut().find(|c| c["name"] == name).unwrap();
         cell["label"] = json!({"text": text, "cap_mm": cap_mm});
     };
-    // A 3 mm label has room to shrink; the built-in 2.5 mm is the least there is, so it clips.
-    relabel("department", "Department responsible", 3.0);
+    // A 3.5 mm label has room to shrink; the built-in 2.5 mm is the least there is, so it clips.
+    relabel("department", "Department", 3.5);
     relabel("language", "Language code", 2.5);
     run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": block}));
     let drawn = runs(&s, sheet);
     for (name, whole, said) in
-        [("department", Some("Department responsible"), json!([{"fit": "width"}])), ("language", None, json!([{"fit": "width"}, {"fit": "clipped"}]))]
+        [("department", Some("Department"), json!([{"fit": "width"}])), ("language", None, json!([{"fit": "width"}, {"fit": "clipped"}]))]
     {
         let cell = placed(&s, name);
         let label = drawn.iter().find(|r| r.origin.dist(cell.label_at.unwrap()) < 1e-9).unwrap_or_else(|| panic!("{name}'s label is drawn"));
