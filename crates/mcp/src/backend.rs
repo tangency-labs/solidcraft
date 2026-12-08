@@ -39,8 +39,10 @@ impl DesignState {
 
 /// Outcome error from calling `engine.batch`: distinguishes an explicit `{"ok": false}`
 /// reply (or pre-send unrun refusal) from a lost connection / bad reply where the app may have run.
-pub(crate) enum BatchCallError {
+pub enum BatchCallError {
+    /// Explicit refusal from the app (`{"ok": false}`) or a pre-send unrun refusal.
     AppRefused(String),
+    /// Transport failure or lost/malformed reply where the app may have run the call.
     Transport(String),
 }
 
