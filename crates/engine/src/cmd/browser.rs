@@ -2161,6 +2161,33 @@ fn replace_body_names(v: &mut Value, renames: &BTreeMap<String, String>, names_b
     }
 }
 
+/// Like [`replace_body_names`], but compares against the pre-remap JSON `orig` and only updates
+/// strings that `remap_bodies` / anchor remapping left untouched (`orig == curr`). Prevents chained
+/// batch renames (`A -> X`, `B -> A`) from applying a second rename pass to already-remapped refs.
+fn replace_unremapped_body_names(orig: &Value, curr: &mut Value, renames: &BTreeMap<String, String>, names_body: bool, depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    match (orig, curr) {
+        (Value::String(o), Value::String(c)) if names_body && o == c => {
+            if let Some(new) = renames.get(c.as_str()) {
+                *c = new.clone();
+                true
+            } else {
+                false
+            }
+        }
+        (Value::Array(oa), Value::Array(ca)) => {
+            oa.iter().zip(ca.iter_mut()).fold(false, |acc, (ox, cx)| replace_unremapped_body_names(ox, cx, renames, names_body, depth + 1) | acc)
+        }
+        (Value::Object(oo), Value::Object(co)) => co.iter_mut().fold(false, |acc, (k, cx)| {
+            let Some(ox) = oo.get(k) else { return acc };
+            replace_unremapped_body_names(ox, cx, renames, BODY_KEYS.contains(&k.as_str()), depth + 1) | acc
+        }),
+        _ => false,
+    }
+}
+
 /// A frame member feature's bodies by member id (line, pair or piece), as its own result made
 /// them: what pins each member's name to its member. `None` for any other feature, or when they
 /// don't pair up: not one body per member, or a body named what another member is pinned to.
@@ -2841,6 +2868,7 @@ pub(super) fn rename_import_bodies_batch(
     let renames_btree: BTreeMap<String, String> = accepted.iter().map(|(old, _, target)| (old.clone(), target.clone())).collect();
     let pairs: Vec<(String, String)> = accepted.iter().map(|(old, _, target)| (old.clone(), target.clone())).collect();
     let max_k = accepted.iter().map(|(_, k, _)| *k).max().unwrap_or(0);
+    let has_chain = renames_btree.values().any(|target| renames_btree.contains_key(target));
 
     let apply = |d: &mut solidcraft_doc::Document| -> Result<()> {
         for ((id, made, left_out, layout), pins) in later.iter().zip(&later_pins) {
@@ -2881,6 +2909,8 @@ pub(super) fn rename_import_bodies_batch(
                     b.clone_from(target);
                 }
             }
+            let skip_json = matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::MeshImport { .. });
+            let orig_json = if has_chain && !skip_json { serde_json::to_value(&f.kind).ok() } else { None };
             f.kind.remap_bodies(&renames_btree);
             if let FeatureKind::Sketch { plane, sketch } = &mut f.kind
                 && let Some(anchor) = super::sketch::face::anchor_mut(plane)
@@ -2939,11 +2969,15 @@ pub(super) fn rename_import_bodies_batch(
                     }
                 }
             }
-            if matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::MeshImport { .. }) {
+            if skip_json {
                 continue;
             }
             let Ok(mut v) = serde_json::to_value(&f.kind) else { continue };
-            if replace_body_names(&mut v, &renames_btree, false, 0) {
+            let changed = match orig_json.as_ref() {
+                Some(orig) => replace_unremapped_body_names(orig, &mut v, &renames_btree, false, 0),
+                None => replace_body_names(&mut v, &renames_btree, false, 0),
+            };
+            if changed {
                 match serde_json::from_value(v) {
                     Ok(k) => f.kind = k,
                     Err(e) => failed = Some(e.to_string()),
@@ -2959,7 +2993,6 @@ pub(super) fn rename_import_bodies_batch(
                 d.rename_canvas_body(old, target, &st);
             }
         }
-        super::sketch_project::follow_placed_renames_batch(d, &st, &placed, &renames_btree);
         Ok(())
     };
 
@@ -2983,6 +3016,16 @@ pub(super) fn rename_import_bodies_batch(
             }
         }
         return any;
+    }
+
+    s.refresh();
+    // Resolve placed-body projection/tool renames against the post-batch model state so a name
+    // freed by an earlier rename in this batch does not collide under WorldNames.
+    if !placed.is_empty() {
+        let post_st = s.model.state();
+        if super::sketch_project::follow_placed_renames_batch_session(s, &post_st, &placed, &renames_btree) {
+            s.refresh();
+        }
     }
 
     true

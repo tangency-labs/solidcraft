@@ -6276,10 +6276,8 @@ fn sync_names(s: &mut Session, comp: u64, feature: u64, source_name: &str, sourc
         })
         .collect();
     // Syncing linked bodies' names doesn't move a body local history removed (#28147); apply
-    // all accepted renames in a single pass and refresh once.
-    if super::browser::rename_import_bodies_batch(s, "component.relink", feature, &candidates, warnings) {
-        s.refresh();
-    }
+    // all accepted renames in a single pass and refresh inside rename_import_bodies_batch.
+    super::browser::rename_import_bodies_batch(s, "component.relink", feature, &candidates, warnings);
     let name = source_name.trim();
     let own = s.doc.components.iter().find(|c| c.id == comp).map(|c| c.name.clone());
     let taken = s.doc.features.iter().any(|f| f.name == name && f.id != feature);
