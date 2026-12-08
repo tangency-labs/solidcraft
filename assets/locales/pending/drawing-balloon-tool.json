@@ -1,6 +1,7 @@
 {
   "en": {
     "ui.drawing_balloon.parts_list": "Parts list {number} · {sheet}",
+    "ui.drawing_balloon_tool.not_component": "A balloon needs a part placed as a component. This edge is on the design's own body.",
     "ui.drawing_balloon_tool.pick": "Click an edge of a part in a drawing view.",
     "ui.drawing_balloon_tool.place": "Click the sheet to place the balloon.",
     "ui.drawing_panel.balloon": "Balloon",
@@ -8,6 +9,7 @@
   },
   "ar": {
     "ui.drawing_balloon.parts_list": "قائمة الأجزاء {number} · {sheet}",
+    "ui.drawing_balloon_tool.not_component": "يحتاج البالون إلى جزء موضوع كمكوّن. هذه الحافة على جسم التصميم نفسه.",
     "ui.drawing_balloon_tool.pick": "انقر على حافة جزء في المسقط.",
     "ui.drawing_balloon_tool.place": "انقر على الورقة لوضع البالون.",
     "ui.drawing_panel.balloon": "بالون",
@@ -15,6 +17,7 @@
   },
   "de": {
     "ui.drawing_balloon.parts_list": "Stückliste {number} · {sheet}",
+    "ui.drawing_balloon_tool.not_component": "Eine Positionsnummer braucht ein als Komponente platziertes Bauteil. Diese Kante liegt auf dem eigenen Körper der Konstruktion.",
     "ui.drawing_balloon_tool.pick": "Klicken Sie auf eine Kante eines Bauteils in der Ansicht.",
     "ui.drawing_balloon_tool.place": "Klicken Sie auf das Blatt, um die Positionsnummer zu platzieren.",
     "ui.drawing_panel.balloon": "Positionsnummer",
@@ -22,6 +25,7 @@
   },
   "he": {
     "ui.drawing_balloon.parts_list": "רשימת חלקים {number} · {sheet}",
+    "ui.drawing_balloon_tool.not_component": "בלון צריך חלק שמוקם כרכיב. הקצה הזה נמצא על הגוף של התכנון עצמו.",
     "ui.drawing_balloon_tool.pick": "לחצו על קצה של חלק בתצוגת השרטוט.",
     "ui.drawing_balloon_tool.place": "לחצו על הגיליון כדי למקם את הבלון.",
     "ui.drawing_panel.balloon": "בלון",
@@ -29,6 +33,7 @@
   },
   "ja": {
     "ui.drawing_balloon.parts_list": "部品表 {number} · {sheet}",
+    "ui.drawing_balloon_tool.not_component": "バルーンにはコンポーネントとして配置された部品が必要です。このエッジは設計自体のボディ上にあります。",
     "ui.drawing_balloon_tool.pick": "図面ビューで部品のエッジをクリックします。",
     "ui.drawing_balloon_tool.place": "シートをクリックしてバルーンを配置します。",
     "ui.drawing_panel.balloon": "バルーン",
@@ -36,6 +41,7 @@
   },
   "ko": {
     "ui.drawing_balloon.parts_list": "부품 목록 {number} · {sheet}",
+    "ui.drawing_balloon_tool.not_component": "풍선에는 구성 요소로 배치된 부품이 필요합니다. 이 모서리는 설계 자체의 바디에 있습니다.",
     "ui.drawing_balloon_tool.pick": "도면 뷰에서 부품의 모서리를 클릭하세요.",
     "ui.drawing_balloon_tool.place": "시트를 클릭하여 풍선을 배치하세요.",
     "ui.drawing_panel.balloon": "풍선",
@@ -43,6 +49,7 @@
   },
   "vi": {
     "ui.drawing_balloon.parts_list": "Danh sách chi tiết {number} · {sheet}",
+    "ui.drawing_balloon_tool.not_component": "Bóng chú thích cần một chi tiết được đặt làm thành phần. Cạnh này nằm trên thân của chính thiết kế.",
     "ui.drawing_balloon_tool.pick": "Bấm vào một cạnh của chi tiết trong hình chiếu.",
     "ui.drawing_balloon_tool.place": "Bấm vào tờ bản vẽ để đặt bóng chú thích.",
     "ui.drawing_panel.balloon": "Bóng chú thích",
@@ -50,6 +57,7 @@
   },
   "zh": {
     "ui.drawing_balloon.parts_list": "零件明细表 {number} · {sheet}",
+    "ui.drawing_balloon_tool.not_component": "序号气泡需要以组件方式放置的零件。此边位于设计自身的实体上。",
     "ui.drawing_balloon_tool.pick": "点击工程图视图中零件的边。",
     "ui.drawing_balloon_tool.place": "点击图纸以放置序号气泡。",
     "ui.drawing_panel.balloon": "序号气泡",

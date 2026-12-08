@@ -563,7 +563,7 @@ fn right_click_opens_the_shared_menu_on_what_is_under_the_pointer() {
     assert_eq!(picked(&h), [dimension], "the right-click selects the dimension under it");
     let rows = labels(&h);
     assert_eq!(&rows[..2], ["Edit Text", "Delete"], "{rows:?}");
-    for row in ["Base View", "Dimension", "Note", "Undo", "Redo"] {
+    for row in ["Base View", "Dimension", "Center Mark", "Note", "Undo", "Redo"] {
         assert!(rows.iter().any(|label| label == row), "{row} is offered: {rows:?}");
     }
     let undo = h.app.session.undo.len();
@@ -602,6 +602,15 @@ fn right_click_opens_the_shared_menu_on_what_is_under_the_pointer() {
     h.frames(3);
     assert!(!crate::drawing_workspace::placing_note(&h.app));
     assert_eq!(crate::context_menu::describe(&h.app)["open"], false, "and opens no menu");
+    // The centre tools are there too, beside Dimension and Note (#25430).
+    h.step(&json!({"click": screen(300.0, 60.0), "button": "right"})).unwrap();
+    h.frames(3);
+    crate::context_menu::pick(&mut h.app, "Center Mark").unwrap();
+    h.frames(3);
+    assert!(crate::drawing_workspace::placing_centre_mark(&h.app), "the menu's Center Mark starts the tool");
+    h.step(&json!({"click": screen(300.0, 60.0), "button": "right"})).unwrap();
+    h.frames(3);
+    assert!(!crate::drawing_workspace::placing_centre_mark(&h.app));
 
     // `ui.menu` at a point opens the same menu on what is there.
     h.call("ui.menu", json!({"x": screen(140.0, 180.0)[0], "y": screen(140.0, 180.0)[1]}));
@@ -1711,6 +1720,26 @@ fn balloon_tool_points_a_balloon_at_the_part_clicked_and_stays_in_hand() {
     assert!(crate::drawing_workspace::start(&mut h.app, "drawing.balloon"));
     h.frames(4);
     finish_leaves(&mut h, crate::drawing_workspace::placing_balloon);
+}
+
+/// In a drawing of a plain part, with no components, the Balloon tool refuses the edge at the first
+/// click, in plain words, and keeps no pick (#25430's hands-on check): before, it took the click and
+/// the engine refused at the second click in its own words. Nothing changes, so undo still takes the
+/// step before.
+#[test]
+fn balloon_tool_refuses_an_edge_of_the_designs_own_body_at_the_first_click() {
+    let (mut h, _) = plate_sheet();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.balloon"));
+    h.frames(4);
+    let undo = h.app.session.undo.len();
+    click_paper(&mut h, 125.0, 175.0);
+    assert!(!crate::drawing_workspace::balloon::has_pick(&h.app), "the edge is not picked");
+    let said = h.app.status.clone().map(|(text, _, error)| (text, error));
+    assert_eq!(said, Some(("A balloon needs a part placed as a component. This edge is on the design's own body.".into(), true)));
+    click_paper(&mut h, 100.0, 150.0);
+    assert!(h.app.session.drawing("drawing.inspect").unwrap().balloons.is_empty(), "nothing is placed");
+    assert_eq!(h.app.session.undo.len(), undo, "and no step is added");
+    assert!(crate::drawing_workspace::placing_balloon(&h.app), "the tool stays in hand");
 }
 
 /// The Center Mark tool marks the centre of the circle or arc clicked (#25430): one mark in one undo
