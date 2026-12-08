@@ -13,8 +13,8 @@ import zipfile
 import numpy as np
 
 
-def mine(design, inventory, shot, out, world_pairs=False, other_candidates=False):
-    world_pairs = world_pairs or other_candidates
+def mine(design, inventory, shot, out, world_pairs=False, other_candidates=False, full_retained=False):
+    world_pairs = world_pairs or other_candidates or full_retained
     inputs = (design, inventory, shot)
     def digest(p):
         with p.open("rb") as f:
@@ -65,7 +65,7 @@ def mine(design, inventory, shot, out, world_pairs=False, other_candidates=False
             assert len(ix)==r["triangles"] and len(ix)<=100_000
             return p, ix, r
 
-        def world_capture(p, ix, r, target, base):
+        def world_capture(p, ix, r, target, base, retained_only=False):
             # The archive stores column-major transforms. A row vector
             # therefore applies child first, then its ancestor matrix.
             column_major = np.eye(4)
@@ -86,7 +86,10 @@ def mine(design, inventory, shot, out, world_pairs=False, other_candidates=False
             # Refuse stale or incorrectly interpreted placements. There
             # is no body-name/AABB-only correspondence fallback.
             assert np.allclose(actual,native,rtol=0,atol=1e-8), base
-            for suffix,magic,bits in [("world32","PENCERT1","<f4"),("world64","PENWIT01","<f8")]:
+            formats = [("world32","PENCERT1","<f4")]
+            if not retained_only:
+                formats.append(("world64","PENWIT01","<f8"))
+            for suffix,magic,bits in formats:
                 with (out / f"{base}.{suffix}").open("xb") as f:
                     f.write(magic.encode())
                     f.write((world[ix]-camera).astype(bits).tobytes())
@@ -109,8 +112,27 @@ def mine(design, inventory, shot, out, world_pairs=False, other_candidates=False
                     f.write(b"PENWIT01")
                     f.write(p[ix].astype("<f8").tobytes())
             if world_pairs:
-                world_bounds.append(world_capture(p,ix,r,target,f"shell-{i:02}"))
+                world_bounds.append(world_capture(p,ix,r,target,f"shell-{i:02}",retained_only=full_retained))
             receipts.append({"local_id":label,"stable_target":target,"triangles":len(ix)})
+        if full_retained:
+            optical = {key(b["target"]) for b in bindings}
+            assert len(index) == len(rows) <= 1024
+            assert sum(r["triangles"] for r in rows) <= 2_000_000
+            manifest = [f"glass shell-{i:02}.world32" for i in range(len(bindings))]
+            counts = []
+            for i, r in enumerate(r for r in rows if key(r["stable_target"]) not in optical):
+                target = r["stable_target"]
+                p, ix, verified = source(target)
+                assert verified is r
+                base = f"opaque-{i:03}"
+                _, error = world_capture(p, ix, r, target, base, retained_only=True)
+                manifest.append(f"opaque {base}.world32")
+                counts.append(error)
+            assert len(manifest) == len(rows)
+            (out / "private-retained-manifest.txt").write_text("\n".join(manifest) + "\n")
+            print(json.dumps({"retained_placements_verified": len(manifest),
+                              "max_opaque_aabb_error_mm": max(counts, default=0.0),
+                              "retained_archive_triangles": sum(r["triangles"] for r in rows)}))
         if other_candidates:
             optical = {key(b["target"]) for b in bindings}
             other = []
@@ -159,5 +181,8 @@ if __name__ == "__main__":
     for n in ("design","inventory","shot","new_output_directory"):p.add_argument(n,type=Path)
     p.add_argument("--world-pairs",action="store_true")
     p.add_argument("--other-candidates",action="store_true")
+    p.add_argument("--full-retained", action="store_true", help="Stage all original camera-relative Float32 triangles privately")
     a=p.parse_args()
-    mine(a.design,a.inventory,a.shot,a.new_output_directory,a.world_pairs,a.other_candidates)
+    if a.other_candidates and a.full_retained:
+        p.error("--other-candidates and --full-retained are separate staging modes")
+    mine(a.design,a.inventory,a.shot,a.new_output_directory,a.world_pairs,a.other_candidates,a.full_retained)

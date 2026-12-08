@@ -71,12 +71,80 @@ pub fn stable_packed_winding(
     best
 }
 
+/// Unit normal with the same winding and degeneracy policy as the kernel vector normalization.
+#[must_use]
+pub fn triangle_unit_normal([a, b, c]: [Vec3; 3]) -> Option<Vec3> {
+    (b - a).cross(c - a).normalized()
+}
+
+/// Prove enough clearance using stable separating axes and a conservative projection error.
+/// False includes indeterminate cases and does not imply contact.
+#[must_use]
+pub fn triangle_gap_exceeds_clearance(a: [Vec3; 3], b: [Vec3; 3], clearance: f64) -> bool {
+    let origin = a[0];
+    let a = a.map(|p| p - origin);
+    let b = b.map(|p| p - origin);
+    let edges = |t: [Vec3; 3]| [t[1] - t[0], t[2] - t[1], t[0] - t[2]];
+    let ae = edges(a);
+    let be = edges(b);
+    let an = ae[0].cross(ae[1]);
+    let bn = be[0].cross(be[1]);
+    let separated = |axis: Vec3| {
+        let norm2 = axis.dot(axis);
+        if norm2 == 0.0 || !norm2.is_finite() {
+            return false;
+        }
+        let interval = |t: [Vec3; 3]| {
+            t.map(|p| axis.dot(p))
+                .into_iter()
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), d| {
+                    (lo.min(d), hi.max(d))
+                })
+        };
+        let (alo, ahi) = interval(a);
+        let (blo, bhi) = interval(b);
+        // Any stable separating axis is sufficient; a missed axis only causes
+        // a refusal. Account for f64 projection error before using the gap.
+        let error = 128.0
+            * f64::EPSILON
+            * a.iter()
+                .chain(&b)
+                .map(|p| {
+                    axis.x.abs() * p.x.abs() + axis.y.abs() * p.y.abs() + axis.z.abs() * p.z.abs()
+                })
+                .fold(0.0_f64, f64::max);
+        (blo - ahi).max(alo - bhi) > clearance * norm2.sqrt() + error
+    };
+    [
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        an,
+        bn,
+    ]
+    .into_iter()
+    .any(separated)
+        || ae.iter().any(|e| be.iter().any(|f| separated(e.cross(*f))))
+        || ae.iter().any(|e| separated(an.cross(*e)))
+        || be.iter().any(|e| separated(bn.cross(*e)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn widen(p: Packed) -> Vec3 {
         Vec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]))
+    }
+
+    #[test]
+    fn exact_triangle_normals_and_clearance() {
+        let a = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]].map(widen);
+        assert_eq!(triangle_unit_normal(a), Some(Vec3::Z));
+        assert_eq!(triangle_unit_normal([a[0], a[0], a[2]]), None);
+        let b = a.map(|p| p + Vec3::Z);
+        assert!(triangle_gap_exceeds_clearance(a, b, 0.9));
+        assert!(!triangle_gap_exceeds_clearance(a, b, 1.0));
     }
 
     #[test]
