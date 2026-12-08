@@ -52,12 +52,13 @@
 //!
 //! Joints along free-form curves (a spline edge) are refused as not built yet.
 
-use std::f64::consts::{FRAC_PI_2, TAU};
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU};
 
 use solidcore_record::Plane;
 use solidcraft_geom::PlaneGeom;
+use solidcraft_kernel::api::{Loop2, Plane as Frame, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
-use solidcraft_kernel::{Body, BoolOp, KernelError, PointClass, affine, half_space};
+use solidcraft_kernel::{Body, BoolOp, KernelError, PointClass, affine, half_space, revolve};
 
 use crate::weld_joints::FoundJoint;
 use crate::weld_seam::{add, len, scale, sub};
@@ -390,7 +391,7 @@ pub fn tack_weld(joint: &TackJoint, placement: &TackPlacement) -> Result<Tacks> 
     let r = l / LENGTH_OVER_RADIUS;
     let mut bodies = Vec::new();
     for (i, &[a, b]) in spans.iter().enumerate() {
-        let (body, gap) = dome(joint, &path, i, (a + b) / 2.0, b - a, r, tol)?;
+        let (body, gap) = dome(joint, &path, i, (a + b) / 2.0, b - a, r, tol, true)?;
         if gap > tol {
             notices.push(TackNotice::Gap { tack: i, gap });
         }
@@ -413,8 +414,10 @@ const NEAREST_TURNS: usize = 8;
 /// its piece in the corner. The nearest points are found by turns from the path's point: each
 /// face's nearest point to the other face's, slid along the face back into the section, until the
 /// distance between them, the gap, stops shrinking. The section holds the tack at its station: a
-/// face sloping along the path does not draw it away.
-fn dome(joint: &TackJoint, path: &Path, i: usize, s: f64, length: f64, r: f64, tol: f64) -> Result<(Body, f64)> {
+/// face sloping along the path does not draw it away. `quick`: two flat faces whose planes both
+/// hold the joint's line get the same dome from [`wedge`] (false: tests only).
+#[allow(clippy::too_many_arguments)]
+fn dome(joint: &TackJoint, path: &Path, i: usize, s: f64, length: f64, r: f64, tol: f64, quick: bool) -> Result<(Body, f64)> {
     let (on, t) = path.at(s)?;
     let nearest = |k: usize, p: [f64; 3]| -> Result<solidcraft_kernel::api::MembersClosest> {
         let (body, face) = joint.faces[k];
@@ -476,22 +479,49 @@ fn dome(joint: &TackJoint, path: &Path, i: usize, s: f64, length: f64, r: f64, t
     let [t, into] = affine::orthonormal_axes(t, add(normals[0], normals[1]))?;
     let side = affine::apply_point(&affine::rotation([0.0; 3], t, -FRAC_PI_2)?, into);
     let axis = |v: [f64; 3], k: f64| [v[0] * k, v[1] * k, v[2] * k, 0.0];
-    let place = [axis(t, length / 2.0), axis(into, r), axis(side, r), [p[0], p[1], p[2], 1.0]];
-    let mut body = profiles::ball([0.0; 3], 1.0, Some(&place))?;
-    // the flat faces' planes before the parts (the same set either way): cut by one part first,
-    // the dome has a face in that part's plane, where the other part's face often lies too, and
-    // the second cut across the two took 10-25 times as long
-    for ((n, foot), &(part, face)) in normals.into_iter().zip(feet).zip(&joint.faces) {
-        // a curved face's tangent plane would cut the dome off where the face curves away
-        if part.face_plane_normal(face)?.is_none() {
+    let flat = [joint.faces[0].0.face_plane_normal(joint.faces[0].1)?.is_some(), joint.faces[1].0.face_plane_normal(joint.faces[1].1)?.is_some()];
+    // both flat planes hold the joint's line through `p`: no gap, or flush faces in one plane
+    // across a gap
+    let on_planes = (0..2).all(|k| affine::distance_along(feet[k], normals[k], p).abs() <= tol);
+    let quick = if quick && on_planes && flat == [true, true] { wedge(p, t, normals, length / 2.0, r) } else { None };
+    let mut body = match quick {
+        Some(body) => body,
+        None => {
+            let place = [axis(t, length / 2.0), axis(into, r), axis(side, r), [p[0], p[1], p[2], 1.0]];
+            let mut body = profiles::ball([0.0; 3], 1.0, Some(&place))?;
+            // the flat faces' planes before the parts (the same set either way): cut by one part
+            // first, the dome has a face in that part's plane, where the other part's face often
+            // lies too, and the second cut across the two took 10-25 times as long
+            for ((n, foot), is_flat) in normals.into_iter().zip(feet).zip(flat) {
+                // a curved face's tangent plane would cut the dome off where the face curves away
+                if !is_flat {
+                    continue;
+                }
+                // the flat face's plane; keep the side its outward normal points to
+                let plane = Plane::from_normal(foot.into(), n).ok_or(TackRefusal::Invalid("a face's plane the kernel cannot make"))?;
+                body = half_space(&body, &plane, true)?.0.ok_or(TackRefusal::Buried { tack: i })?;
+            }
+            body
+        }
+    };
+    let (a, b) = (joint.faces[0].0, joint.faces[1].0);
+    // the dome lies on the outer side of each flat face's plane: a part whose box lies wholly
+    // behind the plane of one of its joint faces cannot reach into it, and is not cut (the cut
+    // across its face lying in the dome's side was the slow one)
+    let behind = |part: &Body| {
+        let Ok(bounds) = part.exact_bounds() else { return false };
+        let (lo, hi) = ([bounds.min.x, bounds.min.y, bounds.min.z], [bounds.max.x, bounds.max.y, bounds.max.z]);
+        (0..2).any(|k| {
+            let n = normals[k];
+            // the box's corner farthest along the normal
+            let corner = [0, 1, 2].map(|c| if n[c] >= 0.0 { hi[c] } else { lo[c] });
+            flat[k] && std::ptr::eq(joint.faces[k].0, part) && affine::distance_along(feet[k], n, corner) <= tol
+        })
+    };
+    for part in if std::ptr::eq(a, b) { vec![a] } else { vec![a, b] } {
+        if behind(part) {
             continue;
         }
-        // the flat face's plane; keep the side its outward normal points to
-        let plane = Plane::from_normal(foot.into(), n).ok_or(TackRefusal::Invalid("a face's plane the kernel cannot make"))?;
-        body = half_space(&body, &plane, true)?.0.ok_or(TackRefusal::Buried { tack: i })?;
-    }
-    let (a, b) = (joint.faces[0].0, joint.faces[1].0);
-    for part in if std::ptr::eq(a, b) { vec![a] } else { vec![a, b] } {
         body = solidcraft_kernel::boolean(&body, part, BoolOp::Cut)?.ok_or(TackRefusal::Buried { tack: i })?;
     }
     let lumps = body.lumps()?;
@@ -508,6 +538,49 @@ fn dome(joint: &TackJoint, path: &Path, i: usize, s: f64, length: f64, r: f64, t
         body = kept.ok_or(TackRefusal::Buried { tack: i })?;
     }
     Ok((body, gap))
+}
+
+/// How far from square to the joint (the cosine) a face's normal may be for [`wedge`].
+const SQUARE: f64 = 1e-9;
+
+/// [`dome`]'s ellipsoid centred at `p` (`half` along the unit `t`, `r` across) kept on the outer
+/// side of the two flat faces' planes, built in one turn: both its radii across are `r`, so it is
+/// the half ellipse `half` by `r` turned about the joint, and both planes hold the joint's line
+/// (no gap, normals square to it), so the piece between them is that half ellipse turned through
+/// the angle between the planes. `None` where that does not hold or the kernel refuses; the caller
+/// then cuts the ellipsoid by the planes.
+fn wedge(p: [f64; 3], t: [f64; 3], normals: [[f64; 3]; 2], half: f64, r: f64) -> Option<Body> {
+    let dot = |a: [f64; 3], b: [f64; 3]| affine::distance_along([0.0; 3], a, b);
+    let cross = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let [n0, n1] = normals;
+    if dot(n0, t).abs() > SQUARE || dot(n1, t).abs() > SQUARE {
+        return None;
+    }
+    // the angle the two outer sides share
+    let angle = PI - dot(n0, n1).clamp(-1.0, 1.0).acos();
+    if angle <= SQUARE {
+        return None;
+    }
+    // the turn starts in face 0's plane, on face 1's outer side, and turns towards face 0's normal
+    // (a revolution turns towards its frame's normal, x across y)
+    let c = cross(t, n0);
+    let c = scale(c, 1.0 / len(c));
+    let y = if dot(c, n1) >= 0.0 { c } else { scale(c, -1.0) };
+    let x = if dot(cross(t, y), n0) >= 0.0 { t } else { scale(t, -1.0) };
+    let (x, y) = (Vec3::from(x), Vec3::from(y));
+    let v = Vec2::new;
+    // a quarter ellipse is the rational quadratic on its box's corner, weight cos 45°
+    let segs = vec![
+        Seg2::Conic { a: v(half, 0.0), apex: v(half, r), b: v(0.0, r), w: FRAC_1_SQRT_2 },
+        Seg2::Conic { a: v(0.0, r), apex: v(-half, r), b: v(-half, 0.0), w: FRAC_1_SQRT_2 },
+        Seg2::Line { a: v(-half, 0.0), b: v(half, 0.0) },
+    ];
+    let frame = Frame { origin: Vec3::from(p), x, y };
+    let mut made = revolve(&frame, &[Region2 { outer: Loop2 { segs }, holes: Vec::new() }], Vec2::ZERO, v(1.0, 0.0), angle).ok()?;
+    match (made.pop(), made.is_empty()) {
+        (Some(body), true) => Some(body),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

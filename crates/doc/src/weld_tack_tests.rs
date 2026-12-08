@@ -138,6 +138,32 @@ fn tacks_on_a_t_joint_are_quarter_domes_and_leave_the_parts_alone() {
     same(&before, &[&plate, &stem]);
 }
 
+/// The dome turned in one step ([`wedge`]) is the ellipsoid cut by the planes and the parts: a T
+/// joint's quarter and a butt joint's half, the same volume and box either way.
+#[test]
+fn a_tack_turned_in_one_step_is_the_dome_cut_by_the_planes_and_parts() {
+    let (plate, stem, path) = tee(8.0);
+    let tee_joint = TackJoint { path, faces: [(&plate, face_at(&plate, [0.0, -20.0, 0.0])), (&stem, face_at(&stem, [0.0, -4.0, 20.0]))] };
+    let a = bx([-50.0, -30.0, -8.0], [0.0, 30.0, 0.0]);
+    let b = bx([0.0, -30.0, -8.0], [50.0, 30.0, 0.0]);
+    let butt = TackJoint {
+        path: vec![line([0.0, -30.0, 0.0], [0.0, 30.0, 0.0])],
+        faces: [(&a, face_at(&a, [-10.0, 0.0, 0.0])), (&b, face_at(&b, [10.0, 0.0, 0.0]))],
+    };
+    let tol = profiles::zone_tolerance().unwrap();
+    for (joint, s) in [(&tee_joint, 30.0), (&butt, 20.0)] {
+        let path = Path::new(&joint.path, tol).unwrap();
+        let built = |quick: bool| dome(joint, &path, 0, s, L, L / LENGTH_OVER_RADIUS, tol, quick).unwrap().0;
+        let (turned, cut) = (built(true), built(false));
+        near(vol(&turned), vol(&cut), "volume");
+        let (bt, bc) = (turned.exact_bounds().unwrap(), cut.exact_bounds().unwrap());
+        for (got, want) in [(bt.min, bc.min), (bt.max, bc.max)] {
+            let off = [got.x - want.x, got.y - want.y, got.z - want.z];
+            assert!(off.iter().all(|d| d.abs() <= 1e-6), "the box is off by {off:?}");
+        }
+    }
+}
+
 #[test]
 fn a_thin_stem_does_not_let_the_tack_through_to_its_far_side() {
     let (plate, stem, path) = tee(2.0);
