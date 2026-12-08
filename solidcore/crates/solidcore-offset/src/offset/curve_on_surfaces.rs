@@ -45,6 +45,13 @@
 //! (its end points need only be surface points; a net not closed there leaves a gap that is
 //! not proved).
 //!
+//! **Feet.** A segment's end point is solved for by a local closest-point solve from the
+//! foot already found at the nearest curve parameter; the global solve is used where there
+//! is none, the local one does not converge or its point lies farther than the distance.
+//! Any surface point gives an upper bound, so a seeded foot keeps the proof sound; where the
+//! check with seeded feet proves nothing, it is run again with every foot solved globally
+//! (its result then is the one without seeding).
+//!
 //! **Planes and cones.** A plane or a cone (a cylinder is one) is bounded in closed form by
 //! its distance function instead (module `analytic`): a line by its segment, an ellipse by
 //! the rational NURB it evaluates through, a B-spline as above.
@@ -68,6 +75,7 @@ use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{ignored, Result};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
+use crate::geom::global_solver::SolverOperation;
 use crate::geom::vector2d::Point2;
 use crate::kernel::Kernel;
 use crate::mass::enclosure::partials_over;
@@ -76,6 +84,7 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::math::CPoint;
 use crate::query::api_queries::surface_closest_point;
 use crate::surface::surface::p2::SurfaceKind;
+use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::Surface;
 
 mod analytic;
@@ -175,6 +184,47 @@ pub fn curve_on_surfaces(
     surfaces: [&Surface; 2],
     tol: f64,
 ) -> Result<bool> {
+    // seeded feet first; where that is not proved and a seeded foot was used, the check
+    // again with every foot solved globally, so the result is never short of theirs
+    let mut seeded = false;
+    let proved = check(
+        k,
+        curve,
+        interval,
+        surfaces,
+        tol,
+        Solve::Seeded,
+        &mut seeded,
+    )?;
+    if proved || !seeded {
+        return Ok(proved);
+    }
+    check(
+        k,
+        curve,
+        interval,
+        surfaces,
+        tol,
+        Solve::Global,
+        &mut seeded,
+    )
+}
+
+/// [`curve_on_surfaces`] with its feet found by `solve`; `seeded` is set when a foot came
+/// from a local solve.
+///
+/// # Errors
+///
+/// Those of [`curve_on_surfaces`].
+fn check(
+    k: &Kernel,
+    curve: &Curve,
+    interval: Extent1d,
+    surfaces: [&Surface; 2],
+    tol: f64,
+    solve: Solve,
+    seeded: &mut bool,
+) -> Result<bool> {
     if !(tol > 0.0 && interval.min().is_finite() && interval.max().is_finite()) {
         return Ok(false);
     }
@@ -240,13 +290,20 @@ pub fn curve_on_surfaces(
         } else {
             match (&nurbs, &segment_curve, Checked::of(k, s)) {
                 (Some(cn), _, Some(c)) => {
-                    on_surface(k, cn, curve, s, &c, interval, tol, &mut budget)?
+                    let mut feet = Feet::new(solve, tol);
+                    let proved = on_surface(k, cn, curve, s, &c, interval, &mut feet, &mut budget)?;
+                    *seeded |= feet.seeded;
+                    proved
                 }
                 // a line: its rounded segment, within the line's rounding less
                 (None, Some((seg, sn, slack)), Some(c)) => {
                     let unit = Extent1d::from_min_max(0.0, 1.0);
                     let inner = round_down(tol - slack);
-                    inner > 0.0 && on_surface(k, sn, seg, s, &c, unit, inner, &mut budget)?
+                    let mut feet = Feet::new(solve, inner);
+                    let proved =
+                        inner > 0.0 && on_surface(k, sn, seg, s, &c, unit, &mut feet, &mut budget)?;
+                    *seeded |= feet.seeded;
+                    proved
                 }
                 _ => false,
             }
@@ -454,22 +511,70 @@ fn pick_foot(uvs: &[Point2], near: Option<Point2>) -> Option<Point2> {
     }
 }
 
+/// How [`Feet`] finds the surface point nearest the curve's (not upstream).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Solve {
+    /// The global closest-point solve at every parameter ([`feet_at`]).
+    Global,
+    /// A local solve from the foot found at the nearest parameter already solved, where
+    /// there is one, it converges and its point lies within the check's distance; the
+    /// global solve otherwise.
+    Seeded,
+}
+
+/// A curve parameter ordered by its value, to find the nearest one solved.
+#[derive(Clone, Copy, PartialEq)]
+struct ByValue(f64);
+
+impl Eq for ByValue {}
+
+impl PartialOrd for ByValue {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ByValue {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
 /// The closest points one [`on_surface`] check has found, by the curve parameter's bits
 /// (not upstream). Neighbouring segments share their ends, and a halved segment its
-/// parent's: each point is solved for once. The memo holds what [`feet_at`] returned, so a
-/// foot is picked from the same parameters as without it.
-#[derive(Default)]
+/// parent's: each point is solved for once. The memo holds what [`feet_at`] returned (or
+/// the one seeded foot), so a foot is picked from the same parameters as without it.
 struct Feet {
     found: std::collections::HashMap<u64, Option<Vec<Point2>>>,
+    /// The first foot at each parameter solved, by value: the seeds of [`Solve::Seeded`].
+    by_value: std::collections::BTreeMap<ByValue, Point2>,
+    solve: Solve,
+    /// The check's distance: a seeded foot farther than it is solved again globally.
+    tol: f64,
+    /// The surface's parameter domain, for the local solve (found on first use).
+    domain: Option<Extent2d>,
+    /// Whether any foot came from a local solve.
+    seeded: bool,
 }
 
 impl Feet {
+    fn new(solve: Solve, tol: f64) -> Self {
+        Self {
+            found: std::collections::HashMap::new(),
+            by_value: std::collections::BTreeMap::new(),
+            solve,
+            tol,
+            domain: None,
+            seeded: false,
+        }
+    }
+
     /// A surface parameter of the surface point nearest the curve's at `t` ([`feet_at`],
-    /// [`pick_foot`]), `None` where none is found.
+    /// [`pick_foot`]; a seeded foot, see [`Solve`]), `None` where none is found.
     ///
     /// # Errors
     ///
-    /// Those of [`feet_at`].
+    /// Those of [`feet_at`] and the local solve.
     fn foot(
         &mut self,
         k: &Kernel,
@@ -478,11 +583,82 @@ impl Feet {
         curve: &Curve,
         near: Option<Point2>,
     ) -> Result<Option<Point2>> {
-        let uvs = match self.found.entry(t.to_bits()) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(e) => e.insert(feet_at(k, s, t, curve)?),
+        let key = t.to_bits();
+        if !self.found.contains_key(&key) {
+            let uvs = match self.seeded_foot(k, s, t, curve)? {
+                Some(uv) => {
+                    self.seeded = true;
+                    Some(vec![uv])
+                }
+                None => feet_at(k, s, t, curve)?,
+            };
+            if let Some(&uv) = uvs.as_deref().and_then(<[Point2]>::first) {
+                self.by_value.insert(ByValue(t), uv);
+            }
+            self.found.insert(key, uvs);
+        }
+        Ok(self
+            .found
+            .get(&key)
+            .and_then(Option::as_deref)
+            .and_then(|uvs| pick_foot(uvs, near)))
+    }
+
+    /// Under [`Solve::Seeded`], the local solve's foot at `t` from the foot at the nearest
+    /// parameter solved; `None` where there is none, the solve does not converge or its
+    /// point lies farther than `tol` (the caller solves globally then).
+    ///
+    /// # Errors
+    ///
+    /// A cancellation or an unported dependency (see [`ignored`]).
+    fn seeded_foot(
+        &mut self,
+        k: &Kernel,
+        s: &Surface,
+        t: f64,
+        curve: &Curve,
+    ) -> Result<Option<Point2>> {
+        if self.solve == Solve::Global {
+            return Ok(None);
+        }
+        let below = self.by_value.range(..ByValue(t)).next_back();
+        let above = self.by_value.range(ByValue(t)..).next();
+        let Some(seed) = below
+            .into_iter()
+            .chain(above)
+            .min_by(|x, y| (x.0 .0 - t).abs().total_cmp(&(y.0 .0 - t).abs()))
+            .map(|(_, uv)| *uv)
+        else {
+            return Ok(None);
         };
-        Ok(uvs.as_deref().and_then(|uvs| pick_foot(uvs, near)))
+        let Some(p) = ignored(curve.evaluate_point(k, t))? else {
+            return Ok(None);
+        };
+        if self.domain.is_none() {
+            self.domain = ignored(s.natural_uv_domain_with_nurb(k))?;
+        }
+        let Some(domain) = self.domain else {
+            return Ok(None);
+        };
+        let Some(r) = ignored(s.local_point_solve::<NoObject>(
+            k,
+            &domain,
+            SolverOperation::Normalize,
+            p,
+            seed,
+        ))?
+        else {
+            return Ok(None);
+        };
+        // (the solve's value is its point's distance from the curve's)
+        if !(r.found && r.solution.start.solution_value <= self.tol) {
+            return Ok(None);
+        }
+        let (Ok(u), Ok(v)) = (r.solution.start.param(0), r.solution.start.param(1)) else {
+            return Ok(None);
+        };
+        let uv = Point2::new(u, v);
+        Ok((uv.x.is_finite() && uv.y.is_finite()).then_some(uv))
     }
 }
 
@@ -630,8 +806,8 @@ fn bend(cn: &NurbsCurve, c: &Checked, a: f64, b: f64, wa: Point2, wb: Point2) ->
     bound.is_finite().then_some(bound)
 }
 
-/// Whether the curve is proved within `tol` of one surface over `interval`, within the
-/// segment `budget`.
+/// Whether the curve is proved within `feet.tol` of one surface over `interval`, within
+/// the segment `budget`.
 #[allow(clippy::too_many_arguments)] // the curve both ways, the surface both ways, the budget
 fn on_surface(
     k: &Kernel,
@@ -640,11 +816,11 @@ fn on_surface(
     s: &Surface,
     c: &Checked,
     interval: Extent1d,
-    tol: f64,
+    feet: &mut Feet,
     budget: &mut usize,
 ) -> Result<bool> {
+    let tol = feet.tol;
     let lines = crease_lines(c);
-    let mut feet = Feet::default();
     // (`gap_at` by its arguments' bits: a segment's ends are its pieces' first and last
     // nodes, and its neighbour's ends; the bound is a function of them alone)
     let mut gaps: std::collections::HashMap<(u64, u64, u64), Option<f64>> =
@@ -1217,6 +1393,28 @@ mod tests {
         assert!(!curve_on_surfaces(&k, &c, ivl, [&s, &off], 1e-5).expect("check"));
     }
 
+    /// Seeded feet (a local solve from the nearest foot found) prove what the global feet
+    /// prove, on the net and on its offset, and are used there; off the offset by more than
+    /// the distance neither proves it.
+    #[test]
+    fn seeded_feet_prove_what_global_feet_prove() {
+        use crate::surface::offset_surface::OffsetSurface;
+        let k = Kernel::default();
+        let (s, c) = bump_and_iso();
+        let ivl = Extent1d::from_min_max(0.0, 1.0);
+        let off = Surface::from(OffsetSurface::new(&k, 1e-4, s.clone(), true, 0).expect("offset"));
+        for (other, tol, on) in [(&s, 1e-6, true), (&off, 1e-3, true), (&off, 1e-5, false)] {
+            let mut results = Vec::new();
+            for solve in [Solve::Global, Solve::Seeded] {
+                let mut seeded = false;
+                let r = check(&k, &c, ivl, [&s, other], tol, solve, &mut seeded).expect("check");
+                assert_eq!(seeded, solve == Solve::Seeded, "{tol:e}");
+                results.push(r);
+            }
+            assert_eq!(results, [on, on], "{tol:e}");
+        }
+    }
+
     /// A net carrying a procedural definition is evaluated exactly, not through its net,
     /// so nothing is proved on it (nor on an offset of it): an edge on it falls back to the
     /// installed intersection. The same net bare is proved.
@@ -1262,7 +1460,7 @@ mod tests {
     fn a_failed_foot_is_unproved_and_a_cancelled_check_is_passed_on() {
         let (s, c) = (plane(0.0), arc(0.0));
         let k = Kernel::default();
-        let mut feet = Feet::default();
+        let mut feet = Feet::new(Solve::Global, 1e-6);
         assert!(feet.foot(&k, &s, 0.5, &c, None).expect("foot").is_some());
         assert_eq!(feet.foot(&k, &s, f64::NAN, &c, None).expect("foot"), None);
         let mut k = Kernel::default();
