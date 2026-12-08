@@ -1,5 +1,5 @@
 use crate::*;
-use solidcore_record::{MAX_BEZIER_CTRL, Plane, Seg2, Vec2, Vec3};
+use cad_values::{MAX_BEZIER_CTRL, Plane, Seg2, Vec2, Vec3};
 
 fn cube_mesh(s: f64) -> Mesh {
     let p = |x: f64, y: f64, z: f64| Vec3::new(x * s, y * s, z * s);
@@ -998,7 +998,7 @@ fn bench_surface_patch_and_circular_rim_ab() {
 
 #[test]
 fn cubic_and_conic_segments_measure_exactly() {
-    use solidcore_record::{Loop2, Seg2, Vec2};
+    use cad_values::{Loop2, Seg2, Vec2};
     // An ellipse (a = 5, b = 3) as four quarter conics: area π a b.
     let w = std::f64::consts::FRAC_1_SQRT_2;
     let (a, b) = (5.0, 3.0);
@@ -1053,7 +1053,7 @@ fn cubic_and_conic_segments_measure_exactly() {
 
 #[test]
 fn split_at_and_closest_param() {
-    use solidcore_record::{Seg2, Vec2};
+    use cad_values::{Seg2, Vec2};
     let w = std::f64::consts::FRAC_1_SQRT_2;
     let quarter = Seg2::Conic { a: Vec2::new(10.0, 0.0), apex: Vec2::new(10.0, 10.0), b: Vec2::new(0.0, 10.0), w };
     for t in [0.2, 0.5, 0.8] {
@@ -1774,11 +1774,11 @@ fn a_similarity_moves_each_kind_of_segment_exactly() {
     }
 }
 
-/// The display mesh and its levels of detail are solidcore-tess's own types, not copies: a mesh
-/// the kernel's tessellation makes is the one the viewport draws, with nothing converted.
+/// The display mesh and its levels of detail are the shared types, not copies: a mesh the kernel's
+/// tessellation makes is the one the viewport draws, with nothing converted.
 #[test]
-fn the_display_mesh_and_its_levels_are_solidcore_tess_types() {
-    let mesh: solidcore_tess::Mesh = crate::Mesh { positions: vec![Vec3::X], ..Default::default() };
-    let level: solidcore_tess::simplify::Level = crate::simplify::Level { error: 0.5, ..Default::default() };
+fn the_display_mesh_and_its_levels_are_the_shared_types() {
+    let mesh: cad_mesh::Mesh = crate::Mesh { positions: vec![Vec3::X], ..Default::default() };
+    let level = crate::simplify::Level { error: 0.5, ..Default::default() };
     assert_eq!((mesh.positions, level.error), (vec![Vec3::X], 0.5));
 }

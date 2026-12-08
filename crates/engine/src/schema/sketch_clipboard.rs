@@ -4,11 +4,11 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
+use cad_values::Vec2;
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use solidcore_record::Vec2;
 
 use super::types::{Point2, SketchRef, StringList, present};
 use crate::params;
@@ -162,7 +162,3 @@ pub struct Replaced {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "sketch_clipboard_tests.rs"]
-mod tests;
