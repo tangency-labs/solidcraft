@@ -211,6 +211,23 @@ pub fn revolve_whole_sides(
     revolved(plane, regions, Axis2 { origin: axis_origin, dir: axis_dir }, angle, false, RevolveSides::JoinFreeForm(one_curve))
 }
 
+/// [`revolve_joining_arcs`] and [`revolve_whole_sides`] at once: contiguous pieces of one circle
+/// joined, and each run of free-form segments that `one_curve` says are pieces of one curve turned
+/// as that curve into one face ([`RevolveSides::JoinArcsAndFreeForm`]). For the Revolve feature.
+///
+/// # Errors
+/// As [`revolve`].
+pub fn revolve_joining_arcs_and_curves(
+    plane: &Plane,
+    regions: &[Region2],
+    axis_origin: Vec2,
+    axis_dir: Vec2,
+    angle: f64,
+    one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
+) -> Result<Vec<Body>> {
+    revolved(plane, regions, Axis2 { origin: axis_origin, dir: axis_dir }, angle, false, RevolveSides::JoinArcsAndFreeForm(one_curve))
+}
+
 /// A revolution made by the registered kernel the route asks first for it and adopted, else by
 /// the kernel [`which`] names.
 fn revolved(plane: &Plane, regions: &[Region2], axis: Axis2, angle: f64, whole: bool, sides: RevolveSides<'_>) -> Result<Vec<Body>> {
@@ -225,6 +242,16 @@ fn revolved(plane: &Plane, regions: &[Region2], axis: Axis2, angle: f64, whole: 
     match which(op) {
         Which::Solidcore => Solidcore.revolve(plane, regions, axis, angle, whole, sides),
     }
+}
+
+/// Whether the material of the solids `parts`, placed in one frame, is its own mirror image in
+/// the plane through `origin` square to `normal` ([`Modelling::mirror_symmetric`]): `None` where
+/// the kernel does not decide it.
+///
+/// # Errors
+/// The kernel's refusal (a mesh body, or a join or difference it cannot make).
+pub fn mirror_symmetric(parts: &[&Body], origin: Vec3, normal: Vec3) -> Result<Option<bool>> {
+    Solidcore.mirror_symmetric(parts, origin, normal)
 }
 
 /// Boolean of two bodies. The result may be empty (`Ok(None)`) for a cut that removes
@@ -985,6 +1012,10 @@ mod tests {
         assert_eq!(
             records(revolve_whole_sides(&pl, &regions, o, d, a, one).unwrap()),
             records(sc.revolve(&pl, &regions, axis, a, false, RevolveSides::JoinFreeForm(one)).unwrap())
+        );
+        assert_eq!(
+            records(revolve_joining_arcs_and_curves(&pl, &regions, o, d, a, one).unwrap()),
+            records(sc.revolve(&pl, &regions, axis, a, false, RevolveSides::JoinArcsAndFreeForm(one)).unwrap())
         );
     }
 

@@ -368,6 +368,8 @@ pub(crate) fn give_up_renames_of_other_designs(app: &mut SolveApp) {
 struct SaveGroup {
     model: Closing,
     tabs: Vec<GroupTab>,
+    /// A missing entry waits for its picture; `None` means there is nothing to draw.
+    previews: Vec<(usize, Option<crate::ui_kit::PreviewTextures>)>,
     /// A row action closes only its own tab and restores the previously shown tab on failure.
     row_target: Option<String>,
     previous: Option<usize>,
@@ -423,7 +425,7 @@ fn start_group(app: &mut SolveApp, tabs: &[usize]) -> bool {
     let model = Closing::new(docs);
     app.docs.closing = model.snapshot().rows.first().and_then(|row| bindings.iter().find(|tab| tab.id == row.id).map(|tab| tab.index));
     app.docs.choice = Answer::Save;
-    app.docs.group = Some(SaveGroup { model, tabs: bindings, row_target: None, previous: None, focus_pending: true });
+    app.docs.group = Some(SaveGroup { model, tabs: bindings, previews: Vec::new(), row_target: None, previous: None, focus_pending: true });
     true
 }
 
@@ -607,6 +609,12 @@ fn close_group_row(app: &mut SolveApp, i: usize) {
     for tab in &mut group.tabs {
         if tab.index > i {
             tab.index -= 1;
+        }
+    }
+    group.previews.retain(|(row, _)| *row != i);
+    for (row, _) in &mut group.previews {
+        if *row > i {
+            *row -= 1;
         }
     }
     if let Some(previous) = &mut group.previous {
@@ -853,6 +861,7 @@ fn swap_in(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> DocSlot {
         // A joint drag's shown frame stands for this design: it must not stay with the
         // session, and no drag goes on into the design that comes in.
         crate::joint_drag::leave(app);
+        crate::occurrence_rotate::stop(app);
         crate::control_joint_drive::discard(app);
     }
     let work = take_work(app, presenting);
@@ -1025,6 +1034,9 @@ pub fn switch(app: &mut SolveApp, i: usize) {
     app.agent_chat.unread_done = false;
     // Give up the old design's renames now, before an editor drawn later in this frame commits one.
     give_up_renames_of_other_designs(app);
+    // A network question pending for the old design is about its links; its answer must not act
+    // on this one.
+    app.network_prompt = None;
     if fit && !app.docs.restore_views {
         app.fit_view();
     }
@@ -1265,6 +1277,7 @@ struct ViewMotion {
     trackpad_gesture_bracketed: bool,
     trackpad_coast: crate::navigation::TrackpadCoast,
     device_pivot: Option<cad_values::Vec3>,
+    kept_selection_pivot: Option<(Vec<solidcraft_engine::Sel>, cad_values::Vec3)>,
     key_hold: Option<crate::navigation::KeyHold>,
     mouse: Option<egui::Pos2>,
     hover: Option<crate::viewport::Hit>,
@@ -1306,6 +1319,7 @@ impl ViewMotion {
         std::mem::swap(&mut self.trackpad_gesture_bracketed, &mut app.viewport.trackpad_gesture_bracketed);
         std::mem::swap(&mut self.trackpad_coast, &mut app.viewport.trackpad_coast);
         std::mem::swap(&mut self.device_pivot, &mut app.viewport.device_pivot);
+        std::mem::swap(&mut self.kept_selection_pivot, &mut app.viewport.kept_selection_pivot);
         std::mem::swap(&mut self.key_hold, &mut app.viewport.key_hold);
         std::mem::swap(&mut self.mouse, &mut app.viewport.mouse);
         std::mem::swap(&mut self.hover, &mut app.viewport.hover);
@@ -2905,14 +2919,25 @@ pub fn adopt_in_new_tab(app: &mut SolveApp, session: Session) -> bool {
 pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Result<Value, String> {
     // A design already open in a tab is shown, as the control channel's loader shows it: opening
     // it again would make a second copy and could lose the unsaved edits of the first.
+    let request_read_only = params.get("read_only").and_then(Value::as_bool) == Some(true);
     if id == "doc.open"
         && let Some(path) = params.get("path").and_then(Value::as_str)
-        && params.as_object().is_some_and(|p| p.iter().all(|(key, value)| key == "path" || value.is_null()))
+        && params
+            .as_object()
+            .is_some_and(|p| p.iter().all(|(key, value)| key == "path" || value.is_null() || (key == "read_only" && value.is_boolean())))
+        && !(request_read_only && session_at(app, path).is_some_and(Session::is_dirty))
         && reuse_path(app, path)?
     {
+        if request_read_only && let Some(s) = session_at_mut(app, path) {
+            s.read_only = true;
+        }
         let s = session_at(app, path).unwrap_or(&app.session);
-        return Ok(json!({"path": path, "features": s.doc.features.len(),
-            "errors": s.model.results.iter().filter(|r| r.error.is_some()).count(), "name": s.doc.name}));
+        let mut reply = json!({"path": path, "features": s.doc.features.len(),
+            "errors": s.model.results.iter().filter(|r| r.error.is_some()).count(), "name": s.doc.name});
+        if s.read_only {
+            reply["read_only"] = json!(true);
+        }
+        return Ok(reply);
     }
     if app.agent_chat.following_document && !app.preferences.agent_follow_opened_tabs {
         open_tab_behind(app, Session::default())?;
@@ -4898,7 +4923,26 @@ pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
         .show(ctx, !busy, |ui| {
             if let Some(group) = app.docs.group.as_mut() {
                 let t = solidcraft_theme::Tokens::get();
-                let row_height = t.control_height + t.font_small + t.space_8 + t.space_8;
+                let picture = egui::vec2(t.control_height * 2.0 * 4.0 / 3.0, t.control_height * 2.0);
+                // One picture per frame, so the prompt opens before the whole list is drawn.
+                if let Some(index) = group
+                    .model
+                    .snapshot()
+                    .rows
+                    .iter()
+                    .filter_map(|row| group.tabs.iter().find(|tab| tab.id == row.id).map(|tab| tab.index))
+                    .find(|index| !group.previews.iter().any(|(row, _)| row == index))
+                {
+                    let session = if index == app.docs.active {
+                        Some(&app.session)
+                    } else {
+                        app.docs.slots.get(index).and_then(Option::as_ref).map(|slot| &slot.session)
+                    };
+                    let image = session.and_then(crate::home::thumbnail);
+                    group.previews.push((index, image.map(|image| crate::ui_kit::PreviewTextures::load(ctx, &format!("save_many:{index}"), image))));
+                    ctx.request_repaint();
+                }
+                let row_height = picture.y.max(t.control_height + t.font_small + t.space_8) + t.space_8;
                 let chrome = t.form_close_size + t.form_footer_height + t.space_24 * 3.0 + t.font_small * 4.0 + t.space_16;
                 let height = (row_height * 8.0).min((ctx.content_rect().height() - chrome).max(t.control_height));
                 ui_kit::text(ui, tr!("document.ticks_mean"), ui_kit::Text::Note("save_ticks"));
@@ -4935,6 +4979,15 @@ pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
                                     if tick.changed() {
                                         group.model.tick(&row.id, checked);
                                     }
+                                    let (frame, hover) = ui.allocate_exact_size(picture, egui::Sense::hover());
+                                    let art = group
+                                        .previews
+                                        .iter()
+                                        .find(|(row, _)| *row == index)
+                                        .and_then(|(_, made)| made.as_ref())
+                                        .map(|made| made.art());
+                                    ui_kit::file_preview(ui, hover.id.with("preview"), frame, art, hover.hovered(), 1.0);
+                                    crate::scenario::publish_rect(&format!("save_many:preview:{index}"), frame);
                                     let actions_width = ["document.save_row", "document.discard_row"]
                                         .into_iter()
                                         .map(|key| ui_kit::ContentWidth::button(ui, solidcraft_ui_text::tr_by_id(key)))
@@ -7182,7 +7235,8 @@ mod tests {
         h.ctx.enable_accesskit();
         let mut textures = std::collections::HashMap::new();
         let mut output = egui::FullOutput::default();
-        for _ in 0..3 {
+        // A picture is drawn each frame (#28477): enough frames for all three rows.
+        for _ in 0..6 {
             output = h.ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
@@ -7235,6 +7289,9 @@ mod tests {
             let path = crate::scenario::rect_of(&format!("save_many:path:{index}")).unwrap();
             assert!((name.left() - path.left()).abs() < 1.0, "path aligns with the name");
             assert!(path.top() >= name.bottom(), "path is below its own name");
+            // The design's picture leads its row, before the name (#28477).
+            let preview = crate::scenario::rect_of(&format!("save_many:preview:{index}")).unwrap();
+            assert!(preview.right() <= name.left() && preview.height() > name.height(), "the picture is before the name: {preview:?} {name:?}");
             let save = crate::scenario::rect_of(&format!("save_many:save:{index}")).unwrap();
             let discard = crate::scenario::rect_of(&format!("save_many:discard:{index}")).unwrap();
             assert!(save.left() >= name.right(), "row actions follow the name");
@@ -7250,6 +7307,11 @@ mod tests {
             previous_path = Some(path);
         }
 
+        // Every design here has a body, so every row has its picture; the two "Untitled" rows
+        // show different ones.
+        let previews = &h.app.docs.group.as_ref().unwrap().previews;
+        assert_eq!(previews.len(), 3, "a picture for each row");
+        assert!(previews.iter().all(|(_, made)| made.is_some()), "each design draws");
         h.step(&json!({"click":{"handle":"save_many:name:0"}})).unwrap();
         assert_eq!(h.app.docs.active, 0);
         h.step(&json!({"click":{"handle":"save_many:tick:0"}})).unwrap();
