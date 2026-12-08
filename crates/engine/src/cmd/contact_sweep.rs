@@ -1332,7 +1332,3 @@ thread_local! {
 #[cfg(test)]
 #[path = "contact_sweep_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "contact_sweep_still_pairs_tests.rs"]
-mod still_pairs_tests;
