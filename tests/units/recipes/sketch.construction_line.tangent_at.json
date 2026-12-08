@@ -60,7 +60,6 @@
           0
         ],
         "curve": "circle",
-        "length": "1 in",
         "offset": "$V"
       }
     },

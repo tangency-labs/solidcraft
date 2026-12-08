@@ -180,6 +180,8 @@ impl FeatureChanges {
 struct WatchState {
     /// The design as last published.
     design: Option<(String, u64)>,
+    /// Whether a live edit of the design (a sketch drag) was open when it was published (#25965).
+    in_progress: bool,
     /// The kept events with their sequence numbers, oldest first.
     events: VecDeque<(u64, Value)>,
     /// The sequence number the next posted event gets.
@@ -193,6 +195,8 @@ struct WatchState {
 pub struct Next {
     /// The design now (`None` before anything was published).
     pub design: Option<(String, u64)>,
+    /// Whether a live edit of the design (a sketch drag) is open now (#25965).
+    pub in_progress: bool,
     /// The kept events at or after the cursor, oldest first.
     pub events: Vec<Value>,
     /// How many events after the cursor were dropped before the connection could be sent them.
@@ -209,7 +213,7 @@ impl DocumentWatch {
         DocumentWatch {
             subscribers: AtomicUsize::new(0),
             change_subscribers: AtomicUsize::new(0),
-            state: Mutex::new(WatchState { design: None, events: VecDeque::new(), next: 0, features: VecDeque::new() }),
+            state: Mutex::new(WatchState { design: None, in_progress: false, events: VecDeque::new(), next: 0, features: VecDeque::new() }),
             moved: Condvar::new(),
         }
     }
@@ -226,15 +230,23 @@ impl DocumentWatch {
     /// The design as it is now; waiters wake only when it moved. Only the latest is kept, so
     /// changes made faster than a connection sends them go out as one.
     pub fn publish(&self, document_id: &str, revision: u64) {
-        let mut state = self.state();
-        self.publish_locked(&mut state, document_id, revision);
+        self.publish_live(document_id, revision, false);
     }
 
-    fn publish_locked(&self, state: &mut WatchState, document_id: &str, revision: u64) {
-        if state.design.as_ref().is_some_and(|(id, r)| id == document_id && *r == revision) {
+    /// [`DocumentWatch::publish`], saying whether a live edit of the design (a sketch drag) is open
+    /// (`in_progress`). Waiters also wake when only that changes, so the end of a drag is a change
+    /// of its own (#25965).
+    pub fn publish_live(&self, document_id: &str, revision: u64, in_progress: bool) {
+        let mut state = self.state();
+        self.publish_locked(&mut state, document_id, revision, in_progress);
+    }
+
+    fn publish_locked(&self, state: &mut WatchState, document_id: &str, revision: u64, in_progress: bool) {
+        if state.in_progress == in_progress && state.design.as_ref().is_some_and(|(id, r)| id == document_id && *r == revision) {
             return;
         }
         state.design = Some((document_id.to_string(), revision));
+        state.in_progress = in_progress;
         self.moved.notify_all();
     }
 
@@ -252,6 +264,12 @@ impl DocumentWatch {
     ///
     /// [`publish`]: DocumentWatch::publish
     pub fn publish_features(&self, document_id: &str, revision: u64, features: Vec<KeptFeature>) {
+        self.publish_features_live(document_id, revision, features, false);
+    }
+
+    /// [`DocumentWatch::publish_features`], saying whether a live edit of the design (a sketch
+    /// drag) is open, as [`DocumentWatch::publish_live`] does (#25965).
+    pub fn publish_features_live(&self, document_id: &str, revision: u64, features: Vec<KeptFeature>, in_progress: bool) {
         let mut state = self.state();
         if self.change_subscribers.load(Ordering::Relaxed) > 0 && !state.features.iter().any(|((id, r), _)| id == document_id && *r == revision) {
             state.features.push_back(((document_id.to_string(), revision), Arc::new(features)));
@@ -259,7 +277,7 @@ impl DocumentWatch {
                 state.features.pop_front();
             }
         }
-        self.publish_locked(&mut state, document_id, revision);
+        self.publish_locked(&mut state, document_id, revision, in_progress);
     }
 
     /// The features created, changed and deleted from revision `from` to revision `to` of one
@@ -327,13 +345,21 @@ impl DocumentWatch {
     /// posted, or `stop` is set; then what the connection has not been sent yet. Events that fell
     /// out of the kept ones are counted in `dropped`.
     pub fn next(&self, seen: &(String, u64), cursor: u64, stop: &AtomicBool, wait: Duration) -> Next {
-        let quiet = |state: &mut WatchState| state.design.as_ref() == Some(seen) && state.next <= cursor && !stop.load(Ordering::Relaxed);
+        self.next_live(seen, false, cursor, stop, wait)
+    }
+
+    /// [`DocumentWatch::next`] for a connection last told that a live edit was open or not
+    /// (`in_progress`): it also wakes when the live edit opens or ends (#25965).
+    pub fn next_live(&self, seen: &(String, u64), in_progress: bool, cursor: u64, stop: &AtomicBool, wait: Duration) -> Next {
+        let quiet = |state: &mut WatchState| {
+            state.design.as_ref() == Some(seen) && state.in_progress == in_progress && state.next <= cursor && !stop.load(Ordering::Relaxed)
+        };
         let (state, _) = self.moved.wait_timeout_while(self.state(), wait, quiet).unwrap_or_else(PoisonError::into_inner);
         let kept = u64::try_from(state.events.len()).unwrap_or(u64::MAX);
         let oldest = state.next.saturating_sub(kept);
         let dropped = oldest.saturating_sub(cursor);
         let events: Vec<Value> = state.events.iter().filter(|(sequence, _)| *sequence >= cursor).map(|(_, event)| event.clone()).collect();
-        Next { design: state.design.clone(), events, dropped, cursor: state.next }
+        Next { design: state.design.clone(), in_progress: state.in_progress, events, dropped, cursor: state.next }
     }
 }
 

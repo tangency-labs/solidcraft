@@ -290,6 +290,35 @@ pub(crate) fn lit_ends(app: &SolveApp) -> Vec<LitEnd> {
     }
 }
 
+/// The plate of the Member Ends row under the pointer, by its body's name: the face plate's on
+/// the Face Plate tab. The view lights it (`viewport::build_highlight`), as the plate covers the
+/// end face the row lights. None for an end left out or skipped (its end face stays lit), and
+/// while the reply is from before the last pick.
+pub(crate) fn hovered_plate(app: &SolveApp) -> Option<&str> {
+    let d = app.dialog.as_ref()?;
+    let (Kind::EndPlate(EndPlate { inspect: Some(inspect), face, .. }), Some((0, hovered))) = (&d.kind, &d.list_hover) else { return None };
+    plate_of(inspect, crate::selection::items(&d.inputs, 0), hovered, *face)
+}
+
+/// The plate of the pick `hovered` in an inspect reply: the picks the feature left out have no
+/// end, so pick i is end i less those left out before it.
+fn plate_of<'a>(inspect: &'a Value, picked: &[Sel], hovered: &Sel, face: bool) -> Option<&'a str> {
+    let i = picked.iter().position(|s| s == hovered)?;
+    let left_out: Vec<usize> = inspect
+        .get("left_out")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|l| usize::try_from(l.get("index")?.as_u64()?).ok())
+        .collect();
+    let ends = inspect.get("ends").and_then(Value::as_array)?;
+    if left_out.contains(&i) || ends.len().saturating_add(left_out.len()) != picked.len() {
+        return None;
+    }
+    let end = ends.get(i.checked_sub(left_out.iter().filter(|&&l| l < i).count())?)?;
+    end.get(if face { "face_body" } else { "body" })?.as_str()
+}
+
 /// The face of `body` through `point` on the design as it is: the lit ends are numbered as the
 /// preview built the design, which rebuilds a member whose other end has a plate (as
 /// `viewport::build_highlight` finds them again).
@@ -438,8 +467,11 @@ pub(crate) fn rows(
     let face = k.face;
     enter |= edit(host, &mut k.params, face, tr!(app, "ui.thickness"), "thickness");
     enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.corners"), "corner");
-    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.edge_top"), "top");
-    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.edge_bottom"), "bottom");
+    // Top Chamfer first: Top is the member side, the face welded to the member, which the stored
+    // `bottom` (z = 0) chamfers. Bottom Chamfer, away from the member, is the stored `top` (z = t).
+    // The stored names stay as they are for files.
+    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.edge_top"), "bottom");
+    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.edge_bottom"), "top");
     host.show([Field::content("end_plate_holes", Content::Heading("ui.end_plate.holes"))]);
     if face {
         enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.hole"), "hole");
@@ -476,8 +508,9 @@ pub(crate) fn rows(
         k.canvas.vertical = dir == 1;
         set_field(&mut k.params, face, "vertical", json!(dir == 1));
     }
-    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.hole_top"), "hole_top");
-    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.hole_bottom"), "hole_bottom");
+    // The holes the same way: Hole Top Chamfer (member side) is the stored `hole_bottom`.
+    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.hole_top"), "hole_bottom");
+    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.hole_bottom"), "hole_top");
     if let Some(inspect) = &k.inspect {
         host.show([Field::content("end_plate_checks", Content::Heading("ui.end_plate.checks"))]);
         for (i, (level, text)) in shown_checks(inspect).iter().enumerate() {
@@ -668,6 +701,21 @@ mod tests {
         assert_eq!(fitting_faces(&inspect, &picked), vec![("Post".to_string(), 1, [0.0, 0.0, 0.0])]);
         assert_eq!(fitting_faces(&json!({}), &[]), vec![]);
         assert_eq!(placed(&inspect), vec![("EP-1.1".to_string(), true), ("EP-1.3".to_string(), false)]);
+    }
+
+    #[test]
+    fn a_hovered_pick_maps_to_its_ends_plate_past_the_picks_left_out() {
+        let pick = |i: usize| Sel::Face { body: "Post".into(), index: i, point: solidcraft_kernel::api::Vec3::new(0.0, 0.0, 0.0) };
+        let picked = [pick(0), pick(1), pick(2)];
+        let inspect = json!({
+            "ends": [{"number": 1, "body": "EP-1.1", "face_body": "EP-1.1 FP"}, {"number": 2, "body": null, "face_body": null}],
+            "left_out": [{"index": 0, "reason": "another profile"}],
+        });
+        assert_eq!(plate_of(&inspect, &picked, &picked[0], false), None, "left out: no plate");
+        assert_eq!(plate_of(&inspect, &picked, &picked[1], false), Some("EP-1.1"));
+        assert_eq!(plate_of(&inspect, &picked, &picked[1], true), Some("EP-1.1 FP"));
+        assert_eq!(plate_of(&inspect, &picked, &picked[2], false), None, "skipped: no plate");
+        assert_eq!(plate_of(&inspect, &picked[..2], &picked[1], false), None, "a reply from other picks lights nothing");
     }
 
     #[test]

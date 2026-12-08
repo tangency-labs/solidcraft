@@ -7,8 +7,8 @@
 //!
 //! This app-layer adapter uses geom::weld::Drawing. Shared viewport-egui/ui-kit cannot depend
 //! on geom (L0), and geom cannot depend on egui; the overlay's app host calls this module.
+use cad_values::Seg2;
 use egui::{Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, pos2};
-use solidcore_record::Seg2;
 use solidcraft_engine::geom::{
     Seg2Geom,
     paper::{Dashes, Item},
@@ -160,21 +160,16 @@ fn dashed(points: &[egui::Pos2], stroke: Stroke, pattern: &Dashes) -> Vec<Shape>
         let mut along = 0.0;
         while along < length {
             let end = (along + remaining).min(length);
-            if index.is_multiple_of(2) && end > along {
+            if index.is_multiple_of(2) {
                 if shapes.len() >= MAX_DASHES {
                     return shapes;
                 }
                 shapes.push(Shape::line_segment([pair[0] + vector * (along / length), pair[0] + vector * (end / length)], stroke));
             }
-            let step = end - along;
-            if step <= 0.0 && remaining >= lengths[index] {
-                // a whole dash or gap is below f32's step this far along: nothing finer can be drawn
-                return shapes;
-            }
-            remaining -= step;
+            remaining -= end - along;
             along = end;
-            // a rounding leftover below `along`'s last digit adds nothing: end the dash, or this never ends
-            if remaining <= 0.0 || step <= 0.0 {
+            // A rounding remainder too small to move `along` ends the dash: kept, it never would.
+            if remaining <= 0.0 || along + remaining <= along {
                 index = (index + 1) % lengths.len();
                 remaining = lengths[index];
             }

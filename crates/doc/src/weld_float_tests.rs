@@ -12,7 +12,7 @@
 
 use std::f64::consts::{FRAC_PI_2, PI};
 
-use solidcore_record::{Plane, Seg2, Vec2, Vec3};
+use cad_values::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_kernel::{Contour, PathSeg, SmlibCheck, transform, validity};
 
 use super::*;

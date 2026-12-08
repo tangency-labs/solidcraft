@@ -140,9 +140,8 @@ fn format_number(value: f64) -> weld::Result<(String, f64)> {
     Ok((shown.text, shown.value))
 }
 
-/// The convention the symbol is drawn in. ISO 2553 system A's dashed line is always below the
-/// continuous line: a weld on the arrow side sits on the continuous line, one on the other side
-/// on the dashed line.
+/// ISO 2553:2019 4.7.1 A: the dashed identification line is drawn below the continuous line
+/// whichever side is welded; the side shows by the line the symbol sits on (Table 5, note 1).
 pub(crate) fn convention(state: &WeldPanelState) -> weld::Convention {
     match state.symbol_standard.as_str() {
         "iso2553_2019_b" => weld::Convention::Iso2553_2019B,
@@ -170,7 +169,7 @@ fn drawing_at(ui: &Ui, record: &weld::Weld, state: &WeldPanelState, t: &Tokens, 
 
 /// The arrow leader at the left end of the reference line, pointing down-left at the joint.
 fn add_arrow(drawing: &mut weld::Drawing, h: f64, width: f64) {
-    use solidcore_record::{Loop2, Region2, Seg2, Vec2};
+    use cad_values::{Loop2, Region2, Seg2, Vec2};
     use solidcraft_engine::geom::paper::Item;
     let tip = Vec2::new(-3.2 * h, -2.0 * h);
     let length = (tip.x * tip.x + tip.y * tip.y).sqrt();

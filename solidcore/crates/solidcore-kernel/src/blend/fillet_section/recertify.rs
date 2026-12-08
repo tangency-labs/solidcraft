@@ -36,6 +36,10 @@
 //! same Hermite net: H is cut to the piece, in homogeneous coordinates, before the nets
 //! are compared.
 //!
+//! A round built in closed form between a plane and a wall pushed out of it
+//! ([`super::wall_plane`]) is not such a Hermite net: its certificate is the closed form's
+//! ([`super::wall_plane::closed_form_distance`]), tried first.
+//!
 //! Deviations: none (no upstream counterpart). No recursion.
 
 use crate::math::det;
@@ -63,14 +67,14 @@ use crate::surface::surface::Surface;
 const OP: &str = "blend::fillet_section::recertify";
 
 /// A homogeneous control point `(w P, w)`.
-type Hpt = (Vec3, f64);
+pub(super) type Hpt = (Vec3, f64);
 
 /// A Bezier patch over the definition's (s, t): its homogeneous control points
 /// `[i along s][j along t]` and its box.
-struct Piece {
-    net: Vec<Vec<Hpt>>,
-    s: [f64; 2],
-    t: [f64; 2],
+pub(super) struct Piece {
+    pub(super) net: Vec<Vec<Hpt>>,
+    pub(super) s: [f64; 2],
+    pub(super) t: [f64; 2],
 }
 
 /// The largest rounding of `a + b x` (its two operations, each within half an ulp, and
@@ -123,7 +127,7 @@ fn sub_curve(pts: &[Hpt], lo: f64, hi: f64) -> Vec<Hpt> {
 /// largest, `Lambda^k M` after k steps, `Lambda = max (|1 - tau| + |tau|)`), so by the
 /// recurrence `e_(k+1) <= Lambda e_k + gamma_4 Lambda^(k+1) M` the d steps are within
 /// `d gamma_4 Lambda^d M`.
-fn extrapolate_curve(pts: &[Hpt], lo: f64, hi: f64) -> Result<(Vec<Hpt>, f64)> {
+pub(super) fn extrapolate_curve(pts: &[Hpt], lo: f64, hi: f64) -> Result<(Vec<Hpt>, f64)> {
     let d = pts.len().checked_sub(1).ok_or_else(|| {
         SolidError::blend(
             OP,
@@ -480,7 +484,7 @@ pub(crate) fn stored_net_distance(
 
 /// The net's Bezier pieces over the definition's (s, t), each net ordered by increasing s
 /// and t.
-fn pieces(pb: &ProceduralBlend, ld: usize) -> Result<Vec<Piece>> {
+pub(super) fn pieces(pb: &ProceduralBlend, ld: usize, degree_s: usize) -> Result<Vec<Piece>> {
     let not_its = || SolidError::invalid_input(OP, "the net is not of its definition's degrees");
     let d = pb.definition();
     let nurb = pb.net().gw_nurb().ok_or_else(|| {
@@ -498,7 +502,7 @@ fn pieces(pb: &ProceduralBlend, ld: usize) -> Result<Vec<Piece>> {
             let (p, q) = patch.degrees();
             // (p, q) along (u, v); s is u unless the map is swapped
             let (ds, dt) = if d.swapped { (q, p) } else { (p, q) };
-            if ds != 3 || dt + 1 != ld {
+            if ds != degree_s || dt + 1 != ld {
                 return Err(not_its());
             }
             let (Some(&u0), Some(&u1), Some(&v0), Some(&v1)) = (
@@ -635,6 +639,14 @@ fn recertify_in_frame(
     bound: f64,
     shift: f64,
 ) -> Result<Option<(f64, Option<[f64; 2]>)>> {
+    // a round between a plane and a wall pushed out of it, built in closed form on the
+    // profile: its own certificate, the build's (`wall_plane`); any other net, or one it
+    // does not prove, as below
+    match super::wall_plane::closed_form_distance(k, pb, bound, shift) {
+        Ok(Some(achieved)) => return Ok(Some((achieved, None))),
+        Err(e) if e.is_cancelled() || e.is_out_of_fuel() => return Err(e),
+        Ok(None) | Err(_) => {}
+    }
     let d = pb.definition();
     let n = d.order as usize;
     let equal_area = n >= 2 && d.thumbweight == GN_THUMBWEIGHT_EQUAL_AREA;
@@ -686,7 +698,7 @@ fn recertify_in_frame(
     };
 
     // each piece's span
-    let pieces = pieces(pb, ld)?;
+    let pieces = pieces(pb, ld, 3)?;
     let floor = precision_floor(k, faces, d.order, pb.net())?;
     let mut span_of = Vec::new();
     let mut used = vec![false; sigma.len()];

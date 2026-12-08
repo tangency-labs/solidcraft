@@ -5,7 +5,6 @@
 //! `foot + dir · side · (s - x) + axis · z`, a rigid placement, so profile curves stay exact there.
 use cad_values::Vec3;
 use solidcore_record::brep::{Brep, Curve, Loop};
-use solidcraft_geom::brep::eval::CurveEval;
 use solidcraft_kernel::offset::Surf;
 use solidcraft_math::prelude::*;
 
@@ -83,9 +82,9 @@ fn line_ends(rec: &Brep, edge: usize, tol: f64) -> Option<(Vec3, Vec3)> {
         }
         _ => return None,
     }
-    let c = CurveEval::new(e.parameters()).ok()?;
     let [t0, t1] = e.interval;
-    Some((c.point(t0)?, c.point(t1)?))
+    let point = |t: f64| super::curve_point(e.parameters(), t).ok().flatten();
+    Some((point(t0)?, point(t1)?))
 }
 
 /// The planes tangent to the outside wall face `face` (a rectangle in angle and height, angles

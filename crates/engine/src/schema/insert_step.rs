@@ -101,6 +101,18 @@ fn overwrite_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Err
     value.as_bool().map(Some).ok_or_else(|| D::Error::custom(whole("`overwrite` must be a boolean")))
 }
 
+/// What `structure` says when it is neither true nor false.
+pub(crate) const STRUCTURE_MESSAGE: &str = "`structure` must be a boolean";
+
+/// `structure` with split: true or false, `null` as left out.
+fn structure_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    let value = Value::deserialize(d)?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    value.as_bool().map(Some).ok_or_else(|| D::Error::custom(whole(STRUCTURE_MESSAGE)))
+}
+
 /// `matrix`: as given, `null` as left out, which is how the handler has it.
 fn matrix_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ExprMatrixParam>, D::Error> {
     let value = Value::deserialize(d)?;
@@ -242,6 +254,12 @@ pub struct InsertStepKeys {
     #[serde(default, deserialize_with = "overwrite_key", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<bool>")]
     pub overwrite: Option<bool>,
+    /// With `split_to_files`: true (the default when splitting) keeps each linked assembly's
+    /// components, as `component.insert_design` with `structure: true`. False puts every body of
+    /// a linked assembly into that one component. Refused without `split_to_files`.
+    #[serde(default, deserialize_with = "structure_key", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<bool>")]
+    pub structure: Option<bool>,
 }
 
 /// Leaves out the keys the handler does not read for this call, in the order it looks at them.
@@ -268,6 +286,7 @@ fn leave_unread(value: &mut Value) {
             "split_to_files",
             "split_folder",
             "overwrite",
+            "structure",
         ] {
             keys.remove(key);
         }

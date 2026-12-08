@@ -3,12 +3,12 @@
 
 use std::collections::HashMap;
 
+use cad_values::Vec3;
 use cadmpeg_core::decode::WorkBudget;
 use cadmpeg_ir::document::CadIr;
 use cadmpeg_ir::eval::{admission::EvaluationAdmission, finite_or_refusal, model_curve_point_by_id};
 use cadmpeg_ir::index::ModelIndex;
 use serde_json::Value;
-use solidcraft_kernel::api::record::Vec3;
 
 use crate::{DesignHistory as Arenas, Mat4};
 
@@ -70,6 +70,7 @@ fn arenas_of(model: &cadmpeg_ir::document::Model) -> Result<Arenas, String> {
         placements: HashMap::new(),
         pattern_axes: HashMap::new(),
         edge_points: HashMap::new(),
+        faces: model.faces.len(),
     })
 }
 

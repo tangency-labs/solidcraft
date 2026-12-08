@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.loft_drop_refused": "Moved back to where it was: {reason}"
+  },
+  "ar": {
+    "ui.loft_drop_refused": "أُعيد إلى موضعه السابق: {reason}"
+  },
+  "de": {
+    "ui.loft_drop_refused": "Zurück an die vorherige Stelle: {reason}"
+  },
+  "he": {
+    "ui.loft_drop_refused": "הוחזר למקומו הקודם: {reason}"
+  },
+  "ja": {
+    "ui.loft_drop_refused": "元の位置に戻しました: {reason}"
+  },
+  "ko": {
+    "ui.loft_drop_refused": "원래 위치로 되돌렸습니다: {reason}"
+  },
+  "vi": {
+    "ui.loft_drop_refused": "Đã đưa về vị trí cũ: {reason}"
+  },
+  "zh": {
+    "ui.loft_drop_refused": "已移回原处：{reason}"
+  }
+}

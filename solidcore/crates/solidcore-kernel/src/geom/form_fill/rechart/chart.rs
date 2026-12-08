@@ -4,7 +4,6 @@
 use super::Tensor;
 use crate::error::nurbs::NurbsFailure;
 use crate::eval::pcurve;
-use crate::eval::plan::basis::{local_basis_array, Side};
 use crate::eval::plan::uv::{Domain, Starts};
 use crate::eval::plan::{uv, EvalSurface};
 use crate::eval::vec::VecExt;
@@ -22,24 +21,15 @@ fn error(reason: NurbsFailure) -> SolidError {
     SolidError::nurbs(OP, reason)
 }
 fn dimensions(degree: [usize; 2], knots: &[Vec<f64>; 2], len: usize) -> Result<[usize; 2]> {
-    let mut count = [0; 2];
-    for ((out, degree), knots) in count.iter_mut().zip(degree).zip(knots) {
-        if !(1..=16).contains(&degree) {
-            return Err(error(NurbsFailure::Degree));
-        }
-        if knots.len() > MAX_KNOTS {
-            return Err(error(NurbsFailure::Storage));
-        }
-        *out = knots
-            .len()
-            .checked_sub(degree + 1)
-            .filter(|&n| n > degree)
-            .ok_or_else(|| error(NurbsFailure::Knots))?;
-    }
-    if count[0].checked_mul(count[1]) != Some(len) || len > MAX_POINTS {
-        return Err(error(NurbsFailure::SurfaceDefinition));
-    }
-    Ok(count)
+    use cad_nurbs::tensor::Refusal;
+    cad_nurbs::tensor::dimensions(degree, knots, len).map_err(|refusal| {
+        error(match refusal {
+            Refusal::Degree => NurbsFailure::Degree,
+            Refusal::Storage => NurbsFailure::Storage,
+            Refusal::Knots => NurbsFailure::Knots,
+            Refusal::SurfaceDefinition => NurbsFailure::SurfaceDefinition,
+        })
+    })
 }
 fn validate(tensor: &Tensor) -> Result<[usize; 2]> {
     let count = dimensions(tensor.degree, &tensor.knots, tensor.controls.len())?;
@@ -68,7 +58,8 @@ fn validate(tensor: &Tensor) -> Result<[usize; 2]> {
 }
 
 /// Read a validated positive tensor at its original parameter, preserving the
-/// local-basis and homogeneous accumulation order of the authoring evaluator.
+/// local-basis and homogeneous accumulation order of the authoring evaluator
+/// (`cad_nurbs::tensor::point`, in the kernel's vector).
 pub fn point<C>(
     degree: [usize; 2],
     knots: &[Vec<f64>; 2],
@@ -77,41 +68,8 @@ pub fn point<C>(
     uv: [f64; 2],
     components: impl Fn(&C) -> [f64; 4],
 ) -> Option<Vec3> {
-    if dimensions(degree, knots, controls.len()).ok()? != count {
-        return None;
-    }
-    let mut spans = [0; 2];
-    let mut basis = [[0.0; 17]; 2];
-    for (axis, parameter) in uv.into_iter().enumerate() {
-        let p = *degree.get(axis)?;
-        let n = *count.get(axis)?;
-        let knots = knots.get(axis)?;
-        let span = pcurve::find_span(knots, p, n, parameter)?;
-        let (lo, hi) = (*knots.get(p)?, *knots.get(n)?);
-        if !lo.is_finite() || !hi.is_finite() || lo >= hi {
-            return None;
-        }
-        let t = parameter.max(lo).min(hi);
-        let side = if t >= hi { Side::Left } else { Side::Right };
-        *spans.get_mut(axis)? = span;
-        for (offset, i) in (span.checked_sub(p)?..=span).enumerate() {
-            *basis.get_mut(axis)?.get_mut(offset)? =
-                local_basis_array(knots.get(i..i + p + 2)?, t, side, 0)[0];
-        }
-    }
-    let mut sum = [0.0; 4];
-    for (b, nj) in basis[1].iter().take(degree[1] + 1).enumerate() {
-        for (a, ni) in basis[0].iter().take(degree[0] + 1).enumerate() {
-            let u = spans[0].checked_sub(degree[0])?.checked_add(a)?;
-            let v = spans[1].checked_sub(degree[1])?.checked_add(b)?;
-            let h = components(controls.get(v.checked_mul(count[0])?.checked_add(u)?)?);
-            for (out, value) in sum.iter_mut().zip(h) {
-                *out += value * (ni * nj);
-            }
-        }
-    }
-    let p = Vec3::new(sum[0] / sum[3], sum[1] / sum[3], sum[2] / sum[3]);
-    (sum[3].abs() > f64::MIN_POSITIVE && p.is_finite()).then_some(p)
+    cad_nurbs::tensor::point(degree, knots, count, controls, uv, components)
+        .map(|[x, y, z]| Vec3::new(x, y, z))
 }
 
 /// Trim bounds and the existing axis-aligned rectangle classification.
@@ -377,11 +335,11 @@ impl Source {
     /// Validate before copying into the existing kernel evaluator.
     pub fn new(tensor: Tensor) -> Result<Self> {
         let count = validate(&tensor)?;
-        if tensor.controls.len() > crate::eval::MAX_EVAL_POINTS
+        if tensor.controls.len() > cad_nurbs::MAX_EVAL_POINTS
             || tensor
                 .knots
                 .iter()
-                .any(|k| k.len() > crate::eval::MAX_EVAL_KNOTS)
+                .any(|k| k.len() > cad_nurbs::MAX_EVAL_KNOTS)
         {
             return Err(error(NurbsFailure::Storage));
         }

@@ -76,7 +76,7 @@ fn new_component_has_its_own_origin_folder() {
 #[test]
 fn hovering_a_parts_hidden_origin_rows_shows_them_where_the_part_is() {
     use crate::viewport::HoveredOrigin;
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let mut h = Harness::new();
     let created = h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap();
     let occurrence = created["occurrence"].as_u64().unwrap();
@@ -124,7 +124,7 @@ fn hovering_a_parts_hidden_origin_rows_shows_them_where_the_part_is() {
 /// drawn with (#7313).
 #[test]
 fn component_origin_plane_can_start_a_sketch_after_the_component_moves() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::geom::prelude::*;
     let mut h = Harness::new();
     let created = h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap();
@@ -206,7 +206,7 @@ fn opening_a_sketch_keeps_a_disabled_component_origin_hidden() {
 /// its point stays pickable while the scene draws it as the design's dot.
 #[test]
 fn component_origin_datums_are_drawn_like_the_design_origin() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::geom::prelude::*;
     let mut h = Harness::new();
     let created = h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap();
@@ -260,7 +260,7 @@ fn component_origin_picks_label_the_placement() {
 /// kept that side, so the plane read flipped next to the design's (#7313).
 #[test]
 fn component_origin_xz_square_spans_the_placements_own_z() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::geom::Vec3Geom;
     let mut h = Harness::new();
     let occurrence = h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
@@ -550,9 +550,8 @@ fn move_copy_on_a_component_moves_on_from_its_pending_move_and_keeps_the_others(
     h.app.run("occurrence.move", json!({"occurrence":first,"translate":[0,10,0],"capture":false})).unwrap();
     h.app.run("occurrence.move", json!({"occurrence":second,"translate":[5,0,0],"capture":false})).unwrap();
     let first_pending = h.app.session.pending_moves[&first];
-    let x = |h: &Harness| {
-        solidcraft_engine::doc::apply_point(&h.app.session.occurrence_placement(&[second]).unwrap().world, solidcore_record::Vec3::ZERO).x
-    };
+    let x =
+        |h: &Harness| solidcraft_engine::doc::apply_point(&h.app.session.occurrence_placement(&[second]).unwrap().world, cad_values::Vec3::ZERO).x;
     let items = context_menu::items(&h.app, &Target::Occurrence { path: vec![second] });
     let movement = items.iter().find(|i| i.id == "ui.moveOccurrence").unwrap();
     context_menu::run_item(&mut h.app, movement, egui::Pos2::ZERO);
@@ -1105,7 +1104,7 @@ fn dragging_a_sketch_onto_a_part_moves_it_when_another_is_named_like_its_id() {
 /// without the feature the same key is the datum at the placement.
 #[test]
 fn resolver_order_is_feature_first_at_every_site() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::geom::prelude::*;
     let mut h = Harness::new();
     h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap();
@@ -1145,7 +1144,7 @@ fn resolver_order_is_feature_first_at_every_site() {
 /// folder is shown, and dark once it is hidden, under either spelling.
 #[test]
 fn case_only_name_collisions_keep_the_feature_first() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::geom::prelude::*;
     let mut h = Harness::new();
     h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap();

@@ -7,8 +7,8 @@
 //! how finely the body is drawn. A sign comes from the kernel's exact point classification
 //! ([`solidcraft_kernel::Body::classify_points`]), and only for a body that encloses a volume.
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_kernel::{Members, PointClass};
 
 use super::CommandSpec;

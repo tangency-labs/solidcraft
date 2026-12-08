@@ -426,8 +426,8 @@ fn a_model_saved_under_another_check_mode_is_evaluated_again() {
 /// later round at the corner where they meet blends them again with it whether the design was
 /// opened from its model or evaluated anew. Two edges of a 20 mm box rounded r2 (a mitre at the
 /// corner (20, 0, 20)), saved; opened, the upright edge there rounded r3: the corner all three
-/// rounded at once make (SMLib's setback corner, kernel `three_rounds_at_a_corner`), 15 faces and
-/// 7927.72428251348 mm³, the same body as the design evaluated anew.
+/// rounded at once make (two-pass exact ring torus, kernel `three_rounds_at_a_corner`), 10 faces
+/// and exact Pappus volume 7928.743041406826 mm³, the same body as the design evaluated anew.
 #[test]
 fn a_later_round_after_opening_blends_the_saved_rounds_again() {
     let mut built = Session::default();
@@ -439,13 +439,20 @@ fn a_later_round_after_opening_blends_the_saved_rounds_again() {
     let mut cached = open(&path);
     assert_eq!(cached.model.last_recomputed, 0, "opened without evaluating");
     let mut rebuilt = Session::new(solidcraft_engine::io::read_design(&bytes).unwrap());
+    let (small_r, big_r) = (2.0_f64, 3.0_f64);
+    let pi = std::f64::consts::PI;
+    let spandrel = 1.0 - 0.25 * pi;
+    let want = 8000.0
+        - 20.0 * big_r * big_r * spandrel
+        - 2.0 * (20.0 - big_r) * small_r * small_r * spandrel
+        - 0.5 * pi * (big_r * small_r * small_r * spandrel - small_r.powi(3) * (5.0 / 6.0 - 0.25 * pi));
     for s in [&mut cached, &mut rebuilt] {
         s.execute("solid.fillet", &json!({"edges": [[20, 0, 10]], "radius": 3})).unwrap();
         let st = s.model.state();
         let b = &st.body("Box").unwrap().body;
         let v = solidcraft_engine::kernel::measure(b).unwrap().volume;
-        assert_eq!(b.face_count(), 15);
-        assert!((v - 7927.72428251348).abs() < 1e-6, "{v}"); // solidcore#2382's setback corner
+        assert_eq!(b.face_count(), 10);
+        assert!((v - want).abs() < 1e-6, "{v} vs {want}");
     }
     assert_eq!(model("later round", &cached), model("later round", &rebuilt));
     let _ = std::fs::remove_file(&path);

@@ -7,9 +7,9 @@
 use solidcraft_engine::geom::prelude::*;
 use std::cell::RefCell;
 
+use cad_values::Vec2;
 use egui::Stroke;
 use serde_json::json;
-use solidcore_record::Vec2;
 use solidcraft_engine::sketch::{CurveKind, Sketch};
 use solidcraft_kernel::planar as arcs;
 
@@ -546,13 +546,13 @@ impl Tracking {
 
     /// Where the horizontal through one reference meets the vertical through the other, when
     /// that point is within a few pixels of the cursor and is not either reference itself.
-    pub(crate) fn meeting(&self, sk: &Sketch, plane: &solidcore_record::Plane, proj: &Proj, cursor: egui::Pos2) -> Option<Vec2> {
+    pub(crate) fn meeting(&self, sk: &Sketch, plane: &cad_values::Plane, proj: &Proj, cursor: egui::Pos2) -> Option<Vec2> {
         self.meeting_of(sk, plane, proj, cursor).map(|m| m.at)
     }
 
     /// [`Self::meeting`] with the references it comes from: the one it is plumb with (same x)
     /// and the one it is level with (same y), each as the point a constraint can name (#20859).
-    pub(crate) fn meeting_of(&self, sk: &Sketch, plane: &solidcore_record::Plane, proj: &Proj, cursor: egui::Pos2) -> Option<Meeting> {
+    pub(crate) fn meeting_of(&self, sk: &Sketch, plane: &cad_values::Plane, proj: &Proj, cursor: egui::Pos2) -> Option<Meeting> {
         let ra = self.anchor.as_ref()?;
         let rb = self.previous.as_ref()?;
         let a = Self::point_of(sk, ra)?;
@@ -636,7 +636,7 @@ impl Tracking {
     /// Follow the cursor: remember the reference under it and lay out the guides. With
     /// `points`, sketch points are references too (a drawing tool waits for a point);
     /// without, remembered points are let go.
-    fn update(&mut self, sk: &Sketch, plane: &solidcore_record::Plane, proj: &Proj, cursor: egui::Pos2, points: bool) {
+    fn update(&mut self, sk: &Sketch, plane: &cad_values::Plane, proj: &Proj, cursor: egui::Pos2, points: bool) {
         self.guide = None;
         self.remembered_guide = None;
         if !points {
@@ -769,7 +769,7 @@ mod tests {
 
     #[test]
     fn tracking_has_pixel_tolerance_and_only_spans_reference_to_cursor() {
-        use solidcore_record::Plane;
+        use cad_values::Plane;
         let mut app = SolveApp::new(Default::default(), Default::default());
         app.cam.yaw = 0.0;
         app.cam.pitch = std::f64::consts::FRAC_PI_2;
@@ -807,7 +807,7 @@ mod tests {
 
     #[test]
     fn end_points_corners_and_free_points_start_guides_only_while_drawing() {
-        use solidcore_record::Plane;
+        use cad_values::Plane;
         let mut app = SolveApp::new(Default::default(), Default::default());
         app.cam.yaw = 0.0;
         app.cam.pitch = std::f64::consts::FRAC_PI_2;
@@ -863,7 +863,7 @@ mod tests {
 
     #[test]
     fn two_recent_references_meet_and_a_third_drops_the_oldest() {
-        use solidcore_record::Plane;
+        use cad_values::Plane;
         let mut app = SolveApp::new(Default::default(), Default::default());
         app.cam.yaw = 0.0;
         app.cam.pitch = std::f64::consts::FRAC_PI_2;

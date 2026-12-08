@@ -1783,6 +1783,34 @@ mod tests {
         (k, [s1, s2], [d1, d2], r, api)
     }
 
+    /// #18488: the rows whose answer moved when the trace turns the corner on a `C0` knot
+    /// line. The global intersection of the row's surfaces (as the #17720 rows below),
+    /// replayed through the tube certificate: each crossing curve is one whole component;
+    /// before the corner turn, one component came back in pieces split at the line.
+    #[test]
+    fn knot_corner_rows_are_certified_components() {
+        use solidcore::surface::surface::p2::TsectCurveType;
+        for (name, curves) in [("gen0054", 1), ("gen0058", 1), ("gen0086", 2)] {
+            let (k, s, d, r, _) = global_answer(name, None);
+            let crossing: Vec<[usize; 1]> = (0..r.curves_3d.len())
+                .filter(|&i| r.curve_types[i] == TsectCurveType::Crossing)
+                .map(|i| [i])
+                .collect();
+            assert_eq!(crossing.len(), curves, "{name}: {:?}", r.curve_types);
+            let chains: Vec<&[usize]> = crossing.iter().map(<[usize; 1]>::as_slice).collect();
+            crate::units::intersect_surface_intersector_p5::assert_certified_components(
+                &k,
+                [&s[0], &s[1]],
+                [&d[0], &d[1]],
+                &r.curves_3d,
+                [&r.surface1_uv_curves, &r.surface2_uv_curves],
+                &r.curve_types,
+                &chains,
+                &[],
+            );
+        }
+    }
+
     /// tangency-labs/solidcraft#17720: the rows whose curve count the default from both
     /// surfaces moved, replayed through the tube certificate: each curve is one
     /// component.

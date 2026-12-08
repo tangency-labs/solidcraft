@@ -1503,6 +1503,16 @@ pub(super) fn round_on(
     picked: &[EdgeId],
     radii: &[f64],
 ) -> solidcore::Result<Option<(Brep, Vec<FaceId>)>> {
+    // [`round`] covers straight edges only, and the record's curve is a line exactly where the
+    // kernel's is (`record_of` in solidcore's `curve::from_parameters`): an edge on any other
+    // curve is known not to be covered before the body is copied and recorded for it.
+    for &e in picked {
+        let line = solidcore::topology::edge::curve(b, e)?
+            .is_some_and(|c| matches!(c.kind(), solidcore::curve::curve::CurveKind::Line(_)));
+        if !line {
+            return Ok(None);
+        }
+    }
     let Some((copy, rec, order, at)) = record_of(k, b, picked)? else {
         return Ok(None);
     };

@@ -345,6 +345,48 @@ pub fn split_curves_on_axis(
     Ok(())
 }
 
+/// A lone full tangent circle can move its seam without changing the swept shape.
+/// At the contact the pole bounds the torus instead of collapsing an interior row.
+fn tangent_circle_at_axis(
+    k: &Kernel,
+    curve: &Curve,
+    axis_base: Point3,
+    axis: Vec3,
+    tol: f64,
+) -> Result<Option<Curve>> {
+    let CurveKind::Ellipse(circle) = curve.kind() else {
+        return Ok(None);
+    };
+    let data = circle.canonical();
+    if !circle.is_circle_class()
+        || data.inside_out
+        || (data.domain.length() - 360.0).abs() > EFF_ZERO
+    {
+        return Ok(None);
+    }
+    let axis = axis.unitize()?;
+    let centre = data.position.origin();
+    let normal = data.position.z_axis();
+    let radius = data.radius_x;
+    let toward_axis = axis_base + axis * line_closest_point(axis_base, axis, centre) - centre;
+    let gap = toward_axis.length() - radius;
+    let fit = tol.min(crate::sweep::analytic_revolution::FIT_REL * (1.0 + radius));
+    // Do not move the circle's centre or radius, or change the crossing-profile path.
+    if !(0.0..=fit).contains(&gap)
+        || normal.dot(axis).abs() > EFF_ZERO
+        || normal.dot(toward_axis).abs() > fit
+        || line_point_distance(axis_base, axis, curve.ends(k)?.start).0 <= fit
+    {
+        return Ok(None);
+    }
+    let in_plane = toward_axis - normal * normal.dot(toward_axis);
+    let x = in_plane.unitize()?;
+    let frame = Axis2Placement::new(centre, x, normal.cross(x));
+    Ok(Some(Curve::from(Ellipse::create_canonical_circle(
+        k, &frame, radius, None, None,
+    )?)))
+}
+
 fn entity(b: BrepId, item: EntityRef) -> Result<SweepEntity> {
     match item {
         EntityRef::Region(i) => Ok(SweepEntity::Region(b, i)),
@@ -584,7 +626,8 @@ impl PrimitiveCreation {
         // Not upstream (#1491): fork 9853e54 deletes the one-curve special case
         // (sm_CreateAnalyticRotationalSweep), whose whole-circle torus puts its seam a
         // quarter turn from the profile; the per-curve rule below covers a one-curve
-        // profile too
+        // profile too. Keep its seam unless a tangent circle needs it at the pole.
+        let single_curve = curves.len() == 1;
         for slot in curves.iter_mut() {
             let curve = slot
                 .as_ref()
@@ -646,6 +689,12 @@ impl PrimitiveCreation {
                     // Not upstream (WR-448, #545): the curve's cylinder, cone,
                     // sphere or torus, else the surface of revolution
                     let tolerance = a.brep(brep)?.tolerance();
+                    let reseamed = if single_curve {
+                        tangent_circle_at_axis(a.kernel(brep)?, curve, axis_base, axis, tolerance)?
+                    } else {
+                        None
+                    };
+                    let curve = reseamed.as_ref().unwrap_or(curve);
                     let analytic = analytic_revolution(
                         a.kernel(brep)?,
                         curve,

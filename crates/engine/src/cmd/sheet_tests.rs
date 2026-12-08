@@ -5,6 +5,7 @@ use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_io::DxfShape;
 
+use super::Vec3;
 use crate::Session;
 
 fn dxf_has_layer(text: &str, name: &str) -> bool {
@@ -43,7 +44,7 @@ fn flat(s: &mut Session) -> Value {
 /// The frame of a sheet's base as a base flange's sketch has it: its origin on the face the
 /// sketch is on, its axes the sketch's. (The base panel's own frame is on the sheet's surface,
 /// the other face, its y the other way.)
-fn base_frame(sh: &solidcraft_doc::SurfaceSheet) -> (solidcore_record::Vec3, solidcore_record::Vec3, solidcore_record::Vec3) {
+fn base_frame(sh: &solidcraft_doc::SurfaceSheet) -> (cad_values::Vec3, cad_values::Vec3, cad_values::Vec3) {
     let place = sh.places[0].unwrap();
     (place.shift + place.z * sh.thickness, place.x, place.y * -1.0)
 }
@@ -82,7 +83,7 @@ fn plain_solid_sheet_operations_explain_how_to_start_sheet_metal() {
 
 #[test]
 fn side_edge_flanges_across_a_bend_keep_their_relief_through_rebuild_and_reopen() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
 
     for shape in ["round", "rectangular"] {
         for reverse in [false, true] {
@@ -124,7 +125,7 @@ fn side_edge_flanges_across_a_bend_keep_their_relief_through_rebuild_and_reopen(
             assert_eq!(pattern["cutouts"].as_array().map(Vec::len), Some(0), "{pattern}");
             let c = 3.0 - FRAC_PI_2;
             let (arcs, ends) = relief_drawing(&mut s);
-            let at = |p: &solidcore_record::Vec2, x: f64, y: f64| (p.x - x).abs() < 1e-6 && (p.y - y).abs() < 1e-6;
+            let at = |p: &cad_values::Vec2, x: f64, y: f64| (p.x - x).abs() < 1e-6 && (p.y - y).abs() < 1e-6;
             if shape == "round" {
                 assert!(arcs.len() == 1 && at(&arcs[0].0, 120.0 - c, c) && (arcs[0].1 - 2.0).abs() < 1e-6, "{shape}, reverse={reverse}: {arcs:?}");
             } else {
@@ -175,8 +176,8 @@ fn two_arc_sheet_cut_does_not_depend_on_the_sketch_plane_origin() {
         let pattern = flat(&mut s);
         assert_eq!(pattern["cutouts"].as_array().map(Vec::len), Some(1));
         let body = &s.model.state().bodies[0].body;
-        assert_eq!(body.classify_point(solidcore_record::Vec3::new(50.0, 50.0, 0.75)).unwrap(), solidcraft_kernel::PointClass::Outside);
-        assert_eq!(body.classify_point(solidcore_record::Vec3::new(60.0, 50.0, 0.75)).unwrap(), solidcraft_kernel::PointClass::Inside);
+        assert_eq!(body.classify_point(cad_values::Vec3::new(50.0, 50.0, 0.75)).unwrap(), solidcraft_kernel::PointClass::Outside);
+        assert_eq!(body.classify_point(cad_values::Vec3::new(60.0, 50.0, 0.75)).unwrap(), solidcraft_kernel::PointClass::Inside);
         let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         assert!((volume(&mut reopened) - expected).abs() < 1e-5);
         assert_eq!(flat(&mut reopened), pattern);
@@ -205,8 +206,8 @@ fn shallow_sheet_pocket_preserves_material_depth_export_undo_and_reopen() {
         assert!((volume(&mut s) - 14900.0).abs() < 1e-6);
         let state = s.model.state();
         let body = &state.bodies[0].body;
-        assert_eq!(body.classify_point(solidcore_record::Vec3::new(25.0, 25.0, 0.5)).unwrap(), solidcraft_kernel::PointClass::Outside);
-        assert_eq!(body.classify_point(solidcore_record::Vec3::new(25.0, 25.0, 1.5)).unwrap(), solidcraft_kernel::PointClass::Inside);
+        assert_eq!(body.classify_point(cad_values::Vec3::new(25.0, 25.0, 0.5)).unwrap(), solidcraft_kernel::PointClass::Outside);
+        assert_eq!(body.classify_point(cad_values::Vec3::new(25.0, 25.0, 1.5)).unwrap(), solidcraft_kernel::PointClass::Inside);
     }
     let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     assert!((volume(&mut reopened) - 14900.0).abs() < 1e-6);
@@ -378,10 +379,10 @@ fn intersect_preserves_both_material_regions_of_a_logical_ring_sheet() {
         let area: f64 = regions.iter().map(|r| r.area()).sum();
         assert!((area - (900.0 - PI * 75.0)).abs() < 1e-8, "area={area}");
         let body = &state.bodies[0].body;
-        assert_eq!(body.classify_point(solidcore_record::Vec3::new(50.0, 30.0, 1.0)).unwrap(), solidcraft_kernel::PointClass::Inside);
-        assert_eq!(body.classify_point(solidcore_record::Vec3::new(57.0, 30.0, 1.0)).unwrap(), solidcraft_kernel::PointClass::Outside);
-        assert_eq!(body.classify_point(solidcore_record::Vec3::new(64.0, 30.0, 1.0)).unwrap(), solidcraft_kernel::PointClass::Inside);
-        assert_eq!(body.classify_point(solidcore_record::Vec3::new(70.0, 30.0, 1.0)).unwrap(), solidcraft_kernel::PointClass::Outside);
+        assert_eq!(body.classify_point(cad_values::Vec3::new(50.0, 30.0, 1.0)).unwrap(), solidcraft_kernel::PointClass::Inside);
+        assert_eq!(body.classify_point(cad_values::Vec3::new(57.0, 30.0, 1.0)).unwrap(), solidcraft_kernel::PointClass::Outside);
+        assert_eq!(body.classify_point(cad_values::Vec3::new(64.0, 30.0, 1.0)).unwrap(), solidcraft_kernel::PointClass::Inside);
+        assert_eq!(body.classify_point(cad_values::Vec3::new(70.0, 30.0, 1.0)).unwrap(), solidcraft_kernel::PointClass::Outside);
         assert!((volume(&mut s) - (900.0 - PI * 75.0) * 2.5).abs() < 0.2);
     }
     let dxf = run(&mut s, "sheet.export_dxf", json!({}))["dxf"].as_str().unwrap().to_string();
@@ -390,7 +391,7 @@ fn intersect_preserves_both_material_regions_of_a_logical_ring_sheet() {
 
 #[test]
 fn machining_a_folded_parallel_panel_preserves_its_pocket_on_unfold() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let mut s = Session::default();
     base(&mut s, 100.0, 60.0);
     run(&mut s, "sheet.flange", json!({"edges":[[50,0,2.5]],"height":20}));
@@ -404,10 +405,9 @@ fn machining_a_folded_parallel_panel_preserves_its_pocket_on_unfold() {
     // The pocket in the flat, where the flat pattern has it.
     let pocket = flat(&mut s)["pockets"][0]["outline"].as_array().cloned().unwrap_or_default();
     let n = pocket.len().max(1) as f64;
-    let c = pocket
-        .iter()
-        .fold(solidcore_record::Vec2::ZERO, |sum, p| sum + solidcore_record::Vec2::new(p[0].as_f64().unwrap_or(0.0), p[1].as_f64().unwrap_or(0.0)))
-        / n;
+    let c =
+        pocket.iter().fold(cad_values::Vec2::ZERO, |sum, p| sum + cad_values::Vec2::new(p[0].as_f64().unwrap_or(0.0), p[1].as_f64().unwrap_or(0.0)))
+            / n;
     let state = s.model.state();
     let body = &state.bodies[0].body;
     assert_eq!(body.classify_point(Vec3::new(c.x, c.y, 0.5)).unwrap(), solidcraft_kernel::PointClass::Outside);
@@ -430,14 +430,8 @@ fn flipped_sheet_pocket_keeps_depth_in_the_local_thickness_direction() {
         }
         assert!((volume(&mut s) - 14900.0).abs() < 1e-6);
         let state = s.model.state();
-        assert_eq!(
-            state.bodies[0].body.classify_point(solidcore_record::Vec3::new(25.0, 25.0, -0.5)).unwrap(),
-            solidcraft_kernel::PointClass::Outside
-        );
-        assert_eq!(
-            state.bodies[0].body.classify_point(solidcore_record::Vec3::new(25.0, 25.0, -1.5)).unwrap(),
-            solidcraft_kernel::PointClass::Inside
-        );
+        assert_eq!(state.bodies[0].body.classify_point(cad_values::Vec3::new(25.0, 25.0, -0.5)).unwrap(), solidcraft_kernel::PointClass::Outside);
+        assert_eq!(state.bodies[0].body.classify_point(cad_values::Vec3::new(25.0, 25.0, -1.5)).unwrap(), solidcraft_kernel::PointClass::Inside);
     }
 }
 
@@ -472,17 +466,17 @@ fn multiple_profile_intersect_keeps_tool_union_for_solids_and_sheet_groups() {
                 state
                     .bodies
                     .iter()
-                    .any(|b| b.body.classify_point(solidcore_record::Vec3::new(x, 25.0, 1.0)).unwrap() == solidcraft_kernel::PointClass::Inside)
+                    .any(|b| b.body.classify_point(cad_values::Vec3::new(x, 25.0, 1.0)).unwrap() == solidcraft_kernel::PointClass::Inside)
             );
         }
         assert!(
             !state
                 .bodies
                 .iter()
-                .any(|b| b.body.classify_point(solidcore_record::Vec3::new(50.0, 25.0, 1.0)).unwrap() == solidcraft_kernel::PointClass::Inside)
+                .any(|b| b.body.classify_point(cad_values::Vec3::new(50.0, 25.0, 1.0)).unwrap() == solidcraft_kernel::PointClass::Inside)
         );
         assert!(state.bodies.iter().any(|b| b.name == "Control"
-            && b.body.classify_point(solidcore_record::Vec3::new(205.0, 5.0, 5.0)).unwrap() == solidcraft_kernel::PointClass::Inside));
+            && b.body.classify_point(cad_values::Vec3::new(205.0, 5.0, 5.0)).unwrap() == solidcraft_kernel::PointClass::Inside));
     }
 }
 
@@ -508,7 +502,7 @@ fn deleting_sheet_material_prunes_cosmetic_threads_and_undo_restores_them() {
 
 #[test]
 fn sheet_pocket_transfer_keeps_local_depth_world_pose_and_history() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     fn check(s: &Session, name: &str, owner: u64, local_origin: Vec3, local_y: Vec3, transferred: bool) {
         let state = s.model.state();
         let mb = state.body(name).unwrap();
@@ -963,7 +957,7 @@ fn contour_flange_orientation_meets_the_same_limit_at_a_sharp_corner_at_an_arc()
 /// thickness (`center`: half of it; the reference on the inner face: none, on the outer: all).
 #[test]
 fn contour_flange_orientation_tracks_all_segments_of_a_bent_chain() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_feature_sheet_metal::JointKind;
     let pts = [[0.0, 0.0], [100.0, 0.0], [200.0, 25.0], [260.0, 110.0]];
     let (t, r) = (2.5, 1.5);
@@ -2087,7 +2081,7 @@ fn an_older_designs_fold_gets_its_side_once_as_it_opens_and_keeps_it() {
         if let Some([x, y, z]) = fixed {
             for f in &mut older.features {
                 if let solidcraft_doc::FeatureKind::SheetFold { fixed: kept, .. } = &mut f.kind {
-                    *kept = Some(solidcraft_doc::Position(solidcore_record::Vec3::new(x, y, z)));
+                    *kept = Some(solidcraft_doc::Position(cad_values::Vec3::new(x, y, z)));
                 }
             }
         }
@@ -2327,7 +2321,7 @@ fn a_named_edge_picked_at_its_corner_keeps_its_flange_and_hem() {
                 plate(&mut s);
                 edge(&mut s, hem, mid);
                 let v0 = volume(&mut s);
-                let corner = solidcraft_doc::Position(solidcore_record::Vec3::new(end[0], end[1], 2.5));
+                let corner = solidcraft_doc::Position(cad_values::Vec3::new(end[0], end[1], 2.5));
                 {
                     let doc = std::sync::Arc::make_mut(&mut s.doc);
                     for f in doc.features.iter_mut().filter(|f| f.name == "Edge") {
@@ -2388,7 +2382,7 @@ fn contains(s: &Session, p: [f64; 3]) -> bool {
         .state()
         .bodies
         .first()
-        .is_some_and(|b| b.body.classify_point(solidcore_record::Vec3::new(p[0], p[1], p[2])).unwrap() == solidcraft_kernel::PointClass::Inside)
+        .is_some_and(|b| b.body.classify_point(cad_values::Vec3::new(p[0], p[1], p[2])).unwrap() == solidcraft_kernel::PointClass::Inside)
 }
 
 #[test]
@@ -3050,6 +3044,10 @@ fn a_tongue_that_does_not_lie_clear_in_its_hole_is_refused() {
     // As long as the hole: its tip on the far edge, where it would stay joined.
     let error = refused(&mut s, "sheet.flange", json!({"edges": [[100, 30, 2]], "height": 66.0 - PI, "angle": 90}));
     assert!(error.contains("a flange on a hole's edge ends on the hole's edge when laid flat"), "{error}");
+    // Far too long (#9961): 150 high, its tip at 24 + π + 150, past the plate's edge (y 100) too,
+    // and its middle past the hole's far edge: refused alike, 84 + π past.
+    let error = refused(&mut s, "sheet.flange", json!({"edges": [[100, 30, 2]], "height": 150, "angle": 90, "position": "inside"}));
+    assert!(error.contains(&format!("a flange on a hole's edge runs {:.3} mm past the hole's edge when laid flat", 84.0 + PI)), "{error}");
     // A hem, x 82 … 118: from the edge (y 30) π·1.5 of bend and length − 2.5 of leg, inside the
     // hole at 10 and 12.212 past its far edge at 70.
     for (length, fits) in [(10.0, true), (70.0, false)] {
@@ -3772,6 +3770,74 @@ fn bend_notes(s: &mut Session) -> Vec<String> {
 }
 
 #[test]
+fn a_bend_folds_its_note_onto_the_middle_of_the_bend() {
+    // A 90° flange on the base's 100 mm edge along y = 0: its one bend runs from x = 0 to 100, so
+    // the middle of its line is at x = 50, and it lies on the sheet round the bend, the inside
+    // radius (1 mm) or the outside one (1 + 2 mm thick) from the bend's axis. Its note is the
+    // DXF's text.
+    let s = shop_bend(90.0, None);
+    let bends = s.model.state().surface_sheets[0].folded_bends().expect("the sheet folds");
+    assert_eq!(bends.len(), 1, "{bends:?}");
+    let b = &bends[0];
+    assert_eq!(b.info.note(solidcraft_doc::sheet::AngleDisplay::Bend, 1.0, 3), "B1 UP 90° R1");
+    let (on, way) = b.axis;
+    let from_axis = (b.at - on).cross(way).len();
+    assert!((from_axis - 1.0).abs() < 1e-6 || (from_axis - 3.0).abs() < 1e-6, "{from_axis} from the axis: {b:?}");
+    assert!((b.at.x - 50.0).abs() < 1e-6 && way.x.abs() > 1.0 - 1e-9, "{b:?}");
+}
+
+#[test]
+fn bend_notes_are_added_once_per_bend_and_read_their_text_from_the_bend() {
+    // The one bend of `shop_bend` gets one note in one undo step; asking again adds none. Its text
+    // is the bend's (the DXF's), its anchor the middle of the bend (x = 50) on the inner face,
+    // 1 mm (the bend radius) from the axis, which runs along x.
+    let mut s = shop_bend(90.0, None);
+    let added = run(&mut s, "sheet.bend_notes.add", json!({}));
+    let id = added["notes"][0].as_u64().expect("a note");
+    assert_eq!(added["notes"].as_array().map(Vec::len), Some(1), "{added}");
+    assert_eq!(run(&mut s, "sheet.bend_notes.add", json!({}))["notes"], json!([]));
+    let list = run(&mut s, "bend_note.list", json!({}));
+    let note = &list["notes"][0];
+    assert_eq!((note["status"].as_str(), note["text"].as_str()), (Some("ok"), Some("B1 UP 90° R1")), "{list}");
+    let a: Vec<f64> = note["anchor"].as_array().into_iter().flatten().filter_map(Value::as_f64).collect();
+    let b = &s.model.state().surface_sheets[0].folded_bends().expect("the sheet folds")[0];
+    let (on, way) = b.axis;
+    let anchor = cad_values::Vec3::new(a[0], a[1], a[2]);
+    assert!(((anchor - on).cross(way).len() - 1.0).abs() < 1e-6 && (anchor.x - 50.0).abs() < 1e-6, "{note}");
+    // Undo takes the one step back.
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.bend_notes.is_empty());
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.bend_notes.iter().map(|n| n.id).collect::<Vec<_>>(), [id]);
+    // The rule reading included angles reads the note so: a 58° bend is 122°.
+    let mut included = shop_bend(58.0, Some("included"));
+    run(&mut included, "sheet.bend_notes.add", json!({}));
+    assert_eq!(run(&mut included, "bend_note.list", json!({}))["notes"][0]["text"], "B1 UP 122° R1");
+}
+
+#[test]
+fn a_bend_note_moves_and_is_deleted_alone_and_is_kept_lost_when_its_bend_goes() {
+    let mut s = shop_bend(90.0, None);
+    let id = run(&mut s, "sheet.bend_notes.add", json!({}))["notes"][0].as_u64().expect("a note");
+    assert_eq!(run(&mut s, "bend_note.place", json!({"id": id, "at": [0, 0, 12]}))["at"], json!([0.0, 0.0, 12.0]));
+    assert_eq!(s.doc.bend_notes[0].at, Some(cad_values::Vec3::new(0.0, 0.0, 12.0)));
+    assert!(s.execute("bend_note.place", &json!({"id": id, "at": [0, 1e300, 0]})).is_err(), "an offset out of range is refused");
+    assert!(run(&mut s, "bend_note.place", json!({"id": id, "reset": true})).get("at").is_none());
+    // With the flange gone the note stays, not shown, and says why.
+    run(&mut s, "timeline.suppress", json!({"feature": "EdgeFlange1", "suppressed": true}));
+    let list = run(&mut s, "bend_note.list", json!({}));
+    let note = &list["notes"][0];
+    assert!(note["status"] != "ok" && note.get("text").is_none() && note["id"] == id, "{list}");
+    run(&mut s, "timeline.suppress", json!({"feature": "EdgeFlange1", "suppressed": false}));
+    assert_eq!(run(&mut s, "bend_note.list", json!({}))["notes"][0]["status"], "ok");
+    // Deleting the note leaves the bend as it was.
+    let volume_before = volume(&mut s);
+    assert_eq!(run(&mut s, "bend_note.delete", json!({"id": id}))["deleted"], id);
+    assert!(s.doc.bend_notes.is_empty() && (volume(&mut s) - volume_before).abs() < 1e-9);
+    assert!(s.execute("bend_note.delete", &json!({"id": id})).is_err());
+}
+
+#[test]
 fn the_bend_table_gives_the_included_angle_beside_the_bend_angle() {
     // 180° less the bend angle whatever the rule shows: a 58° bend leaves 122°, a 90° one 90°.
     for (deg, included) in [(58.0, 122.0), (90.0, 90.0)] {
@@ -3965,7 +4031,7 @@ fn malformed_fold_points_are_rejected_atomically() {
 
 #[test]
 fn flat_dxf_preserves_exact_cutout_entities() {
-    use solidcore_record::{Loop2, Seg2, Vec2};
+    use cad_values::{Loop2, Seg2, Vec2};
     let mut s = Session::default();
     base(&mut s, 100.0, 60.0);
     // The base panel's chart runs y the other way from the flat as it is read (see `shown`).
@@ -4125,8 +4191,8 @@ fn inherited_round_hole_survives_flange_and_unfold_in_flipped_frames() {
         assert_eq!(f["cutouts"].as_array().map(Vec::len), Some(1));
         let regions = s.model.state().surface_sheets[0].shown().regions;
         assert_eq!(regions[0].holes[0].segs.len(), 2);
-        assert!(regions[0].holes[0].segs.iter().all(|s| matches!(s, solidcore_record::Seg2::Arc { radius, .. } if (*radius - 5.0).abs() < 1e-9)));
-        let expected = regions.iter().map(solidcore_record::Region2::area).sum::<f64>() * 2.5;
+        assert!(regions[0].holes[0].segs.iter().all(|s| matches!(s, cad_values::Seg2::Arc { radius, .. } if (*radius - 5.0).abs() < 1e-9)));
+        let expected = regions.iter().map(cad_values::Region2::area).sum::<f64>() * 2.5;
         run(&mut s, "sheet.unfold", json!({}));
         assert!((volume(&mut s) - expected).abs() < 0.1);
         run(&mut s, "sheet.refold", json!({}));
@@ -4185,7 +4251,7 @@ fn faces(s: &mut Session) -> (u64, u64) {
 
 #[test]
 fn elliptic_cut_out_stays_exact_in_the_flat_pattern_and_follows_arcs_when_folded() {
-    use solidcore_record::Seg2;
+    use cad_values::Seg2;
     let mut s = Session::default();
     base(&mut s, 100.0, 60.0);
     run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2.5]], "height": 20}));
@@ -4238,11 +4304,7 @@ fn flipped_base_flange_keeps_its_elliptic_outline() {
         run(&mut s, "sheet.flange", json!({"sketch": "Oval", "flip": flip}));
         let regions = s.model.state().surface_sheets[0].shown().regions;
         let outline = &regions[0].outer.segs;
-        assert!(
-            outline.len() == 4 && outline.iter().all(|x| matches!(x, solidcore_record::Seg2::Conic { .. })),
-            "flip {flip}: {} segments",
-            outline.len()
-        );
+        assert!(outline.len() == 4 && outline.iter().all(|x| matches!(x, cad_values::Seg2::Conic { .. })), "flip {flip}: {} segments", outline.len());
         // π·25·12 of the 2.5 mm sheet: exactly in the flat pattern; within 0.5 mm³ in the body,
         // which follows the outline by arcs and is measured on its mesh (a 64-sided outline
         // would be 3.8 mm³ short).
@@ -4377,7 +4439,7 @@ fn a_round_flange_stays_a_circle_and_keeps_a_cut_near_its_rim_through_unfold_ref
             let regions = s.model.state().surface_sheets[0].shown().regions;
             let rim = &regions[0].outer.segs;
             assert!(
-                !rim.is_empty() && rim.iter().all(|seg| matches!(seg, solidcore_record::Seg2::Arc { radius, .. } if (*radius - 10.0).abs() < 1e-12)),
+                !rim.is_empty() && rim.iter().all(|seg| matches!(seg, cad_values::Seg2::Arc { radius, .. } if (*radius - 10.0).abs() < 1e-12)),
                 "{rim:?}"
             );
             assert_eq!(regions[0].holes.len(), 1);
@@ -4428,8 +4490,8 @@ fn unrelated_box_cut_preserves_logical_ring_sheet_compound() {
         assert_eq!(s.model.state().bodies.len(), 2);
         let state = s.model.state();
         let body = &state.bodies.iter().find(|b| b.name == sheet_name).unwrap().body;
-        assert_eq!(body.classify_point(solidcore_record::Vec3::new(50.0, 30.0, 1.25)).unwrap(), solidcraft_kernel::PointClass::Inside);
-        assert_eq!(body.classify_point(solidcore_record::Vec3::new(57.0, 30.0, 1.25)).unwrap(), solidcraft_kernel::PointClass::Outside);
+        assert_eq!(body.classify_point(cad_values::Vec3::new(50.0, 30.0, 1.25)).unwrap(), solidcraft_kernel::PointClass::Inside);
+        assert_eq!(body.classify_point(cad_values::Vec3::new(57.0, 30.0, 1.25)).unwrap(), solidcraft_kernel::PointClass::Outside);
     }
 }
 
@@ -4464,9 +4526,9 @@ fn specialized_sheet_cuts_respect_component_and_explicit_participants() {
 fn ring_cut_preserves_retained_island_through_unfold_and_refold() {
     fn material_probes(s: &Session) {
         let body = &s.model.state().bodies[0].body;
-        assert_eq!(body.classify_point(solidcore_record::Vec3::new(50.0, 30.0, 1.25)).unwrap(), solidcraft_kernel::PointClass::Inside);
-        assert_eq!(body.classify_point(solidcore_record::Vec3::new(57.0, 30.0, 1.25)).unwrap(), solidcraft_kernel::PointClass::Outside);
-        assert_eq!(body.classify_point(solidcore_record::Vec3::new(65.0, 30.0, 1.25)).unwrap(), solidcraft_kernel::PointClass::Inside);
+        assert_eq!(body.classify_point(cad_values::Vec3::new(50.0, 30.0, 1.25)).unwrap(), solidcraft_kernel::PointClass::Inside);
+        assert_eq!(body.classify_point(cad_values::Vec3::new(57.0, 30.0, 1.25)).unwrap(), solidcraft_kernel::PointClass::Outside);
+        assert_eq!(body.classify_point(cad_values::Vec3::new(65.0, 30.0, 1.25)).unwrap(), solidcraft_kernel::PointClass::Inside);
     }
     let mut s = Session::default();
     base(&mut s, 100.0, 60.0);
@@ -4484,9 +4546,9 @@ fn ring_cut_preserves_retained_island_through_unfold_and_refold() {
     material_probes(&s);
     assert_eq!(flat(&mut s)["outline"].as_array().map(Vec::len), Some(2));
     let regions = s.model.state().surface_sheets[0].shown().regions;
-    assert!(regions.iter().any(|r| r.contains(solidcore_record::Vec2::new(50.0, 30.0))));
-    assert!(!regions.iter().any(|r| r.contains(solidcore_record::Vec2::new(57.0, 30.0))));
-    assert!(regions.iter().any(|r| r.contains(solidcore_record::Vec2::new(65.0, 30.0))));
+    assert!(regions.iter().any(|r| r.contains(cad_values::Vec2::new(50.0, 30.0))));
+    assert!(!regions.iter().any(|r| r.contains(cad_values::Vec2::new(57.0, 30.0))));
+    assert!(regions.iter().any(|r| r.contains(cad_values::Vec2::new(65.0, 30.0))));
     let dxf = run(&mut s, "sheet.export_dxf", json!({}))["dxf"].as_str().unwrap().to_string();
     let mut reopened = Session::default();
     run(&mut reopened, "sketch.insert_dxf", json!({"text": dxf, "name": "RingBlank"}));
@@ -4502,7 +4564,7 @@ fn ring_cut_preserves_retained_island_through_unfold_and_refold() {
 }
 
 fn retained_depth_check(s: &mut Session, want: f64, z0: f64, z1: f64) {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     assert!((volume(s) - want).abs() < 1e-6, "{} vs {want}", volume(s));
     let state = s.model.state();
     assert_eq!(state.surface_sheets.len(), 1);
@@ -4519,7 +4581,7 @@ fn retained_depth_check(s: &mut Session, want: f64, z0: f64, z1: f64) {
     assert!((bounds.min.z - z0).abs() < 1e-8 && (bounds.max.z - z1).abs() < 1e-8, "{bounds:?}");
 }
 
-fn depth_step_reopen(s: &mut Session, suffix: &str, want: f64, inside: solidcore_record::Vec3, outside: solidcore_record::Vec3) {
+fn depth_step_reopen(s: &mut Session, suffix: &str, want: f64, inside: cad_values::Vec3, outside: cad_values::Vec3) {
     let path = std::env::temp_dir().join(format!("solidcraft-depth-intersect-{suffix}-{}.step", std::process::id()));
     run(s, "file.export", json!({"path":path.to_string_lossy()}));
     let mut imported = Session::default();
@@ -4553,7 +4615,7 @@ fn dxf_outline_only(text: &str) -> String {
 
 #[test]
 fn partial_depth_intersect_retains_bottom_top_and_middle_material_through_history_and_exports() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     for (offset, z0, z1, layers) in [
         (0.0, 0.0, 1.0, vec![("top", 1.0, 2.5)]),
         (1.5, 1.5, 2.5, vec![("bottom", 0.0, 1.5)]),
@@ -4601,7 +4663,7 @@ fn partial_depth_intersect_retains_bottom_top_and_middle_material_through_histor
 
 #[test]
 fn partial_depth_intersect_preserves_prior_pockets_and_actual_interval_intersections() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let mut s = Session::default();
     base(&mut s, 100.0, 60.0);
     rectangle_tool(&mut s, "OldPocket", [20.0, 20.0], [25.0, 30.0]);
@@ -4635,7 +4697,7 @@ fn partial_depth_intersect_preserves_prior_pockets_and_actual_interval_intersect
 
 #[test]
 fn partial_depth_intersect_keeps_disconnected_tool_islands_and_annular_curves() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let mut s = Session::default();
     base(&mut s, 100.0, 60.0);
     rectangle_tool(&mut s, "Islands", [20.0, 20.0], [30.0, 30.0]);
@@ -4696,7 +4758,7 @@ fn partial_depth_intersect_of_material_already_removed_by_a_pocket_is_refused() 
 
 #[test]
 fn partial_depth_intersect_flipped_tool_and_transferred_sheet_keep_depth_side_and_world_pose() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let mut flipped = Session::default();
     base(&mut flipped, 100.0, 60.0);
     run(&mut flipped, "sketch.create", json!({"name":"FlippedTool","plane":{"origin":[0,0,2.5],"x_dir":[1,0,0],"y_dir":[0,-1,0]}}));
@@ -4754,7 +4816,7 @@ fn partial_depth_intersect_flipped_tool_and_transferred_sheet_keep_depth_side_an
 
 #[test]
 fn partial_depth_intersect_full_gauge_in_rotated_frames_does_not_invent_pockets() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     for (angle, translate) in [(37.0, [30.0, 20.0, 10.0]), (121.0, [12345.678, 98765.432, 4321.123])] {
         let mut s = Session::default();
         base(&mut s, 100.0, 60.0);
@@ -4832,7 +4894,7 @@ fn partial_depth_intersect_full_gauge_in_rotated_frames_does_not_invent_pockets(
 
 #[test]
 fn partial_depth_intersect_planar_to_object_retains_current_target_depth() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let mut s = Session::default();
     base(&mut s, 100.0, 60.0);
     let name = s.model.state().surface_sheets[0].body.clone();
@@ -4880,7 +4942,7 @@ fn partial_depth_intersect_curved_to_object_refuses_unrepresentable_depth_atomic
 
 #[test]
 fn partial_depth_intersect_curved_to_object_preserves_current_trimmed_cap_footprint() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let mut s = Session::default();
     base(&mut s, 100.0, 60.0);
     let name = s.model.state().surface_sheets[0].body.clone();
@@ -6388,7 +6450,7 @@ fn flanges_go_on_a_curved_outline_folded_across_its_straight_part() {
 /// piece the cut parts stays, a loose piece, as the cut says.
 #[test]
 fn a_cut_across_a_free_form_rim_keeps_its_curves() {
-    use solidcore_record::Seg2;
+    use cad_values::Seg2;
     let spline = (
         "sketch.spline.fit_point",
         json!({"points": [[-37.22, 26.29], [-2.29, -8.73], [34, 17], [58.5, -6], [32.19, -37.73], [-2.1, -17.06], [-45.64, -35.44]], "periodic": true}),
@@ -6499,10 +6561,10 @@ fn round_cut_outs_cross_a_fold_across_slanted_edges() {
     round_cut_out_crosses_a_fold_across_slanted_edges("circle", ("sketch.circle.center", json!({"center": [80, 0], "radius": 15})), 15.0, 15.0);
 }
 
-/// The same with an ellipse: its extruded B-spline is sectioned on the sheet's two faces as two
-/// fits that cross, which the planar booleans cannot take apart (#19107).
+/// The same with an ellipse, whose cut is an extruded B-spline. The cut once failed (#19107), last
+/// with the sew refusing a wall of the cut-out ("no exact pcurve of a NURBS on a spline surface");
+/// it builds since #23007.
 #[test]
-#[ignore = "#19107: an extruded ellipse is sectioned on the two faces as two fits that cross"]
 fn an_elliptical_cut_out_crosses_a_fold_across_slanted_edges() {
     round_cut_out_crosses_a_fold_across_slanted_edges(
         "ellipse",
@@ -6640,7 +6702,7 @@ fn has_round_cutout(f: &Value, c: [f64; 2], r: f64) -> bool {
 /// Whether the flat DXF holds the circle of radius `r` about `c` as a `CIRCLE`.
 fn dxf_has_circle(s: &mut Session, c: [f64; 2], r: f64) -> bool {
     let dxf = run(s, "sheet.export_dxf", json!({}))["dxf"].as_str().unwrap_or_default().to_string();
-    let centre = solidcore_record::Vec2::new(c[0], c[1]);
+    let centre = cad_values::Vec2::new(c[0], c[1]);
     solidcraft_io::read_dxf_file(&dxf)
         .unwrap()
         .entities()
@@ -6786,7 +6848,7 @@ fn holes_in_a_contour_flanges_end_panels_are_cut_outs_or_notches_of_its_flat_pat
         holes.extend([(15.5, 15.5), (-15.5, 15.5), (15.5, -15.5), (-15.5, -15.5)].map(|(x, y)| (at(c, mid + x, 20.0 + y), r)));
         holes
     };
-    let circles = |s: &mut Session| -> Vec<(solidcore_record::Vec2, f64)> {
+    let circles = |s: &mut Session| -> Vec<(cad_values::Vec2, f64)> {
         let dxf = run(s, "sheet.export_dxf", json!({}))["dxf"].as_str().unwrap_or_default().to_string();
         let geoms = solidcraft_io::read_dxf(&dxf).unwrap_or_default();
         geoms.into_iter().filter_map(|g| if let solidcraft_io::Geom2::Circle(c, radius) = g { Some((c, radius)) } else { None }).collect()
@@ -6814,10 +6876,7 @@ fn holes_in_a_contour_flanges_end_panels_are_cut_outs_or_notches_of_its_flat_pat
     assert_eq!(drawn.len(), 7, "{drawn:?}");
     for (centre, radius) in holes {
         assert!(has_round_cutout(&f, centre, radius), "{centre:?}: {}", f["cutouts"]);
-        assert!(
-            drawn.iter().any(|(p, rr)| p.dist(solidcore_record::Vec2::new(centre[0], centre[1])) < 1e-5 && (rr - radius).abs() < 1e-5),
-            "{centre:?}"
-        );
+        assert!(drawn.iter().any(|(p, rr)| p.dist(cad_values::Vec2::new(centre[0], centre[1])) < 1e-5 && (rr - radius).abs() < 1e-5), "{centre:?}");
     }
 
     // The issue's feet holes, at x ±27.5: each cuts all of its circle but the segment past the edge.
@@ -6836,10 +6895,7 @@ fn holes_in_a_contour_flanges_end_panels_are_cut_outs_or_notches_of_its_flat_pat
     assert_eq!(drawn.len(), 5, "{drawn:?}");
     for (centre, radius) in top_holes(c) {
         assert!(has_round_cutout(&f, centre, radius), "{centre:?}: {}", f["cutouts"]);
-        assert!(
-            drawn.iter().any(|(p, rr)| p.dist(solidcore_record::Vec2::new(centre[0], centre[1])) < 1e-5 && (rr - radius).abs() < 1e-5),
-            "{centre:?}"
-        );
+        assert!(drawn.iter().any(|(p, rr)| p.dist(cad_values::Vec2::new(centre[0], centre[1])) < 1e-5 && (rr - radius).abs() < 1e-5), "{centre:?}");
     }
     // The feet holes are notches: the outline runs round their circles, and the DXF draws them as
     // arcs ending on the end edge, ±0.8 (√(1.7² − 1.5²)) either side of v 15.
@@ -6858,14 +6914,14 @@ fn holes_in_a_contour_flanges_end_panels_are_cut_outs_or_notches_of_its_flat_pat
         .collect();
     for (u, edge) in [(1.5, 0.0), (length - 1.5, length)] {
         let centre = at(c, u, 15.0);
-        let centre = solidcore_record::Vec2::new(centre[0], centre[1]);
-        let on_circle = outline.iter().filter(|p| (solidcore_record::Vec2::new(p[0], p[1]).dist(centre) - r).abs() < 1e-3).count();
+        let centre = cad_values::Vec2::new(centre[0], centre[1]);
+        let on_circle = outline.iter().filter(|p| (cad_values::Vec2::new(p[0], p[1]).dist(centre) - r).abs() < 1e-3).count();
         assert!(on_circle >= 3, "the outline does not run round the notch at u {u}: {on_circle} points");
         let notch: Vec<_> = arcs.iter().filter(|(ac, a, _)| ac.dist(centre) < 1e-5 && (a.dist(centre) - r).abs() < 1e-5).collect();
-        let ends: Vec<solidcore_record::Vec2> = notch.iter().flat_map(|(_, a, b)| [*a, *b]).collect();
+        let ends: Vec<cad_values::Vec2> = notch.iter().flat_map(|(_, a, b)| [*a, *b]).collect();
         for v in [15.0 - 0.8, 15.0 + 0.8] {
             let p = at(c, edge, v);
-            assert!(ends.iter().any(|e| e.dist(solidcore_record::Vec2::new(p[0], p[1])) < 1e-5), "no notch arc ends at {p:?}: {notch:?}");
+            assert!(ends.iter().any(|e| e.dist(cad_values::Vec2::new(p[0], p[1])) < 1e-5), "no notch arc ends at {p:?}: {notch:?}");
         }
     }
 
@@ -7121,7 +7177,7 @@ fn closed_corners_reach_the_flat_pattern_and_the_dxf() {
 
 #[test]
 fn corner_reliefs_of_the_rule_reach_the_part_the_flat_pattern_and_the_dxf() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     // The tray at 72°: its bends' zones, BA = 2θ wide from the tangent lines s0 = 3·tan 36° in from
     // the sheet's edges, cross with their center lines c = s0 − BA/2 in, where each corner's relief
     // is centered. A relief 8 mm across takes what [`corner_relief_takes`] finds of the base, the two
@@ -7443,7 +7499,7 @@ fn a_tear_of_the_rule_reaches_the_part_the_flat_pattern_and_the_dxf() {
         let dxf = run(&mut s, "sheet.export_dxf", json!({}))["dxf"].as_str().unwrap_or_default().to_string();
         assert_eq!(dxf.matches("0\nLINE\n").count(), 12 + 4, "{deg}");
         assert!(dxf.matches("0\nSPLINE\n").count() >= 8, "{deg}");
-        let cut_end = solidcore_record::Vec2::new(x_end(s0), s0 - ba);
+        let cut_end = cad_values::Vec2::new(x_end(s0), s0 - ba);
         let read = solidcraft_io::read_dxf(&dxf).unwrap_or_default();
         let at_cut_end = |g: &solidcraft_io::Geom2| matches!(g, solidcraft_io::Geom2::Line(a, b) if a.dist(cut_end) < 1e-6 || b.dist(cut_end) < 1e-6);
         assert!(read.iter().any(at_cut_end), "{deg}");
@@ -7519,12 +7575,12 @@ fn two_flange_groups(rule: Value, near: Value, far: Value) -> Session {
 
 /// What the DXF of the flat pattern draws of the corner reliefs: the arcs (centre, radius) and the
 /// lines' end points.
-fn relief_drawing(s: &mut Session) -> (Vec<(solidcore_record::Vec2, f64)>, Vec<solidcore_record::Vec2>) {
+fn relief_drawing(s: &mut Session) -> (Vec<(cad_values::Vec2, f64)>, Vec<cad_values::Vec2>) {
     let dxf = run(s, "sheet.export_dxf", json!({}))["dxf"].as_str().unwrap_or_default().to_string();
     let read = solidcraft_io::read_dxf(&dxf).unwrap_or_default();
     // Each circle once, however many arcs the pieces it cuts across leave of it (an edge of the
     // flat is an edge of the folded sheet).
-    let mut arcs: Vec<(solidcore_record::Vec2, f64)> = Vec::new();
+    let mut arcs: Vec<(cad_values::Vec2, f64)> = Vec::new();
     for g in &read {
         if let solidcraft_io::Geom2::Arc { c, a, .. } = g {
             let r = a.dist(*c);
@@ -7613,7 +7669,7 @@ fn tear_gives(deg: f64) -> f64 {
 
 #[test]
 fn each_edge_flange_feature_chooses_the_corner_relief_of_its_own_corners() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     // At 90° the bends' zones (BA = π wide from the tangent lines 3 in from the sheet's edges) cross
     // with their center lines c = 3 − π/2 in from the edges, where a corner's relief is centered. A
     // corner takes the relief of the later of its bends that asks for one, else the rule's: the
@@ -7666,7 +7722,7 @@ fn each_edge_flange_feature_chooses_the_corner_relief_of_its_own_corners() {
 
 #[test]
 fn an_edge_flange_feature_follows_the_rule_for_the_relief_it_leaves_out() {
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     // Each corner's relief is centered where its zones' center lines cross, c = 3 − π/2 in from the
     // sheet's edges, and is the later of its bends' that asks for one, else the rule's (see
     // each_edge_flange_feature_chooses_the_corner_relief_of_its_own_corners).
@@ -9285,7 +9341,7 @@ fn fold_fixed_point_must_touch_the_sheet_but_any_face_will_do() {
 }
 
 /// The middle of the largest triangle of each flat face of the first body: well inside it.
-fn flat_face_points(s: &Session) -> Vec<(usize, solidcore_record::Vec3, solidcore_record::Vec3)> {
+fn flat_face_points(s: &Session) -> Vec<(usize, cad_values::Vec3, cad_values::Vec3)> {
     let state = s.model.state();
     let body = &state.bodies[0].body;
     let mesh = body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.01)).unwrap();
@@ -9461,7 +9517,7 @@ fn a_hole_drilled_into_a_rim_is_a_bore_the_sheet_keeps_when_it_unfolds() {
     assert_eq!(f["bores"].as_array().map(Vec::len), Some(1), "{f}");
     assert_eq!(f["cutouts"], json!([]));
     let inside = |s: &Session, p: [f64; 3]| {
-        s.model.state().bodies[0].body.classify_point(solidcore_record::Vec3::new(p[0], p[1], p[2])).unwrap() == solidcraft_kernel::PointClass::Inside
+        s.model.state().bodies[0].body.classify_point(cad_values::Vec3::new(p[0], p[1], p[2])).unwrap() == solidcraft_kernel::PointClass::Inside
     };
     // The flat pattern loses the same bore (the bends unroll to their own length).
     let flat_after = unfolded_volume(&mut s);
@@ -9509,7 +9565,7 @@ fn a_rim_hole_in_a_flange_follows_it_into_the_flat_pattern() {
     let before = volume(&mut s);
     let flat_before = unfolded_volume(&mut s);
     let inside = |s: &Session, p: [f64; 3]| {
-        s.model.state().bodies[0].body.classify_point(solidcore_record::Vec3::new(p[0], p[1], p[2])).unwrap() == solidcraft_kernel::PointClass::Inside
+        s.model.state().bodies[0].body.classify_point(cad_values::Vec3::new(p[0], p[1], p[2])).unwrap() == solidcraft_kernel::PointClass::Inside
     };
     // Halfway up the flange, in the middle of its thickness (whichever way the rule put it).
     let mid = [[40.0 - t / 2.0, 15.0], [40.0 - t / 2.0, -15.0], [40.0 + t / 2.0, 15.0], [40.0 + t / 2.0, -15.0]]
@@ -9970,7 +10026,7 @@ fn last_warning(s: &Session) -> String {
 }
 
 fn flat_pieces(s: &Session) -> Vec<f64> {
-    s.model.state().surface_sheets[0].shown().regions.iter().map(solidcore_record::Region2::area).collect()
+    s.model.state().surface_sheets[0].shown().regions.iter().map(cad_values::Region2::area).collect()
 }
 
 /// Whether `pieces` hold one of area `want` (mm²), to a millionth of it.
@@ -9983,7 +10039,7 @@ fn has_piece(pieces: &[f64], want: f64) -> bool {
 /// bend's and its rims' are all named after the feature that made the panel.
 fn panel_at(s: &Session, p: [f64; 3]) -> String {
     let st = s.model.state();
-    let name = solidcraft_doc::naming::face_names_at(&st, &[solidcore_record::Vec3::new(p[0], p[1], p[2])]).into_iter().next().unwrap_or_default();
+    let name = solidcraft_doc::naming::face_names_at(&st, &[cad_values::Vec3::new(p[0], p[1], p[2])]).into_iter().next().unwrap_or_default();
     maker(&name)
 }
 
@@ -10261,7 +10317,7 @@ fn flat_exports(s: &mut Session) -> Vec<std::result::Result<Value, String>> {
 /// opposite hand's blank, each bend turning the same way, its pocket on the same face.
 #[test]
 fn a_mirrored_or_patterned_sheet_body_is_sheet_metal_with_its_flat_pattern() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let mut s = Session::default();
     run(&mut s, "sheet.manage_rules", json!({"name": "S", "thickness": "2 mm", "active": true, "bend_radius": "2 mm", "k_factor": 0.4}));
     base(&mut s, 100.0, 60.0);
@@ -10551,12 +10607,14 @@ fn a_mirrored_sheet_copy_is_the_opposite_hand_with_the_mirror_image_flat_pattern
     assert_eq!(bends(&mirrored), bends(&original));
     assert_eq!(bends(&mirrored).len(), 2);
     // The hole is where the mirror put it, on the copy and in its flat pattern.
-    let in_copy =
-        |p: [f64; 3]| {
-            s.model.state().bodies.iter().find(|b| b.name == "Body1 (2)").is_some_and(|b| {
-                b.body.classify_point(solidcore_record::Vec3::new(p[0], p[1], p[2])).unwrap() == solidcraft_kernel::PointClass::Inside
-            })
-        };
+    let in_copy = |p: [f64; 3]| {
+        s.model
+            .state()
+            .bodies
+            .iter()
+            .find(|b| b.name == "Body1 (2)")
+            .is_some_and(|b| b.body.classify_point(cad_values::Vec3::new(p[0], p[1], p[2])).unwrap() == solidcraft_kernel::PointClass::Inside)
+    };
     assert!(!in_copy([-25.0, 40.0, 1.0]) && in_copy([-35.0, 40.0, 1.0]));
     let hole = flat_points(&mirrored["cutouts"], 1.0);
     let cx = hole.iter().map(|p| p.0 as f64).sum::<f64>() / hole.len().max(1) as f64 * 1e-6;
@@ -10579,7 +10637,7 @@ fn a_mirrored_sheet_copy_is_the_opposite_hand_with_the_mirror_image_flat_pattern
 /// faces at either end of the copy's front flange keep their names.
 #[test]
 fn a_flange_on_a_mirrored_sheet_copy_is_picked_by_its_rims_name_and_lands_on_the_copys_edge() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let mut s = Session::default();
     // A 100 x H base (T = 2.5, the default rule) on XY with flanges up its front (y = 0) and
     // right (x = 100) edges, which meet at a corner; its sketch's back edge, y = H, is l3.
@@ -12375,7 +12433,7 @@ fn a_flange_on_a_slanted_edge_carries_the_plates_side_straight_on_across_the_sha
     let mut s = Session::default();
     slanted_flange(&mut s);
     let body = &s.model.state().bodies[0].body;
-    let at = |x: f64, y: f64, z: f64| body.classify_point(solidcore_record::Vec3::new(x, y, z)).unwrap();
+    let at = |x: f64, y: f64, z: f64| body.classify_point(cad_values::Vec3::new(x, y, z)).unwrap();
     // The plate's side as drawn, 30 from the edge.
     assert_eq!((at(-2.2, 30.0, 1.0), at(-2.8, 30.0, 1.0)), (Inside, Outside));
     // The flange's, 18 below the sharp, halfway through the sheet.
@@ -12395,7 +12453,7 @@ fn a_bends_free_end_follows_the_slanted_sides_square_through_the_sheet() {
     let mut s = Session::default();
     slanted_flange(&mut s);
     let body = &s.model.state().bodies[0].body;
-    let at = |x: f64, y: f64, z: f64| body.classify_point(solidcore_record::Vec3::new(x, y, z)).unwrap();
+    let at = |x: f64, y: f64, z: f64| body.classify_point(cad_values::Vec3::new(x, y, z)).unwrap();
     let (sin, cos) = (PI / 8.0).sin_cos();
     let (y, z) = (4.0 - 3.0 * sin, -2.0 + 3.0 * cos);
     let x = 20.0 - 0.75 * (4.0 - 4.0 * (PI / 8.0).tan());
@@ -12516,7 +12574,7 @@ fn walls_on_every_edge_of_a_regular_base_build_mitred_whatever_its_number_of_sid
             // wall ends square to itself, its inner corner half the gap off that line, so halfway
             // out to its outer face it ends 0.25 + 0.5 sin(180°/n) off it.
             let e = ((c.0 - b.0) / 100.0, (c.1 - b.1) / 100.0);
-            let Some(u) = solidcore_record::Vec2::new(e.0 - d.0, e.1 - d.1).normalized() else { panic!("{n} sides: corner {k}") };
+            let Some(u) = cad_values::Vec2::new(e.0 - d.0, e.1 - d.1).normalized() else { panic!("{n} sides: corner {k}") };
             let p = (b.0 + u.x * 0.5 / half.sin(), b.1 + u.y * 0.5 / half.sin());
             let t = (u.y, -u.x);
             let gap = 0.25 + 0.5 * (PI / n as f64).sin();
@@ -12585,6 +12643,448 @@ fn walls_beside_a_gap_in_a_regular_base_keep_the_plates_side_where_no_wall_meets
             assert!(contains(&s, at(wall, end, x + 0.3, into)) && !contains(&s, at(wall, end, x - 0.3, into)), "wall {wall}'s free side, {into} in");
         }
     }
+}
+
+/// A 100 x 60 base (the default rule: 2.5 mm, K 0.44, R 2.5) and a flange profile drawn on the
+/// outer face of a flange turned up 90° on its y = 0 edge: that face is the plane y = 0 and the
+/// outer virtual sharp the line y = 0, z = 0, so the sketch's (x, y) are world (x, z) (#3516).
+fn profile_on_front(s: &mut Session, points: &[[f64; 2]], hole: Option<([f64; 2], f64)>) {
+    base(s, 100.0, 60.0);
+    run(s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Shape"}));
+    run(s, "sketch.line", json!({"points": points, "closed": true}));
+    if let Some((center, radius)) = hole {
+        run(s, "sketch.circle.center", json!({"center": center, "radius": radius}));
+    }
+    run(s, "sketch.finish", json!({}));
+}
+
+/// The default rule's 90° bend: its setback (R + T)·tan 45° = 5, and the volume of its metal for
+/// each mm along it, a quarter ring from R to R + T: (π/4)·(5² − 2.5²) = 4.6875π.
+const PROFILE_SETBACK: f64 = 5.0;
+const PROFILE_BEND_PER_MM: f64 = 4.6875 * PI;
+
+#[test]
+fn a_drawn_profile_sketch_builds_the_same_flange_as_its_height_and_follows_the_angle() {
+    // The plain flange and the one from the profile sketch it draws are the same part, at 90°
+    // and at 50° (where the profile's plane leans).
+    for angle in [90.0, 50.0] {
+        let mut plain = Session::default();
+        base(&mut plain, 100.0, 60.0);
+        run(&mut plain, "sheet.flange", json!({"edges": [[50, 0, 2.5]], "height": 20, "angle": format!("{angle} deg")}));
+        let mut drawn = Session::default();
+        base(&mut drawn, 100.0, 60.0);
+        let undo = drawn.undo.len();
+        run(
+            &mut drawn,
+            "sheet.flange",
+            json!({"edges": [[50, 0, 2.5]], "height": 20, "angle": format!("{angle} deg"), "profile_sketch": true, "name": "Lip"}),
+        );
+        assert_eq!(drawn.undo.len(), undo + 1, "one undo step");
+        assert!(drawn.doc.find_feature("Lip Profile").is_some());
+        assert!(no_errors_or_warnings(&drawn), "{angle}°: {:?}", drawn.model.results);
+        let (a, b) = (volume(&mut plain), volume(&mut drawn));
+        assert!(rel(b, a) < 1e-9, "{angle}°: {b} for {a}");
+        assert_eq!(flat(&mut drawn)["flat_size_mm"], flat(&mut plain)["flat_size_mm"]);
+        // The sketch is four joined lines with no constraints or dimensions: its four corners free.
+        let sketch = run(&mut drawn, "sketch.inspect", json!({"sketch": "Lip Profile"}));
+        assert_eq!(sketch["dof"], 8, "{sketch}");
+        assert_eq!(sketch["curves"].as_array().map(Vec::len), Some(4), "{sketch}");
+        assert_eq!(sketch["constraints"].as_array().map(Vec::len), Some(0), "{sketch}");
+        // Undo takes the sketch and the flange away together.
+        run(&mut drawn, "edit.undo", json!({}));
+        assert!(drawn.doc.find_feature("Lip Profile").is_none());
+        assert!(rel(volume(&mut drawn), 15000.0) < 1e-9);
+    }
+}
+
+#[test]
+fn a_profile_sketch_shapes_the_flange_cuts_its_holes_and_reopens() {
+    // A tab 60 wide (x 20…80) and 20 high whose top corners are cut back 10 x 15: its sides run
+    // straight across the bend (z 0…5, the bend's (R + T)·tan 45°) and then taper.
+    let tab = [[20.0, 0.0], [80.0, 0.0], [80.0, 5.0], [70.0, 20.0], [30.0, 20.0], [20.0, 5.0]];
+    let square = [[20.0, 0.0], [80.0, 0.0], [80.0, 20.0], [20.0, 20.0]];
+    let mut a = Session::default();
+    profile_on_front(&mut a, &square, None);
+    run(&mut a, "sheet.flange", json!({"edges": [[50, 0, 2.5]], "height": 1, "profile": "Shape"}));
+    let mut b = Session::default();
+    profile_on_front(&mut b, &tab, Some(([50.0, 13.0], 3.0)));
+    run(&mut b, "sheet.flange", json!({"edges": [[50, 0, 2.5]], "height": 1, "profile": "Shape"}));
+    assert!(no_errors_or_warnings(&b), "{:?}", b.model.results);
+    let (va, vb) = (volume(&mut a), volume(&mut b));
+    // Two corners of 10 x 15 / 2 and a hole of radius 3, all through 2.5 mm.
+    let want = va - (2.0 * 75.0 + PI * 9.0) * 2.5;
+    assert!((vb - want).abs() < 1e-3, "{vb} for {want}");
+    // The bend is the profile's 60 mm, the flange as high as the profile (20 mm).
+    let f = flat(&mut b);
+    assert!((f["bends"][0]["length"].as_f64().unwrap_or(0.0) - 60.0).abs() < 1e-6, "{f}");
+    let want_y = 60.0 - 5.0 + FRAC_PI_2 * (2.5 + 0.44 * 2.5) + 15.0;
+    assert!((f["flat_size_mm"][1].as_f64().unwrap_or(0.0) - want_y).abs() < 1e-6, "{f}");
+    // The hole is a true circle in the flat pattern and the DXF.
+    assert!(
+        f["cutout_shapes"].as_array().is_some_and(|c| c.iter().any(|x| (x["circle"]["radius"].as_f64().unwrap_or(0.0) - 3.0).abs() < 1e-9)),
+        "{f}"
+    );
+    let dxf = run(&mut b, "sheet.export_dxf", json!({}))["dxf"].as_str().unwrap_or_default().to_owned();
+    assert!(dxf_count(&dxf, |g| matches!(g, DxfShape::Circle { .. })) >= 1);
+    // It reopens as it was.
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&b.doc.to_json()).unwrap());
+    assert!((volume(&mut reopened) - vb).abs() < 1e-6);
+    assert_eq!(flat(&mut reopened), f);
+    let body = &b.model.state().bodies[0].body;
+    assert!(body.validity().is_empty() && body.shell_count() == 1);
+}
+
+/// A profile shorter than its edge gets the rule's bend relief at each end where the base runs on
+/// past the bend, and none at an end on the base's corner: the base, cut back to the bend's
+/// tangent line under the flange only, keeps its edge beside it.
+#[test]
+fn a_profile_flange_short_of_its_edge_gets_the_bend_relief_where_the_base_runs_on() {
+    // The default rule's relief is T = 2.5 wide and T/2 = 1.25 deep: a slot 2.5 along past the
+    // bend's end, from 1.25 inside the base's tangent line (y = 5 + 1.25 = 6.25) out through its
+    // edge (y = 0): 2.5 x 6.25 = 15.625 of the base's area each. The flange is 20 high from the
+    // outer sharp, 15 past its tangent line.
+    for (x0, x1, reliefs) in [(0.0, 35.0, 1.0), (5.0, 35.0, 2.0), (0.0, 100.0, 0.0)] {
+        let what = format!("profile x {x0}…{x1}");
+        let mut s = Session::default();
+        profile_on_front(&mut s, &[[x0, 0.0], [x1, 0.0], [x1, 20.0], [x0, 20.0]], None);
+        run(&mut s, "sheet.flange", json!({"edges": [[20, 0, 2.5]], "height": 1, "profile": "Shape"}));
+        assert!(no_errors_or_warnings(&s), "{what}: {:?}", s.model.results);
+        let l = x1 - x0;
+        let base = 6000.0 - PROFILE_SETBACK * l - reliefs * 2.5 * 6.25;
+        let want = 2.5 * (base + 15.0 * l) + PROFILE_BEND_PER_MM * l;
+        assert!(rel(volume(&mut s), want) < 1e-6, "{what}: {} vs {want}", volume(&mut s));
+        // The relief beside the end at x1 (where the base runs on, short of x = 100), and the
+        // base's edge kept past it.
+        if x1 < 100.0 {
+            assert!(!contains(&s, [x1 + 1.25, 3.0, 1.25]), "{what}: the relief past x = {x1}");
+            assert!(contains(&s, [x1 + 3.75, 3.0, 1.25]), "{what}: the base's edge past the relief");
+            assert!(contains(&s, [x1 + 1.25, 8.0, 1.25]), "{what}: the base past the relief's end");
+        }
+        if x0 > 0.0 {
+            assert!(!contains(&s, [x0 - 1.25, 3.0, 1.25]), "{what}: the relief before x = {x0}");
+            assert!(contains(&s, [x0 - 3.75, 3.0, 1.25]), "{what}: the base's edge before the relief");
+        }
+        // Under the flange the base ends at the bend: its outer sharp's corner is the bend's.
+        assert!(!contains(&s, [(x0 + x1) / 2.0, 0.5, 0.5]), "{what}: the base under the flange is cut back");
+        let f = flat(&mut s);
+        assert!((f["bends"][0]["length"].as_f64().unwrap_or(0.0) - l).abs() < 1e-6, "{what}: {f}");
+        assert_eq!(f["outline"].as_array().map(Vec::len), Some(1), "{what}: {f}");
+    }
+}
+
+#[test]
+fn a_profile_sketch_that_cannot_be_a_flange_is_refused() {
+    let cases: [(&[[f64; 2]], Option<([f64; 2], f64)>, &str); 8] = [
+        // Below the edge, into the base.
+        (&[[20.0, -3.0], [80.0, -3.0], [80.0, 20.0], [20.0, 20.0]], None, "runs 3.000 mm below the edge, into the base"),
+        // Past the end of the edge.
+        (&[[-10.0, 0.0], [80.0, 0.0], [80.0, 20.0], [-10.0, 20.0]], None, "runs 10.000 mm past the end of its edge"),
+        // A side leaning across the bend, out to its tangent line 5 up, is refused, naming the
+        // side as the sketch shows it and how far it leans by then (see `sheet_surface_profile`):
+        // a trapezoid narrowing 10 over 20 up each side leans 2.5 in on both (whichever side is read
+        // first is named); one side leaning in, one leaning out; a flange flared past the base's
+        // corners.
+        (
+            &[[20.0, 0.0], [80.0, 0.0], [70.0, 20.0], [30.0, 20.0]],
+            None,
+            "0.000) in the sketch), 2.500 mm in toward the middle by the bend's tangent line, 5.000 mm out from the edge. Draw that side square to the edge out to there; past it the profile may taper",
+        ),
+        (
+            &[[20.0, 0.0], [80.0, 0.0], [80.0, 20.0], [30.0, 20.0]],
+            None,
+            "not supported yet: the flange's profile leans across the bend at its left side (standing on the edge at (20.000, 0.000) in the sketch), 2.500 mm in toward the middle",
+        ),
+        (
+            &[[20.0, 0.0], [80.0, 0.0], [90.0, 20.0], [20.0, 20.0]],
+            None,
+            "leans across the bend at its right side (standing on the edge at (80.000, 0.000) in the sketch), 2.500 mm out past the end of the bottom line",
+        ),
+        (&[[0.0, 0.0], [100.0, 0.0], [110.0, 20.0], [-10.0, 20.0]], None, "2.500 mm out past the end of the bottom line by the bend's tangent line"),
+        // A side that stops short of the bend's tangent line, 5 out.
+        (
+            &[[20.0, 0.0], [80.0, 0.0], [80.0, 3.0], [85.0, 3.0], [85.0, 20.0], [20.0, 20.0]],
+            None,
+            "its right side (standing on the edge at (80.000, 0.000) in the sketch) must run on as one straight line until it is 5.000 mm out from the edge (the bend's tangent line), not stop 3.000 mm out",
+        ),
+        // A hole in the bend.
+        (&[[20.0, 0.0], [80.0, 0.0], [80.0, 20.0], [20.0, 20.0]], Some(([50.0, 4.0], 2.0)), "cuts into its bend at"),
+    ];
+    for (points, hole, why) in cases {
+        let mut s = Session::default();
+        profile_on_front(&mut s, points, hole);
+        let before = s.doc.to_json();
+        let e = s.execute("sheet.flange", &json!({"edges": [[50, 0, 2.5]], "height": 1, "profile": "Shape"})).unwrap_err();
+        assert!(e.to_string().contains(why), "{why}: {e}");
+        assert_eq!(s.doc.to_json(), before);
+    }
+    // Drawing a profile sketch for a flange that cannot be made leaves no sketch behind.
+    let mut s = Session::default();
+    base(&mut s, 100.0, 60.0);
+    let before = s.doc.to_json();
+    assert!(s.execute("sheet.flange", &json!({"edges": [[50, 0, 2.5]], "height": 1, "profile_sketch": true})).is_err());
+    assert_eq!(s.doc.to_json(), before);
+}
+
+#[test]
+fn deleting_a_flange_deletes_its_profile_sketch_and_undo_brings_both_back() {
+    // The profile sketch only shapes its flange, so it goes with it; one another feature also
+    // uses stays.
+    let mut s = Session::default();
+    base(&mut s, 100.0, 60.0);
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2.5]], "height": 20, "profile_sketch": true, "name": "Lip"}));
+    assert!(s.doc.find_feature("Lip Profile").is_some());
+    run(&mut s, "timeline.delete", json!({"feature": "Lip"}));
+    assert!(s.doc.find_feature("Lip").is_none() && s.doc.find_feature("Lip Profile").is_none());
+    assert!(rel(volume(&mut s), 15000.0) < 1e-9);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.find_feature("Lip").is_some() && s.doc.find_feature("Lip Profile").is_some());
+    // Shared with an extrude: the sketch stays when the flange goes.
+    run(&mut s, "solid.extrude", json!({"sketch": "Lip Profile", "distance": 1, "operation": "new_body", "name": "Copy"}));
+    run(&mut s, "timeline.delete", json!({"feature": "Lip"}));
+    assert!(s.doc.find_feature("Lip").is_none() && s.doc.find_feature("Lip Profile").is_some() && s.doc.find_feature("Copy").is_some());
+}
+
+#[test]
+fn each_drawn_profile_sketch_gets_a_name_of_its_own() {
+    // Two flanges that draw their profile sketch without a name: the second sketch is
+    // "Flange Profile 2", not a clash with the first.
+    let mut s = Session::default();
+    base(&mut s, 100.0, 60.0);
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2.5]], "height": 20, "profile_sketch": true}));
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 60, 2.5]], "height": 20, "profile_sketch": true}));
+    assert!(s.doc.find_feature("Flange Profile").is_some());
+    assert!(s.doc.find_feature("Flange Profile 2").is_some());
+}
+
+/// `profile` and `profile_sketch` are refused with segments, `then`, `height_from` or more than
+/// one edge, and together, naming why; nothing is made.
+#[test]
+fn a_profile_flange_with_what_it_cannot_take_is_refused() {
+    let square = [[20.0, 0.0], [80.0, 0.0], [80.0, 20.0], [20.0, 20.0]];
+    let cases = [
+        (json!({"edges": [[50, 0, 2.5], [50, 60, 2.5]], "height": 20, "profile": "Shape"}), "takes one edge"),
+        (
+            json!({"edges": [{"point": [50, 0, 2.5], "segments": [{"from": 0, "to": 0.5}, {"from": 0.5, "to": 1}]}], "height": 20, "profile": "Shape"}),
+            "takes one edge",
+        ),
+        (json!({"edges": [[50, 0, 2.5]], "height": 20, "profile": "Shape", "then": [{"height": 10}]}), "then on a flange from a profile sketch"),
+        (json!({"edges": [[50, 0, 2.5]], "height": 20, "profile": "Shape", "height_from": "inner"}), "leave out height_from"),
+        (json!({"edges": [[50, 0, 2.5]], "height": 20, "profile_sketch": true, "then": [{"height": 10}]}), "then on a flange from a profile sketch"),
+        (json!({"edges": [[50, 0, 2.5]], "height": 20, "profile": "Shape", "profile_sketch": true}), "not both"),
+    ];
+    for (p, why) in cases {
+        let mut s = Session::default();
+        profile_on_front(&mut s, &square, None);
+        let before = s.doc.to_json();
+        let e = s.execute("sheet.flange", &p).unwrap_err();
+        assert!(e.to_string().contains(why), "{p}: {e}");
+        assert_eq!(s.doc.to_json(), before, "{p}");
+    }
+}
+
+/// A profile sketch is read where it is drawn: one on a plane parallel to the flange's faces but
+/// on neither of them (in front of the flange, or inside its material), one whose bottom line lies
+/// above the edge (the flange would reach below it, down to the edge), and one with a second closed
+/// loop outside the outline the size of a hole inside it are each refused, saying why. The hole
+/// alone is fine.
+#[test]
+fn a_profile_sketch_off_the_flange_or_with_a_loose_loop_is_refused() {
+    let square = [[20.0, 0.0], [80.0, 0.0], [80.0, 20.0], [20.0, 20.0]];
+    let flange = json!({"edges": [[50, 0, 2.5]], "height": 1, "profile": "Shape"});
+    // The flange's outer face is the plane y = 0 and its other face y = 2.5 (inside).
+    for (y, ok) in [(-10.0, false), (1.25, false), (2.5, true)] {
+        let mut s = Session::default();
+        base(&mut s, 100.0, 60.0);
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, y, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Shape"}));
+        run(&mut s, "sketch.line", json!({"points": square, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        let before = s.doc.to_json();
+        match s.execute("sheet.flange", &flange) {
+            Ok(_) => assert!(ok, "y = {y}: built"),
+            Err(e) => {
+                assert!(!ok, "y = {y}: {e}");
+                assert!(e.to_string().contains(solidcraft_doc::PROFILE_OFF_PLANE), "y = {y}: {e}");
+                assert_eq!(s.doc.to_json(), before, "y = {y}");
+            }
+        }
+    }
+    let mut s = Session::default();
+    profile_on_front(&mut s, &[[20.0, 2.0], [80.0, 2.0], [80.0, 20.0], [20.0, 20.0]], None);
+    let e = s.execute("sheet.flange", &flange).unwrap_err();
+    assert!(e.to_string().contains("must start on the edge: its bottom line lies 2.000 mm above it"), "{e}");
+    // A hole of radius 3 inside, and a loop of radius 3 outside the outline, beside the flange.
+    let mut s = Session::default();
+    profile_on_front(&mut s, &square, Some(([50.0, 13.0], 3.0)));
+    run(&mut s, "sketch.edit", json!({"sketch": "Shape"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [90, 13], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    let before = s.doc.to_json();
+    let e = s.execute("sheet.flange", &flange).unwrap_err();
+    assert!(e.to_string().contains("must hold one closed profile (holes inside it are fine), not 2"), "{e}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// [`profile_on_front`]'s plate with a flange from a 100 x 40 profile on its front edge that holds
+/// a Ø10 hole at (60, 25) and a slot 8 wide from (15, 25) to (35, 25), two lines and two arcs: the
+/// flange's id, and the curves of the hole and the slot.
+fn holed_profile_flange(s: &mut Session) -> (u64, Vec<String>) {
+    profile_on_front(s, &[[0.0, 0.0], [100.0, 0.0], [100.0, 40.0], [0.0, 40.0]], None);
+    run(s, "sketch.edit", json!({"sketch": "Shape"}));
+    let circle = run(s, "sketch.circle.center", json!({"center": [60, 25], "radius": 5}));
+    let slot = run(s, "sketch.slot.center_to_center", json!({"p0": [15, 25], "p1": [35, 25], "width": 8}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "sheet.flange", json!({"edges": [[50, 0, 2.5]], "height": 1, "profile": "Shape"}));
+    let flange = s.doc.features.last().map_or(0, |f| f.id);
+    let curves: Vec<String> =
+        circle["curves"].as_array().into_iter().chain(slot["curves"].as_array()).flatten().filter_map(|c| c.as_str().map(str::to_string)).collect();
+    assert_eq!(curves.len(), 5, "{circle} {slot}");
+    (flange, curves)
+}
+
+/// Each face of the sheet's body: its name (empty for none), whether it is exact, and its centroid.
+fn named_sheet_faces(s: &mut Session) -> Vec<(String, bool, Vec3)> {
+    let body = s.model.state().bodies.first().map(|b| b.name.clone()).unwrap_or_default();
+    let r = run(s, "model.faces", json!({"body": body}));
+    r["faces"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|f| {
+            let c = &f["centroid"];
+            let at = Vec3::new(c[0].as_f64().unwrap_or(f64::NAN), c[1].as_f64().unwrap_or(f64::NAN), c[2].as_f64().unwrap_or(f64::NAN));
+            (f["name"].as_str().unwrap_or_default().to_string(), f["exact"].as_bool().unwrap_or(false), at)
+        })
+        .collect()
+}
+
+/// Every named face (`f`), edge (`e`) and vertex (`v`) of the sheet's body, with where it is: a
+/// face's centroid, an edge's middle, a vertex's point.
+fn sheet_names_by_place(s: &mut Session) -> Vec<(char, String, Vec3)> {
+    let mut all: Vec<(char, String, Vec3)> = named_sheet_faces(s).into_iter().filter(|f| !f.0.is_empty()).map(|(n, _, at)| ('f', n, at)).collect();
+    let body = s.model.state().bodies.first().map(|b| b.name.clone()).unwrap_or_default();
+    let edges = run(s, "model.edges", json!({"body": body}));
+    for e in edges["edges"].as_array().into_iter().flatten() {
+        let (Some(name), Some(m)) = (e["name"].as_str().filter(|n| !n.is_empty()), e["mid"].as_array()) else { continue };
+        let at = Vec3::new(m[0].as_f64().unwrap_or(f64::NAN), m[1].as_f64().unwrap_or(f64::NAN), m[2].as_f64().unwrap_or(f64::NAN));
+        all.push(('e', name.to_string(), at));
+    }
+    let state = s.model.state();
+    let b = state.body(&body).unwrap();
+    let points = &b.body.record().vertices;
+    for (name, v) in solidcraft_doc::naming::vertex_names(b).into_iter().zip(points) {
+        if !name.is_empty() {
+            all.push(('v', name, Vec3::new(v.point[0], v.point[1], v.point[2])));
+        }
+    }
+    all
+}
+
+/// #3516 (#20573 is the base flange's twin): the walls of a profile flange's holes and slots are
+/// named after the curves of its profile sketch, `F<flange>:side:<curve>` (each piece of a wall
+/// numbered along its curve), as a cut's are, never counted among the flange's faces
+/// (`F<flange>:face:<k>`), which renumber when the part is edited. Every face is named exactly.
+#[test]
+fn a_profile_flanges_hole_and_slot_walls_are_named_after_their_profile_curves() {
+    let mut s = Session::default();
+    let (flange, curves) = holed_profile_flange(&mut s);
+    assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
+    let faces = named_sheet_faces(&mut s);
+    let inexact: Vec<_> = faces.iter().filter(|f| !f.1 || f.0.is_empty()).collect();
+    assert!(inexact.is_empty(), "named from no history: {inexact:?}");
+    // The walls: the faces whose middles lie in the hole or the slot, seen from the front.
+    let small = 1e-6;
+    let in_hole = |p: Vec3| (p.x - 60.0).hypot(p.z - 25.0) < 5.0 + small;
+    let in_slot = |p: Vec3| p.x > 11.0 - small && p.x < 39.0 + small && p.z > 21.0 - small && p.z < 29.0 + small;
+    let walls: Vec<&(String, bool, Vec3)> = faces.iter().filter(|f| in_hole(f.2) || in_slot(f.2)).collect();
+    assert!(walls.len() >= 5, "{faces:?}");
+    let curve_of = |name: &str| {
+        let rest = name.strip_prefix(&format!("F{flange}:side:"))?;
+        Some(rest.split('#').next().unwrap_or(rest).to_string())
+    };
+    for (name, _, at) in &walls {
+        let curve = curve_of(name);
+        assert!(curve.as_ref().is_some_and(|c| curves.contains(c)), "the wall at {at:?} is `{name}`, not after a curve of {curves:?}");
+    }
+    // Each curve of the hole and the slot names a wall, the hole's by its circle.
+    for c in &curves {
+        assert!(walls.iter().any(|w| curve_of(&w.0).as_deref() == Some(c.as_str())), "no wall after `{c}`: {walls:?}");
+    }
+    assert!(walls.iter().filter(|w| in_hole(w.2)).all(|w| curve_of(&w.0).as_deref() == curves.first().map(String::as_str)), "{walls:?}");
+}
+
+/// #3516: an edit upstream of a profile flange's walls renames nothing it did not make: a hole
+/// added to the profile sketch, and a hole cut through the base before the flange. Every face,
+/// edge and vertex the part had keeps its name, compared where each is (a face the hole cuts
+/// into, where its name still names one face).
+#[test]
+fn a_profile_flanges_names_hold_when_holes_are_added_upstream() {
+    for edit in ["profile", "base"] {
+        let mut s = Session::default();
+        let (flange, _) = holed_profile_flange(&mut s);
+        let before = sheet_names_by_place(&mut s);
+        assert!(before.iter().any(|(k, n, _)| *k == 'f' && n.starts_with(&format!("F{flange}:side:"))), "{before:?}");
+        if edit == "profile" {
+            run(&mut s, "sketch.edit", json!({"sketch": "Shape"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [85, 25], "radius": 4}));
+            run(&mut s, "sketch.finish", json!({}));
+        } else {
+            // Before the profile's sketch and the flange.
+            let at = s.doc.features.iter().position(|f| f.name == "Shape").unwrap();
+            run(&mut s, "timeline.rollback", json!({"position": at}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hole"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [50, 30], "radius": 5}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "Hole", "through_all": true, "operation": "cut", "direction": "symmetric"}));
+            run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        }
+        assert!(no_errors_or_warnings(&s), "{edit}: {:?}", s.model.results);
+        let after = sheet_names_by_place(&mut s);
+        assert!(after.len() > before.len(), "{edit}: the hole adds faces, edges and vertices");
+        let mut renamed = Vec::new();
+        for (kind, name, at) in &before {
+            let now = after.iter().filter(|(k, _, p)| k == kind && p.dist(*at) < 1e-6).map(|(_, n, _)| n.as_str()).collect::<Vec<_>>();
+            // A face the new hole cuts into (the flange's caps, the base's) has moved its middle:
+            // it keeps its name, on one face.
+            let reshaped = *kind == 'f' && now.is_empty() && after.iter().filter(|(k, n, _)| *k == 'f' && n == name).count() == 1;
+            if now != [name.as_str()] && !reshaped {
+                renamed.push(format!("{kind} {name} at {at:?} is now {now:?}"));
+            }
+        }
+        assert!(renamed.is_empty(), "{edit}: {renamed:#?}");
+    }
+}
+
+/// #3516: a construction plane on the straight wall of a profile flange's slot stays on that wall
+/// when holes are added to the profile, one before the slot's wall among the flange's faces: the
+/// wall's name is its curve's, never its place among them.
+#[test]
+fn a_plane_on_a_profile_flanges_slot_wall_stays_on_it_when_the_profile_gains_holes() {
+    use solidcraft_doc::construct::ConstructGeom;
+    let mut s = Session::default();
+    let (flange, _) = holed_profile_flange(&mut s);
+    // The slot's straight wall below its middle, at z = 21.
+    let faces = named_sheet_faces(&mut s);
+    let (name, _, at) =
+        faces.iter().find(|f| (f.2.z - 21.0).abs() < 1e-6 && (f.2.x - 25.0).abs() < 1e-6).cloned().unwrap_or_else(|| panic!("{faces:?}"));
+    assert!(name.starts_with(&format!("F{flange}:side:")), "{name}");
+    run(&mut s, "construct.plane.offset", json!({"base": {"face": [at.x, at.y, at.z]}, "offset": 1, "name": "On Slot"}));
+    let plane = |s: &Session| {
+        let state = s.model.state();
+        match state.construct.iter().find(|c| c.name == "On Slot").map(|c| &c.geom) {
+            Some(ConstructGeom::Plane(p)) => *p,
+            other => panic!("construction plane: {other:?}"),
+        }
+    };
+    let was = plane(&s);
+    assert!((was.normal().z.abs() - 1.0).abs() < 1e-9 && ((was.origin.z - 21.0).abs() - 1.0).abs() < 1e-9, "{was:?}");
+    run(&mut s, "sketch.edit", json!({"sketch": "Shape"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [6, 25], "radius": 3}));
+    run(&mut s, "sketch.circle.center", json!({"center": [85, 25], "radius": 4}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
+    let now = plane(&s);
+    assert!(now.origin.dist(was.origin) < 1e-9 && now.normal().dist(was.normal()) < 1e-9, "moved off the slot's wall: {was:?} -> {now:?}");
+    assert!(named_sheet_faces(&mut s).iter().any(|f| f.0 == name && f.2.dist(at) < 1e-6), "`{name}` is no longer the slot's wall");
 }
 
 #[test]

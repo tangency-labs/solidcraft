@@ -1,6 +1,6 @@
 use crate::Session;
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_derive::json;
 use solidcraft_doc::{
     FeatureKind,
@@ -356,4 +356,59 @@ fn imported_plate_keeps_decal_and_config_paint_after_hole_cut_join_and_split() {
     run(&mut s, "solid.box", json!({"corner": [-1, -1, 8], "length": 70, "width": 50, "height": 10, "operation": "cut"}));
     assert!(corners(&s).is_err(), "decal must be lost once its imported face is milled away");
     assert!(s.execute("config.activate", &json!({"row": "Painted"})).is_err());
+}
+
+/// Wall, a sketch on the side face of `producer` at `face` (an `extrude_side` certificate).
+fn wall_on(s: &mut Session, face: [f64; 3]) -> u64 {
+    let wall = run(s, "sketch.create", json!({"plane":{"face":face},"name":"Wall"}))["sketch"].as_u64().unwrap();
+    run(s, "sketch.rectangle.two_point", json!({"p0":[-1,-1],"p1":[1,1]}));
+    run(s, "sketch.finish", json!({}));
+    let FeatureKind::Sketch { plane, .. } = &s.doc.feature(wall).unwrap().kind else { panic!("a sketch") };
+    let plane = serde_json::to_value(plane).unwrap();
+    assert_eq!(plane["anchor"]["target"]["certificate"]["kind"], "extrude_side", "{plane}");
+    wall
+}
+
+fn extrude_square(s: &mut Session, p0: [f64; 2], p1: [f64; 2], params: Value) -> u64 {
+    run(s, "sketch.create", json!({"plane":"XY"}));
+    run(s, "sketch.rectangle.two_point", json!({"p0":p0,"p1":p1}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", params)["feature"].as_u64().unwrap()
+}
+
+/// A sketch on an extrude's side that no face carries the certificate of any more fails plainly,
+/// never with the certificate's own wording (T-5161): the join that made the side fails here, so
+/// the side is gone while its body stays.
+#[test]
+fn a_sketch_on_a_side_that_is_gone_fails_plainly() {
+    let mut s = Session::default();
+    extrude_square(&mut s, [0., 0.], [20., 20.], json!({"distance":5,"body_name":"Base"}));
+    let post = extrude_square(&mut s, [5., 5.], [15., 15.], json!({"distance":10,"operation":"join"}));
+    let wall = wall_on(&mut s, [10., 5., 8.]);
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let FeatureKind::Extrude { extent, .. } = &mut s.doc_mut().feature_mut(post).unwrap().kind else { panic!("an extrude") };
+    extent.distance = "0 mm".into();
+    s.refresh();
+    assert!(s.model.result(post).unwrap().error.is_some(), "{:?}", s.model.result(post));
+    assert!(s.model.state().body("Base").is_some());
+    let error = s.model.result(wall).unwrap().error.clone().expect("Wall's face is gone");
+    assert!(!error.contains("certificate") && !error.starts_with("unknown"), "{error}");
+    assert!(error.contains("no longer exists"), "{error}");
+}
+
+/// A side that no face carries the certificate of any more is found by its history name
+/// (T-5161): a join rolled in before the sketch merges it with a coplanar face of another extrude.
+#[test]
+fn a_sketch_on_a_side_merged_by_an_earlier_join_follows_its_name() {
+    let mut s = Session::default();
+    extrude_square(&mut s, [0., 0.], [10., 10.], json!({"distance":10,"body_name":"Base"}));
+    let wall = wall_on(&mut s, [5., 0., 5.]);
+    let before = s.model.state().sketch(wall).unwrap().plane;
+    run(&mut s, "timeline.roll_to", json!({"position": 2}));
+    extrude_square(&mut s, [10., 0.], [20., 10.], json!({"distance":10,"operation":"join"}));
+    run(&mut s, "timeline.roll_to", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let after = s.model.state().sketch(wall).unwrap().plane;
+    assert!(after.origin.dist(before.origin) < 1e-9 && (after.x - before.x).len() < 1e-9, "{before:?} {after:?}");
+    assert!((after.normal() - before.normal()).len() < 1e-9, "{before:?} {after:?}");
 }

@@ -2,8 +2,8 @@
 //! placements in world coordinates using the same `from` / `to` / `flip` rules as `solid.align`,
 //! without modifying shared component geometry across other instances.
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::{IDENTITY, mat_inverse, mat_mul, rigid};
 use solidcraft_geom::prelude::*;
 
@@ -154,6 +154,7 @@ pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
         let Some(&id) = path.last() else {
             return Err(bad(cmd, "occurrence path is empty"));
         };
+        super::mirror::placed_by_mirror(s, id, cmd)?;
         let o = s.doc.occurrences.iter().find(|o| o.id == id).ok_or_else(|| bad(cmd, "no occurrence"))?;
         if o.grounded && !move_grounded {
             return Err(bad(

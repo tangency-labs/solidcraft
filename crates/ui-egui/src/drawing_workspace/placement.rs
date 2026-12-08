@@ -1,6 +1,6 @@
+use cad_values::Vec2;
 use egui::{Stroke, vec2};
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 use solidcraft_engine::doc::Document;
 use solidcraft_engine::doc::drawing::{Drawing, fold::Axonometry, view::Beside};
 use solidcraft_engine::doc::ids::encode;

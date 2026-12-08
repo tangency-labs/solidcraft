@@ -315,6 +315,15 @@ pub enum SweepFailure {
         /// Whether the last section's leave is not the default.
         last: bool,
     },
+    /// Loft sections whose walls, paired as matched, would fold through themselves between
+    /// section `section` and the next: the angle between the walls' normals at the two sections
+    /// reaches half a turn, where the two outlines run opposite ways at paired points, and no
+    /// start of a smooth section pairs them without it
+    /// ([`crate::sweep::loft_sections`]). [`ErrorKind::InvalidInput`].
+    LoftWallsFold {
+        /// The first of the two sections (from 0, in loft order).
+        section: usize,
+    },
     /// A loft end with an angle whose sections have holes: the angle turns about one loop's
     /// tangent, outward, which a hole's loop does not define the same way.
     /// [`ErrorKind::InvalidInput`].
@@ -512,6 +521,7 @@ impl SweepFailure {
             | Self::LoftEndAngleOffPlane { .. }
             | Self::LoftEndTurnedFlat { .. }
             | Self::LoftEndFolds { .. }
+            | Self::LoftWallsFold { .. }
             | Self::LoftEndAngleWithHoles { .. }
             | Self::LoftEndDegree { .. }
             | Self::LoftMatchTooLarge { .. }
@@ -579,6 +589,7 @@ impl SweepFailure {
             | Self::LoftEndAngleOffPlane { .. }
             | Self::LoftEndTurnedFlat { .. }
             | Self::LoftEndFolds { .. }
+            | Self::LoftWallsFold { .. }
             | Self::LoftEndAngleWithHoles { .. }
             | Self::LoftEndDegree { .. }
             | Self::UntaggedEdge { .. }
@@ -630,6 +641,7 @@ impl SweepFailure {
                 | Self::LoftEndAngleOffPlane { .. }
                 | Self::LoftEndTurnedFlat { .. }
                 | Self::LoftEndFolds { .. }
+                | Self::LoftWallsFold { .. }
                 | Self::LoftEndAngleWithHoles { .. }
                 | Self::LoftEndDegree { .. }
                 | Self::LoftMatchTooLarge { .. }
@@ -916,6 +928,11 @@ impl core::fmt::Display for SweepFailure {
                     "the loft's walls are not proved free of folds with the angle and strength at {ends}: lower the strength or the angle"
                 )
             }
+            Self::LoftWallsFold { section } => write!(
+                f,
+                "loft walls fold through themselves between sections {section} and {}: the outlines run opposite ways at paired points",
+                section + 1
+            ),
             Self::LoftEndAngleWithHoles { first, last } => {
                 let ends = match (first, last) {
                     (true, true) => "both end sections",

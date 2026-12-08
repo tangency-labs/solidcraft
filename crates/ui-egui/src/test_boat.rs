@@ -12,8 +12,8 @@
 use solidcraft_engine::geom::prelude::*;
 use std::sync::OnceLock;
 
+use cad_values::Vec3;
 use egui::{Pos2, Rect, pos2};
-use solidcraft_kernel::api::record::Vec3;
 use solidcraft_viewport::Camera;
 
 use crate::space_mouse::DeviceMotion;

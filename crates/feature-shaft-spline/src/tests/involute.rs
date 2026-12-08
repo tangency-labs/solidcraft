@@ -13,7 +13,7 @@ use crate::involute::{External, Fillet, Fit, Internal, Wedge, hub_for, inv, spli
 use crate::outline::{rotated, sampled};
 use crate::teeth_error::{FILLET_SEPARATION, TeethFailure, Why};
 use crate::{Gaps, Material, Outline, Pair, Part, Piece, Point, Role};
-use solidcraft_math::interval::Ivl;
+use cad_geom::interval::Ivl;
 
 fn shaft_of(module: f64, teeth: u32, shift: f64) -> External {
     External { module, teeth, pressure_angle: 20.0, addendum: 1.0, dedendum: 1.25, shift, tool_tip_radius: 0.3, thinning: 0.0 }

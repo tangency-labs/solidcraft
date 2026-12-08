@@ -76,7 +76,7 @@ tar -C "$WORK/cli" -czf "$DIST/solidcraft-cli-$VERSION-freebsd-$ARCH.tar.gz" "so
 echo "wrote $DIST/solidcraft-cli-$VERSION-freebsd-$ARCH.tar.gz"
 
 for f in bin/solidcraft bin/solidcraft-cli share/solidcraft/SolidCraft.sym.gz "share/applications/$APP_ID.desktop" "share/applications/$APP_ID.workshop-links.desktop" \
-  "share/icons/hicolor/256x256/apps/$APP_ID.png" share/doc/solidcraft/LICENSE-MIT \
+  "share/icons/hicolor/256x256/apps/$APP_ID.png" "share/icons/hicolor/256x256/mimetypes/$APP_ID.part.png" share/doc/solidcraft/LICENSE-MIT \
   share/doc/solidcraft/LICENSE-APACHE share/doc/solidcraft/THIRD-PARTY-LICENSES.txt; do
   if [ ! -e "$STAGE/$f" ]; then echo "error: $f is missing from the package" >&2; exit 1; fi
 done

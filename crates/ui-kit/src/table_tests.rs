@@ -649,6 +649,211 @@ fn add_column_is_a_labelled_button_of_normal_height() {
 }
 
 #[test]
+fn add_row_and_plus_button_expose_handles_and_cursors() {
+    let ctx = crate::test_support::context();
+    let menu_open = std::cell::Cell::new(false);
+    let added = std::cell::Cell::new(false);
+    let draw = |ui: &mut Ui| {
+        ui.horizontal(|ui| {
+            add_column_button(ui, |_| {});
+            add_row_button(ui, |ui| {
+                menu_open.set(true);
+                crate::text(ui, "Row choices", crate::Text::Inline);
+            });
+            if plus_button(ui, "Add configuration").clicked() {
+                added.set(true);
+            }
+        });
+    };
+    harness::frame(&ctx, vec![], draw);
+    let col_btn = registry::rect_of("dialog:menu:Add Column").unwrap();
+    let row_btn = registry::rect_of("dialog:menu:Add Row").unwrap();
+    let plus_btn = registry::rect_of("dialog:button::Add configuration").unwrap();
+    assert_eq!(row_btn.size(), col_btn.size(), "Add row keeps the same width and height as Add column so adjacent controls do not shift");
+    assert_eq!(row_btn.height(), Tokens::get().control_height);
+    assert_eq!(plus_btn.height(), row_height());
+    assert_eq!(harness::frame_cursor(&ctx, row_btn.center(), draw), egui::CursorIcon::PointingHand);
+    assert_eq!(harness::frame_cursor(&ctx, plus_btn.center(), draw), egui::CursorIcon::PointingHand);
+    harness::frame(&ctx, harness::pointer(row_btn.center(), true), draw);
+    harness::frame(&ctx, harness::pointer(row_btn.center(), false), draw);
+    harness::frame(&ctx, vec![], draw);
+    assert!(menu_open.get());
+    harness::frame(&ctx, harness::pointer(plus_btn.center(), true), draw);
+    harness::frame(&ctx, harness::pointer(plus_btn.center(), false), draw);
+    assert!(added.get());
+}
+
+#[test]
+fn frozen_right_column_stays_pinned_behind_vertical_divider_while_middle_columns_scroll() {
+    let ctx = crate::test_support::context();
+    let t = Tokens::get();
+    let columns = [
+        Column::new("Item", 0.0).min_content_width(90.0).frozen(),
+        Column::new("Default", 1.0).flex().min_content_width(140.0),
+        Column::new("Medium", 1.0).flex().min_content_width(140.0),
+        Column::new("Large", 1.0).flex().min_content_width(140.0),
+        Column::new("Add", 0.0).icon_only().min_content_width(t.control_height).frozen_right(),
+    ];
+    let mut clips = Vec::new();
+    let draw = |scroll: bool, clips: &mut Vec<egui::Rect>| {
+        clips.clear();
+        harness::frame(&ctx, vec![], |ui| {
+            ui.set_width(360.0);
+            ui.style_mut().scroll_animation = egui::style::ScrollAnimation::none();
+            table_custom(ui, "frozen_right", &columns, "Empty", |ui, table| {
+                table.headers(ui, |ui, index| {
+                    if index == 4 {
+                        let _ = plus_button(ui, "Add configuration");
+                        true
+                    } else {
+                        false
+                    }
+                });
+                table.row(ui, "width", false, |row| {
+                    row.cell(|ui| crate::text(ui, "width", crate::Text::Inline));
+                    row.cell(|ui| {
+                        clips.push(ui.clip_rect());
+                        crate::text(ui, "40 mm", crate::Text::Inline);
+                    });
+                    row.cell(|ui| {
+                        clips.push(ui.clip_rect());
+                        crate::text(ui, "50 mm", crate::Text::Inline);
+                    });
+                    row.cell(|ui| {
+                        clips.push(ui.clip_rect());
+                        crate::text(ui, "60 mm", crate::Text::Inline);
+                        if scroll {
+                            ui.scroll_to_rect(ui.max_rect(), Some(egui::Align::Max));
+                        }
+                    });
+                    row.cell(|ui| {
+                        let _ = bin_button(ui, "Remove");
+                    });
+                });
+            });
+        });
+    };
+    draw(false, &mut clips);
+    draw(false, &mut clips);
+    let vp_before = registry::rect_of("dialog:table:frozen_right:viewport").unwrap();
+    let plus_before = registry::rect_of("dialog:button::Add configuration").unwrap();
+    let divider_before = registry::rect_of("dialog:table:frozen_right:frozen_right_divider").unwrap();
+    let default_before = registry::rect_of("dialog:column:frozen_right:Default").unwrap();
+    assert!(plus_before.right() <= vp_before.right(), "plus stays inside viewport before scroll: {plus_before:?} vs {vp_before:?}");
+    assert!(divider_before.left() < plus_before.left(), "grey vertical divider sits to the left of the frozen plus button");
+    assert!(
+        clips.iter().all(|c| c.right() <= divider_before.left() + 1.0),
+        "scrollable columns are clipped at the frozen-right divider: clips={clips:?}, divider={divider_before:?}"
+    );
+
+    // Scroll to the rightmost configuration column: middle columns move left while "+" and
+    // the grey vertical divider stay pinned at the exact same screen X.
+    draw(true, &mut clips);
+    draw(false, &mut clips);
+    draw(false, &mut clips);
+    let plus_after = registry::rect_of("dialog:button::Add configuration").unwrap();
+    let divider_after = registry::rect_of("dialog:table:frozen_right:frozen_right_divider").unwrap();
+    let default_after = registry::rect_of("dialog:column:frozen_right:Default").unwrap();
+    assert!(default_after.left() < default_before.left() - 20.0, "middle columns scrolled left: {default_before:?} -> {default_after:?}");
+    assert!(
+        (plus_after.left() - plus_before.left()).abs() <= 1.0,
+        "frozen plus button stays pinned while scrolling: {plus_before:?} -> {plus_after:?}"
+    );
+    assert!(
+        (divider_after.left() - divider_before.left()).abs() <= 1.0,
+        "vertical divider stays pinned while scrolling: {divider_before:?} -> {divider_after:?}"
+    );
+    assert!(
+        clips.iter().all(|c| c.right() <= divider_after.left() + 1.0),
+        "revealed columns emerge from the left of the divider without bleeding over +: clips={clips:?}, divider={divider_after:?}"
+    );
+}
+
+#[test]
+fn last_scrollable_column_before_frozen_right_remains_resizable() {
+    let ctx = crate::test_support::context();
+    let t = Tokens::get();
+    let key = egui::Id::unique("frozen_right_resize_widths");
+    let draw = |ui: &mut Ui| {
+        ui.set_width(360.0);
+        let dragged: Vec<Option<f32>> = ui.ctx().data_mut(|m| m.get_persisted(key).unwrap_or_default());
+        let columns = [
+            Column::new("Item", 0.0).min_content_width(90.0).manual_width(dragged.first().copied().flatten()).frozen(),
+            Column::new("Default", 1.0).flex().min_content_width(100.0).manual_width(dragged.get(1).copied().flatten()),
+            Column::new("Add", 0.0).icon_only().min_content_width(t.control_height).frozen_right(),
+        ];
+        table_custom(ui, "frozen_right_resize", &columns, "Empty", |ui, table| {
+            table.headers_resizable(ui, key, |ui, index| {
+                if index == 2 {
+                    let _ = plus_button(ui, "Add configuration");
+                    true
+                } else {
+                    false
+                }
+            });
+            table.row(ui, "width", false, |row| {
+                row.cell(|ui| crate::text(ui, "width", crate::Text::Inline));
+                row.cell(|ui| crate::text(ui, "40 mm", crate::Text::Inline));
+                row.cell(|ui| {
+                    let _ = bin_button(ui, "Remove");
+                });
+            });
+        });
+    };
+    harness::frame(&ctx, vec![], draw);
+    let default_before = registry::rect_of("dialog:column:frozen_right_resize:Default").unwrap();
+    let plus = registry::rect_of("dialog:button::Add configuration").unwrap();
+    let divider = registry::rect_of("dialog:column_divider:frozen_right_resize:1").unwrap();
+    assert!(registry::rect_of("dialog:column_divider:frozen_right_resize:2").is_none(), "frozen-right action column itself has no resize divider");
+    assert!(divider.right() <= plus.left(), "last scrollable column divider does not overlap plus button: {divider:?} vs {plus:?}");
+
+    // Drag the last scrollable column's divider narrower, then double-click to reset.
+    let start = divider.center();
+    let end = egui::pos2(start.x - 40.0, start.y);
+    harness::frame(&ctx, harness::pointer(start, true), draw);
+    harness::frame(&ctx, vec![egui::Event::PointerMoved(end)], draw);
+    harness::frame(&ctx, harness::pointer(end, false), draw);
+    harness::frame(&ctx, vec![], draw);
+    let default_dragged = registry::rect_of("dialog:column:frozen_right_resize:Default").unwrap();
+    assert!(default_dragged.width() < default_before.width() - 20.0, "Default column resized: {default_before:?} -> {default_dragged:?}");
+
+    let divider_dragged = registry::rect_of("dialog:column_divider:frozen_right_resize:1").unwrap().center();
+    harness::frame(&ctx, harness::pointer(divider_dragged, true), draw);
+    harness::frame(&ctx, harness::pointer(divider_dragged, false), draw);
+    harness::frame(&ctx, harness::pointer(divider_dragged, true), draw);
+    harness::frame(&ctx, harness::pointer(divider_dragged, false), draw);
+    harness::frame(&ctx, vec![], draw);
+    let default_reset = registry::rect_of("dialog:column:frozen_right_resize:Default").unwrap();
+    assert!(
+        (default_reset.width() - default_before.width()).abs() <= 1.0,
+        "double-clicking divider resets Default width: {default_before:?} -> {default_reset:?}"
+    );
+}
+
+#[test]
+fn empty_table_note_is_inset_to_align_with_column_headers() {
+    let ctx = crate::test_support::context();
+    let t = Tokens::get();
+    harness::frame(&ctx, vec![], |ui| {
+        ui.set_width(360.0);
+        table_custom(ui, "rules_empty", &[Column::new("Enabled", 0.0), Column::new("Rule name", 1.0).flex()], "No matching rows.", |ui, table| {
+            table.headers(ui, |_, _| false);
+        });
+    });
+    let viewport = registry::rect_of("dialog:table:rules_empty:viewport").unwrap();
+    let header = registry::rect_of("dialog:column:rules_empty:Enabled").unwrap();
+    let note = registry::rect_of("dialog:note:rules_empty").unwrap();
+    assert!(
+        (note.left() - header.left()).abs() <= 1.0,
+        "empty note left ({}) should align with column header left ({}); viewport left = {}",
+        note.left(),
+        header.left(),
+        viewport.left()
+    );
+    assert!(note.left() >= viewport.left() + t.space_12 - 1.0, "empty note should have space_12 left margin inside the table");
+}
+
+#[test]
 fn horizontal_bar_is_painted_only_for_actual_table_overflow() {
     for overflow in [false, true] {
         let ctx = crate::test_support::context();

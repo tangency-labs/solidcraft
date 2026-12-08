@@ -82,7 +82,7 @@ mod tests {
     fn select_face(app: &mut crate::SolveApp, point: [f64; 3]) -> usize {
         let world = crate::open_meshing::session_world(&app.session);
         let body = world.body("Block").unwrap();
-        let p = solidcore_record::Vec3::new(point[0], point[1], point[2]);
+        let p = cad_values::Vec3::new(point[0], point[1], point[2]);
         let index = solidcraft_engine::doc::appearance::face_index_at(body, p).unwrap();
         app.session.selection = vec![Sel::Face { body: "Block".into(), index, point: p }];
         index
@@ -135,7 +135,7 @@ mod tests {
         h.app.session.selection.clear();
         h.settle();
         let before = drawn(&h);
-        let top = Sel::Face { body: "Block".into(), index: 0, point: solidcore_record::Vec3::new(10.0, 5.0, 5.0) };
+        let top = Sel::Face { body: "Block".into(), index: 0, point: cad_values::Vec3::new(10.0, 5.0, 5.0) };
         assert!(super::set(&mut h.app, "Block", Some(&top)));
         h.app.session.selection.clear();
         h.settle();

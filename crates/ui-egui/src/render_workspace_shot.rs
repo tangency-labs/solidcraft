@@ -320,7 +320,7 @@ fn camera(app: &mut SolveApp, ui: &mut egui::Ui, shot: &str) {
     ui_kit::row(ui, tr!(app, "render.shot_target"), |ui| {
         ui_kit::number_fields(ui, &mut target, -1e9..=1e9, 0.1, "");
     });
-    camera.target = solidcraft_kernel::api::record::Vec3::new(target[0], target[1], target[2]);
+    camera.target = cad_values::Vec3::new(target[0], target[1], target[2]);
     for (key, value) in [("camera.shot_yaw", &mut camera.yaw), ("camera.shot_pitch", &mut camera.pitch), ("camera.shot_roll", &mut camera.roll)] {
         let mut degrees = value.to_degrees();
         if ui_kit::row(ui, app.tr_by_id(key), |ui| ui_kit::number_field(ui, &mut degrees, (-1e6f64).to_degrees()..=1e6f64.to_degrees(), 0.5, "°"))
@@ -556,10 +556,14 @@ pub(crate) fn overlay(app: &mut SolveApp, ui: &mut egui::Ui, viewport: Rect) {
     let aspect = ASPECTS.get(index).map(|(key, ..)| *key).unwrap_or("custom");
     let aspect = if aspect == "custom" { tr!(app, "render.frame_custom") } else { aspect };
     let label = format!("{aspect} · {} × {}", saved.width, saved.height);
+    // The frame reaches up behind the step bar: the chip starts where the panels' room does, so
+    // it covers no step (#28321).
+    let top =
+        app.universal_panel_frame().map_or(frame.top(), |panels| frame.top().max(crate::panel_runtime::egui_rect(panels.layout.capacity).top()));
     ui_kit::Container::navigation_card(
         ui.ctx(),
         egui::Id::unique("render_frame_size_chip"),
-        frame.left_top() + vec2(t.space_8, t.space_8),
+        pos2(frame.left() + t.space_8, top + t.space_8),
         egui::Align2::LEFT_TOP,
         |ui| {
             ui_kit::text(ui, &label, ui_kit::Text::Inline);

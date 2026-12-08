@@ -1,0 +1,329 @@
+{
+  "area": "booleans",
+  "bodies": {
+    "b12": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b14": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b17": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b2": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b6": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b8": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 40.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "end": 6.896285307179586,
+              "radius": 20.0,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 0.6131
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b4"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 41.8,
+        "draft": 0.0,
+        "profile": [
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                0.0,
+                0.0,
+                -41.8
+              ],
+              "end": 6.283185307179586,
+              "radius": 16.0,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 0.0
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b2",
+        "b6"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b7"
+      ],
+      "params": {
+        "op": "subtract"
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b10"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 5.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                0.0,
+                0.0,
+                -5.0
+              ],
+              "end": 6.283185307179586,
+              "radius": 18.0,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 0.0
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b8",
+        "b12"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b13"
+      ],
+      "params": {
+        "op": "subtract"
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b16"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 6.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                22.0,
+                -2.0,
+                -6.0
+              ],
+              "start": [
+                18.5,
+                -2.0,
+                -6.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                22.0,
+                2.0,
+                -6.0
+              ],
+              "start": [
+                22.0,
+                -2.0,
+                -6.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                18.5,
+                2.0,
+                -6.0
+              ],
+              "start": [
+                22.0,
+                2.0,
+                -6.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                18.5,
+                -2.0,
+                -6.0
+              ],
+              "start": [
+                18.5,
+                2.0,
+                -6.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b14",
+        "b17"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b18"
+      ],
+      "params": {
+        "op": "union"
+      }
+    }
+  ],
+  "case": "3194-extrude-join-tab-across-a-counterbored-tube-rim",
+  "expected": {
+    "body_count": 1,
+    "method": "a tube r20 h40 (cylinder r20 h40, bore r16 cut through, counterbore r18 cut 5 deep from the top): 144*40*pi - 68*5*pi = 5420 pi; the tab x 18.5..22, y -2..2, z 34..40 lies outside r 18 so it adds only what is outside r 20: 6*(14 - (Int(-2..2) sqrt(400-y^2) dy = 2 sqrt(396) + 400 asin(0.1) - 74)); V = 5420 pi + that = 17076.233387",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#3194"
+    ],
+    "volume_mm3": 17076.233386763346,
+    "what": "a 3.5 x 4 rectangle sketched on a counterbored tube's top rim, sticking out past its outer wall, extruded 6 down with Join: the tab's top is coplanar with the rim and its sides cut the outer cylinder; the join failed with 'no result'"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "outcome": {
+    "ran": true,
+    "raw_counts": {
+      "edges": 21,
+      "faces": 10,
+      "vertices": 14
+    }
+  },
+  "records": "3194-extrude-join-tab-across-a-counterbored-tube-rim.bodies.json.gz",
+  "result": [
+    {
+      "body": "Tube",
+      "made": "b18"
+    }
+  ],
+  "rig": {
+    "error": null,
+    "known_failing": null,
+    "measured": {
+      "area_mm2": 10056.82728176212,
+      "body_count": 1,
+      "edges": 21,
+      "faces": 10,
+      "vertices": 14,
+      "volume_mm3": 17076.23338676334
+    },
+    "refused_with": null,
+    "status": "pass"
+  },
+  "sources": [
+    "tangency-labs/solidcraft#3194"
+  ],
+  "traced_ops": [
+    "extrude",
+    "extrude",
+    "boolean_tagged",
+    "extrude",
+    "boolean_tagged",
+    "extrude",
+    "boolean_tagged"
+  ],
+  "ungraded": [],
+  "what": "a 3.5 x 4 rectangle sketched on a counterbored tube's top rim, sticking out past its outer wall, extruded 6 down with Join: the tab's top is coplanar with the rim and its sides cut the outer cylinder; the join failed with 'no result'",
+  "why_not": []
+}

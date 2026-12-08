@@ -2,6 +2,7 @@ use super::*;
 use crate::end_plate_geom::{no_room, stayed, stopped, through};
 use serde_json::json;
 use solidcraft_engine::Sel;
+use solidcraft_engine::geom::prelude::*;
 
 /// An IPE 120's section, plate mm: 120 deep, 64 wide, 6.3 flanges, 4.4 web.
 fn ibeam() -> Vec<Vec<[f64; 2]>> {
@@ -831,6 +832,77 @@ fn end_plate_edit_plate_window_edits_the_same_plate() {
     assert!(!crate::shell::covered(&h.app, over));
 }
 
+/// The Edit Plate sketch and the model view each move only for their own input: a pan in the
+/// model leaves the sketch where it is, and a pan in the sketch leaves the model.
+#[test]
+fn end_plate_sketch_and_model_view_pan_on_their_own() {
+    let mut h = editor();
+    open_window(&mut h);
+    let (_, c, _) = canvas(&h, "open");
+    let (rect, sketch_cam) = (c.big.rect.unwrap(), c.big.cam.unwrap());
+    let view = h.app.viewport.rect.unwrap();
+    let nav_bar = h.app.viewport.layout.as_ref().map_or(Rect::NOTHING, |l| l.navigation);
+    // A spot of the model view nothing covers.
+    let free = (1..20)
+        .flat_map(|i| (1..10).map(move |j| view.lerp_inside(egui::vec2(i as f32 / 20.0, j as f32 / 10.0))))
+        .find(|p| !crate::shell::covered(&h.app, *p) && !nav_bar.expand(40.0).contains(*p) && !rect.expand(40.0).contains(*p))
+        .expect("some of the model view shows");
+    let model = h.app.cam;
+    h.step(&json!({"drag": [[free.x, free.y], [free.x + 60.0, free.y + 30.0]], "button": "middle", "steps": 6})).unwrap();
+    h.frames(3);
+    assert_ne!(h.app.cam.target, model.target, "the middle drag pans the model");
+    assert_eq!(canvas(&h, "model pan").1.big.cam.unwrap(), sketch_cam, "and leaves the sketch");
+    let model = h.app.cam;
+    let at = rect.center();
+    h.step(&json!({"drag": [[at.x, at.y], [at.x + 40.0, at.y + 20.0]], "button": "middle", "steps": 6})).unwrap();
+    h.frames(3);
+    let panned = canvas(&h, "sketch pan").1.big.cam.unwrap();
+    assert_ne!(panned.target, sketch_cam.target, "the middle drag pans the sketch");
+    assert_eq!(h.app.cam, model, "and leaves the model");
+    // A right drag mapped to Pan moves the sketch as far as the same middle drag did, not by the
+    // whole way from the press again on every frame, and leaves the model.
+    assert_eq!(h.call("ui.prefs", json!({"nav_button_map": {"right": "pan"}}))["ok"], true);
+    h.step(&json!({"drag": [[at.x, at.y], [at.x + 40.0, at.y + 20.0]], "button": "right", "steps": 6})).unwrap();
+    h.frames(3);
+    let right = canvas(&h, "right pan").1.big.cam.unwrap();
+    let (step, again) = (panned.target - sketch_cam.target, right.target - panned.target);
+    assert!(
+        again.distance(step) < 1e-6 * panned.target.distance(sketch_cam.target).max(1.0),
+        "the right drag pans steadily: {step:?} then {again:?}"
+    );
+    assert_eq!(h.app.cam, model, "and leaves the model");
+}
+
+/// A second button pressed and let go during a pan in the sketch (a stray click, or a chord's
+/// button) leaves the pan going until its own button is released.
+#[test]
+fn end_plate_sketch_pan_goes_on_through_another_buttons_click() {
+    use egui::{Event, Modifiers, PointerButton};
+    let button = |pos, button, pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+    let mut h = editor();
+    open_window(&mut h);
+    let rect = canvas(&h, "open").1.big.rect.unwrap();
+    let c = rect.center();
+    let target = |h: &crate::scenario::Harness| canvas(h, "pan").1.big.cam.unwrap().target;
+    h.frame_with(vec![Event::PointerMoved(c)]);
+    h.frame_with(vec![button(c, PointerButton::Middle, true)]);
+    let start = target(&h);
+    for i in 1..=4 {
+        h.frame_with(vec![Event::PointerMoved(c + egui::vec2(5.0 * i as f32, 0.0))]);
+    }
+    let before = target(&h);
+    assert_ne!(before, start, "the middle drag pans the sketch");
+    let at = c + egui::vec2(20.0, 0.0);
+    h.frame_with(vec![button(at, PointerButton::Primary, true)]);
+    h.frame_with(vec![button(at, PointerButton::Primary, false)]);
+    for i in 5..=8 {
+        h.frame_with(vec![Event::PointerMoved(c + egui::vec2(5.0 * i as f32, 0.0))]);
+    }
+    let after = target(&h);
+    assert!((after - before).distance(before - start) < 1e-6 * before.distance(start), "the pan goes on: {start:?} {before:?} {after:?}");
+    h.frame_with(vec![button(c + egui::vec2(40.0, 0.0), PointerButton::Middle, false)]);
+}
+
 /// A pick of an end the type can't take is refused with the reason, and Member Ends stays as
 /// it was.
 #[test]
@@ -920,6 +992,24 @@ fn end_plate_dialog_and_window_keep_clear_of_history() {
     std::sync::Arc::make_mut(&mut h.app.session.doc).units = "in".into();
     h.frames(2);
     assert!(h.widget("0.5\"").is_some() && h.widget("5 mm").is_none(), "inch steps in an inch design");
+}
+
+/// Top Chamfer is the member side: it comes first and edits the stored `bottom` (z = 0), and
+/// Bottom Chamfer edits `top`. The hole chamfers follow the same rule.
+#[test]
+fn end_plate_top_chamfer_is_the_member_side() {
+    let mut h = editor();
+    if let Some(Kind::EndPlate(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        k.params["plate"]["chamfer"] = json!({"top": "1.1 mm", "bottom": "2.2 mm", "hole_top": "0.3 mm", "hole_bottom": "0.4 mm"});
+    }
+    h.frames_after_preview(3);
+    let row = |label: &str| h.widget(label).unwrap_or_else(|| panic!("no {label} row"))[1];
+    assert!(row("Top Chamfer") < row("Bottom Chamfer"), "Top Chamfer first");
+    assert!(row("Hole Top Chamfer") < row("Hole Bottom Chamfer"), "Hole Top Chamfer first");
+    for (value, label) in [("2.2 mm", "Top Chamfer"), ("1.1 mm", "Bottom Chamfer"), ("0.4 mm", "Hole Top Chamfer"), ("0.3 mm", "Hole Bottom Chamfer")]
+    {
+        assert!((row(value) - row(label)).abs() < 1.0, "{label} shows {value}");
+    }
 }
 
 /// The dialog's preview only shows the plate: a drag and the wheel over it change neither the
@@ -1045,4 +1135,149 @@ fn end_plate_apply_on_a_stale_inspect_keeps_the_picked_end() {
     h.frames(2);
     assert_eq!(h.app.dialog.as_ref().map(|d| d.inputs[0].items.clone()).unwrap(), picked, "the top stays picked");
     assert_eq!(counted, Some(false), "the picked top is not counted");
+}
+
+/// What lights under `at` (world) once the pointer is there, and whether it is drawn through.
+fn hover_at(h: &mut crate::scenario::Harness, at: [f64; 3]) -> (Option<crate::viewport::Hit>, bool) {
+    h.step(&json!({"move": {"world": at}})).unwrap();
+    h.frames(3);
+    (h.app.viewport.hover.clone(), h.app.viewport.hover_profile_behind)
+}
+
+/// Whether `hit` is a face of `body` (the index too, when given).
+fn on_face(hit: &Option<crate::viewport::Hit>, body: &str, index: Option<usize>) -> bool {
+    matches!(hit, Some(crate::viewport::Hit::Face { body: b, index: i, .. }) if b == body && index.is_none_or(|x| x == *i))
+}
+
+/// Members of a 40 tube, each on its own 3D sketch line: (body name, [start, end]).
+fn add_members(h: &mut crate::scenario::Harness, members: &[(&str, [[f64; 3]; 2])]) {
+    let tube = json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3});
+    for (name, points) in members {
+        let path = format!("{name} path");
+        for (c, p) in [
+            ("sketch.create", json!({"plane": "XY", "name": path})),
+            ("sketch.options", json!({"sketch_3d": true})),
+            ("sketch.line3d", json!({"points": points})),
+            ("sketch.finish", json!({})),
+            ("frame.member", json!({"sketch": path, "body_name": name, "profile": tube})),
+        ] {
+            let r = h.call("engine.execute", json!({"command": c, "params": p}));
+            assert_eq!(r["ok"], true, "{c}: {r}");
+        }
+    }
+}
+
+/// The column `Col` up Z at the origin, and the beam's line along +X whose end (x = 20) butts
+/// against the column's side.
+const COL: (&str, [[f64; 3]; 2]) = ("Col", [[0.0, 0.0, 0.0], [0.0, 0.0, 300.0]]);
+const BEAM: (&str, [[f64; 3]; 2]) = ("Beam", [[20.0, 0.0, 150.0], [300.0, 0.0, 150.0]]);
+/// A point on the beam's end face, on its bottom wall.
+const BEAM_END: [f64; 3] = [20.0, 0.0, 131.5];
+
+/// The view looking at [`BEAM_END`] from -x (a little from above and the side), through the column.
+fn look_at_beam_end(h: &mut crate::scenario::Harness) {
+    h.app.cam.target = solidcraft_kernel::api::Vec3::new(BEAM_END[0], BEAM_END[1], BEAM_END[2]);
+    h.app.cam.distance = 800.0;
+    h.app.cam.yaw = std::f64::consts::FRAC_PI_2 + 0.2;
+    h.app.cam.pitch = 0.2;
+    h.frames(2);
+}
+
+/// Open the Endplate Connector editor with the column's top picked first.
+fn open_end_plate_on_column(h: &mut crate::scenario::Harness) {
+    let r =
+        h.call("engine.execute", json!({"command": "select.set", "params": {"items": [{"type": "face", "body": "Col", "point": [18.5, 0, 300]}]}}));
+    assert_eq!(r["ok"], true, "{r}");
+    h.call("ui.start", json!({"command": "frame.end_plate"}));
+    h.frames_after_preview(30);
+    assert!(h.app.dialog.is_some(), "{:?}", h.app.status);
+}
+
+/// The beam's end face's index.
+fn beam_end_face(h: &crate::scenario::Harness) -> usize {
+    let at = solidcraft_kernel::api::Vec3::new(BEAM_END[0], BEAM_END[1], BEAM_END[2]);
+    solidcraft_engine::doc::appearance::faces_within(h.app.session.model.state().body("Beam").unwrap(), at, 1e-6)[0]
+}
+
+/// A beam butted against a column has its end face behind the column: while the Endplate
+/// Connector picks ends it lights and is picked through the column, and through a box in front;
+/// without the dialog the same pointer is on the column, and End Cap still picks what is in front.
+#[test]
+fn end_plate_picks_a_member_end_through_the_bodies_in_front() {
+    let mut h = crate::scenario::Harness::new();
+    add_members(&mut h, &[COL, BEAM]);
+    let end = BEAM_END;
+    let design = beam_end_face(&h);
+    look_at_beam_end(&mut h);
+    let (hit, _) = hover_at(&mut h, end);
+    assert!(on_face(&hit, "Col", None), "without the dialog the column is in front: {hit:?}");
+    // A box in front of both.
+    let r = h.call("engine.execute", json!({"command": "solid.box", "params": {"length": 20, "width": 20, "height": 20, "center": [-60, 16, 148], "operation": "new", "body_name": "Cover"}}));
+    assert_eq!(r["ok"], true, "{r}");
+    h.frames(2);
+    let (hit, _) = hover_at(&mut h, end);
+    assert!(on_face(&hit, "Cover", None), "the box is in front: {hit:?}");
+    open_end_plate_on_column(&mut h);
+    let (hit, through) = hover_at(&mut h, end);
+    assert!(on_face(&hit, "Beam", Some(design)), "the beam's end, through the box and the column: {hit:?}");
+    assert!(through, "drawn through what hides it");
+    // A click takes it, as a click on an end in plain view does.
+    h.step(&json!({"click": {"world": end}})).unwrap();
+    h.frames_after_preview(30);
+    let items = h.app.dialog.as_ref().map(|d| d.inputs[0].items.clone()).unwrap();
+    assert_eq!(items.len(), 2, "{items:?} {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    assert!(matches!(&items[1], Sel::Face { body, index, .. } if body == "Beam" && *index == design), "{items:?}");
+    // End Cap picks the same faces but only Endplate picks through: the box in front is its hover.
+    h.app.dialog = None;
+    h.frames(2);
+    h.call("ui.start", json!({"command": "frame.end_cap"}));
+    h.frames(3);
+    assert!(h.app.dialog.is_some(), "{:?}", h.app.status);
+    let (hit, through) = hover_at(&mut h, end);
+    assert!(on_face(&hit, "Cover", None), "End Cap picks the nearest face: {hit:?}");
+    assert!(!through, "and draws it as usual");
+}
+
+/// The end faces the view picks through are read again when the design changes: a beam added
+/// after the editor first picked is picked through the column the next time.
+#[test]
+fn end_plate_picks_the_ends_of_a_member_added_since() {
+    let mut h = crate::scenario::Harness::new();
+    add_members(&mut h, &[COL]);
+    look_at_beam_end(&mut h);
+    open_end_plate_on_column(&mut h);
+    let (hit, _) = hover_at(&mut h, BEAM_END);
+    assert!(!matches!(hit, Some(crate::viewport::Hit::Face { .. })), "no end there yet: {hit:?}");
+    h.app.dialog = None;
+    h.frames(2);
+    add_members(&mut h, &[BEAM]);
+    let design = beam_end_face(&h);
+    open_end_plate_on_column(&mut h);
+    let (hit, _) = hover_at(&mut h, BEAM_END);
+    assert!(on_face(&hit, "Beam", Some(design)), "the new beam's end: {hit:?}");
+}
+
+/// Hovering a Member Ends row lights its end's plate in the view: the plate covers the end face
+/// the row lights. No hover, no plate.
+#[test]
+fn end_plate_hovered_member_end_lights_its_plate() {
+    let mut h = editor_on(2, [18.5, 0.0, 300.0]);
+    let top = solidcraft_kernel::api::Vec3::new(118.5, 0.0, 300.0);
+    let index = solidcraft_engine::doc::appearance::faces_within(h.app.session.model.state().body("Post2").unwrap(), top, 1e-6)[0];
+    h.app.dialog.as_mut().unwrap().inputs[0].items.push(Sel::Face { body: "Post2".into(), index, point: top });
+    h.frames_after_preview(30);
+    let items = h.app.dialog.as_ref().map(|d| d.inputs[0].items.clone()).unwrap();
+    assert_eq!(items.len(), 2);
+    let opaque = |h: &crate::scenario::Harness| -> usize {
+        let scene = crate::viewport::build_highlight(&h.app);
+        scene.blocks.iter().flat_map(|b| b.bytes.opaque.iter()).map(|r| r.len()).sum()
+    };
+    assert_eq!(crate::dialogs_end_plate::hovered_plate(&h.app), None);
+    let unlit = opaque(&h);
+    h.app.dialog.as_mut().unwrap().list_hover = Some((0, items[1].clone()));
+    assert_eq!(crate::dialogs_end_plate::hovered_plate(&h.app), Some("EP-1.2"));
+    let lit = opaque(&h);
+    assert!(lit > unlit, "the hovered end's plate lights: {lit} > {unlit}");
+    h.app.preview.plates.retain(|(name, _)| name != "EP-1.2");
+    assert!(opaque(&h) < lit, "what lit is the plate's mesh");
 }

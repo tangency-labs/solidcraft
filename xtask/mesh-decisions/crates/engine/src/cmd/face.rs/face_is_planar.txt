@@ -1,1 +1,1 @@
-decides whether a face is planar by mesh triangles
+decides whether a mesh body's facet is planar by its triangles (a B-rep face by its exact surface)

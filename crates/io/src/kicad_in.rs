@@ -14,9 +14,9 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_doc::Mat;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
 use crate::{IoError, Result};
 
@@ -478,11 +478,24 @@ pub fn kicad_file_thickness(path: &str) -> Option<f64> {
 }
 
 /// Resolve a selected KiCad project to its same-stem board, or keep a directly selected board.
+///
+/// The board keeps the case the project's own extension has (`DEMO.KICAD_PRO` stands for
+/// `DEMO.KICAD_PCB`): a case-sensitive filesystem has no other one.
 pub fn kicad_board_path(path: &Path) -> Result<PathBuf> {
-    match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
-        Some("kicad_pro") => Ok(path.with_extension("kicad_pcb")),
+    let extension = path.extension().and_then(|e| e.to_str());
+    match extension.map(str::to_ascii_lowercase).as_deref() {
+        Some("kicad_pro") => {
+            // The underscore is not a letter, so the case is read from the extension as written.
+            let upper = extension == Some("KICAD_PRO");
+            let names = if upper { ["KICAD_PCB", "kicad_pcb"] } else { ["kicad_pcb", "KICAD_PCB"] };
+            let candidates: Vec<PathBuf> = names.iter().map(|board| path.with_extension(board)).collect();
+            // The board beside the project in its own case, else the one in the other case: a
+            // case-sensitive filesystem has one of them. With neither there, the first stands, so
+            // the failure names the board the project is expected to have.
+            Ok(candidates.iter().find(|board| crate::vfs::is_file(&board.to_string_lossy())).unwrap_or(&candidates[0]).clone())
+        }
         Some("kicad_pcb") => Ok(path.to_path_buf()),
-        _ => Err(IoError::Format(path.extension().and_then(|e| e.to_str()).unwrap_or("unknown").to_string())),
+        _ => Err(IoError::Format(extension.unwrap_or("unknown").to_string())),
     }
 }
 
@@ -2480,6 +2493,7 @@ fn mesh_data(name: String, positions: Vec<Vec3>, triangles: Vec<[u32; 3]>, color
         positions: positions.into_iter().flat_map(|p| [p.x, p.y, p.z]).collect(),
         triangles: triangles.into_iter().flatten().collect(),
         corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
         color,
     }
 }
@@ -2540,6 +2554,7 @@ fn model_body_meshes(name: &str, body: &solidcraft_kernel::Body, color: Option<[
             positions: positions.into_iter().flat_map(|p| [p.x, p.y, p.z]).collect(),
             triangles: triangles.into(),
             corner_normals: Default::default(),
+            fan_diagonals: Default::default(),
             color: *color,
         });
     }
@@ -2646,21 +2661,33 @@ fn regions_from_loops_noted(loops: Vec<Loop2>, drills: Option<&[KicadDrill]>, no
         regions.push((samples[i], region));
     }
     if let Some(drills) = drills {
+        // Per region: the box its outline's predicates can answer inside, and its area once known.
+        let mut frames: Vec<Option<(Vec2, Vec2)>> = regions.iter().map(|(_, r)| loop_frame(&r.outer)).collect();
+        let mut areas: Vec<Option<f64>> = vec![None; regions.len()];
         for drill in drills {
             let center = Vec2::new(drill.center[0], drill.center[1]);
-            let mut best: Option<usize> = None;
+            let mut best: Option<(usize, f64)> = None;
             for (i, (_, region)) in regions.iter().enumerate() {
+                // A centre outside the box is neither inside nor within 1e-6 of the outline.
+                let outside = frames[i].is_some_and(|(lo, hi)| {
+                    center.x.is_finite() && center.y.is_finite() && (center.x < lo.x || center.x > hi.x || center.y < lo.y || center.y > hi.y)
+                });
+                if outside {
+                    continue;
+                }
+                #[cfg(test)]
+                REGION_TESTS.with(|c| c.set(c.get() + 1));
                 // A centre exactly on the outline counts as on the board: `contains` answers for
                 // one side of an edge only, which dropped the drills on the other two edges.
                 let on_board = region.outer.contains(center) || distance_to_loop(&region.outer, center).is_some_and(|d| d < 1e-6);
-                if on_board
-                    && !region.holes.iter().any(|h| h.contains(center))
-                    && best.is_none_or(|b| region.outer.signed_area().abs() < regions[b].1.outer.signed_area().abs())
-                {
-                    best = Some(i);
+                if on_board && !region.holes.iter().any(|h| h.contains(center)) {
+                    let area = *areas[i].get_or_insert_with(|| region.outer.signed_area().abs());
+                    if best.is_none_or(|(_, best_area)| area < best_area) {
+                        best = Some((i, area));
+                    }
                 }
             }
-            let Some(i) = best else { continue };
+            let Some((i, _)) = best else { continue };
             let size = [drill.size[0].abs(), drill.size[1].abs()];
             let r = (size[0].min(size[1]) * 0.5).max(1e-4);
             let hole =
@@ -2677,6 +2704,7 @@ fn regions_from_loops_noted(loops: Vec<Loop2>, drills: Option<&[KicadDrill]>, no
                     }
                     if let Some(notched) = notch_loop(&region.outer, &hole, center) {
                         region.outer = notched;
+                        (frames[i], areas[i]) = (loop_frame(&region.outer), None);
                         continue;
                     }
                     notes.push(format!(
@@ -2689,6 +2717,21 @@ fn regions_from_loops_noted(loops: Vec<Loop2>, drills: Option<&[KicadDrill]>, no
         }
     }
     regions.into_iter().map(|(_, r)| r).collect()
+}
+
+/// A box around everything `contains` and `distance_to_loop` can answer for within 1e-6 of the
+/// loop; `None` (no filtering) when a point of either polyline is not finite (`min` and `max`
+/// would skip a NaN, which `contains` still counts), or when the box is empty or huge.
+fn loop_frame(loop_: &Loop2) -> Option<(Vec2, Vec2)> {
+    let (mut lo, mut hi) = (Vec2::new(f64::INFINITY, f64::INFINITY), Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY));
+    for p in loop_.polyline(1e-3).iter().chain(loop_.polyline(CURVE_TOLERANCE).iter()) {
+        if !(p.x.is_finite() && p.y.is_finite()) {
+            return None;
+        }
+        (lo, hi) = (Vec2::new(lo.x.min(p.x), lo.y.min(p.y)), Vec2::new(hi.x.max(p.x), hi.y.max(p.y)));
+    }
+    let tame = [lo.x, lo.y, hi.x, hi.y].iter().all(|v| v.is_finite() && v.abs() < 1e9);
+    tame.then(|| (Vec2::new(lo.x - 1e-4, lo.y - 1e-4), Vec2::new(hi.x + 1e-4, hi.y + 1e-4)))
 }
 
 /// How far `p` is from the loop's boundary (the loop drawn as a polyline).
@@ -5021,3 +5064,13 @@ impl<'a> Parser<'a> {
 #[cfg(test)]
 #[path = "kicad_in_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+thread_local! {
+    /// Regions whose outline was tested for a drill (test counter).
+    static REGION_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[path = "kicad_in_drill_regions_tests.rs"]
+mod drill_regions_tests;

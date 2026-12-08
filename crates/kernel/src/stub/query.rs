@@ -1,0 +1,158 @@
+//! The stub build's exact record queries, under the names the solidcore build re-exports from
+//! its adapter (`solidcraft_kernel::query`). The stub reads no curve or surface, so an answer
+//! that can refuse refuses ([`QueryRefused`] in the stub's words), one that is an `Option` is
+//! `None`, and one that can do neither (a list, a predicate) is counted through
+//! [`super::unanswered`]. What the record itself says (whether an edge is a line) is read as the
+//! solidcore build reads it.
+
+use solidcraft_kernel_api::record::Vec3;
+use solidcraft_kernel_api::record::brep::Brep;
+
+pub use solidcraft_kernel_api::query::{OutlineStretch, QueryRefused, SurfacePoint};
+
+use super::{NO_KERNEL, Never, unanswered};
+
+/// A record ready for exact queries: the record only, in the stub build.
+#[derive(Debug)]
+pub struct Query<'a> {
+    record: &'a Brep,
+}
+
+impl<'a> Query<'a> {
+    /// `record` made ready.
+    #[must_use]
+    pub fn new(record: &'a Brep) -> Query<'a> {
+        Query { record }
+    }
+
+    /// The record the queries read.
+    #[must_use]
+    pub fn record(&self) -> &'a Brep {
+        self.record
+    }
+
+    /// The point and tangent of edge `e` at `t`: none, in the stub build.
+    #[must_use]
+    pub fn edge_at(&self, _e: usize, _t: f64) -> Option<(Vec3, Vec3)> {
+        None
+    }
+
+    /// Edge `e`'s interval on its curve: none, in the stub build.
+    #[must_use]
+    pub fn edge_interval(&self, _e: usize) -> Option<[f64; 2]> {
+        None
+    }
+
+    /// The faces edge `e` bounds: counted, since the stub reads no topology.
+    #[must_use]
+    pub fn edge_faces(&self, _e: usize) -> Vec<usize> {
+        unanswered("query::edge_faces", Vec::new())
+    }
+
+    /// Whether edge `e` lies on a line, as its record says.
+    #[must_use]
+    pub fn edge_is_line(&self, e: usize) -> bool {
+        self.record.edges.get(e).is_some_and(|x| matches!(x.curve, solidcraft_kernel_api::record::brep::Curve::Line { .. }))
+    }
+
+    /// Points along edge `e` within `sag`: none, in the stub build.
+    #[must_use]
+    pub fn edge_points(&self, _e: usize, _sag: f64) -> Option<Vec<(f64, Vec3)>> {
+        None
+    }
+
+    /// The body's outline seen along `view`.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn outline_stretches(&self, _view: Vec3, _size: f64) -> Result<Vec<OutlineStretch>, QueryRefused> {
+        Err(QueryRefused(NO_KERNEL.into()))
+    }
+
+    /// How far `p` is from edge `e`: none, in the stub build.
+    #[must_use]
+    pub fn edge_distance(&self, _e: usize, _p: Vec3, _sag: f64) -> Option<f64> {
+        None
+    }
+
+    /// The parameters of `p` on face `f`: none, in the stub build.
+    #[must_use]
+    pub fn face_uv(&self, _f: usize, _p: Vec3, _accept: f64) -> Option<[f64; 2]> {
+        None
+    }
+
+    /// Face `f`'s outward normal at `uv`: none, in the stub build.
+    #[must_use]
+    pub fn face_normal(&self, _f: usize, _uv: [f64; 2]) -> Option<Vec3> {
+        None
+    }
+
+    /// Whether face `f` holds `p`: counted, since the stub reads no face.
+    #[must_use]
+    pub fn face_contains(&self, _f: usize, _p: Vec3, _accept: f64) -> bool {
+        unanswered("query::face_contains", false)
+    }
+
+    /// The faces at `p`: counted, since the stub reads no face.
+    #[must_use]
+    pub fn faces_at(&self, _p: Vec3, _accept: f64) -> Vec<(f64, usize)> {
+        unanswered("query::faces_at", Vec::new())
+    }
+
+    /// The faces turned against `normal` at `samples`: counted, since the stub reads no face.
+    #[must_use]
+    pub fn faces_against(&self, _normal: Vec3, _samples: &[(Vec3, Vec3)], _accept: f64) -> Vec<usize> {
+        unanswered("query::faces_against", Vec::new())
+    }
+
+    /// The faces the ray from `o` along `d` meets: counted, since the stub reads no face.
+    ///
+    /// # Errors
+    /// None in the stub build: it meets nothing, which is counted.
+    pub fn ray(&self, _o: Vec3, _d: Vec3, _accept: f64, _reach: f64) -> Result<Vec<(f64, usize, Vec3)>, usize> {
+        unanswered("query::ray", Ok(Vec::new()))
+    }
+
+    /// The faces the ray meets and the first face it could not decide: counted, as [`Query::ray`].
+    #[must_use]
+    pub fn ray_known(&self, _o: Vec3, _d: Vec3, _accept: f64, _reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
+        unanswered("query::ray_known", (Vec::new(), None))
+    }
+}
+
+/// One face's surface ready for evaluation. The stub evaluates none ([`FaceSurface::of`]
+/// refuses), so it holds none.
+#[derive(Debug)]
+pub struct FaceSurface {
+    form: Never,
+}
+
+impl FaceSurface {
+    /// Face `face` of `record`'s surface.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn of(_record: &Brep, _face: usize) -> Result<FaceSurface, QueryRefused> {
+        Err(QueryRefused(NO_KERNEL.into()))
+    }
+
+    /// The surface's parameter domain.
+    #[must_use]
+    pub fn domain(&self) -> [[f64; 2]; 2] {
+        match self.form {}
+    }
+
+    /// The point of the surface nearest `p`.
+    ///
+    /// # Errors
+    /// None: no surface exists in the stub build.
+    pub fn closest_point(&self, _p: [f64; 3], _guess: [f64; 2]) -> Result<SurfacePoint, QueryRefused> {
+        match self.form {}
+    }
+}
+
+/// Whether face `face`'s form turns: none, in the stub build.
+#[must_use]
+pub fn face_form_turns(_record: &Brep, _face: usize) -> Option<bool> {
+    None
+}

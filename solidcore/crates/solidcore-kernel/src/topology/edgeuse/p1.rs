@@ -699,6 +699,23 @@ pub(crate) fn brep_handle(b: &Brep, eu: EdgeuseId) -> Result<Option<ObjectHandle
     }))
 }
 
+fn invalidate_face_tree(b: &Brep, eu: EdgeuseId) -> Result<()> {
+    let Some(faceuse) = faceuse(b, eu)? else {
+        return Ok(());
+    };
+    let Some(face) = faceuse_face(b, faceuse)? else {
+        return Ok(());
+    };
+    if let Some(surface) = b.face(face)?.surface.as_ref() {
+        // A tree under construction installs and reads these trims in one
+        // build. An older stored tree must be invalidated even in that scope.
+        if !b.is_surface_owner_cleared(face) || !surface.trim_cache_in_use() {
+            surface.mark_trim_cache_face_modified();
+        }
+    }
+    Ok(())
+}
+
 /// `SetUVTrimCurve`: attaches `curve` to the [`OrientType::Same`] member of the
 /// mated pair (to the edge use itself without mate), stores a copy of
 /// `drop_curve_fail` beside it, resets both vertex uses' vertex/face gaps, and raises
@@ -745,6 +762,13 @@ pub fn set_uv_trim_curve(
             // else: upstream copies it into a local that is never stored
         }
         return Ok(None);
+    }
+    // Installing a missing trim does not replace geometry a completed tree
+    // read. It can also happen on a validation copy sharing the cache slot.
+    if old_present {
+        for member in [Some(eu), mate_eu].into_iter().flatten() {
+            invalidate_face_tree(b, member)?;
+        }
     }
     let new_curve = match curve {
         UvTrimCurveArg::New(c) => Some(*c),
@@ -853,8 +877,8 @@ pub type ReplacedUvTrimCurve = (Option<Curve>, Option<Box<DropCurveFail<ObjectHa
 
 /// `SetMemberUVTrimCurve`: places `curve` (and `drop_curve_fail` when given) on the
 /// [`OrientType::Same`] member of the mated pair (this edge use when it is the `SAME`
-/// one, else its mate) and makes that member the curve's owner, without any other
-/// bookkeeping; returns what the slots held.
+/// one, else its mate) and makes that member the curve's owner. Replacing a
+/// trim invalidates the face tree. Returns what the slots held.
 ///
 /// # Errors
 ///
@@ -871,6 +895,9 @@ pub fn set_member_uv_trim_curve(
     } else {
         mate(b, eu)?.ok_or_else(|| null("SetMemberUVTrimCurve: edge use without mate"))?
     };
+    if b.edgeuse(owner)?.uv_trim_curve.is_some() {
+        invalidate_face_tree(b, owner)?;
+    }
     // pUVTrimCurve->SetOwner(pOwner), under the B-rep's naming (a UV trim curve notifies
     // nothing), as `set_uv_trim_curve`
     let _ = curve.set_owner(Some(owner_ref_in(b, owner)), None);
@@ -1012,6 +1039,25 @@ pub fn calc_max_edge_face_gap(
             TopologyFailure::DegenerateEdgeInterval,
         ));
     }
+    // (not upstream: a round's rail on its own face is bounded by the net's certificate,
+    // with no drop onto the exact definition, [`blend_rail_gap`])
+    if let Some(rail) = blend_rail_gap(k, b, eu)? {
+        let gap = EdgeFaceGap {
+            gap_3d: rail.gap_3d,
+            edgeuse: Some(eu),
+            edge_t: rail.edge_t,
+            face_uv: rail.face_uv,
+        };
+        if cache {
+            b.edgeuse_mut(eu)?.max_edge_face_gap = gap;
+            if let Some(m) = mate_eu {
+                let r = b.edgeuse_mut(m)?;
+                r.max_edge_face_gap = gap;
+                r.max_edge_face_gap.set_edgeuse(Some(m));
+            }
+        }
+        return Ok(gap);
+    }
     // (not upstream: the sample is a function of the edge's curve and interval, the surface
     // and the kernel's tolerances, so one taken of the same content before, by the fit
     // tolerance or the model check, is taken again from the kernel's memo, #20158)
@@ -1058,6 +1104,111 @@ pub fn calc_max_edge_face_gap(
 
     // all done
     Ok(gap)
+}
+
+/// A round's rail on its own face, bounded by the net's certificate ([`blend_rail_gap`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlendRailGap {
+    /// A bound of the distance from every point of the edge's curve over its interval to the
+    /// face's exact surface: the net's bound (the one the kernel holds it to) plus the curve's
+    /// proved distance from the net's row.
+    pub gap_3d: f64,
+    /// The middle of the edge's interval, the parameter the gap names.
+    pub edge_t: f64,
+    /// The rail's point of the face's parameters at `edge_t`.
+    pub face_uv: Point2,
+}
+
+/// Not upstream: the edge/face gap of `eu` without sampling, where its face is a procedural
+/// blend and its trim is an iso line of the blend's net on a boundary row (a round's rail on
+/// its round: the build makes the rail that row and its trim the iso line). The gap is then at
+/// most the row's certified bound plus how far the edge's curve is from the row
+/// ([`crate::surface::procedural_blend::ProceduralBlend::rail_distance`]), every rounding
+/// included, where [`calc_max_edge_face_gap`] drops every point it samples onto the exact
+/// definition (a station solve each, two per span of the rail).
+///
+/// The bound is taken only where it decides what the sampled gap decides: within the B-rep's
+/// tolerance, and `gap gain` times it below the edge's tolerance. A gap within those is one
+/// every reader of the gap treats as the sampled one (the check and the healer compare it with
+/// the edge's tolerance; the fit tolerance and a fillet's approximation tolerance take the
+/// B-rep's tolerance or the edge's for any gap under them), and the sampled gap is never above
+/// it. Elsewhere `None`, and the gap is sampled as before.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; a cancel and an empty fuel tank.
+pub fn blend_rail_gap(k: &Kernel, b: &Brep, eu: EdgeuseId) -> Result<Option<BlendRailGap>> {
+    use crate::nurbs::b_spline_surface::SurfParamType;
+    use crate::surface::surface::SurfaceKind;
+    if !has_edge_face_gap(b, eu)? {
+        return Ok(None);
+    }
+    let (Some(e), Some(f)) = (edge(b, eu)?, face(b, eu)?) else {
+        return Ok(None);
+    };
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let SurfaceKind::ProceduralBlend(blend) = surface.kind() else {
+        return Ok(None);
+    };
+    let record = b.edge(e)?;
+    let interval = record.interval;
+    let (t0, t1) = (interval.min(), interval.max());
+    if t0 >= t1 || !t0.is_finite() || !t1.is_finite() {
+        return Ok(None);
+    }
+    let Some(crate::curve::curve::CurveKind::BSpline(curve)) =
+        record.curve.as_ref().map(Curve::kind)
+    else {
+        return Ok(None);
+    };
+    // the row the trim runs along: every control point of the trim at one end of the net's
+    // domain in u or in v, to a millionth of a millionth of the domain (the trim only names the
+    // row; what is proved is how far the edge's curve is from that row, whatever the trim)
+    let Some(trim) = uv_trim_curve(b, eu)?.0 else {
+        return Ok(None);
+    };
+    let trim = match trim.kind() {
+        crate::curve::curve::CurveKind::BSpline(c) => c,
+        crate::curve::curve::CurveKind::Line(l) => l.base(),
+        _ => return Ok(None),
+    };
+    let Ok(points) = trim.control_points() else {
+        return Ok(None);
+    };
+    let domain = blend.net.natural_uv_domain();
+    let row = |lo: f64, hi: f64, at: &dyn Fn(&crate::nurbs::math::CPoint) -> f64| {
+        let near = 1e-12 * (hi - lo).abs();
+        [lo, hi]
+            .into_iter()
+            .find(|&end| !points.is_empty() && points.iter().all(|p| (at(p) - end).abs() <= near))
+    };
+    let (constant, at) = if let Some(at) = row(domain.min().y, domain.max().y, &|p| p.y) {
+        (SurfParamType::V, at)
+    } else if let Some(at) = row(domain.min().x, domain.max().x, &|p| p.x) {
+        (SurfParamType::U, at)
+    } else {
+        return Ok(None);
+    };
+    let Some(gap_3d) = blend.rail_distance(curve, [t0, t1], constant, at)? else {
+        return Ok(None);
+    };
+    let decides =
+        gap_3d <= b.tolerance() && crate::geom::tol::gap_gain(k) * gap_3d < record.tolerance;
+    if !decides {
+        return Ok(None);
+    }
+    let edge_t = 0.5 * (t0 + t1);
+    let face_uv = match constant {
+        SurfParamType::V => Point2::new(edge_t, at),
+        _ => Point2::new(at, edge_t),
+    };
+    Ok(Some(BlendRailGap {
+        gap_3d,
+        edge_t,
+        face_uv,
+    }))
 }
 
 /// The largest-gap sample (edge parameter, face parameters) of `curve` over `interval` on
@@ -1184,6 +1335,7 @@ pub fn blend_gap_samples(
             if !has_edge_face_gap(b, eu)?
                 || is_max_edge_face_gap_init(b, eu)?
                 || face(b, eu)? != Some(f)
+                || blend_rail_gap(k, b, eu)?.is_some()
             {
                 continue;
             }

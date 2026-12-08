@@ -10,8 +10,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use cad_values::Vec2;
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 use solidcraft_doc::Document;
 use solidcraft_geom::Aabb2;
 use solidcraft_sketch::{ConstraintKind, CurveKind, LinkKind, LinkSource, Sketch};
@@ -80,6 +80,10 @@ pub struct ClipConstraint {
     pub param: Option<(String, String)>,
     pub driven: bool,
     pub text: Option<Vec2>,
+    /// Its tolerance, role and count (RFC 0025), pasted with it.
+    pub tolerance: Option<solidcraft_sketch::DimensionTolerance>,
+    pub role: solidcraft_sketch::DimensionRole,
+    pub count: Option<u32>,
 }
 
 /// An `Equal` constraint between a clipboard curve and an uncopied curve left behind in
@@ -312,8 +316,13 @@ fn clip_of(doc: &Document, sk: &Sketch, id: u64, ids: &[String], whole: bool, cm
     let mut copied: BTreeMap<&str, usize> = BTreeMap::new();
     for c in &sk.constraints {
         // Pattern or offset relations stay with the original, and so do the fixes of a part copy.
-        if matches!(c.kind, ConstraintKind::PatternPoint { .. } | ConstraintKind::PatternRadius { .. } | ConstraintKind::OffsetDistance { .. })
-            || (!whole && matches!(c.kind, ConstraintKind::Fix { .. }))
+        if matches!(
+            c.kind,
+            ConstraintKind::PatternPoint { .. }
+                | ConstraintKind::PatternRadius { .. }
+                | ConstraintKind::PatternSpacing { .. }
+                | ConstraintKind::OffsetDistance { .. }
+        ) || (!whole && matches!(c.kind, ConstraintKind::Fix { .. }))
         {
             continue;
         }
@@ -343,7 +352,15 @@ fn clip_of(doc: &Document, sk: &Sketch, id: u64, ids: &[String], whole: bool, cm
             None => (format!("{}", kind.value().unwrap_or_default()), if kind.is_angle() { "rad".into() } else { "mm".into() }),
         });
         copied.insert(c.id.as_str(), clip.constraints.len());
-        clip.constraints.push(ClipConstraint { kind, param, driven: c.driven, text: c.text });
+        clip.constraints.push(ClipConstraint {
+            kind,
+            param,
+            driven: c.driven,
+            text: c.text,
+            tolerance: c.tolerance.clone(),
+            role: c.role,
+            count: c.count,
+        });
     }
     for (b, mut group) in whole_groups {
         group.held = holds.get(b.id.as_str()).into_iter().flatten().filter_map(|h| copied.get(h.as_str()).copied()).collect();
@@ -586,13 +603,19 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
     }
     let mut pts = Vec::with_capacity(clip.points.len());
     let origin = sk.points.iter().position(|q| q.id == ORIGIN);
+    // The points and curves go in through a batch (#28130): it lists the sketch's ids once, so
+    // each new id is one lookup in that list instead of a search of the whole sketch, and it
+    // gives the same ids and makes the same checks as `add_point` and `add_curve`.
+    #[cfg(test)]
+    paste_perf_tests::count_id_search(sk);
+    let mut batch = sk.batch();
     for (i, q) in clip.points.iter().enumerate() {
         match origin.filter(|_| clip.origin == Some(i)) {
             Some(o) => pts.push(o),
             None => {
                 let wanted = clip.point_ids.get(i).filter(|_| keep_ids).map(String::as_str).filter(|x| !x.is_empty());
-                let n = match sk.add_point(*q + t, wanted) {
-                    Err(solidcraft_sketch::SketchError::Duplicate(_)) => sk.add_point(*q + t, None)?,
+                let n = match batch.add_point(*q + t, wanted) {
+                    Err(solidcraft_sketch::SketchError::Duplicate(_)) => batch.add_point(*q + t, None)?,
                     other => other?,
                 };
                 pts.push(n);
@@ -604,19 +627,17 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
         let mut kind = c.kind.clone();
         kind.map_points(&|q| pts.get(q).copied().unwrap_or(usize::MAX));
         let wanted = Some(c.id.as_str()).filter(|x| keep_ids && !x.is_empty());
-        let i = match sk.add_curve(kind.clone(), wanted) {
-            Err(solidcraft_sketch::SketchError::Duplicate(_)) => sk.add_curve(kind, None)?,
+        let i = match batch.add_curve(kind.clone(), wanted) {
+            Err(solidcraft_sketch::SketchError::Duplicate(_)) => batch.add_curve(kind, None)?,
             other => other?,
         };
-        if let Some(cu) = sk.curves.get_mut(i) {
-            cu.construction = c.construction;
-            cu.centerline = c.centerline;
-            cu.reversed = c.reversed;
-            cu.infinite = c.infinite;
-        }
         made.push(i);
     }
-    // Resolve owners after all curves exist: paste may have assigned new ids.
+    // Each curve's flags, and its owners resolved after all curves exist (paste may have
+    // assigned new ids). No insert reads the flags (it checks the points, the shape, the room
+    // and the id), so setting them once every curve is in leaves the sketch as setting each one
+    // straight after its insert did; an insert that fails fails the whole edit, which works on
+    // a copy of the sketch.
     for (c, &i) in clip.curves.iter().zip(&made) {
         let owner = |id: &Option<String>| {
             let at = clip.curves.iter().position(|c| Some(&c.id) == id.as_ref())?;
@@ -625,6 +646,10 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
         let tangent = owner(&c.spline_handle_of);
         let polygon = owner(&c.spline_control_polygon_of);
         if let Some(curve) = sk.curves.get_mut(i) {
+            curve.construction = c.construction;
+            curve.centerline = c.centerline;
+            curve.reversed = c.reversed;
+            curve.infinite = c.infinite;
             curve.spline_handle_of = tangent;
             curve.spline_control_polygon_of = polygon;
         }
@@ -644,6 +669,9 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
         if let Some(nc) = sk.constraints.last_mut() {
             nc.driven = c.driven;
             nc.text = c.text;
+            nc.tolerance.clone_from(&c.tolerance);
+            nc.role = c.role;
+            nc.count = c.count;
         }
         pasted.push(Some(id.clone()));
         cons.push(id);
@@ -698,5 +726,5 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
 }
 
 #[cfg(test)]
-#[path = "sketch_clipboard_tests.rs"]
-mod tests;
+#[path = "sketch_clipboard_paste_perf_tests.rs"]
+mod paste_perf_tests;

@@ -8,8 +8,8 @@ use crate::{
     dialogs::{Kind, shown_expr},
     selection::{BODIES, PROFILES, SelInput, SelectionExt as _},
 };
+use cad_values::Vec3;
 use serde_json::{Map, Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::{
     Sel,
     doc::{CellGridMode, Direction, FeatureKind, ProfileSel, expr::Kind as ValueKind},

@@ -44,17 +44,17 @@ fn taken(map: solidcore::Result<Transform>) -> Result<Matrix> {
 
 /// Signed volume scale, ignoring translation.
 pub fn linear_determinant(matrix: &Matrix) -> f64 {
-    Transform { m: *matrix }.linear_determinant()
+    cad_geom::affine::linear_determinant(matrix)
 }
 
 /// Unit direction with the input's sense, even for very large or very small axes.
 pub fn directed_unit(axis: [f64; 3]) -> Option<[f64; 3]> {
-    vec3(axis).length_and_unit().map(|(_, v)| v.to_array())
+    cad_geom::affine::directed_unit(axis)
 }
 
 /// Point carried by a displacement in the same frame.
 pub fn translated_point(point: [f64; 3], by: [f64; 3]) -> [f64; 3] {
-    (vec3(point) + vec3(by)).to_array()
+    cad_geom::affine::translated_point(point, by)
 }
 
 /// Compose the two axis-angle turns in application order.
@@ -73,10 +73,7 @@ pub fn compose_turn(
 /// # Errors
 /// [`Error::Argument`] for a number not finite.
 pub fn translation(by: [f64; 3]) -> Result<Matrix> {
-    if !finite(&by) {
-        return Err(Error::Argument);
-    }
-    Ok(Transform::translation(vec3(by)).m)
+    cad_geom::affine::translation(by).map_err(|_| Error::Argument)
 }
 
 /// The turn by `angle` radians, right-handed about `axis`, about the line through `point`
@@ -85,7 +82,7 @@ pub fn translation(by: [f64; 3]) -> Result<Matrix> {
 /// # Errors
 /// [`Error::Argument`] for a point, axis or angle not finite, or an axis of no length.
 pub fn rotation(point: [f64; 3], axis: [f64; 3], angle: f64) -> Result<Matrix> {
-    taken(Transform::rotation(vec3(point), vec3(axis), angle))
+    cad_geom::affine::rotation(point, axis, angle).map_err(|_| Error::Argument)
 }
 
 /// Whether a map is a rotation or reflection and a translation, with the caller's
@@ -136,8 +133,7 @@ pub fn orthonormal_axes(x: [f64; 3], y: [f64; 3]) -> Result<[[f64; 3]; 2]> {
 /// `y` would follow the rounding and not `v`. Past that, `y`'s direction is off `v`'s part square
 /// to `d` by about `4ε / sin`; a caller that needs it closer compares that sine itself.
 pub fn frame_axes(d: [f64; 3], v: [f64; 3]) -> Result<[[f64; 3]; 2]> {
-    let [x, y] = Transform::frame_axes(vec3(d), vec3(v)).ok_or(Error::Argument)?;
-    Ok([[x.x, x.y, x.z], [y.x, y.y, y.z]])
+    cad_geom::affine::frame_axes(d, v).ok_or(Error::Argument)
 }
 
 /// A plane's axes `x` and `y` with the coordinates smaller than `noise` dropped, each unit
@@ -235,14 +231,7 @@ pub fn reflection(origin: [f64; 3], normal: [f64; 3]) -> Result<Matrix> {
 /// # Errors
 /// [`Error::Argument`] for a map with a number not finite, given or made.
 pub fn then(first: &Matrix, second: &Matrix) -> Result<Matrix> {
-    if !finite(first.as_flattened()) || !finite(second.as_flattened()) {
-        return Err(Error::Argument);
-    }
-    let both = Transform { m: *first }.concat(&Transform { m: *second }).m;
-    if !finite(both.as_flattened()) {
-        return Err(Error::Argument);
-    }
-    Ok(both)
+    cad_geom::affine::then(first, second).map_err(|_| Error::Argument)
 }
 
 /// The map that undoes `matrix` (same convention): `then(matrix, inverse(matrix))` is the
@@ -417,16 +406,13 @@ pub fn placed_axis(
 /// with `direction`, which is as many lengths as `direction` is long (a unit direction gives
 /// the distance itself). Negative behind `origin`.
 pub fn distance_along(origin: [f64; 3], direction: [f64; 3], point: [f64; 3]) -> f64 {
-    Vec3::from(point).distance_along(Vec3::from(origin), Vec3::from(direction))
+    cad_geom::affine::distance_along(origin, direction, point)
 }
 
 /// `point` under `matrix` (the row-vector convention above: `p·A + t`), through
 /// [`Transform::transform_points`].
 pub fn apply_point(matrix: &Matrix, point: [f64; 3]) -> [f64; 3] {
-    let mut points = [point];
-    Transform { m: *matrix }.transform_points(&mut points);
-    let [p] = points;
-    p
+    cad_geom::affine::apply_point(matrix, point)
 }
 
 /// The translation that brings `from` to `to`.
@@ -434,7 +420,7 @@ pub fn apply_point(matrix: &Matrix, point: [f64; 3]) -> [f64; 3] {
 /// # Errors
 /// [`Error::Argument`] for a displacement that is not finite.
 pub fn translation_between(from: [f64; 3], to: [f64; 3]) -> Result<Matrix> {
-    taken(Transform::translation_between(vec3(from), vec3(to)))
+    cad_geom::affine::translation_between(from, to).map_err(|_| Error::Argument)
 }
 
 /// The corners of a parallelogram on a plane, in that plane's coordinates, through
@@ -753,6 +739,19 @@ pub fn chord_coordinates(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The calls answered by cad-geom refuse in ops' own words, as they did before.
+    #[test]
+    fn cad_geom_refusals_read_as_ops_refusals() {
+        assert_eq!(cad_geom::Refused.to_string(), Error::Argument.to_string());
+        assert_eq!(translation([f64::NAN, 0.0, 0.0]), Err(Error::Argument));
+        assert_eq!(
+            translation_between([f64::MAX, 0.0, 0.0], [-f64::MAX, 0.0, 0.0]),
+            Err(Error::Argument)
+        );
+        let big = [[f64::MAX; 4]; 4];
+        assert_eq!(then(&big, &big), Err(Error::Argument));
+    }
 
     #[test]
     fn direction_cosine_uses_unit_directions() {

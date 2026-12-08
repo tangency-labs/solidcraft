@@ -175,6 +175,8 @@ mod tube_smb_round_trip;
 mod turn_over;
 #[path = "../turns_about.rs"]
 mod turns_about;
+#[path = "../wedge.rs"]
+mod wedge;
 
 /// Every `tests/*.rs` file is a module above or a test target of its own in `Cargo.toml`, and so
 /// is every `tests/<dir>/main.rs`. With `autotests = false` cargo builds no file it is not told

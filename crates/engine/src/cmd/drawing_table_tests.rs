@@ -1,4 +1,4 @@
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 use solidcraft_derive::json;
 
 use super::*;
@@ -1003,13 +1003,15 @@ fn the_assembly_sheet_keeps_its_parts_list_revisions_and_tag_through_the_model()
     parts_on_paper(&s, "rows");
     revisions_on_paper(&s, &["1", "3"]);
     w23_assert_assembly_annotations(&s, &balloons, tag_id);
+    // Saved, the design takes its file's name, which its title block shows (#19009): the sheet is
+    // exported once it has its name.
+    let mut opened = crate::drawing_scene::tests::reopened(&mut s, drawing, "assembly.solidcraft");
     let before = svg(&mut s);
     for object in [list_id, revision_table, balloons[0], balloons[1], tag_id] {
         let marker = format!("data-object=\"{object}\"");
         let group = before.split(&marker).nth(1).unwrap_or_else(|| panic!("missing object {object} in SVG")).split("</g>").next().unwrap();
         assert!(group.contains("<path fill=\"#000\" stroke=\"none\" d=\""), "missing filled outlines for object {object}");
     }
-    let mut opened = crate::drawing_scene::tests::reopened(&mut s, drawing, "assembly.solidcraft");
     assert_eq!(svg(&mut opened), before, "the same SVG after save and reopen");
     parts_on_paper(&opened, "rows");
     revisions_on_paper(&opened, &["1", "3"]);

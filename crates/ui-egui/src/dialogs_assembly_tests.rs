@@ -26,7 +26,7 @@ fn coderabbit_review_alignment_accepts_circular_edges_without_a_cylindrical_wall
         .edges
         .iter()
         .position(|edge| {
-            matches!(edge.curve, solidcore_record::brep::Curve::Circle { .. })
+            matches!(edge.curve, solidcraft_kernel::api::record::brep::Curve::Circle { .. })
                 && edge.uses.iter().all(|u| {
                     !matches!(
                         solidcraft_engine::kernel::face_surface(&body.body, u.face as usize),
@@ -103,7 +103,7 @@ fn coderabbit_review_no_cylinder_circle_marker_uses_edge_axis() {
         .edges
         .iter()
         .position(|edge| {
-            matches!(edge.curve, solidcore_record::brep::Curve::Circle { .. })
+            matches!(edge.curve, solidcraft_kernel::api::record::brep::Curve::Circle { .. })
                 && edge.uses.iter().all(|u| {
                     !matches!(
                         solidcraft_engine::kernel::face_surface(&body.body, u.face as usize),

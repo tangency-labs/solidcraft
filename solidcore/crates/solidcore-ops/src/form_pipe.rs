@@ -1,7 +1,7 @@
 //! Convert sampled Form paths for arc-length and junction queries.
 
 use crate::form_cage::{record_cage, CageGeometry};
-use solidcore::geom::form_pipe as kernel;
+use solidcore::form_pipe as kernel;
 use solidcore_convert::{record_vec3, vec3};
 use solidcore_record::Vec3;
 

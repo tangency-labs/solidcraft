@@ -8,7 +8,19 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["cadir", "solidcore"]
+# solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
+# (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
+solidcore = ["solidcraft-kernel/solidcore"]
+# CADIR's bodies read into exact B-rep records and records written into CADIR (solidcore-cadir).
+# Off in the kernel stub build (docs/design/kernel-layer.md §3), where a file's bodies come in as
+# the meshes it shows them with, or are refused with why, and exports write meshes. The workspace
+# dependency leaves it off; solidcraft-io's `cadir` turns it on, and the app roots turn that on.
+cadir = ["dep:solidcore-cadir"]
+
 [dependencies]
+cad-values = { workspace = true }
 solidcraft-color = { workspace = true }
 solidcraft-doc = { workspace = true }
 solidcraft-geom = { workspace = true }
@@ -16,7 +28,7 @@ solidcraft-kernel = { workspace = true }
 solidcraft-profile = { workspace = true }
 # CADIR read into B-rep records and records written into CADIR: this crate is solidcore-cadir's one
 # caller (RFC 0021 §3.2), and `cargo xtask layers` lets that use through.
-solidcore-cadir = { workspace = true }
+solidcore-cadir = { workspace = true, optional = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 # cadmpeg (Apache-2.0, pure Rust; native and browser builds): the registry decodes and encodes the
@@ -34,3 +46,4 @@ cadmpeg-registry = { version = "=0.6.12", default-features = false, features = [
 [dev-dependencies]
 png = { workspace = true }
 cadmpeg-ir = { version = "=0.6.12", features = ["examples"] }
+

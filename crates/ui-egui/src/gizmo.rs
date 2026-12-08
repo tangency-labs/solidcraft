@@ -11,8 +11,8 @@
 use solidcraft_engine::geom::prelude::*;
 use std::cell::RefCell;
 
+use cad_values::Vec3;
 use egui::{Color32, Pos2, Rect, Sense, Shape, Stroke, vec2};
-use solidcore_record::Vec3;
 use solidcraft_engine::geom::Ring;
 
 use crate::viewport::{Proj, projected_polygon};

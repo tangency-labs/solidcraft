@@ -92,6 +92,9 @@ struct Drag {
 struct Sketch {
     /// The camera, for the shared navigation; none until the sketch is fitted.
     cam: Option<Camera>,
+    /// Its own navigation drag, apart from the model view's (boxed: it would make the dialog
+    /// state much larger than the other dialogs').
+    nav: Box<crate::navigation::ViewDrag>,
     drag: Option<Drag>,
     /// The dimension being typed: its key, its hole (a hole's), its text and whether its box has
     /// had the keyboard.
@@ -407,13 +410,28 @@ fn fitted(rect: Rect, params: &Value, section: &[Vec<[f64; 2]>], vals: &Vals) ->
     cam
 }
 
-/// The shared navigation, moving the sketch's camera: no orbit, nothing to pick. The model view
-/// keeps its own idea of where the pointer is.
-fn navigate(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, response: &egui::Response, cam: &mut Camera) {
+/// The shared navigation, moving the sketch's camera: no orbit, nothing to pick. Only the
+/// sketch's own input moves it: its drag under way, a press that began on it, else the pointer
+/// over it. egui forgets where a press began when any button is let go, so a drag of the sketch's
+/// goes on through another button's click, and has its own release frame. It keeps its own drag
+/// (`drag`), and the model view its drag and its idea of where the pointer is.
+fn navigate(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, response: &egui::Response, cam: &mut Camera, drag: &mut crate::navigation::ViewDrag) {
+    let shown = rect.intersect(ui.clip_rect());
+    let own = ui
+        .input(|i| {
+            (i.pointer.any_down() || i.pointer.any_released()).then(|| drag.active() || i.pointer.press_origin().is_some_and(|p| shown.contains(p)))
+        })
+        .unwrap_or_else(|| response.contains_pointer());
+    if !own {
+        *drag = Default::default();
+        return;
+    }
     let mouse = app.viewport.mouse;
+    drag.swap(app);
     crate::navigation::with_camera(app, cam, |app| {
         crate::navigation::handle(app, ui, rect, response, crate::navigation::NavCaps { orbit: false, pick: false });
     });
+    drag.swap(app);
     app.viewport.mouse = mouse;
 }
 
@@ -526,7 +544,8 @@ fn paint(
     let p = plate(params, face, vals).unwrap_or_default();
     let fill = t.accent.gamma_multiply(if face { 0.1 } else { 0.2 });
     painter.add(Shape::convex_polygon(screen(outline(&p)), fill, Stroke::new(1.5, t.accent)));
-    // Edge chamfers where they end on the face: the top one thin, the bottom one dashed.
+    // Edge chamfers where they end on the face: the far face's (the stored `top`, z = t), seen
+    // from outside the end, thin; the member side's (the stored `bottom`, z = 0) dashed.
     let thin = Stroke::new(0.8, t.accent);
     if let Some(q) = inset(&p, p.top) {
         painter.add(Shape::closed_line(screen(q), thin));
@@ -550,7 +569,8 @@ fn paint(
     }
     for (i, h) in all.iter().enumerate() {
         let Some(h) = h else { continue };
-        // Hole chamfers: the top one thin, the bottom one dashed.
+        // Hole chamfers: the far face's (`hole_top`), seen from outside the end, thin; the member
+        // side's (`hole_bottom`) dashed.
         if p.hole_top > 0.0 {
             painter.add(Shape::closed_line(screen(slot_outline(h, r + p.hole_top, slot)), thin));
         }
@@ -636,7 +656,7 @@ fn sketch(app: &mut SolveApp, ui: &mut egui::Ui, k: &mut EndPlate, size: Vec2) {
         }
     }
     if k.canvas.big.drag.is_none() {
-        navigate(app, ui, rect, &response, &mut cam);
+        navigate(app, ui, rect, &response, &mut cam, &mut k.canvas.big.nav);
         view = View::of(&cam, rect);
     }
     k.canvas.big.cam = Some(cam);
@@ -1012,8 +1032,9 @@ fn edge_profile(app: &SolveApp, ui: &mut egui::Ui, k: &EndPlate, vals: &Vals) {
     let e = (r * 2.2).max(30.0) + hm;
     let x = e + r + hm + 30.0;
     let s = ((f64::from(rect.width()) - 24.0) / x).min((f64::from(rect.height()) - 36.0) / th) as f32;
-    let (ox, oy) = (rect.left() + 12.0, rect.center().y + th as f32 * s / 2.0);
-    let at = |q: [f64; 2]| pos2(ox + q[0] as f32 * s, oy - q[1] as f32 * s);
+    // Top (the member side, z = 0) is drawn at the top, as the dialog lists it first.
+    let (ox, oy) = (rect.left() + 12.0, rect.center().y - th as f32 * s / 2.0);
+    let at = |q: [f64; 2]| pos2(ox + q[0] as f32 * s, oy + q[1] as f32 * s);
     let fill = t.accent.gamma_multiply(0.35);
     let edge = [[cb, 0.0], [0.0, cb], [0.0, th - ct], [ct, th], [e - r - ht, th], [e - r, th - ht], [e - r, hb], [e - r - hb, 0.0]];
     let beyond = [[e + r + hb, 0.0], [e + r, hb], [e + r, th - ht], [e + r + ht, th], [x, th], [x, 0.0]];
@@ -1022,12 +1043,13 @@ fn edge_profile(app: &SolveApp, ui: &mut egui::Ui, k: &EndPlate, vals: &Vals) {
         painter.add(Shape::convex_polygon(piece.into_iter().map(at).collect(), fill, Stroke::new(1.0, t.accent)));
     }
     let centre = at([e, 0.0]).x;
-    painter.extend(Shape::dashed_line(&[pos2(centre, at([0.0, th]).y - 6.0), pos2(centre, oy + 6.0)], Stroke::new(0.8, t.text_dim), 6.0, 3.0));
+    let (top, bottom) = (oy, at([0.0, th]).y);
+    painter.extend(Shape::dashed_line(&[pos2(centre, top - 6.0), pos2(centre, bottom + 6.0)], Stroke::new(0.8, t.text_dim), 6.0, 3.0));
     let font = FontId::proportional(t.font_micro);
-    let top = at([0.0, th]).y - 4.0;
-    painter.text(pos2(ox, top), egui::Align2::LEFT_BOTTOM, tr!(app, "ui.end_plate.profile_top"), font.clone(), t.text_dim);
-    let bottom = if k.face { tr!(app, "ui.end_plate.profile_bottom_plate") } else { tr!(app, "ui.end_plate.profile_bottom_beam") };
-    painter.text(pos2(ox, oy + 4.0), egui::Align2::LEFT_TOP, bottom, font.clone(), t.text_dim);
+    let top = top - 4.0;
+    let caption = if k.face { tr!(app, "ui.end_plate.profile_top_plate") } else { tr!(app, "ui.end_plate.profile_top_member") };
+    painter.text(pos2(ox, top), egui::Align2::LEFT_BOTTOM, caption, font.clone(), t.text_dim);
+    painter.text(pos2(ox, bottom + 4.0), egui::Align2::LEFT_TOP, tr!(app, "ui.end_plate.profile_bottom_outer"), font.clone(), t.text_dim);
     painter.text(pos2(centre, at([0.0, th / 2.0]).y), egui::Align2::CENTER_CENTER, tr!(app, "ui.end_plate.profile_hole"), font.clone(), t.text_dim);
     let thick = tr!(app, "ui.end_plate.profile_thick", t = &fmt(p.t));
     painter.text(pos2(rect.right() - 8.0, top), egui::Align2::RIGHT_BOTTOM, thick, font, t.text_dim);

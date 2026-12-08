@@ -3765,7 +3765,8 @@ fn keep_trim_covered(
     // trim seen past half the tolerance, or not sampled, is proved as with the setting on, so
     // every raise is still the proved one; a raise never lowers a tolerance either way.
     if k.uncertified() {
-        let seen = sampled_trim_gap(k, b, eu, held_curve(b, holder)?)?;
+        let seen =
+            crate::topology::edgeuse::p3::sampled_trim_gap(k, b, eu, held_curve(b, holder)?)?;
         if seen.is_some_and(|seen| 2.0 * seen <= tolerance) {
             return Ok(());
         }
@@ -3810,79 +3811,6 @@ fn keep_trim_covered(
         crate::topology::edge::set_tolerance(b, e, bound, true, true)?;
     }
     Ok(())
-}
-
-/// How many equal pieces of its edge's interval [`sampled_trim_gap`] samples a trim at.
-const TRIM_GAP_SAMPLES: u32 = 32;
-
-/// The most Newton steps [`sampled_trim_gap`] takes toward the edge curve's point nearest each
-/// sample.
-const TRIM_GAP_STEPS: usize = 6;
-
-/// Not upstream: the largest distance seen from the image of `trim` (a UV trim of `eu`, on its
-/// edge's parameter) on the surface of `eu`'s face to `eu`'s edge curve, at the ends of
-/// [`TRIM_GAP_SAMPLES`] equal pieces of the edge's interval: at each, the least distance from
-/// the trim's point to the curve's points that Newton steps from the same parameter reach within
-/// the interval (MEASURED, not a bound: at least the true distance at that sample, which each
-/// point of the curve bounds from above, and nothing between the samples). For
-/// [`keep_trim_covered`] with "Certify geometry" off. `None` without an edge, face, surface or
-/// curve, or where an evaluation fails.
-///
-/// # Errors
-///
-/// [`SolidError::NotFound`] for a dangling id; the kernel's unported and cancelled statuses.
-fn sampled_trim_gap(k: &Kernel, b: &Brep, eu: EdgeuseId, trim: &Curve) -> Result<Option<f64>> {
-    let (Some(e), Some(fu)) = (eu1::edge(b, eu)?, eu1::faceuse(b, eu)?) else {
-        return Ok(None);
-    };
-    let Some(f) = eu1::faceuse_face(b, fu)? else {
-        return Ok(None);
-    };
-    let rec = b.edge(e)?;
-    let (Some(curve), Some(surface)) = (rec.curve.as_ref(), b.face(f)?.surface.as_ref()) else {
-        return Ok(None);
-    };
-    // (evaluated without its owner, as the proof evaluates it: not trimmed to the face)
-    let mut surface = surface.clone_for_evaluation()?;
-    let _ = surface.set_owner(None::<ObjectRef>);
-    let ivl = rec.interval;
-    let trim_ivl = trim.natural_interval();
-    let mut most = 0.0_f64;
-    for i in 0..=TRIM_GAP_SAMPLES {
-        k.check_cancelled(OP)?;
-        let t = ivl.evaluate(f64::from(i) / f64::from(TRIM_GAP_SAMPLES));
-        let seen = (|| -> Result<f64> {
-            let w = trim.evaluate_point(k, trim_ivl.clamp_value(t))?;
-            let p = surface.evaluate_point(k, Point2::new(w.x, w.y))?;
-            let mut s = t;
-            let mut least = f64::INFINITY;
-            for _ in 0..TRIM_GAP_STEPS {
-                let d = curve.evaluate(k, s, 2, false, false)?;
-                let (Some(&c), Some(&c1), Some(&c2)) = (d.first(), d.get(1), d.get(2)) else {
-                    break;
-                };
-                let r = c - p;
-                least = least.min(r.length());
-                let slope = c1.dot(c1) + r.dot(c2);
-                if !(slope.is_finite() && slope > 0.0) {
-                    break;
-                }
-                let next = ivl.clamp_value(s - r.dot(c1) / slope);
-                if !next.is_finite() || next == s {
-                    break;
-                }
-                s = next;
-            }
-            Ok(least)
-        })();
-        match seen {
-            Ok(d) if d.is_finite() => most = most.max(d),
-            Err(err) if err.is_unported_or_cancelled() => return Err(err),
-            // (a distance not finite, or an evaluation that failed: not sampled)
-            Ok(_) | Err(_) => return Ok(None),
-        }
-    }
-    Ok(Some(most))
 }
 
 /// `sm_FindBestUVCurve`: of the candidate UV curves (`None` entries skipped) with their
@@ -4766,7 +4694,9 @@ mod tests {
             let Ok((Some(trim), _)) = eu1::uv_trim_curve(&b, eu) else {
                 continue;
             };
-            let seen = sampled_trim_gap(k, &b, eu, trim).unwrap().unwrap();
+            let seen = crate::topology::edgeuse::p3::sampled_trim_gap(k, &b, eu, trim)
+                .unwrap()
+                .unwrap();
             assert!(seen < 1e-9, "a box's own trim is on its edge: {seen:e}");
             seen_any = true;
         }

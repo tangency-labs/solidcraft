@@ -24,9 +24,9 @@
 //! solidcore's (`solidcraft_kernel::services::{face_pair, mid_joint, mid_sheet}`); this module chooses and
 //! sequences.
 
-use solidcore_record::brep::Loop as Bounds;
-use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::brep::Loop as Bounds;
 use solidcraft_kernel::services::face_pair::{
     CylinderFace, DraftedPlanes, OutwardPlane, axial_range_in, drafted_contact_offset, drafted_planes, drafted_thickness, drafted_thickness_gradient,
     facing_cylinders, facing_planes, inset, material_toward_axis, round_directions,
@@ -353,16 +353,15 @@ fn round_joints(body: &Body, q: &Query, pairs: &[Pair]) -> (Vec<Joint>, Vec<Roun
     let mut joints: Vec<Joint> = Vec::new();
     let mut ends: Vec<RoundEnd> = Vec::new();
     let tol = (body.size() * 1e-6).max(1e-6);
-    for e in 0..body.record().edges.len() {
-        let on = q.edge_faces(e);
-        let [fa, fb] = on.as_slice() else { continue };
-        let middle = q.edge_interval(e).and_then(|[t0, t1]| q.edge_at(e, 0.5 * (t0 + t1))).map(|(m, _)| m);
-        for (flat_face, round_face) in [(*fa, *fb), (*fb, *fa)] {
+    for &Between { faces: [fa, fb], middle, smooth } in &edges_between(body, q, pairs) {
+        // The kernel decides whether the two faces meet tangentially along the edge: asked
+        // already for every edge a joint is read on (`edges_between`), else for this one alone.
+        let is_tangent = || middle.is_some_and(|m| smooth.unwrap_or_else(|| smooth_all(body, &[m]).is_some_and(|s| s.first() == Some(&true))));
+        for (flat_face, round_face) in [(fa, fb), (fb, fa)] {
             for (fi, pf) in pairs.iter().enumerate().filter(|(_, p)| p.round.is_none() && p.faces.contains(&flat_face)) {
                 for (ri, pr) in pairs.iter().enumerate().filter(|(_, p)| p.faces.contains(&round_face)) {
                     let (Some(round), Wall::Round { axis_point, axis, inner, outer }) = (&pr.round, pr.wall) else { continue };
-                    // The kernel decides whether the two faces meet tangentially along the edge.
-                    let tangent = middle.is_some_and(|m| smooth_picks(body, &[m]).is_ok_and(|s| s.first() == Some(&true)));
+                    let tangent = is_tangent();
                     let radius = 0.5 * (inner + outer);
                     let met = plane_meets_cylinder(&pf.mid, axis_point, axis, radius);
                     let kind = match (&met, tangent) {
@@ -414,14 +413,12 @@ fn round_joints(body: &Body, q: &Query, pairs: &[Pair]) -> (Vec<Joint>, Vec<Roun
         if fa == fb {
             continue;
         }
-        for (ia, pa) in pairs.iter().enumerate().filter(|(_, p)| p.round.is_some() && p.faces.contains(fa)) {
-            for (ib, pb) in pairs.iter().enumerate().filter(|(_, p)| p.round.is_some() && p.faces.contains(fb)) {
+        for (ia, pa) in pairs.iter().enumerate().filter(|(_, p)| p.round.is_some() && p.faces.contains(&fa)) {
+            for (ib, pb) in pairs.iter().enumerate().filter(|(_, p)| p.round.is_some() && p.faces.contains(&fb)) {
                 if ia == ib || pa.faces.iter().any(|f| pb.faces.contains(f)) {
                     continue;
                 }
-                // The kernel decides whether the two faces meet tangentially along the edge.
-                let tangent = middle.is_some_and(|m| smooth_picks(body, &[m]).is_ok_and(|s| s.first() == Some(&true)));
-                let kind = if tangent {
+                let kind = if is_tangent() {
                     JointKind::Tangent
                 } else {
                     JointKind::Open("two round walls meet (the joint is a curve on both round sheets): not joined yet".to_string())
@@ -431,6 +428,84 @@ fn round_joints(body: &Body, q: &Query, pairs: &[Pair]) -> (Vec<Joint>, Vec<Roun
         }
     }
     (joints, ends)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`smooth_all`] has asked the kernel on this thread.
+    static SMOOTH_ASKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// An edge of the body between two faces, as [`round_joints`] reads a joint on it: its faces,
+/// the point halfway along it and, where it was asked, whether its faces meet tangentially there.
+#[derive(Clone, Copy)]
+struct Between {
+    faces: [usize; 2],
+    middle: Option<Vec3>,
+    smooth: Option<bool>,
+}
+
+/// The edges of `body` between two faces, in the body's order, with whether the faces meet
+/// tangentially at the middle of each edge a joint of `pairs` is read on ([`asks_tangent`]).
+/// [`smooth_picks`] takes the body's whole mesh and kernel form on every call, so those middles
+/// are asked in one call rather than one call each.
+///
+/// The answers are those of a call for each middle alone, bit for bit. The kernel resolves each
+/// pick to its edge on its own, against the same mesh and edge flags, and decides each edge's
+/// smoothness on its own, on its own budget of points: a pick's answer does not depend on the
+/// others. A call that fails fails for all its picks (a pick that is not finite or finds no
+/// edge, a mesh body, a cancel): then nothing is filled in, and [`round_joints`] asks each middle
+/// alone, as before. Only finite middles are asked together (one that is not is refused alone).
+fn edges_between(body: &Body, q: &Query, pairs: &[Pair]) -> Vec<Between> {
+    let mut between: Vec<Between> = (0..body.edge_count())
+        .filter_map(|e| {
+            let on = q.edge_faces(e);
+            let [fa, fb] = on.as_slice() else { return None };
+            let middle = q.edge_interval(e).and_then(|[t0, t1]| q.edge_at(e, 0.5 * (t0 + t1))).map(|(m, _)| m);
+            Some(Between { faces: [*fa, *fb], middle, smooth: None })
+        })
+        .collect();
+    let asked: Vec<(usize, Vec3)> =
+        between.iter().enumerate().filter_map(|(i, b)| b.middle.filter(|m| m.is_finite() && asks_tangent(pairs, b.faces)).map(|m| (i, m))).collect();
+    if asked.is_empty() {
+        return between;
+    }
+    let picks: Vec<Vec3> = asked.iter().map(|&(_, m)| m).collect();
+    if let Some(smooth) = smooth_all(body, &picks).filter(|s| s.len() == asked.len()) {
+        for (&(i, _), s) in asked.iter().zip(smooth) {
+            if let Some(b) = between.get_mut(i) {
+                b.smooth = Some(s);
+            }
+        }
+    }
+    between
+}
+
+/// Whether [`round_joints`] asks if the faces meet tangentially on an edge between `faces`: a
+/// flat pair holds one face and a round pair with a round wall the other, or two round pairs
+/// sharing no face hold one each.
+fn asks_tangent(pairs: &[Pair], [fa, fb]: [usize; 2]) -> bool {
+    let flat = |f: usize| pairs.iter().any(|p| p.round.is_none() && p.faces.contains(&f));
+    let round = |f: usize| pairs.iter().any(|p| p.round.is_some() && matches!(p.wall, Wall::Round { .. }) && p.faces.contains(&f));
+    let rounds = || {
+        fa != fb
+            && pairs.iter().enumerate().any(|(ia, pa)| {
+                pa.round.is_some()
+                    && pa.faces.contains(&fa)
+                    && pairs
+                        .iter()
+                        .enumerate()
+                        .any(|(ib, pb)| ia != ib && pb.round.is_some() && pb.faces.contains(&fb) && !pa.faces.iter().any(|f| pb.faces.contains(f)))
+            })
+    };
+    (flat(fa) && round(fb)) || (flat(fb) && round(fa)) || rounds()
+}
+
+/// [`smooth_picks`] for `picks`, `None` where the kernel refuses them.
+fn smooth_all(body: &Body, picks: &[Vec3]) -> Option<Vec<bool>> {
+    #[cfg(test)]
+    SMOOTH_ASKS.set(SMOOTH_ASKS.get() + 1);
+    smooth_picks(body, picks).ok()
 }
 
 /// Records the joint of `pairs` read on one edge. A joint read on several edges keeps the first
@@ -640,7 +715,7 @@ fn common_round(x: &[Region2], y: &[Region2], slack: f64, what: &str) -> Result<
     }
     let mut common = 0.0;
     for turns in [-1.0, 0.0, 1.0] {
-        let turned = solidcraft_feature_sheet_metal::Rigid2 { cos: 1.0, sin: 0.0, shift: Vec2::new(0.0, turns * std::f64::consts::TAU) };
+        let turned = solidcraft_feature_sheet_metal::Rigid2::shifted(Vec2::new(0.0, turns * std::f64::consts::TAU));
         let moved: Vec<Region2> = y.iter().map(|r| Region2 { outer: turned.loop2(&r.outer), holes: Vec::new() }).collect();
         let shared = planar_regions_boolean(x, &moved, BoolOp::Intersect, slack)
             .map_err(|e| DocError::Invalid(format!("midsurface: {what} compared round their axis: {e}")))?;
@@ -931,7 +1006,7 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
     // Every edge's exact points, read once, each with its edge: what the blocking test looks for
     // between two faces.
     let mut samples: Vec<([f64; 3], usize)> = Vec::new();
-    for e in 0..body.record().edges.len() {
+    for e in 0..body.edge_count() {
         let Some([t0, t1]) = q.edge_interval(e) else { continue };
         for k in 0..=8 {
             if let Some((p, _)) = q.edge_at(e, t0 + (t1 - t0) * (f64::from(k) / 8.0)) {
@@ -2670,7 +2745,7 @@ fn sheets_carried(body: &Body, pairs: &[Pair], build: &Build, carry: Carry) -> R
     let original: Vec<Vec<[f64; 3]>> = built.iter().map(|(_, s)| s.corners.clone()).collect();
     // For each pair of pairs that meet, whether each one's sheet was joined along some edge.
     let mut meets: Vec<(usize, usize, bool)> = Vec::new();
-    for e in 0..body.record().edges.len() {
+    for e in 0..body.edge_count() {
         let on = q.edge_faces(e);
         let [fa, fb] = on.as_slice() else { continue };
         let ends = q.edge_interval(e).and_then(|[t0, t1]| Some((q.edge_at(e, t0)?.0, q.edge_at(e, t1)?.0)));
@@ -3211,7 +3286,7 @@ pub fn surface_bodies(sheets: &[Sheet], sew: bool) -> Result<Vec<Body>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_record::{Loop2, Vec2};
+    use cad_values::{Loop2, Vec2};
     use solidcraft_kernel::extrude;
     use std::f64::consts::{FRAC_PI_2, PI};
 
@@ -5777,5 +5852,347 @@ mod tests {
         let bottom = face_at(&body, [10.0, 0.0, 20.0]).unwrap();
         let reason = a.leftovers.iter().find(|l| l.face == bottom).map(|l| l.reason.clone());
         assert!(matches!(reason, Some(Reason::Steep { draft, .. }) if (draft - 15.0).abs() < 1e-9), "{reason:?}");
+    }
+
+    // round_joints asks the kernel whether faces meet tangentially once for all the edges a joint is
+    // read on (#28137): the joints and the round ends are those of the old code, which asked once
+    // for every joint read on every edge, bit for bit; the asks are counted.
+
+    thread_local! {
+        /// How many times [`old_round_joints`] has asked the kernel on this thread.
+        static OLD_ASKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The old [`round_joints`], as it was but for counting its asks: the reference.
+    fn old_round_joints(body: &Body, q: &Query, pairs: &[Pair]) -> (Vec<Joint>, Vec<RoundEnd>) {
+        let mut joints: Vec<Joint> = Vec::new();
+        let mut ends: Vec<RoundEnd> = Vec::new();
+        let tol = (body.size() * 1e-6).max(1e-6);
+        for e in 0..body.edge_count() {
+            let on = q.edge_faces(e);
+            let [fa, fb] = on.as_slice() else { continue };
+            let middle = q.edge_interval(e).and_then(|[t0, t1]| q.edge_at(e, 0.5 * (t0 + t1))).map(|(m, _)| m);
+            for (flat_face, round_face) in [(*fa, *fb), (*fb, *fa)] {
+                for (fi, pf) in pairs.iter().enumerate().filter(|(_, p)| p.round.is_none() && p.faces.contains(&flat_face)) {
+                    for (ri, pr) in pairs.iter().enumerate().filter(|(_, p)| p.faces.contains(&round_face)) {
+                        let (Some(round), Wall::Round { axis_point, axis, inner, outer }) = (&pr.round, pr.wall) else { continue };
+                        // The kernel decides whether the two faces meet tangentially along the edge.
+                        let tangent = middle.is_some_and(|m| {
+                            OLD_ASKS.set(OLD_ASKS.get() + 1);
+                            smooth_picks(body, &[m]).is_ok_and(|s| s.first() == Some(&true))
+                        });
+                        let radius = 0.5 * (inner + outer);
+                        let met = plane_meets_cylinder(&pf.mid, axis_point, axis, radius);
+                        let kind = match (&met, tangent) {
+                            (_, true) => JointKind::Tangent,
+                            // A circle joint needs a wall that goes all the way round: `whole` says
+                            // only that its two faces cover the same part of it.
+                            (Ok(Some(PlaneCylinder::Ellipse { ellipse, square: true, .. })), false) if round.whole && round.full => {
+                                JointKind::Circle { centre: ellipse.centre, radius }
+                            }
+                            (Ok(Some(PlaneCylinder::Ellipse { square: true, .. })), false) if round.whole => JointKind::Open(
+                                "the round wall does not go all the way round its axis (the joint is an arc of a circle): not joined yet".to_string(),
+                            ),
+                            (Ok(Some(PlaneCylinder::Ellipse { square: true, .. })), false) => {
+                                JointKind::Open("the round wall is not built (see its pair's notes)".to_string())
+                            }
+                            (Ok(Some(PlaneCylinder::Ellipse { .. })), false) => JointKind::Open(
+                                "they meet at an angle, the flat wall across the round wall's axis at a slant (the joint is an ellipse): not joined yet".to_string(),
+                            ),
+                            (Ok(Some(PlaneCylinder::Lines(_))), false) => JointKind::Open(
+                                "they meet at an angle, the flat wall along the round wall's axis (the joint is a straight line on the round sheet): not joined yet".to_string(),
+                            ),
+                            (Ok(None), false) => JointKind::Open("they meet at an angle, and their halfway surfaces do not meet".to_string()),
+                            (Err(err), false) => JointKind::Open(format!("they meet at an angle, and where their halfway surfaces meet could not be read: {err}")),
+                        };
+                        // The sheet face's edge on the flat wall is an end of the round sheet: carried
+                        // along the axis to the flat wall's halfway plane.
+                        if let (JointKind::Circle { .. }, Some(m)) = (&kind, middle)
+                            && round_face == round.sheet_face
+                        {
+                            let distance = along_axis_to_plane(&pf.mid, array(m), axis).ok().flatten();
+                            let at = onto_cylinder(axis_point, axis, radius, array(m)).ok();
+                            // One end per flat wall: two flat pairs sharing the face on this edge (a
+                            // plate stepped underneath) each keep theirs, and the build carries the
+                            // end only to the one its sheet is joined to.
+                            if let (Some(distance), Some(at)) = (distance, at)
+                                && distance.abs() > tol
+                                && !ends.iter().any(|x| x.round == ri && x.flat == fi && near(x.at, at, tol * 100.0))
+                            {
+                                ends.push(RoundEnd { round: ri, flat: fi, at, distance: distance.abs() });
+                            }
+                        }
+                        record(&mut joints, [fi, ri], kind);
+                    }
+                }
+            }
+            // Two round walls meeting on this edge (a branch pipe on a tube): not joined yet, and
+            // said so, each two walls once (the lower index first). Pairs sharing a face are one wall
+            // split along it (a tube's outside cut in two by a ring), not two walls meeting.
+            if fa == fb {
+                continue;
+            }
+            for (ia, pa) in pairs.iter().enumerate().filter(|(_, p)| p.round.is_some() && p.faces.contains(fa)) {
+                for (ib, pb) in pairs.iter().enumerate().filter(|(_, p)| p.round.is_some() && p.faces.contains(fb)) {
+                    if ia == ib || pa.faces.iter().any(|f| pb.faces.contains(f)) {
+                        continue;
+                    }
+                    // The kernel decides whether the two faces meet tangentially along the edge.
+                    let tangent = middle.is_some_and(|m| {
+                        OLD_ASKS.set(OLD_ASKS.get() + 1);
+                        smooth_picks(body, &[m]).is_ok_and(|s| s.first() == Some(&true))
+                    });
+                    let kind = if tangent {
+                        JointKind::Tangent
+                    } else {
+                        JointKind::Open("two round walls meet (the joint is a curve on both round sheets): not joined yet".to_string())
+                    };
+                    record(&mut joints, [ia.min(ib), ia.max(ib)], kind);
+                }
+            }
+        }
+        (joints, ends)
+    }
+
+    /// A disc of radius `r` about `o` from `z0` to `z1`.
+    fn disc_at(o: Vec2, r: f64, z0: f64, z1: f64) -> Body {
+        extrude(&Plane::XY, &[Region2 { outer: Loop2::circle(o, r), holes: vec![] }], z0, z1).unwrap().pop().unwrap()
+    }
+
+    /// A tube of radii `inner` and `outer` about `o` from `z0` to `z1`.
+    fn tube_at(o: Vec2, inner: f64, outer: f64, z0: f64, z1: f64) -> Body {
+        let ring = Region2 { outer: Loop2::circle(o, outer), holes: vec![Loop2::circle(o, inner)] };
+        extrude(&Plane::XY, &[ring], z0, z1).unwrap().pop().unwrap()
+    }
+
+    /// A plate 4 thick (z 0..4) from `lo` to `hi` and a tube of radii 8 and 10 standing on it at each
+    /// of `centres` up to z = 40, its bore of radius 8 running on through the plate.
+    fn tubes_on_plate(lo: [f64; 2], hi: [f64; 2], centres: &[Vec2]) -> Body {
+        let mut part = cuboid([lo[0], lo[1], 0.0], [hi[0], hi[1], 4.0]);
+        for &o in centres {
+            part = union(&part, &tube_at(o, 8.0, 10.0, 2.0, 40.0));
+        }
+        for &o in centres {
+            part = cut(&part, &disc_at(o, 8.0, -1.0, 41.0));
+        }
+        part
+    }
+
+    /// `k` by `k` tubes 30 apart on a plate 30 `k` square.
+    fn grid(k: usize) -> Body {
+        let half = 15.0 * k as f64;
+        let centres: Vec<Vec2> = (0..k * k).map(|i| Vec2::new(30.0 * (i % k) as f64 + 15.0 - half, 30.0 * (i / k) as f64 + 15.0 - half)).collect();
+        tubes_on_plate([-half, -half], [half, half], &centres)
+    }
+
+    /// A tube of radii 8 and 10 along z (z 0..40) and a branch of radii 3 and 5 along x at z = 20:
+    /// two round walls meeting.
+    fn branch_on_tube() -> Body {
+        let branch_axis = Vec3::new(1.0, 0.0, 0.0);
+        let outer = solidcraft_kernel::cylinder(Vec3::new(8.5, 0.0, 20.0), branch_axis, 5.0, 21.5).unwrap();
+        let inner = solidcraft_kernel::cylinder(Vec3::new(0.0, 0.0, 20.0), branch_axis, 3.0, 31.0).unwrap();
+        cut(&union(&tube(8.0, 10.0, 0.0, 40.0), &outer), &inner)
+    }
+
+    /// A fixed-seed generator (xorshift64*): the same inputs on every run.
+    struct Rng(u64);
+
+    impl Rng {
+        fn step(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+
+        /// A number in `0..n` (`n` > 0).
+        fn below(&mut self, n: usize) -> usize {
+            (self.step() % n as u64) as usize
+        }
+
+        /// A number in `[-1, 1)`.
+        fn signed(&mut self) -> f64 {
+            (self.step() >> 11) as f64 / (1u64 << 52) as f64 - 1.0
+        }
+    }
+
+    /// One to three tubes on a plate 90 x 60, each in a cell of its own, moved about in it.
+    fn random_tubes(rng: &mut Rng) -> Body {
+        let cells = [Vec2::new(-30.0, -15.0), Vec2::new(0.0, -15.0), Vec2::new(30.0, -15.0), Vec2::new(-30.0, 15.0), Vec2::new(0.0, 15.0)];
+        let count = 1 + rng.below(3);
+        let first = rng.below(cells.len());
+        let centres: Vec<Vec2> = (0..count)
+            .map(|i| {
+                let c = cells[(first + 2 * i) % cells.len()];
+                Vec2::new(c.x + 2.0 * rng.signed(), c.y + 2.0 * rng.signed())
+            })
+            .collect();
+        tubes_on_plate([-45.0, -30.0], [45.0, 30.0], &centres)
+    }
+
+    /// The pairs as read, and read otherwise: reversed, shuffled, some left out, each twice, none,
+    /// and hostile (a round pair read as flat, a flat one as round, a round pair with a flat wall,
+    /// faces swapped, a face past the body's).
+    fn readings(pairs: &[Pair], rng: &mut Rng) -> Vec<Vec<Pair>> {
+        let mut out = vec![pairs.to_vec(), pairs.iter().rev().cloned().collect(), Vec::new()];
+        let mut shuffled = pairs.to_vec();
+        for i in (1..shuffled.len()).rev() {
+            shuffled.swap(i, rng.below(i + 1));
+        }
+        out.push(shuffled);
+        for _ in 0..3 {
+            out.push(pairs.iter().filter(|_| rng.below(2) == 0).cloned().collect());
+        }
+        out.push(pairs.iter().chain(pairs).cloned().collect());
+        let flat_wall = pairs.iter().find(|p| p.round.is_none()).map(|p| p.wall);
+        let round_pair = pairs.iter().find(|p| p.round.is_some()).cloned();
+        for _ in 0..3 {
+            let mut odd = pairs.to_vec();
+            for p in &mut odd {
+                match rng.below(6) {
+                    0 => p.round = None,
+                    1 => p.faces.swap(0, 1),
+                    2 => p.faces = [usize::MAX, p.faces[0]],
+                    3 => {
+                        if let Some(w) = flat_wall {
+                            p.wall = w;
+                        }
+                    }
+                    4 => {
+                        if let Some(r) = &round_pair {
+                            p.round = r.round.clone();
+                            p.wall = r.wall;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out.push(odd);
+        }
+        out
+    }
+
+    type JointKey = ([usize; 2], String, Vec<u64>);
+
+    /// The joints, their numbers as bits.
+    fn joint_keys(joints: &[Joint]) -> Vec<JointKey> {
+        joints
+            .iter()
+            .map(|j| match &j.kind {
+                JointKind::Circle { centre, radius } => {
+                    (j.pairs, "circle".to_string(), vec![centre[0].to_bits(), centre[1].to_bits(), centre[2].to_bits(), radius.to_bits()])
+                }
+                JointKind::Tangent => (j.pairs, "tangent".to_string(), Vec::new()),
+                JointKind::Open(why) => (j.pairs, format!("open: {why}"), Vec::new()),
+            })
+            .collect()
+    }
+
+    /// The round ends, their numbers as bits.
+    fn end_keys(ends: &[RoundEnd]) -> Vec<(usize, usize, [u64; 3], u64)> {
+        ends.iter().map(|x| (x.round, x.flat, x.at.map(f64::to_bits), x.distance.to_bits())).collect()
+    }
+
+    /// Runs the old code and the new on `pairs` of `body`, checks they agree bit for bit, and gives
+    /// how many times each asked the kernel.
+    fn agree(body: &Body, pairs: &[Pair]) -> (usize, usize) {
+        let q = Query::new(body.record());
+        OLD_ASKS.set(0);
+        let (old_joints, old_ends) = old_round_joints(body, &q, pairs);
+        let before = OLD_ASKS.get();
+        SMOOTH_ASKS.set(0);
+        let (joints, ends) = round_joints(body, &q, pairs);
+        let after = SMOOTH_ASKS.get();
+        assert_eq!(joint_keys(&joints), joint_keys(&old_joints));
+        assert_eq!(format!("{joints:?}"), format!("{old_joints:?}"));
+        assert_eq!(end_keys(&ends), end_keys(&old_ends));
+        (before, after)
+    }
+
+    #[test]
+    fn joints_and_round_ends_match_the_old_code_on_every_reading_of_the_pairs() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut parts = vec![tube_on_plate(), tube_on_stepped_plate(Vec2::new(0.0, 0.0)), tube_on_stepped_plate(Vec2::new(60.0, 0.0))];
+        parts.extend([leg_bend_leg(), branch_on_tube()]);
+        for _ in 0..3 {
+            parts.push(random_tubes(&mut rng));
+        }
+        let (mut circles, mut tangents, mut rounds_meeting) = (0, 0, 0);
+        for part in &parts {
+            let pairs = analyze(part, &opts(5.0)).unwrap().pairs;
+            let q = Query::new(part.record());
+            for j in round_joints(part, &q, &pairs).0 {
+                match &j.kind {
+                    JointKind::Circle { .. } => circles += 1,
+                    JointKind::Tangent => tangents += 1,
+                    JointKind::Open(why) if why.contains("two round walls meet") => rounds_meeting += 1,
+                    JointKind::Open(_) => {}
+                }
+            }
+            for reading in readings(&pairs, &mut rng) {
+                let (before, after) = agree(part, &reading);
+                // One ask where the old code asked at all, and none where it did not: the edges
+                // asked together are exactly those it asked about.
+                assert_eq!(after, usize::from(before > 0), "{before} asks before");
+            }
+        }
+        // Every kind of joint the kernel's answer decides was read.
+        assert!(circles > 0 && tangents > 0 && rounds_meeting > 0, "{circles} {tangents} {rounds_meeting}");
+    }
+
+    #[test]
+    fn nothing_is_asked_where_no_joint_is_read() {
+        let part = tube_on_plate();
+        assert_eq!(agree(&part, &[]), (0, 0));
+        let plate = cuboid([0.0, 0.0, 0.0], [40.0, 30.0, 3.0]);
+        let pairs = analyze(&plate, &opts(5.0)).unwrap().pairs;
+        assert_eq!(agree(&plate, &pairs), (0, 0));
+    }
+
+    #[test]
+    fn the_kernel_is_asked_once_for_all_the_edges_of_many_tubes() {
+        // Four tubes on a plate: each tube's foot and its bore's mouth under the plate are edges
+        // between the plate's flat pair and the tube's round pair. The old code asked for each of
+        // them, the body's whole mesh and kernel form taken each time; now once for all.
+        let part = grid(2);
+        let pairs = analyze(&part, &opts(5.0)).unwrap().pairs;
+        let (before, after) = agree(&part, &pairs);
+        assert!(before >= 8, "{before}");
+        assert_eq!(after, 1);
+    }
+
+    #[test]
+    #[ignore = "bench: cargo test -p solidcraft-doc --lib midsurface::tests::bench_round_joints_asks -- --ignored --nocapture"]
+    fn bench_round_joints_asks() {
+        let scenarios: Vec<(&str, Body)> = vec![
+            ("tube on plate", tube_on_plate()),
+            ("tube on stepped plate", tube_on_stepped_plate(Vec2::new(0.0, 0.0))),
+            ("branch on tube", branch_on_tube()),
+            ("2 x 2 tubes", grid(2)),
+            ("3 x 3 tubes", grid(3)),
+            ("4 x 4 tubes", grid(4)),
+        ];
+        println!("| Scenario | Before | After | Speedup |");
+        println!("|---|---|---|---|");
+        let mut times = Vec::new();
+        for (name, part) in &scenarios {
+            let pairs = analyze(part, &opts(5.0)).unwrap().pairs;
+            let q = Query::new(part.record());
+            let start = std::time::Instant::now();
+            let _ = old_round_joints(part, &q, &pairs);
+            let old_time = start.elapsed();
+            let start = std::time::Instant::now();
+            let _ = round_joints(part, &q, &pairs);
+            let new_time = start.elapsed();
+            let (before, after) = agree(part, &pairs);
+            println!("| {name} (kernel asks) | {before} | {after} | {:.1}x |", before as f64 / after.max(1) as f64);
+            times.push((name, old_time, new_time));
+        }
+        println!();
+        println!("| Scenario | Before (ms) | After (ms) |");
+        println!("|---|---|---|");
+        for (name, old_time, new_time) in times {
+            println!("| {name} | {:.1} | {:.1} |", old_time.as_secs_f64() * 1e3, new_time.as_secs_f64() * 1e3);
+        }
     }
 }

@@ -7,7 +7,7 @@
 use solidcraft_derive::json;
 use std::f64::consts::{FRAC_PI_2, PI, SQRT_2};
 
-use solidcore_record::{Region2, Seg2, Vec3};
+use cad_values::{Region2, Seg2, Vec3};
 use solidcraft_doc::sheet::{BendReliefShape, ReliefShape};
 use solidcraft_doc::{ConvertRule, SheetFaces, SurfaceConversion, convert_surfaces};
 use solidcraft_geom::Aabb3;
@@ -416,11 +416,11 @@ fn notched_tray_flat(l: f64, w: f64, h: f64) -> f64 {
 
 /// The centers of the flat's round reliefs of radius `r`: its arcs of that radius, one center
 /// for each.
-fn relief_centers(c: &SurfaceConversion, r: f64) -> Vec<solidcore_record::Vec2> {
-    let mut centers: Vec<solidcore_record::Vec2> = Vec::new();
+fn relief_centers(c: &SurfaceConversion, r: f64) -> Vec<cad_values::Vec2> {
+    let mut centers: Vec<cad_values::Vec2> = Vec::new();
     for region in c.flat().unwrap_or_else(|e| panic!("{e}")) {
         for seg in std::iter::once(&region.outer).chain(&region.holes).flat_map(|l| &l.segs) {
-            if let solidcore_record::Seg2::Arc { center, radius, .. } = *seg
+            if let cad_values::Seg2::Arc { center, radius, .. } = *seg
                 && (radius - r).abs() < 1e-6
                 && !centers.iter().any(|q| q.dist(center) < 1e-6)
             {

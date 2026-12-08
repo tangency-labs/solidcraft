@@ -176,7 +176,7 @@ pub(crate) fn label_of(id: &str) -> Option<String> {
 pub(crate) fn item(app: &SolveApp, id: &str) -> Option<Item> {
     match id {
         "repeat" => Some(match &app.last_command {
-            Some((_, label)) => act("ui.repeat", &format!("Repeat {label}"), "redo"),
+            Some((_, label)) => act("ui.repeat", &format!("Repeat {label}"), "redo").on(app.repeat_refusal().is_none()),
             None => act("ui.repeat", "Repeat", "redo").on(false),
         }),
         "delete" => Some(act("ui.delete", "Delete", "delete").key("Del").on(app.session.has_selection())),
@@ -486,6 +486,10 @@ fn track(app: &mut SolveApp, ctx: &egui::Context) {
     if pressed {
         app.gesture.used = false;
         app.gesture.press = (app.gesture.wheel.is_none() && app.viewport.mouse.is_some()).then_some(pos);
+    }
+    // A press on a free part turns the part (`occurrence_rotate`): no ring for it.
+    if crate::occurrence_rotate::holds(app) {
+        app.gesture.press = None;
     }
     // Held and moved far enough: the ring opens where the button went down, whatever the pointer
     // carries (a tool or a dialog in progress included).
@@ -1281,7 +1285,7 @@ mod tests {
     }
 
     /// A design with a selected flat face, on a ring holding `tools`, the first at the top (#12406).
-    fn view_ring(tools: [&str; 2]) -> (crate::scenario::Harness, solidcore_record::Vec3) {
+    fn view_ring(tools: [&str; 2]) -> (crate::scenario::Harness, cad_values::Vec3) {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         h.app.run("solid.cylinder", serde_json::json!({"diameter": 30, "height": 20})).unwrap();

@@ -51,7 +51,7 @@ fn a_context_error_offers_no_create_issue_button_10181() {
     h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Body1"})).unwrap();
     h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
     h.settle();
-    h.app.session.selection = vec![Sel::Face { body: "Body1".into(), index: 5, point: solidcore_record::Vec3::new(20.0, 15.0, 20.0) }];
+    h.app.session.selection = vec![Sel::Face { body: "Body1".into(), index: 5, point: cad_values::Vec3::new(20.0, 15.0, 20.0) }];
     h.app.start("sketch.project");
     h.frames(4);
     assert!(h.app.dialog.as_ref().is_some_and(|d| matches!(d.kind, Kind::SketchProject { .. })), "the Project panel opens for the live sketch");
@@ -293,18 +293,18 @@ fn intersect_dialog_filters_geometry_or_whole_bodies_and_controls_projection_lin
         apply_commands(&h.app, d).unwrap(),
         vec![(
             "sketch.intersect".into(),
-            json!({"strict_occurrence_references":false,"refs":[{"body":"Post"}],"projection_link":false,"construction":false})
+            json!({"strict_occurrence_references":true,"refs":[{"body":"Post","path":[]}],"projection_link":false,"construction":false})
         )]
     );
     // A model edge is cut with the plane too (#10484).
     let d = h.app.dialog.as_mut().unwrap();
-    d.inputs[0].items = vec![Sel::Edge { body: "Post".into(), index: 0, point: solidcore_record::Vec3::new(0.0, 0.0, 10.0) }];
+    d.inputs[0].items = vec![Sel::Edge { body: "Post".into(), index: 0, point: cad_values::Vec3::new(0.0, 0.0, 10.0) }];
     let cmds = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(
         cmds,
         vec![(
             "sketch.intersect".into(),
-            json!({"strict_occurrence_references":false,"refs":[{"edge":[0.0,0.0,10.0],"body":"Post"}],"projection_link":false,"construction":false})
+            json!({"strict_occurrence_references":true,"refs":[{"edge":[0.0,0.0,10.0],"body":"Post","path":[]}],"projection_link":false,"construction":false})
         )]
     );
 }
@@ -335,7 +335,7 @@ fn intersect_dialog_takes_a_line_of_another_sketch() {
         cmds,
         vec![(
             "sketch.intersect".into(),
-            json!({"strict_occurrence_references":false,"refs":[{"sketch":rectangle,"curve":id}],"projection_link":true,"construction":false})
+            json!({"strict_occurrence_references":true,"refs":[{"sketch":rectangle,"curve":id,"path":[]}],"projection_link":true,"construction":false})
         )]
     );
     h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
@@ -346,7 +346,7 @@ fn intersect_dialog_takes_a_line_of_another_sketch() {
     let link = &sk.sketch.links[0].id;
     let at: Vec<_> = sk.sketch.link_points(link).iter().filter_map(|p| sk.sketch.point(*p)).map(|p| sk.plane.to_world(p)).collect();
     assert_eq!(at.len(), 1, "{at:?}");
-    assert!(at[0].dist(solidcore_record::Vec3::new(20.0, 0.0, 0.0)) < 1e-6, "{at:?}");
+    assert!(at[0].dist(cad_values::Vec3::new(20.0, 0.0, 0.0)) < 1e-6, "{at:?}");
 }
 
 /// A Project of an edge and a vertex beside it names both in the status line: the curve, and
@@ -362,8 +362,8 @@ fn project_status_names_a_lone_point_beside_a_curve() {
     {
         let d = h.app.dialog.as_mut().expect("Project opens its dialog");
         d.inputs[0].items = vec![
-            Sel::Edge { body: "Post".into(), index: 0, point: solidcore_record::Vec3::new(20.0, 0.0, 20.0) },
-            Sel::Vertex { body: "Post".into(), point: solidcore_record::Vec3::new(40.0, 30.0, 20.0) },
+            Sel::Edge { body: "Post".into(), index: 0, point: cad_values::Vec3::new(20.0, 0.0, 20.0) },
+            Sel::Vertex { body: "Post".into(), point: cad_values::Vec3::new(40.0, 30.0, 20.0) },
         ];
     }
     h.app.status = None;
@@ -408,7 +408,7 @@ fn project_dialog_keeps_geometry_targets_and_can_project_whole_bodies_unlinked()
         apply_commands(&h.app, d).unwrap(),
         vec![(
             "sketch.project".into(),
-            json!({"strict_occurrence_references":false,"refs":[{"body":"Plate"}],"projection_link":false,"construction":false})
+            json!({"strict_occurrence_references":true,"refs":[{"body":"Plate","path":[]}],"projection_link":false,"construction":false})
         )]
     );
     h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
@@ -448,7 +448,7 @@ fn project_dialog_takes_a_point_of_another_sketch_13246() {
         cmds,
         vec![(
             "sketch.project".into(),
-            json!({"strict_occurrence_references":false,"refs":[{"sketch":first,"point":"pt"}],"projection_link":true,"construction":false})
+            json!({"strict_occurrence_references":true,"refs":[{"sketch":first,"point":"pt","path":[]}],"projection_link":true,"construction":false})
         )]
     );
     h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
@@ -515,7 +515,7 @@ fn project_dialog_takes_a_construction_point() {
         apply_commands(&h.app, d).unwrap(),
         vec![(
             "sketch.project".into(),
-            json!({"strict_occurrence_references":false,"refs":[{"point":"Point1"}],"projection_link":true,"construction":false})
+            json!({"strict_occurrence_references":true,"refs":[{"point":"Point1"}],"projection_link":true,"construction":false})
         )]
     );
     h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
@@ -828,6 +828,36 @@ fn sketch_pattern_dialog_preserves_expression_text_when_applying_and_editing() {
     }
 }
 
+#[test]
+fn a_driven_pattern_spacing_shows_its_value_and_takes_a_new_quantity() {
+    let mut h = fixture();
+    let created = |r: &serde_json::Value| r["created"]["curves"][0].as_str().unwrap().to_string();
+    let circle = created(&h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 2})).unwrap());
+    h.app.run("sketch.constraint.fix", json!({"entity": circle, "fixed": true})).unwrap();
+    let made = h.app.run("sketch.pattern.rectangular", json!({"entities": [circle], "count": 4, "spacing": 10, "dir": [1, 0]})).unwrap();
+    let (pattern, k) = (made["pattern"].as_str().unwrap().to_string(), made["dimensions"][0].as_str().unwrap().to_string());
+    // A line between the seed and the first copy, made equal to a 12 mm line, sets the spacing.
+    let bridge = created(&h.app.run("sketch.line", json!({"points": [[0, 0], [10, 0]], "construction": true})).unwrap());
+    let line = created(&h.app.run("sketch.line", json!({"points": [[0, -10], [12, -10]]})).unwrap());
+    h.app.run("sketch.constraint.horizontal", json!({"line": line})).unwrap();
+    h.app.run("sketch.constraint.fix", json!({"entity": format!("{line}.start"), "fixed": true})).unwrap();
+    h.app.run("sketch.dimension", json!({"entities": [line], "type": "length", "value": 12})).unwrap();
+    h.app.run("sketch.toggle_driven", json!({"constraint": k, "driven": true})).unwrap();
+    h.app.run("sketch.constraint.equal", json!({"a": bridge, "b": line})).unwrap();
+    assert!(crate::sketch_modify_ui::edit_pattern(&mut h.app, &pattern));
+    let mut d = h.app.dialog.take().unwrap();
+    let Kind::SketchModify(Mod::PatternRect { count, spacing, .. }) = &mut d.kind else { panic!("expected a sketch pattern dialog") };
+    assert_eq!(spacing, "12 mm");
+    *count = "5".into();
+    let cmds = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(cmds[0].1["pattern"], pattern.as_str());
+    h.app.run(&cmds[0].0, cmds[0].1.clone()).unwrap();
+    let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    assert_eq!(sk.patterns.iter().find(|p| p.id == pattern).map(|p| p.instances.len()), Some(4));
+    let driven = sk.constraints.iter().find(|c| c.id == k).unwrap();
+    assert!(driven.driven && driven.kind.value().is_some_and(|v| (v - 12.0).abs() < 1e-6), "{driven:?}");
+}
+
 /// Transform scales, turns and moves what is picked as one, by handles on its box or by the
 /// window's numbers, and OK applies it in a single step.
 #[test]
@@ -917,7 +947,7 @@ fn transform_scales_about_a_picked_center() {
     h.settle();
     let (ids, corner) = {
         let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
-        let corner = sk.points.iter().find(|p| p.id != "origin" && p.pos.dist(solidcore_record::Vec2::new(10.0, 10.0)) < 1e-9).unwrap().id.clone();
+        let corner = sk.points.iter().find(|p| p.id != "origin" && p.pos.dist(cad_values::Vec2::new(10.0, 10.0)) < 1e-9).unwrap().id.clone();
         (sk.curves.iter().map(|c| c.id.clone()).collect::<Vec<_>>(), corner)
     };
     let mut d = Dialog::for_command(&h.app, "sketch.transform").unwrap();
@@ -964,7 +994,7 @@ fn transform_turns_only_the_rectangle_clicked_inside_not_the_one_inside_it() {
     h.app.run("sketch.rectangle.two_point", json!({"p0":[20,15],"p1":[30,25]})).unwrap();
     h.step(&json!({"call": "ui.view", "params": {"view": "top"}})).unwrap();
     h.settle();
-    let corners = |h: &Harness, lines: &[&str]| -> Vec<solidcore_record::Vec2> {
+    let corners = |h: &Harness, lines: &[&str]| -> Vec<cad_values::Vec2> {
         let state = h.app.session.world_state().unwrap();
         let sk = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
         lines.iter().map(|l| sk.point(sk.resolve_point(&format!("{l}.start")).unwrap()).unwrap()).collect()
@@ -1223,87 +1253,64 @@ fn project_box_beside_the_model_still_takes_curves_of_other_sketches_14927() {
 }
 
 /// Dialog previews and deferred submissions carry the same explicit policy and displayed path.
-/// Execute their JSON directly on the engine to prove it does not need UI session state.
+/// The dialog's commands take the strict occurrence policy and the displayed copy's path;
+/// executing their JSON directly on the engine proves it does not need UI session state.
 #[test]
 fn projection_dialog_preview_and_apply_keep_explicit_policy_and_displayed_copy() {
-    for enhanced in [false, true] {
-        for command in ["sketch.project", "sketch.intersect"] {
-            let mut h = Harness::new();
-            h.app.ui.project_link_tools = enhanced;
-            let a1 = h.app.run("component.create", json!({"name":"A"})).unwrap()["occurrence"].as_u64().unwrap();
-            let source =
-                h.app.run("sketch.create", json!({"plane":if command == "sketch.intersect" {"XZ"} else {"XY"}})).unwrap()["sketch"].as_u64().unwrap();
-            h.app.run("sketch.line", json!({"points":[[2,-5],[2,5]],"ids":["source"]})).unwrap();
-            h.app.run("sketch.finish", json!({})).unwrap();
-            let a2 = h.app.run("occurrence.copy", json!({"occurrence":a1})).unwrap()["occurrence"].as_u64().unwrap();
-            h.app.run("occurrence.move", json!({"occurrence":a2,"translate":[50,0,0]})).unwrap();
-            h.app.run("component.activate", json!({"component":0})).unwrap();
-            h.app.run("component.create", json!({"name":"B"})).unwrap();
-            let receiver = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
-            let mut d = Dialog::for_command(&h.app, command).unwrap();
-            d.inputs[0].items = vec![Sel::ExternalSketchCurve { sketch: source, id: "source".into() }];
-            let commands = apply_commands(&h.app, &d).unwrap();
-            assert_eq!(preview_commands(&h.app, &d).unwrap(), commands);
-            assert_eq!(commands.len(), 1);
-            assert_eq!(commands[0].0, command);
-            assert_eq!(commands[0].1["strict_occurrence_references"], enhanced);
-            if enhanced {
-                assert_eq!(commands[0].1["refs"][0]["path"], json!([a1]));
-            } else {
-                assert!(commands[0].1["refs"][0].get("path").is_none());
-            }
-            let reply = h.app.session.execute(&commands[0].0, &commands[0].1).unwrap();
-            let link = reply["links"][0]["link"].as_str().unwrap();
-            let expected = enhanced.then_some(vec![a1]);
-            assert_eq!(h.app.session.doc.sketch(receiver).unwrap().link(link).unwrap().placement.as_ref().map(|p| p.source.clone()), expected);
-            h.app.run("sketch.finish", json!({})).unwrap();
-            let mut reopened = solidcraft_engine::Session::default();
-            reopened.doc = solidcraft_engine::doc::format::read(&h.app.session.doc.to_json()).unwrap().into();
-            reopened.refresh();
-            let st = reopened.model.state();
-            let stored = st.sketch(receiver).unwrap().sketch.link(link).unwrap();
-            assert_eq!(stored.placement.as_ref().map(|p| p.source.clone()), expected);
-            assert!(!stored.lost);
-        }
+    for command in ["sketch.project", "sketch.intersect"] {
+        let mut h = Harness::new();
+        let a1 = h.app.run("component.create", json!({"name":"A"})).unwrap()["occurrence"].as_u64().unwrap();
+        let source =
+            h.app.run("sketch.create", json!({"plane":if command == "sketch.intersect" {"XZ"} else {"XY"}})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.line", json!({"points":[[2,-5],[2,5]],"ids":["source"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let a2 = h.app.run("occurrence.copy", json!({"occurrence":a1})).unwrap()["occurrence"].as_u64().unwrap();
+        h.app.run("occurrence.move", json!({"occurrence":a2,"translate":[50,0,0]})).unwrap();
+        h.app.run("component.activate", json!({"component":0})).unwrap();
+        h.app.run("component.create", json!({"name":"B"})).unwrap();
+        let receiver = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        let mut d = Dialog::for_command(&h.app, command).unwrap();
+        d.inputs[0].items = vec![Sel::ExternalSketchCurve { sketch: source, id: "source".into() }];
+        let commands = apply_commands(&h.app, &d).unwrap();
+        assert_eq!(preview_commands(&h.app, &d).unwrap(), commands);
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].0, command);
+        assert_eq!(commands[0].1["strict_occurrence_references"], true);
+        assert_eq!(commands[0].1["refs"][0]["path"], json!([a1]));
+        let reply = h.app.session.execute(&commands[0].0, &commands[0].1).unwrap();
+        let link = reply["links"][0]["link"].as_str().unwrap();
+        let expected = Some(vec![a1]);
+        assert_eq!(h.app.session.doc.sketch(receiver).unwrap().link(link).unwrap().placement.as_ref().map(|p| p.source.clone()), expected);
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let mut reopened = solidcraft_engine::Session::default();
+        reopened.doc = solidcraft_engine::doc::format::read(&h.app.session.doc.to_json()).unwrap().into();
+        reopened.refresh();
+        let st = reopened.model.state();
+        let stored = st.sketch(receiver).unwrap().sketch.link(link).unwrap();
+        assert_eq!(stored.placement.as_ref().map(|p| p.source.clone()), expected);
+        assert!(!stored.lost);
     }
 }
 
-/// Project owns this opt-in; neither saving preferences nor an older preference enables it.
+/// The projection workflow has no option any more: the removed control key is accepted and
+/// ignored, the checkbox handle is gone, and no preference exports or enables anything.
 #[test]
-fn project_link_tools_are_a_session_option_in_the_project_panel() {
+fn project_link_tools_control_key_is_gone() {
     let mut h = fixture();
-    assert!(!h.app.ui.project_link_tools);
     let before = h.app.session.doc.to_json();
+    assert_eq!(h.call("ui.set", json!({"projectLinkTools":true}))["ok"], true, "an unknown UI key is accepted");
+    assert_eq!(h.call("ui.set", json!({"projectLinkTools":"yes"}))["ok"], true, "any value for an unknown key is ignored");
+    assert_eq!(h.app.session.doc.to_json(), before, "a UI key edits no design");
     h.app.start("sketch.project");
     h.frames(4);
     assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::SketchProject { .. }));
-    h.step(&json!({"click":{"handle":"project:link-tools"}})).unwrap();
-    assert!(h.app.ui.project_link_tools);
-    assert_eq!(h.app.session.doc.to_json(), before, "choosing a UI policy edits no design");
-    assert_eq!(h.call("ui.set", json!({"showGrid":false}))["ok"], true);
-    assert!(h.app.ui.project_link_tools, "other UI changes retain the session option");
-    assert_eq!(h.call("ui.set", json!({"projectLinkTools":"yes"}))["ok"], false);
-    assert!(h.app.ui.project_link_tools, "a malformed update keeps the previous option");
-    assert_eq!(h.call("ui.prefs", json!({"projection_workflow_ui":true}))["ok"], false);
-
+    assert!(crate::scenario::handle_at("project:link-tools").is_none(), "the checkbox handle is gone");
     let exported = h.app.prefs();
     let prefs: Value = serde_json::from_str(&exported).unwrap();
-    assert!(prefs["preferences"].get("projection_workflow_ui").is_none());
     assert!(prefs.get("projectLinkTools").is_none());
     assert!(prefs["preferences"].get("project_link_tools").is_none());
-    let mut restored = crate::SolveApp::new(Default::default(), Default::default());
-    restored.load_prefs(&exported);
-    assert!(!restored.ui.project_link_tools);
-    restored.load_prefs(r#"{"preferences":{"projection_workflow_ui":true}}"#);
-    assert!(!restored.ui.project_link_tools, "the removed preference cannot enable Project's option");
-
+    assert_eq!(h.call("ui.prefs", json!({"projection_workflow_ui":true}))["ok"], false, "the removed preference is still refused");
     h.step(&json!({"key":"Escape"})).unwrap();
-    assert!(h.app.ui.project_link_tools, "the choice lasts for the session after closing Project");
-    h.app.start("sketch.project");
-    h.frames(4);
-    h.step(&json!({"click":{"handle":"project:link-tools"}})).unwrap();
-    assert!(!h.app.ui.project_link_tools);
-    assert_eq!(h.app.session.doc.to_json(), before);
 }
 
 /// A 3D sketch's equation window takes z(t) (#12662): OK draws a 3D curve, and the window
@@ -1381,7 +1388,7 @@ fn project_dialog_has_construction_option_to_project_as_construction() {
         apply_commands(&h.app, d).unwrap(),
         vec![(
             "sketch.project".into(),
-            json!({"strict_occurrence_references":false,"refs":[{"body":"Plate"}],"projection_link":true,"construction":true})
+            json!({"strict_occurrence_references":true,"refs":[{"body":"Plate","path":[]}],"projection_link":true,"construction":true})
         )]
     );
 
@@ -1453,7 +1460,7 @@ fn intersect_dialog_has_construction_option() {
         apply_commands(&h.app, d).unwrap(),
         vec![(
             "sketch.intersect".into(),
-            json!({"strict_occurrence_references":false,"refs":[{"body":"Post"}],"projection_link":true,"construction":true})
+            json!({"strict_occurrence_references":true,"refs":[{"body":"Post","path":[]}],"projection_link":true,"construction":true})
         )]
     );
 
@@ -1484,7 +1491,7 @@ fn project_tangent_chain_projects_the_smooth_outline() {
     h.app.start("sketch.project");
     h.frames(3);
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].chain, Some(false), "Geometry offers the switch, off");
-    let pick = Sel::Edge { body: "B".into(), index, point: solidcore_record::Vec3::new(20.0, 0.0, 10.0) };
+    let pick = Sel::Edge { body: "B".into(), index, point: cad_values::Vec3::new(20.0, 0.0, 10.0) };
     h.app.dialog.as_mut().unwrap().pick(&h.app.session, pick);
     h.frames(2);
     h.step(&json!({"click":{"handle":"dialog:Tangent Chain"}})).unwrap();

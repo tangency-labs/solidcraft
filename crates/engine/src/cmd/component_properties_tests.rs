@@ -1,6 +1,6 @@
 use crate::Session;
+use cad_values::{Vec2, Vec3};
 use serde_json::Value;
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
@@ -986,7 +986,7 @@ fn repeated_placements_reuse_one_measurement_of_their_body() {
 /// the meshes it is taken from) also when the placement turns it off the axes.
 #[test]
 fn a_placed_body_measures_as_its_placed_copy() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"diameter": 4, "height": 30}));
     run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 5}));
@@ -1116,6 +1116,44 @@ fn a_body_hides_its_edge_lines_and_the_others_keep_theirs() {
     ] {
         assert!(s.execute("body.edge_lines", &bad).is_err(), "{bad}");
     }
+}
+
+/// A mesh body shows its triangle edges when set to, the other bodies keep their look, and a
+/// solid is refused: it has no triangles of its own. Saved in the design, kept across a rename,
+/// one undo step.
+#[test]
+fn a_mesh_body_shows_its_triangle_edges_when_set_to() {
+    let mut s = crate::tests::mesh_convert::imported_box();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "center": [40, 0, 5], "body_name": "Block", "operation": "new"}));
+    assert!(s.doc.triangle_edge_bodies.is_empty(), "off unless set");
+    let out = run(&mut s, "body.triangle_edges", json!({"body": "Mesh"}));
+    assert_eq!(out, json!({"bodies": ["Mesh"], "show": true}), "show defaults to true");
+    assert_eq!(s.doc.triangle_edge_bodies.iter().collect::<Vec<_>>(), ["Mesh"]);
+    let reopened = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
+    assert!(reopened.triangle_edge_bodies.contains("Mesh"), "saved in the design");
+    run(&mut s, "body.rename", json!({"body": "Mesh", "name": "Scan"}));
+    assert_eq!(s.doc.triangle_edge_bodies.iter().collect::<Vec<_>>(), ["Scan"], "follows the rename");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.triangle_edge_bodies.is_empty(), "one undo takes them off again");
+    run(&mut s, "body.triangle_edges", json!({"bodies": ["Mesh"], "show": true}));
+    run(&mut s, "body.triangle_edges", json!({"bodies": ["Mesh"], "show": false}));
+    assert!(s.doc.triangle_edge_bodies.is_empty());
+    let before = s.doc.to_json();
+    for bad in [
+        json!({}),
+        json!({"body": "Nope"}),
+        json!({"body": "Block"}),
+        json!({"bodies": ["Mesh", "Block"]}),
+        json!({"body": "Mesh", "bodies": ["Mesh"]}),
+        json!({"bodies": []}),
+        json!({"body": "Mesh", "show": "no"}),
+    ] {
+        assert!(s.execute("body.triangle_edges", &bad).is_err(), "{bad}");
+    }
+    assert_eq!(s.doc.to_json(), before, "a refused call sets nothing");
+    let refused = s.execute("body.triangle_edges", &json!({"body": "Block"})).unwrap_err().to_string();
+    assert!(refused.contains("not a mesh body"), "{refused}");
 }
 
 /// #12721: an occurrence's properties name where it sits, in its parent and in the world, as the

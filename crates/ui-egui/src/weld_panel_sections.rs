@@ -293,6 +293,11 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
                 render(sink, [Field::hint("all_around_hint", hint)]);
             }
         }
+        // (main's both-sides toggle is the side choice above here)
+        if state.weld_type == WeldType::Edge {
+            // the cap follows the material (a mitre at a square corner) unless wrapped round
+            render(sink, [Field::toggle("wrap_corners", tr!("ui.weld.wrap_corners"), &mut state.wrap_corners)]);
+        }
     });
 }
 

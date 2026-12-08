@@ -180,7 +180,7 @@ pub(crate) fn write_kernel_profiles(w: &mut impl std::io::Write) -> std::io::Res
 /// remembers; marks, identities and what is only kept to reuse memory change no answer, and a
 /// kernel holds no position in a random sequence: each sampling call draws from the start of the
 /// seed's. The certificates it finished, kept by the exact content of their inputs
-/// (`recertify_memo`, the curve analyses), are the answers running them again gives, so they
+/// (`certificates`, the curve analyses), are the answers running them again gives, so they
 /// stay. Tolerances and fixes are the same on every kernel.)
 fn start_clean(k: &mut Kernel) {
     *k.blend_station_memo.borrow_mut() = Default::default();

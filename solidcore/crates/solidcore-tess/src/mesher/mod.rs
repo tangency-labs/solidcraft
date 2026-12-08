@@ -76,6 +76,7 @@ use solidcore::Vec3;
 use solidcore::eval::plan::EvalSurface;
 use solidcore_record::brep::{self, Curve, Loop, Shell};
 
+use crate::tolerance::ToleranceRules;
 use crate::{Result, TessError};
 
 /// The three of a triangle's corners (or sides) read from number `k` on, wrapping round.

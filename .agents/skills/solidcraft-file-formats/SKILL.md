@@ -19,7 +19,7 @@ Drawings follow the same rules with their own numbers, from 1: a drawing-format 
 ## Import
 - Every import (STEP, IGES, 3MF, STL, OBJ; inserted, dropped, opened, or run as `file.insert_step`, `file.insert_mesh` or `doc.open`) becomes a new component named after the file, with the Import feature inside it. Bodies never land loose.
 - Imported files are untrusted: sizes, entity counts and nesting are capped, and every kernel call is guarded (`.agents/skills/solidcraft-crash-safety/SKILL.md`). What cannot be read becomes a warning on the feature.
-- STEP is read by our own reader in `crates/kernel/src/step_in`, written from the public standards, with no third-party STEP code. The reader and what it supports: `docs/step-import.md`.
+- STEP is read by our own reader in `crates/kernel-solidcore/src/step_in`, written from the public standards, with no third-party STEP code. The reader and what it supports: `docs/step-import.md`.
 - Imported assemblies are rigid by default; Unlock Contents releases them.
 - Kernel work (booleans, STEP/IGES import and export, tessellation) goes in `solidcore/`: CONTRIBUTING.md, "Kernel work goes in solidcore/".
 

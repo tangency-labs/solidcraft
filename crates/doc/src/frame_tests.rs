@@ -413,7 +413,7 @@ fn corner_sketch() -> (std::sync::Arc<crate::ModelState>, u64) {
         sk.add_line_pts(p[a], p[b], Some(id)).unwrap();
     }
     let mut doc = crate::Document::default();
-    let plane = crate::PlaneRef::Custom { plane: solidcore_record::Plane::XY };
+    let plane = crate::PlaneRef::Custom { plane: cad_values::Plane::XY };
     let id = doc.add_feature(crate::FeatureKind::Sketch { plane, sketch: sk }, Some("Frame")).unwrap();
     let mut model = crate::Model::new();
     model.evaluate(&doc);
@@ -607,7 +607,7 @@ fn end_caps_close_open_sections_with_the_outside_of_the_profile() {
     // The outside of the profile, rounds and chamfers included: a 40 x 40 extrusion with r 3
     // corners but a 2 x 2 chamfer at the bottom left, and a 6 wide, 5 deep slot in each side,
     // gets the rounded, chamfered square with the slots closed: 1600 - 3 r² (1 - π/4) - 2.
-    use solidcore_record::{Loop2, Seg2, Vec2};
+    use cad_values::{Loop2, Seg2, Vec2};
     use std::f64::consts::{FRAC_PI_2, PI};
     let (h, r, w, dp) = (20.0, 3.0, 3.0, 5.0);
     let v = Vec2::new;

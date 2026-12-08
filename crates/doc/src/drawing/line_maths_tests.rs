@@ -1,5 +1,5 @@
 use crate::drawing::measure::LinearDirection;
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 
 use super::*;
 

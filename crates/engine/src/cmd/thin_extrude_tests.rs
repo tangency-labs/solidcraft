@@ -413,3 +413,177 @@ fn the_round_sides_of_a_thin_ring_are_named_by_the_circle_they_run_beside() {
         assert_eq!(solidcraft_doc::naming::face_names_at(&s.model.state(), &[at]), vec![name.clone()]);
     }
 }
+
+/// A rod r `rod` about z (z from -55 to 5) with a groove cut thin (1 wide, centred) into its side
+/// down to its face offset `depth`: the track sketched on the plane x = `rod` (its x along -z) is
+/// the parallelogram (10, -3), (40, -3), (46, 3), (16, 3) with its corners rounded r 1, 2, 1, 2
+/// (turns of 135 and 45 degrees). The floor is the cylinder r `rod` - `depth`; the corners' walls
+/// come out of the thin cut as rational B-splines that are cylinders about x.
+fn rod_with_slanted_groove(s: &mut Session, rod: f64, depth: f64) {
+    run(s, "solid.cylinder", json!({"radius": rod, "height": 60, "base": [0, 0, -55], "operation": "new", "body_name": "Main"}));
+    run(s, "sketch.create", json!({"plane": {"origin": [rod, 0, 0], "x_dir": [0, 0, -1], "y_dir": [0, 1, 0]}, "name": "Track"}));
+    let corners = [([10.0, -3.0], 1.0), ([40.0, -3.0], 2.0), ([46.0, 3.0], 1.0), ([16.0, 3.0], 2.0)];
+    let unit = |a: [f64; 2], b: [f64; 2]| {
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let l = dx.hypot(dy);
+        [dx / l, dy / l]
+    };
+    // each corner's arc (a left turn): its centre, start and end
+    let arcs: Vec<([f64; 2], [f64; 2], [f64; 2])> = (0..4)
+        .map(|i| {
+            let (p, r) = corners[i];
+            let (din, dout) = (unit(corners[(i + 3) % 4].0, p), unit(p, corners[(i + 1) % 4].0));
+            let turn = (dout[1].atan2(dout[0]) - din[1].atan2(din[0])).rem_euclid(std::f64::consts::TAU);
+            let t = r * (turn / 2.0).tan();
+            let start = [p[0] - din[0] * t, p[1] - din[1] * t];
+            let end = [p[0] + dout[0] * t, p[1] + dout[1] * t];
+            ([start[0] - din[1] * r, start[1] + din[0] * r], start, end)
+        })
+        .collect();
+    for i in 0..4 {
+        let (c, a, b) = arcs[i];
+        run(s, "sketch.arc.center_point", json!({"center": c, "start": a, "end": b}));
+        run(s, "sketch.line", json!({"points": [b, arcs[(i + 1) % 4].1], "infer": false}));
+    }
+    run(s, "sketch.finish", json!({}));
+    let cut = json!({"sketch": "Track", "operation": "cut", "to": [rod, 0, -25], "to_offset": depth, "direction": "negative",
+        "thin": true, "thickness": 1, "side": "center"});
+    run(s, "solid.extrude", cut);
+}
+
+/// The length of the island-side floor loop of [`rod_with_slanted_groove`]'s groove cut to the
+/// floor r `floor`, integrated from the curves' own equations: the island's edge in the sketch is
+/// the track pulled in by the half width 0.5 (its arcs about the same centres, radii 0.5 and
+/// 1.5), and a point (u, v) of it lies on the floor at (sqrt(floor^2 - v^2), v, -u), so its
+/// length is the integral of sqrt(du^2 + dv^2 floor^2 / (floor^2 - v^2)). Composite Simpson's
+/// rule on each line and arc, fine enough for 1e-12.
+fn island_floor_loop_length(floor: f64) -> f64 {
+    let corners = [([10.0, -3.0], 1.0), ([40.0, -3.0], 2.0), ([46.0, 3.0], 1.0), ([16.0, 3.0], 2.0)];
+    let unit = |a: [f64; 2], b: [f64; 2]| {
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let l = dx.hypot(dy);
+        [dx / l, dy / l]
+    };
+    let speed = |du: f64, dv: f64, v: f64| (du * du + dv * dv * floor * floor / (floor * floor - v * v)).sqrt();
+    let simpson = |f: &dyn Fn(f64) -> f64, b: f64| {
+        let n = 4000;
+        let h = b / f64::from(n);
+        let inner: f64 = (1..n).map(|k| f(f64::from(k) * h) * if k % 2 == 1 { 4.0 } else { 2.0 }).sum();
+        h / 3.0 * (f(0.0) + f(b) + inner)
+    };
+    // each corner's island arc: its centre, radius, start angle and turn; and its ends
+    let arcs: Vec<([f64; 2], f64, f64, f64)> = (0..4)
+        .map(|i| {
+            let (p, r) = corners[i];
+            let (din, dout) = (unit(corners[(i + 3) % 4].0, p), unit(p, corners[(i + 1) % 4].0));
+            let turn = (dout[1].atan2(dout[0]) - din[1].atan2(din[0])).rem_euclid(std::f64::consts::TAU);
+            let t = r * (turn / 2.0).tan();
+            let start = [p[0] - din[0] * t, p[1] - din[1] * t];
+            let centre = [start[0] - din[1] * r, start[1] + din[0] * r];
+            (centre, r - 0.5, (start[1] - centre[1]).atan2(start[0] - centre[0]), turn)
+        })
+        .collect();
+    let at = |(c, r, a, _): ([f64; 2], f64, f64, f64), t: f64| [c[0] + r * (a + t).cos(), c[1] + r * (a + t).sin()];
+    let mut length = 0.0;
+    for i in 0..4 {
+        let arc = arcs[i];
+        let (c, r, a, turn) = arc;
+        length += simpson(&|t: f64| speed(-r * (a + t).sin(), r * (a + t).cos(), c[1] + r * (a + t).sin()), turn);
+        let (from, to) = (at(arc, turn), at(arcs[(i + 1) % 4], 0.0));
+        let (du, dv) = (to[0] - from[0], to[1] - from[1]);
+        length += simpson(&|t: f64| speed(du, dv, from[1] + dv * t), 1.0);
+    }
+    length
+}
+
+/// The groove of [`rod_with_slanted_groove`] in a rod r 20, 0.25 deep, its island floor loop
+/// chamfered 0.3 (tangent chain): the chamfer stands proud of the rod past the walls' rims and
+/// is clipped there (#2695), the corners' spline walls recognised as the cylinders they are; the
+/// plain chamfer refuses it. What it adds is the same chamfer on the same groove in a rod r 21
+/// (1.25 deep, to the same floor), where the walls rise past it and the plain chamfer builds it
+/// (checked: the feature's result is the plain chamfer's), cut back to the rod r 20.
+///
+/// Bounded by hand as well: across each edge the chamfer is the triangle from the edge to its
+/// feet d along each face, at most d^2 / 2 (its faces meet at some angle a, area
+/// d^2 sin(a) / 2), less what lies past the rod and what the convex floor takes. Along the
+/// straights and around the corners, which all turn about the island (2 pi in all), the triangle
+/// lies within d of the edge, so a corner adds at most d^2 / 2 x d per radian more than its
+/// length. So 0 < added < d^2 / 2 x (L + 2 pi d), with L the loop's length
+/// ([`island_floor_loop_length`]).
+#[test]
+fn a_thin_groove_with_spline_corner_walls_chamfers_past_its_rim() {
+    let d = 0.3;
+    let v: f64 = -2.5;
+    let pick = solidcraft_kernel::api::record::Vec3::new((19.75_f64 * 19.75 - v * v).sqrt(), v, -25.0);
+    let chamfer = |s: &mut Session| {
+        run(s, "solid.chamfer", json!({"edges": [[pick.x, pick.y, pick.z]], "distance": d, "tangent_chain": true}));
+    };
+    let plain = |s: &Session| {
+        let body = &s.model.state().bodies[0].body;
+        solidcraft_kernel::tangent_chain(body, &[pick]).and_then(|chain| solidcraft_kernel::chamfer(body, &chain, d))
+    };
+    let mut s = Session::default();
+    rod_with_slanted_groove(&mut s, 20.0, 0.25);
+    let before = volume(&mut s);
+    assert!(plain(&s).is_err());
+    chamfer(&mut s);
+    let added = volume(&mut s) - before;
+    assert_eq!(body_count(&mut s), 1);
+    let mut deep = Session::default();
+    rod_with_slanted_groove(&mut deep, 21.0, 1.25);
+    let by_plain = solidcraft_kernel::measure(&plain(&deep).unwrap()).unwrap().volume;
+    chamfer(&mut deep);
+    close(volume(&mut deep), by_plain);
+    run(&mut deep, "solid.cylinder", json!({"radius": 20, "height": 60, "base": [0, 0, -55], "operation": "intersect", "targets": ["Main"]}));
+    let want = volume(&mut deep) - before;
+    assert!(added > 0.0 && (added - want).abs() <= 1e-9 * want, "added {added}, want {want}");
+    let bound = d * d / 2.0 * (island_floor_loop_length(19.75) + std::f64::consts::TAU * d);
+    assert!(added < bound, "added {added}, bound {bound}");
+}
+
+/// A thin wall along a fit spline: its offsets on each side are fitted in many cubic pieces, and
+/// each side is one face, named by the spline and the side. A wall saved before keeps a face per
+/// piece.
+#[test]
+fn a_thin_wall_along_a_spline_has_one_face_a_side() {
+    let setup = || {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[5, 8], [12, 12], [20, 7], [28, 11], [35, 9]], "ids": ["s1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        s
+    };
+    let faces = |s: &Session| -> Vec<usize> { s.world_state().unwrap().bodies.iter().map(|b| b.body.face_count()).collect() };
+    let mut whole = setup();
+    run(&mut whole, "solid.extrude", json!({"sketch": "Outline", "thin": true, "thickness": 2, "distance": 5, "name": "Wall"}));
+    // Two sides along the spline, two square ends, two caps.
+    assert_eq!(faces(&whole), vec![6]);
+    let world = whole.world_state().unwrap();
+    let names = solidcraft_doc::naming::face_names(world.bodies.first().unwrap());
+    for side in ["left", "right"] {
+        assert!(names.iter().any(|n| n == &format!("F2:wall:s1:{side}")), "{names:?}");
+    }
+    let mut pieces = setup();
+    run(&mut pieces, "solid.extrude", json!({"sketch": "Outline", "thin": true, "thickness": 2, "distance": 5, "whole_curves": false}));
+    assert!(faces(&pieces)[0] > 6 + 2, "{:?}", faces(&pieces));
+    // The same outline either way: the same volume.
+    let (v_whole, v_pieces) = (volume(&mut whole), volume(&mut pieces));
+    assert!((v_whole - v_pieces).abs() <= 1e-9 * v_pieces, "{v_whole} vs {v_pieces}");
+    // A design saved before the field keeps a face per piece, also through Edit Feature.
+    let mut old: Value = serde_json::from_str(&whole.doc.to_json()).unwrap();
+    for feature in old["features"].as_array_mut().unwrap() {
+        if let Some(thin) = feature.get_mut("thin").and_then(Value::as_object_mut) {
+            thin.remove("whole_curves");
+        }
+    }
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+    assert_eq!(faces(&reopened), faces(&pieces), "a wall saved before keeps its faces");
+    run(
+        &mut reopened,
+        "timeline.redefine",
+        json!({"feature": "Wall", "command": "solid.extrude", "params": {"sketch": "Outline", "thin": true, "thickness": 2, "distance": 5}}),
+    );
+    assert_eq!(faces(&reopened), faces(&pieces), "Edit Feature keeps the faces the wall has");
+    let cold = Session::new(solidcraft_doc::Document::from_json(&whole.doc.to_json()).unwrap());
+    assert_eq!(faces(&cold), faces(&whole));
+}

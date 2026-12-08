@@ -23,6 +23,7 @@
 //! | [`create_torus`]                   | `SmApiCreateTorus` (`SmBrep*&` overload)              |
 //! | [`create_torus_surface`]           | `SmApiCreateTorus` (`SmSurface*&` overload)           |
 //! | [`create_pyramid`]                 | `SmApiCreatePyramid`                                  |
+//! | [`create_wedge`]                   | (none: ACIS `api_wedge`, OCCT `BRepPrimAPI_MakeWedge`) |
 //! | [`create_cylindrical_box`]         | `SmApiCreateCylindricalBox`                           |
 //! | [`create_partial_sphere`]          | `SmApiCreatePartialSphere`                            |
 //! | [`create_sphere_no_pole`]          | `SmApiCreateSphereNoPole`                             |
@@ -101,6 +102,7 @@ const OP_CYLINDER_SOLID: &str = "primitive::api_primitives::create_cylinder";
 const OP_CONE: &str = "primitive::api_primitives::create_cone";
 const OP_CONE_SURFACE: &str = "primitive::api_primitives::create_cone_surface";
 const OP_PYRAMID: &str = "primitive::api_primitives::create_pyramid";
+const OP_WEDGE: &str = "primitive::api_primitives::create_wedge";
 const OP_CYLINDRICAL_BOX: &str = "primitive::api_primitives::create_cylindrical_box";
 const OP_SPHERE_NO_POLE: &str = "primitive::api_primitives::create_sphere_no_pole";
 const OP_PARTIAL_SPHERE: &str = "primitive::api_primitives::create_partial_sphere";
@@ -477,6 +479,105 @@ pub fn create_pyramid(
         base_center + Vec3::new(-half, half, 0.0),
     ];
     let apex = base_center + Vec3::new(0.0, 0.0, height);
+
+    let mut faces = vec![base.to_vec()];
+    for ii in 0..4 {
+        let p0 = *base
+            .get(ii)
+            .ok_or(SolidError::invalid_input(OP_PYRAMID, "corner"))?;
+        let p1 = *base
+            .get((ii + 1) % 4)
+            .ok_or(SolidError::invalid_input(OP_PYRAMID, "corner"))?;
+        faces.push(vec![p0, p1, apex]);
+    }
+    planar_polyhedron(k, &faces)
+}
+
+/// The solid wedge of the box `dims` = (dx, dy, dz) from `origin` (no upstream symbol: the ACIS
+/// `api_wedge` and OCCT `BRepPrimAPI_MakeWedge` wedges): the face at y = dy spans x in `top_x`
+/// and z in `top_z` (a span past the box flares it outward), and the box's other faces stay. A collapsed span (`top_x[0] == top_x[1]` or `top_z[0] == top_z[1]`)
+/// makes that face an edge, so the body has five faces; both collapsed is an apex, refused.
+///
+/// The faces are exact planes, and the corners of each face come from the box's corners with
+/// the coincident ones merged, so a collapsed face drops out instead of carrying a zero-length
+/// edge.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] unless every size is finite and above zero, each span is finite
+/// and ordered (low not above high), and not both spans are collapsed; then those of
+/// [`planar_polyhedron`].
+pub fn create_wedge(
+    k: &mut Kernel,
+    origin: Point3,
+    dims: [f64; 3],
+    top_x: [f64; 2],
+    top_z: [f64; 2],
+) -> Result<Brep> {
+    let [dx, dy, dz] = dims;
+    let [xmin, xmax] = top_x;
+    let [zmin, zmax] = top_z;
+    let positive = |v: f64| v.is_finite() && v > 0.0;
+    let ordered = |lo: f64, hi: f64| lo.is_finite() && hi.is_finite() && lo <= hi;
+    if !(positive(dx) && positive(dy) && positive(dz) && ordered(xmin, xmax) && ordered(zmin, zmax))
+    {
+        return Err(SolidError::invalid_input(
+            OP_WEDGE,
+            "non-positive size or unordered top span",
+        ));
+    }
+    if xmin == xmax && zmin == zmax {
+        return Err(SolidError::invalid_input(
+            OP_WEDGE,
+            "both top spans collapsed: an apex, not a wedge",
+        ));
+    }
+
+    let corner = |x: f64, y: f64, z: f64| origin + Vec3::new(x, y, z);
+    // 0..4: the base at y = 0 (dx by dz); 4..8: the top at y = dy, over its spans.
+    let corners = [
+        corner(0.0, 0.0, 0.0),
+        corner(dx, 0.0, 0.0),
+        corner(dx, 0.0, dz),
+        corner(0.0, 0.0, dz),
+        corner(xmin, dy, zmin),
+        corner(xmax, dy, zmin),
+        corner(xmax, dy, zmax),
+        corner(xmin, dy, zmax),
+    ];
+    // The six faces by corner index, each counter-clockwise seen from outside.
+    let face_corners: [[usize; 4]; 6] = [
+        [0, 3, 2, 1],
+        [4, 5, 6, 7],
+        [0, 1, 5, 4],
+        [2, 3, 7, 6],
+        [0, 4, 7, 3],
+        [1, 2, 6, 5],
+    ];
+    let mut faces = Vec::new();
+    for indices in face_corners {
+        let mut polygon: Vec<Point3> = Vec::new();
+        for p in indices.iter().filter_map(|&i| corners.get(i)) {
+            if polygon.last() != Some(p) {
+                polygon.push(*p);
+            }
+        }
+        while polygon.len() > 1 && polygon.first() == polygon.last() {
+            polygon.pop();
+        }
+        if polygon.len() >= 3 {
+            faces.push(polygon);
+        }
+    }
+    planar_polyhedron(k, &faces)
+}
+
+/// The closed solid of planar faces, each the polygon of its corners in order (its edges are the
+/// segments between consecutive corners, the last to the first), stitched and oriented into one
+/// body. The faces share their corners exactly, as the stitch matches them within `1e-5`.
+///
+/// # Errors
+/// Those of the line segments, of the face builder and of the stitching.
+fn planar_polyhedron(k: &mut Kernel, faces: &[Vec<Point3>]) -> Result<Brep> {
     let tol = 1.0e-5;
 
     // `new SmBrep()`: the B-rep and its infinite void region
@@ -494,33 +595,21 @@ pub fn create_pyramid(
         this_face: &this_face,
     };
 
-    // Square base face: c0 -> c1 -> c2 -> c3.
-    let mut base_loop: Vec<Curve> = Vec::new();
-    for (ii, start) in base.iter().enumerate() {
-        let end = base.get((ii + 1) % 4).copied().unwrap_or(*start);
-        base_loop.push(Curve::from(Line::create_line_segment(
-            3, *start, end, None,
-        )?));
-    }
-    crate::topology::brep::p8::create_planar_face_with_3d_curves(
-        k, &mut brep, region, &base_loop, tol, &mut fenv,
-    )?;
-
-    // Four triangular side faces: c_i -> c_{i+1} -> apex.
-    for ii in 0..4 {
-        let p0 = *base
-            .get(ii)
-            .ok_or(SolidError::invalid_input(OP_PYRAMID, "corner"))?;
-        let p1 = *base
-            .get((ii + 1) % 4)
-            .ok_or(SolidError::invalid_input(OP_PYRAMID, "corner"))?;
-        let side = vec![
-            Curve::from(Line::create_line_segment(3, p0, p1, None)?),
-            Curve::from(Line::create_line_segment(3, p1, apex, None)?),
-            Curve::from(Line::create_line_segment(3, apex, p0, None)?),
-        ];
+    for polygon in faces {
+        // each corner to the next, the last back to the first
+        let mut loop_curves: Vec<Curve> = Vec::new();
+        for (start, end) in polygon.iter().zip(polygon.iter().cycle().skip(1)) {
+            loop_curves.push(Curve::from(Line::create_line_segment(
+                3, *start, *end, None,
+            )?));
+        }
         crate::topology::brep::p8::create_planar_face_with_3d_curves(
-            k, &mut brep, region, &side, tol, &mut fenv,
+            k,
+            &mut brep,
+            region,
+            &loop_curves,
+            tol,
+            &mut fenv,
         )?;
     }
 

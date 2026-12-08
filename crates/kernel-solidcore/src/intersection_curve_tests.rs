@@ -1,0 +1,120 @@
+//! A face whose edge is an intersection curve that does not evaluate (#1252): meshing it neither
+//! panics nor gives non-finite points.
+
+use solidcore_record::brep::{self as b, Curve, Curve2, Surface};
+
+/// A plane at height `z` with its parameters along x and y.
+fn plane(z: f64) -> Surface {
+    Surface::Plane { origin: [0.0, 0.0, z], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] }
+}
+
+/// A triangular sheet at z = 0.5 whose first edge is the intersection of two planes: the parallel
+/// planes `z = 0` and `z = 1` when `support_gap` is `1.0` (the projection onto both never
+/// converges), the same plane twice when it is `0.0` (the leader lies on both and always
+/// evaluates).
+fn triangle_with_intersection_edge(support_gap: f64) -> b::Brep {
+    let corners = [[0.0, 0.0, 0.5], [1.0, 0.0, 0.5], [0.5, 1.0, 0.5]];
+    let uv = [[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]];
+    let traced = Curve::SurfaceIntersection {
+        surfaces: [Box::new(plane(0.5 - support_gap / 2.0)), Box::new(plane(0.5 + support_gap / 2.0))],
+        leader: Box::new(Curve::Polyline { points: vec![corners[0], corners[1]] }),
+        tolerance: 0.01,
+    };
+    let curve = |k: usize| if k == 0 { traced.clone() } else { Curve::Line { start: corners[k], end: corners[(k + 1) % 3] } };
+    let edges = (0..3)
+        .map(|k| b::Edge {
+            nurbs: None,
+            curve: curve(k),
+            interval: [0.0, 1.0],
+            vertices: [k as u32, ((k + 1) % 3) as u32],
+            tolerance: 1e-6,
+            uses: Vec::new(),
+        })
+        .collect();
+    let uses = (0..3)
+        .map(|k| b::OrientedEdge {
+            edge: k as u32,
+            forward: true,
+            pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![uv[k], uv[(k + 1) % 3]] },
+        })
+        .collect();
+    let face = b::Face { nurbs: None, surface: plane(0.5), domain: [[0.0, 1.0], [0.0, 1.0]], loops: vec![b::Loop::Edges { edges: uses }] };
+    let loose = b::Brep {
+        version: b::VERSION,
+        tolerance: 1e-6,
+        regions: vec![b::Region { shells: vec![0], void: false }],
+        shells: vec![b::Shell::Faces { faces: vec![b::OrientedFace { face: 0, forward: true }], wires: Vec::new() }],
+        faces: vec![face],
+        edges,
+        vertices: corners.iter().map(|p| b::Vertex { point: *p, tolerance: 1e-6 }).collect(),
+    };
+    loose.canonical().unwrap().brep
+}
+
+/// Meshing an edge whose intersection curve does not evaluate (#1252): the two supports here are
+/// parallel planes, so the projection never converges. Nothing may panic (wasm aborts on one, and
+/// the native guard prints the message first), and a mesh that comes back is finite.
+#[test]
+fn meshing_an_edge_that_does_not_evaluate_neither_panics_nor_goes_non_finite() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for gap in [1.0, 0.0] {
+        let me = std::thread::current().id();
+        let count = Arc::new(AtomicUsize::new(0));
+        let c2 = count.clone();
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |_| {
+            if std::thread::current().id() == me {
+                c2.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+        let meshed = std::panic::catch_unwind(|| {
+            crate::Body::from_record(triangle_with_intersection_edge(gap)).and_then(|body| body.mesh(&crate::MeshTolerance::chord(0.01)))
+        });
+        std::panic::set_hook(prev);
+        assert_eq!(count.load(Ordering::SeqCst), 0, "gap {gap}: panics while meshing");
+        if let Ok(Ok(mesh)) = meshed {
+            assert!(mesh.positions.iter().all(|p| p.is_finite()), "gap {gap}");
+        }
+    }
+}
+
+/// The cubic Bézier pieces of the C1 spline through `fit` (each point's tangent half the chord of
+/// its neighbours), as a sketch's fit spline gives them.
+fn c1_pieces(fit: &[[f64; 2]]) -> Vec<solidcore_record::Seg2> {
+    use solidcore_record::{Seg2, Vec2};
+    let p: Vec<Vec2> = fit.iter().map(|q| Vec2::new(q[0], q[1])).collect();
+    let n = p.len();
+    let t: Vec<Vec2> = (0..n).map(|i| (p[(i + 1).min(n - 1)] - p[i.saturating_sub(1)]) * 0.5).collect();
+    (0..n - 1).map(|i| Seg2::Cubic { p0: p[i], p1: p[i] + t[i] / 3.0, p2: p[i + 1] - t[i + 1] / 3.0, p3: p[i + 1] }).collect()
+}
+
+/// A solid extruded from a profile whose top is a spline (one wall over its three spans, as
+/// Extrude makes it, #11687) meets a wall swept up from another spline crossing it: the spline
+/// wall's face, given first, yields where they meet. The crossing wall stops inside that face, so
+/// its imprint places the curve without cutting the face, which counts (0.57.0 refused the
+/// intersection curve here, "projects to nothing", as the imprint cut no face: solidcore#3563).
+#[test]
+fn a_spline_wall_of_several_spans_meets_a_crossing_wall() {
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+    let mut outer = c1_pieces(&[[-2.0, 15.0], [15.0, 3.0], [35.0, 17.0], [55.0, 5.0]]);
+    outer.extend([
+        Seg2::Line { a: Vec2::new(55.0, 5.0), b: Vec2::new(55.0, -10.0) },
+        Seg2::Line { a: Vec2::new(55.0, -10.0), b: Vec2::new(-2.0, -10.0) },
+        Seg2::Line { a: Vec2::new(-2.0, -10.0), b: Vec2::new(-2.0, 15.0) },
+    ]);
+    let xz = Plane { origin: Vec3::ZERO, x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
+    let region = Region2 { outer: Loop2 { segs: outer }, holes: Vec::new() };
+    let solid = crate::extrude_whole_sides(&xz, &[region], -30.0, 30.0, &|_, _| true).unwrap().remove(0);
+    let spline_face = solid.record().faces.iter().position(|f| matches!(f.surface, solidcore_record::brep::Surface::Spline { .. })).unwrap();
+    let spline_faces = solid.record().faces.iter().filter(|f| matches!(f.surface, solidcore_record::brep::Surface::Spline { .. })).count();
+    assert_eq!(spline_faces, 1, "one wall over the spline");
+    let top = c1_pieces(&[[0.0, 0.0], [9.5, 12.0], [30.5, 7.0], [52.0, 15.0]]);
+    let wall = crate::extrude_sheet(&Plane::XY, std::slice::from_ref(&top), -1.0, 20.0).unwrap();
+    let edges = crate::intersection::meeting_edges(&solid, Some(&[spline_face]), &wall, None, 1e-2).unwrap();
+    assert!(!edges.is_empty(), "the spline wall meets the crossing wall");
+    // The curve runs the whole way across, from where the top spline starts to where it ends.
+    let xs: Vec<f64> = edges.iter().flat_map(|e| e.points.iter().map(|p| p.x)).collect();
+    let (lo, hi) = xs.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), x| (l.min(*x), h.max(*x)));
+    assert!(lo < 0.5 && hi > 51.5, "x {lo}..{hi}");
+}

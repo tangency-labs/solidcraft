@@ -1345,6 +1345,52 @@ fn split_to_files_writes_leaves_once_and_nested_assemblies() {
     assert_eq!(arm_s.doc.links.len(), 2, "Arm links Beam and Pin: {:?}", arm_s.doc.links);
     let pin_links: Vec<_> = arm_s.doc.links.values().filter(|l| l.path.contains("Pin")).collect();
     assert_eq!(pin_links.len(), 1);
+    for id in arm_s.doc.links.keys() {
+        let parent = arm_s.doc.components.iter().find(|c| c.id == *id).map(|c| c.parent);
+        assert_eq!(parent, Some(0), "linked component {id} sits on the design, not in an envelope");
+    }
+    assert!(
+        !arm_s.doc.components.iter().any(|c| c.parent == 0 && !arm_s.doc.links.contains_key(&c.id)),
+        "Arm.sc has no extra envelope component: {:?}",
+        arm_s.doc.components.iter().map(|c| (c.id, c.parent, c.name.as_str())).collect::<Vec<_>>()
+    );
+
+    let root = std::path::Path::new(r["split_root"].as_str().expect("split_root"));
+    let mut rig = Session::default();
+    run(&mut rig, "doc.open", json!({"path": root.to_string_lossy()}));
+    let (arm_id, arm_link) = rig.doc.links.iter().find(|(_, l)| l.path.contains("Arm")).expect("Arm link");
+    assert!(arm_link.tree.is_some(), "default split keeps Arm's components");
+    let nested: Vec<&str> = rig.doc.components.iter().filter(|c| c.parent == *arm_id).map(|c| c.name.as_str()).collect();
+    assert!(nested.iter().any(|n| n.starts_with("Beam")), "Beam inside Arm in {nested:?}");
+    assert!(nested.iter().any(|n| n.contains("Pin")), "Pin inside Arm in {nested:?}");
+    assert!(!nested.iter().any(|n| n.starts_with("Arm")), "no double envelope named Arm: {nested:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn split_to_files_structure_false_flattens_a_linked_subassembly() {
+    let dir = temp_dir("split-flat-structure");
+    let path = rig_file(&dir);
+    let out = dir.join("parts");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut s = Session::default();
+    let r = run(
+        &mut s,
+        "file.insert_step",
+        json!({"path": path, "split_to_files": true, "split_folder": out.to_string_lossy(), "overwrite": true, "structure": false}),
+    );
+    let arm = out.join("Arm.sc");
+    let mut arm_s = Session::default();
+    run(&mut arm_s, "doc.open", json!({"path": arm.to_string_lossy()}));
+    for id in arm_s.doc.links.keys() {
+        let parent = arm_s.doc.components.iter().find(|c| c.id == *id).map(|c| c.parent);
+        assert_eq!(parent, Some(0), "envelope is stripped even with structure: false");
+    }
+    let root = std::path::Path::new(r["split_root"].as_str().expect("split_root"));
+    let mut rig = Session::default();
+    run(&mut rig, "doc.open", json!({"path": root.to_string_lossy()}));
+    let arm_link = rig.doc.links.values().find(|l| l.path.contains("Arm")).expect("Arm link");
+    assert!(arm_link.tree.is_none(), "structure: false leaves Arm as one component");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1517,6 +1563,9 @@ fn split_to_files_refuses_flatten_and_existing_files_without_overwrite() {
         .to_string();
     assert!(err.contains("flatten") && err.contains("split_to_files"), "{err}");
 
+    let err = s.execute("file.insert_step", &json!({"path": path, "structure": true})).unwrap_err().to_string();
+    assert!(err.contains("structure") && err.contains("split_to_files"), "{err}");
+
     let out = dir.join("once");
     std::fs::create_dir_all(&out).unwrap();
     run(&mut s, "file.insert_step", json!({"path": path, "split_to_files": true, "split_folder": out.to_string_lossy(), "overwrite": true}));
@@ -1552,6 +1601,9 @@ fn split_to_files_keeps_a_multi_body_part_as_one_file() {
     let mut part = Session::default();
     run(&mut part, "doc.open", json!({"path": files[0]}));
     assert_eq!(part.model.state().bodies.len(), 2, "both solids in one part file");
+    let roots: Vec<_> = part.doc.components.iter().filter(|c| c.parent == 0).map(|c| c.name.as_str()).collect();
+    assert_eq!(roots.len(), 1, "a leaf keeps one Import component: {roots:?}");
+    assert!(part.doc.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Import { .. })), "the leaf's bodies sit in an Import");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1603,6 +1655,13 @@ fn split_to_files_keeps_bodies_owned_by_an_assembly_with_children() {
     assert_eq!(arm.doc.links.len(), 1, "Arm links Pin: {:?}", arm.doc.links);
     assert!(arm.doc.links.values().any(|l| l.path.contains("Pin")), "{:?}", arm.doc.links);
     assert!(!arm.model.state().bodies.is_empty(), "Arm keeps its own Bracket body: {:?}", body_names(&arm));
+    let pin_id = *arm.doc.links.keys().next().expect("Pin link");
+    assert_eq!(arm.doc.components.iter().find(|c| c.id == pin_id).map(|c| c.parent), Some(0), "Pin sits on the design");
+    assert!(
+        !arm.doc.components.iter().any(|c| c.parent == 0 && !arm.doc.links.contains_key(&c.id)),
+        "Arm's own body is not in an envelope component: {:?}",
+        arm.doc.components.iter().map(|c| (c.id, c.parent, c.name.as_str())).collect::<Vec<_>>()
+    );
 
     let root = std::path::Path::new(r["split_root"].as_str().expect("split_root"));
     let mut frame = Session::default();

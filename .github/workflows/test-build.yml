@@ -199,8 +199,7 @@ jobs:
           if-no-files-found: error
 
   macos:
-    # Apple Silicon only (the release's universal build compiles both architectures, which doubles
-    # the time). Ad-hoc signed, not notarized: the first launch needs right-click > Open.
+    # Apple Silicon only, the architecture most Macs have. Ad-hoc signed, not notarized: the first launch needs right-click > Open.
     name: macOS dmg (Apple Silicon)
     needs: plan
     if: needs.plan.outputs.macos == 'true'

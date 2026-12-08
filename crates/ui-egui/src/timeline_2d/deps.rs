@@ -448,6 +448,28 @@ impl DependencyGraph {
         false
     }
 
+    /// The ids whose first feature in the document is suppressed: `contains` equals
+    /// `doc.feature(id).is_some_and(|f| f.suppressed)` for any id, duplicates included.
+    pub fn suppressed_ids(doc: &Document) -> HashSet<u64> {
+        #[cfg(test)]
+        SUPPRESSED_VISITS.with(|c| c.set(c.get() + doc.features.len()));
+        let mut set = HashSet::new();
+        // Walking backwards lets the first feature of a duplicated id decide last.
+        for f in doc.features.iter().rev() {
+            if f.suppressed {
+                set.insert(f.id);
+            } else {
+                set.remove(&f.id);
+            }
+        }
+        set
+    }
+
+    /// Same answer as [`Self::is_suppressed`] from a set built once by [`Self::suppressed_ids`].
+    pub fn is_suppressed_in(&self, suppressed: &HashSet<u64>, id: u64) -> bool {
+        suppressed.contains(&id) || self.all_prereqs.get(&id).is_some_and(|prereqs| prereqs.iter().any(|p| suppressed.contains(p)))
+    }
+
     /// Collects `id` and all of its downstream dependent features that must be suppressed along with it.
     pub fn collect_suppression_cascade(&self, id: u64) -> Vec<u64> {
         self.collect_suppression_cascade_for_set(&[id])
@@ -600,6 +622,7 @@ fn creates_body(f: &Feature) -> bool {
             | FeatureKind::Sphere { .. }
             | FeatureKind::Torus { .. }
             | FeatureKind::Cone { .. }
+            | FeatureKind::Wedge { .. }
             | FeatureKind::Pipe { .. }
             | FeatureKind::Coil { .. }
             | FeatureKind::Import { .. }
@@ -751,6 +774,16 @@ fn collect_link_source_prereqs(
         _ => {}
     }
 }
+
+#[cfg(test)]
+thread_local! {
+    /// Document features visited while building suppressed-id sets (test counter).
+    pub(super) static SUPPRESSED_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[path = "deps_suppressed_tests.rs"]
+mod suppressed_tests;
 
 #[cfg(test)]
 mod tests {

@@ -23,9 +23,7 @@
 use std::collections::BTreeMap;
 use std::f64::consts::FRAC_PI_4;
 
-use solidcore_record::brep::Loop;
-use solidcore_record::profile::line_family::LineFamily;
-use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_doc::drawing::cutting_line::SectionKind;
 use solidcraft_doc::drawing::hatch::Pattern;
 use solidcraft_doc::drawing::view::Cut;
@@ -35,6 +33,8 @@ use solidcraft_geom::paper::line::{LineGroup, LineKind};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{ArcMap, EPS, Similarity2};
 use solidcraft_kernel::api::curves::Curve;
+use solidcraft_kernel::api::record::brep::Loop;
+use solidcraft_kernel::api::record::profile::line_family::LineFamily;
 use solidcraft_kernel::hatch::Mark;
 use solidcraft_kernel::history::{EdgeOrigin, FaceOrigin, History};
 use solidcraft_kernel::hlr::SilhouetteClip;
@@ -540,7 +540,7 @@ fn faces_on(body: &Body, telling: impl std::borrow::Borrow<CutFaces>, planes: &[
 fn face_region(body: &Body, index: usize, basis: &Plane, exact: bool, nets: &mut usize) -> Option<Region2> {
     let record = body.record();
     let face = record.faces.get(index)?;
-    let loops: Vec<&[solidcore_record::brep::OrientedEdge]> = face
+    let loops: Vec<&[solidcraft_kernel::api::record::brep::OrientedEdge]> = face
         .loops
         .iter()
         .filter_map(|l| match l {

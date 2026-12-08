@@ -56,7 +56,7 @@ use crate::bspline::{HPoint, NurbsSurface, SplineError, SplineResult, invalid};
 use crate::fill::{Grid, MAX_LOOP_POINTS, SMOOTHNESS, inside_loop, segments_meet};
 use crate::fill_solve::Band;
 use crate::prelude::*;
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 
 /// Most spans of the surface along the domain's longer side.
 pub const MAX_GENERAL_SPANS: usize = 64;

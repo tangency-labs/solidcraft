@@ -1,5 +1,5 @@
 use crate::{Document, ModelBody, ModelState, PlaneRef};
-use solidcore_record::{Plane, Vec2, Vec3};
+use cad_values::{Plane, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{LinkGeom, LinkKind, LinkSource, Sketch};
 use std::collections::BTreeMap;
@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 #[test]
 fn tilted_spline_projection_keeps_one_exact_curve() {
-    use solidcore_record::{Seg2, Vec2};
+    use cad_values::{Seg2, Vec2};
     use solidcraft_sketch::{CurveKind, LinkGeom, Nurbs};
 
     let from = Plane::XY.offset(9.);
@@ -1579,6 +1579,90 @@ fn a_pick_named_by_position_past_the_depth_limit_survives_deleting_unrelated_fea
 }
 
 #[test]
+fn a_blend_named_by_position_past_the_naming_limit_takes_the_edge_its_pick_lies_on() {
+    // #26833: past the naming depth limit a blend stores its edge by the numbers of its two faces
+    // (`Cleat:face:1|Cleat:face:5`), their places in the kernel's order, and builds have ordered
+    // the same body's faces otherwise. A chamfer saved with the name another build gave the top
+    // edge finds a bottom edge here, and the saved pick lies on the top edge. On a body that has
+    // not moved since the pick, the edge the pick lies on is the one meant, where it runs the way
+    // the picked edge ran.
+    let (pick, below) = (Vec3::new(25., 100., 20.), Vec3::new(25., 100., 0.));
+    let design = |chamfer: Option<(&str, [f64; 3], [f64; 3])>| {
+        let mut features: Vec<serde_json::Value> = (0..400)
+            .map(|i| {
+                serde_json::json!({
+                    "id": i + 1, "name": format!("B{i}"), "type": "box", "body_names": [format!("B{i}")], "corner": [20 * i, 0, 0],
+                    "length": "10", "width": "10", "height": "10", "operation": "new_body"
+                })
+            })
+            .collect();
+        features.push(serde_json::json!({
+            "id": 401, "name": "Cleat", "type": "box", "body_names": ["Cleat"], "corner": [0, 100, 0],
+            "length": "50", "width": "20", "height": "20", "operation": "new_body"
+        }));
+        if let Some((name, dir, max)) = chamfer {
+            features.push(serde_json::json!({
+                "id": 402, "name": "Bevel", "type": "chamfer", "distance": "5", "body": "Cleat", "edges": [[pick.x, pick.y, pick.z]],
+                "edge_names": [name], "edge_refs": [{ "dir": dir, "min": [0., 100., 0.], "max": max }]
+            }));
+        }
+        let doc = Document { features: serde_json::from_value(serde_json::Value::Array(features)).unwrap(), ..Document::default() };
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        model
+    };
+    // Whether an edge of the cleat passes through `p` (a chamfered edge is gone).
+    let sharp = |model: &crate::Model, p: Vec3| {
+        let state = model.state();
+        let cleat = state.body("Cleat").unwrap();
+        (0..cleat.body.topology().edge_count()).any(|i| solidcraft_kernel::edge_distance(&cleat.body, i, p).ok().flatten().is_some_and(|d| d < 1e-6))
+    };
+    let noted = |model: &crate::Model| model.result(402).unwrap().warning.as_deref().is_some_and(|w| w.contains("found by geometry"));
+    let plain = design(None);
+    let state = plain.state();
+    let cleat = state.body("Cleat").unwrap();
+    let edge_at = |p: Vec3| {
+        crate::naming::edge_names(cleat)
+            .into_iter()
+            .enumerate()
+            .find(|(i, _)| solidcraft_kernel::edge_distance(&cleat.body, *i, p).ok().flatten().is_some_and(|d| d < 1e-6))
+            .map(|(_, n)| n)
+            .unwrap()
+    };
+    let face_at = |p: Vec3| {
+        crate::naming::face_names(cleat)
+            .iter()
+            .find(|n| crate::name_lookup::locate_face(&state, n, p).is_some_and(|hit| hit.on_point))
+            .cloned()
+            .unwrap()
+    };
+    let (along_x, box_then) = ([1., 0., 0.], [50., 120., 20.]);
+
+    // The name another build gave the picked edge is this build's name for the edge below it.
+    let other = edge_at(below);
+    assert!(other.starts_with("Cleat:face:") && other != edge_at(pick), "{other}");
+    let model = design(Some((other.as_str(), along_x, box_then)));
+    assert!(model.result(402).unwrap().error.is_none(), "{:?}", model.result(402).unwrap().error);
+    assert!(!sharp(&model, pick) && sharp(&model, below), "the chamfer is on the edge picked, not on the one below");
+    assert!(!noted(&model), "{:?}", model.result(402).unwrap().warning);
+
+    // A name of two faces that meet nowhere (the cleat's ends) finds no edge: the pick says which.
+    let ends = format!("{}|{}", face_at(Vec3::new(0., 110., 10.)), face_at(Vec3::new(50., 110., 10.)));
+    let model = design(Some((ends.as_str(), along_x, box_then)));
+    assert!(model.result(402).unwrap().error.is_none(), "{:?}", model.result(402).unwrap().error);
+    assert!(!sharp(&model, pick) && sharp(&model, below), "the chamfer is on the edge picked");
+
+    // Not where the body changed since the pick (its saved box was taller), nor where the edge the
+    // pick lies on runs another way than the edge picked: the edge the name finds is taken, with a note.
+    for (dir, max) in [(along_x, [50., 120., 30.]), ([0., 1., 0.], box_then)] {
+        let model = design(Some((other.as_str(), dir, max)));
+        assert!(model.result(402).unwrap().error.is_none(), "{:?}", model.result(402).unwrap().error);
+        assert!(sharp(&model, pick) && !sharp(&model, below), "the chamfer is on the named edge ({dir:?}, {max:?})");
+        assert!(noted(&model), "{:?}", model.result(402).unwrap().warning);
+    }
+}
+
+#[test]
 fn model_plane_resolution_places_both_cached_and_uncached_construction_planes() {
     let mut doc = Document::new("model plane placement");
     doc.components.push(crate::Component { id: 7, name: "Owner".into(), ..Default::default() });
@@ -1622,7 +1706,7 @@ fn model_plane_resolution_places_both_cached_and_uncached_construction_planes() 
 
 #[test]
 fn a_planar_pick_checks_face_trims_before_testing_plane_ambiguity() {
-    use solidcore_record::{Loop2, Region2, Seg2};
+    use cad_values::{Loop2, Region2, Seg2};
     // An L prism has an X=20 side only for Y>=10. Its supporting plane also
     // crosses the top's interior at (20,5,10), which belongs to the top alone.
     let points = [(0.0, 0.0), (40.0, 0.0), (40.0, 10.0), (20.0, 10.0), (20.0, 20.0), (0.0, 20.0), (0.0, 0.0)];
