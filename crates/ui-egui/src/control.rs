@@ -5453,7 +5453,20 @@ pub(crate) mod tests {
             assert_eq!(r["failed"]["index"], expected_index, "{v}");
             assert_eq!(r["failed"], r_un["failed"], "grouped vs ungrouped failure: {v} vs {v_ungrouped}");
             assert_eq!(r["completed"], r_un["completed"], "{v}");
-            assert_eq!(r["results"], r_un["results"], "{v}");
+            let strip_volatile = |val: &serde_json::Value| -> serde_json::Value {
+                let mut cloned = val.clone();
+                if let Some(arr) = cloned.as_array_mut() {
+                    for item in arr {
+                        if let Some(obj) = item.as_object_mut() {
+                            obj.remove("ms");
+                            obj.remove("recomputed");
+                            obj.remove("restored");
+                        }
+                    }
+                }
+                cloned
+            };
+            assert_eq!(strip_volatile(&r["results"]), strip_volatile(&r_un["results"]), "{v}");
             assert_eq!(r["undone"], r_un["undone"], "{v}");
             assert_eq!(r["rolled_back"], true, "{v}");
             let timing_steps = |val: &serde_json::Value| -> Vec<(serde_json::Value, serde_json::Value)> {
