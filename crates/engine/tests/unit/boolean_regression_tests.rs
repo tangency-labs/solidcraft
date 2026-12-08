@@ -188,6 +188,38 @@ fn a_revolved_ring_segment_joins_its_face_revolved_the_other_way() {
     assert!((volume(&once, "Body1") - joined).abs() < 1e-6 * joined, "{} vs {joined}", volume(&once, "Body1"));
 }
 
+/// #16237: an 80 x 75 x 48 block with a slot cut right through it from its front face in one cut
+/// of five regions (two Ø32 circles at x 21 and 59, z 28, and the 38 x 32 rectangle between
+/// their centres, which they touch top and bottom), then a 65 x 36 rectangle cut 80 mm in from
+/// the side face x = 80 across the slot. The second cut failed, "no radial edge use classifies
+/// the face's edge use". It builds one valid body. The slot's section is π · 16² + 38 · 32, so the
+/// first cut takes that × 75; the second takes the 80 x 65 x 36 box less the slot inside it
+/// (its section × 65).
+#[test]
+fn a_cut_from_a_side_face_across_a_slot_cut_in_five_regions_builds() {
+    let mut s = Session::default();
+    let steps = json!([
+        {"command": "solid.box", "params": {"corner": [0, -75, 0], "length": 80, "width": 75, "height": 48, "body_name": "Body1"}},
+        {"command": "sketch.create", "params": {"plane": {"origin": [0, -75, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Slot"}},
+        {"command": "sketch.circle.center", "params": {"center": [21, 28], "radius": 16}},
+        {"command": "sketch.circle.center", "params": {"center": [59, 28], "radius": 16}},
+        {"command": "sketch.rectangle.two_point", "params": {"p0": [21, 12], "p1": [59, 44]}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "solid.extrude", "params": {"sketch": "Slot", "profiles": [0, 1, 2, 3, 4], "distance": "75 mm", "direction": "negative", "operation": "cut"}},
+        {"command": "sketch.create", "params": {"plane": {"origin": [80, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Side"}},
+        {"command": "sketch.rectangle.two_point", "params": {"p0": [-65, 12], "p1": [0, 48]}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "solid.extrude", "params": {"sketch": "Side", "distance": "80 mm", "direction": "negative", "operation": "cut"}}
+    ]);
+    s.run_script(&steps).unwrap();
+    let [only] = &s.model.state().bodies[..] else { panic!("one body") };
+    assert!(only.body.validity().is_empty(), "{:?}", only.body.validity());
+    let slot = std::f64::consts::PI * 256.0 + 38.0 * 32.0;
+    let want = 80.0 * 75.0 * 48.0 - slot * 75.0 - (80.0 * 65.0 * 36.0 - slot * 65.0);
+    let got = volume(&s, "Body1");
+    assert!((got - want).abs() < 1e-6 * want, "{got} vs {want}");
+}
+
 /// #14182: a region bounded in part by two arcs that cross almost tangentially, 0.44 micron apart,
 /// was found with the lens between the two crossings in it, so its loop used one arc twice and
 /// SMLib's check refused the extrude (Bad Gap). The lens is no part of the region: the extrude builds.
