@@ -1428,3 +1428,34 @@ fn the_top_of_a_plate_with_two_modeled_threaded_holes_takes_a_sketch() {
     assert!((after - before - 1.0).abs() < 1e-6, "{before} -> {after}");
     assert!(timeline_errors(&s).is_empty(), "{:?}", timeline_errors(&s));
 }
+
+/// #17638: a disc of radius 20 extruded 30, with a Hole at the centre of its top carrying a
+/// modeled M8 thread (20 deep, or through all). Create Sketch on the top was refused, "this face
+/// can't keep an attachment". It attaches now, and a 1 mm square on it, clear of the hole,
+/// extrudes 1 mm out of it: the body grows by exactly 1 mm³.
+#[test]
+fn the_top_of_a_disc_with_a_modeled_threaded_hole_takes_a_sketch() {
+    for extent in [json!({"depth": 20}), json!({"through_all": true})] {
+        let mut s = Session::default();
+        let disc = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": disc, "distance": 30, "body_name": "Disc"}));
+        let mut hole = json!({"position": [0, 0, 30], "thread": "M8", "modeled": true});
+        hole.as_object_mut().unwrap().extend(extent.as_object().unwrap().clone());
+        run(&mut s, "solid.hole", hole);
+        assert!(timeline_errors(&s).is_empty(), "{extent}: {:?}", timeline_errors(&s));
+        let before = exact_volume(&s, "Disc");
+        let made = run(&mut s, "sketch.create", json!({"plane": {"face": [12, 0, 30]}, "project_edges": false}));
+        assert_eq!(made["attachment"], json!("exact_face"), "{extent}: {made}");
+        let id = made["sketch"].as_u64().unwrap();
+        let plane = s.model.state().sketch(id).unwrap().plane;
+        let at = [(Vec3::new(12.0, 0.0, 30.0) - plane.origin).dot(plane.x), (Vec3::new(12.0, 0.0, 30.0) - plane.origin).dot(plane.y)];
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [at[0] - 0.5, at[1] - 0.5], "p1": [at[0] + 0.5, at[1] + 0.5]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": id, "distance": 1, "operation": "join", "targets": ["Disc"]}));
+        let after = exact_volume(&s, "Disc");
+        assert!((after - before - 1.0).abs() < 1e-6, "{extent}: {before} -> {after}");
+        assert!(timeline_errors(&s).is_empty(), "{extent}: {:?}", timeline_errors(&s));
+    }
+}
