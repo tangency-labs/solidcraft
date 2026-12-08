@@ -3466,6 +3466,7 @@ mod tests {
     /// cleanly refused.
     #[test]
     fn surface_loft_through_3d_sketch_curves_with_guide_rails() {
+        use solidcraft_kernel::api::eval::SurfaceEval as _;
         use solidcraft_geom::prelude::*;
 
         let mut s = Session::default();

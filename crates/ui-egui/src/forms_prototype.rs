@@ -1517,6 +1517,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn desktop_cap_face_can_be_clicked_with_native_ownership_and_selection_axes() {
+        use solidcraft_kernel::api::eval::SurfaceEval as _;
         let mut h = crate::scenario::Harness::new();
         let cap = create_capped_form(&mut h.app);
         assert!(!h.app.preferences.forms_exact_face_picking);
@@ -3128,6 +3129,7 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn exact_face_press_fixture_with_segments(segments: [usize; 3]) -> (crate::scenario::Harness, Vec3, Proj) {
+        use solidcraft_kernel::api::eval::SurfaceEval as _;
         let mut h = crate::scenario::Harness::new();
         assert!(!h.app.preferences.forms_exact_face_picking);
         h.app.preferences.forms_exact_face_picking = true;
@@ -3207,6 +3209,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn delayed_native_face_clicks_apply_additive_selection_and_toggles_in_order() {
+        use solidcraft_kernel::api::eval::SurfaceEval as _;
         let (mut h, first, projection) = exact_face_press_fixture_with_segments([2, 1, 1]);
         let exact = live_cad::selection_geometry(&h.app).unwrap();
         let native = exact.faces.iter().position(|owner| matches!(owner, live_cad::ExactFaceOwner::Face(1))).unwrap();

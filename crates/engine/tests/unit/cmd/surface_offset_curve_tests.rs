@@ -17,6 +17,7 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
 
 /// The exact pieces of the wire the reply names: their points, `n` steps each.
 fn wire_points(s: &Session, reply: &Value, n: usize) -> Vec<Vec<Vec3>> {
+    use solidcraft_kernel::api::eval::CurveEval as _;
     let st = s.model.state();
     let sk = &st.sketch(s.active_sketch.unwrap()).unwrap().sketch;
     let wires = reply["wires"].as_array().unwrap();

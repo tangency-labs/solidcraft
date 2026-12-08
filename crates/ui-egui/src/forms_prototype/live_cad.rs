@@ -940,6 +940,7 @@ mod tests {
 
     #[test]
     fn accepted_native_face_query_qualifies_all_eight_primitive_families() {
+        use solidcraft_kernel::api::eval::SurfaceEval as _;
         use super::super::face_pick::{Answer, CaptureError, Owner, Query};
         use solidcraft_engine::doc::forms::Definition;
         use solidcraft_feature_forms::primitives::Parameters;
