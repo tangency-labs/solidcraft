@@ -123,3 +123,78 @@ pub struct RepairOptions {
     /// before the heal.
     pub heal_first: bool,
 }
+/// The inner loops Untrim takes away.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum UntrimHoles<'a> {
+    /// Every inner loop of the face.
+    All,
+    /// The inner loops nearest these points (on or near their edges); none keeps every hole.
+    At(&'a [Vec3]),
+}
+
+/// What the offset is taken from.
+#[derive(Clone, Copy, Debug)]
+pub enum OffsetFrom<'a> {
+    /// The face's edge nearest the point.
+    Edge(Vec3),
+    /// Curves lying on the face, each its exact record curve on its interval.
+    Curves(&'a [(brep::Curve, [f64; 2])]),
+}
+
+/// What a loft end's arrows are drawn from: their foot, the other end's foot, the kernel's frame
+/// there (`LoftEndFrame`; each part `None` where it gives none), and the section's outline with
+/// its `loft_outline_lengths`.
+#[derive(Clone, Copy, Debug)]
+pub struct LoftArrowsGiven<'a> {
+    pub foot: Vec3,
+    pub other: Option<Vec3>,
+    pub leaving: Option<Vec3>,
+    pub normal: Option<Vec3>,
+    pub tangent: Option<Vec3>,
+    pub outward: Option<Vec3>,
+    pub outline: &'a [Vec3],
+    pub lengths: &'a [f64],
+}
+
+/// How far an extension goes, over a build's body `B`.
+#[derive(Debug)]
+pub enum ExtendLimit<'a, B> {
+    /// This far from the edge, measured across the surface.
+    Distance(f64),
+    /// To where it meets a plane, or the surface of a face (extended).
+    UpTo(&'a crate::SplitTool<'a, B>),
+    /// To where it first runs into a whole body, any face of it as it is, never extended (natural
+    /// or law). An extension part of which never meets the body is refused.
+    UpToBody(&'a B),
+    /// Back to the surface's own bounds (natural only), undoing a trim: a free-form surface's
+    /// parameter box, an analytic surface's the box of the face's own span.
+    Bounds,
+}
+
+/// What an extension of a surface (`extend_surface`) does, over a build's body `B`.
+#[derive(Debug)]
+pub struct ExtendOptions<'a, B> {
+    pub mode: ExtendMode,
+    pub limit: ExtendLimit<'a, B>,
+    /// Lengthen the edges next to an extended edge to meet the extension. On a face that is its
+    /// surface's whole box those edges are parameter lines, which the extension continues.
+    pub neighbours: bool,
+    /// The law extension's angle to the surface at the edge (radians, between −90° and 90°
+    /// exclusive): 0 continues the surface tangent to it; positive turns the strip toward the
+    /// side the face's normal points to, negative away. The other modes ignore it.
+    pub angle: f64,
+}
+
+// Copied as references are, whatever `B` is (a derive would ask `B: Copy`).
+impl<B> Clone for ExtendLimit<'_, B> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<B> Copy for ExtendLimit<'_, B> {}
+impl<B> Clone for ExtendOptions<'_, B> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<B> Copy for ExtendOptions<'_, B> {}

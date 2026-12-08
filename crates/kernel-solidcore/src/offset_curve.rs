@@ -36,14 +36,7 @@ const SIDE_VOTES: usize = 32;
 /// Bisection steps that find where the offset crosses the face's boundary.
 const EDGE_STEPS: usize = 48;
 
-/// What the offset is taken from.
-#[derive(Clone, Copy, Debug)]
-pub enum OffsetFrom<'a> {
-    /// The face's edge nearest the point.
-    Edge(Vec3),
-    /// Curves lying on the face, each its exact record curve on its interval.
-    Curves(&'a [(brep::Curve, [f64; 2])]),
-}
+pub use solidcraft_kernel_api::op_values::OffsetFrom;
 
 pub use solidcraft_kernel_api::op_values::FaceOffset;
 

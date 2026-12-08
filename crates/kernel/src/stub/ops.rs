@@ -1344,3 +1344,45 @@ pub fn meeting_edges(
 pub fn ruled_surface_with(_body: &Body, _at: &[Vec3], _r: &solidcraft_kernel_api::op_values::Ruled, _handles: &[Option<Vec<Vec3>>]) -> Result<Body> {
     refused("ruled surface with")
 }
+
+/// How far an extension goes, over the stub's body.
+pub type ExtendLimit<'a> = solidcraft_kernel_api::op_values::ExtendLimit<'a, Body>;
+/// What an extension of a surface does, over the stub's body.
+pub type ExtendOptions<'a> = solidcraft_kernel_api::op_values::ExtendOptions<'a, Body>;
+
+/// The faces at `at` extended past their edges as `opts` says.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn extend_surface(_body: &Body, _at: &[Vec3], _opts: &ExtendOptions) -> Result<Body> {
+    refused("extend surface")
+}
+
+/// Face `face` with its holes `holes` (and its outer trim, when `outer`) removed.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn untrim(_body: &Body, _face: usize, _holes: solidcraft_kernel_api::op_values::UntrimHoles, _outer: bool, _in_place: bool) -> Result<Body> {
+    refused("untrim")
+}
+
+/// An offset of an edge or curves along face `face`, `distance` toward `toward`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn offset_on_face(
+    _body: &Body,
+    _face: usize,
+    _from: solidcraft_kernel_api::op_values::OffsetFrom<'_>,
+    _distance: f64,
+    _toward: Vec3,
+    _tolerance: f64,
+) -> Result<solidcraft_kernel_api::op_values::FaceOffset> {
+    refused("offset on face")
+}
+
+/// Where a loft end's arrows point: unanswered in the stub build.
+#[must_use]
+pub fn loft_end_arrows(_given: &solidcraft_kernel_api::op_values::LoftArrowsGiven) -> Option<(Vec3, Option<Vec3>)> {
+    unanswered("loft_end_arrows", None)
+}

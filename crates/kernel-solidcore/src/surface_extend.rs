@@ -69,35 +69,10 @@ pub use solidcraft_kernel_api::op_values::ExtendMode;
 /// ([`solidcore_ops::ruled_strip::ANGLE_LIMIT`]).
 pub const LAW_ANGLE_LIMIT: f64 = solidcore_ops::ruled_strip::ANGLE_LIMIT;
 
-/// How far an extension goes.
-#[derive(Clone, Copy, Debug)]
-pub enum ExtendLimit<'a> {
-    /// This far from the edge, measured across the surface.
-    Distance(f64),
-    /// To where it meets a plane, or the surface of a face (extended).
-    UpTo(&'a SplitTool<'a>),
-    /// To where it first runs into a whole body, any face of it as it is, never extended (natural
-    /// or law). An extension part of which never meets the body is refused.
-    UpToBody(&'a Body),
-    /// Back to the surface's own bounds (natural only), undoing a trim: a free-form surface's
-    /// parameter box, an analytic surface's the box of the face's own span.
-    Bounds,
-}
-
-/// What [`extend_surface`] does.
-#[derive(Clone, Copy, Debug)]
-pub struct ExtendOptions<'a> {
-    pub mode: ExtendMode,
-    pub limit: ExtendLimit<'a>,
-    /// Lengthen the edges next to an extended edge to meet the extension. On a face that is its
-    /// surface's whole box those edges are parameter lines, which the extension continues.
-    pub neighbours: bool,
-    /// The law extension's angle to the surface at the edge (radians, between −90° and 90°
-    /// exclusive): 0 continues the surface tangent to it; positive turns the strip toward the
-    /// side the face's normal points to, negative away. The other modes ignore it.
-    pub angle: f64,
-}
-
+/// How far an extension goes, over solidcore's body.
+pub type ExtendLimit<'a> = solidcraft_kernel_api::op_values::ExtendLimit<'a, Body>;
+/// What [`extend_surface`] does, over solidcore's body.
+pub type ExtendOptions<'a> = solidcraft_kernel_api::op_values::ExtendOptions<'a, Body>;
 /// The boundary edges of `body` picked by points on them, extended as `opts` says. The result is
 /// a surface body whose history is over `[body]`: an extended face is the face it was (bounded
 /// differently) and its edges the edges they continue.
