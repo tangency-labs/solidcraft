@@ -1274,6 +1274,54 @@ fn deleting_a_cut_source_releases_its_pieces() {
     assert!(sk.curves.iter().all(|c| c.cut_from.as_deref() != Some(bottom.as_str())));
 }
 
+/// The pieces of a broken projected arc share one centre tied to the source's (#8979), so they
+/// follow the source when its centre moves, not only its radius, even after the piece that was
+/// tied there first is deleted.
+#[test]
+fn a_broken_projected_arc_follows_its_moving_centre() {
+    for delete_anchor in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.change", json!({"name": "r", "expression": "10 mm"}));
+        run(&mut s, "parameters.change", json!({"name": "cx", "expression": "3 mm"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Source"}));
+        let arc = run(&mut s, "sketch.arc.center_point", json!({"center": [3, 4], "start": [13, 4], "sweep": 180}))["created"]["curves"][0]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let centre = format!("{arc}.center");
+        run(&mut s, "sketch.dimension", json!({"entities": ["origin", centre.clone()], "type": "horizontal", "value": "cx"}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["origin", centre], "type": "vertical", "value": 4}));
+        run(&mut s, "sketch.dimension", json!({"entities": [arc], "type": "radius", "value": "r"}));
+        run(&mut s, "sketch.finish", json!({}));
+        let target = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Target"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.project", json!({"refs": [{"sketch": "Source", "curve": arc}]}));
+        let projected = s.doc.sketch(target).unwrap().curves.iter().find(|c| c.link.is_some()).unwrap().id.clone();
+        run(&mut s, "sketch.break", json!({"curve": projected, "points": [[3, 14]]}));
+        let pieces = pieces_of(s.doc.sketch(target).unwrap(), &projected);
+        assert_eq!(pieces.len(), 2, "{pieces:?}");
+        if delete_anchor {
+            run(&mut s, "sketch.delete", json!({"entities": [pieces[0].clone()]}));
+        }
+        assert_solved(&mut s);
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "parameters.change", json!({"name": "cx", "expression": "8 mm"}));
+        run(&mut s, "parameters.change", json!({"name": "r", "expression": "12 mm"}));
+        let sk = evaluated(&s, target);
+        let left = pieces_of(&sk, &projected);
+        assert_eq!(left.len(), if delete_anchor { 1 } else { 2 }, "{left:?}");
+        for piece in left {
+            let solidcraft_sketch::CurveKind::Arc { c, a, b } = sk.curves[sk.curve_index(&piece).unwrap()].kind else {
+                panic!("{piece} is not an arc")
+            };
+            let c = sk.point(c).unwrap();
+            assert!((c.x - 8.0).abs() < 1e-6 && (c.y - 4.0).abs() < 1e-6, "{piece} keeps the source's centre: {c:?}");
+            for end in [sk.point(a).unwrap(), sk.point(b).unwrap()] {
+                assert!(((end - c).len() - 12.0).abs() < 1e-6, "{piece} keeps to the source's circle: {end:?}");
+            }
+        }
+    }
+}
+
 /// A projected spline and projected text are refused for a live cut, with the way out named.
 #[test]
 fn live_cut_refuses_what_it_cannot_follow() {

@@ -532,7 +532,9 @@ fn tie(sk: &mut Sketch, pieces: &[usize]) -> Result<()> {
     }
     for w in pieces.windows(2) {
         let (a, b) = (w[0], w[1]);
-        let source = |i: usize| sk.curves.get(i).and_then(|c| c.cut_from.as_deref());
+        // Only a source still in the sketch ties them; pieces naming one that is gone keep the
+        // tie to each other.
+        let source = |i: usize| sk.curves.get(i).and_then(|c| c.cut_from.as_deref()).and_then(|id| sk.curve_index(id));
         if source(a).is_some() && source(a) == source(b) {
             continue;
         }
@@ -550,14 +552,17 @@ fn tie_to_source(sk: &mut Sketch, ci: usize) -> Result<()> {
     if src == ci {
         return Ok(());
     }
+    // Only the tie of the piece's kind counts: Equal between lines is an equal length, which
+    // does not hold the piece on the source's line.
+    let line = matches!(sk.curves.get(ci).map(|c| &c.kind), Some(CurveKind::Line { .. }));
     let tied = sk.constraints.iter().any(|k| match k.kind {
-        ConstraintKind::Collinear { a, b } | ConstraintKind::Equal { a, b } => (a == ci && b == src) || (a == src && b == ci),
+        ConstraintKind::Collinear { a, b } if line => (a == ci && b == src) || (a == src && b == ci),
+        ConstraintKind::Equal { a, b } if !line => (a == ci && b == src) || (a == src && b == ci),
         _ => false,
     });
     if tied {
         return Ok(());
     }
-    let line = matches!(sk.curves.get(ci).map(|c| &c.kind), Some(CurveKind::Line { .. }));
     add_c(sk, if line { ConstraintKind::Collinear { a: ci, b: src } } else { ConstraintKind::Equal { a: ci, b: src } })?;
     Ok(())
 }
