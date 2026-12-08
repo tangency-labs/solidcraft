@@ -6887,6 +6887,7 @@ name = "solidcraft-kernel-services"
 version = "0.58.3"
 dependencies = [
  "cad-geom",
+ "cad-mesh",
  "cad-values",
  "solidcore-ops",
  "solidcore-record",
