@@ -17033,6 +17033,32 @@ fn cone_with_a_flat_touching_its_rim() -> (Body, Vec<usize>) {
     (body, chain.members)
 }
 
+/// Exact rim contact must keep the plane/cone section analytic, not fit it.
+#[test]
+fn plane_touching_a_cone_rim_keeps_its_exact_hyperbola() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+
+    all_fixes();
+    let cone = make_cone([0.0; 3], 100.0, 50.0, 100.0).unwrap();
+    let tool = make_box([-150.0, 50.0, -10.0], [300.0, 200.0, 120.0]).unwrap();
+    let body = boolean(cone, tool, BooleanOp::Subtract).unwrap().unwrap();
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+
+    // At z = 50 the cone radius is 75; on y = 50 the positive branch
+    // is at x = sqrt(75^2 - 50^2). Do not require an exact pick to measure it.
+    let (k, brep) = kernel_copy(&body);
+    let q = Vec3::new(3125.0_f64.sqrt(), 50.0, 50.0);
+    let mut distance = f64::INFINITY;
+    for &edge in brep.edge_list() {
+        let nearest = edge_closest_point(&k, &brep, edge, q).unwrap();
+        distance = distance.min(nearest.closest.distance);
+    }
+    assert!(
+        distance <= 1e-12,
+        "exact plane/cone midpoint miss: {distance:e} mm"
+    );
+}
+
 /// The volume of [`cone_with_a_flat_touching_its_rim`] with its chain rounded at whole radii
 /// 1 to 20, by hand (index r - 1), and of the body before, 1 602 067.7916.
 ///
