@@ -1034,6 +1034,13 @@ impl Backend for DocumentScopedBackend<'_> {
         self.inner.call(method, params)
     }
 
+    fn call_batch(&mut self, mut params: Value) -> Result<Value, crate::backend::BatchCallError> {
+        if let Some(o) = params.as_object_mut() {
+            o.entry("document").or_insert_with(|| self.document.clone());
+        }
+        self.inner.call_batch(params)
+    }
+
     fn supports_plugin_tools(&mut self) -> bool {
         self.inner.supports_plugin_tools()
     }

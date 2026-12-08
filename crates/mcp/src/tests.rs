@@ -8380,3 +8380,25 @@ fn document_argument_targets_remote_calls_and_guards_headless() {
     let ok = raw_tool(&mut headless, "inspect_design", json!({"document": matching_id, "measure": false, "sketches": false}));
     assert_ne!(ok["result"]["isError"], true, "{ok}");
 }
+
+#[test]
+fn document_scoped_batch_preserves_explicit_app_refusal() {
+    let (addr, seen) = scripted_app(|req| match req["method"].as_str() {
+        Some("engine.batch") => {
+            assert_eq!(req["params"]["document"], json!("bg-1"), "{req:?}");
+            json!({"ok": false, "error": "read-only document cannot be modified"})
+        }
+        _ => json!({"ok": true, "result": {}}),
+    });
+    let mut remote = crate::Remote::new(&addr, None);
+    let r = crate::tools::call_tool(
+        &mut remote,
+        "batch",
+        &json!({"document": "bg-1", "commands": [{"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5}}]}),
+    );
+    assert_eq!(r["isError"], true, "{r}");
+    let text = r["content"][0]["text"].as_str().unwrap_or("");
+    assert!(text.contains("read-only document cannot be modified"), "{r}");
+    assert!(!text.contains("did not answer") && !text.contains("may have run"), "{r}");
+    let _log = seen.lock().unwrap();
+}
