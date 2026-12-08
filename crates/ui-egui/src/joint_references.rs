@@ -108,9 +108,11 @@ fn side_references(app: &SolveApp, side: &JointOrigin, out: &mut Vec<Sel>) {
         }
         if !n.faces.is_empty() {
             let face_names = solidcraft_engine::doc::naming::face_names(b);
+            let pick = pick_of(&side.snap);
             for face in &n.faces {
+                // The face is found by the name the joint stores; the doc crate gives a point on it.
                 if let Some(index) = face_names.iter().position(|f| f == face)
-                    && let Some(point) = face_point(b, index)
+                    && let Some((_, point)) = solidcraft_engine::doc::naming::face_on_body(b, face, pick)
                 {
                     out.push(Sel::Face { body: b.name.clone(), index, point });
                 }
@@ -130,10 +132,13 @@ fn side_references(app: &SolveApp, side: &JointOrigin, out: &mut Vec<Sel>) {
     }
 }
 
-/// A point on face `index` of `b` as the view draws it: the middle of its first triangle.
-fn face_point(b: &solidcraft_engine::doc::ModelBody, index: usize) -> Option<cad_values::Vec3> {
-    let m = b.mesh();
-    m.triangles.iter().zip(&m.tri_face).find(|(_, f)| **f as usize == index).and_then(|(t, _)| m.tri(t)).map(|[a, b, c]| (a + b + c) / 3.0)
+/// Where a side was picked: the point on the named face nearest it is the face's point. A side
+/// between two faces has none, and any point still finds a point on the named face.
+fn pick_of(snap: &Snap) -> cad_values::Vec3 {
+    match snap {
+        Snap::FaceCenter { pick, .. } | Snap::CircleCenter { pick, .. } | Snap::Edge { pick, .. } => *pick,
+        _ => cad_values::Vec3::new(0.0, 0.0, 0.0),
+    }
 }
 
 /// The name the view gives the plane a side is on: one of the design's origin planes, or a
