@@ -6566,6 +6566,25 @@ pub(crate) fn action_labels(kind: &Kind) -> (&'static str, &'static str) {
     }
 }
 
+/// A dialog dropped by its title at `dropped`: beside the navigation bar it docks there for this
+/// tool, and opens there next time; dropped away from it, it floats where it was dropped and the
+/// next opens at the view's edge. `docked`: how far from the view's edge its docked place was.
+fn dock_by_bar(app: &mut SolveApp, ctx: &egui::Context, (d, key): (&Dialog, &str), dropped: egui::Rect, docked: egui::Vec2) {
+    let tool = title_of(d);
+    let view = app.viewport.rect.unwrap_or_else(|| ctx.content_rect());
+    match crate::canvas::dialog_bar_side(ctx, view, dropped) {
+        Some(side) => {
+            app.preferences.dialog_dock.insert(tool.to_owned(), crate::canvas::BarDock::pref(Some(side)).to_owned());
+            crate::frame::set_dock_offset(ctx, key, egui::Vec2::ZERO);
+        }
+        None if app.preferences.dialog_dock.remove(tool).is_some() => {
+            let to = crate::frame::dock_offset_of(ctx, key, d.opened);
+            crate::frame::set_dock_offset(ctx, key, to + docked);
+        }
+        None => {}
+    }
+}
+
 /// Whether OK and Cancel in the view's corner act on the dialog (#6709): every docked dialog;
 /// a deletion asks in a modal card of its own, which the corner must not answer.
 pub(crate) fn corner_confirms(d: &Dialog) -> bool {
@@ -6665,10 +6684,17 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let drag_key = side.dialog_offset_key();
     let moved = crate::frame::dock_offset_of(ctx, drag_key, d.opened);
-    let docked = egui::pos2(side.anchor_x(placement), top);
+    let edge = egui::pos2(side.anchor_x(placement), top);
     let drag_bounds = crate::shell::tool_drag_rect(app, vp);
     // Endplate Connector's dialog ends above History (the shared bounds let a tool sheet cover it).
     let drag_bounds = if matches!(d.kind, Kind::EndPlate(_)) { crate::shell::bottom_readout_rect(app, drag_bounds) } else { drag_bounds };
+    let window_id = egui::Id::unique(("sc_dialog", title_of(&d)));
+    // A dialog dropped beside the navigation bar opens there, for this tool, until dragged away.
+    let by_bar = app.preferences.dialog_dock.get(title_of(&d)).and_then(|s| crate::canvas::BarDock::from_pref(s)).and_then(|dock| {
+        let size = ctx.memory(|m| m.area_rect(window_id)).map_or(egui::vec2(card_width(&d), 300.0), |r| r.size());
+        crate::canvas::dialog_by_bar(ctx, drag_bounds, dock, size)
+    });
+    let docked = by_bar.unwrap_or(edge);
     let anchor = crate::frame::offset_anchor(docked, moved, drag_bounds, side);
     let mut keep = true;
     let mut ok = false;
@@ -6745,8 +6771,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let fixed_width = manager && !chart_rule;
     let grow_key = egui::Id::unique(("sc_dialog_label_grow", raw_title));
     let label_grow = ctx.data(|data| data.get_temp::<f32>(grow_key)).unwrap_or(0.0).min((vp.width() - t.space_24 - card_width(&d)).max(0.0));
-    let panel = crate::ui_kit::Panel::new(&heading, egui::Id::unique(("sc_dialog", title_of(&d))), anchor, drag_bounds, side, frame);
-    let max_width = (docked.x - drag_bounds.left()).max(crate::frame::DIALOG_MIN_W);
+    let panel = crate::ui_kit::Panel::new(&heading, window_id, anchor, drag_bounds, side, frame);
+    let max_width = (edge.x - drag_bounds.left()).max(crate::frame::DIALOG_MIN_W);
     // The configuration table's card is resized by its edges, like the Parameters card (T-693).
     let sized = matches!(d.kind, Kind::Motion(crate::dialogs_motion::Mo::Configurations { .. })).then_some(CONFIGURATIONS_SIZE);
     let body_height = if weld { Some(vp.height()) } else { sized.as_ref().and_then(|size| size.height(ctx)) };
@@ -6873,6 +6899,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             size.apply(ctx, resize, host.panel.width, host.panel.last_body_height(ctx), vp);
         }
         app.viewport.dialog_rect = response.filter(|_| painted).map(|r| r.response.rect);
+        if let (Some(by), Some(rect)) = (crate::frame::dock_dropped(ctx, drag_key), app.viewport.dialog_rect) {
+            dock_by_bar(app, ctx, (&d, drag_key), rect.translate(by), docked - edge);
+        }
         // OK and Cancel in the view's corner do what the dialog's own do (#6709).
         if app.issue_report.draft.is_none() {
             match corner {

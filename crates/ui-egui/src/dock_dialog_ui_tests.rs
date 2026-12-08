@@ -236,3 +236,76 @@ fn a_dragged_dialog_is_forgotten_when_the_next_opens_on_the_next_frame() {
         }
     }
 }
+
+/// A tool's dialog dropped by its title beside the navigation bar at the bottom of the view docks
+/// there, left or right of the bar, and that tool's dialog opens there again; another tool's
+/// still opens at the view's edge. Dragged away from the bar it floats where it was dropped, and
+/// the next opens at the edge again.
+#[test]
+fn a_dialog_dropped_beside_the_navigation_bar_docks_there_for_its_tool() {
+    use crate::scenario::Harness;
+    use serde_json::json;
+    for mode in [crate::ui_kit::LayoutMode::Floating, crate::ui_kit::LayoutMode::Docked] {
+        let mut h = Harness::new();
+        h.call("ui.set", json!({"layout":mode}));
+        h.call("ui.resize", json!({"width":1600.0,"height":900.0}));
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[10,10]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"distance":10})).unwrap();
+        let open = |h: &mut Harness, tool: &str| {
+            h.step(&json!({"start":tool})).unwrap();
+            h.frames(8);
+            h.app.viewport.dialog_rect.unwrap()
+        };
+        let close = |h: &mut Harness| {
+            h.step(&json!({"key":"Escape"})).unwrap();
+            h.frames(3);
+            assert!(h.app.dialog.is_none());
+        };
+        // Drag the dialog by its title so its top-left corner lands at `to`.
+        let drop_at = |h: &mut Harness, to: egui::Pos2| {
+            let from = h.app.viewport.dialog_rect.unwrap();
+            let title = crate::scenario::handle_at("dialog:title").unwrap();
+            let end = title + (to - from.min);
+            h.call("ui.drag", json!({"x0":title.x,"y0":title.y,"x1":end.x,"y1":end.y,"steps":8}));
+            h.frames(10);
+            h.app.viewport.dialog_rect.unwrap()
+        };
+        let rest = open(&mut h, "solid.extrude");
+        let bar = crate::scenario::rect_of("nav:outer").expect("the navigation bar");
+        assert!(bar.center().y > rest.center().y, "{mode:?}: the bar is at the bottom of the view: {bar:?}");
+        let beside_left = |r: egui::Rect, bar: egui::Rect| (r.right() - (bar.left() - 8.0)).abs() < 2.0 && (r.bottom() - bar.bottom()).abs() < 2.0;
+        let beside_right = |r: egui::Rect, bar: egui::Rect| (r.left() - (bar.right() + 8.0)).abs() < 2.0 && (r.bottom() - bar.bottom()).abs() < 2.0;
+
+        // Dropped a little left of the bar and above it: it snaps beside it, level with its bottom.
+        let docked = drop_at(&mut h, egui::pos2(bar.left() - rest.width() - 20.0, bar.bottom() - rest.height() - 15.0));
+        assert!(beside_left(docked, bar), "{mode:?}: docked left of the bar {bar:?}: {docked:?}");
+        close(&mut h);
+        let again = open(&mut h, "solid.extrude");
+        assert!(beside_left(again, bar), "{mode:?}: Extrude opens docked again: {again:?}");
+        close(&mut h);
+        let shell = open(&mut h, "solid.shell");
+        assert!(
+            (shell.right() - rest.right()).abs() < 2.0 && !shell.intersects(bar.expand(8.5)),
+            "{mode:?}: another tool opens at the edge: {shell:?}"
+        );
+        close(&mut h);
+
+        // Moved to the bar's right side.
+        open(&mut h, "solid.extrude");
+        let right = drop_at(&mut h, egui::pos2(bar.right() + 25.0, bar.bottom() - rest.height() - 10.0));
+        assert!(beside_right(right, bar), "{mode:?}: docked right of the bar {bar:?}: {right:?}");
+        close(&mut h);
+        let again = open(&mut h, "solid.extrude");
+        assert!(beside_right(again, bar), "{mode:?}: Extrude opens docked right: {again:?}");
+
+        // Dragged away it floats where it was dropped, and the next opens at the edge.
+        let away = again.min - egui::vec2(300.0, 40.0);
+        let floating = drop_at(&mut h, away);
+        assert!((floating.min - away).length() < 3.0, "{mode:?}: floats where dropped: {floating:?}");
+        close(&mut h);
+        let next = open(&mut h, "solid.extrude");
+        assert!((next.min - rest.min).length() < 2.0, "{mode:?}: opens at the edge again: {rest:?} -> {next:?}");
+    }
+}

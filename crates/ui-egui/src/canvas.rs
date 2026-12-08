@@ -1985,6 +1985,37 @@ fn nav_bar_in(ctx: &egui::Context, view: egui::Rect) -> Option<egui::Rect> {
     bars.into_iter().rev().find(|(f, r)| f.saturating_add(1) >= frame && r.is_positive() && view.intersects(*r)).map(|(_, r)| r)
 }
 
+/// How near the navigation bar (px, edge to edge) a command dialog dropped by its title docks
+/// beside it.
+const DIALOG_DOCK_SNAP: f32 = 32.0;
+
+/// The side of the navigation bar a command dialog dropped at `rect` docks to: beside it on the
+/// left or right, its near edge within [`DIALOG_DOCK_SNAP`] of the bar's end (a little over it
+/// too) and level with the bar. None: no bar, or not dropped beside it.
+pub(crate) fn dialog_bar_side(ctx: &egui::Context, view: egui::Rect, rect: egui::Rect) -> Option<BarDock> {
+    let bar = nav_bar_in(ctx, view)?;
+    let (side, gap) =
+        if rect.center().x < bar.center().x { (BarDock::Left, bar.left() - rect.right()) } else { (BarDock::Right, rect.left() - bar.right()) };
+    let level = rect.top() <= bar.center().y && rect.bottom() + DIALOG_DOCK_SNAP >= bar.center().y;
+    (rect.is_finite() && gap.abs() <= DIALOG_DOCK_SNAP && level).then_some(side)
+}
+
+/// The top-right corner of a command dialog of `size` docked to `side` of the navigation bar:
+/// beside the bar, its bottom level with the bar's, growing upward. The other side when this
+/// one has no room in `view`; None when neither has, or there is no bar.
+pub(crate) fn dialog_by_bar(ctx: &egui::Context, view: egui::Rect, side: BarDock, size: egui::Vec2) -> Option<egui::Pos2> {
+    let bar = nav_bar_in(ctx, view)?;
+    let other = if side == BarDock::Left { BarDock::Right } else { BarDock::Left };
+    [side, other].into_iter().find_map(|s| {
+        let right = match s {
+            BarDock::Left => bar.left() - DOCK_GAP,
+            BarDock::Right => bar.right() + DOCK_GAP + size.x,
+            BarDock::Inward => return None,
+        };
+        (right - size.x >= view.left() && right <= view.right()).then(|| egui::pos2(right, (bar.bottom() - size.y).max(view.top())))
+    })
+}
+
 fn box_grip(ui: &mut egui::Ui, area: egui::Id, view: egui::Rect) {
     let ctx = ui.ctx().clone();
     let shown = ctx.memory(|m| m.area_rect(area));

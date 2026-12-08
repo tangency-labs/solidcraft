@@ -34,6 +34,10 @@ macro_rules! unpaged_preferences {
             /// Imported theme files (`theme_files`), kept here so they also work in the browser.
             #[serde(deserialize_with = "themes_that_read")]
             custom_themes: Vec<crate::theme_files::ThemeFile> = Vec::new();
+            /// Command dialogs docked beside the navigation bar: per dialog title, "left" or "right" of
+            /// the bar. Set by dropping a dialog by its title next to the bar, removed by dragging it
+            /// away; no Preferences page shows or resets it, like a panel's place.
+            dialog_dock: std::collections::BTreeMap<String, String> = Default::default();
             /// The user has agreed to Open with EasyPrint uploading a model to Printables' servers.
             easyprint_consent: bool = false;
             /// The distance the last new extrude was applied with, in mm (empty until one is); kept when
