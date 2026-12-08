@@ -2507,14 +2507,17 @@ pub const JSON_CANT_CARRY: &str = "a .json design can't carry";
 /// that data is kept only in a container, as its own parts, never as text. Saving such a design as
 /// JSON is refused, naming what it holds, rather than leaving the data out.
 pub fn write_design(doc: &Document) -> Result<Vec<u8>> {
-    let binary = doc.binary_data();
-    if !binary.is_empty() {
-        return Err(IoError::Invalid(format!(
-            "this design holds {} that {JSON_CANT_CARRY}: save it as a .{DESIGN_EXT} design",
-            binary.join(" and ")
-        )));
+    if let Some(why) = json_refusal(doc) {
+        return Err(IoError::Invalid(why));
     }
     design::reopens(doc.to_json_checked()?.into_bytes())
+}
+
+/// Why `doc` can't be saved as plain JSON, if it can't: it holds binary data. It depends only on
+/// the design, so a window can refuse before it starts a save.
+pub fn json_refusal(doc: &Document) -> Option<String> {
+    let binary = doc.binary_data();
+    (!binary.is_empty()).then(|| format!("this design holds {} that {JSON_CANT_CARRY}: save it as a .{DESIGN_EXT} design", binary.join(" and ")))
 }
 
 /// Parse a binary or ASCII STL (used by tests and round-trip checks): triangles.

@@ -137,6 +137,12 @@ impl Saving {
 /// taken up by [`tick`]. A browser host acknowledges its own write through the same tick.
 /// Returns true while the save is under way.
 pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bool {
+    // A plain-JSON save of a design holding images is refused before any save starts: the
+    // refusal depends only on the design, so it never waits behind a save worker (#28675).
+    if let Some(e) = json_refused(app, &params) {
+        finish_result(app, command, &Err(e));
+        return false;
+    }
     // An assembly reading its links for a part edited in place takes them up when the read is
     // done: a save before then would record a design that is about to change as saved.
     if let Some(name) = crate::edit_in_place::refreshing_assembly(app) {
@@ -845,6 +851,19 @@ pub(crate) fn run_save_all(app: &mut SolveApp, p: &Value) -> Result<Value, Strin
     serde_json::to_value(result).map_err(|e| format!("file.save_all: {e}"))
 }
 
+/// The refusal a plain-JSON save of this design gets, with the path it was going to.
+fn json_refused(app: &SolveApp, params: &Value) -> Option<String> {
+    let path = params.get("path").and_then(Value::as_str).or(app.session.path.as_deref())?;
+    let json = match params.get("format").and_then(Value::as_str) {
+        Some(format) => format == "json",
+        None => std::path::Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("json")),
+    };
+    if !json {
+        return None;
+    }
+    solidcraft_engine::io::json_refusal(&app.session.doc).map(|why| format!("{path}: {why}"))
+}
+
 fn finish_result(app: &mut SolveApp, command: &str, result: &Result<Value, String>) {
     app.finish_command(command, result);
     offer_container(app, result);
@@ -1421,6 +1440,7 @@ mod tests {
 
     /// A design holding binary data (here a plugin's file) can't be a plain JSON design: Save As
     /// .json is refused, writes nothing, keeps the design unsaved, and its toast offers Save as .sc.
+    /// It is refused before a save starts, so no save worker can hold the window (#28675).
     #[test]
     fn a_json_save_of_binary_data_is_refused_and_offers_a_container() {
         let mut h = crate::scenario::Harness::new();
