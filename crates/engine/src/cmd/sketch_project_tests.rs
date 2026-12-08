@@ -5828,7 +5828,7 @@ fn a_revolved_fit_spline_projects_its_outline_as_one_lean_spline_per_side() {
                 let (dx, dy) = (b.x - a.x, b.y - a.y);
                 let l2 = dx * dx + dy * dy;
                 let t = if l2 > 0. { (((qx - a.x) * dx + (qy - a.y) * dy) / l2).clamp(0., 1.) } else { 0. };
-                (a.x + t * dx - qx).hypot(a.y + t * dy - qy)
+                (a.x + t * dx - qx).det_hypot(a.y + t * dy - qy)
             };
             let gap = profile.windows(2).map(|w| to_segment(w[0], w[1])).fold(f64::INFINITY, f64::min);
             assert!(gap < 1e-2, "{p:?} is {gap} mm off the profile");

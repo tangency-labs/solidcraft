@@ -1449,7 +1449,7 @@ mod tests {
     fn a_leaning_plate_s_thickness_is_read_past_its_cut_foot() {
         let lean: f64 = 60.0;
         let (plate, base) = leaning_at(lean, [-60.0, 60.0]);
-        let (h, (s, c)) = (half_foot_at(lean), lean.to_radians().sin_cos());
+        let (h, (s, c)) = (half_foot_at(lean), lean.to_radians().det_sin_cos());
         let side = [h - 20.0 * c, 0.0, 20.0 * s];
         let mut w = weld(&plate, vec![FilletPick::Faces([side, [40.0, 0.0, 0.0]])], FilletSize::Throat(2.0), FilletFace::Flat);
         w.others = vec![&base];
