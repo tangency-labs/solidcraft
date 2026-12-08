@@ -48,6 +48,7 @@ pub mod face_surface;
 pub mod faces;
 pub mod fit;
 pub mod foot_blend;
+pub mod forms;
 pub mod hatch;
 pub mod held;
 pub mod lines;
