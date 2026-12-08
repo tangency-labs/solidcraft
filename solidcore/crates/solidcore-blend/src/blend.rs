@@ -34,6 +34,7 @@ pub use solidcore_kernel::blend::fillet_section;
 pub mod fillet_solver;
 pub mod fillet_standard_solver;
 pub mod fillet_tangent_rollover;
+pub mod fit_search;
 pub use solidcore_kernel::blend::foot_blend;
 pub use solidcore_kernel::blend::hcr;
 pub mod identify_fillet;
