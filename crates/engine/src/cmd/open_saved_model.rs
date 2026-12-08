@@ -881,6 +881,10 @@ impl Session {
             // open that rebuilt first opens it, so nothing unsaved is made of it.
             self.take_realigned(realigned);
         }
+        // The undo and redo steps taken until now keep the other build's results
+        // ([`crate::Snapshot::evaluated`]) under this build's fingerprints: taking one would bring
+        // that build's bodies back as this build's model. They are evaluated again instead.
+        self.forget_step_evaluations();
         if let Some((mut doc, mut model, said)) = kept {
             // Named after the file a save gave it meanwhile, as the design is now.
             doc.name.clone_from(&self.doc.name);
