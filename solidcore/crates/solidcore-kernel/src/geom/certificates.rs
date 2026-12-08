@@ -99,7 +99,8 @@ pub enum Proof {
     /// again for each trim a face move carries, kept or not (#21609).
     ConeNetResidual = 5,
     /// A face's offset by a distance proved neither to collapse nor to fold over the face (the
-    /// shell's fold test, `refuse_singular_or_folding_offset` in solidcore-offset): only a pass
+    /// shell's fold test, `refuse_singular_or_folding_offset` in solidcore-offset, keyed by
+    /// `query::face::key_of_face`): only a pass
     /// is kept. A shell the body check refuses is built again certified, and that build asked
     /// the same faces the same test.
     OffsetFold = 6,
@@ -244,34 +245,6 @@ pub(crate) fn key_of_content(
         for part in parts {
             part.content(d)?;
         }
-        d.f64s(numbers);
-        Some(())
-    })
-}
-
-/// The key of `proof` on face `f` of `b` ([`crate::query::face::bounds_memo::face_digest`]: its
-/// surface, tolerance, UV domain, loops, trims, edge curves, intervals and tolerances, and
-/// vertices), the surface `surface` (none when it has no digest), the B-rep's tolerance and the
-/// numbers `numbers`, with the kernel's tolerances and fixes ([`key`]). The kernel's context is
-/// not in it: for a proof that reads only those. `None` as [`key`], or when the face has no
-/// digest.
-pub fn key_of_face(
-    k: &Kernel,
-    proof: Proof,
-    b: &crate::topology::Brep,
-    f: crate::topology::FaceId,
-    surface: &crate::surface::surface::Surface,
-    numbers: &[f64],
-) -> Option<ContentId> {
-    key(k, proof, true, |d| {
-        let mut salt = Digest::new();
-        salt.f64(b.tolerance());
-        d.hashed(&crate::query::face::bounds_memo::face_digest(
-            b,
-            f,
-            salt.finish(),
-        )?);
-        surface.content(d)?;
         d.f64s(numbers);
         Some(())
     })

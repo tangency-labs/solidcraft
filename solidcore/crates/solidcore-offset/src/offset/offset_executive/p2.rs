@@ -341,7 +341,8 @@ fn refuse_singular_or_folding_offset(
     offset: &crate::surface::offset_surface::OffsetSurface,
     operation: &'static str,
 ) -> Result<()> {
-    use crate::geom::certificates::{key_of_face, proved_once, Proof, Rigor};
+    use crate::geom::certificates::{proved_once, Proof, Rigor};
+    use crate::query::face::key_of_face;
     let distance = offset.offset_distance();
     let resolution = original.tolerance();
     let key = key_of_face(
