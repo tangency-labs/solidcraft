@@ -3470,14 +3470,14 @@ pub fn attach_rgba(app: &mut SolveApp, width: usize, height: usize, rgba: &[u8])
 }
 
 /// Attach the picture on the clipboard, if it holds one.
-#[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
+#[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "ios", target_os = "android"))))]
 pub fn paste_picture(app: &mut SolveApp) -> std::result::Result<String, String> {
     let image = arboard::Clipboard::new().and_then(|mut c| c.get_image()).map_err(|_| tr!("ui.agent_chat_no_picture").to_string())?;
     attach_rgba(app, image.width, image.height, &image.bytes)
 }
 
 /// Paste a picture using the host's explicit, permission-respecting UIKit pasteboard read.
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "android"))]
 pub fn paste_picture(app: &mut SolveApp) -> std::result::Result<String, String> {
     let png = app.services.clipboard_image_png.as_ref().and_then(|read| read()).ok_or_else(|| tr!("ui.agent_chat_no_picture").to_string())?;
     let image = image::load_from_memory_with_format(&png, image::ImageFormat::Png).map_err(|error| error.to_string())?.into_rgba8();

@@ -19,10 +19,10 @@ use std::path::{Path, PathBuf};
 #[cfg(all(target_os = "ios", not(target_abi = "sim"), feature = "ios-development-plugins"))]
 compile_error!("ios-development-plugins is restricted to local iOS Simulator builds and must not be distributed");
 
-/// Downloaded packages are unavailable in the first iPad beta, including packages left by older
-/// builds. The explicit local simulator feature is a development tool, never a review-time switch.
+/// Downloaded packages are unavailable in the first mobile betas, including packages left by
+/// older builds. The iPad simulator feature is a development tool, never a review-time switch.
 pub const fn available() -> bool {
-    !cfg!(target_os = "ios") || cfg!(all(target_abi = "sim", feature = "ios-development-plugins"))
+    !cfg!(any(target_os = "ios", target_os = "android")) || cfg!(all(target_os = "ios", target_abi = "sim", feature = "ios-development-plugins"))
 }
 
 pub(crate) fn require_available() -> craft_plugin::Result<()> {
@@ -30,8 +30,12 @@ pub(crate) fn require_available() -> craft_plugin::Result<()> {
         Ok(())
     } else {
         Err(HostError::Unsupported {
-            reason: "Downloaded plugins are disabled in this iPad beta. Plugin experiments require a separate local simulator development build."
-                .into(),
+            reason: if cfg!(target_os = "android") {
+                "Downloaded plugins are disabled in this Android preview."
+            } else {
+                "Downloaded plugins are disabled in this iPad beta. Plugin experiments require a separate local simulator development build."
+            }
+            .into(),
         })
     }
 }
@@ -1081,7 +1085,7 @@ pub(crate) use events::{record_changed_link_reads, record_link_change, record_li
 pub mod folders;
 mod form;
 pub mod github;
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub mod github_http;
 pub mod grant_store;
 pub use form::form_errors;

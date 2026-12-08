@@ -62,7 +62,7 @@ pub struct TextEditState {
     pub(crate) reported_selection: Option<CCursorRange>,
 
     /// Detect keyboard/layout reflow without fighting manual scrolling past the edit.
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "android"))]
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) ime_clip_rect: Option<crate::Rect>,
 }

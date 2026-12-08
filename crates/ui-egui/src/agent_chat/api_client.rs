@@ -967,7 +967,7 @@ impl ApiBackend {
         // One stable session ID per chat for OpenCode Go's routing and prompt cache.
         let session_id = new_session_id();
         // The same MCP server an ACP agent would get.
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         let mcp = match &ctx.bridge {
             _ if factory.is_some() && ctx.tools.is_some() => None,
             Some(b) => {
@@ -976,8 +976,8 @@ impl ApiBackend {
             }
             None => None,
         };
-        // iPadOS always uses the embedded server, even if a caller supplies a desktop bridge.
-        #[cfg(target_os = "ios")]
+        // Mobile hosts use an embedded server, even if a caller supplies a desktop bridge.
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         let mcp: Option<AgentProcess> = None;
         let handle = mcp.as_ref().map(AgentProcess::handle);
         let (cmd_tx, cmd_rx) = channel::<Cmd>();

@@ -341,7 +341,7 @@ fn clean(out: Vec<String>) -> Vec<String> {
 /// ([`crate::crash_symbols`], the stripped release app), else from the running binary's own
 /// symbol table, as a development build has.
 fn backtrace_frames() -> Vec<String> {
-    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
+    #[cfg(all(not(target_arch = "wasm32"), not(any(target_os = "ios", target_os = "android"))))]
     if let Some(frames) = crate::crash_symbols::frames() {
         return clean(frames);
     }

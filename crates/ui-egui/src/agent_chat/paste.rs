@@ -31,7 +31,7 @@ pub trait Clipboard {
 /// The system's clipboard.
 pub struct System;
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 impl Clipboard for System {
     fn files(&mut self) -> Vec<PathBuf> {
         arboard::Clipboard::new().and_then(|mut c| c.get().file_list()).unwrap_or_default()
@@ -42,7 +42,7 @@ impl Clipboard for System {
     }
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "android"))]
 impl Clipboard for System {
     fn files(&mut self) -> Vec<PathBuf> {
         Vec::new()
@@ -130,7 +130,7 @@ const SAME_PASTE_SECS: f64 = 1.5;
 /// the box doesn't type their names.
 pub fn handle(chat: &mut AgentChat, ui: &egui::Ui) -> Option<PanelAction> {
     let now = ui.input(|i| i.time);
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "android"))]
     if let Some(picture) = ui.input_mut(|input| take_picture_event(&mut input.events)) {
         // The native integration already performed the explicit system clipboard read. Do not
         // read it again on V-up (which could display another iPadOS paste permission prompt).
@@ -170,7 +170,7 @@ pub fn handle(chat: &mut AgentChat, ui: &egui::Ui) -> Option<PanelAction> {
     }
 }
 
-#[cfg(any(target_os = "ios", test))]
+#[cfg(any(target_os = "ios", target_os = "android", test))]
 fn take_picture_event(events: &mut Vec<egui::Event>) -> Option<Picture> {
     let index = events.iter().position(|event| matches!(event, egui::Event::PasteImage(_)))?;
     let egui::Event::PasteImage(image) = events.remove(index) else { return None };

@@ -483,6 +483,13 @@ fn find_system_cjk_font() -> Option<Vec<u8>> {
     }
 
     // 3. Platform-specific dynamic directory search.
+    #[cfg(target_os = "android")]
+    for dir in system_font_dirs() {
+        if let Some(bytes) = scan_dir_for_font(&dir, 2, is_cjk_font_name) {
+            return Some(bytes);
+        }
+    }
+
     #[cfg(target_os = "windows")]
     {
         if let Ok(windir) = std::env::var("WINDIR").or_else(|_| std::env::var("SystemRoot")) {
@@ -721,11 +728,15 @@ fn draws_simplified_chinese(bytes: &[u8]) -> bool {
 }
 
 /// The system and per-user font folders searched when no candidate path has a script fallback,
-/// on every desktop system (#3376, #12670: covers distro layouts like openSUSE, Flatpak, and per-user installs).
+/// on Android and desktop systems (#3376, #12670: distro layouts, Flatpak and per-user installs).
 #[cfg(not(target_arch = "wasm32"))]
 fn system_font_dirs() -> Vec<std::path::PathBuf> {
     #[cfg_attr(target_os = "ios", allow(unused_mut))]
     let mut dirs = Vec::new();
+    #[cfg(target_os = "android")]
+    for dir in ["/system/fonts", "/product/fonts"] {
+        dirs.push(std::path::PathBuf::from(dir));
+    }
     #[cfg(target_os = "windows")]
     {
         if let Ok(windir) = std::env::var("WINDIR").or_else(|_| std::env::var("SystemRoot")) {

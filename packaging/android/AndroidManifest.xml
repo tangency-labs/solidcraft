@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.solidcraft.app" android:versionCode="1" android:versionName="0.54.0">
+    <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="36" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <uses-feature android:glEsVersion="0x00030000" android:required="true" />
+    <supports-screens android:smallScreens="false" android:normalScreens="false"
+        android:largeScreens="true" android:xlargeScreens="true" android:anyDensity="true" />
+    <application android:label="SolidCraft" android:icon="@drawable/solidcraft"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar"
+        android:allowBackup="false" android:debuggable="true"
+        android:hasCode="true" android:extractNativeLibs="false">
+        <activity android:name="com.solidcraft.app.SolidCraftActivity"
+            android:exported="true" android:resizeableActivity="true"
+            android:launchMode="singleTask"
+            android:enableOnBackInvokedCallback="false"
+            android:hardwareAccelerated="false"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|screenLayout|uiMode|density">
+            <meta-data android:name="android.app.lib_name" android:value="solidcraft_android" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <provider android:name="com.solidcraft.app.SolidCraftFileProvider"
+            android:authorities="com.solidcraft.app.files" android:exported="false"
+            android:grantUriPermissions="true" />
+    </application>
+</manifest>

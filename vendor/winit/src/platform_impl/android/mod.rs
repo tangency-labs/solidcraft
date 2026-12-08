@@ -1,12 +1,12 @@
 use std::cell::Cell;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::hash::Hash;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use android_activity::input::{InputEvent, KeyAction, Keycode, MotionAction};
+use android_activity::input::{Axis, InputEvent, KeyAction, Keycode, MotionAction, ToolType};
 use android_activity::{
     AndroidApp, AndroidAppWaker, ConfigurationRef, InputStatus, MainEvent, Rect,
 };
@@ -143,6 +143,7 @@ pub struct EventLoop<T: 'static> {
     cause: StartCause,
     ignore_volume_keys: bool,
     combining_accent: Option<char>,
+    pen_contacts: HashSet<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -192,6 +193,7 @@ impl<T: 'static> EventLoop<T> {
             cause: StartCause::Init,
             ignore_volume_keys: attributes.ignore_volume_keys,
             combining_accent: None,
+            pen_contacts: HashSet::new(),
         })
     }
 
@@ -215,12 +217,25 @@ impl<T: 'static> EventLoop<T> {
                     callback(event::Event::Resumed, self.window_target());
                 },
                 MainEvent::TerminateWindow { .. } => {
+                    self.pen_contacts.clear();
+                    // Surface teardown can precede LostFocus. Cancel app/widget contacts
+                    // while the window still exists, before eframe drops its surface.
+                    if HAS_FOCUS.swap(false, Ordering::Relaxed) {
+                        callback(
+                            event::Event::WindowEvent {
+                                window_id: window::WindowId(WindowId),
+                                event: event::WindowEvent::Focused(false),
+                            },
+                            self.window_target(),
+                        );
+                    }
                     callback(event::Event::Suspended, self.window_target());
                 },
                 MainEvent::WindowResized { .. } => resized = true,
                 MainEvent::RedrawNeeded { .. } => pending_redraw = true,
                 MainEvent::ContentRectChanged { .. } => {
-                    warn!("TODO: find a way to notify application of content rect change");
+                    // SolidCraft: the host reads content_rect for system bars and the IME.
+                    pending_redraw = true;
                 },
                 MainEvent::GainedFocus => {
                     HAS_FOCUS.store(true, Ordering::Relaxed);
@@ -233,6 +248,7 @@ impl<T: 'static> EventLoop<T> {
                     );
                 },
                 MainEvent::LostFocus => {
+                    self.pen_contacts.clear();
                     HAS_FOCUS.store(false, Ordering::Relaxed);
                     callback(
                         event::Event::WindowEvent {
@@ -287,13 +303,14 @@ impl<T: 'static> EventLoop<T> {
                     warn!("TODO: forward onStop notification to application");
                 },
                 MainEvent::Destroy => {
-                    // XXX: maybe exit mainloop to drop things before being
-                    // killed by the OS?
-                    warn!("TODO: forward onDestroy notification to application");
+                    // SolidCraft: NativeActivity.onDestroy waits for android_main to
+                    // return. Leaving this loop running deadlocks the UI thread.
+                    self.running = false;
+                    self.window_target.exit();
                 },
                 MainEvent::InsetsChanged { .. } => {
-                    // XXX: how to forward this state to applications?
-                    warn!("TODO: handle Android InsetsChanged notification");
+                    // SolidCraft: repaint when the safe content changes without a resize.
+                    pending_redraw = true;
                 },
                 unknown => {
                     trace!("Unknown MainEvent {unknown:?} (ignored)");
@@ -377,48 +394,94 @@ impl<T: 'static> EventLoop<T> {
                 let window_id = window::WindowId(WindowId);
                 let device_id = event::DeviceId(DeviceId(motion_event.device_id()));
 
-                let phase = match motion_event.action() {
-                    MotionAction::Down | MotionAction::PointerDown => {
-                        Some(event::TouchPhase::Started)
-                    },
-                    MotionAction::Up | MotionAction::PointerUp => Some(event::TouchPhase::Ended),
-                    MotionAction::Move => Some(event::TouchPhase::Moved),
+                let action = motion_event.action();
+                // Android 13 reports rejected palm contacts as a cancelled pointer-up.
+                // The value is stable in the NDK; android-activity 0.6 has no named flag yet.
+                let cancelled = motion_event.flags().0 & 0x20 != 0;
+                let phase = match action {
+                    MotionAction::Down | MotionAction::PointerDown | MotionAction::HoverEnter => Some(event::TouchPhase::Started),
+                    MotionAction::Up | MotionAction::PointerUp if cancelled => Some(event::TouchPhase::Cancelled),
+                    MotionAction::Up | MotionAction::PointerUp | MotionAction::HoverExit => Some(event::TouchPhase::Ended),
+                    MotionAction::Move | MotionAction::HoverMove | MotionAction::ButtonPress | MotionAction::ButtonRelease => {
+                        Some(event::TouchPhase::Moved)
+                    }
                     MotionAction::Cancel => Some(event::TouchPhase::Cancelled),
-                    _ => {
-                        None // TODO mouse events
-                    },
+                    _ => None,
                 };
                 if let Some(phase) = phase {
-                    let pointers: Box<dyn Iterator<Item = android_activity::input::Pointer<'_>>> =
-                        match phase {
-                            event::TouchPhase::Started | event::TouchPhase::Ended => {
-                                Box::new(std::iter::once(
-                                    motion_event.pointer_at_index(motion_event.pointer_index()),
-                                ))
-                            },
-                            event::TouchPhase::Moved | event::TouchPhase::Cancelled => {
-                                Box::new(motion_event.pointers())
-                            },
-                        };
-
-                    for pointer in pointers {
-                        let location =
-                            PhysicalPosition { x: pointer.x() as _, y: pointer.y() as _ };
-                        trace!(
-                            "Input event {device_id:?}, {phase:?}, loc={location:?}, \
-                             pointer={pointer:?}"
-                        );
-                        let event = event::Event::WindowEvent {
-                            window_id,
-                            event: event::WindowEvent::Touch(event::Touch {
+                    let one_pointer = matches!(action, MotionAction::Down | MotionAction::PointerDown | MotionAction::Up | MotionAction::PointerUp);
+                    for pointer in motion_event.pointers().filter(|pointer| !one_pointer || pointer.pointer_index() == motion_event.pointer_index()) {
+                        let location = PhysicalPosition { x: pointer.x() as f64, y: pointer.y() as f64 };
+                        // Different digitizers may reuse pointer zero (for example a pen and a
+                        // touchscreen). Preserve the device as part of the contact identity.
+                        let id = (u64::from(motion_event.device_id() as u32) << 32) | u64::from(pointer.pointer_id() as u32);
+                        let tool = pointer.tool_type();
+                        let event = if matches!(tool, ToolType::Stylus | ToolType::Eraser) {
+                            let hovering = match action {
+                                MotionAction::HoverEnter | MotionAction::HoverMove | MotionAction::HoverExit => true,
+                                MotionAction::ButtonPress | MotionAction::ButtonRelease => !self.pen_contacts.contains(&id),
+                                _ => false,
+                            };
+                            if !hovering {
+                                match phase {
+                                    event::TouchPhase::Started => {
+                                        self.pen_contacts.insert(id);
+                                    }
+                                    event::TouchPhase::Ended | event::TouchPhase::Cancelled => {
+                                        self.pen_contacts.remove(&id);
+                                    }
+                                    event::TouchPhase::Moved => {}
+                                }
+                            }
+                            let held = !hovering && matches!(phase, event::TouchPhase::Started | event::TouchPhase::Moved);
+                            let eraser = tool == ToolType::Eraser;
+                            let state = motion_event.button_state();
+                            let buttons = u16::from(held)
+                                | (u16::from(state.stylus_primary()) << 1)
+                                | (u16::from(state.stylus_secondary()) << 2)
+                                | (u16::from(eraser && held) << 5);
+                            let tilt = f64::from(pointer.axis_value(Axis::Tilt));
+                            let orientation = f64::from(pointer.orientation());
+                            event::WindowEvent::Pen(event::PenEvent {
+                                device_id,
+                                id,
+                                phase,
+                                hovering,
+                                eraser,
+                                position: location,
+                                pressure: (!hovering).then(|| f64::from(pointer.pressure())),
+                                altitude_angle: tilt.is_finite().then(|| std::f64::consts::FRAC_PI_2 - tilt),
+                                // Android measures clockwise from the direction towards the top
+                                // of the screen; the shared pointer contract starts at +x.
+                                azimuth_angle: orientation
+                                    .is_finite()
+                                    .then(|| (orientation - std::f64::consts::FRAC_PI_2).rem_euclid(std::f64::consts::TAU)),
+                                buttons,
+                            })
+                        } else {
+                            if matches!(
+                                action,
+                                MotionAction::HoverEnter
+                                    | MotionAction::HoverMove
+                                    | MotionAction::HoverExit
+                                    | MotionAction::ButtonPress
+                                    | MotionAction::ButtonRelease
+                            ) {
+                                continue;
+                            }
+                            // If Android reclassifies an earlier finger as a palm, cancel that
+                            // exact contact rather than allowing its eventual lift to click.
+                            let phase = if tool == ToolType::Palm { event::TouchPhase::Cancelled } else { phase };
+                            event::WindowEvent::Touch(event::Touch {
                                 device_id,
                                 phase,
                                 location,
-                                id: pointer.pointer_id() as u64,
-                                force: Some(Force::Normalized(pointer.pressure() as f64)),
-                            }),
+                                id,
+                                force: Some(Force::Normalized(f64::from(pointer.pressure()))),
+                            })
                         };
-                        callback(event, self.window_target());
+                        trace!("Input event {event:?}");
+                        callback(event::Event::WindowEvent { window_id, event }, self.window_target());
                     }
                 }
             },
@@ -492,7 +555,7 @@ impl<T: 'static> EventLoop<T> {
     where
         F: FnMut(event::Event<T>, &event_loop::ActiveEventLoop),
     {
-        loop {
+        let result = loop {
             match self.pump_events(None, &mut event_handler) {
                 PumpStatus::Exit(0) => {
                     break Ok(());
@@ -504,7 +567,13 @@ impl<T: 'static> EventLoop<T> {
                     continue;
                 },
             }
-        }
+        };
+        // SolidCraft: only permit another loop after all callbacks, including
+        // LoopExiting, have finished. App-requested exit may return before Destroy
+        // is delivered; android-activity finishes that Activity after android_main
+        // returns. TLS teardown is too late: native shutdown is acknowledged first.
+        event_loop::EventLoopBuilder::<T>::allow_event_loop_recreation();
+        result
     }
 
     pub fn pump_events<F>(&mut self, timeout: Option<Duration>, mut callback: F) -> PumpStatus

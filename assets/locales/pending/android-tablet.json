@@ -1,0 +1,42 @@
+{
+  "en": {
+    "android.agents.desktop_unavailable": "Desktop agent processes are not available in the Android app.",
+    "android.clipboard.unavailable": "System clipboard access is not available in this Android preview.",
+    "android.plugins.disabled": "Downloadable plugins are disabled in this Android preview."
+  },
+  "de": {
+    "android.agents.desktop_unavailable": "Desktop-Agentenprozesse sind in der Android-App nicht verfügbar.",
+    "android.clipboard.unavailable": "Der Zugriff auf die Zwischenablage ist in dieser Android-Vorschau nicht verfügbar.",
+    "android.plugins.disabled": "Nachladbare Plugins sind in dieser Android-Vorschau deaktiviert."
+  },
+  "ar": {
+    "android.agents.desktop_unavailable": "عمليات وكلاء سطح المكتب غير متاحة في تطبيق Android.",
+    "android.clipboard.unavailable": "الوصول إلى حافظة النظام غير متاح في هذه النسخة التجريبية من Android.",
+    "android.plugins.disabled": "الإضافات القابلة للتنزيل معطّلة في هذه النسخة التجريبية من Android."
+  },
+  "he": {
+    "android.agents.desktop_unavailable": "תהליכי סוכנים למחשב אינם זמינים באפליקציית Android.",
+    "android.clipboard.unavailable": "הגישה ללוח המערכת אינה זמינה בגרסת ניסיון זו של Android.",
+    "android.plugins.disabled": "תוספים הניתנים להורדה מושבתים בגרסת ניסיון זו של Android."
+  },
+  "ja": {
+    "android.agents.desktop_unavailable": "Android アプリでは、デスクトップ用エージェントのプロセスは利用できません。",
+    "android.clipboard.unavailable": "この Android プレビュー版では、システムのクリップボードにアクセスできません。",
+    "android.plugins.disabled": "この Android プレビュー版では、ダウンロード可能なプラグインは無効になっています。"
+  },
+  "vi": {
+    "android.agents.desktop_unavailable": "Ứng dụng Android không hỗ trợ các tiến trình tác nhân dành cho máy tính.",
+    "android.clipboard.unavailable": "Bản xem trước Android này chưa hỗ trợ truy cập bảng nhớ tạm của hệ thống.",
+    "android.plugins.disabled": "Các plugin tải về bị vô hiệu hóa trong bản xem trước Android này."
+  },
+  "zh": {
+    "android.agents.desktop_unavailable": "Android 应用不支持桌面代理进程。",
+    "android.clipboard.unavailable": "此 Android 预览版无法访问系统剪贴板。",
+    "android.plugins.disabled": "此 Android 预览版已禁用可下载的插件。"
+  },
+  "ko": {
+    "android.agents.desktop_unavailable": "Android 앱에서는 데스크톱 에이전트 프로세스를 사용할 수 없습니다.",
+    "android.clipboard.unavailable": "이 Android 미리 보기 버전에서는 시스템 클립보드에 액세스할 수 없습니다.",
+    "android.plugins.disabled": "이 Android 미리 보기 버전에서는 다운로드 가능한 플러그인이 비활성화되어 있습니다."
+  }
+}

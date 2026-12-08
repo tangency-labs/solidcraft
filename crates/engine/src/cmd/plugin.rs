@@ -143,13 +143,13 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 .into());
             }
-            #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
             {
                 let client = s.plugin_state.http.clone().unwrap_or_default();
                 let (zip, offer) = plugin::github::package(&source, &client.get, &client.download).map_err(crate::EngineError::Other)?;
                 (zip, Some((source, offer.version)))
             }
-            #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
+            #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
             {
                 let _ = source;
                 return Err(failed(InstallError::NoPluginsFolder));
@@ -570,7 +570,7 @@ fn remove(_s: &mut Session, p: &Value) -> Result<Value> {
 
 fn precompile(s: &mut Session, p: &Value) -> Result<Value> {
     let p: crate::schema::plugin::PrecompileParams = serde_json::from_value(p.clone()).map_err(|e| bad("plugin.precompile", e.to_string()))?;
-    #[cfg(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(feature = "plugins", not(any(target_os = "ios", target_os = "android")), any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let start = std::time::Instant::now();
         let root = s.plugin_state.plugins_dir().ok_or_else(|| bad("plugin.precompile", "no plugins folder configured"))?;
@@ -600,7 +600,7 @@ fn precompile(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .map_err(|e| bad("plugin.precompile", e.to_string()))
     }
-    #[cfg(not(all(feature = "plugins", not(target_os = "ios"), any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    #[cfg(not(all(feature = "plugins", not(any(target_os = "ios", target_os = "android")), any(target_arch = "x86_64", target_arch = "aarch64"))))]
     {
         let _ = (s, p);
         Err(bad("plugin.precompile", "plugin precompilation requires the plugins feature and a native x86-64 or AArch64 build"))

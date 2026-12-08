@@ -130,6 +130,11 @@ pub(crate) fn install(ctx: &egui::Context) {
     let listing = std::thread::Builder::new().name("font-fallback".into()).spawn(move || {
         let mut db = fontdb::Database::new();
         db.load_system_fonts();
+        // fontdb's system discovery covers desktop platforms, not Android's read-only ROM fonts.
+        #[cfg(target_os = "android")]
+        for dir in super::system_font_dirs() {
+            db.load_fonts_dir(dir);
+        }
         // Repaints, and egui asks again for the characters it missed.
         ctx.add_font_provider(Arc::new(SystemFallback::over(db)));
     });

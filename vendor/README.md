@@ -78,12 +78,16 @@ crates to this tree the same way, with
 `[patch.crates-io] egui-wgpu = { path = ".../vendor/egui/crates/egui-wgpu" }` and the same for the others.
 
 SolidCraft changes to egui and eframe:
-- `crates/egui/src/widgets/text_edit/{builder.rs,state.rs}`: on iOS, retain IME for a
+- `crates/egui/src/widgets/text_edit/{builder.rs,state.rs}`: on iOS and Android, retain IME for a
   focused, enabled, editable field when keyboard insets briefly clip it. Reveal the caret
   when the clip bounds change, without snapping back after intentional scrolling. The
-  clip cache is transient and iOS-only; desktop clipping behaviour stays unchanged.
+  clip cache is transient and mobile-only; desktop clipping behaviour stays unchanged.
   This prevents the iPad mini API dialog from repeatedly dismissing its own keyboard.
   Regression and negative controls live in `crates/egui/tests/text_edit_centering.rs`.
+- `crates/egui/src/data/input/ime_event.rs`, `widgets/text_edit/{builder.rs,text_buffer.rs}`:
+  preserve Android IME deletion counts in UTF-16 units until TextEdit can convert them
+  against the current text and selection. Supplementary characters cannot cause an
+  adjacent character to be deleted. Code-point deletion remains a separate event.
 - `crates/egui/src/context.rs`, `crates/epaint/src/mutex.rs`: a `Context` read taken on a thread
   that already holds a read of the same context goes ahead of a waiting writer
   (`RwLock::read_recursive`). parking_lot holds new readers back behind a waiting writer, so a
@@ -198,6 +202,21 @@ tests stay in `src/platform_impl/linux/wayland/seat/pointer/pointer_gesture.rs`
 (`cargo test -p winit --lib -- pointer_gesture`).
 
 SolidCraft changes:
+- `src/event.rs`, `src/platform_impl/android/mod.rs`: Android stylus/eraser tools emit
+  typed `PenEvent` samples, including pressure, tilt, orientation, hover and barrel
+  buttons. Finger contacts remain touch events; IDs include the device so digitizers
+  cannot collide. Palm reclassification and cancelled pointer-up events cancel rather
+  than commit a contact. Focus loss and surface termination clear held pen state.
+  The shared app pointer adapter uses the same tablet input path as iPad; hover never
+  presses a widget. Content/inset changes request a redraw for the host's safe area.
+  `egui/crates/egui-winit/src/lib.rs` repaints on pen samples while leaving their
+  source-aware widget routing to the shared raw-input hook. Physical S Pen validation
+  is still required; host tests cover source separation and input lifecycle handling.
+- `src/event_loop.rs`, `src/platform_impl/android/mod.rs`: Android Activity destruction
+  exits the event loop so `android_main` can return and release the Java UI thread.
+  After the run loop and its final callbacks finish, both Activity destruction and
+  app-requested exit permit a fresh loop for the next Activity in the same process.
+  Waiting for thread-local destruction would race the native shutdown acknowledgement.
 - `src/platform_impl/ios/view.rs`: a system-localized `UIPasteControl` in the native
   keyboard accessory makes text paste available without a hardware keyboard. Its
   explicit action sends a complete `NamedKey::Paste` press/release to the focused

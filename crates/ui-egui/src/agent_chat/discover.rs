@@ -484,6 +484,10 @@ fn login_of(k: &Known, home: Option<&Path>) -> Login {
 
 /// Look for every known agent. Blocking (each probe has a time limit): run it off the UI thread.
 pub fn detect() -> Detection {
+    // Android cannot install or launch desktop ACP executables. Do not probe its system PATH.
+    if cfg!(target_os = "android") {
+        return Detection::default();
+    }
     detect_in(&search_dirs(), home().as_deref(), PROBE_LIMIT)
 }
 

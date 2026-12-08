@@ -1004,23 +1004,23 @@ impl<'t> TextEdit<'t> {
                 cursor_rect(&galley, &range.primary, row_height)
                     .translate(galley_pos.to_vec2() - vec2(galley.rect.left(), 0.0))
             });
-        // A docked iOS keyboard can clip its focused edit while the dialog reflows.
+        // SolidCraft: a docked mobile keyboard can clip its focused edit while the dialog reflows.
         // Culling that edit's IME output would hide the keyboard again.
-        let keep_clipped_ime = cfg!(target_os = "ios")
+        let keep_clipped_ime = cfg!(any(target_os = "ios", target_os = "android"))
             && ui.is_visible()
             && ui.is_enabled()
             && has_focus
             && interactive
             && text.is_mutable()
             && ui.memory(|mem| mem.owns_ime_events(id));
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         let ime_clip_changed = {
             let clip = keep_clipped_ime.then(|| ui.clip_rect());
             let changed = state.ime_clip_rect != clip;
             state.ime_clip_rect = clip;
             changed
         };
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         let ime_clip_changed = false;
 
         if visible {
@@ -1528,6 +1528,12 @@ fn events(
                         after_chars,
                     } => Some(CursorMutation::ImeCompositionCursorRange(
                         text.delete_surrounding_chars(cursor_range, *before_chars, *after_chars),
+                    )),
+                    ImeEvent::DeleteSurroundingUtf16 {
+                        before_units,
+                        after_units,
+                    } => Some(CursorMutation::ImeCompositionCursorRange(
+                        text.delete_surrounding_utf16(cursor_range, *before_units, *after_units),
                     )),
                 }
             }

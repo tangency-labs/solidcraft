@@ -4,6 +4,8 @@
 //! touch's force and the pen's angle where the platform gives one.
 //! On iPadOS, winit supplies an altitude only for `UITouchType::Pencil`. That explicit device
 //! distinction identifies the Pencil; pressure alone never identifies a pen.
+//! Android sends explicit Pen events for stylus/eraser tools, including S Pen. Finger
+//! contacts keep their own touch stream and never become pens because of their pressure.
 //!
 //! What winit 0.30 does not give (for a later native-pen change): it has no pen events. On
 //! Windows a pen's `WM_POINTER` messages arrive as touches (with its pressure as the force), on
@@ -16,7 +18,7 @@ use std::time::Instant;
 
 use egui::Pos2;
 use solidcraft_ui_egui::input_sources::{MAX_CONTACTS, PenAction, Phase, PointerEvent, PointerFrame, Source, Tilt};
-use winit::event::{ElementState, Force, MouseButton, PencilAction, PencilEvent, TouchPhase, WindowEvent};
+use winit::event::{ElementState, Force, MouseButton, PenEvent, PencilAction, PencilEvent, TouchPhase, WindowEvent};
 
 /// The mouse's id in the stream; touches use winit's own ids.
 const MOUSE: i64 = -1;
@@ -67,10 +69,11 @@ impl WinitPointers {
     }
 
     fn note_platform(&mut self, event: &WindowEvent, pixels_per_point: f32, ios: bool) {
-        self.frame.native_touch_pointer = ios;
+        self.frame.native_touch_pointer |= ios || cfg!(target_os = "android") || matches!(event, WindowEvent::Pen(_));
         let time = self.start.elapsed().as_secs_f64();
         let mouse = |phase, pos, buttons, button| PointerEvent { buttons, button, ..PointerEvent::new(Source::Mouse, MOUSE, phase, pos, time) };
         match event {
+            WindowEvent::Pen(event) => self.note_pen(event, pixels_per_point, time),
             WindowEvent::Pencil(event) => match *event {
                 PencilEvent::Hover { phase, position, altitude_angle, azimuth_angle, roll_angle } => {
                     let Some(pos) = points(position.x, position.y, pixels_per_point) else { return };
@@ -180,6 +183,56 @@ impl WinitPointers {
         }
     }
 
+    /// Android supplies the actual tool type, independently of pressure. Hover cannot
+    /// create a contact; contact cancellation must discard any pending widget click.
+    fn note_pen(&mut self, pen: &PenEvent, pixels_per_point: f32, time: f64) {
+        let source = if pen.eraser { Source::Eraser } else { Source::Pen };
+        let phase = if pen.hovering {
+            match pen.phase {
+                TouchPhase::Started => Phase::Enter,
+                TouchPhase::Moved => Phase::Move,
+                TouchPhase::Ended | TouchPhase::Cancelled => Phase::Leave,
+            }
+        } else {
+            match pen.phase {
+                TouchPhase::Started => Phase::Down,
+                TouchPhase::Moved => Phase::Move,
+                TouchPhase::Ended => Phase::Up,
+                TouchPhase::Cancelled => Phase::Cancel,
+            }
+        };
+        let Some(pos) = points(pen.position.x, pen.position.y, pixels_per_point) else {
+            if matches!(phase, Phase::Up | Phase::Cancel) {
+                self.touches.clear();
+                self.frame.lost = true;
+            }
+            return;
+        };
+        let known = self.touches.iter().any(|(id, _)| *id == pen.id);
+        if phase == Phase::Down && !known {
+            if self.touches.len() >= MAX_CONTACTS {
+                self.touches.clear();
+                self.frame.lost = true;
+                return;
+            }
+            self.touches.push((pen.id, source));
+        }
+        let is_primary =
+            pen.hovering || self.touches.iter().find(|(_, kind)| matches!(kind, Source::Pen | Source::Eraser)).is_some_and(|(id, _)| *id == pen.id);
+        if matches!(phase, Phase::Up | Phase::Cancel) {
+            self.touches.retain(|(id, _)| *id != pen.id);
+        }
+        let mut event = PointerEvent::new(source, i64::from_ne_bytes(pen.id.to_ne_bytes()), phase, pos, time);
+        event.is_primary = is_primary;
+        // A native tip lift ends the contact even when a barrel remains held. Later hover
+        // samples retain barrel bits without leaving a stale contact in palm rejection.
+        event.buttons = if matches!(phase, Phase::Up | Phase::Cancel | Phase::Leave) { 0 } else { pen.buttons };
+        event.button = matches!(phase, Phase::Down | Phase::Up).then_some(0);
+        event.sample.pressure = if pen.hovering { None } else { pen.pressure.map(|v| v as f32) };
+        event.sample.tilt = Tilt { altitude: pen.altitude_angle.map(|v| v as f32), azimuth: pen.azimuth_angle.map(|v| v as f32), ..Tilt::default() };
+        self.frame.push(event);
+    }
+
     /// The events since the last frame, once.
     pub fn take(&mut self) -> PointerFrame {
         std::mem::take(&mut self.frame)
@@ -191,6 +244,103 @@ mod tests {
     use super::*;
     use winit::dpi::PhysicalPosition;
     use winit::event::{DeviceId, Touch};
+
+    fn android_pen(id: u64, phase: TouchPhase, hovering: bool, eraser: bool, buttons: u16) -> WindowEvent {
+        WindowEvent::Pen(android_pen_sample(id, phase, hovering, eraser, buttons))
+    }
+
+    fn android_pen_sample(id: u64, phase: TouchPhase, hovering: bool, eraser: bool, buttons: u16) -> PenEvent {
+        PenEvent {
+            device_id: DeviceId::dummy(),
+            id,
+            phase,
+            hovering,
+            eraser,
+            position: PhysicalPosition::new(80.0, 100.0),
+            pressure: Some(0.35),
+            altitude_angle: Some(0.8),
+            azimuth_angle: Some(1.2),
+            buttons,
+        }
+    }
+
+    #[test]
+    fn android_stylus_retains_source_pose_and_barrel_while_fingers_stay_touches() {
+        let mut p = WinitPointers::default();
+        let pen = (2_u64 << 32) | 1;
+        let finger = (3_u64 << 32) | 1;
+        p.note_platform(&touch(finger, TouchPhase::Started, 12.0, Some(Force::Normalized(0.9))), 2.0, false);
+        p.note_platform(&android_pen(pen, TouchPhase::Started, false, false, 3), 2.0, false);
+        p.note_platform(&touch(finger, TouchPhase::Moved, 14.0, Some(Force::Normalized(1.0))), 2.0, false);
+        let frame = p.take();
+        assert!(frame.native_touch_pointer);
+        assert_eq!(frame.events.iter().map(|event| event.source).collect::<Vec<_>>(), [Source::Touch, Source::Pen, Source::Touch]);
+        assert_ne!(frame.events[0].id, frame.events[1].id);
+        assert!(frame.events[0].is_primary && frame.events[1].is_primary);
+        let stylus = &frame.events[1];
+        assert_eq!(stylus.sample.pos, egui::pos2(40.0, 50.0));
+        assert_eq!(stylus.sample.pressure, Some(0.35));
+        assert_eq!(stylus.sample.tilt.altitude, Some(0.8));
+        assert_eq!(stylus.sample.tilt.azimuth, Some(1.2));
+        assert_eq!(stylus.buttons, 3);
+        assert_eq!(stylus.button, Some(0));
+    }
+
+    #[test]
+    fn android_hover_never_becomes_a_contact_even_with_pressure_from_the_device() {
+        let mut p = WinitPointers::default();
+        for phase in [TouchPhase::Started, TouchPhase::Moved, TouchPhase::Ended] {
+            p.note_platform(&android_pen(42, phase, true, false, 0), 1.0, false);
+        }
+        let frame = p.take();
+        assert!(frame.native_touch_pointer);
+        assert_eq!(frame.events.iter().map(|e| e.phase).collect::<Vec<_>>(), [Phase::Enter, Phase::Move, Phase::Leave]);
+        assert!(frame.events.iter().all(|e| e.source == Source::Pen && e.button.is_none() && e.buttons == 0 && e.sample.pressure.is_none()));
+        assert!(p.touches.is_empty());
+    }
+
+    #[test]
+    fn android_eraser_and_tip_cancel_keep_their_source_and_release_the_contact() {
+        for eraser in [false, true] {
+            for end in [TouchPhase::Ended, TouchPhase::Cancelled] {
+                let mut p = WinitPointers::default();
+                p.note_platform(&android_pen(42, TouchPhase::Started, false, eraser, if eraser { 33 } else { 3 }), 1.0, false);
+                p.note_platform(&android_pen(42, end, false, eraser, 2), 1.0, false);
+                let frame = p.take();
+                let expected_source = if eraser { Source::Eraser } else { Source::Pen };
+                assert!(frame.events.iter().all(|e| e.source == expected_source));
+                assert_eq!(frame.events[1].phase, if end == TouchPhase::Cancelled { Phase::Cancel } else { Phase::Up });
+                assert_eq!(frame.events[1].buttons, 0, "tip release must not leave a stale contact when a barrel remains held");
+                assert!(p.touches.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn android_invalid_terminal_sample_cancels_the_held_pointer() {
+        let mut p = WinitPointers::default();
+        p.note_platform(&android_pen(42, TouchPhase::Started, false, false, 1), 1.0, false);
+        p.take();
+        let mut pen = android_pen_sample(42, TouchPhase::Ended, false, false, 0);
+        pen.position.x = f64::NAN;
+        p.note_platform(&WindowEvent::Pen(pen), 1.0, false);
+        let frame = p.take();
+        assert!(frame.native_touch_pointer && frame.lost);
+        assert!(frame.events.is_empty());
+        assert!(p.touches.is_empty());
+    }
+
+    #[test]
+    fn android_focus_loss_drops_pen_state_before_reused_contacts() {
+        let mut p = WinitPointers::default();
+        p.note_platform(&android_pen(42, TouchPhase::Started, false, false, 1), 1.0, false);
+        p.note_platform(&WindowEvent::Focused(false), 1.0, false);
+        assert!(p.take().lost);
+        assert!(p.touches.is_empty());
+        p.note_platform(&touch(42, TouchPhase::Started, 12.0, Some(Force::Normalized(1.0))), 1.0, false);
+        let frame = p.take();
+        assert_eq!(frame.events[0].source, Source::Touch);
+    }
 
     #[test]
     fn ipad_pencil_hover_preserves_pose_without_creating_a_touch_or_press() {

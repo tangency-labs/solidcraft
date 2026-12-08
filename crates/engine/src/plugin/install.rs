@@ -18,7 +18,7 @@ pub const LIMITS: safe_zip::Limits =
 /// Whether this build installs plugins from an address (`plugin.install` with `url`): false in the
 /// Mac App Store build (the `mas` feature, issue #26091), where App Review guideline 2.5.2 bars
 /// downloading code that adds features. Its local `.zip` installs remain available; the first
-/// iPad beta disables both sources through the app's plugin policy.
+/// mobile betas disable both sources through the app's plugin policy.
 pub const NETWORK_INSTALLS: bool = super::available() && !cfg!(feature = "mas");
 
 /// The typed refusal of an install from an address in a build without them ([`NETWORK_INSTALLS`]).

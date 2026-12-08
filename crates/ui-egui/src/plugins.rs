@@ -921,6 +921,9 @@ pub(crate) fn page_in_dir(app: &mut SolveApp, ui: &mut egui::Ui, dir: Option<&Pa
     crate::ui_kit::settings_page(ui, |ui| {
         crate::ui_kit::settings_heading(ui, tr!("ui.plugins"), tr!("prefs.plugins_intro"));
         if !solidcraft_engine::plugin::available() {
+            #[cfg(target_os = "android")]
+            ui.label(tr!("android.plugins.disabled"));
+            #[cfg(not(target_os = "android"))]
             ui.label(tr!("ui.plugins_ipad_beta_disabled"));
             return;
         }

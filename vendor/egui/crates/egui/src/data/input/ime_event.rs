@@ -31,6 +31,18 @@ pub enum ImeEvent {
         after_chars: usize,
     },
 
+    /// Deletes text around the selection using UTF-16 code units, as Android's
+    /// `InputConnection::deleteSurroundingText` requests. The text editor converts
+    /// the counts against its current text; integrations must not treat a
+    /// two-unit supplementary character as two Unicode scalar values.
+    ///
+    /// A count ending inside a surrogate pair stops before that character, so
+    /// deletion never removes part of a character or an adjacent character.
+    DeleteSurroundingUtf16 {
+        before_units: usize,
+        after_units: usize,
+    },
+
     /// Notifies when the IME was disabled.
     #[deprecated = "No longer used by egui"]
     Disabled,
