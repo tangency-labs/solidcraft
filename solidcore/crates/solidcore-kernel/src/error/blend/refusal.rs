@@ -44,6 +44,20 @@ pub enum BlendRefusal {
         /// Why.
         reason: NotBlendable,
     },
+    /// A variable round of a closed edge whose law ends at another radius than it starts at,
+    /// by more than the body's intersection tolerance: the edge's two ends are one vertex,
+    /// and the round's balls there, one of each radius, are not one ball within `tolerance`,
+    /// so no round has both (`blend_refusal::law_ends_apart`).
+    LawEndsApart {
+        /// The closed edge.
+        edge: EdgeId,
+        /// The law's radius at the edge's start.
+        start_radius: f64,
+        /// The law's radius at the edge's end.
+        end_radius: f64,
+        /// The body's intersection tolerance the two balls are compared within.
+        tolerance: f64,
+    },
     /// A round too small to change the part or for the kernel to build ([`round_too_small`]):
     /// its faces turn by `turn` across the edge (radians, the least at the kernel's
     /// stations), so a round of the radius asked lies within `tolerance` of the edge, or is
@@ -129,10 +143,12 @@ pub enum SetbackTooShortWhy {
     /// at the least scale of it, on a grid of thousandths, at which the fill is certified
     /// convex; with its ease it lies within the corner's rooms.
     ConvexFill,
-    /// It stops short of where the rails of the rounds beside one of the corner's edges cross
-    /// the edge ([`crate::blend::blend_setback::distances`]). `least` is the farthest they
-    /// cross it from the vertex. A setback of `least` passes this test only: the corner's
-    /// later tests may still refuse it.
+    /// It does not reach past where the rails of the rounds beside one of the corner's edges
+    /// cross the edge ([`crate::blend::blend_setback::distances`]; between planar faces one
+    /// at the crossing, to a millionth of it, is refused too: the rails would cross at their
+    /// ends). `least` is the farthest they cross it from the vertex, which a setback must be
+    /// more than. One just past it ([`crate::blend::blend_setback::past_crossing`]) passes
+    /// this test only: the corner's later tests may still refuse it.
     RailsCross,
 }
 
@@ -192,6 +208,7 @@ impl BlendRefusal {
             Self::ChamferAngleTooLarge { edge, .. } => EntityRef::Edge(edge),
             Self::ContinuesInto { edge, .. } => EntityRef::Edge(edge),
             Self::EdgeNotBlendable { edge, .. } => EntityRef::Edge(edge),
+            Self::LawEndsApart { edge, .. } => EntityRef::Edge(edge),
             Self::RoundTooSmall { edge, .. } => EntityRef::Edge(edge),
             Self::SetbackTooLong { vertex, .. } => EntityRef::Vertex(vertex),
             Self::SetbackTooShort { vertex, .. } => EntityRef::Vertex(vertex),

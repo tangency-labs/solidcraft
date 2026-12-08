@@ -1,7 +1,8 @@
 //! A blend refused on its edges or corners, as data ([`BlendRefusal`], carried by
 //! [`crate::SolidError::BlendRefused`]), and the queries the refusals rest on: the tangent
 //! chain of edges ([`tangent_chain`], [`chains_among`]), the edge a blended edge runs on into
-//! ([`continuation`]), a round too small to change the part or to build ([`round_too_small`])
+//! ([`continuation`]), a round too small to change the part or to build ([`round_too_small`]),
+//! a variable round of a closed edge whose law ends at another radius ([`law_ends_apart`])
 //! and a chamfer's or weld bead's setback below the body's resolution
 //! ([`setback_below_resolution`]).
 //!
@@ -12,6 +13,7 @@
 
 use crate::blend::blend_corner::end::continuing_edges;
 use crate::blend::fillet_executive::p1::{is_radius_supported, SUPPORTED_TOLERANCES};
+use crate::blend::fillet_standard_solver::p1::FilletLaw;
 use crate::error::blend::BlendFailure;
 use crate::math::det;
 use crate::math::{rad_to_deg, EFF_ZERO_SQRT, PI};
@@ -272,6 +274,55 @@ pub fn round_too_small(
         turn,
         tolerance,
         smallest_radius: (tolerance / reach).max(narrowest),
+    }))
+}
+
+/// [`BlendRefusal::LawEndsApart`] for a variable round of `e` by `law`, or `None` where `e` is
+/// not closed or the law's two end balls are not shown apart by the body's intersection
+/// tolerance.
+///
+/// A closed edge's two ends are one vertex, so a variable round of it ends there twice: with a
+/// ball of the law's radius at the edge's start and with one of its radius at the edge's end.
+/// A closed blend meeting itself shares one section where its two balls are one within the
+/// body's intersection tolerance (the Join of `docs/generic-blend.md` §3.2, the gap
+/// [`crate::blend::blend_corner::join_within_xsect_tolerance_deg`] holds below it). Past that
+/// tolerance the vertex needs two radii at once, and no round has them.
+///
+/// The two balls are compared by a lower bound on how far apart their centres stand, so a law
+/// whose balls are one is never refused. Both balls touch the same face at the vertex, each
+/// centre its own radius off that face, and a point's distance to a face changes no faster than
+/// the point moves: the centres stand at least `|r0 - r1|` apart, whatever the angle between
+/// the faces. The bound is shrunk by the rounding of the two radii and their difference,
+/// sixteen `eps` of the larger radius (eight of each, without the sum's overflow), before it is
+/// compared with the tolerance. A law whose radii are not finite is left to the trace's own
+/// refusals.
+///
+/// # Errors
+/// Those of [`edge::is_closed`] and of the law's evaluation at the edge's ends.
+pub fn law_ends_apart(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    law: &FilletLaw,
+) -> Result<Option<BlendRefusal>> {
+    if !edge::is_closed(b, e)? {
+        return Ok(None);
+    }
+    let interval = b.edge(e)?.interval;
+    let mut law = law.clone();
+    let start_radius = law.fillet_radius(interval.min(), &interval, false)?;
+    let end_radius = law.fillet_radius(interval.max(), &interval, false)?;
+    if !(start_radius.is_finite() && end_radius.is_finite()) {
+        return Ok(None);
+    }
+    let rounding = 16.0 * f64::EPSILON * start_radius.abs().max(end_radius.abs());
+    let apart = (start_radius - end_radius).abs() - rounding;
+    let tolerance = vertex::corner::xsect_tol_3d_of_brep(k, b);
+    Ok((apart >= tolerance).then_some(BlendRefusal::LawEndsApart {
+        edge: e,
+        start_radius,
+        end_radius,
+        tolerance,
     }))
 }
 

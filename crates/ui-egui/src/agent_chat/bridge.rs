@@ -244,7 +244,7 @@ fn item_json(index: u64, item: &Item) -> Value {
         Item::Changes { steps, summary, features, undone, .. } => {
             json!({"index": index, "kind": "changes", "steps": steps, "summary": summary, "features": features, "undone": undone})
         }
-        Item::Notice { text, error } => json!({"index": index, "kind": "notice", "text": clip(text, MAX_TEXT), "error": error}),
+        Item::Notice { text, error, .. } => json!({"index": index, "kind": "notice", "text": clip(text, MAX_TEXT), "error": error}),
     }
 }
 
@@ -286,7 +286,7 @@ fn failure_json(index: u64, item: &Item, document_id: &str, revision: u64) -> Op
                 "revision": revision,
             }))
         }
-        Item::Notice { text, error: true } => Some(json!({
+        Item::Notice { text, error: true, .. } => Some(json!({
             "index": index,
             "source": "notice",
             "command": Value::Null,
@@ -473,10 +473,17 @@ fn plan(chat: &AgentChat) -> Result<Plan, String> {
 /// nothing of the message box: no picks, no selection, no files. The place of its item.
 fn place(chat: &mut AgentChat, session: &Session, target_tab: Option<u64>, plan: &Plan, text: String) -> Option<usize> {
     if matches!(plan, Plan::Pending) {
-        chat.pending.push(Pending { text, image: false, context: Chips::default(), files: Vec::new() });
+        chat.pending.push(Pending { text, image: false, context: Chips::default(), files: Vec::new(), quotes: Vec::new() });
         return None;
     }
-    chat.push(Item::User { text: text.clone(), image: false, pictures: Vec::new(), context: Chips::default(), files: Vec::new() });
+    chat.push(Item::User {
+        text: text.clone(),
+        image: false,
+        pictures: Vec::new(),
+        context: Chips::default(),
+        files: Vec::new(),
+        quotes: Vec::new(),
+    });
     chat.chips_version += 1;
     let at = chat.items.len().checked_sub(1);
     if matches!(plan, Plan::Start) {
@@ -510,7 +517,7 @@ fn retract_if_failed(chat: &mut AgentChat, at: Option<usize>) -> Result<(), Stri
         .iter()
         .rev()
         .find_map(|i| match i {
-            Item::Notice { text, error: true } => Some(clip(text, 300)),
+            Item::Notice { text, error: true, .. } => Some(clip(text, 300)),
             _ => None,
         })
         .unwrap_or_default();
@@ -740,6 +747,9 @@ pub(crate) fn reset(app: &mut SolveApp, q: AssistantReset) -> Result<Value, Stri
             }
         }
         clear_conversation(&mut app.agent_chat, &mut app.session, running, &allow_paths, &instructions, switch_agent);
+        if shared {
+            crate::documents::release_idle_background_forms(app);
+        }
     } else {
         let Some(slot) = app.docs.slot_mut(tab.index) else { return Err(gone()) };
         let running = slot.agent_chat.state() == State::Busy;
@@ -750,6 +760,7 @@ pub(crate) fn reset(app: &mut SolveApp, q: AssistantReset) -> Result<Value, Stri
         end_turn_on(&mut slot.agent_chat, &mut slot.session);
         slot.jobs.chat_jobs.cancel_all();
         clear_conversation(&mut slot.agent_chat, &mut slot.session, running, &allow_paths, &instructions, switch_agent);
+        crate::documents::release_idle_background_forms(app);
     }
     let effective_agent = with_chat(app, tab, |chat, _| {
         agents::pick_entry(&entries, chat.agent_id.as_deref(), &default_agent).map(|e| e.id).or_else(|| chat.agent_id.clone())
@@ -1085,7 +1096,13 @@ mod tests {
         let (mut app, _probe, _ctx) = fixture();
         app.session.doc_mut().name = "Shown".into();
         let _behind = tab_behind(&mut app, "Behind", None);
-        behind(&mut app).pending.push(Pending { text: "later".into(), image: false, context: Chips::default(), files: Vec::new() });
+        behind(&mut app).pending.push(Pending {
+            text: "later".into(),
+            image: false,
+            context: Chips::default(),
+            files: Vec::new(),
+            quotes: Vec::new(),
+        });
         let listed = list(&mut app).expect("the tabs list");
         let tabs = listed["tabs"].as_array().expect("a list of tabs");
         assert_eq!(tabs.len(), 2, "{listed}");
@@ -1250,7 +1267,7 @@ mod tests {
     #[test]
     fn send_does_not_mix_with_the_persons_waiting_messages_or_a_sign_in() {
         let (mut app, probe, ctx) = fixture();
-        app.agent_chat.pending.push(Pending { text: "mine".into(), image: false, context: Chips::default(), files: Vec::new() });
+        app.agent_chat.pending.push(Pending { text: "mine".into(), image: false, context: Chips::default(), files: Vec::new(), quotes: Vec::new() });
         let error = send_to(&mut app, &ctx, None, "harness").expect_err("refused");
         assert!(error.contains("left messages waiting"), "{error}");
         assert_eq!(app.agent_chat.pending.len(), 1);
@@ -1362,7 +1379,14 @@ mod tests {
         broken.error = Some("Fillet failed: the radius is too large".into());
         let broken_id = broken.id;
         let chat = &mut app.agent_chat;
-        chat.push(Item::User { text: "Fillet it".into(), image: false, pictures: Vec::new(), context: Chips::default(), files: Vec::new() });
+        chat.push(Item::User {
+            text: "Fillet it".into(),
+            image: false,
+            pictures: Vec::new(),
+            context: Chips::default(),
+            files: Vec::new(),
+            quotes: Vec::new(),
+        });
         chat.push(Item::Tool {
             id: "t1".into(),
             title: "solid.fillet".into(),
@@ -1740,7 +1764,14 @@ mod tests {
         let broken_id = broken.id;
 
         let chat = &mut app.agent_chat;
-        chat.push(Item::User { text: "Build housing".into(), image: false, pictures: Vec::new(), context: Chips::default(), files: Vec::new() });
+        chat.push(Item::User {
+            text: "Build housing".into(),
+            image: false,
+            pictures: Vec::new(),
+            context: Chips::default(),
+            files: Vec::new(),
+            quotes: Vec::new(),
+        });
         chat.push(Item::Agent { thought: true, text: "thinking...".into() });
         chat.push(Item::Tool {
             id: "t1".into(),
@@ -1811,7 +1842,13 @@ mod tests {
 
         send_to(&mut app, &ctx, None, "First task").expect("started");
         app.agent_chat.evicted_items = 200;
-        app.agent_chat.pending.push(Pending { text: "queued".into(), image: false, context: Chips::default(), files: Vec::new() });
+        app.agent_chat.pending.push(Pending {
+            text: "queued".into(),
+            image: false,
+            context: Chips::default(),
+            files: Vec::new(),
+            quotes: Vec::new(),
+        });
 
         // Unknown agent is refused atomically, listing available agents, without clearing state.
         let err = reset(&mut app, AssistantReset { document: None, agent: Some("missing-agent".into()) }).expect_err("unknown agent refused");

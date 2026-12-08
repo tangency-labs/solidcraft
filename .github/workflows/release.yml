@@ -12,8 +12,8 @@
 #   Linux x86_64, aarch64   AppImage (+ .zsync), .deb, .rpm, .flatpak, .snap, .tar.gz packaging/linux
 #   Arch Linux x86_64, aarch64  .pkg.tar.zst, repackaged from the .tar.gz         the arch job
 #   FreeBSD x86_64          .tar.gz (built in a FreeBSD VM)                        packaging/freebsd
-#   macOS universal         .dmg, and the CLI as a .zip (both archs built in parallel)  packaging/macos
-#   Windows x64, x86, arm64 .msi and a portable .zip; x64 also the plain .exe      packaging/windows
+#   macOS aarch64, x86_64   .dmg, and the CLI as a .zip; a universal .dmg as well  packaging/macos
+#   Windows x64, x86, arm64 .msi and a portable .zip                               packaging/windows
 #   Web                     a .zip of the static site                              packaging/web
 #   Python                  the client's wheel (python/, no binary) and each platform's released
 #                           solidcraft-cli alone, which the client downloads        packaging/python
@@ -402,8 +402,9 @@ jobs:
           path: dist/release/*
           if-no-files-found: error
 
-  # The two halves of the universal binary build in parallel on their own runners (each alone
-  # took about half of the old single job's 45 minutes); `macos` below joins and packages them.
+  # Each architecture builds on its own runner; `macos` below signs and packages it on its own,
+  # one disk image and one CLI zip for Apple silicon and one for Intel, and joins the two into the
+  # universal disk image as well.
   macos-build:
     name: macOS build ${{ matrix.arch }}
     needs: version
@@ -442,20 +443,28 @@ jobs:
           if-no-files-found: error
 
   macos:
-    name: macOS universal
+    name: macOS ${{ matrix.arch }}
     needs: [version, macos-build]
     if: needs.version.outputs.build == 'true'
     runs-on: blacksmith-6vcpu-macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        # shortcut: universal only so 0.56-and-older apps, which update from
+        # solidcraft-macos-universal.dmg, still update in one click; drop it a release or two on.
+        arch: [aarch64, x86_64, universal]
     env:
       SOLIDCRAFT_VERSION: ${{ needs.version.outputs.version }}
       SOLIDCRAFT_BUILD_DATE: ${{ needs.version.outputs.date }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: matrix.arch != 'x86_64'
         with:
           name: macos-bin-aarch64
           path: target/aarch64-apple-darwin/release
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: matrix.arch != 'aarch64'
         with:
           name: macos-bin-x86_64
           path: target/x86_64-apple-darwin/release
@@ -469,20 +478,24 @@ jobs:
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
         run: packaging/macos/signing.sh --setup
-      - name: Join, sign, package and check (dmg, CLI zip; the dmg is mounted and checked)
+      - name: Rosetta, to run the Intel app's checks on this Apple silicon runner
+        if: matrix.arch == 'x86_64'
+        run: arch -x86_64 /usr/bin/true 2>/dev/null || sudo softwareupdate --install-rosetta --agree-to-license
+      - name: Sign, package and check (dmg, CLI zip; the dmg is mounted and checked)
         run: |
           # Artifacts don't keep the executable bit.
           chmod +x target/*-apple-darwin/release/solidcraft target/*-apple-darwin/release/solidcraft-cli \
             target/*-apple-darwin/release/solidcraft-cli-bundle \
             target/*-apple-darwin/release/solidcraft-thumbnail-extension target/*-apple-darwin/release/solidcraft-preview-extension
-          packaging/macos/package.sh --arch universal --skip-build ${MACOS_SIGN_IDENTITY:+--sign}
+          packaging/macos/package.sh --arch ${{ matrix.arch }} --skip-build ${MACOS_SIGN_IDENTITY:+--sign}
       - name: Remove the signing keychain and API key
         if: always()
         run: packaging/macos/signing.sh --cleanup
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-macos
-          path: dist/release/*
+          name: release-macos-${{ matrix.arch }}
+          # The universal job ships its disk image only: the CLI zips are per architecture.
+          path: ${{ matrix.arch == 'universal' && 'dist/release/*.dmg' || 'dist/release/*' }}
           if-no-files-found: error
 
   windows:
@@ -545,7 +558,7 @@ jobs:
       # from this workflow run), signs it, and the action downloads the signed copy. GitHub stores
       # artifacts as zips, so packaging/windows/signpath-artifact-configuration.xml (pasted into the
       # SignPath project) describes a zip holding the files at its top level.
-      # Two rounds: the .exe files first, so the MSI, the portable zip, the plain .exe and the CLI
+      # Two rounds: the .exe files first, so the MSI, the portable zip and the CLI
       # zip all carry signed binaries; then the MSI built from them.
       - name: Build and stage the binaries for signing
         if: env.SIGN_WINDOWS == 'true'
@@ -746,10 +759,23 @@ jobs:
     name: GitHub Release or dry-run artifacts
     needs: [version, linux, flatpak, arch, snap, freebsd, macos, windows, web, python]
     # Not for the release gate (packages_only): it builds and checks the packages, nothing more.
-    if: needs.version.outputs.build == 'true' && !inputs.packages_only
+    # Every package job must pass except the Flatpak: a failed Flatpak build (a Flathub outage, an
+    # aarch64 failure) leaves its bundle out with a warning instead of holding the release back.
+    # While the release is a draft, "Re-run failed jobs" on this run rebuilds the Flatpak and runs
+    # this job again, which stages the draft with it; see docs/releasing.md.
+    if: >-
+      !cancelled() && needs.version.result == 'success' && needs.version.outputs.build == 'true' &&
+      !inputs.packages_only && needs.linux.result == 'success' &&
+      (needs.flatpak.result == 'success' || needs.flatpak.result == 'failure') &&
+      needs.arch.result == 'success' && needs.snap.result == 'success' &&
+      needs.freebsd.result == 'success' && needs.macos.result == 'success' &&
+      needs.windows.result == 'success' && needs.web.result == 'success' &&
+      needs.python.result == 'success'
     runs-on: blacksmith-8vcpu-ubuntu-2404
     permissions:
       contents: write
+      # The Snap Store step reads this run's earlier attempts.
+      actions: read
     env:
       VERSION: ${{ needs.version.outputs.version }}
       PRERELEASE: ${{ needs.version.outputs.prerelease }}
@@ -762,6 +788,27 @@ jobs:
           pattern: release-*
           path: artifacts
           merge-multiple: true
+      - name: Flatpak bundles (a missing one does not block the release)
+        env:
+          FLATPAK_RESULT: ${{ needs.flatpak.result }}
+        working-directory: artifacts
+        run: |
+          missing=()
+          for arch in x86_64 aarch64; do
+            test -s "solidcraft-$VERSION-linux-$arch.flatpak" || missing+=("$arch")
+          done
+          if [ "${#missing[@]}" = 0 ]; then exit 0; fi
+          echo "::warning title=Flatpak left out::No ${missing[*]} Flatpak bundle (the Flatpak job: $FLATPAK_RESULT). Everything else is staged. To add it while the release is a draft: Re-run failed jobs on this run (gh run rerun $GITHUB_RUN_ID --failed). See docs/releasing.md."
+          {
+            echo "### Flatpak left out: ${missing[*]}"
+            echo
+            echo "The Flatpak job ended in \`$FLATPAK_RESULT\`; the other packages are staged without it."
+            echo "While the release is still a draft, re-run the failed jobs of this run to add it:"
+            echo
+            echo "    gh run rerun $GITHUB_RUN_ID --repo $GH_REPO --failed"
+            echo
+            echo "Once published, the Flatpak repository keeps its previous build for that architecture until a release carries one."
+          } >>"$GITHUB_STEP_SUMMARY"
       - name: Version-less copies for permanent download links
         # The README links to releases/latest/download/<name>, which must not change between
         # releases: solidcraft-<version>-windows-x64.msi is also uploaded as
@@ -775,7 +822,7 @@ jobs:
                 cp -- "$f" "solidcraft-${f#"solidcraft-$VERSION-"}" ;;
             esac
           done
-          for f in solidcraft-windows-x64.msi solidcraft-macos-universal.dmg \
+          for f in solidcraft-windows-x64.msi solidcraft-macos-aarch64.dmg solidcraft-macos-x86_64.dmg solidcraft-macos-universal.dmg \
             solidcraft-linux-x86_64.AppImage solidcraft-linux-x86_64.deb solidcraft-linux-x86_64.rpm; do
             test -s "$f" || { echo "::error::missing version-less copy $f"; exit 1; }
           done
@@ -892,6 +939,16 @@ jobs:
           SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
         working-directory: artifacts
         run: |
+          # A re-run (such as one that adds a failed Flatpak to the draft) reuses the first
+          # attempt's snaps: when an earlier attempt of this run uploaded them, they are not sent again.
+          for ((earlier = 1; earlier < GITHUB_RUN_ATTEMPT; earlier++)); do
+            uploaded="$(gh api --paginate "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/attempts/$earlier/jobs" \
+              --jq '.jobs[] | select(.name == "GitHub Release or dry-run artifacts") | .steps[] | select(.name == "Upload the snaps to the Snap Store" and .conclusion == "success") | .name')"
+            if [ -n "$uploaded" ]; then
+              echo "Attempt $earlier of this run already uploaded these snaps to the Snap Store." >>"$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          done
           for attempt in 1 2 3 4 5; do
             sudo snap install snapcraft --classic && break
             if [ "$attempt" = 5 ]; then exit 1; fi

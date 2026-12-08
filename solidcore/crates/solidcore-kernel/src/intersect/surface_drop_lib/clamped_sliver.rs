@@ -8,6 +8,7 @@
 //! | Rust                       | Upstream |
 //! |----------------------------|----------|
 //! | [`is_clamped_sliver`]      | none     |
+//! | [`is_knot_line_pole_sliver`] | none   |
 //! | [`Span`], [`Span::stretch`] | none    |
 //! | [`gap_within`]             | none     |
 //! | `polygon_in_domain` (private) | none  |
@@ -51,8 +52,14 @@
 //! keeps where it is (`fix_up_moves`), and it is not a dog-leg polygon with an end on a
 //! pole, which the straightening moves (`straightened`). Any span after a first one was
 //! left out is added as before: at most one first span is left out, and a last span is left out only after another was
-//! added. A sliver is left out only where the trace has no bounded boundary fix-up (whose
-//! budget each span added spends).
+//! added. A clamped sliver is left out only where the trace has no bounded boundary fix-up
+//! (whose budget each span added spends). A *knot-line pole sliver*
+//! ([`is_knot_line_pole_sliver`]) is an analogous first or last micro-span split off at a
+//! surface `C0` knot line whose UV polygon collapses inside `uv_tol_x` by `uv_tol_y` and
+//! whose 3D curve piece fits in `tol_3d`; leaving it out and stretching its interior
+//! neighbour (only where [`Span::stretch`] certifies the stretched span within `tol_3d`)
+//! applies on bounded surfaces too, avoiding collapsed control polygons past an extended
+//! surface's boundary knot.
 //!
 //! **The stretch enclosure.** Stretching keeps the neighbour's polygon bit for bit (its
 //! tangents are scaled by the neighbour's own length, [`Span::tangent_scale`]) over the
@@ -147,9 +154,62 @@ pub(crate) fn is_clamped_sliver(
     if !clamped_box_within(uv_domain, polygon, uv_tol_x, uv_tol_y) {
         return Ok(false);
     }
+    curve_piece_within(k, curve, start.t, end.t, tol_3d)
+}
+
+/// Whether the first (`at_start`) or last (`!at_start`) span from `start` to `end` is a
+/// micro-span split off at a surface `C0` knot line whose UV polygon collapses inside
+/// `uv_tol_x` by `uv_tol_y` and whose 3D curve piece is proved within `tol_3d` across.
+///
+/// Leaving out such a sliver and stretching its interior neighbour over its range (only
+/// where [`Span::stretch`] certifies the stretched span within `tol_3d`) avoids emitting a
+/// sub-tolerance end span on an extended surface's strip past its original boundary knot
+/// whose collapsed control points fail check test #15 or bend sharply across the knot.
+///
+/// # Errors
+///
+/// [`SolidError::Cancelled`](crate::error::SolidError::Cancelled) from the curve's
+/// certified box.
+#[allow(clippy::too_many_arguments)] // the span, its position, the domain and tolerances
+pub(crate) fn is_knot_line_pole_sliver(
+    k: &Kernel,
+    curve: &Curve,
+    uv_domain: &Extent2d,
+    start: &DropPt,
+    end: &DropPt,
+    at_start: bool,
+    uv_tol_x: f64,
+    uv_tol_y: f64,
+    tol_3d: f64,
+) -> Result<bool> {
+    if start.on_pole != Some(false) || end.on_pole != Some(false) {
+        return Ok(false);
+    }
+    let start_on_knot = start.on_knot_line[0] || start.on_knot_line[1];
+    let end_on_knot = end.on_knot_line[0] || end.on_knot_line[1];
+    let split_at_knot = if at_start {
+        !start_on_knot && end_on_knot
+    } else {
+        start_on_knot && !end_on_knot
+    };
+    if !split_at_knot {
+        return Ok(false);
+    }
+    let Some(polygon) = polygon(start, end, end.t - start.t) else {
+        return Ok(false);
+    };
+    if !clamped_box_within(uv_domain, polygon, uv_tol_x, uv_tol_y) {
+        return Ok(false);
+    }
+    curve_piece_within(k, curve, start.t, end.t, tol_3d)
+}
+
+/// Whether the piece of `curve` over `from..to` lies in a certified bounding box whose
+/// diagonal, rounded up, is at most `tol_3d`.
+fn curve_piece_within(k: &Kernel, curve: &Curve, from: f64, to: f64, tol_3d: f64) -> Result<bool> {
     // an optional test: any failure of the box but a cancellation leaves the span to
     // main's path
-    let piece = match curve.certified_bounding_box(k, &Extent1d::from_min_max(start.t, end.t)) {
+    let piece = match curve.certified_bounding_box(k, &Extent1d::from_min_max(from, to)) {
         Ok(Some(piece)) => piece,
         Err(e) if e.is_cancelled() => return Err(e),
         Ok(None) | Err(_) => return Ok(false),
@@ -273,6 +333,8 @@ pub(crate) struct Span {
     pub end: DropPt,
     /// The polygon's tangent scale.
     pub tangent_scale: f64,
+    /// A straightened pole polygon checked against the input curve.
+    pub pole_polygon: Option<[Point2; 4]>,
     /// Whether the span was stretched ([`Span::stretch`]): a stretched span's range
     /// moves only where the stretch is proved over the new range.
     pub stretched: bool,
@@ -294,6 +356,7 @@ impl Span {
             start,
             end,
             tangent_scale: end.t - start.t,
+            pole_polygon: None,
             stretched: false,
         }
     }
@@ -326,7 +389,7 @@ impl Span {
     ) -> Result<Option<Self>> {
         let one_end_common = (from == self.start.t) != (to == self.end.t);
         let contains_own = from <= self.start.t && self.end.t <= to;
-        if !one_end_common || !contains_own {
+        if !one_end_common || !contains_own || self.pole_polygon.is_some() {
             return Ok(None);
         }
         let Some(polygon) =
@@ -357,6 +420,7 @@ impl Span {
             start,
             end,
             tangent_scale: self.tangent_scale,
+            pole_polygon: None,
             stretched: true,
         }))
     }
@@ -649,21 +713,37 @@ pub(crate) fn gap_within(
     to: f64,
     tol_3d: f64,
 ) -> Result<bool> {
+    Ok(gap_bound(k, surface, curve, uv_domain, polygon, from, to, tol_3d)?.is_some())
+}
+
+/// The largest proved gap across the pieces of a span, if every piece is within
+/// the tolerance. The caller can use the remainder to budget later changes.
+#[allow(clippy::too_many_arguments)] // the geometry, the polygon, the range and the tolerance
+pub(super) fn gap_bound(
+    k: &Kernel,
+    surface: &Surface,
+    curve: &Curve,
+    uv_domain: &Extent2d,
+    polygon: [Point2; 4],
+    from: f64,
+    to: f64,
+    tol_3d: f64,
+) -> Result<Option<f64>> {
     if from.partial_cmp(&to) != Some(Ordering::Less)
         || !from.is_finite()
         || !to.is_finite()
         || tol_3d.partial_cmp(&0.0) != Some(Ordering::Greater)
     {
-        return Ok(false);
+        return Ok(None);
     }
     if !polygon.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(net) = SurfaceNet::of(k, surface) else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(cn) = CurveNet::of(curve) else {
-        return Ok(false);
+        return Ok(None);
     };
     let (d_lo, d_hi) = (uv_domain.min(), uv_domain.max());
     let length = Ivl::from(to) - Ivl::from(from);
@@ -691,23 +771,25 @@ pub(crate) fn gap_within(
     };
     let mut stack = vec![(0.0_f64, 1.0_f64)];
     let mut pieces = 0usize;
+    let mut max_gap = 0.0_f64;
     while let Some((a, b)) = stack.pop() {
         k.check_cancelled(GAP_OP)?;
         pieces += 1;
         if pieces > MAX_ENCLOSURE_PIECES {
-            return Ok(false);
+            return Ok(None);
         }
-        if gap_over(a, b).is_some_and(|g| g <= tol_3d) {
+        if let Some(gap) = gap_over(a, b).filter(|&g| g <= tol_3d) {
+            max_gap = max_gap.max(gap);
             continue;
         }
         let mid = 0.5 * (a + b);
         if !(a < mid && mid < b) {
-            return Ok(false);
+            return Ok(None);
         }
         stack.push((mid, b));
         stack.push((a, mid));
     }
-    Ok(true)
+    Ok(Some(max_gap))
 }
 
 #[cfg(test)]
@@ -1094,5 +1176,63 @@ mod tests {
             );
             assert!(d.x.lo > 0.0 || d.x.hi < 0.0, "{line:?}: {d:?}");
         }
+    }
+
+    /// A first or last micro-span split off at a surface `C0` knot line whose UV polygon fits
+    /// inside `uv_tol` and whose 3D curve piece fits inside `tol_3d` is recognized as a
+    /// knot-line pole sliver (even when its polygon stays inside the domain), and its
+    /// interior neighbour stretches over it when certified within `tol_3d`.
+    #[test]
+    fn a_knot_line_pole_sliver_is_detected_and_its_neighbour_stretched() {
+        let k = Kernel::default();
+        let d = unit();
+        let s = unit_plane();
+        let c = line_at(0.0);
+        // Micro-span ending at t = 0.5 on a surface C0 knot line (1e-8 long in parameter & UV).
+        let (lead_a, mut lead_b) = line_span(0.5 - 1e-8, 0.5);
+        lead_b.on_knot_line = [false, true];
+        assert!(
+            is_knot_line_pole_sliver(&k, &c, &d, &lead_a, &lead_b, true, 1e-6, 1e-6, 1e-5).unwrap()
+        );
+        // Wrong end on knot line (tail expects start on knot, not end), or neither on knot.
+        assert!(
+            !is_knot_line_pole_sliver(&k, &c, &d, &lead_a, &lead_b, false, 1e-6, 1e-6, 1e-5)
+                .unwrap()
+        );
+        let (plain_a, plain_b) = line_span(0.5 - 1e-8, 0.5);
+        assert!(
+            !is_knot_line_pole_sliver(&k, &c, &d, &plain_a, &plain_b, true, 1e-6, 1e-6, 1e-5)
+                .unwrap()
+        );
+        // Tail micro-span starting at t = 0.75 on a surface C0 knot line.
+        let (mut tail_a, tail_b) = line_span(0.75, 0.75 + 1e-8);
+        tail_a.on_knot_line = [true, false];
+        assert!(
+            is_knot_line_pole_sliver(&k, &c, &d, &tail_a, &tail_b, false, 1e-6, 1e-6, 1e-5)
+                .unwrap()
+        );
+        // Too wide in UV for `uv_tol`: not a sliver.
+        assert!(
+            !is_knot_line_pole_sliver(&k, &c, &d, &tail_a, &tail_b, false, 1e-10, 1e-10, 1e-5)
+                .unwrap()
+        );
+        // An end on a pole is never dropped.
+        let mut pole_b = tail_b;
+        pole_b.on_pole = Some(true);
+        assert!(
+            !is_knot_line_pole_sliver(&k, &c, &d, &tail_a, &pole_b, false, 1e-6, 1e-6, 1e-5)
+                .unwrap()
+        );
+        // Interior neighbour stretches across both the lead and tail knot-line slivers.
+        let (mid_a, mid_b) = line_span(0.5, 0.75);
+        let stretched = Span::new(mid_a, mid_b)
+            .stretch(&k, &s, &c, &d, 0.5 - 1e-8, 0.75, (1e-6, 1e-6), 1e-5)
+            .unwrap()
+            .expect("lead stretch certified")
+            .stretch(&k, &s, &c, &d, 0.5 - 1e-8, 0.75 + 1e-8, (1e-6, 1e-6), 1e-5)
+            .unwrap()
+            .expect("tail stretch certified");
+        assert_eq!(stretched.start.t, 0.5 - 1e-8);
+        assert_eq!(stretched.end.t, 0.75 + 1e-8);
     }
 }
