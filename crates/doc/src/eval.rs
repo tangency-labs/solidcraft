@@ -12796,10 +12796,10 @@ fn unrecorded_touches(pieces: &[Body], touches: &[Vec<usize>]) -> Result<Vec<[us
 
 /// Which of `groups` (of positions in `mb`'s material regions) hold material of the body named
 /// as `mb` before the feature: a face of theirs came from one of its faces. `None` where the
-/// body's lineage is not known.
+/// body's lineage is not known or its record cannot be read.
 fn groups_from_body(mb: &ModelBody, groups: &[Vec<usize>]) -> Option<Vec<bool>> {
     let from = mb.lineage()?.faces_from_body(&mb.name);
-    let record = mb.body.record();
+    let record = mb.body.try_record().ok()?;
     let regions = record.material_regions();
     let holds = |k: usize| {
         let shells = regions.get(k).and_then(|&r| record.regions.get(r)).map(|r| r.shells.as_slice()).unwrap_or_default();
@@ -25531,7 +25531,8 @@ fn edge_pick(st: &ModelState, face: (usize, usize), p: Vec3, n: Vec3) -> kernel:
         return kernel::points::EdgeEnd::NotEdge;
     }
     let reach = pick_reach(st, face);
-    kernel::points::edge_end(b.body.record(), [p.x, p.y, p.z], [n.x, n.y, n.z], reach).unwrap_or(kernel::points::EdgeEnd::NotEdge)
+    let Ok(record) = b.body.try_record() else { return kernel::points::EdgeEnd::NotEdge };
+    kernel::points::edge_end(record, [p.x, p.y, p.z], [n.x, n.y, n.z], reach).unwrap_or(kernel::points::EdgeEnd::NotEdge)
 }
 
 /// The body of `face` when that face is not a plane (with `n`: not a plane square to `n`), so To
