@@ -902,7 +902,11 @@ fn a_reader_takes_a_torus_labels_own_numbers_only_where_the_form_is_off_the_toru
                         // whose last bits differ (`det::atan2` still calls the platform's libm,
                         // #13866). Either answer is right there, and the match below checks each.
                         let unproved = major == 26.0 && minor == 1.0 && origin.length() != 0.0;
-                        let on_the_bound = major == 26.0 && minor == 1.0 && origin.length() == 0.0;
+                        let on_the_bound = major == 26.0
+                            && minor == 1.0
+                            && origin.length() == 0.0
+                            && arc == 60.0
+                            && mid == 137.0;
                         if !on_the_bound {
                             assert_eq!(stands, !unproved, "{at}: the form proves the torus found");
                         }
