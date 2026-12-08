@@ -824,7 +824,7 @@ fn to_next_param(p: &Value, cmd: &str) -> Result<bool> {
     }
     let symmetric = str_(p, "direction").is_some_and(|d| d.eq_ignore_ascii_case("symmetric"));
     let thin = bool_(p, "thin").unwrap_or(false);
-    let through_all = bool_(p, "through_all").unwrap_or(false);
+    let through_all = bool_(p, "through_all").unwrap_or(false) || str_(p, "extent").is_some_and(|e| e.eq_ignore_ascii_case("through_all"));
     let conflict = ["to", "to_offset", "distance2", "through_all2", "to2", "taper", "taper2", "extend_to_face", "symmetric_offset"]
         .into_iter()
         .find(|key| p.get(*key).is_some_and(|v| !v.is_null() && v != &Value::Bool(false)))

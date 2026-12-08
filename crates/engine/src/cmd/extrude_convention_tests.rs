@@ -645,6 +645,32 @@ fn extrude_to_next_ends_at_the_first_face_in_its_way() {
     assert!(e.contains("does not go with `to_next`"), "{e}");
     let e = refused(&mut s, json!({"sketch":"Base","to_next":true,"direction":"symmetric","operation":"new"}));
     assert!(e.contains("does not go with `to_next`"), "{e}");
+    let e = refused(&mut s, json!({"sketch":"Base","to_next":true,"extent":"through_all","operation":"new"}));
+    assert!(e.contains("does not go with `to_next`"), "{e}");
+}
+
+/// A boss from the top of the body its sketch lies on runs up to the first lid over it: the body
+/// it starts on, one behind the sketch and a lid beyond the first stop nothing. Base 20 x 20 x 10
+/// (4000), the boss 4 x 4 from z = 10 to the near lid's underside at z = 30: 4 x 4 x 20 = 320.
+/// A Join takes the body it ends on, as To Object does, so the near lid (800) joins Base: 5120.
+#[test]
+fn extrude_to_next_from_its_own_body_ends_at_the_nearest_lid() {
+    let mut s = Session::default();
+    let block = |s: &mut Session, name: &str, corner: [f64; 3], size: [f64; 3]| {
+        run(s, "solid.box", json!({"length":size[0],"width":size[1],"height":size[2],"corner":corner,"body_name":name}));
+    };
+    block(&mut s, "Base", [0.0, 0.0, 0.0], [20.0, 20.0, 10.0]);
+    block(&mut s, "Below", [0.0, 0.0, -20.0], [20.0, 20.0, 5.0]);
+    block(&mut s, "Near", [0.0, 0.0, 30.0], [20.0, 20.0, 2.0]);
+    block(&mut s, "Far", [0.0, 0.0, 40.0], [20.0, 20.0, 2.0]);
+    rect_at(&mut s, "Boss", 10.0, [[8.0, 8.0], [12.0, 12.0]]);
+    run(&mut s, "solid.extrude", json!({"sketch":"Boss","to_next":true,"operation":"join","targets":["Base"]}));
+    let base = volume_of(&s, "Base");
+    assert!((base - 5120.0).abs() < 1e-6, "{base}");
+    assert!(s.model.state().body("Near").is_none(), "the near lid joined Base");
+    for (name, v) in [("Below", 2000.0), ("Far", 800.0)] {
+        assert!((volume_of(&s, name) - v).abs() < 1e-6, "{name} {}", volume_of(&s, name));
+    }
 }
 
 /// Two profile regions run down onto a body stepped from one cone to another, each ending on its
