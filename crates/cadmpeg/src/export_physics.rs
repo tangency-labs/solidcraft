@@ -2,7 +2,8 @@
 //! that asks for them ([`crate::ExportOptions::physics`]); cadmpeg's writer writes them as
 //! `UsdPhysics` joints, rigid bodies and mass.
 //!
-//! Joints: each joint is written between the two placements it joins, at the first placement of
+//! Joints: each joint is a `Joint` design feature, listed in an unordered group of the root
+//! definition's design scope ([`Physics::state_joints`]), written between the two placements it joins, at the first placement of
 //! each (the one the design's own joint solver moves). Its two frames are those the solver
 //! mates: A's frame with its lateral offset, and B's frame with the mate (turn, offset and flip)
 //! taken off, so at the joint's zero the two frames coincide and its values and limits mean what
@@ -21,15 +22,29 @@
 //! URDF export's links, and each placement of such a component is a rigid body, joined or not.
 //! The design's own bodies get none: they never move.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use cadmpeg_ir::features::FinitePoint3;
+use cadmpeg_ir::design::construction::{
+    Construction, ConstructionInput, FrameAxis, FrameValue, InputReference, InputRole, PostStep, Relation, Subject,
+};
+use cadmpeg_ir::design::container::{Container, UnorderedKind};
+use cadmpeg_ir::design::dimension::Dimension;
+use cadmpeg_ir::design::feature::{Feature, FeatureDefinition, FeatureOperation};
+use cadmpeg_ir::design::ids::{ContainerId, FeatureId};
+use cadmpeg_ir::design::ops::shared::{
+    AxisLimits, Bounds, Coupling as LinkCoupling, Joint as DesignJoint, JointConnector, JointKind as DesignKind, JointMotion, JointOffset,
+};
+use cadmpeg_ir::design::refs::Member;
+use cadmpeg_ir::design::scope::DesignScope;
+use cadmpeg_ir::design::selection::{Anchor, Members, OccurrencePath, PathStep, PickContext, PickTarget, Picked, Picks, Selection, StepRef};
+use cadmpeg_ir::document::CadIr;
 use cadmpeg_ir::ids::{ArticulationId, MassPropertiesId, OccurrenceId, PhysicsSceneId, ProductDefinitionId, RigidBodyId};
-use cadmpeg_ir::math::Point3;
+use cadmpeg_ir::math::{Point3, Vector3};
 use cadmpeg_ir::physics::{Articulation, MassProperties, PhysicsScene, PhysicsTarget, PrincipalInertia, RigidBody};
-use cadmpeg_ir::products::{AssemblyJoint, JointConnector, JointId, JointLimits, JointOperand, PairedJointKind, PlaneSense};
-use cadmpeg_ir::scalar::{NonNegativeReal, PositiveReal};
+use cadmpeg_ir::references::InstanceTarget;
+use cadmpeg_ir::scalar::{Angle, FiniteReal, Length, NonNegativeReal, PositiveReal};
 use cadmpeg_ir::transform::Transform;
+use cadmpeg_ir::units::{FinitePoint3, UnitVector3};
 use solidcraft_doc::joints::{Coupling, Joint, JointKind, MotionLink};
 use solidcraft_doc::{IDENTITY, Mat};
 
@@ -38,12 +53,58 @@ use crate::{BodyMass, ExportPhysics, ExportPlacement, Side};
 /// The physics records of a design, and what they leave out.
 #[derive(Default)]
 pub(crate) struct Physics {
-    pub joints: Vec<AssemblyJoint>,
+    /// The joints, as `Joint` design features, in the order they are written.
+    pub joints: Vec<Feature>,
+    /// The definition whose design scope lists the joints: the design itself.
+    pub root: Option<ProductDefinitionId>,
     pub masses: Vec<MassProperties>,
     pub rigid_bodies: Vec<RigidBody>,
     pub articulations: Vec<Articulation>,
     pub scenes: Vec<PhysicsScene>,
     pub warnings: Vec<String>,
+}
+
+impl Physics {
+    /// States the joints in `ir`: each a feature of the root definition's design scope, all
+    /// members of one unordered group that is a root of that scope, as cadmpeg's own OpenUSD
+    /// reader states the joints it reads. The scope produces none of its definitions' bodies.
+    /// Call after every definition and body is in `ir`.
+    pub(crate) fn state_joints(&mut self, ir: &mut CadIr) -> Result<(), String> {
+        let joints = std::mem::take(&mut self.joints);
+        if joints.is_empty() {
+            return Ok(());
+        }
+        let Some(definition) = self.root.clone() else {
+            return Err("the design's joints have no root definition to belong to".into());
+        };
+        let group: ContainerId = id("container", 0)?;
+        let members = joints.iter().map(|f| Member::Feature(f.id.clone())).collect();
+        ir.design.features.extend(joints);
+        ir.design.containers.push(Container::Unordered { id: group.clone(), name: None, kind: UnorderedKind::Group, members });
+        if let Some(scope) = ir.design.scopes.iter_mut().find(|scope| scope.definition == definition) {
+            scope.roots.push(group);
+            return Ok(());
+        }
+        let spanned = ir.spanned_definitions(&definition);
+        let unproduced = ir
+            .model
+            .product_definitions
+            .iter()
+            .filter(|record| spanned.contains(record.id.as_str()))
+            .flat_map(|record| record.bodies.iter().cloned())
+            .collect();
+        ir.design.scopes.push(DesignScope {
+            definition,
+            roots: vec![group],
+            active_configuration: None,
+            active_arrangements: BTreeSet::new(),
+            occurrences: BTreeMap::new(),
+            current: Vec::new(),
+            unproduced,
+            unstated: None,
+        });
+        Ok(())
+    }
 }
 
 /// An id of this design's model, as [`crate::export_build`] makes them.
@@ -58,9 +119,80 @@ fn transform(m: &Mat) -> Option<Transform> {
     Transform::affine([row(0), row(1), row(2)])
 }
 
+/// The frame value of a rigid transform: its origin and unit axes.
+fn frame_value(frame: &Transform) -> Option<FrameValue> {
+    let [r0, r1, r2] = frame.affine_rows();
+    let column = |c: usize| UnitVector3::normalized(Vector3::new(r0[c], r1[c], r2[c]));
+    Some(FrameValue { origin: FinitePoint3::new(Point3::new(r0[3], r1[3], r2[3]))?, x_axis: column(0)?, y_axis: column(1)?, z_axis: column(2)? })
+}
+
+/// A joint connector: `frame` on the whole placement at the end of `path` (occurrences from the
+/// root definition down), or on the world when `path` is `None`. This is the form cadmpeg's
+/// OpenUSD writer reads a joint's side from.
+fn connector(path: Option<Vec<OccurrenceId>>, frame: Transform) -> JointConnector {
+    let inputs = match path {
+        None => Vec::new(),
+        Some(path) => {
+            let steps = path.into_iter().map(|occurrence| PathStep { occurrence: StepRef::Occurrence(occurrence), configuration: None }).collect();
+            let pick = Picked {
+                target: PickTarget::Component,
+                context: Some(PickContext::Occurrence(OccurrencePath(steps))),
+                native: None,
+                domain: None,
+                witness: None,
+                resolved: None,
+            };
+            vec![ConstructionInput {
+                role: Some(InputRole { subject: Subject::Whole, relation: Relation::Coincident }),
+                reference: Members::new(vec![pick])
+                    .ok()
+                    .map(|members| InputReference::Picks(Selection { at: Anchor::Current, picks: Picks::Named(members), native: None })),
+                value: None,
+                reversed: None,
+            }]
+        }
+    };
+    JointConnector::Frame(Construction {
+        inputs,
+        after: vec![PostStep::Fixed(frame)],
+        solution: None,
+        mode: None,
+        resolved: frame_value(&frame),
+        resolved_in: BTreeMap::new(),
+    })
+}
+
+/// A `Joint` feature named `name`, of the root definition `root`.
+fn joint_feature(
+    n: usize,
+    name: String,
+    kind: DesignKind,
+    connectors: [JointConnector; 2],
+    root: Option<&ProductDefinitionId>,
+) -> Result<Feature, String> {
+    let joint = DesignJoint { connectors, kind, alignment: None, native_options: BTreeMap::new(), source_settings: BTreeMap::new() };
+    Ok(Feature {
+        id: id::<FeatureId>("joint", n)?,
+        name: Some(name),
+        suppressed: Some(Dimension::Literal(false)),
+        definition: FeatureDefinition { operation: FeatureOperation::Joint(Box::new(joint)), assembly: None, refine: None, fuzzy_tolerance: None },
+        placement: None,
+        component: root.cloned(),
+        driven_by: None,
+        unstated: None,
+        native_ref: None,
+    })
+}
+
+/// A motion joint leaving `motion`, with `limits`.
+fn motion(motion: JointMotion, limits: Vec<AxisLimits>) -> DesignKind {
+    DesignKind::Motion { motion, axes: None, offset: JointOffset { x: None, y: None, z: None, angle: None }, limits, drives: Vec::new() }
+}
+
 /// The joints, grounding and masses of the design `physics` describes (`placements` are its
 /// placements). `placed` gives the CADIR occurrence of each placement path, `definitions` the CADIR
-/// definition of each component, `masses` each component's bodies' masses in its frame.
+/// definition of each component (0: the design itself), `masses` each component's bodies' masses in
+/// its frame.
 pub(crate) fn build(
     physics: &ExportPhysics,
     placements: &[ExportPlacement],
@@ -68,7 +200,10 @@ pub(crate) fn build(
     definitions: &HashMap<u64, ProductDefinitionId>,
     masses: &HashMap<u64, Vec<BodyMass>>,
 ) -> Result<Physics, String> {
-    let mut out = Physics::default();
+    let mut out = Physics { root: definitions.get(&0).cloned(), ..Physics::default() };
+    let root = out.root.clone();
+    // The occurrences from the root down to the placement at `path`, each prefix's.
+    let route = |path: &[u64]| -> Option<Vec<OccurrenceId>> { (1..=path.len()).map(|k| placed.get(&path[..k]).cloned()).collect() };
     // A side's written placement: `Some(None)` for the design itself (the world).
     let end = |side: &Side| -> Option<Option<OccurrenceId>> {
         if side.occurrence == 0 {
@@ -76,16 +211,16 @@ pub(crate) fn build(
         }
         placed.get(&side.path).map(|id| Some(id.clone()))
     };
-    let operand = |side: &Side| -> Option<JointOperand> {
-        end(side).map(|id| match id {
-            None => JointOperand::root("design", Vec::new()),
-            Some(id) => JointOperand::occurrence(id, "placement", Vec::new()),
-        })
+    let side_route = |side: &Side| -> Option<Option<Vec<OccurrenceId>>> {
+        if side.occurrence == 0 {
+            return Some(None);
+        }
+        route(&side.path).map(Some)
     };
     // The written joints' ends, for the articulations.
     let mut edges: Vec<(Option<OccurrenceId>, Option<OccurrenceId>, String)> = Vec::new();
-    // Each written joint's id and kind, by the design's joint, for the motion links.
-    let mut written: HashMap<u64, (JointId, JointKind)> = HashMap::new();
+    // Each written joint's feature and kind, by the design's joint, for the motion links.
+    let mut written: HashMap<u64, (FeatureId, JointKind)> = HashMap::new();
     let all = &physics.joints;
     for e in all.iter() {
         let j = &e.joint;
@@ -93,11 +228,9 @@ pub(crate) fn build(
             out.warnings.push(format!("joint `{}`: suppressed: left out of the physics", j.name));
             continue;
         }
-        let Some(kind) = paired_kind(j, &mut out.warnings) else { continue };
-        let connectors = match (connectors(e), operand(&e.a), operand(&e.b)) {
-            (Some([fa, fb]), Some(a), Some(b)) if e.a.occurrence != e.b.occurrence => {
-                [JointConnector { operand: a, frame: fa, detached: false }, JointConnector { operand: b, frame: fb, detached: false }]
-            }
+        let Some(kind) = design_kind(j, &mut out.warnings) else { continue };
+        let connectors = match (connectors(e), side_route(&e.a), side_route(&e.b)) {
+            (Some([fa, fb]), Some(a), Some(b)) if e.a.occurrence != e.b.occurrence => [connector(a, fa), connector(b, fb)],
             _ => {
                 out.warnings.push(format!(
                     "joint `{}`: its origins don't resolve, its placements are not written, or it joins a placement to itself: left out of the physics",
@@ -106,8 +239,7 @@ pub(crate) fn build(
                 continue;
             }
         };
-        let mut joint = AssemblyJoint::paired(id::<JointId>("joint", out.joints.len())?, kind, connectors, None);
-        joint.native_ref = Some(format!("solidcraft:design:joint/{}", j.name.replace('/', "_")));
+        let joint = joint_feature(out.joints.len(), j.name.replace('/', "_"), kind, connectors, root.as_ref())?;
         written.insert(j.id, (joint.id.clone(), j.kind));
         out.joints.push(joint);
         if let (Some(a), Some(b)) = (end(&e.a), end(&e.b)) {
@@ -128,29 +260,42 @@ pub(crate) fn build(
             }
         };
         // The part each joint moves, as the assembly solver takes it: not the grounded side.
-        let moving = |id: u64| all.iter().find(|e| e.joint.id == id).and_then(|e| operand(&e.moving));
+        let moving = |id: u64| all.iter().find(|e| e.joint.id == id).and_then(|e| side_route(&e.moving));
         let (Some(a), Some(b)) = (moving(coupled[0]), moving(coupled[1])) else {
             out.warnings.push(format!("{what}: its parts are not written: left out of the physics"));
             continue;
         };
-        let connector = |operand| JointConnector { operand, frame: Transform::identity(), detached: false };
-        let mut joint = AssemblyJoint::paired(id::<JointId>("joint", out.joints.len())?, kind, [connector(a), connector(b)], None);
-        joint.native_ref = Some(format!("solidcraft:design:link/{}_{}", name(link.a), name(link.b)));
+        let connectors = [connector(a, Transform::identity()), connector(b, Transform::identity())];
+        let joint = joint_feature(out.joints.len(), format!("{}_{}", name(link.a), name(link.b)), kind, connectors, root.as_ref())?;
         out.joints.push(joint);
     }
     // Every written placement of a grounded occurrence is fixed: a subassembly placed twice
-    // grounds its grounded part in both, as the design does.
+    // grounds its grounded part in both, as the design does. The world side is the placement's
+    // frame in the design, so the joint holds it where it is.
     let grounded: HashMap<u64, &str> = placements.iter().filter(|o| o.grounded).map(|o| (o.id, o.name.as_str())).collect();
+    let local: HashMap<u64, &Mat> = placements.iter().map(|o| (o.id, &o.transform)).collect();
     let mut paths: Vec<(&Vec<u64>, &OccurrenceId)> = placed.iter().collect();
     paths.sort();
     let mut anchored: Vec<OccurrenceId> = Vec::new();
     for (path, occurrence) in &paths {
         let Some(name) = path.last().and_then(|o| grounded.get(o)) else { continue };
         anchored.push((*occurrence).clone());
-        let operand = JointOperand::occurrence((*occurrence).clone(), "placement", Vec::new());
-        let connector = JointConnector { operand, frame: Transform::identity(), detached: false };
-        let mut joint = AssemblyJoint::grounded(id::<JointId>("joint", out.joints.len())?, connector, None);
-        joint.native_ref = Some(format!("solidcraft:design:joint/{} grounded", name.replace('/', "_")));
+        let mut world = Some(Transform::identity());
+        for o in path.iter() {
+            world = world.and_then(|w| w.compose(transform(local.get(o)?)?).ok());
+        }
+        let (Some(world), Some(route)) = (world, route(path)) else {
+            out.warnings.push(format!("placement `{name}`: its frame in the design is not finite: its grounding is left out of the physics"));
+            continue;
+        };
+        let connectors = [connector(None, world), connector(Some(route), Transform::identity())];
+        let joint = joint_feature(
+            out.joints.len(),
+            format!("{} grounded", name.replace('/', "_")),
+            motion(JointMotion::Rigid, Vec::new()),
+            connectors,
+            root.as_ref(),
+        )?;
         out.joints.push(joint);
     }
     // Every written placement of a component with mass moves as a rigid body, joined or not
@@ -163,13 +308,12 @@ pub(crate) fn build(
         }
         out.rigid_bodies.push(RigidBody {
             id: id::<RigidBodyId>("rigid-body", out.rigid_bodies.len())?,
-            target: PhysicsTarget::Occurrence { occurrence: (*occurrence).clone() },
+            target: InstanceTarget::new(PhysicsTarget::Occurrence { occurrence: (*occurrence).clone() }),
             kinematic: false,
             enabled: true,
             linear_velocity: None,
             angular_velocity: None,
             starts_asleep: false,
-            native_ref: None,
         });
     }
     out.articulations = articulations(&edges, &anchored, &mut out.warnings)?;
@@ -187,13 +331,12 @@ pub(crate) fn build(
         });
         out.masses.push(MassProperties {
             id: id::<MassPropertiesId>("mass", out.masses.len())?,
-            target: PhysicsTarget::Definition { definition: definition.clone() },
+            target: InstanceTarget::new(PhysicsTarget::Definition { definition: definition.clone() }),
             mass: PositiveReal::new(inertial.mass),
             density: None,
             center_of_mass: FinitePoint3::new(Point3::new(inertial.com.x, inertial.com.y, inertial.com.z)),
             inertia,
             material: None,
-            native_ref: None,
         });
     }
     out.scenes.push(PhysicsScene {
@@ -201,7 +344,6 @@ pub(crate) fn build(
         name: Some("PhysicsScene".into()),
         gravity_direction: None,
         gravity_magnitude: None,
-        native_ref: None,
     });
     Ok(out)
 }
@@ -289,24 +431,42 @@ pub(crate) fn articulations(
         let root = fixed.first().map(|m| (*m).clone()).or_else(|| g.to_world.first().cloned()).unwrap_or(g.first);
         out.push(Articulation {
             id: id::<ArticulationId>("articulation", out.len())?,
-            root: PhysicsTarget::Occurrence { occurrence: root },
-            native_ref: None,
+            root: InstanceTarget::new(PhysicsTarget::Occurrence { occurrence: root }),
         });
     }
     Ok(out)
 }
 
 /// The PhysX coupling of motion link `link` between the written joints `written` (each design
-/// joint's written id and kind), with the design joints it couples in CADIR's order (the gears' a
-/// and b; the pinion's, then the rack's), or why it has none. PhysX's gear joint turns its second
-/// hinge `ratio` times its first's angle the other way round, and its rack-and-pinion joint moves
-/// the rack along its slider's axis as the pinion turns positively about its hinge's. CADIR states
-/// each ratio as a magnitude, so gears that turn the same way (an internal gear, or a reversed
-/// link) and a rack that moves the other way have no form.
-pub(crate) fn coupling(link: &MotionLink, written: &HashMap<u64, (JointId, JointKind)>) -> Result<(PairedJointKind, [u64; 2]), String> {
+/// joint's written feature and kind), with the design joints it couples in CADIR's order (the
+/// gears' a and b; the pinion's, then the rack's), or why it has none. PhysX's gear joint turns its
+/// second hinge `ratio` times its first's angle the other way round, and its rack-and-pinion joint
+/// moves the rack along its slider's axis as the pinion turns positively about its hinge's. CADIR
+/// states a gear's ratio signed (the second joint's angle per the first's, as SolidCraft's link
+/// does) and a rack's in radians of the pinion per millimetre of the rack; PhysX takes each as a
+/// positive magnitude, so gears that turn the same way (an internal gear, or a reversed link) and
+/// a rack that moves the other way have no form.
+pub(crate) fn coupling(link: &MotionLink, written: &HashMap<u64, (FeatureId, JointKind)>) -> Result<(DesignKind, [u64; 2]), String> {
     let joint = |id: u64| written.get(&id).ok_or("its joints are not written");
     let ((ja, ka), (jb, kb)) = (joint(link.a)?, joint(link.b)?);
-    let ratio = |r: f64| PositiveReal::new(r).ok_or_else(|| format!("its ratio {} has no PhysX form", link.ratio));
+    // PhysX's magnitude must be positive; CADIR's value is `stated`.
+    let ratio = |physx: f64, stated: f64| match (PositiveReal::new(physx), FiniteReal::new(stated)) {
+        (Some(_), Some(r)) => Ok(Some(Dimension::Literal(r))),
+        _ => Err(format!("its ratio {} has no PhysX form", link.ratio)),
+    };
+    let joints = |a: &FeatureId, b: &FeatureId| {
+        let pick = |f: &FeatureId| Picked {
+            target: PickTarget::Feature(f.clone()),
+            context: None,
+            native: None,
+            domain: None,
+            witness: None,
+            resolved: None,
+        };
+        Members::new(vec![pick(a), pick(b)])
+            .map(|members| Selection { at: Anchor::Current, picks: Picks::Named(members), native: None })
+            .map_err(|_| "its joints are not two".to_string())
+    };
     match &link.coupling {
         Some(Coupling::Gear { .. }) => {
             if (*ka, *kb) != (JointKind::Revolute, JointKind::Revolute) {
@@ -315,13 +475,8 @@ pub(crate) fn coupling(link: &MotionLink, written: &HashMap<u64, (JointId, Joint
             if link.ratio > 0.0 {
                 return Err("its gears turn the same way, and PhysX's gear joint turns them opposite ways".into());
             }
-            let kind = PairedJointKind::Gears {
-                distance: None,
-                distance2: None,
-                ratio: Some(ratio(-link.ratio)?),
-                coupled_joints: vec![ja.clone(), jb.clone()],
-            };
-            Ok((kind, [link.a, link.b]))
+            let coupling = LinkCoupling::Gear { ratio: ratio(-link.ratio, link.ratio)?, radii: [None, None] };
+            Ok((DesignKind::Coupling { coupling, joints: Some(joints(ja, jb)?) }, [link.a, link.b]))
         }
         Some(Coupling::RackPinion { .. }) => {
             // The rack's travel (mm) per radian of the pinion, and the two joints in that order.
@@ -333,13 +488,8 @@ pub(crate) fn coupling(link: &MotionLink, written: &HashMap<u64, (JointId, Joint
             if travel < 0.0 {
                 return Err("its rack moves against the pinion's turn, and PhysX's rack and pinion moves it with the turn".into());
             }
-            let kind = PairedJointKind::RackPinion {
-                distance: None,
-                distance2: None,
-                ratio: Some(ratio(1.0 / travel)?),
-                coupled_joints: vec![pinion.1.clone(), rack.1.clone()],
-            };
-            Ok((kind, [pinion.0, rack.0]))
+            let coupling = LinkCoupling::RackPinion { ratio: ratio(1.0 / travel, 1.0 / travel)?, pitch_radius: None };
+            Ok((DesignKind::Coupling { coupling, joints: Some(joints(pinion.1, rack.1)?) }, [pinion.0, rack.0]))
         }
         Some(Coupling::Screw { .. }) => Err("a screw has no OpenUSD physics form".into()),
         Some(Coupling::Cam(_)) => Err("a cam has no OpenUSD physics form".into()),
@@ -354,30 +504,55 @@ fn connectors(e: &crate::ExportJoint) -> Option<[Transform; 2]> {
     Some([transform(a)?, transform(b)?])
 }
 
-/// The CADIR form of `j`'s kind, or `None` with a warning when it has none the writer writes.
-fn paired_kind(j: &Joint, warnings: &mut Vec<String>) -> Option<PairedJointKind> {
-    let limit = |i: usize| j.limits.get(i).copied().flatten().and_then(|(min, max)| JointLimits::new(Some(min), Some(max)));
+/// The limits `[min, max]` of a joint's freedom about or along its z axis, when both are finite
+/// and in order (`value` makes each a CADIR quantity).
+fn bounds<Q>(min: f64, max: f64, value: impl Fn(f64) -> Option<Q>) -> Option<Bounds<Q>> {
+    if !(min <= max) {
+        return None;
+    }
+    Some(Bounds { min: Some(Dimension::Literal(value(min)?)), max: Some(Dimension::Literal(value(max)?)) })
+}
+
+/// The CADIR form of `j`'s kind (its freedoms about and along its connectors' z axis), or `None`
+/// with a warning when it has none the writer writes.
+fn design_kind(j: &Joint, warnings: &mut Vec<String>) -> Option<DesignKind> {
+    let range = |i: usize| j.limits.get(i).copied().flatten();
     let limited = j.limits.iter().any(Option::is_some);
     let mut unlimited = |kind: &str| {
         if limited {
             warnings.push(format!("joint `{}`: OpenUSD writes a {kind} joint without limits: its limits are left out", j.name));
         }
     };
+    let axis = FrameAxis::Z;
     Some(match j.kind {
-        JointKind::Rigid => PairedJointKind::Fixed { angle: None, translation_offset: None, angular_limits: None, linear_limits: None },
-        JointKind::Revolute => PairedJointKind::Revolute { angle: None, angular_limits: limit(0) },
-        JointKind::Slider => PairedJointKind::Slider { distance: None, translation_offset: None, linear_limits: limit(0) },
+        JointKind::Rigid => motion(JointMotion::Rigid, Vec::new()),
+        JointKind::Revolute => motion(
+            JointMotion::Revolute { axis },
+            range(0)
+                .and_then(|(min, max)| bounds(min, max, Angle::new))
+                .map(|b| AxisLimits::Rotation { axis, limits: Some(b), rest: None })
+                .into_iter()
+                .collect(),
+        ),
+        JointKind::Slider => motion(
+            JointMotion::Slider { axis },
+            range(0)
+                .and_then(|(min, max)| bounds(min, max, Length::new))
+                .map(|b| AxisLimits::Translation { axis, limits: Some(b), rest: None })
+                .into_iter()
+                .collect(),
+        ),
         JointKind::Cylindrical => {
             unlimited("cylindrical");
-            PairedJointKind::Cylindrical { angle: None, distance: None, angular_limits: limit(0), linear_limits: limit(1) }
+            motion(JointMotion::Cylindrical { axis }, Vec::new())
         }
         JointKind::Planar => {
             unlimited("planar");
-            PairedJointKind::PlaneCoincidence { sense: PlaneSense::Aligned, offset: None }
+            motion(JointMotion::Planar { axis }, Vec::new())
         }
         JointKind::Ball => {
             unlimited("ball");
-            PairedJointKind::Ball {}
+            motion(JointMotion::Ball, Vec::new())
         }
         other => {
             warnings.push(format!("joint `{}`: a {other:?} joint has no OpenUSD physics form: left out", j.name));
@@ -420,7 +595,7 @@ mod tests {
         let found = articulations(edges, &anchored, &mut warnings).unwrap();
         let roots = found
             .into_iter()
-            .map(|a| match a.root {
+            .map(|a| match a.root.entity {
                 PhysicsTarget::Occurrence { occurrence } => occurrence,
                 other => panic!("{other:?}"),
             })
@@ -514,16 +689,19 @@ mod tests {
 
     mod couplings {
         use super::super::coupling;
-        use cadmpeg_ir::products::{JointId, PairedJointKind};
+        use cadmpeg_ir::design::dimension::Dimension;
+        use cadmpeg_ir::design::ids::FeatureId;
+        use cadmpeg_ir::design::ops::shared::{Coupling as LinkCoupling, JointKind as DesignKind};
+        use cadmpeg_ir::design::selection::{PickTarget, Picks};
         use solidcraft_doc::joints::{Coupling, JointKind, MotionLink, Size};
         use std::collections::HashMap;
 
-        fn joint(n: u64) -> JointId {
-            JointId::try_from(format!("test:physics:joint#{n}")).unwrap()
+        fn joint(n: u64) -> FeatureId {
+            FeatureId::try_from(format!("test:physics:joint#{n}")).unwrap()
         }
 
         /// Joints 1 and 2 are revolute, joint 3 a slider; joint 4 is not written.
-        fn written() -> HashMap<u64, (JointId, JointKind)> {
+        fn written() -> HashMap<u64, (FeatureId, JointKind)> {
             [(1, JointKind::Revolute), (2, JointKind::Revolute), (3, JointKind::Slider)].into_iter().map(|(n, k)| (n, (joint(n), k))).collect()
         }
 
@@ -539,12 +717,23 @@ mod tests {
             Coupling::RackPinion { radius: Size::Length(5.0), reverse: false }
         }
 
-        fn ratio_of(kind: &PairedJointKind) -> (f64, Vec<JointId>) {
-            match kind {
-                PairedJointKind::Gears { ratio, coupled_joints, .. } | PairedJointKind::RackPinion { ratio, coupled_joints, .. } => {
-                    (ratio.unwrap().get(), coupled_joints.clone())
-                }
-                other => panic!("{other:?} is no coupling"),
+        /// The ratio PhysX is given (cadmpeg's writer writes a gear's CADIR ratio negated and a
+        /// rack's as it is), and the coupled joints in order.
+        fn ratio_of(kind: &DesignKind) -> (f64, Vec<FeatureId>) {
+            let DesignKind::Coupling { coupling, joints: Some(joints) } = kind else { panic!("{kind:?} is no coupling") };
+            let Picks::Named(members) = &joints.picks else { panic!("{joints:?}") };
+            let joints = members
+                .as_slice()
+                .iter()
+                .map(|p| match &p.target {
+                    PickTarget::Feature(f) => f.clone(),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            match coupling {
+                LinkCoupling::Gear { ratio: Some(Dimension::Literal(r)), .. } => (-r.get(), joints),
+                LinkCoupling::RackPinion { ratio: Some(Dimension::Literal(r)), .. } => (r.get(), joints),
+                other => panic!("{other:?}"),
             }
         }
 
@@ -552,7 +741,7 @@ mod tests {
         fn opposite_gears_are_a_gear_joint_of_the_ratio() {
             // b turns twice a's angle the other way: gearRatio 2, hinge0 a's joint.
             let (kind, coupled) = coupling(&link(1, 2, -2.0, gear()), &written()).unwrap();
-            assert!(matches!(kind, PairedJointKind::Gears { .. }));
+            assert!(matches!(kind, DesignKind::Coupling { coupling: LinkCoupling::Gear { .. }, .. }));
             assert_eq!(ratio_of(&kind), (2.0, vec![joint(1), joint(2)]));
             assert_eq!(coupled, [1, 2]);
         }
@@ -568,7 +757,7 @@ mod tests {
             // 5 mm of rack per radian is 0.2 rad/mm, whichever joint drives.
             for (l, want) in [(link(1, 3, 5.0, rack()), 0.2), (link(3, 1, 0.2, rack()), 0.2)] {
                 let (kind, coupled) = coupling(&l, &written()).unwrap();
-                assert!(matches!(kind, PairedJointKind::RackPinion { .. }));
+                assert!(matches!(kind, DesignKind::Coupling { coupling: LinkCoupling::RackPinion { .. }, .. }));
                 let (ratio, joints) = ratio_of(&kind);
                 assert!((ratio - want).abs() < 1e-12, "{ratio}");
                 assert_eq!(joints, vec![joint(1), joint(3)]);

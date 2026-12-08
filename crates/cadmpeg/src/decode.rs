@@ -5,7 +5,7 @@
 
 use std::io::Cursor;
 
-use cadmpeg_core::decode::{DecodeArena, DecodeContext, DecodeDepth, DecodeMode, DecodePolicy, ResourceLimits, View};
+use cadmpeg_core::decode::{DecodeArena, DecodeContext, DecodeDepth, DecodePolicy, ResourceLimits, View};
 use cadmpeg_ir::codec::{Codec, DecodeFailure, DecodeOptions, DecodeResult};
 use cadmpeg_ir::document::CadIr;
 use cadmpeg_ir::validate::validate_neutral_for_decode;
@@ -25,7 +25,6 @@ pub(crate) fn policy(limit: u64) -> DecodePolicy {
         u64::try_from(scaled).unwrap_or(u64::MAX).max(cap)
     };
     DecodePolicy {
-        mode: DecodeMode::Salvage,
         limits: ResourceLimits {
             max_input_bytes: limit,
             max_decompressed_bytes_total: scale(service.max_decompressed_bytes_total),
@@ -84,7 +83,7 @@ pub(crate) fn decode(name: &str, ext: &str, bytes: &[u8], accepted: &[&str], lim
 
     // Decode in memory under the caps, the whole model: the records read the bodies, and a
     // FreeCAD history rebuild reads the design too.
-    let options = DecodeOptions { depth: DecodeDepth::Full, policy };
+    let options = DecodeOptions { depth: DecodeDepth::Design, policy, strictness: Default::default() };
     let decoded = codec.decode(&mut Cursor::new(bytes), &options).map_err(|e| {
         ExchangeError::Unreadable(match e {
             DecodeFailure::Codec(e) => format!("{name}: could not read this {id} file: {e}"),
@@ -92,44 +91,6 @@ pub(crate) fn decode(name: &str, ext: &str, bytes: &[u8], accepted: &[&str], lim
         })
     })?;
     Ok((id, decoded))
-}
-
-/// Mark hidden what FreeCAD shows only through its body: the shapes of the features inside a
-/// PartDesign body that has a shape of its own (a file saved from FreeCAD's window keeps the
-/// tip feature's shape visible beside the body's identical one), and binders, which are
-/// reference copies of other geometry. The import leaves them out (on the STEP route the STEP
-/// writer marks them invisible).
-pub(crate) fn hide_body_members(ir: &mut CadIr) {
-    use serde_json::Value;
-    let Ok(Value::Array(features)) = serde_json::to_value(&ir.model.features) else { return };
-    let operation = |f: &Value| {
-        let d = f.get("definition")?;
-        if d.get("definition").and_then(Value::as_str) == Some("post_process") { d.get("operation").cloned() } else { Some(d.clone()) }
-    };
-    let outputs = |f: &Value| -> Vec<String> {
-        f.get("outputs").and_then(Value::as_array).into_iter().flatten().filter_map(|o| o.as_str().map(str::to_string)).collect()
-    };
-    let mut members = std::collections::HashSet::new();
-    for f in &features {
-        let Some(d) = operation(f) else { continue };
-        let body = d.get("role").and_then(Value::as_str) == Some("solid_bodies") && !outputs(f).is_empty();
-        if d.get("definition").and_then(Value::as_str) == Some("tree_node") && body {
-            members.extend(
-                d.pointer("/children/children").and_then(Value::as_array).into_iter().flatten().filter_map(|c| c.as_str().map(str::to_string)),
-            );
-        }
-    }
-    let mut hidden = std::collections::HashSet::new();
-    for f in &features {
-        let member = f.get("id").and_then(Value::as_str).is_some_and(|id| members.contains(id));
-        let binder = operation(f).is_some_and(|d| d.get("definition").and_then(Value::as_str) == Some("binder"));
-        if member || binder {
-            hidden.extend(outputs(f));
-        }
-    }
-    for body in ir.model.bodies.iter_mut().filter(|b| hidden.contains(b.id.as_str())) {
-        body.visible = Some(false);
-    }
 }
 
 /// Validate the neutral model `ir` decoded from `bytes` (file `name`, `format`), as cadmpeg's
@@ -142,7 +103,7 @@ pub(crate) fn validated(name: &str, format: &str, ir: &mut CadIr, bytes: &[u8], 
         let policy = policy(limit);
         let arena = DecodeArena::new();
         let ctx = DecodeContext::for_loaded_input(&arena, &policy, bytes.len() as u64).map_err(|e| e.to_string())?;
-        let validation = validate_neutral_for_decode(&ctx, ir, Vec::new()).map_err(|e| e.to_string())?;
+        let validation = validate_neutral_for_decode(&ctx, ir).map_err(|e| e.to_string())?;
         ctx.finish_session().map_err(|e| e.to_string())?;
         Ok(validation)
     };
@@ -179,81 +140,80 @@ pub(crate) fn validated(name: &str, format: &str, ir: &mut CadIr, bytes: &[u8], 
 /// edges and points went.
 fn drop_loose_shells(ir: &mut CadIr) -> Vec<(Option<String>, usize)> {
     use std::collections::HashSet;
-    let faced: HashSet<&str> = ir.model.shells.iter().filter(|s| !s.faces().is_empty()).map(|s| s.region.as_str()).collect();
+    // A shell's faces are the faces naming it.
+    let with_faces: HashSet<String> = ir.geometry.faces.iter().map(|f| f.shell.as_str().to_string()).collect();
+    let faced: HashSet<&str> = ir.geometry.shells.iter().filter(|s| with_faces.contains(s.id.as_str())).map(|s| s.region.as_str()).collect();
     let solid_bodies: HashSet<String> =
-        ir.model.regions.iter().filter(|r| faced.contains(r.id.as_str())).map(|r| r.body.as_str().to_string()).collect();
+        ir.geometry.regions.iter().filter(|r| faced.contains(r.id.as_str())).map(|r| r.body.as_str().to_string()).collect();
     let in_solid_body: HashSet<String> =
-        ir.model.regions.iter().filter(|r| solid_bodies.contains(r.body.as_str())).map(|r| r.id.as_str().to_string()).collect();
-    let loose = |s: &cadmpeg_ir::topology::Shell| s.faces().is_empty() && in_solid_body.contains(s.region.as_str());
-    let gone: HashSet<String> = ir.model.shells.iter().filter(|s| loose(s)).map(|s| s.id.as_str().to_string()).collect();
+        ir.geometry.regions.iter().filter(|r| solid_bodies.contains(r.body.as_str())).map(|r| r.id.as_str().to_string()).collect();
+    let loose = |s: &cadmpeg_ir::topology::Shell| !with_faces.contains(s.id.as_str()) && in_solid_body.contains(s.region.as_str());
+    let gone: HashSet<String> = ir.geometry.shells.iter().filter(|s| loose(s)).map(|s| s.id.as_str().to_string()).collect();
     if gone.is_empty() {
         return Vec::new();
     }
     let members: std::collections::HashMap<&str, usize> = ir
-        .model
+        .geometry
         .shells
         .iter()
         .filter(|s| gone.contains(s.id.as_str()))
-        .map(|s| (s.id.as_str(), s.wire_edges().len() + s.free_vertices().len()))
+        .map(|s| (s.id.as_str(), s.wire_edges().count() + s.free_vertices().count()))
         .collect();
     let mut per_body: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
-    for r in ir.model.regions.iter().filter(|r| r.shells.iter().any(|s| gone.contains(s.as_str()))) {
-        *per_body.entry(r.body.as_str().to_string()).or_default() += r.shells.iter().filter_map(|s| members.get(s.as_str())).sum::<usize>();
+    for r in ir.geometry.regions.iter().filter(|r| r.stated_shells().any(|s| gone.contains(s.as_str()))) {
+        *per_body.entry(r.body.as_str().to_string()).or_default() += r.stated_shells().filter_map(|s| members.get(s.as_str())).sum::<usize>();
     }
-    let gone_shells = ir.model.shells.iter().filter(|s| gone.contains(s.id.as_str()));
+    let gone_shells = ir.geometry.shells.iter().filter(|s| gone.contains(s.id.as_str()));
     let wire_edges: HashSet<String> = gone_shells.clone().flat_map(|s| s.wire_edges()).map(|e| e.as_str().to_string()).collect();
     let mut points: HashSet<String> = gone_shells.flat_map(|s| s.free_vertices()).map(|v| v.as_str().to_string()).collect();
-    ir.model.shells.retain(|s| !gone.contains(s.id.as_str()));
+    ir.geometry.shells.retain(|s| !gone.contains(s.id.as_str()));
     // What only those shells held: their edges no face runs along, and the points no edge,
     // face or other shell still uses.
-    let faced_edges: HashSet<&str> = ir.model.coedges.iter().map(|c| c.edge.as_str()).collect();
+    let faced_edges: HashSet<&str> = ir.geometry.coedges.iter().map(|c| c.edge.as_str()).collect();
     let lone = |e: &cadmpeg_ir::topology::Edge| wire_edges.contains(e.id.as_str()) && !faced_edges.contains(e.id.as_str());
-    points.extend(ir.model.edges.iter().filter(|e| lone(e)).flat_map(|e| [e.start.as_str().to_string(), e.end.as_str().to_string()]));
-    let lone_edges: HashSet<String> = ir.model.edges.iter().filter(|e| lone(e)).map(|e| e.id.as_str().to_string()).collect();
-    ir.model.edges.retain(|e| !lone_edges.contains(e.id.as_str()));
+    points.extend(ir.geometry.edges.iter().filter(|e| lone(e)).flat_map(|e| e.vertices().map(|v| v.as_str().to_string())));
+    let lone_edges: HashSet<String> = ir.geometry.edges.iter().filter(|e| lone(e)).map(|e| e.id.as_str().to_string()).collect();
+    ir.geometry.edges.retain(|e| !lone_edges.contains(e.id.as_str()));
     let used: HashSet<&str> = ir
-        .model
+        .geometry
         .edges
         .iter()
-        .flat_map(|e| [e.start.as_str(), e.end.as_str()])
-        .chain(ir.model.loops.iter().flat_map(|l| l.vertices().map(|v| v.as_str())))
-        .chain(ir.model.shells.iter().flat_map(|s| s.free_vertices().iter().map(|v| v.as_str())))
+        .flat_map(|e| e.vertices().map(|v| v.as_str()))
+        .chain(ir.geometry.loops.iter().flat_map(|l| l.vertices().map(|v| v.as_str())))
+        .chain(ir.geometry.shells.iter().flat_map(|s| s.free_vertices().map(|v| v.as_str())))
         .collect();
     let lone_points: HashSet<String> = points.into_iter().filter(|v| !used.contains(v.as_str())).collect();
-    ir.model.vertices.retain(|v| !lone_points.contains(v.id.as_str()));
-    for r in &mut ir.model.regions {
-        r.shells.retain(|s| !gone.contains(s.as_str()));
+    ir.geometry.vertices.retain(|v| !lone_points.contains(v.id.as_str()));
+    // A region left with no shell goes; a body's regions are the regions naming it.
+    for r in &mut ir.geometry.regions {
+        r.retain_stated_shells(|s| !gone.contains(s.as_str()));
     }
-    let empty: HashSet<String> = ir.model.regions.iter().filter(|r| r.shells.is_empty()).map(|r| r.id.as_str().to_string()).collect();
-    ir.model.regions.retain(|r| !r.shells.is_empty());
-    for b in &mut ir.model.bodies {
-        b.regions.retain(|r| !empty.contains(r.as_str()));
-    }
+    ir.geometry.regions.retain(|r| r.stated_shells().next().is_some());
     // What the body is without them: a solid where each shell it keeps is closed, every edge
     // with a curve used twice in it, else a sheet.
     let closed = |shell: &str| {
-        let faces: HashSet<&str> = ir.model.faces.iter().filter(|f| f.shell.as_str() == shell).map(|f| f.id.as_str()).collect();
-        let loops: HashSet<&str> = ir.model.loops.iter().filter(|l| faces.contains(l.face.as_str())).map(|l| l.id.as_str()).collect();
+        let faces: HashSet<&str> = ir.geometry.faces.iter().filter(|f| f.shell.as_str() == shell).map(|f| f.id.as_str()).collect();
+        let loops: HashSet<&str> = ir.geometry.loops.iter().filter(|l| faces.contains(l.face.as_str())).map(|l| l.id.as_str()).collect();
         let mut uses: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-        for c in ir.model.coedges.iter().filter(|c| loops.contains(c.owner_loop.as_str())) {
+        for c in ir.geometry.coedges.iter().filter(|c| loops.contains(c.owner_loop.as_str())) {
             *uses.entry(c.edge.as_str()).or_default() += 1;
         }
-        let curved = |e: &str| ir.model.edges.iter().find(|x| x.id.as_str() == e).is_some_and(|x| x.carrier.curve().is_some());
+        let curved = |e: &str| ir.geometry.edges.iter().find(|x| x.id.as_str() == e).is_some_and(|x| x.carrier.curve().is_some());
         !uses.is_empty() && uses.iter().all(|(e, n)| *n == 2 || !curved(e))
     };
     let kinds: Vec<(String, cadmpeg_ir::topology::BodyKind)> = per_body
         .keys()
         .map(|b| {
-            let solid = ir.model.regions.iter().filter(|r| r.body.as_str() == b).flat_map(|r| r.shells.iter()).all(|s| closed(s.as_str()));
+            let solid = ir.geometry.regions.iter().filter(|r| r.body.as_str() == b).flat_map(|r| r.stated_shells()).all(|s| closed(s.as_str()));
             (b.clone(), if solid { cadmpeg_ir::topology::BodyKind::Solid } else { cadmpeg_ir::topology::BodyKind::Sheet })
         })
         .collect();
     for (b, kind) in kinds {
-        if let Some(body) = ir.model.bodies.iter_mut().find(|x| x.id.as_str() == b) {
+        if let Some(body) = ir.geometry.bodies.iter_mut().find(|x| x.id.as_str() == b) {
             body.kind = kind;
         }
     }
-    let name = |id: &str| ir.model.bodies.iter().find(|b| b.id.as_str() == id).and_then(|b| b.name.clone());
+    let name = |id: &str| ir.geometry.bodies.iter().find(|b| b.id.as_str() == id).and_then(|b| b.name.clone());
     per_body.into_iter().map(|(b, n)| (name(&b), n)).collect()
 }
 
@@ -299,26 +259,13 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// USD's colours are linear; SolidCraft's are sRGB. For a file read into records.
-pub(crate) fn colours_to_srgb(ir: &mut CadIr) {
-    use cadmpeg_ir::topology::Color;
-    let srgb = |c: Color| {
-        let f = |v: f32| solidcraft_color::srgb::encode(f64::from(v).clamp(0.0, 1.0)).clamp(0.0, 1.0) as f32;
-        Color::new(f(c.r()), f(c.g()), f(c.b()), c.a()).unwrap_or(c)
-    };
-    for b in &mut ir.model.bodies {
-        b.color = b.color.map(srgb);
-    }
-    for f in &mut ir.model.faces {
-        f.color = f.color.map(srgb);
-    }
-    for a in &mut ir.model.appearances {
-        a.base_color = a.base_color.map(srgb);
-    }
-}
-
 /// Whether the layer cadmpeg read says Y is up: anything but `Z`, as OpenUSD has it (Y when the
 /// layer says nothing).
 pub(crate) fn says_y_up(ir: &CadIr) -> bool {
+    // CADIR 11 states the source's up axis on the document; older readers named it in the
+    // source attributes.
+    if let Some(axis) = ir.up_axis {
+        return axis != cadmpeg_ir::up_axis::UpAxis::Z;
+    }
     ir.source.as_ref().and_then(|s| s.attributes.iter().find(|(k, _)| k.as_str() == "up_axis").map(|(_, v)| v.clone())).is_none_or(|axis| axis != "Z")
 }

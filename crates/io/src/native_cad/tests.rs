@@ -353,8 +353,8 @@ fn freecad_hidden_intermediate_shapes_are_not_imported() {
 }
 
 /// The hidden-shape skip follows the format detected in the file's contents, not its name: a
-/// FreeCAD file called .3dm is still a FreeCAD file, so its hidden intermediate shapes are left
-/// out; a Rhino file called .FCStd is still a Rhino file, whose hidden objects would import.
+/// FreeCAD file called .3dm is still a FreeCAD file, so its hidden shapes are left out; a Rhino
+/// file called .FCStd is still a Rhino file, whose hidden objects would import.
 #[test]
 fn hidden_items_follow_the_detected_format_not_the_file_name() {
     // The STEP route, on the INVISIBILITY the STEP writer writes.
@@ -369,8 +369,11 @@ fn hidden_items_follow_the_detected_format_not_the_file_name() {
             solidcraft_doc::FeatureKind::Import { skip, .. } => skip.len(),
             _ => panic!("not an Import feature"),
         };
-        assert_eq!(skipped(BRACKET_FCSTD, "bracket.FCStd"), 7, "{reader:?}: a FreeCAD body's hidden shapes are left out");
-        assert_eq!(skipped(BRACKET_FCSTD, "renamed.3dm"), 7, "{reader:?}: the contents say FreeCAD, not the name");
+        // cadmpeg 0.7 (CADIR 11) keeps only a FreeCAD file's current model as geometry: the
+        // bracket's seven intermediate shapes are evaluations of its design, not bodies, so
+        // nothing hidden comes in to leave out, whatever the file is called.
+        assert_eq!(skipped(BRACKET_FCSTD, "bracket.FCStd"), 0, "{reader:?}: no FreeCAD intermediate shape comes in");
+        assert_eq!(skipped(BRACKET_FCSTD, "renamed.3dm"), 0, "{reader:?}: the contents say FreeCAD, not the name");
         assert_eq!(skipped(BLOCK_3DM, "renamed.FCStd"), 0, "{reader:?}: a Rhino file leaves nothing out");
     }
 }

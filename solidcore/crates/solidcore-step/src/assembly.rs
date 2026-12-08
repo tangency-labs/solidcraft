@@ -566,6 +566,31 @@ impl<'t> Assembly<'t> {
         Ok((e, along == with))
     }
 
+    /// A closed edge stated without vertices on `curve` over `interval` (all of the curve when
+    /// `None`), its index: one vertex at the curve's point at the interval's start bounds it at
+    /// both ends, as a closed record edge is. Where the interval's ends lie apart past the
+    /// tolerance the curve is open, and an open edge needs its vertices: refused, named
+    /// `edge #origin`.
+    pub fn add_closed_edge(&mut self, origin: u64, curve: BCurve, interval: Option<[f64; 2]>) -> R<(u32, bool)> {
+        let open = || format!("edge #{origin}: an open curve without its vertices");
+        let interval = match (interval, curve.natural()) {
+            (Some(i), _) => i,
+            (None, Natural::Periodic) => [0.0, TAU],
+            (None, Natural::Range(a, b)) if a.is_finite() && b.is_finite() => [a, b],
+            (None, Natural::Range(..)) => return Err(open()),
+        };
+        let eval = CurveEval::new(&curve).map_err(|m| format!("edge #{origin}: {m}"))?;
+        let [a, z] = interval.map(|t| eval.point(t));
+        let (Some(a), Some(z)) = (a, z) else {
+            return Err(format!("edge #{origin}: no point at the ends of {interval:?}"));
+        };
+        if !(a.dist(z) <= self.tol) {
+            return Err(open());
+        }
+        let v = self.add_vertex([a.x, a.y, a.z])?;
+        self.add_edge(origin, curve, interval, [v, v])
+    }
+
     /// A face on `surface` bounded by `bounds`, its index. Each bound is relative to the
     /// surface's natural normal; `outer` is the outer bound's index in `bounds` when the reader
     /// knows it (the pcurves decide otherwise, [`Assembly::finish`]); `forward` says the face's

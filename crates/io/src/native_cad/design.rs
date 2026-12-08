@@ -1,9 +1,9 @@
 //! A FreeCAD design's history rebuilt as SolidCraft features: its sketches, the operations that
 //! use them (Pad, Pocket, Revolution, Groove, Fillet, Chamfer) and the bodies they build.
 //!
-//! cadmpeg decodes the file at full depth into its neutral model; this module reads that model's
-//! design arenas through their serialised (wire) form, which is stable for a pinned cadmpeg, and
-//! writes a small [`Document`] with one feature per FreeCAD feature, in history order. Sketch
+//! cadmpeg decodes the file at full depth into its neutral model, and `crates/cadmpeg` reads its
+//! design layer into SolidCraft's typed history ([`Arenas`]); this module writes a small
+//! [`Document`] with one feature per FreeCAD feature, in history order. Sketch
 //! geometry is FreeCAD's stored solved geometry; a constraint is carried over only when the
 //! sketch still solves to that same geometry with it.
 //!
@@ -14,7 +14,6 @@
 use std::collections::HashMap;
 
 use cad_values::{Plane, Vec2, Vec3};
-use serde_json::Value;
 use solidcraft_doc::sketch::{ConstraintKind, CurveKind, Sketch};
 use solidcraft_doc::{
     AxisRef, Dir, Direction, Document, Expr, Extent, ExtrudeConvention, FeatureKind, Operation, PlaneRef, Position, ProfileSel, RevolveConvention,
@@ -41,9 +40,13 @@ pub struct NativeDesign {
 }
 
 pub(super) use solidcraft_cadmpeg::DesignHistory as Arenas;
+use solidcraft_cadmpeg::{
+    Combine, HistoryEdge, HistoryEdgeSet, HistoryExtrude, HistoryLayout, HistoryLimit, HistoryOperation, HistoryPattern, HistoryPrimitive,
+    HistoryRevolve, HistoryShape, HistorySketch, HistorySpan, HistoryTurn, PointRole, SketchGeometry, SketchOperand, SketchRule,
+};
 
-/// Where a fillet or chamfer edge is: a point on it, in model coordinates, by the edge's id.
-type EdgePoint<'a> = dyn Fn(&str) -> Option<Vec3> + 'a;
+/// Where a fillet or chamfer edge is: a point on it, in model coordinates.
+type EdgePoint<'a> = dyn Fn(&HistoryEdge) -> Option<Vec3> + 'a;
 
 /// A row-major 4 × 4 placement matrix.
 pub(super) type Mat4 = [[f64; 4]; 4];
@@ -56,24 +59,6 @@ fn apply(m: &Mat4, p: Vec3) -> Vec3 {
 fn rotate(m: &Mat4, d: Vec3) -> Vec3 {
     let row = |r: &[f64; 4]| r[0] * d.x + r[1] * d.y + r[2] * d.z;
     Vec3::new(row(&m[0]), row(&m[1]), row(&m[2]))
-}
-
-fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
-    v.get(k)?.as_str()
-}
-
-fn f(v: &Value, k: &str) -> Option<f64> {
-    v.get(k)?.as_f64().filter(|x| x.is_finite())
-}
-
-fn vec3(v: Option<&Value>) -> Option<Vec3> {
-    let v = v?;
-    Some(Vec3::new(f(v, "x")?, f(v, "y")?, f(v, "z")?))
-}
-
-fn uv(v: Option<&Value>) -> Option<Vec2> {
-    let v = v?;
-    Some(Vec2::new(f(v, "u")?, f(v, "v")?))
 }
 
 fn mm(v: f64) -> Expr {
@@ -90,71 +75,50 @@ fn round(v: f64) -> f64 {
     if r == 0.0 { 0.0 } else { r }
 }
 
-/// The FreeCAD object name in an id such as `fcstd:design:feature#Pad`.
-fn short(id: &str) -> &str {
-    id.rsplit_once('#').map_or(id, |(_, n)| n)
-}
-
-/// The operation inside a feature's definition (FreeCAD wraps refined ones in `post_process`).
-fn operation(feature: &Value) -> Option<&Value> {
-    let d = feature.get("definition")?;
-    if s(d, "definition") == Some("post_process") { d.get("operation") } else { Some(d) }
-}
-
 /// The design's history rebuilt as features.
 pub(super) fn rebuild(arenas: &Arenas) -> Result<NativeDesign, String> {
     if arenas.features.len() > MAX_FEATURES {
         return Err(format!("{} features (at most {MAX_FEATURES} are rebuilt)", arenas.features.len()));
     }
-    let features = in_order(arenas);
-    // A feature after a body's tip changes what is built, and the comparison with the file's
-    // solids then refuses the rebuild.
-    let body_of = bodies_of(&features);
-    let name_of = |id: &str| -> String {
-        features.iter().find(|f| s(f, "id") == Some(id)).and_then(|f| s(f, "name")).map_or_else(|| short(id).to_string(), str::to_string)
-    };
-
     let mut b = Builder::new();
     // A point on a model edge, placed: the edge's shape by its object's placement, and that
     // object by its body's.
-    let placed_edge = |edge: &str| -> Option<Vec3> {
-        let object = edge.split_once('#')?.1.split(':').next()?;
-        let mut p = arenas.edge_points.get(edge).copied()?;
+    let body_of: HashMap<&str, &str> = arenas.features.iter().filter_map(|f| Some((f.object.as_str(), f.body_object.as_deref()?))).collect();
+    let placed_edge = |edge: &HistoryEdge| -> Option<Vec3> {
+        let mut p = edge.point?;
+        let object = edge.within.as_deref()?;
         if let Some(m) = arenas.placements.get(object) {
             p = apply(m, p);
         }
-        let body = body_of.get(format!("fcstd:design:feature#{object}").as_str()).map(|b| short(b));
-        Some(body.and_then(|b| arenas.placements.get(b)).map_or(p, |m| apply(m, p)))
+        Some(body_of.get(object).and_then(|b| arenas.placements.get(*b)).map_or(p, |m| apply(m, p)))
     };
-    for feature in &features {
-        let id = s(feature, "id").unwrap_or_default();
-        let name = s(feature, "name").map_or_else(|| short(id).to_string(), str::to_string);
-        let suppressed = feature.get("suppressed").and_then(Value::as_bool).unwrap_or(false);
-        let tag = s(feature, "source_tag").unwrap_or("feature");
-        let d = operation(feature).ok_or_else(|| format!("{name}: no definition"))?;
-        let body = body_of.get(id).map(|b| name_of(b));
-        b.frame = body_of.get(id).and_then(|b| arenas.placements.get(short(b))).copied().unwrap_or(IDENTITY);
-        let made = match s(d, "definition").unwrap_or_default() {
-            // Structure (bodies, groups, spreadsheets), construction geometry and binders (copies
-            // of other geometry for sketches to refer to) make no solid.
-            "tree_node" | "datum_plane" | "datum_axis" | "datum_point" | "datum_coordinate_system" | "binder" => None,
-            "sketch" => Some(b.sketch(arenas, d, &name)?),
+    for feature in &arenas.features {
+        let name = feature.name.as_str();
+        let suppressed = feature.suppressed;
+        let body = feature.body.as_deref();
+        b.frame = feature.body_object.as_deref().and_then(|o| arenas.placements.get(o)).copied().unwrap_or(IDENTITY);
+        let made = match &feature.operation {
+            // Construction geometry and stored shapes (binders: copies of other geometry for
+            // sketches to refer to) make no solid.
+            HistoryOperation::Datum | HistoryOperation::Stored => None,
+            HistoryOperation::Sketch(sid) => Some(b.sketch(arenas, sid, name)?),
             _ if suppressed => {
                 b.warnings.push(format!("{name}: suppressed in FreeCAD, left out"));
                 None
             }
-            "extrude" => Some(b.extrude(d, &name, body.as_deref(), tag == "PartDesign::Pocket")?),
-            "revolve" => Some(b.revolve(d, &name, body.as_deref())?),
-            "primitive" => {
-                let placement = arenas.placements.get(short(id)).copied().unwrap_or(IDENTITY);
-                Some(b.primitive(d, &name, body.as_deref(), &placement)?)
+            HistoryOperation::Extrude(e) => Some(b.extrude(e, name, body)?),
+            HistoryOperation::Revolve(r) => Some(b.revolve(r, name, body)?),
+            HistoryOperation::Primitive(p) => {
+                let placement = arenas.placements.get(&feature.object).copied().unwrap_or(IDENTITY);
+                Some(b.primitive(p, name, body, &placement)?)
             }
-            "fillet" | "chamfer" => Some(b.edge_treatment(d, &name, body.as_deref(), &placed_edge)?),
-            "pattern" => Some(b.pattern(d, &name, body.as_deref(), arenas.pattern_axes.get(short(id)))?),
-            other => return Err(format!("{name}: FreeCAD {tag} ({other}) is not rebuilt yet")),
+            HistoryOperation::Fillet(sets) => Some(b.edge_treatment(sets, true, name, body, &placed_edge)?),
+            HistoryOperation::Chamfer(sets) => Some(b.edge_treatment(sets, false, name, body, &placed_edge)?),
+            HistoryOperation::Pattern(p) => Some(b.pattern(p, name, body, arenas.pattern_axes.get(&feature.object))?),
+            HistoryOperation::Other(what) => return Err(format!("{name}: a FreeCAD {what} is not rebuilt yet")),
         };
         if let Some(fid) = made {
-            b.made.insert(id.to_string(), fid);
+            b.made.insert(feature.id.clone(), fid);
         }
         if let (Some(fid), true) = (made, suppressed)
             && let Some(f) = b.doc.feature_mut(fid)
@@ -168,30 +132,6 @@ pub(super) fn rebuild(arenas: &Arenas) -> Result<NativeDesign, String> {
     Ok(NativeDesign { doc: b.doc, warnings: b.warnings })
 }
 
-/// The design's features in history order.
-fn in_order(arenas: &Arenas) -> Vec<&Value> {
-    let mut features: Vec<&Value> = arenas.features.iter().collect();
-    features.sort_by_key(|f| f.get("ordinal").and_then(Value::as_u64).unwrap_or(u64::MAX));
-    features
-}
-
-/// Each feature's PartDesign body, by feature id.
-fn bodies_of<'a>(features: &[&'a Value]) -> HashMap<&'a str, &'a str> {
-    let mut body_of = HashMap::new();
-    for feature in features {
-        let Some(d) = operation(feature) else { continue };
-        if s(d, "definition") == Some("tree_node") && s(d, "role") == Some("solid_bodies") {
-            let body = s(feature, "id").unwrap_or_default();
-            for child in d.pointer("/children/children").and_then(Value::as_array).into_iter().flatten() {
-                if let Some(c) = child.as_str() {
-                    body_of.insert(c, body);
-                }
-            }
-        }
-    }
-    body_of
-}
-
 /// The design's sketches alone, for a file whose history is not rebuilt: each comes in as
 /// [`rebuild`] makes it (on its placed plane, with the constraints that keep its geometry), so
 /// the file's solids can come in with its sketches beside them. A sketch that cannot be made is
@@ -200,16 +140,12 @@ pub(super) fn sketches(arenas: &Arenas) -> Result<NativeDesign, String> {
     if arenas.features.len() > MAX_FEATURES {
         return Err(format!("{} features (at most {MAX_FEATURES} are read)", arenas.features.len()));
     }
-    let features = in_order(arenas);
-    let body_of = bodies_of(&features);
     let mut b = Builder::new();
     let mut made = 0;
-    for feature in &features {
-        let Some(d) = operation(feature).filter(|d| s(d, "definition") == Some("sketch")) else { continue };
-        let id = s(feature, "id").unwrap_or_default();
-        let name = s(feature, "name").map_or_else(|| short(id).to_string(), str::to_string);
-        b.frame = body_of.get(id).and_then(|body| arenas.placements.get(short(body))).copied().unwrap_or(IDENTITY);
-        match b.sketch(arenas, d, &name) {
+    for feature in &arenas.features {
+        let HistoryOperation::Sketch(sid) = &feature.operation else { continue };
+        b.frame = feature.body_object.as_deref().and_then(|o| arenas.placements.get(o)).copied().unwrap_or(IDENTITY);
+        match b.sketch(arenas, sid, &feature.name) {
             Ok(_) => made += 1,
             Err(e) => b.warnings.push(format!("{e}; the sketch was left out")),
         }
@@ -264,30 +200,40 @@ impl Builder {
     }
 
     /// The operation and target of a solid feature in FreeCAD body `body`.
-    fn operation(&mut self, op: &str, name: &str, body: Option<&str>) -> Result<(Operation, Vec<solidcraft_doc::BodyName>, Option<String>), String> {
+    fn operation(
+        &mut self,
+        op: Combine,
+        name: &str,
+        body: Option<&str>,
+    ) -> Result<(Operation, Vec<solidcraft_doc::BodyName>, Option<String>), String> {
+        let word = |op: Combine| match op {
+            Combine::New => "new body",
+            Combine::Join => "join",
+            Combine::Cut => "cut",
+            Combine::Intersect => "intersect",
+        };
         let Some(body) = body else {
             // A Part workbench solid: a body of its own.
             return match op {
-                "new_body" => Ok((Operation::NewBody, Vec::new(), Some(name.to_string()))),
-                _ => Err(format!("{name}: a {op} outside a body is not rebuilt yet")),
+                Combine::New => Ok((Operation::NewBody, Vec::new(), Some(name.to_string()))),
+                other => Err(format!("{name}: a {} outside a body is not rebuilt yet", word(other))),
             };
         };
         if self.bodies.contains_key(body) {
             let operation = match op {
-                "join" | "new_body" => Operation::Join,
-                "cut" => Operation::Cut,
-                "intersect" => Operation::Intersect,
-                other => return Err(format!("{name}: boolean {other} is not rebuilt yet")),
+                Combine::Join | Combine::New => Operation::Join,
+                Combine::Cut => Operation::Cut,
+                Combine::Intersect => Operation::Intersect,
             };
             Ok((operation, vec![body.into()], None))
         } else {
             match op {
                 // A body's first solid feature makes the body.
-                "join" | "new_body" => {
+                Combine::Join | Combine::New => {
                     self.bodies.insert(body.to_string(), ());
                     Ok((Operation::NewBody, Vec::new(), Some(body.to_string())))
                 }
-                _ => Err(format!("{name}: a {op} with nothing to act on")),
+                other => Err(format!("{name}: a {} with nothing to act on", word(other))),
             }
         }
     }
@@ -299,69 +245,61 @@ impl Builder {
         }
     }
 
-    fn profile(&self, d: &Value, name: &str) -> Result<(u64, Plane), String> {
-        let profile = d.get("profile").ok_or_else(|| format!("{name}: no profile"))?;
-        match (s(profile, "kind"), s(profile, "value")) {
-            (Some("sketch"), Some(id)) => self.sketches.get(id).copied().ok_or_else(|| format!("{name}: its sketch was not rebuilt")),
-            _ => Err(format!("{name}: a profile that is not a sketch is not rebuilt yet")),
+    fn profile(&self, sketch: Option<&str>, name: &str) -> Result<(u64, Plane), String> {
+        match sketch {
+            Some(id) => self.sketches.get(id).copied().ok_or_else(|| format!("{name}: its sketch was not rebuilt")),
+            None => Err(format!("{name}: a profile that is not a sketch is not rebuilt yet")),
         }
     }
 
-    /// `pocket`: a FreeCAD Pocket, which travels against the sketch normal cadmpeg states as its
-    /// direction (the normal, reversed with `Reversed`, for Pad and Pocket alike).
-    fn extrude(&mut self, d: &Value, name: &str, body: Option<&str>, pocket: bool) -> Result<u64, String> {
-        let (sketch, plane) = self.profile(d, name)?;
-        if d.pointer("/start/kind").and_then(Value::as_str).is_some_and(|k| k != "profile_plane") {
+    /// A Pad or Pocket. cadmpeg states the way the material goes (a Pocket's sketch normal
+    /// already turned).
+    fn extrude(&mut self, d: &HistoryExtrude, name: &str, body: Option<&str>) -> Result<u64, String> {
+        let (sketch, plane) = self.profile(d.sketch.as_deref(), name)?;
+        if d.off_plane {
             return Err(format!("{name}: an extrusion that starts off its sketch plane is not rebuilt yet"));
         }
-        if d.get("solid").and_then(Value::as_bool) == Some(false) {
+        if d.not_solid {
             return Err(format!("{name}: a surface extrusion is not rebuilt yet"));
         }
-        let along = match s(d.get("direction").unwrap_or(&Value::Null), "kind") {
-            Some("explicit") => rotate(&self.frame, vec3(d.pointer("/direction/vector")).ok_or_else(|| format!("{name}: no direction"))?),
-            Some("reversed_profile_normal") => -plane.normal(),
-            _ => plane.normal(),
+        if d.drafted {
+            return Err(format!("{name}: a tapered extrusion is not rebuilt yet"));
+        }
+        let along = match d.along {
+            Some(v) => rotate(&self.frame, v),
+            None if d.reversed => -plane.normal(),
+            None => plane.normal(),
         };
-        // Only a direction cadmpeg took from the sketch normal is turned for a Pocket; one taken
-        // from an edge or given outright is the way it travels.
-        let from_normal = d.pointer("/direction/source/kind").and_then(Value::as_str).is_none_or(|k| k == "profile_normal");
-        let along = if pocket && from_normal { -along } else { along };
         let n = plane.normal();
         let cos = along.dot(n) / along.len().max(f64::MIN_POSITIVE);
         if cos.abs() < 1.0 - 1e-9 {
             return Err(format!("{name}: an extrusion along a slanted direction is not rebuilt yet"));
         }
-        let side = |side: Option<&Value>| -> Result<(Option<f64>, bool), String> {
-            let side = side.ok_or_else(|| format!("{name}: no extent"))?;
-            if side.get("draft").is_some_and(|d| !d.is_null()) {
-                return Err(format!("{name}: a tapered extrusion is not rebuilt yet"));
-            }
-            let t = side.get("termination").ok_or_else(|| format!("{name}: no extent"))?;
-            match s(t, "kind") {
-                Some("blind") => Ok((Some(f(t, "length").ok_or_else(|| format!("{name}: no length"))?), false)),
-                Some("through_all") => Ok((None, true)),
-                Some(other) => Err(format!("{name}: an extrusion {} is not rebuilt yet", other.replace('_', " "))),
-                None => Err(format!("{name}: no extent")),
+        let side = |l: &HistoryLimit| -> Result<(Option<f64>, bool), String> {
+            match l {
+                HistoryLimit::Length(v) => Ok((Some(*v), false)),
+                HistoryLimit::ThroughAll => Ok((None, true)),
+                HistoryLimit::Other(what) => Err(format!("{name}: an extrusion {what} is not rebuilt yet")),
             }
         };
-        let e = d.get("extent").ok_or_else(|| format!("{name}: no extent"))?;
         let positive = if cos > 0.0 { Direction::Positive } else { Direction::Negative };
-        let (direction, (first, through), second, convention) = match s(e, "kind") {
-            Some("one_sided") => (positive, side(e.get("side"))?, None, ExtrudeConvention::LegacyPerSide),
-            Some("symmetric") => (Direction::Symmetric, side(e.get("side"))?, None, ExtrudeConvention::TotalDistance),
-            Some("two_sided") => {
-                let (second, through2) = side(e.get("second"))?;
-                let first = side(e.get("first"))?;
+        let two_sided = matches!(d.span, HistorySpan::TwoSided { .. });
+        let (direction, (first, through), second, convention) = match &d.span {
+            HistorySpan::OneSided(l) => (positive, side(l)?, None, ExtrudeConvention::LegacyPerSide),
+            HistorySpan::Symmetric(l) => (Direction::Symmetric, side(l)?, None, ExtrudeConvention::TotalDistance),
+            HistorySpan::TwoSided { first, second } => {
+                let (second, through2) = side(second)?;
+                let first = side(first)?;
                 if through2 != first.1 {
                     return Err(format!("{name}: a two-sided extrusion through all on one side only is not rebuilt yet"));
                 }
                 (positive, first, if through2 { None } else { second }, ExtrudeConvention::LegacyPerSide)
             }
-            _ => return Err(format!("{name}: no extent")),
+            HistorySpan::Unknown => return Err(format!("{name}: no extent")),
         };
         // Through all both ways is a symmetric through all here.
-        let direction = if through && s(e, "kind") == Some("two_sided") { Direction::Symmetric } else { direction };
-        let (operation, targets, made) = self.operation(s(d, "op").unwrap_or("join"), name, body)?;
+        let direction = if through && two_sided { Direction::Symmetric } else { direction };
+        let (operation, targets, made) = self.operation(d.combine, name, body)?;
         let profiles = self.even_odd(sketch);
         let kind = FeatureKind::Extrude {
             sketch: SketchId(sketch),
@@ -409,59 +347,65 @@ impl Builder {
     }
 
     /// A box, cylinder, cone, sphere or torus at its object's `placement` (in its body).
-    fn primitive(&mut self, d: &Value, name: &str, body: Option<&str>, placement: &Mat4) -> Result<u64, String> {
+    fn primitive(&mut self, d: &HistoryPrimitive, name: &str, body: Option<&str>, placement: &Mat4) -> Result<u64, String> {
         use std::f64::consts::{FRAC_PI_2, PI, TAU};
-        let solid = d.get("solid").ok_or_else(|| format!("{name}: no solid"))?;
         let at = apply(&self.frame, apply(placement, Vec3::ZERO));
         let x = rotate(&self.frame, rotate(placement, Vec3::X));
         let y = rotate(&self.frame, rotate(placement, Vec3::Y));
         let z = rotate(&self.frame, rotate(placement, Vec3::Z));
         let upright = near(x, Vec3::X) && near(y, Vec3::Y);
-        let len = |k: &str| f(solid, k).ok_or_else(|| format!("{name}: no {k}"));
-        let whole = |k: &str, full: f64| f(solid, k).is_none_or(|a| (a - full).abs() < 1e-9);
-        let partial = || Err(format!("{name}: a partial or turned {} is not rebuilt yet", s(solid, "kind").unwrap_or("primitive")));
-        let (op, targets, made) = self.operation(s(d, "op").unwrap_or("join"), name, body)?;
+        let whole = |a: Option<f64>, full: f64| a.is_none_or(|a| (a - full).abs() < 1e-9);
+        let lats = |l: &[Option<f64>; 2], lo: f64, hi: f64| whole(l[0], lo) && whole(l[1], hi);
+        let kind_name = match &d.shape {
+            HistoryShape::Box { .. } => "box",
+            HistoryShape::Cylinder { .. } => "cylinder",
+            HistoryShape::Cone { .. } => "cone",
+            HistoryShape::Sphere { .. } => "sphere",
+            HistoryShape::Torus { .. } => "torus",
+            HistoryShape::Other(what) => what,
+        };
+        let partial = || Err(format!("{name}: a partial or turned {kind_name} is not rebuilt yet"));
+        let (op, targets, made) = self.operation(d.combine, name, body)?;
         if !targets.is_empty() && self.bodies.len() > 1 {
             return Err(format!("{name}: a primitive combined with one of several bodies is not rebuilt yet"));
         }
         let corner = solidcraft_doc::point_expr(at);
-        let kind = match s(solid, "kind") {
-            Some("box") if upright => FeatureKind::Box {
+        let kind = match &d.shape {
+            HistoryShape::Box { length, width, height } if upright => FeatureKind::Box {
                 corner,
-                length: mm(len("length")?),
-                width: mm(len("width")?),
-                height: mm(len("height")?),
+                length: mm(*length),
+                width: mm(*width),
+                height: mm(*height),
                 operation: op,
                 // FreeCAD places a Part box by its lowest corner, as `corner` is.
                 centred: false,
                 turn: None,
             },
-            Some("cylinder") if whole("angle", TAU) => FeatureKind::Cylinder {
+            HistoryShape::Cylinder { radius, height, angle } if whole(*angle, TAU) => FeatureKind::Cylinder {
                 base: corner,
                 axis: solidcraft_doc::dir_expr(z),
-                radius: mm(len("radius")?),
-                height: mm(len("height")?),
+                radius: mm(*radius),
+                height: mm(*height),
                 operation: op,
                 references: Vec::new(),
             },
-            Some("cone") if whole("angle", TAU) => FeatureKind::Cone {
+            HistoryShape::Cone { radius1, radius2, height, angle } if whole(*angle, TAU) => FeatureKind::Cone {
                 base: corner,
                 axis: solidcraft_doc::dir_expr(z),
-                radius: mm(len("radius1")?),
-                top_radius: mm(len("radius2")?),
-                height: mm(len("height")?),
+                radius: mm(*radius1),
+                top_radius: mm(*radius2),
+                height: mm(*height),
                 operation: op,
                 references: Vec::new(),
             },
-            Some("sphere") if whole("latitude1", -FRAC_PI_2) && whole("latitude2", FRAC_PI_2) && whole("longitude", TAU) => {
-                FeatureKind::Sphere { center: corner, radius: mm(len("radius")?), operation: op }
+            HistoryShape::Sphere { radius, latitudes, longitude } if lats(latitudes, -FRAC_PI_2, FRAC_PI_2) && whole(*longitude, TAU) => {
+                FeatureKind::Sphere { center: corner, radius: mm(*radius), operation: op }
             }
-            Some("torus") if near(z, Vec3::Z) && whole("latitude1", -PI) && whole("latitude2", PI) && whole("longitude", TAU) => {
-                FeatureKind::Torus { center: corner, major: mm(len("major_radius")?), minor: mm(len("minor_radius")?), operation: op }
+            HistoryShape::Torus { major, minor, latitudes, longitude } if near(z, Vec3::Z) && lats(latitudes, -PI, PI) && whole(*longitude, TAU) => {
+                FeatureKind::Torus { center: corner, major: mm(*major), minor: mm(*minor), operation: op }
             }
-            Some("box" | "cylinder" | "cone" | "sphere" | "torus") => return partial(),
-            Some(other) => return Err(format!("{name}: a {other} primitive is not rebuilt yet")),
-            None => return Err(format!("{name}: no solid")),
+            HistoryShape::Other(what) => return Err(format!("{name}: a {what} is not rebuilt yet")),
+            _ => return partial(),
         };
         let id = self.add(kind, name)?;
         self.named(id, made);
@@ -497,29 +441,31 @@ impl Builder {
 
     /// A Mirrored, LinearPattern or PolarPattern of features: their copies, replayed.
     /// `axis`: the origin axis the pattern names, when it names one (see [`Arenas::pattern_axes`]).
-    fn pattern(&mut self, d: &Value, name: &str, body: Option<&str>, axis: Option<&(Vec3, Vec3)>) -> Result<u64, String> {
+    fn pattern(&mut self, d: &HistoryPattern, name: &str, body: Option<&str>, axis: Option<&(Vec3, Vec3)>) -> Result<u64, String> {
         if body.is_none_or(|b| !self.bodies.contains_key(b)) {
             return Err(format!("{name}: a pattern outside a body is not rebuilt yet"));
         }
         let mut features = Vec::new();
-        for seed in d.get("seeds").and_then(Value::as_array).into_iter().flatten() {
-            let made = (s(seed, "kind") == Some("feature")).then(|| s(seed, "value")).flatten().and_then(|f| self.made.get(f));
+        for seed in d.seeds.iter().flatten() {
+            let made = self.made.get(seed);
             features.push(solidcraft_doc::FeatureId(*made.ok_or_else(|| format!("{name}: it copies something that was not rebuilt"))?));
+        }
+        if d.seeds.is_none() {
+            return Err(format!("{name}: it copies something that was not rebuilt"));
         }
         if features.is_empty() {
             return Err(format!("{name}: nothing to copy"));
         }
-        let p = d.get("pattern").ok_or_else(|| format!("{name}: no pattern"))?;
-        let count = |k: &str| p.get(k).and_then(Value::as_u64).filter(|n| (1..=10_000).contains(n)).ok_or_else(|| format!("{name}: no count"));
-        let kind = match s(p, "kind") {
-            Some("mirror") => {
-                let origin = apply(&self.frame, vec3(p.get("plane_origin")).ok_or_else(|| format!("{name}: no mirror plane"))?);
-                let normal = rotate(&self.frame, vec3(p.get("plane_normal")).ok_or_else(|| format!("{name}: no mirror plane"))?);
+        let count = |n: Option<u64>| n.filter(|n| (1..=10_000).contains(n)).ok_or_else(|| format!("{name}: no count"));
+        let kind = match &d.layout {
+            HistoryLayout::Mirror { origin, normal } => {
+                let origin = apply(&self.frame, *origin);
+                let normal = rotate(&self.frame, *normal);
                 let plane = Plane::from_normal(origin, normal).ok_or_else(|| format!("{name}: a degenerate mirror plane"))?;
                 FeatureKind::Mirror { features, plane: PlaneRef::Custom { plane }, bodies: Vec::new(), combine: false, placements: Vec::new() }
             }
-            Some("linear") if p.get("second").is_none_or(Value::is_null) => {
-                let dir = axis.map(|a| a.1).or_else(|| vec3(p.get("direction")));
+            HistoryLayout::Linear { direction, count: n, spacing } => {
+                let dir = axis.map(|a| a.1).or(*direction);
                 let dir = dir.map(|d| rotate(&self.frame, d)).and_then(Vec3::normalized).ok_or_else(|| format!("{name}: no direction"))?;
                 FeatureKind::Pattern {
                     body_name_template: None,
@@ -527,8 +473,8 @@ impl Builder {
                     features,
                     pattern: solidcraft_doc::PatternKind::Rectangular {
                         dir1: Dir(dir),
-                        count1: Expr::from(count("count")?.to_string().as_str()),
-                        spacing1: mm(f(p, "spacing").ok_or_else(|| format!("{name}: no spacing"))?),
+                        count1: Expr::from(count(*n)?.to_string().as_str()),
+                        spacing1: mm(spacing.ok_or_else(|| format!("{name}: no spacing"))?),
                         dir2: None,
                         count2: None,
                         spacing2: None,
@@ -556,10 +502,10 @@ impl Builder {
                     join: false,
                 }
             }
-            Some("circular") => {
-                let (at, along) = match axis {
+            HistoryLayout::Circular { axis: stated, count: n, angle } => {
+                let (at, along) = match axis.or(stated.as_ref()) {
                     Some((at, along)) => (Some(*at), Some(*along)),
-                    None => (vec3(p.get("axis_origin")), vec3(p.get("axis_dir"))),
+                    None => (None, None),
                 };
                 let origin = apply(&self.frame, at.ok_or_else(|| format!("{name}: no axis"))?);
                 let axis = along.map(|d| rotate(&self.frame, d)).and_then(Vec3::normalized).ok_or_else(|| format!("{name}: no axis"))?;
@@ -570,10 +516,10 @@ impl Builder {
                     pattern: solidcraft_doc::PatternKind::Circular {
                         origin: solidcraft_doc::point_expr(origin),
                         axis: Dir(axis),
-                        count: Expr::from(count("count")?.to_string().as_str()),
-                        // cadmpeg's angle runs from the first copy to the last, as ours does for
+                        count: Expr::from(count(*n)?.to_string().as_str()),
+                        // FreeCAD's angle runs from the first copy to the last, as ours does for
                         // less than a whole turn.
-                        angle: deg(f(p, "angle").ok_or_else(|| format!("{name}: no angle"))?),
+                        angle: deg(angle.ok_or_else(|| format!("{name}: no angle"))?),
                         alignment: Default::default(),
                         reversed: false,
                         axis_ref: None,
@@ -588,36 +534,22 @@ impl Builder {
                     join: false,
                 }
             }
-            other => return Err(format!("{name}: a {} pattern is not rebuilt yet", other.unwrap_or("unknown").replace('_', " "))),
+            HistoryLayout::Other(what) => return Err(format!("{name}: a {what} pattern is not rebuilt yet")),
         };
         self.add(kind, name)
     }
 
-    fn revolve(&mut self, d: &Value, name: &str, body: Option<&str>) -> Result<u64, String> {
-        let c = d.get("construction").ok_or_else(|| format!("{name}: no construction"))?;
-        if s(c, "state") != Some("resolved") {
-            return Err(format!("{name}: its profile or axis could not be read"));
-        }
-        let (sketch, plane) = self.profile(c, name)?;
-        let origin = apply(&self.frame, vec3(c.pointer("/axis/origin")).ok_or_else(|| format!("{name}: no axis"))?);
-        let dir = vec3(c.pointer("/axis/direction"))
-            .map(|d| rotate(&self.frame, d))
-            .and_then(Vec3::normalized)
-            .ok_or_else(|| format!("{name}: no axis"))?;
-        let angle = |t: Option<&Value>| -> Result<f64, String> {
-            let t = t.ok_or_else(|| format!("{name}: no angle"))?;
-            match s(t, "kind") {
-                Some("angle") => f(t, "angle").ok_or_else(|| format!("{name}: no angle")),
-                Some(other) => Err(format!("{name}: a revolution {} is not rebuilt yet", other.replace('_', " "))),
-                None => Err(format!("{name}: no angle")),
-            }
-        };
-        let e = c.get("extent").ok_or_else(|| format!("{name}: no extent"))?;
-        let (first, second, symmetric) = match s(e, "kind") {
-            Some("one_sided") => (angle(e.get("termination"))?, None, false),
-            Some("symmetric") => (angle(e.get("termination"))?, None, true),
-            Some("two_sided") => (angle(e.get("first"))?, Some(angle(e.get("second"))?), false),
-            _ => return Err(format!("{name}: no extent")),
+    fn revolve(&mut self, d: &HistoryRevolve, name: &str, body: Option<&str>) -> Result<u64, String> {
+        let (sketch, plane) = self.profile(d.sketch.as_deref(), name)?;
+        let (at, along) = d.axis.ok_or_else(|| format!("{name}: no axis"))?;
+        let origin = apply(&self.frame, at);
+        let dir = Some(along).map(|d| rotate(&self.frame, d)).and_then(Vec3::normalized).ok_or_else(|| format!("{name}: no axis"))?;
+        let angle = |a: Option<f64>| a.ok_or_else(|| format!("{name}: a revolution that is not by an angle is not rebuilt yet"));
+        let (first, second, symmetric) = match d.turn {
+            HistoryTurn::OneSided(a) => (angle(a)?, None, false),
+            HistoryTurn::Symmetric(a) => (angle(a)?, None, true),
+            HistoryTurn::TwoSided(a, b) => (angle(a)?, Some(angle(b)?), false),
+            HistoryTurn::Unknown => return Err(format!("{name}: no extent")),
         };
         // FreeCAD turns the profile right-handed about the axis; ours turns it along the sketch
         // normal for a positive angle, so the angles change sign when the two disagree.
@@ -625,7 +557,7 @@ impl Builder {
         let radial = centre - origin - dir * (centre - origin).dot(dir);
         let sign = if dir.cross(radial).dot(plane.normal()) < 0.0 { -1.0 } else { 1.0 };
         let (first, second) = (first * sign, second.map(|a| a * sign));
-        let (operation, targets, made) = self.operation(s(d, "op").unwrap_or("join"), name, body)?;
+        let (operation, targets, made) = self.operation(d.combine, name, body)?;
         let profiles = self.even_odd(sketch);
         let kind = FeatureKind::Revolve {
             sketch: SketchId(sketch),
@@ -646,35 +578,42 @@ impl Builder {
         Ok(id)
     }
 
-    /// A fillet or chamfer: one feature per group of edges.
-    fn edge_treatment(&mut self, d: &Value, name: &str, body: Option<&str>, edge_point: &EdgePoint<'_>) -> Result<u64, String> {
-        let fillet = s(d, "definition") == Some("fillet");
+    /// A fillet or chamfer: one feature per set of edges.
+    fn edge_treatment(
+        &mut self,
+        sets: &[HistoryEdgeSet],
+        fillet: bool,
+        name: &str,
+        body: Option<&str>,
+        edge_point: &EdgePoint<'_>,
+    ) -> Result<u64, String> {
         let body = body.filter(|b| self.bodies.contains_key(*b)).ok_or_else(|| format!("{name}: no body to act on"))?;
-        let groups = d.get("groups").and_then(Value::as_array).filter(|g| !g.is_empty()).ok_or_else(|| format!("{name}: no edges"))?;
+        if sets.is_empty() {
+            return Err(format!("{name}: no edges"));
+        }
         let mut last = None;
-        for (i, g) in groups.iter().enumerate() {
-            let sel = g.get("edges").ok_or_else(|| format!("{name}: no edges"))?;
-            if s(sel, "kind") != Some("resolved") {
+        for (i, g) in sets.iter().enumerate() {
+            if let Some(what) = g.other {
+                return Err(format!("{name}: a {what} is not rebuilt yet"));
+            }
+            if g.unread {
                 return Err(format!("{name}: its edges could not be found in the shape it rounds"));
             }
             let mut edges = Vec::new();
-            for e in sel.pointer("/value/edges").and_then(Value::as_array).into_iter().flatten() {
-                let at = e.as_str().and_then(edge_point).ok_or_else(|| format!("{name}: an edge it rounds could not be placed"))?;
+            for e in &g.edges {
+                let at = edge_point(e)
+                    .ok_or_else(|| format!("{name}: an edge it rounds ({}) could not be placed", e.name.as_deref().unwrap_or("unnamed")))?;
                 edges.push(Position(at));
             }
             if edges.is_empty() {
                 return Err(format!("{name}: no edges"));
             }
             let kind = if fillet {
-                let r = g.get("radius").ok_or_else(|| format!("{name}: no radius"))?;
-                if s(r, "kind") != Some("constant") {
-                    return Err(format!("{name}: a variable radius fillet is not rebuilt yet"));
-                }
                 FeatureKind::Fillet {
                     faces: Vec::new(),
                     edge_radii: Vec::new(),
                     edges,
-                    radius: mm(f(r, "radius").ok_or_else(|| format!("{name}: no radius"))?),
+                    radius: mm(g.size.ok_or_else(|| format!("{name}: no radius"))?),
                     body: Some(body.into()),
                     style: Default::default(),
                     fit: Default::default(),
@@ -685,41 +624,24 @@ impl Builder {
                     tangent_chain: true,
                 }
             } else {
-                let spec = g.get("spec").ok_or_else(|| format!("{name}: no size"))?;
-                let size = |k: &str| f(spec, k).map(mm).ok_or_else(|| format!("{name}: no size"));
-                let (distance, distance2, angle) = match s(spec, "kind") {
-                    Some("distance") => (size("distance")?, None, None),
-                    Some("two_distances") => (size("first")?, Some(size("second")?), None),
-                    Some("distance_angle") => (size("distance")?, None, Some(deg(f(spec, "angle").ok_or_else(|| format!("{name}: no angle"))?))),
-                    _ => return Err(format!("{name}: this chamfer is not rebuilt yet")),
-                };
-                FeatureKind::Chamfer {
-                    edges,
-                    distance,
-                    distance2,
-                    angle,
-                    flip: d.get("flip_direction").and_then(Value::as_bool).unwrap_or(false),
-                    body: Some(body.into()),
-                    tangent_chain: true,
-                }
+                let distance = mm(g.size.ok_or_else(|| format!("{name}: no size"))?);
+                let (distance2, angle) = (g.size2.map(mm), g.angle.map(deg));
+                FeatureKind::Chamfer { edges, distance, distance2, angle, flip: g.flip, body: Some(body.into()), tangent_chain: true }
             };
-            let label = if groups.len() > 1 { format!("{name} {}", i + 1) } else { name.to_string() };
+            let label = if sets.len() > 1 { format!("{name} {}", i + 1) } else { name.to_string() };
             last = Some(self.add(kind, &label)?);
         }
         last.ok_or_else(|| format!("{name}: no edges"))
     }
 
-    fn sketch(&mut self, arenas: &Arenas, d: &Value, name: &str) -> Result<u64, String> {
-        let sid = d.pointer("/sketch/sketch").and_then(Value::as_str).ok_or_else(|| format!("{name}: not a planar sketch"))?;
+    fn sketch(&mut self, arenas: &Arenas, sid: &str, name: &str) -> Result<u64, String> {
         let rec = arenas.sketches.get(sid).ok_or_else(|| format!("{name}: no sketch"))?;
-        let frame = rec.pointer("/placement/frame").ok_or_else(|| format!("{name}: its placement could not be read"))?;
-        let origin = apply(&self.frame, vec3(frame.get("origin")).ok_or_else(|| format!("{name}: no placement"))?);
-        let normal = rotate(&self.frame, vec3(frame.get("normal")).ok_or_else(|| format!("{name}: no placement"))?);
-        let u = rotate(&self.frame, vec3(frame.get("u_axis")).ok_or_else(|| format!("{name}: no placement"))?);
+        let (origin, u, normal) = rec.frame.ok_or_else(|| format!("{name}: its placement could not be read"))?;
+        let (origin, u, normal) = (apply(&self.frame, origin), rotate(&self.frame, u), rotate(&self.frame, normal));
         let plane = Plane::new(origin, u, normal.cross(u)).ok_or_else(|| format!("{name}: a degenerate placement"))?;
         let plane_ref = if near_plane(&plane, &Plane::XY) { PlaneRef::Origin { name: "XY".into() } } else { PlaneRef::Custom { plane } };
 
-        let (sketch, kept, total) = build_sketch(arenas, sid, &mut self.doc).map_err(|e| format!("{name}: {e}"))?;
+        let (sketch, kept, total) = build_sketch(rec, &mut self.doc).map_err(|e| format!("{name}: {e}"))?;
         if kept < total {
             self.warnings.push(format!("{name}: {kept} of its {total} constraints came over"));
         }
@@ -754,17 +676,6 @@ fn near_plane(a: &Plane, b: &Plane) -> bool {
 
 /// One locus key: an entity and the part of it.
 type Locus = (String, Role);
-
-fn locus(v: &Value) -> Option<Locus> {
-    let role = match s(v, "kind")? {
-        "start" => Role::Start,
-        "end" => Role::End,
-        "center" => Role::Center,
-        "entity" => Role::Point,
-        _ => return None,
-    };
-    Some((s(v, "entity")?.to_string(), role))
-}
 
 /// Union-find over locus keys.
 struct Merge {
@@ -840,87 +751,89 @@ mod merge_ends_tests;
 
 /// A FreeCAD sketch as ours: its geometry, with the constraints that keep it. Returns the sketch
 /// and how many of its constraints were kept out of how many.
-fn build_sketch(arenas: &Arenas, sid: &str, doc: &mut Document) -> Result<(Sketch, usize, usize), String> {
-    const ROOT: &str = ":reference-root-point";
-    let entities: Vec<&Value> = arenas.entities.iter().filter(|e| s(e, "sketch") == Some(sid)).collect();
-    let constraints: Vec<&Value> =
-        arenas.constraints.iter().filter(|c| s(c, "sketch") == Some(sid) && c.get("active").and_then(Value::as_bool) != Some(false)).collect();
-    if entities.len() > MAX_SKETCH_ITEMS || constraints.len() > MAX_SKETCH_ITEMS {
+fn build_sketch(rec: &HistorySketch, doc: &mut Document) -> Result<(Sketch, usize, usize), String> {
+    if rec.entities.len() > MAX_SKETCH_ITEMS || rec.constraints.len() > MAX_SKETCH_ITEMS {
         return Err("a sketch too large to rebuild".into());
     }
+    // The sketch origin: a locus of its own, point 0 of ours.
+    let origin: Locus = (String::new(), Role::Point);
+    let role = |r: PointRole| match r {
+        PointRole::Start => Role::Start,
+        PointRole::End => Role::End,
+        PointRole::Center => Role::Center,
+    };
 
-    // Every locus with its position; the root point is the sketch origin.
-    let mut keys: Vec<(Locus, Vec2)> = Vec::new();
-    let mut curves: Vec<(&str, &Value, bool)> = Vec::new();
-    for e in &entities {
-        let id = s(e, "id").unwrap_or_default();
-        let g = e.get("geometry").ok_or("an entity without geometry")?;
-        let construction = e.get("construction").and_then(Value::as_bool).unwrap_or(false);
-        match s(g, "kind").unwrap_or_default() {
-            "point" if id.ends_with(ROOT) => keys.push(((id.to_string(), Role::Point), Vec2::new(0.0, 0.0))),
-            "point" => keys.push(((id.to_string(), Role::Point), uv(g.get("position")).ok_or("a point without a position")?)),
-            "line" => {
-                keys.push(((id.to_string(), Role::Start), uv(g.get("start")).ok_or("a line without ends")?));
-                keys.push(((id.to_string(), Role::End), uv(g.get("end")).ok_or("a line without ends")?));
-                curves.push((id, g, construction));
+    // Every locus with its position. A point that defines a curve (a line's end, a centre) is
+    // that curve's locus; any other point is its own.
+    let mut keys: Vec<(Locus, Vec2)> = vec![(origin.clone(), Vec2::new(0.0, 0.0))];
+    let mut point_entity: HashMap<&str, Locus> = HashMap::new();
+    let mut curves: Vec<(&str, &SketchGeometry, bool)> = Vec::new();
+    for e in &rec.entities {
+        let id = e.id.as_str();
+        match &e.geometry {
+            SketchGeometry::Point { at, of: Some((curve, r)) } => {
+                point_entity.insert(id, (curve.clone(), role(*r)));
+                keys.push(((curve.clone(), role(*r)), *at));
             }
-            "circle" => {
-                keys.push(((id.to_string(), Role::Center), uv(g.get("center")).ok_or("a circle without a centre")?));
-                curves.push((id, g, construction));
+            SketchGeometry::Point { at, of: None } => {
+                point_entity.insert(id, (id.to_string(), Role::Point));
+                keys.push(((id.to_string(), Role::Point), *at));
             }
-            "arc" => {
-                let c = uv(g.get("center")).ok_or("an arc without a centre")?;
-                let r = f(g, "radius").ok_or("an arc without a radius")?;
-                let (a0, a1) = (f(g, "start_angle").ok_or("an arc without angles")?, f(g, "end_angle").ok_or("an arc without angles")?);
-                keys.push(((id.to_string(), Role::Center), c));
-                keys.push(((id.to_string(), Role::Start), c + Vec2::new(a0.cos(), a0.sin()) * r));
-                keys.push(((id.to_string(), Role::End), c + Vec2::new(a1.cos(), a1.sin()) * r));
-                curves.push((id, g, construction));
+            g @ (SketchGeometry::Line { .. } | SketchGeometry::Circle { .. } | SketchGeometry::Arc { .. }) => curves.push((id, g, e.construction)),
+            // Geometry projected from outside the sketch and the sketch's own axes: kept out of
+            // the profile here.
+            SketchGeometry::Reference => {}
+            SketchGeometry::Other(what) => return Err(format!("a sketch {what} is not rebuilt yet")),
+        }
+    }
+    // The loci a curve needs that no point entity states, from the curve itself.
+    let stated: std::collections::HashSet<Locus> = keys.iter().map(|(k, _)| k.clone()).collect();
+    for (id, g, _) in &curves {
+        let needs: Vec<(Role, Vec2)> = match g {
+            SketchGeometry::Line { start, end } => vec![(Role::Start, *start), (Role::End, *end)],
+            SketchGeometry::Circle { center, .. } => vec![(Role::Center, *center)],
+            SketchGeometry::Arc { center, radius, start, end } => vec![
+                (Role::Center, *center),
+                (Role::Start, *center + Vec2::new(start.cos(), start.sin()) * *radius),
+                (Role::End, *center + Vec2::new(end.cos(), end.sin()) * *radius),
+            ],
+            _ => Vec::new(),
+        };
+        for (r, at) in needs {
+            let k = (id.to_string(), r);
+            if !stated.contains(&k) {
+                keys.push((k, at));
             }
-            // The sketch's own axes: constraints may name them.
-            "reference_line" => {}
-            // Geometry projected from outside the sketch: kept out of the profile here.
-            _ if id.contains(":external") => {}
-            other => return Err(format!("a sketch {} is not rebuilt yet", other.replace('_', " "))),
         }
     }
     let index: HashMap<Locus, usize> = keys.iter().enumerate().map(|(i, (k, _))| (k.clone(), i)).collect();
+    let locus_of = |o: &SketchOperand| -> Option<Locus> {
+        match o {
+            SketchOperand::Entity(e) => point_entity.get(e.as_str()).cloned(),
+            SketchOperand::Origin => Some(origin.clone()),
+            _ => None,
+        }
+    };
     let mut merge = Merge { parent: (0..keys.len()).collect() };
     // Curve ends at one place are one point (FreeCAD joins tangent ends without a coincidence).
     merge_ends(&keys, &mut merge);
-    // Coincidences FreeCAD states.
-    for c in &constraints {
-        let def = c.get("definition").unwrap_or(&Value::Null);
-        let loci: Vec<Locus> = match s(def, "kind") {
-            Some("coincident_loci") => def.get("loci").and_then(Value::as_array).into_iter().flatten().filter_map(locus).collect(),
-            Some("coincident") => def
-                .get("entities")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|e| Some((e.as_str()?.to_string(), Role::Point)))
-                .collect(),
-            _ => continue,
+    // Coincidences FreeCAD states between points.
+    for c in &rec.constraints {
+        let SketchRule::Coincident(a, b) = &c.rule else { continue };
+        let (Some(a), Some(b)) = (locus_of(a).and_then(|l| index.get(&l).copied()), locus_of(b).and_then(|l| index.get(&l).copied())) else {
+            continue;
         };
-        let found: Vec<usize> = loci.iter().filter_map(|l| index.get(l).copied()).collect();
-        for w in found.windows(2) {
-            if let [a, b] = *w
-                && let (Some((_, pa)), Some((_, pb))) = (keys.get(a), keys.get(b))
-                && pa.dist(*pb) < KEPT
-            {
-                merge.union(a, b);
-            }
+        if let (Some((_, pa)), Some((_, pb))) = (keys.get(a), keys.get(b))
+            && pa.dist(*pb) < KEPT
+        {
+            merge.union(a, b);
         }
     }
 
-    // Points: one per merged group; the group holding the root point is the sketch origin.
+    // Points: one per merged group; the group holding the origin is the sketch origin.
     let mut sk = Sketch::new();
     let mut point_of: HashMap<usize, usize> = HashMap::new();
-    for (i, ((id, _), _)) in keys.iter().enumerate() {
-        if id.ends_with(ROOT) {
-            point_of.insert(merge.find(i), 0);
-        }
-    }
+    point_of.insert(merge.find(0), 0);
     let mut point = |i: usize, sk: &mut Sketch| -> Result<usize, String> {
         let root = merge.find(i);
         if let Some(p) = point_of.get(&root) {
@@ -939,9 +852,9 @@ fn build_sketch(arenas: &Arenas, sid: &str, doc: &mut Document) -> Result<(Sketc
     let mut curve_of: HashMap<String, usize> = HashMap::new();
     for (id, g, construction) in curves {
         let key = |r: Role| (id.to_string(), r);
-        let kind = match s(g, "kind") {
-            Some("line") => CurveKind::Line { a: get(&key(Role::Start))?, b: get(&key(Role::End))? },
-            Some("circle") => CurveKind::Circle { c: get(&key(Role::Center))?, r: f(g, "radius").ok_or("a circle without a radius")? },
+        let kind = match g {
+            SketchGeometry::Line { .. } => CurveKind::Line { a: get(&key(Role::Start))?, b: get(&key(Role::End))? },
+            SketchGeometry::Circle { radius, .. } => CurveKind::Circle { c: get(&key(Role::Center))?, r: *radius },
             _ => CurveKind::Arc { c: get(&key(Role::Center))?, a: get(&key(Role::Start))?, b: get(&key(Role::End))? },
         };
         let c = sk.add_curve(kind, None).map_err(|e| e.to_string())?;
@@ -954,22 +867,16 @@ fn build_sketch(arenas: &Arenas, sid: &str, doc: &mut Document) -> Result<(Sketc
     // Constraints, each kept only when the sketch still solves to FreeCAD's geometry with it.
     let solved = sk.clone();
     let mut dof = solidcraft_doc::sketch::solve(&mut sk.clone()).dof;
-    let total = constraints
-        .iter()
-        .filter(|c| !matches!(c.pointer("/definition/kind").and_then(Value::as_str), Some("coincident_loci" | "coincident")))
-        .count();
+    let ctx = Ctx { pt: &pt, point_entity: &point_entity, curve_of: &curve_of, sk: &solved };
+    // A coincidence of two points is kept by the merge above, not as a constraint.
+    let merged = |r: &SketchRule| matches!(r, SketchRule::Coincident(a, b) if ctx.point(a).is_some() && ctx.point(b).is_some());
+    let total = rec.constraints.iter().filter(|c| !merged(&c.rule)).count();
     let mut kept = 0;
-    let ctx = Ctx { pt: &pt, curve_of: &curve_of, sk: &solved };
-    for c in &constraints {
-        let def = c.get("definition").unwrap_or(&Value::Null);
-        if matches!(s(def, "kind"), Some("coincident_loci" | "coincident")) {
+    for c in &rec.constraints {
+        if merged(&c.rule) || c.driven {
             continue;
         }
-        if c.get("driving").and_then(Value::as_bool) == Some(false) {
-            continue;
-        }
-        let value = s(def, "parameter").and_then(|p| arenas.parameters.get(p)).and_then(|p| p.pointer("/value/value")).and_then(Value::as_f64);
-        for candidate in ctx.candidates(def, value) {
+        for candidate in ctx.candidates(&c.rule) {
             if let Some(d) = try_add(&mut sk, doc, candidate, dof, &solved)? {
                 dof = d;
                 kept += 1;
@@ -1012,34 +919,23 @@ fn try_add(sk: &mut Sketch, doc: &mut Document, k: ConstraintKind, dof: usize, g
 
 struct Ctx<'a> {
     pt: &'a HashMap<Locus, usize>,
+    point_entity: &'a HashMap<&'a str, Locus>,
     curve_of: &'a HashMap<String, usize>,
     sk: &'a Sketch,
 }
 
 impl Ctx<'_> {
-    fn point(&self, v: Option<&Value>) -> Option<usize> {
-        let l = locus(v?)?;
-        self.pt.get(&l).copied().or_else(|| self.pt.get(&(l.0, Role::Point)).copied())
-    }
-    fn curve(&self, v: Option<&Value>) -> Option<usize> {
-        self.curve_of.get(v?.as_str()?).copied()
-    }
-    /// A locus naming a whole line (`kind: entity` on a line).
-    fn line_locus(&self, v: Option<&Value>) -> Option<usize> {
-        let v = v?;
-        if s(v, "kind") != Some("entity") {
-            return None;
+    fn point(&self, o: &SketchOperand) -> Option<usize> {
+        match o {
+            SketchOperand::Entity(e) => self.pt.get(self.point_entity.get(e.as_str())?).copied(),
+            SketchOperand::Origin => Some(0),
+            _ => None,
         }
-        self.curve(v.get("entity"))
     }
-    fn axis(v: Option<&Value>) -> Option<&'static str> {
-        let id = v?.as_str()?;
-        if id.ends_with(":reference-horizontal-axis") {
-            Some("h")
-        } else if id.ends_with(":reference-vertical-axis") {
-            Some("v")
-        } else {
-            None
+    fn curve(&self, o: &SketchOperand) -> Option<usize> {
+        match o {
+            SketchOperand::Entity(e) => self.curve_of.get(e).copied(),
+            _ => None,
         }
     }
     fn is_line(&self, c: usize) -> bool {
@@ -1051,125 +947,122 @@ impl Ctx<'_> {
             _ => None,
         }
     }
+    /// The line whose two ends `p` and `q` are.
+    fn line_between(&self, p: usize, q: usize) -> Option<usize> {
+        (0..self.sk.curves.len()).find(|&l| self.line_points(l).is_some_and(|(a, b)| (a, b) == (p, q) || (a, b) == (q, p)))
+    }
 
-    /// Our constraints that may say what `def` says, most likely first.
-    fn candidates(&self, def: &Value, value: Option<f64>) -> Vec<ConstraintKind> {
+    /// Our constraints that may say what `rule` says, most likely first.
+    fn candidates(&self, rule: &SketchRule) -> Vec<ConstraintKind> {
         use ConstraintKind::*;
-        let first = |k: &str| def.get(k);
         let two = |a: Option<usize>, b: Option<usize>| a.zip(b);
+        let curves = |a: &SketchOperand, b: &SketchOperand| two(self.curve(a), self.curve(b));
         let mut out = Vec::new();
-        match s(def, "kind").unwrap_or_default() {
-            "horizontal" => out.extend(self.curve(first("entity")).map(|l| Horizontal { l })),
-            "vertical" => out.extend(self.curve(first("entity")).map(|l| Vertical { l })),
-            "parallel" => out.extend(two(self.curve(first("first")), self.curve(first("second"))).map(|(a, b)| Parallel { a, b })),
-            "perpendicular" => out.extend(two(self.curve(first("first")), self.curve(first("second"))).map(|(a, b)| Perpendicular { a, b })),
-            "tangent" => out.extend(two(self.curve(first("first")), self.curve(first("second"))).map(|(a, b)| Tangent { a, b })),
-            "tangent_loci" => {
-                let entity = |v: Option<&Value>| self.curve(v.and_then(|v| v.get("entity")));
-                out.extend(two(entity(first("first")), entity(first("second"))).map(|(a, b)| Tangent { a, b }));
+        match rule {
+            SketchRule::Horizontal(a, None) => out.extend(self.curve(a).map(|l| Horizontal { l })),
+            SketchRule::Vertical(a, None) => out.extend(self.curve(a).map(|l| Vertical { l })),
+            SketchRule::Horizontal(a, Some(b)) => out.extend(two(self.point(a), self.point(b)).map(|(p, q)| HorizontalPoints { p, q })),
+            SketchRule::Vertical(a, Some(b)) => out.extend(two(self.point(a), self.point(b)).map(|(p, q)| VerticalPoints { p, q })),
+            SketchRule::Parallel(a, b) => out.extend(curves(a, b).map(|(a, b)| Parallel { a, b })),
+            SketchRule::Perpendicular(a, b) => out.extend(curves(a, b).map(|(a, b)| Perpendicular { a, b })),
+            SketchRule::Tangent(a, b) => out.extend(curves(a, b).map(|(a, b)| Tangent { a, b })),
+            SketchRule::Equal(m) => {
+                if let [a, b] = m.as_slice() {
+                    out.extend(curves(a, b).map(|(a, b)| Equal { a, b }));
+                }
             }
-            "equal" => out.extend(two(self.curve(first("first")), self.curve(first("second"))).map(|(a, b)| Equal { a, b })),
-            "collinear" => out.extend(two(self.curve(first("first")), self.curve(first("second"))).map(|(a, b)| Collinear { a, b })),
-            "concentric" => out.extend(two(self.curve(first("first")), self.curve(first("second"))).map(|(a, b)| Concentric { a, b })),
-            "midpoint" => out.extend(two(self.point(first("point")), self.curve(first("entity"))).map(|(p, l)| Midpoint { p, l })),
-            "symmetric" => {
-                if let (Some(p), Some(q)) = (self.point(first("first")), self.point(first("second"))) {
-                    match (self.curve(first("axis")), Self::axis(first("axis"))) {
+            SketchRule::Collinear(a, b) => out.extend(curves(a, b).map(|(a, b)| Collinear { a, b })),
+            SketchRule::Concentric(a, b) => out.extend(curves(a, b).map(|(a, b)| Concentric { a, b })),
+            SketchRule::Midpoint { point, of } => {
+                out.extend(two(self.point(&SketchOperand::Entity(point.clone())), self.curve(of)).map(|(p, l)| Midpoint { p, l }))
+            }
+            SketchRule::Symmetric { a, b, about } => {
+                if let (Some(p), Some(q)) = (self.point(a), self.point(b)) {
+                    match (self.curve(about), about) {
                         (Some(l), _) if self.is_line(l) => out.push(Symmetric { p, q, l }),
-                        (_, Some("h")) => out.extend([VerticalPoints { p, q }]),
-                        (_, Some("v")) => out.extend([HorizontalPoints { p, q }]),
+                        (_, SketchOperand::HorizontalAxis) => out.push(VerticalPoints { p, q }),
+                        (_, SketchOperand::VerticalAxis) => out.push(HorizontalPoints { p, q }),
                         _ => {}
                     }
                 }
             }
-            "point_on_object" => {
-                if let Some(p) = self.point(first("point")) {
-                    match (Self::axis(first("entity")), self.curve(first("entity"))) {
-                        // On the sketch's horizontal axis: level with the origin.
-                        (Some("h"), _) => out.push(HorizontalPoints { p, q: 0 }),
-                        (Some("v"), _) => out.push(VerticalPoints { p, q: 0 }),
-                        (_, Some(c)) => out.push(PointOnCurve { p, c }),
-                        _ => {}
-                    }
+            // A point on a curve or on one of the sketch's axes.
+            SketchRule::Coincident(a, b) => {
+                let (p, on) = match (self.point(a), self.point(b)) {
+                    (Some(p), None) => (p, b),
+                    (None, Some(p)) => (p, a),
+                    _ => return out,
+                };
+                match on {
+                    // On the sketch's horizontal axis: level with the origin.
+                    SketchOperand::HorizontalAxis => out.push(HorizontalPoints { p, q: 0 }),
+                    SketchOperand::VerticalAxis => out.push(VerticalPoints { p, q: 0 }),
+                    on => out.extend(self.curve(on).map(|c| PointOnCurve { p, c })),
                 }
             }
-            "fixed" => {
-                if let Some(l) = self.curve(first("entity")) {
-                    if let Some((a, b)) = self.line_points(l) {
-                        out.push(Fix { p: a });
-                        out.push(Fix { p: b });
-                    }
-                } else if let Some(p) = first("entity").and_then(Value::as_str).and_then(|e| self.pt.get(&(e.to_string(), Role::Point)).copied()) {
+            SketchRule::Fixed(of) => {
+                if let Some((a, b)) = self.curve(of).and_then(|l| self.line_points(l)) {
+                    out.push(Fix { p: a });
+                    out.push(Fix { p: b });
+                } else if let Some(p) = self.point(of) {
                     out.push(Fix { p });
                 }
             }
-            "radius" => out.extend(self.curve(first("entity")).zip(value).map(|(c, value)| Radius { c, value: value.abs() })),
-            "diameter" => out.extend(self.curve(first("entity")).zip(value).map(|(c, value)| Diameter { c, value: value.abs() })),
-            "horizontal_distance" => {
-                out.extend(two(self.point(first("first")), self.point(first("second"))).zip(value).map(|((p, q), v)| DistanceX {
-                    p,
-                    q,
-                    value: v.abs(),
-                }))
+            SketchRule::Radius { of, value } => {
+                out.extend(self.curve_of.get(of).copied().zip(*value).map(|(c, value)| Radius { c, value: value.abs() }))
             }
-            "vertical_distance" => out.extend(two(self.point(first("first")), self.point(first("second"))).zip(value).map(|((p, q), v)| DistanceY {
-                p,
-                q,
-                value: v.abs(),
-            })),
-            "distance_loci" => {
-                let v = value.map(f64::abs);
-                match (self.line_locus(first("first")), self.line_locus(first("second"))) {
-                    (Some(l), None) if self.is_line(l) => {
-                        out.extend(self.point(first("second")).zip(v).map(|(p, value)| PointLineDistance { p, l, value }))
-                    }
-                    (None, Some(l)) if self.is_line(l) => {
-                        out.extend(self.point(first("first")).zip(v).map(|(p, value)| PointLineDistance { p, l, value }))
-                    }
-                    _ => out.extend(two(self.point(first("first")), self.point(first("second"))).zip(v).map(|((p, q), value)| Distance {
-                        p,
-                        q,
-                        value,
-                    })),
-                }
+            SketchRule::Diameter { of, value } => {
+                out.extend(self.curve_of.get(of).copied().zip(*value).map(|(c, value)| Diameter { c, value: value.abs() }))
             }
-            "distance" => {
-                let ids: Vec<&Value> = first("entities").and_then(Value::as_array).map(|a| a.iter().collect()).unwrap_or_default();
-                let v = value.map(f64::abs);
-                match ids.as_slice() {
-                    [one] => {
-                        if let (Some(l), Some(value)) = (self.curve(Some(*one)), v)
-                            && self.is_line(l)
-                        {
-                            out.push(Length { l, value });
-                        }
-                    }
-                    [a, b] => {
-                        let point = |e: &Value| e.as_str().and_then(|e| self.pt.get(&(e.to_string(), Role::Point)).copied());
-                        if let (Some(p), Some(l), Some(value)) = (point(a), self.curve(Some(*b)), v) {
-                            out.push(PointLineDistance { p, l, value });
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            "angle_to_axis" => {
-                if let (Some(l), Some(v)) = (self.curve(first("entity")), value) {
-                    let base = if s(def, "axis") == Some("vertical") { v + std::f64::consts::FRAC_PI_2 } else { v };
-                    for a in [base, -base, std::f64::consts::PI - base, base - std::f64::consts::PI] {
-                        out.push(LineAngle { l, value: a });
-                    }
-                }
-            }
-            "angle" => {
-                if let (Some(a), Some(b), Some(v)) = (self.curve(first("first")), self.curve(first("second")), value)
-                    && self.is_line(a)
-                    && self.is_line(b)
+            SketchRule::Length { of, value } => {
+                if let ([one], Some(value)) = (of.as_slice(), value)
+                    && let Some(l) = self.curve_of.get(one).copied().filter(|l| self.is_line(*l))
                 {
-                    for (value, flip) in [(v, false), (v, true), (-v, false), (-v, true)] {
-                        out.push(Angle { a, b, value: value.abs(), flip });
-                        if value < 0.0 {
-                            out.push(Angle { a: b, b: a, value: value.abs(), flip });
+                    out.push(Length { l, value: value.abs() });
+                }
+            }
+            SketchRule::Distance { a, b, along, value } => {
+                let Some(v) = value.map(f64::abs) else { return out };
+                match along {
+                    Some(true) => out.extend(two(self.point(a), self.point(b)).map(|(p, q)| DistanceX { p, q, value: v })),
+                    Some(false) => out.extend(two(self.point(a), self.point(b)).map(|(p, q)| DistanceY { p, q, value: v })),
+                    None => match (self.point(a), self.point(b), self.curve(a), self.curve(b)) {
+                        (Some(p), Some(q), _, _) => {
+                            // A line's length is the distance between its ends.
+                            out.extend(self.line_between(p, q).map(|l| Length { l, value: v }));
+                            out.push(Distance { p, q, value: v });
+                        }
+                        (Some(p), None, _, Some(l)) | (None, Some(p), Some(l), _) if self.is_line(l) => {
+                            out.push(PointLineDistance { p, l, value: v })
+                        }
+                        _ => {}
+                    },
+                }
+            }
+            SketchRule::Angle { a, b, value: Some(v) } => {
+                let axis = |o: &SketchOperand| match o {
+                    SketchOperand::HorizontalAxis => Some(0.0),
+                    SketchOperand::VerticalAxis => Some(std::f64::consts::FRAC_PI_2),
+                    _ => None,
+                };
+                match (axis(a), self.curve(b), axis(b), self.curve(a)) {
+                    (Some(offset), Some(l), _, _) | (_, _, Some(offset), Some(l)) => {
+                        let base = v + offset;
+                        for a in [base, -base, std::f64::consts::PI - base, base - std::f64::consts::PI] {
+                            out.push(LineAngle { l, value: a });
+                        }
+                    }
+                    _ => {
+                        if let (Some(a), Some(b)) = (self.curve(a), self.curve(b))
+                            && self.is_line(a)
+                            && self.is_line(b)
+                        {
+                            for (value, flip) in [(*v, false), (*v, true), (-v, false), (-v, true)] {
+                                out.push(Angle { a, b, value: value.abs(), flip });
+                                if value < 0.0 {
+                                    out.push(Angle { a: b, b: a, value: value.abs(), flip });
+                                }
+                            }
                         }
                     }
                 }

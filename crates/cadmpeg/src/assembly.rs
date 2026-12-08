@@ -12,7 +12,7 @@
 use std::collections::{HashMap, HashSet};
 
 use cadmpeg_ir::document::CadIr;
-use cadmpeg_ir::products::{Occurrence, OccurrenceParent, ProductDefinition, PrototypeReference};
+use cadmpeg_ir::products::{Occurrence, ProductDefinition, Storage};
 use cadmpeg_ir::transform::Transform;
 use solidcraft_kernel::{IMPORT_MAX_BODIES, IMPORT_MAX_DEPTH, IMPORT_MAX_VISITS, RecordBody, StepNode};
 
@@ -39,8 +39,21 @@ pub(crate) fn placed(
     layers: &crate::records::HiddenLayers,
     warnings: &mut Vec<String>,
 ) -> (Vec<RecordBody>, Vec<StepNode>, Vec<Origin>) {
+    // What each definition holds: its bodies, then its meshes (a mesh of a definition is read
+    // as a part keyed by the mesh's id, [`crate::records`]).
+    let mut members: HashMap<&str, Vec<&str>> = HashMap::new();
+    for d in &ir.model.product_definitions {
+        members.entry(d.id.as_str()).or_default().extend(d.bodies.iter().map(|b| b.as_str()));
+    }
+    for t in &ir.model.tessellations {
+        use cadmpeg_ir::tessellation::Meshed;
+        if let Meshed::Definition { definition, .. } | Meshed::Display { definition } = &t.of {
+            members.entry(definition.as_str()).or_default().push(t.id.as_str());
+        }
+    }
     let mut walk = Walk {
         definitions: ir.model.product_definitions.iter().map(|d| (d.id.as_str(), d)).collect(),
+        members,
         children: HashMap::new(),
         by_body: HashMap::new(),
         read: &read,
@@ -55,19 +68,38 @@ pub(crate) fn placed(
     for (i, u) in read.iter().enumerate() {
         walk.by_body.entry(u.body.as_str()).or_default().push(i);
     }
-    let mut roots = Vec::new();
-    for o in &ir.model.occurrences {
-        match &o.parent {
-            OccurrenceParent::Root {} => roots.push(o),
-            OccurrenceParent::Occurrence { occurrence } => walk.children.entry(occurrence.as_str()).or_default().push(o),
+    // A definition lists the occurrences it owns, in their order: the root definition's are the
+    // tree's roots, and the occurrences an occurrence's part owns are its children. An occurrence
+    // no definition lists is a root too, after those.
+    //
+    // A root definition that is a product of the file (one with a name: a STEP file's one top
+    // product) is placed once, where the file is, as the occurrence that placed it did before
+    // CADIR 11 made it the root; a root the reader made for the document (no name) is not a node.
+    let products: Vec<Occurrence> = ir
+        .model
+        .product_definitions
+        .iter()
+        .filter(|d| d.is_root() && !product_name(d).is_empty())
+        .enumerate()
+        .filter_map(|(i, d)| {
+            let id = cadmpeg_ir::ids::OccurrenceId::try_from(format!("solidcraft:import:root-placement#{i}")).ok()?;
+            Some(Occurrence::new(id, d.id.clone(), None))
+        })
+        .collect();
+    let placed_roots: HashSet<&str> = products.iter().map(|o| o.prototype.as_str()).collect();
+    let occurrences: HashMap<&str, &Occurrence> = ir.model.occurrences.iter().map(|o| (o.id.as_str(), o)).collect();
+    let mut listed: HashSet<&str> = HashSet::new();
+    let mut roots: Vec<&Occurrence> = products.iter().collect();
+    for d in &ir.model.product_definitions {
+        let owned: Vec<&Occurrence> = d.occurrences.iter().filter_map(|o| occurrences.get(o.as_str()).copied()).collect();
+        listed.extend(owned.iter().map(|o| o.id.as_str()));
+        if d.is_root() && !placed_roots.contains(d.id.as_str()) {
+            roots.extend(owned.iter().copied());
         }
+        walk.children.insert(d.id.as_str(), owned);
     }
-    let order = |a: &&Occurrence, b: &&Occurrence| a.ordinal.cmp(&b.ordinal).then_with(|| a.id.as_str().cmp(b.id.as_str()));
-    roots.sort_by(order);
-    for list in walk.children.values_mut() {
-        list.sort_by(order);
-    }
-    let reached = reached(&roots, &walk.children, &walk.definitions);
+    roots.extend(ir.model.occurrences.iter().filter(|o| !listed.contains(o.id.as_str())));
+    let reached = reached(&roots, &walk.children, &walk.members);
     let mut tree: Vec<StepNode> = Vec::with_capacity(roots.len() + 1);
     for o in roots {
         let mut stack = Vec::new();
@@ -100,12 +132,12 @@ pub(crate) fn placed(
     (walk.bodies, tree, walk.origins)
 }
 
-/// The bodies of the parts every occurrence under `roots` uses (through `children`), whether or
-/// not it could be placed: each occurrence once, so a cycle ends.
+/// The bodies of the parts every occurrence under `roots` uses (through `children`, each part's
+/// own occurrences), whether or not it could be placed: each occurrence once, so a cycle ends.
 fn reached<'a>(
     roots: &[&'a Occurrence],
     children: &HashMap<&'a str, Vec<&'a Occurrence>>,
-    definitions: &HashMap<&'a str, &'a ProductDefinition>,
+    members: &HashMap<&'a str, Vec<&'a str>>,
 ) -> HashSet<&'a str> {
     let (mut seen, mut bodies) = (HashSet::new(), HashSet::new());
     let mut stack: Vec<&Occurrence> = roots.to_vec();
@@ -113,19 +145,17 @@ fn reached<'a>(
         if !seen.insert(o.id.as_str()) {
             continue;
         }
-        if let PrototypeReference::Local { definition } = &o.prototype
-            && let Some(d) = definitions.get(definition.as_str()).copied()
-        {
-            bodies.extend(d.bodies.iter().map(|b| b.as_str()));
-        }
-        stack.extend(children.get(o.id.as_str()).into_iter().flatten().copied());
+        bodies.extend(members.get(o.prototype.as_str()).into_iter().flatten().copied());
+        stack.extend(children.get(o.prototype.as_str()).into_iter().flatten().copied());
     }
     bodies
 }
 
 struct Walk<'a, 'w> {
     definitions: HashMap<&'a str, &'a ProductDefinition>,
-    /// Each occurrence's child occurrences, in their order.
+    /// What each definition holds, by id: its bodies, then its meshes.
+    members: HashMap<&'a str, Vec<&'a str>>,
+    /// Each definition's occurrences, in their order: the children of an occurrence of it.
     children: HashMap<&'a str, Vec<&'a Occurrence>>,
     /// The read bodies (indices into `read`) of each CADIR body.
     by_body: HashMap<&'a str, Vec<usize>>,
@@ -160,10 +190,8 @@ impl Walk<'_, '_> {
     /// The node of occurrence `o` under a parent placed by `parent` (`path`: the products above),
     /// its bodies placed in world coordinates, and its children's nodes.
     fn node(&mut self, o: &Occurrence, parent: &Transform, path: &[String], hidden: bool, depth: usize, stack: &mut Vec<String>) -> StepNode {
-        let definition = match &o.prototype {
-            PrototypeReference::Local { definition } => self.definitions.get(definition.as_str()).copied(),
-            _ => None,
-        };
+        let definition = self.definitions.get(o.prototype.as_str()).copied().filter(|d| !matches!(d.storage, Storage::External(_)));
+        let external = self.definitions.get(o.prototype.as_str()).is_some_and(|d| matches!(d.storage, Storage::External(_)));
         let name = definition.map_or_else(|| o.name.as_deref().unwrap_or_default().trim().to_string(), product_name);
         let mut node = StepNode {
             name: name.clone(),
@@ -199,16 +227,16 @@ impl Walk<'_, '_> {
         };
         node.transform = column_major(&local);
         // Hidden by the file: the occurrence itself, or a hidden layer it or its part is on.
-        let on_hidden_layer = self.layers.occurrences.contains(o.id.as_str())
-            || matches!(&o.prototype, PrototypeReference::Local { definition } if self.layers.definitions.contains(definition.as_str()));
+        let on_hidden_layer = self.layers.occurrences.contains(o.id.as_str()) || self.layers.definitions.contains(o.prototype.as_str());
         let hidden = hidden || o.visible == Some(false) || on_hidden_layer;
         let mut path = path.to_vec();
         path.push(name.clone());
-        match (&o.prototype, definition) {
+        match (external, definition) {
             (_, Some(d)) => {
                 let world = column_major(&world);
-                for body in &d.bodies {
-                    let indices = self.by_body.get(body.as_str()).cloned().unwrap_or_default();
+                let members = self.members.get(d.id.as_str()).cloned().unwrap_or_default();
+                for body in members {
+                    let indices = self.by_body.get(body).cloned().unwrap_or_default();
                     for i in indices {
                         let Some(u) = self.read.get(i) else { continue };
                         if !self.room() {
@@ -254,11 +282,11 @@ impl Walk<'_, '_> {
                     }
                 }
             }
-            (PrototypeReference::External { .. }, None) => self.warnings.push(format!("{label}: not imported: it is a part in another file")),
-            (_, None) => self.warnings.push(format!("{label}: not imported: the file does not say which part it is")),
+            (true, None) => self.warnings.push(format!("{label}: not imported: it is a part in another file")),
+            (false, None) => self.warnings.push(format!("{label}: not imported: the file does not say which part it is")),
         }
         stack.push(o.id.as_str().to_string());
-        let children = self.children.get(o.id.as_str()).cloned().unwrap_or_default();
+        let children = self.children.get(o.prototype.as_str()).cloned().unwrap_or_default();
         for c in children {
             let child = self.node(c, &world, &path, hidden, depth + 1, stack);
             node.children.push(child);
@@ -275,12 +303,10 @@ fn product_name(d: &ProductDefinition) -> String {
     [&d.label, &d.source_name, &d.part_number].into_iter().flatten().map(|n| n.trim()).find(|n| !n.is_empty()).unwrap_or_default().to_string()
 }
 
-/// Occurrence `o`'s placement in its parent, when rigid: one that scales or mirrors is refused.
+/// Occurrence `o`'s placement in its parent (none stated: where its parent is), when rigid: one
+/// that scales or mirrors is refused.
 fn local(o: &Occurrence) -> Result<Transform, &'static str> {
-    if o.scale.iter().any(|s| (s.get() - 1.0).abs() > 1e-12) {
-        return Err("not supported yet: a component placement that scales");
-    }
-    let t = o.effective_transform().map_err(|_| "its placement is not finite")?;
+    let t = o.transform.unwrap_or_else(Transform::identity);
     if !t.is_proper_rigid() {
         return Err("not supported yet: a component placement that mirrors or scales");
     }
