@@ -855,8 +855,8 @@ pub(crate) fn side_pick(app: &SolveApp, o: &JointOrigin) -> Option<Sel> {
             let name = match axis.as_ref() {
                 solidcraft_engine::doc::joints::AxisRef::Name(name) => Some(name.clone()),
                 solidcraft_engine::doc::joints::AxisRef::Target(solidcraft_engine::doc::joints::AxisTarget::Origin { axis }) => Some(axis.clone()),
-                solidcraft_engine::doc::joints::AxisRef::Target(solidcraft_engine::doc::joints::AxisTarget::Construction { name }) => {
-                    Some(name.clone())
+                solidcraft_engine::doc::joints::AxisRef::Target(solidcraft_engine::doc::joints::AxisTarget::Construction { feature }) => {
+                    s.doc.feature(feature.0).map(|f| f.name.clone())
                 }
                 solidcraft_engine::doc::joints::AxisRef::Target(solidcraft_engine::doc::joints::AxisTarget::Datum { datum }) => Some(datum.key()),
                 _ => None,

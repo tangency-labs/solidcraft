@@ -936,7 +936,7 @@ fn axis_side(s: &Session, name: &str, cmd: &str) -> Result<solidcraft_doc::joint
     let st = s.model.state();
     if let Some(c) = st.construct.iter().find(|c| c.name == trimmed) {
         if matches!(c.geom, solidcraft_doc::construct::ConstructGeom::Axis { .. }) {
-            return Ok(solidcraft_doc::joints::AxisRef::construction(trimmed.to_string()));
+            return Ok(solidcraft_doc::joints::AxisRef::construction(c.feature));
         }
         return Err(bad(cmd, format!("`{trimmed}` is not a construction axis")));
     }
@@ -990,7 +990,7 @@ fn origin_from_name(s: &Session, name: &str, occurrence: Option<u64>, cmd: &str)
                 x: None,
             },
             solidcraft_doc::construct::ConstructGeom::Axis { .. } => {
-                Snap::Axis { axis: Box::new(solidcraft_doc::joints::AxisRef::construction(name_trim.to_string())), pick: None, x: None }
+                Snap::Axis { axis: Box::new(solidcraft_doc::joints::AxisRef::construction(c.feature)), pick: None, x: None }
             }
             _ => return Ok(None),
         };

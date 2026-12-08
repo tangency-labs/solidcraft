@@ -777,13 +777,16 @@ fn plane_target(s: &Session, id: u64, v: &Value, cmd: &str) -> Result<Option<sol
     if let Some(origin) = v.as_str().and_then(OriginPlane::from_name) {
         return Ok(Some(PlaneOf::Origin(origin)));
     }
-    let source = match v {
-        // Kept by the plane's own name: an id or another letter case finds it here, and the
-        // rebuild reads its exact name (#28984).
-        Value::String(name) if s.doc.find_feature(name).is_some_and(|f| matches!(f.kind, solidcraft_doc::FeatureKind::ConstructionPlane { .. })) => {
-            (LinkSource::Plane { name: s.doc.find_feature(name).map_or_else(|| name.clone(), |f| f.name.clone()) }, None)
-        }
-        Value::Object(o) if o.contains_key("face") => {
+    // A construction plane, by its id or name, kept by its id (#28953).
+    let construction = match v {
+        Value::String(name) => super::construct::construction_feature(s, name, "construction plane", cmd)?
+            .filter(|f| matches!(f.kind, solidcraft_doc::FeatureKind::ConstructionPlane { .. }))
+            .map(|f| f.id),
+        _ => None,
+    };
+    let source = match (v, construction) {
+        (_, Some(feature)) => (LinkSource::ConstructionPlane { feature }, None),
+        (Value::Object(o), None) if o.contains_key("face") => {
             let at = o.get("face").and_then(vec3).ok_or_else(|| bad(cmd, "`face` must be [x,y,z], a point on a planar face"))?;
             let body = o.get("body").and_then(Value::as_str);
             let (_, st, _, _) = super::sketch_project::wire_context(s, id, &body.into_iter().collect::<Vec<_>>())

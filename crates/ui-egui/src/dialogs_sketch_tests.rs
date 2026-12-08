@@ -500,7 +500,7 @@ fn project_takes_the_body_edge_under_the_sketchs_own_projected_line_25300() {
 #[test]
 fn project_dialog_takes_a_construction_point() {
     let mut h = Harness::new();
-    h.app.run("construct.point.vertex", json!({"point": {"point": [10, 5, 20]}, "name": "Point1"})).unwrap();
+    let id = h.app.run("construct.point.vertex", json!({"point": {"point": [10, 5, 20]}, "name": "Point1"})).unwrap()["feature"].as_u64().unwrap();
     h.app.run("sketch.create", json!({"plane": "YZ"})).unwrap();
     h.app.start("sketch.project");
     h.frames(4);
@@ -524,7 +524,7 @@ fn project_dialog_takes_a_construction_point() {
     let state = crate::open_meshing::session_world(&h.app.session);
     let sketch = &state.sketch(sketch).unwrap().sketch;
     assert_eq!(sketch.links.len(), 1);
-    assert_eq!(sketch.links[0].source, solidcraft_engine::sketch::LinkSource::ConstructionPoint { name: "Point1".into() });
+    assert_eq!(sketch.links[0].source, solidcraft_engine::sketch::LinkSource::ConstructionPoint { feature: id });
     assert_eq!(sketch.link_points(&sketch.links[0].id).len(), 1);
 }
 

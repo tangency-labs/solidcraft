@@ -1006,8 +1006,8 @@ fn build_to(
                         }
                         pending.push(from);
                     }
-                    L::Plane { name } if source.find_feature(name).is_some() && !names.contains_key(name) => {
-                        notices.push(format!("{} retains external linked plane {name}", feature.name));
+                    L::ConstructionPlane { feature: plane } if source.feature(*plane).is_some() && !features.contains_key(plane) => {
+                        notices.push(format!("{} retains external linked plane {}", feature.name, source.feature_label(*plane)));
                     }
                     _ => {}
                 }
@@ -1069,8 +1069,8 @@ fn build_to(
                 | solidcraft_doc::frame::TrimTarget::Body { .. } => None,
             });
             for member in members.iter().chain(targets) {
-                if source.find_feature(&member.feature.0).is_some() && !names.contains_key(&member.feature.0) {
-                    notices.push(format!("{} retains external feature reference {}", feature.name, member.feature.0));
+                if source.feature(member.feature.0).is_some() && !features.contains_key(&member.feature.0) {
+                    notices.push(format!("{} retains external feature reference {}", feature.name, member.feature));
                 }
             }
             for target in to {

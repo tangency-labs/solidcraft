@@ -138,7 +138,9 @@ fn resolve_direction(s: &Session, v: &Value, cmd: &str) -> Result<DirectionInput
             return Ok(DirectionInput::Vector(vec));
         }
         let world = s.world_state()?;
-        let (_, dir) = solidcraft_doc::joints::resolve_axis_ref(&s.placed_document(), &world, 0, &AxisRef::construction(trimmed))
+        // A construction axis of the root, by its exact name, read by its id (#28953).
+        let feature = world.construct.iter().find(|c| c.name == trimmed).map_or(0, |c| c.feature);
+        let (_, dir) = solidcraft_doc::joints::resolve_axis_ref(&s.placed_document(), &world, 0, &AxisRef::construction(feature))
             .map_err(|e| bad(cmd, format!("unknown direction axis `{trimmed}`: {e}")))?;
         return Ok(DirectionInput::Vector(to_arr(dir)));
     }

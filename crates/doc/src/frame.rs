@@ -410,7 +410,8 @@ pub enum MemberProfile {
 /// when its body is rebuilt or renamed.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct TrimMemberRef {
-    pub feature: crate::FeatureName,
+    /// The Frame Member feature, by id (#28953).
+    pub feature: crate::FeatureId,
     pub line: String,
 }
 
