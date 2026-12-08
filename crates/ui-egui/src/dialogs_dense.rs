@@ -3694,6 +3694,25 @@ mod tests {
             crate::dialogs::fillet_plain_error(none, false),
             Some(crate::dialogs::FilletRefusal::Plain(solidcraft_ui_text::tr_by_id("ui.fillet_error_no_radius").to_string()))
         );
+        // #28674: a corner the kernel refuses at any size (a convex and a concave round meeting at a
+        // vertex, #10876) or a face that narrows to a point is not told to try another radius either.
+        for any_size in [
+            "invalid input: not supported yet: a convex and a concave round meeting at a vertex of four edges are not supported \
+             unless one continues the other across a tangent seam: they lie on opposite sides of their faces there and have no \
+             crossing to mitre on, at any size (#10876)",
+            "body `Body1`: the operation failed: SMLib fillet: a face beside its edge narrows to a point at (-33.000, -13.000, \
+             12.000), where the edge touches another edge of that face tangentially, so no blend of any size fits there",
+        ] {
+            assert_eq!(
+                crate::dialogs::fillet_plain_error(any_size, false),
+                Some(crate::dialogs::FilletRefusal::Plain(solidcraft_ui_text::tr_by_id("ui.fillet_error_no_radius").to_string())),
+                "{any_size}"
+            );
+        }
+        // The kernel's own words already name the point, so the dialog shows them as they are.
+        let narrows = "invalid input: the fillet cannot be built: a face beside its edge narrows to a point at (-33.000, -13.000, \
+                       12.000), where the edge touches another edge of that face tangentially, so no fillet of any size fits there";
+        assert_eq!(crate::dialogs::fillet_plain_error(narrows, false), None);
     }
 
     /// #10849: an oversized fillet refusal carrying SMLib's largest fitting size names that size

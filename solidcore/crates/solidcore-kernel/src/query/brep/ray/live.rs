@@ -194,6 +194,31 @@ impl KeptFaceCaches {
         self.builds.set(self.builds.get().saturating_add(built));
     }
 
+    /// Keeps the kept caches (and lent copies) of the faces `keep` names only, for a
+    /// B-rep whose other faces' caches no longer fit it: what a face's cache build read
+    /// changed for them (a trim made, a tolerance raised), and for the kept ones it did
+    /// not, so each answers as the cache a build now would make.
+    pub fn retain_faces(&self, mut keep: impl FnMut(FaceId) -> bool) {
+        if let Some((key, mut caches)) = self.kept.take() {
+            let FaceCaches { kept, lent } = &mut caches;
+            kept.retain(|&face, _| keep(face));
+            lent.retain(|face, _| kept.contains_key(face));
+            self.kept.set(Some((key, caches)));
+        }
+    }
+
+    /// The faces with a kept cache, in id order.
+    #[must_use]
+    pub fn kept_faces(&self) -> Vec<FaceId> {
+        let kept = self.kept.take();
+        let faces = kept
+            .as_ref()
+            .map(|(_, caches)| caches.kept.keys().copied().collect())
+            .unwrap_or_default();
+        self.kept.set(kept);
+        faces
+    }
+
     /// Runs `f` with a [`BrepFaceServices`] seeded from the kept face caches for `(k, brep)`
     /// and puts the updated caches back afterwards.
     pub fn with_services<T>(
