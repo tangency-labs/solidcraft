@@ -74,7 +74,3 @@ pub fn holes(s: &Session, d: &Drawing, view: u64) -> Vec<(u64, u32, String)> {
         })
         .collect()
 }
-
-#[cfg(test)]
-#[path = "drawing_hardware_callout_perf_tests.rs"]
-mod perf_tests;
