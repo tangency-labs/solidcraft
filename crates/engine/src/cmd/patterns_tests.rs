@@ -1830,7 +1830,7 @@ fn path_pattern_of_a_feature_follows_a_bend_from_where_the_feature_sits() {
     );
     let boxes = body_boxes(&mut s);
     assert_eq!(boxes.len(), 2, "{boxes:?}");
-    let copy = boxes.iter().find(|b| (centre(b)[0] - 40.0).abs() > 1.0).map(|b| centre(b));
+    let copy = boxes.iter().find(|b| (centre(b)[0] - 40.0).abs() > 1.0).map(centre);
     assert!(
         copy.is_some_and(|p| (p[0] - 100.0).abs() < 1e-4 && (p[1] - 20.0).abs() < 1e-4 && (p[2] - 1.0).abs() < 1e-4),
         "the copy is at {copy:?}, want (100, 20, 1); all {boxes:?}"
@@ -1847,7 +1847,7 @@ fn path_pattern_of_a_feature_follows_a_bend_from_where_the_feature_sits() {
     }
     s.refresh();
     let kept = body_boxes(&mut s);
-    let again = kept.iter().find(|b| (centre(b)[0] - 40.0).abs() > 1.0).map(|b| centre(b));
+    let again = kept.iter().find(|b| (centre(b)[0] - 40.0).abs() > 1.0).map(centre);
     assert!(again.is_some_and(|p| (p[0] - 100.0).abs() < 1e-4 && (p[1] - 20.0).abs() < 1e-4), "a pattern saved earlier leaves the bend: {again:?}");
 
     let mut arc = Session::default();
@@ -1866,7 +1866,7 @@ fn path_pattern_of_a_feature_follows_a_bend_from_where_the_feature_sits() {
     );
     let on_arc = [60.0 + 20.0 * 0.5f64.sin(), 20.0 - 20.0 * 0.5f64.cos(), 1.0];
     let boxes = body_boxes(&mut arc);
-    let copy = boxes.iter().find(|b| (centre(b)[0] - 20.0).abs() > 1.0).map(|b| centre(b));
+    let copy = boxes.iter().find(|b| (centre(b)[0] - 20.0).abs() > 1.0).map(centre);
     assert!(
         copy.is_some_and(|p| (0..3).all(|i| (p[i] - on_arc[i]).abs() < 1e-4)),
         "the copy is at {copy:?}, want {on_arc:?} on the arc; all {boxes:?}"
