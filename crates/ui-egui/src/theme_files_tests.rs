@@ -131,7 +131,7 @@ fn reserved_options_are_app_owned_and_ordered_with_their_children() {
     );
     assert_eq!(
         ordered_options(&file).iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
-        ["opacity", "blur", "tab_colours", "tab_fade_ms", "custom_first", "custom_child"]
+        ["accent", "opacity", "blur", "tab_colours", "tab_fade_ms", "custom_first", "custom_child"]
     );
     let child = from_value(&option_theme(
         json!([
@@ -142,7 +142,7 @@ fn reserved_options_are_app_owned_and_ordered_with_their_children() {
         json!([]),
     ))
     .unwrap();
-    assert_eq!(ordered_options(&child).iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), ["tab_colours", "child", "other"]);
+    assert_eq!(ordered_options(&child).iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), ["accent", "tab_colours", "child", "other"]);
 }
 
 #[test]
@@ -190,14 +190,16 @@ fn original_shipped_themes_keep_the_original_resolver_output_and_serialization()
         assert!(theme.tabs.is_empty(), "{}", theme.id);
         let gruvbox = matches!(theme.id.as_str(), "gruvbox-dark" | "gruvbox-light");
         assert!(!theme.needs_newer());
-        assert_eq!(!theme.options.is_empty(), gruvbox);
+        assert_eq!(theme.options.iter().any(|o| o.id != "accent"), gruvbox);
         assert_eq!(!theme.overlays.is_empty(), gruvbox);
         assert_eq!(resolve(theme), resolve_base(theme), "{}", theme.id);
         assert_eq!(resolve_with(theme, &BTreeMap::from([("opacity".into(), OptionValue::Num(40.0))])), resolve_base(theme), "{}", theme.id);
         let stored = serde_json::to_value(theme).unwrap();
-        assert!(stored.get("requires").is_none(), "{}", theme.id);
+        let uses_accent = theme.accent_off || theme.options.iter().any(|o| matches!(o.kind, crate::theme_files::OptionKind::Accent(_)));
+        assert_eq!(stored.get("requires").is_none(), !uses_accent, "{}", theme.id);
         for key in ["options", "overlays"] {
-            assert_eq!(stored.get(key).is_some(), gruvbox, "{}: {key}", theme.id);
+            let expected = gruvbox || (key == "options" && uses_accent && !theme.options.is_empty());
+            assert_eq!(stored.get(key).is_some(), expected, "{}: {key}", theme.id);
         }
     }
 }
@@ -210,7 +212,7 @@ fn shipped_theme_defaults_and_definition_roundtrips_preserve_all_tables() {
         assert!(!theme.needs_newer(), "{}", theme.id);
         let (defaults, notices) = effective_values(theme, &BTreeMap::new());
         assert!(notices.is_empty(), "{}", theme.id);
-        assert_eq!(defaults.len(), theme.options.len(), "{}: every declaration is valid", theme.id);
+        assert_eq!(defaults.len(), ordered_options(theme).len(), "{}: every declaration is valid", theme.id);
         assert_eq!(resolve_with(theme, &defaults), resolve(theme), "{}", theme.id);
         let stored = serde_json::to_value(theme).unwrap();
         assert_eq!(stored.get("requires").is_none(), theme.requires == 1, "{}", theme.id);
@@ -412,7 +414,7 @@ fn onyx_defaults_offer_broad_subtle_blur_and_independent_material_choices() {
     let file = find("onyx", &[]).unwrap();
     assert_eq!(file.base, Base::Dark);
     assert!(!file.needs_newer());
-    assert_eq!(file.options.len(), 8, "seven controls plus the Fade child");
+    assert_eq!(file.options.len(), 7, "six controls plus the Fade child");
     assert_eq!(builtin().last().map(|theme| theme.id.as_str()), Some("onyx"), "existing picker order is retained");
     let (values, notices) = effective_values(file, &BTreeMap::new());
     assert!(notices.is_empty());
@@ -423,12 +425,11 @@ fn onyx_defaults_offer_broad_subtle_blur_and_independent_material_choices() {
     assert_eq!(values["contrast"], OptionValue::Choice("soft".into()));
     assert_eq!(values["brightness"], OptionValue::Num(100.0));
     assert!(file.options.iter().all(|option| option.id != "edge_finish"));
-    assert_eq!(export_file(file)["requires"], 2);
-    assert_eq!(values["accent"], OptionValue::Choice("slate".into()));
-    assert_eq!(values["foreground_colours"], OptionValue::Choice("vibrant".into()));
+    assert_eq!(export_file(file)["requires"], 3);
+    assert_eq!(values["accent"], OptionValue::Num(0.0));
     assert_eq!(
         ordered_options(file).iter().map(|o| o.id.as_str()).collect::<Vec<_>>(),
-        ["opacity", "blur", "tab_colours", "tab_fade_ms", "accent", "contrast", "brightness", "foreground_colours"]
+        ["accent", "opacity", "blur", "tab_colours", "tab_fade_ms", "contrast", "brightness"]
     );
     let opacity = file.options.iter().find(|o| o.id == "opacity").unwrap();
     let OptionKind::Range { min, max, .. } = &opacity.kind else { panic!("opacity must be a range") };
@@ -470,7 +471,14 @@ fn onyx_options_compose_and_keep_small_text_readable() {
                 for tabs in [false, true] {
                     let values = BTreeMap::from([
                         ("contrast".into(), OptionValue::Choice(contrast.into())),
-                        ("accent".into(), OptionValue::Choice(accent.into())),
+                        (
+                            "accent".into(),
+                            OptionValue::Num(match accent {
+                                "silver" => 4.0,
+                                "sage" => 5.0,
+                                _ => 3.0,
+                            }),
+                        ),
                         ("opacity".into(), OptionValue::Num(opacity)),
                         ("tab_colours".into(), OptionValue::Bool(tabs)),
                     ]);
@@ -491,7 +499,11 @@ fn onyx_options_compose_and_keep_small_text_readable() {
                     assert_eq!((base.axis_x, base.axis_y, base.axis_z), (ordinary.axis_x, ordinary.axis_y, ordinary.axis_z));
                     assert_eq!(
                         export_icon_palette(resolve_icon_palette(file, &values))["solid"][2],
-                        "#4da7ff",
+                        match accent {
+                            "silver" => "#b7bdc2",
+                            "sage" => "#aabcae",
+                            _ => "#4da7ff",
+                        },
                         "foreground glyphs retain the default Vibrant palette"
                     );
                     if contrast == "defined" {
@@ -579,7 +591,8 @@ fn surface_brightness_is_explicit_continuous_and_precedes_opacity_protection() {
     assert!(dark.viewport_top.r() < middle.viewport_top.r() && middle.viewport_top.r() < bright.viewport_top.r());
     assert!(dark.panel.r() < middle.panel.r() && middle.panel.r() < bright.panel.r());
     assert_eq!((dark.panel.a(), bright.panel.a()), (middle.panel.a(), middle.panel.a()));
-    assert_eq!((dark.text, dark.axis_x, dark.selected_bg), (bright.text, bright.axis_x, bright.selected_bg));
+    // The selected tint is the accent mixed into the surface, so it follows the surface's brightness.
+    assert_eq!((dark.text, dark.axis_x), (bright.text, bright.axis_x));
     for brightness in [60.0, 120.0] {
         let translucent = resolve_for_tab(file, &values(brightness, 60.0), Some("SHEET METAL"));
         for background in [Color32::BLACK, Color32::WHITE] {
@@ -920,3 +933,27 @@ const ORIGINAL_BUILTIN_IDS: &[&str] = &[
     "clay-dark",
     "cga",
 ];
+
+#[test]
+fn shipped_themes_keep_menu_separators_visible_on_dialog_body() {
+    crate::test_support::host_data();
+    let check = |label: &str, t: &Tokens| {
+        let stroke = crate::ui_kit::Menu::separator_stroke(t);
+        let visible = solidcraft_theme::composite(stroke.color, t.dialog_body);
+        assert!(
+            stroke.width > 0.0 && solidcraft_theme::contrast_ratio(visible, t.dialog_body) >= crate::ui_kit::Menu::SEPARATOR_MIN_CONTRAST,
+            "{label}: {stroke:?} on {:?}",
+            t.dialog_body
+        );
+    };
+    check("light", &Tokens::light());
+    check("dark", &Tokens::dark());
+    for file in builtin() {
+        let gruvbox = matches!(file.id.as_str(), "gruvbox-dark" | "gruvbox-light");
+        let contrasts: &[&str] = if gruvbox { &["soft", "standard", "hard"] } else { &["standard"] };
+        for contrast in contrasts {
+            let options = if gruvbox { BTreeMap::from([("contrast".into(), OptionValue::Choice((*contrast).into()))]) } else { BTreeMap::new() };
+            check(&format!("{} ({contrast})", file.id), &resolve_with(file, &options));
+        }
+    }
+}

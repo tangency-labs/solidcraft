@@ -2,7 +2,7 @@
 //! Colours are linear sRGB; intensity is relative radiance, not watts or illuminance.
 //! Visibility is supplied separately for every light by the ray-tracing consumer.
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
 
 use solidcraft_viewport::surface::{OpaqueSurface, unit_direction};

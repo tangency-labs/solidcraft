@@ -26,6 +26,7 @@ use solidcore::topology::Brep;
 use solidcore::{Result as SolidResult, SolidError};
 
 use crate::{Case, CaseContext, HarnessError, Output, Rng, UnitDiff};
+use solidcore::math::det;
 
 /// The runner of `CreatePlanarSectionCurves` and `SmApiIntersectBrepWithPlane`.
 pub struct Runner;
@@ -393,15 +394,13 @@ fn forced_record(
             for drop in &drops {
                 put_curve(k, &mut forced, Some(drop));
                 put_nurb(&mut forced, drop);
-                match surface.lift_curve_with_context(
+                match surface.lift_curve(
                     k,
                     &uv_domain,
                     drop,
                     &drop.natural_interval(),
                     face_tol / 3.0,
                     true,
-                    &mut services,
-                    handle,
                 ) {
                     Ok(lifted) => {
                         forced.extend([0., lifted.max_approx_dev]);
@@ -474,7 +473,7 @@ impl UnitDiff for Runner {
 
     fn run_rust(&self, case: &Case) -> Result<Output, HarnessError> {
         let i: Inputs = case.parse()?;
-        let mut k = Kernel::default();
+        let mut k = crate::runner_kernel();
         let mut b = match build(&mut k, &i)? {
             Ok(b) => b,
             Err(e) => {
@@ -569,7 +568,7 @@ impl UnitDiff for Runner {
 
     fn generate(&self, rng: &mut Rng) -> Option<Value> {
         let mut i = Inputs::default();
-        let scale = 10f64.powi(rng.range_i64(-2, 2) as i32);
+        let scale = det::powi(10f64, rng.range_i64(-2, 2) as i32);
         if rng.below(3) == 0 {
             let file = FILES.get(rng.below(FILES.len() as u64) as usize)?;
             i.body = Body::File {
@@ -625,7 +624,7 @@ impl UnitDiff for Runner {
             i.tol = Some(if rng.chance(0.1) {
                 0.0
             } else {
-                10f64.powi(rng.range_i64(-8, -3) as i32)
+                det::powi(10f64, rng.range_i64(-8, -3) as i32)
             });
         }
         if rng.chance(0.2) {
@@ -667,6 +666,7 @@ mod section_certificate {
     use solidcore::geom::vector2d::Point2;
     use solidcore::math::Point3;
     use solidcore::nurbs::certificate::{node_on, span_bound, Node, RailSpans};
+    use solidcore::query::distance_bound::BezierPatches;
     use solidcore::nurbs::math::NOW;
     use solidcore::topology::brep::planar_section::face_planar_section_curves;
     use solidcore::topology::face::p2 as face2;
@@ -864,10 +864,11 @@ mod section_certificate {
                 prev = Node { t, uv };
             }
             worst = 0.0_f64;
+            let patches = BezierPatches::of(k, &s).map_err(|e| e.to_string())?;
             for (a, b) in segments {
                 let qa = c.evaluate_point(k, a.t).map_err(|e| e.to_string())?;
                 let spans = RailSpans::about(&nurb, qa).map_err(|e| e.to_string())?;
-                let bound = span_bound(k, &s, c, &spans, qa, a, b, tol).map_err(|e| e.to_string())?;
+                let bound = span_bound(k, &s, &patches, c, &spans, qa, a, b, tol).map_err(|e| e.to_string())?;
                 worst = worst.max(bound);
             }
             if worst < tol {
@@ -887,7 +888,7 @@ mod section_certificate {
         for (name, count) in MOVED {
             let case = cases.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("case {name}"));
             let i: Inputs = case.parse().unwrap();
-            let mut k = Kernel::default();
+            let mut k = crate::runner_kernel();
             let mut b = build(&mut k, &i).unwrap().unwrap();
             assert!(i.translate.is_none() && i.plane_walk.is_none(), "{name}: not covered");
             println!(

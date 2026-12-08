@@ -1,4 +1,5 @@
 use super::*;
+use solidcraft_derive::json;
 fn subject() -> Session {
     let mut s = Session::default();
     s.execute("solid.box", &json!({"length":20,"width":15,"height":10,"body_name":"Subject"})).unwrap();
@@ -145,7 +146,7 @@ fn resource_availability_and_original_previews_are_bounded_and_nonmutating() {
     assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
     assert_eq!(preview["sha256"], json!(solidcraft_doc::render_resources::HdrId::of(&bytes)));
     assert_eq!(preview["fidelity"], "authored_base_color_source_map_not_a_render");
-    for id in ["../SURF-001", "HDR-001", "MAT-001", "SURF-999"] {
+    for id in ["../SURF-001", "HDR-999", "MAT-001", "SURF-999"] {
         assert!(s.execute("render.library.preview", &json!({"id":id})).is_err());
     }
     let targets = s.execute("render.library.targets", &json!({"query":"Subject"})).unwrap();
@@ -395,7 +396,7 @@ fn cpu_native_studio_cold_capture_matches_typed_source_every_prefix_and_raw_mast
     for id in ["NATIVE-STUDIO-001", "NATIVE-STUDIO-004", "RIG-020"] {
         let mut s = Session::default();
         s.execute("solid.box", &json!({"length":20,"width":15,"height":10,"body_name":"Subject"})).unwrap();
-        let camera = solidcraft_viewport::Camera { target: solidcore_record::Vec3::new(10.0, 7.5, 5.0), distance: 35.0, ..Default::default() };
+        let camera = solidcraft_viewport::Camera { target: cad_values::Vec3::new(10.0, 7.5, 5.0), distance: 35.0, ..Default::default() };
         s.execute("render.settings.set",&json!({"name":"Shot","set":{"width":8,"height":8,"camera":camera,"job":{"method":"cpu_raytrace","options":{"progressive":{"samples_per_pixel":3,"seed":47},"area_samples":1,"seed":731,"output":{"linear_exr":true}}}}})).unwrap();
         s.execute("render.library.environment.apply", &json!({"id":"HDR-001","name":"Shot","samples":1})).unwrap();
         if id == "RIG-020" {

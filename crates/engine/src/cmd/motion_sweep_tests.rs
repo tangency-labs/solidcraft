@@ -4,8 +4,9 @@
 //! `joint.find_limits` against the same stops met both ways, a slider, the four-bar's toggles
 //! and the Hinge Assembly sample.
 
-use serde_json::{Value, json};
-use solidcore_record::Vec3;
+use cad_values::Vec3;
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
 use super::{four_bar, meet, occ, part, pin, run};
@@ -231,6 +232,51 @@ fn an_excluded_pair_is_not_checked_and_pairs_name_their_place() {
             assert_eq!(part["path_ids"].as_array().map(Vec::len), Some(1), "{by}");
         }
     }
+}
+
+/// Places a 1 mm cube 65 × 65 times, well clear of the parts under test: 4225 placements, more
+/// than the 4096 a contact sweep or route check may walk.
+fn place_many_pegs(s: &mut Session) {
+    run(s, "component.activate", json!({"component": "root"}));
+    run(s, "component.create", json!({"name": "Peg", "grounded": true}));
+    run(s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [500, 500, 0]}));
+    run(s, "component.activate", json!({"component": "root"}));
+    run(
+        s,
+        "solid.pattern.rectangular",
+        json!({"components": ["Peg"], "dir1": [1, 0, 0], "count1": 65, "spacing1": 2, "dir2": [0, 1, 0], "count2": 65, "spacing2": 2}),
+    );
+    assert!(s.doc.occurrences.len() > 4096, "{} placements", s.doc.occurrences.len());
+}
+
+/// A sweep of the parts it is given counts only those parts and the way down to them against
+/// its placement budget, not every placement of the design: a design placing a part 4225
+/// times elsewhere refused a sweep of two listed parts (#27045). A sweep of every part still
+/// meets the budget and is refused.
+#[test]
+fn a_sweep_of_listed_parts_is_not_refused_for_the_designs_other_placements() {
+    let mut s = door();
+    place_many_pegs(&mut s);
+    let r = run(&mut s, "joint.sweep", json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": ["Door", "Block"]}));
+    assert!(by_parts(&r["stopped_by"], "Door:1", "Block:1"), "{r}");
+    let e = s.execute("joint.sweep", &json!({"joint": "Hinge", "from": 0, "to": 90})).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("placement budget"), "{e}");
+}
+
+/// A listed part inside a subassembly that is not listed is still checked: the sweep walks the
+/// way down to it while the design's other placements stay out of its budget (#27045). The stop
+/// sits where the block does, so the door meets it.
+#[test]
+fn a_sweep_finds_a_listed_part_inside_an_unlisted_subassembly() {
+    let mut s = door();
+    place_many_pegs(&mut s);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Frame"}));
+    run(&mut s, "component.create", json!({"name": "Stop", "parent": "Frame"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 50, "corner": [60, 30, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let r = run(&mut s, "joint.sweep", json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": ["Door", "Stop"]}));
+    assert!(by_parts(&r["stopped_by"], "Door:1", "Stop:1"), "{r}");
 }
 
 /// A contact drive past its sample budget fails, as it always has, unless the call asks it to
@@ -569,4 +615,82 @@ fn find_limits_refuses_what_it_cannot_do() {
     }
     run(&mut s, "joint.as_built", json!({"type": "rigid", "a": "Block", "b": "Door", "name": "Lock"}));
     assert!(s.execute("joint.find_limits", &json!({"joint": "Lock"})).is_err(), "a rigid joint does not move");
+}
+
+#[test]
+fn joint_sweep_apply_preserves_expr_baselines_prunes_pending_moves_and_restores() {
+    let mut s = Session::default();
+    block(&mut s, "A", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+    block(&mut s, "B", [20.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let a = occ(&s, "A");
+    let b_occ = occ(&s, "B");
+    run(&mut s, "occurrence.ground", json!({"occurrence": a, "grounded": true}));
+    run(&mut s, "parameters.add", json!({"name": "ang0", "expression": "0 deg"}));
+    run(&mut s, "parameters.add", json!({"name": "dist0", "expression": "5 mm"}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "cylindrical", "a": {"face": [10, 5, 5]}, "b": {"face": [20, 5, 5]}, "values": ["ang0", "dist0"], "name": "Cyl"}),
+    );
+    // Queue an uncaptured move on B that will be superseded by sweeping Cyl.
+    run(&mut s, "occurrence.move", json!({"occurrence": b_occ, "translate": [0, 0, 10], "capture": false}));
+    assert!(s.pending_moves.contains_key(&b_occ));
+
+    let r = run(&mut s, "joint.sweep", json!({"joint": "Cyl", "index": 0, "from": 0, "to": 60, "apply": true}));
+    assert_eq!(r["applied"], true, "{r}");
+    assert!((s.doc.assembly.joints[0].values[0] - 60.0_f64.to_radians()).abs() < 1e-6);
+    assert!((s.doc.assembly.joints[0].values[1] - 5.0).abs() < 1e-6);
+    assert_eq!(s.doc.assembly.joints[0].exprs.value(0), None);
+    assert_eq!(s.doc.assembly.joints[0].exprs.value(1), Some("dist0"));
+    assert!(!s.pending_moves.contains_key(&b_occ));
+
+    let cp_id = run(&mut s, "component.capture_position", json!({}))["feature"].as_u64().unwrap();
+    assert_eq!(s.doc.assembly.joints[0].base_values, Some(vec![0.0, 5.0]));
+    assert_eq!(s.doc.assembly.joints[0].base_exprs, vec![Some("ang0".to_string()), Some("dist0".to_string())]);
+
+    run(&mut s, "timeline.suppress", json!({"feature": cp_id, "suppressed": true}));
+    assert!(s.doc.assembly.joints[0].values[0].abs() < 1e-9);
+    assert_eq!(s.doc.assembly.joints[0].exprs.value(0), Some("ang0"));
+    assert_eq!(s.doc.assembly.joints[0].exprs.value(1), Some("dist0"));
+
+    run(&mut s, "timeline.suppress", json!({"feature": cp_id, "suppressed": false}));
+    assert!((s.doc.assembly.joints[0].values[0] - 60.0_f64.to_radians()).abs() < 1e-6);
+    let idx = s.doc.feature_index(cp_id).unwrap();
+    run(&mut s, "timeline.rollback", json!({"position": idx}));
+    assert_eq!(s.doc.assembly.joints[0].exprs.value(0), Some("ang0"));
+    run(&mut s, "timeline.roll_to", json!({}));
+    run(&mut s, "timeline.delete", json!({"feature": cp_id}));
+    assert_eq!(s.doc.assembly.joints[0].base_values, None);
+    assert!(s.doc.assembly.joints[0].values[0].abs() < 1e-9);
+    assert_eq!(s.doc.assembly.joints[0].exprs.value(0), Some("ang0"));
+    assert_eq!(s.doc.assembly.joints[0].exprs.value(1), Some("dist0"));
+}
+
+#[test]
+fn joint_sweep_same_value_after_cp1_creates_cp2_and_prevents_expr_resurrection() {
+    let mut s = Session::default();
+    block(&mut s, "A", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+    block(&mut s, "B", [20.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let a = occ(&s, "A");
+    run(&mut s, "occurrence.ground", json!({"occurrence": a, "grounded": true}));
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "5 mm"}));
+    run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [10, 5, 5]}, "b": {"face": [20, 5, 5]}, "values": ["gap"], "name": "Rail"}));
+    let _cp1 = run(&mut s, "component.capture_position", json!({}))["feature"].as_u64().unwrap();
+
+    // Sweeping from 5 to 5 with apply: true clears "gap" at the same numeric value.
+    let r = run(&mut s, "joint.sweep", json!({"joint": "Rail", "from": 5, "to": 5, "apply": true}));
+    assert_eq!(r["applied"], true, "{r}");
+    assert!((s.doc.assembly.joints[0].values[0] - 5.0).abs() < 1e-6);
+    assert_eq!(s.doc.assembly.joints[0].exprs.value(0), None);
+
+    let cp2 = run(&mut s, "component.capture_position", json!({}))["feature"].as_u64().unwrap();
+    run(&mut s, "parameters.change", json!({"name": "gap", "expression": "20 mm"}));
+    assert!((s.doc.assembly.joints[0].values[0] - 5.0).abs() < 1e-6);
+    assert_eq!(s.doc.assembly.joints[0].exprs.value(0), None);
+
+    run(&mut s, "timeline.suppress", json!({"feature": cp2, "suppressed": true}));
+    assert_eq!(s.doc.assembly.joints[0].exprs.value(0), Some("gap"));
+    assert!((s.doc.assembly.joints[0].values[0] - 20.0).abs() < 1e-6);
 }

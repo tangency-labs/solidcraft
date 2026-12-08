@@ -5,7 +5,7 @@
 //! with their paper, Brettel on white and its own anchors.
 //!
 //! When a token edit breaks a mode here, adjust its measured variant. Shared icon accents live
-//! in `crates/look/icons/design/palette.toml`; `crates/theme/src/palettes.rs` holds the primary
+//! in `crates/color/inputs/palette.toml`; `crates/theme/src/palettes.rs` holds the primary
 //! strokes the UI tokens share with them (`icon_strokes`, held equal by an icon test) and owns the remaining UI-only colour-vision adjustments.
 
 use std::collections::BTreeSet;
@@ -264,6 +264,7 @@ fn groups(t: &Tokens) -> Vec<Group> {
                 ("sketch_lost", t.sketch_lost),
                 ("sketch_construction", t.sketch_construction),
                 ("sketch_centerline", t.sketch_centerline),
+                ("sketch_group", t.sketch_group),
                 ("preview_sketch", t.preview_sketch),
             ],
             &[("viewport_top", t.viewport_top), ("viewport_bottom", t.viewport_bottom)],
@@ -336,6 +337,12 @@ fn groups(t: &Tokens) -> Vec<Group> {
         group("UI text", &[("error", t.error), ("warning", t.warning), ("text", t.text)], &[("panel", t.panel)]),
         // Every axis drawn: origin, view triad, navigator, Move gizmo… (one set, #976).
         group("axes", &[("axis_x", t.axis_x), ("axis_y", t.axis_y), ("axis_z", t.axis_z)], &[("viewport_top", t.viewport_top)]),
+        // The Properties window's principal axes, also labelled (#24488).
+        group(
+            "principal axes",
+            &[("principal_axis_1", t.principal_axis_1), ("principal_axis_2", t.principal_axis_2), ("principal_axis_3", t.principal_axis_3)],
+            &[("viewport_top", t.viewport_top)],
+        ),
         group(
             "assembly Move",
             &[("joint_manipulator", t.joint_manipulator), ("joint_axis", t.joint_axis)],
@@ -467,11 +474,30 @@ fn groups(t: &Tokens) -> Vec<Group> {
     out.push(group("preferences note", &[("pref_note", t.pref_note)], &[("pref_note_fill", t.pref_note_fill)]));
     out.push(group("preferences success", &[("pref_ok", t.pref_ok)], &[("pref_ok_fill", t.pref_ok_fill)]));
     out.push(group("preferences accent ink", &[("pref_on_accent", t.pref_on_accent)], &[("form_primary", t.form_primary)]));
+    // Each kind of drawing line (#18989) and the ink, on a white and a dark sheet: one set for every eye, so no
+    // mode changes them (`each_kind_of_sheet_line_reads_on_its_paper` in the theme crate).
+    for (name, paper, ink, lines) in [
+        ("white sheet lines", ("paper_white", t.paper_white), ("paper_ink", t.paper_ink), ("paper_lines", t.paper_lines)),
+        ("dark sheet lines", ("paper_dark", t.paper_dark), ("paper_dark_ink", t.paper_dark_ink), ("paper_dark_lines", t.paper_dark_lines)),
+    ] {
+        let kinds = sheet_line_names(lines.0);
+        let mut members: Vec<(&'static str, Color32)> = kinds.iter().zip(lines.1).map(|(n, c)| (*n, c)).collect();
+        members.push(ink);
+        out.push(group(name, &members, &[paper]));
+    }
     // The removed part of a cut preview is translucent over the body.
     if let Some(sel) = out.iter_mut().find(|g| g.name == "selection") {
         sel.members.push(("preview_cut", over(t.preview_cut, t.body)));
     }
     out
+}
+
+/// The names of a set of sheet line colours, in `PaperLine` order (`paper_lines[0]`…).
+fn sheet_line_names(set: &'static str) -> [&'static str; 5] {
+    match set {
+        "paper_lines" => ["paper_lines[0]", "paper_lines[1]", "paper_lines[2]", "paper_lines[3]", "paper_lines[4]"],
+        _ => ["paper_dark_lines[0]", "paper_dark_lines[1]", "paper_dark_lines[2]", "paper_dark_lines[3]", "paper_dark_lines[4]"],
+    }
 }
 
 /// Measured by the shaded check in `every_mode_keeps_colours_apart_for_its_eye`.
@@ -480,14 +506,10 @@ const SHADED: [&str; 2] = ["analysis.draft", "analysis.access"];
 /// Tokens no colour vision mode needs to keep apart, and why. A new token fails
 /// `every_token_is_measured_or_carries_no_meaning` until it is in a group above or here.
 const NO_MEANING: &[(&str, &str)] = &[
-    ("paper_white", "the drawing sheet's paper on screen, a neutral surface; its lines carry the drawing"),
     ("paper_blueprint", "the drawing sheet's paper on screen, a neutral surface; its lines carry the drawing"),
     ("paper_blueprint_ink", "the drawing's one ink on a blueprint sheet; no category is told by its colour"),
     ("paper_prussian_blue", "the drawing sheet's paper on screen, a neutral surface; its lines carry the drawing"),
     ("paper_prussian_blue_ink", "the drawing's one ink on a Prussian blue sheet; no category is told by its colour"),
-    ("paper_dark", "the drawing sheet's paper on screen, a neutral surface; its lines carry the drawing"),
-    ("paper_ink", "the drawing's one ink on a light sheet, as printed; no category is told by its colour"),
-    ("paper_dark_ink", "the drawing's one ink on a dark sheet; no category is told by its colour"),
     ("library_highlights", "user-assigned named labels, not application status; menu/tooltip name each colour and library tests guard card contrast"),
     ("figure_white", "neutral axis label and highlight ink; letters identify the axes"),
     ("figure_black", "neutral hatching and shadows; pattern and geometry carry the meaning"),
@@ -503,6 +525,7 @@ const NO_MEANING: &[(&str, &str)] = &[
     ("nav_tip_ink", "neutral tooltip text; words identify the control and value"),
     ("nav_tip_key_border", "neutral keycap outline; its key label carries the meaning"),
     ("nav_viewport", "neutral preview-stage background, not model or status colour"),
+    ("viewport_middle", "the user's own background colour halfway down the view (#9230); themes have none"),
     ("borders.primary", "structural chrome: hierarchy uses width, pattern and placement, not hue"),
     ("borders.secondary", "structural chrome: hierarchy uses width, pattern and placement, not hue"),
     ("borders.secondary_dotted", "structural chrome: hierarchy uses width, pattern and placement, not hue"),
@@ -606,6 +629,7 @@ const NO_MEANING: &[(&str, &str)] = &[
     ("dialog_label", "dense dialog field label"),
     ("selected_ink", "foreground of selected elements"),
     ("selected_bg", "background of selected elements"),
+    ("card_fill", "neutral nested card ground"),
     ("render_accent", "the Render workspace's identity colour"),
     // The window's chrome: grounds, text and borders (measured as grounds where meaning sits on them).
     ("panel_header", "chrome"),
@@ -628,6 +652,8 @@ const NO_MEANING: &[(&str, &str)] = &[
     ("sel_edge_rim", "selection highlight"),
     ("hover_edge", "hover highlight"),
     ("hover_edge_halo", "hover highlight"),
+    ("hover_edge_lit", "hover highlight"),
+    ("hover_feature_edge", "hover highlight"),
     ("sel_profile", "selection highlight"),
     ("sel_profile_edge", "selection highlight"),
     ("hover_profile", "hover highlight"),
@@ -1048,13 +1074,56 @@ fn shipped_themes_draw_dimensions_in_their_own_readable_colour() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// Why a sketch group's curves in `sketch_group` would not stand apart in `t`: too little contrast
+/// on the view's ground, or too close to another kind of sketch line or to the dimensions.
+fn group_colour_faults(t: &Tokens) -> Vec<String> {
+    let mut out = Vec::new();
+    for (ground, g) in [("viewport_top", t.viewport_top), ("viewport_bottom", t.viewport_bottom)] {
+        let c = solidcraft_theme::contrast_ratio(t.sketch_group, g);
+        if c < 3.0 {
+            out.push(format!("sketch_group on {ground}: contrast {c:.2}"));
+        }
+    }
+    for (other, o) in [
+        ("sketch", t.sketch),
+        ("sketch_fixed", t.sketch_fixed),
+        ("sketch_locked", t.sketch_locked),
+        ("sketch_conflict", t.sketch_conflict),
+        ("sketch_projected", t.sketch_projected),
+        ("sketch_lost", t.sketch_lost),
+        ("sketch_construction", t.sketch_construction),
+        ("sketch_centerline", t.sketch_centerline),
+        ("dimension", t.dimension),
+    ] {
+        let d = normal(rgb(t.sketch_group), rgb(o));
+        if d < FLOOR {
+            out.push(format!("sketch_group vs {other}: {d:.1}"));
+        }
+    }
+    out
+}
+
+/// A group's curves (#4069) keep a colour of their own in every shipped theme.
+#[test]
+fn shipped_themes_draw_group_curves_in_their_own_readable_colour() {
+    crate::test_support::host_data();
+    use crate::test_support::is_two_colour;
+    use crate::theme_files::{builtin, resolve};
+    let themes = [("light", Tokens::light()), ("dark", Tokens::dark())]
+        .into_iter()
+        .map(|(id, t)| (id.to_string(), t))
+        .chain(builtin().iter().filter(|f| !is_two_colour(&f.id)).map(|f| (f.id.clone(), resolve(f))));
+    let failures: Vec<String> = themes.flat_map(|(id, t)| group_colour_faults(&t).into_iter().map(move |f| format!("{id}: {f}"))).collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 #[test]
 fn onyx_keeps_gold_dimensions_distinct_from_grey_construction_lines() {
     crate::test_support::host_data();
     use crate::theme_files::{OptionValue, builtin, resolve_with};
     let onyx = builtin().iter().find(|theme| theme.id == "onyx").unwrap();
-    for (foreground, gold, driven) in [("muted", [199, 178, 139], [165, 148, 116]), ("vibrant", [255, 209, 102], [255, 177, 102])] {
-        let values = std::collections::BTreeMap::from([("foreground_colours".into(), OptionValue::Choice(foreground.into()))]);
+    for (foreground, gold, driven) in [("vibrant", [255, 209, 102], [255, 177, 102])] {
+        let values = std::collections::BTreeMap::<String, OptionValue>::new();
         let t = resolve_with(onyx, &values);
         assert_eq!(rgb(t.dimension), gold, "{foreground}: retain authored dimensions");
         assert_eq!(rgb(t.dimension_driven), driven, "{foreground}: retain authored driven dimensions");

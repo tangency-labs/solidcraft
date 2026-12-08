@@ -52,6 +52,10 @@ fn opened_boxes(size: [f64; 3], corners: &[[f64; 3]], programs: &str, prepare: i
     let mut h = Harness::new();
     prepare(&mut h);
     h.app.open_path_async(&path);
+    // The file's import options come first, and leave the up axis to the offer (`import_options`).
+    h.frames(2);
+    assert!(h.app.import_options.is_some(), "a STEP file opened from the window asks its options");
+    h.step(&json!({"key": "Enter"})).unwrap();
     h.settle();
     h
 }
@@ -179,7 +183,7 @@ fn old_preferences_files_still_load() {
     assert!(empty.offer_stand_up);
 }
 
-type V3 = solidcore_record::Vec3;
+type V3 = cad_values::Vec3;
 
 /// A stood-up SolidWorks file (its component still the active one), a sketch started by
 /// `start`, a rectangle far from the part at x 200..220, y 0..10 on it, extruded 15 mm: the

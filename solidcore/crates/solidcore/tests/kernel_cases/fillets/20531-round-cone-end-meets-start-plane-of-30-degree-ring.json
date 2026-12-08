@@ -1,0 +1,214 @@
+{
+  "area": "fillets",
+  "bodies": {
+    "b3": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [],
+      "op": "revolve",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "angle": 0.5235987755982988,
+        "cap": true,
+        "direction": [
+          1.0,
+          0.0,
+          0.0
+        ],
+        "origin": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "profile": [
+          {
+            "line": {
+              "end": [
+                0.0,
+                100.0,
+                0.0
+              ],
+              "start": [
+                -4.0,
+                104.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                40.0,
+                100.0,
+                0.0
+              ],
+              "start": [
+                0.0,
+                100.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                40.0,
+                104.0,
+                0.0
+              ],
+              "start": [
+                40.0,
+                100.0,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -4.0,
+                104.0,
+                0.0
+              ],
+              "start": [
+                40.0,
+                104.0,
+                0.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b3"
+      ],
+      "op": "copy",
+      "outputs": [
+        "b4"
+      ],
+      "params": {}
+    },
+    {
+      "inputs": [
+        "b4"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b5"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b5"
+      ],
+      "op": "blend_dropping",
+      "outputs": [
+        "b6"
+      ],
+      "params": {
+        "edges": {
+          "kind": "edge",
+          "picked": [
+            {
+              "at": [
+                [
+                  -4.0,
+                  104.0,
+                  0.0
+                ],
+                [
+                  8.881784197001252e-16,
+                  100.0,
+                  0.0
+                ]
+              ],
+              "index": 10
+            }
+          ],
+          "points": [
+            [
+              -1.9999999999999996,
+              102.0,
+              0.0
+            ]
+          ],
+          "tolerance": 3.5162068222523106
+        },
+        "kind": "round",
+        "sizes": [
+          2.0
+        ],
+        "turn": "auto"
+      }
+    }
+  ],
+  "case": "20531-round-cone-end-meets-start-plane-of-30-degree-ring",
+  "expected": {
+    "body_count": 1,
+    "faces": 7,
+    "method": "Ring by Pappus: the profile's first moment about the x axis, 40 (104^2 - 100^2)/2 + 8 (100 + 104 + 104)/3 = 17141.333333, times 30 degrees: 8975.181145. The round removes the material no ball r 2 inside it reaches: the balls' centres run on the spine z = 2, x = k - sqrt(y^2 + 4), k = 100 + 2 sqrt 2 (2 from the plane, on the offset cone); the round is extended along it and trimmed by the cylinders rho = 100 and 104. A point of the material is removed iff its foot on the plane z = 2 is past the spine (x < k - sqrt(y^2 + 4)), its foot on the offset cone lies below z = 2 (x > rho + k - 4 rho / z), and it is more than 2 from the spine; for each (y, z) that is an interval in x, whose length (its near end where the line meets the balls, min over t of x_c(t) - sqrt(4 - (y - t)^2 - (z - 2)^2), by golden section) is integrated over z in [0, 2] and y over 100 <= rho <= 104 by 8-point Gauss-Legendre (128 to 1024 z panels: converged to 1e-6): 4.7530592 (the straight-prism estimate (1 - pi/4) 2^2 4 sqrt 2 is 4.856; the cone's turn takes 0.103 off). The far end is 30 degrees away, beyond the round's reach. V = 8970.428086. Faces: the inner and outer cylinders, the cone, the plane x = 40, the start and end planes and the round = 7. Tolerance 1e-3 mm3 absolute: the quadrature's error is under 1e-5.",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#20531"
+    ],
+    "tolerance": {
+      "abs_mm": 0.001
+    },
+    "volume_mm3": 8970.428086255639,
+    "what": "a ring segment, the profile (0, 100) (-4, 104) (40, 104) (40, 100) on XY revolved 30 degrees about the x axis (a 45 degree cone end, x + rho = 100), its edge where the cone meets the revolve's start plane z = 0 (a straight generator) rounded r 2. 0.45 built it without an error but left a body that could not be measured ('the definition of face 6 does not certify its net')"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "outcome": {
+    "ran": true,
+    "raw_counts": {
+      "edges": 15,
+      "faces": 7,
+      "vertices": 10
+    }
+  },
+  "records": "20531-round-cone-end-meets-start-plane-of-30-degree-ring.bodies.json.gz",
+  "result": [
+    {
+      "body": "Body1",
+      "made": "b6"
+    }
+  ],
+  "rig": {
+    "error": null,
+    "known_failing": null,
+    "measured": {
+      "area_mm2": 5334.9718407091705,
+      "body_count": 1,
+      "edges": 15,
+      "faces": 7,
+      "vertices": 10,
+      "volume_mm3": 8970.428086360305
+    },
+    "refused_with": null,
+    "status": "pass"
+  },
+  "sources": [
+    "tangency-labs/solidcraft#20531"
+  ],
+  "traced_ops": [
+    "revolve",
+    "copy",
+    "tagged",
+    "blend_dropping"
+  ],
+  "ungraded": [],
+  "what": "a ring segment, the profile (0, 100) (-4, 104) (40, 104) (40, 100) on XY revolved 30 degrees about the x axis (a 45 degree cone end, x + rho = 100), its edge where the cone meets the revolve's start plane z = 0 (a straight generator) rounded r 2. 0.45 built it without an error but left a body that could not be measured ('the definition of face 6 does not certify its net')",
+  "why_not": []
+}

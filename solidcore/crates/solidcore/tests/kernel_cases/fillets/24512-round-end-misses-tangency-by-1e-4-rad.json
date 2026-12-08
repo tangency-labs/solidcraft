@@ -1,0 +1,341 @@
+{
+  "area": "fillets",
+  "bodies": {
+    "b2": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b5": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b7": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 2.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "arc": {
+              "axis": [
+                -0.0,
+                -0.0,
+                -1.0
+              ],
+              "center": [
+                33.22572618895572,
+                40.00063893260387,
+                0.0
+              ],
+              "end": 2.263856234371638,
+              "radius": 10.000000000000023,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 1.5707963267948888
+            }
+          },
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "end": 3.141592653589793,
+              "radius": 42.0,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 0.8776364192181428
+            }
+          },
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "end": 5.4055488879614435,
+              "radius": 42.0,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 3.141592653589793
+            }
+          },
+          {
+            "arc": {
+              "axis": [
+                -0.0,
+                -0.0,
+                -1.0
+              ],
+              "center": [
+                33.22572618895575,
+                -40.00063893260387,
+                0.0
+              ],
+              "end": -1.5707963267948917,
+              "radius": 10.000000000000092,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": -2.26385623437164
+            }
+          },
+          {
+            "line": {
+              "end": [
+                60.0,
+                -30.000638932603778,
+                0.0
+              ],
+              "start": [
+                33.2257261889558,
+                -30.000638932603778,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                60.0,
+                30.000638932603778,
+                0.0
+              ],
+              "start": [
+                60.0,
+                -30.000638932603778,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                33.2257261889558,
+                30.00063893260385,
+                0.0
+              ],
+              "start": [
+                60.0,
+                30.000638932603778,
+                0.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b4"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 3.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "end": 6.283185307179586,
+              "radius": 42.0,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 0.0
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b2",
+        "b5"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b6"
+      ],
+      "params": {
+        "op": "union"
+      }
+    },
+    {
+      "inputs": [
+        "b7"
+      ],
+      "op": "copy",
+      "outputs": [
+        "b9"
+      ],
+      "params": {}
+    },
+    {
+      "inputs": [
+        "b9"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b10"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b10"
+      ],
+      "op": "blend_dropping",
+      "params": {
+        "edges": {
+          "kind": "edge",
+          "picked": [
+            {
+              "at": [
+                [
+                  26.83678478788916,
+                  32.30769230769231,
+                  2.0
+                ],
+                [
+                  33.2257261889558,
+                  30.00063893260385,
+                  2.0
+                ]
+              ],
+              "index": 8
+            },
+            {
+              "at": [
+                [
+                  60.0,
+                  30.000638932603778,
+                  2.0
+                ],
+                [
+                  33.2257261889558,
+                  30.00063893260385,
+                  2.0
+                ]
+              ],
+              "index": 6
+            }
+          ],
+          "points": [
+            [
+              29.829365360739423,
+              30.595069671545915,
+              1.9999999999999998
+            ],
+            [
+              46.6128630944779,
+              30.000638932603813,
+              2.0
+            ]
+          ],
+          "tolerance": 6.6125429364105335
+        },
+        "kind": "round",
+        "sizes": [
+          0.6,
+          0.6
+        ],
+        "turn": "auto"
+      },
+      "outputs": [
+        "b11"
+      ]
+    }
+  ],
+  "case": "24512-round-end-misses-tangency-by-1e-4-rad",
+  "expected": {
+    "body_count": 1,
+    "method": "With A = (sqrt(1104), 40), T = (42/52) A = (26.836785, 32.307692), the arc's centre is A1 = T + rot(1e-4)(A - T) = (33.225726189, 40.000638933), J = A1 - (0, 10), so the straight walls are y = +-30.000638933. Body: the frame's profile has area 6859.811725808 by Green's theorem over its lines and arcs, V0 = 2 * 6859.811725808 + 3 * pi * 42^2 = 30344.931774412. The round takes h(d) = 0.6 - sqrt(1.2 d - d^2) off at plan distance d (0 to 0.6) from the edge outside the disc x^2 + y^2 < 42^2, and ends flat at x = 60. On the arc (d = rho - 10 about A1, dA = (10 + d) dd dphi) the band is outside the disc for d < min(0.6, rho_in(phi) - 10), rho_in = -A1.e - sqrt((A1.e)^2 - (|A1|^2 - 42^2)); the contact line rho = 10.6 comes out from under the disc at phi = -112.384643 deg, on the arc (which runs from -129.709408 deg to -90 deg), so the arc's part is int H(d*(phi)) dphi over [-129.709408, -112.384643] deg plus H(0.6) over the rest, H(D) = int_0^D h(d) (10 + d) dd in closed form: 0.439157620536 (Gauss-Legendre, 8 x 80 nodes a piece; 4 x 40 agrees to 1e-13). The line carries the full section (1 - pi/4) 0.36 over 60 - 33.225726189: 2.068491000078. Removed 2.507648620614; V = 30342.424125792 mm3. A midpoint sum over (phi, d) on the arc and (x, d) on the line, 1000 x 1000 points each, agrees to 2e-6 mm3, and the same integral gives the volumes the kernel builds at 0, 1e-5, 3e-3, 1e-2 and 3e-2 rad to 1e-9.",
+    "outcome": "solid",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#24512"
+    ],
+    "tolerance": {
+      "rel": 1e-07
+    },
+    "volume_mm3": 30342.424125792,
+    "what": "Obstacle N of #24512, reduced: the cylinder R42 (z 0 to 5) and the arm 2 tall (to x = 60) on concave arcs R10, as for a tangent end with walls y = +-30, but each arc turned by 1e-4 rad about the cylinder's touch point T, so it still passes through T and misses tangency with the cylinder there by 1e-4 rad (outwards: the arc stays outside the disc). The r 0.6 round on the arm's +y top edge chain ends at T trimmed along its crease with the cylinder's wall carried on downwards, as it does at 0 and 1e-5 rad and at 3e-3 rad and over. Today it is refused, 'a face beside its edge narrows to a point ... no fillet of any size fits there': the end is still taken as a tangent end (within the 10 degree angle tolerance) and its rib fails at the hyperbola's knee."
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "records": "24512-round-end-misses-tangency-by-1e-4-rad.bodies.json.gz",
+  "result": [
+    {
+      "body": "part",
+      "made": "b11"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#24512"
+  ],
+  "ungraded": [],
+  "what": "Obstacle N of #24512, reduced: the cylinder R42 (z 0 to 5) and the arm 2 tall (to x = 60) on concave arcs R10, as for a tangent end with walls y = +-30, but each arc turned by 1e-4 rad about the cylinder's touch point T, so it still passes through T and misses tangency with the cylinder there by 1e-4 rad (outwards: the arc stays outside the disc). The r 0.6 round on the arm's +y top edge chain ends at T trimmed along its crease with the cylinder's wall carried on downwards, as it does at 0 and 1e-5 rad and at 3e-3 rad and over. Today it is refused, 'a face beside its edge narrows to a point ... no fillet of any size fits there': the end is still taken as a tangent end (within the 10 degree angle tolerance) and its rib fails at the hyperbola's knee.",
+  "why_not": []
+}

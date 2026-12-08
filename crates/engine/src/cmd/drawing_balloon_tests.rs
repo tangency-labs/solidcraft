@@ -1,4 +1,4 @@
-use serde_json::json;
+use solidcraft_derive::json;
 use solidcraft_doc::drawing::view::{View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing_view::{ViewDirection, ViewOverrides};
 use solidcraft_geom::drawing_view::NamedView;
@@ -6,6 +6,7 @@ use solidcraft_geom::table::BALLOONED;
 use solidcraft_sketch::PaperFonts;
 
 use super::*;
+use crate::drawing_scene::tests::in_the_model;
 use crate::schema::tests::conforms;
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
@@ -40,7 +41,18 @@ fn placed() -> (Session, u64, [u64; 2]) {
     let (sheet, source) = (d.sheets[0].id, d.sources[0].id);
     let kind = ViewKind::Base { source, view: ViewDirection::Named(NamedView::Front) };
     let settings = ViewOverrides { scale: Some("1:1".parse().unwrap()), ..ViewOverrides::default() };
-    d.add_views([Arc::new(View { id, sheet, kind, place: ViewPlace::At([200.0, 150.0]), settings, reference_shown_percent: 0.0, label: None })]);
+    d.add_views([Arc::new(View {
+        id,
+        sheet,
+        kind,
+        place: ViewPlace::At([200.0, 150.0]),
+        settings,
+        reference_shown_percent: 0.0,
+        centre_marks: None,
+        breaks: None,
+        label: None,
+        rotation: 0.0,
+    })]);
     d.validate().unwrap();
     s.doc_mut().put_drawing(Arc::new(d));
     (s, id, bracket)
@@ -81,6 +93,25 @@ fn a_balloon_points_at_a_placed_part_and_is_saved_by_name() {
     assert_eq!(saved(&s), one);
 }
 
+/// With `at_edge: picked` the arrow ends where the edge was picked, not on its middle, saved as a
+/// part of the edge's length (#22195); a pick by index has no point to keep and is refused.
+#[test]
+fn a_balloon_can_end_its_arrow_where_its_edge_was_picked() {
+    let (mut s, view, [_, bracket]) = placed();
+    let v = json!(ids::encode(view));
+    let reply = run(&mut s, ADD, json!({"view": v, "edge": {"point": [7.5, 0, 0], "path": [bracket]}, "at": [0, 0], "at_edge": "picked"}));
+    assert_eq!(reply["status"].as_str(), Some("ok"), "{reply}");
+    ends_at(&reply, [7.5, 0.0, 0.0]);
+    let along = reply["record"]["along"].as_f64().unwrap();
+    assert!(along > 0.0 && along < 1.0 && (along - 0.5).abs() > 0.3, "{reply}");
+    let middle = run(&mut s, ADD, json!({"view": v, "edge": {"point": [7.5, 0, 0], "path": [bracket]}, "at": [0, 0], "at_edge": "middle"}));
+    ends_at(&middle, [40.0, 0.0, 0.0]);
+    assert!(middle["record"].get("along").is_none(), "a middle saves nothing: {middle}");
+    let body = reply["record"]["edge"]["body"].as_str().unwrap().to_string();
+    let e = refused(&mut s, ADD, json!({"view": v, "edge": {"body": body, "index": 0, "path": [bracket]}, "at": [0, 0], "at_edge": "picked"}));
+    assert!(e.contains("pick the edge by a point"), "{e}");
+}
+
 /// What a balloon can't point at is refused with its reason, and the drawing is left as it was: a
 /// view the drawing doesn't have, a body of the design itself (no part), an occurrence that isn't
 /// there, a point on no edge, and a place off paper.
@@ -92,7 +123,9 @@ fn a_balloon_is_refused_what_it_cant_point_at() {
     let nowhere = ids::encode(99);
     let cases = [
         (json!({"view": nowhere, "edge": {"point": [40, 0, 0], "path": [bracket]}, "at": [0, 0]}), format!("the drawing has no view {nowhere}")),
-        (json!({"view": v, "edge": [205, 0, 0], "at": [0, 0]}), "it points at a placed part: its edge's body is placed through an occurrence".into()),
+        (json!({"view": v, "edge": [205, 0, 0], "at": [0, 0]}), "a balloon points at a part placed as a component of an assembly: an edge with no `path` is on the design's own body, so place the part as a component and give its occurrence in the edge's `path`".into()),
+        // `path` belongs inside `edge` (#19882): at the top level it is an unknown field.
+        (json!({"view": v, "edge": [40, 0, 0], "path": [bracket], "at": [0, 0]}), "unknown field `path`".into()),
         (json!({"view": v, "edge": {"point": [40, 0, 0], "path": [999]}, "at": [0, 0]}), "no edge at [40, 0, 0]".into()),
         (json!({"view": v, "edge": {"point": [40, 20, 0], "path": [bracket]}, "at": [0, 0]}), "no edge at [40, 20, 0]".into()),
         (json!({"view": v, "edge": {"point": [40, 0, 0], "path": [bracket]}, "at": [5000.001, 0]}), "its place is at most 5000 mm on paper".into()),
@@ -532,32 +565,25 @@ fn a_balloon_follows_its_row_through_the_model() {
     let balloon = add(&mut s, view, occurrence)["balloon"].as_str().unwrap().to_string();
     list(&mut s, json!({}));
     assert_eq!(read(&mut s, &balloon)["item"], json!("1"));
-    let drawing = ids::encode(s.open_drawing.unwrap());
-    let with_drawing_closed = |s: &mut Session, id: &str, p: Value| {
-        s.execute("drawing.close", &json!({})).unwrap();
-        s.execute(id, &p).unwrap();
-        s.execute("drawing.open", &json!({"drawing": drawing})).unwrap();
-    };
-
-    with_drawing_closed(&mut s, "assembly.bom.renumber", json!({"levels": "flat", "start": 7}));
+    in_the_model(&mut s, "assembly.bom.renumber", json!({"levels": "flat", "start": 7}));
     assert_eq!(read(&mut s, &balloon)["item"], json!("7"), "renumbered");
 
-    with_drawing_closed(&mut s, "occurrence.bom_type", json!({"occurrence": occurrence, "bom_type": "reference"}));
+    in_the_model(&mut s, "occurrence.bom_type", json!({"occurrence": occurrence, "bom_type": "reference"}));
     let reference = read(&mut s, &balloon);
     assert_eq!((&reference["row_status"], reference.get("item")), (&json!("reference"), None), "{reference}");
     assert!(reference["warnings"][0].as_str().is_some_and(|w| w.contains("reference")), "{reference}");
-    with_drawing_closed(&mut s, "edit.undo", json!({}));
+    in_the_model(&mut s, "edit.undo", json!({}));
     assert_eq!(read(&mut s, &balloon)["item"], json!("7"), "undone");
 
-    with_drawing_closed(&mut s, "occurrence.bom_type", json!({"occurrence": occurrence, "bom_type": "phantom"}));
+    in_the_model(&mut s, "occurrence.bom_type", json!({"occurrence": occurrence, "bom_type": "phantom"}));
     assert_eq!(read(&mut s, &balloon)["row_status"], json!("ok"), "a phantom's own bodies are a row of their own");
-    with_drawing_closed(&mut s, "edit.undo", json!({}));
+    in_the_model(&mut s, "edit.undo", json!({}));
 
-    with_drawing_closed(&mut s, "component.delete", json!({"component": component}));
+    in_the_model(&mut s, "component.delete", json!({"component": component}));
     let deleted = read(&mut s, &balloon);
     assert_eq!(deleted["row_status"], json!("not_found"), "{deleted}");
     assert_eq!(s.drawing("test").unwrap().balloons.len(), 1, "the balloon stays");
-    with_drawing_closed(&mut s, "edit.undo", json!({}));
+    in_the_model(&mut s, "edit.undo", json!({}));
     assert_eq!(read(&mut s, &balloon)["item"], json!("7"), "the part back, its number back");
 }
 
@@ -581,16 +607,9 @@ fn ballooned(s: &mut Session) -> Vec<(String, Vec<(String, u64)>)> {
 #[test]
 fn a_parts_list_counts_the_balloons_on_each_row() {
     let (mut s, view, [component, occurrence]) = placed();
-    let drawing = ids::encode(s.open_drawing.unwrap());
-    let with_drawing_closed = |s: &mut Session, id: &str, p: Value| {
-        s.execute("drawing.close", &json!({})).unwrap();
-        let reply = s.execute(id, &p).unwrap();
-        s.execute("drawing.open", &json!({"drawing": drawing})).unwrap();
-        reply
-    };
     // A 10 mm pin of its own at x = 100, below the Bracket in the list.
-    let pin = with_drawing_closed(&mut s, "component.create", json!({"name": "Pin"}));
-    with_drawing_closed(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [100, 0, 0], "body_name": "Pin"}));
+    let pin = in_the_model(&mut s, "component.create", json!({"name": "Pin"}));
+    in_the_model(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [100, 0, 0], "body_name": "Pin"}));
     let pin = pin["occurrence"].as_u64().unwrap();
     let first = list(&mut s, json!({}));
     let rows = |counts: [u64; 2]| vec![(first.clone(), vec![("1".to_string(), counts[0]), ("2".to_string(), counts[1])])];
@@ -618,13 +637,13 @@ fn a_parts_list_counts_the_balloons_on_each_row() {
     s.execute("drawing.table.delete", &json!({"table": first})).unwrap();
     assert_eq!(ballooned(&mut s), vec![(second.clone(), vec![("1".to_string(), 2), ("2".to_string(), 1)])], "the only list again");
 
-    with_drawing_closed(&mut s, "component.delete", json!({"component": component}));
+    in_the_model(&mut s, "component.delete", json!({"component": component}));
     assert_eq!(
         ballooned(&mut s),
         vec![(second.clone(), vec![("2".to_string(), 1)])],
         "the Bracket's balloons count for no row; the Pin keeps its number"
     );
-    with_drawing_closed(&mut s, "assembly.bom.renumber", json!({"levels": "flat", "start": 1}));
+    in_the_model(&mut s, "assembly.bom.renumber", json!({"levels": "flat", "start": 1}));
     assert_eq!(ballooned(&mut s), vec![(second, vec![("1".to_string(), 1)])], "nor for the row that takes the Bracket's number");
 }
 
@@ -815,12 +834,6 @@ fn a_lost_balloon_keeps_its_circle_and_number() {
 fn the_sheet_and_inspect_read_a_balloons_row_alike() {
     let (mut s, view, [component, occurrence]) = placed();
     let balloon = add(&mut s, view, occurrence)["balloon"].as_str().unwrap().to_string();
-    let drawing = ids::encode(s.open_drawing.unwrap());
-    let with_drawing_closed = |s: &mut Session, id: &str, p: Value| {
-        s.execute("drawing.close", &json!({})).unwrap();
-        s.execute(id, &p).unwrap();
-        s.execute("drawing.open", &json!({"drawing": drawing})).unwrap();
-    };
     let alike = |s: &mut Session, want: &str| {
         let inspected = read(s, &balloon);
         let (_, word) = on_sheet(s, &balloon);
@@ -830,12 +843,12 @@ fn the_sheet_and_inspect_read_a_balloons_row_alike() {
     alike(&mut s, "no_list");
     let first = list(&mut s, json!({}));
     alike(&mut s, "ok");
-    with_drawing_closed(&mut s, "occurrence.bom_type", json!({"occurrence": occurrence, "bom_type": "reference"}));
+    in_the_model(&mut s, "occurrence.bom_type", json!({"occurrence": occurrence, "bom_type": "reference"}));
     alike(&mut s, "reference");
-    with_drawing_closed(&mut s, "edit.undo", json!({}));
-    with_drawing_closed(&mut s, "component.delete", json!({"component": component}));
+    in_the_model(&mut s, "edit.undo", json!({}));
+    in_the_model(&mut s, "component.delete", json!({"component": component}));
     alike(&mut s, "not_found");
-    with_drawing_closed(&mut s, "edit.undo", json!({}));
+    in_the_model(&mut s, "edit.undo", json!({}));
     s.execute("drawing.table.delete", &json!({"table": first})).unwrap();
     list(&mut s, json!({"list": {"component": component}}));
     alike(&mut s, "no_row");
@@ -882,6 +895,52 @@ fn the_provider_keeps_a_balloon_until_what_it_reads_changes() {
     assert_eq!(*moved.scene, built(&s, sheet));
 }
 
+/// Centre annotations, balloons and their table share the one-shot and retained sheet without
+/// losing one another when either annotation changes.
+#[test]
+fn a_centre_line_and_balloon_keep_their_groups_and_table_in_the_cached_sheet() {
+    let (mut s, view, [_, occurrence]) = placed();
+    let balloon = add(&mut s, view, occurrence)["balloon"].as_str().unwrap().to_owned();
+    let table = list(&mut s, json!({}));
+    let line = run(
+        &mut s,
+        "drawing.center_line.add",
+        json!({"view": ids::encode(view), "a": {"point": [0, 0, 0], "path": [occurrence]},
+               "b": {"point": [80, 0, 0], "path": [occurrence]}, "overshoot_mm": 2.0}),
+    )["line"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (balloon_id, line_id, table_id) = (ids::decode(&balloon).unwrap(), ids::decode(&line).unwrap(), ids::decode(&table).unwrap());
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let group = |scene: &solidcraft_geom::paper::Scene, id| scene.groups.iter().find(|group| group.object == id).unwrap().clone();
+    let first = settled(&mut s, sheet);
+    assert_eq!(*first.scene, built(&s, sheet));
+    assert!(first.balloons.iter().any(|b| b.balloon == balloon_id && b.drawn && b.row.item() == Some("1")));
+    assert!(first.tables.iter().any(|t| t.table == table_id && t.drawn));
+    let centre = group(&first.scene, line_id);
+    let _ = group(&first.scene, balloon_id);
+    let _ = group(&first.scene, table_id);
+
+    run(&mut s, EDIT, json!({"balloon": balloon, "set": {"at": [70, 50]}}));
+    let moved = settled(&mut s, sheet);
+    assert_eq!(*moved.scene, built(&s, sheet));
+    assert_eq!(group(&moved.scene, line_id), centre);
+    assert_ne!(group(&moved.scene, balloon_id), group(&first.scene, balloon_id));
+    assert!(moved.tables.iter().any(|t| t.table == table_id && t.drawn));
+
+    run(&mut s, "drawing.center_line.edit", json!({"line": line, "overshoot_mm": 4.0}));
+    let edited = settled(&mut s, sheet);
+    assert_eq!(*edited.scene, built(&s, sheet));
+    assert_ne!(group(&edited.scene, line_id), centre);
+    assert_eq!(group(&edited.scene, balloon_id), group(&moved.scene, balloon_id));
+    let exported = s.execute("drawing.export", &json!({"sheet": ids::encode(sheet)})).unwrap();
+    let svg = exported["svg"].as_str().unwrap();
+    assert!(svg.contains("data-kind=\"balloon\"") && svg.contains("data-kind=\"centre_line\"") && svg.contains("data-kind=\"parts_list\""));
+    assert!(exported["balloons"].as_array().unwrap().iter().any(|b| b["balloon"] == json!(balloon) && b["drawn"] == json!(true)));
+    assert!(exported["tables"].as_array().unwrap().iter().any(|t| t["table"] == json!(table) && t["drawn"] == json!(true)));
+}
+
 /// A held deferred drawing keeps a balloon as it keeps its dimensions: closed during a model change
 /// and opened again, it shows the balloon as it was and lists it out of date, and a background
 /// export writes the same; updated, the balloon is read again.
@@ -914,4 +973,273 @@ fn a_held_drawing_keeps_its_balloons_and_exports_them_from_a_scratch_copy() {
     assert_eq!(*now.scene, built(&s, sheet));
     let listed = run(&mut s, "drawing.export", json!({"sheet": ids::encode(sheet)}));
     assert!(!listed["out_of_date"].as_array().into_iter().flatten().any(|v| *v == json!(ids::encode(id))), "{listed}");
+}
+
+/// A view's `hide_bodies` leaves out one body of a part (#22107): a balloon on it is refused in words
+/// that name the body and its path, on the view and on a view projected from it (naming the parent),
+/// and the drawing is left as it was; one added before warns until the edit is undone. Hiding another
+/// body refuses nothing.
+#[test]
+fn a_balloon_is_refused_on_a_body_its_view_leaves_out() {
+    let (mut s, view, [_, bracket]) = placed();
+    let v = ids::encode(view);
+    let id = add(&mut s, view, bracket)["balloon"].clone();
+    run(&mut s, "drawing.view.edit", json!({"view": v, "set": {"hide_bodies": [{"body": "Base"}]}}));
+    assert!(run(&mut s, INSPECT, json!({"balloon": id}))["warnings"].is_null(), "another body is hidden");
+    run(&mut s, "drawing.view.edit", json!({"view": v, "set": {"hide_bodies": [{"path": [bracket], "body": "Box"}]}}));
+    let words = format!("its hide leaves out body `Box` at occurrence path [{bracket}]");
+    let warned = run(&mut s, INSPECT, json!({"balloon": id}));
+    assert_eq!(warned["warnings"], json!([format!("view {v} doesn't draw this part now: {words}")]), "{warned}");
+    let projected = run(&mut s, "drawing.view.projected", json!({"parent": v, "side": "right"}))["view"].as_str().unwrap().to_string();
+    let before = saved(&s);
+    let on = |view: &str| json!({"view": view, "edge": {"point": [40, 0, 0], "path": [bracket]}, "at": [60, 40]});
+    let e = refused(&mut s, ADD, on(&v));
+    assert!(e.contains(&format!("view {v} doesn't draw that part: {words}")), "{e}");
+    let e = refused(&mut s, ADD, on(&projected));
+    assert!(e.contains(&format!("view {projected} doesn't draw that part: {words} (set on view {v})")), "{e}");
+    assert_eq!(saved(&s), before);
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(run(&mut s, INSPECT, json!({"balloon": id}))["warnings"].is_null());
+}
+
+/// The W23 assembly sheet's test assembly (#11773), from its command script, and the occurrences
+/// the script names: the plate, the first screw, the two holders and the block placed in each.
+fn assembly_sheet() -> (Session, [u64; 5]) {
+    let (session, named) = crate::tests::w23_assembly_sheet();
+    (session, ["plate", "screw", "first_holder", "second_holder", "block"].map(|name| named[name]))
+}
+
+/// Balloons on the assembly sheet's top view and the drawing's revision rows, through model edits
+/// made with the drawing closed, their undo and redo, and save and reopen: a balloon follows its
+/// occurrence; the second holder's balloon reads lost when that holder is deleted, and is never
+/// moved to the first holder or removed; the drawing's saved record and its revision rows never
+/// change with the model.
+#[test]
+fn balloons_on_the_assembly_sheet_follow_the_model_and_its_revision_rows_stay() {
+    let (mut s, [plate, screw, first, second, block]) = assembly_sheet();
+    run(&mut s, "drawing.create", json!({}));
+    let top = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:2", "position_mm": [150, 150]}))["view"].clone();
+    let drawing = s.drawing("test").unwrap().id;
+
+    // Four balloons: the plate's top front edge, the first screw's top rim, and the block by its
+    // top front edge through each holder.
+    let put = |s: &mut Session, point: [f64; 3], path: Value, at: [f64; 2]| {
+        let reply = run(s, ADD, json!({"view": top, "edge": {"point": point, "path": path}, "at": at}));
+        assert_eq!((&reply["status"], &reply["occurrence"]), (&json!("ok"), &path), "{reply}");
+        reply
+    };
+    let on_plate = put(&mut s, [60.0, 0.0, 10.0], json!([plate]), [-60.0, -50.0]);
+    let on_screw = put(&mut s, [8.0, 5.0, 30.0], json!([screw]), [-70.0, 40.0]);
+    let on_first = put(&mut s, [50.0, 10.0, 40.0], json!([first, block]), [0.0, 60.0]);
+    let on_second = put(&mut s, [50.0, 50.0, 40.0], json!([second, block]), [40.0, 60.0]);
+    ends_at(&on_plate, [60.0, 0.0, 10.0]);
+    ends_at(&on_first, [50.0, 10.0, 40.0]);
+    ends_at(&on_second, [50.0, 50.0, 40.0]);
+    assert_ne!(on_first["record"]["edge"], on_second["record"]["edge"], "one block, two placements, two balloons");
+    let balloons = [&on_plate, &on_screw, &on_first, &on_second].map(|b| b["balloon"].clone());
+
+    // Revision rows 1, 2 and 3; row 2 deleted: 1 and 3 stay, and the next is still 4.
+    let mut rows = Vec::new();
+    for (description, date) in [("First issue", "2026-11-03"), ("Withdrawn", "2026-11-04"), ("Holder moved", "2026-11-05")] {
+        rows.push(run(&mut s, "drawing.revision.add", json!({"set": {"description": description, "designer": "BS", "date": date}}))["row"].clone());
+    }
+    run(&mut s, "drawing.revision.delete", json!({"row": rows[1]}));
+    let revisions = run(&mut s, "drawing.inspect", json!({}))["revisions"].clone();
+    let numbers: Vec<&str> = revisions["rows"].as_array().unwrap().iter().map(|r| r["revision"].as_str().unwrap()).collect();
+    assert_eq!((numbers, revisions["next"].as_str()), (vec!["1", "3"], Some("4")), "{revisions}");
+
+    // The model is edited with the drawing closed, then the drawing is opened again.
+    let record = saved(&s);
+    let on_the_model = crate::drawing_scene::tests::in_the_model;
+    let read = |s: &mut Session| balloons.clone().map(|b| run(s, INSPECT, json!({"balloon": b})));
+    let statuses = |reads: &[Value; 4]| reads.clone().map(|r| r["status"].as_str().unwrap().to_string());
+    let ok = ["ok", "ok", "ok", "ok"].map(String::from);
+
+    // The second holder moved 30 mm along Y: its balloon's arrow follows, the others stay.
+    on_the_model(&mut s, "occurrence.move", json!({"occurrence": second, "space": "world", "translate": [0, 30, 0]}));
+    let moved = read(&mut s);
+    assert_eq!(statuses(&moved), ok);
+    ends_at(&moved[0], [60.0, 0.0, 10.0]);
+    ends_at(&moved[2], [50.0, 10.0, 40.0]);
+    ends_at(&moved[3], [50.0, 80.0, 40.0]);
+    assert_eq!(saved(&s), record, "a model edit leaves the drawing's record alone");
+    on_the_model(&mut s, "edit.undo", json!({}));
+    ends_at(&read(&mut s)[3], [50.0, 50.0, 40.0]);
+
+    // The second holder deleted: its balloon is lost, says why, keeps its occurrence and is still
+    // there; the others stay ok.
+    on_the_model(&mut s, "selection.delete", json!({"occurrences": [second]}));
+    let gone = read(&mut s);
+    assert_eq!(statuses(&gone), ["ok", "ok", "ok", "lost"].map(String::from), "{gone:?}");
+    assert!(gone[3]["why"].is_string(), "{}", gone[3]);
+    assert_eq!(gone[3]["occurrence"], json!([second, block]), "never moved to the first holder");
+    assert_eq!(gone[3]["record"], on_second["record"], "never removed or changed");
+    ends_at(&gone[2], [50.0, 10.0, 40.0]);
+    assert_eq!(saved(&s), record);
+
+    // Saved with the holder deleted and opened again: the same record, statuses and revisions.
+    let mut opened = crate::drawing_scene::tests::reopened(&mut s, drawing, "assembly.solidcraft");
+    assert_eq!(saved(&opened), record, "opened again");
+    let again = read(&mut opened);
+    assert_eq!(statuses(&again), statuses(&gone));
+    for (was, is) in gone.iter().zip(&again) {
+        assert_eq!((&is["record"], &is["occurrence"]), (&was["record"], &was["occurrence"]), "{is}");
+    }
+    assert_eq!(run(&mut opened, "drawing.inspect", json!({}))["revisions"], revisions, "revision rows opened again");
+
+    // Undone: the second holder and its balloon are back; redone, lost again; undone once more.
+    on_the_model(&mut s, "edit.undo", json!({}));
+    let back = read(&mut s);
+    assert_eq!(statuses(&back), ok, "{back:?}");
+    ends_at(&back[3], [50.0, 50.0, 40.0]);
+    on_the_model(&mut s, "edit.redo", json!({}));
+    assert_eq!(statuses(&read(&mut s))[3], "lost");
+    on_the_model(&mut s, "edit.undo", json!({}));
+    assert_eq!(statuses(&read(&mut s)), ok);
+
+    // Through every model edit, the drawing's record and its revision rows are as they were.
+    assert_eq!(saved(&s), record);
+    assert_eq!(run(&mut s, "drawing.inspect", json!({}))["revisions"], revisions);
+}
+
+/// Recipe 4 of #11773 (W23-AS-04), on #11897: on the assembly sheet's first-level parts list, a
+/// balloon through either holder to its block reads HL-300's row, item 2. The second holder deleted,
+/// its balloon is lost and its row not found, and it is never moved to the first holder or removed;
+/// undone, both read item 2 again. With HL-300 a phantom, both read BL-200's row. Every model edit
+/// is made with the drawing closed.
+#[test]
+fn balloons_on_the_assembly_sheet_read_their_holders_row() {
+    let (mut s, [_, _, first, second, block]) = assembly_sheet();
+    run(&mut s, "assembly.bom.renumber", json!({"levels": "top"}));
+    run(&mut s, "drawing.create", json!({}));
+    let top = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:2", "position_mm": [150, 150]}))["view"].clone();
+    let parts_list = list(&mut s, json!({"list": {"levels": "top"}}));
+    let put = |s: &mut Session, point: [f64; 3], holder: u64, at: [f64; 2]| {
+        let reply = run(s, ADD, json!({"view": top, "edge": {"point": point, "path": [holder, block]}, "at": at}));
+        reply["balloon"].as_str().unwrap().to_string()
+    };
+    let balloons = [put(&mut s, [50.0, 10.0, 40.0], first, [0.0, 60.0]), put(&mut s, [50.0, 50.0, 40.0], second, [40.0, 60.0])];
+    let paper = |s: &mut Session, balloon: &str, item: Option<&str>, lost: bool| {
+        let (group, word) = on_sheet(s, balloon);
+        assert_eq!(group["kind"], "balloon");
+        assert_eq!(word["drawn"], json!(true), "{word}");
+        assert_eq!(word["status"], if lost { "lost" } else { "ok" }, "{word}");
+        assert_eq!(word["row_status"], if lost { "not_found" } else { "ok" }, "{word}");
+        let texts = items_of(&group, "text");
+        assert_eq!(texts.iter().map(|i| i["text"].as_str().unwrap()).collect::<Vec<_>>(), item.into_iter().collect::<Vec<_>>());
+        assert_eq!(items_of(&group, "fill").len(), if lost { 0 } else { 1 }, "{group}");
+        if lost {
+            assert_eq!(items_of(&group, "stroke").len(), 1, "the lost balloon keeps its circle");
+        }
+        circle_of(&group).0
+    };
+    // Each balloon as {status, row_status, item, parts_list, occurrence}.
+    let rows = |s: &mut Session| {
+        balloons.clone().map(|b| {
+            let r = read(s, &b);
+            json!({"status": r["status"], "row_status": r["row_status"], "item": r["item"], "parts_list": r["parts_list"], "occurrence": r["occurrence"]})
+        })
+    };
+    let row =
+        |holder: u64, item: Value| json!({"status": "ok", "row_status": "ok", "item": item, "parts_list": parts_list, "occurrence": [holder, block]});
+    assert_eq!(rows(&mut s), [row(first, json!("2")), row(second, json!("2"))]);
+    let first_centre = paper(&mut s, &balloons[0], Some("2"), false);
+    let second_centre = paper(&mut s, &balloons[1], Some("2"), false);
+    assert_ne!(first_centre, second_centre);
+    let with_drawing_closed = crate::drawing_scene::tests::in_the_model;
+
+    // The second holder deleted: its balloon is lost, its row not found; still its own and still there.
+    with_drawing_closed(&mut s, "selection.delete", json!({"occurrences": [second]}));
+    let [kept, gone] = rows(&mut s);
+    assert_eq!(kept, row(first, json!("2")));
+    assert_eq!((&gone["status"], &gone["row_status"]), (&json!("lost"), &json!("not_found")), "{gone}");
+    assert_eq!(gone["occurrence"], json!([second, block]), "never moved to the first holder");
+    assert_eq!(s.drawing("test").unwrap().balloons.len(), 2, "never removed");
+    assert_eq!(paper(&mut s, &balloons[0], Some("2"), false), first_centre);
+    assert_eq!(paper(&mut s, &balloons[1], None, true), second_centre);
+    with_drawing_closed(&mut s, "edit.undo", json!({}));
+    assert_eq!(rows(&mut s), [row(first, json!("2")), row(second, json!("2"))], "undone");
+    assert_eq!(paper(&mut s, &balloons[0], Some("2"), false), first_centre);
+    assert_eq!(paper(&mut s, &balloons[1], Some("2"), false), second_centre);
+
+    // HL-300 a phantom: both balloons read BL-200's row, with the item the list gives it.
+    with_drawing_closed(&mut s, "component.metadata.set", json!({"component": "Holder", "bom_type": "phantom"}));
+    let listed = with_drawing_closed(&mut s, "assembly.bom", json!({"levels": "top"}));
+    let block_row = listed["rows"].as_array().unwrap().iter().find(|r| r["part_number"] == "BL-200").unwrap();
+    let item = match &block_row["item"] {
+        Value::Number(n) => json!(n.to_string()),
+        other => other.clone(),
+    };
+    assert!(item.is_string(), "BL-200 has an item on the first level: {listed}");
+    assert_eq!(rows(&mut s), [row(first, item.clone()), row(second, item.clone())]);
+    for balloon in &balloons {
+        paper(&mut s, balloon, Some(item.as_str().unwrap()), false);
+    }
+}
+
+/// On the W23 assembly sheet, a balloon on a block inside the hidden second holder is refused.
+/// The refusal keeps the drawing unchanged. A visible holder still accepts a balloon,
+/// and the hidden holder accepts one once its view shows it again. Hiding that holder later keeps
+/// the existing balloon on its occurrence and reports a warning until undo.
+#[test]
+fn the_assembly_sheet_refuses_a_balloon_on_its_hidden_second_holder() {
+    let (mut s, [_, _, first, second, block]) = assembly_sheet();
+    run(&mut s, "drawing.create", json!({}));
+    let top = run(
+        &mut s,
+        "drawing.view.base",
+        json!({
+            "sheet": "Sheet 1",
+            "view": "top",
+            "scale": "1:2",
+            "position_mm": [150, 150],
+            "hide": [[second]]
+        }),
+    )["view"]
+        .clone();
+    let view = top.as_str().unwrap().to_owned();
+
+    let on = |holder: u64, point: [f64; 3], at: [f64; 2]| {
+        json!({
+            "view": top,
+            "edge": {"point": point, "path": [holder, block]},
+            "at": at
+        })
+    };
+
+    let before = saved(&s);
+    let error = refused(&mut s, ADD, on(second, [50.0, 50.0, 40.0], [40.0, 60.0]));
+    let reason = format!("view {view} doesn't draw that part: its hide leaves out occurrence path [{second}]");
+    assert!(error.contains(&reason), "{error}");
+    assert_eq!(saved(&s), before, "a refused balloon must not change the drawing");
+
+    let first_balloon = run(&mut s, ADD, on(first, [50.0, 10.0, 40.0], [0.0, 60.0]));
+    assert_eq!(first_balloon["status"], "ok", "{first_balloon}");
+    assert_eq!(first_balloon["occurrence"], json!([first, block]), "{first_balloon}");
+
+    run(&mut s, "drawing.view.edit", json!({"view": top, "set": {"hide": null}}));
+
+    let second_balloon = run(&mut s, ADD, on(second, [50.0, 50.0, 40.0], [40.0, 60.0]));
+    assert_eq!(second_balloon["status"], "ok", "{second_balloon}");
+    assert_eq!(second_balloon["occurrence"], json!([second, block]), "{second_balloon}");
+    assert_ne!(first_balloon["balloon"], second_balloon["balloon"], "different holders keep distinct balloon ids");
+
+    let id = second_balloon["balloon"].clone();
+    let before_hide = run(&mut s, INSPECT, json!({"balloon": id}));
+    assert!(before_hide["warnings"].is_null(), "{before_hide}");
+    run(&mut s, "drawing.view.edit", json!({"view": top, "set": {"hide": [[second]]}}));
+    let warned = run(&mut s, INSPECT, json!({"balloon": id}));
+    assert_eq!(warned["balloon"], id, "{warned}");
+    assert_eq!(warned["occurrence"], json!([second, block]), "{warned}");
+    assert_eq!(warned["record"], before_hide["record"], "the balloon is not rewritten");
+    assert_eq!(warned["status"], "ok", "{warned}");
+    let reason = format!("view {view} doesn't draw this part now: its hide leaves out occurrence path [{second}]");
+    assert_eq!(warned["warnings"], json!([reason]), "{warned}");
+    assert_eq!(s.drawing("test").unwrap().balloons.len(), 2);
+    run(&mut s, "edit.undo", json!({}));
+    let restored = run(&mut s, INSPECT, json!({"balloon": id}));
+    assert_eq!(restored["record"], before_hide["record"]);
+    assert_eq!(restored["occurrence"], json!([second, block]));
+    assert!(restored["warnings"].is_null(), "{restored}");
 }

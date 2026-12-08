@@ -13,7 +13,7 @@ use crate::HarnessError;
 /// The runner of one unit. Implement it on `pub struct Runner;` in
 /// `src/units/<unit_id_with_underscores>.rs`.
 pub trait UnitDiff {
-    /// Unit id as in `plan/units/<id>.toml` (e.g. `nlib.knots`).
+    /// Unit id (e.g. `nlib.knots`): its golden is `expected/<id>.jsonl`.
     fn id(&self) -> &'static str;
 
     /// Runs solidcore on the case's inputs. Return `Ok(Output::err(..))` when the

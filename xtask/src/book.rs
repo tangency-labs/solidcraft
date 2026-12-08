@@ -1,9 +1,9 @@
 //! `cargo xtask book`: generate the book's command reference and screenshots, then build it.
 //!
 //! The command reference (`docs/book/src/reference/commands.md`) comes from
-//! `solidcraft-cli commands`, so it can't drift from the registry. The screenshots in
-//! `docs/book/src/generated/` are GPU renders by `solidcraft-cli snapshot` of `examples/*.json`
-//! and `docs/book/scripts/*.json`, plus the app screenshot from `docs/screenshots/`. Both are
+//! `solidcraft-cli commands`, so it can't drift from the registry. The pictures in
+//! `docs/book/src/generated/` are GPU renders by `solidcraft-cli snapshot` of `examples/bracket.json`
+//! and `docs/book/scripts/*.json`, plus copies of the app screenshots in [`SCREENSHOTS`]. Both are
 //! gitignored and attributed in ATTRIBUTION.md. The book itself is built by `mdbook` (a separate
 //! tool, not a dependency) into `target/book`.
 
@@ -17,7 +17,22 @@ use crate::cargo;
 /// Toolbar tabs in toolbar order; commands not on the toolbar come last, grouped by id prefix.
 const TABS: &[&str] = &["SOLID", "SKETCH", "SURFACE", "SHEET METAL", "WELDMENTS", "PLASTIC"];
 const SNAPSHOT_SIZE: (&str, &str) = ("960", "600");
+/// App screenshots the book shows, copied from `docs/screenshots/` into `src/generated/`.
+const SCREENSHOTS: &[&str] = &[
+    "sample-plate.png",
+    "timeline-2d-assembly.png",
+    "timeline-2d-corridor-selection.png",
+    "timeline-2d-corridor-smart-inset.png",
+    "timeline-2d-dock-closeup.png",
+    "timeline-2d-group.png",
+    "timeline-2d-overview.png",
+    "timeline-2d-resize-1row.png",
+    "timeline-2d-settings.png",
+    "timeline-2d-view-assembly-full.png",
+    "timeline-2d-view-modeling-full.png",
+];
 
+/// Builds the SolidCraft mdBook documentation and verifies or captures UI screenshots.
 pub fn run(root: &Path, build: bool) -> Result<(), String> {
     let book = root.join("docs/book");
     std::fs::copy(root.join("assets/branding/web/source/og.png"), book.join("src/og.png")).map_err(|e| format!("book preview card: {e}"))?;
@@ -37,9 +52,7 @@ pub fn run(root: &Path, build: bool) -> Result<(), String> {
 
     let gen_dir = book.join("src/generated");
     std::fs::create_dir_all(&gen_dir).map_err(|e| format!("{}: {e}", gen_dir.display()))?;
-    let mut scripts = vec![root.join("examples/bracket.json")];
-    scripts.extend(json_files(&book.join("scripts"))?);
-    for s in &scripts {
+    for s in &snapshot_scripts(root)? {
         let stem = s.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
         let png = gen_dir.join(format!("{stem}.png"));
         let mut c = cli();
@@ -50,8 +63,9 @@ pub fn run(root: &Path, build: bool) -> Result<(), String> {
         }
         println!("book: {}", png.strip_prefix(root).unwrap_or(&png).display());
     }
-    let shot = "sample-plate.png";
-    std::fs::copy(root.join("docs/screenshots").join(shot), gen_dir.join(shot)).map_err(|e| format!("{shot}: {e}"))?;
+    for shot in SCREENSHOTS {
+        std::fs::copy(root.join("docs/screenshots").join(shot), gen_dir.join(shot)).map_err(|e| format!("{shot}: {e}"))?;
+    }
 
     if build {
         let mut c = std::process::Command::new("mdbook");
@@ -74,6 +88,13 @@ fn write(path: &Path, text: &str) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The scripts `run` snapshots, each into `src/generated/<script name>.png`.
+fn snapshot_scripts(root: &Path) -> Result<Vec<std::path::PathBuf>, String> {
+    let mut scripts = vec![root.join("examples/bracket.json")];
+    scripts.extend(json_files(&root.join("docs/book/scripts"))?);
+    Ok(scripts)
 }
 
 fn json_files(dir: &Path) -> Result<Vec<std::path::PathBuf>, String> {
@@ -334,6 +355,41 @@ mod tests {
         text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&")
     }
 
+    /// The book's Markdown pages under `dir`, leaving out the command reference `run` writes.
+    fn markdown_files(dir: &Path, found: &mut Vec<std::path::PathBuf>) {
+        for path in std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()) {
+            if path.is_dir() {
+                markdown_files(&path, found);
+            } else if path.extension().is_some_and(|x| x == "md") && !path.ends_with("reference/commands.md") {
+                found.push(path);
+            }
+        }
+    }
+
+    /// The targets of a page's links and pictures: `[…](target)`, `![…](target)` and `src="target"`.
+    fn link_targets(text: &str) -> Vec<&str> {
+        let mut targets = Vec::new();
+        for (open, close) in [("](", ')'), ("src=\"", '"')] {
+            targets.extend(text.split(open).skip(1).filter_map(|tail| tail.split(close).next()?.split_whitespace().next()));
+        }
+        targets
+    }
+
+    /// The file a relative link from the folder `base` reaches, as a browser follows it.
+    fn follow(base: &Path, target: &str) -> std::path::PathBuf {
+        let mut path = base.to_path_buf();
+        for part in target.split(['#', '?']).next().unwrap_or_default().split('/') {
+            match part {
+                ".." => {
+                    path.pop();
+                }
+                "" | "." => {}
+                _ => path.push(part),
+            }
+        }
+        path
+    }
+
     #[test]
     fn every_command_has_one_entry_with_its_complete_automation_details() {
         let cmds = [
@@ -475,6 +531,43 @@ mod tests {
             assert!(reference(&[cmd]).contains(&format!("Read the [{label}]({path}).")));
         }
         assert!(guide(&json!({"id":"future.unlisted","tab":"NEW WORKSPACE"})).is_none());
+    }
+
+    #[test]
+    fn every_generated_picture_the_book_shows_is_one_the_book_command_makes() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let src = root.join("docs/book/src");
+        let generated = src.join("generated");
+        // What `run` writes to src/generated/: a snapshot of each script, and a copy of each screenshot.
+        let mut made: Vec<String> =
+            snapshot_scripts(root).unwrap().iter().map(|s| format!("{}.png", s.file_stem().unwrap().to_string_lossy())).collect();
+        for shot in SCREENSHOTS {
+            assert!(root.join("docs/screenshots").join(shot).is_file(), "docs/screenshots/{shot} is missing");
+            made.push(shot.to_string());
+        }
+        // Each page with the folder its links start from: a command guide is read from reference/commands.md.
+        let (mut pages, mut guides) = (Vec::new(), Vec::new());
+        markdown_files(&src, &mut pages);
+        markdown_files(&root.join("docs/book/command-guides"), &mut guides);
+        let pages = pages.into_iter().map(|p| (p.parent().unwrap().to_path_buf(), p)).chain(guides.into_iter().map(|p| (src.join("reference"), p)));
+        let mut shown = Vec::new();
+        for (base, page) in pages {
+            let text = std::fs::read_to_string(&page).unwrap();
+            for target in link_targets(&text).into_iter().filter(|t| t.split('/').any(|part| part == "generated")) {
+                let path = follow(&base, target);
+                if !path.starts_with(&src) {
+                    continue; // a link out of the book, to another folder named generated
+                }
+                let name = path.strip_prefix(&generated).ok().and_then(|name| name.to_str()).unwrap_or_default();
+                assert!(
+                    made.iter().any(|m| m == name),
+                    "{} shows {target}, which is not a picture `cargo xtask book` makes in src/generated/",
+                    page.display()
+                );
+                shown.push(name.to_string());
+            }
+        }
+        assert!(shown.iter().any(|name| name == "timeline-2d-settings.png"), "the scan found only {shown:?}");
     }
 
     #[test]

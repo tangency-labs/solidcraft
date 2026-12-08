@@ -1,4 +1,7 @@
 //! Runtime icon discovery: use the same headless UI and requests as control clients.
+// Test helpers outside #[test] functions print what they skip or measure; clippy.toml
+// `allow-print-in-tests` covers only #[test] functions and #[cfg(test)] code.
+#![allow(clippy::print_stderr)]
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -19,8 +22,18 @@ fn click(h: &mut Harness, handle: &str) {
 }
 
 fn escape(h: &mut Harness) {
-    h.step(&json!({"key":"Escape"})).unwrap();
-    h.call("ui.menu", json!({"close":true}));
+    // The Escape that `ui.key` queues, without the 4 frames a control call settles with after
+    // it: the next surface draws its own frames before it is collected, and this test closes
+    // about 2,500 surfaces (#25666).
+    let none = egui::Modifiers::NONE;
+    let key = |pressed| egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed, repeat: false, modifiers: none };
+    h.app.synthetic.extend([egui::Event::ModifiersChanged(none), key(true), key(false), egui::Event::ModifiersChanged(none)]);
+    while !h.app.synthetic.is_empty() {
+        h.frames(1);
+    }
+    h.frames(1);
+    // What `ui.menu {"close":true}` does, without the frames a control call settles with.
+    solidcraft_ui_egui::context_menu::close(&mut h.app);
     h.app.params = None;
     h.app.design_properties = None;
 }
@@ -338,7 +351,14 @@ fn assistant(h: &mut Harness, requested: &mut BTreeMap<String, bool>) {
     use solidcraft_ui_egui::agent_chat::{Item, backend::ToolStatus};
     h.call("ui.agent_chat", json!({"features":true,"open":true,"picker":false,"width":440}));
     h.app.agent_chat.items = vec![
-        Item::User { text: "Round the plate edges".into(), image: false, pictures: vec![], context: Default::default(), files: vec![] },
+        Item::User {
+            text: "Round the plate edges".into(),
+            image: false,
+            pictures: vec![],
+            context: Default::default(),
+            files: vec![],
+            quotes: vec![],
+        },
         Item::Tool {
             id: "audit".into(),
             title: "solid.fillet".into(),
@@ -370,7 +390,9 @@ fn panels(h: &mut Harness, requested: &mut BTreeMap<String, bool>) {
         }
         let info = command.info(&h.app.session);
         let surface = format!("tool panel:{} enabled={} reason={:?}", command.id, info.enabled, info.disabled_reason);
-        assert_eq!(h.call("ui.start", json!({"command":command.id}))["ok"], true, "{}", command.id);
+        // What `ui.start` does for a command with no parameters, with 2 frames to draw the panel
+        // instead of the 4 a control call settles with.
+        h.app.start(command.id);
         h.frames(2);
         collect(h, &surface, requested);
         escape(h);
@@ -427,7 +449,7 @@ fn requested_menu_icons_have_artwork_and_match_manifest() {
     assistant(&mut h, &mut requested);
 
     let navigation = h.app.preferences.navigation_bar.clone();
-    h.call("ui.prefs", json!({"navigation_bar":{"slots":["orbit","pan","zoom","spin","fit","look_at","home","visual_style","projection","display","grid","ground_shadow","ambient_occlusion"]}}));
+    h.call("ui.prefs", json!({"navigation_bar":{"slots":["orbit","pan","zoom","spin","fit","look_at","home","selection_mode","visual_style","projection","display","grid","ground_shadow","ambient_occlusion"]}}));
     collect(&mut h, "navigation catalogue", &mut requested);
     let size = h.ctx.content_rect().size();
     h.call("ui.resize", json!({"width":500,"height":800}));
@@ -440,7 +462,11 @@ fn requested_menu_icons_have_artwork_and_match_manifest() {
     h.call("ui.prefs", json!({"navigation_bar":navigation}));
     h.frames(3);
 
-    for (handle, surface) in [("nav:slot:visual_style", "navigation visual styles"), ("nav:view", "navigation display")] {
+    for (handle, surface) in [
+        ("nav:slot:selection_mode", "navigation selection modes"),
+        ("nav:slot:visual_style", "navigation visual styles"),
+        ("nav:view", "navigation display"),
+    ] {
         click(&mut h, handle);
         h.frames(3);
         collect(&mut h, surface, &mut requested);
@@ -470,8 +496,24 @@ fn requested_menu_icons_have_artwork_and_match_manifest() {
     escape(&mut h);
     h.app.start("inspect.colored_components");
     click(&mut h, "appbar:file");
-    assert!(h.widget("Export Current View as DXF…").is_some(), "painted File rows retain accessible action labels");
     collect(&mut h, "File", &mut requested);
+    for (group, category) in [
+        ("Insert", None),
+        ("Export", Some("CAD & 2D")),
+        ("Export", Some("Mesh")),
+        ("Export", Some("Scene")),
+        ("Export", Some("Simulation & Robotics")),
+        ("Settings", None),
+    ] {
+        escape(&mut h);
+        click(&mut h, "appbar:file");
+        click(&mut h, &format!("menu:{group}"));
+        if let Some(category) = category {
+            click(&mut h, &format!("menu:{category}"));
+        }
+        collect(&mut h, group, &mut requested);
+    }
+    assert!(requested.contains_key("mesh_import"));
     escape(&mut h);
     click(&mut h, "appbar:help");
     collect(&mut h, "Help", &mut requested);
@@ -642,14 +684,19 @@ fn requested_menu_icons_have_artwork_and_match_manifest() {
         h.call("ui.selectOther", json!({"close":true}));
     }
 
-    // Search every command by its full label so results beyond the first page are painted.
+    // Search every command by its full label so results beyond the first page are painted. Search
+    // leaves a script-only command out of a search by name and lists it for its exact id (#9734),
+    // so such a command is searched by its id and its icon is painted too.
     for command in solidcraft_engine::command_specs() {
+        let by_label = solidcraft_ui_egui::shortcut_box::search(&h.app, command.label).iter().any(|row| row.0 == command.id);
         solidcraft_ui_egui::shortcut_box::open(&mut h.app, None);
-        h.app.sbox.text = command.label.to_owned();
-        h.frames(2);
+        h.app.sbox.text = if by_label { command.label } else { command.id }.to_owned();
+        // The box stays open from the last search, so the first frame draws the new rows.
+        h.frames(1);
         collect(&mut h, command.id, &mut requested);
-        escape(&mut h);
+        // The next search opens the box afresh (`open` clears it), so it needs no Escape between.
     }
+    escape(&mut h);
     // Every registered command is also started through its interactive entry point. Some
     // require geometry or an active sketch; the second pass supplies sketch context.
     for sketching in [false, true] {
@@ -723,9 +770,9 @@ fn requested_menu_icons_have_artwork_and_match_manifest() {
     geometry.frames(3);
     context_rows(&mut geometry, "home:recent:", &mut requested);
     click(&mut geometry, "appbar:file");
-    geometry.step(&json!({"widget":geometry.app.tr("ui.open_recent")})).expect("click Open Recent submenu");
+    geometry.step(&json!({"widget":geometry.app.tr_by_id("ui.open_recent")})).expect("click Open Recent submenu");
     geometry.frames(20);
-    assert!(geometry.widget(geometry.app.tr("ui.clear_recent")).is_some(), "the recent-design submenu must be open");
+    assert!(geometry.widget(geometry.app.tr_by_id("ui.clear_recent")).is_some(), "the recent-design submenu must be open");
     collect(&mut geometry, "File recent designs", &mut requested);
     escape(&mut geometry);
     // Populate actual document slots, then click the same overflow launcher as a person.
@@ -762,6 +809,7 @@ fn requested_menu_icons_have_artwork_and_match_manifest() {
     for (name, source) in [
         ("dimensions and constraints", include_str!("scenarios/s11_sketch_constraints.json")),
         ("corner popup", include_str!("scenarios/sketch_corner_window.json")),
+        ("flange corner cards", include_str!("scenarios/sheet_flange_corner_cards.json")),
         ("sketch palette", include_str!("scenarios/sketch_palette_linetype_icons.json")),
         ("sketch Select Other", include_str!("scenarios/select_other_coincident_lines.json")),
         ("canvas calibration", include_str!("scenarios/s19_canvas_calibrate.json")),
@@ -826,7 +874,17 @@ fn audit_is_opt_in_drains_and_records_resolved_aliases() {
 #[test]
 fn offset_mode_artwork_review() {
     use solidcraft_theme::{ColorVision, Tokens};
-    let names = ["offset", "offset_two_sides", "offset_symmetric", "sketch_chamfer", "sketch_chamfer_two_distances", "split_body"];
+    let names = [
+        "offset",
+        "offset_two_sides",
+        "offset_symmetric",
+        "sketch_chamfer",
+        "sketch_chamfer_two_distances",
+        "split_body",
+        "gusset_side_negative",
+        "gusset_side_center",
+        "gusset_side_positive",
+    ];
     let mut sheet = tiny_skia::Pixmap::new(400, names.len() as u32 * 88).unwrap();
     for (row, name) in names.iter().enumerate() {
         let resolved = icon_svg::resolve(name);

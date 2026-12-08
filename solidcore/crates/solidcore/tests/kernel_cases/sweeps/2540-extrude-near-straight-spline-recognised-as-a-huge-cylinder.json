@@ -104,7 +104,7 @@
     ],
     "vertices": 6,
     "volume_mm3": 98.13068151719564,
-    "what": "a triangular profile whose 0.892 mm span is a cubic B-spline 7.1e-7 mm off its chord, extruded 44 mm along the sketch normal as a new body: the solid the profile describes. solidcore#2540 reports this extrude refused, from a cylinder of radius 216985 mm recognised on the swept face; what this kernel's own sweep and recogniser do with the case is measured in plan/findings/sweep.api_brep--2540-near-straight-spline-is-not-a-cylinder.md"
+    "what": "a triangular profile whose 0.892 mm span is a cubic B-spline 7.1e-7 mm off its chord, extruded 44 mm along the sketch normal as a new body: the solid the profile describes. solidcore#2540 reports this extrude refused, from a cylinder of radius 216985 mm recognised on the swept face; what this kernel's own sweep and recogniser do with the case is measured in finding `sweep.api_brep--2540-near-straight-spline-is-not-a-cylinder`"
   },
   "expressible": true,
   "operation_expressible": true,
@@ -118,6 +118,6 @@
     "tangency-labs/solidcore#2540"
   ],
   "ungraded": [],
-  "what": "a triangular profile whose 0.892 mm span is a cubic B-spline 7.1e-7 mm off its chord, extruded 44 mm along the sketch normal as a new body: the solid the profile describes. solidcore#2540 reports this extrude refused, from a cylinder of radius 216985 mm recognised on the swept face; what this kernel's own sweep and recogniser do with the case is measured in plan/findings/sweep.api_brep--2540-near-straight-spline-is-not-a-cylinder.md",
+  "what": "a triangular profile whose 0.892 mm span is a cubic B-spline 7.1e-7 mm off its chord, extruded 44 mm along the sketch normal as a new body: the solid the profile describes. solidcore#2540 reports this extrude refused, from a cylinder of radius 216985 mm recognised on the swept face; what this kernel's own sweep and recogniser do with the case is measured in finding `sweep.api_brep--2540-near-straight-spline-is-not-a-cylinder`",
   "why_not": []
 }

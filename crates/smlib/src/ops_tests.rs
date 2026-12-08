@@ -273,7 +273,8 @@ fn hostile_inputs_are_errors() {
     let past = c.chamfer(&mid, 0.1, 30.0).unwrap();
     assert!((volume(&past) - 1000.0).abs() < 1e-6 * 1000.0, "{}", volume(&past));
     // A wall with no room inside it never reaches SMLib's offset.
-    assert_eq!(c.shell(&[[10.0, 10.0, 20.0]], 0.1, -15.0).unwrap_err(), Error::NoRoom);
+    let e = c.shell(&[[10.0, 10.0, 20.0]], 0.1, -15.0).unwrap_err();
+    assert!(matches!(e, Error::WallLeavesNoRoom { wall: 15.0, deepest: Some(d), .. } if d <= 10.0), "{e:?}");
     assert_eq!(c.offset_faces(&[[10.0, 10.0, 20.0]], 0.1, -20.0).unwrap_err(), Error::NoRoom);
     assert_eq!(c.thicken(1.0, false).unwrap_err(), Error::Argument, "a solid is no sheet");
     assert_untouched(&c, 8000.0, [6, 12, 8]);
@@ -281,11 +282,15 @@ fn hostile_inputs_are_errors() {
 
 /// A cone (Ø6 to Ø1, 10 tall) with a 0.12 mm square pad on its top, turned 45°, whose corner
 /// is `inset` inside the top's rim on the cone's seam, shelled 0.05 inward open at the top
-/// (#18568). 0.00002 in, the join merges the corner with the rim's seam vertex, and the shell
-/// fails; refused as a face whose outline touches itself, at the corner. 0.0001 in, the
-/// corner is its own vertex, and the pad shells.
+/// (#18568, #22791). 0.00002 in, the join merges the corner with the rim's seam vertex, so the
+/// top's outline touches itself there; 0.0001 in, the corner is its own vertex. Both shell to
+/// the same hollow: the cone and the pad, (π 10 / 3)(3² + 3 · 0.5 + 0.5²) + 0.12³, less the
+/// cone's inset, a frustum from z = 0.05 to the open top, its radii 3 - 0.25 · 0.05 - δ and
+/// 0.5 - δ (δ = 0.05 √(1 + 0.25²), the side's slope 0.25), and the pad's, a 0.02 square column
+/// from the open top to 0.05 under the pad's top. The merge moves the corner by its 0.00002
+/// tolerance, a few 1e-8 of the volume.
 #[test]
-fn a_shell_of_a_face_whose_outline_touches_itself_is_refused_as_such() {
+fn a_shell_of_a_face_whose_outline_touches_itself_builds_its_hollow() {
     let padded = |inset: f64| {
         let cone = Brep::make_cone([0.0; 3], 3.0, 0.5, 10.0).unwrap();
         let (x, h) = (0.5 - inset, 0.12 / 2f64.sqrt());
@@ -295,13 +300,17 @@ fn a_shell_of_a_face_whose_outline_touches_itself_is_refused_as_such() {
         cone.boolean(&pad, BooleanOp::Union).unwrap().unwrap()
     };
     let top = [[0.15, -0.25, 10.0]];
-    match padded(2e-5).shell(&top, 0.01, -0.05).unwrap_err() {
-        Error::OutlineTouches { at, .. } => {
-            assert!((at[0] - 0.5).abs() < 1e-4 && at[1].abs() < 1e-4 && (at[2] - 10.0).abs() < 1e-9, "at {at:?}");
-        }
-        e => panic!("refused as {e}"),
+    let d = 0.05 * (1.0f64 + 0.0625).sqrt();
+    let (a, b, h) = (3.0 - 0.25 * 0.05 - d, 0.5 - d, 9.95);
+    let want = std::f64::consts::PI * 10.0 / 3.0 * (9.0 + 1.5 + 0.25) + 0.12f64.powi(3)
+        - std::f64::consts::PI * h / 3.0 * (a * a + a * b + b * b)
+        - 0.02f64.powi(2) * 0.07;
+    for (inset, rel) in [(2e-5, 1e-6), (1e-4, 1e-7)] {
+        let hollow = padded(inset).shell(&top, 0.01, -0.05).unwrap();
+        assert_eq!(hollow.solid_count().unwrap(), 1, "inset {inset}");
+        assert_close(volume(&hollow), want, rel, &format!("inset {inset}"));
+        shot(&hollow, &format!("shell-pad-{inset}-inside-the-rim"));
     }
-    shot(&padded(1e-4).shell(&top, 0.01, -0.05).unwrap(), "shell-pad-clear-of-the-rim");
 }
 
 /// Rig case shell/4711: a 60 x 40 x 10 block with an r3 through hole at (22.5, 7), 4 from the
@@ -361,6 +370,30 @@ fn blends_take_a_size_per_edge() {
     let chord = c.blend(Blend::Chord, &tops[..1], &[2.0 * 2f64.sqrt()], 0.1).unwrap();
     assert_close(volume(&chord), 8000.0 - q * 4.0 * 20.0, 2e-6, "chord");
     assert!(c.blend(Blend::Round, &tops, &[2.0], 0.1).is_err());
+}
+
+/// A chain of one edge takes the whole law along that edge: the round of [`Brep::fillet_variable`],
+/// from either end. Edges that are not one chain (two of the cube's parallel top edges) are refused.
+#[test]
+fn a_variable_round_along_a_chain_of_one_edge_is_the_edge_round() {
+    let c = cube(20.0);
+    let knots = [0.0, 0.0, 1.0, 1.0];
+    for start in [[0.0, 20.0, 20.0], [20.0, 20.0, 20.0]] {
+        let one = c.fillet_variable([10.0, 20.0, 20.0], 0.1, start, 1, &knots, &[3.0, 1.0]).unwrap();
+        let chain = c.fillet_variable_chain(&[[10.0, 20.0, 20.0]], 0.1, start, 1, &knots, &[3.0, 1.0]).unwrap();
+        assert_close(volume(&chain), volume(&one), 1e-9, "a chain of one edge");
+        // At 0.5 mm inward from both faces, R3 removes the point and R1
+        // retains it: (R - 0.5) sqrt(2) exceeds R only for R > 1.707.
+        // Sample well away from the ends; the law still clearly separates them.
+        for x in [2.0, 18.0] {
+            let expected = if (x - start[0]).abs() < 10.0 { crate::PointClass::Outside } else { crate::PointClass::Inside };
+            let point = [x, 19.5, 19.5];
+            assert_eq!(one.classify_point(point).unwrap(), expected);
+            assert_eq!(chain.classify_point(point).unwrap(), expected);
+        }
+    }
+    let apart = c.fillet_variable_chain(&[[10.0, 20.0, 20.0], [10.0, 0.0, 20.0]], 0.1, [0.0, 20.0, 20.0], 1, &knots, &[3.0, 1.0]);
+    assert!(matches!(apart, Err(Error::Unported(_))), "{:?}", apart.err());
 }
 
 /// A variable round is the union of its balls: in each plane square to the edge, the corner cut off
@@ -495,7 +528,8 @@ fn draft_tilts_a_side_about_its_line_on_the_neutral_plane() {
     let out = c.draft(&side, 0.1, [0.0; 3], up, up, -5.0 * deg).unwrap();
     assert!((out.volume(ACC).unwrap() - (8000.0 + wedge)).abs() < 1e-6);
     // The top isn't parallel to the pull.
-    assert_eq!(c.draft(&[[10.0, 10.0, 20.0]], 0.1, [0.0; 3], up, up, 5.0 * deg).unwrap_err(), Error::Unsupported);
+    let across = Error::Refused(solidcore_ops::Error::Unsupported("a drafted plane is not parallel to the pull"));
+    assert_eq!(c.draft(&[[10.0, 10.0, 20.0]], 0.1, [0.0; 3], up, up, 5.0 * deg).unwrap_err(), across);
     assert_eq!(c.draft(&side, 0.1, [0.0; 3], up, up, 0.0).unwrap_err(), Error::Argument);
     assert_eq!(c.draft(&[], 0.1, [0.0; 3], up, up, 5.0 * deg).unwrap_err(), Error::Argument);
     assert_untouched(&c, 8000.0, [6, 12, 8]);
@@ -530,4 +564,43 @@ fn a_setback_corner_left_open_returns_its_hole() {
     assert!(matches!(refused, Err(Error::CornerRefused { corner: 0 })), "{refused:?}");
     let refused = b.blend_setback(Blend::Round, &edges[..2], &[5.0; 2], &[[60.0, 40.0, 20.0]], &[8.0], 0.1);
     assert!(matches!(refused, Err(Error::CornerRefused { corner: 0 })), "{refused:?}");
+}
+
+#[test]
+fn edge_index_blends_match_point_picks_and_reject_bad_indices() {
+    let c = cube(20.0);
+    let edge_mid = [10.0, 20.0, 20.0];
+    let (by_pt, d_pt) = c.blend_dropping(Blend::Round, Turn::Mitre, &[edge_mid], &[2.0], 0.1).unwrap();
+    let edge_idx = (0..12)
+        .find(|&i| {
+            let Ok((b, _)) = c.blend_dropping_edges(Blend::Round, Turn::Mitre, &[i], &[2.0]) else { return false };
+            (volume(&b) - volume(&by_pt)).abs() < 1e-6 && b.classify_point([10.0, 19.5, 19.5]).ok() == Some(crate::PointClass::Outside)
+        })
+        .expect("an edge matching the top-front round");
+    let (by_idx, d_idx) = c.blend_dropping_edges(Blend::Round, Turn::Mitre, &[edge_idx], &[2.0]).unwrap();
+    assert_eq!(d_pt, d_idx);
+    assert_close(volume(&by_idx), volume(&by_pt), 1e-9, "blend_dropping_edges");
+
+    // Repeated index takes first size and propagates dropped flags per input slot.
+    let (dup, d_dup) = c.blend_dropping_edges(Blend::Round, Turn::Mitre, &[edge_idx, edge_idx], &[2.0, 3.0]).unwrap();
+    assert_eq!(d_dup.len(), 2);
+    assert_close(volume(&dup), volume(&by_pt), 1e-9, "duplicate index takes first size");
+
+    let knots = [0.0, 0.0, 1.0, 1.0];
+    let var_pt = c.fillet_variable(edge_mid, 0.1, [0.0, 20.0, 20.0], 1, &knots, &[3.0, 1.0]).unwrap();
+    let var_idx = c.fillet_variable_edge(edge_idx, [0.0, 20.0, 20.0], 1, &knots, &[3.0, 1.0]).unwrap();
+    assert_close(volume(&var_idx), volume(&var_pt), 1e-9, "fillet_variable_edge");
+    let chain_idx = c.fillet_variable_chain_edges(&[edge_idx], [0.0, 20.0, 20.0], 1, &knots, &[3.0, 1.0]).unwrap();
+    assert_close(volume(&chain_idx), volume(&var_pt), 1e-9, "fillet_variable_chain_edges");
+
+    let sides_pt = c.chamfer_sides(&[edge_mid], 0.1, 5.0, ChamferSecond::Distance(2.0), [0.0, 0.0, 1.0]).unwrap();
+    let sides_idx = c.chamfer_sides_edges(&[edge_idx], 5.0, ChamferSecond::Distance(2.0), [0.0, 0.0, 1.0]).unwrap();
+    assert_close(volume(&sides_idx), volume(&sides_pt), 1e-9, "chamfer_sides_edges");
+
+    assert_eq!(c.blend_dropping_edges(Blend::Round, Turn::Mitre, &[], &[]).err(), Some(Error::Argument));
+    assert_eq!(c.blend_dropping_edges(Blend::Round, Turn::Mitre, &[999], &[2.0]).err(), Some(Error::Argument));
+    assert_eq!(c.chamfer_sides_edges(&[], 1.0, ChamferSecond::Distance(1.0), [0.0, 0.0, 1.0]).err(), Some(Error::Argument));
+    assert_eq!(c.chamfer_sides_edges(&[999], 1.0, ChamferSecond::Distance(1.0), [0.0, 0.0, 1.0]).err(), Some(Error::Argument));
+    assert_eq!(c.fillet_variable_edge(999, [0.0; 3], 1, &knots, &[3.0, 1.0]).err(), Some(Error::Argument));
+    assert_eq!(c.fillet_variable_chain_edges(&[999], [0.0; 3], 1, &knots, &[3.0, 1.0]).err(), Some(Error::Argument));
 }

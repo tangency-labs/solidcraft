@@ -32,6 +32,7 @@ use solidcore::geom::extent1d::Extent1d;
 use solidcore::geom::vector2d::Point2;
 use solidcore::kernel::{KernelOptions, UpstreamFixes};
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
+use solidcore::math::det;
 use solidcore::math::{Point3, Vec3};
 use solidcore::nurbs::b_spline_curve::p1::{
     BSplineCurve, BSplineCurveForm, CanonicalData, KnotType,
@@ -312,7 +313,7 @@ fn grade(k: &mut Kernel, law: &Law, size: f64, off: Option<&dyn Fn(Point3) -> f6
         seams: Vec::new(),
     };
     let off = |x: Point3| off.map_or(0.0, |f| f(x));
-    let loose = [1f64.to_radians().tan(), 0.01, 0.001, 0.0001];
+    let loose = [det::tan(1f64.to_radians()), 0.01, 0.001, 0.0001];
     let ids: Vec<FaceId> = b.faces().ids().collect();
     let edges: Vec<EdgeId> = b.edge_list().to_vec();
     let on_plane = |s: &Surface, i: usize| {
@@ -452,12 +453,10 @@ fn solidcraft_kernel() -> Kernel {
 /// only where it is the ball's exact circle (as every circular round's section is); and the
 /// trace and
 /// ends the fork's net is certified over, the variable round's spans tested against its law
-/// (`fillet_variable_span_follows_fillet`, the fork's 4438859), with the blend corner's End at
-/// each end of the edge.
+/// (WR-646, the fork's 4438859, now the only path), with the blend corner's End at each end of
+/// the edge.
 fn fork_kernel() -> Kernel {
-    let mut k = Kernel::new(&KernelOptions::default());
-    k.fixes.fillet_variable_span_follows_fillet = true;
-    k
+    Kernel::new(&KernelOptions::default())
 }
 
 /// r = 3 + x/10: the balls' centres (x, 30 - r, 20 - r) run on a line, r proportional to
