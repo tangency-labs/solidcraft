@@ -1,3 +1,5 @@
+// They read and write exact shapes through solidcore-cadir (the `cadir` feature).
+#![cfg(feature = "cadir")]
 use super::*;
 
 /// A 10 × 20 × 30 mm box called "Block", saved by FreeCAD 1.1.4 (`fixtures/make_block_fcstd.py`).
@@ -86,7 +88,7 @@ fn the_staged_writer_is_solidcore_cadirs() {
     let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
     let record = solidcraft_kernel::brep_record(&block).unwrap();
     let (mut staged_model, mut direct) = (Model::default(), Model::default());
-    let w = staged::write_body(&mut staged_model, &record, "solidcraft:part-1", Some("box")).unwrap();
+    let w = export_build::write_body(&mut staged_model, &record, "solidcraft:part-1", Some("box")).unwrap();
     let d = solidcore_cadir::write_body(&mut direct, &record, "solidcraft:part-1", Some("box")).unwrap();
     assert_eq!(staged_model, direct);
     assert_eq!((&w.body, &w.regions, &w.faces, &w.edges), (&d.body, &d.regions, &d.faces, &d.edges));
@@ -94,7 +96,7 @@ fn the_staged_writer_is_solidcore_cadirs() {
     let mut bad = record.clone();
     bad.faces.clear();
     let words = solidcore_cadir::write_body(&mut Model::default(), &bad, "solidcraft:part-2", None).unwrap_err().to_string();
-    assert_eq!(staged::write_body(&mut Model::default(), &bad, "solidcraft:part-2", None).unwrap_err(), words);
+    assert_eq!(export_build::write_body(&mut Model::default(), &bad, "solidcraft:part-2", None).unwrap_err(), words);
 }
 
 #[test]

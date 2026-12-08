@@ -121,3 +121,86 @@ fn emboss_reports_kept_trimmed_and_profile_faces() {
         }
     }
 }
+
+/// #25861: a dome replaces only the picked face, so every other face of the body is reported as
+/// kept from its original face index and the new cap face is generated.
+#[test]
+fn dome_reports_kept_and_generated_faces() {
+    let cyl = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 13.0, 14.0).unwrap();
+    let bottom = cyl.faces(1e-3).unwrap().iter().find(|f| f.centroid.z.abs() < 1e-6).unwrap().index;
+    let domed_cyl = solidcraft_kernel::dome(&cyl, bottom, 3.0, solidcraft_kernel::DomeShape::Elliptical, false).unwrap();
+    check_kept(&domed_cyl, &cyl);
+    let h = domed_cyl.history().unwrap();
+    assert_eq!(h.faces.iter().filter(|f| f.change == Change::Kept).count(), cyl.face_count() - 1);
+    assert_eq!(h.faces.iter().filter(|f| f.change == Change::Generated && f.origins.is_empty()).count(), 1);
+    let cyl_sources = cyl.face_sources().unwrap();
+    let domed_cyl_sources = domed_cyl.face_sources().unwrap();
+    for (prov, src) in h.faces.iter().zip(domed_cyl_sources) {
+        match (prov.change, prov.origins.as_slice()) {
+            (Change::Kept, [FaceOrigin::Face { operand: 0, face }]) => assert_eq!(src, &cyl_sources[*face]),
+            (Change::Generated, []) => assert!(src.is_none()),
+            other => panic!("unexpected dome face provenance: {other:?}"),
+        }
+    }
+
+    let bx = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
+    let box_bottom = bx.faces(1e-3).unwrap().iter().find(|f| f.centroid.z.abs() < 1e-6).unwrap().index;
+    let domed_box = solidcraft_kernel::dome(&bx, box_bottom, 4.0, solidcraft_kernel::DomeShape::Elliptical, false).unwrap();
+    check_kept(&domed_box, &bx);
+    let hb = domed_box.history().unwrap();
+    assert_eq!(hb.faces.iter().filter(|f| f.change == Change::Kept).count(), bx.face_count() - 1);
+    assert!(hb.faces.iter().any(|f| f.change == Change::Generated && f.origins.is_empty()));
+    let box_sources = bx.face_sources().unwrap();
+    let domed_box_sources = domed_box.face_sources().unwrap();
+    for (prov, src) in hb.faces.iter().zip(domed_box_sources) {
+        match (prov.change, prov.origins.as_slice()) {
+            (Change::Kept, [FaceOrigin::Face { operand: 0, face }]) => assert_eq!(src, &box_sources[*face]),
+            (Change::Generated, []) => assert!(src.is_none()),
+            other => panic!("unexpected dome face provenance: {other:?}"),
+        }
+    }
+}
+
+/// tangency-labs/solidcore#3409: a wrap across a complete wall's seam turns the body about its
+/// axis, which moves only the seam. A wall a split cut into pieces has edges of the design's own
+/// between them: no wrap moves those or the other pieces, which stay kept as they were. A Ø20
+/// cylinder 20 long, its wall split by the plane through its axis (three pieces with the seam),
+/// embossed by a 6 wide outline clear of the pieces' edges (kept) and across one (refused, as
+/// across any face's edge).
+#[test]
+fn emboss_on_a_split_wall_keeps_the_other_pieces_in_place() {
+    let body = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
+    let wall = body.faces(1e-3).unwrap().iter().find(|f| (f.centroid.z - 10.0).abs() < 1e-6).unwrap().index;
+    let (split, _) = solidcraft_kernel::split_faces_with_map(&body, &[wall], &solidcraft_kernel::SplitTool::Plane(Plane::XZ)).unwrap();
+    assert_eq!(split.face_count(), 5);
+    // The edges between the pieces: lines along the axis, at the sketch's x (arc length from the
+    // line x = 0 the sketch touches, towards -X).
+    let lines: Vec<Vec3> = split.edges(1e-3).unwrap().iter().map(|e| e.mid).filter(|m| (m.z - 10.0).abs() < 1e-6).collect();
+    assert_eq!(lines.len(), 3);
+    let plane = Plane::new(Vec3::Y * 10.0, -Vec3::X, Vec3::Z).unwrap();
+    let mut wrapped = 0;
+    for offset in [0.0, 4.0, -4.0, 8.0, -8.0, 13.0, -13.0, 15.0, -15.0] {
+        let profile = Region2 { outer: rect(offset - 3.0, 5.0, offset + 3.0, 10.0), holes: vec![] };
+        let crosses = lines.iter().any(|m| (10.0 * (-m.x).atan2(m.y) - offset).abs() < 3.0);
+        match crate::emboss::emboss_cylinder(&split, &plane, std::slice::from_ref(&profile), 1.0) {
+            Ok(e) => {
+                let h = e.history().unwrap();
+                h.check(&e, &[&split]).unwrap();
+                let (rf, inf) = (e.faces(1e-3).unwrap(), split.faces(1e-3).unwrap());
+                for (f, p) in rf.iter().zip(&h.faces) {
+                    if let (Change::Kept, [FaceOrigin::Face { operand: 0, face }]) = (p.change, p.origins.as_slice()) {
+                        assert!(f.centroid.dist(inf[*face].centroid) < 1e-6, "offset {offset}: kept face {} moved", f.index);
+                    }
+                }
+                let mids: Vec<Vec3> = e.edges(1e-3).unwrap().iter().map(|x| x.mid).collect();
+                for p in &lines {
+                    assert!(mids.iter().any(|m| m.dist(*p) < 1e-6), "offset {offset}: the edge at {p:?} moved");
+                }
+                assert!(!crosses, "offset {offset}: a profile across a piece's edge is wrapped");
+                wrapped += 1;
+            }
+            Err(err) => assert!(crosses, "offset {offset}: {err}"),
+        }
+    }
+    assert!(wrapped > 0);
+}

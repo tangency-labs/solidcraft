@@ -75,9 +75,10 @@ pub const MAX_CELLS: usize = 400_000;
 const FITTED_GOAL: f64 = 1e-7;
 
 /// The same for a net built from its definition, which is that definition to rounding, so the
-/// enclosure is all that is left of the bound: the bound is about the goal, `1e-8 (1 + big)`,
-/// which is at most a tenth of the kernel's tolerance (`ZONE_TOL_3D = 1e-5`) for parts up to
-/// about a hundred mm across; a larger part gets a looser bound and, above the tolerance,
+/// enclosure is all that is left of the bound: the bound is about the goal, `1e-8 (1 + size)`
+/// with `size` the part's reach from the path's start (wherever the part sits), which is at
+/// most a tenth of the kernel's tolerance (`ZONE_TOL_3D = 1e-5`) for parts up to about a
+/// hundred mm across; a larger part gets a looser bound and, above the tolerance,
 /// keeps the fit ([`crate::primitive::primitive_creation`]'s `curve_sweep`).
 const EXACT_GOAL: f64 = 1e-8;
 
@@ -796,8 +797,8 @@ impl PathMotion {
     }
 
     /// The certified bound (module docs).
-    /// `goal_rel`: the remainder of a cell, relative to `1 + big` (the largest coordinate
-    /// met), below which the cell is not split.
+    /// `goal_rel`: the remainder of a cell, relative to `1 + size` (the part's reach from the
+    /// path's start, at most the largest coordinate met), below which the cell is not split.
     fn certify(&self, cols: &NetView, goal_rel: f64) -> Result<f64> {
         let bounds = PathBounds::new(&self.path)?;
         let (v0, v1) = cols.domain;
@@ -831,7 +832,27 @@ impl PathMotion {
             .flat_map(|c| c.pts.ctrl.iter())
             .fold(0.0_f64, |m, p| m.max(p.length()))
             .max(self.reach()? + reach);
-        let goal = goal_rel * (1.0 + big);
+        // the goal is relative to the part's size, which moving the part does not change: `big`
+        // measured from the path's start instead of the origin, never more than `big`. A sweep
+        // places its path's start at the origin (`prepare_curve_sweep`), so there it is `big`.
+        let path = self.path.canonical()?;
+        let size = match path.control_points.first() {
+            Some(s) => {
+                let from = |x: f64, y: f64, z: f64| Vec3::new(x - s.x, y - s.y, z - s.z).length();
+                let path_reach = path
+                    .control_points
+                    .iter()
+                    .fold(0.0_f64, |m, p| m.max(from(p.x, p.y, p.z)));
+                cols.columns
+                    .iter()
+                    .flat_map(|c| c.pts.ctrl.iter())
+                    .fold(0.0_f64, |m, p| m.max(from(p.x, p.y, p.z)))
+                    .max(path_reach + reach)
+            }
+            None => big,
+        };
+        let size = if size.is_finite() { size.min(big) } else { big };
+        let goal = goal_rel * (1.0 + size);
         let mut worst = 0.0_f64;
         let mut cells = 0_usize;
         for w in cuts.windows(2) {
@@ -850,11 +871,11 @@ impl PathMotion {
                 // turn adds: on an arc `R'' C` is at most `|C| (phi'' + phi'^2)` for the
                 // angle `phi` of the tangent, `phi' <= |T'| / r` and `phi'' <= |T''| / r`
                 let (d1, d2, _) = bounds.derivative_bounds(t);
-                let turn = match self.span_at(t).map(|s| s.kind) {
-                    Some(SpanKind::Arc { radius, .. }) => {
-                        d2 / radius + (d1 / radius) * (d1 / radius)
+                let span_arc = match self.span_at(t).map(|s| s.kind) {
+                    Some(SpanKind::Arc { axis, radius }) => {
+                        Some((axis, d2 / radius + (d1 / radius) * (d1 / radius)))
                     }
-                    _ => 0.0,
+                    _ => None,
                 };
                 let can_split = depth < MAX_DEPTH && cells + stack.len() < MAX_CELLS;
                 let mut cell = 0.0_f64;
@@ -863,7 +884,16 @@ impl PathMotion {
                     let f = col.eval(c) - frame.place(*cc);
                     let df = col.first(c) - frame.rate(*cc) * m;
                     let mp = col.second_bound(c);
-                    let ms = m * m * (d2 + cc.length() * turn);
+                    // On an arc turning about `axis`, the component of `frame.turn(*cc)` along
+                    // `axis` is fixed by the rotation and contributes zero to `(R(t) c)''`.
+                    let turn_term = match span_arc {
+                        Some((axis, turn)) => {
+                            let v = frame.turn(*cc);
+                            (v - axis * v.dot(axis)).length() * turn
+                        }
+                        None => 0.0,
+                    };
+                    let ms = m * m * (d2 + turn_term);
                     let rem = 0.5 * (mp + ms) * h * h;
                     if rem > goal && can_split {
                         split = true;
@@ -896,7 +926,8 @@ impl PathMotion {
 /// `|T'| <= (|N'| + |T| |w'|) / w`, `|T''| <= (|N''| + 2 D1 |w'| + |T| |w''|) / w` and
 /// `|T'''| <= (|N'''| + 3 D2 |w'| + 3 D1 |w''| + |T| |w'''|) / w`, each of `N^(k)`, `w^(k)`
 /// at most the largest of its control points over the span (convex hull), `w` at least the
-/// smallest weight, `|T|` at most the largest `|P|`.
+/// smallest weight. Taken about a point `p0` of the span ([`PathBounds::derivative_bounds`]),
+/// `T` and `N` become `T - p0` and `N - p0 w`, so `|T|` is at most the largest `|P - p0|`.
 struct PathBounds {
     n: [Spline; 4],
     w: [Spline; 4],
@@ -936,16 +967,25 @@ impl PathBounds {
     }
 
     /// Upper bounds of `|T'|`, `|T''|` and `|T'''|` over the span holding `t`.
+    ///
+    /// Shifts the span by its local anchor `p0` before applying the quotient rule:
+    /// `(N / W - p0)^(k) = ((N - p0 W) / W)^(k)` is identically equal to `(N / W)^(k)` for `k >= 1`,
+    /// while `|(N - p0 W)^(k)|` and `|T - p0|` scale with the span's local size rather than its
+    /// distance from the origin.
     fn derivative_bounds(&self, t: f64) -> (f64, f64, f64) {
         let wmin = self.w.first().map_or(0.0, |w| {
             w.local(t).iter().fold(f64::INFINITY, |m, p| m.min(p.x))
         });
-        let tmax = self.p.largest(t);
-        let nk = |k: usize| self.n.get(k).map_or(f64::INFINITY, |s| s.largest(t));
-        let wk = |k: usize| self.w.get(k).map_or(f64::INFINITY, |s| s.largest(t));
         if !(wmin > 0.0) {
             return (f64::INFINITY, f64::INFINITY, f64::INFINITY);
         }
+        let local_p = self.p.local(t);
+        let p0 = span_anchor(local_p);
+        let tmax = local_p
+            .iter()
+            .fold(0.0_f64, |m, &p| m.max((p - p0).length()));
+        let nk = |k: usize| shifted_largest(self.n.get(k), self.w.get(k), t, p0);
+        let wk = |k: usize| self.w.get(k).map_or(f64::INFINITY, |s| s.largest(t));
         let d1 = (nk(1) + tmax * wk(1)) / wmin;
         let d2 = (nk(2) + 2.0 * d1 * wk(1) + tmax * wk(2)) / wmin;
         let d3 = (nk(3) + 3.0 * d2 * wk(1) + 3.0 * d1 * wk(2) + tmax * wk(3)) / wmin;
@@ -1262,8 +1302,8 @@ impl Column {
         }
     }
 
-    /// An upper bound of `|P''|` over the span holding `v`: the quotient rule on the control
-    /// polygons' hulls, as for the path ([`PathBounds`]).
+    /// An upper bound of `|P''|` over the span holding `v`: the quotient rule on the shifted
+    /// control polygons' hulls (`P - p0 = (N - p0 W) / W`), as for the path ([`PathBounds`]).
     fn second_bound(&self, v: f64) -> f64 {
         match &self.rat {
             None => self.poly[1].largest(v),
@@ -1272,12 +1312,45 @@ impl Column {
                 if !(wmin > 0.0) {
                     return f64::INFINITY;
                 }
-                let pmax = self.pts.largest(v);
-                let d1 = (n1.largest(v) + pmax * w1.largest(v)) / wmin;
-                (n2.largest(v) + 2.0 * d1 * w1.largest(v) + pmax * w2.largest(v)) / wmin
+                let local_p = self.pts.local(v);
+                let p0 = span_anchor(local_p);
+                let pmax = local_p
+                    .iter()
+                    .fold(0.0_f64, |m, &p| m.max((p - p0).length()));
+                let d1 = (shifted_largest(Some(n1), Some(w1), v, p0) + pmax * w1.largest(v)) / wmin;
+                (shifted_largest(Some(n2), Some(w2), v, p0)
+                    + 2.0 * d1 * w1.largest(v)
+                    + pmax * w2.largest(v))
+                    / wmin
             }
         }
     }
+}
+
+/// Midpoint of the local control polygon's endpoints (or origin if empty), used as a translation
+/// anchor so rational derivative bounds depend on the span's own size rather than its world
+/// coordinates.
+fn span_anchor(local: &[Vec3]) -> Vec3 {
+    match (local.first(), local.last()) {
+        (Some(&a), Some(&b)) => (a + b) * 0.5,
+        _ => Vec3::ZERO,
+    }
+}
+
+/// Convex-hull upper bound of `|(N - p0 W)^(k)(t)|` over the span holding `t`, where `n` and `w`
+/// carry `N^(k)` and `W^(k)` in the same B-spline basis.
+fn shifted_largest(n: Option<&Spline>, w: Option<&Spline>, t: f64, p0: Vec3) -> f64 {
+    let (Some(n), Some(w)) = (n, w) else {
+        return f64::INFINITY;
+    };
+    let nl = n.local(t);
+    let wl = w.local(t);
+    if nl.len() != wl.len() {
+        return f64::INFINITY;
+    }
+    nl.iter()
+        .zip(wl)
+        .fold(0.0_f64, |m, (&np, &wp)| m.max((np - p0 * wp.x).length()))
 }
 
 /// A copy of a 3D path and its spans, with a closing frame when the path is closed:
