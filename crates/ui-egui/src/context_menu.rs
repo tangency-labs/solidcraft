@@ -4613,7 +4613,11 @@ mod tests {
                 .map(|i| sk.curves[i].id.clone())
         }
         .expect("the box's edge along y = 0 is projected");
-        assert!(h.app.run("sketch.trim", json!({"curve":edge,"at":[cut.x,cut.y]})).is_err(), "a linked edge is not trimmed");
+        // Trim cuts a live copy of a projected edge and hides the edge itself (#8979); undo brings
+        // the edge back so Break Link below starts from the whole projection.
+        let live = h.app.run("sketch.trim", json!({"curve":edge,"at":[cut.x,cut.y]})).unwrap();
+        assert_eq!(live["result"]["follows"], json!(edge), "a linked edge is trimmed live: {live}");
+        h.app.run("edit.undo", json!({})).unwrap();
 
         h.call("ui.view", json!({"view":"top"}));
         h.app.cam.distance = 80.0;
