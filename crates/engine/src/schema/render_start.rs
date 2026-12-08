@@ -87,8 +87,7 @@ fn read(params: &Value) -> Result<(), String> {
     // A named saved job's kind is known only at execution. Inline jobs are
     // checked above. Lowering still rejects any non-GPU or absent saved job.
     let saved_selector = params.get("experimental_executor").and_then(Value::as_str) == Some("wavefront_v2")
-        && (params.get("setup").is_some_and(|v| !v.is_null())
-            || params.get("settings").and_then(|v| v.get("job")).is_some_and(|v| !v.is_null()));
+        && (params.get("setup").is_some_and(|v| !v.is_null()) || params.get("settings").and_then(|v| v.get("job")).is_some_and(|v| !v.is_null()));
     let progressive = saved_selector || params.get("progressive").and_then(Value::as_bool) == Some(true);
     if let Some(message) = crate::cmd::render_form_refusal(params, progressive) {
         return Err(message.into());

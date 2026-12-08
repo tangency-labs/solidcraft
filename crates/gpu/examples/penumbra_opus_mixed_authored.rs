@@ -36,7 +36,7 @@ fn refusal(s: &mut Session, input: &Value, guard: &str) -> Result<Value, Box<dyn
             other => return Err(format!("{command} failed the {guard} witness: {other:?}").into()),
         }
     }
-    assert_eq!(matched[0].replace("render.preflight","render.start"), matched[1]);
+    assert_eq!(matched[0].replace("render.preflight", "render.start"), matched[1]);
     Ok(json!(matched))
 }
 
@@ -48,12 +48,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let full_studio = true;
     let full = true;
     let presentation = false;
-    let detail=a.get(5).is_some_and(|x|x=="--detail");
-    let quality=a.get(5).is_some_and(|x|x=="--quality");
-    let quality_wide=a.get(5).is_some_and(|x|x=="--quality-wide");
-    let detail=detail || quality;
-    let quality=quality || quality_wide;
-    if !(a.len()==5 || a.len()==6 && (detail || quality)) {
+    let detail = a.get(5).is_some_and(|x| x == "--detail");
+    let quality = a.get(5).is_some_and(|x| x == "--quality");
+    let quality_wide = a.get(5).is_some_and(|x| x == "--quality-wide");
+    let detail = detail || quality;
+    let quality = quality || quality_wide;
+    if !(a.len() == 5 || a.len() == 6 && (detail || quality)) {
         return Err("usage: penumbra_opus_mixed SUBSET.sc PROVENANCE.json REPO_ROOT NEW_OUT".into());
     }
     let bytes = fs::read(&a[1])?;
@@ -223,43 +223,47 @@ fn main() -> Result<(), Box<dyn Error>> {
         p["settings"]["coats"] = json!(coats);
     }
     if detail {
-        p["settings"]["camera"]=json!({"target":[-44.0,-20.0,56.0],"yaw":-0.31,
+        p["settings"]["camera"] = json!({"target":[-44.0,-20.0,56.0],"yaw":-0.31,
             "pitch":0.44,"distance":420.0,"fov":0.48});
     }
-    let authored_optics=info["optics_from_original"].as_array().ok_or("optics")?;
-    assert_eq!(authored_optics.len(),2);
-    assert_eq!(bodies,346);
-    p["settings"]["optics"]=Value::Array(authored_optics.clone());
+    let authored_optics = info["optics_from_original"].as_array().ok_or("optics")?;
+    assert_eq!(authored_optics.len(), 2);
+    assert_eq!(bodies, 346);
+    p["settings"]["optics"] = Value::Array(authored_optics.clone());
     let mut old = Session::new(solidcraft_io::read_design(&bytes)?);
     old.set_render_job_host(Some(CpuHost::cooperative()))?;
     old.register_render_job_host(wavefront::extended_authored_benchmark_host()?)?;
-    let old_check=old.execute("render.preflight",&p).err().ok_or("opaque-only profile unexpectedly accepted full optics")?.to_string();
-    let old_start=old.execute("render.start",&p).err().ok_or("opaque-only profile unexpectedly started full optics")?.to_string();
-    assert_eq!(old_check.replace("render.preflight","render.start"),old_start);
-    scene.register_render_job_host(if quality { wavefront::mixed_authored_glass_quality_benchmark_host()? }
-        else { wavefront::mixed_authored_glass_benchmark_host()? })?;
-    let original_proxy_refused=refusal(&mut scene,&p,"straight transparent shadows")?;
+    let old_check = old.execute("render.preflight", &p).err().ok_or("opaque-only profile unexpectedly accepted full optics")?.to_string();
+    let old_start = old.execute("render.start", &p).err().ok_or("opaque-only profile unexpectedly started full optics")?.to_string();
+    assert_eq!(old_check.replace("render.preflight", "render.start"), old_start);
+    scene.register_render_job_host(if quality {
+        wavefront::mixed_authored_glass_quality_benchmark_host()?
+    } else {
+        wavefront::mixed_authored_glass_benchmark_host()?
+    })?;
+    let original_proxy_refused = refusal(&mut scene, &p, "straight transparent shadows")?;
     for a in p["settings"]["optics"].as_array_mut().ok_or("staged optics")? {
-        assert_eq!(a["optics"]["shadow_transmission"],true);
-        a["optics"]["shadow_transmission"]=json!(false);
+        assert_eq!(a["optics"]["shadow_transmission"], true);
+        a["optics"]["shadow_transmission"] = json!(false);
     }
-    let mut no_map=p.clone();
+    let mut no_map = p.clone();
     no_map["raytrace"].as_object_mut().unwrap().remove("textures");
-    let no_map_refused=refusal(&mut scene,&no_map,"requires an opaque atlas")?;
-    let mut over=p.clone();over["samples"]=json!(49);
-    let oversampling_refused=if quality { Value::Null } else { refusal(&mut scene,&over,"48 samples")? };
+    let no_map_refused = refusal(&mut scene, &no_map, "requires an opaque atlas")?;
+    let mut over = p.clone();
+    over["samples"] = json!(49);
+    let oversampling_refused = if quality { Value::Null } else { refusal(&mut scene, &over, "48 samples")? };
     if quality {
-        let mut too_many=p.clone();
-        too_many["samples"]=json!(193);
-        refusal(&mut scene,&too_many,"192 samples")?;
-        let mut proxy=p.clone();
-        proxy["settings"]["optics"]=Value::Array(authored_optics.clone());
-        refusal(&mut scene,&proxy,"straight transparent shadows")?;
-        for (samples,seed) in if quality_wide { vec![(192,37)] } else { vec![(48,37),(48,113),(192,37),(192,113)] } {
-            let mut arm=p.clone();
-            arm["samples"]=json!(samples);
-            arm["seed"]=json!(seed);
-            capture(&mut scene,&arm,out,&format!("quality-{samples}-{seed}"))?;
+        let mut too_many = p.clone();
+        too_many["samples"] = json!(193);
+        refusal(&mut scene, &too_many, "192 samples")?;
+        let mut proxy = p.clone();
+        proxy["settings"]["optics"] = Value::Array(authored_optics.clone());
+        refusal(&mut scene, &proxy, "straight transparent shadows")?;
+        for (samples, seed) in if quality_wide { vec![(192, 37)] } else { vec![(48, 37), (48, 113), (192, 37), (192, 113)] } {
+            let mut arm = p.clone();
+            arm["samples"] = json!(samples);
+            arm["seed"] = json!(seed);
+            capture(&mut scene, &arm, out, &format!("quality-{samples}-{seed}"))?;
         }
         assert_eq!(scene.doc.to_json(), original_doc);
         return Ok(());
@@ -272,12 +276,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let enabled = capture(&mut scene, &p, out, "mixed-opus")?;
     let mut matched = p.clone();
     for a in matched["settings"]["optics"].as_array_mut().ok_or("staged optics")? {
-        a["optics"]["ior"]=json!(1.0);
-        a["optics"]["absorption_per_mm"]=json!([0.0,0.0,0.0]);
+        a["optics"]["ior"] = json!(1.0);
+        a["optics"]["absorption_per_mm"] = json!([0.0, 0.0, 0.0]);
     }
     let unity = capture(&mut scene, &matched, out, "matched-opus")?;
-    assert_ne!(enabled.0,unity.0);
-    assert_ne!(enabled.1,unity.1);
+    assert_ne!(enabled.0, unity.0);
+    assert_ne!(enabled.1, unity.1);
     assert_eq!(scene.doc.to_json(), original_doc);
     fs::write(out.join("combined-parameters.json"), serde_json::to_vec_pretty(&p)?)?;
     fs::write(

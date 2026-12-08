@@ -26,11 +26,7 @@ pub struct Features(pub u8);
 impl Features {
     pub const NONE: Self = Self(0);
     pub fn from_effects(effects: &[Effect]) -> Self {
-        Self(
-            effects
-                .iter()
-                .fold(0, |mask, effect| mask | (1 << *effect as u8)),
-        )
+        Self(effects.iter().fold(0, |mask, effect| mask | (1 << *effect as u8)))
     }
     pub fn has(self, effect: Effect) -> bool {
         self.0 & (1 << effect as u8) != 0
@@ -99,8 +95,7 @@ fn fit_preview(size: [u32; 2], caps: Caps) -> Option<[u32; 2]> {
         return Some(size);
     }
     let long = size[0].max(size[1]);
-    let scale =
-        |n: u32| size.map(|s| ((u64::from(s) * u64::from(n) / u64::from(long)) as u32).max(1));
+    let scale = |n: u32| size.map(|s| ((u64::from(s) * u64::from(n) / u64::from(long)) as u32).max(1));
     let (mut low, mut high) = (1, long.min(caps.max_side));
     let mut best = None;
     while low <= high {
@@ -122,16 +117,8 @@ fn fits(s: [u32; 2], c: Caps) -> bool {
     s[0].max(s[1]) <= c.max_side && u64::from(s[0]) * u64::from(s[1]) <= c.max_pixels
 }
 fn try_plan(recipe: Recipe, caps: Caps) -> Result<Plan, Reject> {
-    for effect in [
-        Effect::Glass,
-        Effect::RoughGlass,
-        Effect::Dispersion,
-        Effect::Caustics,
-        Effect::Adaptive,
-        Effect::Denoise,
-    ] {
-        let glass_implied = effect == Effect::Glass
-            && (recipe.required.has(Effect::RoughGlass) || recipe.required.has(Effect::Dispersion));
+    for effect in [Effect::Glass, Effect::RoughGlass, Effect::Dispersion, Effect::Caustics, Effect::Adaptive, Effect::Denoise] {
+        let glass_implied = effect == Effect::Glass && (recipe.required.has(Effect::RoughGlass) || recipe.required.has(Effect::Dispersion));
         if (recipe.required.has(effect) || glass_implied) && !caps.features.has(effect) {
             return Err(Reject::Unsupported(effect));
         }
@@ -152,10 +139,7 @@ fn try_plan(recipe: Recipe, caps: Caps) -> Result<Plan, Reject> {
         Quality::Final => (384, 12),
     };
     let spectral = recipe.required.has(Effect::Dispersion);
-    let mut samples = recipe
-        .manual
-        .samples
-        .unwrap_or(preferred.min(caps.max_samples));
+    let mut samples = recipe.manual.samples.unwrap_or(preferred.min(caps.max_samples));
     if spectral && !samples.is_multiple_of(3) {
         if recipe.manual.samples.is_some() {
             return Err(Reject::DispersionNeedsTriplets);
@@ -165,12 +149,8 @@ fn try_plan(recipe: Recipe, caps: Caps) -> Result<Plan, Reject> {
     if !(1..=caps.max_samples).contains(&samples) {
         return Err(Reject::SampleLimit);
     }
-    let glass =
-        recipe.required.has(Effect::Glass) || recipe.required.has(Effect::RoughGlass) || spectral;
-    let bounces = recipe
-        .manual
-        .bounces
-        .unwrap_or(bounces.min(caps.max_bounces));
+    let glass = recipe.required.has(Effect::Glass) || recipe.required.has(Effect::RoughGlass) || spectral;
+    let bounces = recipe.manual.bounces.unwrap_or(bounces.min(caps.max_bounces));
     if !((if glass { 3 } else { 1 })..=caps.max_bounces).contains(&bounces) {
         return Err(Reject::BounceLimit);
     }
@@ -184,28 +164,18 @@ fn try_plan(recipe: Recipe, caps: Caps) -> Result<Plan, Reject> {
         bounces,
         requested: recipe.required,
         keep_raw: true,
-        filtered_derivative: recipe.required.has(Effect::Denoise)
-            || (recipe.quality == Quality::Preview && caps.features.has(Effect::Denoise)),
+        filtered_derivative: recipe.required.has(Effect::Denoise) || (recipe.quality == Quality::Preview && caps.features.has(Effect::Denoise)),
     })
 }
-pub fn resolve(
-    recipe: Recipe,
-    penumbra: Option<Caps>,
-    qualified_cpu: Option<Caps>,
-) -> Result<Plan, Reject> {
+pub fn resolve(recipe: Recipe, penumbra: Option<Caps>, qualified_cpu: Option<Caps>) -> Result<Plan, Reject> {
     if recipe.size.contains(&0) {
         return Err(Reject::InvalidSize);
     }
-    let primary = penumbra
-        .filter(|c| c.producer == Producer::Penumbra)
-        .map_or(Err(Reject::NoProducer), |c| try_plan(recipe, c));
+    let primary = penumbra.filter(|c| c.producer == Producer::Penumbra).map_or(Err(Reject::NoProducer), |c| try_plan(recipe, c));
     if primary.is_ok() || !recipe.allow_qualified_cpu {
         return primary;
     }
-    match qualified_cpu
-        .filter(|c| c.producer == Producer::QualifiedCpu)
-        .map(|c| try_plan(recipe, c))
-    {
+    match qualified_cpu.filter(|c| c.producer == Producer::QualifiedCpu).map(|c| try_plan(recipe, c)) {
         Some(Ok(plan)) => Ok(plan),
         _ => primary,
     }
@@ -229,17 +199,8 @@ pub fn invalidate(previous: Snapshot, next: Snapshot) -> Invalidate {
     }
 }
 /// A preview or changed CAD snapshot never replaces a final master.
-pub fn may_publish_final(
-    requested: Plan,
-    current_snapshot: Snapshot,
-    current_job: u64,
-    completing_job: u64,
-    cancelled: bool,
-) -> bool {
-    !cancelled
-        && requested.quality != Quality::Preview
-        && requested.snapshot == current_snapshot
-        && current_job == completing_job
+pub fn may_publish_final(requested: Plan, current_snapshot: Snapshot, current_job: u64, completing_job: u64, cancelled: bool) -> bool {
+    !cancelled && requested.quality != Quality::Preview && requested.snapshot == current_snapshot && current_job == completing_job
 }
 
 #[cfg(test)]
@@ -252,12 +213,7 @@ mod tests {
             max_pixels: 524288,
             max_samples: 512,
             max_bounces: 16,
-            features: Features::from_effects(&[
-                Effect::Glass,
-                Effect::RoughGlass,
-                Effect::Dispersion,
-                Effect::Denoise,
-            ]),
+            features: Features::from_effects(&[Effect::Glass, Effect::RoughGlass, Effect::Dispersion, Effect::Denoise]),
             raw_linear: true,
         }
     }
@@ -265,19 +221,9 @@ mod tests {
         Recipe {
             quality: q,
             size: [600, 400],
-            snapshot: Snapshot {
-                document: 1,
-                geometry: 2,
-                transforms: 3,
-                material_bindings: 4,
-                lights: 5,
-                camera: 6,
-            },
+            snapshot: Snapshot { document: 1, geometry: 2, transforms: 3, material_bindings: 4, lights: 5, camera: 6 },
             required: Features::NONE,
-            manual: Manual {
-                samples: None,
-                bounces: None,
-            },
+            manual: Manual { samples: None, bounces: None },
             allow_qualified_cpu: false,
         }
     }
@@ -297,41 +243,16 @@ mod tests {
         let p = resolve(r, Some(caps()), None).unwrap();
         assert_eq!((p.size, p.samples, p.bounces), ([600, 400], 384, 12));
         assert!(p.keep_raw && !p.filtered_derivative);
-        assert_eq!(
-            resolve(
-                r,
-                Some(Caps {
-                    raw_linear: false,
-                    ..caps()
-                }),
-                None
-            ),
-            Err(Reject::NoLinearMaster)
-        );
+        assert_eq!(resolve(r, Some(Caps { raw_linear: false, ..caps() }), None), Err(Reject::NoLinearMaster));
     }
     #[test]
     fn exact_advanced_controls_are_not_rounded() {
         let mut r = recipe(Quality::Studio);
         r.required = Features::from_effects(&[Effect::Dispersion]);
         r.manual.samples = Some(47);
-        assert_eq!(
-            resolve(r, Some(caps()), None),
-            Err(Reject::DispersionNeedsTriplets)
-        );
+        assert_eq!(resolve(r, Some(caps()), None), Err(Reject::DispersionNeedsTriplets));
         r.manual.samples = None;
-        assert_eq!(
-            resolve(
-                r,
-                Some(Caps {
-                    max_samples: 47,
-                    ..caps()
-                }),
-                None
-            )
-            .unwrap()
-            .samples,
-            45
-        );
+        assert_eq!(resolve(r, Some(Caps { max_samples: 47, ..caps() }), None).unwrap().samples, 45);
         r.manual.bounces = Some(2);
         assert_eq!(resolve(r, Some(caps()), None), Err(Reject::BounceLimit));
     }
@@ -339,90 +260,31 @@ mod tests {
     fn fallback_must_be_explicit_and_support_the_entire_recipe() {
         let mut r = recipe(Quality::Final);
         r.required = Features::from_effects(&[Effect::Caustics]);
-        let cpu = Caps {
-            producer: Producer::QualifiedCpu,
-            features: r.required,
-            ..caps()
-        };
-        assert_eq!(
-            resolve(r, Some(caps()), Some(cpu)),
-            Err(Reject::Unsupported(Effect::Caustics))
-        );
+        let cpu = Caps { producer: Producer::QualifiedCpu, features: r.required, ..caps() };
+        assert_eq!(resolve(r, Some(caps()), Some(cpu)), Err(Reject::Unsupported(Effect::Caustics)));
         r.allow_qualified_cpu = true;
-        assert_eq!(
-            resolve(r, Some(caps()), Some(cpu)).unwrap().producer,
-            Producer::QualifiedCpu
-        );
-        assert_eq!(
-            resolve(
-                r,
-                Some(caps()),
-                Some(Caps {
-                    features: Features::NONE,
-                    ..cpu
-                })
-            ),
-            Err(Reject::Unsupported(Effect::Caustics))
-        );
+        assert_eq!(resolve(r, Some(caps()), Some(cpu)).unwrap().producer, Producer::QualifiedCpu);
+        assert_eq!(resolve(r, Some(caps()), Some(Caps { features: Features::NONE, ..cpu })), Err(Reject::Unsupported(Effect::Caustics)));
     }
     #[test]
     fn reuse_respects_cad_edit_boundaries_and_stale_result_never_wins() {
         let r = recipe(Quality::Studio);
         let p = resolve(r, Some(caps()), None).unwrap();
         let orig = r.snapshot;
-        let new_material = Snapshot {
-            material_bindings: 8,
-            ..orig
-        };
+        let new_material = Snapshot { material_bindings: 8, ..orig };
         assert_eq!(invalidate(orig, new_material), Invalidate::Transport);
-        assert_eq!(
-            invalidate(
-                orig,
-                Snapshot {
-                    transforms: 8,
-                    ..orig
-                }
-            ),
-            Invalidate::RefitAndTransport
-        );
-        assert_eq!(
-            invalidate(
-                orig,
-                Snapshot {
-                    geometry: 8,
-                    ..orig
-                }
-            ),
-            Invalidate::RebuildGeometry
-        );
+        assert_eq!(invalidate(orig, Snapshot { transforms: 8, ..orig }), Invalidate::RefitAndTransport);
+        assert_eq!(invalidate(orig, Snapshot { geometry: 8, ..orig }), Invalidate::RebuildGeometry);
         assert!(may_publish_final(p, orig, 4, 4, false));
         assert!(!may_publish_final(p, new_material, 4, 4, false));
         assert!(!may_publish_final(p, orig, 5, 4, false));
         assert!(!may_publish_final(p, orig, 4, 4, true));
-        assert!(!may_publish_final(
-            Plan {
-                quality: Quality::Preview,
-                ..p
-            },
-            orig,
-            4,
-            4,
-            false
-        ));
+        assert!(!may_publish_final(Plan { quality: Quality::Preview, ..p }, orig, 4, 4, false));
     }
     #[test]
     fn fit_handles_extreme_aspects_without_overflow() {
         let s = fit_preview([u32::MAX, 1], caps()).unwrap();
         assert_eq!(s, [1024, 1]);
-        assert_eq!(
-            fit_preview(
-                [1, 1],
-                Caps {
-                    max_pixels: 0,
-                    ..caps()
-                }
-            ),
-            None
-        );
+        assert_eq!(fit_preview([1, 1], Caps { max_pixels: 0, ..caps() }), None);
     }
 }

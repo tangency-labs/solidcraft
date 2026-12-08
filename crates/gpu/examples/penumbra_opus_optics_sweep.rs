@@ -100,15 +100,18 @@ fn main() -> Result<(), Box<dyn Error>> {
         let step = i * 2;
         assert_eq!(q["step"].as_f64(), Some(step as f64));
         let reply = s.execute("motion.play", &json!({"study":STUDY,"step":step}))?;
-        let err = pose_error(pose(&reply)?,pose(q)?)?;
+        let err = pose_error(pose(&reply)?, pose(q)?)?;
         assert!(err < 1e-10);
         let got = product_scene::extract_where(&s, |b| b.name == NAME)?;
-        assert_eq!(got.meshes.len(),1);
-        let mut rotor=got.meshes[0].clone();
-        assert_eq!(rotor.mesh.triangles.len(),120);
+        assert_eq!(got.meshes.len(), 1);
+        let mut rotor = got.meshes[0].clone();
+        assert_eq!(rotor.mesh.triangles.len(), 120);
         let mesh = &rotor.mesh;
-        let pos: Vec<_> = mesh.positions.iter().map(|p| [p.x,p.y,p.z]).collect();
-        fs::write(out.join(format!("mesh-{step:02}.json")),serde_json::to_vec(&json!({"positions_mm":pos,"triangles":mesh.triangles,"target":target,"step":step}))?)?;
+        let pos: Vec<_> = mesh.positions.iter().map(|p| [p.x, p.y, p.z]).collect();
+        fs::write(
+            out.join(format!("mesh-{step:02}.json")),
+            serde_json::to_vec(&json!({"positions_mm":pos,"triangles":mesh.triangles,"target":target,"step":step}))?,
+        )?;
         let bounds = rotor.mesh.bounds();
         let target = (bounds.min + bounds.max) * 0.5;
         let size = bounds.max - bounds.min;
@@ -130,20 +133,20 @@ fn main() -> Result<(), Box<dyn Error>> {
            }
         }))?;
 
-        fs::write(out.join(format!("request-{step:02}.json")),serde_json::to_vec(&json!({"request":r,"options":p,"ior":ior,"extinction":a}))?)?;
+        fs::write(out.join(format!("request-{step:02}.json")), serde_json::to_vec(&json!({"request":r,"options":p,"ior":ior,"extinction":a}))?)?;
         let sc = scene(vec![rotor]);
-        for seed in [37u32,113,211] {
-            let tag=format!("pose-{step:02}-seed-{seed}");
-            let mut cfg=p;
-            cfg.seed=seed;
-            let tick=std::time::Instant::now();
-            let result=capture(&host,i as u64*256+seed as u64+1,sc.clone(),&r,cfg,out,&tag);
-            let error=result.err().map(|e|e.to_string());
+        for seed in [37u32, 113, 211] {
+            let tag = format!("pose-{step:02}-seed-{seed}");
+            let mut cfg = p;
+            cfg.seed = seed;
+            let tick = std::time::Instant::now();
+            let result = capture(&host, i as u64 * 256 + seed as u64 + 1, sc.clone(), &r, cfg, out, &tag);
+            let error = result.err().map(|e| e.to_string());
             println!("{tag} {error:?}");
             runs.push(json!({"step":step,"seed":seed,"variant":tag,"error":error,"wall_ms":tick.elapsed().as_secs_f64()*1000.}));
         }
     }
     assert_eq!(fs::read(path)?, bytes);
-    fs::write(out.join("sweep.json"),serde_json::to_vec_pretty(&json!({"design":sha,"results":runs}))?)?;
+    fs::write(out.join("sweep.json"), serde_json::to_vec_pretty(&json!({"design":sha,"results":runs}))?)?;
     Ok(())
 }

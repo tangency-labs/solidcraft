@@ -26,37 +26,11 @@ fn center(i: usize) -> Vec3 {
     Vec3::new((i % 10) as f64 * 14. - 63., (i / 10) as f64 * 14. - 28., 0.)
 }
 fn body(i: usize, mesh: bool, modified: bool, overlap: bool, high_shadow: bool) -> R<ProductMesh> {
-    let pos = if overlap && i == 49 {
-        center(48)
-    } else {
-        center(i)
-    };
-    let points = [
-        [-4., -4., -2.],
-        [4., -4., -2.],
-        [4., 4., -2.],
-        [-4., 4., -2.],
-        [-4., -4., 2.],
-        [4., -4., 2.],
-        [4., 4., 2.],
-        [-4., 4., 2.],
-    ]
-    .map(|[a, b, c]| pos + Vec3::new(a, b, c));
+    let pos = if overlap && i == 49 { center(48) } else { center(i) };
+    let points = [[-4., -4., -2.], [4., -4., -2.], [4., 4., -2.], [-4., 4., -2.], [-4., -4., 2.], [4., -4., 2.], [4., 4., 2.], [-4., 4., 2.]]
+        .map(|[a, b, c]| pos + Vec3::new(a, b, c));
     let mut m = Mesh::default();
-    for f in [
-        [0, 2, 1],
-        [0, 3, 2],
-        [4, 5, 6],
-        [4, 6, 7],
-        [0, 1, 5],
-        [0, 5, 4],
-        [1, 2, 6],
-        [1, 6, 5],
-        [2, 3, 7],
-        [2, 7, 6],
-        [3, 0, 4],
-        [3, 4, 7],
-    ] {
+    for f in [[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]] {
         let [a, b, c] = f.map(|j| points[j]);
         if mesh {
             let (ab, bc, ca) = ((a + b) * 0.5, (b + c) * 0.5, (c + a) * 0.5);
@@ -74,33 +48,16 @@ fn body(i: usize, mesh: bool, modified: bool, overlap: bool, high_shadow: bool) 
         color: [180; 3],
         opacity: 1.,
         surface: Some(OpaqueSurface::new(Vec3::ZERO, 0., 0.5, 1.0)?),
-        transmission: Some(
-            Transmission::new(absorption, None)?.with_shadow_transmission(high_shadow && i == 49),
-        ),
+        transmission: Some(Transmission::new(absorption, None)?.with_shadow_transmission(high_shadow && i == 49)),
         faces: vec![],
     })
 }
-fn scene(
-    n: usize,
-    mesh: bool,
-    modified: bool,
-    reverse: bool,
-    overlap: bool,
-    high_shadow: bool,
-) -> R<ProductScene> {
+fn scene(n: usize, mesh: bool, modified: bool, reverse: bool, overlap: bool, high_shadow: bool) -> R<ProductScene> {
     let mut m = Mesh::default();
-    let [a, b, c, d] = [
-        [-80., -41., -10.],
-        [80., -41., -10.],
-        [80., 41., -10.],
-        [-80., 41., -10.],
-    ]
-    .map(|[a, b, c]| Vec3::new(a, b, c));
+    let [a, b, c, d] = [[-80., -41., -10.], [80., -41., -10.], [80., 41., -10.], [-80., 41., -10.]].map(|[a, b, c]| Vec3::new(a, b, c));
     tri(&mut m, [a, b, c]);
     tri(&mut m, [a, c, d]);
-    let mut meshes = (0..n)
-        .map(|i| body(i, mesh, modified, overlap, high_shadow))
-        .collect::<R<Vec<_>>>()?;
+    let mut meshes = (0..n).map(|i| body(i, mesh, modified, overlap, high_shadow)).collect::<R<Vec<_>>>()?;
     if reverse {
         meshes.reverse();
     }
@@ -113,9 +70,7 @@ fn scene(
         transmission: None,
         faces: vec![],
     });
-    let bounds = meshes
-        .iter()
-        .fold(Aabb3::EMPTY, |b, m| b.union(&m.mesh.bounds()));
+    let bounds = meshes.iter().fold(Aabb3::EMPTY, |b, m| b.union(&m.mesh.bounds()));
     Ok(ProductScene { meshes, bounds })
 }
 
@@ -138,47 +93,23 @@ fn dispersed(scale: f64, modified: bool, reverse: bool) -> R<ProductScene> {
     Ok(scene)
 }
 
-fn render(
-    h: &ImageHost,
-    out: &Path,
-    name: &str,
-    id: u64,
-    scene: ProductScene,
-    r: &ImageRequest,
-    o: JobOptions,
-) -> R<()> {
+fn render(h: &ImageHost, out: &Path, name: &str, id: u64, scene: ProductScene, r: &ImageRequest, o: JobOptions) -> R<()> {
     let p = h.prepare_submission(scene, r.clone(), o, None, CancelToken::default())?;
-    let j = h.submit_prepared(
-        JobId {
-            session: 2609,
-            serial: id,
-            generation: 1,
-        },
-        1,
-        p,
-    )?;
+    let j = h.submit_prepared(JobId { session: 2609, serial: id, generation: 1 }, 1, p)?;
     let st = j.wait_timeout(Duration::from_secs(90))?;
     assert_eq!(st.progress.phase, Phase::Completed, "{name}: {st:?}");
     let f = j.frame()?.ok_or("missing frame")?;
     fs::write(out.join(format!("{name}.png")), f.png())?;
-    fs::write(
-        out.join(format!("{name}.exr")),
-        f.linear_exr().ok_or("missing EXR")?,
-    )?;
+    fs::write(out.join(format!("{name}.exr")), f.linear_exr().ok_or("missing EXR")?)?;
     Ok(())
 }
 fn refuse(h: &ImageHost, scene: ProductScene, r: &ImageRequest, o: JobOptions, msg: &str) -> R<()> {
-    let error = h
-        .prepare_submission(scene, r.clone(), o, None, CancelToken::default())
-        .err()
-        .ok_or("unexpected admission")?;
+    let error = h.prepare_submission(scene, r.clone(), o, None, CancelToken::default()).err().ok_or("unexpected admission")?;
     assert!(error.to_string().contains(msg), "{error:?}");
     Ok(())
 }
 fn main() -> R<()> {
-    let arg = std::env::args_os()
-        .nth(1)
-        .ok_or("usage: penumbra_tiled_optical_50 OUT_DIR")?;
+    let arg = std::env::args_os().nth(1).ok_or("usage: penumbra_tiled_optical_50 OUT_DIR")?;
     let out = Path::new(&arg);
     fs::create_dir(out)?;
     let host = wavefront::tiled_final_host()?;
@@ -191,20 +122,8 @@ fn main() -> R<()> {
         "samples":4,"seed":37,"max_depth":12,"linear_exr":true,
         "lighting":{"environment":[0,0,0],"directional_lights":[{"direction":[0.6,0.0,0.8],"color":[1.,1.,1.],"intensity":1.0}]}
     }))?;
-    refuse(
-        &standard,
-        scene(50, false, false, false, false, false)?,
-        &r,
-        o,
-        "at most four",
-    )?;
-    refuse(
-        &host,
-        scene(51, true, false, false, false, false)?,
-        &r,
-        o,
-        "at most 50",
-    )?;
+    refuse(&standard, scene(50, false, false, false, false, false)?, &r, o, "at most four")?;
+    refuse(&host, scene(51, true, false, false, false, false)?, &r, o, "at most 50")?;
     refuse(
         &host,
         scene(50, true, false, false, true, false)?,
@@ -215,13 +134,7 @@ fn main() -> R<()> {
     let mut finite = serde_json::to_value(o)?;
     finite["lighting"] = json!({"environment":[0,0,0],"area_lights":[{"center":[0,0,90],
         "u":[15,0,0],"v":[0,15,0],"radiance":[3.0,3.0,3.0]}]});
-    refuse(
-        &host,
-        scene(50, true, false, false, false, true)?,
-        &r,
-        serde_json::from_value(finite)?,
-        "directional only",
-    )?;
+    refuse(&host, scene(50, true, false, false, false, true)?, &r, serde_json::from_value(finite)?, "directional only")?;
     for (name, id, tessellated, modified, reverse, shadow) in [
         ("analytic", 1, false, false, false, false),
         ("analytic-last-tint", 2, false, true, false, false),
@@ -230,24 +143,20 @@ fn main() -> R<()> {
         ("mesh-only-last-shadow", 5, true, false, false, true),
         ("mesh-only-last-shadow-reversed", 6, true, false, true, true),
     ] {
-        render(
-            &host,
-            out,
-            name,
-            id,
-            scene(50, tessellated, modified, reverse, false, shadow)?,
-            &r,
-            o,
-        )?;
+        render(&host, out, name, id, scene(50, tessellated, modified, reverse, false, shadow)?, &r, o)?;
+    }
+    for (forward, reversed) in [("analytic", "analytic-reversed"), ("mesh-only-last-shadow", "mesh-only-last-shadow-reversed")] {
+        for ext in ["png", "exr"] {
+            let a = fs::read(out.join(format!("{forward}.{ext}")))?;
+            let b = fs::read(out.join(format!("{reversed}.{ext}")))?;
+            assert!(a == b, "{forward} and {reversed} differ in {ext}");
+        }
     }
     let mut angled = r.clone();
     angled.camera.pitch = 1.48;
     let mut longer = o;
     longer.samples = 24;
-    for (id, name, changed) in [
-        (7, "actual-index-angled", false),
-        (8, "actual-index-last-tint", true),
-    ] {
+    for (id, name, changed) in [(7, "actual-index-angled", false), (8, "actual-index-last-tint", true)] {
         let mut scene = scene(50, false, changed, false, false, false)?;
         for body in &mut scene.meshes[..50] {
             body.surface = Some(OpaqueSurface::new(Vec3::ZERO, 0., 0.5, 1.52)?);
@@ -261,22 +170,8 @@ fn main() -> R<()> {
         }]});
         Ok(serde_json::from_value(v)?)
     };
-    render(
-        &host,
-        out,
-        "rectangle-plane-clear",
-        13,
-        scene(1, true, false, false, false, false)?,
-        &r,
-        area_options([-53., -38., 0.])?,
-    )?;
-    refuse(
-        &host,
-        scene(1, true, false, false, false, false)?,
-        &r,
-        area_options([-63., -28., 0.])?,
-        "finite emitter bounds disjoint",
-    )?;
+    render(&host, out, "rectangle-plane-clear", 13, scene(1, true, false, false, false, false)?, &r, area_options([-53., -38., 0.])?)?;
+    refuse(&host, scene(1, true, false, false, false, false)?, &r, area_options([-63., -28., 0.])?, "finite emitter bounds disjoint")?;
     let mut far = angled.clone();
     far.camera.distance *= 16.;
     for (id, name, scale, changed, reverse, request) in [
@@ -285,25 +180,9 @@ fn main() -> R<()> {
         (11, "distributed-50-reversed", 16., false, true, &far),
         (12, "distributed-50-last-tint", 16., true, false, &far),
     ] {
-        render(
-            &host,
-            out,
-            name,
-            id,
-            dispersed(scale, changed, reverse)?,
-            request,
-            longer,
-        )?;
+        render(&host, out, name, id, dispersed(scale, changed, reverse)?, request, longer)?;
     }
-    refuse(
-        &host,
-        dispersed(64., false, false)?,
-        &far,
-        longer,
-        "bounded camera-relative shell",
-    )?;
-    println!(
-        "50 disjoint optical bodies, analytic event range, high-only mask, and guarded negatives completed"
-    );
+    refuse(&host, dispersed(64., false, false)?, &far, longer, "bounded camera-relative shell")?;
+    println!("50 disjoint optical bodies, analytic event range, high-only mask, and guarded negatives completed");
     Ok(())
 }
