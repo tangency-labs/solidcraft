@@ -43,6 +43,12 @@ class ResultsDiff(unittest.TestCase):
         b, h = self.dirs({"a": BUILT}, {"a": {"values": {"volume": [1.0]}, "ints": {"status": [-1]}}})
         self.assertEqual(r.compare(b, h).new_refusals, ["u.x/a"])
 
+    def test_a_status_followed_by_counts_reads_only_the_status(self):
+        self.assertFalse(r.refused({"ints": {"api_status_vertex_edge_face_counts": [0, 24, 48, 26]}}))
+        self.assertTrue(r.refused({"ints": {"api_status_vertex_edge_face_counts": [1001, 0, 0, 0]}}))
+        self.assertTrue(r.refused({"ints": {"mass_status": [3]}}))
+        self.assertFalse(r.refused({"ints": {"edgeuse.0.ids_statuses": [4, 0]}}), "sub-item statuses")
+
     def test_a_long_status_array_kept_as_measures(self):
         self.assertTrue(r.refused({"values": {"status": {"n": 40, "m": [-3.0, 3.0, 0, 0, -1, 0]}}}))
         self.assertFalse(r.refused({"values": {"status": {"n": 40, "m": [0.0, 0.0, 0, 0, 0, 0]}}}))

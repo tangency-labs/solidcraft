@@ -60,17 +60,32 @@ def load(path: str) -> dict[str, dict]:
     return cases
 
 
-def _nonzero(v) -> bool:
-    """Whether a recorded status array holds a non-zero code (full list or block measures)."""
+def _nonzero(v, first_only: bool) -> bool:
+    """Whether a recorded status holds a non-zero code: every entry, or with `first_only` the
+    first (a status followed by counts). A long array is kept as its length and measures,
+    `{"n", "m": [sum, abs, ...]}` or `{"n", "sum", "moment"}`: its `abs` (or sum and moment)."""
     if isinstance(v, list):
-        return any(x not in (0, 0.0) for x in v)
-    if isinstance(v, dict):
-        # a long array kept as its length and measures: {"n", "m": [sum, abs, ...]} or {"n", "sum", ...}
+        entries = v[:1] if first_only else v
+        return any(x not in (0, 0.0) for x in entries)
+    if isinstance(v, dict) and not first_only:
         measures = v.get("m")
         if isinstance(measures, list) and len(measures) > 1:
             return measures[1] not in (0, 0.0)
         return any(v.get(k) not in (None, 0, 0.0) for k in ("sum", "moment"))
     return False
+
+
+def _status_key(key: str) -> bool | None:
+    """How a key records the case's own status: True for a status followed by other values
+    (`status_and_state`, `api_status_vertex_edge_face_counts`: its first entry), False for a key
+    that is a status (`status`, `mass_status`, `e0status`: every entry), None for anything else,
+    lists of sub-item statuses (`statuses`, `ids_statuses`) included."""
+    last = key.rsplit(".", 1)[-1]
+    if last.endswith("status"):
+        return False
+    if last.startswith("status_") or last.startswith("api_status_"):
+        return True
+    return None
 
 
 def refused(row: dict) -> bool:
@@ -79,7 +94,8 @@ def refused(row: dict) -> bool:
         return True
     for kind in ("ints", "values"):
         for key, v in (row.get(kind) or {}).items():
-            if "status" in key and _nonzero(v):
+            how = _status_key(key)
+            if how is not None and _nonzero(v, how):
                 return True
     return False
 
