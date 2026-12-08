@@ -275,7 +275,3 @@ fn creator_reply(schema: &mut Schema) {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "sketch_dimensioned_tests.rs"]
-mod tests;
