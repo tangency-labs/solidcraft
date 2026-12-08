@@ -834,6 +834,16 @@ impl TabAccent {
         }
     }
 
+    /// A tab's solid pill: its fill and label colour. The pill keeps the theme's on-accent ink
+    /// when a slightly deeper fill lets it read (white on Dark's green rather than black on it);
+    /// a fill too bright for that, such as a yellow, keeps its colour and takes [`Self::on_fill`].
+    pub fn pill(self, t: &Tokens) -> (Color32, Color32) {
+        match deepened_for(t.on_accent, self.color) {
+            Some(fill) => (fill, t.on_accent),
+            None => (self.color, self.on_fill(t)),
+        }
+    }
+
     pub fn current(ctx: &egui::Context) -> Self {
         ctx.data(|d| d.get_temp::<Self>(egui::Id::unique("sc_tab_accent"))).unwrap_or_else(|| Self::for_ramp(&Tokens::get(), AccentRamp::Main))
     }
@@ -2276,6 +2286,26 @@ mod tests {
         assert_eq!(super::deepened_for(light.on_accent, light.form_primary_fill), Some(light.form_primary_fill), "a readable pair keeps its fill");
         let pale = egui::Color32::from_rgb(250, 250, 250);
         assert_eq!(super::deepened_for(egui::Color32::WHITE, pale), None, "a pale fill is not darkened out of its look");
+    }
+
+    #[test]
+    fn tab_pills_keep_white_ink_except_on_yellow() {
+        let dark = super::Tokens::dark();
+        let sketch = super::TabAccent::for_ramp(&dark, super::AccentRamp::Sketch);
+        assert_eq!(sketch.pill(&dark), (egui::Color32::from_rgb(0x11, 0x87, 0x42), dark.on_accent), "Dark's green deepens slightly for white");
+        for (is_dark, t) in [(false, super::Tokens::light()), (true, dark)] {
+            for tab in super::AccentRamp::ALL {
+                let accent = super::TabAccent::for_ramp(&t, tab);
+                let (fill, ink) = accent.pill(&t);
+                let ratio = super::contrast_ratio(ink, fill);
+                assert!(ratio >= 4.5, "{tab:?} dark={is_dark}: pill text is {ratio:.2}:1");
+                if tab == super::AccentRamp::Mesh {
+                    assert_eq!((fill, ink), (accent.color, accent.on_fill(&t)), "dark={is_dark}: the yellow pill keeps its colour and dark ink");
+                } else {
+                    assert_eq!(ink, t.on_accent, "{tab:?} dark={is_dark}: the pill keeps the on-accent ink");
+                }
+            }
+        }
     }
 
     #[test]
