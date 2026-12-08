@@ -23,6 +23,7 @@ pub use solidcraft_kernel_api::{Mesh, MeshTolerance};
 
 use super::{NO_KERNEL, unanswered};
 use crate::{KernelError, Result};
+use solidcraft_kernel_api::continuity::{ContinuityReport, ContinuityTolerances, EdgePick};
 
 /// The stub's refusal of `what`: the operation's failure, in the stub's words.
 fn refused<T>(what: &str) -> Result<T> {
@@ -794,6 +795,22 @@ pub fn faces_closest(_a: &Body, _faces: &[usize], _b: &Body, _to: &[usize]) -> R
 /// Always, in the stub build: it reads no face.
 pub fn planar_faces_on(_body: &Body, _plane: &Plane, _tolerance: f64) -> Result<Vec<PlanarFaceOn>> {
     refused("planar faces on a plane")
+}
+
+/// The seam edges `picks` mean.
+///
+/// # Errors
+/// Always, in the stub build: it reads no edge.
+pub fn pick_edges(_body: &Body, _picks: &[EdgePick]) -> Result<Vec<usize>> {
+    refused("continuity picks")
+}
+
+/// The continuity of the seams `edges` of `body`.
+///
+/// # Errors
+/// Always, in the stub build: it measures no seam.
+pub fn seam_diagnostics(_body: &Body, _edges: &[usize], _samples: usize, _tolerances: ContinuityTolerances) -> Result<ContinuityReport> {
+    refused("continuity")
 }
 
 /// The points of the edges that continue the edges `picks` take tangentially.

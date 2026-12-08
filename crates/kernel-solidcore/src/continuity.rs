@@ -19,7 +19,6 @@
 //! [`crate::smooth_edges`] decides whether a join needs a *display* line; this module measures
 //! the join, and backs the engine's `inspect.continuity`.
 
-use serde::Serialize;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b};
 use solidcraft_geom::prelude::*;
@@ -42,164 +41,25 @@ const MAX_PICKS: usize = 512;
 /// Samples used to find the edge nearest a picked point (as in `surfaces::edge_near`).
 const PICK_SAMPLES: usize = 32;
 
-/// Least and most stations along one edge (`inspect.continuity`'s `samples`): three are the two
-/// ends and the middle.
-pub const MIN_SAMPLES: usize = 3;
-pub const MAX_SAMPLES: usize = 257;
-/// Stations along one edge where a measurement does not say (`inspect.continuity`'s default).
-pub const DEFAULT_SAMPLES: usize = 33;
-
-/// How an edge is picked: a point on (or near) it, or its index in the display mesh's edge
-/// order ([`Body::edges`]), which is what a viewport pick carries.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum EdgePick {
-    Point(Vec3),
-    Index(usize),
-}
-
-/// What counts as continuous across a seam.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ContinuityTolerances {
-    /// Largest position gap that still counts as coincident (G0), mm.
-    pub gap_mm: f64,
-    /// Largest angle between the faces' normals that still counts as tangent (G1), degrees.
-    pub angle_deg: f64,
-    /// Largest curvature jump that still counts as curvature continuous (G2), 1/mm.
-    pub curvature_per_mm: f64,
-    /// Largest jump of the curvature's change across the seam that still counts as G3, 1/mm².
-    pub curvature_change_per_mm2: f64,
-    /// Largest jump of that change's rate that still counts as G4, 1/mm³.
-    pub curvature_change_rate_per_mm3: f64,
-}
-
-impl Default for ContinuityTolerances {
-    /// A micron of gap, a degree of normal angle, a curvature jump of 1/100 mm, and a change of
-    /// curvature (and its rate) a tenth as large again per millimetre.
-    fn default() -> Self {
-        ContinuityTolerances {
-            gap_mm: 1e-3,
-            angle_deg: 1.0,
-            curvature_per_mm: 1e-2,
-            curvature_change_per_mm2: 1e-3,
-            curvature_change_rate_per_mm3: 1e-4,
-        }
-    }
-}
-
-impl ContinuityTolerances {
-    /// The tolerance of each metric, in [`Metrics`] order (G0 … G4).
-    fn by_order(&self) -> Metrics {
-        [self.gap_mm, self.angle_deg, self.curvature_per_mm, self.curvature_change_per_mm2, self.curvature_change_rate_per_mm3]
-    }
-}
+/// What a seam measurement is asked and answers, as values: the interface's.
+pub use solidcraft_kernel_api::continuity::{
+    ContinuityReport, ContinuityTolerances, DEFAULT_SAMPLES, EdgePick, MAX_SAMPLES, MIN_SAMPLES, SeamReport, SeamStation, SeamVerdict, SeamWorst,
+};
 
 /// One value per order a seam is tested for, G0 … G4: the gap, the normal angle, and the jumps of
 /// the curvature, of its change, and of that change's rate.
 type Metrics = [f64; 5];
 
-/// The worst value of one metric along an edge, with where it was found.
-#[derive(Clone, Copy, Debug, Serialize)]
-pub struct SeamWorst {
-    pub value: f64,
-    /// The station that gave the worst value, in the body's coordinates.
-    pub at: Vec3,
-    /// How far along the edge it is: 0 at the edge's start, 1 at its end.
-    pub edge_fraction: f64,
-}
-
-/// Which test a seam fails, from the best continuity to the worst: [`SeamVerdict::Smooth`] is
-/// curvature continuous (G2 or better: [`SeamReport::order`] says how much better), then a
-/// tangent seam whose curvature jumps (G1), then a visible crease (G0 only), and finally faces
-/// that do not meet at all.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SeamVerdict {
-    Smooth,
-    CurvatureJump,
-    Sharp,
-    Gap,
-}
-
-impl SeamVerdict {
-    /// The verdict of a seam whose highest order met is `order` (`None`: not even G0).
-    pub fn of(order: Option<Continuity>) -> SeamVerdict {
-        match order {
-            None => SeamVerdict::Gap,
-            Some(Continuity::G0) => SeamVerdict::Sharp,
-            Some(Continuity::G1) => SeamVerdict::CurvatureJump,
-            Some(_) => SeamVerdict::Smooth,
-        }
-    }
-}
-
-/// One edge's diagnostics: the worst of each metric along it, and where.
-#[derive(Clone, Debug, Serialize)]
-pub struct SeamReport {
-    /// Index in the display mesh's edge order ([`Body::edges`]).
-    pub edge: usize,
-    /// Length of the edge, mm.
-    pub length: f64,
-    /// Stations the values were taken at.
-    pub samples: usize,
-    pub gap_mm: SeamWorst,
-    pub normal_angle_deg: SeamWorst,
-    pub curvature_jump_per_mm: SeamWorst,
-    /// The worst jump of the curvature's arc-length derivative across the seam (G3), 1/mm².
-    pub curvature_change_jump_per_mm2: SeamWorst,
-    /// The worst jump of its second derivative (G4), 1/mm³.
-    pub curvature_change_rate_jump_per_mm3: SeamWorst,
-    /// The highest order every station meets within the tolerances (`None`: the faces do not
-    /// meet).
-    pub order: Option<Continuity>,
-    /// What the tolerances make of the seam ([`SeamVerdict::of`] its order).
-    pub verdict: SeamVerdict,
-    /// The stations in order: what a viewport shades.
-    pub points: Vec<Vec3>,
-    /// What each of `points` measured, in the same order.
-    pub stations: Vec<SeamStation>,
-}
-
-/// One station of a seam: how far along the edge, and the five metrics there.
-#[derive(Clone, Copy, Debug, Serialize)]
-pub struct SeamStation {
-    /// 0 at the edge's start, 1 at its end.
-    pub edge_fraction: f64,
-    pub gap_mm: f64,
-    pub normal_angle_deg: f64,
-    pub curvature_jump_per_mm: f64,
-    pub curvature_change_jump_per_mm2: f64,
-    pub curvature_change_rate_jump_per_mm3: f64,
-}
-
-impl SeamStation {
-    fn new(edge_fraction: f64, m: Metrics) -> SeamStation {
-        let [gap_mm, normal_angle_deg, curvature_jump_per_mm, curvature_change_jump_per_mm2, curvature_change_rate_jump_per_mm3] = m;
-        SeamStation {
-            edge_fraction,
-            gap_mm,
-            normal_angle_deg,
-            curvature_jump_per_mm,
-            curvature_change_jump_per_mm2,
-            curvature_change_rate_jump_per_mm3,
-        }
-    }
+/// A station `edge_fraction` along the edge with the five metrics `m` there.
+fn seam_station(edge_fraction: f64, m: Metrics) -> SeamStation {
+    let [gap_mm, normal_angle_deg, curvature_jump_per_mm, curvature_change_jump_per_mm2, curvature_change_rate_jump_per_mm3] = m;
+    SeamStation { edge_fraction, gap_mm, normal_angle_deg, curvature_jump_per_mm, curvature_change_jump_per_mm2, curvature_change_rate_jump_per_mm3 }
 }
 
 /// The highest order whose metric, and every lower one, is within its tolerance.
 fn highest_met(worst: Metrics, tolerances: Metrics) -> Option<Continuity> {
     let met = worst.iter().zip(tolerances).take_while(|(w, t)| **w <= *t).count();
     met.checked_sub(1).and_then(Continuity::from_order)
-}
-
-/// The seam diagnostics of one body.
-#[derive(Clone, Debug, Serialize)]
-pub struct ContinuityReport {
-    pub seams: Vec<SeamReport>,
-    /// Edges left out: not a seam between two faces (an open boundary, or a periodic face's own
-    /// seam, which is one face meeting itself), or past the station budget.
-    pub skipped: usize,
-    /// Edges that could not be sampled at all: no station of theirs projected onto both faces.
-    pub unmeasured: usize,
 }
 
 /// The edge indices `picks` mean, in display-mesh order and without repeats. A point pick takes
@@ -394,7 +254,7 @@ fn seam(
         let Some((at, tangent)) = curve.derivs(t0 + (t1 - t0) * f) else { continue };
         let Some(metrics) = station(at, tangent, &mut on_a, &mut on_b) else { continue };
         points.push(at);
-        stations.push(SeamStation::new(f, metrics));
+        stations.push(seam_station(f, metrics));
         for (w, value) in worst.iter_mut().zip(metrics) {
             keep(w, value, at, f);
         }
