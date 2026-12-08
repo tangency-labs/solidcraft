@@ -68,6 +68,7 @@ impl Answer for Vec<Vec<Option<f64>>> {}
 impl Answer for Vec<Result<PointClass>> {}
 impl Answer for Vec<Result<PointLocation>> {}
 impl Answer for Vec<f64> {}
+impl Answer for Vec<(usize, [f64; 3])> {}
 impl Answer for Vec<solidcore::query::FaceLineHit> {}
 
 /// A kernel measure that has a read-only form, under one lock of the body
@@ -1303,8 +1304,16 @@ impl Body {
         direction: [f64; 3],
     ) -> Result<Option<FaceRayHit>> {
         let ray = Ray::new(point(origin)?, point(direction)?).map_err(|_| Error::Argument)?;
-        let hit = with_body("face_hit_by_ray", self, |k, b| {
-            BrepQuery::of_brep(b).first_face_hit(k, b, ray)
+        // the B-rep cache the body keeps for its rays (#24499), shared with `fire_ray`, and
+        // the face caches its solves made: made once, not once a ray, while the body is as
+        // they were made from
+        // the B-rep lent copy on write: a ray whose solve makes no lazy edit (the trims and
+        // face caches already made) copies nothing
+        let hit = with_body_rays("face_hit_by_ray", self, |k, mut b, kept| {
+            let query = BrepQuery::of_brep(&b);
+            let (cache, faces) =
+                RayCache::kept_with_faces(kept, k, &b, query.effective_identity().keys)?;
+            query.first_face_hit_in(k, &mut b, cache, faces, ray)
         })?;
         let Some(hit) = hit else {
             return Ok(None);
@@ -1648,9 +1657,11 @@ impl Body {
     /// the body and kept with it for the next (#24499): a pick of one ray a call
     /// no longer makes it again each call. It is used again only while the body is as it was
     /// made from: a ray whose solve made UV trims or raised tolerances has the next ray make it
-    /// again, and any other change of the body drops it. Each call is otherwise as before: the
-    /// body's snapshot is taken first and put back when the ray fails, and a failure is
-    /// reported as any call's is.
+    /// again, and any other change of the body drops it. The body is lent copy on write
+    /// ([`Brep::with_rollback_on_write`](solidcore::Brep::with_rollback_on_write)): its
+    /// snapshot is taken at the solve's first lazy edit and put back when the ray fails, so a
+    /// ray whose solve and sectoring write nothing (a face hit once the face's trims and caches
+    /// are made) copies nothing; a failure is reported as any call's is.
     ///
     /// # Errors
     /// [`Error::Argument`] for a coordinate that is not finite, a direction of no length (both
@@ -1665,15 +1676,20 @@ impl Body {
     ) -> Result<Option<RayHit>> {
         let ray = Ray::new(point(origin)?, point(direction)?).map_err(|_| Error::Argument)?;
         let hit = with_body_rays("fire_ray", self, |k, b, kept| {
-            let tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
-            let query = BrepQuery::of_brep(b);
+            // the B-rep lent copy on write, as `face_hit_by_ray` lends it: a ray whose solve and
+            // sectoring make no lazy edit copies nothing
+            let tol = brep_zone_tol_3d(k, &b, SmallTopoType::NormalSize);
+            let query = BrepQuery::of_brep(&b);
             let identity = query.effective_identity();
-            let cache = RayCache::kept(kept, k, b, identity.keys)?;
-            let fired = solidcore::topology::brep::p2::ray_fire(
+            // the face caches its solves make kept with the B-rep cache, for the next ray (as
+            // `face_hit_by_ray` keeps them)
+            let (cache, faces) = RayCache::kept_with_faces(kept, k, &b, identity.keys)?;
+            let fired = solidcore::topology::brep::p2::ray_fire_kept(
                 k,
                 b,
                 identity.brep_id,
                 cache,
+                faces,
                 identity.keys,
                 identity.owner_of,
                 ray.origin(),
@@ -2146,6 +2162,61 @@ impl Body {
         })?
     }
 
+    /// Where each of record edges `edges` has its crease turn over, from convex to concave, its
+    /// faces parting by more than `smooth` radians on either side (the kernel's
+    /// [`solidcore::query::tangent_edge::crease_turns`]): two tubes mitred, tangent at two points
+    /// of the mitre's ellipse. Each turn as its record edge's index and its point, in the order
+    /// of `edges`. An edge the kernel cannot decide gives none, and stays whole for the caller.
+    /// Only `edges` are looked at: each costs its samples' enclosures, so a caller passes the
+    /// edges whose crease can turn over, not every edge of a large body.
+    ///
+    /// # Errors
+    /// A cancel, or the work budget spent; [`Error::Argument`] for an order that does not
+    /// number this body or an edge index past it.
+    pub fn crease_turns(
+        &self,
+        order: &Order,
+        edges: &[usize],
+        smooth: f64,
+    ) -> Result<Vec<(usize, [f64; 3])>> {
+        let edges = edges
+            .iter()
+            .map(|&i| order::edge(order, i).map(|e| (i, e)))
+            .collect::<Result<Vec<_>>>()?;
+        with_body("crease_turns", self, |k, b| {
+            let mut out = Vec::new();
+            for (i, e) in edges {
+                match solidcore::query::tangent_edge::crease_turns(k, b, e, smooth) {
+                    Ok(turns) => out.extend(turns.into_iter().map(|(_, p)| (i, [p.x, p.y, p.z]))),
+                    Err(err) if err.is_cancelled() => return Err(err),
+                    Err(_) => {}
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// The record vertices where a crease closes (the kernel's
+    /// [`solidcore::query::edge_turn::crease_closings`], faces within `angle` radians of tangent
+    /// there): two edges between faces that touch at the vertex but cross along the edges, as
+    /// the halves of a mitre's ellipse between two tubes meet where the tubes are tangent.
+    /// Sorted.
+    ///
+    /// # Errors
+    /// The kernel's, for an `angle` not in `(0, pi / 2)`; a cancel.
+    pub fn crease_closings(&self, order: &Order, angle: f64) -> Result<Vec<usize>> {
+        with_body("crease_closings", self, |k, b| {
+            let found = solidcore::query::edge_turn::crease_closings(k, b, angle)?;
+            Ok(order
+                .vertices
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| found.contains(v))
+                .map(|(i, _)| i)
+                .collect())
+        })
+    }
+
     /// The principal curvatures of trimmed record face `face` at `p`, or `None` off that face
     /// (the band of [`Body::face_normal_at_point`]) and where the kernel has none there (a
     /// pole, an apex, a degenerate point): the kernel's
@@ -2609,6 +2680,68 @@ impl Body {
             return Err(Error::Status(crate::error::INVALID_INPUT));
         }
         Ok(p)
+    }
+
+    /// How far the middle of record edge `edge` ([`Body::edge_middle`]) lies from `other`: the
+    /// least distance from that point to `other`'s record faces as they are trimmed
+    /// ([`Body::face_distances_within`]). `None` where no face of `other` comes within `reach` of
+    /// it. For a caller that tells edges apart by how near they lie to another body. Both bodies
+    /// are only read.
+    ///
+    /// # Errors
+    /// As [`Body::edge_middle`] on `self` and [`Body::face_distances_within`] on `other`.
+    pub fn edge_middle_distance(
+        &self,
+        order: &Order,
+        edge: usize,
+        other: &Body,
+        other_order: &Order,
+        reach: f64,
+    ) -> Result<Option<f64>> {
+        let middle = self.edge_middle(order, edge)?;
+        let nearest = other.least_face_distance(other_order, middle, reach)?;
+        Ok(nearest.filter(|d| *d <= reach))
+    }
+
+    /// [`Body::edge_middle_distance`] with no reach: the distance from the middle of record edge
+    /// `edge` to `other`'s nearest face, however far it lies: every face of `other` is solved on
+    /// ([`Body::face_distances`], one kernel call per face). `None` only where the kernel answers
+    /// no face. Both bodies are only read.
+    ///
+    /// # Errors
+    /// As [`Body::edge_middle`] on `self` and [`Body::face_distances`] on `other`.
+    pub fn edge_middle_nearest_distance(
+        &self,
+        order: &Order,
+        edge: usize,
+        other: &Body,
+        other_order: &Order,
+    ) -> Result<Option<f64>> {
+        let middle = self.edge_middle(order, edge)?;
+        let mut least: Option<f64> = None;
+        for face in 0..other_order.faces.len() {
+            let row = other.face_distances(other_order, face, &[middle])?;
+            let here = row.first().copied().flatten();
+            least = least.into_iter().chain(here).min_by(f64::total_cmp);
+        }
+        Ok(least)
+    }
+
+    /// The least distance from `point` to the record faces the kernel answers within `reach`
+    /// ([`Body::face_distances_within`]): a face whose box comes within `reach` may answer from
+    /// past it.
+    fn least_face_distance(
+        &self,
+        order: &Order,
+        point: [f64; 3],
+        reach: f64,
+    ) -> Result<Option<f64>> {
+        let rows = self.face_distances_within(order, &[point], reach)?;
+        let least = rows
+            .iter()
+            .filter_map(|row| row.first().copied().flatten())
+            .min_by(f64::total_cmp);
+        Ok(least)
     }
 
     /// `count` points of record edge `edge`'s curve inside the edge, never at its ends: the
@@ -3459,6 +3592,28 @@ pub fn point_along_line(
 pub fn distance_across_surface(point_: [f64; 3], foot: [f64; 3], q: [f64; 3]) -> Option<f64> {
     let (p, f, q) = (point(point_).ok()?, point(foot).ok()?, point(q).ok()?);
     Some(solidcore::query::distance_across_surface(p, f, q))
+}
+
+/// Whether two record cylinders can touch: have parallel normals at a common point (the
+/// kernel's [`solidcore::query::edge_turn::cylinders_touch`]). Where they cannot, no crease
+/// between them turns over ([`Body::crease_turns`]). `None` where either surface is not a
+/// cylinder, or its frame or radius is not usable.
+#[must_use]
+pub fn cylinders_touch(
+    a: &solidcore_record::brep::Surface,
+    b: &solidcore_record::brep::Surface,
+) -> Option<bool> {
+    use solidcore_record::brep::Surface;
+    let cylinder = |s: &Surface| match s {
+        Surface::Cylinder { frame, radius } => Some((
+            Vec3::from_array(frame.origin),
+            Vec3::from_array(frame.x_axis),
+            Vec3::from_array(frame.y_axis),
+            *radius,
+        )),
+        _ => None,
+    };
+    solidcore::query::edge_turn::cylinders_touch(cylinder(a)?, cylinder(b)?)
 }
 
 /// Each entry of `list` with its first place in it: the index a search of the list from the
@@ -4725,6 +4880,65 @@ pub(crate) mod tests {
         assert_eq!(b.face_plane_normal(&o, 6), Err(Error::Argument));
         assert_eq!(b.edge_length(&o, 12, 1e-8), Err(Error::Argument));
         assert_eq!(b.edge_middle(&o, 12), Err(Error::Argument));
+    }
+
+    /// Each edge of a box is as far from a box beside it as its middle is: the gap, plus the box's
+    /// width for the edges on its far side. Nothing within a reach shorter than the gap; an edge
+    /// past the list is the caller's error.
+    #[test]
+    fn an_edge_middle_distance_is_the_exact_distance_from_its_middle() {
+        all_fixes();
+        let near = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
+        let beside = make_box([20.0, 0.0, 0.0], [30.0, 10.0, 10.0]).unwrap();
+        let (o, bo) = (kernel_order(&near), kernel_order(&beside));
+        assert_eq!(o.edges.len(), 12);
+        let mut distances = Vec::new();
+        for e in 0..12 {
+            let m = near.edge_middle(&o, e).unwrap();
+            let d = near
+                .edge_middle_distance(&o, e, &beside, &bo, 100.0)
+                .unwrap()
+                .unwrap();
+            assert!((d - (20.0 - m[0])).abs() < 1e-9, "edge {e}: {d} from {m:?}");
+            distances.push(d);
+        }
+        distances.sort_by(f64::total_cmp);
+        assert!((distances[0] - 10.0).abs() < 1e-9, "{distances:?}");
+        assert!((distances[11] - 20.0).abs() < 1e-9, "{distances:?}");
+        for e in 0..12 {
+            assert_eq!(
+                near.edge_middle_distance(&o, e, &beside, &bo, 5.0),
+                Ok(None)
+            );
+        }
+        let past = near.edge_middle_distance(&o, 12, &beside, &bo, 100.0);
+        assert_eq!(past, Err(Error::Argument));
+    }
+
+    /// With no reach, an edge far from a unit box still has its nearest face's distance: a box
+    /// 1000 mm along x is 999 to 1000 mm from it, where a reach of 100 times the box finds none.
+    #[test]
+    fn an_edge_middle_nearest_distance_answers_however_far_the_edge_lies() {
+        all_fixes();
+        let unit = make_box([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
+        let far = make_box([1000.0, 0.0, 0.0], [1001.0, 1.0, 1.0]).unwrap();
+        let (uo, fo) = (kernel_order(&unit), kernel_order(&far));
+        // a unit box's reach as the kernel's nearest_face takes it: its diagonal times 100
+        let reach = 173.2;
+        for e in 0..12 {
+            let m = far.edge_middle(&fo, e).unwrap();
+            let d = far
+                .edge_middle_nearest_distance(&fo, e, &unit, &uo)
+                .unwrap()
+                .unwrap();
+            assert!((d - (m[0] - 1.0)).abs() < 1e-9, "edge {e}: {d} from {m:?}");
+            assert_eq!(
+                far.edge_middle_distance(&fo, e, &unit, &uo, reach),
+                Ok(None)
+            );
+        }
+        let past = far.edge_middle_nearest_distance(&fo, 12, &unit, &uo);
+        assert_eq!(past, Err(Error::Argument));
     }
 
     /// An L-block (the boxes [0,2]×[0,1]×[0,1] and [0,1]×[1,2]×[0,1]): volume 3, centroid

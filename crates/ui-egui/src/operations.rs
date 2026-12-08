@@ -112,6 +112,8 @@ enum Cancel {
     FeatureChecks,
     /// A saved design's signature check.
     Verify,
+    /// A Thickness analysis measuring beside the window.
+    Thickness,
     /// Opening a feature's editor.
     FeatureEdit,
     /// An agent's command.
@@ -231,6 +233,16 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
         rows.push(Row {
             cancel: Some(Cancel::Verify),
             ..Row::new(format!("verify:{}", verifying.serial), tr!("operations.verify_signature").to_string())
+        });
+    }
+    // A Thickness analysis measuring the shown bodies, one step a body.
+    if let Some(m) = &app.thickness_measuring {
+        rows.push(Row {
+            steps: Some(m.job.steps()),
+            completed: true,
+            cancelling: m.job.progress.is_cancelled(),
+            cancel: Some(Cancel::Thickness),
+            ..Row::new(crate::thickness_job::key(m), command_name("inspect.thickness"))
         });
     }
     if let Some(saving) = &app.saving {
@@ -489,6 +501,13 @@ pub fn cancel(app: &mut SolveApp, key: &str) -> Result<(), String> {
         // nothing it finds is applied.
         Cancel::Verify => {
             if app.verifying.take().is_none() {
+                return Err(format!("no operation `{}` is under way", row.key));
+            }
+        }
+        // It stops at its next check: the bodies done stay coloured, the rest are measured
+        // when the analysis is run again.
+        Cancel::Thickness => {
+            if !crate::thickness_job::cancel(app) {
                 return Err(format!("no operation `{}` is under way", row.key));
             }
         }

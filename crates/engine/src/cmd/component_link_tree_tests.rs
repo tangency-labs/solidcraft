@@ -162,6 +162,45 @@ fn a_route_anchor_pins_the_selected_link_configuration() {
     assert_eq!(listed["routes"][0]["anchors"][0]["reason"], "source", "{listed}");
 }
 
+/// A STEP file linked by Insert STEP keeps its payload as the link's own text: the file's
+/// fingerprint pins source and payload together, so an anchor on it is made, kept and broken
+/// like any other linked source, instead of being refused for a records digest it cannot have.
+#[test]
+fn a_route_anchor_pins_a_directly_linked_step_file_by_its_own_fingerprint() {
+    let dir = scratch("route-step");
+    let step = dir.join("bracket.step");
+    let make_bracket = |corner: i32| {
+        let mut source = Session::default();
+        run(&mut source, "solid.box", json!({"corner": [corner, 0, 0], "length": 20, "width": 4, "height": 6}));
+        run(&mut source, "file.export", json!({"path": step}));
+    };
+    make_bracket(0);
+    let mut host = Session::default();
+    let linked = run(&mut host, "file.insert_step", json!({"path": step}));
+    let component = linked["component"].as_u64().unwrap();
+    let occurrence = linked["occurrence"].as_u64().unwrap();
+    assert!(host.doc.links[&component].file_sha256.is_some(), "the STEP link keeps its file fingerprint");
+    run(
+        &mut host,
+        "route.create",
+        json!({"anchors": [
+            {"occurrence": [occurrence], "point": [10, 2, 3]}, {"occurrence": [], "point": [30, 2, 3]}
+        ]}),
+    );
+    assert_eq!(run(&mut host, "route.list", json!({}))["routes"][0]["anchors"][0]["state"], "at");
+    run(&mut host, "component.update_links", json!({}));
+    assert_eq!(run(&mut host, "route.list", json!({}))["routes"][0]["anchors"][0]["state"], "at", "an unchanged read keeps the route");
+
+    // The same file path with other contents: a re-sourced link, and the anchor breaks
+    // rather than standing on a part the anchor was not made against.
+    make_bracket(50);
+    run(&mut host, "component.update_links", json!({}));
+    let after = run(&mut host, "route.list", json!({}));
+    assert_eq!(after["routes"][0]["anchors"][0]["reason"], "source", "{after}");
+    run(&mut host, "edit.undo", json!({}));
+    assert_eq!(run(&mut host, "route.list", json!({}))["routes"][0]["anchors"][0]["state"], "at");
+}
+
 /// A bill of materials as (part number, count), in its order.
 fn counts(bom: &Value) -> Vec<(String, u64)> {
     bom["rows"].as_array().unwrap().iter().map(|r| (r["part_number"].as_str().unwrap().to_string(), r["count"].as_u64().unwrap())).collect()
@@ -1593,6 +1632,31 @@ fn a_previewed_study_shows_a_flexible_occurrences_parts_without_changing_the_des
 
     // The preview ends: the world is the design's again.
     s.pending_poses = None;
+    assert_eq!(boxes(&s), at_rest);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `motion.play` with `preview` shows a flexible occurrence's parts the same way: the arm turns
+/// by the copy's poses, which counts as moving, while the design and its history stay. Applying
+/// a step ends the preview's poses with it.
+#[test]
+fn motion_play_preview_shows_a_flexible_occurrences_parts_without_changing_the_design() {
+    let dir = scratch("play-preview-poses");
+    let (mut s, top, first, _) = two_hinges(&dir);
+    let (_, name) = joint_of(&s, top, first);
+    let saved = mm(&[[0, 0, 0, 40, 20, 5], [0, 8, 5, 30, 12, 9]]);
+    let up = mm(&[[0, 0, 0, 40, 20, 5], [-2, 10, 5, 2, 40, 9]]);
+    let at_rest = together(shifted(&saved, [0, 0, 50]), shifted(&saved, [0, 100, 50]));
+    let turned = together(shifted(&up, [0, 0, 50]), shifted(&saved, [0, 100, 50]));
+    run(&mut s, "motion.study", json!({"name": "Swing", "steps": 10, "keys": [{"joint": name, "points": [[0, 0], [10, 90]]}]}));
+    let (design, undo) = (s.doc.clone(), s.undo.len());
+    let r = run(&mut s, "motion.play", json!({"study": "Swing", "step": 10, "preview": true}));
+    assert_eq!(r["moved"], true, "a turned pose is a move: {r}");
+    assert_eq!(boxes(&s), turned, "the arm is shown turned");
+    assert!(std::sync::Arc::ptr_eq(&s.doc, &design) && s.undo.len() == undo, "the design and its history stay");
+    assert!(s.play_preview.as_ref().is_some_and(|p| p.poses) && s.pending_poses.is_some());
+    run(&mut s, "motion.play", json!({"study": "Swing", "step": 0}));
+    assert!(s.play_preview.is_none() && s.pending_poses.is_none(), "applying a step ends the preview's poses");
     assert_eq!(boxes(&s), at_rest);
     let _ = std::fs::remove_dir_all(&dir);
 }

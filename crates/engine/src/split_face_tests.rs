@@ -56,6 +56,32 @@ fn split_a_face_by_sketch_curves() {
     assert!((v - 24000.0).abs() < 1e-6 * 24000.0, "{v}");
 }
 
+/// A spline splits the top along its exact shape, one edge per span, not along the polyline it is
+/// drawn with. A split saved before that (`drawn_polylines`) rebuilds along the polyline still.
+#[test]
+fn split_a_face_by_a_spline_along_its_exact_shape() {
+    let mut s = boxed();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wave"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[-5, 10], [10, 20], [20, 8], [30, 22], [45, 15]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.split_face", json!({"faces": [[20, 2, 20]], "body": "B", "sketch": "Wave"}));
+    let edges = |s: &mut Session| run(s, "model.edges", json!({"body": "B"}))["edges"].as_array().map_or(0, Vec::len);
+    let (f, v) = faces_volume(&mut s, "B");
+    assert_eq!(f, 7, "one spline makes two pieces of the top");
+    assert!((v - 24000.0).abs() < 1e-6 * 24000.0, "{v}");
+    // The box's 12 edges, the two sides the spline crosses cut in two, and one edge for each of
+    // the spline's 4 spans across the top.
+    assert_eq!(edges(&mut s), 18);
+    // The same design with the split as one saved before: it splits along the drawn polyline's
+    // many short lines, as it was saved.
+    let mut doc: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let split = doc["features"].as_array_mut().unwrap().iter_mut().rev().find(|f| f["type"] == "split_face").unwrap();
+    split["drawn_polylines"] = Value::Bool(true);
+    let mut old = Session::new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap());
+    assert!(edges(&mut old) > 40, "{}", edges(&mut old));
+    assert_eq!(faces_volume(&mut old, "B").0, 7);
+}
+
 /// A triangle of three lines on the top: by default each side is extended across the face; with
 /// `loops` the sides are joined first and the closed loop cuts out the triangle only. Open curves
 /// are extended either way.

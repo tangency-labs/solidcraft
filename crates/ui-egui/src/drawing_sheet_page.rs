@@ -32,9 +32,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use cad_values::{Loop2, Region2, Seg2, Vec2};
 use egui::{Color32, Pos2, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::{Value, json};
-use solidcore_record::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_engine::drawing_scene::{self, SheetObject, SheetPicture, Status};
 use solidcraft_engine::geom::paper::text::TextRun;
 use solidcraft_engine::geom::paper::{Clip, Dashes, Group, Item, ObjectKind, Prepared, Scene};
@@ -913,6 +913,7 @@ fn kind_name(kind: ObjectKind) -> &'static str {
         ObjectKind::View => "view",
         ObjectKind::Sketch => "sketch",
         ObjectKind::Fill => "fill",
+        ObjectKind::PlacedSymbol => "placed_symbol",
         ObjectKind::Dimension => "dimension",
         ObjectKind::Note => "note",
         ObjectKind::CentreMark => "centre_mark",
@@ -1124,6 +1125,26 @@ pub(crate) struct Marks {
     source: Option<Arc<Scene>>,
     /// Why the sheet is drawn coarser than asked, or not at all.
     error: Option<String>,
+    /// The marks as the window last painted them all, tessellated, for the frames after that paint
+    /// them the same way ([`InkKey`]): while only the pointer moves, the sheet's lines aren't
+    /// stroked and tessellated again each frame. Only for marks with no pictures, which are painted
+    /// from their textures in their place among the marks.
+    ink: std::sync::Mutex<Option<(InkKey, Vec<egui::Shape>)>>,
+}
+
+/// What a sheet's tessellated marks were painted for: where the sheet is on screen and at what
+/// scale, what of it shows, in which ink, at how many pixels a point, inside which clip, with which
+/// tessellation options.
+#[derive(Clone, Copy, PartialEq)]
+struct InkKey {
+    centre: Pos2,
+    target: [u64; 2],
+    scale: u64,
+    visible: [u64; 4],
+    ink: Color32,
+    ppp: u32,
+    clip: Rect,
+    options: egui::epaint::TessellationOptions,
 }
 
 struct GroupMarks {
@@ -1178,7 +1199,7 @@ impl Marks {
 
     fn build(scene: &Scene, generation: u64, tolerance: f64, detail: bool, previous: Option<Self>) -> Self {
         let mut previous = previous.filter(|marks| marks.tolerance == tolerance && marks.detail == detail && marks.error.is_none());
-        let mut marks = Self { generation, tolerance, detail, groups: Vec::new(), source: None, error: None };
+        let mut marks = Self { generation, tolerance, detail, groups: Vec::new(), source: None, error: None, ink: Default::default() };
         let mut tol = tolerance;
         for _ in 0..8 {
             match mark_groups(scene, tol, detail, previous.take()) {
@@ -1203,8 +1224,61 @@ impl Marks {
         self.groups.iter().flat_map(|group| &group.marks)
     }
 
+    /// Every mark, in `ink`: tessellated once for where the sheet is on screen, then the same
+    /// meshes each frame until it moves, zooms or changes ([`Marks::ink`]).
     fn paint(&self, painter: &egui::Painter, at: &OnScreen, visible: Aabb2, ink: Color32, ppp: f32, pictures: &PictureTextures) {
-        self.paint_some(painter, at, visible, ink, ppp, pictures, None, false);
+        let has_pictures = self.groups.iter().flat_map(|group| &group.marks).any(|mark| matches!(mark, Mark::Picture { .. }));
+        if has_pictures {
+            self.paint_some(painter, at, visible, ink, ppp, pictures, None, false);
+            return;
+        }
+        let key = InkKey {
+            centre: at.centre,
+            target: [at.target.x.to_bits(), at.target.y.to_bits()],
+            scale: at.scale.to_bits(),
+            visible: [visible.min.x.to_bits(), visible.min.y.to_bits(), visible.max.x.to_bits(), visible.max.y.to_bits()],
+            ink,
+            ppp: ppp.to_bits(),
+            clip: painter.clip_rect(),
+            options: painter.ctx().tessellation_options(|options| *options),
+        };
+        let Ok(mut kept) = self.ink.lock() else {
+            self.paint_some(painter, at, visible, ink, ppp, pictures, None, false);
+            return;
+        };
+        if let Some((_, meshes)) = kept.as_ref().filter(|(was, _)| *was == key) {
+            painter.extend(meshes.iter().cloned());
+            return;
+        }
+        let shapes = self.ink_shapes(at, visible, ink, ppp, None, false);
+        let clipped = shapes.into_iter().map(|shape| egui::epaint::ClippedShape::new(key.clip, shape)).collect();
+        // Without the font atlas's prepared discs: their texture coordinates are fractions of the
+        // atlas as it is now, which a kept mesh would get wrong once text grows the atlas. The line
+        // ends are tessellated as polygons instead, which use only the atlas's white texel.
+        let meshes: Vec<egui::Shape> = egui::epaint::Tessellator::new(ppp, key.options, [1, 1], Vec::new())
+            .tessellate_shapes(clipped)
+            .into_iter()
+            .filter_map(|primitive| match primitive.primitive {
+                egui::epaint::Primitive::Mesh(mesh) => Some(egui::Shape::mesh(mesh)),
+                egui::epaint::Primitive::Callback(_) => None,
+            })
+            .collect();
+        painter.extend(meshes.iter().cloned());
+        *kept = Some((key, meshes));
+    }
+
+    /// The shapes of the lines and fills among the marks, or with `only` the marks of those
+    /// objects, in `ink`, as [`Marks::paint_some`] paints them; pictures are left out.
+    fn ink_shapes(&self, at: &OnScreen, visible: Aabb2, ink: Color32, ppp: f32, only: Option<&[u64]>, skip_callouts: bool) -> Vec<egui::Shape> {
+        let hair = 1.0 / ppp.max(0.1);
+        let mut shapes = Vec::new();
+        let mut mesh = egui::Mesh::default();
+        let groups = self.groups.iter().filter(|group| !(skip_callouts && group.callout) && only.is_none_or(|owners| owners.contains(&group.owner)));
+        for mark in groups.flat_map(|group| &group.marks) {
+            ink_mark(&mut shapes, &mut mesh, mark, at, visible, ink, hair);
+        }
+        flush(&mut shapes, &mut mesh);
+        shapes
     }
 
     /// The marks of the objects in `lit` again, over the sheet, in `accent`: a hovered or selected
@@ -1253,38 +1327,17 @@ impl Marks {
         skip_callouts: bool,
     ) {
         let hair = 1.0 / ppp.max(0.1);
+        let mut shapes = Vec::new();
         let mut mesh = egui::Mesh::default();
         let visible_groups =
             self.groups.iter().filter(|group| !(skip_callouts && group.callout) && only.is_none_or(|owners| owners.contains(&group.owner)));
         for mark in visible_groups.flat_map(|group| &group.marks) {
             match mark {
-                Mark::Line { points, closed, width_mm, bounds } => {
-                    if !bounds.inflated(*width_mm).meets(&visible) {
-                        continue;
-                    }
-                    let width = ((width_mm * at.scale) as f32).max(hair);
-                    let points: Vec<Pos2> = points.iter().map(|p| at.screen(*p)).collect();
-                    round_line(painter, &points, *closed, Stroke::new(width, ink));
-                }
-                Mark::Fill { triangles, outlines, bounds } => {
-                    if !bounds.meets(&visible) {
-                        continue;
-                    }
-                    for tri in triangles {
-                        let base = mesh.vertices.len() as u32;
-                        for p in tri {
-                            mesh.colored_vertex(at.screen(*p), ink);
-                        }
-                        mesh.add_triangle(base, base + 1, base + 2);
-                    }
-                    for outline in outlines {
-                        let points: Vec<Pos2> = outline.iter().map(|p| at.screen(*p)).collect();
-                        round_line(painter, &points, true, Stroke::new(hair * 0.5, ink));
-                    }
-                }
+                Mark::Line { .. } | Mark::Fill { .. } => ink_mark(&mut shapes, &mut mesh, mark, at, visible, ink, hair),
                 Mark::Picture { source, rect, opacity, clip, within } => {
                     // The fills before it lie under it, as in the scene; those after it, on it.
-                    flush(painter, &mut mesh);
+                    flush(&mut shapes, &mut mesh);
+                    painter.extend(shapes.drain(..));
                     let uploaded = pictures.get(*source);
                     match uploaded.filter(|u| !u.tiles.is_empty()) {
                         Some(u) => {
@@ -1322,7 +1375,40 @@ impl Marks {
                 }
             }
         }
-        flush(painter, &mut mesh);
+        flush(&mut shapes, &mut mesh);
+        painter.extend(shapes);
+    }
+}
+
+/// The shapes of `mark`, a line or a fill, in `ink`, added to `shapes`; a fill's triangles go into
+/// `mesh`, which [`flush`] adds in its place. A mark outside `visible` adds nothing.
+fn ink_mark(shapes: &mut Vec<egui::Shape>, mesh: &mut egui::Mesh, mark: &Mark, at: &OnScreen, visible: Aabb2, ink: Color32, hair: f32) {
+    match mark {
+        Mark::Line { points, closed, width_mm, bounds } => {
+            if !bounds.inflated(*width_mm).meets(&visible) {
+                return;
+            }
+            let width = ((width_mm * at.scale) as f32).max(hair);
+            let points: Vec<Pos2> = points.iter().map(|p| at.screen(*p)).collect();
+            round_line(shapes, &points, *closed, Stroke::new(width, ink));
+        }
+        Mark::Fill { triangles, outlines, bounds } => {
+            if !bounds.meets(&visible) {
+                return;
+            }
+            for tri in triangles {
+                let base = mesh.vertices.len() as u32;
+                for p in tri {
+                    mesh.colored_vertex(at.screen(*p), ink);
+                }
+                mesh.add_triangle(base, base + 1, base + 2);
+            }
+            for outline in outlines {
+                let points: Vec<Pos2> = outline.iter().map(|p| at.screen(*p)).collect();
+                round_line(shapes, &points, true, Stroke::new(hair * 0.5, ink));
+            }
+        }
+        Mark::Picture { .. } => {}
     }
 }
 
@@ -1338,7 +1424,7 @@ const SAME_POINT_PX: f64 = 1e-3;
 /// ([`solidcraft_geom::paper`]): egui strokes with butt caps and unlimited miters, so the line is
 /// drawn in the runs the kernel cuts it into at each sharper turn, with a disc one width across at
 /// the ends of every run. A line that closes without a sharp turn is one loop with no ends.
-fn round_line(painter: &egui::Painter, points: &[Pos2], closed: bool, stroke: Stroke) {
+fn round_line(shapes: &mut Vec<egui::Shape>, points: &[Pos2], closed: bool, stroke: Stroke) {
     let points: Vec<[f64; 2]> = points.iter().map(|p| [f64::from(p.x), f64::from(p.y)]).collect();
     let runs = solidcraft_feature_drawing::ops::stroke_runs::runs(&points, closed, SAME_POINT_PX, SMOOTH_TURN_COS);
     let r = stroke.width / 2.0;
@@ -1346,25 +1432,25 @@ fn round_line(painter: &egui::Painter, points: &[Pos2], closed: bool, stroke: St
     for run in &runs {
         let piece: Vec<Pos2> = run.points.iter().map(on_screen).collect();
         if run.closed {
-            painter.add(egui::Shape::closed_line(piece, stroke));
+            shapes.push(egui::Shape::closed_line(piece, stroke));
             continue;
         }
         if let Some(start) = piece.first() {
-            painter.circle_filled(*start, r, stroke.color);
+            shapes.push(egui::Shape::circle_filled(*start, r, stroke.color));
         }
         if piece.len() > 1 {
-            painter.add(egui::Shape::line(piece, stroke));
+            shapes.push(egui::Shape::line(piece, stroke));
         }
     }
     if let Some(end) = runs.last().filter(|run| !run.closed && run.points.len() > 1).and_then(|run| run.points.last()) {
-        painter.circle_filled(on_screen(end), r, stroke.color);
+        shapes.push(egui::Shape::circle_filled(on_screen(end), r, stroke.color));
     }
 }
 
-/// Paints the fills gathered so far into `mesh`, and empties it.
-fn flush(painter: &egui::Painter, mesh: &mut egui::Mesh) {
+/// Adds the fills gathered so far into `mesh` to `shapes`, and empties it.
+fn flush(shapes: &mut Vec<egui::Shape>, mesh: &mut egui::Mesh) {
     if !mesh.is_empty() {
-        painter.add(egui::Shape::mesh(std::mem::take(mesh)));
+        shapes.push(egui::Shape::mesh(std::mem::take(mesh)));
     }
 }
 

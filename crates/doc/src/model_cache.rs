@@ -341,6 +341,7 @@ struct BodyKey {
     mesh: usize,
     names: usize,
     imported: usize,
+    repair_issue: usize,
     key: u64,
     feature: u64,
     component: u64,
@@ -364,6 +365,7 @@ impl BodyKey {
             mesh: Arc::as_ptr(&b.mesh) as usize,
             names: b.names.id(),
             imported: b.imported.as_ref().map_or(0, |l| Arc::as_ptr(l) as usize),
+            repair_issue: b.repair_issue.as_ref().map_or(0, |i| Arc::as_ptr(i) as usize),
             key: b.key,
             feature: b.feature,
             component: b.component,
@@ -373,7 +375,7 @@ impl BodyKey {
             name: b.name.clone(),
             source_name: b.source_name.clone(),
             source_transform,
-            support_frame: b.support_frame.map(|m| m.map(|col| col.map(f64::to_bits))),
+            support_frame: b.support_frame.as_deref().map(|m| m.map(|col| col.map(f64::to_bits))),
         }
     }
 }
@@ -535,10 +537,10 @@ impl Writer {
         if let Some(source) = &b.source_name {
             r["source_name"] = json!(source);
         }
-        if b.source_transform != crate::IDENTITY {
-            r["source_transform"] = json!(b.source_transform);
+        if *b.source_transform != crate::IDENTITY {
+            r["source_transform"] = json!(*b.source_transform);
         }
-        if let Some(m) = b.support_frame {
+        if let Some(m) = b.support_frame.as_deref() {
             r["support_frame"] = json!(m);
         }
         if let Some(line) = &b.frame_member_line {
@@ -566,6 +568,9 @@ impl Writer {
                 r["imported"]["name"] = json!(look.name);
                 r["imported"]["face_names"] = json!(look.face_names);
             }
+        }
+        if let Some(issue) = &b.repair_issue {
+            r["repair_issue"] = serde_json::to_value(issue.as_ref()).ok()?;
         }
         // The kernel body's own encoding keeps no colour names: the file's names for its paint.
         if let Some(paint) = b.body.paint() {
@@ -604,6 +609,7 @@ impl Writer {
                 solidcraft_kernel::FilletTurn::Mitre => "mitre",
                 solidcraft_kernel::FilletTurn::Swept => "swept",
                 solidcraft_kernel::FilletTurn::Auto => "auto",
+                solidcraft_kernel::FilletTurn::MitreFirst => "mitre_first",
             };
             self.rounds.push(json!({"body": of, "before": i, "edges": edges, "turn": turn}));
             if !new {
@@ -831,9 +837,31 @@ impl Model {
     pub fn saved_now(&self, doc: &Document) -> Option<(SavedModel, PendingChecks)> {
         // Nor while the SMLib checks of features still run ([`Model::set_background_checks`]): a
         // model kept before they pass would open with results no check has passed.
+        if self.checking_features() {
+            return None;
+        }
+        self.saved_records(doc)
+    }
+
+    /// The model as a save keeps it while the checks of its features or imports still run
+    /// ([`Self::checking_features`], [`Self::checking_imports`]): every state as it stands,
+    /// marked unchecked ([`SavedModel::is_unchecked`]). No build takes it as the design's model:
+    /// it is written as another build's ([`SavedModel::is_unchecked`]), so a window shows it at
+    /// once and rebuilds the design beside itself, and a script's open evaluates the design. A
+    /// save made while a check runs thereby still opens at once. `None` when the model is not
+    /// the evaluation of `doc` as [`Self::saved_now`] says, or no check runs.
+    pub fn saved_unchecked(&self, doc: &Document) -> Option<SavedModel> {
+        if !self.checking_features() && !self.checking_imports() {
+            return None;
+        }
+        let (mut saved, _) = self.saved_records(doc)?;
+        saved.records["unchecked"] = json!(true);
+        Some(saved)
+    }
+
+    fn saved_records(&self, doc: &Document) -> Option<(SavedModel, PendingChecks)> {
         let has_errors = self.results.iter().any(|r| r.error.is_some());
         if self.results.is_empty()
-            || self.checking_features()
             || (has_errors && !self.results.iter().any(|r| !r.skipped && r.error.is_none()))
             || !self.is_current(doc)
             || has_legacy_names(doc)
@@ -1039,14 +1067,14 @@ impl SavedModel {
                 if m.iter().flatten().any(|x| !x.is_finite()) {
                     return Err(bad("saved model: transform"));
                 }
-                b.source_transform = m;
+                b.source_transform = m.into();
             }
             if let Some(m) = r.get("support_frame") {
                 let m: crate::Mat = serde_json::from_value(m.clone()).map_err(|_| bad("saved model: support frame"))?;
                 if m.iter().flatten().any(|x| !x.is_finite()) {
                     return Err(bad("saved model: support frame"));
                 }
-                b.support_frame = Some(m);
+                b.support_frame = Some(std::sync::Arc::new(m));
             }
             b.frame_member_line = r.get("frame_member_line").map(|v| text(Some(v)).map(Arc::from)).transpose()?;
             b.transferred = r.get("transferred").and_then(Json::as_bool).unwrap_or(false);
@@ -1080,6 +1108,10 @@ impl SavedModel {
                     name: colour_name(look.get("name"))?,
                     face_names: face_names.into_iter().filter_map(|(face, name)| Some((face, solidcraft_kernel::colour_name(&name)?))).collect(),
                 }));
+            }
+            if let Some(issue) = r.get("repair_issue") {
+                let issue: kernel::ImportIssue = serde_json::from_value(issue.clone()).map_err(|_| bad("saved model: repair issue"))?;
+                b.repair_issue = Some(Arc::new(issue));
             }
             if let Some(names) = r.get("paint_names")
                 && let Some(paint) = b.body.paint()
@@ -1354,6 +1386,7 @@ impl SavedModel {
                     Some("mitre") => solidcraft_kernel::FilletTurn::Mitre,
                     Some("swept") => solidcraft_kernel::FilletTurn::Swept,
                     Some("auto") => solidcraft_kernel::FilletTurn::Auto,
+                    Some("mitre_first") => solidcraft_kernel::FilletTurn::MitreFirst,
                     _ => return Err(refused()),
                 },
             };
@@ -1393,6 +1426,13 @@ impl SavedModel {
             }
         }
         Ok(bodies)
+    }
+
+    /// Whether this model was saved while the checks of its features or imports still ran
+    /// ([`Model::saved_unchecked`]): a file writes it as another build's model, and an open never
+    /// compares a rebuild with it.
+    pub fn is_unchecked(&self) -> bool {
+        self.records.get("unchecked").and_then(Json::as_bool) == Some(true)
     }
 
     /// The model's final state (what a picture of it shows), without checking that it is a
@@ -1648,6 +1688,9 @@ impl SavedModel {
         if let Some(version) = self.records.get("round_member_records") {
             records["round_member_records"] = version.clone();
         }
+        if self.is_unchecked() {
+            records["unchecked"] = json!(true);
+        }
         let kept: Vec<usize> = (0..self.bodies.len()).filter(|i| kernel_used.get(*i) == Some(&true)).collect();
         let bodies = kept.iter().filter_map(|i| self.bodies.get(*i).cloned()).collect();
         Some((SavedModel { records, bodies }, kept, used))
@@ -1681,6 +1724,7 @@ impl Model {
                 unkept: false,
                 unkept_error: false,
                 state: state.clone(),
+                unchecked: None,
             })
             .collect();
         Model { results, shown_only: true, ..Model::default() }
@@ -1697,6 +1741,21 @@ impl Model {
     /// ([`Model::validation`]). Refused (an error) unless every feature's fingerprint is the one
     /// `doc` gives it now, and every record is well formed.
     pub fn adopt(doc: &Document, saved: &SavedModel) -> Result<Model> {
+        Self::adopt_fingerprinted(doc, saved, true)
+    }
+
+    /// [`Model::adopt`] of the model another build computed for exactly this document (the
+    /// cache's own key holds the document's bytes): its fingerprints are that build's way of
+    /// writing the same features (a field added since, a hash worked out otherwise), so they are
+    /// not asked to match; each feature takes the fingerprint this build gives it, so later
+    /// evaluations reuse its result. Whether this build computes the same results is the
+    /// rebuild's to find out, not the fingerprint's. Refused unless the features are the same
+    /// ones, in the same order, and every record is well formed.
+    pub fn adopt_from_another_build(doc: &Document, saved: &SavedModel) -> Result<Model> {
+        Self::adopt_fingerprinted(doc, saved, false)
+    }
+
+    fn adopt_fingerprinted(doc: &Document, saved: &SavedModel, fingerprints_match: bool) -> Result<Model> {
         if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::FrameMember { .. } | FeatureKind::FrameCope { .. }))
             && saved.records.get("round_member_records").and_then(Json::as_u64) != Some(1)
         {
@@ -1798,7 +1857,7 @@ impl Model {
             } else {
                 saved
             };
-            if r.get("id").and_then(Json::as_u64) != Some(f.id) || saved != prev {
+            if r.get("id").and_then(Json::as_u64) != Some(f.id) || (fingerprints_match && saved != prev) {
                 return Err(bad("saved model: the document changed"));
             }
             let ms = r.get("ms").and_then(Json::as_f64).filter(|ms| ms.is_finite()).ok_or_else(|| bad("saved model: time"))?;
@@ -1875,6 +1934,7 @@ impl Model {
                 unkept: state.is_none(),
                 unkept_error: errored && !failed,
                 state: state.unwrap_or_else(|| before.clone()),
+                unchecked: None,
             };
             // A model saved before every member laid along lines was recorded (#4003), jointed ones
             // and pieces of split lines included, needs reevaluation for trims. Path bodies
@@ -2079,6 +2139,7 @@ fn cache_adopted_result(
         lost_projections: None,
         ms: r.ms,
         state: r.state.clone(),
+        unchecked: None,
     };
     // And what it changed, by what it read, as an evaluation keeps it: the first edit
     // after opening then evaluates only the features that read what the edit changed,
@@ -2106,7 +2167,7 @@ fn cache_adopted_result(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_sketch::Sketch;
 
     /// A failing sketch's lost projections read back as they were saved, so a design opened
@@ -2208,7 +2269,8 @@ mod tests {
         let st = model.state();
         let orig = st.bodies.first().expect("filleted block");
         let (_, orig_edges, orig_turn) = orig.body.rounds().expect("rounds recorded on filleted body");
-        assert_eq!(orig_turn, solidcraft_kernel::FilletTurn::Auto);
+        // Auto is the kernel's mitre-first turn, saved as `mitre_first`
+        assert_eq!(orig_turn, solidcraft_kernel::FilletTurn::MitreFirst);
 
         let saved = model.saved(&doc).expect("saved model");
         let adopted = Model::adopt(&doc, &saved).expect("adopt with turn");
@@ -2216,7 +2278,7 @@ mod tests {
         let restored = st_restored.bodies.first().expect("restored block");
         let (_, restored_edges, restored_turn) = restored.body.rounds().expect("restored rounds");
         assert_eq!(restored_edges, orig_edges);
-        assert_eq!(restored_turn, solidcraft_kernel::FilletTurn::Auto);
+        assert_eq!(restored_turn, solidcraft_kernel::FilletTurn::MitreFirst);
 
         // Older saved models without a `"turn"` key in `"rounds"` default cleanly to Mitre.
         let mut legacy = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };

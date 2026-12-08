@@ -20,8 +20,14 @@
 //!
 //! **The lines.** For a B-spline surface, every interior knot of multiplicity at least
 //! the degree in its direction that lies inside the drop domain by more than the
-//! parameter zero. No other kind is given lines by [`KnotLines::of`]: an analytic surface
-//! is evaluated from its definition, which has no such line.
+//! parameter zero. A procedural blend has the lines of its net, the B-spline surface it is
+//! evaluated as wherever the net's certified bound meets the caller's tolerance
+//! ([`crate::surface::procedural_blend::NetScope`]). A round's net can be `C0` there
+//! (#25729: a foot round on a lofted part, whose net's `S_u` turns 0.2 degrees across a
+//! knot of full multiplicity). Where the blend answers from its definition a line whose
+//! two sides agree is no line to [`KnotLines::settle`], which leaves a point where it is. No
+//! other kind is given lines by [`KnotLines::of`]: an analytic surface is evaluated from
+//! its definition, which has no such line.
 //!
 //! **In the marcher.** Where the surface/surface trace stalls beside a line across which
 //! a first derivative jumps, the curve turns a corner on it ([`KnotLines::of_trace`],
@@ -173,10 +179,11 @@ impl KnotLines {
     ///
     /// Those of the surface's knots (a B-spline surface without its NURB).
     pub fn of(surface: &Surface, uv_domain: &Extent2d) -> Result<Self> {
-        let SurfaceKind::BSpline(b) = surface.kind() else {
-            return Ok(Self::none());
-        };
-        Self::of_net(b, uv_domain)
+        match surface.kind() {
+            SurfaceKind::BSpline(b) => Self::of_net(b, uv_domain),
+            SurfaceKind::ProceduralBlend(p) => Self::of_net(p.net(), uv_domain),
+            _ => Ok(Self::none()),
+        }
     }
 
     /// The lines of `surface` inside `uv_domain` where a surface/surface trace may turn a
@@ -367,6 +374,11 @@ mod tests {
     /// control points' row on `u = 1` (`x = 3`): each side rises `fold_degrees` from the
     /// plane, so the normals on the two sides of that line are twice that apart.
     fn patch(fold_degrees: f64, jump: bool) -> Surface {
+        Surface::from(patch_net(fold_degrees, jump))
+    }
+
+    /// [`patch`]'s B-spline surface.
+    fn patch_net(fold_degrees: f64, jump: bool) -> BSplineSurface {
         let rise = det::tan(fold_degrees.to_radians());
         let step = if jump { 2.0 } else { 1.0 };
         let net: Vec<Vec<CPoint>> = (0..8_i32)
@@ -382,7 +394,68 @@ mod tests {
             .collect();
         let u = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 4.0, 4.0, 4.0, 4.0];
         let v = [0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0];
-        Surface::from(BSplineSurface::from_data(7, 4, 3, 2, 11, 7, &net, &u, &v).unwrap())
+        BSplineSurface::from_data(7, 4, 3, 2, 11, 7, &net, &u, &v).unwrap()
+    }
+
+    /// #25729: a procedural blend has the lines of its net. Here its net is [`patch`]
+    /// folded just under half a degree a side, with `Su` doubling across `u = 1`; its
+    /// definition is a round between two squares that the net does not follow, so the
+    /// net, not the definition, answers only inside a net scope. There a point 3e-10 before
+    /// the `u = 1` line (as far as the foot round's crease ended before its net's line) is
+    /// put on it, as on the net itself. In an exact scope the net does not answer, and
+    /// the point keeps its parameter.
+    #[test]
+    fn a_procedural_blend_has_the_lines_of_its_net() {
+        use crate::geom::vector3d::Point3;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::surface::procedural_blend::{BlendDefinitionInput, NetScope, ProceduralBlend};
+        let k = Kernel::default();
+        let whole = Extent2d::from_bounds(0.0, 0.0, 4.0, 2.0);
+        let square = |z: f64| {
+            Surface::from(
+                BSplineSurface::create_bilinear_surface(
+                    Point3::new(0.0, 0.0, z),
+                    Point3::new(10.0, 0.0, z),
+                    Point3::new(0.0, 10.0, z),
+                    Point3::new(10.0, 10.0, z),
+                )
+                .unwrap(),
+            )
+        };
+        let line =
+            || BSplineCurve::create_line_segment(3, Point3::new(0.0, 0.0, 0.0), Point3::X).unwrap();
+        let (s0, s1) = (square(0.0), square(1.0));
+        let (leader, seed0, seed1) = (line(), line(), line());
+        let input = BlendDefinitionInput {
+            supports: [&s0, &s1],
+            sides: [1.0, -1.0],
+            offsets: [2.0, 2.0],
+            law: None,
+            order: 1,
+            thumbweight: 0.0,
+            leader: &leader,
+            seeds: [&seed0, &seed1],
+            bound: 1e-6,
+            chamfer: None,
+        };
+        let blend = Surface::from(
+            ProceduralBlend::create(&k, &patch_net(0.499, true), &input, |_, w| w < 1.0).unwrap(),
+        );
+        let lines = KnotLines::of(&blend, &whole).unwrap();
+        assert_eq!(lines, KnotLines::of(&patch(0.499, true), &whole).unwrap());
+        assert_eq!(
+            (lines.u.as_slice(), lines.v.as_slice()),
+            (&[1.0][..], &[1.0][..])
+        );
+
+        let near = Point2::new(1.0 - 3.0e-10, 0.25);
+        {
+            let _scope = NetScope::new(&k);
+            let (settled, on) = lines.settle(&k, &blend, near).unwrap();
+            assert_eq!((settled.x, settled.y, on), (1.0, 0.25, [true, false]));
+        }
+        let _exact = NetScope::exact(&k);
+        assert_eq!(lines.settle(&k, &blend, near).unwrap(), (near, [false; 2]));
     }
 
     const U_LINE: KnotLine = KnotLine {
