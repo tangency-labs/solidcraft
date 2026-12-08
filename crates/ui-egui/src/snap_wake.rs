@@ -425,30 +425,37 @@ pub fn draw(app: &SolveApp, painter: &Painter, proj: &Proj) {
     if !usable(app) {
         return;
     }
+    for (at, p) in shown(app) {
+        if let Some(c) = proj.to_screen(at) {
+            glyph(painter, c, p.kind);
+        }
+    }
+}
+
+/// A snap point's glyph at `c`: a centre's cross in a ring, a face centre's dot in a ring, a
+/// middle's triangle and an end's square (a vertex draws none: the vertex shows).
+pub(crate) fn glyph(painter: &Painter, c: Pos2, kind: SnapKind) {
     let t = Tokens::get();
     let line = Stroke::new(1.5, t.hover_edge);
-    for (at, p) in shown(app) {
-        let Some(c) = proj.to_screen(at) else { continue };
-        let r = 5.0;
-        match p.kind {
-            SnapKind::Centre => {
-                painter.circle(c, r, t.hover_edge_halo, line);
-                painter.line_segment([c - egui::vec2(r + 3.0, 0.0), c + egui::vec2(r + 3.0, 0.0)], line);
-                painter.line_segment([c - egui::vec2(0.0, r + 3.0), c + egui::vec2(0.0, r + 3.0)], line);
-            }
-            SnapKind::FaceCentre => {
-                painter.circle(c, r, t.hover_edge_halo, line);
-                painter.circle_filled(c, 1.5, t.hover_edge);
-            }
-            SnapKind::Middle => {
-                let pts = vec![c + egui::vec2(0.0, -r), c + egui::vec2(r, r * 0.8), c + egui::vec2(-r, r * 0.8)];
-                painter.add(egui::Shape::convex_polygon(pts, t.hover_edge_halo, line));
-            }
-            SnapKind::End => {
-                painter.rect(egui::Rect::from_center_size(c, egui::vec2(r * 1.6, r * 1.6)), 0.0, t.hover_edge_halo, line, egui::StrokeKind::Middle);
-            }
-            SnapKind::Vertex => {}
+    let r = 5.0;
+    match kind {
+        SnapKind::Centre => {
+            painter.circle(c, r, t.hover_edge_halo, line);
+            painter.line_segment([c - egui::vec2(r + 3.0, 0.0), c + egui::vec2(r + 3.0, 0.0)], line);
+            painter.line_segment([c - egui::vec2(0.0, r + 3.0), c + egui::vec2(0.0, r + 3.0)], line);
         }
+        SnapKind::FaceCentre => {
+            painter.circle(c, r, t.hover_edge_halo, line);
+            painter.circle_filled(c, 1.5, t.hover_edge);
+        }
+        SnapKind::Middle => {
+            let pts = vec![c + egui::vec2(0.0, -r), c + egui::vec2(r, r * 0.8), c + egui::vec2(-r, r * 0.8)];
+            painter.add(egui::Shape::convex_polygon(pts, t.hover_edge_halo, line));
+        }
+        SnapKind::End => {
+            painter.rect(egui::Rect::from_center_size(c, egui::vec2(r * 1.6, r * 1.6)), 0.0, t.hover_edge_halo, line, egui::StrokeKind::Middle);
+        }
+        SnapKind::Vertex => {}
     }
 }
 

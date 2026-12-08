@@ -10,7 +10,9 @@
 
 pub mod affine;
 pub mod bezier;
+pub mod chain;
 pub mod constraint;
+pub mod cylinder;
 pub mod det;
 pub mod eigen;
 pub mod exact;
@@ -21,6 +23,7 @@ pub mod mass;
 pub mod path;
 pub mod planar;
 pub mod ray_frame;
+pub mod run;
 pub mod sketch;
 pub mod surf;
 pub mod values;

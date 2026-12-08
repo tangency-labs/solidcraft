@@ -8988,3 +8988,97 @@ fn an_equal_length_foldback_and_zigzag_in_control_net_are_unfolded() {
     let long_curve = BCurve::Spline { knots: long_knots, points: long_pts };
     assert!(unfolded_curve(&long_curve, tol).is_none());
 }
+
+/// #28425: a whole-turn `SURFACE_OF_REVOLUTION` face (stretched torus: ellipse of radii 8 and 16
+/// turned about Z at radius 30) imports closed with exact Pappus volume and area and passes
+/// SMLib's validity check regardless of which meridian carries its seam edge.
+#[test]
+fn surface_of_revolution_whole_turn_with_oblique_seam_meridian() {
+    let step_at = |theta_deg: f64| -> String {
+        let th = theta_deg.to_radians();
+        let (c, s) = (solidcore::math::det::cos(th), solidcore::math::det::sin(th));
+        format!(
+            "ISO-10303-21;\n\
+             HEADER;\n\
+             FILE_DESCRIPTION(('t'),'2;1');\n\
+             FILE_NAME('t.step','2026-01-01T00:00:00',(''),(''),'','','');\n\
+             FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\n\
+             ENDSEC;\n\
+             DATA;\n\
+             #1=CARTESIAN_POINT('',(30.,0.,0.));\n\
+             #2=DIRECTION('',(0.,-1.,0.));\n\
+             #3=DIRECTION('',(1.,0.,0.));\n\
+             #4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n\
+             #5=ELLIPSE('',#4,8.,16.);\n\
+             #6=CARTESIAN_POINT('',(0.,0.,0.));\n\
+             #7=DIRECTION('',(0.,0.,1.));\n\
+             #8=AXIS1_PLACEMENT('',#6,#7);\n\
+             #9=SURFACE_OF_REVOLUTION('',#5,#8);\n\
+             #10=CARTESIAN_POINT('',({:.15},{:.15},0.));\n\
+             #11=VERTEX_POINT('',#10);\n\
+             #12=CARTESIAN_POINT('',({:.15},{:.15},0.));\n\
+             #13=DIRECTION('',({:.15},{:.15},0.));\n\
+             #14=DIRECTION('',({:.15},{:.15},0.));\n\
+             #15=AXIS2_PLACEMENT_3D('',#12,#13,#14);\n\
+             #16=ELLIPSE('',#15,8.,16.);\n\
+             #17=CARTESIAN_POINT('',(0.,0.,0.));\n\
+             #18=DIRECTION('',(0.,0.,1.));\n\
+             #19=DIRECTION('',({:.15},{:.15},0.));\n\
+             #20=AXIS2_PLACEMENT_3D('',#17,#18,#19);\n\
+             #21=CIRCLE('',#20,38.);\n\
+             #22=EDGE_CURVE('',#11,#11,#16,.T.);\n\
+             #23=EDGE_CURVE('',#11,#11,#21,.T.);\n\
+             #24=ORIENTED_EDGE('',*,*,#22,.F.);\n\
+             #25=ORIENTED_EDGE('',*,*,#23,.T.);\n\
+             #26=ORIENTED_EDGE('',*,*,#22,.T.);\n\
+             #27=ORIENTED_EDGE('',*,*,#23,.F.);\n\
+             #28=EDGE_LOOP('',(#24,#25,#26,#27));\n\
+             #29=FACE_OUTER_BOUND('',#28,.T.);\n\
+             #30=ADVANCED_FACE('',(#29),#9,.T.);\n\
+             #31=CLOSED_SHELL('',(#30));\n\
+             #32=MANIFOLD_SOLID_BREP('torus',#31);\n\
+             #33=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n\
+             #34=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));\n\
+             #35=(NAMED_UNIT(*)SOLID_ANGLE_UNIT()SI_UNIT($,.STERADIAN.));\n\
+             #36=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(4.E-5),#33,'distance_accuracy_value','confusion accuracy');\n\
+             #37=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#36))GLOBAL_UNIT_ASSIGNED_CONTEXT((#33,#34,#35))REPRESENTATION_CONTEXT('c','3D'));\n\
+             #38=ADVANCED_BREP_SHAPE_REPRESENTATION('torus',(#32),#37);\n\
+             ENDSEC;\n\
+             END-ISO-10303-21;\n",
+            38.0 * c,
+            38.0 * s,
+            30.0 * c,
+            30.0 * s,
+            s,
+            -c,
+            c,
+            s,
+            c,
+            s
+        )
+    };
+    let expected_vol = 2.0 * PI * 30.0 * PI * 8.0 * 16.0;
+    // Pappus surface area: 2π * R * perimeter(ellipse(a=16, b=8)), where the ellipse perimeter
+    // uses the exact Gauss-Kummer series π(a+b) * Σ (binom(1/2, n))^2 * h^n with h = ((a-b)/(a+b))^2.
+    let (a, b) = (16.0_f64, 8.0_f64);
+    let h = ((a - b) / (a + b)) * ((a - b) / (a + b));
+    let mut series = 1.0_f64;
+    let mut term = 1.0_f64;
+    for n in 1..25 {
+        let c = (0.5 - (n - 1) as f64) / (n as f64);
+        term *= c * c * h;
+        series += term;
+    }
+    let expected_area = 2.0 * PI * 30.0 * PI * (a + b) * series;
+    for deg in [0.0, 45.0, 53.13010235415598, 90.0, 135.0, 217.0] {
+        let s = one_solid(&p21::parse(&step_at(deg)).unwrap());
+        assert!(s.notes.is_empty(), "deg={deg}: unexpected notes {:?}", s.notes);
+        let (body, _) = solidcore_ops::Body::from_record(&s.brep, false).unwrap();
+        let check = body.check(solidcore_ops::CheckLevel::All).unwrap();
+        assert_eq!(check.failures, 0, "deg={deg}: check failed: {check:?}");
+        let vol = body.volume(1e-7).unwrap();
+        let area = body.area(1e-7).unwrap();
+        assert!((vol - expected_vol).abs() / expected_vol < 1e-6, "deg={deg}: vol {vol} vs {expected_vol}");
+        assert!((area - expected_area).abs() / expected_area < 1e-6, "deg={deg}: area {area} vs {expected_area}");
+    }
+}

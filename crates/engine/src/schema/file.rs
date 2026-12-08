@@ -111,8 +111,8 @@ pub struct ExportStepParams {
     /// `file.verify_export`. Default: false, the header as before.
     #[serde(default)]
     pub stamp: Option<bool>,
-    /// Write the model annotations' datums and geometric tolerances as AP242 semantic PMI on the
-    /// faces they control (a flat export: an assembly needs `bodies`). What can't be written yet is
+    /// Write the model annotations' datums, geometric tolerances and dimensions as AP242 semantic
+    /// PMI on the faces and edges they control (a flat export: an assembly needs `bodies`). What can't be written yet is
     /// listed in the reply's `pmi.not_written`. Default: false, no PMI.
     #[serde(default)]
     pub pmi: Option<bool>,
@@ -125,7 +125,9 @@ pub struct PmiWritten {
     pub datums: usize,
     /// Geometric tolerances written.
     pub tolerances: usize,
-    /// Each datum or frame not written, with why.
+    /// Dimensions written, with their ± tolerances.
+    pub dimensions: usize,
+    /// Each datum, frame or dimension not written, with why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_written: Vec<String>,
 }
