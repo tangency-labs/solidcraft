@@ -29658,7 +29658,18 @@ fn eval_sketch(
     let placed = crate::project::Placed { raw: st, component: f.component };
     let mut warns = {
         let _sp = solidcraft_profile::span("sketch", "links");
-        crate::project::refresh_sketch_links_with(doc, vals, placed, &fst, &plane, &mut sk, anchor, lost_names, Some(&(f.component, link_frame)))?
+        crate::project::refresh_sketch_links_with(
+            doc,
+            vals,
+            placed,
+            &fst,
+            &plane,
+            &mut sk,
+            anchor,
+            lost_names,
+            Some(&(f.component, link_frame)),
+            Some(f.id),
+        )?
     };
     drop(fst);
     {

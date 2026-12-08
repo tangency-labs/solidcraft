@@ -1694,6 +1694,44 @@ impl Sketch {
         Ok(update)
     }
 
+    /// Link `id` made again from `geom`, a fresh reading of its source, with new points and
+    /// curves: for a reading [`Sketch::update_link_named`] cannot match to the held one, when
+    /// nothing in the sketch holds the link's entities (no constraint names them, no curve of the
+    /// sketch's own ends on them, and the sketch has no pattern, group, offset or 3D constraint
+    /// that could), so no identity is lost. `names` as there. `Err` when something may hold
+    /// them, or for a face boundary whose loops cross or touch; the sketch is then as it was.
+    pub fn renew_unheld_link(&mut self, id: &str, geom: &[LinkGeom], names: &[String]) -> Result<LinkUpdate> {
+        let Some(link) = self.link(id) else {
+            return Err(SketchError::Unknown(id.into()));
+        };
+        let closed = closed_boundary(link) && link.omit_edges.is_empty();
+        let kind = link.kind;
+        let points = self.link_points(id);
+        let curves = self.link_curves(id);
+        let held = !self.patterns.is_empty()
+            || !self.groups.is_empty()
+            || !self.offsets.is_empty()
+            || !self.freeform_offsets.is_empty()
+            || !self.freeform_chain_offsets.is_empty()
+            || !self.wire_constraints.is_empty()
+            || self.curves.iter().filter(|c| c.link.as_deref() != Some(id)).any(|c| c.kind.point_ids().iter().any(|p| points.contains(p)))
+            || self.constraints.iter().any(|k| {
+                let (ps, cs) = k.kind.indices();
+                ps.iter().any(|p| points.contains(p)) || cs.iter().any(|c| curves.contains(c))
+            });
+        if held {
+            return Err(SketchError::Invalid("the projection's curves are held by the sketch; last geometry retained".into()));
+        }
+        let lay = layout(geom, kind)?;
+        if closed && lay.lone.is_empty() && !flat(&lay.curves, &lay.pts) && !loops::valid(&lay.curves, &lay.pts) {
+            return Err(SketchError::Invalid("projected face boundaries cross, touch or have ambiguous topology; last geometry retained".into()));
+        }
+        self.rebuild_link(id, &lay, &points, &curves, None, &[])?;
+        self.set_link_curve_edges(id, geom, names);
+        self.set_link_lost(id, false);
+        Ok(LinkUpdate { rebuilt: true, dropped: Vec::new() })
+    }
+
     /// [`Sketch::update_link`], and for each curve of the link after it (in [`Sketch::link_curves`]
     /// order), the piece of `geom` it stands for, where that is known (the link's curves are
     /// `geom` one for one). `in_name_order`: `geom` was put in the order of the link's curves by
