@@ -592,7 +592,8 @@ pub(crate) fn tree_row_with_badges(
         let corners = [inside.left_top(), inside.right_top(), inside.right_bottom(), inside.left_bottom(), inside.left_top()];
         under_shapes.extend(egui::Shape::dashed_line(&corners, Stroke::new(1.2, t.text_dim), 4.0, 3.0));
     }
-    ui.painter().set(under, egui::Shape::Vec(under_shapes));
+    // A lone highlight stays a shape of its own, as a row on a card always painted it.
+    ui.painter().set(under, if under_shapes.len() == 1 { under_shapes.remove(0) } else { egui::Shape::Vec(under_shapes) });
     solidcraft_ui_registry::publish_handle(&format!("row:{handle}"), r.center());
     let tip = match hover_on {
         0 if action_hover => row.action.map(|(_, tip)| solidcraft_ui_text::tr_label(tip)),
