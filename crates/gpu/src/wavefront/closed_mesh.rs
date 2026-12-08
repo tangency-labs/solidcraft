@@ -2,6 +2,7 @@
 //! wavefront producer. Robust contact predicates are shared with GPU Path.
 //! No tolerance welding, geometry repair, or fallback to an analytic proxy.
 use super::core::V3;
+use robust::{Coord3D, orient3d};
 use solidcraft_geom::Vec3Geom;
 use solidcraft_kernel_api::Vec3;
 use solidcraft_render::{
@@ -9,7 +10,6 @@ use solidcraft_render::{
     optical_boundary::{ContactIndex, forbidden_contact},
 };
 use std::collections::{BTreeMap, BTreeSet};
-use robust::{Coord3D, orient3d};
 
 pub(super) const MAX_FACES: usize = 128;
 pub(super) const LARGE_FACES: usize = 5120;
@@ -127,12 +127,12 @@ fn contact_budgeted(raw: &[[Vec3; 3]], audit: bool, cancel: &CancelToken) -> Res
             if let Some(j) = candidate.filter(|j| *j < i) {
                 exact_pairs += 1;
                 if forbidden_contact(triangle, raw[j], true) {
-                    return Ok(ContactResult { first_forbidden: Some([j, i]), index_bytes, query_steps: query_steps-budget, exact_pairs });
+                    return Ok(ContactResult { first_forbidden: Some([j, i]), index_bytes, query_steps: query_steps - budget, exact_pairs });
                 }
             }
         }
     }
-    Ok(ContactResult { first_forbidden: None, index_bytes, query_steps: query_steps-budget, exact_pairs })
+    Ok(ContactResult { first_forbidden: None, index_bytes, query_steps: query_steps - budget, exact_pairs })
 }
 
 // Finite f32 values are signed dyadic rationals. Remove trailing zeroes so
@@ -140,10 +140,14 @@ fn contact_budgeted(raw: &[[Vec3; 3]], audit: bool, cancel: &CancelToken) -> Res
 fn dyadic(x: f32) -> Option<(i128, i32)> {
     let bits = x.to_bits();
     let exp = (bits >> 23) & 0xff;
-    if exp == 255 { return None; }
+    if exp == 255 {
+        return None;
+    }
     let fraction = bits & 0x7f_ffff;
     let m = if exp == 0 { fraction } else { fraction | (1 << 23) };
-    if m == 0 { return Some((0, 0)); } // merge +/- zero
+    if m == 0 {
+        return Some((0, 0));
+    } // merge +/- zero
     let shift = m.trailing_zeros();
     let signed = i128::from(m >> shift) * if bits >> 31 == 0 { 1 } else { -1 };
     Some((signed, (exp.max(1) as i32) - 150 + shift as i32))
@@ -153,17 +157,23 @@ fn lattice_point(p: V3, common_exp: i32) -> Option<[i128; 3]> {
     let mut out = [0; 3];
     for (slot, x) in out.iter_mut().zip(p) {
         let (m, exp) = dyadic(x)?;
-        if m == 0 { continue; }
+        if m == 0 {
+            continue;
+        }
         let shift = u32::try_from(exp - common_exp).ok()?;
         let bits = i128::BITS - m.abs().leading_zeros();
-        if shift > 40 || bits + shift > 40 { return None; }
+        if shift > 40 || bits + shift > 40 {
+            return None;
+        }
         *slot = m << shift;
     }
     Some(out)
 }
 
 fn gcd(mut a: i128, mut b: i128) -> i128 {
-    while b != 0 { (a, b) = (b, a % b); }
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
     a
 }
 
@@ -173,12 +183,7 @@ fn plane_key(points: [[i128; 3]; 3]) -> Option<[i128; 4]> {
     let v: [i128; 3] = std::array::from_fn(|i| c[i] - a[i]);
     // With at most 40 coordinate magnitude bits: edge < 2^41,
     // component of cross < 2^83, constant < 3*2^123. All fit i128.
-    let mut n = [
-        u[1] * v[2] - u[2] * v[1],
-        u[2] * v[0] - u[0] * v[2],
-        u[0] * v[1] - u[1] * v[0],
-        0,
-    ];
+    let mut n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0], 0];
     let lead = *n.iter().find(|v| **v != 0)?;
     n[3] = -(n[0] * a[0] + n[1] * a[1] + n[2] * a[2]);
     let divisor = n.iter().fold(0, |d, v| gcd(d, v.abs()));
@@ -192,33 +197,37 @@ fn lattice_plane_ids(input: &[[V3; 3]], cancel: &CancelToken) -> Result<Option<V
         cancel.check()?;
         for &x in vertices.iter().flatten() {
             let Some((m, e)) = dyadic(x) else { return Ok(None) };
-            if m != 0 { common = Some(common.map_or(e, |best: i32| best.min(e))); }
+            if m != 0 {
+                common = Some(common.map_or(e, |best: i32| best.min(e)));
+            }
         }
     }
     let mut planes = BTreeMap::new();
     let mut ids = Vec::with_capacity(input.len());
     let exp = common.unwrap_or(0);
-    for &[a,b,c] in input {
+    for &[a, b, c] in input {
         cancel.check()?;
-        let (Some(a), Some(b), Some(c)) = (lattice_point(a,exp), lattice_point(b,exp), lattice_point(c,exp))
-            else { return Ok(None) };
-        let Some(key) = plane_key([a,b,c]) else { return Ok(None) };
+        let (Some(a), Some(b), Some(c)) = (lattice_point(a, exp), lattice_point(b, exp), lattice_point(c, exp)) else { return Ok(None) };
+        let Some(key) = plane_key([a, b, c]) else { return Ok(None) };
         let next = planes.len() + 1;
         ids.push(*planes.entry(key).or_insert(next) as f32);
     }
     Ok(Some(ids))
 }
 
-fn robust_plane_ids(input: &[[V3;3]], cancel: &CancelToken) -> Result<Vec<f32>> {
-    let point = |p: V3| Coord3D { x:f64::from(p[0]), y:f64::from(p[1]), z:f64::from(p[2]) };
-    let mut planes: Vec<[Coord3D<f64>;3]> = Vec::new();
+fn robust_plane_ids(input: &[[V3; 3]], cancel: &CancelToken) -> Result<Vec<f32>> {
+    let point = |p: V3| Coord3D { x: f64::from(p[0]), y: f64::from(p[1]), z: f64::from(p[2]) };
+    let mut planes: Vec<[Coord3D<f64>; 3]> = Vec::new();
     let mut ids = Vec::with_capacity(input.len());
     for vertices in input {
         cancel.check()?;
         let v = vertices.map(point);
-        let id = planes.iter().position(|&[a,b,c]| v.iter().all(|&p| orient3d(a,b,c,p)==0.0))
-            .unwrap_or_else(|| { let i=planes.len(); planes.push(v); i });
-        ids.push((id+1) as f32);
+        let id = planes.iter().position(|&[a, b, c]| v.iter().all(|&p| orient3d(a, b, c, p) == 0.0)).unwrap_or_else(|| {
+            let i = planes.len();
+            planes.push(v);
+            i
+        });
+        ids.push((id + 1) as f32);
     }
     Ok(ids)
 }
@@ -227,14 +236,13 @@ fn robust_plane_ids(input: &[[V3;3]], cancel: &CancelToken) -> Result<Vec<f32>> 
 /// bounce. Same first-encounter IDs and winding-independent equality as
 /// orient3d. Fall back for the whole shell if the integer lattice does not fit;
 /// never silently split coplanar faces or use a numeric tolerance.
-pub(super) fn plane_ids(input: &[[V3;3]], cancel: &CancelToken) -> Result<Vec<f32>> {
+pub(super) fn plane_ids(input: &[[V3; 3]], cancel: &CancelToken) -> Result<Vec<f32>> {
     cancel.check()?;
     match lattice_plane_ids(input, cancel)? {
         Some(ids) => Ok(ids),
         None => robust_plane_ids(input, cancel),
     }
 }
-
 
 pub(super) fn certify(input: &[[V3; 3]], eye: V3, lo: V3, hi: V3, cancel: &CancelToken) -> Result<()> {
     cancel.check()?;
@@ -244,40 +252,33 @@ pub(super) fn certify(input: &[[V3; 3]], eye: V3, lo: V3, hi: V3, cancel: &Cance
     certify_topology(input, eye, lo, hi, false, cancel).map(|_| ())
 }
 
-pub(super) fn certify_large(
-    input: &[[V3;3]], eye: V3, lo: V3, hi: V3, cancel: &CancelToken,
-) -> Result<Vec<f32>> {
+pub(super) fn certify_large(input: &[[V3; 3]], eye: V3, lo: V3, hi: V3, cancel: &CancelToken) -> Result<Vec<f32>> {
     cancel.check()?;
-    if !(MAX_FACES+1..=LARGE_FACES).contains(&input.len()) {
+    if !(MAX_FACES + 1..=LARGE_FACES).contains(&input.len()) {
         return Err(invalid("large glass requires 129..5120 retained triangles"));
     }
     certify_topology(input, eye, lo, hi, false, cancel)?;
-    lattice_plane_ids(input, cancel)?.ok_or_else(|| JobError::new(ErrorCode::LimitExceeded,
-        "Penumbra large glass requires the bounded exact interface-plane lattice"))
+    lattice_plane_ids(input, cancel)?
+        .ok_or_else(|| JobError::new(ErrorCode::LimitExceeded, "Penumbra large glass requires the bounded exact interface-plane lattice"))
 }
 
 /// An explicitly budgeted authoring-scale fixture. No approximate plane
 /// keys or relaxed seam/contact policy. Not used by the production profiles.
-pub(super) fn certify_authored_large_mesh(
-    input:&[[V3;3]], eye:V3, lo:V3, hi:V3, cancel:&CancelToken,
-)->Result<Vec<f32>> {
-    if !(LARGE_FACES+1..=AUDIT_MAX_FACES).contains(&input.len()) {
+pub(super) fn certify_authored_large_mesh(input: &[[V3; 3]], eye: V3, lo: V3, hi: V3, cancel: &CancelToken) -> Result<Vec<f32>> {
+    if !(LARGE_FACES + 1..=AUDIT_MAX_FACES).contains(&input.len()) {
         return Err(invalid("authored-scale mesh requires 5121..100000 retained triangles"));
     }
-    certify_topology(input,eye,lo,hi,true,cancel)?;
-    lattice_plane_ids(input,cancel)?.ok_or_else(|| JobError::new(ErrorCode::LimitExceeded,
-        "Penumbra authored-scale mesh requires bounded exact interface-plane keys"))
+    certify_topology(input, eye, lo, hi, true, cancel)?;
+    lattice_plane_ids(input, cancel)?
+        .ok_or_else(|| JobError::new(ErrorCode::LimitExceeded, "Penumbra authored-scale mesh requires bounded exact interface-plane keys"))
 }
 
 /// Audit a single retained-coordinate shell without lifting production
 /// renderer limits. Bounds and eye use the same local coordinate origin.
-pub fn audit_optical_shell(
-    input: &[[[f32; 3]; 3]], eye: [f32; 3], lo: [f32; 3], hi: [f32; 3], cancel: &CancelToken,
-) -> Result<OpticalShellAudit> {
+pub fn audit_optical_shell(input: &[[[f32; 3]; 3]], eye: [f32; 3], lo: [f32; 3], hi: [f32; 3], cancel: &CancelToken) -> Result<OpticalShellAudit> {
     cancel.check()?;
     if !(13..=AUDIT_MAX_FACES).contains(&input.len()) {
-        return Err(JobError::new(ErrorCode::LimitExceeded,
-            "Penumbra optical shell audit requires 13 to 100000 retained triangles"));
+        return Err(JobError::new(ErrorCode::LimitExceeded, "Penumbra optical shell audit requires 13 to 100000 retained triangles"));
     }
     let (positive_volume_mm3, contact) = certify_topology(input, eye, lo, hi, true, cancel)?;
     let mut planes = lattice_plane_ids(input, cancel)?;
@@ -287,10 +288,16 @@ pub fn audit_optical_shell(
         // first encounter IDs rather than falling back to approximate keys.
         planes = Some(robust_plane_ids(input, cancel)?);
     }
-    let exact_plane_count = planes
-        .map(|planes| planes.into_iter().fold(0.0_f32, f32::max) as usize);
-    Ok(OpticalShellAudit { triangles: input.len(), positive_volume_mm3, exact_plane_count, used_robust_plane_fallback,
-        contact_index_bytes: contact.index_bytes, query_steps: contact.query_steps, exact_pair_tests: contact.exact_pairs })
+    let exact_plane_count = planes.map(|planes| planes.into_iter().fold(0.0_f32, f32::max) as usize);
+    Ok(OpticalShellAudit {
+        triangles: input.len(),
+        positive_volume_mm3,
+        exact_plane_count,
+        used_robust_plane_fallback,
+        contact_index_bytes: contact.index_bytes,
+        query_steps: contact.query_steps,
+        exact_pair_tests: contact.exact_pairs,
+    })
 }
 fn certify_topology(input: &[[V3; 3]], eye: V3, lo: V3, hi: V3, audit: bool, cancel: &CancelToken) -> Result<(f64, ContactResult)> {
     cancel.check()?;
@@ -300,12 +307,18 @@ fn certify_topology(input: &[[V3; 3]], eye: V3, lo: V3, hi: V3, audit: bool, can
     {
         return Err(invalid("camera outside bounds and a bounded camera-relative shell are required"));
     }
-    certify_retained_topology(input.len(), input.iter().map(|p| {
-        if p.iter().any(|a| (0..3).any(|k| !a[k].is_finite() || !(lo[k]..=hi[k]).contains(&a[k]))) {
-            return Err(invalid("nonfinite coordinate or inexact bounds"));
-        }
-        Ok(p.map(geometric))
-    }), geometric(lo), audit, cancel)
+    certify_retained_topology(
+        input.len(),
+        input.iter().map(|p| {
+            if p.iter().any(|a| (0..3).any(|k| !a[k].is_finite() || !(lo[k]..=hi[k]).contains(&a[k]))) {
+                return Err(invalid("nonfinite coordinate or inexact bounds"));
+            }
+            Ok(p.map(geometric))
+        }),
+        geometric(lo),
+        audit,
+        cancel,
+    )
 }
 
 /// Diagnose already placed coordinates in exactly the input precision,
@@ -314,19 +327,30 @@ fn certify_topology(input: &[[V3; 3]], eye: V3, lo: V3, hi: V3, audit: bool, can
 pub fn certify_placed_optical_shell(input: &[[Vec3; 3]], cancel: &CancelToken) -> Result<()> {
     cancel.check()?;
     if !(13..=AUDIT_MAX_FACES).contains(&input.len()) {
-        return Err(JobError::new(ErrorCode::LimitExceeded,"placed optical shell needs 13 to 100000 triangles"));
+        return Err(JobError::new(ErrorCode::LimitExceeded, "placed optical shell needs 13 to 100000 triangles"));
     }
-    certify_retained_topology(input.len(), input.iter().map(|&p| {
-        if p.iter().flat_map(|x| [x.x,x.y,x.z]).any(|v| !v.is_finite() || v.abs()>8192.) {
-            return Err(invalid("invalid placed-coordinate diagnostic domain"));
-        }
-        Ok(p)
-    }),input[0][0],true,cancel).map(|_| ())
+    certify_retained_topology(
+        input.len(),
+        input.iter().map(|&p| {
+            if p.iter().flat_map(|x| [x.x, x.y, x.z]).any(|v| !v.is_finite() || v.abs() > 8192.) {
+                return Err(invalid("invalid placed-coordinate diagnostic domain"));
+            }
+            Ok(p)
+        }),
+        input[0][0],
+        true,
+        cancel,
+    )
+    .map(|_| ())
 }
 
 fn certify_retained_topology(
-    count:usize, input:impl Iterator<Item=Result<[Vec3;3]>>, center:Vec3, audit:bool, cancel:&CancelToken,
-)->Result<(f64,ContactResult)> {
+    count: usize,
+    input: impl Iterator<Item = Result<[Vec3; 3]>>,
+    center: Vec3,
+    audit: bool,
+    cancel: &CancelToken,
+) -> Result<(f64, ContactResult)> {
     let mut raw = Vec::with_capacity(count);
     let mut corners = BTreeMap::new();
     let mut edges = BTreeMap::<(usize, usize), Vec<(usize, bool)>>::new();
@@ -334,36 +358,48 @@ fn certify_retained_topology(
     let mut volume6: f64 = 0.0;
     for (f, p) in input.enumerate() {
         cancel.check()?;
-        let [a,b,c]=p?;
-        if (b-a).cross(c-a).len() <= 1e-8 {
+        let [a, b, c] = p?;
+        if (b - a).cross(c - a).len() <= 1e-8 {
             return Err(invalid("degenerate or undersized retained triangle"));
         }
         raw.push([a, b, c]);
-        volume6 += (a-center).dot((b-center).cross(c-center));
-        let ids = [a,b,c].map(|p| {
+        volume6 += (a - center).dot((b - center).cross(c - center));
+        let ids = [a, b, c].map(|p| {
             let at = corners.len();
-            *corners.entry([p.x,p.y,p.z].map(|x| if x==0. {0}else{x.to_bits()})).or_insert(at)
+            *corners.entry([p.x, p.y, p.z].map(|x| if x == 0. { 0 } else { x.to_bits() })).or_insert(at)
         });
-        for i in ids { incident.entry(i).or_default().push(f); }
+        for i in ids {
+            incident.entry(i).or_default().push(f);
+        }
         for (u, v) in [(ids[0], ids[1]), (ids[1], ids[2]), (ids[2], ids[0])] {
-            let sides = edges.entry((u.min(v),u.max(v))).or_default();
-            if sides.len() == 2 { return Err(invalid("nonmanifold edge")); }
+            let sides = edges.entry((u.min(v), u.max(v))).or_default();
+            if sides.len() == 2 {
+                return Err(invalid("nonmanifold edge"));
+            }
             sides.push((f, u < v));
         }
     }
-    if raw.len()!=count { return Err(invalid("placed shell triangle count changed")); }
+    if raw.len() != count {
+        return Err(invalid("placed shell triangle count changed"));
+    }
     let mut faces = vec![Vec::new(); count];
-    let mut vertex_links = BTreeMap::<usize, Vec<(usize,usize)>>::new();
-    for ((a,b), sides) in edges {
+    let mut vertex_links = BTreeMap::<usize, Vec<(usize, usize)>>::new();
+    for ((a, b), sides) in edges {
         let [(f, a_dir), (g, b_dir)] = sides.as_slice() else {
             return Err(invalid("open or nonidentical triangle seam"));
         };
-        if a_dir == b_dir { return Err(invalid("inconsistent boundary winding")); }
+        if a_dir == b_dir {
+            return Err(invalid("inconsistent boundary winding"));
+        }
         faces[*f].push(*g);
         faces[*g].push(*f);
-        for id in [a,b] { vertex_links.entry(id).or_default().push((*f,*g)); }
+        for id in [a, b] {
+            vertex_links.entry(id).or_default().push((*f, *g));
+        }
     }
-    if visit(&faces, 0, cancel)?.len() != count { return Err(invalid("more than one closed shell")); }
+    if visit(&faces, 0, cancel)?.len() != count {
+        return Err(invalid("more than one closed shell"));
+    }
     for (v, around) in incident {
         if !single_vertex_cycle(&around, &vertex_links[&v], cancel)? {
             return Err(invalid("pinched boundary vertex"));
@@ -372,8 +408,8 @@ fn certify_retained_topology(
     if !volume6.is_finite() || volume6 <= 1e-6 {
         return Err(invalid("outward boundary with positive volume is required"));
     }
-    let contact = contact_budgeted(&raw,audit,cancel)?;
-    if let Some([a,b])=contact.first_forbidden {
+    let contact = contact_budgeted(&raw, audit, cancel)?;
+    if let Some([a, b]) = contact.first_forbidden {
         return Err(invalid(&format!("self-intersection or non-topological contact between retained triangles {a} and {b}")));
     }
     Ok((volume6 / 6.0, contact))
@@ -382,130 +418,133 @@ fn certify_retained_topology(
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn tetra() -> Vec<[V3;3]> {
-        let v = [[0.0,0.0,0.0],[8.0,0.0,0.0],[0.0,8.0,0.0],[0.0,0.0,8.0]];
-        let mid = |a:V3,b:V3| std::array::from_fn(|k|(a[k]+b[k])*0.5);
+    fn tetra() -> Vec<[V3; 3]> {
+        let v = [[0.0, 0.0, 0.0], [8.0, 0.0, 0.0], [0.0, 8.0, 0.0], [0.0, 0.0, 8.0]];
+        let mid = |a: V3, b: V3| std::array::from_fn(|k| (a[k] + b[k]) * 0.5);
         let mut mesh = Vec::new();
-        for tri in [[0,2,1],[0,1,3],[0,3,2],[1,2,3]] {
-            let [a,b,c]=tri.map(|k|v[k]);
-            let (ab,bc,ca)=(mid(a,b),mid(b,c),mid(c,a));
-            mesh.extend([[a,ab,ca],[ab,b,bc],[ca,bc,c],[ab,bc,ca]]);
+        for tri in [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]] {
+            let [a, b, c] = tri.map(|k| v[k]);
+            let (ab, bc, ca) = (mid(a, b), mid(b, c), mid(c, a));
+            mesh.extend([[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]]);
         }
         mesh
     }
-    fn check(tris:&[[V3;3]]) -> Result<()> {
-        certify(tris,[-10.0,3.0,2.0],[0.0;3],[8.0;3],&CancelToken::default())
+    fn check(tris: &[[V3; 3]]) -> Result<()> {
+        certify(tris, [-10.0, 3.0, 2.0], [0.0; 3], [8.0; 3], &CancelToken::default())
     }
-    fn rejects(tris:&[[V3;3]], detail:&str) {
-        let msg=check(tris).unwrap_err().to_string();
-        assert!(msg.contains(detail),"{msg}");
+    fn rejects(tris: &[[V3; 3]], detail: &str) {
+        let msg = check(tris).unwrap_err().to_string();
+        assert!(msg.contains(detail), "{msg}");
     }
     #[test]
     fn exact_closed_positive_shell() {
-        let mut t=tetra();
-        t[0][0][0]=-0.0;
+        let mut t = tetra();
+        t[0][0][0] = -0.0;
         check(&t).unwrap();
     }
     #[test]
     fn open_shell_is_not_repaired() {
-        let mut t=tetra();
+        let mut t = tetra();
         t.pop();
-        rejects(&t,"open or nonidentical");
+        rejects(&t, "open or nonidentical");
     }
     #[test]
     fn micrometer_crack_is_not_welded() {
-        let mut t=tetra();
-        t[0][0][0]=0.0000005;
-        rejects(&t,"open or nonidentical");
+        let mut t = tetra();
+        t[0][0][0] = 0.0000005;
+        rejects(&t, "open or nonidentical");
     }
     #[test]
     fn inverted_faces_or_shell_refused() {
-        let mut t=tetra();
-        t[0].swap(1,2);
-        rejects(&t,"inconsistent boundary winding");
-        for face in &mut t[1..] { face.swap(1,2); }
-        rejects(&t,"positive volume");
+        let mut t = tetra();
+        t[0].swap(1, 2);
+        rejects(&t, "inconsistent boundary winding");
+        for face in &mut t[1..] {
+            face.swap(1, 2);
+        }
+        rejects(&t, "positive volume");
     }
     #[test]
     fn overlapping_duplicate_face_refused() {
-        let mut t=tetra();
+        let mut t = tetra();
         t.push(t[0]);
-        rejects(&t,"nonmanifold edge");
+        rejects(&t, "nonmanifold edge");
     }
     #[test]
     fn assigns_exact_but_not_approximate_planes() {
-        let flat = [[0.0,0.0,0.0],[1.0,0.0,0.0],[0.0,2.0,0.0]];
-        let coplanar = [[1.0,0.0,-0.0],[1.0,2.0,0.0],[0.0,2.0,0.0]];
+        let flat = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 2.0, 0.0]];
+        let coplanar = [[1.0, 0.0, -0.0], [1.0, 2.0, 0.0], [0.0, 2.0, 0.0]];
         let mut tilted = coplanar;
         tilted[1][2] = 0.0000005;
-        assert_eq!(plane_ids(&[flat,coplanar,tilted], &CancelToken::default()).unwrap(),[1.0,1.0,2.0]);
+        assert_eq!(plane_ids(&[flat, coplanar, tilted], &CancelToken::default()).unwrap(), [1.0, 1.0, 2.0]);
     }
     #[test]
     fn rejects_interior_camera() {
-        let e=certify(&tetra(),[2.0;3],[0.0;3],[8.0;3],&CancelToken::default()).unwrap_err();
+        let e = certify(&tetra(), [2.0; 3], [0.0; 3], [8.0; 3], &CancelToken::default()).unwrap_err();
         assert!(e.to_string().contains("camera outside bounds"));
     }
 
     #[test]
     fn index_preserves_exact_contacts_and_tiny_coordinates() {
         let c = CancelToken::default();
-        let g = |v: [[f32;3];3]| v.map(geometric);
-        let a = g([[-1.,-1.,0.],[1.,-1.,0.],[0.,1.,0.]]);
+        let g = |v: [[f32; 3]; 3]| v.map(geometric);
+        let a = g([[-1., -1., 0.], [1., -1., 0.], [0., 1., 0.]]);
         let cases = [
-            (g([[0.,0.,-1.],[0.,0.,1.],[0.2,0.,0.2]]), true),
-            (g([[-1.,-1.,0.],[1.,-1.,0.],[0.,-2.,1.]]), false),
-            (g([[2.,2.,0.],[3.,2.,0.],[2.,3.,0.]]), false),
-            (g([[0.,0.,f32::from_bits(1)],[1.,0.,f32::from_bits(1)],[0.,1.,f32::from_bits(1)]]), false),
+            (g([[0., 0., -1.], [0., 0., 1.], [0.2, 0., 0.2]]), true),
+            (g([[-1., -1., 0.], [1., -1., 0.], [0., -2., 1.]]), false),
+            (g([[2., 2., 0.], [3., 2., 0.], [2., 3., 0.]]), false),
+            (g([[0., 0., f32::from_bits(1)], [1., 0., f32::from_bits(1)], [0., 1., f32::from_bits(1)]]), false),
         ];
         for (b, expected) in cases {
-            assert_eq!(forbidden_contact(a,b,true), expected);
-            assert_eq!(first_contact(&[a,b],&c).unwrap().0, expected);
+            assert_eq!(forbidden_contact(a, b, true), expected);
+            assert_eq!(first_contact(&[a, b], &c).unwrap().0, expected);
         }
-        let separated: Vec<_> = (0..128).map(|i| {
-            let x = 4.0 * i as f32 - 256.0;
-            g([[x,0.,0.],[x+1.,0.,0.],[x,1.,0.]])
-        }).collect();
-        assert_eq!(first_contact(&separated,&c).unwrap(), (false,0));
+        let separated: Vec<_> = (0..128)
+            .map(|i| {
+                let x = 4.0 * i as f32 - 256.0;
+                g([[x, 0., 0.], [x + 1., 0., 0.], [x, 1., 0.]])
+            })
+            .collect();
+        assert_eq!(first_contact(&separated, &c).unwrap(), (false, 0));
         c.cancel();
-        assert!(first_contact(&[a],&c).unwrap_err().to_string().contains("cancelled"));
+        assert!(first_contact(&[a], &c).unwrap_err().to_string().contains("cancelled"));
     }
     #[test]
     fn sparse_vertex_link_requires_one_cycle() {
         let c = CancelToken::default();
-        assert!(single_vertex_cycle(&[7,33,90], &[(7,33),(33,90),(90,7)],&c).unwrap());
-        assert!(!single_vertex_cycle(&[7,33,90,11,45,91], &[(7,33),(33,90),(90,7),(11,45),(45,91),(91,11)],&c).unwrap());
-        assert!(!single_vertex_cycle(&[7,33,90], &[(7,33),(33,90)],&c).unwrap());
+        assert!(single_vertex_cycle(&[7, 33, 90], &[(7, 33), (33, 90), (90, 7)], &c).unwrap());
+        assert!(!single_vertex_cycle(&[7, 33, 90, 11, 45, 91], &[(7, 33), (33, 90), (90, 7), (11, 45), (45, 91), (91, 11)], &c).unwrap());
+        assert!(!single_vertex_cycle(&[7, 33, 90], &[(7, 33), (33, 90)], &c).unwrap());
     }
 
     #[test]
     fn exact_plane_keys_match_robust_and_keep_first_seen_ids() {
-        let cancel=CancelToken::default();
+        let cancel = CancelToken::default();
         for exponent in [-149, -100, -16, -1, 0, 15, 60] {
             let scale = (2f64.powi(exponent)) as f32;
-            let make = |x: f32, y: f32, z: f32| [x*scale,y*scale,z*scale];
-            let p = |offset: f32, x: f32, y: f32| make(x,y,offset+x+2.*y);
-            let f = [p(3.,4.,5.),p(3.,5.,5.),p(3.,4.,6.)];
-            let reverse = [p(3.,1.,-9.),p(3.,3.,-7.),p(3.,3.,-9.)];
-            let offset = [p(4.,4.,5.),p(4.,5.,5.),p(4.,4.,6.)];
+            let make = |x: f32, y: f32, z: f32| [x * scale, y * scale, z * scale];
+            let p = |offset: f32, x: f32, y: f32| make(x, y, offset + x + 2. * y);
+            let f = [p(3., 4., 5.), p(3., 5., 5.), p(3., 4., 6.)];
+            let reverse = [p(3., 1., -9.), p(3., 3., -7.), p(3., 3., -9.)];
+            let offset = [p(4., 4., 5.), p(4., 5., 5.), p(4., 4., 6.)];
             let tris = [offset, f, reverse, offset];
-            assert_eq!(lattice_plane_ids(&tris,&cancel).unwrap().unwrap(),[1.,2.,2.,1.]);
-            assert_eq!(plane_ids(&tris,&cancel).unwrap(),robust_plane_ids(&tris,&cancel).unwrap());
+            assert_eq!(lattice_plane_ids(&tris, &cancel).unwrap().unwrap(), [1., 2., 2., 1.]);
+            assert_eq!(plane_ids(&tris, &cancel).unwrap(), robust_plane_ids(&tris, &cancel).unwrap());
         }
     }
     #[test]
     fn exact_plane_key_fallback_for_wide_exponent_and_degeneracy() {
-        let cancel=CancelToken::default();
-        let tiny=f32::from_bits(1);
-        let plane=[[0.,0.,0.],[8.,0.,0.],[0.,8.,0.]];
-        let same=[[tiny,1.,-0.],[1.,2.,0.],[0.,2.,0.]];
-        let distant=[[0.,0.,tiny],[8.,0.,tiny],[0.,8.,tiny]];
-        let tris=[plane,same,distant];
-        assert!(lattice_plane_ids(&tris,&cancel).unwrap().is_none());
-        assert_eq!(plane_ids(&tris,&cancel).unwrap(),[1.,1.,2.]);
-        assert!(lattice_plane_ids(&[plane,[plane[0];3]],&cancel).unwrap().is_none());
-        assert_eq!(plane_ids(&[plane,[plane[0];3]],&cancel).unwrap(),[1.,1.]);
+        let cancel = CancelToken::default();
+        let tiny = f32::from_bits(1);
+        let plane = [[0., 0., 0.], [8., 0., 0.], [0., 8., 0.]];
+        let same = [[tiny, 1., -0.], [1., 2., 0.], [0., 2., 0.]];
+        let distant = [[0., 0., tiny], [8., 0., tiny], [0., 8., tiny]];
+        let tris = [plane, same, distant];
+        assert!(lattice_plane_ids(&tris, &cancel).unwrap().is_none());
+        assert_eq!(plane_ids(&tris, &cancel).unwrap(), [1., 1., 2.]);
+        assert!(lattice_plane_ids(&[plane, [plane[0]; 3]], &cancel).unwrap().is_none());
+        assert_eq!(plane_ids(&[plane, [plane[0]; 3]], &cancel).unwrap(), [1., 1.]);
         cancel.cancel();
-        assert!(plane_ids(&tris,&cancel).is_err());
+        assert!(plane_ids(&tris, &cancel).is_err());
     }
-
 }
