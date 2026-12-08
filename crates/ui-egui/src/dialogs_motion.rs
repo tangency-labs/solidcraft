@@ -186,7 +186,9 @@ impl StudyPreview {
 /// The placed world shown by the open Motion Study dialog when it previews configuration or
 /// parameter keyframes, `None` when the viewport should draw the live session.
 pub(crate) fn preview_world(app: &SolveApp) -> Option<Arc<ModelState>> {
-    if let Some(pose) = &app.animation_preview { return Some(pose.world.clone()); }
+    if let Some(pose) = &app.animation_preview {
+        return Some(pose.world.clone());
+    }
     let Some(Kind::Motion(Mo::MotionStudy { preview, .. })) = app.dialog.as_ref().map(|d| &d.kind) else {
         return None;
     };
@@ -195,7 +197,9 @@ pub(crate) fn preview_world(app: &SolveApp) -> Option<Arc<ModelState>> {
 
 /// The document matching [`preview_world`] for appearance and scene-key lookups.
 pub(crate) fn preview_doc(app: &SolveApp) -> Option<Arc<Document>> {
-    if let Some(pose) = &app.animation_preview { return Some(pose.doc.clone()); }
+    if let Some(pose) = &app.animation_preview {
+        return Some(pose.doc.clone());
+    }
     let Some(Kind::Motion(Mo::MotionStudy { preview, .. })) = app.dialog.as_ref().map(|d| &d.kind) else {
         return None;
     };
@@ -681,16 +685,17 @@ fn study_model_preview(
 /// background. Drawn on a scratch copy, so the dialog's keys need not be saved first and the
 /// design is not changed.
 fn export_animation(app: &mut SolveApp, params: Value, name: &str) {
-    save_animation(app, name, move |sc| sc.execute("motion.study", &params).map(|r| json!({"study":r["study"]})));
+    save_animation(app, name, None, move |sc| sc.execute("motion.study", &params).map(|r| json!({"study":r["study"]})));
 }
 
-pub(crate) fn export_saved_animation(app: &mut SolveApp, selector: Value, name: &str) {
-    save_animation(app, name, move |_| Ok(selector));
+pub(crate) fn export_saved_animation(app: &mut SolveApp, selector: Value, name: &str, size: (u32, u32)) {
+    save_animation(app, name, Some(size), move |_| Ok(selector));
 }
 
 fn save_animation(
     app: &mut SolveApp,
     name: &str,
+    size: Option<(u32, u32)>,
     motion: impl FnOnce(&mut Session) -> solidcraft_engine::Result<Value> + 'static,
 ) {
     // The view as the viewport shows it: its camera, its background/theme, and its grid and axes.
@@ -724,7 +729,11 @@ fn save_animation(
         // Cut as the viewport is (a copy leaves the section out).
         sc.section = app.session.section.clone();
         let made = motion(&mut sc).and_then(|mut request| {
-            let capture = json!({"path":path,"camera":camera,"grid":guides.grid,"axes":guides.axes,"fps":STEPS_PER_S,"background":bg});
+            let mut capture = json!({"path":path,"camera":camera,"grid":guides.grid,"axes":guides.axes,"fps":STEPS_PER_S,"background":bg});
+            if let Some((width, height)) = size {
+                capture["width"] = json!(width);
+                capture["height"] = json!(height);
+            }
             if let (Some(request), Some(capture)) = (request.as_object_mut(), capture.as_object()) {
                 request.extend(capture.clone());
             }

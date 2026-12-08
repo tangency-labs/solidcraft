@@ -10632,6 +10632,20 @@ mod tests {
     }
 
     #[test]
+    fn animation_legacy_export_resolution_round_trips_and_resets() {
+        use serde_json::json;
+        let mut app = crate::SolveApp::new(Default::default(), Default::default());
+        assert!(!app.preferences.animation_legacy_export_resolution);
+        let out = super::set(&mut app, &json!({"animation_legacy_export_resolution":true})).unwrap();
+        assert_eq!(out["animation_legacy_export_resolution"], true);
+        let mut restored = crate::SolveApp::new(Default::default(), Default::default());
+        restored.load_prefs(&app.prefs());
+        assert!(restored.preferences.animation_legacy_export_resolution);
+        super::defaults(&mut restored, super::PAGE_GRAPHICS);
+        assert!(!restored.preferences.animation_legacy_export_resolution);
+    }
+
+    #[test]
     fn render_legacy_memory_admission_applies_to_both_hosts_and_roundtrips() {
         use serde_json::json;
         use solidcraft_engine::render::job::{CpuHost, NativeMemoryPolicy};

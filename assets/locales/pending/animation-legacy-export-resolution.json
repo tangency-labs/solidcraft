@@ -1,0 +1,14 @@
+{
+  "en": {
+    "prefs.animation_legacy_export_resolution": "Use previous Animation export resolution",
+    "prefs.animation_legacy_export_resolution_help": "Start new Animation workspaces at 800 × 500 instead of Full HD (1920 × 1080). A resolution already selected in the current workspace stays unchanged."
+  },
+  "es": {
+    "prefs.animation_legacy_export_resolution": "Usar la resolución anterior de exportación de animaciones",
+    "prefs.animation_legacy_export_resolution_help": "Inicia los espacios de trabajo de animación nuevos a 800 × 500 en vez de Full HD (1920 × 1080). No cambia la resolución ya seleccionada en el espacio de trabajo actual."
+  },
+  "ca": {
+    "prefs.animation_legacy_export_resolution": "Fes servir la resolució anterior d’exportació d’animacions",
+    "prefs.animation_legacy_export_resolution_help": "Inicia els espais de treball d’animació nous a 800 × 500 en lloc de Full HD (1920 × 1080). No canvia la resolució ja seleccionada a l’espai de treball actual."
+  }
+}

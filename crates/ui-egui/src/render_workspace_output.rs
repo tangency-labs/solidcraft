@@ -1,6 +1,7 @@
 //! Output, sampling, checks and shared Render editor adapters.
 //! Unsupported backend capabilities remain visible with a reason.
 use super::{ImageMethod, cpu, library, materials, setups, studio};
+use crate::render_quick_catalog::{QUALITY_IDS, SIZE_PRESETS};
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::{SolveApp, ui_kit};
 use serde_json::{Value, json};
@@ -894,7 +895,6 @@ pub(super) fn largest_output(app: &SolveApp) -> Option<(u64, u64)> {
     let draft = &app.render_workspace.view.draft;
     limits.fit(u64::from(draft.width).checked_mul(limits.max_dimension)?, u64::from(draft.height).checked_mul(limits.max_dimension)?, None)
 }
-const QUALITY_IDS: [&str; 3] = ["Q-001", "Q-002", "Q-003"];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct QualitySource {
     method: ImageMethod,
@@ -1129,14 +1129,6 @@ pub(super) fn check_summary(app: &SolveApp) -> String {
     format!("{} · {}", tr!(app, "render.output_check"), app.tr_by_id(state))
 }
 
-const SIZE_PRESETS: [(&str, &str, Option<(u32, u32)>); 6] = [
-    ("720", "render.size_preview", Some((1280, 720))),
-    ("1080", "render.size_full_hd", Some((1920, 1080))),
-    ("4k", "render.size_4k", Some((3840, 2160))),
-    ("8k", "render.size_8k_uhd", Some((7680, 4320))),
-    ("square", "render.size_square", Some((2048, 2048))),
-    ("custom", "render.size_custom", None),
-];
 fn choose_size(app: &mut SolveApp, size: Option<(u32, u32)>) {
     let custom = size.is_none();
     let (width, height) = size.unwrap_or((app.render_workspace.view.draft.width, app.render_workspace.view.draft.height));
