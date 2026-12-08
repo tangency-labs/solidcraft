@@ -828,3 +828,175 @@ pub struct BridgedWalls {
     /// How far below the touching line the root lies.
     pub depth: f64,
 }
+
+/// Why a rule cannot close a corner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CornerRefusal {
+    /// The continued curves do not meet (two parallel lines, two circles that part).
+    Apart,
+    /// A curve of the profile is neither a line nor an arc: its wall has no exact continuation.
+    NotExact,
+    /// A wall at the corner closes before the far end (its arc shrinks to its centre).
+    WallCloses,
+}
+
+/// What one rule gives at a corner, at the far end of the extrusion.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CornerFill {
+    /// How far the offset curve before the corner and the one after it run on past their ends
+    /// to close it (negative: trimmed back where they overlap). For [`crate::DraftCorner::Round`] the
+    /// arc's length is split between the two.
+    pub extension: [f64; 2],
+    /// Whether the corner cuts inside the exact offset of the corner itself (its far point is
+    /// nearer the profile's corner than the offset distance): the notch preserving curvature
+    /// makes where a curve bends back toward the solid.
+    pub inward: bool,
+}
+
+/// What one rule gives at a corner, or why it cannot close it.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CornerOption {
+    pub rule: crate::DraftCorner,
+    pub fill: std::result::Result<CornerFill, CornerRefusal>,
+}
+
+/// One sharp corner of a profile and what each rule gives there.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CornerReport {
+    /// The corner on the profile, in the sketch's coordinates.
+    pub at: crate::record::Vec2,
+    /// Whether the offset opens a gap there (the rules differ) or the offset curves overlap
+    /// (every rule trims them where they cross).
+    pub gap: bool,
+    /// [`crate::DraftCorner::ALL`] in order.
+    pub options: [CornerOption; 3],
+}
+
+/// Most steps one fairing run takes (see [`FairOptions::iterations`]).
+pub const MAX_FAIR_ITERATIONS: usize = 1000;
+
+/// How a fairing run is asked to behave.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FairOptions {
+    /// The fraction of each energy step to apply, `0 < strength ≤ 1`: `1` is the full least
+    /// squares solution (the exact minimiser of the energy at the held boundary), a smaller
+    /// value takes that fraction of the way there. The energy falls at every step either way.
+    pub strength: f64,
+    /// How many steps at most, one to [`MAX_FAIR_ITERATIONS`].
+    pub iterations: usize,
+    /// Hold the layer of control points next to the boundary as well as the boundary itself (two
+    /// layers held at each end). For a clamped knot vector the boundary row fixes the position
+    /// along the edge and the row next to it fixes the derivative across the edge, so with this
+    /// set the boundary keeps the position and the tangent the design gave it.
+    pub keep_edges: bool,
+    /// The farthest a control point may move from where the design put it, in mm. The geometry
+    /// then stays within this distance of the input at the same parameters (see the module
+    /// docs), so a fairing run can never make a design jump.
+    pub tolerance: f64,
+}
+
+impl FairOptions {
+    /// Checked options for one fairing run: an error, never a panic, for a strength outside
+    /// `(0, 1]`, zero iterations, more than [`MAX_FAIR_ITERATIONS`] of them, or a tolerance that
+    /// is not a positive finite number.
+    pub fn new(strength: f64, iterations: usize, keep_edges: bool, tolerance: f64) -> crate::error::Result<FairOptions> {
+        FairOptions { strength, iterations, keep_edges, tolerance }.checked()
+    }
+
+    /// The same checks as [`FairOptions::new`], for options built field by field.
+    pub fn checked(self) -> crate::error::Result<FairOptions> {
+        if !(self.strength.is_finite() && self.strength > 0.0 && self.strength <= 1.0) {
+            return Err(crate::KernelError::Invalid(format!("the fairing strength {} must be greater than 0 and at most 1", self.strength)));
+        }
+        if self.iterations == 0 || self.iterations > MAX_FAIR_ITERATIONS {
+            return Err(crate::KernelError::Invalid(format!("{} fairing iterations (1 to {MAX_FAIR_ITERATIONS})", self.iterations)));
+        }
+        if !(self.tolerance.is_finite() && self.tolerance > 0.0) {
+            return Err(crate::KernelError::Invalid(format!("the fairing tolerance {} must be a positive number of mm", self.tolerance)));
+        }
+        Ok(self)
+    }
+}
+
+impl Default for FairOptions {
+    /// One full step with the boundary held, at most 1 mm of movement: the defaults a command can
+    /// start from before a user picks their own.
+    fn default() -> Self {
+        FairOptions { strength: 1.0, iterations: 1, keep_edges: false, tolerance: 1.0 }
+    }
+}
+
+/// What a fairing run did: the energy before and after, how many steps were applied, how far the
+/// control points moved and the energy after every applied step. The energy is a sum of squares,
+/// so where rounding leaves it a hair below zero the true value is zero: it is reported as zero.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FairReport {
+    /// The fairness energy of the input, in the parameter units of the net's own knots.
+    pub energy_before: f64,
+    /// The fairness energy of the result: never more than `energy_before`, and equal to it only
+    /// when no step could lower it.
+    pub energy_after: f64,
+    /// How many steps were applied (at most the requested `iterations`).
+    pub steps: usize,
+    /// The farthest any control point moved from where the design put it, in mm. It bounds how
+    /// far the geometry moved from the input (see the module docs) and never exceeds the
+    /// requested tolerance.
+    pub movement: f64,
+    /// The energy after each applied step, the last equal to `energy_after`: it never rises, and
+    /// falls strictly at every step until the run reaches the rounding of its own arithmetic.
+    pub energy_trace: Vec<f64>,
+}
+
+/// What a patch on a loop of edges must do besides filling it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PatchSpec {
+    /// How every edge's neighbour is met (G0 … G4).
+    pub continuity: crate::Continuity,
+    /// Edges met otherwise: a point on the edge and its continuity.
+    pub edges: Vec<(Vec3, crate::Continuity)>,
+    /// Points the patch passes through.
+    pub points: Vec<Vec3>,
+    /// How full the patch's middle is, `crown` times the loop's size (−0.9…3): the bump of
+    /// `patch_edges_crowned`, laid along the general fill's own normal there (to the side its
+    /// G1/G2 neighbours' normals face) on control points clear of the loop, so the loop and the
+    /// conditions across it do not move. A general fill needs a G1 or G2 edge to crown.
+    pub crown: f64,
+}
+
+impl Default for PatchSpec {
+    fn default() -> PatchSpec {
+        PatchSpec { continuity: crate::Continuity::G0, edges: Vec::new(), points: Vec::new(), crown: 0.0 }
+    }
+}
+
+impl PatchSpec {
+    /// Whether this is the plain patch of `patch_edges_crowned`: G0 everywhere, no points.
+    pub fn is_plain(&self) -> bool {
+        self.continuity == crate::Continuity::G0 && self.edges.iter().all(|(_, g)| *g == crate::Continuity::G0) && self.points.is_empty()
+    }
+}
+
+/// What a general fill achieved (all zero for a planar or height-field patch, which meet their
+/// edges within `face_tolerance` and ask nothing else).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PatchReport {
+    /// Whether the general fill made the face.
+    pub general: bool,
+    /// The farthest loop station from the surface.
+    pub gap: f64,
+    /// The largest angle (degrees) between the patch's normal and a G1/G2 neighbour's, away from
+    /// corners where the neighbours themselves disagree, and anywhere.
+    pub normal_deviation_deg: f64,
+    pub normal_deviation_all_deg: f64,
+    /// The largest angle (degrees) by which the patch's normal misses a neighbour's beyond the
+    /// loop edge's own lean out of that neighbour's tangent plane (what the tolerance holds).
+    pub normal_excess_deg: f64,
+    /// `jumps[k]`, k = 2 … 4: the largest jump across the edges asked for order k or more, clear
+    /// of the loop's corners, of the k-th derivative of the linkage curves' height above the
+    /// neighbour (1/mmᵏ⁻¹): the normal curvature (k = 2), its rate of change
+    /// (3) and that rate's (4) (the general fill's `Achieved::jumps`).
+    pub jumps: [f64; cad_nurbs::form_fill::linkage::MAX_CONTINUITY + 1],
+    /// The farthest point from the surface.
+    pub point_gap: f64,
+}

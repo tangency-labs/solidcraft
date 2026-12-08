@@ -1759,3 +1759,44 @@ pub fn bridge_walls(
 ) -> Result<std::result::Result<solidcraft_kernel_api::op_values::BridgedWalls, solidcraft_kernel_api::op_values::FillRefusal>> {
     refused("bridge walls")
 }
+
+/// What each corner rule gives at every sharp corner of `region` drafted by `taper` at
+/// `distance`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn draft_corners(_region: &Region2, _distance: f64, _taper: f64) -> Result<Vec<solidcraft_kernel_api::op_values::CornerReport>> {
+    refused("draft corners")
+}
+
+/// Faces `faces` of `body` faired as `opts` asks, with what the run did.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fair_faces(
+    _body: &Body,
+    _faces: &[usize],
+    _opts: &solidcraft_kernel_api::op_values::FairOptions,
+) -> Result<(Body, solidcraft_kernel_api::op_values::FairReport)> {
+    refused("fair faces")
+}
+
+/// A patch on the loop of edges at `at` whose picks may lie on several bodies, as `spec` asks.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn patch_edges_across(_bodies: &[&Body], _at: &[Vec3], _spec: &solidcraft_kernel_api::op_values::PatchSpec) -> Result<Body> {
+    refused("patch edges across")
+}
+
+/// A patch on the loop of edges at `at` as `spec` asks, with what the general fill achieved.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn patch_edges_report(
+    _body: &Body,
+    _at: &[Vec3],
+    _spec: &solidcraft_kernel_api::op_values::PatchSpec,
+) -> Result<(Body, solidcraft_kernel_api::op_values::PatchReport)> {
+    refused("patch edges report")
+}
