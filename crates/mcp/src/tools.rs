@@ -58,6 +58,23 @@ fn expect_schema() -> Value {
     })
 }
 
+/// The `delta` argument of `execute` and `call_command`: what the command did, to check one step
+/// before the next (`crate::step_delta`).
+fn delta_schema() -> Value {
+    json!({
+        "type": "boolean",
+        "description": "Add `delta`: what the command did to the design, measured before and after. {bodies: {added: [{name, closed, \
+                        volume_mm3, area_mm2, faces, edges, bbox}], removed: [names], changed: [{name, and of each figure that moved its new \
+                        value and change: volume_mm3 and volume_change_mm3, area_mm2 and area_change_mm2, faces and faces_change, edges and \
+                        edges_change, bbox, closed}]}, total: {bodies, volume_mm3, volume_change_mm3}, valid, problems: [a body that no longer \
+                        encloses a volume or can no longer be measured, a feature that fails now and did not before], warnings: [the \
+                        command's warning, note or notice and the measure's notes on the bodies it touched]}. A command that keeps no undo \
+                        step (a read, a view change) gets none. Costs one measure and one timeline read before and after; bodies the \
+                        command did not touch keep their measure, so on a design measured at the step before only new geometry is \
+                        measured (default false)",
+    })
+}
+
 /// The tools `solidcraft-cli mcp` lists by default ([`Options::core_tools`]): the command search
 /// and call pair, which reach every command, and the session tools an agent uses on most calls.
 /// The others still answer when called by name, and `--all-tools` lists them.
@@ -156,6 +173,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                 json!({
                     "id": string("Command id, e.g. \"solid.box\""),
                     "params": {"type": "object", "description": "The command's parameters"},
+                    "delta": delta_schema(),
                 }),
                 &["id"],
             ),
@@ -185,6 +203,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "params": {"type": "object", "description": "The command's parameters"},
                     "verbose": {"type": "boolean", "description": "false: omit the full feature body list and sketch ids repeated outside `created`; keep created_bodies, changed_bodies and removed_bodies. When a sketch command creates more points than its new curves have ends (spline poles), `created.points` becomes `created.point_count`. A `created` list of more than 20 ids (a drawing of many curves) is left out and counted instead: `curve_count`, `constraint_count`, `dimension_count` (and `point_count`); `sketch.inspect` lists every id. An export's repeated mesh warnings become one line per kind with their count and the worst, and `warning_count` then gives how many lines there were (it is absent when no two warnings were of one kind: use the length of `warnings`). `timeline.export_script` with a `path` leaves the script out when the reply has `bytes` (the file's size); a reply without `bytes`, from an older app, keeps the script (default true)"},
                     "expect": expect_schema(),
+                    "delta": delta_schema(),
                 }),
                 &["command"],
             ),
@@ -1156,8 +1175,22 @@ fn execute(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -> Value 
         Ok(e) => e,
         Err(e) => return text_result(&Value::String(e), true, opts),
     };
+    let delta = match crate::step_delta::wanted(a) {
+        Ok(on) => on && str_arg(a, "command").is_some_and(crate::step_delta::applies_to),
+        Err(e) => return text_result(&Value::String(e), true, opts),
+    };
+    let before = delta.then(|| crate::step_delta::Snapshot::take(b));
     match dispatch(b, "execute", a) {
-        Ok(v) => with_expectation(b, v, expect, opts),
+        Ok(mut v) => {
+            if let Some(before) = &before {
+                let d = crate::step_delta::delta(b, str_arg(a, "command").unwrap_or_default(), before, &v);
+                if !v.is_object() {
+                    v = json!({"result": v});
+                }
+                v["delta"] = d;
+            }
+            with_expectation(b, v, expect, opts)
+        }
         Err(e) => text_result(&Value::String(e), true, opts),
     }
 }
@@ -1176,6 +1209,9 @@ fn call_command(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -> V
     call.insert("command".into(), json!(id));
     call.insert("params".into(), params);
     call.insert("verbose".into(), json!(false));
+    if let Some(v) = a.get("delta") {
+        call.insert("delta".into(), v.clone());
+    }
     execute(b, &call, opts)
 }
 
