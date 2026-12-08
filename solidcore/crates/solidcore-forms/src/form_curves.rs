@@ -1,6 +1,6 @@
 //! Geometry tests for ordered curve controls and directed rim stations.
-use crate::geom::affine_fit;
-use crate::{Transform, Vec3};
+use solidcore_kernel::geom::affine_fit;
+use solidcore_kernel::{Transform, Vec3};
 
 mod sampling;
 pub use sampling::chord_samples;
@@ -31,7 +31,7 @@ pub fn fitted_station<C>(
         }
     }
     let (p, _, _) =
-        crate::eval::plan::nurbs_derivs(degree, knots, count, controls, uv, components)?;
+        solidcore_kernel::eval::plan::nurbs_derivs(degree, knots, count, controls, uv, components)?;
     let point = affine_fit::point(placement, p);
     point
         .to_array()
@@ -42,7 +42,7 @@ pub fn fitted_station<C>(
 
 /// Unit direction of an authored segment longer than the evaluator's tolerance.
 pub fn segment_direction(vector: Vec3) -> Option<Vec3> {
-    crate::eval::vec::VecExt::normalized(vector)
+    solidcore_kernel::eval::vec::VecExt::normalized(vector)
 }
 
 /// Signed component along a direction. For two unit directions this is their alignment.
@@ -188,7 +188,8 @@ pub fn swept_controls(
         return None;
     }
     *work = work.checked_sub(controls.len())?;
-    let (knots, trimmed) = crate::eval::pcurve::segment(degree, knots, controls, a, b).ok()?;
+    let (knots, trimmed) =
+        solidcore_kernel::eval::pcurve::segment(degree, knots, controls, a, b).ok()?;
     *work = work.checked_sub(trimmed.len().checked_mul(2)?)?;
     let rows = offsets
         .into_iter()

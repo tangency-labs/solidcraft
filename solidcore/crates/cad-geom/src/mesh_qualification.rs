@@ -71,22 +71,21 @@ pub fn certify_box_front(
 ) -> Result<[usize; 2], BoxCertificateError> {
     use BoxCertificateError as Error;
     if !(tolerance >= 0. && tolerance.is_finite())
-        || (0..3).any(|axis| {
-            !min[axis].is_finite()
-                || !max[axis].is_finite()
-                || max[axis] - min[axis] <= 2. * tolerance
-        })
+        || min
+            .into_iter()
+            .zip(max)
+            .any(|(lo, hi)| !lo.is_finite() || !hi.is_finite() || hi - lo <= 2. * tolerance)
     {
         return Err(Error::InvalidBounds);
     }
     let mut corners = Vec::new();
     for p in positions {
         let mut bits = 0u8;
-        for (dim, x) in p.into_iter().enumerate() {
-            if (x - min[dim]).abs() <= tolerance {
+        for (dim, (x, (lo, hi))) in p.into_iter().zip(min.into_iter().zip(max)).enumerate() {
+            if (x - lo).abs() <= tolerance {
                 continue;
             }
-            if (x - max[dim]).abs() > tolerance || !x.is_finite() {
+            if (x - hi).abs() > tolerance || !x.is_finite() {
                 return Err(Error::InvalidCorner);
             }
             bits |= 1 << dim;
@@ -101,36 +100,46 @@ pub fn certify_box_front(
         for (dst, i) in m.iter_mut().zip(tri) {
             *dst = *corners.get(*i as usize).ok_or(Error::InvalidIndex)?;
         }
-        if m[0] == m[1] || m[1] == m[2] || m[0] == m[2] {
+        let [a, b, c] = m;
+        if a == b || b == c || a == c {
             return Err(Error::DegenerateTriangle);
         }
-        let common = (!((m[0] ^ m[1]) | (m[0] ^ m[2]))) & 7;
+        let common = (!((a ^ b) | (a ^ c))) & 7;
         if common.count_ones() != 1 {
             return Err(Error::NonFaceTriangle);
         }
         let axis = common.trailing_zeros() as usize;
-        let high = usize::from(m[0] & common != 0);
-        let v = m.map(|mask| std::array::from_fn(|d| f32::from((mask >> d) & 1)));
-        let n = cross(sub(v[1], v[0]), sub(v[2], v[0]));
-        if (if high == 1 { n[axis] } else { -n[axis] }) <= 0. {
+        let high = usize::from(a & common != 0);
+        let [a, b, c] = m.map(|mask| std::array::from_fn(|d| f32::from((mask >> d) & 1)));
+        let n = cross(sub(b, a), sub(c, a));
+        let along_axis = *n.get(axis).ok_or(Error::NonFaceTriangle)?;
+        if (if high == 1 { along_axis } else { -along_axis }) <= 0. {
             return Err(Error::InwardFace);
         }
+        let parts = faces
+            .get_mut(2 * axis + high)
+            .ok_or(Error::NonFaceTriangle)?;
         if axis == front_axis
             && high == 0
-            && let Some(slot) = front.get_mut(faces[2 * axis].len())
+            && let Some(slot) = front.get_mut(parts.len())
         {
             *slot = index;
         }
-        faces[2 * axis + high].push(m.iter().fold(0u8, |bits, c| bits | (1 << c)));
+        parts.push(m.iter().fold(0u8, |bits, c| bits | (1 << c)));
     }
     for parts in &faces {
-        if parts.len() != 2 || (parts[0] | parts[1]).count_ones() != 4 {
+        let &[a, b] = parts.as_slice() else {
+            return Err(Error::IncompleteFace);
+        };
+        if (a | b).count_ones() != 4 {
             return Err(Error::IncompleteFace);
         }
-        let diagonal = parts[0] & parts[1];
-        if diagonal.count_ones() != 2
-            || (diagonal.trailing_zeros() ^ (7 - diagonal.leading_zeros())).count_ones() != 2
-        {
+        let diagonal = a & b;
+        if diagonal.count_ones() != 2 {
+            return Err(Error::NotDiagonal);
+        }
+        let hi = diagonal.checked_ilog2().ok_or(Error::NotDiagonal)?;
+        if (diagonal.trailing_zeros() ^ hi).count_ones() != 2 {
             return Err(Error::NotDiagonal);
         }
     }
@@ -184,8 +193,8 @@ impl PlanarCap {
     }
 
     /// Test planarity and outward orientation with strict tolerance boundaries.
-    pub fn contains_oriented_triangle(self, verts: [[f32; 3]; 3]) -> bool {
-        let n = cross(sub(verts[1], verts[0]), sub(verts[2], verts[0]));
+    pub fn contains_oriented_triangle(self, verts @ [a, b, c]: [[f32; 3]; 3]) -> bool {
+        let n = cross(sub(b, a), sub(c, a));
         let len = dot(n, n).sqrt();
         len > self.tolerance.min_double_area
             && dot(n, self.normal) / len > self.tolerance.min_alignment
@@ -222,11 +231,10 @@ impl PlanarCap {
                 return Err(Error::AmbiguousFace);
             }
             face = Some(label);
-            if [0, 1, 2].into_iter().all(|j| {
-                dot(
-                    cross(sub(p[(j + 1) % 3], p[j]), sub(self.center, p[j])),
-                    self.normal,
-                ) >= -self.tolerance.edge_slack
+            let [a, b, c] = p;
+            if [(a, b), (b, c), (c, a)].into_iter().all(|(start, end)| {
+                dot(cross(sub(end, start), sub(self.center, start)), self.normal)
+                    >= -self.tolerance.edge_slack
             }) {
                 interior = true;
             }
@@ -249,15 +257,15 @@ impl PlanarCap {
 }
 
 fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    std::array::from_fn(|i| a[i] - b[i])
+    let [ax, ay, az] = a;
+    let [bx, by, bz] = b;
+    [ax - bx, ay - by, az - bz]
 }
 
 fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+    let [ax, ay, az] = a;
+    let [bx, by, bz] = b;
+    [ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx]
 }
 
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
