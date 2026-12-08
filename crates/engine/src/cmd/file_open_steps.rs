@@ -82,7 +82,7 @@ impl OpenSteps {
         let saved = saved.or_else(|| kept.as_mut().and_then(|k| k.model.take()));
         let reused = kept.is_some() && saved.is_some();
         // Another build's saved model is taken as it is, as a window's `doc.open` takes it.
-        let taken = !signed && saved.is_none() && file.stale.is_some() && super::stale_model_taken(&doc);
+        let taken = !signed && saved.is_none() && file.stale.is_some() && super::stale_model_taken();
         let (saved, file_stale, taken) = if taken { (None, None, file.stale) } else { (saved, file.stale, None) };
         let checked = OpenChecks {
             report: if verify { file.report } else { None },
