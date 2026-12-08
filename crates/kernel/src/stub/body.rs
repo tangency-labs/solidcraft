@@ -458,6 +458,13 @@ impl Body {
         unanswered("Body::history", None)
     }
 
+    /// Where each face came from, for its name. No operation runs in the stub build, so no body
+    /// has them.
+    #[must_use]
+    pub fn face_sources(&self) -> Option<&[Option<solidcraft_kernel_api::face_sources::FaceSource>]> {
+        None
+    }
+
     /// Its faces with their areas, centroids and planes' normals.
     ///
     /// # Errors
