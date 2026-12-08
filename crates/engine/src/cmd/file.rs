@@ -5855,6 +5855,36 @@ mod robot_links_tests;
 mod tests {
     use super::*;
 
+    #[test]
+    fn plain_json_decal_reports_error_without_losing_image() {
+        use image::ImageEncoder;
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.lane/json-decal-repro");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png).write_image(&[200u8; 32], 4, 2, image::ExtendedColorType::Rgba8).unwrap();
+        let image = dir.join("decal.png");
+        std::fs::write(&image, &png).unwrap();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":40,"width":30,"height":10,"corner":[0,0,0]})).unwrap();
+        s.execute("canvas.decal", &json!({"path":image,"face":[20,15,10],"width":8})).unwrap();
+        for command in ["file.save_as", "file.export"] {
+            let path = dir.join(format!("{command}.json"));
+            let _ = std::fs::remove_file(&path);
+            let before = s.doc.clone();
+            let error = s.execute(command, &json!({"path":path,"format":"json"})).unwrap_err().to_string();
+            assert!(error.contains("images") && error.contains(solidcraft_io::JSON_CANT_CARRY) && error.contains(".sc"), "{error}");
+            assert!(!path.exists(), "a refused save must not write incomplete JSON");
+            assert_eq!(s.doc, before, "a refused save must keep the design");
+        }
+        let path = dir.join("decal.sc");
+        s.execute("file.save_as", &json!({"path":path,"format":"container"})).unwrap();
+        assert!(path.is_file());
+        let reopened = solidcraft_io::read_design(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(reopened.canvases[0].bytes(), png.as_slice());
+        assert!(reopened.canvases[0].on_face());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// #9449: a 3MF export carries a picture of the part as its package thumbnail.
     #[test]
     fn a_3mf_export_carries_the_design_thumbnail() {
