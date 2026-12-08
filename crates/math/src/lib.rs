@@ -10,8 +10,6 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
-pub mod interval;
-
 /// The unit vector is the neutral placement maths' (`cad-geom`), so a kernel's interface names
 /// the same type.
 pub use cad_geom::UnitVec3;

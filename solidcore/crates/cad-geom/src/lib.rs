@@ -32,6 +32,7 @@ pub mod rigid;
 pub mod ring;
 pub mod run;
 pub mod sketch;
+pub mod surf;
 pub mod values;
 pub mod vec_geom;
 pub mod vector;
