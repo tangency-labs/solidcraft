@@ -922,6 +922,70 @@ mod tests {
         }
     }
 
+    /// `text` as it read before it was double-encoded: UTF-8 bytes read as Windows-1252 and saved
+    /// as UTF-8 again, which turns `wählen` into `wÃ¤hlen` (#28925). Each character goes back to
+    /// its Windows-1252 byte (U+0080 to U+00FF stand for themselves where that code page has no
+    /// character) and the bytes are read as UTF-8. `None` when `text` isn't such a text: a
+    /// character with no byte, bytes that aren't UTF-8, or nothing changed.
+    fn before_double_encoding(text: &str) -> Option<String> {
+        // Windows-1252's characters for the bytes 0x80 to 0x9F; 0 where it has none.
+        const HIGH: [u32; 32] = [
+            0x20AC, 0, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0, 0x017D, 0, 0, 0x2018, 0x2019,
+            0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0, 0x017E, 0x0178,
+        ];
+        let bytes: Option<Vec<u8>> = text
+            .chars()
+            .map(|c| match u32::from(c) {
+                code @ 0..=0xFF => u8::try_from(code).ok(),
+                code => HIGH.iter().position(|high| *high == code).and_then(|at| u8::try_from(0x80 + at).ok()),
+            })
+            .collect();
+        String::from_utf8(bytes?).ok().filter(|before| before != text)
+    }
+
+    /// Every text in `value`, with where it stands under `id`.
+    fn message_texts<'a>(value: &'a serde_json::Value, id: &str, out: &mut Vec<(String, &'a str)>) {
+        match value {
+            serde_json::Value::String(text) => out.push((id.to_string(), text)),
+            serde_json::Value::Object(map) => map.iter().for_each(|(key, value)| message_texts(value, &format!("{id}/{key}"), out)),
+            serde_json::Value::Array(list) => list.iter().for_each(|value| message_texts(value, id, out)),
+            _ => {}
+        }
+    }
+
+    /// No message of any catalog or pending file is double-encoded (#28925: the Finger Joint
+    /// dialog showed `Ø§Ù„ØµÙØ§Ø¦Ø­` for Arabic text in eight languages). A text that is right
+    /// as it stands and only looks double-encoded is listed in `RIGHT_AS_IT_IS`.
+    #[test]
+    fn no_message_is_double_encoded() {
+        // Finnish "Sort Z to A": Ö and an en dash, which happen to be the two bytes of U+0596.
+        const RIGHT_AS_IT_IS: [&str; 1] = ["Lajittele Ö–A"];
+        assert_eq!(before_double_encoding("wÃ¤hlen").as_deref(), Some("wählen"));
+        assert_eq!(
+            before_double_encoding("\u{d8}\u{a7}\u{d9}\u{201e}\u{d8}\u{b5}\u{d9}\u{81}\u{d8}\u{a7}\u{d8}\u{a6}\u{d8}\u{ad}").as_deref(),
+            Some("الصفائح")
+        );
+        assert_eq!(before_double_encoding("padrÃ£o").as_deref(), Some("padrão"));
+        for right in ["wählen", "الصفائح", "板(選択順)", "Clearance", "50 % – 60 %", "Ünïcödé"] {
+            assert_eq!(before_double_encoding(right), None, "{right}");
+        }
+        let locales = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/locales");
+        let mut wrong = Vec::new();
+        for dir in [locales.clone(), locales.join("pending")] {
+            for entry in std::fs::read_dir(dir).unwrap().filter_map(Result::ok).filter(|e| e.path().extension().is_some_and(|x| x == "json")) {
+                let file: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(entry.path()).unwrap()).unwrap();
+                let mut found = Vec::new();
+                message_texts(&file, &entry.file_name().to_string_lossy(), &mut found);
+                for (id, text) in found {
+                    if let Some(before) = before_double_encoding(text).filter(|_| !RIGHT_AS_IT_IS.contains(&text)) {
+                        wrong.push(format!("{id}: `{text}` should read `{before}`"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "double-encoded messages:\n{}", wrong.join("\n"));
+    }
+
     /// A name someone gave is shown in display order, like a catalog message: a multi-word
     /// Hebrew name must read from the right, not with its words backwards (#10471).
     #[test]
