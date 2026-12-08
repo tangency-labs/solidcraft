@@ -1,7 +1,7 @@
 //! det's results, bit for bit, for a spread of arguments (#13866).
 //!
 //! `cad_geom::det` exists so every platform computes the same bits. This table was produced on
-//! `x86_64` Linux, and SolidCore's tests run it there. Run on macOS (`aarch64`), Windows or
+//! `x86_64` Linux, and solidcore's tests run it there. Run on macOS (`aarch64`), Windows or
 //! `wasm32-wasip1` (`cargo test -p cad-geom --test det_bits --target ...`), a function that
 //! rounds one argument differently on one of them fails here instead of moving a design's
 //! geometry on that platform only. A NaN result compares as NaN, not by its bits: wasm does not
