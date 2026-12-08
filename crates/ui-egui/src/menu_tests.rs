@@ -1,9 +1,9 @@
 //! Context menu tests: what the menus offer for each target, and that their items act.
 
 use crate::test_support::sample_app;
+use cad_values::Vec3;
 use egui::pos2;
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::Session;
 use solidcraft_engine::geom::prelude::*;
 
@@ -108,6 +108,24 @@ fn empty_space_offers_view_items_and_greys_out_undo() {
     // Hide Origin toggles.
     context_menu::run_item(&mut app, &find(&items, "Hide Origin"), pos2(0.0, 0.0));
     assert!(!app.origin_shown());
+}
+
+/// Measure sits at the top level of the empty-space menu too (#27137), as it does on a face or
+/// an edge: it opens Measure, which asks for what to measure, one right-click away.
+#[test]
+fn the_empty_space_menu_offers_measure() {
+    let mut app = sample_app();
+    let items = context_menu::items(&app, &Target::Viewport);
+    let measure = find(&items, "Measure");
+    assert_eq!(measure.id, "inspect.measure");
+    assert!(measure.enabled, "Measure is offered on empty space");
+    // Beside the modelling entries it joins: after Fillet, before Undo.
+    let at = |label: &str| items.iter().position(|i| i.label == label).unwrap_or_else(|| panic!("no `{label}`"));
+    assert!(at("Fillet") < at("Measure") && at("Measure") < at("Undo"), "{:?}", items.iter().map(|i| &i.label).collect::<Vec<_>>());
+    // A plane under the cursor gets this same menu (#3032), so it offers Measure too.
+    app.menu.plane = Some("XY".into());
+    let on_plane = context_menu::items(&app, &Target::Viewport);
+    assert!(on_plane.iter().any(|i| i.id == "inspect.measure"), "a plane under the cursor offers Measure too");
 }
 
 #[test]
@@ -867,6 +885,48 @@ fn browser_hide_applies_to_selected_components_and_occurrences() {
     assert_eq!(crate::browser::selected_occurrence_paths(&app, &[u64::MAX]), vec![vec![u64::MAX]]);
 }
 
+/// #27732: New Group on a component's menu makes a group for that component's bodies; no group
+/// holds components. So the menu of a row in a selection of several components or placements
+/// leaves New Group out, where it read as a way to group the selection and added an empty group
+/// to one component instead. One selected row, a row outside the selection and the design keep it.
+#[test]
+fn new_group_is_left_off_the_menu_of_several_selected_components() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    for (name, x) in [("Base", 0), ("Lid", 25), ("Pin", 50)] {
+        app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"operation":"new_body","body_name":name})).unwrap();
+    }
+    for name in ["Base", "Lid", "Pin"] {
+        app.run("component.from_bodies", json!({"bodies":[name]})).unwrap();
+    }
+    let ids: Vec<u64> = app.session.doc.components.iter().map(|c| c.id).collect();
+    assert_eq!(ids.len(), 3);
+    let offered =
+        |app: &SolveApp, target: &Target| find(&context_menu::items(app, target), "Organize").children.iter().any(|i| i.id == "ui.newGroup");
+    let component = |id: u64| Target::Component { id };
+
+    app.tree.picked_components = vec![ids[0]];
+    assert!(offered(&app, &component(ids[0])), "one selected component keeps New Group");
+    app.tree.picked_components = vec![ids[0], ids[1]];
+    assert!(!offered(&app, &component(ids[0])) && !offered(&app, &component(ids[1])), "no New Group for several selected components");
+    assert!(offered(&app, &component(ids[2])), "a component outside the selection keeps New Group");
+    assert!(offered(&app, &component(0)), "the design keeps New Group");
+    app.tree.picked_components.clear();
+
+    // The same for placements, which the selection holds by path.
+    let paths: Vec<Vec<u64>> = ids.iter().map(|id| app.session.doc.first_path(*id)).collect();
+    let placement = |i: usize| Target::Occurrence { path: paths[i].clone() };
+    let select = |app: &mut SolveApp, picked: &[usize]| {
+        let items: Vec<_> = picked.iter().map(|i| json!({"type":"occurrence","path":paths[*i]})).collect();
+        app.run("select.set", json!({ "items": items })).unwrap();
+    };
+    select(&mut app, &[0]);
+    assert!(offered(&app, &placement(0)), "one selected placement keeps New Group");
+    select(&mut app, &[0, 1]);
+    assert!(!offered(&app, &placement(0)) && !offered(&app, &placement(1)), "no New Group for several selected placements");
+    assert!(offered(&app, &placement(2)), "a placement outside the selection keeps New Group");
+    assert!(app.session.doc.browser_groups.is_empty(), "reading the menus adds no group");
+}
+
 #[test]
 fn move_shortcut_uses_the_selected_nested_instance_and_pending_position() {
     let mut app = SolveApp::new(Session::default(), Services::default());
@@ -1086,18 +1146,26 @@ fn delete_key_handles_every_kind_and_asks_about_dependents() {
 
 /// #9079: Modify ▸ Delete with nothing selected says what to pick, not the command's parameter
 /// error, and changes nothing; with something selected it deletes it, as the Delete key does.
+/// With a body to pick it opens Delete in its Bodies mode instead, Faces beside it (#22513).
 #[test]
 fn modify_delete_with_nothing_selected_asks_for_a_pick() {
     let mut app = SolveApp::new(Session::default(), Services::default());
-    app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"})).unwrap();
     app.run("construct.plane.offset", json!({"base": "XY", "offset": 10})).unwrap();
-    let n = app.session.doc.features.len();
     app.run("select.clear", json!({})).unwrap();
+    let n = app.session.doc.features.len();
     app.start("timeline.delete");
+    assert!(app.dialog.is_none(), "no body to pick");
     let (message, _, error) = app.status.clone().expect("a hint");
     assert!(!error && message == app.tr_by_id("ui.delete_select_first"), "{message:?} error: {error}");
     assert!(!message.contains('`'), "no parameter names: {message}");
     assert_eq!(app.session.doc.features.len(), n, "nothing deleted");
+    app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"})).unwrap();
+    app.run("select.clear", json!({})).unwrap();
+    let n = app.session.doc.features.len();
+    app.start("timeline.delete");
+    assert!(matches!(app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Remove)), "Delete opens in its Bodies mode");
+    assert_eq!(app.session.doc.features.len(), n, "nothing deleted");
+    app.dialog = None;
     app.run("select.set", json!({"items": [{"type": "plane", "name": "Plane1"}]})).unwrap();
     app.start("timeline.delete");
     assert!(app.session.doc.find_feature("Plane1").is_none(), "the selection goes");
@@ -1392,7 +1460,7 @@ fn menu_delete_items_use_the_same_path() {
     let plate = restored.body(&b).unwrap();
     assert_eq!(plate.component, 0);
     assert!((solidcraft_engine::kernel::measure(&plate.body).unwrap().volume - original_volume).abs() < 1e-6);
-    assert!(plate.mesh().contains(solidcore_record::Vec3::new(40.0, 35.0, 12.0)));
+    assert!(plate.mesh().contains(cad_values::Vec3::new(40.0, 35.0, 12.0)));
     let mut reopened = solidcraft_engine::Session::new(solidcraft_engine::doc::Document::from_json(&app.session.doc.to_json()).unwrap());
     reopened.refresh();
     let reopened_state = reopened.world_state().unwrap();
@@ -1753,7 +1821,7 @@ fn v_on_selected_origin_plane_axis_or_point_toggles_visibility() {
 
     // Toggle origin point O
     h.step(&json!({"click": {"handle": "row:O"}})).unwrap();
-    assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::Vertex { body: String::new(), point: solidcore_record::Vec3::ZERO }]);
+    assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::Vertex { body: String::new(), point: cad_values::Vec3::ZERO }]);
     h.step(&json!({"key": "V"})).unwrap();
     assert!(h.app.session.visibility.hidden_origin.iter().any(|h| h == "O"), "V hides origin point O");
     h.step(&json!({"key": "V"})).unwrap();
@@ -1790,7 +1858,7 @@ fn origin_point_in_browser_picks_into_snap_points_input() {
     let d = h.app.dialog.as_ref().unwrap();
     assert_eq!(
         d.inputs[1].items,
-        vec![solidcraft_engine::Sel::Vertex { body: String::new(), point: solidcore_record::Vec3::ZERO }],
+        vec![solidcraft_engine::Sel::Vertex { body: String::new(), point: cad_values::Vec3::ZERO }],
         "Through point input (SNAP_POINTS) takes the origin point O"
     );
 }
@@ -1975,12 +2043,12 @@ fn rename_shows_f2_and_f2_with_a_menu_open_renames_what_the_menu_is_for() {
     ] {
         assert_eq!(rename_key(&h.app, &target), "F2", "Rename shows F2: {target:?}");
     }
-    assert_eq!(rename_key(&h.app, &Target::NamedView { name: "Top".into() }), "", "F2 does not rename a saved view");
+    assert_eq!(rename_key(&h.app, &Target::NamedView { name: "Top".into() }), "F2", "F2 renames a saved view (#15331)");
     let sample = solidcraft_engine::sample::samples().into_iter().find(|s| s.name == "Hinge Assembly").unwrap();
     let mut assembly = SolveApp::new(Session::default(), Services::default());
     assembly.session.run_script(&(sample.script)()).unwrap();
     let joint = assembly.session.doc.assembly.joints[0].id;
-    assert_eq!(rename_key(&assembly, &Target::Joint { id: joint }), "", "F2 does not rename a joint");
+    assert_eq!(rename_key(&assembly, &Target::Joint { id: joint }), "F2", "F2 renames a joint (#15331)");
 
     let press_f2 = |h: &mut crate::scenario::Harness| {
         for pressed in [true, false] {
@@ -2042,6 +2110,32 @@ fn double_click_on_a_body_row_renames_it_in_the_row() {
     h.frames(3);
     context_menu::finish_rename(&mut h.app, Some("Base"), true).unwrap();
     assert!(h.app.session.model.state().body("Base").is_some());
+}
+
+/// #25147: renaming one body to a name another body has takes the next free number, as several
+/// bodies renamed at once do (#12341), so bodies can be named after their filament one after
+/// another.
+#[test]
+fn renaming_a_body_to_a_taken_name_numbers_it() {
+    let mut h = crate::scenario::Harness::new();
+    for (i, name) in ["White", "A", "B"].into_iter().enumerate() {
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20.0 * i as f64, 0, 0], "body_name": name})).unwrap();
+    }
+    let names = |h: &crate::scenario::Harness| {
+        let mut names: Vec<String> = h.app.session.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        names.sort();
+        names
+    };
+    let rename = |h: &mut crate::scenario::Harness, body: &str| {
+        context_menu::start_rename(&mut h.app, context_menu::RenameWhat::Body(body.into()), pos2(300.0, 200.0));
+        context_menu::finish_rename(&mut h.app, Some("White"), true)
+    };
+    rename(&mut h, "A").unwrap();
+    rename(&mut h, "B").unwrap();
+    assert_eq!(names(&h), ["White", "White (2)", "White (3)"]);
+    // A free name is used as it is, and a body keeps its own name.
+    rename(&mut h, "White").unwrap();
+    assert_eq!(names(&h), ["White", "White (2)", "White (3)"]);
 }
 
 /// A command's menu opens Preferences › Keyboard Shortcuts on that command, waiting for the new key.
@@ -2199,7 +2293,7 @@ fn construction_plane_row_opens_its_menu() {
 /// starts the sketch on that plane.
 #[test]
 fn right_click_on_a_plane_offers_a_sketch_on_it() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let normal = |h: &crate::scenario::Harness| h.app.session.world_state().unwrap().sketches.first().map(|s| s.plane.normal()).unwrap_or_default();
     for (plane, axis) in [("XY", Vec3::Z), ("XZ", Vec3::Y), ("YZ", Vec3::X)] {
         let mut h = crate::scenario::Harness::new();
@@ -2301,7 +2395,7 @@ fn empty_space_leads_with_create_sketch() {
 /// Create Sketch from a right-click on empty space sketches on the next plane clicked (#3032).
 #[test]
 fn create_sketch_from_empty_space_sketches_on_the_plane_clicked_next() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let mut h = crate::scenario::Harness::new();
     h.app.home.open = false;
     h.settle();
@@ -2393,7 +2487,7 @@ fn typing_a_new_body_name_and_enter_renames_it() {
 
 #[test]
 fn contribution_picked_faces_open_their_own_feature_after_later_modifiers() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::Sel;
     for expected in [1, 2, 3] {
         let mut app = SolveApp::new(Session::default(), Services::default());
@@ -2438,7 +2532,7 @@ fn contribution_picked_faces_open_their_own_feature_after_later_modifiers() {
 fn contribution_unresolvable_face_does_not_edit_the_body_creator() {
     let mut app = SolveApp::new(Session::default(), Services::default());
     app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Plate"})).unwrap();
-    app.session.selection = vec![solidcraft_engine::Sel::Face { body: "Plate".into(), index: usize::MAX, point: solidcore_record::Vec3::ZERO }];
+    app.session.selection = vec![solidcraft_engine::Sel::Face { body: "Plate".into(), index: usize::MAX, point: cad_values::Vec3::ZERO }];
     let items = context_menu::items(&app, &Target::Viewport);
     assert!(!items.iter().any(|i| i.label == "Edit Feature" || i.label == "Find in Timeline"));
     assert!(find(&items, "Find in Browser").enabled, "the body is still known");
@@ -2527,6 +2621,62 @@ fn faces_of_a_body_moved_into_a_component_still_open_their_features() {
         act(&mut app, &Target::Viewport, "Edit Feature");
         assert_eq!(app.dialog.as_ref().unwrap().editing.unwrap().0, block, "{moved}");
     }
+}
+
+/// A body transfer says which bodies it moves and the components it moves them from and to, by
+/// name, and its menu leads to the component they came from and to the features that built them,
+/// which sit in that component's history (#26732).
+#[test]
+fn a_body_transfer_names_what_it_moves_and_leads_back_to_where_it_was_built() {
+    use solidcraft_engine::Sel;
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let housing = app.run("component.create", json!({"name": "Housing"})).unwrap()["component"].as_u64().unwrap();
+    app.run("sketch.create", json!({"plane": "XY", "name": "Cap Sketch"})).unwrap();
+    app.run("sketch.circle.center", json!({"center": [0, 0], "diameter": 20})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    app.run("solid.extrude", json!({"sketch": "Cap Sketch", "distance": 3, "name": "Cap Disc"})).unwrap();
+    let cap = body(&app);
+    app.run("solid.fillet", json!({"edges": [[10, 0, 3]], "radius": 0.5, "name": "Cap Round"})).unwrap();
+    app.run("component.activate", json!({"component": "root"})).unwrap();
+    let to = app.run("component.create", json!({"name": "Cap"})).unwrap()["component"].as_u64().unwrap();
+    app.run("component.activate", json!({"component": "root"})).unwrap();
+    app.run("component.move_bodies", json!({"bodies": [&cap], "component": to})).unwrap();
+    let id = |name: &str| app.session.doc.features.iter().find(|f| f.name == name).map(|f| f.id);
+    let (sketch, disc, round) = (id("Cap Sketch").unwrap(), id("Cap Disc").unwrap(), id("Cap Round").unwrap());
+    let transfer = app.session.doc.features.iter().rfind(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::BodyTransfer { .. })).unwrap();
+    let (transfer, kind) = (transfer.id, transfer.kind.clone());
+
+    // The tooltip line both Histories and the Browser row show.
+    let tip = crate::timeline::transfer_tip(&app.session.doc, &kind).unwrap();
+    assert_eq!(tip, format!("Moves {cap} from Housing to Cap"));
+    let shown = crate::timeline::feature_tooltip("BodyTransfer1", "BodyTransferFeature", None, false, None, Some(tip.clone()));
+    assert!(shown.tail.lines().any(|line| line == tip), "{:?}", shown.tail);
+    // Any other feature has none.
+    assert_eq!(crate::timeline::transfer_tip(&app.session.doc, &app.session.doc.feature(disc).unwrap().kind), None);
+
+    // The History's menu has both items too.
+    let history = crate::timeline::feature_items(&app, transfer);
+    assert_eq!(find(&history, "Find Source Component in Browser").params, Some(json!({"component": housing})));
+    assert_eq!(find(&history, "Find Body Features in Timeline").params, Some(json!({"transfer": transfer})));
+    // Find Source Component in Browser opens the rows down to Housing's placement.
+    let items = context_menu::items(&app, &Target::Feature { id: transfer });
+    assert_eq!(find(&items, "Find Source Component in Browser").params, Some(json!({"component": housing})));
+    act(&mut app, &Target::Feature { id: transfer }, "Find Source Component in Browser");
+    let path = app.session.doc.first_path(housing);
+    assert_eq!(app.tree.reveal_occurrence, Some(path.clone()));
+    assert_eq!(app.session.selection, vec![Sel::Occurrence { path }], "Housing's placement is selected");
+
+    // Find Body Features in Timeline selects the features that built the cap, not the transfer.
+    act(&mut app, &Target::Feature { id: transfer }, "Find Body Features in Timeline");
+    let mut selected = app.session.selection.clone();
+    selected.sort_by_key(|s| format!("{s:?}"));
+    let mut built = vec![Sel::Feature { id: disc }, Sel::Feature { id: round }];
+    built.sort_by_key(|s| format!("{s:?}"));
+    assert_eq!(selected, built, "the sketch {sketch} builds no body itself");
+
+    // A feature that is not a transfer has neither item.
+    let labels: Vec<String> = context_menu::items(&app, &Target::Feature { id: disc }).iter().map(|i| i.label.clone()).collect();
+    assert!(!labels.iter().any(|l| l == "Find Source Component in Browser" || l == "Find Body Features in Timeline"), "{labels:?}");
 }
 
 /// A face of an inserted design keeps its menu: Edit Feature and Find in Timeline act on the
@@ -2713,6 +2863,46 @@ fn appearance_browser_selection_reaches_the_editor_without_other_bodies() {
             assert_eq!(app.session.doc.appearances.bodies[name].color, color, "clicked {clicked}, body {name}");
         }
     }
+}
+
+/// #26303 and #12746: a selected Browser row acts on all selected bodies, and a row
+/// outside the selection acts only on itself.
+#[test]
+fn a_browser_body_menu_keeps_every_selected_body() {
+    let names = ["One", "Two", "Other"];
+    for (selection, clicked, expected) in [(&names[..], "Two", &names[..]), (&names[..2], "Other", &names[2..])] {
+        let mut app = appearance_selection_app();
+        let selected: Vec<_> = selection.iter().map(|name| json!({"type": "body", "name": name})).collect();
+        app.run("select.set", json!({"items": selected})).unwrap();
+        let row = Target::Body { name: clicked.into() };
+
+        act(&mut app, &row, "Move/Copy");
+        let dialog = app.dialog.take().expect("Move/Copy opens");
+        let moved = crate::dialogs_move::params(&app, &dialog).unwrap();
+        assert_eq!(moved["bodies"], json!(expected), "Move/Copy on {clicked}");
+
+        app.run("select.set", json!({"items": selected})).unwrap();
+        act(&mut app, &row, "Create Components from Bodies");
+        let listed = app.run("component.list", json!({})).unwrap();
+        let components = listed["components"].as_array().unwrap();
+        assert_eq!(components.len(), expected.len() + 1, "one component per target plus the root");
+        for name in expected {
+            assert!(components.iter().any(|c| c["id"] != 0 && c["bodies"] == json!([name])), "missing component for {name}");
+        }
+        let root = components.iter().find(|c| c["id"] == 0).unwrap();
+        let remaining: Vec<_> = names.iter().filter(|name| !expected.contains(name)).collect();
+        assert_eq!(root["bodies"], json!(remaining));
+    }
+}
+
+#[test]
+fn a_browser_move_cannot_include_a_locked_sibling() {
+    let mut app = appearance_selection_app(); // One and Two are selected.
+    app.session.visibility.locked_bodies.push("One".into());
+    let can_move = |name: &str| find(&context_menu::items(&app, &Target::Body { name: name.into() }), "Move/Copy").enabled;
+    assert!(!can_move("One"));
+    assert!(!can_move("Two"));
+    assert!(can_move("Other"));
 }
 
 /// #12334: Save As Mesh and Send to Slicer on a selected browser row open their dialog with every
@@ -3586,6 +3776,28 @@ fn drawn_control_polygon_uses_the_palette_checkbox() {
     }
 }
 
+/// Opening More in the sketch palette leaves the Line Type buttons as wide as they were: the
+/// long label of the "When opening an existing sketch" row no longer widens the label column
+/// the Line Type row shares (#27973).
+#[test]
+fn opening_more_keeps_the_line_type_buttons_their_width() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.settle();
+    h.frames(3);
+    let buttons = || ["normal", "infinite"].map(|key| crate::scenario::rect_of(key).unwrap());
+    let closed = buttons();
+    h.step(&json!({"click":{"handle":"sketch_palette:options_fold"}})).unwrap();
+    h.settle();
+    h.frames(3);
+    assert!(crate::scenario::rect_of("sketch_palette:open_view").is_some(), "More is open");
+    let open = buttons();
+    for (closed, open) in closed.iter().zip(open) {
+        assert!((closed.left() - open.left()).abs() < 0.5 && (closed.width() - open.width()).abs() < 0.5, "{closed:?} became {open:?}");
+    }
+}
+
 /// A right-click menu taller than the window (a spline with stored tangent handles in a short
 /// window) stays inside the window and scrolls: its last rows start below the window's bottom
 /// edge, and a click on the full-width bar at its bottom brings them into view. A window that
@@ -3767,7 +3979,7 @@ fn opacity_of(app: &SolveApp, t: &Target) -> Item {
 }
 
 fn current(item: &Item) -> Vec<String> {
-    item.children.iter().filter(|i| i.shortcut == "current").map(|i| i.label.clone()).collect()
+    item.children.iter().filter(|i| i.checked == Some(true)).map(|i| i.label.clone()).collect()
 }
 
 #[test]

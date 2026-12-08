@@ -35,8 +35,8 @@ use solidcore_ops::sweep::{
     SweepRoute, Verdict,
 };
 use solidcore_ops::sweep::{
-    loft_end_frames, loft_leaving, loft_with_ends, screw_sweep_faces_with, screw_sweep_with,
-    LoftEnd, LoftEndAt, LoftLeave, ScrewSweepOptions, ScrewWalls,
+    loft_end_frames, loft_leaving, loft_sheet_with_ends, loft_with_ends, screw_sweep_faces_with,
+    screw_sweep_with, LoftEnd, LoftEndAt, LoftLeave, ScrewSweepOptions, ScrewWalls,
 };
 use solidcore_ops::{make_box, Body, CheckLevel, Contract, Error};
 
@@ -1919,7 +1919,7 @@ fn a_loft_sheet_refuses_bad_sections() {
 
 /// A loft's end square to its section's plane, with `weight`.
 fn square_end(weight: f64) -> LoftEnd {
-    LoftEnd::Square { weight }
+    LoftEnd::Square { weight, order: 1 }
 }
 
 /// The valid solid `loft_with_ends` makes of `sections`.
@@ -2269,6 +2269,107 @@ fn a_loft_s_end_weights_shape_it_as_their_closed_form() {
     assert!(volume(1.0, 0.4) < volume(1.0, 1.0) && volume(1.0, 1.0) < volume(1.0, 1.8));
 }
 
+/// A square end that fixes more derivatives (G2 and G3, #20545): where the straight way from
+/// each point to the next section is square to the planes, it leaves at the straight way's speed
+/// with no bend and no change of bend, so it meets every condition, and the interpolant of each
+/// row is unique in its spline space, which holds the straight line. Two stacked squares make
+/// the box and three stacked circles the cylinder, as with a tangent alone, at every order.
+#[test]
+fn a_loft_square_end_of_order_two_or_three_keeps_the_straight_loft() {
+    let order = |weight: f64, order: usize| LoftEnd::Square { weight, order };
+    let sections = [square(0.0, 0.0, 10.0, 0.0), square(0.0, 0.0, 10.0, 7.0)];
+    let ring = |z: f64| vec![circle([0.0, 0.0, z], Z, [1.0, 0.0, 0.0], 5.0)];
+    let rings = [ring(0.0), ring(5.0), ring(12.0)];
+    for ends in [
+        [order(1.0, 2), order(1.0, 2)],
+        [order(1.0, 3), order(1.0, 3)],
+        [order(1.0, 2), LoftEnd::Free],
+        [order(1.0, 1), order(1.0, 3)],
+        [LoftEnd::Free, order(1.0, 3)],
+    ] {
+        let b = lofted(&sections, ends);
+        assert!(rel(b.volume(1e-8).unwrap(), 700.0) < 1e-9, "{ends:?}");
+        assert_eq!(faces(&b), 6);
+        let b = lofted(&rings, ends);
+        assert!(
+            rel(b.volume(1e-8).unwrap(), 25.0 * PI * 12.0) < 1e-9,
+            "{ends:?}"
+        );
+    }
+    // Between a small and a large square the walls leave and arrive square at every order,
+    // each order a valid solid of its own volume.
+    let centred = |half: f64, z: f64| square(-half, -half, 2.0 * half, z);
+    let flare = [centred(5.0, 0.0), centred(10.0, 12.0)];
+    let volumes: Vec<f64> = (1..=3)
+        .map(|o| lofted(&flare, [order(1.0, o); 2]).volume(1e-8).unwrap())
+        .collect();
+    assert!(
+        volumes.windows(2).all(|w| (w[0] - w[1]).abs() > 1e-6),
+        "{volumes:?}"
+    );
+}
+
+/// `loft_sheet_with_ends` is `loft_with_ends`'s skin without its caps (#20545): between two
+/// squares of side 10 stacked 7 apart, square ends of any order keep the four straight walls
+/// (area 4 x 10 x 7 = 280, the skin's spline space holds the straight rows), each traced to its
+/// side in both sections; between a small and a large square each order gives a sheet of its
+/// own, the walls of the solid `loft_with_ends` makes. It refuses what `loft_with_ends` refuses.
+#[test]
+fn a_loft_sheet_with_square_ends_is_the_loft_s_skin() {
+    rig_fixes();
+    let order = |weight: f64, order: usize| LoftEnd::Square { weight, order };
+    let stacked = [square(0.0, 0.0, 10.0, 0.0), square(0.0, 0.0, 10.0, 7.0)];
+    for ends in [
+        [order(1.0, 1), LoftEnd::Free],
+        [order(1.0, 2), order(1.0, 2)],
+        [LoftEnd::Free, order(0.5, 3)],
+    ] {
+        let (b, sources) = loft_sheet_with_ends(&stacked, ends).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{ends:?}");
+        assert!(rel(b.area(1e-8).unwrap(), 280.0) < 1e-9, "{ends:?}");
+        let mut sides: Vec<Vec<usize>> = sources.expect("traced");
+        sides.sort();
+        assert_eq!(
+            sides,
+            [vec![0, 4], vec![1, 5], vec![2, 6], vec![3, 7]],
+            "{ends:?}"
+        );
+    }
+    let centred = |half: f64, z: f64| square(-half, -half, 2.0 * half, z);
+    let flare = [centred(5.0, 0.0), centred(10.0, 12.0)];
+    let mut areas = Vec::new();
+    for o in 1..=3 {
+        let (sheet, _) = loft_sheet_with_ends(&flare, [order(1.0, o); 2]).unwrap();
+        let solid = lofted(&flare, [order(1.0, o); 2]);
+        let caps = 10.0 * 10.0 + 20.0 * 20.0;
+        let area = sheet.area(1e-9).unwrap();
+        assert!(
+            rel(area + caps, solid.area(1e-9).unwrap()) < 1e-7,
+            "order {o}"
+        );
+        areas.push(area);
+    }
+    assert!(
+        areas.windows(2).all(|w| (w[0] - w[1]).abs() > 1e-6),
+        "{areas:?}"
+    );
+    assert!(matches!(
+        loft_sheet_with_ends(&stacked, [LoftEnd::Free; 2]),
+        Err(Error::Argument)
+    ));
+    for bad in [
+        order(0.0, 1),
+        order(f64::NAN, 2),
+        order(1.0, 0),
+        order(1.0, 4),
+    ] {
+        assert!(matches!(
+            loft_sheet_with_ends(&stacked, [bad, LoftEnd::Free]),
+            Err(Error::Argument)
+        ));
+    }
+}
+
 /// What `loft_with_ends` refuses: no square end, a weight that is not a number above 0, and an
 /// end with no side to leave to (the next section in the end section's own plane).
 #[test]
@@ -2288,6 +2389,17 @@ fn a_loft_s_hostile_ends_are_refused() {
         assert!(refused(&stacked, [LoftEnd::Free, square_end(weight)]));
     }
     assert!(refused(&stacked[..1], [square_end(1.0); 2]));
+    // An order outside 1 to 3.
+    for order in [0, 4, usize::MAX] {
+        assert!(matches!(
+            loft_with_ends(
+                &stacked,
+                true,
+                [LoftEnd::Square { weight: 1.0, order }, LoftEnd::Free]
+            ),
+            Err(Error::Argument)
+        ));
+    }
     // Side by side in one plane: neither end has a side to leave to.
     let beside = [square(0.0, 0.0, 10.0, 0.0), square(20.0, 0.0, 10.0, 0.0)];
     assert!(refused(&beside, [square_end(1.0), LoftEnd::Free]));
@@ -4022,4 +4134,155 @@ fn smooth_sections_beside_a_cornered_one_are_matched_at_its_corners() {
         }
         assert!(at_smooth > 0 && at_corner > 0, "{profile:?}");
     }
+}
+
+/// The cubic Béziers (one a span) of the centripetal Catmull-Rom spline through `fit`, its
+/// ends mirrored (`P(-1) = 2 P(0) - P(1)`), as SolidCraft's 3D sketch spline hands a path to
+/// the sweep: between `P1` and `P2` the points `P1`, `P1 + m1 h / 3`, `P2 - m2 h / 3`, `P2`,
+/// with the knots `t(i+1) = t(i) + |P(i+1) - P(i)|^(1/2)`, `h = t2 - t1` and
+/// `m1 = (P1 - P0) / (t1 - t0) - (P2 - P0) / (t2 - t0) + (P2 - P1) / (t2 - t1)` (`m2` the same
+/// one point on).
+fn catmull_rom_beziers(fit: &[[f64; 3]]) -> Vec<[[f64; 3]; 4]> {
+    let comb = |terms: &[([f64; 3], f64)]| -> [f64; 3] {
+        let mut out = [0.0; 3];
+        for (p, w) in terms {
+            for (o, x) in out.iter_mut().zip(p) {
+                *o += w * x;
+            }
+        }
+        out
+    };
+    let n = fit.len();
+    let at = |i: isize| -> [f64; 3] {
+        if i < 0 {
+            comb(&[(fit[0], 2.0), (fit[1], -1.0)])
+        } else if (i as usize) < n {
+            fit[i as usize]
+        } else {
+            comb(&[(fit[n - 1], 2.0), (fit[n - 2], -1.0)])
+        }
+    };
+    let step = |a: [f64; 3], b: [f64; 3]| {
+        let d = comb(&[(b, 1.0), (a, -1.0)]);
+        (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().sqrt()
+    };
+    (0..n - 1)
+        .map(|k| {
+            let k = k as isize;
+            let (p0, p1, p2, p3) = (at(k - 1), at(k), at(k + 1), at(k + 2));
+            let (a, h, c) = (step(p0, p1), step(p1, p2), step(p2, p3));
+            // m1 and m2, each as weights of its three points
+            let m1 = comb(&[
+                (p1, 1.0 / a - 1.0 / h),
+                (p0, 1.0 / (a + h) - 1.0 / a),
+                (p2, 1.0 / h - 1.0 / (a + h)),
+            ]);
+            let m2 = comb(&[
+                (p2, 1.0 / h - 1.0 / c),
+                (p1, 1.0 / (h + c) - 1.0 / h),
+                (p3, 1.0 / c - 1.0 / (h + c)),
+            ]);
+            [
+                p1,
+                comb(&[(p1, 1.0), (m1, h / 3.0)]),
+                comb(&[(p2, 1.0), (m2, -h / 3.0)]),
+                p2,
+            ]
+        })
+        .collect()
+}
+
+/// The length of the cubic Bézier `b`: Simpson's rule on its speed over 2000 intervals (the
+/// speed is smooth and stays above zero on these spans; the rule's error is far below 1e-9
+/// of the length).
+fn bezier_length(b: &[[f64; 3]; 4]) -> f64 {
+    let speed = |s: f64| {
+        let w = [
+            3.0 * (1.0 - s) * (1.0 - s),
+            6.0 * (1.0 - s) * s,
+            3.0 * s * s,
+        ];
+        let along = |i: usize| -> f64 { (0..3).map(|j| w[j] * (b[j + 1][i] - b[j][i])).sum() };
+        (0..3).map(|i| along(i) * along(i)).sum::<f64>().sqrt()
+    };
+    let n = 2000;
+    let mut sum = speed(0.0) + speed(1.0);
+    for i in 1..n {
+        sum += speed(f64::from(i) / f64::from(n)) * if i % 2 == 1 { 4.0 } else { 2.0 };
+    }
+    sum / (3.0 * f64::from(n))
+}
+
+/// tangency-labs/solidcraft#20501: a circle of radius 2 along a 3D spline whose tightest bend
+/// (radius 2.624, where its last span starts) lies between the circle's radius and its control
+/// polygon's corners (2 sqrt(2) = 2.83, the circle a rational quadratic of four arcs). The tube
+/// does not fold, but the row of a corner control point steps back inside the bend, and the
+/// check's control-net test refused the wall (`NotSolidBecause(Invalid)`). The sweep now reads
+/// that wall with knots inserted along the profile (the same surface, its net nearer to it).
+///
+/// The sections are discs square to the path and centred on it, and their radius is below the
+/// path's smallest radius of curvature, so no two of them meet: the volume is the disc's area
+/// times the path's length, `pi r^2 L`, whatever the frame turns the disc by. The same at a
+/// quarter and at four times the size and far from the origin; a radius of 1 builds as it
+/// did; a radius of 3, past the bend, folds through itself and stays refused.
+#[test]
+fn a_circle_along_a_spline_with_a_bend_between_its_radius_and_its_control_polygon_builds() {
+    const FIT: [[f64; 3]; 10] = [
+        [0.0, 0.0, 0.0],
+        [0.0, 6.45, 0.0],
+        [-4.3408, 10.85, -0.7195],
+        [-32.8404, 10.85, -5.4436],
+        [-48.625, -5.15, -8.06],
+        [-48.625, -139.2158, -8.06],
+        [-62.3017, -153.15, -5.3933],
+        [-85.7631, -153.15, -0.8188],
+        [-89.655, -149.1848, -0.06],
+        [-89.655, -145.18, -0.06],
+    ];
+    rig_fixes();
+    let tube = |radius: f64, scale: f64, by: f64| {
+        let fit: Vec<[f64; 3]> = FIT.iter().map(|p| p.map(|x| x * scale + by)).collect();
+        let spans = catmull_rom_beziers(&fit);
+        let length: f64 = spans.iter().map(bezier_length).sum();
+        let path: Vec<Curve> = spans
+            .iter()
+            .map(|b| Curve::Nurbs {
+                degree: 3,
+                points: b.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect(),
+                knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            })
+            .collect();
+        // the path sets out along +y: the circle lies in the plane square to it there
+        let r = radius * scale;
+        let profile = [circle([by, by, by], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], r)];
+        (
+            sweep_placed(&profile, &path, SweepFrame::Follow, true),
+            PI * r * r * length,
+        )
+    };
+    // the helpers' length of the path, against one computed apart from them (the midpoint rule
+    // on the same spans, 20000 steps a span): L = 254.7384982
+    let (_, unit) = tube(1.0, 1.0, 0.0);
+    assert!(rel(unit, PI * 254.738_498_2) < 1e-9, "pi L = {unit}");
+    for (radius, scale, by) in [
+        (2.0, 1.0, 0.0),
+        (2.0, 0.25, 0.0),
+        (2.0, 4.0, 0.0),
+        (2.0, 1.0, 5000.0),
+        (1.0, 1.0, 0.0),
+    ] {
+        let what = format!("radius {radius} at scale {scale}, moved by {by}");
+        let (made, expected) = tube(radius, scale, by);
+        let (body, _, route) = made.unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert_eq!(route, SweepRoute::Curve(SweepFrame::Follow), "{what}");
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{what}: {}", report.text);
+        let got = body.volume(1e-8).unwrap();
+        assert!(
+            rel(got, expected) < 1e-6,
+            "{what}: volume {got} vs {expected}"
+        );
+    }
+    let (folded, _) = tube(3.0, 1.0, 0.0);
+    assert!(folded.is_err(), "a radius past the tightest bend folds");
 }

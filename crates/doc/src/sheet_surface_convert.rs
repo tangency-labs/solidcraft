@@ -53,13 +53,13 @@
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use solidcore_record::brep::Loop as Bounds;
-use solidcore_record::brep::history::FaceOrigin;
-use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_sheet_metal::{
     Anchor, Bend, Corner, CornerRelief, Cut, Datum, Development, Fold, Joint, JointKind, Lap, Panel, Query, Relief, Rigid2, Rigid3, Rip, Sheet,
     Surface, Tail, ZoneEnds, curve_through, develop, fold, tear_slit,
 };
+use solidcraft_kernel::api::record::brep::Loop as Bounds;
+use solidcraft_kernel::api::record::brep::history::FaceOrigin;
 use solidcraft_kernel::{Body, FaceSurface, face_surface};
 
 use crate::sheet::FlatWork;
@@ -177,6 +177,14 @@ pub struct SurfaceConversion {
     pub modelled_radii: Vec<(usize, f64)>,
     /// The rule's bend radius, every bend's.
     pub rule_radius: f64,
+    /// The widest gap (mm) the rule can have at the body's corners where two flanges stand apart
+    /// and close, without cutting the body's flanges back: the least over those corners, where the
+    /// body's flanges lie within it of the corner's mitre line (see [`solidcraft_feature_sheet_metal::flat::rip_gap_limit`]). None where
+    /// no corner closed, or one's flanges are not straight-sided.
+    pub own_gap: Option<f64>,
+    /// Where Recognize cut flanges back, each as `at` shows it: the corners whose flanges stand
+    /// closer than the rule's gap lets them.
+    pub cut_corners: Vec<String>,
     /// The flat's pieces, cut once for both the flat and the folded solid.
     pieces: std::sync::OnceLock<Pieces>,
     origins: Vec<RegionOrigins>,
@@ -1109,7 +1117,8 @@ fn charted_on(f: &Shape, g: &Shape) -> Option<(Shape, Vec2)> {
 
 /// What a loop of a shell's or a plate's face opens onto, followed across the faces round it to
 /// the first faces level with the face: material standing on the face (a boss, at that face, and
-/// the boss's faces: its walls and the faces level with the face in front of it); a floor facing
+/// the boss's faces: its walls and the faces level with the face in front of it; walls of the
+/// sheet bent up from the face, whose faces in front are only their ends, are none); a floor facing
 /// the way the face does behind it (a recess: its walls and floors, a hole through its floor or
 /// not); the face's other side, or a floor facing away (a hole through); or none of these.
 enum Opening {
@@ -1216,6 +1225,19 @@ pub fn measure_sheet_body(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], to_
     match read_surfaces(plain.as_ref().map_or(mb, |(p, _)| p), None, &[], SheetFaces::Sheet { face, skip }, &[], false, to_world)? {
         Reading::Measured(m) => Ok(m),
         Reading::Converted(_) => err("the body was converted, not measured"),
+    }
+}
+
+/// The gap `rule` can have where `mb`'s flanges stand apart at a corner without cutting them back
+/// (#24293): the least over the corners Recognize closes, read as [`convert_surfaces`] closes them
+/// (see [`SurfaceConversion::own_gap`]). `None` where it closes none, or the body does not convert
+/// under `rule`.
+pub fn recognized_gap(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], rule: ConvertRule, to_world: &crate::Mat) -> Option<f64> {
+    let plain = crate::sheet_plain_threads::plain_threads(mb);
+    let source = plain.as_ref().map_or(mb, |(p, _)| p);
+    match read_surfaces(source, Some(&|_| Ok(rule)), &[], SheetFaces::Sheet { face, skip }, &[], false, to_world) {
+        Ok(Reading::Converted(c)) => c.own_gap,
+        _ => None,
     }
 }
 
@@ -1735,7 +1757,24 @@ fn read_surfaces(
             }
         }
         let near = tol * 10.0;
-        if let Some((g, ..)) = levels.iter().find(|(_, depth, _)| *depth < -near) {
+        // Faces standing in front of the face that are only the ends of the sheet's own walls
+        // (each a rim of a wall with the sheet's thickness behind it), walls whose faces behind
+        // run round to the face's other side, are walls bent up from the face (a collar's round
+        // an opening, read from its inside; a tongue's), not material standing on it. A wall that
+        // ends on a floor on both its sides (the face, or a face level with it, facing its way and
+        // not in front of it: the plate's own face inside the walls, or a recess's floor) stands
+        // on the plate, however the others run on; a wall bent up from the face ends on it on one
+        // side only, its other side running on round the bend to the face's other side.
+        let other = behind(f).filter(|h| h.2).map(|h| h.1);
+        let floor = |g: usize| g == f || probe(g).and_then(|sg| level_of(&sf, &sg, tol)).is_some_and(|(depth, same)| same && depth > -near);
+        let on_floor = |g: usize| around.get(g).is_some_and(|a| a.iter().any(|h| floor(*h)));
+        let walls_of_sheet = || {
+            let thick_walls = || walls.iter().copied().filter(|w| thick(*w));
+            levels.iter().filter(|(_, depth, _)| *depth < -near).all(|(s, ..)| thick_walls().any(|w| rim(w, *s)))
+                && other.is_some_and(|h| thick_walls().filter_map(&behind).any(|(_, inside, _)| inside == h || touches(inside, h)))
+                && thick_walls().all(|w| !(on_floor(w) && behind(w).is_some_and(|(_, inside, _)| on_floor(inside))))
+        };
+        if let Some((g, ..)) = levels.iter().find(|(_, depth, _)| *depth < -near).filter(|_| !walls_of_sheet()) {
             let standing = levels.iter().filter(|(_, depth, _)| *depth < -near).map(|x| x.0);
             return Opening::Raised(*g, walls.into_iter().chain(standing).collect());
         }
@@ -1771,7 +1810,8 @@ fn read_surfaces(
     // A face of a recess in face `f` (its wall or its floor): no panel; the recess is read onto
     // `f`'s panel once the sheet is built (see `sheet_surface_cuts`). A face of material standing
     // on `f` (a boss) is none either: the walk does not cross onto it, and `f`'s panel refuses it
-    // as no sheet of even thickness.
+    // as no sheet of even thickness. The sheet's own walls bent up from `f` are no boss (see
+    // `opening`): the walk crosses onto them as onto any panel.
     let recessed = |f: usize, g: usize| -> bool {
         openings
             .get(f)
@@ -2727,11 +2767,19 @@ fn read_surfaces(
     };
     let before: Vec<Option<(Vec2, Vec2)>> = model.joints.iter().map(ends_of).collect();
     let body_joints = model.joints.clone();
+    let (mut own_gap, mut cut_corners) = (None::<f64>, Vec::new());
     for j in 0..made {
         if before.get(j).copied().flatten().is_some() {
-            let (_, next_origins) =
-                crate::sheet_surface_features::close_corners_on(&mut model, &panel_origins, &framed, rule.gap, j, Some(&body_joints), &|_, _| false)?;
-            panel_origins = next_origins;
+            let closed = close_body_corners(&mut model, &panel_origins, &framed, rule.gap, j, &body_joints, tol)?;
+            panel_origins = closed.origins;
+            own_gap = match (own_gap, closed.limit) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            if recognizing {
+                cut_corners
+                    .extend(closed.cut.iter().map(|(panel, c)| places.get(*panel).map_or(String::new(), |place| at(place.point(c.extend(0.0))))));
+            }
         }
     }
     // A point on each new rip's edge, as each joint has.
@@ -2761,10 +2809,10 @@ fn read_surfaces(
         let p = places.get(*panel).map_or(Vec3::default(), |place| place.point(corner.extend(0.0)));
         let n = opening_corners.len();
         let (corners, are) = if n == 1 { ("corner", "is") } else { ("corners", "are") };
+        let (volume, less) = ((given_up * t).abs(), if given_up < 0.0 { "more" } else { "less" });
         notes.push(format!(
-            "{n} {corners} where walls round an opening meet (one at {}) {are} cut on the diagonal, as the flat needs: {:.3} mm³ less",
-            at(p),
-            given_up * t
+            "{n} {corners} where walls round an opening meet (one at {}) {are} cut on the diagonal, as the flat needs: {volume:.3} mm³ {less}",
+            at(p)
         ));
     }
     // Where the rule's tooling changes the body, say so.
@@ -2870,6 +2918,8 @@ fn read_surfaces(
         recesses,
         modelled_radii,
         rule_radius: rule.bend_radius,
+        own_gap,
+        cut_corners,
         pieces: std::sync::OnceLock::new(),
         origins: panel_origins,
         rip_origins,
@@ -2942,6 +2992,57 @@ fn ring_tol(dev: &Development) -> f64 {
     (size * 1e-6).max(1e-6)
 }
 
+/// What closing the corners of one bend left (see [`close_body_corners`]).
+struct ClosedCorners {
+    origins: Vec<RegionOrigins>,
+    /// The widest gap the corners' rips could have without cutting the body's flanges back.
+    limit: Option<f64>,
+    /// Each corner whose flanges the rule's gap cuts back: its panel, and the corner there.
+    cut: Vec<(usize, Vec2)>,
+}
+
+/// The corners where the bend `j` meets a bend of the body's, closed as [`close_corners_on`] closes
+/// a flanged sheet's, its rips the rule's `gap` wide: only a corner the body left open closes, and
+/// the body's flanges stand some way apart there already. A rip of the rule's gap cuts each flange
+/// back from the corner's mitre line by a length that grows with the gap (see
+/// [`solidcraft_feature_sheet_metal::Lap::cuts`]), so a gap wider than the body's own cuts the body's
+/// flanges back, and a gap the body's own to within `tol` would leave a step of that size where the
+/// cut meets the flange's end, a sliver no face is built from. The gap is the body's own where it
+/// lies within `tol` of it (the cut moves a flange's end by less than `tol`: the geometry's own
+/// tolerance, a millionth of the body's size). Wider, the rule's gap stands and the corner is said
+/// to be cut back.
+#[allow(clippy::too_many_arguments)]
+fn close_body_corners(
+    model: &mut Sheet,
+    origins: &[RegionOrigins],
+    places: &[Option<Rigid3>],
+    gap: f64,
+    j: usize,
+    body_joints: &[Joint],
+    tol: f64,
+) -> Result<ClosedCorners> {
+    let t = model.thickness;
+    let before = model.clone();
+    let (_, next) = crate::sheet_surface_features::close_corners_on(model, origins, places, gap, j, Some(body_joints), &|_, _| false)?;
+    let limits: Vec<(f64, f64, usize, Vec2)> = model
+        .joints
+        .iter()
+        .skip(before.joints.len())
+        .filter_map(|joint| solidcraft_feature_sheet_metal::flat::rip_gap_limit(&before, joint, t))
+        .collect();
+    let Some(&(limit, slope, ..)) = limits.iter().min_by(|x, y| x.0.total_cmp(&y.0)) else {
+        return Ok(ClosedCorners { origins: next, limit: None, cut: Vec::new() });
+    };
+    // A flange end moves by `slope` for each mm of gap.
+    if gap != limit && (gap - limit).abs() * slope <= tol {
+        *model = before;
+        let (_, next) = crate::sheet_surface_features::close_corners_on(model, origins, places, limit, j, Some(body_joints), &|_, _| false)?;
+        return Ok(ClosedCorners { origins: next, limit: Some(limit), cut: Vec::new() });
+    }
+    let cut = limits.iter().filter(|(l, s, ..)| gap > *l && (gap - *l) * *s > tol).map(|(_, _, panel, c)| (*panel, *c)).collect();
+    Ok(ClosedCorners { origins: next, limit: Some(limit), cut })
+}
+
 /// The corners of an opening that two walls of `model` meet at, cut on their diagonals (#11903):
 /// two bends standing on one panel whose lines on it end at one corner of it that its material
 /// does not fill (a corner of a hole, or one the outline turns in at), as a collar's walls stand
@@ -2954,9 +3055,15 @@ fn ring_tol(dev: &Development) -> f64 {
 /// across the bend ([`solidcraft_feature_sheet_metal::flat::slit_side_across`]). Settled, each
 /// bend's zone ends along its panels' outlines there (see `settle`): the walls part as they rise,
 /// the corner opening into a V, as #11903's flat with its slits drawn folds up. A rip that closed
-/// the corner between the walls goes.
+/// the corner between the walls goes. Walls standing apart at the corner, each ending on the
+/// other's inner face, have lines that stop short of it, the sheet's thickness or less: the square
+/// of the panel between their ends goes with the slit (the kernel's
+/// [`solidcraft_feature_sheet_metal::flat::opening_corner_apart`]), and each wall runs on to the
+/// corner before it is cut, as walls meeting there do
+/// ([`solidcraft_feature_sheet_metal::flat::wall_to_corner`]): the corner is cut as theirs is.
 ///
-/// The rips gone, in order; each corner cut, with its panel; and the area the walls gave up.
+/// The rips gone, in order; each corner cut, with its panel; and the area the walls and the
+/// squares between them gave up.
 fn cut_opening_corners(model: &mut Sheet, panel_origins: &mut [RegionOrigins], gap: f64, tol: f64) -> Result<(Vec<usize>, Vec<(usize, Vec2)>, f64)> {
     let t = model.thickness;
     let k = model.k_factor;
@@ -2980,31 +3087,33 @@ fn cut_opening_corners(model: &mut Sheet, panel_origins: &mut [RegionOrigins], g
                 continue;
             }
             let Some(panel) = model.panels.get(*p) else { continue };
-            let found = solidcraft_feature_sheet_metal::flat::opening_corner_slit(
-                &panel.region.outer,
-                &panel.region.holes,
-                (on1, bend1),
-                (on2, bend2),
-                t,
-                k,
-                gap,
-                tol * 100.0,
-            );
-            let Some((corner, slit, end1, end2)) = found else { continue };
+            let (outer, holes, near) = (&panel.region.outer, &panel.region.holes, tol * 100.0);
+            let found = solidcraft_feature_sheet_metal::flat::opening_corner_slit(outer, holes, (on1, bend1), (on2, bend2), t, k, gap, near)
+                .map(|(corner, slit, end1, end2)| (corner, slit, end1, end2, None))
+                .or_else(|| {
+                    // Walls standing apart at the corner: the square of the panel between their
+                    // ends goes with the slit, and each wall runs on to the corner (below).
+                    solidcraft_feature_sheet_metal::flat::opening_corner_apart(outer, holes, (on1, bend1), (on2, bend2), t, k, gap, near)
+                        .map(|c| (c.corner, c.slit, c.at_end.0, c.at_end.1, Some((c.square, c.short))))
+                });
+            let Some((corner, slit, end1, end2, apart)) = found else { continue };
             // Each bend's end lies at one corner: one already cut (three walls meeting there) is cut once.
             if used.contains(&(*j1, end1)) || used.contains(&(*j2, end2)) {
                 continue;
             }
             let region = panel.region.clone();
-            // The slit, cut from the panel.
-            let cutter = Region2 { outer: Loop2::polygon(&slit).ccw(), holes: Vec::new() };
+            // The slit, cut from the panel, and the square between walls standing apart.
+            let quad = |q: [Vec2; 4]| Region2 { outer: Loop2::polygon(&q).ccw(), holes: Vec::new() };
+            let square = apart.map(|(square, _)| quad(square));
+            given_up += square.as_ref().map_or(0.0, |r| r.area().abs());
+            let cutters: Vec<Region2> = std::iter::once(quad(slit)).chain(square).collect();
             let origins = panel_origins.get(*p).cloned().unwrap_or_else(|| RegionOrigins::unknown(&region));
             let left = crate::sheet_surface::planar_boolean(
                 &[region],
-                std::slice::from_ref(&cutter),
+                &cutters,
                 solidcraft_kernel::BoolOp::Cut,
                 &[origins],
-                &[RegionOrigins::unknown(&cutter)],
+                &cutters.iter().map(RegionOrigins::unknown).collect::<Vec<_>>(),
                 &mut FlatWork::new(),
             )?;
             let ([kept], [kept_origins]) = (left.geometry.as_slice(), left.origins.as_slice()) else {
@@ -3019,47 +3128,81 @@ fn cut_opening_corners(model: &mut Sheet, panel_origins: &mut [RegionOrigins], g
                 *o = kept_origins.clone();
             }
             // Each wall cut back along the slit's side facing it, carried on across its bend: what
-            // lies on the corner's side of that line goes.
-            for (j, on, side, w, an, wside, bend, at_end) in
-                [(j1, on1, side1, w1, an1, wside1, bend1, end1), (j2, on2, side2, w2, an2, wside2, bend2, end2)]
-            {
+            // lies on the corner's side of that line goes. A wall standing apart first runs on to
+            // the corner, as walls meeting there do: the cut leaves it what its bend needs to run
+            // on to the slit's side.
+            let shorts = apart.map(|(_, short)| short);
+            for (j, on, side, w, an, wside, bend, at_end, short) in [
+                (j1, on1, side1, w1, an1, wside1, bend1, end1, shorts.map(|s| s.0)),
+                (j2, on2, side2, w2, an2, wside2, bend2, end2, shorts.map(|s| s.1)),
+            ] {
                 let Some((along, slant)) = solidcraft_feature_sheet_metal::flat::slit_side_across(&slit, on.origin, on.dir, *side, at_end) else {
                     return err("not supported yet: a wall at a corner of an opening whose bend meets the slit there nowhere");
                 };
-                if !(along > tol && along < bend.length - tol) {
+                // The side crosses the line short of its far end (before the line's near end, for
+                // a wall standing apart: its bend runs on to the side).
+                let inside = if at_end { along > tol } else { along < bend.length - tol };
+                if !inside {
                     return err("not supported yet: a wall at a corner of an opening too short for the slit there");
                 }
                 let Some(wall) = model.panels.get(*w).map(|panel| panel.region.clone()) else { continue };
+                let worigins = panel_origins.get(*w).cloned().unwrap_or_else(|| RegionOrigins::unknown(&wall));
+                let (grown, gorigins) = match short {
+                    Some(short) => {
+                        let strip =
+                            solidcraft_feature_sheet_metal::flat::wall_to_corner(&wall.outer, an.origin, an.dir, *wside, bend.length, short, at_end)
+                                .map(quad);
+                        let Some(strip) = strip else {
+                            return err("not supported yet: a wall standing apart at a corner of an opening that cannot run on to it");
+                        };
+                        let joined = crate::sheet_surface::planar_boolean(
+                            std::slice::from_ref(&wall),
+                            std::slice::from_ref(&strip),
+                            solidcraft_kernel::BoolOp::Union,
+                            std::slice::from_ref(&worigins),
+                            &[RegionOrigins::unknown(&strip)],
+                            &mut FlatWork::new(),
+                        )?;
+                        let ([grown], [gorigins]) = (joined.geometry.as_slice(), joined.origins.as_slice()) else {
+                            return err("not supported yet: a wall standing apart at a corner of an opening that cannot run on to it");
+                        };
+                        (grown.clone(), gorigins.clone())
+                    }
+                    None => (wall.clone(), worigins),
+                };
                 let Some(beyond) =
-                    solidcraft_feature_sheet_metal::flat::wall_beyond_slit(&wall.outer, an.origin, an.dir, *wside, along, slant, at_end)
+                    solidcraft_feature_sheet_metal::flat::wall_beyond_slit(&grown.outer, an.origin, an.dir, *wside, along, slant, at_end)
                 else {
                     continue;
                 };
                 let corner_side = Region2 { outer: Loop2::polygon(&beyond).ccw(), holes: Vec::new() };
-                let worigins = panel_origins.get(*w).cloned().unwrap_or_else(|| RegionOrigins::unknown(&wall));
                 let left = crate::sheet_surface::planar_boolean(
-                    std::slice::from_ref(&wall),
+                    std::slice::from_ref(&grown),
                     std::slice::from_ref(&corner_side),
                     solidcraft_kernel::BoolOp::Cut,
-                    &[worigins],
+                    &[gorigins],
                     &[RegionOrigins::unknown(&corner_side)],
                     &mut FlatWork::new(),
                 )?;
                 let ([trimmed], [torigins]) = (left.geometry.as_slice(), left.origins.as_slice()) else {
                     return err("not supported yet: a wall at a corner of an opening that cutting it on the corner's diagonal leaves in pieces");
                 };
-                given_up += (wall.area().abs() - trimmed.area().abs()).max(0.0);
+                // What the wall had less what it keeps: a wall standing apart may keep more of
+                // the strip it ran on with than the cut takes of its own.
+                given_up += wall.area().abs() - trimmed.area().abs();
                 if let Some(panel) = model.panels.get_mut(*w) {
                     panel.region = trimmed.clone();
                 }
                 if let Some(o) = panel_origins.get_mut(*w) {
                     *o = torigins.clone();
                 }
+                // Each end of a bend lies at one corner (see `used`): it moves to the slit's side,
+                // back toward the corner or on to it.
                 let span = spans.entry(*j).or_insert((0.0, bend.length));
                 if at_end {
-                    span.1 = span.1.min(along);
+                    span.1 = along;
                 } else {
-                    span.0 = span.0.max(along);
+                    span.0 = along;
                 }
             }
             // The rip that closed the corner between them, if one did.
@@ -4956,6 +5099,24 @@ impl SurfaceSheet {
         Ok(fold_onto(&self.sheet, &dev, &self.places)?.places)
     }
 
+    /// Each of [`Self::bend_infos`] where the sheet folds it now (see [`crate::sheet::FoldedBend`]):
+    /// the middle of its line wrapped onto the sheet's own fold, so no folding is worked out
+    /// twice. A bend the fold does not place is left out.
+    pub fn folded_bends(&self) -> crate::Result<Vec<crate::sheet::FoldedBend>> {
+        let dev = self.develop().map_err(|e| crate::DocError::Invalid(e.to_string()))?;
+        let fold = fold_onto(&self.sheet, &dev, &self.places)?;
+        Ok(self
+            .bend_infos()
+            .into_iter()
+            .filter_map(|info| {
+                let joint = self.bends.get(info.index.checked_sub(1)?)?.joint;
+                let bent = fold.bends.get(joint).copied().flatten()?;
+                let at = bent.point(info.start.lerp(info.end, 0.5), 0.0);
+                Some(crate::sheet::FoldedBend { info, at, axis: bent.axis() })
+            })
+            .collect())
+    }
+
     /// `regions` of a plane parallel to a flat panel, seen through it along the plane's normal,
     /// in the flat: through the panel nearest the plane of those that hold the first region's
     /// inner point (of two as near, the one with more material, then the first by name: never by
@@ -5670,7 +5831,7 @@ impl SurfaceSheet {
 mod tests {
     use std::f64::consts::PI;
 
-    use solidcore_record::{Loop2, Region2, Seg2, Vec2};
+    use cad_values::{Loop2, Region2, Seg2, Vec2};
     use solidcraft_geom::{PlaneGeom, Seg2Geom};
 
     use super::extent_across;
@@ -5685,7 +5846,7 @@ mod tests {
     /// sharp and crosses the flange's tangent line 3 along.
     #[test]
     fn a_side_split_where_its_loop_starts_still_crosses_the_tangent_line() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         use solidcraft_feature_sheet_metal::{Anchor, Bend, Datum, Panel, Relief, Sheet, Tail, ZoneEnds};
 
         use super::{BendEdge, outline_ends};
@@ -5765,7 +5926,7 @@ mod tests {
     /// solid volume and producing the expected annular-sector flat pattern.
     #[test]
     fn cone_roll_recognizes_and_converts_at_any_sweep_angle() {
-        use solidcore_record::{Plane, Vec3};
+        use cad_values::{Plane, Vec3};
         use solidcraft_geom::Region2Geom;
         use solidcraft_kernel::{revolve, revolve_sheet};
 
@@ -5838,7 +5999,7 @@ mod tests {
 
     #[test]
     fn multi_cutout_bent_bracket_recognizes_and_converts_with_exact_flat_area() {
-        use solidcore_record::{Plane, Vec3};
+        use cad_values::{Plane, Vec3};
         use solidcraft_geom::Region2Geom;
         use solidcraft_kernel::{BoolOp, boolean, extrude};
 
@@ -5933,7 +6094,7 @@ mod tests {
         };
         let region =
             Region2 { outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(20.0, 0.0), Vec2::new(20.0, 10.0), Vec2::new(0.0, 10.0)]), holes: Vec::new() };
-        crate::SurfaceSheet::base("Plate", "Rule", &rule, solidcore_record::Plane::XY, region, &[], 1).unwrap().0
+        crate::SurfaceSheet::base("Plate", "Rule", &rule, cad_values::Plane::XY, region, &[], 1).unwrap().0
     }
 
     #[test]

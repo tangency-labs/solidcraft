@@ -5,6 +5,15 @@
 
 use std::io::{Error, ErrorKind, Result};
 
+/// File metadata returned by [`stat`] / [`design_path_stat`]: whether the path names a regular
+/// file and its modification-time/size stamp (`None` when the platform keeps no times, as on
+/// wasm32).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStat {
+    pub is_file: bool,
+    pub stamp: Option<(std::time::SystemTime, u64)>,
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {
     use super::*;
@@ -52,6 +61,13 @@ mod imp {
         touched();
         let meta = std::fs::metadata(path).ok()?;
         Some((meta.modified().ok()?, meta.len()))
+    }
+    /// Single metadata lookup returning both the regular-file check and modification stamp.
+    pub fn stat(path: &str) -> Result<FileStat> {
+        check(path)?;
+        touched();
+        let meta = std::fs::metadata(path)?;
+        Ok(FileStat { is_file: meta.is_file(), stamp: meta.modified().ok().map(|m| (m, meta.len())) })
     }
     pub fn exists(path: &str) -> bool {
         check(path).is_ok() && {
@@ -168,6 +184,10 @@ mod imp {
     /// Browser storage keeps no modification times.
     pub fn stamp(_path: &str) -> Option<(std::time::SystemTime, u64)> {
         None
+    }
+    /// Single presence lookup in browser storage (every entry is a regular file with no mtime).
+    pub fn stat(path: &str) -> Result<FileStat> {
+        FILES.with(|f| f.borrow().contains_key(path)).then_some(FileStat { is_file: true, stamp: None }).ok_or_else(|| missing(path))
     }
     pub fn exists(path: &str) -> bool {
         FILES.with(|f| f.borrow().contains_key(path))
@@ -932,11 +952,47 @@ pub fn design_path_stamp(path: &str, design: Option<&str>) -> Option<(std::time:
     design_path_refusal(path, design).is_none().then(|| stamp(path)).flatten()
 }
 
+/// [`stat`] of a path a design names; `None` when [`design_path_refusal`] refuses it, which asks
+/// nothing of the disk or the network.
+pub fn design_path_stat(path: &str, design: Option<&str>) -> Option<Result<FileStat>> {
+    design_path_refusal(path, design).is_none().then(|| stat(path))
+}
+
+/// A font read may also use Windows' installed-font folders. This grant applies
+/// only to font reads, never to general file access or writes.
+fn check_font_path(path: &str, dirs: Vec<std::path::PathBuf>) -> Result<()> {
+    if let Some(why) = design_path_refusal(path, None) {
+        return Err(design_path_error(path, &why));
+    }
+    match check_design_path(path, None) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            // PathScope resolves both roots and the file, so a link or .. cannot
+            // turn the font-folder grant into access to another folder.
+            if !dirs.is_empty() && PathScope::new(dirs).check(path).is_ok() { Ok(()) } else { Err(error) }
+        }
+    }
+}
+
+fn windows_font_dirs() -> Vec<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        let env = |key: &str| std::env::var_os(key).map(std::path::PathBuf::from);
+        let mut dirs = vec![env("WINDIR").or_else(|| env("SystemRoot")).unwrap_or_else(|| r"C:\Windows".into()).join("Fonts")];
+        if let Some(local) = env("LOCALAPPDATA") {
+            dirs.push(local.join("Microsoft").join("Windows").join("Fonts"));
+        }
+        dirs
+    }
+    #[cfg(not(windows))]
+    Vec::new()
+}
+
 /// The checks the layers below ask before reading a file a design names (sketch text's font
 /// files), and how the worker threads an evaluation starts keep this thread's scope and the
 /// servers allowed for its action. Done once; every session and agent scope does it.
 pub fn install_checks() {
-    solidcraft_doc::sketch::set_font_file_check(|p| check_design_path(&p.to_string_lossy(), None).map_err(|e| e.to_string()));
+    solidcraft_doc::sketch::set_font_file_check(|p| check_font_path(&p.to_string_lossy(), windows_font_dirs()).map_err(|e| e.to_string()));
     solidcraft_doc::worker_scope::set_carrier(|| {
         let scope = current_scope();
         let hosts = current_allowed_hosts();
@@ -987,6 +1043,24 @@ pub fn long_names(path: &std::path::Path) -> std::path::PathBuf {
         rest.push(name);
         at = parent;
     }
+}
+
+/// Whether two paths name the same file, judged from their text alone. It never asks the disk, so it
+/// suits the window thread, a file on a slow network share and a file that is gone. The paths are
+/// equal as written or once made absolute: redundant separators and `.` don't count, nor on Windows
+/// `/` against `\` or the drive letter's case (#27583). It doesn't guess how symlinks resolve `..`,
+/// and it never lowercases other names, because Windows can host case-sensitive folders. In the
+/// browser the in-memory file names are exact strings. A caller that may touch the disk can
+/// `canonicalize` both paths first.
+pub fn same_path_text(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let (Ok(a), Ok(b)) = (std::path::absolute(a), std::path::absolute(b)) {
+        return a == b;
+    }
+    false
 }
 
 /// The temporary folder in the browser. std has none there (`std::env::temp_dir` panics on
@@ -1791,6 +1865,32 @@ mod tests {
         assert!(listed.allows("files.corp") && !listed.allows("evil") && !listed.allows(""));
         assert!(NetworkPolicy { allow_all: true, hosts: vec![] }.allows("anything"));
         assert!(!NetworkPolicy::default().allows("files.corp"), "empty by default");
+    }
+
+    #[test]
+    fn installed_font_folders_grant_only_contained_font_reads() {
+        let root = std::env::temp_dir().join(format!("solidcraft-font-scope-{}", std::process::id()));
+        let fonts = root.join("Fonts");
+        std::fs::create_dir_all(&fonts).unwrap();
+        let font = fonts.join("Bold.ttf");
+        let outside = root.join("Outside.ttf");
+        std::fs::write(&font, b"font").unwrap();
+        std::fs::write(&outside, b"outside").unwrap();
+        super::scoped(Some(super::PathScope::new([])), || {
+            let dirs = || vec![fonts.clone()];
+            assert!(super::check_font_path(&font.to_string_lossy(), dirs()).is_ok());
+            assert!(super::check(&font.to_string_lossy()).is_err());
+            assert!(super::check_font_path(&outside.to_string_lossy(), dirs()).is_err());
+            assert!(super::check_font_path(&fonts.join("../Outside.ttf").to_string_lossy(), dirs()).is_err());
+            assert!(super::check_font_path(r"\\evil.example\fonts\Bold.ttf", dirs()).is_err());
+            #[cfg(unix)]
+            {
+                let link = fonts.join("Escape.ttf");
+                std::os::unix::fs::symlink(&outside, &link).unwrap();
+                assert!(super::check_font_path(&link.to_string_lossy(), dirs()).is_err());
+            }
+        });
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// The font file a design's sketch text names follows the same rule.

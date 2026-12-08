@@ -12,7 +12,9 @@ use std::io::Read as _;
 
 use serde_json::Value;
 use solidcore::topology::vertex::corner;
-use solidcore_ops::boolean::{boolean, imprint, union_all, union_all_with, union_copies};
+use solidcore_ops::boolean::{
+    boolean, imprint, imprint_edges, union_all, union_all_with, union_copies,
+};
 use solidcore_ops::prism::extrude_planar_regions;
 use solidcore_ops::sweep::{extrude, join_arcs, revolve, zone_tolerance, Curve, DraftCorner, Join};
 use solidcore_ops::{
@@ -91,6 +93,31 @@ fn a_list_unions_level_by_level() {
     let u = union_all(boxes).unwrap();
     assert!(near(volume(&u), 5.5), "{}", volume(&u));
     assert_eq!(union_all(Vec::new()).unwrap_err(), Error::Argument);
+}
+
+/// #27212: a torus of radii 300 and 80 about z cut by a box over y > -1e-5, whose face passes
+/// that far beside the torus's axis, so the cut runs 1e-5 beside two of its meridians, the
+/// seams of its faces, at a tolerance of 2e-5. The cleanup of the cut's curves proved the run
+/// along each seam again on each pass over a growing interval, past the proof's piece
+/// limit; it now proves only what each pass adds (the cut took 6.3 s in a release build,
+/// now 2.9 s). The answer is as before: the half torus y < 0, π²Rr², less the slab
+/// -1e-5 < y < 0, whose section is the torus's two discs of radius r (to the slab's
+/// thickness squared): one valid solid of 3 faces, 3 edges and 2 vertices.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_torus_cut_a_hair_beside_its_axis_keeps_the_half_less_the_slab() {
+    all_fixes();
+    let (big, small, off) = (300.0, 80.0, 1e-5);
+    let reach = 1.15 * (big + small);
+    let torus = solidcore_ops::make_torus([0.0; 3], big, small).unwrap();
+    let tool = make_box(
+        [-reach, -off, -reach],
+        [2.0 * reach, reach + off, 2.0 * reach],
+    )
+    .unwrap();
+    let cut = boolean(torus, tool, BooleanOp::Subtract).unwrap().unwrap();
+    let want = PI * PI * big * small * small - 2.0 * PI * small * small * off;
+    one_valid_solid_of_volume(&cut, [3, 3, 2], want, 1e-9);
 }
 
 /// Two 2° wedges of a ring (radii 4 to 10, 4 high) grooved by a whole turn of a torus (radii
@@ -893,6 +920,52 @@ fn two_large_cylinders_touching_along_a_line_union() {
     }
 }
 
+/// tangency-labs/solidcraft#27195: two cylinders of radius 5 and length 20, 7 apart, the second
+/// turned by `t` about its base's y line, far from the origin and at it. At (1e5, 0, 0) with
+/// t = 1e-10 and at (3e4, 0, 3e4) with t = 1.5e-12 the walls' two crossing lines were dropped:
+/// the parallel-wall branch checked each line's point, turned onto the other cylinder's
+/// generator, against `EFF_ZERO * (1 + 10)`, and the coordinates' rounding out there put it
+/// 1.9e-11 and 1.5e-11 off. With no lines the bodies were never cut: the union and the
+/// intersection both came out as one cylinder (π·25·20) and the difference as nothing. The
+/// lines are on both cylinders by construction, so only their parameters are inverted now.
+/// Each answer is the lens's closed form (the tilt moves the volumes by under 1e-7 of them),
+/// and each body passes the check.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn two_far_nearly_parallel_cylinders_cut_each_other() {
+    all_fixes();
+    let (r, d, len) = (5.0, 7.0, 20.0);
+    let lens =
+        len * (2.0 * r * r * det::acos(d / (2.0 * r)) - 0.5 * d * det::sqrt(4.0 * r * r - d * d));
+    let one = PI * r * r * len;
+    for (base, t) in [
+        ([100_000.0, 0.0, 0.0], 1e-10),
+        ([30_000.0, 0.0, 30_000.0], 1.5e-12),
+        ([30_000.0, 0.0, 30_000.0], 1e-8),
+        ([0.0, 0.0, 0.0], 1e-10),
+    ] {
+        for (op, want) in [
+            (BooleanOp::Union, 2.0 * one - lens),
+            (BooleanOp::Intersect, lens),
+            (BooleanOp::Subtract, one - lens),
+        ] {
+            let a = solidcore_ops::make_cylinder(base, r, len).unwrap();
+            let at = [base[0] + d, base[1], base[2]];
+            let b = solidcore_ops::make_cylinder(at, r, len).unwrap();
+            b.transform(&solidcore_ops::affine::rotation(at, [0.0, 1.0, 0.0], t).unwrap())
+                .unwrap();
+            let out = boolean(a, b, op).unwrap().unwrap();
+            let report = out.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{base:?} {t:e} {op:?}: {}", report.text);
+            assert!(
+                near(volume(&out), want),
+                "{base:?} {t:e} {op:?}: {}, closed form {want}",
+                volume(&out)
+            );
+        }
+    }
+}
+
 /// tangency-labs/solidcraft#18235: two equal cylinders of radius 5 along z from −30 to 30, at
 /// x = 26 and x = 36 − ε, so that they overlap by ε, united, with the seam where solidcore puts
 /// a cylinder's (on the touching line) and where SolidCraft does (`rod`). Up to the contact
@@ -1463,6 +1536,103 @@ fn an_imprint_cuts_the_faces_the_tool_crosses() {
     assert!(!changed);
     assert_eq!(r.counts().unwrap(), [6, 12, 8]);
     assert!(near(volume(&r), 1.0), "{}", volume(&r));
+}
+
+/// The C1 cubic spline through `fit` (each point's tangent half the chord of its neighbours, as a
+/// sketch's fit spline has it) as one B-spline over its Bezier spans (each inner knot held three
+/// times), placed in space by `at`.
+fn c1_spline(fit: &[[f64; 2]], at: impl Fn([f64; 2]) -> [f64; 3]) -> Curve {
+    let n = fit.len();
+    let half_chord = |i: usize| {
+        let (a, b) = (fit[i.saturating_sub(1)], fit[(i + 1).min(n - 1)]);
+        [(b[0] - a[0]) * 0.5, (b[1] - a[1]) * 0.5]
+    };
+    let placed = |q: [f64; 2]| {
+        let p = at(q);
+        [p[0], p[1], p[2], 1.0]
+    };
+    let mut points = vec![placed(fit[0])];
+    let mut knots = vec![0.0; 4];
+    for i in 0..n - 1 {
+        let (p, q, tp, tq) = (fit[i], fit[i + 1], half_chord(i), half_chord(i + 1));
+        points.push(placed([p[0] + tp[0] / 3.0, p[1] + tp[1] / 3.0]));
+        points.push(placed([q[0] - tq[0] / 3.0, q[1] - tq[1] / 3.0]));
+        points.push(placed(q));
+        knots.extend([(i + 1) as f64; 3]);
+    }
+    knots.push((n - 1) as f64);
+    Curve::Nurbs {
+        degree: 3,
+        points,
+        knots,
+    }
+}
+
+/// One face over a whole spline of three spans (a roof: the spline on the XZ plane from x = -2
+/// to 55, swept 60 along y) imprinted by a wall swept up z over another spline, from (0, 0) to
+/// (52, 15) on XY (solidcore#3563). The wall stops inside the roof, so the imprint places one
+/// edge inside the face, from (0, 0) to (52, 15) seen from above, and cuts no face: [`imprint`]'s
+/// flag (a face cut) is false, [`imprint_edges`]'s (anything placed) true, and the body has one
+/// face, its four edges and the new one, its four corners and the new edge's two ends. The other
+/// way round the roof crosses the wall from end to end and cuts it in two.
+#[test]
+fn an_imprint_that_places_an_edge_inside_a_face_cuts_none_but_places_it() {
+    all_fixes();
+    let roof = || {
+        let side = c1_spline(
+            &[[-2.0, 15.0], [15.0, 3.0], [35.0, 17.0], [55.0, 5.0]],
+            |q| [q[0], -30.0, q[1]],
+        );
+        extrude(
+            &[side],
+            [0.0, 1.0, 0.0],
+            60.0,
+            0.0,
+            DraftCorner::default(),
+            false,
+        )
+        .unwrap()
+    };
+    let wall = || {
+        let top = c1_spline(&[[0.0, 0.0], [9.5, 12.0], [30.5, 7.0], [52.0, 15.0]], |q| {
+            [q[0], q[1], -1.0]
+        });
+        extrude(
+            &[top],
+            [0.0, 0.0, 1.0],
+            21.0,
+            0.0,
+            DraftCorner::default(),
+            false,
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        roof().counts().unwrap(),
+        [1, 4, 4],
+        "one face over the three spans"
+    );
+    let (r, cut) = imprint(roof(), wall()).unwrap();
+    assert!(!cut, "no face is cut");
+    assert_eq!(r.counts().unwrap(), [1, 5, 6]);
+    let (r, placed) = imprint_edges(roof(), wall()).unwrap();
+    assert!(placed, "an edge is placed");
+    assert_eq!(r.counts().unwrap(), [1, 5, 6]);
+    let (record, _) = r.to_record().unwrap();
+    for end in [[0.0, 0.0], [52.0, 15.0]] {
+        assert!(
+            record
+                .vertices
+                .iter()
+                .any(|v| (v.point[0] - end[0]).abs() < 1e-6 && (v.point[1] - end[1]).abs() < 1e-6),
+            "a vertex above {end:?}: {:?}",
+            record.vertices.iter().map(|v| v.point).collect::<Vec<_>>()
+        );
+    }
+    let (w, cut) = imprint(wall(), roof()).unwrap();
+    assert!(cut, "the roof cuts the wall");
+    assert_eq!(w.counts().unwrap()[0], 2);
+    assert!(imprint_edges(wall(), roof()).unwrap().1);
 }
 
 /// The kernel rig's case `booleans/<case>`: its entry, and its operand bodies by name, read
@@ -2665,14 +2835,16 @@ fn a_round_notch_a_tolerance_over_a_revolved_cones_seam_is_cut() {
 /// less the r 0.06 notch from z = 999.5 to the top, centred on the r 0.5 circle at the angle
 /// (0.06 + d) / 0.5 from the seam (the half plane y = 0, x > 0), for d = 2e-5 (the issue's
 /// script), turned about +z to d = 1e-5, 0 and -1e-5. The notch's wall dips across the round's
-/// seam by up to 1.2e-4 between where it meets the seam at the round's foot and higher up the
-/// round. Its curve runs within tolerance of the seam from the foot and is kept on the seam
-/// there; that run ends where the curve leaves the seam, 3.5e-5 from it, and the boolean puts
-/// the run's end vertex on the seam. The step after the merge's cleanup that moves a vertex onto
-/// the corner its faces define then moved that vertex 3.5e-5 off the seam, onto the wall's
-/// corner with the round, and the round's seam test refused the result (test 36, "Face Near
-/// missing Seam"). Each turn is one valid solid of 7 faces, 16 edges and 11 vertices (15 edges
-/// and 10 vertices at d = -1e-5).
+/// seam by up to 1.5e-4 between where it meets the seam at the round's foot and higher up the
+/// round. The cut once kept the stretch of that curve within tolerance of the seam on the seam,
+/// as an edge of its own ending at a vertex on the seam where the curve leaves it, 3.5e-5 away.
+/// The step after the merge's cleanup that moves a vertex onto the corner its faces define moved
+/// that vertex 3.5e-5 off the seam, onto the wall's corner with the round, and the round's seam
+/// test refused the result (test 36, "Face Near missing Seam"). The cut is one edge along the
+/// notch's wall from the round's foot to where the wall meets the seam's plane again on the
+/// round, both ends worked by hand. Each turn is one valid solid of 7 faces, 15 edges and 10
+/// vertices (14 edges and 9 vertices at d = -1e-5, where the notch's foot on the cone is on the
+/// seam).
 /// V = the rounded frustum less the notch: the frustum up to where the round meets the cone and
 /// the round's torus above it, by Pappus in closed form, less the integral over z of the area
 /// the notch's disc shares with the profile's circle there (two circles' lens, in closed form),
@@ -2736,10 +2908,10 @@ fn a_round_notch_beside_a_rounded_cone_rims_seam_is_cut() {
     let want = rounded - on_cone - on_round;
     let cone = include_bytes!("data/issue_22814_rounded_cone.smb");
     for (d, counts) in [
-        (2e-5, [7, 16, 11]),
-        (1e-5, [7, 16, 11]),
-        (0.0, [7, 16, 11]),
-        (-1e-5_f64, [7, 15, 10]),
+        (2e-5, [7, 15, 10]),
+        (1e-5, [7, 15, 10]),
+        (0.0, [7, 15, 10]),
+        (-1e-5_f64, [7, 14, 9]),
     ] {
         let notch = read(include_bytes!("data/issue_22814_notch.smb"));
         // the turn about +z that takes the notch's centre from d = 2e-5 to d (`p' = p·A`)
@@ -2756,6 +2928,36 @@ fn a_round_notch_beside_a_rounded_cone_rims_seam_is_cut() {
             .unwrap()
             .unwrap();
         one_valid_solid_of_volume(&cut, counts, want, 1e-9);
+        // the notch's wall (centre `at`, radius r) meets the seam's plane on the round at `x`,
+        // where the round's torus is at height `top[2]`; the cut runs there from the round's foot
+        let at = [c[0] * co - c[1] * s, c[0] * s + c[1] * co];
+        let x = at[0] - (r * r - at[1] * at[1]).sqrt();
+        let foot = [cone_at(zt), 0.0, zt];
+        let top = [x, 0.0, zc + (round * round - (x - rc) * (x - rc)).sqrt()];
+        let (record, order) = cut.to_record().unwrap();
+        let fractions: Vec<f64> = (0..=8).map(|i| f64::from(i) / 8.0).collect();
+        let samples = cut.edge_samples(&order, &fractions).unwrap();
+        let apart = |p: [f64; 3], q: [f64; 3]| {
+            ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt()
+        };
+        let cuts = record
+            .edges
+            .iter()
+            .zip(&samples)
+            .filter(|(edge, points)| {
+                let on_wall = points
+                    .iter()
+                    .all(|p| (det::hypot(p[0] - at[0], p[1] - at[1]) - r).abs() <= edge.tolerance);
+                let tol = |end: usize| record.vertices[edge.vertices[end] as usize].tolerance;
+                let ends = [points[0], points[points.len() - 1]];
+                let joins = |a, b| apart(ends[0], a) <= tol(0) && apart(ends[1], b) <= tol(1);
+                on_wall && (joins(foot, top) || joins(top, foot))
+            })
+            .count();
+        assert_eq!(
+            cuts, 1,
+            "d {d}: edges on the notch's wall from the round's foot to its seam"
+        );
     }
 }
 
@@ -6003,6 +6205,243 @@ fn curved_pockets_touching_along_a_vertical_spline_edge_cut_after_round_trip() {
     assert!(near(got, want), "volume {got} vs closed form {want}");
 }
 
+/// #10564's bracket, an L section extruded 69 along y (floor x in [0, 86], z in [0, 10]; wall
+/// x in [0, 10], z in [0, 45]; volume 1210 * 69), and a rib, the section through `corners`
+/// (x, z) extruded 10 from y = 45, with the section's area by the shoelace formula.
+fn bracket_and_rib(corners: &[[f64; 2]]) -> (Body, Body, f64) {
+    let section = |y: f64, corners: &[[f64; 2]]| -> Vec<Curve> {
+        (0..corners.len())
+            .map(|i| {
+                let [a, b] = [corners[i], corners[(i + 1) % corners.len()]];
+                Curve::Line {
+                    start: [a[0], y, a[1]],
+                    end: [b[0], y, b[1]],
+                }
+            })
+            .collect()
+    };
+    let solid = |curves: &[Curve], length: f64| {
+        extrude(
+            curves,
+            [0.0, 1.0, 0.0],
+            length,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap()
+    };
+    let bracket = solid(
+        &section(
+            0.0,
+            &[
+                [0.0, 0.0],
+                [86.0, 0.0],
+                [86.0, 10.0],
+                [10.0, 10.0],
+                [10.0, 45.0],
+                [0.0, 45.0],
+            ],
+        ),
+        69.0,
+    );
+    let rib = solid(&section(45.0, corners), 10.0);
+    let area = (0..corners.len())
+        .map(|i| {
+            let [a, b] = [corners[i], corners[(i + 1) % corners.len()]];
+            a[0] * b[1] - b[0] * a[1]
+        })
+        .sum::<f64>()
+        / 2.0;
+    assert!(
+        near(volume(&bracket), 1210.0 * 69.0),
+        "{}",
+        volume(&bracket)
+    );
+    assert!(near(volume(&rib), 10.0 * area.abs()), "{}", volume(&rib));
+    (bracket, rib, 10.0 * area.abs())
+}
+
+/// The sliver notch of #10564's rib sketches: how far apart its two edges are at their far ends.
+const NOTCH: f64 = 0.0007;
+
+/// `boolean` of #10564's bracket and a rib, checked: one valid solid of volume `want`.
+fn bracket_rib_boolean(corners: &[[f64; 2]], op: BooleanOp, want: impl Fn(f64) -> f64) -> Body {
+    let (bracket, rib, rib_volume) = bracket_and_rib(corners);
+    let r = boolean(bracket, rib, op).unwrap().unwrap();
+    let report = r.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert_eq!(r.solid_count().unwrap(), 1);
+    let want = want(rib_volume);
+    assert!(near(volume(&r), want), "volume {} vs {want}", volume(&r));
+    r
+}
+
+/// #10564: a rib joined to a bracket, lying on its floor, filling x in [7.5, 10] inside its
+/// wall, with a sketch's sliver notch: the slab's top z = 20 - d and the gusset's underside from
+/// (10, 20 - d) to (35, 20), d = 0.0007, meet at a tip on the wall face x = 10. The line where
+/// the rib's sides y = 45 and y = 55 cross the wall face runs through the tip. There the two
+/// edges leave a hair apart, and the vertex sector, whose "too small to be inside" rule took the
+/// unsigned angle between them, read the turn round the tip, all of it the rib's, as the sliver:
+/// outside from both directions. The line was dropped, the wall face was not split, and the union
+/// deleted the bracket ("the union deleted face .. and the solid it bounded merged into the
+/// outside"). It is one valid solid of 1210 * 69 + 10 * (1160 - 63.5 d) - 875: the rib's section
+/// 87.5 + 76 (10 - d) + 12.5 (25 + d), less its part inside the wall, 2.5 * 35 * 10.
+#[test]
+fn a_rib_whose_sketch_notch_ends_on_the_bracket_wall_joins_it() {
+    all_fixes();
+    let d = NOTCH;
+    let rib = [
+        [7.5, 10.0],
+        [86.0, 10.0],
+        [86.0, 20.0 - d],
+        [10.0, 20.0 - d],
+        [35.0, 20.0],
+        [10.0, 45.0],
+        [7.5, 45.0],
+    ];
+    let r = bracket_rib_boolean(&rib, BooleanOp::Union, |v| {
+        assert!(near(v, 10.0 * (1160.0 - 63.5 * d)), "{v}");
+        1210.0 * 69.0 + v - 875.0
+    });
+    // faces: the two ends, x = 0, z = 0, x = 86 (the plate's and the rib's ends one face), the
+    // floor and the wall's inner face each side of the rib (4), the wall's top, the rib's slab
+    // top, notch underside and gusset, and each rib side as two faces (slab and gusset), which
+    // meet only at the notch's tip: 17; V - E + F = 2
+    assert_eq!(r.counts().unwrap(), [17, 39, 24]);
+}
+
+/// #10564's rib with its gusset reaching z = 60, above the wall: the wall's top edge crosses the
+/// rib's sides above the notch's tip, so the line through the tip ends on that edge, not at a
+/// vertex of the rib. One valid solid of 1210 * 69 + 10 * (1385 - 63.5 d) - 875.
+#[test]
+fn a_tall_rib_whose_sketch_notch_ends_on_the_bracket_wall_joins_it() {
+    all_fixes();
+    let d = NOTCH;
+    let rib = [
+        [7.5, 10.0],
+        [86.0, 10.0],
+        [86.0, 20.0 - d],
+        [10.0, 20.0 - d],
+        [35.0, 20.0],
+        [10.0, 60.0],
+        [7.5, 60.0],
+    ];
+    let r = bracket_rib_boolean(&rib, BooleanOp::Union, |v| {
+        assert!(near(v, 10.0 * (1385.0 - 63.5 * d)), "{v}");
+        1210.0 * 69.0 + v - 875.0
+    });
+    // V - E + F = 2
+    assert_eq!(r.counts().unwrap(), [19, 47, 30]);
+}
+
+/// #10564's rib with two sliver notches whose tips lie on the wall face, at z = 20 - d and
+/// 30 - d, so a stretch of the line through them runs between two tips. Its union, difference
+/// and intersection with the bracket are the solids they are: the rib's part inside the wall is
+/// 2.5 * 35 * 10 = 875 whatever the notches, so union 1210 * 69 + rib - 875, difference
+/// 1210 * 69 - 875 and intersection 875.
+#[test]
+fn a_rib_with_two_sketch_notches_on_the_bracket_wall_combines_with_it() {
+    all_fixes();
+    let d = NOTCH;
+    let rib = [
+        [7.5, 10.0],
+        [86.0, 10.0],
+        [86.0, 20.0 - d],
+        [10.0, 20.0 - d],
+        [35.0, 20.0],
+        [35.0, 30.0 - d],
+        [10.0, 30.0 - d],
+        [35.0, 30.0],
+        [10.0, 45.0],
+        [7.5, 45.0],
+    ];
+    // each V - E + F = 2; the difference and the intersection hold no edge of the notches' tips
+    // on the wall: the intersection is the box [7.5, 10] x [45, 55] x [10, 45]
+    let union = bracket_rib_boolean(&rib, BooleanOp::Union, |v| 1210.0 * 69.0 + v - 875.0);
+    assert_eq!(union.counts().unwrap(), [22, 50, 30]);
+    let difference = bracket_rib_boolean(&rib, BooleanOp::Subtract, |_| 1210.0 * 69.0 - 875.0);
+    assert_eq!(difference.counts().unwrap(), [12, 30, 20]);
+    let intersection = bracket_rib_boolean(&rib, BooleanOp::Intersect, |_| 875.0);
+    assert_eq!(intersection.counts().unwrap(), [6, 12, 8]);
+}
+
+/// #15449: a wall [0, 1] x [0, 10] x [0, 10] and a floor plate [1, 11] x [0, 10] x [-1, 0],
+/// joined into one body that touches itself along the line x = 1, z = 0 only, in two shells. A
+/// record round trip (SolidCraft's body between features) gives each shell vertices of its own,
+/// so the line comes back as two copies with two vertices at each end, the form the reporter's
+/// imported housing had. A block [0, 1] x [0, 10] x [-5, 0] joined under the wall fills the notch
+/// between the wall and the plate, coinciding with the wall's underside and the plate's side. The
+/// union related the block's edge along the line to one copy only, its faces flooded across the
+/// other copy, and it was refused: "the union deleted face .. and the solid it bounded merged
+/// into the outside". With the copies' end vertices glued first and then the copies (WR-754), it
+/// is one valid closed solid of 100 + 100 + 50 = 250: a prism along y over an 8-sided section, 10
+/// faces, 24 edges and 16 vertices.
+#[test]
+fn a_join_filling_a_notch_beside_a_self_touch_line_with_split_ends_is_one_solid() {
+    all_fixes();
+    let wall = make_box([0.0, 0.0, 0.0], [1.0, 10.0, 10.0]).unwrap();
+    let floor = make_box([1.0, 0.0, -1.0], [10.0, 10.0, 1.0]).unwrap();
+    let housing = boolean(wall, floor, BooleanOp::Union).unwrap().unwrap();
+    let (rec, _) = housing.to_record().unwrap();
+    // the round trip's form: two copies of the line, and two vertices at each of its ends
+    let at = |q: [f64; 3]| rec.vertices.iter().filter(|v| v.point == q).count();
+    assert_eq!(at([1.0, 0.0, 0.0]), 2);
+    assert_eq!(at([1.0, 10.0, 0.0]), 2);
+    let on_line = |p: [f64; 3]| p[0] == 1.0 && p[2] == 0.0;
+    let copies = rec
+        .edges
+        .iter()
+        .filter(|e| {
+            let [a, b] = e.vertices;
+            a != b
+                && on_line(rec.vertices[a as usize].point)
+                && on_line(rec.vertices[b as usize].point)
+        })
+        .count();
+    assert_eq!(copies, 2);
+    let housing = Body::from_record(&rec, true).unwrap().0;
+    assert!(near(volume(&housing), 200.0), "{}", volume(&housing));
+    let block = make_box([0.0, 0.0, -5.0], [1.0, 10.0, 5.0]).unwrap();
+    let r = boolean(housing, block, BooleanOp::Union).unwrap().unwrap();
+    let report = r.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert_eq!(r.solid_count().unwrap(), 1);
+    assert!(near(volume(&r), 250.0), "{}", volume(&r));
+    // the section along y, (0, -5) (1, -5) (1, -1) (11, -1) (11, 0) (1, 0) (1, 10) (0, 10): 8 sides
+    // and 2 ends; the wall's and the block's faces x = 0 one face
+    assert_eq!(r.counts().unwrap(), [10, 24, 16]);
+}
+
+/// #15449's vertex glue only joins the ends of two copies of a line: two unit cubes touching at
+/// the corner (1, 1, 1) come back from a record round trip with a vertex each at that point, and
+/// no copy of a line joins them, so a union with a box [0, 1] x [0, 1] x [-1, 0] under the first
+/// cube keeps both. The result is the 1 x 1 x 2 block of the first cube and the box (6 faces,
+/// 12 edges, 8 vertices) and the second cube (6, 12, 8), still touching at the one point
+/// through two vertices: 12 faces, 24 edges, 16 vertices (15 had the corner been glued),
+/// volume 3.
+#[test]
+fn coincident_vertices_of_bodies_touching_at_a_point_are_not_glued() {
+    all_fixes();
+    let a = make_box([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
+    let b = make_box([1.0, 1.0, 1.0], [1.0, 1.0, 1.0]).unwrap();
+    let pair = boolean(a, b, BooleanOp::Union).unwrap().unwrap();
+    let (rec, _) = pair.to_record().unwrap();
+    let corner = rec
+        .vertices
+        .iter()
+        .filter(|v| v.point == [1.0, 1.0, 1.0])
+        .count();
+    assert_eq!(corner, 2, "the round trip writes the touching corner twice");
+    let pair = Body::from_record(&rec, true).unwrap().0;
+    let under = make_box([0.0, 0.0, -1.0], [1.0, 1.0, 1.0]).unwrap();
+    let r = boolean(pair, under, BooleanOp::Union).unwrap().unwrap();
+    let report = r.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert!(near(volume(&r), 3.0), "{}", volume(&r));
+    assert_eq!(r.counts().unwrap(), [12, 24, 16]);
+}
+
 #[test]
 fn union_all_mixed_touching_and_apart_preserves_volume_solids_and_validity() {
     let mut bodies = vec![
@@ -7448,6 +7887,435 @@ fn countersinks_far_from_the_origin_bisect_as_few_trims_for_each_later_hole() {
     assert_eq!(plate.check(CheckLevel::All).unwrap().failures, 0);
 }
 
+/// How [`far_cuts`] moves its operands far from the origin (#22596).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FarWay {
+    /// As the boolean moves them itself: to the origin and back in its temporary scope.
+    Boolean,
+    /// As the boolean moved them before #22596: the operands to the origin and the result back
+    /// by the public rigid move (`transform_with_notifications`), which proves every trim on
+    /// both moves, around a boolean at the origin, which does not move them again.
+    ProvedMoves,
+}
+
+/// One edge of [`Bits`]: its tolerance, interval, curve and its uses' UV trims.
+type EdgeBits = (u64, [u64; 2], Option<u128>, Vec<Option<u128>>);
+
+/// The geometry of a kernel B-rep bit for bit, by entity: each vertex's point and tolerance;
+/// each edge's tolerance, interval, curve and its uses' UV trims; each face's surface (curves
+/// and surfaces by their content digests; one without a digest, such as a blend's surface, by
+/// [`sampled`] instead, so that it counts as kept only where it evaluates alike bit for bit).
+#[derive(Default)]
+struct Bits {
+    vertices: std::collections::BTreeMap<String, ([u64; 3], u64)>,
+    edges: std::collections::BTreeMap<String, EdgeBits>,
+    faces: std::collections::BTreeMap<String, Option<u128>>,
+    /// Each vertex's point and each edge's end points, for [`far_cuts`]'s untouched check.
+    points: std::collections::BTreeMap<String, [f64; 3]>,
+    edge_ends: std::collections::BTreeMap<String, [String; 2]>,
+    /// The curves, trims and surfaces without a digest, given by [`sampled`].
+    sampled: usize,
+}
+
+/// A stand-in digest for geometry without a content digest: the bits of `points`, each an
+/// evaluation of it, hashed, with the top bit set (no content digest is compared with it, as
+/// each kind of geometry takes one or the other alike in the runs compared).
+fn sampled(points: &[[f64; 3]]) -> u128 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for p in points {
+        for c in p {
+            c.to_bits().hash(&mut h);
+        }
+    }
+    u128::from(h.finish()) | (1 << 127)
+}
+
+/// `n + 1` even parameters of `[lo, hi]`.
+fn even_params(lo: f64, hi: f64, n: u32) -> impl Iterator<Item = f64> {
+    (0..=n).map(move |i| lo + (hi - lo) * f64::from(i) / f64::from(n))
+}
+
+fn bits_of(k: &solidcore::Kernel, b: &solidcore::topology::Brep) -> Bits {
+    use solidcore::curve::curve::Curve as KCurve;
+    let mut out = Bits::default();
+    let xyz = |p: solidcore::Point3| [p.x, p.y, p.z];
+    // (each face's UV points: its uses' trims evaluated at their edges' even parameters, for
+    // [`sampled`] of a surface without a digest)
+    let mut face_uv: std::collections::BTreeMap<String, Vec<solidcore::Point2>> =
+        std::collections::BTreeMap::new();
+    for (id, v) in b.vertices().iter() {
+        let p = v.point;
+        out.vertices.insert(
+            format!("{id:?}"),
+            (
+                [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()],
+                v.tolerance.to_bits(),
+            ),
+        );
+        out.points.insert(format!("{id:?}"), [p.x, p.y, p.z]);
+    }
+    for (id, e) in b.edges().iter() {
+        let (lo, hi) = (e.interval.min(), e.interval.max());
+        let mut digest = |c: &KCurve| {
+            c.content_id().or_else(|| {
+                out.sampled += 1;
+                let points: Vec<[f64; 3]> = even_params(lo, hi, 16)
+                    .map(|t| xyz(c.evaluate_point(k, t).unwrap()))
+                    .collect();
+                Some(sampled(&points))
+            })
+        };
+        let mut trims = Vec::new();
+        for &eu in &e.edgeuses {
+            let trim = b.edgeuse(eu).unwrap().uv_trim_curve.as_ref();
+            trims.push(trim.and_then(&mut digest));
+            if let (Some(trim), Some(f)) =
+                (trim, solidcore::topology::edgeuse::p1::face(b, eu).unwrap())
+            {
+                face_uv
+                    .entry(format!("{f:?}"))
+                    .or_default()
+                    .extend(even_params(lo, hi, 16).map(|t| {
+                        let uv = trim.evaluate_point(k, t).unwrap();
+                        solidcore::Point2::new(uv.x, uv.y)
+                    }));
+            }
+        }
+        let curve = e.curve.as_ref().and_then(&mut digest);
+        out.edges.insert(
+            format!("{id:?}"),
+            (
+                e.tolerance.to_bits(),
+                [lo.to_bits(), hi.to_bits()],
+                curve,
+                trims,
+            ),
+        );
+        out.edge_ends.insert(
+            format!("{id:?}"),
+            [
+                format!("{:?}", e.vertices[0]),
+                format!("{:?}", e.vertices[1]),
+            ],
+        );
+    }
+    for (id, f) in b.faces().iter() {
+        let id = format!("{id:?}");
+        let digest = f.surface.as_ref().and_then(|s| {
+            s.content_id().or_else(|| {
+                out.sampled += 1;
+                let points: Vec<[f64; 3]> = face_uv
+                    .get(&id)
+                    .map_or(&[][..], Vec::as_slice)
+                    .iter()
+                    .map(|&uv| xyz(s.evaluate_point(k, uv).unwrap()))
+                    .collect();
+                Some(sampled(&points))
+            })
+        });
+        out.faces.insert(id, digest);
+    }
+    out
+}
+
+/// Of the entities in both `a` and `b`, how many are bit for bit the same, per kind (vertices,
+/// edges, faces).
+fn bits_kept(a: &Bits, b: &Bits) -> [usize; 3] {
+    fn kept<V: PartialEq>(
+        a: &std::collections::BTreeMap<String, V>,
+        b: &std::collections::BTreeMap<String, V>,
+    ) -> usize {
+        a.iter().filter(|(k, v)| b.get(*k) == Some(*v)).count()
+    }
+    [
+        kept(&a.vertices, &b.vertices),
+        kept(&a.edges, &b.edges),
+        kept(&a.faces, &b.faces),
+    ]
+}
+
+/// The run of [`far_cuts`]: the moved trims proved for each step's cuts, the B-rep's bits after
+/// each step, and the body after the last.
+struct FarRun {
+    proved: Vec<u64>,
+    bits: Vec<Bits>,
+    plate: Body,
+}
+
+/// `steps` cut one by one from `plate` (each step's tools in order) by `way`, with the kernel's
+/// memos off, so no bound is read back.
+fn far_cuts(plate: &Body, steps: &[Vec<Body>], way: FarWay) -> FarRun {
+    let mut k = solidcore::Kernel {
+        fixes: solidcore::kernel::UpstreamFixes::all(),
+        memoize_curve_caches: false,
+        ..solidcore::Kernel::default()
+    };
+    let held = |k: &mut solidcore::Kernel, b: &Body| {
+        let record = b.to_record().unwrap().0;
+        solidcore_convert::brep::to_kernel(k, &record, true)
+            .unwrap()
+            .0
+    };
+    let mut brep = held(&mut k, plate);
+    let mut proved = Vec::new();
+    let mut bits = vec![bits_of(&k, &brep)];
+    for step in steps {
+        k.work_counters.reset();
+        for tool in step {
+            let tool = held(&mut k, tool);
+            brep = match way {
+                FarWay::Boolean => {
+                    solidcore::boolean::api_brep::boolean_difference(&mut k, brep, tool).unwrap()
+                }
+                FarWay::ProvedMoves => {
+                    let mut tool = tool;
+                    let shift = solidcore::boolean::merge::p1::temporary_brep_transform(
+                        &k, &k, &brep, &tool,
+                    )
+                    .unwrap();
+                    let scope = shift
+                        .apply(&mut brep, &mut tool, |b, _, p, s, st| {
+                            solidcore::topology::brep::p5::transform_with_notifications(
+                                &mut k, b, p, s, st, None,
+                            )
+                        })
+                        .unwrap();
+                    let mut cut =
+                        solidcore::boolean::api_brep::boolean_difference(&mut k, brep, tool)
+                            .unwrap();
+                    scope
+                        .restore(Some(&mut cut), None, |b, _, p, s, st| {
+                            solidcore::topology::brep::p5::transform_with_notifications(
+                                &mut k, b, p, s, st, None,
+                            )
+                        })
+                        .unwrap();
+                    cut
+                }
+            };
+        }
+        proved.push(k.work_counters.moved_trims_proved());
+        bits.push(bits_of(&k, &brep));
+    }
+    let (record, _) = solidcore_convert::brep::to_record(&mut k, &mut brep).unwrap();
+    FarRun {
+        proved,
+        bits,
+        plate: Body::from_record(&record, false).unwrap().0,
+    }
+}
+
+/// The plate's edges' tolerances, sorted, bit for bit.
+fn sorted_tolerances(run: &FarRun) -> Vec<f64> {
+    let mut t: Vec<f64> = run
+        .bits
+        .last()
+        .unwrap()
+        .edges
+        .values()
+        .map(|e| f64::from_bits(e.0))
+        .collect();
+    t.sort_by(f64::total_cmp);
+    t
+}
+
+/// The vertices and edges of `before` farther than `clear` (in x and y) from `at` that are still
+/// in `after` and not bit for bit the same there, as `(vertices, edges)`.
+fn untouched_changed(before: &Bits, after: &Bits, at: [f64; 2], clear: f64) -> (usize, usize) {
+    let away = |v: &String| {
+        before.points.get(v).is_some_and(|p| {
+            let (dx, dy) = (p[0] - at[0], p[1] - at[1]);
+            dx * dx + dy * dy > clear * clear
+        })
+    };
+    let vertices = before
+        .vertices
+        .iter()
+        .filter(|(v, bits)| away(v) && after.vertices.get(*v).is_some_and(|a| a != *bits))
+        .count();
+    let edges = before
+        .edges
+        .iter()
+        .filter(|(e, bits)| {
+            before.edge_ends[*e].iter().all(away) && after.edges.get(*e).is_some_and(|a| a != *bits)
+        })
+        .count();
+    (vertices, edges)
+}
+
+/// What [`far_cuts`] checks of a run far from the origin by the boolean (`far`), against the
+/// same cuts at the origin (`origin`, where nothing moves) and far from it as before #22596
+/// (`proved`), with `holes` the axis of each step's cuts in x and y relative to the plate and
+/// `clear` the radius past which each step's cuts change nothing:
+///
+/// - each step proves trims (`moved_trims_proved`), none at the origin; with `steady` (steps
+///   that each cut the same), no later step more than the first;
+/// - each step leaves the vertices and edges away from its cuts bit for bit as they were
+///   (point, tolerance, interval, curve, trims), and keeps as many vertices, edges and faces
+///   bit for bit as at the origin, where nothing moves;
+/// - the plate has the topology of the origin's and of the proved moves' plate, the same
+///   volume, checks valid, and its edges' tolerances are those the proved moves give, bit for
+///   bit (the moves the boolean no longer proves change no tolerance decision).
+fn far_from_the_origin_as_at_it(
+    far: &FarRun,
+    origin: &FarRun,
+    proved: &FarRun,
+    x0: f64,
+    holes: &[[f64; 2]],
+    clear: &[f64],
+    steady: bool,
+) {
+    assert!(origin.proved.iter().all(|&n| n == 0), "{:?}", origin.proved);
+    eprintln!(
+        "moved trims proved per step at x = {x0}: {:?}, before #22596 {:?}",
+        far.proved, proved.proved
+    );
+    assert!(far.proved.iter().all(|&n| n > 0), "{:?}", far.proved);
+    assert!(
+        !steady || far.proved.iter().all(|&n| n <= far.proved[0]),
+        "moved trims proved per step: {:?}",
+        far.proved
+    );
+    for (i, hole) in holes.iter().enumerate() {
+        let at = [x0 + hole[0], hole[1]];
+        let clear = clear[i];
+        let changed = untouched_changed(&far.bits[i], &far.bits[i + 1], at, clear);
+        let kept_far = bits_kept(&far.bits[i], &far.bits[i + 1]);
+        let kept_origin = bits_kept(&origin.bits[i], &origin.bits[i + 1]);
+        let kept_proved = bits_kept(&proved.bits[i], &proved.bits[i + 1]);
+        let changed_proved = untouched_changed(&proved.bits[i], &proved.bits[i + 1], at, clear);
+        eprintln!(
+            "step {i}: kept (vertices, edges, faces) far {kept_far:?}, at the origin \
+             {kept_origin:?}, before #22596 {kept_proved:?}; changed away from the cut far \
+             {changed:?}, before #22596 {changed_proved:?}; without a digest {}",
+            far.bits[i + 1].sampled
+        );
+        assert_eq!(changed, (0, 0), "step {i}: changed away from its cut");
+        assert_eq!(kept_far, kept_origin, "step {i}: kept bit for bit");
+    }
+    let counts = |r: &FarRun| {
+        let b = r.bits.last().unwrap();
+        [b.vertices.len(), b.edges.len(), b.faces.len()]
+    };
+    assert_eq!(counts(far), counts(origin));
+    assert_eq!(counts(far), counts(proved));
+    assert!(
+        near(volume(&far.plate), volume(&proved.plate)),
+        "{} {}",
+        volume(&far.plate),
+        volume(&proved.plate)
+    );
+    assert!(
+        near(volume(&far.plate), volume(&origin.plate)),
+        "{} {}",
+        volume(&far.plate),
+        volume(&origin.plate)
+    );
+    for r in [far, origin, proved] {
+        assert_eq!(r.plate.solid_count().unwrap(), 1);
+        assert_eq!(r.plate.check(CheckLevel::All).unwrap().failures, 0);
+    }
+    let (t_far, t_proved) = (sorted_tolerances(far), sorted_tolerances(proved));
+    eprintln!(
+        "edge tolerances at x = {x0}: {t_far:?}, before #22596 {t_proved:?}, at the origin {:?}",
+        sorted_tolerances(origin)
+    );
+    assert_eq!(
+        t_far.iter().map(|t| t.to_bits()).collect::<Vec<_>>(),
+        t_proved.iter().map(|t| t.to_bits()).collect::<Vec<_>>(),
+        "edge tolerances far from the origin, and as the proved moves give them"
+    );
+}
+
+/// #22596: countersinks cut one by one into a plate far from the origin, with the kernel's
+/// memos off, so no bound is read back. Each boolean there moves both operands to the origin
+/// and back (the temporary shift), and each of the two moves proved every trim of the plate
+/// again (`cover_moved_trims`), the rims of every earlier hole too, and rounded them: each
+/// hole cost more than the one before. The move back now sets what the cut did not change back
+/// as it was, bit for bit, and proves only the trims of the edges the cut changed or made: a
+/// later hole's cuts prove no more trims than the first hole's (`moved_trims_proved`), the
+/// rims of the earlier holes stay bit for bit as they were, and the plate is the one the
+/// proved moves of before give, to its edges' tolerances ([`far_from_the_origin_as_at_it`]).
+/// At the origin no move runs, and none is proved. One countersink is the bore,
+/// `pi 3.5^2 9`, and the cone's flare past it, `50 pi / 3`
+/// (`countersinks_far_from_the_origin_bisect_as_few_trims_for_each_later_hole`).
+#[test]
+fn countersinks_far_from_the_origin_prove_only_the_trims_each_cut_makes() {
+    all_fixes();
+    let holes: Vec<[f64; 2]> = (0..6)
+        .map(|i| {
+            let x = 20.0 + 22.0 * f64::from(i);
+            [x, if i % 2 == 0 { 30.0 } else { 80.0 }]
+        })
+        .collect();
+    let run = |x0: f64, way: FarWay| {
+        let steps: Vec<Vec<Body>> = holes
+            .iter()
+            .map(|&[x, y]| {
+                vec![
+                    solidcore_ops::make_cylinder([x0 + x, y, -1.0], 3.5, 11.0).unwrap(),
+                    make_cone([x0 + x, y, 4.0], 0.5, 6.5, 6.0).unwrap(),
+                ]
+            })
+            .collect();
+        let plate = make_box([x0, 0.0, 0.0], [150.0, 110.0, 9.0]).unwrap();
+        far_cuts(&plate, &steps, way)
+    };
+    let x0 = 3600.0;
+    let far = run(x0, FarWay::Boolean);
+    let origin = run(0.0, FarWay::Boolean);
+    let proved = run(x0, FarWay::ProvedMoves);
+    far_from_the_origin_as_at_it(&far, &origin, &proved, x0, &holes, &[10.0; 6], true);
+
+    let hole = PI * 3.5 * 3.5 * 9.0 + 50.0 * PI / 3.0;
+    let want = 150.0 * 110.0 * 9.0 - 6.0 * hole;
+    assert!(
+        near(volume(&far.plate), want),
+        "{} {want}",
+        volume(&far.plate)
+    );
+}
+
+/// #22596: cuts far from the origin into a plate with a rounded corner, whose round's face
+/// (a blend's, which keeps its definition) the move back cannot set back, so each move proves
+/// its trims as before: the move away too. The cuts graze what is there. A pocket; a block
+/// whose side stands `4e-6` past the pocket's wall (within the edge tolerance `1e-5`, so the
+/// boolean takes the two as one); a bore through the round; a countersink away from all of
+/// them. The run far from the origin keeps what each cut does not reach bit for bit, as at the
+/// origin (the proved moves of before rounded edges of the round far from each cut), and gives
+/// the plate the proved moves of before give, to the edges' tolerances bit for bit, and the
+/// origin's topology and volume ([`far_from_the_origin_as_at_it`]).
+#[test]
+fn cuts_grazing_a_rounded_plate_far_from_the_origin_decide_as_the_proved_moves() {
+    all_fixes();
+    // (each step's cut, relative to the plate's corner, and where it lies in x and y)
+    let cuts = |x0: f64| -> Vec<Vec<Body>> {
+        vec![
+            vec![make_box([x0 + 40.0, 30.0, 5.0], [40.0, 30.0, 10.0]).unwrap()],
+            vec![make_box([x0 + 80.0 + 4e-6, 35.0, 6.0], [20.0, 20.0, 10.0]).unwrap()],
+            vec![solidcore_ops::make_cylinder([x0 + 4.0, 4.0, -1.0], 2.5, 12.0).unwrap()],
+            vec![
+                solidcore_ops::make_cylinder([x0 + 120.0, 90.0, -1.0], 3.5, 11.0).unwrap(),
+                make_cone([x0 + 120.0, 90.0, 4.0], 0.5, 6.5, 6.0).unwrap(),
+            ],
+        ]
+    };
+    let holes = [[60.0, 45.0], [90.0, 45.0], [4.0, 4.0], [120.0, 90.0]];
+    let clear = [30.0, 25.0, 12.0, 10.0];
+    let run = |x0: f64, way: FarWay| {
+        let plate = make_box([x0, 0.0, 0.0], [150.0, 110.0, 9.0]).unwrap();
+        let edge = common::edge_at(&plate, [x0, 0.0, 4.5]);
+        blend(&plate, Blend::Round, &[edge], &[8.0], &[], Corners::Filled).unwrap();
+        far_cuts(&plate, &cuts(x0), way)
+    };
+    let x0 = 3600.0;
+    let far = run(x0, FarWay::Boolean);
+    let origin = run(0.0, FarWay::Boolean);
+    let proved = run(x0, FarWay::ProvedMoves);
+    far_from_the_origin_as_at_it(&far, &origin, &proved, x0, &holes, &clear, false);
+}
+
 /// The volume a round notch of radius `r` takes out of a torus of ring radius `ring` and tube
 /// radius `tube`: the notch's axis is parallel to the torus's and passes through its outer
 /// equator, and the notch is cut from the equator's plane to one side, deeper than the tube. At
@@ -7897,4 +8765,661 @@ fn the_size_rule_leaves_a_part_of_normal_size_at_the_default_tolerance() {
     let (record, _) = b.to_record().unwrap();
     assert_eq!(record.tolerance, 2e-5);
     assert!(((b.volume(1e-10).unwrap()) - s * s * h).abs() <= 1e-12);
+}
+
+/// #24636: a concave-neck rod and its coaxial washer share the bore and a cap.
+/// The washer touches the rod only at z=-2.5, so volumes add. Green's theorem
+/// gives the outline area: each line contributes cross(a,b)/2; each circular
+/// arc contributes (cross(center,b-a) + radius²*sweep)/2.
+#[test]
+#[allow(clippy::disallowed_methods)] // analytic construction and area in a test
+fn a_turned_concave_neck_rod_joins_its_bored_ring() {
+    all_fixes();
+    let v = |x, y| Vec2 { x, y };
+    let cross = |a: Vec2, b: Vec2| a.x * b.y - a.y * b.x;
+    let mut counts = Vec::new();
+    for degrees in [5.0_f64, 30.0] {
+        let t = (degrees - 5.0).to_radians();
+        let at = |x: f64, y: f64| {
+            v(
+                (35.0 + (x - 35.0) * det::cos(t) - y * det::sin(t))
+                    .mul_add(1e6, 0.0)
+                    .round()
+                    / 1e6,
+                ((x - 35.0) * det::sin(t) + y * det::cos(t))
+                    .mul_add(1e6, 0.0)
+                    .round()
+                    / 1e6,
+            )
+        };
+        let a = at(30.954185, -4.430732);
+        let b = at(30.246262, 3.660871);
+        let c = at(26.015459, 1.344574);
+        let d = at(-0.051804, -0.936016);
+        let e = at(0.318175, -5.164886);
+        let f = at(26.385437, -2.884296);
+        // The arc through a, m and b, from the kernel's three-point circle.
+        let arc = |a: Vec2, m: Vec2, b: Vec2| {
+            let p = |q: Vec2| solidcore::geom::vector3d::Vec3::new(q.x, q.y, 0.0);
+            let circle =
+                solidcore::geom::geom_utility::p1::circle_from_3_points(p(a), p(m), p(b), 2, false)
+                    .unwrap();
+            let (x, y) = (circle.x_axis, circle.y_axis);
+            let turn = if x.x * y.y - x.y * y.x > 0.0 {
+                1.0
+            } else {
+                -1.0
+            };
+            let center = v(circle.center.x, circle.center.y);
+            let radius = circle.radius;
+            let start = det::atan2(x.y, x.x);
+            let sweep = turn * (circle.domain.max() - circle.domain.min()).to_radians();
+            let area = (cross(center, v(b.x - a.x, b.y - a.y)) + radius * radius * sweep) / 2.0;
+            (
+                Seg2::Arc {
+                    center,
+                    radius,
+                    start,
+                    sweep,
+                },
+                area,
+            )
+        };
+        let (ab, sab) = arc(a, at(40.977168, 0.522934), b);
+        let (bc, sbc) = arc(b, at(28.373866, 2.058865), c);
+        let (fa, sfa) = arc(f, at(28.83205, -3.178202), a);
+        // The neck arcs' centers, where their faces' axes must be.
+        let necks: Vec<Vec2> = [&bc, &fa]
+            .iter()
+            .filter_map(|seg| match seg {
+                Seg2::Arc { center, .. } => Some(*center),
+                _ => None,
+            })
+            .collect();
+        let area = sab + sbc + sfa + (cross(c, d) + cross(d, e) + cross(e, f)) / 2.0;
+        let center = v(35.0, 0.0);
+        let rod = Region2 {
+            outer: Loop2 {
+                segs: vec![
+                    ab,
+                    bc,
+                    Seg2::Line { a: c, b: d },
+                    Seg2::Line { a: d, b: e },
+                    Seg2::Line { a: e, b: f },
+                    fa,
+                ],
+            },
+            holes: vec![Loop2::circle(center, 4.0)],
+        };
+        let ring = Region2 {
+            outer: Loop2::circle(center, 6.0),
+            holes: vec![Loop2::circle(center, 4.0)],
+        };
+        let rod = extrude_planar_regions(&Plane::XY, &[rod], -2.5, 2.5).unwrap();
+        let ring = extrude_planar_regions(&Plane::XY, &[ring], -3.175, -2.5).unwrap();
+        let joined = boolean(round_tripped(&rod), round_tripped(&ring), BooleanOp::Union)
+            .unwrap_or_else(|e| panic!("{degrees} degrees: {e:?}"))
+            .unwrap();
+        let report = joined.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{degrees} degrees: {}", report.text);
+        assert!(joined.is_manifold_solid().unwrap());
+        assert_eq!(joined.solid_count().unwrap(), 1);
+        let want = 5.0 * (area - 16.0 * PI) + 0.675 * 20.0 * PI;
+        let got = volume(&joined);
+        assert!(
+            (got - want).abs() < 1e-7 * want,
+            "{degrees} degrees: {got} vs {want}"
+        );
+        // Every vertex lies on the rod's top or bottom plane or the ring's bottom plane, and
+        // outside the shared 4 mm bore.
+        let (_, brep) = common::kernel_copy(&joined);
+        for id in brep.vertices().ids() {
+            let p = brep.vertex(id).unwrap().point;
+            let plane = [2.5, -2.5, -3.175]
+                .iter()
+                .map(|z| (p.z - z).abs())
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                plane < 1e-9,
+                "{degrees} degrees: vertex {p:?} is off the planes"
+            );
+            let from_axis = det::hypot(p.x - 35.0, p.y);
+            assert!(
+                from_axis > 4.0 - 1e-9,
+                "{degrees} degrees: vertex {p:?} is inside the bore"
+            );
+        }
+        // Faces (13): planes for the rod's top and bottom, the ring's bottom and the three
+        // straight sides; cylinders for the two R6 neck arcs, the R6 end round above the ring,
+        // the ring's outside in two halves (split at x = 29 and x = 41), and the 4 mm bore,
+        // through rod and ring, in two halves (split at x = 31 and x = 39). Nothing of the
+        // ring's top is left: the ring is the end round's own circle, under the rod.
+        // Loops (15): one per face, plus the bore's hole in the rod's top and the ring's bottom.
+        // Vertices (20): the outline's six corners at z = 2.5 and at z = -2.5, the bore's two
+        // split points at z = 2.5 and z = -3.175, and the ring's two split points at z = -2.5 and
+        // z = -3.175. Edges (31): eight at the top (six outline, two bore halves); nine at
+        // z = -2.5 (three lines, two neck arcs, the end round's arc split at x = 41, the ring's
+        // circle under the neck split at x = 29); four at the bottom (two halves each of the
+        // ring's outside and the bore); and ten upright (six at the corners, two bore seams, two
+        // ring seams). One shell with one through hole (genus 1), so Euler-Poincare gives
+        // V - E + F - (L - F) = 2 (shells - genus) = 0.
+        let record = joined.to_record().unwrap().0;
+        let loops: usize = record.faces.iter().map(|f| f.loops.len()).sum();
+        let [faces, edges, vertices] = joined.counts().unwrap();
+        assert_eq!(faces, 13, "{degrees} degrees: faces");
+        assert_eq!(loops, 15, "{degrees} degrees: loops");
+        assert_eq!(
+            vertices + 2 * faces,
+            edges + loops,
+            "{degrees} degrees: V - E + 2F - L must be 0"
+        );
+        assert_eq!(
+            [edges, vertices],
+            [31, 20],
+            "{degrees} degrees: edges and vertices"
+        );
+        // Where the curved faces are: every cylinder is upright; the bore's two halves (r = 4),
+        // the end round and the ring's two halves (r = 6) are on the bore's axis; the two R6
+        // neck arcs touch the end round from outside, so their axes are 12 mm from it (the
+        // points are kept to 1e-6 mm, so the arcs are within 1e-5 of that).
+        let mut cylinders = Vec::new();
+        let mut planes = 0;
+        for face in &record.faces {
+            match &face.surface {
+                Surface::Cylinder { frame, radius } => {
+                    let [x, y] = [frame.x_axis, frame.y_axis];
+                    let axis_z = x[0] * y[1] - x[1] * y[0];
+                    assert!(
+                        (axis_z.abs() - 1.0).abs() < 1e-9,
+                        "{degrees} degrees: a cylinder is not vertical"
+                    );
+                    let from_bore = det::hypot(frame.origin[0] - 35.0, frame.origin[1]);
+                    if from_bore > 1.0 {
+                        let on_a_neck = necks.iter().any(|n| {
+                            det::hypot(frame.origin[0] - n.x, frame.origin[1] - n.y) < 1e-4
+                        });
+                        assert!(
+                            on_a_neck,
+                            "{degrees} degrees: a cylinder's axis at {:?} is on neither neck arc's center",
+                            frame.origin
+                        );
+                    }
+                    cylinders.push([
+                        (radius * 1e4).round() / 1e4,
+                        (from_bore * 1e4).round() / 1e4,
+                    ]);
+                }
+                Surface::Plane { .. } | Surface::PlaneThrough { .. } => planes += 1,
+                other => panic!("{degrees} degrees: unexpected surface {other:?}"),
+            }
+        }
+        cylinders.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(
+            cylinders,
+            [
+                [4.0, 0.0],
+                [4.0, 0.0],
+                [6.0, 0.0],
+                [6.0, 0.0],
+                [6.0, 0.0],
+                [6.0, 12.0],
+                [6.0, 12.0],
+            ],
+            "{degrees} degrees: cylinders as [radius, distance of the axis from the bore's]"
+        );
+        assert_eq!(planes, 6, "{degrees} degrees: planes");
+        counts.push([faces, edges, vertices]);
+    }
+    // Turning the outline about the bore's axis changes no face, edge or vertex.
+    assert_eq!(
+        counts[0], counts[1],
+        "faces, edges and vertices at 5 and 30 degrees"
+    );
+}
+
+/// The arc of a sketch through `p`, `m` and `q` (in that order) in the plane through `o`
+/// with axes `ex`, `ey`: the circle through the three points, counter-clockwise about
+/// `ex × ey` when the turn p, m, q is, else about its opposite.
+#[allow(clippy::disallowed_methods)] // the test's operand geometry, not ops computing it
+fn arc3(o: [f64; 3], ex: [f64; 3], ey: [f64; 3], p: [f64; 2], m: [f64; 2], q: [f64; 2]) -> Curve {
+    let ([ax, ay], [bx, by], [cx, cy]) = (p, m, q);
+    let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
+    let (a2, b2, c2) = (ax * ax + ay * ay, bx * bx + by * by, cx * cx + cy * cy);
+    let ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d;
+    let uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d;
+    let n = [
+        ex[1] * ey[2] - ex[2] * ey[1],
+        ex[2] * ey[0] - ex[0] * ey[2],
+        ex[0] * ey[1] - ex[1] * ey[0],
+    ];
+    // counter-clockwise in the sketch when d > 0: about n; else about -n, angles negated
+    let s = d.signum();
+    let angle = |x: f64, y: f64| s * det::atan2(y - uy, x - ux);
+    let start = angle(ax, ay);
+    let mut end = angle(cx, cy);
+    while end <= start {
+        end += TAU;
+    }
+    Curve::Arc {
+        center: std::array::from_fn(|i| o[i] + ux * ex[i] + uy * ey[i]),
+        axis: n.map(|c| s * c),
+        reference: ex,
+        radius: det::hypot(ax - ux, ay - uy),
+        start,
+        end,
+    }
+}
+
+/// The corner `q` between the sides from `p` and to `r` of a sketch, rounded with radius
+/// `rad`: the round's centre and its tangent points on the sides from `p` and to `r`.
+#[allow(clippy::disallowed_methods)] // the test's operand geometry, not ops computing it
+fn round_corner(p: [f64; 2], q: [f64; 2], r: [f64; 2], rad: f64) -> [[f64; 2]; 3] {
+    let unit = |a: [f64; 2]| {
+        let l = det::hypot(a[0] - q[0], a[1] - q[1]);
+        [(a[0] - q[0]) / l, (a[1] - q[1]) / l]
+    };
+    let (u, v) = (unit(p), unit(r));
+    let half = 0.5 * det::acos(u[0] * v[0] + u[1] * v[1]);
+    let t = rad / det::tan(half);
+    let b = [u[0] + v[0], u[1] + v[1]];
+    let lb = det::hypot(b[0], b[1]);
+    let dc = rad / det::sin(half);
+    [
+        [q[0] + b[0] / lb * dc, q[1] + b[1] / lb * dc],
+        [q[0] + u[0] * t, q[1] + u[1] * t],
+        [q[0] + v[0] * t, q[1] + v[1] * t],
+    ]
+}
+
+/// The paddle of #25966: the side profile (y, z) (0, 0), (0, 6.58), (1.6, 6.58), (3.2, 2)
+/// with its three upper corners rounded 0.4, 0.4 and 0.6, extruded from x = -2.23 to 2.23.
+/// The loop runs counter-clockwise about +x, so each round is an arc in its own sense.
+#[allow(clippy::disallowed_methods)] // the test's operand geometry, not ops computing it
+fn crowned_paddle_blank() -> Body {
+    let (top, pw) = (6.58, 2.23);
+    let corners = [[0.0, 0.0], [3.2, 2.0], [1.6, top], [0.0, top]];
+    let (o, ex, ey) = ([-pw, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    let at = |p: [f64; 2]| [-pw, p[0], p[1]];
+    let mut profile = Vec::new();
+    let mut from = corners[0];
+    for (i, rad) in [(1, 0.6), (2, 0.4), (3, 0.4)] {
+        let [c, a, b] = round_corner(corners[i - 1], corners[i], corners[(i + 1) % 4], rad);
+        profile.push(Curve::Line {
+            start: at(from),
+            end: at(a),
+        });
+        // the round's middle, on its bisector
+        let (mx, my) = (corners[i][0] - c[0], corners[i][1] - c[1]);
+        let l = det::hypot(mx, my);
+        let mid = [c[0] + mx / l * rad, c[1] + my / l * rad];
+        profile.push(arc3(o, ex, ey, a, mid, b));
+        from = b;
+    }
+    profile.push(Curve::Line {
+        start: at(from),
+        end: at(corners[0]),
+    });
+    extrude(
+        &profile,
+        [1.0, 0.0, 0.0],
+        2.0 * pw,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap()
+}
+
+/// The crown of #25966: a front profile (x, z) in the plane y = -0.5, a little wider than the
+/// paddle up to z = 4.69, then a chain of six 3-point arcs, symmetric about x = 0, starting
+/// on the paddle's sides x = ±2.23 and peaking at (0, 6.58 + `lift`); extruded 5 along +y,
+/// past the whole paddle.
+fn crown(lift: f64) -> Body {
+    let (top, pw, w) = (6.58, 2.23, 2.24);
+    let (o, ex, ey) = ([0.0, -0.5, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let at = |p: [f64; 2]| [p[0], -0.5, p[1]];
+    let half = [
+        [pw, 4.69],
+        [1.81, 5.52],
+        [1.8, 5.88],
+        [1.39, 6.24],
+        [0.78, 6.48],
+    ];
+    let mir = |p: [f64; 2]| [-p[0], p[1]];
+    let pk = [0.0, top + lift];
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: at(a),
+        end: at(b),
+    };
+    let profile = vec![
+        line([-w, -1.0], [w, -1.0]),
+        line([w, -1.0], [w, 4.69]),
+        line([w, 4.69], half[0]),
+        arc3(o, ex, ey, half[0], half[1], half[2]),
+        arc3(o, ex, ey, half[2], half[3], half[4]),
+        arc3(o, ex, ey, half[4], pk, mir(half[4])),
+        arc3(o, ex, ey, mir(half[4]), mir(half[3]), mir(half[2])),
+        arc3(o, ex, ey, mir(half[2]), mir(half[1]), mir(half[0])),
+        line(mir(half[0]), [-w, 4.69]),
+        line([-w, 4.69], [-w, -1.0]),
+    ];
+    extrude(
+        &profile,
+        [0.0, 1.0, 0.0],
+        5.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap()
+}
+
+/// A paddle crowned by intersecting it with a chain of 3-point arcs whose peak lies exactly on
+/// its flat top (#25966). The peak arc's cylinder (axis y) touches the top plane along x = 0,
+/// and touches each of the two top rounds (cylinders along x, tangent to the top plane at
+/// their seams with it) at one point on that seam, where their intersection curves cross as
+/// an X. The intersect was refused (`SmBSplineCurve` tests 13 and 14, a curve cusp); lifted
+/// 2 µm it passed. The common is one valid solid of V = ∫ w(z) · 2 min(2.23, c(z)) dz, w the
+/// paddle profile's width and c the crown's half width at height z, both closed form, by
+/// tanh-sinh quadrature over the pieces between their kinks (steps 1/32 and 1/64 agree to
+/// 1e-13): 59.311912123921 touching and 59.313981075716 lifted 2 µm.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_crown_whose_peak_touches_a_paddles_flat_top_intersects_it() {
+    all_fixes();
+    let (top, pw) = (6.58_f64, 2.23_f64);
+    let half = [
+        [pw, 4.69],
+        [1.81, 5.52],
+        [1.8, 5.88],
+        [1.39, 6.24],
+        [0.78, 6.48],
+    ];
+    let expected = |lift: f64| {
+        // the circle (centre, radius) through three points of the sketch
+        let circle = |[ax, ay]: [f64; 2], [bx, by]: [f64; 2], [cx, cy]: [f64; 2]| {
+            let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
+            let (a2, b2, c2) = (ax * ax + ay * ay, bx * bx + by * by, cx * cx + cy * cy);
+            let ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d;
+            let uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d;
+            (ux, uy, det::hypot(ax - ux, ay - uy))
+        };
+        let arcs = [
+            circle(half[0], half[1], half[2]),
+            circle(half[2], half[3], half[4]),
+            circle(half[4], [0.0, top + lift], [-half[4][0], half[4][1]]),
+        ];
+        // the crown's half width at z: each arc's point of that height nearer the sketch's
+        // previous point (the arcs are graphs over z between their ends)
+        let crown_x = |z: f64| -> f64 {
+            if z <= half[0][1] {
+                return pw;
+            }
+            let ends = [half[0][1], half[2][1], half[4][1], top + lift];
+            for (i, &(cx, cz, r)) in arcs.iter().enumerate() {
+                if z <= ends[i + 1] {
+                    let s = (r * r - (z - cz) * (z - cz)).max(0.0).sqrt();
+                    let near = half[2 * i][0];
+                    let (a, b) = (cx + s, cx - s);
+                    return if (a - near).abs() < (b - near).abs() {
+                        a
+                    } else {
+                        b
+                    };
+                }
+            }
+            0.0
+        };
+        let [f1, f2, f3] = [
+            round_corner([0.0, 0.0], [0.0, top], [1.6, top], 0.4),
+            round_corner([0.0, top], [1.6, top], [3.2, 2.0], 0.4),
+            round_corner([1.6, top], [3.2, 2.0], [0.0, 0.0], 0.6),
+        ];
+        let arc_y = |c: [f64; 2], r: f64, z: f64, sign: f64| {
+            c[0] + sign * (r * r - (z - c[1]) * (z - c[1])).max(0.0).sqrt()
+        };
+        let left = |z: f64| {
+            if z <= f1[0][1] {
+                0.0
+            } else {
+                arc_y(f1[0], 0.4, z, -1.0)
+            }
+        };
+        let right = |z: f64| {
+            if z >= f2[2][1] {
+                arc_y(f2[0], 0.4, z, 1.0)
+            } else if z >= f3[1][1] {
+                1.6 + 1.6 * (top - z) / (top - 2.0)
+            } else if z >= f3[2][1] {
+                arc_y(f3[0], 0.6, z, 1.0)
+            } else {
+                1.6 * z
+            }
+        };
+        let f = |z: f64| (right(z) - left(z)) * 2.0 * crown_x(z).min(pw);
+        let mut breaks = vec![
+            0.0, f3[2][1], f3[1][1], f2[2][1], f1[0][1], half[0][1], half[2][1], half[4][1], top,
+        ];
+        breaks.sort_by(f64::total_cmp);
+        let v = |h: f64| -> f64 { breaks.windows(2).map(|w| tanh_sinh(f, w[0], w[1], h)).sum() };
+        let (coarse, fine) = (v(1.0 / 32.0), v(1.0 / 64.0));
+        assert!((coarse - fine).abs() <= 1e-13 * fine, "{coarse} {fine}");
+        fine
+    };
+    let mut failures = Vec::new();
+    for lift in [0.0, 0.002] {
+        let want = expected(lift);
+        match boolean(crowned_paddle_blank(), crown(lift), BooleanOp::Intersect) {
+            Ok(Some(c)) => {
+                let report = c.check(CheckLevel::All).unwrap();
+                if !report.is_valid() {
+                    failures.push(format!("lift {lift}: not valid: {}", report.text));
+                }
+                if c.solid_count().unwrap() != 1 {
+                    failures.push(format!("lift {lift}: {} solids", c.solid_count().unwrap()));
+                }
+                let v = c.volume(1e-10).unwrap();
+                if (v - want).abs() > 1e-9 * want {
+                    failures.push(format!("lift {lift}: V {v}, closed form {want}"));
+                }
+            }
+            other => failures.push(format!("lift {lift}: {other:?}")),
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// #24628: a ring joined on a disc of its outside radius, overlapping the disc's top by a
+/// hair, is one body. The two seams lie along each other over the overlap; at 0.001 to
+/// 0.01 the ends of that shared piece of seam became one proto vertex, the rim circles were
+/// taken for the piece, and the join was refused ("another entity is already related").
+/// The union's volume is the disc's and the ring's less the overlap: π r² h + π (r² - ri²)
+/// (h' - overlap). Its faces are the base, one outside wall, the ring's top, the bore's wall
+/// and its floor (5); its edges the four circles and the two walls' seams (6); a vertex on
+/// each circle (4).
+#[test]
+fn a_ring_joined_on_a_disc_overlapping_it_by_a_hair_is_one_body() {
+    all_fixes();
+    let circle = |r: f64, up: bool| Curve::Arc {
+        center: [0.0; 3],
+        axis: if up {
+            [0.0, 0.0, 1.0]
+        } else {
+            [0.0, 0.0, -1.0]
+        },
+        reference: [1.0, 0.0, 0.0],
+        radius: r,
+        start: if up { 0.0 } else { -TAU },
+        end: if up { TAU } else { 0.0 },
+    };
+    let mut failures = Vec::new();
+    // (the issue's Ø20 disc 8 thick with a Ø20/Ø14 ring 9 tall, and its Ø152/Ø114 pair)
+    for (r, ri, h, rh) in [(10.0, 7.0, 8.0, 9.0), (76.0, 57.0, 8.0, 9.0)] {
+        for overlap in [0.0, 1e-4, 1e-3, 5e-3, 1e-2, 2e-2, 0.1, 1.0] {
+            let disc = extrude(
+                &[circle(r, true)],
+                [0.0, 0.0, 1.0],
+                h,
+                0.0,
+                DraftCorner::Curvature,
+                true,
+            )
+            .unwrap();
+            let ring = extrude(
+                &[circle(r, true), circle(ri, false)],
+                [0.0, 0.0, 1.0],
+                rh,
+                0.0,
+                DraftCorner::Curvature,
+                true,
+            )
+            .unwrap();
+            ring.transform(&[
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, h - overlap, 1.0],
+            ])
+            .unwrap();
+            let want = PI * r * r * h + PI * (r * r - ri * ri) * (rh - overlap);
+            match boolean(disc, ring, BooleanOp::Union) {
+                Ok(Some(u)) => {
+                    let report = u.check(CheckLevel::All).unwrap();
+                    if !report.is_valid() {
+                        failures.push(format!(
+                            "r {r} overlap {overlap}: not valid: {}",
+                            report.text
+                        ));
+                    }
+                    if u.solid_count().unwrap() != 1 {
+                        failures.push(format!(
+                            "r {r} overlap {overlap}: {} solids",
+                            u.solid_count().unwrap()
+                        ));
+                    }
+                    let b = u.to_record().unwrap().0;
+                    let counts = [b.faces.len(), b.edges.len(), b.vertices.len()];
+                    if counts != [5, 6, 4] {
+                        failures.push(format!(
+                            "r {r} overlap {overlap}: faces, edges, vertices {counts:?}"
+                        ));
+                    }
+                    let v = volume(&u);
+                    if (v - want).abs() > 1e-6 * want {
+                        failures.push(format!(
+                            "r {r} overlap {overlap}: V {v}, closed form {want}"
+                        ));
+                    }
+                }
+                other => failures.push(format!("r {r} overlap {overlap}: {other:?}")),
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A cone of revolution (base radius 100, top radius 50, height 100) cut flat at `y = 50`:
+/// the flat touches the top rim at one point and meets the cone along a hyperbola, a spline
+/// edge.
+fn cone_cut_flat_through_its_rim() -> Body {
+    let l = |a: [f64; 3], b: [f64; 3]| Curve::Line { start: a, end: b };
+    let profile = [
+        l([0.0, 0.0, 0.0], [100.0, 0.0, 0.0]),
+        l([100.0, 0.0, 0.0], [50.0, 0.0, 100.0]),
+        l([50.0, 0.0, 100.0], [0.0, 0.0, 100.0]),
+        l([0.0, 0.0, 100.0], [0.0, 0.0, 0.0]),
+    ];
+    let cone = revolve(&profile, [0.0; 3], [0.0, 0.0, -1.0], TAU, true).unwrap();
+    let block = [
+        l([-150.0, 50.0, -10.0], [150.0, 50.0, -10.0]),
+        l([150.0, 50.0, -10.0], [150.0, 250.0, -10.0]),
+        l([150.0, 250.0, -10.0], [-150.0, 250.0, -10.0]),
+        l([-150.0, 250.0, -10.0], [-150.0, 50.0, -10.0]),
+    ];
+    let block = extrude(
+        &block,
+        [0.0, 0.0, 1.0],
+        120.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    boolean(cone, block, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// The material outside a round of radius `r` in the corner between the planes `y = 50` and
+/// `z = 100`, as a bar along x: its cylinder is tangent to both planes.
+#[allow(clippy::disallowed_methods)] // the test's operand geometry, not ops computing it
+fn corner_round_bar(r: f64) -> Body {
+    let half = 7500.0_f64.sqrt() + r;
+    let section = [
+        Curve::Line {
+            start: [-half, 50.0, 100.0],
+            end: [-half, 50.0, 100.0 - r],
+        },
+        Curve::Arc {
+            center: [-half, 50.0 - r, 100.0 - r],
+            axis: [1.0, 0.0, 0.0],
+            reference: [0.0, 1.0, 0.0],
+            radius: r,
+            start: 0.0,
+            end: PI / 2.0,
+        },
+        Curve::Line {
+            start: [-half, 50.0 - r, 100.0],
+            end: [-half, 50.0, 100.0],
+        },
+    ];
+    extrude(
+        &section,
+        [1.0, 0.0, 0.0],
+        2.0 * half,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap()
+}
+
+/// solidcraft#26813: the bar's cylinder is tangent to the body's flat along a line that
+/// crosses the flat's hyperbola outline, so the curve the cylinder cuts in the cone arrives
+/// at that crossing tangent to the hyperbola and ends there. The intersector put the touch
+/// 3.9e-5 before the curve's end at radius 4 and 2.6e-4 before it at 3.75, the hyperbola
+/// was split at both points, and the cut left a face of no area on the cylinder at radius
+/// 4 and was refused at 3.75; at 5 the touch was found at the end. The removed volumes are
+/// the integral over the bar's section of the cone's chord, in closed form along z and by
+/// Simpson's rule across y.
+#[test]
+fn a_cut_tangent_to_a_flat_at_a_point_of_its_spline_outline_makes_one_vertex_there() {
+    all_fixes();
+    let mut wrong = Vec::new();
+    for (r, removed) in [
+        (3.75, 65.565_344_066_228),
+        (4.0, 77.030_701_699_097),
+        (5.0, 134.464_871_349_726),
+    ] {
+        let body = cone_cut_flat_through_its_rim();
+        let before = volume(&body);
+        let cut = match boolean(body, corner_round_bar(r), BooleanOp::Subtract) {
+            Ok(Some(cut)) => cut,
+            other => {
+                wrong.push(format!(
+                    "radius {r}: {:?} ({:?})",
+                    other.err(),
+                    session::take_failure_detail()
+                ));
+                continue;
+            }
+        };
+        let check = cut.check(CheckLevel::All).unwrap();
+        let counts = cut.counts().unwrap();
+        let got = before - volume(&cut);
+        // (written so that a NaN volume is wrong)
+        let near = (got - removed).abs() < 1e-5;
+        if !check.is_valid() || counts != [6, 12, 8] || !near {
+            wrong.push(format!("radius {r}: {counts:?}, removed {got}, {check:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

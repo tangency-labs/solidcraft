@@ -1003,6 +1003,8 @@ pub const ELEMENTS: &[Element] = &[
                     AssistantEntryState::NeedsAuth,
                     AssistantEntryState::Stopped,
                     AssistantEntryState::Waiting(3),
+                    AssistantEntryState::BusyCount(2),
+                    AssistantEntryState::UnreadDone,
                 ] {
                     let (_, response) = ui.allocate_exact_size(vec2(t.space_24 + t.space_8, t.space_24 + t.space_8), egui::Sense::click());
                     assistant_entry(ui, &response, state, false, false);
@@ -1459,6 +1461,12 @@ pub const ELEMENTS: &[Element] = &[
     element!("add_column_button", |ui, _| {
         add_column_button(ui, |_| {});
     }),
+    element!("add_row_button", |ui, _| {
+        add_row_button(ui, |_| {});
+    }),
+    element!("plus_button", |ui, _| {
+        plus_button(ui, "Add configuration");
+    }),
     element!("grid", |ui, _| {
         Grid::new("gallery_grid").empty("Empty").show(ui, &mut GallerySheet);
     }),
@@ -1741,6 +1749,26 @@ pub const ELEMENTS: &[Element] = &[
     element!("mixed_color_field", |ui, _| {
         mixed_color_field(ui, &mut [120, 150, 180], Some(&mut 0.5), Some("Mixed"));
     }),
+    element!("named_icon_button", |ui, _| {
+        crate::actions::named_icon_button(ui, "Inspect", "inspect", Button::Normal);
+        crate::actions::named_icon_button(ui, "Inspect", "inspect", Button::SmallSelected);
+    }),
+    element!("buffered_field", |ui, _| {
+        let mut draft = String::from("width / 2");
+        crate::fields::buffered_field(ui, ui.make_persistent_id("gallery_buffered_field"), &mut draft, true);
+    }),
+    element!("slider_with_clamping", |ui, _| {
+        crate::fields::slider_with_clamping(ui, &mut 0.6, 0.0..=1.0, Default::default(), false);
+    }),
+    element!("tree_row_with_badges", |ui, _| {
+        crate::tree::tree_row_with_badges(
+            ui,
+            ui.scope_id().with("tree_badges"),
+            &Row { label: "Body:1", fold: Some(true), ..Default::default() },
+            |_| None,
+            |_, _| 0.0,
+        );
+    }),
     element!("slider", |ui, _| {
         slider(ui, &mut 0.5, 0.0..=1.0, Default::default());
     }),
@@ -1859,6 +1887,10 @@ pub const ELEMENTS: &[Element] = &[
     }),
     element!("choice_row", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
         choice_row(ui, "Gallery", "gallery", &mut s.selected, &["One", "Two"]);
+    }),
+    element!("continuity_row_ui", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, _| {
+        let mut level = 2;
+        crate::continuity::row_ui(ui, "Gallery", "gallery_continuity", &mut level, crate::continuity::Levels::new(1, 3));
     }),
     element!("multiline_text_field", "dialog:widget:Gallery", Some("dialog:Gallery"), |ui, s| {
         multiline_text_field(ui, "Gallery", ui.scope_id().with("text"), &mut s.value);
@@ -2740,6 +2772,33 @@ fn compact_star_toggle_uses_ink_hover_and_focus_without_a_selected_square() {
     assert!(
         output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == t.selected_bg)),
         "ordinary selected compact actions retain their fill"
+    );
+}
+
+/// #26755: no bundled face draws the favourite star, so a system fallback draws it, and
+/// `Align2::CENTER_CENTER` centres that fallback's metrics box — whose ink the star does not
+/// fill — on the button, which puts the star high on machines whose fallback ink sits high.
+/// The kit centres the ink itself, so the glyph lands optically centred whatever font answers.
+/// The ellipsis stands in for the star: the test font draws it, and its ink sits far from the
+/// box's centre, which is what makes the check meaningful on every machine.
+#[test]
+fn compact_buttons_centre_glyph_ink_not_the_metrics_box() {
+    let ctx = crate::test_support::context();
+    let rect = std::cell::Cell::new(egui::Rect::NOTHING);
+    let output = crate::test_support::raw_frame(&ctx, egui::RawInput::default(), |ui| {
+        scope(ui, |ui| {
+            rect.set(compact_toggle(ui, "…", "Favourite", true, false).rect);
+        });
+    });
+    let text = crate::test_support::text_shapes(&output).find(|s| s.galley.job.text == "…").expect("the glyph is painted");
+    // The drift the old metrics-centred paint produced; without it this test would prove nothing.
+    let drift = text.galley.mesh_bounds.center().y - text.galley.rect.height() / 2.0;
+    assert!(drift.abs() > 1.0, "the test glyph needs ink drift, got {drift:.2} px");
+    let ink_centre = text.pos.y + text.galley.mesh_bounds.center().y;
+    assert!(
+        (ink_centre - rect.get().center().y).abs() < 0.05,
+        "the ink centre {ink_centre:.2} is not on the button centre {:?}",
+        rect.get().center()
     );
 }
 

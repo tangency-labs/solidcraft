@@ -84,6 +84,7 @@ use crate::query::face::p1 as qf1;
 use crate::topology::brep::p1 as bp;
 use crate::topology::brep::p9::OrientSheetNote;
 use crate::topology::edgeuse::p1 as eu;
+use crate::topology::edgeuse::p3::TemporaryMove;
 use crate::topology::face::p2 as face;
 use crate::topology::topology_traverser::{self as traverser, Entity, Marks};
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, FaceuseId, RegionId, VertexId};
@@ -223,6 +224,24 @@ pub trait ManifoldIntersector {
         scale: Option<Vec3>,
         scale_tolerance: bool,
     ) -> Result<()>;
+
+    /// Not upstream (#22596): [`Self::transform_brep`] for the temporary scope's two moves of
+    /// one operand, the move to the origin and the move back, with what the first keeps for the
+    /// second in `kept` ([`crate::topology::brep::p5::transform_temporarily`]: the move back
+    /// sets what the boolean did not change back as it was, bit for bit, and proves the trims
+    /// only where the boolean changed an edge). By default, [`Self::transform_brep`].
+    fn shift_brep(
+        &mut self,
+        kernels: &mut BooleanKernels<'_>,
+        brep: &mut Brep,
+        other: bool,
+        attributes: &mut AttributeStore,
+        rotate_n_move: &Axis2Placement,
+        kept: &mut TemporaryMove,
+    ) -> Result<()> {
+        let _ = kept;
+        self.transform_brep(kernels, brep, other, attributes, rotate_n_move, None, true)
+    }
 
     /// `CopyFaces` for extracted components, with native `use_merge=TRUE`.
     fn copy_component_faces(
@@ -3184,22 +3203,35 @@ fn manifold_boolean_transformed(
     if let Some(other_kernel) = kernels.other.as_deref() {
         other_kernel.check_cancelled(OP)?;
     }
+    // (#22596: each operand's two moves, to the origin and back, leave what the boolean did not
+    // change bit for bit as it was, and prove the trims only where the boolean changed an edge)
+    let mut kept: [TemporaryMove; 2] = Default::default();
     let transform = p1::temporary_brep_transform(kernels.primary, kernels.other(), a, b)?.apply(
         a,
         b,
         |brep, is_other, xfm, scale, scale_tol| {
-            intersector.transform_brep(kernels, brep, is_other, attributes, xfm, scale, scale_tol)
+            shift_operand(
+                kernels,
+                intersector,
+                attributes,
+                &mut kept,
+                brep,
+                is_other,
+                xfm,
+                scale,
+                scale_tol,
+            )
         },
     )?;
     // This outer scope matches sTempXfm's lifetime: every Result exit from the
     // complete operation (including imprint, extraction and deletion) first
     // leaves its mark/edit scopes, then restores only surviving operands.
-    let mut environment = (kernels, intersector, attributes);
+    let mut environment = (kernels, intersector, attributes, kept);
     transform.run(
         primary,
         other,
         &mut environment,
-        |(kernels, intersector, attributes), primary, other| {
+        |(kernels, intersector, attributes, _), primary, other| {
             manifold_boolean_translated(
                 kernels,
                 primary,
@@ -3213,10 +3245,43 @@ fn manifold_boolean_transformed(
                 caller_lock,
             )
         },
-        |(kernels, intersector, attributes), brep, is_other, xfm, scale, scale_tol| {
-            intersector.transform_brep(kernels, brep, is_other, attributes, xfm, scale, scale_tol)
+        |(kernels, intersector, attributes, kept), brep, is_other, xfm, scale, scale_tol| {
+            shift_operand(
+                kernels,
+                *intersector,
+                attributes,
+                kept,
+                brep,
+                is_other,
+                xfm,
+                scale,
+                scale_tol,
+            )
         },
     )
+}
+
+/// One move of the temporary scope's operand `brep` (`is_other`): the shift, `Transform(sXfm)`
+/// with no scale and scaled tolerances, through [`ManifoldIntersector::shift_brep`] with the
+/// operand's `kept` trims (#22596); any other through [`ManifoldIntersector::transform_brep`].
+fn shift_operand(
+    kernels: &mut BooleanKernels<'_>,
+    intersector: &mut (impl ManifoldIntersector + ?Sized),
+    attributes: &mut AttributeStore,
+    kept: &mut [TemporaryMove; 2],
+    brep: &mut Brep,
+    is_other: bool,
+    xfm: &Axis2Placement,
+    scale: Option<Vec3>,
+    scale_tol: bool,
+) -> Result<()> {
+    if scale.is_some() || !scale_tol {
+        return intersector
+            .transform_brep(kernels, brep, is_other, attributes, xfm, scale, scale_tol);
+    }
+    let [primary_kept, other_kept] = kept;
+    let kept = if is_other { other_kept } else { primary_kept };
+    intersector.shift_brep(kernels, brep, is_other, attributes, xfm, kept)
 }
 
 fn manifold_boolean_translated(

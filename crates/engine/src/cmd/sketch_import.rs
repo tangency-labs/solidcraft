@@ -3,15 +3,15 @@
 use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
 
+use cad_values::{Seg2, Vec2};
 use serde_json::{Value, json};
-use solidcore_record::{Seg2, Vec2};
 use solidcraft_io::{AirfoilFormat, DxfEntity, DxfLayer, Geom2, MAX_AIRFOIL_BYTES, MAX_DRAWING_BYTES, SvgShape};
 use solidcraft_sketch::{Analysis, ConstraintKind, CurveKind, GroupScale, LinkKind, LinkSource, Sketch};
 
 use super::CommandSpec;
 use super::sketch::{Left, edit_solved, ids_of};
 use super::sketch_store;
-use crate::params::{bad, bool_, num, str_, vec2};
+use crate::params::{bad, bool_, num, opt_vec2, str_};
 use crate::schema::sketch_import::{
     AirfoilInserted, DrawingBoundsParams, DrawingBoundsResult, DrawingBox, DrawingInserted, DxfExported, ExportDxfParams, ExportDxfResult,
     ExportSvgParams, ExportSvgResult, InsertAirfoilParams, InsertDxfParams, InsertSvgParams, InsertedGroup, SketchSolve, SvgExported,
@@ -91,7 +91,8 @@ fn source_text(p: &Value, cmd: &str, svg: bool) -> Result<String> {
         return Ok(t.to_string());
     }
     let path = str_(p, "path").filter(|x| !x.trim().is_empty() && x.len() < 4096).ok_or_else(|| bad(cmd, "give `path` or `text`"))?;
-    let bytes = solidcraft_io::vfs::read(path, MAX_DRAWING_BYTES).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    // A file over the limit is refused with its size and the limit (#26631).
+    let bytes = solidcraft_io::limits::read_drawing(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     if svg {
         return solidcraft_io::decode_svg(&bytes).map_err(|e| drawing_error(p, svg, e.to_string()));
     }
@@ -269,7 +270,7 @@ pub(super) fn bounds_of(geom: &[Geom2]) -> Option<(Vec2, Vec2)> {
             // Points along the curve, not its apex, which can lie well outside it (an elliptical
             // arc of a DXF comes in as conics, #8155).
             Geom2::Conic { a, apex, b, rho } if *rho > 0.0 && *rho < 1.0 => {
-                let seg = solidcore_record::Seg2::Conic { a: *a, apex: *apex, b: *b, w: rho / (1.0 - rho) };
+                let seg = cad_values::Seg2::Conic { a: *a, apex: *apex, b: *b, w: rho / (1.0 - rho) };
                 pts.extend((0..=64).map(|i| seg.point_at(f64::from(i) / 64.0)));
             }
             Geom2::Conic { a, apex, b, .. } => pts.extend([*a, *apex, *b]),
@@ -539,7 +540,7 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         Some("center") => (lo + hi) * 0.5,
         Some(_) => return Err(bad(cmd, "`align` must be \"origin\" or \"center\"")),
     };
-    let off = p.get("at").and_then(vec2).unwrap_or(Vec2::ZERO);
+    let off = opt_vec2(cmd, p, "at")?.unwrap_or(Vec2::ZERO);
     let mut created = None;
     if s.active_sketch.is_none() {
         let mut cp = json!({"plane": p.get("plane").cloned().unwrap_or(json!("XY")), "project_edges": false});
@@ -748,7 +749,7 @@ fn insert_airfoil(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => Some(v.as_str().and_then(AirfoilFormat::parse).ok_or_else(|| bad(cmd, "`format` must be \"selig\" or \"lednicer\""))?),
     };
     let tol = num(p, "tolerance").filter(|t| t.is_finite() && *t > 0.0).unwrap_or(1e-4).clamp(1e-9, 10.0);
-    let off = p.get("at").and_then(vec2).unwrap_or(Vec2::ZERO);
+    let off = opt_vec2(cmd, p, "at")?.unwrap_or(Vec2::ZERO);
     let airfoil = solidcraft_io::read_airfoil(&text, format).map_err(|e| airfoil_error(p, e.to_string()))?;
     if airfoil.points.len() > solidcraft_sketch::MAX_SPLINE_POINTS {
         return Err(airfoil_error(p, format!("{} points; a spline takes at most {}", airfoil.points.len(), solidcraft_sketch::MAX_SPLINE_POINTS)));
@@ -906,7 +907,18 @@ fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`path` must be a string"));
     }
 
-    let is_default = units_val.is_none() && layer_val.is_none() && layers_val.is_none() && !join;
+    // As the flat pattern's DXF: free-form curves exactly or as tangent arcs and lines. Without
+    // it they stay sampled lines, as before.
+    let curves = match p.get("curves").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => Some(v.as_str().and_then(super::dxf_curves).ok_or_else(|| bad(cmd, "`curves` must be exact or arcs"))?),
+    };
+    let style = curves.map(|c| match c {
+        super::DxfCurves::Exact => solidcraft_io::DxfPathStyle::Exact,
+        super::DxfCurves::Arcs => solidcraft_io::DxfPathStyle::Arcs { tolerance_mm: solidcraft_kernel::PLANAR_FIT_TOL },
+    });
+
+    let is_default = units_val.is_none() && layer_val.is_none() && layers_val.is_none() && !join && curves.is_none();
 
     let (text, entity_count) = if is_default {
         let mut geom = Vec::new();
@@ -949,6 +961,7 @@ fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let base_layer = custom_layer.unwrap_or("0");
         let mut entities = Vec::new();
+        let mut shaped = Vec::new();
         for (i, c) in sk.curves.iter().enumerate() {
             if c.construction {
                 continue;
@@ -964,6 +977,12 @@ fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
             } else {
                 base_layer
             };
+            if let Some(style) = style {
+                for shape in curve_dxf_shapes(sk, i, style, scale)? {
+                    shaped.push(DxfEntity { layer: layer.into(), shape });
+                }
+                continue;
+            }
             let pt = |k: usize| sk.point(k).unwrap_or_default() * scale;
             match &c.kind {
                 CurveKind::Line { a, b } => entities.push((layer, Geom2::Line(pt(*a), pt(*b)))),
@@ -977,8 +996,20 @@ fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         }
-        let count = entities.len();
-        (solidcraft_io::write_dxf_entities(&entities, insunits), count)
+        if style.is_some() {
+            // SPLINE and ELLIPSE need the AutoCAD 2000 writer the flat pattern uses.
+            let mut names = std::collections::BTreeSet::new();
+            if roles_layers {
+                names.extend(["OUTLINE", "CUT"]);
+            }
+            names.extend(shaped.iter().map(|e| e.layer.as_str()));
+            let layers: Vec<DxfLayer> = names.iter().map(|name| DxfLayer::new(*name, if *name == "CUT" { 4 } else { 7 })).collect();
+            let count = shaped.len();
+            (solidcraft_io::write_dxf_drawing_units(&layers, &shaped, insunits)?, count)
+        } else {
+            let count = entities.len();
+            (solidcraft_io::write_dxf_entities(&entities, insunits), count)
+        }
     } else {
         // join: true -> emit closed loops as LWPOLYLINE with bulges for arcs
         let hole_keys: std::collections::HashSet<Vec<&str>> =
@@ -1003,18 +1034,38 @@ fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
                 continue;
             }
             let outer_layer = if roles_layers { "OUTLINE" } else { base_layer };
-            let shape = solidcraft_io::loop_lwpolyline_scaled(&prof.region.outer, scale);
-            entities.push(DxfEntity { layer: outer_layer.into(), shape });
-
-            for hole in &prof.region.holes {
-                let hole_layer = if roles_layers { "CUT" } else { base_layer };
-                let shape = solidcraft_io::loop_lwpolyline_scaled(hole, scale);
-                entities.push(DxfEntity { layer: hole_layer.into(), shape });
+            let hole_layer = if roles_layers { "CUT" } else { base_layer };
+            for (lp, layer) in std::iter::once((&prof.region.outer, outer_layer)).chain(prof.region.holes.iter().map(|h| (h, hole_layer))) {
+                match style {
+                    // Lines and arcs run on as one polyline; other curves break it, written exactly.
+                    Some(solidcraft_io::DxfPathStyle::Exact) => {
+                        for shape in solidcraft_io::path_shapes(solidcraft_io::DxfPath::Closed(lp), solidcraft_io::DxfPathStyle::Polyline)
+                            .map_err(|e| EngineError::Other(format!("{cmd}: {e}")))?
+                        {
+                            entities.push(DxfEntity { layer: layer.into(), shape: shape.scaled(scale) });
+                        }
+                    }
+                    // Tangent arcs and lines, each its own entity.
+                    Some(style) => {
+                        for shape in solidcraft_io::path_shapes(solidcraft_io::DxfPath::Closed(lp), style)
+                            .map_err(|e| EngineError::Other(format!("{cmd}: {e}")))?
+                        {
+                            entities.push(DxfEntity { layer: layer.into(), shape: shape.scaled(scale) });
+                        }
+                    }
+                    None => entities.push(DxfEntity { layer: layer.into(), shape: solidcraft_io::loop_lwpolyline_scaled(lp, scale) }),
+                }
             }
         }
         // Preserve any non-profile open curves as disconnected entities so nothing is lost
         for (i, c) in sk.curves.iter().enumerate() {
             if c.construction || outline_ids.contains(c.id.as_str()) || cut_ids.contains(c.id.as_str()) {
+                continue;
+            }
+            if let Some(style) = style {
+                for shape in curve_dxf_shapes(sk, i, style, scale)? {
+                    entities.push(DxfEntity { layer: base_layer.into(), shape });
+                }
                 continue;
             }
             let pt = |k: usize| sk.point(k).unwrap_or_default() * scale;
@@ -1067,6 +1118,27 @@ fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
         return reply(cmd, ExportDxfResult { exported, param_warnings: Vec::new() });
     }
     reply(cmd, ExportDxfResult { exported: DxfExported::Text { dxf: text, entities: entity_count }, param_warnings: Vec::new() })
+}
+
+/// One sketch curve's exact pieces as DXF shapes in `style` (the flat pattern's conversion),
+/// scaled to the file's unit. A curve that ends where it starts goes as a closed path, so a whole
+/// ellipse can be one ELLIPSE.
+fn curve_dxf_shapes(sk: &Sketch, i: usize, style: solidcraft_io::DxfPathStyle, scale: f64) -> Result<Vec<solidcraft_io::DxfShape>> {
+    let pt = |k: usize| sk.point(k).unwrap_or_default() * scale;
+    match sk.curves.get(i).map(|c| &c.kind) {
+        Some(CurveKind::Line { a, b }) => return Ok(vec![solidcraft_io::DxfShape::Line(pt(*a), pt(*b))]),
+        Some(CurveKind::Circle { c, r }) => return Ok(vec![solidcraft_io::DxfShape::Circle { c: pt(*c), r: *r * scale }]),
+        _ => {}
+    }
+    let segs = sk.exact_pieces(i);
+    let closed = segs.first().zip(segs.last()).is_some_and(|(first, last)| first.start() == last.end());
+    let shapes = if closed {
+        solidcraft_io::path_shapes(solidcraft_io::DxfPath::Closed(&cad_values::Loop2 { segs }), style)
+    } else {
+        solidcraft_io::path_shapes(solidcraft_io::DxfPath::Open(&segs), style)
+    };
+    let id = sk.curves.get(i).map_or("?", |c| c.id.as_str());
+    Ok(shapes.map_err(|e| EngineError::Other(format!("sketch.export_dxf: curve {id}: {e}")))?.into_iter().map(|s| s.scaled(scale)).collect())
 }
 
 fn export_svg(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1131,8 +1203,8 @@ fn export_svg(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    use cad_values::Vec2;
     use serde_json::json;
-    use solidcore_record::Vec2;
     use solidcraft_geom::prelude::*;
     use solidcraft_io::Geom2;
 
@@ -2210,6 +2282,9 @@ EOF
                 driven: false,
                 driven_param: None,
                 text: None,
+                tolerance: None,
+                role: Default::default(),
+                count: None,
             });
         }
         *s.doc_mut() = doc;
@@ -2409,6 +2484,87 @@ EOF
         assert_eq!(profile_areas(&s, r["sketch"].as_u64().unwrap()).len(), 1);
     }
 
+    /// The entity names in DXF text, in order.
+    fn dxf_entity_names(text: &str) -> Vec<String> {
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        let start = lines.windows(2).position(|w| w == ["2", "ENTITIES"]).unwrap();
+        let mut names = Vec::new();
+        for w in lines[start + 2..].chunks(2) {
+            match w {
+                ["0", "ENDSEC"] => break,
+                ["0", name] => names.push((*name).to_string()),
+                _ => {}
+            }
+        }
+        names
+    }
+
+    /// A fit spline, a turned ellipse away from the origin and a line.
+    fn dxf_curves_sketch() -> Session {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        s.execute("sketch.spline.fit_point", &json!({"points": [[0, 0], [10, 5], [20, -3], [30, 4], [40, 0]]})).unwrap();
+        let major = [50.0 + 20.0 * 30f64.to_radians().cos(), 30.0 + 20.0 * 30f64.to_radians().sin()];
+        s.execute("sketch.ellipse", &json!({"center": [50, 30], "major": major, "minor_radius": 10})).unwrap();
+        s.execute("sketch.line", &json!({"points": [[0, -10], [40, -10]]})).unwrap();
+        s
+    }
+
+    /// `curves: exact` writes the spline as SPLINE and the ellipse as one ELLIPSE (the flat
+    /// pattern's exact path), and they read back as those curves.
+    #[test]
+    fn export_dxf_curves_exact_writes_spline_and_ellipse() {
+        let mut s = dxf_curves_sketch();
+        for params in [json!({"curves": "exact"}), json!({"curves": "exact", "layers": "roles"}), json!({"curves": "exact", "join": true})] {
+            let out = s.execute("sketch.export_dxf", &params).unwrap();
+            let text = out["dxf"].as_str().unwrap();
+            let names = dxf_entity_names(text);
+            assert_eq!(names.iter().filter(|n| *n == "ELLIPSE").count(), 1, "{params}: {names:?}");
+            assert!(names.iter().any(|n| n == "SPLINE"), "{params}: {names:?}");
+            assert_eq!(names.iter().filter(|n| *n == "LINE").count(), 1, "{params}: {names:?}");
+            let read = solidcraft_io::read_dxf(text).unwrap();
+            let ellipse = read.iter().find_map(|g| match g {
+                Geom2::Ellipse { c, major, minor } => Some((*c, *major, *minor)),
+                _ => None,
+            });
+            let (c, major, minor) = ellipse.unwrap_or_else(|| panic!("{params}: no ellipse read back: {read:?}"));
+            assert!(
+                c.dist(Vec2::new(50.0, 30.0)) < 1e-9 && (major.dist(c) - 20.0).abs() < 1e-9 && (minor - 10.0).abs() < 1e-9,
+                "{c:?} {major:?} {minor}"
+            );
+        }
+    }
+
+    /// `curves: arcs` writes only lines and arcs (for laser software that reads nothing else),
+    /// far fewer than the sampled lines, within the flat pattern's 0.001 mm of the ellipse.
+    #[test]
+    fn export_dxf_curves_arcs_writes_lines_and_arcs() {
+        let mut s = dxf_curves_sketch();
+        let sampled = s.execute("sketch.export_dxf", &json!({"layer": "0"})).unwrap()["entities"].as_u64().unwrap();
+        let out = s.execute("sketch.export_dxf", &json!({"curves": "arcs"})).unwrap();
+        let names = dxf_entity_names(out["dxf"].as_str().unwrap());
+        assert!(names.iter().all(|n| n == "LINE" || n == "ARC"), "{names:?}");
+        assert!(names.iter().any(|n| n == "ARC"), "{names:?}");
+        assert!((names.len() as u64) < sampled, "{} entities, sampled {sampled}", names.len());
+        let (c, turn) = (Vec2::new(50.0, 30.0), 30f64.to_radians());
+        let on_ellipse = |p: Vec2| {
+            let q = p - c;
+            let (x, y) = (q.x * turn.cos() + q.y * turn.sin(), -q.x * turn.sin() + q.y * turn.cos());
+            ((x * x / 400.0 + y * y / 100.0).sqrt() - 1.0).abs() * 10.0
+        };
+        // Every arc of the ellipse (the spline is over 25 mm from its centre) ends on it, within
+        // the fit's 0.001 mm and the file's digits.
+        for g in solidcraft_io::read_dxf(out["dxf"].as_str().unwrap()).unwrap() {
+            if let Geom2::Arc { a, b, .. } = g
+                && a.dist(c) < 21.0
+            {
+                assert!(on_ellipse(a) < 2e-3 && on_ellipse(b) < 2e-3, "{a:?} {b:?}");
+            }
+        }
+        let err = s.execute("sketch.export_dxf", &json!({"curves": "bezier"})).unwrap_err().to_string();
+        assert!(err.contains("exact or arcs"), "{err}");
+    }
+
     #[test]
     fn export_dxf_default_is_byte_identical_to_before() {
         let mut s = Session::default();
@@ -2449,6 +2605,7 @@ EOF
             json!({"layers": null}),
             json!({"join": null}),
             json!({"path": null}),
+            json!({"curves": null}),
             json!({"units": null, "layer": null, "layers": null, "join": null, "path": null}),
         ] {
             let out_null = s.execute("sketch.export_dxf", &null_params).unwrap();

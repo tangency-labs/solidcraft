@@ -134,7 +134,7 @@ fn strict_keeps_todays_errors() {
         ("sketch.constraint.equal", on(json!({"curves": ["a", 5]}))),
         ("sketch.constraint.equal", on(json!({"curves": vec!["a"; 201]}))),
         ("sketch.constraint.concentric", on(json!({"a": 5, "b": "x"}))),
-        ("sketch.constraint.concentric", on(json!({"a": "x", "b": 5}))),
+        ("sketch.constraint.concentric", on(json!({"a": "l1", "b": 5}))),
         ("sketch.constraint.coincident", on(json!({"a": 5, "b": "x"}))),
         ("sketch.constraint.coincident", on(json!({"a": "x", "b": 5}))),
         ("sketch.constraint.coincident", on(json!({"a": "x"}))),

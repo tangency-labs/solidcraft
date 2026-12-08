@@ -82,6 +82,7 @@ pub(crate) mod end_face_mitre;
 pub use solidcore_kernel::blend::blend_corner::event;
 pub mod join_gap;
 pub mod mixed;
+pub mod mixed_saddle;
 pub use solidcore_kernel::blend::blend_corner::on_face;
 pub use solidcore_kernel::blend::blend_corner::patch;
 pub(crate) mod piece;

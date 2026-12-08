@@ -250,6 +250,7 @@ use crate::curve::curve::p8::CurveIntersectOptions;
 use crate::curve::curve::{Curve, CurvePropertyType};
 use crate::curve::line::Line;
 use crate::error::surface::SurfaceFailure;
+use crate::error::topology::DropStop;
 use crate::error::{ignore_status, native_failure, EntityRef, Failure, Result, SolidError, SM_ERR};
 use crate::geom::a_object::{self, AObject, CacheStore};
 use crate::geom::assert_array::labels::DERIV_SURF_DEFINITION_TYPE;
@@ -298,7 +299,7 @@ use crate::surface::plane::Plane;
 use crate::surface::procedural_blend::corner::CornerDefinition;
 use crate::surface::procedural_blend::exact::ExactRound;
 use crate::surface::procedural_blend::{
-    BlendRef, KeptDefinition, NetScope, ProceduralBlend, PROCEDURAL_BLEND_TYPE,
+    BlendRef, KeptDefinition, ProceduralBlend, PROCEDURAL_BLEND_TYPE,
 };
 use crate::surface::procedural_sweep::{DefinitionRef, ProceduralSweep, SweepRef};
 use crate::surface::sphere::Sphere;
@@ -311,7 +312,7 @@ use crate::surface::surface::p3::SingularitiesMemo;
 use crate::surface::surface::p6::ContinuityMemo;
 use crate::surface::surface::p8::BoundaryMemo;
 use crate::surface::surface::p8::FaceSolveCache;
-use crate::surface::surface_cache::p1::{SolveModes, SurfaceCache};
+use crate::surface::surface_cache::p1::{PolarMemo, SolveModes, SurfaceCache};
 use crate::surface::torus::Torus;
 use crate::surface::trim_srf_cache::TrimSrfCache;
 use crate::topology::database_io::DatabaseReader;
@@ -1603,6 +1604,19 @@ impl Surface {
         self.cache_slot.with(|s| s.trim = TrimCacheSlot::CheckedOut);
     }
 
+    /// Whether this surface's cache slot holds a stored trimmed surface cache (not in use)
+    /// for which `keep` holds; the slot is only read (not upstream: lets a lookup that
+    /// would reuse that cache as it is tell so before it takes it).
+    pub fn stored_trim_cache_is(
+        &self,
+        keep: impl FnOnce(&TrimSrfCache<EntityRef>) -> bool,
+    ) -> bool {
+        self.cache_slot.with(|s| match &s.trim {
+            TrimCacheSlot::Stored(cache) => keep(cache),
+            TrimCacheSlot::Empty | TrimCacheSlot::CheckedOut => false,
+        })
+    }
+
     /// Deletes this surface's trimmed surface cache (`SmCacheMgr::DeleteObjectsCache(
     /// SM_OC_TRIMSRF, ..)`), or ends a checkout without returning a cache (a build that
     /// failed).
@@ -1754,6 +1768,13 @@ impl Surface {
     /// `ContinuityMemo`).
     pub(crate) const fn continuity_memo(&self) -> &ContinuityMemo {
         &self.continuity_memo
+    }
+
+    /// The memo of the polar boxes the surface's caches build (see `PolarMemo`): kept in the
+    /// continuity memo, which an exact copy shares, a [`Clone`] starts afresh and an edit
+    /// replaces, as this memo needs, and which `Debug` does not print.
+    pub(crate) const fn polar_memo(&self) -> &PolarMemo {
+        self.continuity_memo.polar()
     }
 
     /// The concrete kind: once a `const` query made a cone's, sphere's, torus's or
@@ -2434,7 +2455,9 @@ impl Surface {
             }
             // SmProceduralBlend::Evaluate writes its array only once it succeeds
             SurfaceKind::ProceduralBlend(s) => {
-                if NetScope::is_active(k) {
+                // (the net where it answers the scope, as `ProceduralBlend::evaluate` takes it:
+                // a scope asking for a tolerance below the net's bound is answered by S)
+                if s.net_answers(k) {
                     s.net()
                         .evaluate_ignoring_status(uv, highest_u_deriv, highest_v_deriv, flags)
                 } else if flags.only_upper_half && highest_u_deriv != highest_v_deriv {
@@ -3829,6 +3852,32 @@ impl Surface {
         }
     }
 
+    /// Not upstream (#22596): whether this surface keeps a definition it is the net of (a
+    /// blend's, an offset's or a sweep's): a move transforms it with its net, and
+    /// [`Surface::restore_kind`] does not set it back.
+    pub(crate) fn keeps_definition(&self) -> bool {
+        self.definition.is_some()
+    }
+
+    /// Not upstream (#22596): this surface's geometry set back to `kind`, a copy of its kind from
+    /// before a temporary move away, in place of the move back
+    /// ([`crate::topology::brep::p5::transform_temporarily`]), clearing what a transform clears
+    /// (the made kind, the memos and the stored trimmed-surface cache); the owners and identity
+    /// stay. `false`, and nothing changed, for a surface with a kept definition, which moves with
+    /// its net.
+    pub(crate) fn restore_kind(&mut self, kind: &SurfaceKind) -> bool {
+        if self.keeps_definition() {
+            return false;
+        }
+        self.take_made_kind_for_edit();
+        self.boundary_memo = BoundaryMemo::new();
+        self.singularities_memo = SingularitiesMemo::new();
+        self.continuity_memo = ContinuityMemo::new();
+        delete_stored_trim_cache(&self.cache_slot);
+        self.kind = kind.clone();
+        true
+    }
+
     /// Scales about the origin (optional) then rotates and moves (`Transform`).
     ///
     /// # Errors
@@ -3843,6 +3892,33 @@ impl Surface {
         scale: Option<Vec3>,
     ) -> Result<()> {
         self.transform_at_depth(k, rotate_n_move, scale, 0)
+    }
+
+    /// Whether [`Surface::transform`] is this surface's own edit of its own data: a plane, a
+    /// cone, a sphere, a torus or a B-spline that is the net of no kept definition. `false` for
+    /// a kind with no transform (the base `SM_ERR`: curve bounded, step), for a kind that moves
+    /// through other geometry it holds (a revolution's or an extrusion's curve, an offset's
+    /// base, a volume's, a blend's supports), and for the net of a kept definition, which
+    /// moves with it and may refuse. Read by a caller that must know before it moves a copy
+    /// whether the move is the surface's alone (#27205).
+    #[must_use]
+    pub fn transforms_by_itself(&self) -> bool {
+        self.definition.is_none()
+            && match &self.kind {
+                SurfaceKind::Plane(_)
+                | SurfaceKind::Cone(_)
+                | SurfaceKind::Sphere(_)
+                | SurfaceKind::Torus(_)
+                | SurfaceKind::BSpline(_) => true,
+                SurfaceKind::SurfOfRevolution(_)
+                | SurfaceKind::SurfOfExtrusion(_)
+                | SurfaceKind::ProceduralBlend(_)
+                | SurfaceKind::BallPatch(_)
+                | SurfaceKind::CurveBounded(_)
+                | SurfaceKind::Step(_)
+                | SurfaceKind::OffsetSurface(_)
+                | SurfaceKind::SrfInVolume(_) => false,
+            }
     }
 
     /// Carry geometry depth through only the branches the native transform visits.
@@ -6781,6 +6857,56 @@ pub use crate::error::SM_UNSURE as UNSURE;
 /// `SM_ERR_UNKNOWN` (`SmMessages.h`): the status of an unused failure record.
 pub use crate::error::SM_ERR_UNKNOWN;
 
+/// What a curve drop left on its failure record ([`DropCurveFail`]; upstream's
+/// `m_sFailStatus`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DropOutcome {
+    /// The drop succeeded (`SM_SUCCESS`).
+    Dropped,
+    /// No drop has written the record ([`SM_ERR_UNKNOWN`], upstream's uninitialised member).
+    Unset,
+    /// The drop gave up, and why.
+    Stopped(DropStop),
+}
+
+impl DropOutcome {
+    /// The outcome an upstream status names: `SM_SUCCESS` dropped, [`SM_ERR_UNKNOWN`]
+    /// unset, any other status a stop ([`DropStop::from_status`]).
+    #[must_use]
+    pub const fn from_status(status: i32) -> Self {
+        match status {
+            SM_ERR_UNKNOWN => Self::Unset,
+            _ => match DropStop::from_status(status) {
+                Some(stop) => Self::Stopped(stop),
+                None => Self::Dropped,
+            },
+        }
+    }
+
+    /// The upstream status of this outcome (the inverse of [`DropOutcome::from_status`]),
+    /// which the goldens record while they record statuses.
+    #[must_use]
+    pub const fn status(self) -> i32 {
+        match self {
+            Self::Dropped => crate::error::SM_SUCCESS,
+            Self::Unset => SM_ERR_UNKNOWN,
+            Self::Stopped(stop) => stop.status(),
+        }
+    }
+
+    /// The stop a caller reads from the record as a failure: `None` for a drop that
+    /// succeeded, [`DropStop::Unrecorded`] for a record no drop wrote.
+    #[must_use]
+    pub const fn stop(self) -> Option<DropStop> {
+        match self {
+            Self::Dropped => None,
+            Self::Unset => Some(DropStop::Unrecorded),
+            Self::Stopped(stop) => Some(stop),
+        }
+    }
+}
+
 /// `SM_SS_NONE` (`SmTypes.h`): no singular sides.
 pub const SS_NONE: u64 = 0;
 
@@ -6883,8 +7009,8 @@ impl CreateUvTrimCurvePathType {
 /// keeps pointers to (they are never dereferenced).
 #[derive(Debug, Clone)]
 pub struct DropCurveFail<O> {
-    /// `m_sFailStatus`: the failing status ([`SM_ERR_UNKNOWN`] when unused).
-    pub fail_status: i32,
+    /// `m_sFailStatus`: how the drop ended ([`DropOutcome::Unset`] when unused).
+    pub outcome: DropOutcome,
     /// `m_lFromCall`: 0 unused, 1 `DropCurve`, 2 `DropAndTrimCurve`, 3
     /// `CreateUVTrimCurve`.
     pub from_call: u64,
@@ -6951,7 +7077,7 @@ pub struct DropCurveFail<O> {
 #[derive(Debug, Clone)]
 pub struct DropCurveFailArgs<'a, O> {
     /// arg 1, `sFailStatus`.
-    pub fail_status: i32,
+    pub outcome: DropOutcome,
     /// arg 2, `lFromCall`.
     pub from_call: u64,
     /// arg 3, `eCreatePathType`.
@@ -7013,7 +7139,7 @@ pub struct DropCurveFailArgs<'a, O> {
 impl<O> Default for DropCurveFailArgs<'_, O> {
     fn default() -> Self {
         Self {
-            fail_status: SM_ERR_UNKNOWN,
+            outcome: DropOutcome::Unset,
             from_call: 0,
             create_path_type: CreateUvTrimCurvePathType::Unknown,
             has_context: false,
@@ -7050,7 +7176,7 @@ impl<O: SolutionObject> Default for DropCurveFail<O> {
     /// `SmDropCurveFail()`: [`DropCurveFail::un_init`] with no B-rep.
     fn default() -> Self {
         let mut s = Self {
-            fail_status: SM_ERR_UNKNOWN,
+            outcome: DropOutcome::Unset,
             from_call: 0,
             create_path_type: CreateUvTrimCurvePathType::Unknown,
             has_context: false,
@@ -7089,7 +7215,7 @@ impl<O: SolutionObject> Default for DropCurveFail<O> {
 impl<O: SolutionObject> DropCurveFail<O> {
     /// Resets to the unused state (`UnInit`); the B-rep is kept.
     pub fn un_init(&mut self) {
-        self.fail_status = SM_ERR_UNKNOWN; // mem 1
+        self.outcome = DropOutcome::Unset; // mem 1
         self.from_call = 0;
         self.create_path_type = CreateUvTrimCurvePathType::Unknown; // mem 3
 
@@ -7132,13 +7258,13 @@ impl<O: SolutionObject> DropCurveFail<O> {
     /// Whether the record is unused (`IsUnInit`).
     #[must_use]
     pub const fn is_un_init(&self) -> bool {
-        self.fail_status == SM_ERR_UNKNOWN
+        matches!(self.outcome, DropOutcome::Unset)
     }
 
     /// Records a failure (`Set`): every member from `args`; the arrays are copied
     /// (the UV curves only with a context); the B-rep is kept.
     pub fn set(&mut self, args: &DropCurveFailArgs<'_, O>) {
-        self.fail_status = args.fail_status;
+        self.outcome = args.outcome;
         self.from_call = args.from_call;
         self.create_path_type = args.create_path_type;
         // DropCurve(Input args)
@@ -8356,8 +8482,9 @@ impl Surface {
 /// tolerance recorded from the face reached (a copy has neither) and the notification
 /// identity say which object the surface is and who owns it, not what it is; a digest of a
 /// neighbourhood writes the face's tolerance itself. The cache slot and the memos are caches.
-/// A surface that keeps a blend's definition, and the kinds that hold curves, other surfaces
-/// or volumes with state of their own, have no digest yet.
+/// A surface that keeps a corner's, a draft's or a section blend's definition, and the kinds
+/// that hold other surfaces or volumes with state of their own, have no digest yet; a surface
+/// of revolution or extrusion has its generator curve's (none for a curve kind with none).
 impl crate::geom::content::Content for Surface {
     fn content(&self, d: &mut crate::geom::content::Digest) -> Option<()> {
         let Self {
@@ -8375,15 +8502,27 @@ impl crate::geom::content::Content for Surface {
             fitted_net: _,
         } = self;
         // Not upstream (#11615): of the kept definitions, a screw-swept wall's has a digest
-        // (a thread's or a coil's), written before its net with whether the net is fitted to
-        // it; the others (rounds, corners, drafts, section and foot blends) have none yet, so
-        // their faces are never clean
+        // (a thread's or a coil's), a certified offset sheet's and an exact round's (check-once:
+        // a shell's faces and a plane or cylinder fillet's, so a later feature's check meets them
+        // as clean instead of testing them against their exact definitions again), each written
+        // before its net with whether the net is fitted to it; the others (corners, drafts,
+        // section and foot blends) have none yet, so their faces are never clean
         if let Some(definition) = definition {
-            let KeptDefinition::Sweep(sweep) = definition.as_ref() else {
-                return None;
-            };
-            d.tag(0x5EE9);
-            sweep.content(d)?;
+            match definition.as_ref() {
+                KeptDefinition::Sweep(sweep) => {
+                    d.tag(0x5EE9);
+                    sweep.content(d)?;
+                }
+                KeptDefinition::Offset(offset) => {
+                    d.tag(0x0FF5);
+                    offset.content(d)?;
+                }
+                KeptDefinition::Round(round) => {
+                    d.tag(0xE0D7);
+                    round.content(d)?;
+                }
+                _ => return None,
+            }
             d.bool(self.net_is_fitted());
         }
         match self.kind() {
@@ -8405,6 +8544,18 @@ impl crate::geom::content::Content for Surface {
             }
             SurfaceKind::Torus(s) => {
                 d.tag(5);
+                s.content(d)
+            }
+            // check-once: a surface of revolution or of extrusion (a plane or cylinder fillet's
+            // round, a revolved or extruded face), as it evaluates: its generator through the
+            // curve's own digest (none for a curve kind with none), with the tags
+            // [`Surface::eval_content`] writes them under
+            SurfaceKind::SurfOfRevolution(s) => {
+                d.tag(6);
+                s.content(d)
+            }
+            SurfaceKind::SurfOfExtrusion(s) => {
+                d.tag(7);
                 s.content(d)
             }
             // Not upstream: a procedural blend (a round rolled between two faces), as it
@@ -9517,13 +9668,40 @@ mod tests {
         );
     }
 
+    /// An outcome gives back the status it was made from, for every number a goldens runner
+    /// writes into a drop record (0 to 1100), the named statuses, both sides of them and the
+    /// extremes; a record no drop wrote reads as the stop `Unrecorded`, a dropped one as no
+    /// stop (RFC 0024 §8.4).
+    #[test]
+    fn a_drop_outcome_gives_back_the_status_it_was_made_from() {
+        for status in (-2..=1200).chain([i32::MIN, i32::MAX]) {
+            let outcome = DropOutcome::from_status(status);
+            assert_eq!(outcome.status(), status, "{outcome:?}");
+            assert_eq!(
+                outcome.stop().map(DropStop::status),
+                (status != crate::error::SM_SUCCESS).then_some(status),
+                "{outcome:?}"
+            );
+        }
+        assert_eq!(
+            DropOutcome::from_status(crate::error::SM_SUCCESS),
+            DropOutcome::Dropped
+        );
+        assert_eq!(DropOutcome::from_status(SM_ERR_UNKNOWN), DropOutcome::Unset);
+        assert_eq!(
+            DropOutcome::from_status(crate::error::SM_ERR_OUTSIDE_OF_DOMAIN),
+            DropOutcome::Stopped(DropStop::OutsideDomain)
+        );
+        assert_eq!(DropOutcome::Unset.stop(), Some(DropStop::Unrecorded));
+    }
+
     #[test]
     fn drop_curve_fail_record() {
         let mut f: DropCurveFail<ObjectRef2> = DropCurveFail::default();
         assert!(f.is_un_init());
         let knots = [0.0, 1.0];
         f.set(&DropCurveFailArgs {
-            fail_status: 1001,
+            outcome: DropOutcome::Stopped(DropStop::Step(1001)),
             from_call: 1,
             knots: Some(&knots),
             ..DropCurveFailArgs::default()
@@ -9532,7 +9710,7 @@ mod tests {
         assert_eq!(f.knots, knots.to_vec());
         let mut g = DropCurveFail::default();
         g.assign(&f);
-        assert_eq!(g.fail_status, 1001);
+        assert_eq!(g.outcome, DropOutcome::Stopped(DropStop::Step(1001)));
         f.un_init();
         assert!(f.is_un_init() && f.knots.is_empty());
     }
@@ -10343,6 +10521,84 @@ mod order_dependence_tests {
         assert!(r.planar_generator());
         r.make_nurb(k).unwrap();
         Surface::from(r)
+    }
+
+    #[test]
+    fn ssi_derivative_order_bitwise_equality() {
+        use crate::surface::offset_surface::OffsetSurface;
+        let k = Kernel::default();
+        let plane = Surface::from(Plane::from_normal(Point3::ZERO, Vec3::Z));
+        let offset = Surface::from(OffsetSurface::new(&k, 0.25, sphere(&k, 2.0), true, 0).unwrap());
+        let ball_sphere = sphere(&k, 2.0);
+        let SurfaceKind::Sphere(ball_sphere) = ball_sphere.kind() else {
+            panic!("sphere fixture");
+        };
+        let ball = BallPatch::create(ball_sphere.base().base(), Point3::ZERO, 2.0).unwrap();
+        let surfaces = [
+            ("ball patch", Surface::from(ball)),
+            ("plane", plane),
+            ("cylinder", cylinder(&k, 2.0)),
+            ("cone", cone(&k)),
+            ("sphere", sphere(&k, 2.0)),
+            ("torus", torus(&k)),
+            ("revolution", revolved_line(&k, 2.0)),
+            (
+                "curve bounded",
+                Surface::from(
+                    CurveBoundedSurface::new(sphere(&k, 2.0), Vec::new(), Vec::new(), true)
+                        .unwrap(),
+                ),
+            ),
+            (
+                "STEP",
+                Surface::from(StepSurface::new(sphere(&k, 2.0), true).unwrap()),
+            ),
+            (
+                "extrusion",
+                Surface::from(
+                    SurfOfExtrusion::create_canonical(
+                        &k,
+                        Curve::from(
+                            crate::primitive::api_curves::create_line_segment(
+                                Point3::ZERO,
+                                Point3::new(2.0, 0.0, 0.0),
+                            )
+                            .unwrap(),
+                        ),
+                        Vec3::Z,
+                    )
+                    .unwrap(),
+                ),
+            ),
+            ("offset", offset),
+        ];
+        for (kind, surface) in surfaces {
+            let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+            for u in [0.0, 0.25, 0.37, 0.5, 0.75, 1.0] {
+                for v in [0.0, 0.25, 0.61, 0.75, 1.0] {
+                    let uv = domain.evaluate(u, v);
+                    for side in [Side::Left, Side::Right] {
+                        let flags = EvaluateFlags {
+                            u_side: side,
+                            v_side: side,
+                            only_upper_half: true,
+                            non_zero_tangents: true,
+                        };
+                        let first = surface.evaluate(&k, uv, 1, 1, flags).unwrap();
+                        let second = surface.evaluate(&k, uv, 2, 2, flags).unwrap();
+                        for (i, j) in [(0, 0), (1, 0), (0, 1)] {
+                            let a = first[i][j];
+                            let b = second[i][j];
+                            assert_eq!(
+                                [a.x.to_bits(), a.y.to_bits(), a.z.to_bits()],
+                                [b.x.to_bits(), b.y.to_bits(), b.z.to_bits()],
+                                "kind={kind}, uv={uv:?}, side={side:?}, entry=({i},{j})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// The curves' points at nine parameters each, to compare two results bit for bit.

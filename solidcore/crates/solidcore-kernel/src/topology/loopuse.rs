@@ -124,8 +124,8 @@ use crate::topology::face::p3 as face3;
 use crate::topology::topology as topo;
 use crate::topology::vertexuse as vu1;
 use crate::topology::{
-    Brep, EdgeId, EdgeuseId, EdgeuseOwner, FaceId, FaceuseId, LoopId, LoopuseId, LoopuseStart,
-    ShellId, VertexId, VertexuseId, VertexuseOwner,
+    Brep, BrepEdit, EdgeId, EdgeuseId, EdgeuseOwner, FaceId, FaceuseId, LoopId, LoopuseId,
+    LoopuseStart, ShellId, VertexId, VertexuseId, VertexuseOwner,
 };
 
 const OP: &str = "topology::loopuse";
@@ -133,8 +133,9 @@ const OP: &str = "topology::loopuse";
 /// Topology access shared by mutable queries and queries over prepared UV trims.
 /// Only the mutable view may create a missing trim, at the original lazy call site.
 pub(crate) enum QueryTopology<'a> {
-    /// The ordinary query path, which may attach missing UV trim curves lazily.
-    Mutable(&'a mut Brep),
+    /// The ordinary query path, which may attach missing UV trim curves lazily: written only
+    /// through [`BrepEdit::edit`] (copy on write under [`Brep::with_rollback_on_write`]).
+    Mutable(BrepEdit<'a>),
     /// A read-only query; missing trims are reported only when actually needed.
     Prepared(&'a Brep),
     /// A read-only solve that can ask its caller to create an actually visited trim.
@@ -159,6 +160,13 @@ impl QueryTopology<'_> {
     pub(crate) fn ensure_trim_curve(&mut self, k: &Kernel, eu: EdgeuseId) -> Result<bool> {
         match self {
             Self::Mutable(b) => {
+                // an existing trim is read: the fetch writes only to make a missing one
+                if let Ok(Some(fetch)) =
+                    crate::topology::edgeuse::p3::existing_uv_trim_curve(b, eu, false)
+                {
+                    return Ok(fetch.status.is_ok());
+                }
+                let b = b.edit()?;
                 let fetch = crate::topology::edgeuse::p3::get_or_create_uv_trim_curve(
                     k, b, eu, false, false, true,
                 )?;
@@ -194,7 +202,7 @@ fn prepared_trim(
     Ok(b.edgeuse(eu)?
         .drop_curve_fail
         .as_deref()
-        .is_none_or(|f| f.fail_status == crate::error::SM_SUCCESS))
+        .is_none_or(|f| f.outcome == crate::surface::surface::p2::DropOutcome::Dropped))
 }
 
 /// `SmLoopuse_TYPE` (`TOPO_BASE_TYPE + 4`).
@@ -1493,7 +1501,7 @@ pub fn uv_corner_boundaries(
     uv_domain: &Extent2d,
     tol: f64,
 ) -> Result<UvCorners> {
-    uv_corner_boundaries_with_topology(k, &mut QueryTopology::Mutable(b), l, uv_domain, tol)
+    uv_corner_boundaries_with_topology(k, &mut QueryTopology::Mutable(b.into()), l, uv_domain, tol)
 }
 
 /// Shared corner walk; prepared topology rejects missing trims only when visited.
@@ -1674,21 +1682,24 @@ pub fn is_loopuse_side_in_surface(
 
 /// The box of loop `l` in its face's surface parameters: the union of the tight boxes of its
 /// first loop use's edge uses' UV trim curves (made where the face has none yet), each the
-/// trim's 3D box's first two coordinates. `None` when a trim curve can't be made or bounded
-/// (an upstream status), or the box isn't finite with some width both ways.
+/// trim's 3D box's first two coordinates. `None` when a trim curve can't be made (the fetch
+/// records a failing status, or fails with an operation failure,
+/// [`SolidError::is_operation_failure`]) or bounded (an operation failure), or the box isn't
+/// finite with some width both ways.
 ///
 /// # Errors
 ///
-/// Those of the loop and edge use lookups, other than an upstream status.
+/// Those of the loop and edge use lookups, and the errors the trim curve's fetch or bound
+/// returns that are not operation failures.
 pub fn loop_uv_span(k: &Kernel, b: &mut Brep, l: LoopId) -> Result<Option<Extent2d>> {
     use crate::topology::edgeuse::p3::get_or_create_uv_trim_curve;
-    let upstream = |e: &SolidError| e.sm_status().is_some();
+    let op_failure = SolidError::is_operation_failure;
     let (lu, _) = loop_loopuses(b, l)?;
     let mut span: Option<Extent2d> = None;
     for eu in eu1::loopuse_edgeuses(b, lu)? {
         let fetched = match get_or_create_uv_trim_curve(k, b, eu, false, false, true) {
             Ok(f) => f,
-            Err(e) if upstream(&e) => return Ok(None),
+            Err(e) if op_failure(&e) => return Ok(None),
             Err(e) => return Err(e),
         };
         if fetched.status.is_err() {
@@ -1699,7 +1710,7 @@ pub fn loop_uv_span(k: &Kernel, b: &mut Brep, l: LoopId) -> Result<Option<Extent
         };
         let e = match uv.calculate_tight_bounding_box(k, &uv.natural_interval()) {
             Ok(e) => e,
-            Err(e) if upstream(&e) => return Ok(None),
+            Err(e) if op_failure(&e) => return Ok(None),
             Err(e) => return Err(e),
         };
         let e = Extent2d::from_bounds(e.min().x, e.min().y, e.max().x, e.max().y);
@@ -2393,7 +2404,9 @@ mod tests {
         }
         b.edgeuse_mut(eu(0)).unwrap().drop_curve_fail =
             Some(Box::new(crate::surface::surface::p2::DropCurveFail {
-                fail_status: crate::error::SM_ERR,
+                outcome: crate::surface::surface::p2::DropOutcome::Stopped(
+                    crate::error::topology::DropStop::Step(crate::error::SM_ERR),
+                ),
                 ..crate::surface::surface::p2::DropCurveFail::default()
             }));
         // This use's recorded failure is observed; its mate uses the same trim
@@ -2414,7 +2427,7 @@ mod tests {
                 expected,
             );
             assert_eq!(
-                QueryTopology::Mutable(&mut b)
+                QueryTopology::Mutable((&mut b).into())
                     .ensure_trim_curve(&k, edgeuse)
                     .unwrap(),
                 expected,

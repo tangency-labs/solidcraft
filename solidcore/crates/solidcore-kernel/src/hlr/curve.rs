@@ -103,6 +103,32 @@ fn on_both_surfaces(c: &C3, surfaces: &[Box<crate::eval::Surface>; 2], tolerance
 }
 
 impl C3 {
+    /// An estimate of the heap the curve owns: a spline's knots, control points and Bézier
+    /// pieces, a polyline's points.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        match self {
+            C3::Line { .. } | C3::Arc { .. } => 0,
+            C3::Spline {
+                knots,
+                points,
+                pieces,
+                ..
+            } => {
+                knots.capacity() * size_of::<f64>()
+                    + points.capacity() * size_of::<[f64; 4]>()
+                    + pieces.capacity() * size_of::<([f64; 2], Vec<[f64; 4]>)>()
+                    + pieces
+                        .iter()
+                        .map(|(_, p)| p.capacity() * size_of::<[f64; 4]>())
+                        .sum::<usize>()
+            }
+            C3::Polyline(points) => points.capacity() * size_of::<Vec3>(),
+        }
+    }
+}
+
+impl C3 {
     /// The bounded curve of an edge. A line, circle or ellipse with a NURBS form has its bounds
     /// on the form ([`Edge::parameters`]): a line's ends are evaluated there, a conic's angles come
     /// from [`solidcore_ops::label::edge_curve_interval`].

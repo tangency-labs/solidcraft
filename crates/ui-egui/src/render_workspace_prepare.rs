@@ -1326,7 +1326,15 @@ mod native {
                     let _ = req.reply.send(json!({"ok":false,"error":error}));
                     return None;
                 }
-                let mut value = json!({"ok":false,"error":"native render preparation must be sent as an individual engine.execute request"});
+                // `not run:` is how an app reply says it ran nothing for the request, and a caller
+                // that reads it must not report the call as one that may have run
+                // (solidcraft_control::NOT_RUN, #23754). Without it the MCP server answered "it may
+                // have run: inspect the design before sending it again" for a batch whose render
+                // step never reached the render host at all, and whose design is unchanged.
+                let mut value = json!({
+                    "ok": false,
+                    "error": format!("{} native render preparation must be sent as an individual engine.execute request", solidcraft_control::NOT_RUN)
+                });
                 if let Some(level) = echo {
                     value["param_check"] = json!(level.name());
                 }

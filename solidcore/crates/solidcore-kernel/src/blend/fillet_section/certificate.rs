@@ -176,17 +176,16 @@
 use super::definition_box::{definition_partials_over_box, GnDefFace, GnDefs};
 use super::form::{binom, gn_form_normalized, GnSectionFormT};
 use super::interval::{cmax, cmin, round_down, round_up, Ivl};
-use super::series::{v_hull, GnScalar, Ser, Trunc, VSer, MAX_E, MAX_S, TAYLOR, V3, VZ};
+use super::series::{GnScalar, Ser, Trunc, VSer, MAX_E, MAX_S, TAYLOR, VZ};
 use super::station::{
-    ders_basis_flat, gn_evaluate_point_ref, gn_evaluate_vn, gn_jacobian_ref, gn_solve_station_with,
-    gn_top_jets, knot, smax, solve4, span, GnIncremental, GnStation, GnSystem, Nurbs, Partials,
-    StationOptions,
+    gn_evaluate_point_ref, gn_evaluate_vn, gn_jacobian_ref, gn_solve_station_with, gn_top_jets,
+    knot, smax, solve4, span, GnIncremental, GnStation, GnSystem, Nurbs, Partials, StationOptions,
 };
 use super::tay::{
     gn_half_angle, gn_invert, gn_target, tay_sqrt, GnAreaCells, Ring, Tay, TayScalar, TAY,
 };
 use super::taylor_model::Tm;
-use crate::error::blend::{BlendFailure, SectionDegeneracy, SectionLimit, SectionProof};
+use crate::error::blend::{BlendFailure, SectionLimit, SectionProof};
 use crate::error::{Result, SolidError};
 use crate::geom::krawczyk::{contraction_in, k_operator, radii_in};
 pub use crate::geom::nurbs_enclosure::{
@@ -197,6 +196,9 @@ pub use crate::geom::nurbs_enclosure::{
 };
 use crate::kernel::Kernel;
 use crate::nurbs::b_spline_curve::BSplineCurve;
+pub use crate::nurbs::curve_enclosure::{
+    curve_derivs_over, curve_derivs_over_about, curve_derivs_over_centred, NurbsCurve,
+};
 use crate::surface::surface::Surface;
 
 const OP: &str = "blend::fillet_section::certificate";
@@ -220,291 +222,6 @@ macro_rules! gn_try {
             Err(_) => return Ok($none),
         }
     };
-}
-
-/// `sm_NurbsCurve`: a NURBS curve's data (the leader), as [`Nurbs`].
-#[derive(Clone, Debug, PartialEq)]
-pub struct NurbsCurve {
-    /// The degree.
-    pub p: usize,
-    /// The number of control points.
-    pub n: usize,
-    /// The full knot vector.
-    pub u: Vec<f64>,
-    /// The homogeneous control points `(x w, y w, z w, w)`.
-    pub pw: Vec<f64>,
-}
-
-impl NurbsCurve {
-    /// `sm_NurbsCurveOf`: the data of a B-spline curve.
-    ///
-    /// # Errors
-    ///
-    /// `SM_ERR` when the curve has no NURB, its degree, knots and control points do not
-    /// agree, or a weight is not positive.
-    pub fn of(c: &BSplineCurve) -> Result<Self> {
-        let (knots, mult) = c.knots(None)?;
-        let (cps, ws) = c.control_polygon()?;
-        let p = c.degree()?;
-        let n = cps.len();
-        let mut u = Vec::new();
-        for (&k, &m) in knots.iter().zip(&mult) {
-            for _ in 0..m {
-                u.push(k);
-            }
-        }
-        // "SmGnSectionFSG: the centre line's NURBS data do not agree"
-        if p < 1 {
-            return Err(SolidError::blend(
-                OP,
-                BlendFailure::SectionUnsupported(SectionLimit::DegreeBelowOne),
-            ));
-        }
-        if u.len() != n + p + 1 {
-            return Err(SolidError::blend(
-                OP,
-                BlendFailure::Defect {
-                    why: "the curve's knots do not number its control points plus its order: \
-                          a B-spline curve the kernel holds keeps the two consistent",
-                },
-            ));
-        }
-        let rational = ws.len() == cps.len();
-        let mut pw = Vec::new();
-        for (i, cp) in cps.iter().enumerate() {
-            let w = if rational {
-                ws.get(i).copied().unwrap_or(f64::NAN)
-            } else {
-                1.0
-            };
-            let positive = w > 0.0;
-            if !positive {
-                return Err(SolidError::blend(
-                    OP,
-                    BlendFailure::SectionUnsupported(SectionLimit::CurveWeightNotPositive),
-                ));
-            }
-            pw.extend_from_slice(&[cp.x * w, cp.y * w, cp.z * w, w]);
-        }
-        Ok(Self { p, n, u, pw })
-    }
-}
-
-/// `sm_CurveDerivsOver`: the derivatives `D[0..=ld]` of the curve's polynomial piece
-/// `piece` (the span of the knots it starts at; `None`: each piece `s` covers) for every
-/// parameter in `s`, enclosed (hulled over the pieces).
-///
-/// # Errors
-///
-/// `SM_ERR` when no piece covers `s`.
-pub fn curve_derivs_over(
-    cn: &NurbsCurve,
-    s: Ivl,
-    ld: usize,
-    piece: Option<usize>,
-) -> Result<Vec<V3<Ivl>>> {
-    derivs_over(cn, s, ld, piece, CurveShift::None)
-}
-
-/// [`curve_derivs_over`] of the curve moved by `−about`: the derivatives of `C − about`,
-/// the homogeneous curve's point derivatives taken less `about` times the weight's, in
-/// intervals, before the quotient. The derivatives of order above 0 are those of `C`;
-/// enclosed about a point near `s` they are far narrower where the weights vary (the
-/// quotient's `w_i C` terms are of the size of `C − about`, not of `C`'s distance from the
-/// origin), as [`nurbs_partials_over_piece_about`] encloses a surface's partials.
-///
-/// # Errors
-///
-/// As [`curve_derivs_over`].
-pub fn curve_derivs_over_about(
-    cn: &NurbsCurve,
-    s: Ivl,
-    ld: usize,
-    piece: Option<usize>,
-    about: [f64; 3],
-) -> Result<Vec<V3<Ivl>>> {
-    derivs_over(cn, s, ld, piece, CurveShift::About(about))
-}
-
-/// [`curve_derivs_over`], the rational quotient on each non-degenerate piece taken about the
-/// curve's point at the piece's middle `o` and added back to `D[0]` (`(C − o) + o`), with no
-/// extra basis evaluation. On a rational curve far from the origin every derivative is far
-/// narrower than from the origin (as [`nurbs_partials_within_span_centred`] centres a
-/// surface's partials); a single-point interval (`a == b`), or a piece where `o` is not
-/// finite, is enclosed identically to [`curve_derivs_over`].
-///
-/// # Errors
-///
-/// As [`curve_derivs_over`].
-pub fn curve_derivs_over_centred(
-    cn: &NurbsCurve,
-    s: Ivl,
-    ld: usize,
-    piece: Option<usize>,
-) -> Result<Vec<V3<Ivl>>> {
-    derivs_over(cn, s, ld, piece, CurveShift::Middle)
-}
-
-/// The point the rational quotient of [`derivs_over`] is taken about.
-#[derive(Clone, Copy)]
-enum CurveShift {
-    /// The origin: the derivatives of `C`.
-    None,
-    /// `about`: the derivatives of `C − about` ([`curve_derivs_over_about`]).
-    About([f64; 3]),
-    /// Each non-degenerate piece's midpoint `o`, added back to `D[0]`
-    /// ([`curve_derivs_over_centred`]).
-    Middle,
-}
-
-/// [`curve_derivs_over`], the quotient taken about the point `shift` names.
-fn derivs_over(
-    cn: &NurbsCurve,
-    s: Ivl,
-    ld: usize,
-    piece: Option<usize>,
-    shift: CurveShift,
-) -> Result<Vec<V3<Ivl>>> {
-    let k0 = piece.unwrap_or_else(|| span(&cn.u, cn.p, cn.n, s.lo));
-    let k1 = piece.unwrap_or_else(|| span(&cn.u, cn.p, cn.n, s.hi));
-    let fixed = piece.is_some();
-    let p = cn.p;
-    let mut first = true;
-    let mut rd = vec![VZ; ld + 1];
-    for k in k0..=k1 {
-        let ki = k as isize;
-        let has_span = knot(&cn.u, ki) < knot(&cn.u, ki + 1);
-        if !has_span {
-            continue; // a knot repeated: no span
-        }
-        let a = if k == p || fixed {
-            s.lo
-        } else {
-            cmax(s.lo, knot(&cn.u, ki))
-        };
-        let b = if k + 1 == cn.n || fixed {
-            s.hi
-        } else {
-            cmin(s.hi, knot(&cn.u, ki + 1))
-        };
-        // an interval that ends on a knot is the span it lies in, not also the next one's
-        // end point
-        if a > b || (a == b && s.lo < s.hi) {
-            continue;
-        }
-        // the homogeneous curve is a polynomial of degree p on the span: its derivatives
-        // over [a, b] are its Taylor polynomials at the middle m, from exact point
-        // derivatives (rounding only)
-        let m = 0.5 * (a + b);
-        let nb = ders_basis_flat(&cn.u, k, p, Ivl::from(m), p);
-        let mut am = vec![VZ; p + 1];
-        let mut wm = vec![IZ; p + 1];
-        for d in 0..=p {
-            let (mut x, mut y, mut z, mut w) = (IZ, IZ, IZ, IZ);
-            for j in 0..=p {
-                // k >= p (sm_Span)
-                let li = 4 * (k + j - p);
-                let nj = nb.at(d as isize, j as isize);
-                x = x + nj * Ivl::from(pw_at(&cn.pw, li));
-                y = y + nj * Ivl::from(pw_at(&cn.pw, li + 1));
-                z = z + nj * Ivl::from(pw_at(&cn.pw, li + 2));
-                w = w + nj * Ivl::from(pw_at(&cn.pw, li + 3));
-            }
-            if let (Some(ad), Some(wd)) = (am.get_mut(d), wm.get_mut(d)) {
-                *ad = V3 { x, y, z };
-                *wd = w;
-            }
-        }
-        let (about, add_back) = match shift {
-            CurveShift::None => (None, false),
-            CurveShift::About(o) => (Some(o), false),
-            CurveShift::Middle if a == b => (None, false),
-            CurveShift::Middle => {
-                // The curve's point at the piece's middle, as doubles: any finite point is
-                // sound, and this makes C − o smallest over [a, b].
-                let a0 = at1(&am, 0, VZ);
-                let w0 = at1(&wm, 0, IZ).mid();
-                let o = [a0.x.mid() / w0, a0.y.mid() / w0, a0.z.mid() / w0];
-                let finite = o.iter().all(|x| x.is_finite());
-                (finite.then_some(o), finite)
-            }
-        };
-        if let Some([ox, oy, oz]) = about {
-            for (ad, &w) in am.iter_mut().zip(&wm) {
-                // (A − o w): the homogeneous form of C − o
-                ad.x = ad.x - Ivl::from(ox) * w;
-                ad.y = ad.y - Ivl::from(oy) * w;
-                ad.z = ad.z - Ivl::from(oz) * w;
-            }
-        }
-        let dt = Ivl::new(a, b) - Ivl::from(m);
-        let mut av = vec![VZ; ld + 1];
-        let mut wv = vec![IZ; ld + 1];
-        for d in 0..=ld {
-            let (mut x, mut y, mut z, mut w, mut pwr) = (IZ, IZ, IZ, IZ, Ivl::from(1.0));
-            let mut f = 1.0_f64;
-            for j in d..=p {
-                if j > d {
-                    pwr = pwr * dt;
-                    f *= (j - d) as f64;
-                }
-                let c = pwr * (Ivl::from(1.0) / Ivl::from(f));
-                let aj = at1(&am, j, VZ);
-                x = x + aj.x * c;
-                y = y + aj.y * c;
-                z = z + aj.z * c;
-                w = w + at1(&wm, j, IZ) * c;
-            }
-            if let (Some(ad), Some(wd)) = (av.get_mut(d), wv.get_mut(d)) {
-                *ad = V3 { x, y, z };
-                *wd = w;
-            }
-        }
-        let w0 = at1(&wv, 0, IZ);
-        let mut cv = vec![VZ; ld + 1];
-        for d in 0..=ld {
-            let mut v = at1(&av, d, VZ);
-            let mut c = 1.0_f64;
-            for i in 1..=d {
-                c = c * (d - i + 1) as f64 / i as f64;
-                let wi = at1(&wv, i, IZ);
-                let cdi = at1(&cv, d - i, VZ);
-                v.x = v.x - Ivl::from(c) * wi * cdi.x;
-                v.y = v.y - Ivl::from(c) * wi * cdi.y;
-                v.z = v.z - Ivl::from(c) * wi * cdi.z;
-            }
-            if let Some(cd) = cv.get_mut(d) {
-                *cd = V3 {
-                    x: v.x / w0,
-                    y: v.y / w0,
-                    z: v.z / w0,
-                };
-            }
-        }
-        if let (true, Some([ox, oy, oz])) = (add_back, about) {
-            // C = (C − o) + o, rounded outward
-            if let Some(c0) = cv.first_mut() {
-                c0.x = c0.x + Ivl::from(ox);
-                c0.y = c0.y + Ivl::from(oy);
-                c0.z = c0.z + Ivl::from(oz);
-            }
-        }
-        for (r, c) in rd.iter_mut().zip(&cv) {
-            if first {
-                *r = *c;
-            } else {
-                *r = v_hull(*r, *c);
-            }
-        }
-        first = false;
-    }
-    if first {
-        return Err(SolidError::blend(
-            OP,
-            BlendFailure::SectionDegenerate(SectionDegeneracy::NoSpanCoversInterval),
-        ));
-    }
-    Ok(rd)
 }
 
 /// The piece's control weights' range where the box lies inside its closed knot span (the
@@ -1385,6 +1102,64 @@ pub(crate) fn gn_enclose_over_using(
             enclose_by_cells(faces_n, ends, at.s, &x1, low, enclose)
         }
         Inner::Excluded | Inner::Straddles(_) | Inner::Unproved => Ok(None),
+    }
+}
+
+/// The feet over `at` (piecewise, no definitions, order `order_s` in s and 0 in tau) where
+/// their first box crosses a face's knot line below [`FEET_BOX_CONTINUITY`] (T-4812): each
+/// face whose part of the box crosses such a line taken on the one polynomial piece the
+/// point `held` (its `(u, v)`) lies in, continued over the box; the other face as
+/// [`gn_enclose_over_using`] takes it, the hull of its parts. One solve, no cells: the
+/// continued piece is smooth, so Krawczyk's operator is exact on its system at any order.
+///
+/// Only for a caller that knows every foot over `at.s` lies in that piece's closed span,
+/// where the continued piece is the face: the definition box's net piece, between two of
+/// its stations (`partials_on` in [`super::definition_box`] states why). `None` where no
+/// face's first box crosses such a line (not this case), where Krawczyk's test fails, or
+/// where the root it proves does not meet the piece's closed span (not on the face).
+///
+/// # Errors
+///
+/// As [`gn_enclose_over`]; a box past a face's end its kind does not continue is refused
+/// by name (`FootPastDomainEnd`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gn_enclose_on_held_pieces(
+    k: &Kernel,
+    faces_n: [&Nurbs; 2],
+    leader_n: &NurbsCurve,
+    at: &SpanAt,
+    r: [f64; 2],
+    side: [f64; 2],
+    order_s: usize,
+    ends: [EndContinuation; 2],
+    held: [[f64; 2]; 2],
+) -> Result<Option<Enclosure>> {
+    let (_, x0) = guess_box(at);
+    let low = low_lines_in(faces_n, &x0);
+    if !low.iter().any(|&l| l) {
+        return Ok(None);
+    }
+    let [n0, n1] = faces_n;
+    let [[u0, v0], [u1, v1]] = held;
+    let cell = |n: &Nurbs, low: bool, u: f64, v: f64| {
+        if low {
+            FaceCell::Piece(span(&n.u, n.p, n.nu, u), span(&n.v, n.q, n.nv, v))
+        } else {
+            FaceCell::Hull
+        }
+    };
+    let [l0, l1] = low;
+    let cells = [cell(n0, l0, u0, v0), cell(n1, l1, u1, v1)];
+    match enclose_over_cells(
+        k, faces_n, leader_n, at, r, side, 0, order_s, None, None, ends, cells, None, false,
+    )? {
+        Inner::Proved(e) => {
+            let (enc, b) = *e;
+            let [c0, c1] = cells;
+            let on = meets_own_cell(n0, c0, &b, 0) && meets_own_cell(n1, c1, &b, 1);
+            Ok(on.then_some(enc))
+        }
+        Inner::Excluded | Inner::Straddles(_) | Inner::Crosses(_) | Inner::Unproved => Ok(None),
     }
 }
 
@@ -4661,8 +4436,10 @@ pub fn gn_certify_span_reusing(
 #[cfg(test)]
 #[allow(clippy::needless_range_loop)]
 mod tests {
+    use super::super::series::V3;
     use super::super::station::{as_b_spline, gn_solve_station_counted, nurbs_partials, vec3};
     use super::*;
+    use crate::error::blend::SectionDegeneracy;
     use crate::geom::axis2_placement::Axis2Placement;
     use crate::geom::extent2d::Extent2d;
     use crate::math::det;
@@ -7257,6 +7034,143 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// T-4812: a span whose feet end on a face's knot line below `C^2` (a station there, as a
+    /// definition's net has one where a foot crosses a line), enclosed to order 2 in s, which
+    /// the cell path does not take. The face is a floor folded at x = 0 (degree 1, a simple
+    /// knot: `C^0` by count), flat for x <= 0 and falling for x >= 0; the other the wall
+    /// y = -r. The ball's centre runs along `(x, 0, r)`, x from -0.004 to 0, its feet
+    /// `(x, -r, r)` and `(x, 0, 0)`, all on the flat piece. The one solve is not proved (its
+    /// box crosses the fold); on the piece the feet at the span's middle are in, continued,
+    /// it is proved and holds the feet. Held on the falling piece the continued root is off
+    /// that piece and nothing is proved; a span whose box crosses no such line is not this
+    /// case.
+    #[test]
+    fn feet_ending_on_a_low_knot_line_are_proved_on_the_held_piece() {
+        let k = Kernel::default();
+        let r = 1.0;
+        let net = |u: Vec<f64>, rows: &[[f64; 3]]| {
+            let mut pw = Vec::new();
+            for row in rows {
+                pw.extend([row[0], row[1], row[2], 1.0]);
+            }
+            Nurbs {
+                p: 1,
+                q: 1,
+                nu: rows.len() / 2,
+                nv: 2,
+                u,
+                v: vec![-3.0, -3.0, 3.0, 3.0],
+                pw,
+            }
+        };
+        let wall = net(
+            vec![-3.0, -3.0, 3.0, 3.0],
+            &[
+                [-3.0, -r, -3.0],
+                [-3.0, -r, 3.0],
+                [3.0, -r, -3.0],
+                [3.0, -r, 3.0],
+            ],
+        );
+        let floor = net(
+            vec![-1.0, -1.0, 0.0, 1.0, 1.0],
+            &[
+                [-1.0, -3.0, 0.0],
+                [-1.0, 3.0, 0.0],
+                [0.0, -3.0, 0.0],
+                [0.0, 3.0, 0.0],
+                [1.0, -3.0, -0.5],
+                [1.0, 3.0, -0.5],
+            ],
+        );
+        let (x0, x1) = (-0.004, 0.0);
+        let ln = NurbsCurve {
+            p: 1,
+            n: 2,
+            u: vec![0.0, 0.0, 1.0, 1.0],
+            pw: vec![x0, 0.0, r, 1.0, x1, 0.0, r, 1.0],
+        };
+        let x = |s: f64| x0 + (x1 - x0) * s;
+        let (rr, side) = ([r, r], [-1.0, 1.0]);
+        let ends = [EndContinuation::default(); 2];
+        let piece = |lo: f64, hi: f64| SpanAt {
+            s: Ivl::new(lo, hi),
+            xa: [x(lo), r, x(lo), 0.0],
+            xb: [x(hi), r, x(hi), 0.0],
+            ku: [0; 2],
+            kv: [0; 2],
+            leader: None,
+            piecewise: true,
+        };
+        let at = piece(0.0, 1.0);
+        let (_, b) = guess_box(&at);
+        assert_eq!(low_lines_in([&wall, &floor], &b), [false, true]);
+        // the one solve at order 2: its box crosses the fold, not proved
+        let one = gn_enclose_over_using(
+            &k,
+            [&wall, &floor],
+            &ln,
+            &at,
+            rr,
+            side,
+            0,
+            2,
+            None,
+            None,
+            ends,
+            2,
+        );
+        assert!(
+            matches!(one, Ok(None)),
+            "{:?}",
+            one.map(|e| e.map(|e| e.x[2].at(0, 0)))
+        );
+        let held = |u: f64| {
+            gn_enclose_on_held_pieces(
+                &k,
+                [&wall, &floor],
+                &ln,
+                &at,
+                rr,
+                side,
+                2,
+                ends,
+                [[x(0.5), r], [u, 0.0]],
+            )
+        };
+        // on the flat piece, the feet at the span's middle there
+        let e = held(x(0.5)).unwrap().expect("proved on the held piece");
+        for s in [0.0, 1.0] {
+            let want = [Vec3::new(x(s), -r, r), Vec3::new(x(s), 0.0, 0.0)];
+            for (f, w) in want.into_iter().enumerate() {
+                let xs = &e.f[f];
+                let got = V3 {
+                    x: xs.a[0].c[0][0],
+                    y: xs.a[1].c[0][0],
+                    z: xs.a[2].c[0][0],
+                };
+                assert!(holds(got, w), "foot {f} at s {s}: {w:?} not in {got:?}");
+            }
+        }
+        let u = e.x[2].at(0, 0);
+        assert!(u.lo <= x0 && 0.0 <= u.hi && u.hi < 1.0e-6, "floor u {u:?}");
+        // held on the falling piece: its continued root is off that piece
+        assert!(matches!(held(0.5), Ok(None)));
+        // a span whose box stays on the flat piece: not this case
+        let away = gn_enclose_on_held_pieces(
+            &k,
+            [&wall, &floor],
+            &ln,
+            &piece(0.0, 0.25),
+            rr,
+            side,
+            2,
+            ends,
+            [[x(0.1), r], [x(0.1), 0.0]],
+        );
+        assert!(matches!(away, Ok(None)));
     }
 
     /// #15183: a root on the circle's quarter knot just outside the guesses' box. The ball and
