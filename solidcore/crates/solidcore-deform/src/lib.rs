@@ -9,7 +9,8 @@
 
 pub mod deform;
 
+#[cfg(test)]
+pub(crate) use solidcore_kernel::primitive;
 pub(crate) use solidcore_kernel::{
-    blend, curve, error, geom, intersect, kernel, mass, math, nurbs, primitive, query, surface,
-    topology,
+    blend, curve, error, geom, intersect, kernel, mass, math, nurbs, query, surface, topology,
 };
