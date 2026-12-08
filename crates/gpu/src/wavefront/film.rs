@@ -80,7 +80,7 @@ pub fn render_linear_scanlines(
     let geometry = lower_scene_profile(
         scene,
         request.camera.target,
-        limits.triangles as usize,
+        limits.triangle_count() as usize,
         options.metal_energy_compensation,
         &mut glass,
         cancel,

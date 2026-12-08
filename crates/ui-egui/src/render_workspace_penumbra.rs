@@ -55,7 +55,7 @@ pub(super) fn controls(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     use crate::ui_kit::{Button, button};
     let label = tr!(app, "render.penumbra.title");
-    crate::ui_kit::section(ui, "penumbra_experimental", &label, false, |ui| {
+    crate::ui_kit::section(ui, "penumbra_experimental", label, false, |ui| {
         ui.small(tr!(app, "render.penumbra.help"));
         if app.render_workspace.view.method != ImageMethod::GpuRaytrace {
             ui.small(tr!(app, "render.penumbra.method"));
@@ -86,7 +86,7 @@ pub(super) fn controls(app: &mut SolveApp, ui: &mut egui::Ui) {
         let manual = app.render_workspace.penumbra_manual;
         let mut next = manual;
         let manual_label = tr!(app, "render.penumbra.manual");
-        crate::ui_kit::checkbox(ui, &manual_label, &mut next);
+        crate::ui_kit::checkbox(ui, manual_label, &mut next);
         app.render_workspace.penumbra_manual = next;
         let enabled = ready(app);
         let check = button(ui, tr!(app, "cmd.render_preflight"), Button::Enabled(enabled)).clicked();
