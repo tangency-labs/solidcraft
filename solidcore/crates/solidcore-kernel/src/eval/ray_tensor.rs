@@ -3,7 +3,7 @@
 //! The supplied coefficient intervals enclose the authoritative tile. No
 //! inference from sampled positions or display geometry enters an answer.
 
-use crate::geom::certified::next_up;
+use crate::geom::certified::{next_down, next_up};
 
 /// Maximum degree in either direction of a certified tile.
 pub const MAX_DEGREE: usize = 16;
@@ -29,15 +29,19 @@ pub enum RayProof {
 }
 
 /// A refusal to evaluate a ray or tile.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ProofError {
     /// Invalid tile controls or degrees.
+    #[error("invalid rational tile")]
     InvalidTile,
     /// Invalid ray coordinates or depth range.
+    #[error("invalid ray")]
     InvalidRay,
     /// The shared work budget was exhausted.
+    #[error("proof budget exhausted")]
     WorkExhausted,
     /// The required bounded allocation failed.
+    #[error("bounded proof allocation failed")]
     Allocation,
 }
 
@@ -86,6 +90,34 @@ impl Interval {
     /// Whether both endpoints are finite and ordered.
     pub fn is_finite(self) -> bool {
         self.lo.is_finite() && self.hi.is_finite() && self.lo <= self.hi
+    }
+
+    /// The range of the square, retaining its zero lower bound across the origin.
+    pub fn square(self) -> Self {
+        if !self.is_finite() {
+            return Self::WHOLE;
+        }
+        let low = if self.lo <= 0.0 && self.hi >= 0.0 {
+            0.0
+        } else {
+            self.lo.abs().min(self.hi.abs())
+        };
+        let high = self.lo.abs().max(self.hi.abs());
+        Self {
+            lo: next_down(low * low).max(0.0),
+            hi: next_up(high * high),
+        }
+    }
+    /// The positive square root of a nonnegative finite interval.
+    pub fn sqrt(self) -> Self {
+        if !self.is_finite() || self.lo < 0.0 {
+            Self::WHOLE
+        } else {
+            Self {
+                lo: next_down(self.lo.sqrt()).max(0.0),
+                hi: next_up(self.hi.sqrt()),
+            }
+        }
     }
 
     fn is_zero(self) -> bool {
@@ -483,14 +515,39 @@ fn prove_with(
 
 /// Split a Bézier curve into its two halves by enclosed de Casteljau steps.
 pub fn halve_curve(controls: &[Control], work: &mut usize) -> Result<[Vec<Control>; 2]> {
-    if !(2..=MAX_DEGREE + 1).contains(&controls.len()) {
+    // Surface ray certificates use degree 16; the same enclosure on a standalone
+    // trim must cover all spline degrees admitted by the native face evaluator.
+    const CAPACITY: usize = super::form_guide_curves::MAX_DEGREE + 1;
+    if !(2..=CAPACITY).contains(&controls.len()) {
         return Err(ProofError::InvalidTile);
     }
     Search {
         size: [controls.len(), 1],
         segment: Interval::UNIT,
     }
-    .split(controls, 0, work)
+    .split::<CAPACITY>(controls, 0, Interval::point(0.5), work)
+}
+
+/// Enclose both restrictions of a positive-weight native tensor at the supplied chart fraction.
+pub(crate) fn split_native_tensor(
+    controls: &[Control],
+    size: [usize; 2],
+    axis: usize,
+    fraction: Interval,
+    work: &mut usize,
+) -> Result<[Vec<Control>; 2]> {
+    const CAPACITY: usize = super::form_guide_curves::MAX_DEGREE + 1;
+    if axis > 1
+        || size.iter().any(|n| !(2..=CAPACITY).contains(n))
+        || size[0] * size[1] != controls.len()
+    {
+        return Err(ProofError::InvalidTile);
+    }
+    Search {
+        size,
+        segment: Interval::UNIT,
+    }
+    .split::<CAPACITY>(controls, axis, fraction, work)
 }
 
 struct Search {
@@ -559,7 +616,8 @@ impl Search {
         }
 
         let axis = depth % 2;
-        let [left, right] = self.split(net, axis, work)?;
+        let [left, right] =
+            self.split::<{ MAX_DEGREE + 1 }>(net, axis, Interval::point(0.5), work)?;
         let midpoint = uv.get(axis).ok_or(ProofError::InvalidTile)?.midpoint();
         let mut left_uv = uv;
         let mut right_uv = uv;
@@ -714,7 +772,13 @@ impl Search {
         Ok(Root::Unique(enclosure))
     }
 
-    fn split(&self, net: &[Control], axis: usize, work: &mut usize) -> Result<[Vec<Control>; 2]> {
+    fn split<const CAPACITY: usize>(
+        &self,
+        net: &[Control],
+        axis: usize,
+        fraction: Interval,
+        work: &mut usize,
+    ) -> Result<[Vec<Control>; 2]> {
         let count = *self.size.get(axis).ok_or(ProofError::InvalidTile)?;
         let lines = *self.size.get(1 - axis).ok_or(ProofError::InvalidTile)?;
         spend(work, 8 * lines * count * count)?;
@@ -729,7 +793,7 @@ impl Search {
                     i * nu + line
                 }
             };
-            let mut row = [[Interval::ZERO; 4]; MAX_DEGREE + 1];
+            let mut row = [[Interval::ZERO; 4]; CAPACITY];
             for (i, value) in row.iter_mut().enumerate().take(count) {
                 *value = *net.get(index(i)).ok_or(ProofError::InvalidTile)?;
             }
@@ -740,10 +804,7 @@ impl Search {
                 *row.get(count - 1).ok_or(ProofError::InvalidTile)?;
             for level in 1..count {
                 let n = count - level;
-                blend(
-                    row.get_mut(..=n).ok_or(ProofError::InvalidTile)?,
-                    Interval::point(0.5),
-                );
+                blend(row.get_mut(..=n).ok_or(ProofError::InvalidTile)?, fraction);
                 *left.get_mut(index(level)).ok_or(ProofError::InvalidTile)? = row[0];
                 *right.get_mut(index(n - 1)).ok_or(ProofError::InvalidTile)? =
                     *row.get(n - 1).ok_or(ProofError::InvalidTile)?;
@@ -821,6 +882,15 @@ fn blend(row: &mut [Control], t: Interval) {
         let Some(&b) = row.get(i) else { break };
         let Some(a) = row.get_mut(i - 1) else { break };
         *a = zip(*a, b, |a, b| {
+            if t.lo == 0.5 && t.hi == 0.5 && a.lo == a.hi && b.lo == b.hi {
+                let (ha, hb) = (a.lo * 0.5, b.lo * 0.5);
+                if ha * 2.0 == a.lo && hb * 2.0 == b.lo {
+                    let (middle, residual) = crate::geom::expansion::two_sum(ha, hb);
+                    if middle.is_finite() && residual == 0.0 {
+                        return Interval::point(middle);
+                    }
+                }
+            }
             let first = a.mul(low_complement).add(b.mul(low));
             if t.lo == t.hi {
                 return first;
@@ -833,7 +903,11 @@ fn blend(row: &mut [Control], t: Interval) {
     }
 }
 
-fn zip<A, B, C, const N: usize>(a: [A; N], b: [B; N], mut combine: impl FnMut(A, B) -> C) -> [C; N]
+pub(crate) fn zip<A, B, C, const N: usize>(
+    a: [A; N],
+    b: [B; N],
+    mut combine: impl FnMut(A, B) -> C,
+) -> [C; N]
 where
     B: Default,
 {
@@ -856,10 +930,15 @@ pub fn curve_value(controls: &[Control], t: Interval, work: &mut usize) -> Resul
         .get_mut(..controls.len())
         .ok_or(ProofError::InvalidTile)?;
     row.copy_from_slice(controls);
+    value_in_place(row, t).ok_or(ProofError::InvalidTile)
+}
+
+/// Evaluate prepared controls by de Casteljau in the caller's bounded scratch row.
+pub(crate) fn value_in_place(row: &mut [Control], t: Interval) -> Option<Control> {
     for n in (2..=row.len()).rev() {
-        blend(row.get_mut(..n).ok_or(ProofError::InvalidTile)?, t);
+        blend(row.get_mut(..n)?, t);
     }
-    Ok(row.first().copied().unwrap_or([Interval::WHOLE; 4]))
+    row.first().copied()
 }
 
 #[cfg(test)]
@@ -1101,7 +1180,9 @@ mod tests {
             size: [2, 2],
             segment: Interval::UNIT,
         };
-        let [left, right] = search.split(&net, 0, &mut 1_000).unwrap();
+        let [left, right] = search
+            .split::<{ MAX_DEGREE + 1 }>(&net, 0, Interval::point(0.5), &mut 1_000)
+            .unwrap();
         for mid in [left[1], left[3], right[0], right[2]].iter().flatten() {
             assert!(mid.lo <= a.lo && b.hi <= mid.hi);
         }

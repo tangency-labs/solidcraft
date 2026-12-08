@@ -5,7 +5,6 @@ use crate::{
     weld_panel::{Face, Picks, WeldPanelEvent, WeldPanelState},
 };
 use serde_json::{Value, json};
-use solidcraft_theme::Tokens;
 
 #[derive(Clone, Debug, Default)]
 pub struct WeldDialog {
@@ -118,9 +117,7 @@ pub(crate) fn event(app: &mut SolveApp, d: &mut Dialog, event: WeldPanelEvent) -
                 Ok(_) if event == WeldPanelEvent::Done => return false,
                 Ok(_) => {
                     if let Kind::Weld(state) = &mut d.kind {
-                        state.panel.picks = Picks::default();
-                        state.panel.notices.clear();
-                        state.panel.number = next_number(app);
+                        applied_again(app, state);
                     }
                     d.error = None;
                 }
@@ -134,55 +131,19 @@ pub(crate) fn event(app: &mut SolveApp, d: &mut Dialog, event: WeldPanelEvent) -
     true
 }
 
-/// Use the same Panel placement and surface as the other tool dialogs.
-pub fn show(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog) {
-    // Undo or a programmatic create can change the next number while the form is open.
+/// The shared tool host owns placement, keyboard routing, validation and actions.
+pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl crate::dialogs::tool_body::ToolBody) {
     if let Kind::Weld(state) = &mut d.kind {
         state.panel.number = next_number(app);
+        let requested = crate::weld_panel::show_body(host, &mut state.panel);
+        event(app, d, requested);
     }
-    let t = Tokens::get();
-    let vp = crate::agent_chat::tool_space(app, crate::shell::content_rect(app, app.viewport.rect.unwrap_or_else(|| ctx.content_rect())));
-    if !vp.is_finite() || !vp.is_positive() {
-        app.dialog = Some(d);
-        return;
-    }
-    let placement = crate::shell::editor_space(app, vp);
-    let side = crate::frame::Side::Right;
-    let top = crate::shell::panel_top(app, placement, placement.bottom(), side);
-    let drag_bounds = crate::shell::tool_drag_rect(app, vp);
-    let docked = egui::pos2(side.anchor_x(placement), top);
-    let moved = crate::frame::dock_offset_of(ctx, side.dialog_offset_key(), d.opened);
-    let anchor = crate::frame::offset_anchor(docked, moved, drag_bounds, side);
-    let frame = crate::ui_kit::Panel::feature_frame(ctx, app.ui.layout, side);
-    let panel = crate::ui_kit::Panel::new(tr!(app, "ui.weld.title"), egui::Id::unique("weld_create_panel"), anchor, drag_bounds, side, frame)
-        .width(t.form_card_width + 2.0 * (t.space_24 + t.space_16));
-    let frame = panel.positioned_frame(ctx);
-    let gap = crate::ui_kit::Container::new(ctx, crate::ui_kit::Surface::Feature).gap();
-    let size = egui::vec2(
-        (panel.width.min(drag_bounds.width()) - frame.total_margin().sum().x).max(0.0),
-        (drag_bounds.bottom() - panel.bounded_anchor(ctx).y - gap - frame.total_margin().sum().y).max(0.0),
-    );
-    let mut painted = false;
-    let mut local = if let Kind::Weld(state) = &mut d.kind { std::mem::take(&mut state.panel) } else { WeldPanelState::default() };
-    let response = panel.window(ctx).fixed_size(size).show(ctx, |ui| {
-        painted = ui.is_visible() && !ui.is_sizing_pass();
-        let title = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(size.x, t.form_header_height));
-        crate::frame::drag_dock(ui, title, side.dialog_offset_key(), moved, panel.bounded_anchor(ctx) - docked);
-        crate::weld_panel::show_contents(ui, &mut local, &t, size.y, |ui| crate::dialogs::error_rows(app, ctx, &mut d, ui))
-    });
-    if let Kind::Weld(state) = &mut d.kind {
-        state.panel = local;
-    }
-    app.viewport.dialog_rect = response.as_ref().filter(|_| painted).map(|r| r.response.rect);
-    if let Some(rect) = app.viewport.dialog_rect {
-        crate::scenario::publish_rect("dialog:window", rect);
-        crate::scenario::publish_rect("dialog:outer", rect);
-        crate::scenario::publish_target("dialog:card", rect);
-    }
-    let requested = if std::mem::take(&mut d.confirm) { WeldPanelEvent::Done } else { response.and_then(|r| r.inner).unwrap_or_default() };
-    if event(app, &mut d, requested) {
-        app.dialog = Some(d);
-    }
+}
+
+pub(crate) fn applied_again(app: &SolveApp, state: &mut WeldDialog) {
+    state.panel.picks = Picks::default();
+    state.panel.notices.clear();
+    state.panel.number = next_number(app);
 }
 
 #[cfg(test)]

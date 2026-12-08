@@ -34,3 +34,4 @@ winreg = "0.56"
 
 [dev-dependencies]
 serde_json = { workspace = true }
+solidcraft-testkit = { workspace = true }

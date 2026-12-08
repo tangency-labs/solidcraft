@@ -123,6 +123,30 @@ fn combine_in<O: ClassObject>(
     Ok(())
 }
 
+/// Refuse only a proved violation of invariant 7. An undecided enclosure is not
+/// evidence that an edge is covered. Equality covers the edge too: its length
+/// must be strictly greater than its tolerance.
+fn refuse_covered_edge(k: &Kernel, curve: &Curve, interval: &Extent1d, tol: f64) -> Result<()> {
+    if !tol.is_finite() || tol < 0.0 {
+        return Err(SolidError::invalid_input(
+            OP,
+            "edge tolerance is not finite and nonnegative",
+        ));
+    }
+    if curve.proved_length_at_most(k, interval, tol, crate::curve::length_bound::MAX_PIECES)?
+        == Some(true)
+    {
+        return Err(SolidError::boolean(
+            OP,
+            BooleanFailure::EdgeMergeOverreaches {
+                needed: tol,
+                limit: tol,
+            },
+        ));
+    }
+    Ok(())
+}
+
 /// Peer supplied through legacy handle metadata or an explicitly linked local pair.
 #[derive(Clone, Copy)]
 pub(super) enum FilletPeer<'a, O> {
@@ -1306,6 +1330,16 @@ impl<O: ClassObject> CurveClassification<O> {
                 None
             }
         };
+        // Check the final proposed tolerance before either write, including tolerance
+        // inherited from the source. Use the entire edge interval, not the imprint span.
+        let proposed = new_tolerance
+            .unwrap_or(edge_zone_tol_3d)
+            .max(src_zone_tol_3d);
+        if proposed > edge_zone_tol_3d {
+            let curve = super::p3::edge_curve(a.geometry(), e)?
+                .ok_or_else(|| SolidError::intersect(OP, IntersectFailure::EdgeWithoutCurve))?;
+            refuse_covered_edge(a.kernel(), curve, &edge_interval, proposed)?;
+        }
         // set the new edge tolerance, unless the measured gap grows it to one the kernel's own
         // check refuses (not upstream, #23570): a curve that far from the edge does not run
         // along it. A tolerance the source or the edge already carries is inherited, not grown
@@ -1616,6 +1650,12 @@ impl<O: ClassObject, G: ClassGeometry<O>> Imprint<O> for ReadOnly<'_, G> {
     ) -> Result<MergeOutputs<O>> {
         pc.merge_into_object(self.k, src_point)
     }
+    /// Not upstream (#25013): a face the adapter resolves to its B-rep is classified on a
+    /// scratch copy that stands for that B-rep ([`Brep::clone_standing_for_self`]: the same
+    /// ids), since the classification builds the face's trimmed-surface cache, an edit a
+    /// read-only adapter does not make; the model is not touched. The offset's piecewise merge
+    /// classifies the ends of its lamina edges this way. A face it cannot resolve stays the
+    /// unported `SmFace::GetSurface`.
     fn compute_face_point_class(
         &mut self,
         point: Point3,
@@ -1623,7 +1663,19 @@ impl<O: ClassObject, G: ClassGeometry<O>> Imprint<O> for ReadOnly<'_, G> {
         face: O,
         pc: &mut PointClassification<O>,
     ) -> Result<()> {
-        compute_face_point_class(point, src_zone_tol_3d, face, pc)
+        let g = self.g;
+        let Some((brep, EntityRef::Face(f))) = g.topology_entity(face) else {
+            return compute_face_point_class(point, src_zone_tol_3d, face, pc);
+        };
+        let mut ids = pc.map_objects(&mut |o| {
+            g.topology_entity(o)
+                .map(|(_, e)| e)
+                .ok_or_else(unresolved_mut)
+        })?;
+        let mut scratch = brep.clone_standing_for_self()?;
+        compute_face_point_class_in(self.k, &mut scratch, f, point, src_zone_tol_3d, &mut ids)?;
+        *pc = ids.map_objects(&mut |e| g.topology_handle_in(brep, e).ok_or_else(unresolved_mut))?;
+        Ok(())
     }
     fn set_do_filleting_geometry(
         &mut self,
@@ -2407,6 +2459,24 @@ mod tests {
         cc.at_mut(0).unwrap().set_interval(&range);
         (k, g, cc)
     }
+    #[test]
+    fn merge_tolerance_cannot_cover_the_full_edge() {
+        let (k, g, _) = setup();
+        let range = Extent1d::from_min_max(0.0, 1.0);
+        // The line has exact length one. A tolerance of two provably covers
+        // it; a tolerance of one quarter provably does not.
+        assert!(refuse_covered_edge(&k, &g.0, &range, 0.25).is_ok());
+        assert!(refuse_covered_edge(&k, &g.0, &range, 2.0)
+            .unwrap_err()
+            .is_edge_merge_overreach());
+        assert!(refuse_covered_edge(&k, &g.0, &range, f64::NAN).is_err());
+        // At zero length equality is exactly decidable, with no rounding band.
+        let point = Extent1d::from_min_max(0.0, 0.0);
+        assert!(refuse_covered_edge(&k, &g.0, &point, 0.0)
+            .unwrap_err()
+            .is_edge_merge_overreach());
+    }
+
     #[test]
     fn full_interval_combines_all_three_classifications() {
         let (k, g, mut cc) = setup();

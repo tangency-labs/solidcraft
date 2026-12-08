@@ -681,7 +681,7 @@ pub fn read(s: &str) -> Result<Document> {
         let d: Document =
             stream::with_streaming_features(|| crate::json_budget::from_str_bounded_typed(s, crate::json_budget::MAX_VALUE_MEMORY_BYTES))
                 .map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
-        return finish_decode(d, drawings, Vec::new(), &[]);
+        return finish_decode(d, drawings, Vec::new(), &[], &[]);
     }
     let mut v = crate::json_budget::from_str_bounded(s, crate::json_budget::MAX_VALUE_MEMORY_BYTES)
         .map_err(|e| DocError::Invalid(format!("not a SolidCraft design: {e}")))?;
@@ -887,9 +887,10 @@ pub(crate) fn decode(
     let legacy_wires = legacy_wire_spaces(&v, version);
     DESIGN.upgrade(&mut v, version, applied)?;
     let unit_words = solidcraft_format::take_names(&mut v, UNIT_WORD_PARAMS, "design")?.unwrap_or_default();
+    let recovered = solidcraft_format::take_names(&mut v, "recovered_unit_word_params", "design")?.unwrap_or_default();
     validate_design_value(&v)?;
     let d: Document = serde_json::from_value(v).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
-    finish_decode(d, drawings, legacy_wires, &unit_words)
+    finish_decode(d, drawings, legacy_wires, &unit_words, &recovered)
 }
 
 fn finish_decode(
@@ -897,6 +898,7 @@ fn finish_decode(
     drawings: Vec<crate::drawing::Drawing>,
     legacy_wires: Vec<(usize, usize)>,
     unit_words: &[String],
+    recovered: &[String],
 ) -> Result<Document> {
     check_typed_numbers(&d)?;
     settle_links(&mut d);
@@ -1058,6 +1060,14 @@ fn finish_decode(
         {
             sketch.prune_wire_constraints();
         }
+        // A group saved open for editing its contents (the design saved while its sketch was
+        // edited) opens closed, its members as the file lists them: no sketch is edited in a
+        // design just opened.
+        if let crate::FeatureKind::Sketch { sketch, .. } = &mut feature.kind
+            && sketch.validate_groups().is_ok()
+        {
+            sketch.close_open_groups_as_saved();
+        }
     }
     for feature in &mut d.features {
         if let crate::FeatureKind::Sketch { sketch, .. } = &mut feature.kind {
@@ -1073,6 +1083,7 @@ fn finish_decode(
             sketch.validate_wires().map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
             sketch.validate_wire_constraints().map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
             sketch.validate_patterns().map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
+            sketch.validate_groups().map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
             sketch.validate_periodic_splines().map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
             sketch.validate_spline_knots().map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
             sketch.validate_spline_handles().map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
@@ -1141,10 +1152,21 @@ fn finish_decode(
     mint_plate_keys(&mut d)?;
     // Fill in what older designs (and hand-edited files) may lack; a no-op otherwise.
     normalise(&mut d, unit_words)?;
+    d.recover_unit_word_params(recovered)?;
     for drawing in &drawings {
         d.load_warnings.extend(drawing.load_warnings.iter().cloned());
     }
     d.drawings = crate::drawing::in_design(drawings).map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
+    // A drawing's sketch with a group saved open opens with it closed, as the design's do.
+    for drawing in &mut d.drawings {
+        if drawing.sketches.iter().any(|r| r.sketch.open_group_now().is_some()) {
+            for r in &mut std::sync::Arc::make_mut(drawing).sketches {
+                if r.sketch.open_group_now().is_some() {
+                    std::sync::Arc::make_mut(r).sketch.close_open_groups_as_saved();
+                }
+            }
+        }
+    }
     d.format = format_string(FORMAT);
     d.format_pending = pending_names();
     Ok(d)
@@ -2073,6 +2095,7 @@ mod tests {
             name: "r".into(),
             enabled: true,
             length_unit: None,
+            enforce_on_edit: false,
             condition: RuleCondition::Parameter { parameter: "qqg".into(), operator: RuleOperator::Gt, expression: "1".into() },
             effect: RuleEffect::DriveParameter { parameter: "qqlb".into(), expression: "qqg * 2 mm".into() },
         });
@@ -2185,6 +2208,38 @@ mod tests {
         let reopened = read(&new.to_json()).unwrap();
         assert_eq!(reopened, new);
         assert_eq!(reopened.param_values().0["load"], crate::expr::Value::mass(50.0));
+    }
+
+    /// A reader that saved an affected design with the units migration already stamped must
+    /// still recover its parameter. The existing `_param` name must not be overwritten.
+    #[test]
+    fn resaved_unit_word_parameters_remain_editable() {
+        let mut doc = Document::new("resaved legacy parameters");
+        doc.set_param("old_ml", "12 mm", None, None).unwrap();
+        doc.set_param("ml_param", "7 mm", None, None).unwrap();
+        doc.set_param("twice", "2 * ml", None, None).unwrap();
+        doc.set_param("capacity", "50 ml", None, None).unwrap();
+        // Format 70 already recognises these units but predates recovery. This fixture
+        // remains older than recovery after the pending change is folded.
+        let mut file: Value = serde_json::from_str(&doc.to_json().replace("old_ml", "ml")).unwrap();
+        file["format"] = Value::from("solidcraft/70");
+        file.as_object_mut().unwrap().remove("format_pending");
+        let mut opened = read(&file.to_string()).unwrap();
+        assert!(opened.param("ml").is_none());
+        assert_eq!(opened.param_values().0["ml_param"].v, 7.0);
+        assert_eq!(opened.param_values().0["ml_param2"].v, 12.0);
+        assert_eq!(opened.param_values().0["twice"], crate::expr::Value::of_kind(crate::expr::Kind::Volume, 2000.0));
+        assert_eq!(opened.param("capacity").unwrap().expr, "50 ml");
+        assert_eq!(opened.param_values().0["capacity"], doc.param_values().0["capacity"]);
+        opened.set_param("ml_param2", "20 mm", None, None).unwrap();
+        assert_eq!(opened.param_values().0["twice"], crate::expr::Value::of_kind(crate::expr::Kind::Volume, 2000.0));
+        opened.rename_param("ml_param2", "ml_len").unwrap();
+        opened.set_param("new_length", "ml_len", None, None).unwrap();
+        let (values, errors) = opened.param_values();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(values["new_length"].v, 20.0);
+        assert_eq!(values["twice"], crate::expr::Value::of_kind(crate::expr::Kind::Volume, 2000.0));
+        assert_eq!(read(&opened.to_json()).unwrap(), opened);
     }
 
     #[test]
@@ -2577,6 +2632,22 @@ mod tests {
         assert!(validate_design_value(&value).is_ok());
         let error = read(&value.to_string()).unwrap_err().to_string();
         assert!(error.contains("damaged design"), "{error}");
+    }
+
+    #[test]
+    fn large_extrude_cap_anchor_survives_upgrade_and_resave() {
+        let mut file: Value = serde_json::from_str(include_str!("old_cap_anchor_fixture.json")).unwrap();
+        file["name"] = Value::from("Plate");
+        file["format"] = Value::from("solidcraft/58"); // 0.44.1
+        let anchor = &mut file["features"][2]["plane"]["anchor"];
+        // An extrude-cap certificate can name up to 2,000 curves of up to 128 bytes each.
+        anchor["target"]["certificate"]["outer"] = serde_json::json!((0..2000).map(|i| format!("l{i:0127}")).collect::<Vec<_>>());
+        let expected = anchor.clone();
+
+        let upgraded = read(&file.to_string()).unwrap();
+        let reopened = read(&upgraded.to_json()).unwrap();
+        let saved = serde_json::to_value(reopened).unwrap();
+        assert_eq!(saved["features"][2]["plane"]["anchor"], expected);
     }
 
     #[test]
@@ -4029,5 +4100,60 @@ mod tests {
         }]);
         let err_param = read(&bad_param.to_string()).unwrap_err().to_string();
         assert!(err_param.contains("out-of-order parameter keys"), "{err_param}");
+    }
+
+    /// Component `metadata` and `links.<id>.inherited_metadata` follow the same rules as top-level
+    /// design `metadata`: arbitrary other-tool numbers (including floats beyond `±MAX_REAL`) round-trip
+    /// through both current streaming reads and legacy upgrades, while every other field of a
+    /// component or link still rejects out-of-range floats and excessive nesting (#25543).
+    #[test]
+    fn component_and_link_metadata_keep_large_floats_while_other_fields_stay_bounded() {
+        let mut d = Document::new("large-meta");
+        let comp = d.add_component(Some("Linked"), 0).unwrap();
+        let meta = serde_json::json!({
+            "com.example.test": {
+                "figure": 3.1e11,
+                "negative": -2_147_483_647.0,
+                "huge": 1.0e22,
+            }
+        });
+        let parsed: crate::Metadata = serde_json::from_value(meta.clone()).unwrap();
+        d.components.iter_mut().find(|c| c.id == comp).unwrap().metadata = parsed.clone();
+        d.links.insert(comp, crate::DesignLink { path: "part.sc".into(), feature: 0, inherited_metadata: parsed.clone(), ..Default::default() });
+
+        // Current-format streaming path + check_typed_numbers.
+        let json = d.to_json();
+        let reopened = read(&json).expect("current format round-trip");
+        assert_eq!(reopened.components.iter().find(|c| c.id == comp).unwrap().metadata, parsed);
+        assert_eq!(reopened.links[&comp].inherited_metadata, parsed);
+
+        // Legacy-format upgrade path (decode -> validate_design_value -> check_typed_numbers).
+        let mut legacy: Value = serde_json::from_str(&json).unwrap();
+        legacy["format"] = Value::from(format_string(56));
+        legacy.as_object_mut().unwrap().remove("format_pending");
+        let upgraded = read(&legacy.to_string()).expect("legacy format round-trip");
+        assert_eq!(upgraded.components.iter().find(|c| c.id == comp).unwrap().metadata, parsed);
+        assert_eq!(upgraded.links[&comp].inherited_metadata, parsed);
+
+        // Non-metadata fields on components and links still reject out-of-range floats.
+        let mut bad_comp: Value = serde_json::from_str(&json).unwrap();
+        bad_comp["components"][0]["bad_extra"] = Value::from(1e10);
+        let err = read(&bad_comp.to_string()).unwrap_err().to_string();
+        assert!(err.contains("out of range"), "{err}");
+
+        let mut bad_link: Value = serde_json::from_str(&json).unwrap();
+        bad_link["links"][comp.to_string()]["bad_extra"] = Value::from(-2e9);
+        let err = read(&bad_link.to_string()).unwrap_err().to_string();
+        assert!(err.contains("out of range"), "{err}");
+
+        // Non-metadata fields on components and links still enforce depth limits.
+        let deep: Value = serde_json::from_str(&format!("{}1{}", "[".repeat(65), "]".repeat(65))).unwrap();
+        let mut deep_comp: Value = serde_json::from_str(&json).unwrap();
+        deep_comp["components"][0]["bad_nested"] = deep.clone();
+        assert_eq!(read(&deep_comp.to_string()).unwrap_err().to_string(), "damaged design: nested too deeply");
+
+        let mut deep_link: Value = serde_json::from_str(&json).unwrap();
+        deep_link["links"][comp.to_string()]["bad_nested"] = deep;
+        assert_eq!(read(&deep_link.to_string()).unwrap_err().to_string(), "damaged design: nested too deeply");
     }
 }

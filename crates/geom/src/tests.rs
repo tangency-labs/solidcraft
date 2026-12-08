@@ -379,6 +379,223 @@ fn a_long_helical_tangent_chain_is_found_quickly() {
 }
 
 #[test]
+fn tangent_chain_indexed_fallback_matches_unindexed_seam_queries() {
+    // Reference walk using the unindexed `MeshGeom::tangent_join` scan on every candidate edge.
+    fn reference_tangent_chain(mesh: &Mesh, e: usize, max_angle: f64) -> Vec<usize> {
+        let end_dir = |p0: Vec3, p1: Vec3, p2: Option<Vec3>| -> Option<Vec3> {
+            let u1 = (p0 - p1).normalized()?;
+            match p2.and_then(|p2| (p1 - p2).normalized()) {
+                Some(u2) => (u1 * 1.5 - u2 * 0.5).normalized(),
+                None => Some(u1),
+            }
+        };
+        let ends = |i: usize| -> Option<[(Vec3, Vec3); 2]> {
+            let p = mesh.edges.get(i)?;
+            let n = p.len();
+            let (a, a1, a2) = (*p.first()?, *p.get(1)?, p.get(2).copied().filter(|_| n > 2));
+            let (b, b1) = (*p.last()?, *p.get(n.checked_sub(2)?)?);
+            let b2 = n.checked_sub(3).and_then(|k| p.get(k)).copied();
+            Some([(a, end_dir(a, a1, a2)?), (b, end_dir(b, b1, b2)?)])
+        };
+        let size = mesh.bounds().diagonal().max(1e-9);
+        let tol = size * 1e-7;
+        let cos = max_angle.cos();
+        let mut chain = vec![e];
+        if mesh.tangent_join(e, max_angle) {
+            return chain;
+        }
+        let mut in_chain: std::collections::HashSet<usize> = chain.iter().copied().collect();
+        let mut todo = vec![e];
+        while let Some(cur) = todo.pop() {
+            let Some(ce) = ends(cur) else { continue };
+            for i in 0..mesh.edges.len() {
+                if in_chain.contains(&i) || !mesh.edge_pickable(i) || mesh.tangent_join(i, max_angle) {
+                    continue;
+                }
+                let Some(ne) = ends(i) else { continue };
+                let smooth = ce.iter().any(|(p, d)| ne.iter().any(|(q, dn)| p.dist(*q) < tol && d.dot(-*dn) > cos));
+                if smooth && chain.len() < 10_000 {
+                    chain.push(i);
+                    in_chain.insert(i);
+                    todo.push(i);
+                }
+            }
+        }
+        chain
+    }
+
+    let push_tri = |m: &mut Mesh, face: u32, p: [Vec3; 3], n: [Vec3; 3]| {
+        let base = m.positions.len() as u32;
+        m.positions.extend_from_slice(&p);
+        m.normals.extend_from_slice(&n);
+        m.triangles.push([base, base + 1, base + 2]);
+        m.tri_face.push(face);
+    };
+
+    // Dense-face mesh mixing sharp creases, boundary, non-manifold, same-face, 2-point half-sharp,
+    // equal-distance tie-breaking, G1 fillet smooth seams, and a multi-edge vertex for memoization.
+    let mut m = Mesh::default();
+    let tilt_1deg = Vec3::new(0.0, 1f64.to_radians().sin(), 1f64.to_radians().cos());
+    // Face 0 (+Z) and Face 1 (+Y): sharp 90° crease.
+    push_tri(&mut m, 0, [Vec3::new(5.0, 0.0, 0.0), Vec3::new(6.0, 1.0, 0.0), Vec3::new(5.0, 1.0, 0.0)], [Vec3::Z; 3]);
+    push_tri(&mut m, 1, [Vec3::new(5.0, 0.0, 0.0), Vec3::new(6.0, 0.0, 1.0), Vec3::new(5.0, 0.0, 1.0)], [Vec3::Y; 3]);
+    push_tri(&mut m, 1, [Vec3::new(75.0, 0.0, 0.0), Vec3::new(76.0, 0.0, 1.0), Vec3::new(75.0, 0.0, 1.0)], [Vec3::Y; 3]);
+    push_tri(&mut m, 1, [Vec3::new(20.0, 5.0, 0.0), Vec3::new(21.0, 5.0, 1.0), Vec3::new(20.0, 5.0, 1.0)], [Vec3::Y; 3]);
+    // Face 2 (+Z) and Face 3 (+Z at x=40, +Y at x=50): 2-point edge smooth at start, sharp at end.
+    push_tri(&mut m, 2, [Vec3::new(40.0, 0.0, 0.0), Vec3::new(50.0, 0.0, 0.0), Vec3::new(45.0, 1.0, 0.0)], [Vec3::Z; 3]);
+    push_tri(&mut m, 3, [Vec3::new(40.0, 0.0, 0.0), Vec3::new(41.0, 1.0, 0.0), Vec3::new(40.0, 1.0, 0.0)], [Vec3::Z; 3]);
+    push_tri(&mut m, 3, [Vec3::new(50.0, 0.0, 0.0), Vec3::new(51.0, 1.0, 0.0), Vec3::new(50.0, 1.0, 0.0)], [Vec3::Y; 3]);
+    // Face 4 (equal-distance tie at x=55: earlier triangle has +Z, later has +Y) vs Face 5 (+Y).
+    push_tri(&mut m, 4, [Vec3::new(55.0, 0.0, 0.0), Vec3::new(56.0, 1.0, 0.0), Vec3::new(55.0, 1.0, 0.0)], [Vec3::Z; 3]);
+    push_tri(&mut m, 4, [Vec3::new(55.0, 0.0, 0.0), Vec3::new(56.0, -1.0, 0.0), Vec3::new(55.0, -1.0, 0.0)], [Vec3::Y; 3]);
+    push_tri(&mut m, 5, [Vec3::new(55.0, 0.0, 0.0), Vec3::new(56.0, 1.0, 0.0), Vec3::new(55.0, 1.0, 0.0)], [Vec3::Y; 3]);
+    // Face 6 (+Z) and Face 7 (1° from +Z at x=65, +Z at (25, 0.02, 0)): unflagged G1 smooth seams.
+    push_tri(&mut m, 6, [Vec3::new(65.0, 0.0, 0.0), Vec3::new(66.0, 1.0, 0.0), Vec3::new(65.0, 1.0, 0.0)], [Vec3::Z; 3]);
+    push_tri(&mut m, 7, [Vec3::new(65.0, 0.0, 0.0), Vec3::new(66.0, 1.0, 0.0), Vec3::new(65.0, 1.0, 0.0)], [tilt_1deg; 3]);
+    push_tri(&mut m, 6, [Vec3::new(25.0, 0.02, 0.0), Vec3::new(26.0, 1.0, 0.0), Vec3::new(25.0, 1.0, 0.0)], [Vec3::Z; 3]);
+    push_tri(&mut m, 7, [Vec3::new(25.0, 0.02, 0.0), Vec3::new(26.0, 1.0, 0.0), Vec3::new(25.0, 1.0, 0.0)], [Vec3::Z; 3]);
+
+    m.edges = vec![
+        vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(5.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0)],
+        vec![Vec3::new(10.0, 0.0, 0.0), Vec3::new(15.0, 0.0, 0.0), Vec3::new(20.0, 0.0, 0.0)],
+        vec![Vec3::new(20.0, 0.0, 0.0), Vec3::new(25.0, 0.0, 0.0), Vec3::new(30.0, 0.0, 0.0)],
+        vec![Vec3::new(30.0, 0.0, 0.0), Vec3::new(35.0, 0.0, 0.0), Vec3::new(40.0, 0.0, 0.0)],
+        vec![Vec3::new(40.0, 0.0, 0.0), Vec3::new(50.0, 0.0, 0.0)],
+        vec![Vec3::new(50.0, 0.0, 0.0), Vec3::new(55.0, 0.0, 0.0), Vec3::new(60.0, 0.0, 0.0)],
+        vec![Vec3::new(60.0, 0.0, 0.0), Vec3::new(65.0, 0.0, 0.0), Vec3::new(70.0, 0.0, 0.0)],
+        vec![Vec3::new(70.0, 0.0, 0.0), Vec3::new(75.0, 0.0, 0.0), Vec3::new(80.0, 0.0, 0.0)],
+        vec![Vec3::new(20.0, 0.0, 0.0), Vec3::new(25.0, 0.02, 0.0), Vec3::new(30.0, 0.04, 0.0)],
+        vec![Vec3::new(20.0, 0.0, 0.0), Vec3::new(20.0, 5.0, 0.0), Vec3::new(20.0, 10.0, 0.0)],
+    ];
+    m.edge_faces = vec![vec![0, 1], vec![0], vec![0, 1, 2], vec![0, 0], vec![2, 3], vec![4, 5], vec![6, 7], vec![0, 1], vec![6, 7], vec![0, 1]];
+
+    // Unflagged (empty smooth_edges / sharp_edges): exact match with reference for every edge.
+    assert_eq!(m.tangent_chain(0, TANGENT_CHAIN), vec![0, 1, 2, 3, 4, 5]);
+    assert_eq!(m.tangent_chain(6, TANGENT_CHAIN), vec![6]);
+    assert_eq!(m.tangent_chain(7, TANGENT_CHAIN), vec![7]);
+    assert_eq!(m.tangent_chain(8, TANGENT_CHAIN), vec![8]);
+    assert_eq!(m.tangent_chain(9, TANGENT_CHAIN), vec![9]);
+    for e in 0..m.edges.len() {
+        assert_eq!(m.tangent_chain(e, TANGENT_CHAIN), reference_tangent_chain(&m, e, TANGENT_CHAIN), "unflagged edge {e}");
+    }
+
+    // Explicit all-false flag vectors must yield bit-identical chains.
+    m.smooth_edges = vec![false; m.edges.len()];
+    m.sharp_edges = vec![false; m.edges.len()];
+    for e in 0..m.edges.len() {
+        assert_eq!(m.tangent_chain(e, TANGENT_CHAIN), reference_tangent_chain(&m, e, TANGENT_CHAIN), "all-false flags edge {e}");
+    }
+
+    // Flag overrides: sharp_edges[6] overrides G1 smooth seam; smooth_edges[4] stops the chain.
+    m.sharp_edges[6] = true;
+    assert_eq!(m.tangent_chain(0, TANGENT_CHAIN), vec![0, 1, 2, 3, 4, 5, 6, 7]);
+    for e in 0..m.edges.len() {
+        assert_eq!(m.tangent_chain(e, TANGENT_CHAIN), reference_tangent_chain(&m, e, TANGENT_CHAIN), "sharp override edge {e}");
+    }
+    m.smooth_edges[4] = true;
+    assert_eq!(m.tangent_chain(0, TANGENT_CHAIN), vec![0, 1, 2, 3]);
+    for e in 0..m.edges.len() {
+        assert_eq!(m.tangent_chain(e, TANGENT_CHAIN), reference_tangent_chain(&m, e, TANGENT_CHAIN), "smooth override edge {e}");
+    }
+
+    // Sparse face-id fallback (`u32::MAX`) plus mismatched `tri_face.len() > triangles.len()`.
+    let (fa, fb, fc) = (u32::MAX - 2, u32::MAX - 1, u32::MAX);
+    let mut sparse = Mesh::default();
+    push_tri(&mut sparse, fa, [Vec3::new(5.0, 0.0, 0.0), Vec3::new(6.0, 1.0, 0.0), Vec3::new(5.0, 1.0, 0.0)], [Vec3::Z; 3]);
+    push_tri(&mut sparse, fb, [Vec3::new(5.0, 0.0, 0.0), Vec3::new(6.0, 0.0, 1.0), Vec3::new(5.0, 0.0, 1.0)], [Vec3::Y; 3]);
+    push_tri(&mut sparse, fc, [Vec3::new(25.0, 0.0, 0.0), Vec3::new(26.0, 1.0, 0.0), Vec3::new(25.0, 1.0, 0.0)], [Vec3::Z; 3]);
+    sparse.tri_face.push(fc);
+    sparse.edges = vec![
+        vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(5.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0)],
+        vec![Vec3::new(10.0, 0.0, 0.0), Vec3::new(15.0, 0.0, 0.0), Vec3::new(20.0, 0.0, 0.0)],
+        vec![Vec3::new(20.0, 0.0, 0.0), Vec3::new(25.0, 0.0, 0.0), Vec3::new(30.0, 0.0, 0.0)],
+    ];
+    sparse.edge_faces = vec![vec![fa, fb], vec![fa, fb], vec![fa, fc]];
+    assert_eq!(sparse.tangent_chain(0, TANGENT_CHAIN), vec![0, 1]);
+    assert_eq!(sparse.tangent_chain(2, TANGENT_CHAIN), vec![2]);
+    for e in 0..sparse.edges.len() {
+        assert_eq!(sparse.tangent_chain(e, TANGENT_CHAIN), reference_tangent_chain(&sparse, e, TANGENT_CHAIN), "sparse edge {e}");
+    }
+}
+
+#[test]
+#[ignore = "benchmark: run explicitly with -- --ignored --nocapture"]
+fn bench_tangent_chain_g1_unflagged_scaling() {
+    const FACES: usize = 500;
+    const TRIS_PER_FACE: usize = 100;
+    const CHAIN_EDGES: usize = 300;
+    const SEAM_BRANCHES: usize = 100;
+    const ITERS: usize = 10;
+
+    let radius = 100.0;
+    let total_angle = std::f64::consts::FRAC_PI_2;
+    let at = |t: f64| Vec3::new(radius * t.cos(), radius * t.sin(), 0.0);
+
+    let mut m = Mesh::default();
+    let total_tris = FACES * TRIS_PER_FACE;
+    m.positions.reserve(FACES * (TRIS_PER_FACE + 2));
+    m.normals.reserve(FACES * (TRIS_PER_FACE + 2));
+    m.triangles.reserve(total_tris);
+    m.tri_face.reserve(total_tris);
+
+    for f in 0..FACES {
+        let normal = if f < FACES / 2 { Vec3::Z } else { Vec3::Y };
+        let base_t = total_angle * (f % (FACES / 2)) as f64 / (FACES / 2) as f64;
+        let p0 = at(base_t);
+        let base_v = m.positions.len() as u32;
+        for k in 0..=TRIS_PER_FACE {
+            let off = k as f64 * 0.01;
+            m.positions.push(p0 + Vec3::new(off, 0.0, if f < FACES / 2 { 0.0 } else { off }));
+            m.normals.push(normal);
+        }
+        m.positions.push(p0 + Vec3::new(0.0, 0.5, 0.0));
+        m.normals.push(normal);
+        let apex = base_v + TRIS_PER_FACE as u32 + 1;
+        for k in 0..TRIS_PER_FACE as u32 {
+            m.triangles.push([base_v + k, base_v + k + 1, apex]);
+            m.tri_face.push(f as u32);
+        }
+    }
+
+    let half_faces = (FACES / 2) as u32;
+    for k in 0..CHAIN_EDGES {
+        let t0 = total_angle * k as f64 / CHAIN_EDGES as f64;
+        let t1 = total_angle * (k + 1) as f64 / CHAIN_EDGES as f64;
+        let tm = 0.5 * (t0 + t1);
+        m.edges.push(vec![at(t0), at(tm), at(t1)]);
+        let fa = (k as u32) % half_faces;
+        let fb = half_faces + fa;
+        m.edge_faces.push(vec![fa, fb]);
+    }
+    for j in 0..SEAM_BRANCHES {
+        let k = (j * 3 + 1).min(CHAIN_EDGES - 1);
+        let t0 = total_angle * k as f64 / CHAIN_EDGES as f64;
+        let p0 = at(t0);
+        let dir = Vec3::new(-t0.sin(), t0.cos(), 0.0);
+        m.edges.push(vec![p0, p0 + dir * 0.15, p0 + dir * 0.3]);
+        let fa = (j as u32) % half_faces;
+        let fb = (fa + 1) % half_faces;
+        m.edge_faces.push(vec![fa, fb]);
+    }
+
+    assert_eq!(m.triangles.len(), FACES * TRIS_PER_FACE);
+
+    let start = std::time::Instant::now();
+    let mut checksum = 0usize;
+    for _ in 0..ITERS {
+        let chain = m.tangent_chain(std::hint::black_box(CHAIN_EDGES / 2), TANGENT_CHAIN);
+        checksum += std::hint::black_box(chain.len());
+    }
+    let elapsed = start.elapsed();
+    assert_eq!(checksum, ITERS * CHAIN_EDGES);
+    println!(
+        "bench_tangent_chain_g1_unflagged_scaling: faces={FACES} tris={} chain_edges={CHAIN_EDGES} iters={ITERS} elapsed_ms={:.3} checksum={checksum}",
+        m.triangles.len(),
+        elapsed.as_secs_f64() * 1e3,
+    );
+}
+
+#[test]
 fn circular_rims_group_only_closed_cocircular_edges() {
     let arc = |start: f64, sweep: f64, yscale: f64| -> Vec<Vec3> {
         (0..=32)
@@ -448,6 +665,335 @@ fn surface_patches_cross_only_hidden_seams() {
     assert_eq!(m.surface_patch(3), vec![3]);
     m.seams.clear();
     assert_eq!(m.surface_patch(0), vec![0]);
+}
+
+/// Verbatim pre-optimization [`MeshGeom::surface_patch`] for parity tests and A/B benchmarks.
+fn reference_surface_patch(mesh: &Mesh, face: usize) -> Vec<usize> {
+    let mut patch = vec![face];
+    let mut todo = vec![face];
+    while let Some(f) = todo.pop() {
+        for (ei, fs) in mesh.edge_faces.iter().enumerate() {
+            if !mesh.seams.get(ei).copied().unwrap_or(false)
+                || mesh.sharp_edges.get(ei).copied().unwrap_or(false)
+                || !fs.iter().any(|x| *x as usize == f)
+            {
+                continue;
+            }
+            for &next in fs {
+                let next = next as usize;
+                if !patch.contains(&next) {
+                    patch.push(next);
+                    todo.push(next);
+                }
+            }
+        }
+    }
+    patch.sort_unstable();
+    patch
+}
+
+/// Verbatim pre-optimization [`MeshGeom::circular_rim`] for parity tests and A/B benchmarks.
+fn reference_circular_rim(mesh: &Mesh, edge: usize) -> Vec<usize> {
+    let single = vec![edge];
+    let Some(p) = mesh.edges.get(edge).filter(|p| p.len() >= 3) else { return single };
+    let (Some(&a), Some(&b), Some(&c)) = (p.first(), p.get(p.len() / 2), p.last()) else { return single };
+    let (u, v) = (b - a, c - a);
+    let n = u.cross(v);
+    if !(n.len2() > u.len2() * v.len2() * 1e-12) {
+        return single;
+    }
+    let center = a + (v.cross(n) * u.len2() + n.cross(u) * v.len2()) / (2.0 * n.len2());
+    let radius = center.dist(a);
+    let normal = n.normalized().unwrap_or(Vec3::ZERO);
+    let tol = (radius * 1e-6).max(1e-9);
+    let mut rim = mesh.tangent_chain(edge, TANGENT_CHAIN);
+    if rim.len() < 2 || !radius.is_finite() {
+        return single;
+    }
+    let sides = |i: usize| {
+        mesh.edge_faces.get(i).map(|fs| {
+            let mut s: Vec<Vec<usize>> = fs.iter().map(|&f| reference_surface_patch(mesh, f as usize)).collect();
+            s.sort_unstable();
+            s
+        })
+    };
+    let first = sides(edge);
+    for &i in &rim {
+        if sides(i) != first {
+            return single;
+        }
+        let Some(points) = mesh.edges.get(i) else { return single };
+        if points.iter().any(|q| !q.is_finite() || (q.dist(center) - radius).abs() > tol || (*q - center).dot(normal).abs() > tol) {
+            return single;
+        }
+        for end in [points.first(), points.last()].into_iter().flatten() {
+            let joins = rim
+                .iter()
+                .filter(|&&j| j != i)
+                .filter_map(|&j| mesh.edges.get(j))
+                .flat_map(|q| [q.first(), q.last()])
+                .flatten()
+                .filter(|q| q.dist(*end) < tol)
+                .count();
+            if joins != 1 {
+                return single;
+            }
+        }
+    }
+    rim.sort_unstable();
+    rim
+}
+
+#[test]
+fn surface_patch_matches_reference_across_seams_sharp_multiface_and_disconnected() {
+    let mut m = Mesh {
+        edge_faces: vec![
+            vec![0, 1],
+            vec![1, 2],
+            vec![2, 3],
+            vec![3, 4],       // sharp seam: must not bridge 3 and 4
+            vec![4, 5, 6, 7], // multi-face seam
+            vec![7, 7, 8],    // duplicate + extension on multi-face patch
+            vec![9],          // single-face seam
+            vec![],           // empty-face seam
+            vec![10, 10],     // self-seam
+            vec![11, 12],     // second disconnected patch
+            vec![12, 13],     // extension of second patch
+            vec![13, 14],     // non-seam edge
+            vec![14, 15],     // seam beyond sharp_edges length
+        ],
+        seams: vec![true, true, true, true, true, true, true, true, true, true, true, false, true],
+        sharp_edges: vec![false, false, false, true, false, false],
+        ..Default::default()
+    };
+
+    assert_eq!(m.surface_patch(0), vec![0, 1, 2, 3]);
+    assert_eq!(m.surface_patch(5), vec![4, 5, 6, 7, 8]);
+    assert_eq!(m.surface_patch(9), vec![9]);
+    assert_eq!(m.surface_patch(10), vec![10]);
+    assert_eq!(m.surface_patch(12), vec![11, 12, 13]);
+    assert_eq!(m.surface_patch(15), vec![14, 15]);
+    assert_eq!(m.surface_patch(99), vec![99]);
+
+    for f in (0..=16).chain([99]) {
+        assert_eq!(m.surface_patch(f), reference_surface_patch(&m, f), "full seams face {f}");
+    }
+
+    // Shorter `seams` than `edge_faces` and longer `seams` than `edge_faces`.
+    m.seams.truncate(5);
+    for f in 0..=16 {
+        assert_eq!(m.surface_patch(f), reference_surface_patch(&m, f), "truncated seams face {f}");
+    }
+    m.seams.resize(m.edge_faces.len() + 4, true);
+    for f in 0..=16 {
+        assert_eq!(m.surface_patch(f), reference_surface_patch(&m, f), "extended seams face {f}");
+    }
+
+    // Empty `seams` fast-path.
+    m.seams.clear();
+    for f in [0, 4, 12, 99] {
+        assert_eq!(m.surface_patch(f), reference_surface_patch(&m, f), "empty seams face {f}");
+    }
+}
+
+#[test]
+fn circular_rim_matches_reference_for_many_arcs_open_mismatched_and_large_coords() {
+    let build_circle = |center: Vec3, radius: f64, arcs: usize, steps: usize, wall_seams: bool| -> Mesh {
+        let total = arcs * steps;
+        let pt = |k: usize| {
+            let a = std::f64::consts::TAU * (k % total) as f64 / total as f64;
+            center + Vec3::new(radius * a.cos(), radius * a.sin(), 0.0)
+        };
+        let cap_face = arcs as u32;
+        let mut m = Mesh { positions: vec![center - Vec3::new(radius, radius, 0.0), center + Vec3::new(radius, radius, 0.0)], ..Default::default() };
+        for k in 0..arcs {
+            m.edges.push((0..=steps).map(|s| pt(k * steps + s)).collect());
+            m.edge_faces.push(vec![k as u32, cap_face]);
+            m.seams.push(false);
+            m.sharp_edges.push(true);
+        }
+        if wall_seams {
+            for k in 0..arcs {
+                m.edges.push(vec![pt(k * steps), pt(k * steps) + Vec3::new(0.0, 0.0, 5.0)]);
+                m.edge_faces.push(vec![k as u32, ((k + 1) % arcs) as u32]);
+                m.seams.push(true);
+                m.sharp_edges.push(false);
+            }
+        }
+        m
+    };
+
+    // Closed circular rim with many arcs sharing a seam-split cylindrical wall.
+    let closed = build_circle(Vec3::ZERO, 20.0, 24, 4, true);
+    let expected_all: Vec<usize> = (0..24).collect();
+    for e in [0, 1, 11, 23] {
+        assert_eq!(closed.circular_rim(e), expected_all, "closed rim edge {e}");
+        assert_eq!(closed.circular_rim(e), reference_circular_rim(&closed, e), "closed parity edge {e}");
+    }
+
+    // Open broken rim (missing one arc) must return only the queried edge.
+    let mut open = build_circle(Vec3::ZERO, 20.0, 24, 4, true);
+    open.edges.remove(23);
+    open.edge_faces.remove(23);
+    open.seams.remove(23);
+    open.sharp_edges.remove(23);
+    for e in [0, 11, 22] {
+        assert_eq!(open.circular_rim(e), vec![e], "open rim edge {e}");
+        assert_eq!(open.circular_rim(e), reference_circular_rim(&open, e), "open parity edge {e}");
+    }
+
+    // Mismatched side patches: splitting the cylindrical wall with two sharp seams breaks parity.
+    let mut mismatched = build_circle(Vec3::ZERO, 20.0, 24, 4, true);
+    mismatched.sharp_edges[24 + 5] = true;
+    mismatched.sharp_edges[24 + 17] = true;
+    for e in [0, 6, 17, 23] {
+        assert_eq!(mismatched.circular_rim(e), vec![e], "mismatched wall edge {e}");
+        assert_eq!(mismatched.circular_rim(e), reference_circular_rim(&mismatched, e), "mismatched parity edge {e}");
+    }
+
+    // Branching / duplicate cocircular arc causes joins == 2 != 1 and keeps pieces separate.
+    let mut branched = build_circle(Vec3::ZERO, 20.0, 24, 4, true);
+    branched.edges.push(branched.edges[0].clone());
+    branched.edge_faces.push(branched.edge_faces[0].clone());
+    branched.seams.push(false);
+    branched.sharp_edges.push(true);
+    assert_eq!(branched.circular_rim(0), vec![0]);
+    assert_eq!(branched.circular_rim(0), reference_circular_rim(&branched, 0));
+
+    // Large coordinates (`|coord| >= 1e11 * tol`) exercise the exact linear fallback.
+    // With radius = 10.0, tol = 1e-5 so 1e11 * tol = 1e6, while center sits at ~2e7.
+    let far_center = Vec3::new(1e7, -2e7, 5e6);
+    let far_closed = build_circle(far_center, 10.0, 8, 8, true);
+    let expected_far: Vec<usize> = (0..8).collect();
+    for e in [0, 3, 7] {
+        assert_eq!(far_closed.circular_rim(e), expected_far, "far closed edge {e}");
+        assert_eq!(far_closed.circular_rim(e), reference_circular_rim(&far_closed, e), "far closed parity edge {e}");
+    }
+    let mut far_open = build_circle(far_center, 10.0, 8, 8, true);
+    far_open.edges.remove(7);
+    far_open.edge_faces.remove(7);
+    far_open.seams.remove(7);
+    far_open.sharp_edges.remove(7);
+    assert_eq!(far_open.circular_rim(0), vec![0]);
+    assert_eq!(far_open.circular_rim(0), reference_circular_rim(&far_open, 0));
+}
+
+#[test]
+#[ignore = "benchmark: run explicitly with -- --ignored --nocapture"]
+fn bench_surface_patch_and_circular_rim_ab() {
+    // 1) `surface_patch` A/B benchmark: P = 1024 seam-connected patch inside E = 4096 edges.
+    const PATCH_FACES: usize = 1024;
+    const PATCH_EDGES: usize = 4096;
+    const PATCH_ITERS: usize = 20;
+
+    let mut patch_mesh = Mesh::default();
+    patch_mesh.edge_faces.reserve(PATCH_EDGES);
+    patch_mesh.seams.reserve(PATCH_EDGES);
+    patch_mesh.sharp_edges.reserve(PATCH_EDGES);
+    for k in 0..(PATCH_FACES - 1) {
+        patch_mesh.edge_faces.push(vec![k as u32, (k + 1) as u32]);
+        patch_mesh.seams.push(true);
+        patch_mesh.sharp_edges.push(false);
+    }
+    for k in (PATCH_FACES - 1)..PATCH_EDGES {
+        let f = (PATCH_FACES + k) as u32;
+        patch_mesh.edge_faces.push(vec![f, f + 1]);
+        patch_mesh.seams.push(false);
+        patch_mesh.sharp_edges.push(true);
+    }
+
+    let expected_patch = reference_surface_patch(&patch_mesh, 0);
+    let actual_patch = patch_mesh.surface_patch(0);
+    assert_eq!(actual_patch, expected_patch);
+    assert_eq!(actual_patch.len(), PATCH_FACES);
+
+    let t0 = std::time::Instant::now();
+    let mut before_patch_sum = 0usize;
+    for _ in 0..PATCH_ITERS {
+        let p = reference_surface_patch(std::hint::black_box(&patch_mesh), std::hint::black_box(0));
+        before_patch_sum += std::hint::black_box(p.len());
+    }
+    let patch_before_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+    let t1 = std::time::Instant::now();
+    let mut after_patch_sum = 0usize;
+    for _ in 0..PATCH_ITERS {
+        let p = std::hint::black_box(&patch_mesh).surface_patch(std::hint::black_box(0));
+        after_patch_sum += std::hint::black_box(p.len());
+    }
+    let patch_after_ms = t1.elapsed().as_secs_f64() * 1e3;
+    assert_eq!(before_patch_sum, after_patch_sum);
+
+    // 2) `circular_rim` A/B benchmark: R = 512 arcs on a P = 512 seam wall inside E = 4096 edges.
+    const RIM_ARCS: usize = 512;
+    const RIM_TOTAL_EDGES: usize = 4096;
+    const RIM_STEPS: usize = 4;
+    const RIM_ITERS: usize = 3;
+
+    let radius = 100.0;
+    let total_pts = RIM_ARCS * RIM_STEPS;
+    let pt = |k: usize| {
+        let a = std::f64::consts::TAU * (k % total_pts) as f64 / total_pts as f64;
+        Vec3::new(radius * a.cos(), radius * a.sin(), 0.0)
+    };
+    let cap_face = RIM_ARCS as u32;
+    let mut rim_mesh = Mesh { positions: vec![Vec3::new(-radius, -radius, 0.0), Vec3::new(radius, radius, 50.0)], ..Default::default() };
+    rim_mesh.edges.reserve(RIM_TOTAL_EDGES);
+    rim_mesh.edge_faces.reserve(RIM_TOTAL_EDGES);
+    rim_mesh.seams.reserve(RIM_TOTAL_EDGES);
+    rim_mesh.sharp_edges.reserve(RIM_TOTAL_EDGES);
+    for k in 0..RIM_ARCS {
+        rim_mesh.edges.push((0..=RIM_STEPS).map(|s| pt(k * RIM_STEPS + s)).collect());
+        rim_mesh.edge_faces.push(vec![k as u32, cap_face]);
+        rim_mesh.seams.push(false);
+        rim_mesh.sharp_edges.push(true);
+    }
+    for k in 0..RIM_ARCS {
+        let base = pt(k * RIM_STEPS);
+        rim_mesh.edges.push(vec![base, base + Vec3::new(0.0, 0.0, 20.0)]);
+        rim_mesh.edge_faces.push(vec![k as u32, ((k + 1) % RIM_ARCS) as u32]);
+        rim_mesh.seams.push(true);
+        rim_mesh.sharp_edges.push(false);
+    }
+    for k in (RIM_ARCS * 2)..RIM_TOTAL_EDGES {
+        let x = (k as f64) * 0.1;
+        rim_mesh.edges.push(vec![Vec3::new(x, 0.0, 50.0), Vec3::new(x + 0.05, 0.0, 50.0)]);
+        let f = (RIM_ARCS + 1 + k) as u32;
+        rim_mesh.edge_faces.push(vec![f, f + 1]);
+        rim_mesh.seams.push(false);
+        rim_mesh.sharp_edges.push(true);
+    }
+
+    let expected_rim = reference_circular_rim(&rim_mesh, 0);
+    let actual_rim = rim_mesh.circular_rim(0);
+    assert_eq!(actual_rim, expected_rim);
+    assert_eq!(actual_rim, (0..RIM_ARCS).collect::<Vec<_>>());
+
+    let t2 = std::time::Instant::now();
+    let mut before_rim_sum = 0usize;
+    for _ in 0..RIM_ITERS {
+        let r = reference_circular_rim(std::hint::black_box(&rim_mesh), std::hint::black_box(0));
+        before_rim_sum += std::hint::black_box(r.len());
+    }
+    let rim_before_ms = t2.elapsed().as_secs_f64() * 1e3;
+
+    let t3 = std::time::Instant::now();
+    let mut after_rim_sum = 0usize;
+    for _ in 0..RIM_ITERS {
+        let r = std::hint::black_box(&rim_mesh).circular_rim(std::hint::black_box(0));
+        after_rim_sum += std::hint::black_box(r.len());
+    }
+    let rim_after_ms = t3.elapsed().as_secs_f64() * 1e3;
+    assert_eq!(before_rim_sum, after_rim_sum);
+
+    println!(
+        "bench_surface_patch_ab: P={PATCH_FACES} E={PATCH_EDGES} iters={PATCH_ITERS} before_ms={patch_before_ms:.3} after_ms={patch_after_ms:.3} speedup={:.1}x",
+        patch_before_ms / patch_after_ms.max(1e-9),
+    );
+    println!(
+        "bench_circular_rim_ab: R={RIM_ARCS} E={RIM_TOTAL_EDGES} P={RIM_ARCS} iters={RIM_ITERS} before_ms={rim_before_ms:.3} after_ms={rim_after_ms:.3} speedup={:.1}x",
+        rim_before_ms / rim_after_ms.max(1e-9),
+    );
 }
 
 #[test]

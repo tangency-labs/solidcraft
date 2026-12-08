@@ -261,6 +261,32 @@ pub(crate) fn face_clean(k: &Kernel, f: FaceId) -> bool {
         .is_some_and(|s| s.clean_faces.contains(&f))
 }
 
+/// Not upstream: which of `faces` a check of `b` at `level` (`stitched`: the scope a stitch's
+/// body is checked at) would find clean as it begins ([`begin`], [`face_clean`]): read before
+/// the check, from the same digests ([`Stars::of`]) of those faces alone. Empty when the memo
+/// is off. A caller uses it only to leave alone what the check would skip; it decides nothing
+/// the check reads.
+pub(crate) fn clean_faces_before_check(
+    k: &Kernel,
+    b: &Brep,
+    faces: &[FaceId],
+    level: u8,
+    stitched: bool,
+) -> HashSet<FaceId> {
+    let Some(salt) = salt(k, level, stitched) else {
+        return HashSet::new();
+    };
+    let salt = body_salt(b, salt);
+    let parts = Parts::default();
+    let memo = k.check_memo.borrow();
+    let clean = lock(&memo.clean);
+    faces
+        .iter()
+        .copied()
+        .filter(|&f| face_digest(b, f, salt, &parts).is_some_and(|d| clean.contains(&d)))
+        .collect()
+}
+
 /// Whether loop `l`'s geometric tests passed on a body before: its face's did.
 pub(crate) fn loop_clean(k: &Kernel, l: LoopId) -> bool {
     let memo = k.check_memo.borrow();
@@ -479,6 +505,7 @@ impl Ring {
 /// ([`vertex_point`]), taken once per [`Stars::of`]: a face, an edge and a vertex digest
 /// each write an edge's or a vertex's digest where they wrote its content. `None` for one
 /// whose content has none.
+#[derive(Default)]
 struct Parts {
     edges: HashMap<EdgeId, Option<ContentId>>,
     vertices: HashMap<VertexId, Option<ContentId>>,

@@ -2229,6 +2229,15 @@ impl Curve {
         self.transform_at_depth(k, rotate_n_move, scale, 0)
     }
 
+    /// Not upstream (#22596): this curve's geometry set back to `kind`, a copy of its kind from
+    /// before a temporary move away, in place of the move back
+    /// ([`crate::topology::brep::p5::transform_temporarily`]): the owner and identity stay, the
+    /// memo empties as a transform empties it.
+    pub(crate) fn restore_kind(&mut self, kind: CurveKind) {
+        self.memo = CurveMemo::new();
+        self.kind = kind;
+    }
+
     pub(crate) fn transform_at_depth(
         &mut self,
         k: &Kernel,

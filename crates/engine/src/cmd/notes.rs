@@ -24,7 +24,8 @@ const MAX_NOTES: usize = 1000;
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("note.add", "Add Note", crate::checked!("note.add", note_add)).begins_edit()
-        .icon("text")
+        .at("SOLID", "INSPECT")
+        .icon("drawing_note")
         .contract(&ADD)
         .output(output_schema_for::<NoteId>)
         .params("anchor?: [x,y,z] (the point in model space, mm; without it, where the selection points, or the origin); text: the note (may span lines); hidden?: bool (saved but not drawn) → note: id"),
