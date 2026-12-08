@@ -35,7 +35,7 @@ use solidcore::{Brep, Kernel, Point3, SolidError};
 pub use solidcore_weld_values::BeadFace;
 /// A bead's plain values (`solidcore-weld-values`), named here as before.
 pub use solidcore_weld_values::{
-    Between, CutShort, End, HoleUnder, JointRead, Meet, MeetRead, Placed, Run, Size,
+    AngleRange, Between, CutShort, End, HoleUnder, JointRead, Meet, MeetRead, Placed, Run, Size,
 };
 
 use crate::blend::{sized_on, MAX_SIZE};
@@ -658,6 +658,30 @@ pub fn stretches(each: &[JointRead], reach: f64) -> (usize, f64) {
     cad_geom::chain::stretches(&ends, &lengths, reach)
 }
 
+/// The kernel's least and greatest angle of a joint, each with its point.
+fn angle_range_of([(least, at_least), (most, at_most)]: [(f64, Point3); 2]) -> AngleRange {
+    AngleRange {
+        least: (least, array_of(at_least)),
+        most: (most, array_of(at_most)),
+    }
+}
+
+/// Both ranges in one.
+fn angle_range_and(one: AngleRange, other: AngleRange) -> AngleRange {
+    AngleRange {
+        least: if other.least.0 < one.least.0 {
+            other.least
+        } else {
+            one.least
+        },
+        most: if other.most.0 > one.most.0 {
+            other.most
+        } else {
+            one.most
+        },
+    }
+}
+
 /// The angle of `meet` ([`meet_angle`]) and the joints of it cut short where a part ends, or
 /// `None` where the faces meet along no edge of either.
 ///
@@ -690,8 +714,16 @@ pub fn meet_read(parts: &[(&Body, &Order)], meet: &Meet) -> Result<Option<MeetRe
         let read = each.and_then(|each| {
             angle_and_middle(k, &refs, first).map(|(angle, middle)| (angle, middle, each))
         });
+        let read = read.and_then(|r| {
+            let mut range: Option<AngleRange> = None;
+            for (joint, _) in &found {
+                let next = range_of(k, &refs, joint)?;
+                range = Some(range.map_or(next, |r| angle_range_and(r, next)));
+            }
+            Ok((r, range))
+        });
         match read {
-            Ok((angle, middle, each)) => {
+            Ok(((angle, middle, each), Some(range))) => {
                 let Some(&JointRead { ends, length }) = each.first() else {
                     return Ok(Ok(None));
                 };
@@ -703,8 +735,10 @@ pub fn meet_read(parts: &[(&Body, &Order)], meet: &Meet) -> Result<Option<MeetRe
                     length,
                     joints: found.len(),
                     each,
+                    range,
                 })))
             }
+            Ok((_, None)) => Ok(Ok(None)),
             Err(e) => first_refused(k, &refs, e),
         }
     })?
@@ -949,6 +983,29 @@ fn angle_and_middle(
     };
     let blend = FootBlend::of_faces(k, a, *f, b, *g, joint)?;
     Ok((blend.middle_angle(k)?, array_of(blend.middle_root(k)?)))
+}
+
+/// The angle range of the kernel's joint `joint` ([`angle_and_middle`]'s blend), on `parts`.
+fn range_of(k: &Kernel, parts: &[&mut Brep], joint: &BeadJoint) -> solidcore::Result<AngleRange> {
+    let BeadJoint::Faces {
+        bodies: [i, j],
+        faces: [f, g],
+        joint,
+    } = joint
+    else {
+        return Err(SolidError::invalid_input(
+            "meet_read",
+            "a joint between two parts",
+        ));
+    };
+    let (Some(a), Some(b)) = (parts.get(*i), parts.get(*j)) else {
+        return Err(SolidError::invalid_input(
+            "meet_read",
+            "a joint names a part that is not given",
+        ));
+    };
+    let blend = FootBlend::of_faces(k, a, *f, b, *g, joint)?;
+    Ok(angle_range_of(blend.angle_range(k)?))
 }
 
 /// A bead's legs and its effective throat (the height of the largest triangle inside its
@@ -1205,6 +1262,36 @@ pub fn pair_angle(
                 Err(e) => Err(refused(k, b, e)?),
             },
         )
+    })?
+}
+
+/// The least and the greatest angle between the two faces a bead on record edge `edge` of
+/// `body` lies between, along the whole edge ([`AngleRange`]); faces as [`pair_angle`]'s.
+///
+/// # Errors
+/// As [`pair_angle`]'s; the kernel's refusal of an edge whose faces do not meet in an inside
+/// corner all along it.
+pub fn pair_angle_range(
+    body: &Body,
+    order: &Order,
+    edge: usize,
+    faces: Option<[usize; 2]>,
+) -> Result<AngleRange> {
+    let (copy, mapped) = body.copy_with_order(order)?;
+    let e = mapped.edges.get(edge).copied().ok_or(Error::Argument)?;
+    let pair = match faces {
+        Some([f, g]) => match (mapped.faces.get(f), mapped.faces.get(g)) {
+            (Some(&f), Some(&g)) => Some([f, g]),
+            _ => return Err(Error::Argument),
+        },
+        None => None,
+    };
+    with_body("pair_angle_range", &copy, |k, b| {
+        let range = FootBlend::of_edge(k, b, e, pair).and_then(|blend| blend.angle_range(k));
+        Ok(match range {
+            Ok(range) => Ok(angle_range_of(range)),
+            Err(e) => Err(refused(k, b, e)?),
+        })
     })?
 }
 
