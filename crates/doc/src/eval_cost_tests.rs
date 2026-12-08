@@ -2141,6 +2141,35 @@ fn an_extrude_from_a_face_without_a_name_extrudes_again_when_any_part_moves() {
     assert_eq!(model.last_recomputed, 1);
 }
 
+/// A From on a construction plane names no face (#8527), and the plane can stand on any part:
+/// moving any part extrudes again, as a From face without a name does.
+#[test]
+fn an_extrude_from_a_construction_plane_extrudes_again_when_any_part_moves() {
+    let mut doc = Document::new("from a plane");
+    let (_, other, sketch) = two_plates_and_a_sketch(&mut doc, "XY", [Vec2::new(2.0, 2.0), Vec2::new(8.0, 8.0)]);
+    let extent = serde_json::json!({
+        "distance": "6",
+        "from": [5.0, 5.0, 4.0],
+        "from_ref": {"type": "plane", "plane": {"type": "offset", "base": {"type": "origin", "name": "XY"}, "distance": "4"}},
+    });
+    let kind = FeatureKind::Extrude {
+        thin: None,
+        sketch: SketchId(sketch),
+        profiles: ProfileSel::All,
+        extent: serde_json::from_value(extent).unwrap(),
+        operation: Operation::NewBody,
+        targets: vec![],
+    };
+    let extrude = doc.add_feature(kind, None).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+    assert!((centroid_of(&model, extrude).z - 7.0).abs() < 1e-6, "{:?}", centroid_of(&model, extrude));
+    place(&mut doc, other, rigid(Vec3::new(0.0, 40.0, 3.0), Vec3::ZERO, Vec3::Z, 0.0));
+    model.evaluate(&doc);
+    assert_eq!(model.last_recomputed, 1);
+}
+
 #[test]
 fn a_body_is_measured_once_while_it_stays_the_same() {
     let mut doc = Document::new("measured once");

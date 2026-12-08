@@ -754,6 +754,7 @@ pub struct Extent {
 impl Extent {
     /// Which of the To, From and second side's To picks name a face, in that order, as the
     /// feature's `face_names` hold them: a point on a construction plane or point names none.
+    /// The second side's To takes no reference, so it names a face whenever it is set.
     pub fn named_picks(&self) -> [bool; 3] {
         [self.to.is_some() && self.to_ref.is_none(), self.from.is_some() && self.from_ref.is_none(), self.to2.is_some()]
     }

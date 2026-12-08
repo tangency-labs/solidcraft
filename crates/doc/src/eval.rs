@@ -7404,14 +7404,24 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
         }
         _ => {}
     }
-    // The faces To / From Object names, in `face_points` order.
-    let object_names = match &f.kind {
+    // The faces To / From Object names, in `face_points` order. A side on a construction plane or
+    // point names no face and reads as an empty name: every placement, since its plane or point
+    // can stand on any part.
+    let object_names: Option<Vec<String>> = match &f.kind {
         FeatureKind::Extrude { extent, .. } | FeatureKind::SurfaceExtrude { extent, .. } => {
-            extent.named_picks().into_iter().filter(|named| *named).count()
+            let mut stored = f.face_names.iter();
+            let sides = [extent.to.is_some(), extent.from.is_some(), extent.to2.is_some()];
+            sides
+                .into_iter()
+                .zip(extent.named_picks())
+                .filter(|(side, _)| *side)
+                .map(|(_, named)| if named { stored.next().cloned() } else { Some(String::new()) })
+                .collect()
         }
-        FeatureKind::Revolve { to, .. } => usize::from(to.is_some()),
-        _ => 0,
+        FeatureKind::Revolve { to, .. } => f.face_names.get(..usize::from(to.is_some())).map(<[String]>::to_vec),
+        _ => Some(Vec::new()),
     };
+    let has_object = object_names.as_ref().is_none_or(|names| !names.is_empty());
     // A component origin datum is found again wherever its component is placed now (#7313): the
     // feature reads that placement, the way a face anchor re-finds its face. Collected from
     // every reference the feature holds, whichever kind carries it — before the kind match,
@@ -7438,12 +7448,12 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
         // body's placement, not every part's (#6325). Extrudes with captured `picked_placements`
         // (#16732) keep pinned foreign components rigid across assembly motion. Its tools meet
         // their targets as other joins and cuts do.
-        kind if object_names > 0 => {
+        kind if has_object => {
             let picked_pins: &[crate::PickedPlacement] = match kind {
                 FeatureKind::Extrude { extent, .. } | FeatureKind::SurfaceExtrude { extent, .. } => &extent.picked_placements,
                 _ => &[],
             };
-            has_captured_anchor |= hash_object_faces_pinned(doc, f.component, st, f.face_names.get(..object_names), picked_pins, &mut reads, &mut h);
+            has_captured_anchor |= hash_object_faces_pinned(doc, f.component, st, object_names.as_deref(), picked_pins, &mut reads, &mut h);
             if drawn_tools_change_bodies(kind) {
                 reads.drawn_targets(st, f);
             }

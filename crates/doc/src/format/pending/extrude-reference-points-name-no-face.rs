@@ -7,7 +7,8 @@
 //! left still belong to their picks. The last release warns about the newer format number and
 //! opens the design. It reads such a point as a face pick again: where a From face pick follows a
 //! To reference, it pairs the From face's name with the To point, and may ask for a face to be
-//! picked again.
+//! picked again. A design this build saves, edited and saved again by the last release, holds
+//! such a name once more but no longer runs this step: the same pairing can happen there.
 use serde_json::Value;
 
 pub fn step(v: &mut Value) -> crate::Result<()> {

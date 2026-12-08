@@ -3697,7 +3697,8 @@ fn matching_input_names(s: &Session, old: &Feature, new: &Feature) -> Vec<String
 /// reference as the point stored with it and sends that point back unchanged: the same point
 /// keeps the reference, so the extrude still follows it. Another point replaces it. An edit that
 /// gives a reference itself, or clears it, says what it is: `given` holds that for To and From.
-/// A point that keeps its reference names no face, so the name made for it goes.
+/// A point that keeps its reference names no face, so the name made for it goes. `new`'s names
+/// must already follow `new`'s picks as they are before the references come back.
 fn keep_object_refs(old: &Feature, new: &mut Feature, given: [bool; 2]) {
     let (FeatureKind::Extrude { extent: a, .. }, FeatureKind::Extrude { extent: b, .. }) = (&old.kind, &mut new.kind) else { return };
     let same =
