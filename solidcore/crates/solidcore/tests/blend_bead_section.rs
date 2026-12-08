@@ -3985,7 +3985,7 @@ fn a_face_narrower_than_the_body_s_resolution_leaves_no_room() {
             );
             assert_eq!(
                 planar.none_builds(),
-                Some(solidcore::error::FitMeasure::Leg),
+                Some(FitMeasure::Leg),
                 "{leg} along {face:?}, planar: {planar:?}"
             );
             // the whole edge named: the foot blend's
