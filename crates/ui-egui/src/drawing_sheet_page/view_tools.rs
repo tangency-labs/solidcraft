@@ -31,7 +31,7 @@ struct Drag {
     revision: u64,
 }
 
-/// Hit radius on screen (px) for grabbing a balloon's leader arrow tip handle.
+/// Hit radius on screen (px) for grabbing a balloon's leader arrow tip.
 const BALLOON_TIP_HIT_PX: f32 = 8.0;
 
 fn view_at(objects: &[SheetObject], point: Vec2, at: OnScreen) -> Option<u64> {
@@ -39,7 +39,7 @@ fn view_at(objects: &[SheetObject], point: Vec2, at: OnScreen) -> Option<u64> {
 }
 
 /// The single selected balloon of `drawing`, if exactly one object is selected and it is a balloon.
-/// Tip handles only activate on a sole-selected balloon so hover, click, view drag, box-select,
+/// Tip dragging only activates on a sole-selected balloon so hover, click, view drag, box-select,
 /// and multi-object group drag keep their existing defaults everywhere else.
 pub(super) fn sole_selected_balloon(app: &SolveApp, drawing: &Drawing) -> Option<u64> {
     let mut ids = app.session.selection.iter().filter_map(|s| match s {
@@ -327,7 +327,7 @@ impl Canvas<'_> {
             && let Some(balloon) = self.drawing.balloons.by_id(balloon_id)
             && let Ok(view_centre) = self.drawing.view_centre(balloon.view)
         {
-            // Dragging a sole-selected balloon's leader arrow tip handle repositions the tip
+            // Dragging a sole-selected balloon's leader arrow tip repositions the tip
             // independently of the balloon head, in mm from its view's centre, in one undo step.
             crate::dim_view::begin_drag(app, crate::dim_view::Dragged::BalloonTip(balloon_id), tip_mm - view_centre, pointer);
         } else if !navigating
@@ -476,50 +476,12 @@ impl Canvas<'_> {
     }
 }
 
-/// Paints the interactive arrow-tip drag handle for a sole-selected or actively tip-dragged
-/// drawn balloon and sets an appropriate grab cursor when hovering or dragging the handle.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn paint_balloon_handles(
-    app: &SolveApp,
-    ui: &egui::Ui,
-    painter: &egui::Painter,
-    at: OnScreen,
-    drawing: &Drawing,
-    balloons: &[BalloonState],
-    hover_screen: Option<egui::Pos2>,
-    placing: bool,
-) {
-    if balloons.is_empty() {
-        return;
-    }
-    let t = Tokens::get();
-    let dragging_tip_id = match crate::dim_view::dragged() {
-        Some(crate::dim_view::Dragged::BalloonTip(id)) => Some(id),
-        _ => None,
-    };
-    let only = sole_selected_balloon(app, drawing);
-    let hovered_tip = hover_screen.filter(|_| !placing).and_then(|p| balloon_tip_at(balloons, only, p, at));
-
-    for b in balloons {
-        if !b.drawn {
-            continue;
-        }
-        let Some(tip_mm) = b.tip_mm else { continue };
-        let is_dragged_tip = dragging_tip_id == Some(b.balloon);
-        if !is_dragged_tip && only != Some(b.balloon) {
-            continue;
-        }
-        let is_hovered_tip = hovered_tip.is_some_and(|(id, _)| id == b.balloon);
-        let pos = at.screen(tip_mm);
-        let active = is_dragged_tip || is_hovered_tip;
-        let radius = if active { 5.5 } else { 4.5 };
-        let fill = if active { t.accent } else { t.panel };
-        painter.circle(pos, radius, fill, Stroke::new(1.5, t.accent));
-    }
-
-    if dragging_tip_id.is_some() {
+/// Sets the grab/grabbing cursor when hovering or dragging a sole-selected balloon's arrow tip,
+/// leaving the arrow tip itself unobstructed on the sheet.
+pub(super) fn set_balloon_tip_cursor(ui: &egui::Ui, hovering_tip: bool) {
+    if matches!(crate::dim_view::dragged(), Some(crate::dim_view::Dragged::BalloonTip(_))) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-    } else if !placing && hovered_tip.is_some() {
+    } else if hovering_tip {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
 }

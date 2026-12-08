@@ -846,7 +846,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         marks.paint_lit(&painter, &at, visible, ppp as f32, &app.drawing_workspace.page.pictures, &lit, t.accent);
     }
     if owns_tools {
-        view_tools::paint_balloon_handles(app, ui, &painter, at, &drawing, &view.balloons, hover_screen, placing);
+        view_tools::set_balloon_tip_cursor(ui, hovered_balloon_tip.is_some());
     }
     let states = view_states(&painter, &at, &view.views, &view.stale, &view.objects);
     let first_lines = waiting_views(&painter, &at, &drawing, &view);

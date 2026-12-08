@@ -3601,7 +3601,7 @@ fn balloon_circle_and_arrow_tip_drag_independently_and_undo_in_one_step() {
     assert!((balloon_at(&h) - from_at).len() < 1e-6, "undo restores balloon circle position");
     settle(&mut h);
 
-    // 2. Select the balloon alone to reveal its tip handle, then drag the tip handle:
+    // 2. Select the balloon alone, then drag its arrow tip:
     // `balloon.tip` follows the pointer while `balloon.at` stays put, in one undo step.
     h.step(&json!({"click": on_screen(&h, circle_paper.x, circle_paper.y)})).unwrap();
     h.frames(2);
@@ -3626,7 +3626,7 @@ fn balloon_circle_and_arrow_tip_drag_independently_and_undo_in_one_step() {
     assert!((balloon_at(&h) - from_at).len() < 1e-6, "dragging arrow tip must not move balloon circle");
     assert_eq!(h.app.session.undo.len(), undo_before_tip + 1, "one undo step for arrow tip drag");
 
-    // 3. Double-clicking the manually moved arrow tip handle resets `balloon.tip` back to `None`.
+    // 3. Double-clicking the manually moved arrow tip resets `balloon.tip` back to `None`.
     settle(&mut h);
     let moved_tip_paper = drawing_scene::extract(&mut h.app.session, sheet)
         .unwrap()
@@ -3674,7 +3674,7 @@ fn balloon_tip_respects_drawn_flag_group_drag_and_title_cell_guard() {
     for b in &mut states {
         b.drawn = false;
     }
-    assert!(view_tools::balloon_tip_at(&states, Some(balloon_id), tip_screen, at).is_none(), "undrawn balloon must not expose tip handle");
+    assert!(view_tools::balloon_tip_at(&states, Some(balloon_id), tip_screen, at).is_none(), "undrawn balloon must not expose tip hit target");
 
     // 2. When multiple objects are selected (balloon + view), dragging from the tip does not detach it.
     let sel_balloon = solidcraft_engine::Sel::Drawing { drawing: drawing_id, object: balloon_id };
