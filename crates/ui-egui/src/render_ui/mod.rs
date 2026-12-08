@@ -32,7 +32,7 @@ pub(crate) fn canvas(app: &SolveApp, viewport: Rect) -> Rect {
     crate::shell::content_rect(app, viewport)
 }
 
-/// The toolbar's shared floating Chrome card hosts both rows; there is no Render ribbon.
+/// The toolbar's shared Chrome surface hosts both Render rows.
 pub(crate) fn stage_bar(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
     use crate::render_workspace::Stage;
     crate::scenario::publish_rect("render:stage_bar", rect);
@@ -41,20 +41,27 @@ pub(crate) fn stage_bar(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
     let selected = Stage::ALL.iter().position(|s| *s == app.render_workspace.view.stage).unwrap_or(0);
     // Keep Render reachable when the modern Shots strip is hidden.
     let shots_owns_start = app.preferences.render_shots_strip && !app.preferences.render_legacy_image_defaults;
-    let ids: &[&str] = if shots_owns_start { &["render.cancel"] } else { &["render.start", "render.cancel"] };
-    let ready: Vec<_> = ids.iter().map(|id| crate::render_workspace::job_ready(app, id)).collect();
-    let actions: Vec<_> = ids
+    let catalog = app.ribbon_catalog(ui.ctx());
+    let jobs: Vec<_> = catalog
         .iter()
-        .zip(&ready)
-        .map(|(&id, ready)| {
-            let start = id == "render.start";
-            ui_kit::StageAction {
-                icon: start.then_some("play"),
-                label: if start { app.tr_label("Render") } else { app.tr_label("Cancel") },
-                enabled: ready.is_ok(),
-                primary: start,
-                reason: ready.as_ref().err().map(String::as_str),
-            }
+        .flat_map(|m| crate::toolbar::tab_sections(&m.root, "render"))
+        .flat_map(crate::toolbar::children)
+        .flat_map(crate::toolbar::children)
+        .filter_map(|node| {
+            let crate::ui_intent::NodeKind::Action(a) = &node.kind else { return None };
+            let crate::ui_intent::ActionRef::Command { id, .. } = &a.action else { return None };
+            (a.availability != crate::ui_intent::Availability::Hidden && !(shots_owns_start && id.as_str() == "render.start"))
+                .then(|| (node, id, a, ui_kit::present::resolve(&a.label), crate::toolbar::disabled_reason(a)))
+        })
+        .collect();
+    let actions: Vec<_> = jobs
+        .iter()
+        .map(|(_, id, a, label, reason)| ui_kit::StageAction {
+            icon: a.icon.as_ref().map(|icon| icon.0.as_str()),
+            label,
+            enabled: a.availability == crate::ui_intent::Availability::Enabled,
+            primary: id.as_str() == "render.start",
+            reason: reason.as_deref(),
         })
         .collect();
     let choice = ui_kit::StageBar::row(ui, rect, false, |ui| {
@@ -64,14 +71,14 @@ pub(crate) fn stage_bar(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
         for (stage, chip) in Stage::ALL.iter().zip(choice.chips).filter(|(_, r)| r.is_positive()) {
             crate::scenario::publish_target(&format!("render:stage:{}", stage.key()), chip);
         }
-        for (id, action) in ids.iter().zip(choice.actions).filter(|(_, r)| r.is_positive()) {
+        for ((_, id, ..), action) in jobs.iter().zip(choice.actions).filter(|(_, r)| r.is_positive()) {
             crate::scenario::publish_target(&format!("render:stage:{id}"), action);
         }
         if let Some(stage) = choice.stage.and_then(|index| Stage::ALL.get(index)) {
             let _ = app.run("view.render_stage", serde_json::json!({"stage":stage.key()}));
         }
-        if let Some(id) = choice.action.and_then(|index| ids.get(index)) {
-            app.start(id);
+        if let Some((node, ..)) = choice.action.and_then(|index| jobs.get(index)) {
+            app.activate_ribbon_node(ui.ctx(), &node.id, None);
         }
     }
     let split = (rect.top() + ui_kit::StageBar::HEADER_HEIGHT).min(rect.bottom());

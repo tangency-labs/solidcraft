@@ -11,8 +11,8 @@
 use solidcraft_engine::geom::prelude::*;
 use std::cell::RefCell;
 
+use cad_values::Vec3;
 use egui::{Color32, Pos2, Rect, Sense, Shape, Stroke, vec2};
-use solidcore_record::Vec3;
 use solidcraft_engine::geom::Ring;
 
 use crate::viewport::{Proj, projected_polygon};
@@ -300,7 +300,7 @@ fn hit(s: &Shapes, p: Pos2) -> Option<Handle> {
 }
 
 /// Millimetres per screen pixel at a point.
-fn mm_per_px(proj: &Proj, c: Vec3) -> Option<f64> {
+pub(crate) fn mm_per_px(proj: &Proj, c: Vec3) -> Option<f64> {
     let (_, view) = proj.ray(proj.to_screen(c)?);
     let u = view.any_perp().normalized()?;
     let (a, b) = (proj.to_screen(c)?, proj.to_screen(c + u)?);
@@ -489,7 +489,7 @@ fn show_with(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::
         return None;
     };
     ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-    let r = ui.interact(Rect::from_center_size(p, vec2(24.0, 24.0)), id.with("hit"), Sense::drag());
+    let r = crate::motion::handle(ui, Rect::from_center_size(p, vec2(24.0, 24.0)), id.with("hit"), Sense::drag());
     // Free drag is driven by the per-frame thread-local set from prefs::manipulator_free_held.
     let free = crate::tool_modifiers::manipulator_free();
     if state.is_some() || r.dragged() || r.drag_started() {

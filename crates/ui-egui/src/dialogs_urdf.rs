@@ -1,7 +1,9 @@
 //! Export URDF with Options: the options of `file.export` for a robot description
 //! (docs/urdf.md), with the motion-link and mesh-placement choices remembered.
 use crate::SolveApp;
+use crate::dialogs::tool_body::ToolBody;
 use crate::dialogs::{Dialog, Kind};
+use crate::tool_form::{Accessory, Content, Field};
 use serde_json::{Value, json};
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -27,15 +29,19 @@ pub fn open(app: &mut SolveApp) {
     app.dialog = Some(Dialog::new(Kind::UrdfExport(form), Vec::new()));
 }
 
-pub fn rows(ui: &mut egui::Ui, f: &mut UrdfExport) -> bool {
-    let mut enter = crate::ui_kit::text_row(ui, "Mesh file prefix", &mut f.mesh_prefix, "package://robot/meshes/").0;
-    enter |= crate::ui_kit::text_row(ui, "Joint effort", &mut f.effort, "1000").0;
-    enter |= crate::ui_kit::text_row(ui, "Joint velocity", &mut f.velocity, "10").0;
-    crate::ui_kit::text(ui, solidcraft_ui_text::tr_label("urdf.fallback_help"), crate::ui_kit::Text::Note("urdf_fallback"));
-    let r = crate::ui_kit::checkbox(ui, solidcraft_ui_text::tr_label("Couple motion links"), &mut f.mimic);
-    crate::scenario::publish_handle("dialog:urdf:mimic", r.rect.center());
-    crate::ui_kit::checkbox(ui, solidcraft_ui_text::tr_label("urdf.place_meshes"), &mut f.place_meshes);
-    enter
+pub fn rows(host: &mut impl ToolBody, f: &mut UrdfExport) -> bool {
+    host.show([
+        Field::text("mesh_prefix", "Mesh file prefix", &mut f.mesh_prefix, "package://robot/meshes/"),
+        Field::text("effort", "Joint effort", &mut f.effort, "1000"),
+        Field::text("velocity", "Joint velocity", &mut f.velocity, "10"),
+        Field::content("urdf_fallback", Content::Note(solidcraft_ui_text::tr_label("urdf.fallback_help"))),
+        Field::accessory(
+            "mimic",
+            Accessory::LabeledToggle { label: solidcraft_ui_text::tr_label("Couple motion links"), caption: "", value: &mut f.mimic },
+        )
+        .target("dialog:urdf:mimic"),
+        Field::toggle("place_meshes", solidcraft_ui_text::tr_label("urdf.place_meshes"), &mut f.place_meshes),
+    ])
 }
 
 /// The parameters of `file.export`, or what is wrong with the form.
@@ -74,6 +80,7 @@ pub fn run(app: &mut SolveApp, f: &UrdfExport) -> Result<(), String> {
 /// The export's status. What the URDF leaves out (a free coupled joint, a body without
 /// collision) is said, each warning in the output.
 fn report(app: &mut SolveApp, path: &str, r: &Value) {
+    let _language = solidcraft_ui_text::scope(&app.preferences.language);
     let shown = crate::display_user_path(path);
     let warnings: Vec<&str> = r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     match warnings.first() {
@@ -82,7 +89,14 @@ fn report(app: &mut SolveApp, path: &str, r: &Value) {
             for w in &warnings {
                 app.session.echo(format!("URDF: {w}"));
             }
-            app.set_localized_status(format!("Exported {shown} with {} warning(s): {}", warnings.len(), crate::i18n::tr_diagnostic(first)), true);
+            let status = tr!(
+                solidcraft_ui_text::Locale::for_language(&app.preferences.language),
+                "ui.exported_with_warnings",
+                path = &shown,
+                count = &warnings.len().to_string(),
+                warning = &crate::i18n::tr_diagnostic(first)
+            );
+            app.set_localized_status(status, true);
         }
     }
 }
@@ -137,7 +151,16 @@ mod tests {
         assert_eq!(line, format!("Exported {path}"));
         report(&mut app, &path, &json!({"warnings": [sentence]}));
         let line = app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
-        assert_eq!(line, format!("Exported {path} with 1 warning(s): {}", crate::i18n::tr_diagnostic(sentence)));
+        assert_eq!(
+            line,
+            tr!(
+                solidcraft_ui_text::Locale::for_language(&app.preferences.language),
+                "ui.exported_with_warnings",
+                path = &path,
+                count = "1",
+                warning = &crate::i18n::tr_diagnostic(sentence)
+            )
+        );
     }
 
     #[test]

@@ -217,11 +217,42 @@ pub fn project_arcs(
 }
 
 /// Classify already projected native pieces, using the kernel's exact spline splitting.
+///
+/// Every spline piece is merged, whatever the merge costs: for a body's big nets, use
+/// [`classify_pieces_within`].
 pub fn classify_pieces(
     target: &Plane,
     pieces: &[PlanarPiece],
     limit: usize,
     max_coord: f64,
+) -> Result<Vec<Projection>> {
+    classify_pieces_unbudgeted(target, pieces, limit, max_coord, None)
+}
+
+/// [`classify_pieces`] where the merge of each spline piece is paid from `nets`, the budget a
+/// caller starts at [`crate::spline_projection::NET_WORK`] and shares among every read of one
+/// body: for pieces read from a big net (see [`crate::spline_projection::is_big_net`]), whose
+/// pieces may be as long as the merge is dear however few controls the net has left. The merge
+/// costs `k n` control visits ([`solidcore::curve::spline_projection::merge_planar_joints_cost`]);
+/// a spline it cannot pay is kept as it was read, which is the same curve on more controls,
+/// never a refusal.
+pub fn classify_pieces_within(
+    target: &Plane,
+    pieces: &[PlanarPiece],
+    limit: usize,
+    max_coord: f64,
+    nets: &mut usize,
+) -> Result<Vec<Projection>> {
+    classify_pieces_unbudgeted(target, pieces, limit, max_coord, Some(nets))
+}
+
+/// [`classify_pieces_within`] where `None` pays for no merge (every one is made).
+fn classify_pieces_unbudgeted(
+    target: &Plane,
+    pieces: &[PlanarPiece],
+    limit: usize,
+    max_coord: f64,
+    mut nets: Option<&mut usize>,
 ) -> Result<Vec<Projection>> {
     // A spline stored as many pieces (a fillet's rail is a Hermite piece per station, every
     // interior knot three times) is read as the one spline it is: the knot copies it loses
@@ -240,8 +271,24 @@ pub fn classify_pieces(
                     points: s.points.iter().copied().map(vec2).collect(),
                     weights: s.weights.clone(),
                 };
-                let merged = solidcore::curve::spline_projection::merge_planar_joints(&spline)
-                    .unwrap_or(spline);
+                let paid = match nets.as_deref_mut() {
+                    None => true,
+                    Some(nets) => match nets.checked_sub(
+                        solidcore::curve::spline_projection::merge_planar_joints_cost(&spline),
+                    ) {
+                        Some(left) => {
+                            *nets = left;
+                            true
+                        }
+                        None => false,
+                    },
+                };
+                let merged = if paid {
+                    solidcore::curve::spline_projection::merge_planar_joints(&spline)
+                        .unwrap_or(spline)
+                } else {
+                    spline
+                };
                 solidcore::prism::read::PlanarPiece::Spline(merged)
             }
         })

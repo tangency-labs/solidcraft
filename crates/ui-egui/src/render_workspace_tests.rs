@@ -2013,7 +2013,7 @@ fn product_gpu_buffers_preserve_opacity_and_never_contain_overlays() {
     );
     assert!(gpu.lines.is_empty() && gpu.overlay.is_empty() && gpu.under.is_empty() && gpu.hidden.is_empty() && gpu.ghost.is_empty());
     s.selection = vec![solidcraft_engine::Sel::Body { name: "Glass".into() }];
-    s.section = vec![solidcraft_engine::SectionPlane { id: 1, origin: solidcore_record::Vec3::ZERO, normal: solidcore_record::Vec3::X }];
+    s.section = vec![solidcraft_engine::SectionPlane { id: 1, origin: cad_values::Vec3::ZERO, normal: cad_values::Vec3::X }];
     let after = solidcraft_engine::product_scene::extract(&s).unwrap();
     assert_eq!(gpu_scene(&after).unwrap().0, key);
     s.execute("appearance.assign", &json!({"bodies":["Glass"],"color":"#336699","opacity":0.0})).unwrap();
@@ -2062,8 +2062,8 @@ fn product_appearance_edits_keep_the_blocks_vertices() {
 fn reordered_face_looks_rebuild_the_block() {
     use solidcraft_engine::render::{FaceAppearance, ProductMesh, ProductScene};
     let mesh = Arc::new(solidcraft_engine::geom::Mesh {
-        positions: vec![solidcore_record::Vec3::ZERO, solidcore_record::Vec3::X, solidcore_record::Vec3::Y],
-        normals: vec![solidcore_record::Vec3::Z; 3],
+        positions: vec![cad_values::Vec3::ZERO, cad_values::Vec3::X, cad_values::Vec3::Y],
+        normals: vec![cad_values::Vec3::Z; 3],
         triangles: vec![[0, 1, 2]; 2],
         tri_face: vec![0, 1],
         ..Default::default()
@@ -2270,8 +2270,8 @@ fn preview_upload_bytes_include_instanced_geometry() {
 fn malformed_shared_mesh_fails_the_instanced_preview() {
     use solidcraft_engine::render::{ProductMesh, ProductScene};
     let mesh = Arc::new(solidcraft_engine::geom::Mesh {
-        positions: vec![solidcore_record::Vec3::ZERO, solidcore_record::Vec3::X, solidcore_record::Vec3::Y],
-        normals: vec![solidcore_record::Vec3::Z; 3],
+        positions: vec![cad_values::Vec3::ZERO, cad_values::Vec3::X, cad_values::Vec3::Y],
+        normals: vec![cad_values::Vec3::Z; 3],
         triangles: vec![[0, 1, 99]],
         ..Default::default()
     });
@@ -2302,7 +2302,7 @@ fn transmission_uses_legacy_preview_buffers_and_invalidates_the_opaque_cache() {
     let (opaque_key, opaque) = gpu_scene(&solidcraft_engine::product_scene::extract(&s).unwrap()).unwrap();
     assert!(!class_vertices(&opaque, crate::gpu::TriClass::Pbr).is_empty());
     let mut scene = solidcraft_engine::product_scene::extract(&s).unwrap();
-    scene.meshes[0].transmission = Some(solidcraft_engine::render::transmission::Transmission::new(solidcore_record::Vec3::ZERO, None).unwrap());
+    scene.meshes[0].transmission = Some(solidcraft_engine::render::transmission::Transmission::new(cad_values::Vec3::ZERO, None).unwrap());
     let (glass_key, glass) = gpu_scene(&scene).unwrap();
     assert_ne!(opaque_key, glass_key);
     assert!(class_vertices(&glass, crate::gpu::TriClass::Pbr).is_empty());
@@ -3555,7 +3555,7 @@ fn render_workspace_view_keys_double_middle_click_and_navigators_work() {
         // A standard view from the navigator.
         h.step(&json!({"click":{"handle":"axis_view:z"}})).unwrap();
         h.settle();
-        assert!(h.app.cam.back().dot(solidcore_record::Vec3::Z) > 0.999, "{style:?}: view from +Z, got {:?}", h.app.cam.back());
+        assert!(h.app.cam.back().dot(cad_values::Vec3::Z) > 0.999, "{style:?}: view from +Z, got {:?}", h.app.cam.back());
         assert!(h.app.session.selection.is_empty());
     }
 }
@@ -3669,7 +3669,7 @@ fn gpu_material_recipes_use_exact_linear_absorption_without_changing_saved_appea
         assert_eq!(wire["body_name"], "Optics");
         assert_eq!(wire["ior"], recipe.dielectric_ior);
         let [r, g, b]: [f64; 3] = serde_json::from_value(wire["absorption_per_mm"].clone()).unwrap();
-        let medium = solidcraft_engine::render::transmission::Transmission::new(solidcore_record::Vec3::new(r, g, b), None).unwrap();
+        let medium = solidcraft_engine::render::transmission::Transmission::new(cad_values::Vec3::new(r, g, b), None).unwrap();
         let transmitted = medium.attenuation(recipe.reference_path_mm).unwrap();
         for (actual, expected) in [transmitted.x, transmitted.y, transmitted.z].into_iter().zip(recipe.transmission_linear_rgb) {
             assert!((actual - expected).abs() < 1e-12, "the actual optical consumer must reproduce the recipe's linear transmittance");
@@ -4994,7 +4994,7 @@ fn product_preview_exact_payload_preserves_mixed_surfaces_and_refuses_overflow()
 #[cfg(all(not(target_arch = "wasm32"), target_pointer_width = "64"))]
 #[test]
 fn full_detail_preview_source_can_exceed_legacy_128_mib_without_mesh_reduction() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::geom::Mesh;
     use solidcraft_engine::render::ProductMesh;
     use solidcraft_viewport::surface::OpaqueSurface;
@@ -5394,7 +5394,9 @@ fn render_workspace_stage_chips_dispatch_without_mutations_and_remember_each_doc
 
 #[test]
 fn render_workspace_stage_shell_degrades_without_overlap_at_small_window_sizes() {
-    for mode in [crate::ui_kit::LayoutMode::Floating, crate::ui_kit::LayoutMode::Docked] {
+    use crate::ui_kit::LayoutMode;
+
+    for (mode, gap) in [(LayoutMode::Floating, 8.0), (LayoutMode::Docked, 0.0)] {
         let mut h = Harness::new();
         enter(&mut h.app, true).unwrap();
         h.app.ui.layout = mode;
@@ -5422,10 +5424,16 @@ fn render_workspace_stage_shell_degrades_without_overlap_at_small_window_sizes()
                 assert_eq!(bar.top(), workspace.top());
                 assert_eq!(bar.height(), workspace.height());
                 assert!(!bar.intersect(workspace).is_positive());
+                let frame = h.app.universal_panel_frame().unwrap();
                 if width >= 1100 {
+                    let domain = crate::panel_runtime::egui_rect(frame.layout.render_domain);
                     assert_eq!(bar.height(), 88.0);
                     assert_eq!(workspace.width(), 104.0);
-                    assert_eq!(bar.left() - workspace.right(), 8.0);
+                    assert_eq!(bar.left() - workspace.right(), gap);
+                    assert_eq!(workspace.left() - domain.left(), gap);
+                    assert_eq!(workspace.top() - domain.top(), gap);
+                    assert_eq!(domain.right() - bar.right(), gap);
+                    assert_eq!(frame.layout.capacity.origin.y - bar.bottom(), gap);
                     let header = crate::scenario::rect_of("render:stage_header").unwrap();
                     let tools = crate::scenario::rect_of("render:stage_tools").unwrap();
                     assert_eq!(header.height(), 36.0);
@@ -5434,17 +5442,47 @@ fn render_workspace_stage_shell_degrades_without_overlap_at_small_window_sizes()
                     assert_eq!(header.top(), bar.top());
                     assert_eq!(tools.bottom(), bar.bottom());
                 }
-                let frame = h.app.universal_panel_frame().unwrap();
                 let docks: Vec<_> = frame.layout.sections.iter().filter(|section| section.instance.0.starts_with("render-")).collect();
                 for (index, section) in docks.iter().enumerate() {
                     let dock = crate::panel_runtime::egui_rect(section.outer);
-                    assert!(dock.is_finite() && !dock.intersect(bar).is_positive(), "{width}×{height}: {dock:?} {bar:?}");
+                    assert!(
+                        dock.is_finite() && !dock.intersect(bar).is_positive() && !dock.intersect(workspace).is_positive(),
+                        "{mode:?} {width}×{height}: {dock:?} intersects the shell {workspace:?} {bar:?}"
+                    );
                     for other in &docks[..index] {
                         assert!(!dock.intersect(crate::panel_runtime::egui_rect(other.outer)).is_positive());
                     }
                 }
             }
         }
+    }
+}
+
+#[test]
+fn render_workspace_layout_toggle_preserves_stage_camera_and_design() {
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width":1440,"height":900}));
+    h.app.run("solid.box", json!({"length":40,"width":20,"height":10})).unwrap();
+    enter(&mut h.app, true).unwrap();
+    h.app.run("view.render_stage", json!({"stage":"frame"})).unwrap();
+    h.settle();
+
+    let document = h.app.session.doc.clone();
+    let history = (h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len());
+    let camera = (h.app.cam, h.app.session.camera);
+    let render_domain = h.app.universal_panel_frame().unwrap().layout.render_domain;
+    for (mode, gap) in [("floating", 8.0), ("compact", 0.0), ("floating", 8.0)] {
+        let reply = h.call("engine.execute", json!({"command":"view.layout","params":{"mode":mode}}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        let bar = crate::scenario::rect_of("render:stage_bar").unwrap();
+        let workspace = crate::scenario::rect_of("ribbon:workspace").unwrap();
+        assert_eq!(bar.left() - workspace.right(), gap);
+        assert!(bar.contains_rect(crate::scenario::rect_of("render:stage:frame").unwrap()));
+        assert_eq!(h.app.universal_panel_frame().unwrap().layout.render_domain, render_domain);
+        assert_eq!(h.app.render_workspace.view.stage, Stage::Frame);
+        assert_eq!((h.app.cam, h.app.session.camera), camera);
+        assert!(Arc::ptr_eq(&h.app.session.doc, &document));
+        assert_eq!((h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len()), history);
     }
 }
 
@@ -5819,7 +5857,7 @@ fn assert_product_fits_canvas(app: &SolveApp) {
                 let (sx, sy, _) = app
                     .cam
                     .to_screen(
-                        solidcore_record::Vec3::new(x, y, z),
+                        cad_values::Vec3::new(x, y, z),
                         f64::from(picture.viewport.width()),
                         f64::from(picture.viewport.height()),
                         bounds.diagonal().max(10.0),
@@ -6083,8 +6121,8 @@ fn render_workspace_click_modifiers_clear_and_browser_share_selection() {
     h.settle();
     h.app.run("select.filter", json!({"mode":"body"})).unwrap();
     let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
-    let left = proj.to_screen(solidcore_record::Vec3::new(-20.0, 10.0, 20.0)).unwrap();
-    let right = proj.to_screen(solidcore_record::Vec3::new(40.0, 10.0, 20.0)).unwrap();
+    let left = proj.to_screen(cad_values::Vec3::new(-20.0, 10.0, 20.0)).unwrap();
+    let right = proj.to_screen(cad_values::Vec3::new(40.0, 10.0, 20.0)).unwrap();
     h.step(&json!({"click":[left.x,left.y]})).unwrap();
     assert_eq!(h.app.session.selection, [Sel::Body { name: "Left".into() }]);
     h.step(&json!({"click":[right.x,right.y],"shift":true})).unwrap();
@@ -6206,8 +6244,8 @@ fn render_workspace_product_pass_draws_only_requested_face_or_body_overlay() {
 
 #[test]
 fn render_workspace_pick_projection_matches_orthographic_and_custom_perspective_camera() {
+    use cad_values::Vec3;
     use egui::{Event, Modifiers, PointerButton};
-    use solidcore_record::Vec3;
     for fov in [0.0, 0.6, 1.1] {
         let mut app = nav_app(true, "fusion", crate::prefs::OrbitAround::ViewCentre);
         app.cam.fov = fov;
@@ -6238,7 +6276,7 @@ fn render_workspace_pick_projection_matches_orthographic_and_custom_perspective_
 #[test]
 fn render_workspace_component_filter_keeps_nested_repeated_occurrences_distinct() {
     use crate::viewport::{Hit, candidate};
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::Sel;
     let mut h = Harness::new();
     let parent = h.app.run("component.create", json!({"name":"Parent"})).unwrap();
@@ -8010,7 +8048,10 @@ fn render_lighting_methods_show_reasons_and_budgets_without_changing_method_or_d
             assert!(crate::scenario::rect_of("dialog:note:render.lighting_shadow_cpu").is_some());
             assert!(crate::scenario::rect_of("dialog:note:render.lighting_samples_cpu").is_some());
         }
-        assert!(h.widget(h.app.tr_by_id("render.lighting_budget_help")).is_some());
+        // What a control does shows on hover, not as a line of its own (#19269).
+        for help in ["render.lighting_budget_help", "render.lighting_custom_help"] {
+            assert!(crate::scenario::rect_of(&format!("dialog:note:{help}")).is_none(), "{help} is a tooltip");
+        }
         assert_eq!(h.app.render_workspace.view.method, method);
         assert_eq!(h.app.session.revision, revision);
         assert!(Arc::ptr_eq(&before, &h.app.session.doc));
@@ -8053,7 +8094,7 @@ fn render_assign_gestures_geometry_and_theme_evidence() {
                 .app
                 .viewport
                 .rect
-                .and_then(|rect| crate::viewport::projection(&h.app, rect).to_screen(solidcore_record::Vec3::new(0.0, 0.0, 28.0)))
+                .and_then(|rect| crate::viewport::projection(&h.app, rect).to_screen(cad_values::Vec3::new(0.0, 0.0, 28.0)))
                 .filter(|_| frame == 1)
                 .map(|at| vec![egui::Event::PointerMoved(at)])
                 .unwrap_or_default();
@@ -8254,7 +8295,7 @@ fn render_results_compare_divider_drag_clamps_and_blocks_all_camera_input() {
 
 #[test]
 fn render_results_compare_live_projection_matches_image_fit_zoom_and_pan_without_an_oversized_gpu_viewport() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let canvas = egui::Rect::from_min_size(egui::pos2(100.0, 200.0), egui::vec2(800.0, 600.0));
     for fov in [0.0, 0.6] {
         let camera = Camera { fov, roll: 0.25, ..Default::default() };
@@ -8379,7 +8420,7 @@ fn geometry_refusal_reports_scene_size_limit_and_recovery() {
             mesh: Arc::new(Mesh { triangles: vec![[0; 3]; 1 << 21], ..Default::default() }),
             color: [128; 3],
             opacity: 1.0,
-            surface: Some(solidcraft_viewport::surface::OpaqueSurface::new(solidcore_record::Vec3::new(0.5, 0.5, 0.5), 0.0, 0.5, 1.5).unwrap()),
+            surface: Some(solidcraft_viewport::surface::OpaqueSurface::new(cad_values::Vec3::new(0.5, 0.5, 0.5), 0.0, 0.5, 1.5).unwrap()),
             transmission: None,
             faces: Vec::new(),
         }],
@@ -8450,7 +8491,7 @@ fn the_field_of_view_rescales_only_the_design_view() {
 /// taller than wide moves the camera back so the sides hold it too.
 #[test]
 fn fit_aspect_keeps_the_product_inside_a_tall_image() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::geom::Aabb3;
     let bounds = Aabb3 { min: Vec3::new(-30.0, -30.0, -30.0), max: Vec3::new(30.0, 30.0, 30.0) };
     let radius = bounds.diagonal();
@@ -8476,12 +8517,12 @@ fn fit_aspect_keeps_the_product_inside_a_tall_image() {
     }
 }
 
-fn corners(b: &solidcraft_engine::geom::Aabb3) -> Vec<solidcore_record::Vec3> {
+fn corners(b: &solidcraft_engine::geom::Aabb3) -> Vec<cad_values::Vec3> {
     let mut out = Vec::new();
     for x in [b.min.x, b.max.x] {
         for y in [b.min.y, b.max.y] {
             for z in [b.min.z, b.max.z] {
-                out.push(solidcore_record::Vec3::new(x, y, z));
+                out.push(cad_values::Vec3::new(x, y, z));
             }
         }
     }
@@ -8972,6 +9013,63 @@ fn automatic_live_cpu_pixels_refresh_without_replacing_final_export_or_saved_set
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn live_navigation_shows_the_model_until_pixels_match_the_camera() {
+    let Some(mut h) = live_cpu_fixture() else { return };
+    live::advance(&mut h.app, &h.ctx, 1.0);
+    wait_live_complete(&mut h, 1.3);
+    assert!(live::has_picture(&h.app));
+
+    live::hold_navigation(&mut h.app);
+    assert!(!live::has_picture(&h.app), "a held drag shows the model even at the original camera angle");
+    h.app.cam.yaw += 0.3;
+    assert!(!live::has_picture(&h.app), "navigation is handled after the Live tick; never paint the old angle for that frame");
+    assert!(!live::picking_current(&h.app), "a hidden old-camera capture is still ineligible for picking");
+    live::advance(&mut h.app, &h.ctx, 2.0);
+    assert!(!live::has_picture(&h.app), "a new request alone has no pixels");
+    live::hold_navigation(&mut h.app);
+    live::advance(&mut h.app, &h.ctx, 2.5);
+    assert_eq!(live::inspect(&h.app)["pending"], false, "resting during a drag must not start a capture");
+    wait_live_complete(&mut h, 2.6);
+    assert!(live::has_picture(&h.app));
+
+    h.app.run("view.render_live", json!({"paused":true})).unwrap();
+    h.app.cam.distance *= 1.5;
+    live::advance(&mut h.app, &h.ctx, 3.0);
+    assert!(live::has_picture(&h.app), "explicit Pause still shows the captured image");
+    h.app.run("view.render_live", json!({"paused":false})).unwrap();
+    assert!(!live::has_picture(&h.app));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn live_navigation_uses_the_shaded_preview_with_custom_environment_lighting() {
+    let Some(mut h) = live_cpu_fixture() else { return };
+    live::advance(&mut h.app, &h.ctx, 1.0);
+    wait_live_complete(&mut h, 1.3);
+    // Start with a captured image; legacy lighting settings are not valid for a new image job.
+    h.app.render_workspace.view.draft.environment_rotation = 45.0;
+    h.app.render_workspace.view.draft.environment_intensity = 0.5;
+    h.app.viewport.gpu = Some(crate::gpu::GpuTarget {
+        format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+        depth: Some(egui_wgpu::wgpu::TextureFormat::Depth24PlusStencil8),
+        samples: 1,
+        tess: false,
+        oit: false,
+        edges: false,
+    });
+    h.app.render_workspace.host = Some(host_executor(4096, true, 1).unwrap());
+    sync_backend(&mut h.app);
+    h.app.cam.yaw += 0.3;
+    live::hold_navigation(&mut h.app);
+    let rect = h.app.viewport.rect.unwrap();
+    let mut frame = h.ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| show(&mut h.app, ui));
+    frame.textures_delta.clear();
+    assert!(frame.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Callback(cb)
+        if cb.callback.downcast_ref::<egui_wgpu::Callback>().and_then(|cb| cb.downcast_ref::<solidcraft_viewport_egui::ViewportCallback>()).is_some())));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn returning_to_model_preview_clears_live_pixels_and_resumes_only_on_request() {
     use solidcraft_engine::render::job::{JobId, Phase};
     for (command, params) in [("render.result.close", json!({})), ("render.result.view", json!({"view":"model"}))] {
@@ -9204,7 +9302,7 @@ fn current_live_pixels_use_only_the_depth_correct_feedback_callback_and_stale_pi
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn live_image_target_outlines_keep_new_material_and_lighting_visible_without_clearing_selection() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::Sel;
     let Some(mut h) = live_cpu_fixture() else { return };
     h.app.viewport.rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(64.0, 64.0)));
@@ -9265,7 +9363,7 @@ fn live_image_target_outlines_keep_new_material_and_lighting_visible_without_cle
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn live_image_imported_mesh_keeps_selected_and_hovered_face_and_body_feedback() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::{
         Sel,
         doc::{Document, FeatureKind, MeshData},
@@ -9284,6 +9382,7 @@ fn live_image_imported_mesh_keeps_selected_and_hovered_face_and_body_feedback() 
                 positions: vec![-2., -2., 0., 2., -2., 0., 2., 2., 0., -2., 2., 0.].into(),
                 triangles: vec![0, 1, 2, 0, 2, 3].into(),
                 color: None,
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Reference"),
@@ -10535,7 +10634,7 @@ fn cpu_glass_ui_save_reopen_workflow(general: bool) {
     let physical = h.app.run("component.properties", json!({"component":"root"})).unwrap();
     assert!(physical["total"]["mass_g"].as_f64().unwrap() > 0.0);
     let camera = Camera {
-        target: solidcore_record::Vec3::new(if general { 0.0 } else { 5.0 }, if general { 0.0 } else { 5.0 }, 1.5),
+        target: cad_values::Vec3::new(if general { 0.0 } else { 5.0 }, if general { 0.0 } else { 5.0 }, 1.5),
         distance: 20.0,
         yaw: 0.3,
         pitch: 0.4,
@@ -10742,7 +10841,7 @@ fn cold_saved_cpu_lens_hydrates_its_camera_and_render_reentry_preserves_the_dirt
         return;
     }
     h.app.run("solid.box", json!({"length":10,"width":20,"height":5,"body_name":"Subject"})).unwrap();
-    let saved_camera = Camera { fov: 35f64.to_radians(), distance: 168.6, target: solidcore_record::Vec3::new(5.0, 10.0, 2.5), ..Default::default() };
+    let saved_camera = Camera { fov: 35f64.to_radians(), distance: 168.6, target: cad_values::Vec3::new(5.0, 10.0, 2.5), ..Default::default() };
     let lens = ThinLens { aperture_radius_mm: 1.0, focus_distance_mm: 168.6 };
     let progressive = CpuProgressiveOptions { samples_per_pixel: 3, seed: 81 };
     h.app
@@ -10759,7 +10858,7 @@ fn cold_saved_cpu_lens_hydrates_its_camera_and_render_reentry_preserves_the_dirt
     h.app.render_workspace.image_host = Some(host);
     h.app.render_workspace.view.name = "Lens".into();
     h.app.cancel_view_animation();
-    h.app.cam = Camera { distance: 211.0, target: solidcore_record::Vec3::new(-12.0, 7.0, 9.0), ..Default::default() };
+    h.app.cam = Camera { distance: 211.0, target: cad_values::Vec3::new(-12.0, 7.0, 9.0), ..Default::default() };
     h.app.ui.perspective = false;
     let original_design_camera = h.app.cam;
     let document = h.app.session.doc.clone();
@@ -11108,7 +11207,7 @@ fn inspector_focus_never_changes_the_saved_output_camera_live_aspect_or_normaliz
     h.app.render_workspace.view.live_paused = true;
     h.call("ui.resize", json!({"width":1100,"height":760}));
     h.frames(5);
-    let camera = Camera { fov: 35f64.to_radians(), distance: 168.6, target: solidcore_record::Vec3::new(5.0, 10.0, 2.5), ..h.app.cam };
+    let camera = Camera { fov: 35f64.to_radians(), distance: 168.6, target: cad_values::Vec3::new(5.0, 10.0, 2.5), ..h.app.cam };
     let lens = ThinLens { aperture_radius_mm: 1.0, focus_distance_mm: 168.6 };
     h.app
         .run(
@@ -11864,7 +11963,7 @@ fn cpu_general_glass_path_availability_uses_reviewed_unsaved_saved_optics_withou
 
 #[test]
 fn render_ui_at_world_points_hit_the_painted_surface_and_letterbox_does_not_select() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::Sel;
     for layout in [crate::ui_kit::LayoutMode::Docked, crate::ui_kit::LayoutMode::Floating] {
         for side in ["left", "right"] {
@@ -11997,7 +12096,7 @@ fn rendered_camera_layout_cache_and_fit_share_the_exact_frame_without_moving_out
 
 #[test]
 fn gray_letterbox_gestures_use_the_real_camera_scale_and_never_select_or_assign_geometry() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::Sel;
     for fov in [0.0, 0.6] {
         let mut h = Harness::new();
@@ -12045,7 +12144,7 @@ fn gray_letterbox_gestures_use_the_real_camera_scale_and_never_select_or_assign_
 
 #[test]
 fn gray_canvas_empty_space_orbit_ignores_cropped_geometry_and_its_hidden_surface_pivot() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::Sel;
     for (preset, ctrl) in [("fusion", true), (crate::prefs::OPENSCAD_NAV, false)] {
         let mut h = Harness::new();
@@ -12205,7 +12304,7 @@ fn cpu_subsurface_real_glass_pointer_enable_render_save_undo_and_cold_hydration_
     h.app.run("solid.box", json!({"length":10,"width":10,"height":2,"body_name":"Scattering"})).unwrap();
     h.frames(3);
     let camera = Camera {
-        target: solidcore_record::Vec3::new(5.0, 5.0, 0.5),
+        target: cad_values::Vec3::new(5.0, 5.0, 0.5),
         distance: 0.5,
         yaw: 0.0,
         pitch: std::f64::consts::FRAC_PI_2,
@@ -12657,7 +12756,7 @@ fn volume_editor_number(h: &mut Harness, handle: &str, text: &str) {
 fn cpu_volume_editor_fixture(path: bool, extinction: Option<f64>) -> Harness {
     let mut h = Harness::new();
     h.app.run("solid.box", json!({"length":10,"width":10,"height":3,"body_name":"Volume subject"})).unwrap();
-    let camera = Camera { target: solidcore_record::Vec3::new(5.0, 5.0, 1.5), distance: 30.0, fov: 0.7, ..Default::default() };
+    let camera = Camera { target: cad_values::Vec3::new(5.0, 5.0, 1.5), distance: 30.0, fov: 0.7, ..Default::default() };
     let volume = extinction.map(|extinction| {
         json!({"min_mm":[-20,-20,-20],"max_mm":[20,20,20],"extinction_per_mm":extinction,
         "scattering_albedo":[0.2,0.4,0.6],"anisotropy":0.3})
@@ -13547,6 +13646,10 @@ fn native_control_does_not_synchronously_hide_render_preparation_inside_engine_b
         assert_eq!(reply["ok"], false, "{method}: {reply}");
         assert_eq!(reply["param_check"], "strict");
         assert!(reply["error"].as_str().unwrap().contains("individual engine.execute"));
+        // #23754: the refusal also has to carry the marker that says nothing ran. Without it the
+        // MCP server's batch reports "it may have run", for a step that never reached the render
+        // host, and tells the caller to inspect the design for a change that cannot have happened.
+        assert!(reply["error"].as_str().unwrap().starts_with(solidcraft_control::NOT_RUN), "{method}: {reply}");
     }
     assert!(Arc::ptr_eq(&document, &h.app.session.doc));
     assert_eq!((h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len()), history);
@@ -15263,8 +15366,8 @@ fn render_results_batch_continues_in_background_tabs_and_keeps_each_shot_result_
 fn host_product_fit_uses_frame_and_selected_shot_projection_with_its_own_fov() {
     use crate::panel_runtime::{logical_rect, resolve_usable_region};
     use crate::viewport_layout::Layout;
+    use cad_values::Vec3;
     use egui::{Rect, pos2, vec2};
-    use solidcore_record::Vec3;
     use solidcraft_engine::geom::Aabb3;
     let mut h = Harness::new();
     enter(&mut h.app, true).unwrap();
@@ -16847,19 +16950,21 @@ fn render_card_scopes_preserve_the_ground_image_navigation_response() {
     assert!(crate::documents::view_activate(&mut h.app, ground));
     let rect = egui::Rect::from_min_size(egui::pos2(40.0, 70.0), egui::vec2(300.0, 200.0));
     let response_id = egui::Id::unique("ground_render_result_navigation");
-    let _ = h.ctx.run_ui(egui::RawInput::default(), |ui| {
-        let response = ui.interact(rect, response_id, egui::Sense::drag());
-        h.app.render_workspace.result_navigation = Some((rect, response, true));
-        crate::documents::with_view_look(&mut h.app, card, |app| {
-            with_tile_camera(app, |app| {
-                assert!(app.render_workspace.result_navigation.is_none());
-            })
-        });
-        let (kept_rect, kept_response, captured) = h.app.render_workspace.result_navigation.as_ref().unwrap();
-        assert_eq!(*kept_rect, rect);
-        assert_eq!(kept_response.id, response_id);
-        assert!(*captured);
-    });
+    h.ctx
+        .run_ui(egui::RawInput::default(), |ui| {
+            let response = ui.interact(rect, response_id, egui::Sense::drag());
+            h.app.render_workspace.result_navigation = Some((rect, response, true));
+            crate::documents::with_view_look(&mut h.app, card, |app| {
+                with_tile_camera(app, |app| {
+                    assert!(app.render_workspace.result_navigation.is_none());
+                })
+            });
+            let (kept_rect, kept_response, captured) = h.app.render_workspace.result_navigation.as_ref().unwrap();
+            assert_eq!(*kept_rect, rect);
+            assert_eq!(kept_response.id, response_id);
+            assert!(*captured);
+        })
+        .drop_without_applying_deltas();
 }
 
 #[test]
@@ -16904,4 +17009,22 @@ fn a_restored_render_projection_is_selected_before_its_first_card_paint() {
     assert_eq!(h.app.cam, camera);
     assert!(!h.app.ui.perspective, "the navigation toggle must reflect the restored Render lens immediately");
     assert_eq!(h.app.ui.up_axis, camera.up);
+}
+
+/// #28321: the frame size chip sat on the step bar and hid a step.
+#[test]
+fn the_frame_size_chip_stays_below_the_step_bar() {
+    use crate::ui_kit::LayoutMode;
+    for mode in [LayoutMode::Floating, LayoutMode::Docked] {
+        for (width, height) in [(1536, 930), (900, 600)] {
+            let mut h = frame_editor_fixture();
+            h.app.ui.layout = mode;
+            h.call("ui.resize", json!({"width":width,"height":height}));
+            h.app.run("view.render_stage", json!({"stage":"frame"})).unwrap();
+            h.frames(6);
+            let bar = crate::scenario::rect_of("render:stage_bar").unwrap();
+            let chip = h.ctx.memory(|m| m.area_rect(egui::Id::unique("render_frame_size_chip"))).unwrap();
+            assert!(chip.top() >= bar.bottom(), "{mode:?} {width}x{height}: chip {chip:?} over bar {bar:?}");
+        }
+    }
 }

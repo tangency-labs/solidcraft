@@ -34,7 +34,6 @@
   "prefs.context_menu_ring": "Menú contextual · manteniu premut per al menú radial",
   "prefs.cpu": "CPU (programari)",
   "prefs.curved_surfaces": "Superfícies corbes",
-  "prefs.cut_preview_tint_help": "Una vista prèvia omple el material que una operació retira, i la forma que el substitueix, amb un fantasma vermell translúcid. Quan està desactivat, aquests farciments són totalment transparents i només es dibuixen els seus contorns.",
   "prefs.dark_parts_shading_help": "Ombreja la vista en llum lineal amb un farciment de cel suau, perquè les cares fosques mantinguin un degradat en lloc de tornar-se negres",
   "prefs.design_reopen_views": "Tornar a obrir les vistes d'un disseny la propera vegada que s'obri",
   "prefs.design_reopen_views_note": "Un disseny s'obre amb les vistes que tenia quan el vau tancar. Desactivat: s'obre només amb la vista Model.",
