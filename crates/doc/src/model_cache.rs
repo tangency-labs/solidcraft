@@ -837,9 +837,31 @@ impl Model {
     pub fn saved_now(&self, doc: &Document) -> Option<(SavedModel, PendingChecks)> {
         // Nor while the SMLib checks of features still run ([`Model::set_background_checks`]): a
         // model kept before they pass would open with results no check has passed.
+        if self.checking_features() {
+            return None;
+        }
+        self.saved_records(doc)
+    }
+
+    /// The model as a save keeps it while the checks of its features or imports still run
+    /// ([`Self::checking_features`], [`Self::checking_imports`]): every state as it stands,
+    /// marked unchecked ([`SavedModel::is_unchecked`]). No build takes it as the design's model:
+    /// it is written as another build's ([`SavedModel::is_unchecked`]), so a window shows it at
+    /// once and rebuilds the design beside itself, and a script's open evaluates the design. A
+    /// save made while a check runs thereby still opens at once. `None` when the model is not
+    /// the evaluation of `doc` as [`Self::saved_now`] says, or no check runs.
+    pub fn saved_unchecked(&self, doc: &Document) -> Option<SavedModel> {
+        if !self.checking_features() && !self.checking_imports() {
+            return None;
+        }
+        let (mut saved, _) = self.saved_records(doc)?;
+        saved.records["unchecked"] = json!(true);
+        Some(saved)
+    }
+
+    fn saved_records(&self, doc: &Document) -> Option<(SavedModel, PendingChecks)> {
         let has_errors = self.results.iter().any(|r| r.error.is_some());
         if self.results.is_empty()
-            || self.checking_features()
             || (has_errors && !self.results.iter().any(|r| !r.skipped && r.error.is_none()))
             || !self.is_current(doc)
             || has_legacy_names(doc)
@@ -891,6 +913,11 @@ impl Model {
                 }
                 let state = w.state(&r.state).ok_or_else(|| kernel::KernelError::Invalid("not kept".into()))?;
                 let mut f = json!({"id": r.id, "fingerprint": hex(r.fingerprint), "ms": r.ms, "skipped": r.skipped, "state": state});
+                // The kernel families it used, with this build's number for each: another build
+                // whose numbers are the same made the same result (`result_versions`).
+                if let Some(used) = r.results {
+                    f["results"] = Json::Object(kernel::result_versions::tag(used).into_iter().map(|(n, v)| (n.to_string(), json!(v))).collect());
+                }
                 // The pose a pose-only feature was evaluated at, which its fingerprint leaves out:
                 // opening finds it the same and keeps the result (#12139).
                 if pose_only(feature)
@@ -1406,6 +1433,13 @@ impl SavedModel {
         Ok(bodies)
     }
 
+    /// Whether this model was saved while the checks of its features or imports still ran
+    /// ([`Model::saved_unchecked`]): a file writes it as another build's model, and an open never
+    /// compares a rebuild with it.
+    pub fn is_unchecked(&self) -> bool {
+        self.records.get("unchecked").and_then(Json::as_bool) == Some(true)
+    }
+
     /// The model's final state (what a picture of it shows), without checking that it is a
     /// document's evaluation.
     pub fn final_state(&self) -> Result<Arc<ModelState>> {
@@ -1659,6 +1693,9 @@ impl SavedModel {
         if let Some(version) = self.records.get("round_member_records") {
             records["round_member_records"] = version.clone();
         }
+        if self.is_unchecked() {
+            records["unchecked"] = json!(true);
+        }
         let kept: Vec<usize> = (0..self.bodies.len()).filter(|i| kernel_used.get(*i) == Some(&true)).collect();
         let bodies = kept.iter().filter_map(|i| self.bodies.get(*i).cloned()).collect();
         Some((SavedModel { records, bodies }, kept, used))
@@ -1689,6 +1726,7 @@ impl Model {
                 skipped: false,
                 stale: false,
                 fingerprint: 0,
+                results: None,
                 unkept: false,
                 unkept_error: false,
                 state: state.clone(),
@@ -1899,6 +1937,7 @@ impl Model {
                 skipped: r.get("skipped").and_then(Json::as_bool).ok_or_else(|| bad("saved model: skipped"))?,
                 stale: false,
                 fingerprint: prev,
+                results: saved_results(r),
                 unkept: state.is_none(),
                 unkept_error: errored && !failed,
                 state: state.unwrap_or_else(|| before.clone()),
@@ -2056,6 +2095,14 @@ fn lost_records(lost: &[crate::LostProjection]) -> Json {
 }
 
 /// [`lost_records`] read back.
+/// The kernel families a saved feature record's tag names, when it holds for this build
+/// ([`kernel::result_versions::from_tag`]): `None` for a record without one, or another build's.
+fn saved_results(r: &Json) -> Option<kernel::result_versions::Used> {
+    let tag = r.get("results")?.as_object()?;
+    let numbers: Option<Vec<(&str, u64)>> = tag.iter().map(|(name, v)| v.as_u64().map(|v| (name.as_str(), v))).collect();
+    kernel::result_versions::from_tag(numbers?)
+}
+
 fn lost_from(v: &Json) -> Result<Vec<crate::LostProjection>> {
     let refused = || bad("saved model: lost projections");
     let text = |v: Option<&Json>| v.and_then(Json::as_str).filter(|s| s.len() <= MAX_TEXT).map(str::to_owned).ok_or_else(refused);
@@ -2108,6 +2155,7 @@ fn cache_adopted_result(
         ms: r.ms,
         state: r.state.clone(),
         unchecked: None,
+        results: r.results,
     };
     // And what it changed, by what it read, as an evaluation keeps it: the first edit
     // after opening then evaluates only the features that read what the edit changed,
@@ -2258,6 +2306,62 @@ mod tests {
         let legacy_block = st_legacy.bodies.first().expect("legacy block");
         let (_, _, legacy_turn) = legacy_block.body.rounds().expect("legacy rounds");
         assert_eq!(legacy_turn, solidcraft_kernel::FilletTurn::Mitre);
+    }
+
+    /// Each feature's saved result keeps the kernel families its evaluation used, with this build's
+    /// number for each (`kernel::result_versions`): a model read back holds them; a tag with
+    /// another build's number, or none, is not known to hold.
+    #[test]
+    fn a_saved_result_keeps_the_families_it_used_with_their_numbers() {
+        use kernel::result_versions::{Family, version};
+        let mut doc = Document::new("result versions");
+        doc.add_feature(
+            FeatureKind::Box {
+                corner: [crate::Expr::from("0"), crate::Expr::from("0"), crate::Expr::from("0")],
+                length: "20".into(),
+                width: "20".into(),
+                height: "20".into(),
+                centred: false,
+                operation: Operation::NewBody,
+                turn: None,
+            },
+            None,
+        )
+        .unwrap();
+        doc.add_feature(
+            FeatureKind::Fillet {
+                faces: Vec::new(),
+                edges: vec![crate::Position(Vec3::new(10.0, 0.0, 20.0))],
+                radius: "2".into(),
+                body: None,
+                style: Default::default(),
+                fit: Default::default(),
+                corner: Default::default(),
+                setbacks: Vec::new(),
+                turn: crate::FilletTurn::Auto,
+                tangent_chain: false,
+                edge_radii: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let fillet = model.results[1].results.expect("evaluated here");
+        assert!(fillet.has(Family::Blend), "{:?}", fillet.families().collect::<Vec<_>>());
+        assert!(!fillet.has(Family::Exchange));
+
+        let saved = model.saved(&doc).expect("saved model");
+        assert_eq!(saved.records["features"][1]["results"]["blend"], json!(version(Family::Blend)));
+        let adopted = Model::adopt(&doc, &saved).expect("adopt");
+        assert_eq!(adopted.results.iter().map(|r| r.results).collect::<Vec<_>>(), model.results.iter().map(|r| r.results).collect::<Vec<_>>());
+
+        let mut other = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+        other.records["features"][1]["results"]["blend"] = json!(version(Family::Blend) + 1);
+        other.records["features"][0].as_object_mut().expect("record").remove("results");
+        let adopted = Model::adopt(&doc, &other).expect("adopt another build's tags");
+        assert_eq!(adopted.results[0].results, None, "no tag");
+        assert_eq!(adopted.results[1].results, None, "another number");
     }
 
     /// A saved model from before the face list, opened with Certify geometry off, names the
