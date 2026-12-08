@@ -100,10 +100,10 @@ pub use solidcraft_kernel_api::PathSpan as PathSeg;
 /// kernel-api's fit words (a blend's size notes) and a sketch segment's record curve, in every
 /// build: the same items the solidcore adapter re-exports.
 pub use solidcraft_kernel_api::brep_values::sketch_record_curve;
+pub use solidcraft_kernel_api::face_sources::{CapSignature, FaceSource};
 pub use solidcraft_kernel_api::fit::{
     BlendFit, built_fit_note, largest_fit_note, named_blend_fit, named_fit, names_largest_fit, scale_fit_note, with_fit_note, without_fit_note,
 };
-pub use solidcraft_kernel_api::face_sources::{CapSignature, FaceSource};
 pub use solidcraft_kernel_api::validation::Validation;
 /// kernel-api's value types the application names at the root, in every build: the same items the
 /// solidcore adapter re-exports, so the stub build has them too.
