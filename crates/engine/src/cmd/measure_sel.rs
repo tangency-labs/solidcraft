@@ -73,10 +73,11 @@ struct Item {
     exact: Option<Exact>,
 }
 
-/// A picked item's record edges or faces, point, or bounded sketch line.
+/// A picked item's record edges or faces, whole body, point, or bounded sketch line.
 enum Exact {
     Edges { body: String, edges: Vec<usize> },
     Faces { body: String, faces: Vec<usize> },
+    Body { body: String },
     Point(Vec3),
     Segment { start: Vec3, end: Vec3 },
 }
@@ -335,7 +336,6 @@ fn face_slot(b: &solidcraft_doc::ModelBody, m: &Mesh, shape: &Shape, pts: &[Vec3
 
 /// `sel` in the placed model `st`.
 fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<Item> {
-    let plain = |geo, dir, json| Some(Item { geo, dir, json, shape: Shape::Other, slot: None, exact: None });
     match sel {
         Sel::Plane { name } => {
             let (point, normal) = plane_named(s, name)?;
@@ -482,7 +482,15 @@ fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<I
                 Err(_) if !perforated => m.measure().volume,
                 Err(_) => return None,
             };
-            plain(Geo::Tris(tris), None, json!({"type": "body", "name": name, "closed": closed, "volume_mm3": closed.then_some(v)}))
+            let exact = Some(Exact::Body { body: name.clone() });
+            Some(Item {
+                geo: Geo::Tris(tris),
+                dir: None,
+                json: json!({"type": "body", "name": name, "closed": closed, "volume_mm3": closed.then_some(v)}),
+                shape: Shape::Other,
+                slot: None,
+                exact,
+            })
         }
         Sel::SketchCurve { id, sketch } => {
             sketch_curve(sketch_of(s, st, *sketch, |sk| sk.curve_index(id).is_some() || sk.wire_index(id).is_some())?, id)
@@ -626,11 +634,13 @@ fn closest(a: &Item, b: &Item) -> Option<(Vec3, Vec3)> {
 }
 
 /// Finds the closest points on exact geometry. The kernel measures body faces, edges and
-/// vertices against one another, and bounded sketch lines against trimmed body faces.
-/// Returns `None` for unsupported pairs and mesh bodies, whose triangles are their geometry.
+/// vertices against one another, bounded sketch lines against trimmed body faces, and two whole
+/// bodies against each other. Returns `None` for unsupported pairs and mesh bodies, whose
+/// triangles are their geometry.
 fn exact_closest(st: &solidcraft_doc::ModelState, a: &Item, b: &Item) -> std::result::Result<Option<solidcraft_kernel::BodyDistance>, String> {
-    use solidcraft_kernel::{BodyDistance, Members, edges_closest, faces_closest, point_closest, segment_closest};
+    use solidcraft_kernel::{BodyDistance, DistanceShape, Members, body_distance, edges_closest, faces_closest, point_closest, segment_closest};
     let body = |name: &str| st.body(name).map(|b| &b.body).ok_or_else(|| format!("no body named '{name}'"));
+    let model = |name: &str| st.body(name).ok_or_else(|| format!("no body named '{name}'"));
     let swap = |d: Option<BodyDistance>| d.map(|d| BodyDistance { from: d.to, to: d.from, ..d });
     #[cfg(test)]
     let forced_failure = forced::failing();
@@ -660,6 +670,21 @@ fn exact_closest(st: &solidcraft_doc::ModelState, a: &Item, b: &Item) -> std::re
         }
         (Some(Exact::Faces { body: x, faces }), Some(Exact::Segment { start, end })) => {
             segment_closest(*start, *end, body(x)?, Members::Faces(faces)).map(swap)
+        }
+        // Two whole bodies: the kernel's own minimum distance between them, as
+        // `inspect.clearance` measures it (#28236). A mesh body's triangles are its geometry,
+        // so that pair keeps the display mesh's answer.
+        (Some(Exact::Body { body: x }), Some(Exact::Body { body: y })) => {
+            let (first, second) = (model(x)?, model(y)?);
+            if first.body.is_mesh() || second.body.is_mesh() {
+                return Ok(None);
+            }
+            let (mesh_a, mesh_b) = (first.mesh(), second.mesh());
+            let (shape_a, shape_b) = (
+                DistanceShape::new(&first.body, &mesh_a, first.display_tol()),
+                DistanceShape::new(&second.body, &mesh_b, second.display_tol()),
+            );
+            body_distance(&shape_a, &shape_b, f64::INFINITY)
         }
         _ => Ok(None),
     };
@@ -875,7 +900,14 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
         // kernel's solve can't answer for face pairs, measurement fails; existing edge paths
         // retain their marked approximate result.
         match exact_closest(&world, a, b) {
-            Ok(Some(e)) => out.set_closest(e.distance, e.from, e.to),
+            Ok(Some(e)) => {
+                out.set_closest(e.distance, e.from, e.to);
+                // The kernel answered on the display mesh: say so, as a failed solve does.
+                if !e.exact {
+                    out.closest_exact = Some(false);
+                    out.closest_note = Some("approximate, from the display mesh: the kernel's exact solve gave no answer for the two bodies".into());
+                }
+            }
             Ok(None) => {}
             Err(e) => {
                 if matches!((&a.exact, &b.exact), (Some(Exact::Faces { .. }), Some(Exact::Faces { .. }))) {
