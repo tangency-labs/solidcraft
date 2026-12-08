@@ -528,9 +528,19 @@ fn defers_to_next_edit(steps: &[Value], i: usize) -> bool {
     edit(i) && edit(i + 1)
 }
 
+/// The checkpoint and slice bounds of an active deferred `timeline.edit` run in [`batch_steps`].
+#[derive(Copy, Clone)]
+struct ActiveEditRun {
+    plan_idx: usize,
+    checkpoint: u64,
+    results_len: usize,
+    rows_len: usize,
+}
+
 /// The steps of [`batch`], checked. With `defer`, each run of edits evaluates the design once; a
-/// run that fails puts the design back to its checkpoint and runs the batch again step by step,
-/// so its reply names the step that failed as it did before.
+/// run that fails puts the design back to its checkpoint before the run and replays only that run
+/// step by step so earlier steps are not re-executed, then restores the batch checkpoint on error
+/// so the reply names the step that failed and rolls back the whole batch.
 fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
     let steps = &q.commands;
     let rollback = q.rollback;
@@ -546,27 +556,40 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
     // With `coalesce_parameters`, each run of plain parameter edits rebuilds once (#5822); a run
     // whose combined edit is refused goes step by step, so a refused edit is named by its step.
     let coalesce = q.coalesce_parameters;
-    for run in batch_params::plan(steps, coalesce) {
+    let plan = batch_params::plan(steps, coalesce);
+    let mut plan_idx = 0;
+    let mut defer_edits = defer;
+    let mut active_run: Option<ActiveEditRun> = None;
+    while let Some(run) = plan.get(plan_idx) {
         let singles = match run {
-            batch_params::BatchRun::Step(i) => vec![i],
+            batch_params::BatchRun::Step(i) => vec![*i],
             batch_params::BatchRun::Params { steps: indices, changes } => {
-                let (r, took) = timing::time(profile, || execute(app, "parameters.change", batch_params::combined_params(&changes)));
+                let (r, took) = timing::time(profile, || execute(app, "parameters.change", batch_params::combined_params(changes)));
                 match r {
                     Ok(v) => {
                         if timed {
                             rows.push(took.to_json(indices.first().copied().unwrap_or(0), "parameters.change"));
                         }
-                        results.extend(batch_params::step_results(steps, &indices, &v));
+                        results.extend(batch_params::step_results(steps, indices, &v));
+                        plan_idx += 1;
                         continue;
                     }
-                    Err(_) => indices,
+                    Err(_) => indices.clone(),
                 }
             }
         };
+        let mut replay_run = false;
         for i in singles {
             let Some(step) = steps.get(i) else { continue };
             // Only where a failure can be undone: the run is run again step by step then.
-            let deferring = defer && checkpoint.is_some() && defers_to_next_edit(steps, i);
+            let mut deferring = defer_edits && checkpoint.is_some() && defers_to_next_edit(steps, i);
+            if !after_deferred && deferring {
+                if let Some(rc) = app.run("edit.checkpoint", json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) {
+                    active_run = Some(ActiveEditRun { plan_idx, checkpoint: rc, results_len: results.len(), rows_len: rows.len() });
+                } else {
+                    deferring = false;
+                }
+            }
             let in_run = deferring || after_deferred;
             after_deferred = deferring;
             app.session.set_defer_edit_refreshes(deferring);
@@ -579,17 +602,40 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
                 rows.push(took.to_json(i, command(step).unwrap_or_default()));
             }
             match r {
-                Ok(v) => results.push(v),
-                Err(_) if in_run && checkpoint.is_some_and(|id| app.run("edit.restore_checkpoint", json!({"checkpoint": id})).is_ok()) => {
-                    // Back at the checkpoint (`forget` alone drops it without restoring): run
-                    // again step by step from there, under a checkpoint of its own.
-                    if let Some(id) = checkpoint {
-                        let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": id, "forget": true}));
+                Ok(v) => {
+                    results.push(v);
+                    if in_run
+                        && !deferring
+                        && let Some(run) = active_run.take()
+                    {
+                        let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": run.checkpoint, "forget": true}));
                     }
-                    return batch_steps(app, q, false);
                 }
                 Err(e) => {
+                    if in_run
+                        && let Some(run) = active_run.take()
+                        && app.run("edit.restore_checkpoint", json!({"checkpoint": run.checkpoint})).is_ok()
+                    {
+                        results.truncate(run.results_len);
+                        rows.truncate(run.rows_len);
+                        after_deferred = false;
+                        defer_edits = false;
+                        plan_idx = run.plan_idx;
+                        replay_run = true;
+                        break;
+                    }
+                    if let Some(run) = active_run.take() {
+                        let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": run.checkpoint, "forget": true}));
+                    }
                     let restored = checkpoint.is_some_and(|id| app.run("edit.restore_checkpoint", json!({"checkpoint": id})).is_ok());
+                    if in_run && restored {
+                        // Back at the checkpoint (`forget` alone drops it without restoring): run
+                        // again step by step from there, under a checkpoint of its own.
+                        if let Some(id) = checkpoint {
+                            let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": id, "forget": true}));
+                        }
+                        return batch_steps(app, q, false);
+                    }
                     let failed = json!({"index": i, "command": command(step), "error": e});
                     // `rolled_back`: the design really is back at its checkpoint.
                     let reply = json!({"completed": i, "results": results, "failed": failed, "undone": if restored { i } else { 0 }, "rolled_back": restored});
@@ -597,6 +643,12 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
                 }
             }
         }
+        if !replay_run {
+            plan_idx += 1;
+        }
+    }
+    if let Some(run) = active_run.take() {
+        let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": run.checkpoint, "forget": true}));
     }
     if let Some(id) = checkpoint {
         let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": id, "forget": true}));
@@ -5363,6 +5415,139 @@ pub(crate) mod tests {
         assert_eq!(v["result"]["rolled_back"], true, "{v}");
         assert!(volume(&mut h).is_some_and(|v| (v - 5000.0).abs() < 1e-6), "rolled back: {:?}", volume(&mut h));
         assert!(!h.app.session.defers_edit_refresh());
+    }
+
+    /// #28253: a failing grouped `timeline.edit` run restores only to the checkpoint taken before
+    /// that run, so earlier steps `0..k` are not re-executed when isolating the failing step, while
+    /// still matching the exact failing index/error and rolling back the whole batch on failure.
+    #[test]
+    fn a_failing_grouped_edit_run_replays_from_its_run_checkpoint_without_rerunning_earlier_steps() {
+        let setup_two_boxes = |h: &mut crate::scenario::Harness| -> (u64, u64) {
+            let v = batch(
+                h,
+                json!({"commands": [
+                    {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "body_name": "A"}},
+                    {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "operation": "new_body", "body_name": "B"}},
+                ]}),
+            );
+            assert!(v["result"].get("failed").is_none(), "{v}");
+            let ids: Vec<u64> = h.app.session.doc.features.iter().map(|f| f.id).collect();
+            let [a, b] = ids[..] else { panic!("two boxes: {ids:?}") };
+            (a, b)
+        };
+        let volume = |h: &mut crate::scenario::Harness| {
+            h.call("engine.execute", json!({"command": "inspect.measure", "params": {}}))["result"]["total"]["volume_mm3"].as_f64()
+        };
+
+        for (ha, hb, expected_index) in [("25", "0", 3), ("0", "25", 2)] {
+            let mut h = crate::scenario::Harness::new();
+            let (a, b) = setup_two_boxes(&mut h);
+            let mut h_ungrouped = crate::scenario::Harness::new();
+            let (ua, ub) = setup_two_boxes(&mut h_ungrouped);
+            assert_eq!((ua, ub), (a, b));
+
+            let before = inspect(&mut h);
+            let req = json!({
+                "timings": true,
+                "commands": [
+                    {"command": "parameters.add", "params": {"name": "extra", "expression": "15 mm"}},
+                    {"command": "solid.sphere", "params": {"radius": 4, "center": [80, 0, 0], "body_name": "Extra"}},
+                    {"command": "timeline.edit", "params": {"feature": a, "set": {"height": ha}}},
+                    {"command": "timeline.edit", "params": {"feature": b, "set": {"height": hb}}},
+                ]
+            });
+
+            let log_start = h.app.session.log.len();
+            let v = batch(&mut h, req.clone());
+
+            let q_ungrouped = super::params::parse(&req).expect("batch params");
+            let Outcome::Done(v_ungrouped) = super::batch_steps(&mut h_ungrouped.app, &q_ungrouped, false) else {
+                panic!("a command batch cannot be a screenshot");
+            };
+
+            // (a) Earlier steps 0..2 executed exactly once (never re-executed on grouped-run failure).
+            let locale = solidcraft_ui_text::Locale::for_language(&h.app.preferences.language);
+            let sphere_echo = tr!(locale, "ui.command_done", command = crate::agent_label::name_in(locale, "solid.sphere").as_str());
+            let param_echo = tr!(locale, "ui.command_done", command = crate::agent_label::name_in(locale, "parameters.add").as_str());
+            let log_tail = &h.app.session.log[log_start..];
+            assert_eq!(log_tail.iter().filter(|l| **l == param_echo).count(), 1, "step 0 ran once: {log_tail:?}");
+            assert_eq!(log_tail.iter().filter(|l| **l == sphere_echo).count(), 1, "step 1 ran once: {log_tail:?}");
+
+            // (b) Exact failing step index, command, error message, results, and timings match ungrouped execution.
+            let r = &v["result"];
+            let r_un = &v_ungrouped["result"];
+            assert_eq!(r["failed"]["index"], expected_index, "{v}");
+            assert_eq!(r["failed"], r_un["failed"], "grouped vs ungrouped failure: {v} vs {v_ungrouped}");
+            assert_eq!(r["completed"], r_un["completed"], "{v}");
+            let strip_volatile = |val: &serde_json::Value| -> serde_json::Value {
+                let mut cloned = val.clone();
+                if let Some(arr) = cloned.as_array_mut() {
+                    for item in arr {
+                        if let Some(obj) = item.as_object_mut() {
+                            obj.remove("ms");
+                            obj.remove("recomputed");
+                            obj.remove("restored");
+                        }
+                    }
+                }
+                cloned
+            };
+            assert_eq!(strip_volatile(&r["results"]), strip_volatile(&r_un["results"]), "{v}");
+            assert_eq!(r["undone"], r_un["undone"], "{v}");
+            assert_eq!(r["rolled_back"], true, "{v}");
+            let timing_steps = |val: &serde_json::Value| -> Vec<(serde_json::Value, serde_json::Value)> {
+                val["timings"].as_array().unwrap().iter().map(|row| (row["index"].clone(), row["command"].clone())).collect()
+            };
+            assert_eq!(timing_steps(r), timing_steps(r_un), "{r}");
+
+            // (c) Full batch rollback restores state cleanly to before step 0.
+            let after = inspect(&mut h);
+            assert_eq!(after["undo"], before["undo"], "{after}");
+            assert_eq!(after["bodies"], before["bodies"], "{after}");
+            assert_eq!(without_timings(&after["timeline"]), without_timings(&before["timeline"]));
+            assert!(volume(&mut h).is_some_and(|vol| (vol - 2000.0).abs() < 1e-6), "rolled back volume: {:?}", volume(&mut h));
+            assert!(!h.app.session.defers_edit_refresh());
+        }
+    }
+
+    /// #28253: temporary run checkpoints are forgotten when each grouped run finishes so many
+    /// grouped runs in one batch never overflow the checkpoint limit or evict outer checkpoints.
+    #[test]
+    fn grouped_edit_runs_do_not_leak_or_evict_checkpoints_across_many_runs() {
+        let mut h = crate::scenario::Harness::new();
+        let v = batch(
+            &mut h,
+            json!({"commands": [
+                {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "body_name": "A"}},
+                {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "operation": "new_body", "body_name": "B"}},
+            ]}),
+        );
+        assert!(v["result"].get("failed").is_none(), "{v}");
+        let ids: Vec<u64> = h.app.session.doc.features.iter().map(|f| f.id).collect();
+        let [a, b] = ids[..] else { panic!("two boxes: {ids:?}") };
+
+        let outer_ckpt = h.app.run("edit.checkpoint", json!({})).expect("outer checkpoint")["checkpoint"].as_u64().unwrap();
+        let before = inspect(&mut h);
+
+        // 18 grouped edit runs (> MAX_CHECKPOINTS = 16) separated by `select.clear`, with the last run failing.
+        let mut commands = Vec::new();
+        for run in 0..18 {
+            let ha = (run + 11).to_string();
+            let hb = if run == 17 { "0".to_string() } else { (run + 12).to_string() };
+            commands.push(json!({"command": "timeline.edit", "params": {"feature": a, "set": {"height": ha}}}));
+            commands.push(json!({"command": "timeline.edit", "params": {"feature": b, "set": {"height": hb}}}));
+            commands.push(json!({"command": "select.clear", "params": {}}));
+        }
+        let fail_index = commands.len() - 2;
+        let v = batch(&mut h, json!({"commands": commands}));
+        assert_eq!(v["result"]["failed"]["index"], fail_index, "{v}");
+        assert_eq!(v["result"]["rolled_back"], true, "{v}");
+        let after = inspect(&mut h);
+        assert_eq!(after["bodies"], before["bodies"], "{after}");
+        assert_eq!(without_timings(&after["timeline"]), without_timings(&before["timeline"]));
+        // Outer checkpoint taken before the batch must still be intact (not evicted by run checkpoints).
+        let restored = h.app.run("edit.restore_checkpoint", json!({"checkpoint": outer_ckpt}));
+        assert!(restored.is_ok(), "outer checkpoint must not be evicted: {restored:?}");
     }
 
     /// `SOLIDCRAFT_AGENT_BACKGROUND_CHECKS` is off unless set to a yes.

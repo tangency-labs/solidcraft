@@ -1,6 +1,7 @@
 //! Helpers the schema tests share (`conforms`, `assert_keys`, ...). They use only the engine's
 //! public API, so the tests in src/ (as `crate::schema::tests::...`) and the ones in
-//! tests/unit/schema/ (the same path there) build this one file.
+//! tests/unit/schema/ (the same path there) build this one file. Each build uses only some of them.
+#![allow(dead_code)]
 
 use schemars::Schema;
 use serde_json::Value;
