@@ -405,7 +405,8 @@ pub struct MotionInterference {
     pub unbuilt: Vec<UnbuiltCable>,
     /// How many pairs of parts were checked.
     pub pairs: usize,
-    /// How many samples were checked.
+    /// How many samples were checked: a sample where a cable could not be built (`unbuilt`)
+    /// is not.
     pub samples: usize,
     /// The work budget, or `budget_s`, ran out before the last sample.
     pub truncated: bool,

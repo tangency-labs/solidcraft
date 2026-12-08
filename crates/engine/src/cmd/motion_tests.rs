@@ -4626,6 +4626,10 @@ fn a_cable_body_needs_a_diameter_and_reports_a_cable_too_short_to_reach() {
     let unbuilt = &checked["unbuilt"][0];
     assert!(unbuilt["first_step"].as_f64().is_some_and(|k| k > 0.0), "{checked}");
     assert!(unbuilt["reason"].as_str().is_some_and(|r| r.contains("too short")), "{checked}");
+    // Of the study's 5 samples, those where the cable was not built are not counted as checked.
+    let failed: f64 = unbuilt["steps"].as_array().unwrap().iter().map(|r| r[1].as_f64().unwrap() - r[0].as_f64().unwrap() + 1.0).sum();
+    assert!(failed >= 1.0, "{checked}");
+    assert_eq!(checked["samples"].as_f64(), Some(5.0 - failed), "{checked}");
 }
 
 #[test]

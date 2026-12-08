@@ -484,6 +484,8 @@ fn interference_within(s: &mut Session, p: &Value, budget: usize, seconds: Optio
     // sample is not clear.
     let follows = s.doc.features.iter().any(|f| matches!(f.kind, FeatureKind::CableBody { .. }));
     let mut unbuilt: BTreeMap<u64, (String, Vec<usize>, String)> = BTreeMap::new();
+    // The samples where a cable was not built: not counted as checked.
+    let mut unchecked = std::collections::BTreeSet::new();
     let stop = play_rebuilding(s, &m, n, false, follows, cmd, |t, k, rebuilt| {
         if deadline.is_some_and(|d| web_time::Instant::now() >= d) {
             truncated = true;
@@ -497,6 +499,7 @@ fn interference_within(s: &mut Session, p: &Value, budget: usize, seconds: Optio
                 if let Some(error) = t.model.result(f.id).and_then(|r| r.error.as_ref()) {
                     let entry = unbuilt.entry(f.id).or_insert_with(|| (f.name.clone(), Vec::new(), error.to_string()));
                     entry.1.push(k);
+                    unchecked.insert(k);
                 }
             }
         }
@@ -589,7 +592,7 @@ fn interference_within(s: &mut Session, p: &Value, budget: usize, seconds: Optio
         collisions,
         unbuilt,
         pairs: geometry.pair_count(),
-        samples: checked,
+        samples: checked.saturating_sub(unchecked.len()),
         truncated,
         // At least one sample was checked (none is refused above), so this is a step.
         checked_to: if truncated { checked.checked_sub(1).map(|k| step_of(&m, k, n)) } else { None },
