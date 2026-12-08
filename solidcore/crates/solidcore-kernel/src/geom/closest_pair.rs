@@ -37,7 +37,7 @@ pub fn settle(
                 break;
             };
             let Some(qc) = project_b(pc) else { break };
-            if !(pc.distance(qc) < p2.distance(q2)) {
+            if pc.distance(qc).partial_cmp(&p2.distance(q2)) != Some(core::cmp::Ordering::Less) {
                 break;
             }
             (p2, q2) = (pc, qc);
