@@ -149,6 +149,19 @@ pub(crate) struct Shape<'a> {
     pub(crate) size_at: Option<size::SizeAt<'a>>,
     /// Whether the face's shaping may split its boundary sides.
     pub(crate) sides: Sides,
+    /// How a face on a plane is meshed ([`crate::PlanarFaces`]).
+    pub(crate) planar: Planar,
+}
+
+/// How the mesh path meshes a face that lies on a plane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Planar {
+    /// As every face: seeds a side apart, refinement and shaping to the smallest angle.
+    Shaped,
+    /// As the display does (#24520): any triangulation of a flat face's boundary is exact, so it
+    /// takes no size, no interior points and no shaping, and an edge between two flat faces no
+    /// node past its ends. A curved neighbour still sets the nodes of the edges it shares.
+    Compact,
 }
 
 /// Whether the mesh path's shaping of a face may split its boundary sides ([`cdt::mesh`]).
@@ -827,10 +840,12 @@ pub(crate) fn prepare(
         Purpose::Display => (sizes, None),
         Purpose::Mesh(shape) => {
             let side = shape.side.unwrap_or(rules.max_len);
+            // A flat face asks for no size (infinite): compact, it keeps none.
+            let flat_kept = |h: f64| shape.planar == Planar::Compact && h.is_infinite();
             (
                 sizes
                     .into_iter()
-                    .map(|(h, speed)| (h.min(side), speed))
+                    .map(|(h, speed)| (if flat_kept(h) { h } else { h.min(side) }, speed))
                     .collect(),
                 shape.size_at,
             )
@@ -3151,7 +3166,13 @@ fn plan_face(
     // The lenient fill is the constrained Delaunay alone: the caller names the face in the stats.
     // What limited the mesh path's shaping of the face, where it was shaped.
     let mut unshaped: Option<Vec<crate::ShapeLimit>> = None;
-    let (extra, triangles) = if let Purpose::Mesh(shape) = purpose {
+    let compact = matches!(purpose, Purpose::Mesh(shape) if planar && shape.planar == Planar::Compact);
+    if compact {
+        stats.planar += 1;
+    }
+    let (extra, triangles) = if let Purpose::Mesh(shape) = purpose
+        && !compact
+    {
         // The mesh path: every face, planar ones too, by constrained Delaunay with seeds a side
         // apart in 3D, refined for sag and side length, then shaped by its triangles in 3D.
         if planar {
