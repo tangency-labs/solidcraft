@@ -468,8 +468,9 @@ struct MemoSlot {
     /// `bSided`: and they differ from the side after it (s is one of the definition's
     /// stations).
     sided: bool,
-    /// `sStation`.
-    station: Option<GnStation>,
+    /// `sStation`, shared with the evaluations that take it (not copied: a station is
+    /// kilobytes).
+    station: Option<Arc<GnStation>>,
     /// `bW`, `sW`: the station's equal area thumbweight series, once resolved.
     w: Option<Tay<f64>>,
 }
@@ -590,7 +591,7 @@ pub fn evaluate_definition(
     // the memo: a station solved at this s, to this truncation, for this definition
     let identity = &def.identity;
     let mut slot: Option<usize> = None;
-    let mut at: Option<GnStation> = None;
+    let mut at: Option<Arc<GnStation>> = None;
     let mut memo_w: Option<Tay<f64>> = None;
     {
         let memo = k.blend_station_memo.borrow();
@@ -600,7 +601,7 @@ pub fn evaluate_definition(
                 .as_ref()
                 .is_some_and(|i| Arc::ptr_eq(i, identity));
             if same && e.s == s && e.ts == ts && e.te == te && (!e.sided || e.before == before) {
-                at = e.station;
+                at.clone_from(&e.station);
                 memo_w = e.w;
                 slot = Some(m);
                 break;
@@ -758,6 +759,7 @@ pub fn evaluate_definition(
                 m += 1;
             }
         }
+        let st = Arc::new(st);
         let mut memo = k.blend_station_memo.borrow_mut();
         let m = memo.next;
         memo.next = (memo.next + 1) % STATION_MEMO;
@@ -768,7 +770,7 @@ pub fn evaluate_definition(
             te,
             before,
             sided,
-            station: Some(st),
+            station: Some(Arc::clone(&st)),
             w: None,
         };
         if let Some(e) = memo.slots.get_mut(m) {

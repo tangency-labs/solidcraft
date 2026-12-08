@@ -17,11 +17,7 @@ pub(super) enum Contact {
     BoundaryOrUnresolved,
 }
 fn xyz(p: Vec3) -> Coord3D<f64> {
-    Coord3D {
-        x: p.x,
-        y: p.y,
-        z: p.z,
-    }
+    Coord3D { x: p.x, y: p.y, z: p.z }
 }
 fn side(t: [Vec3; 3], p: Vec3) -> f64 {
     orient3d(xyz(t[0]), xyz(t[1]), xyz(t[2]), xyz(p))
@@ -98,11 +94,7 @@ pub(super) fn classify(a: [Vec3; 3], b: [Vec3; 3]) -> Contact {
             if opposite(s[i], s[j]) {
                 let p = t[i];
                 let q = t[j];
-                if uniform([
-                    side([p, q, u[0]], u[1]),
-                    side([p, q, u[1]], u[2]),
-                    side([p, q, u[2]], u[0]),
-                ]) {
+                if uniform([side([p, q, u[0]], u[1]), side([p, q, u[1]], u[2]), side([p, q, u[2]], u[0])]) {
                     return Contact::Transverse;
                 }
                 // A zero vertex may itself anchor a transverse interval
@@ -118,11 +110,7 @@ pub(super) fn classify(a: [Vec3; 3], b: [Vec3; 3]) -> Contact {
         return Contact::None;
     }
     if ab == [0.; 3] && ba == [0.; 3] {
-        if coplanar_overlap_has_area(a, b) {
-            Contact::CoplanarArea
-        } else {
-            Contact::CoplanarBoundary
-        }
+        if coplanar_overlap_has_area(a, b) { Contact::CoplanarArea } else { Contact::CoplanarBoundary }
     } else {
         Contact::BoundaryOrUnresolved
     }
@@ -138,31 +126,13 @@ mod tests {
     fn separates_plane_and_boundary_contacts() {
         let a = v([[0., 0., 0.], [8., 0., 0.], [0., 8., 0.]]);
         let cases = [
-            (
-                v([[1., 1., -1.], [1., 1., 1.], [2., 2., 1.]]),
-                Contact::Transverse,
-            ),
-            (
-                v([[1., 1., 0.], [2., 2., -1.], [2., 3., 1.]]),
-                Contact::Transverse,
-            ),
-            (
-                v([[0., 0., 0.], [0., 0., 1.], [0., 1., 1.]]),
-                Contact::BoundaryOrUnresolved,
-            ),
-            (
-                v([[1., 1., 0.], [2., 1., 0.], [1., 2., 0.]]),
-                Contact::CoplanarArea,
-            ),
-            (
-                v([[1., 0., 0.], [2., 0., 0.], [1., -1., 0.]]),
-                Contact::CoplanarBoundary,
-            ),
+            (v([[1., 1., -1.], [1., 1., 1.], [2., 2., 1.]]), Contact::Transverse),
+            (v([[1., 1., 0.], [2., 2., -1.], [2., 3., 1.]]), Contact::Transverse),
+            (v([[0., 0., 0.], [0., 0., 1.], [0., 1., 1.]]), Contact::BoundaryOrUnresolved),
+            (v([[1., 1., 0.], [2., 1., 0.], [1., 2., 0.]]), Contact::CoplanarArea),
+            (v([[1., 0., 0.], [2., 0., 0.], [1., -1., 0.]]), Contact::CoplanarBoundary),
             (v([[7., 7., 0.], [8., 7., 0.], [7., 8., 0.]]), Contact::None),
-            (
-                v([[7., 7., -1.], [7., 7., 1.], [2., 7., 1.]]),
-                Contact::None,
-            ),
+            (v([[7., 7., -1.], [7., 7., 1.], [2., 7., 1.]]), Contact::None),
         ];
         for (b, expected) in cases {
             for x in [a, [a[2], a[1], a[0]]] {
@@ -214,13 +184,8 @@ mod tests {
             }
             assert_eq!(status, classify(b, a));
             assert_eq!(status != Contact::None, forbidden_contact(a, b, false));
-            let exact_change = |t: [Vec3; 3]| {
-                t.map(|p| Vec3::new(1024. + 2. * p.y, -256. + 4. * p.z, -32. + 0.5 * p.x))
-            };
-            assert_eq!(
-                status,
-                classify(exact_change(a), exact_change([b[2], b[1], b[0]]))
-            );
+            let exact_change = |t: [Vec3; 3]| t.map(|p| Vec3::new(1024. + 2. * p.y, -256. + 4. * p.z, -32. + 0.5 * p.x));
+            assert_eq!(status, classify(exact_change(a), exact_change([b[2], b[1], b[0]])));
         }
         assert!(transverse > 250);
     }

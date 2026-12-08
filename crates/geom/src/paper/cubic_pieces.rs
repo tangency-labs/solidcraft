@@ -20,7 +20,7 @@
 
 use super::{Invalid, Result, require};
 use crate::prelude::*;
-use solidcore_record::{Seg2, Vec2};
+use cad_values::{Seg2, Vec2};
 
 /// The most cubics one curve may become.
 pub const MAX_CUBICS: usize = 4096;

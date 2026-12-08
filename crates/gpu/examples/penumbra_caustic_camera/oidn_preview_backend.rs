@@ -74,12 +74,15 @@ fn read_pfm(file: File, [w, h]: [usize; 2]) -> io::Result<Vec<[f32; 3]>> {
     Ok(image)
 }
 
-pub fn filter(executable: &Path, size:[usize;2], rgb: &[[f32;3]], should_stop:impl Fn()->bool) -> io::Result<Vec<[f32;3]>> {
-    filter_bounded(executable,size,rgb,LIMIT,should_stop)
+pub fn filter(executable: &Path, size: [usize; 2], rgb: &[[f32; 3]], should_stop: impl Fn() -> bool) -> io::Result<Vec<[f32; 3]>> {
+    filter_bounded(executable, size, rgb, LIMIT, should_stop)
 }
 pub(super) fn filter_bounded(
-    executable: &Path, size @ [w, h]: [usize; 2], rgb: &[[f32; 3]],
-    limit:usize, should_stop: impl Fn() -> bool,
+    executable: &Path,
+    size @ [w, h]: [usize; 2],
+    rgb: &[[f32; 3]],
+    limit: usize,
+    should_stop: impl Fn() -> bool,
 ) -> io::Result<Vec<[f32; 3]>> {
     if !executable.is_absolute()
         || w == 0
