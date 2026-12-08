@@ -10,6 +10,7 @@ use crate::end_plate::{EndFrame, HoleAt, PlateNums, along, both_hands, holes_at,
 use crate::expr::{Kind, Value};
 use crate::lineage::{Traced, numbered_tool};
 use crate::{DocError, Document, Feature, FeatureKind, ModelBody, ModelState, frame};
+use cad_geom::plate_samples::{PlateHole, plate_samples};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Vec2, Vec3, WallQuery, WallRun, WallScan, WallVerdict};
 use solidcraft_kernel::{self as kernel, BoolOp};
@@ -25,22 +26,9 @@ const MARGIN: f64 = 30.0;
 const SPACING: f64 = 2.0;
 /// The most scan lines the editor gets each way.
 const LINES: usize = 32;
-/// Points round each hole's rim.
-const RIM: usize = 16;
-/// The farthest apart the points along a slot's straight sides lie, mm.
-const SIDE_STEP: f64 = 5.0;
-/// How far inside the hole's edge its rim points lie, mm (at most half its radius), so an existing
-/// hole of exactly its size reads open rather than grazing that hole's wall.
-const RIM_INSET: f64 = 0.05;
 /// How far the hole tool reaches past the member's faces at either end, mm, so the cut never
 /// leaves a face lying in the tool's.
 const OVERSHOOT: f64 = 0.5;
-/// The widest spacing of the grid over the plate, mm.
-const GRID_SPACING: f64 = 20.0;
-/// The most grid intervals along each side of the plate (16 x 16 points at most).
-const GRID: usize = 15;
-/// The plate's own scan lines each way, evenly through it.
-const PLATE_LINES: usize = 4;
 /// The most points the kernel's wall scan judges in one query.
 const MAX_POINTS: usize = 4096;
 /// The deepest the scan looks past the face, mm (the kernel's cap).
@@ -383,82 +371,12 @@ struct Asked {
 
 fn asked(p: &PlateNums, holes: &[HoleAt], hole: f64, slot: f64) -> Asked {
     let r = hole / 2.0;
-    let rim = r - RIM_INSET.min(r / 2.0);
-    let mut points = Vec::new();
-    let mut ranges = Vec::with_capacity(holes.len());
-    let mut capsules = Vec::with_capacity(holes.len());
-    // What the slots' sides may ask, each side of each hole alike, within the kernel's cap after
-    // the holes' centres and rims and the grid: long slots with many holes are sampled sparser.
-    let fixed = holes.len() * (1 + RIM) + (GRID + 1) * (GRID + 1);
-    let per_side = MAX_POINTS.saturating_sub(fixed) / (2 * holes.len()).max(1);
-    for h in holes {
-        let start = points.len();
-        let (a, b) = slot_ends(h, slot);
-        points.push([h.x, h.y]);
-        for i in 0..RIM {
-            let t = std::f64::consts::TAU * i as f64 / RIM as f64;
-            let (c, s) = (t.cos(), t.sin());
-            // The half circle round the slot end the direction points to.
-            let end = if (if h.vertical { s } else { c }) >= 0.0 { b } else { a };
-            points.push([end.x + rim * c, end.y + rim * s]);
-        }
-        if slot > 0.0 {
-            // Along the slot's straight sides, at most SIDE_STEP apart (the rim has their ends), or
-            // as many as the cap leaves.
-            let side = if h.vertical { [rim, 0.0] } else { [0.0, rim] };
-            let n = ((slot / SIDE_STEP).ceil().min(MAX_POINTS as f64) as usize).max(2).min(per_side + 1);
-            for i in 1..n {
-                let t = i as f64 / n as f64;
-                let on = [a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t];
-                points.push([on[0] + side[0], on[1] + side[1]]);
-                points.push([on[0] - side[0], on[1] - side[1]]);
-            }
-        }
-        ranges.push(start..points.len());
-        capsules.push((a, b, r));
-    }
-    // A grid at most GRID_SPACING apart, its edges on the plate's, the chamfered corners left out.
-    let c = p.ch[0].max(0.0);
-    let steps = |span: f64| ((span / GRID_SPACING).ceil() as usize).clamp(1, GRID);
-    let (nx, ny) = (steps(p.x1 - p.x0), steps(p.y1 - p.y0));
-    let start = points.len();
-    for i in 0..=nx {
-        for j in 0..=ny {
-            let (x, y) = (p.x0 + (p.x1 - p.x0) * i as f64 / nx as f64, p.y0 + (p.y1 - p.y0) * j as f64 / ny as f64);
-            let corner = [x - p.x0, p.x1 - x].iter().any(|dx| [y - p.y0, p.y1 - y].iter().any(|dy| dx + dy < c));
-            if !corner {
-                points.push([x, y]);
-            }
-        }
-    }
-    let plate = start..points.len();
-    // Lines evenly through the plate each way, short of the chamfered corners.
-    let mut lines = Vec::with_capacity(2 * PLATE_LINES);
-    for (k, l) in [(1, 0), (0, 1)] {
-        let (lo, hi) = ([p.x0, p.y0], [p.x1, p.y1]);
-        for i in 0..PLATE_LINES {
-            let s = lo[k] + (hi[k] - lo[k]) * (2 * i + 1) as f64 / (2 * PLATE_LINES) as f64;
-            let cut = (c - (s - lo[k]).min(hi[k] - s)).max(0.0);
-            let (mut a, mut b) = ([0.0; 2], [0.0; 2]);
-            (a[k], b[k], a[l], b[l]) = (s, s, lo[l] + cut, hi[l] - cut);
-            lines.push((a, b));
-        }
-    }
-    let outline = if c > 0.0 {
-        vec![
-            [p.x0 + c, p.y0],
-            [p.x1 - c, p.y0],
-            [p.x1, p.y0 + c],
-            [p.x1, p.y1 - c],
-            [p.x1 - c, p.y1],
-            [p.x0 + c, p.y1],
-            [p.x0, p.y1 - c],
-            [p.x0, p.y0 + c],
-        ]
-    } else {
-        vec![[p.x0, p.y0], [p.x1, p.y0], [p.x1, p.y1], [p.x0, p.y1]]
-    };
-    Asked { points, holes: ranges, plate, outline, lines, capsules }
+    let ends: Vec<(Vec2, Vec2)> = holes.iter().map(|h| slot_ends(h, slot)).collect();
+    let plate_holes: Vec<PlateHole> =
+        holes.iter().zip(&ends).map(|(h, &(a, b))| PlateHole { centre: [h.x, h.y], ends: [[a.x, a.y], [b.x, b.y]], vertical: h.vertical }).collect();
+    let s = plate_samples([p.x0, p.y0, p.x1, p.y1], p.ch[0], &plate_holes, r, slot, MAX_POINTS);
+    let capsules = ends.into_iter().map(|(a, b)| (a, b, r)).collect();
+    Asked { points: s.points, holes: s.holes, plate: s.plate, outline: s.outline, lines: s.lines, capsules }
 }
 
 /// What a kind's scan lines need again: the mating body as it was before the connector cut it,
@@ -1012,7 +930,7 @@ fn read_end(
     };
     let label = label(doc, vals, b, scan.thickness, long_x);
     // Plate coordinates have the hand applied: the hand's x and its mirrored holes cancel.
-    let at = |v: Vec2| fr.plane.origin + fr.plane.x * v.x + fr.plane.y * v.y;
+    let at = |v: Vec2| Vec3::from(kernel::affine::parallelogram_point(fr.plane.origin.into(), fr.plane.x.into(), fr.plane.y.into(), v.x, v.y));
     let slots = ask.capsules.iter().map(|&(a, b, _)| (at(a), at(b))).collect();
     let depths = ask.holes.iter().map(|range| hole_depth(&scan, range, tol).0).collect();
     let face_at = outer.origin + n * face.gap;
