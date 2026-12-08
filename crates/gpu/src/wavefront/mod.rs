@@ -49,6 +49,13 @@ fn device_error(e: impl std::fmt::Display) -> JobError {
     JobError::new(ErrorCode::HostUnavailable, e.to_string())
 }
 
+fn core_setup_error(error: Box<dyn std::error::Error + Send + Sync>) -> JobError {
+    if matches!(error.downcast_ref::<wgpu::Error>(), Some(wgpu::Error::OutOfMemory { .. })) {
+        return JobError::new(ErrorCode::AllocationFailed, "Penumbra GPU could not allocate render resources");
+    }
+    device_error(error)
+}
+
 /// Explicit, native opt-in. The application does not call this constructor yet.
 pub fn host() -> Result<ImageHost> {
     Ok(host_layout_diagnostics(true)?.0)
@@ -304,7 +311,7 @@ pub fn capture_matte_guides(
     let geometry = lower_scene(scene, request.camera.target, triangles, o.metal_energy_compensation, &mut [], cancel)?;
     cancel.check()?;
     let gpu = Device::open().map_err(device_error)?;
-    let out = gpu.capture_guide(&params, geometry, pixels as u32).map_err(device_error)?;
+    let out = gpu.capture_guide(&params, geometry, pixels as u32).map_err(core_setup_error)?;
     cancel.check()?;
     Ok(out)
 }
@@ -1359,7 +1366,7 @@ impl ImageExecutor for Executor {
         let caustic = self.caustic.as_ref().map(|fixture| fixture.pack(&request)).transpose()?;
         let layout = self.layout.as_ref().map(|(cache, enable)| (cache.as_ref(), *enable && glass.is_empty()));
         let adaptive=self.caustic.as_ref().and_then(|f|f.adaptive());
-        let run = Run::new(self.gpu.clone(), camera, lights, caustic, geometry, request.width * request.height, o.max_depth, layout, texture_data,adaptive,o.aging.active(),hdr).map_err(device_error)?;
+        let run = Run::new(self.gpu.clone(), camera, lights, caustic, geometry, request.width * request.height, o.max_depth, layout, texture_data,adaptive,o.aging.active(),hdr).map_err(core_setup_error)?;
         cancel.check()?;
         Ok(Box::new(Work { run: Some(run), request, options: o, cancel, exr: None, exr_bytes: None, png: None, checkpoint: None, preview: None }))
     }
@@ -1467,6 +1474,14 @@ mod tests {
         };
         ProductScene { meshes: vec![part], bounds: Aabb3::EMPTY }
     }
+    #[test]
+    fn captured_gpu_allocation_failure_is_job_local() {
+        let oom = wgpu::Error::OutOfMemory { source: std::io::Error::other("allocation refused").into() };
+        assert_eq!(core_setup_error(Box::new(oom)).code, ErrorCode::AllocationFailed);
+        let unrelated = std::io::Error::other("unrelated device error");
+        assert_eq!(core_setup_error(Box::new(unrelated)).code, ErrorCode::HostUnavailable);
+    }
+
     #[test]
     fn captured_face_overrides_keep_identity_and_rebase_from_world_once() -> Result<()> {
         let origin = Vec3::new(1.0e8, -1.0e8, 1.0e6);

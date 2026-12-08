@@ -22,6 +22,27 @@ pub(super) struct Fixture {
     adaptive: Option<(u32,std::sync::Arc<[u8]>)>,
 }
 
+/// The held-out budget certifies this exact pinhole camera, not just its
+/// scalar orbit settings: pixel indices also depend on roll and view frame.
+fn adaptive_pilot_camera(step: u32) -> Option<solidcraft_viewport::Camera> {
+    let pose = match step {
+        0 => 0.0,
+        6 => 1.0,
+        18 => -1.0,
+        _ => return None,
+    };
+    Some(solidcraft_viewport::Camera {
+        target: super::Vec3::new(58.0, -35.0, 104.0),
+        yaw: 0.30 + pose * 0.10,
+        pitch: 0.15 - pose * 0.045,
+        roll: 0.0,
+        distance: 230.0,
+        fov: 0.65,
+        up: solidcraft_viewport::UpAxis::Z,
+        frame: None,
+    })
+}
+
 impl Fixture {
     pub(super) fn new(flux_watts: Vec<f32>) -> Result<Self> { Self::from_flux(flux_watts,Screen::LegacyX) }
     pub(super) fn opus_rotor(flux_watts: Vec<f32>) -> Result<Self> { Self::from_flux(flux_watts,Screen::OpusRotorY) }
@@ -196,11 +217,13 @@ impl Fixture {
 
     pub(super) fn validate(&self, scene: &ProductScene, request: &ImageRequest, opts: JobOptions) -> Result<()> {
         if let Some((step,_))=&self.adaptive {
-            let frame=match step{0=>0.,6=>1.,18=>-1.,_=>unreachable!()};
-            let c=&request.camera;
-            if request.width!=408 || request.height!=312 || opts.samples!=96 || ![587,1091].contains(&opts.seed)
-                || c.yaw!=0.30+frame*0.10 || c.pitch!=0.15-frame*0.045 || c.distance!=230. || c.fov!=0.65
-                || c.target!=super::Vec3::new(58.,-35.,104.) {
+            if request.width != 408
+                || request.height != 312
+                || opts.samples != 96
+                || ![587, 1091].contains(&opts.seed)
+                || opts.lens.is_some()
+                || adaptive_pilot_camera(*step) != Some(request.camera)
+            {
                 return Err(invalid("adaptive fixture requires its exact pilot camera and a disjoint production seed"));
             }
         }
@@ -324,5 +347,38 @@ impl Fixture {
             bytes.extend_from_slice(&((f64::from(*f) / area) as f32).to_le_bytes());
         }
         Ok(bytes)
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use solidcraft_viewport::{UpAxis, ViewFrame};
+
+    #[test]
+    fn adaptive_budget_is_bound_to_the_complete_camera() {
+        for (step, pose) in [(0, 0.0), (6, 1.0), (18, -1.0)] {
+            // Same serialized orbit and default axes as the certified pilot.
+            let expected = serde_json::from_value(serde_json::json!({
+                "target": [58.0, -35.0, 104.0],
+                "yaw": 0.30 + pose * 0.10, "pitch": 0.15 - pose * 0.045,
+                "distance": 230.0, "fov": 0.65,
+            }))
+            .unwrap();
+            assert_eq!(adaptive_pilot_camera(step), Some(expected));
+
+            let rolled = solidcraft_viewport::Camera { roll: std::f64::consts::PI, ..expected };
+            let y_up = solidcraft_viewport::Camera { up: UpAxis::Y, ..expected };
+            let framed = solidcraft_viewport::Camera {
+                frame: ViewFrame::new(crate::wavefront::Vec3::X, crate::wavefront::Vec3::Z),
+                ..expected
+            };
+            for moved in [rolled, y_up, framed] {
+                assert_ne!(moved.basis(), expected.basis());
+                assert_ne!(adaptive_pilot_camera(step), Some(moved));
+            }
+        }
+        assert_eq!(adaptive_pilot_camera(12), None);
     }
 }

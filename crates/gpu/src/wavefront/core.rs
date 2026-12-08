@@ -9,6 +9,20 @@ use std::{
 use wgpu::util::DeviceExt;
 pub(super) type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub(super) type V3 = [f32; 3];
+/// Pop both setup scopes even when allocation failed. An invalid resource
+/// can also trigger a validation error in a later binding; report the
+/// original allocation failure rather than that secondary symptom.
+fn finish_setup_scopes(validation: wgpu::ErrorScopeGuard, allocation: wgpu::ErrorScopeGuard) -> Result<()> {
+    let validation = validation.pop();
+    let allocation = allocation.pop();
+    let validation = pollster::block_on(validation);
+    let allocation = pollster::block_on(allocation);
+    match allocation.or(validation) {
+        Some(error) => Err(error.into()),
+        None => Ok(()),
+    }
+}
+
 fn aging_program() -> Result<&'static str> {
     // Reuse the exact periodic mask code; the subsequent legacy closure is
     // specific to the other Triangle ABI and is never imported here.
@@ -466,7 +480,8 @@ impl Device {
         let (geometry, nodes) = pack(geometry)?;
         let bytes = u64::from(pixels) * 32;
         let device = &self.device;
-        let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let allocation = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Penumbra pinhole guide"),
             source: wgpu::ShaderSource::Wgsl([SHADER, "\n", include_str!("guide_primary.wgsl"), "\n",
@@ -501,10 +516,9 @@ impl Device {
             compute.dispatch_workgroups(pixels.div_ceil(64), 1, 1);
         }
         enc.copy_buffer_to_buffer(&out, 0, &read, 0, bytes);
-        if let Some(error) = pollster::block_on(guard.pop()) {
-            return Err(error.into());
-        }
-        let index = self.queue.submit([enc.finish()]);
+        let command = enc.finish();
+        finish_setup_scopes(validation, allocation)?;
+        let index = self.queue.submit([command]);
         let slice = read.slice(..);
         let (send, recv) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
@@ -675,7 +689,8 @@ impl Run {
             inactive.push_str(include_str!("aging_wavefront.wgsl"));
             std::borrow::Cow::Owned(inactive)
         };
-        let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let allocation = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module =
             device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("wavefront proof"), source: wgpu::ShaderSource::Wgsl(source) });
         use wgpu::BufferUsages as B;
@@ -738,9 +753,7 @@ impl Run {
         let shade = pipe("shade");
         let shadow = pipe("shadow");
         let sum = pipe("accumulate");
-        if let Some(error) = pollster::block_on(guard.pop()) {
-            return Err(error.into());
-        }
+        finish_setup_scopes(validation, allocation)?;
         Ok(Self { gpu, params, q0, q1, film, readback, film_bytes, even, odd, primary, intersect, shade, shadow, sum, pixels, depth, adaptive, sample: 0 })
     }
     // Keep shader pipelines, scene buffers and flight scratch across all tiles.
