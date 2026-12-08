@@ -70,24 +70,6 @@ pub fn face_edges(b: &Brep, face: usize) -> Vec<u32> {
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use solidcore_record::{Seg2, Vec2};
-
-    #[test]
-    fn sketch_segments_become_their_record_curves() {
-        let plane = Plane::XY;
-        let line = Seg2::Line { a: Vec2::new(1.0, 2.0), b: Vec2::new(4.0, 6.0) };
-        assert_eq!(sketch_record_curve(&plane, &line), Some((brep::Curve::Line { start: [1.0, 2.0, 0.0], end: [4.0, 6.0, 0.0] }, [0.0, 1.0])));
-        // A clockwise arc is on the frame turned over, running forwards from minus its start.
-        let arc = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 2.0, start: 0.5, sweep: -1.0 };
-        let frame = brep::Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, -1.0, 0.0] };
-        assert_eq!(sketch_record_curve(&plane, &arc), Some((brep::Curve::Circle { frame, radius: 2.0 }, [-0.5, 0.5])));
-        assert_eq!(sketch_record_curve(&plane, &Seg2::Line { a: Vec2::new(f64::NAN, 0.0), b: Vec2::new(1.0, 0.0) }), None);
-    }
-}
-
 /// The analytic surface a face lies on, with its outward side: `cad-geom`'s ([`surf_from`]).
 pub use cad_geom::surf::Surf;
 
@@ -124,4 +106,22 @@ pub fn natural_out(b: &Brep, face: usize) -> Option<bool> {
         Shell::Faces { faces, .. } => faces.iter().find(|f| f.face as usize == face).map(|f| f.forward),
         _ => None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use solidcore_record::{Seg2, Vec2};
+
+    #[test]
+    fn sketch_segments_become_their_record_curves() {
+        let plane = Plane::XY;
+        let line = Seg2::Line { a: Vec2::new(1.0, 2.0), b: Vec2::new(4.0, 6.0) };
+        assert_eq!(sketch_record_curve(&plane, &line), Some((brep::Curve::Line { start: [1.0, 2.0, 0.0], end: [4.0, 6.0, 0.0] }, [0.0, 1.0])));
+        // A clockwise arc is on the frame turned over, running forwards from minus its start.
+        let arc = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 2.0, start: 0.5, sweep: -1.0 };
+        let frame = brep::Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, -1.0, 0.0] };
+        assert_eq!(sketch_record_curve(&plane, &arc), Some((brep::Curve::Circle { frame, radius: 2.0 }, [-0.5, 0.5])));
+        assert_eq!(sketch_record_curve(&plane, &Seg2::Line { a: Vec2::new(f64::NAN, 0.0), b: Vec2::new(1.0, 0.0) }), None);
+    }
 }
