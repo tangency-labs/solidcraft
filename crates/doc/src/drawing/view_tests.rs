@@ -1935,7 +1935,7 @@ fn broken_view_static_limits_keep_future_edits_explicit() {
     view_mut(&mut drawing, base).centre_marks = Some(AutoMarks::default());
     assert!(drawing.validate().unwrap_err().to_string().contains("automatic centre marks"));
     view_mut(&mut drawing, base).centre_marks = None;
-    let detail = ViewKind::Detail { parent: base, boundary: DetailBoundary::Circle { centre: [0.0, 0.0], radius: 5.0 } };
+    let detail = ViewKind::Detail { parent: base, boundary: DetailBoundary::Circle { centre: [0.0, 0.0], radius: 5.0 }, border: false };
     add(&mut drawing, &mut source, detail, ViewPlace::At([250.0, 50.0]), scaled("1:1"));
     assert!(drawing.validate().unwrap_err().to_string().contains("section trace or detail marker"));
 }
