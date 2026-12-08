@@ -2338,7 +2338,7 @@ fn the_arrow_runs_between_from_and_to_references() {
         let d = h.app.dialog.as_ref().unwrap();
         let (base, dir) = crate::canvas::anchor(&h.app, d).unwrap();
         assert!((base.z - 5.0).abs() < 1e-6, "{from}: the arrow starts at z {}", base.z);
-        let plane = solidcore_record::Plane::from_normal(base, dir.unwrap()).unwrap();
+        let plane = cad_values::Plane::from_normal(base, dir.unwrap()).unwrap();
         let span = crate::canvas::reference_height(&h.app, d, solidcraft_engine::doc::ObjectEnd::To, &plane, base).unwrap();
         assert!((span - 20.0).abs() < 1e-6, "{to}: the arrow reaches {span} past its start");
     }

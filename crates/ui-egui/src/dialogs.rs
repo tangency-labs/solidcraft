@@ -7845,7 +7845,7 @@ pub(crate) enum ObjectPlace {
     /// A place on the model, a free point or a construction point.
     Point(Vec3),
     /// An origin or construction plane.
-    Plane(solidcore_record::Plane),
+    Plane(cad_values::Plane),
 }
 
 /// [`ObjectPlace`] of the pick in the input `label`, where it is shown.
