@@ -111,9 +111,9 @@ impl Default for SweepOptions {
     }
 }
 
-/// The length of `v`.
+/// The length of `v` (`cad_geom`'s).
 fn length(v: Vec3) -> f64 {
-    (v.x * v.x + v.y * v.y + v.z * v.z).sqrt()
+    cad_geom::vector::length(v.into())
 }
 
 /// Whether a guide rail is 2 to [`SweepOptions::MAX_RAIL_POINTS`] finite points (each within 1e9
