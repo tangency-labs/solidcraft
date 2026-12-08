@@ -467,7 +467,7 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
 /// `motion.interference` with at most `budget` collision work (see `ContactGeometry::hits`), or,
 /// given `seconds`, with that time instead: the work is then not counted against a budget, and
 /// the time is looked at before each sample, so the last one may run past it (#7855).
-fn interference_within(s: &mut Session, p: &Value, budget: usize, seconds: Option<f64>) -> Result<Value> {
+pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, seconds: Option<f64>) -> Result<Value> {
     let cmd = "motion.interference";
     let deadline = seconds.and_then(|v| std::time::Duration::try_from_secs_f64(v).ok()).and_then(|d| web_time::Instant::now().checked_add(d));
     let budget = if deadline.is_some() { usize::MAX } else { budget };
@@ -592,7 +592,9 @@ fn interference_within(s: &mut Session, p: &Value, budget: usize, seconds: Optio
         collisions,
         unbuilt,
         pairs: geometry.pair_count(),
-        samples: checked.saturating_sub(unchecked.len()),
+        // A sample the budget stopped at was recorded before it was checked: only those below
+        // `checked` are taken off.
+        samples: checked - unchecked.range(..checked).count(),
         truncated,
         // At least one sample was checked (none is refused above), so this is a step.
         checked_to: if truncated { checked.checked_sub(1).map(|k| step_of(&m, k, n)) } else { None },

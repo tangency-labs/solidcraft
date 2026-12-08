@@ -4630,6 +4630,21 @@ fn a_cable_body_needs_a_diameter_and_reports_a_cable_too_short_to_reach() {
     let failed: f64 = unbuilt["steps"].as_array().unwrap().iter().map(|r| r[1].as_f64().unwrap() - r[0].as_f64().unwrap() + 1.0).sum();
     assert!(failed >= 1.0, "{checked}");
     assert_eq!(checked["samples"].as_f64(), Some(5.0 - failed), "{checked}");
+    // A check its work budget stops at the last sample, where the cable fails, counts the
+    // samples it reached with the cable built, not the one it stopped at: the same as in full.
+    assert_eq!(unbuilt["steps"].as_array().and_then(|r| r.last()).map(|r| r[1].clone()), Some(json!(4.0)), "{checked}");
+    let p = json!({"study": "Close"});
+    let mut cut = |budget| super::analysis::interference_within(&mut s, &p, budget, None);
+    let (mut short, mut whole) = (1usize, 1usize << 40);
+    assert!(cut(whole).is_ok_and(|r| r["truncated"] == false));
+    while whole - short > 1 {
+        let mid = short + (whole - short) / 2;
+        if cut(mid).is_ok_and(|r| r["truncated"] == false) { whole = mid } else { short = mid }
+    }
+    let stopped = cut(short).unwrap();
+    assert_eq!(stopped["truncated"], json!(true), "{stopped}");
+    assert_eq!(stopped["checked_to"], json!(3.0), "{stopped}");
+    assert_eq!(stopped["samples"], checked["samples"], "{stopped}");
 }
 
 #[test]
