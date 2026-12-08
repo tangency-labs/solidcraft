@@ -2907,7 +2907,15 @@ fn assemble<D: Borrow<Drawn>>(
             .objects
             .extend(SheetObject::on_paper(view, ObjectKind::View, lines.unwrap_or(Aabb2::EMPTY), boundary_mm).map(banded(DrawnFor::View)));
         assembly.around.push((centre, drawn.boundary));
-        assembly.states.push(ViewState { view, status, stats: drawn.stats, why: drawn.why.clone(), label: None, hatches: drawn.hatches.clone(), records });
+        assembly.states.push(ViewState {
+            view,
+            status,
+            stats: drawn.stats,
+            why: drawn.why.clone(),
+            label: None,
+            hatches: drawn.hatches.clone(),
+            records,
+        });
     }
     Ok(assembly)
 }
