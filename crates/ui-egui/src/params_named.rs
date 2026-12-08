@@ -182,7 +182,7 @@ pub(super) fn toolbar(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialo
         counts
     });
     let mut selected = usize::from(d.redesign.view == View::Dimensions);
-    let changed = header(app, ui, d, all, &counts, &mut selected);
+    let changed = pinned(ui, |ui| header(app, ui, d, all, &counts, &mut selected));
     if changed && finish_view_edit(app, ui.ctx(), d, all) {
         d.redesign.view = if selected == 0 { View::Named } else { View::Dimensions };
         d.reset_scroll = true;
@@ -211,6 +211,26 @@ pub(super) fn toolbar(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialo
             });
         }
     }
+}
+
+/// Draws the dialog's bar where it belongs, or at the top of the body once that has scrolled past
+/// it, and clips what follows to below the bar (#28574).
+fn pinned<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let view = ui.clip_rect();
+    let natural = ui.cursor().min;
+    let width = ui.available_width();
+    let at = egui::pos2(natural.x, natural.y.max(view.top()));
+    let space = egui::Rect::from_min_size(at, egui::vec2(width, ui.available_height()));
+    let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(space));
+    let result = add(&mut bar);
+    let height = bar.min_rect().height();
+    ui.allocate_space(egui::vec2(width, height));
+    if at.y > natural.y {
+        let mut below = view;
+        below.min.y = (at.y + height).min(view.max.y);
+        ui.set_clip_rect(below);
+    }
+    result
 }
 
 fn header(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[Row], counts: &[usize], selected: &mut usize) -> bool {
