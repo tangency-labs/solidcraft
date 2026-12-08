@@ -545,7 +545,49 @@ pub(crate) struct MeshMemo {
     /// Meshes are kept ([`Body::keeping_meshes`]).
     meshes: bool,
     /// Plans are kept ([`Body::keeping_plans`]).
-    pub(crate) plans: Option<Remembered<solidcraft_geom::tess::TessPlan>>,
+    pub(crate) plans: Option<Remembered<MadePlan>>,
+}
+
+/// A display plan a body made: solidcore-tess's plan, which the body evaluates, and the plain
+/// data handed out for it ([`Body::mesh_plan_shared`]), copied from it once when first asked
+/// for. [`Body::mesh_of`] given that data evaluates this plan, without copying it back.
+#[derive(Debug)]
+pub(crate) struct MadePlan {
+    plan: solidcore_tess::TessPlan,
+    data: std::sync::OnceLock<std::sync::Arc<solidcraft_kernel_api::TessPlan>>,
+}
+
+impl MadePlan {
+    fn new(plan: solidcore_tess::TessPlan) -> Self {
+        MadePlan { plan, data: std::sync::OnceLock::new() }
+    }
+
+    /// The plan as plain data, the same allocation every time.
+    fn data(&self) -> std::sync::Arc<solidcraft_kernel_api::TessPlan> {
+        self.data.get_or_init(|| std::sync::Arc::new(self.plan.to_data())).clone()
+    }
+
+    /// Whether `data` is the plain data this plan handed out.
+    fn handed_out(&self, data: &solidcraft_kernel_api::TessPlan) -> bool {
+        self.data.get().is_some_and(|d| std::ptr::eq(&**d, data))
+    }
+
+    /// [`MadePlan::data`] of a plan nothing else holds (not kept): moved into plain data,
+    /// not copied.
+    fn into_data(made: std::sync::Arc<Self>) -> std::sync::Arc<solidcraft_kernel_api::TessPlan> {
+        match std::sync::Arc::try_unwrap(made) {
+            Ok(MadePlan { plan, data }) => data.into_inner().unwrap_or_else(|| std::sync::Arc::new(plan.into_data())),
+            Err(kept) => kept.data(),
+        }
+    }
+}
+
+/// `plan` moved by the rotation and translation `m` (by columns, the translation in `m[3]`):
+/// solidcore-tess's [`solidcore_tess::TessPlan::transformed_data`], so a part placed many times
+/// is planned once. Only for proper rigid motions (a reflection would turn the triangles inside
+/// out; the caller checks).
+pub fn transformed_plan(plan: &solidcraft_kernel_api::TessPlan, m: &[[f64; 4]; 4]) -> solidcraft_kernel_api::TessPlan {
+    solidcore_tess::TessPlan::transformed_data(plan, m)
 }
 
 /// Meshes a [`MeshMemo`] keeps at most (the oldest goes first).
@@ -577,7 +619,7 @@ fn remembered<T>(kept: &Remembered<T>, t: &MeshTolerance, make: impl FnOnce() ->
 pub(crate) struct SharedDisplay {
     pub(crate) original: Body,
     meshes: Remembered,
-    plans: Remembered<solidcraft_geom::tess::TessPlan>,
+    plans: Remembered<MadePlan>,
 }
 
 impl SharedDisplay {
@@ -3133,13 +3175,13 @@ impl Body {
         }
         match self.memo().filter(|memo| memo.meshes) {
             Some(memo) => {
-                let kept: std::sync::Arc<Mesh> = remembered(&memo.made, t, || self.mesh_of(&*self.mesh_plan_shared_untimed(t)?))?;
+                let kept: std::sync::Arc<Mesh> = remembered(&memo.made, t, || self.mesh_of_made(&*self.made_plan(t)?))?;
                 Ok(Mesh::clone(&kept))
             }
             // The meshes made lately are kept by record (`mesh_cache`): a feature asks for its
             // body's mesh at one tolerance several times, and the next feature for its result's.
-            None if self.display_of.is_none() => crate::mesh_cache::mesh(self, t, || self.mesh_of(&*self.mesh_plan_shared_untimed(t)?)),
-            None => self.mesh_of(&*self.mesh_plan_shared_untimed(t)?),
+            None if self.display_of.is_none() => crate::mesh_cache::mesh(self, t, || self.mesh_of_made(&*self.made_plan(t)?)),
+            None => self.mesh_of_made(&*self.made_plan(t)?),
         }
     }
 
@@ -3155,19 +3197,29 @@ impl Body {
     /// The plan [`Body::mesh`] evaluates: every face's triangulation in its own parameters, each
     /// edge sampled once so faces meet exactly. For an evaluator of its own (the GPU viewport);
     /// [`Body::mesh_of`] gives its mesh without planning again.
-    pub fn mesh_plan(&self, t: &MeshTolerance) -> Result<solidcraft_geom::tess::TessPlan> {
+    pub fn mesh_plan(&self, t: &MeshTolerance) -> Result<solidcraft_kernel_api::TessPlan> {
         self.mesh_plan_shared(t).map(std::sync::Arc::unwrap_or_clone)
     }
 
     /// [`Body::mesh_plan`], shared: a body keeping its display plan ([`Body::keeping_plans`])
     /// gives the plan it made at [`display_tolerance`] before, the same allocation, rather than
     /// planning again. A plan at any other tolerance is made each time, as before.
-    pub fn mesh_plan_shared(&self, t: &MeshTolerance) -> Result<std::sync::Arc<solidcraft_geom::tess::TessPlan>> {
-        self.mesh_plan_shared_untimed(t)
+    pub fn mesh_plan_shared(&self, t: &MeshTolerance) -> Result<std::sync::Arc<solidcraft_kernel_api::TessPlan>> {
+        self.made_plan(t).map(MadePlan::into_data)
     }
 
-    fn mesh_plan_shared_untimed(&self, t: &MeshTolerance) -> Result<std::sync::Arc<solidcraft_geom::tess::TessPlan>> {
-        let plan = || crate::profile::timed(crate::profile::Kind::Tessellate, "mesh_plan", || self.mesh_plan_untimed(t));
+    /// [`Body::mesh_plan_shared`] and its mesh ([`Body::mesh_of`]), the plan copied into plain
+    /// data once: for a plan made to be drawn at once (a finer refinement).
+    pub fn mesh_plan_and_mesh(&self, t: &MeshTolerance) -> Result<(std::sync::Arc<solidcraft_kernel_api::TessPlan>, Mesh)> {
+        let made = self.made_plan(t)?;
+        let mesh = self.mesh_of_made(&made)?;
+        Ok((MadePlan::into_data(made), mesh))
+    }
+
+    /// The plan [`Body::mesh_plan_shared`] hands out, in solidcore-tess's form: the one kept
+    /// ([`Body::keeping_plans`]) or a new one.
+    fn made_plan(&self, t: &MeshTolerance) -> Result<std::sync::Arc<MadePlan>> {
+        let plan = || crate::profile::timed(crate::profile::Kind::Tessellate, "mesh_plan", || self.mesh_plan_untimed(t)).map(MadePlan::new);
         match self.memo().and_then(|memo| memo.plans.as_ref()) {
             // Only the display plan: other qualities' plans and the coarse check's are made for
             // their moment and not kept for the part's whole life.
@@ -3190,7 +3242,7 @@ impl Body {
         Ok(result)
     }
 
-    fn mesh_plan_untimed(&self, t: &MeshTolerance) -> Result<solidcraft_geom::tess::TessPlan> {
+    fn mesh_plan_untimed(&self, t: &MeshTolerance) -> Result<solidcore_tess::TessPlan> {
         if self.is_mesh() {
             return Err(KernelError::Invalid("a mesh body has no surfaces to mesh".into()));
         }
@@ -3204,7 +3256,7 @@ impl Body {
         if let Some((shared, m)) = self.display_of.as_deref()
             && crate::placement::Rigid::of_matrix(m).is_some()
         {
-            return Ok(remembered(&shared.plans, t, || shared.original.mesh_plan_untimed(t))?.transformed(m));
+            return Ok(remembered(&shared.plans, t, || shared.original.mesh_plan_untimed(t).map(MadePlan::new))?.plan.transformed(m));
         }
         let size = self.size();
         let (plan, stats) = guard("mesh", || solidcore_tess::plan(&self.record, t, size).map_err(crate::tess_error))?;
@@ -3245,8 +3297,20 @@ impl Body {
 
     /// The mesh of `plan`, a plan [`Body::mesh_plan`] made of this body: what [`Body::mesh`]
     /// gives at the plan's tolerance.
-    pub fn mesh_of(&self, plan: &solidcraft_geom::tess::TessPlan) -> Result<Mesh> {
-        self.flagged(solidcraft_geom::tess::EvaluateMesh::evaluate_mesh(plan))
+    pub fn mesh_of(&self, plan: &solidcraft_kernel_api::TessPlan) -> Result<Mesh> {
+        let kept = self.memo().and_then(|memo| memo.plans.as_ref()).and_then(|plans| {
+            let plans = plans.lock().ok()?;
+            plans.iter().find(|(_, made)| made.handed_out(plan)).map(|(_, made)| made.clone())
+        });
+        match kept {
+            Some(made) => self.mesh_of_made(&made),
+            None => self.flagged(solidcore_tess::TessPlan::evaluate_data(plan).0),
+        }
+    }
+
+    /// The mesh of a plan this body made.
+    fn mesh_of_made(&self, made: &MadePlan) -> Result<Mesh> {
+        self.flagged(made.plan.evaluate().0)
     }
 
     /// The body meshed on the mesh path (solidcore-tess's `mesh`) to `spec`, with what it reported
@@ -3453,8 +3517,8 @@ impl Body {
         if let Some(n) = self.held_unmeshed(&display_tolerance(self.size())) {
             return n;
         }
-        if let Ok(plan) = self.mesh_plan_shared(&display_tolerance(self.size()))
-            && plan.faces_with_triangles(self.face_count()).iter().all(|h| *h)
+        if let Ok(made) = self.made_plan(&display_tolerance(self.size()))
+            && solidcraft_kernel_api::DisplayPlan::faces_with_triangles(&made.plan, self.face_count()).iter().all(|h| *h)
         {
             return 0;
         }
@@ -3470,8 +3534,8 @@ impl Body {
         if let Some(n) = self.held_unmeshed(&MeshTolerance::chord(coarse_tolerance(self.size()))) {
             return n;
         }
-        let Ok(plan) = self.mesh_plan(&MeshTolerance::chord(coarse_tolerance(self.size()))) else { return self.face_count() };
-        plan.faces_with_triangles(self.face_count()).iter().filter(|h| !**h).count()
+        let Ok(made) = self.made_plan(&MeshTolerance::chord(coarse_tolerance(self.size()))) else { return self.face_count() };
+        solidcraft_kernel_api::DisplayPlan::faces_with_triangles(&made.plan, self.face_count()).iter().filter(|h| !**h).count()
     }
 
     /// A mesh with its edges flagged for display (seams, tangent joins, protected creases).
