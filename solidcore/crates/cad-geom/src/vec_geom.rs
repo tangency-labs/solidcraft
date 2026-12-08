@@ -16,17 +16,25 @@ pub const EPS: f64 = 1e-9;
 // `len` is the vector's length, not a count.
 #[allow(clippy::len_without_is_empty)]
 pub trait Vec2Geom {
+    /// The dot product.
     fn dot(self, o: Vec2) -> f64;
     /// z component of the 3D cross product.
     fn cross(self, o: Vec2) -> f64;
+    /// The length, by `hypot`.
     fn len(self) -> f64;
+    /// The squared length.
     fn len2(self) -> f64;
+    /// The distance to `o`, as [`Vec2Geom::len`] of the difference.
     fn dist(self, o: Vec2) -> f64;
+    /// The unit vector by [`Vec2Geom::len`]: `None` unless the length is finite and above [`EPS`].
     fn normalized(self) -> Option<Vec2>;
     /// Rotated +90°.
     fn perp(self) -> Vec2;
+    /// The angle from the x axis, `atan2(y, x)`.
     fn angle(self) -> f64;
+    /// The unit vector at angle `a` from the x axis.
     fn from_angle(a: f64) -> Vec2;
+    /// The point a fraction `t` of the way to `o`.
     fn lerp(self, o: Vec2, t: f64) -> Vec2;
     /// The length as the square root of the summed squares, `sqrt(x² + y²)`. [`Vec2Geom::len`]
     /// is `hypot`, which can differ from this in the last bit: code written with this form
@@ -115,12 +123,19 @@ pub trait Vec3Geom {
     fn dot(self, o: impl Into<Vec3>) -> f64;
     /// Takes a [`Vec3`] or a [`UnitVec3`](crate::UnitVec3).
     fn cross(self, o: impl Into<Vec3>) -> Vec3;
+    /// The length, the square root of [`Vec3Geom::len2`].
     fn len(self) -> f64;
+    /// The squared length.
     fn len2(self) -> f64;
+    /// The distance to `o`, as [`Vec3Geom::len`] of the difference.
     fn dist(self, o: Vec3) -> f64;
+    /// The unit vector by [`Vec3Geom::len`]: `None` unless the length is finite and above [`EPS`].
     fn normalized(self) -> Option<Vec3>;
+    /// The point a fraction `t` of the way to `o`.
     fn lerp(self, o: Vec3, t: f64) -> Vec3;
+    /// The smaller of each component (`f64::min`).
     fn min(self, o: Vec3) -> Vec3;
+    /// The larger of each component (`f64::max`).
     fn max(self, o: Vec3) -> Vec3;
     /// Any unit vector perpendicular to `self` (which should be non-zero).
     fn any_perp(self) -> Vec3;
