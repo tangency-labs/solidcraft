@@ -55,13 +55,7 @@ pub(super) fn refuse_unreadable(runtime: &RuntimeManifest) -> Result<()> {
 /// that was there (or no file) as it was. The design is never changed.
 pub fn export_file(session: &mut Session, exporter: &FormatSlot, path: &str, options: &Value, overwrite: bool) -> Result<ExportedFile> {
     let file = Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.into());
-    let requested_limits = super::messages::format_limits(session, &exporter.folder);
-    convert(session, exporter, path, options, overwrite).map_err(super::messages::named_with_limits(
-        &exporter.name,
-        Some(&file),
-        true,
-        requested_limits,
-    ))
+    convert(session, exporter, path, options, overwrite).map_err(super::messages::named(&exporter.name, Some(&file), true))
 }
 
 fn convert(session: &mut Session, exporter: &FormatSlot, path: &str, options: &Value, overwrite: bool) -> Result<ExportedFile> {
@@ -165,8 +159,9 @@ fn convert(session: &mut Session, exporter: &FormatSlot, path: &str, options: &V
 #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn write_archive(path: &str, bytes: &[u8], overwrite: bool) -> Result<Vec<String>> {
     use solidcraft_io::safe_zip::{self, Error};
-    const MAX_BYTES: u64 = craft_plugin::MAX_EXPORT_FILE_BYTES as u64;
-    const LIMITS: safe_zip::Limits = safe_zip::Limits { max_entries: 10_000, max_entry_bytes: MAX_BYTES, max_total_bytes: MAX_BYTES };
+    // Any number of entries and any size: the archive came from the exporter's own memory, so its
+    // files fit what the computer could give; writing them is checked by the disk.
+    const LIMITS: safe_zip::Limits = safe_zip::Limits { max_entries: usize::MAX, max_entry_bytes: u64::MAX, max_total_bytes: u64::MAX };
     let files = safe_zip::read(bytes, LIMITS).map_err(|error| match error {
         Error::TooManyEntries(_) | Error::EntryTooLarge { .. } | Error::TooLarge { .. } => HostError::LimitExceeded { limit: error.to_string() },
         _ => HostError::InvalidInput { field: "output".into(), reason: error.to_string() },

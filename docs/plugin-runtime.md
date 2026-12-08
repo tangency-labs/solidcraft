@@ -25,7 +25,7 @@ supplies an owned scratch session and adopts its edits only after a successful c
    screen collects command-group and named-folder approvals. `plugin.install` stores only the supplied
    `approve` grants; omitting `approve` grants nothing. A manually installed package also receives no
    stored grants. See [Installing](plugins.md#installing).
-2. `plugin.inspect` reads bounded bytes through the caller's existing file scope and returns
+2. `plugin.inspect` reads the package through the caller's existing file scope and returns
    the manifest and content approval hash. It neither instantiates the component nor invokes
    a manifest function. Metadata can therefore be reviewed before code runs. The package folder
    must be named after the plugin's `id`, as Install names it; `plugin.check` accepts any folder
@@ -34,21 +34,20 @@ supplies an owned scratch session and adopts its edits only after a successful c
    exported entry and JSON parameters. The package is read once for this call; the bytes whose
    hash was checked are the bytes compiled and executed. Changing the files afterward cannot
    substitute different code for that invocation.
-4. The host creates a fresh Wasmtime engine/store, with fuel, epoch interruption and a resource
-   limiter, and links only the published component interfaces. No WASI is linked. Reserved
-   sockets, HTTP and fetch imports are refused even if unused. Instantiation and the entry
-   share the same execution budget, including component start functions.
+4. The host creates a fresh Wasmtime engine/store, with epoch interruption for cancellation, and
+   links only the published component interfaces. No WASI is linked. Reserved sockets, HTTP and
+   fetch imports are refused even if unused. Instantiation and the entry, including component
+   start functions, run until they finish or are cancelled.
 5. `commands.run` reaches `PluginHost::run_command`, which SolidCraft implements with
    `Session::execute` on a scratch session, under an empty file scope (a granted `file` or
    `doc` command sees only the granted folders; see below).
    Explicit paths and implicit reads during feature evaluation cannot inherit the caller's broader
-   file access. Results are bounded JSON. Refused calls poison the transaction, even if guest code
+   file access. Results are JSON. Refused calls poison the transaction, even if guest code
    catches the error and returns success. A feature that fails to compute is not a refusal: the
    command's reply carries the feature and its `error`, as it does from a script, and the run goes
    on. The plugin can delete the feature or change it until it computes.
 6. The result must be valid JSON, every feature the run added or changed must evaluate (unless it
-   is suppressed), no feature may fail that did not fail the same way before the run, and the call
-   must remain within its budget. Only then are the native results accepted as one undo step.
+   is suppressed), and no feature may fail that did not fail the same way before the run. Only then are the native results accepted as one undo step.
 7. The desktop control channel performs the whole computation on a worker, warms the resulting
    display and adopts the existing computed-commands transaction exactly once. A changed design,
    authoring context, selection, disabled-plugin policy, or Stop prevents adoption. It does not
@@ -60,10 +59,10 @@ an instruction to install, approve, download or execute a package.
 
 ## Manifest
 
-The metadata fields remain `id`, `name`, `version`, and optional `description`. IDs are 1..64
+The metadata fields remain `id`, `name`, `version`, and optional `description`. IDs are
 lowercase letters, digits and hyphens, without a leading/trailing hyphen, and must equal the folder
-name. Names are at most 80 characters; versions at most 32; descriptions at most 240. Control
-characters and unknown fields are refused. The manifest has a 16 KiB byte cap.
+name. Names, versions and descriptions have no length limit, and neither has the manifest. Control
+characters and unknown fields are refused.
 
 `capabilities` lists the host capabilities the plugin needs, as `name@major.minor`. A package with
 a `runtime` needs `"commands@0.1"`. The host checks the list when it reads the manifest
@@ -78,9 +77,9 @@ another version of the `craft:plugin` interfaces is refused the same way before 
 | Field | Meaning |
 |---|---|
 | `module` | One lowercase `.wasm` file name within the package; no directories |
-| `entries` | 1..32 distinct entries with `name`, `effect: read \| edit`, `input_schema` and optional `slots`; legacy string ids default to edit |
-| `commands` | At most 128 exact command ids from the app's MCP catalog; a sensitive command also needs its group in `permissions.command_groups` |
-| `limits` | Optional object requiring `fuel`, `memory_mib` and `deadline_ms`, with optional `host_calls` (default 256) and `stack_kib`; omitted object uses defaults |
+| `entries` | One or more distinct entries with `name`, `effect: read \| edit`, `input_schema` and optional `slots`; legacy string ids default to edit |
+| `commands` | Exact command ids from the app's MCP catalog; a sensitive command also needs its group in `permissions.command_groups` |
+| `limits` | Optional object; only `stack_kib` is used. `fuel`, `memory_mib`, `deadline_ms` and `host_calls` still load from older manifests and are ignored |
 | `permissions` | Optional object: `files` requests named read/write folder grants, `clock` requests wall clock, `command_groups` requests sensitive command groups; `net: true` is refused |
 
 Entry inputs are object schemas; selection and target fields are arrays. Named slots use
@@ -102,7 +101,7 @@ path on every read and write; hidden paths require explicit authorization. Decla
 name does not itself grant access. Reading a file that does not exist returns `invalid-input`
 (field `path`, reason "no such file") without failing the run, so an entry can create its file
 on first use. A write into a sub-folder that does not exist yet makes that folder inside the
-grant (under `--allow-path` when its nearest existing folder is allowed, however many levels are missing; a path may have at most 64 components); if the run does not publish, the folders it made are removed again while still empty.
+grant (under `--allow-path` when its nearest existing folder is allowed, however many levels are missing); if the run does not publish, the folders it made are removed again while still empty.
 Only a refusal by the system is reported as `permission-denied`; another write failure, such as a
 file where a folder should be, is `invalid-input` for `path`. Writes use temporary sibling files,
 and reads in the same call see their staged content. Targets are replaced only after successful guest execution and app
@@ -180,8 +179,7 @@ reads and writes its own folder through the `storage.*` commands (see
 number in millimetres (default 0.05). It returns `body`, its owning `component`,
 `frame: "component-local-mm"`, `positions: [[x,y,z], ...]` and `triangles: [[i,j,k], ...]`. Indices are
 zero-based. The mesh is of the evaluated body, rather than only the original import's vertices.
-Corners at exactly the same position are handed over once and shared by their triangles (no position moves), so a mesh body that stores three corners per triangle counts its distinct points. The command refuses more than 8192 vertices or 16384 triangles after that, naming the counts. A plugin's host-call result must
-also fit the JSON byte limit; a smaller mesh can still exceed that limit and be refused.
+Corners at exactly the same position are handed over once and shared by their triangles (no position moves). The mesh has no vertex or triangle limit.
 No reconstruction, fitting, sewing, mesh replacement or conversion algorithm is part of this API.
 
 A plugin computes its specialised behaviour externally, then emits ordinary native commands or
@@ -211,128 +209,61 @@ for its existing user-consent policy and package-folder scope. Desktop disable p
 to the running desktop session and all plugin worker copies; a separate CLI process has its own
 policy, not the GUI's preferences.
 
-## Budgets and limits
+## No budgets
 
-| Resource | Default / limit |
-|---|---|
-| Component input | 16 MiB |
-| Guest fuel per invocation | 10,000,000; user host ceiling defaults to 100,000,000,000 |
-| Guest memory | 64 MiB; user host ceiling defaults to 128 MiB; one memory total |
-| Guest compute deadline | 5 s; user host ceiling defaults to 30 s for commands (600 s for importers) |
-| Core instances / tables | 8 / 2 (guest plus canonical ABI shim) |
-| Table elements / guest stack | 10,000 / 512 KiB |
-| Host engine calls | 256 per invocation; user host ceiling defaults to 256 |
-| Params, one host result, final result | 1 MiB each, bounded JSON parser depth |
-| Log messages | 1 KiB each, 64 KiB per call; control characters stripped |
+A plugin has no fuel, memory, time or host-call budget, and no size limit on its component,
+parameters, host results, final result or log messages. Every run (a command, job, importer,
+exporter, dialog hook, listener, workspace hook, panel or screen tick) goes on until it finishes
+or is cancelled: by the user's Cancel, by a newer edit superseding a dialog hook, by the dialog
+closing, by a newer design change superseding listeners, by a newer workspace switch superseding a
+workspace hook, or by the screen closing. Epoch interruption is how a run that never calls the host
+is stopped on Cancel.
 
-`host_calls` and `max_host_calls` apply to command plugins. Importers retain their separate
-fixed host-import count of 1,048,576. Their effective deadline ceiling is the greater of
-`max_deadline_ms` and 600000 ms, preserving existing importer requests.
+Every run may use all the memory a 32-bit plugin can address, 4096 MiB (65536 pages of 64 KiB).
+Memory64 remains disabled and only one linear memory is allowed. A run whose memory cannot grow,
+because the computer does not have it free, fails with an `exhausted` error for `memory_mib`; only
+that plugin's run fails, never the app. Reads the host makes for a plugin are allocated the same
+way, so a size the computer cannot hold is an error, not an abort.
 
-Fuel counts metered Wasm operations rather than milliseconds. A substantial separately compiled
-CAD routine can use billions of fuel units. The default invocation budgets and default host
-ceilings above are unchanged. The initial 128 MiB host ceiling is a conservative policy choice,
-not a measured minimum or a guarantee that every plugin fits.
+The guest stack is 512 KiB unless `runtime.limits.stack_kib` asks for another. A command or dialog
+hook runs on its caller's thread, so its stack is at most 1024 KiB: a command asking for more fails
+with an `exhausted` error for `stack_kib`, and a dialog hook gets 1024 KiB. An importer, exporter or screen runs on a thread sized for its
+request, so it may ask for any stack.
 
-### Change the host ceilings without rebuilding
-
-The native GUI persists `plugin_max_fuel`, `plugin_max_memory_mib`, `plugin_max_host_calls`
-and `plugin_max_deadline_ms` in user preferences.
-**Preferences > Plugins** presents exact decimal text fields (**Max plugin fuel**,
-**Max plugin memory (MiB)**, **Max plugin host calls** and **Max plugin guest time (ms)**).
-Enter, Apply or OK validates and accepts the integers together;
-an incomplete or invalid field cannot silently save a numeric prefix. Cancel restores the last
-Apply/open snapshot. Restore defaults resets this page to the original host ceilings. The
-`ui.prefs` control method uses the same strict validation. Agent chat cannot change preferences;
-guests have no preference or host-policy command.
-
-A standalone CLI or `mcp --headless` process can read the same ceilings from an
-explicit startup file:
-
-```json
-{"max_fuel": 200000000000, "max_memory_mib": 512, "max_host_calls": 2000, "max_deadline_ms": 120000}
-```
-
-```text
-solidcraft-cli --plugin-limits plugin-limits.json run inspect-plugin.json --results
-solidcraft-cli --plugin-limits plugin-limits.json mcp --headless --allow-path /path/to/plugins
-```
-
-This UTF-8 JSON file is at most 16 KiB; a UTF-8 BOM is accepted for Windows editors. Its keys are
-`max_fuel`, `max_memory_mib`, `max_host_calls` and `max_deadline_ms`; missing keys use the original host defaults, while unknown keys,
-zero, fractional and out-of-range values are refused. The CLI reads it once before creating
-local sessions. Omit the flag to use the original ceilings. `--connect` and non-headless `mcp`
-refuse this flag because the connected desktop owns its preferences. GUI preferences and CLI
-startup files are separate user settings; a package or saved design cannot supply either.
-Approvals given at install last for the run; with `--keep-plugin-approvals` these processes read
-and write the same grant store as the desktop app, or the one in `--plugins-dir DIR`
-([Headless use](plugins.md#headless-use)).
-
-Both host and manifest accept positive integer fuel, host calls and deadline milliseconds
-through 18446744073709551615 (`u64::MAX`),
-without conversion through floating-point controls. Memory accepts 1..4096 MiB: the remaining
-4096 MiB maximum is the technical Wasm32 address-space boundary (65536 pages of 64 KiB), not
-the old policy ceiling. Memory64 remains disabled and only one linear memory is allowed. A
-higher ceiling does not reserve memory or guarantee allocation; select a value your machine
-can sustain. Raising call and deadline ceilings does not change the other fixed limits in the table.
-
-### Approve the package's actual request
-
-`runtime.limits` determines the invocation's fuel, memory, host calls and guest compute deadline.
-Omitting that object requests 10 million fuel, 64 MiB, 256 host calls and 5000 ms, even under
-much larger host ceilings. Existing limits objects without `host_calls` request 256 calls.
-For example, a command plugin that needs 1588 native commands can declare
-`"limits": {"fuel": 10000000, "memory_mib": 64, "host_calls": 2000, "deadline_ms": 5000}`.
-The user must raise `max_host_calls` to at least 2000 before that package can run.
-`plugin.inspect` accepts a structurally valid larger request without instantiating it. Its reply
-contains the exact requested manifest limits, current `host_limits`, `within_host_limits`, and
-an optional `limits_error`. Inspect and review the code, grants and budgets first. If needed,
-explicitly raise the host ceilings, then pass the inspected content hash to `plugin.run`.
-The content hash covers the declared budgets: editing them requires fresh inspection and approval.
-Raising a host ceiling alone never approves content, increases a request, executes or retries it.
-The host rechecks the current ceilings before compilation/execution. Lowering them can refuse a
-previously approved package. Desktop results prepared under changed ceilings, grants or disable settings
-are discarded rather than adopted into the current design. Settings survive new/open design
-operations and scratch copies, but are never serialized as design data.
+Older manifests that declare `fuel`, `memory_mib`, `deadline_ms` or `host_calls` in
+`runtime.limits` still load; those values are ignored. `plugin.install` accepts and ignores
+`approve.fuel` and `approve.memory_mib`. `solidcraft-cli --plugin-limits FILE` is accepted and
+ignored. Approvals given at install last for the run; with `--keep-plugin-approvals` the CLI and
+`mcp --headless` read and write the same grant store as the desktop app, or the one in
+`--plugins-dir DIR` ([Headless use](plugins.md#headless-use)).
 
 A component is compiled in memory: first with Winch, Wasmtime's baseline compiler, which compiles
 a large component in about a second; after that call, again with Cranelift on one background thread,
 whose faster code replaces it for later calls. A component Winch refuses is compiled with Cranelift
-straight away. Fuel and epoch interruption are the same under both compilers.
+straight away. Fuel metering and epoch interruption are the same under both compilers.
 
-Fuel and epoch checks contain guest execution, not arbitrary native work. Component compilation
-happens before the guest deadline; its input size is bounded, but compiler memory/time are not
-covered by guest fuel. Time spent inside native host work does not consume the guest compute
-deadline. Guest instantiation and execution share that deadline. Each approved native command
-runs under its existing engine/kernel limits and cancellation behavior; the guest deadline does
-not interrupt a native call. A long native operation therefore does not require a larger guest
-deadline merely because the operation takes longer than five seconds.
+Cancellation stops guest execution, not arbitrary native work. Each approved native command
+runs under its existing engine/kernel limits and cancellation behaviour.
 The desktop worker keeps this work off the window thread. Stop drops adoption; an already running
 worker finishes unseen. It does not synchronously kill a native compiler or kernel call.
 
-Host failures are typed data: missing permission, failed command and reason, exhausted limit,
-invalid manifest or input field and reason, trap, or cancellation. The WIT and Rust `HostError`
-describe the same cases. A failure never retries the component, raises its limits or commits
-a partial transaction.
-An `over_ceiling` error names the requested limit and its host ceiling, with the Preferences
-field and `--plugin-limits` key to raise. An `exhausted` error names the invocation budget:
-the author must increase the manifest request, obtain fresh content approval, and have the user
-raise its host ceiling when necessary. A call-count refusal discards the whole transaction,
-even if the guest catches the error.
+Host failures are typed data: missing permission, failed command and reason, exhausted memory or
+stack, invalid manifest or input field and reason, trap, or cancellation. The WIT and Rust
+`HostError` describe the same cases. A failure never retries the component or commits a partial
+transaction.
 
-After an entry returns valid JSON, the runtime writes consumed fuel, remaining fuel and the
-configured fuel limit to the `craft_plugin_wasm` debug log target. These counters describe guest
-execution before the application commits changes or publishes staged files. In the CLI, pass `--debug` to see these counters on stderr.
+After an entry returns valid JSON, the runtime writes the fuel it consumed to the
+`craft_plugin_wasm` debug log target. Fuel is metered only to report what a run used; nothing is
+stopped for using it. These counters describe guest execution before the application commits
+changes or publishes staged files. In the CLI, pass `--debug` to see them on stderr.
 The counter message contains no model data or package paths.
 
 A finished `plugin.run` also reports them in its reply, beside `result` and `messages`:
-`"usage": {"fuel_consumed": 42261, "fuel_limit": 10000000, "host_calls": 3, "host_calls_limit": 256,
-"memory_peak_bytes": 1114112, "memory_limit_bytes": 67108864, "running_ms": 12, "deadline_ms": 5000}`.
+`"usage": {"fuel_consumed": 42261, "host_calls": 3, "memory_peak_bytes": 1114112, "running_ms": 12}`.
 `memory_peak_bytes` is the largest size the guest's memory reached. `running_ms` is the time the
-guest's own code ran, which is what the deadline limits; time inside host calls does not count.
-Each figure stands beside the budget the run had, so an author sees how much headroom a heavy
-input leaves before a run fails. The entry's own `result` is unchanged. A plugin that wants the
-figure during its run calls `get` of `craft:host/limits` (capability `host@0.1`) and reads `fuel-left`.
+guest's own code ran; time inside host calls does not count. The entry's own `result` is unchanged.
+`get` of `craft:host/limits` (capability `host@0.1`) still answers for older plugins: it reports
+`fuel` as `u64::MAX`, `memory-bytes` as 4 GiB, `deadline-ms` as `u64::MAX`, and `fuel-left`.
 
 Plugins install from a `.zip` with `plugin.install` (see [Plugins](plugins.md#installing)).
 Compiled components are kept between sessions in Wasmtime's own compilation cache, in
@@ -377,6 +308,6 @@ No custom `FeatureKind::Plugin` is introduced. The one design-format change is t
 
 The runtime tests use original generated components, not mocks of a successful plugin: host calls,
 two edits grouped into one undo step, measured volume, undo/redo and cold reopen after removing
-the package; guest traps, fuel/memory exhaustion, forbidden calls, stale approval, disabled plugins,
+the package; guest traps, memory exhaustion, forbidden calls, stale approval, disabled plugins,
 and caller path scopes. The desktop tests cover worker scheduling and rejection of stale results.
 The PR records actual validation results; this guide is not a claim that a particular build passed.

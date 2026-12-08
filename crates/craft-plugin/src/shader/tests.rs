@@ -46,10 +46,12 @@ fn a_state_grid_needs_fn_state_and_fn_state_needs_a_grid() {
 }
 
 #[test]
-fn a_state_grid_is_animated_and_sized_within_1024() {
+fn a_state_grid_is_animated_and_of_any_size() {
     validate(&[stateful(64, 64)]).unwrap();
     validate(&[stateful(1024, 1)]).unwrap();
-    for (width, height) in [(0, 64), (64, 0), (1025, 64), (64, 1025)] {
+    // Past the old 1024: the graphics card's own largest texture is checked when it is drawn.
+    validate(&[stateful(4096, 4096)]).unwrap();
+    for (width, height) in [(0, 64), (64, 0)] {
         assert!(validate(&[stateful(width, height)]).is_err(), "{width}x{height}");
     }
     let still = Shader { animated: false, ..stateful(64, 64) };
@@ -142,11 +144,12 @@ fn a_shader_brings_no_entry_points_bindings_or_overrides_of_its_own() {
 }
 
 #[test]
-fn a_shader_without_background_or_over_the_size_limit_is_refused() {
+fn a_shader_without_background_is_refused_and_one_of_any_size_compiles() {
     let none = "fn other(px: ScPixel) -> vec4<f32> { return sc.top; }\n";
     assert!(reason(compile(&background(&[]), none).unwrap_err()).contains("fn background"));
-    let big = format!("{GRADIENT}//{}\n", "x".repeat(MAX_SOURCE_BYTES));
-    assert!(reason(compile(&background(&[]), &big).unwrap_err()).contains("larger than 64 KiB"));
+    // Past the old 64 KiB source limit.
+    let big = format!("{GRADIENT}//{}\n", "x".repeat(256 * 1024));
+    compile(&background(&[]), &big).unwrap();
 }
 
 #[test]
@@ -195,14 +198,15 @@ fn the_manifest_list_checks_ids_files_and_texture_names() {
     picture.textures[0].file = Some("sky.exe".into());
     assert!(validate(&[picture]).is_err());
     assert!(validate(&[background(&["a", "b", "c", "d", "e"])]).is_err());
-    let many: Vec<Shader> = (0..=MAX_SHADERS)
+    // Any number of shaders: past the old 8.
+    let many: Vec<Shader> = (0..50)
         .map(|i| {
             let mut s = background(&[]);
             s.id = format!("s{i}");
             s
         })
         .collect();
-    assert!(validate(&many).is_err());
+    validate(&many).unwrap();
 }
 
 #[test]
@@ -475,17 +479,17 @@ fn with_texture(texture: ShaderTexture) -> Vec<Shader> {
     vec![shader]
 }
 
-/// A texture needs a shipped file, a label the person picks it by, or both; the label is 1..40
-/// printable characters.
+/// A texture needs a shipped file, a label the person picks it by, or both; the label is printable
+/// characters, any number of them.
 #[test]
-fn a_chosen_texture_needs_a_label_or_a_file_and_a_short_label() {
+fn a_chosen_texture_needs_a_label_or_a_file_and_a_printable_label() {
     validate(&with_texture(chosen("picture", None, Some("Picture")))).unwrap();
     validate(&with_texture(chosen("picture", Some("default.png"), Some("Picture")))).unwrap();
     validate(&with_texture(chosen("picture", Some("default.png"), None))).unwrap();
     let neither = validate(&with_texture(chosen("picture", None, None))).unwrap_err();
     assert!(reason(neither).contains("needs a file, a choose label, or both"));
-    let long = "x".repeat(41);
-    assert!(validate(&with_texture(chosen("picture", None, Some(&long)))).is_err());
+    let long = "x".repeat(400);
+    validate(&with_texture(chosen("picture", None, Some(&long)))).unwrap();
     assert!(validate(&with_texture(chosen("picture", None, Some("  ")))).is_err());
     assert!(validate(&with_texture(chosen("picture", None, Some("Bad\tlabel")))).is_err());
     let forty = "x".repeat(40);

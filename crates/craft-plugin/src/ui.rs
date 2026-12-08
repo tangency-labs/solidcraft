@@ -9,25 +9,14 @@ use crate::{Effect, EntryKind, HostError, Result, RuntimeManifest, invalid, plai
 
 #[path = "ui_controls.rs"]
 mod controls;
-pub use controls::{CONTROLS_SINCE, ControlsSpec, MAX_DEPTH as CONTROLS_MAX_DEPTH, event_prop};
+pub use controls::{CONTROLS_SINCE, ControlsSpec, event_prop};
 
 /// 2 adds the `controls` widget: a tree of the app's own UI kit controls.
 pub const UI_VERSION: u32 = 2;
-pub const MAX_PANELS: usize = 8;
-pub const MAX_WIDGETS: usize = 512;
-pub const MAX_PANEL_BYTES: usize = 1024 * 1024;
-/// Layout files have budgets independent of plugin.json.
-pub const MAX_LAYOUT_FILE_BYTES: usize = 256 * 1024;
-pub const MAX_LAYOUT_FILES_BYTES: usize = 1024 * 1024;
-
-pub const MAX_ROWS: usize = 100_000;
-pub const MAX_CHART_SERIES: usize = 8;
-pub const MAX_CHART_POINTS: usize = 20_000;
-/// The longest a workspace's enter or exit hook may run.
-pub const WORKSPACE_HOOK_DEADLINE_MS: u64 = 1_000;
-pub const MAX_WORKSPACES: usize = 2;
-pub const MAX_WORKSPACE_RIBBON_TABS: usize = 6;
-pub const MAX_WORKSPACE_RIBBON_ENTRIES: usize = 60;
+// Panels, widgets, rows, chart points, workspaces, ribbon tabs and panel data have no count or
+// size limit: a plugin declares and sends as much as it needs.
+/// The deepest a table row is drawn indented. A row's `indent` value may be anything; past this
+/// level the app draws it at this depth, so a deep tree stays readable in the panel's width.
 pub const MAX_TABLE_ROW_INDENT: usize = 8;
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
@@ -332,11 +321,7 @@ pub struct UiEvent {
 
 impl UiEvent {
     pub fn validate(&self) -> Result<()> {
-        if !valid_id(&self.panel)
-            || self.path.len() > 1024
-            || self.path.chars().any(char::is_control)
-            || self.row.as_ref().is_some_and(|row| !plain(row, 1024))
-        {
+        if !valid_id(&self.panel) || self.path.chars().any(char::is_control) || self.row.as_ref().is_some_and(|row| !plain(row)) {
             return Err(HostError::InvalidInput {
                 field: "ui.event".into(),
                 reason: "requires a panel id, printable path and optional row id".into(),
@@ -346,47 +331,14 @@ impl UiEvent {
             Some(UiValue::Number(value)) if !value.is_finite() => {
                 Err(HostError::InvalidInput { field: "ui.event.value".into(), reason: "number must be finite".into() })
             }
-            Some(UiValue::Text(text) | UiValue::GeometryRef(text)) if text.len() > MAX_PANEL_BYTES => Err(limit("ui.event.value: at most 1 MiB")),
             _ => Ok(()),
         }
     }
 }
 
-fn limit(name: &str) -> HostError {
-    HostError::LimitExceeded { limit: name.into() }
-}
-fn check_bytes(value: &impl Serialize, name: &str) -> Result<()> {
-    struct Counter {
-        bytes: usize,
-        exceeded: bool,
-    }
-    impl std::io::Write for Counter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.bytes = self.bytes.saturating_add(bytes.len());
-            if self.bytes > MAX_PANEL_BYTES {
-                self.exceeded = true;
-                return Err(std::io::Error::other("UI byte limit"));
-            }
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut counter = Counter { bytes: 0, exceeded: false };
-    let result = serde_json::to_writer(&mut counter, value);
-    if counter.exceeded {
-        return Err(limit(name));
-    }
-    result.map_err(|error| HostError::InvalidInput { field: "ui".into(), reason: error.to_string() })
-}
-
 fn check_path(path: &str) -> Result<()> {
-    if path.len() > 1024 || !path.starts_with('/') || path.split('/').skip(1).any(|part| part.is_empty() || part.chars().any(char::is_control)) {
-        return Err(HostError::InvalidInput {
-            field: "ui.path".into(),
-            reason: "requires a slash path with nonempty printable segments, at most 1024 bytes".into(),
-        });
+    if !path.starts_with('/') || path.split('/').skip(1).any(|part| part.is_empty() || part.chars().any(char::is_control)) {
+        return Err(HostError::InvalidInput { field: "ui.path".into(), reason: "requires a slash path with nonempty printable segments".into() });
     }
     Ok(())
 }
@@ -395,23 +347,15 @@ fn command_entry(runtime: &RuntimeManifest, name: &str) -> bool {
 }
 
 fn validate_ribbon(workspace: &WorkspaceSpec, runtime: &RuntimeManifest) -> Result<()> {
-    let mut count = 0usize;
-    if workspace.ribbon.len() > MAX_WORKSPACE_RIBBON_TABS {
-        return Err(limit("ui.workspace.ribbon: at most 6 tabs and 60 entries"));
-    }
     let mut tabs = BTreeSet::new();
     for tab in &workspace.ribbon {
-        if !plain(&tab.name, 80) || !tabs.insert(&tab.name) || tab.groups.len() > MAX_WORKSPACE_RIBBON_ENTRIES {
-            return Err(invalid("runtime.ui.workspaces.ribbon", "distinct printable tab names and at most 60 groups per tab"));
+        if !plain(&tab.name) || !tabs.insert(&tab.name) {
+            return Err(invalid("runtime.ui.workspaces.ribbon", "distinct printable tab names are required"));
         }
         let mut groups = BTreeSet::new();
         for group in &tab.groups {
-            if !plain(&group.name, 80) || !groups.insert(&group.name) {
+            if !plain(&group.name) || !groups.insert(&group.name) {
                 return Err(invalid("runtime.ui.workspaces.ribbon", "distinct printable group names are required"));
-            }
-            count = count.saturating_add(group.entries.len());
-            if count > MAX_WORKSPACE_RIBBON_ENTRIES {
-                return Err(limit("ui.workspace.ribbon: at most 6 tabs and 60 entries"));
             }
             if group.entries.iter().any(|entry| !command_entry(runtime, entry)) {
                 return Err(invalid("runtime.ui.workspaces.ribbon", "each ribbon entry must name a declared command entry"));
@@ -428,8 +372,8 @@ fn validate_placements(workspace: &WorkspaceSpec, panels: &[PanelSpec]) -> Resul
         return Err(invalid("runtime.ui.workspaces.panels", "at most one placement per dock zone"));
     }
     for (zone, ids) in &workspace.panels {
-        if !zones.insert(zone) || ids.len() > MAX_PANELS {
-            return Err(invalid("runtime.ui.workspaces.panels", "distinct dock zones and at most 8 panels per zone"));
+        if !zones.insert(zone) {
+            return Err(invalid("runtime.ui.workspaces.panels", "distinct dock zones are required"));
         }
         for id in ids {
             if !placed.insert(id) || !panels.iter().any(|panel| panel.id == *id && panel.zones.contains(zone)) {
@@ -438,24 +382,17 @@ fn validate_placements(workspace: &WorkspaceSpec, panels: &[PanelSpec]) -> Resul
         }
     }
     let mut builtin = BTreeSet::new();
-    if workspace.builtin_panels.len() > 32 || workspace.builtin_panels.iter().any(|id| !valid_id(id) || !builtin.insert(id)) {
-        return Err(invalid("runtime.ui.workspaces.builtin_panels", "at most 32 distinct host panel ids"));
+    if workspace.builtin_panels.iter().any(|id| !valid_id(id) || !builtin.insert(id)) {
+        return Err(invalid("runtime.ui.workspaces.builtin_panels", "distinct host panel ids are required"));
     }
     Ok(())
 }
 
 impl Declarations {
     pub fn validate(&self, runtime: &RuntimeManifest) -> Result<()> {
-        check_bytes(self, "ui.declarations: at most 1 MiB")?;
-        if self.panels.len() > MAX_PANELS {
-            return Err(limit("ui.panels: at most 8 panels"));
-        }
-        if self.workspaces.len() > MAX_WORKSPACES {
-            return Err(limit("ui.workspaces: at most 2 workspaces"));
-        }
         let mut ids = BTreeSet::new();
         for panel in &self.panels {
-            if !valid_id(&panel.id) || !ids.insert(&panel.id) || !plain(&panel.title, 240) || panel.zones.is_empty() || panel.zones.len() > 3 {
+            if !valid_id(&panel.id) || !ids.insert(&panel.id) || !plain(&panel.title) || panel.zones.is_empty() || panel.zones.len() > 3 {
                 return Err(invalid("runtime.ui.panels", "distinct panel ids, printable titles and 1..3 dock zones required"));
             }
             if panel.zones.iter().collect::<BTreeSet<_>>().len() != panel.zones.len() {
@@ -476,7 +413,7 @@ impl Declarations {
         }
         ids.clear();
         for workspace in &self.workspaces {
-            if !valid_id(&workspace.id) || !ids.insert(&workspace.id) || !plain(&workspace.name, 80) || !valid_command_name(&workspace.icon) {
+            if !valid_id(&workspace.id) || !ids.insert(&workspace.id) || !plain(&workspace.name) || !valid_command_name(&workspace.icon) {
                 return Err(invalid("runtime.ui.workspaces", "distinct lowercase ids, printable names and icon registry names are required"));
             }
             let kinds: BTreeSet<_> = workspace.applies_to.iter().collect();
@@ -535,23 +472,10 @@ impl Layout {
         }
     }
     pub fn validate(&self, runtime: &RuntimeManifest) -> Result<()> {
-        let widgets = self.nodes.iter().fold(0usize, |total, node| {
-            total.saturating_add(1).saturating_add(match &node.widget {
-                Widget::Toolbar(buttons) => buttons.len(),
-                Widget::Form(form) => form.fields.len(),
-                Widget::Table(table) => table.columns.len(),
-                // serde_json's recursion limit bounds the walk before validation.
-                Widget::Controls(controls) => controls.count().saturating_sub(1),
-                _ => 0,
-            })
-        });
-        if widgets > MAX_WIDGETS {
-            return Err(limit("ui.layout: at most 512 widgets"));
-        }
         if self.nodes.get(self.root as usize).is_none() {
             return Err(invalid("runtime.ui.layout.root", "root must name a node"));
         }
-        // Every edge is checked. A rooted tree bounds rendering to at most 512 visits.
+        // Every edge is checked. A rooted tree visits each node once when rendered.
         let mut indegree = vec![0usize; self.nodes.len()];
         for index in 0..self.nodes.len() {
             self.validate_widget(index, runtime)?;
@@ -599,7 +523,7 @@ impl Layout {
         };
         let optional = |name: &Option<String>| name.as_deref().map_or(Ok(()), entry);
         let button = |button: &ButtonSpec| {
-            if !plain(&button.label, 240) || button.icon.as_ref().is_some_and(|icon| !plain(icon, 80)) {
+            if !plain(&button.label) || button.icon.as_ref().is_some_and(|icon| !plain(icon)) {
                 return Err(invalid("runtime.ui.label", "printable label required"));
             }
             entry(&button.entry)
@@ -607,26 +531,19 @@ impl Layout {
         match self.nodes.get(index).map(|node| &node.widget) {
             Some(Widget::Button(spec)) => button(spec)?,
             Some(Widget::Toolbar(buttons)) => {
-                if buttons.len() > MAX_WIDGETS {
-                    return Err(limit("ui.toolbar"));
-                }
                 for spec in buttons {
                     button(spec)?;
                 }
             }
             Some(Widget::Form(form)) => {
                 check_path(&form.bind)?;
-                if form.fields.len() > MAX_WIDGETS {
-                    return Err(limit("ui.form.fields"));
-                }
                 let mut keys = BTreeSet::new();
                 for field in &form.fields {
-                    if !plain(&field.key, 128)
+                    if !plain(&field.key)
                         || field.key.contains('/')
                         || !keys.insert(&field.key)
-                        || !plain(&field.label, 240)
-                        || field.choices.len() > MAX_WIDGETS
-                        || field.choices.iter().any(|choice| !plain(choice, 240))
+                        || !plain(&field.label)
+                        || field.choices.iter().any(|choice| !plain(choice))
                     {
                         return Err(invalid("runtime.ui.form", "distinct field keys and printable labels required"));
                     }
@@ -643,45 +560,37 @@ impl Layout {
             }
             Some(Widget::Table(table)) => {
                 check_path(&table.bind)?;
-                if !plain(&table.row_id, 128) || table.row_id.contains('/') {
+                if !plain(&table.row_id) || table.row_id.contains('/') {
                     return Err(invalid("runtime.ui.table.row_id", "row id must name a field"));
                 }
                 optional(&table.on_select)?;
                 optional(&table.on_edit)?;
-                if table.columns.len() > MAX_WIDGETS {
-                    return Err(limit("ui.table.columns"));
-                }
                 let mut keys = BTreeSet::new();
                 for column in &table.columns {
-                    if !plain(&column.key, 128)
+                    if !plain(&column.key)
                         || column.key.contains('/')
                         || !keys.insert(&column.key)
-                        || !plain(&column.label, 240)
-                        || column.unit.as_ref().is_some_and(|unit| !plain(unit, 80))
+                        || !plain(&column.label)
+                        || column.unit.as_ref().is_some_and(|unit| !plain(unit))
                     {
                         return Err(invalid("runtime.ui.table.columns", "distinct column keys and printable labels required"));
                     }
                 }
             }
-            Some(Widget::Text(text) | Widget::EmptyState(text)) if text.len() > 4096 || text.chars().any(char::is_control) => {
-                return Err(invalid("runtime.ui.text", "at most 4096 printable bytes"));
+            Some(Widget::Text(text) | Widget::EmptyState(text)) if text.chars().any(char::is_control) => {
+                return Err(invalid("runtime.ui.text", "printable text required"));
             }
             Some(Widget::Progress(path)) => check_path(path)?,
             Some(Widget::Controls(controls)) => controls.validate(runtime)?,
-            Some(Widget::Tabs(tabs)) if tabs.iter().any(|tab| !plain(&tab.label, 240)) => {
+            Some(Widget::Tabs(tabs)) if tabs.iter().any(|tab| !plain(&tab.label)) => {
                 return Err(invalid("runtime.ui.tabs", "printable labels required"));
             }
             Some(Widget::Chart(chart)) => {
-                if chart.series.len() > MAX_CHART_SERIES {
-                    return Err(limit("ui.chart: at most 8 series"));
-                }
                 for series in &chart.series {
                     check_path(&series.x)?;
                     check_path(&series.y)?;
                 }
             }
-            Some(Widget::Group(children)) if children.len() > MAX_WIDGETS => return Err(limit("ui.group")),
-            Some(Widget::Tabs(tabs)) if tabs.len() > MAX_WIDGETS => return Err(limit("ui.tabs")),
             _ => (),
         }
         Ok(())
@@ -710,21 +619,6 @@ impl PanelData {
         self.values.get(path)
     }
     pub fn set_data(&mut self, updates: &[Datum]) -> Result<()> {
-        if updates.len() > MAX_PANEL_BYTES {
-            return Err(limit("ui.data: at most 1 MiB"));
-        }
-        // Bound hostile input before cloning payloads or serializing an unbounded message.
-        let mut incoming = 0usize;
-        for datum in updates {
-            let bytes = match &datum.value {
-                UiValue::Text(text) | UiValue::GeometryRef(text) => text.len(),
-                _ => 24,
-            };
-            incoming = incoming.saturating_add(datum.path.len()).saturating_add(bytes);
-            if incoming > MAX_PANEL_BYTES {
-                return Err(limit("ui.data: at most 1 MiB"));
-            }
-        }
         let mut next = self.pending.as_ref().unwrap_or(&self.values).clone();
         for datum in updates {
             check_path(&datum.path)?;
@@ -732,58 +626,16 @@ impl PanelData {
                 UiValue::Number(value) if !value.is_finite() => {
                     return Err(HostError::InvalidInput { field: datum.path.clone(), reason: "number must be finite".into() });
                 }
-                UiValue::Text(text) | UiValue::GeometryRef(text) if text.len() > MAX_PANEL_BYTES => return Err(limit("ui.data: at most 1 MiB")),
                 _ => (),
             }
             next.insert(datum.path.clone(), datum.value.clone());
         }
-        check_bytes(&next, "ui.data: at most 1 MiB")?;
-        // A slash row is bounded independently of its number of cells. No integer indexing or sparse allocation.
-        let mut rows: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-        for path in next.keys() {
-            if let Some((bind, rest)) = path.strip_prefix('/').and_then(|path| path.split_once('/')) {
-                let row = rest.split('/').next().unwrap_or_default();
-                let set = rows.entry(bind).or_default();
-                set.insert(row);
-                if set.len() > MAX_ROWS {
-                    return Err(limit("ui.rows: at most 100000 rows"));
-                }
-            }
-        }
         self.pending = Some(next);
         Ok(())
     }
-    /// Apply data with the layout's row and chart point limits, all or nothing.
-    pub fn set_data_for(&mut self, layout: &Layout, updates: &[Datum]) -> Result<()> {
-        let mut candidate = self.clone();
-        candidate.set_data(updates)?;
-        let values = candidate.pending.as_ref().unwrap_or(&candidate.values);
-        for node in &layout.nodes {
-            let check_rows = |bind: &str, cap: usize| {
-                let prefix = format!("{}/", bind.trim_end_matches('/'));
-                let rows: BTreeSet<_> =
-                    values.keys().filter_map(|path| path.strip_prefix(&prefix)).filter_map(|rest| rest.split('/').next()).collect();
-                if rows.len() > cap {
-                    Err(limit(if cap == MAX_CHART_POINTS { "ui.chart: at most 20000 points" } else { "ui.rows: at most 100000 rows" }))
-                } else {
-                    Ok(())
-                }
-            };
-            match &node.widget {
-                Widget::Table(table) => check_rows(&table.bind, MAX_ROWS)?,
-                Widget::ItemList(list) => check_rows(&list.bind, MAX_ROWS)?,
-                Widget::ItemTree(tree) => check_rows(&tree.bind, MAX_ROWS)?,
-                Widget::Chart(chart) => {
-                    for series in &chart.series {
-                        check_rows(&series.x, MAX_CHART_POINTS)?;
-                        check_rows(&series.y, MAX_CHART_POINTS)?;
-                    }
-                }
-                _ => (),
-            }
-        }
-        *self = candidate;
-        Ok(())
+    /// Apply data for a panel's layout, all or nothing. Rows and chart points have no limit.
+    pub fn set_data_for(&mut self, _layout: &Layout, updates: &[Datum]) -> Result<()> {
+        self.set_data(updates)
     }
     pub fn clear_data(&mut self) {
         self.pending = Some(BTreeMap::new());
@@ -824,7 +676,6 @@ impl PanelData {
 pub(crate) fn resolve_layout_files(manifest: &mut Value, read: &mut impl FnMut(&str) -> Result<Vec<u8>>) -> Result<Vec<(usize, String)>> {
     let mut resolved = Vec::new();
     let mut files = BTreeMap::<String, Value>::new();
-    let mut total = 0usize;
     let Some(panels) = manifest.pointer_mut("/runtime/ui/panels").and_then(Value::as_array_mut) else { return Ok(resolved) };
     for (index, panel) in panels.iter_mut().enumerate() {
         let Some(layout) = panel.get_mut("layout") else { continue };
@@ -836,20 +687,13 @@ pub(crate) fn resolve_layout_files(manifest: &mut Value, read: &mut impl FnMut(&
         }
         // Use the icon path alphabet and component rules, with a JSON extension.
         let safe = file.strip_suffix(".json").is_some_and(|stem| crate::images::valid_path(&format!("{stem}.svg")));
-        if file.len() > 128 || !safe {
+        if !safe {
             return Err(refuse("must be a relative .json path inside the package, with no . or .. components".into()));
         }
         let value = if let Some(value) = files.get(&file) {
             value.clone()
         } else {
             let bytes = read(&file).map_err(|e| refuse(e.to_string()))?;
-            if bytes.len() > MAX_LAYOUT_FILE_BYTES {
-                return Err(refuse("layout file exceeds 256 KiB".into()));
-            }
-            total += bytes.len();
-            if total > MAX_LAYOUT_FILES_BYTES {
-                return Err(refuse("plugin layout files exceed 1 MiB in total".into()));
-            }
             let value: Value = serde_json::from_slice(&bytes).map_err(|e| refuse(e.to_string()))?;
             // Report a malformed layout against its file, before manifest deserialization.
             serde_json::from_value::<Layout>(value.clone()).map_err(|e| refuse(e.to_string()))?;

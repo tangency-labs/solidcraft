@@ -16,12 +16,10 @@ pub use native::screen::{ScreenSession, thread_stack_bytes as screen_thread_stac
 #[derive(Clone, Copy, Debug)]
 pub struct RuntimeOptions {
     pub stack_bytes: usize,
-    /// How long a long job (an entry with `"job": true`) may run.
-    pub job_deadline_ms: u64,
 }
 impl Default for RuntimeOptions {
     fn default() -> Self {
-        Self { stack_bytes: 512 * 1024, job_deadline_ms: craft_plugin::JOB_DEADLINE_SECONDS * 1000 }
+        Self { stack_bytes: 512 * 1024 }
     }
 }
 
@@ -77,24 +75,18 @@ pub fn run_with_options<H: PluginHost + 'static>(
     }
 }
 
-/// Run one read-only field hook with independent small budgets, capped by approved ceilings.
-pub fn dialog_fields<H: PluginHost + 'static>(
-    host: H,
-    manifest: &Manifest,
-    component: &[u8],
-    entry: &str,
-    values: &Value,
-    ceilings: craft_plugin::HostLimits,
-) -> (H, Result<String>) {
+/// Run one read-only field hook. It has no budget; the host cancels it (`PluginHost::is_cancelled`)
+/// when a newer edit supersedes it or its dialog closes.
+pub fn dialog_fields<H: PluginHost + 'static>(host: H, manifest: &Manifest, component: &[u8], entry: &str, values: &Value) -> (H, Result<String>) {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
-        let ran = native::dialog_fields(host, manifest, component, entry, values, ceilings);
+        let ran = native::dialog_fields(host, manifest, component, entry, values);
         let _ = native::optimize_in_background();
         ran
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
-        let _ = (manifest, component, entry, values, ceilings);
+        let _ = (manifest, component, entry, values);
         (host, Err(craft_plugin::HostError::Trap { reason: "component execution requires a native build".into() }))
     }
 }

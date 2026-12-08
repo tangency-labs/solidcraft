@@ -13,12 +13,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{HostError, Result, invalid, valid_id};
+use crate::{Result, invalid, valid_id};
 
-/// The most themes one plugin declares.
-pub const MAX_THEMES: usize = 8;
-/// The largest theme file, in bytes.
-pub const MAX_THEME_BYTES: usize = 64 * 1024;
 /// The theme file format a plugin's theme must declare.
 pub const FORMAT: &str = "solidcraft-theme/1";
 
@@ -32,11 +28,9 @@ pub struct ThemeDecl {
     pub source: String,
 }
 
-/// Checks a manifest's `themes` list: at most [`MAX_THEMES`], distinct ids, plain `.json` file names.
+/// Checks a manifest's `themes` list: distinct ids, plain `.json` file names. A plugin declares
+/// as many themes as it likes.
 pub fn validate(themes: &[ThemeDecl]) -> Result<()> {
-    if themes.len() > MAX_THEMES {
-        return Err(invalid("themes", format!("at most {MAX_THEMES} themes")));
-    }
     let mut ids = BTreeSet::new();
     for theme in themes {
         if !valid_id(&theme.id) || !ids.insert(&theme.id) {
@@ -49,13 +43,10 @@ pub fn validate(themes: &[ThemeDecl]) -> Result<()> {
     Ok(())
 }
 
-/// Checks one theme file the package holds: at most [`MAX_THEME_BYTES`], a JSON object in the
-/// theme format with a name. The host's reader checks the rest when it lists the theme.
+/// Checks one theme file the package holds, whatever its size: a JSON object in the theme format
+/// with a name. The host's reader checks the rest when it lists the theme.
 pub fn check_file(id: &str, bytes: &[u8]) -> Result<()> {
     let field = format!("themes.{id}");
-    if bytes.len() > MAX_THEME_BYTES {
-        return Err(HostError::LimitExceeded { limit: format!("{field} is larger than 64 KiB") });
-    }
     let value: Value = serde_json::from_slice(bytes).map_err(|error| invalid(&field, format!("not JSON: {error}")))?;
     if !value.is_object() || value.get("format").and_then(Value::as_str) != Some(FORMAT) {
         return Err(invalid(&field, format!("not a theme file: `format` must be \"{FORMAT}\"")));
@@ -68,7 +59,7 @@ pub fn check_file(id: &str, bytes: &[u8]) -> Result<()> {
 
 fn plain_json_name(name: &str) -> bool {
     let Some((stem, "json")) = name.rsplit_once('.') else { return false };
-    (1..=64).contains(&stem.len())
+    !stem.is_empty()
         && stem.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_'))
         && !stem.starts_with(['-', '_'])
 }

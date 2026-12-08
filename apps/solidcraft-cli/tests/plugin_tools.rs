@@ -435,7 +435,7 @@ fn a_cases_grants_and_fixtures_stay_inside_its_tests_and_scratch_folders() {
 }
 
 #[test]
-fn plugin_test_approves_requested_fuel_by_default_and_accepts_explicit_fuel_grants() {
+fn plugin_test_runs_any_fuel_request_and_accepts_old_fuel_grants() {
     let scratch = Scratch::new();
     let fuel = 10_000_000_000_000_u64;
     let mut manifest = command_manifest();

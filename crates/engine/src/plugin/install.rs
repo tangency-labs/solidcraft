@@ -8,12 +8,11 @@ use solidcraft_io::safe_zip;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 
-/// The largest `.zip` read, and the most it may unpack to: room for an importer's component (up
-/// to 64 MiB) beside its manifest. A command plugin's component stays within 16 MiB (checked
-/// once the manifest says which it is).
-pub const MAX_ZIP_BYTES: usize = 80 << 20;
-pub const LIMITS: safe_zip::Limits =
-    safe_zip::Limits { max_entries: 256, max_entry_bytes: craft_plugin::MAX_IMPORTER_COMPONENT_BYTES as u64, max_total_bytes: MAX_ZIP_BYTES as u64 };
+/// A plugin `.zip` has no size or entry limit: it holds as many files, as large, as the plugin
+/// needs. An entry is never inflated past the size its archive states, and that memory is reserved
+/// fallibly first, so an archive the computer cannot hold is refused rather than aborting the app;
+/// a disk that fills while unpacking is an error and the half-unpacked folder is removed.
+pub const LIMITS: safe_zip::Limits = safe_zip::Limits { max_entries: usize::MAX, max_entry_bytes: u64::MAX, max_total_bytes: u64::MAX };
 
 /// Whether this build installs plugins from an address (`plugin.install` with `url`): false in the
 /// Mac App Store build (the `mas` feature, issue #26091), where App Review guideline 2.5.2 bars
@@ -76,9 +75,6 @@ impl Unpacked {
         let Some(runtime) = &self.manifest.runtime else { return Vec::new() };
         craft_plugin::swatches::check(&runtime.entries, |path| {
             let file = self.files.iter().find(|file| file.path == path).ok_or_else(|| "not found in the package".to_string())?;
-            if file.bytes.len() > craft_plugin::swatches::IMAGE_MAX_BYTES {
-                return Err(format!("file is larger than {} KiB", craft_plugin::swatches::IMAGE_MAX_BYTES / 1024));
-            }
             Ok(file.bytes.clone())
         })
         .warnings
@@ -143,16 +139,6 @@ pub fn from_files(files: Vec<safe_zip::File>, archive: String) -> Result<Unpacke
         crate::EngineError::Plugin(e) => InstallError::Manifest(e),
         e => InstallError::Manifest(HostError::InvalidManifest { field: "manifest".into(), reason: e.to_string() }),
     })?;
-    // An install may ask for approval above the user's default, never above this hard ceiling.
-    if let Some(runtime) = &manifest.runtime
-        && runtime.limits.fuel > craft_plugin::MAX_APPROVED_FUEL
-    {
-        return Err(InstallError::Manifest(HostError::OverCeiling {
-            limit: "fuel".into(),
-            requested: runtime.limits.fuel,
-            allowed: craft_plugin::MAX_APPROVED_FUEL,
-        }));
-    }
     if let Some(runtime) = &manifest.runtime
         && !files.iter().any(|f| f.path == runtime.module)
     {
@@ -160,31 +146,10 @@ pub fn from_files(files: Vec<safe_zip::File>, archive: String) -> Result<Unpacke
         let module = runtime.module.clone();
         return Err(if source { InstallError::SourceOnly(module) } else { InstallError::MissingModule(module) });
     }
-    // Removal walks every file and folder up to a fixed count, so an install must not create more.
-    let mut folders = std::collections::BTreeSet::new();
-    for file in &files {
-        let mut path = file.path.as_str();
-        while let Some((parent, _)) = path.rsplit_once('/') {
-            folders.insert(parent);
-            path = parent;
-        }
-    }
-    if files.len() + folders.len() > super::MAX_FILES {
-        return Err(InstallError::Manifest(HostError::LimitExceeded { limit: "a plugin folder holds at most 1024 files and folders".into() }));
-    }
     check_themes(&manifest, &files)?;
-    // Every file but the plugin's component stays within a command component's budget.
-    let component_path = manifest.runtime.as_ref().map(|r| r.module.as_str());
-    if files.iter().any(|f| Some(f.path.as_str()) != component_path && f.bytes.len() > craft_plugin::MAX_COMPONENT_BYTES) {
-        return Err(InstallError::Manifest(HostError::LimitExceeded { limit: "a plugin file other than its component is over 16 MiB".into() }));
-    }
     check_shaders(&manifest, &files)?;
     let component = if let Some(runtime) = &manifest.runtime {
         let module = files.iter().find(|f| f.path == runtime.module).ok_or_else(|| InstallError::MissingModule(runtime.module.clone()))?;
-        if module.bytes.len() > runtime.max_component_bytes() {
-            let mib = runtime.max_component_bytes() >> 20;
-            return Err(InstallError::Manifest(HostError::LimitExceeded { limit: format!("component size: {} is over {mib} MiB", runtime.module) }));
-        }
         module.bytes.as_slice()
     } else {
         &[]
@@ -208,10 +173,7 @@ fn check_shaders(manifest: &Manifest, files: &[safe_zip::File]) -> Result<(), In
         for texture in &shader.textures {
             // A texture the person chooses may ship no file at all.
             let Some(name) = &texture.file else { continue };
-            let picture = file(name).ok_or_else(|| InstallError::MissingModule(name.clone()))?;
-            if picture.bytes.len() > craft_plugin::shader::MAX_TEXTURE_BYTES {
-                return Err(InstallError::Manifest(HostError::LimitExceeded { limit: format!("{name} is over 16 MiB") }));
-            }
+            file(name).ok_or_else(|| InstallError::MissingModule(name.clone()))?;
         }
     }
     Ok(())
@@ -244,10 +206,6 @@ pub fn with_repository(mut plugin: Unpacked, repository: &str) -> Result<Unpacke
     let fields = manifest.as_object_mut().ok_or(InstallError::MissingManifest)?;
     fields.insert("updates".into(), serde_json::json!({"github": repository}));
     file.bytes = serde_json::to_vec(&manifest).map_err(|e| InstallError::Io(e.to_string()))?;
-    let total = plugin.files.iter().try_fold(0usize, |total, file| total.checked_add(file.bytes.len()));
-    if total.is_none_or(|total| total > MAX_ZIP_BYTES) {
-        return Err(InstallError::Manifest(HostError::LimitExceeded { limit: "the plugin files exceed 80 MiB".into() }));
-    }
     from_files(plugin.files, plugin.archive)
 }
 
@@ -258,7 +216,7 @@ pub fn installed(plugins: &Path, id: &str) -> Option<(String, String)> {
     if !folder.exists() {
         return None;
     }
-    let text = std::fs::read(folder.join("plugin.json")).ok().filter(|t| t.len() <= super::MAX_MANIFEST_BYTES);
+    let text = craft_plugin::read_file_all(&folder.join("plugin.json")).ok();
     Some(match text.and_then(|t| super::parse_package_manifest(&t, id, &folder).ok()) {
         Some(m) => (m.name, m.version),
         None => (id.to_string(), String::new()),

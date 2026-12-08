@@ -1803,7 +1803,6 @@ pub struct PrefsWindow {
     font_filter: String,
     /// Search text on the Plugins page.
     pub(crate) plugin_query: String,
-    pub(crate) plugin_limit_inputs: Option<crate::plugins::LimitInputs>,
     pub(crate) plugin_job: Option<crate::plugins::PackageJob>,
     /// Counts changes to the stored plugin grants made through preferences, so a package job can tell
     /// that a decision was written while it ran, even one that leaves the value as it was.
@@ -1936,9 +1935,6 @@ fn set_theme_follow(app: &mut SolveApp, value: &serde_json::Value, available: bo
 
 /// Open the dialog at a page.
 pub fn open_at(app: &mut SolveApp, page: usize) {
-    if !app.prefs_window.shell.open {
-        app.prefs_window.plugin_limit_inputs = None;
-    }
     app.prefs_window.shell.open_at(page, PAGES.len());
 }
 
@@ -2337,9 +2333,6 @@ fn defaults(app: &mut SolveApp, page: usize) {
     // A setting the organization's policy sets keeps its value, and the person's own choice stays
     // kept for when the policy goes.
     crate::policy::enforce_after_reset(app);
-    if page == PAGE_PLUGINS {
-        app.prefs_window.plugin_limit_inputs = None;
-    }
     crate::plugins::sync_policy(app);
     sync_surface_analysis(app);
     crate::render_workspace::apply_memory_policy(app);
@@ -3106,7 +3099,7 @@ impl prefs_window::Host for SolveApp {
         Snapshot::take(self)
     }
     fn matches(&self, snapshot: &Snapshot) -> bool {
-        snapshot.matches(self) && !crate::plugins::resource_pending(self)
+        snapshot.matches(self)
     }
     /// The panel layout goes back first, through the same transaction as its commands; only when
     /// that succeeds do the other settings.
@@ -3121,9 +3114,6 @@ impl prefs_window::Host for SolveApp {
             up_axis_changed(self);
         }
         Ok(())
-    }
-    fn confirm(&mut self) -> Result<(), String> {
-        crate::plugins::commit_resource_inputs(self).inspect_err(|error| self.set_status(error.clone(), true))
     }
     fn keys_captured(&self) -> bool {
         crate::keymap::capturing(self)
@@ -3140,7 +3130,6 @@ impl prefs_window::Host for SolveApp {
         }
     }
     fn closed(&mut self) {
-        self.prefs_window.plugin_limit_inputs = None;
         self.prefs_window.plugin_remove = None;
         self.prefs_window.panel_restore_details = false;
         self.prefs_window.panel_popup_reset = true;
@@ -4746,23 +4735,10 @@ pub(crate) fn migrate_gruvbox(p: &mut Prefs) {
     }
 }
 
-/// Drop plugin ids this page would not show, and keep at most [`crate::plugins::MAX_DISABLED`],
-/// so a hand-edited preferences file cannot carry a huge or nonsense list. `set` still refuses
-/// those instead of dropping them.
+/// Drop plugin ids this page would not show, so a hand-edited preferences file cannot carry a
+/// nonsense list; there is no limit on how many plugins it names. `set` still refuses those
+/// instead of dropping them.
 fn limit_disabled_plugins(mut p: Prefs) -> Prefs {
-    let defaults = solidcraft_engine::plugin::HostLimits::default();
-    if p.plugin_max_deadline_ms == 0 {
-        p.plugin_max_deadline_ms = defaults.max_deadline_ms;
-    }
-    if p.plugin_max_host_calls == 0 {
-        p.plugin_max_host_calls = defaults.max_host_calls;
-    }
-    if p.plugin_max_fuel == 0 {
-        p.plugin_max_fuel = defaults.max_fuel;
-    }
-    if !(1..=solidcraft_engine::plugin::MAX_MEMORY_MIB).contains(&p.plugin_max_memory_mib) {
-        p.plugin_max_memory_mib = defaults.max_memory_mib;
-    }
     // The file size limits, likewise, are brought into range (#4086).
     let limits = file_limits(&p);
     let mb = solidcraft_engine::io::limits::MB;
@@ -4774,24 +4750,16 @@ fn limit_disabled_plugins(mut p: Prefs) -> Prefs {
     }
     p.plugin_importer_options.retain(|id, entries| {
         entries.retain(|name, memory| crate::plugin_menu::valid_saved_options(name, &memory.values));
-        crate::plugins::valid_id(id) && entries.len() <= crate::plugins::MAX_DISABLED
+        crate::plugins::valid_id(id)
     });
-    p.plugin_importer_options = p.plugin_importer_options.into_iter().take(crate::plugins::MAX_DISABLED).collect();
     p.plugin_grants.retain(|id, grants| crate::plugins::valid_id(id) && crate::plugins::valid_grants(grants));
-    p.plugin_grants = p.plugin_grants.into_iter().take(crate::plugins::MAX_DISABLED).collect();
     for grants in p.plugin_grants.values_mut() {
         grants.folders.sort_by(|a, b| a.name.cmp(&b.name));
     }
-    // Each installed shader has at most four sliders; a hand-edited file keeps a bounded few.
-    p.shader_settings.retain(|key, value| key.len() <= 200 && value.is_finite());
-    p.shader_settings = std::mem::take(&mut p.shader_settings).into_iter().take(crate::plugins::MAX_DISABLED * 4).collect();
+    p.shader_settings.retain(|_, value| value.is_finite());
     p.disabled_plugins.retain(|id| crate::plugins::valid_id(id));
-    if p.disabled_plugins.len() > crate::plugins::MAX_DISABLED {
-        p.disabled_plugins = p.disabled_plugins.into_iter().take(crate::plugins::MAX_DISABLED).collect();
-    }
     #[cfg(not(target_arch = "wasm32"))]
     p.background_shader_pictures.retain(|key, path| crate::plugin_shaders::valid_picture(key, path));
-    p.background_shader_pictures = p.background_shader_pictures.into_iter().take(crate::plugins::MAX_PICTURES).collect();
     p
 }
 
@@ -5027,9 +4995,6 @@ fn prepare_preferences(
         return Err(format!("`mass_unit` must be one of {}", mass_units().join(", ")));
     }
     let new = migrate(new);
-    crate::plugins::host_limits(&new)
-        .validate()
-        .map_err(|e| format!("plugin_max_fuel / plugin_max_memory_mib / plugin_max_host_calls / plugin_max_deadline_ms: {e}"))?;
     if !UNITS.contains(&new.default_units.as_str()) {
         return Err(format!("units must be one of {}", UNITS.join(", ")));
     }
@@ -5073,19 +5038,13 @@ fn prepare_preferences(
     if new.ui_font != app.preferences.ui_font && !new.ui_font.trim().is_empty() && crate::fonts::ui_font(&new.ui_font).is_none() {
         return Err(format!("`ui_font`: `{}` is not an installed font family or a readable font file", new.ui_font.trim()));
     }
-    if new.plugin_importer_options.len() > crate::plugins::MAX_DISABLED
-        || new.plugin_importer_options.iter().any(|(id, entries)| {
-            !crate::plugins::valid_id(id)
-                || entries.len() > crate::plugins::MAX_DISABLED
-                || entries.iter().any(|(name, memory)| !crate::plugin_menu::valid_saved_options(name, &memory.values))
-        })
-    {
-        return Err("`plugin_importer_options` needs bounded plugin ids, entry names and option objects".into());
+    if new.plugin_importer_options.iter().any(|(id, entries)| {
+        !crate::plugins::valid_id(id) || entries.iter().any(|(name, memory)| !crate::plugin_menu::valid_saved_options(name, &memory.values))
+    }) {
+        return Err("`plugin_importer_options` needs plugin ids, entry names and option objects".into());
     }
-    if new.plugin_grants.len() > crate::plugins::MAX_DISABLED
-        || new.plugin_grants.iter().any(|(id, grants)| !crate::plugins::valid_id(id) || !crate::plugins::valid_grants(grants))
-    {
-        return Err("`plugin_grants` must contain at most 256 valid plugin ids and bounded approved groups and folders".into());
+    if new.plugin_grants.iter().any(|(id, grants)| !crate::plugins::valid_id(id) || !crate::plugins::valid_grants(grants)) {
+        return Err("`plugin_grants` must contain valid plugin ids and approved groups and folders".into());
     }
     // A scoped caller may not hand a plugin a folder outside its own scope: a later run without that
     // scope would receive the stored authority.
@@ -5095,16 +5054,12 @@ fn prepare_preferences(
             solidcraft_engine::io::vfs::check(&grant.folder.to_string_lossy()).map_err(|e| format!("`plugin_grants` folder for `{id}`: {e}"))?;
         }
     }
-    if new.disabled_plugins.len() > crate::plugins::MAX_DISABLED || new.disabled_plugins.iter().any(|id| !crate::plugins::valid_id(id)) {
-        return Err(format!("`disabled_plugins` must be at most {} ids of lowercase letters, digits and hyphens", crate::plugins::MAX_DISABLED));
+    if new.disabled_plugins.iter().any(|id| !crate::plugins::valid_id(id)) {
+        return Err("`disabled_plugins` must be ids of lowercase letters, digits and hyphens".into());
     }
     #[cfg(not(target_arch = "wasm32"))]
     if !crate::plugin_shaders::valid_pictures(&new.background_shader_pictures) {
-        return Err(format!(
-            "`background_shader_pictures` maps `plugin/shader/<texture name>` to absolute picture paths: at most {} entries, paths of at most {} characters",
-            crate::plugins::MAX_PICTURES,
-            crate::plugins::MAX_PICTURE_PATH
-        ));
+        return Err("`background_shader_pictures` maps `plugin/shader/<texture name>` to absolute picture paths".into());
     }
     // A scoped caller may not point a background at a file outside its own scope, as with grants.
     for (key, path) in &new.background_shader_pictures {

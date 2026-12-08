@@ -255,9 +255,7 @@ fn parse_condition(
     if let Some(fact) = object.get("file") {
         let fact = fact.as_str().ok_or_else(|| invalid(path, "file needs a fact name"))?;
         let property = match fact {
-            "name" => serde_json::json!({"type":"string","maxLength":255}),
-            "extension" => serde_json::json!({"type":"string","maxLength":32}),
-            "format" => serde_json::json!({"type":"string","maxLength":161}),
+            "name" | "extension" | "format" => serde_json::json!({"type":"string"}),
             "size" => serde_json::json!({"type":"integer","minimum":0}),
             _ => return Err(invalid(path, "file fact is name, extension, size or format")),
         };

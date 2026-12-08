@@ -33,7 +33,7 @@ pub type Importer = FormatSlot;
 pub(super) fn read_manifest(folder: &str) -> Result<Manifest> {
     let dir = Path::new(folder);
     let id = dir.file_name().and_then(|s| s.to_str()).ok_or_else(|| error("package needs an id folder"))?;
-    let bytes = solidcraft_io::vfs::read(&dir.join("plugin.json").to_string_lossy(), MAX_MANIFEST_BYTES).map_err(|e| error(e.to_string()))?;
+    let bytes = solidcraft_io::vfs::read(&dir.join("plugin.json").to_string_lossy(), usize::MAX).map_err(|e| error(e.to_string()))?;
     parse_package_manifest(&bytes, id, dir)
 }
 
@@ -45,7 +45,7 @@ pub(super) fn package_folders(session: &Session) -> BTreeMap<String, String> {
     if let Some(root) = session.plugin_state.plugins_dir()
         && let Ok(entries) = std::fs::read_dir(root)
     {
-        for entry in entries.flatten().take(1024) {
+        for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if valid_id(&name) && entry.file_type().is_ok_and(|t| t.is_dir()) {
                 folders.entry(name).or_insert_with(|| entry.path().to_string_lossy().into_owned());
@@ -156,8 +156,6 @@ pub(super) fn checked_package(session: &mut Session, slot: &FormatSlot) -> Resul
         }
         .into());
     }
-    let runtime = package.manifest.runtime.as_ref().ok_or_else(|| error("no executable runtime"))?;
-    host_limits_for(session, &package.manifest.id, &package.approval).check_importer(&runtime.limits)?;
     Ok(package)
 }
 
@@ -194,13 +192,7 @@ pub fn describe(session: &Session) -> Vec<ImporterInfo> {
 pub fn import_file(session: &mut Session, importer: &Importer, path: &str, options: &Value) -> Result<ImportedDesign> {
     let consent = session.plugin_state.user.dialog_folders.take();
     let file = Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.into());
-    let requested_limits = super::messages::format_limits(session, &importer.folder);
-    convert(session, importer, path, options, consent.as_ref()).map_err(super::messages::named_with_limits(
-        &importer.name,
-        Some(&file),
-        false,
-        requested_limits,
-    ))
+    convert(session, importer, path, options, consent.as_ref()).map_err(super::messages::named(&importer.name, Some(&file), false))
 }
 
 /// All callers receive schema defaults for omitted options. User preferences belong to the
@@ -273,7 +265,6 @@ fn run_importer<R>(
         let request = craft_plugin_wasm::ImportRequest { path: PathBuf::from(path), input_folder };
         let user_storage = package.manifest.granted_capabilities().iter().any(|c| c.starts_with("user-storage@"));
         let mut scratch = Session::default();
-        scratch.plugin_state.follow_time_limit_clock(&session.plugin_state);
         scratch.plugin_state.user.user_settings_dir = session.plugin_state.user_settings_dir();
         let prompt = session.plugin_state.user.import_prompt.take();
         if runtime.permissions.input_folder
@@ -375,9 +366,11 @@ pub struct ImportedBytes {
 pub fn import_design_bytes(session: &mut Session, importer: &Importer, path: &str, options: &Value) -> Result<ImportedBytes> {
     let consent = session.plugin_state.user.dialog_folders.take();
     let file = Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.into());
-    let requested_limits = super::messages::format_limits(session, &importer.folder);
-    let (imported, version, ()) = run_importer(session, importer, path, options, consent.as_ref(), |_, _| Ok(()))
-        .map_err(super::messages::named_with_limits(&importer.name, Some(&file), false, requested_limits))?;
+    let (imported, version, ()) = run_importer(session, importer, path, options, consent.as_ref(), |_, _| Ok(())).map_err(super::messages::named(
+        &importer.name,
+        Some(&file),
+        false,
+    ))?;
     #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
     let notes = {
         let report = &imported.report;
@@ -448,14 +441,8 @@ pub fn file_facts(path: &str, format: &str, generation: u64) -> Result<dialog::F
     let path_ref = Path::new(path);
     let name = path_ref.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let extension = path_ref.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    if name.is_empty()
-        || name.len() > 255
-        || name.starts_with('.')
-        || name.chars().any(char::is_control)
-        || extension.len() > 32
-        || format.len() > 161
-    {
-        return Err(HostError::InvalidInput { field: "path".into(), reason: "choose a named, visible file with a bounded extension".into() }.into());
+    if name.is_empty() || name.starts_with('.') || name.chars().any(char::is_control) {
+        return Err(HostError::InvalidInput { field: "path".into(), reason: "choose a named, visible file".into() }.into());
     }
     #[cfg(not(target_arch = "wasm32"))]
     if !std::fs::symlink_metadata(path).map_err(|e| error(e.to_string()))?.is_file() {
@@ -496,7 +483,6 @@ pub fn import_dialog(
         return Err(HostError::PermissionDenied { permission: "stored plugin grants need re-approval for this package".into() }.into());
     }
     let runtime = package.manifest.runtime.as_ref().filter(|r| r.is_importer()).ok_or_else(|| error("not an importer"))?;
-    host_limits_for(session, &package.manifest.id, approval).check_importer(&runtime.limits)?;
     let entry = runtime.entries.iter().find(|e| e.name == entry).ok_or_else(|| error("unknown importer entry"))?;
     let file = file_facts(path, &format!("{}.{}", package.manifest.id, entry.name), generation)?;
     let schema = conditions::bind_file_conditions(&entry.input_schema, Some(&file))?;
@@ -504,13 +490,12 @@ pub fn import_dialog(
     if !hook {
         return Ok(ImportDialog { file, schema, hook });
     }
-    if !values.is_object() || values.to_string().len() > dialog::MAX_UPDATE_BYTES {
-        return Err(HostError::InvalidInput { field: "dialog.values".into(), reason: "requires an object of at most 64 KiB".into() }.into());
+    if !values.is_object() {
+        return Err(HostError::InvalidInput { field: "dialog.values".into(), reason: "requires an object".into() }.into());
     }
     #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let mut scratch = Session::default();
-        scratch.plugin_state.follow_time_limit_clock(&session.plugin_state);
         scratch.plugin_state.user.user_settings_dir = session.plugin_state.user_settings_dir();
         scratch.plugin_state.user.user_storage_caller =
             package.manifest.granted_capabilities().iter().any(|c| c.starts_with("user-storage@")).then(|| package.manifest.id.clone());
@@ -532,13 +517,18 @@ pub fn import_dialog(
         };
         let request = craft_plugin_wasm::ImportRequest { path: PathBuf::from(path), input_folder: false };
         let context = json!({"values":values,"file":file});
-        let stack = runtime.limits.stack_kib.map_or(512 * 1024, |kib| kib as usize * 1024).saturating_add(8 << 20);
+        let stack = runtime.limits.stack_kib.map_or(512 * 1024, |kib| (kib as usize).saturating_mul(1024)).saturating_add(8 << 20);
+        // The hook has no time limit: the caller's Cancel (its progress, which drops a hook a newer
+        // edit or a closed dialog no longer wants) reaches it on its own thread.
+        let watched = solidcraft_doc::progress::current();
         let update = std::thread::scope(|scope| {
             std::thread::Builder::new()
                 .name("plugin-dialog".into())
                 .stack_size(stack)
                 .spawn_scoped(scope, || {
-                    craft_plugin_wasm::update_fields(host, &package.manifest, &package.component, &entry.name, &context, &request).1
+                    solidcraft_doc::progress::watch_nested(watched, || {
+                        craft_plugin_wasm::update_fields(host, &package.manifest, &package.component, &entry.name, &context, &request).1
+                    })
                 })
                 .map_err(|e| HostError::Trap { reason: format!("could not start the dialog hook: {e}") })?
                 .join()

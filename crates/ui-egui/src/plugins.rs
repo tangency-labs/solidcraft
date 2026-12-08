@@ -70,14 +70,6 @@ pub(crate) fn runs_plugin_code(session: &solidcraft_engine::Session, method: &st
     }
 }
 
-/// How many turned-off ids a preferences file may name.
-pub const MAX_DISABLED: usize = 256;
-/// The most chosen background pictures kept in the preferences, and the longest path of one.
-pub const MAX_PICTURES: usize = 64;
-pub const MAX_PICTURE_PATH: usize = 1024;
-/// `plugin.json` larger than this is refused.
-const MAX_MANIFEST_BYTES: u64 = solidcraft_engine::plugin::MAX_MANIFEST_BYTES as u64;
-
 /// One installed plugin, as its manifest describes it.
 #[derive(Clone, Debug)]
 pub struct Plugin {
@@ -249,8 +241,8 @@ fn read_package_listed(dir: &Path, folder: &str) -> Result<(solidcraft_engine::p
 fn read_plugin(dir: &Path, folder: &str) -> Result<(Plugin, bool), String> {
     let path = dir.join("plugin.json");
     let meta = std::fs::symlink_metadata(&path).map_err(|_| "no plugin.json".to_string())?;
-    if !meta.is_file() || meta.len() > MAX_MANIFEST_BYTES {
-        return Err("plugin.json is missing or larger than 128 KiB".into());
+    if !meta.is_file() {
+        return Err("plugin.json is missing".into());
     }
     let (parsed, approval) = read_package_listed(dir, folder)?;
     let of = |kind: solidcraft_engine::plugin::shader::ShaderKind| -> Vec<(String, String)> {
@@ -346,7 +338,6 @@ fn scan_packages(dir: &Path) -> (Vec<(Plugin, bool)>, Vec<Skipped>) {
     let mut folders: Vec<_> = entries
         .flatten()
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()) && !entry.file_name().to_string_lossy().starts_with('.'))
-        .take(1024)
         .collect();
     folders.sort_by_key(|entry| entry.path());
     for entry in folders {
@@ -412,33 +403,6 @@ pub(crate) fn inventory<'a>(dir: Option<&Path>, inspected: impl Iterator<Item = 
     (plugins, skipped)
 }
 
-/// Exact integer controls retain all u64 ceilings, without a float slider conversion.
-pub(crate) struct LimitInputs {
-    applied: solidcraft_engine::plugin::HostLimits,
-    fuel: String,
-    memory: String,
-    host_calls: String,
-    deadline_ms: String,
-}
-impl From<solidcraft_engine::plugin::HostLimits> for LimitInputs {
-    fn from(applied: solidcraft_engine::plugin::HostLimits) -> Self {
-        Self {
-            fuel: applied.max_fuel.to_string(),
-            memory: applied.max_memory_mib.to_string(),
-            host_calls: applied.max_host_calls.to_string(),
-            deadline_ms: applied.max_deadline_ms.to_string(),
-            applied,
-        }
-    }
-}
-pub(crate) fn host_limits(p: &crate::prefs::Prefs) -> solidcraft_engine::plugin::HostLimits {
-    solidcraft_engine::plugin::HostLimits {
-        max_fuel: p.plugin_max_fuel,
-        max_memory_mib: p.plugin_max_memory_mib,
-        max_host_calls: p.plugin_max_host_calls,
-        max_deadline_ms: p.plugin_max_deadline_ms,
-    }
-}
 pub(crate) fn sync_policy(app: &mut SolveApp) {
     app.session.plugin_state.http = app
         .services
@@ -452,8 +416,8 @@ pub(crate) fn sync_policy(app: &mut SolveApp) {
     }
     apply_policy(&mut app.session, &app.preferences);
 }
-/// Give `session` the plugin policy the preferences hold: the plugins turned off, the resource
-/// ceilings and the approvals. Unlike [`sync_policy`], it reads and writes no grant store.
+/// Give `session` the plugin policy the preferences hold: the plugins turned off and the
+/// approvals. Unlike [`sync_policy`], it reads and writes no grant store.
 ///
 /// It runs every frame, and on most frames the session already holds all of it: each copy is made
 /// only when it would change something. Ids compare byte for byte; grants too ([`same_grants`]).
@@ -463,7 +427,6 @@ pub(crate) fn apply_policy(session: &mut solidcraft_engine::Session, preferences
         policy_tests::count(preferences.disabled_plugins.len());
         session.disabled_plugins.clone_from(&preferences.disabled_plugins);
     }
-    session.plugin_limits = host_limits(preferences);
     if !same_grants(&session.plugin_state.grants, &preferences.plugin_grants) {
         #[cfg(test)]
         policy_tests::count(preferences.plugin_grants.len());
@@ -741,10 +704,7 @@ fn tick_at(app: &mut SolveApp, ctx: &egui::Context, wait: bool, now: web_time::I
             };
             if undecided {
                 if let Some(grants) = state.grants.get(id) {
-                    // A record added meanwhile may have filled the map: keep what is stored.
-                    if app.session.plugin_state.grants.contains_key(id) || app.session.plugin_state.grants.len() < MAX_DISABLED {
-                        app.session.plugin_state.grants.insert(id.into(), grants.clone());
-                    }
+                    app.session.plugin_state.grants.insert(id.into(), grants.clone());
                 } else {
                     app.session.plugin_state.grants.remove(id);
                 }
@@ -857,65 +817,6 @@ fn remove_confirmation(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
-fn parsed_limits(input: &LimitInputs) -> Option<solidcraft_engine::plugin::HostLimits> {
-    let limits = solidcraft_engine::plugin::HostLimits {
-        max_fuel: input.fuel.trim().parse().ok()?,
-        max_memory_mib: input.memory.trim().parse().ok()?,
-        max_host_calls: input.host_calls.trim().parse().ok()?,
-        max_deadline_ms: input.deadline_ms.trim().parse().ok()?,
-    };
-    limits.validate().ok()?;
-    Some(limits)
-}
-pub(crate) fn resource_pending(app: &SolveApp) -> bool {
-    let current = host_limits(&app.preferences);
-    app.prefs_window.plugin_limit_inputs.as_ref().is_some_and(|input| {
-        input.applied == current
-            && (input.fuel != current.max_fuel.to_string()
-                || input.memory != current.max_memory_mib.to_string()
-                || input.host_calls != current.max_host_calls.to_string()
-                || input.deadline_ms != current.max_deadline_ms.to_string())
-    })
-}
-/// Enter, Apply and OK commit all exact integers together. An incomplete edit cannot save a prefix.
-pub(crate) fn commit_resource_inputs(app: &mut SolveApp) -> Result<(), String> {
-    let Some(input) = app.prefs_window.plugin_limit_inputs.take() else { return Ok(()) };
-    // A control client has already changed the preferences: never overwrite that newer policy.
-    if input.applied != host_limits(&app.preferences) {
-        return Ok(());
-    }
-    let Some(limits) = parsed_limits(&input) else {
-        app.prefs_window.plugin_limit_inputs = Some(input);
-        return Err(tr!(app, "prefs.plugin_resource_limits_invalid").to_string());
-    };
-    app.preferences.plugin_max_fuel = limits.max_fuel;
-    app.preferences.plugin_max_memory_mib = limits.max_memory_mib;
-    app.preferences.plugin_max_host_calls = limits.max_host_calls;
-    app.preferences.plugin_max_deadline_ms = limits.max_deadline_ms;
-    app.prefs_window.plugin_limit_inputs = Some(limits.into());
-    sync_policy(app);
-    Ok(())
-}
-fn resource_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let current = host_limits(&app.preferences);
-    let mut input = app.prefs_window.plugin_limit_inputs.take().filter(|v| v.applied == current).unwrap_or_else(|| current.into());
-    let (fuel_enter, _) = crate::ui_kit::text_row(ui, tr!(app, "prefs.plugin_max_fuel"), &mut input.fuel, "");
-    let (memory_enter, _) = crate::ui_kit::text_row(ui, tr!(app, "prefs.plugin_max_memory"), &mut input.memory, "");
-    let (calls_enter, _) = crate::ui_kit::text_row(ui, tr!(app, "prefs.plugin_max_host_calls"), &mut input.host_calls, "");
-    let (deadline_enter, _) = crate::ui_kit::text_row(ui, tr!(app, "prefs.plugin_max_deadline_ms"), &mut input.deadline_ms, "");
-    if parsed_limits(&input).is_none() {
-        crate::ui_kit::text(ui, tr!(app, "prefs.plugin_resource_limits_invalid"), crate::ui_kit::Text::Error("plugin_limits"));
-    }
-    crate::ui_kit::text(ui, tr!(app, "prefs.plugin_resource_limits_note"), crate::ui_kit::Text::Hint("plugin_limits"));
-    app.prefs_window.plugin_limit_inputs = Some(input);
-    if (fuel_enter || memory_enter || calls_enter || deadline_enter)
-        && let Err(error) = commit_resource_inputs(app)
-    {
-        app.set_status(error, true);
-    }
-    ui.separator();
-}
-
 /// Whether an installed plugin is offered. Unknown ids are on; an id in `disabled_plugins` is off.
 pub fn enabled(app: &SolveApp, id: &str) -> bool {
     !app.preferences.disabled_plugins.contains(id)
@@ -1022,16 +923,6 @@ pub(crate) fn page_in_dir(app: &mut SolveApp, ui: &mut egui::Ui, dir: Option<&Pa
             }
         }
         ui.add_space(8.0);
-        let was_expanded = app.preferences.plugin_limits_expanded;
-        let advanced = crate::ui_kit::checkbox(ui, tr!("prefs.plugins_advanced_limits"), &mut app.preferences.plugin_limits_expanded);
-        crate::scenario::publish_target("prefs:plugins:advanced_limits", advanced.rect);
-        if was_expanded && !app.preferences.plugin_limits_expanded {
-            // Do not leave a hidden, unfinished fuel or memory change pending for Apply.
-            app.prefs_window.plugin_limit_inputs = None;
-        }
-        if app.preferences.plugin_limits_expanded {
-            resource_controls(app, ui);
-        }
         crate::ui_kit::checkbox(ui, tr!("prefs.plugin_remember_dialog_position"), &mut app.preferences.plugin_remember_dialog_position)
             .on_hover_text(tr!("prefs.plugin_remember_dialog_position_help"));
         ui.add_space(8.0);
@@ -1152,7 +1043,7 @@ fn plugin_card(app: &mut SolveApp, ui: &mut egui::Ui, dir: &Path, plugin: &Plugi
     if was_on != on {
         if on {
             app.preferences.disabled_plugins.remove(&plugin.id);
-        } else if app.preferences.disabled_plugins.len() < MAX_DISABLED {
+        } else {
             app.preferences.disabled_plugins.insert(plugin.id.clone());
         }
     }
@@ -1790,9 +1681,10 @@ mod tests {
             assert!(crate::prefs::set(&mut h.app, &json!({"plugin_grants":{"test":bad}})).is_err());
             assert!(crate::prefs::lenient(&json!({"plugin_grants":{"test":bad}})).plugin_grants.is_empty());
         }
-        let many: serde_json::Map<String, serde_json::Value> = (0..257).map(|i| (format!("plugin-{i}"), grants.clone())).collect();
-        assert!(crate::prefs::set(&mut h.app, &json!({"plugin_grants":many})).is_err());
-        assert_eq!(crate::prefs::lenient(&json!({"plugin_grants":many})).plugin_grants.len(), MAX_DISABLED);
+        // Any number of approved plugins: past the old 256.
+        let many: serde_json::Map<String, serde_json::Value> = (0..400).map(|i| (format!("plugin-{i}"), grants.clone())).collect();
+        crate::prefs::set(&mut h.app, &json!({"plugin_grants":many})).unwrap();
+        assert_eq!(crate::prefs::lenient(&json!({"plugin_grants":many})).plugin_grants.len(), 400);
     }
 
     #[test]
@@ -1986,10 +1878,10 @@ mod tests {
         solidcraft_theme::set_dark(previous);
     }
 
-    /// A new user's Plugins page leads with installation help. Resource controls remain
-    /// available under Advanced, and the saved preference restores their earlier layout (#18764).
+    /// A new user's Plugins page leads with installation help. Plugins have no resource ceilings,
+    /// so it has no fields for them.
     #[test]
-    fn empty_plugins_page_leads_with_install_help_and_folds_advanced_limits() {
+    fn empty_plugins_page_leads_with_install_help_and_has_no_resource_fields() {
         let mut h = crate::scenario::Harness::new();
         let dir = h.dir.join("no-plugins");
         let ctx = crate::fonts::test_context();
@@ -2001,20 +1893,8 @@ mod tests {
         let install = crate::scenario::rect_of("prefs:plugins:install").expect("Install plugin button");
         assert!(help.bottom() < guide.top(), "help comes before documentation");
         assert!(guide.bottom() < install.top(), "the page leads with how to get plugins");
-        assert!(!h.app.preferences.plugin_limits_expanded);
-        assert!(h.app.prefs_window.plugin_limit_inputs.is_none(), "global resource fields start folded");
+        assert!(crate::scenario::rect_of("prefs:plugins:advanced_limits").is_none());
         assert!(!dir.exists(), "looking at an empty page creates no plugin folder");
-
-        click_page(&mut h.app, &ctx, &dir, "prefs:plugins:advanced_limits");
-        assert!(h.app.preferences.plugin_limits_expanded);
-        assert!(h.app.prefs_window.plugin_limit_inputs.is_some(), "Advanced shows the old resource fields");
-
-        let mut reopened = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-        reopened.load_prefs(&h.app.prefs());
-        assert!(reopened.preferences.plugin_limits_expanded, "the old layout remains a saved preference");
-        click_page(&mut h.app, &ctx, &dir, "prefs:plugins:advanced_limits");
-        assert!(!h.app.preferences.plugin_limits_expanded, "the controls can be folded again");
-        assert!(h.app.prefs_window.plugin_limit_inputs.is_none(), "folding clears hidden draft edits");
         capture_page(&mut h.app, &dir, "plugins-get-started.png");
     }
 
@@ -2410,7 +2290,7 @@ mod tests {
     }
 
     #[test]
-    fn plugin_folder_cap_counts_only_visible_directories() {
+    fn plugin_inventory_lists_every_visible_directory() {
         let h = crate::scenario::Harness::new();
         let dir = h.dir.join("installed");
         std::fs::create_dir_all(&dir).unwrap();
@@ -2421,7 +2301,7 @@ mod tests {
             write(&dir, &id, &serde_json::json!({"id":id,"name":"Helper","version":"1"}).to_string());
         }
         let (plugins, skipped) = inventory(Some(&dir), std::iter::empty());
-        assert_eq!(plugins.len(), 1024, "files and hidden folders do not consume the directory cap");
+        assert_eq!(plugins.len(), 1025, "every plugin folder, past the old 1024; files and hidden folders are not plugins");
         assert!(skipped.is_empty(), "hidden folders are not reported as invalid plugins");
         assert!(plugins.windows(2).all(|pair| pair[0].id < pair[1].id));
     }
@@ -2496,143 +2376,13 @@ mod tests {
         assert!(crate::prefs::control(&mut app, &json!({"open": "NoSuch"})).is_err());
     }
 
+    /// Saved preferences from before plugins had no limits still load; their ceilings are dropped.
     #[test]
-    fn resource_ceilings_preserve_defaults_precision_persistence_and_page_transactions() {
+    fn old_resource_ceiling_preferences_load_and_are_ignored() {
         use serde_json::json;
-        let mut h = crate::scenario::Harness::new();
-        let initial = host_limits(&h.app.preferences);
-        assert_eq!(initial, solidcraft_engine::plugin::HostLimits::default());
-        let before = h.app.session.doc.to_json();
-        let changed = json!({"plugin_max_fuel":u64::MAX,"plugin_max_memory_mib":512});
-        let reply = h.call("ui.prefs", changed.clone());
-        assert_eq!(reply["ok"], true, "{reply}");
-        assert_eq!(h.app.preferences.plugin_max_fuel, u64::MAX);
-        assert_eq!(h.app.session.plugin_limits.max_memory_mib, 512);
-        for bad in [
-            json!({"plugin_max_fuel":0}),
-            json!({"plugin_max_fuel":-1}),
-            json!({"plugin_max_fuel":1.5}),
-            json!({"plugin_max_memory_mib":4097}),
-            json!({"plugin_max_memory_mib":0}),
-        ] {
-            assert_eq!(h.call("ui.prefs", bad)["ok"], false);
-            assert_eq!(h.app.preferences.plugin_max_fuel, u64::MAX);
-        }
-        let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-        restored.load_prefs(&h.app.prefs());
-        assert_eq!(host_limits(&restored.preferences), host_limits(&h.app.preferences));
-        assert_eq!(restored.session.plugin_limits.max_fuel, u64::MAX);
-        h.call("ui.prefs", json!({"open":"Plugins"}));
-        h.call("ui.prefs", json!({"plugin_max_memory_mib":1024}));
-        h.call("ui.prefs", json!({"button":"cancel"}));
-        assert_eq!(h.app.preferences.plugin_max_memory_mib, 512);
-        h.call("ui.prefs", json!({"open":"Plugins","button":"defaults"}));
-        assert_eq!(host_limits(&h.app.preferences), initial);
-        if let Some(input) = &h.app.prefs_window.plugin_limit_inputs {
-            assert_eq!(input.applied, initial);
-        }
-        h.call("ui.prefs", json!({"button":"cancel"}));
-        assert_eq!(h.app.preferences.plugin_max_memory_mib, 512);
-        assert_eq!(h.app.session.doc.to_json(), before);
-        assert!(h.app.session.undo.is_empty());
-        let read = crate::prefs::lenient(&json!({"plugin_max_fuel":0,"plugin_max_memory_mib":99999,"language":"en"}));
-        assert_eq!(host_limits(&read), initial);
+        let read = crate::prefs::lenient(&json!({"plugin_max_fuel":0,"plugin_max_memory_mib":99999,"plugin_limits_expanded":true,"language":"en"}));
         assert_eq!(read.language, "en");
-    }
-    #[test]
-    fn resource_call_and_deadline_ceilings_require_confirmation_and_persist() {
-        use serde_json::json;
-        let mut h = crate::scenario::Harness::new();
-        let initial = host_limits(&h.app.preferences);
-        let changed = json!({"plugin_max_host_calls":2048,"plugin_max_deadline_ms":120000});
-        let reply = h.call("ui.prefs", changed);
-        assert_eq!(reply["ok"], true, "{reply}");
-        let saved: serde_json::Value = serde_json::from_str(&h.app.prefs()).unwrap();
-        assert_eq!(saved["preferences"]["plugin_max_host_calls"], 2048);
-        assert_eq!(saved["preferences"]["plugin_max_deadline_ms"], 120000);
-        let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-        restored.load_prefs(&saved.to_string());
-        assert_eq!(host_limits(&restored.preferences), host_limits(&h.app.preferences));
-        for bad in [
-            json!({"plugin_max_host_calls":0}),
-            json!({"plugin_max_host_calls":-1}),
-            json!({"plugin_max_host_calls":1.5}),
-            json!({"plugin_max_deadline_ms":0}),
-            json!({"plugin_max_deadline_ms":-1}),
-            json!({"plugin_max_deadline_ms":1.5}),
-        ] {
-            assert_eq!(h.call("ui.prefs", bad)["ok"], false);
-            assert_eq!(serde_json::from_str::<serde_json::Value>(&h.app.prefs()).unwrap(), saved);
-        }
-        let reset = h.call("ui.prefs", json!({"open":"Plugins","button":"defaults"}));
-        assert_eq!(reset["ok"], true, "{reset}");
-        assert_eq!(host_limits(&h.app.preferences), initial);
-        assert_eq!(h.app.session.plugin_limits, initial);
-        // Defaults is a draft: periodic preference saves retain the last confirmed values.
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&h.app.prefs()).unwrap()["preferences"], saved["preferences"]);
-        h.call("ui.prefs", json!({"button":"cancel"}));
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&h.app.prefs()).unwrap()["preferences"]["plugin_max_host_calls"], 2048);
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&h.app.prefs()).unwrap()["preferences"]["plugin_max_deadline_ms"], 120000);
-        let read = crate::prefs::lenient(&json!({"plugin_max_host_calls":0,"plugin_max_deadline_ms":0,"language":"en"}));
-        assert_eq!(host_limits(&read), solidcraft_engine::plugin::HostLimits::default());
-        assert!(h.app.session.undo.is_empty());
-    }
-    #[test]
-    fn resource_text_edits_require_complete_valid_confirmation() {
-        use serde_json::json;
-        let mut h = crate::scenario::Harness::new();
-        h.call("ui.prefs", json!({"open":"Plugins"}));
-        let initial = host_limits(&h.app.preferences);
-        h.app.prefs_window.plugin_limit_inputs = Some(LimitInputs {
-            applied: initial,
-            fuel: u64::MAX.to_string(),
-            memory: "512".into(),
-            host_calls: u64::MAX.to_string(),
-            deadline_ms: u64::MAX.to_string(),
-        });
-        assert!(resource_pending(&h.app));
-        assert_eq!(h.app.session.plugin_limits, initial, "typing alone does not authorize a higher ceiling");
-        assert_eq!(h.call("ui.prefs", json!({}))["result"]["apply_enabled"], true);
-        assert_eq!(h.call("ui.prefs", json!({"button":"apply"}))["ok"], true);
-        assert_eq!(h.app.session.plugin_limits.max_fuel, u64::MAX);
-        assert_eq!(h.app.session.plugin_limits.max_memory_mib, 512);
-        assert_eq!(h.app.session.plugin_limits.max_host_calls, u64::MAX);
-        assert_eq!(h.app.session.plugin_limits.max_deadline_ms, u64::MAX);
-        let applied = h.app.session.plugin_limits;
-        for text in ["", "0", "18446744073709551616", "1.5"] {
-            for input in [
-                LimitInputs { fuel: text.into(), memory: "1024".into(), ..applied.into() },
-                LimitInputs { host_calls: text.into(), memory: "1024".into(), ..applied.into() },
-                LimitInputs { deadline_ms: text.into(), memory: "1024".into(), ..applied.into() },
-            ] {
-                h.app.prefs_window.plugin_limit_inputs = Some(input);
-                assert_eq!(h.call("ui.prefs", json!({"button":"ok"}))["ok"], false);
-                assert!(h.app.prefs_window.shell.open);
-                assert_eq!(h.app.session.plugin_limits, applied);
-            }
-        }
-        h.call("ui.prefs", json!({"button":"cancel"}));
-        assert_eq!(h.app.session.plugin_limits, applied, "Cancel retains the last Apply");
-        assert!(h.app.prefs_window.plugin_limit_inputs.is_none());
-        h.call("ui.prefs", json!({"open":"Plugins","button":"defaults"}));
-        assert_eq!(h.app.session.plugin_limits, initial);
-        h.call("ui.prefs", json!({"button":"cancel"}));
-        assert_eq!(h.app.session.plugin_limits, applied);
-    }
-    #[test]
-    fn resource_drafts_survive_preferences_navigation() {
-        use serde_json::json;
-        let mut h = crate::scenario::Harness::new();
-        h.call("ui.prefs", json!({"open":"Plugins"}));
-        let initial = host_limits(&h.app.preferences);
-        h.app.prefs_window.plugin_limit_inputs =
-            Some(LimitInputs { applied: initial, fuel: "90000000".into(), memory: "512".into(), ..initial.into() });
-        assert_eq!(h.call("ui.prefs", json!({"open":"General"}))["ok"], true);
-        let draft = h.app.prefs_window.plugin_limit_inputs.as_ref().unwrap();
-        assert_eq!((&draft.fuel, &draft.memory), (&"90000000".to_string(), &"512".to_string()));
-        assert_eq!(h.call("ui.prefs", json!({"button":"apply"}))["ok"], true);
-        assert_eq!(h.app.session.plugin_limits.max_fuel, 90000000);
-        assert_eq!(h.app.session.plugin_limits.max_memory_mib, 512);
+        assert!(!serde_json::to_string(&read).unwrap().contains("plugin_max_fuel"));
     }
 
     #[test]

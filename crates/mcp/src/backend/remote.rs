@@ -2,14 +2,14 @@
 //! gives way to it. Native only, as the shared control client is: the browser build drives the
 //! app through the page instead.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use solidcraft_control::client::{CallError, Connection, MAX_REPLY, Request, WaitProgress, outcome};
+use solidcraft_control::client::{CallError, Connection, Request, WaitProgress, outcome, read_reply};
 use solidcraft_engine::control_pending;
 use solidcraft_engine::panels::ActionSink;
 use solidcraft_engine::panels::commands::LayoutCatalogue;
@@ -510,7 +510,7 @@ fn subscribe_control_stream(conn: &Connection, mut on_event: Box<dyn FnMut(Chang
     };
     let mut reader = BufReader::new(read_stream);
     let mut line = String::new();
-    let Ok(n) = reader.by_ref().take(MAX_REPLY).read_line(&mut line) else {
+    let Ok(n) = read_reply(&mut reader, &mut line) else {
         return SubscribeOutcome::Unavailable;
     };
     if n == 0 || !line.ends_with('\n') {
@@ -541,7 +541,7 @@ fn subscribe_control_stream(conn: &Connection, mut on_event: Box<dyn FnMut(Chang
         let mut event_line = String::new();
         while !thread_stop.load(Ordering::SeqCst) {
             event_line.clear();
-            match reader.by_ref().take(MAX_REPLY).read_line(&mut event_line) {
+            match read_reply(&mut reader, &mut event_line) {
                 Ok(n) if n > 0 && event_line.ends_with('\n') => {
                     let trimmed = event_line.trim();
                     if trimmed.is_empty() {

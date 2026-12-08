@@ -136,10 +136,11 @@ struct CaseGrants {
     folders: Vec<CaseFolder>,
     #[serde(default)]
     input_folder: bool,
-    #[serde(default)]
-    memory_mib: Option<usize>,
-    #[serde(default)]
-    fuel: Option<u64>,
+    /// Accepted from older test files and ignored: plugins have no memory or fuel limit.
+    #[serde(default, rename = "memory_mib")]
+    _memory_mib: Option<usize>,
+    #[serde(default, rename = "fuel")]
+    _fuel: Option<u64>,
 }
 
 /// A folder the plugin may read or write: a fresh, empty one, or a copy of `from` in the tests
@@ -160,7 +161,7 @@ struct CaseFolder {
 #[serde(deny_unknown_fields)]
 struct Expect {
     /// The call fails with this kind of error (`permission_denied`, `limit_exceeded`, `exhausted`,
-    /// `over_ceiling`, `unsupported`, `trap`, `invalid_input`, `command_failed`, `cancelled`, ...),
+    /// `unsupported`, `trap`, `invalid_input`, `command_failed`, `cancelled`, ...),
     /// or `any`. Default: it succeeds.
     #[serde(default)]
     error: Option<String>,
@@ -413,8 +414,8 @@ fn case_grants(manifest: &Manifest, approval: &str, tests: &Path, work: &Path, c
         command_groups: runtime.permissions.command_groups.clone(),
         folders: runtime.permissions.files.iter().map(|f| CaseFolder { name: f.name.clone(), read: f.read, write: f.write, from: None }).collect(),
         input_folder: runtime.permissions.input_folder,
-        fuel: Some(runtime.limits.fuel),
-        memory_mib: Some(runtime.limits.memory_mib),
+        _fuel: None,
+        _memory_mib: None,
     };
     let wanted = case.grants.as_ref().unwrap_or(&asked);
     // Every name is one the manifest asks for (a plain lowercase id) before any folder is made, so
@@ -435,8 +436,9 @@ fn case_grants(manifest: &Manifest, approval: &str, tests: &Path, work: &Path, c
         package_hash: Some(approval.to_string()),
         command_groups: wanted.command_groups.clone(),
         folders,
-        fuel: wanted.fuel,
-        memory_mib: wanted.memory_mib,
+        // A case may still name fuel or memory, as older tests do: there is nothing to approve.
+        fuel: None,
+        memory_mib: None,
         input_folder: wanted.input_folder,
     };
     solidcraft_engine::plugin::validate_grants(manifest, &grants).map_err(|e| format!("grants: {e}"))?;
@@ -614,11 +616,10 @@ fn run_case(
     CaseResult { failure, design, journal }
 }
 
-/// Whether an error of kind `got` is the `expected` one. `limit_exceeded` also covers the two
-/// limit errors that carry numbers, `exhausted` (a budget ran out) and `over_ceiling` (refused
-/// before it ran), so a test written before they existed still passes.
+/// Whether an error of kind `got` is the `expected` one. `limit_exceeded` also covers `exhausted`
+/// (a plugin ran out of memory or stack), so a test written before it existed still passes.
 fn kind_matches(expected: &str, got: &str) -> bool {
-    expected == "any" || expected == got || (expected == "limit_exceeded" && matches!(got, "exhausted" | "over_ceiling"))
+    expected == "any" || expected == got || (expected == "limit_exceeded" && got == "exhausted")
 }
 
 /// The kind of an engine error, as a plugin error names it (`permission_denied`, ...), or `other`.

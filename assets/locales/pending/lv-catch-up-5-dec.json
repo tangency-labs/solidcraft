@@ -263,7 +263,6 @@
     "parts_library.sort_name_ascending": "Nosaukums A–Z",
     "parts_library.sort_name_descending": "Nosaukums Z–A",
     "pattern.alignment": "Izlīdzinājums",
-    "plugin_error.fuel_fixed_budget": "Šī spraudņa klausītāja vai darba vides āķa ieejas punkts izmantoja visu degvielu ({allowed}). Šiem ieejas punktiem ir fiksēts budžets, ko neviens iestatījums nevar palielināt. Lūdziet spraudņa autoram samazināt ieejas punkta veicamo darbu.",
     "plugin_import.failed_title": "Importēšana neizdevās",
     "plugin_install.file_only": "Šajā versijā spraudņus instalējiet no faila.",
     "prefs.accent_custom": "Pielāgota akcenta krāsa",

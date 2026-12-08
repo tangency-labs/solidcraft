@@ -312,9 +312,6 @@ pub(crate) fn describe<H: PluginHost + 'static>(
         if !enabled(runtime) {
             return Err(HostError::PermissionDenied { permission: "ui capability is not declared".into() });
         }
-        if bytes.len() > runtime.max_component_bytes() {
-            return Err(limit("component size"));
-        }
         if host.is_cancelled() {
             return Err(HostError::Cancelled);
         }
@@ -329,12 +326,9 @@ pub(crate) fn describe<H: PluginHost + 'static>(
         Ok(prepared) => prepared,
         Err(error) => return (host, Err(error)),
     };
-    let limits = &runtime.limits;
     // No command or filesystem authority while reading static approval declarations.
-    let stopped_at = super::stopped_clock(&host);
     let state = State {
         design_tokens: false,
-        stopped_at,
         host,
         commands: BTreeMap::new(),
         groups: BTreeSet::new(),
@@ -348,19 +342,16 @@ pub(crate) fn describe<H: PluginHost + 'static>(
         created_dirs: Vec::new(),
         clock: false,
         forms: false,
-        execution_limits: Limits::default(),
-        limits: store_limits(limits, 10_000),
+        limits: store_limits(),
         failed: None,
         calls: 0,
-        max_calls: limits.host_calls,
-        log_bytes: 0,
-        deadline: GuestDeadline::new(limits.deadline_ms),
+        clock_ran: GuestClock::default(),
         import: None,
         panels: None,
     };
     let mut store = Store::new(&engine, state);
     let outcome = (|| {
-        prepare_store(&mut store, limits)?;
+        prepare_store(&mut store)?;
         let response = with_interrupts(&engine, || -> wasmtime::Result<_> {
             let mut linker = Linker::new(&engine);
             // The component instantiates with its `folders` import bound; describing grants no folder.
@@ -372,16 +363,12 @@ pub(crate) fn describe<H: PluginHost + 'static>(
         if let Some(error) = store.data().failed.clone() {
             return Err(error);
         }
-        let result = response.map_err(|error| execution_error(&error, store.get_fuel().ok(), limits, stack))?;
+        let result = response.map_err(|error| execution_error(&error, store.get_fuel().ok(), stack))?;
         if store.data().host.is_cancelled() {
             return Err(HostError::Cancelled);
         }
-        if store.data().deadline.expired(Instant::now()) {
-            return Err(deadline());
-        }
         validate(declarations(result), runtime)
     })();
-    let expired = store.data().deadline.expired(store.data().now());
     host = store.into_data().host;
-    (host, outcome.map_err(|error| with_limits(deadline_instead_of_late_fuel(error, expired), limits.deadline_ms)))
+    (host, outcome)
 }

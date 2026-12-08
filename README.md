@@ -187,48 +187,14 @@ author's reputation. Agent chat asks before executing external plugin code. MCP 
 channel keep their existing file scopes: allow the package folder explicitly where needed. Naming
 a package never grants access to another folder.
 
-### User resource ceilings
+### No resource limits
 
-The invocation defaults remain **10,000,000 fuel, 64 MiB of guest memory and 5000 ms**.
-The default host ceilings remain **100,000,000,000 fuel and 128 MiB**. A package can declare
-larger fuel, memory, command host-call or guest compute time budgets, but execution is refused until you explicitly raise the host
-ceilings and approve that exact package content. `plugin.inspect` is inert and reports the
-requested limits, current `host_limits`, `within_host_limits` and any `limits_error` even when
-a request is too large.
-
-In the native GUI, open **Preferences > Plugins**, enter **Max plugin fuel**,
-**Max plugin memory (MiB)**, **Max plugin host calls** and **Max plugin guest time (ms)**,
-then choose **Apply** or **OK**. Enter also accepts the values;
-**Cancel** reverts changes since the last Apply and **Restore defaults** resets this page.
-The settings persist in your user preferences and do not travel with saved designs.
-
-For standalone CLI or headless MCP sessions, create a UTF-8 JSON file, for example
-`plugin-limits.json` containing:
-
-```json
-{"max_fuel": 200000000000, "max_memory_mib": 512, "max_host_calls": 2000, "max_deadline_ms": 120000}
-```
-
-Pass it explicitly when starting the process:
-
-```text
-solidcraft-cli --plugin-limits plugin-limits.json run inspect-plugin.json --results
-solidcraft-cli --plugin-limits plugin-limits.json mcp --headless --allow-path /path/to/plugins
-```
-
-Missing fields use the original host ceilings. Connected desktop sessions use the GUI's
-preferences; CLI settings cannot override them. Positive integer fuel, host-call and guest
-deadline millisecond values up to `u64::MAX`
-are accepted without rounding. Guest memory is limited to 4096 MiB by the current Wasm32 ABI;
-that technical boundary requires a different runtime ABI to change. These settings do not change
-a package's declared budget, executes it, adds permissions, or retries a failed invocation.
-Review its manifest and component, obtain the content approval hash, and explicitly invoke it.
-A changed manifest budget requires a fresh approval hash. Keep the selected ceilings within your
-machine's available resources; they are limits on guest execution, not total SolidCraft memory
-or native CAD work. The guest compute deadline pauses during native host work. Its command
-ceiling defaults to 30 seconds, and the command host-call ceiling defaults to 256;
-larger approved requests need these ceilings raised. Existing requests still default to
-256 calls and 5 seconds of guest compute.
+Plugins have no fuel, memory, host-call or time limit, and no size limit on manifests, messages,
+results or files. A run goes on until it finishes or you cancel it; it may use all the memory a
+32-bit WebAssembly plugin can address (4096 MiB), and memory the computer cannot give fails that
+run with an `exhausted` error, never the app. Older manifests' `runtime.limits` fields
+(`fuel`, `memory_mib`, `deadline_ms`, `host_calls`) still load and are ignored; only `stack_kib`
+is used. `solidcraft-cli --plugin-limits FILE` is accepted and ignored.
 
 Standalone CLI runs and headless MCP use the plugins installed for the desktop app; approvals
 given there last for the run. Add `--keep-plugin-approvals` to keep them between runs, shared

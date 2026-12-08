@@ -42,7 +42,7 @@ pub fn form_errors(session: &Session, schema: &Value, params: &Value) -> BTreeMa
         errors.insert(key.into(), invalid(error.to_string()));
     }
     if let Some(required) = schema.get("required").and_then(Value::as_array) {
-        for key in required.iter().filter_map(Value::as_str).take(256) {
+        for key in required.iter().filter_map(Value::as_str) {
             if !values.contains_key(key) && rules.fields.get(key).is_none_or(|r| r.visible(&controls)) {
                 errors.insert(key.into(), invalid("is required".into()));
             }
@@ -183,9 +183,6 @@ impl SolidCraftHost {
         };
         if !entries.iter().any(|e| e.name == entry && e.kind == EntryKind::Command) {
             return Err(HostError::InvalidInput { field: "entry".into(), reason: "unknown command entry in this plugin".into() });
-        }
-        if self.forms.len() >= 8 {
-            return Err(HostError::LimitExceeded { limit: "at most 8 form requests".into() });
         }
         self.forms.push(FormRequest { plugin: plugin.clone(), entry: entry.into(), params: params.clone() });
         Ok(())

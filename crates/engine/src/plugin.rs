@@ -3,9 +3,9 @@
 use crate::{EngineError, Result, Session};
 pub use craft_plugin::ui;
 pub use craft_plugin::{
-    API, DesignToken, Effect, Entry, EntryKind, ExportOutput, FileGrant, HostError, HostLimits, Limits, LossItem, LossReport, LossSeverity,
-    MAX_APPROVED_FUEL, MAX_COMPONENT_BYTES, MAX_JSON_BYTES, MAX_MANIFEST_BYTES, MAX_MEMORY_MIB, Manifest, RibbonGroup, RuntimeManifest, UiSlot,
-    check_input, conditions, dialog, directory_read_fields, images, screen, shader, swatches, theme, valid_icon_path, valid_id,
+    API, DesignToken, Effect, Entry, EntryKind, ExportOutput, FileGrant, HostError, Limits, LossItem, LossReport, LossSeverity, MAX_MEMORY_MIB,
+    Manifest, RibbonGroup, RuntimeManifest, UiSlot, check_input, conditions, dialog, directory_read_fields, images, read_all, read_file_all, screen,
+    shader, swatches, theme, valid_icon_path, valid_id,
 };
 use craft_plugin::{CommandSchema, PluginHost};
 /// A live screen's runtime (`screen@0.1`), for the app's worker thread.
@@ -16,7 +16,6 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-static PROCESS_HOST_LIMITS: std::sync::OnceLock<HostLimits> = std::sync::OnceLock::new();
 /// The command line's and headless MCP's plugins: the plugins folder of every session of the process
 /// (`None`: the per-user one) and whether its grants are kept in that folder's grant store between
 /// runs. Unset: the per-user folder, with grants that last for the session.
@@ -40,13 +39,6 @@ pub fn configure_compile_cache() {
     #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
     craft_plugin_wasm::set_compile_cache_dir(crate::recovery::cache_dir().map(|dir| dir.join("plugin-compile")));
 }
-pub fn configure_process_host_limits(limits: HostLimits) -> Result<()> {
-    limits.validate()?;
-    PROCESS_HOST_LIMITS.set(limits).map_err(|_| error("process plugin host limits are already configured"))
-}
-pub(crate) fn default_host_limits() -> HostLimits {
-    PROCESS_HOST_LIMITS.get().copied().unwrap_or_default()
-}
 fn error(s: impl Into<String>) -> EngineError {
     EngineError::Other(format!("plugin: {}", s.into()))
 }
@@ -62,13 +54,12 @@ pub struct Grants {
     pub command_groups: BTreeSet<String>,
     #[serde(default)]
     pub folders: Vec<FileGrant>,
-    /// Fuel the user let this package use above Max plugin fuel: exactly its manifest request,
-    /// bound to `package_hash` like memory and never above `MAX_APPROVED_FUEL`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Read from grant records written before plugins had no fuel or memory limit, and ignored:
+    /// a plugin may use all of both.
+    #[serde(default, skip_serializing)]
     pub fuel: Option<u64>,
-    /// Memory, in MiB, the user let this package use above the app's ceiling for plugins: what
-    /// its manifest asks for, approved at install. Bound to `package_hash` like the rest.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Ignored, as `fuel` is.
+    #[serde(default, skip_serializing)]
     pub memory_mib: Option<usize>,
     /// An importer may read the other files in the folder of the file it opens (its manifest's
     /// `input_folder`), approved at install.
@@ -152,57 +143,9 @@ pub struct AppState {
     /// line and headless MCP with `--keep-plugin-approvals`): what this session last read from or wrote to it. `None`: the
     /// grants live only in this session, or the app keeps them itself (the desktop app).
     pub stored: Option<grant_store::Synced>,
-    /// Tests only: see [`AppState::set_time_limit_clock_stopped`]. Scratch sessions copy it, so it
-    /// follows a call onto the worker thread that runs it.
-    #[cfg(any(test, feature = "test-support"))]
-    time_limit_clock_stopped: ClockStopped,
-}
-
-/// Whether a test's plugin calls read a stopped time-limit clock. A session made inside this
-/// crate's own tests starts with it stopped (so how busy the machine is cannot change a test's
-/// result), and a test of the time limit itself sets it running. Every other session, the app's
-/// included, starts running.
-#[cfg(any(test, feature = "test-support"))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), derive(Default))]
-struct ClockStopped(bool);
-
-#[cfg(test)]
-impl Default for ClockStopped {
-    fn default() -> Self {
-        Self(true)
-    }
 }
 
 impl AppState {
-    /// Tests only (feature `test-support`): `true` stops the clock the time limit (`deadline_ms`)
-    /// of each plugin call from this session reads, so how busy the machine is cannot change a
-    /// test's result. Fuel, memory and call counts still stop a plugin. A test of the time limit
-    /// itself leaves it running (`false`, the default), as the app always does.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn set_time_limit_clock_stopped(&mut self, stopped: bool) {
-        self.time_limit_clock_stopped = ClockStopped(stopped);
-    }
-
-    /// Tests only: whether this session's plugin calls read a stopped time-limit clock.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn time_limit_clock_stopped(&self) -> bool {
-        self.time_limit_clock_stopped.0
-    }
-
-    /// A fresh host session for one of `caller`'s plugin calls (an importer's, on its own thread)
-    /// reads the caller's time-limit clock. The app's clock always runs, so this does nothing there.
-    /// Built only where the importers that call it are.
-    #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
-    pub(crate) fn follow_time_limit_clock(&mut self, caller: &AppState) {
-        #[cfg(any(test, feature = "test-support"))]
-        {
-            self.time_limit_clock_stopped = caller.time_limit_clock_stopped;
-        }
-        #[cfg(not(any(test, feature = "test-support")))]
-        let _ = caller;
-    }
-
     /// Compute without publishing settings. Dropping the candidate discards its changes.
     pub fn defer_user_settings(&mut self) {
         self.user.defer_user_settings = true;
@@ -334,8 +277,7 @@ pub fn parse_package_manifest(text: &[u8], folder: &str, dir: &Path) -> Result<M
                 check(&at)?;
             }
         }
-        solidcraft_io::vfs::read(&dir.join(file).to_string_lossy(), craft_plugin::ui::MAX_LAYOUT_FILE_BYTES)
-            .map_err(|e| layout_file_error(file, &e.to_string()))
+        solidcraft_io::vfs::read(&dir.join(file).to_string_lossy(), usize::MAX).map_err(|e| layout_file_error(file, &e.to_string()))
     })?;
     validate_manifest(manifest)
 }
@@ -423,10 +365,9 @@ const FILE_COMMANDS: &[&str] = &[
 /// a plugin opened; the app adds those a model that reaches files only through it brings in), by
 /// the file each link names, with the folders that plugin could read then: the app's own later
 /// reads of those links stay within them. Process wide; the newest entry for
-/// a file wins. Never trimmed, since a plugin could otherwise push its own entry out: once it
-/// holds [`MAX_LINK_SCOPES`], plugins' file and design commands are refused instead.
+/// a file wins. Never trimmed, since a plugin could otherwise push its own entry out; it holds as
+/// many links as plugins bring in.
 static LINK_SCOPES: std::sync::Mutex<Vec<(String, solidcraft_io::vfs::PathScope)>> = std::sync::Mutex::new(Vec::new());
-const MAX_LINK_SCOPES: usize = 4096;
 
 /// Remember that a plugin brought in a link to `file` (a link path as the design keeps it in
 /// memory) while it could read only within `scope`.
@@ -436,11 +377,6 @@ pub fn remember_link_scope(file: &str, scope: solidcraft_io::vfs::PathScope) {
         Some(entry) => entry.1 = scope,
         None => scopes.push((file.to_string(), scope)),
     }
-}
-
-/// Whether plugins have brought in as many links as are remembered ([`remember_link_scope`]).
-fn link_scopes_full() -> bool {
-    LINK_SCOPES.lock().map_or(true, |scopes| scopes.len() >= MAX_LINK_SCOPES)
 }
 
 /// The folders a plugin could read when it inserted the link to `file`, if one did.
@@ -563,8 +499,6 @@ fn catalog_command(id: &str) -> Option<&'static crate::CommandSpec> {
 }
 
 pub struct Package {
-    /// Limits explicitly present in the manifest, before defaults are applied.
-    pub requested_limits: Option<Value>,
     pub manifest: Manifest,
     pub approval: String,
     pub component: Vec<u8>,
@@ -575,21 +509,21 @@ pub fn read_package(path: &str) -> Result<Package> {
     let dir = Path::new(path);
     let folder = dir.file_name().and_then(|s| s.to_str()).ok_or_else(|| error("package needs an id folder"))?;
     let manifest_path = dir.join("plugin.json");
-    let bytes = solidcraft_io::vfs::read(&manifest_path.to_string_lossy(), MAX_MANIFEST_BYTES).map_err(|e| error(e.to_string()))?;
+    // Any size: a manifest is as big as its plugin needs.
+    let bytes = solidcraft_io::vfs::read(&manifest_path.to_string_lossy(), usize::MAX).map_err(|e| error(e.to_string()))?;
     let manifest = parse_package_manifest(&bytes, folder, dir)?;
     let component = if let Some(runtime) = &manifest.runtime {
         let module_path = dir.join(&runtime.module);
-        solidcraft_io::vfs::read(&module_path.to_string_lossy(), runtime.max_component_bytes()).map_err(|e| error(e.to_string()))?
+        solidcraft_io::vfs::read(&module_path.to_string_lossy(), usize::MAX).map_err(|e| error(e.to_string()))?
     } else {
         Vec::new()
     };
-    let requested_limits = serde_json::from_slice::<Value>(&bytes).ok().and_then(|value| value.pointer("/runtime/limits").cloned());
     let approval = resolved_package_hash(&bytes, &component, &manifest);
-    Ok(Package { requested_limits, manifest, approval, component })
+    Ok(Package { manifest, approval, component })
 }
 
 /// A live-screen plugin (`screen@0.1`) ready to start, checked as a run is: the package at `path`
-/// still has the approved hash, is enabled, and asks for no more than the app allows. Its code
+/// still has the approved hash and is enabled. Its code
 /// runs only when the app starts the screen ([`craft_plugin_wasm::ScreenSession`]).
 pub fn open_screen(session: &Session, path: &str, approval: &str) -> Result<Package> {
     let package = with_installed(session, path, || read_package(path))?;
@@ -613,7 +547,6 @@ pub fn open_screen(session: &Session, path: &str, approval: &str) -> Result<Pack
     if rt.screen.is_none() {
         return Err(error("this plugin has no screen"));
     }
-    host_limits_for(session, &package.manifest.id, &package.approval).check(&rt.limits)?;
     Ok(package)
 }
 
@@ -631,23 +564,6 @@ pub fn with_installed<T>(session: &Session, folder: &str, read: impl FnOnce() ->
     if is_installed_folder(session, folder) { solidcraft_io::vfs::scoped(None, read) } else { read() }
 }
 
-/// The ceilings a package runs under: the app's, raised to the fuel and memory the user approved
-/// for this exact manifest and component at install. A grant for another package hash raises nothing.
-pub fn host_limits_for(session: &Session, id: &str, approval: &str) -> HostLimits {
-    let mut limits = session.plugin_limits;
-    if let Some(fuel) =
-        session.plugin_state.grants.get(id).filter(|grants| grants.package_hash.as_deref() == Some(approval)).and_then(|grants| grants.fuel)
-    {
-        limits.max_fuel = limits.max_fuel.max(fuel.min(MAX_APPROVED_FUEL));
-    }
-    if let Some(memory) =
-        session.plugin_state.grants.get(id).filter(|grants| grants.package_hash.as_deref() == Some(approval)).and_then(|grants| grants.memory_mib)
-    {
-        limits.max_memory_mib = limits.max_memory_mib.max(memory.min(MAX_MEMORY_MIB));
-    }
-    limits
-}
-
 /// Take back what was approved for plugin `id`, keeping it installed: it then runs with nothing
 /// granted until it is installed again with approvals. Whether there was anything to take back.
 pub fn revoke(s: &mut Session, id: &str) -> Result<bool> {
@@ -660,9 +576,6 @@ pub fn revoke(s: &mut Session, id: &str) -> Result<bool> {
     s.plugin_state.forget_stored(id)?;
     Ok(revoked)
 }
-
-/// The most files and folders one plugin folder holds; install and removal both stop there.
-pub(super) const MAX_FILES: usize = 1024;
 
 // Keep inline approvals unchanged. File layouts are part of the reviewed package too.
 pub(super) fn resolved_package_hash(text: &[u8], component: &[u8], manifest: &Manifest) -> String {
@@ -768,14 +681,7 @@ fn update_dialog_with_schema(
             usage: None,
             user_data: None,
         };
-        let (_, result) = craft_plugin_wasm::dialog_fields(
-            host,
-            &package.manifest,
-            &package.component,
-            entry,
-            &baseline,
-            host_limits_for(session, &package.manifest.id, &package.approval),
-        );
+        let (_, result) = craft_plugin_wasm::dialog_fields(host, &package.manifest, &package.component, entry, &baseline);
         result
     };
     #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
@@ -805,8 +711,7 @@ pub fn run_with_ui_event(
     ui_event: Option<&ui::UiEvent>,
 ) -> Result<crate::schema::plugin::RunResult> {
     let name = package.manifest.name.clone();
-    let requested_limits = package.requested_limits.clone();
-    run_package(session, package, entry, params, ui_event, false).map_err(messages::named_with_limits(&name, None, false, requested_limits))
+    run_package(session, package, entry, params, ui_event, false).map_err(messages::named(&name, None, false))
 }
 
 /// What a workspace hook changed in its own plugin's panels. Nothing else leaves a hook.
@@ -828,10 +733,9 @@ impl PanelUpdates {
 
 /// Run a workspace's optional enter or exit entry against a discarded snapshot.
 ///
-/// The window calls this on its worker, so switching never waits for guest code. Hooks have
-/// at most one second, one million fuel and 32 MiB, or the package's or user's lower budget.
-/// The execution copy retains the original approval hash: narrowing a call's limits never
-/// changes which exact package the user approved. A hook is read-only: no folder is writable
+/// The window calls this on its worker, so switching never waits for guest code, and cancels it
+/// (its progress) when it is no longer wanted; a hook has no time, fuel or memory budget. A hook
+/// is read-only: no folder is writable
 /// and no command that reaches files runs. It adopts no computed state, camera or history, even
 /// if a host command classified as read changes transient session state. Its panel updates are
 /// returned as [`PanelUpdates`]; [`adopt_panel_updates`] applies them to the live session.
@@ -842,7 +746,6 @@ pub fn run_workspace_hook(
     entering: bool,
 ) -> Result<(crate::schema::plugin::RunResult, PanelUpdates)> {
     let name = package.manifest.name.clone();
-    let requested_limits = package.requested_limits.clone();
     let result = (|| {
         let mut scratch = session.scratch();
         scratch.plugin_state.refresh_stored();
@@ -876,7 +779,6 @@ pub fn run_workspace_hook(
                 PanelUpdates { plugin, approval, ..Default::default() },
             ));
         };
-        let ceilings = host_limits_for(&scratch, &package.manifest.id, &package.approval);
         let runtime = package.manifest.runtime.as_mut().ok_or_else(|| error("no executable runtime"))?;
         let declared = runtime.entries.iter().find(|declared| declared.name == entry).ok_or_else(|| error("unknown workspace hook entry"))?;
         if declared.kind != EntryKind::Command || declared.effect != Effect::Read {
@@ -885,7 +787,6 @@ pub fn run_workspace_hook(
         let params = json!({"workspace": workspace});
         craft_plugin::check_input(&declared.input_schema, &params)
             .map_err(|reason| error(format!("the hook entry {entry} must accept {{\"workspace\": <id>}}: {reason}")))?;
-        runtime.limits = workspace_hook_limits(&runtime.limits, ceilings);
         let before = scratch.plugin_state.panels.get(&plugin).cloned();
         let result = run_package(&mut scratch, package, &entry, &params, None, true)?;
         let mut updates = PanelUpdates { plugin: plugin.clone(), approval, ..Default::default() };
@@ -909,7 +810,7 @@ pub fn run_workspace_hook(
         result.view = None;
         Ok((result, updates))
     })();
-    result.map_err(messages::named_fixed_budget(&name, requested_limits))
+    result.map_err(messages::named(&name, None, false))
 }
 
 /// Apply the panel changes a workspace hook made, to the live session. Only the plugin's own
@@ -926,20 +827,6 @@ pub fn adopt_panel_updates(session: &mut Session, updates: PanelUpdates) {
             *revision = revision.saturating_add(1);
             package.visible.insert(id, visible);
         }
-    }
-}
-
-/// The most fuel a design listener or workspace hook runs on, whatever it asks for or Max plugin
-/// fuel allows.
-pub(crate) const FIXED_ENTRY_FUEL: u64 = 1_000_000;
-
-fn workspace_hook_limits(requested: &Limits, ceilings: HostLimits) -> Limits {
-    Limits {
-        fuel: requested.fuel.min(FIXED_ENTRY_FUEL).min(ceilings.max_fuel),
-        memory_mib: requested.memory_mib.min(32).min(ceilings.max_memory_mib),
-        deadline_ms: requested.deadline_ms.min(ui::WORKSPACE_HOOK_DEADLINE_MS),
-        host_calls: requested.host_calls.min(ceilings.max_host_calls),
-        stack_kib: requested.stack_kib.map(|kib| kib.min(256)),
     }
 }
 
@@ -965,7 +852,6 @@ fn run_package(
         .into());
     }
     let rt = package.manifest.runtime.as_ref().ok_or_else(|| error("no executable runtime"))?;
-    host_limits_for(session, &package.manifest.id, &package.approval).check(&rt.limits)?;
     let declared = rt.entries.iter().find(|e| e.name == entry).ok_or_else(|| error("unknown entry"))?;
     let fields = craft_plugin::directory_read_fields(&declared.input_schema)?;
     let prepared = if declared.dialog_hook {
@@ -1069,7 +955,7 @@ pub mod messages;
 #[cfg(not(target_arch = "wasm32"))]
 mod package;
 mod panels;
-pub use panels::{PanelPackage, PanelSnapshot, check_retained_data, sync_panels};
+pub use panels::{PanelPackage, PanelSnapshot, sync_panels};
 pub mod storage;
 pub mod user_storage;
 #[cfg(not(target_arch = "wasm32"))]
@@ -1106,7 +992,7 @@ pub struct SolidCraftHost {
     forms: Vec<crate::schema::plugin::FormRequest>,
     form_source: Option<(String, Vec<Entry>)>,
     messages: Vec<crate::schema::plugin::PluginMessage>,
-    /// What the finished entry used of its budgets, for the run's reply.
+    /// What the finished entry used, for the run's reply.
     usage: Option<craft_plugin::RunUsage>,
     /// User settings staged for this call; never copied into a document or undo snapshot.
     user_data: Option<user_storage::Pending>,
@@ -1298,9 +1184,6 @@ impl PluginHost for SolidCraftHost {
         };
         // A file or design command may bring in links, and the folders of each are remembered.
         let brings_links = matches!(group, Some("file" | "doc"));
-        if brings_links && link_scopes_full() {
-            return Err(HostError::PermissionDenied { permission: format!("command {name}: plugins brought in too many linked designs") });
-        }
         let params = granted_params.as_ref().unwrap_or(params);
         let s = self.transaction.as_mut().ok_or_else(|| HostError::CommandFailed { command: name.into(), reason: "no active transaction".into() })?;
         let finish_sequence = s.sketch_finish_sequence;
@@ -1483,17 +1366,17 @@ impl PluginHost for SolidCraftHost {
         if let Some(s) = self.transaction.as_mut() {
             s.echo(format!("plugin: {clean}"));
         }
-        self.messages.push(crate::schema::plugin::PluginMessage { level, message: clean });
+        // A plugin logs as much as it likes; a message the computer has no memory left to keep is
+        // dropped rather than aborting the app.
+        if self.messages.try_reserve(1).is_ok() {
+            self.messages.push(crate::schema::plugin::PluginMessage { level, message: clean });
+        }
     }
     fn progress(&mut self, fraction: f32, message: &str) {
         solidcraft_doc::progress::item(Some((message, (fraction.clamp(0., 1.) * 100.) as usize, 100)));
     }
     fn is_cancelled(&self) -> bool {
         solidcraft_doc::progress::cancelled()
-    }
-    #[cfg(any(test, feature = "test-support"))]
-    fn time_limit_clock_stopped(&self) -> bool {
-        self.session.plugin_state.time_limit_clock_stopped.0
     }
 }
 

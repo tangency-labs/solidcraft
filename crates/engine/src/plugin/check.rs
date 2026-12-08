@@ -32,8 +32,8 @@ fn error_problem(field: impl Into<String>, text: impl Into<String>, fix: impl In
 pub fn read(path: &str) -> std::result::Result<(Unpacked, Source), CheckProblem> {
     let is_zip = Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"));
     if is_zip {
-        let zip = solidcraft_io::vfs::read(path, install::MAX_ZIP_BYTES)
-            .map_err(|e| error_problem("package", format!("could not read {path}: {e}"), "Give the path of the plugin's .zip, at most 80 MiB."))?;
+        let zip = solidcraft_io::vfs::read(path, usize::MAX)
+            .map_err(|e| error_problem("package", format!("could not read {path}: {e}"), "Give the path of the plugin's .zip."))?;
         return install::unpack(&zip).map(|u| (u, Source::Zip)).map_err(|e| install_problem(&e));
     }
     let meta = solidcraft_io::vfs::check(path).and_then(|()| std::fs::metadata(path)).map_err(|e| {
@@ -50,40 +50,24 @@ pub fn read(path: &str) -> std::result::Result<(Unpacked, Source), CheckProblem>
     install::from_files(files, String::new()).map(|u| (u, Source::Folder)).map_err(|e| install_problem(&e))
 }
 
-/// A package folder's files, by `/`-separated relative path, held to the limits of a plugin
-/// `.zip`. Hidden names (`.git`) and the `tests` folder are left out; a link is refused, as a
+/// A package folder's files, by `/`-separated relative path, any number and any size, as a plugin
+/// `.zip` holds them. Hidden names (`.git`) and the `tests` folder are left out; a link is refused, as a
 /// `.zip` entry that is one is.
 fn read_folder(root: &Path) -> std::result::Result<Vec<safe_zip::File>, CheckProblem> {
-    let limits = install::LIMITS;
-    let too_big = |what: String| {
-        error_problem(
-            "package",
-            what,
-            "Keep only plugin.json, the component and the files it ships (icons, a README) in the package folder; build the component elsewhere and copy it in.",
-        )
-    };
     let unreadable = |path: &Path, e: &dyn std::fmt::Display| {
         error_problem("package", format!("could not read {}: {e}", path.display()), "Check the folder's permissions.")
     };
     let mut files = Vec::new();
-    let mut total = 0u64;
-    // Files and folders alike, so a deep tree of empty folders ends too.
-    let mut seen = 0usize;
     let mut pending = vec![(root.to_path_buf(), String::new())];
     while let Some((dir, prefix)) = pending.pop() {
         solidcraft_io::vfs::check(&dir.to_string_lossy()).map_err(|e| unreadable(&dir, &e))?;
-        // Counted while listing, so one huge folder is not listed in full before the limit
-        // applies; an entry the listing cannot read is an error, not a file left out.
+        // An entry the listing cannot read is an error, not a file left out.
         let mut entries = Vec::new();
         for entry in std::fs::read_dir(&dir).map_err(|e| unreadable(&dir, &e))? {
             let entry = entry.map_err(|e| unreadable(&dir, &e))?;
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.starts_with('.') || (prefix.is_empty() && name == TESTS_FOLDER) {
                 continue;
-            }
-            seen += 1;
-            if seen > super::MAX_FILES {
-                return Err(too_big(format!("the package holds more than {} files and folders", super::MAX_FILES)));
             }
             entries.push((name, entry));
         }
@@ -108,17 +92,8 @@ fn read_folder(root: &Path) -> std::result::Result<Vec<safe_zip::File>, CheckPro
                 pending.push((entry.path(), format!("{relative}/")));
                 continue;
             }
-            if files.len() >= limits.max_entries {
-                return Err(too_big(format!("the package has more than {} files", limits.max_entries)));
-            }
             let path = entry.path();
-            let max = usize::try_from(limits.max_entry_bytes).unwrap_or(usize::MAX);
-            let bytes = solidcraft_io::vfs::read(&path.to_string_lossy(), max)
-                .map_err(|e| too_big(format!("{relative} could not be read within {} MiB: {e}", limits.max_entry_bytes >> 20)))?;
-            total += bytes.len() as u64;
-            if total > limits.max_total_bytes {
-                return Err(too_big(format!("the package is larger than {} MiB", limits.max_total_bytes >> 20)));
-            }
+            let bytes = solidcraft_io::vfs::read(&path.to_string_lossy(), usize::MAX).map_err(|e| unreadable(&path, &e))?;
             files.push(safe_zip::File { path: relative, bytes });
         }
     }
@@ -133,9 +108,9 @@ fn served() -> String {
 /// What to change for a refusal of `field`.
 fn fix_for(field: &str) -> String {
     let fix = match field {
-        "id" => "Set \"id\" to 1 to 64 lowercase letters, digits and dashes, not starting or ending with a dash, such as \"gear-maker\".",
-        "name" => "Give \"name\" 1 to 80 printable characters on one line.",
-        "version" => "Use a version such as \"1.0.0\": at most 32 letters, digits, dots, dashes and plus signs.",
+        "id" => "Set \"id\" to lowercase letters, digits and dashes, not starting or ending with a dash, such as \"gear-maker\".",
+        "name" => "Give \"name\" printable characters on one line.",
+        "version" => "Use a version such as \"1.0.0\": letters, digits, dots, dashes and plus signs.",
         "min_host_version" => {
             "Set \"min_host_version\" to the oldest supported SolidCraft version, such as \"0.1.0\". Update SolidCraft when the plugin needs a newer host."
         }
@@ -143,9 +118,9 @@ fn fix_for(field: &str) -> String {
             "List capabilities the plugin can do without as name@major.minor; query the granted capabilities before using one. Required capabilities belong in \"capabilities\"."
         }
         "extensions" => "Put optional future metadata in an \"extensions\" object; its fields grant no permissions or capabilities.",
-        "description" => "Shorten \"description\" to at most 240 characters on one line; longer help goes in a README in the package.",
+        "description" => "Write \"description\" as printable text on one line.",
         "manifest" => "plugin.json must be one JSON object with only the fields the plugin guide lists; the message names the field and where it is.",
-        "plugin.json" => "Put plugin.json at the top of the package (in a .zip, at its top or in its one folder), at most 16 KiB.",
+        "plugin.json" => "Put plugin.json at the top of the package (in a .zip, at its top or in its one folder).",
         "runtime" => "Add a \"runtime\" with the component's \"module\", its \"entries\" and the \"commands\" it calls.",
         "runtime.module" => {
             "Name the component in \"runtime.module\": one lowercase file name ending in .wasm, such as \"gear-maker.wasm\", beside plugin.json."
@@ -154,11 +129,9 @@ fn fix_for(field: &str) -> String {
             "List exact command ids from `solidcraft-cli commands`; a command that reaches past the open design also needs its group in runtime.permissions.command_groups. An importer lists none."
         }
         "runtime.entries" => {
-            "Declare 1 to 32 entries, all commands, all importers or all exporters, each with its own name of lowercase letters, digits and dashes, such as \"make-gear\" (no underscores)."
+            "Declare at least one entry, all commands, all importers or all exporters, each with its own name of lowercase letters, digits and dashes, such as \"make-gear\" (no underscores)."
         }
-        "runtime.entries.slots" => {
-            "Give each entry at most 16 slots, each {\"kind\": \"menu\" or \"ribbon\", \"name\": \"...\"} with a name of at most 80 characters."
-        }
+        "runtime.entries.slots" => "Give each slot {\"kind\": \"menu\" or \"ribbon\", \"name\": \"...\"} with a printable name.",
         "runtime.permissions" => {
             "An importer reads only its file (and, with input_folder, the files beside it): remove \"files\" and \"command_groups\"."
         }
@@ -170,19 +143,7 @@ fn fix_for(field: &str) -> String {
         "runtime.permissions.net" => {
             "Remove \"net\": SolidCraft gives plugins no network access. Read and write files through named folder grants instead."
         }
-        "runtime.limits.fuel" => {
-            "Set \"fuel\" to a positive number up to 10000000000000. Above Max plugin fuel, Install asks the user to approve it."
-        }
-        "runtime.limits.memory_mib" => {
-            "Set \"memory_mib\" to 1..4096. Above the user's ceiling (128 unless raised), Install asks the user to approve it."
-        }
-        "runtime.limits.deadline_ms" => {
-            "Set \"deadline_ms\" to a positive number within Max plugin guest time (ms) in Preferences › Plugins (in solidcraft-cli, max_deadline_ms in the --plugin-limits file). Importers keep their existing 600000 ms ceiling unless the user raises it further."
-        }
-        "runtime.limits.host_calls" => {
-            "Set \"host_calls\" to a positive number within Max plugin host calls in Preferences › Plugins (in solidcraft-cli, max_host_calls in the --plugin-limits file)."
-        }
-        "runtime.limits.stack_kib" => "Set \"stack_kib\" to 64..65536; a command may ask for at most 1024.",
+        "runtime.limits.stack_kib" => "Set \"stack_kib\" to a positive number; a command shares its caller's thread and may ask for at most 1024.",
         "capabilities" => "",
         "component" => "Build the component for this app's WIT (crates/craft-plugin/wit/plugin.wit) and wrap it with `wasm-tools component new`.",
         "package" => {
@@ -200,7 +161,7 @@ fn fix_for(field: &str) -> String {
         return fix.into();
     }
     if field.starts_with("runtime.entries.") && field.ends_with(".extensions") {
-        return "List 1 to 32 distinct lowercase extensions without the dot, such as [\"f3d\"], on an importer entry only.".into();
+        return "List one or more distinct lowercase extensions without the dot, such as [\"f3d\"], on an importer entry only.".into();
     }
     if field.starts_with("runtime.entries.") && field.ends_with(".effect") {
         return "An importer makes a design: give its entry \"effect\": \"edit\" or leave it out.".into();
@@ -215,11 +176,6 @@ fn fix_for(field: &str) -> String {
 fn host_problem(e: &HostError) -> CheckProblem {
     let text = e.to_string();
     match e {
-        HostError::OverCeiling { limit, allowed, .. } if limit == "fuel" => error_problem(
-            "runtime.limits.fuel",
-            text,
-            format!("Lower \"fuel\" to at most {allowed}: this is the hard host ceiling for install approval."),
-        ),
         HostError::InvalidManifest { field, reason } => error_problem(field.clone(), reason.clone(), fix_for(field)),
         HostError::UnsupportedCapability { reason, .. } => error_problem(
             "capabilities",
@@ -237,16 +193,8 @@ fn host_problem(e: &HostError) -> CheckProblem {
             permission.clone(),
             "Remove the network import: SolidCraft gives plugins no network access, so build without HTTP or socket crates.",
         ),
-        HostError::LimitExceeded { limit } if limit.contains("manifest") => {
-            error_problem("plugin.json", limit.clone(), "Keep plugin.json under 16 KiB: move long text into a README in the package.")
-        }
-        HostError::LimitExceeded { limit } if limit.contains("component") => error_problem(
-            "component",
-            limit.clone(),
-            "A command's component may be 16 MiB and an importer's 64 MiB: build in release mode with LTO and strip debug sections (`wasm-tools strip`).",
-        ),
-        HostError::LimitExceeded { limit } if limit.contains("stack") => {
-            error_problem("runtime.limits.stack_kib", limit.clone(), fix_for("runtime.limits.stack_kib"))
+        HostError::Exhausted { limit, .. } if limit == "stack_kib" => {
+            error_problem("runtime.limits.stack_kib", text, fix_for("runtime.limits.stack_kib"))
         }
         HostError::InvalidInput { field, reason } if field == "component" || field == "stack_bytes" => {
             error_problem("component", reason.clone(), component_fix(reason))
@@ -308,9 +256,6 @@ fn image_problems(entries: &[Entry], files: &[safe_zip::File]) -> Vec<CheckProbl
         if !images::valid_path(rel) {
             return Err("not a relative .svg path inside the package".into());
         }
-        if named.binary_search_by(|path| path.as_str().cmp(rel)).is_ok_and(|index| index >= images::MAX_IMAGES) {
-            return Err(format!("the package names more than {} images", images::MAX_IMAGES));
-        }
         let bytes = &files.iter().find(|file| file.path == rel).ok_or("not found in the package")?.bytes;
         let src = images::source(bytes)?;
         let palette = palette.as_ref().map_err(ToString::to_string)?;
@@ -341,8 +286,9 @@ fn image_problems(entries: &[Entry], files: &[safe_zip::File]) -> Vec<CheckProbl
     problems
 }
 
-/// Checks the package at `path` (a folder or a `.zip`) against this session's plugin ceilings.
-pub fn check(session: &Session, path: &str) -> CheckResult {
+/// Checks the package at `path` (a folder or a `.zip`) as Install would. Plugins have no size,
+/// count or resource ceilings, so the session is not consulted.
+pub fn check(_session: &Session, path: &str) -> CheckResult {
     let mut result = CheckResult {
         ok: false,
         path: path.into(),
@@ -372,11 +318,7 @@ pub fn check(session: &Session, path: &str) -> CheckResult {
             Severity::Warning,
             if picture { craft_plugin::swatches::IMAGE_KEY } else { craft_plugin::swatches::KEY },
             warning,
-            if picture {
-                "Use a package PNG or JPEG of at most 512 KiB and 1024 × 1024 pixels."
-            } else {
-                "Use a package PNG or JPEG of at most 64 KiB and 256 × 256 pixels."
-            },
+            "Use a PNG or JPEG file inside the package, of any size; the app shows it scaled to fit.",
         ));
     }
     let manifest = &package.manifest;
@@ -422,39 +364,6 @@ pub fn check(session: &Session, path: &str) -> CheckResult {
     );
     result.entries = runtime.entries.clone();
     result.problems.extend(image_problems(&runtime.entries, &package.files));
-    let ceilings = session.plugin_limits;
-    if runtime.limits.fuel > ceilings.max_fuel {
-        result.problems.push(problem(
-            Severity::Warning,
-            "runtime.limits.fuel",
-            format!("asks for {} fuel, over the app's ceiling of {}", runtime.limits.fuel, ceilings.max_fuel),
-            "Install asks the user to allow the extra fuel, up to 10000000000000; without approval, the request must fit Max plugin fuel.",
-        ));
-    }
-    if runtime.limits.memory_mib > ceilings.max_memory_mib {
-        result.problems.push(problem(
-            Severity::Warning,
-            "runtime.limits.memory_mib",
-            format!("asks for {} MiB of memory, over the app's ceiling of {} MiB", runtime.limits.memory_mib, ceilings.max_memory_mib),
-            "Install asks the user to allow the extra memory; a plugin copied in by hand runs only once the user raises Max plugin memory (MiB) in Preferences › Plugins (in solidcraft-cli, max_memory_mib in the --plugin-limits file).",
-        ));
-    }
-    if !runtime.is_importer() && runtime.limits.host_calls > ceilings.max_host_calls {
-        result.problems.push(error_problem(
-            "runtime.limits.host_calls",
-            format!("asks for {} host calls, over the app's ceiling of {}", runtime.limits.host_calls, ceilings.max_host_calls),
-            fix_for("runtime.limits.host_calls"),
-        ));
-    }
-    let deadline_ceiling =
-        if runtime.is_importer() { ceilings.max_deadline_ms.max(craft_plugin::MAX_IMPORTER_DEADLINE_MS) } else { ceilings.max_deadline_ms };
-    if runtime.limits.deadline_ms > deadline_ceiling {
-        result.problems.push(error_problem(
-            "runtime.limits.deadline_ms",
-            format!("asks for {} ms of guest time, over the app's ceiling of {} ms", runtime.limits.deadline_ms, deadline_ceiling),
-            fix_for("runtime.limits.deadline_ms"),
-        ));
-    }
     #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
     if let Some(module) = package.files.iter().find(|f| f.path == runtime.module)
         && let Err(e) = craft_plugin_wasm::check_component(manifest, &module.bytes)

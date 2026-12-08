@@ -1262,10 +1262,10 @@ fn swatch_dialog_dropdown_and_filtered_grid_render_and_send_const_values() {
     }
 }
 
-/// Synthetic artwork: a missing picture falls back to the option's valid swatch, and a file too
-/// large for a swatch is not drawn as one.
+/// Synthetic artwork: a missing picture falls back to the option's valid swatch, and a swatch
+/// past the old 256-pixel limit is drawn too, scaled.
 #[test]
-fn option_swatch_is_the_fallback_for_a_missing_picture_and_oversized_swatches_are_omitted() {
+fn option_swatch_is_the_fallback_for_a_missing_picture_and_large_swatches_are_drawn() {
     let mut h = crate::scenario::Harness::new();
     let dir = h.dir.join("fallback");
     std::fs::create_dir_all(&dir).unwrap();
@@ -1279,7 +1279,7 @@ fn option_swatch_is_the_fallback_for_a_missing_picture_and_oversized_swatches_ar
     ]}}});
     let mut plugin = listed("fallback", vec![command]);
     let artwork = crate::plugin_images::read_swatches(&dir, &plugin.entries);
-    assert_eq!(artwork.swatches.keys().collect::<Vec<_>>(), ["small.png"], "the oversized swatch is refused");
+    assert_eq!(artwork.swatches.keys().collect::<Vec<_>>(), ["big.png", "small.png"], "a large swatch is kept, scaled");
     assert!(artwork.pictures.is_empty());
     plugin.swatches = Arc::new(std::sync::OnceLock::from(artwork));
     h.app.plugin_menu.listed = vec![plugin];
@@ -1312,7 +1312,7 @@ fn option_swatch_is_the_fallback_for_a_missing_picture_and_oversized_swatches_ar
         frame(&mut h.app, vec![]);
     }
     assert!(crate::scenario::rect_of("swatch:plugin_field_part:tile:0").is_some(), "the swatch stands in for the missing picture");
-    assert!(crate::scenario::rect_of("swatch:plugin_field_part:tile:1").is_none(), "an oversized swatch is not drawn");
+    assert!(crate::scenario::rect_of("swatch:plugin_field_part:tile:1").is_some(), "a large swatch is drawn");
 }
 
 #[test]
@@ -1843,7 +1843,7 @@ fn dialog_hook_discards_selection_baselines_when_the_document_changes() {
         assert!(apply_hook_reply(dialog, 0, update));
         dialog.picked_on = Some(h.app.session.doc.clone());
         let (send, receive) = std::sync::mpsc::channel();
-        dialog.hook.as_mut().unwrap().pending = Some((0, receive));
+        dialog.hook.as_mut().unwrap().pending = Some(PendingHook { generation: 0, reply: receive, progress: Default::default() });
         if changed_document {
             Arc::make_mut(&mut h.app.session.doc).name = "Changed design".into();
             sync_picks(&mut h.app);
@@ -1960,7 +1960,7 @@ fn dialog_hook_pending_rejects_invalid_current_inputs_instead_of_cached_paramete
     let dialog = h.app.plugin_menu.dialogs.last_mut().unwrap();
     let (send, receive) = std::sync::mpsc::channel();
     let generation = dialog.hook.as_ref().unwrap().generation;
-    dialog.hook.as_mut().unwrap().pending = Some((generation, receive));
+    dialog.hook.as_mut().unwrap().pending = Some(PendingHook { generation, reply: receive, progress: Default::default() });
     let id = dialog.id;
     let queued = h.app.control_held.len();
     for input in [Input::Typed(String::new()), Input::Typed("invalid".into()), Input::Number(0.0)] {
@@ -1984,7 +1984,7 @@ fn dialog_hook_pending_accepts_widget_edits_and_drops_the_old_worker_reply() {
     let (send, receive) = std::sync::mpsc::channel();
     let dialog = h.app.plugin_menu.dialogs.last_mut().unwrap();
     let reply = computed_hook_reply(dialog);
-    dialog.hook.as_mut().unwrap().pending = Some((0, receive));
+    dialog.hook.as_mut().unwrap().pending = Some(PendingHook { generation: 0, reply: receive, progress: Default::default() });
     h.frames(4);
     h.step(&json!({"click":{"handle":"plugin_dialog:field:size"}})).unwrap();
     h.step(&json!({"click":{"handle":"dialog:Size:small"}})).unwrap();
@@ -2006,7 +2006,7 @@ fn dialog_hook_wait_keeps_fields_and_run_interactive_and_renders_computed_defaul
     let dialog = h.app.plugin_menu.dialogs.last_mut().unwrap();
     let generation = dialog.hook.as_ref().unwrap().generation;
     let reply = computed_hook_reply(dialog);
-    dialog.hook.as_mut().unwrap().pending = Some((generation, receive));
+    dialog.hook.as_mut().unwrap().pending = Some(PendingHook { generation, reply: receive, progress: Default::default() });
     h.ctx = crate::fonts::test_context();
     solidcraft_theme::apply(&h.ctx);
     let mut textures = std::collections::HashMap::new();
@@ -4613,7 +4613,7 @@ fn replacing_an_importer_file_invalidates_pending_general_patches_before_reading
     .unwrap();
     assert!(apply_hook_reply(dialog, generation, update.clone()));
     let (send, receive) = std::sync::mpsc::channel();
-    dialog.hook.as_mut().unwrap().pending = Some((generation, receive));
+    dialog.hook.as_mut().unwrap().pending = Some(PendingHook { generation, reply: receive, progress: Default::default() });
     h.app.dialog.as_mut().unwrap().inputs = dialog.selection_inputs();
     select_file(&mut h.app, id, "replacement.smp".into());
     sync_picks(&mut h.app);
@@ -4656,7 +4656,7 @@ fn importer_file_conditions_and_general_patches_share_defaults_without_overwriti
     };
     let bound = solidcraft_engine::plugin::conditions::bind_file_conditions(&schema, Some(&file)).unwrap();
     let (send, receive) = std::sync::mpsc::channel();
-    dialog.file_job = Some(FileJob { generation: 1, reply: receive });
+    dialog.file_job = Some(FileJob { generation: 1, reply: receive, progress: Default::default() });
     send.send(Ok(solidcraft_engine::plugin::ImportDialog { file, schema: bound.clone(), hook: false })).unwrap();
     poll_file(dialog);
     assert_eq!(dialog.hook.as_ref().unwrap().schema, bound);
@@ -4747,13 +4747,13 @@ fn importer_file_generations_discard_late_updates_and_close_disconnects_the_work
         hook: true,
     };
     let (tx, rx) = std::sync::mpsc::channel();
-    dialog.file_job = Some(FileJob { generation: 1, reply: rx });
+    dialog.file_job = Some(FileJob { generation: 1, reply: rx, progress: Default::default() });
     tx.send(Ok(result(1, "old.smp"))).unwrap();
     poll_file(dialog);
     assert!(dialog.file.is_none());
     assert_eq!(params(dialog.fields.as_ref().unwrap()).unwrap(), json!({"part":"initial"}));
     let (tx, rx) = std::sync::mpsc::channel();
-    dialog.file_job = Some(FileJob { generation: 2, reply: rx });
+    dialog.file_job = Some(FileJob { generation: 2, reply: rx, progress: Default::default() });
     dialog.hook_values = Some(json!({"part":"new.smp"}));
     assert!(h.app.plugin_menu.dialog().unwrap().ready(&h.app).is_err());
     tx.send(Ok(result(2, "new.smp"))).unwrap();
@@ -4764,7 +4764,7 @@ fn importer_file_generations_discard_late_updates_and_close_disconnects_the_work
     h.app.plugin_menu.dialogs.last_mut().unwrap().hook_values = Some(json!({"part":"previous input"}));
     assert!(h.app.plugin_menu.dialog().unwrap().ready(&h.app).is_err(), "Open cannot race the next input update");
     let (tx, rx) = std::sync::mpsc::channel();
-    h.app.plugin_menu.dialogs.last_mut().unwrap().file_job = Some(FileJob { generation: 2, reply: rx });
+    h.app.plugin_menu.dialogs.last_mut().unwrap().file_job = Some(FileJob { generation: 2, reply: rx, progress: Default::default() });
     h.app.plugin_menu.dialogs.clear();
     assert!(tx.send(Ok(result(2, "late.smp"))).is_err(), "closing drops the result receiver");
 }
@@ -4889,7 +4889,7 @@ fn import_options_long_help_does_not_cover_footer() {
 /// Deliver a completed hook deterministically, preserving the snapshot set when it was submitted.
 fn finish_import_fields(dialog: &mut EntryDialog, schema: Value) {
     let (tx, rx) = std::sync::mpsc::channel();
-    dialog.file_job = Some(FileJob { generation: dialog.file_generation, reply: rx });
+    dialog.file_job = Some(FileJob { generation: dialog.file_generation, reply: rx, progress: Default::default() });
     tx.send(Ok(solidcraft_engine::plugin::ImportDialog {
         file: solidcraft_engine::plugin::dialog::FileFacts {
             name: "part.smp".into(),

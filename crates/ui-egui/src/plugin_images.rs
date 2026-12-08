@@ -25,12 +25,6 @@ pub(crate) use images::{KEY, referenced, valid_path};
 /// The icon every plugin entry has when it names none of its own.
 pub(crate) const GENERIC: &str = "prefs_plugins";
 
-/// The largest image file read.
-const MAX_BYTES: u64 = images::MAX_BYTES as u64;
-
-/// The most images one package may name.
-const MAX_IMAGES: usize = images::MAX_IMAGES;
-
 /// Every image the entries' schemas name, read from the package at `dir`: each relative path
 /// with the icon name it is drawn by. Paths that are not usable are left out.
 #[cfg(test)]
@@ -53,7 +47,7 @@ pub(crate) fn load_with_groups(
     named.sort();
     named.dedup();
     let mut images = BTreeMap::new();
-    for rel in named.into_iter().take(MAX_IMAGES) {
+    for rel in named {
         match read(dir, plugin_id, &rel) {
             Ok(name) => {
                 images.insert(rel, name);
@@ -151,10 +145,10 @@ fn read(dir: &Path, plugin_id: &str, rel: &str) -> Result<String, String> {
         }
     }
     let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
-    if !meta.is_file() || meta.len() > MAX_BYTES {
-        return Err(format!("not a file of at most {} KiB", MAX_BYTES / 1024));
+    if !meta.is_file() {
+        return Err("not a file".into());
     }
-    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let bytes = solidcraft_engine::plugin::read_file_all(&path).map_err(|e| e.to_string())?;
     let src = images::source(&bytes)?;
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     src.hash(&mut hash);

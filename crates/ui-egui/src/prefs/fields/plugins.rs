@@ -18,14 +18,6 @@ macro_rules! plugins_preferences {
             /// A plugin's shader for see-through panels' backgrounds, `plugin-id/shader-id` (`shaders@0.2`);
             /// empty for none.
             panel_shader: String = String::new(), PAGE_PLUGINS;
-            /// Show the global fuel and memory controls on Preferences > Plugins (#18764).
-            /// Off keeps advanced controls folded; on exposes the prior always-visible controls.
-            plugin_limits_expanded: bool = false, PAGE_PLUGINS;
-            /// User ceilings, not automatic increases to a package's approved execution budget.
-            plugin_max_deadline_ms: u64 = solidcraft_engine::plugin::HostLimits::default().max_deadline_ms, PAGE_PLUGINS;
-            plugin_max_fuel: u64 = solidcraft_engine::plugin::HostLimits::default().max_fuel, PAGE_PLUGINS;
-            plugin_max_host_calls: u64 = solidcraft_engine::plugin::HostLimits::default().max_host_calls, PAGE_PLUGINS;
-            plugin_max_memory_mib: usize = solidcraft_engine::plugin::HostLimits::default().max_memory_mib, PAGE_PLUGINS;
             /// Remember a moved plugin command window's position for the current design, until the
             /// application closes (#18684). Off keeps the previously centred reopen behaviour.
             plugin_remember_dialog_position: bool = false, PAGE_PLUGINS;

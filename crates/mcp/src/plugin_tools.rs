@@ -15,8 +15,6 @@ use crate::backend::Backend;
 /// What marks a plugin's own words in a tool description.
 const OPEN: &str = "<plugin-text>";
 const CLOSE: &str = "</plugin-text>";
-/// The most characters of a plugin's description an agent is shown.
-const MAX_DESCRIPTION: usize = 1000;
 
 /// Whether `name` is a plugin tool's: `<plugin>.<entry>`. No built-in tool has a dot.
 pub fn is_plugin_tool(name: &str) -> bool {
@@ -37,10 +35,10 @@ fn listed(b: &mut dyn Backend, name: Option<&str>) -> Result<Vec<Value>, String>
     Ok(reply.get("tools").and_then(Value::as_array).cloned().unwrap_or_default())
 }
 
-/// A plugin's text, as an agent is shown it: no control characters, no marker of its own, and
-/// at most [`MAX_DESCRIPTION`] characters.
+/// A plugin's text, as an agent is shown it, all of it: no control characters and no marker of
+/// its own.
 fn plugin_text(text: &str) -> String {
-    let clean: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).take(MAX_DESCRIPTION).collect();
+    let clean: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
     clean.replace(OPEN, "").replace(CLOSE, "")
 }
 

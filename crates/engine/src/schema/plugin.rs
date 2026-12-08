@@ -16,11 +16,6 @@ pub struct InspectResult {
     pub granted_capabilities: Vec<String>,
     /// SHA-256 of the exact manifest bytes and component. Review the manifest before using it.
     pub approval: String,
-    pub host_limits: crate::plugin::HostLimits,
-    /// Whether the requested resources fit the current user ceilings; not an execution grant.
-    pub within_host_limits: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub limits_error: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
@@ -393,14 +388,10 @@ pub struct InstallResult {
     pub extensions: serde_json::Map<String, Value>,
     /// What it asks for: command groups, named folders, the clock.
     pub permissions: craft_plugin::Permissions,
-    /// The fuel, memory, host-call count and guest time it asks for. Fuel and memory above
-    /// `host_limits` can be approved at install (`approve.fuel`, up to `MAX_APPROVED_FUEL`, and
-    /// `approve.memory_mib`); host calls and guest time must fit the user's ceilings in
-    /// `host_limits` (importers keep their existing 600000 ms time ceiling).
+    /// `runtime.limits` as written. Plugins have no fuel, memory, host-call or time limit, so
+    /// only `stack_kib` is used; older manifests' other values are ignored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<craft_plugin::Limits>,
-    /// The app's ceilings for plugins, before any approval.
-    pub host_limits: craft_plugin::HostLimits,
     /// App commands it calls.
     pub commands: Vec<String>,
     /// Its entries, as namespaced commands (`id.entry`).
@@ -481,12 +472,6 @@ pub struct StoredGrant {
     pub package_hash: Option<String>,
     pub command_groups: std::collections::BTreeSet<String>,
     pub folders: Vec<crate::plugin::FileGrant>,
-    /// Fuel approved above Max plugin fuel for this exact package, up to `MAX_APPROVED_FUEL`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fuel: Option<u64>,
-    /// Memory in MiB approved above the app's ceiling for plugins.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub memory_mib: Option<usize>,
     /// Whether an importer may read the files beside the one it opens.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub input_folder: bool,
@@ -520,12 +505,10 @@ pub struct InstallApproval {
     pub command_groups: std::collections::BTreeSet<String>,
     #[serde(default)]
     pub folders: Vec<ApprovedFolder>,
-    /// Fuel to allow above Max plugin fuel: exactly the manifest's `runtime.limits.fuel`, at
-    /// most 10,000,000,000,000. Omitted: the plugin runs under the app's default limit.
+    /// Accepted from older callers and ignored: a plugin has no fuel limit to approve.
     #[serde(default)]
     pub fuel: Option<u64>,
-    /// Memory in MiB to allow above the app's ceiling for plugins: exactly the manifest's
-    /// `runtime.limits.memory_mib`. Omitted: the plugin runs under the app's ceiling.
+    /// Accepted from older callers and ignored: a plugin may use all the memory it can address.
     #[serde(default)]
     pub memory_mib: Option<usize>,
     /// Let an importer read the other files in the folder of the file it opens; only when its
@@ -552,8 +535,8 @@ impl From<InstallApproval> for crate::plugin::Grants {
                 .into_iter()
                 .map(|f| craft_plugin::FileGrant { name: f.name, folder: f.path, read: f.read, write: f.write })
                 .collect(),
-            fuel: approve.fuel,
-            memory_mib: approve.memory_mib,
+            fuel: None,
+            memory_mib: None,
             input_folder: approve.input_folder,
         }
     }

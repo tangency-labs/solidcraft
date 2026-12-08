@@ -124,10 +124,8 @@ pub fn design_notifications(session: &mut Session, design: Option<DesignToken>, 
             scratch.plugin_state.listener_design = Some(design.clone());
             let mut manifest = package.manifest.clone();
             let Some(runtime) = manifest.runtime.as_mut() else { continue };
-            // These independent budgets never borrow time/fuel from the action that notified us.
-            runtime.limits.fuel = runtime.limits.fuel.min(FIXED_ENTRY_FUEL);
-            runtime.limits.memory_mib = runtime.limits.memory_mib.min(16);
-            runtime.limits.deadline_ms = runtime.limits.deadline_ms.min(100);
+            // No fuel, time or memory budget: a listener runs until it finishes or the action that
+            // notified it is cancelled. Its stack stays within the worker thread it shares.
             runtime.limits.stack_kib = Some(runtime.limits.stack_kib.unwrap_or(512).min(512));
             runtime.permissions.files.clear();
             runtime.permissions.command_groups.clear();
@@ -139,13 +137,8 @@ pub fn design_notifications(session: &mut Session, design: Option<DesignToken>, 
             if include_links {
                 event["links"] = json!(links);
             }
-            let invocation = Package {
-                requested_limits: package.requested_limits.clone(),
-                manifest,
-                approval: package.approval.clone(),
-                component: package.component.clone(),
-            };
-            let named = messages::named_fixed_budget(&package.manifest.name, invocation.requested_limits.clone());
+            let invocation = Package { manifest, approval: package.approval.clone(), component: package.component.clone() };
+            let named = messages::named(&package.manifest.name, None, false);
             let result = run_package(&mut scratch, invocation, &listener.entry, &event, None, false)
                 .map_err(named)
                 .and_then(|reply| publish_listener(session, &scratch, &id, &listener.entry, reply.result).map_err(EngineError::from));
@@ -155,6 +148,8 @@ pub fn design_notifications(session: &mut Session, design: Option<DesignToken>, 
                         failures.remove(&listener.entry);
                     }
                 }
+                // A run the app cancelled (a newer change superseded it) is not the listener's failure.
+                Err(EngineError::Plugin(HostError::Cancelled)) => {}
                 Err(error) => {
                     session
                         .plugin_state
@@ -188,21 +183,10 @@ fn retain_failure(session: &mut Session, id: String, error: impl std::fmt::Displ
     session.plugin_state.listener_failures.insert(id, error.to_string().chars().take(4096).collect());
 }
 
-/// Hook for panel support (#19516). Until the panel contract lands, keep only bounded JSON.
+/// Hook for panel support (#19516): a listener's reply, any size. AppState and Session copies
+/// share the retained JSON via Arc.
 pub(super) fn listener_panel_data(session: &mut Session, plugin: &str, entry: &str, data: Value) -> craft_plugin::Result<()> {
-    const MAX_RETAINED_BYTES: usize = 16 * 1024 * 1024;
-    let json_bytes = serde_json::to_vec(&data).map_err(|error| HostError::Trap { reason: error.to_string() })?.len();
-    if json_bytes > MAX_JSON_BYTES {
-        return Err(HostError::LimitExceeded { limit: format!("listener reply exceeds {MAX_JSON_BYTES} JSON bytes") });
-    }
     let key = format!("{plugin}.{entry}");
-    // Measure the prospective map by reference, before publishing anything. This work stays
-    // on the command worker; AppState and Session copies share the retained JSON via Arc.
-    let mut retained: BTreeMap<&str, &Value> = session.plugin_state.listener_data.iter().map(|(key, value)| (key.as_str(), value)).collect();
-    retained.insert(&key, &data);
-    if serde_json::to_vec(&retained).map_err(|error| HostError::Trap { reason: error.to_string() })?.len() > MAX_RETAINED_BYTES {
-        return Err(HostError::LimitExceeded { limit: format!("listener panel data exceeds {MAX_RETAINED_BYTES} retained JSON bytes") });
-    }
     std::sync::Arc::make_mut(&mut session.plugin_state.listener_data).insert(key, data);
     Ok(())
 }
@@ -211,7 +195,7 @@ fn runtime_has_panels(package: &Package) -> bool {
     package.manifest.runtime.as_ref().and_then(|runtime| runtime.ui.as_ref()).is_some()
 }
 
-/// Publish only successful, bounded output from the component's own namespace.
+/// Publish only successful output from the component's own namespace.
 fn publish_listener(session: &mut Session, scratch: &Session, plugin: &str, entry: &str, data: Value) -> craft_plugin::Result<()> {
     let mut candidate = session.scratch();
     if let Some(after) = scratch.plugin_state.panels.get(plugin)
@@ -221,7 +205,6 @@ fn publish_listener(session: &mut Session, scratch: &Session, plugin: &str, entr
         current.data.clone_from(&after.data);
     }
     listener_panel_data(&mut candidate, plugin, entry, data)?;
-    panels::check_retained_data(&candidate)?;
     session.plugin_state.listener_data = candidate.plugin_state.listener_data;
     if let Some(after) = candidate.plugin_state.panels.get(plugin)
         && let Some(current) = session.plugin_state.panels.get_mut(plugin)

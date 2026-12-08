@@ -135,8 +135,8 @@ pub(crate) fn described(app: &mut SolveApp, path: String, plugin: Value) {
                 grant
             })
             .collect(),
-        fuel: fuel_request(&plugin, app.preferences.plugin_max_fuel),
-        memory_mib: memory_request(&plugin, app.preferences.plugin_max_memory_mib),
+        fuel: None,
+        memory_mib: None,
         input_folder: permissions.and_then(|p| p.get("input_folder")).and_then(Value::as_bool).unwrap_or(false),
     };
     let update = match crate::plugin_updates::prepare(app, &path, &plugin) {
@@ -166,19 +166,6 @@ fn browse_folder(app: &mut SolveApp, name: String) {
             grant.folder = path.into();
         }
     });
-}
-
-/// The memory the plugin asks for, in MiB, when that is more than the user's ceiling for plugins:
-/// Install approves it for this package. Within the ceiling there is nothing to approve.
-pub(crate) fn memory_request(plugin: &Value, ceiling: usize) -> Option<usize> {
-    let asked = plugin.pointer("/limits/memory_mib").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok())?;
-    (asked > ceiling && asked <= solidcraft_engine::plugin::MAX_MEMORY_MIB).then_some(asked)
-}
-
-/// The manifest's fuel request when it needs approval above Max plugin fuel.
-pub(crate) fn fuel_request(plugin: &Value, ceiling: u64) -> Option<u64> {
-    let asked = plugin.pointer("/limits/fuel").and_then(Value::as_u64)?;
-    (asked > ceiling && asked <= solidcraft_engine::plugin::MAX_APPROVED_FUEL).then_some(asked)
 }
 
 fn text(plugin: &Value, key: &str) -> String {
@@ -325,12 +312,6 @@ fn permission_changes(old: &solidcraft_engine::plugin::Grants, new: &solidcraft_
         if grants.input_folder {
             entries.insert((3, String::new()), tr!("plugin_install.input_folder").to_string());
         }
-        if let Some(fuel) = grants.fuel {
-            entries.insert((4, fuel.to_string()), tr!("plugin_install.comparison_fuel", value = &fuel.to_string()));
-        }
-        if let Some(memory) = grants.memory_mib {
-            entries.insert((5, memory.to_string()), tr!("plugin_install.comparison_memory", value = &memory.to_string()));
-        }
         entries
     }
     let old = entries(old);
@@ -398,19 +379,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     ui_kit::text(ui, &summary, ui_kit::Text::Report("plugin_install_summary", false));
                 }
                 ui_kit::text(ui, tr!("plugin_install.asks"), ui_kit::Text::Report("plugin_install_asks", false));
-                if lines.is_empty() && ask.grants.memory_mib.is_none() && ask.grants.fuel.is_none() {
+                if lines.is_empty() {
                     ui_kit::text(ui, tr!("plugin_install.asks_nothing"), ui_kit::Text::Hint("plugin_install_nothing"));
                 }
                 for (i, line) in lines.iter().enumerate() {
                     ui.push_id(i, |ui| ui_kit::text(ui, &std::format!("• {line}"), ui_kit::Text::Hint("plugin_install_permission")));
-                }
-                if let Some(fuel) = ask.grants.fuel {
-                    let line = tr!("plugin_install.fuel", fuel = &fuel.to_string(), limit = &app.preferences.plugin_max_fuel.to_string());
-                    ui_kit::text(ui, &std::format!("• {line}"), ui_kit::Text::Hint("plugin_install_fuel"));
-                }
-                if let Some(memory) = ask.grants.memory_mib {
-                    let line = tr!("plugin_install.memory", memory = &memory.to_string(), limit = &app.preferences.plugin_max_memory_mib.to_string());
-                    ui_kit::text(ui, &std::format!("• {line}"), ui_kit::Text::Hint("plugin_install_memory"));
                 }
                 for warning in list(plugin.get("param_warnings")) {
                     ui_kit::status_line(ui, &warning, ui_kit::StatusTone::Warning);
@@ -501,7 +474,7 @@ pub(crate) fn install_now(app: &mut SolveApp, ask: &Ask) {
             })
         })
         .collect();
-    let mut params = json!({"approval": text(&ask.plugin, "approval"), "archive": text(&ask.plugin, "archive"), "replace": replace, "approve":{"command_groups":ask.grants.command_groups,"folders":folders,"fuel":ask.grants.fuel,"memory_mib":ask.grants.memory_mib,"input_folder":ask.grants.input_folder}});
+    let mut params = json!({"approval": text(&ask.plugin, "approval"), "archive": text(&ask.plugin, "archive"), "replace": replace, "approve":{"command_groups":ask.grants.command_groups,"folders":folders,"input_folder":ask.grants.input_folder}});
     if let Some(fields) = params.as_object_mut() {
         fields.insert(if ask.plugin.get("source").is_some() { "url" } else { "path" }.into(), json!(ask.path));
     }
@@ -538,7 +511,7 @@ mod tests {
                 if frame == 5 {
                     let text = crate::test_support::text_shapes(&output).map(|shape| shape.galley.text().to_owned()).collect::<Vec<_>>().join("\n");
                     assert!(text.contains("Install") && text.contains("exports (write)"), "{text}");
-                    assert!(text.contains("10000000000000 fuel") && text.contains("100000000000"), "{text}");
+                    assert!(!text.contains("fuel"), "a plugin has no fuel to approve: {text}");
                     assert!(text.contains("Browse…"), "{text}");
                     if size.x > 1000.0 {
                         assert!(text.contains("Menu: Plugins") && text.contains("Ribbon: Plugins"), "{text}");
@@ -669,14 +642,6 @@ mod tests {
             ]
         );
         assert!(permission_lines(&json!({"capabilities":["commands@0.2"]})).is_empty());
-    }
-
-    #[test]
-    fn plugin_install_asks_for_memory_only_above_the_ceiling() {
-        assert_eq!(memory_request(&json!({"limits":{"memory_mib":1024}}), 128), Some(1024));
-        assert_eq!(memory_request(&json!({"limits":{"memory_mib":64}}), 128), None);
-        assert_eq!(memory_request(&json!({"limits":{"memory_mib":99999}}), 128), None);
-        assert_eq!(memory_request(&json!({}), 128), None);
     }
 
     /// A review says Update for a different incoming version, Replace for the same version,
@@ -982,15 +947,6 @@ mod tests {
     }
 
     #[test]
-    fn plugin_install_asks_for_fuel_only_above_the_default_and_within_the_hard_ceiling() {
-        let default = 100_000_000_000_u64;
-        assert_eq!(fuel_request(&json!({"limits":{"fuel":10_000_000_000_000_u64}}), default), Some(10_000_000_000_000));
-        assert_eq!(fuel_request(&json!({"limits":{"fuel":default}}), default), None);
-        assert_eq!(fuel_request(&json!({"limits":{"fuel":10_000_000_000_001_u64}}), default), None);
-        assert_eq!(fuel_request(&json!({}), default), None);
-    }
-
-    #[test]
     fn install_plugin_reviews_then_installs_and_says_so() {
         let mut h = crate::scenario::Harness::new();
         let plugins = h.dir.join("plugins");
@@ -1045,7 +1001,7 @@ mod tests {
         let grants = &h.app.preferences.plugin_grants["gears"];
         assert!(grants.command_groups.contains("file"));
         assert_eq!(grants.folders[0].folder, h.dir);
-        assert_eq!(serde_json::to_value(grants).unwrap()["fuel"], 10_000_000_000_000_u64);
+        assert!(serde_json::to_value(grants).unwrap().get("fuel").is_none(), "an old fuel request grants nothing");
         // A broken .zip is refused in plain words, with no question.
         let bad = h.dir.join("bad.ZIP");
         std::fs::write(&bad, b"not a zip").unwrap();

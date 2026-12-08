@@ -55,9 +55,6 @@ pub fn declarative(schema: &Value, values: &Value, protected: &BTreeSet<String>)
 /// Apply one reply, or discard it whole with a warning. `complete` runs the full input check;
 /// forms can validate partially filled input while retaining the same field constraints.
 pub fn apply(schema: &Value, values: &Value, protected: &BTreeSet<String>, reply: Option<&str>, complete: bool) -> Result<Update> {
-    if serde_json::to_vec(values).map_err(|_| bad("", "invalid JSON"))?.len() > crate::MAX_JSON_BYTES {
-        return Err(bad("", "input exceeds 1 MiB"));
-    }
     let baseline = declarative(schema, values, protected)?;
     let mut update = Update { values: baseline.clone(), ..Default::default() };
     if let Some(reply) = reply {
@@ -87,15 +84,9 @@ pub fn apply(schema: &Value, values: &Value, protected: &BTreeSet<String>, reply
 }
 
 fn patch(schema: &Value, baseline: &Value, protected: &BTreeSet<String>, reply: &str) -> Result<(BTreeMap<String, FieldPatch>, Value)> {
-    if reply.len() > crate::MAX_JSON_BYTES {
-        return Err(bad("", "hook reply exceeds 1 MiB"));
-    }
     let reply: Value = serde_json::from_str(reply).map_err(|_| bad("", "hook reply must be JSON"))?;
     let reply = reply.as_object().ok_or_else(|| bad("", "hook reply must be an object"))?;
     let properties = schema.get("properties").and_then(Value::as_object).ok_or_else(|| bad("", "no schema fields"))?;
-    if reply.len() > 1024 {
-        return Err(bad("", "too many hook fields"));
-    }
     let mut values = baseline.clone();
     let mut fields = BTreeMap::new();
     // Check all keys and literal values before mutating even the private candidate.
@@ -105,7 +96,7 @@ fn patch(schema: &Value, baseline: &Value, protected: &BTreeSet<String>, reply: 
         for (name, value) in field {
             match name.as_str() {
                 "visible" | "enabled" if value.is_boolean() => {}
-                "hint" if value.as_str().is_some_and(|s| s.len() <= 1024 && !s.chars().any(char::is_control)) => {}
+                "hint" if value.as_str().is_some_and(|s| !s.chars().any(char::is_control)) => {}
                 "choices" if value.is_array() => {}
                 "default" | "value" => crate::input::check_value(property, value).map_err(|_| bad(key, "hook value does not fit the schema"))?,
                 _ => return Err(bad(key, "invalid hook patch key or type")),
@@ -181,10 +172,8 @@ fn patch(schema: &Value, baseline: &Value, protected: &BTreeSet<String>, reply: 
     Ok((fields, values))
 }
 
-pub const MAX_PREFIX_BYTES: u64 = 64 * 1024;
-pub const MAX_UPDATE_BYTES: usize = 64 * 1024;
-pub const DEADLINE_MS: u64 = 500;
-pub const MAX_FUEL: u64 = 5_000_000;
+// A dialog hook has no time, fuel or size limit. It runs off the window thread, and the app
+// cancels it when a newer edit supersedes it or the dialog closes.
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -207,18 +196,11 @@ impl FileFacts {
     }
 }
 
-/// Apply a bounded hook reply to declared fields only. A hook cannot add an input, change its
+/// Apply a hook reply to declared fields only. A hook cannot add an input, change its
 /// type, make a directory into a grant, or replace declarative visibility/choice rules.
 pub fn apply_update(schema: &Value, update: &Value) -> Result<Value> {
-    if update.to_string().len() > MAX_UPDATE_BYTES {
-        return Err(invalid("dialog", "field update exceeds 64 KiB"));
-    }
     let reply = update.as_object().filter(|o| o.len() == 1).ok_or_else(|| invalid("dialog", "reply needs fields"))?;
-    let fields = reply
-        .get("fields")
-        .and_then(Value::as_object)
-        .filter(|f| f.len() <= 256)
-        .ok_or_else(|| invalid("dialog.fields", "requires at most 256 field updates"))?;
+    let fields = reply.get("fields").and_then(Value::as_object).ok_or_else(|| invalid("dialog.fields", "requires field updates"))?;
     let mut out = schema.clone();
     let properties = out.get_mut("properties").and_then(Value::as_object_mut).ok_or_else(|| invalid("dialog.fields", "no declared fields"))?;
     for (name, patch) in fields {
@@ -233,8 +215,8 @@ pub fn apply_update(schema: &Value, update: &Value) -> Result<Value> {
         let target = property.as_object_mut().ok_or_else(|| invalid("dialog.fields", "not a property"))?;
         for key in ["title", "description"] {
             if let Some(value) = patch.get(key) {
-                if !value.as_str().is_some_and(|s| s.len() <= 2048 && !s.chars().any(|c| c.is_control() && c != '\n')) {
-                    return Err(invalid("dialog.fields", "text must be at most 2048 bytes"));
+                if !value.as_str().is_some_and(|s| !s.chars().any(|c| c.is_control() && c != '\n')) {
+                    return Err(invalid("dialog.fields", "text must be printable"));
                 }
                 target.insert(key.into(), value.clone());
             }
@@ -250,10 +232,7 @@ pub fn apply_update(schema: &Value, update: &Value) -> Result<Value> {
                 {
                     return Err(invalid("dialog.fields", "only unconditional string choices may be updated"));
                 }
-                let choices = choices
-                    .as_array()
-                    .filter(|c| !c.is_empty() && c.len() <= 256)
-                    .ok_or_else(|| invalid("dialog.fields", "requires 1..256 choices"))?;
+                let choices = choices.as_array().filter(|c| !c.is_empty()).ok_or_else(|| invalid("dialog.fields", "requires one or more choices"))?;
                 for choice in choices {
                     let value = if key == "oneOf" {
                         let option = choice
@@ -261,7 +240,7 @@ pub fn apply_update(schema: &Value, update: &Value) -> Result<Value> {
                             .filter(|o| o.keys().all(|k| matches!(k.as_str(), "const" | "title" | "description")))
                             .ok_or_else(|| invalid("dialog.fields", "a choice needs const and optional title/description"))?;
                         for label in ["title", "description"] {
-                            if option.get(label).is_some_and(|v| !v.as_str().is_some_and(|s| s.len() <= 2048)) {
+                            if option.get(label).is_some_and(|v| !v.is_string()) {
                                 return Err(invalid("dialog.fields", "invalid choice text"));
                             }
                         }

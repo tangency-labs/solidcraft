@@ -1107,9 +1107,7 @@ impl ComputedCommands {
             && (!self.steps.iter().any(|step| {
                 step.id.eq_ignore_ascii_case("plugin.run")
                     || step.id.split_once('.').is_some_and(|(package, _)| source.plugin_state.packages.contains_key(package))
-            }) || (session.plugin_limits == source.plugin_limits
-                && session.disabled_plugins == source.disabled_plugins
-                && session.plugin_state.same_execution_context(&source.plugin_state)))
+            }) || (session.disabled_plugins == source.disabled_plugins && session.plugin_state.same_execution_context(&source.plugin_state)))
     }
 
     /// Whether the resulting document differs in content from its source.
@@ -1364,8 +1362,6 @@ pub struct Session {
     pub project_construction: bool,
     /// Host preferences; never saved in a design.
     pub disabled_plugins: std::collections::BTreeSet<String>,
-    /// User resource ceilings; never loaded from or saved in a design.
-    pub plugin_limits: plugin::HostLimits,
     /// Trusted package locations and folder grants, kept outside the design.
     pub plugin_state: plugin::AppState,
     /// Trusted UI invocation context; never a command parameter or a saved preference.
@@ -2353,7 +2349,6 @@ impl Session {
             auto_project: true,
             project_construction: false,
             disabled_plugins: Default::default(),
-            plugin_limits: plugin::default_host_limits(),
             plugin_state: plugin::AppState::for_process(),
             plugin_forms_interactive: false,
             param_check: schema::ParamCheck::Off,
@@ -2470,7 +2465,6 @@ impl Session {
         let validation = self.validation();
         let single_surface_analysis = self.single_surface_analysis;
         let disabled_plugins = self.disabled_plugins.clone();
-        let plugin_limits = self.plugin_limits;
         let mut plugin_state = self.plugin_state.clone();
         // A file the design that comes in was opened from named for Update Links stays the user's
         // choice (a KiCad board opened with `doc.open`).
@@ -2517,7 +2511,6 @@ impl Session {
         self.set_validation(validation);
         self.set_single_surface_analysis(single_surface_analysis);
         self.disabled_plugins = disabled_plugins;
-        self.plugin_limits = plugin_limits;
         self.plugin_state = plugin_state;
         self.plugin_state.link_changes = Default::default();
         self.plugin_state.link_reads = Default::default();
@@ -5597,7 +5590,6 @@ impl Session {
             auto_project: self.auto_project,
             project_construction: self.project_construction,
             disabled_plugins: self.disabled_plugins.clone(),
-            plugin_limits: self.plugin_limits,
             plugin_state: {
                 let mut state = self.plugin_state.clone();
                 state.link_reads = Default::default();
@@ -5784,7 +5776,6 @@ impl Session {
             auto_project: self.auto_project,
             project_construction: self.project_construction,
             disabled_plugins: self.disabled_plugins.clone(),
-            plugin_limits: self.plugin_limits,
             plugin_state: {
                 let mut state = self.plugin_state.clone();
                 state.link_reads = Default::default();

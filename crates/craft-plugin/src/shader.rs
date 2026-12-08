@@ -18,18 +18,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{HostError, Result, invalid, valid_id};
 
-pub const MAX_SHADERS: usize = 8;
-/// The largest shader source, in bytes.
-pub const MAX_SOURCE_BYTES: usize = 64 * 1024;
+// A plugin has as many shaders as it likes, its source and texture files any size. A texture
+// larger than the graphics card holds is scaled down to the card's own largest side when loaded,
+// and a state grid larger than that is refused then.
+/// The texture slots of the host's fixed binding layout (`@group(0)`), shared by every shader.
 pub const MAX_TEXTURES: usize = 4;
-/// The most sliders one shader has on its plugin's card (`sc.settings`).
+/// The slider slots of the host's fixed uniform block (`sc.settings`).
 pub const MAX_SETTINGS: usize = 4;
-/// The largest texture file, in bytes.
-pub const MAX_TEXTURE_BYTES: usize = 16 * 1024 * 1024;
-/// The longest side of a texture after the host loads it; larger pictures are scaled down.
-pub const MAX_TEXTURE_SIDE: u32 = 8192;
-/// The largest side of a `state` grid, in texels.
-pub const MAX_STATE_SIDE: u32 = 1024;
 /// Loop iterations and calls of the plugin's own functions one pixel may make, all together. A
 /// loop that reaches the cap ends as if its condition had failed, and a call returns zero at once,
 /// so the work per pixel is bounded by the budget times the size of the source.
@@ -75,9 +70,9 @@ impl ShaderKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ShaderState {
-    /// Texels across, 1 to [`MAX_STATE_SIDE`].
+    /// Texels across, at least 1; no more than the graphics card's largest texture side.
     pub width: u32,
-    /// Texels down, 1 to [`MAX_STATE_SIDE`].
+    /// Texels down, the same.
     pub height: u32,
 }
 
@@ -162,34 +157,30 @@ impl Shader {
 fn plain_file(name: &str, extensions: &[&str]) -> bool {
     let Some((stem, extension)) = name.rsplit_once('.') else { return false };
     extensions.contains(&extension)
-        && (1..=64).contains(&stem.len())
+        && !stem.is_empty()
         && stem.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_'))
         && !stem.starts_with(['-', '_'])
 }
 
 /// A WGSL identifier the host does not reserve: lowercase, digits and `_`, not starting with
-/// `sc_` or a digit, at most 32 characters.
+/// `sc_` or a digit.
 pub fn texture_name(name: &str) -> bool {
-    (1..=32).contains(&name.len())
-        && name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+    name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
         && name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
         && !name.starts_with("sc_")
         && !matches!(name, "sc" | "background" | "tint" | "panel" | "screen" | "state")
 }
 
-/// Checks a manifest's `shaders` list: count, distinct ids, file names and texture names.
+/// Checks a manifest's `shaders` list: distinct ids, file names and texture names.
 pub fn validate(shaders: &[Shader]) -> Result<()> {
-    if shaders.len() > MAX_SHADERS {
-        return Err(invalid("shaders", format!("at most {MAX_SHADERS} shaders")));
-    }
     let mut ids = BTreeSet::new();
     for shader in shaders {
         let field = format!("shaders.{}", shader.id);
         if !valid_id(&shader.id) || !ids.insert(&shader.id) {
             return Err(invalid("shaders", "each shader needs a distinct lowercase id"));
         }
-        if !crate::plain(&shader.name, 80) {
-            return Err(invalid(format!("{field}.name"), "requires 1..80 printable characters"));
+        if !crate::plain(&shader.name) {
+            return Err(invalid(format!("{field}.name"), "requires printable characters"));
         }
         if !plain_file(&shader.source, &["wgsl"]) {
             return Err(invalid(format!("{field}.source"), "must be one lowercase .wgsl file name in the plugin's folder"));
@@ -201,8 +192,8 @@ pub fn validate(shaders: &[Shader]) -> Result<()> {
             if !shader.animated {
                 return Err(invalid(format!("{field}.state"), "needs \"animated\": true, the state is stepped every frame"));
             }
-            if !(1..=MAX_STATE_SIDE).contains(&state.width) || !(1..=MAX_STATE_SIDE).contains(&state.height) {
-                return Err(invalid(format!("{field}.state"), format!("width and height 1 to {MAX_STATE_SIDE} texels")));
+            if state.width == 0 || state.height == 0 {
+                return Err(invalid(format!("{field}.state"), "width and height of at least 1 texel"));
             }
         }
         if shader.textures.len() > MAX_TEXTURES {
@@ -225,9 +216,9 @@ pub fn validate(shaders: &[Shader]) -> Result<()> {
                 return Err(invalid(format!("{field}.textures.{}", texture.name), "must be one lowercase .png or .jpg file name"));
             }
             if let Some(label) = &texture.choose
-                && !crate::plain(label, 40)
+                && !crate::plain(label)
             {
-                return Err(invalid(format!("{field}.textures.{}", texture.name), "choose must be a label of 1..40 printable characters"));
+                return Err(invalid(format!("{field}.textures.{}", texture.name), "choose must be a printable label"));
             }
             if texture.choose.is_some() && shader.kind != ShaderKind::Background {
                 return Err(invalid(format!("{field}.textures.{}", texture.name), "only a background's textures may be chosen"));
@@ -242,7 +233,7 @@ pub fn validate(shaders: &[Shader]) -> Result<()> {
         let mut setting_ids = BTreeSet::new();
         for s in &shader.settings {
             let range = s.min.is_finite() && s.max.is_finite() && s.min < s.max && (s.min..=s.max).contains(&s.default);
-            if !valid_id(&s.id) || !setting_ids.insert(&s.id) || !crate::plain(&s.name, 80) || !range {
+            if !valid_id(&s.id) || !setting_ids.insert(&s.id) || !crate::plain(&s.name) || !range {
                 return Err(invalid(
                     format!("{field}.settings"),
                     "each setting needs a distinct lowercase id, a name, and min < max with the default between them",
@@ -624,9 +615,6 @@ fn refuse(shader: &Shader, reason: impl Into<String>) -> HostError {
 /// Refuses entry points, resource bindings or overrides of the plugin's own, and a missing
 /// `background` or `tint` function (by the shader's kind).
 pub fn compile(shader: &Shader, source: &str) -> Result<Compiled> {
-    if source.len() > MAX_SOURCE_BYTES {
-        return Err(refuse(shader, format!("larger than {} KiB", MAX_SOURCE_BYTES / 1024)));
-    }
     let textures: String = shader
         .textures
         .iter()

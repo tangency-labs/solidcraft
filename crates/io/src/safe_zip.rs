@@ -35,6 +35,9 @@ pub enum Error {
     EntryTooLarge { entry: String, limit: u64 },
     #[error("the .zip unpacks to more than {limit} bytes")]
     TooLarge { limit: u64 },
+    /// The computer has no memory left for the entry's advertised size: refused, never an abort.
+    #[error("not enough memory to unpack `{entry}` ({bytes} bytes)")]
+    OutOfMemory { entry: String, bytes: u64 },
 }
 
 /// The checked relative path of an entry name: `a/b/c`, never absolute, never `..`, `.` or empty
@@ -162,8 +165,14 @@ pub fn read(zip: &[u8], limits: Limits) -> Result<Vec<File>, Error> {
         if entry.size() > limits.max_entry_bytes {
             return Err(Error::EntryTooLarge { entry: shown, limit: limits.max_entry_bytes });
         }
-        let room = if directory { 0 } else { limits.max_entry_bytes.min(limits.max_total_bytes - total) };
-        let mut bytes = Vec::with_capacity(entry.size().min(room) as usize);
+        // Never more than the entry advertises (its data must match that size, checked below), so a
+        // bomb under limits of `u64::MAX` stops at its advertised size; that memory is reserved
+        // fallibly first, so a size the computer cannot hold is refused rather than aborting.
+        let room = if directory { 0 } else { limits.max_entry_bytes.min(limits.max_total_bytes - total).min(entry.size()) };
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(usize::try_from(room.saturating_add(1)).unwrap_or(usize::MAX))
+            .map_err(|_| Error::OutOfMemory { entry: shown.clone(), bytes: room })?;
         (&mut entry).take(room.saturating_add(1)).read_to_end(&mut bytes).map_err(|e| Error::NotAZip(format!("{shown}: {e}")))?;
         let len = bytes.len() as u64;
         if len > limits.max_entry_bytes {
