@@ -2345,9 +2345,9 @@ fn ends_at_sagitta_fit(
 /// `refused` without its size where that is a leg below the smallest a body of `tolerance` builds
 /// ([`is_radius_supported`]: eight times its tolerance): a retry at such a leg is refused for
 /// its size before anything else is read ([`bead_body`]'s first pass, as the planar bead's
-/// frame), so it is not a size that builds, and none is named. 0 is not named either: that
-/// no leg on that side builds would rest on the feet missed at the stations tried, which
-/// are samples, not a proof.
+/// frame), so it is not a size that builds, and none is named. Nor does it say that no leg
+/// builds ([`crate::error::Failure::none_builds`]): that no leg on that side builds would rest
+/// on the feet missed at the stations tried, which are samples, not a proof.
 fn no_leg_below_resolution(tolerance: f64, refused: SolidError) -> SolidError {
     let mut failure = match refused {
         SolidError::Failed(failure) => failure,
@@ -2357,6 +2357,9 @@ fn no_leg_below_resolution(tolerance: f64, refused: SolidError) -> SolidError {
         if matches!(fit.measure, FitMeasure::Leg) && !is_radius_supported(fit.size, tolerance) {
             failure.fit = None;
         }
+    }
+    if failure.none_builds == Some(FitMeasure::Leg) {
+        failure.none_builds = None;
     }
     SolidError::Failed(failure)
 }
@@ -2386,9 +2389,18 @@ fn smallest_sagitta_fit(
         SolidError::Failed(failure) => failure,
         other => return other,
     };
+    // where no sagitta builds, the joints after `at` are looked at as for a sagitta of 0:
+    // none fits below it, and one that fails otherwise is returned as for any sagitta
+    let none = (failure.none_builds == Some(FitMeasure::Sagitta)).then_some(Fit::closed(
+        0.0,
+        FitMeasure::Sagitta,
+        Bound::AtMost,
+        None,
+    ));
     let Some(mut fit) = failure
         .fit
         .filter(|f| matches!(f.measure, FitMeasure::Sagitta))
+        .or(none)
     else {
         return SolidError::Failed(failure);
     };
@@ -2415,7 +2427,7 @@ fn smallest_sagitta_fit(
             failure.site.edge = edge;
         }
     }
-    failure.fit = Some(fit);
+    failure.set_fit(fit);
     SolidError::Failed(failure)
 }
 

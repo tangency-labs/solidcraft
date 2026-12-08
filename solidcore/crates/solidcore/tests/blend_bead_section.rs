@@ -3979,6 +3979,11 @@ fn a_face_narrower_than_the_body_s_resolution_leaves_no_room() {
             );
             // no leg builds: no fit, as no size is one
             assert_eq!(planar.fit(), None, "{leg} along {face:?}, planar: {planar:?}");
+            assert_eq!(
+                planar.none_builds(),
+                Some(solidcore::error::FitMeasure::Leg),
+                "{leg} along {face:?}, planar: {planar:?}"
+            );
             // the whole edge named: the foot blend's
             let err = weld_bead_body(
                 &mut k,
