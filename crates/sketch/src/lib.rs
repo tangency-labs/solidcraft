@@ -154,6 +154,7 @@ pub use link::SketchPlacement;
 pub use link::SurfaceDirection;
 pub use link::TextExprs;
 pub use link::sketch_axis_geom;
+pub use model::AddedMark;
 pub use model::CEILING_CONSTRAINTS;
 pub use model::CEILING_CURVES;
 pub use model::CEILING_POINTS;
