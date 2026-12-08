@@ -455,6 +455,15 @@ fn differing<'a>(saved: &'a ModelState, rebuilt: &ModelState) -> Vec<(&'a ModelB
         .collect()
 }
 
+/// Whether `kept` leaves out the state of an Import feature of `doc`, which adopting it would
+/// evaluate again.
+fn evaluates_an_import_again(doc: &Document, kept: &SavedModel) -> bool {
+    let Some(records) = kept.records.get("features").and_then(serde_json::Value::as_array) else {
+        return true;
+    };
+    doc.features.iter().zip(records).any(|(f, r)| matches!(f.kind, FeatureKind::Import { .. }) && r.get("state").is_none())
+}
+
 /// Keep the saved model `saved` of the design `s` just opened and rebuilt, where a body of the
 /// rebuild differs from it (see the module notes). Returns what the open says about it: nothing
 /// when every body matches.
@@ -694,8 +703,16 @@ impl Recheck {
         let rebuild = move || {
             // Evaluated as an open that rebuilds first evaluates it ([`Session::opened_validating`]),
             // which first brings the stored body names of its imports in line with this version's
-            // reader of their files (#13382).
-            let opened = solidcraft_doc::progress::watch(watched.clone(), || Session::opened_validating((*design).clone(), None, validation));
+            // reader of their files (#13382). That build's results are kept up to the first
+            // feature this build may make otherwise (its kernel families' numbers differ,
+            // `SavedModel::up_to_first_changed`): only that feature and those after it are
+            // evaluated. Else the design is evaluated whole.
+            // An import evaluated again would take its stored body names by this reader's
+            // numbering without the realign (#13382): a design whose kept model leaves one out is
+            // evaluated whole, which realigns it first.
+            let kept = against.as_ref().and_then(SavedModel::up_to_first_changed).filter(|kept| !evaluates_an_import_again(&design, kept));
+            let opened =
+                solidcraft_doc::progress::watch(watched.clone(), || Session::opened_validating((*design).clone(), kept.as_ref(), validation));
             let realigned = (*opened.doc != *design).then(|| opened.doc.clone());
             let design = opened.doc;
             let model = opened.model;

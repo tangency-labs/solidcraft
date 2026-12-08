@@ -127,12 +127,12 @@ pub(crate) fn as_placements(s: &Session, objects: &[Sel]) -> Vec<Sel> {
     out
 }
 
-/// A new pattern opened on components selected in the Browser patterns those components: its
-/// Object Type starts as Components with them (#27872). Their bodies are kept for Bodies, so that
+/// A new pattern or Mirror opened on components selected in the Browser takes those components: its
+/// Object Type starts as Components with them (#27872, #8400). Their bodies are kept for Bodies, so that
 /// switching to it gives what the dialog used to open with. A selection that also holds bodies,
-/// faces, edges or features opens as before, and so do Mirror and an edit, which take no components.
+/// faces, edges or features opens as before, and so does an edit, which takes no components.
 pub(crate) fn start_with_components(d: &mut Dialog, s: &Session, preselection: &[Sel]) {
-    if !matches!(d.kind, Kind::PatternRect { .. } | Kind::PatternCirc { .. } | Kind::PathPattern { .. }) || d.editing.is_some() {
+    if !matches!(d.kind, Kind::PatternRect { .. } | Kind::PatternCirc { .. } | Kind::PathPattern { .. } | Kind::Mirror) || d.editing.is_some() {
         return;
     }
     let mixed = |x: &Sel| matches!(x, Sel::Body { .. } | Sel::Face { .. } | Sel::Edge { .. } | Sel::Vertex { .. } | Sel::Feature { .. });
