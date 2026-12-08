@@ -899,6 +899,50 @@ fn step_export_with_pmi_writes_plane_dimensions_on_their_faces_and_edges() {
     assert_eq!((text.matches("PLUS_MINUS_TOLERANCE(").count(), text.matches("TOLERANCE_VALUE(").count()), (1, 0), "{text}");
 }
 
+/// A distance from the hole's centre (its projected circle's centre point) to the left side edge
+/// ends on the hole's axis, a centre of symmetry derived from its cylinder face.
+#[test]
+fn step_export_with_pmi_writes_a_distance_from_a_hole_s_centre_on_its_axis() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": plane, "entities": [{"edge": [46, 0, 15], "body": "Box"}], "type": "diameter", "text_at": [60, 30]}),
+    );
+    let circle =
+        s.doc.annotations.planes[0].sketch.curves.iter().find(|c| matches!(c.kind, solidcraft_sketch::CurveKind::Circle { .. })).unwrap().id.clone();
+    run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": plane, "entities": [format!("{circle}.center"), {"edge": [0, 0, 15], "body": "Box"}], "text_at": [20, -15]}),
+    );
+    let dir = std::env::temp_dir().join(format!("solidcraft-pmi-centre-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Box.step");
+    let reply = run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(reply["pmi"]["dimensions"].as_u64(), Some(2), "{reply}");
+    let ex = solidcraft_kernel::api::record::step::p21::parse(&text).unwrap();
+    let named = |kind: &str| ex.entities.iter().filter(|(_, e)| e.name() == kind).map(|(id, e)| (*id, e)).collect::<Vec<_>>();
+    let centres = named("CENTRE_OF_SYMMETRY");
+    let [(centre, _)] = centres.as_slice() else { panic!("one centre\n{text}") };
+    let locations = named("DIMENSIONAL_LOCATION");
+    let [(_, location)] = locations.as_slice() else { panic!("one distance\n{text}") };
+    let ends = [location.params()[2].as_ref_id(), location.params()[3].as_ref_id()];
+    assert!(ends.contains(&Some(*centre)), "{text}");
+    // Its axis: x 40, z 15, along y.
+    let usage = named("GEOMETRIC_ITEM_SPECIFIC_USAGE").into_iter().find(|(_, u)| u.params()[2].as_ref_id() == Some(*centre)).unwrap().1;
+    let axis = ex.get(usage.params()[4].as_ref_id().unwrap()).unwrap();
+    assert_eq!(axis.name(), "AXIS1_PLACEMENT");
+    let numbers = |id: u64| -> Vec<f64> { ex.get(id).unwrap().params()[1].as_list().unwrap().iter().map(|x| x.as_f64().unwrap()).collect() };
+    let point = numbers(axis.params()[1].as_ref_id().unwrap());
+    let direction = numbers(axis.params()[2].as_ref_id().unwrap());
+    assert!((point[0] - 40.0).abs() < 1e-9 && (point[2] - 15.0).abs() < 1e-9, "{point:?}");
+    assert!((direction[1].abs() - 1.0).abs() < 1e-12, "{direction:?}");
+}
+
 /// A Ø with a count (`2×`) is written on a pattern of the body's like holes, which the kernel finds;
 /// a count that does not match them is listed, not written.
 #[test]
@@ -912,7 +956,11 @@ fn step_export_with_pmi_writes_a_counted_diameter_on_a_pattern_of_like_holes() {
         );
     }
     let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
-    run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": [{"edge": [19, 0, 15], "body": "Box"}], "type": "diameter", "text_at": [15, 30]}));
+    run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": plane, "entities": [{"edge": [19, 0, 15], "body": "Box"}], "type": "diameter", "text_at": [15, 30]}),
+    );
     let id = s.doc.annotations.planes[0].sketch.constraints.iter().find(|c| c.kind.is_dimension()).unwrap().id.clone();
     let export = |s: &mut Session| {
         let dir = std::env::temp_dir().join(format!("solidcraft-pmi-count-{}", std::process::id()));
@@ -934,12 +982,18 @@ fn step_export_with_pmi_writes_a_counted_diameter_on_a_pattern_of_like_holes() {
     let sizes = named("DIMENSIONAL_SIZE");
     assert_eq!(sizes.iter().map(|(_, d)| d.params()[0].as_ref_id()).collect::<Vec<_>>(), [Some(*group)], "{text}");
     // Two members, each the faces of one Ø8 hole: cylinders of radius 4.
-    let members: Vec<u64> =
-        named("SHAPE_ASPECT_RELATIONSHIP").iter().filter(|(_, r)| r.params()[2].as_ref_id() == Some(*group)).map(|(_, r)| r.params()[3].as_ref_id().unwrap()).collect();
+    let members: Vec<u64> = named("SHAPE_ASPECT_RELATIONSHIP")
+        .iter()
+        .filter(|(_, r)| r.params()[2].as_ref_id() == Some(*group))
+        .map(|(_, r)| r.params()[3].as_ref_id().unwrap())
+        .collect();
     assert_eq!(members.len(), 2, "{text}");
     for m in members {
-        let faces: Vec<u64> =
-            named("GEOMETRIC_ITEM_SPECIFIC_USAGE").iter().filter(|(_, u)| u.params()[2].as_ref_id() == Some(m)).map(|(_, u)| u.params()[4].as_ref_id().unwrap()).collect();
+        let faces: Vec<u64> = named("GEOMETRIC_ITEM_SPECIFIC_USAGE")
+            .iter()
+            .filter(|(_, u)| u.params()[2].as_ref_id() == Some(m))
+            .map(|(_, u)| u.params()[4].as_ref_id().unwrap())
+            .collect();
         assert!(!faces.is_empty(), "{text}");
         for f in faces {
             let surface = ex.get(ex.get(f).unwrap().params()[2].as_ref_id().unwrap()).unwrap();

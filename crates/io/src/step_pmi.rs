@@ -118,6 +118,11 @@ fn size_faces(bodies: &[&ModelBody], plane: &AnnotationPlane, constraint: &str) 
     let (ConstraintKind::Diameter { c: curve, .. } | ConstraintKind::Radius { c: curve, .. }) = c.kind else {
         return Err("its dimension is not a Ø or R; other sizes are not written yet".into());
     };
+    circle_faces(bodies, sketch, curve)
+}
+
+/// The faces a projected circle `curve` of `sketch` lies on, as [`size_faces`] finds them.
+fn circle_faces(bodies: &[&ModelBody], sketch: &Sketch, curve: usize) -> Result<Vec<PmiFace>, String> {
     let link = sketch.curves.get(curve).and_then(|x| x.link.as_deref()).and_then(|id| sketch.links.iter().find(|l| l.id == id));
     let Some(link) = link else { return Err("its dimension's circle is not projected from the model".into()) };
     let (LinkSource::Edge { body, at } | LinkSource::Face { body, at }) = &link.source else {
@@ -234,16 +239,19 @@ fn dimension(bodies: &[&ModelBody], plane: &AnnotationPlane, c: &Constraint) -> 
         return Err("a count of like features is written on a Ø or R only".into());
     }
     let sketch = &plane.sketch;
-    let centre = |p: usize| {
-        sketch
-            .curves
-            .iter()
-            .any(|cu| matches!(cu.kind, CurveKind::Circle { c: at, .. } | CurveKind::Arc { c: at, .. } | CurveKind::Ellipse { c: at, .. } if at == p))
+    // The circle or arc whose centre point `p` is (an ellipse's centre is not written).
+    let centre = |p: usize| -> Option<usize> {
+        sketch.curves.iter().position(|cu| matches!(cu.kind, CurveKind::Circle { c: at, .. } | CurveKind::Arc { c: at, .. } if at == p))
     };
     // A point's end: the projected curve it ends, else the point's own link.
     let point_end = |p: usize| -> Result<PmiItem, String> {
-        if centre(p) {
-            return Err("one of its ends is a circle's centre; a distance from an axis is not written yet".into());
+        // A circle's centre: the axis of the hole or boss the circle was projected from.
+        if let Some(curve) = centre(p) {
+            let faces = circle_faces(bodies, sketch, curve)?;
+            let [face] = faces.as_slice() else {
+                return Err("one of its ends is a circle's centre whose circle lies on more than one curved face".into());
+            };
+            return Ok(PmiItem::Centre(*face));
         }
         let ended = sketch.curves.iter().enumerate().find_map(|(ci, cu)| {
             let (a, b) = cu.kind.ends()?;
@@ -347,7 +355,9 @@ pub(crate) fn step_pmi(annotations: &Annotations, units: &str, bodies: &[&ModelB
                         continue;
                     }
                     Ok(PmiDimension { measured: PmiMeasured::PatternSize { .. }, .. }) => {
-                        report.not_written.push(format!("datum {} on {}: a datum on a pattern of features is not written yet", d.letters, plane.name));
+                        report
+                            .not_written
+                            .push(format!("datum {} on {}: a datum on a pattern of features is not written yet", d.letters, plane.name));
                         continue;
                     }
                     _ => {}
