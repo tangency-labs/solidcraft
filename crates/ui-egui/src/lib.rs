@@ -25,6 +25,7 @@ pub mod agent_cursor;
 pub mod agent_label;
 pub mod ai_connect;
 pub use solidcraft_ui_kit::app_bar;
+pub(crate) mod assemble_snap;
 #[cfg(feature = "bench-support")]
 #[doc(hidden)]
 pub mod bench_support;
@@ -206,6 +207,7 @@ pub(crate) mod model_notes;
 pub(crate) mod model_weld_symbols;
 pub(crate) mod motion;
 pub mod occurrence_drag;
+pub mod occurrence_rotate;
 #[cfg(test)]
 mod pattern_arrow_tests;
 #[cfg(test)]

@@ -1,6 +1,6 @@
 //! Raw, clamped native tensor charts and closed raw pcurve trims.
 use super::tensor::{self as ray, Control, Interval as I, MAX_DEGREE, ProofError, RayProof};
-use crate::ray_spline::{Axis, Grid, MAX_CONTROLS, MAX_SPANS, Span, SplineError, reserved, trim_parity};
+use solidcore::eval::ray_spline::{Axis, Grid, MAX_CONTROLS, MAX_SPANS, Span, SplineError, reserved, trim_parity};
 use solidcore_record::brep::blend::BlendDefinition;
 use solidcore_record::brep::{Brep, Curve2, Face, Loop, Surface, Vertex};
 
@@ -9,13 +9,20 @@ const MAX_TRIM_EDGES: usize = 4_096;
 type Result<T> = std::result::Result<T, FaceError>;
 type Rect = [[f64; 2]; 2];
 
+/// Why one face could not be prepared or proved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FaceError {
+    /// The face is not in the record, or its domain is not a finite rectangle.
     InvalidFace,
+    /// The face's surface has no chart the proof reads.
     UnsupportedSurface,
+    /// The face's spline is outside the proof's limits.
     UnsupportedSpline,
+    /// The face's trim does not close into loops the proof can classify.
     UnqualifiedTrim,
+    /// The face is larger than the proof's caps.
     GeometryBudget,
+    /// The proof stopped ([`ProofError`] says why).
     Proof(ProofError),
 }
 
@@ -35,12 +42,16 @@ impl From<SplineError> for FaceError {
     }
 }
 
+/// What a ray meets on one face.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FaceProof {
+    /// The ray does not meet the face's material in its interval.
     Miss,
     /// Raw face (u,v) and t in `origin + t * direction`.
     Unique {
+        /// The enclosure of the hit's (u, v).
         uv: Rect,
+        /// The enclosure of the hit's ray parameter.
         depth: [f64; 2],
     },
     /// At least two distinct certified material hits in different open spans.
@@ -49,6 +60,7 @@ pub enum FaceProof {
     Unresolved,
 }
 
+/// One face's chart and trim, ready to prove rays against.
 pub struct PreparedFace {
     surface: Sheet,
     trim: Trim,
@@ -68,6 +80,8 @@ impl PreparedFace {
         Ok(Self { surface, trim })
     }
 
+    /// Prove what `origin + t * direction` meets on the face for t in `ray_parameter`.
+    #[allow(clippy::indexing_slicing)] // `i` < 3 from `from_fn` indexes the [f64; 3] origin and direction
     pub fn prove(&self, origin: [f64; 3], direction: [f64; 3], ray_parameter: [f64; 2], work: &mut usize) -> Result<FaceProof> {
         let [u, v] = &self.surface.spans;
         let degree = self.surface.degree;
@@ -127,6 +141,7 @@ impl PreparedFace {
     }
 }
 
+#[allow(clippy::indexing_slicing)] // `i` < 2 from `from_fn` indexes the [_; 2] rectangles
 fn raw_uv(uv: Rect, domain: Rect) -> [I; 2] {
     std::array::from_fn(|i| {
         let lo = I::point(domain[i][0]);
@@ -169,6 +184,7 @@ impl Sheet {
     /// Enclose the connector when both pcurve endpoints lie on one retained
     /// chart side and one boundary span. The exact boundary row supplies the
     /// complete lift without guessing a closure across the chart interior.
+    #[allow(clippy::indexing_slicing)] // `axis`, `varying` < 2 index the [_; 2] uv, degree and spans
     fn side_lift(&self, uv: [[I; 2]; 2], work: &mut usize) -> Result<[I; 3]> {
         if uv.iter().flatten().any(|v| !v.is_finite()) {
             return Err(FaceError::UnqualifiedTrim);
@@ -208,7 +224,7 @@ impl Sheet {
                 at[varying] = span.start + i;
                 *point = self.grid.get(at)?;
             }
-            let [x, y, z, w] = ray::curve_value(&points[..=degree], unit, work)?;
+            let [x, y, z, w] = ray::curve_value(points.get(..=degree).ok_or(FaceError::UnsupportedSpline)?, unit, work)?;
             if !w.is_finite() || w.lo <= 0.0 {
                 return Err(FaceError::UnqualifiedTrim);
             }
@@ -220,6 +236,7 @@ impl Sheet {
     /// Some native trim endpoints land a few representable steps inward
     /// from a chart corner. Bound the entire connector in its corner span.
     /// The caller still has to certify this lift against the native vertex.
+    #[allow(clippy::indexing_slicing)] // `axis` < 2 indexes the [_; 2] corners and spans
     fn corner_lift(&self, uv: [[I; 2]; 2], work: &mut usize) -> Result<[I; 3]> {
         for (corner, nearby) in [(uv[0], uv[1]), (uv[1], uv[0])] {
             let locate = |axis: usize| {
@@ -247,14 +264,14 @@ impl Sheet {
             let [nu, nv] = self.degree.map(|n| n + 1);
             ray::spend(work, nu * nv)?;
             let mut rows = [[I::ZERO; 4]; MAX_DEGREE + 1];
-            for (j, row) in rows[..nv].iter_mut().enumerate() {
+            for (j, row) in rows.get_mut(..nv).ok_or(FaceError::UnsupportedSpline)?.iter_mut().enumerate() {
                 let mut controls = [[I::ZERO; 4]; MAX_DEGREE + 1];
-                for (i, point) in controls[..nu].iter_mut().enumerate() {
+                for (i, point) in controls.get_mut(..nu).ok_or(FaceError::UnsupportedSpline)?.iter_mut().enumerate() {
                     *point = self.grid.get([u + i, v + j])?;
                 }
-                *row = ray::curve_value(&controls[..nu], s, work)?;
+                *row = ray::curve_value(controls.get(..nu).ok_or(FaceError::UnsupportedSpline)?, s, work)?;
             }
-            let [x, y, z, w] = ray::curve_value(&rows[..nv], t, work)?;
+            let [x, y, z, w] = ray::curve_value(rows.get(..nv).ok_or(FaceError::UnsupportedSpline)?, t, work)?;
             if !w.is_finite() || w.lo <= 0.0 {
                 return Err(FaceError::UnqualifiedTrim);
             }
@@ -269,7 +286,7 @@ impl Sheet {
         let mut controls = ray::allocate(size[0] * size[1])?;
         for (u, row) in rows.iter().enumerate() {
             for (v, &p) in row.iter().enumerate() {
-                controls[v * size[0] + u] = positive(point(p))?;
+                *controls.get_mut(v * size[0] + u).ok_or(FaceError::InvalidFace)? = positive(point(p))?;
             }
         }
         let mut grid = Grid::new(size, controls)?;
@@ -283,10 +300,12 @@ impl Sheet {
     }
 }
 
+#[allow(clippy::indexing_slicing)] // `i` < 3 from `from_fn` indexes the [f64; 3] points
 fn through_axes(origin: [f64; 3], u_point: [f64; 3], v_point: [f64; 3]) -> [[I; 3]; 2] {
     [u_point, v_point].map(|p| std::array::from_fn(|i| I::point(p[i]).sub(I::point(origin[i]))))
 }
 
+#[allow(clippy::indexing_slicing)] // `i` < 4 gives `i % 2`, `i / 2` < 2 for the [_; 2] domain; `j` < 3 for the [_; 3] vectors
 fn plane_controls(origin: [f64; 3], du: [I; 3], dv: [I; 3], domain: Rect, work: &mut usize) -> Result<[Control; 4]> {
     if origin.iter().any(|x| !x.is_finite()) || du.iter().chain(&dv).any(|x| !x.is_finite()) {
         return Err(FaceError::InvalidFace);
@@ -331,7 +350,7 @@ pub(super) fn world_bounds(face: &Face, work: &mut usize) -> Result<[I; 3]> {
         Surface::RationalSpline { u_knots, v_knots, homogeneous } => tensor_bounds([u_knots, v_knots], homogeneous, |p| p, domain, work),
         Surface::Cylinder { frame, radius } => revolved_bounds(frame, domain[1], I::point(*radius)),
         Surface::Cone { frame, radius_at_origin, half_angle } => {
-            let tangent = half_angle.tan();
+            let tangent = solidcore::math::det::tan(*half_angle);
             let slope = I { lo: tangent.next_down(), hi: tangent.next_up() };
             let height = I { lo: domain[1][0], hi: domain[1][1] };
             revolved_bounds(frame, domain[1], I::point(*radius_at_origin).add(height.mul(slope)))
@@ -358,6 +377,7 @@ fn sphere_bounds(center: [f64; 3], radius: I) -> Result<[I; 3]> {
     bounds.iter().all(|bound| bound.is_finite()).then_some(bounds).ok_or(FaceError::UnsupportedSurface)
 }
 
+#[allow(clippy::indexing_slicing)] // `d` < 3 from `from_fn` indexes the [_; 3] frame and axes
 fn revolved_bounds(frame: &solidcore_record::brep::Frame, height: [f64; 2], radius: I) -> Result<[I; 3]> {
     let x = frame.x_axis.map(I::point);
     let y = frame.y_axis.map(I::point);
@@ -380,6 +400,7 @@ fn tensor_bounds<T: Copy>(knots: [&[f64]; 2], rows: &[Vec<T>], point: impl Fn(T)
     control_bounds(rows.iter().flatten().copied().map(|p| positive(point(p))))
 }
 
+#[allow(clippy::indexing_slicing)] // `i` < 3 from `from_fn` indexes the [I; 3] bounds
 fn control_bounds(controls: impl Iterator<Item = Result<Control>>) -> Result<[I; 3]> {
     let mut bounds = None;
     for p in controls {
@@ -490,6 +511,7 @@ impl Trim {
     }
 }
 
+#[allow(clippy::indexing_slicing)] // `i` < 3 from `from_fn` indexes the [_; 3] origin and axes
 fn native_trim_join(
     face: &Face,
     surface: &Sheet,
@@ -541,6 +563,7 @@ fn native_trim_join(
     Ok(band)
 }
 
+#[allow(clippy::indexing_slicing)] // the literal indices 0, 1, 3 are below the controls' length 4
 fn same_endpoint(a: Control, b: Control) -> bool {
     // Exact homogeneous equality suffices. Different weights can represent the
     // same point, but a tolerance or equal enclosing interval does not prove it.
@@ -553,7 +576,7 @@ fn trim_spline(curve: &Curve2, range: [f64; 2], work: &mut usize) -> Result<Vec<
         Curve2::RationalSpline { knots, homogeneous } => (knots, homogeneous.len()),
     };
     let mut axis = Axis::new(knots, count, work)?;
-    let range = crate::ray_spline::clamp_trim_range(range, axis.domain()?).ok_or(FaceError::UnqualifiedTrim)?;
+    let range = solidcore::eval::ray_spline::clamp_trim_range(range, axis.domain()?).ok_or(FaceError::UnqualifiedTrim)?;
     ray::spend(work, 4 * count)?;
     let mut controls = ray::allocate(count)?;
     for (i, p) in controls.iter_mut().enumerate() {
