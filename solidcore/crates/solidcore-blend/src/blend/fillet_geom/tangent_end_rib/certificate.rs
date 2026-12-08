@@ -415,7 +415,11 @@ fn solve_over(cols: [V3<Ivl>; 3], b: V3<Ivl>) -> Option<[Ivl; 3]> {
             let size = cb.iter().fold(0.0_f64, |m, x| cmax(m, x.mag()));
             [(Ivl::from(size) / (Ivl::from(1.0) - Ivl::from(q))).hi; 3]
         }
-        Some(d) => radii_in(&cb.map(Ivl::mag), (Ivl::from(1.0) - Ivl::from(q)).lo, Some(&d)),
+        Some(d) => radii_in(
+            &cb.map(Ivl::mag),
+            (Ivl::from(1.0) - Ivl::from(q)).lo,
+            Some(&d),
+        ),
     };
     if !r.iter().all(|x| x.is_finite()) {
         return None;
