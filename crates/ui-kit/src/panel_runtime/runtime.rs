@@ -49,7 +49,7 @@ impl ContentOwner {
     pub fn validate(&self) -> PanelResult<()> {
         match self {
             Self::Application => Ok(()),
-            Self::Workspace(id) => valid_id(&id.0),
+            Self::Workspace(id) => valid_workspace_id(&id.0),
             Self::Document(id) => valid_id(&id.0),
             Self::Window(id) => valid_id(&id.0),
         }
@@ -67,7 +67,7 @@ pub struct RuntimeEnvironment {
 }
 impl RuntimeEnvironment {
     pub fn validate(&self) -> PanelResult<()> {
-        valid_id(&self.workspace.0)?;
+        valid_workspace_id(&self.workspace.0)?;
         valid_id(&self.window.0)?;
         valid_id(&self.viewport.0)?;
         if let Some(doc) = &self.document {
@@ -1337,6 +1337,23 @@ impl PanelRuntime {
         if self.destroyed_owners.len() >= MAX_RETAINED_OWNERS && !self.destroyed_owners.contains(owner) {
             return Err(error(Rule::CollectionLimit, "destroyed owner cap"));
         }
+        self.drop_owner_controllers(owner, local)?;
+        self.destroyed_owners.insert(owner.clone());
+        Ok(())
+    }
+
+    /// A design closed: its content controllers go, as with [`Self::destroy_owner`], so the
+    /// retained document owners count the open designs only. No tombstone is kept, as a closed
+    /// design's id never comes back (each opening gets a new one); without this every design
+    /// opened in a session kept its owner, and from the 32nd on a design had no panels (#25366).
+    pub fn release_document(&mut self, document: &DocumentId, local: &mut dyn PanelLocalServices) -> PanelResult<()> {
+        self.require_live()?;
+        let owner = ContentOwner::Document(document.clone());
+        owner.validate()?;
+        self.drop_owner_controllers(&owner, local)
+    }
+
+    fn drop_owner_controllers(&mut self, owner: &ContentOwner, local: &mut dyn PanelLocalServices) -> PanelResult<()> {
         for (key, retained) in &self.controllers {
             if key.owner == *owner {
                 retained.controller.prepare_lifecycle(&LifecycleEvent::DestroyOwner)?;
@@ -1350,7 +1367,6 @@ impl PanelRuntime {
             retained.controller.lifecycle(&LifecycleEvent::DestroyOwner);
             false
         });
-        self.destroyed_owners.insert(owner.clone());
         Ok(())
     }
 

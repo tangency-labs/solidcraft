@@ -251,8 +251,11 @@ fn laid_out(brep: &b::Brep, trusted: bool, analytic: bool, bare: &HashSet<(u32, 
         // parameterised on, whose range and trims these are (FACE_NURBS_FORM). A revolution
         // (SMLib has no class for one) is that form alone, a NURBS face. A ball patch is its form
         // too, as a NURBS face's block under its own kind, with its sphere as its definition.
-        let form_is_face =
-            f.nurbs.is_some() && matches!(f.surface, b::Surface::PlacedRevolution { .. } | b::Surface::BallPatch { .. } | b::Surface::Blend { .. });
+        let form_is_face = f.nurbs.is_some()
+            && matches!(
+                f.surface,
+                b::Surface::PlacedRevolution { .. } | b::Surface::BallPatch { .. } | b::Surface::Blend { .. } | b::Surface::Sweep { .. }
+            );
         let spline = match (&f.nurbs, &f.surface) {
             (Some(n), b::Surface::BallPatch { center, radius }) => ball_patch(&mut a, n, *center, *radius, f.domain)?,
             (Some(n), _) if form_is_face => surface(&mut a, n, f.domain, analytic)?,
@@ -466,6 +469,7 @@ fn surface(a: &mut Arrays, s: &b::Surface, domain: [[f64; 2]; 2], analytic_plane
         b::Surface::PlacedRevolution { profile, origin, axis, matrix, forward } => revolution(a, profile, *origin, *axis, matrix, *forward, domain)?,
         b::Surface::BallPatch { .. } => return Err(Unsupported::Invalid("a ball patch without its NURBS form")),
         b::Surface::Blend { .. } => return Err(Unsupported::Invalid("a blend without its NURBS form")),
+        b::Surface::Sweep { .. } => return Err(Unsupported::Invalid("a sweep without its NURBS form")),
     }
     Ok(false)
 }
@@ -745,7 +749,13 @@ impl crate::Brep {
     /// (`solidcore_ops::blend_definition::adopt`). A net its definition does not certify refuses
     /// the body.
     fn adopt(self, record: &b::Brep) -> crate::Result<crate::Brep> {
-        let faces: Vec<(usize, &solidcore_record::brep::blend::BlendDefinition)> = record
+        self.adopt_unchecked(record, &[])
+    }
+
+    /// [`Self::adopt`], the blend faces `unchecked` names (record indices, sorted) taken as built
+    /// with "Certify geometry" off: unproved and marked ([`crate::core::definition::adopt_unchecked`]).
+    fn adopt_unchecked(self, record: &b::Brep, unchecked: &[usize]) -> crate::Result<crate::Brep> {
+        let all: Vec<(usize, &solidcore_record::brep::blend::BlendDefinition)> = record
             .faces
             .iter()
             .enumerate()
@@ -754,13 +764,36 @@ impl crate::Brep {
                 _ => None,
             })
             .collect();
-        if faces.is_empty() {
+        let sweeps: Vec<(usize, &solidcore_record::brep::sweep::SweepDefinition)> = record
+            .faces
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| match &f.surface {
+                b::Surface::Sweep { definition } => Some((i, definition.as_ref())),
+                _ => None,
+            })
+            .collect();
+        let (marked, faces): (Vec<_>, Vec<_>) = all.into_iter().partition(|(i, _)| unchecked.binary_search(i).is_ok());
+        if faces.is_empty() && marked.is_empty() && sweeps.is_empty() {
             return Ok(self);
         }
         if crate::core::counts(self.core())?[0] != record.faces.len() {
+            // A sweep's definition is only its label: a body whose faces the build changed (a
+            // healed record) goes on without them, as it did before records kept them.
+            if faces.is_empty() && marked.is_empty() {
+                return Ok(self);
+            }
             return Err(crate::Error::Record(Unsupported::Invalid("the body built has another number of faces than its record")));
         }
-        crate::core::definition::adopt(self.core(), &faces)?;
+        if !faces.is_empty() {
+            crate::core::definition::adopt(self.core(), &faces)?;
+        }
+        if !marked.is_empty() {
+            crate::core::definition::adopt_unchecked(self.core(), &marked)?;
+        }
+        if !sweeps.is_empty() {
+            crate::core::definition::adopt_sweeps(self.core(), &sweeps)?;
+        }
         Ok(self)
     }
 
@@ -783,7 +816,11 @@ impl crate::Brep {
     }
 
     pub(crate) fn from_arrays(a: &Arrays) -> crate::Result<crate::Brep> {
-        let (body, proven) = crate::core::from_arrays_with_shell_order(a, false)?;
+        Self::from_arrays_with_shell_order(a, false)
+    }
+
+    fn from_arrays_with_shell_order(a: &Arrays, shell_order_proven: bool) -> crate::Result<crate::Brep> {
+        let (body, proven) = crate::core::from_arrays_with_shell_order(a, shell_order_proven)?;
         Ok(Self { enclosing_shell_order_proven: proven, ..Self::made_core(body) })
     }
 
@@ -798,11 +835,37 @@ impl crate::Brep {
 
     /// The SMLib B-rep of a schema 4 record. `trusted` as in [`arrays`].
     pub fn from_record(brep: &b::Brep, trusted: bool) -> crate::Result<crate::Brep> {
+        crate::Brep::from_record_unchecked(brep, trusted, &[])
+    }
+
+    /// [`crate::Brep::from_record`] of a record whose blend faces `unchecked` (record face
+    /// indices, sorted) were built with "Certify geometry" off: they are taken with their stated
+    /// bounds and marked, never refused for want of a proof ([`crate::Brep::unchecked_faces`]).
+    pub fn from_record_unchecked(brep: &b::Brep, trusted: bool, unchecked: &[usize]) -> crate::Result<crate::Brep> {
         let r = arrays(brep, trusted)
             .map_err(crate::Error::Record)
-            .and_then(|a| crate::Brep::from_arrays(&a).and_then(|body| body.adopt(brep)).and_then(|body| body.sided(&a)));
+            .and_then(|a| crate::Brep::from_arrays(&a).and_then(|body| body.adopt_unchecked(brep, unchecked)).and_then(|body| body.sided(&a)));
         crate::trace::imported(&r, brep, trusted, false);
         r
+    }
+
+    /// [`crate::Brep::from_record`] of a record whose regions already list their enclosing shell
+    /// first (a STEP solid with voids, its outer shell certified to face out and each void into
+    /// its cavity; or a moved copy of a body whose order was proven): the order is kept as given,
+    /// not proven again by casting rays (`PutEnclosingShellsFirst`), and the body says it is
+    /// proven. The modelling check still tests that every void lies inside its outer shell.
+    pub fn from_record_enclosing_first(brep: &b::Brep, trusted: bool) -> crate::Result<crate::Brep> {
+        let r = arrays(brep, trusted)
+            .map_err(crate::Error::Record)
+            .and_then(|a| Self::from_arrays_with_shell_order(&a, true).and_then(|body| body.adopt(brep)).and_then(|body| body.sided(&a)));
+        crate::trace::imported(&r, brep, trusted, false);
+        r
+    }
+
+    /// Whether this body's regions list their enclosing shell first by proof (SMLib's ray test,
+    /// or [`crate::Brep::from_record_enclosing_first`]).
+    pub fn enclosing_shell_order_proven(&self) -> bool {
+        self.enclosing_shell_order_proven
     }
 
     /// [`crate::Brep::from_record`] for a boolean's operand, through [`arrays_touching`]: solids
@@ -823,5 +886,24 @@ impl crate::Brep {
             .and_then(|a| crate::Brep::from_arrays(&a).and_then(|body| body.adopt(brep)).and_then(|body| body.sided(&a)));
         crate::trace::imported(&r, brep, trusted, true);
         r
+    }
+}
+
+impl crate::Brep {
+    /// The faces, in the record order `order` gives (empty: SMLib's own order is the record's),
+    /// that are blends built with "Certify geometry" off: their bounds sampled, not proved.
+    /// Sorted.
+    pub fn unchecked_faces(&self, order: &crate::history::Order) -> crate::Result<Vec<usize>> {
+        let own = self.core().unchecked_faces().map_err(|e| crate::Error::Solidcore(e.to_string()))?;
+        let mut out: Vec<usize> = if order.faces.is_empty() { own } else { own.iter().filter_map(|i| order.faces.get(*i).copied()).collect() };
+        out.sort_unstable();
+        Ok(out)
+    }
+
+    /// Proves the blends built with "Certify geometry" off of this body as imported from its
+    /// record (whose face order it keeps), `faces` of them or every one: each face looked at,
+    /// with what its proof gave (`solidcore_ops::Body::prove_unchecked`). Nothing is refused.
+    pub fn prove_unchecked(&self, faces: Option<&[usize]>) -> crate::Result<Vec<(usize, solidcore_ops::blend_definition::FaceProof)>> {
+        self.core().prove_unchecked(faces).map_err(|e| crate::Error::Solidcore(e.to_string()))
     }
 }

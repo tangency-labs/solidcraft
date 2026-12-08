@@ -3,6 +3,7 @@
 ;; A file starting with S copies part.bin beside it instead, T traps and L loops forever. U returns
 ;; unsupported("the model has no solids") and I invalid-input("file", the same text), as an
 ;; importer built against craft:plugin 0.1 had to.
+;; W works past a small fuel budget before it copies the file.
 (component
   (type $ty-__PACKAGE__/types@__VERSION__ (;0;)
     (instance
@@ -52,6 +53,7 @@
     (import "__PACKAGE__/design@__VERSION__" "write" (func $write (;1;) (type 1) (param i32 i32 i32)))
     (memory (;0;) 1)
     (global $heap (;0;) (mut i32) i32.const 8192)
+    (global $n (mut i32) i32.const 0)
     (export "memory" (memory 0))
     (export "cabi_realloc" (func $realloc))
     (export "__PACKAGE__/importer@__VERSION__#import-file" (func $import))
@@ -80,6 +82,24 @@
       if ;; label = @1
         i32.const 16
         return
+      end
+      ;; W works through twenty million loop turns (about 100 million fuel), then copies the file.
+      i32.const 20
+      i32.load
+      i32.load8_u
+      i32.const 87
+      i32.eq
+      if ;; label = @1
+        i32.const 20000000
+        global.set $n
+        loop $work
+          global.get $n
+          i32.const 1
+          i32.sub
+          global.set $n
+          global.get $n
+          br_if $work
+        end
       end
       i32.const 20
       i32.load

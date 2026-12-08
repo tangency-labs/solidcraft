@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::DocError;
 
-/// Maximum 3D wires in one sketch (matches `validate_wires` in `format.rs`).
+/// Maximum 3D wires in one sketch (matches the 3D curve check in `format_stream.rs`).
 const MAX_WIRES_PER_SKETCH: usize = 20_000;
 /// Maximum total path curve entries inspected across all legacy surface sweeps.
 const MAX_PATH_ENTRIES: usize = 200_000;

@@ -18,6 +18,7 @@ const FORMATS: [(&str, &str, &str); 4] = [
     ("ui.drawing_export.png", "png", "png"),
     ("ui.drawing_export.dxf", "dxf", "dxf"),
 ];
+pub(super) const DXF_FORMAT: usize = 3;
 
 /// The panel's choices, kept while it is open.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -28,10 +29,21 @@ pub(crate) struct ExportForm {
     pub(crate) all_sheets: bool,
     /// A PDF whose text is glyph outlines, not real text.
     pub(crate) text_outlines: bool,
+    /// The provenance stamp, when chosen; none: the format's default (on for a PDF, off for an
+    /// SVG or PNG).
+    pub(crate) stamp: Option<bool>,
+}
+
+impl ExportForm {
+    /// Whether the export is stamped: the choice, or the format's default. Never for DXF.
+    pub(crate) fn stamped(self) -> bool {
+        let (_, format, _) = FORMATS[self.format.min(FORMATS.len() - 1)];
+        format != "dxf" && self.stamp.unwrap_or(format == "pdf")
+    }
 }
 
 fn tr(id: &'static str) -> &'static str {
-    solidcraft_ui_text::tr(id)
+    solidcraft_ui_text::tr_by_id(id)
 }
 
 /// The `drawing.export` parameters for `form` on the sheet `sheet`, without the path.
@@ -44,6 +56,10 @@ pub(crate) fn params(form: ExportForm, sheet: Option<u64>) -> Value {
     };
     if format == "pdf" && form.text_outlines {
         params["text"] = json!("outlines");
+    }
+    // The format's own default (stamped PDF) is left to the command; a choice is passed.
+    if format != "dxf" && form.stamp.is_some() {
+        params["stamp"] = json!(form.stamped());
     }
     params
 }
@@ -77,9 +93,9 @@ pub(crate) fn outside_count(outside: &Value) -> usize {
 /// is, and how many objects lie outside the sheet when any do. The file is written either way.
 pub(crate) fn saved_status(path: &str, reply: &Value) -> String {
     match outside_count(&reply["outside_sheet"]) {
-        0 => solidcraft_ui_text::format("ui.saved_to", &[("path", path)]),
-        1 => solidcraft_ui_text::format("ui.drawing_export.saved_outside_one", &[("path", path)]),
-        count => solidcraft_ui_text::format("ui.drawing_export.saved_outside_other", &[("path", path), ("count", &count.to_string())]),
+        0 => tr!("ui.saved_to", path = path),
+        1 => tr!("ui.drawing_export.saved_outside_one", path = path),
+        count => tr!("ui.drawing_export.saved_outside_other", path = path, count = &count.to_string()),
     }
 }
 
@@ -106,17 +122,17 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let sheets = app.session.drawing("drawing.inspect").map(|d| d.sheets.len()).unwrap_or_default();
     let (cancel, go) = super::inset(ui, |ui| {
         let labels = FORMATS.map(|(label, _, _)| tr(label));
-        let r = ui_kit::choice_row(ui, tr("ui.drawing_export.format"), "drawing:export:format", &mut form.format, &labels);
+        let r = ui_kit::choice_row(ui, tr!("ui.drawing_export.format"), "drawing:export:format", &mut form.format, &labels);
         crate::scenario::publish_handle("drawing:export:format", r.rect.center());
         if FORMATS[form.format.min(FORMATS.len() - 1)].1 == "pdf" {
             let mut pages = usize::from(form.all_sheets);
-            let options = [tr("ui.drawing_export.this_sheet"), tr("ui.drawing_export.all_sheets")];
-            let r = ui_kit::choice_row(ui, tr("ui.drawing_export.sheets"), "drawing:export:sheets", &mut pages, &options);
+            let options = [tr!("ui.drawing_export.this_sheet"), tr!("ui.drawing_export.all_sheets")];
+            let r = ui_kit::choice_row(ui, tr!("ui.drawing_export.sheets"), "drawing:export:sheets", &mut pages, &options);
             crate::scenario::publish_handle("drawing:export:sheets", r.rect.center());
             form.all_sheets = pages == 1;
             let mut text = usize::from(form.text_outlines);
-            let options = [tr("ui.drawing_export.text_real"), tr("ui.drawing_export.text_outlines")];
-            let r = ui_kit::choice_row(ui, tr("ui.drawing_export.text"), "drawing:export:text", &mut text, &options);
+            let options = [tr!("ui.drawing_export.text_real"), tr!("ui.drawing_export.text_outlines")];
+            let r = ui_kit::choice_row(ui, tr!("ui.drawing_export.text"), "drawing:export:text", &mut text, &options);
             crate::scenario::publish_handle("drawing:export:text", r.rect.center());
             form.text_outlines = text == 1;
             let note = if form.all_sheets && sheets > 1 { "ui.drawing_export.pdf_pages" } else { "ui.drawing_export.pdf_note" };
@@ -126,12 +142,23 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
                 if FORMATS[form.format.min(FORMATS.len() - 1)].1 == "dxf" { "ui.drawing_export.dxf_note" } else { "ui.drawing_export.one_sheet" };
             ui_kit::text(ui, tr(note), ui_kit::Text::Note(note));
         }
+        if FORMATS[form.format.min(FORMATS.len() - 1)].1 != "dxf" {
+            let shown = usize::from(form.stamped());
+            let mut stamp = shown;
+            let options = [tr!("ui.drawing_export.stamp_off"), tr!("ui.drawing_export.stamp_on")];
+            let r = ui_kit::choice_row(ui, tr!("ui.drawing_export.stamp"), "drawing:export:stamp", &mut stamp, &options);
+            crate::scenario::publish_handle("drawing:export:stamp", r.rect.center());
+            if stamp != shown {
+                form.stamp = Some(stamp == 1);
+            }
+            ui_kit::text(ui, tr!("ui.drawing_export.stamp_note"), ui_kit::Text::Note("ui.drawing_export.stamp_note"));
+        }
         ui.separator();
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let go = ui_kit::button(ui, tr("ui.drawing_export.export"), Button::Normal);
+                let go = ui_kit::button(ui, tr!("ui.drawing_export.export"), Button::Normal);
                 crate::scenario::publish_handle("drawing:export:go", go.rect.center());
-                let cancel = ui_kit::button(ui, tr("ui.cancel"), Button::Normal).clicked();
+                let cancel = ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked();
                 (cancel, go.clicked())
             })
             .inner
@@ -176,6 +203,63 @@ pub(super) mod tests {
         }
     }
 
+    #[test]
+    fn file_and_start_page_export_the_open_drawing() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        super::super::enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.frames(4);
+
+        for (from_start, format, extension) in [(false, 0, "pdf"), (true, 1, "svg")] {
+            if from_start {
+                h.app.home.show(0);
+            } else {
+                h.step(&json!({"click":{"handle":"appbar:file"}})).unwrap();
+            }
+            h.frames(3);
+            let handle = if from_start {
+                h.step(&json!({"click":{"handle":"home:export"}})).unwrap();
+                h.frames(3);
+                assert!(crate::scenario::rect_of("home:export:json").is_some());
+                "home:export:drawing"
+            } else {
+                assert!(h.widget("Export").is_some());
+                "menu:Export Drawing…"
+            };
+            h.step(&json!({"click":{"handle":handle}})).unwrap();
+            h.frames(3);
+            assert!(!h.app.home.open);
+            assert_eq!(h.app.drawing_workspace.options, Some(super::super::Tool::Export));
+            h.app.drawing_workspace.export = Some(ExportForm { format, ..Default::default() });
+            h.frames(2);
+            let path = h.dir.join(format!("sheet.{extension}"));
+            let chosen = path.to_string_lossy().into_owned();
+            h.app.services.pick_save = Some(Box::new(move |name, extensions| {
+                assert!(name.ends_with(extension), "{name}");
+                assert_eq!(extensions, &[extension]);
+                Box::pin(std::future::ready(Some(chosen.clone())))
+            }));
+            h.step(&json!({"click":{"handle":"drawing:export:go"}})).unwrap();
+            wait_for_export(&mut h);
+            let bytes = std::fs::read(path).unwrap();
+            if from_start {
+                assert!(String::from_utf8_lossy(&bytes).contains("<svg"));
+            } else {
+                assert!(bytes.starts_with(b"%PDF-"));
+            }
+        }
+
+        h.step(&json!({"click":{"handle":"appbar:file"}})).unwrap();
+        h.step(&json!({"click":{"handle":"menu:Export"}})).unwrap();
+        h.step(&json!({"click":{"handle":"menu:CAD & 2D"}})).unwrap();
+        h.step(&json!({"click":{"handle":"menu:Current View as DXF…"}})).unwrap();
+        assert_eq!(h.app.drawing_workspace.options, Some(super::super::Tool::Export));
+        assert_eq!(params(h.app.drawing_workspace.export.unwrap(), active_sheet(&h.app))["format"], "dxf");
+    }
+
     /// Drawing Review › Output › Export opens its panel; PDF is the first format, and with All
     /// sheets the file is one PDF page per sheet. The file name offered is the drawing's.
     #[test]
@@ -209,7 +293,7 @@ pub(super) mod tests {
         assert!(h.app.drawing_workspace.options.is_none(), "the panel closes");
         let path = h.dir.join("drawing.pdf").to_string_lossy().into_owned();
         let said = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
-        assert_eq!(said, solidcraft_ui_text::format("ui.saved_to", &[("path", &path)]), "nothing off the sheet: the status as it was");
+        assert_eq!(said, tr!("ui.saved_to", path = &path), "nothing off the sheet: the status as it was");
     }
 
     /// With two tables off the paper the file is still written, and the status line says how many
@@ -257,21 +341,33 @@ pub(super) mod tests {
     fn each_choice_names_its_sheets_and_format() {
         let sheet = Some(7);
         let id = ids::encode(7);
-        assert_eq!(params(ExportForm { format: 0, all_sheets: true, text_outlines: false }, sheet), json!({"format": "pdf"}));
-        assert_eq!(params(ExportForm { format: 0, all_sheets: false, text_outlines: false }, sheet), json!({"format": "pdf", "sheet": id}));
+        assert_eq!(params(ExportForm { format: 0, all_sheets: true, text_outlines: false, stamp: None }, sheet), json!({"format": "pdf"}));
         assert_eq!(
-            params(ExportForm { format: 1, all_sheets: true, text_outlines: false }, sheet),
+            params(ExportForm { format: 0, all_sheets: false, text_outlines: false, stamp: None }, sheet),
+            json!({"format": "pdf", "sheet": id})
+        );
+        assert_eq!(
+            params(ExportForm { format: 1, all_sheets: true, text_outlines: false, stamp: None }, sheet),
             json!({"format": "svg", "sheet": id}),
             "svg is one sheet"
         );
-        assert_eq!(params(ExportForm { format: 2, all_sheets: false, text_outlines: false }, sheet), json!({"format": "png", "sheet": id}));
         assert_eq!(
-            params(ExportForm { format: 3, all_sheets: true, text_outlines: false }, sheet),
+            params(ExportForm { format: 2, all_sheets: false, text_outlines: false, stamp: None }, sheet),
+            json!({"format": "png", "sheet": id})
+        );
+        assert_eq!(
+            params(ExportForm { format: 3, all_sheets: true, text_outlines: false, stamp: None }, sheet),
             json!({"format": "dxf", "sheet": id}),
             "dxf is one sheet"
         );
-        let outlines = ExportForm { format: 0, all_sheets: true, text_outlines: true };
+        let outlines = ExportForm { format: 0, all_sheets: true, text_outlines: true, stamp: None };
         assert_eq!(params(outlines, sheet), json!({"format": "pdf", "text": "outlines"}), "the old outline text, asked for");
         assert_eq!(params(ExportForm { format: 1, ..outlines }, sheet), json!({"format": "svg", "sheet": id}), "text is for pdf");
+        // The provenance stamp: the command's default unless chosen, and never for DXF.
+        let pdf = ExportForm { format: 0, all_sheets: true, text_outlines: false, stamp: None };
+        assert!(pdf.stamped() && !ExportForm { format: 1, ..pdf }.stamped() && !ExportForm { format: 3, stamp: Some(true), ..pdf }.stamped());
+        assert_eq!(params(ExportForm { stamp: Some(false), ..pdf }, sheet), json!({"format": "pdf", "stamp": false}));
+        assert_eq!(params(ExportForm { format: 1, stamp: Some(true), ..pdf }, sheet), json!({"format": "svg", "sheet": id, "stamp": true}));
+        assert_eq!(params(ExportForm { format: 3, stamp: Some(true), ..pdf }, sheet), json!({"format": "dxf", "sheet": id}));
     }
 }

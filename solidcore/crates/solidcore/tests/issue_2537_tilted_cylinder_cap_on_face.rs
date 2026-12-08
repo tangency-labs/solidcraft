@@ -8,8 +8,7 @@
 //! three surfaces at once; 1 um of clearance makes the cut pass.
 //!
 //! Built from solidcore's own primitives the cut passes, so this pins the geometry
-//! rather than reproducing that refusal (`plan/findings/`
-//! `boolean.api_brep--2537-tilted-cylinder-cap-on-a-box-face.md`). What it holds is the
+//! rather than reproducing that refusal (finding `boolean.api_brep--2537-tilted-cylinder-cap-on-a-box-face`). What it holds is the
 //! volume: the whole family of cap offsets has a closed form, and three offsets of it
 //! are checked here, including the degenerate one, with the tool built both as a
 //! primitive cylinder and the way the issue builds it, a full-turn revolve.
@@ -39,6 +38,7 @@ use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::axis2_placement::Axis2Placement;
 use solidcore::kernel::UpstreamFixes;
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
+use solidcore::math::det;
 use solidcore::math::{Point3, Vec3};
 use solidcore::primitive::api_curves::create_line_segment;
 use solidcore::primitive::api_primitives as api;
@@ -105,8 +105,9 @@ fn expected_volume(offset: f64) -> f64 {
         0.0
     } else {
         let c = -offset / k;
-        let a = c / 2.0 * (R * R - c * c).sqrt() + R * R / 2.0 * (c / R).asin() + PI / 4.0 * R * R;
-        -offset * a + k / 3.0 * (R * R - c * c).powf(1.5)
+        let a =
+            c / 2.0 * (R * R - c * c).sqrt() + R * R / 2.0 * det::asin(c / R) + PI / 4.0 * R * R;
+        -offset * a + k / 3.0 * det::powf(R * R - c * c, 1.5)
     };
     BOX_SIZE.0 * BOX_SIZE.1 * BOX_SIZE.2 - slab + ungula
 }

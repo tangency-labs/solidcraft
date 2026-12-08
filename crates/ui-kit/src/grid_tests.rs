@@ -1,4 +1,5 @@
 use super::*;
+use crate::table_row_height;
 use egui::{Event, Key, Modifiers};
 use solidcraft_ui_registry as registry;
 
@@ -326,6 +327,25 @@ fn typing_edits_enter_commits_and_moves_escape_cancels() {
 }
 
 #[test]
+fn escape_closes_a_cell_text_menu_before_cancelling_its_draft() {
+    let (ctx, mut sheet) = focused(1);
+    press(&ctx, &mut sheet, Key::F2, Modifiers::NONE);
+    frame(&ctx, &mut sheet, vec![Event::Text("uncommitted draft".into())]);
+    let expected = Grid::editing(&ctx, Grid::state_of("g")).unwrap();
+    run(&ctx, &mut sheet, key_with(Key::F10, Modifiers::SHIFT), Modifiers::SHIFT);
+    frame(&ctx, &mut sheet, vec![]);
+    assert!(crate::Menu::any_open(&ctx));
+    let out = press(&ctx, &mut sheet, Key::Escape, Modifiers::NONE);
+    assert!(out.cancelled.is_none(), "menu Escape must preserve the pending draft");
+    assert_eq!(Grid::editing(&ctx, Grid::state_of("g")), Some(expected));
+    assert!(!crate::Menu::any_open(&ctx));
+    let out = press(&ctx, &mut sheet, Key::Escape, Modifiers::NONE);
+    assert!(out.cancelled.is_some(), "the next Escape still cancels the edit");
+    assert!(Grid::editing(&ctx, Grid::state_of("g")).is_none());
+    assert_eq!(sheet.cell(0, 0), "name0");
+}
+
+#[test]
 fn ctrl_enter_writes_one_value_to_every_selected_cell() {
     let (ctx, mut sheet) = focused(3);
     // From Note (read-only) down and left: the range holds every column, the cursor is on Name.
@@ -497,4 +517,188 @@ fn sections_share_one_table_but_keep_independent_editors_for_repeated_row_keys()
     assert_eq!(first.cell(0, 1), "0 mm");
     assert_eq!(second.cell(0, 1), "changed");
     assert!(Grid::editing(&ctx, Grid::state_of("first")).is_none());
+}
+
+/// A pin-table fixture with text, choice dropdown, check and read-only columns.
+struct PinSheet {
+    rows: Vec<(String, String, bool)>,
+    drawn: usize,
+}
+
+impl PinSheet {
+    fn new(count: usize) -> Self {
+        PinSheet {
+            rows: (0..count).map(|i| (format!("PA{i}"), if i.is_multiple_of(2) { "Input" } else { "Output" }.into(), i.is_multiple_of(3))).collect(),
+            drawn: 0,
+        }
+    }
+}
+
+impl GridSource for PinSheet {
+    fn columns(&self) -> Vec<GridColumn> {
+        vec![
+            GridColumn::new("pin", "Pin", 0.5, CellKind::ReadOnly),
+            GridColumn::new("name", "Name", 1.2, CellKind::Text).flex(),
+            GridColumn::new("dir", "Direction", 1.0, CellKind::Choice(vec!["Input".into(), "Output".into(), "Power".into()])),
+            GridColumn::new("inv", "Invert", 0.5, CellKind::Check),
+        ]
+    }
+    fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+    fn row_key(&self, row: usize) -> Cow<'_, str> {
+        Cow::Owned(format!("p{row}"))
+    }
+    fn text(&self, row: usize, col: usize) -> Cow<'_, str> {
+        match col {
+            0 => Cow::Owned((row + 1).to_string()),
+            1 => Cow::Borrowed(&self.rows[row].0),
+            2 => Cow::Borrowed(&self.rows[row].1),
+            3 => Cow::Borrowed(if self.rows[row].2 { "true" } else { "false" }),
+            _ => Cow::Borrowed(""),
+        }
+    }
+    fn set_cell(&mut self, row: usize, col: usize, text: &str) -> Result<(), String> {
+        match col {
+            1 => self.rows[row].0 = text.to_owned(),
+            2 => self.rows[row].1 = text.to_owned(),
+            3 => self.rows[row].2 = text == "true",
+            _ => {}
+        }
+        Ok(())
+    }
+    fn add_row(&self) -> Option<Cow<'_, str>> {
+        Some(Cow::Borrowed("Add pin"))
+    }
+    fn drawn(&mut self, _ui: &Ui, _row: usize, _col: usize, _response: &Response, _editing: bool) {
+        self.drawn += 1;
+    }
+}
+
+#[test]
+fn compact_grid_shows_more_rows_and_keeps_editors_and_choices_unclipped() {
+    for dark in [false, true] {
+        let t = solidcraft_theme::Tokens::themed(dark, solidcraft_theme::ColorVision::default());
+        let _tokens = solidcraft_theme::scoped_tokens(t);
+        for ppp in [1.0, 2.0] {
+            let ctx = crate::test_support::context();
+            ctx.set_pixels_per_point(ppp);
+            ctx.global_style_mut(|s| s.animation_time = 0.0);
+            let mut regular = PinSheet::new(200);
+            let mut compact = PinSheet::new(200);
+            let mut now = 0.0_f64;
+            let mut run_one = |id: &str, density: TableDensity, sheet: &mut PinSheet, events: Vec<Event>, modifiers: Modifiers| {
+                registry::clear_handles();
+                sheet.drawn = 0;
+                now += 1.0;
+                let mut out = GridOutput::default();
+                let mut held = vec![Event::ModifiersChanged(modifiers)];
+                held.extend(events);
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(520.0, 360.0))),
+                    time: Some(now),
+                    events: held,
+                    focused: true,
+                    ..Default::default()
+                };
+                let full = crate::test_support::raw_frame(&ctx, input, |ui| {
+                    crate::scope(ui, |ui| {
+                        egui::ScrollArea::vertical().id_salt(("scroll", id)).max_height(360.0).show(ui, |ui| {
+                            out = Grid::new(id).density(density).show(ui, sheet);
+                        });
+                    });
+                });
+                (out, full)
+            };
+            run_one("reg_pins", TableDensity::Regular, &mut regular, vec![], Modifiers::NONE);
+            let regular_rows = regular.drawn / 4;
+            let reg_r0 = registry::rect_of("dialog:table:reg_pins:p0").unwrap();
+            assert_eq!(reg_r0.height(), table_row_height());
+
+            run_one("cmp_pins", TableDensity::Compact, &mut compact, vec![], Modifiers::NONE);
+            let compact_rows = compact.drawn / 4;
+            let cmp_r0 = registry::rect_of("dialog:table:cmp_pins:p0").unwrap();
+            let cmp_r1 = registry::rect_of("dialog:table:cmp_pins:p1").unwrap();
+            assert_eq!(cmp_r0.height(), crate::compact_table_row_height());
+            assert_eq!(cmp_r0.bottom(), cmp_r1.top());
+            assert!(compact_rows > regular_rows, "dark={dark} ppp={ppp}: compact ({compact_rows}) must show more rows than regular ({regular_rows})");
+            assert!(registry::rect_of("dialog:table:cmp_pins:p199").is_none(), "off-screen rows stay virtualised");
+
+            // Jump to the last row with Ctrl+End: reveal_row scrolls it into view using compact height.
+            let cell = registry::rect_of("grid:cmp_pins:p0:name").unwrap().center();
+            run_one(
+                "cmp_pins",
+                TableDensity::Compact,
+                &mut compact,
+                vec![
+                    Event::PointerMoved(cell),
+                    Event::PointerButton { pos: cell, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+                    Event::PointerButton { pos: cell, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+                ],
+                Modifiers::NONE,
+            );
+            run_one("cmp_pins", TableDensity::Compact, &mut compact, vec![], Modifiers::NONE);
+            assert_eq!(Grid::selection(&ctx, Grid::state_of("cmp_pins")), Some((0, 0, 1, 1)));
+            run_one("cmp_pins", TableDensity::Compact, &mut compact, key_with(Key::End, COMMAND), COMMAND);
+            for _ in 0..8 {
+                run_one("cmp_pins", TableDensity::Compact, &mut compact, vec![], Modifiers::NONE);
+            }
+            assert_eq!(Grid::selection(&ctx, Grid::state_of("cmp_pins")), Some((199, 199, 3, 3)));
+            let last = registry::rect_of("dialog:table:cmp_pins:p199").expect("Ctrl+End reveals row 199");
+            assert_eq!(last.height(), crate::compact_table_row_height());
+            assert!(last.top() >= 0.0 && last.bottom() <= 360.0, "row 199 scrolled into the 360 pt viewport: {last:?}");
+            assert!(registry::rect_of("dialog:table:cmp_pins:p0").is_none(), "row 0 scrolled out of view");
+
+            // Move left to the Name column (col 1) on row 199, open inline editor, verify no vertical clipping and commit.
+            run_one("cmp_pins", TableDensity::Compact, &mut compact, key_with(Key::ArrowLeft, Modifiers::NONE), Modifiers::NONE);
+            run_one("cmp_pins", TableDensity::Compact, &mut compact, key_with(Key::ArrowLeft, Modifiers::NONE), Modifiers::NONE);
+            assert_eq!(Grid::selection(&ctx, Grid::state_of("cmp_pins")), Some((199, 199, 1, 1)));
+            run_one("cmp_pins", TableDensity::Compact, &mut compact, key_with(Key::F2, Modifiers::NONE), Modifiers::NONE);
+            let (_, edit_out) = run_one("cmp_pins", TableDensity::Compact, &mut compact, vec![Event::Text("MOSI".into())], Modifiers::NONE);
+            let edit_rect = registry::rect_of("grid:cmp_pins:p199:name").unwrap();
+            assert!(edit_rect.height() <= crate::compact_table_row_height());
+            let mosi = edit_out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == "MOSI" => Some((s.clip_rect, text)),
+                    _ => None,
+                })
+                .expect("edited text is painted");
+            let text_rect = egui::Rect::from_min_size(mosi.1.pos, mosi.1.galley.size());
+            assert!(
+                mosi.0.top() <= text_rect.top() + 0.5 && mosi.0.bottom() >= text_rect.bottom() - 0.5,
+                "dark={dark} ppp={ppp}: compact editor text clipped: {text_rect:?} vs {:?}",
+                mosi.0
+            );
+            let (out, _) = run_one("cmp_pins", TableDensity::Compact, &mut compact, key_with(Key::Enter, Modifiers::NONE), Modifiers::NONE);
+            assert_eq!(out.edits, [Edit::Set { row: RowRef::Existing("p199".into()), col: 1, text: "MOSI".into() }]);
+        }
+    }
+}
+
+#[test]
+fn embedded_grid_inherits_compact_density_from_its_outer_table() {
+    let ctx = crate::test_support::context();
+    let mut sheet = Sheet::new(4);
+    registry::clear_handles();
+    let input =
+        egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 400.0))), focused: true, ..Default::default() };
+    crate::test_support::raw_frame(&ctx, input, |ui| {
+        crate::scope(ui, |ui| {
+            let columns = sheet.columns();
+            let layout: Vec<_> = columns.iter().map(|c| c.layout(None)).collect();
+            table_custom(ui, "outer_compact", &layout, "Empty", |ui, table| {
+                table.compact();
+                table.headers(ui, |_, _| false);
+                table.group(ui, "grp", "Group", sheet.row_count(), &mut true);
+                Grid::new("inner").show_in(ui, table, &mut sheet, |_, _, _| {});
+            });
+        });
+    });
+    let r0 = registry::rect_of("dialog:table:outer_compact:inner:r0").unwrap();
+    let r1 = registry::rect_of("dialog:table:outer_compact:inner:r1").unwrap();
+    assert_eq!(r0.height(), crate::compact_table_row_height());
+    assert_eq!(r1.height(), crate::compact_table_row_height());
+    assert_eq!(r0.bottom(), r1.top());
 }

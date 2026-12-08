@@ -731,6 +731,180 @@ fn chamfer_window_cuts_the_corner_between_two_picked_lines() {
     assert!(sk.curve_index("left").is_some(), "the third line stays");
 }
 
+/// The active sketch's curves: (id, construction).
+fn sketch_curves(h: &crate::scenario::Harness) -> Vec<(String, bool)> {
+    let st = h.app.session.world_state().unwrap();
+    let ss = st.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    ss.sketch.curves.iter().map(|c| (c.id.clone(), c.construction)).collect()
+}
+
+/// The active sketch's arcs and its first profile's area.
+fn arcs_and_area(h: &crate::scenario::Harness) -> (usize, f64) {
+    let st = h.app.session.world_state().unwrap();
+    let ss = st.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    (ss.sketch.curves.iter().filter(|c| matches!(c.kind, CurveKind::Arc { .. })).count(), ss.profiles.first().map_or(0.0, |p| p.area))
+}
+
+/// A Fillet (`chamfer` false) or Chamfer window's settings: size 3, Distance 2 of 2, Angle 30.
+fn corner_mod(chamfer: bool, ctype: usize, flip: bool) -> crate::sketch_modify_ui::Mod {
+    crate::sketch_modify_ui::Mod::Corner { chamfer, ctype, size: "3".into(), distance2: "2".into(), angle: "30".into(), flip }
+}
+
+/// What the corner window would run with `picks` in its Corners row.
+fn corner_commands(
+    h: &crate::scenario::Harness,
+    k: &crate::sketch_modify_ui::Mod,
+    picks: &[solidcraft_engine::Sel],
+) -> Result<Vec<(String, Value)>, String> {
+    let mut inputs = vec![crate::selection::SelInput::new("Corners", crate::selection::SKETCH_POINTS | crate::selection::CURVES, true)];
+    inputs[0].items = picks.to_vec();
+    crate::sketch_modify_ui::commands(&h.app, k, &inputs, &serde_json::Map::new())
+}
+
+fn curve_sel(id: &str) -> solidcraft_engine::Sel {
+    solidcraft_engine::Sel::SketchCurve { id: id.to_string(), sketch: None }
+}
+
+/// #27497: picking the four sides of a centre rectangle (the report's sketch) rounds all four
+/// corners in one step, as picking the four corner points does.
+#[test]
+fn fillet_window_rounds_every_corner_between_picked_lines() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.rectangle.center", json!({"center":[0,0],"corner":[20,15]})).unwrap();
+    h.frames(2);
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"start":"sketch.fillet"})).unwrap();
+    h.frames(2);
+    h.app.fit_view();
+    h.settle();
+    for side in [[10, -15, 0], [20, 5, 0], [-10, 15, 0], [-20, -5, 0]] {
+        h.step(&json!({"click":{"world":side}})).unwrap();
+        h.frames(2);
+    }
+    assert_eq!(dialog_curves(&h).len(), 4, "{:?}", h.app.dialog.as_ref().map(|d| &d.inputs[0].items));
+    set_size(&mut h.app, "3");
+    apply(&mut h);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one radius, one undo entry");
+    let (arcs, area) = arcs_and_area(&h);
+    assert_eq!(arcs, 4);
+    assert!((area - (1200.0 - 4.0 * 9.0 * (1.0 - std::f64::consts::PI / 4.0))).abs() < 1e-6, "{area}");
+}
+
+/// #27497: the Chamfer window cuts every corner between picked lines the same way.
+#[test]
+fn chamfer_window_cuts_every_corner_between_picked_lines() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.rectangle.center", json!({"center":[0,0],"corner":[20,15]})).unwrap();
+    h.frames(2);
+    let (undo, before) = (h.app.session.undo.len(), sketch_curves(&h).len());
+    h.step(&json!({"start":"sketch.chamfer.equal_distance"})).unwrap();
+    h.frames(2);
+    h.app.fit_view();
+    h.settle();
+    for side in [[10, -15, 0], [20, 5, 0], [-10, 15, 0], [-20, -5, 0]] {
+        h.step(&json!({"click":{"world":side}})).unwrap();
+        h.frames(2);
+    }
+    assert_eq!(dialog_curves(&h).len(), 4);
+    set_size(&mut h.app, "3");
+    apply(&mut h);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    assert_eq!(sketch_curves(&h).len(), before + 4, "a chamfer line at each corner");
+    let (_, area) = arcs_and_area(&h);
+    assert!((area - (1200.0 - 4.0 * 4.5)).abs() < 1e-6, "{area}");
+}
+
+/// #27497: lines picked around a corner that only they end at name the corner exactly as its
+/// point does, for Fillet and for every chamfer type, flipped or not.
+#[test]
+fn picked_lines_name_the_same_corners_as_their_points() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,30]})).unwrap();
+    h.frames(2);
+    let lines: Vec<_> = sketch_curves(&h).iter().map(|(id, _)| curve_sel(id)).collect();
+    let points: Vec<_> = {
+        let st = h.app.session.world_state().unwrap();
+        let sk = &st.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+        (0..sk.points.len())
+            .filter(|pi| corner_curves(sk, *pi, true).is_some())
+            .map(|pi| solidcraft_engine::Sel::SketchPoint { id: sk.points[pi].id.clone() })
+            .collect()
+    };
+    assert_eq!(points.len(), 4);
+    for k in
+        [corner_mod(false, 0, false), corner_mod(true, 0, false), corner_mod(true, 1, false), corner_mod(true, 1, true), corner_mod(true, 2, true)]
+    {
+        let by_lines = corner_commands(&h, &k, &lines);
+        assert_eq!(by_lines, corner_commands(&h, &k, &points), "{k:?}");
+        // And it runs: the three-line pick (a U) takes the two corners between them.
+        let (cmd, params) = corner_commands(&h, &k, &lines[..3]).unwrap().remove(0);
+        assert_eq!(params["points"].as_array().map(Vec::len), Some(2), "{params}");
+        let mut run = crate::scenario::Harness::new();
+        run.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        run.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,30]})).unwrap();
+        run.app.run(&cmd, params).unwrap();
+    }
+}
+
+/// #27497: a corner is where two picked curves end. A centre rectangle's construction
+/// diagonals, picked with its sides, end at the corners too and are set aside there, as for a
+/// picked corner point; a picked line that meets no other is left as it is.
+#[test]
+fn picked_lines_round_only_where_two_of_them_meet() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.rectangle.center", json!({"center":[0,0],"corner":[20,15]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[40,0],[60,10]],"ids":["apart"]})).unwrap();
+    h.frames(2);
+    let curves = sketch_curves(&h);
+    assert_eq!(curves.iter().filter(|(_, construction)| *construction).count(), 2, "the diagonals: {curves:?}");
+    let all: Vec<_> = curves.iter().map(|(id, _)| curve_sel(id)).collect();
+    let (cmd, params) = corner_commands(&h, &corner_mod(false, 0, false), &all).unwrap().remove(0);
+    assert_eq!(params["points"].as_array().map(Vec::len), Some(4), "{params}");
+    h.app.run(&cmd, params).unwrap();
+    let (arcs, area) = arcs_and_area(&h);
+    assert_eq!(arcs, 4);
+    assert!((area - (1200.0 - 4.0 * 9.0 * (1.0 - std::f64::consts::PI / 4.0))).abs() < 1e-6, "{area}");
+    let st = h.app.session.world_state().unwrap();
+    let sk = &st.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+    let apart = sk.curve_index("apart").and_then(|i| sk.shape(i));
+    assert!(
+        matches!(apart, Some(solidcraft_engine::sketch::Shape::Line { a, b }) if a == Vec2::new(40.0, 0.0) && b == Vec2::new(60.0, 10.0)),
+        "{apart:?}"
+    );
+}
+
+/// #27497: several picked lines that make no corner, or three that end at one point (which
+/// names no single corner), are refused with what to pick, for Fillet and Chamfer alike; so is
+/// a pick of points and lines together, as before.
+#[test]
+fn picked_lines_with_no_corner_or_an_unclear_one_are_refused() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[10,0]],"ids":["left"]})).unwrap();
+    h.app.run("sketch.line", json!({"points":["left.end",[20,0]],"ids":["right"]})).unwrap();
+    h.app.run("sketch.line", json!({"points":["left.end",[18,8]],"ids":["diag"]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,20],[10,20]],"ids":["u"]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,30],[10,30]],"ids":["v"]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,40],[10,45]],"ids":["w"]})).unwrap();
+    h.frames(2);
+    let sel = |ids: &[&str]| ids.iter().map(|id| curve_sel(id)).collect::<Vec<_>>();
+    for k in [corner_mod(false, 0, false), corner_mod(true, 0, false)] {
+        for picks in [sel(&["u", "v", "w"]), sel(&["left", "right", "diag"])] {
+            let refused = corner_commands(&h, &k, &picks).expect_err("no single corner");
+            assert!(refused.starts_with("select "), "guidance, not a failure: {refused}");
+        }
+        let mut mixed = sel(&["u", "v", "w"]);
+        mixed.push(solidcraft_engine::Sel::SketchPoint { id: "left.end".into() });
+        assert!(corner_commands(&h, &k, &mixed).is_err());
+    }
+}
+
 /// Corner previews draw the new corner curve and the two shortened sides when a corner is picked.
 /// This tests that `previews()` for Corner produces sketch preview curves visible in the viewport.
 #[test]
@@ -1079,7 +1253,7 @@ fn corner_candidates_agree_with_engine_spatial_curve_filter() {
         for id in [&line, &spline, &linked, &"side".to_owned()] {
             let state = crate::open_meshing::session_world(&h.app.session);
             let sk = &state.sketch(sketch).unwrap().sketch;
-            let hit = Hit::SketchCurve { sketch, id: id.clone(), straight: true, point: solidcore_record::Vec3::ZERO };
+            let hit = Hit::SketchCurve { sketch, id: id.clone(), straight: true, point: cad_values::Vec3::ZERO, ink_frame: None };
             let offered = candidate(h.app.dialog.as_ref().unwrap(), &h.app.session, &hit).is_some();
             // Fillet takes a drawn 3D line, to round the corner it makes with another (#21319).
             let fillet_line = cmd == "sketch.fillet" && *id == line;
@@ -1395,6 +1569,50 @@ fn a_two_point_rectangle_corner_clicked_on_a_body_vertex_is_joined_to_it() {
     assert_eq!(ss.report.dof, 4, "width and height, and the free point");
 }
 
+/// #25579: Coincident picking a point of another sketch projects it and ties to the projection.
+#[test]
+fn coincident_takes_a_point_of_another_sketch() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[10,10],[30,20]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[-20,25],"radius":3})).unwrap();
+    h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
+    h.settle();
+    h.step(&json!({"start":"sketch.constraint.coincident"})).unwrap();
+    for at in [[-20, 25, 0], [30, 20, 0]] {
+        h.step(&json!({"move":{"world":at}})).unwrap();
+        h.step(&json!({"click":{"world":at}})).unwrap();
+    }
+    let sid = h.app.session.active_sketch.unwrap();
+    let sk = h.app.session.model.state().sketch(sid).unwrap().sketch.clone();
+    let centre = sk.point(sk.resolve_point("c1.center").unwrap()).unwrap();
+    assert!(centre.dist(Vec2::new(30.0, 20.0)) < 1e-6, "the centre went to the other sketch's point: {centre:?} {:?}", sk.constraints);
+}
+
+/// #25579: another sketch's point on an origin axis is picked, not the axis under it.
+#[test]
+fn coincident_takes_a_point_of_another_sketch_lying_on_an_axis() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[10,10],[30,0]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[-20,25],"radius":3})).unwrap();
+    h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
+    h.settle();
+    h.step(&json!({"start":"sketch.constraint.coincident"})).unwrap();
+    for at in [[-20, 25, 0], [30, 0, 0]] {
+        h.step(&json!({"move":{"world":at}})).unwrap();
+        h.step(&json!({"click":{"world":at}})).unwrap();
+    }
+    let sid = h.app.session.active_sketch.unwrap();
+    let sk = h.app.session.model.state().sketch(sid).unwrap().sketch.clone();
+    let centre = sk.point(sk.resolve_point("c1.center").unwrap()).unwrap();
+    assert!(centre.dist(Vec2::new(30.0, 0.0)) < 1e-6, "the centre went to the point, not onto the axis: {centre:?} {:?}", sk.constraints);
+}
+
 /// With the snap suppress modifier held (Alt by default), a rectangle corner clicked over a line
 /// takes no snap and is not tied to the line.
 #[test]
@@ -1643,6 +1861,101 @@ fn a_two_tangent_circle_whose_pair_lost_a_curve_to_undo_asks_for_it_again() {
     h.step(&json!({"key":"Enter"})).unwrap();
     assert!(!h.app.status.as_ref().is_some_and(|s| s.2), "{:?}", h.app.status);
     assert_eq!(circles(&h), 1);
+}
+
+/// A sketch on XY with the slanted lines `a`, `b` and `gone` (drawn last), so none is held
+/// horizontal or vertical, and the constraint tool `tool` started. With `undo`, `gone` is picked
+/// first (clicked in the tool, or with `preselect` selected before the tool starts) and the Undo
+/// button (it runs `edit.undo` and leaves the tool on) takes it away. Then `a` and `b` are clicked.
+/// Returns the harness and how many constraints the clicks made.
+fn constraint_after_undo(tool: &str, undo: bool, preselect: bool) -> (crate::scenario::Harness, usize) {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[60,20]],"ids":["a"]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,40],[50,70]],"ids":["b"]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[70,0],[90,60]],"ids":["gone"]})).unwrap();
+    h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
+    h.settle();
+    let sid = h.app.session.active_sketch.unwrap();
+    let count = |h: &crate::scenario::Harness| h.app.session.model.state().sketch(sid).unwrap().sketch.constraints.len();
+    if undo && preselect {
+        h.app.run("select.set", json!({"items": [{"type": "sketch_curve", "id": "gone"}]})).unwrap();
+    }
+    h.step(&json!({"start":tool})).unwrap();
+    if undo {
+        if !preselect {
+            h.step(&json!({"click":{"world":[80, 30, 0]}})).unwrap();
+        }
+        assert_eq!(h.app.tool.as_ref().map(|t| t.picks.clone()), Some(vec!["gone".to_string()]), "{tool}: `gone` is picked");
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.settle();
+        assert!(h.app.session.model.state().sketch(sid).unwrap().sketch.curve_index("gone").is_none(), "{tool}: Undo took the line");
+    }
+    let before = count(&h);
+    h.step(&json!({"click":{"world":[30, 10, 0]}})).unwrap();
+    h.step(&json!({"click":{"world":[25, 55, 0]}})).unwrap();
+    let made = count(&h).saturating_sub(before);
+    (h, made)
+}
+
+/// The constraint tools that pick two entities no longer keep a pick whose line the Undo button
+/// took away (#23602): picked in the tool or preselected before it started, the lost pick is
+/// dropped, so the next two clicks make one constraint and say nothing wrong. Without the Undo
+/// the same clicks make one constraint as before.
+#[test]
+fn a_constraint_tool_whose_pick_lost_its_line_to_undo_takes_the_next_two_picks() {
+    let mut failed = Vec::new();
+    for tool in ["sketch.constraint.parallel", "sketch.constraint.perpendicular"] {
+        for (undo, preselect) in [(false, false), (true, false), (true, true)] {
+            let (h, made) = constraint_after_undo(tool, undo, preselect);
+            let error = h.app.status.as_ref().filter(|s| s.2).map(|s| s.0.clone());
+            if error.is_some() || made != 1 {
+                failed.push(format!("{tool} (undo {undo}, preselected {preselect}): {made} made, {error:?}"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// Horizontal keeps its first point until the second is picked. The Undo button took that point
+/// away: the point is dropped, so the next two point clicks make one Horizontal (#23602).
+#[test]
+fn a_horizontal_whose_first_point_was_undone_takes_the_next_two_points() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    let point = |h: &mut crate::scenario::Harness, at: [i32; 2]| {
+        h.app.run("sketch.point", json!({"point": at})).unwrap()["point"].as_str().unwrap().to_string()
+    };
+    let a = point(&mut h, [5, 5]);
+    let b = point(&mut h, [40, 25]);
+    let gone = point(&mut h, [20, 40]);
+    h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
+    h.settle();
+    let sid = h.app.session.active_sketch.unwrap();
+    let horizontals = |h: &crate::scenario::Harness| {
+        let sk = h.app.session.model.state().sketch(sid).unwrap().sketch.clone();
+        sk.constraints.iter().filter(|c| matches!(c.kind, solidcraft_engine::sketch::ConstraintKind::HorizontalPoints { .. })).count()
+    };
+    h.step(&json!({"start":"sketch.constraint.horizontal"})).unwrap();
+    h.step(&json!({"click":{"world":[20, 40, 0]}})).unwrap();
+    assert_eq!(h.app.tool.as_ref().map(|t| t.point_picks.clone()), Some(vec![json!(gone)]), "the point is picked");
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.settle();
+    assert!(h.app.session.model.state().sketch(sid).unwrap().sketch.resolve_point(&gone).is_none(), "Undo took the point");
+    h.step(&json!({"click":{"world":[5, 5, 0]}})).unwrap();
+    h.step(&json!({"click":{"world":[40, 25, 0]}})).unwrap();
+    assert!(!h.app.status.as_ref().is_some_and(|s| s.2), "{:?}", h.app.status);
+    assert_eq!(horizontals(&h), 1, "one Horizontal between {a} and {b}");
+}
+
+/// A right-click still ends the Parallel tool after the Undo button took its only pick away: the
+/// tool does not apply on a right-click, so nothing is kept on for one.
+#[test]
+fn a_parallel_whose_pick_lost_its_line_to_undo_ends_on_a_right_click() {
+    let mut h = picked_then_undone("sketch.constraint.parallel", &[[30, 60, 0]]);
+    assert_eq!(h.app.tool.as_ref().map(|t| t.picks.len()), Some(0), "the lost pick is dropped");
+    h.step(&json!({"click":{"world":[30, 30, 0]},"button":"right"})).unwrap();
+    assert!(h.app.tool.is_none(), "the right-click ends the tool");
 }
 
 /// The Sketch Constrainer applies on a right-click. Its only pick taken away by the Undo button, the

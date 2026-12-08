@@ -165,3 +165,34 @@ fn a_tube_closed_by_a_union_of_caps_stitches_to_a_solid() {
     let made = make_box([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
     assert!((made.volume(1e-6).unwrap() - v).abs() < 1e-9);
 }
+
+/// Sheets sewn across a gap near the stitch tolerance (#17295: `surface.stitch` at 0.05 and
+/// 0.1), a body at the default tolerance of 1e-5 (a limit of 0.01): the seam edge carries about
+/// the gap, which is past 1000 times the body's tolerance, and the check refused it (`SmBrep`
+/// Test #59, "Edge tolerance relative to brep tolerance"). The sewn body's tolerance is raised
+/// to cover its widest edge's, and the check, as a stitch is held to it, finds the body valid.
+#[test]
+fn sheets_sewn_across_a_wide_gap_pass_the_check_on_their_edge_tolerances() {
+    all_fixes();
+    let side = 2.0;
+    for tol in [0.02, 0.05, 0.1] {
+        let gap = 0.95 * tol;
+        let (a, b) = (square(0.0, side), square(side + gap, side));
+        let sewn = sew(&[&a, &b], tol).unwrap();
+        assert_eq!(sewn.body.counts().unwrap()[..2], [2, 7], "tolerance {tol}");
+        let check = sewn
+            .body
+            .check_scoped(
+                solidcore_ops::check::CheckLevel::All,
+                solidcore_ops::check::ValidityScope::Stitched,
+            )
+            .unwrap();
+        assert!(check.is_valid(), "tolerance {tol}: {check}");
+        let (before, after) = (a.tolerance().unwrap(), sewn.body.tolerance().unwrap());
+        if tol > 0.04 {
+            assert!(after > before, "tolerance {tol}: {before} -> {after}");
+        } else {
+            assert!(after >= before, "tolerance {tol}: {before} -> {after}");
+        }
+    }
+}

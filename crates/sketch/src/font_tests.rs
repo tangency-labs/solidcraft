@@ -5,7 +5,7 @@
 use solidcraft_geom::prelude::*;
 use std::path::PathBuf;
 
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 
 use crate::fonts::find_family_in;
 use crate::tests::v;
@@ -273,6 +273,38 @@ fn registry_files_are_searchable_and_listed_without_their_parent_folder() {
     assert_eq!(crate::families_in(&sources), ["Tiny Block"]);
     let full = find_family_in(&sources, "Tiny Block Regular").unwrap().expect("registry file full name");
     assert_eq!(full.bytes(), tiny_font().as_slice());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_font_registered_with_fontconfig_is_found_by_family() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    const FONT_FILE: &str = "SOLIDCRAFT_TEST_FONTCONFIG_FILE";
+    if let Some(file) = std::env::var_os(FONT_FILE) {
+        assert!(!crate::font_dirs().contains(&PathBuf::from(&file)), "drawing font search keys must stay compact");
+        let font = font_data(Some("Tiny Block")).unwrap();
+        assert_eq!(font.path(), Some(std::path::Path::new(&file)));
+        assert!(crate::installed_families().iter().any(|family| family == "Tiny Block"));
+        return;
+    }
+
+    // Give only the child process a Fontconfig listing. The font lives outside all search folders.
+    let folder = Folder::new("fontconfig\nregistered");
+    let list = folder.0.join("fc-list");
+    std::fs::write(&list, "#!/bin/sh\nprintf '%s\"' \"$SOLIDCRAFT_TEST_FONTCONFIG_FILE\"\n").unwrap();
+    std::fs::set_permissions(list, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let result = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "font_tests::a_font_registered_with_fontconfig_is_found_by_family", "--nocapture"])
+        .env("PATH", &folder.0)
+        .env(FONT_FILE, folder.font())
+        .env_remove("SOLIDCRAFT_FONT_DIRS")
+        .env_remove("CRAFT_FONTS_DIR")
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
 }
 
 #[test]
@@ -565,4 +597,52 @@ fn arabic_letters_join_in_an_arabic_font() {
     assert!(joined > 0.0 && joined < isolated, "joined {joined} isolated {isolated}");
     // Its first letter, an alef, never joins to the one after it: it stands at the line's right end.
     check_right_to_left(Some("Noto Naskh Arabic"), word);
+}
+
+#[test]
+fn hindi_and_indic_conjuncts_shape_with_harfrust() {
+    let families = ["Nirmala UI", "Mangal", "Noto Sans Devanagari", "Kohinoor Devanagari", "Lohit Devanagari"];
+    let Some((family, font)) = families.iter().find_map(|name| font_data(Some(name)).ok().map(|f| (*name, f))) else {
+        return;
+    };
+    let m = TextMetrics::new(&font, &TextStyle::default()).unwrap();
+    let face = ttf_parser::Face::parse(font.bytes(), font.index).unwrap();
+    let k = m.scale(10.0).unwrap();
+
+    // Hindi greeting: conjuncts (स्त) and matras/marks shape into fewer glyphs than codepoints.
+    let greeting = "नमस्ते दुनिया";
+    let shaped = m.laid_out(greeting, k);
+    let unshaped_ids: Vec<_> = greeting.chars().filter_map(|c| face.glyph_index(c)).collect();
+    let shaped_ids: Vec<_> = shaped.glyphs.iter().map(|g| g.id).collect();
+    assert!(
+        shaped_ids.len() < greeting.chars().count(),
+        "{family}: expected conjunct/mark shaping for {greeting}, got {} glyphs vs {} chars",
+        shaped_ids.len(),
+        greeting.chars().count()
+    );
+    assert_ne!(shaped_ids, unshaped_ids, "{family}: shaped glyphs must differ from codepoint-by-codepoint glyphs");
+    assert!(!text_geometry_in(Some(family), greeting, Vec2::ZERO, 10.0, 0.0).unwrap().is_empty());
+
+    // Conjuncts and pre-base matra reordering: क्षि, क्रि, त्र.
+    for sample in ["क्षि", "क्रि", "त्र"] {
+        let laid = m.laid_out(sample, k);
+        let raw: Vec<_> = sample.chars().filter_map(|c| face.glyph_index(c)).collect();
+        let got: Vec<_> = laid.glyphs.iter().map(|g| g.id).collect();
+        assert!(
+            got.len() < sample.chars().count(),
+            "{family}: expected ligature/conjunct shaping for {sample}, got {} glyphs vs {} chars",
+            got.len(),
+            sample.chars().count()
+        );
+        assert_ne!(got, raw, "{family}: {sample} must not be laid out codepoint-by-codepoint");
+    }
+
+    // Mixed Latin + Devanagari must still shape the Devanagari piece with its own script.
+    let mixed = m.laid_out("abc क्षि", k);
+    let pure_dev = m.laid_out("क्षि", k);
+    assert_eq!(
+        mixed.glyphs.len(),
+        "abc ".chars().count() + pure_dev.glyphs.len(),
+        "{family}: mixed-script Latin prefix must not disable Devanagari shaping"
+    );
 }

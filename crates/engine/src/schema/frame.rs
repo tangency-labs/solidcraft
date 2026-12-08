@@ -18,11 +18,11 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
+use cad_values::Vec2;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
-use solidcore_record::Vec2;
 use solidcraft_doc::Expr;
 use solidcraft_doc::frame::sizes::Family;
 use solidcraft_doc::frame::{self, Anchor, CornerOverride, CornerType, MAX_MEMBERS, MemberRef, Profile, ProfileSpec, UP_AXES, UpAxis};
@@ -1359,13 +1359,36 @@ pub enum Side {
     Bottom,
 }
 
-/// A member, its profile side, or a plane/planar face.
+/// A member, its profile side, a plane/planar face, a point, a straight line, a face or a body.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum Target {
-    Side { member: Member, side: Option<Side> },
-    Plane { plane: Value },
-    SavedPlane { plane_ref: Value },
+    Side {
+        member: Member,
+        side: Option<Side>,
+    },
+    Plane {
+        plane: Value,
+    },
+    SavedPlane {
+        plane_ref: Value,
+    },
+    /// A point reference: the end is cut square to the member through it.
+    Point {
+        point: Value,
+    },
+    /// A straight line reference: the end is cut in the plane through it nearest square to the member.
+    Line {
+        line: Value,
+    },
+    /// A face reference: the end is run on past it and cut by its surface, extended.
+    Surface {
+        surface: Value,
+    },
+    /// A body's name (a member's too): the end is run on past it and coped to its real shape.
+    Body {
+        body: String,
+    },
     Member(Member),
 }
 
@@ -1386,13 +1409,13 @@ pub enum End {
     End,
 }
 
-/// Trim or extend frame members to member sides, planes or planar faces.
+/// Trim or extend frame members to member sides, planes, planar faces, points, straight lines, faces or bodies.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TrimParams {
     /// Members to rebuild, by body name or {feature, line}. Between 1 and 1000 members.
     pub members: Members,
-    /// One or more member sides, {plane} picks or persisted {plane_ref} attachments.
+    /// One or more member sides, {plane} picks, persisted {plane_ref} attachments, {point}, {line} or {surface} references, or {body} names.
     pub to: Targets,
     /// Which end moves. Default: auto, the end nearer each target.
     #[serde(default)]
@@ -1403,10 +1426,6 @@ pub struct TrimParams {
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
-
-#[cfg(test)]
-#[path = "frame_tests.rs"]
-mod tests;
 
 /// Which end of the original ordered member path a cope treats: required, never chosen by
 /// proximity.
