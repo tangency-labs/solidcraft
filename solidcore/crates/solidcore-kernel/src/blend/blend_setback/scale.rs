@@ -290,6 +290,15 @@ pub fn certified_scale(
         most,
         size,
     };
+    // each attempt's programme first takes the last attempt's active rows (PROTOTYPE seed)
+    struct Seeding;
+    impl Drop for Seeding {
+        fn drop(&mut self) {
+            super::qp::SEED.with(|s| *s.borrow_mut() = None);
+        }
+    }
+    super::qp::SEED.with(|s| *s.borrow_mut() = Some((0, Vec::new())));
+    let _seeding = Seeding;
     let mut attempts = 0;
     let mut certified = |i: i32| {
         attempts += 1;

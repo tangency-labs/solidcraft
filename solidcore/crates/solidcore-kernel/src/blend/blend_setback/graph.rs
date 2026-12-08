@@ -782,21 +782,32 @@ pub(super) fn graph_gk(
             }
         }
         // over y = yp + Zn t: B = AE Zn, c = E0 + AE yp; the energy |B t + c|^2
+        // (row slices, each sum in the order of its unknowns as before: the same values)
+        if ae.len() != le * unknowns
+            || yp.len() != unknowns
+            || zn.iter().any(|z| z.len() != unknowns)
+        {
+            return Err(past_table().into());
+        }
         let mut bm = vec![0.0; le * free];
         let mut cv = vec![0.0; le];
-        for i in 0..le {
-            let mut s = el(&e0, i)?;
-            for u in 0..unknowns {
-                s += el(&ae, i * unknowns + u)? * el(&yp, u)?;
+        for (((ae_i, bm_i), cv_i), &e0_i) in ae
+            .chunks_exact(unknowns)
+            .zip(bm.chunks_exact_mut(free))
+            .zip(cv.iter_mut())
+            .zip(&e0)
+        {
+            let mut s = e0_i;
+            for (&a, &y) in ae_i.iter().zip(&yp) {
+                s += a * y;
             }
-            *el_mut(&mut cv, i)? = s;
-            for f in 0..free {
+            *cv_i = s;
+            for (b, znf) in bm_i.iter_mut().zip(&zn) {
                 let mut t = 0.0;
-                let znf = el_ref(&zn, f)?;
-                for u in 0..unknowns {
-                    t += el(&ae, i * unknowns + u)? * el(znf, u)?;
+                for (&a, &z) in ae_i.iter().zip(znf) {
+                    t += a * z;
                 }
-                *el_mut(&mut bm, i * free + f)? = t;
+                *b = t;
             }
         }
         // the nets at t, their face points snapped exactly onto their planes
@@ -846,18 +857,27 @@ pub(super) fn graph_gk(
         let mut gm = vec![0.0; free * free];
         let mut gv = vec![0.0; free];
         let mut trace = 0.0;
+        // B's columns laid out contiguously, each sum over the rows in order as before
+        let mut bt = vec![0.0; le * free];
+        for (i, row) in bm.chunks_exact(free).enumerate() {
+            for (f, &x) in row.iter().enumerate() {
+                *el_mut(&mut bt, f * le + i)? = x;
+            }
+        }
         for a in 0..free {
+            let col_a = bt.get(a * le..(a + 1) * le).ok_or_else(past_table)?;
             for b in a..free {
+                let col_b = bt.get(b * le..(b + 1) * le).ok_or_else(past_table)?;
                 let mut s = 0.0;
-                for i in 0..le {
-                    s += el(&bm, i * free + a)? * el(&bm, i * free + b)?;
+                for (&x, &y) in col_a.iter().zip(col_b) {
+                    s += x * y;
                 }
                 *el_mut(&mut gm, b * free + a)? = 2.0 * s;
                 *el_mut(&mut gm, a * free + b)? = 2.0 * s;
             }
             let mut s = 0.0;
-            for i in 0..le {
-                s += el(&bm, i * free + a)? * el(&cv, i)?;
+            for (&x, &c) in col_a.iter().zip(&cv) {
+                s += x * c;
             }
             *el_mut(&mut gv, a)? = 2.0 * s;
             trace += el(&gm, a * free + a)?;

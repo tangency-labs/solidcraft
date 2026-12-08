@@ -12,6 +12,13 @@ use crate::geom::vector3d::sqrt;
 use crate::math::det;
 use core::cell::Cell;
 
+std::thread_local! {
+    /// PROTOTYPE (solidcore#3574): within one scale search (`certified_scale`), the active
+    /// rows (by slot) of its last planar programme, with that programme's slot count; `None`
+    /// outside a search. To become an explicit argument before review.
+    pub(super) static SEED: core::cell::RefCell<Option<(usize, Vec<usize>)>> = const { core::cell::RefCell::new(None) };
+}
+
 /// Deterministic work done by a constraint-source solve.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct QpStats {
@@ -542,57 +549,116 @@ fn dual_qp_source_inner(
     let mut sc: Vec<f64> = Vec::new();
     let mut sb: Vec<f64> = Vec::new();
     let mut row = Vec::new();
-    for _ in 0..200 {
-        let mut violated = rows.violated(&y, tol, &taken, native)?;
-        if violated.is_empty() {
-            return Ok(QpOutcome::Solved(y));
-        }
-        let take = BLOCK.min(violated.len());
-        // the pairs' order (slack, then row) is total on distinct rows
-        violated.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        for &(_, i) in violated.iter().take(take) {
-            *el_mut(&mut taken, i)? = true;
-            set.push(i);
-            let b = rows.row(i, &mut row)?.ok_or_else(past_table)?;
-            if row.len() != n {
-                return Err(past_table());
+    let seeding = !native && SEED.with(|s| s.borrow().is_some());
+    if seeding {
+        let seed = SEED.with(|s| {
+            s.borrow()
+                .as_ref()
+                .filter(|(c, _)| *c == rows.slot_count())
+                .map(|(_, v)| v.clone())
+        });
+        if let Some(seed) = seed.filter(|v| !v.is_empty()) {
+            for i in seed {
+                if *taken.get(i).ok_or_else(past_table)? {
+                    continue;
+                }
+                let Some(b) = rows.row(i, &mut row)? else {
+                    continue;
+                };
+                if row.len() != n {
+                    return Err(past_table());
+                }
+                *el_mut(&mut taken, i)? = true;
+                set.push(i);
+                sc.extend_from_slice(&row);
+                sb.push(b);
             }
-            sc.extend_from_slice(&row);
-            sb.push(b);
-        }
-        stats.peak_rows_held = stats.peak_rows_held.max(set.len());
-        let outcome = if native {
-            dual_run(
-                &mut state,
-                &sc,
-                &sb,
-                n,
-                set.len(),
-                tol,
-                true,
-                &mut stats.steps,
-            )?
-        } else {
-            let Some(mut fresh) = dual_start(gm, g, n)? else {
-                return Ok(QpOutcome::NotDefinite);
-            };
-            dual_run(
-                &mut fresh,
-                &sc,
-                &sb,
-                n,
-                set.len(),
-                tol,
-                false,
-                &mut stats.steps,
-            )?
-        };
-        match outcome {
-            QpOutcome::Solved(next) => y = next,
-            other => return Ok(other),
+            if !set.is_empty() {
+                match dual_run(
+                    &mut state,
+                    &sc,
+                    &sb,
+                    n,
+                    set.len(),
+                    tol,
+                    false,
+                    &mut stats.steps,
+                )? {
+                    QpOutcome::Solved(next) => y = next,
+                    other => {
+                        let active: Vec<usize> = state
+                            .active
+                            .iter()
+                            .filter_map(|&k| set.get(k).copied())
+                            .collect();
+                        SEED.with(|s| *s.borrow_mut() = Some((rows.slot_count(), active)));
+                        return Ok(other);
+                    }
+                }
+            }
         }
     }
-    Ok(QpOutcome::Infeasible { proven: false })
+    let result = (|| -> Result<QpOutcome> {
+        for _ in 0..200 {
+            let mut violated = rows.violated(&y, tol, &taken, native)?;
+            if violated.is_empty() {
+                return Ok(QpOutcome::Solved(y));
+            }
+            let take = BLOCK.min(violated.len());
+            // the pairs' order (slack, then row) is total on distinct rows
+            violated.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            for &(_, i) in violated.iter().take(take) {
+                *el_mut(&mut taken, i)? = true;
+                set.push(i);
+                let b = rows.row(i, &mut row)?.ok_or_else(past_table)?;
+                if row.len() != n {
+                    return Err(past_table());
+                }
+                sc.extend_from_slice(&row);
+                sb.push(b);
+            }
+            stats.peak_rows_held = stats.peak_rows_held.max(set.len());
+            let outcome = if native {
+                dual_run(
+                    &mut state,
+                    &sc,
+                    &sb,
+                    n,
+                    set.len(),
+                    tol,
+                    true,
+                    &mut stats.steps,
+                )?
+            } else {
+                // the dual state continued over the grown row set (each block's rows appended, so
+                // the active indices stay valid), the plain slack as before
+                dual_run(
+                    &mut state,
+                    &sc,
+                    &sb,
+                    n,
+                    set.len(),
+                    tol,
+                    false,
+                    &mut stats.steps,
+                )?
+            };
+            match outcome {
+                QpOutcome::Solved(next) => y = next,
+                other => return Ok(other),
+            }
+        }
+        Ok(QpOutcome::Infeasible { proven: false })
+    })();
+    if seeding {
+        let active: Vec<usize> = state
+            .active
+            .iter()
+            .filter_map(|&k| set.get(k).copied())
+            .collect();
+        SEED.with(|s| *s.borrow_mut() = Some((rows.slot_count(), active)));
+    }
+    result
 }
 
 #[cfg(test)]
