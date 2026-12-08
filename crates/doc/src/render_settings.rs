@@ -765,7 +765,10 @@ mod tests {
         setup(64, 672, 378).validate().unwrap();
         assert!(setup(64, 688, 387).validate().is_err());
         // Sizes that fit come back unchanged; a zero size or a check that takes nothing gives none.
-        assert_eq!(largest_accepted_size(1920, 1080, |w, h| RenderSetup { width: w, height: h, ..Default::default() }.validate().is_ok()), Some((1920, 1080)));
+        assert_eq!(
+            largest_accepted_size(1920, 1080, |w, h| RenderSetup { width: w, height: h, ..Default::default() }.validate().is_ok()),
+            Some((1920, 1080))
+        );
         assert_eq!(largest(16, 0, 1080), None);
         assert_eq!(largest_accepted_size(1920, 1080, |_, _| false), None);
     }
