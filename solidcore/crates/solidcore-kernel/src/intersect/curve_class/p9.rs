@@ -64,6 +64,7 @@ use crate::surface::trim_srf_cache::TrimSrfCache;
 use crate::surface::volume::Volume;
 use crate::topology::{Brep, BrepId};
 use crate::EntityRef;
+use std::cell::OnceCell;
 
 use super::p1::missing_defect;
 use crate::error::intersect::IntersectFailure;
@@ -693,8 +694,10 @@ impl<O: ClassObject> CurveClassification<O> {
             geometry.intersect_curve(source_handle).unwrap_or(source)
         };
         let source_zone = src_zone_tol_3d_of(k, Some(self));
-        // the source curve's cache, kept across the edges (see `edge_solutions`)
+        // the source curve's cache and native support, kept across the edges (see
+        // `edge_solutions`)
         let mut source_cache = None;
+        let mut source_support = OnceCell::new();
         for edge in edges {
             if edge.seam.is_some() && self.source_reach().is_none() {
                 // read once, for the first seam
@@ -711,14 +714,15 @@ impl<O: ClassObject> CurveClassification<O> {
                 edge,
                 options,
                 &mut source_cache,
+                &mut source_support,
             )?;
             if !had_cache && source_cache.is_some() {
                 k.work_counters.add_edge_source_cache_built();
             }
             if !solutions.is_empty() {
-                // (the source curve's cache stays: this insertion reads the geometry
-                // only, its edits deferred, so the curve the cache was built on is the
-                // same for the next edge)
+                // (the source curve's cache and native support stay: this insertion reads
+                // the geometry only, its edits deferred, so the curve and the interval they
+                // were built on are the same for the next edge)
                 insert_solutions(
                     k,
                     geometry,
@@ -768,8 +772,10 @@ impl<O: ClassObject> CurveClassification<O> {
             }
         };
         let source_zone = src_zone_tol_3d_of(k, Some(self));
-        // the source curve's cache, kept across the edges (see `edge_solutions`)
+        // the source curve's cache and native support, kept across the edges (see
+        // `edge_solutions`)
         let mut source_cache = None;
+        let mut source_support = OnceCell::new();
         for edge in edges {
             let (mut solutions, tolerance) = {
                 let working = match &lift {
@@ -796,6 +802,7 @@ impl<O: ClassObject> CurveClassification<O> {
                     edge,
                     options,
                     &mut source_cache,
+                    &mut source_support,
                 )?;
                 if !had_cache && source_cache.is_some() {
                     k.work_counters.add_edge_source_cache_built();
@@ -829,6 +836,9 @@ impl<O: ClassObject> CurveClassification<O> {
                 // so the cache built on it goes when the insertion wrote to the
                 // geometry; when it only read it, the next edge reuses the cache (on a
                 // swept STEP seam, rebuilding it was most of the import check, #25640)
+                // the native support borrows the curve from the geometry the insertion
+                // writes to, so it goes here whatever the insertion does
+                source_support = OnceCell::new();
                 let mut watched = WriteWatch {
                     geometry: &mut *geometry,
                     wrote: false,
@@ -852,18 +862,22 @@ impl<O: ClassObject> CurveClassification<O> {
     /// The solutions of one edge of `IntersectEdges` and their intersection tolerance.
     /// `source_cache` keeps the source curve `working`'s cache across the edges, as
     /// upstream keeps it on the curve; the caller drops it whenever an insertion may
-    /// have edited the curve.
+    /// have edited the curve. `source_support` keeps the native support of `working` over
+    /// the classification's interval (its hull points for a B-spline) the same way: both
+    /// are read only from the curve and that interval, so a kept one is the one a fresh
+    /// read would build.
     #[allow(clippy::too_many_arguments)]
-    fn edge_solutions(
+    fn edge_solutions<'w>(
         &self,
         k: &Kernel,
         geometry: &impl ClassGeometry<O>,
-        working: &Curve,
+        working: &'w Curve,
         source_handle: O,
         source_zone: f64,
         edge: &BoundaryEdge<O>,
         options: IntersectEdgesOptions,
         source_cache: &mut Option<CurveCache<Side>>,
+        source_support: &mut OnceCell<Option<NativeSupport<'w>>>,
     ) -> Result<(Vec<Solution<O>>, f64)> {
         let target = curve(geometry, edge.curve)?;
         let edge_zone = edge.zone_tol_3d;
@@ -895,10 +909,12 @@ impl<O: ClassObject> CurveClassification<O> {
             ) | (CurveKind::BSpline(_), CurveKind::Ellipse(_))
         );
         if ordinary && edge.seam.is_none() && native_pair {
-            if let (Some(source), Some(target)) = (
-                NativeSupport::curve(working, &self.interval()),
-                NativeSupport::curve(target, &edge.interval),
-            ) {
+            let source = source_support
+                .get_or_init(|| NativeSupport::curve(working, &self.interval()))
+                .as_ref();
+            if let (Some(source), Some(target)) =
+                (source, NativeSupport::curve(target, &edge.interval))
+            {
                 // Both are pure proofs; the curves' own separation is the cheaper one and
                 // settles most edges (a plate's holes against a new hole's curve), so the
                 // band test runs only for an edge it leaves open.
@@ -922,7 +938,6 @@ impl<O: ClassObject> CurveClassification<O> {
                 (edge.seam, geometry.topology_entity(edge.edge))
             {
                 let (start, end) = crate::topology::edge::start_end_vertices(brep, native_edge)?;
-                let mut source = None;
                 for (((slot, end), vertex), parameter) in excluded_target_ends
                     .iter_mut()
                     .zip(ends)
@@ -952,8 +967,8 @@ impl<O: ClassObject> CurveClassification<O> {
                         else {
                             continue;
                         };
-                        let Some(source) = source
-                            .get_or_insert_with(|| NativeSupport::curve(working, &self.interval()))
+                        let Some(source) = source_support
+                            .get_or_init(|| NativeSupport::curve(working, &self.interval()))
                         else {
                             continue;
                         };
@@ -1829,6 +1844,7 @@ mod tests {
         let source_zone = src_zone_tol_3d_of(&k, Some(&cc));
         let working = &geometry.source;
         let mut kept = None;
+        let mut kept_support = OnceCell::new();
         let (mut hits, mut reused) = (0, 0);
         for (i, target) in geometry.targets.iter().enumerate() {
             let interval = target.natural_interval();
@@ -1840,7 +1856,7 @@ mod tests {
                 zone_tol_3d: 1e-6,
                 seam: None,
             };
-            let solve = |cache: &mut Option<CurveCache<Side>>| {
+            let solve = |cache: &mut Option<CurveCache<Side>>, support: &mut OnceCell<_>| {
                 cc.edge_solutions(
                     &k,
                     &geometry,
@@ -1850,19 +1866,21 @@ mod tests {
                     &edge,
                     IntersectEdgesOptions::default(),
                     cache,
+                    support,
                 )
                 .unwrap()
             };
-            let fresh = solve(&mut None);
+            let fresh = solve(&mut None, &mut OnceCell::new());
             if kept.is_some() {
                 reused += 1;
             }
-            let with_kept = solve(&mut kept);
+            let with_kept = solve(&mut kept, &mut kept_support);
             assert!(kept.is_some());
             assert_eq!(format!("{with_kept:?}"), format!("{fresh:?}"), "edge {i}");
             if !with_kept.0.is_empty() {
                 hits += 1;
                 kept = None;
+                kept_support = OnceCell::new();
             }
         }
         assert_eq!(hits, 3);
