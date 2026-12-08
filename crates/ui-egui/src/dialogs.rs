@@ -4503,7 +4503,8 @@ fn is_pattern(k: &Kind) -> bool {
 /// timeline, e.g. a hole), or, for a pattern (not a mirror), components (placed again).
 fn object_type_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, s: &Session) {
     // Components creates placements directly, while Edit Feature must redefine a timeline feature.
-    let components = !matches!(d.kind, Kind::Mirror) && d.editing.is_none();
+    let components = d.editing.is_none();
+    let mirror = matches!(d.kind, Kind::Mirror);
     let Some(inp) = d.inputs.first_mut() else { return };
     let cur = match inp.accept {
         selection::FEATURES => 1,
@@ -4555,11 +4556,12 @@ fn object_type_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, s: &Sess
         d.active = 0;
         d.error = None;
     }
-    if components && ty == 0 {
+    if components && !mirror && ty == 0 {
         crate::pattern_components::offer_row(d, host, s);
     }
     // Placements that are not a component's first one are placed once, with no timeline feature.
     if components
+        && !mirror
         && ty == 2
         && let Some(inp) = d.inputs.first()
         && !inp.items.is_empty()
@@ -9579,7 +9581,14 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                 }
             };
             let mut p = json!({"plane": plane});
-            pattern_objects(s, sels(d, 0), false, &mut p);
+            if d.pattern_uses_components() {
+                // Each picked placement is mirrored itself, whichever of its component it is.
+                let ids: Vec<String> =
+                    sels(d, 0).iter().filter_map(|x| if let Sel::Occurrence { path } = x { path.last().map(u64::to_string) } else { None }).collect();
+                p["components"] = json!(ids);
+            } else {
+                pattern_objects(s, sels(d, 0), false, &mut p);
+            }
             ("solid.mirror", p)
         }
         Kind::PatternRect { count, spacing, count2, spacing2, extent, extent2, list, list2 } => {
@@ -10755,6 +10764,12 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             }
             // The Component name goes with New Component only (`dialogs_new_component::apply`).
             if k == crate::dialogs_new_component::NAME {
+                continue;
+            }
+            // Join goes with bodies, the copy's kind and whether it follows with components.
+            if matches!(d.kind, Kind::Mirror)
+                && (if d.pattern_uses_components() { k == "combine" || k == "name" || k == "feature_edit_name" } else { k == "as" || k == "follow" })
+            {
                 continue;
             }
             // Saved selection mode is editor state, not a command parameter.
