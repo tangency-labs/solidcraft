@@ -6,7 +6,9 @@
 //! [`translation_measure`]), soft selection ([`weights`]), the rigid or affine map that fits moved
 //! controls ([`fit_between`], [`mapped_axes`], [`vector`], [`is_rigid_placement`]) and the editor's
 //! gesture maths ([`view_plane_basis`], [`SnapFrame`], [`ring_angle`], [`pixel_distance`],
-//! [`pixel_component`], [`pixel_segment_distance`]).
+//! [`pixel_component`], [`pixel_segment_distance`]) and viewport picks ([`Projection`],
+//! [`BoundsIndex`], [`curve_hits`], [`segment_hit`], [`visibility`], [`occludes`],
+//! [`distance2`]).
 //!
 //! The router asks the kernel that runs the call ([`crate::which`]). solidcore's Forms maths is the
 //! one implementation: the solidcore build asks it through its adapter. The stub build has no
@@ -357,6 +359,148 @@ pub fn pixel_segment_distance(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
     }
 }
 
+/// A column-major homogeneous projection and its screen rectangle, for the viewport picks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Projection {
+    /// World-to-clip transform.
+    pub matrix: [[f64; 4]; 4],
+    /// Left and top of the screen rectangle, in display points.
+    pub origin: [f32; 2],
+    /// Width and height of the screen rectangle, in display points.
+    pub size: [f32; 2],
+}
+
+#[cfg(feature = "solidcore")]
+impl From<Projection> for services::forms_view_queries::Projection {
+    fn from(Projection { matrix, origin, size }: Projection) -> Self {
+        Self { matrix, origin, size }
+    }
+}
+
+/// The most curves one projected pick index ([`BoundsIndex`]) takes: the kernel's.
+#[cfg(feature = "solidcore")]
+pub const MAX_CURVES: usize = services::forms_view_queries::MAX_CURVES;
+/// The stub build makes no pick index, so it takes no curves.
+#[cfg(not(feature = "solidcore"))]
+pub const MAX_CURVES: usize = 0;
+
+/// Curve bounds, in source order, for a projected pick query.
+pub struct BoundsIndex {
+    #[cfg(feature = "solidcore")]
+    index: services::forms_view_queries::BoundsIndex,
+}
+
+impl BoundsIndex {
+    /// The index of the lower and upper `bounds` of each source; `None` for bounds the kernel
+    /// does not take (always in the stub build).
+    pub fn new(bounds: impl IntoIterator<Item = [Vec3; 2]>) -> Option<Self> {
+        match which(OpKind::Query) {
+            #[cfg(feature = "solidcore")]
+            Which::Solidcore => services::forms_view_queries::BoundsIndex::new(bounds).map(|index| Self { index }),
+            #[cfg(not(feature = "solidcore"))]
+            Which::Stub => None,
+        }
+    }
+
+    /// The indices whose projected bounds lie within `radius` of `pixel`; `None` past `limit`.
+    pub fn candidates(&self, projection: Projection, pixel: [f32; 2], radius: f32, limit: usize) -> Option<Vec<usize>> {
+        match which(OpKind::Query) {
+            #[cfg(feature = "solidcore")]
+            Which::Solidcore => self.index.candidates(projection.into(), pixel, radius, limit),
+            #[cfg(not(feature = "solidcore"))]
+            Which::Stub => None,
+        }
+    }
+}
+
+/// The projected hits of the curve `evaluate` traces (by fraction) within `radius` of `pixel`, in
+/// distance order, as (squared screen distance, fraction, source point); none in the stub build.
+pub fn curve_hits(projection: Projection, pixel: [f32; 2], radius: f32, evaluate: impl Fn(f64) -> Option<Vec3>) -> Vec<(f32, f64, Vec3)> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::forms_view_queries::curve_hits(projection.into(), pixel, radius, evaluate).collect(),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Vec::new(),
+    }
+}
+
+/// The squared screen distance from `pixel` to the projected `segment` and the world point
+/// nearest it; `None` when the segment does not project.
+pub fn segment_hit(projection: Projection, pixel: [f32; 2], segment: [Vec3; 2]) -> Option<(f32, Vec3)> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::forms_view_queries::segment_hit(projection.into(), pixel, segment),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
+    }
+}
+
+/// The depth and ray of an exact source point for its occlusion tests ([`visibility`]).
+pub struct Visibility {
+    #[cfg(feature = "solidcore")]
+    visibility: services::forms_view_queries::Visibility,
+}
+
+impl Visibility {
+    /// Whether a `hit` depth on the point's own display surface leaves the point visible.
+    pub fn own_surface_visible(&self, hit: Option<f64>) -> bool {
+        match which(OpKind::Query) {
+            #[cfg(feature = "solidcore")]
+            Which::Solidcore => self.visibility.own_surface_visible(hit),
+            #[cfg(not(feature = "solidcore"))]
+            Which::Stub => unanswered("form_maths::Visibility::own_surface_visible", false),
+        }
+    }
+
+    /// The exact point's ray (origin, direction) and depth, for context bodies shown beside it.
+    pub fn context_ray(&self) -> (Vec3, Vec3, f64) {
+        match which(OpKind::Query) {
+            #[cfg(feature = "solidcore")]
+            Which::Solidcore => self.visibility.context_ray(),
+            #[cfg(not(feature = "solidcore"))]
+            Which::Stub => {
+                let nan = Vec3::new(f64::NAN, f64::NAN, f64::NAN);
+                unanswered("form_maths::Visibility::context_ray", (nan, nan, f64::NAN))
+            }
+        }
+    }
+}
+
+/// The occlusion tests of `point` seen along the ray from `origin` in `direction`, with `nearby`
+/// the origin of a ray one step away on screen and `fit` the display tolerance; `None` when they
+/// cannot be made (always in the stub build).
+pub fn visibility(point: Vec3, origin: Vec3, direction: Vec3, nearby: Vec3, fit: f64, perspective: bool) -> Option<Visibility> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => {
+            services::forms_view_queries::visibility(point, origin, direction, nearby, fit, perspective).map(|visibility| Visibility { visibility })
+        }
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
+    }
+}
+
+/// Whether a context `hit` along the ray from `origin` comes before the point at `depth` by more
+/// than arithmetic roundoff.
+pub fn occludes(origin: Vec3, depth: f64, hit: f64) -> bool {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::forms_view_queries::occludes(origin, depth, hit),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("form_maths::occludes", false),
+    }
+}
+
+/// The squared distance from `eye` to `point`, which orders overlapping projected Form points.
+pub fn distance2(point: Vec3, eye: Vec3) -> f64 {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::forms_view_queries::distance2(point, eye),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("form_maths::distance2", f64::NAN),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,6 +552,23 @@ mod tests {
         placement[0][0] = 2.0;
         assert!(!is_rigid_placement(&placement));
         assert_eq!(pixel_segment_distance([0.0, 3.0], [-1.0, 0.0], [1.0, 0.0]), 3.0);
+        // The identity view of the square [-1, 1]^2 onto a 100-point screen.
+        let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let view = Projection { matrix: identity, origin: [0.0, 0.0], size: [100.0, 100.0] };
+        const { assert!(MAX_CURVES > 0) };
+        let index = BoundsIndex::new([[Vec3::ZERO, Vec3::new(0.1, 0.1, 0.0)], [Vec3::new(0.8, 0.8, 0.0), Vec3::new(0.9, 0.9, 0.0)]]);
+        let candidates = index.and_then(|index| index.candidates(view, [52.0, 48.0], 5.0, 8));
+        assert_eq!(candidates, Some(vec![0]));
+        let segment = [Vec3::new(-0.5, 0.0, 0.0), Vec3::new(0.5, 0.0, 0.0)];
+        let hit = segment_hit(view, [50.0, 50.0], segment);
+        assert!(hit.is_some_and(|(d, p)| d < 1e-6 && p.x.abs() < 1e-9), "{hit:?}");
+        let hits = curve_hits(view, [50.0, 50.0], 5.0, |t| Some(Vec3::new(t - 0.5, 0.0, 0.0)));
+        assert!(hits.first().is_some_and(|&(d, t, _)| d < 1e-6 && (t - 0.5).abs() < 1e-6), "{hits:?}");
+        let seen = visibility(Vec3::ZERO, Vec3::new(0.0, 0.0, 10.0), Vec3::new(0.0, 0.0, -1.0), Vec3::new(0.01, 0.0, 10.0), 0.01, false);
+        assert!(seen.as_ref().is_some_and(|v| v.own_surface_visible(None)));
+        assert!(seen.is_some_and(|v| v.context_ray().2.is_finite()));
+        assert!(occludes(Vec3::ZERO, 10.0, 5.0) && !occludes(Vec3::ZERO, 10.0, 10.0));
+        assert_eq!(distance2(Vec3::new(3.0, 4.0, 0.0), Vec3::ZERO), 25.0);
     }
 
     /// The stub build has no kernel to ask, so it refuses or answers nothing a caller takes.
@@ -438,5 +599,13 @@ mod tests {
         assert!(matches!(&refused, Err(WeightError::Refused(FormRefused(why))) if why.contains(NO_KERNEL)), "{refused:?}");
         assert!(!is_rigid_placement(&[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]));
         assert!(pixel_segment_distance([0.0; 2], [1.0; 2], [2.0; 2]).is_nan());
+        let view = Projection { matrix: [[1.0; 4]; 4], origin: [0.0; 2], size: [1.0; 2] };
+        assert_eq!(MAX_CURVES, 0);
+        assert!(BoundsIndex::new([[x, x]]).is_none());
+        assert!(curve_hits(view, [0.0; 2], 1.0, |_| Some(x)).is_empty());
+        assert_eq!(segment_hit(view, [0.0; 2], [x, x]), None);
+        assert!(visibility(x, x, x, x, 1.0, false).is_none());
+        assert!(!occludes(x, 1.0, 0.0));
+        assert!(distance2(x, x).is_nan());
     }
 }

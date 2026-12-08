@@ -409,7 +409,7 @@ impl Query {
                         return Err("the exact Form preview changed native face identity".into());
                     }
                     if window {
-                        match face.takes(&super::curves::projection(&self.projection), &self.region, work) {
+                        match face.takes(&native_face::projection(&self.projection), &self.region, work) {
                             Ok(false) => return Ok(false),
                             Ok(true) => {}
                             Err(error) => uncertain = Some(error.to_string()),
@@ -445,7 +445,7 @@ impl Query {
         // A horizontal or vertical crossing can lie between every representable
         // witness. Intersect eligible traces with that exact screen line first.
         if self.region.crossing && self.region.lasso.is_empty() && (self.region.rect.width() == 0.0 || self.region.rect.height() == 0.0) {
-            let proj = super::curves::projection(&self.projection);
+            let proj = native_face::projection(&self.projection);
             for face in &prepared {
                 self.check_running()?;
                 let hit = face.visible_line_crossing(&proj, &self.region, work, &mut |world, budget| {

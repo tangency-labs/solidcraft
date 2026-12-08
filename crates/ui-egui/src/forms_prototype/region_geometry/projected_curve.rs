@@ -30,7 +30,7 @@ pub(super) fn project_controls(
     proj: &crate::viewport::Proj,
     controls: &[solidcraft_engine::geom::bspline::HPoint],
 ) -> Result<Option<Vec<[f64; 3]>>, &'static str> {
-    exact::project_hull(&super::super::curves::projection(proj), controls.iter().map(|p| [p.x, p.y, p.z, p.w]))
+    exact::project_hull(&super::native_face::projection(proj), controls.iter().map(|p| [p.x, p.y, p.z, p.w]))
 }
 
 /// Controls are `(screen_x * w, screen_y * w, w)` after homogeneous projection.
