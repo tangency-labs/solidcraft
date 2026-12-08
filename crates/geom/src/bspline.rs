@@ -19,10 +19,8 @@ use cad_values::Vec3;
 mod curve;
 mod interval;
 mod parameter_line;
-mod rim_coincidence;
 
 pub use curve::{CurvePiece, NurbsCurve};
-pub use rim_coincidence::{rational_rim_gap, rational_rim_to_native_gap};
 
 /// Highest polynomial degree accepted in either direction: the B-rep record's own bound
 /// (`Brep::validate`), so every spline a record may hold can be evaluated. A G4 blend is of
@@ -835,121 +833,7 @@ fn restrict_row(p: usize, knots: &[f64], ctrl: &[HPoint], range: [f64; 2]) -> Sp
 pub(crate) mod tests {
     use super::*;
     use crate::prelude::*;
-    use solidcore_record::brep::Curve;
 
-    fn packed_rim_piece(controls: &[HPoint], range: [f64; 2], cuts: &[f64], reverse: bool, elevate: bool) -> ([f64; 2], CurveN<4>) {
-        let degree = controls.len() - 1 + usize::from(elevate);
-        let mut knots = vec![0.0; degree + 1];
-        let mut ctrl = Vec::new();
-        for pair in cuts.windows(2) {
-            let span = [pair[0], pair[1]].map(|t| range[0] * (1.0 - t) + range[1] * t);
-            let [a, b] = if reverse { [1.0 - span[1], 1.0 - span[0]] } else { span };
-            let mut piece = bezier_segment(controls, a, b).unwrap();
-            if reverse {
-                piece.reverse();
-            }
-            if elevate {
-                piece = (0..=degree)
-                    .map(|i| {
-                        if i == 0 {
-                            piece[0]
-                        } else if i == degree {
-                            piece[degree - 1]
-                        } else {
-                            let t = i as f64 / degree as f64;
-                            piece[i - 1] * t + piece[i] * (1.0 - t)
-                        }
-                    })
-                    .collect();
-            }
-            let skip = usize::from(!ctrl.is_empty());
-            ctrl.extend(piece.into_iter().skip(skip).map(|point| [point.x, point.y, point.z, point.w]));
-            knots.extend(std::iter::repeat_n(pair[1], degree + usize::from(pair[1] == 1.0)));
-        }
-        (range, CurveN { degree, knots, ctrl })
-    }
-
-    #[test]
-    fn rational_native_rim_encloses_non_bezier_knot_insertion() {
-        // One cubic interior knot has multiplicity one. Inserting it twice
-        // yields these seven independently derived dyadic homogeneous controls.
-        let [a, b, c, d, e] = [[0.0, 0.0, 0.0, 1.0], [1.0, 2.0, 0.0, 0.5], [3.0, 4.0, 0.0, 1.0], [5.0, 2.0, 0.0, 0.5], [6.0, 0.0, 0.0, 1.0]];
-        let midpoint = |x: [f64; 4], y: [f64; 4]| std::array::from_fn(|axis| 0.5 * (x[axis] + y[axis]));
-        let l = midpoint(b, c);
-        let r = midpoint(c, d);
-        let fitted = [(
-            [0.0, 1.0],
-            CurveN { degree: 3, knots: vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0], ctrl: vec![a, b, l, midpoint(l, r), r, d, e] },
-        )];
-        let mut native = CurveN { degree: 3, knots: vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0], ctrl: vec![a, b, c, d, e] };
-        let mut work = 100_000;
-        let upper = rational_rim_to_native_gap(&fitted, &native, [true, true], 1e-8, &mut work).unwrap().unwrap();
-        assert!(upper < 1e-10, "{upper}");
-        native.ctrl[2][1] += 0.01;
-        assert_eq!(rational_rim_to_native_gap(&fitted, &native, [false, false], 1e-4, &mut work).unwrap(), None);
-        assert!(rational_rim_to_native_gap(&fitted, &native, [false, false], 1e-4, &mut 0).is_err());
-    }
-
-    #[test]
-    fn opposite_rational_rims_qualify_across_mixed_piece_and_knot_partitions() {
-        let radius = 10.0;
-        let controls = [
-            HPoint::weighted(Vec3::new(radius, 0.0, 0.0), 1.0),
-            HPoint::weighted(Vec3::new(radius, radius, 0.0), 0.5_f64.sqrt()),
-            HPoint::weighted(Vec3::new(0.0, radius, 0.0), 1.0),
-        ];
-        let first = [
-            packed_rim_piece(&controls, [0.625, 1.0], &[0.0, 1.0], false, false),
-            packed_rim_piece(&controls, [0.0, 0.625], &[0.0, 0.4, 1.0], false, false),
-        ];
-        let shifted = |offset: [f64; 3]| {
-            let moved = controls.map(|point| HPoint {
-                x: point.x + offset[0] * point.w,
-                y: point.y + offset[1] * point.w,
-                z: point.z + offset[2] * point.w,
-                ..point
-            });
-            [
-                packed_rim_piece(&moved, [0.0, 0.3], &[0.0, 0.45, 1.0], true, true),
-                packed_rim_piece(&moved, [0.3, 0.75], &[0.0, 1.0], true, true),
-                packed_rim_piece(&moved, [0.75, 1.0], &[0.0, 1.0], true, true),
-            ]
-        };
-        let same = shifted([0.0; 3]);
-        let mut work = 2_000_000;
-        let exact = rational_rim_gap(&first, &same, [false, true], 1e-7, &mut work).unwrap().unwrap();
-        assert!(exact < 1e-8);
-        crate::note!("mixed partitions and degrees: upper bound {exact:e} mm, work {}", 2_000_000 - work);
-        assert!(rational_rim_gap(&first, &same, [true, false], 1e-7, &mut 2_000_000).unwrap().unwrap() < 1e-8);
-        assert_eq!(rational_rim_gap(&first, &same, [false, false], 1e-7, &mut 2_000_000).unwrap(), None);
-
-        let offset = [0.0002, 0.0003, 0.0004];
-        let moved = shifted(offset);
-        let expected = offset.into_iter().map(|x| x * x).sum::<f64>().sqrt();
-        let gap = rational_rim_gap(&first, &moved, [false, true], 0.0006, &mut 2_000_000).unwrap().unwrap();
-        assert!(gap >= expected - 1e-12 && gap < expected + 1e-8, "gap={gap}");
-        crate::note!("known translated rim: exact {expected:e} mm, certified upper {gap:e} mm");
-        assert_eq!(rational_rim_gap(&first, &moved, [false, true], 0.0005, &mut 2_000_000).unwrap(), None);
-    }
-
-    #[test]
-    fn rim_coincidence_refuses_interior_deviations_and_incomplete_or_unbounded_input() {
-        let line = (0..4).map(|i| HPoint::weighted(Vec3::new(f64::from(i) / 3.0, 0.0, 0.0), 1.0)).collect::<Vec<_>>();
-        let mut bowed = line.clone();
-        bowed[1].z = 0.01;
-        bowed[2].z = -0.01;
-        let first = [packed_rim_piece(&line, [0.0, 1.0], &[0.0, 1.0], false, false)];
-        let second = [packed_rim_piece(&bowed, [0.0, 1.0], &[0.0, 1.0], true, false)];
-        // The ends and midpoint agree. Their restriction interiors do not.
-        assert_eq!(rational_rim_gap(&first, &second, [false, true], 0.001, &mut 2_000_000).unwrap(), None);
-        assert!(rational_rim_gap(&first, &second, [false, true], 0.01, &mut 2_000_000).unwrap().is_some());
-        assert!(rational_rim_gap(&first, &second, [false, true], 0.01, &mut 0).is_err());
-        let missing = [([0.125, 1.0], second[0].1.clone())];
-        assert!(rational_rim_gap(&first, &missing, [false, true], 0.01, &mut 2_000_000).is_err());
-        let mut invalid = second;
-        invalid[0].1.ctrl[0][3] = 0.0;
-        assert!(rational_rim_gap(&first, &invalid, [false, true], 0.01, &mut 2_000_000).is_err());
-    }
     /// A small deterministic generator for test data.
     pub(crate) struct Lcg(pub(crate) u64);
     impl Lcg {
@@ -1042,69 +926,6 @@ pub(crate) mod tests {
         // which geom now calls, clamps with max/min and answers.
         let knots = [0.0, 1.0 + f64::EPSILON, 1.0, 2.0];
         assert_eq!(find_span(&knots, 1, 2, 1.0), Some(1));
-    }
-
-    #[test]
-    fn a_segment_is_the_same_curve_on_its_interval() {
-        use solidcraft_kernel_services::brep::eval::CurveEval;
-        let p = 3;
-        let mut rng = Lcg(11);
-        let ctrl: Vec<HPoint> = (0..KNOTS.len() - p - 1)
-            .map(|_| HPoint::weighted(Vec3::new(rng.unit() * 10.0, rng.unit() * 10.0, rng.unit() * 10.0), 0.5 + rng.unit()))
-            .collect();
-        let record =
-            |k: &[f64], c: &[HPoint]| Curve::RationalSpline { knots: k.to_vec(), homogeneous: c.iter().map(|h| [h.x, h.y, h.z, h.w]).collect() };
-        let whole = CurveEval::new(&record(&KNOTS, &ctrl)).unwrap();
-        // Inside one span, across knots (a double one included), from or to a domain end, and
-        // from one existing knot to another.
-        for (a, b) in [(0.1, 0.2), (0.12, 0.95), (0.0, 0.42), (0.3, 1.0), (0.3, 0.5), (0.0, 1.0)] {
-            let (k, c) = segment(p, &KNOTS, &ctrl, a, b).unwrap();
-            assert_eq!((k.first(), k.last()), (Some(&a), Some(&b)), "[{a}, {b}]: clamped on the interval");
-            assert_eq!(k.len(), c.len() + p + 1);
-            let piece = CurveEval::new(&record(&k, &c)).unwrap();
-            for x in samples() {
-                let t = a + (b - a) * x;
-                let (q, r) = (whole.point(t).unwrap(), piece.point(t).unwrap());
-                assert!(q.dist(r) < 1e-12, "[{a}, {b}] at {t}: {q:?} vs {r:?}");
-            }
-        }
-        assert!(segment(p, &KNOTS, &ctrl, 0.5, 0.5).is_err());
-        assert!(segment(p, &KNOTS, &ctrl, -0.1, 0.5).is_err());
-        assert!(segment(p, &KNOTS, &ctrl, 0.2, f64::NAN).is_err());
-    }
-
-    /// Every span of a dense cubic (400 spans, a double knot among them, as a fitted trim of a
-    /// modelled thread has) cut out on its own is the curve on that span, its ends exactly the
-    /// span's: the pieces an import cuts a dense pcurve into, one after another.
-    #[test]
-    fn every_span_of_a_dense_curve_is_its_own_segment() {
-        use solidcraft_kernel_services::brep::eval::CurveEval;
-        let p = 3;
-        let mut knots = vec![0.0; p + 1];
-        knots.extend((1..400).map(|i| f64::from(i) / 400.0));
-        knots.push(0.5);
-        knots.sort_by(f64::total_cmp);
-        knots.extend([1.0; 4]);
-        let mut rng = Lcg(23);
-        let ctrl: Vec<HPoint> = (0..knots.len() - p - 1)
-            .map(|_| HPoint::weighted(Vec3::new(rng.unit() * 10.0, rng.unit() * 10.0, rng.unit()), 0.5 + rng.unit()))
-            .collect();
-        let record =
-            |k: &[f64], c: &[HPoint]| Curve::RationalSpline { knots: k.to_vec(), homogeneous: c.iter().map(|h| [h.x, h.y, h.z, h.w]).collect() };
-        let whole = CurveEval::new(&record(&knots, &ctrl)).unwrap();
-        let mut ends: Vec<f64> = knots.clone();
-        ends.dedup();
-        for w in ends.windows(2) {
-            let &[a, b] = w else { continue };
-            let (k, c) = segment(p, &knots, &ctrl, a, b).unwrap();
-            assert_eq!(c.len(), p + 1, "[{a}, {b}]: one Bezier piece");
-            let piece = CurveEval::new(&record(&k, &c)).unwrap();
-            for x in [0.0, 0.3, 0.7, 1.0] {
-                let t = a + (b - a) * x;
-                let (q, r) = (whole.point(t).unwrap(), piece.point(t).unwrap());
-                assert!(q.dist(r) < 1e-12, "[{a}, {b}] at {t}: {q:?} vs {r:?}");
-            }
-        }
     }
 
     /// A segment reads only the knots of the spans it cuts (and p past each end): a bad knot
@@ -1493,6 +1314,15 @@ impl<const N: usize> CurveN<N> {
     /// parameters).
     pub fn interpolate(params: &[f64], points: &[[f64; N]], degree: usize) -> SplineResult<CurveN<N>> {
         let fit = cad_nurbs::interpolation::curve(params, points, degree).map_err(|error| SplineError::Invalid(error.to_string()))?;
+        Ok(CurveN { degree, knots: fit.knots, ctrl: fit.controls })
+    }
+
+    /// The closed curve of odd degree `degree` through `points` at `params`, back at the first
+    /// point at the last parameter (one parameter more than points), its first `degree - 1`
+    /// derivatives equal at its two ends: it runs on across its seam without a corner.
+    pub fn interpolate_closed(params: &[f64], points: &[[f64; N]], degree: usize) -> SplineResult<CurveN<N>> {
+        let fit = solidcraft_kernel_services::form_cage::interpolate_closed_curve(params, points, degree)
+            .map_err(|error| SplineError::Invalid(error.to_string()))?;
         Ok(CurveN { degree, knots: fit.knots, ctrl: fit.controls })
     }
 

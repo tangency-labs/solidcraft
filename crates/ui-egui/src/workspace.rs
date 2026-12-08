@@ -5,6 +5,10 @@ use solidcraft_engine::CommandSpec;
 use solidcraft_engine::doc::FeatureKind;
 use solidcraft_theme::{AccentRamp, TabAccent, TabStyle, TabTable, Tokens};
 
+#[cfg(test)]
+#[path = "workspace_active_body_tests.rs"]
+mod active_body_tests;
+
 pub const RENDER_TABS: &[&str] = &["RENDER"];
 
 pub fn render_tab(tab: &str) -> bool {
@@ -922,6 +926,8 @@ pub const SECTIONS: &[Section] = &[
     Section { tab: "INSPECT", panel: "HISTORY", promoted: 3, ids: &["timeline.play", "timeline.dependents", "document.inspect"] },
     // Annotations on the model (RFC 0025): the drawing's Annotate tab, in its order, with the model's
     // planes. Any tool here enters Annotate mode, which Finish or Cancel leaves, as a sketch does.
+    // The sheet is a drawing's one plane; the model's are made and chosen first, as a sketch's is.
+    Section { tab: "ANNOTATE", panel: "PLANE", promoted: 1, ids: &["annotation.plane.add"] },
     Section { tab: "ANNOTATE", panel: "MEASURE", promoted: 1, ids: &["sketch.dimension"] },
     Section { tab: "ANNOTATE", panel: "GD&T", promoted: 2, ids: &["annotation.frame.add", "annotation.datum.add"] },
     Section { tab: "ANNOTATE", panel: "NOTES", promoted: 1, ids: &["note.add"] },
@@ -1158,6 +1164,7 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("annotation.datum.add", "Datum"),
     ("annotation.finish", "Finish"),
     ("annotation.frame.add", "GD&T"),
+    ("annotation.plane.add", "Plane"),
     ("appearance.assign", "Appearance"),
     ("component.activate.parent", "Parent"),
     ("component.capture_position", "Capture Pos."),
@@ -1405,10 +1412,23 @@ fn active_body<'a>(app: &'a crate::SolveApp, state: &'a solidcraft_engine::doc::
         Sel::Face { body, .. } | Sel::Edge { body, .. } => Some(body.as_str()),
         _ => None,
     });
-    // The owners in one pass: asked body by body, each one searched the timeline, and the
-    // ribbon asks this several times a frame.
     selected.or_else(|| {
-        let owners = app.session.doc.model_body_components(state);
+        let doc = &app.session.doc;
+        // The search below goes from the last body back, so when the last body is the active
+        // component's, as it is after modelling there, it is the answer: its own owner settles
+        // it, without indexing the whole timeline for every body. The ribbon asks this several
+        // times a frame. `model_body_components` gives each body its `model_body_component`
+        // (a feature id the timeline repeats: its first feature, in both).
+        let last = state.bodies.last()?;
+        #[cfg(test)]
+        active_body_tests::count_owners(1, 0);
+        if doc.model_body_component(last) == app.session.active_component {
+            return Some(last.name.as_str());
+        }
+        // The owners in one pass: asked body by body, each one searched the timeline.
+        #[cfg(test)]
+        active_body_tests::count_owners(state.bodies.len(), doc.features.len());
+        let owners = doc.model_body_components(state);
         state.bodies.iter().zip(owners).rev().find(|(_, c)| *c == app.session.active_component).map(|(b, _)| b.name.as_str())
     })
 }
@@ -2329,7 +2349,7 @@ mod tests {
     /// the plane the view faces, and Finish leaves it with what it did as one undo step.
     #[test]
     fn the_annotate_tab_mirrors_the_drawings_and_its_tools_enter_annotate_mode() {
-        assert_eq!(panels("ANNOTATE"), ["MEASURE", "GD&T", "NOTES", "MARKUP", "FINISH ANNOTATE"]);
+        assert_eq!(panels("ANNOTATE"), ["PLANE", "MEASURE", "GD&T", "NOTES", "MARKUP", "FINISH ANNOTATE"]);
         // The 3D Brush is on the Annotate tab only, out of the sketch tabs.
         let brush: Vec<_> = SECTIONS.iter().filter(|s| s.ids.contains(&"sketch.brush_3d")).map(|s| (s.tab, s.panel)).collect();
         assert_eq!(brush, [("ANNOTATE", "MARKUP")]);

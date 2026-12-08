@@ -715,6 +715,42 @@ fn the_offset_of_a_conic_round_is_the_round_of_the_moved_radius() {
     assert_eq!(seen, 2, "the rim's two rounds");
 }
 
+/// tangency-labs/solidcraft#19077: offset inward by its radius or more, a conic round
+/// collapses onto its spine (no surface), and `offset_collapses`, asked before the offset is
+/// made, says so. The round's kind is its B-spline net, whose offset alone never collapses: a
+/// shell as thick as the rounds' radius found the collapse only when it built the offset, and
+/// was refused as the kernel's fault. Offsets that keep a radius still do not collapse.
+#[test]
+fn offset_collapses_knows_a_conic_round_offset_past_its_radius() {
+    let (k, b, _, _) = plate_and_peg(true);
+    let tol = 1e-4;
+    let mut seen = 0;
+    for f in b.faces().ids() {
+        let s = face::surface(&b, f).unwrap().unwrap();
+        if s.procedural_blend().and_then(|p| p.exact()).is_none() {
+            continue;
+        }
+        seen += 1;
+        // which way the round's normal runs: the offset by +0.25 has the radius 1.25 or 0.75
+        let tau = (assert_offsets_as_its_round(&k, s, ExactClass::Conic, 0.25) - FILLET).signum();
+        for (d, collapses) in [
+            (-tau * FILLET, true),
+            (-2.0 * tau * FILLET, true),
+            (-0.5 * tau, false),
+            (0.5 * tau, false),
+        ] {
+            let made = s.create_offset_surface(&k, d, tol).unwrap();
+            assert_eq!(made.is_none(), collapses, "d {d}: the offset made");
+            assert_eq!(
+                s.offset_collapses(&k, d, tol).unwrap(),
+                collapses,
+                "d {d}: offset_collapses"
+            );
+        }
+    }
+    assert_eq!(seen, 2, "the rim's two rounds");
+}
+
 /// tangency-labs/solidcraft#25065: the same for the conic-pair class, the round where the
 /// tilted cone leaves the pole: its offset by 0.25 either way is its round of the moved
 /// radius ([`assert_offsets_as_its_round`]).

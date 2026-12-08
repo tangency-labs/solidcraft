@@ -67,6 +67,9 @@ pub const TABLE: &[(&str, Class)] = &[
     // kernel only through the adapter's router (above it in the same layer, INTRA_LAYER_ORDER)
     ("feature-sheet-metal", Class::Layer(1)),
     ("feature-cam", Class::Layer(1)),
+    // Forms: editable subdivision cages, their fitting, Match and pipes, on geom alone (its kernel
+    // services through geom), so the kernel adapter's tests can build Form cages
+    ("feature-forms", Class::Layer(1)),
     ("feature-cell-grid", Class::Layer(1)),
     ("feature-contact", Class::Layer(1)),
     ("feature-drawing", Class::Layer(1)),
@@ -169,6 +172,8 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["gpu", "mcp"],
     // the adapter uses smlib and step; the router uses only the adapter
     &["smlib", "kernel-solidcore"],
+    // the adapter's subdivision chart tests fit Form cages (dev only)
+    &["feature-forms", "kernel-solidcore"],
     &["step", "kernel-solidcore"],
     &["kernel-solidcore", "kernel"],
     &["kernel", "sketch"],
@@ -632,10 +637,10 @@ pub fn from_metadata(meta: &Value, root: Option<&std::path::Path>) -> Result<Vec
 
 /// Crates kept in the solidcore subtree that belong to no kernel (docs/design/kernel-layer.md §3,
 /// "The neutral crate"): plain values and the display mesh a kernel and the app both name, and the
-/// B-spline basis both run (`cad-nurbs`). They live there only so
+/// B-spline basis (`cad-nurbs`) and the placement maths (`cad-geom`) both run. They live there only so
 /// solidcore's mirror builds on its own; any crate may depend on them, and they are not solidcore
 /// dependencies for the seam, adapter or coupling rules.
-pub const NEUTRAL_CRATES: &[&str] = &["cad-values", "cad-mesh", "cad-nurbs"];
+pub const NEUTRAL_CRATES: &[&str] = &["cad-values", "cad-mesh", "cad-nurbs", "cad-geom", "cad-refusals"];
 
 /// The allowlist of today's direct uses of solidcore's inner crates.
 pub const SEAM_LIST: &str = "xtask/solidcore-seam.txt";

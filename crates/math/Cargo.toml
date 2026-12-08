@@ -11,4 +11,16 @@ workspace = true
 [dependencies]
 # The plain values (points, planes, profiles), which belong to no kernel.
 cad-values = { workspace = true }
+# The neutral placement maths, whose value types (the unit vector, the box) this crate re-exports.
+cad-geom = { workspace = true }
 serde = { workspace = true }
+
+# Compile time only: nothing builds this, as the crate has no build script. zbus_macros (the app's
+# accessibility support on Linux) turns on syn 3's `fold`, so a build with the window in it (the
+# app, ui-egui) got a different syn than every other build (the CLI, `cargo test -p` of any crate
+# below the UI). serde_derive and thiserror-impl are built with that syn, so a build of the app and
+# a build of the CLI in one target directory each compiled solidcore, cadmpeg-ir and about 80 other
+# crates. Every crate that builds solidcore depends on this one, so asking for `fold` here gives
+# them all the same syn, and the second build reuses those crates from the first.
+[build-dependencies]
+syn3 = { package = "syn", version = "3", default-features = false, features = ["fold"] }
