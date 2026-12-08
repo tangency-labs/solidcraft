@@ -144,7 +144,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         )),
     CommandSpec::new("solid.loft", "Loft", loft).begins_edit().at("SOLID", "CREATE").icon("loft").params(concat!(
         "sections: [{sketch, profiles?} | {sketch, point: id, tip?: pointed|tangent} (the loft closes at the sketch point: pointed, the default, in an apex; tangent in a dome that reaches the point tangent to the plane through it parallel to the profile's sketch plane, not with rails) | {face: [x,y,z], body?} (a planar face of a body: its outline, which follows the face)] (2…50, in order; matching hole counts, no holes at an apex); ",
-        "rails?: [{sketch, curves: [ids in order]}] (1…16 guide rails from the first section to the last, through every section's outline: the loft follows them between the sections, passing through every rail; not with sections that have holes; one or two to an apex); ",
+        "rails?: [{sketch, curves: [ids in order]}] (1…16 guide rails from the first section to the last, through every section's outline: the loft follows them between the sections, passing through every rail; not with sections that have holes; to an apex too); ",
         "rail_fit?: scale|stretch (one or two rails; with three or more it has no effect: each section is warped between them to pass through them all; default scale: with one rail the sections grow evenly with the rail's distance from their middle, with two with the distance between the rails; stretch: only that way); ",
         "centerline?: {sketch, curves: [ids in order]} (one chain of lines and arcs meeting tangent, crossing or ending on the plane of every section, in the sections' order; it need not pass through the profiles: the loft follows it like a sweep along its path, the sections between staying square to it while they blend from one profile to the next; not with rails, an apex or sections that have holes); ",
         "connectors?: [[{curve: id, at: 0…1}, …]] (at most 64, each one point on every section in order, on a curve of that section's sketch at the fraction of the curve's own parameter: the walls join these points; the vertices between pair as without them; not on sections with holes, an apex or a centerline); ",
@@ -7074,12 +7074,45 @@ fn body_with_face_at(
         .iter()
         .filter(|b| !b.body.is_mesh() && keep(b))
         .filter_map(|b| {
+            let tolerance = solidcraft_doc::appearance::pick_tolerance(b);
+            // A body whose display mesh lies out of reach has no face within the tolerance: the
+            // scan of its triangles would drop it, so it is dropped without one (#28134).
+            if out_of_pick_reach(&b.mesh_bounds(), p, tolerance) {
+                return None;
+            }
+            #[cfg(test)]
+            body_face_at_tests::count_scan(b);
             let (d, _) = solidcraft_doc::appearance::nearest_face(b, p)?;
-            (d <= solidcraft_doc::appearance::pick_tolerance(b)).then_some((d, b))
+            (d <= tolerance).then_some((d, b))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, b)| b)
 }
+
+/// Whether no face of a body whose display mesh has the box `bounds` is within `tolerance` of `p`.
+///
+/// `true` when `p` lies outside the box ([`solidcraft_doc::ModelBody::mesh_bounds`]) grown by
+/// the tolerance and a margin. `false` (read every triangle) for a point, box or tolerance that
+/// is not finite, an empty box and values past 1e60.
+///
+/// The nearest point `nearest_face` measures each triangle to lies in its corners' box up to a
+/// few eps of the scale; the margin, 1e-9 of the scale and of the tolerance, dwarfs that rounding.
+fn out_of_pick_reach(bounds: &solidcraft_geom::Aabb3, p: Vec3, tolerance: f64) -> bool {
+    const LARGEST: f64 = 1e60;
+    if bounds.is_empty() || !tolerance.is_finite() || !p.is_finite() || !bounds.min.is_finite() || !bounds.max.is_finite() {
+        return false;
+    }
+    let scale = [p, bounds.min, bounds.max].iter().fold(0.0_f64, |m, v| m.max(v.x.abs()).max(v.y.abs()).max(v.z.abs()));
+    if scale > LARGEST {
+        return false;
+    }
+    let reach = tolerance + (tolerance.abs() + scale) * 1e-9 + 1e-100;
+    !bounds.inflated(reach).contains(p)
+}
+
+#[cfg(test)]
+#[path = "body_face_at_tests.rs"]
+mod body_face_at_tests;
 
 /// The points of a sketch a hole drills at when only the sketch is given.
 fn sketch_hole_points(s: &Session, sketch: u64) -> Vec<String> {
