@@ -2193,8 +2193,10 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
             add_seat(&mut seats, i, host, wall, origin);
         }
     } else {
-        for (i, a) in hole_picks(p, cmd)?.into_iter().enumerate() {
-            let (wall, host, flat) = match hole_wall(s, a)? {
+        let picks = hole_picks(p, cmd)?;
+        let scene = if picks.is_empty() { None } else { hole_scene(s) };
+        for (i, a) in picks.into_iter().enumerate() {
+            let (wall, host, flat) = match hole_wall_in(scene.as_ref(), a)? {
                 Some((wall, path)) => (wall, path, None),
                 None => {
                     let path = super::joints::placement_at(s, a).ok_or_else(|| bad(cmd, "no body at `at` (pick a hole's rim or wall)"))?;
@@ -2643,34 +2645,43 @@ fn named_bore_origin(
     Some(value)
 }
 
+/// [`hole_wall_in`] for a single pick, reading the scene itself.
+#[cfg(test)]
+fn hole_wall(s: &Session, a: Vec3) -> Result<Option<(HoleWall, Vec<u64>)>> {
+    hole_wall_in(hole_scene(s).as_ref(), a)
+}
+
+/// The world and each placed body's occurrence path, which picks in world coordinates (including
+/// rims on already placed standard parts) look at: computed once for all the picks of a call.
+type HoleScene = (std::sync::Arc<solidcraft_doc::ModelState>, std::collections::HashMap<String, Vec<u64>>);
+
+fn hole_scene(s: &Session) -> Option<HoleScene> {
+    #[cfg(test)]
+    HOLE_SCENES.with(|n| n.set(n.get() + 1));
+    let world = s.world_state().ok()?;
+    let st = s.model.state();
+    let placed = s.placed_document();
+    let paths = placed.body_frames_with_source(&st).into_iter().map(|(name, _, _, path, _)| (name, path)).collect();
+    Some((world, paths))
+}
+
+#[cfg(test)]
+thread_local!(static HOLE_SCENES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
 /// The wall of the hole at `a`, a little in from the picked rim, and whether that rim is an open
 /// end of the hole: the centre of its rim lies in free space. Also returns the exact occurrence
 /// path of the placed body whose cylindrical face was hit. Refuses a coordinate pick that is
-/// equidistant from multiple distinct holes.
-fn hole_wall(s: &Session, a: Vec3) -> Result<Option<(HoleWall, Vec<u64>)>> {
+/// equidistant from multiple distinct holes. Without a scene (the world could not be read), no
+/// hole is found.
+fn hole_wall_in(scene: Option<&HoleScene>, a: Vec3) -> Result<Option<(HoleWall, Vec<u64>)>> {
     // Project `a` onto the exact cylindrical wall `c`, inset slightly from either rim so
     // `joint.create` binds to the cylinder cleanly.
     let project = |c: solidcraft_kernel::CylinderFace| -> Option<Vec3> {
-        let v = a - c.axis_point;
-        let along = v.dot(c.axis);
-        let radial = v - c.axis * along;
-        let r_len = radial.len();
-        if r_len <= 1e-12 || c.end <= c.start {
-            return None;
-        }
-        let margin = ((c.end - c.start) * 0.01).min(1e-3);
-        let inset = (c.end - c.start).min(1.0) * 0.1;
-        let along_on = if along > c.start + margin && along < c.end - margin { along } else { along.clamp(c.start + inset, c.end - inset) };
-        Some(c.axis_point + c.axis * along_on + radial * (c.radius / r_len))
+        cad_geom::cylinder::wall_point(a.into(), c.axis_point.into(), Vec3::from(c.axis).into(), c.radius, c.start, c.end).map(Vec3::from)
     };
-    // Picks are in world coordinates, including rims on already placed standard parts.
-    let Ok(world) = s.world_state() else {
+    let Some((world, body_paths)) = scene else {
         return Ok(None);
     };
-    let st = s.model.state();
-    let placed = s.placed_document();
-    let body_paths: std::collections::HashMap<String, Vec<u64>> =
-        placed.body_frames_with_source(&st).into_iter().map(|(name, _, _, path, _)| (name, path)).collect();
     let dirs = [Vec3::Z * -1.0, Vec3::Z, Vec3::X, Vec3::X * -1.0, Vec3::Y, Vec3::Y * -1.0];
     let steps = [0.2, 0.5, 1.0, 2.0];
     // Only B-rep bodies a probe can reach are inspected, each through a copy that keeps its mesh
@@ -2973,6 +2984,8 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     let sh = shape(&part.family, &size, length).map_err(|e| bad(cmd, e))?;
     let mode = thread_mode(p, cmd, &part.family, ThreadMode::of(&part))?;
     check_turns(&part.family, &sh, mode).map_err(|e| bad(cmd, e))?;
+    // A feature already failing is not the resize's to answer for (#28328).
+    let failing: std::collections::HashSet<u64> = s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.id).collect();
     // Later features can use the body by name. Build its replacement at the original slot
     // and give the new producer that name before evaluating the rest of the timeline.
     // The component's name before the resize: it follows the size only while it is still the library default (#24143).
@@ -3033,7 +3046,7 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     }
     run(s, "component.activate", json!({"component": active}))?;
     s.refresh();
-    if let Some(e) = s.model.results.iter().find_map(|r| r.error.clone()) {
+    if let Some(e) = s.model.results.iter().filter(|r| !failing.contains(&r.id)).find_map(|r| r.error.clone()) {
         return Err(EngineError::Other(e));
     }
     let thread = threaded(&part.family).then(|| mode.id().to_string());
@@ -4359,6 +4372,23 @@ mod tests {
         assert!((tip_z + 25.0).abs() < 1e-6, "{measured}");
     }
 
+    /// #28328: a sketch elsewhere that already fails does not refuse a screw's new size.
+    #[test]
+    fn a_feature_already_failing_does_not_refuse_a_resize() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "SketchA"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [50, 0], "p1": [60, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "SketchA", "distance": 5, "name": "ExtrudeA"}));
+        run(&mut s, "timeline.reorder", json!({"feature": "ExtrudeA", "position": 0, "allow_errors": true}));
+        let part = run(&mut s, "parts.insert", json!({"family":"socket_head_cap_screw","size":"M6","length":20}));
+        let failed = |s: &Session| -> Vec<String> { s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.name.clone()).collect() };
+        assert_eq!(failed(&s), ["ExtrudeA"]);
+        let resized = run(&mut s, "parts.resize", json!({"component":part["component"],"size":"M8","length":25}));
+        assert_eq!(resized["size"], "M8");
+        assert_eq!(failed(&s), ["ExtrudeA"]);
+    }
+
     #[test]
     fn resizing_a_part_is_one_undo_and_keeps_the_active_occurrence() {
         let mut s = Session::default();
@@ -5212,3 +5242,7 @@ mod tests {
         assert!(r["joint"].is_number(), "{r}");
     }
 }
+
+#[cfg(test)]
+#[path = "parts_hole_scene_tests.rs"]
+mod hole_scene_tests;
