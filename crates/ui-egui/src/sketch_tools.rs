@@ -1388,6 +1388,13 @@ struct DetachPreview {
     distance_mm: f64,
 }
 
+/// Whether the simulated break-off glyph owns a right-click at `pos`.
+pub fn detach_simulated_hit(app: &SolveApp, pos: Pos2) -> bool {
+    active_sketch(app).is_some()
+        && !app.ui.pick_off.iter().any(|x| x == "constraints")
+        && DETACH_PREVIEW.with(|cell| cell.borrow().as_ref().is_some_and(|preview| preview.glyph_rect.expand(3.0).contains(pos)))
+}
+
 /// If `pos` is over the simulated coincident break-off glyph, detach that curve from the point.
 pub fn detach_simulated_at(app: &mut SolveApp, pos: Pos2) -> bool {
     if active_sketch(app).is_none() || app.ui.pick_off.iter().any(|x| x == "constraints") {
@@ -2965,6 +2972,38 @@ pub(crate) fn sketch_px_per_mm(plane: &Plane, proj: &Proj) -> Option<f32> {
     Some(a.distance(b))
 }
 
+/// The constraint kind's name in the interface language, used by the glyph hover label.
+/// `ConstraintKind::name()` is the stable English key the glyph icons also use, so the match
+/// keeps that spelling and only changes what the reader sees.
+fn constraint_name(app: &SolveApp, kind: &solidcraft_engine::sketch::ConstraintKind) -> String {
+    match kind.name() {
+        "Pattern" => tr!(app, "ui.sketch_constraint_name.pattern").to_string(),
+        "Coincident" => tr!(app, "ui.sketch_constraint_name.coincident").to_string(),
+        "PointAlong" => tr!(app, "ui.sketch_constraint_name.point_along").to_string(),
+        "Horizontal" => tr!(app, "ui.sketch_constraint_name.horizontal").to_string(),
+        "Vertical" => tr!(app, "ui.sketch_constraint_name.vertical").to_string(),
+        "Parallel" => tr!(app, "ui.sketch_constraint_name.parallel").to_string(),
+        "Perpendicular" => tr!(app, "ui.sketch_constraint_name.perpendicular").to_string(),
+        "Collinear" => tr!(app, "ui.sketch_constraint_name.collinear").to_string(),
+        "Tangent" => tr!(app, "ui.sketch_constraint_name.tangent").to_string(),
+        "Equal" => tr!(app, "ui.sketch_constraint_name.equal").to_string(),
+        "Concentric" => tr!(app, "ui.sketch_constraint_name.concentric").to_string(),
+        "MidPoint" => tr!(app, "ui.sketch_constraint_name.midpoint").to_string(),
+        "Symmetry" => tr!(app, "ui.sketch_constraint_name.symmetry").to_string(),
+        "Fix" => tr!(app, "ui.sketch_constraint_name.fix").to_string(),
+        "Pierce" => tr!(app, "ui.sketch_constraint_name.pierce").to_string(),
+        "LinearDimension" => tr!(app, "ui.sketch_constraint_name.linear_dimension").to_string(),
+        "RadialDimension" => tr!(app, "ui.sketch_constraint_name.radial_dimension").to_string(),
+        "DiameterDimension" => tr!(app, "ui.sketch_constraint_name.diameter_dimension").to_string(),
+        "AngularDimension" => tr!(app, "ui.sketch_constraint_name.angular_dimension").to_string(),
+        "Smooth" => tr!(app, "ui.sketch_constraint_name.smooth").to_string(),
+        "ArcLengthDimension" => tr!(app, "ui.sketch_constraint_name.arc_length_dimension").to_string(),
+        "LinearDiameterDimension" => tr!(app, "ui.sketch_constraint_name.linear_diameter_dimension").to_string(),
+        "OffsetDimension" => tr!(app, "ui.sketch_constraint_name.offset_dimension").to_string(),
+        other => other.to_string(),
+    }
+}
+
 fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Pos2>) {
     let Some(sid) = active_sketch(app) else {
         crate::sketch_group_canvas::clear();
@@ -3196,7 +3235,7 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
         painter.rect_stroke(glyph_rect, rounding, Stroke::new(1.2, tk.accent), egui::StrokeKind::Inside);
         crate::icons::paint_icon(painter, glyph_rect.shrink(2.0 * scale), "c_coincident", 1.0);
         if lit {
-            detach_tooltip = Some((glyph_rect, format!("Coincident on {curve_id} (right-click to detach)")));
+            detach_tooltip = Some((glyph_rect, tr!(app, "ui.sketch_detach_tooltip", curve_id = &curve_id)));
         }
         let distance_mm = 10.0 / px_per_mm.unwrap_or(1.0).max(1e-3) as f64;
         Some(DetachPreview { curve_id, point_id, point_rect, glyph_rect, distance_mm })
@@ -3206,14 +3245,18 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
     let constraint_label = hovered_at.and_then(|(id, fixed, at_glyph)| {
         let label = match fixed {
             // Fixed by its own flag: the glyph names the geometry it holds.
-            Some(_) => format!("Fix ({id})"),
+            Some(_) => {
+                let name = tr!(app, "ui.sketch_constraint_name.fix").to_string();
+                tr!(app, "ui.sketch_constraint_label", name = &name, ids = &id)
+            }
             None => {
                 let c = ss.sketch.constraints.iter().find(|c| c.id == id)?;
                 let ids = glyph_group(&ss.sketch, &id).join(", ");
+                let name = constraint_name(app, &c.kind);
                 if ss.report.redundant.contains(&id) {
-                    format!("{} ({ids}), redundant: already implied by other constraints", c.kind.name())
+                    tr!(app, "ui.sketch_constraint_label_redundant", name = &name, ids = &ids)
                 } else {
-                    format!("{} ({ids})", c.kind.name())
+                    tr!(app, "ui.sketch_constraint_label", name = &name, ids = &ids)
                 }
             }
         };
@@ -3573,6 +3616,27 @@ mod glyph_zoom_tests {
     /// A sketch that is small on screen.
     fn small() -> f32 {
         40.0
+    }
+
+    #[test]
+    fn constraint_glyph_names_read_in_the_interface_language() {
+        use solidcraft_engine::sketch::ConstraintKind;
+
+        let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.preferences.language = "zh".into();
+        let _scope = solidcraft_ui_text::scope("zh");
+        assert_eq!(super::constraint_name(&app, &ConstraintKind::Collinear { a: 0, b: 1 }), "共线");
+        assert_eq!(super::constraint_name(&app, &ConstraintKind::Midpoint { p: 0, l: 1 }), "中点");
+        assert_eq!(super::constraint_name(&app, &ConstraintKind::Fix { p: 0 }), "固定");
+        assert_eq!(tr!(app, "ui.sketch_constraint_label", name = "共线", ids = "k22"), "共线（k22）");
+        assert_eq!(tr!(app, "ui.sketch_constraint_label_redundant", name = "共线", ids = "k22"), "共线（k22），冗余：已由其它约束隐含");
+        assert_eq!(tr!(app, "ui.sketch_detach_tooltip", curve_id = "l3"), "与 l3 重合（右键可解除）");
+
+        // The same labels use plain parentheses when the interface is English.
+        app.preferences.language = "en".into();
+        let _en_scope = solidcraft_ui_text::scope("en");
+        assert_eq!(tr!(app, "ui.sketch_constraint_label", name = "Fix", ids = "k7"), "Fix (k7)");
+        assert_eq!(super::constraint_name(&app, &ConstraintKind::Collinear { a: 0, b: 1 }), "Collinear");
     }
 
     #[test]

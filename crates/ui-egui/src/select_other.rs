@@ -272,6 +272,8 @@ pub struct State {
     /// The current press belongs to Select Other (it opened or closed the list): the viewport
     /// doesn't also click, drag or box-select with it.
     held: bool,
+    /// A spline insertion consumed this pen or finger press until it lifts.
+    held_spline_point: bool,
     cycle: Option<Cycle>,
     /// The row being given to a picking tool: the only thing under its click.
     pub(crate) forced: Option<Hit>,
@@ -1106,6 +1108,40 @@ pub fn control(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
 // Press and hold, and click cycling (called by the viewport)
 // ---------------------------------------------------------------------------------------------
 
+/// A selected fit spline in the open sketch owns a pen or finger hold on its curve.
+fn insert_held_spline_point(app: &mut SolveApp, proj: &Proj, at: Pos2) -> bool {
+    use crate::input_sources::Source;
+
+    let [contact] = app.pointers.contacts() else { return false };
+    if !matches!(contact.source, Source::Pen | Source::Touch) || !contact.on_canvas || app.dialog.is_some() {
+        return false;
+    }
+    let Some(sid) = app.session.active_sketch else { return false };
+    let state = crate::open_meshing::session_world(&app.session);
+    let Some(sketch) = state.sketch(sid) else { return false };
+    let curve = crate::viewport::pick(app, proj, at).into_iter().find_map(|hit| {
+        let Hit::SketchCurve { sketch: owner, id, .. } = hit else { return None };
+        if owner != sid
+            || !app.session.selection.iter().any(
+                |sel| matches!(sel, Sel::SketchCurve { id: selected, sketch: owner } if selected == &id && owner.is_none_or(|owner| owner == sid)),
+            )
+        {
+            return None;
+        }
+        sketch
+            .sketch
+            .curve_index(&id)
+            .and_then(|index| sketch.sketch.curves.get(index))
+            .filter(|curve| curve.link.is_none() && matches!(curve.kind, CurveKind::Spline { control: false, .. }))
+            .map(|_| id)
+    });
+    let Some(curve) = curve else { return false };
+    let Some(point) = crate::viewport::sketch_plane_cursor(app, proj, at) else { return false };
+    // The normal command keeps insertion undoable and reports any refusal in the status bar.
+    let _ = app.run("sketch.spline.insert_point", json!({"curve": curve, "at": [point.x, point.y]}));
+    true
+}
+
 /// Follow a left press held still in the viewport; open the list when it has been held long
 /// enough (a pen's or a finger's when it lifts). Returns whether the press belongs to Select
 /// Other (the viewport must not also click, drag or draw with it), and whether a held pen or
@@ -1157,6 +1193,9 @@ pub fn track_hold(
             } else {
                 if by == By::Mouse {
                     opened = open_with(app, proj, p0, held);
+                } else if insert_held_spline_point(app, proj, p0) {
+                    opened = true;
+                    app.viewport.select_other.held_spline_point = true;
                 } else {
                     app.viewport.select_other.armed = Some((p0, held, by, HoldContext::of(app)));
                 }
@@ -1191,14 +1230,14 @@ pub fn track_hold(
     }
     if !down {
         let s = &mut app.viewport.select_other;
-        (s.held, s.armed, s.area) = (false, None, false);
+        (s.held, s.armed, s.area, s.held_spline_point) = (false, None, false, false);
     }
     (consumed || opened || app.viewport.select_other.held, area)
 }
 
 /// An armed hold owns one pointer's motion; a second finger can still start navigation.
 pub(crate) fn holding(app: &SolveApp) -> bool {
-    app.viewport.select_other.armed.is_some()
+    app.viewport.select_other.armed.is_some() || app.viewport.select_other.held_spline_point
 }
 
 /// The popup belongs to the focused modeling view. Other views have their own canvas feedback.

@@ -49,6 +49,7 @@ mod nav_bridge;
 #[cfg(target_os = "macos")]
 mod open_documents;
 mod open_with;
+mod openaxis;
 mod own_runner;
 mod single_instance;
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
@@ -144,6 +145,8 @@ struct App {
     native_menu: Option<native_menu::NativeMenu>,
     /// A device's own app moving the view (Preferences › Navigation, off by default).
     nav_bridge: nav_bridge::NavBridge,
+    /// Rotatrix's ball over OpenAxis, with the same setting as the navigation bridge.
+    openaxis: openaxis::OpenAxis,
     /// The main window's pointer events with their source, for the app's raw input stream.
     pointers: winit_pointers::WinitPointers,
     /// Where the next file dialog opens: it follows the open design (#7756).
@@ -390,7 +393,8 @@ impl eframe::App for App {
         #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         if let Some(space_mouse) = &mut self.space_mouse {
             // A file picker holds the 3D mouse, but smed's display still learns that the focus left.
-            if self.solve.file_picker_busy() {
+            // So does a device app sending a 3D mouse's input: its device is the one read until it goes.
+            if self.solve.file_picker_busy() || self.nav_bridge.reads_3d_mouse() || self.openaxis.reads_3d_mouse() {
                 space_mouse.show_display(&self.solve, ctx);
             } else {
                 space_mouse.tick(&mut self.solve, ctx);
@@ -398,6 +402,8 @@ impl eframe::App for App {
         }
         // Every frame, so switching the bridge off reaches the reader while a picker is open too.
         self.nav_bridge.tick(&mut self.solve, ctx);
+        // After the bridge: it names its own app for Preferences first.
+        self.openaxis.tick(&mut self.solve, ctx);
         if self.solve.ready_to_quit() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else if self.solve.quit_requested {
@@ -453,10 +459,17 @@ impl eframe::App for App {
         macos_fullscreen_title_bar();
         // Before the app's own hook, which adds the control channel's events.
         #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-        if let Some(space_mouse) = &mut self.space_mouse {
+        let read = self.space_mouse.as_mut().map(|space_mouse| {
             space_mouse.raw_input_hook(self.solve.preferences.space_mouse_enabled, raw);
-            // The 3D mouse's buttons, before the app reads the frame: Esc and held modifiers join its input.
-            solidcraft_ui_egui::space_mouse::buttons_hook(&mut self.solve, ctx, space_mouse.buttons(), raw);
+            space_mouse.buttons()
+        });
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+        let read: Option<solidcraft_ui_egui::space_mouse::Buttons> = None;
+        // The 3D mouse's buttons, before the app reads the frame: Esc and held modifiers join its input.
+        // A device app's keys instead while it is the 3D mouse read; the reader's are taken all the same,
+        // so a press made meanwhile isn't run once the app goes.
+        if let Some(seen) = self.nav_bridge.buttons().or_else(|| self.openaxis.buttons()).or(read) {
+            solidcraft_ui_egui::space_mouse::buttons_hook(&mut self.solve, ctx, seen, raw);
         }
         self.solve.raw_input_hook_with_pointers(ctx, raw, self.pointers.take());
     }
@@ -2544,6 +2557,7 @@ fn main() -> eframe::Result {
             }
         }
         let nav_bridge = nav_bridge::NavBridge::start(&cc.egui_ctx);
+        let openaxis = openaxis::OpenAxis::start(&cc.egui_ctx);
         // The rest is slow on some computers: it runs after the window shows, a step a frame,
         // behind the starting page (#1210).
         // The 3D view's shader compile starts with the first step and runs beside the app: the
@@ -2679,6 +2693,7 @@ fn main() -> eframe::Result {
             #[cfg(target_os = "macos")]
             native_menu: None,
             nav_bridge,
+            openaxis,
             pointers: winit_pointers::WinitPointers::default(),
             dialog_folder,
             ctx: cc.egui_ctx.clone(),

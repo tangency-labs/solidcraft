@@ -1465,9 +1465,10 @@ fn end_passing_over_end_face(
         operation,
         crate::error::blend::BlendFailure::NoRoom(NoRoomReason::EndPassesOverEndFace),
     )
-    .with_fit(crate::error::Fit::new(
+    .with_fit(crate::error::Fit::closed(
         fit,
         crate::error::FitMeasure::Radius,
+        crate::error::Bound::AtMost,
         edge_object.as_ref().and_then(TargetEdge::of_fillet_object),
     ));
     if let Some(v) = vertex {
@@ -10467,9 +10468,10 @@ impl SessionObjects<'_> {
             crate::blend::fillet_executive::p3::FitKind::Radius,
         );
         let mut failure = crate::error::Failure::new(OP_JOIN, BlendFailure::NoRoom(reason))
-            .with_fit(crate::error::Fit::new(
+            .with_fit(crate::error::Fit::closed(
                 fit,
                 crate::error::FitMeasure::Radius,
+                crate::error::Bound::AtMost,
                 edge_object.as_ref().and_then(TargetEdge::of_fillet_object),
             ));
         if let Some(v) = vertex {

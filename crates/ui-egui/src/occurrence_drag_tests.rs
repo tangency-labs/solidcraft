@@ -435,3 +435,50 @@ fn a_selection_box_released_over_the_axis_view_selects_nothing() {
     assert!(h.app.viewport.boxsel.is_none());
     assert!(h.app.session.selection.is_empty(), "{:?}", h.app.session.selection);
 }
+
+/// Drag the free cube of [`two_parts`] in Assemble mode by its top face's centre to a point
+/// `off` (in x and y) from the base's top face centre, and let go. Its origin after the drop.
+fn drag_near_base_centre(h: &mut Harness, free: u64, off: f64) -> Vec3 {
+    let (a, b) = (screen(h, Vec3::new(25.0, 5.0, 10.0)), screen(h, Vec3::new(off, off, 10.0)));
+    press_and_move(h, a, b, Default::default());
+    release(h, b);
+    origin(h, &[free])
+}
+
+/// In Assemble mode a dragged part snaps (#28099): dropped a fraction of a millimetre from the
+/// base's top face centre, the free cube's top face centre lands on it exactly, so its corners and
+/// edge middles meet the base's too, in the drag's one undo step. A point behind (the base's
+/// bottom face centre, on the same spot of the screen from the top) does not pull it down.
+#[test]
+fn in_assemble_mode_a_dragged_part_snaps_centre_to_centre() {
+    let (mut h, _, free) = two_parts();
+    run(&mut h, "assemble.begin", json!({}));
+    h.frames(2);
+    let undo = h.app.session.undo.len();
+    let landed = drag_near_base_centre(&mut h, free, 0.3);
+    assert!(landed.dist(Vec3::new(-25.0, -5.0, 0.0)) < 1e-6, "snapped onto the base's centre: {landed:?}");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for the snapped drag");
+    assert!(h.app.viewport.occurrence_drag.is_none());
+    run(&mut h, "edit.undo", json!({}));
+    assert!(origin(&h, &[free]).dist(Vec3::ZERO) < 1e-9);
+}
+
+/// The snap bar shows in Assemble mode's options panel; with every kind turned off there, the same
+/// drop lands where the pointer let go. The bar leaves with the mode.
+#[test]
+fn the_snap_bar_turns_snapping_off() {
+    let (mut h, _, free) = two_parts();
+    run(&mut h, "assemble.begin", json!({}));
+    h.frames(3);
+    let kinds = ["centres", "middles", "corners", "axes"];
+    for kind in kinds {
+        let at = crate::scenario::handle_at(&format!("sketch_palette:toggle:assemble_snap_{kind}")).expect("the snap bar shows in Assemble mode");
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+    }
+    assert!(!h.app.viewport.assemble_snap.any(), "each row turns its snap off");
+    let landed = drag_near_base_centre(&mut h, free, 0.3);
+    assert!(landed.dist(Vec3::new(-24.7, -4.7, 0.0)) < 0.5 && landed.dist(Vec3::new(-25.0, -5.0, 0.0)) > 1e-3, "{landed:?}");
+    run(&mut h, "assemble.finish", json!({}));
+    h.frames(3);
+    assert!(crate::scenario::handle_at("sketch_palette:toggle:assemble_snap_centres").is_none(), "the bar leaves with the mode");
+}
