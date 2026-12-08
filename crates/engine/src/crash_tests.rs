@@ -302,8 +302,20 @@ fn child() {
             assert_eq!(live.replay, [json!({"command":"solid.box","params":{"length":10,"width":20,"height":30}})]);
             let mut copy = s.scratch();
             copy.execute("solid.box", &json!({"length": 70, "width": 80, "height": 90})).unwrap();
+            let feature = copy.doc.features.last().unwrap().id;
+            copy.execute("timeline.copy", &json!({"features": [feature]})).unwrap();
+            println!("COPY_FEATURE {feature}");
             println!("SCRATCH_READY");
             let _ = copy.execute("diagnostics.crash_test", &json!({"mode": "abort"}));
+        }
+        "copy_follow_up_abort" => {
+            let mut copy = s.scratch();
+            copy.run_copy_command("document.inspect", &json!({}), |session| -> crate::Result<()> {
+                session.execute("document.inspect", &json!({}))?;
+                println!("COPY_FOLLOW_UP_READY");
+                std::process::abort();
+            })
+            .unwrap();
         }
         // Back to the root between two components: only the session's active component changes.
         "components" => {
@@ -735,6 +747,7 @@ fn a_scratch_abort_names_the_command_and_replays_its_copy() {
         json!([
             {"command":"solid.box","params":{"length":10,"width":20,"height":30}},
             {"command":"solid.box","params":{"length":70,"width":80,"height":90}},
+            {"command":"timeline.copy","params":{"features":[printed_seed(&started, "COPY_FEATURE ")]}},
             {"command":"diagnostics.crash_test","params":{"mode":"abort"}},
         ])
     );
@@ -746,17 +759,19 @@ fn a_scratch_abort_names_the_command_and_replays_its_copy() {
 fn a_copy_keeps_its_command_if_the_live_journal_rebases() {
     let dir = fresh_dir("copy-rebase");
     fs::create_dir_all(dir.join("sessions")).unwrap();
-    let mut journal = Journal::open(&dir, &build(), now());
-    let path = journal.path.clone().unwrap();
-    let base = ComputeBase::Journal { generation: journal.generation, bytes: journal.bytes };
-    journal.rebase(&json!({"file": "different.sc"}), 0, Some(99));
-    journal.record(&json!({"phase": "opening file", "ms": 50}));
-    drop(journal);
+    let path = dir.join("sessions/copy-rebase.jsonl");
+    // Both base records would yield valid, replayable prefixes. Only the generation changed.
+    let prefix = format!("{}\n{}\n", json!({"version":"9.9.9"}), json!({"base":"new","generation":101}));
+    let base = ComputeBase::Journal { generation: 100, bytes: prefix.len() as u64 };
+    fs::write(&path, format!("{prefix}{}\n", json!({"phase":"opening file","ms":50}))).unwrap();
 
-    let record = |id| json!({"base":base,"commands":[],"running":{"command":id,"params":{"path":"private.sc"}}}).to_string();
-    fs::write(path.with_extension("compute-1"), record("file.export")).unwrap();
-    fs::write(path.with_extension("compute-2"), record("doc.open")).unwrap();
+    let record = |id, thread| json!({"base":base,"commands":[],"running":{"command":id,"params":{"path":"private.sc"}},"thread":thread}).to_string();
+    fs::write(path.with_extension("compute-1"), record("file.export", "export")).unwrap();
+    fs::write(path.with_extension("compute-2"), record("doc.open", "file-load")).unwrap();
     fs::write(path.with_extension("compute-3"), "{\"running\":").unwrap();
+    let mut named = read_journal(&path);
+    named.use_compute(&path, Some("export"));
+    assert_eq!(named.in_flight.unwrap()["command"], "file.export");
 
     unclean_exit(&dir, &build(), &path);
     let (summary, report) = only_report(&dir);
@@ -766,7 +781,17 @@ fn a_copy_keeps_its_command_if_the_live_journal_rebases() {
     assert!(!summary.replayable);
     assert!(report.get("replay_path").is_none());
     assert!(!report.to_string().contains("private.sc"));
-    assert!(!report.to_string().contains("different.sc"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_copy_command_is_still_named_during_its_follow_up_work() {
+    let dir = fresh_dir("copy-follow-up");
+    let (output, ok) = run_child(&dir, "copy_follow_up_abort");
+    assert!(!ok && output.contains("COPY_FOLLOW_UP_READY"), "{output}");
+    assert!(run_child(&dir, "none").1);
+    let (_, report) = only_report(&dir);
+    assert_eq!(report["command"], json!({"command":"document.inspect"}));
     let _ = fs::remove_dir_all(dir);
 }
 

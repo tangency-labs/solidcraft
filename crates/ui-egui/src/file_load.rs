@@ -1926,12 +1926,25 @@ fn compute(
     phase: &AtomicU8,
     progress: &Arc<Progress>,
 ) -> Job {
+    if progress.is_cancelled() {
+        return Err("file operation cancelled".into());
+    }
+    let result = session.run_copy_command(command, params, |session| compute_file(session, command, params, scope, export, phase, progress))?;
+    Ok(Made { session: session.finish_background_work(), result, thumbnail: thumbnail && !export })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn compute_file(
+    session: &mut Session,
+    command: &str,
+    params: &Value,
+    scope: Option<solidcraft_engine::io::vfs::PathScope>,
+    export: bool,
+    phase: &AtomicU8,
+    progress: &Arc<Progress>,
+) -> Result<Value, LoadFailure> {
     let profile = solidcraft_engine::geom::env::var_os("PROFILE_OPEN").is_some();
     let began = std::time::Instant::now();
-    let cancelled = || Err("file operation cancelled".into());
-    if progress.is_cancelled() {
-        return cancelled();
-    }
     session.plugin_state.defer_user_settings();
     // The timeline's rebuild reports each feature and stops at the next one after Cancel. An
     // agent's scope is per thread, so it is set again here.
@@ -1941,15 +1954,15 @@ fn compute(
     if export {
         // A successful export has already published its complete file. A Cancel arriving
         // after that commit must not turn a completed save into a misleading cancellation.
-        return Ok(Made { session: session.finish_background_work(), result, thumbnail: false });
+        return Ok(result);
     }
     if progress.is_cancelled() {
-        return cancelled();
+        return Err("file operation cancelled".into());
     }
     let geometry_ms = began.elapsed().as_secs_f64() * 1000.0;
     let view_began = std::time::Instant::now();
     phase.store(1, Ordering::Relaxed);
-    let world = crate::open_meshing::session_world(&session);
+    let world = crate::open_meshing::session_world(session);
     let placement_ms = view_began.elapsed().as_secs_f64() * 1000.0;
     // The display meshes are made once the design is in the window, which shows its bodies as
     // they come ([`crate::open_meshing`]): framing, picking and drawing never mesh on the UI.
@@ -1967,7 +1980,7 @@ fn compute(
             began.elapsed().as_secs_f64() * 1000.0
         );
     }
-    Ok(Made { session: session.finish_background_work(), result, thumbnail })
+    Ok(result)
 }
 
 /// A sheet export's line on the card: the PNG's rows drawn so far, once its band loop reports them.

@@ -135,6 +135,8 @@ static IN_HOOK: AtomicBool = AtomicBool::new(false);
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
+    /// The crash trace for the copy is already held by the outer operation on this thread.
+    static COMPUTING_COPY: Cell<bool> = const { Cell::new(false) };
     /// Commands running on this thread (their panics are reported when the outermost ends).
     static IN_COMMAND: Cell<u32> = const { Cell::new(0) };
     /// Panics caught inside the running command, waiting for it to end.
@@ -1043,6 +1045,7 @@ pub(crate) struct ComputeCommand {
 
 impl Drop for ComputeCommand {
     fn drop(&mut self) {
+        COMPUTING_COPY.set(false);
         if fs::remove_file(&self.path).is_err() {
             let _ = OpenOptions::new().write(true).truncate(true).open(&self.path);
         }
@@ -1054,6 +1057,10 @@ pub(crate) fn compute_begin(s: &mut Session, id: &str, params: &Value) -> Option
         return None;
     }
     let detached = s.crash_compute.as_ref()?.fresh;
+    if COMPUTING_COPY.get() {
+        return None;
+    }
+    let id = crate::find_command(id)?.id;
     let state = STATE.get()?;
     let (path, base) = {
         let j = state.journal.lock().ok()?;
@@ -1074,6 +1081,10 @@ pub(crate) fn compute_begin(s: &mut Session, id: &str, params: &Value) -> Option
     if !trace.doc.ptr_eq(&doc) {
         trace.forget_replay();
     }
+    // History copied from the window is not part of a saved design or autosave.
+    if matches!(id, "edit.undo" | "edit.redo") {
+        trace.forget_replay();
+    }
     let command = if bounded_json(params, MAX_PARAMS_BYTES).is_some() {
         json!({"command": id, "params": params})
     } else {
@@ -1084,7 +1095,8 @@ pub(crate) fn compute_begin(s: &mut Session, id: &str, params: &Value) -> Option
     if trace.bytes + bytes > MAX_JOURNAL_BYTES {
         trace.forget_replay();
     }
-    let record = json!({"base": trace.base, "commands": trace.commands, "running": command}).to_string();
+    let thread = std::thread::current().name().map(|name| limited(name, 63));
+    let record = json!({"base": trace.base, "commands": trace.commands, "running": command, "thread": thread}).to_string();
     // One small file per active command keeps concurrent copies separate. A file cut short
     // during the write does not name a command that had yet to start.
     let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(&path) else {
@@ -1092,20 +1104,23 @@ pub(crate) fn compute_begin(s: &mut Session, id: &str, params: &Value) -> Option
         return None;
     };
     let run = ComputeCommand { path, command, bytes };
+    COMPUTING_COPY.set(true);
     if file.write_all(record.as_bytes()).is_err() {
         trace.forget_replay();
     }
     Some(run)
 }
 
-pub(crate) fn compute_done(s: &mut Session, mut run: ComputeCommand, changed: bool, succeeded: bool) {
+pub(crate) fn compute_done(s: &mut Session, mut run: ComputeCommand, succeeded: bool) {
     if let Some(trace) = s.crash_compute.as_mut().and_then(|compute| compute.trace.as_mut()) {
         let doc = std::sync::Arc::downgrade(&s.doc);
         if !succeeded && !trace.doc.ptr_eq(&doc) {
             trace.forget_replay();
         }
         trace.doc = doc;
-        if succeeded && changed && trace.base.is_some() {
+        // A successful command can affect the next one without changing the document, for
+        // example by filling the clipboard. Keep it in the copy's bounded local replay.
+        if succeeded && trace.base.is_some() {
             trace.commands.push(std::mem::take(&mut run.command));
             trace.bytes += run.bytes;
         }
@@ -1257,6 +1272,7 @@ struct JournalRead {
     computing: bool,
     recent: Vec<Value>,
     complete: bool,
+    full: bool,
     reported: bool,
     /// The latest startup step and how many milliseconds after the start it began.
     phase: Option<(String, u64)>,
@@ -1272,10 +1288,11 @@ struct UnfinishedCompute {
     base: Option<ComputeBase>,
     commands: Vec<Value>,
     running: Value,
+    thread: Option<String>,
 }
 
 impl JournalRead {
-    fn use_compute(&mut self, journal: &Path) {
+    fn use_compute(&mut self, journal: &Path, native_thread: Option<&str>) {
         let Some((dir, stem)) = journal.parent().zip(journal.file_stem().and_then(|s| s.to_str())) else { return };
         let prefix = format!("{stem}.compute-");
         let latest = fs::read_dir(dir)
@@ -1290,6 +1307,9 @@ impl JournalRead {
                 let mut bytes = Vec::new();
                 File::open(entry.path()).ok()?.take(MAX_JOURNAL_BYTES + (8 << 10)).read_to_end(&mut bytes).ok()?;
                 let work: UnfinishedCompute = serde_json::from_slice(&bytes).ok()?;
+                if native_thread.is_some_and(|thread| work.thread.as_deref() != Some(thread)) {
+                    return None;
+                }
                 crate::find_command(work.running.get("command")?.as_str()?)?;
                 Some((seq, work))
             })
@@ -1385,6 +1405,7 @@ fn read_journal_prefix(mut file: File, bytes: u64) -> JournalRead {
             }
         } else if v.get("full").is_some() {
             r.complete = false;
+            r.full = true;
         } else if let Some(p) = v.get("phase").and_then(Value::as_str) {
             r.phase = Some((p.to_string(), v.get("ms").and_then(Value::as_u64).unwrap_or(0)));
         } else if let Some(e) = v.get("environment").and_then(Value::as_str) {
@@ -1493,8 +1514,11 @@ fn unclean_exit(dir: &Path, build: &Build, journal: &Path) {
     if j.reported {
         return;
     }
-    if j.in_flight.is_none() {
-        j.use_compute(journal);
+    // A full journal could have missed a foreground command. With a native thread name,
+    // restrict copy candidates to that thread. Otherwise we only know what work was active.
+    if j.in_flight.is_none() && !j.full {
+        let native_thread = native.as_ref().and_then(|n| n.get("thread_name")).and_then(Value::as_str).filter(|s| !s.is_empty());
+        j.use_compute(journal, native_thread);
     }
     let was = j.header.get("version").and_then(Value::as_str).unwrap_or("?");
     let when = j.header.get("start").and_then(Value::as_str).unwrap_or("?");
@@ -1658,6 +1682,9 @@ fn from_journal(j: JournalRead) -> Extra {
         notes.push("the work on the design copy could not be reconstructed from the journal".into());
     } else if !j.complete {
         notes.push("the journal was cut short (too many or too large commands): the replay is incomplete".into());
+    }
+    if j.computing {
+        notes.push("this command was active on a design copy when the process stopped".into());
     }
     let replay = (design.is_some() || fresh) && j.complete && !commands.is_empty();
     if !j.computing && j.base.as_str() == Some("unknown") {
