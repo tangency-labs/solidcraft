@@ -3,7 +3,6 @@
 //! No tolerance welding, geometry repair, or fallback to an analytic proxy.
 use super::core::V3;
 use robust::{Coord3D, orient3d};
-use solidcraft_geom::Vec3Geom;
 use solidcraft_kernel_api::Vec3;
 use solidcraft_render::{
     job::{CancelToken, ErrorCode, JobError, Result},
@@ -247,11 +246,12 @@ fn certify_topology(input: &[[V3; 3]], eye: V3, lo: V3, hi: V3, cancel: &CancelT
             return Err(invalid("nonfinite coordinate or inexact bounds"));
         }
         let [a, b, c] = p.map(geometric);
-        if (b - a).cross(c - a).len() <= 1e-8 {
+        let (area2, signed_volume6) = cad_geom::retained_triangle::area_and_signed_volume6([a, b, c], center);
+        if area2 <= 1e-8 {
             return Err(invalid("degenerate or undersized retained triangle"));
         }
         raw.push([a, b, c]);
-        volume6 += (a - center).dot((b - center).cross(c - center));
+        volume6 += signed_volume6;
         let ids = p.map(|p| {
             let at = corners.len();
             *corners.entry(key(p)).or_insert(at)
