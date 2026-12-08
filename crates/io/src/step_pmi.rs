@@ -6,17 +6,31 @@
 //!   feature and its datum.
 //! - A frame becomes the geometric tolerance of its characteristic on the same faces, with its
 //!   datums as a datum system, Ⓜ and Ⓛ as modifiers, and a Ø or SØ zone as its zone form.
-//! - Not written yet, each listed with why: anything on an edge, a frame on a dimension that is
-//!   not a Ø or R of a model circle, a projected zone, annotations on parts placed in an assembly,
-//!   frames naming a datum that is not written, and frames the standard's grammar refuses.
-//!   Dimensions themselves come with the next slice.
+//! - A Ø or R dimension becomes a `diameter` or `radius` size on the same faces; a distance
+//!   between two projected model edges (or faces seen edge-on) a linear distance between those
+//!   edges. An angle between two projected model edges (or faces seen edge-on) becomes an
+//!   angular location between those edges, in radians. ± deviations and limits become the dimension's lower and upper limits, an ISO 286
+//!   class its limits-and-fits class; an exact (basic) or auxiliary dimension is qualified as
+//!   theoretical or auxiliary.
+//! - A datum on a Ø or R dimension that is written becomes part of that size: one size with
+//!   datum feature and its datum.
+//! - A distance's end projected from a model corner is written on that corner's `VERTEX_POINT`.
+//! - A datum or a frame on a model edge is written on that edge's `EDGE_CURVE`.
+//! - Not written yet, each listed with why: a frame on a dimension
+//!   that is not a Ø or R of a model circle, a projected zone, annotations on parts placed in an
+//!   assembly, frames naming a datum that is not written, frames the standard's grammar refuses,
+//!   an angle from the sketch's own axes, arc sweeps and other dimension kinds, distances from a circle's centre, counts
+//!   of like features, a basic dimension with a tolerance, and a fit between two classes.
 
 use solidcraft_doc::ModelBody;
 use solidcraft_doc::annotations::{AnnotationPlane, Annotations, ModelControls, annotated_face};
-use solidcraft_doc::model_ref::ModelFace;
+use solidcraft_doc::model_ref::{ModelEdge, ModelFace};
 use solidcraft_geom::gdt::{Characteristic, MaterialModifier, ZoneShape};
-use solidcraft_kernel::{FaceSurface, PmiDatum, PmiDatumRef, PmiFace, PmiMaterial, PmiTolerance, PmiToleranceKind, PmiZone, StepPmi};
-use solidcraft_sketch::{ConstraintKind, LinkSource};
+use solidcraft_kernel::{
+    FaceSurface, PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier, PmiSize,
+    PmiTolerance, PmiToleranceKind, PmiVertex, PmiZone, StepPmi,
+};
+use solidcraft_sketch::{Constraint, ConstraintKind, CurveKind, DimensionRole, DimensionTolerance, LinkSource, Sketch};
 
 /// How far a Ø or R dimension's saved model point may lie off its face and still find it, mm.
 const ON_FACE: f64 = 1e-4;
@@ -28,7 +42,9 @@ pub struct PmiReport {
     pub datums: usize,
     /// Geometric tolerances written.
     pub tolerances: usize,
-    /// One line for each datum or frame not written, with why.
+    /// Dimensions written.
+    pub dimensions: usize,
+    /// One line for each datum, frame or dimension not written, with why.
     pub not_written: Vec<String>,
 }
 
@@ -75,6 +91,24 @@ fn face_of(bodies: &[&ModelBody], face: &ModelFace) -> Result<PmiFace, String> {
     Ok(PmiFace { body: index, face: found })
 }
 
+/// The export's body and record edge that `edge` names: the one edge with that persistent name.
+fn edge_of(bodies: &[&ModelBody], edge: &ModelEdge) -> Result<PmiEdge, String> {
+    if !edge.path.is_empty() {
+        return Err("it is on a part placed in an assembly; a flat export writes PMI for the design's own bodies".into());
+    }
+    let (index, b) = bodies
+        .iter()
+        .enumerate()
+        .find(|(_, b)| b.name == edge.body && b.feature == edge.origin_feature)
+        .ok_or_else(|| format!("body `{}` is not in the export", edge.body))?;
+    let names = solidcraft_doc::naming::edge_names(b);
+    let mut named = names.iter().enumerate().filter(|(_, n)| **n == edge.name).map(|(i, _)| i);
+    match (named.next(), named.next()) {
+        (Some(found), None) => Ok(PmiEdge { body: index, edge: found }),
+        _ => Err(format!("edge `{}` is not found as one edge", edge.name)),
+    }
+}
+
 /// The faces of the feature of size a Ø or R dimension on `plane` measures: the faces of the
 /// linked body that are not planes, found by the persistent names the projected circle keeps (an
 /// edge's name is its faces' names), else through the model point it was projected from.
@@ -119,11 +153,145 @@ fn size_faces(bodies: &[&ModelBody], plane: &AnnotationPlane, constraint: &str) 
     Ok(faces)
 }
 
-fn faces(bodies: &[&ModelBody], plane: &AnnotationPlane, controls: &ModelControls) -> Result<Vec<PmiFace>, String> {
+/// The model edge a dimension's end lies on: the edge a projected edge names, or for a projected
+/// face's boundary, the edge its curve `curve` (of the link's curves) was projected from.
+fn end_edge(bodies: &[&ModelBody], sketch: &Sketch, link: &str, curve: Option<usize>) -> Result<PmiItem, String> {
+    let link = sketch.links.iter().find(|l| l.id == link).ok_or_else(|| "one of its ends is not projected from the model".to_owned())?;
+    let (body, at, name) = match &link.source {
+        LinkSource::Edge { body, at } => (body, *at, link.edge_name.clone()),
+        LinkSource::Face { body, at } => {
+            let index = curve.and_then(|c| sketch.link_curves(&link.id).iter().position(|x| *x == c));
+            (body, *at, index.and_then(|i| link.curve_edges.get(i)).filter(|n| !n.is_empty()).cloned())
+        }
+        LinkSource::Vertex { body, at } => return end_vertex(bodies, body, *at, link.vertex_name.as_deref()),
+        _ => return Err("one of its ends is not on a model edge or face".into()),
+    };
+    let (index, b) = bodies.iter().enumerate().find(|(_, b)| b.name == *body).ok_or_else(|| format!("body `{body}` is not in the export"))?;
+    let names = solidcraft_doc::naming::edge_names(b);
+    let named: Vec<usize> = name.iter().flat_map(|n| names.iter().enumerate().filter(move |(_, x)| *x == n).map(|(i, _)| i)).collect();
+    let edge = match (named.as_slice(), &link.source) {
+        ([edge], _) => *edge,
+        // No name, or one that finds no single edge: the edge through the saved point, for an
+        // edge link only (a face link's point is inside the face).
+        (_, LinkSource::Edge { .. }) => {
+            let reach = (b.body.size() * 2e-3).max(1e-3);
+            let near: Vec<usize> =
+                (0..names.len()).filter(|e| solidcraft_kernel::edge_distance(&b.body, *e, at).ok().flatten().is_some_and(|d| d <= reach)).collect();
+            match near.as_slice() {
+                [edge] => *edge,
+                _ => return Err(format!("no single edge of `{body}` is found where one of its ends was projected from")),
+            }
+        }
+        _ => return Err(format!("the edge of `{body}` one of its ends was projected from is not found by name")),
+    };
+    Ok(PmiItem::Edge(PmiEdge { body: index, edge }))
+}
+
+/// The model vertex a dimension's end was projected from: the one vertex with its persistent name,
+/// else the vertex at its saved point.
+fn end_vertex(bodies: &[&ModelBody], body: &str, at: cad_values::Vec3, name: Option<&str>) -> Result<PmiItem, String> {
+    let (index, b) = bodies.iter().enumerate().find(|(_, b)| b.name == body).ok_or_else(|| format!("body `{body}` is not in the export"))?;
+    let names = solidcraft_doc::naming::vertex_names(b);
+    let mut named = names.iter().enumerate().filter(|(_, n)| Some(n.as_str()) == name).map(|(i, _)| i);
+    let vertex = match (named.next(), named.next()) {
+        (Some(found), None) => found,
+        _ => solidcraft_doc::naming::vertex_index_at(b, at)
+            .ok_or_else(|| format!("no corner of `{body}` is found where one of its ends was projected from"))?,
+    };
+    Ok(PmiItem::Vertex(PmiVertex { body: index, vertex }))
+}
+
+/// A plane dimension as a STEP dimension: a Ø or R on the faces of its circle, or a distance or
+/// an angle between the model edges its two ends lie on.
+fn dimension(bodies: &[&ModelBody], plane: &AnnotationPlane, c: &Constraint) -> Result<PmiDimension, String> {
+    let qualifier = match c.role {
+        DimensionRole::Normal => None,
+        DimensionRole::Exact => Some(PmiQualifier::Theoretical),
+        DimensionRole::Auxiliary => Some(PmiQualifier::Auxiliary),
+    };
+    if qualifier == Some(PmiQualifier::Theoretical) && c.tolerance.is_some() {
+        return Err("it is exact (basic) and has a tolerance; a basic dimension has none".into());
+    }
+    if c.count.is_some_and(|n| n > 1) {
+        return Err("a count of like features is not written yet".into());
+    }
+    let sketch = &plane.sketch;
+    let centre = |p: usize| {
+        sketch
+            .curves
+            .iter()
+            .any(|cu| matches!(cu.kind, CurveKind::Circle { c: at, .. } | CurveKind::Arc { c: at, .. } | CurveKind::Ellipse { c: at, .. } if at == p))
+    };
+    // A point's end: the projected curve it ends, else the point's own link.
+    let point_end = |p: usize| -> Result<PmiItem, String> {
+        if centre(p) {
+            return Err("one of its ends is a circle's centre; a distance from an axis is not written yet".into());
+        }
+        let ended = sketch.curves.iter().enumerate().find_map(|(ci, cu)| {
+            let (a, b) = cu.kind.ends()?;
+            (a == p || b == p).then(|| cu.link.clone().map(|link| (link, Some(ci))))?
+        });
+        let (link, curve) = ended
+            .or_else(|| sketch.points.get(p).and_then(|x| x.link.clone()).map(|link| (link, None)))
+            .ok_or_else(|| "one of its ends is not projected from the model".to_owned())?;
+        end_edge(bodies, sketch, &link, curve)
+    };
+    let curve_end = |l: usize| -> Result<PmiItem, String> {
+        let link = sketch.curves.get(l).and_then(|x| x.link.clone()).ok_or_else(|| "one of its ends is not projected from the model".to_owned())?;
+        end_edge(bodies, sketch, &link, Some(l))
+    };
+    let (measured, value) = match c.kind {
+        ConstraintKind::Diameter { value, .. } | ConstraintKind::Radius { value, .. } => {
+            let size = if matches!(c.kind, ConstraintKind::Diameter { .. }) { PmiSize::Diameter } else { PmiSize::Radius };
+            let items = size_faces(bodies, plane, &c.id)?.into_iter().map(PmiItem::Face).collect();
+            (PmiMeasured::Size { size, items }, value)
+        }
+        ConstraintKind::Distance { p, q, value } | ConstraintKind::DistanceX { p, q, value } | ConstraintKind::DistanceY { p, q, value } => {
+            (PmiMeasured::Distance { from: vec![point_end(p)?], to: vec![point_end(q)?] }, value)
+        }
+        ConstraintKind::PointLineDistance { p, l, value } => (PmiMeasured::Distance { from: vec![point_end(p)?], to: vec![curve_end(l)?] }, value),
+        ConstraintKind::Angle { a, b, value, .. } => {
+            let value = value.abs();
+            if !(value > 0.0 && value < std::f64::consts::TAU) {
+                return Err(format!("its angle {}° is not between 0 and 360°", value.to_degrees()));
+            }
+            if matches!(c.tolerance, Some(DimensionTolerance::Fit { .. })) {
+                return Err("an ISO 286 class is for a length, not an angle".into());
+            }
+            (PmiMeasured::Angle { from: vec![curve_end(a)?], to: vec![curve_end(b)?] }, value)
+        }
+        ConstraintKind::LineAngle { .. } => return Err("it is an angle from the sketch's own axis, which is not on the model".into()),
+        _ => return Err("only Ø, R, linear distances and angles between two edges are written yet".into()),
+    };
+    if let PmiMeasured::Distance { from, to } | PmiMeasured::Angle { from, to } = &measured
+        && from == to
+    {
+        return Err("both its ends are on one model edge; an edge's own length is not written yet".into());
+    }
+    let (deviations, fit) = match &c.tolerance {
+        None => (None, None),
+        Some(DimensionTolerance::PlusMinus { plus, minus }) => (Some([*plus, -*minus]), None),
+        Some(DimensionTolerance::Limits { upper, lower }) => (Some([upper - value, lower - value]), None),
+        Some(DimensionTolerance::Fit { fit }) => (None, Some(fit_class(fit)?)),
+    };
+    Ok(PmiDimension { measured, value, deviations, qualifier, fit, datum: None })
+}
+
+/// An ISO 286 class (`H7`, `js6`) split into its deviation letters and its grade.
+fn fit_class(fit: &str) -> Result<PmiFit, String> {
+    if !solidcraft_sketch::tolerance::valid_fit(fit) {
+        return Err(format!("its fit {fit} is not one ISO 286 tolerance class; a fit between two classes is not written yet"));
+    }
+    let deviation = fit.trim_end_matches(|c: char| c.is_ascii_digit());
+    Ok(PmiFit { deviation: deviation.to_owned(), grade: fit[deviation.len()..].to_owned() })
+}
+
+/// The faces or edge a datum or frame controls.
+fn items(bodies: &[&ModelBody], plane: &AnnotationPlane, controls: &ModelControls) -> Result<Vec<PmiItem>, String> {
     match controls {
-        ModelControls::Face { face, .. } => face_of(bodies, face).map(|f| vec![f]),
-        ModelControls::Edge { .. } => Err("it is on an edge; PMI on edges is not written yet".into()),
-        ModelControls::Dimension { constraint } => size_faces(bodies, plane, constraint),
+        ModelControls::Face { face, .. } => face_of(bodies, face).map(|f| vec![PmiItem::Face(f)]),
+        ModelControls::Edge { edge, .. } => edge_of(bodies, edge).map(|e| vec![PmiItem::Edge(e)]),
+        ModelControls::Dimension { constraint } => Ok(size_faces(bodies, plane, constraint)?.into_iter().map(PmiItem::Face).collect()),
     }
 }
 
@@ -132,14 +300,30 @@ fn faces(bodies: &[&ModelBody], plane: &AnnotationPlane, controls: &ModelControl
 pub(crate) fn step_pmi(annotations: &Annotations, units: &str, bodies: &[&ModelBody]) -> (StepPmi, PmiReport) {
     let mut pmi = StepPmi::default();
     let mut report = PmiReport::default();
-    for plane in &annotations.planes {
+    // Datums on a Ø or R dimension that is written: (plane, dimension id, letters). The dimension
+    // carries them, as one size with datum feature.
+    let mut on_sizes: Vec<(usize, String, String)> = Vec::new();
+    let mut letters: Vec<String> = Vec::new();
+    for (index, plane) in annotations.planes.iter().enumerate() {
         for d in &plane.datums {
-            if pmi.datums.iter().any(|w| w.label == d.letters) {
+            if letters.contains(&d.letters) {
                 report.not_written.push(format!("datum {} on {}: another datum {} is written already", d.letters, plane.name, d.letters));
                 continue;
             }
-            match faces(bodies, plane, &d.controls) {
-                Ok(faces) => pmi.datums.push(PmiDatum { label: d.letters.clone(), faces }),
+            if let ModelControls::Dimension { constraint } = &d.controls
+                && !on_sizes.iter().any(|(p, id, _)| *p == index && id == constraint)
+                && let Some(c) = plane.sketch.constraints.iter().find(|c| c.id == *constraint)
+                && matches!(dimension(bodies, plane, c), Ok(PmiDimension { measured: PmiMeasured::Size { .. }, .. }))
+            {
+                on_sizes.push((index, constraint.clone(), d.letters.clone()));
+                letters.push(d.letters.clone());
+                continue;
+            }
+            match items(bodies, plane, &d.controls) {
+                Ok(items) => {
+                    letters.push(d.letters.clone());
+                    pmi.datums.push(PmiDatum { label: d.letters.clone(), items });
+                }
                 Err(why) => report.not_written.push(format!("datum {} on {}: {why}", d.letters, plane.name)),
             }
         }
@@ -153,10 +337,10 @@ pub(crate) fn step_pmi(annotations: &Annotations, units: &str, bodies: &[&ModelB
                 if f.zone.projected_height_mm.is_some() {
                     return Err("a projected zone is not written yet".to_owned());
                 }
-                if let Some(missing) = f.datums.iter().find(|r| !pmi.datums.iter().any(|d| d.label == r.identifier)) {
+                if let Some(missing) = f.datums.iter().find(|r| !letters.contains(&r.identifier)) {
                     return Err(format!("it names datum {}, which is not written", missing.identifier));
                 }
-                let faces = faces(bodies, plane, &f.controls)?;
+                let items = items(bodies, plane, &f.controls)?;
                 let on_size = matches!(f.controls, ModelControls::Dimension { .. });
                 Ok(PmiTolerance {
                     kind: kind(f.characteristic, on_size),
@@ -169,7 +353,7 @@ pub(crate) fn step_pmi(annotations: &Annotations, units: &str, bodies: &[&ModelB
                     },
                     material: material(f.zone.material),
                     datums: f.datums.iter().map(|r| PmiDatumRef { label: r.identifier.clone(), material: material(r.material) }).collect(),
-                    faces,
+                    items,
                 })
             })();
             match written {
@@ -178,7 +362,19 @@ pub(crate) fn step_pmi(annotations: &Annotations, units: &str, bodies: &[&ModelB
             }
         }
     }
-    report.datums = pmi.datums.len();
+    for (index, plane) in annotations.planes.iter().enumerate() {
+        for c in plane.sketch.constraints.iter().filter(|c| c.kind.is_dimension()) {
+            match dimension(bodies, plane, c) {
+                Ok(mut d) => {
+                    d.datum = on_sizes.iter().find(|(p, id, _)| *p == index && *id == c.id).map(|(_, _, letters)| letters.clone());
+                    pmi.dimensions.push(d);
+                }
+                Err(why) => report.not_written.push(format!("dimension {} on {}: {why}", c.id, plane.name)),
+            }
+        }
+    }
+    report.datums = letters.len();
     report.tolerances = pmi.tolerances.len();
+    report.dimensions = pmi.dimensions.len();
     (pmi, report)
 }

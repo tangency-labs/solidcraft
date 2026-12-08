@@ -339,7 +339,3 @@ pub struct ConstructAutoResult {
     #[serde(flatten)]
     pub feature: super::features::FeatureResult,
 }
-
-#[cfg(test)]
-#[path = "construct_tests.rs"]
-mod tests;

@@ -7,6 +7,7 @@
 //! change; the picked point is the fallback.
 
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
 use std::collections::BTreeMap;
 
 use cad_values::{Plane, Vec3};
@@ -788,13 +789,13 @@ fn face_edge_middles(st: &ModelState, of: &GeoRef) -> Option<Vec<Vec3>> {
     let tol = 1e-6 * (1.0 + b.body.size());
     let mut middles = Vec::new();
     for e in kernel::face_edge_indices(&b.body, fi) {
-        let edge = b.body.record().edges.get(e);
-        if edge.is_some_and(|ed| ed.vertices[0] == ed.vertices[1]) {
+        if b.body.topology().edge_vertices(e).is_some_and(|[start, end]| start == end) {
             continue;
         }
+        let edge = b.body.edge_exact(e);
         let mid = kernel::edge_path(&b.body, e).ok().and_then(|segs| kernel::along_path(&segs, 0.5).ok().map(|(p, _)| p)).or_else(|| {
             let ed = edge?;
-            let c = solidcraft_kernel::services::brep::eval::CurveEval::new(ed.parameters()).ok()?;
+            let c = solidcraft_kernel::record_eval().curve(ed.parameters()).ok()?;
             let [t0, t1] = ed.interval;
             c.point((t0 + t1) * 0.5)
         });
@@ -959,11 +960,12 @@ pub fn flat_face_at_edge(st: &ModelState, g: &GeoRef) -> Result<Option<(String, 
     let mid = (points[0] + points[1]) * 0.5;
     let tol = (b.body.size() * 1e-3).max(1e-3);
     let Ok(lines) = b.body.edge_polylines(tol) else { return Ok(None) };
-    let record = b.body.record();
-    let Some(e) = record.edges.get(edge) else { return Ok(None) };
-    let mut faces: Vec<usize> = e.uses.iter().map(|u| u.face as usize).collect();
+    let topology = b.body.topology();
+    if topology.edge_uses(edge).is_none() {
+        return Ok(None);
+    }
+    let mut faces = topology.edge_faces(edge);
     faces.sort_unstable();
-    faces.dedup();
     for face in faces {
         if !matches!(kernel::face_surface(&b.body, face), Some(FaceSurface::Plane { .. })) {
             continue;
@@ -1320,7 +1322,7 @@ fn resolve_path<'a>(ctx: &Ctx<'a>, g: &GeoRef, chain: bool) -> Result<PathRun<'a
     match g {
         GeoRef::Edge { at, name } => {
             let (b, i, pts) = edge_pick(ctx.st, *at, name)?;
-            if b.body.record().edges.get(i).is_some_and(|e| matches!(e.parameters(), Curve::SurfaceIntersection { .. })) {
+            if b.body.edge_exact(i).is_some_and(|e| matches!(e.parameters(), Curve::SurfaceIntersection { .. })) {
                 // An intersection edge has no exact curve: it runs along its drawn points.
                 let last = pts.len().saturating_sub(1) as f64;
                 let points = pts.iter().map(|p| (*p).into()).collect();
@@ -1344,10 +1346,9 @@ fn resolve_path<'a>(ctx: &Ctx<'a>, g: &GeoRef, chain: bool) -> Result<PathRun<'a
             let pieces = if order.len() == 1 {
                 order.into_iter().map(|(edge, reversed)| ChainEdge { edge, reversed, length: 0.0 }).collect()
             } else {
-                let record = b.body.record();
                 let mut pieces = Vec::with_capacity(order.len());
                 for (edge, reversed) in order {
-                    let e = record.edges.get(edge).ok_or_else(|| bad("an edge of the chain is gone"))?;
+                    let e = b.body.edge_exact(edge).ok_or_else(|| bad("an edge of the chain is gone"))?;
                     let length = kernel::curves::arc_length(e.parameters(), Some(e.interval))
                         .ok()
                         .filter(|l| l.is_finite() && *l >= 0.0)
@@ -1373,14 +1374,14 @@ fn chain_order(b: &ModelBody, i: usize) -> Result<Option<(Vec<(usize, bool)>, bo
     let refused = |e: kernel::KernelError| worded(Asked::AlongPath { t: 0.5 }, e);
     let mid = kernel::datum::point_along_edge(&b.body, i, 0.5).map_err(refused)?.0;
     let members = kernel::tangent_chain_edges(&b.body, &[mid])?;
-    let record = b.body.record();
+    let topology = b.body.topology();
     if members.len() < 2
         || !members.contains(&i)
-        || members.iter().any(|&e| record.edges.get(e).is_none_or(|x| matches!(x.parameters(), Curve::SurfaceIntersection { .. })))
+        || members.iter().any(|&e| b.body.edge_exact(e).is_none_or(|x| matches!(x.parameters(), Curve::SurfaceIntersection { .. })))
     {
         return Ok(None);
     }
-    let ends = |e: usize| record.edges.get(e).map(|x| x.vertices);
+    let ends = |e: usize| topology.edge_vertices(e);
     let mut at_vertex: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
     for &e in &members {
         // Each end counts, so an edge closed on itself meets its vertex twice.
@@ -1389,7 +1390,7 @@ fn chain_order(b: &ModelBody, i: usize) -> Result<Option<(Vec<(usize, bool)>, bo
             at_vertex.entry(z).or_default().push(e);
         }
     }
-    let mut taken = vec![false; record.edges.len()];
+    let mut taken = vec![false; topology.edge_count()];
     let mut take = |e: usize| taken.get_mut(e).is_some_and(|t| !std::mem::replace(t, true));
     take(i);
     let Some([start, end]) = ends(i) else { return Ok(None) };
@@ -1699,8 +1700,8 @@ fn curve_pieces(ctx: &Ctx, g: &GeoRef) -> Result<Vec<solidcraft_sketch::WireCurv
         }
         GeoRef::Edge { at, name } => {
             let (b, i, _) = edge_pick(ctx.st, *at, name)?;
-            let edge = b.body.record().edges.get(i);
-            edge.map(|e| solidcraft_sketch::WireCurve { curve: e.parameters().clone(), interval: e.interval }).into_iter().collect()
+            let edge = b.body.edge_exact(i);
+            edge.map(|e| solidcraft_sketch::WireCurve { interval: e.interval, curve: e.form.unwrap_or(e.curve) }).into_iter().collect()
         }
         _ => Vec::new(),
     })
@@ -1885,16 +1886,16 @@ impl GeoRef {
             GeoRef::Vertex { at, edges: edges @ None } => {
                 for b in bodies(st) {
                     let tol = (b.body.size() * 1e-3).max(1e-3);
-                    let rec = b.body.record();
-                    let ends_here = |e: &solidcraft_kernel::api::record::brep::Edge| {
-                        [e.vertices[0], e.vertices[1]]
-                            .into_iter()
-                            .filter_map(|v| rec.vertices.get(v as usize).map(|pt| Vec3::new(pt.point[0], pt.point[1], pt.point[2])))
-                            .any(|q| q.dist(*at) <= tol)
+                    let topology = b.body.topology();
+                    let ends_here = |e: usize| {
+                        topology.edge_vertices(e).into_iter().flatten().filter_map(|v| b.body.vertex_point(v as usize)).any(|q| q.dist(*at) <= tol)
                     };
                     let edge_names = crate::naming::edge_name_index(b);
-                    let mut meet: Vec<String> =
-                        rec.edges.iter().zip(&edge_names.names).filter(|(e, n)| !n.is_empty() && ends_here(e)).map(|(_, n)| n.clone()).collect();
+                    let mut meet: Vec<String> = (0..topology.edge_count())
+                        .zip(&edge_names.names)
+                        .filter(|(e, n)| !n.is_empty() && ends_here(*e))
+                        .map(|(_, n)| n.clone())
+                        .collect();
                     if meet.is_empty() {
                         continue;
                     }

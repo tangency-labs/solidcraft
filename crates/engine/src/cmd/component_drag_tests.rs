@@ -128,6 +128,22 @@ fn assemble_mode_captures_each_drag_and_spin_as_its_own_step() {
     assert!(!s.assembling(), "a sheet sketch leaves Assemble mode");
 }
 
+/// A checkpoint keeps Assemble mode as it was: restoring one taken outside the mode leaves it,
+/// and restoring one taken in it comes back to it.
+#[test]
+fn restoring_a_checkpoint_restores_assemble_mode() {
+    let mut s = Session::default();
+    part(&mut s, "A", [0.0, 0.0, 0.0]);
+    let outside = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].clone();
+    run(&mut s, "assemble.begin", json!({}));
+    let inside = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].clone();
+    run(&mut s, "assemble.finish", json!({}));
+    run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": inside}));
+    assert!(s.assembling(), "taken in the mode");
+    run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": outside}));
+    assert!(!s.assembling(), "taken outside the mode");
+}
+
 #[test]
 fn rotate_turns_a_free_part_about_a_world_line_and_refuses_bad_turns() {
     let mut s = Session::default();
@@ -493,4 +509,67 @@ fn an_unknown_name_or_a_number_that_is_no_occurrence_stays_a_plain_refusal() {
         let e = s.execute("occurrence.move", &json!({"occurrence": given, "translate": [0, 10, 0]})).unwrap_err().to_string();
         assert!(e.ends_with(want), "{e}");
     }
+}
+
+/// #27640: when a nested subassembly (whose definition parent is root, not the outer parent)
+/// holds a jointed child inside it, `drag_group` on the outer parent must keep the nested
+/// grandchild inside the parent's subtree rather than emitting a separate move for it (2x move).
+#[test]
+fn moving_parent_with_reparented_jointed_nested_child_and_capture_position_moves_once() {
+    let mut s = Session::default();
+    part(&mut s, "Base", [0.0, 0.0, 0.0]);
+    let (parent_comp, parent_occ) = part(&mut s, "OuterParent", [0.0, 0.0, 0.0]);
+
+    // Build Child (whose Component::parent == 0) holding Grandchild (Component::parent == child_comp).
+    let (child_comp, nested_child) = part(&mut s, "InnerChild", [20.0, 0.0, 0.0]);
+    run(&mut s, "component.activate", json!({"component": child_comp}));
+    let grandchild_occ = run(&mut s, "component.create", json!({"name": "Grandchild"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+
+    // Reparent one instance of InnerChild into OuterParent while keeping another instance outside
+    // so InnerChild's definition parent remains root, then rigid-joint Grandchild to nested_child.
+    run(&mut s, "occurrence.copy", json!({"component": child_comp, "translate": [0, 80, 0]}));
+    run(&mut s, "occurrence.reparent", json!({"occurrence": nested_child, "parent": parent_comp}));
+
+    let child_path = [parent_occ, nested_child];
+    let grand_path = [parent_occ, nested_child, grandchild_occ];
+    let at = |path: &[u64]| json!({"path": path, "point": [0, 0, 0], "z": [0, 0, 1]});
+    run(&mut s, "joint.create", json!({"type": "rigid", "a": at(&child_path), "b": at(&grand_path), "flip": true}));
+
+    // Earlier Move + Capture Position inside the nested assembly.
+    run(&mut s, "component.activate", json!({"component": parent_comp, "occurrence": parent_occ, "path": [parent_occ]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": nested_child, "path": child_path, "translate": [0, 15, 0], "capture": false}));
+    run(&mut s, "component.capture_position", json!({}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+
+    assert_eq!(s.drag_group(&[parent_occ]).unwrap(), vec![vec![parent_occ]]);
+
+    let p0 = origin(&s, &[parent_occ]);
+    let c0 = origin(&s, &child_path);
+    let g0 = origin(&s, &grand_path);
+
+    // Drag and Move + Capture All Position must both translate every nested level by 1x.
+    run(
+        &mut s,
+        "occurrence.move",
+        json!({"occurrence": parent_occ, "path": [parent_occ], "space": "world", "translate": [100, 0, 0], "capture": false}),
+    );
+    run(&mut s, "component.capture_position", json!({}));
+    near(origin(&s, &[parent_occ]), [p0[0] + 100.0, p0[1], p0[2]]);
+    near(origin(&s, &child_path), [c0[0] + 100.0, c0[1], c0[2]]);
+    near(origin(&s, &grand_path), [g0[0] + 100.0, g0[1], g0[2]]);
+
+    // Undo restores the pending move; re-capturing and then dragging both move every level 1x.
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.pending_moves.contains_key(&parent_occ));
+    near(origin(&s, &grand_path), [g0[0] + 100.0, g0[1], g0[2]]);
+    run(&mut s, "component.capture_position", json!({}));
+    near(origin(&s, &[parent_occ]), [p0[0] + 100.0, p0[1], p0[2]]);
+    near(origin(&s, &child_path), [c0[0] + 100.0, c0[1], c0[2]]);
+    near(origin(&s, &grand_path), [g0[0] + 100.0, g0[1], g0[2]]);
+    run(&mut s, "occurrence.drag", json!({"path": [parent_occ], "at": [0, 0, 0], "point": [50, 25, 0]}));
+    near(origin(&s, &[parent_occ]), [p0[0] + 150.0, p0[1] + 25.0, p0[2]]);
+    near(origin(&s, &child_path), [c0[0] + 150.0, c0[1] + 25.0, c0[2]]);
+    near(origin(&s, &grand_path), [g0[0] + 150.0, g0[1] + 25.0, g0[2]]);
 }
