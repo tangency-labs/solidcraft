@@ -316,6 +316,8 @@ fn host_retains_the_existing_popped_assistant_window_path() {
         h.app.agent_chat.pending.push(crate::agent_chat::Pending {
             text: "Retained queued message".into(),
             image: false,
+            view_png: None,
+            target_tab: None,
             context: Default::default(),
             files: Vec::new(),
             quotes: Vec::new(),

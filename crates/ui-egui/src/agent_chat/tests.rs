@@ -6349,7 +6349,15 @@ fn a_full_queue_keeps_the_words_and_their_picks() {
     let sels = box_selection(&mut app);
     app.agent_chat.state = Some(State::Busy);
     app.agent_chat.pending = (0..MAX_PENDING)
-        .map(|_| Pending { text: "x".into(), image: false, context: Context::default(), files: Vec::new(), quotes: Vec::new() })
+        .map(|_| Pending {
+            text: "x".into(),
+            image: false,
+            view_png: None,
+            target_tab: None,
+            context: Context::default(),
+            files: Vec::new(),
+            quotes: Vec::new(),
+        })
         .collect();
     app.agent_chat.input = "see ".into();
     pick_pill(&mut app, 4, &sels[3..]);
@@ -8007,6 +8015,8 @@ fn shared_assistant_header_uses_live_status_and_one_click_starts_one_new_chat() 
     h.app.agent_chat.pending.push(Pending {
         text: "Keep this queued request until confirmation".into(),
         image: false,
+        view_png: None,
+        target_tab: None,
         context: Context::default(),
         files: Vec::new(),
         quotes: Vec::new(),
@@ -8158,8 +8168,15 @@ fn editing_a_queued_message_keeps_its_marks_and_groups_together() {
     let mut context = context::describe(&mut app.session, &sels[3..]).in_group(1, "Body1");
     context.merge(context::describe(&mut app.session, &sels[2..3]).in_group(2, "the feature"));
     context.merge(context::describe(&mut app.session, &sels[..1]));
-    let mut queued =
-        Pending { text: "fit «1: Body1» to «2: the feature» now".into(), image: false, context, files: Vec::new(), quotes: Vec::new() };
+    let mut queued = Pending {
+        text: "fit «1: Body1» to «2: the feature» now".into(),
+        image: false,
+        view_png: None,
+        target_tab: None,
+        context,
+        files: Vec::new(),
+        quotes: Vec::new(),
+    };
     queued.text = "fit «2: the feature» to «9: typed» now".into();
     queued.regroup();
     assert_eq!(queued.text, "fit «1: the feature» to ‹9: typed› now");
@@ -9929,10 +9946,11 @@ fn shared_session_doc_open_new_tab_inspect_and_document_activate_back_keeps_undo
 
 /// In shared-session mode (`agent_shared_session == true`), browsing to another tab while a turn
 /// is busy keeps the turn running on its target tab, routes tools to that background tab without
-/// mutating the browsed tab, locks composer input/queue controls with a jump-back banner, and
-/// unlocks immediately when the turn ends.
+/// mutating the browsed tab, keeps the working-tab banner visible while allowing the user to
+/// compose and queue follow-up messages (with the viewed tab's context), and automatically chains
+/// the queued turn onto its recorded target tab when the running turn finishes.
 #[test]
-fn shared_session_user_browse_while_busy_routes_to_target_tab_and_locks_composer() {
+fn shared_session_user_browse_while_busy_routes_to_target_tab_and_allows_queuing() {
     use solidcraft_ui_registry::{handle_at, rect_of};
 
     let mut h = narrow_chat();
@@ -9949,8 +9967,10 @@ fn shared_session_user_browse_while_busy_routes_to_target_tab_and_locks_composer
 
     let mut tab_one = solidcraft_engine::Session::default();
     tab_one.doc_mut().name = "TabOne".into();
+    tab_one.execute("solid.box", &boxed(15.0)["params"]).unwrap();
     crate::documents::open_tab_behind(&mut h.app, tab_one).unwrap();
     assert_eq!((h.app.docs.count(), h.app.docs.active), (2, 0));
+    let tab_one_id = h.app.docs.slot(1).expect("Tab 1 behind").tab;
 
     let ctx = h.ctx.clone();
     send(&mut h.app, &ctx, "build on tab zero".into());
@@ -9965,27 +9985,44 @@ fn shared_session_user_browse_while_busy_routes_to_target_tab_and_locks_composer
     assert!(!script.calls().iter().any(|c| c == "cancel"), "switching tabs must not cancel the backend");
     assert_eq!(busy_other_tab(&h.app), Some((0, "TabZero".to_string())));
 
-    // Tool calls execute against Tab 0 in the background; Tab 1 stays untouched.
+    // Tool calls execute against Tab 0 in the background; Tab 1 keeps only its initial box.
     let built = chat_tool(&mut h.app, &tx, &ctx, "engine.execute", boxed(20.0));
     assert_eq!(built["ok"], true, "{built}");
-    assert!(h.app.session.doc.features.is_empty(), "browsed Tab 1 must stay untouched");
+    assert_eq!(h.app.session.doc.features.len(), 1, "browsed Tab 1 must stay untouched");
     assert_eq!(h.app.docs.slot(0).expect("Tab 0 in background").session.doc.features.len(), 1);
 
     // Foreground-only screenshots are refused instead of capturing Tab 1.
     let shot = chat_tool(&mut h.app, &tx, &ctx, "ui.screenshot", json!({}));
     assert_eq!(shot["ok"], false, "background screenshot must be refused: {shot}");
 
-    // The panel shows the working-tab banner + jump button and keeps input/send locked.
+    // The panel still shows the working-tab banner + jump button, and lets the user attach context
+    // from Tab 1 and queue a follow-up prompt for Tab 1.
+    h.app.run("select.set", json!({"items": [{"type": "body", "name": "Body1"}]})).unwrap();
+    *h.app.agent_chat.attach_selection = true;
     h.app.agent_chat.input = "queued while browsing".into();
     h.frames(2);
     assert!(rect_of("agent_chat:other_tab_banner").is_some(), "working-tab banner must be drawn");
     assert!(handle_at("agent_chat:switch_to_tab").is_some(), "jump-to-tab button must be drawn");
     h.step(&json!({"click": {"handle": "agent_chat:send"}})).unwrap();
     h.frames(1);
-    assert!(h.app.agent_chat.pending.is_empty(), "disabled queue button must not enqueue while locked");
-    assert_eq!(h.app.agent_chat.input, "queued while browsing");
+    assert_eq!(h.app.agent_chat.pending.len(), 1, "queue button must enqueue while browsing another tab");
+    assert_eq!(h.app.agent_chat.pending[0].target_tab, Some(tab_one_id));
+    assert!(!h.app.agent_chat.pending[0].context.items.is_empty(), "selection on the browsed tab must be captured at queue time");
+    assert!(h.app.agent_chat.input.is_empty());
+    assert!(h.app.agent_chat.turn.is_some(), "queuing must not interrupt Tab 0's active turn");
 
-    // Turn finishes while still viewing Tab 1: composer immediately unlocks.
+    // Turn 1 finishes while still viewing Tab 1: queued follow-up automatically chains onto Tab 1.
+    ended(&script, "");
+    poll(&mut h.app, &ctx);
+    assert!(h.app.agent_chat.pending.is_empty());
+    assert_eq!(h.app.agent_chat.target_tab(), Some(tab_one_id), "queued prompt must auto-chain onto Tab 1");
+    assert!(busy_other_tab(&h.app).is_none());
+    let prompt_two = script.calls().into_iter().rev().find(|c| c.starts_with("prompt:")).expect("chained prompt");
+    assert!(prompt_two.contains("queued while browsing") && prompt_two.contains("TabOne"), "{prompt_two}");
+
+    let built_one = chat_tool(&mut h.app, &tx, &ctx, "engine.execute", boxed(30.0));
+    assert_eq!(built_one["ok"], true, "{built_one}");
+    assert_eq!(h.app.session.doc.features.len(), 2, "chained turn executes against Tab 1");
     ended(&script, "");
     poll(&mut h.app, &ctx);
     assert!(h.app.agent_chat.turn.is_none());
@@ -11429,4 +11466,151 @@ fn background_tab_releases_kernel_forms_only_after_assistant_turn_and_jobs_finis
         "background tab forms are released once the last background job completes"
     );
     assert!(app.session.model.state().bodies[0].body.holds_kernel_form(), "active tab forms must never be released");
+}
+
+/// Queuing a message on another tab while busy captures that tab's view and selection at queue time,
+/// and automatically chains onto that tab when the running turn completes even after switching back.
+#[test]
+fn queuing_from_other_tab_captures_selection_and_auto_chains_to_target_tab() {
+    let (mut app, script, ctx) = app_with_script();
+    let (tx, rx) = channel();
+    app.agent_chat.tools_rx = Some(rx);
+    app.preferences.agent_shared_session = true;
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.home.open = false;
+    app.agent_chat.images = true;
+    app.session.doc_mut().name = "TabZero".into();
+
+    let mut tab_one = solidcraft_engine::Session::default();
+    tab_one.doc_mut().name = "TabOne".into();
+    tab_one.execute("solid.box", &boxed(10.0)["params"]).unwrap();
+    crate::documents::open_tab_behind(&mut app, tab_one).unwrap();
+    let tab_one_id = app.docs.slot(1).expect("Tab 1").tab;
+
+    send(&mut app, &ctx, "work on tab zero".into());
+    assert!(app.agent_chat.turn.is_some());
+    assert_eq!(chat_tool(&mut app, &tx, &ctx, "document.inspect", json!({}))["ok"], true);
+
+    // Switch to Tab 1, attach view + selection, and queue a directive for Tab 1.
+    crate::documents::switch(&mut app, 1);
+    app.run("select.set", json!({"items": [{"type": "body", "name": "Body1"}]})).unwrap();
+    app.agent_chat.attach_view = true;
+    *app.agent_chat.attach_selection = true;
+    send(&mut app, &ctx, "modify tab one next".into());
+    assert_eq!(app.agent_chat.pending.len(), 1);
+    assert_eq!(app.agent_chat.pending[0].target_tab, Some(tab_one_id));
+    assert!(!app.agent_chat.pending[0].context.items.is_empty());
+    assert!(app.agent_chat.pending[0].view_png.is_some(), "Attach view capture must run at queue time on Tab 1");
+    if app.agent_chat.pending[0].view_png.as_ref().is_none_or(Result::is_err) {
+        // Headless test environments without a GPU adapter cannot render `capture::rgba`; seed a
+        // deterministic PNG so the chained submission path below still verifies attachment handoff.
+        app.agent_chat.pending[0].view_png = Some(Ok(test_png([10, 200, 30, 255], 4)));
+    }
+
+    // Switch back to Tab 0 before Tab 0 finishes.
+    crate::documents::switch(&mut app, 0);
+    assert!(busy_other_tab(&app).is_none());
+
+    // Turn 0 ends: the queued prompt auto-chains in the background targeting Tab 1.
+    ended(&script, "");
+    poll(&mut app, &ctx);
+    assert!(app.agent_chat.pending.is_empty());
+    assert_eq!(app.agent_chat.target_tab(), Some(tab_one_id));
+    assert_eq!(busy_other_tab(&app), Some((1, "TabOne".to_string())));
+    assert!(
+        matches!(app.agent_chat.items.last(), Some(Item::User { text, pictures, .. }) if text == "modify tab one next" && pictures.len() == 1),
+        "captured viewport PNG from Tab 1 must stay attached to the chained user message"
+    );
+
+    let prompt_two = script.calls().into_iter().rev().find(|c| c.starts_with("prompt:")).expect("chained prompt");
+    assert!(prompt_two.contains("Body1") && prompt_two.contains("TabOne"), "{prompt_two}");
+
+    let built = chat_tool(&mut app, &tx, &ctx, "engine.execute", boxed(25.0));
+    assert_eq!(built["ok"], true, "{built}");
+    assert!(app.session.doc.features.is_empty(), "Tab 0 must stay untouched by Tab 1's chained turn");
+    assert_eq!(app.docs.slot(1).expect("Tab 1").session.doc.features.len(), 2);
+
+    ended(&script, "");
+    poll(&mut app, &ctx);
+    assert!(app.agent_chat.turn.is_none());
+}
+
+/// Queued messages composed across different tabs drain one contiguous per-tab batch at a time,
+/// in FIFO order, running each batch against its recorded tab.
+#[test]
+fn queuing_across_different_tabs_drains_per_tab_in_order() {
+    let (mut app, script, ctx) = app_with_script();
+    let (tx, rx) = channel();
+    app.agent_chat.tools_rx = Some(rx);
+    app.preferences.agent_shared_session = true;
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.home.open = false;
+    app.session.doc_mut().name = "TabZero".into();
+
+    let mut tab_one = solidcraft_engine::Session::default();
+    tab_one.doc_mut().name = "TabOne".into();
+    crate::documents::open_tab_behind(&mut app, tab_one).unwrap();
+    let tab_zero_id = app.docs.active_tab();
+    let tab_one_id = app.docs.slot(1).expect("Tab 1").tab;
+
+    send(&mut app, &ctx, "initial tab zero".into());
+    send(&mut app, &ctx, "followup tab zero".into());
+    crate::documents::switch(&mut app, 1);
+    send(&mut app, &ctx, "followup tab one".into());
+    assert_eq!(app.agent_chat.pending.len(), 2);
+
+    // Initial turn finishes -> only the Tab 0 batch drains first.
+    ended(&script, "");
+    poll(&mut app, &ctx);
+    assert_eq!(app.agent_chat.pending.len(), 1);
+    assert_eq!(app.agent_chat.pending[0].target_tab, Some(tab_one_id));
+    assert_eq!(app.agent_chat.target_tab(), Some(tab_zero_id));
+
+    let built_zero = chat_tool(&mut app, &tx, &ctx, "engine.execute", boxed(12.0));
+    assert_eq!(built_zero["ok"], true, "{built_zero}");
+    assert_eq!(app.docs.slot(0).expect("Tab 0").session.doc.features.len(), 1);
+    assert!(app.session.doc.features.is_empty());
+
+    // Tab 0 follow-up finishes -> Tab 1 follow-up automatically chains next.
+    ended(&script, "");
+    poll(&mut app, &ctx);
+    assert!(app.agent_chat.pending.is_empty());
+    assert_eq!(app.agent_chat.target_tab(), Some(tab_one_id));
+
+    let built_one = chat_tool(&mut app, &tx, &ctx, "engine.execute", boxed(24.0));
+    assert_eq!(built_one["ok"], true, "{built_one}");
+    assert_eq!(app.session.doc.features.len(), 1);
+    ended(&script, "");
+    poll(&mut app, &ctx);
+    assert!(app.agent_chat.turn.is_none());
+}
+
+/// If a queued message's target tab is closed before the active turn finishes, auto-chaining
+/// pauses instead of running that message against an unrelated tab.
+#[test]
+fn queued_message_pauses_if_its_target_tab_was_closed() {
+    let (mut app, script, ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    app.home.open = false;
+    app.session.doc_mut().name = "TabZero".into();
+
+    let mut tab_one = solidcraft_engine::Session::default();
+    tab_one.doc_mut().name = "TabOne".into();
+    crate::documents::open_tab_behind(&mut app, tab_one).unwrap();
+    let tab_one_id = app.docs.slot(1).expect("Tab 1").tab;
+
+    send(&mut app, &ctx, "initial tab zero".into());
+    crate::documents::switch(&mut app, 1);
+    send(&mut app, &ctx, "for deleted tab".into());
+    assert_eq!(app.agent_chat.pending[0].target_tab, Some(tab_one_id));
+
+    crate::documents::switch(&mut app, 0);
+    crate::documents::close(&mut app, 1, true);
+    assert_eq!(app.docs.count(), 1);
+
+    ended(&script, "");
+    poll(&mut app, &ctx);
+    assert!(app.agent_chat.turn.is_none(), "must not auto-start queued prompt on Tab 0 after Tab 1 closed");
+    assert!(app.agent_chat.stopped, "queue must pause cleanly");
+    assert_eq!(app.agent_chat.pending.len(), 1);
 }

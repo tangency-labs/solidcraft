@@ -473,7 +473,15 @@ fn plan(chat: &AgentChat) -> Result<Plan, String> {
 /// nothing of the message box: no picks, no selection, no files. The place of its item.
 fn place(chat: &mut AgentChat, session: &Session, target_tab: Option<u64>, plan: &Plan, text: String) -> Option<usize> {
     if matches!(plan, Plan::Pending) {
-        chat.pending.push(Pending { text, image: false, context: Chips::default(), files: Vec::new(), quotes: Vec::new() });
+        chat.pending.push(Pending {
+            text,
+            image: false,
+            view_png: None,
+            target_tab,
+            context: Chips::default(),
+            files: Vec::new(),
+            quotes: Vec::new(),
+        });
         return None;
     }
     chat.push(Item::User {
@@ -1099,6 +1107,8 @@ mod tests {
         behind(&mut app).pending.push(Pending {
             text: "later".into(),
             image: false,
+            view_png: None,
+            target_tab: None,
             context: Chips::default(),
             files: Vec::new(),
             quotes: Vec::new(),
@@ -1267,7 +1277,15 @@ mod tests {
     #[test]
     fn send_does_not_mix_with_the_persons_waiting_messages_or_a_sign_in() {
         let (mut app, probe, ctx) = fixture();
-        app.agent_chat.pending.push(Pending { text: "mine".into(), image: false, context: Chips::default(), files: Vec::new(), quotes: Vec::new() });
+        app.agent_chat.pending.push(Pending {
+            text: "mine".into(),
+            image: false,
+            view_png: None,
+            target_tab: None,
+            context: Chips::default(),
+            files: Vec::new(),
+            quotes: Vec::new(),
+        });
         let error = send_to(&mut app, &ctx, None, "harness").expect_err("refused");
         assert!(error.contains("left messages waiting"), "{error}");
         assert_eq!(app.agent_chat.pending.len(), 1);
@@ -1845,6 +1863,8 @@ mod tests {
         app.agent_chat.pending.push(Pending {
             text: "queued".into(),
             image: false,
+            view_png: None,
+            target_tab: None,
             context: Chips::default(),
             files: Vec::new(),
             quotes: Vec::new(),

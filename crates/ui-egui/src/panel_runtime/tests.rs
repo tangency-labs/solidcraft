@@ -15308,6 +15308,8 @@ fn production_assistant_actions_use_the_existing_confirmation_and_close_retains_
     h.app.agent_chat.pending.push(crate::agent_chat::Pending {
         text: "queued instruction".into(),
         image: false,
+        view_png: None,
+        target_tab: None,
         context: Default::default(),
         files: Vec::new(),
         quotes: Vec::new(),
