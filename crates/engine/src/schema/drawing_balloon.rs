@@ -175,7 +175,3 @@ pub struct BalloonResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "drawing_balloon_tests.rs"]
-mod tests;

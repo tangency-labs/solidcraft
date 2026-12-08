@@ -1,0 +1,67 @@
+# Synthetic STEP corpus: every file written entity by entity from formulas
+# (tools/synthetic-step/generate.py). MIT OR Apache-2.0.
+
+[[source]]
+name = "synthetic"
+dir = "step"
+licence = "MIT OR Apache-2.0"
+
+[[file]]
+name = "cr_shaft_0000"
+source = "synthetic"
+path = "cr_shaft_0000.step"
+sha256 = "20c77f2ed500c89331daedc7d2497950d59db5c55c1656f0c3e36d44c7713bc9"
+
+[[file]]
+name = "cr_shaft_0002"
+source = "synthetic"
+path = "cr_shaft_0002.step"
+sha256 = "9b22a7455930a285e3e60db641dd33b6c7e54d22ecbb432a5d2bba9da767d2a8"
+
+[[file]]
+name = "cr_washer_0006"
+source = "synthetic"
+path = "cr_washer_0006.step"
+sha256 = "15809dd066276bec52f6223c6ebcc27cceab979331c740ccfc92b5b92efccc82"
+
+[[file]]
+name = "cr_washer_0008"
+source = "synthetic"
+path = "cr_washer_0008.step"
+sha256 = "8130064d3e160af3acdcaa2db6f225f1896d395fdf92fe17b900c0654381ea83"
+
+[[file]]
+name = "cr_plate_0012"
+source = "synthetic"
+path = "cr_plate_0012.step"
+sha256 = "adb510e2d2f3c5b920f2c07d015abbe14885f834d2dba081d1f4d9cd85956c6c"
+
+[[file]]
+name = "cr_plate_0014"
+source = "synthetic"
+path = "cr_plate_0014.step"
+sha256 = "5303a2b47347e1002a515777a5fdd78297e35b366b267ca3b44b1ba6ede6e8c2"
+
+[[file]]
+name = "cr_spline_block_0020"
+source = "synthetic"
+path = "cr_spline_block_0020.step"
+sha256 = "5059ad0be0be30a2548a39c7e5e7888412671647088bbbfca970ad9ba9187fbc"
+
+[[file]]
+name = "cr_spline_block_0022"
+source = "synthetic"
+path = "cr_spline_block_0022.step"
+sha256 = "be3b65ea897f9af2d5a6ab9d5b34168d62a9dac9d9bff40a3e68414abd158648"
+
+[[file]]
+name = "cr_mix_0054"
+source = "synthetic"
+path = "cr_mix_0054.step"
+sha256 = "716e7751646f83d80bfd290ef86532e9eb57906e8e1b1feac7f34d1d9570b45e"
+
+[[file]]
+name = "cr_mix_0076"
+source = "synthetic"
+path = "cr_mix_0076.step"
+sha256 = "dbee3af3f69185f28f59ab1ac381a4b713b21e535be4f4ea13d24391307b4286"

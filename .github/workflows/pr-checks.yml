@@ -1,7 +1,8 @@
-# Four quick checks on every pull request (CONTRIBUTING.md, "Sending a change"): no second open PR
+# Five quick checks on every pull request (CONTRIBUTING.md, "Sending a change"): no second open PR
 # for an issue a lower-numbered one already closes, the "Changes a default:" line is filled in, a PR
-# adding to the showcase shows a picture, and a kernel fix that changes or deletes existing test or
-# golden lines says why on a "Test change:" line. None is a required status check. The logic is in scripts/pr-checks/pr-checks.js (tested in ci.yml).
+# adding to the showcase shows a picture, a kernel fix that changes or deletes existing test or
+# golden lines says why on a "Test change:" line, and a slowdown added to
+# tests/kernel-cases/SLOWDOWNS_ACCEPTED carries a maintainer's `slowdown-accepted` label. None is a required status check. The logic is in scripts/pr-checks/pr-checks.js (tested in ci.yml).
 # They run as steps of one job (this workflow fires on every label change and edit, so one runner instead of five);
 # each check step carries on past a failure and the last step fails the job, naming the checks that failed.
 name: PR checks
@@ -70,6 +71,15 @@ jobs:
             const checks = require('./scripts/pr-checks/pr-checks.js');
             const r = await checks.checkTestChange({ github, context, core });
             core.info(JSON.stringify(r));
+      - name: Slowdown acceptance check
+        id: slowdown
+        continue-on-error: true
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const checks = require('./scripts/pr-checks/pr-checks.js');
+            const r = await checks.checkSlowdown({ github, context, core });
+            core.info(JSON.stringify(r));
       # Labelling needs write access, which a fork PR's token never has, so it is best effort and never
       # fails the job: a fork PR just doesn't get the `changes-default` label from here.
       - name: Label changes-default
@@ -80,6 +90,16 @@ jobs:
           script: |
             const checks = require('./scripts/pr-checks/pr-checks.js');
             await checks.syncDefaultLabel({ github, context, core });
+      # The slowdown-accepted label stands for the lines a maintainer approved: once the PR adds none
+      # (the slowdown was fixed), it comes off, so a later line needs a new decision. Best effort like
+      # the step above: a fork PR's token can't remove it, and the step says so.
+      - name: Take off a slowdown-accepted label the PR no longer needs
+        continue-on-error: true
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const checks = require('./scripts/pr-checks/pr-checks.js');
+            core.info(JSON.stringify(await checks.syncSlowdownLabel({ github, context, core })));
       - name: Summary
         if: always()
         env:
@@ -87,12 +107,13 @@ jobs:
           DEFAULTS: ${{ steps.defaults.outcome }}
           PICTURE: ${{ steps.picture.outcome }}
           TEST_CHANGE: ${{ steps.test-change.outcome }}
+          SLOWDOWN: ${{ steps.slowdown.outcome }}
         run: |
           failed=()
           {
             echo '| Check | Result |'
             echo '| --- | --- |'
-            for pair in "Duplicate PR check=$DUPLICATE" "Defaults line check=$DEFAULTS" "Picture check=$PICTURE" "Test change check=$TEST_CHANGE"; do
+            for pair in "Duplicate PR check=$DUPLICATE" "Defaults line check=$DEFAULTS" "Picture check=$PICTURE" "Test change check=$TEST_CHANGE" "Slowdown acceptance check=$SLOWDOWN"; do
               name=${pair%%=*}; outcome=${pair#*=}
               echo "| $name | ${outcome:-not run} |"
               [ "$outcome" = success ] || failed+=("$name")
@@ -103,4 +124,4 @@ jobs:
             echo "::error title=PR checks::Failed: $list. The step of the same name above says why and what to change."
             exit 1
           fi
-          echo "All four checks passed."
+          echo "All five checks passed."

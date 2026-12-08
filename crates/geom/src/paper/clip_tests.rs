@@ -3,7 +3,7 @@ use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
 use super::super::{Clip, Dashes, Group, Invalid, Item, ObjectKind, Scene};
 use crate::bspline::tests::Lcg;
 use crate::prelude::*;
-use solidcore_record::{Seg2, Vec2};
+use cad_values::{Seg2, Vec2};
 
 fn p(x: f64, y: f64) -> Vec2 {
     Vec2::new(x, y)
@@ -168,6 +168,40 @@ fn only_the_objects_named_are_cut() {
     assert_eq!(clipped[1], group(2));
 }
 
+/// One circle splits into two strokes while the next object drops a stroke. The prepared scene
+/// still fits exactly, in either paint order. Keeping the second object's stroke exceeds the cap.
+#[test]
+fn clip_cuts_charge_only_the_records_they_keep() {
+    use super::super::{MAX_RECORDS, RECORD_LIMIT};
+
+    let circle = Group { object: 1, kind: ObjectKind::View, items: vec![stroke(vec![arc(0.0, 2.0 * PI)], true, None)] };
+    let mut budget = super::Budget(MAX_RECORDS - 4);
+    let clips_at_seam = Clip::Circle { center: p(10.0, 0.0), radius: 10.0 };
+    assert_eq!(super::clipped_in(&circle, &clips_at_seam, Some(&mut budget)).unwrap().records(), 4);
+
+    let mut budget = super::Budget(MAX_RECORDS - 3);
+    let tangent = rect(-10.0, -15.0, 15.0, 15.0);
+    assert_eq!(super::clipped_in(&circle, &tangent, Some(&mut budget)).unwrap(), circle);
+
+    let line_outside = Group { object: 2, kind: ObjectKind::View, items: vec![stroke(vec![line(p(10.0, 20.0), p(15.0, 20.0))], false, None)] };
+    let filler = Group { object: 3, kind: ObjectKind::View, items: vec![] };
+    let mut groups = vec![filler; MAX_RECORDS - circle.records() - line_outside.records()];
+    groups.extend([circle, line_outside]);
+    let mut scene = Scene::new(p(420.0, 297.0), groups);
+    let window = rect(-1.0, -15.0, 1.0, 15.0);
+    scene.validate().unwrap();
+
+    let cut = groups_cut(&scene, &[(1, window), (2, window)]).unwrap();
+    assert_eq!(cut.iter().map(Group::records).sum::<usize>(), MAX_RECORDS);
+    assert_eq!(cut[MAX_RECORDS - 6].items.len(), 2, "both pieces draw");
+    assert!(cut[MAX_RECORDS - 5].items.is_empty());
+    assert_eq!(groups_cut(&scene, &[(1, window)]).unwrap_err(), RECORD_LIMIT);
+
+    scene.groups.rotate_right(1);
+    let cut = groups_cut(&scene, &[(1, window), (2, window)]).unwrap();
+    assert_eq!(cut.iter().map(Group::records).sum::<usize>(), MAX_RECORDS);
+}
+
 /// Clips outside the module's notes, a second clip for one object and an object with what can't be
 /// cut yet are refused; a clip at the coordinate limit is taken.
 #[test]
@@ -205,8 +239,8 @@ fn what_cant_be_clipped_is_refused() {
 /// clip, isn't cut yet.
 #[test]
 fn a_fill_is_kept_or_dropped_whole() {
-    let square = |x0: f64, y0: f64, x1: f64, y1: f64| solidcore_record::Loop2::polygon(&[p(x0, y0), p(x1, y0), p(x1, y1), p(x0, y1)]);
-    let fill = |outer, holes| Item::Fill { region: solidcore_record::Region2 { outer, holes } };
+    let square = |x0: f64, y0: f64, x1: f64, y1: f64| cad_values::Loop2::polygon(&[p(x0, y0), p(x1, y0), p(x1, y1), p(x0, y1)]);
+    let fill = |outer, holes| Item::Fill { region: cad_values::Region2 { outer, holes } };
     let crossing = "not supported yet: a fill crossing a clip's edge (#4890 A8)";
     for clip in [rect(0.0, 0.0, 10.0, 10.0), Clip::Circle { center: p(5.0, 5.0), radius: 7.5 }] {
         for (item, kept) in [
@@ -214,7 +248,7 @@ fn a_fill_is_kept_or_dropped_whole() {
             (fill(square(20.0, 20.0, 30.0, 30.0), vec![]), Some(false)),
             // Round the clip, its hole round it too: wholly outside.
             (fill(square(-20.0, -20.0, 30.0, 30.0), vec![square(-15.0, -15.0, 25.0, 25.0)]), Some(false)),
-            (fill(solidcore_record::Loop2::polygon(&[p(8.0, 5.0), p(30.0, 0.0), p(30.0, 10.0)]), vec![]), None),
+            (fill(cad_values::Loop2::polygon(&[p(8.0, 5.0), p(30.0, 0.0), p(30.0, 10.0)]), vec![]), None),
             (fill(square(-20.0, -20.0, 30.0, 30.0), vec![]), None),
         ] {
             let scene = Scene::new(p(420.0, 297.0), vec![Group { object: 1, kind: ObjectKind::View, items: vec![item.clone()] }]);
@@ -467,8 +501,7 @@ fn shapes_at_the_clips_edge_keep_exactly_what_lies_inside() {
     // outside, where it crosses and is refused by name; one below it, touching, is dropped whole,
     // unless its top edge is two EPS inside. A fill that is the clip's own rectangle is kept.
     let scene = |item: &Item| Scene::new(p(420.0, 297.0), vec![Group { object: 1, kind: ObjectKind::View, items: vec![item.clone()] }]);
-    let fill =
-        |corners: &[Vec2]| Item::Fill { region: solidcore_record::Region2 { outer: solidcore_record::Loop2::polygon(corners), holes: vec![] } };
+    let fill = |corners: &[Vec2]| Item::Fill { region: cad_values::Region2 { outer: cad_values::Loop2::polygon(corners), holes: vec![] } };
     let own = fill(&[p(10.0, 10.0), p(60.0, 10.0), p(60.0, 40.0), p(10.0, 40.0)]);
     assert_eq!(groups_cut(&scene(&own), &[(1, rect_clip)]).ok().map(|groups| groups[0].items.clone()), Some(vec![own.clone()]));
     for s in offsets {

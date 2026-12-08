@@ -3,7 +3,8 @@
 
 use solidcore::curve::fit_projection as kernel;
 use solidcore_convert::{record_vec2, vec2};
-use solidcore_record::Vec2;
+use solidcore_record::curve_query::PlanarBsplineClosest;
+use solidcore_record::{Seg2, Vec2};
 
 use crate::error::status;
 use crate::spline_projection::PlanarSpline;
@@ -103,4 +104,52 @@ pub fn homogeneous_controls(p: &[Vec2], weights: &[f64]) -> Result<Vec<[f64; 4]>
 /// Reverse explicit metadata while preserving the spline's exact knot spacings.
 pub fn reversed_metadata(knots: &[f64], weights: &[f64]) -> (Vec<f64>, Vec<f64>) {
     kernel::reversed_metadata(knots, weights)
+}
+
+/// Exact closest point on a non-rational planar B-spline, with active basis weights and normal.
+#[must_use]
+pub fn bspline_closest(
+    ctrl: &[Vec2],
+    degree: u8,
+    periodic: bool,
+    knots: Option<&[f64]>,
+    weights: Option<&[f64]>,
+    q: Vec2,
+) -> Option<PlanarBsplineClosest> {
+    let pts = points(ctrl);
+    let hit = kernel::bspline_closest(&pts, degree, periodic, knots, weights, vec2(q))?;
+    Some(PlanarBsplineClosest {
+        signed_dist: hit.signed_dist,
+        normal: record_vec2(hit.normal),
+        degree: hit.degree,
+        cp_indices: hit.cp_indices,
+        basis: hit.basis,
+        analytic_grad_ok: hit.analytic_grad_ok,
+    })
+}
+
+/// Exact squared distance from `q` to the axis-aligned bounding box of `seg`'s control points
+/// (a guaranteed lower bound on `min_t |q - seg(t)|^2` for convex-hull segments).
+#[must_use]
+pub fn seg_ctrl_aabb_dist2(seg: &Seg2, q: Vec2) -> f64 {
+    let q = vec2(q);
+    match *seg {
+        Seg2::Line { a, b } => kernel::points_aabb_dist2(&[vec2(a), vec2(b)], q),
+        Seg2::Cubic { p0, p1, p2, p3 } => {
+            kernel::points_aabb_dist2(&[vec2(p0), vec2(p1), vec2(p2), vec2(p3)], q)
+        }
+        Seg2::Bezier { n, ref p } => {
+            let mut pts = [solidcore::math::Vec2::ZERO; kernel::MAX_BSPLINE_COLS];
+            let count = (usize::from(n) + 1).min(p.len()).min(pts.len());
+            for (dst, src) in pts.iter_mut().zip(p.iter()).take(count) {
+                *dst = vec2(*src);
+            }
+            pts.get(..count)
+                .map_or(0.0, |slice| kernel::points_aabb_dist2(slice, q))
+        }
+        Seg2::Conic { a, apex, b, w } if w > 0.0 => {
+            kernel::points_aabb_dist2(&[vec2(a), vec2(apex), vec2(b)], q)
+        }
+        Seg2::Arc { .. } | Seg2::Conic { .. } => 0.0,
+    }
 }
