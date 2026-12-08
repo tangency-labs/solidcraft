@@ -670,6 +670,7 @@ impl crate::Feature {
             }
             K::CapturePosition { moves, joints } => {
                 if let PlacementRemap::Clone(Some(clone)) = placements {
+                    moves.retain(|m| clone.occurrences.contains_key(&m.occurrence));
                     for m in moves {
                         if let Some(&mapped) = clone.occurrences.get(&m.occurrence) {
                             m.occurrence = mapped;

@@ -27,7 +27,9 @@ mod known_failing;
 mod layers;
 mod licences;
 mod lists;
+mod maths_copies;
 mod mesh_decisions;
+mod naming_corpus;
 mod package_includes;
 mod parallel;
 mod params;
@@ -132,6 +134,12 @@ commands:
                   that kernel, the loopback's or the probe's feature), results in DIR (default
                   target/kernel-cases-NAME) with each case's kernel and fallbacks to solidcore, and
                   no report; --strict: a case that passes with any fallback is `fallback` instead
+  naming-corpus --kernel NAME [--loopback-operations] [--strict] [--report FILE]
+                  the naming corpus on solidcore and on NAME (loopback, probe), each design
+                  compared (identical, names differ, fails to build), the report in FILE (default
+                  target/naming-corpus-NAME.txt); --loopback-operations: the loopback's operations
+                  registered as the kernel asked first; --strict: fails unless every design is
+                  identical
   kernel-compare DIR DIR...
                   kernel-cases runs on several kernels (their DIRs, the reference first) joined into
                   one table: per area and kernel, pass / refused / failed / fell back and the median
@@ -205,13 +213,22 @@ commands:
                   that uses a mesh and xtask/mesh-decisions/ does not list, and on a listed one
                   that no longer does (the list only shrinks)
   app-geometry [--print] [--base REF]
-                  check that apps compute no geometry: fails on a function in crates/doc, engine,
-                  ui-egui, io, kernel or geom that does vector maths, solves or mesh queries, is
-                  new since the base (git merge-base HEAD REF with --base, which ci --base passes
-                  on, else git merge-base HEAD origin/main, else HEAD~1) and
-                  xtask/app-geometry.txt does not list; reports unlisted sites from main and warns
-                  on stale lines; prints the listed count per crate. --print writes the sites
-                  found, in the list's format
+                  check that apps compute no geometry: in every workspace crate outside solidcore/
+                  and xtask (from cargo metadata), fails on a function that does vector maths,
+                  component arithmetic on x/y/z, transcendentals or roots on coordinates, solves or
+                  mesh queries, is new since the base (git merge-base HEAD REF with --base, which ci
+                  --base passes on, else git merge-base HEAD origin/main, else HEAD~1) and
+                  xtask/app-geometry.txt does not list; on a listed one that uses an operation more
+                  often than its line says; and on a crate whose lines grew against the base's list
+                  (a line moved to another crate). Reports unlisted sites from main, warns on stale or
+                  too-high lines, prints the listed count per crate. --print writes the sites found,
+                  in the list's format
+  maths-copies [--print]
+                  check that no app crate copies solidcore's maths: fails on a non-test function or
+                  type in a workspace crate outside solidcore/ and xtask named in
+                  xtask/maths-names.txt (each name with the solidcore item it copies) that
+                  xtask/maths-copies.txt does not list, on a listed copy that is gone, and on a name
+                  whose solidcore home defines no such item. --print writes today's copies
   ui-text-ids [--add-imports] [--base REF]
                   check that new code reads interface text with tr!(id), not a string key
                   (tr(id), app.tr(id) with a literal): fails on a file with more string-key calls than at
@@ -254,10 +271,10 @@ commands:
                   units (a kernel change without it prints a hint). -p names the packages to
                   test instead; --list only prints what would run. Every step runs; the failures
                   are listed at the end. CI runs the full gate
-  ci [--all] [--base REF]
+  ci [--all] [--base REF] [--status-file PATH]
                   the check before a push: runs what the change needs. Always fmt --check,
                   assets, icons, licences --check, lists, skills, layers, shared, ui-containers, ui-modules,
-                  mesh-decisions, app-geometry, ui-text-ids, clippy -D warnings, then the tests with the wasm
+                  mesh-decisions, app-geometry, maths-copies, ui-text-ids, clippy -D warnings, then the tests with the wasm
                   check alongside, then web-offline-test when Chrome is installed; and, when the
                   branch (against the merge-base with REF, default origin/main) changes their
                   paths, i18n --check, kernel-cases --coverage, plugin-examples and the
@@ -289,6 +306,7 @@ fn main() -> ExitCode {
         Some("i18n") => i18n::run(&root(), &rest),
         Some("kernel-cases") => kernel_cases::run(&rest),
         Some("kernel-compare") => kernel_compare::run(&rest),
+        Some("naming-corpus") => naming_corpus::run(&rest),
         Some("perf") => kernel_perf::run_local(&rest),
         Some("known-failing") => known_failing::run(&root(), &rest),
         Some("oracle") => cmd_oracle(rest.iter().position(|a| *a == "--cli").and_then(|i| rest.get(i + 1)).copied()),
@@ -307,6 +325,7 @@ fn main() -> ExitCode {
         Some("mesh-decisions") => mesh_decisions::run(&root()),
         Some("kernel-stub") => kernel_stub::run(&root()),
         Some("app-geometry") => app_geometry::run(&root(), &rest),
+        Some("maths-copies") => maths_copies::run(&root(), &rest),
         Some("ui-text-ids") => ui_text_ids::run(&root(), &rest),
         Some("fmt") => match rest[..] {
             [] => rustfmt::run(&root(), false),

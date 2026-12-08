@@ -50,22 +50,46 @@ pub enum Error {
     NotSolid,
     /// A body that is not a closed solid facing out, and the test it fails (the kernel's
     /// [`SolidTest`], the first that fails in the order the tests run). [`Error::NotSolid`]
-    /// stays for the calls that return it; [`crate::Body::check_solid`] and the result check of
-    /// an operation under [`crate::Contract::Proved`] return this one.
+    /// stays for the calls that return it; [`crate::Body::check_solid`], the result check of
+    /// an operation under [`crate::Contract::Proved`], and a blend's result that fails the
+    /// validity check at level 2 where its solid input passes it return this one.
     #[non_exhaustive]
     NotSolidBecause(SolidTest),
-    /// No room for the operation: an inward offset (a shell's wall, faces moved in) leaves none
-    /// inside the body, or a blend is larger than the faces it rolls on allow.
+    /// No room for the operation: faces moved in or a closed sheet thickened inward leave none
+    /// inside the body, or a blend is larger than the faces it rolls on allow. A shell's wall
+    /// that leaves none is [`Error::WallLeavesNoRoom`].
     NoRoom,
+    /// A shell's inward wall for which the kernel's room test shows no cavity, with its sizes
+    /// (solidcraft#27213): the wall; how far in from the faces it is offset from a point of the
+    /// body had to be shown to be (more than this: the wall and half the thinnest cavity kept,
+    /// five times the body's tolerance, so a cavity ten tolerances across); the deepest point the
+    /// test's search reached (by its closest-point solves, not a proof; `None` where it reached
+    /// none); and whether it reached one that deep but could not prove its distance. Its
+    /// [`Error::name`] is [`Error::NoRoom`]'s: the same refusal, with sizes.
+    WallLeavesNoRoom {
+        /// The wall asked for (positive).
+        wall: f64,
+        /// How far in a point had to be shown to be (more than this).
+        needs: f64,
+        /// The deepest point the search found.
+        deepest: Option<f64>,
+        /// A point at least `needs` in was found, but its distance was not proved.
+        unproved: bool,
+    },
     /// An offset whose walls would meet along a line (a shell's): the offsets of two faces
     /// touch without crossing.
     WallsTouch,
-    /// A blend larger than its faces allow, refused with the largest size that builds it
-    /// (the kernel's fit, `SolidError::FilletRefused`): the size, what it sizes, a point at the
-    /// middle of the edge it was found for, a point on the limiting face, and why there is no room,
-    /// when the refusal names them.
+    /// A blend larger than its faces allow, refused with a smaller size: the size, what it
+    /// sizes, a point at the middle of the edge it was found for, a point on the limiting face,
+    /// and why there is no room, when the refusal names them. `builds` says whether the blend
+    /// was built at that size ([`crate::blend`]'s refusals of one size build the kernel's
+    /// estimate once, with the blend's own contract, and name it only where it builds), or the
+    /// size is the kernel's estimate of the largest that fits, not shown to build (building is
+    /// not monotone in the size, so the estimate itself can be refused).
     TooLarge {
-        /// The largest size that builds it.
+        /// The size: one the blend built at (`builds`), else the kernel's estimate of the
+        /// largest that fits; 0 where a blend of one size was built at that estimate and
+        /// refused, so no size is named.
         size: f64,
         /// What the size sizes.
         kind: FitKind,
@@ -75,6 +99,8 @@ pub enum Error {
         face: Option<[f64; 3]>,
         /// Why there is no room.
         why: Option<RoomReason>,
+        /// Whether the blend was built at `size`.
+        builds: bool,
     },
     /// A blend whose surface the kernel could not certify within its tolerance in the work a
     /// certificate is allowed (`BlendFailure::NotCertified`): the round is refused (not built),
@@ -477,6 +503,11 @@ pub enum Error {
         /// rails', which `least` passes only), and the kernel's fill is the corner (no other
         /// patch replaces it).
         builds: bool,
+        /// Where the rails (contact lines) of the rounds beside the corner's edges cross
+        /// them, the farthest from the vertex, when that test refused the setback asked (the
+        /// kernel's `SetbackTooShortWhy::RailsCross`); `None` where the fill's test refused
+        /// it. A setback must reach past it; `least` is this crossing then.
+        rails_cross: Option<f64>,
     },
     /// A corner's setback that does not fit on its edges, or on its rounds where a far
     /// corner cuts one (the kernel's `BlendRefusal::SetbackTooLong`): one below `largest`
@@ -642,7 +673,10 @@ impl Error {
     }
 
     /// The variant's name (`"TooLarge"`, `"Status"`, ...): a stable static string with nothing
-    /// of the failure's values in it. A variant keeps its name once released.
+    /// of the failure's values in it. A variant keeps its name once released. Two variants
+    /// share one: [`Error::WallLeavesNoRoom`] is named `"NoRoom"`, the name a shell's no-room
+    /// refusal had before it carried its sizes, so a reader of a failure code cannot tell a
+    /// shell's from a face move's by the name alone (the call in the code does).
     #[must_use]
     #[allow(deprecated)] // every variant has its name, the deprecated one too
     pub const fn name(&self) -> &'static str {
@@ -655,7 +689,8 @@ impl Error {
             Error::EmptyRefuted { .. } => "EmptyRefuted",
             Error::NotSolid => "NotSolid",
             Error::NotSolidBecause(..) => "NotSolidBecause",
-            Error::NoRoom => "NoRoom",
+            // the same refusal as `NoRoom`, sized: its code stays the one a shell gave before
+            Error::NoRoom | Error::WallLeavesNoRoom { .. } => "NoRoom",
             Error::WallsTouch => "WallsTouch",
             Error::TooLarge { .. } => "TooLarge",
             Error::BlendNotCertified { .. } => "BlendNotCertified",
@@ -1254,6 +1289,9 @@ pub enum RoomReason {
     /// A round passes over the face it ends on: that face falls away under it, so nothing
     /// ends the round there.
     EndPassesOverEndFace,
+    /// No geometry was found for a corner where the rounds meet at this size (the fillet
+    /// executive's "Unable to Compute Geometry"); a smaller size may build.
+    CornerNotBuilt,
 }
 
 /// What the largest size that builds a refused blend ([`Error::TooLarge`]) sizes.
@@ -1300,6 +1338,9 @@ impl RoomReason {
             }
             RoomReason::EndPassesOverEndFace => {
                 "the round passes over the face it ends on, which falls away under it, so nothing ends the round there"
+            }
+            RoomReason::CornerNotBuilt => {
+                "no corner where its rounds meet could be built at this size"
             }
         }
     }
@@ -1363,6 +1404,28 @@ impl std::fmt::Display for Error {
                 write!(f, "the body is not a closed solid facing out: {test}")
             }
             Error::NoRoom => write!(f, "no room"),
+            &Error::WallLeavesNoRoom {
+                wall,
+                needs,
+                deepest,
+                unproved,
+            } => {
+                write!(
+                    f,
+                    "the room test could not certify a cavity: a wall of {} needs a point more than {} in from the faces it is offset from",
+                    Length(wall),
+                    Length(needs)
+                )?;
+                match deepest {
+                    Some(d) if unproved => write!(
+                        f,
+                        "; a point {} in was found, but its distance was not proved",
+                        Length(d)
+                    ),
+                    Some(d) => write!(f, "; the deepest point the search found is {} in", Length(d)),
+                    None => write!(f, "; the search reached no point inside"),
+                }
+            }
             Error::RailPastTolerance {
                 asked,
                 reached,
@@ -1379,9 +1442,18 @@ impl std::fmt::Display for Error {
             Error::DefinitionNotCertified { face, eps } => {
                 write!(f, "the definition of face {face} does not certify its net within {eps}")
             }
-            Error::TooLarge { size, kind, .. } => {
+            Error::TooLarge {
+                size,
+                kind,
+                builds: true,
+                ..
+            } => {
+                write!(f, "too large: it builds at a {kind:?} of {size}")
+            }
+            Error::TooLarge { size, kind, .. } if *size > 0.0 => {
                 write!(f, "too large: the largest {kind:?} that fits is {size}")
             }
+            Error::TooLarge { .. } => write!(f, "too large"),
             Error::BlendNotCertified { halvings, stations } => write!(
                 f,
                 "the blend could not be certified within its tolerance in the work allowed ({halvings} spans halved, {stations} stations)"
@@ -1614,6 +1686,22 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// A length in an error's words: six decimals (a tenth of the kernel's tolerance), trailing
+/// zeros dropped, so `12.5 - 4e-5` reads `12.49996`, not `12.499960000000001`.
+struct Length(f64);
+
+impl std::fmt::Display for Length {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = format!("{:.6}", self.0);
+        let s = if s.contains('.') {
+            s.trim_end_matches('0').trim_end_matches('.')
+        } else {
+            &s
+        };
+        f.write_str(s)
+    }
+}
+
 /// An operation's result.
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -1639,6 +1727,7 @@ fn typed(e: SolidError) -> Error {
     use solidcore::error::mass::MassFailure;
     use solidcore::error::{SM_ERR, SM_ERR_NOT_CONVERGING};
     if let Some(d) = e.datum_failure() {
+        use crate::datum::DatumRefusalExt as _;
         return Error::Datum(crate::datum::DatumRefusal::of_kernel(d));
     }
     if let Some(d) = e.develop_failure() {
@@ -1849,6 +1938,47 @@ mod not_one_foot_tests {
         assert_eq!(
             typed.to_string(),
             "a classification found 2 nearest points on the face's surface, where one is needed"
+        );
+    }
+}
+
+/// solidcraft#27213: a shell's no-room refusal reads its lengths to six decimals, once, and
+/// says which of its three answers the search gave; its name stays `NoRoom`.
+#[cfg(test)]
+mod wall_room_tests {
+    use super::Error;
+
+    #[test]
+    fn a_wall_with_no_room_reads_its_sizes() {
+        let e = |deepest, unproved| Error::WallLeavesNoRoom {
+            wall: 12.5 - 4e-5,
+            needs: 12.5 + 1e-5,
+            deepest,
+            unproved,
+        };
+        let head = "the room test could not certify a cavity: a wall of 12.49996 needs a point more than 12.50001 in from the faces it is offset from";
+        assert_eq!(
+            e(Some(12.5), false).to_string(),
+            format!("{head}; the deepest point the search found is 12.5 in")
+        );
+        assert_eq!(
+            e(Some(12.50002), true).to_string(),
+            format!("{head}; a point 12.50002 in was found, but its distance was not proved")
+        );
+        assert_eq!(
+            e(None, false).to_string(),
+            format!("{head}; the search reached no point inside")
+        );
+        assert_eq!(e(None, false).name(), Error::NoRoom.name());
+        assert_eq!(
+            Error::WallLeavesNoRoom {
+                wall: 2500.0,
+                needs: 2500.00005,
+                deepest: Some(0.0),
+                unproved: false
+            }
+            .to_string(),
+            "the room test could not certify a cavity: a wall of 2500 needs a point more than 2500.00005 in from the faces it is offset from; the deepest point the search found is 0 in"
         );
     }
 }
