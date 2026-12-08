@@ -181,7 +181,7 @@ fn polynomial_derivs_at(cn: &NurbsCurve, span: usize, m: f64) -> Option<Vec<V3<I
         }
     }
     let nb = ders_basis_flat(&cn.u, span, p, Ivl::from(m), p);
-    let mut d = Vec::with_capacity(p + 1);
+    let mut d = Vec::new();
     for r in 0..=p {
         let (mut x, mut y) = (Ivl::from(0.0), Ivl::from(0.0));
         for j in 0..=p {
