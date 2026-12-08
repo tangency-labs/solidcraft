@@ -476,8 +476,11 @@ pub(crate) fn verdict_with(what: &str, findings: &[Finding], accepted: &BTreeMap
     let mut table = String::from("| Case | Result | Against main |\n|---|---|---|\n");
     for f in &rows {
         let (result, what) = if let Some(m) = &f.unversioned {
-            // No acceptance covers it: the fix is one number.
+            // No acceptance covers it: the fix is one number. Its other failures count as usual.
             pass = false;
+            if !f.fails.is_empty() && !covered(f, accepted) {
+                fails += 1;
+            }
             ("**FAIL**", std::iter::once(m.clone()).chain(f.fails.iter().cloned()).collect::<Vec<_>>().join("; "))
         } else if !f.fails.is_empty() {
             match accepted.get(&f.case) {
@@ -509,9 +512,11 @@ pub(crate) fn verdict_with(what: &str, findings: &[Finding], accepted: &BTreeMap
         pass = false;
         let _ = writeln!(table, "| {c} | **FAIL** | listed in {ACCEPTED} but not slower or worse: remove its line |");
     }
+    let unversioned = findings.iter().filter(|f| f.unversioned.is_some()).count();
+    let renumber = if unversioned == 0 { String::new() } else { format!(", {unversioned} with another result and no new result number") };
     let _ = writeln!(
         md,
-        "### Speed and quality against main: {what}\n\n{compared} cases compared: {fails} dramatically slower or worse, {} accepted, {warns} warnings, {better} better.\n",
+        "### Speed and quality against main: {what}\n\n{compared} cases compared: {fails} dramatically slower or worse{renumber}, {} accepted, {warns} warnings, {better} better.\n",
         failing.len() - fails
     );
     if !rows.is_empty() || !stale.is_empty() {
@@ -520,19 +525,18 @@ pub(crate) fn verdict_with(what: &str, findings: &[Finding], accepted: &BTreeMap
     if !unaccepted.is_empty() {
         md += &explain(&unaccepted, recorded);
     }
-    let unversioned = findings.iter().filter(|f| f.unversioned.is_some()).count();
     if unversioned > 0 {
         let _ = write!(
             md,
-            "\n**Why {} fails on its result number.** A design keeps each feature's result when it is saved, tagged with the number \
+            "\n**Why {} on its result number.** A design keeps each feature's result when it is saved, tagged with the number \
              of every kernel family (make, boolean, blend, offset, split, exchange) the feature called. Another build opens it at once \
-             with those results, up to the first feature whose inputs or numbers differ, and evaluates the rest. The case above makes \
+             with those results, up to the first feature whose inputs or numbers differ, and evaluates the rest. Each case above makes \
              another result for a feature whose inputs and numbers are the same as on main, so a design saved by main would show \
              main's result for it, not this build's. **What to do:** raise the number the message names by one in `RESULT_VERSIONS` \
              (crates/kernel/src/result_versions.rs) in this pull request. Designs then rebuild that family's features once when they \
              open. If the change is the feature's own code and not the kernel's, change its fingerprint in fingerprint() \
              (crates/doc/src/eval.rs) instead, so only that kind of feature is rebuilt.\n",
-            if unversioned == 1 { "this case".to_string() } else { format!("these {unversioned} cases") }
+            if unversioned == 1 { "this case fails".to_string() } else { format!("these {unversioned} cases fail") }
         );
     }
     if !stale.is_empty() {
@@ -1901,8 +1905,14 @@ echo 'RESULT'
         let accepted: BTreeMap<String, String> = [("a/x".to_string(), "3x why".to_string())].into();
         let (md, pass) = verdict("a", std::slice::from_ref(&f), &accepted, 1);
         assert!(!pass && md.contains("**FAIL** | result changed without a new result number") && md.contains("RESULT_VERSIONS"), "{md}");
+        assert!(md.contains("1 cases compared: 0 dramatically slower or worse, 1 with another result and no new result number"), "{md}");
+        assert!(md.contains("**Why this case fails on its result number.**"), "{md}");
         let notes = annotations(std::slice::from_ref(&f), &BTreeMap::new());
         assert_eq!(notes.len(), 1);
         assert!(notes[0].starts_with("::error title=Result number%3A a/x::result changed"), "{}", notes[0]);
+        // A slowdown on the same case still counts as one, and is not taken for accepted.
+        let both = Finding { fails: vec!["slower".into()], ..f };
+        let (md, pass) = verdict("a", std::slice::from_ref(&both), &BTreeMap::new(), 1);
+        assert!(!pass && md.contains("1 dramatically slower or worse, 1 with another result and no new result number, 0 accepted"), "{md}");
     }
 }

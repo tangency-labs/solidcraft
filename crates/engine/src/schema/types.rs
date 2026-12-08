@@ -42,13 +42,15 @@ pub(crate) const WHITESPACE: [(char, char); 10] = [
 ];
 
 /// [`WHITESPACE`] as the inside of a regex character class.
-pub(crate) fn whitespace_class() -> String {
+#[doc(hidden)]
+pub fn whitespace_class() -> String {
     let u = |c: char| format!("\\u{:04x}", c as u32);
     WHITESPACE.iter().map(|&(a, b)| if a == b { u(a) } else { format!("{}-{}", u(a), u(b)) }).collect()
 }
 
 /// A pattern for text that isn't blank once trimmed: a character outside [`WHITESPACE`].
-pub(crate) fn not_blank_pattern() -> String {
+#[doc(hidden)]
+pub fn not_blank_pattern() -> String {
     format!("[^{}]", whitespace_class())
 }
 
