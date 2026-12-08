@@ -288,6 +288,7 @@ mod tests {
         kernel::{self, DisplayGuide},
     };
     use solidcraft_engine::geom::Vec3Geom as _;
+    use solidcraft_kernel::api::eval::CurveEval as _;
     use solidcraft_kernel::api::record::brep::Frame;
 
     fn frame() -> Frame {
