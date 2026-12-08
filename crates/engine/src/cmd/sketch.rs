@@ -1851,8 +1851,10 @@ fn edit_sketch(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // A worker starts with an empty undo history. Re-entering the open sketch gives Cancel a
     // boundary in that history, while Finish still compares against the model before the edit.
+    // An entry that follows a step has no place in an empty history either, whatever its length
+    // says: the undo limit can have counted it down to nothing.
     let continuing = s.sketch_entry.as_ref().filter(|entry| entry.sketch == id && s.active_sketch == Some(id));
-    if continuing.is_none_or(|entry| entry.undo_len > s.undo.len()) {
+    if continuing.is_none_or(|entry| entry.undo_len > s.undo.len() || (entry.undo_top.is_some() && s.undo.is_empty())) {
         let restore_marker = match (requested, continuing) {
             (Some(crate::schema::sketch::EditMarker::Restore(marker)), _) => Some(marker),
             (Some(crate::schema::sketch::EditMarker::InPlace), _) => None,
@@ -1922,15 +1924,21 @@ fn cancel_sketch(s: &mut Session, p: &Value) -> Result<Value> {
     let id = sketch_store::active(s).ok_or_else(|| bad(cmd, "no sketch is being edited"))?;
     let entry = s.sketch_entry.clone().filter(|entry| entry.sketch == id);
     let current = entry.filter(|entry| {
-        let top = entry.undo_len.checked_sub(1).and_then(|i| s.undo.get(i)).map(|snap| &snap.doc);
-        let same_before = s.undo.len() >= entry.undo_len
-            && match (top, &entry.undo_top) {
-                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
-                (None, None) => true,
-                _ => false,
-            };
+        // The step that was newest when the sketch was opened is at its place, or below it: the
+        // undo limit drops the oldest steps, which moves the rest down (#28318). When the limit
+        // has dropped that step too, a full history made only of this sketch's steps still leads
+        // back. A shorter one without that step is not this entry's: a worker's begins empty.
+        let before = s.undo.get(..entry.undo_len.min(s.undo.len())).unwrap_or_default();
+        let start = match &entry.undo_top {
+            Some(top) => match before.iter().rposition(|snap| std::sync::Arc::ptr_eq(&snap.doc, top)) {
+                Some(i) => Some(i + 1),
+                None => (s.undo.len() >= crate::MAX_UNDO).then_some(0),
+            },
+            None => (entry.undo_len == 0).then_some(0),
+        };
+        let same_before = start.is_some();
         // The step that created the sketch was taken before it was open: its state is the entry's.
-        let since = s.undo.get(entry.undo_len..).unwrap_or_default();
+        let since = start.and_then(|start| s.undo.get(start..)).unwrap_or_default();
         // Drawing commands can run while this model sketch remains active. Restoring
         // the whole entry design would discard their work. Immutable drawing Arcs
         // prove both membership and contents stayed unchanged, without walking their

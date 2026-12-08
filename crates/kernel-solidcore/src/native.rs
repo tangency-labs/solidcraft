@@ -172,7 +172,7 @@ pub fn shared_brep_record(body: &Body) -> Result<std::sync::Arc<solidcore_record
 /// The body in SMLib (see [`Body::smlib`]), as an owned copy.
 pub fn smlib_body(body: &Body) -> Result<solidcraft_smlib::Brep> {
     let _span = solidcraft_profile::span("kernel", "smlib_body");
-    body.smlib()?.try_clone().map_err(|e| KernelError::smlib("SMLib", e))
+    body.smlib()?.try_clone().map_err(|e| crate::smlib_error("SMLib", e))
 }
 
 /// Decode bounded untrusted data. Validate indices before topology extraction.
@@ -216,7 +216,7 @@ pub(crate) fn body_from_smlib_ordered(brep: &solidcraft_smlib::Brep) -> Result<(
     let (record, order) = brep.to_native_ordered().map_err(|e| KernelError::Failed(e.to_string()))?;
     // The faces built fast, or carried from an operand built fast, as the kernel reports them.
     let fast =
-        if crate::rigor::results_may_be_unchecked() { brep.unchecked_faces(&order).map_err(|e| KernelError::smlib("SMLib", e))? } else { Vec::new() };
+        if crate::rigor::results_may_be_unchecked() { brep.unchecked_faces(&order).map_err(|e| crate::smlib_error("SMLib", e))? } else { Vec::new() };
     Ok((Body::from_smlib_record_unchecked(record, fast)?, Some(order)))
 }
 
@@ -239,7 +239,7 @@ pub(crate) fn smlib_body_ordered(body: &Body) -> Result<(solidcraft_smlib::Brep,
     }
     // Keep the operand separate from the export that checks an unexpected copy's numbering:
     // filling in its trims can raise local tolerances.
-    Ok((brep.try_clone().map_err(|e| KernelError::smlib("SMLib", e))?, numbering(record, &brep)))
+    Ok((brep.try_clone().map_err(|e| crate::smlib_error("SMLib", e))?, numbering(record, &brep)))
 }
 
 /// The shared trusted import for an ordinary boolean, with its record numbering.
@@ -266,7 +266,7 @@ fn operand_ordered(
     if complete_record_import(record, &brep) {
         return Ok((brep, Some(solidcraft_smlib::history::Order::default())));
     }
-    let probe = brep.try_clone().map_err(|e| KernelError::smlib("SMLib", e))?;
+    let probe = brep.try_clone().map_err(|e| crate::smlib_error("SMLib", e))?;
     let order = numbering(record, &probe);
     Ok((brep, order))
 }
@@ -313,7 +313,7 @@ pub(crate) fn smlib_record_ordered_with(
     } else {
         solidcraft_smlib::Brep::from_record(record, true)
     }
-    .map_err(|e| KernelError::smlib("SMLib", e))?;
+    .map_err(|e| crate::smlib_error("SMLib", e))?;
     let order = numbering(record, &brep);
     Ok((brep, order))
 }

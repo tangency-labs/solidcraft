@@ -2531,8 +2531,9 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         (Some(session), _) => session,
         (None, Some(doc)) => {
             // Otherwise another build's model is shown view-only while this build evaluates the
-            // design, when the caller asked to be given it. Not when this build kept its own.
-            if let (Some(stale), Some(show)) = (file.stale.as_ref().filter(|_| !kept_current), s.open_stale.take())
+            // design, when the caller asked to be given it. Not when this build kept its own. A
+            // signed file's model likewise: its signature does not cover it, so it is only shown.
+            if let (Some(stale), Some(show)) = (file.stale.as_ref().or(file.shown.as_ref()).filter(|_| !kept_current), s.open_stale.take())
                 && let Some(mut provisional) = Session::provisional_from(doc.clone(), stale)
             {
                 provisional = provisional.located_with(Some(path), checked.chain.clone());
@@ -7672,6 +7673,55 @@ Shape { geometry Box { size 2 2 2 } }",
         steps.finish(&mut stepped).unwrap();
         assert!(!stepped.rechecking());
         assert_eq!(stepped.doc.features.len(), 4, "the body is kept as saved");
+    }
+
+    /// A window opening a signed design shows the model its file keeps at once, view-only
+    /// (its signature does not cover the cache), and evaluates the design from its timeline as
+    /// before: the design's model is this build's, and nothing is kept from the cache.
+    #[test]
+    fn a_signed_design_is_shown_view_only_at_once_while_it_is_evaluated() {
+        use std::io::{Read as _, Write as _};
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": 30})).unwrap();
+        let saved = s.model.saved(&s.doc).unwrap();
+        let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap();
+        // The file as a signed save writes it, as far as opening goes: a provenance entry.
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+        let mut out = std::io::Cursor::new(Vec::new());
+        let mut zip = zip::ZipWriter::new(&mut out);
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).unwrap();
+            let name = entry.name().unwrap().to_string();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).unwrap();
+            zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(&data).unwrap();
+        }
+        zip.start_file("provenance/log.cbor", zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(b"unverified").unwrap();
+        zip.finish().unwrap();
+        let path = dir.path().join("signed.sc");
+        std::fs::write(&path, out.into_inner()).unwrap();
+        let shown = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = shown.clone();
+        let mut opened = Session {
+            open_stale: Some(Box::new(move |provisional: Session| {
+                seen.lock().unwrap().push((provisional.provisional, provisional.model.state().bodies.len()));
+            })),
+            ..Session::default()
+        };
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        assert_eq!(*shown.lock().unwrap(), vec![(true, 1)], "shown view-only at once");
+        assert!(opened.model.recomputed > 0 && !opened.provisional && !opened.rechecking(), "evaluated from its timeline");
+        assert_eq!(volumes(&opened), volumes(&s));
+        // The stepped open shows it too.
+        let mut steps = super::open_steps::OpenSteps::start(&json!({"path": path}), solidcraft_kernel::Validation::default()).unwrap().unwrap();
+        assert!(steps.take_provisional().is_some_and(|p| p.provisional));
+        while steps.step() {}
+        let mut stepped = Session::default();
+        steps.finish(&mut stepped).unwrap();
+        assert!(stepped.model.recomputed > 0 && !stepped.rechecking());
     }
 
     /// The model a design file keeps, computed by another build, as `doc.open` reads it: the
