@@ -22,5 +22,65 @@
     "gear.window.suggest_open": "Vorschlagen…",
     "gear.window.suggest": "Vorschlagen",
     "gear.window.coupon": "Testcoupon drucken"
+  },
+  "ar": {
+    "gear.window.mesh_checking": "جارٍ التحقق من التعشيق…",
+    "gear.window.mesh_ok": "✓ تتعشّق",
+    "gear.window.mesh_interferes": "✕ تتداخل",
+    "gear.window.mesh_no_contact": "⚠ لا تلامس",
+    "gear.window.copy_sheet": "نسخ ورقة التصميم",
+    "gear.window.profile_dxf": "مقطع جانبي بصيغة DXF:",
+    "gear.window.group_wrapped": "سلسلة وسير",
+    "gear.window.suggest_open": "اقتراح…",
+    "gear.window.suggest": "اقتراح",
+    "gear.window.coupon": "طباعة قطعة اختبار"
+  },
+  "he": {
+    "gear.window.mesh_checking": "בודק את השילוב…",
+    "gear.window.mesh_ok": "✓ משתלבים",
+    "gear.window.mesh_interferes": "✕ חודרים זה לזה",
+    "gear.window.mesh_no_contact": "⚠ אין מגע",
+    "gear.window.copy_sheet": "העתקת גיליון התכן",
+    "gear.window.profile_dxf": "פרופיל כ־DXF:",
+    "gear.window.group_wrapped": "שרשרת ורצועה",
+    "gear.window.suggest_open": "הצעה…",
+    "gear.window.suggest": "הצעה",
+    "gear.window.coupon": "הדפסת דגם בדיקה"
+  },
+  "ja": {
+    "gear.window.mesh_checking": "かみ合いを確認中…",
+    "gear.window.mesh_ok": "✓ かみ合っています",
+    "gear.window.mesh_interferes": "✕ 干渉しています",
+    "gear.window.mesh_no_contact": "⚠ 接触していません",
+    "gear.window.copy_sheet": "設計シートをコピー",
+    "gear.window.profile_dxf": "歯形 DXF:",
+    "gear.window.group_wrapped": "チェーンとベルト",
+    "gear.window.suggest_open": "提案…",
+    "gear.window.suggest": "提案",
+    "gear.window.coupon": "テストピースを印刷"
+  },
+  "vi": {
+    "gear.window.mesh_checking": "đang kiểm tra ăn khớp…",
+    "gear.window.mesh_ok": "✓ Ăn khớp",
+    "gear.window.mesh_interferes": "✕ Bị chèn",
+    "gear.window.mesh_no_contact": "⚠ Không tiếp xúc",
+    "gear.window.copy_sheet": "Sao chép bảng thiết kế",
+    "gear.window.profile_dxf": "Biên dạng DXF:",
+    "gear.window.group_wrapped": "Xích và đai",
+    "gear.window.suggest_open": "Gợi ý…",
+    "gear.window.suggest": "Gợi ý",
+    "gear.window.coupon": "In mẫu thử"
+  },
+  "zh": {
+    "gear.window.mesh_checking": "正在检查啮合…",
+    "gear.window.mesh_ok": "✓ 啮合正常",
+    "gear.window.mesh_interferes": "✕ 干涉",
+    "gear.window.mesh_no_contact": "⚠ 无接触",
+    "gear.window.copy_sheet": "复制设计表",
+    "gear.window.profile_dxf": "齿廓 DXF：",
+    "gear.window.group_wrapped": "链条与皮带",
+    "gear.window.suggest_open": "建议…",
+    "gear.window.suggest": "建议",
+    "gear.window.coupon": "打印测试样件"
   }
 }
