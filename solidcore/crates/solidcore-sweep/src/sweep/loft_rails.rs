@@ -49,9 +49,7 @@
 //! terminates by construction: each round adds a station, and past the caller's
 //! [`RailLoftOptions::max_wires`] the loft is refused, naming the bound reached, the tolerance
 //! asked and the stations used ([`crate::error::sweep::SweepFailure::RailPastStationCap`]). No
-//! tolerance is loosened and no uncertified loft is returned. With three or more rails,
-//! a nonfinite bound, or less than ten percent improvement after doubling the intervals,
-//! refuses with the same failure before building a larger skin. A span's rail ends are found on
+//! tolerance is loosened and no uncertified loft is returned. A span's rail ends are found on
 //! the skin's surfaces by projection (not trusted: the bound holds for any correspondence), and
 //! the span is bounded on the surface both lie nearest at once (a rail along an edge between two
 //! faces lies on both).
@@ -1767,8 +1765,7 @@ impl Birail<'_> {
 /// # Errors
 ///
 /// [`crate::error::sweep::SweepFailure::RailPastStationCap`] past the wire cap; those of
-/// `station`, the skin and the bound. Three or more rails also refuse with that failure
-/// on a nonfinite bound or stagnation after doubling the intervals.
+/// `station`, the skin and the bound.
 fn skin_and_certify(
     k: &mut Kernel,
     mut wires: Vec<Wire>,
@@ -1782,7 +1779,6 @@ fn skin_and_certify(
     let mut pending: Vec<(usize, f64)> = (0..spans).map(|i| (i, 0.5)).collect();
     // the largest bound the last skin proved (none before the first)
     let mut reached = f64::INFINITY;
-    let mut previous: Option<(usize, f64)> = None;
     loop {
         if wires.len() + pending.len() > opts.max_wires {
             return Err(crate::error::Failure::new(
@@ -1821,29 +1817,6 @@ fn skin_and_certify(
                 bounds,
             });
         }
-        // Doubling all intervals must buy a meaningful reduction of the certificate.
-        // Ten percent is deliberately modest: even first-order convergence should
-        // halve its error. A stalled bound or a nonfinite enclosure is no reason
-        // to construct an exponentially larger skin. Successful certificates above
-        // keep exactly the same construction and result.
-        if rails.len() >= 3
-            && (!reached.is_finite()
-                || previous.is_some_and(|(count, bound)| {
-                    wires.len() >= count.saturating_mul(2).saturating_sub(1)
-                        && reached >= 0.9 * bound
-                }))
-        {
-            return Err(crate::error::Failure::new(
-                OP,
-                crate::error::sweep::SweepFailure::RailPastStationCap {
-                    asked: tolerance,
-                    reached,
-                    wires: wires.len(),
-                },
-            )
-            .into_error());
-        }
-        previous = Some((wires.len(), reached));
         for j in failing {
             let (Some(a), Some(b)) = (wires.get(j), wires.get(j + 1)) else {
                 continue;
