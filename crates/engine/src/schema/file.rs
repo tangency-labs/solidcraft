@@ -1276,7 +1276,8 @@ pub struct OpenParams {
     #[serde(default)]
     pub origin: Option<bool>,
     /// For a design: saving to its own file is refused (`file.save_as` keeps the changes
-    /// elsewhere). Default: false.
+    /// elsewhere); `read_only: true` sets a clean already-open tab read-only when reused, or opens
+    /// a separate tab if it has unsaved edits. Default: false.
     #[serde(default)]
     pub read_only: Option<bool>,
     /// For a design saved without the bodies of its linked designs (`file.save`'s
