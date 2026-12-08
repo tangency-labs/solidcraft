@@ -18542,12 +18542,25 @@ fn round_on_curved_slab_at_step_tolerance_fits_its_end_faces() {
     let top_r = 937.499_999_999_561_9_f64;
     let bot_c = [0.0_f64, 39.101_035_000_369_33, 968.592_821_000_038];
     let bot_r = 980.186_009_002_999_3_f64;
-    let pt_on =
-        |c: [f64; 3], r: f64, theta: f64| [0.0, c[1] + r * theta.cos(), c[2] - r * theta.sin()];
-    let top_a0 = (-34.645_906_294_674_04 + top_c[2]).atan2(-11.589_660_000_148_271 - top_c[1]);
-    let top_a1 = (-33.105_473_577_218_29 + top_c[2]).atan2(115.789_469_007_848_33 - top_c[1]);
-    let bot_a0 = (8.588_583_007_648_465 + bot_c[2]).atan2(115.789_468_983_561_5 - bot_c[1]);
-    let bot_a1 = (10.281_566_082_190_92 + bot_c[2]).atan2(-11.589_659_999_980_2 - bot_c[1]);
+    let pt_on = |c: [f64; 3], r: f64, theta: f64| {
+        [0.0, c[1] + r * det::cos(theta), c[2] - r * det::sin(theta)]
+    };
+    let top_a0 = det::atan2(
+        -34.645_906_294_674_04 + top_c[2],
+        -11.589_660_000_148_271 - top_c[1],
+    );
+    let top_a1 = det::atan2(
+        -33.105_473_577_218_29 + top_c[2],
+        115.789_469_007_848_33 - top_c[1],
+    );
+    let bot_a0 = det::atan2(
+        8.588_583_007_648_465 + bot_c[2],
+        115.789_468_983_561_5 - bot_c[1],
+    );
+    let bot_a1 = det::atan2(
+        10.281_566_082_190_92 + bot_c[2],
+        -11.589_659_999_980_2 - bot_c[1],
+    );
     let p_tl = pt_on(top_c, top_r, top_a0);
     let p_tr = pt_on(top_c, top_r, top_a1);
     let p_br = pt_on(bot_c, bot_r, bot_a0);
@@ -18593,6 +18606,10 @@ fn round_on_curved_slab_at_step_tolerance_fits_its_end_faces() {
             let (mut rec, _) = body.to_record().unwrap();
             let mut near_verts = Vec::new();
             let mut far_verts = Vec::new();
+            // Match the sub-nanometre STEP x-drift on the two vertical edges of the +X face:
+            // Δx = 1.0e-10 mm (near) and 1.4e-10 mm (far) yield tangent stub lengths
+            // Δz ≈ sqrt(2 * r * Δx) in (4e-5, 5e-5] for r = 9.4..14.0 mm — strictly above
+            // approx_tol (4e-5) yet within the curve classifier's boundary xsect_tol_3d (5e-5).
             for (idx, v) in rec.vertices.iter_mut().enumerate() {
                 if (v.point[0] - 16.5).abs() < 1e-4 {
                     if v.point[1] < 0.0 {
