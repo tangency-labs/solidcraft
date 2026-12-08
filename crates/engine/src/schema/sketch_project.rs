@@ -433,6 +433,39 @@ pub struct ProjectToSurfaceParams {
     /// left out.
     #[serde(default)]
     pub body: Option<String>,
+    /// Which normal the curves are projected along: `sketch` (default), the active sketch's;
+    /// `curve`, that of the sketch each curve is drawn in.
+    #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "SurfaceDirectionParam")]
+    pub direction: Option<SurfaceDirectionParam>,
+}
+
+/// `sketch.project_to_surface`'s `direction`: `sketch` or `curve`, any case.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SurfaceDirectionParam(pub Value);
+
+impl<'de> Deserialize<'de> for SurfaceDirectionParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        if matches!(&v, Value::String(d) if d.eq_ignore_ascii_case("sketch") || d.eq_ignore_ascii_case("curve")) {
+            Ok(SurfaceDirectionParam(v))
+        } else {
+            Err(D::Error::custom(whole("`direction` must be sketch or curve")))
+        }
+    }
+}
+
+impl JsonSchema for SurfaceDirectionParam {
+    fn schema_name() -> Cow<'static, str> {
+        "SurfaceDirectionParam".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "sketch (any case, the default): along the active sketch's normal; curve: along the normal of the sketch each curve is drawn in.",
+            "type": "string",
+            "pattern": "^([sS][kK][eE][tT][cC][hH]|[cC][uU][rR][vV][eE])$"
+        })
+    }
 }
 
 fn surface_required(schema: &mut Schema) {
@@ -829,7 +862,3 @@ pub struct AutoProjectResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "sketch_project_tests.rs"]
-mod tests;

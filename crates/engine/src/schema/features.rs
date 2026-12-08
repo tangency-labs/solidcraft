@@ -13,6 +13,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
 use super::check::whole;
+use super::component::{MirrorAsSchema, MirrorComponentsResult, MirrorSymmetrySchema, mirror_as, mirror_symmetry};
 use super::config::NameList;
 use super::motion::require;
 use super::types::{
@@ -282,6 +283,10 @@ pub struct ExtrudeParams {
     /// With `thin` and `side: two_sides`: the thickness outside.
     #[serde(default)]
     pub thickness2: Option<LengthExpr>,
+    /// With `thin`. Default true: the wall's offsets of one spline or ellipse on one side are one
+    /// face. False: a face per fitted piece, as thin extrudes saved before it keep.
+    #[serde(default)]
+    pub whole_curves: Option<bool>,
 }
 
 /// Revolve sketch profiles (or a planar body face) about an axis into a solid.
@@ -316,6 +321,11 @@ pub struct RevolveParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub join_profile_arcs: Option<bool>,
+    /// Turn the pieces of one spline or ellipse as one face. Default: `join_profile_arcs`. Set
+    /// false to keep the face per span of Revolve features saved before it.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub join_profile_curves: Option<bool>,
     /// Turn until this face, vertex or point (To Object). Takes the place of `angle`, `angle2`
     /// and `direction`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -675,6 +685,13 @@ pub struct PipeParams {
     /// How the pipe combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
+    /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
+    /// of the component it started.
+    #[serde(default)]
+    pub new_component: Option<bool>,
+    /// With `new_component`: the component's name. Default: `Component1`, `Component2`…
+    #[serde(default)]
+    pub component_name: Option<String>,
     /// The bodies a join, cut or intersect works on; given, they win over `participants`.
     /// Default: `participants`, else every body in the active component (an intersect removes
     /// those the pipe doesn't meet), or for a cut or intersect where it has none, every body.
@@ -764,6 +781,11 @@ pub struct SweepParams {
     /// What a join makes of pieces that share no face. Default: separate.
     #[serde(default)]
     pub touching: Option<TouchingParam>,
+    /// Default true: each run of spans of one spline or ellipse, and of lines in one straight
+    /// line, is one wall, as solid.extrude's walls are. False: a wall per segment, as sweeps
+    /// saved before it keep.
+    #[serde(default)]
+    pub whole_curves: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -814,6 +836,11 @@ pub struct SurfaceSweepParams {
     /// true. False makes a solid of it, as features saved before it keep.
     #[serde(default)]
     pub stays_surface: Option<bool>,
+    /// Default true: each run of spans of one spline or ellipse is one wall, as surface.extrude's
+    /// are (not with a twist, an end scale, rails or an orientation direction). False: a wall per
+    /// span, as surface sweeps saved before it keep.
+    #[serde(default)]
+    pub whole_curves: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -1120,8 +1147,10 @@ pub struct PlaneAtAngleParams {
 }
 
 /// Copy features or bodies across a plane: the features replayed mirrored, or the bodies copied
-/// mirrored, each copy a body of its own unless `combine` joins it to its original. Give
-/// `features` or `bodies`: a call with neither is the handler's to refuse, with its message.
+/// mirrored, each copy a body of its own unless `combine` joins it to its original. Or place
+/// whole components again as their mirror image (`components`, as `component.mirror` does). Give
+/// `features`, `bodies` or `components`: a call with none is the handler's to refuse, with its
+/// message.
 /// Whether each name exists is the handler's to check.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -1138,6 +1167,24 @@ pub struct MirrorParams {
     /// Omit to resolve placements from `bodies` names.
     #[serde(default)]
     pub placements: Option<Vec<Vec<u64>>>,
+    /// Whole components to mirror: occurrence or component names or ids, each as text (an id as
+    /// `"17"`). Not with `features`, `bodies` or what only those take. The plane is then read in the active component's frame.
+    #[serde(default)]
+    pub components: Option<StringList>,
+    /// With `components`: `instance` (the same part, the default) or `opposite_hand` (a new
+    /// `<name> (mirror)` part). See `component.mirror`.
+    #[serde(default, rename = "as", deserialize_with = "mirror_as", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "MirrorAsSchema")]
+    pub as_: Option<crate::cmd::MirrorAs>,
+    /// With `components`: the part's own mid-plane the placement reflects it in: auto (the
+    /// default), X, Y or Z.
+    #[serde(default, deserialize_with = "mirror_symmetry", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "MirrorSymmetrySchema")]
+    pub symmetry: Option<Option<usize>>,
+    /// With `components`: keep each mirrored occurrence at the mirror image of its source.
+    /// Default: true.
+    #[serde(default)]
+    pub follow: Option<bool>,
     /// The plane to mirror across. A picked planar face, construction plane or an explicit
     /// plane's origin given as length expressions is followed on rebuild.
     pub plane: PlaneOrFace,
@@ -1318,7 +1365,9 @@ pub struct ChamferParams {
     /// The edges to bevel: a point on each, or `{body, index}`.
     pub edges: EdgeRefs,
     /// How far the bevel cuts back from the edge: along both faces, or along the first face when
-    /// `distance2` or `angle` is given.
+    /// `distance2` or `angle` is given. On the rim of a hole or a shaft that a modelled thread
+    /// crosses (no `distance2` or `angle`), the bevel cuts the whole rim, and the distance runs
+    /// from the circle of the thread's crests (the hole or the shaft as the thread left it).
     pub distance: LengthExpr,
     /// How far the bevel cuts back along the second face. Not with `angle`.
     #[serde(default)]
@@ -2533,6 +2582,16 @@ pub struct ThreadFeatureResult {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// What `solid.mirror` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum MirrorResult {
+    /// With `features` or `bodies`: the Mirror feature.
+    Feature(Box<FeatureResult>),
+    /// With `components`: the mirrored occurrences.
+    Components(MirrorComponentsResult),
 }
 
 /// What a feature command returns.

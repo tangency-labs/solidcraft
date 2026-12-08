@@ -26,7 +26,7 @@ crates/kernel-solidcore/src/offset.rs
 crates/kernel-solidcore/src/offset_backend.rs
 crates/kernel-solidcore/src/polybool.rs
 crates/kernel-solidcore/src/polyhedron.rs
-crates/kernel-solidcore/src/route/threads.rs
+crates/kernel/src/threads.rs
 crates/kernel-solidcore/src/sew.rs
 crates/kernel-solidcore/src/splitface.rs
 crates/kernel-solidcore/src/surface_extend.rs

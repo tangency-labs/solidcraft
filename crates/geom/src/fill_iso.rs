@@ -601,7 +601,7 @@ fn on_side(side: &[SidePiece], g: f64) -> Option<(usize, f64)> {
 struct Patch {
     spaces: [Space; 2],
     net: Vec<Vec3>,
-    basis: solidcraft_kernel_services::form_fill::TensorBasis,
+    basis: cad_nurbs::form_fill::basis::TensorBasis,
     rational: bool,
     /// The patch collapses along `u = 0` (a three-sided patch).
     pole: bool,
@@ -638,11 +638,14 @@ impl Patch {
         self.basis.row([u, v], [du, dv], left).map_err(|e| SplineError::Invalid(e.to_string()))
     }
     fn eval(&self, u: f64, v: f64, du: usize, dv: usize) -> SplineResult<Vec3> {
-        self.basis.apply(&self.net, &self.row(u, v, du, dv)?).map_err(|e| SplineError::Invalid(e.to_string()))
+        self.basis
+            .apply(&self.net, &self.row(u, v, du, dv)?, |p| [p.x, p.y, p.z])
+            .map(|[x, y, z]| Vec3::new(x, y, z))
+            .map_err(|e| SplineError::Invalid(e.to_string()))
     }
 
     fn normal(&self, u: f64, v: f64) -> Option<Vec3> {
-        self.basis.normal(&self.net, [u, v])
+        self.basis.normal(&self.net, [u, v], |p| [p.x, p.y, p.z]).map(|[x, y, z]| Vec3::new(x, y, z))
     }
     fn surface(&self) -> SplineResult<NurbsSurface> {
         let [cu, cv] = self.counts();
@@ -1144,19 +1147,16 @@ impl Quilt {
 fn coons(spaces: [Space; 2], c0: &[HPoint], c1: &[HPoint], d0: &[HPoint], d1: &[HPoint], pole: bool) -> SplineResult<Patch> {
     let sides = [c0, c1, d0, d1].map(|row| row.iter().map(|p| [p.x, p.y, p.z, p.w]).collect::<Vec<_>>());
     let [c0, c1, d0, d1] = &sides;
-    let net = solidcraft_kernel_services::form_fill::coons(
-        [spaces[0].degree(), spaces[1].degree()],
-        [spaces[0].knots(), spaces[1].knots()],
-        [c0, c1, d0, d1],
-    )
-    .map_err(|e| SplineError::Unsupported(e.to_string()))?;
-    let basis = solidcraft_kernel_services::form_fill::TensorBasis::new(
+    let net = cad_nurbs::form_fill::coons([spaces[0].degree(), spaces[1].degree()], [spaces[0].knots(), spaces[1].knots()], [c0, c1, d0, d1])
+        .map_err(|e| SplineError::Unsupported(e.to_string()))?;
+    let basis = cad_nurbs::form_fill::basis::TensorBasis::new(
         [spaces[0].degree(), spaces[1].degree()],
         [spaces[0].knots().to_vec(), spaces[1].knots().to_vec()],
         net.weights,
     )
     .map_err(|e| SplineError::Invalid(e.to_string()))?;
-    Ok(Patch { spaces, net: net.points, basis, rational: net.rational, pole })
+    let points = net.points.into_iter().map(|[x, y, z]| Vec3::new(x, y, z)).collect();
+    Ok(Patch { spaces, net: points, basis, rational: net.rational, pole })
 }
 /// One condition row: `Σ along·P = value` over its terms' control points, and its weight.
 #[derive(Clone)]
@@ -1677,7 +1677,8 @@ fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec) -> SplineResult
     // smaller than the requested guide accuracy, including on large parts or at
     // tighter tolerances; refining the same biased problem cannot fix that bias.
     let controls = quilt.patches.iter().flat_map(|patch| patch.net.iter().copied());
-    let regularization = solidcraft_kernel_services::form_fill::guide_regularization(controls, spec.points, spec.tol);
+    let regularization =
+        cad_nurbs::form_fill::guide_regularization(controls.map(|p| [p.x, p.y, p.z]), spec.points.iter().map(|p| [p.x, p.y, p.z]), spec.tol);
     for round in 0..rounds {
         let mut rows: Vec<Row> = smooth.clone();
         for s in stations {

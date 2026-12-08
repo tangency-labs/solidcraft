@@ -1106,7 +1106,7 @@ impl<'a> Builder<'a> {
 
     /// `b`'s exact shape written as body `name` under `prefix`, once the writer takes it
     /// ([`Writes::admit`]).
-    fn brep(&mut self, b: &ExportBody, prefix: &str, name: &str) -> Result<solidcore_cadir::Written, String> {
+    fn brep(&mut self, b: &ExportBody, prefix: &str, name: &str) -> Result<crate::cadir::Written, String> {
         let record = b.record.as_ref().map_err(Clone::clone)?;
         let tolerance = record.tolerance;
         if let Some(admit) = self.writes.admit {
@@ -1218,16 +1218,7 @@ impl<'a> Builder<'a> {
     }
 }
 
-/// `record` appended to `model` as one body named `name`, its ids `<id_prefix>:<kind>#<key>`
-/// (`solidcore-cadir`'s writer). A record CADIR cannot hold is refused with solidcore's words.
-pub(crate) fn write_body(
-    model: &mut cadmpeg_ir::document::Model,
-    record: &solidcraft_kernel::api::record::brep::Brep,
-    id_prefix: &str,
-    name: Option<&str>,
-) -> Result<solidcore_cadir::Written, String> {
-    solidcore_cadir::write_body(model, record, id_prefix, name).map_err(|e| e.to_string())
-}
+pub(crate) use crate::cadir::write_body;
 
 /// `ir` without the pcurves of faces on planes: a writer that makes them from the edges takes no
 /// other ([`Writes::planar_pcurves`]).
@@ -1320,7 +1311,9 @@ fn with_stated_pcurves(ir: &mut CadIr) {
     }
 }
 
+// Their models come from export_tests, which needs exact shapes (the `cadir` feature).
 #[cfg(test)]
+#[cfg(feature = "cadir")]
 mod tests {
     use super::*;
     use crate::export_tests::flat;
