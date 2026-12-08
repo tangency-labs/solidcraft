@@ -340,8 +340,9 @@ pub struct Boundary {
     pub order: crate::Continuity,
 }
 
-/// A fillet radius along an edge: a clamped B-spline of the position along it (0 at one end, 1
-/// at the other), given by its degree, knots and control radii. The radius is a smooth curve
+/// A fillet radius along an edge, or a chain of edges (`HeldKernel::fillet_variable`): a clamped
+/// B-spline of the position along it (0 at the end the round starts from, 1 at the other), given
+/// by its degree, knots and control radii. The radius is a smooth curve
 /// shaped by its control radii, each pulling it toward itself near its Greville position.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RadiusSpline {
@@ -484,18 +485,6 @@ impl RadiusSpline {
             return Err(crate::KernelError::Invalid("the radius must stay positive along the edge".into()));
         }
         Ok(())
-    }
-}
-
-impl From<&RadiusSpline> for crate::RadiusLaw {
-    fn from(s: &RadiusSpline) -> Self {
-        crate::RadiusLaw { degree: s.degree, knots: s.knots.clone(), radii: s.radii.clone() }
-    }
-}
-
-impl From<crate::RadiusLaw> for RadiusSpline {
-    fn from(l: crate::RadiusLaw) -> Self {
-        RadiusSpline { degree: l.degree, knots: l.knots, radii: l.radii }
     }
 }
 

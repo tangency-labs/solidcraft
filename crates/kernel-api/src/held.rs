@@ -244,24 +244,6 @@ pub enum Validity {
     Invalid(String),
 }
 
-/// A fillet radius along an edge, or a chain of edges ([`HeldKernel::fillet_variable`]): a
-/// clamped B-spline of the position along it (0 at the end the round starts from, 1 at the
-/// other), given by its degree, knots and control radii.
-#[derive(Clone, Debug, PartialEq)]
-pub struct RadiusLaw {
-    pub degree: usize,
-    pub knots: Vec<f64>,
-    pub radii: Vec<f64>,
-}
-
-/// The radius law a tapered round takes on one edge where the constant radius has no room
-/// ([`HeldKernel::fillet_tapered`]): `law` from the edge's end nearest `start`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct EdgeTaper {
-    pub start: crate::Vec3,
-    pub law: RadiusLaw,
-}
-
 /// How a morph carries a body from one surface onto another ([`HeldKernel::morph`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct HeldMorph {
@@ -670,7 +652,7 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _body: &dyn HeldBody,
         _edge_at: crate::Vec3,
         _start: crate::Vec3,
-        _law: &RadiusLaw,
+        _law: &crate::op_values::RadiusSpline,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
@@ -683,7 +665,7 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _body: &dyn HeldBody,
         _edges: &[crate::Vec3],
         _start: crate::Vec3,
-        _law: &RadiusLaw,
+        _law: &crate::op_values::RadiusSpline,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
@@ -698,7 +680,7 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _body: &dyn HeldBody,
         _edges: &[crate::Vec3],
         _radius: f64,
-    ) -> Option<Result<(std::sync::Arc<dyn HeldBody>, Vec<Option<EdgeTaper>>), BackendError>> {
+    ) -> Option<Result<(std::sync::Arc<dyn HeldBody>, Vec<Option<crate::op_values::Taper>>), BackendError>> {
         None
     }
 
