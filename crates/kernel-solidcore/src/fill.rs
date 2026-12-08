@@ -1857,6 +1857,63 @@ mod tests {
         let e = super::patch_edges_across(&[&first, &second], &far, &spec).unwrap_err();
         assert!(e.to_string().contains("no edge at [5, 1, 5]"), "{e}");
     }
+
+    /// Walls hanging 10 below a closed loop of four cubic arcs, each about a quarter of a circle
+    /// of radius 10 centred at (±10, ±10): the region between four circles that touch, its
+    /// corners cusps at (±10, 0) and (0, ±10), where two arcs meet tangent to each other and the
+    /// loop turns back. Every control point is lifted to the saddle `z = lift·(x² − y²)`, so the
+    /// cusps are at heights ±100·lift and two arcs meeting at one share their tangent there (the
+    /// control points next to a cusp lie on one line through it). Returns the walls and a point
+    /// on each arc.
+    fn cusp_loop(lift: f64) -> (Body, Vec<Vec3>) {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        // a cubic Bézier quarter arc's handle, as a share of the radius: 4/3·(√2 − 1)
+        let k = 4.0 / 3.0 * (std::f64::consts::SQRT_2 - 1.0);
+        let r = 10.0;
+        let lifted = |p: Vec2| [p.x, p.y, lift * (p.x * p.x - p.y * p.y)];
+        let arc = |centre: Vec2, from: f64| {
+            let to = from + FRAC_PI_2;
+            let tangent = |a: f64| Vec2::new(-a.sin(), a.cos());
+            let (p0, p3) = (centre + Vec2::from_angle(from) * r, centre + Vec2::from_angle(to) * r);
+            let points = [p0, p0 + tangent(from) * (k * r), p3 - tangent(to) * (k * r), p3].map(lifted).to_vec();
+            (v3(lifted(p0)), b::Curve::Spline { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], points })
+        };
+        let arcs = [
+            arc(Vec2::new(10.0, 10.0), PI),
+            arc(Vec2::new(10.0, -10.0), FRAC_PI_2),
+            arc(Vec2::new(-10.0, -10.0), 0.0),
+            arc(Vec2::new(-10.0, 10.0), 1.5 * PI),
+        ];
+        let corners: Vec<Vec3> = arcs.iter().map(|a| a.0).collect();
+        let top: Vec<b::Curve> = arcs.into_iter().map(|a| a.1).collect();
+        let rim = top.iter().map(|c| ExactCurve::read(c).unwrap().point(0.5).unwrap()).collect();
+        (walls(&corners, &top, Vec3::new(0.0, 0.0, -10.0)), rim)
+    }
+
+    /// A loop whose edges meet tangent to each other and turn back (cusps) and that lies in no
+    /// plane (#27709): every four-sided patch on it has its u and v directions parallel at those
+    /// corners, which the kernel's check refuses (`SmSurface::Test #1 Bad Surf FlatCorner`), so
+    /// the patch failed only at the next Stitch. It is refused when it is built, naming a cusp,
+    /// both as a plain patch and through a point. The same loop in the plane z = 0 is still that
+    /// plane, which stitches to the walls.
+    #[test]
+    fn a_loop_out_of_plane_whose_edges_meet_tangent_is_refused_at_a_corner() {
+        let (walls, rim) = cusp_loop(0.02);
+        // the cusps, at heights ±100 · 0.02
+        let cusps = ["(10.000, 0.000, 2.000)", "(-10.000, 0.000, 2.000)", "(0.000, 10.000, -2.000)", "(0.000, -10.000, -2.000)"];
+        let through_middle = super::PatchSpec { points: vec![Vec3::ZERO], ..super::PatchSpec::default() };
+        for (name, made) in [("plain", patch_edges(&walls, &rim)), ("through a point", super::patch_edges_with(&walls, &rim, &through_middle))] {
+            let e = made.unwrap_err();
+            let m = e.to_string();
+            assert!(matches!(e, crate::KernelError::Invalid(_)), "{name}: {e:?}");
+            assert!(m.contains("meet tangent to each other at"), "{name}: {m}");
+            assert!(cusps.iter().any(|c| m.contains(c)), "{name}: the corner named is a cusp: {m}");
+        }
+        let (walls, rim) = cusp_loop(0.0);
+        let lid = patch_edges(&walls, &rim).unwrap();
+        assert!(matches!(first_surface(&lid), b::Surface::Plane { .. }), "the loop's plane");
+        assert!(stitch(&[&walls, &lid], 0.0).is_ok());
+    }
 }
 
 #[cfg(test)]
