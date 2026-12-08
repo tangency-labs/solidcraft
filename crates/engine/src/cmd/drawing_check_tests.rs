@@ -487,6 +487,15 @@ fn each_status_gives_its_kind() {
     let finding = view_finding(7, &failed).unwrap();
     assert_eq!((finding.kind, finding.why.as_str(), finding.object), (FindingKind::Failed, "too many lines", object_of(CheckedKind::View, 9)));
     assert!(view_finding(7, &ViewState { view: 9, status: ViewStatus::Drawn, stats: None, why: None, label: None, hatches: Vec::new() }).is_none());
+    // A table the sheet leaves out is a finding with its reason; one drawn with a remark is none.
+    let table = |drawn, failed, why: &str| TableState { table: 4, drawn, failed, why: Some(why.into()) };
+    for left_out in [table(false, true, "its parts list is gone"), table(false, false, "too many records")] {
+        let finding = table_finding(7, &left_out).unwrap();
+        assert_eq!((finding.kind, finding.object, finding.sheet), (FindingKind::Failed, object_of(CheckedKind::Table, 4), ids::encode(7)));
+        assert_eq!(Some(finding.why), left_out.why);
+    }
+    assert!(table_finding(7, &table(true, false, "two rows are hidden")).is_none());
+    assert!(!table_finding(7, &TableState { table: 4, drawn: false, failed: true, why: None }).unwrap().why.is_empty());
 }
 
 /// A note on the chamfer's edge is lost with it; a note on the sheet reads no model.
@@ -1186,7 +1195,7 @@ fn a_note_on_an_exploded_view_is_checked_as_any_views_and_covers_its_feature() {
 #[test]
 fn automatic_mark_findings_name_the_view_and_check_accepted_geometry() {
     use crate::drawing_scene::{AnnotationFailure, SheetObject};
-    use solidcore_record::Seg2;
+    use cad_values::Seg2;
     use solidcraft_geom::paper::Group;
 
     let (mut s, _) = plate();

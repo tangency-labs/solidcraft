@@ -22,8 +22,10 @@
 //! is a feature only where its inset collapses and it meets the faces it stands on at creases
 //! (a dome, a sphere's cap on a face, inset by its radius or more): its offset has no surface
 //! at all, so the offset of the body is the offset of the body without it. One is taken off
-//! only where the room test finds no cavity in it ([`shell_wall_room`] shows no witness: the
-//! room test proves a cavity, it does not prove there is none), and the whole result stands
+//! only where the room test finds no cavity in it ([`feature_wall_room`] shows no witness: the
+//! room test proves a cavity, it does not prove there is none; it asks for a thousandth of the
+//! wall beyond it, so a feature a few micrometres wider than two walls is still one the wall
+//! fills, where a shell keeps a cavity from 1e-4 on), and the whole result stands
 //! only if every step builds; otherwise the caller's refusal stands. The features with a face
 //! whose inset collapses come off together, first, before one shell of what is left
 //! (solidcore#3353).
@@ -45,7 +47,7 @@ use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
 use crate::offset::offset_executive::consumed::{beyond_shoulder, plane, within_width};
 use crate::offset::offset_executive::p2::{inset_face_collapses, shell_brep_simple, ShellOptions};
-use crate::offset::wall_room::{shell_wall_room, WallRoom};
+use crate::offset::wall_room::{feature_wall_room, WallRoom};
 use crate::primitive::api_primitives::create_sphere;
 use crate::query::distance_bound::face_distance_lower_bound;
 use crate::surface::surface::SurfaceKind;
@@ -433,8 +435,8 @@ fn take_off(k: &mut Kernel, b: &Brep, faces: &[FaceId], wall: f64) -> Result<Opt
     feature.refresh_cached_topology();
     remove_cap_rims(k, b, &mut base, faces)?;
     // a feature with room for a cavity is not one the wall fills
-    Ok(match shell_wall_room(k, &mut feature, &[], wall)? {
-        WallRoom::NotShown => Some((base, feature)),
+    Ok(match feature_wall_room(k, &mut feature, &[], wall)? {
+        WallRoom::NotShown { .. } => Some((base, feature)),
         _ => None,
     })
 }
