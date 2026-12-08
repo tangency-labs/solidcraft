@@ -2,12 +2,17 @@
 //! import's report carries no run ([`ImportChecks::default`]): nothing to check, nothing found,
 //! nothing healed. The tests' runs (an ended run with what it found, a run its caller ends) are
 //! kept as a kernel keeps them, so a window's handling of a run reads the same in this build.
+//! Reading a STEP file is refused: only a kernel makes its bodies.
+// The refused reads answer without reading their arguments.
+#![allow(unused_variables)]
 
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use solidcraft_kernel_api::import::{ImportCheckProgress, ImportCheckRun, ImportIssue};
 
-use crate::Body;
+use crate::{Body, KernelError, Result, StepImport};
+
+use super::NO_KERNEL;
 
 /// The bodies of an import whose parts were healed, over the stub's body.
 pub type ImportHeals = solidcraft_kernel_api::import::ImportHeals<Body>;
@@ -180,4 +185,49 @@ impl ImportChecks {
             g = run.done.wait(g).unwrap_or_else(PoisonError::into_inner);
         }
     }
+}
+
+/// The stub's refusal of a STEP read.
+fn unread<T>(what: &str) -> Result<T> {
+    Err(KernelError::Failed(format!("{what}: {NO_KERNEL}")))
+}
+
+/// A STEP file's bodies, product tree and warnings: refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn step_import(text: &str) -> Result<StepImport> {
+    unread("STEP import")
+}
+
+/// [`step_import`] without the check of its parts: refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn step_import_unchecked(text: &str) -> Result<StepImport> {
+    unread("STEP import")
+}
+
+/// [`step_import`], shared: refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn step_import_shared(text: &str) -> Result<Arc<StepImport>> {
+    unread("STEP import")
+}
+
+/// [`step_import_shared`] of one body (`body_index`) or all: refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn step_import_selection_shared(text: &str, body_index: Option<usize>) -> Result<Arc<StepImport>> {
+    unread("STEP import")
+}
+
+/// [`step_import_shared`] on `workers` threads: refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn step_import_shared_with_workers(text: &str, workers: usize) -> Result<Arc<StepImport>> {
+    unread("STEP import")
 }

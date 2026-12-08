@@ -46,7 +46,10 @@ pub use stub::body::*;
 pub use stub::hlr;
 /// The stub build's check of an import's parts and its heals, under the solidcore build's names.
 #[cfg(not(feature = "solidcore"))]
-pub use stub::import::{HealedBody, ImportChecks, ImportHeals};
+pub use stub::import::{
+    HealedBody, ImportChecks, ImportHeals, step_import, step_import_selection_shared, step_import_shared, step_import_shared_with_workers,
+    step_import_unchecked,
+};
 /// The stub build's analytic surfaces of a record's faces, as `solidcraft_kernel::offset`.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::offset;
