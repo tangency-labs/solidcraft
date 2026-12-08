@@ -146,7 +146,11 @@ pub use scale::{certified_scale, CertifiedScale};
 const OP: &str = "blend::blend_setback";
 
 /// An index or size past a table of the setback fill ([`WHY_TABLE`], status `SM_ERR`): one
-/// condition at every index helper and size step of the fill and its child modules.
+/// condition at every index helper and size step of the fill and its child modules. Cold
+/// and out of line, so that the helpers ([`el`], [`el_ref`], [`el_mut`]) stay small enough to
+/// inline into the fill's coefficient loops.
+#[cold]
+#[inline(never)]
 #[track_caller]
 fn past_table() -> SolidError {
     defect(WHY_TABLE)
@@ -841,16 +845,19 @@ fn smin(a: f64, b: f64) -> f64 {
 }
 
 /// An element of a slice, [`past_table`] past its end.
+#[inline]
 fn el<T: Copy>(v: &[T], i: usize) -> Result<T> {
     v.get(i).copied().ok_or_else(past_table)
 }
 
 /// A reference to an element of a slice, [`past_table`] past its end.
+#[inline]
 fn el_ref<T>(v: &[T], i: usize) -> Result<&T> {
     v.get(i).ok_or_else(past_table)
 }
 
 /// A mutable reference to an element of a slice, [`past_table`] past its end.
+#[inline]
 fn el_mut<T>(v: &mut [T], i: usize) -> Result<&mut T> {
     v.get_mut(i).ok_or_else(past_table)
 }
@@ -1019,6 +1026,16 @@ pub struct Setbacks {
     pub setbacks: Vec<f64>,
     /// Each edge's least setback (`*pvLeast`).
     pub least: Vec<f64>,
+}
+
+/// The setback just past rails that cross `least` along an edge from its corner: a millionth
+/// of `least` past it (of a unit, below one). A setback at the crossing leaves the rails
+/// crossing at their ends, with no corner region between them, and the corner's graph finds
+/// the crossing from the rails as traced, to their accuracy: one a millionth past it is the
+/// least to try for a corner refused as short of the crossing.
+#[must_use]
+pub fn past_crossing(least: f64) -> f64 {
+    least + 1.0e-6 * least.abs().max(1.0)
 }
 
 /// `SmBlendSetback::Distances`: each edge's setback, the owner's rule: the larger of `1.5 r`

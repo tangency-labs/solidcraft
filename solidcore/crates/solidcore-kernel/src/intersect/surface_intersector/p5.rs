@@ -95,6 +95,8 @@
 //!   point reordering experiment), `SmCacheCheckOutIn` (the caches are owned by the
 //!   caller), the unused context argument and the `SM_ASSERT`s.
 
+use core::cmp::Ordering;
+
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::intersect::IntersectFailure;
 use crate::error::{ignored, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
@@ -112,9 +114,10 @@ use crate::math::{BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQ};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::gamma;
+use crate::surface::procedural_blend::NetScope;
 use crate::surface::surface::p1::SurfaceSolveContext;
 use crate::surface::surface::p2::{surface_cache, SurfaceIntersection, TsectCurveType};
-use crate::surface::surface::Surface;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::surface_cache::face_context::FaceQueries;
 use crate::surface::surface_cache::p1::{PatchBoundaryBoundingPlanes, SolveModes, SurfaceCache};
 
@@ -395,17 +398,25 @@ pub fn do_intersection(
     opt_ang_tol_rad: Option<f64>,
 ) -> Result<SurfaceIntersection> {
     crate::profile::profile_scope!(k, "intersect::ssi::do_intersection");
-    let mut caches: Vec<SurfaceCache<IntersectionSurface>>;
-    let mut ssi: AdvSurfaceIntersector<'_, '_, IntersectionSurface> =
-        AdvSurfaceIntersector::new(k, surface1, uv_domain1, surface2, uv_domain2, false)?;
-    ssi.base
-        .set_use_surface_edges(use_surface_edges[0], use_surface_edges[1]);
-    caches = intersection_surface_caches(
-        k,
-        &ssi.base,
-        [IntersectionSurface::First, IntersectionSurface::Second],
-    )?;
-    ssi.do_intersection_with_caches(k, &mut caches, opt_approx_tol_3d, opt_ang_tol_rad)
+    let surfaces = [surface1, surface2];
+    let run = || -> Result<SurfaceIntersection> {
+        let mut caches: Vec<SurfaceCache<IntersectionSurface>>;
+        let mut ssi: AdvSurfaceIntersector<'_, '_, IntersectionSurface> =
+            AdvSurfaceIntersector::new(k, surface1, uv_domain1, surface2, uv_domain2, false)?;
+        ssi.base
+            .set_use_surface_edges(use_surface_edges[0], use_surface_edges[1]);
+        caches = intersection_surface_caches(
+            k,
+            &ssi.base,
+            [IntersectionSurface::First, IntersectionSurface::Second],
+        )?;
+        ssi.do_intersection_with_caches(k, &mut caches, opt_approx_tol_3d, opt_ang_tol_rad)
+    };
+    if !surfaces.into_iter().any(is_procedural_blend) || NetScope::is_active(k) {
+        return run();
+    }
+    let tol = intersection_tolerance(k, surfaces, [uv_domain1, uv_domain2], opt_approx_tol_3d)?;
+    on_nets_within_tolerance(k, surfaces, tol, run)
 }
 
 /// [`do_intersection`] through the caller's face-aware cache context. `handles` name
@@ -427,20 +438,195 @@ pub fn do_intersection_with_context<O: SolutionObject + Copy + PartialEq>(
     context: &mut dyn SurfaceSolveContext<O>,
     handles: [Option<O>; 2],
 ) -> Result<SurfaceIntersection> {
-    let mut caches: Vec<SurfaceCache<O>>;
-    let mut ssi: AdvSurfaceIntersector<'_, '_, O> =
-        AdvSurfaceIntersector::new(k, surface1, uv_domain1, surface2, uv_domain2, false)?;
-    ssi.base
-        .set_use_surface_edges(use_surface_edges[0], use_surface_edges[1]);
-    caches = intersection_surface_caches_with_context(k, &ssi.base, handles, context)?;
-    ssi.do_intersection_in(
-        k,
-        &mut caches,
-        opt_approx_tol_3d,
-        opt_ang_tol_rad,
-        context.face_queries(),
-        true,
-    )
+    let surfaces = [surface1, surface2];
+    let mut run = || -> Result<SurfaceIntersection> {
+        let mut caches: Vec<SurfaceCache<O>>;
+        let mut ssi: AdvSurfaceIntersector<'_, '_, O> =
+            AdvSurfaceIntersector::new(k, surface1, uv_domain1, surface2, uv_domain2, false)?;
+        ssi.base
+            .set_use_surface_edges(use_surface_edges[0], use_surface_edges[1]);
+        caches = intersection_surface_caches_with_context(k, &ssi.base, handles, context)?;
+        ssi.do_intersection_in(
+            k,
+            &mut caches,
+            opt_approx_tol_3d,
+            opt_ang_tol_rad,
+            context.face_queries(),
+            true,
+        )
+    };
+    if !surfaces.into_iter().any(is_procedural_blend) || NetScope::is_active(k) {
+        return run();
+    }
+    let tol = intersection_tolerance(k, surfaces, [uv_domain1, uv_domain2], opt_approx_tol_3d)?;
+    on_nets_within_tolerance(k, surfaces, tol, &mut run)
+}
+
+/// The 3D tolerance an intersection of `surfaces` over `domains` runs to: `opt_approx_tol_3d`,
+/// else the one [`AdvSurfaceIntersector::new`] sets.
+///
+/// # Errors
+///
+/// Those of [`AdvSurfaceIntersector::new`].
+fn intersection_tolerance(
+    k: &Kernel,
+    surfaces: [&Surface; 2],
+    domains: [&Extent2d; 2],
+    opt_approx_tol_3d: Option<f64>,
+) -> Result<f64> {
+    if let Some(t) = opt_approx_tol_3d {
+        return Ok(t);
+    }
+    let [s1, s2] = surfaces;
+    let [d1, d2] = domains;
+    let ssi: AdvSurfaceIntersector<'_, '_, IntersectionSurface> =
+        AdvSurfaceIntersector::new(k, s1, d1, s2, d2, false)?;
+    Ok(ssi.base.this_approx_tol_3d)
+}
+
+/// Whether `surface` is a procedural blend (through a curve bounded surface's basis): the
+/// surfaces a net scope changes.
+fn is_procedural_blend(surface: &Surface) -> bool {
+    blend_bound(surface).is_some()
+}
+
+/// The certified bound of `surface`'s net from its definition, for a procedural blend
+/// (through a curve bounded surface's basis); `None` for any other surface.
+fn blend_bound(surface: &Surface) -> Option<f64> {
+    let mut s = surface;
+    while let SurfaceKind::CurveBounded(c) = s.kind() {
+        s = c.basis();
+    }
+    match s.kind() {
+        SurfaceKind::ProceduralBlend(p) => Some(p.definition().bound),
+        _ => None,
+    }
+}
+
+/// Not upstream (join speed): `run`, the intersection of `surfaces` to the 3D tolerance `tol`,
+/// with every procedural blend whose certified net lies within `tol` of its definition
+/// answered by that net ([`NetScope::within`]): a B-spline evaluation where the definition's
+/// is a station solve, so a join along a round (the tangential contact traced along its rail,
+/// the contact points searched beside it) evaluates splines. Where no blend's bound is within
+/// `tol`, `run` as it is.
+///
+/// The definition stays the answer. The net's result is kept only when it holds curves, each
+/// with a deviation within `tol` and lying within `tol` of both surfaces' exact points along
+/// it ([`curves_on_surfaces`]); otherwise (or where the run failed) the intersection is run
+/// again with the definitions, as without the net. So the net never keeps a curve the
+/// definition would not hold, nor a refusal the definition would not give, and an empty
+/// result, where the net might miss a contact the definition holds, is always the
+/// definition's. Cancellation passes through. Inside a caller's own scope (any net) the
+/// caller's scope stands (the callers test it).
+///
+/// # Errors
+///
+/// Those of `run`; [`SolidError::Unported`] and cancellation from the check.
+fn on_nets_within_tolerance(
+    k: &Kernel,
+    surfaces: [&Surface; 2],
+    tol: f64,
+    mut run: impl FnMut() -> Result<SurfaceIntersection>,
+) -> Result<SurfaceIntersection> {
+    let answers = |s: &Surface| {
+        blend_bound(s)
+            .is_some_and(|b| matches!(b.partial_cmp(&tol), Some(Ordering::Less | Ordering::Equal)))
+    };
+    if !surfaces.into_iter().any(answers) || !tol.is_finite() {
+        return run();
+    }
+    let on_nets = {
+        let _nets = NetScope::within(k, tol);
+        run()
+    };
+    match on_nets {
+        Err(e) if e.is_cancelled() => Err(e),
+        Ok(found)
+            if !found.curves_3d.is_empty()
+                && found.deviations.iter().all(|d| {
+                    matches!(d.partial_cmp(&tol), Some(Ordering::Less | Ordering::Equal))
+                })
+                && curves_on_surfaces(k, surfaces, &found, tol)? =>
+        {
+            Ok(found)
+        }
+        _ => run(),
+    }
+}
+
+/// The points [`curves_on_surfaces`] takes in each span of a UV curve, past the span's ends.
+const SPAN_SAMPLES: u32 = 4;
+
+/// The most points [`curves_on_surfaces`] takes along one curve; a curve of more spans is
+/// not shown to lie on the surfaces.
+const MOST_SAMPLES: usize = 1 << 14;
+
+/// Whether every curve of `found` lies within `tol` of both surfaces' exact points: at every
+/// knot of each of its UV curves and [`SPAN_SAMPLES`] points inside every span between, the
+/// 3D curve's point against the surface evaluated (as its definition, outside any net scope)
+/// at the UV curve's point of the same parameter (the intersection builds a curve's 3D and UV
+/// pieces on the same knots). A curve without a UV curve on either surface, or with more than
+/// [`MOST_SAMPLES`] points to take, is not shown to lie on them.
+///
+/// # Errors
+///
+/// [`SolidError::Unported`] and cancellation from the evaluations; a point that cannot be
+/// evaluated reads as not lying on the surface.
+fn curves_on_surfaces(
+    k: &Kernel,
+    surfaces: [&Surface; 2],
+    found: &SurfaceIntersection,
+    tol: f64,
+) -> Result<bool> {
+    let at = |r: Result<Point3>| -> Result<Option<Point3>> {
+        match r {
+            Ok(p) => Ok(Some(p)),
+            Err(e) if e.is_unported_or_cancelled() => Err(e),
+            Err(_) => Ok(None),
+        }
+    };
+    let uv_curves = [&found.surface1_uv_curves, &found.surface2_uv_curves];
+    for (i, c3) in found.curves_3d.iter().enumerate() {
+        for (surface, uvs) in surfaces.iter().zip(uv_curves) {
+            let Some(Some(uv)) = uvs.get(i) else {
+                return Ok(false);
+            };
+            let knots = match uv.knots(k, None) {
+                Ok((knots, _)) => knots,
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => return Ok(false),
+            };
+            let per_span = SPAN_SAMPLES as usize + 1;
+            if knots.len() < 2 || knots.len().saturating_mul(per_span) > MOST_SAMPLES {
+                return Ok(false);
+            }
+            let mut params = Vec::new();
+            for pair in knots.windows(2) {
+                let [a, b] = pair else { continue };
+                for j in 0..per_span {
+                    params.push(a + (b - a) * (j as f64 / per_span as f64));
+                }
+            }
+            params.extend(knots.last());
+            for t in params {
+                let (Some(p), Some(w)) =
+                    (at(c3.evaluate_point(k, t))?, at(uv.evaluate_point(k, t))?)
+                else {
+                    return Ok(false);
+                };
+                let Some(q) = at(surface.evaluate_point(k, Point2::new(w.x, w.y)))? else {
+                    return Ok(false);
+                };
+                if !matches!(
+                    p.distance(q).partial_cmp(&tol),
+                    Some(Ordering::Less | Ordering::Equal)
+                ) {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
 }
 
 impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't, O> {
@@ -1454,6 +1640,159 @@ mod tests {
         }
     }
 
+    /// A curve lies on the surfaces where its points are within the tolerance of both
+    /// surfaces' points along its UV curves; one farther off, or one without a UV curve,
+    /// is not shown to.
+    #[test]
+    fn a_curve_off_a_surface_by_more_than_the_tolerance_is_not_on_it() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        let k = Kernel::default();
+        let flat = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(1.0, 1.0, 0.0),
+            )
+            .unwrap(),
+        );
+        let line = |a: [f64; 3], b: [f64; 3]| {
+            Curve::from(
+                BSplineCurve::create_line_segment(3, Point3::from(a), Point3::from(b)).unwrap(),
+            )
+        };
+        let tol = 1e-5;
+        let at = |z: f64, uv: bool| SurfaceIntersection {
+            curves_3d: vec![line([0.2, 0.5, z], [0.8, 0.5, z])],
+            surface1_uv_curves: vec![uv.then(|| line([0.2, 0.5, 0.0], [0.8, 0.5, 0.0]))],
+            surface2_uv_curves: vec![uv.then(|| line([0.2, 0.5, 0.0], [0.8, 0.5, 0.0]))],
+            curve_types: vec![TsectCurveType::default()],
+            deviations: vec![z],
+        };
+        let on = |found: &SurfaceIntersection| {
+            curves_on_surfaces(&k, [&flat, &flat], found, tol).unwrap()
+        };
+        assert!(on(&at(0.5 * tol, true)));
+        assert!(!on(&at(2.0 * tol, true)));
+        assert!(!on(&at(0.0, false)));
+    }
+
+    /// The net's answer is kept only when it holds curves on the definitions: an empty one
+    /// is run again with the definitions (outside any scope), a cancellation passes
+    /// through, and a round whose bound is past the tolerance is run once, exactly.
+    #[test]
+    fn a_net_answer_that_shows_nothing_is_run_again_on_the_definition() {
+        let (k, round) = crate::surface::extend::test_support::round_blend(1, true);
+        let bound = round.definition().bound;
+        let round = Surface::from(round);
+        let tolerances = std::cell::RefCell::new(Vec::new());
+        let run = |answer: fn() -> Result<SurfaceIntersection>| {
+            tolerances.borrow_mut().clear();
+            let r = on_nets_within_tolerance(&k, [&round, &round], 2.0 * bound, || {
+                tolerances.borrow_mut().push(NetScope::tolerance(&k));
+                if tolerances.borrow().len() == 1 {
+                    answer()
+                } else {
+                    Ok(SurfaceIntersection::default())
+                }
+            });
+            (r, tolerances.borrow().clone())
+        };
+        let (r, asked) = run(|| Ok(SurfaceIntersection::default()));
+        assert!(r.is_ok());
+        assert_eq!(asked, [2.0 * bound, 0.0]);
+        // a curve the net found, its deviation past the tolerance: run again exactly
+        let (r, asked) = run(|| {
+            use crate::nurbs::b_spline_curve::BSplineCurve;
+            let line = |a: Point3, b: Point3| {
+                Curve::from(BSplineCurve::create_line_segment(3, a, b).unwrap())
+            };
+            let (a, b) = (Point3::new(0.0, 0.0, 0.0), Point3::new(1.0, 0.0, 0.0));
+            Ok(SurfaceIntersection {
+                curves_3d: vec![line(a, b)],
+                surface1_uv_curves: vec![Some(line(a, b))],
+                surface2_uv_curves: vec![Some(line(a, b))],
+                curve_types: vec![TsectCurveType::default()],
+                deviations: vec![f64::INFINITY],
+            })
+        });
+        assert!(r.is_ok_and(|found| found.curves_3d.is_empty()));
+        assert_eq!(asked, [2.0 * bound, 0.0]);
+        let (r, asked) = run(|| Err(SolidError::cancelled("test")));
+        assert!(r.is_err_and(|e| e.is_cancelled()));
+        assert_eq!(asked, [2.0 * bound]);
+        tolerances.borrow_mut().clear();
+        let r = on_nets_within_tolerance(&k, [&round, &round], 0.5 * bound, || {
+            tolerances.borrow_mut().push(NetScope::tolerance(&k));
+            Ok(SurfaceIntersection::default())
+        });
+        assert!(r.is_ok());
+        assert_eq!(*tolerances.borrow(), [0.0]);
+    }
+
+    /// A round whose net lies within the intersection's tolerance is intersected on its
+    /// net (the definition is evaluated less), and the section across it found there lies on
+    /// the round's definition: the same curves, ends within the tolerance, as the
+    /// definition's own intersection, which runs where the tolerance is below the net's
+    /// bound.
+    #[test]
+    fn a_round_within_the_tolerance_is_intersected_on_its_net() {
+        let (k, round) = crate::surface::extend::test_support::round_blend(1, true);
+        let bound = round.definition().bound;
+        let round = Surface::from(round);
+        let across = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                Vec3::new(5.0, -1.0, -1.0),
+                Vec3::new(5.0, 11.0, -1.0),
+                Vec3::new(5.0, -1.0, 11.0),
+                Vec3::new(5.0, 11.0, 11.0),
+            )
+            .unwrap(),
+        );
+        let d1 = round.natural_uv_domain_with_nurb(&k).unwrap();
+        let d2 = across.natural_uv_domain_with_nurb(&k).unwrap();
+        let solves = || k.blend_counts.get().evaluations;
+        let ends = |tol: f64| {
+            let r = do_intersection(&k, &round, &d1, &across, &d2, [true, true], Some(tol), None)
+                .unwrap();
+            assert!(curves_on_surfaces(&k, [&round, &across], &r, tol).unwrap());
+            r.curves_3d
+                .iter()
+                .map(|c| {
+                    let ivl = c.natural_interval();
+                    let a = c.evaluate_point(&k, ivl.min()).unwrap();
+                    let b = c.evaluate_point(&k, ivl.max()).unwrap();
+                    if (a.x, a.y, a.z) <= (b.x, b.y, b.z) {
+                        (a, b)
+                    } else {
+                        (b, a)
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let tol = 1e-5;
+        assert!(bound <= tol, "{bound}");
+        let before = solves();
+        let on_net = ends(tol);
+        let on_net_solves = solves() - before;
+        let before = solves();
+        let exact = ends(0.5 * bound);
+        let exact_solves = solves() - before;
+        // the net answered the trace: the definition was solved only to check its curves
+        assert!(
+            on_net_solves < exact_solves,
+            "{on_net_solves} {exact_solves}"
+        );
+        assert_eq!(on_net.len(), exact.len());
+        assert!(!on_net.is_empty());
+        for ((a, b), (c, d)) in on_net.iter().zip(&exact) {
+            assert!(
+                a.distance(*c) <= tol && b.distance(*d) <= tol,
+                "{a:?} {b:?} {c:?} {d:?}"
+            );
+        }
+    }
+
     /// HANG-52 through `DoIntersection`: the start-point loop's traces are bounded, the
     /// bound's refusal fails the intersection with the too-many error, and the real
     /// bound changes no curve.
@@ -1616,10 +1955,7 @@ mod tests {
         let swept = figure_eight_ribbon(std::f64::consts::FRAC_PI_2);
         // (an offset surface: the kind whose validity test asks its self intersection)
         let ribbon = swept.create_offset_surface(&k, 0.5, 1e-4).unwrap().unwrap();
-        assert!(matches!(
-            ribbon.kind(),
-            crate::surface::surface::SurfaceKind::OffsetSurface(_)
-        ));
+        assert!(matches!(ribbon.kind(), SurfaceKind::OffsetSurface(_)));
         let dom = ribbon.natural_uv_domain_with_nurb(&k).unwrap();
         let closed = |p| ribbon.is_closed(&k, &dom, p, None, false).unwrap().0;
         assert!(
@@ -1813,5 +2149,180 @@ mod tests {
             "disjoint"
         );
         assert!(!meets(&copy, &dom, &dom), "two surfaces");
+    }
+
+    #[test]
+    fn two_transverse_crossings_do_not_generate_a_spurious_curve() {
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        let k = Kernel::default();
+        let band = {
+            let net = [0.0, 100.0]
+                .iter()
+                .map(|&x| {
+                    vec![
+                        CPoint::new(x, 0.0, 0.0, 1.0),
+                        CPoint::new(x, 50.0, 16.0, 1.0),
+                        CPoint::new(x, 100.0, 0.0, 1.0),
+                    ]
+                })
+                .collect();
+            Surface::from(BSplineSurface::from_nurb(
+                NurbSurface::new(
+                    net,
+                    1,
+                    2,
+                    vec![0.0, 0.0, 1.0, 1.0],
+                    vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                )
+                .unwrap(),
+                false,
+            ))
+        };
+        let grid = {
+            let at = |i: usize| 5.0 * i as f64;
+            let net = (0..=20)
+                .map(|i| {
+                    (0..=20)
+                        .map(|j| CPoint::new(at(i), at(j), 4.0, 1.0))
+                        .collect()
+                })
+                .collect();
+            let knots = || {
+                let mut k = vec![0.0];
+                k.extend((0..=20).map(|i| at(i) / 100.0));
+                k.push(1.0);
+                k
+            };
+            Surface::from(BSplineSurface::from_nurb(
+                NurbSurface::new(net, 1, 1, knots(), knots()).unwrap(),
+                false,
+            ))
+        };
+        let d1 = band.natural_uv_domain_with_nurb(&k).unwrap();
+        let d2 = grid.natural_uv_domain_with_nurb(&k).unwrap();
+        let ys = [
+            50.0 * (1.0 - std::f64::consts::FRAC_1_SQRT_2),
+            50.0 * (1.0 + std::f64::consts::FRAC_1_SQRT_2),
+        ];
+        for tol in [None, Some(0.10)] {
+            for (order, (a, da, b, db)) in [(&band, &d1, &grid, &d2), (&grid, &d2, &band, &d1)]
+                .into_iter()
+                .enumerate()
+            {
+                let result = do_intersection(&k, a, da, b, db, [true, true], tol, None)
+                    .unwrap_or_else(|err| panic!("tol={tol:?}, order={order}: {err:?}"));
+                let mut counts = [0; 2];
+                let mut full_span = true;
+                let mut max_residual = 0.0_f64;
+                for (curve, kind) in result.curves_3d.iter().zip(&result.curve_types) {
+                    if *kind != TsectCurveType::Crossing {
+                        continue;
+                    }
+                    let ivl = curve.natural_interval();
+                    let at = |f: f64| {
+                        curve
+                            .evaluate_point(&k, ivl.min() + f * (ivl.max() - ivl.min()))
+                            .unwrap()
+                    };
+                    let (start, end) = (at(0.0), at(1.0));
+                    full_span &= (start.x.min(end.x)).abs() <= 1e-4
+                        && (start.x.max(end.x) - 100.0).abs() <= 1e-4;
+                    let line = usize::from(at(0.5).y > 50.0);
+                    counts[line] += 1;
+                    for n in 0..=20 {
+                        let p = at(f64::from(n) / 20.0);
+                        let t = p.y / 100.0;
+                        max_residual = max_residual
+                            .max((p.z - 4.0).abs())
+                            .max((p.z - 32.0 * t * (1.0 - t)).abs())
+                            .max((p.y - ys[line]).abs());
+                    }
+                }
+                assert_eq!(counts, [1, 1], "tol={tol:?}, order={order}");
+                assert!(
+                    full_span && max_residual < 1e-6,
+                    "tol={tol:?}, order={order}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nearby_transverse_crossings_remain_separate() {
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+
+        let k = Kernel::default();
+        let linear_knots = || vec![0.0, 0.0, 1.0, 1.0];
+        let length = 10.0_f64;
+        // A quadratic arch z = 0.32*t*(1-t) intersected at z = 0.04.
+        // The roots are independent of the intersector and stay distinct at either width.
+        for width in [0.4_f64, 0.08] {
+            let net = [0.0, length]
+                .into_iter()
+                .map(|x| {
+                    vec![
+                        CPoint::new(x, 0.0, 0.0, 1.0),
+                        CPoint::new(x, width / 2.0, 0.16, 1.0),
+                        CPoint::new(x, width, 0.0, 1.0),
+                    ]
+                })
+                .collect();
+            let arch = NurbSurface::new(
+                net,
+                1,
+                2,
+                linear_knots(),
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap();
+            let net = [0.0, length]
+                .into_iter()
+                .map(|x| {
+                    vec![
+                        CPoint::new(x, 0.0, 0.04, 1.0),
+                        CPoint::new(x, width, 0.04, 1.0),
+                    ]
+                })
+                .collect();
+            let plane = NurbSurface::new(net, 1, 1, linear_knots(), linear_knots()).unwrap();
+            let [a, b] = [arch, plane].map(|s| Surface::from(BSplineSurface::from_nurb(s, false)));
+            let da = a.natural_uv_domain_with_nurb(&k).unwrap();
+            let db = b.natural_uv_domain_with_nurb(&k).unwrap();
+            let eps = 1e-5_f64;
+            let delta = std::f64::consts::FRAC_1_SQRT_2;
+            let expected = [width / 2.0 * (1.0 - delta), width / 2.0 * (1.0 + delta)];
+
+            for tol in [None, Some(0.01)] {
+                for (order, (s0, d0, s1, d1)) in [(&a, &da, &b, &db), (&b, &db, &a, &da)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let r = do_intersection(&k, s0, d0, s1, d1, [true, true], tol, None).unwrap();
+                    assert_eq!(
+                        r.curve_types,
+                        [TsectCurveType::Crossing; 2],
+                        "width={width} tol={tol:?} order={order}"
+                    );
+                    let mut lines = [0; 2];
+                    for c in &r.curves_3d {
+                        let iv = c.natural_interval();
+                        let p = |t| c.evaluate_point(&k, iv.evaluate(t)).unwrap();
+                        let (start, mid, end) = (p(0.0), p(0.5), p(1.0));
+                        assert!(start.x.min(end.x).abs() < eps);
+                        assert!((start.x.max(end.x) - length).abs() < eps);
+                        let line = usize::from(mid.y > width / 2.0);
+                        lines[line] += 1;
+                        for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                            let s = p(t);
+                            assert!((s.y - expected[line]).abs() < eps, "{s:?}");
+                            assert!((s.z - 0.04).abs() < eps, "{s:?}");
+                        }
+                    }
+                    assert_eq!(lines, [1, 1], "separate analytic roots");
+                }
+            }
+        }
     }
 }

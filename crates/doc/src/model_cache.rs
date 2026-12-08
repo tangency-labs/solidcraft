@@ -341,6 +341,7 @@ struct BodyKey {
     mesh: usize,
     names: usize,
     imported: usize,
+    repair_issue: usize,
     key: u64,
     feature: u64,
     component: u64,
@@ -364,6 +365,7 @@ impl BodyKey {
             mesh: Arc::as_ptr(&b.mesh) as usize,
             names: b.names.id(),
             imported: b.imported.as_ref().map_or(0, |l| Arc::as_ptr(l) as usize),
+            repair_issue: b.repair_issue.as_ref().map_or(0, |i| Arc::as_ptr(i) as usize),
             key: b.key,
             feature: b.feature,
             component: b.component,
@@ -373,7 +375,7 @@ impl BodyKey {
             name: b.name.clone(),
             source_name: b.source_name.clone(),
             source_transform,
-            support_frame: b.support_frame.map(|m| m.map(|col| col.map(f64::to_bits))),
+            support_frame: b.support_frame.as_deref().map(|m| m.map(|col| col.map(f64::to_bits))),
         }
     }
 }
@@ -535,10 +537,10 @@ impl Writer {
         if let Some(source) = &b.source_name {
             r["source_name"] = json!(source);
         }
-        if b.source_transform != crate::IDENTITY {
-            r["source_transform"] = json!(b.source_transform);
+        if *b.source_transform != crate::IDENTITY {
+            r["source_transform"] = json!(*b.source_transform);
         }
-        if let Some(m) = b.support_frame {
+        if let Some(m) = b.support_frame.as_deref() {
             r["support_frame"] = json!(m);
         }
         if let Some(line) = &b.frame_member_line {
@@ -566,6 +568,9 @@ impl Writer {
                 r["imported"]["name"] = json!(look.name);
                 r["imported"]["face_names"] = json!(look.face_names);
             }
+        }
+        if let Some(issue) = &b.repair_issue {
+            r["repair_issue"] = serde_json::to_value(issue.as_ref()).ok()?;
         }
         // The kernel body's own encoding keeps no colour names: the file's names for its paint.
         if let Some(paint) = b.body.paint() {
@@ -604,6 +609,7 @@ impl Writer {
                 solidcraft_kernel::FilletTurn::Mitre => "mitre",
                 solidcraft_kernel::FilletTurn::Swept => "swept",
                 solidcraft_kernel::FilletTurn::Auto => "auto",
+                solidcraft_kernel::FilletTurn::MitreFirst => "mitre_first",
             };
             self.rounds.push(json!({"body": of, "before": i, "edges": edges, "turn": turn}));
             if !new {
@@ -1039,14 +1045,14 @@ impl SavedModel {
                 if m.iter().flatten().any(|x| !x.is_finite()) {
                     return Err(bad("saved model: transform"));
                 }
-                b.source_transform = m;
+                b.source_transform = m.into();
             }
             if let Some(m) = r.get("support_frame") {
                 let m: crate::Mat = serde_json::from_value(m.clone()).map_err(|_| bad("saved model: support frame"))?;
                 if m.iter().flatten().any(|x| !x.is_finite()) {
                     return Err(bad("saved model: support frame"));
                 }
-                b.support_frame = Some(m);
+                b.support_frame = Some(std::sync::Arc::new(m));
             }
             b.frame_member_line = r.get("frame_member_line").map(|v| text(Some(v)).map(Arc::from)).transpose()?;
             b.transferred = r.get("transferred").and_then(Json::as_bool).unwrap_or(false);
@@ -1080,6 +1086,10 @@ impl SavedModel {
                     name: colour_name(look.get("name"))?,
                     face_names: face_names.into_iter().filter_map(|(face, name)| Some((face, solidcraft_kernel::colour_name(&name)?))).collect(),
                 }));
+            }
+            if let Some(issue) = r.get("repair_issue") {
+                let issue: kernel::ImportIssue = serde_json::from_value(issue.clone()).map_err(|_| bad("saved model: repair issue"))?;
+                b.repair_issue = Some(Arc::new(issue));
             }
             if let Some(names) = r.get("paint_names")
                 && let Some(paint) = b.body.paint()
@@ -1354,6 +1364,7 @@ impl SavedModel {
                     Some("mitre") => solidcraft_kernel::FilletTurn::Mitre,
                     Some("swept") => solidcraft_kernel::FilletTurn::Swept,
                     Some("auto") => solidcraft_kernel::FilletTurn::Auto,
+                    Some("mitre_first") => solidcraft_kernel::FilletTurn::MitreFirst,
                     _ => return Err(refused()),
                 },
             };
@@ -1681,6 +1692,7 @@ impl Model {
                 unkept: false,
                 unkept_error: false,
                 state: state.clone(),
+                unchecked: None,
             })
             .collect();
         Model { results, shown_only: true, ..Model::default() }
@@ -1697,6 +1709,21 @@ impl Model {
     /// ([`Model::validation`]). Refused (an error) unless every feature's fingerprint is the one
     /// `doc` gives it now, and every record is well formed.
     pub fn adopt(doc: &Document, saved: &SavedModel) -> Result<Model> {
+        Self::adopt_fingerprinted(doc, saved, true)
+    }
+
+    /// [`Model::adopt`] of the model another build computed for exactly this document (the
+    /// cache's own key holds the document's bytes): its fingerprints are that build's way of
+    /// writing the same features (a field added since, a hash worked out otherwise), so they are
+    /// not asked to match; each feature takes the fingerprint this build gives it, so later
+    /// evaluations reuse its result. Whether this build computes the same results is the
+    /// rebuild's to find out, not the fingerprint's. Refused unless the features are the same
+    /// ones, in the same order, and every record is well formed.
+    pub fn adopt_from_another_build(doc: &Document, saved: &SavedModel) -> Result<Model> {
+        Self::adopt_fingerprinted(doc, saved, false)
+    }
+
+    fn adopt_fingerprinted(doc: &Document, saved: &SavedModel, fingerprints_match: bool) -> Result<Model> {
         if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::FrameMember { .. } | FeatureKind::FrameCope { .. }))
             && saved.records.get("round_member_records").and_then(Json::as_u64) != Some(1)
         {
@@ -1715,6 +1742,19 @@ impl Model {
         let frame_bodies = Arc::new(std::sync::Mutex::new(FrameBodies::default()));
         for state in &mut states {
             Arc::make_mut(state).frame_bodies = Arc::downgrade(&frame_bodies);
+        }
+        // A model saved before a link kept its fast blend faces has no unchecked list. Opening
+        // it with Certify geometry off names those blend faces, so a later join takes their
+        // stated bounds. A certified design is left as it was saved.
+        if kernel::rigor::for_design(doc.certify_geometry) == kernel::rigor::Rigor::Fast {
+            kernel::with_rigor(kernel::rigor::Rigor::Fast, || {
+                for state in &mut states {
+                    let state = Arc::make_mut(state);
+                    for body in &mut state.bodies {
+                        body.body = kernel::rigor::with_fast_blend_faces(body.body.clone());
+                    }
+                }
+            });
         }
         let records = &saved.records;
         let index = |v: Option<&Json>, len: usize| {
@@ -1768,6 +1808,7 @@ impl Model {
         // Populate the evaluation cache in pass 1 while every state is kept and unposed, avoiding
         // a second full timeline/capture-step walk when `unkept == 0 && !posed`.
         let mut pass1_cache = Some(EvalCache::default());
+        let feature_components = super::FeatureComponents::new(doc);
         let component_digests = super::ComponentDigests::of(doc);
         let mut pass1_component_keys = HashMap::new();
         for (i, (f, r)) in doc.features.iter().zip(features).enumerate() {
@@ -1779,9 +1820,12 @@ impl Model {
             // A fingerprint reads the state before its feature (where the bodies it takes lie).
             // After a state the file left out, the saved one is taken: `evaluate` works that state
             // out, checks the fingerprints after it, and evaluates again from one that differs.
-            prev =
-                if exact { chain_fingerprint(eval_doc, &vals, f, prev, i >= marker, &import_digests, Some(&before), &constructions) } else { saved };
-            if r.get("id").and_then(Json::as_u64) != Some(f.id) || saved != prev {
+            prev = if exact {
+                chain_fingerprint(eval_doc, &vals, f, prev, i >= marker, &import_digests, Some(&before), &constructions, &feature_components)
+            } else {
+                saved
+            };
+            if r.get("id").and_then(Json::as_u64) != Some(f.id) || (fingerprints_match && saved != prev) {
                 return Err(bad("saved model: the document changed"));
             }
             let ms = r.get("ms").and_then(Json::as_f64).filter(|ms| ms.is_finite()).ok_or_else(|| bad("saved model: time"))?;
@@ -1830,7 +1874,7 @@ impl Model {
             if exact
                 && pose_only(f)
                 && let Some(pose) = r.get("pose").map(unhex).transpose()?
-                && pose == placement_digest(eval_doc, f, Some(&before))
+                && pose == placement_digest(eval_doc, f, Some(&before), &feature_components)
             {
                 poses.insert(f.id, pose);
             }
@@ -1858,6 +1902,7 @@ impl Model {
                 unkept: state.is_none(),
                 unkept_error: errored && !failed,
                 state: state.unwrap_or_else(|| before.clone()),
+                unchecked: None,
             };
             // A model saved before every member laid along lines was recorded (#4003), jointed ones
             // and pieces of split lines included, needs reevaluation for trims. Path bodies
@@ -1934,6 +1979,7 @@ impl Model {
             empty,
             import_digests,
             context: ctx,
+            certify_at: super::certify_digest(kernel::rigor::for_design(doc.certify_geometry)),
             frame_bodies,
             validation,
             heal_off: !heal,
@@ -2061,6 +2107,7 @@ fn cache_adopted_result(
         lost_projections: None,
         ms: r.ms,
         state: r.state.clone(),
+        unchecked: None,
     };
     // And what it changed, by what it read, as an evaluation keeps it: the first edit
     // after opening then evaluates only the features that read what the edit changed,
@@ -2088,7 +2135,7 @@ fn cache_adopted_result(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_record::Vec2;
+    use cad_values::Vec2;
     use solidcraft_sketch::Sketch;
 
     /// A failing sketch's lost projections read back as they were saved, so a design opened
@@ -2190,7 +2237,8 @@ mod tests {
         let st = model.state();
         let orig = st.bodies.first().expect("filleted block");
         let (_, orig_edges, orig_turn) = orig.body.rounds().expect("rounds recorded on filleted body");
-        assert_eq!(orig_turn, solidcraft_kernel::FilletTurn::Auto);
+        // Auto is the kernel's mitre-first turn, saved as `mitre_first`
+        assert_eq!(orig_turn, solidcraft_kernel::FilletTurn::MitreFirst);
 
         let saved = model.saved(&doc).expect("saved model");
         let adopted = Model::adopt(&doc, &saved).expect("adopt with turn");
@@ -2198,7 +2246,7 @@ mod tests {
         let restored = st_restored.bodies.first().expect("restored block");
         let (_, restored_edges, restored_turn) = restored.body.rounds().expect("restored rounds");
         assert_eq!(restored_edges, orig_edges);
-        assert_eq!(restored_turn, solidcraft_kernel::FilletTurn::Auto);
+        assert_eq!(restored_turn, solidcraft_kernel::FilletTurn::MitreFirst);
 
         // Older saved models without a `"turn"` key in `"rounds"` default cleanly to Mitre.
         let mut legacy = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
@@ -2210,5 +2258,92 @@ mod tests {
         let legacy_block = st_legacy.bodies.first().expect("legacy block");
         let (_, _, legacy_turn) = legacy_block.body.rounds().expect("legacy rounds");
         assert_eq!(legacy_turn, solidcraft_kernel::FilletTurn::Mitre);
+    }
+
+    /// A saved model from before the face list, opened with Certify geometry off, names the
+    /// blend faces again. Turning Certify geometry on builds them proved instead of keeping
+    /// the fast marks. The profile is a spline, so the round is a blend: an exact edge round
+    /// is not marked when it is built fast.
+    #[test]
+    fn a_fast_model_saved_without_the_face_list_marks_its_blends_and_certify_on_rebuilds_them() {
+        kernel::rigor::following_designs(|| {
+            let mut doc = Document::new("fast fillet cache");
+            let mut sk = Sketch::new();
+            let p = [
+                Vec2::new(0.0, 0.0),
+                Vec2::new(60.0, 0.0),
+                Vec2::new(60.0, 20.0),
+                Vec2::new(45.0, 30.0),
+                Vec2::new(30.0, 20.0),
+                Vec2::new(15.0, 10.0),
+                Vec2::new(0.0, 20.0),
+            ]
+            .map(|q| sk.add_point(q, None).unwrap());
+            sk.add_line_pts(p[0], p[1], None).unwrap();
+            sk.add_line_pts(p[1], p[2], None).unwrap();
+            sk.add_curve(
+                solidcraft_sketch::CurveKind::Spline {
+                    pts: vec![p[2], p[3], p[4], p[5], p[6]],
+                    control: false,
+                    degree: 3,
+                    periodic: false,
+                    nurbs: None,
+                    handles: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+            sk.add_line_pts(p[6], p[0], None).unwrap();
+            let sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+            doc.add_feature(
+                FeatureKind::Extrude {
+                    thin: None,
+                    sketch: crate::SketchId(sketch),
+                    profiles: ProfileSel::All,
+                    extent: serde_json::from_value(json!({"distance": "20"})).unwrap(),
+                    operation: Operation::NewBody,
+                    targets: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+            doc.add_feature(
+                FeatureKind::Fillet {
+                    faces: Vec::new(),
+                    edges: vec![crate::Position(Vec3::new(30.0, 20.0, 20.0))],
+                    radius: "2".into(),
+                    body: None,
+                    style: Default::default(),
+                    fit: Default::default(),
+                    corner: Default::default(),
+                    setbacks: Vec::new(),
+                    turn: crate::FilletTurn::Auto,
+                    tangent_chain: false,
+                    edge_radii: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+            let marked = |model: &Model| model.state().bodies.iter().map(|b| b.body.unchecked_faces().len()).sum::<usize>();
+            let errors = |model: &Model| model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>();
+            let volume = |model: &Model| model.state().bodies.iter().map(|b| b.body.volume_at(1e-3).unwrap_or(0.0)).sum::<f64>();
+            let mut model = Model::new();
+            model.evaluate(&doc);
+            assert!(errors(&model).is_empty(), "{:?}", errors(&model));
+            assert!(marked(&model) > 0, "built with Certify geometry off, the fillet is marked");
+            let mut saved = model.saved(&doc).expect("saved model");
+            for body in saved.records["model_bodies"].as_array_mut().expect("model bodies") {
+                body.as_object_mut().expect("model body").remove("unchecked_faces");
+            }
+            let mut adopted = Model::adopt(&doc, &saved).expect("adopt");
+            assert!(marked(&adopted) > 0, "an older saved model names the blend faces again");
+            let fast_volume = volume(&adopted);
+            doc.certify_geometry = true;
+            adopted.evaluate(&doc);
+            assert!(errors(&adopted).is_empty(), "{:?}", errors(&adopted));
+            assert_eq!(marked(&adopted), 0, "Certify geometry on builds the fillet proved");
+            let proved_volume = volume(&adopted);
+            assert!((fast_volume - proved_volume).abs() < 1e-6 * fast_volume, "the same round either way: {fast_volume} vs {proved_volume}");
+        });
     }
 }

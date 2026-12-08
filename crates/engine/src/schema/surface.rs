@@ -165,6 +165,13 @@ pub struct ThickenParams {
     /// How the thickened bodies combine with existing ones. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
+    /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
+    /// of the component it started.
+    #[serde(default)]
+    pub new_component: Option<bool>,
+    /// With `new_component`: the component's name. Default: `Component1`, `Component2`…
+    #[serde(default)]
+    pub component_name: Option<String>,
     /// The bodies a join, cut or intersect works on, by name. Default: every body in the active
     /// component.
     #[serde(default)]
@@ -759,7 +766,7 @@ fn loft_continuity<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::
         return Err(D::Error::custom(whole("`continuity` must be two words, one per end")));
     };
     for word in words {
-        params::continuity(LOFT, Some(word), "a `continuity` entry", Construction::Bridge).map_err(|e| D::Error::custom(whole(message(e))))?;
+        params::continuity(LOFT, Some(word), "a `continuity` entry", Construction::LoftEnds).map_err(|e| D::Error::custom(whole(message(e))))?;
     }
     Ok(Some(v))
 }
@@ -934,6 +941,12 @@ pub struct SurfaceLoftParams {
     /// surface's normal, as surface lofts saved before it build.
     #[serde(default)]
     pub faced: Option<bool>,
+    /// Ends above g0 through planar sketch sections leave towards the next section's centre,
+    /// sampled, as surface lofts saved before #20545 build them. Default: false, each such end
+    /// square to its section's plane, meeting the straight extrusion of the section with the
+    /// continuity asked, exactly, as `solid.loft`'s.
+    #[serde(default)]
+    pub sampled_ends: Option<bool>,
     /// A result whose shells close stays a surface body, which Stitch makes a solid. Default:
     /// true. False makes a solid of it, as features saved before it keep.
     #[serde(default)]
@@ -958,8 +971,8 @@ fn patch_word() -> Value {
 
 /// The words a patch's `continuity` may be, as the handler spells them out when it is neither.
 fn patch_continuity_words() -> String {
-    let (lowest, highest) = Construction::Patch.orders();
-    solidcraft_kernel::Continuity::words(lowest, highest)
+    let levels = solidcraft_kernel::solidcore_levels(Construction::Patch);
+    solidcraft_kernel::Continuity::words(levels.lowest, levels.highest)
 }
 
 /// One `{edge, g}` list of a patch's `continuity`, read as `patch_continuity` reads it, with its

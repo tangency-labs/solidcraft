@@ -7,7 +7,7 @@ use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::f64::consts::{PI, TAU};
 
-use solidcraft_kernel::api::record::Vec3;
+use cad_values::Vec3;
 use solidcraft_sketch::linalg;
 
 use super::{
@@ -148,8 +148,12 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
     };
     let asm = expanded.as_ref().map_or(&doc.assembly, |x| &x.assembly);
     let start = expanded.as_ref().map(|x| x.start()).unwrap_or_default();
-    let vals = joint_values(asm);
     let held_contents = doc.rigid_group_joints();
+    // As the solve takes them: two occurrences several joints lock together are one rigid joint,
+    // which adds no values to the chain or its loops.
+    let collapsed = super::rigid_pairs::collapse(doc, asm, st, &Held::new(), &held_contents);
+    let asm = collapsed.as_ref().map_or(asm, |c| &c.assembly);
+    let vals = joint_values(asm);
     let built = build(doc, asm, st, &held_contents, &vals, &mut Solution::default(), start);
     let tree = &built.tree;
     if tree.fixed.contains_key(&r.occurrence) {
@@ -157,6 +161,11 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
     }
     if !tree.parent.contains_key(&r.occurrence) {
         return Err("no joint places it: it is not connected to anything grounded (ground a part, or join it to a grounded part)".into());
+    }
+    // The solve places it through a hold of its own joined group, which nothing fixed reaches: a
+    // drive of that group moves nothing (#26373), so a drag that would move it says the same.
+    if built.afloat.contains(&r.occurrence) {
+        return Err("it is not connected to anything grounded (ground a part, or join it to a grounded part)".into());
     }
     let linked: BTreeSet<(u64, usize)> = asm.links.iter().map(|l| (l.b, l.ib)).collect();
     let allowed = |id: &u64| r.joints.as_ref().is_none_or(|js| js.contains(id));

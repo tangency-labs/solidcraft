@@ -6,9 +6,9 @@
 use crate::dialogs::put;
 use crate::dialogs::tool_body::{ToolBody, render};
 use crate::tool_form::{Accessory, Content, Control, Field, Report};
+use cad_values::{Vec2, Vec3};
 use egui::{Align2, Color32, FontId, Pos2, Rect, Stroke, pos2, vec2};
 use serde_json::{Map, Value, json};
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::hardware_catalog::{HardwareKind, hardware_size, hardware_sizes_of};
@@ -33,6 +33,15 @@ const HARDWARE_LABELS: [&str; 4] = ["ui.hardware_kind_nut", "ui.hardware_kind_fl
 const HARDWARE_OWN_KEYS: [&str; 5] = ["single_point", "flip", "position_exprs", "all_points", "diameter_for"];
 
 const CORNER_KINDS: [CornerJoinKind; 3] = [CornerJoinKind::Butt, CornerJoinKind::PartialOverlap, CornerJoinKind::FullOverlap];
+
+/// The id of the Jog window's "Measure" row (how the offset is measured). Its own id (#28027):
+/// the bare label "Measure" is the Measure command's. A language that has no text for the row
+/// yet shows its word for Measure, as it did before, not the English one.
+pub(crate) fn jog_measure_label() -> &'static str {
+    const OWN: &str = "ui.sheet_jog.measure";
+    let untranslated = solidcraft_ui_text::tr_by_id(OWN) == solidcraft_ui_text::Locale::for_language("en").text(OWN);
+    if untranslated && solidcraft_ui_text::language() != "en" { "ui.measure" } else { OWN }
+}
 
 const FOLD_POSITIONS: [&str; 4] = ["centerline", "start", "end", "mould"];
 const FOLD_POSITION_LABELS: [&str; 4] = ["Centerline", "Start of Bend", "End of Bend", "Outside Mould Line"];
@@ -1138,7 +1147,7 @@ impl StretchFields {
             ),
             Field::expr(angle, "Angle", &mut row.angle, "").with_quantity(Quantity::Angle).target(angle_name),
             Field::expr(height, "Height", &mut row.height, "").with_quantity(Quantity::Length).target(height_name),
-            Field::choice(way, "ui.fillet_turn", &mut self.way, &BEND_WAY_LABELS),
+            Field::choice(way, "sheet.flange.turn_direction", &mut self.way, &BEND_WAY_LABELS),
         ]
     }
 }
@@ -1279,7 +1288,7 @@ impl BendRow {
             ),
             Field::expr(a, "Angle", angle, "").with_quantity(Quantity::Angle).target(at),
             Field::expr(h, "Height", height, "").with_quantity(Quantity::Length).target(ht),
-            Field::choice(way, "ui.fillet_turn", &mut self.way, &BEND_WAY_LABELS),
+            Field::choice(way, "sheet.flange.turn_direction", &mut self.way, &BEND_WAY_LABELS),
         ]
     }
 }
@@ -1507,7 +1516,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Sm, inputs: &m
                 host,
                 [
                     Field::expr("sm_jog_offset", "Offset", offset, ""),
-                    Field::choice("sm_jog_measure", "Measure", measure, &JOG_MEASURE_LABELS),
+                    Field::choice("sm_jog_measure", jog_measure_label(), measure, &JOG_MEASURE_LABELS),
                     Field::expr("sm_jog_angle", "Angle", angle, ""),
                     Field::choice("sm_jog_pos", "Bend Line Position", position, &JOG_POSITION_LABELS),
                     Field::expr("sm_jog_radius", "Bend Radius", radius, solidcraft_ui_text::tr_label("from the rule")),
@@ -2985,18 +2994,26 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
 
 // ---- view ----
 
-/// The direction an edge flange grows from its first edge: out of the sheet's larger
-/// neighbouring face (flipped with Flip). A hem's handle runs along the hem instead
+/// The direction an edge flange's height grows from its first edge: along the flange at its
+/// angle, turned from straight out of the edge toward the sheet's larger neighbouring face's
+/// normal (the other way with Flip). A hem's handle runs along the hem instead
 /// ([`hem_handle`]).
 pub fn arrow(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
     let Kind::Sheet(k) = &d.kind else { return None };
-    let flip = match k {
-        Sm::Flange { ty: 1, flip, .. } => *flip,
+    let (flip, angle) = match k {
+        Sm::Flange { ty: 1, flip, angle, .. } => (*flip, angle),
         Sm::Hem { .. } => return hem_handle(app, d).map(|(_, dir)| dir),
         _ => return None,
     };
-    let (n, _, _) = edge_frame(app, d)?;
-    Some(if flip { -n } else { n })
+    let (n, end, _) = edge_frame(app, d)?;
+    // The height runs along the flange to its far edge (#26178). The flange leaves the edge
+    // straight out of the sheet (along the end face's normal) and turns through its bend angle
+    // toward its side of the sheet: a quarter turn stands it square, as the arrow was before.
+    // An angle that doesn't read yet keeps that square arrow.
+    let turn =
+        crate::length_input::eval(&app.session.doc, angle, ValueKind::Angle).ok().filter(|a| a.is_finite()).unwrap_or(std::f64::consts::FRAC_PI_2);
+    let side = if flip { -n } else { n };
+    Some(side * turn.sin() + end * turn.cos())
 }
 
 /// The sheet at the dialog's first picked edge: the unit normal of the larger neighbouring face

@@ -3210,3 +3210,34 @@ mod dump {
         println!("{}", serde_json::to_string(&v).unwrap());
     }
 }
+
+
+#[cfg(test)]
+mod bounded_drop_tests {
+    use super::*;
+
+    /// These are the classification rows whose target omissions were originally
+    /// certified individually. They now pass through the caller's production check
+    /// of the returned bound, without a test hook or captured solver inputs.
+    #[test]
+    fn target_bounded_classification_rows_keep_their_golden_answers() {
+        let golden = crate::golden::read(&crate::golden::default_dir(), Runner.id()).unwrap();
+        let cases = Runner.cases(&CaseContext { root: crate::case::repo_root(), seeds: 16 }).unwrap();
+        let names = [
+            "gen0029", "gen0330", "gen0463", "gen0515", "gen0562",
+            "gen0619", "gen0924", "gen1147", "gen1312", "gen1510",
+            "gen1724", "gen1733", "gen1737", "gen1874", "gen1947",
+        ];
+        let mut checked = 0;
+        for name in names {
+            let matching: Vec<_> = cases.iter().filter(|case| case.name == name).collect();
+            assert_eq!(matching.len(), 1, "{name}: expected exactly one live case");
+            let output = Runner.run_rust(matching[0]).unwrap();
+            let now = crate::golden::encode(name, &output);
+            let expected = golden.get(name).unwrap();
+            assert!(crate::golden::diff(expected, &now, Runner.abs_floors()).is_none(), "{name}: {now}");
+            checked += 1;
+        }
+        assert_eq!(checked, names.len());
+    }
+}
