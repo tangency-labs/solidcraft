@@ -17,6 +17,7 @@ use std::f64::consts::{PI, TAU};
 
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::Vec2;
+use solidcraft_kernel::planar;
 
 use crate::model::{CurveKind, Sketch};
 use crate::solver::{Analysis, Hold, SolveReport, held_points, solve_with};
@@ -106,13 +107,11 @@ impl Piece {
     /// line and a circular arc). A stored arc runs counter-clockwise from its start to its end.
     fn twice_area(&self, sk: &Sketch) -> Option<f64> {
         let (p, q) = (sk.point(self.from)?, sk.point(self.to)?);
-        let Some(c) = self.centre else { return Some(p.cross(q)) };
+        let Some(c) = self.centre else { return Some(planar::line_twice_area(p.into(), q.into())) };
         let c = sk.point(c)?;
         let CurveKind::Arc { a, b, .. } = sk.curves.get(self.curve)?.kind else { return None };
         let (start, end) = (sk.point(a)?, sk.point(b)?);
-        let sweep = ((end - c).angle() - (start - c).angle()).rem_euclid(TAU);
-        let r2 = (start - c).len() * (end - c).len();
-        let forward = c.cross(end - start) + r2 * sweep;
+        let forward = planar::arc_twice_area(c.into(), start.into(), end.into());
         Some(if self.from == a { forward } else { -forward })
     }
 
@@ -126,32 +125,6 @@ impl Piece {
         let sweep = ((end - c).angle() - (start - c).angle()).rem_euclid(TAU);
         Some((start - c).len() * sweep)
     }
-}
-
-/// Whether segments `a`-`b` and `c`-`d` meet, within `tol`.
-fn segments_meet(a: Vec2, b: Vec2, c: Vec2, d: Vec2, tol: f64) -> bool {
-    let side = |p: Vec2, q: Vec2, r: Vec2| {
-        let len = (q - p).len();
-        if len <= tol { 0.0 } else { (q - p).cross(r - p) / len }
-    };
-    let sign = |x: f64| {
-        if x > tol {
-            1
-        } else if x < -tol {
-            -1
-        } else {
-            0
-        }
-    };
-    let (d1, d2, d3, d4) = (sign(side(a, b, c)), sign(side(a, b, d)), sign(side(c, d, a)), sign(side(c, d, b)));
-    if d1 * d2 < 0 && d3 * d4 < 0 {
-        return true;
-    }
-    let within = |p: Vec2, q: Vec2, r: Vec2| {
-        let t = (r - p).dot(q - p);
-        t >= -tol * (q - p).len() && t <= (q - p).dot(q - p) + tol * (q - p).len()
-    };
-    (d1 == 0 && within(a, b, c)) || (d2 == 0 && within(a, b, d)) || (d3 == 0 && within(c, d, a)) || (d4 == 0 && within(c, d, b))
 }
 
 impl ClosedLoop {
@@ -193,7 +166,7 @@ impl ClosedLoop {
                     continue;
                 }
                 if let Some((c, d)) = line(j)
-                    && segments_meet(a, b, c, d, tol)
+                    && planar::segments_meet(a.into(), b.into(), c.into(), d.into(), tol)
                 {
                     return false;
                 }

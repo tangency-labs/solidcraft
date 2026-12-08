@@ -6,6 +6,7 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::Vec2;
+use solidcraft_kernel::planar;
 
 use crate::{Constraint, ConstraintKind, Curve, CurveKind, Sketch, SketchError};
 
@@ -217,15 +218,8 @@ impl SketchPolygon {
     /// `sides` sides one of which runs from `a` to `b`, the polygon on its left. `None`: the
     /// points are less than 1e-9 apart.
     pub fn from_edge(a: Vec2, b: Vec2, sides: usize) -> Option<(Vec2, f64, f64)> {
-        let length = a.dist(b);
-        if length < 1e-9 {
-            return None;
-        }
-        let dir = (b - a).normalized()?;
-        let half = PI / sides as f64;
-        let radius = length / (2.0 * half.sin());
-        let center = (a + b) * 0.5 + dir.perp() * (radius * half.cos());
-        Some((center, radius, (a - center).angle()))
+        let (center, radius, angle) = planar::regular_polygon_on_edge(a.into(), b.into(), sides)?;
+        Some((center.into(), radius, angle))
     }
 
     /// Whether the outline in `sk` is turned as `rotation` says, within `tolerance`: every corner
@@ -241,8 +235,7 @@ impl SketchPolygon {
         for (id, expected) in self.curves.iter().zip(Self::corner_directions(self.sides, self.mode, self.rotation)) {
             let side = sk.curves.get(sk.curve_index(id)?)?;
             let CurveKind::Line { a, .. } = side.kind else { return None };
-            let toward = (sk.point(a)? - center).normalized()?;
-            turned &= toward.dist(expected) <= tolerance;
+            turned &= planar::faces_direction(center.into(), sk.point(a)?.into(), expected.into(), tolerance)?;
         }
         Some(turned)
     }

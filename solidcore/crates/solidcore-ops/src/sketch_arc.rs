@@ -1,8 +1,9 @@
 //! The 2D arithmetic of a sketch's arc snaps, on plain `[f64; 2]` points and directions: the
 //! circle through three points, the arc a typed radius or sweep gives, the tangent arc, the
 //! perpendicular bisector's centre and the direction a curve leaves a point in, the side of a
-//! sketch curve a profile lies on, the circle a curve drawn as short lines lies on, and the
-//! shorter piece of a circle another circle crosses. The
+//! sketch curve a profile lies on, the circle a curve drawn as short lines lies on, the
+//! shorter piece of a circle another circle crosses, a closed loop's area terms, whether two
+//! segments meet, the regular polygon on an edge and whether a corner faces its direction. The
 //! numbers are the kernel's (`solidcore::math`, `*_2d`); ops passes them on, so an application
 //! computes none.
 
@@ -140,6 +141,51 @@ pub fn arc_third_point(
     math::arc_third_point_2d(s, e, h, radius, sweep)
 }
 
+/// Twice the signed area the segment from `p` to `q` sweeps about the origin: its term of a
+/// closed loop's area sum (positive counter-clockwise).
+#[must_use]
+pub fn line_twice_area(p: [f64; 2], q: [f64; 2]) -> f64 {
+    math::line_twice_area_2d(p, q)
+}
+
+/// Twice the signed area the arc about `centre` from `start` counter-clockwise to `end` sweeps
+/// about the origin: its term of a closed loop's area sum. Run from `end` to `start` it negates.
+#[must_use]
+pub fn arc_twice_area(centre: [f64; 2], start: [f64; 2], end: [f64; 2]) -> f64 {
+    math::arc_twice_area_2d(centre, start, end)
+}
+
+/// Whether the segments `a`-`b` and `c`-`d` meet, within `tol`: they cross, or an end of one
+/// lies within `tol` of the other.
+#[must_use]
+pub fn segments_meet(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2], tol: f64) -> bool {
+    math::segments_meet_2d(a, b, c, d, tol)
+}
+
+/// The regular polygon of `sides` sides with the edge from `a` to `b`, on the edge's left: its
+/// centre, the radius of its corners' circle and the angle of `a` from the centre; `None` where
+/// the ends coincide.
+#[must_use]
+pub fn regular_polygon_on_edge(
+    a: [f64; 2],
+    b: [f64; 2],
+    sides: usize,
+) -> Option<([f64; 2], f64, f64)> {
+    math::regular_polygon_on_edge_2d(a, b, sides)
+}
+
+/// Whether the unit direction from `centre` to `p` is within `tolerance` of the unit direction
+/// `dir`; `None` where `p` is on `centre`.
+#[must_use]
+pub fn faces_direction(
+    centre: [f64; 2],
+    p: [f64; 2],
+    dir: [f64; 2],
+    tolerance: f64,
+) -> Option<bool> {
+    math::faces_direction_2d(centre, p, dir, tolerance)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,5 +282,41 @@ mod tests {
         assert!(on_line([-1.992, -3.006], o, d, 0.011));
         // A direction of no length gives no line.
         assert!(!on_line(o, o, [0.0, 0.0], 1.0));
+    }
+
+    #[test]
+    fn loop_areas_segment_meetings_and_polygons_are_the_kernel_s() {
+        assert_eq!(line_twice_area([1.0, 0.0], [0.0, 1.0]), 1.0);
+        let arc = arc_twice_area([0.0, 0.0], [1.0, 0.0], [-1.0, 0.0]);
+        assert!((arc - core::f64::consts::PI).abs() < 1e-12);
+        assert!(segments_meet(
+            [0.0, 0.0],
+            [2.0, 2.0],
+            [0.0, 2.0],
+            [2.0, 0.0],
+            1e-9
+        ));
+        assert!(!segments_meet(
+            [0.0, 0.0],
+            [2.0, 0.0],
+            [0.0, 1.0],
+            [2.0, 1.0],
+            1e-9
+        ));
+        let (centre, radius, _) = regular_polygon_on_edge([0.0, 0.0], [2.0, 0.0], 4).unwrap();
+        assert!(near(centre, [1.0, 1.0]) && (radius - core::f64::consts::SQRT_2).abs() < 1e-12);
+        assert_eq!(regular_polygon_on_edge([1.0, 1.0], [1.0, 1.0], 4), None);
+        assert_eq!(
+            faces_direction([0.0, 0.0], [0.0, 3.0], [0.0, 1.0], 1e-9),
+            Some(true)
+        );
+        assert_eq!(
+            faces_direction([0.0, 0.0], [3.0, 0.0], [0.0, 1.0], 1e-9),
+            Some(false)
+        );
+        assert_eq!(
+            faces_direction([0.0, 0.0], [0.0, 0.0], [0.0, 1.0], 1e-9),
+            None
+        );
     }
 }

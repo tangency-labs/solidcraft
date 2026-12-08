@@ -2,7 +2,8 @@
 //! the arcs a sketch tool draws from its picks, the circle a curve drawn as short lines lies on, the side of a sketch curve a region lies on, the turn
 //! between two path directions, a frame section's corners, paper strokes and the runs a round-joined
 //! line is stroked in, where a board's drilled hole reaches, whether a path runs through a
-//! profile's inside, and a sketch plane's normal and points
+//! profile's inside, a sketch loop's area terms, whether two segments meet, a regular polygon on
+//! an edge, and a sketch plane's normal and points
 //! as a sketch solver holds them.
 
 use solidcraft_kernel_api::record::{Loop2, Plane, Vec2, Vec3};
@@ -143,6 +144,52 @@ pub fn left_side_inside_circle(centre: [f64; 2], radius: f64, sweep: f64, c: [f6
 pub fn shorter_piece_middle(c: [f64; 2], r: f64, toward: [f64; 2], x: [f64; 2]) -> Option<[f64; 2]> {
     match which(OpKind::Planar) {
         Which::Solidcore => Solidcore.shorter_piece_middle(c, r, toward, x),
+    }
+}
+
+/// Twice the signed area the segment from `p` to `q` sweeps about the origin: its term of a
+/// closed loop's area sum (positive counter-clockwise).
+#[must_use]
+pub fn line_twice_area(p: [f64; 2], q: [f64; 2]) -> f64 {
+    match which(OpKind::Planar) {
+        Which::Solidcore => Solidcore.line_twice_area(p, q),
+    }
+}
+
+/// Twice the signed area the arc about `centre` from `start` counter-clockwise to `end` sweeps
+/// about the origin: its term of a closed loop's area sum. Run from `end` to `start` it negates.
+#[must_use]
+pub fn arc_twice_area(centre: [f64; 2], start: [f64; 2], end: [f64; 2]) -> f64 {
+    match which(OpKind::Planar) {
+        Which::Solidcore => Solidcore.arc_twice_area(centre, start, end),
+    }
+}
+
+/// Whether the segments `a`-`b` and `c`-`d` meet, within `tol`: they cross, or an end of one
+/// lies within `tol` of the other.
+#[must_use]
+pub fn segments_meet(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2], tol: f64) -> bool {
+    match which(OpKind::Planar) {
+        Which::Solidcore => Solidcore.segments_meet(a, b, c, d, tol),
+    }
+}
+
+/// The regular polygon of `sides` sides with the edge from `a` to `b`, on the edge's left: its
+/// centre, the radius of its corners' circle and the angle of `a` from the centre; `None` where
+/// the ends coincide.
+#[must_use]
+pub fn regular_polygon_on_edge(a: [f64; 2], b: [f64; 2], sides: usize) -> Option<([f64; 2], f64, f64)> {
+    match which(OpKind::Planar) {
+        Which::Solidcore => Solidcore.regular_polygon_on_edge(a, b, sides),
+    }
+}
+
+/// Whether the unit direction from `centre` to `p` is within `tolerance` of the unit direction
+/// `dir`; `None` where `p` is on `centre`.
+#[must_use]
+pub fn faces_direction(centre: [f64; 2], p: [f64; 2], dir: [f64; 2], tolerance: f64) -> Option<bool> {
+    match which(OpKind::Planar) {
+        Which::Solidcore => Solidcore.faces_direction(centre, p, dir, tolerance),
     }
 }
 
