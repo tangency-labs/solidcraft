@@ -5240,7 +5240,7 @@ fn copy_through(
     // pushed below, after it, as before.
     let mut batch = sk.batch();
     #[cfg(test)]
-    copy_through_tests::count_id_scan();
+    tests::count_id_scan();
     let mut map: Vec<(usize, usize)> = Vec::new();
     // `map` stays the callers' list of pairs; `copy_of` finds a point's copy in one lookup. The
     // first pair for a point wins, as the search of `map` from its front found it (`pts` lists
@@ -5254,7 +5254,7 @@ fn copy_through(
     }
     let m = |q: usize| {
         #[cfg(test)]
-        copy_through_tests::count_map_probes(1);
+        tests::count_map_probes(1);
         copy_of.get(&q).copied().unwrap_or(q)
     };
     let mut made = Vec::new();
@@ -5312,10 +5312,6 @@ fn copy_through(
     }
     Ok((made, map))
 }
-
-#[cfg(test)]
-#[path = "sketch_copy_through_tests.rs"]
-mod copy_through_tests;
 
 fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.mirror";
