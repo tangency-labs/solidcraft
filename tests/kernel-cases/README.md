@@ -243,12 +243,16 @@ as the comparison is with the base itself. A case main's build could not run to 
 a warning, never failed, and a line accepting it is not called unneeded.
 
 Main may also have got faster, or fixed a case's output, after its recorded run, and a change that
-takes that back matches the recorded run. So every case that ran to its end also runs once on
-main's build, the cases in parallel as the area's own run does. One that looks slower there (1.3
-times, a margin for one run on a shared machine) or has another output is graded on the alternating
-runs as a difference is; the one run never fails a case by itself. These extra runs end by a
-deadline CI sets (`KERNEL_PERF_DEADLINE`), so they never outlast the job: a case they could not
-finish is shown as "not checked". Main's CLI itself is built within 20 minutes.
+takes that back matches the recorded run. So every case that ran to its end also runs on main's
+build, the cases in parallel as the area's own run does: once, or twice when it took 0.25 s or more
+here, so that one slow run there cannot hide a slowdown alone (a shorter case cannot fail on time,
+and its output does not depend on the machine). One that looks slower there on either run (1.3
+times, a margin for one run on a shared machine), calls the kernel twice as often, or has another
+output is graded on the alternating runs as a difference is; these runs never fail a case by
+themselves. The extra runs end by a deadline CI sets (`KERNEL_PERF_DEADLINE`), so they never
+outlast the job, and each area gets only its share of the time, after the later areas' own grading
+is set aside: a case they could not finish is shown as "not checked", and the report counts the
+cases that got no run on main's build at all. Main's CLI itself is built within 20 minutes.
 
 Before this, such a run only showed what it found: #27880 passed that way with three fillet cases 7
 to 18 times slower, and main got them (#28168). Outside the warning-only rollout

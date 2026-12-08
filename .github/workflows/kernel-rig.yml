@@ -308,7 +308,7 @@ jobs:
           # pull request for it). With main's run of the base itself, both lists are the same.
           git show "$sha:tests/kernel-cases/SLOWDOWNS_ACCEPTED" > "$out/SLOWDOWNS_ACCEPTED" 2>/dev/null || : > "$out/SLOWDOWNS_ACCEPTED"
           if [ -f "$out/OLDER" ]; then
-            echo "::notice::Speed and quality gate: main's last finished rig run before $BASE_SHA is run $id (commit $sha), and kernel code changed on main since. Main's CLI at $BASE_SHA is built next: if it builds, each case is checked on it (see the next notice); if not, what this comparison finds is shown and does not fail this change."
+            echo "::notice::Speed and quality gate: main's last finished rig run before $BASE_SHA is run $id (commit $sha), and kernel code changed on main since. Main's CLI at $BASE_SHA is built next: if it builds, the gate checks the cases on it within the job's time (see the next notice); if not, what this comparison finds is shown and does not fail this change."
           else
             echo "::notice::Speed and quality gate: comparing with main's recorded run $id (commit $sha) for main at $BASE_SHA."
           fi
@@ -346,9 +346,9 @@ jobs:
           [ "$(git rev-parse HEAD)" = "$here" ] || { echo "::error::Could not return to the change's commit $here after building main's CLI."; exit 1; }
           if [ -n "$built" ]; then
             if [ "${KERNEL_PERF_GATE:-}" = warn ]; then
-              echo "::notice::Speed and quality gate: main's CLI at $BASE_SHA was built, so each case is checked on it; in the gate's warning-only rollout (KERNEL_PERF_GATE=warn) what it finds is shown and does not fail this change."
+              echo "::notice::Speed and quality gate: main's CLI at $BASE_SHA was built, so the gate checks the cases on it within the job's time; in the gate's warning-only rollout (KERNEL_PERF_GATE=warn) what it finds is shown and does not fail this change."
             else
-              echo "::notice::Speed and quality gate: main's CLI at $BASE_SHA was built, so each case is checked on it, and fails as usual."
+              echo "::notice::Speed and quality gate: main's CLI at $BASE_SHA was built, so the gate checks the cases on it within the job's time. What it measures there fails as usual; a case it had no time for is shown as not checked and fails nothing."
             fi
           else
             echo "::warning::Main's CLI at $BASE_SHA could not be built, so the comparison with main's older recorded run stays report-only."
@@ -429,12 +429,38 @@ jobs:
           # a rollout that watches before it blocks; unset, the gate fails what it finds.
           KERNEL_PERF_GATE: ${{ vars.KERNEL_PERF_GATE }}
         run: |
-          # The gate's extra runs (on main's CLI, and the confirming runs with them) end by this time,
-          # so the job's 30 minutes leave room for the setup before this step and the uploads after
-          # it; a case they could not finish in is shown as not checked.
-          export KERNEL_PERF_DEADLINE=$(( $(date +%s) + 24 * 60 ))
+          # The gate's extra runs (on main's CLI, and the confirming runs with them) are optional: they
+          # must leave every later area the time its own grading needs, and the job's 30 minutes room
+          # for the setup before this step and the uploads after it. So they end by 24 minutes after
+          # this step starts, and each area may use for them only its share of what is left once the
+          # later areas' grading is set aside: their cases' time in main's recorded run (4 cases at a
+          # time, the ladder one at a time), twice for a slower change, and 30 s each to start (2
+          # minutes for an area main has no recorded run of). A case they could not finish in is
+          # shown as not checked.
+          end=$(( $(date +%s) + 24 * 60 ))
+          needs() {
+            python3 - "$@" <<'PY'
+          import json, math, sys
+          total = 0
+          for area in sys.argv[1:]:
+              try:
+                  rows = json.load(open(f"target/base/results/{area}/results.json"))
+              except (OSError, ValueError):
+                  total += 120
+                  continue
+              seconds = sum(float(r.get("process_seconds") or r.get("seconds") or 0) for r in rows if isinstance(r, dict))
+              total += math.ceil(2 * seconds / (1 if area == "ladder" else 4)) + 30
+          print(total)
+          PY
+          }
+          read -r -a areas <<< "$AREAS"
           failed=
-          for area in $AREAS; do
+          for i in "${!areas[@]}"; do
+            area=${areas[$i]}
+            later=("${areas[@]:$((i + 1))}")
+            now=$(date +%s)
+            share=$(( (end - now - $(needs "${later[@]}")) / (${#later[@]} + 1) ))
+            export KERNEL_PERF_DEADLINE=$(( now + (share > 0 ? share : 0) ))
             echo "::group::$area"
             # The speed and quality gate, when the build job fetched main's results for this area.
             perf=()

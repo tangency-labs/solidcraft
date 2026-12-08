@@ -1,8 +1,8 @@
 //! Orthogonal projection onto authored or least-squares line and plane axes.
 
 use super::{bad, finite, unit, MAX_POINTS};
-use crate::geom::matrix::Matrix;
-use crate::{Result, Vec3};
+use solidcore_kernel::geom::matrix::Matrix;
+use solidcore_kernel::{Result, Vec3};
 
 /// Geometric target for the projection.
 #[derive(Clone, Copy)]
