@@ -1427,7 +1427,8 @@ mod tests {
         h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
         h.app.session.doc_mut().plugin_data.insert("gears/blobs/table.bin".into(), vec![0, 1, 2, 255].into());
         let path = h.dir.join("Gears.json");
-        super::start(&mut h.app, "file.save_as", json!({"path": path.to_string_lossy()}));
+        assert!(!super::start(&mut h.app, "file.save_as", json!({"path": path.to_string_lossy()})), "no save started");
+        assert!(h.app.saving.is_none() && !h.app.file_picker_busy(), "the window is not held");
         super::tick(&mut h.app, true);
         assert!(!path.exists() && h.app.session.is_dirty(), "nothing written, nothing lost");
         let (text, _, error) = h.app.status.clone().unwrap();
