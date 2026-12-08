@@ -1,6 +1,6 @@
 //! Local axes from the accepted Form fitting charts and logical guide routes.
 use super::*;
-use solidcraft_geom::subdivision::{fitting::PatchChart, hierarchy::FaceFrameSite};
+use solidcraft_feature_forms::{fitting::PatchChart, hierarchy::FaceFrameSite};
 use solidcraft_kernel::api::Vec3;
 use std::collections::BTreeMap;
 

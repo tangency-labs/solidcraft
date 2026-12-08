@@ -97,7 +97,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "holes?: none|mounting|pads|all (default mounting: the board's mounting holes, every unplated hole and each hole of a MountingHole footprint; pads adds the plated holes of through-hole pads, all adds vias; a hole left out is solid board and closed copper, and a hole that reaches the board's edge or a cutout is always kept); ",
             "color?: \"#rrggbb\" or [r, g, b] (board substrate colour); ",
             "representation?: mesh|brep (the board itself; default brep: a solid whose faces can be picked); ",
-            "read_only?: bool (a design: saving to its own file is refused, file.save_as keeps the changes elsewhere); ",
+            "read_only?: bool (a design: saving to its own file is refused, file.save_as keeps the changes elsewhere; read_only: true sets a clean already-open tab read-only when reused, or opens a separate tab if it has unsaved edits); ",
             "linked_bodies?: all|folder (a design saved without the bodies of its linked designs and STEP files, file.save's `linked_bodies: false`: which linked files are read for them as it opens; default all; folder: only files in the design's own folder or below it, and the other links have no bodies until component.update_links reads them; warnings name each link not read); ",
             "verify?: bool (default false: a design's signature is checked and reported, `signature`) → open_elsewhere: {host, user, app, opened} when another SolidCraft has the design open (its lock file is fresh); ",
             "newer_file: {format, reads_up_to, unknown_changes, not_understood, notice} and warnings when a newer SolidCraft saved it: it opens all the same, and what this version can't read is named there and kept by saving",
@@ -2556,8 +2556,9 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         (Some(session), _) => session,
         (None, Some(doc)) => {
             // Otherwise another build's model is shown view-only while this build evaluates the
-            // design, when the caller asked to be given it. Not when this build kept its own.
-            if let (Some(stale), Some(show)) = (file.stale.as_ref().filter(|_| !kept_current), s.open_stale.take())
+            // design, when the caller asked to be given it. Not when this build kept its own. A
+            // signed file's model likewise: its signature does not cover it, so it is only shown.
+            if let (Some(stale), Some(show)) = (file.stale.as_ref().or(file.shown.as_ref()).filter(|_| !kept_current), s.open_stale.take())
                 && let Some(mut provisional) = Session::provisional_from(doc.clone(), stale)
             {
                 provisional = provisional.located_with(Some(path), checked.chain.clone());
@@ -2570,17 +2571,22 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         (None, None) => return Err(EngineError::Other(format!("{path}: the design could not be opened"))),
     }
     .located_with(Some(path), checked.chain.clone());
+    // A kept model this open did not take (one kept under another check mode) is no reason to
+    // leave the file's model uncompared: the design was evaluated here.
+    let kept_taken = kept_current && opened.model.recomputed == 0;
     let keep = kept.and_then(|kept| kept.prepare(&opened));
     // A kept model was kept only where the rebuild matched the file's stale model: nothing to
     // compare again. A model taken as it is is compared when its rebuild ends
     // ([`Session::settle_recheck`]).
-    let compare = !rebuild && !kept_current;
-    let reply = opened_design(s, opened, path, read_only, disk, checked, linked, file.stale.as_ref().filter(|_| compare))?;
+    let compare = !rebuild && !kept_taken;
+    // Nor with a model saved while its checks ran ([`solidcraft_doc::SavedModel::is_unchecked`]).
+    let reply = opened_design(s, opened, path, read_only, disk, checked, linked, file.stale.as_ref().filter(|m| compare && !m.is_unchecked()))?;
     if let Some(keep) = keep {
         keep.write(s);
     }
     if rebuild {
-        let saved = if from_file { file.stale } else { None };
+        // A model saved while its checks ran is no model to keep a body as.
+        let saved = if from_file { file.stale.filter(|m| !m.is_unchecked()) } else { None };
         s.recheck = super::open_saved_model::Recheck::start(s.doc.clone(), saved, s.model.state(), s.validation());
     }
     Ok(reply)
@@ -2782,17 +2788,36 @@ fn lock_file_advice(path: &str) -> Option<EngineError> {
     Some(EngineError::Other(format!("{path}: this is SolidCraft's lock file for {name}{holder}. Open {name} instead.")))
 }
 
+/// Whether `path`, one the caller may read, names nothing at all: not a file that is there and
+/// cannot be reached.
+fn nothing_at(path: &str) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    return matches!(std::fs::metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound);
+    #[cfg(target_arch = "wasm32")]
+    return !solidcraft_io::vfs::exists(path);
+}
+
 /// Why a file read as a design could not be: with a design's own extension, what the reader said;
 /// with any other, that SolidCraft does not open that kind of file (#18465). A file of another
 /// CAD program reaches the design reader because nothing else claims it, and its words about a
 /// "design container" or an environment resource say nothing of that. An importer plugin can add
-/// support for the format (Preferences › Plugins) (#19238).
+/// support for the format (Preferences › Plugins) (#19238). A path that names no file is said to
+/// be not found, whatever its extension (#28160).
 fn unreadable_design(path: &str, reason: &str) -> EngineError {
     if let Some(error) = lock_file_advice(path) {
         return error;
     }
+    // A path with nothing at it is not a file of an unknown kind (#28160). Only said of a path
+    // this caller may read: outside its folders the reader's refusal stands, and inside them a
+    // folder that is not there is named by the check. A file that is there and cannot be
+    // reached (no permission) keeps the reader's words.
+    match solidcraft_io::vfs::check(path) {
+        Ok(()) if nothing_at(path) => return EngineError::Other(format!("{path}: file not found")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return EngineError::Other(error.to_string()),
+        _ => {}
+    }
     let extension = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or_default();
-    if matches!(extension.to_ascii_lowercase().as_str(), "sc" | "solidcraft" | "json") {
+    if solidcraft_io::is_design_path(path) || solidcraft_io::is_drawing_path(path) {
         return EngineError::Other(format!("{path}: {reason}"));
     }
     let kind = if extension.is_empty() { "this file".to_string() } else { format!(".{extension} files") };
@@ -3326,6 +3351,10 @@ fn write_bytes(
     // A design still rebuilt beside the window (it opened as another build's saved model) is
     // saved as this build computes it: its rebuild ends first.
     let mut notes: Vec<String> = s.settle_recheck(true);
+    // A rebuild still pending (a live link edit holds it): the model shown is another build's,
+    // which a save never keeps as this build's. The design is saved without it, and opening it
+    // evaluates the design.
+    let cache = cache && !s.rechecking();
     // Before the bytes are made: a check that ends meanwhile leaves this save without the cache.
     let skip_reason = cache.then(|| s.model.cache_skip_reason(&s.design_saved(Some(path)))).flatten();
     let chain = s.provenance_chain.clone().unwrap_or_default();
@@ -4101,14 +4130,16 @@ fn rolled_back_feature_needs_body_names(f: &solidcraft_doc::Feature) -> bool {
 
 /// The evaluated model a save keeps, so opening need not rebuild it: only the finished evaluation
 /// of `design`, the document saved (no sketch being edited, no uncaptured moves; valid features
-/// are still kept when another feature has an error, #18815), and none while an import's SMLib
-/// check of its parts still runs: the save does not wait for it
-/// ([`solidcraft_doc::Model::saved_if_checked`], #20133).
+/// are still kept when another feature has an error, #18815). While an import's SMLib check of
+/// its parts or a feature's check still runs, the save does not wait for it (#20133): it keeps
+/// the model as it stands, marked unchecked, which no build takes as the design's model but a
+/// window shows at once while it rebuilds the design
+/// ([`solidcraft_doc::Model::saved_unchecked`]).
 fn saved_geometry(s: &Session, design: &Document) -> Option<solidcraft_doc::SavedModel> {
     if s.active_sketch.is_some() || !s.pending_moves.is_empty() || s.model.state().bodies.is_empty() {
         return None;
     }
-    s.model.saved_if_checked(design)
+    s.model.saved_if_checked(design).or_else(|| s.model.saved_unchecked(design))
 }
 
 /// [`saved_geometry`] without waiting for the imports' checks ([`solidcraft_doc::Model::saved_now`]).
@@ -4821,18 +4852,44 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_arg(p, cmd)?;
     let bodies = string_list(cmd, p, "bodies")?;
     let stamp = crate::schema::file::step_stamp(p.get("stamp"), Format::Step, None).map_err(|e| bad(cmd, e))?.unwrap_or(false);
-    if let Some(value) = p.get("face_names").filter(|value| !value.is_null()) {
-        let names: solidcraft_io::StepFaceNames = serde_json::from_value(value.clone()).map_err(|e| bad(cmd, format!("face_names: {e}")))?;
-        if !names.is_empty() {
-            if bodies.is_empty() && !s.doc.occurrences.is_empty() {
-                return Err(bad(cmd, "supply bodies to export named faces in a flat STEP file for an assembly"));
-            }
-            let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
-            let proof_notes = prove_for_export(s, &bodies)?;
-            let (bytes, warnings) = solidcraft_io::export_named_step(&s.doc.painted(&*s.world_state()?), &bodies, &names, &name, &s.doc.metadata)?;
-            let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
-            return write_export_reply(path, Format::Step, &bytes, warnings, proof_notes, stamped);
+    let pmi = match p.get("pmi") {
+        None | Some(Value::Null) => false,
+        Some(value) => value.as_bool().ok_or_else(|| bad(cmd, "`pmi` must be true or false"))?,
+    };
+    let names: Option<solidcraft_io::StepFaceNames> = match p.get("face_names").filter(|value| !value.is_null()) {
+        Some(value) => Some(serde_json::from_value(value.clone()).map_err(|e| bad(cmd, format!("face_names: {e}")))?),
+        None => None,
+    };
+    if pmi {
+        if bodies.is_empty() && !s.doc.occurrences.is_empty() {
+            return Err(bad(cmd, "supply bodies to export PMI in a flat STEP file for an assembly"));
         }
+        let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
+        let proof_notes = prove_for_export(s, &bodies)?;
+        let state = s.doc.painted(&*s.world_state()?);
+        let (bytes, warnings, report) =
+            solidcraft_io::export_step_with_pmi(&state, &bodies, names.as_ref(), &name, &s.doc.metadata, &s.doc.annotations, &s.doc.units)?;
+        let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
+        let mut reply = write_export_reply(path, Format::Step, &bytes, warnings, proof_notes, stamped)?;
+        reply["pmi"] = serde_json::to_value(crate::schema::file::PmiWritten {
+            datums: report.datums,
+            tolerances: report.tolerances,
+            not_written: report.not_written,
+        })
+        .map_err(|e| EngineError::Other(e.to_string()))?;
+        return Ok(reply);
+    }
+    if let Some(names) = names
+        && !names.is_empty()
+    {
+        if bodies.is_empty() && !s.doc.occurrences.is_empty() {
+            return Err(bad(cmd, "supply bodies to export named faces in a flat STEP file for an assembly"));
+        }
+        let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
+        let proof_notes = prove_for_export(s, &bodies)?;
+        let (bytes, warnings) = solidcraft_io::export_named_step(&s.doc.painted(&*s.world_state()?), &bodies, &names, &name, &s.doc.metadata)?;
+        let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
+        return write_export_reply(path, Format::Step, &bytes, warnings, proof_notes, stamped);
     }
     export_to_stamped(s, cmd, path, Format::Step, &bodies, &[], solidcraft_io::MeshQuality::default(), true, stamp)
 }
@@ -7737,6 +7794,155 @@ Shape { geometry Box { size 2 2 2 } }",
         let _ = edited.settle_recheck(true);
         assert!(!edited.rechecking());
         assert_eq!(edited.doc.features.len(), 2, "nothing kept over an edit");
+
+        // Rolled back while it rebuilds: rebuilt again as it stands, nothing put back past the
+        // marker.
+        let mut rolled = windowed();
+        rolled.execute("doc.open", &json!({"path": path})).unwrap();
+        rolled.execute("timeline.rollback", &json!({"position": 0})).unwrap();
+        let _ = rolled.settle_recheck(true);
+        assert!(!rolled.rechecking());
+        assert_eq!(rolled.doc.features.len(), 2, "nothing kept past a rolled-back marker");
+
+        // Kept as saved (worked out on the rebuild's thread): another design for a plugin's
+        // token, and one undo step that gives the rebuilt body back.
+        let mut kept = windowed();
+        kept.execute("doc.open", &json!({"path": path})).unwrap();
+        let token = kept.design_token();
+        let undo = kept.undo.len();
+        assert!(!kept.settle_recheck(true).is_empty());
+        assert_eq!(kept.doc.features.len(), 4);
+        assert_ne!(kept.design_token(), token, "the token moves with the design");
+        assert_eq!(kept.undo.len(), undo + 1);
+
+        // The stepped open under another check mode than the window's: the model is not taken,
+        // the design is evaluated, and compared with it as an open that rebuilt first is.
+        let mut steps = super::open_steps::OpenSteps::start(&json!({"path": path}), solidcraft_kernel::Validation::Off).unwrap().unwrap();
+        while steps.step() {}
+        let mut stepped = Session::default();
+        assert_ne!(stepped.validation(), solidcraft_kernel::Validation::Off);
+        steps.finish(&mut stepped).unwrap();
+        assert!(!stepped.rechecking());
+        assert_eq!(stepped.doc.features.len(), 4, "the body is kept as saved");
+    }
+
+    /// An edit made before the rebuild beside the window lands keeps the model another build saved
+    /// with its undo step. Once this build's rebuild is taken, undo and redo never bring that model
+    /// back: the step is evaluated by this build, so a save never writes the other build's bodies
+    /// as this build's model. A command that ran on a copy of the design while it rebuilt, and
+    /// comes back after the rebuild landed, carries the other build's results too: the design is
+    /// rebuilt beside the window again.
+    #[test]
+    fn a_step_taken_before_the_rebuild_beside_the_window_never_brings_another_builds_model_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let windowed = || Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": 30})).unwrap();
+        s.execute("solid.fillet", &json!({"edges": [[10, 10, 30]], "radius": 2})).unwrap();
+        // That build made Block 40 tall from the same features (this build makes it 30 tall).
+        let mut other = Session::default();
+        other.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": 40})).unwrap();
+        other.execute("solid.fillet", &json!({"edges": [[10, 10, 40]], "radius": 2})).unwrap();
+        let mut differs = s.model.saved(&s.doc).unwrap();
+        differs.bodies = other.model.saved(&other.doc).unwrap().bodies;
+        let path = with_stale_model(dir.path(), "differs.sc", &s.doc, &differs);
+        let fillet = s.doc.features[1].id;
+        let close = |a: &[(String, f64)], b: &[(String, f64)]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x.1 - y.1).abs() < 1e-6);
+
+        // Undo after the rebuild landed.
+        let mut opened = windowed();
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        assert!(close(&volumes(&opened), &volumes(&other)), "shown as saved");
+        opened.execute("timeline.suppress", &json!({"feature": fillet, "suppressed": true})).unwrap();
+        // Edited meanwhile: rebuilt as it is now, said where it differs, nothing kept as saved.
+        let _ = opened.settle_recheck(true);
+        assert!(!opened.rechecking());
+        assert_eq!(opened.doc.features.len(), 2, "nothing kept over an edit");
+        opened.execute("edit.undo", &json!({})).unwrap();
+        assert!(!opened.doc.features[1].suppressed);
+        assert!(close(&volumes(&opened), &volumes(&s)), "undo evaluates with this build: {:?}", volumes(&opened));
+        let again = dir.path().join("undone.sc");
+        opened.execute("file.save_as", &json!({"path": again})).unwrap();
+        let mut reread = Session::default();
+        reread.execute("doc.open", &json!({"path": again})).unwrap();
+        assert_eq!(reread.model.recomputed, 0, "saved as this build's model");
+        assert!(close(&volumes(&reread), &volumes(&s)), "the saved model is this build's: {:?}", volumes(&reread));
+
+        // Redo after the rebuild landed.
+        let mut redone = windowed();
+        redone.execute("doc.open", &json!({"path": path})).unwrap();
+        redone.execute("timeline.suppress", &json!({"feature": fillet, "suppressed": true})).unwrap();
+        redone.execute("edit.undo", &json!({})).unwrap();
+        let _ = redone.settle_recheck(true);
+        assert!(!redone.rechecking());
+        redone.execute("edit.redo", &json!({})).unwrap();
+        assert!(redone.doc.features[1].suppressed);
+        let mut box_only = Session::default();
+        box_only.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": 30})).unwrap();
+        assert!(close(&volumes(&redone), &volumes(&box_only)), "redo evaluates with this build: {:?}", volumes(&redone));
+
+        // A command run on a copy while it rebuilt, accepted after the rebuild landed.
+        let mut accepted = windowed();
+        accepted.execute("doc.open", &json!({"path": path})).unwrap();
+        accepted.execute("timeline.suppress", &json!({"feature": fillet, "suppressed": true})).unwrap();
+        let mut copy = accepted.scratch();
+        copy.execute("timeline.suppress", &json!({"feature": fillet, "suppressed": false})).unwrap();
+        let _ = accepted.settle_recheck(true);
+        assert!(!accepted.rechecking());
+        accepted.accept_computed(copy).unwrap();
+        assert!(accepted.rechecking(), "built on the other build's model: rebuilt beside the window again");
+        let _ = accepted.settle_recheck(true);
+        assert!(!accepted.rechecking());
+        assert!(close(&volumes(&accepted), &volumes(&s)), "this build's model: {:?}", volumes(&accepted));
+    }
+
+    /// A window opening a signed design shows the model its file keeps at once, view-only
+    /// (its signature does not cover the cache), and evaluates the design from its timeline as
+    /// before: the design's model is this build's, and nothing is kept from the cache.
+    #[test]
+    fn a_signed_design_is_shown_view_only_at_once_while_it_is_evaluated() {
+        use std::io::{Read as _, Write as _};
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": 30})).unwrap();
+        let saved = s.model.saved(&s.doc).unwrap();
+        let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap();
+        // The file as a signed save writes it, as far as opening goes: a provenance entry.
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+        let mut out = std::io::Cursor::new(Vec::new());
+        let mut zip = zip::ZipWriter::new(&mut out);
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).unwrap();
+            let name = entry.name().unwrap().to_string();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).unwrap();
+            zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(&data).unwrap();
+        }
+        zip.start_file("provenance/log.cbor", zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(b"unverified").unwrap();
+        zip.finish().unwrap();
+        let path = dir.path().join("signed.sc");
+        std::fs::write(&path, out.into_inner()).unwrap();
+        let shown = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = shown.clone();
+        let mut opened = Session {
+            open_stale: Some(Box::new(move |provisional: Session| {
+                seen.lock().unwrap().push((provisional.provisional, provisional.model.state().bodies.len()));
+            })),
+            ..Session::default()
+        };
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        assert_eq!(*shown.lock().unwrap(), vec![(true, 1)], "shown view-only at once");
+        assert!(opened.model.recomputed > 0 && !opened.provisional && !opened.rechecking(), "evaluated from its timeline");
+        assert_eq!(volumes(&opened), volumes(&s));
+        // The stepped open shows it too.
+        let mut steps = super::open_steps::OpenSteps::start(&json!({"path": path}), solidcraft_kernel::Validation::default()).unwrap().unwrap();
+        assert!(steps.take_provisional().is_some_and(|p| p.provisional));
+        while steps.step() {}
+        let mut stepped = Session::default();
+        steps.finish(&mut stepped).unwrap();
+        assert!(stepped.model.recomputed > 0 && !stepped.rechecking());
     }
 
     /// The model a design file keeps, computed by another build, as `doc.open` reads it: the
@@ -7767,6 +7973,46 @@ Shape { geometry Box { size 2 2 2 } }",
         let path = dir.join(name);
         std::fs::write(&path, out.into_inner()).unwrap();
         path
+    }
+
+    /// A model saved while the checks of its features ran ([`solidcraft_doc::Model::saved_unchecked`])
+    /// is written as another build's: no build takes it as the design's model, so a script's open
+    /// evaluates the design, while a window shows it at once and rebuilds the design beside
+    /// itself. The rebuild is never compared with it: a body the checks would have changed is
+    /// not kept as it was saved.
+    #[test]
+    fn a_model_saved_while_its_checks_ran_opens_at_once_in_a_window_and_is_never_kept_as_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let windowed = || Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": 30})).unwrap();
+        s.execute("solid.fillet", &json!({"edges": [[10, 10, 30]], "radius": 2})).unwrap();
+        assert!(s.model.saved_unchecked(&s.doc).is_none(), "no check runs: the model is saved as checked");
+        // The bodies as shown before a check ended: 40 tall.
+        let mut other = Session::default();
+        other.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": 40})).unwrap();
+        other.execute("solid.fillet", &json!({"edges": [[10, 10, 40]], "radius": 2})).unwrap();
+        let mut unchecked = s.model.saved(&s.doc).unwrap();
+        unchecked.bodies = other.model.saved(&other.doc).unwrap().bodies;
+        unchecked.records["unchecked"] = json!(true);
+        let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&unchecked)).unwrap();
+        let path = dir.path().join("unchecked.sc");
+        std::fs::write(&path, bytes).unwrap();
+        let file = solidcraft_io::read_design_file_once(&path.to_string_lossy(), None::<fn(solidcraft_io::DesignPreview)>, false).unwrap();
+        assert!(file.model.is_none() && file.stale.as_ref().is_some_and(solidcraft_doc::SavedModel::is_unchecked), "read as another build's");
+        let mut scripted = Session::default();
+        scripted.execute("doc.open", &json!({"path": path, "reuse_import": false})).unwrap();
+        assert!(scripted.model.recomputed > 0 && !scripted.rechecking());
+        assert_eq!(scripted.doc.features.len(), 2, "nothing is kept as saved");
+        let mut opened = windowed();
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        assert_eq!(opened.model.recomputed, 0);
+        assert_eq!(volumes(&opened), volumes(&other), "shown as saved at once");
+        // What came out differently is said, and shown as rebuilt: nothing is kept as saved.
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(!said.contains("Saved Model"), "{said}");
+        assert_eq!(opened.doc.features.len(), 2);
+        assert_eq!(volumes(&opened), volumes(&s), "this build's model once rebuilt");
     }
 
     fn volumes(s: &Session) -> Vec<(String, f64)> {

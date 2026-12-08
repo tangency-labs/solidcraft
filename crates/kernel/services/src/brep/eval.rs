@@ -595,3 +595,42 @@ fn solve3(rows: [Vec3; 3], rhs: [f64; 3]) -> Option<Vec3> {
     let x = (bc * rhs[0] + ca * rhs[1] + ab * rhs[2]) * (1.0 / det);
     x.is_finite().then_some(x)
 }
+
+/// solidcore's evaluation of the record behind kernel-api's read-only eval traits
+/// ([`solidcraft_kernel_api::eval`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RecordGeometry;
+
+const _: () = assert!(solidcraft_kernel_api::eval::MAX_PARTIAL_ORDER == crate::plan_glue::partials::MAX_PARTIAL_ORDER);
+
+impl solidcraft_kernel_api::eval::RecordEval for RecordGeometry {
+    type Curve = CurveEval;
+    type Surface = SurfaceEval;
+    fn curve(&self, curve: &Curve) -> Result<CurveEval, solidcraft_kernel_api::eval::EvalRefused> {
+        CurveEval::new(curve).map_err(|e| solidcraft_kernel_api::eval::EvalRefused::Unreadable(e.to_string()))
+    }
+    fn surface(&self, surface: &Surface) -> Result<SurfaceEval, solidcraft_kernel_api::eval::EvalRefused> {
+        SurfaceEval::new(surface).map_err(|e| solidcraft_kernel_api::eval::EvalRefused::Unreadable(e.to_string()))
+    }
+}
+
+impl solidcraft_kernel_api::eval::CurveEval for CurveEval {
+    fn point(&self, t: f64) -> Option<Vec3> {
+        CurveEval::point(self, t)
+    }
+    fn derivs(&self, t: f64) -> Option<(Vec3, Vec3)> {
+        CurveEval::derivs(self, t)
+    }
+}
+
+impl solidcraft_kernel_api::eval::SurfaceEval for SurfaceEval {
+    fn point(&self, uv: [f64; 2]) -> Option<Vec3> {
+        SurfaceEval::point(self, uv)
+    }
+    fn derivs(&self, u: f64, v: f64) -> Option<(Vec3, Vec3, Vec3)> {
+        SurfaceEval::derivs(self, u, v)
+    }
+    fn partials(&self, u: f64, v: f64) -> Option<solidcraft_kernel_api::eval::Partials> {
+        SurfaceEval::partials(self, u, v)
+    }
+}

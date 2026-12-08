@@ -2,9 +2,9 @@
 use super::{Definition, FittedSource, Placement, convert_source, edge_curve};
 use crate::kernel::history::{EdgeOrigin, FaceOrigin};
 use crate::{DocError, Result, kernel};
+use solidcraft_feature_forms::hierarchy::QuadCapRim;
 use solidcraft_geom::bspline::NurbsSurface;
 use solidcraft_geom::fill_iso::{CapSupport, QuadCapPiece, quad_cap_support};
-use solidcraft_geom::subdivision::hierarchy::QuadCapRim;
 use solidcraft_kernel::api::record::brep::Loop;
 use std::collections::{BTreeMap, BTreeSet};
 

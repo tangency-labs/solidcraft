@@ -93,17 +93,17 @@ impl OpenSteps {
         let which = super::super::component_link::LinkedRead::read(p, "doc.open")?;
         let linked = super::super::component_link::read_left_out_bodies(&mut doc, Some(path), validation, which);
         // A cache another build computed is shown while the design is evaluated, as `doc.open`
-        // gives it; never for a signed file, whose signature does not cover a cache.
-        let provisional =
-            file_stale.as_ref().filter(|_| !file.signed && !reused).and_then(|stale| Session::provisional_from(doc.clone(), stale)).map(
-                |provisional| {
-                    let mut provisional = provisional.located_with(Some(path), chain.clone());
-                    provisional.disk = disk;
-                    provisional
-                },
-            );
+        // gives it; for a signed file, whose signature does not cover a cache, the cache it keeps
+        // is only shown so.
+        let shown = file_stale.as_ref().filter(|_| !file.signed && !reused).or(file.shown.as_ref());
+        let provisional = shown.and_then(|stale| Session::provisional_from(doc.clone(), stale)).map(|provisional| {
+            let mut provisional = provisional.located_with(Some(path), chain.clone());
+            provisional.disk = disk;
+            provisional
+        });
         // A kept model was kept only where the rebuild matched the stale model: nothing to compare.
-        let stale = file_stale.filter(|_| !file.signed && !reused);
+        // Nor with a model saved while its checks ran ([`solidcraft_doc::SavedModel::is_unchecked`]).
+        let stale = file_stale.filter(|m| !file.signed && !reused && !m.is_unchecked());
         let linked_bodies = !std::mem::take(&mut doc.linked_bodies_left_out);
         // What `Session::opened` does before it evaluates.
         solidcraft_io::vfs::install_checks();
@@ -218,12 +218,17 @@ impl OpenSteps {
             .located_with(Some(&self.path), self.checked.chain.clone());
         let keep = self.kept.filter(|_| evaluated).and_then(|kept| kept.prepare(&opened));
         let rebuild = (self.taken.is_some() || self.kept_stale) && !evaluated;
-        let reply = opened_design(s, opened, &self.path, self.read_only, self.disk, self.checked, self.linked, self.stale.as_ref())?;
+        // Another build's model that could not be taken after all (another check mode): the
+        // design was evaluated here, and is compared with it as an open that rebuilt first is.
+        // Never one saved while its checks ran ([`solidcraft_doc::SavedModel::is_unchecked`]).
+        let compare = self.stale.as_ref().or(self.taken.as_ref().filter(|m| evaluated && !m.is_unchecked()));
+        let reply = opened_design(s, opened, &self.path, self.read_only, self.disk, self.checked, self.linked, compare)?;
         if let Some(keep) = keep {
             keep.write(s);
         }
         if rebuild {
-            s.recheck = super::super::open_saved_model::Recheck::start(s.doc.clone(), self.taken, s.model.state(), s.validation());
+            let saved = self.taken.filter(|m| !m.is_unchecked());
+            s.recheck = super::super::open_saved_model::Recheck::start(s.doc.clone(), saved, s.model.state(), s.validation());
         }
         Ok(reply)
     }
