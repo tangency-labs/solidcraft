@@ -9,6 +9,9 @@ rust-version.workspace = true
 
 [dependencies]
 solidcore-kernel = { version = "1.0.1", path = "../solidcore-kernel" }
+# A closed mesh's mass properties, which faceted_exchange::mesh re-exports.
+cad-geom = { version = "0.1.0", path = "../cad-geom" }
+thiserror.workspace = true
 
 [lints]
 workspace = true

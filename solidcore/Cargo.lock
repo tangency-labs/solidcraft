@@ -488,7 +488,9 @@ dependencies = [
 name = "solidcore-faceted"
 version = "1.0.1"
 dependencies = [
+ "cad-geom",
  "solidcore-kernel",
+ "thiserror",
 ]
 
 [[package]]
