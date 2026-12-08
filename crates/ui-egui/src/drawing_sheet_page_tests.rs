@@ -3544,7 +3544,7 @@ fn balloon_circle_and_arrow_tip_drag_independently_and_undo_in_one_step() {
     settle(&mut h);
 
     let sheet = crate::drawing_sheet_page::active_sheet(&h.app).unwrap();
-    let view_centre = h.app.session.drawing("drawing.inspect").unwrap().view_centre(view_id).unwrap();
+    let view_centre = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().view_centre(view_id).unwrap();
     let balloon_at = |h: &Harness| Vec2::from(h.app.session.drawing("drawing.inspect").unwrap().balloons.by_id(balloon_id).unwrap().at);
     let balloon_tip = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().balloons.by_id(balloon_id).unwrap().tip.map(Vec2::from);
 
@@ -3553,6 +3553,31 @@ fn balloon_circle_and_arrow_tip_drag_independently_and_undo_in_one_step() {
         let p = at.screen(Vec2::new(x, y));
         [p.x, p.y]
     };
+
+    // 0. While the balloon is NOT sole-selected, clicking or dragging at its automatic edge tip
+    // keeps existing view selection and view-drag behaviour unchanged.
+    let extracted = drawing_scene::extract(&mut h.app.session, sheet).unwrap();
+    let auto_tip_paper =
+        extracted.balloons.iter().find(|b| b.balloon == balloon_id).and_then(|b| b.tip_mm).expect("balloon exposes sheet-space arrow tip");
+    h.step(&json!({"click": on_screen(&h, auto_tip_paper.x, auto_tip_paper.y)})).unwrap();
+    h.frames(2);
+    let drawing_id = h.app.session.drawing("drawing.inspect").unwrap().id;
+    assert_eq!(view_tools::selected(&h.app, drawing_id), vec![view_id], "clicking an unselected balloon's automatic tip selects the view under it");
+    let initial_view_centre = view_centre(&h);
+    h.step(&json!({
+        "drag": [
+            on_screen(&h, auto_tip_paper.x, auto_tip_paper.y),
+            on_screen(&h, auto_tip_paper.x + 15.0, auto_tip_paper.y)
+        ],
+        "steps": 6
+    }))
+    .unwrap();
+    h.frames(3);
+    assert!((view_centre(&h) - initial_view_centre).len() > 5.0, "dragging an unselected balloon's automatic tip still moves the view");
+    assert_eq!(balloon_tip(&h), None, "view drag must not write a manual balloon tip");
+    h.app.run("edit.undo", json!({})).unwrap();
+    settle(&mut h);
+    let view_centre = view_centre(&h);
 
     // 1. Drag the balloon circle itself: `balloon.at` follows the pointer in one undo step.
     let from_at = balloon_at(&h);
@@ -3576,7 +3601,11 @@ fn balloon_circle_and_arrow_tip_drag_independently_and_undo_in_one_step() {
     assert!((balloon_at(&h) - from_at).len() < 1e-6, "undo restores balloon circle position");
     settle(&mut h);
 
-    // 2. Drag the balloon arrow tip handle: `balloon.tip` follows the pointer while `balloon.at` stays put.
+    // 2. Select the balloon alone to reveal its tip handle, then drag the tip handle:
+    // `balloon.tip` follows the pointer while `balloon.at` stays put, in one undo step.
+    h.step(&json!({"click": on_screen(&h, circle_paper.x, circle_paper.y)})).unwrap();
+    h.frames(2);
+    assert_eq!(view_tools::selected(&h.app, drawing_id), vec![balloon_id]);
     let extracted = drawing_scene::extract(&mut h.app.session, sheet).unwrap();
     let tip_paper =
         extracted.balloons.iter().find(|b| b.balloon == balloon_id).and_then(|b| b.tip_mm).expect("balloon exposes sheet-space arrow tip");
@@ -3609,4 +3638,96 @@ fn balloon_circle_and_arrow_tip_drag_independently_and_undo_in_one_step() {
     h.step(&json!({"click": on_screen(&h, moved_tip_paper.x, moved_tip_paper.y), "double": true})).unwrap();
     h.frames(3);
     assert_eq!(balloon_tip(&h), None, "double-clicking manual arrow tip resets it to the model edge");
+}
+
+#[test]
+fn balloon_tip_respects_drawn_flag_group_drag_and_title_cell_guard() {
+    crate::dim_view::cancel();
+    let mut h = Harness::new();
+    let occ = h.app.run("component.create", json!({"name": "Bracket"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 20, "body_name": "Box"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    h.app.run("drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": "built-in"})).unwrap();
+    let view_str =
+        h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [140, 150]})).unwrap()["view"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let view_id = solidcraft_engine::doc::ids::decode(&view_str).unwrap();
+    let added = h.app.run("drawing.balloon.add", json!({"view": view_str, "edge": {"point": [20, 0, 20], "path": [occ]}, "at": [45, 35]})).unwrap();
+    let balloon_str = added["balloon"].as_str().unwrap().to_string();
+    let balloon_id = solidcraft_engine::doc::ids::decode(&balloon_str).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+
+    let (_, at) = h.app.drawing_workspace.page.drawn_at.expect("sheet drawn");
+    let sheet = crate::drawing_sheet_page::active_sheet(&h.app).unwrap();
+    let drawing_id = h.app.session.drawing("drawing.inspect").unwrap().id;
+    let view_centre = h.app.session.drawing("drawing.inspect").unwrap().view_centre(view_id).unwrap();
+
+    // 1. Undrawn (budget-excluded) balloons never expose a tip hit target, whereas drawn ones do.
+    let mut states = drawing_scene::extract(&mut h.app.session, sheet).unwrap().balloons;
+    let tip_mm = states.iter().find(|b| b.balloon == balloon_id).and_then(|b| b.tip_mm).unwrap();
+    let tip_screen = at.screen(tip_mm);
+    assert!(view_tools::balloon_tip_at(&states, Some(balloon_id), tip_screen, at).is_some(), "drawn sole-selected balloon hits tip");
+    for b in &mut states {
+        b.drawn = false;
+    }
+    assert!(view_tools::balloon_tip_at(&states, Some(balloon_id), tip_screen, at).is_none(), "undrawn balloon must not expose tip handle");
+
+    // 2. When multiple objects are selected (balloon + view), dragging from the tip does not detach it.
+    let sel_balloon = solidcraft_engine::Sel::Drawing { drawing: drawing_id, object: balloon_id };
+    let sel_view = solidcraft_engine::Sel::Drawing { drawing: drawing_id, object: view_id };
+    h.app.run("select.set", json!({"items": [sel_balloon.clone(), sel_view], "add": false})).unwrap();
+    h.frames(2);
+    let end_screen = at.screen(tip_mm + Vec2::new(12.0, 0.0));
+    h.step(&json!({"drag": [[tip_screen.x, tip_screen.y], [end_screen.x, end_screen.y]], "steps": 6})).unwrap();
+    h.frames(3);
+    assert_eq!(
+        h.app.session.drawing("drawing.inspect").unwrap().balloons.by_id(balloon_id).unwrap().tip,
+        None,
+        "group drag must not detach a balloon's automatic tip"
+    );
+    h.app.run("edit.undo", json!({})).unwrap();
+    settle(&mut h);
+
+    // 3. Double-clicking a manually placed tip over a title-block text cell resets the tip
+    // without opening the title-cell editor; double-clicking the cell again still edits it.
+    let (cell_point, _) = {
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+        let record = &drawing.sheets[0];
+        let layout = record.title_block_layout().unwrap().unwrap();
+        let (cell, placed) = record
+            .title_block
+            .as_ref()
+            .unwrap()
+            .cells
+            .iter()
+            .zip(&layout.cells)
+            .find(|(cell, _)| matches!(cell.kind, solidcraft_engine::geom::title_block::CellKind::Text(_)))
+            .unwrap();
+        (placed.rect.center(), cell.name.clone())
+    };
+    let tip_rel = cell_point - view_centre;
+    h.app.run("drawing.balloon.edit", json!({"balloon": balloon_str, "set": {"tip": [tip_rel.x, tip_rel.y]}})).unwrap();
+    h.app.run("select.set", json!({"items": [sel_balloon], "add": false})).unwrap();
+    settle(&mut h);
+    let (_, at) = h.app.drawing_workspace.page.drawn_at.expect("sheet drawn");
+    let cell_screen = at.screen(cell_point);
+    h.step(&json!({"click": [cell_screen.x, cell_screen.y], "double": true})).unwrap();
+    h.frames(3);
+    assert_eq!(
+        h.app.session.drawing("drawing.inspect").unwrap().balloons.by_id(balloon_id).unwrap().tip,
+        None,
+        "double-clicking manual tip over title cell resets tip"
+    );
+    assert!(crate::dim_view::sheet_editing().is_none(), "resetting a balloon tip over a title cell must not open the title-cell editor");
+
+    // Ordinary double-clicking on the same title cell still opens the cell editor.
+    settle(&mut h);
+    h.step(&json!({"click": [cell_screen.x, cell_screen.y], "double": true})).unwrap();
+    h.frames(3);
+    assert!(crate::dim_view::sheet_editing().is_some(), "ordinary double-click on the title cell still opens the editor");
+    crate::dim_view::cancel();
 }
