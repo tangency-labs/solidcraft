@@ -232,12 +232,14 @@ fn not_a_size(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, constraint: 
         let link = sketch.links.iter().find(|l| l.id == id)?;
         let (LinkSource::Edge { body, at } | LinkSource::Face { body, at } | LinkSource::Vertex { body, at }) = &link.source else { return None };
         let b = st.body(body)?;
+        // A probe the kernel can't classify leaves the end untold.
+        let inside = |p| b.body.classify_point(p).ok().map(|class| class == solidcraft_kernel::PointClass::Inside);
         let (mut ahead, mut behind) = (false, false);
         for depth in [-step, 0.0, step] {
             for beside in [-step, 0.0, step] {
                 let near = *at + across * depth + side * beside;
-                ahead |= matches!(b.body.classify_point(near + along * step), Ok(solidcraft_kernel::PointClass::Inside));
-                behind |= matches!(b.body.classify_point(near - along * step), Ok(solidcraft_kernel::PointClass::Inside));
+                ahead |= inside(near + along * step)?;
+                behind |= inside(near - along * step)?;
             }
         }
         (ahead != behind).then_some(ahead)
