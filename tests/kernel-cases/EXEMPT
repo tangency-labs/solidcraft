@@ -232,6 +232,7 @@ drawing.title_block.logo          a drawing: its tests in crates/engine/src/draw
 drawing.update                    a drawing: its tests in crates/engine/src/drawing_scene_tests.rs
 drawing.view.auxiliary            a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.view.base                 a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
+drawing.view.break                drawing presentation: saved breaks and undo in crates/engine/src/cmd/drawing_break_tests.rs; projected geometry and SVG in crates/engine/src/drawing_scene_tests.rs
 drawing.view.copy_to_sheet        a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.view.detail               a drawing: its tests in crates/engine/src/drawing_scene_tests.rs and crates/engine/src/cmd/drawing*_tests.rs
 drawing.view.edit                 a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
