@@ -8,7 +8,9 @@ pub type Triangle = [[f64; 3]; 3];
 type Point = [f64; 3];
 const MAX_TRIANGLES: usize = 100_000;
 const MAX_COMPONENTS: usize = 16_384;
-const MAX_VISITS: usize = 96_000_000;
+// Parity visits and linear preparation passes, shared by every retained pair
+// in one scene. The former per-pair parity ceiling is now a scene ceiling.
+const MAX_MEMBERSHIP_WORK: usize = 96_000_000;
 const WITNESSES: usize = 4;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ComponentMembership {
@@ -16,6 +18,32 @@ pub struct ComponentMembership {
     pub inside: usize,
     pub unresolved: usize,
     pub visits: usize,
+}
+
+pub(super) struct MembershipBudget {
+    remaining: usize,
+}
+
+impl Default for MembershipBudget {
+    fn default() -> Self {
+        Self::new(MAX_MEMBERSHIP_WORK)
+    }
+}
+
+impl MembershipBudget {
+    pub(super) fn new(remaining: usize) -> Self {
+        Self { remaining }
+    }
+
+    pub(super) fn remaining(&self) -> usize {
+        self.remaining
+    }
+
+    fn charge(&mut self, work: usize) -> Result<()> {
+        self.remaining =
+            self.remaining().checked_sub(work).ok_or_else(|| error(ErrorCode::LimitExceeded, "Penumbra optical membership work budget exceeded"))?;
+        Ok(())
+    }
 }
 
 fn error(code: ErrorCode, message: &'static str) -> JobError {
@@ -98,14 +126,20 @@ fn bounds(points: impl IntoIterator<Item = Point>) -> (Point, Point) {
 
 /// True means odd (inside). A ray grazing a projected edge/vertex is
 /// ambiguous, not a counted hit and not permission to assume outside.
-fn cast(shell: &[Triangle], boxes: &[(Point, Point)], p: Point, axis: usize, visits: &mut usize, cancel: &CancelToken) -> Result<Option<bool>> {
+fn cast(
+    shell: &[Triangle],
+    boxes: &[(Point, Point)],
+    p: Point,
+    axis: usize,
+    visits: &mut usize,
+    budget: &mut MembershipBudget,
+    cancel: &CancelToken,
+) -> Result<Option<bool>> {
     let q = project(p, axis);
     let mut parity = false;
     for (t, &(lo, hi)) in shell.iter().zip(boxes) {
+        budget.charge(1)?;
         *visits += 1;
-        if *visits > MAX_VISITS {
-            return Err(error(ErrorCode::LimitExceeded, "component audit exact-ray visit limit"));
-        }
         if *visits % 1024 == 0 {
             cancel.check()?;
         }
@@ -145,6 +179,7 @@ fn classify(
     shell_bounds: (Point, Point),
     p: Point,
     visits: &mut usize,
+    budget: &mut MembershipBudget,
     cancel: &CancelToken,
 ) -> Result<Option<bool>> {
     let (lo, hi) = shell_bounds;
@@ -153,7 +188,7 @@ fn classify(
     }
     let mut vote = None;
     for axis in 0..3 {
-        if let Some(value) = cast(shell, boxes, p, axis, visits, cancel)? {
+        if let Some(value) = cast(shell, boxes, p, axis, visits, budget, cancel)? {
             if vote.is_some_and(|past| past != value) {
                 return Ok(None);
             }
@@ -166,7 +201,17 @@ fn classify(
 /// Counts exact-vertex connected components of a subject, never assuming
 /// it is watertight. Separate surfaces by exact contact first; a certified
 /// connected subject component cannot change side without touching a shell.
-pub fn component_membership(shell: &[Triangle], subject: &[Triangle], cancel: &CancelToken) -> Result<ComponentMembership> {
+pub(super) fn component_membership(
+    shell: &[Triangle],
+    subject: &[Triangle],
+    budget: &mut MembershipBudget,
+    cancel: &CancelToken,
+) -> Result<ComponentMembership> {
+    cancel.check()?;
+    // Three passes per input: domain, shell bounds/triangle boxes, or
+    // domain, subject vertex connectivity/representative collection.
+    // Charge before preparation, even where AABB rejects every ray.
+    budget.charge(shell.len().saturating_add(subject.len()).saturating_mul(3))?;
     check_domain(shell, cancel)?;
     check_domain(subject, cancel)?;
     let shell_bounds = bounds(shell.iter().flatten().copied());
@@ -177,7 +222,7 @@ pub fn component_membership(shell: &[Triangle], subject: &[Triangle], cancel: &C
         let mut vote = None;
         let mut conflict = false;
         for p in piece {
-            if let Some(value) = classify(shell, &boxes, shell_bounds, p, &mut result.visits, cancel)? {
+            if let Some(value) = classify(shell, &boxes, shell_bounds, p, &mut result.visits, budget, cancel)? {
                 if vote.is_some_and(|last| last != value) {
                     conflict = true;
                     break;
@@ -207,25 +252,38 @@ mod tests {
         let b: Vec<_> = t.iter().map(|t| bounds(*t)).collect();
         let c = CancelToken::default();
         for axis in 0..3 {
-            assert_eq!(cast(&t, &b, [1.; 3], axis, &mut 0, &c).unwrap(), Some(true));
-            assert_eq!(cast(&t, &b, [3.; 3], axis, &mut 0, &c).unwrap(), Some(false));
+            assert_eq!(cast(&t, &b, [1.; 3], axis, &mut 0, &mut MembershipBudget::default(), &c).unwrap(), Some(true));
+            assert_eq!(cast(&t, &b, [3.; 3], axis, &mut 0, &mut MembershipBudget::default(), &c).unwrap(), Some(false));
         }
-        assert_eq!(cast(&t, &b, [1., 0., 2.], 0, &mut 0, &c).unwrap(), None);
+        assert_eq!(cast(&t, &b, [1., 0., 2.], 0, &mut 0, &mut MembershipBudget::default(), &c).unwrap(), None);
     }
     #[test]
     fn detects_hidden_component_even_with_open_subject() {
         let a = [[1., 1., 1.], [2., 1., 1.], [1., 2., 1.]];
         let b = [a[2], a[1], [1., 1., 2.]];
         let c = [[3., 3., 3.], [4., 3., 3.], [3., 4., 3.]];
-        let m = component_membership(&tetra(), &[a, b, c], &CancelToken::default()).unwrap();
+        let m = component_membership(&tetra(), &[a, b, c], &mut MembershipBudget::default(), &CancelToken::default()).unwrap();
         assert_eq!((m.inside, m.outside, m.unresolved), (1, 1, 0));
     }
+    #[test]
+    fn charges_preparation_even_without_parity_rays() {
+        let subject = [[[20., 0., 0.], [21., 0., 0.], [20., 1., 0.]]];
+        let cancel = CancelToken::default();
+        let mut budget = MembershipBudget::new(29);
+        let result = component_membership(&tetra(), &subject, &mut budget, &cancel).unwrap();
+        assert_eq!((result.outside, result.visits, budget.remaining()), (1, 0, 14));
+        assert_eq!(component_membership(&tetra(), &subject, &mut budget, &cancel).unwrap_err().code, ErrorCode::LimitExceeded);
+    }
+
     #[test]
     fn pre_cancel_and_nonfinite_fail_without_certification() {
         let c = CancelToken::default();
         c.cancel();
-        assert_eq!(component_membership(&tetra(), &tetra(), &c).unwrap_err().code, ErrorCode::Cancelled);
+        assert_eq!(component_membership(&tetra(), &tetra(), &mut MembershipBudget::default(), &c).unwrap_err().code, ErrorCode::Cancelled);
         let invalid = [[[f64::NAN; 3]; 3]];
-        assert_eq!(component_membership(&tetra(), &invalid, &CancelToken::default()).unwrap_err().code, ErrorCode::InvalidScene);
+        assert_eq!(
+            component_membership(&tetra(), &invalid, &mut MembershipBudget::default(), &CancelToken::default()).unwrap_err().code,
+            ErrorCode::InvalidScene
+        );
     }
 }
