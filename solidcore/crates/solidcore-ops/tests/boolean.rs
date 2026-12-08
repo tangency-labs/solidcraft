@@ -9620,3 +9620,50 @@ fn large_near_equal_crossing_cylinders_intersect_and_cut() {
         "rotated intersect vol {vol_r} outside [{lo}, {hi}]"
     );
 }
+
+/// tangency-labs/solidcraft#27209: a 0.6 x 0.4 x 0.25 block less a pocket from its top whose
+/// side stops `wall` short of the block's side at x = 0.6, both built as SolidCraft builds a box:
+/// a rectangle on the XY plane extruded, whose caps are planes with their origins off the face.
+/// The side plane met the pocket's floor and top on a line the trim to the floor's domain moved
+/// an ulp off x = 0.6 (`(1 - t)·a + t·b` of two equal coordinates), so at a 2e-5 wall, the two
+/// faces' tolerances, the floor read the gap as 1.99999999999e-5 and touched the side, the top
+/// read 2.000000000002e-5 and did not, and the merge put a face in the wrong sector. A wall of
+/// the two tolerances or more is kept (11 faces), a thinner one merges into the side (10 faces,
+/// the pocket open to it).
+#[test]
+fn a_pocket_a_tolerance_wall_from_a_block_side_keeps_or_drops_the_wall_whole() {
+    all_fixes();
+    let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
+        let v = Vec2::new;
+        let line = |p: Vec2, q: Vec2| Seg2::Line { a: p, b: q };
+        let (a, b, c, d) = (v(x0, y0), v(x1, y0), v(x1, y1), v(x0, y1));
+        Region2 {
+            outer: Loop2 {
+                segs: vec![line(a, b), line(b, c), line(c, d), line(d, a)],
+            },
+            holes: vec![],
+        }
+    };
+    for (wall, faces) in [(1e-5, 10), (2e-5, 11), (5e-5, 11)] {
+        let x1 = 0.6 - wall;
+        let block =
+            extrude_planar_regions(&Plane::XY, &[rect(0.0, 0.0, 0.6, 0.4)], 0.0, 0.25).unwrap();
+        let pocket =
+            extrude_planar_regions(&Plane::XY, &[rect(0.5, 0.15, x1, 0.25)], 0.17, 0.25).unwrap();
+        let cut = boolean(block, pocket, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("wall {wall}: {e:?}"))
+            .unwrap();
+        assert_eq!(cut.solid_count().unwrap(), 1, "wall {wall}");
+        assert!(cut.is_manifold_solid().unwrap(), "wall {wall}");
+        let (record, _) = cut.to_record().unwrap();
+        assert_eq!(record.faces.len(), faces, "wall {wall}");
+        // the pocket as drawn, or reaching the side when the wall merges into it
+        let x = if faces == 11 { x1 } else { 0.6 };
+        let want = 0.6 * 0.4 * 0.25 - (x - 0.5) * 0.1 * 0.08;
+        assert!(
+            near(volume(&cut), want),
+            "wall {wall}: {} vs {want}",
+            volume(&cut)
+        );
+    }
+}
