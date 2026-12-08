@@ -56,6 +56,29 @@ fn determined_pattern_geometry_does_not_attempt_conflicting_held_solves() {
     assert!((pt(&s, "l1.start").dist(pt(&s, "l1.end")) - 3.0).abs() < 1e-6);
 }
 
+/// A sphere's whole skin is one face, and it is now named ("surface"): a sketch on it is made
+/// and solves in its chart. Before the name, `strong_face_target` refused it as a face with no
+/// supported stable semantic lineage.
+#[test]
+fn a_sketch_on_a_sphere_finds_its_one_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 5, "body_name": "Ball"}));
+    let ball = curved_face_at(&s, [5.0, 0.0, 0.0]);
+    let sketch = run(&mut s, "sketch.create", json!({"plane": {"body": "Ball", "index": ball, "face": [5.0, 0.0, 0.0]}}))["sketch"]
+        .as_u64()
+        .expect("a surface sketch");
+    assert!(matches!(s.doc.feature(sketch).map(|f| &f.kind), Some(solidcraft_doc::FeatureKind::SurfaceSketch { .. })));
+    // A line across the sphere draws and lifts back onto it.
+    run(&mut s, "sketch.line", json!({"points": [[-1.0, 0.0], [1.0, 0.0]]}));
+    let lines = s.model.state().surface_sketch(sketch).map(|solved| solved.lines.clone()).expect("a solved surface sketch");
+    for line in &lines {
+        for point in line {
+            let radius = (point[0] * point[0] + point[1] * point[1] + point[2] * point[2]).sqrt();
+            assert!((4.99..=5.03).contains(&radius), "off the ball: {point:?}");
+        }
+    }
+}
+
 /// The index of the one curved face of the first body that holds `point` (a cylinder's wall).
 fn curved_face_at(s: &Session, point: [f64; 3]) -> usize {
     let state = s.model.state();

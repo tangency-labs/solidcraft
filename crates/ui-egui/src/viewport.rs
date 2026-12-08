@@ -9557,12 +9557,36 @@ pub(crate) fn seg_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
 /// surface, or at a singular point (a pole or a seam the chart cannot trust) — never fudged.
 fn surface_cursor(app: &SolveApp, proj: &Proj, pos: Pos2, frame: &solidcraft_engine::doc::SketchFrame<'_>, sid: u64) -> Option<Vec2> {
     let solidcraft_engine::doc::SketchFrame::Surface { face, chart } = frame else { return None };
-    for hit in pick_for_tool(app, proj, pos) {
+    // The display mesh's hit point can sit up to its sag off the surface, and the inverse from it
+    // can miss: the mesh pick is the fast path, and when it gives no point on this face the
+    // kernel's own ray crossings (what Select Other asks for) are exact.
+    surface_cursor_on(app, sid, face, chart, pick_for_tool(app, proj, pos)).or_else(|| {
+        surface_cursor_on(
+            app,
+            sid,
+            face,
+            chart,
+            pick_hits(app, proj, pos, PickOptions { inner_faces: true, ..PickOptions::default() }).unwrap_or_default(),
+        )
+    })
+}
+
+/// [`surface_cursor`] over one pick's hits: the first exact crossing of the sketch's own face,
+/// lowered through the chart. `None` when none of them is that face, or the point is off the
+/// surface or at a singular one.
+fn surface_cursor_on(
+    app: &SolveApp,
+    sid: u64,
+    face: &usize,
+    chart: &solidcraft_engine::doc::kernel::surface_chart::SurfaceChart<'_>,
+    hits: Vec<Hit>,
+) -> Option<Vec2> {
+    for hit in hits {
         let Hit::Face { index, point, .. } = hit else { continue };
         if index != *face {
             continue;
         }
-        let [x, y] = chart.lower_point([point.x, point.y, point.z]).ok()?;
+        let Some([x, y]) = chart.lower_point([point.x, point.y, point.z]).ok() else { continue };
         // Across a periodic direction the click has many preimages: take the one nearest the
         // points already in the sketch (or its origin), so a curve takes the short way round the
         // seam instead of a whole turn the long way.
@@ -9582,12 +9606,12 @@ fn surface_cursor(app: &SolveApp, proj: &Proj, pos: Pos2, frame: &solidcraft_eng
             x -= period * ((x - target) / period).round();
         }
         if !chart.in_domain(x, y) || chart.region(x, y) != solidcraft_engine::doc::kernel::surface_chart::Region::OnFace {
-            return None;
+            continue;
         }
         // Refuse a point where the metric is singular (a pole): its chart value drifts with the
         // pointer instead of meaning a point.
         if chart.metric(x, y).is_none_or(|m| m.det() <= 1e-12) {
-            return None;
+            continue;
         }
         return Some(Vec2::new(x, y));
     }
@@ -12918,15 +12942,39 @@ fn paint_device_pivot(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     }
 }
 
-/// The points of the active sketch on a curved face, drawn as a planar sketch's are: the
-/// origin ring, determined/free point squares (or a construction point's outline) and the
-/// selection ring. Lifted through the chart (no plane); a surface sketch has no profiles, wires
-/// or spline guides to draw.
-fn draw_surface_sketch_points(app: &SolveApp, sid: u64, st: &solidcraft_engine::doc::ModelState, painter: &egui::Painter, proj: &Proj) {
+/// The curves and points of the active sketch on a curved face, drawn as a planar sketch's are:
+/// a hovered or selected curve traced again in the hover or selection colour, then the origin
+/// ring, determined/free point squares (or a construction point's outline), the hover ring and
+/// the selection ring. Lifted through the chart (no plane); a surface sketch has no profiles,
+/// wires or spline guides to draw.
+fn draw_surface_sketch(app: &SolveApp, sid: u64, st: &solidcraft_engine::doc::ModelState, painter: &egui::Painter, proj: &Proj) {
     let t = Tokens::get();
     let Some(ss) = st.surface_sketch(sid) else { return };
     let Some(frame) = app.session.doc.sketch_frame(st, sid) else { return };
     let sk = &ss.sketch;
+    // The hovered and selected curves, traced over the drawn ones: a surface sketch's curves are
+    // not in the planar loop that lights them, so this pass is where they answer the pointer.
+    let hover = app.viewport.hover.as_ref();
+    for (i, curve) in sk.curves.iter().enumerate() {
+        if !solidcraft_engine::view::sketch_curve_visible(sk, i) {
+            continue;
+        }
+        let Some(part) = ss.lines.get(i) else { continue };
+        let lit = app.highlighted().iter().any(|item| {
+            matches!(item, Sel::SketchCurve { id, sketch } if id == &curve.id && sketch.is_none_or(|owner| owner == sid))
+                || matches!(item, Sel::ExternalSketchCurve { id, sketch } if id == &curve.id && *sketch == sid)
+        });
+        let hovered = matches!(hover, Some(Hit::SketchCurve { sketch, id, .. }) if *sketch == sid && id == &curve.id);
+        let (colour, width) = if lit {
+            (t.sel_edge, 3.0)
+        } else if hovered {
+            (t.hover_profile_edge, 3.0)
+        } else {
+            continue;
+        };
+        let points: Vec<Vec3> = part.iter().map(|q| Vec3::new(q[0], q[1], q[2])).collect();
+        crate::tools::paint_sketch_path(&points, 0, 0.0, painter, proj, Stroke::new(width, colour));
+    }
     let locked = sk.locked_points();
     let virtual_corners: Vec<usize> = sk.virtual_corners().into_iter().map(|(i, _)| i).collect();
     let visible = solidcraft_engine::view::SketchPointVisibility::new(sk);
@@ -12972,7 +13020,16 @@ fn draw_surface_sketch_points(app: &SolveApp, sid: u64, st: &solidcraft_engine::
         }
         if selected.contains(&i) {
             painter.circle_stroke(sp, 6.0, Stroke::new(2.0, t.sel_edge));
+        } else if matches!(hover, Some(Hit::SketchPoint { sketch, id, .. }) if *sketch == sid && id == &p.id) {
+            painter.circle_stroke(sp, 6.0, Stroke::new(2.0, t.hover_profile_edge));
         }
+    }
+    // A hovered line's middle answers the pointer here too (a marker, as on a plane).
+    if let Some(Hit::SketchMidpoint { sketch, at, .. }) = hover
+        && *sketch == sid
+        && let Some(screen) = frame.to_world(*at).and_then(|world| proj.to_screen(world))
+    {
+        midpoint_marker(painter, screen, t.hover_profile_edge);
     }
 }
 
@@ -13019,7 +13076,7 @@ fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     // lifted through the chart. No profiles, wires or spline guides apply, so nothing after the
     // points is drawn for it.
     if st.sketch(sid).is_none() {
-        draw_surface_sketch_points(app, sid, &st, painter, proj);
+        draw_surface_sketch(app, sid, &st, painter, proj);
         return;
     }
     // While a dimension's value is typed, its points where that value puts them.

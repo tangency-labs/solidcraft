@@ -1331,6 +1331,9 @@ fn role_name(f: &Feature, before: &ModelState, ps: &[Vec3], ns: &[Vec3], fi: usi
                 axis(n.x, "+x", "-x").or_else(|| axis(n.y, "+y", "-y")).or_else(|| axis(n.z, "+z", "-z")).unwrap_or_else(|| format!("face:{fi}"));
             format!("F{fid}:{role}")
         }
+        // A sphere's whole skin is one face, a wall like a cylinder's: the name a curved face
+        // resolves by (a cap-only vocabulary would refuse it as having no plane).
+        FeatureKind::Sphere { .. } => format!("F{fid}:side"),
         FeatureKind::Cylinder { axis, .. } => {
             // The axis is numbers here: `naming_feature` evaluated it.
             let Some(axis) = crate::literal_dir(axis) else { return format!("F{fid}:face:{fi}") };
