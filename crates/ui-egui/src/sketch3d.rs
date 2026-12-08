@@ -619,9 +619,20 @@ fn set_point_hint(app: &mut SolveApp, wire: &str, at: Vec3) {
     ));
 }
 
+/// Classic triad handle (axis or plane square) within click range of `pos`, if any.
+fn classic_handle_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<Option<Vec3>> {
+    let h = handles(app, proj);
+    let idx = solidcraft_viewport::nearest_screen_point(
+        (f64::from(pos.x), f64::from(pos.y)),
+        h.iter().map(|(_, tip, _)| (f64::from(tip.x), f64::from(tip.y))),
+        9.0,
+    )?;
+    Some(h[idx].0)
+}
+
 /// Whether `pos` clicks one of the classic triad handles of a selected drawn 3D point.
 pub fn handle_click(app: &SolveApp, proj: &Proj, pos: Pos2) -> bool {
-    handles(app, proj).iter().any(|(_, tip, _)| tip.distance(pos) < 9.0)
+    classic_handle_at(app, proj, pos).is_some()
 }
 
 /// Sync the active drawn 3D point handle state from `app.session.selection`.
@@ -694,7 +705,7 @@ pub fn drag_start(app: &SolveApp, proj: &Proj, press: Pos2) -> bool {
     let view = proj.ray(press).1;
     let sketch = sketch_normal(app);
     let (axis, normal, p) = if app.preferences.sketch_move_classic {
-        let Some((axis, _, _)) = handles(app, proj).into_iter().find(|(_, tip, _)| tip.distance(press) < 9.0) else { return false };
+        let Some(axis) = classic_handle_at(app, proj, press) else { return false };
         let Some((_, _, p)) = selected(app) else { return false };
         // The older handles' square stays in the sketch plane, as its hint says.
         (axis, sketch.unwrap_or(view), p)

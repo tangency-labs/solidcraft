@@ -1093,8 +1093,9 @@ pub(super) fn fillet_3d(s: &mut Session, p: &Value, cmd: &str, radius: &str, cor
 
 /// `sketch.constraint.parallel`, `.perpendicular`, `.collinear`, `.equal` and `.tangent` on 3D
 /// refs: two drawn 3D lines (equal: or two drawn 3D arcs; tangent: a line and an arc that meet;
-/// parallel: or a line and an origin plane, `xy`, `yz` or `xz`). `None` when neither operand is
-/// 3D, for the planar command.
+/// parallel: or a line and an origin plane, `xy`, `yz` or `xz`; parallel, perpendicular and
+/// collinear: or a line and a model edge `{edge: [x,y,z], body?}`, which is included first).
+/// `None` when neither operand is 3D, for the planar command.
 pub(super) fn relation_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Option<Constrained>> {
     if s.sheet_sketching() {
         return Ok(None);
@@ -1114,14 +1115,23 @@ pub(super) fn relation_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Optio
         Some(v) if !three(plane_key) => plane_target(s, id, v, cmd)?,
         _ => None,
     };
-    let projected;
-    let use_params = if plane.is_none() && [p.get("a"), p.get("b")].into_iter().flatten().any(super::sketch_project::model_ref) {
-        projected = super::sketch_project::project_3d_coincident_operands(s, p, cmd)?;
-        &projected
+    // A model edge (`{edge: [x,y,z], body?}`), external sketch curve, or origin axis picked with
+    // the drawn line (#27810) is included first, at its true height, as 3D Coincident takes it.
+    // Equal and Tangent take drawn curves only.
+    let takes_fixed_line = matches!(cmd, "sketch.constraint.parallel" | "sketch.constraint.perpendicular" | "sketch.constraint.collinear");
+    let is_line_ext = |v: &Value| {
+        v.get("edge").is_some()
+            || (v.get("sketch").is_some() && v.get("curve").is_some())
+            || v.get("axis").and_then(Value::as_str).is_some_and(|a| matches!(a, "X" | "Y" | "Z"))
+    };
+    let included;
+    let p = if plane.is_none() && takes_fixed_line && p.get(plane_key).is_some_and(is_line_ext) {
+        included = super::sketch_project::project_3d_coincident_operands(s, p, cmd)?;
+        &included
     } else {
         p
     };
-    let text = |k: &str| use_params.get(k).and_then(Value::as_str).map(str::to_string);
+    let text = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);
     let sk = sketch_store::read(&s.doc, id)?;
     let line_of = text(line_key).unwrap_or_default();
     let other = p.get(plane_key).map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)).unwrap_or_default();

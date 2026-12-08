@@ -801,6 +801,11 @@ pub struct ThinWall {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[walk(length = "Thickness 2")]
     pub thickness2: Option<Expr>,
+    /// The wall's offsets of one spline or ellipse on one side are one face, named by the curve
+    /// and the side, as a line's or an arc's are. Walls saved before keep a face per fitted
+    /// piece, unnamed, so their stored face names resolve.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub whole_curves: bool,
 }
 
 /// One curve of a sweep's path: a curve of the feature's `path_sketch`, saved as its id alone,
@@ -1344,6 +1349,11 @@ pub enum FeatureKind {
         /// separate faces and edges so their stored references still resolve.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         join_profile_arcs: bool,
+        /// Also turn the pieces of one ellipse or spline as that curve into one face (#27291),
+        /// with `join_profile_arcs`. Designs saved before keep a face per span, so the names their
+        /// later features stored still resolve.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        join_profile_curves: bool,
         /// To Object: turn until the face, vertex or point here.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to: Option<FacePick>,
@@ -2442,6 +2452,13 @@ pub enum FeatureKind {
         /// where their curves end (#13019).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         extend: bool,
+        /// The wall's side along its curves follows them exactly, one face per spline or
+        /// ellipse, as Extrude's walls do; with a depth that the body does not cut short, so
+        /// does the far side. A rib along the normal: both its sides are the curves' exact
+        /// offsets, as a thin Extrude's are. Ribs saved before keep a face per sample, so their
+        /// stored face names resolve.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        whole_curves: bool,
     },
     /// Move planar faces (at the given points) onto a target plane parallel to them.
     ReplaceFace {

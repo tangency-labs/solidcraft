@@ -475,6 +475,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             symmetric: _,
             convention: _,
             join_profile_arcs: _,
+            join_profile_curves: _,
             to,
         } => {
             no_attachments(f)

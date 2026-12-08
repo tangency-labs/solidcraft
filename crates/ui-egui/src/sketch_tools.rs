@@ -3480,16 +3480,10 @@ fn wire_glyph_anchors(
         Fix { p, at, .. } => sk.wire_operand_world_at(p, plane).or(Some(*at)).map(|v| (v, None)).into_iter().collect(),
         AlongAxis { line, .. } | ParallelToPlane { line, .. } => mid(line).into_iter().collect(),
         Parallel { a, b } | Collinear { a, b } | Equal { a, b, .. } => [mid(a), mid(b)].into_iter().flatten().collect(),
-        Perpendicular { a, b } => {
-            let shared = (0..=1).find_map(|ia| {
-                let pa = sk.wire_operand_world_at(&solidcraft_engine::sketch::WirePoint { wire: a.clone(), index: ia }, plane)?;
-                (0..=1).find_map(|ib| {
-                    let pb = sk.wire_operand_world_at(&solidcraft_engine::sketch::WirePoint { wire: b.clone(), index: ib }, plane)?;
-                    (pa.dist(pb) < 1e-4).then_some(pa)
-                })
-            });
-            if let Some(corner) = shared { vec![(corner, None)] } else { [mid(a), mid(b)].into_iter().flatten().collect() }
-        }
+        Perpendicular { a, b } => sk
+            .wire_perpendicular_corner_world_at(a, b, plane)
+            .map(|corner| vec![(corner, None)])
+            .unwrap_or_else(|| [mid(a), mid(b)].into_iter().flatten().collect()),
         Tangent { line, arc, line_end, .. } => sk
             .wire_operand_world_at(&solidcraft_engine::sketch::WirePoint { wire: line.clone(), index: *line_end }, plane)
             .map(|v| vec![(v, None)])

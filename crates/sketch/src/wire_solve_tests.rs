@@ -1210,6 +1210,83 @@ fn wire_constraint_names_and_point_ref_helpers() {
     assert!((dir.unwrap() - v(1.0, 0.0, 0.0)).len() < 1e-9);
 }
 
+#[test]
+fn wire_curve_mid_world_at_uses_kernel_arc_length_for_3d_and_2d_curves() {
+    use cad_values::Vec2;
+    use solidcraft_kernel::api::record::Plane;
+
+    let mut sk = Sketch::new();
+    let plane = Plane::new(v(10.0, 20.0, 30.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)).unwrap();
+
+    // 3D quarter-circle arc of radius 10 at z = 5.
+    let s = std::f64::consts::FRAC_PI_4;
+    let arc3d = sk.add_drawn_arc_in(&[v(10.0, 0.0, 5.0), v(10.0 * s.cos(), 10.0 * s.sin(), 5.0), v(0.0, 10.0, 5.0)], WireSpace::World).unwrap();
+    let (mid, dir) = sk.wire_curve_mid_world_at(&arc3d, &plane).expect("3D arc midpoint");
+    assert!((mid - v(10.0 * s.cos(), 10.0 * s.sin(), 5.0)).len() < 1e-6, "mid={mid:?}");
+    let dir = dir.expect("3D arc tangent");
+    assert!((dir - v(-s.sin(), s.cos(), 0.0)).len() < 1e-6, "dir={dir:?}");
+
+    // 3D control spline.
+    let ctrl = sk.add_drawn_control_in(&[v(0.0, 0.0, 0.0), v(5.0, 10.0, 0.0), v(15.0, 10.0, 0.0), v(20.0, 0.0, 0.0)], 3, WireSpace::World).unwrap();
+    let (cmid, cdir) = sk.wire_curve_mid_world_at(&ctrl, &plane).expect("3D control spline midpoint");
+    assert!((cmid.x - 10.0).abs() < 1e-6, "symmetric spline x midpoint: {cmid:?}");
+    assert!((cdir.expect("spline tangent") - v(1.0, 0.0, 0.0)).len() < 1e-6);
+
+    // 2D line and 2D quarter-circle arc mapped into world space through `plane`.
+    let p0 = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+    let p1 = sk.add_point(Vec2::new(10.0, 0.0), None).unwrap();
+    let p2 = sk.add_point(Vec2::new(0.0, 10.0), None).unwrap();
+    let li = sk.add_curve(crate::CurveKind::Line { a: p0, b: p1 }, None).unwrap();
+    let ai = sk.add_curve(crate::CurveKind::Arc { c: p0, a: p1, b: p2 }, None).unwrap();
+    let l2d = sk.curves[li].id.clone();
+    let a2d = sk.curves[ai].id.clone();
+    let (lmid, ldir) = sk.wire_curve_mid_world_at(&l2d, &plane).expect("2D line midpoint");
+    assert!((lmid - v(15.0, 20.0, 30.0)).len() < 1e-9);
+    assert!((ldir.unwrap() - v(1.0, 0.0, 0.0)).len() < 1e-9);
+    let (amid, adir) = sk.wire_curve_mid_world_at(&a2d, &plane).expect("2D arc midpoint");
+    assert!((amid - v(10.0 + 10.0 * s.cos(), 20.0 + 10.0 * s.sin(), 30.0)).len() < 1e-6, "amid={amid:?}");
+    assert!((adir.unwrap() - v(-s.sin(), s.cos(), 0.0)).len() < 1e-6);
+}
+
+#[test]
+fn wire_perpendicular_corner_uses_sketch_coincidence_not_distance() {
+    use cad_values::Vec2;
+    use solidcraft_kernel::api::record::Plane;
+
+    let plane = Plane::new(v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)).unwrap();
+    let mut sk = Sketch::new();
+    let w1 = sk.add_drawn_wire_in(&[v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0)], WireSpace::World).unwrap();
+    let w2 = sk.add_drawn_wire_in(&[v(10.0, 0.0, 0.0), v(10.0, 10.0, 0.0)], WireSpace::World).unwrap();
+
+    // Touching endpoints without a Coincident constraint return None.
+    assert_eq!(sk.wire_perpendicular_corner_world_at(&w1, &w2, &plane), None);
+
+    // Transitive 3D Coincident via an intermediate free point resolves the corner.
+    let corner_pt = sk.add_drawn_wire_in(&[v(10.0, 0.0, 0.0)], WireSpace::World).unwrap();
+    let w1_end = WirePoint { wire: w1.clone(), index: 1 };
+    let w2_start = WirePoint { wire: w2.clone(), index: 0 };
+    let mid_pt = WirePoint { wire: corner_pt, index: 0 };
+    sk.add_wire_constraint(WireConstraintKind::Coincident { a: w1_end, b: mid_pt.clone() }).unwrap();
+    sk.add_wire_constraint(WireConstraintKind::Coincident { a: mid_pt, b: w2_start }).unwrap();
+    assert_eq!(sk.wire_perpendicular_corner_world_at(&w1, &w2, &plane), Some(v(10.0, 0.0, 0.0)));
+
+    // 2D lines sharing a vertex or joined to a 3D line resolve the corner too.
+    let p0 = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+    let p1 = sk.add_point(Vec2::new(5.0, 0.0), None).unwrap();
+    let p2 = sk.add_point(Vec2::new(5.0, 5.0), None).unwrap();
+    let l1_idx = sk.add_curve(crate::CurveKind::Line { a: p0, b: p1 }, None).unwrap();
+    let l1 = sk.curves[l1_idx].id.clone();
+    let l2_idx = sk.add_curve(crate::CurveKind::Line { a: p1, b: p2 }, None).unwrap();
+    let l2 = sk.curves[l2_idx].id.clone();
+    assert_eq!(sk.wire_perpendicular_corner_world_at(&l1, &l2, &plane), Some(v(5.0, 0.0, 0.0)));
+
+    let w3 = sk.add_drawn_wire_in(&[v(5.0, 0.0, 0.0), v(5.0, 0.0, 8.0)], WireSpace::Component).unwrap();
+    let p1_id = sk.points[p1].id.clone();
+    sk.add_wire_constraint(WireConstraintKind::Coincident { a: WirePoint { wire: w3.clone(), index: 0 }, b: WirePoint { wire: p1_id, index: 0 } })
+        .unwrap();
+    assert_eq!(sk.wire_perpendicular_corner_world_at(&w3, &l1, &plane), Some(v(5.0, 0.0, 0.0)));
+}
+
 /// Build a perturbed 3D staircase of `segments` joined lines starting at the fixed origin,
 /// cycling along +X, +Y, +Z with length 10 mm each (`3 * segments` free unknowns, 0 DOF).
 /// Constraints are added in a coprime stride order (valid when `segments` is not a multiple of

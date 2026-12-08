@@ -27,10 +27,20 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+/// The application's error, kernel-api's, in every build: the stub build's refusals and caught
+/// panics are it too (solidcore's adapter, re-exported below, names the same type).
+#[cfg(not(feature = "solidcore"))]
+pub use solidcraft_kernel_api::error::{KernelError, Result};
 #[cfg(feature = "solidcore")]
 pub use solidcraft_kernel_solidcore::*;
+/// The stub build's bodies and the operations on them, under the names the solidcore build
+/// re-exports from its adapter, each refused.
+#[cfg(not(feature = "solidcore"))]
+pub use stub::body::*;
+/// The stub build's exact record queries, as `solidcraft_kernel::query` as in the solidcore build.
+#[cfg(not(feature = "solidcore"))]
+pub use stub::query;
 
-#[cfg(feature = "solidcore")]
 pub mod affine;
 #[cfg(feature = "solidcore")]
 mod blends;
@@ -57,10 +67,10 @@ mod modelling;
 pub use modelling::{
     boolean, box_solid, chamfer, chamfer_carrying_face, chamfer_sides, chamfer_sides_carrying_face, cylinder, draft, extrude, extrude_planar_regions,
     extrude_tapered, extrude_tapered_between, extrude_whole_sides, fillet, fillet_each, fillet_removing, fillet_setback, loft, loft_regions,
-    loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, loft_with_rails, offset_faces, revolve, revolve_joining_arcs, revolve_whole,
-    revolve_whole_sides, shell, sphere, split_body, split_body_by_faces, split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed,
-    split_faces_with_map, sweep, sweep_helix, sweep_helix_radial, sweep_point_path_with, sweep_whole_sides, sweep_with, swept_volume, thicken, torus,
-    transform_face, trim_keep, wedge,
+    loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, loft_with_rails, offset_faces, revolve, revolve_joining_arcs,
+    revolve_joining_arcs_and_curves, revolve_whole, revolve_whole_sides, shell, sphere, split_body, split_body_by_faces,
+    split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map, sweep, sweep_helix, sweep_helix_radial,
+    sweep_point_path_with, sweep_whole_sides, sweep_with, swept_volume, thicken, torus, transform_face, trim_keep, wedge,
 };
 
 /// SolidCraft's kernel interface: the trait each kernel's adapter implements, its operations,
@@ -77,9 +87,7 @@ pub mod nets;
 #[cfg(feature = "solidcore")]
 pub mod planar;
 pub mod points;
-#[cfg(feature = "solidcore")]
 pub mod probe;
-#[cfg(feature = "solidcore")]
 pub mod profiles;
 #[cfg(feature = "solidcore")]
 pub mod projection;

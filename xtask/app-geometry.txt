@@ -1316,7 +1316,6 @@ crates/ui-egui/src/select_other.rs:hit_depth dot
 crates/ui-egui/src/select_other.rs:track_hold distance
 crates/ui-egui/src/selection.rs:BoxSel::extend distance
 crates/ui-egui/src/selection.rs:ray_quad cross,dot
-crates/ui-egui/src/sketch3d.rs:click distance
 crates/ui-egui/src/sketch3d.rs:drag_start distance
 crates/ui-egui/src/sketch3d.rs:drawn_at distance
 crates/ui-egui/src/sketch3d.rs:point_at cross,distance

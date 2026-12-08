@@ -1488,3 +1488,89 @@ fn many_whole_edges_of_a_big_net_pay_for_the_merge_from_one_budget() {
     assert!(matches!(whole.projected_edge_within(&plane, 0, 200_000, 1e6, &mut nets), Ok(Some(_))));
     assert_eq!(nets, solidcore_ops::spline_projection::NET_WORK - reads);
 }
+
+/// geom's B-spline segments ([`solidcraft_geom::bspline::segment`]) with the kernel's curve
+/// evaluator as the oracle.
+mod segments {
+    use solidcore_record::Vec3;
+    use solidcore_record::brep::Curve;
+    use solidcraft_geom::bspline::{self, HPoint};
+    use solidcraft_geom::prelude::*;
+    use solidcraft_kernel_services::brep::eval::CurveEval;
+
+    /// A small deterministic generator for test data.
+    struct Lcg(u64);
+    impl Lcg {
+        fn unit(&mut self) -> f64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    const KNOTS: [f64; 12] = [0.0, 0.0, 0.0, 0.0, 0.3, 0.3, 0.5, 0.9, 1.0, 1.0, 1.0, 1.0];
+
+    fn samples() -> Vec<f64> {
+        (0..=200).map(|k| k as f64 / 200.0).collect()
+    }
+
+    #[test]
+    fn a_segment_is_the_same_curve_on_its_interval() {
+        let p = 3;
+        let mut rng = Lcg(11);
+        let ctrl: Vec<HPoint> = (0..KNOTS.len() - p - 1)
+            .map(|_| HPoint::weighted(Vec3::new(rng.unit() * 10.0, rng.unit() * 10.0, rng.unit() * 10.0), 0.5 + rng.unit()))
+            .collect();
+        let record =
+            |k: &[f64], c: &[HPoint]| Curve::RationalSpline { knots: k.to_vec(), homogeneous: c.iter().map(|h| [h.x, h.y, h.z, h.w]).collect() };
+        let whole = CurveEval::new(&record(&KNOTS, &ctrl)).unwrap();
+        // Inside one span, across knots (a double one included), from or to a domain end, and
+        // from one existing knot to another.
+        for (a, b) in [(0.1, 0.2), (0.12, 0.95), (0.0, 0.42), (0.3, 1.0), (0.3, 0.5), (0.0, 1.0)] {
+            let (k, c) = bspline::segment(p, &KNOTS, &ctrl, a, b).unwrap();
+            assert_eq!((k.first(), k.last()), (Some(&a), Some(&b)), "[{a}, {b}]: clamped on the interval");
+            assert_eq!(k.len(), c.len() + p + 1);
+            let piece = CurveEval::new(&record(&k, &c)).unwrap();
+            for x in samples() {
+                let t = a + (b - a) * x;
+                let (q, r) = (whole.point(t).unwrap(), piece.point(t).unwrap());
+                assert!(q.dist(r) < 1e-12, "[{a}, {b}] at {t}: {q:?} vs {r:?}");
+            }
+        }
+        assert!(bspline::segment(p, &KNOTS, &ctrl, 0.5, 0.5).is_err());
+        assert!(bspline::segment(p, &KNOTS, &ctrl, -0.1, 0.5).is_err());
+        assert!(bspline::segment(p, &KNOTS, &ctrl, 0.2, f64::NAN).is_err());
+    }
+
+    /// Every span of a dense cubic (400 spans, a double knot among them, as a fitted trim of a
+    /// modelled thread has) cut out on its own is the curve on that span, its ends exactly the
+    /// span's: the pieces an import cuts a dense pcurve into, one after another.
+    #[test]
+    fn every_span_of_a_dense_curve_is_its_own_segment() {
+        let p = 3;
+        let mut knots = vec![0.0; p + 1];
+        knots.extend((1..400).map(|i| f64::from(i) / 400.0));
+        knots.push(0.5);
+        knots.sort_by(f64::total_cmp);
+        knots.extend([1.0; 4]);
+        let mut rng = Lcg(23);
+        let ctrl: Vec<HPoint> = (0..knots.len() - p - 1)
+            .map(|_| HPoint::weighted(Vec3::new(rng.unit() * 10.0, rng.unit() * 10.0, rng.unit()), 0.5 + rng.unit()))
+            .collect();
+        let record =
+            |k: &[f64], c: &[HPoint]| Curve::RationalSpline { knots: k.to_vec(), homogeneous: c.iter().map(|h| [h.x, h.y, h.z, h.w]).collect() };
+        let whole = CurveEval::new(&record(&knots, &ctrl)).unwrap();
+        let mut ends: Vec<f64> = knots.clone();
+        ends.dedup();
+        for w in ends.windows(2) {
+            let &[a, b] = w else { continue };
+            let (k, c) = bspline::segment(p, &knots, &ctrl, a, b).unwrap();
+            assert_eq!(c.len(), p + 1, "[{a}, {b}]: one Bezier piece");
+            let piece = CurveEval::new(&record(&k, &c)).unwrap();
+            for x in [0.0, 0.3, 0.7, 1.0] {
+                let t = a + (b - a) * x;
+                let (q, r) = (whole.point(t).unwrap(), piece.point(t).unwrap());
+                assert!(q.dist(r) < 1e-12, "[{a}, {b}] at {t}: {q:?} vs {r:?}");
+            }
+        }
+    }
+}
