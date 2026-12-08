@@ -1572,6 +1572,33 @@ fn a_bead_body_runs_round_a_tube_joint() {
     assert!((got - 526.83).abs() <= 0.05, "{got}");
 }
 
+/// Round a branch of diameter 20 square on a main tube of 40 the angle between the tubes'
+/// faces changes all the way round (#24180 W20): 90 degrees where the plane of the two axes
+/// cuts the joint (y = 0: the main's normal is x, the branch's z), and 120 at the sides (z = 0:
+/// the normals `(sqrt 300, 10, 0) / 20` and `(0, 1, 0)` are `acos(10 / 20)` = 60 degrees apart,
+/// so the faces open at 180 - 60).
+#[test]
+fn the_angle_round_a_tube_on_a_tube_runs_from_90_to_120_degrees() {
+    let mut k = kernel();
+    let (part, joints) = tubes(&mut k, &branch_on_main(10.0, Vec3::new(1.0, 0.0, 0.0)));
+    assert_eq!(joints.len(), 1);
+    let blend = FootBlend::of_edge(&k, &part, joints[0], None).unwrap();
+    let [(least, at_least), (most, at_most)] = blend.angle_range(&k).unwrap();
+    // 64 steps round the joint read each extreme short by under a thousandth of the swing
+    assert!(
+        (least.to_degrees() - 90.0).abs() < 0.05,
+        "{}",
+        least.to_degrees()
+    );
+    assert!(
+        (most.to_degrees() - 120.0).abs() < 0.05,
+        "{}",
+        most.to_degrees()
+    );
+    assert!(at_least.y.abs() < 2.0, "{at_least:?}");
+    assert!(at_most.z.abs() < 2.0, "{at_most:?}");
+}
+
 /// A rod of radius 15 standing on a plate (one body): the bead round its circular joint (the
 /// leader a rational circle) is a sound body, flat and convex, and the part's file is
 /// unchanged. Its section faces are fitted to the weld's fit tolerance, so their edges carry up

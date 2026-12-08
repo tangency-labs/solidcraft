@@ -147,6 +147,20 @@ pub struct MeetRead {
     /// Every joint found, in the joints' order: its ends and its length, as
     /// [`MeetRead::ends`] and [`MeetRead::length`] give the first's.
     pub each: Vec<JointRead>,
+    /// The least and the greatest angle between the faces over all the joints: round a tube on
+    /// a tube (a saddle) it changes all the way round.
+    pub range: AngleRange,
+}
+
+/// The least and the greatest angle (radians) between a joint's two faces along it, each with
+/// the point it is read at (the kernel's `FootBlend::angle_range`: read at stations, not
+/// enclosed). (#24180 W20.)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AngleRange {
+    /// The least angle and where it is read.
+    pub least: (f64, [f64; 3]),
+    /// The greatest angle and where it is read.
+    pub most: (f64, [f64; 3]),
 }
 
 /// A bead's face between the feet: one arc over the whole chord, or two that meet on the
