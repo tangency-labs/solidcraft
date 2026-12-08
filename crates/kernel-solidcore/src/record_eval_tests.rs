@@ -1727,7 +1727,7 @@ mod differential {
                     let r = self.range(1.0, 20.0);
                     let cyl = Surface::Cylinder { frame: Frame { origin: [0.0; 3], x_axis: [1., 0., 0.], y_axis: [0., 1., 0.] }, radius: r };
                     let a = self.range(0.0, std::f64::consts::TAU);
-                    let (s, c) = a.sin_cos();
+                    let (s, c) = a.det_sin_cos();
                     let plane = Surface::Plane { origin: [0.0; 3], u_axis: [c, s, 0.0], v_axis: [0.0, 0.0, 1.0] };
                     let near = |h: f64| [r * c * 1.001, r * s * 1.001, h];
                     Curve::SurfaceIntersection {
