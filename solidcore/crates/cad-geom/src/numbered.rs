@@ -13,7 +13,9 @@ use cad_values::{Loop2, Region2, Seg2};
 
 /// The loops of `regions` in profile order: each region's outer loop, then its holes.
 pub fn profile_loops(regions: &[Region2]) -> impl Iterator<Item = &Loop2> {
-    regions.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes))
+    regions
+        .iter()
+        .flat_map(|r| std::iter::once(&r.outer).chain(&r.holes))
 }
 
 /// A loop with, for each of its segments, the profile segments it runs over (one, until the loop
@@ -41,7 +43,10 @@ pub fn number_loops<'a>(loops: impl IntoIterator<Item = &'a Loop2>) -> Vec<Numbe
     loops
         .into_iter()
         .map(|lp| {
-            let numbered = NumberedLoop { lp: lp.clone(), from: (base..base + lp.segs.len()).map(|n| vec![n]).collect() };
+            let numbered = NumberedLoop {
+                lp: lp.clone(),
+                from: (base..base + lp.segs.len()).map(|n| vec![n]).collect(),
+            };
             base += lp.segs.len();
             numbered
         })
@@ -51,7 +56,15 @@ pub fn number_loops<'a>(loops: impl IntoIterator<Item = &'a Loop2>) -> Vec<Numbe
 /// `regions` numbered in profile order ([`profile_loops`]), as given (not yet oriented).
 pub fn number_regions(regions: &[Region2]) -> Vec<NumberedRegion> {
     let mut loops = number_loops(profile_loops(regions)).into_iter();
-    regions.iter().filter_map(|r| Some(NumberedRegion { outer: loops.next()?, holes: loops.by_ref().take(r.holes.len()).collect() })).collect()
+    regions
+        .iter()
+        .filter_map(|r| {
+            Some(NumberedRegion {
+                outer: loops.next()?,
+                holes: loops.by_ref().take(r.holes.len()).collect(),
+            })
+        })
+        .collect()
 }
 
 impl NumberedLoop {
@@ -63,21 +76,33 @@ impl NumberedLoop {
     /// Run the other way round.
     #[must_use]
     pub fn reversed(&self) -> NumberedLoop {
-        NumberedLoop { lp: self.lp.reversed(), from: self.from.iter().rev().cloned().collect() }
+        NumberedLoop {
+            lp: self.lp.reversed(),
+            from: self.from.iter().rev().cloned().collect(),
+        }
     }
 
     /// Counter-clockwise (as [`Loop2::ccw`]); clockwise when `hole`. Every builder orients its
     /// loops this way, through [`NumberedRegion::oriented`] or this.
     #[must_use]
     pub fn oriented(&self, hole: bool) -> NumberedLoop {
-        let ccw = if self.lp.is_ccw() { self.clone() } else { self.reversed() };
+        let ccw = if self.lp.is_ccw() {
+            self.clone()
+        } else {
+            self.reversed()
+        };
         if hole { ccw.reversed() } else { ccw }
     }
 
     /// Each segment replaced by `f` of it (the same segment, moved).
     #[must_use]
     pub fn map_segs(&self, f: impl Fn(&Seg2) -> Seg2) -> NumberedLoop {
-        NumberedLoop { lp: Loop2 { segs: self.lp.segs.iter().map(f).collect() }, from: self.from.clone() }
+        NumberedLoop {
+            lp: Loop2 {
+                segs: self.lp.segs.iter().map(f).collect(),
+            },
+            from: self.from.clone(),
+        }
     }
 
     /// Start at segment `k`.
@@ -92,7 +117,10 @@ impl NumberedLoop {
     /// over every arc of this loop it overlaps.
     #[must_use]
     pub fn resplit_circle(&self, pieces: Loop2) -> NumberedLoop {
-        let from = arc_overlaps(&pieces.segs, &self.lp.segs).into_iter().map(|js| union(js.iter().map(|j| self.numbers(*j)))).collect();
+        let from = arc_overlaps(&pieces.segs, &self.lp.segs)
+            .into_iter()
+            .map(|js| union(js.iter().map(|j| self.numbers(*j))))
+            .collect();
         NumberedLoop { lp: pieces, from }
     }
 
@@ -103,13 +131,28 @@ impl NumberedLoop {
     /// perimeter `fractions` (the share of the lead's length before each vertex; evenly when
     /// those are unusable).
     #[must_use]
-    pub fn resample(&self, n: usize, angles: &[f64], fractions: &[f64], clockwise: bool) -> NumberedLoop {
+    pub fn resample(
+        &self,
+        n: usize,
+        angles: &[f64],
+        fractions: &[f64],
+        clockwise: bool,
+    ) -> NumberedLoop {
         let lp = &self.lp;
         let circle = lp.segs.iter().all(|s| matches!(s, Seg2::Arc { .. }))
             && lp.segs.windows(2).all(|w| match (w.first(), w.get(1)) {
-                (Some(Seg2::Arc { center: c1, radius: r1, .. }), Some(Seg2::Arc { center: c2, radius: r2, .. })) => {
-                    c1.dist(*c2) < 1e-9 && (r1 - r2).abs() < 1e-9
-                }
+                (
+                    Some(Seg2::Arc {
+                        center: c1,
+                        radius: r1,
+                        ..
+                    }),
+                    Some(Seg2::Arc {
+                        center: c2,
+                        radius: r2,
+                        ..
+                    }),
+                ) => c1.dist(*c2) < 1e-9 && (r1 - r2).abs() < 1e-9,
                 _ => false,
             });
         if circle
@@ -120,15 +163,32 @@ impl NumberedLoop {
             let segs: Vec<Seg2> = (0..a.len())
                 .filter_map(|i| {
                     let s = *a.get(i)?;
-                    let e = if i + 1 < a.len() { *a.get(i + 1)? } else { a.first()? + std::f64::consts::TAU };
-                    Some(Seg2::Arc { center, radius, start: s, sweep: e - s })
+                    let e = if i + 1 < a.len() {
+                        *a.get(i + 1)?
+                    } else {
+                        a.first()? + std::f64::consts::TAU
+                    };
+                    Some(Seg2::Arc {
+                        center,
+                        radius,
+                        start: s,
+                        sweep: e - s,
+                    })
                 })
                 .collect();
             return self.resplit_circle(Loop2 { segs });
         }
         let mut out = self.clone();
         while out.lp.segs.len() < n {
-            let Some((k, _)) = out.lp.segs.iter().enumerate().max_by(|a, b| a.1.length().total_cmp(&b.1.length())) else { break };
+            let Some((k, _)) = out
+                .lp
+                .segs
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.length().total_cmp(&b.1.length()))
+            else {
+                break;
+            };
             out.split_half(k);
         }
         out
@@ -140,9 +200,18 @@ impl NumberedLoop {
     pub fn matched(&self, segs: Vec<Seg2>, from: &[Vec<usize>]) -> NumberedLoop {
         let from = from
             .iter()
-            .map(|ix| if let [i] = ix.as_slice() { self.numbers(*i).to_vec() } else { union(ix.iter().map(|i| self.numbers(*i))) })
+            .map(|ix| {
+                if let [i] = ix.as_slice() {
+                    self.numbers(*i).to_vec()
+                } else {
+                    union(ix.iter().map(|i| self.numbers(*i)))
+                }
+            })
             .collect();
-        NumberedLoop { lp: Loop2 { segs }, from }
+        NumberedLoop {
+            lp: Loop2 { segs },
+            from,
+        }
     }
 
     /// Each run of lines that `joins` says continue one another as a single line, over what
@@ -156,14 +225,22 @@ impl NumberedLoop {
             _ => false,
         };
         // Start where a run starts (a loop of nothing but one run stays as it is).
-        let Some(k) = (0..n).find(|&i| !join((i + n - 1) % n, i)) else { return self.clone() };
-        let mut out = NumberedLoop { lp: Loop2 { segs: Vec::new() }, from: Vec::new() };
+        let Some(k) = (0..n).find(|&i| !join((i + n - 1) % n, i)) else {
+            return self.clone();
+        };
+        let mut out = NumberedLoop {
+            lp: Loop2 { segs: Vec::new() },
+            from: Vec::new(),
+        };
         for j in 0..n {
             let i = (k + j) % n;
-            let (Some(s), from) = (self.lp.segs.get(i).copied(), self.numbers(i)) else { continue };
+            let (Some(s), from) = (self.lp.segs.get(i).copied(), self.numbers(i)) else {
+                continue;
+            };
             if j > 0
                 && join((i + n - 1) % n, i)
-                && let (Some(Seg2::Line { b, .. }), Some(prev)) = (out.lp.segs.last_mut(), out.from.last_mut())
+                && let (Some(Seg2::Line { b, .. }), Some(prev)) =
+                    (out.lp.segs.last_mut(), out.from.last_mut())
             {
                 *b = s.end();
                 *prev = union([prev.as_slice(), from]);
@@ -207,13 +284,19 @@ impl NumberedRegion {
     /// The region as the builders build it: outer loop counter-clockwise, holes clockwise.
     #[must_use]
     pub fn oriented(&self) -> NumberedRegion {
-        NumberedRegion { outer: self.outer.oriented(false), holes: self.holes.iter().map(|h| h.oriented(true)).collect() }
+        NumberedRegion {
+            outer: self.outer.oriented(false),
+            holes: self.holes.iter().map(|h| h.oriented(true)).collect(),
+        }
     }
 
     /// Each loop replaced by `f` of it.
     #[must_use]
     pub fn map_loops(&self, f: impl Fn(&NumberedLoop) -> NumberedLoop) -> NumberedRegion {
-        NumberedRegion { outer: f(&self.outer), holes: self.holes.iter().map(f).collect() }
+        NumberedRegion {
+            outer: f(&self.outer),
+            holes: self.holes.iter().map(f).collect(),
+        }
     }
 
     /// The outer loop, then the holes.
@@ -223,7 +306,10 @@ impl NumberedRegion {
 
     /// The region's geometry.
     pub fn region(&self) -> Region2 {
-        Region2 { outer: self.outer.lp.clone(), holes: self.holes.iter().map(|h| h.lp.clone()).collect() }
+        Region2 {
+            outer: self.outer.lp.clone(),
+            holes: self.holes.iter().map(|h| h.lp.clone()).collect(),
+        }
     }
 }
 
@@ -241,12 +327,23 @@ fn circle_breaks(n: usize, angles: &[f64], fractions: &[f64], clockwise: bool) -
     let sign = if clockwise { -1.0 } else { 1.0 };
     // Angles measured in the lead's direction of travel.
     let along: Vec<f64> = angles.iter().map(|a| sign * a).collect();
-    let run = (along.len() == n).then(|| one_turn(&along)).flatten().unwrap_or_else(|| {
-        let start = along.first().copied().filter(|a| a.is_finite()).unwrap_or(0.0);
-        let even = || (0..n).map(|i| i as f64 / n as f64).collect::<Vec<f64>>();
-        let f = if usable_fractions(n, fractions) { fractions.to_vec() } else { even() };
-        f.iter().map(|f| start + TAU * f).collect()
-    });
+    let run = (along.len() == n)
+        .then(|| one_turn(&along))
+        .flatten()
+        .unwrap_or_else(|| {
+            let start = along
+                .first()
+                .copied()
+                .filter(|a| a.is_finite())
+                .unwrap_or(0.0);
+            let even = || (0..n).map(|i| i as f64 / n as f64).collect::<Vec<f64>>();
+            let f = if usable_fractions(n, fractions) {
+                fractions.to_vec()
+            } else {
+                even()
+            };
+            f.iter().map(|f| start + TAU * f).collect()
+        });
     let mut breaks: Vec<f64> = run.into_iter().map(|a| sign * a).collect();
     if clockwise {
         breaks.reverse();
@@ -282,13 +379,22 @@ fn one_turn(along: &[f64]) -> Option<Vec<f64>> {
 fn usable_fractions(n: usize, fractions: &[f64]) -> bool {
     fractions.len() == n
         && fractions.first().is_some_and(|f| f.abs() < MIN_SWEEP)
-        && fractions.windows(2).all(|w| matches!(w, [a, b] if b - a > MIN_SWEEP))
-        && fractions.last().is_some_and(|f| f.is_finite() && *f < 1.0 - MIN_SWEEP)
+        && fractions
+            .windows(2)
+            .all(|w| matches!(w, [a, b] if b - a > MIN_SWEEP))
+        && fractions
+            .last()
+            .is_some_and(|f| f.is_finite() && *f < 1.0 - MIN_SWEEP)
 }
 
 /// Every number of `sets`, once each, in order.
 fn union<'a>(sets: impl IntoIterator<Item = &'a [usize]>) -> Vec<usize> {
-    sets.into_iter().flatten().copied().collect::<BTreeSet<usize>>().into_iter().collect()
+    sets.into_iter()
+        .flatten()
+        .copied()
+        .collect::<BTreeSet<usize>>()
+        .into_iter()
+        .collect()
 }
 
 /// Which arcs of `originals` (arcs of one circle) each arc of `pieces` (arcs of the same
@@ -298,14 +404,20 @@ fn arc_overlaps(pieces: &[Seg2], originals: &[Seg2]) -> Vec<Vec<usize>> {
     use std::f64::consts::TAU;
     // An arc as its counter-clockwise start angle and (positive) sweep.
     let span = |s: &Seg2| match *s {
-        Seg2::Arc { start, sweep, .. } => Some(if sweep < 0.0 { (start + sweep, -sweep) } else { (start, sweep) }),
+        Seg2::Arc { start, sweep, .. } => Some(if sweep < 0.0 {
+            (start + sweep, -sweep)
+        } else {
+            (start, sweep)
+        }),
         _ => None,
     };
     let eps = 1e-9;
     pieces
         .iter()
         .map(|p| {
-            let Some((p0, pw)) = span(p) else { return Vec::new() };
+            let Some((p0, pw)) = span(p) else {
+                return Vec::new();
+            };
             (0..originals.len())
                 .filter(|&j| {
                     originals.get(j).and_then(span).is_some_and(|(o0, ow)| {
@@ -324,5 +436,9 @@ fn arc_overlaps(pieces: &[Seg2], originals: &[Seg2]) -> Vec<Vec<usize>> {
 pub fn continues_straight(s: &Seg2, t: &Seg2) -> bool {
     let (u, v) = (s.end() - s.start(), t.end() - t.start());
     let (lu, lv) = (u.len(), v.len());
-    lu > 0.0 && lv > 0.0 && s.end().dist(t.start()) <= 1e-9 * (lu + lv) && u.dot(v) > 0.0 && u.cross(v).abs() <= 1e-9 * lu * lv
+    lu > 0.0
+        && lv > 0.0
+        && s.end().dist(t.start()) <= 1e-9 * (lu + lv)
+        && u.dot(v) > 0.0
+        && u.cross(v).abs() <= 1e-9 * lu * lv
 }

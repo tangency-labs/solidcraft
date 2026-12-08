@@ -40,12 +40,26 @@ impl PlaneGeom for Plane {
     fn from_normal(origin: Vec3, n: impl Into<Vec3>) -> Option<Plane> {
         let n = n.into().normalized()?;
         // Horizontal planes keep world X as sketch x; others use the horizontal direction Z × n.
-        let cand = if n.dot(Vec3::Z).abs() > 0.9 { Vec3::X } else { Vec3::Z.cross(n) };
+        let cand = if n.dot(Vec3::Z).abs() > 0.9 {
+            Vec3::X
+        } else {
+            Vec3::Z.cross(n)
+        };
         let x = (cand - n * cand.dot(n)).normalized()?;
         Plane::new(origin, x, n.cross(x))
     }
     fn flipped(&self, about_y: bool) -> Plane {
-        if about_y { Plane { x: -self.x, ..*self } } else { Plane { y: -self.y, ..*self } }
+        if about_y {
+            Plane {
+                x: -self.x,
+                ..*self
+            }
+        } else {
+            Plane {
+                y: -self.y,
+                ..*self
+            }
+        }
     }
     fn normal(&self) -> Vec3 {
         crate::sketch::plane_normal(self)
@@ -64,7 +78,10 @@ impl PlaneGeom for Plane {
         (p - self.origin).dot(self.normal())
     }
     fn offset(&self, d: f64) -> Plane {
-        Plane { origin: self.origin + self.normal() * d, ..*self }
+        Plane {
+            origin: self.origin + self.normal() * d,
+            ..*self
+        }
     }
     fn intersect_ray(&self, o: Vec3, dir: Vec3) -> Option<Vec3> {
         let n = self.normal();
