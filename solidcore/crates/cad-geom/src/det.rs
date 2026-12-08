@@ -247,6 +247,7 @@ mod tests {
     /// Where `f64::powi` is `__powidf2`, `powi` agrees with it bit for bit.
     #[cfg(not(target_env = "msvc"))]
     #[test]
+    #[allow(clippy::disallowed_methods)] // `std`'s `powi` is the reference here
     fn powi_is_powidf2_where_std_calls_it() {
         let mut x = 0.1_f64;
         for _ in 0..1000 {
