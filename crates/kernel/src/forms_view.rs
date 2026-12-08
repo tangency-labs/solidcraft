@@ -2,13 +2,14 @@
 //! `solidcraft_kernel::forms_view`: a screen region ([`RegionBoundary`]) the caller describes, the
 //! native faces of a body prepared for it ([`PreparedFaces`], [`Face`]), the projected hull of an
 //! exact curve restriction ([`project_hull`]) and the screen predicates the curve queries share
-//! ([`contains`], [`segment_touches_box`], [`visibility_outside`]).
+//! ([`contains`], [`segment_touches_box`], [`visibility_outside`]), and the bounded ray proofs of
+//! which owned face a viewport ray meets first ([`Scene`], [`Front`], [`ClipDepth`]).
 //!
-//! The router asks the kernel that runs the call ([`crate::which`]). solidcore's region queries are
-//! the one implementation: the solidcore build hands the caller's region to them through a bridge
-//! of this module's [`RegionBoundary`] to the kernel's. The stub build has no kernel to ask: it
-//! prepares no face (so it has none to query), refuses a hull and answers `false` for the
-//! predicates, which no caller takes for a proof.
+//! The router asks the kernel that runs the call ([`crate::which`]). solidcore's region queries and
+//! ray proofs are the one implementation: the solidcore build hands the caller's region to them
+//! through a bridge of this module's [`RegionBoundary`] to the kernel's. The stub build has no
+//! kernel to ask: it prepares no face or scene (so it has none to query), clips no ray, refuses a
+//! hull and answers `false` for the predicates, which no caller takes for a proof.
 // The stub build answers without reading the arguments.
 #![cfg_attr(not(feature = "solidcore"), allow(unused_variables))]
 
@@ -21,8 +22,13 @@ use crate::form_maths::Projection;
 #[cfg(not(feature = "solidcore"))]
 use crate::stub::{NO_KERNEL, unanswered};
 use crate::{Body, Which, which};
+use std::sync::Arc;
+
+use solidcraft_kernel_api::record::brep::Brep;
 #[cfg(feature = "solidcore")]
 use solidcraft_kernel_solidcore::services::forms_view_queries::native_face as native;
+#[cfg(feature = "solidcore")]
+use solidcraft_kernel_solidcore::services::ray;
 
 /// The error text a caller's cancelled region query carries, compared by the caller that cancels.
 #[cfg(feature = "solidcore")]
@@ -294,6 +300,189 @@ pub fn visibility_outside(region: &(impl RegionBoundary + ?Sized), bounds: [f64;
     }
 }
 
+/// The most faces a [`Scene`] holds, the edited record's and its context's together: the
+/// kernel's.
+#[cfg(feature = "solidcore")]
+pub const MAX_FACES: usize = ray::MAX_FACES;
+/// The stub build makes no scene, so it holds no faces.
+#[cfg(not(feature = "solidcore"))]
+pub const MAX_FACES: usize = 0;
+
+/// The most context records a [`Scene`] holds beside the edited one: the kernel's.
+#[cfg(feature = "solidcore")]
+pub const MAX_CONTEXT: usize = ray::MAX_CONTEXT;
+/// The stub build makes no scene, so it holds no context.
+#[cfg(not(feature = "solidcore"))]
+pub const MAX_CONTEXT: usize = 0;
+
+/// What a ray meets first in a [`Scene`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Front<Owner> {
+    /// No face of the scene meets the ray in its interval.
+    Miss,
+    /// The depth encloses the nearest hit of the proven owner. This can cover several native
+    /// patches and does not identify a single native hit point.
+    Hit {
+        /// The owner of the faces hit.
+        owner: Owner,
+        /// The enclosure of the hit's ray parameter.
+        depth: [f64; 2],
+    },
+    /// The front native material has no qualified owner.
+    Foreign {
+        /// The enclosure of the hit's ray parameter.
+        depth: [f64; 2],
+    },
+    /// The front material belongs to one of the context records.
+    Occluded {
+        /// The enclosure of the hit's ray parameter.
+        depth: [f64; 2],
+    },
+    /// A face might be hit first but no proof settled which.
+    Unresolved,
+}
+
+#[cfg(feature = "solidcore")]
+impl<Owner> From<ray::Front<Owner>> for Front<Owner> {
+    fn from(front: ray::Front<Owner>) -> Self {
+        match front {
+            ray::Front::Miss => Self::Miss,
+            ray::Front::Hit { owner, depth } => Self::Hit { owner, depth },
+            ray::Front::Foreign { depth } => Self::Foreign { depth },
+            ray::Front::Occluded { depth } => Self::Occluded { depth },
+            ray::Front::Unresolved => Self::Unresolved,
+        }
+    }
+}
+
+/// Why a face's ray proof stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProofError {
+    /// Invalid tile controls or degrees.
+    InvalidTile,
+    /// Invalid ray coordinates or depth range.
+    InvalidRay,
+    /// The shared work budget was exhausted.
+    WorkExhausted,
+    /// The required bounded allocation failed.
+    Allocation,
+}
+
+#[cfg(feature = "solidcore")]
+impl From<ray::ProofError> for ProofError {
+    fn from(error: ray::ProofError) -> Self {
+        match error {
+            ray::ProofError::InvalidTile => Self::InvalidTile,
+            ray::ProofError::InvalidRay => Self::InvalidRay,
+            ray::ProofError::WorkExhausted => Self::WorkExhausted,
+            ray::ProofError::Allocation => Self::Allocation,
+        }
+    }
+}
+
+/// Why a [`Scene`] could not be prepared or a ray could not be answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrontError {
+    /// The ray's origin, direction or interval is not finite, or the interval is empty or starts
+    /// behind the origin.
+    InvalidRay,
+    /// The owners do not match the edited record's faces one to one.
+    InvalidOwnerMap,
+    /// The scene has more faces or context records than its caps allow.
+    GeometryBudget,
+    /// A face's proof stopped ([`ProofError`] says why).
+    Proof(ProofError),
+    /// This build has no kernel to prove a ray with.
+    NoKernel,
+}
+
+impl From<ProofError> for FrontError {
+    fn from(error: ProofError) -> Self {
+        Self::Proof(error)
+    }
+}
+
+#[cfg(feature = "solidcore")]
+impl From<ray::FrontError> for FrontError {
+    fn from(error: ray::FrontError) -> Self {
+        match error {
+            ray::FrontError::InvalidRay => Self::InvalidRay,
+            ray::FrontError::InvalidOwnerMap => Self::InvalidOwnerMap,
+            ray::FrontError::GeometryBudget => Self::GeometryBudget,
+            ray::FrontError::Proof(error) => Self::Proof(error.into()),
+        }
+    }
+}
+
+/// An edited record and its context records, prepared for bounded ray proofs of which owned face
+/// a ray meets first ([`Scene::front`]).
+pub struct Scene<Owner> {
+    #[cfg(feature = "solidcore")]
+    scene: ray::Scene<Arc<Brep>, Owner>,
+    #[cfg(not(feature = "solidcore"))]
+    scene: (std::convert::Infallible, std::marker::PhantomData<Owner>),
+}
+
+impl<Owner: Copy + Eq> Scene<Owner> {
+    /// Prepare the faces of `edited`, each owned by its entry of `owners` (`None` for a face no
+    /// owner takes), and of the `context` records, on the work account `work`; the stub build
+    /// refuses.
+    pub fn prepare(edited: Arc<Brep>, owners: &[Option<Owner>], context: &[Arc<Brep>], work: &mut usize) -> Result<Self, FrontError> {
+        match which(OpKind::Query) {
+            #[cfg(feature = "solidcore")]
+            Which::Solidcore => Ok(Self { scene: ray::Scene::prepare(edited, owners, context, work)? }),
+            #[cfg(not(feature = "solidcore"))]
+            Which::Stub => Err(FrontError::NoKernel),
+        }
+    }
+
+    /// What the ray `origin + t * direction` meets first for `t` within `range`.
+    pub fn front(&self, origin: [f64; 3], direction: [f64; 3], range: [f64; 2], work: &mut usize) -> Result<Front<Owner>, FrontError> {
+        #[cfg(feature = "solidcore")]
+        return Ok(self.scene.front(origin, direction, range, work)?.into());
+        #[cfg(not(feature = "solidcore"))]
+        match self.scene.0 {}
+    }
+}
+
+/// Outward ray bounds for the viewport depth planes, and the strictly visible interval a returned
+/// hit must lie in.
+pub struct ClipDepth {
+    #[cfg(feature = "solidcore")]
+    clip: ray::ClipDepth,
+    #[cfg(not(feature = "solidcore"))]
+    clip: std::convert::Infallible,
+}
+
+impl ClipDepth {
+    /// Enclose the viewport ray `origin + t * direction` clipped by the column-major projection
+    /// `matrix`; `None` when it cannot be (always in the stub build).
+    pub fn from_projection(matrix: [[f64; 4]; 4], origin: [f64; 3], direction: [f64; 3]) -> Option<Self> {
+        match which(OpKind::Query) {
+            #[cfg(feature = "solidcore")]
+            Which::Solidcore => ray::ClipDepth::from_projection(matrix, origin, direction).map(|clip| Self { clip }),
+            #[cfg(not(feature = "solidcore"))]
+            Which::Stub => None,
+        }
+    }
+
+    /// The ray parameter interval to search.
+    pub fn range(&self) -> [f64; 2] {
+        #[cfg(feature = "solidcore")]
+        return self.clip.range();
+        #[cfg(not(feature = "solidcore"))]
+        match self.clip {}
+    }
+
+    /// Whether the hit depth enclosure `depth` lies within the visible interval.
+    pub fn contains(&self, depth: [f64; 2]) -> bool {
+        #[cfg(feature = "solidcore")]
+        return self.clip.contains(depth);
+        #[cfg(not(feature = "solidcore"))]
+        match self.clip {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -386,5 +575,6 @@ mod tests {
         let faces = PreparedFaces::default();
         let visible = faces.has_visible(&view, &region, &mut 1_000, &mut |_, _| Ok(true), &mut |_, _| Ok(false));
         assert_eq!(visible, Err(QueryError::Refused(NO_KERNEL.into())));
+        assert!(ClipDepth::from_projection([[1.0; 4]; 4], [0.0; 3], [0.0, 0.0, 1.0]).is_none());
     }
 }
