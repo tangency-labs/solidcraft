@@ -1002,10 +1002,7 @@ pub fn pair_angle(
 /// ([`crate::blend::failure`]); any other error as it is.
 fn refused(k: &Kernel, b: &Brep, e: SolidError) -> solidcore::Result<Error> {
     // no leg or sagitta builds: nothing to retry with
-    if matches!(
-        e.none_builds(),
-        Some(FitMeasure::Leg | FitMeasure::Sagitta)
-    ) {
+    if matches!(e.none_builds(), Some(FitMeasure::Leg | FitMeasure::Sagitta)) {
         return Ok(Error::NoRoom);
     }
     if let Some(fit) = e.fit() {
