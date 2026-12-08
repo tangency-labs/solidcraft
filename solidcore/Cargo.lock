@@ -449,6 +449,7 @@ dependencies = [
  "serde",
  "serde_json",
  "solidcore-blend",
+ "solidcore-deform",
  "solidcore-kernel",
  "solidcore-numerics",
  "solidcore-offset",
@@ -485,6 +486,13 @@ dependencies = [
  "serde_json",
  "solidcore",
  "solidcore-record",
+]
+
+[[package]]
+name = "solidcore-deform"
+version = "1.0.1"
+dependencies = [
+ "solidcore-kernel",
 ]
 
 [[package]]
