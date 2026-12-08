@@ -74,7 +74,7 @@ pub fn pitch_circle(centre_mm: Vec2, radius_mm: f64, holes: &[(Vec2, f64)], over
     };
     let first = holes.first().ok_or(Invalid("a pitch circle needs at least one hole"))?.0;
     let toward = radial(first)?;
-    let at_first = toward.y.atan2(toward.x);
+    let at_first = toward.angle();
     let halves = [at_first - FRAC_PI_2, at_first + FRAC_PI_2].map(|start| Seg2::Arc { center: centre_mm, radius: radius_mm, start, sweep: PI });
     let mut lines = Vec::with_capacity(holes.len());
     for &(at, hole_mm) in holes {
