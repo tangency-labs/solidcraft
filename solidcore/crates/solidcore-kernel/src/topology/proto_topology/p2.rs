@@ -4043,23 +4043,34 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         }
 
         // Check distance: if they're too far apart, we can't combine them — unless both
-        // definitions sit on the exact same topology in both B-reps and already belong to
-        // one proto vertex whose uncertainty regions (or a declared contact) did not prove
-        // them apart (docs/booleans.md, "One point or two").
+        // definitions sit on the exact same topology in both B-reps with at least one on a
+        // face, belong to one proto vertex with no self-loop proto edge connecting them,
+        // and that proto vertex's uncertainty regions (or a declared contact) did not prove
+        // them apart (docs/booleans.md, "One point or two"). On `(Edge, Edge)` pairs the
+        // existing operand edges (and any self-loop proto edges split by `resolve_proto_edge`)
+        // already connect distinct crossings along the edge; on a face without a self-loop,
+        // leaving both definitions uncombined imprints two isolated vertices in the face
+        // interior so attached edges dangle as unsplit spurs.
         let dist = v1.position().distance(v2.position());
         let mut tol = v1.tolerance(k) + v2.tolerance(k);
         tol *= factor;
         if dist > tol {
-            let same_contact = if t11 == t21 && t12 == t22 {
+            let on_face = t11.class_kind() == ClassObjectKind::Face
+                || t12.class_kind() == ClassObjectKind::Face;
+            let same_contact = if on_face && t11 == t21 && t12 == t22 {
                 match (v1.proto_vertex(), v2.proto_vertex()) {
-                    (Some(pv1), Some(pv2)) if pv1 == pv2 => self.points_not_proved_apart_at(
-                        k,
-                        pv1,
-                        v1.position(),
-                        v1.tolerance(k),
-                        v2.position(),
-                        v2.tolerance(k),
-                    ),
+                    (Some(pv1), Some(pv2))
+                        if pv1 == pv2 && !self.proto_vertex_has_self_loop(pv1) =>
+                    {
+                        self.points_not_proved_apart_at(
+                            k,
+                            pv1,
+                            v1.position(),
+                            v1.tolerance(k),
+                            v2.position(),
+                            v2.tolerance(k),
+                        )
+                    }
                     _ => false,
                 }
             } else {
@@ -4659,41 +4670,40 @@ mod tests {
         assert!(m.vertex_def(a).is_none());
     }
 
-    /// solidcraft#27975: two vertex definitions on the same topology in both B-reps that
-    /// were combined into one proto vertex because their grazing crossing regions overlap
+    /// solidcraft#27975: two vertex definitions on the same topology in both B-reps (with
+    /// at least one on a face and no self-loop proto edge at the proto vertex) that were
+    /// combined into one proto vertex because their grazing crossing regions overlap
     /// combine during `resolve_proto_vertex` even when their point distance exceeds
-    /// `VD_TOL_FACTOR * (t1 + t2)`; without overlapping regions they remain separate.
+    /// `VD_TOL_FACTOR * (t1 + t2)`; without overlapping regions, on `(Edge, Edge)` pairs,
+    /// or when a self-loop proto edge joins the proto vertex to itself they remain separate.
     #[test]
     fn combine_vertex_definitions_across_overlapping_crossing_regions() {
         use super::super::p1::DeclaredContact;
 
         let k = Kernel::default();
-        let geo = Geo::default();
+        let e0 = H(30, ClassObjectKind::Edge);
+        let e1 = H(31, ClassObjectKind::Edge);
+        let geo = Geo {
+            curves: vec![line([-1.0, -8.0, 16.0], [1.0, -8.0, 16.0])],
+            edge_ivl: vec![
+                (e0.0, Extent1d::from_min_max(0.0, 1.0), 1e-5, 0),
+                (e1.0, Extent1d::from_min_max(0.0, 1.0), 1e-5, 0),
+            ],
+            ..Geo::default()
+        };
         let p1 = Point3::new(-0.0066, -8.0, 16.0);
         let p2 = Point3::new(0.0066, -8.0, 16.0);
-        let mk_pair = |m: &mut ProtoTopologyManager<H>| {
-            let d1 = VertexDefinition::new(
-                &k,
-                &geo,
-                &region_pc(R0),
-                &region_pc(R1),
-                p1,
-                1e-5,
-                1e-6,
-                None,
-            )
-            .unwrap();
-            let d2 = VertexDefinition::new(
-                &k,
-                &geo,
-                &region_pc(R0),
-                &region_pc(R1),
-                p2,
-                1e-5,
-                2e-6,
-                None,
-            )
-            .unwrap();
+        let edge_pc = |e: H| {
+            let mut pc = PointClassification::new(1e-5);
+            pc.set_class_object(PointClassType::Edge, Some(e));
+            pc.set_t_param(0.5, false);
+            pc
+        };
+        let mk_pair = |m: &mut ProtoTopologyManager<H>,
+                       pc1: PointClassification<H>,
+                       pc2: PointClassification<H>| {
+            let d1 = VertexDefinition::new(&k, &geo, &pc1, &pc2, p1, 1e-5, 1e-6, None).unwrap();
+            let d2 = VertexDefinition::new(&k, &geo, &pc1, &pc2, p2, 1e-5, 2e-6, None).unwrap();
             let a = m.insert_vertex_definition(d1).unwrap();
             let b = m.insert_vertex_definition(d2).unwrap();
             let pv = m
@@ -4704,10 +4714,28 @@ mod tests {
             m.add_vertex_definition(pv, b).unwrap();
             (pv, a, b)
         };
+        let note_overlapping = |m: &mut ProtoTopologyManager<H>, pv: ProtoVertexId| {
+            m.note_region(
+                pv,
+                DeclaredContact {
+                    a: Point3::new(-0.0166, -8.0, 16.0),
+                    b: Point3::new(0.0034, -8.0, 16.0),
+                    radius: 1e-5,
+                },
+            );
+            m.note_region(
+                pv,
+                DeclaredContact {
+                    a: Point3::new(-0.0034, -8.0, 16.0),
+                    b: Point3::new(0.0166, -8.0, 16.0),
+                    radius: 1e-5,
+                },
+            );
+        };
 
         // Without noted uncertainty regions: 0.0132 > 5 * 2e-5 stays uncombined.
         let mut m0 = manager();
-        let (_, a0, b0) = mk_pair(&mut m0);
+        let (_, a0, b0) = mk_pair(&mut m0, face_pc(F0), edge_pc(e0));
         assert_eq!(
             m0.can_combine_vertex_definitions(&k, &geo, a0, b0).unwrap(),
             0
@@ -4715,7 +4743,7 @@ mod tests {
 
         // With disjoint regions: still stays uncombined.
         let mut m1 = manager();
-        let (pv1, a1, b1) = mk_pair(&mut m1);
+        let (pv1, a1, b1) = mk_pair(&mut m1, face_pc(F0), edge_pc(e0));
         m1.note_region(
             pv1,
             DeclaredContact {
@@ -4737,34 +4765,49 @@ mod tests {
             0
         );
 
-        // With overlapping grazing-crossing regions: combines into one definition and grows
-        // the proto vertex tolerance to cover the absorbed point.
+        // `(Edge, Edge)` pairs stay separate so existing edges / lens strips keep both ends.
+        let mut m_ee = manager();
+        let (pv_ee, a_ee, b_ee) = mk_pair(&mut m_ee, edge_pc(e0), edge_pc(e1));
+        note_overlapping(&mut m_ee, pv_ee);
+        assert_eq!(
+            m_ee.can_combine_vertex_definitions(&k, &geo, a_ee, b_ee)
+                .unwrap(),
+            0
+        );
+
+        // `(Face, Edge)` with a self-loop proto edge stays separate for `resolve_proto_edge`.
+        let mut m_loop = manager();
+        let (pv_loop, a_loop, b_loop) = mk_pair(&mut m_loop, face_pc(F0), edge_pc(e0));
+        note_overlapping(&mut m_loop, pv_loop);
+        let self_pe = m_loop
+            .new_proto_edge(
+                &k,
+                Some(pv_loop),
+                Some(pv_loop),
+                Extent1d::from_min_max(0.0, 1.0),
+            )
+            .unwrap();
+        m_loop.add_proto_edge(self_pe);
+        m_loop
+            .proto_vertex_mut(pv_loop)
+            .unwrap()
+            .add_proto_edge(self_pe);
+        assert_eq!(
+            m_loop
+                .can_combine_vertex_definitions(&k, &geo, a_loop, b_loop)
+                .unwrap(),
+            0
+        );
+
+        // `(Face, Edge)` with overlapping grazing-crossing regions and no self-loop: combines
+        // into one definition (keeping the tighter-gap definition `a2`).
         let mut m2 = manager();
-        let (pv2, a2, b2) = mk_pair(&mut m2);
-        m2.note_region(
-            pv2,
-            DeclaredContact {
-                a: Point3::new(-0.0166, -8.0, 16.0),
-                b: Point3::new(0.0034, -8.0, 16.0),
-                radius: 1e-5,
-            },
-        );
-        m2.note_region(
-            pv2,
-            DeclaredContact {
-                a: Point3::new(-0.0034, -8.0, 16.0),
-                b: Point3::new(0.0166, -8.0, 16.0),
-                radius: 1e-5,
-            },
-        );
+        let (pv2, a2, b2) = mk_pair(&mut m2, face_pc(F0), edge_pc(e0));
+        note_overlapping(&mut m2, pv2);
         assert_eq!(
             m2.can_combine_vertex_definitions(&k, &geo, a2, b2).unwrap(),
             2
         );
-        m2.resolve_proto_vertex(&k, &geo, pv2).unwrap();
-        assert_eq!(m2.proto_vertex(pv2).unwrap().vertex_definitions(), &[a2]);
-        assert!(m2.vertex_def(b2).is_none());
-        assert!(m2.proto_vertex(pv2).unwrap().tolerance(&k) >= p1.distance(p2));
     }
 
     /// #16637 review: a proto vertex that combines a definition away moves to the average

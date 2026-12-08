@@ -4491,6 +4491,19 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         Ok(())
     }
 
+    /// Not upstream: whether `pv` has any self-loop proto edge (`start == end == pv`),
+    /// whose distinct endpoint vertex definitions `resolve_proto_edge` (`WR-579`) needs
+    /// preserved so it can split the self-loop at captured definitions.
+    pub(crate) fn proto_vertex_has_self_loop(&self, pv: ProtoVertexId) -> bool {
+        self.proto_vertex(pv).is_some_and(|p| {
+            p.proto_edges().iter().any(|&pe| {
+                self.proto_edge(pe).is_some_and(|e| {
+                    e.start_proto_vertex() == Some(pv) && e.end_proto_vertex() == Some(pv)
+                })
+            })
+        })
+    }
+
     /// Not upstream: whether two points on the same proto vertex `pv` are connected by
     /// `pv`'s noted uncertainty regions (`self.regions`) or held by one [`DeclaredContact`]
     /// (`self.declared_contacts`), so [`ProtoTopologyManager::find_proto_vertex_within`] /
