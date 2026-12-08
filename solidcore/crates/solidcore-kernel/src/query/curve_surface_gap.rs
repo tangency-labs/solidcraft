@@ -7800,6 +7800,56 @@ fn bound_trim_pair(
     if !kinks(&psi, r0, r1).is_empty() {
         return finish(memo_key, TrimBoundOutcome::Unproved);
     }
+    // (solidcore#3578: every bound below is the bisection's gap, at least 0, plus `c_slack`,
+    // rounded up, and the outcome is `ExceedsOver` for one past `over`. Where `c_slack` alone,
+    // the curve's slack and the net's own distance to its surface, is past `over`, no gap
+    // brings the bound within it, and what is left to tell is whether the gap is enclosed at
+    // all (`Unproved` where it is not). The bisection below tells it only after cutting
+    // pieces that cannot close at `enough` (its cutoff, `enough` less `c_slack`, is below
+    // zero), then again at the knot cuts and recentred: tens of thousands of pieces for each
+    // trim of a cylinder read from STEP whose net's seam tears past its edges' tolerance, on
+    // every rigid move of every copy. Here the pieces close as soon as they are enclosed,
+    // with no cutoff on their bounds, so a gap enclosed on every piece is `ExceedsOver` after
+    // the first pieces; one that is not is left to the bisection below, as before.)
+    if c_slack > over {
+        let sides = Sides {
+            curve: cn,
+            trim: wn,
+            psi: &psi,
+            curve_kinks: curve_kinks.clone(),
+            trim_kinks: trim_kinks.clone(),
+            curve_jumps: curve_jumps.clone(),
+            trim_jumps: trim_jumps.clone(),
+            range,
+        };
+        let cache = RefCell::new(BTreeMap::new());
+        let end = |t: f64| {
+            let mut cache = cache.borrow_mut();
+            cached_trim_endpoint(&mut cache, t, || reparametrised_endpoint(&sides, net, t))
+        };
+        let (enclosed, evaluated) = bisect_core(
+            range,
+            FIRST_PIECES,
+            &[],
+            CLOSE_RELATIVE,
+            floor,
+            [f64::INFINITY, f64::INFINITY],
+            None,
+            false,
+            |a, b| {
+                k.check_cancelled(OP)?;
+                piece_reparametrised(&sides, net, a, b, false, end)
+            },
+            None,
+        )?;
+        k.work_counters.add_trim_bisection_pieces(evaluated);
+        if count_move_pieces {
+            k.work_counters.add_move_trim_bisection_pieces(evaluated);
+        }
+        if matches!(enclosed, BisectOutcome::Proved(_)) {
+            return finish(memo_key, TrimBoundOutcome::ExceedsOver);
+        }
+    }
     let budget_stopped = Cell::new(false);
     // (the bound of the curve data `cn` against the net `net` through the reparametrisation
     // `psi`, the curve's slack added, with the pieces closing at `enough`)
@@ -8912,6 +8962,50 @@ mod tests {
                 .unwrap_or_else(|| panic!("eps {eps:e}: no bound"));
             assert!(g >= worst, "eps {eps:e}: {g:e} under the gap {worst:e}");
         }
+    }
+
+    /// tangency-labs/solidcore#3578: a trim's bound is the bisection's gap (at least zero) plus
+    /// the curve's slack and the net's own distance off its cone; where that distance is
+    /// already past `over`, the bound cannot come within `over`, and the answer is that it
+    /// exceeds `over` once the gap is enclosed on the first pieces, none of them cut. The row of a full-turn cylinder's net against the
+    /// UV line under it, over its last `2e-7` of `u` (the seam's tear, over `1e-8` there), asked
+    /// within `1e-9`: the bisection cut 4179 pieces to find the same answer.
+    #[test]
+    fn a_trim_whose_net_is_off_its_cone_past_over_is_not_bisected() {
+        let mut k = Kernel::default();
+        let at = Point3::new(1.0e4, 0.0, 0.0);
+        let (s, row, uv, [_, t1]) = lifted_row(&mut k, at, 0.0);
+        let range = [t1 - 2.0e-7, t1];
+        let worst = measured(&k, &row, &uv, &s, range);
+        assert!(worst > 1.0e-8, "the tear is {worst:e}");
+        let (curve, uv) = (
+            Curve::from(row.clone_exact()),
+            Curve::from(uv.clone_exact()),
+        );
+        k.work_counters.reset();
+        let g = trim_image_gap_bound_within(
+            &k,
+            &s,
+            &curve,
+            &uv,
+            range,
+            1.0e-14,
+            [1.0e-9, 1.0e-9],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            g,
+            Some(f64::INFINITY),
+            "a bound within 1e-9 of a gap of {worst:e}"
+        );
+        // (the first pieces, each enclosed once and not cut: enough to tell the gap is
+        // enclosed, not the thousands a bound that cannot be within `over` was cut into)
+        let pieces = k.work_counters.trim_bisection_pieces();
+        assert!(
+            (1..=FIRST_PIECES as u64).contains(&pieces),
+            "{pieces} pieces cut for a bound that cannot be within `over`"
+        );
     }
 
     /// [`curve_uv_gap_lower_bound`] takes a cone's own distance off its net off the bound
