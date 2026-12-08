@@ -131,7 +131,8 @@ use crate::math::{Point3, Vec3, BIG_DOUBLE, EFF_ZERO, PI};
 use crate::query::face::p2::{
     point_classify_prepared, point_classify_requested, PointClassifyOptions,
 };
-use crate::surface::surface::p2::{surface_cache, Surface, B_SPLINE_SURFACE_TYPE};
+use crate::surface::cone::ray::CylinderRay;
+use crate::surface::surface::p2::{surface_cache, Surface, SurfaceKind, B_SPLINE_SURFACE_TYPE};
 use crate::surface::surface_cache::p1::{AltCacheKey, AltSrfCacheType};
 use crate::surface::trim_srf_cache::POINT_CLASS_UNKNOWN;
 use crate::topology::face::p2::create_curves_by_trimming_snapshot;
@@ -1618,10 +1619,30 @@ impl<'a, O: SolutionObject> LocalSolver<'a, O> {
             let face_surface = objects.face_surface(face)?;
             let uv_domain = objects.face_uv_domain(face)?;
             let face_tol = objects.face_tolerance(face)?;
+            // (not upstream) a ray against a cylinder face that is its own surface's owner:
+            // the crossings in closed form, where they are the general solve's to rounding
+            // (`Cone::ray_crossings`); `None` runs the general solve
+            let closed = if op == SolverOperation::Rayfire {
+                cylinder_ray_solutions(
+                    ts.kernel,
+                    objects,
+                    face,
+                    face_surface,
+                    &uv_domain,
+                    self.point,
+                    line_vec,
+                    tol + face_tol,
+                    self.point_vertex,
+                )?
+            } else {
+                None
+            };
             // pFace->GetSurface()->GlobalLineIntersect(uv_domain, point, line_vec, NULL,
             // ray_fire, tol, solutions) (SER)
             let mut context = objects.surface_solve_context();
-            let solutions = if let Some(context) = context.as_deref_mut() {
+            let solutions = if let Some(solutions) = closed {
+                solutions
+            } else if let Some(context) = context.as_deref_mut() {
                 objects
                     .surface(face_surface)?
                     .global_line_intersect_with_context(
@@ -2431,6 +2452,70 @@ pub(super) fn vertex_zone_tol_3d<O>(
         Some(vertex) => objects.vertex_tolerance(vertex),
         None => Ok(zone_tol_3d(k, SmallTopoType::NormalSize)),
     }
+}
+
+/// Not upstream: the ray fire's surface solutions for `face` when its surface is a
+/// cylinder it owns, from [`crate::surface::cone::Cone::ray_crossings`]; `None` where
+/// the general line solve must run.
+///
+/// The general solve keeps the nearest crossing ahead of the ray, nearest among those
+/// its trimmed cache counts valid when that cache tests points. The closed form gives
+/// every crossing in the face's box; when the nearer of two fails the face
+/// classification the ray fire applies next, the answer depends on whether the general
+/// solve tested points, and the general solve runs. Otherwise the nearest crossing is the
+/// answer either way.
+#[allow(clippy::too_many_arguments)]
+fn cylinder_ray_solutions<O: SolutionObject>(
+    k: &Kernel,
+    objects: &dyn TopologyObjects<O>,
+    face: O,
+    face_surface: O,
+    uv_domain: &Extent2d,
+    point: Point3,
+    line_vec: Vec3,
+    distance_tolerance: f64,
+    point_vertex: Option<O>,
+) -> Result<Option<SolutionArray<O>>> {
+    let surface = objects.surface(face_surface)?;
+    let SurfaceKind::Cone(cone) = surface.kind() else {
+        return Ok(None);
+    };
+    if objects.surface_owner(face_surface)? != Some(face) {
+        return Ok(None);
+    }
+    let CylinderRay::Crossings(crossings) =
+        cone.ray_crossings(k, uv_domain, point, line_vec, distance_tolerance)
+    else {
+        return Ok(None);
+    };
+    let mut solutions = SolutionArray::new();
+    let Some(&(t, uv)) = crossings.first() else {
+        return Ok(Some(solutions));
+    };
+    if crossings.len() > 1 {
+        let src_zone_tol = vertex_zone_tol_3d(k, objects, point_vertex)?;
+        let class = face_point_classify(
+            k,
+            objects,
+            face,
+            Vec2::new(uv.x, uv.y),
+            src_zone_tol,
+            true,
+            true,
+        )?;
+        if class == POINT_CLASS_UNKNOWN {
+            return Ok(None);
+        }
+    }
+    let mut sol = Solution::new();
+    sol.num_variables = 3;
+    sol.solution_type = SolutionType::SingleValue;
+    *sol.start.param_mut(0)? = t;
+    *sol.start.param_mut(1)? = uv.x;
+    *sol.start.param_mut(2)? = uv.y;
+    sol.start.solution_value = 0.0;
+    solutions.add(&sol);
+    Ok(Some(solutions))
 }
 
 /// `SmTol::GetZoneTol3d(m_pCurve)` (`SM_USE_OLDTOL`): the tolerance of the curve's
