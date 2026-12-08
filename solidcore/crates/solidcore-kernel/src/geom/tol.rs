@@ -373,6 +373,48 @@ pub fn gap_gain(k: &Kernel) -> f64 {
     k.tolerances.tol_gap_gain
 }
 
+/// How many units in the last place of a vertex's largest coordinate
+/// [`vertex_tol_covering_gap`] pads a vertex's 3D gap by: a bound on how far the body check's
+/// own measure of the gap can differ from the measure the tolerance was raised from.
+///
+/// Both measures are `|C(t) - V|`, the distance from the vertex point `V` to its edge curve's
+/// end point, on the same numbers (the body record round-trips every `f64` exactly); they
+/// differ only in how `C(t)` is evaluated (before the record and after its read-back, through
+/// another path). So they differ by at most the distance between the two evaluated points,
+/// plus the rounding of the distance itself (a few `eps` of the gap, nothing at this scale):
+/// - one evaluation's error per coordinate is at most `16 (2p + 2) eps M` for a polynomial
+///   curve of degree `p` with largest control point coordinate `M`
+///   (`nurbs::nurbs_crv::crv_point_error`'s derivation); at `p = 3` (the cubic B-spline
+///   and Hermite edges the shell, offset and intersection fits make) that is `128 eps M`;
+/// - two evaluations: twice that per coordinate; three coordinates into a distance: `sqrt(3)`;
+/// - `M` taken as at most twice the vertex's largest coordinate `|V|` (the control points next
+///   to an edge's end are of the size of the point they make there, which is within the gap of
+///   `V`), and `eps x <= 2 ulp(x)` for every positive `x`: `eps M <= 4 ulp(|V|)`;
+///
+/// in all `2 * sqrt(3) * 128 * 4 ulp(|V|) = 1773.6 ulp(|V|)`, rounded up to `2^11`. An edge
+/// end at a clamped end is its end control point, evaluated exactly, so most measures agree to
+/// the bit; T-5008's disagreed by `8.8e-16` at `|V| = 143`, `0.031 ulp(143)`. An edge whose
+/// control points are much larger than its vertex (a vertex near the origin on a long edge)
+/// can exceed the pad's assumption; it still gets the pad, never less than the gap's double
+/// that was set before.
+pub const GAP_REMEASURE_ULPS: f64 = 2048.0;
+
+/// The vertex tolerance that covers a 3D gap `gap` of the vertex at `at`, as the body check
+/// measures it again: twice (the check passes a vertex gap up to half the vertex tolerance)
+/// the gap padded by [`GAP_REMEASURE_ULPS`] units in the last place of the vertex's largest
+/// coordinate. Twice the gap alone failed the check by a rounding error about half the time
+/// (T-5008: a gap of `8.48852828326681e-6` re-measured `8.8e-16` larger at coordinates of 143,
+/// against half its tolerance `8.4885282823895e-6`).
+#[must_use]
+pub fn vertex_tol_covering_gap(gap: f64, at: Vec3) -> f64 {
+    let size = at.x.abs().max(at.y.abs()).max(at.z.abs());
+    if !size.is_finite() {
+        return 2.0 * gap;
+    }
+    let ulp = crate::geom::certified::next_up(size) - size;
+    2.0 * (gap + GAP_REMEASURE_ULPS * ulp)
+}
+
 /// The system zone tolerance (`SmTol::GetZoneTol3d(SmSmallTopoType)`): multiplied by
 /// the large/small size ratio for small topology.
 #[must_use]
@@ -1669,6 +1711,32 @@ mod tests {
         assert_eq!(model_size_estimate(&k), 50.0);
         let k = kernel(50000.0, -2.0);
         assert_eq!(zone_tol_3d(&k, SmallTopoType::ForceSmallSize), 2.0e-4);
+    }
+
+    /// T-5008: a vertex tolerance raised over its 3D gap passes the body check's half
+    /// tolerance with the check's own measure of the gap, which came out `8.8e-16` larger at
+    /// coordinates of 143 (vertex 721 of its 0.2 mm shell): twice the gap failed by that.
+    #[test]
+    fn a_covered_vertex_gap_passes_a_check_that_measures_it_again() {
+        let gap = 8.48852828326681e-6;
+        let at = Vec3::new(5.9986, -143.0298, 4.0);
+        let remeasured = gap + 8.8e-16;
+        assert!(
+            remeasured > (2.0 * gap) / 2.0,
+            "twice the gap fails the re-measure"
+        );
+        let cover = vertex_tol_covering_gap(gap, at);
+        assert!(cover / 2.0 >= remeasured, "{cover:e}");
+        // the pad is GAP_REMEASURE_ULPS units in the last place of 143.0298, exactly
+        let ulp = crate::geom::certified::next_up(143.0298) - 143.0298;
+        assert_eq!(cover, 2.0 * (gap + GAP_REMEASURE_ULPS * ulp));
+        // and it is a rounding-sized pad: under 1e-5 of the gap
+        assert!(cover / 2.0 - gap < 1e-5 * gap, "{cover:e}");
+        // a point that is not finite pads nothing
+        assert_eq!(
+            vertex_tol_covering_gap(gap, Vec3::new(f64::NAN, 0.0, 0.0)),
+            2.0 * gap
+        );
     }
 
     #[test]
