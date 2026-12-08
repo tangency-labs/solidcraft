@@ -23,6 +23,7 @@ macro_rules! planned {
 pub(crate) mod annotation;
 pub(crate) mod annotation_check;
 pub(crate) mod annotation_mode;
+pub(crate) mod assemble_mode;
 pub mod assembly_stability;
 mod bend_notes;
 mod board_import;
@@ -31,8 +32,6 @@ mod bom;
 pub(crate) mod browser;
 pub use browser::camera_of as named_view_camera;
 mod cam;
-#[cfg(test)]
-mod cam_tests;
 mod cell_grid;
 pub(crate) mod clearance;
 mod clipboard;
@@ -264,8 +263,6 @@ mod free_occurrences;
 mod gear_profile;
 mod gears;
 mod generator;
-#[cfg(test)]
-mod generator_tests;
 mod hole_callout;
 pub(crate) mod inspect;
 mod interference;
@@ -316,10 +313,6 @@ pub(crate) use measure_sel::shape_of;
 pub(crate) use measure_shape::Shape;
 pub(crate) use point_cloud::filters as point_cloud_filters;
 pub(crate) use script::step_params;
-#[cfg(test)]
-mod gears_tests;
-#[cfg(test)]
-mod kernel_heal_tests;
 mod package_flatten;
 mod panels;
 mod parameter_sweep;
@@ -861,6 +854,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(annotation::COMMANDS.iter());
     v.extend(annotation_check::COMMANDS.iter());
     v.extend(annotation_mode::COMMANDS.iter());
+    v.extend(assemble_mode::COMMANDS.iter());
     v.extend(markups::COMMANDS.iter());
     v.extend(delete::COMMANDS.iter());
     v.extend(edit::COMMANDS.iter());

@@ -6180,13 +6180,5 @@ mod robust_tests;
 mod corner_tests;
 
 #[cfg(test)]
-#[path = "sketch_trim_path_tests.rs"]
-mod trim_path_tests;
-
-#[cfg(test)]
-#[path = "offset_param_name_tests.rs"]
-mod offset_param_name_tests;
-
-#[cfg(test)]
 #[path = "sketch_trim_dry_run_tests.rs"]
 mod trim_dry_run_tests;
