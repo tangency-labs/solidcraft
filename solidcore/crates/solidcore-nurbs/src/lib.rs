@@ -57,6 +57,6 @@ pub const MAX_EVAL_POINTS: usize = 1 << 18;
 /// Basis slots for the highest evaluable degree.
 pub const W: usize = MAX_SPLINE_DEGREE + 1;
 
-/// The one-ulp steps (`solidcore-numerics`), re-exported so `solidcore_nurbs::next_up` keeps naming
-/// the one copy.
-pub use solidcore_numerics::{next_down, next_up};
+/// The one-ulp steps and `powi` (`solidcore-numerics`), re-exported so `solidcore_nurbs::next_up`
+/// and `solidcore_nurbs::powi` keep naming the one copy.
+pub use solidcore_numerics::{next_down, next_up, powi};
