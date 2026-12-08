@@ -786,7 +786,7 @@ fn what_cannot_be_cut_is_refused() {
     run(&mut s, "cam.tool.define", json!({"number": 9, "kind": "flat", "diameter": 50}));
     assert!(refused(&mut s, "cam.op.pocket", with("tool", json!(9))).contains("does not fit"));
     assert!(refused(&mut s, "cam.setup.create", json!({"post": "fanuc"})).contains("unknown post"));
-    assert!(refused(&mut s, "cam.post", json!({})).contains("no operation"));
+    assert!(refused(&mut s, "cam.post", json!({})).contains("no enabled operation"));
     // A sketch that does not face the tool.
     run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Side"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
