@@ -1067,12 +1067,17 @@ fn countersunk_at(mut s: Session, [x, y, z]: [f64; 3], up: f64, foot: f64, above
 }
 
 /// The chamfer of `s`'s block at the edge through `rim`, `d`, is refused, and the block is left
-/// as it was.
-fn chamfer_refused(s: &mut Session, rim: [f64; 3], d: f64, what: &str) {
+/// as it was. A threaded rim's chamfer is the cone's cut alone, chosen from the rim's geometry
+/// before the blend runs, so its refusal is the cone's (larger than the faces allow: it runs off
+/// the flat face into the material), not the blend's (the face narrows to a point beside the
+/// groove). The refusal's text is returned.
+fn chamfer_refused(s: &mut Session, rim: [f64; 3], d: f64, what: &str) -> String {
     let before = exact_volume(s, "Block");
     let r = s.execute("solid.chamfer", &json!({"edges": [rim], "distance": d}));
-    assert!(r.is_err(), "{what}: built {:?}", r.ok());
+    let e = r.err().map(|e| e.to_string()).unwrap_or_else(|| panic!("{what}: built"));
+    assert!(e.contains("the blend runs off a face into the material") && !e.contains("narrows to a point"), "{what}: {e}");
     assert_eq!(exact_volume(s, "Block"), before, "{what}");
+    e
 }
 
 /// `chamfered` and `oracle` have the same faces: as many of each kind but the cones, and as much
@@ -1232,7 +1237,7 @@ fn a_chamfer_on_a_threaded_holes_rim_off_the_origin_is_its_own_countersink() {
 /// and the cut is not taken for the chamfer.
 #[test]
 fn a_threaded_rims_chamfer_that_runs_off_the_top_face_is_refused() {
-    chamfer_refused(&mut holed_block(true), [0.0, 5.1, 30.0], 10.0, "tapped hole");
+    let _ = chamfer_refused(&mut holed_block(true), [0.0, 5.1, 30.0], 10.0, "tapped hole");
 }
 
 /// An M12 tapped hole at the bottom of a 12.4 mm counterbore 5 deep in #12993's block: the
@@ -1263,7 +1268,10 @@ fn a_threaded_rims_chamfer_below_a_counterbore_does_not_notch_its_wall() {
     let (got, want) = (exact_volume(&s, "Block"), exact_volume(&oracle, "Block"));
     assert!(((plain - got) - (plain - want)).abs() < 1e-5 * (plain - want), "the chamfer leaves {got}, the countersink {want}");
     assert!(solidcraft_kernel::failing_check(&s.model.state().body("Block").unwrap().body).unwrap().is_none());
-    chamfer_refused(&mut block(), [0.0, 5.1, 25.0], 1.1, "d 1.1 below the counterbore");
+    // the largest that fits is where the margin's reach r + 1.125 d meets the wall at 6.2:
+    // (6.2 - 5.0528) / 1.125 = 1.0197
+    let e = chamfer_refused(&mut block(), [0.0, 5.1, 25.0], 1.1, "d 1.1 below the counterbore");
+    assert!(e.contains("the largest distance that fits is 1.019 mm"), "{e}");
 }
 
 /// A design saved by the last release (format 76) with custom threads opens (#25449) and builds
