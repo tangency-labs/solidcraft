@@ -1,8 +1,16 @@
 //! The geometry of vectors and points ([`Vec2`], [`Vec3`], plain data in the record): dot and
-//! cross products, lengths, distances, directions and interpolation.
+//! cross products, lengths, distances, directions and interpolation, as methods for an
+//! application's code (`use cad_geom::prelude::*`). Moved here unchanged from SolidCraft's
+//! `crates/math`, operation for operation, so its results are bit-identical; the transcendentals
+//! go through [`det`](crate::det), which calls the same `std` functions today.
 use cad_values::{Vec2, Vec3};
 
 use crate::UnitVec3;
+use crate::det;
+
+/// What two lengths or coordinates may differ by and still be taken as equal: the least length
+/// [`Vec2Geom::normalized`] and [`Vec3Geom::normalized`] take a direction from.
+pub const EPS: f64 = 1e-9;
 
 /// The geometry of a 2D vector or point.
 // `len` is the vector's length, not a count.
@@ -31,7 +39,7 @@ pub trait Vec2Geom {
     fn unitized(self) -> Option<Vec2>;
     /// The unit vector by [`Vec2Geom::len`] (`hypot`), each component divided by it: `None`
     /// unless the length is finite and above `min_len`. [`Vec2Geom::normalized`] is `min_len`
-    /// [`EPS`](crate::EPS).
+    /// [`EPS`](EPS).
     fn unit_above(self, min_len: f64) -> Option<Vec2>;
     /// The angle between two directions, 0 to pi: `atan2(cross, dot)` without its sign.
     fn angle_between(self, o: Vec2) -> f64;
@@ -45,7 +53,7 @@ impl Vec2Geom for Vec2 {
         self.x * o.y - self.y * o.x
     }
     fn len(self) -> f64 {
-        self.x.hypot(self.y)
+        det::hypot(self.x, self.y)
     }
     fn len2(self) -> f64 {
         self.dot(self)
@@ -55,22 +63,22 @@ impl Vec2Geom for Vec2 {
     }
     fn normalized(self) -> Option<Vec2> {
         let l = self.len();
-        (l > crate::EPS && l.is_finite()).then(|| self / l)
+        (l > EPS && l.is_finite()).then(|| self / l)
     }
     fn perp(self) -> Vec2 {
         Vec2::new(-self.y, self.x)
     }
     fn angle(self) -> f64 {
-        self.y.atan2(self.x)
+        det::atan2(self.y, self.x)
     }
     fn from_angle(a: f64) -> Vec2 {
-        Vec2::new(a.cos(), a.sin())
+        Vec2::new(det::cos(a), det::sin(a))
     }
     fn lerp(self, o: Vec2, t: f64) -> Vec2 {
         self + (o - self) * t
     }
     fn length(self) -> f64 {
-        ((self.x * self.x) + (self.y * self.y)).sqrt()
+        det::sqrt((self.x * self.x) + (self.y * self.y))
     }
     fn distance(self, o: Vec2) -> f64 {
         (self - o).length()
@@ -81,7 +89,7 @@ impl Vec2Geom for Vec2 {
             return None;
         }
         if (len_sq - 1.0).abs() > UNIT_ZERO_SQ {
-            let len = len_sq.sqrt();
+            let len = det::sqrt(len_sq);
             return Some(Vec2::new(self.x / len, self.y / len));
         }
         Some(self)
@@ -91,7 +99,7 @@ impl Vec2Geom for Vec2 {
         (l.is_finite() && l > min_len).then(|| Vec2::new(self.x / l, self.y / l))
     }
     fn angle_between(self, o: Vec2) -> f64 {
-        self.cross(o).atan2(self.dot(o)).abs()
+        det::atan2(self.cross(o), self.dot(o)).abs()
     }
 }
 
@@ -143,7 +151,7 @@ impl Vec3Geom for Vec3 {
         Vec3::new(self.y * o.z - self.z * o.y, self.z * o.x - self.x * o.z, self.x * o.y - self.y * o.x)
     }
     fn len(self) -> f64 {
-        self.len2().sqrt()
+        det::sqrt(self.len2())
     }
     fn len2(self) -> f64 {
         self.dot(self)
@@ -153,7 +161,7 @@ impl Vec3Geom for Vec3 {
     }
     fn normalized(self) -> Option<Vec3> {
         let l = self.len();
-        (l > crate::EPS && l.is_finite()).then(|| self / l)
+        (l > EPS && l.is_finite()).then(|| self / l)
     }
     fn lerp(self, o: Vec3, t: f64) -> Vec3 {
         self + (o - self) * t
@@ -178,11 +186,11 @@ impl Vec3Geom for Vec3 {
         UnitVec3::new(self)
     }
     fn length(self) -> f64 {
-        ((self.x * self.x) + (self.y * self.y) + (self.z * self.z)).sqrt()
+        det::sqrt((self.x * self.x) + (self.y * self.y) + (self.z * self.z))
     }
     fn distance(self, o: Vec3) -> f64 {
         let d = self - o;
-        ((d.x * d.x) + (d.y * d.y) + (d.z * d.z)).sqrt()
+        det::sqrt((d.x * d.x) + (d.y * d.y) + (d.z * d.z))
     }
     fn unitized(self) -> Option<Vec3> {
         let len_sq = (self.x * self.x) + (self.y * self.y) + (self.z * self.z);
@@ -190,7 +198,7 @@ impl Vec3Geom for Vec3 {
             return None;
         }
         if (len_sq - 1.0).abs() > UNIT_ZERO_SQ {
-            let len = len_sq.sqrt();
+            let len = det::sqrt(len_sq);
             return Some(Vec3::new(self.x / len, self.y / len, self.z / len));
         }
         Some(self)
@@ -262,7 +270,7 @@ mod tests {
     fn a_direction_needs_a_length_above_the_minimum() {
         let tiny = Vec2::new(0.0, 1e-10);
         assert_eq!(tiny.unit_above(1e-12), Some(Vec2::new(0.0, 1.0)));
-        assert_eq!(tiny.unit_above(crate::EPS), None);
+        assert_eq!(tiny.unit_above(EPS), None);
         assert_eq!(Vec2::new(3.0, 4.0).unit_above(0.0), Some(Vec2::new(0.6, 0.8)));
         assert_eq!(Vec2::new(0.0, 0.0).unit_above(0.0), None);
         assert_eq!(Vec2::new(f64::NAN, 1.0).unit_above(0.0), None);
