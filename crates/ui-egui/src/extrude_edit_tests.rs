@@ -1031,6 +1031,12 @@ fn dragging_the_base_dot_offsets_one_side_into_two_sides_and_back() {
         let mut h = make(params.clone());
         open(&mut h);
         assert_eq!(dialog_sides(&h).0, one, "{params}");
+        // A middle drag that starts on the dot pans the view and leaves the sides alone.
+        let (cam, sides) = (h.app.cam, dialog_sides(&h));
+        h.step(&json!({"drag":[base, on_arrow(&h, off)], "button":"middle"})).unwrap();
+        h.frames(2);
+        assert_eq!(dialog_sides(&h), sides, "{params}: a middle drag on the dot changed the sides");
+        assert_ne!(h.app.cam, cam, "{params}: the middle drag pans the view");
         h.step(&json!({"drag":[base, on_arrow(&h, off)]})).unwrap();
         let (direction, distance, distance2) = dialog_sides(&h);
         assert_eq!((direction, distance), (two, 10.0), "{params}: the dot's drag gives Two Sides and keeps Distance");
