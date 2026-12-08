@@ -8,7 +8,7 @@ use solidcraft_kernel_api::history::History;
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{BoolOp, ChamferSide, Continuity, DomeShape, DraftCorner, FilletTurn, Mesh, RailFit, TrimKeep};
 
-use super::body::{Body, BodyDistance, SplitTool, refused};
+use super::body::{Body, SplitTool, refused};
 use super::unanswered;
 use crate::{PathSeg, RegionWithHistory, Result};
 
