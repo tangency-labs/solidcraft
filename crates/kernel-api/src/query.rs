@@ -100,6 +100,14 @@ pub trait Queries: Backend {
     /// `record` made ready. A curve or surface the kernel cannot read is one the queries cannot
     /// evaluate, as a malformed one.
     fn query<'a>(&self, record: &'a Brep) -> Self::Query<'a>;
+    /// `body` made ready: the record of the form this kernel holds the body in. A body another
+    /// kernel holds has its record made, and that read counted where this is asked from.
+    #[track_caller]
+    fn query_of<'a>(&self, body: &'a Self::Form) -> Self::Query<'a>;
+    /// The record `query` reads.
+    fn query_record<'a>(&self, query: &Self::Query<'a>) -> &'a Brep
+    where
+        Self: 'a;
 
     /// Edge `e`'s point and derivative at `t` on its parameter. `None` for a traced intersection
     /// curve (its tangent is not held).

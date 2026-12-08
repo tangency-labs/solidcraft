@@ -1,7 +1,7 @@
 //! The NURBS forms of the record's analytic curves and surfaces: kernel-api's
-//! [`forms`](solidcraft_kernel_api::forms), re-exported here under their old path, and a face's
-//! parameter box over its boundary ([`extent`]), which needs the record's evaluators ([`super::eval`])
-//! and so stays with them.
+//! [`forms`](solidcraft_kernel_api::forms) (the maths is `cad-geom`'s), re-exported here under
+//! their old path, and a face's parameter box over its boundary ([`extent`]), which needs the
+//! record's evaluators ([`super::eval`]) and so stays with them.
 
 pub use solidcraft_kernel_api::forms::*;
 
@@ -170,9 +170,9 @@ pub fn extent(label: &Surface, loops: &[Vec<(&Curve, [f64; 2], bool)>]) -> Optio
     (lo[0] < hi[0] && lo[1] < hi[1]).then_some([[lo[0], hi[0]], [lo[1], hi[1]]])
 }
 
-/// kernel-api's forms and `brep_values::surf_from` run on `cad-geom`'s vector maths (kernel-api's
-/// `vec_maths`); these pin it bit for bit to the application maths' `Vec3Geom` they were written
-/// on, so every form and surface is the one built before the move.
+/// The forms (`cad_geom::forms`) and a face's analytic surface (`cad_geom::surf`) run on
+/// `cad-geom`'s vector maths; these pin it bit for bit to the application maths' `Vec3Geom` they
+/// were written on, so every form and surface is the one built before the move.
 #[cfg(test)]
 mod tests {
     use cad_values::Vec3;

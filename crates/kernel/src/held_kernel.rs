@@ -142,6 +142,102 @@ pub fn install_with(compiled: Vec<Arc<dyn HeldKernel>>, kernel: Option<&str>, ro
     first
 }
 
+/// The answer to `ask` of the kernel the route asks first for the modelling operation `what`
+/// (its name). `None` when no kernel is asked, or when it does not take the operation, or fails or
+/// panics (logged): solidcore runs it then, the fallback counted
+/// ([`solidcraft_kernel_api::asked::fell_back`]). `Some(Err(..))` when the kernel did not make it
+/// and the run refuses solidcore's answer instead ([`Fallback::Refuse`],
+/// [`crate::KernelError::Refused`]).
+#[cfg(feature = "solidcore")]
+pub(crate) fn ask<T>(
+    what: &str,
+    ask: impl FnOnce(&dyn HeldKernel) -> Option<Result<T, solidcraft_kernel_api::BackendError>>,
+) -> Option<crate::Result<T>> {
+    asked(what, ask, true)
+}
+
+/// The body the kernel registered as `kernel` stored as `stored`, held by it again: `None` when
+/// no such kernel is asked, or it refuses the bytes or fails (logged, counted). Never refused for
+/// the run's fallback policy: a miss is a cache miss, and the design replays.
+#[cfg(feature = "solidcore")]
+pub(crate) fn restore(kernel: &str, stored: &solidcraft_kernel_api::StoredBody) -> Option<Arc<dyn solidcraft_kernel_api::HeldBody>> {
+    let ask = |k: &dyn HeldKernel| if k.backend().0 == kernel { k.restore(stored) } else { None };
+    asked("restore a stored body", ask, false).and_then(crate::Result::ok)
+}
+
+/// [`ask`], refusing solidcore's answer under [`Fallback::Refuse`] only when `may_refuse`.
+#[cfg(feature = "solidcore")]
+fn asked<T>(
+    what: &str,
+    ask: impl FnOnce(&dyn HeldKernel) -> Option<Result<T, solidcraft_kernel_api::BackendError>>,
+    may_refuse: bool,
+) -> Option<crate::Result<T>> {
+    use solidcraft_kernel_api::asked::{Outcome, counted};
+    let kernel = solidcraft_kernel_api::asked::active_for(what)?;
+    let name = kernel.backend().0;
+    // The kernel's own work is not routed again: a kernel built on solidcore's operations (the
+    // loopback) runs them on its own forms of the bodies, which it does not hold as bodies.
+    let answer = || bypassed(|| ask(&*kernel)).transpose().map_err(crate::KernelError::from);
+    let why = match crate::guard(what, answer) {
+        Ok(Some(made)) => {
+            counted(what, name, Outcome::Made);
+            return Some(Ok(made));
+        }
+        Ok(None) => {
+            counted(what, name, Outcome::Declined);
+            fell_back(&format!("{what}: {name} does not take it"));
+            "does not take it".to_owned()
+        }
+        Err(e) => {
+            log::warn!("{what}: the kernel {name} failed ({e}); solidcore runs it");
+            counted(what, name, Outcome::Failed);
+            fell_back(&format!("{what}: {name} failed"));
+            format!("failed ({e})")
+        }
+    };
+    (may_refuse && fallback() == Fallback::Refuse).then(|| Err(crate::KernelError::Refused { op: what.to_owned(), kernel: name.to_owned(), why }))
+}
+
+/// Whether the kernel the route asks for operation `what` holds every body of `bodies`, so it
+/// is asked for the operation on them: `None` when no kernel is asked for it (solidcore runs it,
+/// nothing to count); `Some(Ok(kernel))` when it holds them all; and when one is not its body
+/// (solidcore made it, or another kernel), solidcore runs the operation counted as a fallback
+/// ([`solidcraft_kernel_api::asked::Outcome::NotHeld`]): `Some(Err(..))` if the run refuses
+/// solidcore's answer ([`Fallback::Refuse`], [`crate::KernelError::Refused`]), else `None`.
+#[cfg(feature = "solidcore")]
+pub(crate) fn holds_all(bodies: &[&crate::Body], what: &str) -> Option<crate::Result<solidcraft_kernel_api::BackendId>> {
+    use solidcraft_kernel_api::asked::{Outcome, counted};
+    let kernel = solidcraft_kernel_api::asked::active_for(what)?.backend();
+    let other = bodies.iter().map(|b| b.held_body().map(|h| h.backend())).find(|held| *held != Some(kernel));
+    let Some(other) = other else { return Some(Ok(kernel)) };
+    let of = match other {
+        Some(j) => format!("{j}'s"),
+        None => "solidcore's".to_owned(),
+    };
+    counted(what, kernel.0, Outcome::NotHeld);
+    fell_back(&format!("{what}: {kernel} does not hold its operand ({of})"));
+    (fallback() == Fallback::Refuse).then(|| {
+        Err(crate::KernelError::Refused { op: what.to_owned(), kernel: kernel.0.to_owned(), why: format!("does not hold its operand (it is {of})") })
+    })
+}
+
+/// [`holds_all`] of one body, giving the body as the asked kernel holds it.
+#[cfg(feature = "solidcore")]
+pub(crate) fn holds<'a>(body: &'a crate::Body, what: &str) -> Option<crate::Result<&'a dyn solidcraft_kernel_api::HeldBody>> {
+    match holds_all(&[body], what)? {
+        Ok(_) => body.held_body().map(Ok),
+        Err(e) => Some(Err(e)),
+    }
+}
+
+/// Counts one fallback to solidcore; the first of each kind is logged.
+#[cfg(feature = "solidcore")]
+fn fell_back(what: &str) {
+    if solidcraft_kernel_api::asked::fell_back(what) {
+        log::info!("fell back to solidcore: {what}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
