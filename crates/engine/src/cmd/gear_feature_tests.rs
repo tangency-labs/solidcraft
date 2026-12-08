@@ -73,13 +73,18 @@ fn a_sketch_edit_recomputes_the_set_with_its_bodies_components_and_joints() {
     let components = |r: &Value| r["assembly"]["members"].as_array().unwrap().iter().map(|m| m["component"].as_u64().unwrap()).collect::<Vec<_>>();
     let joints = |r: &Value| r["assembly"]["joints"].clone();
     let bodies = r["bodies"].clone();
+    let placed = |s: &Session| serde_json::to_value(&s.doc.assembly.joints).unwrap();
+    let before = placed(&s);
     // Gear 2 grows (and gear 1 moves away from it): the circle's radius and centre edited.
     grow_gear_2(&mut s, sk);
     s.refresh();
     no_errors(&s);
-    // The feature recomputed by itself; following the sketch moves the joints onto the shafts.
+    // The feature recomputed by itself; following the sketch moves the joints onto the shafts
+    // (before any update asked for).
     let followed = crate::cmd::gear_follow_sketches(&mut s);
     assert!(followed.iter().all(|f| f.get("error").is_none()), "{followed:?}");
+    assert!(followed.iter().any(|f| f["group"] == r["group"]), "the set follows its sketch: {followed:?}");
+    assert_ne!(placed(&s), before, "following the sketch moves the joints");
     let u = crate::gear_sets(&s).into_iter().next().unwrap();
     assert_eq!(gears_features(&s), vec![id], "the same one feature");
     assert_eq!(json!(u.bodies), bodies, "the same bodies");

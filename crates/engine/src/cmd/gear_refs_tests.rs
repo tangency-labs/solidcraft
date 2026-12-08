@@ -396,18 +396,11 @@ fn spur_a_deleted_sketch_fails_by_name_and_undo_recovers() {
     let (mut f, before, _) = spur();
     let gears = f.feature();
     let sk = sketch_named(&f.s, "Pitch circles");
-    // The timeline's delete may refuse a sketch others depend on; when it goes, the set names it.
-    match f.s.execute("timeline.delete", &json!({"features": [sk]})) {
-        Err(e) => panic!("deleting the sketch: {e}"),
-        Ok(_) => {
-            if f.s.doc.feature(gears).is_some() {
-                let e = feature_error(&f.s, gears).unwrap_or_else(|| panic!("a set without its sketch must fail"));
-                assert!(e.contains("Pitch circles") && e.contains('A'), "the error names the sketch and the item: {e}");
-            }
-            undo(&mut f.s);
-            assert_eq!(whole(&mut f.s), before);
-        }
-    }
+    // A sketch takes the features that depend on it with it, so the set goes with it.
+    run(&mut f.s, "timeline.delete", json!({"features": [sk]}));
+    assert!(f.s.doc.feature(gears).is_none(), "the sketch's dependent set is removed with it");
+    undo(&mut f.s);
+    assert_eq!(whole(&mut f.s), before);
 }
 
 #[test]
@@ -531,6 +524,7 @@ fn common(script: &str, sketch: &str, diameters: &[(&str, &str)], distance: Opti
     // The diameters changed together (one rebuild), as a set that stays possible.
     let changes: serde_json::Map<String, Value> = diameters.iter().map(|(ent, to)| (f.dim(sketch, &[ent], "diameter"), json!(to))).collect();
     let (d, to) = (f.dim(sketch, &[diameters[0].0], "diameter"), diameters[0].1);
+    let original = f.s.doc.param(&d).map(|p| p.expr.clone()).unwrap();
     run(&mut f.s, "parameters.change", json!({"changes": changes}));
     assert_eq!(whole(&mut f.s), before, "{sketch} {diameters:?}");
     undo(&mut f.s);
@@ -559,9 +553,13 @@ fn common(script: &str, sketch: &str, diameters: &[(&str, &str)], distance: Opti
     let saved = solidcraft_io::write_design_container(&f.s.doc).unwrap();
     let mut s = Session::new(solidcraft_io::read_design(&saved).unwrap());
     assert_eq!(whole(&mut s), before);
-    set_dim(&mut s, &d, to);
-    let group = super::records(&s.doc).into_iter().find(|r| r.request.get("items").is_some()).unwrap().group;
-    run(&mut s, "gear.update", json!({"group": group}));
+    // Another size after reopening: the set follows it by itself, before any update is asked.
+    assert_ne!(original, to);
+    set_dim(&mut s, &d, &original);
+    assert_eq!(whole(&mut s), before);
+    let rec = super::records(&s.doc).into_iter().find(|r| r.request.get("items").is_some()).unwrap();
+    assert!(!super::sketch_link::sketch_changed(&s, &rec), "the reopened set followed its sketch by itself");
+    run(&mut s, "gear.update", json!({"group": rec.group}));
     assert_eq!(whole(&mut s), before);
 }
 
@@ -889,6 +887,7 @@ fn a_tooth_chamfer_goes_on_every_gear_and_the_pair_still_meshes() {
         assert_eq!(d["conflicts"].as_array().map(Vec::len).unwrap_or(0), 0, "{d}");
         let b = names(r);
         let i = run(s, "inspect.interference", json!({"bodies": [b[0].as_str(), b[1].as_str()]}));
+        assert!(i["unchecked"].as_array().unwrap().is_empty(), "the pair was not checked at {deg}°: {i}");
         i["interferences"].as_array().unwrap().iter().map(|h| h["volume_mm3"].as_f64().unwrap_or(0.0)).sum::<f64>()
     };
     for deg in [0.0, 7.0, 13.0, 29.0] {
@@ -1029,6 +1028,7 @@ fn stepping_a_diameter_keeps_the_teeth_meshed_at_rest_and_turned() {
     no_errors(&s);
     let clash = |s: &mut Session| -> f64 {
         let r = run(s, "inspect.interference", json!({"bodies": ["Gear A·1", "Gear B·1"]}));
+        assert!(r["unchecked"].as_array().unwrap().is_empty(), "the pair was not checked: {r}");
         r["interferences"].as_array().map_or(0.0, |v| v.iter().filter_map(|i| i["volume_mm3"].as_f64()).sum())
     };
     for d in [64, 70, 76, 84] {
@@ -1059,6 +1059,7 @@ fn touching_flanks_are_not_a_clash() {
     for a in [16.99, 17.0, 35.0] {
         run(&mut s, "joint.drive", json!({"joint": "Gear A·1 shaft", "value": a}));
         let r = run(&mut s, "inspect.interference", json!({"bodies": ["Gear A·1", "Gear B·1"]}));
+        assert!(r["unchecked"].as_array().unwrap().is_empty(), "the pair was not checked at {a}°: {r}");
         let v: f64 = r["interferences"].as_array().map_or(0.0, |v| v.iter().filter_map(|i| i["volume_mm3"].as_f64()).sum());
         assert!(v < 0.05, "A at {a}°: {v} mm³ ({r})");
     }

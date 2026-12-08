@@ -485,7 +485,9 @@ fn ring_rack_and_pair_teeth_from_equations_match_the_fitted_ones() {
         let r = run(&mut s, "gear.create", q);
         no_errors(&s);
         assert!(formulas(&s).1 >= 1, "{p}: a pattern");
-        for (a, b) in rf["bodies"].as_array().unwrap().iter().zip(r["bodies"].as_array().unwrap()) {
+        let (fitted, drawn) = (rf["bodies"].as_array().unwrap(), r["bodies"].as_array().unwrap());
+        assert!(!fitted.is_empty() && drawn.len() == fitted.len(), "{p}: equations made {drawn:?}, fitted {fitted:?}");
+        for (a, b) in fitted.iter().zip(drawn) {
             let (va, vb) = (volume(&mut fs, a.as_str().unwrap()), volume(&mut s, b.as_str().unwrap()));
             assert!((vb / va - 1.0).abs() < 2e-3, "{p} {b}: equations {vb} vs fitted {va}");
         }
@@ -948,6 +950,8 @@ fn equal_gears_and_a_second_set_get_distinct_names() {
 /// The overlap volume the kernel finds among `bodies`.
 fn overlap(s: &mut Session, bodies: &[&str]) -> f64 {
     let i = run(s, "inspect.interference", json!({"bodies": bodies}));
+    // A pair that could not be measured is not a pair that doesn't overlap.
+    assert!(i["unchecked"].as_array().unwrap().is_empty(), "pairs not checked: {i}");
     i["interferences"].as_array().unwrap().iter().map(|h| h["volume_mm3"].as_f64().unwrap_or(0.0)).sum()
 }
 
@@ -1394,7 +1398,8 @@ fn bevel_bodies_pass_the_kernels_check() {
     }
     let p = json!({"type": "bevel", "module": 2.5, "teeth": 17, "teeth2": 34, "shaft_angle": 100, "only": 2});
     if let Err(e) = check(p.clone()) {
-        assert!(e.lines().filter(|l| l.contains("Test #")).all(|l| l.contains("CurveCusp")), "{p}: {e}");
+        let tests: Vec<&str> = e.lines().filter(|l| l.contains("Test #")).collect();
+        assert!(!tests.is_empty() && tests.iter().all(|l| l.contains("CurveCusp")), "{p}: {e}");
     }
 }
 

@@ -1135,7 +1135,7 @@ fn gear_type(k: Kind) -> GearType {
 /// A shaft axis from its parameter, where it is now.
 fn axis_of(s: &dyn Reads, v: &GearAxis, cmd: &str, what: &str) -> Result<Axis> {
     let v = &v.0;
-    let (o, d) = if let Some(point) = v.get("point").filter(|_| v.get("sketch").is_some()) {
+    let (o, d) = if let Some(point) = v.get("point").filter(|p| !p.is_null() && v.get("sketch").is_some()) {
         // A sketch point: the shaft through it, normal to its sketch.
         let id = s.sketch_id(v.get("sketch"), cmd, what)?;
         let point = point.as_str().unwrap_or_default();
@@ -1995,7 +1995,7 @@ fn from_selection(s: &dyn Reads, cmd: &str, p: &GearParams, items: &[GearSelecti
             continue;
         }
         let sized = it.pitch_diameter.is_some() || it.teeth.is_some() || it.module.is_some() || read[i].ask.role.is_some();
-        let on_line = lines.iter().any(|l| Axis::new(l.a, [l.b[0] - l.a[0], l.b[1] - l.a[1], l.b[2] - l.a[2]]).is_some_and(|a| a.distance(q) < 1e-6));
+        let on_line = lines.iter().any(|l| solidcraft_gear::placement::on_line(l, q, 1e-6));
         if sized || !on_line {
             let a = axis_of(s, &GearAxis(json!({"sketch": it.sketch, "point": it.point})), cmd, &format!("selection[{i}]"))?;
             read[i].thing = drivetrain::Thing::Line(drivetrain::Line3 { a: a.origin, b: bearing_point(&a, 1.0) });
@@ -2253,6 +2253,12 @@ fn items_key(s: &dyn Reads, cmd: &str, p: &Value) -> Option<u64> {
         match v {
             Value::Object(o) => {
                 if ["edge", "face"].iter().any(|k| o.get(*k).is_some_and(|x| !x.is_null())) {
+                    return false;
+                }
+                // An axis named (a construction axis) is read where it is now, which the key
+                // doesn't hold; the world's axes by letter stay where they are.
+                let named_axis = |x: &Value| x.as_str().is_some_and(|a| !matches!(a.to_ascii_uppercase().as_str(), "X" | "Y" | "Z"));
+                if ["axis", "axis1", "axis2"].iter().any(|k| o.get(*k).is_some_and(named_axis)) {
                     return false;
                 }
                 if let Some(sk) = o.get("sketch").filter(|x| x.is_number() || x.is_string()) {
@@ -2643,18 +2649,26 @@ fn records(doc: &Document) -> Vec<Record> {
 /// names them as they were called then).
 fn renamed(doc: &Document, mut rec: Record) -> Record {
     let Some(names) = rec.feature.and_then(|f| doc.feature(f)).map(|f| f.body_names.clone()) else { return rec };
+    // Every old name with its new one first, then each name in the assembly looked up once: two
+    // bodies that swapped names swap them there too.
+    let mut moves: Vec<(String, String)> = Vec::new();
     for (b, now) in rec.bodies.iter_mut().zip(&names) {
         if now.is_empty() || b.name == *now {
             continue;
         }
-        let old = std::mem::replace(&mut b.name, now.clone());
-        if let Some(a) = rec.assembly.as_mut() {
-            for m in a.members.iter_mut().filter(|m| m.body == old) {
-                m.body = now.clone();
+        moves.push((std::mem::replace(&mut b.name, now.clone()), now.clone()));
+    }
+    let new_name = |old: &str| moves.iter().find(|(was, _)| was == old).map(|(_, now)| now.clone());
+    if let Some(a) = rec.assembly.as_mut() {
+        for m in &mut a.members {
+            if let Some(now) = new_name(&m.body) {
+                m.body = now;
             }
-            if let Some(k) = a.keep_out.as_mut().filter(|k| k.0 == old) {
-                k.0 = now.clone();
-            }
+        }
+        if let Some(k) = a.keep_out.as_mut()
+            && let Some(now) = new_name(&k.0)
+        {
+            k.0 = now;
         }
     }
     rec
@@ -2885,7 +2899,12 @@ fn in_place_steps(s: &mut Session, rec: &Record, plan: &Plan, names: &[String], 
                         None => Ok(()),
                     }
                 } else {
-                    s.execute("timeline.redefine", &json!({"feature": feature, "command": def.command, "params": params})).map(|_| ())
+                    let redefined = s.execute("timeline.redefine", &json!({"feature": feature, "command": def.command, "params": params}));
+                    // Teeth from formulas keep their profiles by point, as when they were made.
+                    if redefined.is_ok() && def.sketches.iter().any(|d| d.eq.is_some()) {
+                        keep_point_picks(s, Some(feature), &params);
+                    }
+                    redefined.map(|_| ())
                 };
                 match outcome {
                     Ok(()) => {
@@ -2996,7 +3015,10 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
     {
         request.insert("parameter_prefix".into(), prefix.clone());
     }
-    equations::read_back(s, &mut request, &rec.params, &given_keys);
+    // (A reset starts from what is given: nothing changed through the parameters comes back.)
+    if !reset {
+        equations::read_back(s, &mut request, &rec.params, &given_keys);
+    }
     let request = Value::Object(request);
     let (asked, plan) = ask(s, cmd, &request)?;
     let sketch_print = sketch_link::sketch_print(s, &request);
@@ -3073,6 +3095,10 @@ fn update(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let old_key = record_key(rec.group);
     rec.request = request;
+    if let Some(prefix) = &mode.prefix {
+        // Kept with the set, as when it was made, so the next update names the same parameters.
+        rec.request["parameter_prefix"] = json!(prefix);
+    }
     rec.params = params_of(&asked.spec);
     rec.sketch_print = sketch_print;
     match group {
@@ -3383,12 +3409,12 @@ fn follow_def(def: &mut StepDef, mode: &equations::Mode, plan: &Plan, index: usi
             Step::Placed { frame, .. } => body.frame.compose(frame),
             _ => body.frame,
         };
-        let same_axis = |b: &Frame| {
-            let d = [0, 1, 2].map(|c| b.origin[c] - frame.origin[c]);
-            let par = (0..3).map(|c| (b.z[c] - frame.z[c]).abs()).sum::<f64>() < 1e-9;
-            par && d.iter().map(|v| v.abs()).sum::<f64>() < 1e-6
-        };
-        let on = mode.placing.centres.iter().map(|(k, ..)| *k).find(|k| plan.bodies.get(*k).is_some_and(|b| same_axis(&b.frame)));
+        let on = mode
+            .placing
+            .centres
+            .iter()
+            .map(|(k, ..)| *k)
+            .find(|k| plan.bodies.get(*k).is_some_and(|b| solidcraft_gear::placement::same_axis(&b.frame, &frame)));
         let poly = match (mode.follow.get(i), step) {
             (Some(f), Step::Placed { step: inner, .. }) => match inner.as_ref() {
                 Step::Revolve { profile, .. } => mode.follow_poly(profile, f, nudge),
@@ -3788,10 +3814,33 @@ fn build_set(s: &mut Session, plan: &Plan, names: &[String], warnings: &mut Vec<
     built.map(|()| made)
 }
 
-/// Builds one body; returns what it was made of, under the name the design gave it.
+/// Builds one body; returns what it was made of, under the name the design gave it. A body that
+/// fails takes the sketches and features its steps made with it.
 fn build_body(s: &mut Session, body: &Body, warnings: &mut Vec<String>, mode: &equations::Mode, plan: &Plan, index: usize) -> Result<BodyRecord> {
-    let mut name = body.name.clone();
-    let mut steps = Vec::new();
+    let mut made = BodyRecord { name: body.name.clone(), steps: Vec::new(), auto: None };
+    match build_steps(s, body, warnings, mode, plan, index, &mut made) {
+        Ok(()) => Ok(made),
+        Err(e) => {
+            let ids = made.features();
+            if !ids.is_empty() {
+                s.execute("timeline.delete", &json!({"features": ids})).ok();
+            }
+            Err(e)
+        }
+    }
+}
+
+/// [`build_body`]'s steps, each kept in `made` as it is made.
+fn build_steps(
+    s: &mut Session,
+    body: &Body,
+    warnings: &mut Vec<String>,
+    mode: &equations::Mode,
+    plan: &Plan,
+    index: usize,
+    made: &mut BodyRecord,
+) -> Result<()> {
+    let BodyRecord { name, steps, .. } = made;
     for (i, step) in body.steps.iter().enumerate() {
         // A blank that trims (a bevel's back and front cones) is tried again a hair further
         // along when the kernel refuses it. A loft the kernel refuses is tried again through
@@ -3806,15 +3855,33 @@ fn build_body(s: &mut Session, body: &Body, warnings: &mut Vec<String>, mode: &e
             let mut def = step_def(body, i, step, *nudge, mode);
             follow_def(&mut def, mode, plan, index, body, i, step, *nudge);
             let mut ids = Vec::new();
+            // (A sketch made for an attempt goes with it when the attempt fails.)
+            let discard = |s: &mut Session, ids: &[u64]| {
+                if !ids.is_empty() {
+                    s.execute("timeline.delete", &json!({"features": ids})).ok();
+                }
+            };
             for sketch in &def.sketches {
-                ids.push(new_sketch(s, sketch)?);
+                match new_sketch(s, sketch) {
+                    Ok(id) => ids.push(id),
+                    Err(e) => {
+                        discard(s, &ids);
+                        return Err(e);
+                    }
+                }
             }
             if def.picks {
                 // Picks are checked against the sketch's profiles, which a command run inside
                 // another has not worked out yet.
                 s.refresh();
             }
-            let params = def_params(s, &def, body, step, &ids, &name, &body.name)?;
+            let params = match def_params(s, &def, body, step, &ids, name, &body.name) {
+                Ok(params) => params,
+                Err(e) => {
+                    discard(s, &ids);
+                    return Err(e);
+                }
+            };
             match s.execute(def.command, &params) {
                 Ok(reply) => {
                     if k > 0
@@ -3853,7 +3920,7 @@ fn build_body(s: &mut Session, body: &Body, warnings: &mut Vec<String>, mode: &e
         if i == 0
             && let Some(made) = reply.get("created_bodies").and_then(Value::as_array).and_then(|a| a.first()).and_then(Value::as_str)
         {
-            name = made.to_string();
+            *name = made.to_string();
         }
         if def.sketches.iter().any(|d| d.eq.is_some()) {
             keep_point_picks(s, feature_id(&reply), &params);
@@ -3862,7 +3929,7 @@ fn build_body(s: &mut Session, body: &Body, warnings: &mut Vec<String>, mode: &e
             def.sketches.iter().zip(&ids).map(|(d, id)| SketchRecord { id: *id, plane: d.plane_key(), geometry: d.geometry_key() }).collect();
         steps.push(StepRecord { shape: def.shape, command: def.command.into(), feature: feature_id(&reply), params, sketches });
     }
-    Ok(BodyRecord { name, steps, auto: None })
+    Ok(())
 }
 
 /// Teeth drawn from formulas change their curves (and the curves' ids) when a parameter
