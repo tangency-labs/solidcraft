@@ -26,7 +26,7 @@
 
 use crate::patches::coincide::{sample_points, Spacing};
 use crate::patches::field::{casteljau, elevate1, roots, split1, Bern, Field};
-use crate::patches::intersect::{CurvePoint, Param};
+use crate::patches::intersect::{Arc, CurveKind, CurvePoint, Param};
 use crate::patches::invert::Side;
 use crate::patches::patch::Patch;
 use crate::patches::piece::{box_of, boxes_apart, cross, dot, norm, sub, Piece, V3};
@@ -87,7 +87,7 @@ pub(crate) fn trace_pair(
     fb: Option<Field>,
     pb: &[Piece],
     settings: &Settings,
-) -> Result<Option<(Vec<Vec<CurvePoint>>, Vec<CurvePoint>, Vec<V3>)>, Error> {
+) -> Result<Option<(Vec<Arc>, Vec<CurvePoint>, Vec<V3>)>, Error> {
     let Some((p_is_a, field)) = roles(a, fa, b, fb) else {
         return Ok(None);
     };
@@ -145,14 +145,20 @@ fn emit_found(
     found: &Found,
     surf: &Field,
     poles: Vec<(V3, (f64, f64))>,
-) -> (Vec<Vec<CurvePoint>>, Vec<CurvePoint>, Vec<V3>) {
+) -> (Vec<Arc>, Vec<CurvePoint>, Vec<V3>) {
     let piece = ctx.piece;
     let (mut arcs, mut points, mut vertices) = (Vec::new(), Vec::new(), Vec::new());
     for sweep in &found.sweeps {
-        arcs.extend(ctx.emit(sweep, true));
+        arcs.extend(ctx.emit(sweep, true).into_iter().map(|points| Arc {
+            kind: CurveKind::Crossing,
+            points,
+        }));
     }
     for sweep in &found.tangents {
-        arcs.extend(ctx.emit(sweep, false));
+        arcs.extend(ctx.emit(sweep, false).into_iter().map(|points| Arc {
+            kind: CurveKind::Tangent,
+            points,
+        }));
     }
     points.extend(
         found
@@ -179,8 +185,8 @@ fn emit_found(
             [piece.bounds()[0], piece.bounds()[1], piece.bounds()[2]],
         ));
     for (pole, (s, t)) in poles {
-        if arcs.iter().any(|arc: &Vec<CurvePoint>| {
-            [arc.first(), arc.last()]
+        if arcs.iter().any(|arc: &Arc| {
+            [arc.points.first(), arc.points.last()]
                 .into_iter()
                 .flatten()
                 .any(|end| norm(sub(end.p, pole)) <= near)
@@ -198,7 +204,10 @@ fn emit_found(
         if !segments.is_empty() {
             vertices.push(center.p);
         }
-        arcs.extend(segments);
+        arcs.extend(segments.into_iter().map(|points| Arc {
+            kind: CurveKind::Crossing,
+            points,
+        }));
     }
     (arcs, points, vertices)
 }
@@ -224,7 +233,7 @@ pub(crate) fn trace_local(
     b: &Piece,
     side: &Side,
     settings: &Settings,
-) -> Option<(Vec<Vec<CurvePoint>>, Vec<CurvePoint>, Vec<V3>)> {
+) -> Option<(Vec<Arc>, Vec<CurvePoint>, Vec<V3>)> {
     let dir = crate::patches::taylor::normal(a, 0.5, 0.5);
     let start = [(0.5, 0.5), (0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
         .iter()

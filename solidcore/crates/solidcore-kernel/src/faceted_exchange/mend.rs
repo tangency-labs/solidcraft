@@ -29,13 +29,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use super::difference;
 use super::geometry::Bounds;
-use super::mesh::{Mesh, Refusal};
+use super::mesh::Mesh;
 use crate::geom::certified::next_up;
 use crate::math::det;
-use crate::mesh_reduce::volume::winding_number;
-use crate::Vec3;
 
 type V3 = [f64; 3];
 
@@ -1661,117 +1658,6 @@ pub fn islands(mesh: &Mesh) -> Vec<Mesh> {
         .collect()
 }
 
-/// Assign inward shells of a closed boundary to the smallest enclosing outward shell.
-/// A separate inside-out solid is not a void. Material boundaries have disjoint shells;
-/// once their extents fit, a point on the inner shell determines which side it lies on:
-/// the outward shell owns it when it winds round that point (a winding number above one
-/// half). A shell with no corners is no cavity.
-///
-/// Refuses ([`Refusal::Invalid`]) when an outward shell that is weighed as an owner has a
-/// triangle naming a corner it does not have, or a corner that is not finite.
-pub fn cavity_owners(shells: &[Mesh]) -> Result<Vec<Option<usize>>, Refusal> {
-    let mut owners = vec![None; shells.len()];
-    if shells.len() < 2 {
-        return Ok(owners);
-    }
-    let volumes: Vec<f64> = shells.iter().map(Mesh::volume_mm3).collect();
-    if !volumes.iter().any(|v| *v < 0.0) {
-        return Ok(owners);
-    }
-    let bounds: Vec<Option<Bounds>> = shells.iter().map(Mesh::bounds).collect();
-    // The outward shells, smallest first.
-    let mut positive: Vec<(f64, usize)> = volumes
-        .iter()
-        .enumerate()
-        .filter(|(_, v)| **v > 0.0)
-        .map(|(i, v)| (*v, i))
-        .collect();
-    positive.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut solids: Vec<Option<Vec<[Vec3; 3]>>> = vec![None; shells.len()];
-    let holes = volumes
-        .iter()
-        .enumerate()
-        .zip(owners.iter_mut())
-        .filter(|((_, v), _)| **v < 0.0);
-    for ((hole, &volume), owner) in holes {
-        let (Some(Some((a, b))), Some(corner)) = (
-            bounds.get(hole),
-            shells.get(hole).and_then(|shell| shell.positions.first()),
-        ) else {
-            continue;
-        };
-        for &(size, i) in &positive {
-            let (Some(Some((lo, hi))), Some(shell), Some(solid)) =
-                (bounds.get(i), shells.get(i), solids.get_mut(i))
-            else {
-                continue;
-            };
-            let fits = lo
-                .iter()
-                .zip(hi)
-                .zip(a.iter().zip(b))
-                .all(|((lo, hi), (a, b))| lo <= a && b <= hi);
-            if size <= -volume || !fits {
-                continue;
-            }
-            if solid.is_none() {
-                *solid = Some(solid_triangles(shell)?);
-            }
-            let triangles = solid.as_deref().unwrap_or_default();
-            if winding_number(triangles.iter().copied(), Vec3::from(*corner)).abs() > 0.5 {
-                *owner = Some(i);
-                break;
-            }
-        }
-    }
-    Ok(owners)
-}
-
-/// A shell's triangles by their corners, refused when one names a corner the shell does not
-/// have or a corner is not finite.
-fn solid_triangles(shell: &Mesh) -> Result<Vec<[Vec3; 3]>, Refusal> {
-    shell
-        .triangles
-        .iter()
-        .map(|t| {
-            let [Some(a), Some(b), Some(c)] = t.map(|i| shell.positions.get(i as usize).copied())
-            else {
-                return Err(Refusal::Invalid);
-            };
-            if ![a, b, c].iter().flatten().all(|x| x.is_finite()) {
-                return Err(Refusal::Invalid);
-            }
-            Ok([a, b, c].map(Vec3::from))
-        })
-        .collect()
-}
-
-/// A closed boundary that looks out of the material it bounds. The mesh is welded and taken
-/// apart into its shells ([`islands`]); when some inside-out shell is a cavity of another
-/// ([`cavity_owners`]), every shell stays as it is but a separate inside-out solid, which is
-/// turned. Otherwise every sheet is oriented as [`difference::orient`] does it.
-///
-/// Refuses a mesh with corners that are not finite or triangles naming corners it does not
-/// have.
-pub fn outward(mesh: &Mesh) -> Result<Mesh, Refusal> {
-    let mut mesh = mesh.clone();
-    mesh.weld()?;
-    let shells = islands(&mesh);
-    let owners = cavity_owners(&shells)?;
-    if owners.iter().any(Option::is_some) {
-        let mut boundary = Mesh::default();
-        for (mut shell, owner) in shells.into_iter().zip(owners) {
-            if owner.is_none() && shell.volume_mm3() < 0.0 {
-                shell.turn_inside_out();
-            }
-            boundary.append(&shell);
-        }
-        return Ok(boundary);
-    }
-    difference::orient(&mesh.positions, &mut mesh.triangles)?;
-    Ok(mesh)
-}
-
 /// The solids of a closed mesh [`join`] made, each a mesh of its own: its closed pieces, those
 /// that lie against each other over a face taken together (a wall cut into the blocks round
 /// its window is one solid; the two halves a doorway leaves are two). A mesh that is open, or
@@ -2287,55 +2173,5 @@ mod tests {
         assert_eq!(joined.triangles.len(), 10);
         assert!(!shown_closed(&joined));
         assert!(join(&[]).triangles.is_empty() && join(&[Mesh::default()]).triangles.is_empty());
-    }
-
-    #[test]
-    fn a_cavity_belongs_to_the_solid_that_winds_round_it() {
-        // An L-shaped solid: a cavity in its material is its own; one in the notch of the L
-        // lies within its box but outside it, and a separate inside-out box is no cavity.
-        let host = ProfileExtrusion {
-            profile: &[
-                [0.0, 0.0],
-                [100.0, 0.0],
-                [100.0, 40.0],
-                [40.0, 40.0],
-                [40.0, 100.0],
-                [0.0, 100.0],
-            ],
-            holes: &[],
-            analytic_rings: &[],
-            depth_mm: 100.0,
-            direction: [0.0, 0.0, 1.0],
-            placement: &Placement::default(),
-        }
-        .to_mesh();
-        let inside_out = |mut mesh: Mesh| {
-            mesh.turn_inside_out();
-            mesh
-        };
-        let cavity = inside_out(block(5.0, 5.0, 5.0, [10.0, 10.0, 10.0]));
-        let in_notch = inside_out(block(60.0, 60.0, 20.0, [20.0, 20.0, 20.0]));
-        let away = inside_out(block(300.0, 0.0, 0.0, [10.0, 10.0, 10.0]));
-        let shells = [host.clone(), cavity.clone(), in_notch, away.clone()];
-        assert_eq!(cavity_owners(&shells), Ok(vec![None, Some(0), None, None]));
-        // An owner that names a corner it does not have is refused.
-        let mut broken = host.clone();
-        broken.triangles.push([0, 1, 999]);
-        assert_eq!(
-            cavity_owners(&[broken, cavity.clone()]),
-            Err(Refusal::Invalid)
-        );
-        // Outward keeps the cavity looking into the solid and turns the separate box.
-        let mut all = host;
-        all.append(&cavity);
-        all.append(&away);
-        let outward = outward(&all).unwrap();
-        let expected = (100.0 * 40.0 + 40.0 * 60.0) * 100.0 - 1000.0 + 1000.0;
-        assert!(
-            (outward.volume_mm3() - expected).abs() < 1e-6,
-            "{}",
-            outward.volume_mm3()
-        );
-        assert_eq!(islands(&outward).len(), 3);
     }
 }
