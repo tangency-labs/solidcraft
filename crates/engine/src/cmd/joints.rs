@@ -6,8 +6,8 @@
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::expr::{self, Kind};
 use solidcraft_doc::joints::cam::{self, Cam, CamProfile, Follower};
 use solidcraft_doc::joints::{self, Coupling, Joint, JointDynamics, JointExprs, JointKind, JointOrigin, MotionLink, NamedOrigin, Size, Snap, XRef};
@@ -211,7 +211,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          occurrences?: [id|name] (an end at one of them or inside one; dof narrowed to them too); dof_free_only? (dof lists only occurrences \
          that can still move); summary? → joints (type, occurrences, values, limits, offset_xy: [x,y] in mm, offset_axis_world: [x,y,z] (the world direction a positive offset is measured along); expressions: {offset_x?, offset_y?, offset?, angle?, values?} when they were \
          typed as expressions), origins, links, degrees of freedom, conflicts, floating: [{occurrences, joints}] (joint chains joined to \
-         nothing grounded: the solver places none of them, so driving them moves nothing), omitted?: {joints, by_type, floating, dof} (what \
+         nothing grounded: the solver holds one of each where the design has it, so driving them moves nothing), omitted?: {joints, by_type, floating, dof} (what \
          the filters left out), summary?: {joints, by_type, suppressed, rigid_groups: [{component, name, joints, members}] (the 20 largest), more_rigid_groups?: {groups, joints}}",
     ),
     CommandSpec::new("joint.inspect", "Inspect Joint", crate::checked!("joint.inspect", inspect::inspect))
@@ -258,6 +258,32 @@ pub fn place(s: &mut Session) -> joints::Solution {
     reexpress(s);
     recouple(s);
     place_holding(s, &BTreeMap::new())
+}
+
+/// After a Move/Copy moved bodies inside `components` (#26624): the joints with a side on one of
+/// their occurrences take the values that keep both parts where they are, so the solve that
+/// follows keeps the move in the directions each joint leaves free and undoes only the rest. With
+/// the values they had, it would put the part back by the whole move.
+pub(crate) fn hold_after_body_move(s: &mut Session, components: &BTreeSet<u64>) {
+    let st = s.model.state();
+    let moved = |occ: u64| s.doc.occurrences.iter().any(|o| o.id == occ && components.contains(&o.component));
+    let updates: Vec<(u64, Vec<f64>)> = s
+        .doc
+        .assembly
+        .joints
+        .iter()
+        .filter(|j| !j.suppressed && (moved(j.a.part()) || moved(j.b.part())))
+        .filter_map(|j| joints::values_holding_poses(&s.doc, &st, j).filter(|q| *q != j.values).map(|q| (j.id, q)))
+        .collect();
+    if updates.is_empty() {
+        return;
+    }
+    let doc = s.doc_mut();
+    for (id, q) in updates {
+        if let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == id) {
+            j.values = q;
+        }
+    }
 }
 
 /// Work out the offsets, angles, values and limits joints were given as expressions again (a parameter
@@ -389,6 +415,15 @@ pub(super) fn place_holding(s: &mut Session, held: &joints::Held) -> joints::Sol
     resolve_with_analysis(s, held, joints::Analysis::Placement, false)
 }
 
+/// [`place_holding`] with the joined groups nothing fixed reaches left where the design has them:
+/// a drive (or a motion behind it) moves nothing in a floating chain, though a solve places the
+/// chain's parts (#26373). The solve's answer for the chain stays in the solution.
+pub(super) fn place_grounded(s: &mut Session, held: &joints::Held) -> joints::Solution {
+    let sol = solution(s, held, joints::Analysis::Placement).grounded_placements();
+    apply_solution(s, &sol, false);
+    sol
+}
+
 /// Re-solve after an uncaptured reach or revert without shifting captured occurrence baselines.
 fn resolve_uncaptured(s: &mut Session, analysis: joints::Analysis) -> joints::Solution {
     reexpress(s);
@@ -403,15 +438,22 @@ fn solution(s: &Session, held: &joints::Held, analysis: joints::Analysis) -> joi
 }
 
 /// Solves the joints with `held` kept, with the report `analysis` asks for, and moves the design
-/// to the solution. The design and its revision change only when something moved.
-/// Applies the solve. A part it moves loses its move not captured, which would hide where the
-/// joints put it; a shown exploded view's placement of a moved part follows it (#25873).
+/// to the solution.
 fn resolve_with_analysis(s: &mut Session, held: &joints::Held, analysis: joints::Analysis, adjust_base: bool) -> joints::Solution {
     let sol = solution(s, held, analysis);
+    apply_solution(s, &sol, adjust_base);
+    sol
+}
+
+/// Moves the design to the solution's placements. The design and its revision change only when
+/// something moved.
+/// Applies the solve. A part it moves loses its move not captured, which would hide where the
+/// joints put it; a shown exploded view's placement of a moved part follows it (#25873).
+fn apply_solution(s: &mut Session, sol: &joints::Solution, adjust_base: bool) {
     // `placed`: the copies flexible occurrences of linked subassemblies have of their parts.
     if !sol.world.is_empty() || !sol.placed.is_empty() {
         let mut next = (*s.doc).clone();
-        if next.apply_joint_solution(&sol) {
+        if next.apply_joint_solution(sol) {
             let mut moved = BTreeSet::new();
             // A part an exploded view shows apart that the joints move keeps being shown apart:
             // the view's own shift, its shown placement over the design's in the parent's frame,
@@ -432,7 +474,8 @@ fn resolve_with_analysis(s: &mut Session, held: &joints::Held, analysis: joints:
                     moved.insert(n.id);
                 }
             }
-            *s.doc_mut() = next;
+            // Stored as is: `doc_mut` would first copy the shared design (its undo step holds it) to overwrite the copy.
+            s.set_doc(next);
             s.revision += 1;
             for (id, shown, before, after) in follow {
                 let placed = solidcraft_doc::mat_inverse(&before)
@@ -448,7 +491,6 @@ fn resolve_with_analysis(s: &mut Session, held: &joints::Held, analysis: joints:
             s.pending_move_records.retain(|r| !moved.contains(&r.occurrence));
         }
     }
-    sol
 }
 
 /// A quiet drive/reach does not publish DOF, so it needs only placement and constraint checks.
@@ -610,20 +652,21 @@ pub(crate) fn cannot_move(s: &Session, sol: &joints::Solution, id: u64) -> Optio
         let held = |o: u64| if o == 0 { "the root".to_string() } else { occurrence_name(s, o) };
         return Some((format!("both sides are held by grounded parts: {}, {}", held(j.a.occurrence), held(j.b.occurrence)), None));
     }
-    // The solver places what it reaches from the root and grounded occurrences. A pair joined to
-    // nothing grounded (neither side placed) is a floating chain: its parts are not placed, so
-    // driving the joint moves nothing, and the reply says which part is joined to nothing.
-    if sol.reaches(top(j.a.occurrence)) || sol.reaches(top(j.b.occurrence)) {
+    // The solver places what it reaches from the root and grounded occurrences, and holds one of
+    // each other joined group. A pair joined to nothing grounded is a floating chain however its
+    // group's joints place it (afloat, #26373): driving the joint moves nothing but its own
+    // group, and the reply says which part is joined to nothing.
+    if sol.reaches_ground(top(j.a.occurrence)) || sol.reaches_ground(top(j.b.occurrence)) {
         return None;
     }
     let name = occurrence_name(s, top(j.a.occurrence));
     Some((format!("{name} is not connected to anything grounded (ground it, or join it to a grounded part)"), Some(name)))
 }
 
-/// Joint chains joined to nothing grounded, which the solver places none of: each chain's
+/// Joint chains joined to nothing grounded, which the solver holds afloat: each chain's
 /// occurrences and joints, by name.
 fn floating_chains(s: &Session, sol: &joints::Solution) -> Vec<(BTreeSet<u64>, FloatingChain)> {
-    let placed = |o: u64| sol.reaches(o);
+    let placed = |o: u64| sol.reaches_ground(o);
     let errors: BTreeSet<u64> = sol.errors.iter().map(|e| e.0).collect();
     // A rigid group's parts join the chains through them, as its joints do in the solve; only
     // the design's own joints and the parts at their ends are listed.
@@ -698,6 +741,24 @@ pub(crate) fn occurrence_at(s: &Session, p: Vec3) -> Option<u64> {
     placement_at(s, p).map(|path| path.last().copied().unwrap_or(0))
 }
 
+/// Distance from `p` to an imported mesh body's triangles (`0.0` inside a closed mesh's solid
+/// material, keeping wall distance inside a hollow cavity), or `None` if past `limit`.
+fn mesh_point_distance(body: &solidcraft_kernel::Body, p: Vec3, limit: f64) -> Option<f64> {
+    if !p.is_finite() {
+        return None;
+    }
+    let (positions, indices) = body.triangle_mesh()?;
+    if body.is_closed_mesh()
+        && body.exact_bounds().is_ok_and(|bb| bb.contains(p))
+        && matches!(body.classify_point(p), Ok(solidcraft_kernel::PointClass::Inside | solidcraft_kernel::PointClass::OnBoundary))
+    {
+        return Some(0.0);
+    }
+    let set = solidcraft_geom::mesh_distance::TriangleSet::try_from_indexed(positions, indices, &[], None).ok()?;
+    let probe = solidcraft_geom::mesh_distance::TriangleSet::try_from_indexed(&[p], &[[0, 0, 0]], &[], None).ok()?;
+    set.closest(&probe, limit).map(|c| c.distance)
+}
+
 /// The placement (occurrence ids from the root; empty for the root) whose bodies are nearest a
 /// world point. Each copy of a sub-assembly placed more than once is a placement of its own; on a
 /// tie, the smaller path (the earlier occurrences) wins.
@@ -735,7 +796,13 @@ pub(crate) fn placement_at(s: &Session, p: Vec3) -> Option<Vec<u64>> {
             break;
         }
         let d = if b.body.is_mesh() {
-            bb_d
+            match best {
+                Some((bd, _)) => match mesh_point_distance(&b.body, q, bd + 1e-9) {
+                    Some(d) => d,
+                    None => continue,
+                },
+                None => mesh_point_distance(&b.body, q, f64::INFINITY).unwrap_or(bb_d),
+            }
         } else if b.body.contains(q) {
             // The point is inside this part, so it is on it, however far its nearest face is:
             // a part of a linked subassembly is built where the linked design has it, away from
@@ -1658,6 +1725,12 @@ pub(crate) fn value(s: &Session, v: &Value, angle: bool, cmd: &str) -> Result<f6
     Ok(x)
 }
 
+/// What `p` gives for `key`, or `None` when it is left out or is blank text: a field emptied in a
+/// dialog means its default, not an expression to refuse (#28018).
+fn filled<'a>(p: &'a Value, key: &str) -> Option<&'a Value> {
+    p.get(key).filter(|v| !matches!(v, Value::String(t) if t.trim().is_empty()))
+}
+
 /// Lateral offsets are evaluated once and stored as finite distances, like the dialog's X/Y.
 fn lateral_value(s: &Session, v: &Value, cmd: &str) -> Result<f64> {
     let distance = value(s, v, false, cmd)?;
@@ -1749,6 +1822,14 @@ fn limits_param(s: &Session, p: &Value, kind: JointKind, cmd: &str) -> Result<Ve
         }
     }
     Ok(out)
+}
+
+/// Refuses a joint side on a mirrored occurrence, or on a part reached through one.
+fn not_placed_by_mirror(s: &Session, side: &JointOrigin, cmd: &str) -> Result<()> {
+    for id in std::iter::once(side.occurrence).chain(side.inside.iter().copied()) {
+        super::component::mirror::placed_by_mirror(s, id, cmd)?;
+    }
+    Ok(())
 }
 
 /// A joint's two origins on different occurrences (joint.create and joint.edit). Several parts as
@@ -1851,6 +1932,10 @@ fn add_joint(s: &mut Session, mut j: Joint, p: &Value) -> Result<Value> {
     j.a = s.doc.through_subassembly(&j.a);
     j.b = s.doc.through_subassembly(&j.b);
     check_sides(s, &j.a, &j.b, "joint.create")?;
+    // A mirror places its occurrence after the joints are solved, so a joint to one would not hold.
+    for side in [&j.a, &j.b] {
+        not_placed_by_mirror(s, side, "joint.create")?;
+    }
     // Relations, constraints and loop-closing typed joints start where their parts are. A typed joint in
     // an open chain keeps its usual initial values; explicitly supplied values also keep theirs.
     // A joint on a plane or axis side anchors its part to that geometry: it starts where its
@@ -2169,17 +2254,17 @@ fn joint(s: &mut Session, p: &Value) -> Result<Value> {
 /// name `p` gives (as joint.create reads them), not yet added.
 fn new_joint(s: &mut Session, p: &Value, kind: JointKind, a: JointOrigin, b: JointOrigin, cmd: &str) -> Result<Joint> {
     let name = new_joint_name(s, p, kind);
-    let offset = match p.get("offset") {
+    let offset = match filled(p, "offset") {
         Some(v) => value(s, v, false, cmd)?,
         None => 0.0,
     };
     let offset_xy = [
-        p.get("offset_x").map(|v| lateral_value(s, v, cmd)).transpose()?.unwrap_or(0.0),
-        p.get("offset_y").map(|v| lateral_value(s, v, cmd)).transpose()?.unwrap_or(0.0),
+        filled(p, "offset_x").map(|v| lateral_value(s, v, cmd)).transpose()?.unwrap_or(0.0),
+        filled(p, "offset_y").map(|v| lateral_value(s, v, cmd)).transpose()?.unwrap_or(0.0),
     ];
     check_alignment_offsets(&a, &b, offset_xy, cmd)?;
     let id = s.doc_mut().allocate_id()?;
-    let angle = match p.get("angle") {
+    let angle = match filled(p, "angle") {
         Some(v) => Some(value(s, v, true, cmd)?),
         None => None,
     };
@@ -2389,7 +2474,10 @@ fn drive(s: &mut Session, p: &Value) -> Result<Value> {
     let analysis = response_analysis(p);
     let sol = match drive_sol {
         Some(sol) if analysis == joints::Analysis::Placement => sol,
-        _ => solution(s, &BTreeMap::new(), analysis),
+        // The drive leaves the joined groups nothing fixed reaches where the design has them: the
+        // solve behind the reply places them the same way, so the refresh after the command does
+        // not move them either (#26373).
+        _ => solution(s, &BTreeMap::new(), analysis).grounded_placements(),
     };
     // When the drive already placed every occurrence and joint identically to a fresh solve
     // (and no expression or coupling changed), the refresh after the command can skip re-solving.
@@ -2520,6 +2608,7 @@ pub const MAX_REACH_JOINTS: usize = 1000;
 fn reach(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "joint.reach";
     let occ = occurrence_id(s, p.get("occurrence"), cmd)?;
+    super::component::mirror::placed_by_mirror(s, occ, cmd)?;
     // The copy of it to move, when it is inside a sub-assembly placed more than once.
     let path = match p.get("path").filter(|path| !path.is_null()) {
         Some(_) => super::component::occurrence_path(s, p, occ, cmd)?,
@@ -2886,7 +2975,9 @@ pub fn drive_preview(doc: &mut Document, st: &ModelState, id: u64, index: usize,
             val = q.get(index).copied().unwrap_or(val);
             j.values = q;
         }
-        let sol = joints::solve_holding_with_analysis(&trial, st, &held, joints::Analysis::Placement);
+        // As the drive itself: a joined group nothing fixed reaches stays where the design has it
+        // (#26373).
+        let sol = joints::solve_holding_with_analysis(&trial, st, &held, joints::Analysis::Placement).grounded_placements();
         if !sol.world.is_empty() {
             trial.apply_joint_solution(&sol);
         }
@@ -3689,6 +3780,9 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
         let orig_a = a.as_ref().unwrap_or(&j.a);
         let orig_b = b.as_ref().unwrap_or(&j.b);
         check_sides(s, orig_a, orig_b, cmd)?;
+        for side in [orig_a, orig_b] {
+            not_placed_by_mirror(s, side, cmd)?;
+        }
         if j.constraint == Some(joints::Constraint::Center) && (!plain || kind.is_none_or(|kind| kind == j.kind)) {
             constraint::check_center_sides(orig_a, orig_b, cmd)?;
         }
@@ -4165,6 +4259,9 @@ pub(crate) fn overlapping_pairs_where(boxes: &[Aabb3], limit: usize, keep: impl 
     (pairs, skipped)
 }
 
+#[cfg(test)]
+#[path = "joints_apply_tests.rs"]
+mod apply_tests;
 #[cfg(test)]
 #[path = "joints_as_built_tests.rs"]
 mod as_built_tests;

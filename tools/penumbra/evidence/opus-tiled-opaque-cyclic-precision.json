@@ -1,0 +1,40 @@
+{
+  "scope": "native opaque cyclic triangle preparation; original Opus used only read-only",
+  "original_body_geometry": {
+    "cyclic_cases": [
+      {
+        "twice_area_mm2": 0.0,
+        "vector_relative_error": 1.0
+      },
+      {
+        "twice_area_mm2": 0.011361537501215935,
+        "vector_relative_error": 0.024143058487430834
+      },
+      {
+        "twice_area_mm2": 0.011361537501215935,
+        "vector_relative_error": 0.024143058487430834
+      }
+    ],
+    "original_f64_twice_area_mm2": 0.011093701614299789,
+    "original_unchanged": true,
+    "unique_packed_vertices": 3
+  },
+  "full_original_rendered": false,
+  "original_asset_modified": false,
+  "backends": {
+    "radeon": {
+      "untouched_original_preflight_reaches_optical_topology": true,
+      "original_next_gate": "optical shell self-intersection or non-topological contact",
+      "unchanged_prior_optical_50_native_exports": 16,
+      "opaque_native_png_and_exr_match_explicit_cyclic_reference": true,
+      "true_packed_vertex_collapse_still_rejected": true
+    },
+    "software": {
+      "untouched_original_preflight_reaches_optical_topology": true,
+      "original_next_gate": "optical shell self-intersection or non-topological contact",
+      "unchanged_prior_optical_50_native_exports": 16,
+      "opaque_native_png_and_exr_match_explicit_cyclic_reference": true,
+      "true_packed_vertex_collapse_still_rejected": true
+    }
+  }
+}

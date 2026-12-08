@@ -91,6 +91,49 @@ fn a_sheet_exports_as_its_scenes_svg() {
     assert_ne!(other["svg"], reply["svg"]);
 }
 
+#[test]
+fn iso_projection_symbol_centre_lines_use_the_sheets_narrow_width() {
+    use solidcraft_geom::paper::{Item, ObjectKind, Scene};
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5}));
+    run(&mut s, "drawing.create", json!({"template": "iso-a3-part", "projection": "first"}));
+    let iso = s.drawing("test").unwrap().sheets[0].id;
+
+    let check = |s: &mut Session, sheet, width| {
+        let check_scene = |scene: &Scene| {
+            let group = scene.groups.iter().find(|g| g.kind == ObjectKind::TitleBlock).unwrap();
+            let strokes: Vec<_> = group
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Stroke { width_mm, pattern, .. } => Some((*width_mm, pattern.as_ref())),
+                    _ => None,
+                })
+                .collect();
+            // The symbol is the last five strokes of the title block.
+            let [axis, cross, outlines @ ..] = strokes.last_chunk::<5>().expect("missing projection symbol");
+            for (actual, pattern) in [axis, cross] {
+                assert_eq!(*actual, width, "projection centre line must use the expected paper width");
+                assert_eq!(pattern.unwrap().lengths_mm, [24.0 * width, 3.0 * width, width, 3.0 * width]);
+            }
+            assert_eq!(outlines, &[(0.35, None); 3]);
+        };
+        check_scene(&sheet_scene(s, sheet));
+        check_scene(&crate::drawing_scene::extract(s, sheet).unwrap().scene);
+    };
+
+    check(&mut s, iso, 0.25);
+    // With no views, a drawing-level change must still refresh the title block in the cached scene.
+    run(&mut s, "drawing.set", json!({"line_group": "0.25"}));
+    check(&mut s, iso, 0.13);
+    run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(iso), "line_group": "0.35"}));
+    check(&mut s, iso, 0.18);
+    let asme = run(&mut s, "drawing.sheet.add", json!({"size": {"standard": "ansi_b"}, "title_block": "built-in", "line_group": "0.35"}));
+    let asme = ids::decode(asme["sheet"].as_str().unwrap()).unwrap();
+    check(&mut s, asme, 0.175);
+}
+
 /// A sheet with the built-in title block exports its labels and values as text: in SVG one path of
 /// filled outlines for each run of the scene, and in PNG its pixels (#4890 B3).
 #[test]
@@ -1557,6 +1600,41 @@ fn a_shaded_views_picture_follows_the_parts_colour() {
     assert_eq!(red, coloured(&mut s, "#ff0000"));
 }
 
+/// A front view and its projected top view use the same assigned colour without lighting. The
+/// SVG keeps each view's visible edges over its picture, and a saved drawing keeps the style.
+#[test]
+fn unlit_views_export_assigned_colours_with_visible_edges() {
+    let (mut s, sheet, [front, top]) = front_and_top();
+    in_the_model(
+        &mut s,
+        "appearance.assign",
+        json!({"bodies": ["Block"], "color": "#d9813c", "pbr": {"metallic": 0.0, "roughness": 0.85, "dielectric_ior": 1.5}}),
+    );
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"visual_style": "unlit_visible"}}));
+
+    let assigned = [0xd9, 0x81, 0x3c, 0xff];
+    let reply = run(&mut s, CMD, json!({"sheet": ids::encode(sheet)}));
+    let svg = reply["svg"].as_str().unwrap();
+    for view in [front, top] {
+        let marker = format!("<g data-object=\"{view}\" data-kind=\"view\">");
+        let group = svg.split_once(&marker).unwrap().1.split_once("</g>").unwrap().0;
+        let (image, edges) = group.split_once("data:image/png;base64,").unwrap().1.split_once('"').unwrap();
+        assert!(edges.contains("<path "), "view {view} has visible edges over the image");
+        let bytes = solidcraft_doc::canvas::base64_decode(image).unwrap();
+        let picture = image::load_from_memory(&bytes).unwrap().into_rgba8();
+        assert_eq!(picture.get_pixel(picture.width() / 2, picture.height() / 2).0, assigned, "view {view}");
+    }
+
+    let drawing = s.drawing("test").unwrap().id;
+    let mut opened = reopened(&mut s, drawing, "unlit-views.sc");
+    let bytes = exported(&mut opened, json!({"sheet": ids::encode(sheet), "format": "png", "colour": "rgb", "dpi": 50.8}));
+    let png = image::load_from_memory(&bytes).unwrap().into_rgba8();
+    // Two pixels per millimetre on A3 landscape, measured down from the sheet's top.
+    for y in [150, 220] {
+        assert_eq!(png.get_pixel(300, 2 * (297 - y)).0, assigned, "view centred at (150, {y})");
+    }
+}
+
 #[test]
 fn sheet_sketch_statuses_and_supported_strokes_reach_the_export() {
     let (mut s, sheet, _) = front_and_top();
@@ -1722,9 +1800,11 @@ fn milestone_plate() -> (Session, [u64; 3], Vec<(Value, Value, Value)>) {
 #[test]
 fn the_milestone_plate_exports_the_same_after_it_is_saved_and_opened() {
     let (mut s, _, dimensions) = milestone_plate();
-    let svg = run(&mut s, CMD, json!({"sheet": "Sheet 1"}))["svg"].clone();
     let drawing = s.drawing("test").unwrap().id;
     let mut opened = reopened(&mut s, drawing, "plate.solidcraft");
+    // Saved, the design takes its file's name, which its title block shows (#19009): the sheet
+    // is exported once it has its name.
+    let svg = run(&mut s, CMD, json!({"sheet": "Sheet 1"}))["svg"].clone();
     assert_eq!(run(&mut opened, CMD, json!({"sheet": "Sheet 1"}))["svg"], svg);
     for (dimension, value, text) in dimensions {
         let read = run(&mut opened, "drawing.dimension.inspect", json!({"dimension": dimension}));
@@ -1785,6 +1865,9 @@ fn the_milestone_plate_follows_its_model_and_undo_brings_its_sheet_back() {
     let (mut s, views, _) = milestone_plate();
     let drawing = s.drawing("test").unwrap().id;
     let sheet = |s: &mut Session| run(s, CMD, json!({"sheet": "Sheet 1"}))["svg"].clone();
+    // Saved first, the design takes its file's name, which its title block shows (#19009); each
+    // case saves to the same file, which never renames it.
+    reopened(&mut s, drawing, "plate.solidcraft");
     let before = sheet(&mut s);
     let (wide, plate) = (WIDE_VIEWS, PLATE_VIEWS);
     // The page drawn first, so each close keeps its lines to come back, as in the window.
@@ -1802,7 +1885,7 @@ fn the_milestone_plate_follows_its_model_and_undo_brings_its_sheet_back() {
         // The sheet the edit gives, and the same from the file.
         let after = sheet(&mut s);
         assert_ne!(after, before, "case {case}");
-        let mut opened = reopened(&mut s, drawing, &format!("case-{case}.solidcraft"));
+        let mut opened = reopened(&mut s, drawing, "plate.solidcraft");
         assert_eq!(sheet(&mut opened), after, "case {case}: opened again");
         in_the_model(&mut s, "edit.undo", json!({}));
         assert_eq!(sheet(&mut s), before, "case {case}: undone");
@@ -1856,6 +1939,9 @@ fn read_and_shown(s: &mut Session, dimensions: &[Value]) -> (Vec<Option<String>>
 fn the_milestone_plate_runs_the_m2_checkpoint_by_commands_alone() {
     let (mut s, views, made) = milestone_plate();
     let drawing = s.drawing("test").unwrap().id;
+    // The checkpoint is about views and dimensions. Its title block documents nothing: a held
+    // drawing's views wait for an update, while the design's mass in a title block follows the model.
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "documents": null}));
     let dimensions: Vec<Value> = made.into_iter().map(|(id, ..)| id).collect();
     let texts = |given: [Option<&str>; 3]| given.map(|t| t.map(str::to_string)).to_vec();
     let plate = texts([Some("100.00"), Some("80.00"), Some("Ø10.00")]);
@@ -2324,6 +2410,45 @@ fn verify_export(s: &mut Session, path: &str) -> Value {
     let schema = output_schema_for::<crate::schema::export_stamp::VerifyExportResult>();
     assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
     reply
+}
+
+/// A sheet drawn up to the paper scene's record limit (a big part's, with every dimension and note
+/// that fits) still exports as a PDF. The provenance line, one more run of text, no longer fits
+/// beside it, so the file is written without the line and says so; it was refused as a scene of
+/// more than 100,000 records.
+#[test]
+fn a_pdf_of_a_sheet_drawn_to_the_record_limit_is_written_unstamped_not_refused() {
+    use solidcraft_geom::paper::{Group, MAX_RECORDS, Scene};
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let folder = Folder::new("drawing-export-full-sheet");
+    run(&mut s, "file.save_as", json!({"path": folder.path("Plate.sc")}));
+    let records = |s: &Session| {
+        let scene = sheet_scene(s, sheet);
+        let held: usize = scene.groups.iter().map(Group::records).sum();
+        held + Scene::new(scene.size_mm, Vec::new()).font_records_beyond(&scene.fonts)
+    };
+    // Notes of the words "abcd", each as long as the room left allows, until little is left.
+    for _ in 0..200 {
+        let room = MAX_RECORDS - records(&s);
+        if room <= 30 {
+            break;
+        }
+        let words = (room / 12).clamp(1, 600);
+        let content = "abcd ".repeat(words);
+        run(&mut s, "drawing.note.add", json!({"anchor": {"view": ids::encode(front)}, "at": [0, -20], "content": content}));
+        assert!(records(&s) <= MAX_RECORDS);
+    }
+    let left = MAX_RECORDS - records(&s);
+    assert!(left <= 30, "the sheet is filled to {left} records short of the limit");
+
+    let pdf = folder.path("Full.pdf");
+    let reply = run(&mut s, CMD, json!({"sheet": ids::encode(sheet), "format": "pdf", "path": pdf}));
+    assert!(std::fs::read(&pdf).unwrap().starts_with(b"%PDF"), "{reply}");
+    assert!(reply.get("stamp").is_none(), "{reply}");
+    let note = reply["stamp_note"].as_str().unwrap_or_else(|| panic!("{reply}"));
+    assert!(note.starts_with("not stamped: ") && note.contains("100000"), "{note}");
+    // The same sheet as an SVG, which is stamped only when asked, is written whole.
+    assert!(run(&mut s, CMD, json!({"sheet": ids::encode(sheet)}))["svg"].is_string());
 }
 
 /// The provenance stamp (owner request 2026-12-04): a drawing PDF is stamped unless asked not to,

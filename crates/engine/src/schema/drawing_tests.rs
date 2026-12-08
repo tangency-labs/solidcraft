@@ -17,6 +17,7 @@ fn schemas_and_the_key_check_agree() {
         "projection",
         "source",
         "standard_views",
+        "tangent_edges",
         "template",
         "units",
     ];
@@ -30,6 +31,7 @@ fn schemas_and_the_key_check_agree() {
         "name",
         "projection",
         "revision_numbering",
+        "tangent_edges",
         "units",
         "updates",
         "view_letters_reuse",
