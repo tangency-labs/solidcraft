@@ -1873,6 +1873,9 @@ mod web {
 
 #[cfg(target_arch = "wasm32")]
 fn main() {
+    // The commit and build date, stamped by this crate's build script, not the library crates'.
+    solidcraft_engine::io::set_source_commit(env!("SOLIDCRAFT_COMMIT"));
+    solidcraft_ui_egui::help::set_build(env!("SOLIDCRAFT_SHORT_COMMIT"), env!("SOLIDCRAFT_BUILD_DATE"));
     // The kernel's fix set, named to solidcore-ops before any call runs on it.
     solidcraft_engine::kernel::start();
     // Each design's work runs with its own "Certify geometry" (tests and the rig, which never

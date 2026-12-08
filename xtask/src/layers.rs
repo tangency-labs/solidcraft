@@ -640,7 +640,7 @@ pub fn from_metadata(meta: &Value, root: Option<&std::path::Path>) -> Result<Vec
 /// B-spline basis (`cad-nurbs`) and the placement maths (`cad-geom`) both run. They live there only so
 /// solidcore's mirror builds on its own; any crate may depend on them, and they are not solidcore
 /// dependencies for the seam, adapter or coupling rules.
-pub const NEUTRAL_CRATES: &[&str] = &["cad-values", "cad-mesh", "cad-nurbs", "cad-geom"];
+pub const NEUTRAL_CRATES: &[&str] = &["cad-values", "cad-mesh", "cad-nurbs", "cad-geom", "cad-refusals"];
 
 /// The allowlist of today's direct uses of solidcore's inner crates.
 pub const SEAM_LIST: &str = "xtask/solidcore-seam.txt";

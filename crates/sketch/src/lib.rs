@@ -285,6 +285,7 @@ pub use text::text_geometry;
 pub use text::text_geometry_in;
 pub use text::text_geometry_styled;
 pub use thin::MAX_THIN_SEGMENTS;
+pub use thin::offset_owners;
 pub use thin::thin_wall_regions;
 pub use tolerance::DimensionRole;
 pub use tolerance::DimensionTolerance;
