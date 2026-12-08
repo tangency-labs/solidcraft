@@ -1178,19 +1178,37 @@ fn ellipse_quarters(c: Vec2, a: f64, b: f64) -> Vec<Seg2> {
     .collect()
 }
 
-/// #25084: a fuselage of three ellipses (half-axes 22 by 20, then circles of radius 40 and 10)
-/// along four fit point rails, over its top, its bottom and both its sides, each ellipse one
-/// drawn curve. Along one or two rails each such curve goes to the skin as one curve (#17014);
-/// along three or more it does too now, so the wall is as smooth as its sections: no knot line
-/// of it and not its seam turns.
+/// #25084: a fuselage of three sections (half-axes 22 by 20, then circles of radius 40 and 10)
+/// along four fit point rails, over its top, its bottom and both its sides, each section one
+/// drawn curve: an ellipse (four quarter conics), or a closed fit point spline through 8, 12 and
+/// 16 points of it (as many cubic spans, the four where the rails cross among them). Along one
+/// or two rails each drawn curve goes to the skin as one curve (#17014); along three or more it
+/// does too now, so the wall is as smooth as its sections: no knot line of it and not its seam
+/// turns.
 #[test]
-fn a_fuselage_of_one_ellipse_a_section_along_four_rails_does_not_crease() {
+fn a_fuselage_of_one_curve_a_section_along_four_rails_does_not_crease() {
     let station = |x: f64| Plane { origin: Vec3::new(x, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
-    let sections: Vec<(Plane, Loop2)> = [(30.0, 0.0, 22.0, 20.0), (150.0, 5.0, 40.0, 40.0), (380.0, 5.0, 10.0, 10.0)]
+    // Each section's station, centre height, half-axes and fit point count.
+    let shapes: [(f64, f64, f64, f64, u32); 3] = [(30.0, 0.0, 22.0, 20.0, 8), (150.0, 5.0, 40.0, 40.0, 12), (380.0, 5.0, 10.0, 10.0, 16)];
+    let ellipses: Vec<(Plane, Loop2)> =
+        shapes.iter().map(|&(x, z, a, b, _)| (station(x), Loop2 { segs: ellipse_quarters(Vec2::new(0.0, z), a, b) })).collect();
+    // Each spline through the four points where the rails cross its section (its sides on the
+    // plane z = 0, its top and bottom) and as many again between each two of them, counter-
+    // clockwise from the side the ellipse starts at.
+    let splines: Vec<(Plane, Loop2)> = shapes
         .iter()
-        .map(|&(x, z, a, b)| (station(x), Loop2 { segs: ellipse_quarters(Vec2::new(0.0, z), a, b) }))
+        .map(|&(x, z, a, b, n)| {
+            let side = (-z / b).asin();
+            let marks = [side, 0.5 * PI, PI - side, 1.5 * PI, side + 2.0 * PI];
+            let m = n / 4;
+            let points: Vec<Vec2> = marks
+                .windows(2)
+                .flat_map(|w| (0..m).map(move |j| w[0] + (w[1] - w[0]) * f64::from(j) / f64::from(m)))
+                .map(|t| Vec2::new(a * t.cos(), z + b * t.sin()))
+                .collect();
+            (station(x), Loop2 { segs: fit_cubics(&points, true) })
+        })
         .collect();
-    let joins: Vec<bool> = sections.iter().flat_map(|(_, l)| (0..l.segs.len()).map(|i| i > 0)).collect();
     // Each rail a fit point spline in the XZ plane (over the top and the bottom) or the XY plane
     // (both sides).
     let rail = |points: &[[f64; 2]], xz: bool| {
@@ -1213,10 +1231,16 @@ fn a_fuselage_of_one_ellipse_a_section_along_four_rails_does_not_crease() {
         rail(&[[30.0, 22.0], [90.0, 40.0], [150.0, side], [260.0, 26.0], [380.0, stern]], false),
         rail(&[[30.0, -22.0], [90.0, -40.0], [150.0, -side], [260.0, -26.0], [380.0, -stern]], false),
     ];
-    let b = crate::loft_with_rails_joined(&sections, &joins, &rails, RailFit::Scale).unwrap();
-    // One wall and its two caps.
-    assert_eq!(b.face_count(), 3);
-    // The crease measure's own floor is some 1e-5° (as in the test above).
-    let crease = knot_crease(&b);
-    assert!(crease < 1e-3, "the wall creases by {crease}°");
+    // Along the top and bottom rails alone each drawn curve already goes to the skin as one curve
+    // (#17014): along all four the wall has as many faces as along those two.
+    for (name, sections) in [("ellipses", &ellipses), ("splines", &splines)] {
+        let joins: Vec<bool> = sections.iter().flat_map(|(_, l)| (0..l.segs.len()).map(|i| i > 0)).collect();
+        let two = crate::loft_with_rails_joined(sections, &joins, &rails[..2], RailFit::Scale).unwrap();
+        let b = crate::loft_with_rails_joined(sections, &joins, &rails, RailFit::Scale).unwrap();
+        let crease = knot_crease(&b);
+        eprintln!("{name}: {} faces ({} along two rails), worst crease {crease:.3e} deg", b.face_count(), two.face_count());
+        assert_eq!(b.face_count(), two.face_count(), "{name}");
+        // The crease measure's own floor is some 1e-5° (as in the test above).
+        assert!(crease < 1e-3, "{name}: the wall creases by {crease}°");
+    }
 }
