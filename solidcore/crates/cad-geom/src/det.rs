@@ -11,8 +11,8 @@
 //! a wider precision on `x86_64`, `aarch64` or `wasm32`. The libm crate's only per-architecture
 //! code is `sqrt`, `fma`, `rint`, `floor`, `ceil`, `trunc` and `fabs`, which are exact on every
 //! one of them, so every platform gets the same bits.
-//! `tests/det_bits.rs` pins a table of results, bit for bit, and CI runs it on Linux, macOS,
-//! Windows and wasm32. NaN results compare as NaN, not by payload: wasm does not fix a NaN's bits.
+//! `tests/det_bits.rs` pins a table of results, bit for bit, to run on each platform. NaN
+//! results compare as NaN, not by payload: wasm does not fix a NaN's bits.
 //!
 //! `sqrt`, `mul_add`, `abs`, `floor`, `ceil`, `round`, `trunc`, `min`, `max`, `copysign` and
 //! `rem_euclid` stay `std`'s: IEEE 754 rounds them correctly, or they are exact, so every
