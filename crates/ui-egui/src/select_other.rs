@@ -228,6 +228,23 @@ impl HoldContext {
     }
 }
 
+/// A running tool that picks sketch geometry (Dimension, the constraints): holding still lists
+/// what is stacked there for it too (#28159).
+fn tool_picks(app: &SolveApp) -> bool {
+    app.tool.as_ref().is_some_and(crate::tools::is_constraint_pick_tool)
+}
+
+/// What such a tool can take from the list: the sketch's own points and curves, and the axes,
+/// less what its command refuses (Parallel takes no point).
+fn for_tool(app: &SolveApp, hit: &Hit) -> bool {
+    let own = match hit {
+        Hit::SketchPoint { sketch, .. } | Hit::SketchCurve { sketch, .. } => Some(*sketch) == app.session.active_sketch,
+        Hit::Axis { .. } => true,
+        _ => false,
+    };
+    own && app.tool.as_ref().is_some_and(|tool| !crate::tools::curve_operands(tool.cmd, vec![hit.clone()]).is_empty())
+}
+
 /// The last plain click, for cycling.
 #[derive(Clone, Debug)]
 struct Cycle {
@@ -255,7 +272,11 @@ pub struct State {
     /// The current press belongs to Select Other (it opened or closed the list): the viewport
     /// doesn't also click, drag or box-select with it.
     held: bool,
+    /// A spline insertion consumed this pen or finger press until it lifts.
+    held_spline_point: bool,
     cycle: Option<Cycle>,
+    /// The row being given to a picking tool: the only thing under its click.
+    pub(crate) forced: Option<Hit>,
 }
 
 /// The held box uses the toolbar's modes and category switches, with no separate picker.
@@ -458,7 +479,11 @@ fn rows_capped(app: &SolveApp, proj: &Proj, pos: Pos2, through: bool) -> (Vec<Ro
         }
     }
     let sketching = app.session.active_sketch.is_some();
-    let out = order(app, proj, pos, out, sketching);
+    let mut out = order(app, proj, pos, out, sketching);
+    // Before counting and capping, so `total` is of what the tool can take.
+    if tool_picks(app) {
+        out.retain(|(h, _)| for_tool(app, h));
+    }
     let total = out.len();
     // Nearest first within a kind, so capping drops the farther ones.
     let mut per_kind: std::collections::HashMap<u8, usize> = std::collections::HashMap::new();
@@ -932,7 +957,15 @@ pub fn choose(app: &mut SolveApp, i: usize, add: bool, toggle: bool) -> Result<R
     let (opened_add, opened_toggle) = crate::tool_modifiers::selection_click(p.held, app.preferences.selection_shift_add_only);
     let (add, toggle) = (add || opened_add, toggle || opened_toggle);
     let row = p.rows.get(i).cloned().ok_or_else(|| format!("no row {i} (the list has {})", p.rows.len()))?;
+    let shift = p.held.shift;
     close(app);
+    if tool_picks(app) {
+        let proj = projection_now(app).ok_or("the view is not ready")?;
+        app.viewport.select_other.forced = Some(row.hit.clone());
+        crate::tools::on_click(app, &proj, at, shift);
+        app.viewport.select_other.forced = None;
+        return Ok(row);
+    }
     apply(app, &row, add, toggle);
     remember(app, at, if add { None } else { Some(row.sel.clone()) });
     Ok(row)
@@ -1075,6 +1108,40 @@ pub fn control(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
 // Press and hold, and click cycling (called by the viewport)
 // ---------------------------------------------------------------------------------------------
 
+/// A selected fit spline in the open sketch owns a pen or finger hold on its curve.
+fn insert_held_spline_point(app: &mut SolveApp, proj: &Proj, at: Pos2) -> bool {
+    use crate::input_sources::Source;
+
+    let [contact] = app.pointers.contacts() else { return false };
+    if !matches!(contact.source, Source::Pen | Source::Touch) || !contact.on_canvas || app.dialog.is_some() {
+        return false;
+    }
+    let Some(sid) = app.session.active_sketch else { return false };
+    let state = crate::open_meshing::session_world(&app.session);
+    let Some(sketch) = state.sketch(sid) else { return false };
+    let curve = crate::viewport::pick(app, proj, at).into_iter().find_map(|hit| {
+        let Hit::SketchCurve { sketch: owner, id, .. } = hit else { return None };
+        if owner != sid
+            || !app.session.selection.iter().any(
+                |sel| matches!(sel, Sel::SketchCurve { id: selected, sketch: owner } if selected == &id && owner.is_none_or(|owner| owner == sid)),
+            )
+        {
+            return None;
+        }
+        sketch
+            .sketch
+            .curve_index(&id)
+            .and_then(|index| sketch.sketch.curves.get(index))
+            .filter(|curve| curve.link.is_none() && matches!(curve.kind, CurveKind::Spline { control: false, .. }))
+            .map(|_| id)
+    });
+    let Some(curve) = curve else { return false };
+    let Some(point) = crate::viewport::sketch_plane_cursor(app, proj, at) else { return false };
+    // The normal command keeps insertion undoable and reports any refusal in the status bar.
+    let _ = app.run("sketch.spline.insert_point", json!({"curve": curve, "at": [point.x, point.y]}));
+    true
+}
+
 /// Follow a left press held still in the viewport; open the list when it has been held long
 /// enough (a pen's or a finger's when it lifts). Returns whether the press belongs to Select
 /// Other (the viewport must not also click, drag or draw with it), and whether a held pen or
@@ -1095,7 +1162,7 @@ pub fn track_hold(
     // Only a pen holds in a tool: there a finger without a pen is the tool's pointer, and with one
     // it moves the view.
     let free = |app: &SolveApp, by: By| {
-        (app.tool.is_none() || by == By::Pen)
+        (app.tool.is_none() || by == By::Pen || (by == By::Mouse && tool_picks(app)))
             && app.viewport.context_menu.is_none()
             && !is_open(app)
             && app.dialog.as_ref().is_none_or(|d| d.wants_picks())
@@ -1117,12 +1184,23 @@ pub fn track_hold(
             app.viewport.select_other.hold = None;
         } else if now - t0 >= HOLD_SECS {
             app.viewport.select_other.hold = None;
-            if by == By::Mouse {
-                opened = open_with(app, proj, p0, held);
+            if by == By::Mouse && tool_picks(app) {
+                // With nothing to choose between, the press stays the tool's click.
+                if rows(app, proj, p0).len() > 1 {
+                    opened = open_with(app, proj, p0, held);
+                    app.viewport.select_other.held = opened;
+                }
             } else {
-                app.viewport.select_other.armed = Some((p0, held, by, HoldContext::of(app)));
+                if by == By::Mouse {
+                    opened = open_with(app, proj, p0, held);
+                } else if insert_held_spline_point(app, proj, p0) {
+                    opened = true;
+                    app.viewport.select_other.held_spline_point = true;
+                } else {
+                    app.viewport.select_other.armed = Some((p0, held, by, HoldContext::of(app)));
+                }
+                app.viewport.select_other.held = true;
             }
-            app.viewport.select_other.held = true;
         } else {
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
         }
@@ -1152,14 +1230,14 @@ pub fn track_hold(
     }
     if !down {
         let s = &mut app.viewport.select_other;
-        (s.held, s.armed, s.area) = (false, None, false);
+        (s.held, s.armed, s.area, s.held_spline_point) = (false, None, false, false);
     }
     (consumed || opened || app.viewport.select_other.held, area)
 }
 
 /// An armed hold owns one pointer's motion; a second finger can still start navigation.
 pub(crate) fn holding(app: &SolveApp) -> bool {
-    app.viewport.select_other.armed.is_some()
+    app.viewport.select_other.armed.is_some() || app.viewport.select_other.held_spline_point
 }
 
 /// The popup belongs to the focused modeling view. Other views have their own canvas feedback.
@@ -1171,7 +1249,7 @@ fn active_popup(app: &SolveApp) -> Option<&Popup> {
         p.revision == app.session.revision
             && p.dialog == app.dialog.is_some()
             && p.include_hidden == app.preferences.select_other_hidden
-            && app.tool.is_none()
+            && (app.tool.is_none() || tool_picks(app))
     })
 }
 
