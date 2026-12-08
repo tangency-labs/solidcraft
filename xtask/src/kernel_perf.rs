@@ -983,9 +983,14 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
         if needs_confirming(pr, b) && o.cli.is_some() {
             println!("speed and quality: {} looks slower, confirming", rel(case));
             let want = allowance(pr);
+            // Against main's exact recorded run (no build of the base to check on) the confirming
+            // runs decide a blocking verdict, as before the job's time was shared: they run to
+            // their own limit, never cut by the job's time. Only the extra runs of an older
+            // comparison are bounded by it.
+            let confirm = |o: &Options| if recheck { bounded(o, want) } else { Some(o.without_deadline().with_limit(want)) };
             for _ in 0..CONFIRM_RUNS {
                 if let Some(base_one) = base_one.as_ref().filter(|_| !recorded) {
-                    match bounded(base_one, want) {
+                    match confirm(base_one) {
                         Some(one) => {
                             let again = crate::kernel_cases::run_case_once(&one, case);
                             if let Some(m) = unrecognised(&Value::Null, &again) {
@@ -996,7 +1001,7 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
                         None => cut = true,
                     }
                 }
-                match bounded(&pr_one, want) {
+                match confirm(&pr_one) {
                     Some(one) => {
                         let again = crate::kernel_cases::run_case_once(&one, case);
                         if let Some(m) = unrecognised(&again, &Value::Null) {
@@ -1040,8 +1045,13 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
         } else if let Some(base_one) = base_one.as_ref().filter(|_| recheck && (differs(&finding) || hidden || accepted.contains_key(&rel(case)))) {
             match on_base_build(base_one, &pr_one, case, &rel(case), pr, &mut pr_runs) {
                 Some((checked, base_first, runs_there, fresh)) => {
+                    // Graded there only when it reached the comparison: an unknown result is the
+                    // maintainers', and a case not fully checked makes the note partial.
+                    if checked.unrecognised.is_none() {
+                        checked_any = true;
+                    }
+                    unchecked_any |= checked.unchecked;
                     (finding, b, base_runs, pr_row) = (checked, base_first, runs_there, fresh);
-                    checked_any = true;
                     checked_there = true;
                     cut = false;
                 }
@@ -1053,6 +1063,7 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
             }
         }
         if cut {
+            work_unconfirmed(&mut finding);
             unconfirmed(&mut finding, &rel(case));
         }
         // No picking run on main's build ran to its end (no time was left, or every run there
@@ -1246,6 +1257,9 @@ fn on_base_build(
     // Without every run on both sides, a slowdown it shows still counts, but its absence is no
     // proof: an acceptance of the case is then neither needed nor unneeded.
     let complete = base_runs.len() == CONFIRM_RUNS + 1 && pr_runs.len() == CONFIRM_RUNS + 1;
+    if !complete {
+        work_unconfirmed(&mut finding);
+    }
     if !complete && finding.fails.is_empty() {
         finding.unchecked = true;
         finding.warns.push(format!(
@@ -1259,6 +1273,18 @@ fn on_base_build(
     finding.fails.iter_mut().for_each(note);
     finding.warns.iter_mut().for_each(note);
     Some((finding, first, base_runs, fresh))
+}
+
+/// More kernel calls fail with a case that is also slower ([`compare`]); without the confirming runs
+/// on both builds that slowdown is one run's, so the calls are a warning, with their counts, and the
+/// case is not fully checked. Its other failures (the output) do not depend on time and still fail.
+fn work_unconfirmed(finding: &mut Finding) {
+    let (work, rest): (Vec<String>, Vec<String>) = std::mem::take(&mut finding.fails).into_iter().partition(|m| m.starts_with("more kernel calls"));
+    finding.fails = rest;
+    if !work.is_empty() {
+        finding.unchecked = true;
+    }
+    finding.warns.extend(work.into_iter().map(|m| format!("{m}, not confirmed: its slowdown is one run's, without every confirming run")));
 }
 
 /// A case that looked slower on its first run, whose confirming runs the job's time did not leave
@@ -2023,10 +2049,12 @@ echo 'RESULT'
 
     /// A case that looked slower on its first run, with no time left for its confirming runs: it
     /// fails nothing (one run is never a verdict), and its row says it was not confirmed, so the
-    /// slowdown is not passed in silence.
+    /// slowdown is not passed in silence. Against main's exact recorded run, though, the confirming
+    /// runs decide a blocking verdict, so the job's time does not cut them: past the deadline, the
+    /// slowdown still runs every confirming run and fails, as it did before the time was shared.
     #[cfg(unix)]
     #[test]
-    fn a_slowdown_the_job_had_no_time_to_confirm_is_shown_as_not_confirmed() {
+    fn against_main_exact_run_a_slowdown_is_confirmed_even_past_the_job_time() {
         let dir = scratch("no-time-to-confirm");
         std::fs::create_dir_all(dir.join("area/case")).unwrap();
         let list = vec![dir.join("area/case")];
@@ -2038,10 +2066,10 @@ echo 'RESULT'
         let o = crate::kernel_cases::options(&args, "x").unwrap().with_cli(&pr, dir.join("out"));
         let results = crate::kernel_cases::run_all(&o, &list);
         let v = gate(&o.with_deadline(std::time::Instant::now()), &list, &results);
-        let v = v.expect("an unconfirmed slowdown fails nothing");
-        assert!(v.contains("not confirmed: the job's time ran out before its confirming runs"), "{v}");
+        let v = v.expect_err("a confirmed slowdown against main's exact run fails");
+        assert!(v.contains("slower: 3.00 s vs 1.00 s (3.0×), fastest of 4 runs here against main's recorded run"), "{v}");
         let runs = std::fs::read_to_string(format!("{pr}.runs")).unwrap_or_default();
-        assert_eq!(runs.trim(), "1", "no confirming run started");
+        assert_eq!(runs.trim(), (CONFIRM_RUNS + 1).to_string(), "every confirming run ran");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2319,6 +2347,47 @@ echo 'RESULT'
         let (v, _, _) = older_run(&dir, &json!({"status": "pass", "seconds": 1.0, "mesh": mesh}), &pr, &base, "");
         let v = v.expect("an unknown result fails nothing");
         assert!(v.contains("**For maintainers: a result the gate does not know.**") && v.contains("main's side gave status `timeout`"), "{v}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// More kernel calls fail only with a slowdown the confirming runs prove. Here main's build ran
+    /// the case once and then stopped on every confirming run, so this build's 1.5× is one run's: the
+    /// ten times as many calls are a warning with their counts, the case is not fully checked, and
+    /// the summary's note says some cases were not fully checked on main's build.
+    #[cfg(unix)]
+    #[test]
+    fn more_kernel_calls_without_the_confirming_runs_warn_and_mark_the_note_partial() {
+        let dir = scratch("work-unconfirmed");
+        let mesh = json!({"triangles": 12, "open_edges": 0, "over_shared_edges": 0, "unmeshed": 0});
+        let pr = fake_cli(&dir, "pr", &[1.5], &json!({"work": {"calls": {"solidcore": 1000}}}));
+        let quick = json!({"status": "pass", "seconds": 1.0, "mesh": mesh, "work": {"calls": {"solidcore": 100}}});
+        // Two picking runs, the check's first run, then every confirming run stops.
+        let stops = json!({"status": "crash", "error": "exit code 101", "mesh": mesh});
+        let base = fake_cli_seq(&dir, "base", &[quick.clone(), quick.clone(), quick.clone(), stops]);
+        let (v, _, _) = older_run(&dir, &quick, &pr, &base, "");
+        let v = v.expect("calls without a proven slowdown fail nothing");
+        assert!(v.contains("more kernel calls: 1000 vs 100") && v.contains("not confirmed: its slowdown is one run's"), "{v}");
+        assert!(v.contains(RECHECK_PARTIAL), "{v}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A case whose fresh run on this build gives a result the gate does not know goes to the
+    /// maintainers and is not graded, so the report does not say any difference was graded on
+    /// main's build when that case is the only one checked there.
+    #[cfg(unix)]
+    #[test]
+    fn an_unknown_fresh_result_is_not_called_graded_on_main_build() {
+        let dir = scratch("unknown-fresh-note");
+        let mesh = json!({"triangles": 12, "open_edges": 0, "over_shared_edges": 0, "unmeshed": 0});
+        let slow = json!({"status": "pass", "seconds": 3.0, "mesh": mesh});
+        // The first run, then the fresh run beside main's build's, unknown.
+        let pr = fake_cli_seq(&dir, "pr", &[slow.clone(), slow.clone(), slow.clone(), slow, json!({"status": "timeout", "seconds": 3.0})]);
+        let quick = json!({"status": "pass", "seconds": 1.0, "mesh": mesh});
+        let base = fake_cli(&dir, "base", &[1.0], &json!({}));
+        let (v, _, _) = older_run(&dir, &quick, &pr, &base, "");
+        let v = v.expect("an unknown result fails nothing");
+        assert!(v.contains("**For maintainers: a result the gate does not know.**"), "{v}");
+        assert!(!v.contains(RECHECK_NOTE), "{v}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

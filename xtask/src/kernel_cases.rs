@@ -91,6 +91,11 @@ impl Options {
         Options { deadline: Some(deadline), ..self.clone() }
     }
 
+    /// The same run with no deadline (see `deadline`).
+    pub(crate) fn without_deadline(&self) -> Options {
+        Options { deadline: None, ..self.clone() }
+    }
+
     /// The run's deadline, if it has one (see `deadline`).
     pub(crate) fn deadline(&self) -> Option<Instant> {
         self.deadline

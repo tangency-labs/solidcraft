@@ -434,19 +434,26 @@ jobs:
           # for the setup before this step and the uploads after it. So they end by 24 minutes after
           # this step starts, and each area may use for them only its share of what is left once the
           # later areas' grading is set aside: their cases' time in main's recorded run (4 cases at a
-          # time, the ladder one at a time), twice for a slower change, and 30 s each to start (2
-          # minutes for an area main has no recorded run of). A case they could not finish in is
-          # shown as not checked.
+          # time, the ladder one at a time), twice for a slower change, and 30 s each to start. An area
+          # main has no recorded run of is set aside its cases' whole time limits (`timeout_s`, or
+          # the rig's 180 s), 4 at a time, as nothing smaller is known of it. A case the extra runs
+          # could not finish in is shown as not checked.
           end=$(( $(date +%s) + 24 * 60 ))
           needs() {
             python3 - "$@" <<'PY'
-          import json, math, sys
+          import glob, json, math, sys
           total = 0
           for area in sys.argv[1:]:
               try:
                   rows = json.load(open(f"target/base/results/{area}/results.json"))
               except (OSError, ValueError):
-                  total += 120
+                  limits = 0
+                  for expected in glob.glob(f"tests/kernel-cases/{area}/*/expected.json"):
+                      try:
+                          limits += min(max(int(json.load(open(expected)).get("timeout_s") or 180), 180), 1800)
+                      except (OSError, ValueError, TypeError):
+                          limits += 180
+                  total += math.ceil(limits / (1 if area == "ladder" else 4)) + 30
                   continue
               seconds = sum(float(r.get("process_seconds") or r.get("seconds") or 0) for r in rows if isinstance(r, dict))
               total += math.ceil(2 * seconds / (1 if area == "ladder" else 4)) + 30
