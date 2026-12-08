@@ -457,10 +457,13 @@ pub fn edge_weld_on(
     // they are together
     let across: Vec<[f64; 2]> = (0..laid.len())
         .map(|i| {
-            let [lo, hi] = reads_across[2 * i];
+            let (start, end) = (reads_across[2 * i], reads_across[2 * i + 1]);
+            // the stack can taper to nothing at one end of the run (a mitre's corner): a width
+            // asked for is held against the wider end, about the middle there
+            let [lo, hi] = if end[1] - end[0] > start[1] - start[0] { end } else { start };
             match settings.size.get("w").copied().filter(|w| *w > 0.0 && *w < hi - lo) {
                 Some(w) => [(lo + hi - w) / 2.0, (lo + hi + w) / 2.0],
-                None => [lo, hi],
+                None => start,
             }
         })
         .collect();

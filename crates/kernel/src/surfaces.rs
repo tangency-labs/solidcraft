@@ -563,8 +563,13 @@ pub(crate) fn picked_chain(body: &Body, at: &[Vec3]) -> Result<(Chain, bool)> {
 
 // ---- Faces of a body --------------------------------------------------------------------
 
-/// Index of the face nearest a point (over its mesh triangles).
+/// Index of the face nearest a point: by the exact distance to the trimmed faces, else (a mesh
+/// body) over its mesh triangles. A triangle's corners and centroid alone pick a small end face
+/// for a point far inside a big flat face of two triangles.
 pub(crate) fn nearest_face(body: &Body, p: Vec3) -> Result<usize> {
+    if let Some((_, f)) = body.nearest_face(p) {
+        return Ok(f);
+    }
     let m = body.mesh(&crate::MeshTolerance::chord(body.size() * 2e-3))?;
     let mut best: Option<(f64, u32)> = None;
     for (t, f) in m.triangles.iter().zip(&m.tri_face) {

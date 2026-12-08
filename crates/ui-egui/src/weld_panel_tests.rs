@@ -797,6 +797,21 @@ fn weld_symbol_settings_change_painted_geometry_or_labels() {
     for (name, state) in variants {
         assert_ne!(first, signature(&state), "{name} must repaint");
     }
+    // from both sides, every later change repaints too (it did not seem to in the playground)
+    let mut both = baseline.clone();
+    both.both_sides = true;
+    let from_both = signature(&both);
+    let changes: [(&str, fn(&mut WeldPanelState)); 4] = [
+        ("a", |s| s.size.a = "4".into()),
+        ("face", |s| s.face = Face::Concave),
+        ("arrow side", |s| (s.both_sides, s.side) = (false, 0)),
+        ("type", |s| s.pick_type(WeldType::Edge)),
+    ];
+    for (name, change) in changes {
+        let mut state = both.clone();
+        change(&mut state);
+        assert_ne!(from_both, signature(&state), "{name} after both sides must repaint");
+    }
     let mut butt = WeldPanelState::default();
     butt.pick_type(WeldType::Butt);
     let full = signature(&butt);

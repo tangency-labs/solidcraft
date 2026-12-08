@@ -1419,6 +1419,11 @@ fn joint_face(part: usize, face: usize, at: [f64; 3], parts: &[(&str, &Body)]) -
             if dot(n, m).abs() > 0.9 {
                 continue;
             }
+            // behind the picked face (through its own part): the picked face is not at this
+            // joint, and the corner would be guessed from where the click was
+            if dot(vsub(v, at), n) < -TOUCH {
+                continue;
+            }
             let d = to_segment(at, [v, v]);
             if best.is_none_or(|(b, _, _)| d < b) {
                 let off = [v[0] + n[0] * OFF_JOINT, v[1] + n[1] * OFF_JOINT, v[2] + n[2] * OFF_JOINT];
@@ -1754,6 +1759,19 @@ fn plate(body: &Body, groove: &[Picked], part: usize, outer: Vec<usize>, other: 
     });
     if !outer.is_empty() {
         return Ok((outer, faces));
+    }
+    // a T joint's through part: the other plate stands on the one face picked (a millimetre off
+    // the face where they touch is on the other plate, not beside it as a butted plate's top),
+    // so that face is its outer face and its only groove face, as [`groove_weld`] reads it
+    if let [f] = faces[..]
+        && two_largest(body).contains(&f)
+        && other
+            .edge_faces_and_points()
+            .iter()
+            .flat_map(|(_, pts)| pts.iter())
+            .any(|v| on_face(body, f, [v.x, v.y, v.z], TOUCH).is_some_and(|(w, n)| distance(other, [w[0] + n[0], w[1] + n[1], w[2] + n[2]]) < 0.5))
+    {
+        return Ok((vec![f], vec![f]));
     }
     let edges_of = |f: usize| adjacency.iter().filter(move |(fs, _)| fs.iter().any(|&g| g as usize == f));
     let far = |f: usize| mean_distance(other, edges_of(f).flat_map(|(_, pts)| pts.iter().map(|v| [v.x, v.y, v.z])));
