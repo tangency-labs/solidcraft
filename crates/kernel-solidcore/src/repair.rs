@@ -514,14 +514,13 @@ fn rebuilt_face(r: &Brep, f: usize) -> Result<Option<b::Face>> {
         .iter()
         .map(|&v| r.vertices.get(v as usize).map(|v| v.point).ok_or_else(|| invalid(format!("no vertex {v}"))))
         .collect::<Result<Vec<_>>>()?;
-    let extent = solidcraft_kernel_services::brep::form::extent(&face.surface, &boundary)
+    // The face's tolerance: its edges' and the record's.
+    let reach = local.iter().filter_map(|&e| r.edges.get(e as usize)).map(|e| e.tolerance).fold(r.tolerance, f64::max);
+    let extent = solidcore_ops::eval_surface::extent(&face.surface, &boundary, reach)
+        .map_err(|e| invalid(e.to_string()))?
         .ok_or_else(|| invalid("its boundary does not lie on its surface"))?;
-    let (form, domain) = solidcraft_kernel_services::brep::form::surface_on_own_arcs(
-        &face.surface,
-        extent,
-        local.iter().filter_map(|&e| r.edges.get(e as usize)).map(|e| e.tolerance).fold(r.tolerance, f64::max),
-    )
-    .ok_or_else(|| invalid("no NURBS form of its surface over its boundary"))?;
+    let (form, domain) = solidcraft_kernel_services::brep::form::surface_on_own_arcs(&face.surface, extent, reach)
+        .ok_or_else(|| invalid("no NURBS form of its surface over its boundary"))?;
     // No vertex reach: the repaired face keeps its edges' tolerances, so SMLib may not move an
     // edge's end farther than they cover.
     let trim = TrimFace {

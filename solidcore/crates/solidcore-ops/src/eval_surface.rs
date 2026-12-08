@@ -2,7 +2,10 @@
 //! [`solidcore::eval::SurfaceEval`] over the record, in the record's vectors.
 
 use solidcore::eval::SurfaceEval;
-use solidcore_record::{brep::Surface, Vec3};
+use solidcore_record::{
+    brep::{Curve, Surface},
+    Vec3,
+};
 
 pub use solidcore::eval::normal_section::SectionJet;
 pub use solidcore::eval::{Domain, EvalError, Starts, MAX_PARTIAL_ORDER};
@@ -90,4 +93,31 @@ pub fn normal_section(d: &Partials, normal: Vec3, direction: Vec3) -> Option<Sec
         vec3(normal),
         vec3(direction),
     )
+}
+
+/// The parameter box of a face on `label` over its boundary `loops` (each edge's curve, its
+/// interval and whether the loop runs along it), a boundary point on a pole where the label is
+/// collapsed there within `reach` mm (the face's tolerance): solidcore's
+/// [`solidcore::eval::form::extent`] over records. `Ok(None)` where the label or a boundary point
+/// has no parameters; a record the kernel cannot read is [`EvalError::Invalid`].
+pub fn extent(
+    label: &Surface,
+    loops: &[Vec<(&Curve, [f64; 2], bool)>],
+    reach: f64,
+) -> Result<Option<[[f64; 2]; 2]>, EvalError> {
+    let invalid = |e: solidcore_record::brep::Invalid| EvalError::Invalid(e.0.to_string());
+    let label = solidcore_convert::surface(label).map_err(invalid)?;
+    let curves = loops
+        .iter()
+        .map(|l| {
+            l.iter()
+                .map(|(c, i, f)| Ok((solidcore_convert::curve(c).map_err(invalid)?, *i, *f)))
+                .collect::<Result<Vec<_>, EvalError>>()
+        })
+        .collect::<Result<Vec<_>, EvalError>>()?;
+    let borrowed: Vec<Vec<(&solidcore::eval::Curve, [f64; 2], bool)>> = curves
+        .iter()
+        .map(|l| l.iter().map(|(c, i, f)| (c, *i, *f)).collect())
+        .collect();
+    solidcore::eval::form::extent(&label, &borrowed, reach)
 }
