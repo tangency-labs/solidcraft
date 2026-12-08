@@ -183,6 +183,73 @@ fn circle_holes_touching_a_hair_off_the_same_point_mesh() {
     }
 }
 
+/// [`circle_holes_touching`] at `shift` with a second face on its plane, beside it: the thin
+/// lune between two circular arcs from (5, 0) to (7, 0), bulging up by 0.2 and by 0.2003. The
+/// arcs part by 3e-4 at most, less than the chord tolerance 5e-4, so their sampled chords cross
+/// and untangling splits them; they meet only at their ends, where they leave each other at an
+/// angle, so the splitting parts them.
+fn circle_holes_touching_and_a_lune(shift: f64) -> brep::Brep {
+    let mut b = circle_holes_touching(shift);
+    let tol = 1e-5;
+    let first = u32::try_from(b.vertices.len()).unwrap();
+    for x in [5.0, 7.0] {
+        b.vertices.push(brep::Vertex { point: [x, 0.0, 0.0], tolerance: tol });
+    }
+    // One rational quadratic from (5, 0) to (7, 0) bulging up by `h`: its middle control point
+    // where the end tangents meet, weighted by the cosine of the half angle.
+    // `c` reparametrises it (the weights 1, w c, c^2 draw the same arc), so the two arcs' nodes
+    // fall at different places and their chords cross.
+    let arc = |h: f64, c: f64| {
+        let r = (1.0 + h * h) / (2.0 * h);
+        let half = det::asin(1.0 / r);
+        let w = det::cos(half) * c;
+        let control = vec![[5.0, 0.0, 1.0], [6.0 * w, det::tan(half) * w, w], [7.0 * c * c, 0.0, c * c]];
+        let curve = Curve::Circle { frame: brep::Frame { origin: [6.0, h - r, 0.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: r };
+        (curve, control)
+    };
+    let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let face = u32::try_from(b.faces.len()).unwrap();
+    let mut sides = Vec::new();
+    // The lower arc forward (5 to 7), the upper one back: the lune on the loop's left.
+    for (position, (h, c, forward)) in (0u32..).zip([(0.2, 1.0, true), (0.2003, 2.0, false)]) {
+        let (curve, control) = arc(h, c);
+        b.edges.push(brep::Edge {
+            curve,
+            nurbs: Some(Curve::RationalSpline { knots: knots.clone(), homogeneous: control.iter().map(|c| [c[0], c[1], 0.0, c[2]]).collect() }),
+            interval: [0.0, 1.0],
+            vertices: [first, first + 1],
+            tolerance: tol,
+            uses: vec![brep::EdgeUseRef { face, r#loop: 0, position, upper: !forward }],
+        });
+        let edge = u32::try_from(b.edges.len() - 1).unwrap();
+        sides.push(brep::OrientedEdge { edge, forward, pcurve: brep::Curve2::RationalSpline { knots: knots.clone(), homogeneous: control } });
+    }
+    b.faces.push(brep::Face {
+        surface: brep::Surface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] },
+        nurbs: None,
+        domain: [[5.0, 7.0], [0.0, 0.25]],
+        loops: vec![Loop::Edges { edges: sides }],
+    });
+    if let Some(Shell::Faces { faces, .. }) = b.shells.first_mut() {
+        faces.push(brep::OrientedFace { face, forward: true });
+    }
+    b
+}
+
+/// A round of untangling that makes two nodes one point (the touching holes, a hair apart)
+/// splits nothing else that round; a face crossing itself elsewhere in the body (the lune
+/// beside them) is split in the next round, not dropped from the untangling with its chords
+/// still crossing: both faces mesh, with nothing filled leniently.
+#[test]
+fn a_weld_on_one_face_leaves_another_face_crossing_itself_to_be_split() {
+    let (_, alone) = plan(&circle_holes_touching_and_a_lune(0.0), &crate::MeshTolerance::display(5e-4), 1.0).unwrap();
+    assert!(alone.lenient.is_empty() && alone.unmeshed.is_empty(), "the lune untangles on its own: {alone:?}");
+    let (p, stats) = plan(&circle_holes_touching_and_a_lune(-1e-9), &crate::MeshTolerance::display(5e-4), 1.0).unwrap();
+    assert!(stats.lenient.is_empty() && stats.unmeshed.is_empty(), "{stats:?}");
+    let (_, refused) = p.evaluate();
+    assert!(refused.is_empty(), "{refused:?}");
+}
+
 /// A face meeting itself along a line (a hole's wall tangent inside the wall round it, cut from
 /// the boss side's top rim down to the hole's bottom): its loop runs up the slit and back down
 /// it, with the face on both sides. The iso-line grid's band beside the slit is the face on
