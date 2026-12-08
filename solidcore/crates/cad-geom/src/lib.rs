@@ -22,6 +22,7 @@ pub mod path;
 pub mod planar;
 pub mod ray_frame;
 pub mod sketch;
+pub mod surf;
 pub mod values;
 pub mod vector;
 

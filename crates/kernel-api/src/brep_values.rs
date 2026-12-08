@@ -3,7 +3,6 @@
 //! its outward side ([`Surf`]). Every kernel's adapter and the features
 //! that build faces themselves share them.
 
-use crate::vec_maths::VecMaths;
 use solidcore_record::brep::{self, Brep, Frame, Loop, Shell, Surface};
 use solidcore_record::{Plane, Vec3};
 
@@ -89,87 +88,32 @@ mod tests {
     }
 }
 
-/// The analytic surface a face lies on, with its outward side ([`surf_from`]).
-#[derive(Clone, Copy, Debug)]
-pub enum Surf {
-    /// Outward normal and offset: n·x = d.
-    Plane { n: Vec3, d: f64 },
-    /// Axis point and direction, radius; `convex` when the outward normal points away from
-    /// the axis.
-    Cylinder { o: Vec3, a: Vec3, r: f64, convex: bool },
-    /// Centre and radius; `convex` when the outward normal points away from the centre.
-    Sphere { c: Vec3, r: f64, convex: bool },
-    /// Apex, unit axis (into the cone, away from the apex) and half-angle; `convex` when the
-    /// outward normal points away from the axis.
-    Cone { v: Vec3, a: Vec3, half: f64, convex: bool },
-    /// Axis point and unit axis, the tube's centre circle (radius `big` at height `h` along the
-    /// axis) and the tube radius; `convex` when the outward normal points away from the tube's
-    /// centre.
-    Torus { o: Vec3, a: Vec3, big: f64, h: f64, r: f64, convex: bool },
-}
+/// The analytic surface a face lies on, with its outward side: `cad-geom`'s ([`surf_from`]).
+pub use cad_geom::surf::Surf;
 
-fn axes(f: &Frame) -> Option<(Vec3, Vec3)> {
-    let (x, y) = (Vec3::from(f.x_axis), Vec3::from(f.y_axis));
-    Some((Vec3::from(f.origin), x.cross(y).normalized()?))
+/// A record frame as `cad-geom`'s axes: its origin, x and y axes.
+fn axes(f: &Frame) -> cad_geom::forms::Axes {
+    [f.origin, f.x_axis, f.y_axis]
 }
 
 /// What surface `surface` is, for a face whose normal out of the material is the surface's own
 /// normal when `out` (`None` for a free-form surface). The record's analytic surfaces have their
 /// natural normals away from their axis or centre, so a face is convex when its shell uses its
-/// natural side.
+/// natural side. Reads the record's surface and forwards to [`Surf`]'s builders.
 pub fn surf_from(surface: &Surface, out: bool) -> Option<Surf> {
-    let sign = if out { 1.0 } else { -1.0 };
-    Some(match surface {
-        Surface::Plane { origin, u_axis, v_axis } => {
-            let n = Vec3::from(*u_axis).cross(Vec3::from(*v_axis)).normalized()? * sign;
-            Surf::Plane { n, d: n.dot(Vec3::from(*origin)) }
-        }
-        Surface::PlaneThrough { origin, u_point, v_point } => {
-            let o = Vec3::from(*origin);
-            let n = (Vec3::from(*u_point) - o).cross(Vec3::from(*v_point) - o).normalized()? * sign;
-            Surf::Plane { n, d: n.dot(o) }
-        }
-        Surface::Cylinder { frame, radius } => {
-            let (o, a) = axes(frame)?;
-            Surf::Cylinder { o, a, r: *radius, convex: out }
-        }
-        Surface::Sphere { frame, radius } => Surf::Sphere { c: Vec3::from(frame.origin), r: *radius, convex: out },
-        Surface::BallPatch { center, radius } => Surf::Sphere { c: Vec3::from(*center), r: *radius, convex: out },
-        Surface::Cone { frame, radius_at_origin, half_angle } => {
-            let (o, z) = axes(frame)?;
-            let apex = o + z * (-radius_at_origin / half_angle.tan());
-            let a = if *half_angle > 0.0 { z } else { -z };
-            Surf::Cone { v: apex, a, half: half_angle.abs(), convex: out }
-        }
-        Surface::Torus { frame, major_radius, minor_radius, .. } => {
-            let (o, a) = axes(frame)?;
-            Surf::Torus { o, a, big: *major_radius, h: 0.0, r: *minor_radius, convex: out }
-        }
+    match surface {
+        Surface::Plane { origin, u_axis, v_axis } => Surf::plane(*origin, *u_axis, *v_axis, out),
+        Surface::PlaneThrough { origin, u_point, v_point } => Surf::plane_through(*origin, *u_point, *v_point, out),
+        Surface::Cylinder { frame, radius } => Surf::cylinder(axes(frame), *radius, out),
+        Surface::Sphere { frame, radius } => Some(Surf::sphere(frame.origin, *radius, out)),
+        Surface::BallPatch { center, radius } => Some(Surf::sphere(*center, *radius, out)),
+        Surface::Cone { frame, radius_at_origin, half_angle } => Surf::cone(axes(frame), *radius_at_origin, *half_angle, out),
+        Surface::Torus { frame, major_radius, minor_radius, .. } => Surf::torus(axes(frame), *major_radius, *minor_radius, out),
         Surface::Spline { .. }
         | Surface::RationalSpline { .. }
         | Surface::PlacedRevolution { .. }
         | Surface::Blend { .. }
-        | Surface::Sweep { .. } => return None,
-    })
-}
-
-impl Surf {
-    /// Whether `other` is this surface, with the same outward side, within `tol`.
-    pub fn same(&self, other: &Surf, tol: f64) -> bool {
-        match (*self, *other) {
-            (Surf::Plane { n, d }, Surf::Plane { n: m, d: e }) => n.dot(m) > 1.0 - 1e-9 && (d - e).abs() < tol,
-            (Surf::Cylinder { o, a, r, convex }, Surf::Cylinder { o: o2, a: a2, r: r2, convex: c2 }) => {
-                a.dot(a2).abs() > 1.0 - 1e-9 && (r - r2).abs() < tol && convex == c2 && (o2 - o - a * (o2 - o).dot(a)).len() < tol
-            }
-            (Surf::Sphere { c, r, convex }, Surf::Sphere { c: c2, r: r2, convex: k2 }) => c.dist(c2) < tol && (r - r2).abs() < tol && convex == k2,
-            (Surf::Cone { v, a, half, convex }, Surf::Cone { v: v2, a: a2, half: h2, convex: k2 }) => {
-                v.dist(v2) < tol && a.dot(a2) > 1.0 - 1e-9 && (half - h2).abs() < 1e-9 && convex == k2
-            }
-            (Surf::Torus { o, a, big, h, r, convex }, Surf::Torus { o: o2, a: a2, big: b2, h: h2, r: r2, convex: k2 }) => {
-                (o + a * h).dist(o2 + a2 * h2) < tol && a.dot(a2).abs() > 1.0 - 1e-9 && (big - b2).abs() < tol && (r - r2).abs() < tol && convex == k2
-            }
-            _ => false,
-        }
+        | Surface::Sweep { .. } => None,
     }
 }
 
