@@ -1662,11 +1662,16 @@ fn blends_into(ink: [u8; 4], body: Color32) -> bool {
 /// The appearance colour of the shown body that sketch `sid` is drawn on, if it has one: the
 /// theme's own body colour is left out, as the theme's sketch colours are made for it. None for
 /// a sketch on a plane, and for a host that is hidden.
-fn sketch_host_colour(app: &SolveApp, st: &solidcraft_engine::doc::ModelState, sid: u64) -> Option<Color32> {
+fn sketch_host_colour<'a>(
+    app: &'a SolveApp,
+    st: &'a solidcraft_engine::doc::ModelState,
+    names: &std::cell::OnceCell<solidcraft_engine::doc::WorldNames<'a>>,
+    sid: u64,
+) -> Option<Color32> {
     let doc = &app.session.doc;
     let solidcraft_engine::doc::FeatureKind::Sketch { plane, .. } = &doc.feature(sid)?.kind else { return None };
     let anchor = solidcraft_engine::doc::face_anchor::plane_face_anchor(plane)?;
-    let name = solidcraft_engine::doc::WorldNames::new(doc, st).name(&anchor.target.body, anchor.component, &anchor.path);
+    let name = names.get_or_init(|| solidcraft_engine::doc::WorldNames::new(doc, st)).name(&anchor.target.body, anchor.component, &anchor.path);
     if !body_shown(app, &name) {
         return None;
     }
@@ -4769,6 +4774,8 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
     let selected_ink: std::collections::BTreeSet<_> = selected_ink(app, &st).collect();
     let hovered_ink = hovered_ink(app);
     let ink_highlight = ink_highlight(&tk);
+    // Built when the first sketch drawn on a face needs it, then shared by the rest.
+    let host_names = std::cell::OnceCell::new();
     let ink_edit = crate::brush_3d::stroke_edit(app);
     for (sid, ss, failed, frames) in shown {
         let at = |m: &solidcraft_engine::doc::Mat, p: Vec3| solidcraft_engine::doc::apply_point(m, p).to_f32();
@@ -4862,7 +4869,7 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         let mut strokes = Vec::new();
         // A curve that blends into the coloured body it is drawn on gets the halo, whatever the
         // sketch's state; the copies on other occurrences keep their plain look.
-        let host = if frames.len() == 1 && own.contains(&sid) { sketch_host_colour(app, &st, sid) } else { None };
+        let host = if frames.len() == 1 && own.contains(&sid) { sketch_host_colour(app, &st, &host_names, sid) } else { None };
         // The open sketch's curves a failing constraint holds take the conflict colour (#7244).
         // The lines come curve by curve, each curve's parts in the order its sampler returned
         // them, before the virtual corners and 3D curves: `owners` names each part's curve.
