@@ -1243,15 +1243,9 @@ impl<'a> DistanceShape<'a> {
         self.mesh_bounds().inflated(self.chord)
     }
 
-    /// The box around the mesh's finite triangle corners.
+    /// The box around the mesh's finite positions.
     pub fn mesh_bounds(&self) -> cad_geom::Aabb3 {
-        let mut b = cad_geom::Aabb3::EMPTY;
-        for p in self.mesh.triangles.iter().flatten().filter_map(|&i| self.mesh.positions.get(i as usize)) {
-            if p.is_finite() {
-                b.add(*p);
-            }
-        }
-        b
+        self.mesh.positions.iter().copied().filter(|p| p.is_finite()).collect()
     }
 
     /// How far the mesh may lie from the faces (mm).
