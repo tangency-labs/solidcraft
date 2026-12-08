@@ -4084,4 +4084,33 @@ mod tests {
         let (near, far) = (joint(0.0, 40.0), joint(60.0, 100.0));
         assert!(!overlap(&near, &far) && !overlap(&far, &near));
     }
+
+    /// A sagitta refusal where no sagitta builds (a bound of 0, below or not a number) has no
+    /// fit, and the readers that look on from it (`beads_apart`'s edges after it, the shaped
+    /// ends of `ends_at_sagitta_fit`) read it as a sagitta of 0, as they read the fit of 0 it
+    /// gave before. A leg below the body's resolution names no fit and does not say that no
+    /// leg builds either.
+    #[test]
+    fn where_no_sagitta_builds_the_sagitta_read_on_is_0() {
+        use super::{no_leg_below_resolution, sagitta_fit_of, sagitta_refusal, OP};
+        use crate::error::blend::BlendFailure;
+        use crate::error::{Bound, Failure, Fit, FitMeasure};
+        let edge = crate::topology::EdgeId::from_index(2);
+        for bound in [0.0, -1.0, f64::NAN] {
+            let refused = sagitta_refusal(edge, bound);
+            assert_eq!(refused.fit(), None, "{bound}");
+            assert_eq!(refused.none_builds(), Some(FitMeasure::Sagitta), "{bound}");
+            assert_eq!(sagitta_fit_of(&refused), Some(0.0), "{bound}");
+        }
+        let below = f64::from_bits(1.5f64.to_bits() - 1);
+        assert_eq!(sagitta_fit_of(&sagitta_refusal(edge, 1.5)), Some(below));
+        let no_leg = Failure::new(
+            OP,
+            BlendFailure::NoRoom(super::NoRoomReason::NoToeAtLeg),
+        )
+        .with_fit(Fit::closed(0.0, FitMeasure::Leg, Bound::AtMost, None))
+        .into_error();
+        let kept = no_leg_below_resolution(1e-6, no_leg);
+        assert_eq!((kept.fit(), kept.none_builds()), (None, None));
+    }
 }

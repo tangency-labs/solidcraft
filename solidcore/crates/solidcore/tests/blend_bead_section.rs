@@ -4008,6 +4008,8 @@ fn a_face_narrower_than_the_body_s_resolution_leaves_no_room() {
                 ),
                 "{leg} along {face:?}: {err:?}"
             );
+            // nor that no leg builds: the feet missed are samples, not a proof
+            assert_eq!(err.none_builds(), None, "{leg} along {face:?}: {err:?}");
             match err.fit() {
                 None => no_size += 1,
                 Some(fit) => assert!(fit.size >= smallest, "{leg} along {face:?}: {err:?}"),
@@ -4032,6 +4034,7 @@ fn a_face_narrower_than_the_body_s_resolution_leaves_no_room() {
         .unwrap();
     assert!(format!("{err:?}").contains("NoToeAtLeg"), "{err:?}");
     assert_eq!(err.fit().map(|f| f.size), None, "{err:?}");
+    assert_eq!(err.none_builds(), None, "{err:?}");
 }
 
 /// A leg below the body's resolution is refused for its size by the welds' one entry point
