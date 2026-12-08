@@ -1127,7 +1127,7 @@ impl Document {
                     .state
                     .bodies
                     .get(body)
-                    .and_then(|b| b.body.record().edges.get(edge).map(|e| matches!(e.curve, Curve::Line { .. })))
+                    .and_then(|b| b.body.try_record().ok()?.edges.get(edge).map(|e| matches!(e.curve, Curve::Line { .. })))
                     .unwrap_or(false);
                 if !straight && picker.round(body, edge).is_err() {
                     let body_name = picker.state.bodies.get(body).map_or("", |b| b.name.as_str());
@@ -1965,7 +1965,7 @@ impl<'a> Lookup<'a> {
                 let found = self.edges(edge)?;
                 let b = self.state.bodies.get(found.body).ok_or_else(|| Status::lost("its body no longer exists"))?;
                 let tol = surface_tolerance(b);
-                let record = b.body.record();
+                let record = b.body.try_record().map_err(|e| Status::Unmeasurable(e.to_string()))?;
                 let mut segments = Vec::with_capacity(found.pieces.len());
                 let mut all_lines = !found.pieces.is_empty();
                 for &(e_idx, _) in &found.pieces {
