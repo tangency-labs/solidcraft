@@ -448,11 +448,11 @@ fn the_axis_wins_a_click_it_shares_with_a_foreign_curve() {
     assert!(a.y.abs() < 1e-6 && b.y.abs() < 1e-6, "collinear with the X axis: {a:?} {b:?} ({:?})", h.app.status);
 }
 
-/// Re-picking a curve the sketch already holds says why instead of silently doing nothing:
-/// with the projected copy hidden, the click reaches the foreign curve again and the
-/// projection refuses — "already projected into this sketch" — on the status line.
+/// Re-picking a curve the sketch already holds a projection of uses that projection (#28355):
+/// with the projected copy hidden, the click reaches the foreign curve again; it is not
+/// projected a second time, and the constraint is tied to the copy that is there.
 #[test]
-fn repicking_an_already_projected_curve_says_why() {
+fn repicking_an_already_projected_curve_uses_its_projection() {
     let mut h = Harness::new();
     h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
     h.app.run("sketch.line", json!({"points":[[-10,-10],[-10,10]],"infer":false})).unwrap();
@@ -465,18 +465,21 @@ fn repicking_an_already_projected_curve_says_why() {
     h.app.run("sketch.options", json!({"show_projected":false})).unwrap();
     h.app.cam.distance = 160.0;
     h.settle();
-    h.app.start("sketch.constraint.tangent");
+    let active = h.app.session.active_sketch.unwrap();
+    let constraints = |h: &Harness| h.app.session.doc.sketch(active).unwrap().constraints.len();
+    let before = constraints(&h);
+    h.app.start("sketch.constraint.parallel");
     let line = h.call("ui.at", json!({"sketch":[40,30]}))["result"].clone();
     h.step(&json!({ "click": line })).unwrap();
-    let before = h.app.session.doc.to_json();
     let foreign = h.call("ui.at", json!({"sketch":[-10,0]}))["result"].clone();
     h.step(&json!({ "click": foreign })).unwrap();
-    let status = h.app.status.as_ref().expect("the refused projection says why");
-    assert!(status.0.contains("already projected into this sketch"), "{:?}", status.0);
-    let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    assert!(h.app.status.as_ref().is_none_or(|status| !status.0.contains("already projected")), "{:?}", h.app.status);
+    let sk = h.app.session.doc.sketch(active).unwrap();
     assert_eq!(sk.links.len(), 1, "no second link");
-    assert_eq!(h.app.tool.as_ref().unwrap().picks.len(), 1, "the refused pick feeds nothing");
-    assert_eq!(h.app.session.doc.to_json(), before, "the refused projection changes nothing");
+    assert_eq!(constraints(&h), before + 1, "the constraint is made: {:?}", h.app.status);
+    // The drawn line is parallel to the copy now: vertical, as the foreign line is.
+    let (a, b) = (point(&h, "l1.start"), point(&h, "l1.end"));
+    assert!((a.x - b.x).abs() < 1e-6, "parallel to the copy: {a:?} {b:?}");
 }
 
 /// A click that hits both a body's edge and a foreign sketch's curve takes the edge: the

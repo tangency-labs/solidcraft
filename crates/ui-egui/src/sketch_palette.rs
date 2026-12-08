@@ -482,7 +482,7 @@ fn constraint_status(remaining: usize, solved: bool, geometry: bool) -> String {
 pub(crate) fn shared_presentation(app: &SolveApp) -> Option<crate::panel_runtime::PanelPresentation> {
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
     if !editing(app) {
-        return image_tool_presentation(app);
+        return if image_tool(app) { image_tool_presentation(app) } else { crate::assemble_snap::presentation(app) };
     }
     if crate::brush_3d::active(app) {
         return Some(crate::panel_runtime::PanelPresentation {
@@ -521,6 +521,8 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     if !editing(app) {
         if image_tool(app) {
             image_tool_body(app, ui);
+        } else if crate::assemble_snap::bar_shown(app) {
+            crate::assemble_snap::bar(app, ui);
         }
         return;
     }
@@ -1003,6 +1005,12 @@ mod tests {
         let at = crate::scenario::handle_at("sketch_palette:toggle:dimension_hide_design_unit").unwrap();
         h.call("ui.click", json!({"x": at.x, "y": at.y}));
         assert!(!h.app.ui.dimension_hide_design_unit);
+        // `ui.set` changes only what it names: the palette's choice stays through a projection
+        // switch and a layout change.
+        h.app.ui.dimension_hide_design_unit = true;
+        h.call("ui.set", json!({"perspective": false}));
+        h.call("ui.set", json!({"layout": "docked"}));
+        assert!(h.app.ui.dimension_hide_design_unit, "ui.set keeps the palette's display choice");
     }
 
     #[test]
