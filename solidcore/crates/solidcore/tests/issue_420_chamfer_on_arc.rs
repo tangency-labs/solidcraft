@@ -214,8 +214,22 @@ fn chamfered_rounded_cube(d: f64) -> (Kernel, Brep, solidcore::Result<()>) {
 /// The closed form: the rounded cube less the chamfer, by the coarea formula
 /// `int_0^d (d - s) (80 + 2 pi (5 - s)) ds` (the bottom face's inward offset by s has
 /// perimeter 80 + 2 pi (5 - s), the chamfer's height there is d - s).
+///
+/// Past the rounds' radius (#12127) each corner is the cone from the arc on the round, at
+/// height d, straight to the sharp corner P of the bottom face's offset by d, G1 to the two
+/// flank planes along its seams: the runs' prisms (80 d^2 / 2) less the wedge the seam
+/// `U_i -> P` leaves at each of their 8 ends ((d - 5) d^2 / 6 each), plus each cone's
+/// (2 d / 3) times its plan area 5 (d - 5) + 25 pi / 4. That is
+/// `40 d^2 + (2 / 3) 25 pi d - (4 / 3) d (d - 5) (d - 10)`, which at d = 5 is the coarea
+/// formula's (the derivation is solidcore-ops' `tests/blend.rs`
+/// `a_chamfer_chain_past_its_corner_rounds_comes_to_a_sharp_inner_corner`).
 fn chamfered_rounded_cube_volume(d: f64) -> f64 {
-    (900.0 - (4.0 - PI) * 25.0) * 30.0 - (40.0 * d * d + PI * d * d * (5.0 - d / 3.0))
+    let taken = if d <= 5.0 {
+        40.0 * d * d + PI * d * d * (5.0 - d / 3.0)
+    } else {
+        40.0 * d * d + 2.0 / 3.0 * 25.0 * PI * d - 4.0 / 3.0 * d * (d - 5.0) * (d - 10.0)
+    };
+    (900.0 - (4.0 - PI) * 25.0) * 30.0 - taken
 }
 
 /// The chamfer built: one valid manifold solid of the closed-form volume, 18 faces (the
@@ -307,17 +321,23 @@ fn issue_2546_chamfers_within_the_resolution_of_the_rounds_are_refused_naming_th
     assert_builds(limit - 1e-7);
 }
 
-/// #2546 (WR-739): past the rounds' radius the cones' apexes are above the bottom face and
-/// the corner arcs' radius 5 - d is negative: each rail runs on the far side of its round's
-/// axis, the section through the axis. That is no chamfer of the corner, whether the part
-/// resolves the arc or not (just past 5, within the resolution; at 5.1, beyond it, where a
-/// body of more volume than at 5 was built). Refused, naming 5, the largest size on the
-/// edge's side of the axis, which builds. The chamfer's regularity (`BallIsRegular`,
-/// WR-696) finds it first: the R5 rounds curve tighter than its offset of d, which does not
-/// fit them (`BallDoesNotFit`), naming the same 5.
+/// #2546 (WR-739), #12127: past the rounds' radius the arc's own chamfer, its section turned
+/// about the round's axis, would have its rail on the bottom face on the far side of the
+/// axis: no chamfer of the corner, and refused as such (`BallDoesNotFit`, naming 5). The
+/// chain's chamfer is not that: its rail on the bottom face is the walls' offset by d, which
+/// comes to a sharp corner, and each corner is the cone from the arc at height d to that
+/// corner, the chord surface of the rounds' tight corner (#17346). Past the fit margin, at
+/// 5.1 and at 7, it builds one valid solid of the closed-form volume, 18 faces. Within the
+/// fit margin past 5 it is refused as before.
 #[test]
-fn issue_2546_chamfers_past_the_rounds_radius_are_refused_naming_it() {
-    for d in [5.0001, 5.0002, 5.1] {
+fn issue_2546_chamfers_past_the_rounds_radius_build_with_sharp_inner_corners() {
+    for d in [5.1, 7.0] {
+        assert_builds(d);
+    }
+    // within the fit margin past 5 (a thousand of the arc's edge tolerance, 4e-5 on the rounded
+    // cube: 0.04; the flanks' piece past their end sections, as long as d - 5 here, is not
+    // resolved) it is the arc's own chamfer, refused as before, naming 5
+    for d in [5.0001, 5.0002, 5.01] {
         let (_, _, r) = chamfered_rounded_cube(d);
         let err = r.unwrap_err();
         let SolidError::FilletRefused { reason, fit, .. } = err else {
@@ -327,6 +347,36 @@ fn issue_2546_chamfers_past_the_rounds_radius_are_refused_naming_it() {
         assert_eq!(fit.kind, FitKind::Radius, "d {d}");
         assert!((fit.size - 5.0).abs() < 1e-12, "d {d}: {}", fit.size);
     }
+}
+
+/// #12127: where the fit margin ends. The chamfer bridge's bound `setback > 0` is open (at 0
+/// the corner is the arc's own cone), so it is honoured less the fit margin, a thousand of the
+/// corner arcs' edge tolerance, as every open bound of the blend is. At a right turn the
+/// setback is `d - 5`: 5 plus 0.95 of the margin is refused naming 5 (the largest size up to
+/// it that builds), 5 plus 1.05 of it builds at the closed form.
+#[test]
+fn issue_12127_the_chamfer_bridge_starts_at_the_fit_margin_past_the_rounds() {
+    let mut k = Kernel::default();
+    let mut cube = create_box(&mut k, Point3::new(-15.0, -15.0, 0.0), 30.0, 30.0, 30.0).unwrap();
+    let corners = edges_where(&k, &cube, |m| (m.z - 15.0).abs() < 1e-6);
+    fillet_edges(&mut k, &mut cube, &corners, 5.0, 1, 1, 1.0).unwrap();
+    // the bottom corner arcs: their midpoints are off both straight lines' spans
+    let arcs = edges_where(&k, &cube, |m| {
+        m.z.abs() < 1e-6 && m.x.abs() > 10.0 && m.y.abs() > 10.0
+    });
+    assert_eq!(arcs.len(), 4);
+    let margin = arcs
+        .iter()
+        .map(|&e| 1000.0 * edge::tolerance(&cube, e).unwrap())
+        .fold(0.0_f64, f64::max);
+    assert!(margin > 0.0 && margin < 0.1, "{margin}");
+    let (_, _, r) = chamfered_rounded_cube(5.0 + 0.95 * margin);
+    let SolidError::FilletRefused { reason, fit, .. } = r.unwrap_err() else {
+        panic!("not a refusal");
+    };
+    assert_eq!(reason, Some(NoRoomReason::BallDoesNotFit));
+    assert!((fit.size - 5.0).abs() < 1e-12, "{}", fit.size);
+    assert_builds(5.0 + 1.05 * margin);
 }
 
 /// A chamfer whose setbacks hold at every station is a record kind no construction builds
