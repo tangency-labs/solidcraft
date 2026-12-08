@@ -27,6 +27,7 @@
 //! | surfacing | `area`: face picks on the one part surfaced                                              |
 //! | stud      | `ring`: the stud's foot edge or side face (none: a stud of size `d` at the point); `point` / `area`: the face it stands on |
 
+use solidcraft_geom::PlaneGeom;
 use solidcraft_kernel::bead::End;
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::{Body, BoolOp, Contour, FaceSurface, FillOptions, KernelError, extrude_planar_regions, face_surface, fill_channel, revolve};
@@ -98,6 +99,13 @@ pub enum WeldNotice {
     /// its builder lays its bead along a span; a spot, plug, stud or surfacing weld has no length
     /// to lay them along, and a tack weld is laid out by its own length and pitch or count.
     SpansNotShown,
+    /// The weld saves a From/To ([`crate::weld::WeldSettings::extent`]), which fillet, butt, edge
+    /// and seam welds along one straight run or one edge build for now: it is built whole.
+    ExtentNotShown,
+    /// The weld's From/To runs past the end of its path, `length` long: the weld ends there.
+    ExtentPastEnd {
+        length: f64,
+    },
     /// The size asked for does not fit the joint: the weld is built at `share` of it (0 to 1).
     SizeReduced {
         share: f64,
@@ -146,6 +154,10 @@ impl WeldNotice {
             Self::PlugGap { gap } => Some(format!("The part below lies {gap:.2} mm under the hole: the gap is not filled.")),
             Self::AllAround => Some("The picked edges close a loop: the weld runs all around and has no ends.".to_owned()),
             Self::SpansNotShown => Some("Intermittent lengths are built on fillet welds only for now: this weld is built whole.".to_owned()),
+            Self::ExtentNotShown => {
+                Some("From/To is built on fillet, butt, edge and seam welds along one straight run or one edge for now: this weld is built whole.".to_owned())
+            }
+            Self::ExtentPastEnd { length } => Some(format!("From/To runs past the end of the weld's path ({length:.1} mm long): the weld ends there.")),
             _ => None,
         }
     }
@@ -240,20 +252,32 @@ fn build(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<(BuiltWeld,
         }
         "butt" => {
             let mut built = butt(s, parts)?;
+            let chosen = butt_extent(s, parts, &mut built)?;
             if s.spans.is_some() {
                 built.notices.push(WeldNotice::SpansNotShown);
             }
-            return Ok((built, None));
+            return Ok((built, chosen));
         }
         "spot" => spot(s, parts)?,
-        "seam" => seam(s, parts)?,
+        "seam" => {
+            let (built, chosen) = seam(s, parts)?;
+            start = chosen;
+            built
+        }
         "plug" => plug(s, parts)?,
         "tack" => tack(s, parts)?,
-        "edge" => edge(s, parts, level)?,
+        "edge" => {
+            let (built, chosen) = edge(s, parts, level)?;
+            start = chosen;
+            built
+        }
         "surfacing" => surfaced(s, parts, level)?,
         "stud" => stud(s, parts, level)?,
         _ => return Err(WeldBuildRefusal::NotBuiltYet("a weld of an unknown type")),
     };
+    if s.extent.is_some() && !matches!(s.weld_type.as_str(), "fillet" | "seam" | "edge") {
+        built.notices.push(WeldNotice::ExtentNotShown);
+    }
     if wants_passes(s) {
         built.notices.push(WeldNotice::PassesNotShown);
     }
@@ -589,7 +613,14 @@ fn far_pick(pick: &FilletPick, parts: &[(&str, &Body)]) -> Option<FilletPick> {
 fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: bool) -> Result<(BuiltWeld, Option<WeldPick>)> {
     let _span = solidcraft_profile::span("weld", "fillet_side");
     // intermittent lengths, from the end of the joint the saved start's face touches (T345)
-    let row = s.spans.as_ref().map(|r| Row { count: r.count, length: r.length_mm, pitch: r.pitch_mm });
+    // a From/To alone: one length at its start (the row's machinery lays it from the saved start)
+    let row = match (s.spans.as_ref(), s.extent) {
+        (Some(r), extent) => {
+            Some(Row { count: r.count, length: r.length_mm, pitch: r.pitch_mm, offset: extent.map_or(0.0, |e| e[0]), reach: extent.map(|[o, l]| o + l) })
+        }
+        (None, Some([offset, length])) => Some(Row { count: 1, length, pitch: length, offset, reach: None }),
+        (None, None) => None,
+    };
     let start = match row {
         Some(_) => picked(s, "start", parts)?.first().map(|p| (parts[p.part].1, p.index)),
         None => None,
@@ -891,6 +922,106 @@ fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: boo
 fn start_pick(parts: &[(&str, &Body)], order: &[usize], st: crate::weld_fillet::RowStart) -> Option<WeldPick> {
     let (name, _) = parts[*order.get(st.part)?];
     Some(WeldPick { point: None, edge: None, face: Some(st.at), body: Some(name.to_owned()), index: Some(st.face) })
+}
+
+/// What a weld's From/To keeps of a straight run ([`extent_on`]).
+struct Extent {
+    /// Its start and end, as fractions of the run from its first end.
+    span: [f64; 2],
+    /// The start chosen afresh, for the weld to save.
+    start: Option<WeldPick>,
+    notices: Vec<WeldNotice>,
+}
+
+/// The stretch of the straight run `ends` a weld's From/To keeps
+/// ([`crate::weld::WeldSettings::extent`]), laid from the end its saved `start` pick touches as an
+/// intermittent fillet's lengths are (T345); a start chosen afresh is a face of the parts `order`
+/// names. None: the weld has no From/To.
+fn extent_on(s: &WeldSettings, parts: &[(&str, &Body)], order: &[usize], ends: [[f64; 3]; 2]) -> Result<Option<Extent>> {
+    let Some([from, length]) = s.extent else { return Ok(None) };
+    let d = vsub(ends[1], ends[0]);
+    let run = dot(d, d).sqrt();
+    let mut told = Vec::new();
+    let row = Row { count: 1, length, pitch: length, offset: from, reach: None };
+    let spans = crate::weld_fillet::row_spans(row, run, 1, &mut told)?;
+    let start = picked(s, "start", parts)?.first().map(|p| (parts[p.part].1, p.index));
+    let bodies: Vec<&Body> = order.iter().map(|&i| parts[i].1).collect();
+    let (spans, chosen) = crate::weld_fillet::from_start(start, &bodies, spans, [Vec3::from(ends[0]), Vec3::from(ends[1])])?;
+    let span = spans.first().copied().unwrap_or([0.0, 1.0]);
+    let notices = if told.is_empty() { Vec::new() } else { vec![WeldNotice::ExtentPastEnd { length: run }] };
+    Ok(Some(Extent { span, start: chosen.and_then(|st| start_pick(parts, order, st)), notices }))
+}
+
+/// `bodies` cut across the straight run `ends` at the fractions `[s, e]` of it: what lies between.
+fn cut_to(bodies: Vec<Body>, ends: [[f64; 3]; 2], [s, e]: [f64; 2]) -> Result<Vec<Body>> {
+    let d = vsub(ends[1], ends[0]);
+    let Some(dir) = vunit(d) else { return Ok(bodies) };
+    let across = |t: f64| Plane::from_normal(Vec3::from(vadd(ends[0], vscale(d, t))), Vec3::from(dir)).ok_or(WeldBuildRefusal::NotBuiltYet("a From/To across a run with no direction"));
+    let mut out = Vec::new();
+    for body in bodies {
+        let mut kept = Some(body);
+        if s > 0.0 {
+            kept = match kept {
+                Some(b) => solidcraft_kernel::half_space(&b, &across(s)?, true)?.0,
+                None => None,
+            };
+        }
+        if e < 1.0 {
+            kept = match kept {
+                Some(b) => solidcraft_kernel::half_space(&b, &across(e)?, false)?.0,
+                None => None,
+            };
+        }
+        out.extend(kept);
+    }
+    Ok(out)
+}
+
+/// The straight run a bead built whole lies along: its longest straight edge's line, from end to
+/// end of `bodies` along it. None where it has no straight edge, or long straight edges that are
+/// not parallel (a bent groove, which From/To does not cut yet).
+fn bead_run(bodies: &[Body]) -> Option<[[f64; 3]; 2]> {
+    let mut points = Vec::new();
+    let mut straight = Vec::new();
+    for body in bodies {
+        for (_, pts) in body.edge_faces_and_points() {
+            let p: Vec<[f64; 3]> = pts.iter().map(|v| [v.x, v.y, v.z]).collect();
+            if let (Some(&a), Some(&b)) = (p.first(), p.last()) {
+                let len = dot(vsub(b, a), vsub(b, a)).sqrt();
+                if len > 1e-6 && p.iter().all(|&q| to_segment(q, [a, b]) <= 1e-6 * len.max(1.0)) {
+                    straight.push((a, b, len));
+                }
+            }
+            points.extend(p);
+        }
+    }
+    let &(a, b, longest) = straight.iter().max_by(|x, y| x.2.total_cmp(&y.2))?;
+    let dir = vunit(vsub(b, a))?;
+    // shortcut: a bead shorter than it is wide reads its run across; From/To is set on long welds
+    let parallel = |p: [f64; 3], q: [f64; 3]| vunit(vsub(q, p)).is_some_and(|u| dot(u, dir).abs() > 1.0 - 1e-9);
+    if !straight.iter().filter(|x| x.2 > 0.5 * longest).all(|&(p, q, _)| parallel(p, q)) {
+        return None;
+    }
+    let (lo, hi) = points.iter().map(|&q| dot(vsub(q, a), dir)).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), t| (lo.min(t), hi.max(t)));
+    Some([vadd(a, vscale(dir, lo)), vadd(a, vscale(dir, hi))])
+}
+
+/// A butt weld's From/To: its bead, built whole, cut to it along the groove's straight run, and the
+/// start chosen afresh. A groove with no straight run (round tubes end to end, a bent groove) is
+/// built whole, with a notice.
+fn butt_extent(s: &WeldSettings, parts: &[(&str, &Body)], built: &mut BuiltWeld) -> Result<Option<WeldPick>> {
+    if s.extent.is_none() {
+        return Ok(None);
+    }
+    let Some(ends) = bead_run(&built.bodies) else {
+        built.notices.push(WeldNotice::ExtentNotShown);
+        return Ok(None);
+    };
+    let order = named(&[&picked(s, "groove", parts)?]);
+    let Some(extent) = extent_on(s, parts, &order, ends)? else { return Ok(None) };
+    built.bodies = cut_to(std::mem::take(&mut built.bodies), ends, extent.span)?;
+    built.notices.extend(extent.notices);
+    Ok(extent.start)
 }
 
 /// The joints a fillet's picks name, and how many picks name none. An edge is its own part's
@@ -2252,7 +2383,8 @@ fn seam_path(body: &Body, face: usize, click: [f64; 3], from_edge: Option<usize>
     Some(([start[0] + off[0], start[1] + off[1], start[2] + off[2]], [end[0] + off[0], end[1] + off[1], end[2] + off[2]]))
 }
 
-fn seam(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
+/// A seam weld, and the start its From/To chose afresh.
+fn seam(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<(BuiltWeld, Option<WeldPick>)> {
     let _span = solidcraft_profile::span("weld", "seam");
     let all = picked(s, "line", parts)?;
     let mut area = picked(s, "area", parts)?;
@@ -2297,8 +2429,27 @@ fn seam(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     let [first, rest @ ..] = &line[..] else {
         return Err(WeldBuildRefusal::Picks("a seam weld needs a click on the top sheet (or two for its start and end)"));
     };
-    let start = at(first)?;
-    let path = rest.iter().map(|p| Ok(SeamPiece::Line { to: at(p)? })).collect::<Result<Vec<_>>>()?;
+    let mut start = at(first)?;
+    let mut path = rest.iter().map(|p| Ok(SeamPiece::Line { to: at(p)? })).collect::<Result<Vec<_>>>()?;
+    // From/To on a straight seam: its path cut to it (shortcut: one straight piece only; a seam
+    // through several points builds whole until From/To runs over corners)
+    let mut told = Vec::new();
+    let mut chosen = None;
+    if s.extent.is_some() {
+        match path[..] {
+            [SeamPiece::Line { to }] => {
+                if let Some(extent) = extent_on(s, parts, &[first.part], [start, to])? {
+                    let d = vsub(to, start);
+                    let [from, end] = extent.span;
+                    path = vec![SeamPiece::Line { to: vadd(start, vscale(d, end)) }];
+                    start = vadd(start, vscale(d, from));
+                    told = extent.notices;
+                    chosen = extent.start;
+                }
+            }
+            _ => told.push(WeldNotice::ExtentNotShown),
+        }
+    }
     let (order, mut sheets) = stack(&line, &area, parts);
     let mut picked_sheet = place(&order, first.part);
     // the top sheet alone picked: the sheets (or the web) under the path's start, as for a spot
@@ -2322,41 +2473,46 @@ fn seam(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
             Err(e) => Err(e.into()),
         })
     };
-    match heat(s)? {
-        Heat::Resistance => {
-            let site = match seam_site(&sheets, picked_sheet, first.index, start, &path, w) {
-                Ok(site) => site,
-                Err(e) => return stake(FusionShape::Tapered).unwrap_or(Err(e.into())),
-            };
-            let weld = SeamWeld {
-                start: site.start,
-                path: site.path,
-                normal: site.normal,
-                thicknesses: site.sheets.iter().map(|x| x.thickness).collect(),
-                width: w,
-                look: SeamLook::Band,
-                room: site.room,
-            };
-            let seam = seam_weld(&weld)?;
-            Ok(BuiltWeld {
-                bodies: seam.pieces.into_iter().map(|x| x.body).collect(),
-                notices: seam.notices.into_iter().map(WeldNotice::Seam).collect(),
-            })
-        }
-        Heat::Fusion(shape) => match fusion_seam_site(&sheets, picked_sheet, first.index, start, &path, w) {
-            Ok(site) => {
-                let thicknesses = site.sheets.iter().map(|x| x.thickness).collect();
-                let weld = FusionWeld { start: site.start, path: site.path, normal: site.normal, thicknesses, width: w, shape, depth: FUSION_DEPTH };
-                let f = fusion_weld(&weld)?;
+    let built = || -> Result<BuiltWeld> {
+        match heat(s)? {
+            Heat::Resistance => {
+                let site = match seam_site(&sheets, picked_sheet, first.index, start, &path, w) {
+                    Ok(site) => site,
+                    Err(e) => return stake(FusionShape::Tapered).unwrap_or(Err(e.into())),
+                };
+                let weld = SeamWeld {
+                    start: site.start,
+                    path: site.path,
+                    normal: site.normal,
+                    thicknesses: site.sheets.iter().map(|x| x.thickness).collect(),
+                    width: w,
+                    look: SeamLook::Band,
+                    room: site.room,
+                };
+                let seam = seam_weld(&weld)?;
                 Ok(BuiltWeld {
-                    bodies: f.pieces.into_iter().map(|x| x.body).collect(),
-                    notices: f.notices.into_iter().map(WeldNotice::Seam).collect(),
+                    bodies: seam.pieces.into_iter().map(|x| x.body).collect(),
+                    notices: seam.notices.into_iter().map(WeldNotice::Seam).collect(),
                 })
             }
-            Err(e) => stake(shape).unwrap_or(Err(e.into())),
-        },
-        Heat::Projection => Err(WeldBuildRefusal::NotBuiltYet("a projection weld along a seam's path")),
-    }
+            Heat::Fusion(shape) => match fusion_seam_site(&sheets, picked_sheet, first.index, start, &path, w) {
+                Ok(site) => {
+                    let thicknesses = site.sheets.iter().map(|x| x.thickness).collect();
+                    let weld = FusionWeld { start: site.start, path: site.path, normal: site.normal, thicknesses, width: w, shape, depth: FUSION_DEPTH };
+                    let f = fusion_weld(&weld)?;
+                    Ok(BuiltWeld {
+                        bodies: f.pieces.into_iter().map(|x| x.body).collect(),
+                        notices: f.notices.into_iter().map(WeldNotice::Seam).collect(),
+                    })
+                }
+                Err(e) => stake(shape).unwrap_or(Err(e.into())),
+            },
+            Heat::Projection => Err(WeldBuildRefusal::NotBuiltYet("a projection weld along a seam's path")),
+        }
+    };
+    let mut built = built()?;
+    built.notices.extend(told);
+    Ok((built, chosen))
 }
 
 fn plug(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
@@ -2516,13 +2672,14 @@ fn plug_as_picked(hole: &[Picked], area: &[Picked], parts: &[(&str, &Body)]) -> 
 }
 
 /// The two parts a tack or an edge weld joins, and the joints of `kind` found between them that
-/// its picks name: each pick's joint, each joint once (several edges picked: a bead on each).
+/// its picks name: each pick's joint, each joint once (several edges picked: a bead on each). Also
+/// the two parts' places in `parts`.
 fn joints_between<'a>(
     s: &WeldSettings,
     parts: &[(&str, &'a Body)],
     kind: Option<JointKind>,
     what: &'static str,
-) -> Result<([&'a Body; 2], Vec<FoundJoint>)> {
+) -> Result<([&'a Body; 2], Vec<FoundJoint>, [usize; 2])> {
     let _span = solidcraft_profile::span("weld", "joints_between");
     let line = picked(s, "line", parts)?;
     let area = picked(s, "area", parts)?;
@@ -2555,12 +2712,12 @@ fn joints_between<'a>(
     if found.is_empty() {
         return Err(WeldBuildRefusal::Picks("no joint found between the two parts picked"));
     }
-    Ok((pair, found))
+    Ok((pair, found, [a, b]))
 }
 
 fn tack(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     let _span = solidcraft_profile::span("weld", "tack");
-    let (pair, joints) = joints_between(s, parts, None, "a tack weld needs an edge or a face at the joint of the two parts")?;
+    let (pair, joints, _) = joints_between(s, parts, None, "a tack weld needs an edge or a face at the joint of the two parts")?;
     let length = size(s, "l")?;
     let placement = match s.tack_mode.as_str() {
         "count" => {
@@ -2588,10 +2745,27 @@ fn surfacing_layers(s: &WeldSettings) -> usize {
     }
 }
 
-fn edge(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<BuiltWeld> {
+/// An edge weld, and the start its From/To chose afresh.
+fn edge(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(BuiltWeld, Option<WeldPick>)> {
     let _span = solidcraft_profile::span("weld", "edge");
     let what = "an edge weld joins two plates standing face to face: pick an edge or a face of one at their flush ends";
-    let (pair, joints) = joints_between(s, parts, Some(JointKind::Flush), what)?;
+    let (pair, mut joints, order) = joints_between(s, parts, Some(JointKind::Flush), what)?;
+    // From/To on one joint: the joint cut to it (shortcut: one joint only, as an intermittent
+    // fillet's row; several joints round a corner build whole until From/To runs over corners)
+    let mut told = Vec::new();
+    let mut start = None;
+    if s.extent.is_some() {
+        match &mut joints[..] {
+            [joint] => {
+                if let Some(extent) = extent_on(s, parts, &order, joint.path)? {
+                    *joint = cut(joint, extent.span);
+                    told = extent.notices;
+                    start = extent.start;
+                }
+            }
+            _ => told.push(WeldNotice::ExtentNotShown),
+        }
+    }
     let face = match (s.face.as_str(), s.size.get("h")) {
         ("flat", _) => Some(EdgeFace::Flush),
         ("convex", Some(&height)) => Some(EdgeFace::Convex { height }),
@@ -2604,7 +2778,7 @@ fn edge(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<Built
     }
     // picks whose runs meet end to end are one weld that runs round the plates' corner; runs
     // that close a loop are a weld all around, with no ends
-    let mut built = BuiltWeld { bodies: Vec::new(), notices: Vec::new() };
+    let mut built = BuiltWeld { bodies: Vec::new(), notices: told };
     for (e, closed) in crate::weld_edge::edge_welds_joined(runs)? {
         built.bodies.push(e.body);
         built.notices.extend(e.notices.into_iter().map(WeldNotice::Edge));
@@ -2612,7 +2786,7 @@ fn edge(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<Built
             built.notices.push(WeldNotice::AllAround);
         }
     }
-    Ok(built)
+    Ok((built, start))
 }
 
 fn surfaced(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<BuiltWeld> {

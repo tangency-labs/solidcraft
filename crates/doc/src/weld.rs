@@ -167,6 +167,12 @@ pub struct WeldSettings {
     /// Left out of the file when none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stretch: Option<[f64; 2]>,
+    /// The part of its path the weld covers (From/To): where it starts, in millimetres from the
+    /// path's start (the end the saved `start` pick touches), and how long it is. Fillet, butt,
+    /// edge and seam welds on one straight run or one edge. None: the whole path. Left out of the
+    /// file when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extent: Option<[f64; 2]>,
 }
 impl Default for WeldSettings {
     fn default() -> Self {
@@ -213,6 +219,7 @@ impl Default for WeldSettings {
             filler: None,
             plain_texture: false,
             stretch: None,
+            extent: None,
         }
     }
 }
@@ -459,6 +466,9 @@ impl WeldSettings {
         }
         if self.stretch.is_some_and(|[a, b]| !(a.is_finite() && b.is_finite() && 0.0 <= a && a < b && b <= 1.0)) {
             return Err("a stretch is a start and an end, 0 <= start < end <= 1".into());
+        }
+        if self.extent.is_some_and(|[from, length]| !(from.is_finite() && (0.0..=MAX_DIMENSION_MM).contains(&from) && dimension(length))) {
+            return Err("a weld's From/To is a start of 0 or more and a positive length, finite".into());
         }
         if [self.density, self.overlap].into_iter().flatten().any(|v| !dimension(v)) {
             return Err("density and overlap must be finite and between 1e-6 and 100000".into());

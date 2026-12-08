@@ -681,6 +681,117 @@ fn intermittent_lengths_on_a_weld_that_builds_none_are_a_notice() {
     assert!(built.notices.contains(&WeldNotice::SpansNotShown), "butt: {:?}", built.notices);
 }
 
+/// The reach along `k` (0 x, 1 y, 2 z) of `bodies` together.
+fn reach_along(bodies: &[Body], k: usize) -> [f64; 2] {
+    bodies.iter().map(|b| b.exact_bounds().unwrap()).fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], b| {
+        let (min, max) = ([b.min.x, b.min.y, b.min.z], [b.max.x, b.max.y, b.max.z]);
+        [lo.min(min[k]), hi.max(max[k])]
+    })
+}
+
+fn near2(got: [f64; 2], want: [f64; 2]) -> bool {
+    (got[0] - want[0]).abs() < 1e-6 && (got[1] - want[1]).abs() < 1e-6
+}
+
+/// 6a: a fillet's From/To is one length from the end its saved start touches: 20 from 5 along the
+/// web's 40 foot (y -20 to 20) covers y -15 to 5 from the end at y = -20 and -5 to 15 from the end
+/// at y = 20, 20 of its triangle of 12.5 (legs 5). Running past the far end it stops there, with a
+/// notice; starting past it, it is refused.
+#[test]
+fn a_fillet_s_from_to_covers_its_stretch_from_the_saved_start() {
+    let [web, base] = web_on_base(false);
+    let parts = [("web", &web), ("base", &base)];
+    let settings = |end: f64, extent: [f64; 2]| {
+        let p = [0.0, end, 20.0];
+        let mut s = intermittent(&web, &base, ["web", "base"], WeldSpans { count: 2, length_mm: 10.0, pitch_mm: 25.0 }, false);
+        (s.spans, s.extent) = (None, Some(extent));
+        s.picks.insert("start".into(), vec![face("web", face_at(&web, [0.0, end.signum(), 0.0], p), p)]);
+        s
+    };
+    for (end, want) in [(-20.0, [-15.0, 5.0]), (20.0, [-5.0, 15.0])] {
+        let built = build_weld(&settings(end, [5.0, 20.0]), &parts).unwrap_or_else(|e| panic!("{e}"));
+        assert!(built.notices.is_empty(), "{:?}", built.notices);
+        let volume: f64 = built.bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum();
+        assert!((volume - 12.5 * 20.0).abs() < 1e-6, "from y = {end}: {volume}");
+        let got = reach_along(&built.bodies, 1);
+        assert!(near2(got, want), "from y = {end}: {got:?}, not {want:?}");
+    }
+    let past = build_weld(&settings(-20.0, [30.0, 20.0]), &parts).unwrap_or_else(|e| panic!("{e}"));
+    assert!(near2(reach_along(&past.bodies, 1), [10.0, 20.0]), "{:?}", reach_along(&past.bodies, 1));
+    assert!(
+        matches!(past.notices.as_slice(), [WeldNotice::Fillet(crate::weld_fillet::FilletNotice::RowPastJoint { built: 1, saved: 1, .. })]),
+        "{:?}",
+        past.notices
+    );
+    let beyond = build_weld(&settings(-20.0, [45.0, 5.0]), &parts).map(|_| ());
+    assert!(matches!(beyond, Err(WeldBuildRefusal::Fillet(crate::weld_fillet::FilletRefusal::Invalid(_)))), "{beyond:?}");
+}
+
+/// 6a: a butt weld's From/To cuts its bead, built whole, along the groove: 50 from 10 of a groove
+/// 120 long (z 0 to 120) keeps 50/120 of the bead, from z 10 to 60 or 60 to 110 by the end it
+/// starts from; the start is saved.
+#[test]
+fn a_butt_weld_s_from_to_cuts_its_bead_along_the_groove() {
+    let [left, right] = [block([-40.0, -8.0, 0.0], [-0.5, 0.0, 120.0]), block([0.5, -8.0, 0.0], [40.0, 0.0, 120.0])];
+    let parts = [("left", &left), ("right", &right)];
+    let (x, y) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let (lw, rw, lo, ro) = ([-0.5, -4.0, 60.0], [0.5, -4.0, 60.0], [-20.0, 0.0, 60.0], [20.0, 0.0, 60.0]);
+    let groove = vec![face("left", face_at(&left, x, lw), lw), face("right", face_at(&right, x, rw), rw)];
+    let area = vec![face("left", face_at(&left, y, lo), lo), face("right", face_at(&right, y, ro), ro)];
+    let mut s = saved("butt", &[("h", 1.0)], vec![("groove", groove), ("area", area)], |s| s.face = "flat".into());
+    let whole = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{e}"));
+    let volume = |bodies: &[Body]| -> f64 { bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum() };
+    s.extent = Some([10.0, 50.0]);
+    let cut = super::build_saving_start(&mut s, &parts).unwrap_or_else(|e| panic!("{e}"));
+    assert!(cut.notices.iter().all(|n| !matches!(n, WeldNotice::ExtentNotShown | WeldNotice::ExtentPastEnd { .. })), "{:?}", cut.notices);
+    assert!((volume(&cut.bodies) - volume(&whole.bodies) * 50.0 / 120.0).abs() < 1e-6, "{} of {}", volume(&cut.bodies), volume(&whole.bodies));
+    let got = reach_along(&cut.bodies, 2);
+    assert!(near2(got, [10.0, 60.0]) || near2(got, [60.0, 110.0]), "{got:?}");
+    // built again from the start it saved: the same stretch
+    let again = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{e}"));
+    assert!(near2(reach_along(&again.bodies, 2), got), "again: {:?}", reach_along(&again.bodies, 2));
+}
+
+/// 6a: an edge weld's From/To cuts its joint: 10 from 5 along two 3 mm sheets' 30 mm top edge
+/// (y 0 to 30) covers y 5 to 15 from the end at y = 0, 15 to 25 from the end at y = 30, whichever
+/// it saved as its start; built again, it keeps it.
+#[test]
+fn an_edge_weld_s_from_to_cuts_its_joint() {
+    let (a, b) = (block([0.0, 0.0, -15.0], [3.0, 30.0, 0.0]), block([3.0, 0.0, -15.0], [6.0, 30.0, 0.0]));
+    let parts = [("a", &a), ("b", &b)];
+    let (p, q) = ([1.5, 15.0, 0.0], [4.5, 15.0, 0.0]);
+    let area = vec![face("a", face_at(&a, UP, p), p), face("b", face_at(&b, UP, q), q)];
+    let mut s = saved("edge", &[("w", 6.0)], vec![("area", area)], |s| s.extent = Some([5.0, 10.0]));
+    let built = super::build_saving_start(&mut s, &parts).unwrap_or_else(|e| panic!("{e}"));
+    assert!(built.notices.iter().all(|n| !matches!(n, WeldNotice::ExtentNotShown | WeldNotice::ExtentPastEnd { .. })), "{:?}", built.notices);
+    let start = s.picks.get("start").and_then(|p| p.first()).and_then(|p| p.face).unwrap_or_else(|| panic!("no start saved: {:?}", s.picks));
+    let want = if start[1] < 15.0 { [5.0, 15.0] } else { [15.0, 25.0] };
+    let got = reach_along(&built.bodies, 1);
+    assert!(near2(got, want), "start {start:?}: {got:?}, not {want:?}");
+    let again = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{e}"));
+    assert!(near2(reach_along(&again.bodies, 1), want), "again: {:?}", reach_along(&again.bodies, 1));
+}
+
+/// 6a: a seam's From/To shortens its path from the first click: 10 from 5 along a stake weld
+/// clicked from y = -10 to 10 (20 long) starts 5 later and ends 5 sooner than the whole seam.
+#[test]
+fn a_seam_weld_s_from_to_shortens_its_path_from_its_first_click() {
+    let (skin, web) = (sheet(0.0, 1.0), block([-0.6, -15.0, -10.0], [0.6, 15.0, 0.0]));
+    let parts = [("skin", &skin), ("web", &web)];
+    let (start, end, bottom) = ([0.0, -10.0, 1.0], [0.0, 10.0, 1.0], [0.0, 0.0, -10.0]);
+    let top = face_at(&skin, UP, start);
+    let area = vec![face("web", face_at(&web, UP, bottom), bottom)];
+    let mut s = saved("seam", &[("w", 2.4)], vec![("line", vec![face("skin", top, start), face("skin", top, end)]), ("area", area)], |s| {
+        s.process = Some("52".into());
+    });
+    let whole = reach_along(&build_weld(&s, &parts).unwrap_or_else(|e| panic!("{e}")).bodies, 1);
+    s.extent = Some([5.0, 10.0]);
+    let built = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{e}"));
+    assert!(built.notices.iter().all(|n| !matches!(n, WeldNotice::ExtentNotShown | WeldNotice::ExtentPastEnd { .. })), "{:?}", built.notices);
+    let got = reach_along(&built.bodies, 1);
+    assert!(near2(got, [whole[0] + 5.0, whole[1] - 5.0]), "{got:?} of {whole:?}");
+}
+
 #[test]
 fn passes_asked_on_a_weld_that_shows_none_are_a_notice() {
     let [lower, upper] = sheets(false);

@@ -104,6 +104,12 @@ pub struct Row {
     pub count: u32,
     pub length: f64,
     pub pitch: f64,
+    /// Where the first length starts, in millimetres from the joint's start (a weld's From/To:
+    /// [`crate::weld::WeldSettings::extent`]); 0 for the joint's start.
+    pub offset: f64,
+    /// Where the lengths stop, in millimetres from the joint's start (the end of a weld's
+    /// From/To), cut there without a notice; None: the joint's end.
+    pub reach: Option<f64>,
 }
 
 /// What a fillet weld says while it builds.
@@ -301,22 +307,29 @@ pub(crate) fn row_spans(row: Row, length: f64, joint: usize, notices: &mut Vec<F
     if row.count == 0 || !positive(row.length) || !positive(row.pitch) || !positive(length) {
         return Err(FilletRefusal::Invalid("intermittent lengths need a count, a length and a pitch, finite and positive"));
     }
-    if row.pitch <= row.length {
+    if row.count > 1 && row.pitch <= row.length {
         return Err(FilletRefusal::Invalid("intermittent lengths whose pitch is no longer than they are leave no gap: weld the joint whole"));
+    }
+    if !(row.offset.is_finite() && row.offset >= 0.0) || row.reach.is_some_and(|r| !(r.is_finite() && r > row.offset)) {
+        return Err(FilletRefusal::Invalid("a weld's From/To needs a start of 0 or more and a positive length"));
     }
     // a length ending within a hair of the joint's end ends there
     let slack = length * 1e-9;
+    let stop = row.reach.map_or(length, |r| r.min(length));
     let mut spans = Vec::new();
     let mut cut = false;
     for i in 0..row.count {
-        let from = f64::from(i) * row.pitch;
-        if from >= length - slack {
-            cut = true;
+        let from = row.offset + f64::from(i) * row.pitch;
+        if from >= stop - slack {
+            cut |= stop >= length - slack;
             break;
         }
-        let to = from + row.length;
+        let to = (from + row.length).min(row.reach.unwrap_or(f64::INFINITY));
         cut |= to > length + slack;
         spans.push([from / length, to.min(length) / length]);
+    }
+    if spans.is_empty() {
+        return Err(FilletRefusal::Invalid("the weld starts past the end of its joint: give it a start inside the joint's length"));
     }
     if cut {
         notices.push(FilletNotice::RowPastJoint { joint, length, built: spans.len(), saved: row.count as usize });
