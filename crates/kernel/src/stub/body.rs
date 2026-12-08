@@ -26,7 +26,7 @@ use crate::{KernelError, Result};
 use solidcraft_kernel_api::continuity::{ContinuityReport, ContinuityTolerances, EdgePick};
 
 /// The stub's refusal of `what`: the operation's failure, in the stub's words.
-fn refused<T>(what: &str) -> Result<T> {
+pub(crate) fn refused<T>(what: &str) -> Result<T> {
     Err(KernelError::Failed(format!("{what}: {NO_KERNEL}")))
 }
 

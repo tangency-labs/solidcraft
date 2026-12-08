@@ -37,6 +37,9 @@ pub use solidcraft_kernel_solidcore::*;
 /// The stub build's bodies built face by face, as `solidcraft_kernel::assemble`.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::assemble;
+/// The stub build's weld beads, as `solidcraft_kernel::bead` as in the solidcore build.
+#[cfg(not(feature = "solidcore"))]
+pub use stub::bead;
 /// The stub build's bodies and the operations on them, under the names the solidcore build
 /// re-exports from its adapter, each refused.
 #[cfg(not(feature = "solidcore"))]

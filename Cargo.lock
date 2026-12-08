@@ -6205,6 +6205,7 @@ dependencies = [
  "solidcore",
  "solidcore-convert",
  "solidcore-record",
+ "solidcore-weld-values",
 ]
 
 [[package]]
@@ -6247,6 +6248,10 @@ dependencies = [
  "spade",
  "thiserror 2.0.21",
 ]
+
+[[package]]
+name = "solidcore-weld-values"
+version = "0.1.0"
 
 [[package]]
 name = "solidcraft"
@@ -6831,6 +6836,7 @@ dependencies = [
  "serde",
  "serde_json",
  "solidcore-record",
+ "solidcore-weld-values",
  "thiserror 2.0.21",
 ]
 
