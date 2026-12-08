@@ -4644,6 +4644,36 @@ fn plane_at_angle_from_one_sketch_line_applies_and_reopens_with_the_line() {
     assert!(again.iter().any(|(_, p)| p.to_string().contains(r#""curve":"hinge""#)), "OK keeps the line: {again:?}");
 }
 
+/// Plane at Angle started on a line selected in the open sketch (#17274) finishes the sketch and
+/// keeps the line, also when another sketch has a line with its id: curve ids repeat from one
+/// sketch to the next.
+#[test]
+fn plane_at_angle_takes_the_line_selected_in_the_open_sketch_when_another_has_its_id() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[30,0]],"ids":["hinge"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let open = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,20],[30,20]],"ids":["hinge"]})).unwrap();
+    // As a click in the open sketch selects it: without its sketch.
+    h.app.session.selection = vec![Sel::SketchCurve { id: "hinge".into(), sketch: None }];
+    h.app.start("construct.plane.at_angle");
+    h.frames(3);
+    assert_eq!(h.app.session.active_sketch, None, "the command finishes the sketch");
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[1].items.len(), 1, "the selected line is the axis: {:?}", d.inputs);
+    let commands = apply_commands(&h.app, d).unwrap();
+    assert_eq!(commands.first().map(|c| c.1["axis"].clone()), Some(json!({"sketch": open, "curve": "hinge"})));
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    h.frames(3);
+    let (_, _, pl) = solidcraft_engine::view::construction_planes(&h.app.session).into_iter().next().expect("the plane");
+    for x in [0., 30.] {
+        assert!((Vec3::new(x, 20., 0.) - pl.origin).dot(pl.normal()).abs() < 1e-6, "through the open sketch's line: {pl:?}");
+    }
+}
+
 /// Plane at Angle from one sketch line (#17274) has the handle and the angle box a picked plane
 /// gets (#17290): the handle turns the plane about the line, from where it stands square to the
 /// sketch at 0 degrees, the way the saved plane turns.
@@ -7027,6 +7057,35 @@ fn vertex_chamfer_asks_for_its_distance_before_cutting() {
 }
 
 /// #25827: a bare number typed in an inch design is inches in all three distances.
+/// #28148: a Vertex Chamfer in a component that has moved opens on the corner it cut, where
+/// the body is now, and OK keeps that corner. The corner is kept in the body's own frame; sent
+/// back as it is kept, it was read as a place in the design and another corner was cut.
+#[test]
+fn vertex_chamfer_in_a_moved_component_keeps_its_corner_through_an_edit() {
+    let mut app = app_with(json!([
+        {"command":"component.create","params":{"name":"Part","grounded":false}},
+        {"command":"solid.box","params":{"length":40,"width":30,"height":10,"body_name":"Block"}},
+        {"command":"occurrence.move","params":{"occurrence":"Part:1","translate":[40,0,0]}},
+        {"command":"solid.vertex_chamfer","params":{"vertices":[[80,30,10]],"distance":3,"name":"Corner"}}
+    ]));
+    let kept = |app: &crate::SolveApp| {
+        let feature = app.session.doc.find_feature("Corner").unwrap();
+        let solidcraft_engine::doc::FeatureKind::VertexChamfer { vertices, .. } = &feature.kind else { panic!("{:?}", feature.kind) };
+        vertices.iter().map(|p| p.0).collect::<Vec<_>>()
+    };
+    let (before, features) = (kept(&app), app.session.doc.features.len());
+    assert!(before[0].dist(Vec3::new(40.0, 30.0, 10.0)) < 1e-9, "kept in the body's frame: {before:?}");
+    let id = app.session.doc.find_feature("Corner").unwrap().id;
+    let d = crate::dialogs::for_feature(&app, id, None).unwrap();
+    let Some(Sel::Vertex { point, .. }) = d.inputs[0].items.first() else { panic!("{:?}", d.inputs[0].items) };
+    assert!(point.dist(Vec3::new(80.0, 30.0, 10.0)) < 1e-9, "shown where the body is: {point:?}");
+    for (command, params) in apply_commands(&app, &d).unwrap() {
+        app.session.execute(&command, &params).unwrap();
+    }
+    assert_eq!(app.session.doc.features.len(), features, "the edit adds no feature");
+    assert!(kept(&app)[0].dist(before[0]) < 1e-9, "the same corner: {:?}", kept(&app));
+}
+
 #[test]
 fn vertex_chamfer_distances_are_read_in_the_design_unit() {
     let mut h = crate::scenario::Harness::new();

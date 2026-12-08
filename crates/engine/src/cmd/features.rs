@@ -103,7 +103,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "all_bodies_touched?: bool (true with no targets: every body it touches, at each rebuild, hidden or not, without that default or the shown bodies as participants); ",
             "name?; ",
             "body_name?; ",
-            "thin?: true (Thin: a wall along sketch curves instead of the profiles) with curves?: [curve ids] (open chains and closed loops, joined where they meet end to end; default: every drawn curve of the sketch), thickness: expr, side?: center|inside|outside|two_sides (a closed loop's inside is the area it encloses, an open chain's the side it bends toward, a straight line's the left of its first curve as drawn; default center), thickness2?: expr (two_sides: the thickness outside); ",
+            "thin?: true (Thin: a wall along sketch curves instead of the profiles) with curves?: [curve ids] (open chains and closed loops, joined where they meet end to end; default: every drawn curve of the sketch), thickness: expr, side?: center|inside|outside|two_sides (a closed loop's inside is the area it encloses, an open chain's the side it bends toward, a straight line's the left of its first curve as drawn; default center), thickness2?: expr (two_sides: the thickness outside), whole_curves?: bool (default true: the wall's offsets of one spline or ellipse on one side are one face; false: a face per fitted piece, as thin extrudes saved before it keep); ",
             "corners are mitred, crossing walls are one",
         )),
     CommandSpec::new("solid.revolve", "Revolve", crate::checked!("solid.revolve", revolve)).begins_edit()
@@ -916,9 +916,9 @@ pub(super) fn stable_profiles(s: &Session, kind: &mut FeatureKind, exact: bool) 
                 // when a change makes a twin bounded by the same curves (#23291). Offset roles are
                 // renamed by their offset, so loops with them keep their curves alone.
                 if found.len() == count
-                    && let ProfileSel::Curves { sides, .. } = &mut selection
+                    && let ProfileSel::Curves { loops, sides } = &mut selection
                 {
-                    *sides = solidcraft_doc::picked_sides(ss, &found, &dynamic_loops);
+                    *sides = solidcraft_doc::picked_sides(ss, &found, loops, &dynamic_loops);
                 }
                 *sel = selection;
                 continue;
@@ -2100,7 +2100,11 @@ fn thin_param(s: &Session, p: &Value, sketch: u64, cmd: &str) -> Result<ThinWall
         (Some(_), _) => return Err(bad(cmd, "`thickness2` goes with `side: two_sides`")),
         (None, _) => {}
     }
-    let thin = ThinWall { curves, thickness, side, thickness2 };
+    let whole_curves = match p.get("whole_curves").filter(|v| !v.is_null()) {
+        None => true,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`whole_curves` must be true or false"))?,
+    };
+    let thin = ThinWall { curves, thickness, side, thickness2, whole_curves };
     // Refuse a wall that can't be built now, with the reason, rather than a failed feature.
     thin_regions(s, ss, &thin).map_err(|e| bad(cmd, e))?;
     Ok(thin)
@@ -2344,6 +2348,12 @@ fn revolve_body(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Bool(join)) => *join,
         Some(_) => return Err(bad(cmd, "`join_profile_arcs` must be a boolean")),
     };
+    // A Revolve asked to keep its arcs' pieces (as saved before arc joining) keeps its spans too.
+    let join_profile_curves = match p.get("join_profile_curves") {
+        None => join_profile_arcs,
+        Some(Value::Bool(join)) => *join,
+        Some(_) => return Err(bad(cmd, "`join_profile_curves` must be a boolean")),
+    };
     let operation = operation(p, cmd)?;
     let mut targets = face_join_targets(s, p, operation, &[sketch], cmd)?;
     let unnamed = targets.is_empty() && !all_bodies_touched(p, cmd)? && string_list(cmd, p, "participants")?.is_empty();
@@ -2376,6 +2386,7 @@ fn revolve_body(s: &mut Session, p: &Value) -> Result<Value> {
         symmetric,
         convention,
         join_profile_arcs,
+        join_profile_curves,
         to: to.map(FacePick),
     };
     add_feature(s, &p, kind)
@@ -7569,7 +7580,7 @@ pub(crate) fn loft_leave_form(v: &Value) -> std::result::Result<[Option<LoftEndL
 }
 
 /// A loft's `continuity` (#20545): one word for each end, the first section's first, `g0` to
-/// `g3` (`Construction::Bridge`); both `g0` without it. `null` is refused, as Surface Loft always
+/// `g3` in solidcore (`Construction::LoftEnds`); both `g0` without it. `null` is refused, as Surface Loft always
 /// refused it.
 pub(crate) fn loft_continuity_param(p: &Value, cmd: &str) -> Result<[solidcraft_kernel::Continuity; 2]> {
     use solidcraft_kernel::{Construction, Continuity};
@@ -7577,7 +7588,7 @@ pub(crate) fn loft_continuity_param(p: &Value, cmd: &str) -> Result<[solidcraft_
         None => Ok([Continuity::G0, Continuity::G0]),
         Some(v) => {
             let list = v.as_array().filter(|a| a.len() == 2).ok_or_else(|| bad(cmd, "`continuity` must be two words, one per end"))?;
-            let word = |x: Option<&Value>| crate::params::continuity(cmd, x, "a `continuity` entry", Construction::Bridge);
+            let word = |x: Option<&Value>| crate::params::continuity(cmd, x, "a `continuity` entry", Construction::LoftEnds);
             Ok([word(list.first())?, word(list.get(1))?])
         }
     }
@@ -8885,3 +8896,7 @@ mod fillet_connected_rounds_tests;
 #[cfg(test)]
 #[path = "offset_chain_tangent_tests.rs"]
 mod offset_chain_tangent_tests;
+
+#[cfg(test)]
+#[path = "stable_profiles_sides_tests.rs"]
+mod stable_profiles_sides_tests;

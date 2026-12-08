@@ -547,6 +547,28 @@ mod tests {
         assert!(arm_at(&h, end).dist(end) < 1e-9, "{:?}", arm_at(&h, end));
     }
 
+    /// A study step previewed through the control channel (`motion.play` with `preview`) is shown
+    /// as a drag's frame and changes nothing in the design. An exploded view shown afterwards
+    /// changes the moves the preview was shown over, without changing the design: the preview
+    /// ends with its frame, so the frame doesn't draw over the exploded parts.
+    #[test]
+    fn a_play_preview_ends_when_the_moves_it_was_shown_over_change() {
+        let (mut h, end, ..) = hinged_arm();
+        run(&mut h, "motion.study", json!({"name": "Swing", "steps": 10, "keys": [{"joint": "Hinge", "points": [[0, 0], [10, 90]]}]}));
+        run(&mut h, "explode.create", json!({"name": "Apart", "moves": [{"occurrence": "Arm", "translate": [0, 0, 20]}]}));
+        let (design, undo) = (h.app.session.doc.clone(), h.app.session.undo.len());
+        let r = h.call("engine.execute", json!({"command": "motion.play", "params": {"study": "Swing", "step": 10, "preview": true}}));
+        assert_eq!(r["ok"], true, "{r}");
+        h.frames(2);
+        assert!(std::sync::Arc::ptr_eq(&design, &h.app.session.doc) && h.app.session.undo.len() == undo, "a preview changes nothing");
+        assert!(h.app.session.play_preview.is_some() && !h.app.session.drag_moves().is_empty(), "the step is shown");
+        assert!(arm_at(&h, end).dist(end) < 1e-9, "the design keeps the arm where it was");
+        run(&mut h, "explode.show", json!({"view": "Apart"}));
+        h.frames(2);
+        assert!(std::sync::Arc::ptr_eq(&design, &h.app.session.doc), "showing the view changes the moves only");
+        assert!(h.app.session.play_preview.is_none() && h.app.session.drag_preview.is_none(), "the preview ends with the moves it was shown over");
+    }
+
     /// A drag that began on the canvas keeps turning the arm while the pointer is over a floating
     /// panel (the Bill of Materials), and the release there points the arm at the pointer (#25872).
     #[test]

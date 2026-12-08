@@ -49,6 +49,6 @@ pub fn cancelled() -> bool {
 }
 
 /// The error long work returns when its watch cancelled it.
-pub(crate) fn cancelled_error(what: &str) -> crate::KernelError {
+pub fn cancelled_error(what: &str) -> crate::KernelError {
     crate::KernelError::Failed(format!("{what} cancelled"))
 }

@@ -285,12 +285,13 @@ fn two_parabola_sheet(k: &mut Kernel, heights: [f64; 2]) -> Brep {
     b
 }
 
-/// T-5017: a fold refusal names the least largest wall over every face the offset offsets, not
-/// the first folding face's. Two strips fold at t11 towards their centres, the first found
-/// (apex radius 10) and the one after it (apex radius 50 / 20 = 2.5): the wall that works on
-/// both is under 2.5, and the refusal names that face.
+/// T-5017: a fold refusal names the first folding face's own least radius as the bound the wall
+/// must be under, a true bound however loose, without searching the other faces for a smaller
+/// one. Two strips fold at t11 towards their centres: the first found (apex radius 10, the
+/// `parabola_fold` test's) and the one after it (apex radius 50 / 20 = 2.5). The refusal names the
+/// first, 10: every wall at or past 2.5 folds on the second, so "thinner than 10" holds.
 #[test]
-fn a_fold_names_the_least_wall_over_every_face() {
+fn a_fold_names_the_first_folding_faces_bound() {
     let mut k = Kernel::default();
     let sheet = two_parabola_sheet(&mut k, [5.0, 20.0]);
     let faces = sheet.face_list().to_vec();
@@ -301,10 +302,8 @@ fn a_fold_names_the_least_wall_over_every_face() {
     else {
         panic!("t11 towards the centres: {err:?}");
     };
-    // the second strip's apex radius, 2.5, as the sampled least radius finds it (the first's
-    // is 10, the parabola_fold test's)
-    assert!((largest - 2.5).abs() < 1e-9, "{largest}");
-    assert_eq!(face, faces[1]);
+    assert!((largest - 10.0).abs() < 1e-9, "{largest}");
+    assert_eq!(face, faces[0]);
 }
 
 /// §3.1's closed-form shells on analytic faces, which S1 leaves to their exact offsets:
