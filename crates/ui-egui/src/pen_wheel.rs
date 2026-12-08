@@ -263,7 +263,10 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, at: Pos2, list: &[It
         ctx.input(|i| (i.pointer.button_released(egui::PointerButton::Secondary), i.pointer.button_pressed(egui::PointerButton::Primary)));
     Menu::record_open(ctx, id, area.response.rect, area.response.layer_id);
     let inner = !wheel.levels.is_empty();
-    let transition = hot.and_then(|k| wedges.get(k)).is_some_and(|item| item.enabled && (item.id == MORE || !item.children.is_empty()));
+    // With category rings off, the root More hands over to the full list, as before rings existed.
+    let rings = app.preferences.pen_wheel_categories;
+    let transition =
+        hot.and_then(|k| wedges.get(k)).is_some_and(|item| item.enabled && (!item.children.is_empty() || (item.id == MORE && rings)));
     let released_back = released && wheel.flick && wheel.anchor.is_some() && choice_offset.is_some();
     let step = if tapped && offset.is_none_or(|o| !o.is_finite() || o.length() > crate::ui_kit::RADIAL_RADIUS) {
         Step::Close
@@ -288,6 +291,11 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, at: Pos2, list: &[It
         }
         Step::Pick(k) => {
             let item = wedges.get(k).filter(|item| item.enabled).cloned()?;
+            if item.id == MORE && item.children.is_empty() && !rings {
+                // Keep menu ownership until the usual list draws on the next frame.
+                app.menu.wheel = None;
+                return None;
+            }
             if item.id == MORE || !item.children.is_empty() {
                 let rows = if item.children.is_empty() { categories(list) } else { item.children };
                 if let Some(wheel) = &mut app.menu.wheel {
@@ -407,6 +415,23 @@ mod tests {
         let picked = frame(&mut app, &ctx, &list, category - vec2(0.0, 80.0), true, false).unwrap();
         assert_eq!(picked.id, "ui.row0");
         assert!(app.menu.wheel.is_none());
+    }
+
+    #[test]
+    fn with_category_rings_off_more_hands_over_to_the_full_menu_on_release() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        let ctx = crate::fonts::test_context();
+        let list = rows(9);
+        app.preferences.pen_wheel_categories = false;
+        app.viewport.context_menu = Some(pos2(640.0, 360.0));
+        app.menu.wheel = Some(Wheel { flick: true, ..Default::default() });
+        // Holding over More no longer opens a ring; releasing there opens the usual list.
+        let more = pos2(560.0, 280.0);
+        assert!(frame(&mut app, &ctx, &list, more, false, false).is_none());
+        assert!(app.menu.wheel.as_ref().unwrap().levels.is_empty());
+        assert!(frame(&mut app, &ctx, &list, more, true, false).is_none());
+        assert!(app.menu.wheel.is_none());
+        assert_eq!(app.viewport.context_menu, Some(pos2(640.0, 360.0)));
     }
 
     #[test]

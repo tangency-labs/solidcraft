@@ -1,33 +1,49 @@
 {
   "en": {
+    "prefs.pen.wheel_categories": "Category rings",
+    "prefs.pen.wheel_categories_help": "More opens the menu's categories as rings around the pen. Off: More opens the full menu.",
     "prefs.pen.wheel_category": "Category: {name}",
     "prefs.pen.wheel_category_missing": "Category unavailable for this selection"
   },
   "ar": {
+    "prefs.pen.wheel_categories": "حلقات الفئات",
+    "prefs.pen.wheel_categories_help": "يفتح «المزيد» فئات القائمة كحلقات حول القلم. عند الإيقاف: يفتح «المزيد» القائمة الكاملة.",
     "prefs.pen.wheel_category": "الفئة: {name}",
     "prefs.pen.wheel_category_missing": "الفئة غير متاحة لهذا التحديد"
   },
   "de": {
+    "prefs.pen.wheel_categories": "Kategorieringe",
+    "prefs.pen.wheel_categories_help": "Mehr öffnet die Kategorien des Menüs als Ringe um den Stift. Aus: Mehr öffnet das vollständige Menü.",
     "prefs.pen.wheel_category": "Kategorie: {name}",
     "prefs.pen.wheel_category_missing": "Kategorie für diese Auswahl nicht verfügbar"
   },
   "he": {
+    "prefs.pen.wheel_categories": "טבעות קטגוריות",
+    "prefs.pen.wheel_categories_help": "האפשרות עוד פותחת את קטגוריות התפריט כטבעות סביב העט. כבוי: עוד פותחת את התפריט המלא.",
     "prefs.pen.wheel_category": "קטגוריה: {name}",
     "prefs.pen.wheel_category_missing": "הקטגוריה אינה זמינה לבחירה זו"
   },
   "ja": {
+    "prefs.pen.wheel_categories": "カテゴリリング",
+    "prefs.pen.wheel_categories_help": "「その他」でメニューのカテゴリをペンの周りのリングとして開きます。オフ: 「その他」でメニュー全体を開きます。",
     "prefs.pen.wheel_category": "カテゴリ: {name}",
     "prefs.pen.wheel_category_missing": "この選択ではカテゴリを利用できません"
   },
   "ko": {
+    "prefs.pen.wheel_categories": "범주 링",
+    "prefs.pen.wheel_categories_help": "더 보기를 누르면 메뉴의 범주가 펜 주위에 링으로 열립니다. 끄면 더 보기가 전체 메뉴를 엽니다.",
     "prefs.pen.wheel_category": "범주: {name}",
     "prefs.pen.wheel_category_missing": "이 선택 항목에서는 범주를 사용할 수 없습니다"
   },
   "vi": {
+    "prefs.pen.wheel_categories": "Vòng danh mục",
+    "prefs.pen.wheel_categories_help": "Thêm mở các danh mục của menu thành vòng quanh bút. Tắt: Thêm mở toàn bộ menu.",
     "prefs.pen.wheel_category": "Danh mục: {name}",
     "prefs.pen.wheel_category_missing": "Danh mục không khả dụng cho lựa chọn này"
   },
   "zh": {
+    "prefs.pen.wheel_categories": "类别环",
+    "prefs.pen.wheel_categories_help": "“更多”会将菜单类别以环形显示在笔周围。关闭时：“更多”打开完整菜单。",
     "prefs.pen.wheel_category": "类别：{name}",
     "prefs.pen.wheel_category_missing": "此选择下该类别不可用"
   }

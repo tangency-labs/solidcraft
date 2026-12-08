@@ -102,6 +102,8 @@ fn wheel(app: &mut SolveApp, ui: &mut egui::Ui) {
         )
     }));
     entries.extend(jobs.into_iter().filter(|(value, _)| value.starts_with("cmd:")));
+    let rings = setting::pen_wheel_categories(app, ui);
+    crate::scenario::publish_target("prefs:pen_wheel_categories", rings.rect);
     ui_kit::settings_form(ui, FORM_LABEL_WIDTH, |ui| {
         hint_under_controls(ui, tr!(app, "prefs.pen.wheel_hint"), "pen_wheel_hint");
         for position in 0..crate::pen_wheel::EDITABLE_SLOTS {

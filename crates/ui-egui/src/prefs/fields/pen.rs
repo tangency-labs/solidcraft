@@ -10,6 +10,8 @@ macro_rules! pen_preferences {
         $next! { $($rest),* ; $($fields)*
             /// A pen's right-click in the view opens the pen wheel (on) or the menu a mouse gets (off).
             pen_wheel: bool = true, PAGE_PEN;
+            /// More on the pen wheel opens the menu's categories as nested rings (on) or the full menu (off).
+            pen_wheel_categories: bool = true, PAGE_PEN => check_id_help("prefs.pen.wheel_categories", "prefs.pen.wheel_categories_help");
             /// Clockwise command overrides; all selection slots preserve the original wheel.
             pen_wheel_slots: [Option<String>; crate::pen_wheel::EDITABLE_SLOTS] = Default::default(), PAGE_PEN;
             /// Web app Pencil mode: pen taps toggle items and a pen double-tap takes the whole body or
