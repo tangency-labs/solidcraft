@@ -138,7 +138,7 @@ impl<Record: Borrow<Brep> + Clone, Owner: Copy + Eq> Scene<Record, Owner> {
         spend(work, count)?;
         let mut faces = Vec::new();
         faces.try_reserve_exact(count).map_err(|_| ProofError::Allocation)?;
-        append(&mut faces, 0, edited.borrow(), |native| owners[native].map_or(Target::Foreign, Target::Owned), work)?;
+        append(&mut faces, 0, edited.borrow(), |native| owners.get(native).copied().flatten().map_or(Target::Foreign, Target::Owned), work)?;
         for (index, record) in context.iter().enumerate() {
             append(&mut faces, index + 1, record.borrow(), |_| Target::Context, work)?;
         }
