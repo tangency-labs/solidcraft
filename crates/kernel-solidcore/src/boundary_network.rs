@@ -12,7 +12,6 @@
 //! general case: three or four sides, interior curves, 3D curves and edges.
 
 use solidcore_ops::eval_curve::ExactCurve;
-use solidcraft_math::det::DetMath;
 use solidcore_ops::network::{
     self as ops_net, Beside, BoundaryCurve as OpsCurve, CurveId, EdgePiece, Family, Fitted, NetworkSurfaceRefusal, SourceRefusal,
 };
@@ -857,6 +856,7 @@ mod tests {
     use crate::patch_region;
     use solidcore_ops::eval_surface::ExactSurface;
     use solidcore_record::{Loop2, Region2};
+    use solidcraft_math::det::DetMath;
 
     fn sketch(label: &str, plane: Plane, segs: Vec<Seg2>) -> BoundaryCurve<'static> {
         BoundaryCurve { label: label.into(), source: CurveSource::Sketch { plane, segs }, continuity: Continuity::G0, strength: 1.0 }

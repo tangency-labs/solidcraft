@@ -16,7 +16,6 @@
 use std::collections::BTreeSet;
 
 use solidcore_record::Vec3;
-use solidcraft_math::det::DetMath;
 
 use crate::body::Body;
 use crate::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History};
@@ -457,6 +456,7 @@ mod tests {
     use crate::{box_solid, fillet, measure};
     use solidcore_ops::eval_curve::ExactCurve;
     use solidcraft_geom::prelude::*;
+    use solidcraft_math::det::DetMath;
 
     /// The 20 mm box and the three edges at its corner (20, 0, 20): `a` along y, `b` along x,
     /// `c` up.

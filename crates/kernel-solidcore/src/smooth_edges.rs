@@ -393,6 +393,7 @@ mod tests {
     use super::*;
     use solidcore_record::brep::Surface;
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+    use solidcraft_math::det::DetMath;
 
     fn circle(radius: f64, count: usize) -> Loop2 {
         let step = std::f64::consts::TAU / count as f64;

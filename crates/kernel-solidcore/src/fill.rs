@@ -1188,6 +1188,7 @@ mod tests {
     use solidcore_record::brep::{self as b};
     use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
     use solidcraft_geom::prelude::*;
+    use solidcraft_math::det::DetMath;
 
     use crate::body::Body;
     use crate::boolean_record::tests::{Reach, checked};

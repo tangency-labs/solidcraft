@@ -514,6 +514,7 @@ mod linkage {
     use solidcraft_geom::linkage::surface_jet;
     use solidcraft_geom::prelude::*;
     use solidcraft_kernel_services::brep::form;
+    use solidcraft_math::det::DetMath;
 
     fn frame() -> Frame {
         Frame { origin: [1.0, -2.0, 0.5], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }

@@ -528,6 +528,7 @@ pub fn fillet_chord(body: &Body, edges: &[Vec3], chord: f64) -> Result<Body> {
 mod tests {
     use super::*;
     use crate::{box_solid, measure};
+    use solidcraft_math::det::DetMath;
 
     /// The number of edge uses of each face of `b`, and its vertex points.
     fn faces_and_vertices(b: &Body) -> (Vec<usize>, Vec<Vec3>) {
