@@ -8567,6 +8567,7 @@ fn remote_control_subscribe_pushes_changes_without_idle_revision_polling() {
 
 #[test]
 fn local_and_read_only_tools_skip_document_revision_polling() {
+    solidcraft_engine_app::install();
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -8655,6 +8656,7 @@ fn local_and_read_only_tools_skip_document_revision_polling() {
 
 #[test]
 fn custom_backend_subscribe_changes_and_closed_fallback_work_in_serve() {
+    solidcraft_engine_app::install();
     use std::io::{BufRead, Write};
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, mpsc};
