@@ -146,11 +146,6 @@ mod tests {
         let words = SurfaceEval::new(&bad).unwrap_err().to_string();
         assert_eq!(Solidcore.surface_at(&bad, [0.5, 0.5]), Err(QueryRefused(words)));
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
 
     #[test]
     fn the_query_is_solidcore_ops_query() {
