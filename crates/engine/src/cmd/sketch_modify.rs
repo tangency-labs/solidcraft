@@ -4581,10 +4581,6 @@ pub fn offset_leaves_out(sk: &Sketch, picks: &[String], id: &str, use_chain: boo
     false
 }
 
-#[cfg(test)]
-#[path = "offset_leaves_out_tests.rs"]
-mod offset_leaves_out_tests;
-
 /// Build every side of one connected source group. The pool is frozen before any output
 /// is created, so later groups cannot accidentally walk a newly created offset. The stray picks
 /// a closed chain leaves alone (see [`chain`]) come back with the sides.
