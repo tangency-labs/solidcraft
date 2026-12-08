@@ -447,7 +447,7 @@ fn version_identifies_the_headless_build_without_changing_the_design() {
     let before = (backend.session.revision, backend.session.undo.len(), backend.session.is_dirty());
     assert_eq!(
         version_reply(&mut backend, json!({})),
-        json!({"version": env!("CARGO_PKG_VERSION"), "commit": solidcraft_engine::io::SOURCE_COMMIT, "mode": "headless"})
+        json!({"version": env!("CARGO_PKG_VERSION"), "commit": solidcraft_engine::io::source_commit(), "mode": "headless"})
     );
     assert_eq!((backend.session.revision, backend.session.undo.len(), backend.session.is_dirty()), before);
     assert!(backend.call("ui.help", json!({"item": "about"})).is_err());

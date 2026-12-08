@@ -977,6 +977,10 @@ pub struct Dialog {
     /// open, as an edited feature's sketch does, so its profiles can be picked even when an
     /// earlier feature uses the sketch and hides it. Apply keeps it for the next feature.
     pub(crate) started_from_sketch: Option<u64>,
+    /// The sketch of the first profile picked in a new Extrude or Revolve (#27727). Unless its
+    /// eye hides it, it stays shown while this dialog is open: after Apply a feature uses the
+    /// sketch, and its other profiles are picked for the next one.
+    pub(crate) picked_from_sketch: Option<u64>,
     /// Sketch used by the last Invert Profiles action, even when it left no profiles selected.
     /// Dialog-only state: never passed as a feature/command parameter.
     profile_invert_sketch: Option<u64>,
@@ -1372,6 +1376,7 @@ impl Dialog {
             op_auto: Default::default(),
             anchor_hint: None,
             started_from_sketch: None,
+            picked_from_sketch: None,
             profile_invert_sketch: None,
             auto: None,
             auto_targets: AutoTargets::default(),
@@ -3390,7 +3395,9 @@ fn curve_edges(s: &Session, sel: &Sel) -> Vec<Sel> {
 /// How close two edge ends are to be one vertex (mm).
 const VERTEX_TOLERANCE: f64 = 1e-6;
 
-/// A picked face's edges but its seams and its smooth joins with a round, which leave nothing to fillet.
+/// A picked face's edges but its seams and its smooth joins with a round, which leave nothing to
+/// fillet. The Fillet dialog asks at every frame, so which edges are smooth is remembered with the
+/// body ([`solidcraft_engine::doc::ModelBody::smooth_edges`]).
 fn face_round_edges(b: &solidcraft_engine::doc::ModelBody, face: usize) -> Vec<usize> {
     let m = b.mesh();
     let edges: Vec<usize> = m
@@ -3398,10 +3405,9 @@ fn face_round_edges(b: &solidcraft_engine::doc::ModelBody, face: usize) -> Vec<u
         .into_iter()
         .filter(|&e| !m.seams.get(e).copied().unwrap_or(false) && m.edges.get(e).is_some())
         .collect();
-    let mids: Vec<Vec3> = edges.iter().map(|&e| polyline_mid(&m.edges[e])).collect();
-    match solidcraft_engine::kernel::smooth_picks(&b.body, &mids) {
-        Ok(smooth) => edges.into_iter().zip(smooth).filter(|(_, s)| !s).map(|(e, _)| e).collect(),
-        Err(_) => edges,
+    match b.smooth_edges(&edges, |e| m.edges.get(e).map(|p| polyline_mid(p)).unwrap_or_default()) {
+        Some(smooth) => edges.into_iter().zip(smooth).filter(|(_, s)| !s).map(|(e, _)| e).collect(),
+        None => edges,
     }
 }
 
@@ -3467,9 +3473,8 @@ pub(crate) fn fillet_corners(s: &Session, items: &[Sel]) -> Vec<Vec3> {
 
 /// The least setback the smooth-patch `corners` of a Fillet dialog's edges take with rounds of
 /// `radius`: the largest the kernel names at any of them ([`kernel::fillet_least_setback`]; a
-/// setback must be more than this). `None` where the kernel names none (a corner whose least
-/// SMLib decides). Kept per design revision, radius and corners: the kernel reads the bodies'
-/// faces, and the form asks every frame.
+/// setback must be more than this). `None` where the kernel names none. Kept per design
+/// revision, radius and corners: the kernel blends the corner, and the form asks every frame.
 pub(crate) fn fillet_least_setback(ctx: &egui::Context, s: &Session, items: &[Sel], corners: &[Vec3], radius: f64) -> Option<f64> {
     let mut bodies: Vec<String> = fillet_edge_ids(s, items).into_iter().map(|(b, _)| b).collect();
     bodies.dedup();
@@ -6426,8 +6431,9 @@ fn picked_side(app: &SolveApp, d: &Dialog, first: &Sel) -> Option<usize> {
 /// Discard an editor whose target was removed, before its preview can draw again. Show the sketch
 /// of the Extrude, Revolve, sheet metal base, contour flange or tab, or Hole at sketch
 /// points the open dialog edits, or the sketch an Extrude or Revolve ended on its way to opening
-/// (#14128), and only while it is open: whichever way the dialog closed (OK, Cancel, another
-/// tool, another design), the sketch returns to its own visibility.
+/// (#14128) or took its first profile from (#27727), and only while it is open: whichever way
+/// the dialog closed (OK, Cancel, another tool, another design), the sketch returns to its own
+/// visibility.
 pub(crate) fn sync_feature_edit(app: &mut SolveApp) {
     if app.dialog.as_ref().and_then(|d| d.editing).is_some_and(|(id, _)| app.session.doc.feature(id).is_none()) {
         // Undo or deletion already chose the current document and history. Cancel's rollback
@@ -6455,8 +6461,23 @@ pub(crate) fn sync_feature_edit(app: &mut SolveApp) {
         | FeatureKind::Hole { points: Some(solidcraft_engine::doc::SketchPoints { sketch, single: false, .. }), .. } => Some(**sketch),
         _ => None,
     });
+    // A new Extrude or Revolve remembers the sketch of the first profile picked in it (#27727).
+    if let Some(d) = app
+        .dialog
+        .as_mut()
+        .filter(|d| d.editing.is_none() && d.picked_from_sketch.is_none() && matches!(d.kind, Kind::Extrude { .. } | Kind::Revolve { .. }))
+    {
+        d.picked_from_sketch =
+            d.inputs.first().and_then(|i| i.items.iter().find_map(|x| if let Sel::Profile { sketch, .. } = x { Some(*sketch) } else { None }));
+    }
     let started_from = app.dialog.as_ref().and_then(|d| d.started_from_sketch).filter(|&id| app.session.doc.feature(id).is_some());
-    app.session.feature_edit_sketch = edited.or(started_from);
+    // The eye still hides a sketch the dialog only picked from.
+    let picked_from = app
+        .dialog
+        .as_ref()
+        .and_then(|d| d.picked_from_sketch)
+        .filter(|id| app.session.doc.feature(*id).is_some() && !app.session.visibility.hidden_sketches.contains(id));
+    app.session.feature_edit_sketch = edited.or(started_from).or(picked_from);
 }
 
 /// Where the Configurations card's dragged width and body height are kept.
@@ -12085,7 +12106,20 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             }
             d
         }
-        FeatureKind::Revolve { sketch, profiles, axis, angle, operation, angle2, symmetric, convention, join_profile_arcs, to, .. } => {
+        FeatureKind::Revolve {
+            sketch,
+            profiles,
+            axis,
+            angle,
+            operation,
+            angle2,
+            symmetric,
+            convention,
+            join_profile_arcs,
+            join_profile_curves,
+            to,
+            ..
+        } => {
             let mut d = start("solid.revolve")?;
             let frame = feature_frame(s, f.component);
             let stored_axis = match axis {
@@ -12097,6 +12131,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             d.kind = Kind::Revolve { angle: shown_expr(angle, ValueKind::Angle), operation: op_index(operation), axis: stored_axis };
             d.extra.insert("convention".into(), json!(convention));
             d.extra.insert("join_profile_arcs".into(), json!(join_profile_arcs));
+            d.extra.insert("join_profile_curves".into(), json!(join_profile_curves));
             if let Some(a2) = angle2 {
                 d.extra.insert("angle2".into(), json!(a2));
             }
@@ -12302,7 +12337,26 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             d.kind = Kind::simple_restore(&f.kind)?;
             if let Some(inp) = d.inputs.first_mut() {
                 let body = body.as_ref().map(ToString::to_string).unwrap_or_default();
-                inp.items = vertices.iter().map(|p| Sel::Vertex { body: body.clone(), point: p.0 }).collect();
+                // The corners are kept in the body's own frame; the window shows and sends them
+                // where the body is placed (a moved component), as the edge and face picks are.
+                // A corner kept without its body's name is on the body with a corner there, as
+                // `edge_sel_on` finds an edge's.
+                let st = crate::open_meshing::session_world(s);
+                let frames = stored_frames(s);
+                let world = |p: Vec3| {
+                    let near = |b: &solidcraft_engine::doc::ModelBody| {
+                        let q = stored_on(&frames, &b.name, p);
+                        let d = b.mesh().edges.iter().flatten().map(|v| v.dist(q)).fold(f64::INFINITY, f64::min);
+                        (d, q)
+                    };
+                    st.bodies
+                        .iter()
+                        .filter(|b| body.is_empty() || b.name == body || b.definition_name() == body)
+                        .map(near)
+                        .min_by(|a, b| a.0.total_cmp(&b.0))
+                        .map_or(p, |(_, q)| q)
+                };
+                inp.items = vertices.iter().map(|p| Sel::Vertex { body: body.clone(), point: world(p.0) }).collect();
             }
             d
         }
@@ -13433,7 +13487,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             }
             d
         }
-        FeatureKind::Rib { sketch, curves, thickness, depth, flip, web, normal, extend } => {
+        FeatureKind::Rib { sketch, curves, thickness, depth, flip, web, normal, extend, .. } => {
             let mut d = start(if *web { "solid.web" } else { "solid.rib" })?;
             d.kind = Kind::Rib {
                 web: *web,

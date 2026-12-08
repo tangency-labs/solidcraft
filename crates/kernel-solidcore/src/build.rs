@@ -242,6 +242,22 @@ pub fn revolve_whole_sides(
     revolve_regions(plane, regions, axis_origin, axis_dir, angle, RevolveProfile::JoinFreeForm(one_curve))
 }
 
+/// [`revolve_joining_arcs`] and [`revolve_whole_sides`] at once: contiguous pieces of one circle joined, and each
+/// run of free-form segments that `one_curve` says are pieces of one curve (a spline's spans) turned as that curve
+/// into one face. For the Revolve feature, whose faces must not multiply with the spans of its splines (#27291), as
+/// the Extrude feature's walls do not (#11687).
+pub fn revolve_joining_arcs_and_curves(
+    plane: &Plane,
+    regions: &[Region2],
+    axis_origin: Vec2,
+    axis_dir: Vec2,
+    angle: f64,
+    one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
+) -> Result<Vec<Body>> {
+    let _span = solidcraft_profile::span("kernel", "revolve_joining_arcs_and_curves");
+    revolve_regions(plane, regions, axis_origin, axis_dir, angle, RevolveProfile::JoinArcsAndFreeForm(one_curve))
+}
+
 /// How near the axis (mm) a profile corner between two lines goes onto it when revolved. A sketch
 /// leaves a corner 0.00001 mm off the axis line when no constraint holds it there. Revolved, that
 /// corner made a cone face too thin to see, which broke STEP files and booleans (#17528). One
@@ -252,6 +268,7 @@ enum RevolveProfile<'a> {
     AsDrawn,
     JoinArcs,
     JoinFreeForm(&'a dyn Fn(&Seg2, &Seg2) -> bool),
+    JoinArcsAndFreeForm(&'a dyn Fn(&Seg2, &Seg2) -> bool),
 }
 
 /// Each region revolved through SMLib ([`crate::smlib_sweeps::revolve`]).
@@ -263,7 +280,7 @@ fn revolve_regions(
     angle: f64,
     profile: RevolveProfile<'_>,
 ) -> Result<Vec<Body>> {
-    let join_arcs = matches!(profile, RevolveProfile::JoinArcs);
+    let join_arcs = matches!(profile, RevolveProfile::JoinArcs | RevolveProfile::JoinArcsAndFreeForm(_));
     revolved(plane, regions, axis_origin, axis_dir, angle, profile, |x| {
         crate::smlib_sweeps::revolve(plane, &x.pieces, x.origin, x.axis, x.angle, join_arcs)
     })
@@ -373,7 +390,7 @@ fn revolved<T>(
         let c = plane.to_world(far.1);
         let radial = (c - o) - axis * (c - o).dot(axis);
         let angle = if axis.cross(radial).dot(plane.normal()) < 0.0 { -angle } else { angle };
-        let RevolveProfile::JoinFreeForm(one_curve) = profile else {
+        let (RevolveProfile::JoinFreeForm(one_curve) | RevolveProfile::JoinArcsAndFreeForm(one_curve)) = profile else {
             let pieces = crate::smlib_sweeps::pieces(given.oriented().loops());
             out.push(each(RevolutionPlan { pieces, origin: o, axis, angle })?);
             continue;

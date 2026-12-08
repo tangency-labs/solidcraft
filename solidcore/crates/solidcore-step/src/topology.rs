@@ -54,7 +54,7 @@ use solidcore_ops::pcurve::Trims;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self, Brep, Curve as BCurve, Frame, Natural, Surface as BSurface, Vertex};
 
-use crate::geom::{BSplineCurve, BSplineSurface, Curve, P3, Placement, Transform, dot, scale, sub};
+use crate::geom::{BSplineCurve, BSplineSurface, Curve, P3, Placement, Transform, cross, dot, norm, scale, sub};
 use crate::p21::{Entity, Exchange, Param};
 use crate::read::{R, Reader};
 use crate::units;
@@ -375,8 +375,8 @@ pub fn tolerance(context: &units::Context) -> f64 {
 const FEATURE_MARGIN: f64 = 0.25;
 
 /// The tolerance a solid read at `stated` should have been read at instead, when it has
-/// features the stated one cannot tell apart: [`FEATURE_MARGIN`] of the shortest distance
-/// between the two vertices of an edge. `None` when `stated` already resolves every edge.
+/// features the stated one cannot tell apart: [`FEATURE_MARGIN`] of its smallest feature
+/// ([`smallest_feature`]). `None` when `stated` already resolves every one.
 ///
 /// A file's uncertainty is one number for everything in it, and exporters write a round one
 /// (Fusion: 0.01 mm) beside geometry far finer (edges of 0.2 to 10 um in the same file). Taken
@@ -386,26 +386,36 @@ const FEATURE_MARGIN: f64 = 0.25;
 /// An edge needs twice the stated tolerance, not once: each of its two vertices carries it,
 /// and on a shorter edge their tolerance balls overlap. A union that merges one of them with a
 /// vertex of the other operand then reaches the other one and refuses (#3212: a 0.01 mm round,
-/// edges of 0.0141 mm, in a file stating 0.01 mm).
+/// edges of 0.0141 mm, in a file stating 0.01 mm). A strip between two circles is held to the
+/// same rule by its width at its widest ([`narrowest_strip`]): under twice the stated tolerance
+/// there, each of its two sides lies within the other's tolerance tube from end to end.
 fn feature_tolerance(brep: &Brep, stated: f64) -> Option<f64> {
-    let shortest = shortest_edge(brep);
-    // An edge of twice the stated tolerance or longer keeps its vertices' balls apart; the
-    // slack keeps an edge of exactly twice it there when its length rounds just below.
-    if shortest >= 2.0 * stated * (1.0 - 1e-9) {
+    let (smallest, _) = smallest_feature(brep);
+    // An edge of twice the stated tolerance or longer keeps its vertices' balls apart, and a strip
+    // that wide at its widest keeps its sides' tubes apart there; the slack keeps a feature of
+    // exactly twice it there when its size rounds just below.
+    if smallest >= 2.0 * stated * (1.0 - 1e-9) {
         return None;
     }
-    let fine = (FEATURE_MARGIN * shortest).max(MIN_TOLERANCE);
+    let fine = (FEATURE_MARGIN * smallest).max(MIN_TOLERANCE);
     (fine < stated).then_some(fine)
 }
 
-/// Whether a solid read at a finer tolerance than its file states still tells its shortest
-/// edge apart: no edge's own tolerance may reach that edge's length. An edge that lies off its
+/// A solid's smallest feature, and what it is for its notes: its shortest edge
+/// ([`shortest_edge`]) or its narrowest strip ([`narrowest_strip`]), whichever is smaller.
+fn smallest_feature(brep: &Brep) -> (f64, &'static str) {
+    let (shortest, narrowest) = (shortest_edge(brep), narrowest_strip(brep));
+    if narrowest < shortest { (narrowest, "faces as narrow as") } else { (shortest, "edges as short as") }
+}
+
+/// Whether a solid read at a finer tolerance than its file states still tells its smallest
+/// feature apart: no edge's own tolerance may reach that feature's size. An edge that lies off its
 /// faces' surfaces carries its gap as its tolerance, whatever the solid was read at; a gap as
-/// long as the shortest edge makes the finer read no finer where it matters, and its tolerances
+/// large as the smallest feature makes the finer read no finer where it matters, and its tolerances
 /// mixed four orders of magnitude apart (1.6e-6 mm beside 2.6e-4 mm on one face of an Inventor
 /// plate) leave the next boolean on that face with coincident edges (issue #18848).
-fn fine_read_holds(fine: &Brep, shortest: f64) -> bool {
-    fine.edges.iter().all(|e| e.tolerance < shortest)
+fn fine_read_holds(fine: &Brep, smallest: f64) -> bool {
+    fine.edges.iter().all(|e| e.tolerance < smallest)
 }
 
 /// Whether a solid read as its file states takes in every edge's gap: no edge there is held
@@ -433,6 +443,57 @@ fn shortest_edge(brep: &Brep) -> f64 {
         }
     }
     shortest
+}
+
+/// The narrowest strip any face has between two circle edges, measured at its widest: the
+/// smallest bound below over every pair of uses in a row of one loop, each on a circle, that leave
+/// the vertex between them within 90 degrees of each other, so that the loop turns back there and
+/// the two arcs run side by side (#25974: a plane face of a Fusion part between two coplanar
+/// circles of radius 17.65 mm whose centres are 1.07 um apart). Infinite when no loop has such a
+/// pair: two circles whose arcs lie in different loops (an annulus) or are joined by other edges
+/// are not measured. Two circles are nowhere further apart than
+/// `|c1 - c2| + |r1 - r2| + r * |n1 - n2|` (centres, radii, unit normals, `r` the larger radius,
+/// `n2` turned to the side of `n1`): a point of one circle at angle t lies that far at most from
+/// the other's point at t, its frame turned by the least rotation taking `n1` to `n2`, which
+/// moves no unit vector further than `|n1 - n2|`. For coplanar circles the bound is their exact
+/// distance, reached on the line through both centres. One circle written twice is no strip.
+fn narrowest_strip(brep: &Brep) -> f64 {
+    let circle = |u: &brep::OrientedEdge| match brep.edges.get(u.edge as usize) {
+        Some(e @ brep::Edge { curve: BCurve::Circle { frame, radius }, .. }) if e.vertices[0] != e.vertices[1] => Some((e, frame, *radius)),
+        _ => None,
+    };
+    let mut narrowest = f64::INFINITY;
+    for f in &brep.faces {
+        for l in &f.loops {
+            let brep::Loop::Edges { edges: uses } = l else { continue };
+            // Each use with the one after it, the last with the first.
+            for (a, b) in uses.iter().zip(uses.iter().cycle().skip(1)) {
+                let (Some((ea, fa, ra)), Some((eb, fb, rb))) = (circle(a), circle(b)) else { continue };
+                // The vertex between them: where `a` ends and `b` starts.
+                let at = if b.forward { eb.vertices[0] } else { eb.vertices[1] };
+                let Some(v) = brep.vertices.get(at as usize) else { continue };
+                if at != (if a.forward { ea.vertices[1] } else { ea.vertices[0] }) {
+                    continue;
+                }
+                // The way an arc leaves that vertex: a circle's parameter runs counter-clockwise
+                // about its normal, and an edge starts at its interval's min.
+                let leaving = |e: &brep::Edge, frame: &Frame| {
+                    let tangent = cross(cross(frame.x_axis, frame.y_axis), sub(v.point, frame.origin));
+                    if e.vertices[0] == at { tangent } else { scale(tangent, -1.0) }
+                };
+                if dot(leaving(ea, fa), leaving(eb, fb)) <= 0.0 {
+                    continue;
+                }
+                let (na, nb) = (cross(fa.x_axis, fa.y_axis), cross(fb.x_axis, fb.y_axis));
+                let turn = norm(sub(na, nb)).min(norm(sub(na, scale(nb, -1.0))));
+                let apart = norm(sub(fa.origin, fb.origin)) + (ra - rb).abs() + ra.max(rb) * turn;
+                if apart > 0.0 && apart < narrowest {
+                    narrowest = apart;
+                }
+            }
+        }
+    }
+    narrowest
 }
 
 /// Whether `brep` already has an edge whose true 3D curve lies off one of its adjacent faces'
@@ -482,17 +543,17 @@ fn read_with<'a>(
     let before = *budget;
     let first = read_at(ex, reader, item, stated, stated, budget, trims, left_out, sheets, edge_partners)?;
     let Some(fine) = feature_tolerance(&first.brep, stated) else { return Ok(first) };
-    let shortest = shortest_edge(&first.brep);
+    let (smallest, what) = smallest_feature(&first.brep);
     // If an edge's true 3D curve already lies off one of its adjacent faces' surfaces by at least
-    // `shortest` (measured directly via 3D surface projection, independent of pcurve fitting
-    // error), no finer pcurve tolerance can reduce its gap below `shortest`, so `fine_read_holds`
+    // `smallest` (measured directly via 3D surface projection, independent of pcurve fitting
+    // error), no finer pcurve tolerance can reduce its gap below `smallest`, so `fine_read_holds`
     // is guaranteed to fail. That decides for the stated read only where it takes in every gap.
     if stated_read_takes_in_every_gap(&first.brep, stated)
-        && let Some((widest, intrinsic_gap)) = unfixable_edge_gap(&first.brep, shortest)
+        && let Some((widest, intrinsic_gap)) = unfixable_edge_gap(&first.brep, smallest)
     {
         let mut solid = first;
         solid.notes.push(format!(
-            "the file states a tolerance of {stated} mm, but the part has edges as short as {shortest:.3e} mm; skipping the finer read at {fine:.3e} mm because an edge lies {intrinsic_gap:.3e} mm off its face (stated-read edge tolerance {widest:.3e} mm, at least its shortest edge), so it is read as stated"
+            "the file states a tolerance of {stated} mm, but the part has {what} {smallest:.3e} mm; skipping the finer read at {fine:.3e} mm because an edge lies {intrinsic_gap:.3e} mm off its face (stated-read edge tolerance {widest:.3e} mm, at least its smallest feature), so it is read as stated"
         ));
         return Ok(solid);
     }
@@ -501,20 +562,17 @@ fn read_with<'a>(
     *budget = before;
     match read_at(ex, reader, item, fine, stated, budget, trims, left_out, sheets, edge_partners) {
         // Its edges' own gaps undo the finer read: as the file states it, with a note why.
-        Ok(solid) if !fine_read_holds(&solid.brep, shortest) && stated_read_takes_in_every_gap(&first.brep, stated) => {
+        Ok(solid) if !fine_read_holds(&solid.brep, smallest) && stated_read_takes_in_every_gap(&first.brep, stated) => {
             *budget = after;
             let widest = solid.brep.edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
             let mut solid = first;
             solid.notes.push(format!(
-                "the file states a tolerance of {stated} mm, but the part has edges as short as {shortest:.3e} mm; read at {fine:.3e} mm, edges off their faces keep gaps up to {widest:.3e} mm, at least its shortest edge, so it is read as stated"
+                "the file states a tolerance of {stated} mm, but the part has {what} {smallest:.3e} mm; read at {fine:.3e} mm, edges off their faces keep gaps up to {widest:.3e} mm, at least its smallest feature, so it is read as stated"
             ));
             Ok(solid)
         }
         Ok(mut solid) => {
-            solid.notes.push(format!(
-                "the file states a tolerance of {stated} mm, but the part has edges as short as {:.3e} mm: read at {fine:.3e} mm",
-                fine / FEATURE_MARGIN
-            ));
+            solid.notes.push(format!("the file states a tolerance of {stated} mm, but the part has {what} {smallest:.3e} mm: read at {fine:.3e} mm"));
             Ok(solid)
         }
         Err(why) if solidcore_ops::cancel::is_cancelled() => Err(why),
@@ -523,8 +581,7 @@ fn read_with<'a>(
             *budget = after;
             let mut solid = first;
             solid.notes.push(format!(
-                "the file states a tolerance of {stated} mm, but the part has edges as short as {:.3e} mm: reading it at {fine:.3e} mm failed ({why}), so it is read as stated",
-                fine / FEATURE_MARGIN
+                "the file states a tolerance of {stated} mm, but the part has {what} {smallest:.3e} mm: reading it at {fine:.3e} mm failed ({why}), so it is read as stated"
             ));
             Ok(solid)
         }

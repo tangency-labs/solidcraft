@@ -259,6 +259,7 @@ impl Modelling for Occt {
             RevolveSides::AsDrawn => (None, false),
             RevolveSides::JoinFreeForm(f) => (Some(f), false),
             RevolveSides::JoinArcs => (None, true),
+            RevolveSides::JoinArcsAndFreeForm(f) => (Some(f), true),
         };
         let plans = crate::build::revolution_plans_of(plane, regions, axis.origin, axis.dir, angle, one_curve).map_err(refused)?;
         plans
