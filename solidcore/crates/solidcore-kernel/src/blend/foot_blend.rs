@@ -83,7 +83,7 @@ use crate::surface::surface::Surface;
 use crate::sweep::section_blend::Motion;
 use crate::topology::edge;
 use crate::topology::edgeuse::p1 as eu1;
-use crate::topology::{Brep, EdgeId, FaceId};
+use crate::topology::{Brep, EdgeId, FaceId, LoopId};
 
 const OP: &str = "blend::foot_blend";
 const OP_RECERTIFY: &str = "blend::foot_blend::FootBlendDefinition::recertify";
@@ -2279,6 +2279,15 @@ impl FootBlend {
             let periods = periods_of(k, &side.surface, &domain)?;
             frames.push((domain, periods));
         }
+        // each side's face's holes (#24180 W19 item 2): a toe over one is on the face
+        let mut holes: [Vec<LoopId>; 2] = [Vec::new(), Vec::new()];
+        for (i, side) in self.sides.iter().enumerate() {
+            if let (Some(face), Some(target), Some(slot)) =
+                (side.face, targets.get(i), holes.get_mut(i))
+            {
+                *slot = hole_loops(k, target, face)?;
+            }
+        }
         // the faces each side's toe may run on onto past a split of its face, found the first
         // time a toe of that side is off its face ([`FootBlend::onward`])
         let onward: std::cell::RefCell<[Option<Vec<FaceId>>; 2]> =
@@ -2293,7 +2302,8 @@ impl FootBlend {
             let (Some((domain, periods)), Some(target)) = (frames.get(i), targets.get(i)) else {
                 return Ok(true);
             };
-            if face_holds(k, target, face, wrapped(domain, *periods, uv))? {
+            let ignored = holes.get(i).map_or(&[][..], Vec::as_slice);
+            if face_holds_except(k, target, face, wrapped(domain, *periods, uv), ignored)? {
                 return Ok(true);
             }
             let mut slots = onward.borrow_mut();
@@ -2359,7 +2369,7 @@ impl FootBlend {
                 let (Some(face), Some(target)) = (side.face, targets.get(i)) else {
                     continue;
                 };
-                match self.strip_off_face(k, i, target, face, legs, within)? {
+                match self.strip_off_face(k, i, target, face, legs, within, &Rims::NotHoles)? {
                     Strip::Held => {}
                     Strip::Off(at) => {
                         off = Some((i, at));
@@ -2434,6 +2444,7 @@ impl FootBlend {
                             at
                         },
                         within,
+                        &Rims::NotHoles,
                     )? {
                         Strip::Held => Ok(Ok(true)),
                         Strip::Off(_) => Ok(Ok(false)),
@@ -2863,6 +2874,16 @@ impl StripRoots {
     }
 }
 
+/// Which loops of a support's face [`FootBlend::strip_off_faces`] proves the strip clear of.
+enum Rims {
+    /// Every loop but the face's holes ([`hole_loops`]): the bead is built over a hole under its
+    /// toe (#24180 W19 item 2).
+    NotHoles,
+    /// These holes only: whether a toe's strip lies over one ([`FootBlend::strips_over_holes`]).
+    #[allow(dead_code)]
+    HolesOnly(Vec<LoopId>),
+}
+
 /// What [`FootBlend::strip_off_face`] proved of a support's strip.
 enum Strip {
     /// On the face over the weld's spans.
@@ -2926,10 +2947,11 @@ impl FootBlend {
         face: FaceId,
         legs: [f64; 2],
         within: &[[f64; 2]],
+        rims: &Rims,
     ) -> Result<Strip> {
         // a split's edge in the strip leaves it off the face or, where the proof stops at it,
         // unproved: either way it is tried again over the faces that continue the face
-        let alone = self.strip_off_faces(k, i, target, face, &[], legs, within)?;
+        let alone = self.strip_off_faces(k, i, target, face, &[], legs, within, rims)?;
         if matches!(alone, Strip::Held) {
             return Ok(alone);
         }
@@ -2937,7 +2959,7 @@ impl FootBlend {
         if onward.is_empty() {
             return Ok(alone);
         }
-        self.strip_off_faces(k, i, target, face, &onward, legs, within)
+        self.strip_off_faces(k, i, target, face, &onward, legs, within, rims)
     }
 
     /// Whether the strip of support `i` at the leg `z`, from the root to the toe over the
@@ -2998,6 +3020,7 @@ impl FootBlend {
         onward: &[FaceId],
         legs: [f64; 2],
         within: &[[f64; 2]],
+        rims: &Rims,
     ) -> Result<Strip> {
         use crate::blend::fillet_section::certificate::{
             curve_derivs_over, curve_derivs_over_about, NurbsCurve,
@@ -3011,6 +3034,12 @@ impl FootBlend {
             ));
         };
         let eta = strip_margin(z);
+        // the face's holes (#24180 W19 item 2): left out of the boundary proved, unless only
+        // they are proved
+        let face_holes = match rims {
+            Rims::NotHoles => hole_loops(k, target, face)?,
+            Rims::HolesOnly(_) => Vec::new(),
+        };
         let (lo, hi) = (self.interval.min(), self.interval.max());
         let domain = side.surface.natural_uv_domain_with_nurb(k)?;
         let periods = periods_of(k, &side.surface, &domain)?;
@@ -3026,7 +3055,12 @@ impl FootBlend {
             match self.foot(k, i, root, tangent, 0.5 * z, None)? {
                 Ok((p, uv, r)) => {
                     let uv = wrapped(&domain, periods, uv);
-                    if !face_holds(k, target, face, uv)? && !held_on_any(k, target, onward, p)? {
+                    // over the holes' rims only, the strip's own point decides nothing
+                    let only_holes = matches!(rims, Rims::HolesOnly(_));
+                    if !only_holes
+                        && !face_holds_except(k, target, face, uv, &face_holes)?
+                        && !held_on_any(k, target, onward, p)?
+                    {
                         return Ok(Strip::Off(p));
                     }
                     root_uv = root_uv.or(Some(r));
@@ -3105,7 +3139,17 @@ impl FootBlend {
         let mut face_tolerance = crate::topology::face::p2::tolerance(target, face)?;
         for f in std::iter::once(face).chain(onward.iter().copied()) {
             face_tolerance = face_tolerance.max(crate::topology::face::p2::tolerance(target, f)?);
+            let left_out = match rims {
+                Rims::NotHoles if f == face => face_holes.clone(),
+                Rims::NotHoles => hole_loops(k, target, f)?,
+                Rims::HolesOnly(_) => Vec::new(),
+            };
             for l in crate::topology::face::p2::loops(target, f, false, None)? {
+                match rims {
+                    Rims::NotHoles if left_out.contains(&l) => continue,
+                    Rims::HolesOnly(only) if !only.contains(&l) => continue,
+                    _ => {}
+                }
                 for eu in crate::topology::loopuse::loop_edgeuses(target, l)? {
                     let Some(e) = eu1::edge(target, eu)? else {
                         continue;
