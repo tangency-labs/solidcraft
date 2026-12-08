@@ -453,7 +453,3 @@ pub struct DomeParams {
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
-
-#[cfg(test)]
-#[path = "features_more_tests.rs"]
-mod tests;

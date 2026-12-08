@@ -248,6 +248,8 @@ pub use check::run_checked;
 pub use check::run_checked_as;
 pub(crate) use check::run_detached_checked;
 pub use check::run_read_query_checked;
+#[doc(hidden)]
+pub use check::schema_keys;
 pub use types::*;
 
 /// A command's `run` that checks the call against the contract command `$id` publishes
