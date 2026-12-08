@@ -16,7 +16,11 @@ solidcore-ops = { workspace = true }
 solidcraft-smlib = { workspace = true }
 solidcore-tess = { workspace = true }
 solidcraft-geom = { workspace = true }
+# Profile-segment numbering and the shared plain maths (cad-values only).
+solidcraft-math = { workspace = true }
 solidcraft-kernel-api = { workspace = true }
+# Kernel-neutral maths: a path segment's turn about an axis, shared with the kernel interface's PathSpan.
+cad-geom = { workspace = true }
 solidcraft-profile = { workspace = true }
 solidcore-step = { workspace = true }
 serde = { workspace = true }
