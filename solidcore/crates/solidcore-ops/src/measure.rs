@@ -327,6 +327,31 @@ pub fn locate_points(
         .collect()
 }
 
+/// Like [`locate_points`], with each point carrying its own 3D zone tolerance (for example, a
+/// witness vertex of another operand whose vertex tolerance may be coarser than `b`'s). Each
+/// point is classified at the larger of its own tolerance and `b`'s zone tolerance, matching
+/// the intersection band between a vertex and `b`'s boundary.
+#[must_use]
+pub(crate) fn locate_points_with_tolerances(
+    k: &Kernel,
+    b: &Brep,
+    points: &[([f64; 3], f64)],
+) -> Vec<std::result::Result<Located, LocateFailure>> {
+    let body_tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+    let mut classifier = BrepClassifier::of_brep(b);
+    points
+        .iter()
+        .map(|&(p, tol)| {
+            let tol = if tol.is_finite() && tol > body_tol {
+                tol
+            } else {
+                body_tol
+            };
+            locate(k, &mut classifier, tol, p)
+        })
+        .collect()
+}
+
 /// One point of [`locate_points`] through `classifier` at zone tolerance `tol`.
 fn locate(
     k: &Kernel,
@@ -1304,8 +1329,16 @@ impl Body {
         direction: [f64; 3],
     ) -> Result<Option<FaceRayHit>> {
         let ray = Ray::new(point(origin)?, point(direction)?).map_err(|_| Error::Argument)?;
-        let hit = with_body("face_hit_by_ray", self, |k, b| {
-            BrepQuery::of_brep(b).first_face_hit(k, b, ray)
+        // the B-rep cache the body keeps for its rays (#24499), shared with `fire_ray`, and
+        // the face caches its solves made: made once, not once a ray, while the body is as
+        // they were made from
+        // the B-rep lent copy on write: a ray whose solve makes no lazy edit (the trims and
+        // face caches already made) copies nothing
+        let hit = with_body_rays("face_hit_by_ray", self, |k, mut b, kept| {
+            let query = BrepQuery::of_brep(&b);
+            let (cache, faces) =
+                RayCache::kept_with_faces(kept, k, &b, query.effective_identity().keys)?;
+            query.first_face_hit_in(k, &mut b, cache, faces, ray)
         })?;
         let Some(hit) = hit else {
             return Ok(None);
@@ -1649,9 +1682,11 @@ impl Body {
     /// the body and kept with it for the next (#24499): a pick of one ray a call
     /// no longer makes it again each call. It is used again only while the body is as it was
     /// made from: a ray whose solve made UV trims or raised tolerances has the next ray make it
-    /// again, and any other change of the body drops it. Each call is otherwise as before: the
-    /// body's snapshot is taken first and put back when the ray fails, and a failure is
-    /// reported as any call's is.
+    /// again, and any other change of the body drops it. The body is lent copy on write
+    /// ([`Brep::with_rollback_on_write`](solidcore::Brep::with_rollback_on_write)): its
+    /// snapshot is taken at the solve's first lazy edit and put back when the ray fails, so a
+    /// ray whose solve and sectoring write nothing (a face hit once the face's trims and caches
+    /// are made) copies nothing; a failure is reported as any call's is.
     ///
     /// # Errors
     /// [`Error::Argument`] for a coordinate that is not finite, a direction of no length (both
@@ -1666,15 +1701,20 @@ impl Body {
     ) -> Result<Option<RayHit>> {
         let ray = Ray::new(point(origin)?, point(direction)?).map_err(|_| Error::Argument)?;
         let hit = with_body_rays("fire_ray", self, |k, b, kept| {
-            let tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
-            let query = BrepQuery::of_brep(b);
+            // the B-rep lent copy on write, as `face_hit_by_ray` lends it: a ray whose solve and
+            // sectoring make no lazy edit copies nothing
+            let tol = brep_zone_tol_3d(k, &b, SmallTopoType::NormalSize);
+            let query = BrepQuery::of_brep(&b);
             let identity = query.effective_identity();
-            let cache = RayCache::kept(kept, k, b, identity.keys)?;
-            let fired = solidcore::topology::brep::p2::ray_fire(
+            // the face caches its solves make kept with the B-rep cache, for the next ray (as
+            // `face_hit_by_ray` keeps them)
+            let (cache, faces) = RayCache::kept_with_faces(kept, k, &b, identity.keys)?;
+            let fired = solidcore::topology::brep::p2::ray_fire_kept(
                 k,
                 b,
                 identity.brep_id,
                 cache,
+                faces,
                 identity.keys,
                 identity.owner_of,
                 ray.origin(),

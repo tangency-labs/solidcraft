@@ -1,0 +1,210 @@
+//! The router's points and picks ([`solidcraft_kernel_api::Points`]), as
+//! `solidcraft_kernel::points`: distances and centroids of points, a polyline's closest point,
+//! stored picks checked against their face or edge, and flush contacts between bodies.
+// The stub build answers without reading the arguments.
+#![cfg_attr(not(feature = "solidcore"), allow(unused_variables))]
+
+use solidcraft_kernel_api::OpKind;
+#[cfg(feature = "solidcore")]
+use solidcraft_kernel_api::Points;
+use solidcraft_kernel_api::record::brep::Brep;
+use solidcraft_kernel_api::record::{Plane, Vec3};
+
+pub use solidcraft_kernel_api::points::{ClassifiedPoint, Distance, EdgeEnd, PointNormalFace, PointSetSummary, PointsRefused, UnitNormal};
+
+#[cfg(feature = "solidcore")]
+use crate::Body;
+#[cfg(not(feature = "solidcore"))]
+use crate::stub::{NO_KERNEL, unanswered};
+use crate::{Which, which};
+#[cfg(feature = "solidcore")]
+use solidcraft_kernel_solidcore::backend::Solidcore;
+
+/// The distance from `a` to `b`, with its proved rounding bound.
+pub fn point_distance(a: [f64; 3], b: [f64; 3]) -> Result<Distance, PointsRefused> {
+    match which(OpKind::Points) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.point_distance(a, b),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(PointsRefused(NO_KERNEL.into())),
+    }
+}
+
+/// The centre of the tight 3D box around the finite input points.
+pub fn point_bounds_center(points: impl IntoIterator<Item = [f64; 3]>) -> Option<[f64; 3]> {
+    match which(OpKind::Points) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.point_bounds_center(points),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
+    }
+}
+
+/// The least-squares plane through `points` within `tolerance`: a point on it and its unit
+/// normal, `None` for a set that is a point or a line.
+pub fn best_fit_plane(points: &[[f64; 3]], tolerance: f64) -> Result<Option<([f64; 3], [f64; 3])>, PointsRefused> {
+    match which(OpKind::Points) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.best_fit_plane(points, tolerance),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(PointsRefused(NO_KERNEL.into())),
+    }
+}
+
+/// The finite point where the line meets a plane.
+pub fn line_plane_point(plane: &Plane, origin: Vec3, direction: Vec3) -> Option<Vec3> {
+    match which(OpKind::Points) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.line_plane_point(plane, origin, direction),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
+    }
+}
+
+/// Approximate a polyline within the given tolerance and merge points closer than `min_step`.
+pub fn simplify_polyline(points: &[Vec3], tolerance: f64, min_step: f64) -> Vec<Vec3> {
+    match which(OpKind::Points) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.simplify_polyline(points, tolerance, min_step),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("points::simplify_polyline", Vec::new()),
+    }
+}
+
+/// Whether `a` and `b` meet: their rounded distance is not more than `tol`.
+pub fn points_meet(a: [f64; 3], b: [f64; 3], tol: f64) -> Result<bool, PointsRefused> {
+    match which(OpKind::Points) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.points_meet(a, b, tol),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(PointsRefused(NO_KERNEL.into())),
+    }
+}
+
+/// The vector from `from` to `to`.
+pub fn point_displacement(from: [f64; 2], to: [f64; 2]) -> Result<[f64; 2], PointsRefused> {
+    match which(OpKind::Points) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.point_displacement(from, to),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(PointsRefused(NO_KERNEL.into())),
+    }
+}
+
+/// The centroid and mean radial distance of a non-empty planar point set.
+pub fn centroid_and_mean_radius(points: &[[f64; 2]]) -> Result<PointSetSummary, PointsRefused> {
+    match which(OpKind::Points) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.centroid_and_mean_radius(points),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(PointsRefused(NO_KERNEL.into())),
+    }
+}
+
+/// The distance from `point` to the polyline through `points`, and its closest point; `None`
+/// for a polyline of no points.
+pub fn polyline_2d_closest_point(point: [f64; 2], points: &[[f64; 2]]) -> Result<Option<(f64, [f64; 2])>, PointsRefused> {
+    match which(OpKind::Points) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.polyline_2d_closest_point(point, points),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(PointsRefused(NO_KERNEL.into())),
+    }
+}
+
+/// A point of the trace within the axis's linearly varying radius.
+pub fn segment_band_contact(trace: [[f64; 2]; 2], axis: [[f64; 2]; 2], radii: [f64; 2]) -> Option<[f64; 2]> {
+    match which(OpKind::Points) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.segment_band_contact(trace, axis, radii),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
+    }
+}
+
+/// Whether `point` still lies on face `face` of `record`, on its surface and within its trims,
+/// to a thousandth of the body's box diagonal.
+pub fn stored_face(record: &Brep, face: usize, point: [f64; 3]) -> Result<bool, PointsRefused> {
+    match which(OpKind::Points) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.stored_face(record, face, point),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(PointsRefused(NO_KERNEL.into())),
+    }
+}
+
+/// Whether `point` still lies on edge `edge` of `record`, its closest-point distance within a
+/// thousandth of the body's box diagonal.
+pub fn stored_edge(record: &Brep, edge: usize, point: [f64; 3]) -> Result<bool, PointsRefused> {
+    match which(OpKind::Points) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.stored_edge(record, edge, point),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(PointsRefused(NO_KERNEL.into())),
+    }
+}
+
+/// What `point`, picked for the end of an extrusion along `direction`, stands for when it lies
+/// within `tolerance` of an edge of `record`: the one face at the edge that can end the
+/// extrusion, both of two flat faces at an angle (a ridge or a valley), or no edge pick.
+///
+/// # Errors
+/// The kernel's refusal, in its words: a coordinate not finite, a direction of no length, a
+/// tolerance not positive, a record it cannot read.
+pub fn edge_end(record: &Brep, point: [f64; 3], direction: [f64; 3], tolerance: f64) -> Result<EdgeEnd, PointsRefused> {
+    match which(OpKind::Points) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.edge_end(record, point, direction, tolerance),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(PointsRefused(NO_KERNEL.into())),
+    }
+}
+
+/// Centroids of `tool`'s planar faces that lie back to back on a planar face of `target`; `None`
+/// where either record doesn't convert or the kernel fails. Bodies are a kernel's, so the stub
+/// build, which has none, has no such call.
+#[cfg(feature = "solidcore")]
+pub fn flush_contact_points(target: &Body, tool: &Body) -> Option<Vec<[f64; 3]>> {
+    match which(OpKind::Points) {
+        Which::Solidcore => Solidcore.flush_contact_points(target.record(), tool.record()),
+    }
+}
+
+/// `direction` made unit, however short it is: only a direction that is exactly zero or not finite
+/// has none.
+#[must_use]
+pub fn unit_direction(direction: [f64; 3]) -> Option<[f64; 3]> {
+    match which(OpKind::Points) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.unit_direction(direction),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
+    }
+}
+
+/// Whether two directions point the same way: their unit vectors have a dot product of at least
+/// 1 - 1e-8 (about 0.008 degrees, the tolerance a drill axis is called parallel to a wall by).
+/// A zero or non-finite direction has no way, so it is never the same as another.
+#[must_use]
+pub fn same_direction(a: [f64; 3], b: [f64; 3]) -> bool {
+    match (unit_direction(a), unit_direction(b)) {
+        (Some(a), Some(b)) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2] >= 1.0 - 1e-8,
+        _ => false,
+    }
+}
+
+// The stub build has no kernel to make a direction unit, so none is the same as another.
+#[cfg(all(test, feature = "solidcore"))]
+mod tests {
+    use super::*;
+
+    /// Two directions are the same when they point one way, whatever their length: [0, 0, 5] and
+    /// [0, 0, 1] are, [0, 0, 1] and [0.3, 0, 1] (16.7 degrees apart) or [0, 0, -1] are not.
+    #[test]
+    fn same_direction_ignores_length_and_nothing_else() {
+        assert!(same_direction([0.0, 0.0, 5.0], [0.0, 0.0, 1.0]));
+        assert!(!same_direction([0.0, 0.0, 1.0], [0.3, 0.0, 1.0]));
+        assert!(!same_direction([0.0, 0.0, 1.0], [0.0, 0.0, -1.0]));
+        assert!(!same_direction([0.0; 3], [0.0; 3]));
+    }
+}

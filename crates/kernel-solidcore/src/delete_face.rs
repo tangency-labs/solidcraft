@@ -24,7 +24,7 @@ use solidcore_record::Vec3;
 use solidcore_record::brep::{Brep, Curve, Frame, Loop, Surface};
 use solidcraft_geom::Aabb3;
 
-use crate::assemble::{AFace, AUse, Assembly};
+use crate::assemble::{AFace, AUse, Assembly, Finish};
 use crate::body::Body;
 use crate::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History, Side, faces_of};
 use crate::offset::{Surf, surf_of};
@@ -1257,7 +1257,7 @@ fn heal(gap: Gap, rec: &Brep, del: &BTreeSet<usize>, size: f64, body: &Body) -> 
         let [va, vb] = edge.vertices;
         let (a, b) = (asm.point(va).ok_or_else(|| fail("vertex"))?, asm.point(vb).ok_or_else(|| fail("vertex"))?);
         let [t0, t1] = edge.interval;
-        let mid = solidcraft_geom::brep::eval::CurveEval::new(edge.nurbs.as_ref().unwrap_or(&edge.curve))
+        let mid = solidcore_ops::eval_curve::ExactCurve::read(edge.nurbs.as_ref().unwrap_or(&edge.curve))
             .ok()
             .and_then(|ev| ev.point(0.5 * (t0 + t1)))
             .ok_or_else(|| fail("a kept circle that cannot be evaluated"))?;
@@ -1345,7 +1345,7 @@ fn mover_closing(
 /// from `a` to `b`, from five samples of the edge (on its NURBS form when it has one).
 fn round_stretch(asm: &Assembly, w: &Wrap, edge: u32, a: Vec3, b: Vec3, tol: f64) -> Option<(Vec3, Vec3)> {
     let e = asm.edges.get(edge as usize)?;
-    let ev = solidcraft_geom::brep::eval::CurveEval::new(e.nurbs.as_ref().unwrap_or(&e.curve)).ok()?;
+    let ev = solidcore_ops::eval_curve::ExactCurve::read(e.nurbs.as_ref().unwrap_or(&e.curve)).ok()?;
     let [t0, t1] = e.interval;
     let pts: Vec<[f64; 3]> = (0..=4).map(|i| ev.point(t0 + (t1 - t0) * f64::from(i) / 4.0).map(arr)).collect::<Option<_>>()?;
     let (c, out) = w.round_side(&pts, arr(a), arr(b), tol)?;
@@ -1791,7 +1791,7 @@ mod tests {
             .unwrap()
             .into_iter()
             .map(|hit| match hit {
-                crate::points::ClassifiedPoint::On { face, .. } => face,
+                solidcraft_kernel_api::points::ClassifiedPoint::On { face, .. } => face,
                 other => panic!("expected a point on the face, got {other:?}"),
             })
             .collect()
@@ -3070,7 +3070,7 @@ mod tests {
             assert!(!top.is_empty());
             for e in top {
                 let [t0, t1] = e.interval;
-                let ev = solidcraft_geom::brep::eval::CurveEval::new(e.nurbs.as_ref().unwrap_or(&e.curve)).unwrap();
+                let ev = solidcore_ops::eval_curve::ExactCurve::read(e.nurbs.as_ref().unwrap_or(&e.curve)).unwrap();
                 let mid = ev.point(0.5 * (t0 + t1)).unwrap();
                 assert!(mid.x < d - 1e-6, "{r}: {mid:?}");
             }
