@@ -1858,14 +1858,14 @@ pub fn knife_chamfer_distance_through(r: f64, x: f64, y: f64) -> f64 {
 /// A face's surface, as [`knife_chamfer_keeps_nothing`] needs it: a plane (a point and its
 /// normal) or a circular cylinder (a point of its axis, the axis and the radius).
 #[derive(Clone, Copy)]
-enum Support {
+pub(crate) enum Support {
     Plane(Point3, Vec3),
     Cylinder(Point3, Vec3, f64),
 }
 
 /// A circle's centre, unit normal and radius when `curve` is one (an `SmCircle`, or an
 /// ellipse whose radii agree); `None` for any other kind.
-fn circle_of(curve: &crate::curve::curve::Curve) -> Option<(Point3, Vec3, f64)> {
+pub(crate) fn circle_of(curve: &crate::curve::curve::Curve) -> Option<(Point3, Vec3, f64)> {
     match curve.kind() {
         crate::curve::curve::CurveKind::Ellipse(c) if c.is_circle() => {
             let at = c.position();
@@ -2068,7 +2068,7 @@ pub(super) fn unseeded_wall_fit(
 
 /// The face's surface when it is a plane or a circular cylinder (a cone that is a cylinder,
 /// or a circle extruded along its normal); `None` for any other kind or no surface.
-fn support_of(target: &Brep, f: FaceId) -> Result<Option<Support>> {
+pub(crate) fn support_of(target: &Brep, f: FaceId) -> Result<Option<Support>> {
     let Some(surface) = crate::topology::face::p2::surface(target, f)? else {
         return Ok(None);
     };
