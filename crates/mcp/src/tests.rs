@@ -447,7 +447,7 @@ fn version_identifies_the_headless_build_without_changing_the_design() {
     let before = (backend.session.revision, backend.session.undo.len(), backend.session.is_dirty());
     assert_eq!(
         version_reply(&mut backend, json!({})),
-        json!({"version": env!("CARGO_PKG_VERSION"), "commit": solidcraft_engine::io::SOURCE_COMMIT, "mode": "headless"})
+        json!({"version": env!("CARGO_PKG_VERSION"), "commit": solidcraft_engine::io::source_commit(), "mode": "headless"})
     );
     assert_eq!((backend.session.revision, backend.session.undo.len(), backend.session.is_dirty()), before);
     assert!(backend.call("ui.help", json!({"item": "about"})).is_err());
@@ -4544,6 +4544,51 @@ fn an_app_with_every_connection_taken_refuses_the_call_unrun() {
     app.join().unwrap();
 }
 
+#[test]
+fn batch_refuses_missing_command_and_reports_app_refusal_without_did_not_answer() {
+    use std::io::{BufRead, BufReader, Write};
+
+    // 1. A step using `cmd` instead of `command` fails preflight cleanly before any backend call.
+    let (b, body, is_error) = recorded_batch(Ok(json!({})), json!({"commands": [{"cmd": "document.list", "params": {}}]}));
+    assert!(is_error);
+    assert!(methods(&b).is_empty(), "must refuse before calling backend: {:?}", b.calls);
+    assert_eq!(body["completed"], 0, "{body}");
+    assert_eq!(body["note"], "nothing was run", "{body}");
+    assert!(body["failed"]["error"].as_str().is_some_and(|e| e.contains("missing `command`") && e.contains("cmd")), "{body}");
+
+    // 2. Explicit {"ok": false, "error": ...} from the app (`CallError::Refused`) is returned
+    // directly without claiming "the app did not answer ... it may have run".
+    // 3. A dropped connection without any reply (`CallError::Lost`) keeps "did not answer".
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let app = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+        let req: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(req["method"], "engine.batch");
+        writeln!(&stream, "{}", json!({"id": req["id"], "ok": false, "error": "unknown command `component.tree`"})).unwrap();
+
+        let (stream2, _) = listener.accept().unwrap();
+        let mut line2 = String::new();
+        BufReader::new(stream2.try_clone().unwrap()).read_line(&mut line2).unwrap();
+        drop(stream2);
+        drop(listener);
+    });
+    let mut remote = crate::Remote::new(&addr, Some("0123456789abcdef0123456789abcdef"));
+    let refused = crate::call_tool(&mut remote, "batch", &json!({"commands": [{"command": "component.tree"}]}));
+    assert_eq!(refused["isError"], true, "{refused}");
+    let text = refused["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(text.contains("unknown command `component.tree`") && !text.contains("did not answer") && !text.contains("may have run"), "{text}");
+
+    let lost =
+        crate::call_tool(&mut remote, "batch", &json!({"commands": [{"command": "solid.box", "params": {"length": 1, "width": 1, "height": 1}}]}));
+    assert_eq!(lost["isError"], true, "{lost}");
+    let lost_text = lost["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(lost_text.contains("the app did not answer engine.batch") && lost_text.contains("may have run"), "{lost_text}");
+    app.join().unwrap();
+}
+
 /// Tool annotations never understate what a tool may do (#205): `screenshot` writes a file when
 /// given a `path`, and `execute`, `batch`, `save`, `export` and `open` can overwrite or delete
 /// files, so none of them is read-only and all are destructive and reach the file system.
@@ -8334,4 +8379,26 @@ fn document_argument_targets_remote_calls_and_guards_headless() {
     };
     let ok = raw_tool(&mut headless, "inspect_design", json!({"document": matching_id, "measure": false, "sketches": false}));
     assert_ne!(ok["result"]["isError"], true, "{ok}");
+}
+
+#[test]
+fn document_scoped_batch_preserves_explicit_app_refusal() {
+    let (addr, seen) = scripted_app(|req| match req["method"].as_str() {
+        Some("engine.batch") => {
+            assert_eq!(req["params"]["document"], json!("bg-1"), "{req:?}");
+            json!({"ok": false, "error": "read-only document cannot be modified"})
+        }
+        _ => json!({"ok": true, "result": {}}),
+    });
+    let mut remote = crate::Remote::new(&addr, None);
+    let r = crate::tools::call_tool(
+        &mut remote,
+        "batch",
+        &json!({"document": "bg-1", "commands": [{"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5}}]}),
+    );
+    assert_eq!(r["isError"], true, "{r}");
+    let text = r["content"][0]["text"].as_str().unwrap_or("");
+    assert!(text.contains("read-only document cannot be modified"), "{r}");
+    assert!(!text.contains("did not answer") && !text.contains("may have run"), "{r}");
+    let _log = seen.lock().unwrap();
 }

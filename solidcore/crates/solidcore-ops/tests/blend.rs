@@ -3357,6 +3357,68 @@ fn a_variable_round_of_a_closed_edge_ending_at_another_radius_is_refused() {
     }
 }
 
+/// A variable round of the rim of a spline plate with a boss at its tip, 0.28 to 0.56 and back
+/// along it, as the app sends it (#26784), is refused where a face beside the rim narrows to a
+/// point, as before, and the body is left as it was. Before, the round's trace along the rim
+/// stopped advancing after a few hundred points and added some 58,000 more within a
+/// box a few micrometres across until it ran out of points, about a minute's work; now it
+/// stops once 200 points in a row walk ten times as far as they get within a thousandth of
+/// what the trace has reached (they walk 119 times as far by then, within 6.1 micrometres
+/// after 928 mm). The work is counted in the cancel token's polls, the same on every machine:
+/// the refusal now comes after 355,837 of them, and before it came after 5,478,085, so a
+/// token cancelled after 500,000 polls lets the refusal through now and stopped the call
+/// before.
+#[test]
+fn a_variable_round_of_a_rim_narrowing_to_a_point_is_refused_without_a_stalled_trace() {
+    use solidcore_ops::cancel::{within, CancelToken};
+    all_fixes();
+    let b = Body::from_smb(
+        include_bytes!(
+            "data/issue_26784_rim_of_a_spline_plate_with_a_boss_at_its_tip_from_the_app.smb"
+        )
+        .to_vec(),
+        false,
+    )
+    .unwrap();
+    let (k, brep) = kernel_copy(&b);
+    let q = Vec3::new(0.0, -110.0, 1.0);
+    let off = |i: usize| {
+        edge_closest_point(&k, &brep, brep.edge_list()[i], q)
+            .unwrap()
+            .closest
+            .distance
+    };
+    let rim = (0..brep.edge_list().len())
+        .min_by(|&x, &y| off(x).total_cmp(&off(y)))
+        .unwrap();
+    assert!(off(rim) < 1e-3, "{}", off(rim));
+    let before = b.to_record().unwrap().0;
+    let token = CancelToken::after_polls(500_000);
+    let r = within(&token, || {
+        fillet_variable_from(
+            &b,
+            rim,
+            [500.0, 0.0, 1.0],
+            1,
+            &[0.0, 0.0, 0.5, 1.0, 1.0],
+            &[0.28, 0.56, 0.28],
+        )
+    });
+    eprintln!("polled {:?}", token.polls());
+    let e = r.unwrap_err();
+    assert!(
+        matches!(e, Error::FaceClosesToPoint { at: Some(_) }),
+        "{e:?}"
+    );
+    assert!(
+        e.to_string().starts_with(
+            "a face beside the blend's edge narrows to a point at (499.995, 0.048, 1.000)"
+        ),
+        "{e}"
+    );
+    assert_eq!(b.to_record().unwrap().0, before);
+}
+
 #[test]
 fn chamfers_by_sides_take_the_face_asked() {
     all_fixes();
@@ -7104,8 +7166,14 @@ fn a_ledge_chain_whose_arc_overflows_away_from_the_cliff_keeps_its_refusal() {
 /// The kernel's decision itself, in the Roll-over's second pass: the stair twin's chain
 /// overflows the riser's front only across the cliff's rim at V, so its concave overflow is
 /// the event's (the session builds); the notched twin's arc, though its edge ends at
-/// V, leaves the front across the notch's edges, away from the rim, so its overflow is refused
-/// as a `ConcaveOverflow`, as on main.
+/// V, leaves the front across the notch's edges, away from the rim, so its overflow is not the
+/// event's. On main the rails-fit step refused it as a `ConcaveOverflow`; now (keep-surface
+/// overflow, owner 2026-12-06) the notch's edges are convex rims whose walls are planes, so that
+/// step takes the trim by those walls, and the session's next check refuses the run as an
+/// overflow beside a concave blend (`OverflowWithConcaveBlend`): still refused, a later reason.
+/// The ops blend of the notched twin retries without the trim and is refused as on main
+/// (`a_ledge_chain_whose_arc_overflows_away_from_the_cliff_keeps_its_refusal`: `RailLeavesFace`,
+/// the body unchanged).
 #[test]
 fn only_an_overflow_across_the_cliffs_rim_at_v_is_the_roll_overs() {
     use solidcore::blend::blend_corner::rollover::concave_chain_ends;
@@ -7142,7 +7210,7 @@ fn only_an_overflow_across_the_cliffs_rim_at_v_is_the_roll_overs() {
     assert_eq!(reasons[0], (true, None), "{reasons:?}");
     assert_eq!(
         reasons[1],
-        (false, Some(NoRoomReason::ConcaveOverflow)),
+        (false, Some(NoRoomReason::OverflowWithConcaveBlend)),
         "{reasons:?}"
     );
 }
@@ -16747,7 +16815,19 @@ fn a_rounds_gap_samples_taken_beside_the_check_are_the_checks_own() {
     assert!(full.0.is_empty(), "{:?}", full.0);
 
     let body = spline_prism_rim_rounded(2.0);
-    solidcore_ops::session::with_body("gap samples", &body, |k, b| {
+    solidcore_ops::session::with_body("gap samples", &body, |session, b| {
+        // the blend checked its result (solidcore#3370): the gaps it measured are stored on the
+        // edge uses, and its faces are clean in the session's memos. A kernel with memos of its
+        // own, the stored gaps dropped, reads the round as a body no check has seen.
+        let k = &mut Kernel {
+            fixes: session.fixes,
+            certify_geometry: session.certify_geometry,
+            ..Kernel::default()
+        };
+        let all: Vec<EdgeuseId> = b.edgeuses().iter().map(|(eu, _)| eu).collect();
+        for eu in all {
+            b.edgeuse_mut(eu)?.max_edge_face_gap = solidcore::heal::gap::EdgeFaceGap::new();
+        }
         let samples = eu1::blend_gap_samples(k, b, 2, false)?;
         // every edge use on a round: its two rails and the edges across it
         let mut uses = Vec::new();
