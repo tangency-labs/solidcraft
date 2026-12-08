@@ -94,7 +94,8 @@ struct Target {
 }
 
 /// The names `--client` takes.
-pub const CLIENTS: &[&str] = &["opencode", "claude-desktop", "claude-code", "cursor", "codex", "gemini", "copilot", "windsurf", "zed", "vscode", "muse"];
+pub const CLIENTS: &[&str] =
+    &["opencode", "claude-desktop", "claude-code", "cursor", "codex", "gemini", "copilot", "windsurf", "zed", "vscode", "muse"];
 
 /// The server entries to write: `solidcraft`, and `solidcraft-live` with `--live`.
 fn servers(live: bool) -> Vec<(&'static str, Vec<&'static str>)> {

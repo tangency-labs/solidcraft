@@ -251,7 +251,11 @@ fn connect(app: &mut SolveApp, ctx: &egui::Context) {
                     }
                 });
                 if let Some((said, error)) = &view.result {
-                    ui_kit::text(ui, said, if *error { ui_kit::Text::Error("connect_result") } else { ui_kit::Text::Report("connect_result", false) });
+                    ui_kit::text(
+                        ui,
+                        said,
+                        if *error { ui_kit::Text::Error("connect_result") } else { ui_kit::Text::Report("connect_result", false) },
+                    );
                 }
                 if let Some(cli) = &view.cli {
                     ui_kit::text(ui, tr!("help.connect_other"), ui_kit::Text::Heading("connect_other"));
