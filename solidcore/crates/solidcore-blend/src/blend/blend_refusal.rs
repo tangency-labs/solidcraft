@@ -210,6 +210,30 @@ pub fn continuation_at(
     Ok(None)
 }
 
+/// Not upstream: [`continuation`] as [`tangent_chain`] takes the next edge, a run-on that would
+/// run out of the part kept (the End's question, which [`continuation`] asks): the first of
+/// `edges` that runs on at a vertex into an edge with a blend not among them, the edge a
+/// tangent chain of `edges` would blend with them there: the blended edge, the vertex and that
+/// edge.
+///
+/// # Errors
+/// Those of [`tangent_chain`].
+pub fn chain_continuation(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    tangency: f64,
+) -> Result<Option<(EdgeId, VertexId, EdgeId)>> {
+    for &e in edges {
+        for (v, f) in runs_on_into(k, b, e, tangency, false)? {
+            if !edges.contains(&f) && edge::blend_edgeuse(k, b, f)?.is_some() {
+                return Ok(Some((e, v, f)));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// [`BlendRefusal::RoundTooSmall`] for a circular round of `radius` on `e`, or `None` where
 /// it changes the part and the kernel builds it. Across an edge whose faces' normals turn
 /// by `turn`, a round of radius r lies `r (sec(turn / 2) - 1)` inside the sharp edge at its
