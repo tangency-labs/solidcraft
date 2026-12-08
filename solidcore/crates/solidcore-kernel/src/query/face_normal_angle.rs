@@ -180,19 +180,21 @@ fn axial_interval(
     let Some(uv) = proved_uv_box(k, b, f, &mut None)? else {
         return Ok(None);
     };
-    let mut corners = [Vec3::new(0.0, 0.0, 0.0); 4];
-    for (i, (nx, ny)) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].into_iter().enumerate() {
-        corners[i] = match qbrep::evaluate_surface_point(k, Some(surface), uv.evaluate(nx, ny)) {
-            Ok(p) => p,
-            Err(SolidError::InvalidInput { .. }) => return Ok(None),
-            Err(e) => return Err(e),
-        };
+    let mut corners = Vec::with_capacity(4);
+    for (nx, ny) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+        corners.push(
+            match qbrep::evaluate_surface_point(k, Some(surface), uv.evaluate(nx, ny)) {
+                Ok(p) => p,
+                Err(SolidError::InvalidInput { .. }) => return Ok(None),
+                Err(e) => return Err(e),
+            },
+        );
     }
     let e = gamma(64)
         * (corners.iter().map(|p| p.length()).fold(0.0, f64::max) + o.length() + r0.abs());
     // the face may reach the apex, a point with no normal, but not past it into the other
     // nappe
-    let radii = corners.map(|p| r0 + slope * (p - o).dot(a));
+    let radii: Vec<f64> = corners.iter().map(|&p| r0 + slope * (p - o).dot(a)).collect();
     let m = slope.abs() * 2.0 * e + e;
     let sign = if radii.iter().all(|&r| r > -m) && radii.iter().any(|&r| r > m) {
         1.0
