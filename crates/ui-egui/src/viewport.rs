@@ -564,6 +564,10 @@ pub struct ViewportState {
     /// The model point the 3D mouse turns the view around: chosen when the cap leaves rest and
     /// kept until it comes back (`navigation::device`, `space_mouse::navigate_frame`).
     pub device_pivot: Option<Vec3>,
+    /// The last selection and the middle of its box, kept for Orbit around the selection's Keep
+    /// the orbit center option: the view turns about it after the selection is cleared, until
+    /// something else is selected (`navigation::remember_selection_pivot`).
+    pub kept_selection_pivot: Option<(Vec<Sel>, Vec3)>,
     /// After immediate zoom, ignore egui's outstanding smoothing until the gesture ends.
     pub(crate) wheel_zoom_raw_until_idle: bool,
     /// While trackpad scrolling runs, ignore egui's smoothing tail for zoom so
