@@ -120,6 +120,12 @@ pub trait CarryOnOps {
         joined: &Self::Body,
         history: bool,
     ) -> Result<bool, Self::Error>;
+    /// Whether the work the recipe runs in was cancelled: a step that failed then failed for
+    /// that, and its failure comes back as it is rather than an earlier one. `false` where the
+    /// application cannot cancel.
+    fn cancelled(&self) -> bool {
+        false
+    }
 }
 
 /// Why a step of [`carry_on`] or [`fill_past_rim`] failed.
@@ -179,7 +185,10 @@ fn v(a: [f64; 3]) -> Vec3 {
 /// `rounded` (the blend of `body` with `slab` joined to it) less what lies outside `body`, `slab`
 /// and `keep` within `block` (the added material's box, the room larger each way):
 /// `body` joined to the added material within `keep`, without taking that material on its own.
-/// `None` where a step fails.
+/// `Ok(None)` where a step gives no body.
+///
+/// # Errors
+/// The failed step's.
 fn blended_within<O: CarryOnOps>(
     ops: &O,
     body: &O::Body,
@@ -187,12 +196,31 @@ fn blended_within<O: CarryOnOps>(
     rounded: &O::Body,
     keep: &O::Body,
     block: [[f64; 3]; 2],
-) -> Option<O::Body> {
-    let block = ops.box_solid(v(block[0]), v(block[1])).ok()?;
-    let outside = ops.boolean(&block, keep, CarryOnBool::Cut).ok()??;
-    let waste = ops.boolean(&outside, slab, CarryOnBool::Union).ok()??;
-    let waste = ops.boolean(&waste, body, CarryOnBool::Cut).ok()??;
-    ops.boolean(rounded, &waste, CarryOnBool::Cut).ok()?
+) -> Result<Option<O::Body>, StepFailure<O::Error>> {
+    let what = "keeping the blended body within the face's outline";
+    let block = ops
+        .box_solid(v(block[0]), v(block[1]))
+        .map_err(failed(what))?;
+    let Some(outside) = ops
+        .boolean(&block, keep, CarryOnBool::Cut)
+        .map_err(failed(what))?
+    else {
+        return Ok(None);
+    };
+    let Some(waste) = ops
+        .boolean(&outside, slab, CarryOnBool::Union)
+        .map_err(failed(what))?
+    else {
+        return Ok(None);
+    };
+    let Some(waste) = ops
+        .boolean(&waste, body, CarryOnBool::Cut)
+        .map_err(failed(what))?
+    else {
+        return Ok(None);
+    };
+    ops.boolean(rounded, &waste, CarryOnBool::Cut)
+        .map_err(failed(what))
 }
 
 /// A concave blend on one straight edge whose contact line runs off the flat face it rolls on,
@@ -206,7 +234,8 @@ fn blended_within<O: CarryOnOps>(
 /// it stands further off. Where cutting the added material at the outline fails (the contact line
 /// runs only just past it, thinner than the boolean's tolerance), or joining it to the body fails,
 /// the blended body less what lies outside the body, the slab and the kept region, with no
-/// composed history; where that fails too, the first route's failure. The join meets the body
+/// composed history; where that fails too, the first route's failure, or the second route's
+/// where the work was cancelled ([`CarryOnOps::cancelled`]). The join meets the body
 /// along the blend's contact line on the edge's other face, where a curvature-continuous (G2)
 /// round parts from that face only at third order, so near the line the two stay within the
 /// contact tolerance of each other, and a union of the added material can trace a crossing
@@ -219,7 +248,8 @@ fn blended_within<O: CarryOnOps>(
 /// failed at a later step.
 ///
 /// # Errors
-/// The first face's failed step, where every face failed and one did so at a later step.
+/// The first face's failed step, where every face failed and one did so at a later step; a
+/// step that fails once the work is cancelled, at once.
 pub fn carry_on<O: CarryOnOps>(
     ops: &O,
     body: &O::Body,
@@ -314,10 +344,12 @@ pub fn carry_on<O: CarryOnOps>(
         });
         let (joined, history) = match joined {
             Ok(joined) => (joined, true),
-            Err(first) => (
-                blended_within(ops, body, &slab, &rounded, &keep, room.block).ok_or(first)?,
-                false,
-            ),
+            Err(first) => match blended_within(ops, body, &slab, &rounded, &keep, room.block) {
+                Ok(Some(within)) => (within, false),
+                // a cancel during the second route is the cancel, not the join's failure
+                Err(second) if ops.cancelled() => return Err(Some(second)),
+                Ok(None) | Err(_) => return Err(Some(first)),
+            },
         };
         let joined = ops
             .closed(joined)
@@ -347,6 +379,8 @@ pub fn carry_on<O: CarryOnOps>(
         match carry(c) {
             Ok(b) => return Ok(Some(b)),
             Err(None) => {}
+            // cancelled: no later face builds, and the cancel is what comes back
+            Err(Some(f)) if ops.cancelled() => return Err(f),
             Err(Some(f)) => {
                 first.get_or_insert(f);
             }
@@ -538,12 +572,33 @@ mod tests {
     const SECOND: &str = "(rounded - (((block - (prism + beyond)) + slab) - body))";
 
     /// Bodies as the words of how each was made; a boolean whose result is named in `fails`
-    /// fails, one named in `empty` gives nothing. The asked body has volume 1, any other 2.
+    /// fails, one named in `empty` gives nothing. The asked body has volume 1, any other 2. From
+    /// the boolean numbered `cancel_at` (from 0) on, the work is cancelled and every boolean
+    /// fails with "cancelled".
     struct Script {
         fails: &'static [&'static str],
         empty: &'static [&'static str],
+        cancel_at: Option<u32>,
+        booleans: Cell<u32>,
         extrusions: Cell<u32>,
         boxes: Cell<u32>,
+    }
+
+    impl Script {
+        fn new(
+            fails: &'static [&'static str],
+            empty: &'static [&'static str],
+            cancel_at: Option<u32>,
+        ) -> Script {
+            Script {
+                fails,
+                empty,
+                cancel_at,
+                booleans: Cell::new(0),
+                extrusions: Cell::new(0),
+                boxes: Cell::new(0),
+            }
+        }
     }
 
     impl CarryOnOps for Script {
@@ -572,6 +627,11 @@ mod tests {
             b: &String,
             op: CarryOnBool,
         ) -> Result<Option<String>, String> {
+            let n = self.booleans.get();
+            self.booleans.set(n + 1);
+            if self.cancel_at.is_some_and(|at| n >= at) {
+                return Err("cancelled".to_owned());
+            }
             let sign = match op {
                 CarryOnBool::Union => "+",
                 CarryOnBool::Cut => "-",
@@ -627,6 +687,10 @@ mod tests {
         ) -> Result<bool, String> {
             Ok(true)
         }
+
+        fn cancelled(&self) -> bool {
+            self.cancel_at.is_some_and(|at| self.booleans.get() > at)
+        }
     }
 
     /// A face 10 long and 2 across, its slab 2 deep.
@@ -649,16 +713,33 @@ mod tests {
         fails: &'static [&'static str],
         empty: &'static [&'static str],
     ) -> (Result<Option<Carried<String>>, StepFailure<String>>, u32) {
-        let ops = Script {
-            fails,
-            empty,
-            extrusions: Cell::new(0),
-            boxes: Cell::new(0),
-        };
+        let ops = Script::new(fails, empty, None);
         let out = carry_on(&ops, &"body".to_owned(), &[FACE], 100.0, |_| {
             Ok("rounded".to_owned())
         });
         (out, ops.boxes.get())
+    }
+
+    /// [`carry_on`] of `faces` copies of [`FACE`] on the scripted body, cancelled from the
+    /// boolean numbered `cancel_at` on: the failure, and how many booleans ran.
+    fn run_cancelled(
+        faces: usize,
+        fails: &'static [&'static str],
+        cancel_at: u32,
+    ) -> (StepFailure<String>, u32) {
+        let ops = Script::new(fails, &[], Some(cancel_at));
+        let found = [FACE; 2];
+        let out = carry_on(
+            &ops,
+            &"body".to_owned(),
+            found.get(..faces).unwrap_or(&found),
+            100.0,
+            |_| Ok("rounded".to_owned()),
+        );
+        let Err(f) = out else {
+            unreachable!("cancelled at {cancel_at}: refused, not {out:?}")
+        };
+        (f, ops.booleans.get())
     }
 
     fn built(out: Result<Option<Carried<String>>, StepFailure<String>>) -> Carried<String> {
@@ -719,5 +800,36 @@ mod tests {
                 (cause, _) => unreachable!("{fails:?} {empty:?}: {cause:?}"),
             }
         }
+    }
+
+    /// A cancel during the second route comes back as the second route's failure, not as the
+    /// join's failure before it. Booleans 0 to 4 are the first route's (the join is 4), 5 the
+    /// second route's first.
+    #[test]
+    fn a_cancel_during_the_second_route_is_the_cancel() {
+        let (f, booleans) = run_cancelled(1, &[JOINED], 5);
+        assert_eq!(
+            (f.what, booleans),
+            ("keeping the blended body within the face's outline", 6)
+        );
+        assert!(
+            matches!(&f.cause, StepCause::Failed(e) if e == "cancelled"),
+            "{:?}",
+            f.cause
+        );
+    }
+
+    /// A cancel while a later face is tried comes back, not the first face's failure: the first
+    /// face runs booleans 0 to 8 and fails both routes, the second face's first boolean (9) is
+    /// cancelled.
+    #[test]
+    fn a_cancel_at_a_later_face_is_the_cancel_not_the_first_faces_failure() {
+        let (f, booleans) = run_cancelled(2, &[JOINED, SECOND], 9);
+        assert_eq!((f.what, booleans), ("joining the slab to the body", 10));
+        assert!(
+            matches!(&f.cause, StepCause::Failed(e) if e == "cancelled"),
+            "{:?}",
+            f.cause
+        );
     }
 }

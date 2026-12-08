@@ -502,6 +502,12 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
         let jform = joined.ops_body_result(what, || KernelError::Invalid("a mesh body has no faces".into()))?;
         solidcore_ops::plane_face_survives(&jform.0, c.origin, c.along, c.across).map_err(|err| crate::body::ops_failure(what, err))
     }
+
+    /// The work's watch cancelled it, or its stop token stopped it: the booleans refuse to start
+    /// then, and SMLib's calls stop at their next check.
+    fn cancelled(&self) -> bool {
+        crate::watch::cancelled() || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped())
+    }
 }
 
 /// A failed step of the kernel's carried-on recipe as this adapter words it: what the step
@@ -3024,9 +3030,11 @@ mod tests {
     /// That route builds the same body: where a round keeps its history (SMLib built it on the
     /// face as it is, at 5, or the join built it, at 7, 8 and 8.5 on Linux x64), the second route
     /// forced on the same steps adds the same volume to 1e-6, with no history and 14 faces. And G2
-    /// 6 lies on the curve through those radii: the cubic through 5, 7, 8 and 8.5 misses a smooth
-    /// curve at 6 by 5/24 of its fourth derivative, the volumes' fourth differences at half a
-    /// millimetre give at most 0.23 mm³/mm⁴ (0.014 / 0.5⁴), so 0.1 mm³ allows twice that.
+    /// 6 is consistent with its neighbours: its volume lies within 0.1 mm³ of the cubic through
+    /// the volumes at 5, 7, 8 and 8.5. All of these volumes are built here, so the check finds a
+    /// volume at 6 off its neighbours' trend, not an error that moves every radius alike; the
+    /// comparison with SMLib's own build at 5 is the check against a build independent of the
+    /// recipe.
     #[test]
     fn a_g2_round_at_the_boss_foot_builds_at_each_half_millimetre_from_5_to_9() {
         let body = boss_on_rounded_plate();
@@ -3053,7 +3061,7 @@ mod tests {
         assert!(compared.contains(&5.0), "{compared:?}");
         assert!(added.windows(2).all(|w| matches!(w, [(_, a), (_, b)] if b > a)), "{added:?}");
         let at = |r: f64| added.iter().find(|(s, _)| *s == r).map(|&(_, v)| v).unwrap_or_else(|| panic!("G2 {r} is in the list"));
-        // Lagrange's cubic through 5, 7, 8 and 8.5, read at 6
+        // Lagrange's cubic through 5, 7, 8 and 8.5, read at 6: G2 6 consistent with its neighbours
         let nodes = [5.0, 7.0, 8.0, 8.5];
         let cubic: f64 = nodes.iter().map(|&n| at(n) * nodes.iter().filter(|&&k| k != n).map(|&k| (6.0 - k) / (n - k)).product::<f64>()).sum();
         assert!((at(6.0) - cubic).abs() < 0.1, "G2 6 adds {}, the cubic {cubic}", at(6.0));
@@ -3114,6 +3122,10 @@ mod tests {
 
         fn carried_face_survives(&self, c: &solidcore_ops::CarriedFace, joined: &Body, history: bool) -> Result<bool> {
             self.steps.carried_face_survives(c, joined, history)
+        }
+
+        fn cancelled(&self) -> bool {
+            self.steps.cancelled()
         }
     }
 
