@@ -1057,6 +1057,9 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> Option<Result<(), String
             let s = crate::documents::session_at(app, &design).unwrap_or(&app.session);
             let mut reply = json!({"path": s.path.clone().unwrap_or_else(|| request.path.clone()), "features": s.doc.features.len(),
                 "errors": s.model.results.iter().filter(|r| r.error.is_some()).count(), "name": s.doc.name});
+            if s.read_only {
+                reply["read_only"] = json!(true);
+            }
             if let Some(joined) = drawing_file {
                 reply["drawing_file"] = joined;
             }
@@ -3683,6 +3686,27 @@ M30
         let reply = rx.try_recv().unwrap();
         assert_eq!(reply["ok"], true, "{reply}");
         assert_eq!((app.docs.count(), app.docs.active), (2, 0), "must reuse open tab without creating a duplicate");
+        assert!(!app.session.read_only, "reusing an already-writable tab keeps its writable state");
+
+        // When the open tab itself is read-only, reusing it reports `read_only: true` and keeps saves refused.
+        let ro_file = dir.join("readonly.sc").to_string_lossy().into_owned();
+        part.execute("file.save_as", &json!({"path": ro_file})).unwrap();
+        let mut ro_session = Session::default();
+        ro_session.execute("doc.open", &json!({"path": ro_file, "read_only": true})).unwrap();
+        crate::documents::open_tab(&mut app, ro_session).unwrap();
+        crate::documents::new_tab(&mut app);
+        let (req_ro, rx_ro) = crate::control::ControlRequest::new(
+            "engine.execute",
+            json!({"command": "doc.open", "params": {"path": ro_file, "new_tab": false, "read_only": true}}),
+        );
+        assert!(control(&mut app, req_ro).is_none());
+        tick(&mut app, &egui::Context::default());
+        let reply_ro = rx_ro.try_recv().unwrap();
+        assert_eq!(reply_ro["ok"], true, "{reply_ro}");
+        assert_eq!(reply_ro["result"]["read_only"], true, "{reply_ro}");
+        assert_eq!((app.docs.count(), app.docs.active), (4, 2));
+        assert!(app.session.read_only);
+        assert!(app.run("file.save", json!({})).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

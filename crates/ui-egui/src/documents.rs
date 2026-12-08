@@ -2753,8 +2753,12 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
         && reuse_path(app, path)?
     {
         let s = session_at(app, path).unwrap_or(&app.session);
-        return Ok(json!({"path": path, "features": s.doc.features.len(),
-            "errors": s.model.results.iter().filter(|r| r.error.is_some()).count(), "name": s.doc.name}));
+        let mut reply = json!({"path": path, "features": s.doc.features.len(),
+            "errors": s.model.results.iter().filter(|r| r.error.is_some()).count(), "name": s.doc.name});
+        if s.read_only {
+            reply["read_only"] = json!(true);
+        }
+        return Ok(reply);
     }
     if app.agent_chat.following_document && !app.preferences.agent_follow_opened_tabs {
         open_tab_behind(app, Session::default())?;
