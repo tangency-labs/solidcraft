@@ -13,7 +13,6 @@
 mod aabb2;
 mod chain;
 pub mod det;
-pub mod interval;
 pub mod numbered;
 pub mod planar;
 mod plane;

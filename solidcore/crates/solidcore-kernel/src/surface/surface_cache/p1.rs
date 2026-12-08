@@ -2122,6 +2122,15 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
         Ok(())
     }
 
+    /// Takes the face binding of `other` ([`Self::bind_trimmed_face`]): a copy of a cache
+    /// standing for `other`, a cache made for the same surface, binds the face as `other`
+    /// does.
+    pub(crate) fn take_trimmed_face_of(&mut self, other: &Self) {
+        self.lazy_polar.clear();
+        self.trimmed_face = other.trimmed_face;
+        self.trimmed_face_key = other.trimmed_face_key;
+    }
+
     /// Records a face handle only after checking the source surface's owner key.
     pub(crate) fn bind_trimmed_face(&mut self, key: object::ObjectRef, face: O) -> Result<()> {
         self.lazy_polar.clear();
