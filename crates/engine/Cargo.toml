@@ -31,6 +31,9 @@ bundled-render-library = []
 raytrace-cpu = ["solidcraft-render/raytrace-cpu"]
 # Solidcore's own profiler, dumped as JSON Lines through `kernel::write_kernel_profiles`.
 solidcore-profile = ["solidcraft-kernel/solidcore-profile"]
+# solidcore held as if it were another kernel (`SOLIDCRAFT_KERNEL=loopback`), for measurement only
+# (solidcraft-kernel's `backend-loopback`); no build we ship turns it on.
+kernel-loopback = ["solidcraft-kernel/backend-loopback"]
 # Turns on the parameter-contract audit recorder (`SOLIDCRAFT_PARAM_AUDIT`, see
 # `src/schema/record.rs`), for checking a new contract against the whole test suite.
 param-audit = []
@@ -93,6 +96,7 @@ solidcraft-feature-forms = { workspace = true }
 solidcraft-sketch = { workspace = true }
 solidcraft-kernel = { workspace = true }
 cad-values = { workspace = true }
+cad-geom = { workspace = true }
 solidcraft-feature-cam = { workspace = true }
 solidcraft-doc = { workspace = true }
 solidcraft-dynamics = { workspace = true }

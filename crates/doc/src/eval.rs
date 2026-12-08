@@ -10,14 +10,15 @@ mod placed_mesh;
 mod placement_reuse;
 
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 
 use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcraft_geom::tess::TessPlan;
 use solidcraft_geom::{Mesh, UnitVec3, regions_apart};
+use solidcraft_kernel::api::TessPlan;
 use solidcraft_kernel::api::record::brep::part::Contact;
 use solidcraft_kernel::{self as kernel, Body, BoolOp};
 use solidcraft_sketch::{CurveKind, Profile, SolveReport, find_profiles};
@@ -270,7 +271,7 @@ impl ModelBody {
         if self.body.is_mesh() {
             return Err(DocError::Invalid("a mesh body has no exact faces: its cutting line cannot be closed by its tolerance".into()));
         }
-        Ok(self.body.record().tolerance)
+        Ok(self.body.tolerance())
     }
 
     /// The cutting line this body is cut along: `line` with each step no longer than
@@ -323,7 +324,7 @@ impl ModelBody {
                 match shortest {
                     Some(step) if !kernel::watch::cancelled() => DocError::Invalid(format!(
                         "the cutting line has a step of {step:.3e} mm, longer than the body's tolerance ({:.3e} mm) but too short, next to a part {:.3e} mm across, for the kernel to cut as two separate ends: lengthen the step or remove it",
-                        self.body.record().tolerance,
+                        self.body.tolerance(),
                         self.body.exact_bounds().map_or(f64::NAN, |b| b.diagonal())
                     )),
                     _ => e.into(),
@@ -722,13 +723,44 @@ impl ModelBody {
         self.plan_mesh_at(crate::display_quality::current())
     }
 
-    /// The display plan's mesh at a given display quality.
+    /// The display plan's mesh at a given display quality. At the level that plans at the
+    /// reference mesh's own tolerance (Normal), it is [`ModelBody::mesh`] when that is made
+    /// already: the same triangles, not evaluated a second time (#28219).
     pub fn plan_mesh_at(&self, q: crate::display_quality::DisplayQuality) -> Option<Arc<Mesh>> {
         self.plan_mesh
             .get(q.index())?
             .get_or_init(|| match self.mesh_placement.as_deref() {
                 Some(placed) => placed.plan_mesh(q, &self.name),
-                None => self.display_plan_at(q).and_then(|plan| self.body.mesh_of(&plan).ok()).map(Arc::new),
+                None => {
+                    // Planned first, as before: no plan is still no mesh, and the plan's cell is
+                    // filled as it was.
+                    let plan = self.display_plan_at(q)?;
+                    // The reference mesh is `self.body.mesh(t)` at `t` = (display_tol,
+                    // DISPLAY_ANGLE) ([`placed_mesh::reference_mesh`]), and for a body solidcore
+                    // plans itself (not a mesh body, not one another kernel holds, not a placed
+                    // copy showing its original's mesh moved) `Body::mesh(t)` is
+                    // `mesh_of(mesh_plan_shared(t))`, made here, kept by the body's memo or
+                    // found in the kernel's recent meshes, to the bit. The plan here is
+                    // `mesh_plan_shared` of the same body at (q.chord(size), q.angle()). When
+                    // both tolerances have the same bits (Normal, for a finite size), both
+                    // meshes are the same function of the same inputs. An empty reference (the
+                    // default a failed `Body::mesh` leaves) is not taken. The reference is only
+                    // taken when made: making it here would plan the body a second time.
+                    let reference_tolerance = solidcraft_kernel::MeshTolerance { chord: self.display_tol(), angle: Some(kernel::DISPLAY_ANGLE) };
+                    let plan_tolerance = solidcraft_kernel::MeshTolerance { chord: q.chord(self.body.size()), angle: Some(q.angle()) };
+                    if let Some(reference) = self.mesh.get()
+                        && reference.triangle_count() != 0
+                        && !self.body.is_mesh()
+                        && self.body.held_body().is_none()
+                        && self.body.display_share().is_none()
+                        && reference_tolerance.key() == plan_tolerance.key()
+                    {
+                        return Some(reference.clone());
+                    }
+                    #[cfg(test)]
+                    cost_tests::count_plan_mesh();
+                    self.body.mesh_of(&plan).ok().map(Arc::new)
+                }
             })
             .clone()
     }
@@ -910,11 +942,7 @@ impl ModelBody {
     /// see [`crate::display_quality::refinement_for`]). Step 0 is the cached plan at `q`; finer
     /// steps are made on each call and kept by the viewport, which evicts them when it runs over
     /// its budget. `None` when the body has no plan at that step.
-    pub fn refined_display(
-        &self,
-        q: crate::display_quality::DisplayQuality,
-        k: u8,
-    ) -> Option<(Arc<solidcraft_kernel::services::tess::TessPlan>, Arc<Mesh>)> {
+    pub fn refined_display(&self, q: crate::display_quality::DisplayQuality, k: u8) -> Option<(Arc<TessPlan>, Arc<Mesh>)> {
         if k == 0 {
             return Some((self.display_plan_at(q)?, self.plan_mesh_at(q)?));
         }
@@ -925,32 +953,22 @@ impl ModelBody {
     /// what [`ModelBody::refinement_identity`] names: a rigidly placed copy's definition, or the
     /// body itself. Every placement of a part, and every pose a motion study moves it to, is
     /// drawn from the one refinement ([`ModelBody::refined_in_place`]).
-    pub fn refined_source(
-        &self,
-        q: crate::display_quality::DisplayQuality,
-        k: u8,
-    ) -> Option<(Arc<solidcraft_kernel::services::tess::TessPlan>, Arc<Mesh>)> {
+    pub fn refined_source(&self, q: crate::display_quality::DisplayQuality, k: u8) -> Option<(Arc<TessPlan>, Arc<Mesh>)> {
         let body = self.mesh_placement.as_deref().map_or(&self.body, placed_mesh::PlacedMesh::body);
-        let plan = match body.mesh_plan(&solidcraft_kernel::MeshTolerance { chord: q.refined_chord(body.size(), k), angle: Some(q.refined_angle(k)) })
-        {
-            Ok(plan) => plan,
+        match body.mesh_plan_and_mesh(&solidcraft_kernel::MeshTolerance { chord: q.refined_chord(body.size(), k), angle: Some(q.refined_angle(k)) }) {
+            Ok((plan, mesh)) => Some((plan, Arc::new(mesh))),
             Err(e) => {
                 log::debug!("{}: no display plan refined {k} steps ({e})", self.name);
-                return None;
+                None
             }
-        };
-        let mesh = body.mesh_of(&plan).ok()?;
-        Some((Arc::new(plan), Arc::new(mesh)))
+        }
     }
 
     /// A refinement [`ModelBody::refined_source`] made, in this body's place: moved by its
     /// placement, or the very same plan and mesh for a body that is its own definition.
-    pub fn refined_in_place(
-        &self,
-        (plan, mesh): &(Arc<solidcraft_kernel::services::tess::TessPlan>, Arc<Mesh>),
-    ) -> (Arc<solidcraft_kernel::services::tess::TessPlan>, Arc<Mesh>) {
+    pub fn refined_in_place(&self, (plan, mesh): &(Arc<TessPlan>, Arc<Mesh>)) -> (Arc<TessPlan>, Arc<Mesh>) {
         match self.mesh_placement.as_deref() {
-            Some(placed) => (Arc::new(plan.transformed(placed.transform())), Arc::new(placed.moved(mesh))),
+            Some(placed) => (Arc::new(solidcraft_kernel::transformed_plan(plan, placed.transform())), Arc::new(placed.moved(mesh))),
             None => (plan.clone(), mesh.clone()),
         }
     }
@@ -2248,6 +2266,8 @@ struct CachedEval<S> {
     state: S,
     /// Built under `Validation::Off` with its steps recorded ([`UncheckedBuild`]).
     unchecked: Option<Arc<UncheckedBuild>>,
+    /// The kernel families it used ([`FeatureResult::results`]).
+    results: Option<kernel::result_versions::Used>,
 }
 
 /// A feature a live preview built under `Validation::Off` with its steps recorded
@@ -2595,6 +2615,7 @@ impl<S> CachedEval<S> {
             ms: self.ms,
             state,
             unchecked: self.unchecked.clone(),
+            results: self.results,
         }
     }
 }
@@ -3089,6 +3110,11 @@ pub struct FeatureResult {
     pub stale: bool,
     #[serde(skip)]
     pub(crate) fingerprint: u64,
+    /// The kernel families evaluating it used, which its saved result keeps as its tag
+    /// ([`kernel::result_versions`]). `None` when that is not known: taken from a saved model that
+    /// kept no tag, or from a preview's build.
+    #[serde(skip)]
+    pub(crate) results: Option<kernel::result_versions::Used>,
     /// Taken from a saved model that did not keep this feature's state (#3220): `state` only
     /// stands in for it until [`Model::evaluate`] evaluates the feature again, which
     /// [`Model::adopt`] does before the model is used.
@@ -3106,6 +3132,24 @@ pub struct FeatureResult {
 }
 
 impl FeatureResult {
+    /// The digest of the feature's inputs: its definition, the values it reads and every feature
+    /// before it. A saved result is taken only by a feature with the same fingerprint.
+    pub fn fingerprint(&self) -> u64 {
+        self.fingerprint
+    }
+
+    /// The kernel families evaluating the feature used, with this build's number for each: the tag
+    /// its saved result keeps ([`kernel::result_versions::tag`]). `None` when that is not known.
+    pub fn result_tag(&self) -> Option<Vec<(&'static str, u32)>> {
+        self.results.map(kernel::result_versions::tag)
+    }
+
+    /// Whether this result's state was omitted from a thinned model cache and has not been
+    /// reconstructed by [`Model::evaluate`] yet.
+    pub fn is_unkept(&self) -> bool {
+        self.unkept
+    }
+
     /// Distance in mm the hole's start moved from its position to the entry face, if it moved.
     pub fn hole_start_distance(&self) -> Option<f64> {
         if self.skipped || self.error.is_some() {
@@ -3334,6 +3378,13 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // section, tangent joints beside a corner, rails turning smooth sections), with or
         // without rails.
         "loft-pairing-16528".hash(&mut h);
+    }
+    if let FeatureKind::Extrude { thin: Some(_), extent, .. } = &f.kind
+        && extent.taper.is_some()
+    {
+        // Saved tapered thin extrudes predating a closed curve's wall keeping its thickness
+        // (#7016) rebuild once.
+        "thin-taper-7016".hash(&mut h);
     }
     if let FeatureKind::Loft { sections, .. } = &f.kind
         && sections.iter().any(|s| doc.feature(s.sketch.0).is_some_and(|g| g.component != f.component))
@@ -8477,6 +8528,12 @@ impl Model {
         self.import_digests.heal_digest(id)
     }
 
+    /// Whether any feature result still holds a stand-in state from a thinned model cache
+    /// ([`Model::adopt_final_only`]) rather than its own evaluated state.
+    pub fn has_unkept(&self) -> bool {
+        self.results.iter().any(|r| r.unkept)
+    }
+
     /// The final model state, with the design's weld beads ([`Model::lay_weld_beads`]).
     pub fn state(&self) -> Arc<ModelState> {
         let base = self.state_without_beads();
@@ -8819,7 +8876,7 @@ impl Model {
                     s.advance(&mut resolved_joints, vals, f, &prev_state, &state);
                 }
             }
-            r.id == f.id && r.fingerprint == prev && posed
+            !r.unkept && r.id == f.id && r.fingerprint == prev && posed
         })
     }
 
@@ -8838,7 +8895,7 @@ impl Model {
     /// fingerprint leaves the placement out, and `ahead` may be a model built before the bodies
     /// it places moved (another configuration row's).
     pub fn prime_also(&mut self, ahead: &Model) {
-        let results = ahead.results.iter().filter(|r| !r.skipped && !r.stale).map(|r| (r.id, r.clone())).collect();
+        let results = ahead.results.iter().filter(|r| !r.skipped && !r.stale && !r.unkept).map(|r| (r.id, r.clone())).collect();
         self.primed.push(Primed {
             context: ahead.context,
             validation: ahead.validation,
@@ -9266,6 +9323,7 @@ impl Model {
                         skipped: true,
                         stale: false,
                         fingerprint: fp,
+                        results: Some(kernel::result_versions::Used::default()),
                         unkept: false,
                         unkept_error: false,
                         state: state.clone(),
@@ -9304,6 +9362,7 @@ impl Model {
                         skipped: false,
                         stale: false,
                         fingerprint: fp,
+                        results: Some(kernel::result_versions::Used::default()),
                         unkept: false,
                         unkept_error: false,
                         state: state.clone(),
@@ -9365,6 +9424,7 @@ impl Model {
                                 ms: r.ms,
                                 state: r.state.clone(),
                                 unchecked: r.unchecked.clone(),
+                                results: r.results,
                             },
                             r.state.added_bytes(&state),
                         );
@@ -9430,6 +9490,7 @@ impl Model {
                         skipped: false,
                         stale: false,
                         fingerprint: fp,
+                        results: c.results,
                         unkept: false,
                         unkept_error: false,
                         state: state.clone(),
@@ -9527,6 +9588,7 @@ impl Model {
                                 ms: r.ms,
                                 state: next.clone(),
                                 unchecked: None,
+                                results: None,
                             };
                             // Held while a check before it, or its own, runs.
                             let entry = CacheEntry { key: key.whole, feature: f.id, bytes: next.added_bytes(&state), whole, change: None };
@@ -9551,6 +9613,7 @@ impl Model {
                             skipped: false,
                             stale: false,
                             fingerprint: fp,
+                            results: None,
                             unkept: false,
                             unkept_error: false,
                             state: state.clone(),
@@ -9627,6 +9690,7 @@ impl Model {
                 let before = state.clone();
                 // A kernel call that failed before this feature is not its failure.
                 kernel::failure::clear();
+                let _ = kernel::result_versions::take_used();
                 let t0 = now();
                 let (mut next, cached, prefetched_change) = match (reused, prefetched_use) {
                     (Some((next, c)), _) => {
@@ -9872,6 +9936,16 @@ impl Model {
                     (None, Some(x)) => x.ms,
                     (None, None) => t0.elapsed().as_secs_f64() * 1000.0,
                 };
+                // What it used, as the evaluation that made it did when it was taken from one.
+                let results = match &cached {
+                    Some(c) => c.results,
+                    // An import is a file read, whether or not this evaluation read it again
+                    // (an import kept from an earlier read calls no exchange operation).
+                    None if matches!(f.kind, FeatureKind::Import { .. }) => {
+                        Some(kernel::result_versions::take_used().with(kernel::result_versions::Family::Exchange))
+                    }
+                    None => Some(kernel::result_versions::take_used()),
+                };
                 let internal = matches!(r, Err(kernel::KernelError::Internal(_)));
                 // What it changed, when that is only what it read: kept for whatever the rest of the
                 // model holds, and its bodies are known by what it read.
@@ -10012,6 +10086,7 @@ impl Model {
                         ms,
                         state: state.clone(),
                         unchecked: unchecked.clone(),
+                        results,
                     };
                     // (a change is made again on other bodies: never a build to take unchecked)
                     let change =
@@ -10046,6 +10121,7 @@ impl Model {
                     skipped: false,
                     stale: false,
                     fingerprint: fp,
+                    results,
                     unkept: false,
                     unkept_error: false,
                     state: state.clone(),
@@ -10157,10 +10233,7 @@ impl Model {
 
 fn bodies_changed(a: &ModelState, b: &ModelState) -> bool {
     a.bodies.len() != b.bodies.len()
-        || a.bodies
-            .iter()
-            .zip(&b.bodies)
-            .any(|(x, y)| x.name != y.name || x.component != y.component || !std::ptr::eq(x.body.record(), y.body.record()))
+        || a.bodies.iter().zip(&b.bodies).any(|(x, y)| x.name != y.name || x.component != y.component || !x.body.same_shape(&y.body))
 }
 
 fn solve_step_joints_with(d: &mut Document, state: &ModelState, has_base_joints: bool, moved_occs: &std::collections::BTreeSet<u64>) -> bool {
@@ -10517,8 +10590,7 @@ impl CaptureStepper {
     fn joint_inputs_change(&self, a: &ModelState, b: &ModelState) -> JointInputChange {
         let mut change = JointInputChange::None;
         if bodies_changed(a, b) {
-            let same_body =
-                |x: &ModelBody, y: &ModelBody| x.name == y.name && x.component == y.component && std::ptr::eq(x.body.record(), y.body.record());
+            let same_body = |x: &ModelBody, y: &ModelBody| x.name == y.name && x.component == y.component && x.body.same_shape(&y.body);
             let mut body_change = if self.any_component_dirty {
                 diff_iter(a.bodies.iter(), b.bodies.iter(), same_body)
             } else if !self.joint_components.is_empty() {
@@ -11161,6 +11233,47 @@ fn drafted_tool(
     let body = kernel::extrude_tapered_between(start_plane, r, from, to, 0.0, sign, taper, corner)?;
     Ok(roles.tool(body, None))
 }
+
+/// The thin wall `r` of one closed chain of curves of `ss` (its outline the chain's outer side,
+/// `hole` its inner side) drafted by `taper` over `len` along `sign` times the normal of
+/// `start_plane`, both sides leaning the way the outline does: the wall's section at every height
+/// is the section at the start moved out (or in) with its curves, so the wall is as thick across
+/// at the end as at the start. A profile with a hole leans the hole's side the other way, as the
+/// material round a hole does ([`drafted_tool`]), which made such a wall thicker as it rose
+/// (#7016). Built as the outline drafted, less the inner side drafted as an outline of its own;
+/// that one runs past both ends, so no face of it lies on a cap. Refused where the taper closes
+/// either side. The faces are named as [`drafted_tool`] names them: the caps by `caps` and their
+/// synonyms, the sides by the curves they run beside (`thin`).
+#[allow(clippy::too_many_arguments)]
+fn drafted_closed_wall(
+    ss: &SolvedSketch,
+    r: &Region2,
+    hole: &Loop2,
+    start_plane: &Plane,
+    len: f64,
+    sign: f64,
+    taper: f64,
+    corner: Option<kernel::DraftCorner>,
+    (caps, cap_synonyms): (&[Option<String>; 2], &[Vec<String>; 2]),
+    thin: Option<&crate::lineage::ThinWallRoles>,
+    notes: &mut Vec<String>,
+) -> Result<Traced> {
+    let outline = Region2 { outer: r.outer.clone(), holes: Vec::new() };
+    let inner = Region2 { outer: hole.clone(), holes: Vec::new() };
+    let roles =
+        crate::lineage::ProfileRoles { sketch: Some(ss), region: Some(&outline), caps: caps.clone(), cap_synonyms: cap_synonyms.clone(), thin };
+    let wall = drafted_tool(ss, &outline, start_plane, (0.0, len), sign, taper, corner, roles, notes)?;
+    // The inner side's caps lie outside the wall: they name nothing.
+    let roles = crate::lineage::ProfileRoles { sketch: Some(ss), region: Some(&inner), caps: [None, None], cap_synonyms: Default::default(), thin };
+    let past = CLOSED_WALL_PAST * len.max(1.0);
+    let cut = drafted_tool(ss, &inner, start_plane, (-past, len + past), sign, taper, corner, roles, notes)?;
+    let made = kernel::boolean(&wall.body, &cut.body, BoolOp::Cut)?.ok_or_else(|| DocError::Invalid("the taper closes the thin wall".into()))?;
+    Ok(Traced::step(made, &[&wall, &cut]))
+}
+
+/// How far past each end the inner side of a tapered closed thin wall is built before it is cut
+/// out ([`drafted_closed_wall`]), as a share of the extrude's length (of 1 mm for a shorter one).
+const CLOSED_WALL_PAST: f64 = 1e-3;
 
 /// The corner rule a taper takes for profile `r` of `ss` when the user chose none: preserve
 /// curvature, unless a corner of the profile cannot keep it exactly (a curve that is neither a
@@ -15248,7 +15361,7 @@ fn free_start_in(st: &ModelState, scope: &[String], p: Vec3, dir: Vec3) -> FreeS
     let (mut edge, mut grazed) = (None, false);
     for b in st.bodies.iter().filter(|b| in_hole_scope(scope, b)) {
         let Ok(bounds) = b.body.exact_bounds() else { continue };
-        if !line_meets_box(p, dir, &bounds.inflated(b.body.record().tolerance.max(HOLE_EDGE_BAND))) {
+        if !line_meets_box(p, dir, &bounds.inflated(b.body.tolerance().max(HOLE_EDGE_BAND))) {
             continue;
         }
         match b.body.classify_point(p) {
@@ -17431,14 +17544,17 @@ fn thin_curves(ss: &SolvedSketch, thin: &crate::ThinWall) -> Result<Vec<Vec<cad_
         .collect()
 }
 
-/// The regions a thin extrude's wall covers in its sketch.
-pub(crate) fn thin_regions(vals: &BTreeMap<String, Value>, ss: &SolvedSketch, thin: &crate::ThinWall) -> Result<Vec<Region2>> {
+/// The regions a thin extrude's wall covers in its sketch, each with whether it is the wall of
+/// one closed chain of curves that no other curve meets
+/// (`solidcraft_sketch::thin_wall_regions_closed`): its outline is the chain's outer side and its
+/// one hole the chain's inner side.
+fn thin_regions_closed(vals: &BTreeMap<String, Value>, ss: &SolvedSketch, thin: &crate::ThinWall) -> Result<Vec<(Region2, bool)>> {
     if thin.curves.is_empty() || thin.curves.len() > 1000 {
         return Err(DocError::Invalid("a thin extrude needs 1…1000 sketch curves".into()));
     }
     let (inside, outside) = thin_distances(vals, thin)?;
     let curves = thin_curves(ss, thin)?;
-    solidcraft_sketch::thin_wall_regions(&curves, inside, outside).map_err(|e| DocError::Invalid(format!("thin wall: {e}")))
+    solidcraft_sketch::thin_wall_regions_closed(&curves, inside, outside).map_err(|e| DocError::Invalid(format!("thin wall: {e}")))
 }
 
 /// The body one side of an extrude To Object from `sketch`, authored in `component`, runs to:
@@ -17724,8 +17840,15 @@ fn feature_tools_with_constructor(
         FeatureKind::Form { .. } => Ok(vec![form_tool(doc, vals, f, st)?.tool]),
         FeatureKind::Extrude { sketch, profiles, extent, operation, targets, thin } => {
             let ss = constructor_profile_in_frame(doc, require_sketch(doc, st, sketch.0, "sketch")?, f)?;
+            // Which regions are a closed curve's thin wall (see `thin_regions_closed`); none
+            // without a thin wall.
+            let mut closed_walls: Vec<bool> = Vec::new();
             let regions = match thin {
-                Some(thin) => thin_regions(vals, &ss, thin)?,
+                Some(thin) => {
+                    let (regions, closed): (Vec<Region2>, Vec<bool>) = thin_regions_closed(vals, &ss, thin)?.into_iter().unzip();
+                    closed_walls = closed;
+                    regions
+                }
                 None if SLIVERS.with(|s| s.wanted.get()) => {
                     let picked = select_profiles(&ss, profiles)?;
                     let all: Vec<Region2> = ss.profiles.iter().map(|p| p.region.clone()).collect();
@@ -18358,7 +18481,27 @@ fn feature_tools_with_constructor(
                 let mut notes = Vec::new();
                 let mut tools: Vec<Traced> = regions
                     .iter()
-                    .map(|r| {
+                    .enumerate()
+                    .map(|(k, r)| {
+                        // A closed curve's thin wall keeps its thickness (#7016): both of its
+                        // sides lean the way the outer one does. Its outline alone is drafted,
+                        // and its inner side, drafted the same way as an outline of its own,
+                        // is cut out of that.
+                        if let (Some(true), [hole]) = (closed_walls.get(k), r.holes.as_slice()) {
+                            return drafted_closed_wall(
+                                &ss,
+                                r,
+                                hole,
+                                &start_plane,
+                                len,
+                                sign,
+                                taper,
+                                extent.corner,
+                                (&caps, &cap_synonyms),
+                                thin_roles.as_ref(),
+                                &mut notes,
+                            );
+                        }
                         let roles = crate::lineage::ProfileRoles {
                             sketch: Some(&ss),
                             region: Some(r),
@@ -19836,7 +19979,6 @@ fn from_profile_on_closed_edge_path(
     start: Vec3,
 ) -> Vec<kernel::PathSeg> {
     let flat = |groups: &[Vec<kernel::PathSeg>]| groups.iter().flatten().copied().collect::<Vec<_>>();
-    let record = body.record();
     let size: f64 = groups.iter().flatten().filter_map(kernel::PathSeg::length).sum();
     if !start.is_finite() || !(size > 0.0 && size.is_finite()) {
         return flat(&groups);
@@ -19844,7 +19986,7 @@ fn from_profile_on_closed_edge_path(
     // The chain's point nearest the profile: the edge it is on, and the parameter there.
     let mut best: Option<(usize, f64, Vec3)> = None;
     for (k, (edge, _)) in chain.iter().enumerate() {
-        let Some(e) = record.edges.get(*edge) else { continue };
+        let Some(e) = body.edge_exact(*edge) else { continue };
         let Some((t, q)) = closest_on_curve(e.parameters(), e.interval, start) else { continue };
         if best.as_ref().is_none_or(|(_, _, bq)| q.dist(start) < bq.dist(start)) {
             best = Some((k, t, q));
@@ -19856,7 +19998,7 @@ fn from_profile_on_closed_edge_path(
     if profile.is_some_and(|profile| profile.height(q).abs() > near) {
         return flat(&groups);
     }
-    let (Some(g), Some(e)) = (groups.get(k), record.edges.get(chain[k].0)) else { return flat(&groups) };
+    let (Some(g), Some(e)) = (groups.get(k), body.edge_exact(chain[k].0)) else { return flat(&groups) };
     let Some(last) = g.last() else { return flat(&groups) };
     // The crossing at a joint, within the same distance: an end of the edge, or where two of the
     // exact pieces it is made of meet (a circle's quarter turns). The chain is begun there, its
@@ -19915,7 +20057,7 @@ fn rotate(groups: &[Vec<kernel::PathSeg>], k: usize) -> Vec<kernel::PathSeg> {
 /// The point of the record curve `c` on `[t0, t1]` nearest `p`, and the parameter there: the
 /// curve sampled and the nearest sample's piece narrowed.
 fn closest_on_curve(c: &solidcraft_kernel::api::record::brep::Curve, [t0, t1]: [f64; 2], p: Vec3) -> Option<(f64, Vec3)> {
-    let eval = solidcraft_kernel::services::brep::eval::CurveEval::new(c).ok()?;
+    let eval = solidcraft_kernel::record_eval().curve(c).ok()?;
     /// Samples along the curve to find the nearest piece.
     const SAMPLES: usize = 64;
     let step = (t1 - t0) / SAMPLES as f64;
@@ -20426,7 +20568,7 @@ fn drop_scaled_threads(st: &mut ModelState, bodies: &[crate::BodyName], origin: 
 }
 
 /// Reflection in a plane (column-major).
-fn mirror_matrix(pl: &Plane) -> Mat {
+pub(crate) fn mirror_matrix(pl: &Plane) -> Mat {
     let n = pl.normal();
     let d = pl.origin.dot(n);
     let m = |i: usize, j: usize| {
@@ -22084,7 +22226,7 @@ fn source_pattern_transforms(
                 Some(body) => {
                     let start = path_edges.first().map(|p| p.0).unwrap_or(Vec3::new(f64::NAN, f64::NAN, f64::NAN));
                     let segs = kernel::PathSeg::flattened(&edge_path_segments(st, body, path_edges, start, None)?);
-                    let normal = kernel::PathSeg::plane_normal(&segs, 1e-6);
+                    let normal = kernel::path_plane_normal(&segs, 1e-6);
                     if *orient && normal.is_none() {
                         return Err(DocError::Invalid("copies turn with the path only along a path in one plane".into()));
                     }
@@ -22334,7 +22476,7 @@ fn wrap_along(d: f64, total: f64) -> f64 {
 
 /// How far along `segs` the point nearest `q` is (#22097).
 fn nearest_along(segs: &[kernel::PathSeg], q: Vec3) -> f64 {
-    let Some((i, f)) = kernel::PathSeg::nearest(segs, q) else { return 0.0 };
+    let Some((i, f)) = kernel::path_nearest(segs, q) else { return 0.0 };
     let before: f64 = segs.iter().take(i).map(seg_len).sum();
     let at = before + f.clamp(0.0, 1.0) * segs.get(i).map_or(0.0, seg_len);
     if at.is_finite() { at } else { 0.0 }
@@ -25718,7 +25860,7 @@ fn height_at(end: ObjectEnd, st: &ModelState, face: Option<(usize, usize)>, plan
         if !b.body.is_mesh()
             && let Ok(hits) = b.body.face_hits_by_ray([centre.x, centre.y, centre.z], [dir.x, dir.y, dir.z])
         {
-            let on_face = b.body.record().tolerance;
+            let on_face = b.body.tolerance();
             let (near, beyond) = hits.split_at(hits.partition_point(|hit| hit.distance <= on_face));
             hits_centre |= near.iter().any(|hit| hit.face == fi);
             return beyond.iter().find(|hit| hit.face == fi).map(|hit| h(centre + dir * hit.distance));
@@ -27591,10 +27733,13 @@ fn eval_feature_kind(
             // as the copies of a tapped hole do.
             let unthreaded = hole_threads(doc, vals, st, f, f.id, spots.iter().map(|spot| spot.at), dir, &reaches, removed_nothing, None)?;
             if unthreaded > 0 {
-                let note = if unthreaded == 1 {
+                // The wording follows the spot count: one unthreaded spot of several is not the
+                // whole feature unthreaded.
+                let total = spots.len();
+                let note = if total <= 1 {
                     "the hole is not threaded: its wall cannot take the thread".to_string()
                 } else {
-                    format!("{unthreaded} holes are not threaded: their walls cannot take the thread")
+                    format!("{unthreaded} of {total} holes are not threaded: their walls cannot take the thread")
                 };
                 append_warning(warning, note);
             }
