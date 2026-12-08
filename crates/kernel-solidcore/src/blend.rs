@@ -2320,19 +2320,11 @@ fn concave_round_centre(rec: &Faces, e: usize, r: Option<f64>) -> Option<(Vec3, 
 /// blend there, so the reason and the way out are named.
 pub(crate) fn with_continuation(e: KernelError, next: Option<Vec3>) -> KernelError {
     let Some(p) = next else { return e };
-    let code = crate::failure::code_for(&e);
-    let why = format!(
+    e.and_said(&format!(
         " (a picked edge continues tangentially into the edge at ({:.3}, {:.3}, {:.3}), which is not blended with it, and the blend \
          cannot end there: with tangent propagation on, tangent_chain: true, its tangent chain is blended as one)",
         p.x, p.y, p.z
-    );
-    let error = match e {
-        KernelError::Invalid(m) => KernelError::Invalid(m + &why),
-        e @ (KernelError::Failed(_) | KernelError::Wrapper { .. }) => e.failed_and(&why),
-        KernelError::TooLarge(m) => KernelError::TooLarge(m + &why),
-        e => e,
-    };
-    crate::failure::remember(error, code)
+    ))
 }
 
 #[cfg(test)]

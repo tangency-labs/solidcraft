@@ -7010,79 +7010,53 @@ mod tests {
     }
 
     #[test]
-    fn finished_box_shells_into_a_closed_wall() {
-        // #24961: the patches of a finished Form met at each star point with different normals,
-        // and Shell refused the gap that left in the offset, even on the unedited Box.
-        // (Tests certify whatever the design says: the seams' offsets are proved apart.)
-        let mut s = Session::default();
-        finished_box_shelled_at_08(&mut s);
-        assert_eq!(unchecked_faces(&s), 0, "every proof");
-    }
-
-    #[test]
-    fn finished_box_shells_into_a_closed_wall_with_certify_geometry_off() {
-        // #24961 as a new design runs it: "Certify geometry" off, so the seams' two offsets are
-        // told apart by dropping points of the one onto the other, between the stations where
-        // they agree, and not by the proof. The three points read before (a quarter, a half
-        // and three quarters) take them for one curve: the shell then fails as built with the
-        // setting off and is built again certified, so it comes out all the same, by the proof
-        // and after the failed attempt. Built off, the wall's faces are left unchecked; built
-        // again certified, none is.
+    fn a_finished_form_moved_into_a_component_shells_under_its_own_names() {
+        // #24961, as a new design runs it: "Certify geometry" off. A long box has straight seams.
         solidcraft_kernel::rigor::following_designs(|| {
             let mut s = Session::default();
-            assert!(!s.doc.certify_geometry, "a new design: off");
-            finished_box_shelled_at_08(&mut s);
-            assert!(unchecked_faces(&s) > 0, "built with the setting off, not again certified");
+            assert!(!s.doc.certify_geometry);
+            s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[160,40,40],"segments":[4,1,1]})).unwrap();
+            s.execute("form.prototype.commit", &json!({"tolerance":0.02})).unwrap();
+            let form = s.doc.features.iter().find(|f| matches!(f.kind, crate::doc::FeatureKind::Form { .. })).unwrap().id;
+            s.execute("solid.move", &json!({"bodies":["Body1"],"translate":[5,0,300],"axis":[0,0.6,0.8],"angle":30})).unwrap();
+            s.execute("component.from_bodies", &json!({"bodies":["Body1"]})).unwrap();
+            let names = |s: &Session| {
+                let body = &s.model.state().bodies[0];
+                assert!((0..body.body.face_count()).all(|face| crate::doc::naming::face_name_exact(body, face)));
+                crate::doc::naming::face_names(body).as_ref().clone()
+            };
+            let made = |s: &Session| s.model.result(form).unwrap().state.bodies[0].body.clone();
+            let (form_names, before) = (names(&s), made(&s));
+            s.execute("solid.shell", &json!({"faces":[],"thickness":0.8,"body":"Body1"})).unwrap();
+            assert!(made(&s).same(&before), "the Form builds the same with a Shell after it");
+            assert!(form_names.iter().all(|n| names(&s).contains(n)), "{form_names:?} {:?}", names(&s));
+            let wall = s.execute("inspect.measure", &json!({})).unwrap()["bodies"][0]["kernel"].clone();
+            // The 18 patches and their offsets, each inner seam one edge.
+            assert_eq!(wall, json!({"faces": 36, "edges": 72, "vertices": 40, "shells": 2}));
+            let unchecked: usize = s.model.state().bodies.iter().map(|b| b.body.unchecked_faces().len()).sum();
+            assert!(unchecked > 0, "built with the setting off, not again certified");
         });
     }
 
     #[test]
-    fn a_finished_box_moved_after_its_form_is_shelled_as_it_is_and_a_refusal_says_why() {
-        // #24961: only a Form's body that reaches the Shell as its Form made it is fitted again;
-        // a moved one is shelled as it is, and the Shell's refusal says so. (A wall of 0 is
-        // refused before any offset is built, so the test stays quick.)
-        let mut s = Session::default();
-        s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,40,40],"segments":[1,1,1]})).unwrap();
-        s.execute("form.prototype.commit", &json!({"tolerance":0.02})).unwrap();
-        s.execute("solid.move", &json!({"bodies":["Body1"],"translate":[5,0,0]})).unwrap();
-        let error = s.execute("solid.shell", &json!({"faces":[],"thickness":0,"body":"Body1"})).unwrap_err().to_string();
-        assert!(
-            error.contains("shell thickness must be positive; the body of Form `") && error.contains("a feature after the Form changed it"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn a_finished_box_moved_after_its_form_still_takes_a_thin_wall() {
-        // #24961: each patch of a moved Form's body is still fitted on its own, with normals
-        // 2.97° apart at the corners. A wall of 0.2 builds on it because a trim that stands in
-        // raises its edge to span the gap at each corner; without that raise it is refused.
-        let mut s = Session::default();
-        s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,40,40],"segments":[1,1,1]})).unwrap();
-        s.execute("form.prototype.commit", &json!({"tolerance":0.02})).unwrap();
-        s.execute("solid.move", &json!({"bodies":["Body1"],"translate":[5,0,0]})).unwrap();
-        s.execute("solid.shell", &json!({"faces":[],"thickness":0.2,"body":"Body1"})).unwrap();
-        let wall = s.execute("inspect.measure", &json!({})).unwrap()["bodies"][0].clone();
-        assert_eq!(wall["kernel"], json!({"faces": 12, "edges": 24, "vertices": 16, "shells": 2}));
-    }
-
-    #[test]
-    fn a_finished_quadball_takes_a_wall_of_2() {
-        // #24961: fitted again, the quadball's patches share a tangent plane at each star point,
-        // and a trim that only stands in must not raise its edge to its own distance there: the
-        // result's check refuses the wall with the edges raised.
-        let mut s = Session::default();
-        s.execute("form.prototype.create", &json!({"primitive":"quadball","size":40})).unwrap();
-        s.execute("form.prototype.commit", &json!({"tolerance":0.02})).unwrap();
-        s.execute("solid.shell", &json!({"faces":[],"thickness":2,"body":"Body1"})).unwrap();
-        let wall = s.execute("inspect.measure", &json!({})).unwrap()["bodies"][0].clone();
-        assert_eq!(wall["kernel"], json!({"faces": 48, "edges": 96, "vertices": 52, "shells": 2}));
+    fn a_finished_form_with_a_hole_shells_as_it_is() {
+        // #24961: its patches' offsets part at each star point, and an edge spans the gap there.
+        // "Certify geometry" off, as a new design has it.
+        solidcraft_kernel::rigor::following_designs(|| {
+            let mut s = Session::default();
+            s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,40,40],"segments":[1,1,1]})).unwrap();
+            s.execute("form.prototype.commit", &json!({"tolerance":0.02})).unwrap();
+            s.execute("solid.cylinder", &json!({"radius":3,"height":60,"base":[0,0,-30],"operation":"cut","targets":["Body1"]})).unwrap();
+            s.execute("solid.shell", &json!({"faces":[],"thickness":0.1,"body":"Body1"})).unwrap();
+            let wall = s.execute("inspect.measure", &json!({})).unwrap()["bodies"][0]["kernel"].clone();
+            // The six patches and the hole, and their offsets.
+            assert_eq!(wall, json!({"faces": 14, "edges": 30, "vertices": 20, "shells": 2}));
+        });
     }
 
     #[test]
     fn a_finished_open_box_thickens_into_a_closed_wall() {
-        // #24961: Surface Thicken of an open Form fits it again with one tangent plane at each
-        // star point, as Shell does; with each patch fitted on its own it was refused.
+        // #24961
         let mut s = Session::default();
         s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,40,40],"segments":[1,1,1]})).unwrap();
         s.execute("form.prototype.topology", &json!({"tool":"delete_faces","faces":[0]})).unwrap();
@@ -7092,63 +7066,5 @@ mod tests {
         let wall = measured["bodies"].as_array().unwrap().iter().find(|b| b["closed"] == true).cloned().unwrap_or_default();
         // Five patches, their offsets and the four strips round the rim.
         assert_eq!(wall["kernel"], json!({"faces": 14, "edges": 28, "vertices": 16, "shells": 1}), "{measured}");
-    }
-
-    fn unchecked_faces(s: &Session) -> usize {
-        s.model.state().bodies.iter().map(|b| b.body.unchecked_faces().len()).sum()
-    }
-
-    fn finished_box_shelled_at_08(s: &mut Session) {
-        s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,40,40],"segments":[1,1,1]})).unwrap();
-        s.execute("form.prototype.commit", &json!({"tolerance":0.02})).unwrap();
-        let body = |s: &mut Session| s.execute("inspect.measure", &json!({})).unwrap()["bodies"][0].clone();
-        let outer = body(s);
-        assert_eq!((outer["faces"].as_u64(), outer["edges"].as_u64(), outer["vertices"].as_u64()), (Some(6), Some(12), Some(8)));
-        // Finish fits each patch on its own, as it did before #24961 (and as fast), and the Form
-        // stays so with a Shell after it: the Shell fits it again with one tangent plane at each
-        // star point and shells that in the Form body's place, under its names.
-        let (form, definition) = s
-            .doc
-            .features
-            .iter()
-            .find_map(|f| match &f.kind {
-                crate::doc::FeatureKind::Form { definition, .. } => Some((f.id, definition.as_ref().clone())),
-                _ => None,
-            })
-            .unwrap();
-        let made = |s: &Session| s.model.result(form).unwrap().state.bodies.iter().find(|b| b.feature == form).unwrap().body.clone();
-        let independent = crate::doc::forms::convert(&definition, 0.02).unwrap().0;
-        let shared = crate::doc::forms::convert_with(&definition, 0.02, crate::doc::forms::StarFit::SharedTangentPlane).unwrap().0;
-        assert!(independent.record() != shared.record());
-        assert!(made(s).record() == independent.record(), "Finish: the independent fit");
-        let names = |s: &Session| {
-            let state = s.model.state();
-            let b = &state.bodies[0];
-            let exact = (0..b.body.face_count()).all(|face| crate::doc::naming::face_name_exact(b, face));
-            (crate::doc::naming::face_names(b).as_ref().clone(), exact)
-        };
-        let (form_names, exact) = names(s);
-        assert!(exact, "{form_names:?}");
-        s.execute("solid.shell", &json!({"faces":[],"thickness":0.8,"body":"Body1"})).unwrap();
-        assert!(made(s).record() == independent.record(), "followed by a Shell, the Form is as it was");
-        // The outer walls keep the Form's face names, by exact history, as a shell of the Form's
-        // own body would name them.
-        let (shell_names, exact) = names(s);
-        assert!(exact && form_names.iter().all(|n| shell_names.contains(n)), "{form_names:?} {shell_names:?}");
-        let shelled = body(s);
-        assert_eq!(shelled["closed"], true);
-        // The outer patches and their six offsets, with a closed inner wall of the same 12 seams.
-        assert_eq!((shelled["faces"].as_u64(), shelled["edges"].as_u64(), shelled["vertices"].as_u64()), (Some(12), Some(24), Some(16)));
-        // In the kernel too: each inner seam is one edge, not split into pieces where the two
-        // faces' offsets part (240 edges and 232 vertices while each face's offset kept its own
-        // edge along the seam, up to 1.5e-3 mm from the other's).
-        assert_eq!(shelled["kernel"], json!({"faces": 12, "edges": 24, "vertices": 16, "shells": 2}));
-        // The fitted Box is convex, so a wall of d between it and its inward offset holds a volume
-        // between d times the inner and d times the outer area (Steiner: V = A d - M d² + 4π d³/3).
-        let d = 0.8;
-        let area = outer["area_mm2"].as_f64().unwrap();
-        let inner = shelled["area_mm2"].as_f64().unwrap() - area;
-        let volume = shelled["volume_mm3"].as_f64().unwrap();
-        assert!(inner < area && inner * d < volume && volume < area * d, "inner {inner} outer {area} volume {volume}");
     }
 }

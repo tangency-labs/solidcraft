@@ -23,20 +23,15 @@ fn fit_failure(detail: String, deviation: f64) -> super::SubdivisionError {
     super::SubdivisionError(format!("{detail}. Try a CAD fit tolerance of at least {retry:.6} mm"))
 }
 
-/// How a root fit treats the patches meeting at a smooth star point (an interior cage point
-/// where other than four uncreased edges meet). The limit surface has one tangent plane there.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// How the roots that meet at a smooth star point (an interior cage point where other than four
+/// edges meet, none of them creased for good) are fitted. The limit surface has one tangent
+/// plane there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StarFit {
-    /// Each root fitted on its own: the patches meet at a star point in position, with normals
-    /// up to a few degrees apart (2.97° at the corners of the unedited Box). Finish fits so.
-    #[default]
+    /// Each root on its own, as Finish fits: normals a few degrees apart at the point.
     Independent,
-    /// The patches share the star point's tangent plane: the boundary end tangents there are
-    /// filtered to one plane and prescribed (Hermite end conditions), with the roots sampled at
-    /// level 5 at least. Offsetting needs it (#24961): an inward offset of independent patches
-    /// leaves a gap at each star point that Shell and Surface Thicken refuse. It costs more
-    /// sampling and denser control nets, so Finish does not fit so: a Shell or a Surface Thicken
-    /// fits the Form it is given again, for its own offset.
+    /// With that tangent plane, as an offset needs it: the roots' boundary tangents at the point
+    /// are brought into one plane and prescribed.
     SharedTangentPlane,
 }
 
@@ -313,39 +308,11 @@ impl Cage {
         let tags: Vec<_> = (0..self.faces.len()).map(|f| (f, [[0, 0], [n, 0], [n, n], [0, n]])).collect();
         sample_grids(self.clone(), tags, level, n, self.faces.len())
     }
-    /// [`Self::patch_grids`] at `level` and at the next level, the pair a root fit takes its
-    /// samples from and checks them on, with the cage stepped once. The finer grid goes on
-    /// from the cage and the tags the coarser one was read from, one more step: the very
-    /// steps a call of its own makes again from the start, so both grids are those two
-    /// calls', to the bit, and so are their refusals, checked in the calls' order.
-    pub(in crate::subdivision) fn patch_grid_pair(&self, level: usize) -> Result<[Vec<Vec<Vec3>>; 2]> {
-        if self.faces.iter().any(|f| f.len() != 4) {
-            return Err(bad("CAD fitting currently requires quad root patches"));
-        }
-        let roots = self.faces.len();
-        self.refined_budget_at(level, 7, super::MAX_EVAL_FACES)?;
-        let n = 1_usize << level;
-        if grid_samples_exceed_budget(roots, n + 1) {
-            return Err(bad("patch sample budget exceeded"));
-        }
-        let tags: Vec<_> = (0..roots).map(|f| (f, [[0, 0], [n, 0], [n, n], [0, n]])).collect();
-        let (cage, tags) = step_tagged(self.clone(), tags, level)?;
-        let grids = limit_grids(&cage, &tags, n, roots)?;
-        self.refined_budget_at(level + 1, 7, super::MAX_EVAL_FACES)?;
-        if grid_samples_exceed_budget(roots, 2 * n + 1) {
-            return Err(bad("patch sample budget exceeded"));
-        }
-        // On the finer grid every parameter is twice the coarser grid's.
-        let doubled = tags.into_iter().map(|(root, uv)| (root, uv.map(|[u, v]| [2 * u, 2 * v]))).collect();
-        let (cage, tags) = step_tagged(cage, doubled, 1)?;
-        Ok([grids, limit_grids(&cage, &tags, 2 * n, roots)?])
-    }
 
-    /// The CAD fit Finish makes: each root fitted on its own ([`StarFit::Independent`]).
     pub fn fit_patches(&self, tolerance: f64) -> Result<Fit> {
         self.fit_patches_with(tolerance, StarFit::Independent)
     }
-    /// The CAD fit, with the roots at smooth star points fitted as `stars` says.
+    /// [`Self::fit_patches`], with the roots at smooth star points fitted as `stars` says.
     pub fn fit_patches_with(&self, tolerance: f64, stars: StarFit) -> Result<Fit> {
         if !tolerance.is_finite() || !(1e-6..=1.0).contains(&tolerance) {
             return Err(bad("CAD fit tolerance must be 0.000001..1 mm"));
@@ -363,8 +330,11 @@ impl Cage {
         }
         // Prefer a compact common root basis. Tiled fitting remains a bounded
         // fallback for cages whose interior detail needs more tensor controls.
-        if let Ok(fit) = self.fit_root_patches_with(tolerance, 2, stars) {
-            return Ok(fit);
+        match self.fit_root_patches_with(tolerance, 2, stars) {
+            Ok(fit) => return Ok(fit),
+            // Tiles are fitted each on its own, without the tangent plane asked for.
+            Err(error) if stars == StarFit::SharedTangentPlane => return Err(error),
+            Err(_) => {}
         }
         let tiled = self.fit_tiled_patches(tolerance, 2..=6);
         if tiled.is_err()
@@ -433,19 +403,17 @@ impl Cage {
     }
 }
 
-pub(super) fn sample_grids(cage: Cage, tags: Vec<(usize, [[usize; 2]; 4])>, steps: usize, span: usize, roots: usize) -> Result<Vec<Vec<Vec3>>> {
-    if grid_samples_exceed_budget(roots, span + 1) {
+pub(super) fn sample_grids(
+    mut cage: Cage,
+    mut tags: Vec<(usize, [[usize; 2]; 4])>,
+    steps: usize,
+    span: usize,
+    roots: usize,
+) -> Result<Vec<Vec<Vec3>>> {
+    let width = span + 1;
+    if grid_samples_exceed_budget(roots, width) {
         return Err(bad("patch sample budget exceeded"));
     }
-    let (cage, tags) = step_tagged(cage, tags, steps)?;
-    limit_grids(&cage, &tags, span, roots)
-}
-
-/// A root's face corners in its grid's parameters, one entry for each face of the cage.
-type GridTags = Vec<(usize, [[usize; 2]; 4])>;
-
-/// The cage after `steps` subdivision steps, with each face's tag split into its four children's.
-fn step_tagged(mut cage: Cage, mut tags: GridTags, steps: usize) -> Result<(Cage, GridTags)> {
     for _ in 0..steps {
         let mut next = Vec::with_capacity(tags.len() * 4);
         for (root, uv) in tags {
@@ -460,16 +428,10 @@ fn step_tagged(mut cage: Cage, mut tags: GridTags, steps: usize) -> Result<(Cage
         cage = cage.step()?;
         tags = next;
     }
-    Ok((cage, tags))
-}
-
-/// The limit points of a stepped cage's vertices, laid out on each root's grid by the tags.
-fn limit_grids(cage: &Cage, tags: &GridTags, span: usize, roots: usize) -> Result<Vec<Vec<Vec3>>> {
-    let width = span + 1;
     let limit = cage.limit_vertices()?;
     let mut grids = vec![vec![None; width * width]; roots];
     for (face, (root, uv)) in cage.faces.iter().zip(tags) {
-        let grid = grids.get_mut(*root).ok_or_else(|| bad("invalid root patch"))?;
+        let grid = grids.get_mut(root).ok_or_else(|| bad("invalid root patch"))?;
         for (&vertex, uv) in face.iter().zip(uv) {
             let slot = grid.get_mut(uv[0] * width + uv[1]).ok_or_else(|| bad("patch parameter outside its grid"))?;
             *slot = Some(*limit.get(vertex).ok_or_else(|| bad("invalid limit vertex"))?);
@@ -482,81 +444,58 @@ fn fit_grid(samples: &[Vec3], n: usize) -> Result<NurbsSurface> {
     let parameters: Vec<_> = (0..n).map(|i| i as f64 / (n - 1) as f64).collect();
     fit_grid_parameters(samples, &parameters, &NO_CORNER_TANGENTS)
 }
-/// Prescribed boundary end tangents of one root's corners, in face corner order:
-/// `[c][0]` towards the next corner, `[c][1]` towards the previous one.
-pub(in crate::subdivision) type CornerTangents = [[Option<Vec3>; 2]; 4];
+/// One root's prescribed boundary tangents at its corners: `[c][0]` towards the next corner,
+/// `[c][1]` towards the previous one.
+type CornerTangents = [[Option<Vec3>; 2]; 4];
 const NO_CORNER_TANGENTS: CornerTangents = [[None; 2]; 4];
 fn fit_grid_parameters(samples: &[Vec3], parameters: &[f64], tangents: &CornerTangents) -> Result<NurbsSurface> {
-    let fit = solidcraft_kernel_services::form_cage::fit_cubic_tensor_with_end_tangents(samples, parameters, tangents)
-        .map_err(|error| bad(&error.to_string()))?;
+    let fit = solidcraft_kernel_services::form_cage::fit_cubic_tensor(samples, parameters, tangents).map_err(|error| bad(&error.to_string()))?;
     let points = fit.controls.into_iter().map(|[x, y, z]| Vec3::new(x, y, z)).collect::<Vec<_>>();
     NurbsSurface::new([3, 3], [fit.knots.clone(), fit.knots], &points, &vec![1.0; points.len()]).map_err(|e| bad(&e.to_string()))
 }
 
-/// The root corners around each smooth extraordinary vertex of a quad cage, in cyclic
-/// order: `(root, corner)`, where the edge towards the root's next corner is the ring's
-/// edge `j` and the edge towards its previous corner is edge `j + 1`.
-pub(in crate::subdivision) type StarRing = Vec<(usize, usize)>;
+/// The root corners `(root, corner)` around a smooth star point, in cyclic order: the edge to
+/// one's previous corner is the edge to the following one's next corner.
+type StarRing = Vec<(usize, usize)>;
 
 impl Cage {
-    /// Interior vertices of valence other than four whose incident edges and the vertex
-    /// itself carry no crease: their limit surface has one tangent plane, which the
-    /// independently fitted root patches must share (#24961).
-    pub(in crate::subdivision) fn star_rings(&self) -> Result<Vec<StarRing>> {
-        if self.faces.iter().any(|f| f.len() != 4) {
-            // Root fits refuse such cages; they are fitted after one quad step.
-            return Ok(Vec::new());
-        }
+    /// The patches of a [`StarFit::SharedTangentPlane`] fit and the edges between them. `None`
+    /// where it is the [`StarFit::Independent`] one.
+    pub fn star_fit_counts(&self) -> Result<Option<(usize, usize)>> {
+        let quads = if self.faces.iter().all(|f| f.len() == 4) { self } else { &self.step()? };
+        Ok(if quads.star_rings()?.is_empty() { None } else { Some((quads.faces.len(), quads.topology()?.edges.len())) })
+    }
+    /// The rings of a quad cage's smooth star points. None for a cage with a point where only two
+    /// edges meet: Finish gives its roots exact pole charts, a CAD face for every knot cell, which
+    /// the denser star fit would multiply (a cube with one dissolved edge: 38 faces to 926).
+    fn star_rings(&self) -> Result<Vec<StarRing>> {
         let topology = self.topology()?;
-        // Where only two edges meet (a cusp, or the corner of an open rim) and the point is
-        // not sharp, the roots' charts are singular, and Finish gives each of them an exact
-        // pole chart, one CAD face for every knot cell of the fit. The denser fit of the
-        // star roots would multiply those faces (a cube with one dissolved edge: 38 faces
-        // to 926), so a cage with such a point keeps the plain fit, whatever its creases.
         if topology.incident.iter().any(|edges| edges.len() == 2) {
             return Ok(Vec::new());
         }
-        let creased: BTreeSet<_> = self.edge_creases.iter().filter(|c| c.sharpness > 0.0).map(|c| super::key(c.edge[0], c.edge[1])).collect();
-        let pinned: BTreeSet<_> = self.vertex_creases.iter().filter(|c| c.sharpness > 0.0).map(|c| c.vertex).collect();
-        let mut corners = vec![Vec::new(); self.points.len()];
+        // A smaller sharpness decays: the limit surface is smooth there.
+        let creased: BTreeSet<_> = self.edge_creases.iter().filter(|c| c.sharpness >= 10.0).map(|c| super::key(c.edge[0], c.edge[1])).collect();
+        let pinned: BTreeSet<_> = self.vertex_creases.iter().filter(|c| c.sharpness >= 10.0).map(|c| c.vertex).collect();
+        // Each point's root corners, by the next point along the root.
+        let mut corners = vec![BTreeMap::new(); self.points.len()];
         for (root, face) in self.faces.iter().enumerate() {
-            for (corner, &v) in face.iter().enumerate() {
-                corners.get_mut(v).ok_or_else(|| bad("invalid vertex"))?.push((root, corner));
+            for (corner, (&v, &next)) in face.iter().zip(face.iter().cycle().skip(1)).enumerate() {
+                corners.get_mut(v).ok_or_else(|| bad("invalid vertex"))?.insert(next, (root, corner));
             }
         }
         let mut rings = Vec::new();
-        for (v, edges) in topology.incident.iter().enumerate() {
-            let valence = edges.len();
-            if valence == 4 || !(3..=65).contains(&valence) || pinned.contains(&v) {
+        for (v, (edges, corners)) in topology.incident.iter().zip(&corners).enumerate() {
+            let smooth =
+                |&e: &usize| topology.edges.get(e).is_some_and(|edge| edge.faces.len() == 2 && !creased.contains(&super::key(edge.a, edge.b)));
+            if edges.len() == 4 || pinned.contains(&v) || !edges.iter().all(smooth) {
                 continue;
             }
-            let smooth = edges
-                .iter()
-                .all(|&e| topology.edges.get(e).is_some_and(|edge| edge.faces.len() == 2 && !creased.contains(&super::key(edge.a, edge.b))));
-            let around = corners.get(v).ok_or_else(|| bad("invalid vertex"))?;
-            if !smooth || around.len() != valence {
-                continue;
-            }
-            // Each face's corner at v: its next vertex starts the face's span of the ring,
-            // its previous vertex starts the following face's span.
-            let side = |&(root, corner): &(usize, usize), step: usize| -> Result<usize> {
-                self.faces.get(root).and_then(|f| f.get((corner + step) % 4)).copied().ok_or_else(|| bad("invalid root corner"))
-            };
-            let mut ring = Vec::with_capacity(valence);
-            let mut at = around.first().copied().ok_or_else(|| bad("missing root corner"))?;
-            for _ in 0..valence {
-                ring.push(at);
-                let previous = side(&at, 3)?;
-                let mut next = None;
-                for c in around {
-                    if side(c, 1)? == previous {
-                        next = Some(*c);
-                    }
-                }
-                at = next.ok_or_else(|| bad("vertex fan is not a closed cycle"))?;
-            }
-            if ring.first() != Some(&at) || ring.iter().collect::<BTreeSet<_>>().len() != valence {
-                continue;
+            let mut ring: StarRing = corners.values().take(1).copied().collect();
+            while let Some(&(root, corner)) = ring.last()
+                && ring.len() < edges.len()
+            {
+                let previous = self.faces.get(root).and_then(|f| f.get((corner + 3) % 4)).ok_or_else(|| bad("invalid root corner"))?;
+                ring.push(*corners.get(previous).ok_or_else(|| bad("vertex fan is not a closed cycle"))?);
             }
             rings.push(ring);
         }
@@ -564,44 +503,36 @@ impl Cage {
     }
 }
 
-/// Common-plane boundary end tangents at each smooth extraordinary vertex for one set of
-/// interpolation stations. Each edge's tangent is filtered from the end derivatives of the
-/// plain boundary interpolants of all edges around the vertex, so both roots along an edge
-/// receive the same tangent, and the map stays linear in the samples.
-pub(in crate::subdivision) fn corner_tangents(
+/// Each root's corner tangents for the stations `indices` of grids `span` wide: around each ring,
+/// the plain boundary interpolants' end tangents brought into one plane. Both roots along an edge
+/// get the same tangent, so their boundary curves stay one.
+fn corner_tangents(
     rings: &[StarRing],
     grids: &[Vec<Vec3>],
-    level: usize,
-    indices: &[usize],
+    span: usize,
+    indices: &BTreeSet<usize>,
     parameters: &[f64],
 ) -> Result<Vec<CornerTangents>> {
-    let span = 1_usize << level;
-    let width = span + 1;
+    use solidcraft_kernel_services::{form_cage::cubic_start_tangent, form_subdivision::star_tangents};
     let mut tangents = vec![NO_CORNER_TANGENTS; grids.len()];
     for ring in rings {
-        let mut derivatives = Vec::with_capacity(ring.len());
+        let mut plain = Vec::with_capacity(ring.len());
         for &(root, corner) in ring {
             let grid = grids.get(root).ok_or_else(|| bad("invalid root sample grid"))?;
-            let points = indices
-                .iter()
-                .map(|&s| {
-                    let (u, v) = match corner {
-                        0 => (s, 0),
-                        1 => (span, s),
-                        2 => (span - s, span),
-                        _ => (0, span - s),
-                    };
-                    grid.get(u * width + v).copied().ok_or_else(|| bad("invalid root boundary sample"))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let [start, _] = solidcraft_kernel_services::form_cage::cubic_end_tangents(parameters, &points).map_err(|e| bad(&e.to_string()))?;
-            derivatives.push(start);
+            let boundary = indices.iter().map(|&s| {
+                let (u, v) = match corner {
+                    0 => (s, 0),
+                    1 => (span, s),
+                    2 => (span - s, span),
+                    _ => (0, span - s),
+                };
+                grid.get(u * (span + 1) + v).copied().ok_or_else(|| bad("invalid root boundary sample"))
+            });
+            plain.push(cubic_start_tangent(parameters, &boundary.collect::<Result<Vec<_>>>()?).map_err(|e| bad(&e.to_string()))?);
         }
-        let shared = solidcraft_kernel_services::form_subdivision::star_tangents(&derivatives).map_err(|e| bad(&e.to_string()))?;
-        for (j, &(root, corner)) in ring.iter().enumerate() {
-            let slot = tangents.get_mut(root).and_then(|t| t.get_mut(corner)).ok_or_else(|| bad("invalid root corner"))?;
-            slot[0] = shared.get(j).copied();
-            slot[1] = shared.get((j + 1) % ring.len()).copied();
+        let shared = star_tangents(&plain);
+        for ((&(root, corner), next), previous) in ring.iter().zip(&shared).zip(shared.iter().cycle().skip(1)) {
+            *tangents.get_mut(root).and_then(|t| t.get_mut(corner)).ok_or_else(|| bad("invalid root corner"))? = [Some(*next), Some(*previous)];
         }
     }
     Ok(tangents)
@@ -860,169 +791,76 @@ mod tests {
         }
     }
     #[test]
-    fn normals_agree_at_star_points() {
-        // #24961: at a point where other than four roots meet, the limit surface has one
-        // tangent plane, so every fitted root must have the same normal there; independent
-        // fits differed by 2.97° on the unedited Box, and Shell refused the gap that left.
-        let corners = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    fn a_fit_for_an_offset_has_one_tangent_plane_at_each_smooth_star_point() {
+        use super::StarFit::{Independent, SharedTangentPlane};
         let normal = |patch: &crate::bspline::NurbsSurface, uv: [f64; 2]| {
             let (_, du, dv) = patch.derivs(uv).unwrap();
             solidcraft_kernel_services::form_curves::selection_normal(du, dv).unwrap()
         };
-        let quadball = super::super::primitives::Parameters { kind: "quadball".into(), dimensions: [40.0; 3], ..Default::default() }.build().unwrap();
-        let ridged = super::super::primitive("box", 40.0, 2).unwrap().extrude_faces(&[0], super::Vec3::Z * 8.0).unwrap();
-        for (name, cage) in [("box", super::super::primitive("box", 40.0, 1).unwrap()), ("quadball", quadball), ("extruded box", ridged)] {
-            let fit = cage.fit_patches_with(0.02, super::StarFit::SharedTangentPlane).unwrap();
-            assert_eq!(fit.patches.len(), cage.faces.len());
-            assert!(fit.sampled_deviation <= 0.02);
-            let mut stars = 0;
-            for v in 0..cage.points.len() {
-                let around: Vec<_> =
-                    cage.faces.iter().enumerate().filter_map(|(f, face)| face.iter().position(|&x| x == v).map(|c| (f, c))).collect();
-                if around.len() == 4 || around.is_empty() {
-                    continue;
-                }
-                stars += 1;
-                let normals: Vec<_> = around.iter().map(|&(f, c)| normal(&fit.patches[f], corners[c])).collect();
-                for a in &normals {
-                    for b in &normals {
-                        // Same unit vector up to rounding: an angle below 1e-9 rad.
-                        assert!(a.dist(*b) < 1e-9, "{name}: normals at star point {v} differ by {:.3e} rad", a.dist(*b));
-                    }
-                }
-            }
-            assert!(stars >= 8, "{name}: {stars} star points");
-            if name == "extruded box" {
-                // Its valence-5 points bend the seams by up to 1.2° within 1/128 of them.
-                continue;
-            }
-            // Beside valence-3 star points the roots still meet smoothly: under 0.2° on every seam.
-            for (f, face) in cage.faces.iter().enumerate() {
-                for i in 0..4 {
-                    let (a, b) = (face[i], face[(i + 1) % 4]);
-                    let Some((g, j)) = cage
-                        .faces
-                        .iter()
-                        .enumerate()
-                        .find_map(|(g, other)| (0..4).find(|&j| other[j] == b && other[(j + 1) % 4] == a).map(|j| (g, j)))
-                    else {
-                        continue;
-                    };
-                    let at = |c: [f64; 2], d: [f64; 2], t: f64| [c[0] + (d[0] - c[0]) * t, c[1] + (d[1] - c[1]) * t];
-                    for k in 1..128 {
-                        let t = k as f64 / 128.0;
-                        let p = normal(&fit.patches[f], at(corners[i], corners[(i + 1) % 4], t));
-                        let q = normal(&fit.patches[g], at(corners[j], corners[(j + 1) % 4], 1.0 - t));
-                        assert!(p.dist(q) < 0.2_f64.to_radians(), "{name}: seam {a}-{b} kinks by {:.3}° at {t}", p.dist(q).to_degrees());
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn finish_fits_each_root_on_its_own_as_before_the_shared_tangent_planes() {
-        // #24961 review: the shared-tangent fit samples at level 5 and nets 19×19 controls, which
-        // Finish must not pay; it stays the fit it was. The Box fits at level 4 on the stations
-        // 0, 2, …, 16 and the extra 1 and 15 beside the ends (11 an axis), the 24-face Quadball
-        // at level 3 on all nine stations, with as many controls as stations (no Hermite knots),
-        // and the patches at a corner of the Box keep their own normals.
-        let corners = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
-        let normal = |patch: &crate::bspline::NurbsSurface, uv: [f64; 2]| {
-            let (_, du, dv) = patch.derivs(uv).unwrap();
-            solidcraft_kernel_services::form_curves::selection_normal(du, dv).unwrap()
+        // The widest angle between the normals of the patches at one of `stars`.
+        let widest = |cage: &super::Cage, fit: super::StarFit, stars: &[usize]| {
+            let fit = cage.fit_patches_with(0.02, fit).unwrap();
+            assert!(fit.sampled_deviation <= 0.02 && fit.patches.len() == cage.faces.len());
+            let at = |v: usize| {
+                let corner = |face: &Vec<usize>| face.iter().position(|&x| x == v).map(|c| [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]][c]);
+                let normals: Vec<_> = cage.faces.iter().zip(&fit.patches).filter_map(|(f, patch)| Some(normal(patch, corner(f)?))).collect();
+                assert_ne!(normals.len(), 4);
+                normals.iter().flat_map(|a| normals.iter().map(|b| a.dist(*b))).fold(0.0, f64::max)
+            };
+            stars.iter().map(|&v| at(v)).fold(0.0, f64::max)
         };
-        let quadball = super::super::primitives::Parameters { kind: "quadball".into(), dimensions: [40.0; 3], ..Default::default() }.build().unwrap();
-        assert_eq!(quadball.faces.len(), 24);
-        let cases = [
-            ("box", super::super::primitive("box", 40.0, 1).unwrap(), 4, vec![0, 1, 2, 4, 6, 8, 10, 12, 14, 15, 16]),
-            ("quadball", quadball, 3, (0..=8).collect()),
-        ];
-        for (name, cage, level, stations) in cases {
-            let fit = cage.fit_patches(0.02).unwrap();
-            assert_eq!(fit.subdivision_level, level, "{name}");
-            assert_eq!(fit.root_basis, Some(super::RootBasis { level, indices: stations.clone() }), "{name}");
-            assert!(fit.patches.iter().all(|p| p.count() == [stations.len(); 2]), "{name}");
-            assert_eq!(fit.patches.len(), cage.faces.len(), "{name}");
-            // The same fit as asked for by name; the shared one is a finer one.
-            let independent = cage.fit_patches_with(0.02, super::StarFit::Independent).unwrap();
-            assert_eq!(independent.patches, fit.patches, "{name}");
-            assert_eq!(cage.fit_patches_with(0.02, super::StarFit::SharedTangentPlane).unwrap().subdivision_level, 5, "{name}");
-        }
+        let stars = |cage: &super::Cage| -> Vec<usize> {
+            (0..cage.points.len()).filter(|v| cage.faces.iter().filter(|f| f.contains(v)).count() != 4).collect()
+        };
         let cube = super::super::primitive("box", 40.0, 1).unwrap();
-        let fit = cube.fit_patches(0.02).unwrap();
-        let v = cube.faces[0][0];
-        let normals: Vec<_> = cube
+        let edge = [cube.faces[0][0], cube.faces[0][1]];
+        // A semi-sharp crease decays, so its ends are smooth.
+        let semi_sharp = cube.with_creases(&[edge], &[], 1.0).unwrap();
+        let ridged = super::super::primitive("box", 40.0, 2).unwrap().extrude_faces(&[0], super::Vec3::Z * 8.0).unwrap();
+        for (name, cage) in [
+            ("cube", &cube),
+            ("straight seams", &super::super::primitive("box", 40.0, 3).unwrap()),
+            ("semi-sharp", &semi_sharp),
+            ("five edges", &ridged),
+        ] {
+            let stars = stars(cage);
+            assert!(stars.len() >= 8, "{name}");
+            assert!(widest(cage, SharedTangentPlane, &stars) < 1e-9, "{name}");
+            assert!(widest(cage, Independent, &stars) > 1e-3, "{name}");
+        }
+        // Along a seam of the cube too the roots meet within 0.2°: the kernel offsets one within
+        // 0.5° as one edge of both faces.
+        let fit = cube.fit_patches_with(0.02, SharedTangentPlane).unwrap();
+        let (other, j) = cube
             .faces
             .iter()
             .enumerate()
-            .filter_map(|(f, face)| face.iter().position(|&x| x == v).map(|c| normal(&fit.patches[f], corners[c])))
-            .collect();
-        assert_eq!(normals.len(), 3);
-        // 2.97° apart, measured (#24961): well over a degree.
-        assert!(normals.iter().any(|a| normals.iter().any(|b| a.dist(*b) > 1_f64.to_radians())));
-    }
-
-    #[test]
-    fn a_grid_pair_is_the_two_grids_sampled_on_their_own() {
-        // The pair steps the cage once and reads both grids from it; each is the grid a call
-        // of its own gives, to the bit: smooth, creased (a semi-sharp edge and point, whose
-        // limits are iterated) and with five-patch points.
-        let cube = super::super::primitive("box", 40.0, 1).unwrap();
-        let creased = cube.with_creases(&[[cube.faces[0][0], cube.faces[0][1]]], &[cube.faces[0][2]], 2.5).unwrap();
-        let quadball = super::super::primitives::Parameters { kind: "quadball".into(), dimensions: [40.0; 3], ..Default::default() }.build().unwrap();
-        let ridged = super::super::primitive("box", 40.0, 2).unwrap().extrude_faces(&[0], super::Vec3::Z * 8.0).unwrap();
-        for (name, cage) in [("box", cube), ("creased box", creased), ("quadball", quadball), ("extruded box", ridged)] {
-            for level in 2..=4 {
-                let [grids, fine] = cage.patch_grid_pair(level).unwrap();
-                assert!(grids == cage.patch_grids(level).unwrap(), "{name}: level {level}");
-                assert!(fine == cage.patch_grids(level + 1).unwrap(), "{name}: level {}", level + 1);
-                // (and the finer grid holds the coarser one's parameters at every second sample)
-                let (width, wide) = ((1 << level) + 1, (2 << level) + 1);
-                assert_eq!((grids[0].len(), fine[0].len()), (width * width, wide * wide), "{name}");
-            }
+            .skip(1)
+            .find_map(|(f, face)| (0..4).find(|&j| [face[(j + 1) % 4], face[j]] == edge).map(|j| (f, j)))
+            .unwrap();
+        for k in 1..128 {
+            let t = k as f64 / 128.0;
+            let along = [[1.0 - t, 0.0], [1.0, 1.0 - t], [t, 1.0], [0.0, t]][j];
+            let kink = normal(&fit.patches[0], [t, 0.0]).dist(normal(&fit.patches[other], along));
+            assert!(kink < 0.2_f64.to_radians(), "{:.3}° at {t}", kink.to_degrees());
         }
-        // Refused as the two calls refuse, the coarser grid's first: a level past the most, and
-        // a finer grid past the mesh budget (150 roots are 153600 faces at level 5 and 614400
-        // at level 6, past 500000) though the coarser one is within it.
-        let cube = super::super::primitive("box", 40.0, 1).unwrap();
-        assert!(cube.patch_grid_pair(8).is_err_and(|e| e.to_string().ends_with("subdivision level budget exceeded")));
-        assert!(cube.patch_grids(8).is_err_and(|e| e.to_string().ends_with("subdivision level budget exceeded")));
-        let many = super::super::primitives::Parameters { segments: [5; 3], dimensions: [40.0; 3], ..Default::default() }.build().unwrap();
-        assert_eq!(many.faces.len(), 150);
-        assert!(many.patch_grids(5).is_ok());
-        assert!(many.patch_grids(6).is_err_and(|e| e.to_string().ends_with("mesh budget exceeded")));
-        assert!(many.patch_grid_pair(5).is_err_and(|e| e.to_string().ends_with("mesh budget exceeded")));
-    }
 
-    #[test]
-    fn a_cage_with_a_cusp_keeps_the_plain_fit() {
-        // A cube with one edge dissolved: that edge's two ends keep two edges each (cusps),
-        // the other six corners three; after the quad step the hexagon's face point has six.
-        // The cusps' roots get exact pole charts, one CAD face a knot cell, so the cage is
-        // fitted as without star points: five stations at level 2 of the stepped cage, five
-        // controls an axis (the star fit starts at seventeen stations).
-        use std::collections::BTreeSet;
-        let cube = super::super::primitives::Parameters { segments: [1; 3], dimensions: [10.0; 3], ..Default::default() }.build().unwrap();
-        let cage = cube.dissolve_edge([cube.faces[0][0], cube.faces[0][1]]).unwrap();
-        let quads = cage.step().unwrap();
-        let mut neighbours = vec![BTreeSet::new(); quads.points.len()];
-        for face in &quads.faces {
-            for i in 0..4 {
-                let (a, b) = (face[i], face[(i + 1) % 4]);
-                neighbours[a].insert(b);
-                neighbours[b].insert(a);
-            }
-        }
-        let mut valences: Vec<_> = neighbours.iter().map(BTreeSet::len).filter(|&n| n != 4).collect();
-        valences.sort_unstable();
-        assert_eq!(valences, [2, 2, 3, 3, 3, 3, 3, 3, 6]);
-        assert!(quads.star_rings().unwrap().is_empty());
-        // The whole cube, stepped, has its eight corners as star points.
-        assert_eq!(cube.step().unwrap().star_rings().unwrap().len(), 8);
-        let fit = cage.fit_patches_with(0.05, super::StarFit::SharedTangentPlane).unwrap();
-        assert_eq!(fit.subdivision_level, 3);
-        assert!(fit.patches.iter().all(|p| p.count() == [5, 5]), "{:?}", fit.patches.iter().map(|p| p.count()).collect::<BTreeSet<_>>());
+        // Past the sampling budget of the stars' level (118 roots) it is fitted at a coarser one.
+        let large = super::super::primitives::Parameters { kind: "box".into(), dimensions: [40.0; 3], segments: [5; 3], ..Default::default() };
+        let fit = large.build().unwrap().fit_patches_with(0.02, SharedTangentPlane).unwrap();
+        assert!(fit.subdivision_level < 5 && fit.sampled_deviation <= 0.02, "level {}", fit.subdivision_level);
+
+        // Past its reach it says so. Tiles, tried next for any other fit, do not share the plane.
+        let failed = cube.fit_patches_with(0.001, SharedTangentPlane).unwrap_err().to_string();
+        assert!(failed.contains("root surface sampled deviation"), "{failed}");
+
+        // No smooth star point: where a crease for good ends or passes, at a point sharp for good,
+        // and anywhere in a cage with a point where two edges meet (here faces of six edges).
+        let rings = |cage: super::Cage| cage.star_rings().unwrap().len();
+        assert_eq!(rings(cube.with_creases(&[edge], &[], 10.0).unwrap()), 6);
+        assert_eq!(rings(cube.with_creases(&[], &[edge[0]], 10.0).unwrap()), 7);
+        let dissolved = cube.dissolve_edge(edge).unwrap();
+        assert!(cube.star_fit_counts().unwrap() == Some((6, 12)) && dissolved.star_fit_counts().unwrap().is_none());
     }
 
     #[test]

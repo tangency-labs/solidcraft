@@ -471,33 +471,16 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   boss overhanging its face's edge by the contact tolerance
   joins with one touching vertex there, and the offsets of its wall and of the side dip into
   each other by that much: they touch, as the input did.
-  Faces tangent only within the tangency angle θ (a finished Form's patches beside a star
-  point, 0.1° on the unedited Box) have offsets whose own edges, E + d n₁ and E + d n₂, agree
-  where the normals do and lie up to 2 d sin(θ/2) apart between. Both faces take the one curve
-  lifted on the first face's offset. A face keeps its own offset edge where the edge's ends
-  and three points along it lie on that curve, and no point of it is proved farther than the
-  edge's tolerance from the curve (`curve_lies_on`; `nurbs::crv_deviation::proved_farther_than`,
-  on the control points of the curve's Bézier pieces, whatever the two parameterisations).
-  With "Certify geometry" off the points the proof tries (four inside each span of the edge's
-  breakpoints, `tried_farther_than`) are dropped onto the curve instead, and one seen farther
-  than the tolerance decides it (`seen_apart`): measured, not proved. A point proved that far
-  is seen that far, so every edge the proof tells from the curve is told from it this way too.
-  The three points alone do not decide it: at a quarter, a half and three quarters the two offsets
-  of a Form's seam read as one curve, each face kept its own, and the merge imprinted the
-  pair wherever they crossed (19 pieces a seam at a wall of 0.8, solidcraft#24961). Where the
-  two offsets leave a gap the lifted curve runs past the second face's box, and that face
-  keeps its extended surface (`choose_extended_domain`). Its trim is the lifted curve's drop
-  onto that extension, the piece that holds the edge; where the trace gives none, the face's
-  original trim stands in until its trims are made again on the extended surface
-  (`extend_result_faces_prefix`), and neither a stand-in nor a trim past the face's present
-  box raises the edge to its distance from that box's side: upstream's distance is the most
-  either raises it by, and a smaller proved distance stands, as for any trim (the trims of
-  a plane's neighbours in a local operation run past their boxes and keep their edges'
-  tolerances). A stand-in is held to that only where the two offset edges meet at both ends
-  (`offset_edges_meet`). Where the patches share no tangent plane at a vertex (a Form's, fitted
-  each on its own: 2.97° at the corners of the unedited Box) the offsets part there by
-  2 d sin(θ/2), and the stand-in raises its edge to its own proved distance, as any trim does:
-  that edge spans the gap at the vertex, and a thin wall builds (0.2 on that Box).
+  Faces tangent only within the tangency angle θ (a Form's patches beside a star point) have
+  offsets whose own edges agree where the normals do and lie up to 2 d sin(θ/2) apart between.
+  Both faces then take the one curve lifted on the first face's offset: a face keeps its own
+  offset edge only where its ends, three points along it and four inside each of its spans lie
+  on that curve (`curve_lies_on`; a point off it between the breakpoints is proved off it, or
+  only seen off it with "Certify geometry" off). The lifted curve can run past the second
+  face's box. Its trim is then made on that face's extension, or the original trim stands in
+  until the face is extended, and neither raises the edge by more than upstream's distance.
+  Where the two offset edges part at a vertex (`offset_edges_meet`) both raise their edge to their
+  own distance, as any trim does, and the edge spans the gap there.
 - **An open face's tangent edge** (a wall running smoothly into a face the shell keeps open) is
   bridged: a cap from the edge to its offset, one wall away, so the wall ends square
   (`edgeuse_offset`'s shell-tangent gap, `reconcile_shell_tangent_rails`). A round is never
@@ -846,7 +829,7 @@ local operation.
 | the collapse and fold refusals | `tests/offset_shell_extrusion_extend.rs` (`inset_by_the_rounds_radius_is_refused_naming_why`, `inset_past_face_2s_radius_is_refused_naming_its_largest_wall`); `tests/offset_fillet2_rounded_outset.rs`; `tests/hang_51_extrusion_old_offset.rs` |
 | rounds offset by their definition | `tests/wr669_exact_round_classes.rs` (`a_box_round_offsets_to_the_round_of_r_plus_d_on_the_offset_faces`, `the_offset_of_a_circle_round_is_its_round_of_r_plus_minus_d`); `tests/wr669_exact_conic_rounds.rs` (`the_offset_of_a_conic_round_is_the_round_of_the_moved_radius`, `the_offset_of_a_conic_pair_round_is_the_round_of_the_moved_radius`); `tests/wr698_gn_round_is_its_definition.rs` (`the_offset_of_a_round_is_the_offset_of_its_definition`) |
 | the reach | `offset/offset_executive/reach.rs` tests (`signed_reach_is_the_foot_of_the_offsets_meeting`, `an_unmoved_face_is_met_where_it_stands`) |
-| a seam tangent only within the tangency angle | `nurbs/crv_deviation.rs` tests (`curves_that_bow_apart_between_shared_points_are_proved_apart`); `offset/offset_geometry_creation.rs` tests (`a_curve_that_bows_off_another_between_shared_points_does_not_lie_on_it`; with "Certify geometry" off `a_curve_that_bows_off_another_between_shared_points_is_seen_off_it_uncertified`, `the_points_seen_between_the_stations_are_the_proofs`, `certify_geometry_decides_whether_the_points_between_are_proved_or_seen`); `offset/offset_executive/edgeuse.rs` tests (`a_trim_past_its_faces_box_is_on_the_extension`, `a_stand_in_trim_raises_its_edge_as_upstream_and_not_to_its_own_distance`, `a_trim_on_the_extension_raises_its_edge_by_upstreams_distance_at_most`); kernel cases `shell/24961-shell-finished-form-box-08` and `-20` (one edge a seam, the wall's volume by Steiner's formula) |
+| a seam tangent only within the tangency angle | `offset/offset_geometry_creation.rs` tests (`a_curve_that_bows_off_another_between_shared_points_does_not_lie_on_it`); `offset/offset_executive/edgeuse.rs` tests (`a_stand_in_or_a_trim_on_the_extension_raises_its_edge_by_upstreams_distance_at_most`); kernel cases `shell/24961-shell-finished-form-box-08`, `-quadball-12` (a stand-in and trims on an extension) and `-tiny-box` (a curve dropped in pieces) |
 | the room test | `offset/wall_room.rs` tests (`an_open_block_has_room_up_to_its_half_width`, `a_witness_that_does_not_certify_is_passed_over`, `a_cavity_is_kept_from_the_resolution_on`, `a_block_has_room_down_to_its_tolerance_whatever_its_size`, `a_ball_has_room_down_to_its_tolerance_whatever_its_size`, `a_feature_the_wall_fills_keeps_its_margin_of_a_thousandth_of_the_wall`, `a_sphere_face_is_bounded_by_its_sphere_or_its_patches`); ops `a_block_shelled_closed_keeps_a_cavity_down_to_the_kernels_tolerance`, `a_ball_shelled_closed_keeps_a_cavity_down_to_the_kernels_tolerance` |
 | drafts | `offset/draft.rs` tests (`a_side_turns_about_its_line_on_the_neutral_plane`, `a_draft_goes_through_its_record_and_certifies_again`) |
 | a moved face whose offset is implicit | `crates/solidcore-ops/src/offset/tests.rs` (`a_spline_wall_between_planes_moves_onto_its_parallel`, `a_spline_wall_leaning_over_its_neighbours_moves_onto_its_parallel`) |
@@ -867,7 +850,18 @@ local operation.
   tangency angle the lifted curve passes the face's box by about d θ, §5.2): near the fold
   limit the net's normals turn over across the old side inside that sliver, and the check
   refuses the result. A finished Form box with one extruded face (least radius 2.2 at its
-  five-patch points) shells at 0.8 and 1 and is refused at 1.5 and 2 (surface test 4).
+  five-patch points) shells up to 1.8 and is refused from 1.9, before its fold.
+- The offsets of two faces that meet only at a vertex with smooth seams touch there, and the merge
+  intersects them (`piecewise_merge` leaves out only pairs across a seam). At single walls rounding
+  makes a piece of that touch and the shell is refused: a Form Box of 4 x 2 x 2 faces at 2 (1.8, 1.9,
+  2.1 and 2.2 build), one of 5 x 2 x 2 at 0.2. Both build with such pairs left out, which needs a
+  proof that they meet nowhere else (as `offset_clears_edge_round`). Edges raised to their trims'
+  own distance (§5.2) hide the touch, so the second builds, and the first with "Certify geometry"
+  off. But then a Form Quadball is refused at 1.0 to 1.5, and with "Certify geometry" off a Form Box
+  of 3 x 3 x 3 faces at 2.1 comes out with a wrong volume.
+- A symmetric thicken of an open sheet offsets an offset, which has no certified net
+  (`certified_offset_net`). The app's export fits it densely instead, which on spline patches of
+  20 and more knots a side takes many minutes.
 
 ## 10. If you're stuck
 

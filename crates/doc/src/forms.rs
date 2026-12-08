@@ -2,7 +2,7 @@
 use crate::{DocError, Result};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
-pub use solidcraft_geom::subdivision::fitting::StarFit;
+pub(crate) use solidcraft_geom::subdivision::fitting::StarFit;
 use solidcraft_geom::subdivision::{Cage, primitives::Parameters};
 
 mod association;
@@ -134,11 +134,9 @@ fn validate_definition(definition: &Definition) -> Result<()> {
 pub fn convert(definition: &Definition, tolerance: f64) -> Result<(crate::kernel::Body, ConversionReport)> {
     convert_with(definition, tolerance, StarFit::Independent)
 }
-/// [`convert`], with the roots at smooth star points fitted as `stars` says. A Form with a
-/// hierarchy or a Match keeps the independent fit. The Form feature always converts with
-/// [`StarFit::Independent`]; a Shell or a Surface Thicken of its unchanged body converts it
-/// again with [`StarFit::SharedTangentPlane`] for its offset (#24961).
-pub fn convert_with(definition: &Definition, tolerance: f64, stars: StarFit) -> Result<(crate::kernel::Body, ConversionReport)> {
+/// [`convert`], with the roots at smooth star points fitted as `stars` says. Only an offset of the
+/// finished Form asks for another fit than [`convert`]'s (#24961).
+pub(crate) fn convert_with(definition: &Definition, tolerance: f64, stars: StarFit) -> Result<(crate::kernel::Body, ConversionReport)> {
     let (body, report, _) = convert_source_with_preview(definition, tolerance, false, stars)?;
     Ok((body, report))
 }
@@ -179,7 +177,7 @@ fn convert_source_with_preview(
         .transpose()
         .map_err(|error| DocError::Invalid(error.to_string()))?
         .unwrap_or_default();
-    let mut source = fitted_source(definition, tolerance, stars)?;
+    let mut source = fitted_source_with(definition, tolerance, stars)?;
     for (face, rim) in caps {
         quad_cap::FittedQuadCap::append(definition, &mut source, face, rim)?;
     }
@@ -344,7 +342,10 @@ struct FittedSource {
     trimmed_roots: bool,
     quad_caps: Vec<quad_cap::FittedQuadCap>,
 }
-fn fitted_source(definition: &Definition, tolerance: f64, stars: StarFit) -> Result<FittedSource> {
+fn fitted_source(definition: &Definition, tolerance: f64) -> Result<FittedSource> {
+    fitted_source_with(definition, tolerance, StarFit::Independent)
+}
+fn fitted_source_with(definition: &Definition, tolerance: f64, stars: StarFit) -> Result<FittedSource> {
     if let Some(hierarchy) = &definition.hierarchy
         && hierarchy.has_trim_wall()
     {
@@ -367,9 +368,6 @@ fn fitted_source(definition: &Definition, tolerance: f64, stars: StarFit) -> Res
     {
         return Ok(FittedSource { fit, sheets, trimmed_roots: true, quad_caps: Vec::new() });
     }
-    // A hierarchy's evaluator cage is not its evaluated surface once leaves are deleted or
-    // refined, so its star points are not the surface's: it keeps the independent fit.
-    let stars = if definition.hierarchy.is_some() { StarFit::Independent } else { stars };
     let mut fit = definition.cage.fit_patches_with(tolerance, stars).map_err(|e| DocError::Invalid(e.to_string()))?;
     if let Some(hierarchy) = &definition.hierarchy {
         filter_evaluator_patches(&mut fit, hierarchy)?;
@@ -630,7 +628,7 @@ mod tests {
             symmetry: None,
             placement: Default::default(),
         };
-        let fitted = fitted_source(&source, 0.02, StarFit::Independent).unwrap();
+        let fitted = fitted_source(&source, 0.02).unwrap();
         assert!(fitted.trimmed_roots);
         let curve = edge_curves(&source, 0.02, &[edge, [edge[1], edge[0]]]).unwrap();
         for t in [0.3, 0.65] {
@@ -667,7 +665,7 @@ mod tests {
             symmetry: None,
             placement: Default::default(),
         };
-        let fitted = fitted_source(&source, 0.05, StarFit::Independent).unwrap();
+        let fitted = fitted_source(&source, 0.05).unwrap();
         assert!(fitted.fit.charts.iter().all(|chart| chart.domain == [0.0, 0.0, 1.0, 1.0]));
         let curves = edge_curves(&source, 0.05, &[[0, 1], [1, 0]]).unwrap();
         assert_eq!(curves[0].edge, [0, 1]);
@@ -3107,7 +3105,7 @@ mod tests {
             profile: None,
             matching: None,
         };
-        let previous = fitted_source(&before, 0.05, StarFit::Independent).unwrap();
+        let previous = fitted_source(&before, 0.05).unwrap();
         assert!(previous.trimmed_roots, "the fixture must retain the old root chart");
         let original = previous.fit.patches[10].eval(0.5, 0.5).unwrap();
         assert!(original.z > 0.06, "the original fitted region must contain the fine sculpt");
@@ -3471,68 +3469,7 @@ mod tests {
 
     /// Check Form CAD's seam rows of a Form fitted at the issue's 0.05 mm (#23996).
     fn seam_rows(definition: &Definition) -> Vec<seams::SeamKindContinuity> {
-        seam_rows_with(definition, StarFit::Independent)
-    }
-
-    #[test]
-    fn a_form_builds_the_same_whatever_follows_it() {
-        // #24961 review: an earlier feature builds the same whatever comes after it. The Form fits
-        // each root on its own, as Finish did before #24961, also with a Shell or a Surface
-        // Thicken after it, switched off or rolled back; those fit the Form again themselves.
-        use crate::{Document, FeatureKind, Operation};
-        let parameters = Parameters { dimensions: [40.0; 3], segments: [1; 3], ..Default::default() };
-        let definition = plain_form(parameters.clone(), parameters.build().unwrap());
-        let form = FeatureKind::Form {
-            definition: Box::new(definition.clone()),
-            tolerance: "0.02 mm".into(),
-            operation: Operation::NewBody,
-            targets: Vec::new(),
-        };
-        let shell = FeatureKind::Shell {
-            faces: Vec::new(),
-            thickness: "0.8 mm".into(),
-            body: Some("Body1".into()),
-            direction: String::new(),
-            tangent_chain: false,
-        };
-        let thicken = FeatureKind::Thicken {
-            bodies: vec!["Body1".into()],
-            thickness: "0.8 mm".into(),
-            symmetric: false,
-            form_half_walls: None,
-            form_planar_walls: None,
-            operation: Operation::NewBody,
-            targets: Vec::new(),
-        };
-        // The Form's fingerprint and body.
-        let built = |document: &Document, form: u64| {
-            let mut model = crate::Model::new();
-            model.evaluate(document);
-            let result = model.result(form).unwrap();
-            assert!(result.error.is_none(), "{:?}", result.error);
-            let body = result.state.bodies.iter().find(|b| b.feature == form).unwrap();
-            (result.fingerprint, body.body.record().clone())
-        };
-        let mut alone = Document::default();
-        let id = alone.add_feature(form, None).unwrap();
-        let (fingerprint, record) = built(&alone, id);
-        let independent = convert(&definition, 0.02).unwrap().0;
-        let shared = convert_with(&definition, 0.02, StarFit::SharedTangentPlane).unwrap().0;
-        assert!(*independent.record() != *shared.record(), "the two fits must differ for this test to tell them apart");
-        assert!(record == *independent.record(), "the Form: each root fitted on its own");
-        // A Shell after it, switched off, and a Surface Thicken after that, rolled back.
-        let mut followed = alone.clone();
-        let shelled = followed.add_feature(shell, None).unwrap();
-        followed.features.iter_mut().find(|f| f.id == shelled).unwrap().suppressed = true;
-        followed.add_feature(thicken, None).unwrap();
-        followed.marker = Some(2);
-        let (followed_fingerprint, followed_record) = built(&followed, id);
-        assert_eq!(followed_fingerprint, fingerprint);
-        assert!(followed_record == record, "the Form builds the same with a Shell and a Thicken after it");
-    }
-
-    fn seam_rows_with(definition: &Definition, stars: StarFit) -> Vec<seams::SeamKindContinuity> {
-        let (body, report) = convert_with(definition, 0.05, stars).unwrap();
+        let (body, report) = convert(definition, 0.05).unwrap();
         seams::seam_continuity(definition, &body, Some(&report.patch_roots)).unwrap()
     }
 
@@ -3587,9 +3524,7 @@ mod tests {
         // which the 8 at a corner face run beside a star point and the 4 round the centre are
         // regular, as are the 12 middle thirds of the box edges: 48 beside, 36 regular. Regular
         // seams are C2 as on the torus. #23996 measured the kink at this box's star points:
-        // 15.7° at 0.05% of the edge from the corner, past the 1° threshold. The limit surface has
-        // one tangent plane at a smooth star point; fitted for an offset (#24961), the patches get
-        // that common plane, and the seams that end at a corner stay under 0.2° as well.
+        // 15.7° at 0.05% of the edge from the corner, past the 1° threshold.
         let parameters = Parameters { dimensions: [40.0; 3], segments: [3; 3], ..Default::default() };
         let cage = parameters.build().unwrap();
         let valence = valences(&cage);
@@ -3603,10 +3538,6 @@ mod tests {
         assert_eq!(ending.seams, 24, "{ending:?}");
         assert_eq!(row(&rows, seams::SeamKind::BesideStarPoint).seams, 48, "{rows:?}");
         assert!(ending.max_normal_angle_deg > 10.0 && ending.over_threshold > 0, "{ending:?}");
-        let shared = seam_rows_with(&plain_form(parameters.clone(), cage.clone()), StarFit::SharedTangentPlane);
-        let shared_ending = row(&shared, seams::SeamKind::EndingAtStarPoint);
-        assert_eq!(shared_ending.seams, 24, "{shared_ending:?}");
-        assert!(shared_ending.max_normal_angle_deg < 0.2 && shared_ending.over_threshold == 0, "{shared_ending:?}");
         let regular = row(&rows, seams::SeamKind::Regular);
         assert_eq!((regular.seams, regular.over_threshold), (36, 0), "{regular:?}");
         assert!(regular.max_normal_angle_deg <= equal_normals_read_deg() && regular.max_curvature_jump_per_mm < 1e-6, "{regular:?}");

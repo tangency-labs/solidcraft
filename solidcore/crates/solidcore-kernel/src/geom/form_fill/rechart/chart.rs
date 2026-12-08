@@ -171,9 +171,7 @@ fn inside(wire: &[[f64; 2]], p: [f64; 2]) -> bool {
     }
     result
 }
-/// Distinct source knot cells inside an original parameter region, capped at 1024: 32 by 32,
-/// the cells of a Form root fit at its budget (33 stations, and one extra knot at each end
-/// where the corner tangents are prescribed: 35 controls, 32 spans an axis, #24961).
+/// Distinct source knot cells inside an original parameter region, capped at256.
 pub fn atlas_domains(knots: &[Vec<f64>; 2], domain: [[f64; 2]; 2]) -> Result<Vec<[[f64; 2]; 2]>> {
     if knots.iter().any(|k| {
         k.len() > MAX_KNOTS
@@ -198,7 +196,7 @@ pub fn atlas_domains(knots: &[Vec<f64>; 2], domain: [[f64; 2]; 2]) -> Result<Vec
         .len()
         .saturating_sub(1)
         .saturating_mul(axes[1].len().saturating_sub(1))
-        > 1024
+        > 256
     {
         return Err(error(NurbsFailure::Storage));
     }

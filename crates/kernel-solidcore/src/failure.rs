@@ -119,6 +119,24 @@ mod tests {
         assert!(code_for(&continued).is_none());
     }
 
+    /// #24961: words said after an error leave its kind and its code.
+    #[test]
+    fn an_error_with_more_said_keeps_its_kind_and_code() {
+        use crate::KernelError as E;
+        let code = error_code(FailureCode { call: "shell", kind: 5, operation: "offset::face", class: ErrorClass::Refusal });
+        let folds = |op: &str| E::WallFolds { op: op.into(), largest: Some(1.6), at: None };
+        for (error, said) in [
+            (E::Invalid("no".into()), E::Invalid("no (as it is)".into())),
+            (E::TooLarge("no".into()), E::TooLarge("no (as it is)".into())),
+            (E::Failed("no".into()), E::Failed("no (as it is)".into())),
+            (folds("shell"), folds("shell (as it is)")),
+        ] {
+            let error = remember(error, Some(code.clone())).and_said(" (as it is)");
+            assert_eq!((code_for(&error), error), (Some(code.clone()), said));
+        }
+        clear();
+    }
+
     /// A code saved before #22148 has no `class`: it still reads, as `unclassed`.
     #[test]
     fn a_code_saved_before_the_class_still_reads_as_unclassed() {

@@ -1066,6 +1066,20 @@ impl KernelError {
         }
     }
 
+    /// [`Self::failed_and`] for a refusal of the input or the size as well, and for a fold, which
+    /// says `words` after its operation. It keeps its kind and its code ([`failure::code_for`]).
+    #[must_use]
+    pub fn and_said(self, words: &str) -> KernelError {
+        let code = failure::code_for(&self);
+        let error = match self {
+            KernelError::Invalid(m) => KernelError::Invalid(m + words),
+            KernelError::TooLarge(m) => KernelError::TooLarge(m + words),
+            KernelError::WallFolds { op, largest, at } => KernelError::WallFolds { op: op + words, largest, at },
+            e => e.failed_and(words),
+        };
+        failure::remember(error, code)
+    }
+
     /// The status a failed call of the solidcore wrapper ([`KernelError::Wrapper`]) stands for,
     /// as [`call_error`] read it from the wrapper's error. `None` for a wrapper error that names
     /// none, and for every other error.

@@ -77,17 +77,11 @@ pub fn smooth_limit(
     ))
 }
 
-/// Common-plane tangents of the edges leaving a smooth extraordinary vertex, from their
-/// independently fitted end derivatives in cyclic order (the kernel's `star_tangents`).
-pub fn star_tangents(derivatives: &[Vec3]) -> solidcore::Result<Vec<Vec3>> {
-    if derivatives.len() > 65 {
-        return Err(solidcore::SolidError::invalid_input(
-            "Form subdivision",
-            "a smooth extraordinary vertex has a valence of 3 to 65",
-        ));
-    }
+/// The kernel's `star_tangents`.
+pub fn star_tangents(derivatives: &[Vec3]) -> Vec<Vec3> {
     let derivatives = derivatives.iter().copied().map(vec3).collect::<Vec<_>>();
-    kernel::star_tangents(&derivatives).map(|t| t.into_iter().map(record_vec3).collect())
+    let tangents = kernel::star_tangents(&derivatives).into_iter();
+    tangents.map(record_vec3).collect()
 }
 
 /// Whether a semi-sharp corner's successive values have converged.
