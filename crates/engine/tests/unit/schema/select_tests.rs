@@ -59,7 +59,7 @@ fn the_filter_answers_the_mode_it_was_given() {
     assert_eq!(SelectMode::parse("edge"), None);
 
     let schema = output_schema_for::<SelectFilterResult>().as_value().clone();
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     for mode in ["body", "face", "component"] {
         let r = s.execute("select.filter", &json!({"mode": mode})).unwrap_or_else(|e| panic!("{mode}: {e}"));
         assert_eq!(r, json!({"mode": mode}), "the reply is the JSON the command returned before the type");
@@ -70,7 +70,7 @@ fn the_filter_answers_the_mode_it_was_given() {
     // A key the command doesn't take is refused today: the handler's own reader denies unknown keys,
     // so the refusal is its message at every level, and strict only gets there first.
     for level in ParamCheck::ALL {
-        let mut strict = Session { param_check: level, ..Session::default() };
+        let mut strict = crate::schema::tests::session_at(level);
         let said = strict.execute("select.filter", &json!({"mode": "body", "mode2": "body"})).err().map(|e| e.to_string());
         assert!(said.as_deref().is_some_and(|e| e.contains("mode2")), "{level:?}: {said:?}");
     }
@@ -190,7 +190,7 @@ fn the_schemas_take_what_the_handler_reads() {
 /// reply still matches; strict refuses it.
 #[test]
 fn replies_match_the_output_schema() {
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Box1"})).unwrap();
     s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [30, 0, 0], "body_name": "Box2"})).unwrap();
     let matches = |schema: schemars::Schema, r: &Value| {
@@ -243,7 +243,7 @@ fn replies_match_the_output_schema() {
 /// reply `select.set` publishes. What a body, a face or the current selection means stays the handler's.
 #[test]
 fn same_look_selects_the_objects_with_that_appearance() {
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Box1"})).unwrap();
     s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [30, 0, 0], "body_name": "Box2"})).unwrap();
     let described = s.execute("engine.describe", &json!({"command": "select.same_look"})).unwrap();
@@ -334,7 +334,7 @@ fn every_selection_kind_is_taken() {
 /// reads as if left out, is reported in Warn and refused in Strict.
 #[test]
 fn strict_takes_valid_calls_and_warn_reports_wrong_types() {
-    let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
     s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Box1"})).unwrap();
     for p in [
         json!({}),

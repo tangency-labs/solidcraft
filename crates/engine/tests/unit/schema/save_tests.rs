@@ -152,7 +152,7 @@ fn matches(id: &str, reply: &Value) {
 #[test]
 fn save_replies_match_the_output_schema() {
     let dir = folder("replies");
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
     run("solid.box", json!({"length": 10, "width": 20, "height": 5}));
     let design = dir.join("part.sc");
@@ -185,7 +185,7 @@ fn save_replies_match_the_output_schema() {
     let warned = run("file.save_as", json!({"path": design, "compresion": "fast"}));
     assert!(warned["param_warnings"].as_array().is_some_and(|w| w.len() == 1), "{warned}");
     // In Strict the same misspelling is refused.
-    let mut strict = Session { param_check: ParamCheck::Strict, ..Session::default() };
+    let mut strict = crate::schema::tests::session_at(ParamCheck::Strict);
     assert!(strict.execute("file.save_as", &json!({"path": design, "overwite": true})).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -196,7 +196,7 @@ fn save_replies_match_the_output_schema() {
 #[test]
 fn a_newer_files_reply_matches_the_output_schema() {
     let dir = folder("newer");
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
     run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 5}));
     let plain = dir.join("plain.json");
@@ -243,7 +243,7 @@ fn an_incomplete_link_check_reply_matches_the_output_schema() {
     assembly.links =
         (1..=65_537).map(|id| (id, solidcraft_doc::DesignLink { path: "Missing.sc".into(), feature: 1, ..Default::default() })).collect();
     std::fs::write(&source, solidcraft_io::write_design(&assembly).unwrap()).unwrap();
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     s.execute("doc.open", &json!({"path": source})).unwrap();
     let saved = s.execute("file.save_as", &json!({"path": dir.join("copy.sc")})).unwrap();
     assert!(saved["link_warning"].is_string(), "{saved}");
