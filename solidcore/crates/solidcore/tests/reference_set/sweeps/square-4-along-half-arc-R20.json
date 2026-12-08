@@ -1,0 +1,124 @@
+{
+ "case": "square-4-along-half-arc-R20",
+ "family": "sweeps",
+ "what": "a 4 x 4 square swept along a half arc of radius 20",
+ "derivation": [
+  "Pappus: V = 16 * 20 pi = 1005.309649",
+  "A = pi 18 4 + pi 22 4 + 2 (pi / 2)(22^2 - 18^2) + 2 * 16 = 1037.309649",
+  "F = 6, E = 12, V = 8"
+ ],
+ "cross_check": "Euler-Poincare: V - E + F - R = 8 - 12 + 6 - 0 = 2 = 2 (S - G) = 2 (1 - 0)",
+ "calls": [
+  {
+   "op": "sweep",
+   "inputs": [],
+   "params": {
+    "profile": [
+     {
+      "line": {
+       "start": [
+        18.0,
+        0.0,
+        -2.0
+       ],
+       "end": [
+        22.0,
+        0.0,
+        -2.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "start": [
+        22.0,
+        0.0,
+        -2.0
+       ],
+       "end": [
+        22.0,
+        0.0,
+        2.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "start": [
+        22.0,
+        0.0,
+        2.0
+       ],
+       "end": [
+        18.0,
+        0.0,
+        2.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "start": [
+        18.0,
+        0.0,
+        2.0
+       ],
+       "end": [
+        18.0,
+        0.0,
+        -2.0
+       ]
+      }
+     }
+    ],
+    "path": [
+     {
+      "arc": {
+       "center": [
+        0.0,
+        0.0,
+        0.0
+       ],
+       "axis": [
+        0.0,
+        0.0,
+        1.0
+       ],
+       "reference": [
+        1.0,
+        0.0,
+        0.0
+       ],
+       "radius": 20.0,
+       "start": 0.0,
+       "end": 3.141592653589793
+      }
+     }
+    ],
+    "cap": true,
+    "frame": "follow"
+   },
+   "outputs": [
+    "b1"
+   ]
+  }
+ ],
+ "result": [
+  {
+   "made": "b1"
+  }
+ ],
+ "expected": {
+  "body_count": 1,
+  "volume_mm3": 1005.309649,
+  "area_mm2": 1037.309649,
+  "faces": 6,
+  "edges": 12,
+  "vertices": 8,
+  "genus": 0,
+  "source": "analytic",
+  "tolerance": {
+   "rel": 1e-06
+  }
+ }
+}

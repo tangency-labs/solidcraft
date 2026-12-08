@@ -1,0 +1,6 @@
+{
+ "why": "call 5 (blend_dropping) refused: a face beside the blend's edge narrows to a point at (26.837, 32.308, 2.000), where the edge touches another edge of that face tangentially, so no blend of any size fits there",
+ "distance": {
+  "built": 1.0
+ }
+}

@@ -2056,8 +2056,27 @@ jobs:
                                 and .profile.test) | .executable' | tail -n 1)
           test -x "$rig"
           cp "$rig" dist/kernel_cases
-      - name: Kernel rig
+      # The reference set (crates/solidcore/tests/kernel_cases/README.md, "The reference set"):
+      # cases whose volume, area, counts and validity are known without a kernel, every case at
+      # once on this runner's 16 vCPUs. The test itself fails when the set takes 60 s or more,
+      # on a case that misses a target and is not listed, and on a listed case that moves from
+      # its recorded distance. It runs first: it is the quick answer.
+      - name: Reference set
         if: matrix.check == 'kernel rig'
+        env:
+          REFERENCE_SET_REPORT: ${{ github.workspace }}/solidcore/reports/kernel-rig/reference-set.md
+        run: |
+          mkdir -p reports/kernel-rig
+          cd crates/solidcore-ops
+          start=$(date +%s%N)
+          status=0
+          "$GITHUB_WORKSPACE/solidcore/dist/kernel_cases" --ignored --exact reference_set::reference_set \
+            --nocapture || status=$?
+          echo "Reference set step: $(( ($(date +%s%N) - start) / 1000000 )) ms" | tee -a "$GITHUB_STEP_SUMMARY"
+          cat "$REFERENCE_SET_REPORT" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+          exit "$status"
+      - name: Kernel rig
+        if: ${{ !cancelled() && matrix.check == 'kernel rig' && steps.binaries.outcome == 'success' }}
         env:
           KERNEL_CASES_REPORT: ${{ github.workspace }}/solidcore/reports/kernel-rig/table.md
           # each case in a process of its own, one per vCPU of the 16-vCPU, 64 GB runner, with a

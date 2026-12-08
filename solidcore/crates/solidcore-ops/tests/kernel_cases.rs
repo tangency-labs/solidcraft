@@ -100,6 +100,10 @@ const PORTED: &[&str] = &[
     "tagged",
     "transform",
     "make_sphere",
+    "make_box",
+    "make_cylinder",
+    "make_cone",
+    "make_torus",
     "shell",
     "offset_faces",
     "transform_face",
@@ -167,6 +171,10 @@ struct Graded {
 
 /// #16735's leak checks on result bodies read into the kernel: test code measuring geometry,
 /// which this crate itself does not (docs/layers.md §4).
+/// The reference set (`crates/solidcore/tests/reference_set/`): cases whose right answer is
+/// known independently, graded against it, every case in parallel.
+mod reference_set;
+
 #[path = "../../solidcore/tests/support/volume_leak.rs"]
 #[allow(clippy::disallowed_methods)]
 mod volume_leak;
@@ -599,6 +607,33 @@ fn call_with_copy(
                 })
                 .map_err(|e| e.to_string())
         }
+        // the primitives, for the reference set's cases (no trace calls them)
+        "make_box" => made(solidcore_ops::make_box(
+            f64s::<3>(&p["origin"]).ok_or_else(|| bad("origin"))?,
+            f64s::<3>(&p["size"]).ok_or_else(|| bad("size"))?,
+        )),
+        "make_cylinder" => made(solidcore_ops::make_cylinder(
+            f64s::<3>(&p["origin"]).ok_or_else(|| bad("origin"))?,
+            p["radius"].as_f64().ok_or_else(|| bad("radius"))?,
+            p["height"].as_f64().ok_or_else(|| bad("height"))?,
+        )),
+        "make_cone" => made(solidcore_ops::make_cone(
+            f64s::<3>(&p["origin"]).ok_or_else(|| bad("origin"))?,
+            p["base_radius"]
+                .as_f64()
+                .ok_or_else(|| bad("base_radius"))?,
+            p["top_radius"].as_f64().ok_or_else(|| bad("top_radius"))?,
+            p["height"].as_f64().ok_or_else(|| bad("height"))?,
+        )),
+        "make_torus" => made(solidcore_ops::make_torus(
+            f64s::<3>(&p["center"]).ok_or_else(|| bad("center"))?,
+            p["major_radius"]
+                .as_f64()
+                .ok_or_else(|| bad("major_radius"))?,
+            p["minor_radius"]
+                .as_f64()
+                .ok_or_else(|| bad("minor_radius"))?,
+        )),
         "shell" => {
             let mut s = copy_for_edit(&first()?)?;
             let (open, order) = faces(&mut s, &p["open_faces"])?;
@@ -1453,139 +1488,9 @@ fn run_case_with_records(
             })
         })
         .transpose()?;
-    let calls = e["calls"].as_array().unwrap();
-    // Check the entire trace before a terminal refusal or an unsupported import can
-    // stop replay. A later malformed marker must not turn into an unchecked pass.
-    let mut terminal = false;
-    let continued_flags = calls
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            let op = c["op"].as_str().unwrap();
-            let continued = match c.get("continued") {
-                Some(v) => {
-                    let continued = v.as_bool().ok_or_else(|| {
-                        Stop::Fail(format!("call {i} ({op}): continued must be a boolean"))
-                    })?;
-                    if !c["error"].is_string() {
-                        return Err(Stop::Fail(format!(
-                            "call {i} ({op}): continued requires an expected error"
-                        )));
-                    }
-                    if terminal {
-                        return Err(Stop::Fail(format!(
-                            "call {i} ({op}): continued follows a terminal refusal"
-                        )));
-                    }
-                    continued
-                }
-                None => false,
-            };
-            terminal |= c["error"].is_string() && !continued;
-            Ok(continued)
-        })
-        .collect::<Result<Vec<_>, Stop>>()?;
-    let recs = records();
-    let mut bodies: HashMap<String, Slot> = HashMap::new();
-    for (name, how) in e["bodies"].as_object().into_iter().flatten() {
-        let record: Record = serde_json::from_value(recs[name].clone())
-            .map_err(|x| Stop::Fail(format!("{name}: record: {x}")))?;
-        let trusted = how["trusted"].as_bool().unwrap_or(true);
-        match Body::from_record(&record, trusted) {
-            Ok((b, order)) => {
-                bodies.insert(
-                    name.clone(),
-                    Slot {
-                        body: Arc::new(b),
-                        order: Some(order),
-                    },
-                );
-            }
-            Err(solidcore_ops::Error::Unsupported(w)) => {
-                return Err(Stop::Unsupported(format!("{name}: the conversion: {w}")));
-            }
-            Err(x) => return Err(Stop::Fail(format!("{name}: from_record: {x}"))),
-        }
-    }
-    for (i, (c, continued)) in calls.iter().zip(continued_flags).enumerate() {
-        let op = c["op"].as_str().unwrap();
-        let mut ins = Vec::new();
-        for n in c["inputs"].as_array().unwrap() {
-            let n = n.as_str().unwrap();
-            ins.push(
-                bodies
-                    .get(n)
-                    .cloned()
-                    .ok_or_else(|| Stop::Fail(format!("call {i} ({op}): no body {n}")))?,
-            );
-        }
-        let traced_error = c.get("error").and_then(Value::as_str);
-        match (call_outputs(c, &mut ins)?, traced_error) {
-            (Ok(out), None) => {
-                let names = c["outputs"].as_array().ok_or_else(|| {
-                    Stop::Fail(format!("call {i} ({op}): outputs must be an array"))
-                })?;
-                if names.len() != out.len() {
-                    return Err(Stop::Fail(format!(
-                        "call {i} ({op}): {} output names for {} bodies",
-                        names.len(),
-                        out.len()
-                    )));
-                }
-                for (n, body) in names.iter().zip(out) {
-                    let name = n.as_str().ok_or_else(|| {
-                        Stop::Fail(format!("call {i} ({op}): output name must be a string"))
-                    })?;
-                    bodies.insert(name.to_owned(), body);
-                }
-            }
-            (Err(x), Some(_)) => {
-                // what the call failed with, for a replay that compares failure codes
-                REFUSED.with(|r| r.set(session::take_failure_code()));
-                // An entry may name the refusal it expects (`refused_as`, a part of the
-                // error's text): any other error, such as a blend that fails inside instead of
-                // being refused, does not stand for it, whether the refusal was handled or not.
-                if let Some(kind) = c.get("refused_as").and_then(Value::as_str) {
-                    if !x.contains(kind) {
-                        write_smb(e, &ins);
-                        return Err(Stop::Fail(format!(
-                            "call {i} ({op}) failed where the rig's was refused as \"{kind}\": {x}"
-                        )));
-                    }
-                }
-                // A handled refusal is an attempt, not the case's outcome. Keep checking the
-                // later operations and final geometry; an unmarked refusal still ends the case.
-                if !continued {
-                    write_smb(e, &ins);
-                    return Ok(None);
-                }
-            }
-            (Err(x), None) => {
-                REFUSED.with(|r| r.set(session::take_failure_code()));
-                write_smb(e, &ins);
-                return Err(Stop::Fail(format!("call {i} ({op}) refused: {x}")));
-            }
-            (Ok(_), Some(want)) => {
-                return Err(Stop::Fail(format!(
-                    "call {i} ({op}) ran where the rig's refused: {want}"
-                )));
-            }
-        }
-    }
-    let mut result = Vec::new();
-    for r in e["result"].as_array().unwrap() {
-        let n = r
-            .get("made")
-            .or_else(|| r.get("operand"))
-            .and_then(Value::as_str)
-            .unwrap();
-        result.push(
-            bodies
-                .get(n)
-                .cloned()
-                .ok_or_else(|| Stop::Fail(format!("no final body {n}")))?,
-        );
-    }
+    let Some(result) = replay(e, records)? else {
+        return Ok(None);
+    };
     write_smb(e, &result);
     let got = measure(&result, valid_after_reimport, expected_chamfers).map_err(Stop::Fail)?;
     if let Some(seams) = e["expected"].get("seams") {
@@ -1654,6 +1559,151 @@ fn run_case_with_records(
     } else {
         Err(Stop::Fail(diffs.join(", ")))
     }
+}
+
+/// Replays an entry's calls with its operand records: the final bodies, or `None` where a call
+/// refused as the trace says and ended the case. Picks given by geometry (a reference case's
+/// `through` or `at`) are taken to record indices first ([`reference_set::resolve_picks`]).
+fn replay(
+    e: &Value,
+    records: impl FnOnce() -> serde_json::Map<String, Value>,
+) -> Result<Option<Vec<Slot>>, Stop> {
+    let calls = e["calls"].as_array().unwrap();
+    // Check the entire trace before a terminal refusal or an unsupported import can
+    // stop replay. A later malformed marker must not turn into an unchecked pass.
+    let mut terminal = false;
+    let continued_flags = calls
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let op = c["op"].as_str().unwrap();
+            let continued = match c.get("continued") {
+                Some(v) => {
+                    let continued = v.as_bool().ok_or_else(|| {
+                        Stop::Fail(format!("call {i} ({op}): continued must be a boolean"))
+                    })?;
+                    if !c["error"].is_string() {
+                        return Err(Stop::Fail(format!(
+                            "call {i} ({op}): continued requires an expected error"
+                        )));
+                    }
+                    if terminal {
+                        return Err(Stop::Fail(format!(
+                            "call {i} ({op}): continued follows a terminal refusal"
+                        )));
+                    }
+                    continued
+                }
+                None => false,
+            };
+            terminal |= c["error"].is_string() && !continued;
+            Ok(continued)
+        })
+        .collect::<Result<Vec<_>, Stop>>()?;
+    let recs = records();
+    let mut bodies: HashMap<String, Slot> = HashMap::new();
+    for (name, how) in e["bodies"].as_object().into_iter().flatten() {
+        let record: Record = serde_json::from_value(recs[name].clone())
+            .map_err(|x| Stop::Fail(format!("{name}: record: {x}")))?;
+        let trusted = how["trusted"].as_bool().unwrap_or(true);
+        match Body::from_record(&record, trusted) {
+            Ok((b, order)) => {
+                bodies.insert(
+                    name.clone(),
+                    Slot {
+                        body: Arc::new(b),
+                        order: Some(order),
+                    },
+                );
+            }
+            Err(solidcore_ops::Error::Unsupported(w)) => {
+                return Err(Stop::Unsupported(format!("{name}: the conversion: {w}")));
+            }
+            Err(x) => return Err(Stop::Fail(format!("{name}: from_record: {x}"))),
+        }
+    }
+    for (i, (c, continued)) in calls.iter().zip(continued_flags).enumerate() {
+        let op = c["op"].as_str().unwrap();
+        let mut ins = Vec::new();
+        for n in c["inputs"].as_array().unwrap() {
+            let n = n.as_str().unwrap();
+            ins.push(
+                bodies
+                    .get(n)
+                    .cloned()
+                    .ok_or_else(|| Stop::Fail(format!("call {i} ({op}): no body {n}")))?,
+            );
+        }
+        let resolved = reference_set::resolve_picks(c, &mut ins)?;
+        let c = resolved.as_ref().unwrap_or(c);
+        let traced_error = c.get("error").and_then(Value::as_str);
+        match (call_outputs(c, &mut ins)?, traced_error) {
+            (Ok(out), None) => {
+                let names = c["outputs"].as_array().ok_or_else(|| {
+                    Stop::Fail(format!("call {i} ({op}): outputs must be an array"))
+                })?;
+                if names.len() != out.len() {
+                    return Err(Stop::Fail(format!(
+                        "call {i} ({op}): {} output names for {} bodies",
+                        names.len(),
+                        out.len()
+                    )));
+                }
+                for (n, body) in names.iter().zip(out) {
+                    let name = n.as_str().ok_or_else(|| {
+                        Stop::Fail(format!("call {i} ({op}): output name must be a string"))
+                    })?;
+                    bodies.insert(name.to_owned(), body);
+                }
+            }
+            (Err(x), Some(_)) => {
+                // what the call failed with, for a replay that compares failure codes
+                REFUSED.with(|r| r.set(session::take_failure_code()));
+                // An entry may name the refusal it expects (`refused_as`, a part of the
+                // error's text): any other error, such as a blend that fails inside instead of
+                // being refused, does not stand for it, whether the refusal was handled or not.
+                if let Some(kind) = c.get("refused_as").and_then(Value::as_str) {
+                    if !x.contains(kind) {
+                        write_smb(e, &ins);
+                        return Err(Stop::Fail(format!(
+                            "call {i} ({op}) failed where the rig's was refused as \"{kind}\": {x}"
+                        )));
+                    }
+                }
+                // A handled refusal is an attempt, not the case's outcome. Keep checking the
+                // later operations and final geometry; an unmarked refusal still ends the case.
+                if !continued {
+                    write_smb(e, &ins);
+                    return Ok(None);
+                }
+            }
+            (Err(x), None) => {
+                REFUSED.with(|r| r.set(session::take_failure_code()));
+                write_smb(e, &ins);
+                return Err(Stop::Fail(format!("call {i} ({op}) refused: {x}")));
+            }
+            (Ok(_), Some(want)) => {
+                return Err(Stop::Fail(format!(
+                    "call {i} ({op}) ran where the rig's refused: {want}"
+                )));
+            }
+        }
+    }
+    let mut result = Vec::new();
+    for r in e["result"].as_array().unwrap() {
+        let n = r
+            .get("made")
+            .or_else(|| r.get("operand"))
+            .and_then(Value::as_str)
+            .unwrap();
+        result.push(
+            bodies
+                .get(n)
+                .cloned()
+                .ok_or_else(|| Stop::Fail(format!("no final body {n}")))?,
+        );
+    }
+    Ok(Some(result))
 }
 
 /// The cases whose volume moved off the rig's when `brep_volume` began closing tolerant

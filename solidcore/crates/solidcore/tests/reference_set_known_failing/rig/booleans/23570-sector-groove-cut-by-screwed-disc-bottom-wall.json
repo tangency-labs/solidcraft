@@ -1,0 +1,6 @@
+{
+ "why": "call 4 (boolean) refused: the intersection loop is left open across the cut: the curves where the two bodies meet do not close within a tolerance the result can carry, so the faces on either side of the gap cannot take one class",
+ "distance": {
+  "built": 1.0
+ }
+}

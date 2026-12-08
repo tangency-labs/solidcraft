@@ -1,0 +1,9 @@
+{
+ "why": "body 1: not a closed outward solid: the body is not a closed solid facing out: it is not one closed manifold solid",
+ "distance": {
+  "body_count": 0.0,
+  "built": 0.0,
+  "valid": 1.0,
+  "volume": 0.0
+ }
+}
