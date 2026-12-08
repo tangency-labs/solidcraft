@@ -15181,6 +15181,7 @@ fn only_a_new_pattern_blends_its_copies_together_and_both_build_one_body() {
     let ((new_shape, together), (old_shape, one_by_one)) = (run(&new), run(&old));
     assert_eq!((together, one_by_one), (3, 0));
     assert_eq!(new_shape, old_shape);
+}
 
 /// At Normal display quality a body's display plan is planned at the reference mesh's own
 /// tolerance, so [`ModelBody::plan_mesh_at`] takes [`ModelBody::mesh`] when it is made rather than
