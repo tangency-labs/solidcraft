@@ -3815,7 +3815,7 @@ fn a_round_on_a_boss_tilted_a_few_degrees_is_built() {
 fn edge_near(b: &Body, p: Vec3) -> usize {
     let record = b.record();
     let off = |e: &solidcore_record::brep::Edge| {
-        let c = solidcraft_kernel_services::brep::eval::CurveEval::new(e.parameters()).unwrap();
+        let c = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()).unwrap();
         let [t0, t1] = e.interval;
         (0..=1024).filter_map(|k| c.point(t0 + (t1 - t0) * k as f64 / 1024.0)).map(|q| q.dist(p)).fold(f64::INFINITY, f64::min)
     };
@@ -4420,18 +4420,19 @@ fn iso_line_crosses_a_quadratic_trim_twice_within_one_sample_step() {
 
 #[test]
 fn iso_line_across_a_round_hole_stops_at_both_sides() {
-    use solidcraft_kernel_services::brep::eval::{CurveEval, SurfaceEval};
+    use solidcore_ops::eval_curve::ExactCurve;
+    use solidcore_ops::eval_surface::ExactSurface;
     let region = Region2 { outer: rect(40.0, 30.0).outer, holes: vec![Loop2::circle(Vec2::new(20.0, 15.0), 5.0).reversed()] };
     let body = extrude(&Plane::XY, &[region], 0.0, 5.0).unwrap().pop().unwrap();
     let (fi, face) = body.record().faces.iter().enumerate().find(|(_, f)| f.loops.len() == 2).unwrap();
-    let surface = SurfaceEval::new(face.parameters()).unwrap();
+    let surface = ExactSurface::new(face.parameters()).unwrap();
     let center = Vec3::new(20.0, 15.0, surface.point([0.0, 0.0]).unwrap().z);
     let uv = surface.project(center, None, 1e-7).unwrap();
     let dir = surface.partials(uv[0], uv[1]).unwrap()[1][0].normalized().unwrap();
     let sections = iso_curves(&body, fi, center + dir * 8.0, true).unwrap();
     assert_eq!(sections.len(), 2);
     for ((curve, range), end) in sections.iter().zip([1, 0]) {
-        let point = CurveEval::new(curve).unwrap().point(range[end]).unwrap();
+        let point = ExactCurve::read(curve).unwrap().point(range[end]).unwrap();
         assert!((point.dist(center) - 5.0).abs() < 1e-7);
     }
 }

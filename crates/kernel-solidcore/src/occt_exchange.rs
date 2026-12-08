@@ -1,57 +1,27 @@
-//! A second kernel compiled in beside solidcore, for measurement: which operations go to it, and
-//! the call that takes a body there and back as the record (`docs/design/kernel-layer.md` §3, §8).
+//! Open CASCADE compiled in beside solidcore, for measurement: the calls that take a body there
+//! and back as the record (`docs/design/kernel-layer.md` §3, §8). Whether an operation goes there
+//! is the router's choice (`crates/kernel`'s `foreign`), never this module's.
 //!
 //! Only builds with the `backend-occt` feature have this module, and no build we ship turns it
-//! on (`docs/kernel-support.md`). Without it the router is solidcore alone, and every call is
-//! the call made before the router.
+//! on (`docs/kernel-support.md`).
 //!
-//! With it, an operation goes to the other kernel when that kernel takes it
-//! ([`solidcraft_kernel_api::Backend::supports`]). One it doesn't take runs on solidcore as it
-//! would without the feature, and so does one it answers with [`BackendError::Unsupported`],
-//! with [`BackendError::Exchange`] (a body it can't take, or a result it can't give back as a
-//! record), or with any other failure but a stop: each is logged with its reason and counted
+//! Each call here runs its operation on Open CASCADE when that kernel takes it
+//! ([`solidcraft_kernel_api::Backend::supports`]), and gives `None` when it stays on solidcore:
+//! an operation it doesn't take, or one it answers with [`BackendError::Unsupported`], with
+//! [`BackendError::Exchange`] (a body it can't take, or a result it can't give back as a
+//! record), or with any other failure but a stop. Each is logged with its reason and counted
 //! ([`fell_back`]), so a measurement sees it, and the user gets solidcore's result or words.
-//!
-//! `SOLIDCRAFT_KERNEL=solidcore` keeps every operation on solidcore in such a build, and
-//! [`set_kernel`] changes the choice while the program runs, so one build can compare both.
 
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use solidcraft_kernel_api::{Backend, BackendError, OpKind, Support};
 
 use crate::body::Body;
 use crate::{KernelError, Result};
 
-/// Which kernel a build with another kernel compiled in sends the operations that kernel takes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kernel {
-    /// Every operation on solidcore, as in a build without the feature.
-    Solidcore,
-    /// The operations Open CASCADE takes on Open CASCADE, the rest on solidcore.
-    Occt,
-}
-
-impl Kernel {
-    /// The kernel's name, as `SOLIDCRAFT_KERNEL` spells it.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Kernel::Solidcore => "solidcore",
-            Kernel::Occt => "occt",
-        }
-    }
-}
-
-const UNREAD: u8 = 0;
-const SOLIDCORE: u8 = 1;
-const OCCT: u8 = 2;
-// An explicit override can leave geometry from an earlier choice alive in the process.
-const EXPLICIT_CHOICE: u8 = 4;
-
-static CHOICE: AtomicU8 = AtomicU8::new(UNREAD);
-
 static FELL_BACK: AtomicUsize = AtomicUsize::new(0);
 
-/// How many operations so far went to solidcore although Open CASCADE was chosen (it doesn't
+/// How many operations so far went to solidcore although Open CASCADE was asked (it doesn't
 /// take the operation or an operand, or the body didn't cross): what a measurement counts as
 /// unsupported.
 pub fn fell_back() -> usize {
@@ -63,62 +33,17 @@ pub fn occt_version() -> &'static str {
     crate::backend::Occt.version()
 }
 
-/// The kernel chosen: [`set_kernel`]'s, else `SOLIDCRAFT_KERNEL`'s, else Open CASCADE (the build
-/// asked for it). An unknown name is logged and ignored.
-pub fn kernel() -> Kernel {
-    match CHOICE.load(Ordering::Relaxed) & !EXPLICIT_CHOICE {
-        SOLIDCORE => Kernel::Solidcore,
-        OCCT => Kernel::Occt,
-        _ => {
-            let chosen = match std::env::var("SOLIDCRAFT_KERNEL").ok().as_deref().map(str::trim) {
-                Some("solidcore") => Kernel::Solidcore,
-                None | Some("" | "occt") => Kernel::Occt,
-                Some(other) => {
-                    log::warn!("SOLIDCRAFT_KERNEL={other}: no such kernel in this build (solidcore, occt); using occt");
-                    Kernel::Occt
-                }
-            };
-            // A racing first read chooses the same, unless set_kernel came first: keep that.
-            let _ = CHOICE.compare_exchange(UNREAD, code(chosen), Ordering::Relaxed, Ordering::Relaxed);
-            kernel()
-        }
-    }
-}
-
-/// Chooses the kernel from now on, for every thread. Persistent geometry caches are
-/// no longer trusted in this process: previously evaluated models may still be alive.
-pub fn set_kernel(k: Kernel) {
-    CHOICE.store(code(k) | EXPLICIT_CHOICE, Ordering::Relaxed);
-}
-
-/// The fixed process backend, if no experimental runtime override has been used.
-pub(crate) fn cache_kernel() -> Option<Kernel> {
-    let _ = kernel();
-    match CHOICE.load(Ordering::Relaxed) {
-        SOLIDCORE => Some(Kernel::Solidcore),
-        OCCT => Some(Kernel::Occt),
-        _ => None,
-    }
-}
-
-/// Held by every test that chooses a kernel or counts [`fell_back`]: both are the process's, so
-/// two such tests running at once would change each other's choice and count.
+/// Held by every test that counts [`fell_back`]: the count is the process's, so two such tests
+/// running at once would change each other's count.
 #[cfg(test)]
 pub(crate) fn choosing() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-const fn code(k: Kernel) -> u8 {
-    match k {
-        Kernel::Solidcore => SOLIDCORE,
-        Kernel::Occt => OCCT,
-    }
-}
-
 /// Primitive `p` made by Open CASCADE and named as solidcore names its own
-/// ([`crate::adopt::named_primitive`]): `None` when it stays on solidcore (another kernel chosen,
-/// or Open CASCADE's faces don't name as solidcore's do, logged).
+/// ([`crate::adopt::named_primitive`]): `None` when it stays on solidcore (Open CASCADE's
+/// faces don't name as solidcore's do, logged).
 pub fn primitive(p: &solidcraft_kernel_api::Primitive) -> Option<Result<Body>> {
     use solidcraft_kernel_api::Modelling;
     let op = OpKind::of_primitive(p);
@@ -135,7 +60,7 @@ pub fn primitive(p: &solidcraft_kernel_api::Primitive) -> Option<Result<Body>> {
 }
 
 /// `op` on `body` made by Open CASCADE (`run`), the body taken there as its record and the result
-/// brought back: `None` when it stays on solidcore (another kernel chosen, or a body Open CASCADE
+/// brought back: `None` when it stays on solidcore (a body Open CASCADE
 /// doesn't take, logged). An empty result is an error.
 fn on_one(
     op: OpKind,
@@ -226,7 +151,7 @@ pub fn draft(
 }
 
 /// A body split by a plane by Open CASCADE, the pieces in solidcore's order ([`back_then_front`]):
-/// `None` when it stays on solidcore (another kernel chosen, a tool that is not a plane, or pieces
+/// `None` when it stays on solidcore (a tool that is not a plane, or pieces
 /// Open CASCADE cannot give in that order, logged).
 pub fn split_body(body: &Body, tool: &crate::SplitTool) -> Option<Result<Vec<Body>>> {
     use solidcraft_kernel_api::Modelling;
@@ -273,7 +198,7 @@ pub fn trim_keep(body: &Body, tool: &crate::SplitTool, keep: solidcraft_kernel_a
 }
 
 /// A loft through `sections` made by Open CASCADE and named as solidcore names its own: `None`
-/// when it stays on solidcore (another kernel chosen, or sections it can't name, logged).
+/// when it stays on solidcore (sections it can't name, logged).
 pub fn loft_with_rails(
     sections: &[(solidcore_record::Plane, solidcore_record::Loop2)],
     rails: &[Vec<solidcore_record::Vec3>],
@@ -293,7 +218,7 @@ pub fn loft_with_rails(
 }
 
 /// A loft from `lp` on `plane` to `apex` made by Open CASCADE and named as solidcore names its
-/// own: `None` when it stays on solidcore (another kernel chosen, rails, or a loop it can't
+/// own: `None` when it stays on solidcore (rails, or a loop it can't
 /// name, logged).
 pub fn loft_to_point_with_rails(
     plane: &solidcore_record::Plane,
@@ -319,7 +244,7 @@ pub fn loft_to_point_with_rails(
 }
 
 /// The boolean of `a` and `b` made by Open CASCADE, the operands taken there as their records
-/// and the result brought back: `None` when it stays on solidcore (another kernel chosen, or an
+/// and the result brought back: `None` when it stays on solidcore (an
 /// operand Open CASCADE doesn't take, logged).
 pub fn boolean(a: &Body, b: &Body, op: solidcraft_kernel_api::BoolOp) -> Option<Result<Option<Body>>> {
     use solidcraft_kernel_api::Modelling;
@@ -330,8 +255,8 @@ pub fn boolean(a: &Body, b: &Body, op: solidcraft_kernel_api::BoolOp) -> Option<
 }
 
 /// `regions` on `plane` extruded from `start` to `end` by Open CASCADE, one body per region,
-/// each named as solidcore names its own extrusion: `None` when it stays on solidcore (another
-/// kernel chosen, or Open CASCADE's faces don't name as solidcore's do, logged).
+/// each named as solidcore names its own extrusion: `None` when it stays on solidcore (Open
+/// CASCADE's faces don't name as solidcore's do, logged).
 pub fn extrude(
     plane: &solidcore_record::Plane,
     regions: &[solidcore_record::Region2],
@@ -360,7 +285,7 @@ pub fn extrude(
 
 /// `regions` on `plane` turned by `angle` about `axis` by Open CASCADE (`whole`: the whole
 /// revolution's form at a full turn), one body per region, each named as solidcore names its own
-/// revolution: `None` when it stays on solidcore (another kernel chosen, or Open CASCADE's faces
+/// revolution: `None` when it stays on solidcore (Open CASCADE's faces
 /// don't name as solidcore's do, logged).
 pub fn revolve(
     plane: &solidcore_record::Plane,
@@ -398,7 +323,7 @@ pub fn revolve(
 }
 
 /// `run` on `backend`, with `operands` taken there as their records and the result brought back
-/// as a body: `None` when the operation stays on solidcore (another kernel chosen, an operation
+/// as a body: `None` when the operation stays on solidcore (an operation
 /// or an operand the backend doesn't take), else the backend's answer. `Ok(None)` is an empty
 /// result, as for a cut that removes everything.
 pub(crate) fn run<B: Backend>(
@@ -407,9 +332,6 @@ pub(crate) fn run<B: Backend>(
     operands: &[&Body],
     run: impl FnOnce(&B, &[B::Form]) -> std::result::Result<Option<B::Form>, B::Error>,
 ) -> Option<Result<Option<Body>>> {
-    if kernel() != Kernel::Occt {
-        return None;
-    }
     if backend.supports(op) == Support::No || operands.iter().any(|b| b.is_mesh()) {
         FELL_BACK.fetch_add(1, Ordering::Relaxed);
         return None;
@@ -456,7 +378,7 @@ pub(crate) fn run<B: Backend>(
 /// `run` on `backend` for an operation that takes no body and makes one body per profile region
 /// (an extrusion, a revolution), each brought back as a body and handed with the rest to
 /// `finish`, which names them as solidcore names its own: `None` when the operation stays on
-/// solidcore (another kernel chosen, an operation the backend doesn't take, or `finish` can't
+/// solidcore (an operation the backend doesn't take, or `finish` can't
 /// name what came back, which is logged with the reason), else the backend's answer.
 pub(crate) fn run_each<B: Backend>(
     backend: &B,
@@ -476,7 +398,7 @@ pub(crate) fn run_each<B: Backend>(
 /// `run` on `backend` with `operands` taken there as their records, for an operation that makes
 /// several bodies (a split's pieces), each brought back as a body and handed with the rest to
 /// `finish`, which puts them in solidcore's order or says why it can't: `None` when the
-/// operation stays on solidcore (another kernel chosen, an operation or an operand the backend
+/// operation stays on solidcore (an operation or an operand the backend
 /// doesn't take, or `finish`'s refusal, each logged with the reason), else the backend's answer.
 pub(crate) fn run_parts<B: Backend>(
     backend: &B,
@@ -485,9 +407,6 @@ pub(crate) fn run_parts<B: Backend>(
     run: impl FnOnce(&B, &[B::Form]) -> std::result::Result<Vec<B::Form>, B::Error>,
     finish: impl FnOnce(Vec<Body>) -> std::result::Result<Vec<Body>, BackendError>,
 ) -> Option<Result<Vec<Body>>> {
-    if kernel() != Kernel::Occt {
-        return None;
-    }
     if backend.supports(op) == Support::No || operands.iter().any(|b| b.is_mesh()) {
         FELL_BACK.fetch_add(1, Ordering::Relaxed);
         return None;
@@ -581,26 +500,4 @@ fn export_one<B: Backend>(backend: &B, form: &B::Form, operands: Option<&[&Body]
         (Some(h), Some(operands)) => body.with_history(h, operands)?,
         _ => body,
     }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_choice_can_change_while_the_program_runs() {
-        let _chosen = choosing();
-        set_kernel(Kernel::Solidcore);
-        assert_eq!(kernel(), Kernel::Solidcore);
-        assert!(cache_kernel().is_none());
-        set_kernel(Kernel::Occt);
-        assert_eq!(kernel(), Kernel::Occt);
-        assert!(cache_kernel().is_none());
-    }
-
-    #[test]
-    fn kernels_are_named_as_the_variable_spells_them() {
-        assert_eq!(Kernel::Solidcore.name(), "solidcore");
-        assert_eq!(Kernel::Occt.name(), "occt");
-    }
 }
