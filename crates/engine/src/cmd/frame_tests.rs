@@ -5072,8 +5072,13 @@ fn rail_top(s: &mut Session) -> Value {
 /// Frame Member `B`, Butt with Fit Ends, in a 177.8 × 101.2 I-beam with its top right on the line (300, 400)…(300, −90):
 /// the line ends flush with the rail's far side, y = −90. The bodies whose names start with `B`.
 fn beam_to_rail(s: &mut Session) -> Vec<Measured> {
+    beam_to_rail_ending(s, -90.0)
+}
+
+/// [`beam_to_rail`] with the line ending at y = `end`.
+fn beam_to_rail_ending(s: &mut Session, end: f64) -> Vec<Measured> {
     run(s, "sketch.create", json!({"plane": "XY", "name": "Later"}));
-    run(s, "sketch.line", json!({"points": [[300, 400], [300, -90]]}));
+    run(s, "sketch.line", json!({"points": [[300.0, 400.0], [300.0, end]]}));
     run(s, "sketch.finish", json!({}));
     let beam = json!({"kind": "i_beam", "height": 177.8, "width": 101.2, "web": 4.8, "flange": 7.9, "root_radius": 0});
     run(s, "frame.member", json!({"sketch": "Later", "profile": beam, "anchor": "top_right", "corner": "butt", "fit_ends": true, "body_name": "B"}));
@@ -5105,6 +5110,69 @@ fn a_later_end_fits_to_an_earlier_member_turned_by_a_rotate_step() {
     // Turned about its centre, the rail keeps its place; its web moves to y −7…0 (its centre of mass with it).
     assert!(near3(rail.2, [0.0, -90.0, -200.0]) && near3(rail.3, [600.0, 0.0, 0.0]) && rail.4[1] > -45.0, "{rail:?}");
     assert_one_beam_from(&beam_to_rail(&mut s), 0.0);
+}
+
+/// A beam fitted to the channel rail, turned half round (web towards the beam, y −7…0) or not (open side towards it,
+/// web at y −90…−83), with its line ending flush with the rail's far side (y −90), 10 mm past it or 10 mm short of it:
+/// nothing of it is built past its line's end but into the face it is fitted to. Flush or short, the end lies in the
+/// rail and is fitted to it, one body: on the turned web's back (y 0), or into the open side to the web (y −83, 3 mm
+/// past a line ending 10 mm short: an open section's fitted end is built on to the face it meets). 10 mm past, the rail
+/// crosses the beam short of its end: the beam keeps its stub past the rail's far side as a piece of its own, down to
+/// its line's end and no further (it used to be built on some 219 mm past it).
+#[test]
+fn a_fitted_beam_never_runs_past_its_line_end_near_a_turned_rail() {
+    for (turned, end, from, one) in [
+        (true, -90.0, 0.0, true),
+        (true, -80.0, 0.0, true),
+        (true, -100.0, 0.0, false),
+        (false, -90.0, -83.0, true),
+        (false, -80.0, -83.0, true),
+        (false, -100.0, -83.0, false),
+    ] {
+        // As far as any of it may run: its line's end, or the web it is fitted into.
+        let lowest = f64::min(end, from);
+        let mut s = Session::default();
+        channel_rail(&mut s, json!({}));
+        if turned {
+            let top = rail_top(&mut s);
+            run(&mut s, "frame.rotate_member", json!({"face": top, "angle": "180 deg"}));
+        }
+        let bs = beam_to_rail_ending(&mut s, end);
+        let case = format!("turned {turned}, line ending at y = {end}: {bs:?}");
+        assert!(bs.iter().all(|b| b.2[1] >= lowest - 1e-6), "nothing past y = {lowest}; {case}");
+        let b = bs.iter().find(|b| b.0 == "B").unwrap_or_else(|| panic!("{case}"));
+        assert!((b.2[1] - from).abs() < 1e-6 && (b.3[1] - 400.0).abs() < 1e-6, "B runs y {from}…400; {case}");
+        if one {
+            assert_eq!(bs.len(), 1, "{case}");
+        } else {
+            assert!(bs.len() == 2 && bs.iter().any(|p| p.0 != "B" && (p.2[1] - end).abs() < 1e-6), "the stub past the rail; {case}");
+        }
+    }
+}
+
+/// A later member's line ending on an earlier closed tube's far face (a rail drawn to its far edge): the end lies in the
+/// tube and is fitted to its near side, one body; it used to be taken for a crossing short of the end and run on
+/// through, leaving a piece in the tube's bore. A 40 square tube rail (y −20…20): the 25 tube stops at y = 20. A 40
+/// round tube rail: the end is cut to the tube's round, its corners (z ±12.5) at y = √(20² − 12.5²).
+#[test]
+fn a_line_ending_on_a_closed_tubes_far_face_is_fitted_to_its_near_side() {
+    for (rail, lo) in [
+        (json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3, "outer_radius": 0}), 20.0),
+        (json!({"kind": "round_tube", "diameter": 40, "wall": 3}), (20.0f64 * 20.0 - 12.5 * 12.5).sqrt()),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rail path"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [600, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "frame.member", json!({"sketch": "Rail path", "profile": rail, "anchor": "center", "body_name": "Rail"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Later"}));
+        run(&mut s, "sketch.line", json!({"points": [[300, 400], [300, -20]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "frame.member", json!({"sketch": "Later", "profile": square_of(25.0), "corner": "butt", "fit_ends": true, "body_name": "B"}));
+        let bs = named(&mut s, "B");
+        assert_eq!(bs.len(), 1, "{} rail: {bs:?}", rail["kind"]);
+        assert!((bs[0].2[1] - lo).abs() < 1e-6 && (bs[0].3[1] - 400.0).abs() < 1e-6, "{} rail: B from y {lo}: {bs:?}", rail["kind"]);
+    }
 }
 
 /// A rail turned by its own turn (`turns`) is the rail a Rotate step turns, and what is fitted to it meets it turned.
@@ -5183,6 +5251,18 @@ fn frame_member_refuses_a_bad_turn() {
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rail path"}));
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [600, 0]], "ids": ["rail"]}));
     run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Bend"}));
+    let arc = run(&mut s, "sketch.arc.three_point", json!({"start": [0, 0], "end": [100, 0], "through": [50, 30]}));
+    let arc = arc["created"]["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let mut turns = serde_json::Map::new();
+    turns.insert(arc.clone(), json!(90));
+    let e = s.execute("frame.member", &json!({"sketch": "Bend", "lines": [arc], "profile": rail_channel(), "turns": turns})).unwrap_err().to_string();
+    assert!(e.contains("not supported yet: rotation on curved frame members"), "{e}");
+    let path = chassis_path(&mut s);
+    let p = json!({"sketch": "Chassis", "lines": path, "continuous": true, "profile": rail_channel(), "turns": {"$path": 90}});
+    let e = s.execute("frame.member", &p).unwrap_err().to_string();
+    assert!(e.contains("not supported yet: rotation on curved frame members"), "{e}");
     for (turns, why) in [
         (json!({"other": 90}), "not a line or pair"),
         (json!({"rail": "ninety"}), "number of degrees"),

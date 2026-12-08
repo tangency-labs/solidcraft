@@ -1317,9 +1317,10 @@ pub struct FrameMemberKeys {
     /// `body_name`.
     #[serde(default)]
     pub names: Option<MemberNames>,
-    /// Each member's own turn about its line, in degrees, by line or pair id: added to its group's `angle`, about the
-    /// profile's centre as Rotate Member turns it, so its corners, fits and later features meet it turned. A whole
-    /// turn is none. Default: none.
+    /// Each member's own turn about its line, in degrees, by line or pair id: turned further about the centre of the
+    /// profile's box, as Rotate Member turns it (it stays where it is), not about the anchor as `angle` turns the
+    /// group; its orientation adds to `angle`'s. Its corners, fits and later features meet it turned. Straight
+    /// members only. A whole turn is none. Default: none.
     #[serde(default)]
     pub turns: Option<MemberTurns>,
     /// The bodies taking part, which every feature records; each an existing body or `*`. Members

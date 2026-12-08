@@ -1153,6 +1153,17 @@ pub struct MemberGroup {
     pub body_name: Option<String>,
 }
 
+/// Whether the curve or 3D wire `id` of `sketch` is straight: a line, or a wire through two points without an arc.
+/// Only straight members take a turn of their own (as Rotate Member turns only straight stock).
+pub fn is_straight_curve(sketch: &solidcraft_sketch::Sketch, id: &str) -> bool {
+    match sketch.wire_index(id).and_then(|i| sketch.wires.get(i)) {
+        Some(w) => w.fit.len() == 2 && w.arc.is_none(),
+        None => {
+            sketch.curve_index(id).and_then(|i| sketch.curves.get(i)).is_some_and(|c| matches!(c.kind, solidcraft_sketch::CurveKind::Line { .. }))
+        }
+    }
+}
+
 /// The groups of a frame member feature, in the order their members are made: its `groups`, or,
 /// without them, the one group its own `lines`, `anchor`, `locate`, `angle`, `mirror` and `body_name`
 /// make.

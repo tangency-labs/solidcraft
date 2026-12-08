@@ -2175,6 +2175,12 @@ fn fit_to_earlier(
             } else {
                 fit(&reached, &against)?
             };
+            // An end nothing was fitted to is not built on: the reach past its line's end was for a fit. Kept, it would
+            // stick out past the member it was built through (a crossing then splits it off as a piece of its own).
+            let fitted = match fitted {
+                Some(t) if !std::ptr::eq(member, unextended) && t.body.same_shape(&member.body) => Some(unextended.clone()),
+                f => f,
+            };
             // A tube clear of every tool it is fitted to keeps its very shape: that end stays as it was.
             if fitted.as_ref().is_none_or(|t| !t.body.same_shape(&member.body)) {
                 refit.push(at_start);
