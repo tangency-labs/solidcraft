@@ -1065,8 +1065,7 @@ pub fn curve_assert_valid(
 #[derive(Default)]
 pub(super) struct NetGapCache {
     pub(super) sampled_edge_face: BTreeMap<crate::topology::EdgeuseId, f64>,
-    pub(super) certified_vertex_face:
-        BTreeMap<(crate::topology::VertexId, FaceId), f64>,
+    pub(super) certified_vertex_face: BTreeMap<(crate::topology::VertexId, FaceId), f64>,
 }
 
 /// The state of one `AssertValid` run: the reports, the requested level, the geometry
