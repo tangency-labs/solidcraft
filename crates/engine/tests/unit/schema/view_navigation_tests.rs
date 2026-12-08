@@ -100,7 +100,7 @@ fn standard_views_keep_todays_errors() {
 
 /// A box with its top face selected, for Normal To.
 fn top_face_selected(check: ParamCheck) -> Session {
-    let mut s = Session { param_check: check, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(check);
     s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap_or_else(|e| panic!("{e}"));
     s.execute("select.set", &json!({"items": [{"type": "face", "body": "Body1", "index": 1, "point": [20, 15, 20]}]}))
         .unwrap_or_else(|e| panic!("{e}"));
@@ -118,7 +118,7 @@ fn camera_commands_reply_with_the_camera_schema() {
         assert_eq!(r.get("param_warnings").is_some(), warned, "{id}: {r}");
         assert!(crate::cmd::camera_form(&r["camera"]).is_some(), "{id}: the reply's camera is one the commands take: {r}");
     };
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     for id in STANDARD_VIEWS {
         for p in [json!({}), json!({"camera": camera(json!({}))}), json!({"camera": camera(json!({"up": "y", "fov": 0.6}))})] {
             let r = s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
@@ -178,7 +178,7 @@ fn status_details_has_checked_pure_query_and_current_typed_diagnostics() {
 
 #[test]
 fn surface_and_section_contracts_match_successful_existing_reply_shapes() {
-    let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
     s.execute("solid.box", &json!({"length":10,"width":10,"height":10})).unwrap();
     for (command, params) in [
         ("inspect.zebra", json!({"stripes":14.5})),
@@ -273,7 +273,7 @@ fn strict_keeps_todays_errors() {
 fn angle_readout_replies_match_the_output_schema() {
     let schema = output_schema_for::<super::AngleReadoutResult>();
     let schema = schema.as_value();
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     for enabled in [true, false] {
         let r = s.execute("view.angle_readout", &json!({"enabled": enabled})).unwrap_or_else(|e| panic!("{e}"));
         assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
@@ -288,7 +288,7 @@ fn angle_readout_replies_match_the_output_schema() {
 fn origin_axes_across_view_replies_match_the_output_schema() {
     let schema = output_schema_for::<super::OriginAxesAcrossViewResult>();
     let schema = schema.as_value();
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     for enabled in [true, false] {
         let reply = s.execute("view.origin_axes_across_view", &json!({"enabled": enabled})).unwrap();
         assert!(conforms(schema, schema, &reply), "{reply} doesn't match {schema}");
@@ -302,7 +302,7 @@ fn origin_axes_across_view_replies_match_the_output_schema() {
 fn scale_bar_replies_match_the_output_schema() {
     let schema = output_schema_for::<super::ScaleBarResult>();
     let schema = schema.as_value();
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     for enabled in [true, false] {
         let reply = s.execute("view.scale_bar", &json!({"enabled": enabled})).unwrap();
         assert!(conforms(schema, schema, &reply), "{reply} doesn't match {schema}");
@@ -326,7 +326,7 @@ fn perspective_replies_match_the_output_schema() {
     assert!(spec.contract.is_some() && spec.output.is_some() && !spec.undoable);
     let schema = output_schema_for::<PerspectiveResult>();
     let schema = schema.as_value();
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     for enabled in [true, false] {
         let r = s.execute("view.perspective", &json!({"enabled": enabled})).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(r, json!({"enabled": enabled}));
@@ -348,7 +348,7 @@ fn next_and_previous_tab_echo_their_step_without_editing_the_design() {
     assert_keys(input_schema_for::<TabStepParams>(), &[]);
     let schema = output_schema_for::<TabStep>();
     let schema = schema.as_value();
-    let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
     s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap_or_else(|e| panic!("{e}"));
     let (before, undo) = (s.doc.to_json(), s.undo.len());
     for (id, step) in [("view.next_tab", 1), ("view.previous_tab", -1)] {
@@ -481,7 +481,7 @@ fn replies_are_todays_json() {
 /// still matches.
 #[test]
 fn replies_match_the_output_schemas() {
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
     let calls: Vec<(&str, Value, schemars::Schema)> = vec![
         ("view.layout", json!({"mode": "compact"}), output_schema_for::<LayoutResult>()),
@@ -716,13 +716,13 @@ fn navigate_reads_only_the_keys_of_its_form() {
     ] {
         let off = Session::default().execute("view.navigate", &p).unwrap();
         for check in [ParamCheck::Warn, ParamCheck::Strict] {
-            let checked = Session { param_check: check, ..Session::default() }.execute("view.navigate", &p).unwrap();
+            let checked = crate::schema::tests::session_at(check).execute("view.navigate", &p).unwrap();
             assert_eq!(checked, off, "{check:?} {p}");
         }
     }
     // The keys of the form taken are still checked.
     let p = json!({"camera": nav_camera(), "motion": "pan", "delta": [3, 4], "viewport": [0, 600]});
-    let strict = Session { param_check: ParamCheck::Strict, ..Session::default() }.execute("view.navigate", &p);
+    let strict = crate::schema::tests::session_at(ParamCheck::Strict).execute("view.navigate", &p);
     assert!(strict.unwrap_err().to_string().contains("viewport dimensions must be in 1..1000000"));
 }
 
@@ -765,7 +765,7 @@ fn the_display_toggles_answer_with_their_own_schemas() {
         let handler = format!("invalid parameters for `{id}`: {key} must be a boolean");
         let contract = format!("invalid parameters for `{id}`: `{key}` must be true or false");
         for (level, expected) in [(ParamCheck::Off, &handler), (ParamCheck::Warn, &handler), (ParamCheck::Strict, &contract)] {
-            let mut checked = Session { param_check: level, ..Session::default() };
+            let mut checked = crate::schema::tests::session_at(level);
             let e = checked.execute(id, &null).err().unwrap_or_else(|| panic!("{id} {null} runs with the check {level:?}"));
             assert_eq!(e.to_string(), *expected, "{id}");
         }
@@ -773,11 +773,11 @@ fn the_display_toggles_answer_with_their_own_schemas() {
         // key it doesn't read, and in strict the contract names it before the handler runs.
         let hostile = call([(key, json!(true)), ("off", json!(true))]);
         for level in [ParamCheck::Off, ParamCheck::Warn] {
-            let mut checked = Session { param_check: level, ..Session::default() };
+            let mut checked = crate::schema::tests::session_at(level);
             let e = checked.execute(id, &hostile).err().unwrap_or_else(|| panic!("{id} {hostile} runs with the check {level:?}"));
             assert_eq!(e.to_string(), format!("invalid parameters for `{id}`: unknown parameter: off"), "{id}");
         }
-        let strict = Session { param_check: ParamCheck::Strict, ..Session::default() }.execute(id, &hostile);
+        let strict = crate::schema::tests::session_at(ParamCheck::Strict).execute(id, &hostile);
         let e = strict.err().unwrap_or_else(|| panic!("{id} {hostile} runs in strict"));
         assert!(e.to_string().contains("unknown key `off`"), "{id}: {e}");
     }
@@ -815,7 +815,7 @@ fn the_mode_commands_publish_contracts_and_schemas() {
 /// match the published output schemas.
 #[test]
 fn mode_replies_are_todays_json() {
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     let tool_schema = output_schema_for::<ToolResult>();
     let style_schema = output_schema_for::<VisualStyleResult>();
     let (tool, style) = (tool_schema.as_value(), style_schema.as_value());
@@ -896,32 +896,32 @@ fn render_panel_refusals_stay_the_handlers_below_strict() {
         // handler's private struct gave before these types, because the parameters are read the same
         // way; in strict the contract speaks first and names the key the way the schema does.
         for level in [ParamCheck::Off, ParamCheck::Warn] {
-            let mut s = Session { param_check: level, ..Session::default() };
+            let mut s = crate::schema::tests::session_at(level);
             let e = s.execute(id, &json!({})).err().unwrap_or_else(|| panic!("{id} with no flag runs with the check {level:?}"));
             assert_eq!(e.to_string(), format!("invalid parameters for `{id}`: missing field `visible`"), "{id}");
         }
-        let strict = Session { param_check: ParamCheck::Strict, ..Session::default() }.execute(id, &json!({}));
+        let strict = crate::schema::tests::session_at(ParamCheck::Strict).execute(id, &json!({}));
         let e = strict.err().unwrap_or_else(|| panic!("{id} with no flag runs in strict"));
         assert!(e.to_string().contains("`visible`"), "{id}: {e}");
         let bad_flag = call([("visible", json!("false"))]);
         let handler = format!(r#"invalid parameters for `{id}`: invalid type: string "false", expected a boolean"#);
         for level in [ParamCheck::Off, ParamCheck::Warn] {
-            let mut s = Session { param_check: level, ..Session::default() };
+            let mut s = crate::schema::tests::session_at(level);
             let e = s.execute(id, &bad_flag).err().unwrap_or_else(|| panic!("{id} {bad_flag} runs with the check {level:?}"));
             assert_eq!(e.to_string(), handler, "{id}");
         }
-        let strict = Session { param_check: ParamCheck::Strict, ..Session::default() }.execute(id, &bad_flag);
+        let strict = crate::schema::tests::session_at(ParamCheck::Strict).execute(id, &bad_flag);
         let e = strict.err().unwrap_or_else(|| panic!("{id} {bad_flag} runs in strict"));
         assert!(e.to_string().contains("`visible` must be true or false"), "{id}: {e}");
         // A key the command doesn't take: the handler has always refused it, and strict names it
         // from the schema instead.
         let hostile = call([("visible", json!(true)), ("off", json!(true))]);
         for level in [ParamCheck::Off, ParamCheck::Warn] {
-            let mut s = Session { param_check: level, ..Session::default() };
+            let mut s = crate::schema::tests::session_at(level);
             let e = s.execute(id, &hostile).err().unwrap_or_else(|| panic!("{id} {hostile} runs with the check {level:?}"));
             assert_eq!(e.to_string(), format!("invalid parameters for `{id}`: unknown field `off`, expected `visible`"), "{id}");
         }
-        let strict = Session { param_check: ParamCheck::Strict, ..Session::default() }.execute(id, &hostile);
+        let strict = crate::schema::tests::session_at(ParamCheck::Strict).execute(id, &hostile);
         let e = strict.err().unwrap_or_else(|| panic!("{id} {hostile} runs in strict"));
         assert!(e.to_string().contains("unknown key `off`"), "{id}: {e}");
     }
@@ -943,7 +943,7 @@ fn the_framing_commands_take_and_answer_nothing() {
         assert_eq!(d["output"]["type"], "object", "{id}");
         assert!(d["output"].get("required").is_none(), "{id} asks its reply for something: {d}");
         for level in ParamCheck::ALL {
-            let mut checked = Session { param_check: level, ..Session::default() };
+            let mut checked = crate::schema::tests::session_at(level);
             checked.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap_or_else(|e| panic!("{e}"));
             let (before, undo) = (checked.doc.to_json(), checked.undo.len());
             let r = checked.execute(id, &json!({})).unwrap_or_else(|e| panic!("{id} with no parameters, check {level:?}: {e}"));
@@ -955,14 +955,14 @@ fn the_framing_commands_take_and_answer_nothing() {
         // A key the command doesn't read: today's refusal with the check off and in warn, the
         // contract's in strict.
         for level in [ParamCheck::Off, ParamCheck::Warn] {
-            let mut checked = Session { param_check: level, ..Session::default() };
+            let mut checked = crate::schema::tests::session_at(level);
             let e = checked
                 .execute(id, &json!({"off": true}))
                 .err()
                 .unwrap_or_else(|| panic!("{id} reads a key it doesn't know with the check {level:?}"));
             assert_eq!(e.to_string(), format!("invalid parameters for `{id}`: unknown parameter: off"), "{id}");
         }
-        let e = Session { param_check: ParamCheck::Strict, ..Session::default() }.execute(id, &json!({"off": true}));
+        let e = crate::schema::tests::session_at(ParamCheck::Strict).execute(id, &json!({"off": true}));
         let e = e.err().unwrap_or_else(|| panic!("{id} reads a key it doesn't know in strict"));
         assert_eq!(e.to_string(), format!("invalid parameters for `{id}`: unknown key `off`"), "{id}");
     }
@@ -985,7 +985,7 @@ fn the_render_stage_takes_one_of_the_four_stages() {
     assert_eq!(d["input"]["additionalProperties"], json!(false));
     for stage in names_of(&RenderStage::ALL) {
         for level in ParamCheck::ALL {
-            let mut checked = Session { param_check: level, ..Session::default() };
+            let mut checked = crate::schema::tests::session_at(level);
             checked.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap_or_else(|e| panic!("{e}"));
             let (before, undo) = (checked.doc.to_json(), checked.undo.len());
             let p = json!({"stage": stage});
@@ -1000,44 +1000,44 @@ fn the_render_stage_takes_one_of_the_four_stages() {
     // always done; the contract answers under the command's own id.
     let wrong = json!({"stage": "material"});
     for level in [ParamCheck::Off, ParamCheck::Warn] {
-        let mut checked = Session { param_check: level, ..Session::default() };
+        let mut checked = crate::schema::tests::session_at(level);
         let e = checked.execute("view.render_stage", &wrong).err().unwrap_or_else(|| panic!("{wrong} runs with the check {level:?}"));
         assert_eq!(e.to_string(), "invalid parameters for `stage`: expected look, light, frame or output", "{wrong}");
     }
-    let e = Session { param_check: ParamCheck::Strict, ..Session::default() }.execute("view.render_stage", &wrong);
+    let e = crate::schema::tests::session_at(ParamCheck::Strict).execute("view.render_stage", &wrong);
     let e = e.err().unwrap_or_else(|| panic!("{wrong} runs in strict"));
     assert_eq!(e.to_string(), "invalid parameters for `view.render_stage`: expected look, light, frame or output", "{wrong}");
     // No stage at all: the handler's own refusal with the check off and in warn, because the
     // contract leaves the key to it (optional in the type, required in the schema); in strict the
     // contract speaks first and names the key the way the published schema does.
     for level in [ParamCheck::Off, ParamCheck::Warn] {
-        let mut checked = Session { param_check: level, ..Session::default() };
+        let mut checked = crate::schema::tests::session_at(level);
         let e = checked.execute("view.render_stage", &json!({})).err().unwrap_or_else(|| panic!("no stage runs with the check {level:?}"));
         assert_eq!(e.to_string(), "invalid parameters for `view.render_stage`: missing field `stage`", "no stage");
     }
-    let e = Session { param_check: ParamCheck::Strict, ..Session::default() }.execute("view.render_stage", &json!({}));
+    let e = crate::schema::tests::session_at(ParamCheck::Strict).execute("view.render_stage", &json!({}));
     let e = e.err().unwrap_or_else(|| panic!("no stage runs in strict"));
     assert!(e.to_string().contains("`stage`"), "no stage in strict: {e}");
     // A stage that isn't a name: the handler asks its caller for a string, the contract for one of
     // the four names, so the words differ on purpose.
     let not_a_name = json!({"stage": 3});
     for level in [ParamCheck::Off, ParamCheck::Warn] {
-        let mut checked = Session { param_check: level, ..Session::default() };
+        let mut checked = crate::schema::tests::session_at(level);
         let e = checked.execute("view.render_stage", &not_a_name).err().unwrap_or_else(|| panic!("{not_a_name} runs with the check {level:?}"));
         assert_eq!(e.to_string(), "invalid parameters for `view.render_stage`: invalid type: integer `3`, expected a string", "{not_a_name}");
     }
-    let e = Session { param_check: ParamCheck::Strict, ..Session::default() }.execute("view.render_stage", &not_a_name);
+    let e = crate::schema::tests::session_at(ParamCheck::Strict).execute("view.render_stage", &not_a_name);
     let e = e.err().unwrap_or_else(|| panic!("{not_a_name} runs in strict"));
     assert_eq!(e.to_string(), "invalid parameters for `view.render_stage`: expected look, light, frame or output", "{not_a_name}");
     // A key the command doesn't read: today's refusal with the check off and in warn, the
     // contract's in strict.
     let hostile = json!({"stage": "look", "off": true});
     for level in [ParamCheck::Off, ParamCheck::Warn] {
-        let mut checked = Session { param_check: level, ..Session::default() };
+        let mut checked = crate::schema::tests::session_at(level);
         let e = checked.execute("view.render_stage", &hostile).err().unwrap_or_else(|| panic!("{hostile} runs with the check {level:?}"));
         assert_eq!(e.to_string(), "invalid parameters for `view.render_stage`: unknown field `off`, expected `stage`", "{hostile}");
     }
-    let e = Session { param_check: ParamCheck::Strict, ..Session::default() }.execute("view.render_stage", &hostile);
+    let e = crate::schema::tests::session_at(ParamCheck::Strict).execute("view.render_stage", &hostile);
     let e = e.err().unwrap_or_else(|| panic!("{hostile} runs in strict"));
     assert_eq!(e.to_string(), "invalid parameters for `view.render_stage`: unknown key `off`", "{hostile}");
 }

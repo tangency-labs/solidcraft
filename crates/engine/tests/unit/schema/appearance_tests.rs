@@ -7,7 +7,6 @@ use super::{
     AppearancePaintParams, AppearancePaintResult, AppearancePasteParams, AppearancePickUpParams, AppearancePickUpResult, AppearanceReplaceParams,
     AppearanceReplaceResult, ChainTarget,
 };
-use crate::Session;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
 use crate::schema::{ParamCheck, input_schema_for, issues, output_schema_for};
 
@@ -70,7 +69,7 @@ fn strict_keeps_todays_errors() {
 /// carries no warning; a misspelt key's warning still matches.
 #[test]
 fn replies_match_the_output_schema() {
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
     let matches = |schema: schemars::Schema, id: &str, reply: &Value| {
         let schema = schema.as_value();
@@ -125,10 +124,10 @@ fn replies_match_the_output_schema() {
 #[test]
 fn the_colour_pattern_allows_what_the_reader_trims() {
     for text in ["#ff00ff", "ff00ff", "  #FF00ff\t", "##ff00ff"] {
-        assert_eq!(crate::cmd::inspect::color_param(&json!(text)), Some([255, 0, 255]), "{text}");
+        assert_eq!(crate::cmd::color_param(&json!(text)), Some([255, 0, 255]), "{text}");
     }
-    assert_eq!(crate::cmd::inspect::color_param(&json!("# ff00ff")), None, "a space after the `#` isn't trimmed");
-    assert_eq!(crate::cmd::inspect::color_param(&json!("+fff00")), Some([15, 255, 0]), "`from_str_radix` takes a leading `+`");
+    assert_eq!(crate::cmd::color_param(&json!("# ff00ff")), None, "a space after the `#` isn't trimmed");
+    assert_eq!(crate::cmd::color_param(&json!("+fff00")), Some([15, 255, 0]), "`from_str_radix` takes a leading `+`");
     let schema = schemars::schema_for!(super::ColorParam);
     let ws = crate::schema::types::whitespace_class();
     let pattern = format!("^[{ws}]*#*(?:[0-9A-Fa-f]{{2}}|\\+[0-9A-Fa-f]){{3}}[{ws}]*$");
@@ -175,7 +174,7 @@ fn the_target_is_read_as_the_chain_reads_it() {
 /// because the handler ignores it, and the chain is still read.
 #[test]
 fn a_chain_answers_with_its_schema() {
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
     let matches = |schema: schemars::Schema, id: &str, reply: &Value| {
         let schema = schema.as_value();
@@ -230,7 +229,7 @@ fn a_chain_answers_with_its_schema() {
 #[test]
 fn chain_refusals_name_the_chain() {
     let error = |p: Value, level: ParamCheck| {
-        let mut s = Session { param_check: level, ..Session::default() };
+        let mut s = crate::schema::tests::session_at(level);
         s.execute("appearance.chain", &p).err().map(|e| e.to_string())
     };
     for level in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
@@ -262,7 +261,7 @@ fn chain_refusals_name_the_chain() {
 #[test]
 fn strict_names_the_command_that_was_called() {
     let error = |id: &str, p: Value, level: ParamCheck| {
-        let mut s = Session { param_check: level, ..Session::default() };
+        let mut s = crate::schema::tests::session_at(level);
         s.execute(id, &p).err().map(|e| e.to_string())
     };
     assert_eq!(error("appearance.paint", json!({"done": "yes"}), ParamCheck::Off), bad_params("appearance.paint", "choose a look first"));
@@ -284,7 +283,7 @@ fn bad_params(cmd: &str, message: &str) -> Option<String> {
 /// misspelt key's warning still matches.
 #[test]
 fn the_gestures_answer_with_their_schemas() {
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
     let matches = |schema: schemars::Schema, id: &str, reply: &Value| {
         let schema = schema.as_value();
@@ -328,7 +327,7 @@ fn the_gestures_answer_with_their_schemas() {
 #[test]
 fn a_copied_look_answers_with_its_schema() {
     assert_keys(input_schema_for::<AppearanceCopyParams>(), &["target"]);
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
     let matches = |schema: schemars::Schema, id: &str, reply: &Value| {
         let schema = schema.as_value();
@@ -376,7 +375,7 @@ fn a_copied_look_answers_with_its_schema() {
 #[test]
 fn paste_takes_the_targets_and_no_look_of_its_own() {
     let error = |p: Value, level: ParamCheck| {
-        let mut s = Session { param_check: level, ..Session::default() };
+        let mut s = crate::schema::tests::session_at(level);
         s.execute("appearance.paste", &p).err().map(|e| e.to_string())
     };
     for key in ["appearance", "color", "opacity", "name", "pbr"] {
@@ -403,7 +402,7 @@ fn paste_takes_the_targets_and_no_look_of_its_own() {
 #[test]
 fn copy_refusals_stay_the_chains_below_strict() {
     let error = |p: Value, level: ParamCheck| {
-        let mut s = Session { param_check: level, ..Session::default() };
+        let mut s = crate::schema::tests::session_at(level);
         s.execute("appearance.copy", &p).err().map(|e| e.to_string())
     };
     for (target, message) in [
@@ -431,7 +430,7 @@ fn copy_refusals_stay_the_chains_below_strict() {
 /// was given.
 #[test]
 fn a_favourite_look_answers_with_its_schema() {
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
     let matches = |schema: schemars::Schema, id: &str, reply: &Value| {
         let schema = schema.as_value();
@@ -460,7 +459,7 @@ fn a_favourite_look_answers_with_its_schema() {
     // `deny_unknown_fields` type, exactly as before the contract: no call here answers with
     // warnings, and the published output schema is what a call that runs really answers.
     let refused = |level: ParamCheck| {
-        let mut s = Session { param_check: level, ..Session::default() };
+        let mut s = crate::schema::tests::session_at(level);
         s.execute("appearance.favorite", &json!({"look": {"appearance": "Copper"}, "favorite": true, "favourite": true})).err().map(|e| e.to_string())
     };
     assert_eq!(refused(ParamCheck::Warn), bad_params("appearance.favorite", "unknown field `favourite`, expected `look` or `favorite`"));
@@ -474,7 +473,7 @@ fn a_favourite_look_answers_with_its_schema() {
 #[test]
 fn favourite_refusals_name_the_command_called() {
     let error = |p: Value, level: ParamCheck| {
-        let mut s = Session { param_check: level, ..Session::default() };
+        let mut s = crate::schema::tests::session_at(level);
         s.execute("appearance.favorite", &p).err().map(|e| e.to_string())
     };
     for level in [ParamCheck::Off, ParamCheck::Warn] {
@@ -541,7 +540,7 @@ fn the_replace_look_and_scope_are_read_as_the_handler_reads_them() {
 #[test]
 fn replace_refusals_name_the_command_called() {
     let error = |p: Value, level: ParamCheck| {
-        let mut s = Session { param_check: level, ..Session::default() };
+        let mut s = crate::schema::tests::session_at(level);
         s.execute("appearance.replace", &p).err().map(|e| e.to_string())
     };
     for level in [ParamCheck::Off, ParamCheck::Warn] {
@@ -564,7 +563,7 @@ fn replace_refusals_name_the_command_called() {
 /// written is what `appearance.list` reports. A misspelt key's warning still matches.
 #[test]
 fn a_replacement_answers_with_its_schema() {
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
     let matches = |reply: &Value| {
         let schema = output_schema_for::<AppearanceReplaceResult>();

@@ -7,7 +7,6 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 use solidcraft_derive::json;
 
-use crate::Session;
 use crate::cmd::command_specs;
 use crate::schema::ParamCheck;
 use crate::schema::check::MAX_KEYS;
@@ -17,7 +16,7 @@ use crate::schema::check::MAX_KEYS;
 /// turns it on for one run.
 const SCHEMA_RULE_STRICT: bool = false;
 
-const UNCONVERTED: &str = include_str!("unconverted.txt");
+const UNCONVERTED: &str = include_str!("../../../src/schema/unconverted.txt");
 
 /// The ids in `unconverted.txt`, in file order (`#` lines are comments).
 fn unconverted() -> Vec<&'static str> {
@@ -81,7 +80,7 @@ fn every_contract_is_checked_in_front_of_its_handler() {
         // The check reads at most `MAX_KEYS` keys of a call, so a contract can't take more.
         let keys = contract.allowed_keys().len();
         assert!(keys <= MAX_KEYS, "`{}` takes {keys} keys; a call may have at most {MAX_KEYS}, so no call could use them all", c.id);
-        let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+        let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
         let run = c.run;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut s, &json!({PROBE: 1}))));
         let fix = format!("give its CommandSpec `crate::checked!(\"{}\", <its handler>)`", c.id);

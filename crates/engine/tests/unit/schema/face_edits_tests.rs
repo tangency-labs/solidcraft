@@ -8,7 +8,7 @@ use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, confo
 use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 fn session(level: ParamCheck, calls: &[(&str, Value)]) -> Session {
-    let mut s = Session { param_check: level, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(level);
     for (id, p) in calls {
         s.execute(id, p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
     }

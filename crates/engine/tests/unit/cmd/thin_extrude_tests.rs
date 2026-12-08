@@ -91,7 +91,7 @@ fn the_thickness_is_a_parameter_and_the_wall_survives_reopening() {
     let t = f.param_names.iter().zip(f.kind.inputs()).find(|(_, (label, _, _))| *label == "Thickness").map(|(n, _)| n.clone()).unwrap();
     run(&mut s, "parameters.change", json!({"name": t, "expression": "4"}));
     close(volume(&mut s), (44.0 * 24.0 - 36.0 * 16.0) * 10.0);
-    let mut reopened = Session { doc: solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into(), ..Session::default() };
+    let mut reopened = crate::unit::session_with_doc(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into());
     reopened.refresh();
     close(volume(&mut reopened), (44.0 * 24.0 - 36.0 * 16.0) * 10.0);
     // A plain extrude of the same sketch fills the rectangle.
@@ -253,7 +253,7 @@ fn sketches_on_a_solid_extrudes_caps_keep_their_faces_when_it_is_made_thin_and_s
         // The sketch follows the thin wall's height, and keeps its face through a save.
         run(&mut s, "timeline.edit", json!({"feature": "Wall", "set": {"extent": {"distance": "25"}}}));
         assert!((attached(&s, "Top").0.origin.z - 25.0).abs() < 1e-9, "{side}");
-        let mut reopened = Session { doc: solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into(), ..Session::default() };
+        let mut reopened = crate::unit::session_with_doc(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into());
         reopened.refresh();
         no_errors(&reopened, side);
         assert!((attached(&reopened, "Top").0.origin.z - 25.0).abs() < 1e-9, "{side}");
@@ -355,7 +355,7 @@ fn the_walls_of_an_open_thin_extrude_take_sketches_that_follow_their_thickness()
                 assert!(moved < 1e-6 || (moved - 1.0).abs() < 1e-6, "{label}: moved {moved}");
                 moved_by_one += usize::from(moved > 0.5);
             }
-            let mut reopened = Session { doc: solidcraft_doc::Document::from_json(&t.doc.to_json()).unwrap().into(), ..Session::default() };
+            let mut reopened = crate::unit::session_with_doc(solidcraft_doc::Document::from_json(&t.doc.to_json()).unwrap().into());
             reopened.refresh();
             no_errors(&reopened, side);
             same_plane(&attached(&reopened, &name).0, &thick);
