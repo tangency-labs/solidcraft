@@ -4,16 +4,17 @@
 
 use std::collections::VecDeque;
 
-use emath::{Pos2, Vec2};
+use cad_geom::vector::{dot, length, sub, unit};
+use emath::Pos2;
 
 /// Confirm two sharp backtracks within 300 ms, with at least five screen points
 /// on each side of a turn. A short history allows natural broad shakes.
 const WIGGLE_SECONDS: f64 = 0.30;
 const WIGGLE_COOLDOWN: f64 = 0.45;
 const SHARP_SECONDS: f64 = 0.20;
-const SHARP_LEG: f32 = 5.0;
-const SHARP_COSINE: f32 = -0.98;
-const SHARP_STRAIGHTNESS: f32 = 0.70;
+const SHARP_LEG: f64 = 5.0;
+const SHARP_COSINE: f64 = -0.98;
+const SHARP_STRAIGHTNESS: f64 = 0.70;
 const MAX_RECENT_SAMPLES: usize = 256;
 
 /// Motion for one contact, in screen points with timestamps in seconds.
@@ -24,7 +25,21 @@ pub struct Wiggle {
     latest: Option<(Pos2, f64)>,
     quiet_until: f64,
     recent: VecDeque<(Pos2, f64)>,
-    sharp_turn: Option<(Vec2, f64)>,
+    sharp_turn: Option<([f64; 3], f64)>,
+}
+
+/// A screen point in the plane z = 0, for cad-geom's vector maths.
+fn lifted(p: Pos2) -> [f64; 3] {
+    [f64::from(p.x), f64::from(p.y), 0.0]
+}
+
+fn gap(a: Pos2, b: Pos2) -> f64 {
+    length(sub(lifted(a), lifted(b)))
+}
+
+/// The unit direction from `from` to `to`; zero when they coincide.
+fn direction(from: Pos2, to: Pos2) -> [f64; 3] {
+    unit(sub(lifted(to), lifted(from))).unwrap_or_default()
 }
 
 impl Wiggle {
@@ -44,9 +59,9 @@ impl Wiggle {
             let mut previous = from;
             let mut travelled = 0.0;
             for &(at, time) in samples {
-                travelled += at.distance(previous);
+                travelled += gap(at, previous);
                 previous = at;
-                let chord = at.distance(from);
+                let chord = gap(at, from);
                 if chord >= SHARP_LEG {
                     return (travelled.is_finite() && chord.is_finite() && chord >= travelled * SHARP_STRAIGHTNESS).then_some((at, time));
                 }
@@ -59,26 +74,26 @@ impl Wiggle {
             if time - turn_time > SHARP_SECONDS {
                 break;
             }
-            travelled += pivot.distance(previous);
+            travelled += gap(pivot, previous);
             previous = pivot;
-            let chord = p.distance(pivot);
+            let chord = gap(p, pivot);
             if !travelled.is_finite() || !chord.is_finite() || chord < SHARP_LEG || chord < travelled * SHARP_STRAIGHTNESS {
                 continue;
             }
             let Some((before, _)) = leg(&mut self.recent.iter().take(index).rev(), pivot) else {
                 continue;
             };
-            let incoming = (pivot - before).normalized();
-            let outgoing = (p - pivot).normalized();
-            if incoming.dot(outgoing) > SHARP_COSINE {
+            let incoming = direction(before, pivot);
+            let outgoing = direction(pivot, p);
+            if dot(incoming, outgoing) > SHARP_COSINE {
                 continue;
             }
             if let Some((previous, at)) = self.sharp_turn {
-                if turn_time > at && turn_time - at <= WIGGLE_SECONDS && previous.dot(outgoing) <= SHARP_COSINE {
+                if turn_time > at && turn_time - at <= WIGGLE_SECONDS && dot(previous, outgoing) <= SHARP_COSINE {
                     return true;
                 }
                 // Samples around the same corner confirm one turn; they cannot count twice.
-                if previous.dot(outgoing) >= 0.0 && turn_time - at <= WIGGLE_SECONDS {
+                if dot(previous, outgoing) >= 0.0 && turn_time - at <= WIGGLE_SECONDS {
                     continue;
                 }
             }
