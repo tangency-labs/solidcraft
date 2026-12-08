@@ -163,7 +163,11 @@ impl Vec3Geom for Vec3 {
     }
     fn cross(self, o: impl Into<Vec3>) -> Vec3 {
         let o = o.into();
-        Vec3::new(self.y * o.z - self.z * o.y, self.z * o.x - self.x * o.z, self.x * o.y - self.y * o.x)
+        Vec3::new(
+            self.y * o.z - self.z * o.y,
+            self.z * o.x - self.x * o.z,
+            self.x * o.y - self.y * o.x,
+        )
     }
     fn len(self) -> f64 {
         det::sqrt(self.len2())
@@ -194,7 +198,11 @@ impl Vec3Geom for Vec3 {
     fn dist_to_segment(self, a: Vec3, b: Vec3) -> f64 {
         let ab = b - a;
         let l2 = ab.len2();
-        let t = if l2 > 0.0 { ((self - a).dot(ab) / l2).clamp(0.0, 1.0) } else { 0.0 };
+        let t = if l2 > 0.0 {
+            ((self - a).dot(ab) / l2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         self.dist(a + ab * t)
     }
     fn unit(self) -> Option<UnitVec3> {
@@ -234,7 +242,11 @@ const NO_DIRECTION_SQ: f64 = 1.0e-24;
 #[must_use]
 pub fn line_point_distance(line_point: Vec3, line_dir: Vec3, point: Vec3) -> f64 {
     let along = line_dir.dot(line_dir);
-    let param = if along < NO_DIRECTION_SQ { 0.0 } else { (point - line_point).dot(line_dir) / along };
+    let param = if along < NO_DIRECTION_SQ {
+        0.0
+    } else {
+        (point - line_point).dot(line_dir) / along
+    };
     let foot = line_point + line_dir * param;
     foot.distance(point)
 }
@@ -246,7 +258,11 @@ pub fn line_point_distance(line_point: Vec3, line_dir: Vec3, point: Vec3) -> f64
 #[must_use]
 pub fn span_along(min: Vec3, max: Vec3, origin: Vec3, direction: Vec3) -> [f64; 2] {
     let (mut low, mut high) = (0.0, 0.0);
-    for (lo, hi, o, d) in [(min.x, max.x, origin.x, direction.x), (min.y, max.y, origin.y, direction.y), (min.z, max.z, origin.z, direction.z)] {
+    for (lo, hi, o, d) in [
+        (min.x, max.x, origin.x, direction.x),
+        (min.y, max.y, origin.y, direction.y),
+        (min.z, max.z, origin.z, direction.z),
+    ] {
         let ends = [(lo - o) * d, (hi - o) * d];
         low += ends[0].min(ends[1]);
         high += ends[0].max(ends[1]);
@@ -264,9 +280,18 @@ mod tests {
     fn a_point_is_as_far_from_a_line_as_its_foot() {
         let p = Vec3::new(3.0, 0.0, 7.0);
         assert_eq!(line_point_distance(Vec3::ZERO, Vec3::Z, p), 3.0);
-        assert_eq!(line_point_distance(Vec3::ZERO, Vec3::new(0.0, 0.0, 5.0), p), 3.0);
-        assert_eq!(line_point_distance(Vec3::ZERO, Vec3::ZERO, p), p.distance(Vec3::ZERO));
-        assert_eq!(line_point_distance(Vec3::ZERO, Vec3::new(0.0, 0.0, 1e-13), p), p.distance(Vec3::ZERO));
+        assert_eq!(
+            line_point_distance(Vec3::ZERO, Vec3::new(0.0, 0.0, 5.0), p),
+            3.0
+        );
+        assert_eq!(
+            line_point_distance(Vec3::ZERO, Vec3::ZERO, p),
+            p.distance(Vec3::ZERO)
+        );
+        assert_eq!(
+            line_point_distance(Vec3::ZERO, Vec3::new(0.0, 0.0, 1e-13), p),
+            p.distance(Vec3::ZERO)
+        );
         assert!(line_point_distance(Vec3::ZERO, Vec3::Z, Vec3::new(f64::NAN, 0.0, 0.0)).is_nan());
     }
 
@@ -275,9 +300,18 @@ mod tests {
     #[test]
     fn a_box_reaches_along_a_direction() {
         let (min, max) = (Vec3::new(1.0, -1.0, 0.0), Vec3::new(3.0, 1.0, 2.0));
-        assert_eq!(span_along(min, max, Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)), [0.0, 6.0]);
-        assert_eq!(span_along(min, max, Vec3::ZERO, Vec3::new(-1.0, 0.0, 0.0)), [-3.0, -1.0]);
-        assert_eq!(span_along(min, max, Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0)), [0.0, 2.0]);
+        assert_eq!(
+            span_along(min, max, Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)),
+            [0.0, 6.0]
+        );
+        assert_eq!(
+            span_along(min, max, Vec3::ZERO, Vec3::new(-1.0, 0.0, 0.0)),
+            [-3.0, -1.0]
+        );
+        assert_eq!(
+            span_along(min, max, Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0)),
+            [0.0, 2.0]
+        );
     }
 
     /// A direction is taken from a length above the given minimum only, by dividing each component.
@@ -286,7 +320,10 @@ mod tests {
         let tiny = Vec2::new(0.0, 1e-10);
         assert_eq!(tiny.unit_above(1e-12), Some(Vec2::new(0.0, 1.0)));
         assert_eq!(tiny.unit_above(EPS), None);
-        assert_eq!(Vec2::new(3.0, 4.0).unit_above(0.0), Some(Vec2::new(0.6, 0.8)));
+        assert_eq!(
+            Vec2::new(3.0, 4.0).unit_above(0.0),
+            Some(Vec2::new(0.6, 0.8))
+        );
         assert_eq!(Vec2::new(0.0, 0.0).unit_above(0.0), None);
         assert_eq!(Vec2::new(f64::NAN, 1.0).unit_above(0.0), None);
         assert_eq!(Vec2::new(f64::INFINITY, 1.0).unit_above(0.0), None);
@@ -297,7 +334,10 @@ mod tests {
     #[test]
     fn a_reciprocal_direction_scales_by_one_over_the_length() {
         let u = Vec3::new(3.0, 4.0, 0.0).unit_by_reciprocal();
-        assert_eq!(u, Some(Vec3::new(3.0 * (1.0 / 5.0), 4.0 * (1.0 / 5.0), 0.0)));
+        assert_eq!(
+            u,
+            Some(Vec3::new(3.0 * (1.0 / 5.0), 4.0 * (1.0 / 5.0), 0.0))
+        );
         assert_ne!(u.map(|v| v.x), Some(3.0 / 5.0));
         assert_eq!(Vec3::ZERO.unit_by_reciprocal(), None);
         assert_eq!(Vec3::new(f64::NAN, 0.0, 0.0).unit_by_reciprocal(), None);
