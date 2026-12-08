@@ -7,9 +7,15 @@
 //!
 //! The router's own parts live here: [`held_kernel`], the registration of the kernels compiled
 //! in; [`which`], the kernel that runs each operation; and the families whose dispatch moved up
-//! ([`affine`], [`curves`], [`developables`], [`dxf`], exchange ([`step_string`],
+//! ([`affine`], [`assemble`], [`curves`], [`developables`], [`dxf`], exchange ([`step_string`],
 //! [`step_brep_with_forms`]), [`hatch`], [`nets`], [`planar`], [`points`], [`probe`], [`profiles`],
-//! [`projection`], [`runtime`], [`sections`], [`tessellate`], [`threads`]),
+//! [`projection`], [`query`], [`runtime`], [`sections`], [`tessellate`], [`threads`]; the
+//! primitives, [`box_solid`] and its kind; the extrusions and revolutions, [`extrude`], [`revolve`]
+//! and their kinds; the [`boolean`]; the fillets and chamfers, [`fillet`], [`chamfer`] and their
+//! kinds; [`shell`], [`thicken`], [`offset_faces`], [`transform_face`], [`draft`]; the splits and
+//! [`trim_keep`]; the sweeps, [`sweep`] and its kinds, and the lofts, [`loft`] and its kinds; the
+//! sheets made from curves, [`extrude_sheet`] and its kin; the model cache's [`decode_native_body`]; the
+//! blends solidcore's adapter used to route part-way through, [`fillet_g2`] and its kin),
 //! each calling a kernel's adapter through the kernel interface. Every other item is still the
 //! adapter's, re-exported under the path it always had (§12, step 10: the split moved the code and
 //! changed no caller); an item defined here shadows the adapter's of the same name. The rest of
@@ -22,28 +28,82 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+/// The application's error, kernel-api's, in every build: the stub build's refusals and caught
+/// panics are it too (solidcore's adapter, re-exported below, names the same type).
+#[cfg(not(feature = "solidcore"))]
+pub use solidcraft_kernel_api::error::{KernelError, Result};
+/// The record's history types and their builders, kernel-api's, as `solidcraft_kernel::history`
+/// as in the solidcore build.
+#[cfg(not(feature = "solidcore"))]
+pub use solidcraft_kernel_api::history;
 #[cfg(feature = "solidcore")]
 pub use solidcraft_kernel_solidcore::*;
+/// The stub build's bodies built face by face, as `solidcraft_kernel::assemble`.
+#[cfg(not(feature = "solidcore"))]
+pub use stub::assemble;
+/// The stub build's bodies and the operations on them, under the names the solidcore build
+/// re-exports from its adapter, each refused.
+#[cfg(not(feature = "solidcore"))]
+pub use stub::body::*;
+/// The stub build's analytic surfaces of a record's faces, as `solidcraft_kernel::offset`.
+#[cfg(not(feature = "solidcore"))]
+pub use stub::offset;
+/// The stub build's sweep path searches, under the names the solidcore build re-exports from its
+/// adapter, each unanswered.
+#[cfg(not(feature = "solidcore"))]
+pub use stub::path::{path_nearest, path_plane_normal};
+/// The stub build's exact record queries, as `solidcraft_kernel::query` as in the solidcore build.
+#[cfg(not(feature = "solidcore"))]
+pub use stub::query;
 
-#[cfg(feature = "solidcore")]
 pub mod affine;
+#[cfg(feature = "solidcore")]
+pub mod assemble;
+#[cfg(feature = "solidcore")]
+mod blends;
+#[cfg(feature = "solidcore")]
+pub use blends::{
+    chamfer_vertices, fillet_chord, fillet_g2, fillet_g2_corners, fillet_g2_with_g2_corners, fillet_radii, fillet_tapered, fillet_two_distances,
+    fillet_variable, fillet_variable_points, fillet_variable_spline, fillet_variable_spline_chain,
+};
 pub mod continuity;
 pub mod curves;
 pub mod developables;
 #[cfg(feature = "solidcore")]
 mod exchange;
 #[cfg(feature = "solidcore")]
-pub use exchange::{step_brep_with_forms, step_string};
+pub use exchange::{decode_native_body, step_brep_with_forms, step_string};
 #[cfg(feature = "solidcore")]
 pub mod dxf;
+pub mod evaluate;
 #[cfg(feature = "solidcore")]
 pub mod hatch;
 pub mod held_kernel;
+#[cfg(feature = "solidcore")]
+mod modelling;
+#[cfg(feature = "solidcore")]
+pub use modelling::{
+    boolean, box_solid, chamfer, chamfer_carrying_face, chamfer_sides, chamfer_sides_carrying_face, cylinder, draft, extrude, extrude_planar_regions,
+    extrude_tapered, extrude_tapered_between, extrude_whole_sides, fillet, fillet_each, fillet_removing, fillet_setback, loft, loft_regions,
+    loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, loft_with_rails, offset_faces, revolve, revolve_joining_arcs,
+    revolve_joining_arcs_and_curves, revolve_whole, revolve_whole_sides, shell, sphere, split_body, split_body_by_faces,
+    split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map, sweep, sweep_helix, sweep_helix_radial,
+    sweep_point_path_with, sweep_whole_sides, sweep_with, swept_volume, thicken, torus, transform_face, trim_keep, wedge,
+};
 
 /// SolidCraft's kernel interface: the trait each kernel's adapter implements, its operations,
 /// inputs and errors. The router's own, so the stub build has it too.
 pub use solidcraft_kernel_api as api;
+/// A sweep path's segment, kernel-api's `PathSpan` under the name the applications use, in every
+/// build: the type the solidcore adapter re-exports as `PathSeg` too.
+pub use solidcraft_kernel_api::PathSpan as PathSeg;
+/// kernel-api's fit words (a blend's size notes) and a sketch segment's record curve, in every
+/// build: the same items the solidcore adapter re-exports.
+pub use solidcraft_kernel_api::brep_values::sketch_record_curve;
 pub use solidcraft_kernel_api::face_sources::{CapSignature, FaceSource};
+pub use solidcraft_kernel_api::fit::{
+    BlendFit, built_fit_note, largest_fit_note, named_blend_fit, named_fit, names_largest_fit, scale_fit_note, with_fit_note, without_fit_note,
+};
 pub use solidcraft_kernel_api::validation::Validation;
 /// kernel-api's value types the application names at the root, in every build: the same items the
 /// solidcore adapter re-exports, so the stub build has them too.
@@ -54,18 +114,35 @@ pub mod nets;
 #[cfg(feature = "solidcore")]
 pub mod planar;
 pub mod points;
-#[cfg(feature = "solidcore")]
 pub mod probe;
-#[cfg(feature = "solidcore")]
 pub mod profiles;
 #[cfg(feature = "solidcore")]
 pub mod projection;
+#[cfg(feature = "solidcore")]
+pub mod query;
+pub mod record_eval;
+pub use record_eval::record_eval;
+pub mod result_versions;
 pub mod runtime;
 #[cfg(feature = "solidcore")]
 pub mod sections;
+#[cfg(feature = "solidcore")]
+mod sheets;
+#[cfg(feature = "solidcore")]
+pub use sheets::{
+    extrude_sheet, extrude_sheet_whole_curves, loft_sheet, loft_sheet_with_rails, revolve_sheet, revolve_sheet_legacy_sides,
+    revolve_sheet_whole_curves, sweep_sheet, sweep_sheet_point_path_whole_curves, sweep_sheet_point_path_with, sweep_sheet_points,
+    sweep_sheet_points_with, sweep_sheet_whole_curves, sweep_sheet_with,
+};
 /// The stub kernel: the router's answers in a build without solidcore (§3, "The acceptance test").
 #[cfg(not(feature = "solidcore"))]
 pub mod stub;
+#[cfg(feature = "solidcore")]
+mod surface_ops;
+#[cfg(feature = "solidcore")]
+pub use surface_ops::{
+    blend_between, copy_faces, extend, morph_surface, patch_edges, patch_edges_on_face, remove_faces, reverse_faces, stitch, unstitch,
+};
 #[cfg(feature = "solidcore")]
 pub mod tessellate;
 #[cfg(feature = "solidcore")]
@@ -73,6 +150,9 @@ pub mod threads;
 
 pub use continuity::{Builds, built_by, continuity_levels};
 pub use runtime::stop_token;
+/// Progress and cancellation for long kernel work, kernel-api's in every build: the same watch the
+/// solidcore adapter's work checks.
+pub use solidcraft_kernel_api::watch;
 
 use solidcraft_kernel_api::OpKind;
 
@@ -90,9 +170,10 @@ pub enum Which {
 }
 
 /// The kernel that runs `op`. Only solidcore is compiled in, so it runs every operation; the stub
-/// build has none.
+/// build has none. Marks `op`'s family used on this thread ([`result_versions::take_used`]).
 #[must_use]
-pub const fn which(_op: OpKind) -> Which {
+pub fn which(op: OpKind) -> Which {
+    result_versions::mark(op);
     #[cfg(feature = "solidcore")]
     return Which::Solidcore;
     #[cfg(not(feature = "solidcore"))]

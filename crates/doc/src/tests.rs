@@ -2438,6 +2438,7 @@ fn errors_are_reported_not_fatal() {
             symmetric: false,
             convention: Default::default(),
             join_profile_arcs: false,
+            join_profile_curves: false,
             to: None,
         },
         None,
@@ -4293,6 +4294,86 @@ fn an_extruded_ellipse_or_spline_is_one_wall_named_by_its_curve() {
         assert_eq!(first.iter().filter(|n| **n == wall).count(), 1, "{first:?}");
         assert_eq!(first.len(), if spline { 6 } else { 3 }, "{first:?}");
         assert!(first.iter().all(|n| !n.contains('#')), "no piece names: {first:?}");
+        assert_eq!(names(&doc), first, "a second build");
+        assert_eq!(names(&Document::from_json(&doc.to_json()).unwrap()), first, "reopened");
+    }
+}
+
+/// A spline in a revolved profile turns into one face named by its sketch curve alone, as an
+/// extruded one is one wall (#27291): not a face (and a ring of edges) for each span between its
+/// fit points. A Revolve saved before `join_profile_curves` (with `join_profile_arcs` or without)
+/// keeps its face per span and their names, so the names its design stored still resolve.
+#[test]
+fn a_revolved_spline_is_one_face_named_by_its_curve() {
+    for (join_profile_arcs, join_profile_curves) in [(true, true), (true, false), (false, false)] {
+        let mut sk = Sketch::new();
+        // The spline from (5, 0) to (5, 30) through two points between (three spans), closed by
+        // lines over the axis.
+        let pts: Vec<usize> =
+            [(5., 0.), (8., 10.), (6., 20.), (5., 30.)].iter().map(|&(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap()).collect();
+        let (top, bottom) = (sk.add_point(Vec2::new(0., 30.), None).unwrap(), sk.add_point(Vec2::new(0., 0.), None).unwrap());
+        let curve = sk
+            .add_curve(
+                solidcraft_sketch::CurveKind::Spline {
+                    pts: pts.clone(),
+                    control: false,
+                    degree: 3,
+                    periodic: false,
+                    nurbs: None,
+                    handles: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        sk.add_line_pts(pts[3], top, None).unwrap();
+        sk.add_line_pts(top, bottom, None).unwrap();
+        sk.add_line_pts(bottom, pts[0], None).unwrap();
+        let id = sk.curves[curve].id.clone();
+        let mut doc = Document::new("one revolved face");
+        let s = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+        let f = doc
+            .add_feature(
+                FeatureKind::Revolve {
+                    sketch: crate::SketchId(s),
+                    profiles: ProfileSel::All,
+                    axis: AxisRef::SketchAxis { axis: "y".into() },
+                    angle: "360 deg".into(),
+                    operation: Operation::NewBody,
+                    targets: vec![],
+                    angle2: None,
+                    symmetric: false,
+                    convention: Default::default(),
+                    join_profile_arcs,
+                    join_profile_curves,
+                    to: None,
+                },
+                None,
+            )
+            .unwrap();
+        let names = |doc: &Document| {
+            let mut m = Model::new();
+            m.evaluate(doc);
+            assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results);
+            let st = m.state();
+            assert_eq!(st.bodies.len(), 1);
+            let mut names = crate::naming::face_names(&st.bodies[0]).as_ref().clone();
+            names.sort();
+            names
+        };
+        let first = names(&doc);
+        let wall = format!("F{f}:side:{id}");
+        if join_profile_curves {
+            assert_eq!(first.iter().filter(|n| **n == wall).count(), 1, "{first:?}");
+            // The spline's face and the two discs the lines to the axis turn into.
+            assert_eq!(first.len(), 3, "{first:?}");
+            assert!(first.iter().all(|n| !n.contains('#')), "no piece names: {first:?}");
+        } else {
+            // As saved before: a face for each of the spline's three spans, and the two discs.
+            assert_eq!(first.len(), 5, "{first:?}");
+            // Named as before: the spline's curve, told apart by the faces next to them.
+            assert_eq!(first.iter().filter(|n| n.starts_with(&wall)).count(), 3, "{first:?}");
+            assert_eq!(first.iter().filter(|n| n.starts_with(&format!("{wall}#"))).count(), 2, "{first:?}");
+        }
         assert_eq!(names(&doc), first, "a second build");
         assert_eq!(names(&Document::from_json(&doc.to_json()).unwrap()), first, "reopened");
     }
