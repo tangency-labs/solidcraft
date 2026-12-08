@@ -2970,17 +2970,13 @@ fn blend_impl(
     }
 }
 
-/// The kernel's tangency at which a blend corner takes two edges as running on (the
-/// executive's default, `SetFilletParameters`' 10 degrees).
-const RUN_ON_TANGENCY: f64 = 10.0 * (std::f64::consts::PI / 180.0);
-
 /// Not the kernel's: where one of the edges of `body` at record indices `edges` (through
 /// `order`, or the body's own edge order) runs on tangentially at its end into an edge with a
 /// blend that is not among them, as a tangent chain takes it on
-/// ([`chain_continuation`], at [`RUN_ON_TANGENCY`]): that edge's index and the index of the edge
-/// it runs on into. `None` where none does, or where the question cannot be asked (a copy the
-/// kernel cannot make, a query that fails): asked only of a blend that has failed, it decides
-/// nothing but the refusal's reason.
+/// ([`chain_continuation`], at [`BAND_CHAIN_TANGENCY`], the executive's 10 degrees): that edge's
+/// index and the index of the edge it runs on into. `None` where none does, or where the
+/// question cannot be asked (a copy the kernel cannot make, a query that fails): asked only of a
+/// blend that has failed, it decides nothing but the refusal's reason.
 fn chain_runs_on(
     body: &Body,
     order: Option<&crate::Order>,
@@ -2994,7 +2990,7 @@ fn chain_runs_on(
                 None => return Ok(None),
             }
         }
-        let Some((e, _, f)) = chain_continuation(k, b, &picked, RUN_ON_TANGENCY)? else {
+        let Some((e, _, f)) = chain_continuation(k, b, &picked, BAND_CHAIN_TANGENCY)? else {
             return Ok(None);
         };
         let at = |x: EdgeId| list.iter().position(|&y| y == x);

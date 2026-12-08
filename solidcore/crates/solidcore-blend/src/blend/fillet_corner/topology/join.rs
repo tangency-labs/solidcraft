@@ -12,7 +12,7 @@
 //! | [`JoinTopology`]                      | its `NoteError` + `SER(SM_ERR)` refusal |
 //! | `unequal_blends` (private)            | not the fork's (#2905)             |
 //! | `rolled_sides` (private)              | not the fork's (solidcore-native: rails rolled over a smooth far edge) |
-//! | `cusp_sides`, `leaving_direction` (private) | not the fork's (solidcore-native: a blend's face coming to a point at the vertex) |
+//! | `cusp_sides` (private)                | not the fork's (solidcore-native: a blend's face coming to a point at the vertex) |
 //!
 //! Deviations: the caller resolves `GetFilletSolverOfEdgeuse` of the blended edge uses
 //! ([`JoinTopologyEnv::solver_eu_solvers`]) and notes the refusal's error
@@ -465,40 +465,11 @@ fn join_sides(target: &Brep, solver_eus: &[EdgeuseId], all_eus: &[EdgeuseId]) ->
     Ok((side, between))
 }
 
-/// The direction `e` leaves `vertex` in: its curve's tangent at its end there, turned to point
-/// away from it. `None` for an edge without a curve, one not ending at `vertex`, or a tangent
-/// that does not evaluate.
-fn leaving_direction(
-    k: &Kernel,
-    target: &Brep,
-    e: crate::topology::EdgeId,
-    vertex: crate::topology::VertexId,
-) -> Result<Option<crate::math::Vec3>> {
-    let Some(curve) = crate::topology::edge::curve(target, e)? else {
-        return Ok(None);
-    };
-    let ivl = crate::topology::edge::interval(target, e)?;
-    let (t, sense) = if crate::topology::edge::start_vertex(target, e)? == Some(vertex) {
-        (ivl.min(), 1.0)
-    } else if crate::topology::edge::end_vertex(target, e)? == Some(vertex) {
-        (ivl.max(), -1.0)
-    } else {
-        return Ok(None);
-    };
-    let pv = curve.evaluate(k, t, 1, true, true)?;
-    let Some(d) = pv.get(1).copied() else {
-        return Ok(None);
-    };
-    if d.length_squared() <= crate::math::EFF_ZERO_SQ {
-        return Ok(None);
-    }
-    Ok(Some(d * sense))
-}
-
 /// Not the fork's (solidcore-native): on each side where the one edge between the blends is
 /// smooth (its faces meet tangentially at the vertex, within `tol_deg`) and leaves the vertex
-/// along one blend's edge (within the kernel's angle tolerance), that blend's face there comes to a point at the vertex, between its edge and the
-/// smooth edge. A pocket whose walls stand on the outer rounds' tangent lines has such a face
+/// along one blend's edge (within the kernel's angle tolerance), that blend's face there comes
+/// to a point at the vertex, between its edge and the smooth edge. A pocket whose walls stand
+/// on the outer rounds' tangent lines has such a face
 /// at each corner round's end: the round's flat cap, between the round and the tangent line,
 /// which runs on from the rim. That blend's ball at the vertex cannot touch its own face
 /// there: across the smooth edge it touches the other blend's face, as the other blend's ball
@@ -527,7 +498,7 @@ fn cusp_sides(
         let Some(e) = eu1::edge(target, eu)? else {
             return Ok(out);
         };
-        *slot = leaving_direction(k, target, e, vertex)?;
+        *slot = super::leaving_tangent(k, target, e, vertex)?;
     }
     let [Some(d_a), Some(d_b)] = blended else {
         return Ok(out);
@@ -553,14 +524,13 @@ fn cusp_sides(
         if !bounds.contains(&f_a) || !bounds.contains(&f_b) {
             continue;
         }
-        let Some(d) = leaving_direction(k, target, e, vertex)? else {
+        let Some(d) = super::leaving_tangent(k, target, e, vertex)? else {
             continue;
         };
-        let d = d.unitize()?;
         // the blend whose edge the smooth edge leaves the vertex along rolls onto the other's face
-        let onto = if d_a.unitize()?.dot(d) > cos_tol {
+        let onto = if d_a.dot(d) > cos_tol {
             f_b
-        } else if d_b.unitize()?.dot(d) > cos_tol {
+        } else if d_b.dot(d) > cos_tol {
             f_a
         } else {
             continue;
