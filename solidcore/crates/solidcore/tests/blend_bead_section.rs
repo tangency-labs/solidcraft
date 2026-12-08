@@ -1599,6 +1599,172 @@ fn the_angle_round_a_tube_on_a_tube_runs_from_90_to_120_degrees() {
     assert!(at_most.z.abs() < 2.0, "{at_most:?}");
 }
 
+/// The angle (radians) between the faces at `edge` of `part`, read with the bead's pair at
+/// `share` of the edge's length from the start of its interval (as a span's ends are placed).
+fn angle_at_share(k: &Kernel, part: &Brep, edge: EdgeId, share: f64) -> f64 {
+    use solidcore::blend::foot_blend::bead_end::bead_pair;
+    let ivl = edge::interval(part, edge).unwrap();
+    let curve = edge::evaluation_curve(part, edge).unwrap().unwrap();
+    let length = curve.length(k, &ivl, 1e-12).unwrap();
+    let found = curve
+        .find_parameter_at_arc_length(k, ivl.min(), share * length)
+        .unwrap();
+    assert!(found.converged && !found.past_end, "{share}");
+    let [a, b] = bead_pair(k, part, edge, None, found.end_param).unwrap();
+    det::atan2(a.into.cross(b.into).length(), a.into.dot(b.into))
+}
+
+/// Round a branch of diameter 40 square on a main tube of 40 (#24180 W20) the joint is two
+/// half-ellipses (the cylinders `x^2 + y^2 = 20^2` and `y^2 + z^2 = 20^2` meet in the planes
+/// `z = x` and `z = -x`), each from one point where the tubes touch, `(0, -20, 0)`, to the
+/// other. The faces open at 90 degrees where the plane of the two axes cuts each (`y = 0`) and
+/// at 180 where the tubes touch (both normals `(0, +-1, 0)`), so a fillet weld, which stops
+/// past 135 degrees, has one stretch on each edge, inside both ends: the angle read back at
+/// each of its ends is 135 degrees within 1e-6 rad. The crossing is placed to 1e-9 of the
+/// interval (about 1e-9 rad), but reading it back goes through the arc-length solve, which
+/// holds to about the edge's tolerance along it, and there the angle turns about 0.04 rad per
+/// mm (a quarter turn over a quarter of the 77 mm half-ellipse): about 1e-7 rad. The flat
+/// bead with 2 mm legs built within those stretches stops short of both vertices, so no
+/// corner is asked for there (before, refused as one not built yet, #17916), and the tubes
+/// are unchanged.
+#[test]
+fn a_bead_round_a_tube_on_a_tube_of_its_diameter_stops_where_the_angle_passes_135_degrees() {
+    use solidcore::blend::weld_bead::{bead_body_within, stretches_within_angle};
+    let mut k = kernel();
+    let (mut part, joints) = tubes(&mut k, &branch_on_main(20.0, Vec3::new(1.0, 0.0, 0.0)));
+    assert_eq!(joints.len(), 2);
+    let limit = 135f64.to_radians();
+    let mut within = Vec::new();
+    for &e in &joints {
+        let stretches = stretches_within_angle(&k, &part, e, None, limit).unwrap();
+        assert_eq!(stretches.len(), 1, "{stretches:?}");
+        let [from, to] = stretches[0];
+        assert!(0.0 < from && from < to && to < 1.0, "{stretches:?}");
+        for share in [from, to] {
+            let angle = angle_at_share(&k, &part, e, share);
+            assert!(
+                (angle - limit).abs() < 1e-6,
+                "{share}: {}",
+                angle.to_degrees()
+            );
+        }
+        within.push(Some(vec![[from, to]]));
+    }
+    let before = smb(&k, &part);
+    let sizes = [ChamferSize::Distances([2.0; 2]); 2];
+    let (mut body, _) = bead_body_within(
+        &mut k,
+        &mut part,
+        &joints,
+        &sizes,
+        0.0,
+        &[],
+        &[],
+        &within,
+        SQUARE,
+        OutsideCorner::default(),
+    )
+    .unwrap();
+    assert!(smb(&k, &part) == before, "the tubes changed");
+    assert_sound(&mut k, &mut body, "the beads round the saddle");
+}
+
+/// Round a branch of half the main's diameter the angle stays within 90 to 120 degrees
+/// ([`the_angle_round_a_tube_on_a_tube_runs_from_90_to_120_degrees`]), never past 135: the
+/// stretch is the whole joint, and the bead built within it is the one built without
+/// ([`a_bead_body_runs_round_a_tube_joint`]: 526.83 mm3 at 4 mm legs).
+#[test]
+fn a_bead_round_a_half_diameter_branch_runs_the_whole_joint_within_135_degrees() {
+    use solidcore::blend::weld_bead::{bead_body_within, stretches_within_angle};
+    let mut k = kernel();
+    let (mut part, joints) = tubes(&mut k, &branch_on_main(10.0, Vec3::new(1.0, 0.0, 0.0)));
+    assert_eq!(joints.len(), 1);
+    let stretches =
+        stretches_within_angle(&k, &part, joints[0], None, 135f64.to_radians()).unwrap();
+    assert_eq!(stretches, vec![[0.0, 1.0]]);
+    let size = ChamferSize::Distances([4.0; 2]);
+    let (mut body, _) = bead_body_within(
+        &mut k,
+        &mut part,
+        &joints,
+        &[size],
+        0.0,
+        &[],
+        &[],
+        &[Some(stretches)],
+        SQUARE,
+        OutsideCorner::default(),
+    )
+    .unwrap();
+    let got = volume_to(&k, &mut body, 1e-5);
+    assert!((got - 526.83).abs() <= 0.05, "{got}");
+}
+
+/// A bead within stretches of its edge is the weld's spans cut to each: along the straight edge
+/// of a square inside corner (100 long, legs 5: the triangle `5^2 / 2` along it), within
+/// `[0.25, 0.75]` the bead is half the whole one, and with a span `[0, 0.5]` it runs
+/// `[0.25, 0.5]`, a quarter; within `[0.1, 0.3]` and `[0.6, 0.8]` it is two pieces, 0.4 of
+/// it. With no stretch it is the whole bead, as without `within`. Stretches that hold none of
+/// the weld, or that overlap, are refused as invalid input.
+#[test]
+fn a_bead_within_a_stretch_is_its_spans_cut_to_the_stretch() {
+    use solidcore::blend::weld_bead::bead_body_within;
+    let whole = SETBACK * SETBACK / 2.0 * LENGTH;
+    let size = ChamferSize::Distances([SETBACK; 2]);
+    for (spans, within, share) in [
+        (vec![], None, 1.0),
+        (vec![], Some(vec![[0.25, 0.75]]), 0.5),
+        (
+            vec![BeadSpan::new(0.0, 0.5).unwrap()],
+            Some(vec![[0.25, 0.75]]),
+            0.25,
+        ),
+        (vec![], Some(vec![[0.1, 0.3], [0.6, 0.8]]), 0.4),
+    ] {
+        let mut k = kernel();
+        let (mut part, at) = corner(&mut k, FRAC_PI_2);
+        let edge = pick(&k, &part, at);
+        let (mut body, _) = bead_body_within(
+            &mut k,
+            &mut part,
+            &[edge],
+            &[size],
+            0.0,
+            &[],
+            &spans,
+            std::slice::from_ref(&within),
+            SQUARE,
+            OutsideCorner::default(),
+        )
+        .unwrap();
+        assert_sound(&mut k, &mut body, "the bead within its stretch");
+        let got = volume(&k, &mut body);
+        let want = share * whole;
+        assert!((got - want).abs() < 1e-6 * want, "{within:?}: {got} {want}");
+    }
+    // a stretch that holds none of the weld leaves nothing to build: refused, not an empty
+    // body; and stretches that overlap
+    for within in [vec![[0.5, 0.5]], vec![[0.1, 0.5], [0.4, 0.8]]] {
+        let mut k = kernel();
+        let (mut part, at) = corner(&mut k, FRAC_PI_2);
+        let edge = pick(&k, &part, at);
+        let refused = bead_body_within(
+            &mut k,
+            &mut part,
+            &[edge],
+            &[size],
+            0.0,
+            &[],
+            &[],
+            &[Some(within)],
+            SQUARE,
+            OutsideCorner::default(),
+        )
+        .unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::InvalidInput, "{refused:?}");
+    }
+}
+
 /// A rod of radius 15 standing on a plate (one body): the bead round its circular joint (the
 /// leader a rational circle) is a sound body, flat and convex, and the part's file is
 /// unchanged. Its section faces are fitted to the weld's fit tolerance, so their edges carry up
