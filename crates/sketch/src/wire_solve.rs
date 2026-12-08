@@ -1019,7 +1019,7 @@ impl Sketch {
         let (pieces, fallback_pt) = self.planar_record_pieces(ci);
         if let Some((mid, dir)) = pieces_mid_and_tangent(&pieces) {
             let world_mid = plane.to_world(Vec2::new(mid.x, mid.y));
-            let mut world_dir = dir.and_then(|d| (plane.x * d.x + plane.y * d.y).normalized());
+            let mut world_dir = dir.and_then(|d| plane.dir_to_world(Vec2::new(d.x, d.y)).unit().map(Vec3::from));
             if self.curves.get(ci).is_some_and(|c| c.reversed) {
                 world_dir = world_dir.map(|d| -d);
             }
@@ -1106,7 +1106,7 @@ impl Sketch {
                     let rx = u.len();
                     if rx > 1e-12
                         && *r > 1e-12
-                        && let Some(ux) = u.normalized()
+                        && let Some(ux) = u.unit_above(cad_geom::vec_geom::EPS)
                     {
                         let uy = ux.perp();
                         let frame = Frame { origin: [c.x, c.y, 0.0], x_axis: [ux.x, ux.y, 0.0], y_axis: [uy.x, uy.y, 0.0] };
@@ -2595,7 +2595,7 @@ fn pieces_mid_and_tangent(pieces: &[(Curve, Option<[f64; 2]>)]) -> Option<(Vec3,
         if remaining <= len || i == last {
             let sample = solidcraft_kernel::curves::point_at_arc_length(curve, *interval, false, remaining.min(len)).ok()?;
             let mid = Vec3::from(sample.point);
-            let dir = sample.tangent.map(Vec3::from).and_then(|v| v.normalized());
+            let dir = sample.tangent.map(Vec3::from).filter(|v| v.is_finite());
             return mid.is_finite().then_some((mid, dir));
         }
         remaining -= len;
@@ -2614,10 +2614,10 @@ fn wire_record_pieces(w: &Wire) -> Vec<(Curve, Option<[f64; 2]>)> {
             && arc.radius > 1e-12
             && sweep.is_finite()
             && sweep > 1e-12
-            && let Some(x) = (arc.start - arc.center).normalized()
-            && let Some(y) = arc.normal.cross(x).normalized()
+            && let Some(x_axis) = cad_geom::vector::unit(xyz(arc.start - arc.center))
+            && let Some(y_axis) = cad_geom::vector::unit(cad_geom::vector::cross(xyz(arc.normal), x_axis))
         {
-            let frame = Frame { origin: xyz(arc.center), x_axis: xyz(x), y_axis: xyz(y) };
+            let frame = Frame { origin: xyz(arc.center), x_axis, y_axis };
             return vec![(Curve::Circle { frame, radius: arc.radius }, Some([0.0, sweep]))];
         }
     }

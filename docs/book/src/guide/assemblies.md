@@ -88,6 +88,16 @@ pending. Scripts and agents do the same with `occurrence.drag {occurrence or pat
 which moves the placement by `point - at` in world coordinates and answers the placements it
 `moved`.
 
+**Snap parts together in Assemble mode.** Choose **Assemble > Assemble Mode** to enter the mode
+(**Finish** or Esc twice leaves it). While you drag a free part (one no joint holds) in the mode,
+it snaps to the other parts: its corners, the middles of its straight edges, its faces' centers and the
+centers of its holes and round edges (a pin's end centers) land exactly on the same kinds of
+points of another part when you bring them within a few pixels. Center to center, center to middle
+and corner to corner all snap, and a hole's or pin's center also slides onto another part's
+parallel axis. A marker shows the point it snapped to, and letting go there keeps that position,
+in the drag's one undo step. The **Snap** rows in the mode's options panel turn Centers, Middles,
+Corners and Axes on or off.
+
 **Move along the joint's free axes.** Select a face or a single assembly part, then choose
 **Assemble → Move**, or right-click the selected face and choose **Move**. Thick straight
 arrows move along the allowed axes; circular arrows turn about them. Grounded parts, rigid
@@ -1104,7 +1114,7 @@ you tick, each with how many it matches, or with nothing typed lists everything 
 **All kinds** clears them. **Select all** selects what was found, and **Hide others** hides every
 body it didn't find; the line under the field then says how many it hid, with **Undo**. Esc, **×**
 or the magnifier in the box ends the search and closes the box. Scripts and agents
-search the same way with `browser.find`.
+search the same way with `browser.find`; each match names the browser groups holding it in `groups`.
 
 ## Secondary joint alignment
 

@@ -262,6 +262,10 @@ impl Caches {
 #[derive(Debug, Default)]
 pub struct WorkCounters {
     face_pairs: Cell<u64>,
+    ssi_leaf_pairs_apart: Cell<u64>,
+    ssi_apart_pieces: Cell<u64>,
+    ssi_starts_skipped: Cell<u64>,
+    ssi_starts_solved: Cell<u64>,
     loops_classified: Cell<u64>,
     wall_body_copies: Cell<u64>,
     keep_feature_creases: Cell<u64>,
@@ -313,6 +317,8 @@ pub struct WorkCounters {
     same_parameter_bisections: Cell<u64>,
     fitted_trim_bisections: Cell<u64>,
     cone_net_residuals: Cell<u64>,
+    cone_residual_pieces: Cell<u64>,
+    cone_residual_evaluations: Cell<u64>,
     band_face_solves: Cell<u64>,
     band_edge_solves: Cell<u64>,
     band_pairs_sampled: Cell<u64>,
@@ -335,6 +341,35 @@ impl WorkCounters {
     #[must_use]
     pub fn face_pairs(&self) -> u64 {
         self.face_pairs.get()
+    }
+
+    /// Leaf pairs of a surface intersection whose pseudo boxes meet but whose patches the
+    /// hull test proves farther apart than its margin (`AdvSurfaceIntersector::patches_apart`).
+    /// It stops at the first pair it cannot prove apart.
+    #[must_use]
+    pub fn ssi_leaf_pairs_apart(&self) -> u64 {
+        self.ssi_leaf_pairs_apart.get()
+    }
+
+    /// The pieces that hull test measured, over every pair it was asked about: its work.
+    #[must_use]
+    pub fn ssi_apart_pieces(&self) -> u64 {
+        self.ssi_apart_pieces.get()
+    }
+
+    /// Start points of surface intersections not solved because every leaf pair was proved
+    /// apart (`AdvSurfaceIntersector::find_interior_curves`).
+    #[must_use]
+    pub fn ssi_starts_skipped(&self) -> u64 {
+        self.ssi_starts_skipped.get()
+    }
+
+    /// Start points of surface intersections that `AdvSurfaceIntersector::find_interior_curves`
+    /// goes on to solve: with [`Self::ssi_starts_skipped`], every start point its tree search
+    /// found.
+    #[must_use]
+    pub fn ssi_starts_solved(&self) -> u64 {
+        self.ssi_starts_solved.get()
     }
 
     /// Inner loops of a face classified against the new face that a closed loop
@@ -760,6 +795,21 @@ impl WorkCounters {
         self.cone_net_residuals.get()
     }
 
+    /// Pieces of a cone net's sweep partition bounded by bisection inside those enclosures:
+    /// the pieces actually bisected, not the ones whose kept bound was read back. Not the
+    /// fork's.
+    #[must_use]
+    pub fn cone_residual_pieces(&self) -> u64 {
+        self.cone_residual_pieces.get()
+    }
+
+    /// Bounds of single pieces taken in those bisections (each piece and each half bounded).
+    /// Not the fork's.
+    #[must_use]
+    pub fn cone_residual_evaluations(&self) -> u64 {
+        self.cone_residual_evaluations.get()
+    }
+
     /// Intersections of a convex blend's section with a face of the part, run to learn whether
     /// the blend cuts the part or breaks through it
     /// (`blend::fillet_executive::session::band_cuts`). Not the fork's (#21434).
@@ -873,6 +923,10 @@ impl WorkCounters {
     /// Zeroes every count (`SmWorkCounters::Reset`).
     pub fn reset(&self) {
         self.face_pairs.set(0);
+        self.ssi_leaf_pairs_apart.set(0);
+        self.ssi_apart_pieces.set(0);
+        self.ssi_starts_skipped.set(0);
+        self.ssi_starts_solved.set(0);
         self.loops_classified.set(0);
         self.wall_body_copies.set(0);
         self.keep_feature_creases.set(0);
@@ -924,6 +978,8 @@ impl WorkCounters {
         self.same_parameter_bisections.set(0);
         self.fitted_trim_bisections.set(0);
         self.cone_net_residuals.set(0);
+        self.cone_residual_pieces.set(0);
+        self.cone_residual_evaluations.set(0);
         self.band_face_solves.set(0);
         self.band_edge_solves.set(0);
         self.band_pairs_sampled.set(0);
@@ -1068,6 +1124,18 @@ impl WorkCounters {
             .set(self.cone_net_residuals.get().saturating_add(1));
     }
 
+    /// Counts one piece of a cone net's sweep partition bisected.
+    pub(crate) fn add_cone_residual_piece(&self) {
+        self.cone_residual_pieces
+            .set(self.cone_residual_pieces.get().saturating_add(1));
+    }
+
+    /// Counts one piece bound taken in a cone net's bisection.
+    pub(crate) fn add_cone_residual_evaluation(&self) {
+        self.cone_residual_evaluations
+            .set(self.cone_residual_evaluations.get().saturating_add(1));
+    }
+
     /// Counts one edge or vertex asked whether it is a seam or a pole of a face.
     pub(crate) fn add_seam_test(&self) {
         self.seam_tests.set(self.seam_tests.get().saturating_add(1));
@@ -1088,6 +1156,30 @@ impl WorkCounters {
     /// Counts one face pair examined for intersection.
     pub(crate) fn add_face_pair(&self) {
         self.face_pairs.set(self.face_pairs.get().saturating_add(1));
+    }
+
+    /// Counts one leaf pair proved apart.
+    pub(crate) fn add_ssi_leaf_pair_apart(&self) {
+        self.ssi_leaf_pairs_apart
+            .set(self.ssi_leaf_pairs_apart.get().saturating_add(1));
+    }
+
+    /// Counts `n` pieces measured by the leaf pair hull test.
+    pub(crate) fn add_ssi_apart_pieces(&self, n: u64) {
+        self.ssi_apart_pieces
+            .set(self.ssi_apart_pieces.get().saturating_add(n));
+    }
+
+    /// Counts `n` start points not solved.
+    pub(crate) fn add_ssi_starts_skipped(&self, n: u64) {
+        self.ssi_starts_skipped
+            .set(self.ssi_starts_skipped.get().saturating_add(n));
+    }
+
+    /// Counts `n` start points solved.
+    pub(crate) fn add_ssi_starts_solved(&self, n: u64) {
+        self.ssi_starts_solved
+            .set(self.ssi_starts_solved.get().saturating_add(n));
     }
 
     /// Counts one inner loop classified against a new face.

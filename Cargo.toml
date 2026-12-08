@@ -6,7 +6,7 @@ members = ["crates/*", "crates/kernel/services", "apps/*", "xtask"]
 exclude = ["solidcore", "vendor"]
 
 [workspace.package]
-version = "0.58.1"
+version = "0.58.3"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
@@ -363,6 +363,10 @@ opt-level = 3
 [profile.web-release.package.solidcore-blend]
 opt-level = 3
 [profile.web-release.package.solidcore-offset]
+opt-level = 3
+[profile.web-release.package.solidcore-deform]
+opt-level = 3
+[profile.web-release.package.solidcore-forms]
 opt-level = 3
 [profile.web-release.package.solidcore-cadir]
 opt-level = 3

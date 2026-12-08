@@ -10,14 +10,15 @@ mod placed_mesh;
 mod placement_reuse;
 
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 
 use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcraft_geom::tess::TessPlan;
 use solidcraft_geom::{Mesh, UnitVec3, regions_apart};
+use solidcraft_kernel::api::TessPlan;
 use solidcraft_kernel::api::record::brep::part::Contact;
 use solidcraft_kernel::{self as kernel, Body, BoolOp};
 use solidcraft_sketch::{CurveKind, Profile, SolveReport, find_profiles};
@@ -43,6 +44,15 @@ const FACES_KEPT: usize = 4;
 /// A body's isoparametric curves worked out so far ([`ModelBody::iso_lines`]), with the body they
 /// were worked out on: by face, count each way and display quality.
 type IsoLines = (Option<Body>, std::collections::HashMap<(usize, usize, usize), Arc<[kernel::IsoLine]>>);
+
+/// Which of a body's edges are smooth joins, as far as asked ([`ModelBody::smooth_edges`]): for
+/// each body they were worked out on, the latest first, by display edge, `None` where the kernel
+/// could not tell.
+type SmoothEdges = Vec<(Body, std::collections::HashMap<usize, Option<bool>>)>;
+
+/// How many bodies' smooth joins a body's clones keep ([`ModelBody::smooth_edges`]): clones share
+/// them, and a clone whose body was replaced must not drop the others' answers.
+const SMOOTH_KEPT: usize = 4;
 
 /// O(1) weak identity of a body's lazy rigid mesh placement (if any), preventing ABA reuse
 /// without retaining the placement or triggering tessellation.
@@ -182,6 +192,8 @@ pub struct ModelBody {
     surface: Arc<OnceLock<(Body, bool)>>,
     /// [`ModelBody::iso_lines`] worked out so far, shared by clones.
     iso: Arc<std::sync::Mutex<IsoLines>>,
+    /// [`ModelBody::smooth_edges`] worked out so far, shared by clones.
+    smooth: Arc<std::sync::Mutex<SmoothEdges>>,
     /// What cutting it by tools of a recipe gave (see [`ModelBody::cut`]), the latest first;
     /// shared like the mesh, so every unchanged copy of it in later models knows them too.
     cuts: Arc<std::sync::Mutex<Vec<Cut>>>,
@@ -259,7 +271,7 @@ impl ModelBody {
         if self.body.is_mesh() {
             return Err(DocError::Invalid("a mesh body has no exact faces: its cutting line cannot be closed by its tolerance".into()));
         }
-        Ok(self.body.record().tolerance)
+        Ok(self.body.tolerance())
     }
 
     /// The cutting line this body is cut along: `line` with each step no longer than
@@ -312,7 +324,7 @@ impl ModelBody {
                 match shortest {
                     Some(step) if !kernel::watch::cancelled() => DocError::Invalid(format!(
                         "the cutting line has a step of {step:.3e} mm, longer than the body's tolerance ({:.3e} mm) but too short, next to a part {:.3e} mm across, for the kernel to cut as two separate ends: lengthen the step or remove it",
-                        self.body.record().tolerance,
+                        self.body.tolerance(),
                         self.body.exact_bounds().map_or(f64::NAN, |b| b.diagonal())
                     )),
                     _ => e.into(),
@@ -404,6 +416,7 @@ impl ModelBody {
             measured: Arc::new(OnceLock::new()),
             surface: Arc::new(OnceLock::new()),
             iso: Default::default(),
+            smooth: Default::default(),
             cuts: Default::default(),
             sections: Default::default(),
             repair_issue: None,
@@ -710,13 +723,44 @@ impl ModelBody {
         self.plan_mesh_at(crate::display_quality::current())
     }
 
-    /// The display plan's mesh at a given display quality.
+    /// The display plan's mesh at a given display quality. At the level that plans at the
+    /// reference mesh's own tolerance (Normal), it is [`ModelBody::mesh`] when that is made
+    /// already: the same triangles, not evaluated a second time (#28219).
     pub fn plan_mesh_at(&self, q: crate::display_quality::DisplayQuality) -> Option<Arc<Mesh>> {
         self.plan_mesh
             .get(q.index())?
             .get_or_init(|| match self.mesh_placement.as_deref() {
                 Some(placed) => placed.plan_mesh(q, &self.name),
-                None => self.display_plan_at(q).and_then(|plan| self.body.mesh_of(&plan).ok()).map(Arc::new),
+                None => {
+                    // Planned first, as before: no plan is still no mesh, and the plan's cell is
+                    // filled as it was.
+                    let plan = self.display_plan_at(q)?;
+                    // The reference mesh is `self.body.mesh(t)` at `t` = (display_tol,
+                    // DISPLAY_ANGLE) ([`placed_mesh::reference_mesh`]), and for a body solidcore
+                    // plans itself (not a mesh body, not one another kernel holds, not a placed
+                    // copy showing its original's mesh moved) `Body::mesh(t)` is
+                    // `mesh_of(mesh_plan_shared(t))`, made here, kept by the body's memo or
+                    // found in the kernel's recent meshes, to the bit. The plan here is
+                    // `mesh_plan_shared` of the same body at (q.chord(size), q.angle()). When
+                    // both tolerances have the same bits (Normal, for a finite size), both
+                    // meshes are the same function of the same inputs. An empty reference (the
+                    // default a failed `Body::mesh` leaves) is not taken. The reference is only
+                    // taken when made: making it here would plan the body a second time.
+                    let reference_tolerance = solidcraft_kernel::MeshTolerance { chord: self.display_tol(), angle: Some(kernel::DISPLAY_ANGLE) };
+                    let plan_tolerance = solidcraft_kernel::MeshTolerance { chord: q.chord(self.body.size()), angle: Some(q.angle()) };
+                    if let Some(reference) = self.mesh.get()
+                        && reference.triangle_count() != 0
+                        && !self.body.is_mesh()
+                        && self.body.held_body().is_none()
+                        && self.body.display_share().is_none()
+                        && reference_tolerance.key() == plan_tolerance.key()
+                    {
+                        return Some(reference.clone());
+                    }
+                    #[cfg(test)]
+                    cost_tests::count_plan_mesh();
+                    self.body.mesh_of(&plan).ok().map(Arc::new)
+                }
             })
             .clone()
     }
@@ -898,11 +942,7 @@ impl ModelBody {
     /// see [`crate::display_quality::refinement_for`]). Step 0 is the cached plan at `q`; finer
     /// steps are made on each call and kept by the viewport, which evicts them when it runs over
     /// its budget. `None` when the body has no plan at that step.
-    pub fn refined_display(
-        &self,
-        q: crate::display_quality::DisplayQuality,
-        k: u8,
-    ) -> Option<(Arc<solidcraft_kernel::services::tess::TessPlan>, Arc<Mesh>)> {
+    pub fn refined_display(&self, q: crate::display_quality::DisplayQuality, k: u8) -> Option<(Arc<TessPlan>, Arc<Mesh>)> {
         if k == 0 {
             return Some((self.display_plan_at(q)?, self.plan_mesh_at(q)?));
         }
@@ -913,32 +953,22 @@ impl ModelBody {
     /// what [`ModelBody::refinement_identity`] names: a rigidly placed copy's definition, or the
     /// body itself. Every placement of a part, and every pose a motion study moves it to, is
     /// drawn from the one refinement ([`ModelBody::refined_in_place`]).
-    pub fn refined_source(
-        &self,
-        q: crate::display_quality::DisplayQuality,
-        k: u8,
-    ) -> Option<(Arc<solidcraft_kernel::services::tess::TessPlan>, Arc<Mesh>)> {
+    pub fn refined_source(&self, q: crate::display_quality::DisplayQuality, k: u8) -> Option<(Arc<TessPlan>, Arc<Mesh>)> {
         let body = self.mesh_placement.as_deref().map_or(&self.body, placed_mesh::PlacedMesh::body);
-        let plan = match body.mesh_plan(&solidcraft_kernel::MeshTolerance { chord: q.refined_chord(body.size(), k), angle: Some(q.refined_angle(k)) })
-        {
-            Ok(plan) => plan,
+        match body.mesh_plan_and_mesh(&solidcraft_kernel::MeshTolerance { chord: q.refined_chord(body.size(), k), angle: Some(q.refined_angle(k)) }) {
+            Ok((plan, mesh)) => Some((plan, Arc::new(mesh))),
             Err(e) => {
                 log::debug!("{}: no display plan refined {k} steps ({e})", self.name);
-                return None;
+                None
             }
-        };
-        let mesh = body.mesh_of(&plan).ok()?;
-        Some((Arc::new(plan), Arc::new(mesh)))
+        }
     }
 
     /// A refinement [`ModelBody::refined_source`] made, in this body's place: moved by its
     /// placement, or the very same plan and mesh for a body that is its own definition.
-    pub fn refined_in_place(
-        &self,
-        (plan, mesh): &(Arc<solidcraft_kernel::services::tess::TessPlan>, Arc<Mesh>),
-    ) -> (Arc<solidcraft_kernel::services::tess::TessPlan>, Arc<Mesh>) {
+    pub fn refined_in_place(&self, (plan, mesh): &(Arc<TessPlan>, Arc<Mesh>)) -> (Arc<TessPlan>, Arc<Mesh>) {
         match self.mesh_placement.as_deref() {
-            Some(placed) => (Arc::new(plan.transformed(placed.transform())), Arc::new(placed.moved(mesh))),
+            Some(placed) => (Arc::new(solidcraft_kernel::transformed_plan(plan, placed.transform())), Arc::new(placed.moved(mesh))),
             None => (plan.clone(), mesh.clone()),
         }
     }
@@ -1013,6 +1043,42 @@ impl ModelBody {
         let lines = make()?;
         cache.1.insert(key, lines.clone());
         Ok(lines)
+    }
+
+    /// Whether each of display edges `edges` is a smooth join, its faces meeting tangentially all
+    /// along it, so a blend has nothing to round there ([`kernel::smooth_picks`] at `at(edge)`, a
+    /// point inside the edge). `None` when the kernel cannot tell for one of them.
+    ///
+    /// Worked out once per edge and shared by every clone of this body: a Fillet dialog with a
+    /// picked face asks for the face's edges at every frame it draws, and each ask of the kernel
+    /// reads the whole body's faces again.
+    pub fn smooth_edges(&self, edges: &[usize], at: impl Fn(usize) -> Vec3) -> Option<Vec<bool>> {
+        let work = |edges: &[usize]| {
+            #[cfg(test)]
+            cost_tests::count(|c| c.smooth_edges += 1);
+            kernel::smooth_picks(&self.body, &edges.iter().map(|&e| at(e)).collect::<Vec<_>>()).ok()
+        };
+        let Ok(mut cache) = self.smooth.lock() else { return work(edges) };
+        // This body's answers first: a body replaced in a clone since has answers of its own.
+        match cache.iter().position(|(body, _)| body.same(&self.body)) {
+            Some(i) => cache.get_mut(..=i).into_iter().for_each(|latest| latest.rotate_right(1)),
+            None => {
+                cache.insert(0, (self.body.clone(), Default::default()));
+                cache.truncate(SMOOTH_KEPT);
+            }
+        }
+        let Some((_, known)) = cache.first_mut() else { return work(edges) };
+        let mut missing: Vec<usize> = edges.iter().copied().filter(|e| !known.contains_key(e)).collect();
+        missing.sort_unstable();
+        missing.dedup();
+        if !missing.is_empty() {
+            match work(&missing) {
+                Some(smooth) if smooth.len() == missing.len() => known.extend(missing.into_iter().zip(smooth.into_iter().map(Some))),
+                // A refusal is kept too: a body never changes in place, so it is refused again.
+                _ => known.extend(missing.into_iter().map(|e| (e, None))),
+            }
+        }
+        edges.iter().map(|e| known.get(e).copied().flatten()).collect()
     }
 }
 
@@ -2200,6 +2266,8 @@ struct CachedEval<S> {
     state: S,
     /// Built under `Validation::Off` with its steps recorded ([`UncheckedBuild`]).
     unchecked: Option<Arc<UncheckedBuild>>,
+    /// The kernel families it used ([`FeatureResult::results`]).
+    results: Option<kernel::result_versions::Used>,
 }
 
 /// A feature a live preview built under `Validation::Off` with its steps recorded
@@ -2547,6 +2615,7 @@ impl<S> CachedEval<S> {
             ms: self.ms,
             state,
             unchecked: self.unchecked.clone(),
+            results: self.results,
         }
     }
 }
@@ -3041,6 +3110,11 @@ pub struct FeatureResult {
     pub stale: bool,
     #[serde(skip)]
     pub(crate) fingerprint: u64,
+    /// The kernel families evaluating it used, which its saved result keeps as its tag
+    /// ([`kernel::result_versions`]). `None` when that is not known: taken from a saved model that
+    /// kept no tag, or from a preview's build.
+    #[serde(skip)]
+    pub(crate) results: Option<kernel::result_versions::Used>,
     /// Taken from a saved model that did not keep this feature's state (#3220): `state` only
     /// stands in for it until [`Model::evaluate`] evaluates the feature again, which
     /// [`Model::adopt`] does before the model is used.
@@ -3058,6 +3132,24 @@ pub struct FeatureResult {
 }
 
 impl FeatureResult {
+    /// The digest of the feature's inputs: its definition, the values it reads and every feature
+    /// before it. A saved result is taken only by a feature with the same fingerprint.
+    pub fn fingerprint(&self) -> u64 {
+        self.fingerprint
+    }
+
+    /// The kernel families evaluating the feature used, with this build's number for each: the tag
+    /// its saved result keeps ([`kernel::result_versions::tag`]). `None` when that is not known.
+    pub fn result_tag(&self) -> Option<Vec<(&'static str, u32)>> {
+        self.results.map(kernel::result_versions::tag)
+    }
+
+    /// Whether this result's state was omitted from a thinned model cache and has not been
+    /// reconstructed by [`Model::evaluate`] yet.
+    pub fn is_unkept(&self) -> bool {
+        self.unkept
+    }
+
     /// Distance in mm the hole's start moved from its position to the entry face, if it moved.
     pub fn hole_start_distance(&self) -> Option<f64> {
         if self.skipped || self.error.is_some() {
@@ -3177,6 +3269,8 @@ pub struct Model {
     placement_local: bool,
     /// A failed sketch shown while it is edited ([`Model::hold_failed_sketch`]).
     held: Option<HeldSketch>,
+    /// The design's weld beads laid on the final state ([`Model::lay_weld_beads`]).
+    beads: crate::weld_beads::Beads,
     /// The [`placement_digest`] each [`pose_only`] feature was last evaluated at, by feature id.
     /// Their fingerprints leave it out, so a pose change doesn't reach the features after them.
     poses: std::collections::HashMap<u64, u64>,
@@ -8427,13 +8521,37 @@ impl Model {
         self.import_digests.heal_digest(id)
     }
 
-    /// The final model state.
+    /// Whether any feature result still holds a stand-in state from a thinned model cache
+    /// ([`Model::adopt_final_only`]) rather than its own evaluated state.
+    pub fn has_unkept(&self) -> bool {
+        self.results.iter().any(|r| r.unkept)
+    }
+
+    /// The final model state, with the design's weld beads ([`Model::lay_weld_beads`]).
     pub fn state(&self) -> Arc<ModelState> {
+        let base = self.state_without_beads();
+        self.beads.shown_on(&base).unwrap_or(base)
+    }
+
+    /// The final model state without the weld beads: what the welds are built on.
+    pub(crate) fn state_without_beads(&self) -> Arc<ModelState> {
         let last = self.evaluated_state();
         match &self.held {
             Some(held) if Arc::ptr_eq(&held.base, &last) => held.shown.clone(),
             _ => last,
         }
+    }
+
+    /// Lays the beads of `doc`'s welds on the final state ([`crate::weld_beads`]): each weld built
+    /// where its picks' names find its parts. [`Model::evaluate`] does it; call it again when only
+    /// the welds changed and the timeline was not evaluated. A weld whose settings and parts did
+    /// not change is not built again.
+    pub fn lay_weld_beads(&mut self, doc: &Document) {
+        if self.shown_only {
+            return;
+        }
+        let base = self.state_without_beads();
+        self.beads.lay(doc, &base);
     }
 
     /// The state after the last feature evaluated, without a failed sketch held for its editor.
@@ -8751,7 +8869,7 @@ impl Model {
                     s.advance(&mut resolved_joints, vals, f, &prev_state, &state);
                 }
             }
-            r.id == f.id && r.fingerprint == prev && posed
+            !r.unkept && r.id == f.id && r.fingerprint == prev && posed
         })
     }
 
@@ -8770,7 +8888,7 @@ impl Model {
     /// fingerprint leaves the placement out, and `ahead` may be a model built before the bodies
     /// it places moved (another configuration row's).
     pub fn prime_also(&mut self, ahead: &Model) {
-        let results = ahead.results.iter().filter(|r| !r.skipped && !r.stale).map(|r| (r.id, r.clone())).collect();
+        let results = ahead.results.iter().filter(|r| !r.skipped && !r.stale && !r.unkept).map(|r| (r.id, r.clone())).collect();
         self.primed.push(Primed {
             context: ahead.context,
             validation: ahead.validation,
@@ -8868,6 +8986,7 @@ impl Model {
     pub fn evaluate(&mut self, doc: &Document) {
         let rigor = kernel::rigor::for_design(doc.certify_geometry);
         kernel::with_rigor(rigor, || self.evaluate_at(doc, rigor));
+        self.lay_weld_beads(doc);
     }
 
     /// [`Model::evaluate`] at `rigor`, which the calling thread's kernel work already runs at.
@@ -9197,6 +9316,7 @@ impl Model {
                         skipped: true,
                         stale: false,
                         fingerprint: fp,
+                        results: Some(kernel::result_versions::Used::default()),
                         unkept: false,
                         unkept_error: false,
                         state: state.clone(),
@@ -9235,6 +9355,7 @@ impl Model {
                         skipped: false,
                         stale: false,
                         fingerprint: fp,
+                        results: Some(kernel::result_versions::Used::default()),
                         unkept: false,
                         unkept_error: false,
                         state: state.clone(),
@@ -9296,6 +9417,7 @@ impl Model {
                                 ms: r.ms,
                                 state: r.state.clone(),
                                 unchecked: r.unchecked.clone(),
+                                results: r.results,
                             },
                             r.state.added_bytes(&state),
                         );
@@ -9361,6 +9483,7 @@ impl Model {
                         skipped: false,
                         stale: false,
                         fingerprint: fp,
+                        results: c.results,
                         unkept: false,
                         unkept_error: false,
                         state: state.clone(),
@@ -9458,6 +9581,7 @@ impl Model {
                                 ms: r.ms,
                                 state: next.clone(),
                                 unchecked: None,
+                                results: None,
                             };
                             // Held while a check before it, or its own, runs.
                             let entry = CacheEntry { key: key.whole, feature: f.id, bytes: next.added_bytes(&state), whole, change: None };
@@ -9482,6 +9606,7 @@ impl Model {
                             skipped: false,
                             stale: false,
                             fingerprint: fp,
+                            results: None,
                             unkept: false,
                             unkept_error: false,
                             state: state.clone(),
@@ -9558,6 +9683,7 @@ impl Model {
                 let before = state.clone();
                 // A kernel call that failed before this feature is not its failure.
                 kernel::failure::clear();
+                let _ = kernel::result_versions::take_used();
                 let t0 = now();
                 let (mut next, cached, prefetched_change) = match (reused, prefetched_use) {
                     (Some((next, c)), _) => {
@@ -9803,6 +9929,16 @@ impl Model {
                     (None, Some(x)) => x.ms,
                     (None, None) => t0.elapsed().as_secs_f64() * 1000.0,
                 };
+                // What it used, as the evaluation that made it did when it was taken from one.
+                let results = match &cached {
+                    Some(c) => c.results,
+                    // An import is a file read, whether or not this evaluation read it again
+                    // (an import kept from an earlier read calls no exchange operation).
+                    None if matches!(f.kind, FeatureKind::Import { .. }) => {
+                        Some(kernel::result_versions::take_used().with(kernel::result_versions::Family::Exchange))
+                    }
+                    None => Some(kernel::result_versions::take_used()),
+                };
                 let internal = matches!(r, Err(kernel::KernelError::Internal(_)));
                 // What it changed, when that is only what it read: kept for whatever the rest of the
                 // model holds, and its bodies are known by what it read.
@@ -9943,6 +10079,7 @@ impl Model {
                         ms,
                         state: state.clone(),
                         unchecked: unchecked.clone(),
+                        results,
                     };
                     // (a change is made again on other bodies: never a build to take unchecked)
                     let change =
@@ -9977,6 +10114,7 @@ impl Model {
                     skipped: false,
                     stale: false,
                     fingerprint: fp,
+                    results,
                     unkept: false,
                     unkept_error: false,
                     state: state.clone(),
@@ -10088,10 +10226,7 @@ impl Model {
 
 fn bodies_changed(a: &ModelState, b: &ModelState) -> bool {
     a.bodies.len() != b.bodies.len()
-        || a.bodies
-            .iter()
-            .zip(&b.bodies)
-            .any(|(x, y)| x.name != y.name || x.component != y.component || !std::ptr::eq(x.body.record(), y.body.record()))
+        || a.bodies.iter().zip(&b.bodies).any(|(x, y)| x.name != y.name || x.component != y.component || !x.body.same_shape(&y.body))
 }
 
 fn solve_step_joints_with(d: &mut Document, state: &ModelState, has_base_joints: bool, moved_occs: &std::collections::BTreeSet<u64>) -> bool {
@@ -10448,8 +10583,7 @@ impl CaptureStepper {
     fn joint_inputs_change(&self, a: &ModelState, b: &ModelState) -> JointInputChange {
         let mut change = JointInputChange::None;
         if bodies_changed(a, b) {
-            let same_body =
-                |x: &ModelBody, y: &ModelBody| x.name == y.name && x.component == y.component && std::ptr::eq(x.body.record(), y.body.record());
+            let same_body = |x: &ModelBody, y: &ModelBody| x.name == y.name && x.component == y.component && x.body.same_shape(&y.body);
             let mut body_change = if self.any_component_dirty {
                 diff_iter(a.bodies.iter(), b.bodies.iter(), same_body)
             } else if !self.joint_components.is_empty() {
@@ -15179,7 +15313,7 @@ fn free_start_in(st: &ModelState, scope: &[String], p: Vec3, dir: Vec3) -> FreeS
     let (mut edge, mut grazed) = (None, false);
     for b in st.bodies.iter().filter(|b| in_hole_scope(scope, b)) {
         let Ok(bounds) = b.body.exact_bounds() else { continue };
-        if !line_meets_box(p, dir, &bounds.inflated(b.body.record().tolerance.max(HOLE_EDGE_BAND))) {
+        if !line_meets_box(p, dir, &bounds.inflated(b.body.tolerance().max(HOLE_EDGE_BAND))) {
             continue;
         }
         match b.body.classify_point(p) {
@@ -19767,7 +19901,6 @@ fn from_profile_on_closed_edge_path(
     start: Vec3,
 ) -> Vec<kernel::PathSeg> {
     let flat = |groups: &[Vec<kernel::PathSeg>]| groups.iter().flatten().copied().collect::<Vec<_>>();
-    let record = body.record();
     let size: f64 = groups.iter().flatten().filter_map(kernel::PathSeg::length).sum();
     if !start.is_finite() || !(size > 0.0 && size.is_finite()) {
         return flat(&groups);
@@ -19775,7 +19908,7 @@ fn from_profile_on_closed_edge_path(
     // The chain's point nearest the profile: the edge it is on, and the parameter there.
     let mut best: Option<(usize, f64, Vec3)> = None;
     for (k, (edge, _)) in chain.iter().enumerate() {
-        let Some(e) = record.edges.get(*edge) else { continue };
+        let Some(e) = body.edge_exact(*edge) else { continue };
         let Some((t, q)) = closest_on_curve(e.parameters(), e.interval, start) else { continue };
         if best.as_ref().is_none_or(|(_, _, bq)| q.dist(start) < bq.dist(start)) {
             best = Some((k, t, q));
@@ -19787,7 +19920,7 @@ fn from_profile_on_closed_edge_path(
     if profile.is_some_and(|profile| profile.height(q).abs() > near) {
         return flat(&groups);
     }
-    let (Some(g), Some(e)) = (groups.get(k), record.edges.get(chain[k].0)) else { return flat(&groups) };
+    let (Some(g), Some(e)) = (groups.get(k), body.edge_exact(chain[k].0)) else { return flat(&groups) };
     let Some(last) = g.last() else { return flat(&groups) };
     // The crossing at a joint, within the same distance: an end of the edge, or where two of the
     // exact pieces it is made of meet (a circle's quarter turns). The chain is begun there, its
@@ -19846,7 +19979,7 @@ fn rotate(groups: &[Vec<kernel::PathSeg>], k: usize) -> Vec<kernel::PathSeg> {
 /// The point of the record curve `c` on `[t0, t1]` nearest `p`, and the parameter there: the
 /// curve sampled and the nearest sample's piece narrowed.
 fn closest_on_curve(c: &solidcraft_kernel::api::record::brep::Curve, [t0, t1]: [f64; 2], p: Vec3) -> Option<(f64, Vec3)> {
-    let eval = solidcraft_kernel::services::brep::eval::CurveEval::new(c).ok()?;
+    let eval = solidcraft_kernel::record_eval().curve(c).ok()?;
     /// Samples along the curve to find the nearest piece.
     const SAMPLES: usize = 64;
     let step = (t1 - t0) / SAMPLES as f64;
@@ -20357,7 +20490,7 @@ fn drop_scaled_threads(st: &mut ModelState, bodies: &[crate::BodyName], origin: 
 }
 
 /// Reflection in a plane (column-major).
-fn mirror_matrix(pl: &Plane) -> Mat {
+pub(crate) fn mirror_matrix(pl: &Plane) -> Mat {
     let n = pl.normal();
     let d = pl.origin.dot(n);
     let m = |i: usize, j: usize| {
@@ -22015,7 +22148,7 @@ fn source_pattern_transforms(
                 Some(body) => {
                     let start = path_edges.first().map(|p| p.0).unwrap_or(Vec3::new(f64::NAN, f64::NAN, f64::NAN));
                     let segs = kernel::PathSeg::flattened(&edge_path_segments(st, body, path_edges, start, None)?);
-                    let normal = kernel::PathSeg::plane_normal(&segs, 1e-6);
+                    let normal = kernel::path_plane_normal(&segs, 1e-6);
                     if *orient && normal.is_none() {
                         return Err(DocError::Invalid("copies turn with the path only along a path in one plane".into()));
                     }
@@ -22265,7 +22398,7 @@ fn wrap_along(d: f64, total: f64) -> f64 {
 
 /// How far along `segs` the point nearest `q` is (#22097).
 fn nearest_along(segs: &[kernel::PathSeg], q: Vec3) -> f64 {
-    let Some((i, f)) = kernel::PathSeg::nearest(segs, q) else { return 0.0 };
+    let Some((i, f)) = kernel::path_nearest(segs, q) else { return 0.0 };
     let before: f64 = segs.iter().take(i).map(seg_len).sum();
     let at = before + f.clamp(0.0, 1.0) * segs.get(i).map_or(0.0, seg_len);
     if at.is_finite() { at } else { 0.0 }
@@ -25649,7 +25782,7 @@ fn height_at(end: ObjectEnd, st: &ModelState, face: Option<(usize, usize)>, plan
         if !b.body.is_mesh()
             && let Ok(hits) = b.body.face_hits_by_ray([centre.x, centre.y, centre.z], [dir.x, dir.y, dir.z])
         {
-            let on_face = b.body.record().tolerance;
+            let on_face = b.body.tolerance();
             let (near, beyond) = hits.split_at(hits.partition_point(|hit| hit.distance <= on_face));
             hits_centre |= near.iter().any(|hit| hit.face == fi);
             return beyond.iter().find(|hit| hit.face == fi).map(|hit| h(centre + dir * hit.distance));
@@ -27522,10 +27655,13 @@ fn eval_feature_kind(
             // as the copies of a tapped hole do.
             let unthreaded = hole_threads(doc, vals, st, f, f.id, spots.iter().map(|spot| spot.at), dir, &reaches, removed_nothing, None)?;
             if unthreaded > 0 {
-                let note = if unthreaded == 1 {
+                // The wording follows the spot count: one unthreaded spot of several is not the
+                // whole feature unthreaded.
+                let total = spots.len();
+                let note = if total <= 1 {
                     "the hole is not threaded: its wall cannot take the thread".to_string()
                 } else {
-                    format!("{unthreaded} holes are not threaded: their walls cannot take the thread")
+                    format!("{unthreaded} of {total} holes are not threaded: their walls cannot take the thread")
                 };
                 append_warning(warning, note);
             }

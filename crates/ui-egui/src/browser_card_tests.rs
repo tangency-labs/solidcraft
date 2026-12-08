@@ -311,7 +311,9 @@ fn a_component_renamed_to_a_taken_name_takes_the_next_number() {
 
 #[test]
 fn folder_visibility_target_clears_when_the_user_moves_on() {
-    for action in ["body click", "selection command", "empty click", "escape", "design tab", "model edit", "tool"] {
+    for action in
+        ["body click", "selection command", "empty click", "escape", "design tab", "model edit", "tool", "save prompt escape", "save prompt cancel"]
+    {
         let mut h = Harness::new();
         h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"One"})).unwrap();
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
@@ -340,6 +342,19 @@ fn folder_visibility_target_clears_when_the_user_moves_on() {
             "tool" => {
                 h.app.start("file.save_mesh");
                 h.settle();
+            }
+            // A modal card has the keys while it is up, yet the click or Escape that answers it
+            // still ends the folder target.
+            "save prompt escape" | "save prompt cancel" => {
+                h.app.docs.closing = Some(h.app.docs.active);
+                h.frames(3);
+                if action == "save prompt escape" {
+                    h.step(&json!({"key":"Escape"})).unwrap();
+                } else {
+                    h.step(&json!({"click":{"handle":"dialog:Cancel"}})).unwrap();
+                }
+                h.frames(3);
+                assert!(h.app.docs.closing.is_none(), "{action}: the card answered Cancel");
             }
             _ => panic!("unknown test action: {action}"),
         }
@@ -2591,6 +2606,34 @@ fn link_answer(h: &mut Harness) {
 }
 
 #[test]
+fn browser_context_menu_update_links_uses_scoped_worker() {
+    let mut h = Harness::new();
+    let part = h.dir.join("worker-part.solidcraft");
+    let mut source = solidcraft_engine::Session::default();
+    source.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+    source.execute("file.save", &json!({"path": part})).unwrap();
+    let component = h.app.run("component.insert_design", json!({"path": part})).unwrap()["component"].as_u64().unwrap();
+    link_answer(&mut h);
+    source.execute("component.create", &json!({"name": "Changed part"})).unwrap();
+    source.execute("file.save", &json!({"path": part})).unwrap();
+    h.app.synthetic.push(egui::Event::WindowFocused(true));
+    link_answer(&mut h);
+    fn update(items: &[crate::ui_kit::Item]) -> Option<&crate::ui_kit::Item> {
+        items.iter().find_map(|item| if item.label == "Update Links" { Some(item) } else { update(&item.children) })
+    }
+    let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::Component { id: component });
+    let item = update(&items).expect("changed link offers Update Links");
+    let before = h.app.session.doc.clone();
+    crate::context_menu::run_item(&mut h.app, item, egui::Pos2::ZERO);
+    assert!(h.app.file_load.busy(), "the row must start a worker");
+    let request = h.app.file_load.current_request().expect("Update Links request");
+    assert_eq!(request.kind, crate::file_load::Kind::UpdateLinks);
+    assert_eq!(request.options.get("components"), Some(&json!([component])));
+    assert!(std::sync::Arc::ptr_eq(&before, &h.app.session.doc), "no synchronous update");
+    h.app.file_load.cancel();
+}
+
+#[test]
 fn browser_link_update_from_changed_row() {
     let mut h = Harness::new();
     h.app.home.open = false;
@@ -2618,6 +2661,12 @@ fn browser_link_update_from_changed_row() {
     assert!(item.enabled);
     let reply = h.call("ui.menuPick", json!({"item":"Update Links"}));
     assert_eq!(reply["ok"], true, "{reply}");
+    let began = std::time::Instant::now();
+    while !h.app.file_load.idle() {
+        assert!(began.elapsed() < std::time::Duration::from_secs(120), "Update Links went on");
+        h.frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     link_answer(&mut h);
     assert_eq!(h.app.tree.links.get(component).unwrap().state, LinkState::Linked);
     assert!(update(&crate::context_menu::items(&h.app, &target)).is_none_or(|item| !item.enabled));
