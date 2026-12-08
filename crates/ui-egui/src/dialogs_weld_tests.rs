@@ -106,9 +106,8 @@ fn weld_clicks_choose_the_type_and_the_panel_previews_its_bead() {
     let state = app.session.world_state().unwrap();
     let face = |name: &str, n: [f64; 3], p: [f64; 3]| {
         let body = &state.body(name).unwrap().body;
-        let index = (0..body.face_count())
-            .find(|&f| body.face_square_level(f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9))
-            .unwrap();
+        let index =
+            (0..body.face_count()).find(|&f| body.face_square_level(f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9)).unwrap();
         Sel::Face { body: name.into(), index, point: solidcore_record::Vec3::new(p[0], p[1], p[2]) }
     };
     let t = vec![face("Base", [0.0, 0.0, 1.0], [15.0, 0.0, 0.0]), face("Web", [1.0, 0.0, 0.0], [4.0, 0.0, 15.0])];

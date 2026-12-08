@@ -54,11 +54,21 @@ fn set_sides(state: &mut WeldPanelState, arrow: bool, other: bool) {
     state.side = usize::from(other && !arrow);
 }
 
-/// What sits on the reference line on a side: the contour over the weld's sign and its size.
-fn on_the_line(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
+/// What sits on the reference line on a side: the contour over the weld's sign and its size. The
+/// other side's own weld (`other`) has rows of its own.
+fn on_the_line(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState, other: bool) {
     let reveal = false;
-    if finished(state.weld_type) {
-        finish_choice(sink, state, "symbol_contour", "Contour");
+    let (contour, partial, sizes) = if other {
+        ("symbol_other_contour", "symbol_other_partial", "symbol_other_size")
+    } else {
+        ("symbol_contour", "symbol_partial", "symbol_size")
+    };
+    // every type's contour is offered: one the type takes none of is said in the corner
+    finish_choice(sink, state, contour, "Contour");
+    // a groove weld that does not go through is sized by its depth s on its own side (ISO
+    // 2553:2019 5.4.1, 5.4.2)
+    if state.weld_type == WeldType::Butt {
+        render(sink, [Field::toggle(partial, "Partial penetration (s)", &mut state.partial_penetration)]);
     }
     // the size the symbol carries: a fillet's throat or leg (or its two legs), a groove weld's
     // depth when it does not go through
@@ -73,7 +83,7 @@ fn on_the_line(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
         let before = (state.weld_type == WeldType::Fillet).then(|| size::equal_size(state).to_owned());
         {
             let (rows, focus) = size::size_rows(state, &letters, &leg);
-            render(sink, [Field::accessory("symbol_size", crate::tool_form::Accessory::WeldSize(SizeSection { sketch: None, rows, focus, reveal }))]);
+            render(sink, [Field::accessory(sizes, crate::tool_form::Accessory::WeldSize(SizeSection { sketch: None, rows, focus, reveal }))]);
         }
         if let Some(before) = before {
             size::follow_leg(state, &before);
@@ -84,30 +94,24 @@ fn on_the_line(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
 /// The arrow side of the reference line: whether the weld is there, and what it carries.
 pub(super) fn arrow_side(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     group_titled(host, "symbol_arrow", "Arrow side", |sink| {
-        if sided(state) {
-            let (arrow, other) = sides_on(state);
-            let mut on = arrow;
-            render(sink, [Field::toggle("symbol_on_arrow", "Weld on the arrow side", &mut on)]);
-            if on != arrow {
-                // a weld is on one side at least: taken off here it goes to the other side
-                set_sides(state, on, other || !on);
-            }
-            if !sides_on(state).0 {
-                return;
-            }
+        // offered whatever the parts are: what they cannot build is said in the corner
+        let (arrow, other) = sides_on(state);
+        let mut on = arrow;
+        render(sink, [Field::toggle("symbol_on_arrow", "Weld on the arrow side", &mut on)]);
+        if on != arrow {
+            // a weld is on one side at least: taken off here it goes to the other side
+            set_sides(state, on, other || !on);
         }
-        on_the_line(sink, state);
+        if sides_on(state).0 {
+            on_the_line(sink, state, false);
+        }
     });
 }
 
-/// The other side of the reference line. A weld on both sides is one record: the same size and
-/// contour on each, set on the arrow side.
+/// The other side of the reference line. A weld on both sides is the same weld on each, or one
+/// of its own on this side (its type, groove, contour and size: ISO 2553:2019 4.4.3, 5.4.2).
 pub(super) fn other_side(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     group_titled(host, "symbol_other", "Other side", |sink| {
-        if !sided(state) {
-            render(sink, [Field::hint("symbol_one_side", "This weld has one side: the arrow side.")]);
-            return;
-        }
         let (arrow, other) = sides_on(state);
         let mut on = other;
         render(sink, [Field::toggle("symbol_on_other", "Weld on the other side", &mut on)]);
@@ -115,12 +119,96 @@ pub(super) fn other_side(host: &mut impl ToolBody, state: &mut WeldPanelState) {
             set_sides(state, arrow || !on, on);
         }
         let (arrow, other) = sides_on(state);
-        if other && !arrow {
-            on_the_line(sink, state);
-        } else if other {
-            render(sink, [Field::hint("symbol_same", "The same size and contour as the arrow side.")]);
+        if !other {
+            return;
+        }
+        if !arrow {
+            on_the_line(sink, state, false);
+            return;
+        }
+        let mut own = state.other.is_some();
+        render(sink, [Field::toggle("symbol_other_own", "A weld of its own on this side", &mut own)]);
+        if own != state.other.is_some() {
+            // it starts as the arrow side's weld
+            state.other = own.then(|| Box::new(WeldPanelState { other: None, ..state.clone() }));
+        }
+        match state.other.as_deref_mut() {
+            Some(other) => {
+                side_shape(sink, other);
+                on_the_line(sink, other, true);
+            }
+            None => {
+                render(sink, [Field::hint("symbol_same", "The same weld, size and contour as the arrow side.")]);
+            }
         }
     });
+}
+
+/// The groove shapes by name, as [`solidcraft_engine::doc::weld::GROOVES`] lists them.
+const GROOVE_NAMES: [&str; 9] =
+    ["Square", "V", "Bevel", "U", "J", "Y (V, broad root face)", "HY (bevel, broad root face)", "X (double V)", "K (double bevel)"];
+
+/// The other side's own weld type, and a groove weld's groove shape (the arrow side's is read from
+/// the plates; this one is the symbol's).
+fn side_shape(sink: &mut FieldsSink<'_>, other: &mut WeldPanelState) {
+    let names: Vec<&str> = TYPES.iter().map(|info| tr(info.label)).collect();
+    let current = TYPES.iter().position(|info| info.weld_type == other.weld_type).unwrap_or(0);
+    let mut selected = current;
+    render(sink, [Field::choice("symbol_other_type", "Type", &mut selected, &names)]);
+    if selected != current
+        && let Some(info) = TYPES.get(selected)
+    {
+        other.pick_type(info.weld_type);
+    }
+    if other.weld_type == WeldType::Butt {
+        render(sink, [Field::choice("symbol_other_groove", "Groove", &mut other.groove, &GROOVE_NAMES)]);
+    }
+}
+
+/// What the symbol asks for that the weld type or the parts as read cannot build, in words. Each
+/// option stays offered; these are said in the editor's corner ([`notice`]).
+pub(in crate::weld_panel) fn not_built(state: &WeldPanelState) -> Vec<String> {
+    let mut said = Vec::new();
+    let name = |state: &WeldPanelState| tr(state.weld_type.info().label).to_owned();
+    let other = sides_on(state).1;
+    if other && state.weld_type == WeldType::Fillet && state.closed_run {
+        said.push("The fillet runs closed round its joint, so it has no other side: the other side is on the symbol only.".to_owned());
+    } else if other && !matches!(state.weld_type, WeldType::Fillet | WeldType::Butt | WeldType::Edge) {
+        said.push(format!("{} welds are built where they are picked, on no side: the other side is on the symbol only.", name(state)));
+    }
+    if state.all_around && state.weld_type != WeldType::Fillet {
+        said.push("All around is built on fillets only: here it is a mark on the symbol.".to_owned());
+    }
+    for side in std::iter::once(state).chain(state.other.as_deref().filter(|_| state.both_sides)) {
+        if !finished(side.weld_type) && side.face != Face::Standard {
+            said.push(format!("{} welds take no contour: the one chosen is neither built nor drawn.", name(side)));
+        }
+    }
+    said
+}
+
+/// `said` in a small yellow box in the window's top right corner, `width` wide; nothing when empty.
+pub(super) fn notice(ui: &mut Ui, said: &[String], width: f32, t: &Tokens) {
+    if said.is_empty() {
+        return;
+    }
+    let pad = t.space_4;
+    let galleys: Vec<_> = said
+        .iter()
+        .map(|line| ui.painter().layout(line.clone(), egui::FontId::proportional(t.font_small), t.form_ink, (width - 2.0 * pad).max(0.0)))
+        .collect();
+    let height = galleys.iter().map(|g| g.size().y + pad).sum::<f32>() + pad;
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    let rect = egui::Rect::from_min_max(egui::pos2((row.right() - width).max(row.left()), row.top()), row.right_bottom());
+    let painter = ui.painter();
+    painter.rect_filled(rect, t.radius_sm, t.warning.gamma_multiply(0.18));
+    painter.rect_stroke(rect, t.radius_sm, egui::Stroke::new(1.0, t.warning), egui::StrokeKind::Inside);
+    let mut y = rect.top() + pad;
+    for galley in galleys {
+        let h = galley.size().y;
+        painter.galley(egui::pos2(rect.left() + pad, y), galley, t.form_ink);
+        y += h + pad;
+    }
 }
 
 /// The reference line, drawn between the two sides: the arrow at its left end, the tail's fork at
@@ -155,13 +243,10 @@ pub(super) fn reference_line(ui: &mut Ui, state: &WeldPanelState, t: &Tokens) {
 pub(super) fn marks(host: &mut impl ToolBody, state: &mut WeldPanelState, event: &mut WeldPanelEvent) {
     group_titled(host, "symbol_marks", "Marks", |sink| {
         render(sink, [Field::toggle("symbol_field_weld", tr!("ui.weld.field"), &mut state.field_weld)]);
-        // all around is a fillet's mark: a bead round the whole joint
-        if state.weld_type == WeldType::Fillet {
-            render(sink, [Field::toggle("symbol_all_around", tr!("ui.weld.all_around"), &mut state.all_around)]);
-        } else {
-            state.all_around = false;
-        }
-        let hint = "Field weld is a mark on the symbol only. All around also builds the bead on each side of the standing part.";
+        // all around, offered on every weld: a fillet's bead is built round the whole joint, on
+        // the others it is a mark (said in the corner)
+        render(sink, [Field::toggle("symbol_all_around", tr!("ui.weld.all_around"), &mut state.all_around)]);
+        let hint = "Field weld is a mark on the symbol only. All around also builds a fillet's bead on each side of the standing part.";
         render(sink, [Field::hint("symbol_marks_hint", hint)]);
     });
     group_titled(host, "symbol_weld", "Weld", |sink| weld_type(sink, state, event));
@@ -247,23 +332,16 @@ fn tail(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
     }
     render(
         sink,
-        [Field::text("symbol_filler", "Filler", &mut state.filler, "e.g. ISO 14341-A G 3Si1"), Field::text("symbol_note", "Note", &mut state.tail_text, "")],
+        [
+            Field::text("symbol_filler", "Filler", &mut state.filler, "e.g. ISO 14341-A G 3Si1"),
+            Field::text("symbol_wps", "WPS", &mut state.wps, ""),
+            Field::text("symbol_note", "Note", &mut state.tail_text, ""),
+        ],
     );
     one_line(&mut state.filler, 128);
+    one_line(&mut state.wps, 64);
     one_line(&mut state.tail_text, 256);
-    render(
-        sink,
-        [Field::accessory(
-            "symbol_more",
-            crate::tool_form::Accessory::Disclosure { label: "Advanced: WPS, NDT note", expanded: &mut state.symbol_more_open },
-        )],
-    );
-    if state.symbol_more_open {
-        render(sink, [Field::text("symbol_wps", "WPS", &mut state.wps, ""), Field::text("symbol_ndt_note", "NDT note", &mut state.ndt_note, "")]);
-        one_line(&mut state.wps, 64);
-        one_line(&mut state.ndt_note, 256);
-    }
-    render(sink, [Field::hint("symbol_tail_hint", "The tail shows process, quality, position, filler, WPS and note, in that order. The NDT note is kept with the weld.")]);
+    render(sink, [Field::hint("symbol_tail_hint", "The tail shows process, quality, position, filler, WPS and note, in that order.")]);
 }
 
 /// The tail: its own block, on the right of the reference line.
@@ -276,7 +354,13 @@ pub(super) fn top(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     let title = format!("{} · {}", state.number, tr(state.weld_type.info().label));
     group_titled(host, "symbol", &title, |sink| {
         standard(sink, state);
-        render(sink, [Field::hint("symbol_help", "The symbol is the form: set each side of the line, the marks and the tail. It is the same record as the bead.")]);
+        render(
+            sink,
+            [Field::hint(
+                "symbol_help",
+                "The symbol is the form: set each side of the line, the marks and the tail. It is the same record as the bead.",
+            )],
+        );
     });
 }
 

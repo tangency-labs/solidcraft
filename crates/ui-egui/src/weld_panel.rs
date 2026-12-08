@@ -219,6 +219,10 @@ pub struct WeldPanelState {
     pub span_length: String,
     pub spans: bool,
     pub both_sides: bool,
+    /// With `both_sides`: the other side's own weld where it differs from the arrow side (set in
+    /// the symbol editor: its type, groove, finish and sizes are read from here, the rest is this
+    /// panel's). None: the same weld on both sides.
+    pub other: Option<Box<WeldPanelState>>,
     pub staggered: bool,
     pub ends: usize,
     pub sharp_mitre: bool,
@@ -247,8 +251,6 @@ pub struct WeldPanelState {
     pub stud_picked: bool,
     /// The Symbol section's rows are shown.
     pub symbol_open: bool,
-    /// The rare tail entries of the Symbol section (WPS, testing note) are shown.
-    pub symbol_more_open: bool,
     /// Set by a click on the pinned symbol, which only reads the panel: the next pass opens the
     /// Symbol section and gives its size box the keyboard.
     pub symbol_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -297,6 +299,7 @@ impl Default for WeldPanelState {
             span_length: "10".into(),
             spans: false,
             both_sides: false,
+            other: None,
             staggered: false,
             ends: 0,
             sharp_mitre: false,
@@ -320,7 +323,6 @@ impl Default for WeldPanelState {
             tack_mode: 0,
             stud_picked: false,
             symbol_open: false,
-            symbol_more_open: false,
             symbol_requested: std::sync::Arc::default(),
             quality: String::new(),
             position: String::new(),
@@ -572,15 +574,16 @@ pub fn show(ui: &mut Ui, state: &mut WeldPanelState, tokens: &Tokens) -> WeldPan
 
 /// Height and renderer of the welding symbol shown by the feature panel's fixed diagram slot.
 /// The weld symbol's editor, a window of its own next to the panel: open after a click on the
-/// pinned symbol, until it is closed. Gives what the user did in it.
-pub(crate) fn symbol_window(ctx: &egui::Context, state: &mut WeldPanelState) -> WeldPanelEvent {
+/// pinned symbol, until it is closed. Gives what the user did in it. `found`: what the preview
+/// found the parts cannot build, said in the editor's corner.
+pub(crate) fn symbol_window(ctx: &egui::Context, state: &mut WeldPanelState, found: &[String]) -> WeldPanelEvent {
     if state.symbol_requested.swap(false, std::sync::atomic::Ordering::Relaxed) {
         state.symbol_open = true;
     }
     if !state.symbol_open {
         return WeldPanelEvent::None;
     }
-    sections::symbol_window(ctx, state)
+    sections::symbol_window(ctx, state, found)
 }
 
 pub(crate) fn diagram_height(t: &Tokens) -> f32 {

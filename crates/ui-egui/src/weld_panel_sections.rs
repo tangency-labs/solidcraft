@@ -97,7 +97,9 @@ fn types(host: &mut impl ToolBody, state: &mut WeldPanelState, event: &mut WeldP
         // weld playground (English only): the welds a spot or a seam builds as, by name; choosing
         // one sets the process number that makes it
         let kinds: &[(&str, &str)] = match state.weld_type {
-            WeldType::Spot => &[("Resistance spot", "21"), ("Projection weld", "23"), ("Fusion lap spot (arc)", "141"), ("Fusion lap spot (beam)", "52")],
+            WeldType::Spot => {
+                &[("Resistance spot", "21"), ("Projection weld", "23"), ("Fusion lap spot (arc)", "141"), ("Fusion lap spot (beam)", "52")]
+            }
             WeldType::Seam => &[("Resistance seam", "22"), ("Fusion lap seam", "141"), ("Stake weld (beam seam over a web)", "52")],
             _ => &[],
         };
@@ -183,7 +185,9 @@ fn how_to(state: &WeldPanelState) -> &'static [&'static str] {
         WeldType::Tack if state.tack_mode == 2 => {
             &["1. Click a face or an edge at the joint of the two parts.", "2. Click the corners or sketch points where the tacks go."]
         }
-        WeldType::Tack => &["1. Click an edge or a face at the joint of the two parts.", "2. The tacks are spread along that joint. More joints: click each one."],
+        WeldType::Tack => {
+            &["1. Click an edge or a face at the joint of the two parts.", "2. The tacks are spread along that joint. More joints: click each one."]
+        }
     }
 }
 
@@ -274,10 +278,9 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
                 "Other side: the corner on the far side of the standing part. Both: one bead on each side."
             };
             render(sink, [Field::hint("side_hint", side_hint)]);
-        } else {
-            state.side = 0;
-            state.both_sides = false;
         }
+        // (elsewhere the side set in the symbol editor is kept: the editor says what the parts
+        // cannot build)
         // a fillet all around its joint: a bead on each side of the standing part; a run that
         // is closed by itself (a ring round a stud, a rod or a tube) is all around as it is
         if state.weld_type == WeldType::Fillet {
@@ -317,10 +320,7 @@ pub(super) fn side_choice(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState,
     }
     let current = if state.both_sides { 2 } else { state.side.min(1) };
     let mut selected = current;
-    render(
-        sink,
-        [Field::segments(id, label, &mut selected, &[tr!("ui.weld.arrow"), tr!("ui.weld.other"), tr!("ui.weld.both_sides")], targets)],
-    );
+    render(sink, [Field::segments(id, label, &mut selected, &[tr!("ui.weld.arrow"), tr!("ui.weld.other"), tr!("ui.weld.both_sides")], targets)]);
     if selected != current {
         state.both_sides = selected == 2;
         state.side = usize::from(selected == 1);
@@ -379,7 +379,8 @@ pub(super) fn finish_choice(sink: &mut FieldsSink<'_>, state: &mut WeldPanelStat
             _ => !*blended,
         })
         .collect();
-    let find = |state: &WeldPanelState| choices.iter().position(|(face, blended, ..)| *blended == state.blend_toes && (*blended || *face == state.face));
+    let find =
+        |state: &WeldPanelState| choices.iter().position(|(face, blended, ..)| *blended == state.blend_toes && (*blended || *face == state.face));
     let current = match find(state) {
         Some(index) => index,
         None => {
@@ -415,7 +416,10 @@ fn finish(host: &mut impl ToolBody, state: &mut WeldPanelState) {
         // the chosen finish by name under the icons, and what blended toes are
         render(sink, [Field::hint("face_chosen", tr(chosen))]);
         if state.blend_toes {
-            render(sink, [Field::hint("blend_hint", "A convex cap that runs out smoothly over the plates. Its height and its overlap are under Size.")]);
+            render(
+                sink,
+                [Field::hint("blend_hint", "A convex cap that runs out smoothly over the plates. Its height and its overlap are under Size.")],
+            );
         }
         // the root's shape under a full-penetration weld; a backing strip is a part of its
         // own, clicked as a third part (found by itself where it lies against both plates). A
@@ -451,7 +455,12 @@ fn finish(host: &mut impl ToolBody, state: &mut WeldPanelState) {
         if matches!(state.weld_type, WeldType::Fillet | WeldType::Edge) && !ring {
             render(
                 sink,
-                [Field::choice("ends", tr!("ui.weld.ends"), &mut state.ends, &[tr!("ui.weld.square"), tr!("ui.weld.tapered"), tr!("ui.weld.rounded")])],
+                [Field::choice(
+                    "ends",
+                    tr!("ui.weld.ends"),
+                    &mut state.ends,
+                    &[tr!("ui.weld.square"), tr!("ui.weld.tapered"), tr!("ui.weld.rounded")],
+                )],
             );
         }
     });
@@ -562,7 +571,9 @@ fn advanced(host: &mut impl ToolBody, state: &mut WeldPanelState) {
                 value: &mut state.size.s,
                 placeholder: "",
                 unit: tr!("ui.weld.mm"),
-                hint: Some("The throat (a) plus the depth fused past the corner, so larger than the throat. Drawn inside the parts: seen in a section."),
+                hint: Some(
+                    "The throat (a) plus the depth fused past the corner, so larger than the throat. Drawn inside the parts: seen in a section.",
+                ),
             });
         }
         rows.push(SizeRow {
@@ -595,7 +606,7 @@ fn column(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
 /// The weld symbol's editor in a window of its own, over the model, laid out as the symbol is:
 /// the marks, the two sides of the reference line, the tail, then the symbol and the section
 /// drawn large. The same record as the bead. Closed by its header's cross.
-pub(super) fn symbol_window(ctx: &egui::Context, state: &mut WeldPanelState) -> WeldPanelEvent {
+pub(super) fn symbol_window(ctx: &egui::Context, state: &mut WeldPanelState, found: &[String]) -> WeldPanelEvent {
     let t = Tokens::get();
     use crate::dialogs::tool_body::desktop_fields;
     let host = Container::floating_card(kit::Surface::Panel);
@@ -627,35 +638,40 @@ pub(super) fn symbol_window(ctx: &egui::Context, state: &mut WeldPanelState) -> 
             let height = if size.y > 0.0 { size.y.clamp(160.0, tallest) } else { (screen.height() * 0.8).max(160.0) };
             ui.set_width(size.x);
             kit::panel::header(ui, "weld", "Define weld", || close = true);
-            let body = egui::ScrollArea::vertical().id_salt("weld_symbol_body").max_height(height).auto_shrink([false, size.y <= 0.0]).show(ui, |ui| {
-                crate::tool_form::groups::stack(ui, |ui| {
-                    let between = (gap - ui.spacing().item_spacing.x).max(0.0);
-                    desktop_fields(ui, |host| symbol_form::top(host, state));
-                    // the symbol as the form: the marks at the arrow's corner, the two sides of
-                    // the reference line with the line between them, the tail at its end
-                    ui.horizontal_top(|ui| {
-                        column(ui, col, |ui| desktop_fields(ui, |host| symbol_form::marks(host, state, &mut event)));
-                        ui.add_space(between);
-                        column(ui, col, |ui| {
-                            desktop_fields(ui, |host| symbol_form::arrow_side(host, state));
-                            symbol_form::reference_line(ui, state, &t);
-                            desktop_fields(ui, |host| symbol_form::other_side(host, state));
+            // what the parts or the weld type cannot build, said in the corner: the editor hides
+            // nothing for it
+            let said: Vec<String> = symbol_form::not_built(state).into_iter().chain(found.iter().cloned()).collect();
+            symbol_form::notice(ui, &said, col, &t);
+            let body =
+                egui::ScrollArea::vertical().id_salt("weld_symbol_body").max_height(height).auto_shrink([false, size.y <= 0.0]).show(ui, |ui| {
+                    crate::tool_form::groups::stack(ui, |ui| {
+                        let between = (gap - ui.spacing().item_spacing.x).max(0.0);
+                        desktop_fields(ui, |host| symbol_form::top(host, state));
+                        // the symbol as the form: the marks at the arrow's corner, the two sides of
+                        // the reference line with the line between them, the tail at its end
+                        ui.horizontal_top(|ui| {
+                            column(ui, col, |ui| desktop_fields(ui, |host| symbol_form::marks(host, state, &mut event)));
+                            ui.add_space(between);
+                            column(ui, col, |ui| {
+                                desktop_fields(ui, |host| symbol_form::arrow_side(host, state));
+                                symbol_form::reference_line(ui, state, &t);
+                                desktop_fields(ui, |host| symbol_form::other_side(host, state));
+                            });
+                            ui.add_space(between);
+                            column(ui, col, |ui| desktop_fields(ui, |host| symbol_form::tail_block(host, state)));
                         });
-                        ui.add_space(between);
-                        column(ui, col, |ui| desktop_fields(ui, |host| symbol_form::tail_block(host, state)));
-                    });
-                    ui.add_space(t.space_12);
-                    // the symbol as it is drawn, large, and the weld's section beside it
-                    ui.horizontal_top(|ui| {
-                        let size = vec2(2.0 * col + gap, chrome::symbol_band_height(&t) * 1.6 * grown);
-                        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-                        ui.painter().rect_filled(rect, t.radius_sm, t.dialog_footer);
-                        symbol::paint(ui, rect.shrink(t.space_8), state, &t);
-                        ui.add_space(between);
-                        column(ui, col, |ui| desktop_fields(ui, |host| symbol_form::section(host, state)));
+                        ui.add_space(t.space_12);
+                        // the symbol as it is drawn, large, and the weld's section beside it
+                        ui.horizontal_top(|ui| {
+                            let size = vec2(2.0 * col + gap, chrome::symbol_band_height(&t) * 1.6 * grown);
+                            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                            ui.painter().rect_filled(rect, t.radius_sm, t.dialog_footer);
+                            symbol::paint(ui, rect.shrink(t.space_8), state, &t);
+                            ui.add_space(between);
+                            column(ui, col, |ui| desktop_fields(ui, |host| symbol_form::section(host, state)));
+                        });
                     });
                 });
-            });
             // the corner to drag the window larger or smaller by
             let side = t.space_16;
             let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), side), Sense::hover());

@@ -65,7 +65,13 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
         None
     };
     let kept = |text: &str| (!text.trim().is_empty()).then(|| text.trim().to_owned());
+    // the other side's own weld, its symbol and sizes its own
+    let other_side = match state.other.as_deref().filter(|_| state.both_sides) {
+        Some(other) => Some(solidcraft_engine::doc::weld::WeldOtherSide::of(&settings(other, sized)?)),
+        None => None,
+    };
     Ok(WeldSettings {
+        other_side,
         weld_type: typ.into(),
         size,
         size_by_leg: state.size_by_leg,
@@ -161,9 +167,10 @@ pub(super) fn drawing(ui: &Ui, record: &weld::Weld, state: &WeldPanelState, t: &
 fn drawing_at(ui: &Ui, record: &weld::Weld, state: &WeldPanelState, t: &Tokens, h: f64) -> weld::Result<weld::Drawing> {
     let width = (h / 9.0).max(1.25).min(h / 4.0);
     let convention = convention(state);
-    let mut drawing = for_convention(record, convention).draw(convention, weld::Style { height_mm: h, width_mm: width }, format_number, |text, height| {
-        f64::from(ui.painter().layout_no_wrap(text.into(), FontId::proportional(height as f32), t.form_ink).size().x)
-    })?;
+    let mut drawing =
+        for_convention(record, convention).draw(convention, weld::Style { height_mm: h, width_mm: width }, format_number, |text, height| {
+            f64::from(ui.painter().layout_no_wrap(text.into(), FontId::proportional(height as f32), t.form_ink).size().x)
+        })?;
     add_arrow(&mut drawing, h, width);
     Ok(drawing)
 }

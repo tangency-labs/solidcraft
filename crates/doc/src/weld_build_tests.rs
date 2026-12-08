@@ -9,7 +9,7 @@ use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
 use solidcraft_kernel::{Body, BoolOp};
 
 use super::{WeldBuildRefusal, WeldNotice, build_weld};
-use crate::weld::{WeldPick, WeldRecord, WeldSettings, WeldSpans};
+use crate::weld::{WeldOtherSide, WeldPick, WeldRecord, WeldSettings, WeldSpans};
 use crate::weld_motion_tests::{UP, at, block, dir, face_at, moved_read_back, same_moved, same_moved_within, sheet, sheets, vee_plates};
 
 /// A face pick: the face `index` of part `body`, picked at `p`.
@@ -348,6 +348,38 @@ fn a_fillet_along_a_rod_lying_on_a_plate_builds_on_either_side_on_both_and_all_a
     // both sides, and all around: one bead on each side
     assert_eq!(beads(&|s| s.both_sides = true).len(), 2);
     assert_eq!(beads(&|s| s.all_around = true).len(), 2);
+    // both sides, each its own size (ISO 2553:2019 5.5.1): a leg of 5 here, of 3 on the far side
+    let other = |s: &mut WeldSettings, weld_type: &str, size: (&str, f64)| {
+        s.both_sides = true;
+        s.other_side =
+            Some(WeldOtherSide { weld_type: weld_type.into(), size: [(size.0.into(), size.1)].into_iter().collect(), ..WeldOtherSide::of(s) });
+    };
+    let apart = beads(&|s| other(s, "fillet", ("z", 3.0)));
+    assert_eq!(apart.len(), 2);
+    let (near, far) = (apart[0].exact_bounds().unwrap(), apart[1].exact_bounds().unwrap());
+    assert!((near.max.y - 5.0).abs() < 1e-6 && (far.min.y + 3.0).abs() < 1e-6, "{near:?} {far:?}");
+    // an other side these parts cannot take (a plug weld, with no hole): the arrow side is built
+    // and the user is told why
+    let line = vec![pick_by_ray("rod", &rod, [0.0, 100.0, 5.0], [0.0, -1.0, 0.0]), face("plate", face_at(&plate, UP, p), p)];
+    let s = saved("fillet", &[("z", 5.0)], vec![("line", line)], |s| {
+        s.face = "flat".into();
+        other(s, "plug", ("h", 2.0));
+    });
+    let got = build_weld(&s, &parts).unwrap();
+    assert_eq!(got.bodies.len(), 1);
+    assert!(got.notices.iter().any(|n| matches!(n, WeldNotice::OtherSideNotBuilt { .. })), "{:?}", got.notices);
+    // the symbol carries each side's own weld and size
+    use solidcraft_feature_weld::symbol_drawing::{Kind, Size};
+    let mut s = WeldSettings { size_by_leg: true, size: [("z".into(), 5.0)].into_iter().collect(), ..WeldSettings::default() };
+    other(&mut s, "fillet", ("z", 3.0));
+    let symbol = s.symbol().unwrap();
+    let size = |side: Option<&solidcraft_feature_weld::symbol_drawing::WeldSide>| side.and_then(|side| side.size);
+    assert_eq!((size(symbol.arrow_side.as_ref()), size(symbol.other_side.as_ref())), (Some(Size::Leg(5.0)), Some(Size::Leg(3.0))));
+    s.groove = "bevel".into();
+    other(&mut s, "butt", ("h", 1.0));
+    let symbol = s.symbol().unwrap();
+    let kind = |side: Option<&solidcraft_feature_weld::symbol_drawing::WeldSide>| side.map(|side| side.kind);
+    assert_eq!((kind(symbol.arrow_side.as_ref()), kind(symbol.other_side.as_ref())), (Some(Kind::Fillet), Some(Kind::SingleBevelButt)));
 }
 
 #[test]
@@ -381,10 +413,8 @@ fn a_fillet_at_a_sheet_s_end_on_a_curved_sheet_is_made_with_the_sheet_s_thicknes
     let lower = tube(100.0, 102.0);
     let upper = solidcraft_kernel::boolean(&tube(102.0, 104.0), &block([-30.0, 10.0, -200.0], [30.0, 200.0, 200.0]), BoolOp::Cut).unwrap().unwrap();
     let parts = [("lower", &lower), ("upper", &upper)];
-    let line = vec![
-        pick_by_ray("upper", &upper, [0.0, 50.0, 102.7], [0.0, -1.0, 0.0]),
-        pick_by_ray("lower", &lower, [0.0, 20.0, 300.0], [0.0, 0.0, -1.0]),
-    ];
+    let line =
+        vec![pick_by_ray("upper", &upper, [0.0, 50.0, 102.7], [0.0, -1.0, 0.0]), pick_by_ray("lower", &lower, [0.0, 20.0, 300.0], [0.0, 0.0, -1.0])];
     // a throat of 3 asks for legs longer than the sheet is thick
     let s = saved("fillet", &[("a", 3.0)], vec![("line", line)], |s| s.face = "flat".into());
     let weld = build_weld(&s, &parts).unwrap();
@@ -522,7 +552,8 @@ fn plate_as_read(name: &str, body: &Body, other: &Body) -> String {
     let mut out = format!("  {name}:");
     let adjacency = body.edge_faces_and_points();
     for f in 0..body.face_count() {
-        let pts: Vec<[f64; 3]> = adjacency.iter().filter(|(fs, _)| fs.iter().any(|&g| g as usize == f)).flat_map(|(_, p)| p.iter().map(|v| [v.x, v.y, v.z])).collect();
+        let pts: Vec<[f64; 3]> =
+            adjacency.iter().filter(|(fs, _)| fs.iter().any(|&g| g as usize == f)).flat_map(|(_, p)| p.iter().map(|v| [v.x, v.y, v.z])).collect();
         let k = pts.len().max(1) as f64;
         let m = pts.iter().fold([0.0; 3], |s, p| [s[0] + p[0] / k, s[1] + p[1] / k, s[2] + p[2] / k]);
         let at = super::on_face(body, f, m, 60.0);
@@ -886,7 +917,8 @@ fn weld_timing_probe() {
         cases.push(("fillet T, two parts, one click on the web's foot edge, a3", s, vec![("web", web), ("base", base)]));
     }
     cases.extend(risky("fillet in one part's inside corner, 40 mm, a3", &|| {
-        let one = solidcraft_kernel::union_all(&[&block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]), &block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0])]).unwrap();
+        let one =
+            solidcraft_kernel::union_all(&[&block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]), &block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0])]).unwrap();
         let edge = WeldPick { point: None, edge: Some([4.0, 0.0, 8.0]), face: None, body: Some("part".into()), index: Some(0) };
         let s = saved("fillet", &[("a", 3.0)], vec![("line", vec![edge])], |_| ());
         (s, vec![("part", one)])
