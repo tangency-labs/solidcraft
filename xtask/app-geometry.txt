@@ -2441,9 +2441,9 @@ crates/ui-egui/src/drawing_sheet_page.rs:offscreen_arrow normalized=1
 crates/ui-egui/src/drawing_sheet_page.rs:show components=2
 crates/ui-egui/src/drawing_sheet_page.rs:tile_mesh components=4
 crates/ui-egui/src/drawing_workspace/detail.rs:outline components=1
-crates/ui-egui/src/drawing_workspace/dimension.rs:at_scale components=1
 crates/ui-egui/src/drawing_workspace/dimension.rs:kind_for normalized=1
 crates/ui-egui/src/drawing_workspace/dimension.rs:smaller_angle atan2=1,dot=5,normalized=3
+crates/ui-egui/src/drawing_workspace/edge_pick.rs:at_scale components=1
 crates/ui-egui/src/drawing_workspace/edge_pick.rs:shape_of cross=1,dot=1,normalized=1
 crates/ui-egui/src/drawing_workspace/gdt.rs:paint_layout components=2
 crates/ui-egui/src/drawing_workspace/gdt.rs:preview components=1

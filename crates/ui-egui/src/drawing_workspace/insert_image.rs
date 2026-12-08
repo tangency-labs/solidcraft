@@ -8,6 +8,7 @@ use solidcraft_engine::doc::{
     drawing::image::{ImageFile, MAX_IMAGE_BYTES},
     ids,
 };
+use solidcraft_engine::geom::Aabb2;
 use solidcraft_kernel::api::record::Vec2;
 use solidcraft_theme::Tokens;
 
@@ -86,12 +87,6 @@ fn frame(app: &SolveApp, sheet: u64, pixels: [u32; 2], point: Vec2) -> Option<[f
     let dpi = Some(record.dpi).filter(|dpi| dpi.is_finite() && *dpi > 0.0)?;
     let natural = Vec2::new(f64::from(pixels[0]), f64::from(pixels[1])) * (25.4 / dpi);
     let paper = record.sheet.size_mm().ok()?;
-    let fit = (FIT * paper.x / natural.x).min(FIT * paper.y / natural.y).min(1.0);
-    let half = natural * (fit * 0.5);
-    (half.x > 0.0 && half.y > 0.0 && half.x.is_finite() && half.y.is_finite()).then_some([
-        point.x - half.x,
-        point.y - half.y,
-        point.x + half.x,
-        point.y + half.y,
-    ])
+    let b = Aabb2::centred_within(point, natural, paper * FIT)?;
+    Some([b.min.x, b.min.y, b.max.x, b.max.y])
 }
