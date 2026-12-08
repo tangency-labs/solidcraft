@@ -9055,7 +9055,7 @@ fn linked_radius(c: &solidcraft_sketch::Curve) -> Option<f64> {
     }
 }
 
-enum CopyMaterialSources<'a> {
+pub(crate) enum CopyMaterialSources<'a> {
     None,
     Single(&'a str),
     Unanimous(&'a [BodyName]),
@@ -9089,13 +9089,13 @@ impl<'a> BodyCreators<'a> {
     /// is seen at, so a name maps to the last active feature that holds it and to its first
     /// slot in that feature: what the search, which stops at that feature and at that slot,
     /// returns. Names are compared exactly, as the search compares them.
-    fn find(&self, body: &str) -> Option<(&'a Feature, usize)> {
+    pub(crate) fn find(&self, body: &str) -> Option<(&'a Feature, usize)> {
         let features = self.features;
         let Some(index) = &self.index else {
             return features.iter().rev().filter(|f| !f.suppressed).find_map(|f| {
                 let slot = f.body_names.iter().position(|n| {
                     #[cfg(test)]
-                    copy_lineage_tests::count(|c| c.compared += 1);
+                    crate::tests::copy_lineage::count(|c| c.compared += 1);
                     n == body
                 })?;
                 Some((f, slot))
@@ -9103,12 +9103,12 @@ impl<'a> BodyCreators<'a> {
         };
         let index = index.get_or_init(|| {
             #[cfg(test)]
-            copy_lineage_tests::count(|c| c.indexes += 1);
+            crate::tests::copy_lineage::count(|c| c.indexes += 1);
             let mut map = std::collections::HashMap::new();
             for f in features.iter().rev().filter(|f| !f.suppressed) {
                 for (slot, name) in f.body_names.iter().enumerate() {
                     #[cfg(test)]
-                    copy_lineage_tests::count(|c| c.indexed += 1);
+                    crate::tests::copy_lineage::count(|c| c.indexed += 1);
                     map.entry(name.as_str()).or_insert((f, slot));
                 }
             }
@@ -9123,7 +9123,7 @@ impl<'a> BodyCreators<'a> {
     /// A multi-seed `Pattern` with `join: true` (or `Mirror` with `combine: true`) splits
     /// disconnected `lumps()` without a fixed per-seed slot layout in `body_names`; unmerged
     /// lumps resolve unanimously when every seed carries the same material.
-    fn copy_material_sources(&self, body: &str) -> CopyMaterialSources<'a> {
+    pub(crate) fn copy_material_sources(&self, body: &str) -> CopyMaterialSources<'a> {
         if body.is_empty() {
             return CopyMaterialSources::None;
         }
@@ -9162,10 +9162,6 @@ impl<'a> BodyCreators<'a> {
         sources.unwrap_or(CopyMaterialSources::None)
     }
 }
-
-#[cfg(test)]
-#[path = "copy_lineage_tests.rs"]
-mod copy_lineage_tests;
 
 /// The built-in material library: (name, density), and each material's colour.
 #[path = "../embedded/assets/materials/library.rs"]
