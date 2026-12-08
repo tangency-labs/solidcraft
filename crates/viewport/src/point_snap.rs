@@ -5,9 +5,8 @@
 //! model. A moving point with an axis also slides onto a fixed point's parallel axis, a weaker
 //! pull that wins only where no point is near. Which points take part is the caller's choice.
 
+use cad_geom::vector::{distance_along, dot, unit, unit_ortho_vectors};
 use cad_values::Vec3;
-
-use crate::vec::Vec3Ops as _;
 
 /// A point taking part in a snap, in world coordinates: whether it snaps as a point, and its
 /// axis when it snaps onto (or takes) a parallel axis (a hole's or a pin's centre).
@@ -43,8 +42,9 @@ pub fn snap_points(
     reach: f32,
     to_screen: impl Fn(Vec3) -> Option<(f32, f32)>,
 ) -> Option<SnapFound> {
-    let view = view.normalized()?;
-    let side = perpendicular(view);
+    let view = unit(view.into())?;
+    // A unit step square to the view, to measure screen units per model unit.
+    let side: Vec3 = unit_ortho_vectors(view, None).ok()?[1].into();
     let dist = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).hypot(a.1 - b.1);
     // The fixed points on screen, by x, so each moving point looks only at those in reach.
     let mut shown: Vec<((f32, f32), usize)> =
@@ -61,7 +61,7 @@ pub fn snap_points(
         let Some(screen) = to_screen(moved) else { continue };
         // Screen units per model unit at the moving point, to weigh depth against the screen.
         let Some(scale) = to_screen(moved + side).map(|s| dist(s, screen)) else { continue };
-        let depth = |q: Vec3| ((q - moved).dot(view).abs() as f32) * scale;
+        let depth = |q: Vec3| (distance_along(q.into(), moved.into(), view).abs() as f32) * scale;
         if m.point {
             let from = shown.partition_point(|(p, _)| p.0 < screen.0 - reach);
             for (p, j) in shown[from..].iter().take_while(|(p, _)| p.0 <= screen.0 + reach) {
@@ -73,22 +73,16 @@ pub fn snap_points(
                 }
             }
         }
-        let Some(axis) = m.axis.and_then(|a| a.normalized()) else { continue };
+        let Some(axis) = m.axis.and_then(|a| unit(a.into())) else { continue };
         for (j, f) in fixed.iter().enumerate() {
-            let Some(other) = f.axis.and_then(|b| b.normalized()).filter(|b| b.dot(axis).abs() >= 1.0 - PARALLEL) else { continue };
-            let on = f.at + other * (moved - f.at).dot(other);
+            let Some(other) = f.axis.and_then(|b| unit(b.into())).filter(|b| dot(*b, axis).abs() >= 1.0 - PARALLEL) else { continue };
+            let on = f.at + Vec3::from(other) * distance_along(moved.into(), f.at.into(), other);
             let Some(d) = to_screen(on).map(|p| dist(p, screen)).filter(|d| *d <= reach) else { continue };
             // An axis is a weaker pull than a point: it only wins where no point is near.
             keep(d + depth(on) + reach, SnapFound { delta: on - m.at, at: on, from: i, to: j, on_axis: true });
         }
     }
     best.map(|(_, found)| found)
-}
-
-/// A unit vector square to the unit vector `v`.
-fn perpendicular(v: Vec3) -> Vec3 {
-    let other = if v.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) };
-    v.cross(other).normalized().unwrap_or(other)
 }
 
 #[cfg(test)]
