@@ -1787,7 +1787,6 @@ fn cached_trim_endpoint(
 /// first-order bound is above `enough`, the bound the caller needs, and taken only where it
 /// is at most `enough`: a piece then closes where it would have been cut, with a bound the
 /// caller accepts as it is, and every other piece is bounded as before.
-#[cfg(test)]
 fn piece_reparametrised(
     sides: &Sides<'_>,
     s: &NetSurface,
