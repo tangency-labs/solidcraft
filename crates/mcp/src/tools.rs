@@ -59,10 +59,11 @@ fn expect_schema() -> Value {
 }
 
 /// The tools `solidcraft-cli mcp` lists by default ([`Options::core_tools`]): the command search
-/// and call pair, which reach every command, and the session tools an agent uses on most calls.
-/// The others still answer when called by name, and `--all-tools` lists them.
+/// and call pair, which reach every command, and the session tools an agent uses on most calls,
+/// `screenshot` among them: an agent asked for a picture of the design must see this server's own
+/// tool, or it reaches for another server's. The others still answer when called by name, and `--all-tools` lists them.
 pub const CORE_TOOLS: &[&str] =
-    &["find_commands", "call_command", "batch", "inspect_design", "measure", "body_topology", "pending", "skill_reference"];
+    &["find_commands", "call_command", "batch", "inspect_design", "measure", "body_topology", "screenshot", "pending", "skill_reference"];
 
 /// External-client tools for driving the desktop app's built-in per-tab Assistant.
 /// Unlike CAD commands, these are not in the engine command registry (so `find_commands`
@@ -347,7 +348,9 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
         tool(
             "screenshot",
             "Look at the design",
-            "Render the design and return it as a PNG image. Headless: a render of the model, fitted to the view, drawn on a GPU \
+            "A picture of the SolidCraft design: renders it and returns the PNG in the reply as an image, to look at or show \
+             the user. Call it with no arguments whenever an image, render, preview or screenshot of the part is wanted; it needs \
+             no window. Headless: the whole model fitted to a 960 x 600 picture from the iso view, drawn on a GPU \
              with the viewport's pipelines (a software GPU driver where there is no GPU), or by the CPU rasterizer, without \
              analysis colours, where no GPU driver can draw it or SOLIDCRAFT_GPU=cpu. \
              Connected to the app: a screenshot of the window (source \"window\", the default) or a render of the model \
