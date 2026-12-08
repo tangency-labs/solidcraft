@@ -975,12 +975,14 @@ fn check_font_path(path: &str, dirs: Vec<std::path::PathBuf>) -> Result<()> {
     }
 }
 
-/// The installed-font folders an agent may read fonts in. Only whole paths count: a folder
-/// built from an empty `HOME` would name a folder under the current one. The folders named by
-/// environment variables and the font files fontconfig or the registry list one by one are not
-/// granted, so the grant never names a network share or a settings file.
+/// The installed-font folders an agent may read fonts in. Only whole local paths count: a folder
+/// built from an empty `HOME` would name a folder under the current one, and a redirected
+/// `%LOCALAPPDATA%` can name a network share. The folders named by environment variables and the
+/// font files fontconfig or the registry list one by one are not granted, so the grant never
+/// names a settings file.
 fn font_folders() -> Vec<std::path::PathBuf> {
-    solidcraft_doc::sketch::installed_font_folders().into_iter().filter(|dir| dir.is_absolute()).collect()
+    let local = |dir: &std::path::PathBuf| dir.is_absolute() && remote(&dir.to_string_lossy()).is_none();
+    solidcraft_doc::sketch::installed_font_folders().into_iter().filter(local).collect()
 }
 
 /// The checks the layers below ask before reading a file a design names (sketch text's font
