@@ -673,6 +673,35 @@ mod tests {
         }
     }
 
+    /// A tube's outer top rim rounded with a curvature-continuous (G2) fillet: the round meets
+    /// the top face and the outer wall with one curvature across (none), so both joins are G2,
+    /// but there the round's surface ends on the part's own faces: they are not pieces of one
+    /// surface, and are drawn as a plain round's are.
+    #[test]
+    fn a_g2_rounds_boundaries_on_a_tube_are_drawn() {
+        let region = Region2 { outer: Loop2::circle(Vec2::ZERO, 10.), holes: vec![Loop2::circle(Vec2::ZERO, 7.).reversed()] };
+        let tube = crate::extrude(&Plane::XY, &[region], 0., 12.).unwrap().remove(0);
+        let rim = [Vec3::new(10., 0., 12.)];
+        for (name, rounded) in [("g2", crate::fillet_g2(&tube, &rim, 1.5).unwrap()), ("round", crate::fillet(&tube, &rim, 1.5).unwrap())] {
+            let mesh = rounded.mesh(&crate::MeshTolerance::chord(0.02)).unwrap();
+            let rec = crate::native::brep_record(&rounded).unwrap();
+            let round: Vec<u32> = (0..rec.faces.len() as u32)
+                .filter(|f| !matches!(rec.faces[*f as usize].surface, Surface::Plane { .. } | Surface::PlaneThrough { .. } | Surface::Cylinder { .. }))
+                .collect();
+            assert!(!round.is_empty(), "{name}: the round's face");
+            let boundaries: Vec<usize> = (0..mesh.edges.len())
+                .filter(|e| {
+                    let fs = &mesh.edge_faces[*e];
+                    fs.len() == 2 && fs.iter().any(|f| round.contains(f)) && fs.iter().any(|f| !round.contains(f))
+                })
+                .collect();
+            assert!(boundaries.len() >= 2, "{name}: the round ends on the top face and on the outer wall: {boundaries:?}");
+            for e in boundaries {
+                assert!(mesh.shaded_edge_visible(e) && mesh.edge_pickable(e), "{name}: boundary {e} is drawn (smooth: {:?})", mesh.smooth_edges.get(e));
+            }
+        }
+    }
+
     #[test]
     fn a_degenerate_normal_says_nothing() {
         let face = FaceEval {

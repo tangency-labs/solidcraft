@@ -23044,6 +23044,53 @@ mod tests {
         }
     }
 
+    /// A threaded fitting (a tube with a modelled thread) with a curvature-continuous (G2) round
+    /// on its outer top rim: the round's boundaries on the top face and on the outer wall are G2
+    /// joins, and the shaded view draws them as it draws a plain round's; a click on the wall
+    /// boundary, with the thread's edges just below it, takes that boundary.
+    #[test]
+    fn a_g2_rounds_boundaries_above_a_thread_are_drawn_and_picked() {
+        let mut s = solidcraft_engine::Session::default();
+        s.execute("solid.cylinder", &json!({"diameter": 20, "height": 12, "base": [0, 0, 0], "body_name": "Fitting"})).unwrap();
+        s.execute("solid.cylinder", &json!({"diameter": 14, "height": 14, "base": [0, 0, -1], "operation": "cut", "targets": ["Fitting"]})).unwrap();
+        s.execute("solid.thread", &json!({"face": [10, 0, 6], "designation": "M20", "length": 8, "from": [10, 0, 0], "modeled": true})).unwrap();
+        s.execute("solid.fillet", &json!({"edges": [[10, 0, 12]], "radius": 1.5, "type": "g2"})).unwrap();
+        let mut app = SolveApp::new(s, crate::Services::default());
+        let st = app.session.world_state().unwrap();
+        let body = st.bodies.first().unwrap();
+        let mesh = body.mesh();
+        let r = |p: &Vec3| p.x.hypot(p.y);
+        // Whole circles (or arcs of one) at one height and one radius, above the thread, outside
+        // the bore: the round's boundary on the top face and on the outer wall.
+        let boundaries: Vec<usize> = (0..mesh.edges.len())
+            .filter(|&i| {
+                let line = &mesh.edges[i];
+                let (Some(a), true) = (line.first(), line.len() > 3) else { return false };
+                a.z > 9. && r(a) > 7.5 && line.iter().all(|p| (p.z - a.z).abs() < 1e-4 && (r(p) - r(a)).abs() < 1e-3)
+            })
+            .collect();
+        let on_top = boundaries.iter().filter(|&&i| (mesh.edges[i][0].z - 12.).abs() < 1e-4 && r(&mesh.edges[i][0]) < 9.99).count();
+        let on_wall = boundaries.iter().filter(|&&i| (r(&mesh.edges[i][0]) - 10.).abs() < 1e-3 && mesh.edges[i][0].z < 11.99).count();
+        assert!(on_top > 0 && on_wall > 0, "{boundaries:?}");
+        for &i in &boundaries {
+            assert!(mesh.shaded_edge_visible(i), "boundary {i} at z {} r {} is drawn", mesh.edges[i][0].z, r(&mesh.edges[i][0]));
+        }
+        let (wall, front) = boundaries
+            .iter()
+            .filter(|&&i| (r(&mesh.edges[i][0]) - 10.).abs() < 1e-3)
+            .flat_map(|&i| mesh.edges[i].iter().map(move |p| (i, *p)))
+            .max_by(|a, b| a.1.x.total_cmp(&b.1.x))
+            .unwrap();
+        app.cam = app.cam.looking_from(Vec3::new(30., 0., 12.));
+        app.cam.target = Vec3::new(0., 0., 8.);
+        app.cam.distance = 60.;
+        app.ui.perspective = false;
+        let proj = projection(&app, Rect::from_min_size(pos2(0., 0.), vec2(800., 600.)));
+        let hits = pick(&app, &proj, proj.to_screen(front).unwrap());
+        let first_edge = hits.iter().find_map(|hit| if let Hit::Edge { index, .. } = hit { Some(*index) } else { None });
+        assert_eq!(first_edge, Some(wall), "{hits:?}");
+    }
+
     #[test]
     fn circular_items_measure_as_whole_rims_and_surfaces() {
         let mut app = arcs_cylinder_app();
