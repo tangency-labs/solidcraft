@@ -210,18 +210,18 @@ pub(crate) fn palette(app: &mut SolveApp, ui: &mut Ui) {
         }
         None => {}
     }
-    let mut on_faces = app.ink_on_faces;
+    let mut on_faces = app.preferences.brush_draw_on_faces;
     let response =
         crate::ui_kit::checkbox(ui, tr!("sketch.brush_3d.on_faces"), &mut on_faces).backing_on_hover_text(tr!("sketch.brush_3d.on_faces_help"));
     crate::panel_runtime::register_content_focus(ui.ctx(), &response);
     crate::scenario::publish_handle("brush_3d:on_faces", response.rect.center());
     if response.changed() {
-        app.ink_on_faces = on_faces;
+        app.preferences.brush_draw_on_faces = on_faces;
     }
     // Follow curvature refines Draw on faces, so it is available only while that is on.
-    let mut follow = app.ink_follow_curvature;
+    let mut follow = app.preferences.brush_follow_curvature;
     let response = ui
-        .add_enabled_ui(app.ink_on_faces, |ui| {
+        .add_enabled_ui(app.preferences.brush_draw_on_faces, |ui| {
             crate::ui_kit::checkbox(ui, tr!("sketch.brush_3d.follow_curvature"), &mut follow)
                 .backing_on_hover_text(tr!("sketch.brush_3d.follow_curvature_help"))
         })
@@ -229,7 +229,7 @@ pub(crate) fn palette(app: &mut SolveApp, ui: &mut Ui) {
     crate::panel_runtime::register_content_focus(ui.ctx(), &response);
     crate::scenario::publish_handle("brush_3d:follow_curvature", response.rect.center());
     if response.changed() {
-        app.ink_follow_curvature = follow;
+        app.preferences.brush_follow_curvature = follow;
     }
 }
 
@@ -407,8 +407,8 @@ pub(crate) fn input(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, inside: bool
     }
     let diameter = app.ink_diameter;
     let color = app.ink_color;
-    let on_faces = app.ink_on_faces;
-    let follow = on_faces && app.ink_follow_curvature;
+    let on_faces = app.preferences.brush_draw_on_faces;
+    let follow = on_faces && app.preferences.brush_follow_curvature;
     if tool.brush.mode == Mode::PickColor {
         if let Some((color, diameter)) = sample_style(app, ui, proj, inside) {
             app.ink_color = Some(color);
@@ -1431,13 +1431,34 @@ mod tests {
     fn draw_on_faces_off_keeps_strokes_on_the_sheet_facing_the_view() {
         let mut h = Harness::new();
         let proj = box_view(&mut h);
-        h.app.ink_on_faces = false;
+        h.app.preferences.brush_draw_on_faces = false;
         h.app.start(COMMAND);
         let start = proj.to_screen(Vec3::new(4.0, 10.0, 10.0)).unwrap();
         assert!(matches!(depth_hover(&mut h.app, &proj, Some(start), &h.ctx), Some(Hit::Face { .. })));
         let fit = stroke_across_top(&mut h, &proj, 4.0, 16.0);
         assert!((fit[0].z - 10.0).abs() < 1e-4, "{fit:?}");
         assert!((fit[fit.len() - 1].z - 10.0).abs() > 0.1, "the sheet faces the view, not the face: {fit:?}");
+    }
+
+    /// Draw on faces and Follow curvature are modes of the brush kept for the next time, across
+    /// restarts too, as saved preferences that no Preferences page shows.
+    #[test]
+    fn draw_on_faces_and_follow_curvature_are_kept_for_the_next_time() {
+        let defaults = crate::prefs::Prefs::default();
+        assert!(defaults.brush_draw_on_faces, "a stroke that starts on a face lies on it by default");
+        assert!(!defaults.brush_follow_curvature, "Follow curvature is off by default");
+        let mut h = Harness::new();
+        box_view(&mut h);
+        h.app.start(COMMAND);
+        h.settle();
+        let at = crate::scenario::handle_at("brush_3d:follow_curvature").expect("the panel shows Follow curvature");
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        assert!(h.app.preferences.brush_follow_curvature, "the panel's checkbox sets the kept value");
+        let at = crate::scenario::handle_at("brush_3d:on_faces").expect("the panel shows Draw on faces");
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        assert!(!h.app.preferences.brush_draw_on_faces, "the panel's checkbox sets the kept value");
+        h.call("ui.prefs", json!({"brush_draw_on_faces": true, "brush_follow_curvature": false}));
+        assert!(h.app.preferences.brush_draw_on_faces && !h.app.preferences.brush_follow_curvature, "set through the control channel");
     }
 
     #[test]
@@ -1487,7 +1508,7 @@ mod tests {
     fn a_stroke_on_a_curved_face_follows_the_curve() {
         let mut h = Harness::new();
         let (proj, facing) = cylinder_view(&mut h);
-        h.app.ink_follow_curvature = true;
+        h.app.preferences.brush_follow_curvature = true;
         h.app.start(COMMAND);
         let side = |angle: f64, z: f64| Vec3::new(10.0 * angle.cos(), 10.0 * angle.sin(), z);
         let path: Vec<_> = (0..=12).map(|i| side(facing - 0.6 + 0.1 * f64::from(i), 10.0 + 4.0 * (f64::from(i) * 0.5).sin())).collect();
@@ -1503,7 +1524,7 @@ mod tests {
     fn stroke_over_the_rim(follow: bool) -> Vec<Vec3> {
         let mut h = Harness::new();
         let (proj, facing) = cylinder_view(&mut h);
-        h.app.ink_follow_curvature = follow;
+        h.app.preferences.brush_follow_curvature = follow;
         h.app.start(COMMAND);
         let (c, s) = (facing.cos(), facing.sin());
         let mut path: Vec<_> = (0..=8).map(|i| Vec3::new(c * f64::from(i), s * f64::from(i), 20.0)).collect();

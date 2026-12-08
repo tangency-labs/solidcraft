@@ -976,11 +976,6 @@ pub struct SolveApp {
     pub tool: Option<tools::Tool>,
     pub(crate) ink_color: Option<[u8; 3]>,
     pub(crate) ink_diameter: f64,
-    /// 3D Brush strokes that start on a face lie on that face (the brush's Draw on faces option).
-    pub(crate) ink_on_faces: bool,
-    /// With Draw on faces on, a 3D Brush stroke follows the model under the pointer, over curved
-    /// faces and from face to face, instead of keeping to the face it starts on (Follow curvature).
-    pub(crate) ink_follow_curvature: bool,
     pub(crate) ink_sketches: std::collections::BTreeMap<u64, u64>,
     pub dialog: Option<dialogs::Dialog>,
     /// The joint dialogs' picked and hovered snaps ([`dialogs_assembly::picked_snap`]).
@@ -1489,8 +1484,6 @@ impl SolveApp {
             tool: None,
             ink_color: None,
             ink_diameter: solidcraft_engine::sketch::DEFAULT_INK_DIAMETER,
-            ink_on_faces: true,
-            ink_follow_curvature: false,
             ink_sketches: Default::default(),
             dialog: None,
             snaps: Default::default(),

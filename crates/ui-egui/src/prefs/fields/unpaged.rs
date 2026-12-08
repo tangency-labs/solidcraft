@@ -29,6 +29,15 @@ macro_rules! unpaged_preferences {
             /// The local appearance library the Appearance panel loads whenever it opens (#20361); empty:
             /// none, the panel opens with no library, as it always has. Set by the panel's own checkbox.
             appearance_library: String = String::new();
+            /// A 3D Brush stroke that starts on a face lies on that face, half the brush width off it
+            /// (the brush panel's Draw on faces). A mode of the 3D Brush, set in its panel while it runs
+            /// and kept for the next time, across restarts too; no Preferences page shows or resets it.
+            /// Off: every stroke lies on a sheet that faces the view, as before.
+            brush_draw_on_faces: bool = true;
+            /// With `brush_draw_on_faces`, a 3D Brush stroke follows the model under the pointer, over
+            /// curved faces and from face to face (the brush panel's Follow curvature), and is kept for
+            /// the next time like Draw on faces. Off (the default): a stroke keeps to the face it starts on.
+            brush_follow_curvature: bool = false;
             /// The programs the user added to the slicer list, newest first.
             custom_slicers: Vec<String> = Vec::new();
             /// Imported theme files (`theme_files`), kept here so they also work in the browser.
