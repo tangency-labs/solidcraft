@@ -76,7 +76,7 @@ Don't mix `items` with the older single-set keys `sketch`, `selection`, `axis1`,
 | `module_block` | The id of a block in `module_blocks`. |
 | `planets`, `carrier` | Planetary: number of planets (Auto: as many as fit, at most 3) and whether a carrier is made (default true). |
 | `diameter` | Shaft: its diameter (mm; Auto: half the smallest root diameter of the gears it carries). |
-| `rim`, `starts`, `throated`, `bevel_style`, `spiral_angle`, `back_height`, `keyway` | Type-specific settings. They are read and checked, but in this build the drivetrain planner doesn't apply them yet (see [UI_TEXT_GAPS.md](UI_TEXT_GAPS.md)); `bevel_style` (straight, spiral, chevron) is applied. |
+| `rim`, `starts`, `throated`, `bevel_style`, `spiral_angle`, `back_height`, `keyway` | Type-specific settings. They are read and checked, but in this build the drivetrain planner doesn't apply them yet; `bevel_style` (straight, spiral, chevron) is applied. |
 
 **Slots.** The order of the components decides what each is, as in the dialog: the first circle of
 a spur gear is its pitch circle, a line its shaft, points its bearings. `slot` names are labels used
