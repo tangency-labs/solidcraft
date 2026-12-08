@@ -12,6 +12,8 @@
 //! - It is shown in [`BEAD_COLOR`] unless the design gives that body a look of its own.
 //! - Only the final state has them: no feature is evaluated on a bead, and a weld that does not
 //!   build (lost, failed, its part suppressed) adds nothing; `weld.status` says why.
+//! - A built weld's notices are kept with its beads ([`Beads::notices`]), so the weld panel reads
+//!   them without building the weld again (#24180 W19).
 //! - A weld is built again only when its settings or one of the parts its picks name change; a
 //!   weld with a pick that names no part (a fixed point) is built again when any part changes.
 
@@ -21,6 +23,7 @@ use std::sync::Arc;
 use solidcraft_kernel::Body;
 
 use crate::weld::WeldRecord;
+use crate::weld_build::WeldNotice;
 use crate::weld_follow::{WeldStatus, follow_weld};
 use crate::{Document, ModelBody, ModelState};
 
@@ -51,10 +54,17 @@ struct Built {
     settings: crate::weld::WeldSettings,
     parts: Vec<Body>,
     beads: Arc<[Body]>,
+    /// What the weld's builder said of it; none when it does not build.
+    notices: Option<Arc<[WeldNotice]>>,
 }
 
 impl Beads {
     /// `base` with the beads of `doc`'s welds, when they are laid on it.
+    /// The notices of weld `id` as last built, when its beads are laid and it built.
+    pub(crate) fn notices(&self, id: u64) -> Option<&[WeldNotice]> {
+        self.built.get(&id).and_then(|b| b.notices.as_deref())
+    }
+
     pub(crate) fn shown_on(&self, base: &Arc<ModelState>) -> Option<Arc<ModelState>> {
         self.laid.as_ref().filter(|l| Arc::ptr_eq(&l.base, base)).map(|l| l.shown.clone())
     }
@@ -78,8 +88,8 @@ impl Beads {
         for record in &doc.welds {
             let read = parts_read(record, base);
             let kept = self.built.remove(&record.id).filter(|b| b.settings == record.settings && same_parts(&b.parts, &read));
-            let beads = match kept {
-                Some(b) => b.beads,
+            let (beads, notices) = match kept {
+                Some(b) => (b.beads, b.notices),
                 None => build(record, &parts),
             };
             let stem = format!("{} bead", record.label.clone().unwrap_or_else(|| format!("W{}", record.number)));
@@ -88,7 +98,7 @@ impl Beads {
                 taken.insert(name.clone());
                 bodies.push(ModelBody::new(name, bead.clone(), record.id));
             }
-            built.insert(record.id, Built { settings: record.settings.clone(), parts: read, beads });
+            built.insert(record.id, Built { settings: record.settings.clone(), parts: read, beads, notices });
         }
         let shown = Arc::new(base.with_bodies(bodies));
         self.built = built;
@@ -96,12 +106,13 @@ impl Beads {
     }
 }
 
-/// The weld `record` built on `parts`, its beads in [`BEAD_COLOR`]; none when it does not build.
-fn build(record: &WeldRecord, parts: &[&ModelBody]) -> Arc<[Body]> {
+/// The weld `record` built on `parts`, its beads in [`BEAD_COLOR`] and its notices; no beads and
+/// no notices when it does not build.
+fn build(record: &WeldRecord, parts: &[&ModelBody]) -> (Arc<[Body]>, Option<Arc<[WeldNotice]>>) {
     let followed = follow_weld(&record.settings, parts);
     match (followed.status, followed.built) {
-        (WeldStatus::Built, Some(built)) => built.bodies.into_iter().map(|b| b.with_color(Some(BEAD_COLOR))).collect(),
-        _ => Arc::from([]),
+        (WeldStatus::Built, Some(built)) => (built.bodies.into_iter().map(|b| b.with_color(Some(BEAD_COLOR))).collect(), Some(built.notices.into())),
+        _ => (Arc::from([]), None),
     }
 }
 
