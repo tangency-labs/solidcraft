@@ -303,8 +303,10 @@ fn app_bar_shared_control_shapes_have_square_or_pill_height_and_a_common_centre(
         Control::Report { label: "Report a bug", labelled: true },
         Control::Report { label: "Report a bug", labelled: false },
         Control::Pill { data: pill, lift: 0.0, veil: 0.0, focused: false },
+        Control::Switch { icon: "style", label: "Creative", labelled: true, on: true },
+        Control::Switch { icon: "style", label: "Creative", labelled: false, on: false },
     ] {
-        let pill = matches!(control, Control::Report { .. } | Control::Pill { .. });
+        let pill = matches!(control, Control::Report { .. } | Control::Pill { .. } | Control::Switch { .. });
         let expected = if pill { 20.0 } else { 26.0 };
         assert_eq!(control_size(&ctx, control).y, expected);
         if icon_control(control) {

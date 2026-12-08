@@ -63,52 +63,27 @@ pub fn move_body(app: &mut SolveApp, body: &str) -> bool {
     matches!(app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Move { .. }))
 }
 
-/// The Creative switch at the right of `span` (the application bar's free space): filled with
-/// the accent while Creative Mode is on, outlined while it is off. Its label is dropped when the
-/// bar is too narrow, and it is left out when even the icon does not fit. Returns its rectangle.
+/// The Creative switch at the right of `span` (the application bar's free space), drawn as an
+/// application-bar item ([`app_bar::Control::Switch`]): filled with the accent while Creative Mode
+/// is on, outlined while it is off. Its label is dropped when the bar is too narrow, and it is left
+/// out when even the icon does not fit. Returns its rectangle.
 pub(crate) fn bar_switch(app: &mut SolveApp, ui: &mut egui::Ui, span: egui::Rect) -> Option<egui::Rect> {
-    let t = solidcraft_theme::Tokens::get();
-    let height = solidcraft_ui_kit::app_bar::PILL_HEIGHT;
-    let font = egui::FontId::proportional(t.font_label);
+    use solidcraft_ui_kit::app_bar;
     let label = app.tr("creative_mode.switch").to_string();
-    let (icon_x, text_x, right_pad) = (16.0, 29.0, 11.0);
-    let galley_w = ui.fonts_mut(|f| f.layout_no_wrap(label.clone(), font.clone(), t.app_bar_text).size().x);
+    let on = on(app);
+    let control = |labelled| app_bar::Control::Switch { icon: "style", label: &label, labelled, on };
     // Keep room for the document tabs before showing the label.
-    let labeled = text_x + galley_w + right_pad + 160.0 <= span.width();
-    let width = if labeled { text_x + galley_w + right_pad } else { height + 4.0 };
-    if width > span.width() {
+    let labelled_width = app_bar::control_size(ui.ctx(), control(true)).x;
+    let labelled = labelled_width + 160.0 <= span.width();
+    let size = app_bar::control_size(ui.ctx(), control(labelled));
+    if size.x > span.width() {
         return None;
     }
-    let rect = egui::Rect::from_min_size(egui::pos2(span.right() - width, span.center().y - height / 2.0), egui::vec2(width, height));
+    let rect = egui::Align2::RIGHT_CENTER.align_size_within_rect(size, span);
     let response = ui.interact(rect, ui.scope_id().with("sc_creative_switch"), egui::Sense::click());
-    let on = on(app);
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), on, &label));
     crate::scenario::publish_target("titlebar:creative", rect);
-    let hot = response.hovered() || response.has_focus();
-    let radius = height / 2.0 * f32::from(t.radius_xl) / 10.0;
-    let fill = match (on, hot) {
-        (true, false) => t.accent,
-        (_, true) => t.app_bar_hover_button,
-        (false, false) => egui::Color32::TRANSPARENT,
-    };
-    ui.painter().rect_filled(rect, radius, fill);
-    if !on {
-        ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.0, t.app_bar_text.gamma_multiply(0.45)), egui::StrokeKind::Inside);
-    }
-    if response.has_focus() {
-        ui.painter().rect_stroke(
-            rect.expand(2.0),
-            solidcraft_theme::Tokens::outset_radius(radius, 2.0),
-            egui::Stroke::new(1.0, t.app_bar_text),
-            egui::StrokeKind::Outside,
-        );
-    }
-    let glyph_x = if labeled { rect.left() + icon_x } else { rect.center().x };
-    let glyph = egui::Rect::from_center_size(egui::pos2(glyph_x, rect.center().y), egui::vec2(16.0, 16.0));
-    crate::icons::paint_on(ui.painter(), glyph, "style", Some(true), 1.0);
-    if labeled {
-        ui.painter().text(egui::pos2(rect.left() + text_x, rect.center().y), egui::Align2::LEFT_CENTER, &label, font, t.app_bar_text);
-    }
+    app_bar::paint_item(ui, rect, control(labelled), &response, app_bar::item_opacity(ui.ctx(), "creative"), "creative");
     let tip = app.tr(if on { "creative_mode.switch_on_tip" } else { "creative_mode.switch_off_tip" }).to_string();
     use crate::ui_kit::BackingTooltipExt as _;
     if response.backing_on_hover_text(tip).clicked() {
