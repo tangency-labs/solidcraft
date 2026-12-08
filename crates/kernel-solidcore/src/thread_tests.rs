@@ -1,6 +1,6 @@
 //! Faceted booleans with helical tools (modelled threads).
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use solidcore_record::{Plane, Vec2, Vec3};

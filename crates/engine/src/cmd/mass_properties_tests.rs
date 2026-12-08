@@ -1,7 +1,7 @@
 //! `assembly.mass_properties` against closed-form values: a box, a cylinder, two boxes apart
 //! (parallel axis), a turned occurrence, a rigid group, and inputs that must not panic.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use serde_json::Value;

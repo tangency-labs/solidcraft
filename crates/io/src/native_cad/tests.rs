@@ -1,5 +1,5 @@
 use super::*;
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 
 /// A 10 × 20 × 30 mm box called "Block", saved by FreeCAD 1.1.4 (`fixtures/make_block_fcstd.py`).
 const BLOCK_FCSTD: &[u8] = include_bytes!("fixtures/block.FCStd");

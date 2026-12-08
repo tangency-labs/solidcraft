@@ -7,11 +7,11 @@
 
 use std::sync::{Arc, OnceLock};
 
+use cad_geom::det::DetMath;
 use solidcraft_kernel_api::points::{ClassifiedPoint, UnitNormal};
 use solidcraft_kernel_api::record::{Plane, Region2, Vec2, Vec3};
 use solidcraft_kernel_api::topology::{BodyTopology, Numbering, Topology, canonical};
 use solidcraft_kernel_api::{FaceHit, HeldBody, HeldCurve, MembersClosest, PlanarFaceOn, PlaneDirection, SquareFaceLevel};
-use solidcraft_math::det::DetMath;
 
 pub use solidcraft_kernel_api::BoolOp;
 pub use solidcraft_kernel_api::body_values::{BodyDistance, EdgeInfo, FaceInfo, FaceLabel, MaterialSides, Members, PointClass};

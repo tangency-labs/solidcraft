@@ -11,7 +11,7 @@
 //! draw) is an error naming it: the caller then imports the file's solids as before. The caller
 //! also compares the rebuilt bodies with the file's own solids ([`check_against`]).
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 
 use cad_values::{Plane, Vec2, Vec3};

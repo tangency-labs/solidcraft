@@ -27,7 +27,7 @@
 //!
 //! Lengths are millimetres, the flank angle of a serration degrees, angles of an outline radians.
 //! No proportions here are taken from a standard.
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{PI, TAU};
 
 use crate::Refused;

@@ -23,8 +23,8 @@
 //!
 //! Deviations: no upstream counterpart.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
-use solidcraft_math::det::DetMath;
 use solidcraft_math::prelude::*;
 
 pub use crate::tube_cope_api::{CopeRefusal as Refusal, TemplateRefusal};
@@ -289,7 +289,7 @@ pub fn ends_cross(start: f64, end: f64, length: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_math::det::DetMath;
+    use cad_geom::det::DetMath;
 
     const X: Vec3 = Vec3::new(1.0, 0.0, 0.0);
     const Y: Vec3 = Vec3::new(0.0, 1.0, 0.0);

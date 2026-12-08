@@ -103,7 +103,7 @@ impl Brep {
 /// The closed forms of the primitives' measures, for the tests.
 #[cfg(test)]
 pub(crate) mod closed {
-    use solidcraft_math::det::DetMath;
+    use cad_geom::det::DetMath;
     use std::f64::consts::PI;
 
     /// Area, volume, centroid, Ixx, Iyy, Izz about it (products are 0 for all), and the exact box.

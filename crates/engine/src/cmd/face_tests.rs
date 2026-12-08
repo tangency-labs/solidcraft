@@ -1,5 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 
 // solidcore's own test support, read as it is: its expected volumes, not a design's geometry.
 #[allow(clippy::disallowed_methods)]

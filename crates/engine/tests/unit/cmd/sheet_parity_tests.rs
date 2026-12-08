@@ -4,7 +4,7 @@
 //! side a fold's `stays` keeps put, and corner reliefs left out with a note. Each expected number
 //! is worked by hand beside its assert.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, PI, SQRT_2};
 
 use serde_json::Value;

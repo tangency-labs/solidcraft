@@ -1,8 +1,8 @@
 //! Partial planar contact must sew a solid without displacing or inventing material.
 use crate::*;
+use cad_geom::det::DetMath;
 use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
-use solidcraft_math::det::DetMath;
 use std::f64::consts::PI;
 
 #[test]

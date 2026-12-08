@@ -8,7 +8,7 @@ use super::*;
 use crate::construct::switch;
 use crate::model::{Constraint, ConstraintKind, CurveKind, Sketch};
 use crate::solver::{SolveReport, solve};
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 
 use crate::tests::Lcg;
 

@@ -2,7 +2,7 @@
 //! tools export; expected values are worked out by hand from the format rules.
 
 use super::*;
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 
 fn close(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-9

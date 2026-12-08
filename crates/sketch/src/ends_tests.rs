@@ -1,8 +1,8 @@
 //! Open and untied ends of profile curves.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
-use solidcraft_math::det::DetMath;
 
 use crate::{ConstraintKind, CurveKind, EndTouch, Sketch, find_profiles, loose_ends};
 

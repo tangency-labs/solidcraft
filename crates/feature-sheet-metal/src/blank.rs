@@ -9,7 +9,7 @@
 //! minimum-area orientation across `[0, π/2]` is enclosed by certified interval branch-and-bound
 //! using exact trigonometric convexity of width functions and Higham rounding bounds (`gamma`).
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::FRAC_PI_2;
 
 use crate::route::region_extent_along;

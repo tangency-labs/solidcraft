@@ -1,8 +1,8 @@
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
-use solidcraft_math::det::DetMath;
 
 use crate::Session;
 use crate::tests::png_size;

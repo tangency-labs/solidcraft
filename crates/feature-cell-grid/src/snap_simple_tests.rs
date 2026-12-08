@@ -1,7 +1,7 @@
 //! Tests of `simple`: the first version (every pair of pieces tested) is kept here as the
 //! reference, and the swept one must give the same answer.
 #![allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::float_cmp)]
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, PI, SQRT_2, TAU};
 
 use super::*;

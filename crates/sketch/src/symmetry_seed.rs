@@ -3,8 +3,8 @@
 //! lets the solver verify every constraint.
 
 use crate::model::Vec2;
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
-use solidcraft_math::det::DetMath;
 
 /// Where the mirrored line of a perpendicular symmetry must lie.
 #[derive(Clone, Copy, Debug)]

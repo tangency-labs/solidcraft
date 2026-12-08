@@ -1,6 +1,6 @@
 //! Master splines: one tooth left out or one wide tooth, so that the hub goes on its shaft one way
 //! only.
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::TAU;
 
 use super::common::{HOSTILE, check_outline, operation, out_of_range, why};

@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::{DxfFileEntity, DxfVertex};
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 
 struct SourceBudget {
     bytes: usize,

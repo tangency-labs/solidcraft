@@ -8,8 +8,8 @@
 //! answer, which a rigid chassis makes exact. The tilt that tips the assembly is the angle
 //! from vertical about the nearest edge, `atan(margin / height)`.
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
-use solidcraft_math::det::DetMath;
 
 use super::CommandSpec;
 use super::joints::occurrence_id;

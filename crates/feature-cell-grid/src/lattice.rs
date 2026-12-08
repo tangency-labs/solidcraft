@@ -13,7 +13,7 @@
 //!
 //! The dot lattices (circles and regular polygons on a hexagonal or square grid of centres)
 //! don't tile, have no lattice lines and never snap.
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, FRAC_PI_4, FRAC_PI_6, PI, SQRT_2};
 
 use cad_values::Vec2;

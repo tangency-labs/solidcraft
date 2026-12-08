@@ -10,7 +10,7 @@
 //! the font's own rules, so letters join, conjuncts form, and marks sit where the font puts them; every other line
 //! is set glyph by glyph, as it always was. Text on paper is laid out by the same rule (`paper_text`).
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::ops::Range;
 
 use cad_values::{Seg2, Vec2};

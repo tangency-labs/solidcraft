@@ -1,7 +1,7 @@
 //! Parity of the grid-assisted [`chain`] with the original linear scan, and its predicate counts.
 
 use super::*;
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::cell::Cell;
 
 thread_local! {

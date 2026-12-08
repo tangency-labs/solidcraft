@@ -11,7 +11,7 @@ use super::mesh::Mesh;
 use super::paint::Painted;
 use super::surface::Surface;
 use super::watch::{Error, Stage, Watch};
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 
 /// The solid: its bodies' faces, their edges and those edges' end vertices, every curve and surface with its

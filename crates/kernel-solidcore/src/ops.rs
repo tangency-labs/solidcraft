@@ -2,10 +2,10 @@
 //! from each other join without any intersection work, their records side by side.
 
 use crate::placement::Rigid;
+use cad_geom::det::DetMath;
 use solidcore_record::Vec3;
 use solidcore_record::brep::part;
 use solidcraft_geom::prelude::*;
-use solidcraft_math::det::DetMath;
 
 use crate::body::Body;
 use crate::history::{BodyHistory, History};

@@ -5,7 +5,7 @@
 //! number is read in the design's units of the moment, so switching a millimetre design to
 //! inches made such a sphere 25.4 times larger.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use serde_json::Value;

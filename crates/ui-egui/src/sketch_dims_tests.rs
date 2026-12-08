@@ -1,8 +1,8 @@
 //! Real keyboard input must stay inside the dimensions of the shape being drawn.
 
+use cad_geom::det::DetMath;
 use serde_json::json;
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_math::det::DetMath;
 
 use super::{BOX, Room, apart, in_view};
 use crate::scenario::Harness;

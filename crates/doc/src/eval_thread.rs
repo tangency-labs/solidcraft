@@ -10,8 +10,8 @@
 
 use super::*;
 use crate::thread_forms::{self as forms, ScrewThread, SteepFlank, ThreadGroove, ThreadGroup, ThreadHand, ThreadItem, ThreadTip};
+use cad_geom::det::DetMath;
 use solidcraft_kernel::threads::TipStandard;
-use solidcraft_math::det::DetMath;
 
 /// A thread: on which cylinder, its thread, and the threaded part of the axis.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1902,7 +1902,7 @@ pub(super) fn replace_empty_trim_for_test(value: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_math::det::DetMath;
+    use cad_geom::det::DetMath;
     use std::cell::Cell;
 
     thread_local! {

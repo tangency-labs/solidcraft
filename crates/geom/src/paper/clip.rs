@@ -23,7 +23,7 @@
 //!   whole here, and [`GridItem::Picture`](super::grid::GridItem::Picture) gives its writer the clip
 //!   to cut it at. Text isn't supported yet.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::TAU;
 
 use super::{Budget, Clip, Dashes, Group, Invalid, Item, RECORD_LIMIT, Result, meet};

@@ -1,7 +1,7 @@
 //! `motion.simulate` against closed forms: a bar swinging on a hinge (compound pendulum
 //! period), a free block falling, two bars geared together, and inputs it must refuse.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::TAU;
 
 use serde_json::Value;

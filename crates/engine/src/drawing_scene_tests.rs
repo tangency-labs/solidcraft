@@ -1,4 +1,4 @@
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::sync::Arc;
 
 use serde_json::Value;

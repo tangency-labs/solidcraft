@@ -2,7 +2,7 @@
 //! plain numbers (pieces whose inner and outer radii run straight along the axis), whose probes
 //! are answered by hand, and hostile numbers (not finite, no frame, probes that cannot be read)
 //! refused or answered plainly, never a panic.
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::cell::Cell;
 
 use super::common::{apply, plane_of};

@@ -39,7 +39,7 @@
 //! exactly (the same trimming as the built-in cells, which needs no convexity). [`Clip::Snap`] is
 //! refused: it moves field edges onto the cell's own chords, which a sketched cell does not have.
 //! The nearness of a spline edge is measured as for the built-in cells (see [`super::exact`]).
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::TAU;
 
 use cad_values::Vec2;

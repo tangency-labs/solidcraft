@@ -5,7 +5,7 @@
 //! Deviations: none (no upstream counterpart). No recursion: the pieces are laid out by a
 //! breadth-first walk over the joints, each joint followed once, and every subdivision
 //! ([`roots`], [`span_crossings`]) runs on an explicit stack with a budget.
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::VecDeque;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -2288,7 +2288,7 @@ fn panel_reach(sheet: &Sheet, panel: usize) -> Result<f64, Refusal> {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
+    use cad_geom::det::DetMath;
     use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
     use super::{JointFrame, band_extent, crossings, crossings_of, meetings, prune};

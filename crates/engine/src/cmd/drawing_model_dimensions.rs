@@ -8,7 +8,7 @@
 //! dimension it shows, and one a dimension of the drawing already shows is skipped, so each shows
 //! once. Everything added is one undo step; nothing is laid out beyond `add`'s default place.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::HashSet;
 use std::f64::consts::{FRAC_PI_2, PI};
 use std::sync::Arc;

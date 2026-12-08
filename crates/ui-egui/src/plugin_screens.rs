@@ -907,8 +907,8 @@ fn corners(app: &SolveApp, plugin: &str, aspect: f32) -> Result<Placement, Strin
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use serde_json::json;
-    use solidcraft_math::det::DetMath;
 
     fn app() -> crate::SolveApp {
         let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());

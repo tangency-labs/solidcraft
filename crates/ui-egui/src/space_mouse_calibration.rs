@@ -5,7 +5,7 @@
 //! The window closes with Preferences, and when another device (or none) is read instead.
 
 use crate::ui_kit::BackingTooltipExt as _;
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use solidcraft_space_mouse::{Calibration, Kind, Problem, Stage, Wizard};
 
 use crate::SolveApp;

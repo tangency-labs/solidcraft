@@ -1,7 +1,7 @@
 //! Two interleaved spiral walls, joined (the case a of #844: 22 mm pitch, 0.75 turn).
 
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
-use solidcraft_math::det::DetMath;
 use std::f64::consts::TAU;
 
 use super::*;

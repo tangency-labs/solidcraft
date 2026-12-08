@@ -7,11 +7,11 @@
 //! leaves the Extrude window open to adjust and confirm with OK. A press that goes any other
 //! way stays a box selection.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use egui::Pos2;
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_math::det::DetMath;
 
 use crate::SolveApp;
 use crate::dialogs::{Kind, planar_face};

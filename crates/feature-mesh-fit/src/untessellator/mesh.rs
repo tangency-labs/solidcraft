@@ -1,7 +1,7 @@
 //! Facets, adjacency and curvature of a triangle soup (js/meshCore.js, js/bodies.js pairEdges, js/curvature.js).
 
 use super::geom::*;
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 
 /// One edge to a neighbouring facet and the dihedral angle across it, in degrees.

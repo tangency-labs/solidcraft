@@ -1,4 +1,4 @@
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
 
 use super::super::{Clip, Dashes, Group, Invalid, Item, ObjectKind, Scene};

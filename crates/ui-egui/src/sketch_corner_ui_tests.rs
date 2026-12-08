@@ -1,6 +1,6 @@
 use super::*;
+use cad_geom::det::DetMath;
 use solidcraft_engine::sketch::CurveKind;
-use solidcraft_math::det::DetMath;
 
 #[test]
 fn three_point_arc_follows_its_snapped_through_point_after_dimension_change() {

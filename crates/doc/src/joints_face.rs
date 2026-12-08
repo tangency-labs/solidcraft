@@ -4,9 +4,9 @@
 //! A round origin's end is kept by the name of the face across the rim at that end, so it is the
 //! same end after the design changes; an x reference keeps the origin's turn about its axis.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
-use solidcraft_math::det::DetMath;
 use std::collections::BTreeMap;
 
 use cad_values::{Loop2, Plane, Vec2, Vec3};

@@ -430,8 +430,8 @@ mod sheets {
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod planar_tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use solidcore_record::Loop2;
-    use solidcraft_math::det::DetMath;
     #[test]
     fn single_prism_intersection_uses_common_height_in_both_orders() {
         for k in [1.0, 0.05] {

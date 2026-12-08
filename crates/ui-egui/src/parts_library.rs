@@ -9,7 +9,7 @@
 //! size. The shared panel host owns its title, close, collapse and placement. Built from kit pieces
 //! only (#8206).
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 

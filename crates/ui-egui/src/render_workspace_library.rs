@@ -1,6 +1,6 @@
 //! Existing Render-panel library browser. Engine commands own catalog resolution,
 //! assignments and saved resources; this view owns only search and request drafts.
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 
 #[path = "render_workspace_library_review.rs"]
 pub(super) mod review;

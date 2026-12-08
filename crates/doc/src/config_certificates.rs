@@ -1079,8 +1079,8 @@ mod tests {
     use crate::points::FacePick;
     use crate::{Document, FeatureKind, Model, ModelBody, Operation};
     use Vec3;
+    use cad_geom::det::DetMath;
     use serde_json::json;
-    use solidcraft_math::det::DetMath;
 
     fn solved(mut sketch: solidcraft_sketch::Sketch) -> SolvedSketch {
         let report = solidcraft_sketch::solve(&mut sketch);

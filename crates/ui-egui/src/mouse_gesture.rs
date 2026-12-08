@@ -21,7 +21,7 @@
 //! any of them: how many tools and in which place, clockwise from the top.
 
 use crate::ui_kit::{Container, Surface};
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 
 use egui::{Align2, Color32, FontId, Mesh, Painter, Pos2, Rect, Sense, Shape, Stroke, Vec2, pos2, vec2};
@@ -802,8 +802,8 @@ fn editor(app: &mut SolveApp, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use egui::pos2;
-    use solidcraft_math::det::DetMath;
 
     fn app() -> SolveApp {
         SolveApp::new(solidcraft_engine::Session::default(), Default::default())

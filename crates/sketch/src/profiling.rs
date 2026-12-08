@@ -4,7 +4,7 @@
 //! inclusive (LM includes Jacobian and linear solve time), not additive. On wasm the counters
 //! and trace work but clocks are disabled: `std::time::Instant` is unavailable there.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::cell::Cell;
 
 use serde::Serialize;

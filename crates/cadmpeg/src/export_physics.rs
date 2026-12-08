@@ -403,9 +403,9 @@ pub(crate) fn principal(t: [[f64; 3]; 3]) -> Option<([f64; 3], Option<Transform>
 #[cfg(test)]
 mod tests {
     use super::articulations;
+    use cad_geom::det::DetMath;
     use cadmpeg_ir::ids::OccurrenceId;
     use cadmpeg_ir::physics::PhysicsTarget;
-    use solidcraft_math::det::DetMath;
 
     fn occ(name: &str) -> OccurrenceId {
         OccurrenceId::try_from(format!("test:physics:occurrence#{name}")).unwrap()

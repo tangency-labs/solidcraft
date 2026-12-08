@@ -4,7 +4,7 @@
 //! times its area), the picks in both orders, the parts only read; a tube off the axis, a tube
 //! turned only half way, an inside weld, and a tube whose seam is turned about the axis.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{PI, TAU};
 
 use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};

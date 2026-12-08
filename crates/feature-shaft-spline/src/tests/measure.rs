@@ -1,7 +1,7 @@
 //! The measurement itself, checked against the slow way: every point of each part against every
 //! chord of the other. Parts with long straight pieces among short ones are the case the cells of
 //! the search must not get wrong.
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::TAU;
 
 use super::common::Dice;

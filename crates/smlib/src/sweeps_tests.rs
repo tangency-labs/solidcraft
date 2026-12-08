@@ -1,6 +1,6 @@
 //! The sweeps against analytic volumes, each result a valid closed solid.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{PI, TAU};
 
 use super::*;

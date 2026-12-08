@@ -7,7 +7,7 @@
 //! finished when it runs out are listed as not checked rather than holding the call. The shared
 //! part is measured as `solidcraft_kernel::measure` measures it (its mass properties alone).
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 

@@ -1,7 +1,7 @@
 //! #13455: a plate joined to a tube whose outer wall one of the plate's arcs lies on, the
 //! plate's straight sides meeting that wall tangentially.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::TAU;
 
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};

@@ -15,8 +15,8 @@
 
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::ui_kit::{Container, Surface};
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_math::det::DetMath;
 use std::cell::RefCell;
 use std::sync::Arc;
 

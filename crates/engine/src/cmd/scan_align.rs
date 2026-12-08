@@ -505,11 +505,11 @@ mod overlap_tests;
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use cad_values::Vec3;
     use serde_json::{Value, json};
     use solidcraft_doc::point_cloud::{ColorBy, Colors, Complex, PointCloud, Points};
     use solidcraft_geom::prelude::*;
-    use solidcraft_math::det::DetMath;
 
     use crate::Session;
 

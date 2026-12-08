@@ -6,7 +6,7 @@
 //! Every edge is an exact piece of its patch's side (a Bézier segment of the side's control
 //! points) and its pcurve on each face it bounds a straight line in that patch's parameters.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use solidcore_record::brep as b;

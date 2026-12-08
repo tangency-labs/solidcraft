@@ -42,8 +42,8 @@
 //! chart: each piece folds and lies flat where the panel does. A cut that leaves the sheet in
 //! several pieces says nothing of it: every piece is as much the sheet as any other.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
-use solidcraft_math::det::DetMath;
 use std::collections::BTreeSet;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -2638,7 +2638,7 @@ fn bounded(q: &Query, frame: &Rigid3, group: &[usize], gone: &[Region2], near: f
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
+    use cad_geom::det::DetMath;
     use std::f64::consts::{FRAC_PI_2, PI, SQRT_2, TAU};
 
     use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};

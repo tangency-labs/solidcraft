@@ -27,7 +27,7 @@
 //! evaluations.
 
 use crate::data::{HoleMass, HolePanel};
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::PI;
 

@@ -1,5 +1,6 @@
 //! Prepare an explicitly shaded OPUS copy and physical CPU/GPU reference setups.
 //! No render is started. Geometry and the original OPUS Master setup are retained.
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_engine::{
     Session,
@@ -7,7 +8,6 @@ use solidcraft_engine::{
 };
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::Vec3;
-use solidcraft_math::det::DetMath;
 use std::{error::Error, fs, path::PathBuf, sync::Arc};
 
 fn require(condition: bool, message: &str) -> Result<(), Box<dyn Error>> {

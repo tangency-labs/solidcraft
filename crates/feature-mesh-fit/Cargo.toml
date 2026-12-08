@@ -11,6 +11,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+# det: the transcendental functions, the same bits on every platform (#13866).
+cad-geom = { workspace = true }
 spade = { workspace = true }
 solidcore = { workspace = true, optional = true }
 solidcore-convert = { workspace = true, optional = true }

@@ -7,8 +7,8 @@
 //! The helpers here read a body's schema 4 record: planar faces' outward normals, the direction
 //! into a face across an edge, an edge's tangent at its ends.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
-use solidcraft_math::det::DetMath;
 use std::collections::BTreeSet;
 
 use solidcore_ops::eval_curve::ExactCurve;

@@ -3,7 +3,7 @@
 
 // The cases are kept as they were written in SolidCraft.
 #![allow(clippy::cast_lossless, clippy::doc_markdown)]
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
 use super::cut_holes;

@@ -9,7 +9,7 @@
 //! hostile parameters never panic. Most tests use six straight-sided teeth, which build quickly; involute teeth
 //! appear where a test is about them.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 

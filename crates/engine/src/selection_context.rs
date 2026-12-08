@@ -5,7 +5,7 @@
 //! agent gets them as a block of text. One implementation, for the chat, the app's control channel
 //! and the headless session.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 
 use serde_json::{Value, json};

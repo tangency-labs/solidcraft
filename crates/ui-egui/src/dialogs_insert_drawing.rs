@@ -462,8 +462,8 @@ pub fn commands(p: &Place) -> Result<Vec<(String, Value)>, String> {
 mod tests {
     use super::*;
     use crate::scenario::{Harness, handle_at};
+    use cad_geom::det::DetMath;
     use solidcraft_engine::geom::prelude::*;
-    use solidcraft_math::det::DetMath;
 
     fn svg_file(name: &str) -> String {
         svg_text_file(

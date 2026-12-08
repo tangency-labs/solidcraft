@@ -4,7 +4,7 @@
 //! a centreline lying in a face of a plate, as a cut, takes what it should.
 
 // The adapter's own tests and examples, written against the router's name for it.
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 
 extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
 

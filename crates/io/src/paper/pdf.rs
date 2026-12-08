@@ -39,7 +39,7 @@
 //!   buffer, including inside a path/arc and the final graphics-state restore. Allocation
 //!   failure is an error. The limit is for uncompressed content, not total export memory.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 use std::f64::consts::FRAC_PI_2;
 use std::io::Write as _;

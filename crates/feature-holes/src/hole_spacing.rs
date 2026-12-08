@@ -12,7 +12,7 @@
 //! compared to the kernel's zone tolerance for a model of the pattern's size
 //! ([`solidcraft_kernel::affine::zone_tolerance_for_size`]).
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::TAU;
 
 use cad_values::Vec3;
@@ -253,7 +253,7 @@ pub fn spacing(items: &[([f64; 3], [f64; 3])]) -> Result<Spacing> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_math::det::DetMath;
+    use cad_geom::det::DetMath;
 
     const Z: [f64; 3] = [0.0, 0.0, 1.0];
 

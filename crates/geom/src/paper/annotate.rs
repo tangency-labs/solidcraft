@@ -11,7 +11,7 @@
 //! - A closed or filled arrowhead's line stops at its base, so the line never shows beside its tip.
 //! - Anything outside these rules is refused, never drawn differently.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 use std::ops::RangeInclusive;
 

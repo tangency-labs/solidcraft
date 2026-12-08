@@ -27,8 +27,8 @@
 //! not finite or out of range; nothing here panics on input.
 
 use crate::{Refused, Result};
+use cad_geom::det::DetMath;
 use solidcore_record::brep::Surface;
-use solidcraft_math::det::DetMath;
 use solidcraft_math::prelude::*;
 use solidcraft_math::{UNIT_ZERO_SQ, Vec3};
 

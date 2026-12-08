@@ -17,7 +17,7 @@
 //! the curve meets the biarc's joint, so most cells lie along one piece and few are needed.
 
 use crate::prelude::*;
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{PI, TAU};
 
 use cad_values::{Loop2, Region2, Seg2, Vec2};

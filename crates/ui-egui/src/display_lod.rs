@@ -15,8 +15,8 @@
 //! drawn triangles (#1064). Display only: the reference mesh the model reads, exports and the
 //! B-rep never change.
 
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_math::det::DetMath;
 use std::collections::HashMap;
 use std::sync::Arc;
 

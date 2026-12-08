@@ -3,12 +3,12 @@
 //! against the analytic surface the loop was cut from, or against a quadrature of the fitted
 //! surface itself, never against the mesher alone.
 
+use cad_geom::det::DetMath;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::brep::{self as b};
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
-use solidcraft_math::det::DetMath;
 
 use super::{PATCH_ANGLE_TOL_DEG, PatchReport, PatchSpec, face_tolerance, patch_edges_report};
 use crate::body::Body;
@@ -508,13 +508,13 @@ fn a_corner_of_three_rounds_patched_g3_holds_the_curvature_change_a_g2_patch_doe
 /// The height jets the fill's linkage reads ([`solidcraft_geom::linkage::surface_jet`]), on the
 /// kernel's surface evaluator.
 mod linkage {
+    use cad_geom::det::DetMath;
     use solidcore_ops::eval_surface::ExactSurface;
     use solidcore_record::Vec3;
     use solidcore_record::brep::{Frame, Surface};
     use solidcraft_geom::linkage::surface_jet;
     use solidcraft_geom::prelude::*;
     use solidcraft_kernel_services::brep::form;
-    use solidcraft_math::det::DetMath;
 
     fn frame() -> Frame {
         Frame { origin: [1.0, -2.0, 0.5], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }

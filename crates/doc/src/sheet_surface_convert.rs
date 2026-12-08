@@ -50,8 +50,8 @@
 //! (neither is developable), a bend on the edge of a roll, and a shell's face that meets the
 //! sheet at a sharp edge but is not a plane (it is left out).
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
-use solidcraft_math::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -5833,7 +5833,7 @@ impl SurfaceSheet {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
+    use cad_geom::det::DetMath;
     use std::f64::consts::PI;
 
     use cad_values::{Loop2, Region2, Seg2, Vec2};

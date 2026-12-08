@@ -1,8 +1,8 @@
 //! What the application draws of a large sheet with small bends and holes, and that what
 //! reads the same mesh (bounds, picks, inside tests) answers as before.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
-use solidcraft_math::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 use cad_values::Vec3;

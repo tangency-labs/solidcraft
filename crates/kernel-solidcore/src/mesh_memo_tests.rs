@@ -1,7 +1,7 @@
 use super::*;
 use crate::{BoolOp, boolean, box_solid, cylinder, measure};
+use cad_geom::det::DetMath;
 use solidcraft_geom::tess::EvaluateMesh as _;
-use solidcraft_math::det::DetMath;
 
 /// A plate with a row of holes and a rounded rim along one edge (so that it is no prism the 2D
 /// route would take), as a large body many small regions are cut from.

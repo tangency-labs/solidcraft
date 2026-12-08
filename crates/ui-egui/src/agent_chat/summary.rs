@@ -6,8 +6,8 @@
 //! tools, a call too large or malformed to read) gives `None`, and the card keeps its title.
 //! The arguments and the result are the agent's: read with `get`, quoted short, never trusted.
 
+use cad_geom::det::DetMath;
 use serde_json::{Map, Value};
-use solidcraft_math::det::DetMath;
 
 use solidcraft_ui_text::{format as trf, tr_command};
 

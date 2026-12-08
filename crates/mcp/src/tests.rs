@@ -1,6 +1,6 @@
 //! An agent builds parts through MCP only and verifies them through MCP only.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use serde_json::{Value, json};

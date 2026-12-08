@@ -15,7 +15,7 @@
 //!
 //! Not built yet: flanges on a curved edge or a roll's edge.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 
 pub(crate) use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_sheet_metal::Cut;
@@ -5234,7 +5234,7 @@ fn crossed(l: &Loop2) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
+    use cad_geom::det::DetMath;
     use std::f64::consts::PI;
 
     use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};

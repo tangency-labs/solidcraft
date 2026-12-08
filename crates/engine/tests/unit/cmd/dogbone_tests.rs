@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
-use solidcraft_math::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use cad_values::Vec3;

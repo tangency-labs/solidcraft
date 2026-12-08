@@ -2,7 +2,7 @@
 //! two fields and hostile input.
 
 #![allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::float_cmp)]
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_6, PI};
 
 use cad_values::Vec2;

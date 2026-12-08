@@ -4,12 +4,12 @@ use super::{
     support::{BoundaryBinding, BoundaryCoordinate, BoundarySupport},
 };
 use crate::{DocError, ModelBody, ModelState, Result, kernel};
+use cad_geom::det::DetMath;
 use serde::{Deserialize, Serialize};
 use solidcraft_feature_forms::Cage;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::tess::{from_kernel, to_kernel};
 use solidcraft_kernel::api::Vec3;
-use solidcraft_math::det::DetMath;
 use std::collections::BTreeSet;
 
 mod partition;

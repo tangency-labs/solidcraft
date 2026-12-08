@@ -3,7 +3,7 @@
 //! moves with its parts (see `weld_motion_tests.rs` for the check). Each weld's settings are
 //! saved and read back as a [`WeldRecord`] first, so what builds is what a file holds.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::TAU;
 
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};

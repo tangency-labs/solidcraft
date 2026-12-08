@@ -3,8 +3,8 @@
 //! beside its assertion.
 
 use super::*;
+use cad_geom::det::DetMath;
 use solidcraft_math::MAX_BEZIER_CTRL;
-use solidcraft_math::det::DetMath;
 
 fn plane(px: f64, py: f64, pz: f64, nx: f64, ny: f64, nz: f64) -> Plane {
     Plane::through(Vec3::new(px, py, pz), Vec3::new(nx, ny, nz)).expect("plane")

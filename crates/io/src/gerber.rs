@@ -16,7 +16,7 @@
 //!   definitions and macros are read by the pre-pass, not the parser; the parser gets a stand-in
 //!   definition so it accepts the aperture's number.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 use std::io::BufReader;
 

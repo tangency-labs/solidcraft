@@ -2,9 +2,9 @@
 //! (#763): analytic areas and shapes, G1 and G2 measured across the edge a surface shares with a
 //! body (`inspect.continuity`), and refusals of hostile networks that never panic.
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
-use solidcraft_math::det::DetMath;
 
 use crate::Session;
 

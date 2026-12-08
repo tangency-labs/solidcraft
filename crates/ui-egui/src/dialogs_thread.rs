@@ -1716,11 +1716,11 @@ mod contribution_tests {
         Services, SolveApp,
         dialogs::{Dialog, Kind, apply_commands},
     };
+    use cad_geom::det::DetMath;
     use cad_values::Vec3;
     use serde_json::json;
     use solidcraft_engine::geom::MeshGeom;
     use solidcraft_engine::{Sel, Session};
-    use solidcraft_math::det::DetMath;
     fn hole() -> (SolveApp, Dialog) {
         let mut app = SolveApp::new(Session::default(), Services::default());
         app.run("solid.box", json!({"length":20,"width":20,"height":10,"body_name":"Plate"})).unwrap();

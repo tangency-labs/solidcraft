@@ -26,7 +26,7 @@
 //! (`endstops.rs`): generalized forces like the joint springs', with their own energy kept in the
 //! state after the work.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
 

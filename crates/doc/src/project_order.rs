@@ -188,7 +188,7 @@ fn boundary_edges(mesh: &Mesh, mut edges: Vec<usize>, faces: &BTreeSet<usize>, p
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_math::det::DetMath;
+    use cad_geom::det::DetMath;
 
     /// A cube's outline from above is its four sides whatever normals its mesh carries: none, too
     /// few, zero or not numbers fall back to each triangle's own normal, and so do normals

@@ -2,7 +2,7 @@
 //! that show the pairs tested drop. The old body is kept here verbatim as the reference.
 
 use super::*;
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::cell::Cell;
 
 thread_local! {

@@ -2,7 +2,7 @@
 //! and motion links closed by equality constraints. The `checker_*` tests read the file back and
 //! move it as MuJoCo does, against values worked out by hand.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 
 use serde_json::Value;

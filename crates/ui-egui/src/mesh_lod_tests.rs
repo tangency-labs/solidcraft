@@ -1,6 +1,6 @@
 use super::*;
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_math::det::DetMath;
 
 /// A sphere mesh of about `2 n²` triangles, each corner its own point.
 fn sphere(n: u32) -> Arc<Mesh> {

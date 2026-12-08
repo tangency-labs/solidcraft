@@ -2,7 +2,7 @@
 //! results, the same bodies (to the bit), the same face names and volumes after every feature,
 //! and the same after an edit made to both.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 

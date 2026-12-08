@@ -1,7 +1,7 @@
 //! #871: a fillet that opened holes in the model must be refused, not accepted.
 
+use cad_geom::det::DetMath;
 use solidcore_record::Vec3;
-use solidcraft_math::det::DetMath;
 
 use crate::{
     Body, BoolOp,

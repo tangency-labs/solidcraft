@@ -1,6 +1,6 @@
+use cad_geom::det::DetMath;
 use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
-use solidcraft_math::det::DetMath;
 
 use super::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History, Side};
 use crate::history::BodyHistory;

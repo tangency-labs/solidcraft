@@ -922,7 +922,7 @@ fn patch_holes(body: Body, holes: &mut [Hole]) -> Result<Body> {
 mod tests {
     use super::*;
     use crate::{box_solid, copy_faces, measure, stitch, transform};
-    use solidcraft_math::det::DetMath;
+    use cad_geom::det::DetMath;
 
     /// The six faces of a 10 × 20 × 30 box, each its own surface body: bottom, top, then the sides.
     fn box_faces() -> Vec<Body> {

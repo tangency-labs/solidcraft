@@ -9,9 +9,9 @@
 //! (docs/definitions-and-certificates.md §4.2).
 //! Not upstream. Deviations: none. No recursion; at most 1000 path pieces.
 
+use cad_geom::det::DetMath;
 use cad_values::{Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::PlaneDirection;
-use solidcraft_math::det::DetMath;
 // The outward-rounded interval of the bend-clearance bound: the kernel's, until the router
 // offers the bound.
 use solidcraft_math::prelude::*;

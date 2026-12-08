@@ -25,7 +25,7 @@
 //! Ported from the second groove PR's first slice (solidcore `weld::groove::joint`, never pushed)
 //! onto ops reads, now through the kernel interface (#18500).
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};

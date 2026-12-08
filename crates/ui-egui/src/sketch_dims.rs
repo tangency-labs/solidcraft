@@ -6,6 +6,7 @@
 //! `name = expression`, which also defines the user parameter `name` (#7567).
 
 use crate::ui_kit::{Container, Surface};
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use egui::{Pos2, vec2};
 use serde_json::{Value, json};
@@ -13,7 +14,6 @@ use solidcraft_engine::doc::Document;
 use solidcraft_engine::doc::expr::{Kind as ValueKind, definition};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_kernel::planar as arcs;
-use solidcraft_math::det::DetMath;
 
 use crate::SolveApp;
 use crate::tools::Tool;

@@ -1,5 +1,5 @@
 //! Lines and arcs against each other: what outlines need beyond [`Seg2Geom`].
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::TAU;
 
 use cad_values::{Loop2, Seg2, Vec2};

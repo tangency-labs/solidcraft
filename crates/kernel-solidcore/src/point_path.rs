@@ -10,12 +10,12 @@
 //! same segments: an app that selects the edges running parallel to one asks which edge is
 //! straight and which way it runs, and whether two directions run parallel ([`directions_parallel`]).
 
+use cad_geom::det::DetMath;
 use solidcore_record::brep;
 use solidcore_record::{MAX_BEZIER_DEGREE, Plane, Region2, Vec3};
 use solidcraft_geom::bspline::{HPoint, segment};
 use solidcraft_geom::catmull_rom;
 use solidcraft_geom::prelude::*;
-use solidcraft_math::det::DetMath;
 
 use crate::body::Body;
 use crate::{KernelError, PathSeg, Result, SweepControl};

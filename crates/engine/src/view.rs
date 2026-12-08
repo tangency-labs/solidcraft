@@ -2,8 +2,8 @@
 //! grid and the origin. Used by the headless snapshot renderer; the GPU viewport draws the same
 //! content.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
-use solidcraft_math::det::DetMath;
 use std::sync::Arc;
 
 use cad_values::{Plane, Vec2, Vec3};

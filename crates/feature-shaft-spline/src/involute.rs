@@ -20,7 +20,7 @@
 //!
 //! Lengths are millimetres. Heights of the tooth are given in modules, as usual for involute
 //! splines.
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use crate::Refused;

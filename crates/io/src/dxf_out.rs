@@ -14,8 +14,8 @@
 //! 2000 file without them). Layers can be dashed and a drawing can carry TEXT (for annotations).
 //! Group codes follow Autodesk's public DXF reference.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
-use solidcraft_math::det::DetMath;
 use std::f64::consts::TAU;
 use std::fmt::Write as _;
 
@@ -1787,7 +1787,7 @@ fn bezier_spline(pts: &[Vec2], weights: Option<Vec<f64>>) -> DxfShape {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
+    use cad_geom::det::DetMath;
     #[test]
     fn owned_lwpolyline_refuses_distinct_vertices_lost_at_wire_precision() {
         use super::*;

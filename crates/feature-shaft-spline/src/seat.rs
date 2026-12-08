@@ -16,7 +16,7 @@
 //! client could use (docs/layers.md §1). No recursion. Inputs are hostile: a direction that has
 //! no length, a face of no size, numbers that are not finite give a refusal or a plain answer,
 //! never a panic.
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::FRAC_PI_2;
 
 use cad_values::{Plane, Vec2, Vec3};

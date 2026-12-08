@@ -8362,8 +8362,8 @@ mod extrude_convention_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod corner_tests {
+    use cad_geom::det::DetMath;
     use serde_json::{Value, json};
-    use solidcraft_math::det::DetMath;
 
     use crate::Session;
 

@@ -9,7 +9,7 @@
 //! Coordinates are read as they are stored in millimetres (KiCad models are authored in its
 //! 3D frame); the footprint transform is applied by the caller.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 use std::rc::Rc;
 

@@ -1,11 +1,11 @@
 //! Live drags (`sketch.drag` with `live: true`): each frame solves the sketch once, without a
 //! rank analysis, and evaluates nothing after it; the gesture's end evaluates the model once.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
-use solidcraft_math::det::DetMath;
 
 use super::solve_counts;
 use crate::Session;

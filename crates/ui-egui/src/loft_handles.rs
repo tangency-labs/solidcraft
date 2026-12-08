@@ -22,13 +22,13 @@ use crate::tool_form::{Accessory, Field};
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::ui_kit::{Item, Menu};
 use crate::viewport::Proj;
+use cad_geom::det::DetMath;
 use egui::{Color32, Pos2, Stroke, vec2};
 use serde_json::{Map, Value, json};
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{LoftConnector, LoftConnectorPoint, LoftEndLeave, LoftHandleAt, LoftHandleSection, LoftHandles};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_kernel::api::Vec3;
-use solidcraft_math::det::DetMath;
 use solidcraft_theme::Tokens;
 use std::sync::Arc;
 

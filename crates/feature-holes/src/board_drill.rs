@@ -5,8 +5,8 @@
 //! stadium: the points within its radius of its centre segment. It reaches an outline segment
 //! when the distance between the two segments is at most that radius.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
-use solidcraft_math::det::DetMath;
 use solidcraft_math::prelude::*;
 
 /// The direction from `from` to `to`, in radians anticlockwise from +X, in `-π..=π`; `0` when
@@ -112,7 +112,7 @@ fn segment_distance(p: Vec2, q: Vec2, a: Vec2, b: Vec2) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_math::det::DetMath;
+    use cad_geom::det::DetMath;
     use std::f64::consts::FRAC_PI_2;
 
     /// A 40 × 40 board from (-20, 0) to (20, 40): its bottom edge lies on y = 0.

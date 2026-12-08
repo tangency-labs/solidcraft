@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::CheckLevel;
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 
 /// Relative accuracy of SMLib's volume integration in these tests.
 const ACC: f64 = 1e-7;

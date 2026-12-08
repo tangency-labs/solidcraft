@@ -1,7 +1,7 @@
 //! Stateless camera commands shared by the view navigators and programmatic callers.
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_geom::prelude::*;
-use solidcraft_math::det::DetMath;
 use solidcraft_viewport::{Camera, StandardView};
 
 use super::CommandSpec;
@@ -817,8 +817,8 @@ fn continuous(mut cam: Camera, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use cad_values::Vec3;
-    use solidcraft_math::det::DetMath;
     use solidcraft_viewport::UpAxis;
 
     #[test]

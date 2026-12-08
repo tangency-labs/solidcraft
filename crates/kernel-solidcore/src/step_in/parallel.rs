@@ -1,5 +1,5 @@
 //! Bounded desktop preparation of independent imported bodies, collected in file order.
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::sync::{Arc, Condvar, Mutex};
 
 use super::p21::{Entity, Param};

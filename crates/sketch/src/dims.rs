@@ -9,10 +9,10 @@
 //!
 //! [`Constraint::text`]: crate::Constraint::text
 
+use cad_geom::det::DetMath;
 use cad_values::{Seg2, Vec2};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, ArcMap};
-use solidcraft_math::det::DetMath;
 
 use crate::model::{ConstraintKind, CurveKind, MAX_COORD, Sketch, TwoCircles};
 use crate::union_find::{find, union};

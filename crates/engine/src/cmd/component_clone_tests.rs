@@ -1,9 +1,9 @@
 #![allow(clippy::unwrap_used)]
 use crate::Session;
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
-use solidcraft_math::det::DetMath;
 fn run(s: &mut Session, cmd: &str, p: Value) -> Value {
     s.execute(cmd, &p).unwrap()
 }

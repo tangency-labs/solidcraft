@@ -122,9 +122,9 @@ pub(crate) fn face_point(body: &Body, face: usize) -> Result<Vec3> {
 mod tests {
     use super::*;
     use crate::{extrude, measure};
+    use cad_geom::det::DetMath;
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
     use solidcraft_geom::prelude::*;
-    use solidcraft_math::det::DetMath;
     use std::f64::consts::PI;
 
     fn rel(a: f64, b: f64) -> f64 {

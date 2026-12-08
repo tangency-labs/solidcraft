@@ -4,8 +4,8 @@
 //! component into its frame, and every evaluation wrote every imported STEP file out again to
 //! fingerprint it, so each sketch command took longer the more parts were inserted.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
-use solidcraft_math::det::DetMath;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
@@ -14406,7 +14406,7 @@ END-ISO-10303-21;\n";
 mod chain_order_tests {
     use super::*;
     use crate::eval::chain_order as eval_chain_order;
-    use solidcraft_math::det::DetMath;
+    use cad_geom::det::DetMath;
     use solidcraft_sketch::CurveKind;
 
     /// Verbatim pre-optimization [`SolvedSketch::chain_order`] for bit-identical parity and A+B benchmarking.

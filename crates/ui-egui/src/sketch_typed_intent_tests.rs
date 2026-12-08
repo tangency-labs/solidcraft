@@ -1,10 +1,10 @@
 //! Keyboard-authored intent must survive stage transitions and later model edits.
 use crate::scenario::Harness;
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use serde_json::json;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::{ConstraintKind, CurveKind};
-use solidcraft_math::det::DetMath;
 
 fn start(command: &str) -> Harness {
     let mut h = Harness::new();

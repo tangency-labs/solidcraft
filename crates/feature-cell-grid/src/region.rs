@@ -5,7 +5,7 @@
 //! every joint agree on its coordinates exactly, so a loop welds its joints to one shared point
 //! and an arc keeps the end points it was given. (A circle's seam computed as sin 0 on one side
 //! and sin 2π on the other would otherwise lose a row of cells.)
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_PI_2, TAU};
 

@@ -1,7 +1,7 @@
 //! The snapshot contract: shapes, materials, parameters, determinism, the tagged 3MF, JSON and
 //! hostile input.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 
 mod common;
 

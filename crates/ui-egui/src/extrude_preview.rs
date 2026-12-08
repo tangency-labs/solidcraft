@@ -1,6 +1,6 @@
 //! Straight extrusion feedback from existing display triangles, without a scratch design.
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_math::det::DetMath;
 use std::collections::HashMap;
 use std::sync::Arc;
 

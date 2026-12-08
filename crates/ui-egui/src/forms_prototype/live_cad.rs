@@ -888,8 +888,8 @@ pub(super) fn try_install_for_test(app: &mut SolveApp) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use solidcraft_engine::geom::tess::from_kernel;
-    use solidcraft_math::det::DetMath;
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]

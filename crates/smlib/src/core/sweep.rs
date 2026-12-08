@@ -22,7 +22,7 @@
 //! span by span, lines parallel to the axis as exact cylinder pieces, the B-spline walls joined
 //! across the cylinders' half turns when asked (a thread's continuous flanks).
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{PI, TAU};
 
 use solidcore::curve::arc::ArcDefinition;

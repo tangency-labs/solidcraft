@@ -1,8 +1,8 @@
+use cad_geom::det;
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
-use solidcraft_math::det;
-use solidcraft_math::det::DetMath;
 
 use crate::Session;
 

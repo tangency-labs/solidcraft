@@ -1,11 +1,11 @@
 //! `joint.reach`: inverse kinematics against closed-form answers (planar arms), the nearest pose
 //! out of reach, limits, and a four-bar reached through its rocker.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
-use solidcraft_math::det::DetMath;
 
 use super::tests::{cube_ring, four_bar, meet, occ, part, pin, place, run};
 use crate::Session;

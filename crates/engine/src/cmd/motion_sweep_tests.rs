@@ -4,11 +4,11 @@
 //! `joint.find_limits` against the same stops met both ways, a slider, the four-bar's toggles
 //! and the Hinge Assembly sample.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
-use solidcraft_math::det::DetMath;
 
 use super::{four_bar, meet, occ, part, pin, run};
 use crate::Session;

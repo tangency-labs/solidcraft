@@ -1,6 +1,6 @@
 //! Reproducible numerical traces and paired wall-time samples. Use `--help` for cases and bounds.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::{error::Error, io::Write, path::PathBuf, time::Instant};
 
 use cad_values::Vec2;

@@ -2,7 +2,7 @@
 //! angle verification across all four lift laws, C0/C1 continuity, undercutting refusal, and
 //! hostile parameter safety (#24700).
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use serde_json::{Value, json};

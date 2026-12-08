@@ -7,8 +7,8 @@
 //! non-finite inputs retain Rust's `NaN`, `inf` and `-inf` text. Callers that require finite
 //! measurements must validate them first.
 
+use cad_geom::det::DetMath;
 use serde::{Deserialize, Serialize};
-use solidcraft_math::det::DetMath;
 
 use crate::expr::{Kind, UNITS};
 pub use crate::tolerance::{DimensionStyle, DimensionText, DimensionValue, format_dimension};
@@ -889,8 +889,8 @@ mod tests {
 #[cfg(test)]
 mod number_tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use expr::Kind::{Angle, Length, Mass, Unitless};
-    use solidcraft_math::det::DetMath;
 
     fn pair(x: f64, dp: u8, even: &str, away: &str) {
         for (ties, expected) in [(Ties::HalfEven, even), (Ties::HalfAwayFromZero, away)] {

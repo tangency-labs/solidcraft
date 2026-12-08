@@ -1,8 +1,8 @@
 //! Native routing for view-tab drags. The strips report client coordinates and the
 //! source translates its captured pointer to desktop pixels before hit testing.
 
+use cad_geom::det::DetMath;
 use egui::{Align2, Context, Id, LayerId, Order, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
-use solidcraft_math::det::DetMath;
 use solidcraft_theme::Tokens;
 use solidcraft_views::{DesignView, WindowId};
 

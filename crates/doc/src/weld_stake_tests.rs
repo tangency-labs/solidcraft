@@ -8,7 +8,7 @@
 //! or missing. The bodies on a wide web and on a thin one, cut to it, against
 //! their closed-form volumes, every body through the kernel's check; the refusals.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{PI, TAU};
 
 use solidcraft_kernel::profiles::ProfileCurve;

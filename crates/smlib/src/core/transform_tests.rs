@@ -2,7 +2,7 @@
 //! its volume scales by the matrix's |det|, its bounds are the moved box's, and it exports to a
 //! record that validates.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
 

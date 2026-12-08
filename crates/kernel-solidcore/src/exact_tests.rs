@@ -2,7 +2,7 @@
 //! were, in faces, edges, volume and area, and the history of the operation that made them
 //! comes back in the record's indices.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use solidcore_record::brep::{Loop, Surface};

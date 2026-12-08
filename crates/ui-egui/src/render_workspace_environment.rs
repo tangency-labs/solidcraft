@@ -2,9 +2,9 @@
 use super::{ImageMethod, Stage, cpu, hdr, setups, studio};
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::{SolveApp, ui_kit};
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_engine::doc::render_settings::{RenderJob, RenderSetup};
-use solidcraft_math::det::DetMath;
 use solidcraft_theme::Tokens;
 use std::sync::{Arc, Weak};
 

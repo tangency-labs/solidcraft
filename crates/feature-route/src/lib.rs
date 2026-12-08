@@ -1,7 +1,7 @@
 //! Measurements on the anchors of SolidCraft cable and hose routes. The engine places the
 //! anchors and checks against parts; this crate computes only on the placed points.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 
 pub mod shape;
 

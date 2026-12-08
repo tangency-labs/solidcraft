@@ -2,7 +2,7 @@
 //! the whole cross-section of a space of any width, and a chamfer's section and its plane, each
 //! against what it must be, and hostile numbers refused as data or answered plainly, never a
 //! panic.
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use super::common::plane_of;

@@ -1,4 +1,4 @@
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::time::Duration;
 
 use serde_json::Value;

@@ -1,4 +1,4 @@
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 
 /// The sketch's 2D point type, for the crate's other modules to take from here.
 pub(crate) use cad_values::Vec2;

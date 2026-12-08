@@ -38,7 +38,7 @@
 //!   bounds. Every run of a line starts where the line does, its glyphs placed along the whole line.
 //!   A text is measured once ([`PaperLines`]) and set from what was measured.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::path::{Path, PathBuf};

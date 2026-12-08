@@ -1,5 +1,5 @@
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
-use solidcraft_math::det::DetMath;
 use std::f64::consts::FRAC_PI_2;
 
 use cad_values::Vec3;

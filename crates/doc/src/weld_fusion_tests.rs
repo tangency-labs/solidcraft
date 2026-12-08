@@ -5,7 +5,7 @@
 //! of a fusion seam with an arc tighter than the weld, or between its widest part and the
 //! resistance seam's.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use cad_values::Vec3;

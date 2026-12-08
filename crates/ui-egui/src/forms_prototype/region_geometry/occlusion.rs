@@ -1872,8 +1872,8 @@ fn covered(bounds: Bounds, polygons: &[Polygon], budget: &mut usize) -> Result<b
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use solidcraft_engine::geom::MeshGeom as _;
-    use solidcraft_math::det::DetMath;
     fn projection(perspective: bool) -> Proj {
         let cam = solidcraft_viewport::Camera {
             target: Vec3::ZERO,

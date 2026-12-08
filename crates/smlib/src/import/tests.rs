@@ -1,9 +1,9 @@
 use super::*;
+use cad_geom::det::DetMath;
 use solidcore_record::brep::{
     Brep as Record, Curve, Curve2, Edge, EdgeUseRef, Face, Loop, OrientedEdge, OrientedFace, Region, Shell, Surface, Vertex,
 };
 use solidcraft_geom::prelude::*;
-use solidcraft_math::det::DetMath;
 
 /// A closed polyhedron record from its corner points and its faces, each a cycle of corner
 /// indices counter-clockwise seen from outside: planar faces, straight edges, canonical order.

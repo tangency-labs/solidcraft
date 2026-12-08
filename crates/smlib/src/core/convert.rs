@@ -24,7 +24,7 @@
 // The SmBrepData records are filled field by field, as FlatToBrepData fills them after ReSet.
 #![allow(clippy::field_reassign_with_default)]
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::borrow::Cow;
 use std::collections::HashMap;
 

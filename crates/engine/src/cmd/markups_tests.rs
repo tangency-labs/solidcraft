@@ -1,8 +1,8 @@
 //! Review markups (`markup.*`): marking faces, following them through rebuilds, the history
 //! marker and configurations, threads and closing, pictures, writers that meet, and hostile input.
 
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
-use solidcraft_math::det::DetMath;
 
 use crate::{EngineError, Session};
 

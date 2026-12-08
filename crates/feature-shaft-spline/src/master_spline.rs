@@ -36,7 +36,7 @@
 //! An outline with a master spline does not repeat around its axis, so it is an outline of one
 //! tooth that goes all the way round, with a pair cycle of a whole turn. Angles are radians, except
 //! the angle a person gives [`placement`] and [`master_spline`], which is degrees.
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::TAU;
 
 use crate::MAX_TEETH;

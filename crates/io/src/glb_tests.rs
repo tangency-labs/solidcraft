@@ -1,6 +1,7 @@
 //! GLB export tests derived from glTF 2.0 and analytically known box geometry.
 
 use super::*;
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use solidcraft_color::srgb::decode8;
 use solidcraft_doc::appearance::{FaceLook, Look};
@@ -8,7 +9,6 @@ use solidcraft_doc::pbr_appearance::PbrParameters;
 use solidcraft_doc::render_optics::OpticalMaterial;
 use solidcraft_doc::{FeatureKind, Model, Operation, point_expr};
 use solidcraft_geom::Vec3Geom;
-use solidcraft_math::det::DetMath;
 
 fn model(body_count: usize) -> (Document, Model) {
     let mut doc = Document::new("GLB box");

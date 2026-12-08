@@ -23,6 +23,7 @@ mod scan_tests;
 mod strip;
 mod wall;
 
+use cad_geom::det::DetMath;
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcore_record::brep::history::Change;
 use solidcore_record::brep::{Brep, Curve, Curve2, Frame, Loop, Surface};
@@ -32,7 +33,6 @@ use solidcraft_kernel::api::forms as form;
 use solidcraft_kernel::assemble::{AFace, AUse, Assembly, AssemblyError};
 use solidcraft_kernel::offset::{Surf, surf_of};
 use solidcraft_kernel::{KernelError, Result, guard};
-use solidcraft_math::det::DetMath;
 use solidcraft_math::numbered::{NumberedLoop, NumberedRegion};
 use solidcraft_math::prelude::*;
 

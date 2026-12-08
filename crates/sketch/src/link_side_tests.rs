@@ -7,7 +7,7 @@ use crate::{
     Analysis, ConstraintKind, SolveReport, flips_from_stored, side_flips_from_stored, solve, solve_after_edit, solve_after_link_move,
     solve_after_value_edit,
 };
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 
 fn source() -> LinkSource {
     LinkSource::SketchCurve { sketch: 1, curve: "rail".into() }

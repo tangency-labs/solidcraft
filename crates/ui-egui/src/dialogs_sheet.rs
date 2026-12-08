@@ -6,6 +6,7 @@
 use crate::dialogs::put;
 use crate::dialogs::tool_body::{ToolBody, render};
 use crate::tool_form::{Accessory, Content, Control, Field, Report};
+use cad_geom::det::DetMath;
 use cad_values::{Vec2, Vec3};
 use egui::{Align2, Color32, FontId, Pos2, Rect, Stroke, pos2, vec2};
 use serde_json::{Map, Value, json};
@@ -16,7 +17,6 @@ use solidcraft_engine::doc::sheet::SheetRule;
 use solidcraft_engine::doc::{CornerJoinKind, FeatureKind, FoldSide, ModelState, ProfileSel, SheetEdgeName};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::io::{DxfExportProfile, DxfLinetype, DxfRole, DxfRoleStyle};
-use solidcraft_math::det::DetMath;
 use solidcraft_panel_layout::form::Quantity;
 
 use crate::SolveApp;

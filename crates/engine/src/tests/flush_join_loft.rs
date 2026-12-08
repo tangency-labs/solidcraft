@@ -6,8 +6,8 @@
 //! face are faces of the loft, which curve and lean: the faces cannot be pushed apart, and the join failed with "Union: no result".
 //! (With a 40 degree bend the retry with the tool displaced joins it; with this bend that retry fails too.)
 
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
-use solidcraft_math::det::DetMath;
 use std::f64::consts::PI;
 
 use super::*;

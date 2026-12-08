@@ -1,6 +1,6 @@
 use crate::prelude::*;
+use cad_geom::det::DetMath;
 use serde::{Deserialize, Serialize};
-use solidcraft_math::det::DetMath;
 
 use cad_values::Vec3;
 

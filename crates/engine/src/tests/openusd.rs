@@ -3,8 +3,8 @@
 //! file, the prim tree as nested components. Expected boxes are those the design's own
 //! dimensions give; nothing is taken from SolidCraft's output.
 
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
-use solidcraft_math::det::DetMath;
 
 use super::run;
 use crate::*;

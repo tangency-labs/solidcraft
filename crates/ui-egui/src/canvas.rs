@@ -7,6 +7,7 @@
 
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::ui_kit::{Container, Surface};
+use cad_geom::det::DetMath;
 use cad_values::{Vec2, Vec3};
 use egui::{Color32, Pos2, Stroke, vec2};
 use solidcraft_engine::Sel;
@@ -14,7 +15,6 @@ use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{ObjectEnd, PatternDistance};
 use solidcraft_engine::geom::Mesh;
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_math::det::DetMath;
 
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
@@ -4074,7 +4074,7 @@ pub(crate) fn arrow_wide(painter: &egui::Painter, a: Pos2, b: Pos2, col: Color32
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_math::det::DetMath;
+    use cad_geom::det::DetMath;
 
     #[test]
     fn a_new_handle_takes_only_an_unclaimed_press_on_its_own_layer() {
@@ -4790,9 +4790,9 @@ mod tests {
 #[cfg(test)]
 mod taper_limit_tests {
     use super::{taper_limits, taper_radii};
+    use cad_geom::det::DetMath;
     use cad_values::{Loop2, Region2, Vec2};
     use solidcraft_engine::geom::prelude::*;
-    use solidcraft_math::det::DetMath;
 
     /// #1602: a drag stops just short of the taper that closes the profile, either way.
     #[test]

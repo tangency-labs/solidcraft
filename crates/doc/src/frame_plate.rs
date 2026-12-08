@@ -1,6 +1,6 @@
 //! Mounting plates: a perforated planar profile extruded as a separate fabrication body.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 
 use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};

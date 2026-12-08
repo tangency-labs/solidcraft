@@ -14,7 +14,7 @@
 //! whose chords cannot be cut to [`CHORD`] is refused ([`Edge::of`] is `None`). Lines and arcs
 //! are measured in closed form, from the nearer end of a segment so that large coordinates keep
 //! their clearance.
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 use cad_values::Seg2;

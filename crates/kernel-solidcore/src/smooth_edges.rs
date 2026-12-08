@@ -18,13 +18,13 @@
 //! A drawing view's tangent edges are wider ([`tangent_joins`]): every join whose faces meet
 //! with one tangent plane (G1) at every station, a fillet's boundary included, and never an
 //! authored split.
+use cad_geom::det::DetMath;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Brep, Loop, Shell};
 use solidcraft_geom::Mesh;
 use solidcraft_geom::prelude::*;
-use solidcraft_math::det::DetMath;
 
 use crate::body::Body;
 
@@ -391,9 +391,9 @@ fn whole_joins(record: &Brep, measured: &[usize], smooth: &mut [bool], mut work:
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use solidcore_record::brep::Surface;
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
-    use solidcraft_math::det::DetMath;
 
     fn circle(radius: f64, count: usize) -> Loop2 {
         let step = std::f64::consts::TAU / count as f64;

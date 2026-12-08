@@ -4,7 +4,7 @@
 //! one visits on a 1000-piece outline.
 use super::*;
 use crate::tests::Lcg;
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::cell::Cell;
 
 thread_local! {

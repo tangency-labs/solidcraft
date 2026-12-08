@@ -35,7 +35,7 @@
 //! turned view is placed at a point, no view lines up with a turned view, and no section or auxiliary view
 //! is made from one yet; at most [`MAX_VIEWS`] views, listed by id ([`Drawing::add_views`]).
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 

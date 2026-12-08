@@ -440,7 +440,7 @@ impl crate::walk::Walk for Definition {
 mod tests {
     use super::*;
     use crate::kernel::history::BodyHistory;
-    use solidcraft_math::det::DetMath;
+    use cad_geom::det::DetMath;
 
     fn assert_surface_cell_owners(fit: &ProfileFit, cage: &Cage) {
         let roots = fit.patch_roots.as_ref().expect("the fitted surface must retain its CAD cells");

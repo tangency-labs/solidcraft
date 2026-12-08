@@ -2,9 +2,9 @@
 use crate::schema::TypedContract;
 use crate::schema::render_stage::{BackdropKind, BackdropParams, ClearParams, GroundParams, StageSaved};
 use crate::{Result, Session, params::bad};
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_doc::render_settings::{RenderJob, RenderSetup};
-use solidcraft_math::det::DetMath;
 use solidcraft_render::{
     ProductScene,
     job::CancelToken,

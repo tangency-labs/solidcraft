@@ -1,5 +1,5 @@
-use solidcraft_math::det;
-use solidcraft_math::det::DetMath;
+use cad_geom::det;
+use cad_geom::det::DetMath;
 
 #[test]
 fn secondary_alignment_panel_is_available_for_joint_creation() {

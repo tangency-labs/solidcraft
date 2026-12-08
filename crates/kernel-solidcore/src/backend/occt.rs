@@ -22,7 +22,7 @@
 //! history is not carried yet, so a result has none ([`Exported::history`] is `None`), which the
 //! record's rules allow: a kernel that can't report history exactly reports none.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::sync::OnceLock;
 
 use occt_capi::{Boolean, Shape};
@@ -509,7 +509,7 @@ impl Modelling for Occt {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_math::det::DetMath;
+    use cad_geom::det::DetMath;
 
     /// The kernel a test asks, as the router's choice (crates/kernel's `foreign`) would send an
     /// operation: Open CASCADE unless a test chooses solidcore. Per thread; the tests that count

@@ -5,7 +5,7 @@
 //! measurement. Also the certificates of the chords: the enclosures of `bound`, the proved
 //! sampling of curves, arcs and splines, and the old sampling kept as the oracle that the proved
 //! one is never coarser.
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
 use super::common::{Dice, check_outline, lift, not_proved, out_of_range, typed_why, why};

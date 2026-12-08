@@ -13,13 +13,13 @@
 //! (2nd ed.), §27.8 (a length scaled by its largest component before squaring, so that it can't
 //! overflow).
 
+use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::cell::Projection;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::section::validate_plane;
 use solidcraft_kernel::affine;
-use solidcraft_math::det::DetMath;
 
 use crate::{DocError, Result};
 

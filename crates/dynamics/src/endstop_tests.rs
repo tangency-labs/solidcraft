@@ -5,7 +5,7 @@
 //! compliant stop's half period, and hostile input.
 
 use crate::*;
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 
 const G: f64 = STANDARD_GRAVITY;
 

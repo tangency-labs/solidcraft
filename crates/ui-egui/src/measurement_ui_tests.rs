@@ -1,10 +1,10 @@
 //! World-axis component dimensions use the same endpoints as the displayed measurement.
 use crate::dialogs::Kind;
 use crate::scenario::Harness;
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_math::det::DetMath;
 
 fn result(h: &Harness) -> &Value {
     match &h.app.dialog.as_ref().unwrap().kind {

@@ -2,7 +2,7 @@
 //! as if the faces went on and cut by the opening (the blend-overflow decision, 237f0ae74), so it
 //! never bridges it; one that stops short builds as it always did.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 use std::path::Path;
 

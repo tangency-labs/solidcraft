@@ -48,7 +48,7 @@
 //! cell, whole or trimmed, is measured against the outline as drawn and left solid when it comes
 //! nearer than a web.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 

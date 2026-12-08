@@ -2,7 +2,7 @@
 //! sketch's own geometry held on it. The new entities are made first; the sketch's curves and
 //! constraints on the old ones move to the new ones that match them (the same corner, the same
 //! circle, the same side or the piece of it that is left); only then do the old ones go.
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cad_values::Vec2;

@@ -19,7 +19,7 @@
 //! window thread through `SolveApp::run`), pointer work through queued input as the control
 //! channel sends it, one event a frame.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::time::Instant;
 
 use serde_json::{Value, json};

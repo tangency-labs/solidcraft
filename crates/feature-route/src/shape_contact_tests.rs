@@ -2,7 +2,7 @@
 //! counts of the segment distances each one evaluates.
 
 use super::*;
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 
 fn v(x: f64, y: f64, z: f64) -> Vec3 {
     Vec3::new(x, y, z)

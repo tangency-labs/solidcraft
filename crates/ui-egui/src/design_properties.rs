@@ -11,8 +11,8 @@
 //! about; both are `ui_kit::Window` cards. While the card is open, [`overlay`] marks the centre
 //! of mass in the view with the principal axes standing out of it.
 
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_math::det::DetMath;
 use std::sync::Arc;
 
 use cad_values::Vec3;

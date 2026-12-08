@@ -1,7 +1,7 @@
 //! Straight-sided splines and serrations: every piece exact, every piece where its construction
 //! puts it, the hub at the clearance asked for all round, and the turning play the same as the play
 //! found by turning the hub.
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{PI, TAU};
 
 use super::common::{HOSTILE, HOSTILE_COUNTS, check_outline, dist, sound};

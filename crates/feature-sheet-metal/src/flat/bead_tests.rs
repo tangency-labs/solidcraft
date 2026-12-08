@@ -1,7 +1,7 @@
 //! A bead on one flat panel, folded where it lies: its faces and what each is, its footprint in
 //! the flat, its outline and note, its refusals, its clearance test and where a sketch line on the
 //! panel's faces lies in the chart, each against the section's closed form.
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
 
 use super::super::{Panel, Rigid2, Rigid3, Sheet, Surface, develop, fold};

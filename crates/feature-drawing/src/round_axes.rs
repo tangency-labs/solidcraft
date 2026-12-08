@@ -4,7 +4,7 @@
 //! a fillet's quarter round, a bend or a slot's end has none. Read from the body record's analytic
 //! labels and its edges' own curves, so no mesh decides it. The caller names the rims and draws.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 

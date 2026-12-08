@@ -5,7 +5,7 @@
 //! middle of one tooth on +x. Each flank is sampled, so the tooth is a polyline whose points
 //! all lie on the true involute.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{PI, TAU};
 
 /// What defines a spur gear.
@@ -162,7 +162,7 @@ fn build(g: &GearSpec, ra: f64, rf: f64) -> Result<Vec<[f64; 2]>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_math::det::DetMath;
+    use cad_geom::det::DetMath;
 
     fn radius(p: &[f64; 2]) -> f64 {
         p[0].det_hypot(p[1])

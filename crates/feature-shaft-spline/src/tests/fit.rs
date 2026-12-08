@@ -5,7 +5,7 @@
 //! 1e-8 of it), and for an external tooth also the rack that cuts it: every point of a fitted flank
 //! or fillet must lie within the tolerance of the rack's surface at the instant the rack passes
 //! closest.
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{PI, TAU};
 
 use super::basics::old_sampled;

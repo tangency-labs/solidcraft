@@ -10,7 +10,7 @@
 //! moved and turned with its path (T216); and a spot built from a sketch point and normal, the same
 //! spot wherever it is placed.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use cad_values::{Plane, Seg2, Vec2, Vec3};

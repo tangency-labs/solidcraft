@@ -3,7 +3,7 @@
 //! (Liberation Sans: 2048 units per em, a cap height of 1409) or from `TextMetrics`. Named families
 //! are looked up in the repository's own fonts, never the computer's.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::path::PathBuf;
 
 use cad_values::Vec2;

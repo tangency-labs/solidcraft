@@ -1360,8 +1360,8 @@ fn fair(s: &mut Session, p: &Value) -> Result<Value> {
 mod tests {
     use super::*;
     use crate::Session;
+    use cad_geom::det::DetMath;
     use serde_json::json;
-    use solidcraft_math::det::DetMath;
 
     fn run(s: &mut Session, c: &str, p: Value) -> Value {
         s.execute(c, &p).unwrap_or_else(|e| panic!("{c}: {e}"))

@@ -59,7 +59,7 @@
 //! spots at a pitch, are not built yet; a seam whose faces turn past a quarter turn from the
 //! start's line (round most of a tube, say) is refused: split it where the sheet curves away.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};

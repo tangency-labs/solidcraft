@@ -6,7 +6,7 @@
 //! its surface's whole parameter box: a 10 mm square, or a quarter of a cylinder of radius 10 and
 //! height 10.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 use super::trim::{extend_sheet, untrim_face};

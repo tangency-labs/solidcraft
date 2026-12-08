@@ -43,8 +43,8 @@
 //!
 //! The same files drive the live app over the control channel for screenshots.
 
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_math::det::DetMath;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;

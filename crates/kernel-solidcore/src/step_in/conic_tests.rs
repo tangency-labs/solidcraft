@@ -2,7 +2,7 @@
 //! parallel to its axis meets it in a hyperbola, by a plane parallel to a generator in a
 //! parabola. Hand-written files, volumes against closed forms.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_4, PI};
 
 use super::*;

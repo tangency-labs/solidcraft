@@ -1,6 +1,6 @@
 use super::*;
 use crate::history::BodyHistory;
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 
 /// `p` moved by the column-major affine `matrix`.
 fn moved(matrix: [[f64; 4]; 4], p: [f64; 3]) -> Vec3 {

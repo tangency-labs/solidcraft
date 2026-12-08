@@ -1,7 +1,7 @@
 //! Involute spur gears (#6796): a tooth outline from `gear_profile`, sketched and extruded like
 //! any other feature, so the gear stays an ordinary component.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::sync::Arc;
 
 use serde_json::{Value, json};

@@ -338,9 +338,9 @@ fn snap_fit(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use cad_values::Vec3;
     use solidcraft_geom::prelude::*;
-    use solidcraft_math::det::DetMath;
     use std::f64::consts::PI;
 
     use serde_json::{Value, json};

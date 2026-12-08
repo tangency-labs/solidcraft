@@ -7,7 +7,7 @@ use crate::tolerance::{
     DecimalsRow, DimensionWarning, Frame, GeneralTolerance, Indicator, RangeRow, Repeat, Role, Tolerance, TolerancePresentation, ToleranceText,
 };
 use crate::{DocError, Result};
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 
 fn value(nominal: f64, tolerance: Tolerance) -> DimensionValue {
     DimensionValue {

@@ -5,7 +5,7 @@
 //! file says is named in a warning, with both figures: a face left out, a hole not cut or a part
 //! placed wrong shows there, where the import would otherwise look whole.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::{HashMap, HashSet};
 
 use cadmpeg_ir::declared_measures::{DeclaredMeasureProvenance, DeclaredQuantity, DeclaredTarget};

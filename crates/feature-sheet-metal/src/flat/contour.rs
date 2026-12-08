@@ -12,7 +12,7 @@
 //! How an arc's ends move: finding `develop.contour--long-arc-cut-short-at-its-corners`.
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::BTreeSet;
 use std::f64::consts::TAU;
 
@@ -230,7 +230,7 @@ fn shifted_crossing(a: Shifted, b: Shifted, corner: Vec2) -> Option<Vec2> {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
+    use cad_geom::det::DetMath;
     use std::f64::consts::PI;
 
     use super::*;

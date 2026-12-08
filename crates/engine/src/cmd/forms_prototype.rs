@@ -1338,7 +1338,7 @@ fn close(s: &mut Session, _: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_math::det::DetMath;
+    use cad_geom::det::DetMath;
 
     #[test]
     fn cancelled_form_command_restores_source_and_edit_history() {

@@ -25,7 +25,7 @@
 //! - `M30` ends the program. Anything else is a warning, not an error. A drill file with no
 //!   holes reads as empty with a warning; text with nothing of a drill file in it is refused.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cad_values::Vec2;

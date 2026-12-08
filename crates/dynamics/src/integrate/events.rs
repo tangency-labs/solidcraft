@@ -14,7 +14,7 @@ use super::{Pending, Run, at_time};
 use crate::endstop::{Impact, ImpactOn, MAX_IMPACTS, StopLaw};
 use crate::model::Integrator;
 use crate::{DynamicsError, Result};
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 
 /// Halvings of a step cut back to a crossing at most.
 const MAX_BISECTIONS: usize = 100;

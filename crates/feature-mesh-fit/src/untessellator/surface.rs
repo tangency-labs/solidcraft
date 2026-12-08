@@ -1,7 +1,7 @@
 //! The analytic surfaces and their distance and normal at a point (regionGrow.surfaceEval).
 
 use super::geom::*;
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Kind {

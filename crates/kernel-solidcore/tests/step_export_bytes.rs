@@ -18,7 +18,7 @@
 //! `STEP_EXPORT_BYTES_PRINT=1` prints the table instead of checking it.
 
 // The adapter's own tests and examples, written against the router's name for it.
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 
 extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
 

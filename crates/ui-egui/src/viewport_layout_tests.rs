@@ -1,8 +1,8 @@
 use super::*;
 use crate::scenario::Harness;
 use crate::viewport::NavMode;
+use cad_geom::det::DetMath;
 use serde_json::json;
-use solidcraft_math::det::DetMath;
 use solidcraft_viewport::StandardView;
 
 /// SolidCraft's default navigation bar measured on `canvas` with `caps`.

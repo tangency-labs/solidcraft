@@ -159,8 +159,8 @@ mod tests {
     use super::super::tests::Lcg;
     use super::*;
     use crate::prelude::*;
+    use cad_geom::det::DetMath;
     use cad_values::Vec3;
-    use solidcraft_math::det::DetMath;
 
     /// A double-double number: `hi + lo` with `|lo|` at most half an ulp of `hi`, about 106 bits.
     /// The reference the curves are checked against, independent of this module's intervals.

@@ -1,5 +1,5 @@
 //! Outlines against values worked out by hand, and against the solids' intersection.
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use cad_values::{Loop2, Vec2};

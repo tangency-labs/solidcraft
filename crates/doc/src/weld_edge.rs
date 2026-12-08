@@ -51,7 +51,7 @@
 //! and a stack whose width changes along the path (each piece takes the width at its start) give a
 //! notice. Past the standard's own limit for a proud end the notice names it (Q135).
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
 
 use solidcraft_kernel::curves as curve;

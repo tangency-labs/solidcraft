@@ -11,9 +11,9 @@
 //! (Top 90°, Bottom −90°), and a positive roll turns the model clockwise on screen.
 
 use crate::ui_kit::BackingTooltipExt as _;
+use cad_geom::det::DetMath;
 use egui::{Align2, FontId, Rect, Sense, pos2, vec2};
 use serde_json::json;
-use solidcraft_math::det::DetMath;
 use solidcraft_viewport::{Camera, ViewAngles};
 
 use crate::SolveApp;

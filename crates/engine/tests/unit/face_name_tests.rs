@@ -1,7 +1,7 @@
 //! Faces by name: `model.faces` lists a point on each face (and a cylinder's axis and radius), and
 //! the commands that take a face as a point take the name `model.faces` lists instead.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use cad_values::Vec3;

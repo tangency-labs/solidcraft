@@ -514,7 +514,7 @@ impl Body {
 mod tests {
     use super::*;
     use crate::{box_solid, fillet, shell, transform_matrix};
-    use solidcraft_math::det::DetMath;
+    use cad_geom::det::DetMath;
 
     /// The corner points of face `i` of `b`, from its record.
     fn face_points(b: &Body, i: usize) -> Vec<Vec3> {

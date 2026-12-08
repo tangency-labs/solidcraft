@@ -1,5 +1,5 @@
 //! The outline of a toothed part: one tooth as a chain of pieces, repeated around the axis.
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::TAU;
 
 use crate::Refused;

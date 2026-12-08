@@ -12,7 +12,7 @@
 //! revalidate. Derived serialization does not validate; validate before encoding too. Transport
 //! callers must also cap encoded bytes/nesting before serde allocates.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{PI, TAU};
 
 use serde::{Deserialize, Serialize};

@@ -5,11 +5,11 @@ use super::{
     key,
     symmetry::Symmetry,
 };
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::tess::SurfaceJet;
-use solidcraft_math::det::DetMath;
 use std::collections::BTreeSet;
 
 mod continuation;

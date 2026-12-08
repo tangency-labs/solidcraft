@@ -1,7 +1,7 @@
 //! Quantities and geometry with their units in their types. Lengths are millimetres, angles
 //! radians. In JSON a quantity is its number, a point or direction its `[x, y, z]`.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::fmt;
 use std::ops::{Add, Div, Mul, Neg, Sub};
 

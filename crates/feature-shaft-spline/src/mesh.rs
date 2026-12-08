@@ -9,7 +9,7 @@
 //! The distance is measured from the points of each outline to the chords of the other, so it is as
 //! fine as the outlines are: with chords of a few thousandths of a millimetre it is good to a
 //! millionth.
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::cell::Cell;
 
 use crate::MAX_LENGTH;

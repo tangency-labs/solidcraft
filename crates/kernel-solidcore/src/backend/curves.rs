@@ -315,7 +315,7 @@ impl Curves for Solidcore {
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
-    use solidcraft_math::det::DetMath;
+    use cad_geom::det::DetMath;
 
     /// One cubic, (t, t³) on 0..2, held as two Bézier spans joined at t = 1: joined, every copy
     /// of that knot comes out, since the curve is one polynomial there, and what is left is that

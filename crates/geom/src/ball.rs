@@ -147,7 +147,7 @@ fn shuffle(p: &mut [Vec3]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_math::det::DetMath;
+    use cad_geom::det::DetMath;
 
     /// Points from a fixed generator in the cube [-1, 1]³.
     fn cloud(n: usize, seed: u64) -> Vec<Vec3> {

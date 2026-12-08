@@ -20,7 +20,7 @@
 //! no option. The handles are published as `frame_anchor:<anchor>`, `frame_anchor:position`,
 //! `frame_anchor:arrow_a`, `frame_anchor:arrow_b` and `frame_anchor:rotate` for `ui.handles`.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::cell::RefCell;
 use std::sync::{Arc, Weak};
 

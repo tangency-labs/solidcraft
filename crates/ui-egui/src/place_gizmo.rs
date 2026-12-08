@@ -26,7 +26,7 @@
 //! its key. Most tools keep their place as the face item of one input ([`PlaceSource::Input`]): the
 //! marker reads it from there and moves it by replacing the item, as a click on the input does.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 
 mod boss;
 mod emboss;

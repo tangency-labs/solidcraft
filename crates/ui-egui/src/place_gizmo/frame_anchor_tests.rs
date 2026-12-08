@@ -2,10 +2,10 @@
 //! click sets the anchor, the marker's drag sets `locate` or snaps to a dot; off, or with
 //! unfinished values, nothing is drawn.
 
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::frame::{Anchor, SectionView};
-use solidcraft_math::det::DetMath;
 
 use super::*;
 use crate::dialogs_frame::{ANCHORS, Member};

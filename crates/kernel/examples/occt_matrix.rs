@@ -16,7 +16,7 @@
 //! looser when one of them is larger on Open CASCADE than on solidcore by more than 1e-15 (the
 //! last bits of a double), and is counted again when it is also above 1e-12.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 use std::time::Instant;
 

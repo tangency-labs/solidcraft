@@ -3,7 +3,7 @@
 //!
 //! The bodies are solidcore's own boxes, cylinders and linear sweeps (and booleans of them).
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use std::sync::mpsc;

@@ -1,6 +1,6 @@
 //! Timeline evaluation.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 
 #[path = "eval_overlap.rs"]
 mod overlap;

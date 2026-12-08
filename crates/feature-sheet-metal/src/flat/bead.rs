@@ -22,7 +22,7 @@
 //!
 //! Deviations: none (no upstream counterpart).
 use crate::data::{Bead, BeadFace, BeadForm, BeadOutline, BeadPart, FormEdge, FormFace, FormSurface};
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use super::fold::Fold;

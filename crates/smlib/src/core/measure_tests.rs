@@ -6,7 +6,7 @@ use super::{counts, mass_properties, solid_count};
 use crate::check::CheckLevel;
 use crate::measure::MEASURE_ACCURACY;
 use crate::measure::closed::{self, Closed};
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 
 /// The tolerance every quantity meets, relative.
 const TOL: f64 = 1e-9;

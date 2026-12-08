@@ -9,7 +9,7 @@
 //! (also following the shells turned, moved and read back), with a dimple refused as not built yet,
 //! and an edge zone held to a hair past the band left out.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use solidcraft_kernel::api::record::Vec3;

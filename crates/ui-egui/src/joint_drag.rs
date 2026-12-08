@@ -22,7 +22,7 @@
 //! at least the part's size. The point alone leaves the part free to spin about the line through
 //! the pivot and the point, and a grab near the pivot would turn it far for a small move.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -459,12 +459,12 @@ pub(crate) fn leave(app: &mut SolveApp) {
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use cad_values::Vec3;
     use serde_json::{Value, json};
     use solidcraft_engine::Sel;
     use solidcraft_engine::doc::{apply_point, joints};
     use solidcraft_engine::geom::prelude::*;
-    use solidcraft_math::det::DetMath;
 
     use crate::scenario::Harness;
     use crate::test_support::play;

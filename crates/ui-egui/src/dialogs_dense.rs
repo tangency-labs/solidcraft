@@ -2522,7 +2522,7 @@ pub(crate) fn edge_on_origin_planes(cam: &solidcraft_viewport::Camera) -> Vec<&'
 mod tests {
     use super::*;
     use crate::scenario::{self, Harness};
-    use solidcraft_math::det::DetMath;
+    use cad_geom::det::DetMath;
 
     #[test]
     fn switching_pattern_method_restores_its_angles_and_options() {

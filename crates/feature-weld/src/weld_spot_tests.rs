@@ -5,7 +5,7 @@
 //! that does not take it. Moved from solidcore's `weld_spot`, `weld_spot_site` and ops'
 //! `weld_spot_looks` tests (#18409).
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use solidcraft_kernel::api::record::Vec3;

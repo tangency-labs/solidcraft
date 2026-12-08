@@ -10,6 +10,7 @@
 //! - The kept side is a region of the parent's plane ([`CuttingLine::kept`]), the shape a cutting
 //!   tool is extruded from.
 
+use cad_geom::det::DetMath;
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::Aabb2;
@@ -17,7 +18,6 @@ use solidcraft_geom::cell::Projection;
 use solidcraft_geom::drawing_view::ProjectedSide;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::section::validate_plane;
-use solidcraft_math::det::DetMath;
 
 use super::require;
 use crate::{DocError, Result};

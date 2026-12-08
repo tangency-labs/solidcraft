@@ -8,10 +8,10 @@
 //! floors an arc's tolerance at a millionth of its radius and caps a piece at 4096 steps, both
 //! coarser than asked, without a word.
 
+use cad_geom::det::DetMath;
 use cad_values::{Seg2, Vec2};
 use solidcraft_geom::paper::{GridPath, GridPoint, Invalid, Piece};
 use solidcraft_geom::prelude::*;
-use solidcraft_math::det::DetMath;
 
 type Result<T> = std::result::Result<T, Invalid>;
 

@@ -14,6 +14,7 @@
 //! order asked: the neighbour as a height over its tangent plane to that order
 //! (`solidcraft_geom::linkage`).
 
+use cad_geom::det::DetMath;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
@@ -23,7 +24,6 @@ use solidcraft_geom::fill_general::{Across, MAX_FILL_POINTS, Station};
 use solidcraft_geom::fill_iso::{IsoEdge, IsoFill, IsoSpec};
 use solidcraft_geom::fill_matched::{MatchedFill, MatchedSpec};
 use solidcraft_geom::prelude::*;
-use solidcraft_math::det::DetMath;
 
 use crate::body::Body;
 use crate::bridge::Continuity;
@@ -1183,12 +1183,12 @@ pub(crate) fn face_tolerance(body: &Body) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use solidcore_ops::eval_curve::ExactCurve;
     use solidcore_ops::eval_surface::ExactSurface;
     use solidcore_record::brep::{self as b};
     use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
     use solidcraft_geom::prelude::*;
-    use solidcraft_math::det::DetMath;
 
     use crate::body::Body;
     use crate::boolean_record::tests::{Reach, checked};

@@ -11,7 +11,7 @@ use crate::endstop::{Bound, Impact, ImpactOn, MAX_IMPACTS};
 use crate::model::{Integrator, MAX_MAGNITUDE, MAX_STEPS, Model, Settings};
 use crate::system::{StopPush, System};
 use crate::{DynamicsError, Result, Sample, Stats, Trajectory};
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 
 mod events;
 

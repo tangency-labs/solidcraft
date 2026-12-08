@@ -11,6 +11,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+# det: the transcendental functions, the same bits on every platform (#13866).
+cad-geom = { workspace = true }
 thiserror = { workspace = true }
 solidcore-record = { workspace = true }
 cad-values = { workspace = true }

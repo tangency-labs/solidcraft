@@ -1,9 +1,9 @@
 //! Tests for [`super`]: bores read from a record's faces, and the stacks among bodies' bores.
 //! Every expected value is derived by hand from the fixture's geometry.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use solidcore_record::brep::{Brep, Curve, Curve2, Edge, Face, Frame, Loop, OrientedEdge, OrientedFace, Shell, Surface};
-use solidcraft_math::det::DetMath;
 
 use super::{Bore, Options, Slot, bores, stacks};
 
@@ -685,8 +685,8 @@ fn too_many_nearly_coaxial_holes_refuse() {
 /// (`reference`), on seeded random inputs and on the inputs the indexes must not trust, and the
 /// counts of the comparisons the indexes save.
 mod parity {
+    use cad_geom::det::DetMath;
     use cad_values::Vec3;
-    use solidcraft_math::det::DetMath;
     use solidcraft_math::prelude::*;
 
     use super::super::{

@@ -4,12 +4,12 @@
 //! distance from a round item's centre or axis (see [`super::measure_shape`]) and, where both
 //! have a direction (planar faces, straight edges), the angle.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_geom::mesh_distance::TriangleSet;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Mesh, UnitVec3};
-use solidcraft_math::det::DetMath;
 
 use super::measure_shape::{Shape, Slot, add_round, centre};
 use crate::params::bad;

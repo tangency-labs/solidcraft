@@ -2,7 +2,7 @@
 //! display mesh's triangles, which run inside a curve (#9086, #12372).
 #![allow(clippy::unwrap_used)]
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::TAU;
 
 use serde_json::Value;

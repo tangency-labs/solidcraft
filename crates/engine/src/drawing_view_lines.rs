@@ -5,7 +5,7 @@
 //! on paper. There, an edge that is a circle, or part of one, in a plane parallel to the view is
 //! drawn as its exact arc ([`exact_arcs`]), cut where the mesh says its visibility changes.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cad_values::{Plane, Seg2, Vec2, Vec3};
@@ -692,7 +692,7 @@ fn refused(e: Refused) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_math::det::DetMath;
+    use cad_geom::det::DetMath;
 
     /// A view's lines refused say what happened and what to do on a drawing, never in a DXF's terms.
     #[test]

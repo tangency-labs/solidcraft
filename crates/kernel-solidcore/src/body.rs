@@ -1,8 +1,8 @@
+use cad_geom::det::DetMath;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self, Brep, Curve, Loop, Shell, Surface};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb3, Mesh};
-use solidcraft_math::det::DetMath;
 
 use crate::form_cell::FormCell;
 use crate::history::BodyHistory;

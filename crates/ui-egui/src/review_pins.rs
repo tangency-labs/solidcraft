@@ -21,7 +21,7 @@
 //! two seconds. Which face a new pin means is decided by `markup.add` on the exact geometry: the window
 //! sends the body and the point under the pointer, never a mesh triangle's face.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 use std::sync::Arc;
 

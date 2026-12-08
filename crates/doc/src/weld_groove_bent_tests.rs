@@ -9,7 +9,7 @@
 //! from its toe face 4 down to the plate, from the outside of the bend and from the inside; the
 //! plate passed first, and the sheet standing 1 off the plate, refused.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::FRAC_PI_2;
 
 use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};

@@ -2,11 +2,11 @@
 //! getting an end plate (and a face plate when the type has one) drilled with the type's holes.
 use crate::expr::{Kind, Value};
 use crate::{DocError, Document, Expr, Feature, FeatureKind, ModelBody, ModelState, PlaneRef, Result, frame};
+use cad_geom::det::DetMath;
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::{self as kernel, Body, BoolOp};
-use solidcraft_math::det::DetMath;
 use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_PI_2, PI};
 
@@ -906,8 +906,8 @@ fn cuts_steel(section: &[Vec<[f64; 2]>], a: Vec2, b: Vec2, r: f64) -> bool {
 mod tests {
     use super::*;
     use crate::{Expr, FeatureKind, PlaneRef};
+    use cad_geom::det::DetMath;
     use solidcraft_kernel::api::{Plane, Vec3};
-    use solidcraft_math::det::DetMath;
 
     fn e(s: &str) -> Expr {
         Expr::from(s)

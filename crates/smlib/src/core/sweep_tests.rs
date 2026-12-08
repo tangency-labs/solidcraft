@@ -3,7 +3,7 @@
 //!
 //! The profiles are built straight into solidcore curves from the curve lists.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::sync::mpsc;

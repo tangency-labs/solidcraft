@@ -3,7 +3,7 @@
 //! hole's rim. Each chamfer's cross-section is a triangle revolved about the axis, so its volume
 //! is the triangle's area times the path of its centroid (Pappus).
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};

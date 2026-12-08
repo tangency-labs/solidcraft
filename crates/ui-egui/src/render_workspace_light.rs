@@ -2,12 +2,12 @@
 use super::{ImageMethod, RenderSelection, cpu, setups, studio};
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::{SolveApp, ui_kit};
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_engine::doc::render_settings::{CpuJob, GpuJob, RenderJob, RenderSetup, SkyEnvironment};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::render::job::{AreaLights, StudioLighting};
 use solidcraft_engine::schema::render_lights::{Geometry, Light, LightIdRemap, Visibility};
-use solidcraft_math::det::DetMath;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct View {

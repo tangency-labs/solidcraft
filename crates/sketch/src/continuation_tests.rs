@@ -3,9 +3,9 @@
 //! dimension edits from its previous solved state, with every failure that remains proven
 //! infeasible; an edit the continuation cannot reach, solved in steps; and the solve without
 //! continuation when nothing it could help with changed.
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
-use solidcraft_math::det::DetMath;
 
 use crate::construct::switch;
 use crate::model::{ConstraintKind, CurveKind, Sketch};

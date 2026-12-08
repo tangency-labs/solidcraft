@@ -4,10 +4,10 @@
 
 use super::Vec2;
 use crate::Session;
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
-use solidcraft_math::det::DetMath;
 use solidcraft_sketch::{CurveKind, LinkGeom, Sketch};
 
 #[test]

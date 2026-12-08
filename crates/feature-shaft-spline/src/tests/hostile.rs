@@ -6,7 +6,7 @@
 //! public function is there that the list does not name (or the list names one that is gone), and
 //! the sweep records every function it calls and fails when one on the list was not called: a new
 //! public function fails this test until the sweep calls it.
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::BTreeSet;
 use std::f64::consts::PI;
 

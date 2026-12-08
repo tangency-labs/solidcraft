@@ -1,6 +1,6 @@
 use super::*;
+use cad_geom::det::DetMath;
 use solidcraft_kernel_api::record::brep::{Curve2, Face, OrientedEdge, Vertex};
-use solidcraft_math::det::DetMath;
 
 const L: f64 = 80.0;
 const R: f64 = 10.0;

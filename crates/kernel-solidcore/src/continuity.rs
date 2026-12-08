@@ -19,6 +19,7 @@
 //! [`crate::smooth_edges`] decides whether a join needs a *display* line; this module measures
 //! the join, and backs the engine's `inspect.continuity`.
 
+use cad_geom::det::DetMath;
 use serde::Serialize;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
@@ -26,7 +27,6 @@ use solidcore_ops::eval_surface::{SectionJet, normal_section};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b};
 use solidcraft_geom::prelude::*;
-use solidcraft_math::det::DetMath;
 
 use crate::body::Body;
 use crate::continuity_order::Continuity;

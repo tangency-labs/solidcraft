@@ -1,7 +1,7 @@
 //! Dimensions on drawing views found again in the model (W19b, #4896): an 80 x 40 x 30 box from
 //! the origin (length along X, width along Y, height along Z), every value worked by hand.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::BTreeSet;
 use std::f64::consts::FRAC_1_SQRT_2;
 use std::sync::Arc;

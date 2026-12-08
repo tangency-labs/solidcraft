@@ -11,7 +11,7 @@
 
 use super::geom::*;
 use super::mesh::{Mesh, exact_key};
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 
 /// The boundary between the groups `owner` paints (facets < 0 belong to none, and border nothing): its vertices'

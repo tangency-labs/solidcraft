@@ -4,12 +4,12 @@
 //! `viewBox`; y is flipped so the drawing reads upright in the sketch. A shape the file draws
 //! through a reference (a `use` element) is read where the reference stands (#15538).
 
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::curves::CubicStanding;
-use solidcraft_math::det::DetMath;
 use std::collections::HashMap;
 use std::ops::Range;
 

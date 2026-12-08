@@ -1,6 +1,6 @@
 //! Public path conversion and DXF readback acceptance, using original analytic fixtures.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU};
 
 use cad_values::{Loop2, MAX_BEZIER_CTRL, Seg2, Vec2};

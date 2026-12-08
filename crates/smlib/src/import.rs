@@ -16,7 +16,7 @@
 //! the record (`crate::export`). [`arrays`] sends the copies as they are; a boolean's operand goes
 //! through [`arrays_touching`], which gives them back to SMLib shared (`touching`).
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use solidcore_record::brep as b;

@@ -1,6 +1,6 @@
 //! The snapshot contract: edges, corners and free-form faces.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 
 mod common;
 

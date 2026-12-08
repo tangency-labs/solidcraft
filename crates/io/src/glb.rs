@@ -16,7 +16,7 @@
 //! where it has them; Glass that scatters light inside it is refused, as glTF has no place for
 //! it. Image textures are refused by the engine, which knows the render setups that bind them.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 
 use serde_json::{Value, json};

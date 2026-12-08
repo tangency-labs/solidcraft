@@ -127,7 +127,7 @@ pub(crate) fn refuse(what: &str) -> KernelError {
 }
 
 mod imp {
-    use solidcraft_math::det::DetMath;
+    use cad_geom::det::DetMath;
     use std::collections::BTreeSet;
 
     use solidcore_ops::sweep::Curve as SkinCurve;

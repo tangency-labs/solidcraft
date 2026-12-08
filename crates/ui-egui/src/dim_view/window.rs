@@ -30,8 +30,8 @@
 
 use super::*;
 use crate::prefs::{DIMENSION_STEP_DEG, DIMENSION_STEP_MM, DimensionInput};
+use cad_geom::det::DetMath;
 use solidcraft_engine::doc::expr::{Kind, unit_info};
-use solidcraft_math::det::DetMath;
 
 /// The window's area.
 const AREA: &str = "sc_dim_window";

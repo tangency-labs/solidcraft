@@ -1163,7 +1163,7 @@ impl OffscreenFrames {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
+    use cad_geom::det::DetMath;
     /// #26214: a background picture the operating system has no thread to read is reported like
     /// one that can't be read, in the same frame, and only once. Started with `std::thread::spawn`, it
     /// ended the app.

@@ -4,8 +4,8 @@
 //! face on the sheet's surface; a cut through a pocket takes it with the material; what the
 //! sheet can't keep is refused, and the sheet stays as it was.
 
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
-use solidcraft_math::det::DetMath;
 use std::f64::consts::{PI, SQRT_2};
 
 use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};

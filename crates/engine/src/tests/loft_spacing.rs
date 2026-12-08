@@ -6,8 +6,8 @@
 //! tube's radius. The overshoot also made booleans with the tube fail for some section counts and
 //! not for their neighbours.
 
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
-use solidcraft_math::det::DetMath;
 use std::f64::consts::PI;
 
 use super::*;

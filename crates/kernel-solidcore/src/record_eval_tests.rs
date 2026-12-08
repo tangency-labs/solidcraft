@@ -2,12 +2,12 @@
 //! and the record motions' ([`crate::placement`]) and face flux's ([`crate::face_flux`]).
 use crate::placement;
 use crate::services::brep::{eval, form};
+use cad_geom::det::DetMath;
 use solidcore_ops::{label, pcurve, record_check as check};
 use solidcore_record::Vec3;
 use solidcore_record::brep::*;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel_api::Projections as _;
-use solidcraft_math::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 fn segment(a: f64, b: f64) -> Curve2 {
@@ -1585,6 +1585,7 @@ mod segments {
 /// prints, per kind and quantity, the cases whose outcome differs (one gives a value, the other
 /// none), the largest relative difference and how many differ at all.
 mod differential {
+    use cad_geom::det::DetMath;
     use solidcore_ops::eval_curve::ExactCurve;
     use solidcore_ops::eval_surface::{self as ops, ExactSurface};
     use solidcore_record::Vec3;
@@ -1592,7 +1593,6 @@ mod differential {
     use solidcraft_geom::prelude::*;
     use solidcraft_kernel_services::brep::eval as svc;
     use solidcraft_kernel_services::brep::normal_section as svc_section;
-    use solidcraft_math::det::DetMath;
     use std::collections::BTreeMap;
 
     struct Rng(u64);

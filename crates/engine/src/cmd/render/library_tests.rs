@@ -1,8 +1,8 @@
 use super::*;
+use cad_geom::det::DetMath;
 #[cfg(not(target_arch = "wasm32"))]
 use image::ImageEncoder;
 use solidcraft_derive::json;
-use solidcraft_math::det::DetMath;
 #[cfg(feature = "bundled-render-library")]
 use solidcraft_render::job::textures::{BaseColorMode, TextureMap};
 

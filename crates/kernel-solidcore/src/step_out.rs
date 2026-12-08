@@ -162,10 +162,10 @@ pub fn step_export_bodies_with_pmi(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use solidcore_record::Vec3;
     use solidcore_step::p21;
     use solidcraft_geom::prelude::*;
-    use solidcraft_math::det::DetMath;
 
     #[test]
     fn exported_face_ids_find_the_same_faces_after_import() {

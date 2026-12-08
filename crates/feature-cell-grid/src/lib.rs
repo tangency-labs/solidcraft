@@ -58,7 +58,7 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing range tests, kept as written
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 
 mod exact;
 mod free;

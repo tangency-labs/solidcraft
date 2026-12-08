@@ -14,8 +14,8 @@
 use super::*;
 use crate::prefs::NavigatorTexture;
 use crate::view_gizmo::Shape;
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::Mesh;
-use solidcraft_math::det::DetMath;
 use std::sync::{Arc, Mutex};
 
 /// The body's bounding sphere, in the navigator's design units: the navigator's own (half

@@ -25,12 +25,12 @@
 //! | [`pair_at`]            | none     |
 
 use crate::{Refused, Result};
+use cad_geom::det;
+use cad_geom::det::DetMath;
 use cad_values::Plane as SketchPlane;
 use solidcore_record::brep::Loop;
 use solidcraft_kernel::affine::{LoopPlacement, loop_holds, loop_placement, region_extent_along, segment_crossings};
 use solidcraft_kernel::{Body, KernelError, extrude, faces_closest, planar_faces_on, plane_section_regions, regions_overlap};
-use solidcraft_math::det;
-use solidcraft_math::det::DetMath;
 use solidcraft_math::prelude::*;
 use solidcraft_math::{Loop2, Region2, Seg2, Vec2, Vec3};
 use std::collections::BTreeMap;

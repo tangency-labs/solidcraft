@@ -1,7 +1,7 @@
 //! Coincident accepts clicked line bodies as well as explicit sketch points: two lines become collinear (#18232).
 
 use crate::support;
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 
 use serde_json::json;
 use solidcraft_engine::geom::prelude::*;

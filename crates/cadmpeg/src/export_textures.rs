@@ -13,7 +13,7 @@
 //! v flipped as the built-in surfaces have it (then the map's green points along the
 //! projection's v in both). Any other normal map is left out, with a warning.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 
 use cadmpeg_core::text::NonBlankString;
@@ -254,8 +254,8 @@ pub(crate) fn same(a: &SurfacePlan, b: &SurfacePlan, glass: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use cad_values::Vec3;
-    use solidcraft_math::det::DetMath;
 
     fn plan(flip_v: bool) -> SurfacePlan {
         SurfacePlan {

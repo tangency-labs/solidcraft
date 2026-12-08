@@ -4,8 +4,8 @@
 //! planes (vertices are triple-plane intersections, edges lines, faces planes, pcurves exact),
 //! taken by SMLib and checked there.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
-use solidcraft_math::det::DetMath;
 use std::collections::HashMap;
 
 use solidcore_record::Vec3;

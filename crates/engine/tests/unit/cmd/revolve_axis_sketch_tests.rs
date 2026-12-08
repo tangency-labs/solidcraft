@@ -3,7 +3,7 @@
 //! `{sketch, curve}` names the owning sketch; the axis is resolved there and follows it when that
 //! sketch is edited. A bare id keeps resolving in the profile sketch, as saved designs replay.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use serde_json::Value;

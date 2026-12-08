@@ -4,7 +4,7 @@
 //! unchanged; the weld along a flush joint found between two plates (as on its picks, following the
 //! plates turned, moved and read back; an inside corner or a third part refused).
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
 
 use cad_values::Vec3;

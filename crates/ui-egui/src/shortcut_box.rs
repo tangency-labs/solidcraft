@@ -1,6 +1,6 @@
 //! Classic ribbon placement and interaction for the command-search description.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 
 #[cfg(test)]
 use crate::modules::command_search::command_score;

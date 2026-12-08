@@ -1,5 +1,5 @@
+use cad_geom::det::DetMath;
 use solidcraft_geom::MeshGeom;
-use solidcraft_math::det::DetMath;
 use std::f64::consts::PI;
 
 use serde_json::Value;

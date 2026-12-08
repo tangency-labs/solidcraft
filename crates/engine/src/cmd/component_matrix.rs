@@ -3,9 +3,9 @@
 //! orthonormalised; a scale, shear or mirror is refused with the reason (a mirror is
 //! `solid.mirror`'s, not a placement's).
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_doc::{IDENTITY, Mat};
-use solidcraft_math::det::DetMath;
 
 use crate::Result;
 use crate::params::bad;

@@ -66,7 +66,7 @@ impl Sketch {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use solidcraft_math::det::DetMath;
+    use cad_geom::det::DetMath;
     #[test]
     fn periodic_c2_unequal_chords_and_legacy_natural_are_distinct() {
         let p = [Vec2::new(0.0, 0.0), Vec2::new(4.0, 0.0), Vec2::new(3.0, 2.0), Vec2::new(-1.0, 1.0), Vec2::new(0.0, 0.0)];

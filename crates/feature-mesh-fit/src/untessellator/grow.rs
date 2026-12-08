@@ -5,7 +5,7 @@ use super::geom::*;
 use super::mesh::Mesh;
 use super::surface::{Kind, Surface};
 use super::watch::Watch;
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::{HashSet, VecDeque};
 
 pub type Region = HashSet<usize>;

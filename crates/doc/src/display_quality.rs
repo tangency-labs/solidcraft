@@ -3,7 +3,7 @@
 //! plan ([`crate::ModelBody::display_plan`]) the viewport draws. The reference mesh the model
 //! reads (picks, holes, measuring) and exports keep their own tolerances.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// A display quality level.

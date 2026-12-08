@@ -3,7 +3,7 @@
 //! can't pick that as a circle. This finds the chains of visible lines that are a tessellated
 //! circle or arc and writes them as `CIRCLE` and `ARC` entities; every other line stays a line.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, HashMap};
 
 use solidcraft_geom::prelude::*;

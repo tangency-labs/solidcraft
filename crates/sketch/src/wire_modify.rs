@@ -4,7 +4,7 @@
 //! every other 3D wire in the sketch (lines, arcs, splines, points, linked 3D curves), every 2D
 //! planar curve lifted onto the sketch plane, and every 3D point constrained onto the target wire.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::TAU;
 
 use cad_values::{Plane, Vec2, Vec3};

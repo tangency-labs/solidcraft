@@ -1,8 +1,8 @@
 //! `inspect.interference`: the mesh pre-filter, the bodies it must not clear, and the budget.
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
-use solidcraft_math::det::DetMath;
 
 use crate::Session;
 

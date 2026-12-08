@@ -3,7 +3,7 @@
 //!
 //! Curved operands are built on solidcore itself.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use std::sync::mpsc;

@@ -24,8 +24,8 @@
 
 use crate::dogbone;
 use crate::{Refused, Result};
+use cad_geom::det::DetMath;
 use solidcraft_kernel::affine::{LoopPlacement, loop_distance, loop_holds, loop_placement};
-use solidcraft_math::det::DetMath;
 use solidcraft_math::prelude::*;
 use solidcraft_math::{Loop2, Region2, Seg2, Vec2, Vec3};
 

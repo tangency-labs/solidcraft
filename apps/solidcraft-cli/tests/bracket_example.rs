@@ -1,8 +1,8 @@
 //! The bracket example must cut two through holes, rather than successfully cutting empty
 //! space beside the body. Check the shipped script and rebuild its saved design from scratch.
 
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::MeshGeom;
-use solidcraft_math::det::DetMath;
 use std::f64::consts::PI;
 
 use cad_values::Vec3;

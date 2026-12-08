@@ -1,7 +1,7 @@
 use crate::scenario::Harness;
+use cad_geom::det::DetMath;
 use serde_json::json;
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_math::det::DetMath;
 
 /// #16994: the point a click places lands where the pointer is. The horizontal or vertical
 /// inference turns the line to the axis, and the end of the line moves with it: on a long line

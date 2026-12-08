@@ -6,8 +6,8 @@
 //! supported yet: a curved seam where the edge chain turns"); now the contact is held on the curved
 //! seam itself.
 
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
-use solidcraft_math::det::DetMath;
 use std::f64::consts::PI;
 
 use cad_values::Vec3;

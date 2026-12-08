@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::bridge::{bridge, sample_grid};
+use cad_geom::det::DetMath;
 use solidcore_ops::eval_surface::ExactSurface;
-use solidcraft_math::det::DetMath;
 
 /// The blend's surface: it is one face.
 fn surface_of(body: &Body) -> ExactSurface {

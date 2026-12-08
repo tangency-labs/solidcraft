@@ -1,8 +1,8 @@
 //! TEXT and MTEXT adapter over the real parsed Ent. No parser or glyph layout.
 //! Registration and the production call remain with the parent dxf module owner.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
-use solidcraft_math::det::DetMath;
 
 use super::text_value::{decode_mtext_values, decode_text_value};
 use super::{Ent, MAX_WORK, layered_array_budget, layered_number, layered_required, layered_text};

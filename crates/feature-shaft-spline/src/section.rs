@@ -14,7 +14,7 @@
 //! client could use (docs/layers.md §1). No recursion. Inputs are hostile: a count of teeth no
 //! outline has, a curve that is not a spline, numbers that are not finite give a refusal or a
 //! plain answer, never a panic.
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{PI, TAU};
 
 use crate::Refused;

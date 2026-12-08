@@ -9,12 +9,12 @@
 //! is checked before anything is decoded (a small, highly compressible PNG can declare a huge
 //! size), and the decoder itself runs under the same limit.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use serde_json::{Value, json};
 use solidcraft_doc::canvas::{Canvas, image_info};
 use solidcraft_geom::prelude::*;
 use solidcraft_io::Geom2;
-use solidcraft_math::det::DetMath;
 
 use super::CommandSpec;
 use crate::params::{bad, str_};
@@ -860,8 +860,8 @@ fn segments(l: &Loop, o: &Opts, straight: f64) -> Vec<Seg> {
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use serde_json::json;
-    use solidcraft_math::det::DetMath;
 
     use crate::Session;
     use crate::tests::image_file;

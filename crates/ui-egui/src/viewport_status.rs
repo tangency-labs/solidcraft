@@ -3,8 +3,8 @@ use crate::{
     SolveApp,
     ui_kit::{self, StatusAction, StatusItem, StatusKind},
 };
+use cad_geom::det::DetMath;
 use solidcraft_engine::status_items::{StatusId, StatusItem as Effect, StatusSetting};
-use solidcraft_math::det::DetMath;
 
 /// An Isolate is in effect and no navigation bar shows an Isolate slot for it (the bar has none,
 /// or the bar is hidden), so a status pill does (#8120).

@@ -10,10 +10,13 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
-pub mod det;
 pub mod numbered;
 mod plane;
+// `profile` and `rigid` move into cad-geom (#28568 and the fold after it); their transcendental
+// calls go through `cad_geom::det` there.
+#[allow(clippy::disallowed_methods)]
 mod profile;
+#[allow(clippy::disallowed_methods)]
 pub mod rigid;
 
 /// The unit vector is the neutral placement maths' (`cad-geom`), so a kernel's interface names
@@ -46,6 +49,6 @@ pub mod prelude {
     pub use crate::PlaneGeom as _;
     pub use crate::Region2Geom as _;
     pub use crate::Seg2Geom as _;
-    pub use crate::det::DetMath as _;
+    pub use cad_geom::det::DetMath as _;
     pub use cad_geom::prelude::*;
 }

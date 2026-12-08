@@ -1,8 +1,8 @@
 //! Explicit assembly Move: only the selected part's allowed joint axes are shown. Distances
 //! and angles are relative to the current drag, and each drag is one cancellable undo step.
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_math::det::DetMath;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -826,7 +826,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
 mod tests {
     use super::*;
     use crate::{scenario::Harness, test_support::play};
-    use solidcraft_math::det::DetMath;
+    use cad_geom::det::DetMath;
 
     fn assembly(kind: &str, axis: Vec3, reverse: bool) -> (Harness, u64) {
         let mut h = Harness::new();

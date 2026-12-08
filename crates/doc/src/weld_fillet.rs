@@ -31,11 +31,11 @@
 //!   their ends meet. An edge that runs past the end of the part it lies on (a web longer than its
 //!   plate) is welded up to that end, with a notice (T208).
 
+use cad_geom::det::DetMath;
 use solidcraft_kernel::api::Vec3;
 pub use solidcraft_kernel::bead::End;
 use solidcraft_kernel::bead::{self, Meet, Placed, Run, Size};
 use solidcraft_kernel::{Body, KernelError, profiles};
-use solidcraft_math::det::DetMath;
 
 use crate::weld_tolerance::{FILLET_CORNER_DEGREES, FILLET_T_DEGREES, Family, Level};
 
@@ -656,9 +656,9 @@ fn convexity_limit(family: Family, level: Level, width: f64) -> (f64, &'static s
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use solidcraft_kernel::api::Vec3;
     use solidcraft_kernel::{BoolOp, box_solid};
-    use solidcraft_math::det::DetMath;
 
     /// A web 10 thick and 50 high standing on a base plate 100 wide and 10 thick, 100 long along
     /// y: inside corners along y at x = 45 and x = 55, z = 10.

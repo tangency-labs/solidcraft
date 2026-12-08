@@ -6,7 +6,7 @@ use crate::Refused;
 use crate::outline::rotated;
 use crate::teeth_error::{TeethFailure, Why};
 use crate::{Gaps, Outline, Pair, Piece, Point};
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 
 /// The distance between two points.
 pub fn dist(a: Point, b: Point) -> f64 {

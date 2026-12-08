@@ -1,9 +1,9 @@
 //! Candidate engineering data, separate from assigned density and visual appearance.
 //! Validation establishes numerical consistency, not certification or solver support.
 
+use cad_geom::det::DetMath;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use solidcraft_math::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{DocError, Result};

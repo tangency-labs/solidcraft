@@ -6,7 +6,7 @@
 
 use super::scan::{self, count};
 use super::*;
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use solidcraft_math::numbered::number_regions;
 use solidcraft_math::prelude::*;
 use std::fmt::Debug;

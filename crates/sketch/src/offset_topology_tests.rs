@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 use super::*;
 use crate::find_profiles;
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 
 fn rounded(radius: f64) -> (Sketch, Vec<(String, bool)>) {
     let mut sk = Sketch::new();

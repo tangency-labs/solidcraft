@@ -56,7 +56,7 @@ impl Parameters {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_math::det::DetMath;
+    use cad_geom::det::DetMath;
     #[test]
     fn network_pipe_junctions_share_quad_rims_for_three_to_six_branches_and_overrides() {
         use super::super::pipe_network::{Network, PathEdge, PipeSettings, SegmentOverride};

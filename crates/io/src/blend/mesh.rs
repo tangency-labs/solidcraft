@@ -1,8 +1,8 @@
 use super::dna::{File, View, text};
 use super::{Import, Object, Result, bad};
+use cad_geom::det::DetMath;
 use solidcraft_feature_forms::{Cage, EdgeCrease, MAX_FACES, MAX_POINTS, VertexCrease};
 use solidcraft_kernel::api::Vec3;
-use solidcraft_math::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet};
 mod mirror;
 mod shapes;

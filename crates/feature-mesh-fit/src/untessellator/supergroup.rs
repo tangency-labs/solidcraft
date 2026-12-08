@@ -16,7 +16,7 @@ use super::paint::Group;
 use super::par::par_map;
 use super::surface::{Kind, Surface};
 use super::watch::Watch;
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::BTreeSet;
 
 /// A group lies on a surface when every vertex is within this many times its own fit's largest deviation of it (it

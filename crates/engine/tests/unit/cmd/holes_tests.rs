@@ -2,8 +2,8 @@
 //! hand from each fixture's geometry: a 60 x 40 x 10 plate from the origin, holes entered on its
 //! top face (z = 10) and drilled down (axis [0, 0, -1]).
 
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
-use solidcraft_math::det::DetMath;
 
 use crate::Session;
 

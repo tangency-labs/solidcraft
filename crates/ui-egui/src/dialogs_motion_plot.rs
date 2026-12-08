@@ -6,7 +6,7 @@
 use crate::dialogs_assembly::stop_text;
 #[cfg(test)]
 use crate::tool_form::motion_controls::value_at;
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::hash::{Hash, Hasher};
 
 use serde_json::{Value, json};

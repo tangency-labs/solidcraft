@@ -3,7 +3,7 @@
 //! kept here as the reference. Each is held to the same answer bit for bit, and to far less work,
 //! counted (distance comparisons, segments tried, box pairs examined), not timed.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::cell::Cell;
 use std::thread::LocalKey;
 

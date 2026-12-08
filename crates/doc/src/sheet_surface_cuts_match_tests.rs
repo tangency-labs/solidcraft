@@ -2,7 +2,7 @@
 //! the ones it has (#27957). An index of their points only narrows the candidates the exact tests
 //! run on, so every answer must be the plain scan's: the scan as it was is kept here to check it.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::cell::Cell;
 use std::f64::consts::{PI, TAU};
 

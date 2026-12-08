@@ -9,8 +9,8 @@
 //! whose smooth spline is the centripetal Catmull–Rom curve through the points, so the same
 //! point count and tolerance rule applies to it ([`sample3`], [`fit3`]).
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
-use solidcraft_math::det::DetMath;
 use std::collections::BTreeMap;
 
 use cad_values::Vec2;
@@ -464,7 +464,7 @@ impl crate::Document {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_math::det::DetMath;
+    use cad_geom::det::DetMath;
 
     fn eq(x: Option<&str>, y: &str, start: &str, end: &str) -> EquationCurve {
         EquationCurve {

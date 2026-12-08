@@ -12,9 +12,9 @@
 //! its curves, its axis included, is held where it is. Closing it ([`Sketch::close_group`])
 //! captures the new shape into the same group, with the curves drawn while it was open as members.
 
+use cad_geom::det::DetMath;
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
-use solidcraft_math::det::DetMath;
 use std::collections::{HashMap, HashSet};
 
 use crate::model::{Constraint, ConstraintKind, CurveKind, Result, Sketch, SketchError, Vec2, in_range};

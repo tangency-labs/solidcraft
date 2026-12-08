@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::{box_solid, cylinder};
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 
 #[test]
 fn nearest_distance_uses_a_point_on_the_curve_not_its_chord() {

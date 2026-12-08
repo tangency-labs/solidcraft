@@ -1,8 +1,8 @@
 //! SolidCraft native, versioned binary geometry. No STEP conversion or display meshes.
 //! Exact: a decoded body is the encoded one, number for number, for the same producer.
 use crate::{Body, KernelError, Result, guard};
+use cad_geom::det::DetMath;
 use solidcore_record::native::{self as file, Runtime, Saved};
-use solidcraft_math::det::DetMath;
 
 mod metadata;
 mod preview;

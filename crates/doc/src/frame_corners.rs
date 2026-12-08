@@ -5,7 +5,7 @@
 //! Butt runs one member, T, through, cut flush with the other's outer face, and cuts the other, U,
 //! at T's near face; Coped Butt cuts T as Butt and leaves U to be coped to T's shape.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 use std::f64::consts::PI;
 

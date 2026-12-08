@@ -1,7 +1,7 @@
 //! Whether a body's arcs of one circle reach both ends of the circle along a way: the test an
 //! overall size dimension makes before it takes a circle's diameter as a body's width or height.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::TAU;
 
 use cad_values::Vec3;

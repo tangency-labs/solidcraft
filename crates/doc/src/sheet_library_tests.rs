@@ -1,7 +1,7 @@
 use super::*;
 use crate::Document;
 use crate::sheet::RuleValues;
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 
 fn values(rule: &SheetRule) -> RuleValues {
     match Document::default().rule_values(&std::collections::BTreeMap::new(), rule) {

@@ -2,7 +2,7 @@
 //! face and edge origin checked against the geometry of the operands (in tests only: the history
 //! itself is recorded, never sampled), and the exact origins asserted where the outcome is known.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 
 // solidcore's own test support, read as it is: its expected volumes, not a design's geometry.
 #[allow(clippy::disallowed_methods)]
@@ -647,7 +647,7 @@ fn chamfer_after_box_cuts() {
 mod smlib {
     use super::*;
     use crate::offset_backend;
-    use solidcraft_math::det::DetMath;
+    use cad_geom::det::DetMath;
 
     /// tangency-labs/solidcore#380: a closed shell whose wall leaves no room inside the body is
     /// refused before SMLib's offset sees it, by the body's own inradius (the L's legs are 15

@@ -2,7 +2,7 @@
 //! against its revolved volume; the same collar from the foot edge, the side face and a point; a
 //! foot within and beyond the tolerance off the face, a leaning stud; the parts unchanged.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use cad_values::Vec3;

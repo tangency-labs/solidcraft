@@ -1,5 +1,5 @@
 //! Cursor distance is minimized within the design's freedom; lengths stay mandatory.
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 
 #[path = "support/four_bar.rs"]
 mod four_bar;

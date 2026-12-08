@@ -21,8 +21,8 @@
 //! No recursion.
 
 use super::Anchor;
+use cad_geom::det::DetMath;
 use cad_values::{Loop2, Vec2, Vec3};
-use solidcraft_math::det::DetMath;
 use solidcraft_math::prelude::*;
 
 /// How far out along a flange its bend's anchor lies from the bend's outer virtual sharp: none
@@ -94,7 +94,7 @@ pub fn shift_along(from: &Anchor, to: &Anchor) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
+    use cad_geom::det::DetMath;
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, PI};
 
     use super::*;

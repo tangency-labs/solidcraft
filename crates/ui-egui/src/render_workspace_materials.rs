@@ -1,7 +1,7 @@
 //! Shared body-level optical editing: transient request overlays and explicit
 //! stable saved bindings. Engineering geometry/materials never change here.
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
-use solidcraft_math::det::DetMath;
 use std::sync::{Arc, Weak};
 
 use serde::Deserialize;

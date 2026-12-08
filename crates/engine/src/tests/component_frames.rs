@@ -1,7 +1,7 @@
 //! Components as frames (regression cases for user bug #4): picks, sketches and bodies on
 //! moved components and pasted instances.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use solidcraft_derive::json;

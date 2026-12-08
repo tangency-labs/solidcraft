@@ -1,7 +1,7 @@
 //! Where a spline sits on a round face, and the measures of the face and the tools: each against
 //! numbers worked out by hand, and hostile numbers (not finite, no length) refused or answered
 //! plainly, never a panic.
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use super::common::HOSTILE;

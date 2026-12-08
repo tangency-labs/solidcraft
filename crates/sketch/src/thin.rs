@@ -26,9 +26,9 @@
 //! the sketch's profile detection splits them where they cross, and the faces inside the wall
 //! are merged into regions. Walls that cross or meet come out as one region where they touch.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, regions_apart};
-use solidcraft_math::det::DetMath;
 use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::{PI, TAU};
 

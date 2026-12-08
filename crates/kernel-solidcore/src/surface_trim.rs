@@ -399,8 +399,8 @@ mod tests {
     use crate::PointClass::{OnBoundary, Outside};
     use crate::history::{Change, FaceOrigin};
     use crate::{extrude_sheet, measure, patch_region, stitch};
+    use cad_geom::det::DetMath;
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
-    use solidcraft_math::det::DetMath;
     use std::f64::consts::PI;
 
     fn rel(a: f64, b: f64) -> f64 {

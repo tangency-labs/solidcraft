@@ -4,9 +4,9 @@
 //! places the box by its corner or centre, the Cylinder and Cone dialogs by their base and the
 //! Sphere and Torus dialogs by their centre, typed or picked.
 
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
-use solidcraft_math::det::DetMath;
 
 use crate::dialogs::{Kind, apply_commands};
 use crate::scenario::Harness;

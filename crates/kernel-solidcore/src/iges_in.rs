@@ -6,7 +6,7 @@
 //! Files are untrusted: sizes, entity counts, references and recursion are bounded; anything
 //! that cannot be read becomes a warning.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};

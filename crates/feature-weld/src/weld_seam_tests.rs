@@ -7,7 +7,7 @@
 //! (T343): a seam along a tube's axis against its closed form, near the tube's end, and round
 //! most of it.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use solidcraft_kernel::api::record::Vec3;

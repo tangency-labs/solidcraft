@@ -5,11 +5,11 @@
 //! oscillating follower's roller sits where its arm's circle meets the circle of radius R + r.
 
 use super::*;
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 use solidcraft_doc::joints::Coupling;
 use solidcraft_doc::joints::Size;
 use solidcraft_doc::joints::cam::{CamProfile, Follower};
-use solidcraft_math::det::DetMath;
 
 /// The cam's eccentricity and radius (mm).
 const E: f64 = 10.0;

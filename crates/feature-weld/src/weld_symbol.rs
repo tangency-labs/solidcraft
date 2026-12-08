@@ -8,7 +8,7 @@
 //!
 //! Hostile input is refused with [`Refused`], never a panic.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::FRAC_PI_3;
 
 use cad_values::{Seg2, Vec2};

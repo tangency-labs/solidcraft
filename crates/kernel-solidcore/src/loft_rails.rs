@@ -1012,8 +1012,8 @@ pub(crate) fn station_map(pairs: &[(Vec3, Vec3)], middle: Vec3, dir: Vec3, fit: 
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod unify_tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use solidcore_record::Vec2;
-    use solidcraft_math::det::DetMath;
 
     fn plane(z: f64) -> Plane {
         Plane { origin: Vec3::new(0.0, 0.0, z), x: Vec3::X, y: Vec3::Y }

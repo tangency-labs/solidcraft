@@ -4,9 +4,9 @@
 //! outcome, one closed valid solid per body, the expected counts). One kernel per run; kernels
 //! are never compared with each other. See tests/kernel-cases/README.md.
 
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_math::det::DetMath;
 
 use crate::oracle::{ABS_FRAC, Checks, REL_TOL, totals, v3};
 use crate::{read_json, recipe};

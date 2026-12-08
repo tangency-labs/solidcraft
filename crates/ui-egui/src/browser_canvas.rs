@@ -1503,9 +1503,9 @@ fn on_image([bl, br, _, tl]: [Vec2; 4], p: Vec2) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use serde_json::json;
     use solidcraft_engine::geom::prelude::*;
-    use solidcraft_math::det::DetMath;
 
     fn canvas(h: &mut crate::scenario::Harness) -> u64 {
         let mut image = image::RgbaImage::from_pixel(400, 200, image::Rgba([255, 255, 255, 255]));

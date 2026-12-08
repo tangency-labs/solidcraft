@@ -5,8 +5,8 @@
 //! cone (#24230). A hole, a cylinder or a cone may instead go on the centre of a round edge, moved
 //! by an offset on its face (#18047).
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
-use solidcraft_math::det::DetMath;
 use std::f64::consts::PI;
 
 use cad_values::Vec3;

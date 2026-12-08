@@ -1,7 +1,7 @@
 //! End caps (#4003): a plate closing the open end of a frame member, its outline the member
 //! profile's outer outline set in from the edge, built from existing extrude and boolean
 //! operations.
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 
 use crate::expr::{Kind, Value};

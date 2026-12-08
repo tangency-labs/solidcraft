@@ -1015,9 +1015,9 @@ const FULL_TRAVEL: f64 = 350.0;
 mod tests {
     use super::*;
     use crate::Services;
+    use cad_geom::det::DetMath;
     use solidcraft_engine::Session;
     use solidcraft_engine::geom::prelude::*;
-    use solidcraft_math::det::DetMath;
     use solidcraft_viewport::Camera;
 
     /// The camera math the page applies the motion with (`navigation::device`): `sketch` keeps

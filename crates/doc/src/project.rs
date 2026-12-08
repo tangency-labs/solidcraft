@@ -10,9 +10,9 @@
 //! and selected interval. Straight edges stay lines, and tilted circles become ellipses or
 //! conics. Unsupported native curves fail explicitly; mesh bodies retain polyline fitting.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
-use solidcraft_math::det::DetMath;
 use std::collections::BTreeMap;
 
 use cad_values::{Plane, Seg2, Vec2, Vec3};

@@ -6,8 +6,8 @@
 //! The scale is exact at the camera's target, the point the view turns about, which is the centre
 //! of the view. An orthographic view has that scale everywhere; in a perspective view nearer
 //! things look larger, so the label says where the scale holds.
+use cad_geom::det::DetMath;
 use egui::{Rect, Stroke, pos2, vec2};
-use solidcraft_math::det::DetMath;
 use solidcraft_theme::Tokens;
 use solidcraft_viewport::Camera;
 

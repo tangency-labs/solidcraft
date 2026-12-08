@@ -5,7 +5,7 @@
 //! Coordinates run from -1 to 1 with y up. The types with one direction of travel name it, and
 //! their x runs along it on screen ([`along`]); the others stay upright.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};

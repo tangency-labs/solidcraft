@@ -9,7 +9,7 @@ use super::geom::*;
 use super::mesh::{Mesh, exact_key};
 use super::par::par_map;
 use super::surface::{Kind, Surface};
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 use std::sync::Mutex;
 

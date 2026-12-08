@@ -10,7 +10,7 @@
 //! the joint, a gap wider than the tack and a path inside a part
 //! refused, a stem sunk into its plate tacked in the corner it shows; and the tack's weld symbol.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use cad_values::Vec3;

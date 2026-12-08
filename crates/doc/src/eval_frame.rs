@@ -2,8 +2,8 @@
 //! (#15705), its cross-section a profile laid square to the line (`section_axes`) and run
 //! from one end to the other.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
-use solidcraft_math::det::DetMath;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::f64::consts::{PI, TAU};

@@ -1,6 +1,6 @@
 use super::*;
 use crate::fill_general::Across;
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::FRAC_PI_2;
 
 /// The face tolerance of the 60 x 40 x 20 box the corner is cut from (10⁻⁶ of its size).

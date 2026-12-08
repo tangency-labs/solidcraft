@@ -1,7 +1,7 @@
 //! Conics and Béziers as cubics: each piece is checked against the curve itself, by the distance
 //! from points along it to their closest points on the curve, so the proof's bound is tested too.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::FRAC_1_SQRT_2;
 
 use super::*;

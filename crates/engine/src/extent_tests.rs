@@ -1,6 +1,6 @@
 //! To Object extents on curved targets, and shells outside/both on curved bodies.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use serde_json::Value;

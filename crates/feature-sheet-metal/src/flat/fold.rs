@@ -11,7 +11,7 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion: the panels are reached by a
 //! breadth-first walk over the joints, each joint followed once.
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::VecDeque;
 
 use super::chart::Flatten;

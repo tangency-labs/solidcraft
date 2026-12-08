@@ -29,7 +29,7 @@
 //! ends in proportion (Q203). ISO 13918 gives no collar for short-cycle (784) or tip-ignition
 //! (786) studs, which are flanged: those take proportions of the diameter, not from a standard.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::TAU;
 
 use cad_values::Vec3;

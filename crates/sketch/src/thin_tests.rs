@@ -1,8 +1,8 @@
 //! Thin walls against areas worked out by hand: a wall along a chain covers its length times
 //! the thickness, less what corners overlap and plus what mitres add.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
-use solidcraft_math::det::DetMath;
 use std::f64::consts::PI;
 
 use cad_values::{Loop2, Region2, Seg2, Vec2};

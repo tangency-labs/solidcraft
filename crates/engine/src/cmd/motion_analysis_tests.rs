@@ -1,10 +1,10 @@
 //! `motion.plot` against the analytic motion of a four-bar and a slider-crank, and
 //! `motion.interference` on two blocks pushed through each other at a known step.
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_kernel::api::record::Vec3;
-use solidcraft_math::det::DetMath;
 
 use super::{four_bar, occ, part, pin, rocker_pin, run, slider_crank};
 use crate::Session;

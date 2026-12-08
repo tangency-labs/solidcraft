@@ -13,9 +13,9 @@
 //! prints one JSON line per hundred commands (mean and max milliseconds, bodies so far), then the
 //! build total, then the phases `bench-open` prints for the saved design.
 
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
-use solidcraft_math::det::DetMath;
 
 struct Script {
     commands: Vec<Value>,

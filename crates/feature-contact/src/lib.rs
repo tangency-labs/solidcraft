@@ -12,7 +12,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 
 mod pair;
 mod segments;

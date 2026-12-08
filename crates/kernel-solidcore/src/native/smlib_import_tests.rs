@@ -1,6 +1,6 @@
 //! Bodies into SMLib through their schema 4 records: the kernel's primitives keep their analytic
 //! volume.
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use solidcore_record::Vec3;

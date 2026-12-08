@@ -8,7 +8,7 @@
 //! island can sit inside another island's hole, so the contours nest and alternate between
 //! material and hole.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 
 use cad_values::Vec2;

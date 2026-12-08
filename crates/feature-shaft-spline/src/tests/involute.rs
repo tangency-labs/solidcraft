@@ -4,7 +4,7 @@
 //! shaft's tips is refused exactly there: each shaft and hub the functions accept is turned and
 //! must run clear; each they refuse for an overlap is put together by hand, turned, and must
 //! overlap.
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{PI, TAU};
 
 use super::basics::old_sampled;

@@ -1,9 +1,9 @@
 //! App-bar edit mode. The tray, drag previews and fade are transient; only the item list is saved.
 use crate::ui_kit::{self, Container, Item, Surface};
 use crate::{SolveApp, context_menu};
+use cad_geom::det::DetMath;
 use egui::{FontId, Id, Pos2, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::{Value, json};
-use solidcraft_math::det::DetMath;
 use ui_kit::app_bar::{self, Control};
 use ui_kit::app_bar_items::{self, DragRelease, DropSlot, Layout, Preset, Zone};
 

@@ -1,6 +1,6 @@
 //! Pairs of involute parts, checked by placing them and measuring the gap: a splined shaft in its
 //! hub.
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::TAU;
 
 use crate::involute::{External, Fit, hub_for};

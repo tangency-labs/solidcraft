@@ -15,8 +15,8 @@ use cad_geom::bezier::split as subdivide;
 pub use cad_geom::bezier::{HPoint, bezier_point};
 pub use cad_nurbs::basis::{Side, basis_derivatives, binomial, local_basis, local_basis_array};
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
-use solidcraft_math::det::DetMath;
 
 mod curve;
 mod interval;

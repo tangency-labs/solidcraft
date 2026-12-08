@@ -1,5 +1,5 @@
+use cad_geom::det::DetMath;
 use solidcraft_geom::tess::EvaluateMesh as _;
-use solidcraft_math::det::DetMath;
 use std::collections::HashMap;
 
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};

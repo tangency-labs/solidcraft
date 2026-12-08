@@ -2,7 +2,7 @@
 //! conservation, slider-crank kinematics, joint reactions, Jacobians against finite
 //! differences, and hostile input.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{PI, TAU};
 
 use solidcraft_kernel_api::Vec3;

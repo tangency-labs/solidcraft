@@ -244,7 +244,7 @@ fn number(token: &str, line: usize) -> Result<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_math::det::DetMath;
+    use cad_geom::det::DetMath;
 
     /// NACA 00xx thickness (the public four-digit formula, trailing edge open), `n` points per
     /// side on a cosine spacing, written in Selig order.

@@ -2,7 +2,7 @@
 //! own board outline in `tests/fixtures/pcb/`; expected values are worked out by hand.
 
 use super::*;
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 
 fn p(x: f64, y: f64) -> Vec2 {
     Vec2::new(x, y)

@@ -116,8 +116,8 @@ use crate::fill_solve::Normal;
 use crate::linkage::MAX_CONTINUITY;
 use crate::prelude::*;
 use crate::spline_space::{Cond, Interpolant, Space};
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
-use solidcraft_math::det::DetMath;
 
 /// Most spans of the fill's space.
 pub const MAX_ISO_SPANS: usize = 64;

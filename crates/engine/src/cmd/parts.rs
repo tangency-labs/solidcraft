@@ -12,12 +12,12 @@
 //! Seated at a hole, its cone lies in the hole's 90 degree countersink: pick the rim where the
 //! countersink meets the bore.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_doc::thread_forms::{self, ThreadItem};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::threads as kernel_threads;
-use solidcraft_math::det::DetMath;
 
 use super::CommandSpec;
 use crate::params::{bad, direction3, num, str_, vec3};
@@ -3056,9 +3056,9 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use serde_json::{Value, json};
     use solidcraft_geom::prelude::*;
-    use solidcraft_math::det::DetMath;
 
     use crate::Session;
     use crate::params::vec3;

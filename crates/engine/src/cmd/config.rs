@@ -955,8 +955,8 @@ mod certificate_tests;
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use serde_json::{Value, json};
-    use solidcraft_math::det::DetMath;
 
     use crate::Session;
 

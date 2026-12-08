@@ -4,9 +4,9 @@
 //! SMLib's controlled sweeps skin through ([`crate::smlib_sweeps`]). A solid along points is
 //! SMLib's sweep along the lines between them ([`sweep_path_with`]).
 
+use cad_geom::det::DetMath;
 use solidcore_record::{Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
-use solidcraft_math::det::DetMath;
 
 use crate::body::Body;
 use crate::numbered::NumberedLoop;
@@ -436,8 +436,8 @@ pub(crate) fn smlib_sweep_points(plane: &Plane, region: &Region2, path: &crate::
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use solidcraft_geom::prelude::*;
-    use solidcraft_math::det::DetMath;
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
     use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};

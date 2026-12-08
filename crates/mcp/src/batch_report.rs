@@ -659,7 +659,7 @@ pub(crate) fn attach(b: &mut dyn Backend, before: Option<&Snapshot>, reply: &mut
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use solidcraft_math::det::DetMath;
+    use cad_geom::det::DetMath;
 
     fn body(name: &str, feature: u64, volume: f64, com: Xyz, bbox: (Xyz, Xyz)) -> Body {
         Body {

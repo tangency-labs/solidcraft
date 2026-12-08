@@ -6,8 +6,8 @@ use super::*;
 use crate::bridge::{Continuity, Frame};
 use crate::build::SEAM_ANGLE;
 use crate::{cylinder, stitch};
+use cad_geom::det::DetMath;
 use solidcore_record::Vec3;
-use solidcraft_math::det::DetMath;
 
 /// The radius of the cylinder a sheet is matched to, the radius the sheet starts at, its height,
 /// and how far round the cylinder the sheet runs.

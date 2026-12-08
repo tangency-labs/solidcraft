@@ -32,7 +32,7 @@
 //! about the newer format number and opens the design; its sheets find none of these names and
 //! take the edges at the picked points, saying so.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
@@ -511,7 +511,7 @@ pub fn step(v: &mut Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
-    use solidcraft_math::det::DetMath;
+    use cad_geom::det::DetMath;
     use serde_json::{Value, json};
 
     /// A sketch feature of straight lines, each `(id, start, end, construction)`, between points

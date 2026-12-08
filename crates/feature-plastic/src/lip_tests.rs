@@ -1,6 +1,6 @@
 //! The raised-band tests that came with `lip` from the kernel adapter's tests, with the helpers they use.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};

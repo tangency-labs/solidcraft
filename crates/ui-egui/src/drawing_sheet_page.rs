@@ -26,7 +26,7 @@
 //! - **Hover and selection** look as they do in a sketch: what the pointer is over, and what is
 //!   selected, is drawn in the accent colour, with no box round it.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 
 mod view_tools;
 

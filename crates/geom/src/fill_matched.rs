@@ -51,8 +51,8 @@ use crate::fill::{Grid, LoopFill, LoopFrame, MAX_LOOP_POINTS, SMOOTHNESS, check_
 use crate::fill_general::Station;
 use crate::fill_solve::Band;
 use crate::prelude::*;
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
-use solidcraft_math::det::DetMath;
 
 /// Most spans of the height field across the box's longer side.
 pub const MAX_MATCHED_SPANS: usize = 128;

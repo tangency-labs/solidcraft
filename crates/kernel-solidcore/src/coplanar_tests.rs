@@ -2,8 +2,8 @@
 //! define.
 #![allow(clippy::unwrap_used, clippy::panic)]
 use crate::*;
+use cad_geom::det::DetMath;
 use solidcore_record::Vec3;
-use solidcraft_math::det::DetMath;
 
 /// An l x w x h block with two bottom edges chamfered by 1 mm: no prism along any axis, so
 /// its booleans are not done on sections.

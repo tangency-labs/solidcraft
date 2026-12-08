@@ -2,8 +2,8 @@
 //! (`v2-numbers.py`, or the `python3 -I` sums named beside them).
 
 use super::*;
+use cad_geom::det::DetMath;
 use solidcraft_kernel::affine::region_extent_along;
-use solidcraft_math::det::DetMath;
 
 const LASER: f64 = 0.7; // laser_g_min(0.1, 0.5)
 

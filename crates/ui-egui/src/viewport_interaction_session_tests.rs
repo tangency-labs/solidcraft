@@ -2,9 +2,9 @@
 //! the same points, axes and planes as when each reader made its own copy, from one copy.
 
 use super::*;
+use cad_geom::det::DetMath;
 use serde_json::json;
 use solidcraft_engine::Session;
-use solidcraft_math::det::DetMath;
 
 // ---- The readers as they were before #28121: each made its own copy of the session. ----
 

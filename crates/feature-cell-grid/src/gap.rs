@@ -8,8 +8,8 @@
 //! worked out in closed form, and the least distance between them and the ends is the answer. No
 //! sampling, no flattening.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
-use solidcraft_math::det::DetMath;
 use solidcraft_math::prelude::*;
 
 use super::free;

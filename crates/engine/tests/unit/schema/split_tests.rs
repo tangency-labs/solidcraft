@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
-use solidcraft_math::det::DetMath;
 
 use super::{SplitBodyParams, SplitFaceParams};
 use crate::Session;

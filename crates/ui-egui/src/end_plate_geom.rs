@@ -3,9 +3,9 @@
 //! Edge Limit, Mirror holes and Centre plate. Plate mm: x across the section, y up it, from the
 //! profile's centre.
 use crate::dialogs_end_plate::{mm, set_field};
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_engine::doc::{Document, expr};
-use solidcraft_math::det::DetMath;
 use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
 

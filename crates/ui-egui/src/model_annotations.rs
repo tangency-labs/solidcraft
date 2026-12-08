@@ -16,7 +16,7 @@
 //!
 //! Where everything stands is worked out when the design or the model changes, not every frame.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::cell::RefCell;
 use std::sync::Arc;
 

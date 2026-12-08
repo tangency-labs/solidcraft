@@ -6,8 +6,8 @@
 //! are merged, edges between merged faces disappear, and chains of edges through vertices that
 //! only join two pieces of one edge are counted once.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
-use solidcraft_math::det::DetMath;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 

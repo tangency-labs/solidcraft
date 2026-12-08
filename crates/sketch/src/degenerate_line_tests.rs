@@ -7,9 +7,9 @@
 //! are ~1. Dragging an endpoint of `l1` must keep the sketch solved: the cursor may not leave the
 //! constraint manifold, and the rank analysis may not hide `l1`'s coupling below its tolerance.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
-use solidcraft_math::det::DetMath;
 
 use crate::{Analysis, ConstraintKind, Hold, Sketch, move_point_towards, solve_with};
 

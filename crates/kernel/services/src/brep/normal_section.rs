@@ -18,8 +18,8 @@
 //! same expansion. Nothing is sampled: the answer is exact up to rounding.
 
 use crate::plan_glue::partials::{MAX_PARTIAL_ORDER, Partials, orders};
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
-use solidcraft_math::det::DetMath;
 use solidcraft_math::prelude::*;
 
 /// Taylor coefficients in `x` up to the fourth power (index = power).
@@ -120,8 +120,8 @@ fn factorial(n: usize) -> f64 {
 mod tests {
     use super::*;
     use crate::brep::eval::SurfaceEval;
+    use cad_geom::det::DetMath;
     use solidcore_record::brep::{Frame, Surface};
-    use solidcraft_math::det::DetMath;
 
     fn frame() -> Frame {
         Frame { origin: [1., 2., 3.], x_axis: [0., 1., 0.], y_axis: [0., 0., 1.] }

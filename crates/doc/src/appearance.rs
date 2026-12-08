@@ -783,7 +783,7 @@ pub(crate) fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_math::det::DetMath;
+    use cad_geom::det::DetMath;
 
     /// Only an appearance change is appearance-only: with any other field changed too, or with
     /// nothing changed, the model must be evaluated as usual.
@@ -1442,7 +1442,7 @@ mod tests {
     mod starter_pack {
         use crate::appearance::Look;
         use crate::appearance_pack::*;
-        use solidcraft_math::det::DetMath;
+        use cad_geom::det::DetMath;
         use std::collections::BTreeSet;
 
         #[test]

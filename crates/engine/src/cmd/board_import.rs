@@ -27,7 +27,7 @@
 //! no design of its own to hold it. The board's own options (`thickness`, `components`, `copper`,
 //! `silkscreen`, `holes`, `color`, `representation`) are `doc.open`'s, and only a board reads them.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, TAU};
 

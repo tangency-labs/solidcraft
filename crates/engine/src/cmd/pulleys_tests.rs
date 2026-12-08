@@ -1,7 +1,7 @@
 //! `pulley.insert`: sizes against the belt standards' pitch values, the solid against its area
 //! worked out by hand, and hostile parameters.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use serde_json::Value;

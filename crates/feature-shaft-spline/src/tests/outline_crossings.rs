@@ -2,7 +2,7 @@
 //! or does not run counter-clockwise around an area, and accept every outline that only touches
 //! itself, quickly even when it is large. Each refusal and each acceptance is checked against the
 //! slow way: every chord against every other.
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::f64::consts::{PI, TAU};
 
 use super::common::{Dice, why};

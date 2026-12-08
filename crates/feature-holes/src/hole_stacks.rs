@@ -30,7 +30,7 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
-use solidcraft_math::det::DetMath;
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 
 use cad_values::Vec3;

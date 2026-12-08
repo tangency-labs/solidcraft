@@ -1,7 +1,7 @@
 //! `weld` (the corners and lines of `fill_outline`) against the scan it replaced.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
-use solidcraft_math::det::DetMath;
 
 use super::{NEAR_TESTS, weld};
 

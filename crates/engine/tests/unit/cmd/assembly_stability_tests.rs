@@ -1,9 +1,9 @@
 //! `assembly.stability` against closed forms: a box chassis on its four bottom corners, the
 //! same with a payload that moves the centre of mass, and inputs it must refuse.
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
-use solidcraft_math::det::DetMath;
 
 use crate::Session;
 
