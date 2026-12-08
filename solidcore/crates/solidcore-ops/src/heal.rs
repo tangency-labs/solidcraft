@@ -1057,17 +1057,11 @@ mod tests {
                         .is_ok_and(|(a, c)| a != sv0 && a != sv1 && c != sv0 && c != sv1)
                 })
                 .unwrap();
-            let (uv0, uv1) = edge::start_end_vertices(&b, e_untouched).unwrap();
             for &e in &b.edge_list().to_vec() {
                 b.edge_mut(e).unwrap().tolerance = if e == e_untouched { 1e-5 } else { 5e-4 };
             }
             for &v in &b.vertex_list().to_vec() {
-                let tol = if Some(v) == uv0 || Some(v) == uv1 {
-                    1e-5
-                } else {
-                    5e-4
-                };
-                b.vertex_mut(v).unwrap().tolerance = tol;
+                b.vertex_mut(v).unwrap().tolerance = 5e-4;
             }
             let eu_untouched = b.edge(e_untouched).unwrap().edgeuses[0];
             eu1::delete_uv_trim_curve(&mut b, eu_untouched).unwrap();
