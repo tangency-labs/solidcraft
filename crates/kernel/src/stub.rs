@@ -18,6 +18,8 @@ pub mod offset;
 pub mod path;
 /// The stub build's exact record queries, each refused or answered with nothing.
 pub mod query;
+/// The stub build's checks of a feature's results: none left for later, a body's own refused.
+pub mod validation;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

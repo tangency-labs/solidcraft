@@ -61,6 +61,9 @@ pub use stub::path::{path_nearest, path_plane_normal};
 /// The stub build's exact record queries, as `solidcraft_kernel::query` as in the solidcore build.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::query;
+/// The stub build's checks of a feature's results, under the solidcore build's names.
+#[cfg(not(feature = "solidcore"))]
+pub use stub::validation::{KeptCheck, check_kept, detach_kept, failing_check, kept_check_intact, not_recordable, validating, validating_recorded};
 
 pub mod affine;
 #[cfg(feature = "solidcore")]
@@ -116,7 +119,7 @@ pub use solidcraft_kernel_api::fit::{
 pub use solidcraft_kernel_api::hlr::OUTLINE_TRIM_SAMPLES;
 /// The record's planar region boundaries and their history, as solidcore's adapter names them.
 pub use solidcraft_kernel_api::record::{BoundaryLoop, InputBoundary, RegionWithHistory};
-pub use solidcraft_kernel_api::validation::Validation;
+pub use solidcraft_kernel_api::validation::{Recorded, Validation};
 pub use solidcraft_kernel_api::watch;
 /// kernel-api's value types the application names at the root, in every build: the same items the
 /// solidcore adapter re-exports, so the stub build has them too.
