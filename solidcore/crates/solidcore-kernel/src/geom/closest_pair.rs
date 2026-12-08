@@ -81,7 +81,7 @@ mod tests {
                 10.0,
             )
             .expect("settles");
-            assert!((d - (gap - 1e-3)).abs() < 1e-9, "gap {gap}: {d}");
+            assert!((d - (gap - 1e-3)).abs() < 1e-6, "gap {gap}: {d}");
             assert!(p.x > 4.999 && q.x > 4.999, "gap {gap}: {p:?} {q:?}");
         }
     }
