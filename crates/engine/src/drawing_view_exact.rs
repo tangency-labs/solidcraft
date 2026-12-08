@@ -20,13 +20,13 @@ use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use solidcore_record::brep::Brep;
-use solidcore_record::{Seg2, Vec2, Vec3};
+use cad_values::{Seg2, Vec2, Vec3};
 use solidcraft_doc::ModelState;
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::section::CurveAccuracy;
 use solidcraft_geom::{Aabb2, EPS, Similarity2};
+use solidcraft_kernel::api::record::brep::Brep;
 use solidcraft_kernel::hlr::{self, HlrError, Source, Visibility};
 
 use super::lines::{LineRequest, Piece, ViewLine, continues, joined_sweep, on_arc, within};
@@ -725,14 +725,18 @@ fn shown_as(visibility: Visibility, covered: bool, hidden: bool, covered_count: 
     }
 }
 
-/// The heap a scene `hlr` drew holds: its lines and their pieces.
+/// The heap a scene `hlr` drew holds: its lines, each line's pieces, each piece's geometry, and the
+/// faces it left out. Each is counted at its capacity and its element's size.
 fn found_bytes(drawing: &hlr::Drawing) -> usize {
-    use std::mem::size_of;
+    fn buffer<T>(items: &Vec<T>) -> usize {
+        items.capacity().saturating_mul(std::mem::size_of::<T>())
+    }
     drawing
         .lines
         .iter()
-        .map(|line| line.pieces.capacity() * size_of::<hlr::Piece>())
-        .fold(drawing.lines.capacity() * size_of::<hlr::Line>(), usize::saturating_add)
+        .map(|line| line.pieces.iter().map(|piece| buffer(&piece.geometry)).fold(buffer(&line.pieces), usize::saturating_add))
+        .fold(buffer(&drawing.lines), usize::saturating_add)
+        .saturating_add(buffer(&drawing.unsupported))
 }
 
 /// Every body still drawn exact that `which` names sent to the mesh: `hlr` couldn't draw them.
@@ -919,7 +923,7 @@ fn prepare_body(
 type ViewBox = Option<([f64; 3], [f64; 3])>;
 
 /// `item`'s box on the view of `basis`, from its exact box (a mesh body's is its triangles').
-fn view_box(item: &Placed, basis: &solidcore_record::Plane) -> ViewBox {
+fn view_box(item: &Placed, basis: &cad_values::Plane) -> ViewBox {
     let b = item.body.body.exact_bounds().ok()?;
     let d = basis.y.cross(basis.x);
     let mut lo = [f64::INFINITY; 3];
@@ -1059,6 +1063,27 @@ mod tests {
     use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
 
     use super::*;
+
+    /// A kept scene counts every buffer it holds, at its capacity: its lines, their pieces, each
+    /// piece's geometry and the faces it left out (#27018's review). An empty one holds none.
+    #[test]
+    fn a_kept_scene_counts_its_pieces_geometry() {
+        use std::mem::size_of;
+        assert_eq!(found_bytes(&hlr::Drawing::default()), 0);
+        let piece = |n: usize| hlr::Piece {
+            t: [0., 1.],
+            visibility: Visibility::Visible,
+            covered: false,
+            geometry: Vec::with_capacity(n),
+            accuracy: CurveAccuracy::Sampled { max_sample_deviation_mm: 0.0 },
+        };
+        let line = hlr::Line { placement: 0, source: Source::Edge { edge: 0, tangent: false }, pieces: vec![piece(3), piece(5)] };
+        let drawing = hlr::Drawing { lines: vec![line], ..hlr::Drawing::default() };
+        let geometry = drawing.lines[0].pieces.iter().map(|p| p.geometry.capacity()).sum::<usize>();
+        // A segment holds two points at least.
+        let at_least = size_of::<hlr::Line>() + 2 * size_of::<hlr::Piece>() + geometry * 2 * size_of::<[f64; 2]>();
+        assert!(found_bytes(&drawing) >= at_least, "{} against {at_least}", found_bytes(&drawing));
+    }
 
     /// A prepare cancelled before its body is whole keeps nothing, so the next view prepares the body
     /// itself and draws it exact; a body prepared is lent by its index among the state's bodies.

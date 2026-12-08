@@ -44,7 +44,7 @@
     "ui.named_selections": "בחירות בעלות שם"
   },
   "ja": {
-    "cmd.named_selection_apply": "名前付き選択を選択",
+    "cmd.named_selection_apply": "名前付き選択を適用",
     "cmd.named_selection_delete": "名前付き選択を削除",
     "cmd.named_selection_list": "名前付き選択の一覧",
     "cmd.named_selection_rename": "名前付き選択の名前を変更",

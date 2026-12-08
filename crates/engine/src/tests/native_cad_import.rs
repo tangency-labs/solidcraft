@@ -239,9 +239,7 @@ fn a_freecad_file_with_only_a_sketch_brings_the_sketch_alone() {
             assert!(sketch.constraints.iter().any(|c| c.kind.value().is_some_and(|v| (v - 30.0).abs() < 1e-9)), "{at}");
             assert!(s.model.state().bodies.is_empty(), "{at}");
             assert!(s.model.results.iter().all(|r| r.error.is_none()), "{at}");
-            if cmd == "file.insert_step" {
-                assert_eq!(r["features_added"], json!([f.id]), "{at}");
-            }
+            assert_eq!(r["features_added"], json!([f.id]), "{at}");
         }
     }
     let mut s = Session::default();
@@ -284,6 +282,7 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         kernel_piece_order: false,
         least_face_piece_order: false,
         section_face_order: false,
+        plate_face_history: false,
         pattern_names_in_order: false,
         inserted: false,
         link_faces: Vec::new(),
@@ -352,7 +351,7 @@ fn the_reader_option_chooses_the_step_route_or_the_records() {
 /// (186) in an IGES file, as SolidCraft's IGES export writes them: two solids, 12000 mm³
 /// together, spanning 0..110 × 0..20 × 0..30.
 fn two_boxes_iges() -> Vec<u8> {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let a = crate::kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
     let b = crate::kernel::box_solid(Vec3::new(100.0, 0.0, 0.0), Vec3::new(110.0, 20.0, 30.0)).unwrap();
     let bodies = [
