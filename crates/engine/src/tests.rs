@@ -8,6 +8,48 @@ use crate::*;
 #[cfg(test)]
 mod weld_tests {
     use super::*;
+    /// A spot weld's point keeps its source id through weld.create, a save and an undo (#24180); a
+    /// second weld with that id is refused and the design's welds stay as they were.
+    #[test]
+    fn weld_create_keeps_a_point_s_source_id_and_refuses_it_twice() {
+        let mut s = Session::default();
+        let spot = |id: &str, system: Option<&str>, x: f64| {
+            let mut source = json!({"id": id});
+            if let Some(system) = system {
+                source["system"] = json!(system);
+            }
+            json!({"weld_type":"spot","process":"21","size":{"d":5},"picks":{"point":[{"point":[x,0,2],"source":source}]}})
+        };
+        s.execute("weld.create", &spot("SP001", Some("BIW"), 0.)).unwrap();
+        s.execute("weld.create", &spot("SP001", None, 20.)).unwrap();
+        s.execute("weld.create", &spot("SP001", Some("Fixture"), 40.)).unwrap();
+        let ids = |s: &Session| s.doc.welds.iter().flat_map(|w| w.settings.sources().map(ToString::to_string)).collect::<Vec<_>>();
+        assert_eq!(ids(&s), ["`SP001` of `BIW`", "`SP001`", "`SP001` of `Fixture`"]);
+        let back = solidcraft_doc::format::read(&serde_json::to_string(&s.doc).unwrap()).unwrap();
+        assert_eq!(back.welds, s.doc.welds);
+        let before = s.doc.welds.clone();
+        for (again, why) in [
+            (spot("SP001", Some("BIW"), 60.), "`SP001` of `BIW` is already on a point of weld W1"),
+            (spot("SP001", None, 60.), "`SP001` is already on a point of weld W2"),
+        ] {
+            let error = s.execute("weld.create", &again).unwrap_err().to_string();
+            assert!(error.contains(why), "{error}");
+            assert_eq!(s.doc.welds, before);
+        }
+        for invalid in [
+            json!({"weld_type":"spot","picks":{"point":[{"point":[0,0,0],"source":{"id":""}}]}}),
+            json!({"weld_type":"spot","picks":{"point":[{"point":[0,0,0],"source":{"id":"A","path":"C:/x.csv"}}]}}),
+            json!({"weld_type":"spot","picks":{"point":[{"point":[0,0,0],"source":{"id":"A"}},{"point":[9,0,0],"source":{"id":"A"}}]}}),
+            json!({"weld_type":"stud","picks":{"point":[{"point":[0,0,0],"source":{"id":"A"}}]}}),
+        ] {
+            assert!(s.execute("weld.create", &invalid).is_err(), "{invalid}");
+            assert_eq!(s.doc.welds, before);
+        }
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(ids(&s), ["`SP001` of `BIW`", "`SP001`"]);
+        s.execute("weld.create", &spot("SP001", Some("Fixture"), 40.)).unwrap();
+        assert_eq!(s.doc.welds.len(), 3, "an id is free again once its weld is gone");
+    }
     #[test]
     fn weld_review_choices_evaluate_and_reject_hostile_values_atomically() {
         let mut s = Session::default();
