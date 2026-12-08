@@ -3357,6 +3357,68 @@ fn a_variable_round_of_a_closed_edge_ending_at_another_radius_is_refused() {
     }
 }
 
+/// A variable round of the rim of a spline plate with a boss at its tip, 0.28 to 0.56 and back
+/// along it, as the app sends it (#26784), is refused where a face beside the rim narrows to a
+/// point, as before, and the body is left as it was. Before, the round's trace along the rim
+/// stopped advancing after a few hundred points and added some 58,000 more within a
+/// box a few micrometres across until it ran out of points, about a minute's work; now it
+/// stops once 200 points in a row walk ten times as far as they get within a thousandth of
+/// what the trace has reached (they walk 119 times as far by then, within 6.1 micrometres
+/// after 928 mm). The work is counted in the cancel token's polls, the same on every machine:
+/// the refusal now comes after 355,837 of them, and before it came after 5,478,085, so a
+/// token cancelled after 500,000 polls lets the refusal through now and stopped the call
+/// before.
+#[test]
+fn a_variable_round_of_a_rim_narrowing_to_a_point_is_refused_without_a_stalled_trace() {
+    use solidcore_ops::cancel::{within, CancelToken};
+    all_fixes();
+    let b = Body::from_smb(
+        include_bytes!(
+            "data/issue_26784_rim_of_a_spline_plate_with_a_boss_at_its_tip_from_the_app.smb"
+        )
+        .to_vec(),
+        false,
+    )
+    .unwrap();
+    let (k, brep) = kernel_copy(&b);
+    let q = Vec3::new(0.0, -110.0, 1.0);
+    let off = |i: usize| {
+        edge_closest_point(&k, &brep, brep.edge_list()[i], q)
+            .unwrap()
+            .closest
+            .distance
+    };
+    let rim = (0..brep.edge_list().len())
+        .min_by(|&x, &y| off(x).total_cmp(&off(y)))
+        .unwrap();
+    assert!(off(rim) < 1e-3, "{}", off(rim));
+    let before = b.to_record().unwrap().0;
+    let token = CancelToken::after_polls(500_000);
+    let r = within(&token, || {
+        fillet_variable_from(
+            &b,
+            rim,
+            [500.0, 0.0, 1.0],
+            1,
+            &[0.0, 0.0, 0.5, 1.0, 1.0],
+            &[0.28, 0.56, 0.28],
+        )
+    });
+    eprintln!("polled {:?}", token.polls());
+    let e = r.unwrap_err();
+    assert!(
+        matches!(e, Error::FaceClosesToPoint { at: Some(_) }),
+        "{e:?}"
+    );
+    assert!(
+        e.to_string().starts_with(
+            "a face beside the blend's edge narrows to a point at (499.995, 0.048, 1.000)"
+        ),
+        "{e}"
+    );
+    assert_eq!(b.to_record().unwrap().0, before);
+}
+
 #[test]
 fn chamfers_by_sides_take_the_face_asked() {
     all_fixes();
@@ -3437,6 +3499,125 @@ fn a_variable_round_runs_from_its_start() {
     assert_eq!(off_edge, Err(Error::Argument));
     // refused: the body as it came in
     assert!(rel(volume(&b), ABC) < 1e-12);
+}
+
+/// tangency-labs/solidcore#3486: a variable round on an upright edge of a drafted boss. The
+/// boss is the 20 x 20 square about (20, 20) extruded 40 up with a 2 degree inward draft, alone
+/// or joined to the 40 x 40 x 10 plate under it, as the issue's design builds it; its edge
+/// through (10, 10, 0) is rounded from 2 at its top to `end` at its foot (the plate's top, or
+/// the boss's floor). The same rounds of the upright boss build; these were refused with status
+/// 1001 ("Fillet Surface Computation Failure").
+///
+/// The round takes no less than the constant round of its smallest radius and no more than that
+/// of its largest on the same edge: between two planes the region a ball of radius r cuts off
+/// at the edge grows with r. The body has the upright boss's faces, edges and vertices; the round
+/// is one face, which carries the round's definition as the upright boss's round does: a law
+/// that runs out to nothing past the edge's foot (the plate's cases, and 2 to 0 alone) leaves
+/// the upright round a skin held to the tolerance (#15256) without its definition too (that is
+/// tangency-labs/solidcraft#15657), while 2 to 1 alone stays positive and keeps it.
+#[test]
+fn a_variable_round_on_a_drafted_boss_s_upright_edge_builds() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+    let boss = |draft: f64, plate: bool| {
+        let p = [[10.0, 10.0], [30.0, 10.0], [30.0, 30.0], [10.0, 30.0]];
+        let profile: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: [p[i][0], p[i][1], 0.0],
+                end: [p[(i + 1) % 4][0], p[(i + 1) % 4][1], 0.0],
+            })
+            .collect();
+        let b = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            40.0,
+            draft.to_radians(),
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        if !plate {
+            return b;
+        }
+        let under = make_box([0.0; 3], [40.0, 40.0, 10.0]).unwrap();
+        boolean(b, under, BooleanOp::Union).unwrap().unwrap()
+    };
+    let on_edge = |draft: f64, z: f64| {
+        let run = z * det::tan(draft.to_radians());
+        [10.0 + run, 10.0 + run, z]
+    };
+    let edge = |b: &Body, draft: f64| edge_at(b, on_edge(draft, 25.0));
+    // the variable round from 2 to `end`: the volume it removes, whether each of its faces
+    // carries its definition, and the body's faces, edges and vertices
+    let round = |draft: f64, plate: bool, end: f64| {
+        let b = boss(draft, plate);
+        let before = volume(&b);
+        let top = on_edge(draft, 40.0);
+        let case = format!("draft {draft}, plate {plate}, 2 to {end}");
+        fillet_variable_from(
+            &b,
+            edge(&b, draft),
+            top,
+            1,
+            &[0.0, 0.0, 1.0, 1.0],
+            &[2.0, end],
+        )
+        .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        b.check_solid().unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+        let (_, made) = kernel_copy(&b);
+        let defined: Vec<bool> = made
+            .face_list()
+            .iter()
+            .map(|&f| made.face(f).unwrap().surface.as_ref().unwrap())
+            .filter(|s| !matches!(s.kind(), SurfaceKind::Plane(_)))
+            .map(|s| s.procedural_blend().is_some())
+            .collect();
+        let counts = (
+            made.face_list().len(),
+            made.edge_list().len(),
+            made.vertex_list().len(),
+        );
+        (before - volume(&b), defined, counts)
+    };
+    for (plate, end) in [
+        (true, 0.0),
+        (true, 0.1),
+        (true, 1.0),
+        (false, 0.0),
+        (false, 1.0),
+    ] {
+        let case = format!("plate {plate}, 2 to {end}");
+        let removed_by_constant = |r: f64| {
+            let b = boss(2.0, plate);
+            let before = volume(&b);
+            blend(
+                &b,
+                Blend::Round,
+                &[edge(&b, 2.0)],
+                &[r],
+                &[],
+                Corners::Filled,
+            )
+            .unwrap_or_else(|e| panic!("{case}: the constant round of {r}: {e:?}"));
+            before - volume(&b)
+        };
+        let (removed, defined, counts) = round(2.0, plate, end);
+        let least = if end > 0.0 {
+            removed_by_constant(end)
+        } else {
+            0.0
+        };
+        let most = removed_by_constant(2.0);
+        assert!(
+            removed > least && removed < most,
+            "{case}: removed {removed}, not between {least} and {most}"
+        );
+        let (_, upright, upright_counts) = round(0.0, plate, end);
+        assert_eq!(defined.len(), 1, "{case}: the round's faces");
+        assert_eq!(defined, upright, "{case}: the round's definition");
+        assert_eq!(counts, upright_counts, "{case}: faces, edges, vertices");
+    }
 }
 
 /// #14405: a variable round's definition net is certified on wide pieces. Over a piece of
@@ -7104,8 +7285,14 @@ fn a_ledge_chain_whose_arc_overflows_away_from_the_cliff_keeps_its_refusal() {
 /// The kernel's decision itself, in the Roll-over's second pass: the stair twin's chain
 /// overflows the riser's front only across the cliff's rim at V, so its concave overflow is
 /// the event's (the session builds); the notched twin's arc, though its edge ends at
-/// V, leaves the front across the notch's edges, away from the rim, so its overflow is refused
-/// as a `ConcaveOverflow`, as on main.
+/// V, leaves the front across the notch's edges, away from the rim, so its overflow is not the
+/// event's. On main the rails-fit step refused it as a `ConcaveOverflow`; now (keep-surface
+/// overflow, owner 2026-12-06) the notch's edges are convex rims whose walls are planes, so that
+/// step takes the trim by those walls, and the session's next check refuses the run as an
+/// overflow beside a concave blend (`OverflowWithConcaveBlend`): still refused, a later reason.
+/// The ops blend of the notched twin retries without the trim and is refused as on main
+/// (`a_ledge_chain_whose_arc_overflows_away_from_the_cliff_keeps_its_refusal`: `RailLeavesFace`,
+/// the body unchanged).
 #[test]
 fn only_an_overflow_across_the_cliffs_rim_at_v_is_the_roll_overs() {
     use solidcore::blend::blend_corner::rollover::concave_chain_ends;
@@ -7142,7 +7329,7 @@ fn only_an_overflow_across_the_cliffs_rim_at_v_is_the_roll_overs() {
     assert_eq!(reasons[0], (true, None), "{reasons:?}");
     assert_eq!(
         reasons[1],
-        (false, Some(NoRoomReason::ConcaveOverflow)),
+        (false, Some(NoRoomReason::OverflowWithConcaveBlend)),
         "{reasons:?}"
     );
 }
@@ -16747,7 +16934,19 @@ fn a_rounds_gap_samples_taken_beside_the_check_are_the_checks_own() {
     assert!(full.0.is_empty(), "{:?}", full.0);
 
     let body = spline_prism_rim_rounded(2.0);
-    solidcore_ops::session::with_body("gap samples", &body, |k, b| {
+    solidcore_ops::session::with_body("gap samples", &body, |session, b| {
+        // the blend checked its result (solidcore#3370): the gaps it measured are stored on the
+        // edge uses, and its faces are clean in the session's memos. A kernel with memos of its
+        // own, the stored gaps dropped, reads the round as a body no check has seen.
+        let k = &mut Kernel {
+            fixes: session.fixes,
+            certify_geometry: session.certify_geometry,
+            ..Kernel::default()
+        };
+        let all: Vec<EdgeuseId> = b.edgeuses().iter().map(|(eu, _)| eu).collect();
+        for eu in all {
+            b.edgeuse_mut(eu)?.max_edge_face_gap = solidcore::heal::gap::EdgeFaceGap::new();
+        }
         let samples = eu1::blend_gap_samples(k, b, 2, false)?;
         // every edge use on a round: its two rails and the edges across it
         let mut uses = Vec::new();

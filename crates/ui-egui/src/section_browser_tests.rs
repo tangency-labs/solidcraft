@@ -927,6 +927,43 @@ fn section_view_is_not_offered_on_a_curved_face() {
     assert!(top.iter().any(|l| l == "Section View"), "the flat end is planar: {top:?}");
 }
 
+/// Section View on a plane (#28448): an origin plane's row and a construction plane's row
+/// offer it, as a planar face does. It opens the Section Analysis dialog on that plane, and with
+/// a section on, the plane joins it.
+#[test]
+fn section_view_on_a_plane_row_starts_a_section_on_that_plane() {
+    let mut h = box_in_view();
+    let run = |h: &mut Harness, target: Target| {
+        let items = context_menu::items(&h.app, &target);
+        let item = items.iter().find(|i| i.label == "Section View").unwrap_or_else(|| panic!("no Section View in {items:?}")).clone();
+        context_menu::run_item(&mut h.app, &item, pos2(0.0, 0.0));
+        h.frames(3);
+    };
+    run(&mut h, Target::OriginPlane { name: "XZ".into() });
+    let (offset, flip, plane) = section_dialog(&h);
+    assert_eq!((offset.as_str(), flip), ("0 mm", false));
+    assert!(matches!(&plane[..], [solidcraft_engine::Sel::Plane { name }] if name == "XZ"), "{plane:?}");
+    assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Section { add: true, .. })));
+    set_offset(&mut h, "10 mm");
+    ok(&mut h);
+    let (origin, normal) = only_cut(&h);
+    assert!(normal.x.abs() < 1e-9 && normal.z.abs() < 1e-9 && (origin.y.abs() - 10.0).abs() < 1e-9, "10 mm off the XZ plane: {origin:?} {normal:?}");
+    // A construction plane's row: its plane joins the section on show.
+    h.app.run("construct.plane.offset", json!({"base":"XY","offset":12,"name":"Shelf"})).unwrap();
+    h.frames(3);
+    let shelf = h.app.session.doc.features.last().unwrap().id;
+    run(&mut h, Target::Plane { id: shelf });
+    let (_, _, plane) = section_dialog(&h);
+    assert!(matches!(&plane[..], [solidcraft_engine::Sel::Plane { name }] if name == "Shelf"), "{plane:?}");
+    ok(&mut h);
+    let cuts = &h.app.session.section;
+    assert_eq!(cuts.len(), 2, "the plane joins the section: {cuts:?}");
+    assert!(
+        cuts.iter().any(|c| c.normal.x.abs() < 1e-9 && c.normal.y.abs() < 1e-9 && (c.origin.z - 12.0).abs() < 1e-9),
+        "on the Shelf plane: {cuts:?}"
+    );
+}
+
 /// Turn Off Section View on a cut face: with one plane it turns the section off; with two it
 /// takes out the plane whose cut face was clicked and leaves the other.
 #[test]
