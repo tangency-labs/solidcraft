@@ -2603,6 +2603,31 @@ fn a_flat_body_face_is_a_loft_section_and_the_loft_follows_it() {
     }
 }
 
+/// #17066: a loft between two bodies, from the top of a Ø50 x 10 cylinder (z = 10) to the bottom
+/// of a Ø20 one standing 10 above it (z = 20), took sketches only and spanned the whole lower
+/// body. With the two round faces as its sections it is the frustum between them,
+/// π · 10 / 3 · (25² + 25 · 10 + 10²), as a new body or joined to the lower cylinder (π · 25² · 10
+/// more), the upper body left as it was.
+#[test]
+fn a_loft_between_round_faces_of_two_bodies_is_the_frustum_between_them() {
+    use std::f64::consts::PI;
+    let frustum = PI * 10.0 / 3.0 * (625.0 + 250.0 + 100.0);
+    for (operation, body, want) in [("new", "Neck", frustum), ("join", "Low", PI * 625.0 * 10.0 + frustum)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 25, "height": 10, "body_name": "Low"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 10, "base": [0, 0, 20], "body_name": "High"}));
+        let mut loft = json!({"sections": [{"face": [0, 0, 10], "body": "Low"}, {"face": [0, 0, 20], "body": "High"}], "operation": operation});
+        if operation == "new" {
+            loft["body_name"] = json!("Neck");
+        } else {
+            loft["targets"] = json!(["Low"]);
+        }
+        run(&mut s, "solid.loft", loft);
+        assert!(rel(body_volume(&s, body), want) < 1e-9, "{operation}: {}", body_volume(&s, body));
+        assert!(rel(body_volume(&s, "High"), PI * 100.0 * 10.0) < 1e-9, "{operation}: {}", body_volume(&s, "High"));
+    }
+}
+
 /// A coil cut wider than its pitch: the design's tube (radius 7 to 12, 10 long) less a coil whose
 /// section is 1.7 wide at radius 6 and 0.6 wide at radius 8, at pitch 1.6, 8 turns. The groove's
 /// width at radius r in the wall is 5 − 0.55 r, so the removed volume is (2π/1.6) · 10 · ∫₇⁸ (5 − 0.55 r) r dr.
