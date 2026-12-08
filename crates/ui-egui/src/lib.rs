@@ -1013,6 +1013,9 @@ pub struct SolveApp {
     pub(crate) remembered_commands: Vec<dialogs::RememberedCommand>,
     /// Radius of the last new Fillet applied this session, for the next new Fillet dialog.
     pub(crate) last_fillet_radius: String,
+    /// The Flange window's last Profile Sketch choice for a new edge flange, read once from
+    /// egui's persisted memory (where it is kept across sessions) when the window first draws.
+    pub(crate) flange_profile_sketch: Option<bool>,
     /// The Change Parameters window, when open.
     pub params: Option<params_dialog::ParamsDialog>,
     /// The Design Properties window, when open.
@@ -1518,6 +1521,7 @@ impl SolveApp {
             snaps: Default::default(),
             remembered_commands: Vec::new(),
             last_fillet_radius: String::new(),
+            flange_profile_sketch: None,
             params: None,
             design_properties: None,
             existing_drawing: None,
@@ -2367,7 +2371,10 @@ impl SolveApp {
             && params.get("direction").is_none()
             && params.get("motion").is_none()
         {
-            self.cam_anim = self.cam_anim.map(Self::screen_up_turn);
+            // The custom navigator turns about the model's middle, not about the camera's target:
+            // the animation keeps that point where it is on screen all the way round (#27674).
+            let pivot = params.get("pivot").and_then(solidcraft_engine::params::vec3);
+            self.cam_anim = self.cam_anim.map(|animation| Self::screen_up_turn(animation).about(pivot));
         }
         issue_report::ticket::step_params(self, id, params);
         if self.session.revision != revision {
@@ -3011,7 +3018,8 @@ impl SolveApp {
     pub(crate) fn repeat_refusal(&self) -> Option<String> {
         let (id, label) = self.last_command.as_ref()?;
         let spec = solidcraft_engine::find_command(id)?;
-        if workspace::starts_a_sketch(self, id) {
+        // On the ANNOTATE tab, Dimension dimensions the model: it needs no sketch.
+        if workspace::starts_a_sketch(self, id) || (id == "sketch.dimension" && model_gdt::dimensions_on_a_plane(self)) {
             return None;
         }
         // The refusal is compared, not the predicate: the 3D sketch tools give the same one.
@@ -6390,11 +6398,11 @@ impl SolveApp {
         }
     }
 
-    fn dispatch_held_control_request(&mut self, ctx: &egui::Context, mut req: ControlRequest, max_held: usize) {
+    fn dispatch_held_request(&mut self, ctx: &egui::Context, mut req: ControlRequest, target: control_job::JobTarget, max_held: usize) {
         match documents::resolve_request_tab(self, &req) {
             Ok(documents::RequestTab::Active) => {
                 documents::strip_document_param(&req.method, &mut req.params);
-                self.dispatch_control_request(ctx, req, control_job::JobTarget::App);
+                self.dispatch_control_request(ctx, req, target);
             }
             Ok(documents::RequestTab::Background(tab_id)) => {
                 self.route_background_tab_request(ctx, tab_id, req, max_held);
@@ -6485,7 +6493,10 @@ impl SolveApp {
                 .chat_jobs
                 .held
                 .front()
-                .filter(|req| !self.request_must_hold_for(req, control_job::JobTarget::Chat, waits, shot_waits))
+                .filter(|req| {
+                    !matches!(documents::resolve_request_tab(self, req), Ok(documents::RequestTab::Active))
+                        || !self.request_must_hold_for(req, control_job::JobTarget::Chat, waits, shot_waits)
+                })
                 .map(|r| r.serial);
             let next = match (control_ready, chat_ready) {
                 (Some(a), Some(b)) => Some(if a <= b { control_job::JobTarget::App } else { control_job::JobTarget::Chat }),
@@ -6496,12 +6507,12 @@ impl SolveApp {
             match next {
                 Some(control_job::JobTarget::App) => {
                     if let Some(req) = self.control_held.pop_front() {
-                        self.dispatch_held_control_request(ctx, req, MAX_HELD);
+                        self.dispatch_held_request(ctx, req, control_job::JobTarget::App, MAX_HELD);
                     }
                 }
                 Some(control_job::JobTarget::Chat) => {
                     if let Some(req) = self.chat_jobs.held.pop_front() {
-                        self.dispatch_control_request(ctx, req, control_job::JobTarget::Chat);
+                        self.dispatch_held_request(ctx, req, control_job::JobTarget::Chat, MAX_HELD);
                     }
                 }
                 None => break,

@@ -304,8 +304,8 @@ pub(super) fn finish_view_edit(app: &mut SolveApp, ctx: &egui::Context, d: &mut 
     }
     .cloned();
     let Some(text) = draft else { return true };
-    if col == EXPRESSION && text.trim().is_empty() {
-        // An emptied expression means "not typed": keep the current expression (#28157).
+    if col == EXPRESSION && !super::is_text_param(row) && text.trim().is_empty() {
+        // An emptied non-text expression means "not typed": keep the current expression (#28157).
         d.editing.remove(&name);
         d.error = None;
         d.typing = None;

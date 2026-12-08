@@ -17,6 +17,11 @@ use solidcraft_kernel_services::brep::eval::{CurveEval, SurfaceEval};
 use crate::body::Body;
 use crate::{KernelError, Result};
 
+pub(crate) use solidcraft_kernel_api::fit::trimmed_mm;
+pub use solidcraft_kernel_api::fit::{
+    BlendFit, built_fit_note, largest_fit_note, named_blend_fit, named_fit, names_largest_fit, scale_fit_note, with_fit_note, without_fit_note,
+};
+
 pub(crate) fn unsupported(msg: &str) -> KernelError {
     KernelError::Failed(format!("not supported yet: {msg}"))
 }
@@ -24,68 +29,6 @@ pub(crate) fn unsupported(msg: &str) -> KernelError {
 /// A blend too large for the faces around it.
 pub(crate) fn too_large(msg: &str) -> KernelError {
     KernelError::TooLarge(msg.into())
-}
-
-/// The note on a blend's refusal as too large that names the largest `size` (radius, distance)
-/// that fits: "the largest radius that fits is 3 mm". The kernel's own sized refusals and a fillet
-/// feature's search for the size ([`fillet_max`]) word it alike.
-pub fn largest_fit_note(size: &str, largest: f64) -> String {
-    format!("the largest {size} that fits is {} mm", trimmed_mm(largest))
-}
-
-/// The note naming the largest scale of a two-sided chamfer's distances that fits: "the largest
-/// that fits is 0.6 times the distances given".
-pub fn scale_fit_note(scale: f64) -> String {
-    format!("the largest that fits is {} times the distances given", trimmed_mm(scale))
-}
-
-/// The note on a blend's refusal as too large that names a smaller `size` (radius, distance) the
-/// blend was built at (solidcore's refusal of a blend of one size: it builds the size it names):
-/// "it builds at a radius of 2.5 mm". Not "the largest": building is not monotone in the size, so
-/// a larger size than the one named may build too.
-pub fn built_fit_note(size: &str, built: f64) -> String {
-    format!("{BUILDS_AT}{size} of {} mm", trimmed_mm(built))
-}
-
-/// The words before the size [`built_fit_note`] names.
-const BUILDS_AT: &str = "it builds at a ";
-
-/// Where the size note of a refusal starts ([`largest_fit_note`], [`scale_fit_note`] or
-/// [`built_fit_note`]).
-fn fit_note_start(why: &str) -> Option<usize> {
-    why.find("the largest ").or_else(|| why.find(BUILDS_AT))
-}
-
-/// Whether a refusal already names a smaller size: the largest that fits
-/// ([`largest_fit_note`]) or one it builds at ([`built_fit_note`]).
-pub fn names_largest_fit(why: &str) -> bool {
-    why.contains("that fits is ") || why.contains(BUILDS_AT)
-}
-
-/// `why` with the size it names ([`largest_fit_note`], [`built_fit_note`]) replaced by
-/// `largest`: a feature's search the largest it built. `why` itself where it names none.
-pub fn with_fit_note(why: &str, size: &str, largest: f64) -> String {
-    let Some(start) = fit_note_start(why) else { return why.to_owned() };
-    let Some(len) = why.get(start..).and_then(|rest| rest.find(" mm")) else { return why.to_owned() };
-    let (head, tail) = (why.get(..start).unwrap_or_default(), why.get(start + len + 3..).unwrap_or_default());
-    format!("{head}{}{tail}", largest_fit_note(size, largest))
-}
-
-/// `why` without the size it names ([`largest_fit_note`], [`built_fit_note`]): the clause
-/// "the largest … that fits is … mm" or "it builds at a … of … mm" and the "; " or ": " before
-/// it. `why` itself where it names none.
-pub fn without_fit_note(why: &str) -> String {
-    let Some(start) = fit_note_start(why) else { return why.to_owned() };
-    let Some(len) = why.get(start..).and_then(|rest| rest.find(" mm")) else { return why.to_owned() };
-    let head = why.get(..start).unwrap_or_default();
-    let head = head.strip_suffix("; ").or_else(|| head.strip_suffix(": ")).unwrap_or(head);
-    format!("{head}{}", why.get(start + len + 3..).unwrap_or_default())
-}
-
-/// `v` to the micrometre, without trailing zeros.
-pub(crate) fn trimmed_mm(v: f64) -> String {
-    let s = format!("{v:.6}");
-    s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 fn v3(p: [f64; 3]) -> Vec3 {
@@ -991,78 +934,6 @@ pub fn chamfer_sides_max_why(body: &Body, edges: &[Vec3], d1: f64, side: Chamfer
         };
         chamfer_sides_carrying_face(body, edges, d1 * scale, side, flip)
     })
-}
-
-/// The largest fitting size reported by a blend refusal: a length in mm (radius, chord width, or
-/// chamfer distance) or a scale factor on a two-sided chamfer's distances.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum BlendFit {
-    /// A constant or curvature fillet radius (mm).
-    Radius(f64),
-    /// A chord-length fillet width (mm).
-    Chord(f64),
-    /// An equal or fixed-angle chamfer distance (mm).
-    Distance(f64),
-    /// A scale factor on a two-sided chamfer's distances.
-    Scale(f64),
-}
-
-impl BlendFit {
-    /// The fitting length in mm for a radius, chord width, or chamfer distance (`None` for a
-    /// two-sided scale factor).
-    pub fn length_mm(self) -> Option<f64> {
-        match self {
-            BlendFit::Radius(v) | BlendFit::Chord(v) | BlendFit::Distance(v) => Some(v),
-            BlendFit::Scale(_) => None,
-        }
-    }
-}
-
-/// The size in mm a refusal names ([`largest_fit_note`], [`built_fit_note`]): 3 for "...; the
-/// largest radius that fits is 3 mm" or "...; it builds at a radius of 3 mm". `None` where it
-/// names none, or names a scale ("2 times the distances").
-pub fn named_fit(why: &str) -> Option<f64> {
-    let rest = match why.split_once("that fits is ") {
-        Some((_, rest)) => rest,
-        None => why.split_once(BUILDS_AT)?.1.split_once(" of ")?.1,
-    };
-    let (number, _) = rest.split_once(" mm")?;
-    number.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)
-}
-
-/// The typed size a refusal names ([`largest_fit_note`], [`built_fit_note`] or [`scale_fit_note`]).
-/// `None` where the refusal names no usable positive size.
-pub fn named_blend_fit(why: &str) -> Option<BlendFit> {
-    let positive = |n: &str| n.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0);
-    if let Some((_, built)) = why.split_once(BUILDS_AT) {
-        let (kind, after) = built.split_once(" of ")?;
-        let (number, _) = after.split_once(" mm")?;
-        let size = positive(number)?;
-        return match kind {
-            "radius" => Some(BlendFit::Radius(size)),
-            "chord width" => Some(BlendFit::Chord(size)),
-            "distance" => Some(BlendFit::Distance(size)),
-            _ => None,
-        };
-    }
-    let (_, rest) = why.split_once("the largest ")?;
-    if let Some(after) = rest.strip_prefix("radius that fits is ") {
-        let (number, _) = after.split_once(" mm")?;
-        return positive(number).map(BlendFit::Radius);
-    }
-    if let Some(after) = rest.strip_prefix("chord width that fits is ") {
-        let (number, _) = after.split_once(" mm")?;
-        return positive(number).map(BlendFit::Chord);
-    }
-    if let Some(after) = rest.strip_prefix("distance that fits is ") {
-        let (number, _) = after.split_once(" mm")?;
-        return positive(number).map(BlendFit::Distance);
-    }
-    if let Some(after) = rest.strip_prefix("that fits is ") {
-        let (number, _) = after.split_once(" times the distances given")?;
-        return positive(number).map(BlendFit::Scale);
-    }
-    None
 }
 
 /// What [`largest_that_fits`] found: the largest size it built, with its result, or (none built)
@@ -3168,7 +3039,7 @@ mod tests {
         let errors = wrapper_errors();
         assert!(errors[1].to_string().starts_with("the blend failed (status 1001): "), "{}", errors[1]);
         for e in errors {
-            let made = KernelError::smlib(CALL, e.clone());
+            let made = crate::smlib_error(CALL, e.clone());
             let text = match &e {
                 solidcraft_smlib::Error::Internal(m) => KernelError::Internal(format!("{CALL}: {m}")),
                 e => KernelError::Failed(format!("{CALL}: {e}")),
@@ -3187,10 +3058,10 @@ mod tests {
     #[test]
     fn a_failed_wrapper_call_keeps_its_error_and_its_status_by_type() {
         const CALL: &str = "SMLib chamfer: operation";
-        let text = KernelError::smlib(CALL, solidcraft_smlib::Error::Solidcore("smlib_copy: solidcore failed (status 1001)".into()));
+        let text = crate::smlib_error(CALL, solidcraft_smlib::Error::Solidcore("smlib_copy: solidcore failed (status 1001)".into()));
         assert_eq!(text.wrapper_status(), None);
         for e in wrapper_errors() {
-            let made = KernelError::smlib(CALL, e.clone());
+            let made = crate::smlib_error(CALL, e.clone());
             if let solidcraft_smlib::Error::Internal(_) = e {
                 assert!(matches!(made, KernelError::Internal(_)), "{made:?}");
                 continue;
@@ -3226,17 +3097,17 @@ mod tests {
                 "the operation failed: the blend runs off the flat face beside its edge, and building it with that face carried on failed {WHAT}: {why}"
             )
         };
-        let step = KernelError::smlib("SMLib boolean: union", solidcraft_smlib::Error::Status(1001));
+        let step = crate::smlib_error("SMLib boolean: union", solidcraft_smlib::Error::Status(1001));
         let why = step.failed_words().unwrap();
         let failed = carried_on_failure((WHAT, why.clone(), Some(step)));
         assert_eq!(failed.to_string(), said(&why));
         assert_eq!(failed.wrapper_status(), Some(1001));
-        let noted = with_continuation(KernelError::smlib("SMLib boolean: union", solidcraft_smlib::Error::Status(1001)), Some(Vec3::ZERO));
+        let noted = with_continuation(crate::smlib_error("SMLib boolean: union", solidcraft_smlib::Error::Status(1001)), Some(Vec3::ZERO));
         let why = noted.failed_words().unwrap();
         let failed = carried_on_failure((WHAT, why.clone(), Some(noted)));
         assert_eq!((failed.to_string(), failed.wrapper_status()), (said(&why), Some(1001)));
         let fit = solidcraft_smlib::Error::Solidcore("blend: the round is too large; the largest radius that fits is 2 mm".into());
-        let step = KernelError::smlib("SMLib fillet: operation", fit);
+        let step = crate::smlib_error("SMLib fillet: operation", fit);
         let why = without_fit_note(&step.failed_words().unwrap());
         assert!(!why.contains("2 mm"), "{why}");
         let failed = carried_on_failure((WHAT, why.clone(), Some(step)));

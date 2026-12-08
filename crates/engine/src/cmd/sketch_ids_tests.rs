@@ -287,6 +287,45 @@ fn a_new_sketch_reports_its_projected_face_edges() {
     assert_eq!(strs(&c["curves"]).len(), 4, "{c}");
 }
 
+/// #28343: a tangent arc that turns clockwise is stored from its end and reversed. Its new point
+/// is still its drawn end: `<id>.end` names it and `<id>.start` the point the arc leaves, as on
+/// an arc that turns counter-clockwise.
+#[test]
+fn a_tangent_arcs_start_and_end_name_its_drawn_ends_whichever_way_it_turns() {
+    for y in [10.0, -10.0] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "connect": false, "infer": false}));
+        let r = run(&mut s, "sketch.arc.tangent", json!({"start": "l1.end", "curve": "l1", "end": [20, y]}));
+        assert_eq!(strs(&r["created"]["curves"]), ["a1"], "y {y}");
+        assert!(strs(&r["created"]["points"]).contains(&"a1.end".to_string()), "y {y}: {r}");
+        let sk = sketch(&s);
+        let at = |r: &str| sk.point_by_ref(r).map(|p| (p.pos.x, p.pos.y)).unwrap_or_else(|| panic!("y {y}: no point `{r}`"));
+        assert_eq!(at("a1.start"), (10.0, 0.0), "y {y}");
+        assert_eq!(at("a1.end"), (20.0, y), "y {y}");
+        assert!(sk.point_index("a1.start").is_none(), "y {y}: the start is the line's point, not one of the arc's own");
+        // A line drawn from each name starts where the name says.
+        run(&mut s, "sketch.line", json!({"points": ["a1.start", [40, 40]], "connect": false, "infer": false}));
+        run(&mut s, "sketch.line", json!({"points": ["a1.end", [50, 50]], "connect": false, "infer": false}));
+        let sk = sketch(&s);
+        let start_of = |id: &str| match sk.curves[sk.curve_index(id).unwrap()].kind {
+            CurveKind::Line { a, .. } => sk.point(a).map(|p| (p.x, p.y)),
+            _ => None,
+        };
+        assert_eq!(start_of("l2"), Some((10.0, 0.0)), "y {y}");
+        assert_eq!(start_of("l3"), Some((20.0, y)), "y {y}");
+    }
+
+    // A point that already has the name the new end would take does not stop the arc.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "connect": false, "infer": false}));
+    run(&mut s, "sketch.point", json!({"id": "a1.end", "point": [99, 99], "connect": false}));
+    let r = run(&mut s, "sketch.arc.tangent", json!({"start": "l1.end", "curve": "l1", "end": [20, -10]}));
+    assert_eq!(strs(&r["created"]["curves"]), ["a1"]);
+    let sk = sketch(&s);
+    assert_eq!(sk.point_by_ref("a1.end").map(|p| (p.pos.x, p.pos.y)), Some((99.0, 99.0)), "the named point is kept");
+    assert_eq!(sk.point_by_ref("a1.start").map(|p| (p.pos.x, p.pos.y)), Some((10.0, 0.0)));
+}
+
 #[test]
 fn ids_are_never_reused_after_a_delete() {
     let mut s = new_sketch();
