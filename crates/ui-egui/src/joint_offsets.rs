@@ -31,7 +31,7 @@ const ARC_PX: f32 = 58.0;
 const CLEAR_PX: f32 = 26.0;
 /// The arrowhead at a dimension's moving end, which is the handle (screen points).
 const HANDLE_PX: f32 = 18.0;
-/// A dimension line's width (screen points); its rim is wider by 3.
+/// A dimension line's width (screen points).
 const LINE_PX: f32 = 3.0;
 
 /// One of a joint's offsets, or its angle.
@@ -401,10 +401,8 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &Painter, proj: &
     for h in &hs {
         let lit = drag == Some(h.axis) || (drag.is_none() && under == Some(h.axis));
         // The sketch dimensions' colour (the theme's, or the one Preferences sets), the accent
-        // while hovered or dragged, each line and mark over a rim in the theme's halo colour so
-        // it reads on any face.
+        // while hovered or dragged; no rim round the lines and marks.
         let colour = if lit { tk.accent } else { crate::prefs::dimension_colour(&app.preferences, false) };
-        let rim = tk.sketch_halo;
         // The dimension: its line out to the handle (an offset's from where it starts, the
         // angle's arc after the spoke from the axis), a point at the fixed start, and the
         // arrowhead at the moving end, which is the handle.
@@ -413,21 +411,19 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &Painter, proj: &
             if run.last().is_some_and(|l| l.distance(a) < 0.5) {
                 run.push(b);
             } else {
-                crate::icons::markers::rounded_rim_line(painter, &[a, b], LINE_PX + 3.0, rim);
                 painter.line_segment([a, b], Stroke::new(LINE_PX, colour));
             }
         }
         if run.len() >= 2 && run.windows(2).any(|w| w[0].distance(w[1]) > 0.5) {
-            crate::icons::markers::rounded_rim_line(painter, &run, LINE_PX + 3.0, rim);
             painter.add(egui::Shape::line(run, Stroke::new(LINE_PX, colour)));
         }
         let ends = if h.axis == Axis::Angle { &h.line[1..] } else { &h.line[..] };
         if let Some(&first) = ends.first()
             && first.distance(h.at) > HANDLE_PX
         {
-            painter.circle(first, LINE_PX + 1.5, colour, Stroke::new(1.5, rim));
+            painter.circle_filled(first, LINE_PX + 1.5, colour);
         }
-        arrowhead(painter, h.at, h.toward, HANDLE_PX, colour, Stroke::new(1.5, rim));
+        arrowhead(painter, h.at, h.toward, HANDLE_PX, colour);
         let value = if h.axis == Axis::Angle { degrees(h.value, app.preferences.angle_decimals) } else { crate::length_input::shown(doc, h.value) };
         // A small value on a light backing, so it hides as little of the model as it can.
         let galley = painter.layout_no_wrap(format!("{} {value}", h.axis.letter()), FontId::proportional(10.5), colour);
@@ -442,16 +438,15 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &Painter, proj: &
     edit_box(app, ui, joint);
 }
 
-/// A filled arrowhead `len` long with its tip at `tip`, pointing along `dir` (screen points),
-/// with `rim` round it.
-fn arrowhead(painter: &Painter, tip: Pos2, dir: egui::Vec2, len: f32, colour: Color32, rim: Stroke) {
+/// A filled arrowhead `len` long with its tip at `tip`, pointing along `dir` (screen points).
+fn arrowhead(painter: &Painter, tip: Pos2, dir: egui::Vec2, len: f32, colour: Color32) {
     let d = dir.normalized();
     if !d.is_finite() || d.length() < 0.5 {
         return;
     }
     let back = tip - d * len;
     let side = vec2(-d.y, d.x) * (len * 0.42);
-    painter.add(egui::Shape::convex_polygon(vec![tip, back + side, back - side], colour, rim));
+    painter.add(egui::Shape::convex_polygon(vec![tip, back + side, back - side], colour, Stroke::NONE));
 }
 
 /// The box a click opened: Enter changes the joint, Escape or a click elsewhere closes it.
