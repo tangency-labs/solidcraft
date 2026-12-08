@@ -758,20 +758,20 @@ fn patch_clears(
             add_into(&mut w, &basis, hab[3]);
         }
     }
-    polynomial_image_clears(q, w, h, bound)
+    polynomial_image_clears(q, &w, h, bound)
 }
 
-fn polynomial_image_clears(q: [Poly; 3], w: Poly, h: Ivl, bound: ImageBound) -> bool {
-    let wd = deriv(&w);
-    let n: [Poly; 3] = q.clone().map(|qe| {
-        let mut ne = mul(&deriv(&qe), &w);
+fn polynomial_image_clears(q: [Poly; 3], w: &Poly, h: Ivl, bound: ImageBound) -> bool {
+    let wd = deriv(w);
+    let n: [Poly; 3] = q.map(|qe| {
+        let mut ne = mul(&deriv(&qe), w);
         add_into(&mut ne, &mul(&qe, &wd), Ivl::from(-1.0));
         ne
     });
 
     // the bounds over s in [-1, 1]
-    let w_lo = lower_bound(&w);
-    let w_hi = upper_magnitude(&w);
+    let w_lo = lower_bound(w);
+    let w_hi = upper_magnitude(w);
     let dir = n.clone().map(|c| c.first().map_or(f64::NAN, |x| x.mid()));
     let dir_len = dir
         .iter()
@@ -908,10 +908,10 @@ pub(crate) fn radius_clears_in_space(
     } else {
         curve.pw.len().saturating_sub(4)
     };
-    let Some(p) = curve.pw.get(index..index + 4) else {
+    let Some(&[p0, p1, p2, _]) = curve.pw.get(index..index + 4) else {
         return Ok(false);
     };
-    let about = [p[0], p[1], p[2]];
+    let about = [p0, p1, p2];
     let mut cuts = vec![lo];
     for &u in &curve.u {
         if u > lo && u < hi && cuts.last().is_some_and(|&v| u > v) {
@@ -919,7 +919,13 @@ pub(crate) fn radius_clears_in_space(
         }
     }
     cuts.push(hi);
-    let mut pieces: VecDeque<_> = cuts.windows(2).map(|w| (w[0], w[1], 0)).collect();
+    let mut pieces: VecDeque<_> = cuts
+        .windows(2)
+        .filter_map(|w| match w {
+            [a, b] => Some((*a, *b, 0)),
+            _ => None,
+        })
+        .collect();
     let mut count = 0;
     while let Some((a, b, depth)) = pieces.pop_front() {
         k.check_cancelled(OP)?;
@@ -941,7 +947,8 @@ pub(crate) fn radius_clears_in_space(
                 p.push(coord * scale);
             }
         }
-        if polynomial_image_clears(q, vec![Ivl::from(1.0)], h, ImageBound::Radius(tol)) {
+        let one: Poly = vec![Ivl::from(1.0)];
+        if polynomial_image_clears(q, &one, h, ImageBound::Radius(tol)) {
             continue;
         }
         if depth >= MAX_HALVINGS || !(a < m && m < b) {

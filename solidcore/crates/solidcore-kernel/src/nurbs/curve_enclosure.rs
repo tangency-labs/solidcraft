@@ -364,7 +364,7 @@ fn derivs_over(
                         // polynomial endpoints this preserves the exact zero
                         // controls instead of subtracting two wide sums.
                         CurveShift::About(o) => {
-                            let origin = Ivl::from(o[axis]);
+                            let origin = Ivl::from(o.get(axis).copied().unwrap_or(f64::NAN));
                             value
                                 - if weight == 1.0 {
                                     origin
@@ -386,8 +386,7 @@ fn derivs_over(
             }
         }
         let (about, add_back) = match shift {
-            CurveShift::None => (None, false),
-            CurveShift::About(_) => (None, false),
+            CurveShift::None | CurveShift::About(_) => (None, false),
             CurveShift::Middle if a == b => (None, false),
             CurveShift::Middle => {
                 // The curve's point at the piece's middle, as doubles: any finite point is
