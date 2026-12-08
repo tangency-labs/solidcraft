@@ -201,11 +201,6 @@ fn strings(v: &Value) -> Option<Vec<String>> {
 
 const TOL: f64 = 1e-7;
 
-fn curve_arg(sk: &Sketch, p: &Value, cmd: &str) -> Result<usize> {
-    let id = str_(p, "curve").ok_or_else(|| bad(cmd, "`curve` must be a curve id"))?;
-    curve_by_id(sk, id, cmd)
-}
-
 fn curve_by_id(sk: &Sketch, id: &str, cmd: &str) -> Result<usize> {
     curve_by_id_with(sk, id, cmd, false)
 }
@@ -1261,10 +1256,11 @@ fn next_crossing(sk: &Sketch, path: &[Vec2], after: (usize, f64)) -> Option<(usi
     None
 }
 
-/// Whether trim may change curve `ci` (what [`curve_arg`] accepts, and not an infinite line).
+/// Whether trim may change curve `ci` (what [`live_curve_arg`] accepts, and not an infinite line).
+/// A projected curve counts when it can be cut live (#8979); the hidden source of pieces does not.
 fn curve_ok(sk: &Sketch, ci: usize) -> bool {
     let Some(c) = sk.curves.get(ci) else { return false };
-    !c.infinite && !sk.is_linked_curve(ci) && !sk.is_freeform_offset_output(&c.id)
+    !c.infinite && (!sk.is_linked_curve(ci) || refuse_unlive(sk, ci, "sketch.trim.path").is_ok()) && !sk.is_freeform_offset_output(&c.id)
 }
 
 /// Where segment `a`–`b` crosses segment `c`–`d`: the parameter along `a`–`b` and the point.
@@ -1335,6 +1331,7 @@ fn trim_along(sk: &mut Sketch, doc: &solidcraft_doc::Document, path: &[Vec2], cm
         let before = sk.clone();
         let id: Vec<String> = sk.curves.get(ci).map(|c| c.id.clone()).into_iter().collect();
         let cut = super::sketch_group::refuse_members(sk, &id, cmd).and_then(|()| release_trim_offsets(sk, doc, ci, q, cmd)).and_then(|released| {
+            let ci = detach_linked(sk, ci, cmd)?;
             let (out, gone) = remove_piece(sk, ci, q, cmd)?;
             Ok((out.released(released), gone))
         });
@@ -1449,7 +1446,8 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         return reply(cmd, BreakResult { curves: out, sketch: info, created: None, param_warnings: Vec::new() });
     }
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
-        let ci = curve_arg(sk, p, cmd)?;
+        let ci = live_curve_arg(sk, p, cmd)?;
+        let ci = detach_linked(sk, ci, cmd)?;
         if points.is_none()
             && let Some(end) = break_shared_end(sk, ci, req_vec2(cmd, p, "at")?)
         {
@@ -1657,7 +1655,7 @@ fn line_aim(sk: &Sketch, ci: usize, at: Vec2) -> Result<Option<LineAim>> {
     let mut budget = 1_000_000usize;
     let mut segment_count = 0usize;
     for (oi, other) in sk.curves.iter().enumerate() {
-        if oi == ci || other.spline_guide_owner().is_some() {
+        if oi == ci || other.spline_guide_owner().is_some() || sk.cut_source_of(oi) {
             continue;
         }
         let mut pieces = sk.exact_segs(oi).unwrap_or_else(|| sk.segs(oi));
@@ -1794,7 +1792,7 @@ fn arc_aim(sk: &Sketch, ci: usize, at: Vec2, cmd: &str) -> Result<Option<ArcAim>
     let mut budget = 1_000_000usize;
     let mut segment_count = 0usize;
     for (oi, curve) in sk.curves.iter().enumerate() {
-        if oi == ci || curve.spline_guide_owner().is_some() {
+        if oi == ci || curve.spline_guide_owner().is_some() || sk.cut_source_of(oi) {
             continue;
         }
         // A circle passes over arcs lying on it, so no intersection reports them: an arc on the
@@ -2052,7 +2050,8 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some((ids, ats)) = &pair_2d {
             return extend_pair(sk, ids, *ats, cmd);
         }
-        let ci = curve_arg(sk, p, cmd)?;
+        let ci = live_curve_arg(sk, p, cmd)?;
+        let ci = detach_linked(sk, ci, cmd)?;
         refuse_offset_ends(sk, ci, "extend", cmd)?;
         // An infinite line already reaches across the view: moving one of its two points would
         // move the whole line instead of extending it.

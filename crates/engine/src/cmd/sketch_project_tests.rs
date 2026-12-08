@@ -1000,6 +1000,36 @@ fn trim_keeps_projected_edge_live() {
     assert_eq!(sk.curves[sk.curve_index(&piece).unwrap()].id, piece);
 }
 
+/// Extend and Break work on a projected edge and stay live (#8979): the extended end keeps to the
+/// curve it ran to, and the break point keeps to the cutter, when the model edge moves.
+#[test]
+fn extend_and_break_a_projected_edge_stay_live() {
+    let mut s = Session::default();
+    let (sid, bottom, right) = top_face_sketch(&mut s);
+    run(&mut s, "sketch.line", json!({"points": [[-10, -5], [80, -5]], "ids": ["floor"]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "floor", "fixed": true}));
+    let r = run(&mut s, "sketch.extend", json!({"curve": right, "at": [40, 2]}));
+    assert!(r["moved"].is_string() || r["moved"].is_array(), "{r}");
+    let sk = s.doc.sketch(sid).unwrap();
+    let ri = sk.curve_index(&right).unwrap();
+    assert!(sk.cut_source_of(ri), "the edge stays whole in its link, hidden");
+    let copy = sk.curves.iter().find(|c| c.cut_from.as_deref() == Some(right.as_str())).unwrap().id.clone();
+    let reach = |sk: &solidcraft_sketch::Sketch| {
+        let ends = piece_ends(sk, &copy);
+        [ends[0], ends[1]].into_iter().map(|e| e[1]).fold(f64::MAX, f64::min)
+    };
+    assert!((reach(sk) + 5.0).abs() < 1e-6, "the line runs out to the floor: {}", reach(sk));
+    // Break the bottom edge at x = 12 next to it.
+    let r = run(&mut s, "sketch.break", json!({"curve": bottom, "points": [[12, 0]]}));
+    assert_eq!(r["curves"].as_array().unwrap().len(), 2, "{r}");
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.change", json!({"name": "width", "expression": "50 mm"}));
+    let sk = evaluated(&s, sid);
+    let ends = piece_ends(&sk, &copy);
+    assert!(ends.iter().all(|e| (e[0] - 50.0).abs() < 1e-6), "the extended edge moved with the model: {ends:?}");
+    assert!((reach(&sk) + 5.0).abs() < 1e-6);
+}
+
 /// The sketch's curves as evaluated (after its links were refreshed): (id, construction).
 fn evaluated_curves(s: &Session, id: u64) -> Vec<(String, bool)> {
     s.model.state().sketch(id).unwrap().sketch.curves.iter().map(|c| (c.id.clone(), c.construction)).collect()
