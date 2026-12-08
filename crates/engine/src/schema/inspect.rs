@@ -980,6 +980,59 @@ pub struct RevisionResult {
     pub param_warnings: Vec<String>,
 }
 
+/// The design's state in brief (`model.health`): the command reads no keys.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ModelHealthParams {}
+
+/// A feature that fails, in `model.health`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FeatureError {
+    /// The feature's id.
+    pub feature: u64,
+    pub name: String,
+    /// Why it fails.
+    pub error: String,
+}
+
+/// A feature that built with a warning, in `model.health`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FeatureWarning {
+    /// The feature's id.
+    pub feature: u64,
+    pub name: String,
+    pub warning: String,
+}
+
+/// What `model.health` returns: what fails or warns, and the history, so that a client can tell
+/// what changed between two of its calls, and whether it made the change. Nothing is measured.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ModelHealth {
+    /// As `document.revision`'s.
+    pub document_id: String,
+    /// As `document.revision`'s.
+    pub revision: u64,
+    /// How many features the timeline has.
+    pub features: usize,
+    pub errors: Vec<FeatureError>,
+    pub warnings: Vec<FeatureWarning>,
+    /// Each parameter whose expression does not evaluate, with why.
+    pub parameter_errors: BTreeMap<String, String>,
+    /// The labels of the last 20 undo steps, oldest first.
+    pub undo: Vec<String>,
+    pub undo_depth: usize,
+    pub redo_depth: usize,
+    /// The timeline marker when the design is rolled back, otherwise null.
+    pub rolled_back: Option<usize>,
+    /// Changes its file does not hold.
+    pub dirty: bool,
+    /// The design's file, null until it is first saved.
+    pub path: Option<String>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// `doc.info` reads no keys.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]

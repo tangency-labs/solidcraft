@@ -1174,7 +1174,7 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in
         // The solved joint pose the preview shows: what a client follows a joint with (#19437).
         "control.joint_pose" => ok(crate::control_joint_pose::snapshot(app)),
         // What the MCP server bridged to this app shapes its output with (Preferences › AI).
-        "mcp.options" => ok(json!({"compact": app.preferences.mcp_compact})),
+        "mcp.options" => ok(json!({"compact": app.preferences.mcp_compact, "design_feedback": app.preferences.mcp_design_feedback})),
         "ui.messages" => ok(crate::messages::control(app, p)),
         "ui.inspect" => ui_inspect(app),
         "ui.describe" => with(p, |q| wrap(app.describe_modules(ctx, q))),
@@ -2456,7 +2456,7 @@ fn dispatch_background(
     p: &Value,
 ) -> Outcome {
     match method {
-        "mcp.options" => ok(json!({"compact": bg.preferences.mcp_compact})),
+        "mcp.options" => ok(json!({"compact": bg.preferences.mcp_compact, "design_feedback": bg.preferences.mcp_design_feedback})),
         "ui.help" => with(p, |q: params::Help| {
             if q.item.is_some() {
                 return err(format!("{} `ui.help` with an item requires the design tab to be active", solidcraft_control::NOT_RUN));

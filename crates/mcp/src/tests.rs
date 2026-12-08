@@ -8335,3 +8335,65 @@ fn document_argument_targets_remote_calls_and_guards_headless() {
     let ok = raw_tool(&mut headless, "inspect_design", json!({"document": matching_id, "measure": false, "sketches": false}));
     assert_ne!(ok["result"]["isError"], true, "{ok}");
 }
+
+/// The `Design feedback:` block of a tool reply, parsed.
+fn feedback(r: &Value) -> Option<Value> {
+    r["result"]["content"]
+        .as_array()?
+        .iter()
+        .filter_map(|c| c["text"].as_str())
+        .find_map(|t| t.strip_prefix(crate::FEEDBACK_PREFIX))
+        .map(|t| serde_json::from_str(t).unwrap())
+}
+
+fn initialize_instructions(s: &mut Server) -> String {
+    let init =
+        call(s, 1, "initialize", json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}));
+    init["result"]["instructions"].as_str().unwrap_or_default().to_string()
+}
+
+/// Design feedback (#3382): off by default, the replies and the instructions are as they always
+/// were. On, a call that breaks or mends a feature says so, and a change made behind the
+/// agent's back is told once, at its next call.
+#[test]
+fn tool_results_tell_the_agent_what_changed_in_the_design() {
+    let mut plain = server();
+    assert!(!initialize_instructions(&mut plain).contains("Design feedback"));
+    tool(&mut plain, "execute", json!({"command": "parameters.add", "params": {"name": "L", "expression": "20", "unit": "mm"}}));
+    let r = raw_tool(&mut plain, "execute", json!({"command": "solid.box", "params": {"length": "L", "width": 10, "height": 10}}));
+    assert_eq!(feedback(&r), None);
+
+    let mut s = server().with_options(crate::Options { design_feedback: true, ..crate::Options::default() });
+    assert!(initialize_instructions(&mut s).contains("Design feedback"));
+    assert_eq!(feedback(&raw_tool(&mut s, "inspect_design", json!({"measure": false}))), None, "nothing to tell");
+    tool(&mut s, "execute", json!({"command": "parameters.add", "params": {"name": "T", "expression": "1", "unit": "mm"}}));
+    let f = feedback(&raw_tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 20, "width": 10, "height": 10}}))).unwrap();
+    assert!(f["features"].as_u64().is_some() && f.get("new_errors").is_none() && f.get("about").is_none(), "{f}");
+    tool(&mut s, "execute", json!({"command": "solid.shell", "params": {"faces": [[10, 5, 10]], "thickness": "T"}}));
+    // A parameter that breaks the shell: the call says so.
+    let f = feedback(&raw_tool(&mut s, "set_parameter", json!({"name": "T", "value": "30"}))).unwrap();
+    assert!(f["new_errors"][0]["name"].as_str().is_some_and(|n| n.starts_with("Shell")), "{f}");
+    assert_eq!(f["failing"], 1, "{f}");
+    let f = feedback(&raw_tool(&mut s, "set_parameter", json!({"name": "T", "value": "1"}))).unwrap();
+    assert!(f["fixed"][0].as_str().is_some_and(|n| n.starts_with("Shell")), "{f}");
+    // Someone at the app adds a cylinder between two of the agent's calls.
+    s.backend().call("engine.execute", json!({"command": "solid.cylinder", "params": {"radius": 2, "height": 5, "base": [50, 0, 0]}})).unwrap();
+    let f = feedback(&raw_tool(&mut s, "inspect_design", json!({"measure": false}))).unwrap();
+    assert_eq!(f["changed_since_your_last_call"]["done"], json!(["Cylinder"]), "{f}");
+    assert!(f.get("features").is_none(), "inspecting changed nothing: {f}");
+    assert_eq!(feedback(&raw_tool(&mut s, "inspect_design", json!({"measure": false}))), None, "told once");
+}
+
+/// Turned on in the app's Preferences instead: the instructions could not say it, so the first
+/// block says what the block is, and only the first.
+#[test]
+fn design_feedback_follows_the_apps_preference() {
+    let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+    let app = AppWithPrefs { inner: Headless::default(), replies: vec![Ok(Some(json!({"compact": false, "design_feedback": true})))], asked };
+    let mut s = Server::new(Box::new(app));
+    assert!(!initialize_instructions(&mut s).contains("Design feedback"));
+    let f = feedback(&raw_tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}}))).unwrap();
+    assert!(f["about"].as_str().is_some_and(|a| a.contains("Design feedback")), "{f}");
+    let f = feedback(&raw_tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5}}))).unwrap();
+    assert!(f.get("about").is_none(), "explained once: {f}");
+}

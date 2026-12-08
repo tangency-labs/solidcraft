@@ -26,6 +26,10 @@ pub const ALL_TOOLS_FLAG: &str = "--all-tools";
 /// The environment variable that does what [`ALL_TOOLS_FLAG`] does: `1`, `true`, `yes` or `on`.
 pub const ALL_TOOLS_ENV: &str = "SOLIDCRAFT_MCP_ALL_TOOLS";
 
+/// The command-line flag that ends tool results with what the call did to the design, and what
+/// changed in it between the agent's calls (`Design feedback:`, docs/mcp.md).
+pub const DESIGN_FEEDBACK_FLAG: &str = "--design-feedback";
+
 /// Output options of the MCP server.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Options {
@@ -45,6 +49,10 @@ pub struct Options {
     /// Set by the in-app Assistant's gated control channel (`mcp.options`): external-only
     /// [`crate::ASSISTANT_TOOLS`] are omitted from `tools/list`.
     pub in_app_assistant: bool,
+    /// Tool results end with a `Design feedback:` block when the call broke or mended features,
+    /// raised warnings, or the design changed between the agent's calls ([`DESIGN_FEEDBACK_FLAG`],
+    /// `crate::feedback`). Off: the server reads nothing more around a call, and results are as before.
+    pub design_feedback: bool,
 }
 
 impl Options {
@@ -58,21 +66,24 @@ impl Options {
     /// subcommand) and environment.
     pub fn from_args_and_env(args: &[String]) -> Result<Self, String> {
         let structured = args.iter().any(|a| a == STRUCTURED_FLAG);
+        let design_feedback = args.iter().any(|a| a == DESIGN_FEEDBACK_FLAG);
         let all_tools = args.iter().any(|a| a == ALL_TOOLS_FLAG) || switch(ALL_TOOLS_ENV, std::env::var(ALL_TOOLS_ENV).ok().as_deref())?;
         Self::resolve(args.iter().any(|a| a == COMPACT_FLAG), std::env::var(COMPACT_ENV).ok().as_deref()).map(|o| Self {
             structured,
             core_tools: !all_tools,
+            design_feedback,
             ..o
         })
     }
 
     /// The options the app reports in its `mcp.options` reply (`{"compact": bool,
-    /// "in_app_assistant"?: bool}`); a field missing or of another type is off. Structured results
+    /// "in_app_assistant"?: bool, "design_feedback"?: bool}`); a field missing or of another type is off. Structured results
     /// are the calling program's choice, never the app's.
     pub fn from_app(reply: &serde_json::Value) -> Self {
         Self {
             compact: reply.get("compact").and_then(serde_json::Value::as_bool).unwrap_or(false),
             in_app_assistant: reply.get("in_app_assistant").and_then(serde_json::Value::as_bool).unwrap_or(false),
+            design_feedback: reply.get("design_feedback").and_then(serde_json::Value::as_bool).unwrap_or(false),
             ..Self::default()
         }
     }
@@ -84,6 +95,7 @@ impl Options {
             structured: self.structured || other.structured,
             core_tools: self.core_tools || other.core_tools,
             in_app_assistant: self.in_app_assistant || other.in_app_assistant,
+            design_feedback: self.design_feedback || other.design_feedback,
         }
     }
 
@@ -160,5 +172,17 @@ mod tests {
         assert_eq!(Options::from_app(&serde_json::json!({"in_app_assistant": true})), in_app);
         assert!(!Options::from_app(&serde_json::json!({"in_app_assistant": "yes"})).in_app_assistant);
         assert!(off.or(in_app).in_app_assistant && in_app.or(off).in_app_assistant);
+    }
+
+    #[test]
+    fn design_feedback_comes_from_the_command_line_or_the_app() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(!Options::default().design_feedback, "off by default");
+        assert!(!Options::from_args_and_env(&args(&["--headless"])).unwrap().design_feedback);
+        assert!(Options::from_args_and_env(&args(&["--headless", DESIGN_FEEDBACK_FLAG])).unwrap().design_feedback);
+        let app = Options::from_app(&serde_json::json!({"compact": false, "design_feedback": true}));
+        assert!(app.design_feedback && !app.compact);
+        assert!(!Options::from_app(&serde_json::json!({"compact": true})).design_feedback, "an app from before the setting");
+        assert!(Options::default().or(app).design_feedback);
     }
 }

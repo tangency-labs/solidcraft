@@ -550,6 +550,11 @@ load servers you configured for them:
   the Assistant's changes. **Hide highlight** clears the highlight. Closing Assistant,
   changing the design, switching tabs or undoing also clears it.
 - **Tool cards:** each tool call shows as a card with its state; click it to see what it returned.
+- **Design feedback:** with **Preferences › AI › Agents through MCP › Design feedback** turned on
+  (off by default; it applies when the agent next connects), a tool result can end with a
+  *Design feedback* block: what the call broke or mended, and changes you made in the window
+  between the agent's calls. The agent is told to act on it, and a long result is shortened
+  before the block, never through it ([MCP](mcp.md#design-feedback)).
 - **Formatted text:** the agent's answers show as Markdown: headings, lists, quotes, tables, code
   blocks (with **Copy**), bold, italic, `code` and links (web links only; each link is a button
   that opens it in your browser). A wide table scrolls sideways; one without the `|---|` line

@@ -69,6 +69,10 @@ macro_rules! assistant_preferences {
             /// `inspect_design` summarises sketches and tool JSON is not pretty-printed. Off: as always.
             /// The server asks once per agent session (`mcp.options`), so a change applies to the next one.
             mcp_compact: bool = false, PAGE_ASSISTANT;
+            /// Tool results tell agents connected through the MCP server, and the chat's agent, what each
+            /// call did to the design and what changed in it between their calls (`--design-feedback`,
+            /// docs/mcp.md). Off: as always. Asked once per agent session (`mcp.options`), like `mcp_compact`.
+            mcp_design_feedback: bool = false, PAGE_ASSISTANT;
         }
     };
 }

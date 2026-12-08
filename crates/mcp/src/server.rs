@@ -20,6 +20,7 @@ use solidcraft_mcp_server::{Incoming, cancelled_notification, read_message, resp
 #[cfg(not(target_arch = "wasm32"))]
 use crate::backend::Remote;
 use crate::backend::{Backend, DesignState};
+use crate::feedback::Feedback;
 use crate::options::Options;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::tools::call_tool_with;
@@ -327,6 +328,9 @@ struct Agent {
     notification_sink: Option<NotificationSink>,
     /// Bounded queue of notifications awaiting flush in `serve` or `take_notifications`.
     pending_notifications: VecDeque<Value>,
+    /// The design as the agent's last call left it, for the design feedback block
+    /// ([`Options::design_feedback`]).
+    feedback: Feedback,
 }
 
 impl Agent {
@@ -459,7 +463,9 @@ pub(crate) fn structure(result: &mut Value) {
 impl Tools for Agent {
     fn instructions(&self) -> String {
         let instructions = if self.options.core_tools { CORE_INSTRUCTIONS } else { INSTRUCTIONS };
-        format!("{instructions} Backend: {}.", self.backend.describe())
+        // Turned on in the app instead, the first block says it (`Feedback::after`).
+        let feedback = if self.options.design_feedback { format!("\n\n{}", crate::feedback::ABOUT) } else { String::new() };
+        format!("{instructions}{feedback} Backend: {}.", self.backend.describe())
     }
 
     fn list(&mut self) -> Vec<Value> {
@@ -494,6 +500,12 @@ impl Tools for Agent {
             self.ensure_design_baseline();
         }
         let options = self.listed;
+        // What the design is before the call, for the feedback block (only when it is on).
+        let design_before = if self.options().design_feedback && !matches!(name, "running" | "pending" | "quit_app") {
+            self.feedback.before(self.backend.as_mut())
+        } else {
+            None
+        };
         // The open design's folder counts, and goes on counting for the rest of this run when a
         // save-as or open moves the design elsewhere (#7181).
         let open = self.backend.design_path();
@@ -526,6 +538,11 @@ impl Tools for Agent {
             && let Some(content) = result.get_mut("content").and_then(Value::as_array_mut)
         {
             content.push(json!({"type": "text", "text": block}));
+        }
+        // What the call did to the design, and what changed in it since the agent's last call.
+        if let Some(before) = design_before {
+            let done = !ctx.is_cancelled() && !Self::result_unavailable(&result);
+            self.feedback.after(self.backend.as_mut(), before, done, &mut result);
         }
         if self.options.structured {
             structure(&mut result);
@@ -631,6 +648,7 @@ impl Server {
             last_design: None,
             notification_sink: None,
             pending_notifications: VecDeque::new(),
+            feedback: Feedback::default(),
         };
         Self {
             inner: solidcraft_mcp_server::Server::new(info, agent),
@@ -655,6 +673,10 @@ impl Server {
     /// `SOLIDCRAFT_MCP_COMPACT=1` turn on compact output, docs/mcp.md). The app's Preferences can
     /// turn an option on too ([`Server::options`]).
     pub fn with_options(mut self, options: Options) -> Self {
+        if options.design_feedback {
+            // The instructions describe the block.
+            self.inner.tools().feedback.explained();
+        }
         self.inner.tools().options = options;
         self
     }

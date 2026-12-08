@@ -27,6 +27,28 @@ const MAX_TOOL_TEXT: usize = 20_000;
 const MAX_TOOL_IMAGES: usize = 4;
 /// Largest base64 payload kept for one tool-result image (5 MB, matching `attach::MAX_SENT_BYTES`).
 const MAX_TOOL_IMAGE_BASE64: usize = 5_000_000;
+/// The first words of the MCP server's design feedback block (`solidcraft_mcp::FEEDBACK_PREFIX`),
+/// which ends a tool result: what the call did to the design and what changed in it meanwhile.
+const FEEDBACK_PREFIX: &str = "Design feedback: ";
+
+/// `text` cut to about `max` bytes, keeping a trailing design feedback block whole: it comes last,
+/// and a plain cut would drop the part of the result the agent most needs.
+fn cut_keeping_feedback(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let (body, feedback) = match text.rfind(&format!("\n{FEEDBACK_PREFIX}")) {
+        Some(i) => text.split_at(i),
+        None if text.starts_with(FEEDBACK_PREFIX) => ("", text),
+        None => (text, ""),
+    };
+    let mut cut = max.saturating_sub(feedback.len()).max(max / 4).min(body.len());
+    while !body.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}\n…(cut){feedback}", &body[..cut])
+}
+
 /// Longest name kept for a listed model.
 const MODEL_NAME_CAP: usize = 256;
 /// Messages kept in the conversation (the system note stays).
@@ -3025,7 +3047,7 @@ impl ToolOutput {
     }
 
     fn display_text(&self) -> String {
-        if self.text.is_empty() && !self.images.is_empty() { TOOL_IMAGE_FALLBACK_TEXT.to_string() } else { self.text.chars().take(2000).collect() }
+        if self.text.is_empty() && !self.images.is_empty() { TOOL_IMAGE_FALLBACK_TEXT.to_string() } else { cut_keeping_feedback(&self.text, 2000) }
     }
 }
 
@@ -3180,15 +3202,7 @@ fn extract_tool_output(r: &Value) -> ToolOutput {
             }
         }
     }
-    let mut text = text_parts.join("\n");
-    if text.len() > MAX_TOOL_TEXT {
-        let mut cut = MAX_TOOL_TEXT;
-        while !text.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        text.truncate(cut);
-        text.push_str("\n…(cut)");
-    }
+    let text = cut_keeping_feedback(&text_parts.join("\n"), MAX_TOOL_TEXT);
     ToolOutput { text, images, failed }
 }
 
@@ -5891,5 +5905,19 @@ mod tests {
         assert_eq!(sent[0]["cache_control"], json!({"type": "ephemeral"}));
         assert!(sent[1].get("cache_control").is_none());
         assert!(sent[2].get("cache_control").is_none());
+    }
+
+    #[test]
+    fn a_long_tool_result_keeps_its_design_feedback() {
+        let feedback = r#"Design feedback: {"failing":1,"new_errors":[{"feature":2,"name":"Fillet1","error":"the radius is too big"}]}"#;
+        let r = json!({"content": [{"type": "text", "text": "x".repeat(MAX_TOOL_TEXT * 2)}, {"type": "text", "text": feedback}]});
+        let out = extract_tool_output(&r);
+        assert!(!out.failed);
+        assert!(out.text.ends_with(feedback), "the block survives the cut: …{}", &out.text[out.text.len().saturating_sub(120)..]);
+        assert!(out.text.contains("…(cut)") && out.text.len() <= MAX_TOOL_TEXT + 20, "{}", out.text.len());
+        // The card the user sees keeps it too.
+        assert!(out.display_text().ends_with(feedback));
+        // Short results are left alone.
+        assert_eq!(cut_keeping_feedback("ok", 2000), "ok");
     }
 }

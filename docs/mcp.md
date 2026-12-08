@@ -434,6 +434,36 @@ same tools, current and future, reach a program and an agent alike.
 It is off by default, and only the command line turns it on: some chat clients show the model both
 the text and the structured copy, which would double what it reads.
 
+### Design feedback
+
+An agent sees only the replies to its own calls. When a parameter change breaks a fillet three
+features later, or the person at the app adds, undoes or edits features between two of its calls,
+it carries on from a design that is no longer there. With design feedback on, the server reads
+`model.health` (the design's failing features, warnings, parameter errors and undo history, in
+brief; nothing is measured) before and after every tool call, and when there is something to
+tell, the call's result ends with one more text block, `Design feedback: {…}`:
+
+- `features` and, when any fail, `failing`: after a call that changed the design.
+- `new_errors` (`[{feature, name, error}]`), `fixed` (names), `new_warnings`,
+  `parameter_errors`: what the call broke, mended or raised.
+- `changed_since_your_last_call`: the design changed between the agent's calls, at the app (the
+  person modelling alongside) or by another client: `done` (the new undo steps' labels),
+  `undone`, `redone`, and what broke or mended meanwhile; or `opened` (another design) with its
+  `failing_features`. The agent should inspect the design before relying on what it knew.
+- `failing_features`: on the first call, the features already failing.
+- `about`: on the first block only, what the block is, when the instructions did not say it (the
+  preference was turned on in the app).
+
+A call that changes nothing has no block, and neither do `running`, `pending` and a call still
+running in the app. It is off by default, and then the server reads nothing more around a call,
+and results and instructions are as before. Either of these turns it on:
+
+- **Preferences › AI › Agents through MCP › Design feedback** in the app, for every server bridged
+  to it (`--connect`, and the agents its chat starts), asked for as compact output is (above).
+- `solidcraft-cli mcp --design-feedback`; the server instructions then describe the block too.
+
+Bridged to an app that predates `model.health`, results come without it.
+
 ### Desktop app management
 
 External MCP clients connected to the desktop app can also use:
