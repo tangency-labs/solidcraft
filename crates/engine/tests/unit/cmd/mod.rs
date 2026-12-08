@@ -95,6 +95,11 @@ pub(crate) mod features {
 #[path = "."]
 pub(crate) mod file {
     mod sdf_tests;
+    /// The helpers of src/cmd/urdf_tests.rs that sdf_tests uses; the URDF tests stay in the library.
+    #[allow(dead_code)]
+    mod urdf_tests {
+        include!("../../../src/cmd/urdf_test_helpers.rs");
+    }
 }
 #[path = "."]
 pub(crate) mod free_occurrences {
