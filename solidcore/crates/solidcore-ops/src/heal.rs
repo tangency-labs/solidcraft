@@ -450,11 +450,15 @@ pub struct GapRepairReport {
     /// Vertices whose tolerances were grown to cover certified vertex gaps or incident edge
     /// tolerances.
     pub grown_vertices: usize,
+    /// Edges whose 3D curve endpoints were snapped onto their vertices (with rebuilt UV trims).
+    pub snapped_edges: usize,
+    /// Edgeuses whose stale UV trim curves were rebuilt on failing loops.
+    pub rebuilt_trims: usize,
     /// Largest certified gap covered (mm).
     pub largest_gap: f64,
     /// Largest entity zone tolerance set (mm).
     pub largest_tolerance: f64,
-    /// Edges and vertices that failed `Bad Gap` but could not be repaired safely, each with why.
+    /// Edges, vertices, and loops that failed `Bad Gap` or trimming checks and could not be repaired safely.
     pub refused: Vec<String>,
     /// Why the repaired copy was not kept, when it was not.
     pub why_not: Option<String>,
@@ -488,6 +492,17 @@ fn gap_refusal_text(r: &GapRefusal) -> String {
         GapRefusal::BallReachesOtherTopology => {
             "grown vertex tolerance ball may reach non-incident topology".into()
         }
+        GapRefusal::EdgeEndOffVertex {
+            distance,
+            tolerance,
+        } => {
+            format!(
+                "edge curve endpoint {distance:e} mm from vertex exceeds tolerance {tolerance:e} mm"
+            )
+        }
+        GapRefusal::TrimmingGap { gap, tolerance } => {
+            format!("loop UV trim gap {gap:e} exceeds tolerance {tolerance:e}")
+        }
         GapRefusal::UncertifiedCurve => "curve has no certified enclosure".into(),
         GapRefusal::UncertifiedSurface => "surface or gap has no certified enclosure".into(),
         GapRefusal::MissingGeometry => "missing geometry or invalid interval".into(),
@@ -498,6 +513,8 @@ fn summarise_bad_gaps(healed: &BadGapHealed, report: &mut GapRepairReport) {
     report.moved_vertices = healed.moved_vertices.len();
     report.grown_edges = healed.grown_edges.len();
     report.grown_vertices = healed.grown_vertices.len();
+    report.snapped_edges = healed.snapped_edges.len();
+    report.rebuilt_trims = healed.rebuilt_trims;
     report.largest_gap = healed
         .grown_edges
         .iter()
@@ -520,13 +537,20 @@ fn summarise_bad_gaps(healed: &BadGapHealed, report: &mut GapRepairReport) {
                 .iter()
                 .map(|(_, r)| format!("vertex left: {}", gap_refusal_text(r))),
         )
+        .chain(
+            healed
+                .refused_loops
+                .iter()
+                .map(|(_, r)| format!("loop left: {}", gap_refusal_text(r))),
+        )
         .collect();
 }
 
-/// Repairs `SmBrep::Test #0–#4 Bad Gap` defects on `body` (its record faces in `order`) up to
-/// `max_gap`, using certified bounds and clearance proofs (`solidcore::heal::bad_gaps`). Returns
-/// `None` (keep `body`) when nothing changed, when `body` already passes the full check, or when
-/// the repaired copy is not strictly better with zero regressed test classes.
+/// Repairs `SmBrep::Test #0–#4 Bad Gap`, `SmBrep::Test #61`, and `SmTrimmingTools::Test #0–#2`
+/// defects on `body` (its record faces in `order`) up to `max_gap`, using certified bounds and
+/// clearance proofs (`solidcore::heal::bad_gaps`). Returns `None` (keep `body`) when nothing
+/// changed, when `body` already passes the full check, or when the repaired copy is not strictly
+/// better with zero regressed test classes.
 ///
 /// # Errors
 /// [`Error::Argument`] for non-positive/non-finite `max_gap` or an `order` not of `body`;
@@ -543,6 +567,8 @@ pub fn repair_bad_gaps(
         moved_vertices: 0,
         grown_edges: 0,
         grown_vertices: 0,
+        snapped_edges: 0,
+        rebuilt_trims: 0,
         largest_gap: 0.0,
         largest_tolerance: 0.0,
         refused: Vec::new(),
@@ -575,17 +601,20 @@ pub fn repair_bad_gaps(
             (a, expect_copy, copies)
         };
         let expect = Expect::of(k, &mut expect_copy)?;
-        let healed = match edit_brep(k, &mut a, |k, b, _| heal_bad_gaps(k, b, max_gap)) {
+        let healed = match edit_brep(k, &mut a, |k, b, scope| {
+            heal_bad_gaps(k, b, scope.env, max_gap)
+        }) {
             Ok(h) => h,
             Err(e) if e.is_cancelled() => return Err(e),
             Err(e) => return Ok(Ok(Err(format!("the gap repair failed: {e}")))),
         };
-        Ok(Ok(match finish(k, a, expect)? {
-            Ok(a) => Ok((a, healed, copies)),
+        let finished = match finish(k, a, expect)? {
+            Ok(a) => Ok(a),
             Err(e) => Err(format!(
                 "the repaired copy fails the result contract: {e:?}"
             )),
-        }))
+        };
+        Ok(Ok(Ok((healed, finished, copies))))
     });
     let made = match made.and_then(|r| r) {
         Ok(made) => made,
@@ -600,17 +629,32 @@ pub fn repair_bad_gaps(
             return Ok((None, report));
         }
     };
-    let (healed_brep, healed, copies) = match made {
+    let (healed, finished, copies) = match made {
         Ok(made) => made,
         Err(why) => {
-            report.why_not = Some(why);
+            report.why_not = Some(why.clone());
+            if report.refused.is_empty() {
+                report.refused.push(why);
+            }
             return Ok((None, report));
         }
     };
     summarise_bad_gaps(&healed, &mut report);
+    let healed_brep = match finished {
+        Ok(a) => a,
+        Err(why) => {
+            report.why_not = Some(why.clone());
+            if report.refused.is_empty() {
+                report.refused.push(why);
+            }
+            return Ok((None, report));
+        }
+    };
     if healed.moved_vertices.is_empty()
         && healed.grown_edges.is_empty()
         && healed.grown_vertices.is_empty()
+        && healed.snapped_edges.is_empty()
+        && healed.rebuilt_trims == 0
     {
         report.why_not = Some("no bad gap could be repaired".into());
         return Ok((None, report));
@@ -631,17 +675,25 @@ pub fn repair_bad_gaps(
         .map(|(class, _)| class)
         .collect();
     if !new.is_empty() {
-        report.why_not = Some(format!(
+        let why = format!(
             "the repaired body fails more tests of a kind than the body: {}",
             new.join(", ")
-        ));
+        );
+        report.why_not = Some(why.clone());
+        if report.refused.is_empty() {
+            report.refused.push(why);
+        }
         return Ok((None, report));
     }
     if after.failures >= before.failures {
-        report.why_not = Some(format!(
+        let why = format!(
             "the repaired body fails {} tests, the body {}",
             after.failures, before.failures
-        ));
+        );
+        report.why_not = Some(why.clone());
+        if report.refused.is_empty() {
+            report.refused.push(why);
+        }
         return Ok((None, report));
     }
     let (record, healed_order) = candidate.to_record()?;
@@ -1005,17 +1057,11 @@ mod tests {
                         .is_ok_and(|(a, c)| a != sv0 && a != sv1 && c != sv0 && c != sv1)
                 })
                 .unwrap();
-            let (uv0, uv1) = edge::start_end_vertices(&b, e_untouched).unwrap();
             for &e in &b.edge_list().to_vec() {
                 b.edge_mut(e).unwrap().tolerance = if e == e_untouched { 1e-5 } else { 5e-4 };
             }
             for &v in &b.vertex_list().to_vec() {
-                let tol = if Some(v) == uv0 || Some(v) == uv1 {
-                    1e-5
-                } else {
-                    5e-4
-                };
-                b.vertex_mut(v).unwrap().tolerance = tol;
+                b.vertex_mut(v).unwrap().tolerance = 5e-4;
             }
             let eu_untouched = b.edge(e_untouched).unwrap().edgeuses[0];
             eu1::delete_uv_trim_curve(&mut b, eu_untouched).unwrap();

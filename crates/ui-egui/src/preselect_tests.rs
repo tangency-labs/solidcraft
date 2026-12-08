@@ -369,6 +369,87 @@ fn offset_plane_local_origin_edits_keep_the_component_frame() {
     assert!(crate::canvas::anchor(&app, &d).unwrap().1.unwrap().dist(base.normal()) < 1e-8);
 }
 
+/// #28326: Mirror inside a moved active component picking the viewport's design origin plane ("YZ")
+/// mirrors across that world plane rather than the moved component's own local YZ plane, and
+/// preserves the plane when reopened for editing (whether the component or root is active).
+#[test]
+fn mirror_in_moved_component_uses_shown_world_origin_plane() {
+    let world_box = |app: &SolveApp, body: &str| {
+        let b = app.session.world_state().unwrap().body(body).unwrap_or_else(|| panic!("no body `{body}`")).mesh().bounds();
+        (b.min, b.max)
+    };
+    let assert_box = |got: (Vec3, Vec3), want: (Vec3, Vec3)| {
+        assert!(got.0.dist(want.0) < 1e-6 && got.1.dist(want.1) < 1e-6, "got {got:?}, want {want:?}");
+    };
+
+    let mut app = app_with(json!([
+        {"command":"component.create","params":{"name":"Desk","grounded":false}},
+        {"command":"occurrence.move","params":{"occurrence":"Desk:1","translate":[200,30,40],"axis":[0,1,0],"angle":"90 deg"}},
+        {"command":"component.create","params":{"name":"Leg","grounded":false}},
+        {"command":"solid.box","params":{"corner":[-5,-5,0],"length":10,"width":10,"height":40,"body_name":"LegBody"}},
+        {"command":"occurrence.move","params":{"occurrence":"Leg:1","translate":[0,0,50]}},
+        {"command":"component.activate","params":{"component":"Desk"}}
+    ]));
+    let desk = app.session.active_component;
+    let desk_key = solidcraft_engine::origins::key(&app.session.doc.first_path(desk), "YZ");
+    let (src_lo, src_hi) = world_box(&app, "LegBody");
+    let want_world_yz = (Vec3::new(-src_hi.x, src_lo.y, src_lo.z), Vec3::new(-src_lo.x, src_hi.y, src_hi.z));
+
+    // Picking the design root origin plane ("YZ", as shown in the viewport) mirrors across world YZ.
+    let mut d = crate::dialogs::Dialog::for_command(&app, "solid.mirror").unwrap();
+    d.active = 0;
+    d.pick(&app.session, Sel::Body { name: "LegBody".into() });
+    d.active = 1;
+    d.pick(&app.session, Sel::Plane { name: "YZ".into() });
+    let (command, params) = apply_commands(&app, &d).unwrap().remove(0);
+    assert_eq!(command, "solid.mirror");
+    assert!(params["plane"].is_object(), "world origin plane must be passed explicitly for moved active component: {params}");
+    assert_eq!(app.session.mirror_meets(&params).unwrap(), Some(false), "leg far from world YZ defaults to New Body");
+    let reply = app.session.execute(&command, &params).unwrap();
+    let mirror_id = reply["feature"].as_u64().unwrap();
+    let copy = reply["created_bodies"][0].as_str().unwrap().to_string();
+    assert_box(world_box(&app, &copy), want_world_yz);
+
+    // Reopening the Mirror for editing (both while Desk is active and while root is active) and
+    // clicking OK unchanged keeps the exact world YZ mirror plane.
+    for active in [desk, 0] {
+        app.session.execute("component.activate", &json!({"component": active})).unwrap();
+        let edit = crate::dialogs::for_feature(&app, mirror_id, None).unwrap();
+        let (edit_cmd, edit_params) = apply_commands(&app, &edit).unwrap().remove(0);
+        app.session.execute(&edit_cmd, &edit_params).unwrap();
+        assert_box(world_box(&app, &copy), want_world_yz);
+    }
+
+    // Picking the active component's own origin datum stays local (PlaneRef::Origin) and reopens
+    // showing the component's own datum key rather than the world origin plane.
+    app.session.execute("component.activate", &json!({"component": desk})).unwrap();
+    let mut local_d = crate::dialogs::Dialog::for_command(&app, "solid.mirror").unwrap();
+    local_d.active = 0;
+    local_d.pick(&app.session, Sel::Body { name: "LegBody".into() });
+    local_d.active = 1;
+    local_d.pick(&app.session, Sel::Plane { name: desk_key.clone() });
+    let (local_cmd, local_params) = apply_commands(&app, &local_d).unwrap().remove(0);
+    assert_eq!(local_params["plane"], json!("YZ"));
+    let local_reply = app.session.execute(&local_cmd, &local_params).unwrap();
+    let local_id = local_reply["feature"].as_u64().unwrap();
+    let local_copy = local_reply["created_bodies"][0].as_str().unwrap().to_string();
+    let local_saved = app.session.doc.feature(local_id).unwrap().kind.clone();
+    let mut reopened_local = crate::dialogs::for_feature(&app, local_id, None).unwrap();
+    assert_eq!(reopened_local.inputs[1].items, vec![Sel::Plane { name: desk_key }]);
+    let (re_cmd, re_params) = apply_commands(&app, &reopened_local).unwrap().remove(0);
+    app.session.execute(&re_cmd, &re_params).unwrap();
+    assert_eq!(app.session.doc.feature(local_id).unwrap().kind, local_saved);
+
+    // Re-picking world "YZ" while editing that local-origin mirror (even while root is active)
+    // replaces it with the world YZ plane.
+    app.session.execute("component.activate", &json!({"component": 0})).unwrap();
+    reopened_local.active = 1;
+    reopened_local.pick(&app.session, Sel::Plane { name: "YZ".into() });
+    let (switch_cmd, switch_params) = apply_commands(&app, &reopened_local).unwrap().remove(0);
+    app.session.execute(&switch_cmd, &switch_params).unwrap();
+    assert_box(world_box(&app, &local_copy), want_world_yz);
+}
+
 #[test]
 fn offset_plane_foreign_datum_edits_keep_the_reference() {
     let mut app = app_with(json!([
@@ -5506,6 +5587,77 @@ fn plane_through_three_points_edit_in_a_moved_component_keeps_its_points() {
     assert_eq!(h.app.session.doc.to_json(), before, "editing maps saved local references through world and back once");
 }
 
+/// #28024: every construction axis reopens its own form from Edit Feature (instead of
+/// "Nothing to Edit"), every pick shown, and OK unchanged keeps the saved references exactly.
+#[test]
+fn every_axis_kind_reopens_its_form_and_ok_keeps_its_references() {
+    let cases = [
+        ("construct.axis.through_cylinder", json!({"face": {"face": [65, 0, 5]}})),
+        ("construct.axis.normal_to_face", json!({"face": {"face": [20, 15, 20]}, "point": {"point": [20, 15, 25]}})),
+        ("construct.axis.two_planes", json!({"a": "XZ", "b": "YZ"})),
+        ("construct.axis.two_points", json!({"a": {"vertex": [0, 0, 0]}, "b": {"point": [40, 30, 20]}})),
+        ("construct.axis.edge", json!({"edge": {"edge": [20, 0, 0]}})),
+    ];
+    for (command, params) in cases {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        h.app.run("solid.cylinder", json!({"base": [60, 0, 0], "radius": 5, "height": 10})).unwrap();
+        let id = h.app.run(command, params.clone()).unwrap()["feature"].as_u64().unwrap();
+        h.frames(2);
+        let before = h.app.session.doc.to_json();
+        h.app.edit_feature(id);
+        h.frames(2);
+        assert!(!h.app.ui.palette_open, "{command} {params}: no command box");
+        let d = h.app.dialog.as_ref().unwrap_or_else(|| panic!("{command} {params}: the axis's form"));
+        assert!(matches!(&d.kind, crate::dialogs::Kind::Construct { command: c, .. } if *c == command), "{command}: {:?}", d.kind);
+        assert!(d.inputs.iter().all(|i| i.items.len() == 1), "{command} {params}: every pick shown: {:?}", d.inputs);
+        h.step(&json!({"key": "Enter"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{command} {params}: {:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+        assert_eq!(h.app.session.doc.to_json(), before, "{command} {params}: OK unchanged keeps the saved references");
+    }
+}
+
+/// #28024: a new pick in a reopened Axis Through Two Points replaces only its own point.
+#[test]
+fn axis_through_two_points_edit_replaces_only_the_picked_point() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    let made = h.app.run("construct.axis.two_points", json!({"a": {"vertex": [0, 0, 0]}, "b": {"point": [40, 30, 20]}, "name": "Brace"})).unwrap();
+    h.app.edit_feature(made["feature"].as_u64().unwrap());
+    h.frames(1);
+    {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.active = 1;
+        d.pick(&h.app.session, Sel::Vertex { body: "Body1".into(), point: Vec3::new(40., 30., 0.) });
+    }
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    let definition = h.app.run("timeline.inspect", json!({"feature": "Brace"})).unwrap();
+    let def = &definition["definition"]["def"];
+    assert_eq!(def["a"]["type"], "vertex", "{def}");
+    assert_eq!(def["a"]["at"], json!([0., 0., 0.]), "{def}");
+    assert_eq!(def["b"]["type"], "vertex", "the new pick: {def}");
+    assert_eq!(def["b"]["at"], json!([40., 30., 0.]), "the new pick: {def}");
+}
+
+/// #28024: in a moved component, an unchanged edit of an axis through two points maps its saved
+/// references through the world and back once.
+#[test]
+fn axis_through_two_points_edit_in_a_moved_component_keeps_its_points() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": "Part:1", "translate": [50, 20, 0]})).unwrap();
+    let made = h.app.run("construct.axis.two_points", json!({"a": {"point": [50, 20, 0]}, "b": {"point": [60, 20, 10]}, "name": "Brace"})).unwrap();
+    let before = h.app.session.doc.to_json();
+    h.app.edit_feature(made["feature"].as_u64().unwrap());
+    h.frames(1);
+    assert!(h.app.dialog.is_some(), "the axis's form");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    assert_eq!(h.app.session.doc.to_json(), before, "editing maps saved local references through world and back once");
+}
+
 /// #11228: a plane through an axis and a snapped middle reopens to edit and keeps the snap.
 #[test]
 fn plane_through_axis_and_a_snapped_point_reopens_and_keeps_it() {
@@ -7057,6 +7209,35 @@ fn vertex_chamfer_asks_for_its_distance_before_cutting() {
 }
 
 /// #25827: a bare number typed in an inch design is inches in all three distances.
+/// #28148: a Vertex Chamfer in a component that has moved opens on the corner it cut, where
+/// the body is now, and OK keeps that corner. The corner is kept in the body's own frame; sent
+/// back as it is kept, it was read as a place in the design and another corner was cut.
+#[test]
+fn vertex_chamfer_in_a_moved_component_keeps_its_corner_through_an_edit() {
+    let mut app = app_with(json!([
+        {"command":"component.create","params":{"name":"Part","grounded":false}},
+        {"command":"solid.box","params":{"length":40,"width":30,"height":10,"body_name":"Block"}},
+        {"command":"occurrence.move","params":{"occurrence":"Part:1","translate":[40,0,0]}},
+        {"command":"solid.vertex_chamfer","params":{"vertices":[[80,30,10]],"distance":3,"name":"Corner"}}
+    ]));
+    let kept = |app: &crate::SolveApp| {
+        let feature = app.session.doc.find_feature("Corner").unwrap();
+        let solidcraft_engine::doc::FeatureKind::VertexChamfer { vertices, .. } = &feature.kind else { panic!("{:?}", feature.kind) };
+        vertices.iter().map(|p| p.0).collect::<Vec<_>>()
+    };
+    let (before, features) = (kept(&app), app.session.doc.features.len());
+    assert!(before[0].dist(Vec3::new(40.0, 30.0, 10.0)) < 1e-9, "kept in the body's frame: {before:?}");
+    let id = app.session.doc.find_feature("Corner").unwrap().id;
+    let d = crate::dialogs::for_feature(&app, id, None).unwrap();
+    let Some(Sel::Vertex { point, .. }) = d.inputs[0].items.first() else { panic!("{:?}", d.inputs[0].items) };
+    assert!(point.dist(Vec3::new(80.0, 30.0, 10.0)) < 1e-9, "shown where the body is: {point:?}");
+    for (command, params) in apply_commands(&app, &d).unwrap() {
+        app.session.execute(&command, &params).unwrap();
+    }
+    assert_eq!(app.session.doc.features.len(), features, "the edit adds no feature");
+    assert!(kept(&app)[0].dist(before[0]) < 1e-9, "the same corner: {:?}", kept(&app));
+}
+
 #[test]
 fn vertex_chamfer_distances_are_read_in_the_design_unit() {
     let mut h = crate::scenario::Harness::new();

@@ -740,6 +740,7 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
     match &mut d.kind {
         Kind::Part(part) => crate::dialogs_parts::prepare_preview(ctx, app, part),
         Kind::SaveMesh(mesh) => crate::dialogs_save_mesh::prepare_images(ctx, app, mesh),
+        Kind::Sheet(sheet @ crate::dialogs_sheet::Sm::Flange { .. }) => crate::dialogs_sheet::remember_profile_sketch(app, ctx, sheet, false),
         Kind::Motion(motion @ crate::dialogs_motion::Mo::Configurations { .. }) => {
             crate::dialogs_motion::window_rows(app, ui, motion);
             error_rows(app, ctx, d, ui);
@@ -765,6 +766,9 @@ pub(super) fn rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: 
         crate::tool_form::groups::stack(ui, body);
     } else {
         body(ui);
+    }
+    if let Kind::Sheet(sheet) = &mut d.kind {
+        crate::dialogs_sheet::remember_profile_sketch(app, ctx, sheet, true);
     }
     error_rows(app, ctx, d, ui);
     enter
@@ -1424,6 +1428,10 @@ pub(super) fn names_when_new(d: &Dialog) -> bool {
     if d.editing.is_some() {
         return false;
     }
+    // Mirrored components are placements, with no feature to name.
+    if matches!(d.kind, Kind::Mirror) && d.inputs.first().is_some_and(|i| i.accept == selection::OCCURRENCES) {
+        return false;
+    }
     matches!(d.kind, Kind::Fillet { .. } | Kind::Shell { .. } | Kind::Mirror | Kind::OffsetFaces { .. })
 }
 
@@ -1761,7 +1769,32 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         }
         Kind::Mirror => {
             // Feature replay retains the source operation; Join is for body copies.
-            if !d.inputs.first().is_some_and(|i| i.accept == selection::FEATURES) {
+            if d.inputs.first().is_some_and(|i| i.accept == selection::OCCURRENCES) {
+                let current = usize::from(d.extra.get("as").and_then(Value::as_str) == Some("opposite_hand"));
+                let mut selected = current;
+                render(
+                    host,
+                    [Field::choice(
+                        "mirror_as",
+                        tr!("ui.mirror_copy_as"),
+                        &mut selected,
+                        &[tr!("ui.mirror_same_part"), tr!("ui.mirror_opposite_hand")],
+                    )],
+                );
+                if selected != current {
+                    if selected == 1 {
+                        d.extra.insert("as".into(), json!("opposite_hand"));
+                    } else {
+                        d.extra.remove("as");
+                    }
+                }
+                let mut follow = d.extra.get("follow").and_then(Value::as_bool).unwrap_or(true);
+                let before = follow;
+                render(host, [Field::toggle("mirror_follow", tr!("ui.mirror_keep_mirrored"), &mut follow)]);
+                if follow != before {
+                    d.extra.insert("follow".into(), json!(follow));
+                }
+            } else if !d.inputs.first().is_some_and(|i| i.accept == selection::FEATURES) {
                 let mut selected = usize::from(d.extra.get("combine").and_then(Value::as_bool).unwrap_or(false));
                 let mut picked = false;
                 render(host, [Field::segments_picked("mirror_operation", "Operation", &mut selected, &["New Body", "Join"], &mut picked)]);

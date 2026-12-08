@@ -674,7 +674,8 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
             let projects = tool.cmd != "sketch.constraint.fix";
             // With nothing of the sketch there, a body's edge or vertex is picked (kept as its
             // reference): the command projects it, so any body can be constrained to, a mirrored
-            // copy too (#6348). Another sketch's curve is projected here first ([`project_pick`]).
+            // copy too (#6348). Another sketch's curve or point is kept as its reference as well
+            // ([`foreign_pick`]), so the click is one undo step (#28355).
             // Coincident at an edge's middle takes that middle (#17920), as at a sketch line's.
             let model = || {
                 hits.iter()
@@ -689,8 +690,8 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
             };
             if let Some(id) = entity
                 .or_else(model)
-                .or_else(|| foreign_point.filter(|_| projects).and_then(|h| project_pick(app, &[h])).map(|(id, _)| id))
-                .or_else(|| if projects { project_pick(app, &hits).map(|(id, _)| id) } else { None })
+                .or_else(|| foreign_point.filter(|_| projects).and_then(|h| foreign_pick(app, &[h])))
+                .or_else(|| if projects { foreign_pick(app, &hits) } else { None })
                 && !tool.picks.contains(&id)
             {
                 tool.picks.push(id);
@@ -1415,6 +1416,28 @@ fn active_entity(app: &SolveApp, hits: &[Hit]) -> Option<(String, bool)> {
     })
 }
 
+/// A constraint tool's pick on another sketch's curve or point (#28355). A projection the active
+/// sketch already holds of it is the pick. One not projected yet is kept as its reference
+/// (`{sketch, curve}` or `{sketch, point}`, as text): the constraint command projects it, as it
+/// does a body's edge, so the projection and the constraint are one undo step. Only a source
+/// with a frozen projection is projected here first ([`project_pick`]): that copy may lie
+/// elsewhere by now, and whether it still stands for the source shows when it is projected.
+fn foreign_pick(app: &mut SolveApp, hits: &[Hit]) -> Option<String> {
+    let active = app.session.active_sketch?;
+    let r = hits.iter().find_map(|h| match h {
+        Hit::SketchCurve { sketch, id, .. } if *sketch != active => Some(json!({"sketch": sketch, "curve": id})),
+        Hit::SketchPoint { sketch, id, .. } if *sketch != active => Some(json!({"sketch": sketch, "point": id})),
+        _ => None,
+    })?;
+    if let Some((held, _)) = held_projection(app, active, &r, false) {
+        return Some(held);
+    }
+    if held_projection(app, active, &r, true).is_some() {
+        return project_pick(app, hits).map(|(id, _)| id);
+    }
+    Some(r.to_string())
+}
+
 /// A model vertex or edge, or another sketch's curve, under the cursor, projected into the
 /// active sketch so a constraint or dimension can use it: the projected point (`false`) or
 /// curve (`true`). The status line tells what was projected (or why it could not be).
@@ -1427,12 +1450,24 @@ fn project_pick(app: &mut SolveApp, hits: &[Hit]) -> Option<(String, bool)> {
         Hit::SketchPoint { sketch, id, .. } if *sketch != active => Some((json!({"sketch": sketch, "point": id}), "vertex")),
         _ => None,
     })?;
+    // A curve or point of another sketch that this sketch already holds a projection of is
+    // picked as that projection (#28355): its copy may be hidden, so the click reaches the
+    // source, and projecting it again is refused.
+    if let Some(held) = held_projection(app, active, &r, false) {
+        return Some(held);
+    }
     let v = match app.run("sketch.project", json!({"refs": [r]})) {
         Ok(v) => v,
         Err(error) => {
-            // A pick may refuse, but it must not silently do nothing: the reference is
-            // already projected, or its source cannot be projected. The dialog paths say
-            // why too (`already_linked`).
+            // A frozen projection does not follow its source, so the source is projected as it
+            // is now; refused as already there, the frozen copy still lies on it and is the pick.
+            if error.contains("already projected into this sketch")
+                && let Some(held) = held_projection(app, active, &r, true)
+            {
+                return Some(held);
+            }
+            // A pick may refuse, but it must not silently do nothing: its source cannot be
+            // projected. The dialog paths say why too (`already_linked`).
             app.set_status(error, true);
             return None;
         }
@@ -1446,6 +1481,31 @@ fn project_pick(app: &mut SolveApp, hits: &[Hit]) -> Option<(String, bool)> {
         app.set_status(solidcraft_ui_text::tr_by_id(&format!("sketch.projected_{what}")), false);
     }
     picked
+}
+
+/// The projection sketch `active` holds of another sketch's curve or point, named by `r` as
+/// `sketch.project` takes it (`{sketch, curve}` or `{sketch, point}`): the projected curve
+/// (`true`), or the projected point (`false`) where there is no curve (a point, or a curve
+/// seen end-on). `None` for a model reference and for one not projected yet. `frozen` chooses
+/// between the projections that follow their source and the frozen ones, which may lie
+/// elsewhere by now.
+fn held_projection(app: &SolveApp, active: u64, r: &Value, frozen: bool) -> Option<(String, bool)> {
+    use solidcraft_engine::sketch::{LinkKind, LinkSource};
+    let source = r.get("sketch")?.as_u64()?;
+    let (curve, point) = (r.get("curve").and_then(Value::as_str), r.get("point").and_then(Value::as_str));
+    let sk = app.session.doc.sketch(active).ok()?;
+    let link = sk.links.iter().find(|l| {
+        l.kind == LinkKind::Project
+            && l.frozen == frozen
+            && match &l.source {
+                LinkSource::SketchCurve { sketch, curve: id } => *sketch == source && curve == Some(id.as_str()),
+                LinkSource::SketchPoint { sketch, point: id } => *sketch == source && point == Some(id.as_str()),
+                _ => false,
+            }
+    })?;
+    let projected_curve = sk.link_curves(&link.id).first().and_then(|i| sk.curves.get(*i)).map(|c| (c.id.clone(), true));
+    let projected_point = || sk.link_points(&link.id).first().and_then(|i| sk.points.get(*i)).map(|p| (p.id.clone(), false));
+    projected_curve.filter(|_| curve.is_some()).or_else(projected_point)
 }
 
 fn run_pick(app: &mut SolveApp, t: &Tool) -> bool {
@@ -1471,10 +1531,15 @@ fn run_pick(app: &mut SolveApp, t: &Tool) -> bool {
     };
     // A command that changed nothing says why (Fix on projected geometry).
     let ran = app.run(t.cmd, params);
-    if let Ok(v) = &ran
-        && let Some(note) = v["result"]["note"].as_str()
-    {
-        app.set_status(note, false);
+    if let Ok(v) = &ran {
+        // Another sketch's curve or point went in as its reference ([`foreign_pick`]): the
+        // status tells what the command projected, as a pick projected by itself does.
+        let projected = k.iter().find(|pick| pick.get("sketch").is_some()).map(|pick| if pick.get("curve").is_some() { "curve" } else { "vertex" });
+        if let Some(note) = v["result"]["note"].as_str() {
+            app.set_status(note, false);
+        } else if let Some(what) = projected {
+            app.set_status(solidcraft_ui_text::tr_by_id(&format!("sketch.projected_{what}")), false);
+        }
     }
     ran.is_ok()
 }
