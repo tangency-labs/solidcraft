@@ -1333,6 +1333,64 @@ fn moving_the_view_keeps_an_open_extrude_and_its_preview() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// #22586: the section and path pickers must leave camera navigation available while
+/// their inputs are incomplete, so hidden profiles and paths can be brought into view.
+#[test]
+fn loft_and_sweep_pickers_keep_orbit_pan_and_zoom_available() {
+    use egui::{Event, Modifiers, PointerButton};
+    for command in ["solid.loft", "solid.sweep"] {
+        for (preset, button, modifiers) in [
+            ("openscad", PointerButton::Primary, Modifiers::NONE),
+            ("fusion", PointerButton::Middle, Modifiers::NONE),
+            ("fusion", PointerButton::Middle, Modifiers::SHIFT),
+        ] {
+            let mut h = Harness::new();
+            h.app.preferences.nav = preset.into();
+            h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[10,10]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            let sketch = h.app.session.model.state().sketches[0].feature;
+            h.app.session.selection = vec![solidcraft_engine::Sel::Profile { sketch, index: 0 }];
+            h.app.start(command);
+            h.frames_after_preview(5);
+            let picked = h.app.dialog.as_ref().expect(command).items();
+            assert!(!picked.is_empty(), "{command}: the initial profile is selected");
+            let rect = h.app.viewport.layout.as_ref().unwrap().drawable;
+            let from = rect.center() + egui::vec2(-rect.width() * 0.3, rect.height() * 0.25);
+            let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+            assert!(crate::viewport::pick(&h.app, &proj, from).is_empty());
+            assert!(!crate::shell::covered(&h.app, from));
+            let before = h.app.cam;
+            h.app.synthetic.extend([
+                Event::ModifiersChanged(modifiers),
+                Event::PointerMoved(from),
+                Event::PointerButton { pos: from, button, pressed: true, modifiers },
+            ]);
+            h.app.synthetic.extend((1..=6).map(|k| Event::PointerMoved(from + egui::vec2(6.0, 4.0) * k as f32)));
+            h.frames_after_preview(8);
+            let to = from + egui::vec2(36.0, 24.0);
+            h.app.synthetic.push(Event::PointerButton { pos: to, button, pressed: false, modifiers });
+            h.frames_after_preview(4);
+            assert!(h.app.cam != before, "{command}: {preset} {modifiers:?} moves the view");
+            let before_zoom = h.app.cam;
+            h.app.synthetic.extend([
+                Event::ModifiersChanged(Modifiers::NONE),
+                Event::PointerMoved(to),
+                Event::MouseWheel {
+                    source: egui::MouseWheelSource::Unknown,
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, 3.0),
+                    modifiers: Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                },
+            ]);
+            h.frames_after_preview(4);
+            assert!(h.app.cam != before_zoom, "{command}: the wheel zooms");
+            assert_eq!(h.app.dialog.as_ref().expect(command).items(), picked, "navigation keeps the profile picks");
+        }
+    }
+}
+
 /// A harness with the navigation preset `nav` and Extrude open on a 10 x 10 mm rectangle, its
 /// preview shown, and a point of empty space in the view.
 fn extrude_open_with_preview(nav: &str, case: &str) -> (Harness, egui::Pos2) {

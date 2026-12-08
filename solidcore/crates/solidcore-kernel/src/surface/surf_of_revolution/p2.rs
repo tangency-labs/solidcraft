@@ -90,10 +90,13 @@ use crate::error::surface::SurfaceFailure;
 /// The error of [`SurfOfRevolution::step_inversion_with_outputs`] for a point whose
 /// rotation into the generator's plane does not drop onto the generator (upstream
 /// `SM_ERR` after setting `SM_LT_EXTERIOR`): an answer, not a failure, in the
-/// SolidCraft fork (tangency-labs/smlib dfc7cb6, `SM_ERR_NOT_WITHIN_TOLERANCE`).
+/// SolidCraft fork (tangency-labs/smlib dfc7cb6, `SM_ERR_NOT_WITHIN_TOLERANCE`). Its
+/// cause, [`SurfaceFailure::PointNotOnGenerator`], from this inversion.
 pub(crate) fn is_off_generator(e: &SolidError) -> bool {
-    // the status, not the variant: a typed failure that replaced the `Upstream` (#13790)
-    e.upstream_status() == Some(crate::error::SM_ERR) && e.operation() == OP_STEP_INV
+    matches!(
+        e.surface_failure(),
+        Some(SurfaceFailure::PointNotOnGenerator)
+    ) && e.operation() == OP_STEP_INV
 }
 
 /// The off-surface failure of `operation` (status `SM_ERR_NOT_WITHIN_TOLERANCE`): an
@@ -568,6 +571,79 @@ impl SurfOfRevolution {
             location,
             inside: sp.inside,
         })
+    }
+
+    /// Not upstream (#27195): [`Self::step_inversion_with_outputs`]'s parameters, location
+    /// and sweep test for a point the caller built on this surface, without the test
+    /// that it lies on the surface; `None` unless the generator is a planar line (the
+    /// caller then uses the tested inversion). The point is turned onto both half
+    /// planes of the start plane
+    /// ([`Self::start_plane_sides`]) and the line's closed-form inversion
+    /// ([`Curve::step_inversion`]) gives its parameter on each; the half plane whose foot
+    /// is nearer the turned point is taken (the +X one on a tie, as upstream's order).
+    /// The angle and the location are chosen as there (a line generator has no closed
+    /// seam, and no guess is given).
+    ///
+    /// The tested inversion decides membership against `tol_3d`, and a point built on
+    /// the surface far from the origin can miss it by its coordinates' rounding (a
+    /// crossing line of two nearly parallel cylinders 1e5 out turns 1.9e-11 off the
+    /// generator against 1.1e-11). The caller's construction is the proof here.
+    ///
+    /// # Errors
+    ///
+    /// Those of the start-plane transform and of the line's inversion and evaluation.
+    pub(crate) fn step_parameters_built_on(
+        &self,
+        k: &Kernel,
+        point_on_surf: Point3,
+        tol_3d: f64,
+    ) -> Result<Option<StepInversionOutputs>> {
+        if !self.planar_generator {
+            return Ok(None);
+        }
+        let gen = self.gen()?;
+        if !matches!(gen.kind(), CurveKind::Line(_)) {
+            return Ok(None);
+        }
+        let mut nearest: Option<(StartPlanePoint, f64, f64)> = None;
+        for sp in self.start_plane_sides(point_on_surf, tol_3d)? {
+            let v = gen.step_inversion(k, sp.point)?;
+            let gap = gen.evaluate_step_point(k, v)?.distance(sp.point);
+            if nearest.as_ref().is_none_or(|(_, _, best)| gap < *best) {
+                nearest = Some((sp, v, gap));
+            }
+        }
+        let Some((sp, v, _)) = nearest else {
+            return Ok(None);
+        };
+        let num_angles = sp.angles_deg.len();
+        let angle0 = sp.angles_deg.first().copied().unwrap_or(0.0);
+        let angle1 = sp.angles_deg.get(1).copied().unwrap_or(0.0);
+        let u_domain = self.anal_uv_domain.u_interval();
+        let u = if num_angles > 1 && angle1 < u_domain.max() - EFF_ZERO {
+            angle1
+        } else {
+            angle0
+        };
+        let (dist, _) = line_point_distance(
+            self.position.origin(),
+            self.position.z_axis(),
+            point_on_surf,
+        );
+        let location = if dist < tol_3d {
+            LocationType::Pole
+        } else if num_angles == 2 {
+            LocationType::USeam
+        } else if sp.inside {
+            LocationType::Interior
+        } else {
+            LocationType::Exterior
+        };
+        Ok(Some(StepInversionOutputs {
+            uv: Point2::new(u, v),
+            location,
+            inside: sp.inside,
+        }))
     }
 
     /// The generator's solutions at `point` (the point rotated into the generator's
@@ -1331,21 +1407,16 @@ mod tests {
         }
     }
 
-    /// #13790: a typed `SM_ERR` that replaced the inversion's off-generator `Upstream` is
-    /// the same answer (the cone's trim intervals and intersections read it too).
+    /// The inversion's miss of its generator is its cause, a point not on the generator.
+    /// Another failure the inversion reports with the same status is no miss.
     #[test]
-    fn off_generator_reads_the_status_of_a_typed_failure() {
-        use crate::error::replaced_upstream_samples::{native_failures, replaced_upstream};
-        assert!(is_off_generator(&SolidError::sm_err(OP_STEP_INV)));
-        for typed in replaced_upstream(OP_STEP_INV, crate::error::SM_ERR, None) {
-            assert!(is_off_generator(&typed), "{typed:?}");
-        }
-        for other in replaced_upstream(OP_STEP_INV, crate::error::SM_ERR_NOT_WITHIN_TOLERANCE, None)
-            .into_iter()
-            .chain(replaced_upstream(OP_ADJUST, crate::error::SM_ERR, None))
-            .chain(native_failures(OP_STEP_INV, crate::error::SM_ERR))
-        {
-            assert!(!is_off_generator(&other), "{other:?}");
-        }
+    fn off_generator_is_the_inversions_generator_miss() {
+        let miss = |op| SolidError::surface(op, SurfaceFailure::PointNotOnGenerator);
+        assert!(is_off_generator(&miss(OP_STEP_INV)));
+        assert!(!is_off_generator(&miss(OP_ADJUST)));
+        assert!(!is_off_generator(&SolidError::surface(
+            OP_STEP_INV,
+            SurfaceFailure::PointOnAxis
+        )));
     }
 }
