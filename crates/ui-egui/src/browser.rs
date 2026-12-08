@@ -4708,6 +4708,8 @@ pub(crate) fn sketch_dims(
     if fade <= 0.0 {
         return;
     }
+    let doc = &app.session.doc;
+    let asme = doc.annotations.standard_in_use(doc.sketch_component(id), units) == solidcraft_engine::geom::gdt::Standard::AsmeY14_5_2018;
     for c in sk.constraints.iter().filter(|c| !hidden.contains(c.id.as_str())) {
         let Some(frame) = crate::dim_view::shown_frame(app.preferences.ellipse_axes, sk, &c.kind, c.text) else { continue };
         let anchor = match frame {
@@ -4717,7 +4719,10 @@ pub(crate) fn sketch_dims(
         };
         let Some(px) = crate::dim_view::mm_per_pixel(to, anchor) else { continue };
         let expr = c.param.as_ref().and_then(|p| app.session.doc.param(p)).map(|p| p.expr.as_str());
-        let reference = c.driven && !annotation;
+        // An auxiliary dimension reads in parentheses as a reference one does; an exact (basic) one
+        // is boxed below.
+        let reference = (c.driven && !annotation) || c.role == solidcraft_engine::sketch::DimensionRole::Auxiliary;
+        let basic = c.role == solidcraft_engine::sketch::DimensionRole::Exact;
         let col = if failing.contains(&c.id) {
             crate::viewport::Conflict::glyph_colour(app, &tk)
         } else {
@@ -4729,7 +4734,9 @@ pub(crate) fn sketch_dims(
         let label =
             crate::dim_view::frame_label(&frame, &c.kind, expr, reference, units, app.preferences.length_decimals, app.preferences.angle_decimals);
         let galley = painter.layout_no_wrap(
-            crate::dim_view::canvas_label(label, units, app.ui.dimension_hide_design_unit) + tolerance.as_str(),
+            crate::dim_view::count_prefix(c.count, asme)
+                + crate::dim_view::canvas_label(label, units, app.ui.dimension_hide_design_unit).as_str()
+                + tolerance.as_str(),
             FontId::proportional(tk.font_caption * crate::prefs::dimension_text_scale(&app.preferences)),
             col,
         );
@@ -4750,6 +4757,9 @@ pub(crate) fn sketch_dims(
         let r = if angle == 0.0 {
             let r = Rect::from_center_size(tc, size);
             painter.rect_filled(r, tk.radius_sm / 2, back);
+            if basic {
+                painter.rect_stroke(r, 0, Stroke::new(1.0, col), egui::StrokeKind::Inside);
+            }
             painter.galley(r.min + vec2(3.0, 1.0), galley, col);
             r
         } else {
@@ -4758,7 +4768,7 @@ pub(crate) fn sketch_dims(
             let corners: Vec<Pos2> =
                 [vec2(-h.x, -h.y), vec2(h.x, -h.y), vec2(h.x, h.y), vec2(-h.x, h.y)].into_iter().map(|v| tc + turn * v).collect();
             let r = Rect::from_points(&corners);
-            painter.add(egui::Shape::convex_polygon(corners, back, Stroke::NONE));
+            painter.add(egui::Shape::convex_polygon(corners, back, if basic { Stroke::new(1.0, col) } else { Stroke::NONE }));
             let mut text = egui::epaint::TextShape::new(tc + turn * vec2(3.0 - h.x, 1.0 - h.y), galley, col);
             text.angle = angle;
             painter.add(text);
