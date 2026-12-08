@@ -1118,10 +1118,12 @@ fn compact_tree(ui: &egui::Ui) -> bool {
     ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique("sc_compact_tree"))).unwrap_or(false)
 }
 
-/// Where tree rows put their eye this frame (Preferences › Interface, #8718).
+/// Browser tree row preferences published once per frame (`Preferences › Layout`, #8718, #27671).
 pub(crate) fn publish_row_prefs(app: &SolveApp, ctx: &egui::Context) {
     ctx.data_mut(|d| {
         d.insert_temp(egui::Id::unique("sc_tree_eye_left"), app.preferences.browser_eye_left);
+        d.insert_temp(egui::Id::unique("sc_tree_indent_guides"), app.preferences.browser_indent_guides);
+        d.insert_temp(egui::Id::unique("sc_tree_row_frames"), app.preferences.browser_row_frames);
         d.insert_temp(egui::Id::unique("sc_tree_dialog_open"), app.dialog.is_some());
     });
 }
@@ -2222,9 +2224,42 @@ fn component_colour_bar(app: &SolveApp, component: u64) -> Option<Color32> {
     Some(Color32::from_rgb(r, g, b))
 }
 
+/// Theme-tuned accent colour for a component and its nested Browser rows in framed-box mode
+/// (#27671): explicit component identification colours take priority, otherwise each component
+/// cycles through the theme's `library_highlights` palette (orange, green, purple, blue, red).
+fn component_frame_accent(app: &SolveApp, cache: &cache::Cache, component: u64) -> Option<Color32> {
+    if !app.preferences.browser_row_frames || crate::render_workspace::active(app) {
+        return None;
+    }
+    let highlights = solidcraft_theme::Tokens::get().library_highlights;
+    const ORDER: [usize; 5] = [1, 2, 4, 3, 0];
+    if component == 0 {
+        return Some(highlights[ORDER[0]]);
+    }
+    if let Some(pos) = cache.component_index(component) {
+        if let Some(c) = app.session.doc.components.get(pos)
+            && let Some([r, g, b]) = c.identification_color
+        {
+            return Some(Color32::from_rgb(r, g, b));
+        }
+        return Some(highlights[ORDER[(pos + 1) % ORDER.len()]]);
+    }
+    Some(highlights[ORDER[1]])
+}
+
+fn set_frame_accent(rows: &mut Rows<'_>, accent: Option<Color32>) -> Option<Color32> {
+    let key = egui::Id::unique("sc_tree_frame_accent");
+    let ctx = rows.ui().ctx().clone();
+    let prev = ctx.data(|d| d.get_temp::<Option<Color32>>(key).flatten());
+    ctx.data_mut(|d| d.insert_temp(key, accent));
+    prev
+}
+
 fn component_rows(app: &mut SolveApp, rows: &mut Rows<'_>, id: u64, depth: usize, acts: &mut Actions, cache: &mut cache::Cache) {
     let mut root = std::mem::take(&mut cache.root);
+    let prev = set_frame_accent(rows, component_frame_accent(app, cache, id));
     component_rows_inner(app, rows, id, depth, acts, cache, &mut root);
+    set_frame_accent(rows, prev);
     cache.root = root;
 }
 
@@ -2360,9 +2395,11 @@ fn component_rows_inner(
     let render = crate::render_workspace::active(app);
     if id == 0 && !render {
         if !searching {
+            let prev = set_frame_accent(rows, None);
             doc_settings(app, rows, d);
             named_view_rows(app, rows, d, acts);
             named_selection_rows(app, rows, d, acts);
+            set_frame_accent(rows, prev);
             origin_rows(app, rows, d, acts);
         }
         canvas_rows(app, rows, d, acts);
@@ -2415,7 +2452,14 @@ pub(crate) fn close_placement(app: &mut SolveApp, path: &[u64]) {
 fn occurrence_rows(app: &mut SolveApp, rows: &mut Rows<'_>, path: &[u64], depth: usize, acts: &mut Actions, cache: &mut cache::Cache) {
     // Own this cached row while drawing: children can populate the cache without copying it.
     let Some((path, mut placement)) = cache.take_occurrence(app, path) else { return };
+    let prev = (app.preferences.browser_row_frames
+        && app.tree.search.hits().is_none_or(|h| h.lists(&path))
+        && (rows.next_visible() || is_open(app, &placement.key, true)))
+    .then(|| set_frame_accent(rows, component_frame_accent(app, cache, placement.component)));
     occurrence_rows_inner(app, rows, &path, depth, acts, cache, &mut placement);
+    if let Some(prev) = prev {
+        set_frame_accent(rows, prev);
+    }
     cache.occurrences.insert(path, placement);
 }
 

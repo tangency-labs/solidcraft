@@ -36,6 +36,12 @@ macro_rules! layout_preferences {
             /// With the History in the Browser, each component lists its features straight under its
             /// row, after its folders, instead of in a History folder. Off by default: the folder.
             browser_history_without_folder: bool = false, PAGE_LAYOUT;
+            /// Draw faint vertical indentation guide lines along nested Browser rows under each
+            /// parent's fold arrow (#27671). Off by default.
+            browser_indent_guides: bool = false, PAGE_LAYOUT;
+            /// Draw a rounded frame around each Browser row, with a coloured left border shared by
+            /// each component and its nested rows (#27671). Off by default.
+            browser_row_frames: bool = false, PAGE_LAYOUT;
             /// Folders in the Browser start closed, and placements too whatever "Components start open"
             /// says, and they open only on request (#8768): with their arrow, Expand All or Find in
             /// Browser, which opens just the rows down to its body and closes again the ones the last find

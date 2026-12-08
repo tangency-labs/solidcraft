@@ -49,6 +49,8 @@ const PROFILE_KEYS: &[&str] = &[
     "arcball_sensitivity",
     "browser_bodies_folders",
     "browser_eye_left",
+    "browser_indent_guides",
+    "browser_row_frames",
     "browser_scroll_wheel",
     "center_arc_follows_cursor",
     "color_vision",

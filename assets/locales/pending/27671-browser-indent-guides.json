@@ -1,0 +1,53 @@
+{
+  "en": {
+    "prefs.browser_indent_guides": "Show indent guide lines",
+    "prefs.browser_indent_guides_note": "Draw faint vertical guide lines along nested Browser rows under each parent's fold arrow.",
+    "prefs.browser_row_frames": "Frame Browser rows",
+    "prefs.browser_row_frames_note": "Draw a rounded frame around each Browser row, with a colored left border shared by each component and its nested rows."
+  },
+  "en-GB": {
+    "prefs.browser_row_frames_note": "Draw a rounded frame around each Browser row, with a coloured left border shared by each component and its nested rows."
+  },
+  "ar": {
+    "prefs.browser_indent_guides": "إظهار خطوط إرشاد المسافة البادئة",
+    "prefs.browser_indent_guides_note": "رسم خطوط عمودية خافتة بمحاذاة صفوف المستعرض المتداخلة أسفل سهم الطي لكل عنصر أب.",
+    "prefs.browser_row_frames": "إحاطة صفوف المستعرض بإطار",
+    "prefs.browser_row_frames_note": "رسم إطار مستدير حول كل صف في المستعرض مع حد جانبي ملون يشترك فيه كل مكوّن وصفوفه المتداخلة."
+  },
+  "de": {
+    "prefs.browser_indent_guides": "Einzugslinien anzeigen",
+    "prefs.browser_indent_guides_note": "Zeichnet dezente senkrechte Hilfslinien entlang verschachtelter Browser-Zeilen unter dem Aufklapppfeil jedes übergeordneten Elements.",
+    "prefs.browser_row_frames": "Browser-Zeilen einrahmen",
+    "prefs.browser_row_frames_note": "Zeichnet einen abgerundeten Rahmen um jede Browser-Zeile mit einem farbigen linken Rand, den jede Komponente und ihre untergeordneten Zeilen teilen."
+  },
+  "he": {
+    "prefs.browser_indent_guides": "הצג קווי הנחיה להזחה",
+    "prefs.browser_indent_guides_note": "מצייר קווים אנכיים עדינים לאורך שורות מקוננות בעץ התכן מתחת לחץ הקיפול של כל הורה.",
+    "prefs.browser_row_frames": "מסגר שורות בעץ התכן",
+    "prefs.browser_row_frames_note": "מצייר מסגרת מעוגלת סביב כל שורה בעץ התכן, עם פס צבעוני משותף לכל רכיב ולשורות המקוננות שלו."
+  },
+  "ja": {
+    "prefs.browser_indent_guides": "インデントガイド線を表示",
+    "prefs.browser_indent_guides_note": "親の折りたたみ矢印の下から、入れ子になったブラウザー行に沿って薄い縦のガイド線を描画します。",
+    "prefs.browser_row_frames": "ブラウザー行を枠で囲む",
+    "prefs.browser_row_frames_note": "ブラウザーの各行を角丸の枠で囲み、コンポーネントとその子行で共通の色付き左枠線を表示します。"
+  },
+  "ko": {
+    "prefs.browser_indent_guides": "들여쓰기 안내선 표시",
+    "prefs.browser_indent_guides_note": "각 상위 항목의 접기 화살표 아래로 중첩된 브라우저 행을 따라 옅은 세로 안내선을 그립니다.",
+    "prefs.browser_row_frames": "브라우저 행에 테두리 표시",
+    "prefs.browser_row_frames_note": "각 브라우저 행 주위에 둥근 테두리를 그리고, 각 컴포넌트와 그 하위 행이 같은 색상의 왼쪽 강조선을 공유하도록 표시합니다."
+  },
+  "vi": {
+    "prefs.browser_indent_guides": "Hiển thị đường dẫn thụt lề",
+    "prefs.browser_indent_guides_note": "Vẽ các đường dọc mờ dọc theo các hàng lồng nhau trong Trình duyệt ngay dưới mũi tên thu gọn của mục cha.",
+    "prefs.browser_row_frames": "Đóng khung các hàng trong Trình duyệt",
+    "prefs.browser_row_frames_note": "Vẽ khung bo tròn quanh mỗi hàng trong Trình duyệt, kèm viền trái có màu dùng chung cho từng thành phần và các hàng con của nó."
+  },
+  "zh": {
+    "prefs.browser_indent_guides": "显示缩进参考线",
+    "prefs.browser_indent_guides_note": "在每个父项折叠箭头下方，沿嵌套的浏览器行绘制浅色竖直参考线。",
+    "prefs.browser_row_frames": "为浏览器行添加边框",
+    "prefs.browser_row_frames_note": "为每个浏览器行绘制圆角边框，并用相同的彩色左边框标识同一组件及其嵌套子行。"
+  }
+}

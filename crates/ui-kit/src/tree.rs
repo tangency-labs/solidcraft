@@ -6,6 +6,14 @@ use egui::{Color32, FontId, Pos2, Rect, Sense, Stroke, pos2, vec2};
 use solidcraft_theme::Tokens;
 const ROW_H: f32 = super::TREE_ROW_HEIGHT;
 const INDENT: f32 = 14.0;
+/// Horizontal offset from a row's indent start to its fold chevron centre.
+const FOLD_CENTER_OFFSET: f32 = 6.0;
+/// Opacity of the faint vertical indentation guide lines under each ancestor's fold chevron (#27671).
+const INDENT_GUIDE_ALPHA: f32 = 0.24;
+/// Vertical inset (per side) for framed tree row boxes so stacked boxes have a crisp gap (#27671).
+const ROW_BOX_INSET_Y: f32 = 1.5;
+/// Width of the coloured left accent border on framed tree rows (#27671).
+const ROW_BOX_ACCENT_W: f32 = 2.5;
 const DIM_ICON_OPACITY: f32 = 0.4;
 /// A row's own colour bar: its width, and how far from the row's left edge it starts, past the
 /// 3-point branch bar a lit row draws there.
@@ -234,6 +242,53 @@ fn badge_ring(centre: Pos2, radius: f32) -> Vec<Pos2> {
         .collect()
 }
 
+/// Horizontal start of a row's controls for `depth`.
+fn row_indent_x(left: f32, compact: bool, depth: usize, t: &Tokens) -> f32 {
+    left + if compact { t.space_8 + depth as f32 * t.space_14 } else { 2.0 + depth as f32 * INDENT }
+}
+
+/// Horizontal centre of the indentation guide for ancestor `level`, directly under that ancestor's
+/// fold chevron.
+fn indent_guide_x(left: f32, compact: bool, level: usize, t: &Tokens) -> f32 {
+    row_indent_x(left, compact, level, t) + FOLD_CENTER_OFFSET
+}
+
+/// Whether faint vertical indentation guide lines are enabled (`Preferences › Layout`, #27671).
+fn indent_guides_enabled(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("sc_tree_indent_guides"))).unwrap_or(false)
+}
+
+/// Whether framed row boxes are enabled (`Preferences › Layout`, #27671).
+fn row_frames_enabled(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("sc_tree_row_frames"))).unwrap_or(false)
+}
+
+/// Indented box rect framing a row's own controls and label, sitting cleanly to the right of all
+/// ancestor vertical indentation guide lines.
+fn row_box_rect(rect: Rect, compact: bool, depth: usize, t: &Tokens) -> Option<Rect> {
+    let left = (row_indent_x(rect.left(), compact, depth, t) - 2.0).max(rect.left() + 1.0);
+    let right = rect.right() - 2.0;
+    let top = rect.top() + ROW_BOX_INSET_Y;
+    let bottom = rect.bottom() - ROW_BOX_INSET_Y;
+    (right > left + 2.0 && bottom > top + 2.0).then(|| Rect::from_min_max(pos2(left, top), pos2(right, bottom)))
+}
+
+/// Faint vertical nesting guide lines for each ancestor level of a nested row (#27671).
+fn paint_indent_guides(painter: &egui::Painter, rect: Rect, compact: bool, depth: usize, t: &Tokens) {
+    if depth == 0 {
+        return;
+    }
+    let guide_painter = painter.with_clip_rect(painter.clip_rect().intersect(rect));
+    let stroke = Stroke::new(1.0, t.text_dim.gamma_multiply(INDENT_GUIDE_ALPHA));
+    for level in 0..depth {
+        let gx = indent_guide_x(rect.left(), compact, level, t);
+        if gx >= rect.right() {
+            break;
+        }
+        guide_painter.vline(gx, rect.y_range(), stroke);
+    }
+}
+
 /// Geometry used by Browser culling and the shared row painter.
 pub fn tree_row_rect(ui: &egui::Ui, row: &Row<'_>) -> Rect {
     let t = Tokens::get();
@@ -272,7 +327,29 @@ pub(crate) fn tree_row_with_badges(
     // off; the row under the pointer still counts, so a drop lands on it.
     let dragged_over = egui::DragAndDrop::has_any_payload(ui.ctx()) && ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| r.contains(p));
     let mut out = RowResp { rect: Some(r), row_id: Some(id), hovered: resp.hovered() || dragged_over, ..Default::default() };
-    if row.selected {
+    let guides = indent_guides_enabled(ui.ctx());
+    let frame_rect = (!row.compact && row_frames_enabled(ui.ctx())).then(|| row_box_rect(r, row.compact, row.depth, &t)).flatten();
+    let framed = frame_rect.is_some();
+    if let Some(box_rect) = frame_rect {
+        if guides {
+            paint_indent_guides(ui.painter(), r, row.compact, row.depth, &t);
+        }
+        let accent = solidcraft_theme::TabAccent::current(ui.ctx());
+        let group_color =
+            row.colour_bar.or_else(|| ui.ctx().data(|d| d.get_temp::<Option<Color32>>(egui::Id::unique("sc_tree_frame_accent")).flatten()));
+        let (fill, border) = if row.selected {
+            (accent.soft, accent.ink.gamma_multiply(0.5))
+        } else if resp.hovered() || row.mark == Mark::Here {
+            (t.hover, group_color.map_or(t.text_dim.gamma_multiply(0.35), |c| c.gamma_multiply(0.55)))
+        } else {
+            (t.hover.gamma_multiply(0.32), group_color.map_or(t.text_dim.gamma_multiply(INDENT_GUIDE_ALPHA), |c| c.gamma_multiply(0.38)))
+        };
+        ui.painter().rect(box_rect, t.radius_sm, fill, Stroke::new(1.0, border), egui::StrokeKind::Inside);
+        if let Some(colour) = group_color {
+            let cap = Rect::from_min_size(pos2(box_rect.left(), box_rect.top() + 1.0), vec2(ROW_BOX_ACCENT_W, (box_rect.height() - 2.0).max(0.0)));
+            ui.painter().rect_filled(cap, t.radius_sm / 2, colour);
+        }
+    } else if row.selected {
         ui.painter().rect_filled(r, if row.compact { 0 } else { t.radius_sm.saturating_sub(1) }, solidcraft_theme::TabAccent::current(ui.ctx()).soft);
     } else if resp.hovered() || row.mark == Mark::Here {
         ui.painter().rect_filled(r, t.radius_sm.saturating_sub(1), t.hover);
@@ -289,12 +366,16 @@ pub(crate) fn tree_row_with_badges(
     }
     // A row's own colour (a component's identification colour): a bar beside the branch bars,
     // left of every control the row has, so it marks the row without crowding the fold arrow,
-    // the eye, the radio, the icon or the name (#16677).
-    if let Some(colour) = row.colour_bar {
+    // the eye, the radio, the icon or the name (#16677). In framed-box mode the box carries it on
+    // its own left edge instead.
+    if !framed && let Some(colour) = row.colour_bar {
         let left = r.left() + COLOUR_BAR_LEFT;
         ui.painter().rect_filled(Rect::from_min_size(pos2(left, r.top() + t.space_2), vec2(COLOUR_BAR_W, r.height() - 4.0)), t.radius_sm / 4, colour);
     }
-    let mut x = r.left() + if row.compact { t.space_8 + row.depth as f32 * t.space_14 } else { 2.0 + row.depth as f32 * INDENT };
+    if !framed && guides {
+        paint_indent_guides(ui.painter(), r, row.compact, row.depth, &t);
+    }
+    let mut x = row_indent_x(r.left(), row.compact, row.depth, &t);
     let cy = r.top() + row_height / 2.0;
     // Where the row's depth puts it, whatever controls it has.
     solidcraft_ui_registry::publish_handle(&format!("indent:{handle}"), pos2(x, cy));
@@ -371,7 +452,7 @@ pub(crate) fn tree_row_with_badges(
     let hover_on = resp.hover_pos().map_or(0, at);
     // Fold arrow.
     if let Some(open) = row.fold {
-        crate::disclosure(ui.painter(), pos2(x + 6.0, cy), open, if hover_on == 1 { t.text } else { t.text_dim });
+        crate::disclosure(ui.painter(), pos2(x + FOLD_CENTER_OFFSET, cy), open, if hover_on == 1 { t.text } else { t.text_dim });
         out.fold = resp.clicked() && click_on == 1;
         out.fold_at = Some(fold_r.center());
         solidcraft_ui_registry::publish_handle(&format!("fold:{handle}"), fold_r.center());

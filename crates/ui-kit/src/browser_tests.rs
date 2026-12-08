@@ -837,3 +837,159 @@ fn a_badge_after_a_cut_off_name_stays_clear_of_the_count() {
         assert!(badge.right() <= count.left(), "{label}: badge {badge:?} overlaps the count {count:?}");
     }
 }
+
+/// Nested tree rows paint optional faint vertical indentation guides and optional framed row
+/// boxes independently (`Preferences › Layout`, #27671).
+#[test]
+fn nested_rows_paint_indent_guides_under_ancestor_chevrons() {
+    let vlines_in = |shapes: &[egui::epaint::ClippedShape]| -> Vec<(f32, f32, f32)> {
+        let mut out = Vec::new();
+        for clipped in shapes {
+            if let egui::Shape::LineSegment { points: [a, b], .. } = &clipped.shape
+                && (a.x - b.x).abs() < 0.01
+                && (b.y - a.y).abs() > 1.0
+            {
+                out.push((a.x, a.y.min(b.y), a.y.max(b.y)));
+            }
+        }
+        out
+    };
+    let boxes_in = |shapes: &[egui::epaint::ClippedShape]| -> Vec<Rect> {
+        shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(r) if r.stroke.width > 0.0 => Some(r.rect),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // Off by default: neither indentation guides nor framed boxes are drawn.
+    let default_ctx = egui::Context::default();
+    let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0))), ..Default::default() };
+    let out = crate::test_support::raw_frame(&default_ctx, input, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.set_width(220.0);
+        for (depth, label) in [(0, "Root"), (1, "Sub"), (2, "Leaf")] {
+            tree_row(ui, ui.scope_id().with(("default", label)), &Row { depth, label, fold: Some(true), ..Default::default() });
+        }
+    });
+    assert!(vlines_in(&out.shapes).is_empty(), "guides are off by default");
+    assert!(boxes_in(&out.shapes).is_empty(), "row frames are off by default");
+
+    // Guides enabled only: one vertical guide per ancestor aligned with each ancestor chevron.
+    let guides_ctx = egui::Context::default();
+    guides_ctx.data_mut(|d| d.insert_temp(egui::Id::unique("sc_tree_indent_guides"), true));
+    for compact in [false, true] {
+        solidcraft_ui_registry::clear_handles();
+        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0))), ..Default::default() };
+        let mut rects = Vec::new();
+        let mut folds = Vec::new();
+        let out = crate::test_support::raw_frame(&guides_ctx, input, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.set_width(220.0);
+            for (depth, label) in [(0, "Root"), (1, "Sub"), (2, "Leaf"), (3, "Deep")] {
+                let resp = tree_row(ui, ui.scope_id().with((compact, label)), &Row { depth, compact, label, fold: Some(true), ..Default::default() });
+                rects.push(resp.rect.unwrap());
+                folds.push(resp.fold_at.unwrap().x);
+            }
+        });
+        let lines = vlines_in(&out.shapes);
+        assert!(boxes_in(&out.shapes).is_empty(), "compact={compact}: guides-only draws no boxes");
+        for (depth, rect) in rects.iter().enumerate() {
+            let row_lines: Vec<f32> = lines
+                .iter()
+                .filter(|&&(_, top, bottom)| (top - rect.top()).abs() < 1.0 && (bottom - rect.bottom()).abs() < 1.0)
+                .map(|&(x, _, _)| x)
+                .collect();
+            assert_eq!(row_lines.len(), depth, "compact={compact} depth={depth}: expected {depth} guides, got {row_lines:?}");
+            for (level, &gx) in row_lines.iter().enumerate() {
+                assert!(
+                    (gx - folds[level]).abs() <= 1.0,
+                    "compact={compact} depth={depth} level={level}: guide x={gx} should align with ancestor chevron x={}",
+                    folds[level]
+                );
+            }
+        }
+    }
+
+    // Deeply nested rows in a narrow container never paint guides past the row's right edge.
+    let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 100.0))), ..Default::default() };
+    let mut narrow_rect = Rect::NOTHING;
+    let out = crate::test_support::raw_frame(&guides_ctx, input, |ui| {
+        ui.set_width(50.0);
+        narrow_rect = tree_row(ui, ui.scope_id().with("deep_narrow"), &Row { depth: 12, label: "Deep", ..Default::default() }).rect.unwrap();
+    });
+    let lines = vlines_in(&out.shapes);
+    assert!(!lines.is_empty(), "narrow nested row still draws the guides that fit");
+    assert!(lines.len() < 12, "guides beyond the narrow row's right edge are skipped");
+    assert!(lines.iter().all(|&(x, _, _)| x < narrow_rect.right()), "every guide stays inside the row: {lines:?} vs {narrow_rect:?}");
+
+    // Row frames only (no guidelines): draws indented rounded boxes and zero vertical guide lines.
+    let frames_only_ctx = egui::Context::default();
+    frames_only_ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::unique("sc_tree_indent_guides"), false);
+        d.insert_temp(egui::Id::unique("sc_tree_row_frames"), true);
+    });
+    let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0))), ..Default::default() };
+    let out = crate::test_support::raw_frame(&frames_only_ctx, input, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.set_width(220.0);
+        for (depth, label) in [(0, "Root"), (1, "Sub"), (2, "Leaf")] {
+            tree_row(ui, ui.scope_id().with(("frames_only", label)), &Row { depth, label, fold: Some(true), ..Default::default() });
+        }
+    });
+    assert!(vlines_in(&out.shapes).is_empty(), "frames-only mode draws no vertical guide lines");
+    let frames = boxes_in(&out.shapes);
+    assert_eq!(frames.len(), 3, "frames-only mode draws one framed box per row: {frames:?}");
+    assert!(frames[1].left() > frames[0].left() && frames[2].left() > frames[1].left());
+
+    // Both enabled: draws vertical guide lines cleanly left of each indented framed box.
+    let both_ctx = egui::Context::default();
+    both_ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::unique("sc_tree_indent_guides"), true);
+        d.insert_temp(egui::Id::unique("sc_tree_row_frames"), true);
+    });
+    let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0))), ..Default::default() };
+    let mut rects = Vec::new();
+    let out = crate::test_support::raw_frame(&both_ctx, input, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.set_width(220.0);
+        for (depth, label) in [(0, "Root"), (1, "Sub"), (2, "Leaf")] {
+            let resp = tree_row(ui, ui.scope_id().with(("both", label)), &Row { depth, label, fold: Some(true), ..Default::default() });
+            rects.push(resp.rect.unwrap());
+        }
+    });
+    let lines = vlines_in(&out.shapes);
+    let boxes = boxes_in(&out.shapes);
+    assert_eq!(boxes.len(), 3, "each of the 3 rows paints one framed box: {boxes:?}");
+    assert!(boxes[1].left() > boxes[0].left(), "depth 1 box is indented past depth 0");
+    assert!(boxes[2].left() > boxes[1].left(), "depth 2 box is indented past depth 1");
+    for (depth, (row_rect, box_rect)) in rects.iter().zip(boxes.iter()).enumerate() {
+        let row_lines: Vec<f32> = lines
+            .iter()
+            .filter(|&&(_, top, bottom)| (top - row_rect.top()).abs() < 1.0 && (bottom - row_rect.bottom()).abs() < 1.0)
+            .map(|&(x, _, _)| x)
+            .collect();
+        assert_eq!(row_lines.len(), depth);
+        assert!(row_lines.iter().all(|&gx| gx < box_rect.left()), "depth={depth}: guides {row_lines:?} stay left of box {box_rect:?}");
+    }
+
+    // When a narrow container cannot fit a deeply nested row's frame, the row falls back to the
+    // standard selected highlight and component colour bar instead of dropping them.
+    let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 100.0))), ..Default::default() };
+    let bar_color = egui::Color32::from_rgb(12, 134, 210);
+    let out = crate::test_support::raw_frame(&both_ctx, input, |ui| {
+        ui.set_width(50.0);
+        tree_row(
+            ui,
+            ui.scope_id().with("narrow_selected_framed"),
+            &Row { depth: 12, label: "Deep", selected: true, colour_bar: Some(bar_color), ..Default::default() },
+        );
+    });
+    assert!(boxes_in(&out.shapes).is_empty(), "frame skipped when narrow row cannot fit it");
+    assert!(
+        out.shapes.iter().any(|clipped| matches!(&clipped.shape, egui::Shape::Rect(r) if r.fill == bar_color)),
+        "component colour bar is preserved when the frame does not fit"
+    );
+}
