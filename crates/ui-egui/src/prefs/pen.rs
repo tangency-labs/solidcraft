@@ -22,7 +22,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
 fn device(app: &mut SolveApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     app.pen_detector.poll();
-    if let Some(crate::pen_detection::Reply::Found(caps)) = app.pen_detector.reply {
+    if let Some(caps) = app.pen_detector.capabilities() {
         app.pointers.note_pen_descriptor(caps);
     }
     let caps = app.pointers.pen_caps();
@@ -47,7 +47,7 @@ fn device(app: &mut SolveApp, ui: &mut egui::Ui) {
                                 ui_kit::settings_state_badge(ui, app.tr_by_id(name), ui_kit::SettingsBadgeTone::Neutral);
                             }
                         }
-                        if let Some(crate::pen_detection::Reply::Found(descriptor)) = app.pen_detector.reply {
+                        if let Some(descriptor) = app.pen_detector.capabilities() {
                             for (has, name) in [(descriptor.pressure, "ui.pen_report_pressure"), (descriptor.in_range, "ui.pen_proximity")] {
                                 if has {
                                     ui_kit::settings_state_badge(ui, app.tr_by_id(name), ui_kit::SettingsBadgeTone::Neutral);
@@ -186,9 +186,23 @@ fn detection(app: &mut SolveApp, ui: &mut egui::Ui) {
             if response.clicked() {
                 app.pen_detector.start();
             }
+            if app.pen_detector.tap_request.is_some() {
+                let tap = ui_kit::button(ui, tr!(app, "ui.pen_tap_find"), ui_kit::Button::Normal);
+                crate::scenario::publish_target("prefs:pen_tap_find", tap.rect);
+                if tap.clicked() {
+                    app.pen_detector.start_tap();
+                }
+            }
         });
     });
-    let text = match app.pen_detector.reply {
+    let text = match app.pen_detector.reply.as_ref() {
+        Some(Reply::Ready) => None,
+        Some(Reply::PageFallback) => Some(tr!(app, "ui.pen_tap_page_fallback")),
+        Some(Reply::TapWaiting) => Some(tr!(app, "ui.pen_tap_wait")),
+        Some(Reply::Matched(_)) => Some(tr!(app, "ui.pen_tap_matched")),
+        Some(Reply::Restored(_)) => Some(tr!(app, "ui.pen_tap_restored")),
+        Some(Reply::Choices { refused: true, .. }) => Some(tr!(app, "ui.pen_tap_refused")),
+        Some(Reply::Choices { .. }) => Some(tr!(app, "ui.pen_tap_unmatched")),
         Some(Reply::Found(_)) => Some(tr!(app, "ui.pen_detect_found")),
         Some(Reply::Cancelled) => Some(tr!(app, "ui.pen_detect_cancelled")),
         Some(Reply::Unavailable) => Some(tr!(app, "ui.pen_detect_unavailable")),
@@ -196,6 +210,20 @@ fn detection(app: &mut SolveApp, ui: &mut egui::Ui) {
     };
     if let Some(text) = text {
         ui_kit::text(ui, text, ui_kit::Text::Hint("pen_detect_result"));
+    }
+    if let Some(Reply::Choices { candidates, .. }) = app.pen_detector.reply.as_ref() {
+        let candidates = candidates.clone();
+        for (index, caps) in candidates.into_iter().enumerate() {
+            ui_kit::row(ui, "", |ui| {
+                let label = app.tr_by_id(crate::pen_detection::label_key(caps));
+                let response = ui_kit::button(ui, format!("{}. {label}", index + 1), ui_kit::Button::Normal);
+                crate::scenario::publish_target(&format!("prefs:pen_tap_candidate:{index}"), response.rect);
+                if response.clicked() {
+                    app.pen_detector.choose(index);
+                    ui.ctx().request_repaint();
+                }
+            });
+        }
     }
 }
 
@@ -552,6 +580,44 @@ mod tests {
         assert_eq!(app.pointers.pen_reading(), None);
         assert!(!crate::pen_offer::offerable(&app), "descriptor discovery does not count as the first pen input");
         assert!(!app.pen_detector.pending());
+    }
+
+    #[test]
+    fn tap_discovery_keeps_waiting_then_offers_descriptor_choices() {
+        use crate::pen_detection::{Capabilities, Reply};
+        let mut app = crate::SolveApp::new(Default::default(), Default::default());
+        app.pen_detector.request = Some(Box::new(|| std::sync::mpsc::channel().1));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let rx = std::cell::RefCell::new(Some(rx));
+        app.pen_detector.tap_request = Some(Box::new(move || rx.borrow_mut().take().unwrap()));
+        let caps = Capabilities { barrel: true, secondary_barrel: true, eraser: true, ..Default::default() };
+        app.pen_detector.choose = Some(Box::new(move |index| (index == 0).then_some(caps)));
+        app.pen_detector.start_tap();
+        tx.send(Reply::TapWaiting).unwrap();
+        app.pen_detector.poll();
+        assert!(app.pen_detector.pending());
+        assert_eq!(app.pen_detector.reply, Some(Reply::TapWaiting));
+        // Both updates may arrive before one frame is drawn.
+        tx.send(Reply::TapWaiting).unwrap();
+        tx.send(Reply::Choices { candidates: vec![caps], refused: true }).unwrap();
+        app.pen_detector.poll();
+        assert!(!app.pen_detector.pending());
+        let ctx = crate::fonts::test_context();
+        let output = ctx.run_ui(Default::default(), |ui| super::detection(&mut app, ui));
+        let texts: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t == "Tap to find my pen"), "{texts:?}");
+        assert!(texts.iter().any(|t| t.contains("Pen with 2 side buttons and an eraser")), "{texts:?}");
+        assert!(texts.iter().any(|t| t.contains("blocked pen reports")), "{texts:?}");
+        app.pen_detector.choose(0);
+        assert_eq!(app.pen_detector.reply, Some(Reply::Found(caps)));
+        assert_eq!(app.pointers.pen_reading(), None);
     }
 
     #[test]
