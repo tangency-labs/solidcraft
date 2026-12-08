@@ -1852,6 +1852,9 @@ pub fn decide(
                     .filter_map(|n| n.angle_lo)
                     .any(|angle| angle - margin > max_angle)
                 {
+                    // the witness piece's points count too, its nodes with them
+                    let points = pair.points.saturating_add(nodes.len());
+                    counts.points = counts.points.saturating_add(points);
                     return Ok(Some(Tangency::NotTangent));
                 }
                 let degree = (pair.nodes - 1) as f64;
@@ -1864,6 +1867,8 @@ pub fn decide(
                 poll(k, &mut since_poll)?;
                 let mid = pair.node(0.5 * (s0 + s1))?;
                 if mid.angle_lo.is_some_and(|angle| angle - margin > max_angle) {
+                    // the witness piece's points count too, its midpoint with them
+                    counts.points = counts.points.saturating_add(pair.points.saturating_add(1));
                     return Ok(Some(Tangency::NotTangent));
                 }
                 pair.points += 1;
@@ -4428,6 +4433,13 @@ mod tests {
                 counts.points
             );
             not_tangent += usize::from(got == Some(Tangency::NotTangent));
+            // a witness is a point evaluated: an edge decided not tangent counts at least it
+            if got == Some(Tangency::NotTangent) {
+                assert!(
+                    counts.points > 0,
+                    "{e:?}: not tangent, but no point counted"
+                );
+            }
             most = most.max(counts.points);
         }
         // the slab's square edges, the cylinder's arcs against the top and bottom, and the cusp
