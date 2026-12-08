@@ -15049,7 +15049,7 @@ mod plan_mesh_once_tests {
         let mut rng = Rng(seed);
         for i in 0..random {
             let at = Vec3::new(rng.between(-100.0, 100.0), rng.between(-100.0, 100.0), rng.between(-100.0, 100.0));
-            let scale = 10f64.powf(rng.between(-1.0, 3.0));
+            let scale = 10f64.det_powf(rng.between(-1.0, 3.0));
             let body = match i % 4 {
                 0 => {
                     kernel::box_solid(at, at + Vec3::new(scale * rng.between(0.2, 1.0), scale * rng.between(0.2, 1.0), scale * rng.between(0.2, 1.0)))
