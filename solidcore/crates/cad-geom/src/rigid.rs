@@ -1,10 +1,11 @@
 //! Rigid motions of the plane, applied exactly to every kind of profile segment, and of space.
 //!
-//! Not upstream (SolidCraft's sheet development, moved into the kernel, docs/layers.md §1).
+//! Not upstream (SolidCraft's sheet development, moved here from SolidCraft's `crates/math`).
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
-use crate::{Vec2Geom, Vec3Geom};
+use crate::det;
+use crate::vec_geom::{Vec2Geom, Vec3Geom};
 use cad_values::{Loop2, Region2, Seg2};
 use cad_values::{Vec2, Vec3};
 
@@ -18,7 +19,7 @@ const FRAME_TOL: f64 = 1e-9;
 /// as the kernel's `develop::rigid::Rigid2` is.
 ///
 /// ```compile_fail
-/// use solidcraft_math::Rigid2;
+/// use cad_geom::rigid::Rigid2;
 /// use cad_values::Vec2;
 /// let scaled = Rigid2 { cos: 2.0, sin: 0.0, shift: Vec2::ZERO };
 /// ```
@@ -39,7 +40,7 @@ impl Rigid2 {
     /// The turn by `angle` radians about the origin.
     #[must_use]
     pub fn turn(angle: f64) -> Rigid2 {
-        Rigid2 { cos: angle.cos(), sin: angle.sin(), shift: Vec2::ZERO }
+        Rigid2 { cos: det::cos(angle), sin: det::sin(angle), shift: Vec2::ZERO }
     }
 
     /// The pure shift by `by`, no turn.
@@ -93,7 +94,7 @@ impl Rigid2 {
     /// The turn this motion makes, in radians.
     #[must_use]
     pub fn angle(&self) -> f64 {
-        self.sin.atan2(self.cos)
+        det::atan2(self.sin, self.cos)
     }
 
     /// A vector turned.
@@ -216,6 +217,6 @@ impl Rigid3 {
     #[must_use]
     pub fn angle_to(&self, other: &Rigid3) -> f64 {
         let trace = self.x.dot(other.x) + self.y.dot(other.y) + self.z.dot(other.z);
-        (((trace - 1.0) / 2.0).clamp(-1.0, 1.0)).acos()
+        det::acos(((trace - 1.0) / 2.0).clamp(-1.0, 1.0))
     }
 }
