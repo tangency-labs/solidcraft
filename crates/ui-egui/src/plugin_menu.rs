@@ -3203,12 +3203,16 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
             let host = ToolHost::new(panel, header, actions, &drag_key, moved, docked);
             let mut shown = (false, ui_kit::Action::None);
             let mut open = true;
-            host.panel.window(ctx).open(&mut open).show(ctx, |ui| {
+            let card = host.panel.window(ctx).open(&mut open).show(ctx, |ui| {
                 shown = host.show(ui, None, |ui| {
                     draw(ui);
                     ui_kit::ComputeStatus { text: None, busy: false, applying: running }
                 });
             });
+            // Under the name a built-in tool's docked card goes by.
+            if let Some(card) = card {
+                crate::scenario::publish_rect("dialog:outer", card.response.rect);
+            }
             (shown.0 || !open, shown.1)
         }
         None => ToolHost::window(ctx, window_id, header, actions, draw),
