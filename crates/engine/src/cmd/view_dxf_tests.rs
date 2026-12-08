@@ -912,3 +912,224 @@ fn view_dxf_exports_the_view_as_the_section_cuts_it() {
     assert!(refused(&mut s, json!([{"origin":[0,0,-1],"normal":[0,0,1]}])).contains("cuts away every visible body"));
     assert!(refused(&mut s, json!([{"origin":[0,0,0]}])).contains("each with an origin and a normal"));
 }
+
+/// #28635: `sectioned` cuts the shown bodies side by side. The bodies it leaves, their lines, the
+/// cuts it makes and its errors are those of the loop that cut them one at a time.
+mod sectioned_side_by_side {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The loop before #28635, kept as the reference: each shown body cloned, then cut by each
+    /// plane in turn, one body after another.
+    fn one_at_a_time(
+        world: Arc<ModelState>,
+        planes: &[Plane],
+        shown: impl Fn(&ModelBody) -> bool,
+        cut: impl Fn(&ModelBody, &Plane) -> solidcraft_doc::Result<Option<ModelBody>>,
+    ) -> Result<(Arc<ModelState>, usize)> {
+        if planes.is_empty() {
+            return Ok((world, 0));
+        }
+        let mut state = ModelState::clone(&world);
+        let (mut keep, mut meshes, mut cuts, mut left) = (Vec::new(), 0, 0, 0);
+        for body in &mut state.bodies {
+            if !shown(body) || body.body.is_mesh() {
+                meshes += usize::from(shown(body));
+                keep.push(true);
+                continue;
+            }
+            cuts += 1;
+            let mut kept = Some(body.clone());
+            for plane in planes {
+                let Some(whole) = kept else { break };
+                kept = cut(&whole, plane).map_err(|e| bad(CMD, format!("the section can't cut {}: {e}", body.name)))?;
+            }
+            keep.push(kept.is_some());
+            if let Some(kept) = kept {
+                left += 1;
+                *body = kept;
+            }
+        }
+        if cuts > 0 && left == 0 && meshes == 0 {
+            return Err(bad(CMD, "the section cuts away every visible body: move or flip its planes"));
+        }
+        let mut kept = keep.into_iter();
+        state.bodies.retain(|_| kept.next().unwrap_or(true));
+        Ok((Arc::new(state), meshes))
+    }
+
+    /// `n` 10 x 30 x 10 mm blocks in a row along x, 20 mm apart, each with a 4 mm hole through it
+    /// at y = 15; block 1 hidden; and a mesh tetrahedron at x = -30..-20.
+    fn row(n: usize) -> Session {
+        static MADE: AtomicUsize = AtomicUsize::new(0);
+        let mut s = Session::default();
+        for i in 0..n {
+            let (name, x) = (format!("Block {i}"), 20. * i as f64);
+            let hole = [x + 5., 15., 0.];
+            run(&mut s, "solid.box", json!({"length":10,"width":30,"height":10,"corner":[x,0,0],"operation":"new","body_name":name}));
+            run(&mut s, "solid.cylinder", json!({"radius":2,"height":10,"base":hole,"operation":"cut","targets":[name]}));
+        }
+        if n > 1 {
+            run(&mut s, "browser.visibility", json!({"items":["Block 1"],"visible":false}));
+        }
+        let facet = |[a, b, c]: [[i32; 3]; 3]| {
+            let v: String = [a, b, c].iter().map(|[x, y, z]| format!("vertex {x} {y} {z}\n")).collect();
+            format!("facet normal 0 0 0\nouter loop\n{v}endloop\nendfacet\n")
+        };
+        let (o, x, y, z) = ([-30, 0, 0], [-20, 0, 0], [-30, 10, 0], [-30, 0, 10]);
+        let stl = format!("solid tetra\n{}{}{}{}endsolid tetra\n", facet([o, y, x]), facet([o, x, z]), facet([o, z, y]), facet([x, y, z]));
+        // The mesh body is named after its file: the same name in every session, each file in its own folder.
+        let dir = std::env::temp_dir().join(format!("solidcraft-dxf-sectioned-{}-{}", std::process::id(), MADE.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Tetra.stl");
+        std::fs::write(&path, stl).unwrap();
+        run(&mut s, "file.insert_mesh", json!({"path": path}));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(s.world_state().unwrap().bodies.iter().filter(|b| b.body.is_mesh()).count(), 1);
+        s
+    }
+
+    fn planes(s: &Session, section: Value) -> Vec<Plane> {
+        section_planes(s, &json!({ "section": section })).unwrap()
+    }
+
+    /// The lines of `world` seen from the front, hidden ones included, to the bit.
+    fn drawn(s: &Session, world: &ModelState) -> Vec<[u64; 5]> {
+        let meshes = mesh_lines::prepare(s, world, CMD, 0.01, mesh_lines::Ask::default(), |b| s.body_visible(&b.name), refused).unwrap();
+        let parts = sketch::parts(s, 0.01).unwrap();
+        let drawing = mesh_lines::drawing(&meshes, &parts, &View::from_camera(&camera(StandardView::Front))).unwrap();
+        drawing.lines.iter().map(|l| [l.a.x.to_bits(), l.a.y.to_bits(), l.b.x.to_bits(), l.b.y.to_bits(), u64::from(l.hidden)]).collect()
+    }
+
+    type Outcome = std::result::Result<(Vec<String>, usize, Vec<[u64; 5]>), String>;
+
+    /// What a sectioning gave: the bodies' names in order, the mesh bodies drawn whole and the
+    /// lines; or its error.
+    fn outcome(s: &Session, sectioned: Result<(Arc<ModelState>, usize)>) -> Outcome {
+        sectioned.map(|(world, meshes)| (world.bodies.iter().map(|b| b.name.clone()).collect(), meshes, drawn(s, &world))).map_err(|e| e.to_string())
+    }
+
+    /// [`ModelBody::section`], counting the cuts and the most that run at once; each cut is held
+    /// 20 ms, so cuts made side by side overlap.
+    #[derive(Default)]
+    struct Counted {
+        calls: AtomicUsize,
+        running: AtomicUsize,
+        most: AtomicUsize,
+    }
+
+    impl Counted {
+        fn cut(&self, body: &ModelBody, plane: &Plane) -> solidcraft_doc::Result<Option<ModelBody>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let kept = body.section(plane);
+            self.running.fetch_sub(1, Ordering::SeqCst);
+            kept
+        }
+    }
+
+    /// Both ways on two sessions built alike, so neither reuses the other's remembered cuts.
+    fn both(n: usize, section: &Value, shown: fn(&Session, &ModelBody) -> bool) -> (Outcome, Outcome, [Counted; 2]) {
+        let (a, b) = (row(n), row(n));
+        let counted = [Counted::default(), Counted::default()];
+        let (old_planes, new_planes) = (planes(&a, section.clone()), planes(&b, section.clone()));
+        let old = one_at_a_time(a.world_state().unwrap(), &old_planes, |body| shown(&a, body), |body, plane| counted[0].cut(body, plane));
+        let new = sectioned(b.world_state().unwrap(), &new_planes, |body| shown(&b, body), |body, plane| counted[1].cut(body, plane));
+        (outcome(&a, old), outcome(&b, new), counted)
+    }
+
+    fn visible(s: &Session, body: &ModelBody) -> bool {
+        s.body_visible(&body.name)
+    }
+
+    #[test]
+    fn side_by_side_cuts_leave_the_same_bodies_and_lines_with_the_same_cuts() {
+        // Past x = 50 left out (block 2 lies against it, on the kept side), then through the holes'
+        // axes, then above z = 7.
+        let section = json!([{"origin":[50,0,0],"normal":[1,0,0]},{"origin":[0,15,0],"normal":[0,-1,0]},{"origin":[0,0,7],"normal":[0,0,1]}]);
+        let (old, new, [old_cuts, new_cuts]) = both(8, &section, visible);
+        assert_eq!(old, new);
+        let (names, meshes, lines) = new.unwrap();
+        // Blocks 0 and 2 cut, block 1 hidden and whole, blocks 3 to 7 gone, the mesh drawn whole.
+        assert_eq!(names.iter().filter(|n| n.starts_with("Block")).collect::<Vec<_>>(), ["Block 0", "Block 1", "Block 2"]);
+        assert_eq!((names.len(), meshes), (4, 1));
+        assert!(!lines.is_empty());
+        // Blocks 0 and 2 by the three planes, blocks 3 to 7 by the first one only: 11 cuts either way.
+        let calls = |c: &Counted| c.calls.load(Ordering::SeqCst);
+        let most = |c: &Counted| c.most.load(Ordering::SeqCst);
+        assert_eq!((calls(&old_cuts), calls(&new_cuts)), (11, 11));
+        assert_eq!(most(&old_cuts), 1);
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        if cores > 1 {
+            assert!(most(&new_cuts) >= 2, "{} cuts at once on {cores} cores", most(&new_cuts));
+        }
+        println!(
+            "sectioned, 7 blocks to cut by 3 planes: cuts {} -> {}, most cuts at once {} -> {} ({cores} cores)",
+            calls(&old_cuts),
+            calls(&new_cuts),
+            most(&old_cuts),
+            most(&new_cuts)
+        );
+    }
+
+    #[test]
+    fn one_body_no_planes_and_everything_cut_away_match_the_loop() {
+        let through = json!([{"origin":[0,15,0],"normal":[0,-1,0]}]);
+        // One body to cut: cut on the calling thread.
+        let (old, new, _) = both(1, &through, visible);
+        assert_eq!(old, new);
+        assert_eq!(new.unwrap().0.len(), 2);
+        // Every block left out: the mesh is drawn whole, or with no mesh shown the section is refused.
+        let away = json!([{"origin":[-100,0,0],"normal":[1,0,0]}]);
+        let (old, new, _) = both(4, &away, visible);
+        assert_eq!(old, new);
+        assert_eq!(new.unwrap().0.len(), 2, "the hidden block and the mesh");
+        let (old, new, _) = both(4, &away, |s, b| !b.body.is_mesh() && s.body_visible(&b.name));
+        assert_eq!(old, new);
+        assert!(new.unwrap_err().contains("cuts away every visible body"));
+        // No planes: the world as it is.
+        let s = row(2);
+        let world = s.world_state().unwrap();
+        let (same, meshes) = sectioned(world.clone(), &[], |b| visible(&s, b), ModelBody::section).unwrap();
+        assert!(Arc::ptr_eq(&world, &same) && meshes == 0);
+    }
+
+    #[test]
+    fn the_first_failing_body_in_order_is_the_error() {
+        let through = json!([{"origin":[0,15,0],"normal":[0,-1,0]}]);
+        fn fails(b: &ModelBody, p: &Plane) -> solidcraft_doc::Result<Option<ModelBody>> {
+            if b.name == "Block 4" || b.name == "Block 6" {
+                return Err(solidcraft_doc::DocError::Invalid(format!("no cut for {}", b.name)));
+            }
+            b.section(p)
+        }
+        let (a, b) = (row(8), row(8));
+        let old = one_at_a_time(a.world_state().unwrap(), &planes(&a, through.clone()), |body| visible(&a, body), fails).unwrap_err().to_string();
+        let new = sectioned(b.world_state().unwrap(), &planes(&b, through), |body| visible(&b, body), fails).unwrap_err().to_string();
+        assert_eq!(old, new);
+        assert!(new.contains("the section can't cut Block 4: ") && new.contains("no cut for Block 4"), "{new}");
+        // Cancelled: every cut stops, on the workers too, and the first body's error is the one given.
+        struct Cancelled;
+        impl solidcraft_kernel::watch::Watch for Cancelled {
+            fn cancelled(&self) -> bool {
+                true
+            }
+            fn progress(&self, _: &'static str, _: usize, _: usize) {}
+        }
+        let (a, b) = (row(8), row(8));
+        let through = json!([{"origin":[0,15,0],"normal":[0,-1,0]}]);
+        let (old_world, new_world) = (a.world_state().unwrap(), b.world_state().unwrap());
+        let (old_planes, new_planes) = (planes(&a, through.clone()), planes(&b, through));
+        let old = solidcraft_kernel::watch::watching(Arc::new(Cancelled), || {
+            one_at_a_time(old_world, &old_planes, |body| visible(&a, body), ModelBody::section).map(|_| ())
+        });
+        let new = solidcraft_kernel::watch::watching(Arc::new(Cancelled), || {
+            sectioned(new_world, &new_planes, |body| visible(&b, body), ModelBody::section).map(|_| ())
+        });
+        let (old, new) = (old.unwrap_err().to_string(), new.unwrap_err().to_string());
+        assert_eq!(old, new);
+        assert!(new.contains("the section can't cut Block 0: ") && new.contains("cancel"), "{new}");
+    }
+}
