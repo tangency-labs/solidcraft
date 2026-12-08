@@ -11668,7 +11668,13 @@ fn cross_component_thin_extrude_recomputes_and_matches_fresh() {
                 extent: serde_json::from_value(serde_json::json!({"distance": "5"})).unwrap(),
                 operation: Operation::NewBody,
                 targets: Vec::new(),
-                thin: Some(ThinWall { curves: vec!["l".into()], thickness: "2".into(), side: ThinSide::Center, thickness2: None }),
+                thin: Some(ThinWall {
+                    curves: vec!["l".into()],
+                    thickness: "2".into(),
+                    side: ThinSide::Center,
+                    thickness2: None,
+                    whole_curves: false,
+                }),
             },
             None,
         )

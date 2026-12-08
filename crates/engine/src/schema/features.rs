@@ -282,6 +282,10 @@ pub struct ExtrudeParams {
     /// With `thin` and `side: two_sides`: the thickness outside.
     #[serde(default)]
     pub thickness2: Option<LengthExpr>,
+    /// With `thin`. Default true: the wall's offsets of one spline or ellipse on one side are one
+    /// face. False: a face per fitted piece, as thin extrudes saved before it keep.
+    #[serde(default)]
+    pub whole_curves: Option<bool>,
 }
 
 /// Revolve sketch profiles (or a planar body face) about an axis into a solid.
