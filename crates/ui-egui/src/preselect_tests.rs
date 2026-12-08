@@ -7057,6 +7057,35 @@ fn vertex_chamfer_asks_for_its_distance_before_cutting() {
 }
 
 /// #25827: a bare number typed in an inch design is inches in all three distances.
+/// #28148: a Vertex Chamfer in a component that has moved opens on the corner it cut, where
+/// the body is now, and OK keeps that corner. The corner is kept in the body's own frame; sent
+/// back as it is kept, it was read as a place in the design and another corner was cut.
+#[test]
+fn vertex_chamfer_in_a_moved_component_keeps_its_corner_through_an_edit() {
+    let mut app = app_with(json!([
+        {"command":"component.create","params":{"name":"Part","grounded":false}},
+        {"command":"solid.box","params":{"length":40,"width":30,"height":10,"body_name":"Block"}},
+        {"command":"occurrence.move","params":{"occurrence":"Part:1","translate":[40,0,0]}},
+        {"command":"solid.vertex_chamfer","params":{"vertices":[[80,30,10]],"distance":3,"name":"Corner"}}
+    ]));
+    let kept = |app: &crate::SolveApp| {
+        let feature = app.session.doc.find_feature("Corner").unwrap();
+        let solidcraft_engine::doc::FeatureKind::VertexChamfer { vertices, .. } = &feature.kind else { panic!("{:?}", feature.kind) };
+        vertices.iter().map(|p| p.0).collect::<Vec<_>>()
+    };
+    let (before, features) = (kept(&app), app.session.doc.features.len());
+    assert!(before[0].dist(Vec3::new(40.0, 30.0, 10.0)) < 1e-9, "kept in the body's frame: {before:?}");
+    let id = app.session.doc.find_feature("Corner").unwrap().id;
+    let d = crate::dialogs::for_feature(&app, id, None).unwrap();
+    let Some(Sel::Vertex { point, .. }) = d.inputs[0].items.first() else { panic!("{:?}", d.inputs[0].items) };
+    assert!(point.dist(Vec3::new(80.0, 30.0, 10.0)) < 1e-9, "shown where the body is: {point:?}");
+    for (command, params) in apply_commands(&app, &d).unwrap() {
+        app.session.execute(&command, &params).unwrap();
+    }
+    assert_eq!(app.session.doc.features.len(), features, "the edit adds no feature");
+    assert!(kept(&app)[0].dist(before[0]) < 1e-9, "the same corner: {:?}", kept(&app));
+}
+
 #[test]
 fn vertex_chamfer_distances_are_read_in_the_design_unit() {
     let mut h = crate::scenario::Harness::new();

@@ -598,7 +598,7 @@ plane vectors"). Every chat starts with it, after SolidCraft's own note about wh
 is, by the same route that note takes: the system prompt of an endpoint's requests, or the
 session an ACP agent opens. An agent that reads neither doesn't get it. A change applies from
 the next chat (**Connect** or **New chat**), not to the one running. Blank text adds nothing;
-at most 4000 characters are kept.
+at most 8000 characters are kept.
 
 They are for this chat only: an MCP client you run yourself keeps its own instruction files,
 and one text applies to every design.
