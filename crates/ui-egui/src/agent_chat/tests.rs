@@ -11333,6 +11333,7 @@ fn visible_models_switches_active_session_on_restore_and_settings_sync() {
     );
 
     // In legacy mode, late `Event::Models` listing must also reconcile a hidden active model.
+    app.agent_chat.config_pending = false;
     app.agent_chat.config_options = None;
     app.agent_chat.model = "carbon".into();
     let calls_legacy = script.calls().len();
