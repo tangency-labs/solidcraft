@@ -9,7 +9,7 @@ use std::ops::Range;
 use crate::det;
 
 /// Points round each hole's rim.
-pub const RIM: usize = 16;
+const RIM: usize = 16;
 /// The farthest apart the points along a slot's straight sides lie, mm.
 const SIDE_STEP: f64 = 5.0;
 /// How far inside the hole's edge its rim points lie, mm (at most half its radius), so an existing
@@ -18,9 +18,9 @@ const RIM_INSET: f64 = 0.05;
 /// The widest spacing of the grid over the plate, mm.
 const GRID_SPACING: f64 = 20.0;
 /// The most grid intervals along each side of the plate (16 x 16 points at most).
-pub const GRID: usize = 15;
+const GRID: usize = 15;
 /// The plate's own scan lines each way, evenly through it.
-pub const PLATE_LINES: usize = 4;
+const PLATE_LINES: usize = 4;
 
 /// A hole [`plate_samples`] asks about.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -50,12 +50,11 @@ pub struct PlateSamples {
 }
 
 /// The points and lines over the plate `[x0, y0, x1, y1]` with corner chamfers `chamfer` (0 for
-/// none) and holes of radius `radius`. Per hole its centre, [`RIM`] points
-/// round its rim (a little inside it) and, for a slot `slot` long, points along its straight
-/// sides at most 5 mm apart, as many as `cap` points in all leaves after the centres, rims and
-/// grid; then a grid at most 20 mm apart (at most [`GRID`] intervals each way) with its edges on
-/// the plate's, the chamfered corners left out; and [`PLATE_LINES`] lines each way, evenly
-/// through the plate and short of the chamfered corners.
+/// none) and holes of radius `radius`. Per hole its centre, 16 points round its rim (a little
+/// inside it) and, for a slot `slot` long, points along its straight sides at most 5 mm apart, as
+/// many as `cap` points in all leaves after the centres, rims and grid; then a grid at most 20 mm
+/// apart (at most 15 intervals each way) with its edges on the plate's, the chamfered corners left
+/// out; and 4 lines each way, evenly through the plate and short of the chamfered corners.
 #[must_use]
 pub fn plate_samples(
     plate: [f64; 4],
