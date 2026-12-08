@@ -6139,6 +6139,8 @@ name = "solidcore"
 version = "1.0.1"
 dependencies = [
  "solidcore-blend",
+ "solidcore-deform",
+ "solidcore-forms",
  "solidcore-kernel",
  "solidcore-numerics",
  "solidcore-offset",
@@ -6173,8 +6175,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcore-deform"
+version = "1.0.1"
+dependencies = [
+ "solidcore-kernel",
+]
+
+[[package]]
 name = "solidcore-failure"
 version = "0.1.0"
+
+[[package]]
+name = "solidcore-forms"
+version = "1.0.1"
+dependencies = [
+ "cad-geom",
+ "solidcore-kernel",
+]
 
 [[package]]
 name = "solidcore-kernel"
@@ -6740,6 +6757,7 @@ dependencies = [
 name = "solidcraft-gpu"
 version = "0.58.3"
 dependencies = [
+ "cad-geom",
  "image",
  "log",
  "naga",
@@ -6824,6 +6842,8 @@ version = "0.58.3"
 dependencies = [
  "cad-geom",
  "log",
+ "serde",
+ "serde_json",
  "solidcraft-kernel-api",
  "solidcraft-kernel-probe",
  "solidcraft-kernel-solidcore",
@@ -6855,6 +6875,7 @@ name = "solidcraft-kernel-services"
 version = "0.58.3"
 dependencies = [
  "cad-geom",
+ "cad-mesh",
  "cad-values",
  "solidcore-ops",
  "solidcore-record",
