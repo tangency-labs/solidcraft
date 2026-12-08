@@ -10,6 +10,7 @@ mod placed_mesh;
 mod placement_reuse;
 
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
@@ -3225,6 +3226,8 @@ pub struct Model {
     placement_local: bool,
     /// A failed sketch shown while it is edited ([`Model::hold_failed_sketch`]).
     held: Option<HeldSketch>,
+    /// The design's weld beads laid on the final state ([`Model::lay_weld_beads`]).
+    beads: crate::weld_beads::Beads,
     /// The [`placement_digest`] each [`pose_only`] feature was last evaluated at, by feature id.
     /// Their fingerprints leave it out, so a pose change doesn't reach the features after them.
     poses: std::collections::HashMap<u64, u64>,
@@ -8475,13 +8478,31 @@ impl Model {
         self.import_digests.heal_digest(id)
     }
 
-    /// The final model state.
+    /// The final model state, with the design's weld beads ([`Model::lay_weld_beads`]).
     pub fn state(&self) -> Arc<ModelState> {
+        let base = self.state_without_beads();
+        self.beads.shown_on(&base).unwrap_or(base)
+    }
+
+    /// The final model state without the weld beads: what the welds are built on.
+    pub(crate) fn state_without_beads(&self) -> Arc<ModelState> {
         let last = self.evaluated_state();
         match &self.held {
             Some(held) if Arc::ptr_eq(&held.base, &last) => held.shown.clone(),
             _ => last,
         }
+    }
+
+    /// Lays the beads of `doc`'s welds on the final state ([`crate::weld_beads`]): each weld built
+    /// where its picks' names find its parts. [`Model::evaluate`] does it; call it again when only
+    /// the welds changed and the timeline was not evaluated. A weld whose settings and parts did
+    /// not change is not built again.
+    pub fn lay_weld_beads(&mut self, doc: &Document) {
+        if self.shown_only {
+            return;
+        }
+        let base = self.state_without_beads();
+        self.beads.lay(doc, &base);
     }
 
     /// The state after the last feature evaluated, without a failed sketch held for its editor.
@@ -8916,6 +8937,7 @@ impl Model {
     pub fn evaluate(&mut self, doc: &Document) {
         let rigor = kernel::rigor::for_design(doc.certify_geometry);
         kernel::with_rigor(rigor, || self.evaluate_at(doc, rigor));
+        self.lay_weld_beads(doc);
     }
 
     /// [`Model::evaluate`] at `rigor`, which the calling thread's kernel work already runs at.
@@ -19894,7 +19916,7 @@ fn rotate(groups: &[Vec<kernel::PathSeg>], k: usize) -> Vec<kernel::PathSeg> {
 /// The point of the record curve `c` on `[t0, t1]` nearest `p`, and the parameter there: the
 /// curve sampled and the nearest sample's piece narrowed.
 fn closest_on_curve(c: &solidcraft_kernel::api::record::brep::Curve, [t0, t1]: [f64; 2], p: Vec3) -> Option<(f64, Vec3)> {
-    let eval = solidcraft_kernel::services::brep::eval::CurveEval::new(c).ok()?;
+    let eval = solidcraft_kernel::record_eval().curve(c).ok()?;
     /// Samples along the curve to find the nearest piece.
     const SAMPLES: usize = 64;
     let step = (t1 - t0) / SAMPLES as f64;

@@ -25,6 +25,7 @@ pub mod agent_cursor;
 pub mod agent_label;
 pub mod ai_connect;
 pub use solidcraft_ui_kit::app_bar;
+pub(crate) mod assemble_snap;
 #[cfg(feature = "bench-support")]
 #[doc(hidden)]
 pub mod bench_support;
@@ -206,6 +207,7 @@ pub(crate) mod model_notes;
 pub(crate) mod model_weld_symbols;
 pub(crate) mod motion;
 pub mod occurrence_drag;
+pub mod occurrence_rotate;
 #[cfg(test)]
 mod pattern_arrow_tests;
 #[cfg(test)]
@@ -324,6 +326,7 @@ mod pattern_skip;
 pub mod pen_buttons;
 pub mod pen_detection;
 pub mod pen_offer;
+pub(crate) mod pen_wheel;
 pub mod pencil;
 pub mod personal_sheet_rules;
 pub(crate) mod pick_index;
@@ -5807,9 +5810,11 @@ impl SolveApp {
         self.pen_line_input(&taps);
     }
 
-    /// A lost stroke is discarded before painting: its owning tile may be hidden.
+    /// A lost stroke is discarded before painting: its owning tile may be hidden. It cancels
+    /// whichever path owns it, the one-segment line or the draw-on-a-face stroke.
     fn pen_line_input(&mut self, taps: &pencil::PlatformTaps) {
         if taps.lost {
+            pencil::cancel_sketch_stroke(self);
             self.viewport.pen_line_press = None;
             self.held_pen_line_press = None;
         }

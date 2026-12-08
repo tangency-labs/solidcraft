@@ -2084,6 +2084,11 @@ fn dips(wedges: &[f64], closed: bool) -> Vec<usize> {
 /// cylinders, cones, spheres and tori about it. Each margin [`ball_is_regular`] judges is then
 /// the same at every section, so no section between its stations is lower.
 ///
+/// An edge whose curve is another kind (a B-spline) between a plane and a cylinder or cone
+/// square to it is an arc of a circle about the cone's axis all the same: the plane meets that
+/// surface of revolution only in circles about its axis, and the edge lies on both. It turns
+/// about that axis like a circular edge ([`circle_axis_of_faces`]).
+///
 /// # Errors
 /// Those of the solver's surfaces.
 fn section_moves_rigidly(solver: &SolverObject, curve: &Curve) -> Result<bool> {
@@ -2105,7 +2110,10 @@ fn section_moves_rigidly(solver: &SolverObject, curve: &Curve) -> Result<bool> {
         CurveKind::Ellipse(e) if e.radius_x == e.radius_y => {
             (e.position.origin(), e.position.z_axis(), true)
         }
-        _ => return Ok(false),
+        _ => match circle_axis_of_faces(solver)? {
+            Some((centre, axis)) => (centre, axis, true),
+            None => return Ok(false),
+        },
     };
     let Ok(dir) = dir.unitize() else {
         return Ok(false);
@@ -2145,6 +2153,30 @@ fn section_moves_rigidly(solver: &SolverObject, curve: &Curve) -> Result<bool> {
         }
     }
     Ok(true)
+}
+
+/// The axis of the circles a plane meets a cylinder or cone square to it in: the cone's axis
+/// (a point on it and its direction), for a solver whose two faces are such a plane and cone
+/// (either way round); `None` for any other pair. [`section_moves_rigidly`] then checks that a
+/// turn about that axis carries both faces onto themselves, as for a circular edge.
+///
+/// # Errors
+/// Those of the solver's surfaces.
+fn circle_axis_of_faces(solver: &SolverObject) -> Result<Option<(Point3, Vec3)>> {
+    let base = solver.base();
+    let (Some(a), Some(b)) = (base.surface(0)?, base.surface(1)?) else {
+        return Ok(None);
+    };
+    let ((SurfaceKind::Plane(_), SurfaceKind::Cone(cone))
+    | (SurfaceKind::Cone(cone), SurfaceKind::Plane(_))) = (
+        a.surface.base_surface().kind(),
+        b.surface.base_surface().kind(),
+    )
+    else {
+        return Ok(None);
+    };
+    let frame = cone.canonical().origin;
+    Ok(Some((frame.origin(), frame.z_axis())))
 }
 
 #[cfg(test)]

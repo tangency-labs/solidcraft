@@ -1018,3 +1018,32 @@ fn escape_cancels_a_pen_stroke_until_the_tip_lifts() {
     assert!(h.app.tool.as_ref().unwrap().pts.is_empty(), "the lift does not restart the chain");
     assert!(h.app.viewport.pen_line_stroke.is_none());
 }
+
+#[test]
+fn a_pen_stroke_with_the_line_tool_belongs_to_the_one_segment_path() {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+    use egui::{Event, PointerButton, Pos2};
+    let mut h = harness("sketch.line");
+    let screen = |h: &mut Harness, at| {
+        let p = h.call("ui.at", json!({"sketch":at}))["result"].clone();
+        Pos2::new(p[0].as_f64().unwrap() as f32, p[1].as_f64().unwrap() as f32)
+    };
+    let (a, b) = (screen(&mut h, [-20.0, -10.0]), screen(&mut h, [20.0, 10.0]));
+    for (phase, pos) in [(Phase::Down, a), (Phase::Move, b)] {
+        let mut sample = PointerEvent::new(Source::Pen, 7, phase, pos, 0.0);
+        sample.buttons = 1;
+        sample.button = (phase == Phase::Down).then_some(0);
+        let mut events = vec![Event::PointerMoved(pos)];
+        if phase == Phase::Down {
+            events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Default::default() });
+        }
+        h.frame_with_input(events, PointerFrame { events: vec![sample], ..Default::default() });
+        assert!(h.app.viewport.pen_line_stroke.is_some(), "the one-segment path owns the stroke from pen-down");
+        assert!(h.app.viewport.pen_sketch_stroke.is_none(), "drawing on a face never claims a Line tool stroke");
+    }
+    h.frame_with_input(vec![Event::WindowFocused(false), Event::PointerGone], PointerFrame { lost: true, ..Default::default() });
+    h.settle();
+    assert!(h.app.viewport.pen_line_stroke.is_none(), "a lost stroke cancels the one-segment path");
+    assert!(h.app.tool.as_ref().unwrap().pts.is_empty());
+    assert_eq!(curves(&h), 0);
+}
