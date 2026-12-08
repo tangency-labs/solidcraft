@@ -349,7 +349,15 @@ fn normalized_evaluate_uv(
     t: f64,
 ) -> Result<Point3> {
     Ok(match b {
-        QueryTopology::Mutable(b) => eu3::normalized_evaluate(k, b, eu, t, true, false, true)?,
+        // an existing trim is read: `normalized_evaluate` writes only to make a missing one
+        QueryTopology::Mutable(b)
+            if matches!(eu3::existing_uv_trim_curve(b, eu, true), Ok(Some(_))) =>
+        {
+            eu3::normalized_evaluate_existing_uv(k, b, eu, t, false)?
+        }
+        QueryTopology::Mutable(b) => {
+            eu3::normalized_evaluate(k, b.edit()?, eu, t, true, false, true)?
+        }
         QueryTopology::Prepared(b) | QueryTopology::Requested(b, _) => {
             eu3::normalized_evaluate_existing_uv(k, b, eu, t, false)?
         }
@@ -368,9 +376,11 @@ fn fetch_uv_trim_curve(
     eu: EdgeuseId,
 ) -> Result<(std::result::Result<(), SolidError>, Option<Curve>)> {
     let fetch = match b {
-        QueryTopology::Mutable(b) => {
-            eu3::get_or_create_uv_trim_curve(k, b, eu, false, false, true)?
-        }
+        // an existing trim is read: the fetch writes only to make a missing one
+        QueryTopology::Mutable(b) => match eu3::existing_uv_trim_curve(b, eu, false) {
+            Ok(Some(fetch)) => fetch,
+            _ => eu3::get_or_create_uv_trim_curve(k, b.edit()?, eu, false, false, true)?,
+        },
         QueryTopology::Prepared(b) | QueryTopology::Requested(b, _) => {
             eu3::existing_uv_trim_curve(b, eu, false)?
                 .ok_or(SolidError::PreparationRequired { operation: OP })?
@@ -383,7 +393,7 @@ fn fetch_uv_trim_curve(
 /// `SER(pEU->GetOrCreateUVTrimCurve(rpUVCurve))`: the UV trim curve; a failing status
 /// returns, and a missing curve is the null dereference that follows upstream.
 fn get_or_create_uv_trim_curve(k: &Kernel, b: &mut Brep, eu: EdgeuseId) -> Result<Curve> {
-    uv_trim_curve_in(k, &mut QueryTopology::Mutable(b), eu)
+    uv_trim_curve_in(k, &mut QueryTopology::Mutable(b.into()), eu)
 }
 
 /// [`get_or_create_uv_trim_curve`] through `b`: read only ([`QueryTopology::Prepared`]),
@@ -822,7 +832,7 @@ pub fn create_oriented_trim_boundary(
 ) -> Result<OrientedTrimBoundary> {
     oriented_trim_boundary_in(
         k,
-        &mut QueryTopology::Mutable(b),
+        &mut QueryTopology::Mutable(b.into()),
         f,
         parameter_space,
         fill_singularities,
@@ -862,7 +872,7 @@ pub(crate) fn oriented_trim_boundary_in(
     // Create trimCurves for all Face->Edgeuses
     if !have_trimming_curves {
         match b {
-            QueryTopology::Mutable(b) => create_uv_trim_curves(k, b, f)?,
+            QueryTopology::Mutable(b) => create_uv_trim_curves(k, b.edit()?, f)?,
             QueryTopology::Prepared(_) | QueryTopology::Requested(..) => {
                 return Err(SolidError::PreparationRequired { operation: OP });
             }
@@ -3588,6 +3598,15 @@ fn split_at_seam_merges<O: LoopObject>(
     closes: (bool, bool),
 ) -> Result<SeamSplit> {
     use SurfParamType as Sp;
+    if vertex_only_closed_surface {
+        // Every loop on `f` is a vertex loop, so seam insertion replaces the entire
+        // boundary with the surface's natural outer boundary. Refresh the cached UV
+        // domain before merging so lazy seam-trim creation during `merge_intervals`
+        // and after `remove_uv_trim_curves` never clamps against a stale or shifted
+        // domain.
+        let domain = surface_deref(b, f)?.natural_uv_domain_with_nurb(k)?;
+        fp2::set_uv_domain(b, f, &domain)?;
+    }
     let mut out = SeamSplit::default();
     let mut this_new = SeamSplit::default();
     if merge_u {
@@ -4827,6 +4846,78 @@ mod seam_completion_fault_tests {
         );
         for e in b.edge_list().to_vec() {
             assert!(crate::topology::edge::is_manifold(&b, e).unwrap());
+        }
+    }
+
+    /// #28425: when all internal seams of a doubly-periodic face with a shifted imported UV
+    /// domain are replaced (leaving an oblique vertex on the V seam so V splits into two
+    /// sub-intervals), seam completion refreshes `face.uv_domain` before rebuilding trims so
+    /// every seam edge gets opposite seam sides rather than duplicating one side.
+    #[test]
+    fn complete_imported_face_seams_with_shifted_uv_domain_assigns_opposite_seam_sides() {
+        let mut k = Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_torus(&mut k, Point3::ZERO, 10.0, 3.0)
+            .unwrap();
+        let face = b.face_list()[0];
+        let surface = surface_deref(&b, face).unwrap().clone();
+        let natural = surface.natural_uv_domain_with_nurb(&k).unwrap();
+        let u_period = natural.u_interval().length();
+        // Move the torus's single seam vertex to u = 0.5 (45° on the outer equator) and shift
+        // the cached face UV domain to [0.5, 4.5] x [0, 4], reproducing an imported face with
+        // an oblique meridian seam.
+        let v = b.vertex_list()[0];
+        let oblique_pt = surface
+            .evaluate_point(&k, Point2::new(natural.u_min() + 0.5, natural.v_min()))
+            .unwrap();
+        b.vertex_mut(v).unwrap().point = oblique_pt;
+        let shifted = Extent2d::from_bounds(
+            natural.u_min() + 0.5,
+            natural.v_min(),
+            natural.u_max() + 0.5,
+            natural.v_max(),
+        );
+        fp2::set_uv_domain(&mut b, face, &shifted).unwrap();
+
+        FAULTS.set(SeamFaults {
+            force_redundant: true,
+            first_inserts_nothing: false,
+            retained_cancelled: false,
+        });
+        let r = complete_imported_face_seams(&mut k, &mut b, face);
+        FAULTS.set(SeamFaults::default());
+        assert_eq!(r.unwrap(), Some(vec![face]));
+        assert!(fp2::uv_domain(&b, face).unwrap().are_equal(&natural, 1e-6));
+
+        // Every upward seam edge pair on `face` must lie on opposite sides of the seam.
+        let eus = crate::topology::face::p4::upward_edgeuses(&b, face, false, None).unwrap();
+        assert_eq!(
+            eus.len(),
+            6,
+            "expected 1 U seam + 2 V seam segments (6 uses)"
+        );
+        for e in b.edge_list().to_vec() {
+            let pair: Vec<EdgeuseId> = eus
+                .iter()
+                .copied()
+                .filter(|&eu| eu1::edge(&b, eu).unwrap() == Some(e))
+                .collect();
+            assert_eq!(
+                pair.len(),
+                2,
+                "edge {e:?} should have 2 upward uses on face"
+            );
+            let mut mid_uv = |eu: EdgeuseId| {
+                let trim = get_or_create_uv_trim_curve(&k, &mut b, eu).unwrap();
+                let ivl = trim.natural_interval();
+                trim.evaluate_point(&k, ivl.evaluate(0.5)).unwrap()
+            };
+            let p0 = mid_uv(pair[0]);
+            let p1 = mid_uv(pair[1]);
+            let sep = (p0.x - p1.x).abs().max((p0.y - p1.y).abs());
+            assert!(
+                (sep - u_period).abs() < 1e-6,
+                "seam edge {e:?} uses lie on the same side: {p0:?} vs {p1:?}"
+            );
         }
     }
 }
