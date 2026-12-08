@@ -10530,14 +10530,15 @@ fn a_plate_s_twelve_edges_at_half_its_thickness_are_a_full_round() {
 /// its thickness, is a full round too. Rounding all edges of a convex solid at one radius r is
 /// its opening (shrink by r, then swell by r), whatever its corners' angles, so the solid is the
 /// outline shrunk by r at the mid-plane and swelled by r. By Steiner's formula for a convex
-/// polygon of area A and perimeter P shrunk by r, with exterior angles e_i, the shrunk polygon
-/// has area A - P r + r^2 S and perimeter P - 2 r S, where S is the sum of tan(e_i / 2); the
+/// polygon of area A and perimeter P shrunk by r, with exterior angles `e_i`, the shrunk polygon
+/// has area A - P r + r^2 S and perimeter P - 2 r S, where S is the sum of `tan(e_i / 2)`; the
 /// solid's volume and area then follow as for the rectangle above. The cases: the issue's plate
 /// 100 x 100 x 20 with its upright corners chamfered 32 (135 degree corners), a triangle (60),
 /// a regular hexagon (120), an irregular pentagon, a square with one corner chamfered (90 and
 /// 135 together) and a parallelogram (about 72 and 108), each in both orders of the edges.
 #[test]
 fn a_plate_with_corners_that_are_not_square_at_half_its_thickness_is_a_full_round() {
+    type Plate = (&'static str, Vec<(f64, f64)>, f64);
     solidcore_ops::session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
     let hexagon: Vec<(f64, f64)> = (0..6)
         .map(|i| {
@@ -10546,7 +10547,7 @@ fn a_plate_with_corners_that_are_not_square_at_half_its_thickness_is_a_full_roun
         })
         .collect();
     // (name, the outline counter-clockwise, the thickness); the radius is half the thickness
-    let plates: Vec<(&str, Vec<(f64, f64)>, f64)> = vec![
+    let plates: Vec<Plate> = vec![
         (
             "chamfered square (the issue)",
             vec![
