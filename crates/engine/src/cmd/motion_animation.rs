@@ -124,9 +124,11 @@ impl Session {
                 visit(index, &staging)?;
             }
         }
-        Ok(stop.map(|(index, by_loop, by_contact)| serde_json::json!({
-            "frame": index, "stopped_by_loop": by_loop, "stopped_by_contact": by_contact,
-        })))
+        Ok(stop.map(|(index, by_loop, by_contact)| {
+            serde_json::json!({
+                "frame": index, "stopped_by_loop": by_loop, "stopped_by_contact": by_contact,
+            })
+        }))
     }
 }
 
@@ -624,13 +626,7 @@ fn unpremultiply_rgba(rgba: &mut [u8]) {
     }
 }
 
-fn advance_frame(
-    t: &mut Session,
-    motion: &mut Motion,
-    k: usize,
-    n: usize,
-    stop: &mut Option<MotionStop>,
-) -> Result<()> {
+fn advance_frame(t: &mut Session, motion: &mut Motion, k: usize, n: usize, stop: &mut Option<MotionStop>) -> Result<()> {
     // Moves only shown (an exploded view, the pose an open Motion Study dialog shows) start cleared
     // before k = 0 so joints solve from assembled placements.
     match motion {
