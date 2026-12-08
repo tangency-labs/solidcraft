@@ -5922,6 +5922,9 @@ pub(crate) fn fillet_plain_error(error: &str, setback_in_field: bool) -> Option<
     // The kernel tried smaller radii down to its least and none built: no radius is the cause, so
     // a smaller one, or Largest radius, is no advice (the full refusal stays under Copy details).
     let none_fits = too_large && (error.contains("no smaller radius builds either") || error.contains("sizes tried builds"));
+    // The kernel says no size builds at all (a convex and a concave round meeting at a vertex,
+    // #10876; a face narrowing to a point): another radius is no advice either (#28674).
+    let any_size = error.contains("at any size") || error.contains("of any size fits");
     let fit_mm = solidcraft_engine::kernel::named_blend_fit(error).and_then(solidcraft_engine::kernel::BlendFit::length_mm);
     let corner = error.contains("setback") || error.contains("G2 corner") || error.contains("corner patch");
     let kernel = error.contains("SMLib")
@@ -5929,7 +5932,7 @@ pub(crate) fn fillet_plain_error(error: &str, setback_in_field: bool) -> Option<
         || error.contains("not supported yet")
         || error.contains("kernel internal error")
         || error.contains("the rounds would leave openings");
-    if none_fits {
+    if none_fits || (any_size && kernel) {
         Some(FilletRefusal::Plain(tr!("ui.fillet_error_no_radius").to_string()))
     } else if too_large {
         match fit_mm {
