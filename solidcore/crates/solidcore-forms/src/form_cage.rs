@@ -1,9 +1,9 @@
 //! Control-cage coordinates and topology for subdivision primitive families.
 //! All sampling counts are bounded before constructing coordinates or faces.
 
-use crate::geom::affine_fit;
-use crate::math::det;
-use crate::{Result, SolidError, Vec3};
+use solidcore_kernel::geom::affine_fit;
+use solidcore_kernel::math::det;
+use solidcore_kernel::{Result, SolidError, Vec3};
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 
@@ -436,7 +436,7 @@ fn pipe(
         };
         // Projection loses the transported direction when u meets the next
         // tangent; the existing minimal rotation stays continuous there.
-        u = crate::geom::form_pipe::sweep::transport(u, previous, tangent)?;
+        u = crate::form_pipe::sweep::transport(u, previous, tangent)?;
         previous = tangent;
         frames.push((u, tangent.cross(u)));
     }
@@ -705,7 +705,7 @@ mod tests {
 
     #[test]
     fn pipe_transport_keeps_the_planar_limit_proper_without_changing_its_initial_seed() {
-        use crate::geom::form_pipe::sweep::transport;
+        use crate::form_pipe::sweep::transport;
         assert_eq!(perpendicular(Vec3::Z).unwrap(), Vec3::Y);
         assert_eq!(perpendicular(Vec3::Y).unwrap(), -Vec3::Z);
         assert_eq!(perpendicular(-Vec3::Z).unwrap(), -Vec3::Y);
