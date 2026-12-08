@@ -5449,8 +5449,8 @@ fn a_notch_passing_within_a_tolerance_outside_a_balls_seam_corner_cuts_it() {
         // moving it 1.8e-7 off the corner. A crossing 1.0018 tolerances away is on the
         // tolerance's edge, where rounding decides; det's maths now keeps both points where
         // they are.)
-        let want: [usize; 3] = if d < 2e-5 { [4, 8, 6] } else { [4, 9, 7] };
-        assert_eq!(res.counts().unwrap(), want, "d {d}");
+        let counts: [usize; 3] = if d < 2e-5 { [4, 8, 6] } else { [4, 9, 7] };
+        assert_eq!(res.counts().unwrap(), counts, "d {d}");
         // the seam meridian: radius 2 about the origin in the xz plane, on +x
         let (gap, tol) = seam_vertex_gap(&res, [edge, 0.0, cap], |[x, y, z]| {
             det::hypot(y, det::hypot(x, z) - big)
