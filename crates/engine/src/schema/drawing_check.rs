@@ -27,7 +27,7 @@ pub enum FindingKind {
     Unmeasurable,
     /// One whose reference is on a suppressed feature.
     Suppressed,
-    /// A dimension, centre annotation or view that can't be worked out.
+    /// A dimension, centre annotation or view that can't be worked out, or a table the sheet doesn't draw.
     Failed,
     /// A dimension whose text hides its value, or a title block cell whose typed text hides one.
     Overridden,
@@ -191,7 +191,3 @@ pub struct CheckResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "drawing_check_tests.rs"]
-mod tests;

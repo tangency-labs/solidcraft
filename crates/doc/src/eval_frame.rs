@@ -25,6 +25,9 @@ use crate::{DocError, Document, Feature, FeatureId, FeatureKind, ProfileSel, Res
 mod earlier;
 #[path = "frame_paths.rs"]
 mod paths;
+#[cfg(test)]
+#[path = "eval_frame_stock_tests.rs"]
+mod stock_tests;
 #[path = "eval_frame_trim.rs"]
 mod trimming;
 
@@ -2601,6 +2604,8 @@ fn untrimmed_member_sections(
 /// The frame `f` (one group, not laid along paths) laid out, and the untrimmed section of any of
 /// its lines from that one layout.
 fn laid_sections(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState) -> Result<impl Fn(&str) -> Result<MemberSection>> {
+    #[cfg(test)]
+    SECTION_LAYOUTS.set(SECTION_LAYOUTS.get() + 1);
     let FeatureKind::FrameMember { corner, corners, gap, .. } = &f.kind else {
         return Err(DocError::Invalid("not a frame member feature".into()));
     };
@@ -3374,11 +3379,38 @@ fn round_record(
     path: &[solidcraft_feature_frames::frame_data::PieceData],
     straight_frame: Option<(Plane, f64)>,
 ) -> Result<Option<crate::frame_cope::RoundMember>> {
+    let Some(tube) = round_tube(vals, profile)? else { return Ok(None) };
+    tube_record(tube, at, turn, path, straight_frame)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The frames [`laid_sections`] has laid out on this thread.
+    pub(crate) static SECTION_LAYOUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The member profiles [`round_tube`] has resolved on this thread.
+    pub(crate) static TUBE_RESOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The diameter and wall of `profile` when it is a library round tube; none for any other profile.
+fn round_tube(vals: &BTreeMap<String, Value>, profile: &MemberProfile) -> Result<Option<(f64, f64)>> {
+    let MemberProfile::Library { profile } = profile else { return Ok(None) };
+    #[cfg(test)]
+    TUBE_RESOLVES.set(TUBE_RESOLVES.get() + 1);
+    let frame::Profile::RoundTube { diameter, wall } = profile.resolve(|_, e, kind| val(vals, e, kind))? else { return Ok(None) };
+    Ok(Some((diameter, wall)))
+}
+
+/// [`round_record`] of a round tube of `(diameter, wall)` ([`round_tube`]).
+fn tube_record(
+    (diameter, wall): (f64, f64),
+    at: Vec2,
+    turn: f64,
+    path: &[solidcraft_feature_frames::frame_data::PieceData],
+    straight_frame: Option<(Plane, f64)>,
+) -> Result<Option<crate::frame_cope::RoundMember>> {
     use crate::frame_cope::{Bounds, RoundMember, Terminal};
     use solidcraft_feature_frames::frame_data::Segment;
     use solidcraft_feature_frames::tube_cope_route as tube_cope;
-    let MemberProfile::Library { profile } = profile else { return Ok(None) };
-    let frame::Profile::RoundTube { diameter, wall } = profile.resolve(|_, e, kind| val(vals, e, kind))? else { return Ok(None) };
     // An off-centre circular profile sweeps about a different centreline at a bend.
     // Straight stock uses the actual extrusion frame, including its centre-pivot translation.
     if straight_frame.is_none() && (at.x.abs() > 1e-9 || at.y.abs() > 1e-9) {
@@ -3483,30 +3515,46 @@ fn certify_stock(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st
         st.bodies.iter().enumerate().skip(emitted_from).filter(|(_, b)| b.feature == f.id).map(|(i, b)| (i, b.name.clone())).collect();
     let names: Vec<_> = produced.iter().map(|(_, name)| name.as_str()).collect();
     let Ok(ids) = members_of_bodies(doc, st, f, &names) else { return };
-    let path_records = if path_route {
+    let records: Vec<Option<crate::frame_cope::RoundMember>> = if path_route {
         let Ok(records) = paths::cope_records(doc, vals, f, st) else { return };
-        records
+        ids.into_iter().map(|id| id.and_then(|id| records.get(&id).cloned())).collect()
     } else {
-        BTreeMap::new()
+        stock_records(doc, vals, f, st, profile, &ids)
     };
-    let records: Vec<_> = produced
-        .iter()
-        .zip(ids)
-        .map(|((index, _), id)| {
-            let record = id.and_then(|id| {
-                if path_route {
-                    return path_records.get(&id).cloned();
-                }
-                let (plane, length, _, _) = member_section(doc, vals, f, st, &id).ok()?;
-                let piece = solidcraft_feature_frames::frames_route::stock_line(plane.origin, plane.offset(length).origin).ok()?;
-                round_record(vals, profile, Vec2::ZERO, 0.0, &[piece], Some((plane, length))).ok().flatten()
-            });
-            (*index, record)
-        })
-        .collect();
-    for (index, record) in records {
-        if let (Some(body), Some(record)) = (st.bodies.get_mut(index), record) {
+    for ((index, _), record) in produced.iter().zip(records) {
+        if let (Some(body), Some(record)) = (st.bodies.get_mut(*index), record) {
             body.certify_round_member(record);
         }
     }
+}
+
+/// The stock record of the straight member on each of `ids` (one each, in order; none where a body
+/// has no member, its member cannot be laid out, or the profile is no round tube), as its body was
+/// made ([`member_section`]). The profile is resolved once, and the frame laid out once (per group)
+/// for all the members rather than once for each.
+fn stock_records(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    f: &Feature,
+    st: &ModelState,
+    profile: &MemberProfile,
+    ids: &[Option<String>],
+) -> Vec<Option<crate::frame_cope::RoundMember>> {
+    let lines: Vec<&str> = ids.iter().flatten().map(String::as_str).collect();
+    if lines.is_empty() {
+        return vec![None; ids.len()];
+    }
+    // No other profile has a record, whatever its members' sections.
+    let Ok(Some(tube)) = round_tube(vals, profile) else { return vec![None; ids.len()] };
+    // One answer per line asked, in order: each member takes its own.
+    let mut sections = untrimmed_member_sections(doc, vals, f, st, &lines).into_iter();
+    ids.iter()
+        .map(|id| {
+            let id = id.as_deref()?;
+            let original = sections.next()?.ok()?;
+            let (plane, length, _, _) = trimming::section(doc, vals, f, st, id, original).ok()?;
+            let piece = solidcraft_feature_frames::frames_route::stock_line(plane.origin, plane.offset(length).origin).ok()?;
+            tube_record(tube, Vec2::ZERO, 0.0, &[piece], Some((plane, length))).ok().flatten()
+        })
+        .collect()
 }
