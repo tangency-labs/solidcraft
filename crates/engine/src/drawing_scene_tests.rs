@@ -2694,9 +2694,14 @@ fn a_view_past_the_sheets_records_leaves_out_only_itself() {
         let (scene, states, ..) = assemble_for_test(&record, Projection::Third, &labels(&record), &[], &[], views).unwrap().finish().unwrap();
         let statuses: Vec<&'static str> = states.iter().map(|v| v.status.name()).collect();
         assert_eq!(statuses, ["drawn", "failed", "drawn"]);
+        // Each view's own count, the refused one's too.
+        assert_eq!(states.iter().map(|v| v.records).collect::<Vec<_>>(), [Some(left - 20), Some(32), Some(20)]);
         let records = scene.groups.iter().map(Group::records).sum::<usize>() + fonts(&scene);
         assert_eq!((scene.groups.len(), records), (empty.groups.len() + 2, MAX_RECORDS));
         assert!(matches!(&states[1].status, Status::Failed(why) if why.contains("put it on another sheet")), "{:?}", states[1]);
+        // It says what the view needs and what the sheet holds, so it reads as the sheet being full.
+        let said = format!("its lines need 32 records and the sheet already holds {} of a paper scene's {MAX_RECORDS}:", MAX_RECORDS - 20);
+        assert!(matches!(&states[1].status, Status::Failed(why) if why.starts_with(&said)), "{:?}", states[1]);
     }
 }
 
