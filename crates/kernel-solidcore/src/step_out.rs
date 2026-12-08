@@ -7,6 +7,9 @@ use solidcore_step::write::product::{self, Colour, ExportError};
 use crate::body::{Body, colour_name};
 use crate::{KernelError, Result};
 
+mod pmi;
+pub use pmi::{PmiDatum, PmiDatumRef, PmiFace, PmiMaterial, PmiTolerance, PmiToleranceKind, PmiZone, StepPmi};
+
 /// A named, optionally coloured body to export (coordinates in its part's frame, mm).
 pub struct ExportBody<'a> {
     pub name: String,
@@ -124,6 +127,21 @@ pub fn step_export_bodies_with_face_names(
         product::bodies_with_face_names(bodies.iter().map(export_body).collect(), &product_header(header), face_name).map_err(kernel_error)?;
     let face_ids = written.face_ids.into_iter().next().ok_or_else(|| KernelError::Failed("STEP export omitted its product face map".into()))?;
     Ok(StepExport { text: written.text, face_ids })
+}
+
+/// [`step_export_bodies_with_face_names`] with AP242 semantic PMI (datums and geometric
+/// tolerances) on the faces written, addressed by body and source record index. Refused, with
+/// nothing written, when a PMI record cannot be written as given ([`pmi::write_pmi`]).
+pub fn step_export_bodies_with_pmi(
+    bodies: &[ExportBody],
+    header: &StepHeader,
+    face_name: impl Fn(usize, usize) -> String,
+    pmi: &StepPmi,
+) -> Result<StepExport> {
+    let written = step_export_bodies_with_face_names(bodies, header, face_name)?;
+    let _span = solidcraft_profile::span("kernel", "step_export_pmi");
+    let text = pmi::write_pmi(&written.text, &written.face_ids, pmi)?;
+    Ok(StepExport { text, face_ids: written.face_ids })
 }
 
 #[cfg(test)]
@@ -383,6 +401,207 @@ mod tests {
             assert_eq!(imp.bodies[0].body.face_count(), body.face_count(), "{label}");
             let vol = crate::measure(&imp.bodies[0].body).unwrap().volume;
             assert!((vol - expected).abs() < 1e-3, "{label}: got volume {vol}, expected {expected}");
+        }
+    }
+
+    /// The box's record face on `axis` at its low or high end.
+    fn box_face(body: &Body, axis: u8, high: bool) -> usize {
+        let sources = body.face_sources().unwrap();
+        sources.iter().position(|s| matches!(s.as_ref(), Some(crate::FaceSource::Box { axis: a, high: h, .. }) if *a == axis && *h == high)).unwrap()
+    }
+
+    /// The PMI the round-trip test and the sample file write on a 40 × 30 × 10 block: datum A on
+    /// the bottom, datum B on the left end; flatness on A, perpendicularity of the right end to A,
+    /// Ø position Ⓜ of the top to A and B Ⓜ, and circular runout of the front to A.
+    fn sample_pmi(body: &Body) -> StepPmi {
+        let face = |axis, high| PmiFace { body: 0, face: box_face(body, axis, high) };
+        let to = |label: &str, material| PmiDatumRef { label: label.into(), material };
+        let tolerance = |kind, name: &str, value_mm, zone, material, datums, faces| PmiTolerance {
+            kind,
+            name: name.into(),
+            value_mm,
+            zone,
+            material,
+            datums,
+            faces,
+        };
+        StepPmi {
+            datums: vec![PmiDatum { label: "A".into(), faces: vec![face(2, false)] }, PmiDatum { label: "B".into(), faces: vec![face(0, false)] }],
+            tolerances: vec![
+                tolerance(PmiToleranceKind::Flatness, "F1", 0.05, PmiZone::Width, None, vec![], vec![face(2, false)]),
+                tolerance(PmiToleranceKind::Perpendicularity, "F2", 0.1, PmiZone::Width, None, vec![to("A", None)], vec![face(0, true)]),
+                tolerance(
+                    PmiToleranceKind::Position,
+                    "F3",
+                    0.2,
+                    PmiZone::Diameter,
+                    Some(PmiMaterial::Maximum),
+                    vec![to("A", None), to("B", Some(PmiMaterial::Maximum))],
+                    vec![face(2, true)],
+                ),
+                tolerance(PmiToleranceKind::CircularRunout, "F4", 0.02, PmiZone::Width, None, vec![to("A", None)], vec![face(1, false)]),
+            ],
+        }
+    }
+
+    fn sample_export() -> (Body, StepExport) {
+        let body = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+        let header = StepHeader { file_name: "pmi-block.step".into(), ..Default::default() };
+        let pmi = sample_pmi(&body);
+        let written =
+            step_export_bodies_with_pmi(&[ExportBody { name: "Block".into(), body: &body, color: None }], &header, |_, _| String::new(), &pmi)
+                .unwrap();
+        (body, written)
+    }
+
+    /// Semantic PMI round trip (RFC 0025 S3): every record the PMI adds reads back from the file,
+    /// points at the very ADVANCED_FACE the export wrote for its face, and names only entities the
+    /// file has; the geometry still imports as it did.
+    #[test]
+    fn semantic_pmi_is_written_on_the_exported_faces_and_reads_back() {
+        let (body, written) = sample_export();
+        let plain = step_export_bodies(
+            &[ExportBody { name: "Block".into(), body: &body, color: None }],
+            &StepHeader { file_name: "pmi-block.step".into(), ..Default::default() },
+        )
+        .unwrap();
+        let text = &written.text;
+        // The geometry part of the file is the plain export's, unchanged.
+        let data_end = plain.rfind("ENDSEC;").unwrap();
+        assert_eq!(&text[..data_end], &plain[..data_end]);
+        let ex = p21::parse(text).unwrap();
+        // Every reference in the file resolves.
+        fn refs(p: &[p21::Param], out: &mut Vec<u64>) {
+            for x in p {
+                match x {
+                    p21::Param::Ref(id) => out.push(*id),
+                    p21::Param::List(v) | p21::Param::Typed(_, v) => refs(v, out),
+                    _ => {}
+                }
+            }
+        }
+        for (id, e) in &ex.entities {
+            let mut out = Vec::new();
+            for rec in &e.records {
+                refs(&rec.params, &mut out);
+            }
+            assert!(out.iter().all(|r| ex.get(*r).is_some()), "#{id} names a missing entity");
+        }
+        let named = |kind: &str| ex.entities.iter().filter(move |(_, e)| e.name() == kind).map(|(id, e)| (*id, e)).collect::<Vec<_>>();
+        // Datums: each datum feature's usage identifies the face's own ADVANCED_FACE.
+        let datums: Vec<_> = named("DATUM");
+        assert_eq!(datums.iter().map(|(_, e)| e.params()[4].as_str().unwrap()).collect::<Vec<_>>(), ["A", "B"]);
+        let usage_face = |aspect: u64| -> Vec<u64> {
+            named("GEOMETRIC_ITEM_SPECIFIC_USAGE")
+                .iter()
+                .filter(|(_, e)| e.params()[2].as_ref_id() == Some(aspect))
+                .map(|(_, e)| e.params()[4].as_ref_id().unwrap())
+                .collect()
+        };
+        let ids = &written.face_ids[0];
+        let features = named("DATUM_FEATURE");
+        assert_eq!(features.iter().map(|(_, e)| e.params()[0].as_str().unwrap()).collect::<Vec<_>>(), ["A", "B"]);
+        assert_eq!(usage_face(features[0].0), [ids[box_face(&body, 2, false)]]);
+        assert_eq!(usage_face(features[1].0), [ids[box_face(&body, 0, false)]]);
+        // Each usage names the B-rep representation that holds its face.
+        for (_, u) in named("GEOMETRIC_ITEM_SPECIFIC_USAGE") {
+            let rep = ex.get(u.params()[3].as_ref_id().unwrap()).unwrap();
+            assert_eq!(rep.name(), "ADVANCED_BREP_SHAPE_REPRESENTATION");
+            assert_eq!(ex.get(u.params()[4].as_ref_id().unwrap()).unwrap().name(), "ADVANCED_FACE");
+        }
+        // Tolerances: kind, value, controlled face, datum system in precedence order, modifiers.
+        // A tolerance is a simple instance when its records are one supertype chain, else complex.
+        let leaf = |e: &p21::Entity| e.records.iter().map(|r| r.name.clone()).find(|n| n.ends_with("_TOLERANCE") && n != "GEOMETRIC_TOLERANCE");
+        let tolerances: Vec<&p21::Entity> = ex.entities.values().filter(|e| leaf(e).is_some()).collect();
+        let kinds: Vec<String> = tolerances.iter().map(|e| leaf(e).unwrap()).collect();
+        assert_eq!(kinds, ["FLATNESS_TOLERANCE", "PERPENDICULARITY_TOLERANCE", "POSITION_TOLERANCE", "CIRCULAR_RUNOUT_TOLERANCE"]);
+        assert_eq!(
+            tolerances.iter().map(|e| e.is_complex()).collect::<Vec<_>>(),
+            [false, false, true, false],
+            "only the Ⓜ position needs a complex instance"
+        );
+        for e in &tolerances {
+            let names: Vec<&str> = e.records.iter().map(|r| r.name.as_str()).collect();
+            let mut sorted = names.clone();
+            sorted.sort_unstable();
+            assert_eq!(names, sorted, "a complex instance lists its records in alphabetical order");
+        }
+        // The geometric tolerance's own attributes: name, description, magnitude, toleranced aspect.
+        let gt = |e: &p21::Entity| e.record("GEOMETRIC_TOLERANCE").unwrap_or(e.params()).to_vec();
+        assert_eq!(tolerances[1].params().len(), 5, "perpendicularity carries its datum system");
+        assert_eq!(tolerances[3].params().len(), 6, "circular runout: datum system and its unset angle");
+        assert_eq!(tolerances[3].params()[5], p21::Param::Null);
+        let value = |e: &p21::Entity| {
+            let m = ex.get(gt(e)[2].as_ref_id().unwrap()).unwrap();
+            assert_eq!(m.name(), "LENGTH_MEASURE_WITH_UNIT");
+            let p21::Param::Typed(kind, v) = &m.params()[0] else { panic!("a typed length measure") };
+            assert_eq!(kind, "LENGTH_MEASURE");
+            v[0].as_f64().unwrap()
+        };
+        assert_eq!(tolerances.iter().map(|e| value(e)).collect::<Vec<_>>(), [0.05, 0.1, 0.2, 0.02]);
+        let toleranced = |e: &p21::Entity| usage_face(gt(e)[3].as_ref_id().unwrap());
+        assert_eq!(toleranced(tolerances[2]), [ids[box_face(&body, 2, true)]]);
+        let position = tolerances[2];
+        assert_eq!(
+            position.record("GEOMETRIC_TOLERANCE_WITH_MODIFIERS").unwrap()[0].as_list().unwrap()[0].as_enum(),
+            Some("MAXIMUM_MATERIAL_REQUIREMENT")
+        );
+        let system =
+            ex.get(position.record("GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE").unwrap()[0].as_list().unwrap()[0].as_ref_id().unwrap()).unwrap();
+        assert_eq!(system.name(), "DATUM_SYSTEM");
+        let compartments: Vec<&p21::Entity> = system.params()[4].as_list().unwrap().iter().map(|c| ex.get(c.as_ref_id().unwrap()).unwrap()).collect();
+        let letters: Vec<&str> =
+            compartments.iter().map(|c| ex.get(c.params()[4].as_ref_id().unwrap()).unwrap().params()[4].as_str().unwrap()).collect();
+        assert_eq!(letters, ["A", "B"]);
+        assert_eq!(compartments[0].params()[5], p21::Param::Null);
+        assert_eq!(
+            compartments[1].params()[5],
+            p21::Param::List(vec![p21::Param::Typed(
+                "SIMPLE_DATUM_REFERENCE_MODIFIER".into(),
+                vec![p21::Param::Enum("MAXIMUM_MATERIAL_REQUIREMENT".into())]
+            )])
+        );
+        assert_eq!(tolerances[0].params().len(), 4, "flatness has no datum system");
+        assert_eq!(toleranced(tolerances[0]), [ids[box_face(&body, 2, false)]]);
+        // Only the Ø position has a zone form.
+        let zones = named("TOLERANCE_ZONE");
+        assert_eq!(zones.len(), 1);
+        assert_eq!(ex.get(zones[0].1.params()[5].as_ref_id().unwrap()).unwrap().params()[0].as_str(), Some("cylindrical or circular"));
+        // The geometry reads back as before.
+        let read = crate::step_import(text).unwrap();
+        assert_eq!(read.bodies.len(), 1);
+        assert!((crate::measure(&read.bodies[0].body).unwrap().volume - 12_000.0).abs() < 1e-6);
+    }
+
+    /// The checked-in sample (docs/formats/samples/pmi-block.step) is what the writer writes today.
+    #[test]
+    fn the_semantic_pmi_sample_file_is_current() {
+        let (_, written) = sample_export();
+        let sample = include_str!("../../../docs/formats/samples/pmi-block.step");
+        assert!(written.text == sample, "the sample is out of date; it is now:\n{}", written.text);
+    }
+
+    /// A record the writer cannot write as given refuses the whole export.
+    #[test]
+    fn pmi_that_cannot_be_written_refuses_the_export() {
+        let body = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+        let bodies = [ExportBody { name: "Block".into(), body: &body, color: None }];
+        let try_with = |edit: &dyn Fn(&mut StepPmi)| {
+            let mut pmi = sample_pmi(&body);
+            edit(&mut pmi);
+            step_export_bodies_with_pmi(&bodies, &StepHeader::default(), |_, _| String::new(), &pmi).map(|_| ())
+        };
+        assert!(try_with(&|_| {}).is_ok());
+        let refused: [(&str, &dyn Fn(&mut StepPmi)); 6] = [
+            ("unknown datum", &|p| p.tolerances[1].datums[0].label = "C".into()),
+            ("face not written", &|p| p.datums[0].faces[0].face = 99),
+            ("body not written", &|p| p.tolerances[0].faces[0].body = 1),
+            ("datum on a form tolerance", &|p| p.tolerances[0].datums.push(PmiDatumRef { label: "A".into(), material: None })),
+            ("no datum where one is needed", &|p| p.tolerances[1].datums.clear()),
+            ("zero zone", &|p| p.tolerances[0].value_mm = 0.0),
+        ];
+        for (what, edit) in refused {
+            assert!(matches!(try_with(edit), Err(KernelError::Invalid(_))), "{what}");
         }
     }
 }

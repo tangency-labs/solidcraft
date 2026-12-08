@@ -44,6 +44,7 @@ pub use camera::nearest_axis;
 pub use footprint::Footprint;
 pub use footprint::footprint;
 pub use pick::DrawnPoint;
+pub use pick::moved_past;
 pub use pick::nearest_drawn_point;
 pub use pick::nearest_on_screen_segment;
 pub use raster::Canvas;

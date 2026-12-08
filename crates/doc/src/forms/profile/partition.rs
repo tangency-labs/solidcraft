@@ -4,7 +4,7 @@ use solidcraft_geom::{
     bspline::{HPoint, NurbsSurface},
     tess::{EvalSurface, from_kernel3},
 };
-use solidcraft_kernel::api::record::Vec2;
+use solidcraft_kernel::api::Vec2;
 
 pub(super) struct Partition {
     pub body: kernel::Body,
