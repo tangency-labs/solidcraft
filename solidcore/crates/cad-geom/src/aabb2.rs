@@ -220,10 +220,18 @@ mod tests {
             (Vec2::new(1.0, 1.0), Vec2::new(f64::INFINITY, 1.0)),
             (Vec2::new(f64::MAX, 1.0), Vec2::new(f64::MIN_POSITIVE, 1.0)),
         ] {
-            assert_eq!(Aabb2::centred_within(at, size, limit), None, "{size:?} in {limit:?}");
+            assert_eq!(
+                Aabb2::centred_within(at, size, limit),
+                None,
+                "{size:?} in {limit:?}"
+            );
         }
         assert_eq!(
-            Aabb2::centred_within(Vec2::new(f64::NAN, 0.0), Vec2::new(1.0, 1.0), Vec2::new(1.0, 1.0)),
+            Aabb2::centred_within(
+                Vec2::new(f64::NAN, 0.0),
+                Vec2::new(1.0, 1.0),
+                Vec2::new(1.0, 1.0)
+            ),
             None
         );
     }
