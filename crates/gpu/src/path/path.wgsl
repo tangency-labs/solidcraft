@@ -329,40 +329,18 @@ fn fp_sub_barrier_bits(left: u32, right: u32) -> u32 {
     return fp_sub_bits(left,right);
 }
 fn anchored_delta_bits(a: u32, a_low: u32, b: u32, b_low: u32) -> u32 {
-    // Step 0 is offset=a_low-b_low and step 1 anchor=a-b, each exactly as
-    // fp_sub_barrier_bits; step 2 is anchor+offset. Native compilers inline
-    // every call, so the three share one integer addition.
-    var offset=0u;
-    var anchor=0u;
-    var bits=0u;
-    for (var step=0u; step<3u; step+=1u) {
-        var left=anchor;
-        var right=offset;
-        var integer=true;
-        if step<2u {
-            left=select(a_low,a,step==1u);
-            right=select(b_low,b,step==1u);
-            let difference=fp_sub_exact(left,right);
-            bits=difference.bits;
-            integer=!difference.exact;
-            // fp_sub_bits(left,right) is fp_add_bits(left,right^sign).
-            right^=0x80000000u;
-        }
-        // At step 2 this nonlinear integer operation is the reassociation barrier.
-        // Keep it even when both component differences used exact hardware subtraction.
-        if integer { bits=fp_add_bits(left,right); }
-        if step==0u {
-            offset=bits;
-            // Identical finite anchors have +0 difference. Adding it preserves a
-            // nonzero offset; either sign of a zero offset becomes +0.
-            if a==b && (a&0x7fffffffu)<0x7f800000u { return select(offset,0u,(offset&0x7fffffffu)==0u); }
-        } else if step==1u {
-            anchor=bits;
-            // IEEE RTE addition of two zeros retains -0 only if both are -0.
-            if (offset&0x7fffffffu)==0u { return select(anchor,anchor&offset,(anchor&0x7fffffffu)==0u); }
-        }
+    // Keep independently rounded subtractions and the final integer barrier
+    // as separate stages. A shared loop can lose subnormal bits when the
+    // backend lowers its mixed integer and guarded floating paths.
+    let offset=fp_sub_barrier_bits(a_low,b_low);
+    if a==b && (a&0x7fffffffu)<0x7f800000u {
+        return select(offset,0u,(offset&0x7fffffffu)==0u);
     }
-    return bits;
+    let anchor=fp_sub_barrier_bits(a,b);
+    if (offset&0x7fffffffu)==0u {
+        return select(anchor,anchor&offset,(anchor&0x7fffffffu)==0u);
+    }
+    return fp_add_bits(anchor,offset);
 }
 fn anchored_delta_component(a: f32, a_low: f32, b: f32, b_low: f32) -> f32 {
     return bitcast<f32>(anchored_delta_bits(bitcast<u32>(a),bitcast<u32>(a_low),bitcast<u32>(b),bitcast<u32>(b_low)));
