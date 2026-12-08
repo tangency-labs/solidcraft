@@ -79,6 +79,24 @@ fn shell_saddle_corner_with_an_overhang_thinner_than_the_wall() {
     assert!((got - want).abs() < 1e-6 * want, "shell volume {got}, want {want}");
 }
 
+/// #17065: a 40 × 20 × 10 box with a 3 × 10 rib along the middle of its top (y 8.5 to 11.5, its
+/// whole length), shelled with the bottom open and a wall thicker than half the rib, was refused
+/// ("its walls meet", status 1042). The rib stays solid and the cavity is the box less its
+/// walls, `(40 - 2t) × (20 - 2t) × (10 - t)`.
+#[test]
+fn a_shell_thicker_than_half_a_rib_in_the_middle_of_a_face_keeps_the_rib_solid() {
+    for t in [1.6, 2.0] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40.0, "width": 20.0, "height": 10.0}));
+        run(&mut s, "solid.box", json!({"corner": [0.0, 8.5, 10.0], "length": 40.0, "width": 3.0, "height": 10.0, "operation": "join"}));
+        run(&mut s, "solid.shell", json!({"faces": [[20.0, 10.0, 0.0]], "thickness": t}));
+        sound(&s);
+        let want = 40.0 * 20.0 * 10.0 + 40.0 * 3.0 * 10.0 - (40.0 - 2.0 * t) * (20.0 - 2.0 * t) * (10.0 - t);
+        let got = volume(&s);
+        assert!((got - want).abs() < 1e-6 * want, "thickness {t}: shell volume {got}, want {want}");
+    }
+}
+
 fn volume(s: &Session) -> f64 {
     s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).map(|m| m.volume).unwrap_or(f64::NAN)).sum()
 }
@@ -130,6 +148,39 @@ fn an_outside_shell_of_a_round_tangent_to_a_pocket_wall_builds() {
     run(&mut s, "solid.fillet", json!({"edges": [[40.0, 13.660254037844387, 8.0], [26.339745962155614, 0.0, 8.0]], "radius": 2}));
     run(&mut s, "solid.shell", json!({"faces": [[10, 10, 0]], "thickness": 1.5, "direction": "outside"}));
     sound(&s);
+}
+
+/// #15640: a cup turned about a vertical axis: a flat base (radius 26.5 at z 6.5), a short
+/// upright wall, a 45° flare out to a 12.5 radius bulge, and a cone in to a flat top (radius 26.5
+/// at z 83). Shelling it 2 mm inward with the top open was refused, "not supported yet: SMLib
+/// shell for this geometry". It builds one closed sound body. The wall is about 2 mm everywhere,
+/// so its volume is close to 2 × the area left closed (the solid's area less the top's
+/// π · 26.5²): a little less, since the surface is convex but for the base's step.
+#[test]
+fn an_inward_shell_of_a_turned_cup_open_at_its_top_builds() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "CupProfile"}));
+    // XZ's second axis points down: v = -z. The axis is the line x = -55.
+    let (flare_top, bulge_bottom) = ([-96.33883476483184, -23.08916523516816], [-99.18784819126171, -36.36017831974531]);
+    run(&mut s, "sketch.line", json!({"points": [flare_top, [-81.5, -8.25], [-81.5, -6.5], [-55, -6.5], [-55, -83], [-81.5, -83], bulge_bottom]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [-87.5, -31.928], "start": flare_top, "end": bulge_bottom}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.revolve",
+        json!({"sketch": "CupProfile", "axis": {"origin": [-55, 0, 0], "dir": [0, 0, 1]}, "angle": "360 deg", "body_name": "Cup"}),
+    );
+    sound(&s);
+    let area = solidcraft_kernel::measure(&s.model.state().bodies[0].body).unwrap().area;
+    let closed = area - std::f64::consts::PI * 26.5 * 26.5;
+    run(
+        &mut s,
+        "solid.shell",
+        json!({"body": "Cup", "faces": [[-47.87092139840698, -7.380682529403202, 83.0]], "tangent_chain": true, "thickness": "2 mm"}),
+    );
+    sound(&s);
+    let shelled = volume(&s);
+    assert!(shelled > 0.9 * 2.0 * closed && shelled < 2.0 * closed, "{shelled} vs 2 × {closed}");
 }
 
 /// #17210: a disc with two circles swept down slanting lines onto it from either side, both
@@ -215,6 +266,123 @@ fn shell_of_a_box_with_a_lofted_tunnel() {
     }
     let shelled = volume(&s);
     assert!(shelled > 0.0 && shelled < solid, "{shelled} vs {solid}");
+}
+
+/// [T-5172](https://tickets.solidcraft.io/t/5172)'s sections and rails (CC0 test case): two
+/// 50 mm circles, one on XY and one on a plane at the end of a 90° arc on XZ (features 2 and 5),
+/// and two 3-point arc rails between them (feature 6, curves `a1` and `a2`).
+fn railed_loft_sketches(s: &mut Session) {
+    let feature = |s: &mut Session, f: serde_json::Value| run(s, "timeline.add", json!({ "feature": f }));
+    let circle = |id: u32, name: &str, plane: serde_json::Value| {
+        json!({"id": id, "name": name, "type": "sketch", "plane": plane, "sketch": {
+        "points": [{"id": "origin", "pos": [0.0, 0.0], "fixed": true}, {"id": "c1.center", "pos": [0.0, 0.0], "fixed": false}],
+        "curves": [{"id": "c1", "type": "circle", "c": 1, "r": 25.0, "construction": false}],
+        "constraints": [{"id": "k1", "type": "coincident", "p": 0, "q": 1}], "counters": {"c": 1, "k": 1}}})
+    };
+    feature(s, circle(2, "Sketch1", json!({"type": "origin", "name": "XY"})));
+    feature(
+        s,
+        json!({"id": 3, "name": "Sketch2", "type": "sketch", "plane": {"type": "flipped", "base": {"type": "origin", "name": "XZ"}}, "sketch": {
+        "points": [{"id": "origin", "pos": [0.0, 0.0], "fixed": true}, {"id": "a1.end", "pos": [75.0, 75.0], "fixed": false},
+            {"id": "a1.center", "pos": [75.0, 0.0], "fixed": false}],
+        "curves": [{"id": "a1", "type": "arc", "a": 1, "b": 0, "c": 2, "reversed": true, "construction": false}],
+        "constraints": [], "counters": {"a": 1}}}),
+    );
+    feature(
+        s,
+        json!({"id": 4, "name": "Plane1", "type": "construction_plane",
+        "plane": {"type": "along_path", "path": {"type": "sketch_curve", "sketch": 3, "curve": "a1"}, "t": "0"}}),
+    );
+    feature(s, circle(5, "Sketch3", json!({"type": "flipped", "about_y": true, "base": {"type": "construction", "feature": 4}})));
+    feature(
+        s,
+        json!({"id": 6, "name": "Sketch4", "type": "sketch", "plane": {"type": "flipped", "base": {"type": "origin", "name": "XZ"}}, "sketch": {
+        "points": [{"id": "origin", "pos": [0.0, 0.0], "fixed": true},
+            {"id": "p1", "pos": [75.0, 49.9999999999], "fixed": true, "link": "j1"},
+            {"id": "p2", "pos": [75.0, 100.0000000001], "fixed": true, "link": "j1"},
+            {"id": "p3", "pos": [25.000000000100002, 0.0], "fixed": true, "link": "j2"},
+            {"id": "p4", "pos": [-25.000000000100005, 0.0], "fixed": true, "link": "j2"},
+            {"id": "a1.center", "pos": [94.99999999941666, -19.99999999941665], "fixed": false},
+            {"id": "a2.center", "pos": [43.891304347925924, 31.108695652074065], "fixed": false}],
+        "curves": [{"id": "l1", "type": "line", "a": 1, "b": 2, "link": "j1", "construction": false},
+            {"id": "l2", "type": "line", "a": 3, "b": 4, "link": "j2", "construction": false},
+            {"id": "a1", "type": "arc", "a": 1, "b": 3, "c": 5, "reversed": true, "construction": false},
+            {"id": "a2", "type": "arc", "a": 2, "b": 4, "c": 6, "reversed": true, "construction": false}],
+        "links": [{"id": "j1", "kind": "project", "source": {"type": "sketch_curve", "sketch": 5, "curve": "c1"}},
+            {"id": "j2", "kind": "project", "source": {"type": "sketch_curve", "sketch": 2, "curve": "c1"}}],
+        "constraints": [], "counters": {"a": 2, "j": 2, "l": 2, "p": 4}}}),
+    );
+}
+
+/// [T-5172](https://tickets.solidcraft.io/t/5172): a loft between its two circles guided by its
+/// two rails ([`railed_loft_sketches`]), shelled 2 mm with its far end (on the plane) open, or
+/// both ends open. The shell built, but its floor's rim vertex stayed 3e-8 beside the offset
+/// loft's seam and the check refused it ("Face Near missing Seam", the
+/// [T-202](https://tickets.solidcraft.io/t/202) group, solidcore#3318): moving that vertex onto
+/// the seam waited on a bound of the seam against its old curve that gave up past the edge's
+/// tolerance. Each shell is one valid
+/// closed body lighter than the loft.
+#[test]
+fn shell_of_a_railed_loft_open_at_its_far_end() {
+    let lofted = || {
+        let mut s = Session::default();
+        railed_loft_sketches(&mut s);
+        let feature = |s: &mut Session, f: serde_json::Value| run(s, "timeline.add", json!({ "feature": f }));
+        feature(
+            &mut s,
+            json!({"id": 7, "name": "Loft1", "type": "loft", "operation": "new_body", "body_names": ["Body1"],
+            "sections": [{"sketch": 2, "profiles": {"type": "curves", "loops": [["c1"]], "sides": [[{"curve": "c1", "side": "inside"}]]}},
+                {"sketch": 5, "profiles": {"type": "curves", "loops": [["c1"]], "sides": [[{"curve": "c1", "side": "inside"}]]}}],
+            "rails": [{"sketch": 6, "curves": ["a2"]}, {"sketch": 6, "curves": ["a1"]}]}),
+        );
+        sound(&s);
+        s
+    };
+    let far_end = [75.0, 8.371383540684064, 76.49014543438062];
+    for faces in [json!([far_end]), json!([[10.0, 0.0, 0.0], far_end])] {
+        let mut s = lofted();
+        let solid = volume(&s);
+        run(&mut s, "solid.shell", json!({"body": "Body1", "faces": faces, "thickness": "2 mm", "tangent_chain": true}));
+        sound(&s);
+        let shelled = volume(&s);
+        assert!(shelled > 0.0 && shelled < solid, "{faces}: {shelled} vs {solid}");
+    }
+}
+
+/// The same railed loft built as a surface loft, two patches and a stitch, as in the
+/// [T-202](https://tickets.solidcraft.io/t/202) group's lofts: the stitch splits each end
+/// circle where a rail meets it, so the floor's rim is two edges that both end at the vertex
+/// beside the offset loft's seam. Moving that vertex onto the seam asked for one closed rim
+/// edge and gave up, so the check refused the shell ("Face Near missing Seam") with the far
+/// end open and with the near end open. Each shell is one valid closed body lighter than the
+/// stitched solid.
+#[test]
+fn shell_of_a_stitched_railed_loft_with_split_rims() {
+    for faces in [json!([[75.0, 8.371383540684064, 76.49014543438062]]), json!([[10.0, 0.0, 0.0]])] {
+        let mut s = Session::default();
+        railed_loft_sketches(&mut s);
+        let feature = |s: &mut Session, f: serde_json::Value| run(s, "timeline.add", json!({ "feature": f }));
+        feature(
+            &mut s,
+            json!({"id": 7, "name": "SurfaceLoft1", "type": "surface_loft", "body_names": ["Body2"],
+            "sections": [{"sketch": 2, "curves": ["c1"]}, {"sketch": 5, "curves": ["c1"]}],
+            "rails": [{"sketch": 6, "curves": ["a2"]}, {"sketch": 6, "curves": ["a1"]}]}),
+        );
+        for (id, sketch) in [(8, 2), (9, 5)] {
+            feature(
+                &mut s,
+                json!({"id": id, "name": format!("Patch{}", id - 7), "type": "patch", "body_names": [format!("Body{}", id - 5)],
+                "sketch": sketch, "profiles": {"type": "curves", "loops": [["c1"]]}}),
+            );
+        }
+        feature(&mut s, json!({"id": 10, "name": "Stitch1", "type": "stitch", "bodies": ["Body2", "Body3", "Body4"], "tolerance": "0"}));
+        sound(&s);
+        let solid = volume(&s);
+        run(&mut s, "solid.shell", json!({"body": "Body2", "faces": faces, "thickness": "2 mm", "tangent_chain": true}));
+        sound(&s);
+        let shelled = volume(&s);
+        assert!(shelled > 0.0 && shelled < solid, "{faces}: {shelled} vs {solid}");
+    }
 }
 
 /// A cylinder cut through the wall of a closed shell into its void (#20766).

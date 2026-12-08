@@ -323,6 +323,7 @@ replace_face	false
 rest	false
 restore	false
 revert	false
+review_mark	false
 revolve	false
 rib	false
 rigid_group	false
@@ -432,6 +433,7 @@ unisolate	false
 update	false
 warning	false
 web	false
+wedge	false
 weld	false
 weld_face_concave	false
 weld_face_convex	false

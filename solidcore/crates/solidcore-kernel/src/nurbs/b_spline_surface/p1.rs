@@ -139,7 +139,7 @@ use crate::geom::extent3d::Extent3d;
 use crate::geom::geom_utility::p1::line_point_distance;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::object::NotifyOperation;
-use crate::geom::polar_box::{PolarBox, PolarBoxState};
+use crate::geom::polar_box::{AddMemo, PolarBox, PolarBoxState};
 use crate::geom::pseudo_box::PseudoBox;
 use crate::geom::solution_array::SolutionObject;
 use crate::geom::tol::are_same;
@@ -1686,6 +1686,7 @@ impl BSplineSurface {
 
         // iter over the BSpline SurfaceNet ControlPoints
         let net_polar = polar_box.is_some() && !analytic;
+        let (mut pol_memo, mut trial_memo) = (AddMemo::default(), AddMemo::default());
         if normal_box.is_some() || pseudo_box.is_some() || net_polar {
             for i in 0..=n {
                 for j in 0..=m {
@@ -1707,11 +1708,16 @@ impl BSplineSurface {
                         }
                     }
                     if let (Some(pol), true) = (polar_box.as_mut(), net_polar) {
-                        // get control net tangent vectors
+                        // get control net tangent vectors (not upstream: through the
+                        // memo of each box's region, the same boxes bit for bit)
                         let mut add = |cross: Vec3, pol: &mut PolarBox| {
-                            pol.add_vector(cross, None);
+                            pol.add_vector_memo(cross, None, &mut pol_memo);
                             if polar_guess.is_some() {
-                                trial_polar_box.add_vector(cross, guess_basis);
+                                trial_polar_box.add_vector_memo(
+                                    cross,
+                                    guess_basis,
+                                    &mut trial_memo,
+                                );
                             }
                         };
                         let dv0 = if j > 1 {

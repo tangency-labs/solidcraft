@@ -75,6 +75,7 @@ use crate::curve::curve::Curve;
 use crate::error::mass::MassFailure;
 use crate::error::{Failure, SM_ERR, SM_ERR_NULL_POINTER};
 use crate::geom::attribute::{ids, AttributeStore, AttributeValue, ObjectKey};
+use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
@@ -86,6 +87,7 @@ use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::brep::{self as qbrep, BoundingBoxOptions, LazyBrep};
 use crate::surface::surface::Surface;
+use crate::topology::brep::p5::transform;
 use crate::topology::face::p2::{
     surface_knots_inside, trim_curve_breaks, OdeIsoCurveLength, PrecisePropertyLayout, PPF_ALL,
     PPF_AREA, PPF_AREA_FIRST_MOMENTS,
@@ -643,7 +645,7 @@ pub fn face_properties(
 ) -> Result<PreciseProperties> {
     face_properties_in(
         k,
-        &mut QueryTopology::Mutable(b),
+        &mut QueryTopology::Mutable(b.into()),
         f,
         orientation,
         accuracy,
@@ -727,10 +729,7 @@ fn face_properties_in(
 /// whole box there (to a billionth of the period): a trim lies within its control points' box
 /// (positive weights), so then every trim does. Trims across the seam, or a box wider than the
 /// range, are left where they are. The direction must close exactly ([`closes_exactly`]).
-fn period_shift(
-    surface: &Surface,
-    trims: &[Curve],
-) -> Result<Option<crate::geom::axis2_placement::Axis2Placement>> {
+fn period_shift(surface: &Surface, trims: &[Curve]) -> Result<Option<Axis2Placement>> {
     use crate::surface::surface::SurfaceKind;
     let SurfaceKind::BSpline(base) = surface.kind() else {
         return Ok(None);
@@ -788,7 +787,7 @@ fn period_shift(
     if shift.x == 0.0 && shift.y == 0.0 {
         return Ok(None);
     }
-    Ok(Some(crate::geom::axis2_placement::Axis2Placement::new(
+    Ok(Some(Axis2Placement::new(
         Point3::new(shift.x, shift.y, 0.0),
         Vec3::new(1.0, 0.0, 0.0),
         Vec3::new(0.0, 1.0, 0.0),
@@ -864,11 +863,7 @@ fn closes_exactly(
 }
 
 /// A 2D trim moved by a [`period_shift`].
-fn shifted(
-    k: &Kernel,
-    c: &mut Curve,
-    by: &crate::geom::axis2_placement::Axis2Placement,
-) -> Result<()> {
+fn shifted(k: &Kernel, c: &mut Curve, by: &Axis2Placement) -> Result<()> {
     c.transform(k, by, None)?;
     c.convert_to_2d(k)
 }
@@ -2075,7 +2070,8 @@ fn gap_closure(
             if eu1::uv_trim_curve(b, eu)?.0.is_none() {
                 match b {
                     QueryTopology::Mutable(b) => {
-                        eu3::get_or_create_uv_trim_curve(k, b, eu, false, false, true)?.status?;
+                        eu3::get_or_create_uv_trim_curve(k, b.edit()?, eu, false, false, true)?
+                            .status?;
                     }
                     QueryTopology::Prepared(_) | QueryTopology::Requested(..) => {
                         return Err(SolidError::PreparationRequired { operation: OP });
@@ -2431,7 +2427,7 @@ pub fn brep_properties_in_box(
 ) -> Result<PreciseProperties> {
     properties_in_box(
         k,
-        &mut QueryTopology::Mutable(b),
+        &mut QueryTopology::Mutable(b.into()),
         accuracy,
         origin,
         behavior,
@@ -2462,7 +2458,7 @@ pub fn brep_properties_in_box_terms(
     let mut terms = Vec::new();
     let total = properties_in_box(
         k,
-        &mut QueryTopology::Mutable(b),
+        &mut QueryTopology::Mutable(b.into()),
         accuracy,
         origin,
         behavior,
@@ -2694,7 +2690,7 @@ fn area_estimate(bbox: &Extent3d) -> f64 {
 }
 /// `SmApiFaceComputeArea`: rejects a non-finite accuracy and integrates only area.
 pub fn face_area(k: &Kernel, b: &mut Brep, f: FaceId, accuracy: f64) -> Result<f64> {
-    face_area_in(k, &mut QueryTopology::Mutable(b), f, accuracy)
+    face_area_in(k, &mut QueryTopology::Mutable(b.into()), f, accuracy)
 }
 
 /// [`face_area`] of a B-rep read only, whose UV trim curves exist: the same area, bit for
@@ -2731,7 +2727,7 @@ fn face_area_in(k: &Kernel, b: &mut QueryTopology<'_>, f: FaceId, accuracy: f64)
 /// `SmApiFaceComputeCentroid`: rejects a non-finite accuracy; one area/first-moment
 /// integration.
 pub fn face_centroid(k: &Kernel, b: &mut Brep, f: FaceId, accuracy: f64) -> Result<(f64, Point3)> {
-    face_centroid_in(k, &mut QueryTopology::Mutable(b), f, accuracy)
+    face_centroid_in(k, &mut QueryTopology::Mutable(b.into()), f, accuracy)
 }
 
 /// [`face_centroid`] of a B-rep read only, whose UV trim curves exist: the same area and
@@ -2783,7 +2779,7 @@ fn face_centroid_in(
 pub fn brep_area(k: &Kernel, b: &mut Brep, accuracy: f64) -> Result<f64> {
     area_about(
         k,
-        &mut QueryTopology::Mutable(b),
+        &mut QueryTopology::Mutable(b.into()),
         accuracy,
         AreaAbout::FaceMiddle,
     )
@@ -2811,7 +2807,7 @@ pub enum AreaAbout {
 pub fn brep_area_about(k: &Kernel, b: &mut Brep, accuracy: f64, about: AreaAbout) -> Result<f64> {
     area_about(
         k,
-        &mut QueryTopology::Mutable(b),
+        &mut QueryTopology::Mutable(b.into()),
         estimate_accuracy(accuracy)?,
         about,
     )
@@ -3037,10 +3033,11 @@ pub fn brep_mass_properties(
 ) -> Result<MassProperties> {
     let r = estimate(
         k,
-        &mut QueryTopology::Mutable(b),
+        &mut QueryTopology::Mutable(b.into()),
         accuracy,
         &MassPropertyRequest::api(density, origin),
         attributes,
+        true,
     )?;
     Ok(MassProperties {
         properties: r.properties,
@@ -3186,10 +3183,11 @@ pub fn brep_mass_properties_estimated(
     no_unsure_region(b)?;
     estimate(
         k,
-        &mut QueryTopology::Mutable(b),
+        &mut QueryTopology::Mutable(b.into()),
         accuracy,
         request,
         attributes,
+        true,
     )
     .map_err(typed_failure)
 }
@@ -3219,6 +3217,7 @@ pub fn brep_mass_properties_estimated_prepared(
         accuracy,
         request,
         attributes,
+        true,
     )
     .map_err(typed_failure)
 }
@@ -3254,6 +3253,7 @@ fn estimate(
     accuracy: f64,
     request: &MassPropertyRequest,
     attributes: &PropertyAttributes<'_>,
+    may_move: bool,
 ) -> Result<EstimatedMassProperties> {
     let density = request.density;
     valid_api_number(accuracy)?;
@@ -3285,12 +3285,15 @@ fn estimate(
         return Err(SolidError::invalid_input(OP, "not a manifold solid"));
     }
     let bbox = match b {
-        QueryTopology::Mutable(b) => qbrep::calculate_tight_bounding_box(k, &mut **b)?,
+        QueryTopology::Mutable(b) => qbrep::calculate_tight_bounding_box(k, b.edit()?)?,
         QueryTopology::Prepared(b) | QueryTopology::Requested(b, _) => {
             qbrep::calculate_tight_bounding_box(k, LazyBrep::Prepared(b))?
         }
     };
     let mid = bbox.mid();
+    if may_move && far_from_origin(&bbox) && moves_by_itself(b)? {
+        return estimate_moved(k, b, accuracy, request, mid);
+    }
     if request.area_centroid_without_material && !has_material(b)? {
         return area_centroid(k, b, accuracy, mid);
     }
@@ -3379,6 +3382,112 @@ fn estimate(
     if request.moments_about == MomentsAbout::Centroid {
         finite_result(&r)?;
     }
+    Ok(r)
+}
+
+/// How far, in multiples of its box's longest side, a body's box middle may lie from the
+/// world origin before [`estimate`] integrates a copy of it moved there (#27205).
+///
+/// The integrands are evaluated at world points, whose rounding is about `EPSILON` times
+/// their distance from the origin, while the error each piece is held to scales with the
+/// body's own size. A body of size `s` at distance `d` has integrands only `EPSILON * d / s`
+/// exact, relative to its size: at `d / s = 1e3` that is 2e-13, below what the requested
+/// accuracy asks of any piece (the finest, 1e-8, holds a piece's volume to about 1e-12 of
+/// it), so every body nearer than that integrates where it is, as before. A Ø0.015 ball at
+/// (1e5, -2e5, 5e4) is 1.5e7 sizes out: its integrands are 3e-9 exact, step control halves
+/// pieces for minutes chasing the rounding, and a cylinder there fails as not converging.
+const FAR_SIZES: f64 = 1.0e3;
+
+/// Whether `bbox`'s middle lies more than [`FAR_SIZES`] of its longest side from the origin.
+fn far_from_origin(bbox: &Extent3d) -> bool {
+    let size = bbox.size();
+    let size = size.x.max(size.y).max(size.z);
+    let mid = bbox.mid();
+    let reach = mid.x.abs().max(mid.y.abs()).max(mid.z.abs());
+    size.is_finite() && reach.is_finite() && size > 0.0 && reach > FAR_SIZES * size
+}
+
+/// Whether moving a copy of `b` is the move of its own curves and surfaces alone: every
+/// edge's curve and every face's surface is of a kind whose transform edits its own data
+/// ([`Curve::transforms_by_itself`], [`Surface::transforms_by_itself`]). Decided from the
+/// geometry before anything is copied: a body holding a kind with no transform (a Hermite or
+/// offset curve, on a wire edge too) or one that moves through other geometry (a revolution,
+/// a round's definition) is integrated where it stands, as every body was before #27205, so
+/// no body that measured starts to fail and no error of a move is caught to decide it.
+fn moves_by_itself(b: &QueryTopology<'_>) -> Result<bool> {
+    for f in faces(b)? {
+        if !b
+            .face(f)?
+            .surface
+            .as_ref()
+            .is_some_and(Surface::transforms_by_itself)
+        {
+            return Ok(false);
+        }
+    }
+    for e in edges(b)? {
+        if !b
+            .edge(e)?
+            .curve
+            .as_ref()
+            .is_some_and(Curve::transforms_by_itself)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// [`estimate`] of a body far from the origin ([`far_from_origin`]), integrated on a copy
+/// moved by `-mid` (its box's middle to the origin), where the integrands are as exact,
+/// relative to the body, as they are for a body at the origin (#27205). A translation is
+/// rigid: volume, area and the moments about the centroid are the body's own; the centroid
+/// is moved back by `mid`, and a point to take the moments about is moved with the copy.
+/// The source is read, never changed, on both the mutable and the read-only path, so the
+/// two give the same result. No entity has a mass of its own ([`estimate`] refused that
+/// before the move), so the copy is measured at the request's density alone.
+/// Only for a body that [`moves_by_itself`]: an error of the copy or of the move is then a
+/// failure of its own and is returned.
+fn estimate_moved(
+    k: &Kernel,
+    b: &QueryTopology<'_>,
+    accuracy: f64,
+    request: &MassPropertyRequest,
+    mid: Point3,
+) -> Result<EstimatedMassProperties> {
+    let mut work = Kernel {
+        tolerances: k.tolerances,
+        seed: k.seed,
+        fixes: k.fixes,
+        memoize_curve_caches: k.memoize_curve_caches,
+        certify_geometry: k.certify_geometry,
+        cancel: k.cancel.clone(),
+        ..Kernel::default()
+    };
+    let to_origin = Axis2Placement::new(Point3::ZERO - mid, Vec3::X, Vec3::Y);
+    let mut copy = b.clone_standing_for_self_keeping_definitions()?;
+    transform(&mut work, &mut copy, &to_origin, None, false)?;
+    let moved = MassPropertyRequest {
+        moments_about: match request.moments_about {
+            MomentsAbout::Point(origin) => MomentsAbout::Point(origin - mid),
+            MomentsAbout::Centroid => MomentsAbout::Centroid,
+        },
+        ..*request
+    };
+    let store = AttributeStore::default();
+    let attributes = PropertyAttributes {
+        store: &store,
+        key_of: &|_| ObjectKey(0),
+    };
+    let mut r = estimate(
+        &work,
+        &mut QueryTopology::Mutable((&mut copy).into()),
+        accuracy,
+        &moved,
+        &attributes,
+        false,
+    )?;
+    r.centroid += mid;
     Ok(r)
 }
 
@@ -3610,6 +3719,56 @@ mod tests {
             assert_eq!(y[0], (b - a) * c, "{c}");
         }
     }
+    /// The closure polygons' volume group against closed forms. A planar polygon at height
+    /// `h` (normal +z) has `∫ z n_z dA = h A`, `∫ x z n_z dA = h A x̄` and `∫ x² z n_z dA =
+    /// h ∫ x² dA`; the fan of ruled triangles integrates these degree-2 integrands exactly
+    /// (3-point Gauss rules, exact to degree 5), so each agrees to rounding: a few dozen
+    /// operations of relative error `EPSILON` each. A changed rule weight or node moves them
+    /// by its own size.
+    #[test]
+    fn polygon_closure_meets_the_closed_forms() {
+        let tol = 64.0 * f64::EPSILON;
+        // (points, area, x̄, ȳ, ∫x² dA, ∫xy dA)
+        let square = [
+            Vec3::new(0.0, 0.0, 2.0),
+            Vec3::new(1.0, 0.0, 2.0),
+            Vec3::new(1.0, 1.0, 2.0),
+            Vec3::new(0.0, 1.0, 2.0),
+        ];
+        let triangle = [
+            Vec3::new(0.0, 0.0, 2.0),
+            Vec3::new(2.0, 0.0, 2.0),
+            Vec3::new(0.0, 3.0, 2.0),
+        ];
+        // the triangle x/2 + y/3 <= 1: ∫x² dA = ∫0..2 3 x² (1 - x/2) dx = 2 and
+        // ∫xy dA = ∫0..2 x (9/2) (1 - x/2)² dx = 2² 3² / 24 = 1.5
+        for (points, area, cx, cy, xx, xy) in [
+            (&square[..], 1.0, 0.5, 0.5, 1.0 / 3.0, 0.25),
+            (&triangle[..], 3.0, 2.0 / 3.0, 1.0, 2.0, 1.5),
+        ] {
+            let mut out = [0.0; 13];
+            polygon_closure(points, &mut out);
+            let h = 2.0;
+            // the closure's orientation is the caller's; read it from the volume term
+            let sign = out[0].signum();
+            let want = [
+                (0, h * area),
+                (1, h * area * cx),
+                (2, h * area * cy),
+                (3, h * h * area / 2.0),
+                (4, h * xx),
+                (9, h * xy),
+            ];
+            for (i, w) in want {
+                let got = sign * out[i];
+                assert!(
+                    (got - w).abs() <= tol * w.abs(),
+                    "term {i}: {got} against the closed form {w} ({points:?})"
+                );
+            }
+        }
+    }
+
     /// The fixed rule takes only what its degree argument covers
     /// (tangency-labs/solidcore#3325): a plane's trims proved inside its analytic domain
     /// over a base inside it, or any trims with its out-of-bounds evaluation on; not trims
@@ -3676,7 +3835,8 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .clone();
-            let trims = boundary(&k, &mut QueryTopology::Mutable(&mut cylinder), f).unwrap();
+            let trims =
+                boundary(&k, &mut QueryTopology::Mutable((&mut cylinder).into()), f).unwrap();
             if !matches!(surface.kind(), SurfaceKind::Plane(_)) {
                 assert!(!polynomial_iso_lines(&surface, &trims, 0.0, 0.0));
                 continue;
@@ -3978,6 +4138,109 @@ mod tests {
         .unwrap();
         assert_eq!(p.volume, 20_000.0, "{p:?}");
         assert_eq!(p.area, 20_800.0, "{p:?}");
+    }
+
+    /// #27205: a cylinder of radius 0.0075 and height 0.015 based at (1e5, -2e5, 5e4), 1.5e7
+    /// of its sizes from the origin, measures (it failed as not converging: its integrands,
+    /// evaluated at world points, are only about 3e-9 exact relative to its size, and step
+    /// control could not hold a piece to the 1e-8 asked) around the closed forms: volume
+    /// `pi r^2 h`, the centroid half way up the axis, `m (3 r^2 + h^2) / 12` across the axis
+    /// and `m r^2 / 2` along it about the centroid; and about its base centre, the same
+    /// moments moved by the parallel-axis rule. The bounds: the body was built at world
+    /// points, so each of its lengths is off by a few rounding units of 2.3e5 (3e-11 each,
+    /// 4e-9 of the radius), at most 2e-8 of a volume and 4e-8 of a second moment, beside
+    /// the 1e-8 the integration is asked for: 1e-7 and 1e-6 hold both with room.
+    #[test]
+    fn a_small_cylinder_far_from_the_origin_is_measured() {
+        let (r, h) = (0.0075, 0.015);
+        let base = Point3::new(1.0e5, -2.0e5, 5.0e4);
+        let mut k = Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_cylinder(&mut k, base, r, h).unwrap();
+        let store = no_attributes();
+        let attrs = PropertyAttributes {
+            store: &store,
+            key_of: &|_| ObjectKey(0),
+        };
+        let c = brep_mass_properties_estimated(
+            &k,
+            &mut b,
+            1e-8,
+            &MassPropertyRequest::centroidal(),
+            &attrs,
+        )
+        .unwrap();
+        let near = |got: f64, want: f64, rel: f64| (got - want).abs() <= rel * want.abs();
+        let volume = PI * r * r * h;
+        assert!(near(c.volume, volume, 1e-7), "{c:?}");
+        let centre = base + Vec3::new(0.0, 0.0, h / 2.0);
+        assert!((c.centroid - centre).length() <= 1e-7 * r, "{c:?}");
+        let across = volume * (3.0 * r * r + h * h) / 12.0;
+        let along = volume * r * r / 2.0;
+        assert!(near(c.inertia.x, across, 1e-6), "{c:?}");
+        assert!(near(c.inertia.y, across, 1e-6), "{c:?}");
+        assert!(near(c.inertia.z, along, 1e-6), "{c:?}");
+        // about the base centre: across the axis gains m (h/2)^2, along it nothing
+        let p = brep_mass_properties_estimated(
+            &k,
+            &mut b,
+            1e-8,
+            &MassPropertyRequest::api(1.0, base),
+            &attrs,
+        )
+        .unwrap();
+        let shifted = across + volume * h * h / 4.0;
+        assert!(near(p.inertia.x, shifted, 1e-6), "{p:?}");
+        assert!(near(p.inertia.y, shifted, 1e-6), "{p:?}");
+        assert!(near(p.inertia.z, along, 1e-6), "{p:?}");
+    }
+
+    /// #27205: a body far from the origin holding a curve of a kind with no transform is not
+    /// moved to be measured: it is measured where it stands, as it was before far bodies were
+    /// moved. A 2 mm cube at (1e5, -2e5, 5e4), 1e5 of its sizes out, with one edge's curve
+    /// replaced by a Hermite curve along the same segment: a move of it refuses, the body is
+    /// told apart before any move is tried ([`moves_by_itself`]), and the cube still has
+    /// volume 8 and area 24, exactly, its faces' integrands being constant, as the #15021
+    /// plate's. The plain cube beside it is moved.
+    #[test]
+    fn a_far_body_that_cannot_be_moved_is_measured_where_it_stands() {
+        use crate::curve::hermite_curve::HermiteCurve;
+        let corner = Point3::new(1.0e5, -2.0e5, 5.0e4);
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, corner, 2.0, 2.0, 2.0).unwrap();
+        let plain = b.clone_standing_for_self_keeping_definitions().unwrap();
+        let e = edges(&b).unwrap()[0];
+        let [v0, v1] = b.edge(e).unwrap().vertices;
+        let (p0, p1) = (b.vertex(v0).unwrap().point, b.vertex(v1).unwrap().point);
+        let owner = b.edge(e).unwrap().curve.as_ref().unwrap().owner();
+        let mut hermite = Curve::from(HermiteCurve::new(p0, p1 - p0, p1, p1 - p0, 3));
+        let _ = hermite.set_owner(owner, None);
+        b.edge_mut(e).unwrap().curve = Some(hermite);
+        assert!(moves_by_itself(&QueryTopology::Prepared(&plain)).unwrap());
+        assert!(!moves_by_itself(&QueryTopology::Prepared(&b)).unwrap());
+        // a move of this body refuses
+        let to_origin = Axis2Placement::new(Point3::ZERO - corner, Vec3::X, Vec3::Y);
+        let mut copy = b.clone_standing_for_self_keeping_definitions().unwrap();
+        assert!(transform(&mut k, &mut copy, &to_origin, None, false).is_err());
+        let store = no_attributes();
+        let attrs = PropertyAttributes {
+            store: &store,
+            key_of: &|_| ObjectKey(0),
+        };
+        let m = brep_mass_properties_estimated(
+            &k,
+            &mut b,
+            1e-8,
+            &MassPropertyRequest::centroidal(),
+            &attrs,
+        )
+        .unwrap();
+        assert_eq!(m.volume, 8.0, "{m:?}");
+        assert_eq!(m.area, 24.0, "{m:?}");
+        assert!(
+            (m.centroid - (corner + Vec3::new(1.0, 1.0, 1.0))).length() <= 1e-9,
+            "{m:?}"
+        );
     }
 
     /// [`brep_properties_in_box_terms`] returns [`brep_properties_in_box`]'s total bit for

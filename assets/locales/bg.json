@@ -1123,6 +1123,7 @@
   "color.linear": "Показване на цветовите стойности в линейно пространство 0-1",
   "color.saturation_value": "Наситеност и яркост",
   "color.selected": "Избран цвят",
+  "config.update": "Актуализация",
   "contact.components_count": "{count} компонента",
   "contact.enabled_label": "включено",
   "coupling.gear_1": "Зъбно колело 1",

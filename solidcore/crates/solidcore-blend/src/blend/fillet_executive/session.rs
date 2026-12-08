@@ -1465,9 +1465,10 @@ fn end_passing_over_end_face(
         operation,
         crate::error::blend::BlendFailure::NoRoom(NoRoomReason::EndPassesOverEndFace),
     )
-    .with_fit(crate::error::Fit::new(
+    .with_fit(crate::error::Fit::closed(
         fit,
         crate::error::FitMeasure::Radius,
+        crate::error::Bound::AtMost,
         edge_object.as_ref().and_then(TargetEdge::of_fillet_object),
     ));
     if let Some(v) = vertex {
@@ -3721,6 +3722,24 @@ impl<'target> FilletSession<'target> {
         self.objects.roll_over_ends = ends;
     }
 
+    /// Not the fork's (owner 2026-12-06: overflow builds): whether a concave blend (one that
+    /// adds material) whose rail runs off its face across convex rims is trimmed by the
+    /// planar walls beyond them (keep-surface overflow) instead of refused as a concave
+    /// overflow. On by default; the ops blend turns it off only to build again a blend that
+    /// took the trim ([`Self::took_concave_overflow_trim`]) and then failed, so it gets the
+    /// refusal it had before the trim. Set it before [`Self::do_filleting`].
+    pub fn set_concave_overflow_trim(&mut self, on: bool) {
+        self.executive.concave_overflow_trim = on;
+    }
+
+    /// Whether this session's blends took the trim of [`Self::set_concave_overflow_trim`]
+    /// (a rail's run off its face handed to the walls beyond it), whatever the session's
+    /// outcome.
+    #[must_use]
+    pub fn took_concave_overflow_trim(&self) -> bool {
+        self.executive.took_concave_overflow_trim
+    }
+
     /// How chamfers meeting at a vertex where every edge is chamfered close the corner
     /// (the blend corner's chamfer event, WR-716): the Mitre (the chamfer planes run on to
     /// meet each other) or the Facet (one plane through the rails' crossings), refused
@@ -5340,6 +5359,36 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
                         FilletObject::Topology(FilletBody::Target, EntityRef::Face(face))
                     }),
                     at: f.at,
+                    smooth_bound: f.smooth_bound,
+                }
+            }),
+        )
+    }
+
+    fn creation_unseeded_wall_fit(
+        &mut self,
+        k: &Kernel,
+        solver: FilletObject,
+        margin: f64,
+    ) -> Result<Option<crate::blend::fillet_executive::p3::FaceFit<FilletObject>>> {
+        let FilletObject::Solver(id) = solver else {
+            return Err(invalid("object is not a solver"));
+        };
+        let current = self
+            .solvers
+            .get(id.0 as usize)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| invalid("solver is not live in this session"))?;
+        Ok(
+            fit_size::unseeded_wall_fit(k, self.target, current, margin)?.map(|f| {
+                crate::blend::fillet_executive::p3::FaceFit {
+                    size: f.size,
+                    kind: f.kind,
+                    face: f.face.map(|face| {
+                        FilletObject::Topology(FilletBody::Target, EntityRef::Face(face))
+                    }),
+                    at: f.at,
+                    smooth_bound: f.smooth_bound,
                 }
             }),
         )
@@ -6910,6 +6959,9 @@ impl crate::blend::fillet_solver::p5::RailClassificationContext for SessionRollO
         self.classification()
             .classify(k, target, pseudo, face, class)
     }
+    fn trims_concave_overflow(&self) -> bool {
+        self.executive.concave_overflow_trim
+    }
     fn continued_cliff(&self, vertex: VertexId, edge: EdgeId) -> Option<FaceId> {
         use crate::blend::blend_corner::BlendCornerEvent;
         let corner = session_corner_of_vertex(self.executive, vertex)?;
@@ -7230,7 +7282,11 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
         let Some(corner) = self.corners.get(id.0 as usize) else {
             return Ok(None);
         };
-        if corner.corner_type() != FilletCornerType::NByTwo || !corner.is_mitre() {
+        // Couple two-edge mitred corners and TightCorner joins so `overflow_first` never splits
+        // a TightCorner bridge away from its flanking straight rounds on sharp acute noses.
+        let coupled = corner.tight_corner.is_some()
+            || (corner.corner_type() == FilletCornerType::NByTwo && corner.is_mitre());
+        if !coupled {
             return Ok(None);
         }
         let (first, second) = corner.filleted_edgeuses()?;
@@ -10412,9 +10468,10 @@ impl SessionObjects<'_> {
             crate::blend::fillet_executive::p3::FitKind::Radius,
         );
         let mut failure = crate::error::Failure::new(OP_JOIN, BlendFailure::NoRoom(reason))
-            .with_fit(crate::error::Fit::new(
+            .with_fit(crate::error::Fit::closed(
                 fit,
                 crate::error::FitMeasure::Radius,
+                crate::error::Bound::AtMost,
                 edge_object.as_ref().and_then(TargetEdge::of_fillet_object),
             ));
         if let Some(v) = vertex {
@@ -11156,6 +11213,59 @@ mod tests {
                 "the edge's box {size} against the curve's {whole}"
             );
         }
+    }
+
+    /// The reported rim size, on one shared multi-span spline. Count box candidates,
+    /// rather than elapsed time: giving every edge the whole curve's hull retains all
+    /// 426² ordered pairs. Local span hulls must discard at least nine tenths of them.
+    #[test]
+    fn a_426_span_rims_edge_boxes_prune_distant_pairs() {
+        use crate::geom::extent1d::Extent1d;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::math::CPoint;
+
+        let k = Kernel::new(&crate::kernel::KernelOptions::default());
+        let spans = 426_u32;
+        // A clamped cubic with 429 control points has 426 nonzero knot spans.
+        // Its control polygon follows a radius-269 ring (538 mm overall).
+        let points: Vec<CPoint> = (0..=spans + 2)
+            .map(|i| {
+                let a = 2.0 * std::f64::consts::PI * f64::from(i) / f64::from(spans + 2);
+                CPoint::new(269.0 * det::cos(a), 269.0 * det::sin(a), 0.0, 1.0)
+            })
+            .collect();
+        let mut knots = vec![0.0; 4];
+        knots.extend((1..spans).map(f64::from));
+        knots.extend([f64::from(spans); 4]);
+        let curve = Curve::from(
+            BSplineCurve::from_data(3, points.len() - 1, knots.len() - 1, 3, &points, &knots)
+                .unwrap(),
+        );
+        let boxes: Vec<_> = (0..spans)
+            .map(|i| {
+                let interval = Extent1d::from_min_max(f64::from(i), f64::from(i + 1));
+                let bounds = edge_hull_box(&k, &curve, &interval).unwrap();
+                for j in 0..=4 {
+                    let p = curve
+                        .evaluate_point(&k, interval.evaluate(f64::from(j) / 4.0))
+                        .unwrap();
+                    assert!(bounds.contains_point(p, 1e-9));
+                }
+                bounds
+            })
+            .collect();
+        let candidates = boxes
+            .iter()
+            .flat_map(|a| boxes.iter().map(move |b| (a, b)))
+            .filter(|(a, b)| !a.are_disjoint(b, 0.0))
+            .count();
+        // Each cubic span lies in four neighbouring control points' hull. Even
+        // including the spans at its knot endpoints, that angular footprint is
+        // below 0.1 radians; distant portions of the ring have disjoint boxes.
+        assert!(
+            candidates < boxes.len() * boxes.len() / 10,
+            "{candidates} candidates"
+        );
     }
 
     /// The per-rail band reach bound stays close to the true band width (instead of the whole

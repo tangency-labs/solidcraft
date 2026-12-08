@@ -2,21 +2,16 @@
 //! Native edge intervals are intrinsic; analytic conic angles are mapped through
 //! the public exact form adapter, never used as rational spline parameters.
 use super::curve_pieces;
+use cad_values::Vec3;
 use solidcraft_engine::{
     doc::{
         forms::{NativeGuide, NativeGuides},
         kernel::{Body, DisplayGuidePoint},
     },
-    geom::{
-        brep::eval::SurfaceEval,
-        bspline::{CurveN, HPoint, NurbsSurface},
-        tess::{EvalSurface, from_kernel},
-    },
+    geom::bspline::{CurveN, HPoint, NurbsSurface},
 };
-use solidcraft_kernel::api::record::{
-    Vec3,
-    brep::{Curve, Curve2, Loop, Surface},
-};
+use solidcraft_kernel::api::eval::{RecordEval as _, SurfaceEval as _, SurfaceForm};
+use solidcraft_kernel::api::record::brep::{Curve, Curve2, Loop, Surface};
 use solidcraft_kernel::curves::pcurve_eval;
 use std::collections::{BTreeMap, btree_map::Entry};
 
@@ -162,15 +157,14 @@ fn guide_surface(surface: &Surface, remaining: &mut usize) -> Result<GuideSurfac
             );
         }
     }
-    match SurfaceEval::new(surface).map_err(|error| error.to_string())? {
-        SurfaceEval::Eval(EvalSurface::Plane { origin, du, dv }, _) => {
-            Ok(GuideSurface::Plane { origin: from_kernel(origin), du: from_kernel(du), dv: from_kernel(dv) })
-        }
-        SurfaceEval::Eval(EvalSurface::Nurbs { degree, knots, ctrl, .. }, _) => {
+    let evaluated = solidcraft_kernel::record_eval().surface(surface).map_err(|error| error.to_string())?;
+    match evaluated.form() {
+        SurfaceForm::Plane { origin, du, dv } => Ok(GuideSurface::Plane { origin, du, dv }),
+        SurfaceForm::Nurbs { degree, knots, ctrl, .. } => {
             let surface = NurbsSurface::from_homogeneous(
                 degree,
-                knots,
-                ctrl.into_iter().map(|point| HPoint { x: point[0], y: point[1], z: point[2], w: point[3] }).collect(),
+                knots.map(<[f64]>::to_vec),
+                ctrl.iter().map(|point| HPoint { x: point[0], y: point[1], z: point[2], w: point[3] }).collect(),
             )
             .map_err(|error| error.to_string())?;
             Ok(GuideSurface::Nurbs(surface))
@@ -289,15 +283,13 @@ fn source_curve(source: &Curve, range: [f64; 2], remaining: &mut usize) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_engine::geom::Vec3Geom as _;
-    use solidcraft_engine::{
-        doc::{
-            forms::NativeGuide,
-            kernel::{self, DisplayGuide},
-        },
-        geom::brep::eval::CurveEval,
+    use solidcraft_engine::doc::{
+        forms::NativeGuide,
+        kernel::{self, DisplayGuide},
     };
+    use solidcraft_engine::geom::Vec3Geom as _;
     use solidcraft_kernel::api::record::brep::Frame;
+    use solidcraft_kernel::services::brep::eval::CurveEval;
 
     fn frame() -> Frame {
         Frame { origin: [3.0, -2.0, 1.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }

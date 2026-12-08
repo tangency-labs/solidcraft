@@ -111,6 +111,11 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
             json!({"type": "cone", "base": o, "radius": "cone.radius", "top_radius": "cone.top_radius", "height": "cone.height",
                 "references": [{"edge": o, "distance": "cone.reference1"}, {"edge": o, "distance": "cone.reference2"}]}),
         ),
+        (
+            "wedge",
+            json!({"type": "wedge", "corner": ["wdg.x", "wdg.y", "wdg.z"], "length": "wdg.length", "width": "wdg.width", "height": "wdg.height",
+                "top_x_min": "wdg.x0", "top_x_max": "wdg.x1", "top_z_min": "wdg.z0", "top_z_max": "wdg.z1"}),
+        ),
         ("combine", json!({"type": "combine", "target": "A", "tools": ["B"], "operation": "join"})),
         (
             "finger_joint",
@@ -451,6 +456,12 @@ pub(super) fn with_refs(name: &str, mut v: Value) -> Value {
     };
     if let (Some(o), Some(e)) = (v.as_object_mut(), extra.as_object()) {
         o.extend(e.clone());
+    }
+    // A flange's profile sketch (#3516), so the walks see that reference as well.
+    if name == "sheet_flange"
+        && let Some(o) = v.as_object_mut()
+    {
+        o.insert("profile".into(), json!(2));
     }
     v
 }
