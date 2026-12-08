@@ -4,20 +4,8 @@ use solidcraft_render::job::CancelToken;
 use std::{error::Error, fs, path::Path};
 
 type Face = [[f64; 3]; 3];
-const BOX: [[usize; 3]; 12] = [
-    [0, 3, 1],
-    [1, 3, 2],
-    [4, 5, 7],
-    [5, 6, 7],
-    [0, 1, 4],
-    [1, 5, 4],
-    [1, 2, 5],
-    [2, 6, 5],
-    [2, 3, 6],
-    [3, 7, 6],
-    [3, 0, 7],
-    [0, 4, 7],
-];
+const BOX: [[usize; 3]; 12] =
+    [[0, 3, 1], [1, 3, 2], [4, 5, 7], [5, 6, 7], [0, 1, 4], [1, 5, 4], [1, 2, 5], [2, 6, 5], [2, 3, 6], [3, 7, 6], [3, 0, 7], [0, 4, 7]];
 fn geometry(dx: f64, dz: f64) -> (Vec<Face>, Vec<Face>) {
     let make = |points: [[f64; 2]; 4], lo, hi| {
         BOX.map(|f| {
@@ -76,9 +64,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         [op] if op == "--synthetic" => geometry(0., 0.),
         [a, b] => (load(Path::new(a))?, load(Path::new(b))?),
         _ => {
-            return Err(
-                "usage: penumbra_bonded_support --synthetic | CLOSED_GLASS EXTRUDED_CARRIER".into(),
-            );
+            return Err("usage: penumbra_bonded_support --synthetic | CLOSED_GLASS EXTRUDED_CARRIER".into());
         }
     };
     let bond = certify_bonded_support(&a, &b, &CancelToken::default())?;
@@ -97,19 +83,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .map(|t| {
                     let v = t.map(|p| p.map(|x| x as f32));
                     if v.map(|p| p.map(f64::from)) != *t {
-                        return Err(
-                            "GPU bond probe needs exactly representable retained Float32 input"
-                                .into(),
-                        );
+                        return Err("GPU bond probe needs exactly representable retained Float32 input".into());
                     }
                     Ok(v)
                 })
                 .collect()
         };
-        println!(
-            "native_bond_hit_receipt: {:?}",
-            probe_bonded_native_hits(&packed(&a)?, &packed(&b)?, &CancelToken::default())?
-        );
+        println!("native_bond_hit_receipt: {:?}", probe_bonded_native_hits(&packed(&a)?, &packed(&b)?, &CancelToken::default())?);
     }
     assert_eq!(bond.classify_hit(usize::MAX, [0.; 3]), BondHit::Outside);
     Ok(())
@@ -122,24 +102,11 @@ mod tests {
         let (a, b) = geometry(0., 0.);
         let bond = certify_bonded_support(&a, &b, &CancelToken::default()).unwrap();
         assert_eq!(bond.bonded_glass_primitive_count(), 6);
-        let classes = (0..a.len())
-            .map(|i| bond.classify_hit(i, [1.5, 1.5, 0.]))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            classes.iter().filter(|&&v| v == BondHit::Interior).count(),
-            1
-        );
+        let classes = (0..a.len()).map(|i| bond.classify_hit(i, [1.5, 1.5, 0.])).collect::<Vec<_>>();
+        assert_eq!(classes.iter().filter(|&&v| v == BondHit::Interior).count(), 1);
         assert!(bond.count_verified_center_witnesses() > 0);
-        assert!(
-            a.iter()
-                .enumerate()
-                .any(|(i, _)| bond.classify_hit(i, [2., 2., 0.]) == BondHit::Boundary)
-        );
-        assert!(
-            a.iter()
-                .enumerate()
-                .all(|(i, _)| bond.classify_hit(i, [1.5, 1.5, 1e-14]) == BondHit::Outside)
-        );
+        assert!(a.iter().enumerate().any(|(i, _)| bond.classify_hit(i, [2., 2., 0.]) == BondHit::Boundary));
+        assert!(a.iter().enumerate().all(|(i, _)| bond.classify_hit(i, [1.5, 1.5, 1e-14]) == BondHit::Outside));
     }
     #[test]
     fn rejects_gap_penetration_line_contact_and_broken_carrier() {

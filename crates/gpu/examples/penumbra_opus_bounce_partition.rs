@@ -6,37 +6,45 @@ use solidcraft_engine::{
 };
 use solidcraft_gpu::wavefront;
 use solidcraft_render::job::{CancelToken, CpuHost, JobId, Phase};
-use std::{error::Error, fs, path::Path, time::{Duration,Instant}};
+use std::{
+    error::Error,
+    fs,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 fn capture(s: &mut Session, p: &Value, o: &Path, k: &str) -> Result<(Vec<u8>, Vec<u8>), Box<dyn Error>> {
     let configure = Instant::now();
     let checked = s.execute("render.preflight", p)?;
-    let preflight_ms = configure.elapsed().as_secs_f64()*1000.0;
+    let preflight_ms = configure.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(checked["resolved"]["executor"], wavefront::EXECUTOR_ID);
     fs::write(o.join(format!("{k}-preflight.json")), serde_json::to_vec_pretty(&checked)?)?;
     let submit = Instant::now();
     let mut capsule = prepare(s.scratch(), Kind::Start, p.clone(), CancelToken::default())?;
     let submitted = finish_retained(s, &mut capsule)?;
-    let prepare_submit_ms = submit.elapsed().as_secs_f64()*1000.0;
+    let prepare_submit_ms = submit.elapsed().as_secs_f64() * 1000.0;
     let id: JobId = serde_json::from_value(submitted["job"].clone())?;
     let h = s.render_job_handle(id)?;
     let status = h.wait_timeout(Duration::from_secs(120))?;
     if status.progress.phase != Phase::Completed {
         return Err(format!("{k}: {:?}", status.error).into());
     }
-    let wait_since_submit_ms = submit.elapsed().as_secs_f64()*1000.0 - prepare_submit_ms;
+    let wait_since_submit_ms = submit.elapsed().as_secs_f64() * 1000.0 - prepare_submit_ms;
     let frame = h.frame()?.ok_or("missing frame")?;
     let png = frame.png().to_vec();
     let exr = frame.linear_exr().ok_or("missing master")?.to_vec();
     fs::write(o.join(format!("{k}.png")), &png)?;
     fs::write(o.join(format!("{k}.exr")), &exr)?;
     fs::write(o.join(format!("{k}.json")), serde_json::to_vec_pretty(&status)?)?;
-    fs::write(o.join(format!("{k}-timing.json")),serde_json::to_vec_pretty(&json!({
-        "preflight_ms":preflight_ms,"prepare_submit_ms":prepare_submit_ms,
-        "queue_render_encode_tail_ms":wait_since_submit_ms,
-        "submit_through_ready_ms":prepare_submit_ms+wait_since_submit_ms,
-        "note":"worker may start during submit; GPU-exclusive time is not measured"
-    }))?)?;
+    fs::write(
+        o.join(format!("{k}-timing.json")),
+        serde_json::to_vec_pretty(&json!({
+            "preflight_ms":preflight_ms,"prepare_submit_ms":prepare_submit_ms,
+            "queue_render_encode_tail_ms":wait_since_submit_ms,
+            "submit_through_ready_ms":prepare_submit_ms+wait_since_submit_ms,
+            "note":"worker may start during submit; GPU-exclusive time is not measured"
+        }))?,
+    )?;
     Ok((png, exr))
 }
 fn refusal(s: &mut Session, input: &Value, guard: &str) -> Result<Value, Box<dyn Error>> {
@@ -60,28 +68,36 @@ fn synthetic_guard(host: &solidcraft_render::job::ImageHost, count: usize, repea
         let n = format!("Over-budget part {i}");
         let x = 5.0 * i as f64;
         let material = if repeated { 5 } else { i + 5 };
-        s.execute("solid.box", &json!({
-            "length":4,"width":4,"height":3,"body_name":n,"corner":[x,0,0],"operation":"new"
-        }))?;
-        s.execute("appearance.assign", &json!({
-            "bodies":[n],"color":"#b9b9b9","opacity":1.0,
-            "pbr":{"metallic":1.0,"roughness":0.45,"dielectric_ior":1.5}
-        }))?;
-        let mut b=json!({"body_index":i,"body_name":n,"frame":{"origin":[x,0,3],"u":[4,0,0],"v":[0,4,0]},
+        s.execute(
+            "solid.box",
+            &json!({
+                "length":4,"width":4,"height":3,"body_name":n,"corner":[x,0,0],"operation":"new"
+            }),
+        )?;
+        s.execute(
+            "appearance.assign",
+            &json!({
+                "bodies":[n],"color":"#b9b9b9","opacity":1.0,
+                "pbr":{"metallic":1.0,"roughness":0.45,"dielectric_ior":1.5}
+            }),
+        )?;
+        let mut b = json!({"body_index":i,"body_name":n,"frame":{"origin":[x,0,3],"u":[4,0,0],"v":[0,4,0]},
             "base_color_mode":"replace","flip_v":true,"normal_strength":1});
-        for (f,role) in [
-            ("base_color_srgb","base_color"), ("normal_opengl","normal_open_gl"),
-            ("roughness_linear","roughness"), ("metallic_linear","metallic"),
+        for (f, role) in [
+            ("base_color_srgb", "base_color"),
+            ("normal_opengl", "normal_open_gl"),
+            ("roughness_linear", "roughness"),
+            ("metallic_linear", "metallic"),
         ] {
-            b[f]=json!(format!("builtin://SURF-{material:03}/{role}"));
+            b[f] = json!(format!("builtin://SURF-{material:03}/{role}"));
         }
         bindings.push(b);
     }
-    let input=json!({"progressive":true,"experimental_executor":"wavefront_v2","samples":4,"max_depth":2,
+    let input = json!({"progressive":true,"experimental_executor":"wavefront_v2","samples":4,"max_depth":2,
         "linear_exr":true,"lighting":{"environment":[0.13,0.18,0.21]},
         "settings":{"width":128,"height":80,"camera":{"target":[80,0,2],"yaw":-0.44,"pitch":0.65,"distance":190,"fov":0.75}},
         "raytrace":{"textures":bindings}});
-    refusal(&mut s,&input,if repeated {"thirty-two body bindings"} else {"32 MiB/device binding limit"})
+    refusal(&mut s, &input, if repeated { "thirty-two body bindings" } else { "32 MiB/device binding limit" })
 }
 fn main() -> Result<(), Box<dyn Error>> {
     use solidcraft_engine::doc::{apply_point, apply_vector, render_resources::HdrId};
@@ -159,11 +175,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     assert_eq!(atlas.len(), 22);
     let count: u64 = inv["bodies"].as_array().unwrap().iter().map(|b| b["triangles"].as_u64().unwrap()).sum();
     assert_eq!(count, 11480);
-    fs::write(out.join("inventory.json"), serde_json::to_vec_pretty(&json!({
-        "true_opus_source_positions_and_targets_match":true, "triangles":count,
-        "distinct_role_map_digests":atlas, "original_targets":info["native_scene"],
-    }))?)?;
-    if a.get(5).is_some_and(|s| s == "--inventory") { return Ok(()); }
+    fs::write(
+        out.join("inventory.json"),
+        serde_json::to_vec_pretty(&json!({
+            "true_opus_source_positions_and_targets_match":true, "triangles":count,
+            "distinct_role_map_digests":atlas, "original_targets":info["native_scene"],
+        }))?,
+    )?;
+    if a.get(5).is_some_and(|s| s == "--inventory") {
+        return Ok(());
+    }
     let detail = a.get(5).is_some_and(|s| s == "--detail");
     let timed = a.get(5).is_some_and(|s| s == "--timed");
     assert!(a.get(5).is_none() || detail || timed);
@@ -195,17 +216,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     if timed {
         p["raytrace"] = json!({"textures":mapped});
         p["lighting"].as_object_mut().ok_or("lighting")?.remove("area_lights");
-        fs::write(out.join("parameters.json"),serde_json::to_vec_pretty(&p)?)?;
-        for seed in [791,271828] {
-            p["seed"]=json!(seed);
-            p["max_depth"]=json!(2);
-            capture(&mut scene,&p,out,&format!("seed-{seed}-mapped-depth2"))?;
-            p["max_depth"]=json!(3);
-            capture(&mut scene,&p,out,&format!("seed-{seed}-mapped-depth3"))?;
-            let mut plain=p.clone();
-            plain["max_depth"]=json!(2);
+        fs::write(out.join("parameters.json"), serde_json::to_vec_pretty(&p)?)?;
+        for seed in [791, 271828] {
+            p["seed"] = json!(seed);
+            p["max_depth"] = json!(2);
+            capture(&mut scene, &p, out, &format!("seed-{seed}-mapped-depth2"))?;
+            p["max_depth"] = json!(3);
+            capture(&mut scene, &p, out, &format!("seed-{seed}-mapped-depth3"))?;
+            let mut plain = p.clone();
+            plain["max_depth"] = json!(2);
             plain.as_object_mut().ok_or("scene")?.remove("raytrace");
-            capture(&mut scene,&plain,out,&format!("seed-{seed}-scalar-depth2"))?;
+            capture(&mut scene, &plain, out, &format!("seed-{seed}-scalar-depth2"))?;
         }
         return Ok(());
     }
@@ -215,24 +236,27 @@ fn main() -> Result<(), Box<dyn Error>> {
         let mut ordinary = Session::new(solidcraft_io::read_design(&bytes)?);
         ordinary.set_render_job_host(Some(CpuHost::cooperative()))?;
         ordinary.register_render_job_host(wavefront::host()?)?;
-        refusal(&mut ordinary,&p,"sixteen body bindings")?
+        refusal(&mut ordinary, &p, "sixteen body bindings")?
     };
-    fs::write(out.join("verified-guards.json"), serde_json::to_vec_pretty(&json!({
-        "same_exact_document_ordinary_host":normal_refusal,
-        "33_repeated_material_bindings":synthetic_guard(&atlas_host,33,true)?,
-        "35_unique_maps":synthetic_guard(&atlas_host,11,false)?,
-        "49_spp":refusal(&mut scene, &{
-            let mut over=p.clone();
-            over["samples"]=json!(49);
-            over
-        }, "48 samples")?,
-        "over_pixels":refusal(&mut scene, &{
-            let mut over=p.clone();
-            over["settings"]["width"]=json!(512);
-            over["settings"]["height"]=json!(272);
-            over
-        }, "131072 pixels")?
-    }))?)?;
+    fs::write(
+        out.join("verified-guards.json"),
+        serde_json::to_vec_pretty(&json!({
+            "same_exact_document_ordinary_host":normal_refusal,
+            "33_repeated_material_bindings":synthetic_guard(&atlas_host,33,true)?,
+            "35_unique_maps":synthetic_guard(&atlas_host,11,false)?,
+            "49_spp":refusal(&mut scene, &{
+                let mut over=p.clone();
+                over["samples"]=json!(49);
+                over
+            }, "48 samples")?,
+            "over_pixels":refusal(&mut scene, &{
+                let mut over=p.clone();
+                over["settings"]["width"]=json!(512);
+                over["settings"]["height"]=json!(272);
+                over
+            }, "131072 pixels")?
+        }))?,
+    )?;
     let authored = capture(&mut scene, &p, out, "subset-authored-maps")?;
     assert_ne!(authored.0, control.0);
     assert_ne!(authored.1, control.1);

@@ -2,7 +2,34 @@
 
 This report contains aggregate evidence only; it does not include CAD or retained-ray payloads. This experiment neither enables the crossing nor runs shade, film, denoising, or a full image. Its diagnostic dispatch uses production `pack`, packed Wavefront BVH, and `trace`, with explicit source-occurrence bindings already checked against separate scene manifests. Shader diagnostic emits nearest occurrence/facing/position; it does not authorize hits for optical shading. Inputs are exact retained Float32 meshes, not reconstructed primitives.
 
-- Primary straight cohort: 2,028 lattice launches, 12 axis/sloped families. Excluded 10 unresolved represented-ray cases and 64 definite empty cases. The native diagnostic currently returns an error on misses, so the 64 are **not** submitted or validated on GPU. 1,954 first hits and 326 inward second queries, combined 2,280. Native hit owner and front/back orientation agree exactly with rational reference on both input orders on RX 9070 XT and software Vulkan. Worst hit-position errors: 0.000012753 and 0.000012384 mm respectively. 75 glass-first/opaque-inside geometric segment length pairs; max discrepancy 0.000012245 mm on either backend.
+## Straight rays: two classifications of the nominal lattice
+
+The committed exact-lattice CPU receipt and the represented-ray native
+diagnostic each report 2,028 launches over 12 axis/sloped families. Their
+aggregate classifications differ and are not interchangeable:
+
+| Population | Definite empty | Unresolved | First hits | Interior opaque segments |
+| --- | ---: | ---: | ---: | ---: |
+| Exact-lattice CPU receipt | 64 | 134 | 1,830 | 71 |
+| Represented-ray native diagnostic | 64 | 10 | 1,954 | 75 |
+
+The represented-ray result accounts for 124 more first hits and four more
+interior opaque segment pairs in aggregate. The public receipts do not
+contain a matched per-launch classification table, so they cannot identify
+which rays changed categories or isolate why. These are net differences,
+not a verified crosswalk.
+
+Only the 1,954 eligible represented-ray first hits and 326 inward second
+queries were submitted to the native diagnostic (2,280 queries, not 2,280
+unique launches). All 10 unresolved represented rays and all 64 empty rays
+were excluded; the native diagnostic returns an error on misses, so these
+categories were not validated on the GPU. For the submitted queries, native
+hit owner and front/back orientation agree exactly with the represented-ray
+rational reference on both input orders on RX 9070 XT and software Vulkan.
+Worst hit-position errors are 0.000012753 mm and 0.000012384 mm respectively.
+For the 75 represented-ray glass-first/opaque-inside segment pairs, the
+maximum length discrepancy is 0.000012245 mm on either backend.
+
 - Refracted second leg: 322 CPU Snell continuations from actual exact first glass triangle face normals, explicit monochromatic test IOR 1.52. 0.0005 mm inward offset along transmitted direction; origins/directions uploaded to Float32. Independently validate represented origin glass occupancy 1 and opaque occupancy 0. Rational next-hit oracle uses a conservatively padded float64 shortlist then exact predicate and tie checks. Transmission angles differed by 1.7189–46.8021° from the straight continuation. Of 322, 33 next hit the cradle and 289 next exit the glass. 53 of the previous straight-contact rays now exit; 11 of the previous straight-exit rays now reach the cradle. Exact offset-to-cradle intervals on the 33 range from 7.1342 to 11.7335 mm. All 322 match on both native input orders and both Vulkan adapters. No Fresnel or Beer application, smooth-surface normal mapping, roughness, spectral transport, or complex material indices are claimed.
 - Synthetic exact ties/edges are refused by the independent oracle; actual unresolved represented rays are not sent to GPU. No claim of production tie/refusal or arbitrary crossing admission. Next: compare actual Wavefront BSDF-produced continuations with independent Snell plus Fresnel, then integrate Beer on the correctly ordered native segment and test separated-vs-crossing paths before considering a guarded production gate.
 

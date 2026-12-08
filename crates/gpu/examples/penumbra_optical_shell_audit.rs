@@ -20,9 +20,7 @@ fn divide(mesh: &[Triangle]) -> Vec<Triangle> {
 }
 fn synthetic() -> Result<OpticalShellAudit, Box<dyn Error>> {
     let p = [[0., 0., 0.], [8., 0., 0.], [0., 8., 0.], [0., 0., 8.]];
-    let mut m: Vec<_> = [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]]
-        .map(|t| t.map(|i| p[i]))
-        .to_vec();
+    let mut m: Vec<_> = [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]].map(|t| t.map(|i| p[i])).to_vec();
     for _ in 0..7 {
         m = divide(&m);
     }
@@ -33,31 +31,15 @@ fn synthetic() -> Result<OpticalShellAudit, Box<dyn Error>> {
     assert!(!audit.used_robust_plane_fallback);
     assert!((audit.positive_volume_mm3 - 512. / 6.).abs() < 1e-10);
     assert!(audit.exact_pair_tests < m.len() * 10);
-    let mut small = divide(&[
-        [p[0], p[2], p[1]],
-        [p[0], p[1], p[3]],
-        [p[0], p[3], p[2]],
-        [p[1], p[2], p[3]],
-    ]);
+    let mut small = divide(&[[p[0], p[2], p[1]], [p[0], p[1], p[3]], [p[0], p[3], p[2]], [p[1], p[2], p[3]]]);
     small[0].swap(1, 2);
-    assert!(
-        audit_optical_shell(&small, [-9., 2., 3.], [0.; 3], [8.; 3], &c)
-            .unwrap_err()
-            .message
-            .contains("winding")
-    );
+    assert!(audit_optical_shell(&small, [-9., 2., 3.], [0.; 3], [8.; 3], &c).unwrap_err().message.contains("winding"));
     assert!(audit_optical_shell(&m, [f32::NAN; 3], [0.; 3], [8.; 3], &c).is_err());
-    let tet = [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]]
-        .map(|f| f.map(|i| Vec3::new(p[i][0] as f64, p[i][1] as f64, p[i][2] as f64)));
+    let tet = [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]].map(|f| f.map(|i| Vec3::new(p[i][0] as f64, p[i][1] as f64, p[i][2] as f64)));
     assert!((winding_at(&tet, Vec3::new(1., 1., 1.)).unwrap().abs() - 1.).abs() < 1e-12);
     assert!(winding_at(&tet, Vec3::new(-1., 1., 1.)).unwrap().abs() < 1e-12);
     c.cancel();
-    assert_eq!(
-        audit_optical_shell(&m, [-9., 2., 3.], [0.; 3], [8.; 3], &c)
-            .unwrap_err()
-            .code,
-        ErrorCode::Cancelled
-    );
+    assert_eq!(audit_optical_shell(&m, [-9., 2., 3.], [0.; 3], [8.; 3], &c).unwrap_err().code, ErrorCode::Cancelled);
     Ok(audit)
 }
 fn load(path: &Path) -> Result<Vec<Triangle>, Box<dyn Error>> {
@@ -196,10 +178,7 @@ mod contact_reference;
 fn pair(paths: [&Path; 2], packed: bool, classify_all: bool) -> Result<(), Box<dyn Error>> {
     fn world(p: &Path, packed: bool) -> Result<Vec<[Vec3; 3]>, Box<dyn Error>> {
         if packed {
-            return Ok(load(p)?
-                .into_iter()
-                .map(|t| t.map(|q| Vec3::new(q[0].into(), q[1].into(), q[2].into())))
-                .collect());
+            return Ok(load(p)?.into_iter().map(|t| t.map(|q| Vec3::new(q[0].into(), q[1].into(), q[2].into()))).collect());
         }
         let count = fs::metadata(p)?.len();
         if count > 8 + 100_000 * 72 {
@@ -226,8 +205,13 @@ fn pair(paths: [&Path; 2], packed: bool, classify_all: bool) -> Result<(), Box<d
     if a.is_empty() || b.is_empty() {
         return Err("empty world pair".into());
     }
-    if classify_all && a.iter().chain(&b).flatten().flat_map(|p| [p.x,p.y,p.z])
-        .any(|v| !v.is_finite() || v.abs()>1e12 || (v!=0. && v.abs()<2.0_f64.powi(-128))) {
+    if classify_all
+        && a.iter()
+            .chain(&b)
+            .flatten()
+            .flat_map(|p| [p.x, p.y, p.z])
+            .any(|v| !v.is_finite() || v.abs() > 1e12 || (v != 0. && v.abs() < 2.0_f64.powi(-128)))
+    {
         return Err("inter-body classification input outside exact predicate domain".into());
     }
     if classify_all && a.iter().chain(&b).any(|&t| !contact_geometry::nondegenerate(t)) {
@@ -248,7 +232,7 @@ fn pair(paths: [&Path; 2], packed: bool, classify_all: bool) -> Result<(), Box<d
     let mut visits = 0usize;
     let mut tested = 0usize;
     let mut contact = None;
-    let mut subclasses = [0usize;4];
+    let mut subclasses = [0usize; 4];
     'all: for (i, &t) in a.iter().enumerate() {
         let mut query = index.query(t)?;
         loop {
@@ -273,38 +257,30 @@ fn pair(paths: [&Path; 2], packed: bool, classify_all: bool) -> Result<(), Box<d
                     Contact::BoundaryOrUnresolved => 3,
                 };
                 subclasses[kind] += 1;
-                contact.get_or_insert([i,j]);
+                contact.get_or_insert([i, j]);
             } else if forbidden_contact(t, b[j], false) {
                 contact = Some([i, j]);
                 break 'all;
             }
         }
     }
-    println!(
-        "pair\t{}\t{}\t{}\t{}\t{}\t{:?}",
-        if packed { "f32" } else { "f64" },
-        a.len(),
-        b.len(),
-        visits,
-        tested,
-        contact
-    );
+    println!("pair\t{}\t{}\t{}\t{}\t{}\t{:?}", if packed { "f32" } else { "f64" }, a.len(), b.len(), visits, tested, contact);
     if classify_all {
-        println!("contact_classes\t{}\t{}\t{}\t{}",subclasses[0],subclasses[1],subclasses[2],subclasses[3]);
+        println!("contact_classes\t{}\t{}\t{}\t{}", subclasses[0], subclasses[1], subclasses[2], subclasses[3]);
         let bounds = |mesh: &[[Vec3; 3]]| {
             let mut lo = [f64::INFINITY; 3];
             let mut hi = [f64::NEG_INFINITY; 3];
             for v in mesh.iter().flatten() {
-                for (i,c) in [v.x,v.y,v.z].into_iter().enumerate() {
-                    lo[i]=lo[i].min(c);
-                    hi[i]=hi[i].max(c);
+                for (i, c) in [v.x, v.y, v.z].into_iter().enumerate() {
+                    lo[i] = lo[i].min(c);
+                    hi[i] = hi[i].max(c);
                 }
             }
-            (lo,hi)
+            (lo, hi)
         };
-        let (alo,ahi)=bounds(&a);
-        let (blo,bhi)=bounds(&b);
-        let same_support=(0..3).filter(|&i| ahi[i]==blo[i] || bhi[i]==alo[i]).count();
+        let (alo, ahi) = bounds(&a);
+        let (blo, bhi) = bounds(&b);
+        let same_support = (0..3).filter(|&i| ahi[i] == blo[i] || bhi[i] == alo[i]).count();
         println!("support_plane_matches\t{same_support}");
     }
     if contact.is_none() {
@@ -333,9 +309,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     if args.len() == 1 && args[0] == "--opaque-contact-reference" {
         let v = contact_reference::reference_control();
-        println!("opaque_contact_reference\t{}\t{}\t{}",v[0],v[1],v[2]);
+        println!("opaque_contact_reference\t{}\t{}\t{}", v[0], v[1], v[2]);
         let v = contact_reference::bonded_reference_control();
-        println!("bonded_contact_reference\t{}\t{}\t{}",v[0],v[1],v[2]);
+        println!("bonded_contact_reference\t{}\t{}\t{}", v[0], v[1], v[2]);
         return Ok(());
     }
     if args.len() == 2 && args[0] == "--witness" {
@@ -359,10 +335,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let mut files = fs::read_dir(&args[0])?.collect::<Result<Vec<_>, _>>()?;
     files.sort_by_key(|e| e.file_name());
-    for file in files
-        .iter()
-        .filter(|e| e.path().extension().is_some_and(|s| s == "tri"))
-    {
+    for file in files.iter().filter(|e| e.path().extension().is_some_and(|s| s == "tri")) {
         let input = load(&file.path())?;
         let mut lo = [f32::INFINITY; 3];
         let mut hi = [f32::NEG_INFINITY; 3];
@@ -380,21 +353,14 @@ fn main() -> Result<(), Box<dyn Error>> {
                 "{}\tpass\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 label.to_string_lossy(),
                 a.triangles,
-                a.exact_plane_count
-                    .map_or(String::from("none"), |n| n.to_string()),
+                a.exact_plane_count.map_or(String::from("none"), |n| n.to_string()),
                 a.contact_index_bytes,
                 a.query_steps,
                 a.exact_pair_tests,
                 now.elapsed().as_millis(),
                 a.used_robust_plane_fallback
             ),
-            Err(e) => println!(
-                "{}\trefused\t{}\t{:?}\t{}",
-                label.to_string_lossy(),
-                input.len(),
-                e.code,
-                e.message
-            ),
+            Err(e) => println!("{}\trefused\t{}\t{:?}\t{}", label.to_string_lossy(), input.len(), e.code, e.message),
         }
     }
     Ok(())

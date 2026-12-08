@@ -4,8 +4,21 @@ use crate::SolveApp;
 use serde_json::{Value, json};
 use solidcraft_engine::render_preparation::Kind;
 
+fn opt_in(flag: &str) -> bool {
+    std::env::var_os(flag).as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
 pub(super) fn enabled() -> bool {
-    std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_PENUMBRA").as_deref() == Some(std::ffi::OsStr::new("1"))
+    opt_in("SOLIDCRAFT_EXPERIMENTAL_PENUMBRA")
+}
+
+fn make_host() -> Result<solidcraft_engine::render::job::ImageHost, String> {
+    let host = if opt_in("SOLIDCRAFT_EXPERIMENTAL_PENUMBRA_TILED_FINAL") {
+        solidcraft_gpu::wavefront::tiled_final_host()
+    } else {
+        solidcraft_gpu::wavefront::host()
+    };
+    host.map_err(|e| e.to_string())
 }
 
 fn ready(app: &SolveApp) -> bool {
@@ -25,7 +38,8 @@ fn request(app: &SolveApp, manual: bool) -> Result<Value, String> {
     // camera, lighting, bindings and job options. Other launches retain the
     // existing transient draft path rather than silently discarding edits.
     use solidcraft_engine::doc::render_settings::RenderJob;
-    if !manual
+    if std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_PENUMBRA_SAVED_SHOT").as_deref() == Some(std::ffi::OsStr::new("1"))
+        && !manual
         && !v.dirty
         && v.clean_persisted
         && app.session.doc.render.setups.get(&v.name).is_some_and(|s| matches!(s.job, Some(RenderJob::GpuPath { .. })))
@@ -52,9 +66,9 @@ pub(super) fn controls(app: &mut SolveApp, ui: &mut egui::Ui) {
     if !enabled() || !prepare::enabled(app) {
         return;
     }
-    use crate::ui_kit::{Button, button};
+    use crate::ui_kit;
     let label = tr!(app, "render.penumbra.title");
-    crate::ui_kit::section(ui, "penumbra_experimental", &label, false, |ui| {
+    ui_kit::section(ui, "penumbra_experimental", label, false, |ui| {
         ui.small(tr!(app, "render.penumbra.help"));
         if app.render_workspace.view.method != ImageMethod::GpuRaytrace {
             ui.small(tr!(app, "render.penumbra.method"));
@@ -62,8 +76,8 @@ pub(super) fn controls(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         match &app.render_workspace.penumbra_host {
             PathHost::NotStarted => {
-                if button(ui, tr!(app, "render.penumbra.start_device"), Button::Normal).clicked() {
-                    app.render_workspace.penumbra_host.start(|| solidcraft_gpu::wavefront::host().map_err(|e| e.to_string()));
+                if ui_kit::button(ui, tr!(app, "render.penumbra.start_device"), ui_kit::Button::Normal).clicked() {
+                    app.render_workspace.penumbra_host.start(make_host);
                     ui.ctx().request_repaint();
                 }
                 return;
@@ -85,11 +99,11 @@ pub(super) fn controls(app: &mut SolveApp, ui: &mut egui::Ui) {
         let manual = app.render_workspace.penumbra_manual;
         let mut next = manual;
         let manual_label = tr!(app, "render.penumbra.manual");
-        crate::ui_kit::checkbox(ui, &manual_label, &mut next);
+        ui_kit::checkbox(ui, manual_label, &mut next);
         app.render_workspace.penumbra_manual = next;
         let enabled = ready(app);
-        let check = button(ui, tr!(app, "cmd.render_preflight"), Button::Enabled(enabled)).clicked();
-        let start = button(ui, tr!(app, "render.penumbra.render"), Button::Enabled(enabled)).clicked();
+        let check = ui_kit::button(ui, tr!(app, "cmd.render_preflight"), ui_kit::Button::Enabled(enabled)).clicked();
+        let start = ui_kit::button(ui, tr!(app, "render.penumbra.render"), ui_kit::Button::Enabled(enabled)).clicked();
         let result = if check {
             request(app, next).and_then(|params| prepare::begin_ui(app, Kind::Check, params))
         } else if start {

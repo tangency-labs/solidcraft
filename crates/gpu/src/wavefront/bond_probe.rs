@@ -1,10 +1,6 @@
 //! Native Wavefront retained-hit witness, not optical material admission.
 use super::bonded_support::{BondHit, certify_bonded_support};
-use super::{
-    Device, ImageRequest, JobOptions, OpticalVolume, Studio, Triangle, V3, camera, device_error,
-    scene_error,
-};
-use solidcraft_geom::Vec3Geom;
+use super::{Device, ImageRequest, JobOptions, OpticalVolume, Studio, Triangle, V3, camera, device_error, scene_error};
 use solidcraft_kernel_api::Vec3;
 use solidcraft_render::{
     job::{CancelToken, Result},
@@ -32,12 +28,7 @@ fn numeric(p: V3) -> Vec3 {
     let [x, y, z] = f64point(p);
     Vec3::new(x, y, z)
 }
-fn fill(
-    raw: &[[V3; 3]],
-    occurrence: u32,
-    ids: Option<&[f32]>,
-    bond: Option<&super::bonded_support::BondedSupport>,
-) -> Vec<Triangle> {
+fn fill(raw: &[[V3; 3]], occurrence: u32, ids: Option<&[f32]>, bond: Option<&super::bonded_support::BondedSupport>) -> Vec<Triangle> {
     raw.iter()
         .enumerate()
         .map(|(i, &t)| {
@@ -55,41 +46,26 @@ fn fill(
                 vertices: t,
                 color: [0.; 4],
                 normals,
-                optics_or_coat: if ids.is_some() {
-                    [0., 0., 0., 1.5]
-                } else {
-                    [0.; 4]
-                },
+                optics_or_coat: if ids.is_some() { [0., 0., 0., 1.5] } else { [0.; 4] },
             }
         })
         .collect()
 }
 
 #[doc(hidden)]
-pub fn probe_bonded_native_hits(
-    glass: &[[V3; 3]],
-    carrier: &[[V3; 3]],
-    cancel: &CancelToken,
-) -> Result<BondProbe> {
+pub fn probe_bonded_native_hits(glass: &[[V3; 3]], carrier: &[[V3; 3]], cancel: &CancelToken) -> Result<BondProbe> {
     if glass.len() > (1 << 24) || carrier.len() > (1 << 24) {
-        return Err(scene_error(
-            "Bonded probe primitive ordinals exceed exact Float32 storage",
-        ));
+        return Err(scene_error("Bonded probe primitive ordinals exceed exact Float32 storage"));
     }
     let promote = |p: &[[V3; 3]]| p.iter().map(|p| p.map(f64point)).collect::<Vec<_>>();
     let certificate = certify_bonded_support(&promote(glass), &promote(carrier), cancel)?;
     let (axis, plane, high) = certificate.support_for_probe();
     let mut support = [0.; 12];
     support[..3].copy_from_slice(&[axis as f32, plane as f32, if high { 1. } else { -1. }]);
-    for (out, v) in support[4..]
-        .iter_mut()
-        .zip(certificate.footprint_for_probe().into_iter().flatten())
-    {
+    for (out, v) in support[4..].iter_mut().zip(certificate.footprint_for_probe().into_iter().flatten()) {
         *out = v as f32;
         if f64::from(*out) != v {
-            return Err(scene_error(
-                "Bonded support corner not exactly retained in Float32",
-            ));
+            return Err(scene_error("Bonded support corner not exactly retained in Float32"));
         }
     }
     let mut lo = [f32::INFINITY; 3];
@@ -102,8 +78,7 @@ pub fn probe_bonded_native_hits(
     }
     let mut eye = lo;
     eye[axis] -= 1.0;
-    let planes: Vec<f32> =
-        super::closed_mesh::certify_extended_placement(glass, eye, lo, hi, cancel)?;
+    let planes: Vec<f32> = super::closed_mesh::certify_extended_placement(glass, eye, lo, hi, cancel)?;
     let world: Vec<_> = glass.iter().map(|t| t.map(numeric)).collect();
     let dir = std::array::from_fn(|k| {
         if k != axis {
@@ -122,18 +97,14 @@ pub fn probe_bonded_native_hits(
         if t.iter().any(|p| f64::from(p[axis]) != plane) {
             continue;
         }
-        let centre: V3 = std::array::from_fn(|k| {
-            ((f64::from(t[0][k]) + f64::from(t[1][k]) + f64::from(t[2][k])) / 3.) as f32
-        });
+        let centre: V3 = std::array::from_fn(|k| ((f64::from(t[0][k]) + f64::from(t[1][k]) + f64::from(t[2][k])) / 3.) as f32);
         let class = certificate.classify_hit(ordinal, f64point(centre));
         if class == BondHit::Boundary || (class == BondHit::Outside && outside >= 32) {
             continue;
         }
         let mut start = centre;
         start[axis] -= dir[axis] * 0.02;
-        let winding = world.iter().try_fold(0i32, |acc, &f| {
-            origin_crossing(f, numeric(start)).map(|n| acc + i32::from(n))
-        });
+        let winding = world.iter().try_fold(0i32, |acc, &f| origin_crossing(f, numeric(start)).map(|n| acc + i32::from(n)));
         if !matches!(winding, Ok(1)) {
             if class == BondHit::Interior {
                 return Err(scene_error("Bonded probe did not certify an inward origin"));
@@ -160,15 +131,13 @@ pub fn probe_bonded_native_hits(
             if (f64::from([x, y, z][axis]) - plane).abs() < 0.1 {
                 continue;
             }
-            let Some(normal) = (b - a).cross(c - a).normalized() else {
+            let Some(normal) = cad_geom::retained_triangle::triangle_unit_normal([a, b, c]) else {
                 continue;
             };
             let origin = centre - normal * 0.02;
             let o = [origin.x, origin.y, origin.z].map(|v| v as f32);
             let d = [normal.x, normal.y, normal.z].map(|v| v as f32);
-            let winding = world.iter().try_fold(0i32, |acc, &f| {
-                origin_crossing(f, numeric(o)).map(|n| acc + i32::from(n))
-            });
+            let winding = world.iter().try_fold(0i32, |acc, &f| origin_crossing(f, numeric(o)).map(|n| acc + i32::from(n)));
             if !matches!(winding, Ok(1)) {
                 continue;
             }
@@ -179,9 +148,7 @@ pub fn probe_bonded_native_hits(
     }
     let inside = expected.len() - outside;
     if inside == 0 || outside == 0 {
-        return Err(scene_error(
-            "Bonded probe needs both strict inside and nonpatch controls",
-        ));
+        return Err(scene_error("Bonded probe needs both strict inside and nonpatch controls"));
     }
     let optical = OpticalVolume {
         body: 0,
@@ -219,53 +186,33 @@ pub fn probe_bonded_native_hits(
     let params = camera(
         &request,
         JobOptions::default(),
-        &Studio {
-            environment: [0.; 3],
-            lights: vec![],
-            glossy_direct_mis: false,
-        },
+        &Studio { environment: [0.; 3], lights: vec![], glossy_direct_mis: false },
         [0., 0., 1.],
         [0.; 3],
         &[optical],
     )?;
     let gpu = Device::open_normal().map_err(device_error)?;
     let mut geometry = fill(glass, 1, Some(&planes), Some(&certificate));
-    let native = gpu
-        .capture_bond_diagnostic(&params, geometry.clone(), &rays, support)
-        .map_err(device_error)?;
+    let native = gpu.capture_bond_diagnostic(&params, geometry.clone(), &rays, support).map_err(device_error)?;
     for (hit, &(ordinal, kind)) in native.iter().zip(&expected) {
         if hit.occurrence != 1
             || hit.ordinal != ordinal
             || hit.bond_ordinal.is_some()
             || certificate.classify_hit(ordinal, f64point(hit.point)) != kind
         {
-            return Err(scene_error(
-                "Native nearest glass hit did not match the retained patch certificate",
-            ));
+            return Err(scene_error("Native nearest glass hit did not match the retained patch certificate"));
         }
     }
     geometry.extend(fill(carrier, 2, None, None));
-    let joint = gpu
-        .capture_bond_diagnostic(&params, geometry.clone(), &rays, support)
-        .map_err(device_error)?;
+    let joint = gpu.capture_bond_diagnostic(&params, geometry.clone(), &rays, support).map_err(device_error)?;
     geometry.reverse();
-    let rev = gpu
-        .capture_bond_diagnostic(&params, geometry.clone(), &rays, support)
-        .map_err(device_error)?;
+    let rev = gpu.capture_bond_diagnostic(&params, geometry.clone(), &rays, support).map_err(device_error)?;
     let u = (axis + 1) % 3;
     let v = (axis + 2) % 3;
-    let strict: Vec<_> = rays
-        .iter()
-        .zip(&expected)
-        .filter_map(|(&ray, &(_, kind))| (kind == BondHit::Interior).then_some(ray))
-        .take(16)
-        .collect();
+    let strict: Vec<_> = rays.iter().zip(&expected).filter_map(|(&ray, &(_, kind))| (kind == BondHit::Interior).then_some(ray)).take(16).collect();
     let mut oblique = Vec::new();
     let mut angle_counts = [0; 3];
-    for (angle, transverse) in [[0.35_f32, 0.1], [-0.60, 0.25], [0.85, -0.15]]
-        .into_iter()
-        .enumerate()
-    {
+    for (angle, transverse) in [[0.35_f32, 0.1], [-0.60, 0.25], [0.85, -0.15]].into_iter().enumerate() {
         for (&(mut o, mut d), &(ordinal, kind)) in rays.iter().zip(&expected) {
             if kind != BondHit::Interior {
                 continue;
@@ -283,9 +230,7 @@ pub fn probe_bonded_native_hits(
             if certificate.classify_hit(ordinal, projected) != BondHit::Interior {
                 continue;
             }
-            let winding = world.iter().try_fold(0i32, |acc, &face| {
-                origin_crossing(face, numeric(o)).map(|n| acc + i32::from(n))
-            });
+            let winding = world.iter().try_fold(0i32, |acc, &face| origin_crossing(face, numeric(o)).map(|n| acc + i32::from(n)));
             if !matches!(winding, Ok(1)) {
                 continue;
             }
@@ -294,21 +239,14 @@ pub fn probe_bonded_native_hits(
         }
     }
     if angle_counts.contains(&0) {
-        return Err(scene_error(
-            "No independent inside oblique witness for an angular stratum",
-        ));
+        return Err(scene_error("No independent inside oblique witness for an angular stratum"));
     }
     let oblique_rays: Vec<_> = oblique.iter().map(|(ray, _)| *ray).collect();
     let verify_oblique = |g: Vec<Triangle>| -> Result<()> {
-        let hits = gpu
-            .capture_bond_diagnostic(&params, g, &oblique_rays, support)
-            .map_err(device_error)?;
+        let hits = gpu.capture_bond_diagnostic(&params, g, &oblique_rays, support).map_err(device_error)?;
         for (h, &(_, ordinal)) in hits.iter().zip(&oblique) {
             if h.bond_ordinal != Some(ordinal) {
-                return Err(scene_error(format!(
-                    "Unexpected oblique bond identity: expected {ordinal}, got {:?}",
-                    h.bond_ordinal
-                )));
+                return Err(scene_error(format!("Unexpected oblique bond identity: expected {ordinal}, got {:?}", h.bond_ordinal)));
             }
         }
         Ok(())
@@ -329,14 +267,9 @@ pub fn probe_bonded_native_hits(
         })
         .collect();
     let reject = |g: Vec<Triangle>, rays: &[(V3, V3)], need_blocker: bool| -> Result<()> {
-        for hit in gpu
-            .capture_bond_diagnostic(&params, g, rays, support)
-            .map_err(device_error)?
-        {
+        for hit in gpu.capture_bond_diagnostic(&params, g, rays, support).map_err(device_error)? {
             if hit.bond_ordinal.is_some() || (hit.occurrence == 3) != need_blocker {
-                return Err(scene_error(
-                    "Unexpected bonded event in oblique or nearer-opaque witness",
-                ));
+                return Err(scene_error("Unexpected bonded event in oblique or nearer-opaque witness"));
             }
         }
         Ok(())
@@ -360,21 +293,15 @@ pub fn probe_bonded_native_hits(
                 )));
             }
             if hit.point != baseline.point {
-                return Err(scene_error(
-                    "Native joint hit differs from the packed glass-only event",
-                ));
+                return Err(scene_error("Native joint hit differs from the packed glass-only event"));
             }
             if hit.occurrence == 1 && hit.ordinal == ordinal {
                 first_glass += 1;
-            } else if hit.occurrence == 2
-                && kind == BondHit::Interior
-                && certificate.classify_hit(ordinal, f64point(hit.point)) == BondHit::Interior
+            } else if hit.occurrence == 2 && kind == BondHit::Interior && certificate.classify_hit(ordinal, f64point(hit.point)) == BondHit::Interior
             {
                 first_carrier += 1;
             } else {
-                return Err(scene_error(
-                    "Native joint probe left the certified support class",
-                ));
+                return Err(scene_error("Native joint probe left the certified support class"));
             }
         }
         Ok((first_glass, first_carrier))
@@ -392,9 +319,6 @@ pub fn probe_bonded_native_hits(
         gpu_nonbond_controls_per_order: outside,
         angled_patch_hits_per_order: angle_counts,
         nearer_blocker_refusals_per_order: strict.len(),
-        reversed_input_first_kind_matches: joint
-            .iter()
-            .zip(rev)
-            .all(|(a, b)| a.occurrence == b.occurrence),
+        reversed_input_first_kind_matches: joint.iter().zip(rev).all(|(a, b)| a.occurrence == b.occurrence),
     })
 }

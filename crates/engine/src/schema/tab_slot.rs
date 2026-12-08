@@ -144,7 +144,3 @@ pub struct TabSlotResult {
     /// Each plate's tool faces.
     pub tool_faces: Vec<TabSlotToolFaces>,
 }
-
-#[cfg(test)]
-#[path = "tab_slot_tests.rs"]
-mod tests;

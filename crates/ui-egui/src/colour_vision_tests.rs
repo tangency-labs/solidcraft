@@ -264,6 +264,7 @@ fn groups(t: &Tokens) -> Vec<Group> {
                 ("sketch_lost", t.sketch_lost),
                 ("sketch_construction", t.sketch_construction),
                 ("sketch_centerline", t.sketch_centerline),
+                ("sketch_group", t.sketch_group),
                 ("preview_sketch", t.preview_sketch),
             ],
             &[("viewport_top", t.viewport_top), ("viewport_bottom", t.viewport_bottom)],
@@ -336,6 +337,12 @@ fn groups(t: &Tokens) -> Vec<Group> {
         group("UI text", &[("error", t.error), ("warning", t.warning), ("text", t.text)], &[("panel", t.panel)]),
         // Every axis drawn: origin, view triad, navigator, Move gizmo… (one set, #976).
         group("axes", &[("axis_x", t.axis_x), ("axis_y", t.axis_y), ("axis_z", t.axis_z)], &[("viewport_top", t.viewport_top)]),
+        // The Properties window's principal axes, also labelled (#24488).
+        group(
+            "principal axes",
+            &[("principal_axis_1", t.principal_axis_1), ("principal_axis_2", t.principal_axis_2), ("principal_axis_3", t.principal_axis_3)],
+            &[("viewport_top", t.viewport_top)],
+        ),
         group(
             "assembly Move",
             &[("joint_manipulator", t.joint_manipulator), ("joint_axis", t.joint_axis)],
@@ -646,6 +653,7 @@ const NO_MEANING: &[(&str, &str)] = &[
     ("hover_edge", "hover highlight"),
     ("hover_edge_halo", "hover highlight"),
     ("hover_edge_lit", "hover highlight"),
+    ("hover_feature_edge", "hover highlight"),
     ("sel_profile", "selection highlight"),
     ("sel_profile_edge", "selection highlight"),
     ("hover_profile", "hover highlight"),
@@ -1063,6 +1071,49 @@ fn shipped_themes_draw_dimensions_in_their_own_readable_colour() {
             failures.push(format!("{id}: dimension vs dimension_driven: {d:.1}"));
         }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Why a sketch group's curves in `sketch_group` would not stand apart in `t`: too little contrast
+/// on the view's ground, or too close to another kind of sketch line or to the dimensions.
+fn group_colour_faults(t: &Tokens) -> Vec<String> {
+    let mut out = Vec::new();
+    for (ground, g) in [("viewport_top", t.viewport_top), ("viewport_bottom", t.viewport_bottom)] {
+        let c = solidcraft_theme::contrast_ratio(t.sketch_group, g);
+        if c < 3.0 {
+            out.push(format!("sketch_group on {ground}: contrast {c:.2}"));
+        }
+    }
+    for (other, o) in [
+        ("sketch", t.sketch),
+        ("sketch_fixed", t.sketch_fixed),
+        ("sketch_locked", t.sketch_locked),
+        ("sketch_conflict", t.sketch_conflict),
+        ("sketch_projected", t.sketch_projected),
+        ("sketch_lost", t.sketch_lost),
+        ("sketch_construction", t.sketch_construction),
+        ("sketch_centerline", t.sketch_centerline),
+        ("dimension", t.dimension),
+    ] {
+        let d = normal(rgb(t.sketch_group), rgb(o));
+        if d < FLOOR {
+            out.push(format!("sketch_group vs {other}: {d:.1}"));
+        }
+    }
+    out
+}
+
+/// A group's curves (#4069) keep a colour of their own in every shipped theme.
+#[test]
+fn shipped_themes_draw_group_curves_in_their_own_readable_colour() {
+    crate::test_support::host_data();
+    use crate::test_support::is_two_colour;
+    use crate::theme_files::{builtin, resolve};
+    let themes = [("light", Tokens::light()), ("dark", Tokens::dark())]
+        .into_iter()
+        .map(|(id, t)| (id.to_string(), t))
+        .chain(builtin().iter().filter(|f| !is_two_colour(&f.id)).map(|f| (f.id.clone(), resolve(f))));
+    let failures: Vec<String> = themes.flat_map(|(id, t)| group_colour_faults(&t).into_iter().map(move |f| format!("{id}: {f}"))).collect();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 

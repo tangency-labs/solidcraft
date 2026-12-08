@@ -242,6 +242,11 @@ fn setting_row(ui: &mut Ui, field: &DetailSetting, label: &str, focus: bool) -> 
                     data.insert_temp(key, fields);
                 });
                 changed |= response.changed();
+                // Enter commits this field only: the command dialog beside the popup must not
+                // read the same press as its OK (#25927).
+                if response.lost_focus() {
+                    ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                }
             }
         });
     });
