@@ -113,6 +113,13 @@ pub fn apply_point(matrix: &Matrix, point: [f64; 3]) -> [f64; 3] {
     cad_geom::affine::apply_point(matrix, point)
 }
 
+/// The part of the way from rigid move `from` to rigid move `to` that an eased move shows at `t`
+/// (0 to 1 of its time), eased out: the turn by the shortest arc, `centre` (the moved bodies'
+/// middle) along a straight line. At `t >= 1`, `to` itself.
+pub fn eased_pose(from: &Matrix, to: &Matrix, centre: [f64; 3], t: f64) -> Matrix {
+    cad_geom::affine::eased_pose(from, to, centre, t)
+}
+
 /// The translation that brings `from` to `to`.
 pub fn translation_between(from: [f64; 3], to: [f64; 3]) -> Result<Matrix, AffineRefused> {
     cad_geom::affine::translation_between(from, to).map_err(|r| AffineRefused(r.to_string()))

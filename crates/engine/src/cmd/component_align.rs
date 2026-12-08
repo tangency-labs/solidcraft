@@ -203,20 +203,21 @@ pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
         // Coaxial, the least turn onto the axis; `flip` turns it over from there.
         let meet = if coaxial && a.dot(b) >= 0.0 { b } else { b * -1.0 };
         let want = if flip { meet * -1.0 } else { meet };
-        let cross = a.cross(want);
-        let theta = cross.len().atan2(a.dot(want));
-        if theta.abs() > 1e-12 {
-            axis = cross.normalized().unwrap_or_else(|| a.any_perp());
+        if let Some((turn_axis, theta)) = solidcraft_kernel::affine::turn_between([a.x, a.y, a.z], [want.x, want.y, want.z])
+            && theta.abs() > 1e-12
+        {
+            axis = Vec3::new(turn_axis[0], turn_axis[1], turn_axis[2]);
             ang = theta;
         }
     }
     // Onto a plane or a face the component goes straight along its normal, keeping where it is
     // across it (#21331); onto a point it lands on it.
     let onto = to_plane.is_some() || p.get("to_face").is_some();
+    let along = |n: Vec3| solidcraft_kernel::affine::distance_along(from.into(), n.into(), to.into());
     let d = match to_normal.and_then(Vec3::normalized) {
-        Some(n) if onto => n * (to - from).dot(n),
+        Some(n) if onto => n * along(n),
         // Coaxial: across the target's axis only, keeping the place along it.
-        Some(n) if coaxial => (to - from) - n * (to - from).dot(n),
+        Some(n) if coaxial => (to - from) - n * along(n),
         _ => to - from,
     };
     if !(d.is_finite() && from.is_finite() && axis.is_finite() && ang.is_finite()) {

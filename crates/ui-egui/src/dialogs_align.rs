@@ -369,19 +369,7 @@ pub(crate) fn world_motion(s: &Session, p: &solidcraft_engine::Preview, cmds: &[
 /// shows at `t` (0 to 1 of its time), eased out: the turn by the shortest arc, `centre` (the moved
 /// bodies' middle) along a straight line. At 1, `to` itself.
 pub(crate) fn eased_pose(from: &Mat, to: &Mat, centre: Vec3, t: f64) -> Mat {
-    use solidcraft_engine::doc::apply_point;
-    use solidcraft_viewport::Quat;
-    if t >= 1.0 {
-        return *to;
-    }
-    let e = 1.0 - (1.0 - t.max(0.0)).powi(3);
-    let turn =
-        |m: &Mat| Quat::from_basis(Vec3::new(m[0][0], m[0][1], m[0][2]), Vec3::new(m[1][0], m[1][1], m[1][2]), Vec3::new(m[2][0], m[2][1], m[2][2]));
-    let (c0, c1, c2) = turn(from).slerp(turn(to), e).basis();
-    let (a, b) = (apply_point(from, centre), apply_point(to, centre));
-    let at = a + (b - a) * e;
-    let shift = at - (c0 * centre.x + c1 * centre.y + c2 * centre.z);
-    [[c0.x, c0.y, c0.z, 0.0], [c1.x, c1.y, c1.z, 0.0], [c2.x, c2.y, c2.z, 0.0], [shift.x, shift.y, shift.z, 1.0]]
+    solidcraft_kernel::affine::eased_pose(from, to, centre.into(), t)
 }
 
 /// Whether moves `a` and `b` differ too little to be seen moving between (0.01 mm, 1e-4 per
