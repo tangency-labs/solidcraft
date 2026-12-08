@@ -64,8 +64,8 @@ pub(crate) fn maybe_hold(body: Body) -> Body {
     if on() { hold(body) } else { body }
 }
 
-/// `body` held by the loopback kernel: the same body behind the held-body handle, its record
-/// made (and counted) when read. A mesh body, a body with no faces and a body already held are
+/// `body` held by the loopback kernel: behind the held-body handle, the loopback's own form of it
+/// ([`Loopback::of`]), its record made (and counted) when read. A mesh body, a body with no faces and a body already held are
 /// returned as they are.
 pub fn hold(body: Body) -> Body {
     if body.is_mesh() || body.held_body().is_some() || body.record.lazy().is_some() || body.record().faces.is_empty() {
@@ -75,7 +75,7 @@ pub fn hold(body: Body) -> Body {
     // and names as the body does. Its forms and meshes do not: they are made of its record, so
     // the held body makes its own from its record once read, counted. Its history is the one the
     // kernel gives in its own ids, renumbered by the router as another kernel's would be.
-    let form = Loopback { body: body.clone() };
+    let form = Loopback::of(&body);
     let mut held = Body {
         record: crate::body::RecordCell::Held(Arc::new(crate::held::HeldCell::new(Arc::new(form)))),
         smlib: Arc::default(),
@@ -161,7 +161,7 @@ impl LoopbackKernel {
     /// operation set after (its history, so the router renumbers none and the result's faces are
     /// named from geometry).
     fn hold_made(body: Body) -> Arc<dyn HeldBody> {
-        Arc::new(Loopback { body: unhold(body) })
+        Arc::new(Loopback::of(&unhold(body)))
     }
 }
 
@@ -722,6 +722,37 @@ pub(crate) fn restore(stored: &solidcraft_kernel_api::StoredBody) -> crate::Resu
 #[derive(Debug)]
 struct Loopback {
     body: Body,
+}
+
+impl Loopback {
+    /// The loopback's own form of `body`, made only of what solidcore's adapter exports
+    /// ([`solidcraft_kernel_api::Backend::export`]: the record and the history over its operands)
+    /// and imported again, as another kernel imports a body it is handed: a body of its own,
+    /// sharing nothing with `body` but what the kernel interface carried (no forms, caches, face
+    /// sources, rounds or faces left unproved). Everything the loopback answers and makes after is
+    /// worked out from that, so a run under it proves the exchange loses nothing.
+    ///
+    /// A body that doesn't cross is kept as it is and counted as a fallback
+    /// ([`crate::route::held_kernel::fell_back`]), so a run shows it.
+    fn of(body: &Body) -> Loopback {
+        match round_trip(body) {
+            Ok(body) => Loopback { body },
+            Err(e) => {
+                crate::route::held_kernel::fell_back(&format!("the loopback's record -> form -> record of a body ({e})"));
+                Loopback { body: body.clone() }
+            }
+        }
+    }
+}
+
+/// `body` exported by solidcore's adapter and imported again ([`Loopback::of`]).
+fn round_trip(body: &Body) -> crate::Result<Body> {
+    use solidcraft_kernel_api::Backend as _;
+    let Exported { record, history } = crate::backend::Solidcore.export(body)?;
+    // `Backend::import`, unheld: in this build `Body::from_record` holds what it makes, and the
+    // form is solidcore's own body.
+    let form = Body::from_record_unheld(record)?;
+    Ok(Body { history: history.map(Arc::new), ..form })
 }
 
 impl HeldBody for Loopback {
