@@ -467,8 +467,11 @@ pub(crate) fn rows(
     let face = k.face;
     enter |= edit(host, &mut k.params, face, tr!(app, "ui.thickness"), "thickness");
     enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.corners"), "corner");
-    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.edge_top"), "top");
-    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.edge_bottom"), "bottom");
+    // Top Chamfer first: Top is the member side, the face welded to the member, which the stored
+    // `bottom` (z = 0) chamfers. Bottom Chamfer, away from the member, is the stored `top` (z = t).
+    // The stored names stay as they are for files.
+    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.edge_top"), "bottom");
+    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.edge_bottom"), "top");
     host.show([Field::content("end_plate_holes", Content::Heading("ui.end_plate.holes"))]);
     if face {
         enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.hole"), "hole");
@@ -505,8 +508,9 @@ pub(crate) fn rows(
         k.canvas.vertical = dir == 1;
         set_field(&mut k.params, face, "vertical", json!(dir == 1));
     }
-    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.hole_top"), "hole_top");
-    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.hole_bottom"), "hole_bottom");
+    // The holes the same way: Hole Top Chamfer (member side) is the stored `hole_bottom`.
+    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.hole_top"), "hole_bottom");
+    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.hole_bottom"), "hole_top");
     if let Some(inspect) = &k.inspect {
         host.show([Field::content("end_plate_checks", Content::Heading("ui.end_plate.checks"))]);
         for (i, (level, text)) in shown_checks(inspect).iter().enumerate() {
