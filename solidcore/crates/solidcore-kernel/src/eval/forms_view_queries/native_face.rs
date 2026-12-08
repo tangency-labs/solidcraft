@@ -1,7 +1,6 @@
 //! Exact region and visibility proofs on retained native tensor patches.
 use super::Projection as Proj;
 use crate::eval::ray_tensor::{zip, Interval};
-use crate::hlr::spline;
 use crate::math::Vec3;
 use crate::nurbs::math::CPoint as HPoint;
 mod enclosure;
@@ -29,7 +28,7 @@ trait RationalControl {
 }
 impl RationalControl for HPoint {
     fn project(self) -> Option<Vec3> {
-        spline::project(&self.to_array())
+        crate::math::project_homogeneous(&self.to_array())
     }
     fn is_finite(&self) -> bool {
         self.to_array().iter().all(|v| v.is_finite())
