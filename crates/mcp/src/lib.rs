@@ -22,6 +22,7 @@ mod prompts;
 mod resources;
 mod server;
 mod skill_reference;
+mod step_delta;
 mod tools;
 
 #[cfg(not(target_arch = "wasm32"))]
