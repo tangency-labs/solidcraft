@@ -1,7 +1,7 @@
 //! Stable quad extrusion with explicit cap controls and oriented side faces.
 
 use super::{bad, finite, CageGeometry, MAX_FACES, MAX_POINTS};
-use crate::{Result, Vec3};
+use solidcore_kernel::{Result, Vec3};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The appended wall face and its directed source and cap edges.
@@ -221,7 +221,7 @@ pub fn extrude(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::geom::form_cage::{build, Primitive};
+    use crate::form_cage::{build, Primitive};
 
     #[test]
     fn face_extrusion_refuses_disconnected_selected_fans_and_keeps_adjacent_strips() {
@@ -238,7 +238,7 @@ mod tests {
             );
             assert!(matches!(
                 result,
-                Err(crate::SolidError::InvalidInput {
+                Err(solidcore_kernel::SolidError::InvalidInput {
                     reason: "extrusion selection has disconnected fans at a control",
                     ..
                 })
