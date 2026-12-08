@@ -8496,6 +8496,7 @@ mod corner_tests {
     /// [`the_default_turn_mitres_where_no_ball_turns_and_at_per_edge_radii`].
     #[test]
     fn rounds_turning_round_a_boss_edge_are_mitred_or_swept() {
+        use solidcraft_kernel::api::eval::SurfaceEval as _;
         use std::f64::consts::PI;
         const BASE: [[f64; 3]; 4] = [[20.0, 10.0, 10.0], [25.0, 15.0, 10.0], [20.0, 20.0, 10.0], [15.0, 15.0, 10.0]];
         let boss = || {
@@ -8535,7 +8536,7 @@ mod corner_tests {
                 continue;
             }
             corners += 1;
-            let eval = solidcraft_kernel::services::brep::eval::SurfaceEval::new(&f.surface).unwrap();
+            let eval = solidcraft_kernel::record_surface(&f.surface).unwrap();
             let [[u0, u1], [v0, v1]] = f.domain;
             for i in 0..=4 {
                 for j in 0..=4 {
