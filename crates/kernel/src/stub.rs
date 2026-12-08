@@ -4,8 +4,14 @@
 //! kernel makes (a spline) is [`Never`], and the runtime's cancel token works as a kernel's does,
 //! since work outside the kernel (a sketch solve) stops with it.
 
+/// The stub build's bodies built face by face: the assembly is kernel-api's, its body refused.
+pub mod assemble;
 /// The stub build's bodies: one another kernel holds, each operation on its geometry refused.
 pub mod body;
+/// The stub build's analytic surfaces of a record's faces, unanswered.
+pub mod offset;
+/// The stub build's sweep path searches, unanswered.
+pub mod path;
 /// The stub build's exact record queries, each refused or answered with nothing.
 pub mod query;
 

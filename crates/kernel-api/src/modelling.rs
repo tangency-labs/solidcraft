@@ -348,6 +348,12 @@ pub trait Modelling: Backend {
         whole: bool,
         sides: RevolveSides<'_>,
     ) -> Result<Vec<Self::Form>, Self::Error>;
+    /// Whether the material of the solids `parts`, placed in one frame, is its own mirror image
+    /// in the plane through `origin` square to `normal`, decided on their faces and edges.
+    /// `None` from a kernel that does not decide this.
+    fn mirror_symmetric(&self, _parts: &[&Self::Form], _origin: Vec3, _normal: Vec3) -> Result<Option<bool>, Self::Error> {
+        Ok(None)
+    }
     /// `a` with `b` by `op`. `None` when nothing is left.
     fn boolean(&self, a: &Self::Form, b: &Self::Form, op: BoolOp) -> Result<Option<Self::Form>, Self::Error>;
     /// Constant-radius rounds of the edges nearest `edges`, turning at side edges as `turn` says.
