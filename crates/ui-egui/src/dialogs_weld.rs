@@ -167,7 +167,7 @@ pub(crate) fn built_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> 
                     let (stretches, length) = (value("stretches")?, value("length")?);
                     let (stretches, length) = (format!("{stretches:.0}"), format!("{length:.1}"));
                     let text = tr!(app, "ui.weld.notice.stops_at_gap", stretches = &stretches, length = &length);
-                    Some(WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.stops_at_gap", text: Some(text.into()), action: None })
+                    Some(WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.stops_at_gap", text: Some(text), action: None })
                 }
                 _ => None,
             }
