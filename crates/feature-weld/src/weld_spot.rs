@@ -896,7 +896,7 @@ fn picked_body<'a>(sheets: &[&'a Body], picked: usize, face: usize, point: [f64;
 /// enters and leaves it, in stack order: the point on the picked face first, every sheet crossed
 /// once; and the gap along the line at each faying face. A gap or an overlap beyond the zone
 /// tolerance `tol` between one sheet and the next is refused when `strict`, else a [`SpotNotice`].
-fn crossed_sheets(
+pub(crate) fn crossed_sheets(
     sheets: &[&Body],
     body: &Body,
     face: usize,

@@ -1085,6 +1085,12 @@ impl<R: Read + Seek> DesignContainerReader<R> {
         native_cache::read_geometry_with(&mut self.reader, &document).ok()
     }
 
+    /// [`Self::geometry`], a model cache another build computed too, saying which it read.
+    pub fn geometry_any_build(&mut self) -> Option<(solidcraft_doc::SavedModel, CacheStanding)> {
+        let document = self.reader.document(16 << 20).ok()?;
+        native_cache::read_geometry_any_build(&mut self.reader, &document).ok()
+    }
+
     /// Consume the reader, resolving every required blob before returning a document.
     pub fn read_document(mut self) -> Result<Document> {
         read_document(&mut self.reader)
@@ -1408,6 +1414,11 @@ pub struct DesignFile {
     /// one. Its bodies may be shown while this build evaluates the design; it is never the
     /// design's model, never saved as one, and `None` for a signed file.
     pub stale: Option<solidcraft_doc::SavedModel>,
+    /// A signed file's model cache, from this build or another, read only for a window
+    /// ([`read_design_file_to_show`]): its final state is shown, view-only, while this build
+    /// evaluates the design from its timeline, since the signature does not cover it. Never the
+    /// design's model, never compared with or kept, and `None` for an unsigned file.
+    pub shown: Option<solidcraft_doc::SavedModel>,
 }
 
 /// A container file's bytes, for a save to copy blobs whose content has not changed since the
@@ -1466,6 +1477,17 @@ pub fn read_design_link_paths(path: &str) -> Result<Vec<String>> {
 /// provenance records and (with `verify`) the signature check all come from one open file, so
 /// they describe the same bytes.
 pub fn read_design_file_once(path: &str, notify: Option<impl FnOnce(DesignPreview)>, verify: bool) -> Result<DesignFile> {
+    read_design_file_for(path, notify, verify, false)
+}
+
+/// [`read_design_file_once`] for a window, which shows a signed file's model cache while the
+/// design is evaluated from its timeline ([`DesignFile::shown`]). Nothing else reads that cache:
+/// a script's or the CLI's open never decodes it.
+pub fn read_design_file_to_show(path: &str, notify: Option<impl FnOnce(DesignPreview)>, verify: bool) -> Result<DesignFile> {
+    read_design_file_for(path, notify, verify, true)
+}
+
+fn read_design_file_for(path: &str, notify: Option<impl FnOnce(DesignPreview)>, verify: bool, show_signed: bool) -> Result<DesignFile> {
     let _span = solidcraft_profile::span("io", "read_design_file");
     let mut source = open_regular_file(path)?;
     #[cfg(not(target_arch = "wasm32"))]
@@ -1483,14 +1505,16 @@ pub fn read_design_file_once(path: &str, notify: Option<impl FnOnce(DesignPrevie
             chain: None,
             report: None,
             stale: None,
+            shown: None,
         });
     }
     let mut reader = DesignContainerReader::new(&mut source)?;
     let signed = reader.has_provenance();
-    let (model, stale) = match if signed { None } else { reader.cache_before_document() } {
-        Some((model, CacheStanding::Current)) => (Some(model), None),
-        Some((model, CacheStanding::Stale)) => (None, Some(model)),
-        None => (None, None),
+    let (model, stale, shown) = match if signed && !show_signed { None } else { reader.cache_before_document() } {
+        Some((model, _)) if signed => (None, None, Some(model)),
+        Some((model, CacheStanding::Current)) => (Some(model), None, None),
+        Some((model, CacheStanding::Stale)) => (None, Some(model), None),
+        None => (None, None, None),
     };
     if let Some(notify) = notify
         && model.is_none()
@@ -1505,7 +1529,7 @@ pub fn read_design_file_once(path: &str, notify: Option<impl FnOnce(DesignPrevie
     // reader seeks between entries, so the bytes it visits need not cover the whole file.
     #[cfg(not(target_arch = "wasm32"))]
     let disk = disk.map(|stamp| stamp.with_file_digest(&mut source));
-    Ok(DesignFile { doc, disk, model, signed, chain, report, stale })
+    Ok(DesignFile { doc, disk, model, signed, chain, report, stale, shown })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
