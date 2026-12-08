@@ -266,6 +266,26 @@ mod tests {
         assert_eq!(survived.ok(), Some(false), "the panic stays in the poll and the release goes on");
     }
 
+    /// #28986: the thread that releases a lost device drops its surfaces first. wgpu-hal's Vulkan
+    /// swap chain panics in its destructor while a frame it handed out is still taken (Windows,
+    /// NVIDIA, after a driver reset), which ended the thread as the poll's panic did. The panic is
+    /// survived and the release goes on. A swap chain with a frame still taken can't be made
+    /// without a window, so the drop panics as wgpu-hal does.
+    #[test]
+    fn lost_surfaces_whose_drop_panics_are_still_released() {
+        use crate::painter::survive_lost_release;
+        assert!(survive_lost_release(|| {}), "a release that returns");
+        struct Taken;
+        impl Drop for Taken {
+            fn drop(&mut self) {
+                panic!("Trying to destroy a SwapchainAcquireSemaphore that is still in use by a SurfaceTexture");
+            }
+        }
+        let surfaces = vec![Taken];
+        let survived = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| survive_lost_release(move || drop(surfaces))));
+        assert_eq!(survived.ok(), Some(false), "the panic stays in the release and the rest goes on");
+    }
+
     /// #14544: a driver reset during a frame is met by a texture upload or the present, where
     /// wgpu-core unwraps the driver's `Lost` (`PendingWrites::activate`), which ended the app. The
     /// frame is skipped instead; any other panic still carries on. A driver reset can't be made in

@@ -1089,6 +1089,14 @@ fn a_lost_graphics_device_met_inside_wgpu_is_not_a_crash() {
     assert!(!graphics_device_lost(submit, backend, releasing), "only the poll is survived");
     assert!(!graphics_device_lost(poll, "crates/window-gpu/src/painter.rs:790", releasing), "not inside wgpu");
     assert!(!graphics_device_lost("Error in Device::poll: Validation Error\n\nCaused by:\n  Out of memory\n", backend, releasing));
+    // wgpu-hal's Vulkan swap chain dropped with a frame still taken, on the thread that releases
+    // the lost device's surfaces and survives it (#28986); the same panic elsewhere is a crash.
+    let swapchain = r"C:\Users\u\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wgpu-hal-30.0.2\src\vulkan\swapchain\native.rs:400";
+    let taken = "Trying to destroy a SwapchainAcquireSemaphore that is still in use by a SurfaceTexture";
+    assert!(graphics_device_lost(taken, swapchain, releasing));
+    assert!(!graphics_device_lost(taken, swapchain, Some("main")), "a drop the thread doesn't survive");
+    assert!(!graphics_device_lost(taken, swapchain, None));
+    assert!(!graphics_device_lost(taken, "crates/window-gpu/src/painter.rs:779", releasing), "not inside wgpu-hal");
 }
 
 #[test]

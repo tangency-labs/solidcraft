@@ -843,7 +843,14 @@ fn graphics_device_lost(message: &str, location: &str, thread: Option<&str>) -> 
         && location.contains("wgpu_core.rs")
         && message.starts_with("Error in Device::poll:")
         && message.lines().map(str::trim).rfind(|l| !l.is_empty()) == Some("Parent device is lost");
-    unwrapped || released
+    // wgpu-hal's Vulkan swap chain destroyed with a frame still taken, on the same thread as it
+    // drops the lost device's surfaces (#28986): that thread survives it too
+    // (`window-gpu`'s `survive_lost_release`).
+    let dropped = thread == Some(LOST_DEVICE_THREAD)
+        && location.contains("wgpu-hal")
+        && location.contains("swapchain")
+        && message.starts_with("Trying to destroy a SwapchainAcquireSemaphore that is still in use");
+    unwrapped || released || dropped
 }
 
 /// The name of `window-gpu`'s thread that releases a lost device (`Painter::reset_device`).
