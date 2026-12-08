@@ -65,7 +65,7 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     mailbox::attach_host();
     app.tickets.agent_waiting.extend(mailbox::take_requests(app.session.uid));
     // One report at a time: the dialog's or an agent's.
-    if app.tickets.sending.is_none() && app.issue_report.draft.is_none() && !app.tickets.agent_waiting.is_empty() {
+    if app.tickets.sending.is_none() && !app.issue_report.is_open() && !app.tickets.agent_waiting.is_empty() {
         let r = app.tickets.agent_waiting.remove(0);
         start(app, ctx, &r);
     }
@@ -174,7 +174,7 @@ fn report_progress(app: &mut SolveApp) {
             app.tickets.agent = None;
         }
         // The dialog an agent opened was closed without sending.
-        None if app.issue_report.draft.is_none()
+        None if !app.issue_report.is_open()
             && mailbox::status(&id).and_then(|s| s.get("status").and_then(Value::as_str).map(str::to_string)).as_deref() == Some("awaiting_user") =>
         {
             status(&id, "failed", "The person closed the report without sending it.", json!({}));

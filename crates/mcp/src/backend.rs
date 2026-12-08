@@ -1,7 +1,7 @@
 //! Where MCP tool calls end up: a control-channel method call (`docs/control-protocol.md`).
 
 #[cfg(not(target_arch = "wasm32"))]
-mod remote;
+pub(crate) mod remote;
 
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
@@ -37,12 +37,39 @@ impl DesignState {
     }
 }
 
+/// Outcome error from calling `engine.batch`: distinguishes an explicit `{"ok": false}`
+/// reply (or pre-send unrun refusal) from a lost connection / bad reply where the app may have run.
+pub enum BatchCallError {
+    /// Explicit refusal from the app (`{"ok": false}`) or a pre-send unrun refusal.
+    AppRefused(String),
+    /// Transport failure or lost/malformed reply where the app may have run the call.
+    Transport(String),
+}
+
 /// Something that answers control-channel methods: `engine.execute`, `engine.commands`,
 /// `document.inspect`, `ui.help` (build metadata), `ui.view`, `ui.render`, `ui.screenshot`, `control.running`, and
 /// `control.pending` (the result of a request that was still running when its call returned:
 /// `{pending: what | null, done?, reply?, lost?, running_s?}`).
 pub trait Backend {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String>;
+    fn call_batch(&mut self, params: Value) -> Result<Value, BatchCallError> {
+        self.call("engine.batch", params).map_err(|e| {
+            if e.starts_with(NOT_RUNNING)
+                || e.starts_with(STILL_RUNNING)
+                || e.contains(REFUSED_UNRUN)
+                || e.starts_with(solidcraft_control::NOT_RUN)
+                || e.starts_with("cancelled:")
+                || e.starts_with("stopped:")
+                || e.starts_with("unknown method")
+                || e.starts_with("engine.batch unavailable")
+                || solidcraft_engine::panels::commands::structured_error(&e).is_some()
+            {
+                BatchCallError::AppRefused(e)
+            } else {
+                BatchCallError::Transport(e)
+            }
+        })
+    }
     /// When this backend can switch between sessions, select one for the entire batch.
     fn batch_backend(&mut self) -> Option<&mut dyn Backend> {
         None
@@ -240,7 +267,7 @@ impl Headless {
             "document.revision" => s.execute("document.revision", &p).map_err(|e| e.to_string()),
             "document.selection" => Ok(json!({"selection": solidcraft_engine::selection_context::selection_reply(s)})),
             "ui.help" if p.get("item").is_none_or(Value::is_null) => {
-                Ok(json!({"version": env!("CARGO_PKG_VERSION"), "commit": solidcraft_engine::io::SOURCE_COMMIT}))
+                Ok(json!({"version": env!("CARGO_PKG_VERSION"), "commit": solidcraft_engine::io::source_commit()}))
             }
             "ui.view" => {
                 let v = str_p("view").unwrap_or("home");
@@ -299,11 +326,21 @@ impl Headless {
         }
     }
 }
-impl Backend for Headless {
-    fn supports_plugin_tools(&mut self) -> bool {
-        true
-    }
-    fn call(&mut self, method: &str, p: Value) -> Result<Value, String> {
+impl Headless {
+    fn call_headless(&mut self, method: &str, p: Value) -> Result<Value, String> {
+        if let Some(doc) = p.get("document").filter(|v| !v.is_null()) {
+            let matches_self = match doc {
+                Value::String(s) => {
+                    let s = s.trim();
+                    !s.is_empty()
+                        && (s == self.session.document_id || s == self.session.doc.name || self.session.path.as_deref().is_some_and(|p| p == s))
+                }
+                _ => false,
+            };
+            if !matches_self {
+                return Err("targeting another design via `document` requires the SolidCraft desktop app with open tabs".into());
+            }
+        }
         let own = self.session.param_check;
         if matches!(method, "engine.execute" | "command" | "engine.batch" | "engine.script")
             && let Some(value) = p.get("param_check")
@@ -313,6 +350,17 @@ impl Backend for Headless {
         let reply = self.call_at_current_level(method, p);
         self.session.param_check = own;
         reply
+    }
+}
+impl Backend for Headless {
+    fn supports_plugin_tools(&mut self) -> bool {
+        true
+    }
+    fn call(&mut self, method: &str, p: Value) -> Result<Value, String> {
+        self.call_headless(method, p)
+    }
+    fn call_batch(&mut self, params: Value) -> Result<Value, BatchCallError> {
+        self.call_headless("engine.batch", params).map_err(BatchCallError::AppRefused)
     }
     fn has_ui(&self) -> bool {
         false
