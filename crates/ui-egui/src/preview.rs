@@ -310,6 +310,10 @@ pub struct PreviewState {
     running_loft: bool,
     /// The key of the inputs last polled ([`PreviewState::answer`] says whether they built).
     polled: Option<u64>,
+    /// The inputs whose refusal was dropped when the inputs moved on. [`PreviewState::shown_key`]
+    /// still names them, so the last shown result stays while the new inputs compute; a return
+    /// to them computes them again, so the refusal neither vanishes nor reads as built.
+    dropped_refusal: Option<u64>,
     /// The running job is a plugin dialog's preview: once obsolete, it is cancelled between the
     /// plugin's host calls instead of waited for (#22297).
     running_plugin: bool,
@@ -543,6 +547,7 @@ impl PreviewState {
         self.plugin_inputs = None;
         self.shown_key = None;
         self.polled = None;
+        self.dropped_refusal = None;
         self.error = None;
         self.plugin_view = None;
         self.warning = None;
@@ -631,6 +636,7 @@ impl PreviewState {
     fn apply(&mut self, key: u64, job: Job) {
         self.note_fit(self.stream_now, &job);
         self.shown_key = Some(key);
+        self.dropped_refusal = None;
         self.ms = crate::now_ms() - self.started;
         match job {
             Ok(b) => {
@@ -737,12 +743,13 @@ impl PreviewState {
     fn poll_at(&mut self, key: u64, stream_key: Option<u64>, now: f64) {
         self.stream_now = stream_key;
         self.polled = Some(key);
+        if self.dropped_refusal == Some(key) && self.shown_key == Some(key) {
+            self.shown_key = None;
+        }
         if self.shown_key != Some(key) {
             self.sketches.clear();
-            // A refusal answers only the inputs it came for, and it is no longer shown: a return
-            // to them computes them again, so it neither shows nothing nor reads as built.
             if self.error.take().is_some() {
-                self.shown_key = None;
+                self.dropped_refusal = self.shown_key;
             }
             self.warning = None;
             self.grown = None;
