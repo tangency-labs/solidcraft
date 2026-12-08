@@ -1,8 +1,8 @@
 //! Numerical constraints for one damped boundary Match iteration.
-use crate::eval::{plan::SurfaceJet, vec::VecExt};
-use crate::geom::regularized_fit;
-use crate::math::det;
-use crate::{Result, SolidError, Vec3};
+use solidcore_kernel::eval::{plan::SurfaceJet, vec::VecExt};
+use solidcore_kernel::geom::regularized_fit;
+use solidcore_kernel::math::det;
+use solidcore_kernel::{Result, SolidError, Vec3};
 
 fn bad(reason: &'static str) -> SolidError {
     SolidError::invalid_input("Form Match", reason)
