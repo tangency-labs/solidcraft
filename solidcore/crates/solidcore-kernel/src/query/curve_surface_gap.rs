@@ -7787,6 +7787,7 @@ fn bound_trim_pair(
             [f64::INFINITY, f64::INFINITY],
             None,
             false,
+            false,
             |a, b| {
                 k.check_cancelled(OP)?;
                 piece_reparametrised(&sides, net, a, b, false, end)
