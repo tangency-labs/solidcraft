@@ -626,17 +626,19 @@ fn plugin_schema_edits_through_a_headless_host_preserve_bounds_and_choice_values
     use crate::dialogs::tool_body::{Picks, ToolBody};
     use solidcraft_panel_layout::form::{Element, Field as ToolField, Numeric};
 
-    struct GearEditor;
+    /// Edits the fields as a headless host would; holds the design's units.
+    struct GearEditor(String);
     impl ToolBody for GearEditor {
         fn picks(&mut self, _: Picks<'_>) {}
         fn fields(&mut self, fields: Vec<ToolField<'_>>) {
             for field in fields {
                 match (field.id, field.element) {
-                    ("plugin_field_module", Element::Numeric(Numeric::Number(_, value, bounds, _, unit))) => {
+                    // A millimetre field is a length in the design's units, as built-in lengths are.
+                    ("plugin_field_module", Element::Numeric(Numeric::BoundedLength(_, value, units, _, bounds, _))) => {
                         assert_eq!(field.help, Some("Tooth size"));
                         assert_eq!(field.target, Some("plugin_dialog:field:module"));
                         assert_eq!(bounds, 0.0..=50.0);
-                        assert_eq!(unit.trim(), "mm");
+                        assert_eq!(units, self.0);
                         *value = 4.5;
                     }
                     ("plugin_field_pressure_angle", Element::Choice { selected, options, .. }) => {
@@ -665,11 +667,82 @@ fn plugin_schema_edits_through_a_headless_host_preserve_bounds_and_choice_values
     expected["module"] = json!(4.5);
     expected["pressure_angle"] = json!("25");
     for (field, input) in &mut fields {
-        let (browse, edited) = form_fields::describe_field(&app, &mut GearEditor, &plugin, field, input, Vec::new());
+        let (browse, edited) = form_fields::describe_field(&app, &mut GearEditor(app.session.doc.units.clone()), &plugin, field, input, Vec::new());
         assert!(!browse);
         assert_eq!(edited, matches!(field.key.as_str(), "module" | "pressure_angle"));
     }
     assert_eq!(params(&fields).unwrap(), expected, "the submitted index maps back to the schema value and unrelated inputs retain their defaults");
+}
+
+/// A plugin's millimetre field is a length as the built-in ones are: in an inch design it shows
+/// inches and reads typed arithmetic and units, and the plugin still gets millimetres. A field
+/// whose unit a sibling choice sets, or another unit, stays a plain number.
+#[test]
+fn a_millimetre_field_is_a_length_in_the_designs_units() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use solidcraft_panel_layout::form::{Element, Field as ToolField, Numeric};
+
+    /// Records each number field's control and units, and sets each length field to `.1` mm.
+    struct Lengths(Vec<(String, Option<String>)>, f64);
+    impl ToolBody for Lengths {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<ToolField<'_>>) {
+            for field in fields {
+                match field.element {
+                    Element::Numeric(Numeric::BoundedLength(_, value, units, ..)) => {
+                        *value = self.1;
+                        self.0.push((field.id.to_owned(), Some(units.to_owned())));
+                    }
+                    Element::Numeric(Numeric::Number(..)) => self.0.push((field.id.to_owned(), None)),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let mut app = SolveApp::new(Default::default(), Default::default());
+    app.session.doc_mut().units = "in".into();
+    let plugin = listed("boxes", vec![entry("make", "edit", json!([]))]);
+    let schema = json!({"type":"object","properties":{
+        "a_units":{"type":"string","enum":["mm","in"],"default":"mm"},
+        "b_length":{"type":"number","unit":"mm","default":20},
+        "c_width":{"type":"number","unit":"mm","default":10,"x-solidcraft-unit-from":"a_units"},
+        "d_angle":{"type":"number","unit":"deg","default":30}
+    }});
+    let mut fields = form(&schema).unwrap();
+    let mut host = Lengths(Vec::new(), 25.4);
+    for (field, input) in &mut fields {
+        form_fields::describe_field(&app, &mut host, &plugin, field, input, Vec::new());
+    }
+    assert_eq!(
+        host.0,
+        [
+            ("plugin_field_b_length".to_owned(), Some("in".to_owned())),
+            ("plugin_field_c_width".to_owned(), None),
+            ("plugin_field_d_angle".to_owned(), None)
+        ]
+    );
+    assert_eq!(params(&fields).unwrap()["b_length"], json!(25.4), "the plugin gets millimetres");
+    let (scale, _) = crate::prefs::unit_scale("in");
+    assert_eq!(crate::prefs::parse_length_mm("2*3 mm", scale), Some(6.0), "typed arithmetic with a unit");
+    assert!(crate::prefs::parse_length_mm("1", scale).is_some_and(|mm| (mm - 25.4).abs() < 1e-9), "a bare number is in the design's units");
+
+    // A length with no default starts empty, and what is typed into it is read the same way.
+    let schema = json!({"type":"object","properties":{
+        "gap":{"type":"number","unit":"mm"},
+        "count":{"type":"number"}
+    }});
+    let mut fields = form(&schema).unwrap();
+    follow_length_units(&mut fields, "in");
+    assert_eq!(params(&fields).unwrap(), json!({}), "an empty optional length sends nothing");
+    for (typed, mm) in [("1", 25.4), ("2*3 mm", 6.0), ("1/4 in", 6.35)] {
+        for (field, input) in &mut fields {
+            *input = Input::Typed(if field.key == "gap" { typed } else { "1" }.into());
+        }
+        let sent = params(&fields).unwrap();
+        assert!(sent["gap"].as_f64().is_some_and(|v| (v - mm).abs() < 1e-9), "{typed}: {sent}");
+        assert_eq!(sent["count"], json!(1.0), "a plain number stays a number");
+    }
 }
 
 #[test]

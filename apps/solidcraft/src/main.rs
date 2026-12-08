@@ -1852,6 +1852,8 @@ fn main() -> eframe::Result {
         cli_console::attach_to_the_launchers_console();
         cli_exit(solidcraft_cli::run());
     }
+    // The agent chat starts this executable with `--cli` as its agent's MCP server.
+    solidcraft_ui_egui::agent_chat::set_runs_cli();
     // macOS: the helper that starts the app again after a crash; it never shows anything.
     #[cfg(target_os = "macos")]
     if std::env::args_os().nth(1).is_some_and(|a| a == watchdog::WATCH_ARG) {

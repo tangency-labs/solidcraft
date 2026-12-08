@@ -34,6 +34,20 @@ include!("support/session.rs");
 mod unit;
 #[allow(unused_imports)]
 use solidcraft_engine::*;
+
+/// The helpers the engine's tests share (src/test_helpers.rs), at the paths the tests in src/ use
+/// them by (`crate::tests::...`).
+#[path = "."]
+mod tests {
+    #[path = "../src/test_helpers.rs"]
+    mod helpers;
+    #[allow(unused_imports)]
+    pub(crate) use helpers::*;
+    pub(crate) mod mesh_convert {
+        #[allow(unused_imports)]
+        pub(crate) use super::helpers::{imported_box, subdivided_box};
+    }
+}
 #[allow(unused_imports)]
 use unit::{
     boolean_regression_tests, cmd, construct_tests, delete_face_tests, derived_units_tests, display_mesh_tests, drawing_dimension_tests,
