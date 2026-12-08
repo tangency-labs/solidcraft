@@ -31,6 +31,11 @@ use crate::SolveApp;
 use crate::viewport::Proj;
 use solidcraft_theme::Tokens;
 
+/// How much of a dimension value's box shows over the model (a finished sketch's shown
+/// dimensions, the ones a click shows, a feature's values, #6642): a tenth, so the model reads
+/// through them. A sketch being edited keeps its nearly opaque boxes.
+pub(crate) const MODEL_VALUE_BACK: f32 = 0.1;
+
 mod gap;
 mod name_prompt;
 pub(crate) mod window;

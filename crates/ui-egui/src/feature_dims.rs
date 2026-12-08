@@ -38,6 +38,8 @@ const STUB_PX: f32 = 30.0;
 /// menu a selection opens sits to the right of the pointer), and the step between rows.
 const LIST_PX: f32 = 22.0;
 const ROW_PX: f32 = 18.0;
+/// A value's box: as far round its words as a sketch dimension's (rowser::sketch_dims).
+const VALUE_PAD: egui::Vec2 = vec2(3.0, 1.0);
 /// The widest the box to type a value in grows (screen points).
 const EDIT_W: f32 = 220.0;
 
@@ -178,9 +180,13 @@ pub(crate) fn inputs(app: &SolveApp, id: u64) -> Vec<Input> {
     let live = app.session.model.state().driven_params();
     // By the feature's own parameter names: two features may share a display name.
     let own = |name: &str| f.param_names.iter().any(|n| !n.is_empty() && n == name);
+    // A hole has many values (counterbore, countersink, thread, tip): only its depth shows, and
+    // only when it has one (a through-all hole has none); its window edits the rest.
+    let hole = matches!(f.kind, FeatureKind::Hole { .. });
     doc.param_completion_rows_with(Some(&live))
         .into_iter()
         .filter(|r| r.source == "feature" && !r.read_only && r.text.is_none() && own(&r.name))
+        .filter(|r| !hole || r.input == Some("Depth"))
         .filter_map(|r| {
             let kind = match r.unit.as_str() {
                 "deg" | "rad" | "°" => Kind::Angle,
@@ -249,6 +255,10 @@ fn list_anchor(app: &SolveApp, id: u64) -> Option<Vec3> {
         solidcraft_engine::Sel::Face { body, index, point } => {
             let st = crate::open_meshing::still_world(app);
             (crate::context_menu::face_feature(app, st.body(body)?, *index) == Some(id)).then_some(*point)
+        }
+        solidcraft_engine::Sel::Edge { body, index, point } => {
+            let st = crate::open_meshing::still_world(app);
+            (edge_feature(app, st.body(body)?, *index) == Some(id)).then_some(*point)
         }
         _ => None,
     });
@@ -338,7 +348,7 @@ fn layout(app: &SolveApp, painter: &Painter, proj: &Proj) -> Option<(u64, Vec<Sh
         let mid = a + (tip - a) * 0.5;
         let across = vec2(-toward.y, toward.x);
         let across = if across.x < 0.0 { -across } else { across };
-        let text = Align2::LEFT_CENTER.anchor_size(mid + across * 8.0, galley.size()).expand(2.0);
+        let text = Align2::LEFT_CENTER.anchor_size(mid + across * 8.0, galley.size() + VALUE_PAD * 2.0);
         out.push(Shown { input: v, line: Some(line.clone()), tip: Some((tip, toward)), text });
     }
     if !listed.is_empty()
@@ -347,7 +357,7 @@ fn layout(app: &SolveApp, painter: &Painter, proj: &Proj) -> Option<(u64, Vec<Sh
         for (row, v) in listed.into_iter().enumerate() {
             let words = format!("{} {}", solidcraft_ui_text::tr_label(v.label), shown_text(app, &v, v.value));
             let galley = painter.layout_no_wrap(words, font.clone(), Color32::PLACEHOLDER);
-            let text = Align2::RIGHT_CENTER.anchor_size(at + vec2(-LIST_PX, row as f32 * ROW_PX), galley.size()).expand(2.0);
+            let text = Align2::RIGHT_CENTER.anchor_size(at + vec2(-LIST_PX, row as f32 * ROW_PX), galley.size() + VALUE_PAD * 2.0);
             out.push(Shown { input: v, line: None, tip: None, text });
         }
     }
@@ -453,8 +463,9 @@ pub(crate) fn cancel() {
 /// shows that sketch's dimensions; a feature picked whole shows what a click on its face does;
 /// anything else hides them. Nothing shows while a window, a
 /// tool or a sketch is open. In an assembly (two or more components, `template::is_assembly`) a
-/// click on a component picks it to move and join, so only a face or a sketch of the active
-/// component shows them; Edit Dimensions in a face's menu still shows any.
+/// click on a component picks it to move and join, so only a face, an edge or a sketch of the
+/// active level shows them (the design's own bodies while no component is active); Edit
+/// Dimensions in a face's menu still shows any.
 pub(crate) fn clicked(app: &mut SolveApp, sel: Option<&solidcraft_engine::Sel>, sketch: Option<u64>) {
     if !app.preferences.dimensions_on_face_click || app.dialog.is_some() || app.tool.is_some() || app.session.active_sketch.is_some() {
         return;
@@ -481,8 +492,18 @@ pub(crate) fn clicked(app: &mut SolveApp, sel: Option<&solidcraft_engine::Sel>, 
             let st = crate::open_meshing::still_world(app);
             let feature = st
                 .body(body)
-                .filter(|b| !assembly || (active != 0 && doc.model_body_component(b) == active))
+                .filter(|b| !assembly || doc.model_body_component(b) == active)
                 .and_then(|b| crate::context_menu::face_feature(app, b, *index));
+            match crate::context_menu::feature_and_sketch(app, feature) {
+                (Some(f), sketch) if sketch.is_some() || !inputs(app, f).is_empty() => Some((f, sketch)),
+                _ => None,
+            }
+        }
+        // An edge: the feature that made it, the later of its two faces' features (a hole's
+        // rim is the hole's, a chamfer's edge the chamfer's).
+        Some(solidcraft_engine::Sel::Edge { body, index, .. }) => {
+            let st = crate::open_meshing::still_world(app);
+            let feature = st.body(body).filter(|b| !assembly || doc.model_body_component(b) == active).and_then(|b| edge_feature(app, b, *index));
             match crate::context_menu::feature_and_sketch(app, feature) {
                 (Some(f), sketch) if sketch.is_some() || !inputs(app, f).is_empty() => Some((f, sketch)),
                 _ => None,
@@ -505,6 +526,40 @@ pub(crate) fn clicked(app: &mut SolveApp, sel: Option<&solidcraft_engine::Sel>, 
     }
     app.viewport.edit_feature = feature;
     app.viewport.edit_dimensions = sketch;
+}
+
+/// The two face names an edge name joins (`<face A>|<face B>`): split at the `|` outside any
+/// piece qualifier's brackets, after the edge's own piece number (`~k`) is taken off.
+fn edge_faces(name: &str) -> Vec<String> {
+    let name = solidcraft_engine::doc::naming::strip_edge_piece(name);
+    let mut parts = Vec::new();
+    let (mut depth, mut start) = (0usize, 0usize);
+    for (i, c) in name.char_indices() {
+        match c {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            '|' if depth == 0 => {
+                parts.push(name[start..i].to_string());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(name[start..].to_string());
+    parts.into_iter().filter(|p| !p.is_empty()).collect()
+}
+
+/// The feature that made edge `index` of `body`: of the features that made its two faces, the
+/// one latest in the history, since that one cut the edge. `None` for an unnamed edge.
+fn edge_feature(app: &SolveApp, body: &solidcraft_engine::doc::ModelBody, index: usize) -> Option<u64> {
+    let names = solidcraft_engine::doc::naming::edge_names(body);
+    let doc = &app.session.doc;
+    edge_faces(names.get(index)?)
+        .iter()
+        .filter_map(|face| solidcraft_engine::doc::persistent_name::made_by(face))
+        .filter_map(|id| doc.features.iter().position(|f| f.id == id).map(|at| (at, id)))
+        .max()
+        .map(|(_, id)| id)
 }
 
 /// A click while Edit Dimensions shows values (true: it took the click). On a feature value or
@@ -593,7 +648,8 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &Painter, proj: &
                 solidcraft_ui_registry::publish_handle(&format!("feature_value:{}", s.input.name), grip(tip, toward));
             }
         }
-        // A small value on a light backing, so it hides as little of the model as it can.
+        // The value in a box like a sketch dimension's, its background nearly clear, as every
+        // dimension's is over the model (`dim_view::MODEL_VALUE_BACK`).
         let words = if s.line.is_some() {
             shown_text(app, &s.input, s.input.value)
         } else {
@@ -601,8 +657,8 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &Painter, proj: &
         };
         let galley =
             painter.layout_no_wrap(words, FontId::proportional(tk.font_caption * crate::prefs::dimension_text_scale(&app.preferences)), colour);
-        painter.rect_filled(s.text, 2.0, tk.panel.gamma_multiply(if lit { 0.9 } else { 0.6 }));
-        painter.galley(s.text.min + vec2(2.0, 2.0), galley, Color32::PLACEHOLDER);
+        painter.rect_filled(s.text, tk.radius_sm / 2, tk.viewport_top.gamma_multiply(crate::dim_view::MODEL_VALUE_BACK));
+        painter.galley(s.text.min + VALUE_PAD, galley, Color32::PLACEHOLDER);
         solidcraft_ui_registry::publish_handle(&format!("feature_value_text:{}", s.input.name), s.text.center());
     }
     if drag.is_some() || under.as_ref().is_some_and(|(s, arrow)| *arrow && s.line.is_some()) {
@@ -682,6 +738,14 @@ mod tests {
         assert_eq!(snapped(12.34, 0.5, false), 12.5);
         assert_eq!(snapped(12.34, 1.0, true), 12.34);
         assert_eq!(snapped(12.34, 0.0, false), 12.34, "no step: as dragged");
+    }
+
+    #[test]
+    fn an_edge_name_splits_into_its_two_faces() {
+        assert_eq!(edge_faces("F2:top|F4:side"), ["F2:top", "F4:side"]);
+        // A face's piece qualifier (`#[…]`, even with a bar in it) goes with the edge's pieces.
+        assert_eq!(edge_faces("F2:top#[F4:a|b]|F5:wall"), ["F2:top", "F5:wall"]);
+        assert!(edge_faces("").is_empty());
     }
 
     #[test]

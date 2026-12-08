@@ -4670,6 +4670,11 @@ pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
         .filter(|id| app.session.active_sketch != Some(*id))
     {
         let Some(ss) = st.sketch(id) else { continue };
+        // A sketch picked itself (not a feature or its face, whose values show instead), used up
+        // and so hidden: its lines under its dimensions, faint.
+        if Some(id) == edit && app.viewport.edit_feature.is_none() && !sketch_visible(app, id) {
+            sketch_shadow(app, painter, proj, &ss.sketch, &ss.plane);
+        }
         sketch_dims(app, painter, proj, id, &ss.sketch, &ss.plane, &ss.report.failing, false, &mut drawn);
     }
     // A model annotation plane's dimensions (RFC 0025) are sketch dimensions: drawn the same way.
@@ -4677,6 +4682,29 @@ pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
         crate::model_annotations::draw_dims(app, painter, proj, &mut drawn);
     }
     crate::dim_view::set_model_drawn(drawn);
+}
+
+/// A hidden sketch's lines (`sk`, on `plane`) under the dimensions Edit Dimensions shows for it
+/// (#6642): its geometry in the dimension colour, faint like a shadow so the model stays in front,
+/// and its construction, centre and projected lines fainter still, in the construction colour.
+fn sketch_shadow(
+    app: &SolveApp,
+    painter: &egui::Painter,
+    proj: &crate::viewport::Proj,
+    sk: &solidcraft_engine::sketch::Sketch,
+    plane: &cad_values::Plane,
+) {
+    let tk = Tokens::get();
+    let normal = Stroke::new(1.5, crate::prefs::dimension_colour(&app.preferences, false).gamma_multiply(0.4));
+    let reference = Stroke::new(1.0, tk.sketch_construction.gamma_multiply(0.3));
+    for (index, curve) in sk.curves.iter().enumerate() {
+        let points: Vec<egui::Pos2> = sk.polyline(index).into_iter().filter_map(|p| proj.to_screen(plane.to_world(p))).collect();
+        if points.len() < 2 {
+            continue;
+        }
+        let stroke = if curve.construction || curve.centerline || curve.link.is_some() { reference } else { normal };
+        painter.add(egui::Shape::line(points, stroke));
+    }
 }
 
 /// The dimensions of sketch `id` (`sk`, on `plane`), drawn over the model as a finished sketch's
@@ -4757,7 +4785,7 @@ pub(crate) fn sketch_dims(
             }
         }
         let Some(tc) = to(lay.text) else { continue };
-        let back = tk.viewport_top.gamma_multiply(0.85 * fade);
+        let back = tk.viewport_top.gamma_multiply(crate::dim_view::MODEL_VALUE_BACK * fade);
         let angle = if annotation { along_plane(to, lay.text, px) } else { 0.0 };
         let r = if angle == 0.0 {
             let r = Rect::from_center_size(tc, size);

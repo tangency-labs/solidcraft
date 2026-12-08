@@ -2689,6 +2689,43 @@ fn a_double_click_on_a_feature_value_opens_no_window_and_a_command_ends_its_drag
     assert_eq!(plate_height(&h), height, "the release after the command started changes nothing");
 }
 
+/// An edge picked shows the dimensions of the feature that cut it: a hole's rim, between the
+/// plate's top and the hole's wall, shows the hole's values, not the plate's.
+#[test]
+fn a_click_on_an_edge_shows_the_feature_that_cut_it() {
+    crate::feature_dims::cancel();
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "name": "Plate"})).unwrap();
+    let hole = h.app.run("solid.hole", json!({"position": [30, 20, 10], "diameter": 8, "depth": "10 mm", "name": "Drill"})).unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    h.app.run("select.dimensions_on_click", json!({"on": true})).unwrap();
+    h.settle();
+    let st = crate::open_meshing::still_world(&h.app);
+    let body = st.bodies.first().unwrap();
+    let names = solidcraft_engine::doc::naming::edge_names(body);
+    // The rim: an edge whose faces are the plate's and the hole's.
+    let made = |name: &str| name.split('|').filter_map(solidcraft_engine::doc::persistent_name::made_by).collect::<Vec<_>>();
+    let rim = names
+        .iter()
+        .position(|n| {
+            let m = made(n);
+            m.contains(&hole) && m.iter().any(|f| *f != hole)
+        })
+        .expect("the hole's rim");
+    let edge = solidcraft_engine::Sel::Edge { body: body.name.clone(), index: rim, point: cad_values::Vec3::new(34.0, 20.0, 10.0) };
+    drop(st);
+    crate::feature_dims::clicked(&mut h.app, Some(&edge), None);
+    assert_eq!(h.app.viewport.edit_feature, Some(hole), "the hole's values, not the plate's");
+    let labels: Vec<_> = crate::feature_dims::inputs(&h.app, hole).iter().map(|v| v.label).collect();
+    assert_eq!(labels, ["Depth"], "of a hole's many values only its depth shows");
+
+    // A through-all hole has no depth: it shows nothing.
+    let through = h.app.run("solid.hole", json!({"position": [10, 10, 10], "diameter": 5, "name": "Through"})).unwrap()["feature"].as_u64().unwrap();
+    h.settle();
+    assert!(crate::feature_dims::inputs(&h.app, through).is_empty(), "{:?}", crate::feature_dims::inputs(&h.app, through));
+}
+
 /// In an assembly a click on a component's face picks it and shows no dimensions: there a click
 /// picks parts to move and join. With the component active, a click on its face shows them.
 #[test]
@@ -2717,6 +2754,24 @@ fn a_click_on_a_face_in_an_assembly_shows_dimensions_only_in_the_active_part() {
     h.step(&json!({"click":{"world":[90.0, 10.0, 10.0]}})).unwrap();
     h.settle();
     assert_eq!(h.app.viewport.edit_feature, None, "a face of another component does not");
+
+    // A body of the design itself, while no component is active: the top level is the active
+    // part, so its face shows its values; a component's face still does not.
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [40, 0, 0], "name": "Base"})).unwrap();
+    h.settle();
+    h.step(&json!({"click":{"world":[50.0, 10.0, 10.0]}})).unwrap();
+    h.settle();
+    let at = h.at(&json!({"world": [50.0, 10.0, 10.0]}));
+    assert!(
+        h.app.viewport.edit_feature.is_some(),
+        "a face of the design's own body shows its values: selection {:?}, active {}, at {at:?}",
+        h.app.session.selection,
+        h.app.session.active_component,
+    );
+    h.step(&json!({"click":{"world":[90.0, 10.0, 10.0]}})).unwrap();
+    h.settle();
+    assert_eq!(h.app.viewport.edit_feature, None, "a component's face does not");
 }
 
 /// A Distance that reads a parameter keeps it: the box takes a new expression, but there is no
