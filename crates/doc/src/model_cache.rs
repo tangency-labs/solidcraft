@@ -2610,7 +2610,10 @@ mod tests {
                     thin: None,
                     sketch: crate::SketchId(sketch),
                     profiles: ProfileSel::All,
-                    extent: serde_json::from_value(json!({"distance": "20"})).unwrap(),
+                    // (a 0.3 degree taper: a straight wall's round is built in closed form and
+                    // proved in every rigor, which leaves nothing to mark; this one is traced, and
+                    // its top edge stays within the pick's reach of (30, 20, 20))
+                    extent: serde_json::from_value(json!({"distance": "20", "taper": "0.3"})).unwrap(),
                     operation: Operation::NewBody,
                     targets: Vec::new(),
                 },

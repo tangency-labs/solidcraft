@@ -1619,11 +1619,21 @@ impl ProceduralBlend {
             }
             _ => row,
         };
-        let h = match crv_deviation::certified_hausdorff(c, interval, &row, interval) {
-            Ok(h) => h,
-            Err(e) if passes(&e) => return Err(e),
-            Err(_) => return Ok(None),
+        // a curve on the row's own knots and weights: the largest distance of their control
+        // points ([`shared_knot_distance`]); otherwise their certified Hausdorff distance, whose
+        // rounding terms grow with the degree and the knots' size (a quintic rail 45 mm long:
+        // 3.5e-11 for points 1.8e-15 apart)
+        let h = match shared_knot_distance(c, &row) {
+            Some(h) => h,
+            None => match crv_deviation::certified_hausdorff(c, interval, &row, interval) {
+                Ok(h) => h,
+                Err(e) if passes(&e) => return Err(e),
+                Err(_) => return Ok(None),
+            },
         };
+        if !h.is_finite() {
+            return Ok(None);
+        }
         // a coordinate rounded once moves its point by at most sqrt(3) gamma_1 of the largest
         let rounding = 2.0 * gamma(1) * divided;
         let d = (self.def.bound + h + rounding) * (1.0 + gamma(3));
@@ -2574,9 +2584,110 @@ fn segment_distance_lower(p: Vec3, q: Vec3) -> f64 {
     down(lp - eu).max(down(lq - eu)).max(down(cross / eu))
 }
 
+/// A bound of `|C(t) - R(t)|` at every parameter for two polynomial 3D curves of one degree on
+/// one knot vector: the largest distance of their control points, `C - R = sum N_i (P_i - Q_i)`
+/// with the basis functions nonnegative and summing to one. Each distance is formed from
+/// coordinate differences, squares, a sum and a root, so within `gamma(4)` of itself. `None` for
+/// curves of different degrees, knots or numbers of points, a rational or 2D curve (weights
+/// other than none: the identity needs both polynomial), or a distance not finite.
+fn shared_knot_distance(
+    c: &crate::nurbs::crv_basic::Curve,
+    row: &crate::nurbs::crv_basic::Curve,
+) -> Option<f64> {
+    use crate::nurbs::math::{gamma, NOW, NOZ};
+    let polynomial =
+        |x: &crate::nurbs::crv_basic::Curve| x.cpts().iter().all(|p| p.w == NOW && p.z != NOZ);
+    if c.degree() != row.degree()
+        || c.knots() != row.knots()
+        || c.cpts().len() != row.cpts().len()
+        || !polynomial(c)
+        || !polynomial(row)
+    {
+        return None;
+    }
+    let mut most = 0.0_f64;
+    for (a, b) in c.cpts().iter().zip(row.cpts()) {
+        let (dx, dy, dz) = (a.x - b.x, a.y - b.y, a.z - b.z);
+        let d = det::sqrt(dx * dx + dy * dy + dz * dz);
+        if !d.is_finite() {
+            return None;
+        }
+        most = most.max(d);
+    }
+    Some(most * (1.0 + gamma(4)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The control-point bound of a rail on its row's knots holds only for two polynomial curves
+    /// of one degree on one knot vector: a rational row, other knots or a 2D curve get none (the
+    /// caller then takes the certified Hausdorff distance).
+    #[test]
+    fn a_rail_is_bounded_by_its_points_only_on_its_rows_knots_and_weights() {
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::math::{CPoint, NOW, NOZ};
+        let cubic = |pts: &[[f64; 4]], knots: &[f64]| {
+            NlCurve::new(
+                pts.iter()
+                    .map(|p| CPoint::new(p[0], p[1], p[2], p[3]))
+                    .collect(),
+                3,
+                knots.to_vec(),
+            )
+            .unwrap()
+        };
+        let knots = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let rail = cubic(
+            &[
+                [0.0, 0.0, 0.0, NOW],
+                [1.0, 1.0, 0.0, NOW],
+                [2.0, 1.0, 0.0, NOW],
+                [3.0, 0.0, 0.0, NOW],
+            ],
+            &knots,
+        );
+        let near = cubic(
+            &[
+                [0.0, 0.0, 0.0, NOW],
+                [1.0, 1.0, 1e-9, NOW],
+                [2.0, 1.0, 0.0, NOW],
+                [3.0, 0.0, 0.0, NOW],
+            ],
+            &knots,
+        );
+        let h = shared_knot_distance(&rail, &near).unwrap();
+        assert!((1e-9..1.1e-9).contains(&h), "{h}");
+        assert_eq!(shared_knot_distance(&rail, &rail), Some(0.0));
+        // a rational row of the same points: weights other than none, no such bound
+        let rational = cubic(
+            &[
+                [0.0, 0.0, 0.0, 1.0],
+                [2.0, 2.0, 0.0, 2.0],
+                [2.0, 1.0, 0.0, 1.0],
+                [3.0, 0.0, 0.0, 1.0],
+            ],
+            &knots,
+        );
+        assert_eq!(shared_knot_distance(&rail, &rational), None);
+        assert_eq!(shared_knot_distance(&rational, &rail), None);
+        // other knots, and a 2D curve
+        let split = NlCurve::new(
+            rail.cpts().to_vec(),
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 2.0, 2.0, 2.0, 2.0],
+        )
+        .unwrap();
+        assert_eq!(shared_knot_distance(&rail, &split), None);
+        let flat: Vec<CPoint> = rail
+            .cpts()
+            .iter()
+            .map(|p| CPoint::new(p.x, p.y, NOZ, NOW))
+            .collect();
+        let flat = NlCurve::new(flat, 3, knots.to_vec()).unwrap();
+        assert_eq!(shared_knot_distance(&flat, &flat), None);
+    }
 
     fn square(z: f64) -> BSplineSurface {
         BSplineSurface::create_bilinear_surface(

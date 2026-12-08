@@ -5168,6 +5168,39 @@ fn a_filleted_spline_walls_rim_is_the_profiles_offset_as_one_compact_spline() {
     assert!(n <= rim_points, "the projection holds {n} points, the rim {rim_points}");
 }
 
+/// An open spline edge: a D (an open fit spline closed by a line) extruded 10, the spline's top
+/// edge rounded r 2. Its traced rails run past the edge's vertices; the round is built on the run
+/// of the profile they cover, so its rim on the top face is one compact spline (the traced build
+/// gave 193 and 199 control points to the two edges along the spline), the offset of the profile
+/// by the radius, and a sketch on the top face finds the one region inside it.
+#[test]
+fn a_filleted_open_spline_edges_rim_is_the_profiles_offset_as_one_compact_spline() {
+    use solidcraft_kernel::api::record::brep::Curve as RecCurve;
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 14], [30, 20], [50, 12], [60, 0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[60, 0], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "operation": "new_body", "body_name": "D"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[30, 20, 10]], "radius": 2}));
+    let st = s.model.state();
+    let body = st.bodies.iter().find(|b| b.name == "D").unwrap();
+    let record = body.body.record();
+    let spline_points = |e: &solidcraft_kernel::api::record::brep::Edge| match &e.curve {
+        RecCurve::Spline { points, .. } => Some(points.len()),
+        RecCurve::RationalSpline { homogeneous, .. } => Some(homogeneous.len()),
+        _ => None,
+    };
+    let on_top =
+        |e: &solidcraft_kernel::api::record::brep::Edge| e.vertices.iter().all(|v| (record.vertices[*v as usize].point[2] - 10.0).abs() < 1e-6);
+    let rim = record.edges.iter().find(|e| on_top(e) && spline_points(e).is_some()).unwrap();
+    let rim_points = spline_points(rim).unwrap();
+    assert!(rim_points < 193 / 2, "the rim holds {rim_points} control points");
+    run(&mut s, "sketch.create", json!({"plane": {"face": [30, 5, 10]}, "name": "Top"}));
+    let si = inspect(&mut s);
+    assert_eq!(si["profiles"].as_array().unwrap().len(), 1, "{}", si["profiles"]);
+}
+
 /// `fillet-rim-sketch-0.51.2.sc`, saved by the released SolidCraft 0.51.2: the filleted blob, a
 /// sketch Top on its top face holding the rim as the two splines s1 and s2 (the budget split the
 /// rail), and Extrude2, a 3 mm boss on the profile named by exactly those curves. The rim is read
