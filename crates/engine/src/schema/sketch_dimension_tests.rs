@@ -397,3 +397,50 @@ fn the_reply_leaves_out_what_is_absent() {
     let defined = run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "value": "d = 12"}));
     assert_eq!(keys(&defined), "created,defined,expression,measured,param,sketch,type,unit", "{defined}");
 }
+
+/// Explicit `orientation` (`aligned`, `horizontal`, `vertical`) overrides `text_at` cursor
+/// inference for both lines and point pairs, while omitting it or passing `auto` preserves the
+/// default `text_at`-driven inference (#26398).
+#[test]
+fn orientation_overrides_cursor_inference_while_auto_preserves_it() {
+    use crate::sketch::ConstraintKind;
+
+    let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    // A 30 x 40 diagonal line (length 50).
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 40]], "ids": ["diag"], "infer": false, "connect": false}));
+    // Nearly level two points (delta x = 20, delta y = 1).
+    run(&mut s, "sketch.line", json!({"points": [[0, 60], [20, 61]], "ids": ["flat"], "infer": false, "connect": false}));
+
+    // Default (`auto` / omitted) still follows `text_at`: pulling past the end up gives horizontal.
+    let auto_h = run(&mut s, "sketch.dimension", json!({"entities": ["diag"], "text_at": [15, 65], "driven": true}));
+    assert!((auto_h["measured"].as_f64().unwrap() - 30.0).abs() < 1e-6, "{auto_h}");
+
+    // Explicit `aligned` keeps the 50 mm line length even when `text_at` is pulled up or sideways.
+    let aligned_line = run(&mut s, "sketch.dimension", json!({"entities": ["diag"], "orientation": "aligned", "text_at": [15, 65], "driven": true}));
+    assert!((aligned_line["measured"].as_f64().unwrap() - 50.0).abs() < 1e-6, "{aligned_line}");
+
+    let aligned_pts =
+        run(&mut s, "sketch.dimension", json!({"entities": ["diag.start", "diag.end"], "type": "aligned", "text_at": [55, 20], "driven": true}));
+    assert!((aligned_pts["measured"].as_f64().unwrap() - 50.0).abs() < 1e-6, "{aligned_pts}");
+
+    // Explicit `horizontal` and `vertical` measure X/Y even when `text_at` is across from the entities
+    // or the points are nearly level.
+    let horiz = run(&mut s, "sketch.dimension", json!({"entities": ["diag"], "orientation": "horizontal", "text_at": [10, 25], "driven": true}));
+    assert!((horiz["measured"].as_f64().unwrap() - 30.0).abs() < 1e-6, "{horiz}");
+
+    let vert = run(
+        &mut s,
+        "sketch.dimension",
+        json!({"entities": ["flat.start", "flat.end"], "orientation": "vertical", "text_at": [10, 75], "driven": true}),
+    );
+    assert!((vert["measured"].as_f64().unwrap() - 1.0).abs() < 1e-6, "{vert}");
+
+    let sk = s.doc.sketch(s.active_sketch.unwrap()).unwrap();
+    let kinds: Vec<_> = sk.constraints.iter().map(|c| &c.kind).collect();
+    assert!(matches!(kinds[0], ConstraintKind::DistanceX { .. }), "{kinds:?}");
+    assert!(matches!(kinds[1], ConstraintKind::Length { .. }), "{kinds:?}");
+    assert!(matches!(kinds[2], ConstraintKind::Distance { .. }), "{kinds:?}");
+    assert!(matches!(kinds[3], ConstraintKind::DistanceX { .. }), "{kinds:?}");
+    assert!(matches!(kinds[4], ConstraintKind::DistanceY { .. }), "{kinds:?}");
+}

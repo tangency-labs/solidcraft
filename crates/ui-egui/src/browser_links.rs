@@ -110,14 +110,16 @@ impl LinkBadges {
 
 /// Once a frame: take a finished answer, and ask again if the question has changed. Asks nothing
 /// while the design has no links, and reads no file here.
-pub(crate) fn refresh(app: &mut SolveApp, ctx: &egui::Context) {
+pub(crate) fn refresh(app: &mut SolveApp, ctx: &egui::Context, fresh_input: bool) {
     if app.session.doc.links.is_empty() {
         if app.tree.links.asked.is_some() {
             app.tree.links = LinkBadges::default();
         }
         return;
     }
-    app.tree.links.again |= ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true))));
+    if fresh_input {
+        app.tree.links.again |= ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true))));
+    }
     if let Some(job) = &app.tree.links.job {
         match job.try_recv() {
             Ok(reply) => {

@@ -4,10 +4,12 @@
 //! No Session, no egui and no application command: a host (SolidCraft's engine among them)
 //! commits changes through `LayoutService`, reads rects through `resolve_geometry`, and keeps
 //! the encoded envelope where it keeps its preferences.
+pub mod form;
 mod geometry;
 mod model;
 mod persistence;
 mod reducer;
+pub mod tool;
 
 pub use geometry::*;
 pub use model::*;

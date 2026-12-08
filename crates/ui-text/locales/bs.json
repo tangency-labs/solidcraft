@@ -17,7 +17,6 @@
   "prefs.context_menu_ring": "Kontekstni meni · držite za radijalni meni",
   "prefs.cpu": "CPU (softverski)",
   "prefs.curved_surfaces": "Zakrivljene površi",
-  "prefs.cut_preview_tint_help": "Pregled ispunjava materijal koji operacija uklanja i oblik koji zamjenjuje crvenom prozirnom sjenom. Kada je isključeno, te ispune su potpuno prozirne i crtaju se samo njihovi obrisi.",
   "prefs.dark_parts_shading_help": "Sjenči prikaz u linearnom svjetlu s mekim dopunskim svjetlom neba, tako da tamna lica zadrže gradijent umjesto da pocrne",
   "prefs.dialog_buttons": "Dugmad dijaloga",
   "prefs.dialogs": "Dijalozi",

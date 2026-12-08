@@ -21,6 +21,9 @@ const MAX_USE_DEPTH: usize = 16;
 /// Elements read while following references (#15538): a reference to a group that holds more
 /// references draws the same element many times over.
 const MAX_USE_WORK: usize = 4 * MAX_ENTITIES;
+/// Bytes re-parsed while following `<use>` references (#21468): bounds repeated expansion of a
+/// large referenced subtree or element with large attributes.
+const MAX_USE_BYTES: usize = 4 * MAX_DRAWING_BYTES;
 #[cfg(test)]
 const PX_MM: f64 = 25.4 / SVG_DEFAULT_DPI;
 
@@ -684,6 +687,8 @@ struct SvgReader<'a> {
     chain: Vec<String>,
     /// Elements read while following references.
     work: usize,
+    /// Bytes re-parsed while following `<use>` references.
+    use_bytes: usize,
 }
 
 impl SvgReader<'_> {
@@ -876,6 +881,10 @@ impl SvgReader<'_> {
             return Err(IoError::Invalid("the drawing is too complex".into()));
         }
         let Some(span) = self.ids.get(id).cloned() else { return Ok(()) };
+        self.use_bytes = self.use_bytes.saturating_add(span.len());
+        if self.use_bytes > MAX_USE_BYTES {
+            return Err(IoError::Invalid("the drawing is too complex".into()));
+        }
         self.chain.push(id.to_string());
         let read = self.read_span(span, at, depth + 1, Some(reference));
         self.chain.pop();
@@ -912,6 +921,7 @@ pub fn read_svg_drawing_at(text: &str, dpi: f64) -> Result<SvgDrawing> {
         out: Out { g: Vec::new(), warnings: Vec::new() },
         chain: Vec::new(),
         work: 0,
+        use_bytes: 0,
     };
     reader.read_span(0..text.len(), Tf::ID, 0, None)?;
     Ok(SvgDrawing { geometry: reader.out.g, warnings: reader.out.warnings })
@@ -1438,5 +1448,40 @@ mod tests {
         // Large but finite drawings still read.
         let g = read_svg(&doc(r#"<g transform="scale(1e6)"><circle r="5"/></g>"#)).unwrap();
         assert!(matches!(g[0], Geom2::Circle(_, r) if (r - 5e6).abs() < 1e-3));
+    }
+
+    #[test]
+    fn use_references_bound_cumulative_reparsed_bytes() {
+        let pad = "a".repeat(32 << 20);
+        let big = format!(r#"<g id="big"><!--{pad}--><path d="M0 0 L10 10"/></g>"#);
+        let doc = |uses: usize| {
+            let refs = r##"<use href="#big"/>"##.repeat(uses);
+            format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="100mm" viewBox="0 0 100 100"><defs>{big}</defs>{refs}</svg>"##)
+        };
+        assert_eq!(read_svg(&doc(1)).unwrap().len(), 1);
+        match read_svg(&doc(9)) {
+            Err(IoError::Invalid(m)) => assert!(m.contains("too complex"), "{m}"),
+            other => panic!("expected a complexity error, got {other:?}"),
+        }
+
+        // Exact boundary check on SvgReader::use_bytes without allocating 256 MiB.
+        let tiny =
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="10mm" height="10mm"><defs><path id="p" d="M0 0 L1 1"/></defs><use href="#p"/></svg>"##;
+        let ids = index_ids(tiny).unwrap();
+        let span_len = ids["p"].len();
+        for (initial, ok) in [(MAX_USE_BYTES - span_len, true), (MAX_USE_BYTES - span_len + 1, false)] {
+            let mut reader = SvgReader {
+                text: tiny,
+                px_mm: PX_MM,
+                ids: ids.clone(),
+                indexed: true,
+                out: Out { g: Vec::new(), warnings: Vec::new() },
+                chain: Vec::new(),
+                work: 0,
+                use_bytes: initial,
+            };
+            let res = reader.read_span(0..tiny.len(), Tf::ID, 0, None);
+            assert_eq!(res.is_ok(), ok, "initial={initial}, span_len={span_len}, res={res:?}");
+        }
     }
 }

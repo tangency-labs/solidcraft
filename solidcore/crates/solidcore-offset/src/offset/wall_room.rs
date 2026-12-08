@@ -73,16 +73,17 @@ impl FaceSet {
         }
     }
 
-    /// `add`: `false` when the face's box or shape cannot be made (a status).
+    /// `add`: `false` when the face's box or shape cannot be made (an operation failure,
+    /// `SolidError::is_operation_failure`); any other error is passed on.
     fn add(&mut self, k: &mut Kernel, b: &Brep, f: FaceId) -> Result<bool> {
         let bx = match face_bounding_box(k, b, f, false) {
             Ok(bx) => bx,
-            Err(e) if e.sm_status().is_some() => return Ok(false),
+            Err(e) if e.is_operation_failure() => return Ok(false),
             Err(e) => return Err(e),
         };
         let shape = match Shape::new(k, &(ONE, b), &[], &[(ONE, f)], &[], &[]) {
             Ok(s) => s,
-            Err(e) if e.sm_status().is_some() => return Ok(false),
+            Err(e) if e.is_operation_failure() => return Ok(false),
             Err(e) => return Err(e),
         };
         self.faces.push(f);
@@ -92,8 +93,8 @@ impl FaceSet {
     }
 
     /// `nearest`: the distance from `p` to the nearest face, with the nearest point; infinite
-    /// when none answers (a face whose solve returns a status is skipped). A face whose box is
-    /// farther than the nearest face so far is skipped.
+    /// when none answers (a face whose solve ends in an operation failure is skipped). A face
+    /// whose box is farther than the nearest face so far is skipped.
     fn nearest(
         &self,
         k: &Kernel,
@@ -115,7 +116,7 @@ impl FaceSet {
             }
             let c = match face_closest_point_in_shape(k, shape, live, (ONE, f), p) {
                 Ok(c) => c,
-                Err(e) if e.sm_status().is_some() => continue,
+                Err(e) if e.is_operation_failure() => continue,
                 Err(e) => return Err(e),
             };
             if c.distance.is_finite() && c.distance < best {
@@ -171,20 +172,48 @@ pub enum WallRoom {
 /// is then certified ([`face_distance_lower_bound`]): its clearance from the offset faces,
 /// each ball of its path proved free of the boundary farther than the step to the next, and
 /// the first ball's gap at its sample. A witness that does not certify is passed over.
-/// Samples and faces whose evaluations or solves return a status are skipped; the face
-/// classifications may make UV trims on `b`.
+/// Samples and faces whose evaluations or solves end in an operation failure
+/// (`SolidError::is_operation_failure`) are skipped; the face classifications may make UV
+/// trims on `b`.
 ///
 /// # Errors
 ///
 /// `InvalidInput` for a wall not finite and positive, a body that is not a closed manifold
 /// solid, or one that is not a valid solid facing out ([`is_outward_solid`]: a body with every
-/// face flipped is refused by the validity check's pointer check); non-status errors of the
+/// face flipped is refused by the validity check's pointer check); the other errors of the
 /// face boxes, shapes, classifications, evaluations, closest-point solves and distance bounds.
 pub fn shell_wall_room(
     k: &mut Kernel,
     b: &mut Brep,
     open: &[FaceId],
     wall: f64,
+) -> Result<WallRoom> {
+    wall_room(k, b, open, wall, false)
+}
+
+/// [`shell_wall_room`] for a body its caller has proved a valid solid facing out
+/// ([`is_outward_solid`] answered true, or a proof that stands in for it) and not changed
+/// since: the proof is not made a second time. Everything else, and every answer, is
+/// [`shell_wall_room`]'s.
+///
+/// # Errors
+/// As [`shell_wall_room`], but for the solid test's.
+pub fn shell_wall_room_of_proved(
+    k: &mut Kernel,
+    b: &mut Brep,
+    open: &[FaceId],
+    wall: f64,
+) -> Result<WallRoom> {
+    wall_room(k, b, open, wall, true)
+}
+
+/// [`shell_wall_room`]; `proved`: the caller has proved `b` a valid solid facing out.
+fn wall_room(
+    k: &mut Kernel,
+    b: &mut Brep,
+    open: &[FaceId],
+    wall: f64,
+    proved: bool,
 ) -> Result<WallRoom> {
     if !(wall.is_finite() && wall > 0.0) {
         return Err(SolidError::invalid_input(
@@ -212,7 +241,7 @@ pub fn shell_wall_room(
     // material, which manifold topology alone does not say (a body with every face flipped
     // is still manifold, and its volume still positive: the validity check's pointer check
     // is what refuses it)
-    if !is_outward_solid(k, b)? {
+    if !proved && !is_outward_solid(k, b)? {
         return Err(SolidError::invalid_input(
             OP,
             "a valid closed solid facing out",
@@ -261,7 +290,7 @@ pub fn shell_wall_room(
                     match face_classify_uv(k, b, f, uv) {
                         Ok(PointClassType::Face) => {}
                         Ok(_) => continue,
-                        Err(e) if e.sm_status().is_some() => continue,
+                        Err(e) if e.is_operation_failure() => continue,
                         Err(e) => return Err(e),
                     }
                     let Some(surf) = b.face(f)?.surface.as_ref() else {
@@ -271,7 +300,7 @@ pub fn shell_wall_room(
                     let n = surf.evaluate_normal(k, uv, Side::Left, Side::Left);
                     let (at, n) = match (at, n) {
                         (Ok(at), Ok(n)) => (at, n),
-                        (Err(e), _) | (_, Err(e)) if e.sm_status().is_none() => return Err(e),
+                        (Err(e), _) | (_, Err(e)) if !e.is_operation_failure() => return Err(e),
                         _ => continue,
                     };
                     let len = n.length();

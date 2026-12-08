@@ -107,16 +107,16 @@ pub struct SketchDimensionParams {
     #[schemars(with = "SketchTarget")]
     pub sketch: Option<SketchTarget>,
     /// What to measure, in any case: auto (the default: from the entities and where `text_at`
-    /// is), distance, horizontal (or distance_x), vertical (or distance_y), length, radius,
-    /// diameter, major or minor (an ellipse's half-axis), angle, sweep (an arc's angle),
+    /// is), distance (or aligned), horizontal (or distance_x), vertical (or distance_y), length,
+    /// radius, diameter, major or minor (an ellipse's half-axis), angle, sweep (an arc's angle),
     /// arc_length (arclength), overall_length (a slot's overall length), offset. Other text is no
     /// known type: the entities' default measure (a length or a radius), with no choice by
     /// `text_at`.
     #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub kind: Option<String>,
-    /// With type auto or distance: `horizontal` or `vertical` measures along that axis, as
-    /// type does. Any other text is ignored.
+    /// With type auto or distance: `aligned`, `horizontal` or `vertical` measures along that
+    /// orientation regardless of `text_at`. Any other text is ignored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub orientation: Option<String>,

@@ -1176,3 +1176,185 @@ fn face_dimension_identity_keeps_pick_coordinates_without_accepting_duplicate_pi
     assert!(matches!(&sk.wire_constraints[0].kind.model_plane().unwrap().source,
         crate::LinkSource::Face { at, .. } if *at == v(1.0,2.0,0.0)));
 }
+
+/// Build a perturbed 3D staircase of `segments` joined lines starting at the fixed origin,
+/// cycling along +X, +Y, +Z with length 10 mm each (`3 * segments` free unknowns, 0 DOF).
+/// Constraints are added in a coprime stride order (valid when `segments` is not a multiple of
+/// 37) so the variable numbering is non-sequential, as in interactive 3D sketches.
+fn staircase_chain(segments: usize) -> (Sketch, Vec<String>, Vec<Vec3>) {
+    const AXES: [Axis; 3] = [Axis::X, Axis::Y, Axis::Z];
+    let target = |m: usize| v(10.0 * m.div_ceil(3) as f64, 10.0 * ((m + 1) / 3) as f64, 10.0 * (m / 3) as f64);
+    let init = |m: usize| {
+        let p = target(m);
+        if m == 0 {
+            p
+        } else {
+            let f = m as f64;
+            p + v(0.8 * (f * 0.7).sin(), 0.8 * (f * 1.1).cos(), 0.8 * (f * 0.5).sin())
+        }
+    };
+    let expected: Vec<Vec3> = (0..=segments).map(target).collect();
+    let mut sk = Sketch::new();
+    let mut ids = Vec::with_capacity(segments);
+    for i in 0..segments {
+        let id = line(&mut sk, init(i), init(i + 1));
+        if i > 0 {
+            let a = sk.wire_point(&format!("{}.end", ids[i - 1])).unwrap();
+            let b = sk.wire_point(&format!("{id}.start")).unwrap();
+            sk.add_wire_constraint(WireConstraintKind::Coincident { a, b }).unwrap();
+        }
+        ids.push(id);
+    }
+    let origin = sk.wire_point(&format!("{}.start", ids[0])).unwrap();
+    sk.add_wire_constraint(WireConstraintKind::Fix { p: origin, at: Vec3::ZERO, exprs: None }).unwrap();
+    for k in 0..segments {
+        let i = (k * 37) % segments;
+        let id = &ids[i];
+        sk.add_wire_constraint(WireConstraintKind::AlongAxis { line: id.clone(), axis: AXES[i % 3] }).unwrap();
+        let a = sk.wire_point(&format!("{id}.start")).unwrap();
+        let b = sk.wire_point(&format!("{id}.end")).unwrap();
+        sk.add_wire_dimension(WireConstraintKind::Distance { a, b, value: 10.0 }, None, false).unwrap();
+    }
+    (sk, ids, expected)
+}
+
+/// Build the raw LM `WireConstraintKind`s, initial vector `x0`, and expected point positions for
+/// the same perturbed 3D staircase of `segments` segments, with unknowns permuted by stride 37.
+fn staircase_lm_problem(segments: usize) -> (Vec<WireConstraintKind>, Vec<f64>, Vec<Vec3>) {
+    const AXES: [Axis; 3] = [Axis::X, Axis::Y, Axis::Z];
+    let target = |m: usize| v(10.0 * m.div_ceil(3) as f64, 10.0 * ((m + 1) / 3) as f64, 10.0 * (m / 3) as f64);
+    let init = |m: usize| {
+        let p = target(m);
+        let f = m as f64;
+        p + v(0.8 * (f * 0.7).sin(), 0.8 * (f * 1.1).cos(), 0.8 * (f * 0.5).sin())
+    };
+    let expected: Vec<Vec3> = (1..=segments).map(target).collect();
+    let mut x0 = vec![0.0; 3 * segments];
+    for i in 0..segments {
+        let var = (i * 37) % segments;
+        let coords = xyz(init(i + 1));
+        x0[3 * var..3 * var + 3].copy_from_slice(&coords);
+    }
+    let dummy = WirePoint { wire: String::new(), index: 0 };
+    let mut kinds = Vec::with_capacity(2 * segments);
+    for i in 0..segments {
+        kinds.push(WireConstraintKind::AlongAxis { line: String::new(), axis: AXES[i % 3] });
+        kinds.push(WireConstraintKind::Distance { a: dummy.clone(), b: dummy.clone(), value: 10.0 });
+    }
+    (kinds, x0, expected)
+}
+
+fn staircase_blocks(kinds: &[WireConstraintKind], segments: usize) -> Vec<Block<'_>> {
+    kinds
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .enumerate()
+        .flat_map(|(i, pair)| {
+            let p0 = if i == 0 { Pt::At(Vec3::ZERO) } else { Pt::Var(((i - 1) * 37) % segments) };
+            let p1 = Pt::Var((i * 37) % segments);
+            [Block::new("axis", &pair[0], vec![p0, p1]), Block::new("dist", &pair[1], vec![p0, p1])]
+        })
+        .collect()
+}
+
+#[test]
+fn sparse_3d_wire_chain_matches_dense_across_threshold() {
+    // Both below (n = 30 < 64, dense) and above (n = 90 >= 64, sparse) SPARSE_MIN_VARS.
+    for segments in [10usize, 30usize] {
+        let (mut sk, ids, expected) = staircase_chain(segments);
+        let rep = sk.solve_wires(None);
+        assert!(rep.ok, "segments={segments}: {rep:?}");
+        assert_eq!(rep.dof, 0, "segments={segments}");
+        for (i, id) in ids.iter().enumerate() {
+            assert!(close(at(&sk, &format!("{id}.start")), expected[i]), "seg {i} start");
+            assert!(close(at(&sk, &format!("{id}.end")), expected[i + 1]), "seg {i} end");
+        }
+    }
+    // Direct A/B parity on n = 90: sparse Cholesky matches dense coordinates and uses far fewer FLOPs.
+    let segments = 30;
+    let n = 3 * segments;
+    let (kinds, x0, expected) = staircase_lm_problem(segments);
+    let blocks = staircase_blocks(&kinds, segments);
+    let mut dense_work = 0.0;
+    let Lm::Done(dense_x) = lm_with_threshold(&blocks, n, &x0, None, &mut dense_work, usize::MAX) else {
+        panic!("dense LM did not finish");
+    };
+    let mut sparse_work = 0.0;
+    let Lm::Done(sparse_x) = lm_with_threshold(&blocks, n, &x0, None, &mut sparse_work, SPARSE_MIN_VARS) else {
+        panic!("sparse LM did not finish");
+    };
+    assert!(blocks.iter().all(|b| b.holds(&dense_x)));
+    assert!(blocks.iter().all(|b| b.holds(&sparse_x)));
+    for (i, want) in expected.iter().enumerate() {
+        let var = (i * 37) % segments;
+        let pd = Block::at(&dense_x, var);
+        let ps = Block::at(&sparse_x, var);
+        assert!(close(pd, *want) && close(ps, *want), "point {i}: dense={pd:?} sparse={ps:?} want={want:?}");
+        assert!(pd.dist(ps) < 1e-9, "dense vs sparse mismatch at {i}: {pd:?} vs {ps:?}");
+    }
+    assert!(sparse_work < dense_work / 10.0, "expected sparse work ({sparse_work}) << dense work ({dense_work})");
+    // Exercise the `hold` (drag) path above SPARSE_MIN_VARS (n = 90): leave the last length free.
+    let (mut sk, ids, expected) = staircase_chain(30);
+    let last_id = ids[29].clone();
+    sk.wire_constraints.retain(|c| !matches!(&c.kind, WireConstraintKind::Distance { a, .. } if a.wire == last_id));
+    let dragged = sk.wire_point(&format!("{last_id}.end")).unwrap();
+    let w = sk.wire_index(&last_id).unwrap();
+    let pulled = expected[30] + v(0.0, 0.0, 5.0);
+    sk.wires[w].fit[1] = pulled;
+    let rep = sk.solve_wires(Some(&dragged));
+    assert!(rep.ok, "held sparse solve failed: {rep:?}");
+    assert_eq!(rep.dof, 1);
+    assert!(close(at(&sk, &format!("{last_id}.end")), pulled), "{:?} != {pulled:?}", at(&sk, &format!("{last_id}.end")));
+}
+
+#[test]
+#[ignore = "A+B benchmark comparing dense vs sparse Cholesky on a 150-point 3D wire chain (n = 450)"]
+fn bench_3d_wire_lm_150_point_chain_sparse_vs_dense() {
+    use std::time::Instant;
+
+    let segments = 150;
+    let n = 3 * segments;
+    let (kinds, x0, expected) = staircase_lm_problem(segments);
+    let blocks = staircase_blocks(&kinds, segments);
+
+    let t_dense = Instant::now();
+    let mut dense_work = 0.0;
+    let Lm::Done(dense_x) = lm_with_threshold(&blocks, n, &x0, None, &mut dense_work, usize::MAX) else {
+        panic!("dense LM did not finish");
+    };
+    let dense_ms = t_dense.elapsed().as_secs_f64() * 1e3;
+
+    let t_sparse = Instant::now();
+    let mut sparse_work = 0.0;
+    let Lm::Done(sparse_x) = lm_with_threshold(&blocks, n, &x0, None, &mut sparse_work, SPARSE_MIN_VARS) else {
+        panic!("sparse LM did not finish");
+    };
+    let sparse_ms = t_sparse.elapsed().as_secs_f64() * 1e3;
+
+    assert!(blocks.iter().all(|b| b.holds(&dense_x)));
+    assert!(blocks.iter().all(|b| b.holds(&sparse_x)));
+    let max_diff = expected.iter().enumerate().fold(0.0_f64, |acc, (i, want)| {
+        let var = (i * 37) % segments;
+        let pd = Block::at(&dense_x, var);
+        let ps = Block::at(&sparse_x, var);
+        assert!(close(pd, *want) && close(ps, *want), "point {i}: dense={pd:?} sparse={ps:?} want={want:?}");
+        acc.max(pd.dist(ps))
+    });
+    assert!(max_diff < 1e-8, "dense vs sparse max_diff={max_diff:e}");
+    assert!(sparse_work < dense_work / 50.0, "expected sparse work ({sparse_work}) << dense work ({dense_work})");
+
+    let (mut sk, ids, sk_expected) = staircase_chain(segments);
+    let t_e2e = Instant::now();
+    let rep = sk.solve_wires_with(None, false);
+    let e2e_ms = t_e2e.elapsed().as_secs_f64() * 1e3;
+    assert!(rep.ok, "{rep:?}");
+    for (i, id) in ids.iter().enumerate() {
+        assert!(close(at(&sk, &format!("{id}.end")), sk_expected[i + 1]), "e2e seg {i} end");
+    }
+
+    println!(
+        "3D wire LM {segments}-point chain (n={n}): dense={dense_ms:.2} ms (work={dense_work:.0} ops) | sparse={sparse_ms:.2} ms (work={sparse_work:.0} ops) | speedup={:.1}x | max_diff={max_diff:.2e} | solve_wires_with(count=false)={e2e_ms:.2} ms",
+        dense_ms / sparse_ms.max(1e-9),
+    );
+}

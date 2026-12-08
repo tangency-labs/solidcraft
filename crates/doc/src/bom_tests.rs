@@ -941,6 +941,40 @@ fn a_quantity_uses_its_parameters_as_any_expression_does() {
     assert_eq!(amount(&doc, "2 * width").unwrap(), Amount::Length(200.0));
 }
 
+/// #26038: a part number built from an expression follows the parameters it reads, and they can't
+/// go while it reads them; a rename reaches inside it.
+#[test]
+fn a_part_number_built_from_parameters_follows_them() {
+    use crate::metadata::PART_NUMBER_EXPRESSION;
+    let mut doc = Document::default();
+    doc.set_param("k", "4", Some(""), None).unwrap();
+    doc.set_param("code", "STRIP", Some("text"), None).unwrap();
+    let (strip, _) = add(&mut doc, "Strip", 0);
+    set(&mut doc, strip, PART_NUMBER_EXPRESSION, "code + '-' + number(k, 0)");
+    doc.metadata.0.insert(PART_NUMBER_EXPRESSION.into(), json!("'KIT-' + number(k * 2, 0)"));
+    doc = doc.refreshed_part_numbers().expect("the part numbers are built");
+    assert_eq!((doc.components[0].metadata.part_number(), doc.metadata.part_number()), (Some("STRIP-4"), Some("KIT-8")));
+    assert!(doc.refreshed_part_numbers().is_none(), "up to date");
+
+    doc.set_param("k", "12", None, None).unwrap();
+    doc = doc.refreshed_part_numbers().expect("k changed");
+    assert_eq!((doc.components[0].metadata.part_number(), doc.metadata.part_number()), (Some("STRIP-12"), Some("KIT-24")));
+
+    let users = [
+        crate::ParamUser::PartNumber { component: 0, name: "the design".into() },
+        crate::ParamUser::PartNumber { component: strip, name: "Strip".into() },
+    ];
+    assert_eq!(doc.param_users("k"), users);
+    assert!(doc.remove_param("code").unwrap_err().to_string().contains("component Strip (part number)"));
+    assert_eq!(doc.rename_param("k", "pins").unwrap(), 2);
+    assert_eq!(doc.components[0].metadata.text(PART_NUMBER_EXPRESSION), Some("code + '-' + number(pins, 0)"));
+    assert_eq!(doc.metadata.text(PART_NUMBER_EXPRESSION), Some("'KIT-' + number(pins * 2, 0)"));
+
+    // One that can't be worked out keeps the part number it had.
+    set(&mut doc, strip, PART_NUMBER_EXPRESSION, "'A' + nope");
+    assert!(doc.refreshed_part_numbers().is_none());
+}
+
 /// A balloon's item reads the row its part is counted in, by a path from the top of the design: in
 /// all levels with the rows it is under, in a component's list only below that component, and the
 /// reasons there is none stay apart.

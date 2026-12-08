@@ -164,6 +164,10 @@ pub struct Squeezed {
 /// would have done but could not prove.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Healed {
+    /// Over-wide edge and vertex tolerances tightened to certified bounds without moving geometry.
+    pub tightened_edges: usize,
+    /// Vertices of the tightened edges whose tolerances could also be tightened.
+    pub tightened_vertices: usize,
     /// The edges squeezed, in order.
     pub squeezed: Vec<Squeezed>,
     /// The two-edge faces collapsed, each with the certified bound of its edges' distance.
@@ -1208,8 +1212,9 @@ pub fn cut_degenerate_pieces(
 }
 
 /// Both heals, in turn, until neither changes anything: short edges squeezed, then the
-/// two-edge faces that leaves collapsed (each collapse can leave another edge short). Run
-/// inside an edit.
+/// two-edge faces that leaves collapsed (each collapse can leave another edge short).
+/// Finally, tighten over-wide edge and vertex tolerances to certified bounds on the
+/// surviving geometry. Run inside an edit.
 ///
 /// # Errors
 ///
@@ -1231,6 +1236,8 @@ pub fn heal_short_edges_and_slivers(
             break;
         }
     }
+    (healed.tightened_edges, healed.tightened_vertices) =
+        super::bad_gaps::tighten_wide_tolerances(k, b)?;
     Ok(healed)
 }
 
