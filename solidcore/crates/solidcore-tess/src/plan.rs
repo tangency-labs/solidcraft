@@ -447,20 +447,6 @@ impl TessPlan {
         (out, refused)
     }
 
-    /// Which of the body's `faces` faces have triangles in [`TessPlan::evaluate`]'s mesh,
-    /// without evaluating it.
-    pub fn faces_with_triangles(&self, faces: usize) -> Vec<bool> {
-        let mut has = vec![false; faces];
-        for f in &self.faces {
-            if f.triangles.iter().any(|t| f.has_nodes(t))
-                && let Some(h) = has.get_mut(f.face as usize)
-            {
-                *h = true;
-            }
-        }
-        has
-    }
-
     /// Vertices across all faces.
     pub fn vertex_count(&self) -> usize {
         self.faces.iter().map(|f| f.uv.len()).sum()
@@ -575,6 +561,7 @@ impl TessPlan {
 mod tests {
     use super::*;
     use crate::vec::VecExt as _;
+    use cad_mesh::DisplayPlan as _;
     use solidcore::eval::plan::EvalCurve;
     use solidcore::math::det;
 
