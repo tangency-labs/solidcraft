@@ -6,7 +6,7 @@ use serde_json::Value;
 use solidcraft_doc::{Document, Feature, FeatureKind, Mat, PlaneRef};
 use solidcraft_geom::prelude::*;
 
-use crate::params::{bad, vec3};
+use crate::params::{bad, move3};
 use crate::schema::timeline_clipboard::{PasteResult, Pasted};
 use crate::{Result, Sel, Session};
 
@@ -34,7 +34,7 @@ fn independent_links(sketch: &solidcraft_sketch::Sketch, features: &BTreeSet<u64
             L::Text { .. } | L::SketchAxis { .. } => true,
             L::SketchCurve { sketch, .. } | L::SketchPoint { sketch, .. } => features.contains(sketch),
             L::Origin | L::Axis { .. } => !moved,
-            L::Plane { name } => !moved && solidcore_record::Plane::named(name).is_some(),
+            L::Plane { name } => !moved && cad_values::Plane::named(name).is_some(),
             _ => false,
         };
         if !supported {
@@ -138,6 +138,12 @@ fn parameters(target: &mut Document, source: &Document, features: &[Feature], ma
     }
     for name in texts {
         let mut p = source.text_param(&name).cloned().ok_or_else(|| bad(CMD, format!("copied sketch uses missing text parameter {name}")))?;
+        // A text built from parameters (#26038) arrives as the text it reads now: the names it
+        // is built from mean other things, or nothing, in the target design.
+        if p.built {
+            p.text = source.text_value(&name, &source.param_values().0).map_err(|e| bad(CMD, format!("copied text parameter {name}: {e}")))?;
+            p.built = false;
+        }
         p.name = free_parameter_name(&name, &mut taken)?;
         mapped.insert(name, p.name.clone());
         target.text_params.push(p);
@@ -201,7 +207,7 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     drop(placed);
     let mut shift = solidcraft_doc::IDENTITY;
     if let Some(t) = p.get("translate") {
-        let t = vec3(t).ok_or_else(|| bad(CMD, "`translate` must be [x, y, z]"))?;
+        let t = move3(t).ok_or_else(|| bad(CMD, "`translate` must be [x, y, z]"))?;
         shift[3] = [t.x, t.y, t.z, 1.];
     }
     let world_shift = solidcraft_doc::mat_mul(&frame, &solidcraft_doc::mat_mul(&shift, &into_target));
@@ -238,6 +244,8 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             scratch.doc.param_defs().into_iter().map(|p| p.name).chain(scratch.doc.text_params.iter().map(|p| p.name.clone())).collect();
         let text_names: BTreeSet<_> = scratch.doc.text_params.iter().map(|p| p.name.clone()).collect();
         if let Some(added) = scratch.doc_mut().feature_mut(id) {
+            // A copied Tab and Slot keeps its original's plate face history (#26957).
+            added.plate_face_history = feature.plate_face_history;
             for name in &mut added.param_names {
                 if text_names.contains(name) {
                     *name = model_parameter_name(&mut taken)?;
@@ -285,10 +293,10 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         }
         feature.remap_clone(&ids, &names, &BTreeMap::new(), &mapped, None)?;
         if let FeatureKind::Sketch { plane, sketch } = &mut feature.kind {
-            reframe_wires(sketch, scratch.doc_mut(), transform, &world_shift);
+            reframe_wires(sketch, scratch.doc_mut(), transform, &world_shift)?;
             // Patterns and text words have expressions outside FeatureKind's numeric inputs.
             for pattern in &mut sketch.patterns {
-                for e in pattern.count_expression.iter_mut().chain(pattern.expressions.values_mut()) {
+                for e in pattern.count_expression.iter_mut().chain(pattern.expressions.values_mut()).chain(pattern.kind.row_expressions_mut()) {
                     *e = solidcraft_doc::clone_expression(e, &mapped);
                 }
             }
@@ -319,7 +327,7 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Move pasted 3D wires and their constraints in their own coordinate spaces.
-pub(super) fn reframe_wires(sketch: &mut solidcraft_sketch::Sketch, doc: &mut Document, transform: &Mat, world_shift: &Mat) {
+pub(super) fn reframe_wires(sketch: &mut solidcraft_sketch::Sketch, doc: &mut Document, transform: &Mat, world_shift: &Mat) -> Result<()> {
     // 3D wires carry their own coordinate space, independently of the sketch plane.
     for wire in &mut sketch.wires {
         let matrix = if wire.space == solidcraft_sketch::WireSpace::Component { transform } else { world_shift };
@@ -430,11 +438,12 @@ pub(super) fn reframe_wires(sketch: &mut solidcraft_sketch::Sketch, doc: &mut Do
         }
     }
     for (id, expr) in to_param {
-        let name = doc.new_model_param(&expr, "mm");
+        let name = doc.new_model_param(&expr, "mm")?;
         if let Some(c) = sketch.wire_constraints.iter_mut().find(|c| c.id == id) {
             c.param = Some(name);
         }
     }
+    Ok(())
 }
 
 /// The origin plane `matrix` turns `plane` onto, whether it turns the normal round (the plane's
@@ -449,6 +458,6 @@ fn onto_plane(matrix: &solidcraft_doc::Mat, plane: solidcraft_sketch::OriginPlan
         Axis::Y => OriginPlane::Xz,
         Axis::Z => OriginPlane::Xy,
     };
-    let shift = solidcraft_doc::apply_point(matrix, solidcore_record::Vec3::ZERO).dot(to.normal());
+    let shift = solidcraft_doc::apply_point(matrix, cad_values::Vec3::ZERO).dot(to.normal());
     Some((to, n.dot(to.normal()) < 0.0, shift))
 }

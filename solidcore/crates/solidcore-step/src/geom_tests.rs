@@ -9,6 +9,7 @@ use crate::geom::{Associated, Curve, CurveForm, KnotSpec, Logical, P3, Preferred
 use crate::p21::{self, Exchange};
 use crate::read::{Reader, Units};
 use crate::write::{GeomWriter, Writer, real, string};
+use solidcore::math::det;
 
 const MM: Units = Units { len: 1.0, ang: 1.0 };
 
@@ -133,7 +134,7 @@ fn circle_and_ellipse() {
 #[test]
 fn hyperbola_and_parabola() {
     let h = curve("#10=HYPERBOLA('',#4,2.,3.);", 10, MM);
-    at_curve(&h, 1.0, [2.0 * 1f64.cosh(), 3.0 * 1f64.sinh(), 0.0]);
+    at_curve(&h, 1.0, [2.0 * det::cosh(1f64), 3.0 * det::sinh(1f64), 0.0]);
     round_trip_curve(&h, &TS);
     let p = curve("#10=PARABOLA('',#4,0.5);", 10, MM);
     at_curve(&p, 2.0, [2.0, 2.0, 0.0]);
@@ -174,7 +175,7 @@ fn rational_bspline_curve_is_an_exact_quarter_circle() {
     assert!(b.weights.is_some());
     for t in [0.1, 0.5, 0.9] {
         let p = c.point(t).unwrap_or_default();
-        assert!((p[0].hypot(p[1]) - 1.0).abs() < 1e-12, "{p:?}");
+        assert!((det::hypot(p[0], p[1]) - 1.0).abs() < 1e-12, "{p:?}");
     }
     round_trip_curve(&c, &[0.0, 0.3, 0.7, 1.0]);
 }
@@ -429,7 +430,7 @@ fn topology_curve_normalizes_minor_major_ellipse() {
     assert!(close(position.axis, [1.0, 0.0, 0.0]));
     assert!(close(position.ref_direction, [0.0, 0.0, 1.0]));
     for t in [0.0, 0.4, FRAC_PI_2, 2.1, PI] {
-        let want = [1.0, 2.0 + 5.0 * t.cos(), 3.0 + 8.0 * t.sin()];
+        let want = [1.0, 2.0 + 5.0 * det::cos(t), 3.0 + 8.0 * det::sin(t)];
         let got = step_curve.point(t - FRAC_PI_2).unwrap_or_else(|| panic!("no point at {t}"));
         assert!(close(got, want), "t={t}: got {got:?}, want {want:?}");
     }
@@ -442,8 +443,8 @@ fn topology_curve_normalizes_minor_major_ellipse() {
     let Surface::Revolution { profile: rev_profile, .. } = &step_surf else { panic!("{step_surf:?}") };
     assert!(matches!(**rev_profile, Curve::Ellipse { semi_axis_1, semi_axis_2, .. } if semi_axis_1 == 4.0 && semi_axis_2 == 2.0));
     for (t, ang) in [(0.0_f64, 0.3_f64), (FRAC_PI_4, 1.1), (FRAC_PI_2, 2.0)] {
-        let r = 10.0 + 2.0 * t.cos();
-        let want = [r * ang.cos(), r * ang.sin(), 4.0 * t.sin()];
+        let r = 10.0 + 2.0 * det::cos(t);
+        let want = [r * det::cos(ang), r * det::sin(ang), 4.0 * det::sin(t)];
         let [u, v] = map.apply([t, ang]);
         let got = step_surf.point(u, v).unwrap_or_else(|| panic!("no point at ({u}, {v})"));
         assert!(close(got, want), "t={t}, ang={ang}: got {got:?}, want {want:?}");
@@ -504,11 +505,12 @@ fn curve_replica_round_trips() {
 }
 
 /// A SURFACE_REPLICA (#2340) is its parent moved, as the same kind of surface with the parent's
-/// parameters, whether the operator is written with its description or without it. The operator
-/// turns x' = +Y, z' = +Z (so y' = -X) about the origin (5, 0, 0).
+/// parameters, whether the operator is written with both its names and its description, with
+/// its description or without it. The operator turns x' = +Y, z' = +Z (so y' = -X) about the
+/// origin (5, 0, 0).
 #[test]
 fn surface_replica_is_its_parent_moved() {
-    for op in ["('','',#5,$,#20,1.,#2)", "('',#5,$,#20,1.,#2)"] {
+    for op in ["('','','',#5,$,#20,1.,#2)", "('','',#5,$,#20,1.,#2)", "('',#5,$,#20,1.,#2)"] {
         let moved = format!("#20=CARTESIAN_POINT('',(5.,0.,0.));#21=CARTESIAN_TRANSFORMATION_OPERATOR_3D{op};");
         let p = surface(&format!("{moved}#10=PLANE('',#4);#11=SURFACE_REPLICA('',#10,#21);"), 11, MM);
         assert!(matches!(*p, Surface::Plane { .. }), "{p:?}");
@@ -525,6 +527,30 @@ fn surface_replica_is_its_parent_moved() {
         MM,
     );
     at_surface(&s, 0.0, 0.0, [25.0, 0.0, 0.0]);
+}
+
+/// A SURFACE_REPLICA of a swept surface is the sweep of its profile moved as a CURVE_REPLICA
+/// moves it, about the moved axis or along the turned direction, with the parent's parameters:
+/// the torus and the extruded circle of `swept_surfaces`, turned x' = +Y about (5, 0, 0), then
+/// also scaled by 2.
+#[test]
+fn surface_replica_of_a_swept_surface_moves_its_profile() {
+    let rev = "#10=CARTESIAN_POINT('',(10.,0.,0.));#11=AXIS2_PLACEMENT_3D('',#10,#5,#3);#12=CIRCLE('',#11,2.);\
+               #13=AXIS1_PLACEMENT('',#1,#2);#14=SURFACE_OF_REVOLUTION('',#12,#13);";
+    let ext = "#15=CIRCLE('',#4,3.);#16=VECTOR('',#2,4.);#17=SURFACE_OF_LINEAR_EXTRUSION('',#15,#16);";
+    let turned = "#20=CARTESIAN_POINT('',(5.,0.,0.));#21=CARTESIAN_TRANSFORMATION_OPERATOR_3D('','','',#5,$,#20,1.,#2);";
+    let r = surface(&format!("{turned}{rev}#30=SURFACE_REPLICA('',#14,#21);"), 30, MM);
+    assert!(matches!(*r, Surface::Revolution { .. }), "{r:?}");
+    at_surface(&r, 0.0, 0.0, [5.0, 12.0, 0.0]);
+    at_surface(&r, FRAC_PI_2, 0.0, [-7.0, 0.0, 0.0]);
+    let e = surface(&format!("{turned}{ext}#30=SURFACE_REPLICA('',#17,#21);"), 30, MM);
+    assert!(matches!(*e, Surface::Extrusion { .. }), "{e:?}");
+    at_surface(&e, FRAC_PI_2, 0.5, [2.0, 0.0, 2.0]);
+    let r = surface(&format!("{TURNED}{rev}#30=SURFACE_REPLICA('',#14,#21);"), 30, MM);
+    at_surface(&r, 0.0, 0.0, [5.0, 24.0, 0.0]);
+    at_surface(&r, FRAC_PI_2, 0.0, [-19.0, 0.0, 0.0]);
+    let e = surface(&format!("{TURNED}{ext}#30=SURFACE_REPLICA('',#17,#21);"), 30, MM);
+    at_surface(&e, FRAC_PI_2, 0.5, [-1.0, 0.0, 4.0]);
 }
 
 /// An operator that leaves `axis1` out takes +X for it (+Y when `axis3` is along X), as

@@ -460,6 +460,9 @@ fn patched_settings(s: &Session, name: &str, set: &Value, cmd: &str) -> Result<R
     // schemas list the same fields. Bound the patch by them; decoding below still rejects any
     // unknown field instead of silently dropping saved intent.
     let patch = set.as_object().filter(|p| p.len() <= SETUP_FIELDS.len()).ok_or_else(|| bad(cmd, set_message()))?;
+    if patch.get("job").and_then(Value::as_object).is_some_and(|job| !job.contains_key("method")) {
+        return Err(bad(cmd, "job needs method: raster, cpu_raytrace or gpu_path (not integrator)"));
+    }
     let current = s.doc.render.setups.get(name).cloned().unwrap_or_default();
     let mut value = serde_json::to_value(&current).map_err(|e| bad(cmd, e.to_string()))?;
     let object = value.as_object_mut().ok_or_else(|| bad(cmd, "invalid render setup"))?;

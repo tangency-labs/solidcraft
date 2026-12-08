@@ -148,6 +148,9 @@ impl Document {
                         };
                         found.take(e, Reads::Typed(kind));
                     }
+                    for e in p.kind.row_expressions_mut() {
+                        found.take(e, Reads::Typed(Kind::Length));
+                    }
                 }
                 for link in &mut sketch.links {
                     if let solidcraft_sketch::LinkSource::Text { exprs, .. } = &mut link.source {
@@ -179,8 +182,8 @@ impl Document {
                 found.take(e, Reads::Typed(k));
             }
         }
-        for c in &mut next.canvases {
-            c.plane.walk_exprs_mut(&mut |(_, e, kind, _)| found.take_expr(e, Reads::Typed(kind)));
+        for plane in next.canvases.iter_mut().map(|c| &mut c.plane).chain(next.assembly.mirrors.iter_mut().map(|m| &mut m.plane)) {
+            plane.walk_exprs_mut(&mut |(_, e, kind, _)| found.take_expr(e, Reads::Typed(kind)));
         }
         if let Some(problem) = found.problem {
             return Err(DocError::Invalid(problem));

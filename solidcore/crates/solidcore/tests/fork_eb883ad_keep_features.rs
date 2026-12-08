@@ -6,6 +6,7 @@
 //! of radius r takes the band y < r off the top and z > 20 - r off the front, so at r 8 the
 //! footprint lies inside the band, at r 1.9 the band stops short of it.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test helpers
+use solidcore::math::det;
 
 #[path = "support/volume_leak.rs"]
 mod volume_leak;
@@ -65,7 +66,7 @@ fn column_under_footprint() -> f64 {
     let spans = 4000;
     let h = PI / f64::from(spans);
     let f = |t: f64| {
-        let (c, d) = (t.cos(), 4.0 - 2.0 * t.sin());
+        let (c, d) = (det::cos(t), 4.0 - 2.0 * det::sin(t));
         8.0 * c * c * (8.0 - (64.0 - d * d).sqrt())
     };
     let mut sum = f(-0.5 * PI) + f(0.5 * PI);
@@ -101,12 +102,12 @@ fn wall_on_round(k: &Kernel, b: &Brep) -> f64 {
             let p = curve
                 .evaluate_point(k, ivl.evaluate(f64::from(s) / 256.0))
                 .unwrap();
-            on = ((p.x - 20.0).hypot(p.y - 4.0) - 2.0).abs() < tol
-                && ((p.y - 8.0).hypot(p.z - 12.0) - 8.0).abs() < tol;
+            on = (det::hypot(p.x - 20.0, p.y - 4.0) - 2.0).abs() < tol
+                && (det::hypot(p.y - 8.0, p.z - 12.0) - 8.0).abs() < tol;
             if !on {
                 break;
             }
-            let a = (p.y - 4.0).atan2(p.x - 20.0);
+            let a = det::atan2(p.y - 4.0, p.x - 20.0);
             if s > 0 {
                 let d: f64 = a - last;
                 span += d - (2.0 * PI) * (d / (2.0 * PI)).round();
@@ -299,7 +300,7 @@ fn assert_near_closed_form(v: f64, want: f64) {
 /// prisms' footprint 2 <= y <= 6: with u = 8 - y, `[u sqrt(64 - u^2) / 2 + 32 asin(u / 8)]`
 /// from 2 to 6.
 fn round_over_prism() -> f64 {
-    let f = |u: f64| 0.5 * u * (64.0 - u * u).sqrt() + 32.0 * (u / 8.0).asin();
+    let f = |u: f64| 0.5 * u * (64.0 - u * u).sqrt() + 32.0 * det::asin(u / 8.0);
     48.0 + f(6.0) - f(2.0)
 }
 
@@ -322,7 +323,7 @@ fn cone_pit_void() -> f64 {
         } else if d >= r {
             0.0
         } else {
-            r * r * (d / r).acos() - d * (r * r - d * d).sqrt()
+            r * r * det::acos(d / r) - d * (r * r - d * d).sqrt()
         }
     };
     let crossing = |g: &dyn Fn(f64) -> f64| {
@@ -827,5 +828,184 @@ fn a_leaning_boss_beside_one_chain_is_not_reached_by_another_chain_s_round() {
     assert_two_chains_as_one_after_the_other(
         |k| create_cone(k, Point3::new(20.0, 15.0, 20.0), 2.0, 1.0, 1.0),
         frustum(2.0, 1.0, 1.0),
+    );
+}
+
+/// A hole of radius 5 drilled across (along y, clear of the seam) a 20-radius, 60-tall cylinder at mid-height, one of its
+/// two rims rounded 2. The other rim is an inner loop of the outer face the round rolls on,
+/// so keep features takes it for a cut; its wall is the hole, which the round rolls on too:
+/// tangent to it along the rail, crossing it nowhere. Keep features computes no crease
+/// there (it was a tangent surface intersection whose only result was the rail, most of the
+/// fillet's work), and the body is as before: valid, 5 faces, its volume unchanged.
+#[test]
+fn a_cut_whose_wall_the_round_rolls_on_gets_no_crease() {
+    use solidcore::math::Vec3;
+    use solidcore::topology::proto_topology::p1::api_transform::{api_rotate, TransformObject};
+    let mut k = fork_kernel();
+    let body = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0, 60.0).unwrap();
+    let mut drill = create_cylinder(&mut k, Point3::new(0.0, 0.0, 5.0), 5.0, 50.0).unwrap();
+    let mid = Point3::new(0.0, 0.0, 30.0);
+    api_rotate(
+        &mut k,
+        Some(TransformObject::Brep(&mut drill)),
+        mid,
+        Vec3::new(1.0, 0.0, 0.0),
+        90.0,
+    )
+    .unwrap();
+    let mut b = boolean_difference(&mut k, body, drill).unwrap();
+    // the near rim, 45 degrees round from the drill's seam
+    let c = 5.0 * 0.5f64.sqrt();
+    let e = pick(&k, &b, Point3::new(c, (400.0 - c * c).sqrt(), 30.0 + c));
+    k.work_counters.reset();
+    fillet_edges(&mut k, &mut b, &[e], 2.0, 1, 1, 1.0).unwrap();
+    let creases = k.work_counters.keep_feature_creases();
+    assert!(solidcore::topology::brep::p2::is_manifold_solid(&b).unwrap());
+    let lines = check_brep(&mut k, &mut b, CheckLevel::Level2)
+        .unwrap()
+        .lines();
+    assert!(lines.is_empty(), "{lines:?}");
+    let v = volume_of(&k, &mut b);
+    // SolidCraft's measured volume of the same part before the change, at its accuracy
+    let want = 72235.52478404697;
+    println!(
+        "volume {v:.17}; {} faces; {creases} creases",
+        b.face_list().len()
+    );
+    assert!((v - want).abs() <= 1e-6 * want, "volume {v}, want {want}");
+    assert_eq!(b.face_list().len(), 5);
+    assert_eq!(creases, 0);
+}
+
+// ---- A boss on a curved face: the island of a groove cut into a cylinder (#26006) ----
+
+/// tangency-labs/solidcraft#26006: a cylinder r 10, 40 long about x, with a thin racetrack
+/// groove 1 wide cut down to r 9.8 into its top, its walls upright (along z). The racetrack's
+/// straights run x 10 to 30 at y = +-2, its ends are half circles r 2 about (10, 0) and (30, 0);
+/// the groove takes 0.5 either side of it, so its outer walls are at y = +-2.5 (ends r 2.5) and
+/// the island it leaves in the middle at y = +-1.5 (ends r 1.5).
+fn grooved_cylinder(k: &mut Kernel) -> Brep {
+    use solidcore::math::Vec3;
+    use solidcore::topology::proto_topology::p1::api_transform::{api_rotate, TransformObject};
+    let along_x = |k: &mut Kernel, r: f64| {
+        let mut c = create_cylinder(k, Point3::new(0.0, 0.0, 0.0), r, 40.0).unwrap();
+        api_rotate(
+            k,
+            Some(TransformObject::Brep(&mut c)),
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            90.0,
+        )
+        .unwrap();
+        c
+    };
+    // a racetrack prism of half width w, from z 0 to 12, above the axis
+    let racetrack = |k: &mut Kernel, w: f64| {
+        let middle = create_box(k, Point3::new(10.0, -w, 0.0), 20.0, 2.0 * w, 12.0).unwrap();
+        let near = create_cylinder(k, Point3::new(10.0, 0.0, 0.0), w, 12.0).unwrap();
+        let far = create_cylinder(k, Point3::new(30.0, 0.0, 0.0), w, 12.0).unwrap();
+        let joined = boolean_union(k, middle, near).unwrap();
+        boolean_union(k, joined, far).unwrap()
+    };
+    let body = along_x(k, 10.0);
+    let floor = along_x(k, 9.8);
+    let outer = racetrack(k, 2.5);
+    let inner = racetrack(k, 1.5);
+    let ring = boolean_difference(k, outer, inner).unwrap();
+    let groove = boolean_difference(k, ring, floor).unwrap();
+    boolean_difference(k, body, groove).unwrap()
+}
+
+/// The groove's outer floor loop chamfered 0.1, or only its straight edges; the volume before
+/// and after, the body checked valid.
+fn chamfered_groove(all_round: bool) -> (f64, f64) {
+    // SolidCraft's kernel: every fix on
+    let mut k = Kernel {
+        fixes: UpstreamFixes::all(),
+        ..Kernel::default()
+    };
+    let mut b = grooved_cylinder(&mut k);
+    let before = volume_of(&k, &mut b);
+    // the outer floor edges, on r 9.8: the straights at y = +-2.5; the near end's arc through
+    // its tip at x 7.5, the far end's in two halves (the end cylinder's seam is at its tip),
+    // picked 45 degrees round
+    let on_floor = |y: f64| (9.8f64 * 9.8 - y * y).sqrt();
+    let mut edges = vec![
+        pick(&k, &b, Point3::new(20.0, 2.5, on_floor(2.5))),
+        pick(&k, &b, Point3::new(20.0, -2.5, on_floor(2.5))),
+    ];
+    if all_round {
+        let c = 2.5 * 0.5f64.sqrt();
+        edges.push(pick(&k, &b, Point3::new(7.5, 0.0, 9.8)));
+        edges.push(pick(&k, &b, Point3::new(30.0 + c, c, on_floor(c))));
+        edges.push(pick(&k, &b, Point3::new(30.0 + c, -c, on_floor(c))));
+    }
+    fillet_edges(&mut k, &mut b, &edges, 0.1, 0, 1, 1.0).unwrap();
+    assert!(solidcore::topology::brep::p2::is_manifold_solid(&b).unwrap());
+    let lines = check_brep(&mut k, &mut b, CheckLevel::Level2)
+        .unwrap()
+        .lines();
+    assert!(lines.is_empty(), "{lines:?}");
+    (before, volume_of(&k, &mut b))
+}
+
+/// The island is a boss on the groove's floor, a cylinder, so its walls can't be continued down
+/// along a plane's normal. The band of a chamfer 0.1 on the outer loop stops about 0.87 short of
+/// it, which the boxes of the end arcs' chamfers don't show (they span the island's ends), so the
+/// loop was refused as "a kept boss's walls are not upright". It chamfers, as its straights do
+/// alone, into one valid solid.
+///
+/// The chamfer is the chord between the contacts of a round r 0.1, and it fills the concave
+/// corner between the floor and the wall. On a straight (y = 2.5) the round's centre is 0.1 off
+/// both, at y = 2.4 on r 9.9: it touches the wall at that height and the floor on the radius
+/// through it. The section filled is the triangle of the edge and the two contacts less the
+/// floor's circular segment, which bulges into it; the same along all 20 of each straight.
+/// Round each end the section turns a half turn about the end's axis (Pappus): its angle
+/// between floor and wall opens from the straights' 75.2 degrees to 90 at the tip, where the
+/// floor runs straight along x and the legs are 0.1, so its area lies between that tip's
+/// ½ 0.1² and the straights', its centroid r 2.5 less a third of a leg (0.1 to the straights').
+#[test]
+fn a_groove_floor_loop_on_a_cylinder_chamfers_clear_of_its_island() {
+    let (before, straights) = chamfered_groove(false);
+    let (again, loop_) = chamfered_groove(true);
+    assert!((before - again).abs() <= 1e-9 * before, "{before} {again}");
+    let (r, floor, wall) = (0.1f64, 9.8f64, 2.5f64);
+    let edge = (wall, (floor * floor - wall * wall).sqrt());
+    let centre_z = ((floor + r) * (floor + r) - (wall - r) * (wall - r)).sqrt();
+    let on_wall = (wall, centre_z);
+    let on_floor = (
+        (wall - r) * floor / (floor + r),
+        centre_z * floor / (floor + r),
+    );
+    let triangle = 0.5
+        * ((on_wall.0 - edge.0) * (on_floor.1 - edge.1)
+            - (on_wall.1 - edge.1) * (on_floor.0 - edge.0))
+            .abs();
+    let chord = det::hypot(on_floor.0 - edge.0, on_floor.1 - edge.1);
+    let phi = 2.0 * det::asin(chord / (2.0 * floor));
+    let straight = triangle - 0.5 * floor * floor * (phi - det::sin(phi));
+    let leg = on_wall.1 - edge.1;
+    let (lo, hi) = (
+        2.0 * PI * 0.5 * r * r * (wall - leg / 3.0),
+        2.0 * PI * straight * (wall - r / 3.0),
+    );
+    let want = 2.0 * 20.0 * straight;
+    println!(
+        "before {before:.12}; straights add {:.12}, the loop {:.12}; the straight runs {want:.12}, \
+         the ends {:.12} in [{lo:.12}, {hi:.12}]",
+        straights - before,
+        loop_ - before,
+        loop_ - before - want
+    );
+    // the straights alone run out past their ends, round the end walls a little
+    assert!(
+        straights - before > want,
+        "the straights add {}",
+        straights - before
+    );
+    let ends = loop_ - before - want;
+    assert!(
+        (lo..=hi).contains(&ends),
+        "the ends add {ends}, not in [{lo}, {hi}]"
     );
 }

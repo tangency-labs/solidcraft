@@ -366,7 +366,7 @@ fn beads_leave_the_part_s_proof_standing() {
         body: 0,
         edge: edge(&part),
         legs: [3.0, 3.0],
-        along: None,
+        faces: None,
     };
     assert_eq!(beads(&[&part], &[joint], 0.0).unwrap().len(), 1);
     assert_eq!(second_cut(part), bare, "the beads dropped the part's proof");

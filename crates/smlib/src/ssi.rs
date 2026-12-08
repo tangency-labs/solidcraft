@@ -257,7 +257,7 @@ impl Surface {
                 Surface::nurbs(degree, nu, nv, u_knots, v_knots, &flat, Some(&weights))
             }
             // A ball patch's label has no (u, v): its face's NURBS form is the surface.
-            S::PlacedRevolution { .. } | S::BallPatch { .. } | S::Blend { .. } => Err(Error::Unsupported),
+            S::PlacedRevolution { .. } | S::BallPatch { .. } | S::Blend { .. } | S::Sweep { .. } => Err(Error::Unsupported),
         }
     }
 
@@ -407,7 +407,7 @@ mod tests {
             let r = intersect(&plane, &sphere, method, 1e-6).unwrap();
             assert!(!r.curves.is_empty(), "{method:?}");
             for c in &r.curves {
-                let eval = solidcraft_geom::brep::eval::CurveEval::new(&c.curve).unwrap();
+                let eval = solidcore_ops::eval_curve::ExactCurve::read(&c.curve).unwrap();
                 let [t0, t1] = c.interval;
                 for k in 0..=100 {
                     let p = eval.point(t0 + (t1 - t0) * f64::from(k) / 100.0).unwrap();

@@ -3,7 +3,7 @@
 //! dimension edits from its previous solved state, with every failure that remains proven
 //! infeasible; an edit the continuation cannot reach, solved in steps; and the solve without
 //! continuation when nothing it could help with changed.
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
 
 use crate::construct::switch;

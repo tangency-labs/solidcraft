@@ -29,8 +29,11 @@ use solidcraft_geom::drawing_sheet::{self, DrawingBorderProfile, Orientation, Pa
 use solidcraft_geom::revision::RevisionRecord;
 use solidcraft_geom::title_block::{self, CellKind, TitleBlock};
 
-use super::Drawing;
 use super::image::ImageFile;
+use super::note::Anchor;
+use super::sketch::Owner;
+use super::table::Kind;
+use super::{Drawing, FillPaint, SheetComponent};
 use crate::format::DRAWING;
 use crate::ids::{self, IdSource};
 use crate::{DocError, Document, Result};
@@ -92,6 +95,8 @@ pub fn check(template: &Drawing) -> Result<()> {
         (!template.balloons.is_empty(), "balloons"),
         (!template.centre_marks.is_empty(), "centre marks"),
         (!template.centre_lines.is_empty(), "centre lines"),
+        (!template.feature_frames.is_empty(), "feature control frames"),
+        (!template.datum_features.is_empty(), "datum features"),
         (template.revisions.ids().next().is_some(), "revision rows"),
         (template.sheets.iter().any(|sheet| sheet.documents.is_some()), "a sheet that documents a component"),
         (!template.sheet_images.is_empty(), "images placed on its sheets"),
@@ -108,34 +113,110 @@ pub fn check(template: &Drawing) -> Result<()> {
 /// `id_source`.
 pub fn instantiate(template: &Drawing, name: &str, taken: &BTreeSet<u64>, id_source: &mut IdSource) -> Result<Drawing> {
     check(template)?;
-    let id = id_source.next(taken)?;
-    let mut in_use = BTreeSet::from([id]);
-    let mut sheets = Vec::with_capacity(template.sheets.len());
-    for sheet in &template.sheets {
-        let sheet_id = id_source.next(&in_use)?;
-        in_use.insert(sheet_id);
-        sheets.push(Arc::new(super::Sheet { id: sheet_id, ..(**sheet).clone() }));
+    let mut in_use: BTreeSet<_> = template.object_ids().collect();
+    in_use.extend(taken);
+    // Allocate in record order, starting with the drawing and its sheets as for a built-in.
+    let ids: BTreeMap<_, _> = template.object_ids().map(|old| Ok((old, id_source.next(&in_use)?))).collect::<Result<_>>()?;
+    let fresh = |id: u64| ids.get(&id).copied().ok_or_else(|| DocError::Invalid(format!("the template has no object {}", ids::encode(id))));
+    let mut drawing = Drawing {
+        format: DRAWING.format_string(DRAWING.current()),
+        format_pending: DRAWING.pending_names(),
+        id: fresh(template.id)?,
+        name: name.into(),
+        ..template.clone()
+    };
+    for sheet in &mut drawing.sheets {
+        let sheet = Arc::make_mut(sheet);
+        sheet.id = fresh(sheet.id)?;
+        if let Some(block) = &mut sheet.title_block {
+            for cell in &mut block.cells {
+                if let CellKind::Text(text) = &mut cell.kind {
+                    text.image = text.image.map(fresh).transpose()?;
+                }
+            }
+        }
     }
-    let format = DRAWING.format_string(DRAWING.current());
-    let drawing = Drawing { format, format_pending: DRAWING.pending_names(), id, name: name.into(), sheets, ..template.clone() };
+    for image in drawing.images.iter_mut() {
+        let image = Arc::make_mut(image);
+        image.id = fresh(image.id)?;
+    }
+    for table in drawing.tables.iter_mut() {
+        let table = Arc::make_mut(table);
+        table.id = fresh(table.id)?;
+        table.sheet = fresh(table.sheet)?;
+    }
+    for note in drawing.notes.iter_mut() {
+        let note = Arc::make_mut(note);
+        note.id = fresh(note.id)?;
+        if let Anchor::Sheet(sheet) = &mut note.anchor {
+            *sheet = fresh(*sheet)?;
+        }
+    }
+    for sketch in &mut drawing.sketches {
+        let sketch = Arc::make_mut(sketch);
+        sketch.id = fresh(sketch.id)?;
+        if let Owner::Sheet(sheet) = &mut sketch.owner {
+            *sheet = fresh(*sheet)?;
+        }
+    }
+    for fill in &mut drawing.fills {
+        let fill = Arc::make_mut(fill);
+        fill.id = fresh(fill.id)?;
+        fill.sketch = fresh(fill.sketch)?;
+        if let FillPaint::Hatch { pattern, .. } = &mut fill.paint {
+            *pattern = fresh(*pattern)?;
+        }
+    }
+    for pattern in &mut drawing.patterns {
+        let pattern = Arc::make_mut(pattern);
+        pattern.id = fresh(pattern.id)?;
+    }
+    for symbol in drawing.symbols.iter_mut() {
+        let symbol = Arc::make_mut(symbol);
+        symbol.id = fresh(symbol.id)?;
+    }
+    // A template keeps only the symbols placed on its sheets ([`from_drawing`]).
+    for placed in drawing.placed_symbols.iter_mut() {
+        let placed = Arc::make_mut(placed);
+        placed.id = fresh(placed.id)?;
+        placed.symbol = fresh(placed.symbol)?;
+        if let Anchor::Sheet(sheet) = &mut placed.anchor {
+            *sheet = fresh(*sheet)?;
+        }
+    }
+    drawing.images.put_in_order();
+    drawing.tables.put_in_order();
+    drawing.notes.put_in_order();
+    drawing.symbols.put_in_order();
+    drawing.placed_symbols.put_in_order();
     drawing.validate()?;
     Ok(drawing)
 }
 
-/// `drawing` as a template: its format, and nothing it draws or documents (its sources, views,
-/// dimensions, balloons, centre marks and lines, placed images, revision rows, and the component each
-/// sheet documents), nor its number, which drawings made from it get their own of. Its other
-/// properties, its revision numbering, its logos and the text typed over its cells of plain text stay;
+/// `drawing` as a template: its format, and nothing it draws or documents (its sources, its views with
+/// everything in them as a view's delete takes it ([`Drawing::with_contents`]), placed images,
+/// revision rows, and the component each sheet documents), nor its number, which drawings made from it
+/// get their own of. Its other properties, its revision numbering, its logos, the symbols placed on its
+/// sheets and the text typed over its cells of plain text stay;
 /// text typed over a cell that shows a field (a parameter, a value or a reference) goes with the
 /// design that field reads.
 pub fn from_drawing(drawing: &Drawing) -> Result<Drawing> {
     let mut template = drawing.clone();
     template.sources.clear();
-    template.views.clear();
-    template.dimensions.clear();
-    template.balloons.clear();
-    template.centre_marks.clear();
-    template.centre_lines.clear();
+    // The views go with everything in them (dimensions, notes, symbols, GD&T, sketches and their
+    // fills...): the one list a view's delete uses, so a new kind of annotation goes too.
+    let mut views: Vec<u64> = template.views.iter().map(|view| view.id).collect();
+    views.sort_unstable();
+    let in_views = template.with_contents(views);
+    template.remove_objects(&in_views);
+    for table in template.tables.iter_mut() {
+        let table = Arc::make_mut(table);
+        // Overrides name rows from this specific bill of materials or revision record.
+        table.table.overrides.clear();
+        if let Kind::PartsList(list) = &mut table.kind {
+            list.of = SheetComponent::UNBOUND;
+        }
+    }
     template.sheet_images.clear();
     template.drop_unused_images();
     Arc::make_mut(&mut template.properties).remove(crate::metadata::PART_NUMBER);

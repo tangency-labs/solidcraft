@@ -12,6 +12,7 @@ use solidcore::curve::length_bound::MAX_PIECES;
 use solidcore::error::curve::CurveFailure;
 use solidcore::error::Reason;
 use solidcore::geom::extent1d::Extent1d;
+use solidcore::math::det;
 use solidcore::math::Point3;
 use solidcore::nurbs::b_spline_curve::BSplineCurve;
 use solidcore::nurbs::crv_basic::Curve as Nurb;
@@ -54,7 +55,7 @@ fn quadratic_root_integral(a: f64, b: f64, c: f64) -> f64 {
         let s = (a * t * t + b * t + c).sqrt();
         let u = 2.0 * a * t + b;
         let disc = 4.0 * a * c - b * b;
-        u * s / (4.0 * a) + disc / (8.0 * a.powf(1.5)) * (2.0 * a.sqrt() * s + u).ln()
+        u * s / (4.0 * a) + disc / (8.0 * det::powf(a, 1.5)) * det::ln(2.0 * a.sqrt() * s + u)
     };
     f(1.0) - f(0.0)
 }
@@ -279,7 +280,7 @@ fn the_cone_frustum_arc_floor_follows_the_floor_law() {
     let k = Kernel::default();
     let arc = cone_arc();
     let ivl = Extent1d::from_min_max(1.0, 1.25);
-    let rt = 10.0 - 6.0 * (std::f64::consts::PI / 6.0).tan();
+    let rt = 10.0 - 6.0 * det::tan(std::f64::consts::PI / 6.0);
     let exact = 0.5 * std::f64::consts::PI * rt;
     let b = arc.length_bound(&k, &ivl, 4e-8).unwrap();
     println!(
@@ -295,7 +296,7 @@ fn the_cone_frustum_arc_floor_follows_the_floor_law() {
         },
         other => panic!("not refused: {other:?}"),
     };
-    let predicted = 9.672_260_325_999_105e-8 * (21.0_f64 / 375.0).powf(2.0 / 3.0);
+    let predicted = 9.672_260_325_999_105e-8 * det::powf(21.0_f64 / 375.0, 2.0 / 3.0);
     println!("FLOOR cone arc floor={floor:e} pieces={pieces} predicted={predicted:e}");
     let ratio = floor / predicted;
     assert!(
@@ -385,4 +386,36 @@ fn a_length_limit_is_settled_from_the_enclosure_where_narrowing_to_it_is_not() {
         None,
         "a degenerate curve settles neither, and stops at the pieces allowed"
     );
+}
+
+#[test]
+fn a_length_limit_proof_observes_cancellation_during_refinement() {
+    let mut k = Kernel::default();
+    let parabola = spline(
+        &[[0.0, 0.0, 0.0], [1.0, 2.0, 0.0], [3.0, 0.0, 0.0]],
+        2,
+        &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+    );
+    let ivl = parabola.natural_interval();
+    // The exact length lies inside the initial chord/tangent-cone enclosure,
+    // so this limit requires refinement rather than settling at the first poll.
+    let exact = quadratic_root_integral(68.0, -56.0, 20.0);
+    let token = solidcore::kernel::CancelToken::after_polls(2);
+    k.set_cancel_token(token.clone());
+    let error = parabola
+        .proved_length_at_most(&k, &ivl, exact, MAX_PIECES)
+        .unwrap_err();
+    assert!(error.is_cancelled());
+    assert_eq!(token.polls(), Some(2));
+
+    k.clear_cancel_token();
+    // Limits below and above the exact length retain their certified answers.
+    for (limit, expected) in [(0.5 * exact, false), (2.0 * exact, true)] {
+        assert_eq!(
+            parabola
+                .proved_length_at_most(&k, &ivl, limit, MAX_PIECES)
+                .unwrap(),
+            Some(expected)
+        );
+    }
 }

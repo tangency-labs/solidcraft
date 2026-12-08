@@ -63,20 +63,41 @@ fn parameter_columns_fit_controls_and_headers_share_cell_left_edges() {
         assert!(unit.width() >= mm.galley.size().x + 2.0 * Tokens::get().space_8 + spacing.icon_width + spacing.icon_spacing);
         assert!(mm.pos.x + mm.galley.size().x + Tokens::get().space_8 + spacing.icon_width + spacing.icon_spacing <= unit.right());
         let actions = scenario::rect_of("dialog:table:parameters:user:width:cell:Actions").unwrap();
-        assert!(actions.contains_rect(scenario::rect_of("dialog:button:Actions:Delete").unwrap()));
-        // More content widens the scroll area, never the card.
+        assert!(actions.contains_rect(scenario::rect_of("dialog:button:Actions:…").unwrap()));
+        h.step(&json!({"click":{"handle":"param:menu:width"}})).unwrap();
+        assert!(h.widget("Delete").is_some(), "Delete remains reachable through the row menu");
+        h.step(&json!({"click":{"handle":"dialog:Filter"}})).unwrap();
+        // Narrow Named rows keep the primary columns aligned and put secondary controls in the menu.
         h.call("ui.resize", json!({"width":640,"height":1000}));
+        h.ctx.data_mut(|data| data.insert_persisted(egui::Id::unique("sc_params_width"), 520.0_f32));
         h.frames(4);
         assert!(h.ctx.content_rect().contains_rect(scenario::rect_of("dialog:header").unwrap()));
-        assert_eq!(scenario::rect_of("dialog:column:parameters:Unit").unwrap().width(), unit.width());
+        for label in ["Name", "Expression", "Value"] {
+            let header = scenario::rect_of(&format!("dialog:column:parameters:{label}")).unwrap();
+            let cell = scenario::rect_of(&format!("dialog:table:parameters:user:width:cell:{label}")).unwrap();
+            assert_eq!(header.left(), cell.left(), "narrow {label}: {layout:?}");
+            assert_eq!(header.width(), cell.width());
+        }
+        assert!(scenario::rect_of("dialog:column:parameters:Unit").is_none());
+        assert!(scenario::rect_of("dialog:column:parameters:Comment").is_none());
+        h.step(&json!({"click":{"handle":"param:menu:width"}})).unwrap();
+        h.step(&json!({"widget":"mm"})).unwrap();
+        h.step(&json!({"widget":"cm"})).unwrap();
+        h.frames(3);
+        let listed = h.app.session.execute("parameters.list", &json!({})).unwrap();
+        let width = listed["parameters"].as_array().unwrap().iter().find(|p| p["name"] == "width").unwrap();
+        assert_eq!(width["unit"], "cm", "the narrow row still exposes an editable unit");
+        h.app.run("edit.undo", json!({})).unwrap();
     }
 }
 
 #[test]
 fn configuration_columns_align_values_status_and_remove_actions() {
     fn rounded_selection(shape: &egui::Shape, row: egui::Rect) -> bool {
+        let t = Tokens::get();
+        let fill = t.selected_bg.blend(t.form_primary.gamma_multiply(0.15));
         match shape {
-            egui::Shape::Rect(shape) => shape.rect == row && shape.fill == Tokens::get().selected_bg && shape.corner_radius.nw > 0,
+            egui::Shape::Rect(shape) => shape.rect == row && shape.fill == fill && shape.corner_radius.nw > 0,
             egui::Shape::Vec(shapes) => shapes.iter().any(|shape| rounded_selection(shape, row)),
             _ => false,
         }
@@ -122,9 +143,16 @@ fn chrome(h: &Harness) {
         assert!(scenario::handle_at(key).is_some(), "missing {key}");
     }
     assert_eq!(scenario::rect_of("dialog:header").unwrap().height(), Tokens::get().form_header_height);
-    assert!(scenario::rect_of("dialog:hint:manage").is_some());
     let footer = scenario::rect_of("dialog:footer").unwrap();
     assert!(h.ctx.content_rect().contains_rect(footer));
+    if h.app.params.is_some() {
+        assert!(scenario::rect_of("dialog:hint:manage").is_none(), "Parameters puts apply guidance in the footer");
+        assert!(footer.contains_rect(scenario::rect_of("params:apply_live").unwrap()));
+        assert!(scenario::handle_at("params:view:named").is_some());
+        assert!(scenario::handle_at("params:view:dimensions").is_some());
+    } else {
+        assert!(scenario::rect_of("dialog:hint:manage").is_some());
+    }
 }
 
 fn form(command: &str, labels: &[&str]) {
@@ -247,7 +275,7 @@ fn physical_material_panel_reviews_saved_si_card_without_changing_the_design() {
 
 #[test]
 fn appearance_is_dense_and_preserves_color_opacity_and_targets() {
-    form("appearance.assign", &["Objects", "Apply To", "Colour", "Opacity", "Library", "Search"]);
+    form("appearance.assign", &["Bodies", "Apply To", "Colour", "Opacity", "Library", "Search"]);
     let mut h = fixture();
     h.app.run("appearance.assign", json!({"bodies":["Body1"],"color":"#336699","opacity":0.123456})).unwrap();
     h.app.start("appearance.assign");
@@ -342,6 +370,7 @@ fn parameters_are_dense_and_keep_inline_edits_order_and_undo() {
     h.step(&json!({"key":"Enter"})).unwrap();
     assert_eq!(h.app.session.doc.param("height").unwrap().expr, "25 mm");
     assert!(h.app.params.is_some(), "cell Enter does not close the editor");
+    h.step(&json!({"click":{"handle":"param:menu:height"}})).unwrap();
     h.step(&json!({"click":{"handle":"param:before:height"}})).unwrap();
     let names: Vec<_> = h.app.session.doc.params.iter().filter(|p| !p.model).map(|p| p.name.as_str()).collect();
     assert_eq!(names, ["height", "width"]);
@@ -404,11 +433,16 @@ fn parameter_inventory_remains_reachable_with_regular_draft_rows() {
     h.app.preferences.language = "en".into();
     h.app.start("parameters.change");
     h.frames(4);
-    for label in ["Filter", "Import…", "Export CSV…", "Export JSON…", "User Parameters"] {
-        assert!(h.widget(label).is_some(), "missing inventory control {label}");
+    for handle in ["dialog:Filter", "params:import", "params:export_csv", "params:export_json", "params:view:named", "params:view:dimensions"] {
+        assert!(scenario::handle_at(handle).is_some(), "missing inventory control {handle}");
     }
-    h.step(&json!({"click":{"handle":"dialog:table:parameters:add"}})).unwrap();
-    assert_eq!(scenario::rect_of("dialog:table:parameters:new").unwrap().height(), crate::ui_kit::table_row_height());
+    h.step(&json!({"click":{"handle":"params:view:dimensions"}})).unwrap();
+    assert!(scenario::handle_at("param:width").is_none(), "Named inputs stay out of Dimensions");
+    assert_eq!(scenario::count_of("params:dimensions:count"), Some(3.0));
+    h.step(&json!({"click":{"handle":"params:view:named"}})).unwrap();
+    assert!(scenario::handle_at("param:width").is_some());
+    h.step(&json!({"click":{"handle":"dialog:table:user:add"}})).unwrap();
+    assert_eq!(scenario::rect_of("dialog:table:user:new").unwrap().height(), crate::ui_kit::table_row_height());
     for label in ["name", "unit", "expression", "comment"] {
         assert!(scenario::handle_at(&format!("param:new:{label}")).is_some());
     }
@@ -420,7 +454,7 @@ fn parameter_inventory_remains_reachable_with_regular_draft_rows() {
     h.step(&json!({"key":"Enter"})).unwrap();
     assert_eq!(h.app.session.doc.param("pitch").unwrap().expr, "10 mm");
     assert!(h.app.params.is_some());
-    h.step(&json!({"click":{"handle":"dialog:table:parameters:add"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:table:user:add"}})).unwrap();
     h.step(&json!({"click":{"handle":"param:new:unit"}})).unwrap();
     for unit in ["mm", "cm", "m", "in", "ft", "deg", "rad", "none", "um"] {
         assert!(scenario::handle_at(&format!("dialog:Unit:{unit}")).is_some(), "unit {unit}");
@@ -444,10 +478,10 @@ fn parameter_inventory_remains_reachable_with_regular_draft_rows() {
     h.step(&json!({"key":"Enter"})).unwrap();
     assert!(h.app.session.doc.param("span").is_some(), "double-click rename still commits");
     h.step(&json!({"click":{"handle":"param:star:span"}})).unwrap();
-    assert!(h.widget("Favorites").is_some());
+    assert!(h.widget("Key parameters").is_some());
     assert!(scenario::handle_at("param:favorite:span").is_some());
-    // #4952: a favourite, listed under Favourites and User, renames by double-click too (two
-    // editors on one name took each other's focus and the rename closed at once).
+    assert!(scenario::rect_of("dialog:table:user:span").is_none(), "a Key parameter appears only once");
+    // #4952: the Key band's one editor retains focus throughout a double-click rename.
     h.frames(40);
     h.step(&json!({"click":{"handle":"param:name:span"},"double":true})).unwrap();
     h.frames(4);
@@ -666,10 +700,11 @@ fn scroll_card(h: &mut Harness, delta: f32) {
     h.frames(40);
 }
 
-fn assert_card_top() {
+fn assert_card_top(h: &Harness) {
     assert_eq!(scenario::count_of("dialog:body:scroll_y"), Some(0.0));
     let viewport = scenario::rect_of("dialog:body:viewport").unwrap();
-    assert!(viewport.contains_rect(scenario::rect_of("dialog:hint:manage").unwrap()));
+    let first = if h.app.params.is_some() { "params:view:named" } else { "dialog:hint:manage" };
+    assert!(viewport.contains_rect(scenario::rect_of(first).unwrap()));
 }
 
 #[test]
@@ -686,9 +721,9 @@ fn parameters_open_at_top_retain_user_scroll_and_reveal_only_requested_drafts() 
         h.app.run("parameters.favorite", json!({"name":"width","favorite":true})).unwrap();
         h.app.start("parameters.change");
         h.frames(8);
-        assert_card_top();
+        assert_card_top(&h);
         let viewport = scenario::rect_of("dialog:body:viewport").unwrap();
-        assert!(viewport.contains_rect(scenario::rect_of("dialog:row:Filter").unwrap()));
+        assert!(viewport.contains_rect(scenario::rect_of("dialog:Filter").unwrap()));
         assert!(viewport.contains_rect(scenario::rect_of("dialog:table:parameters:group:fav").unwrap()));
         assert!(!h.app.params.as_ref().unwrap().adding);
         assert!(h.ctx.memory(|m| m.focused().is_none()));
@@ -700,13 +735,13 @@ fn parameters_open_at_top_retain_user_scroll_and_reveal_only_requested_drafts() 
         h.step(&json!({"click":{"handle":"params:close"}})).unwrap();
         h.app.start("parameters.change");
         h.frames(8);
-        assert_card_top();
-        // Put the add prompt at the bottom edge. The taller draft must be revealed only
+        assert_card_top(&h);
+        // Partly clip the add prompt: the regular-height draft must become fully visible only
         // after clicking it, with focus on Name even inside the horizontal table scroller.
-        let prompt = scenario::rect_of("dialog:table:parameters:add").unwrap();
-        scroll_card(&mut h, viewport.bottom() - prompt.bottom() - 1.0);
+        let prompt = scenario::rect_of("dialog:table:user:add").unwrap();
+        scroll_card(&mut h, viewport.bottom() - prompt.bottom() + crate::ui_kit::table_row_height() * 0.25);
         let before = scenario::count_of("dialog:body:scroll_y").unwrap();
-        h.step(&json!({"click":{"handle":"dialog:table:parameters:add"}})).unwrap();
+        h.step(&json!({"click":{"handle":"dialog:table:user:add"}})).unwrap();
         h.frames(40);
         assert!(h.app.params.as_ref().unwrap().adding);
         let name = scenario::handle_at("param:new:name").unwrap();
@@ -736,7 +771,7 @@ fn configuration_and_appearance_open_at_top_and_retain_user_scroll() {
         }
         h.app.start(command);
         h.frames(8);
-        assert_card_top();
+        assert_card_top(&h);
         scroll_card(&mut h, -250.0);
         let offset = scenario::count_of("dialog:body:scroll_y").unwrap();
         assert!(offset > 0.0, "{command} fixture must overflow");
@@ -745,7 +780,7 @@ fn configuration_and_appearance_open_at_top_and_retain_user_scroll() {
         h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
         h.app.start(command);
         h.frames(8);
-        assert_card_top();
+        assert_card_top(&h);
     }
 }
 
@@ -779,6 +814,30 @@ fn parameters_header_drag_retains_offset_and_bounds_the_card() {
 fn physical_editor(h: &mut Harness) -> &mut crate::material_editor::Editor {
     let dialogs::Kind::Material { editor, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("physical material panel") };
     editor
+}
+
+#[test]
+fn material_card_delete_keeps_sources_until_their_last_property_is_removed() {
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width":1600,"height":1800}));
+    h.app.start("material.assign");
+    h.frames(3);
+    h.step(&json!({"click":{"handle":"material:new"}})).unwrap();
+    let draft = physical_editor(&mut h).draft.as_mut().unwrap();
+    draft.card_enabled = true;
+    draft.card.add_property("density", &draft.density);
+    h.frames(3);
+    h.step(&json!({"click":{"handle":format!("dialog:section:{}", crate::tr!("material.editor.sources"))}})).unwrap();
+    h.frames(2);
+    let source_delete = "physical:source:source-1:remove";
+    assert!(scenario::handle_at(source_delete).is_none());
+    h.step(&json!({"click":{"handle":"physical:property:density:remove"}})).unwrap();
+    h.frames(2);
+    let card = &physical_editor(&mut h).draft.as_ref().unwrap().card;
+    assert!(card.properties.is_empty());
+    assert_eq!(card.sources.len(), 1);
+    h.step(&json!({"click":{"handle":source_delete}})).unwrap();
+    assert!(physical_editor(&mut h).draft.as_ref().unwrap().card.sources.is_empty());
 }
 
 fn physical_type(h: &mut Harness, field: &str, text: &str) {
@@ -919,6 +978,19 @@ fn complete_physical_card() -> serde_json::Value {
             {"id":"analytic","title":"Original analytic constants","kind":"user_supplied","license":null,"reference":null},
             {"id":"retained","title":"Unused original source retained exactly","kind":"illustrative","license":"MIT","reference":"fixture:unused"}],
         "properties":properties})
+}
+
+#[test]
+fn elasticity_models_keep_independent_draft_constants() {
+    let mut draft = crate::material_editor::PropertyDraft::empty("elasticity", String::new());
+    draft.values = vec!["200e9".into(), "0.3".into()];
+    draft.set_elasticity_model(true);
+    assert_eq!(draft.values, vec![""; 9]);
+    draft.values[0] = "90e9".into();
+    draft.set_elasticity_model(false);
+    assert_eq!(draft.values, ["200e9", "0.3"]);
+    draft.set_elasticity_model(true);
+    assert_eq!(draft.values[0], "90e9");
 }
 
 #[test]
@@ -1171,6 +1243,51 @@ fn configuration_suppression_cells_are_check_boxes() {
     assert_eq!(suppressed(&h, first), "true", "Tab lands in the box");
 }
 
+/// A resize edge stays under the mouse whatever its speed: a slow drag of many small steps
+/// widens the card as much as one quick step does, on the Parameters card (docked and floating)
+/// and on the Configurations card, and the first drag on the Parameters card's bottom edge starts
+/// from the height the card shows. Each frame of a drag used to lose the card's frame margin, so
+/// a slow drag outwards made the card narrower, and the first bottom drag jumped by the body's
+/// unused room (#23917).
+#[test]
+fn card_resize_edges_follow_slow_and_fast_drags() {
+    fn drag(h: &mut Harness, handle: &str, by: egui::Vec2, steps: u32) -> egui::Rect {
+        let grip = scenario::rect_of(handle).unwrap();
+        let (from, to) = (grip.center(), grip.center() + by);
+        h.step(&json!({"drag":[[from.x, from.y],[to.x, to.y]], "steps": steps})).unwrap();
+        h.frames(3);
+        scenario::rect_of(handle).unwrap()
+    }
+    // The free edge is on the left (both cards dock right), so a drag to the left widens.
+    for layout in [LayoutMode::Docked, LayoutMode::Floating] {
+        let mut h = fixture();
+        h.call("ui.set", json!({"layout":layout}));
+        h.app.start("parameters.change");
+        h.frames(4);
+        for (dx, steps) in [(-40.0, 40), (-40.0, 1), (40.0, 40), (40.0, 1), (-25.0, 10)] {
+            let before = scenario::rect_of("params:resize:side").unwrap();
+            let after = drag(&mut h, "params:resize:side", egui::vec2(dx, 0.0), steps);
+            let moved = after.left() - before.left();
+            assert!((moved - dx).abs() <= 1.0, "{layout:?}: {dx} px in {steps} steps moved the edge {moved} px");
+        }
+        let before = scenario::rect_of("params:resize:bottom").unwrap();
+        let after = drag(&mut h, "params:resize:bottom", egui::vec2(0.0, 30.0), 30);
+        let moved = after.bottom() - before.bottom();
+        assert!((moved - 30.0).abs() <= 1.0, "{layout:?}: the first bottom drag of 30 px moved the edge {moved} px");
+    }
+    let mut h = fixture();
+    h.app.run("config.configure", json!({"params":["width"]})).unwrap();
+    h.app.start("config.table");
+    h.frames(4);
+    for (dx, steps) in [(-40.0, 40), (40.0, 40)] {
+        let before = scenario::rect_of("dialog:outer").unwrap();
+        drag(&mut h, "config:resize:side", egui::vec2(dx, 0.0), steps);
+        let after = scenario::rect_of("dialog:outer").unwrap();
+        let grown = after.width() - before.width();
+        assert!((grown + dx).abs() <= 1.0, "Configurations: {dx} px in {steps} steps changed the width by {grown} px");
+    }
+}
+
 /// The Configurations card resizes by its edges and remembers it; a column's header divider sets
 /// that column's width, kept by its column so adding another column doesn't move it; and long
 /// headings get room for their names ([T-693](https://tickets.solidcraft.io/t/693)).
@@ -1266,4 +1383,364 @@ fn configurations_as_columns_swap_the_table_and_its_keys() {
     h.step(&json!({"click":{"handle":"config:as_columns"}})).unwrap();
     h.frames(3);
     assert!(scenario::rect_of("dialog:table:configuration_table:viewport").is_some(), "and switched back");
+}
+
+/// In Configurations-as-columns mode, the top bar converts "+ Add column" to "+ Add row",
+/// places a frozen "+" button in the top-right header corner behind a vertical divider so
+/// scrolling configuration columns reveal from its left, and the empty Configuration rules
+/// table keeps a left margin on "No matching rows." aligned with its headers.
+#[test]
+fn configurations_as_columns_top_bar_and_empty_rules_margin() {
+    let mut h = configuration_cells();
+    let t = solidcraft_theme::Tokens::get();
+    // Default mode: "+ Add column" on the top bar, "+ Add configuration" below the table.
+    assert!(scenario::rect_of("dialog:menu:Add Column").is_some());
+    assert!(scenario::rect_of("dialog:menu:Add Row").is_none());
+    let bottom_add = scenario::rect_of("dialog:table:configuration_table:add").unwrap();
+    let col_btn = scenario::rect_of("dialog:menu:Add Column").unwrap();
+    assert!(bottom_add.top() > col_btn.bottom(), "Add configuration sits below the table in rows mode");
+
+    // Empty Configuration rules table: "No matching rows." aligns with the first column header.
+    let rules_vp = scenario::rect_of("dialog:table:configuration_rules:viewport").unwrap();
+    let rules_header = scenario::rect_of("dialog:column:configuration_rules:Enabled").unwrap();
+    let rules_note = scenario::rect_of("dialog:note:configuration_rules").unwrap();
+    assert!(
+        rules_note.left() >= rules_vp.left() + t.space_12 - 1.0,
+        "No matching rows should not touch the left edge: note={rules_note:?}, viewport={rules_vp:?}"
+    );
+    assert!(
+        (rules_note.left() - rules_header.left()).abs() <= 1.0,
+        "No matching rows should line up with the Enabled header: note={rules_note:?}, header={rules_header:?}"
+    );
+
+    // Switch to Configurations as columns.
+    let toggle_before = scenario::handle_at("config:as_columns").unwrap();
+    h.step(&json!({"click":{"handle":"config:as_columns"}})).unwrap();
+    h.frames(3);
+    assert!(scenario::rect_of("dialog:menu:Add Column").is_none(), "Add column is replaced in columns mode");
+    let row_btn = scenario::rect_of("dialog:menu:Add Row").unwrap();
+    let toggle_after = scenario::handle_at("config:as_columns").unwrap();
+    assert!(
+        (row_btn.width() - col_btn.width()).abs() <= 0.5 && (toggle_after.x - toggle_before.x).abs() <= 0.5,
+        "Configurations as columns checkbox stays put when Add column becomes Add row: col={col_btn:?}, row={row_btn:?}, toggle={toggle_before:?}->{toggle_after:?}"
+    );
+    let plus_btn = scenario::rect_of("dialog:table:configuration_table_swapped:add").unwrap();
+    let table_vp = scenario::rect_of("dialog:table:configuration_table_swapped:viewport").unwrap();
+    let divider = scenario::rect_of("dialog:table:configuration_table_swapped:frozen_right_divider").unwrap();
+    let first_col = scenario::rect_of("dialog:column:configuration_table_swapped:Default").unwrap();
+    assert!(
+        (plus_btn.center().y - first_col.center().y).abs() <= 2.0,
+        "+ button sits in the swapped table header row: plus={plus_btn:?}, header={first_col:?}"
+    );
+    assert!(
+        plus_btn.right() <= table_vp.right() && plus_btn.right() >= table_vp.right() - t.space_16,
+        "+ button is pinned in the top-right corner of the table: plus={plus_btn:?}, table={table_vp:?}"
+    );
+    assert!(divider.left() < plus_btn.left(), "vertical divider separates scrollable columns from +");
+
+    // Clicking "+ Add row" opens the same filtered menu; clicking "+" adds a configuration column
+    // and keeps "+" frozen at the right edge even when columns overflow and scroll sideways.
+    h.step(&json!({"click":{"handle":"dialog:menu:Add Row"}})).unwrap();
+    h.frames(2);
+    assert!(scenario::handle_at("dialog:menu:Add Row:filter").is_some(), "Add row opens the filterable item menu");
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(2);
+    let before = h.app.session.doc.configs.rows.len();
+    for _ in 0..4 {
+        h.step(&json!({"click":{"handle":"dialog:table:configuration_table_swapped:add"}})).unwrap();
+        h.frames(3);
+    }
+    assert_eq!(h.app.session.doc.configs.rows.len(), before + 4, "+ in the header adds configurations");
+    let plus_overflow = scenario::rect_of("dialog:table:configuration_table_swapped:add").unwrap();
+    let vp_overflow = scenario::rect_of("dialog:table:configuration_table_swapped:viewport").unwrap();
+    assert!(
+        plus_overflow.right() <= vp_overflow.right() && (plus_overflow.right() - plus_btn.right()).abs() <= 2.0,
+        "+ stays frozen at the right edge when columns overflow: before={plus_btn:?}, overflow={plus_overflow:?}, vp={vp_overflow:?}"
+    );
+}
+
+/// Clicking the header "+" button in the same frame as leaving an edited parameter cell commits
+/// the pending edit before copying the active configuration into the new one.
+#[test]
+fn swapped_plus_button_copies_pending_same_frame_cell_edit() {
+    let mut h = configuration_cells();
+    let active = h.app.session.doc.configs.rows[0].name.clone();
+    h.step(&json!({"click":{"handle":"config:as_columns"}})).unwrap();
+    h.frames(3);
+    // Focus Default's width cell and type a new value without pressing Enter so the draft is still pending.
+    h.run(&json!([{"click":{"handle":format!("config:cell:{active}:param:width")}}, {"key":"A","cmd":true}, {"text":"55 mm"}, {"frames":1}]))
+        .unwrap();
+    let plus = scenario::handle_at("dialog:table:configuration_table_swapped:add").unwrap();
+    let before_count = h.app.session.doc.configs.rows.len();
+    // Same-frame press + release on "+": value_cell commits "55 mm" before config.row copies active.
+    h.frame_with(vec![
+        egui::Event::PointerMoved(plus),
+        egui::Event::PointerButton { pos: plus, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+        egui::Event::PointerButton { pos: plus, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+    ]);
+    h.frames(2);
+    assert_eq!(h.app.session.doc.configs.rows.len(), before_count + 1, "+ added a configuration");
+    let created = h.app.session.doc.configs.rows.last().unwrap().name.clone();
+    assert_eq!(config_cell(&h, &active, 0), "55 mm", "active configuration committed its draft");
+    assert_eq!(config_cell(&h, &created, 0), "55 mm", "copied configuration includes the pending same-frame edit");
+}
+
+/// In Configurations-as-columns mode, double-clicking a configuration column heading opens the
+/// inline rename editor: Escape cancels without renaming, Enter or losing focus commits the
+/// rename, and a dragged width follows the renamed configuration.
+#[test]
+fn configurations_as_columns_double_click_header_renames_configuration() {
+    let mut h = configuration_cells();
+    let names = |h: &Harness| h.app.session.doc.configs.rows.iter().map(|r| r.name.clone()).collect::<Vec<_>>();
+    let original = names(&h);
+    let second = original[1].clone();
+
+    h.step(&json!({"click":{"handle":"config:as_columns"}})).unwrap();
+    h.frames(3);
+    assert!(scenario::handle_at(&format!("config:name:{second}")).is_some(), "column header exposes rename handle");
+
+    // Escape cancels an in-progress rename and leaves the dialog open.
+    h.frames(40);
+    h.step(&json!({"click":{"handle":format!("config:name:{second}")},"double":true})).unwrap();
+    h.frames(2);
+    assert!(scenario::handle_at(&format!("config:rename:{second}")).is_some(), "double-click opens inline header rename editor");
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"text":"Cancelled"})).unwrap();
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(2);
+    assert!(h.app.dialog.is_some(), "Escape cancels only the rename editor, not the dialog");
+    assert_eq!(names(&h), original, "Escape discards the rename");
+
+    // Double-click and Enter commits the rename.
+    h.frames(40);
+    h.step(&json!({"click":{"handle":format!("config:name:{second}")},"double":true})).unwrap();
+    h.frames(2);
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"text":"Tall"})).unwrap();
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    let mut expected = original.clone();
+    expected[1] = "Tall".to_owned();
+    assert_eq!(names(&h), expected, "Enter renames configuration column");
+    assert!(scenario::handle_at("config:name:Tall").is_some(), "renamed header publishes new handle");
+
+    // Drag the column wider, then rename by blurring focus and confirm the dragged width sticks.
+    let before_drag = scenario::rect_of("dialog:column:configuration_table_swapped:Tall").unwrap();
+    let divider = scenario::rect_of("dialog:column_divider:configuration_table_swapped:2").unwrap();
+    h.step(&json!({"drag":[[divider.center().x, divider.center().y],[divider.center().x + 60.0, divider.center().y]]})).unwrap();
+    h.frames(3);
+    let dragged = scenario::rect_of("dialog:column:configuration_table_swapped:Tall").unwrap();
+    assert!(dragged.width() > before_drag.width() + 30.0, "column resized: {before_drag:?} -> {dragged:?}");
+
+    h.frames(40);
+    h.step(&json!({"click":{"handle":"config:name:Tall"},"double":true})).unwrap();
+    h.frames(2);
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"text":"Extra tall"})).unwrap();
+    // Click Default's header (outside the rename field) to blur and commit.
+    h.step(&json!({"click":{"handle":format!("config:name:{}", original[0])}})).unwrap();
+    h.frames(3);
+    expected[1] = "Extra tall".to_owned();
+    assert_eq!(names(&h), expected, "blur commits configuration rename");
+    let renamed = scenario::rect_of("dialog:column:configuration_table_swapped:Extra tall").unwrap();
+    assert!((renamed.width() - dragged.width()).abs() <= 2.0, "dragged width follows renamed column: {dragged:?} -> {renamed:?}");
+}
+#[test]
+fn configuration_joint_suppression_columns_add_toggle_activate_and_remove() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1600, "height": 1200}));
+    h.app.run("component.create", json!({"name": "Base", "grounded": true})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("component.create", json!({"name": "Arm", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 10, "height": 10, "corner": [0, 0, 10]})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app
+        .run(
+            "joint.as_built",
+            json!({
+                "type": "revolute",
+                "name": "Hinge",
+                "a": "Base",
+                "b": "Arm",
+                "at": {"occurrence": "Base", "point": [0, 0, 10], "z": [0, 0, 1]},
+                "limits": [[0, 180]]
+            }),
+        )
+        .unwrap();
+    h.app
+        .run(
+            "assembly.constraint.create",
+            json!({
+                "type": "angle",
+                "name": "FixedAngle",
+                "a": {"occurrence": "Base", "face": [10, 0, 5]},
+                "b": {"occurrence": "Arm", "face": [20, 0, 15]},
+                "angle": "30 deg"
+            }),
+        )
+        .unwrap();
+
+    h.app.start("config.table");
+    h.frames(4);
+    h.step(&json!({"click": {"handle": "dialog:menu:Add Column"}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:menu:Add Column:filter"}})).unwrap();
+    h.step(&json!({"text": "FixedAngle"})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(3);
+    assert!(
+        h.app.session.doc.configs.columns.iter().any(|c| matches!(c, solidcraft_engine::doc::config::Column::SuppressJoint(_))),
+        "FixedAngle joint suppression column was added"
+    );
+
+    // Add a "Free" row and toggle the joint suppression checkbox in it.
+    h.app.run("config.row", json!({"name": "Free"})).unwrap();
+    h.frames(3);
+    let angle_id = h.app.session.doc.assembly.joints[1].id;
+    assert!(!h.app.session.doc.joint(angle_id).unwrap().suppressed);
+    h.step(&json!({"click": {"handle": "config:cell:Free:suppress_joint:FixedAngle"}})).unwrap();
+    h.frames(3);
+    assert_eq!(config_cell(&h, "Free", 0), "true");
+
+    h.step(&json!({"click": {"handle": "config:activate:Free"}})).unwrap();
+    h.frames(3);
+    assert!(h.app.session.doc.joint(angle_id).unwrap().suppressed);
+
+    h.step(&json!({"click": {"handle": "config:activate:Default"}})).unwrap();
+    h.frames(3);
+    assert!(!h.app.session.doc.joint(angle_id).unwrap().suppressed);
+
+    // Remove the joint column from the table via the header remove button.
+    let header_rect = scenario::rect_of("dialog:column:configuration_table:Suppress Joint: FixedAngle").unwrap();
+    h.step(&json!({"move": [header_rect.center().x, header_rect.center().y]})).unwrap();
+    h.frames(2);
+    let remove = scenario::rect_of("dialog:button:Suppress Joint: FixedAngle:×").unwrap();
+    h.step(&json!({"click": [remove.center().x, remove.center().y]})).unwrap();
+    h.frames(3);
+    assert!(h.app.session.doc.configs.columns.is_empty(), "joint column removed from table");
+}
+
+#[test]
+fn configuration_folder_suppression_columns_add_toggle_activate_and_remove() {
+    let mut h = fixture();
+    h.app.run("solid.box", json!({"corner":[20,0,0],"length":10,"width":10,"height":10,"name":"ExtraBox"})).unwrap();
+    let folder = h.app.run("timeline.group", json!({"name":"ExtraGroup","features":["ExtraBox"]})).unwrap()["group"].as_u64().unwrap();
+    h.app.run("config.configure", json!({"params":["width"]})).unwrap();
+    h.app.start("config.table");
+    h.frames(4);
+
+    // Add the folder column via the Add Column popup menu.
+    h.step(&json!({"click":{"handle":"dialog:menu:Add Column"}})).unwrap();
+    h.frames(2);
+    let pick = h.widget("Suppress folder ExtraGroup").unwrap();
+    h.step(&json!({"click": pick})).unwrap();
+    h.frames(4);
+    assert_eq!(
+        h.app.session.doc.configs.columns,
+        vec![solidcraft_engine::doc::config::Column::Param("width".into()), solidcraft_engine::doc::config::Column::SuppressFolder(folder),]
+    );
+    let col_key = h.app.session.doc.config_key(&solidcraft_engine::doc::config::Column::SuppressFolder(folder));
+    assert_eq!(col_key, "suppress_folder:ExtraGroup");
+
+    // Add a second row, toggle the folder checkbox in that row, and activate it.
+    h.app.run("config.row", json!({"name":"Suppressed"})).unwrap();
+    h.frames(4);
+    assert_eq!(config_cell(&h, "Suppressed", 1), "false");
+    h.step(&json!({"click":{"handle":format!("config:cell:Suppressed:{col_key}")}})).unwrap();
+    h.frames(2);
+    assert_eq!(config_cell(&h, "Suppressed", 1), "true");
+    h.step(&json!({"click":{"handle":"config:activate:Suppressed"}})).unwrap();
+    h.frames(4);
+    assert!(h.app.session.doc.find_feature("ExtraBox").unwrap().suppressed);
+
+    // Switch back to Default so ExtraBox unsuppresses, then remove the folder column via header close.
+    h.step(&json!({"click":{"handle":"config:activate:Default"}})).unwrap();
+    h.frames(4);
+    assert!(!h.app.session.doc.find_feature("ExtraBox").unwrap().suppressed);
+    let header_rect = scenario::rect_of("dialog:column:configuration_table:Suppress Folder: ExtraGroup").unwrap();
+    h.step(&json!({"move":[header_rect.center().x, header_rect.center().y]})).unwrap();
+    h.frames(2);
+    let remove = scenario::rect_of("dialog:button:Suppress Folder: ExtraGroup:×").unwrap();
+    h.step(&json!({"click":[remove.center().x, remove.center().y]})).unwrap();
+    h.frames(4);
+    assert_eq!(h.app.session.doc.configs.columns, vec![solidcraft_engine::doc::config::Column::Param("width".into())]);
+}
+
+#[test]
+fn configuration_duplicate_folder_headers_include_ids() {
+    let mut h = fixture();
+    h.app.run("solid.box", json!({"corner":[20,0,0],"length":10,"width":10,"height":10,"name":"B1"})).unwrap();
+    h.app.run("solid.box", json!({"corner":[40,0,0],"length":10,"width":10,"height":10,"name":"B2"})).unwrap();
+    let f1 = h.app.run("timeline.group", json!({"name":"Shared","features":["B1"]})).unwrap()["group"].as_u64().unwrap();
+    let f2 = h.app.run("timeline.group", json!({"name":"Shared","features":["B2"]})).unwrap()["group"].as_u64().unwrap();
+    h.app.run("config.configure", json!({"folders":[f1, f2]})).unwrap();
+    h.app.start("config.table");
+    h.frames(4);
+
+    assert!(scenario::rect_of(&format!("dialog:column:configuration_table:Suppress Folder: Shared (#{f1})")).is_some());
+    assert!(scenario::rect_of(&format!("dialog:column:configuration_table:Suppress Folder: Shared (#{f2})")).is_some());
+}
+
+#[test]
+fn personal_materials_survive_preferences_and_seed_new_designs() {
+    let mut source = Harness::new();
+    source.app.run("material.create", json!({"name":"Workshop wood","density_g_cm3":0.7,"color":"#c8a573"})).unwrap();
+    let original = source.app.session.doc.user_material("Workshop wood").unwrap().clone();
+    source.app.run("file.new", json!({})).unwrap();
+    assert_eq!(source.app.session.doc.user_material("Workshop wood"), Some(&original));
+    source.app.run("file.new", json!({"new_tab":true})).unwrap();
+    assert_eq!(source.app.session.doc.user_material("Workshop wood"), Some(&original));
+
+    let mut restarted = Harness::new();
+    restarted.app.load_prefs(&source.app.prefs());
+    crate::prefs::apply_new_design(&mut restarted.app);
+    assert_eq!(restarted.app.session.doc.user_material("Workshop wood"), Some(&original));
+    assert!(restarted.app.session.doc.material_names().contains(&"Workshop wood".to_string()));
+    // A local edit stays local; applying startup defaults never overwrites a design's copy.
+    restarted.app.session.doc_mut().user_materials[0].density = 0.9;
+    crate::prefs::apply_new_design(&mut restarted.app);
+    assert_eq!(restarted.app.session.doc.user_material("Workshop wood").unwrap().density, 0.9);
+    restarted.app.run("file.new", json!({})).unwrap();
+    assert_eq!(restarted.app.session.doc.user_material("Workshop wood"), Some(&original));
+    // A failed creation must not add a material to the personal library.
+    assert!(restarted.app.run("material.create", json!({"name":"Invalid","density_g_cm3":-1})).is_err());
+    restarted.app.run("file.new", json!({})).unwrap();
+    assert!(restarted.app.session.doc.user_material("Invalid").is_none());
+}
+
+#[test]
+fn personal_materials_full_library_reports_design_only_and_allows_replacement() {
+    let mut h = Harness::new();
+    h.app.run("material.create", json!({"name":"Saved 0","density_g_cm3":0.7})).unwrap();
+    let template = h.app.session.doc.user_material("Saved 0").unwrap().clone();
+    h.app.session.doc_mut().user_materials.clear();
+    h.app.personal_materials = (0..solidcraft_engine::doc::MAX_USER_MATERIALS)
+        .map(|i| {
+            let mut material = template.clone();
+            material.name = format!("Saved {i}");
+            material
+        })
+        .collect();
+    // This older design still has room even though the personal library is full.
+    h.app.run("material.create", json!({"name":"Design only","density_g_cm3":0.8})).unwrap();
+    assert!(h.app.session.doc.user_material("Design only").is_some());
+    assert_eq!(h.app.personal_materials.len(), solidcraft_engine::doc::MAX_USER_MATERIALS);
+    assert!(!h.app.personal_materials.iter().any(|m| m.name == "Design only"));
+    let (message, _, error) = h.app.status.as_ref().unwrap();
+    assert_eq!(message, "Saved in this design only: your personal library is full (1000 materials).");
+    assert!(!error);
+
+    h.app.status = None;
+    h.app.run("material.create", json!({"name":"sAVED 0","density_g_cm3":1.2})).unwrap();
+    assert!(h.app.status.is_none());
+    assert_eq!(h.app.personal_materials.len(), solidcraft_engine::doc::MAX_USER_MATERIALS);
+    let saved = h.app.personal_materials.iter().find(|m| m.name.eq_ignore_ascii_case("Saved 0")).unwrap();
+    assert_eq!(saved.density, 1.2);
+    let mut restarted = Harness::new();
+    restarted.app.load_prefs(&h.app.prefs());
+    crate::prefs::apply_new_design(&mut restarted.app);
+    assert!(restarted.app.session.doc.user_material("Design only").is_none());
+    assert_eq!(restarted.app.session.doc.user_material("sAVED 0").unwrap().density, 1.2);
 }

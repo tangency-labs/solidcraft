@@ -43,9 +43,12 @@ supplies an owned scratch session and adopts its edits only after a successful c
    `doc` command sees only the granted folders; see below).
    Explicit paths and implicit reads during feature evaluation cannot inherit the caller's broader
    file access. Results are bounded JSON. Refused calls poison the transaction, even if guest code
-   catches the error and returns success.
-6. The result must be valid JSON, every newly changed feature must evaluate, and the call must
-   remain within its budget. Only then are the native results accepted as one undo step.
+   catches the error and returns success. A feature that fails to compute is not a refusal: the
+   command's reply carries the feature and its `error`, as it does from a script, and the run goes
+   on. The plugin can delete the feature or change it until it computes.
+6. The result must be valid JSON, every feature the run added or changed must evaluate (unless it
+   is suppressed), no feature may fail that did not fail the same way before the run, and the call
+   must remain within its budget. Only then are the native results accepted as one undo step.
 7. The desktop control channel performs the whole computation on a worker, warms the resulting
    display and adopts the existing computed-commands transaction exactly once. A changed design,
    authoring context, selection, disabled-plugin policy, or Stop prevents adoption. It does not
@@ -123,7 +126,7 @@ the user grants it, as folders are:
 
 | Group | Commands |
 |---|---|
-| `file` | `file.*`, `library.*`, `sketch.insert_*`, and other commands that read or write files: `canvas.insert`, `component.insert_design`, `parts.insert`, `pointcloud.insert`, `pointcloud.reload`, `parameters.import`, `parameters.export`, `timeline.export_script`, `sketch.export_dxf`, `sketch.export_svg`, `sheet.export_dxf`, `sheet.export_bend_table`, `render.export`, `motion.export`, `motion.export_animation` |
+| `file` | `file.*`, `library.*`, `sketch.insert_*`, and other commands that read or write files: `canvas.insert`, `component.insert_design`, `component.update_links`, `component.relink`, `component.links`, `component.replace_with_link`, `parts.insert`, `pointcloud.insert`, `pointcloud.reload`, `parameters.import`, `parameters.export`, `timeline.export_script`, `sketch.export_dxf`, `sketch.export_svg`, `sheet.export_dxf`, `sheet.export_bend_table`, `render.export`, `motion.export`, `motion.export_animation` |
 | `doc` | `doc.*`: opening, recovering or switching designs, and `doc.info`: the open design's file |
 | `app` | `settings.*`, `ui.*`, `diagnostics.*`: app state outside any design |
 | `plugin` | `plugin.*`: inspecting or running plugins |
@@ -131,7 +134,7 @@ the user grants it, as folders are:
 A manifest that lists a grouped command without its group is refused when it is read. A refused
 call is a typed `permission_denied` error naming the group, and it poisons the transaction like
 any other refusal. Ungrouped commands run under an empty file scope, so even a feature that names
-an external font or linked design gets no file access. A granted `file` or `doc` command runs within the approved folders requested by its manifest. Known input-only commands (`file.insert_step`, `file.insert_mesh`, `file.insert_gerber`, `file.gerber_files`, `sketch.insert_dxf`, `sketch.insert_svg`) may read files from read-only grants. Commands that can write files, and commands that have not been reviewed as input-only, keep the stricter scope requiring both read and write approval. A read-only grant never authorizes a save, export, copy, move or delete. In such a command's parameters, any string `grant:<name>/<path>` names a file in the folder granted as `<name>`. The host replaces it with that file's absolute path before the command runs (`SolidCraftHost::run_command`, `solidcraft_io::vfs::grant_path`), so the scope checks above, including links, judge it like any other path. Only the folders this command may use resolve: read grants for an input-only command, read-and-write grants otherwise. The rest must be plain names. Anything else is a `permission_denied` refusal. Outside a plugin's `file` and `doc` commands, `grant:` has no meaning: it is an ordinary path, as before.
+an external font or linked design gets no file access. A granted `file` or `doc` command runs within the approved folders requested by its manifest. Known input-only commands (`component.insert_design` and the link commands above, `file.insert_step`, `file.insert_mesh`, `file.insert_gerber`, `file.gerber_files`, `sketch.insert_dxf`, `sketch.insert_svg`) may read files from read-only grants. Commands that can write files, and commands that have not been reviewed as input-only, keep the stricter scope requiring both read and write approval. A read-only grant never authorizes a save, export, copy, move or delete. In such a command's parameters, any string `grant:<name>/<path>` names a file in the folder granted as `<name>`. The host replaces it with that file's absolute path before the command runs (`SolidCraftHost::run_command`, `solidcraft_io::vfs::grant_path`), so the scope checks above, including links, judge it like any other path. Only the folders this command may use resolve: read grants for an input-only command, read-and-write grants otherwise. The rest must be plain names. Anything else is a `permission_denied` refusal. Outside a plugin's `file` and `doc` commands, `grant:` has no meaning: it is an ordinary path, as before.
 `plugin.install` validates its optional `approve` object against the manifest and stores grants
 by plugin id after successful publication. Each folder approval has `name`, absolute local `path`,
 `read` and `write`. Omitting `approve` leaves no grants, including after replacement. Explicit approvals
@@ -320,8 +323,16 @@ even if the guest catches the error.
 After an entry returns valid JSON, the runtime writes consumed fuel, remaining fuel and the
 configured fuel limit to the `craft_plugin_wasm` debug log target. These counters describe guest
 execution before the application commits changes or publishes staged files. In the CLI, pass `--debug` to see these counters on stderr.
-Normal command output and plugin result JSON are unchanged. The counter message contains no
-model data or package paths.
+The counter message contains no model data or package paths.
+
+A finished `plugin.run` also reports them in its reply, beside `result` and `messages`:
+`"usage": {"fuel_consumed": 42261, "fuel_limit": 10000000, "host_calls": 3, "host_calls_limit": 256,
+"memory_peak_bytes": 1114112, "memory_limit_bytes": 67108864, "running_ms": 12, "deadline_ms": 5000}`.
+`memory_peak_bytes` is the largest size the guest's memory reached. `running_ms` is the time the
+guest's own code ran, which is what the deadline limits; time inside host calls does not count.
+Each figure stands beside the budget the run had, so an author sees how much headroom a heavy
+input leaves before a run fails. The entry's own `result` is unchanged. A plugin that wants the
+figure during its run calls `get` of `craft:host/limits` (capability `host@0.1`) and reads `fuel-left`.
 
 Plugins install from a `.zip` with `plugin.install` (see [Plugins](plugins.md#installing)).
 Compiled components are kept between sessions in Wasmtime's own compilation cache, in

@@ -15,7 +15,7 @@
 //! `Sil` runs `CreateSilhouetteCurves` on an unwrapped B-spline or plane (translated first
 //! by `Transform` when asked) and records every 3D and UV curve in full; the
 //! `upstream_sil_adv.json` fixtures are the `prog_test` `my_test_sil_adv` faces
-//! (`harness/fixturegen/sil_adv.py`), and `silNNNN` cases come from their own seed stream.
+//! (`fixtures/surface.surface_p1/upstream_sil_adv.py`), and `silNNNN` cases come from their own seed stream.
 //!
 //! `DomCont` calls `GetDomainWithContinuity` (UB-83: upstream reads a null cache unless
 //! one was made first; the port's reads none). `history` runs real calls before it: the
@@ -25,7 +25,7 @@
 //! those histories, half of them at points off the surface domain, where the end-knot
 //! discontinuities clamp the domain. Upstream's answer there depends on the history (its
 //! arrays are empty until the tree is built); the port's must not, so every
-//! `domhistNNNN` expectation is the answer without history (`plan/findings/`, "surface
+//! `domhistNNNN` expectation is the answer without history (finding "surface
 //! cache history"); the harness checks it on every run: a case with history also queries
 //! a fresh surface without history and fails on any difference. The `history` values
 //! (their meaning changed with #20054; before, they seeded the modelled tree state):
@@ -82,6 +82,7 @@ use crate::case::CaseContext;
 use crate::cases::contract;
 use crate::runner::default_cases;
 use crate::{Case, HarnessError, Output, Rng, UnitDiff};
+use solidcore::math::det;
 
 /// Highest directional derivative order a case may ask for.
 const MAX_DIR_DERIV: usize = 7;
@@ -967,7 +968,7 @@ fn gen_uv_near(rng: &mut Rng, d: [f64; 4]) -> [f64; 2] {
         return [u, v];
     }
     let off = |rng: &mut Rng, lo: f64, hi: f64| -> f64 {
-        let w = (hi - lo) * 10f64.powf(rng.uniform(-6.0, -0.7));
+        let w = (hi - lo) * det::powf(10f64, rng.uniform(-6.0, -0.7));
         if rng.chance(0.5) {
             lo - w
         } else {
@@ -1162,7 +1163,7 @@ fn gen_case(rng: &mut Rng) -> Result<Inputs, HarnessError> {
                 v,
                 ivl: rng.chance(0.5).then(|| {
                     // sometimes just inside a domain end (ContainsValue has no tolerance)
-                    let near = |rng: &mut Rng, x: f64| x + (b - a) * 10f64.powf(rng.uniform(-14.0, -11.0));
+                    let near = |rng: &mut Rng, x: f64| x + (b - a) * det::powf(10f64, rng.uniform(-14.0, -11.0));
                     match rng.below(5) {
                         0 => [near(rng, a), a + (b - a) * rng.uniform(0.2, 0.8)],
                         1 => [a + (b - a) * rng.uniform(0.2, 0.8), b - (near(rng, a) - a)],
@@ -1212,7 +1213,7 @@ fn gen_sil(rng: &mut Rng) -> Result<Inputs, HarnessError> {
     let d = surf_domain(&surf)?;
     let size = surf_size(&surf)?;
     // tiny surfaces split their surface cache past MAX_SUBDIVISION_NODES on the Rust side
-    // (an InvalidInput where upstream subdivides on; plan/findings.md, surface.surface_cache_p3)
+    // (an InvalidInput where upstream subdivides on; finding surface.surface_cache_p3)
     if size < 1e-2 {
         return Err(harness("sil: surface too small for the Rust subdivision bound"));
     }
@@ -1272,7 +1273,7 @@ pub const DOM_HIST_CASES: usize = 96;
 fn gen_dom_hist(rng: &mut Rng) -> Result<Inputs, HarnessError> {
     let surf = gen_surf(rng);
     // tiny surfaces split their surface cache past MAX_SUBDIVISION_NODES on the Rust side
-    // (an InvalidInput where upstream subdivides on; plan/findings.md, surface.surface_cache_p3)
+    // (an InvalidInput where upstream subdivides on; finding surface.surface_cache_p3)
     if surf_size(&surf)? < 1e-2 {
         return Err(harness("domhist: surface too small for the Rust subdivision bound"));
     }
@@ -1619,6 +1620,30 @@ mod tests {
                     assert!(b <= tol, "{name} curve {j}: an end span {b:e} off its curve");
                 }
             }
+        }
+    }
+
+    /// The join of `find_uv_curve_ivl_in_domain` takes a neighbouring piece only where it lies
+    /// inside the domain by the same rule as the domain test, within `scaled_zero` (1.1e-11 for
+    /// the domain [0, 10]^2). The curve runs (5, 5), (10, 5), (10 + d, 9) over [0, 2], with the
+    /// split at the vertex x = 10 (t = 1) and the point asked for at t = 0.5: the neighbour
+    /// [1, 2] ends d outside. For d = 0 and d = `scaled_zero` it is inside, so the interval is
+    /// joined to [0, 2]; for d = 2 `scaled_zero` and d = 1e-9 its end is outside the domain by
+    /// more than the tolerance (d - `scaled_zero` > 0), so the piece stays alone, [0, 1].
+    #[test]
+    fn find_ivl_joins_a_neighbour_only_inside_the_domain_tolerance() {
+        use solidcore::geom::extent2d::Extent2d;
+        use solidcore::geom::tol::ScaledZero as _;
+        let dom = Extent2d::from_bounds(0.0, 0.0, 10.0, 10.0);
+        let sz = dom.scaled_zero();
+        let k = Kernel::default();
+        for (d, joined) in [(0.0, true), (sz, true), (2.0 * sz, false), (1e-9, false)] {
+            let cpts = vec![[5.0, 5.0, 0.0, 1.0], [10.0, 5.0, 0.0, 1.0], [10.0 + d, 9.0, 0.0, 1.0]];
+            let c = SmCurve::from(curve_of(&CrvIn { dim: 2, cpts, p: 1, u: vec![0.0, 0.0, 1.0, 2.0, 2.0] }).expect("curve"));
+            let got = find_uv_curve_ivl_in_domain::<Handle>(&k, &c, &Extent1d::from_min_max(0.0, 2.0), 0.5, &dom)
+                .expect("interval");
+            let want = if joined { 2.0 } else { 1.0 };
+            assert_eq!((got.min(), got.max()), (0.0, want), "end {d} outside");
         }
     }
 }

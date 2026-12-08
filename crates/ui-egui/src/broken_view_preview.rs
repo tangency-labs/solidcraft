@@ -1,7 +1,7 @@
 //! W36's runnable interaction harness, backed by the real read-only engine command.
 //! Temporary sample geometry only: this is not a Drawing workspace or a file format.
+use cad_values::Vec2;
 use egui::{Color32, FontId, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
-use solidcore_record::Vec2;
 use solidcraft_engine::Session;
 use solidcraft_engine::geom::drawing_break::{Band, BreakMap};
 use solidcraft_engine::geom::drawing_view::Scale;

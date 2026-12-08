@@ -50,7 +50,8 @@ fn signatures_must_match_the_key_the_list_and_the_release() {
 fn methods_per_installation() {
     let exe = Path::new("/x/solidcraft.exe");
     assert_eq!(method(&InstallKind::AppImage("/a/S.AppImage".into()), Some(exe)), Some(Method::AppImage("/a/S.AppImage".into())));
-    assert_eq!(method(&InstallKind::WindowsMsi, Some(exe)), Some(Method::Msi));
+    assert_eq!(method(&InstallKind::WindowsMsi, Some(exe)), Some(Method::Msi { per_user: false }));
+    assert_eq!(method(&InstallKind::WindowsMsiPerUser, Some(exe)), Some(Method::Msi { per_user: true }));
     assert_eq!(method(&InstallKind::WindowsPortable, Some(exe)), Some(Method::PortableZip(exe.into())));
     assert_eq!(method(&InstallKind::WindowsExe, Some(exe)), Some(Method::Exe(exe.into())));
     assert_eq!(method(&InstallKind::MacApp("/A/S.app".into()), Some(exe)), Some(Method::Dmg));
@@ -77,6 +78,7 @@ fn release_with(assets: &[(&str, usize)]) -> Release {
         notes: String::new(),
         page: "https://github.com/bherbruck/solidcraft/releases/tag/v9.9.9".into(),
         assets: assets.iter().map(|(n, size)| Asset { name: n.to_string(), url: format!("{BASE}{n}"), size: *size as u64 }).collect(),
+        from_feed: false,
     }
 }
 
@@ -88,6 +90,7 @@ fn net(files: Vec<(String, Vec<u8>)>) -> Net {
     let find2 = find;
     Net {
         feed: None,
+        feed_url: None,
         get: Arc::new(move |url: &str| find(&files, url).ok_or_else(|| FetchError::Failed(format!("404 {url}")))),
         download: Arc::new(move |url: &str, to: &Path, progress: &dyn Fn(u64, Option<u64>) -> bool| {
             let body = find2(&f2, url).ok_or_else(|| FetchError::Failed(format!("404 {url}")))?;
@@ -148,6 +151,7 @@ fn an_appimage_is_replaced_only_when_it_verifies() {
     let find = |files: &[(String, Vec<u8>)], url: &str| files.iter().find(|(n, _)| url == format!("{BASE}{n}")).map(|(_, b)| b.clone());
     let n = Net {
         feed: None,
+        feed_url: None,
         get: Arc::new(move |url: &str| {
             let body = find(&files, url).ok_or_else(|| FetchError::Failed(format!("404 {url}")))?;
             if url.ends_with(SUMS) {
@@ -222,16 +226,90 @@ fn the_portable_zip_swaps_both_executables() {
 }
 
 #[test]
+fn a_lone_exe_takes_the_app_out_of_the_portable_zip() {
+    let dir = scratch("lone-exe");
+    let exe = dir.join("SolidCraft-9.9.8-windows-x64.exe");
+    std::fs::write(&exe, b"MZ old app").unwrap();
+    let mut zip_bytes = Vec::new();
+    {
+        let mut z = zip::ZipWriter::new(std::io::Cursor::new(&mut zip_bytes));
+        let o = zip::write::SimpleFileOptions::default();
+        for (n, b) in [("solidcraft.exe", &b"MZ new app"[..]), ("solidcraft-cli.exe", b"MZ new cli")] {
+            z.start_file(format!("solidcraft-9.9.9-windows-x64-portable/{n}"), o).unwrap();
+            z.write_all(b).unwrap();
+        }
+        z.finish().unwrap();
+    }
+    let name = "solidcraft-windows-x64-portable.zip";
+    let r = release_with(&[(name, zip_bytes.len()), ("SolidCraft-9.9.9-windows-x64.exe", 10), (SUMS, 100)]);
+    let n = net(vec![(name.into(), zip_bytes.clone()), (SUMS.into(), format!("{}  {name}\n", hex(&zip_bytes)).into_bytes())]);
+    let out = run(&r, &InstallKind::WindowsExe, &Method::Exe(exe.clone()), "x86_64", &n, &dir.join("staging"), &Progress::default()).unwrap();
+    assert_eq!(out, Outcome::Restart(exe.clone()));
+    assert_eq!(std::fs::read(&exe).unwrap(), b"MZ new app");
+    // Only the app: no CLI appears beside a lone .exe, and neither the zip nor a part file stays.
+    let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    left.sort();
+    assert_eq!(left, ["SolidCraft-9.9.8-windows-x64.exe"]);
+    // A zip without the app is refused and changes nothing.
+    let empty = dir.join("empty.zip");
+    std::fs::write(&empty, {
+        let mut b = Vec::new();
+        let mut z = zip::ZipWriter::new(std::io::Cursor::new(&mut b));
+        z.start_file("README.md", zip::write::SimpleFileOptions::default()).unwrap();
+        z.finish().unwrap();
+        b
+    })
+    .unwrap();
+    assert!(apply(&Method::Exe(exe.clone()), &empty).is_err());
+    assert_eq!(std::fs::read(&exe).unwrap(), b"MZ new app");
+    // A raw .exe (a release without the zip) still replaces it as it is.
+    let raw = dir.join("raw.exe");
+    std::fs::write(&raw, b"MZ newer app").unwrap();
+    assert_eq!(apply(&Method::Exe(exe.clone()), &raw).unwrap(), Outcome::Restart(exe.clone()));
+    assert_eq!(std::fs::read(&exe).unwrap(), b"MZ newer app");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn installers_and_disk_images_are_handed_over() {
     let dir = scratch("msi");
     let pkg = dir.join("solidcraft-windows-x64.msi");
     std::fs::write(&pkg, b"msi").unwrap();
     assert_eq!(
-        apply(&Method::Msi, &pkg).unwrap(),
+        apply(&Method::Msi { per_user: false }, &pkg).unwrap(),
         Outcome::Installer("msiexec".into(), vec!["/i".into(), pkg.to_string_lossy().to_string(), "/passive".into(), "REBOOT=ReallySuppress".into()],)
     );
-    assert_eq!(apply(&Method::Dmg, &pkg).unwrap(), Outcome::Opened(pkg.clone()));
+    // "Just for me": the same command in the per-user context.
+    assert_eq!(
+        apply(&Method::Msi { per_user: true }, &pkg).unwrap(),
+        Outcome::Installer(
+            "msiexec".into(),
+            vec![
+                "/i".into(),
+                pkg.to_string_lossy().to_string(),
+                "/passive".into(),
+                "REBOOT=ReallySuppress".into(),
+                "ALLUSERS=2".into(),
+                "MSIINSTALLPERUSER=1".into()
+            ],
+        )
+    );
+    assert_eq!(apply(&Method::Dmg, &pkg).unwrap(), Outcome::DmgReady(pkg.clone()));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A verified DMG does not launch Finder while SolidCraft still owns its executable.
+/// The host starts this helper on exit; it waits for that process to finish first.
+#[test]
+fn macos_disk_image_opens_only_after_the_running_process_exits() {
+    let dmg = Path::new("/var/tmp/SolidCraft 0.45's update.dmg");
+    let (program, arguments) = open_dmg_after_exit(dmg, 12345);
+    assert_eq!(program, Path::new("/bin/sh"));
+    assert_eq!(arguments[0], "-c");
+    assert!(arguments[1].contains("kill -0"));
+    assert!(arguments[1].contains("exec /usr/bin/open"));
+    assert_eq!(&arguments[2..], ["solidcraft-dmg-update", "12345", "/var/tmp/SolidCraft 0.45's update.dmg"]);
+    assert!(!arguments[1].contains(dmg.to_str().unwrap()), "paths are arguments, never shell code");
 }
 
 #[test]
@@ -255,7 +333,7 @@ fn windows_installer_is_followed_by_the_new_version() {
 #[test]
 fn windows_passive_update_always_suppresses_system_reboot() {
     let pkg = Path::new(r"C:\Users\a b\Temp\solidcraft-update\x.msi");
-    let Outcome::Installer(program, args) = apply(&Method::Msi, pkg).unwrap() else { panic!("expected MSI command") };
+    let Outcome::Installer(program, args) = apply(&Method::Msi { per_user: false }, pkg).unwrap() else { panic!("expected MSI command") };
     assert_eq!(program, PathBuf::from("msiexec"));
     assert_eq!(&args[0..3], ["/i", pkg.to_str().unwrap(), "/passive"]);
     assert!(args.iter().any(|arg| arg == "REBOOT=ReallySuppress"));
@@ -324,6 +402,7 @@ fn installation_refreshes_the_release_and_verifies_the_final_package() {
         let chosen_base = if expected == "10.0.0" { base } else { BASE };
         let n = Net {
             feed: None,
+            feed_url: None,
             get: Arc::new(move |url| {
                 if url == super::LATEST_API {
                     return answer.clone();
@@ -357,4 +436,154 @@ fn installation_refreshes_the_release_and_verifies_the_final_package() {
         }
     }
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// An organization's feed on its own server: the package and `SHA256SUMS.txt` come from there, and
+/// the package is checked against that list like any other.
+mod feed {
+    use super::*;
+
+    const FEED: &str = "https://updates.example.org/solidcraft/latest.json";
+    const HOME: &str = "https://updates.example.org/solidcraft/1.2.3/";
+    const NAME: &str = "solidcraft-linux-x86_64.AppImage";
+
+    fn feed_json(with_sums: bool) -> Vec<u8> {
+        let mut assets = vec![serde_json::json!({"name": NAME, "browser_download_url": format!("{HOME}{NAME}"), "size": 3})];
+        if with_sums {
+            assets.push(serde_json::json!({"name": SUMS, "browser_download_url": format!("{HOME}{SUMS}")}));
+        }
+        serde_json::json!({"tag_name": "v10.0.0", "assets": assets}).to_string().into_bytes()
+    }
+
+    /// Runs an update with `feed` answering at [`FEED`]; returns the result, the URLs asked and the URLs downloaded.
+    fn update(feed: Result<Vec<u8>, FetchError>, sums: String, tag: &str) -> (Result<Outcome, String>, Vec<String>, Vec<String>, PathBuf) {
+        let dir = scratch(tag);
+        let target = dir.join("SolidCraft.AppImage");
+        std::fs::write(&target, b"old").unwrap();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let downloaded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (a, d) = (asked.clone(), downloaded.clone());
+        let n = Net {
+            feed: None,
+            feed_url: Some(FEED.into()),
+            get: Arc::new(move |url| {
+                a.lock().unwrap().push(url.to_string());
+                match url {
+                    FEED => feed.clone(),
+                    u if u == format!("{HOME}{SUMS}") => Ok(sums.clone().into_bytes()),
+                    u if u == crate::update::LATEST_API => Ok(serde_json::json!({"tag_name": "v9.9.9", "assets": []}).to_string().into_bytes()),
+                    other => Err(FetchError::Failed(format!("404 {other}"))),
+                }
+            }),
+            download: Arc::new(move |url, to, report| {
+                d.lock().unwrap().push(url.to_string());
+                std::fs::write(to, b"new").unwrap();
+                assert!(report(3, Some(3)));
+                Ok(())
+            }),
+        };
+        let shown = release_with(&[(NAME, 3), (SUMS, 100)]);
+        let result = run(&shown, &InstallKind::AppImage(target.clone()), &Method::AppImage(target.clone()), "x86_64", &n, &dir, &Progress::default());
+        let (asked, downloaded) = (asked.lock().unwrap().clone(), downloaded.lock().unwrap().clone());
+        (result, asked, downloaded, target)
+    }
+
+    #[test]
+    fn the_package_and_its_checksums_come_from_the_feed_and_must_match() {
+        let (result, asked, downloaded, target) = update(Ok(feed_json(true)), format!("{}  {NAME}\n", hex(b"new")), "feed-good");
+        assert_eq!(result.unwrap(), Outcome::Restart(target.clone()));
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert_eq!(asked, [FEED.to_string(), format!("{HOME}{SUMS}")], "GitHub is never asked");
+        assert_eq!(downloaded, [format!("{HOME}{NAME}")]);
+        let _ = std::fs::remove_dir_all(target.parent().unwrap());
+    }
+
+    #[test]
+    fn a_package_that_does_not_match_the_feeds_checksums_is_deleted() {
+        let (result, _, _, target) = update(Ok(feed_json(true)), format!("{}  {NAME}\n", hex(b"something else")), "feed-bad");
+        assert!(result.unwrap_err().contains("doesn't match"));
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(target.parent().unwrap()).unwrap().count(), 1, "the download is deleted");
+        let _ = std::fs::remove_dir_all(target.parent().unwrap());
+    }
+
+    #[test]
+    fn a_feed_that_does_not_list_the_checksums_is_not_trusted_and_a_checksum_list_is_always_needed() {
+        // The feed names no SHA256SUMS.txt: it counts as failed, GitHub is asked instead (its answer
+        // is not newer than the release shown), and nothing is ever installed from the feed.
+        let (result, asked, downloaded, target) = update(Ok(feed_json(false)), String::new(), "feed-nosums");
+        assert!(result.is_err(), "no checksum list, no installation");
+        assert_eq!(asked, [FEED.to_string()], "GitHub is never asked");
+        assert!(asked.iter().all(|u| !u.starts_with(HOME)), "nothing is fetched from the feed's server");
+        assert!(downloaded.is_empty());
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+        let _ = std::fs::remove_dir_all(target.parent().unwrap());
+    }
+
+    fn updating(
+        shown: &Release,
+        get: impl Fn(&str) -> Result<Vec<u8>, FetchError> + Send + Sync + 'static,
+        tag: &str,
+    ) -> (Result<Outcome, String>, Progress) {
+        let dir = scratch(tag);
+        let target = dir.join("SolidCraft.AppImage");
+        std::fs::write(&target, b"old").unwrap();
+        let n = Net {
+            feed: None,
+            feed_url: Some(FEED.into()),
+            get: Arc::new(get),
+            download: Arc::new(|_, to, _| std::fs::write(to, b"new").map_err(|e| FetchError::Failed(e.to_string()))),
+        };
+        let progress = Progress::default();
+        let result = run(shown, &InstallKind::AppImage(target.clone()), &Method::AppImage(target), "x86_64", &n, &dir, &progress);
+        let _ = std::fs::remove_dir_all(&dir);
+        (result, progress)
+    }
+
+    #[test]
+    fn a_feed_down_at_update_now_fails_the_install_and_github_is_never_asked() {
+        // The window shows the feed's release; the feed is down at Update now; GitHub lists a newer one.
+        let sums = format!("{}  {NAME}\n", hex(b"new")).into_bytes();
+        let shown = Release::parse_feed(&feed_json(true)).unwrap();
+        let (result, progress) = updating(
+            &shown,
+            move |url| match url {
+                FEED => Err(FetchError::Failed("no route".into())),
+                u if u == crate::update::LATEST_API => Ok(serde_json::json!({"tag_name": "v99.0.0", "assets": []}).to_string().into_bytes()),
+                u if u == format!("{HOME}{SUMS}") => Ok(sums.clone()),
+                other => Err(FetchError::Failed(format!("404 {other}"))),
+            },
+            "feed-then-github",
+        );
+        let message = result.unwrap_err();
+        assert!(message.contains("update feed failed"), "{message}");
+        assert!(progress.selection().is_none(), "nothing was selected");
+    }
+
+    #[test]
+    fn a_working_feed_decides_what_is_installed_even_when_it_rolled_back() {
+        // Shown v10.0.0; the feed now names v9.0.0, still newer than this build.
+        let rolled = String::from_utf8(feed_json(true)).unwrap().replace("v10.0.0", "v9.0.0").into_bytes();
+        let sums = format!("{}  {NAME}\n", hex(b"new")).into_bytes();
+        let shown = Release::parse_feed(&feed_json(true)).unwrap();
+        let (result, progress) = updating(
+            &shown,
+            move |url| match url {
+                FEED => Ok(rolled.clone()),
+                u if u == format!("{HOME}{SUMS}") => Ok(sums.clone()),
+                other => Err(FetchError::Failed(format!("404 {other}"))),
+            },
+            "feed-rollback",
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(progress.selection().unwrap().0.tag, "v9.0.0");
+    }
+
+    #[test]
+    fn a_failed_feed_fails_the_install_and_github_is_never_asked() {
+        let (result, asked, downloaded, target) = update(Err(FetchError::Failed("no route".into())), String::new(), "feed-down");
+        assert!(result.is_err() && downloaded.is_empty());
+        assert_eq!(asked, [FEED.to_string()], "GitHub is never asked");
+        let _ = std::fs::remove_dir_all(target.parent().unwrap());
+    }
 }

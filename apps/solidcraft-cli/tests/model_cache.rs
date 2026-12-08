@@ -79,17 +79,50 @@ fn edit(s: &mut Session) {
     }
 }
 
+/// When another kernel holds the bodies (`SOLIDCRAFT_KERNEL=loopback`, say), where saving,
+/// opening and then editing `name` still read a held body's record: the lines read since
+/// `before`, most first.
+/// Printed (run with `--nocapture --test-threads 1`, the counts are the process's), never failed.
+#[allow(clippy::print_stderr)] // the report is for the person running the test
+fn report_reads(name: &str, phase: &str, before: &solidcraft_kernel::RecordReads) -> solidcraft_kernel::RecordReads {
+    let now = solidcraft_kernel::record_reads();
+    if now.reads > before.reads {
+        let earlier =
+            |file: &str, line: u32| before.sites.iter().find(|s| s.file == file && s.line == line).map_or((0, 0), |s| (s.reads, s.conversions));
+        let mut sites: Vec<(u64, u64, String)> = now
+            .sites
+            .iter()
+            .map(|s| {
+                let (reads, made) = earlier(s.file, s.line);
+                (s.conversions - made, s.reads - reads, format!("{}:{}", s.file, s.line))
+            })
+            .filter(|s| s.1 > 0)
+            .collect();
+        sites.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        eprintln!("{name}: {phase} read held records {} times", now.reads - before.reads);
+        for (made, reads, at) in sites.iter().take(20) {
+            eprintln!("  {made:>6} made {reads:>8} reads  {at}");
+        }
+    }
+    now
+}
+
 fn check(name: &str, mut built: Session) {
     let path = temp(name);
+    let reads = solidcraft_kernel::record_reads();
     built.execute("file.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
+    let reads = report_reads(name, "saving", &reads);
     let bytes = std::fs::read(&path).unwrap();
     assert!(solidcraft_engine::io::read_design_geometry(&bytes).is_some(), "{name}: the save keeps the model");
     let mut cached = open(&path);
+    report_reads(name, "opening", &reads);
     assert_eq!(cached.model.last_recomputed, 0, "{name}: opened without evaluating");
     let mut rebuilt = Session::new(solidcraft_engine::io::read_design(&bytes).unwrap());
     assert!(rebuilt.model.last_recomputed > 0);
     assert_eq!(model(name, &cached), model(name, &rebuilt), "{name}: opened from the file's model");
+    let reads = solidcraft_kernel::record_reads();
     edit(&mut cached);
+    report_reads(name, "editing after opening", &reads);
     edit(&mut rebuilt);
     assert_eq!(model(name, &cached), model(name, &rebuilt), "{name}: after the same edit");
     cached.execute("edit.undo", &json!({})).unwrap();
@@ -393,8 +426,8 @@ fn a_model_saved_under_another_check_mode_is_evaluated_again() {
 /// later round at the corner where they meet blends them again with it whether the design was
 /// opened from its model or evaluated anew. Two edges of a 20 mm box rounded r2 (a mitre at the
 /// corner (20, 0, 20)), saved; opened, the upright edge there rounded r3: the corner all three
-/// rounded at once make (SMLib's setback corner, kernel `three_rounds_at_a_corner`), 15 faces and
-/// 7927.72428251348 mm³, the same body as the design evaluated anew.
+/// rounded at once make (two-pass exact ring torus, kernel `three_rounds_at_a_corner`), 10 faces
+/// and exact Pappus volume 7928.743041406826 mm³, the same body as the design evaluated anew.
 #[test]
 fn a_later_round_after_opening_blends_the_saved_rounds_again() {
     let mut built = Session::default();
@@ -406,13 +439,20 @@ fn a_later_round_after_opening_blends_the_saved_rounds_again() {
     let mut cached = open(&path);
     assert_eq!(cached.model.last_recomputed, 0, "opened without evaluating");
     let mut rebuilt = Session::new(solidcraft_engine::io::read_design(&bytes).unwrap());
+    let (small_r, big_r) = (2.0_f64, 3.0_f64);
+    let pi = std::f64::consts::PI;
+    let spandrel = 1.0 - 0.25 * pi;
+    let want = 8000.0
+        - 20.0 * big_r * big_r * spandrel
+        - 2.0 * (20.0 - big_r) * small_r * small_r * spandrel
+        - 0.5 * pi * (big_r * small_r * small_r * spandrel - small_r.powi(3) * (5.0 / 6.0 - 0.25 * pi));
     for s in [&mut cached, &mut rebuilt] {
         s.execute("solid.fillet", &json!({"edges": [[20, 0, 10]], "radius": 3})).unwrap();
         let st = s.model.state();
         let b = &st.body("Box").unwrap().body;
         let v = solidcraft_engine::kernel::measure(b).unwrap().volume;
-        assert_eq!(b.face_count(), 15);
-        assert!((v - 7927.72428251348).abs() < 1e-6, "{v}"); // solidcore#2382's setback corner
+        assert_eq!(b.face_count(), 10);
+        assert!((v - want).abs() < 1e-6, "{v} vs {want}");
     }
     assert_eq!(model("later round", &cached), model("later round", &rebuilt));
     let _ = std::fs::remove_file(&path);
