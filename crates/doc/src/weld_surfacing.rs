@@ -371,9 +371,8 @@ fn picked_face(part: &Body, point: [f64; 3]) -> Result<usize> {
 fn longest_edge(part: &Body, face: usize) -> Result<[f64; 3]> {
     let rim = part.rim_edges(&[face])?;
     let edges = part.edges(1e-3)?;
-    let record = part.record();
-    let straight = rim.iter().filter_map(|&e| match record.edges.get(e).map(|r| &r.curve) {
-        Some(RecordCurve::Line { start, end }) => edges.get(e).map(|info| (info.length, *start, *end)),
+    let straight = rim.iter().filter_map(|&e| match part.edge_exact(e).map(|r| r.curve) {
+        Some(RecordCurve::Line { start, end }) => edges.get(e).map(|info| (info.length, start, end)),
         _ => None,
     });
     let Some((_, p, q)) = straight.max_by(|x, y| x.0.total_cmp(&y.0)) else {

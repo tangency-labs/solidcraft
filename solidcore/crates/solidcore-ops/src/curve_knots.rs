@@ -12,7 +12,7 @@
 
 use solidcore::error::nurbs::NurbsFailure;
 use solidcore::nurbs::crv_basic::Curve as NurbCurve;
-use solidcore::nurbs::crv_deviation::certified_distance;
+use solidcore::nurbs::crv_deviation::{certified_distance, certified_rational_distance_by_span};
 use solidcore::nurbs::crv_reduce::{reduce_to_points as reduce_to_points_of, Reduction};
 use solidcore::nurbs::math::{CPoint, NOW};
 use solidcore_record::brep::{check_curve, Budget, Curve, Natural, MAX_SPLINE_DEGREE};
@@ -98,17 +98,22 @@ pub fn halve_spans(curve: &Curve) -> Result<Curve> {
 
 /// `curve` with one copy of its interior knot `t` removed (The NURBS Book, A5.8; a knot of
 /// multiplicity `m` keeps `m - 1`), and the kernel's certified bound of how far the result is
-/// from `curve` ([`solidcore::nurbs::crv_deviation::certified_distance`], measured against
-/// the curve as it was, never the removal's own estimate), kept when within `tol`.
+/// from `curve` (measured against the curve as it was, never the removal's own estimate), kept
+/// when within `tol`. A spline's bound is
+/// [`solidcore::nurbs::crv_deviation::certified_distance`]; a rational spline's is the largest
+/// span bound of [`solidcore::nurbs::crv_deviation::certified_rational_distance_by_span`], which
+/// bounds the curves' own points (the homogeneous ones divided by their weights) and needs every
+/// weight positive: a removal that leaves a weight that is not is refused.
 ///
 /// # Errors
-/// [`Error::Argument`] for a curve that is not a valid clamped spline (a rational spline, whose
-/// bound the kernel does not certify yet, and a closed periodic one are refused), a `t` that is
-/// not one of its interior knots, or a `tol` not finite or negative;
-/// [`Error::PastTolerance`] with the bound when it is past `tol`; the kernel's status otherwise.
+/// [`Error::Argument`] for a curve that is not a valid clamped spline or rational spline (a
+/// closed periodic one is refused), a `t` that is not one of its interior knots, or a `tol` not
+/// finite or negative; [`Error::PastTolerance`] with the bound when it is past `tol`;
+/// [`Error::Refused`] for a rational removal that leaves a weight that is not positive; the
+/// kernel's status otherwise.
 pub fn remove_knot(curve: &Curve, t: f64, tol: f64) -> Result<(Curve, f64)> {
     let nurb = nurb_of(curve)?;
-    if !matches!(curve, Curve::Spline { .. })
+    if !matches!(curve, Curve::Spline { .. } | Curve::RationalSpline { .. })
         || !interior(curve, t)
         || multiplicity(nurb.knots(), t) == 0
         || !tol.is_finite()
@@ -128,16 +133,57 @@ pub fn remove_knot(curve: &Curve, t: f64, tol: f64) -> Result<(Curve, f64)> {
 }
 
 /// `nurb` with one copy of its interior knot `t` removed, whatever it moves, and the kernel's
-/// certified bound of the move ([`certified_distance`] against `nurb` as it is); [`Error::NoEffect`]
-/// when the kernel removes nothing.
+/// certified bound of the move against `nurb` as it is ([`certified_distance`], or for a rational
+/// curve the largest span bound of [`certified_rational_distance_by_span`]); [`Error::NoEffect`]
+/// when the kernel removes nothing, [`Error::Refused`] with [`WEIGHT_NOT_POSITIVE`] when a
+/// rational removal leaves a weight that is not positive (the rational bound needs them all
+/// positive, and such a curve leaves its control points' hull).
 fn remove_one(nurb: &NurbCurve, t: f64) -> solidcore::Result<Result<(NurbCurve, f64)>> {
     let removal = nurb.remove_knot(t, 1, f64::MAX)?;
     if removal.removed == 0 {
         return Ok(Err(Error::NoEffect));
     }
-    let bound = certified_distance(nurb, &removal.curve)?;
+    if !nurb.is_rational() {
+        let bound = certified_distance(nurb, &removal.curve)?;
+        return Ok(Ok((removal.curve, bound)));
+    }
+    if !removal.curve.cpts().iter().all(|p| p.w > 0.0) {
+        return Ok(Err(Error::Refused {
+            operation: "curve_knots::remove_knot",
+            reason: WEIGHT_NOT_POSITIVE,
+        }));
+    }
+    let bound = certified_rational_distance_by_span(nurb, &removal.curve)?
+        .iter()
+        .map(|s| s.bound)
+        .fold(0.0_f64, f64::max);
     Ok(Ok((removal.curve, bound)))
 }
+
+/// `curve` (a clamped spline or rational spline) with the joints it does not need taken out, and
+/// the largest of the certified bounds it moved by (0 where it moved nowhere): the kernel's
+/// [`solidcore::nurbs::crv_reduce::without_smooth_joints`], which takes copies of each joint's knot
+/// out one at a time, each removal certified on the stretch of the curve it can move, while every
+/// point stays within `tol` of where it was.
+///
+/// # Errors
+/// [`Error::Argument`] for a curve that is not a valid clamped spline or rational spline, or a
+/// `tol` not finite or negative; the kernel's status otherwise. A removal past `tol`, one that
+/// leaves a weight that is not positive, or one the kernel refuses or cannot bound ends that
+/// joint's removals: it is not an error.
+pub fn without_smooth_joints(curve: &Curve, tol: f64) -> Result<(Curve, f64)> {
+    let nurb = nurb_of(curve)?;
+    if !tol.is_finite() || tol < 0.0 {
+        return Err(Error::Argument);
+    }
+    run("curve_knots::without_smooth_joints", |_| {
+        let (out, moved) = solidcore::nurbs::crv_reduce::without_smooth_joints(&nurb, tol)?;
+        Ok(record_of(&out).map(|c| (c, moved)))
+    })?
+}
+
+/// Why [`remove_knot`] refuses a rational removal: it leaves a weight that is not positive.
+pub const WEIGHT_NOT_POSITIVE: &str = "the removal leaves a weight that is not positive";
 
 /// Why [`reduce_to_points`] refuses a curve that runs out of knots to take out before it reaches
 /// its cap.
@@ -656,10 +702,104 @@ mod tests {
             let r2 = p[0] * p[0] + p[1] * p[1];
             assert!((r2 - 100.0).abs() < 1e-9, "r² = {r2}");
         }
-        // a rational curve's removal and lowering wait for a certified rational bound
+        // a rational curve's lowering waits for a certified rational bound
         assert_eq!(set_degree(&cubic, 2, 1.0), Err(Error::Argument));
+        // a knot inserted in it comes out again: the same arc on its three points, the bound
+        // the rational one (rounding on a curve of size 10)
         let more = insert_knot(&arc, 0.5).unwrap();
-        assert_eq!(remove_knot(&more, 0.5, 1.0), Err(Error::Argument));
+        assert_eq!(parts(&more).1, 4);
+        let (back, bound) = remove_knot(&more, 0.5, 1e-9).unwrap();
+        assert!(matches!(back, Curve::RationalSpline { .. }));
+        assert_eq!(parts(&back).1, 3);
+        assert!(bound <= 1e-9, "{bound}");
+        same_shape(&arc, &back, 1e-12);
+    }
+
+    /// A smooth curve put into Bezier form (each inner knot inserted until held three times) loses
+    /// every copy again under `without_smooth_joints`: the same six control points, every point
+    /// within the tolerance (sampled at 1001 parameters), the bound returned within it. As a
+    /// rational curve (weights not all one) the same. A joint where the curve turns a corner keeps
+    /// all its copies.
+    #[test]
+    fn smooth_joints_come_out_and_a_corner_stays() {
+        let w = [1.0, 2.0, 0.5, 1.5, 1.0, 1.0];
+        let plain = cv_curve(&WAVE, 3).unwrap();
+        let Curve::Spline { knots, .. } = &plain else {
+            panic!("a spline")
+        };
+        let rational = Curve::RationalSpline {
+            knots: knots.clone(),
+            homogeneous: WAVE
+                .iter()
+                .zip(w)
+                .map(|(p, w)| [p[0] * w, p[1] * w, p[2] * w, w])
+                .collect(),
+        };
+        for c in [plain, rational] {
+            let inner: Vec<f64> = parts(&c)
+                .0
+                .iter()
+                .copied()
+                .filter(|k| *k > 0.0 && *k < 1.0)
+                .collect();
+            let mut bezier = c.clone();
+            for t in &inner {
+                bezier = insert_knot(&insert_knot(&bezier, *t).unwrap(), *t).unwrap();
+            }
+            assert_eq!(parts(&bezier).1, 3 * (inner.len() + 1) + 1, "Bezier form");
+            let (fewer, bound) = without_smooth_joints(&bezier, 1e-9).unwrap();
+            assert_eq!(parts(&fewer).1, 6, "{fewer:?}");
+            assert!(bound <= 1e-9, "{bound}");
+            for i in 0..=1000 {
+                let t = f64::from(i) / 1000.0;
+                assert!(norm(sub(at(&c, t), at(&fewer, t))) <= 1e-9, "at {t}");
+            }
+        }
+        // a corner: two lines' worth of a cubic meeting at a right angle at t = 0.5
+        let corner = Curve::Spline {
+            knots: vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0],
+            points: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [3.0, 0.0, 0.0],
+                [3.0, 1.0, 0.0],
+                [3.0, 2.0, 0.0],
+                [3.0, 3.0, 0.0],
+            ],
+        };
+        let (kept, bound) = without_smooth_joints(&corner, 1e-9).unwrap();
+        assert_eq!(parts(&kept).1, 7);
+        assert_eq!(bound, 0.0);
+    }
+
+    /// A rational cubic whose middle weight is not one, its interior knot taken out: the move is
+    /// real, and its certified bound is never below the distance between the two curves at the
+    /// same parameter, sampled at 1001 parameters; a tolerance below the bound keeps the knot.
+    #[test]
+    fn a_rational_removal_is_bounded_by_its_certificate() {
+        let w = [1.0, 2.0, 0.5, 1.5, 1.0, 1.0];
+        let curve = Curve::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 0.0, 0.4, 0.7, 1.0, 1.0, 1.0, 1.0],
+            homogeneous: WAVE
+                .iter()
+                .zip(w)
+                .map(|(p, w)| [p[0] * w, p[1] * w, p[2] * w, w])
+                .collect(),
+        };
+        let (fewer, bound) = remove_knot(&curve, 0.4, 100.0).unwrap();
+        assert_eq!(parts(&fewer).1, 5);
+        let mut largest = 0.0_f64;
+        for i in 0..=1000 {
+            let t = f64::from(i) / 1000.0;
+            largest = largest.max(norm(sub(at(&curve, t), at(&fewer, t))));
+        }
+        assert!(largest > 1e-3, "the removal moves the curve: {largest}");
+        assert!(largest <= bound, "sampled {largest} past the bound {bound}");
+        assert!(matches!(
+            remove_knot(&curve, 0.4, 0.5 * bound),
+            Err(Error::PastTolerance { .. })
+        ));
     }
 
     #[test]
