@@ -15,7 +15,7 @@
 //!
 //! Not built yet: flanges on a curved edge or a roll's edge.
 
-use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+pub(crate) use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_sheet_metal::Cut;
 use solidcraft_feature_sheet_metal::set_back_past;
 use solidcraft_feature_sheet_metal::{
