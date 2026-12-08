@@ -210,9 +210,9 @@ compares every case of its areas, and the ladder, with **what main recorded for 
 its own rig run of the main commit the change is merged onto (`xtask/src/kernel_perf.rs`). Every
 run on main keeps its `results.json` (90 days), so nothing more is built for a pull request. When
 main has no finished run of that commit (a newer push cancelled it), a main run of a commit with the
-same kernel code and cases counts; failing that, main's last run before it is compared in
-report-only mode (a difference may be main's own change), and with none the gate is left out with a
-warning. `cargo xtask perf` runs the same comparison locally against a build of main, both builds
+same kernel code and cases counts; failing that, main's last run before it is compared, and main's
+CLI at the base commit is built too, so that each case that differs is checked on it (below), and
+with none the gate is left out with a warning. `cargo xtask perf` runs the same comparison locally against a build of main, both builds
 on one machine:
 
 | A case fails when the change makes it | Measured |
@@ -231,8 +231,16 @@ to the shard's job summary and, on GitHub, an annotation per case; every case's 
 failing, for a rollout. CI compares with main's recorded run of the pull request's base, or with an
 earlier run of main whose kernel paths are the same (an equivalent run, which blocks as usual).
 Only when it finds neither (main's newer runs were cancelled or are still running) does it compare
-with main's last recorded run before the base and only show what it finds
-(`KERNEL_PERF_GATE=older`), as a difference may then come from main. In both modes, a report
+with main's last recorded run before the base. A difference may then come from main, so the build
+job also builds main's CLI at the base commit, in the same checkout before the change's own build
+(main's build directory makes that build nearly incremental), and each case that differs from the
+recorded run runs again on both builds, alternating, 4 times each, and is graded on those runs,
+blocking as usual: the report opens with a note saying so, and each such finding ends "checked on
+main's build of the base". A case main's build could not run to its end is shown as a warning, never
+failed. Before this, such a run only showed what it found: #27880 passed that way with three fillet
+cases 7 to 18 times slower, and main got them (#28168). Only if main's CLI cannot be built does
+the run stay report-only (`KERNEL_PERF_GATE=older`), as a difference may then come from main.
+In both report-only modes, a report
 whose verdict would fail a blocking check opens with why it does not block, each such case is
 marked "shown (not blocking)" instead of FAIL, and its annotation is a yellow warning titled "(not
 blocking)" that starts with the reason: a red error annotation always means the check failed.

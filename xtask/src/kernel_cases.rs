@@ -40,7 +40,8 @@ pub(crate) struct Options {
     /// kernel-cases --export`), then DIR/manifest.json; no report is written.
     pub(crate) export: Option<PathBuf>,
     /// `--base-cli PATH`: the base's build (`main`), which every case also runs on for the speed
-    /// and quality gate (`kernel_perf`).
+    /// and quality gate (`kernel_perf`). With `--base-results`, only the cases that differ from the
+    /// recorded results run on it (CI, when those results are of an older main commit).
     pub(crate) base_cli: Option<String>,
     /// `--base-results FILE`: the results main recorded for these cases on its own rig run (its
     /// `results.json`), compared with this run's instead of running a base build (CI: no second
@@ -114,9 +115,6 @@ pub(crate) fn options(rest: &[&str], out: &str) -> Result<Options, String> {
     });
     let base_cli = arg("--base-cli");
     let base_results = arg("--base-results").map(PathBuf::from);
-    if base_cli.is_some() && base_results.is_some() {
-        return Err("--base-cli and --base-results are two ways to give the base: give one".into());
-    }
     if base_results.is_some() && (arg("--cli").is_none() || arg("--accepted-base").is_none()) {
         return Err("--base-results needs --cli (the build whose cases are compared) and --accepted-base FILE (the base's \
                     tests/kernel-cases/SLOWDOWNS_ACCEPTED, a missing file for none), so that only this change's lines accept a slowdown"

@@ -618,13 +618,16 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
     let cases_dir = root().join("tests/kernel-cases");
     let rel = |c: &Path| c.strip_prefix(&cases_dir).unwrap_or(c).to_string_lossy().replace('\\', "/");
     // Main's side of each case: its own recorded run (CI, no build), or a base build run here.
+    // With both (CI, when main's recorded run is of an older main commit), the recorded run picks
+    // the cases that differ, and each of those is graded on runs of the base build instead.
     let (base_owned, base_one): (Vec<Value>, Option<Options>) = match (&o.base_results, &o.base_cli) {
-        (Some(file), _) => {
+        (Some(file), base_cli) => {
             let text = std::fs::read_to_string(file).map_err(|e| format!("--base-results {}: {e}", file.display()))?;
             let recorded: Value = serde_json::from_str(&text).map_err(|e| format!("--base-results {}: {e}", file.display()))?;
             let of = recorded_by_case(&recorded);
             println!("speed and quality: comparing with main's recorded run ({} of {} case(s) recorded)", of.len(), list.len());
-            (list.iter().map(|c| recorded_for(&of, &rel(c)).cloned().unwrap_or(Value::Null)).collect(), None)
+            let base_one = base_cli.as_deref().map(|c| o.with_cli(c, o.out.join("base")).with_jobs(1));
+            (list.iter().map(|c| recorded_for(&of, &rel(c)).cloned().unwrap_or(Value::Null)).collect(), base_one)
         }
         (None, Some(base_cli)) => {
             let base_opts = o.with_cli(base_cli, o.out.join("base"));
@@ -640,7 +643,9 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
         }
         (None, None) => return Ok(String::new()),
     };
-    let recorded = base_one.is_none();
+    let recorded = o.base_results.is_some();
+    // Main's recorded run with a base build beside it: each difference is checked on the base build.
+    let recheck = recorded && base_one.is_some();
     // One case at a time from here: the confirming runs must not share the machine.
     let pr_one = o.with_cli(o.cli.as_deref().unwrap_or_default(), o.out.join("confirm"));
     let mut findings = Vec::new();
@@ -650,13 +655,20 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
         if needs_confirming(pr, b) && o.cli.is_some() {
             println!("speed and quality: {} looks slower, confirming", rel(case));
             for _ in 0..CONFIRM_RUNS {
-                if let Some(base_one) = &base_one {
+                if let Some(base_one) = base_one.as_ref().filter(|_| !recorded) {
                     base_runs.extend(confirming_time(&crate::kernel_cases::run_case_once(base_one, case), b));
                 }
                 pr_runs.extend(confirming_time(&crate::kernel_cases::run_case_once(&pr_one, case), pr));
             }
         }
         let mut finding = if recorded { compare_recorded(&rel(case), pr, b, &pr_runs) } else { compare(&rel(case), pr, b, &pr_runs, &base_runs) };
+        let mut b = b.clone();
+        if let Some(base_one) = base_one.as_ref().filter(|_| recheck && !(finding.fails.is_empty() && finding.warns.is_empty())) {
+            match on_base_build(base_one, &pr_one, case, &rel(case), pr, &mut pr_runs) {
+                Some((checked, base_first, runs_there)) => (finding, b, base_runs) = (checked, base_first, runs_there),
+                None => unchecked(&mut finding),
+            }
+        }
         finding.case = rel(case);
         runs.push(json!({"case": rel(case), "pr_seconds": pr_runs, "base_seconds": base_runs, "pr_work": pr["work"]["calls"], "base_work": b["work"]["calls"],
             "pr_mesh": pr["mesh"], "base_mesh": b["mesh"], "fails": finding.fails, "warns": finding.warns, "better": finding.better}));
@@ -666,9 +678,16 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
     let ran: BTreeSet<String> = list.iter().map(|c| rel(c)).collect();
     let (accepted, unknown) = this_run(accepted, &ran, |c| cases_dir.join(c).join("recipe.json").is_file());
     let what = if o.ladder { "the ladder".to_string() } else { o.area.clone().unwrap_or_else(|| "every area".into()) };
-    let mode = std::env::var("KERNEL_PERF_GATE").ok();
+    // A comparison with an older main run only shows what it finds (`older`), as a difference may
+    // be main's own; once each difference was checked on main's build of the base, it is this
+    // change's, and fails as any other (#28168: #27880 passed in report-only mode with three
+    // fillet cases 7 to 18 times slower, and main got them).
+    let mode = gate_mode(std::env::var("KERNEL_PERF_GATE").ok(), recheck);
     let blocking = blocks(mode.as_deref());
     let (mut md, mut pass) = verdict_with(&what, &findings, &accepted, list.len(), recorded, blocking);
+    if recheck {
+        md = format!("{RECHECK_NOTE}\n\n{md}");
+    }
     for c in unknown {
         pass = false;
         let fail = if blocking { "**FAIL**" } else { "Shown, not failed" };
@@ -692,6 +711,60 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
         }
     }
     verdict
+}
+
+/// The note that opens a report whose differences from main's older recorded run were each checked
+/// on main's build of the base.
+const RECHECK_NOTE: &str = "_Main's last recorded run is of an older main commit, and main has changed kernel code since, so CI also \
+     built main at the commit this change is merged onto. Every case that differs from the recorded run was run again on that \
+     build and on this change's, alternating, and is graded on those runs: what it shows is this change's own._";
+
+/// A case that differs from main's recorded run of an older commit, run again on main's build of the
+/// base (`base_one`) and on this build (`pr_one`), alternating, and compared on those runs, so that
+/// what main changed since its recorded run is on both sides. This build's runs (`pr_runs`, the
+/// first and any confirming ones) are topped up to as many as the base's. `None` when the case did
+/// not run to its end on the base build: then there is nothing to grade it against.
+fn on_base_build(
+    base_one: &Options,
+    pr_one: &Options,
+    case: &Path,
+    name: &str,
+    pr: &Value,
+    pr_runs: &mut Vec<f64>,
+) -> Option<(Finding, Value, Vec<f64>)> {
+    println!("speed and quality: {name} differs from main's older recorded run, checking it on main's build of the base");
+    let first = crate::kernel_cases::run_case_once(base_one, case);
+    if !ran(&first) {
+        return None;
+    }
+    let mut base_runs: Vec<f64> = f(&first, "seconds").into_iter().collect();
+    for _ in 0..CONFIRM_RUNS {
+        base_runs.extend(confirming_time(&crate::kernel_cases::run_case_once(base_one, case), &first));
+        if pr_runs.len() <= CONFIRM_RUNS {
+            pr_runs.extend(confirming_time(&crate::kernel_cases::run_case_once(pr_one, case), pr));
+        }
+    }
+    let mut finding = compare(name, pr, &first, pr_runs, &base_runs);
+    let note = |m: &mut String| m.push_str(", checked on main's build of the base");
+    finding.fails.iter_mut().for_each(note);
+    finding.warns.iter_mut().for_each(note);
+    Some((finding, first, base_runs))
+}
+
+/// A difference from main's older recorded run that main's build of the base could not check (the
+/// case did not run to its end there): it may be main's own, so it is shown and fails nothing.
+fn unchecked(finding: &mut Finding) {
+    let why = ", not checked: the case did not run to its end on main's build of the base, so this may be main's own";
+    let moved: Vec<String> = finding.fails.drain(..).map(|m| format!("{m}{why}")).collect();
+    finding.warns.extend(moved);
+}
+
+/// The gate's mode for a run: `KERNEL_PERF_GATE` as CI sets it, except that `older` (compared with an
+/// older main run, so shown only) no longer applies once each difference was checked on main's
+/// build of the base (`rechecked`): what is left is this change's, and fails as usual. `warn`, the
+/// rollout, stays.
+pub(crate) fn gate_mode(env: Option<String>, rechecked: bool) -> Option<String> {
+    env.filter(|m| !(rechecked && m == "older"))
 }
 
 /// Whether the gate's mode (`KERNEL_PERF_GATE`) lets a failing verdict fail the check: not in
@@ -1129,6 +1202,87 @@ echo 'RESULT'
         let (new, runs) = run(&[30.0], "new", &[dir.join("area/new-case")]);
         assert!(new.is_ok() && runs == "1", "{new:?} {runs}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The gate against main's recorded run of an older commit, with main's build of the base beside
+    /// it (#28168: #27880 passed in report-only mode with three fillet cases 7 to 18 times slower,
+    /// and main got them). A case that differs from the recorded run is run again on both builds,
+    /// alternating, and graded on those runs: slower than the base too, it fails, and says it was
+    /// checked there; as slow on the base (main's own slowdown since its recorded run), it passes. A
+    /// case that matches the recorded run runs nothing on the base build.
+    #[cfg(unix)]
+    #[test]
+    fn an_older_recorded_run_has_each_difference_checked_on_the_base_build() {
+        let dir = std::env::temp_dir().join(format!("kernel-perf-recheck-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("area/case")).unwrap();
+        let list = vec![dir.join("area/case")];
+        let recorded = dir.join("main-results.json");
+        std::fs::write(
+            &recorded,
+            json!([{"area": "area", "case": "case", "status": "pass", "seconds": 1.0,
+                    "mesh": {"triangles": 12, "open_edges": 0, "over_shared_edges": 0, "unmeshed": 0}}])
+            .to_string(),
+        )
+        .unwrap();
+        let run = |pr: &[f64], base: &[f64], tag: &str| {
+            let (pr, base) = (fake_cli(&dir, &format!("pr-{tag}"), pr, &json!({})), fake_cli(&dir, &format!("base-{tag}"), base, &json!({})));
+            let args = [
+                "--cli",
+                pr.as_str(),
+                "--base-cli",
+                base.as_str(),
+                "--base-results",
+                recorded.to_str().unwrap(),
+                "--accepted-base",
+                "/nonexistent",
+                "--jobs",
+                "1",
+            ];
+            let o = crate::kernel_cases::options(&args, "x").unwrap().with_cli(&pr, dir.join(format!("out-{tag}")));
+            let results = crate::kernel_cases::run_all(&o, &list);
+            let verdict = gate(&o, &list, &results);
+            let runs = |cli: &str| std::fs::read_to_string(format!("{cli}.runs")).unwrap_or_default().trim().to_string();
+            (verdict, runs(&pr), runs(&base))
+        };
+        // This change's slowdown: 3 s here, 1 s on the base build as in the recorded run.
+        let (slow, pr_runs, base_runs) = run(&[3.0], &[1.0], "slow");
+        let slow = slow.unwrap_err();
+        assert!(slow.contains("slower: 3.00 s vs 1.00 s (3.0×), fastest of 4 runs each, checked on main's build of the base"), "{slow}");
+        assert!(slow.starts_with(RECHECK_NOTE), "{slow}");
+        assert_eq!((pr_runs.as_str(), base_runs.as_str()), ("4", "4"));
+        // Main's own slowdown since its recorded run: as slow on the base build, so not this change's.
+        let (mains, pr_runs, base_runs) = run(&[3.0], &[3.0], "mains");
+        assert!(mains.is_ok(), "{mains:?}");
+        assert_eq!((pr_runs.as_str(), base_runs.as_str()), ("4", "4"));
+        // As the recorded run: nothing to check, the base build never runs.
+        let (same, pr_runs, base_runs) = run(&[1.0], &[1.0], "same");
+        assert!(same.is_ok(), "{same:?}");
+        assert_eq!((pr_runs.as_str(), base_runs.as_str()), ("1", ""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A difference the base build could not check (the case did not run to its end there) may be
+    /// main's own: it is shown as a warning, never failed.
+    #[test]
+    fn a_difference_the_base_build_could_not_check_fails_nothing() {
+        let mut f = Finding { case: "a/b".into(), fails: vec!["slower: 3.00 s vs 1.00 s (3.0×)".into()], ..Finding::default() };
+        unchecked(&mut f);
+        assert!(f.fails.is_empty(), "{f:?}");
+        assert_eq!(f.warns.len(), 1);
+        assert!(f.warns[0].starts_with("slower: 3.00 s vs 1.00 s (3.0×), not checked"), "{f:?}");
+    }
+
+    /// `older` shows what it finds only until each difference was checked on main's build of the
+    /// base; the rollout's `warn` and an unset mode stay as they are.
+    #[test]
+    fn checked_on_the_base_build_an_older_comparison_blocks() {
+        let older = || Some("older".to_string());
+        assert_eq!(gate_mode(older(), false), older());
+        assert_eq!(gate_mode(older(), true), None);
+        assert!(blocks(gate_mode(older(), true).as_deref()));
+        assert_eq!(gate_mode(Some("warn".into()), true).as_deref(), Some("warn"));
+        assert_eq!(gate_mode(None, true), None);
     }
 
     /// The gate end to end on the other verdicts: a worse output fails at once (no confirming runs:
@@ -1795,13 +1949,15 @@ echo 'RESULT'
     }
 
     /// `--base-results` gives main's side from its recorded run: it needs `--cli` and the base's
-    /// accepted list, as `--base-cli` does, and the two ways can't be mixed.
+    /// accepted list, as `--base-cli` does. Both together are CI's comparison with an older main run.
     #[test]
     fn the_recorded_base_needs_this_build_and_the_bases_accepted_list() {
         let opts = |a: &[&str]| crate::kernel_cases::options(a, "x");
         assert!(opts(&["--base-results", "r.json", "--accepted-base", "/none"]).unwrap_err().contains("--cli"));
         assert!(opts(&["--cli", "a", "--base-results", "r.json"]).unwrap_err().contains("--accepted-base"));
-        assert!(opts(&["--cli", "a", "--base-cli", "b", "--base-results", "r.json", "--accepted-base", "/none"]).unwrap_err().contains("give one"));
+        // Both: the recorded run picks the cases, the base build checks them (an older main run).
+        let both = opts(&["--cli", "a", "--base-cli", "b", "--base-results", "r.json", "--accepted-base", "/none"]).unwrap();
+        assert_eq!((both.base_cli.as_deref(), both.base_results.as_deref()), (Some("b"), Some(Path::new("r.json"))));
         let o = opts(&["--cli", "a", "--base-results", "r.json", "--accepted-base", "/none"]).unwrap();
         assert_eq!(o.base_results.as_deref(), Some(Path::new("r.json")));
     }

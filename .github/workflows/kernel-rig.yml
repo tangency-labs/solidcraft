@@ -316,6 +316,30 @@ jobs:
         run: |
           rm -rf "$RUNNER_TEMP/bin/base"
           echo "::warning::The speed and quality gate is left out of this run: main's recorded results could not be fetched (see the step above). The cases still run and are graded as usual."
+      # Compared with an older main run (OLDER above), a difference may be main's own: main's CLI at
+      # the base is built too, first, in this same checkout (the build directory is main's, so it is
+      # nearly up to date), and the shards run each case that differs from the recorded run again on
+      # both builds, alternating, and fail it as usual (#28168: #27880 passed in report-only mode
+      # with three fillet cases 7 to 18 times slower, and main got them). Without this build, the
+      # comparison stays report-only.
+      - name: Build main's CLI at the base, when only an older main run was recorded
+        if: steps.base_results.outcome == 'success'
+        env:
+          BASE_SHA: ${{ github.event_name == 'pull_request' && steps.merged.outputs.main_sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || inputs.batch_base }}
+        run: |
+          [ -f "$RUNNER_TEMP/bin/base/OLDER" ] || exit 0
+          here=$(git rev-parse HEAD)
+          built=''
+          if git checkout -q --detach "$BASE_SHA" && cargo build --profile profiling --locked -p solidcraft-cli; then
+            mkdir -p "$RUNNER_TEMP/bin/base/cli" && cp target/profiling/solidcraft-cli "$RUNNER_TEMP/bin/base/cli/" && built=yes
+          fi
+          git checkout -q --detach "$here"
+          [ "$(git rev-parse HEAD)" = "$here" ] || { echo "::error::Could not return to the change's commit $here after building main's CLI."; exit 1; }
+          if [ -n "$built" ]; then
+            echo "::notice::Speed and quality gate: main's CLI at $BASE_SHA was built, so each case that differs from main's older recorded run is checked on it, and fails as usual."
+          else
+            echo "::warning::Main's CLI at $BASE_SHA could not be built, so the comparison with main's older recorded run stays report-only."
+          fi
       # The profiling profile is the release profile without LTO: the same opt-level 3 code, and
       # the thin-LTO link alone took about 11 minutes and 10.8 GB (#25070). On all 1044 cases the
       # results were the same as the release build's, with 2 percent more instructions.
@@ -399,8 +423,10 @@ jobs:
             perf=()
             if [ -f "target/base/results/$area/results.json" ]; then
               perf=(--base-results "target/base/results/$area/results.json" --accepted-base target/base/SLOWDOWNS_ACCEPTED)
-              # An older main run (kernel code changed since): report only, unless already warn.
+              # An older main run (kernel code changed since): report only, unless already warn, or
+              # unless main's CLI at the base was built, which checks each difference and blocks.
               if [ -f target/base/OLDER ] && [ "${KERNEL_PERF_GATE:-}" != warn ]; then export KERNEL_PERF_GATE=older; fi
+              if [ -f target/base/OLDER ] && [ -x target/base/cli/solidcraft-cli ]; then perf+=(--base-cli target/base/cli/solidcraft-cli); fi
             fi
             if [ "$area" = ladder ]; then
               set -- --ladder --gate
