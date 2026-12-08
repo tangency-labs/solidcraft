@@ -962,8 +962,6 @@ fn faced_section(root: Vec2, toes: [Vec2; 2], walls: [Vec<Seg2>; 2], face: Fille
 /// A joint that runs closed: a round part standing square on a flat face (a stud, a rod or a
 /// tube on a plate, a pin in a hole's mouth), the two meeting all the way round its foot.
 struct Ring {
-    /// Which of the joint's two faces is the flat one (0 or 1); the other is the round one.
-    flat: usize,
     /// The flat face's normal.
     n: [f64; 3],
     /// Where the round part's axis meets the flat face's plane.
@@ -1009,7 +1007,7 @@ fn ring_joint(pair: [[f64; 3]; 2], on: [(usize, usize, [f64; 3]); 2], parts: &[(
             return None;
         }
     }
-    Some(Ring { flat, n, centre, radius, out, y, z })
+    Some(Ring { n, centre, radius, out, y, z })
 }
 
 /// A fillet made directly, where its joint is simple enough to need no blend: a prism along a
@@ -2627,7 +2625,7 @@ fn stud(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<Built
 /// at no joint picked, a spot weld on lapped sheets. `picked`: (part 0 or 1, record index, edge).
 /// None: the picks name none of these.
 pub fn joint_weld_type(parts: [&Body; 2], picked: &[(usize, usize, bool)]) -> Option<&'static str> {
-    let has = |part: usize, index: usize, edge: bool| picked.iter().any(|&p| p == (part, index, edge));
+    let has = |part: usize, index: usize, edge: bool| picked.contains(&(part, index, edge));
     let joints = find_joints(parts, DEFAULT_REACH_MM).ok()?;
     for j in joints.iter().filter(|j| j.kind == JointKind::InsideCorner) {
         let rising = j.faces[1];

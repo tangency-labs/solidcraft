@@ -117,9 +117,8 @@ fn weld_timing_on_the_playground_models() {
             ("Seam lap sheets", "seam", None, ("w", 5.0), "line"),
             ("Fusion lap sheets", "seam", Some("52"), ("w", 3.0), "line"),
         ] {
-            let picked = lap(set, 2).map(|(points, area)| {
-                weld(weld_type, &[size], vec![(group, points), ("area", area)], |w| w.process = process.map(Into::into))
-            });
+            let picked = lap(set, 2)
+                .map(|(points, area)| weld(weld_type, &[size], vec![(group, points), ("area", area)], |w| w.process = process.map(Into::into)));
             cases.push((format!("{set}: {weld_type} {process:?}"), picked));
         }
         let stake = (|| -> Option<WeldSettings> {
@@ -223,6 +222,10 @@ fn weld_timing_on_the_playground_models() {
         // each weld as the Weld panel previews it
         let mut placed: Vec<WeldSettings> = Vec::new();
         for (name, picked) in cases {
+            // only the cases whose name holds WT_ONLY, when it is set
+            if std::env::var("WT_ONLY").is_ok_and(|only| !name.contains(only.as_str())) {
+                continue;
+            }
             let Some(picked) = picked else {
                 println!("WT CASE {name}: its parts or faces were not found");
                 table.push(format!("WT | {name} | - | - | - | - | parts or faces not found |"));
@@ -247,9 +250,14 @@ fn weld_timing_on_the_playground_models() {
                 Ok((beads, _)) => format!("{} beads", beads.len()),
                 Err(why) => format!("REFUSED: {why}"),
             };
-            println!("WT CASE {name}: groove read {groove_ms:.1} ms {groove:?}, runs closed {closed_ms:.1} ms {closed}, build {build_ms:.1} ms, {outcome}");
+            println!(
+                "WT CASE {name}: groove read {groove_ms:.1} ms {groove:?}, runs closed {closed_ms:.1} ms {closed}, build {build_ms:.1} ms, {outcome}"
+            );
             println!("WT   spans {}", spans());
-            table.push(format!("WT | {name} | {:.1} | {groove_ms:.1} | {closed_ms:.1} | {build_ms:.1} | {outcome} |", groove_ms + closed_ms + build_ms));
+            table.push(format!(
+                "WT | {name} | {:.1} | {groove_ms:.1} | {closed_ms:.1} | {build_ms:.1} | {outcome} |",
+                groove_ms + closed_ms + build_ms
+            ));
             if built.is_ok_and(|(beads, _)| !beads.is_empty()) {
                 placed.push(w);
             }

@@ -409,7 +409,7 @@ const NEAREST_TURNS: usize = 8;
 
 /// Tack `i` and the gap it bridges: the ellipsoid of `length` along the path at `s` and radius `r`
 /// across it, centred midway between the two faces' nearest points in the path's section there,
-/// less the parts, kept on the inner side of each flat face's plane (through its point), and only
+/// kept on the inner side of each flat face's plane (through its point), less the parts, and only
 /// its piece in the corner. The nearest points are found by turns from the path's point: each
 /// face's nearest point to the other face's, slid along the face back into the section, until the
 /// distance between them, the gap, stops shrinking. The section holds the tack at its station: a
@@ -478,10 +478,9 @@ fn dome(joint: &TackJoint, path: &Path, i: usize, s: f64, length: f64, r: f64, t
     let axis = |v: [f64; 3], k: f64| [v[0] * k, v[1] * k, v[2] * k, 0.0];
     let place = [axis(t, length / 2.0), axis(into, r), axis(side, r), [p[0], p[1], p[2], 1.0]];
     let mut body = profiles::ball([0.0; 3], 1.0, Some(&place))?;
-    let (a, b) = (joint.faces[0].0, joint.faces[1].0);
-    for part in if std::ptr::eq(a, b) { vec![a] } else { vec![a, b] } {
-        body = solidcraft_kernel::boolean(&body, part, BoolOp::Cut)?.ok_or(TackRefusal::Buried { tack: i })?;
-    }
+    // the flat faces' planes before the parts (the same set either way): cut by one part first,
+    // the dome has a face in that part's plane, where the other part's face often lies too, and
+    // the second cut across the two took 10-25 times as long
     for ((n, foot), &(part, face)) in normals.into_iter().zip(feet).zip(&joint.faces) {
         // a curved face's tangent plane would cut the dome off where the face curves away
         if part.face_plane_normal(face)?.is_none() {
@@ -490,6 +489,10 @@ fn dome(joint: &TackJoint, path: &Path, i: usize, s: f64, length: f64, r: f64, t
         // the flat face's plane; keep the side its outward normal points to
         let plane = Plane::from_normal(foot.into(), n).ok_or(TackRefusal::Invalid("a face's plane the kernel cannot make"))?;
         body = half_space(&body, &plane, true)?.0.ok_or(TackRefusal::Buried { tack: i })?;
+    }
+    let (a, b) = (joint.faces[0].0, joint.faces[1].0);
+    for part in if std::ptr::eq(a, b) { vec![a] } else { vec![a, b] } {
+        body = solidcraft_kernel::boolean(&body, part, BoolOp::Cut)?.ok_or(TackRefusal::Buried { tack: i })?;
     }
     let lumps = body.lumps()?;
     if lumps.len() > 1 {
