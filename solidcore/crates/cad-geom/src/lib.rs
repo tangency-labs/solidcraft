@@ -10,6 +10,7 @@
 
 pub mod affine;
 pub mod constraint;
+pub mod cylinder;
 pub mod det;
 pub mod eigen;
 pub mod exact;
