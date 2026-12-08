@@ -469,6 +469,40 @@ pub(crate) fn inherited_untouched_curve_cusps(
     matches!(failing_check_local(body, &changed_faces, &changed_edges), Ok(None))
 }
 
+/// Whether `detail`, the check of a step's result, fails only curve tests the bodies the step was
+/// made from already fail (`operands`, their checks, as [`inherited`] takes them): the storage
+/// tests ([`STORAGE_TESTS`]) the operands' checks fail too, and the near-kink curve warnings (the
+/// slow first-derivative and curvature-cusp tests of `SmBSplineCurve`) no more of than the
+/// operands' checks do. Those tests measure a curve on its own (its box, its speed and its radius
+/// of curvature), never the body it sits in, so a stitch's result fails them only where the
+/// curves it sewn carried them in on: the stitch carried the faults over rather than making them.
+/// An operand whose check could not run refuses, as [`inherited`] does. Any other test, or a
+/// storage test the operands pass, is the stitch's own and refuses.
+pub(crate) fn carried_curve_faults(detail: &str, operands: &[solidcraft_smlib::Result<solidcraft_smlib::CheckReport>]) -> bool {
+    const CARRIED_CURVE_SHAPE_TESTS: &[&str] = &[
+        "SmBSplineCurve::Test #11 Bad SpeedPt",
+        "SmBSplineCurve::Test #12 Bad SpeedPt",
+        "SmBSplineCurve::Test #13 Bad CurveCusp",
+        "SmBSplineCurve::Test #14 Bad CurveCusp",
+    ];
+    let Some(names) = test_names(detail).filter(|n| !n.is_empty()) else { return false };
+    let Ok(checks) = operands.iter().map(|c| c.as_ref()).collect::<std::result::Result<Vec<_>, _>>() else { return false };
+    let had: Vec<&str> = checks.iter().filter_map(|c| test_names(&c.text)).flatten().collect();
+    let mut carried: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for n in &names {
+        if matches_named_test(n, STORAGE_TESTS) {
+            if !had.contains(n) {
+                return false;
+            }
+        } else if matches_named_test(n, CARRIED_CURVE_SHAPE_TESTS) {
+            *carried.entry(n).or_insert(0) += 1;
+        } else {
+            return false;
+        }
+    }
+    carried.iter().all(|(n, &count)| had.iter().filter(|&&h| h == *n).count() >= count)
+}
+
 /// Whether `err` is a step refusal caused solely by SMLib's check rejecting the result while
 /// every input operand passed SMLib's check (the operation itself succeeded).
 pub fn is_result_only_check_refusal(err: &KernelError) -> bool {
@@ -510,6 +544,12 @@ fn verdict(what: &str, body: Option<&Body>, check: Result<DecodedCheck>, operand
             let checks: Vec<_> =
                 operands.iter().map(|o| solidcraft_smlib::Brep::from_record(o.record(), true).and_then(|s| s.check_owned(CheckLevel::All))).collect();
             if inherited(&detail, &checks) || body.is_some_and(|b| inherited_untouched_curve_cusps(b, &detail, &checks)) {
+                return Ok(());
+            }
+            // A stitch left its check here with the bodies it sewn: curve faults their own
+            // curves carry in are the stitch's carried over, not its making
+            // ([`carried_curve_faults`]).
+            if what == "SMLib stitch" && carried_curve_faults(&detail, &checks) {
                 return Ok(());
             }
             let detail = with_fold_note(&detail, &checks);
@@ -1092,6 +1132,32 @@ mod tests {
         let single_err = refuses([check_err()].into_iter());
         assert_eq!(single_err, "SMLib's check refuses the result (the input could not be checked)");
         assert!(!is_result_only_check_refusal(&as_kernel_err(single_err)));
+    }
+
+    #[test]
+    fn carried_curve_faults_takes_only_what_the_body_sewn_already_failed() {
+        let report = |text: &str| solidcraft_smlib::CheckReport { failures: text.lines().count(), text: text.to_string() };
+        let detail = |text: &str| format!("{} failed tests:\n{text}", text.lines().count());
+        let cusp14 = "SmBSplineCurve::Test #14 Bad CurveCusp: 3D BSplineCurve Warning: Extremely small radius of curvature (radius= 1e-09) [owner SmBSplineCurve]";
+        let cusp13 = "SmBSplineCurve::Test #13 Bad CurveCusp: 2D BSplineCurve Warning: Extremely small radius of curvature (radius= 1e-09) [owner SmBSplineCurve]";
+        let slow12 = "SmBSplineCurve::Test #12 Bad SpeedPt: 3D BSplineCurve Warning: Interior 1st Deriv too slow [owner SmBSplineCurve]";
+        let spline = "SmBSplineCurve::Test #15 Bad Repeated CPts: BSplineCurve has Internal Coincident ControlPoints (tolerance= 1e-06) [owner SmBSplineCurve]";
+        let edge = "SmEdge::Test #7 Bad Edge Length: less than edge tolerance (offset=0, tolerance=1e-6) [owner SmEdge]";
+
+        // Storage tests the input fails too, and near-kink curve warnings count for count, are
+        // carried over.
+        assert!(carried_curve_faults(&detail(spline), &[Ok(report(spline))]));
+        assert!(carried_curve_faults(&detail(&format!("{cusp14}\n{spline}")), &[Ok(report(&format!("{cusp14}\n{spline}"))), Ok(report(""))]));
+        assert!(carried_curve_faults(&detail(cusp13), &[Ok(report(&format!("{cusp13}\n{cusp13}")))]));
+        assert!(carried_curve_faults(&detail(slow12), &[Ok(report(&format!("{slow12}\n{slow12}")))]));
+        // A curve warning the input does not fail, a storage test the input passes, any other
+        // test, or an input whose check could not run: all refuse.
+        assert!(!carried_curve_faults(&detail(cusp14), &[Ok(report(""))]));
+        assert!(!carried_curve_faults(&detail(spline), &[Ok(report(""))]));
+        assert!(!carried_curve_faults(&detail(slow12), &[Ok(report(""))]));
+        assert!(!carried_curve_faults(&detail(edge), &[Ok(report(edge))]));
+        assert!(!carried_curve_faults(&detail(&format!("{cusp14}\n{edge}")), &[Ok(report(&format!("{cusp14}\n{edge}")))]));
+        assert!(!carried_curve_faults(&detail(cusp14), &[Ok(report(cusp14)), Err(solidcraft_smlib::Error::Cancelled("check"))]));
     }
 
     #[test]
