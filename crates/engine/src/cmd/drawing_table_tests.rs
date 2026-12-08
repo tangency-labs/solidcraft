@@ -821,6 +821,79 @@ fn hostile_renumbers_are_refused_with_nothing_changed() {
     s.drawing("test").unwrap().validate().unwrap();
 }
 
+/// Seeded random renumbers, from a pool of hostile and good values for each parameter: none panics,
+/// not even inside the command; a refusal says why and changes nothing; a renumber that runs leaves
+/// a valid drawing with every item number from 1 to `MAX_ITEM`, and one undo puts the numbers back.
+/// The seed is fixed, so the run is the same every time, and it must reach both paths.
+#[test]
+fn fuzz_renumber_params_never_panic() {
+    let (mut s, list, _) = gapped();
+    let table = json!(ids::encode(list));
+    let long = json!("9".repeat(10_000));
+    let numbers = [
+        json!(0),
+        json!(-1),
+        json!(1),
+        json!(2),
+        json!(7),
+        json!(999_999),
+        json!(1_000_000),
+        json!(1e308),
+        json!(-1e308),
+        json!(1.5),
+        json!(0.000_000_1),
+        json!(u64::MAX),
+        json!(i64::MIN),
+        json!("1"),
+        json!(""),
+        json!("🙂"),
+        json!("１"),
+        json!(null),
+        json!(true),
+        json!([]),
+        json!({}),
+        long.clone(),
+    ];
+    let orders = [json!("item"), json!("list"), json!("ITEM"), json!(""), json!("🙂"), json!(1), json!(null), long.clone()];
+    let tables = [table.clone(), table, json!("0000000000000"), json!(""), json!(-1), json!(null), long];
+    let (mut made, mut refused) = (0, 0);
+    let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    for _ in 0..400 {
+        let mut p = serde_json::Map::new();
+        for (key, pool) in [("start", &numbers[..]), ("step", &numbers[..]), ("order", &orders[..]), ("table", &tables[..])] {
+            if next(3) > 0 {
+                p.insert(key.into(), pool[next(pool.len())].clone());
+            }
+        }
+        let p = Value::Object(p);
+        let before = s.doc.assembly.item_numbers.clone();
+        match s.execute(RENUMBER, &p) {
+            Err(e) => {
+                refused += 1;
+                assert!(!matches!(e, crate::EngineError::Internal(..)), "{p}: it panicked inside: {e}");
+                assert!(!e.to_string().trim().is_empty(), "{p}: a refusal says why");
+                assert_eq!(s.doc.assembly.item_numbers, before, "{p}: refused, nothing changed");
+            }
+            Ok(_) => {
+                made += 1;
+                s.drawing("test").unwrap().validate().unwrap_or_else(|e| panic!("{p}: {e}"));
+                let all = s.doc.assembly.item_numbers.iter().flat_map(|n| n.items.iter().map(|i| i.number)).collect::<Vec<_>>();
+                assert!(all.iter().all(|n| (1..=solidcraft_doc::bom::MAX_ITEM).contains(n)), "{p}: {all:?}");
+                s.execute("edit.undo", &json!({})).unwrap();
+                assert_eq!(s.doc.assembly.item_numbers, before, "{p}: one undo puts the numbers back");
+            }
+        }
+    }
+    println!("fuzz: {made} renumbered, {refused} refused");
+    assert!(made >= 10 && refused >= 10, "the pools reach both paths: {made} renumbered, {refused} refused");
+}
+
 /// Renumber is greyed, saying why, while the drawing has no parts list, and a call is refused with
 /// the same words and nothing changed; a parts list on a sheet turns it on again.
 #[test]
