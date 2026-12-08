@@ -8906,8 +8906,6 @@
   "ui.profiles": "Profili",
   "ui.project": "Projicēt",
   "ui.project_face_edges_sketch": "Projicēt skaldnes šķautnes jaunās skicēs",
-  "ui.project_link_tools": "Projekciju rādīšana un izvēle",
-  "ui.project_link_tools_note": "Tikai šai sesijai. Grupē projicēšanas darbības, rāda projekciju rindas un ļauj projicēt citas skices ģeometriju, pievienojot saistības vai izmērus. Izslēgts: saglabā esošās izvēlnes un izvēli.",
   "ui.project_references_construction": "Projicētās atsauces kā palīgģeometrija",
   "ui.project_references_construction_note": "Projicēt, Krustot, Iekļaut 3D ģeometriju un uz skaldnes izveidotas jaunas skices skaldnes šķautnes veido palīgģeometriju: atsauces, pret kurām zīmēt, kas netiek iekļautas profilos. Tās paliek saistītas ar modeli.",
   "ui.projection_of_new_drawings": "Jauno rasējumu projekcija",

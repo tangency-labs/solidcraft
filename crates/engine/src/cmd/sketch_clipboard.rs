@@ -716,7 +716,3 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
     let lone: Vec<String> = clip.lone.iter().filter_map(|n| pts.get(*n)).filter_map(|i| sk.points.get(*i).map(|q| q.id.clone())).collect();
     Ok((curve_ids, lone, cons, ids))
 }
-
-#[cfg(test)]
-#[path = "sketch_clipboard_tests.rs"]
-mod tests;

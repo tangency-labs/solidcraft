@@ -7,12 +7,13 @@
 #[cfg(feature = "solidcore")]
 use solidcraft_kernel_api::Curves;
 use solidcraft_kernel_api::OpKind;
+use solidcraft_kernel_api::curves::{RationalCurveRef, RimPiece};
 use solidcraft_kernel_api::record::brep::{Curve, Curve2};
 use solidcraft_kernel_api::record::projection::PlanarSpline;
 use solidcraft_kernel_api::record::{Plane, Seg2, Vec2};
 
 pub use solidcraft_kernel_api::curves::{
-    CurveAt, CurveOrder, CurveRefused, CurveSample, FitSplineSpanHits, FitSplineSpanProgress, FitSplineSpanQuery,
+    CurveAt, CurveOrder, CurveRefused, CurveSample, EllipseArc, FitSplineSpanHits, FitSplineSpanProgress, FitSplineSpanQuery, RimError,
 };
 pub use solidcraft_kernel_api::record::curve_query::{
     Crossing, CubicPiece, CubicStanding, CurvePoint, CurveRayPoint, FitSplineBounds, PlanarBsplineClosest, PlanePart, PlaneSection,
@@ -28,6 +29,41 @@ use solidcraft_kernel_solidcore::backend::Solidcore;
 pub fn fit_spline_span_hits(query: FitSplineSpanQuery<'_>) -> Result<Option<Box<dyn FitSplineSpanHits>>, CurveRefused> {
     match which(OpKind::Curves) {
         Which::Solidcore => Solidcore.fit_spline_span_hits(query),
+    }
+}
+
+/// A certified upper bound on the gap between two complete fitted rims, each its pieces in order:
+/// a rational restriction and the interval of the rim it covers. Each flag reverses the
+/// corresponding rim. `None` means the tolerance could not be certified.
+pub fn rational_rim_gap(
+    first: &mut dyn ExactSizeIterator<Item = RimPiece<'_>>,
+    second: &mut dyn ExactSizeIterator<Item = RimPiece<'_>>,
+    reversed: [bool; 2],
+    tolerance: f64,
+    work: &mut usize,
+) -> Result<Option<f64>, RimError> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.rational_rim_gap(first, second, reversed, tolerance, work),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(RimError::Invalid(NO_KERNEL.into())),
+    }
+}
+
+/// Certify the fitted rim against a native unit-domain B-spline, accounting for rounding
+/// while inserting knots. Debits the caller's remaining work allowance.
+pub fn rational_rim_to_native_gap(
+    fitted: &mut dyn ExactSizeIterator<Item = RimPiece<'_>>,
+    native: RationalCurveRef<'_>,
+    reversed: [bool; 2],
+    tolerance: f64,
+    work: &mut usize,
+) -> Result<Option<f64>, RimError> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.rational_rim_to_native_gap(fitted, native, reversed, tolerance, work),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(RimError::Invalid(NO_KERNEL.into())),
     }
 }
 
@@ -88,6 +124,17 @@ pub fn join_curves(a: &Curve, b: &Curve, tolerance: f64) -> Result<Curve, CurveR
         Which::Solidcore => Solidcore.join_curves(a, b, tolerance),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
+    }
+}
+
+/// The elliptical arc a rational quadratic conic runs on, or `None`
+/// ([`Curves::conic_ellipse_arc`]).
+pub fn conic_ellipse_arc(a: Vec2, apex: Vec2, b: Vec2, w: f64) -> Option<EllipseArc> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.conic_ellipse_arc(a, apex, b, w),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
     }
 }
 

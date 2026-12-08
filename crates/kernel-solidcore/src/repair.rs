@@ -1776,4 +1776,104 @@ mod tests {
         assert!(rep_3d.closed && rep_3d.modelling);
         assert_eq!(crate::validation::failing_check(&healed_3d).unwrap(), None);
     }
+
+    #[test]
+    fn repairs_off_vertex_curve_endpoints_near_other_topology_and_stale_trims() {
+        // 1. Notched block with a 0.004 mm slot so vertex tolerance growth reaches the far wall,
+        // forcing curve-endpoint snapping and UV trim rebuilds.
+        let base = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let slot = box_solid(Vec3::new(5.0, 2.0, -1.0), Vec3::new(5.004, 11.0, 11.0)).unwrap();
+        let u = crate::boolean(&base, &slot, crate::BoolOp::Cut).unwrap().unwrap();
+        let expected_vol = measure(&u).unwrap().volume;
+
+        let mut rec = u.record().clone();
+        let v_idx = rec
+            .vertices
+            .iter()
+            .position(|v| (v.point[0] - 5.0).abs() < 1e-9 && (v.point[1] - 10.0).abs() < 1e-9 && (v.point[2] - 10.0).abs() < 1e-9)
+            .expect("slot corner vertex") as u32;
+        let mut pulled = 0;
+        for e in &mut rec.edges {
+            if let solidcore_record::brep::Curve::Line { start, end } = &mut e.curve {
+                let touches_v = e.vertices[0] == v_idx || e.vertices[1] == v_idx;
+                if !touches_v {
+                    continue;
+                }
+                let other_pt = if e.vertices[0] == v_idx { *end } else { *start };
+                let is_vertical = (other_pt[0] - 5.0).abs() < 1e-9 && (other_pt[1] - 10.0).abs() < 1e-9;
+                let is_slot_top = (other_pt[0] - 5.0).abs() < 1e-9 && (other_pt[2] - 10.0).abs() < 1e-9;
+                if is_vertical {
+                    if e.vertices[0] == v_idx {
+                        start[2] -= 0.02;
+                    } else {
+                        end[2] -= 0.02;
+                    }
+                    pulled += 1;
+                } else if is_slot_top {
+                    if e.vertices[0] == v_idx {
+                        start[1] -= 0.02;
+                    } else {
+                        end[1] -= 0.02;
+                    }
+                    pulled += 1;
+                }
+            }
+        }
+        assert_eq!(pulled, 2);
+
+        let bad = Body::from_record(rec).unwrap();
+        assert!(crate::validation::failing_check(&bad).unwrap().is_some(), "expected failures before repair");
+
+        let (repaired, report) = repair(&bad, &RepairOptions { gap: 0.2, patch_holes: false, heal_first: true }).unwrap();
+        let gap_rep = report.gap_repaired.as_ref().expect("gap_repaired report populated");
+        assert!(gap_rep.snapped_edges >= 2, "{gap_rep:?}");
+        assert_eq!(gap_rep.failed[1], 0, "{gap_rep:?}");
+        assert!(report.closed && report.modelling, "{report:?}");
+        assert!(crate::validation::failing_check(&repaired).unwrap().is_none(), "expected 0 SMLib failures after repair");
+        assert!((measure(&repaired).unwrap().volume - expected_vol).abs() < 1e-3);
+
+        // 2. Cylinder with a stale UV trim endpoint failing SmTrimmingTools::Test #0/#1 while 3D edges meet.
+        let cyl = crate::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
+        let cyl_vol = measure(&cyl).unwrap().volume;
+        let mut stale_rec = cyl.record().clone();
+        let wall_face =
+            stale_rec.faces.iter_mut().find(|f| !matches!(f.surface, solidcore_record::brep::Surface::Plane { .. })).expect("cylindrical wall face");
+        if let solidcore_record::brep::Loop::Edges { edges } = &mut wall_face.loops[0] {
+            if let solidcore_record::brep::Curve2::Spline { points, .. } = &mut edges[0].pcurve {
+                points[0][0] += 0.25;
+            } else {
+                panic!("expected spline pcurve");
+            }
+        } else {
+            panic!("expected edge loop");
+        }
+        let stale = Body::from_record(stale_rec).unwrap();
+        assert!(crate::validation::failing_check(&stale).unwrap().is_some(), "expected trimming failure before repair");
+        let (repaired2, report2) = repair(&stale, &RepairOptions { gap: 0.2, patch_holes: false, heal_first: true }).unwrap();
+        let gap_rep2 = report2.gap_repaired.as_ref().expect("gap_repaired report populated");
+        assert!(gap_rep2.rebuilt_trims >= 1, "{gap_rep2:?}");
+        assert!(report2.closed && report2.modelling, "{report2:?}");
+        assert!(crate::validation::failing_check(&repaired2).unwrap().is_none(), "expected 0 SMLib failures after trim rebuild");
+        assert!((measure(&repaired2).unwrap().volume - cyl_vol).abs() < 1e-2);
+    }
+
+    #[test]
+    fn repair_populates_refused_for_unrepairable_endpoint_and_trim_gap() {
+        let good = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let mut record = good.record().clone();
+        if let solidcore_record::brep::Curve::Line { start, .. } = &mut record.edges[0].curve {
+            start[0] += 0.35;
+        } else {
+            panic!("expected box line edge");
+        }
+        let bad = Body::from_record(record).unwrap();
+        let err = repair(&bad, &RepairOptions { gap: 0.1, patch_holes: false, heal_first: true }).unwrap_err();
+        match err {
+            KernelError::Repair(RepairRefusal::GapRepairRefused { check, refused }) => {
+                assert!(check.failures > 0);
+                assert!(!refused.is_empty(), "expected non-empty refused reasons");
+            }
+            other => panic!("expected GapRepairRefused, got {other:?}"),
+        }
+    }
 }
