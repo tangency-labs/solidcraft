@@ -5113,21 +5113,27 @@ fn a_later_end_fits_to_an_earlier_member_turned_by_a_rotate_step() {
 }
 
 /// A beam fitted to the channel rail, turned half round (web towards the beam, y −7…0) or not (open side towards it,
-/// web at y −90…−83), with its line ending flush with the rail's far side (y −90), 10 mm past it or 10 mm short of it:
-/// nothing of it is built past its line's end but into the face it is fitted to. Flush or short, the end lies in the
-/// rail and is fitted to it, one body: on the turned web's back (y 0), or into the open side to the web (y −83, 3 mm
-/// past a line ending 10 mm short: an open section's fitted end is built on to the face it meets). 10 mm past, the rail
-/// crosses the beam short of its end: the beam keeps its stub past the rail's far side as a piece of its own, down to
-/// its line's end and no further (it used to be built on some 219 mm past it).
+/// web at y −90…−83), with its line ending flush with the rail's far side (y −90), within the frame's tolerance
+/// (`CORNER_TOL`, 1 µm) past it, 10 mm short of it or 10 mm past it: nothing of it is built past its line's end but into
+/// the face it is fitted to.
+/// - Flush, within tolerance or short, the end lies in the rail and is fitted to it, one body: on the turned web's back
+///   (y 0), or into the open side to the web (y −83, 3 mm past a line ending 10 mm short: an open section's fitted end
+///   is built on to the face it meets).
+/// - 10 mm past, the rail crosses the beam short of its end (#4003's crossing rule): the beam is cut where it meets the
+///   rail and keeps what lies beyond as a piece of its own, down to its line's end and no further (it used to be built
+///   on some 219 mm past it). Unturned, that is the 10 mm stub past the web, y −100…−90. Turned, it is everything from
+///   the web down, y −100…−7: the 83 mm in the channel's open side and the 10 mm past it.
 #[test]
-fn a_fitted_beam_never_runs_past_its_line_end_near_a_turned_rail() {
-    for (turned, end, from, one) in [
-        (true, -90.0, 0.0, true),
-        (true, -80.0, 0.0, true),
-        (true, -100.0, 0.0, false),
-        (false, -90.0, -83.0, true),
-        (false, -80.0, -83.0, true),
-        (false, -100.0, -83.0, false),
+fn a_fitted_beam_never_runs_past_its_line_end_or_the_face_it_meets() {
+    for (turned, end, from, stub) in [
+        (true, -90.0, 0.0, None),
+        (true, -90.0005, 0.0, None),
+        (true, -80.0, 0.0, None),
+        (true, -100.0, 0.0, Some(-7.0)),
+        (false, -90.0, -83.0, None),
+        (false, -90.0005, -83.0, None),
+        (false, -80.0, -83.0, None),
+        (false, -100.0, -83.0, Some(-90.0)),
     ] {
         // As far as any of it may run: its line's end, or the web it is fitted into.
         let lowest = f64::min(end, from);
@@ -5142,10 +5148,13 @@ fn a_fitted_beam_never_runs_past_its_line_end_near_a_turned_rail() {
         assert!(bs.iter().all(|b| b.2[1] >= lowest - 1e-6), "nothing past y = {lowest}; {case}");
         let b = bs.iter().find(|b| b.0 == "B").unwrap_or_else(|| panic!("{case}"));
         assert!((b.2[1] - from).abs() < 1e-6 && (b.3[1] - 400.0).abs() < 1e-6, "B runs y {from}…400; {case}");
-        if one {
-            assert_eq!(bs.len(), 1, "{case}");
-        } else {
-            assert!(bs.len() == 2 && bs.iter().any(|p| p.0 != "B" && (p.2[1] - end).abs() < 1e-6), "the stub past the rail; {case}");
+        match stub {
+            None => assert_eq!(bs.len(), 1, "{case}"),
+            Some(top) => {
+                let piece = bs.iter().find(|p| p.0 != "B");
+                let pinned = piece.is_some_and(|p| (p.2[1] - end).abs() < 1e-6 && (p.3[1] - top).abs() < 1e-6);
+                assert!(bs.len() == 2 && pinned, "the piece past the rail runs y {end}…{top}; {case}");
+            }
         }
     }
 }
@@ -5243,6 +5252,27 @@ fn a_butt_meets_a_member_turned_by_its_own_turn() {
     reopened.refresh();
     let short = measured(&mut reopened, "Short");
     assert!((short.2[1] - 100.0).abs() < 1e-6 && (short.3[1] - 400.0).abs() < 1e-6, "{short:?}");
+}
+
+/// A design file whose Frame Member turns an arc (which the command refuses) fails that feature, saying why.
+#[test]
+fn a_design_file_turning_an_arc_member_fails_it() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Bend"}));
+    let arc = run(&mut s, "sketch.arc.three_point", json!({"start": [0, 0], "end": [100, 0], "through": [50, 30]}));
+    let arc = arc["created"]["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "frame.member", json!({"sketch": "Bend", "lines": [arc.clone()], "profile": square_tube()}));
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let features = saved["features"].as_array_mut().unwrap();
+    let frame = features.iter_mut().find(|f| f["type"] == "frame_member").unwrap();
+    let mut turns = serde_json::Map::new();
+    turns.insert(arc, json!(90.0));
+    frame["turns"] = Value::Object(turns);
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    let fid = reopened.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::FrameMember { .. })).unwrap().id;
+    let failing = reopened.model.result(fid).and_then(|r| r.error.clone()).unwrap_or_default();
+    assert!(failing.contains("not supported yet: rotation on curved frame members"), "{failing}");
 }
 
 #[test]

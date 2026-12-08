@@ -631,6 +631,29 @@ fn a_pairs_own_turn_survives_edit_feature() {
     assert_eq!(turns(&app), [("pair1".to_string(), 90.0)].into());
 }
 
+/// A continuous member's own turn (`$path`, from a script: its rows show no box) goes back through Edit Feature.
+#[test]
+fn a_continuous_members_own_turn_survives_edit_feature() {
+    let mut app = app_with(&[
+        ("sketch.create", json!({"plane": "XY", "name": "Run"})),
+        ("sketch.line", json!({"points": [[0, 0], [600, 0]], "ids": ["run"]})),
+        ("sketch.finish", json!({})),
+    ]);
+    let tube = json!({"kind": "rect_tube", "width": 40, "height": 20, "wall": 3});
+    app.run("frame.member", json!({"sketch": "Run", "lines": ["run"], "continuous": true, "profile": tube, "turns": {"$path": 90}})).unwrap();
+    let f = app.session.doc.features.last().unwrap().id;
+    let turns = |app: &SolveApp| match &app.session.doc.feature(f).unwrap().kind {
+        FeatureKind::FrameMember { turns, .. } => turns.clone(),
+        _ => panic!(),
+    };
+    assert_eq!(turns(&app), [("$path".to_string(), 90.0)].into());
+    let e = edit_dialog(&app, f, None).unwrap();
+    let c = apply_commands(&app, &e).unwrap();
+    assert_eq!(c[0].1["params"]["turns"], json!({"$path": 90.0}), "{}", c[0].1);
+    run_all(&mut app, c);
+    assert_eq!(turns(&app), [("$path".to_string(), 90.0)].into());
+}
+
 /// An arc's row of the Path list has no turn: `frame.member` turns only straight members.
 #[test]
 fn an_arcs_path_row_has_no_turn() {

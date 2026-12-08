@@ -687,7 +687,7 @@ feature, so it lasts through save, undo and edits.
 - The turn is applied before corners, crossings and fits, so members that butt, mitre or are
   fitted against the turned member meet its real faces; Trim/Extend, Fit Ends to Earlier Frames and
   the Endplate Connector see it turned. A Rotate step's turn adds to it.
-- Straight members only, as for Rotate Member: a turn on an arc, or on a continuous member with curves,
+- Straight members only, as for Rotate Member: a turn on an arc, or on a continuous member other than one straight line,
   is refused (not supported yet), and the dialog shows no box on arc rows or a continuous member's rows.
 
 ```json

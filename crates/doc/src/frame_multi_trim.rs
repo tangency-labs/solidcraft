@@ -484,7 +484,10 @@ fn crosses_short(member: &kernel::Body, tool: &kernel::Body, end: &Plane, middle
             }
         };
         let [lo, hi] = kernel::levels_along(&before, end)?;
-        if lo < tool_lo - 1e-6 || hi > tool_hi + 1e-6 {
+        // Within the frame's tolerance of the span is within it: an end a hair past the far side (a line drawn to it
+        // that lands a fraction of a micron off) is fitted as the end flush with it is, not cut off as a crossing.
+        let tol = crate::frame_corners::CORNER_TOL;
+        if lo < tool_lo - tol || hi > tool_hi + tol {
             return Ok(true);
         }
     }

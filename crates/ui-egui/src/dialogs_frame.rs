@@ -1818,9 +1818,9 @@ fn flat_commands(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<St
     {
         p["up"] = json!(up);
     }
-    // Each picked line's and kept pair's own turn (a pair's from the feature or a script: its row shows none); a member
-    // no longer in the path sends none.
-    let member = |k: &String| lines.contains(k) || pair_ends.iter().any(|(id, _)| id == k);
+    // Each picked line's and kept pair's own turn, and a continuous member's (`$path`); a pair's or a continuous
+    // member's comes from the feature or a script, as its rows show none. A member no longer in the path sends none.
+    let member = |k: &String| lines.contains(k) || pair_ends.iter().any(|(id, _)| id == k) || (m.continuous && k == "$path");
     let turns: Map<String, Value> =
         m.turns.iter().filter(|(k, d)| member(k) && d.rem_euclid(360.0) != 0.0).map(|(k, d)| (k.clone(), json!(d))).collect();
     if !turns.is_empty() {

@@ -71,9 +71,13 @@ pub(super) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
     let Layout { paths, regions, description, at, turn, turns, centre } = layout(doc, vals, f, st)?;
     let ids = path_keys(&paths, *continuous);
     // A member's own turn is on straight stock only, as a Rotate step is (a design file may say otherwise).
+    let straight = |path: &[Piece]| -> Result<bool> {
+        let [piece] = path else { return Ok(false) };
+        let length = solidcraft_feature_frames::frames_route::stock_line_length(&piece.geometry).map_err(|e| path_error(path, e))?;
+        Ok(length.is_some())
+    };
     for (id, path) in ids.iter().zip(&paths) {
-        let straight = |path: &[Piece]| matches!(path, [piece] if solidcraft_feature_frames::frames_route::stock_line_length(&piece.geometry).ok().flatten().is_some());
-        if own_turns.contains_key(id) && !straight(path) {
+        if own_turns.contains_key(id) && !straight(path)? {
             return Err(DocError::Invalid(format!("not supported yet: rotation on curved frame members (`{id}`)")));
         }
     }

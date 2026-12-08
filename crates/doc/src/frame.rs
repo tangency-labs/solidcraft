@@ -360,8 +360,8 @@ impl crate::walk::Walk for ProfileSpec {
 
 pub use crate::eval::frame_member::{
     LaterPieces, SectionView, corner_at_point, corner_point, default_order, default_orders, group_member_names, is_crossing, is_member_line,
-    is_member_wire, located_point, member_line_ids, member_names, member_of_body, member_parts, member_segments, member_turns, members_cross,
-    members_of_bodies, overlap_parent, section_view,
+    is_member_wire, is_straight_curve, located_point, member_line_ids, member_names, member_of_body, member_parts, member_segments, member_turns,
+    members_cross, members_of_bodies, overlap_parent, section_view,
 };
 pub use crate::frame_corners::{CornerOverride, CornerType, MAX_GAP, MemberRef, checked_gap, read_coped};
 pub use crate::frame_plate::{PlateHoles, PlateMember, PlateShape, plate_member, plate_region};
@@ -1151,17 +1151,6 @@ pub struct MemberGroup {
     /// profile's description or the profile sketch's name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_name: Option<String>,
-}
-
-/// Whether the curve or 3D wire `id` of `sketch` is straight: a line, or a wire through two points without an arc.
-/// Only straight members take a turn of their own (as Rotate Member turns only straight stock).
-pub fn is_straight_curve(sketch: &solidcraft_sketch::Sketch, id: &str) -> bool {
-    match sketch.wire_index(id).and_then(|i| sketch.wires.get(i)) {
-        Some(w) => w.fit.len() == 2 && w.arc.is_none(),
-        None => {
-            sketch.curve_index(id).and_then(|i| sketch.curves.get(i)).is_some_and(|c| matches!(c.kind, solidcraft_sketch::CurveKind::Line { .. }))
-        }
-    }
 }
 
 /// The groups of a frame member feature, in the order their members are made: its `groups`, or,

@@ -1046,8 +1046,8 @@ pub fn list_row_turned(ui: &mut Ui, key: &str, text: &str, ink: egui::Color32, t
 }
 
 /// A button showing a clockwise quarter-turn arrow (↻), painted: no icon master stands for turning an item a quarter
-/// turn (the `spin` master is View's Continuous Orbit). Tokens: `hover, control_radius, form_icon_inset, form_ink,
-/// form_dim`.
+/// turn (the `spin` master is View's Continuous Orbit). Tokens: `hover, control_radius, form_icon_inset, space_2,
+/// form_ink, form_dim`.
 fn quarter_turn_button_at(ui: &mut Ui, rect: egui::Rect, label: &str) -> Response {
     let t = Tokens::get();
     let response = ui.interact(rect, ui.scope_id().with("quarter_turn"), egui::Sense::click());
@@ -1061,7 +1061,7 @@ fn quarter_turn_button_at(ui: &mut Ui, rect: egui::Rect, label: &str) -> Respons
     let (from, to) = (-50f32.to_radians(), 245f32.to_radians());
     let at = |a: f32| c + egui::vec2(a.cos(), a.sin()) * r;
     let points: Vec<egui::Pos2> = (0..=24).map(|k| at(from + (to - from) * k as f32 / 24.0)).collect();
-    ui.painter().add(egui::Shape::line(points, egui::Stroke::new((r * 0.2).max(1.2), ink)));
+    ui.painter().add(egui::Shape::line(points, egui::Stroke::new(t.space_2, ink)));
     let (end, along, out) = (at(to), egui::vec2(-to.sin(), to.cos()), egui::vec2(to.cos(), to.sin()));
     let head = r * 0.45;
     ui.painter().add(egui::Shape::convex_polygon(vec![end + along * head, end + out * head * 0.6, end - out * head * 0.6], ink, egui::Stroke::NONE));
