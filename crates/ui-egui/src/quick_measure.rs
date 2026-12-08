@@ -100,21 +100,22 @@ fn measurable(sel: &Sel) -> bool {
 
 /// Each frame: start measuring a selection that changed, take a measurement that is in.
 pub(crate) fn poll(app: &mut SolveApp, ctx: &egui::Context) {
-    // Two gear bodies of one Gears feature: the ratio between them (`gear.ratio`).
-    let gears = crate::dialogs_gears::ratio_bodies(&app.session, &app.session.selection).is_some();
-    let selection: Vec<Sel> = app.session.selection.iter().filter(|s| gears || measurable(s)).cloned().collect();
-    if !wanted(app) || selection.is_empty() || selection.len() != app.session.selection.len() {
+    if !wanted(app) || app.session.selection.is_empty() {
         app.quick_measure = QuickMeasure::default();
         return;
     }
     let key = Key {
-        selection,
+        selection: app.session.selection.clone(),
         document_id: app.session.document_id.clone(),
         doc: std::sync::Arc::as_ptr(&app.session.doc) as usize,
         model_revision: app.session.model_revision(),
     };
     if app.quick_measure.key.as_ref() != Some(&key) {
-        app.quick_measure = QuickMeasure { job: start(app, &key.selection), key: Some(key), ..QuickMeasure::default() };
+        // Two gear bodies of one Gears feature measure too: the ratio between them (`gear.ratio`).
+        // Their membership is resolved only here, when the selection or the design changed.
+        let measured = key.selection.iter().all(measurable) || crate::dialogs_gears::ratio_bodies(&app.session, &key.selection).is_some();
+        let job = if measured { start(app, &key.selection) } else { None };
+        app.quick_measure = QuickMeasure { job, key: Some(key), ..QuickMeasure::default() };
     }
     if let Some(job) = &app.quick_measure.job {
         match job.try_recv() {
@@ -130,10 +131,12 @@ pub(crate) fn poll(app: &mut SolveApp, ctx: &egui::Context) {
 
 /// Measure `selection` on a copy of the session, off the window thread.
 fn start(app: &SolveApp, selection: &[Sel]) -> Option<std::sync::mpsc::Receiver<Option<Value>>> {
-    let mut session = app.session.scratch();
+    let session = app.session.scratch();
     let selection = selection.to_vec();
     let (tx, rx) = std::sync::mpsc::channel();
+    // The closure owns the copy (`FnOnce`), so it can be spawned or, on the web, called in place.
     let measure = move || {
+        let mut session = session;
         let _ = tx.send(measure(&mut session, &selection));
     };
     #[cfg(not(target_arch = "wasm32"))]
