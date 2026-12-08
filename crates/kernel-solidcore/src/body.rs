@@ -4800,6 +4800,74 @@ impl Body {
         if let Some(m) = &self.mesh {
             return if m.closed { Vec::new() } else { vec!["the mesh is not closed".into()] };
         }
+        let mut out = self.closure_faults();
+        out.extend(self.volume_fault());
+        out
+    }
+
+    /// [`Body::validity`], its volume's sign told by which way the shell faces where that can be
+    /// told without integrating the volume (half a second and more for a G2-cornered fillet,
+    /// which needs only the sign).
+    ///
+    /// The same verdict: a body whose shells close, all in one face shell whose every edge its
+    /// faces use once each way round as they face out ([`Body::shell_faces_out_consistently`]),
+    /// bounds the volume its faces enclose, which counts positive exactly when they face out of
+    /// it; that one ray from outside the body's box meeting a face (not an edge or a vertex,
+    /// not grazing it) meets it against the way it faces tells ([`Body::faces_out_by_ray`]). Any
+    /// other answer, or a fault already found, is [`Body::validity`]'s volume, integrated.
+    pub(crate) fn validity_facing_out(&self) -> Vec<String> {
+        if let Some(own) = self.own() {
+            return own.validity_facing_out();
+        }
+        if self.mesh.is_some() || self.held_body().is_some() {
+            return self.validity();
+        }
+        let mut out = self.closure_faults();
+        if out.is_empty() && self.shell_faces_out_consistently() && self.faces_out_by_ray() {
+            return out;
+        }
+        out.extend(self.volume_fault());
+        out
+    }
+
+    /// Whether the record has one face shell and each of its edges is used by its faces exactly
+    /// twice, once each way round as the faces face in the shell (a loop runs about its face's
+    /// natural normal, so a face used against its natural normal runs its loops the other way).
+    /// A closed shell oriented so faces out everywhere or nowhere.
+    fn shell_faces_out_consistently(&self) -> bool {
+        let rec = &self.record;
+        let shells: Vec<&Vec<brep::OrientedFace>> =
+            rec.shells.iter().filter_map(|s| if let Shell::Faces { faces, .. } = s { Some(faces) } else { None }).collect();
+        let [faces] = shells.as_slice() else { return false };
+        let mut ways = vec![[0u32; 2]; rec.edges.len()];
+        for of in faces.iter() {
+            let Some(face) = rec.faces.get(of.face as usize) else { return false };
+            for l in &face.loops {
+                let Loop::Edges { edges } = l else { continue };
+                for oe in edges {
+                    let Some(w) = ways.get_mut(oe.edge as usize) else { return false };
+                    if let Some(slot) = w.get_mut(usize::from(oe.forward == of.forward)) {
+                        *slot += 1;
+                    }
+                }
+            }
+        }
+        ways.iter().all(|w| *w == [1, 1] || *w == [0, 0]) && ways.contains(&[1, 1])
+    }
+
+    /// Whether the faces of a closed, consistently oriented shell
+    /// ([`Body::shell_faces_out_consistently`]) face out of what they enclose, told by a ray
+    /// from outside the body's loose box ([`solidcore_ops::Body::faces_out_by_ray`]): the
+    /// exact box would first build the body's SMLib form, most of this check's time. `false`
+    /// where no ray tells, or the kernel refuses.
+    fn faces_out_by_ray(&self) -> bool {
+        let Some(form) = self.ops_body() else { return false };
+        let (ops, order) = &*form;
+        matches!(ops.faces_out_by_ray(order), Ok(Some(true)))
+    }
+
+    /// [`Body::validity`]'s faults of closure: shells that aren't closed, faces that don't mesh.
+    fn closure_faults(&self) -> Vec<String> {
         let mut out = Vec::new();
         for (i, shell) in self.record.shells.iter().enumerate() {
             if let Shell::Faces { .. } = shell
@@ -4812,12 +4880,16 @@ impl Body {
         if missing > 0 {
             out.push(format!("{missing} face(s) don't mesh"));
         }
-        match self.validated_volume() {
-            Ok(volume) if volume.is_finite() && volume > 0.0 => {}
-            Ok(volume) => out.push(format!("volume {volume}")),
-            Err(e) => out.push(format!("no measure: {e}")),
-        }
         out
+    }
+
+    /// [`Body::validity`]'s fault of volume: one that is not positive, or not measured.
+    fn volume_fault(&self) -> Option<String> {
+        match self.validated_volume() {
+            Ok(volume) if volume.is_finite() && volume > 0.0 => None,
+            Ok(volume) => Some(format!("volume {volume}")),
+            Err(e) => Some(format!("no measure: {e}")),
+        }
     }
 
     /// Face shells (a mesh body is one), from its topology ([`Body::topology`]): no record read
