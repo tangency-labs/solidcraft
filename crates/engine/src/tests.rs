@@ -205,7 +205,13 @@ mod weld_tests {
         let stl = |s: &mut Session, name: &str| {
             let path = dir.0.join(name);
             s.execute("file.export_stl", &json!({"path": path.to_string_lossy(), "ascii": true})).unwrap();
-            std::fs::read_to_string(&path).unwrap()
+            // the facets, without the `solid`/`endsolid` lines that carry the file's name
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .lines()
+                .filter(|l| !l.starts_with("solid") && !l.starts_with("endsolid"))
+                .collect::<Vec<_>>()
+                .join("\n")
         };
         let parts_stl = stl(&mut s, "parts.stl");
         let picks = json!({"line":[{"face":[50,30,10],"body":"Base","index":0},{"face":[50,45,40],"body":"Stem","index":3}]});
