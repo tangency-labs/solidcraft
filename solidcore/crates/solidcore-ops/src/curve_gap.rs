@@ -98,7 +98,8 @@ impl GapCurve {
 /// kernel's constructor of a record face's surface may take it for
 /// ([`solidcore::surface::face_surface::face_surface`]: a rational spline that is an extruded
 /// circle is made its cylinder, holding the spline as its form). The record's face is the
-/// spline the file wrote, and the reader's gaps are the spline's; the cylinder evaluates an angle
+/// spline the file wrote, the form the cylinder holds, and the reader's gaps are the spline's,
+/// as the sampled gaps it falls back to are; the cylinder evaluates an angle
 /// just short of its seam on the seam, up to about 1.05e-7 mm off its form at the default zone
 /// tolerance (`query::curve_surface_gap::cone_residual`), which every bound on it carries and
 /// no bisection closes below (#17740). A plane is made by that constructor, which scales its

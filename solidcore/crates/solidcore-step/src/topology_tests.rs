@@ -6844,15 +6844,16 @@ fn an_edge_tolerance_raised_over_its_pcurve_gap_passes_the_record_check() {
 }
 
 /// solidcore#3388: a gap past a third of [`MAX_TOLERANCE`](crate::assembly::MAX_TOLERANCE), which
-/// the full margin would take past it, still reads, with the margin it had: the same patch with
-/// its kernel-made pcurves 0.04 along u, about 0.4 mm off.
+/// the full margin would take past it, still reads: the same patch with its kernel-made pcurves
+/// 0.04 along u, at least 0.4 mm off (dS/du = (10, 0, v)). #17740: the kernel proves the gap, so
+/// the tolerance is twice its bound, at least 0.8 mm, not the 1.5 times a measured gap had.
 #[test]
 fn an_edge_gap_the_full_margin_would_refuse_still_reads() {
     let (s, made) = shifted_trims_patch(0.04);
     let s = s.unwrap();
     assert_eq!(made, 5, "the kernel makes every pcurve");
     for e in &s.brep.edges {
-        assert!(e.tolerance > 0.39 * 1.5 && e.tolerance <= 1.0, "1.5 times the gap: {}", e.tolerance);
+        assert!(e.tolerance >= 0.8 && e.tolerance <= 1.0, "twice the proved gap: {}", e.tolerance);
     }
 }
 
@@ -7307,7 +7308,8 @@ fn a_patch_that_does_not_qualify_is_read_as_before() {
     assert!(!read_solids(&far).failures.is_empty(), "no kernel, no pcurves");
 
     // A rational patch, as a polynomial one (the same surface) 20 micrometres off the edges: no
-    // closed form takes the line at the file's tolerance, and nothing proves it.
+    // closed form takes the line at the file's tolerance, so the kernel makes the pcurves, and
+    // the raise proves their gap (#17740).
     let rational = block_under_a_patch([2e-5; 4], [false; 4], true);
     let kernel = OnPatch(Default::default());
     let r = read_solids_with(&rational, &kernel);

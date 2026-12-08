@@ -1908,6 +1908,18 @@ fn same_parameter_gap_bounds_a_record_pcurve_on_its_face() {
     assert!(GapFace::new(&plane, [[0.0, 0.0], [0.0, 1.0]])
         .unwrap()
         .is_none());
+    // A cancelled call stops: the face is not made, and no bound is proved.
+    let token = solidcore_ops::cancel::CancelToken::new();
+    token.cancel();
+    assert_eq!(
+        solidcore_ops::cancel::within(&token, || GapFace::new(&plane, [[-1.0, 3.0], [-1.0, 3.0]]))
+            .err(),
+        Some(Error::Cancelled)
+    );
+    assert_eq!(
+        solidcore_ops::cancel::within(&token, || gap(&pcurve([1.1, 1.0]), f64::INFINITY)),
+        Err(Error::Cancelled)
+    );
 
     // The same plane, line and pcurves 1e4 mm from the origin: the bound of the exact pcurve
     // stays far below a tolerance, and the moved one's is its gap.
@@ -1944,7 +1956,8 @@ fn same_parameter_gap_bounds_a_record_pcurve_on_its_face() {
 /// parameters is rounding only. The kernel takes such a surface for its cylinder, whose evaluation
 /// snaps an angle just short of the seam onto it (up to about 1.05e-7 mm off the spline at the
 /// default zone tolerance), but the record's face is the spline the file wrote, and the bound is
-/// the spline's: far below half a 1e-7 mm tolerance, so an exact rim keeps the file's tolerance.
+/// the spline's: within the 5e-8 mm it is asked for, half a 1e-7 mm tolerance, so an exact rim
+/// keeps the file's tolerance.
 #[test]
 fn same_parameter_gap_of_a_rim_on_a_rational_cylinder_is_the_splines() {
     use solidcore_ops::curve_gap::GapFace;
@@ -1988,7 +2001,7 @@ fn same_parameter_gap_of_a_rim_on_a_rational_cylinder_is_the_splines() {
         .same_parameter_gap(&rim, [0.0, 1.0], &row, 1e-9, [5e-8, f64::INFINITY])
         .unwrap()
         .unwrap();
-    assert!(bound < 1e-10, "the rim on its row: {bound}");
+    assert!(bound <= 5e-8, "the rim on its row: {bound}");
 }
 
 /// `Body::face_internal_point` and `Body::face_internal_points` return a point strictly inside

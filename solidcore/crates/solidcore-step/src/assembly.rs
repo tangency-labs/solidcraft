@@ -173,7 +173,9 @@ pub(crate) const EDGE_GAP_MARGIN: f64 = 1.5;
 pub(crate) const PROVED_GAP_FACTOR: f64 = 2.0;
 /// The scale, as a fraction of what an edge already holds, below which a tighter proof of its
 /// pcurve gap changes nothing ([`GapFace::same_parameter_gap`]'s `floor`: a hundredth of the
-/// gap the caller expects, here the allowance the proof is asked against).
+/// gap the caller expects, here the allowance the proof is asked against). The bisection may
+/// stop that far above the gap, so a raised tolerance may be up to 2 % of that allowance above
+/// twice the gap.
 pub(crate) const GAP_PROOF_FLOOR: f64 = 1e-2;
 
 /// A body (a solid or a sheet) assembled into a record ([`Assembly::finish`]).
@@ -966,7 +968,8 @@ impl<'t> Assembly<'t> {
     /// is covered by the edge's tolerance, as a vertex's covers its gap: the pcurves are as made
     /// and the record says how far its geometry agrees. The kernel holds that gap to half the
     /// tolerance (the zone, [`PROVED_GAP_FACTOR`]), so an edge whose zone holds its gap keeps its
-    /// tolerance. Where the kernel proves the gap over the whole edge
+    /// tolerance (a proved gap within [`GAP_PROOF_FLOOR`] of the zone may raise it by that much).
+    /// Where the kernel proves the gap over the whole edge
     /// ([`GapFace::same_parameter_gap`], #17740) the tolerance covers the bound
     /// [`PROVED_GAP_FACTOR`] times, with no margin: the bound holds between any two parameters.
     /// Elsewhere (a face whose trims the kernel builds itself, a pair it has no exact data for, a
