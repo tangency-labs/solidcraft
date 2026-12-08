@@ -16011,9 +16011,21 @@ fn parallel_tapped_wall(st: &ModelState, entry: Vec3, inward: Vec3, radius: f64,
         }
         #[cfg(test)]
         cost_tests::count(|c| c.tapped_wall += 1);
-        let mesh = body.mesh();
+        let mut mesh = None;
         for face in 0..body.body.face_count() {
-            let Some(c) = kernel::cylinder_face(&body.body, &mesh, face) else { continue };
+            // The face's own cylinder is the one `cylinder_face` gives: one not of this radius
+            // on the hole's axis is left before its extent is read from the mesh, which scans
+            // every triangle of the body for each face (#28618). The face that is left goes
+            // through all the tests below again.
+            let Some(kernel::FaceSurface::Cylinder { origin, axis, radius: r }) = kernel::face_surface(&body.body, face) else { continue };
+            let offset = entry - origin;
+            if (r - radius).abs() > tol || axis.dot(inward).abs() < 1.0 - 1e-8 || (offset - axis * offset.dot(axis)).len() > tol {
+                continue;
+            }
+            #[cfg(test)]
+            cost_tests::count(|c| c.tapped_wall_faces += 1);
+            let mesh: &Mesh = mesh.get_or_insert_with(|| body.mesh());
+            let Some(c) = kernel::cylinder_face(&body.body, mesh, face) else { continue };
             let offset = entry - c.axis_point;
             if !c.internal
                 || (c.radius - radius).abs() > tol
