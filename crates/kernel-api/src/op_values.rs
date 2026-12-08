@@ -1497,3 +1497,62 @@ impl Default for MorphOptions {
         }
     }
 }
+
+/// Most guide rails a loft takes. solidcore states the same limit (`solidcore::sweep::loft_rails`);
+/// kernel-api does not depend on solidcore, so the number is repeated here.
+pub const MAX_LOFT_RAILS: usize = 16;
+
+/// Most triangles in one mesh body.
+pub const MAX_TRIANGLES: usize = 20_000_000;
+
+/// Most curves in one direction of a boundary network: solidcore's
+/// (`solidcore::nurbs::network::MAX_NETWORK_CURVES`), repeated here since kernel-api does not depend
+/// on solidcore; solidcore's adapter checks the two agree when it builds.
+pub const MAX_NETWORK_CURVES: usize = 32;
+
+/// The direction a set of faces runs straight along, as `straight_direction` finds it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Straight {
+    /// Every face runs straight along the unit `direction` within the zone tolerance.
+    /// `direction` is in a canonical sense (its largest component positive); `by` says which
+    /// faces gave it (indices into the faces passed).
+    Along {
+        /// The unit direction, in its canonical sense.
+        direction: [f64; 3],
+        /// Which faces gave it.
+        by: StraightBy,
+    },
+    /// The faces give no direction: no two planes among them are proved apart, and none is a
+    /// cylinder.
+    Undetermined,
+    /// Face `face` (an index into the faces passed) strays across the first direction tried by
+    /// more than the zone tolerance, and no other candidate proves every face straight. A face
+    /// with no band (a ruled spline net) that strays while some candidate is inside every band
+    /// proves nothing, and gives [`Straight::Undecided`] instead.
+    NotStraight {
+        /// The face, as an index into the faces passed.
+        face: usize,
+    },
+    /// No bound is proved for face `face` (an index into the faces passed) along the first
+    /// direction tried, and no other candidate proves every face straight.
+    Unproved {
+        /// The face, as an index into the faces passed.
+        face: usize,
+    },
+    /// No candidate proves every face straight, and the search for a direction inside every
+    /// plane's and cylinder's band was not decided: there may be a direction that does. Not a
+    /// refusal of the faces; the caller reports it as its own.
+    Undecided,
+}
+
+/// Where a [`Straight::Along`] direction comes from: indices into the faces passed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StraightBy {
+    /// The cross product of two plane normals.
+    Planes(usize, usize),
+    /// A cylinder's axis.
+    Axis(usize),
+    /// A direction inside every plane's and cylinder's band, found near the first candidate when
+    /// that one is outside a band.
+    Bands,
+}

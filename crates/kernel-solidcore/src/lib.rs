@@ -586,7 +586,6 @@ pub use solidcore_ops::measure::distance_to_line;
 pub use solidcore_ops::measure::frame_z_deviation;
 pub use solidcore_ops::measure::rigid_pose_delta;
 pub use solidcore_ops::measure::turn_to_parallel;
-pub use solidcore_ops::measure::{Straight, StraightBy};
 pub use solidcore_tess::DisplayGuide;
 pub use solidcore_tess::DisplayGuidePoint;
 pub use solidcore_tess::GuidedMesh;
@@ -600,6 +599,7 @@ pub use solidcraft_kernel_api::body_values::EdgeLines;
 pub use solidcraft_kernel_api::body_values::MaterialSides;
 pub use solidcraft_kernel_api::body_values::{SeamExtreme, SeamExtremes};
 pub use solidcraft_kernel_api::op_values::{Contact, ContactKind, OpenStretch, RunArc};
+pub use solidcraft_kernel_api::op_values::{Straight, StraightBy};
 pub use solidcraft_smlib::hold_a_kernel;
 pub use solidcraft_smlib::start;
 pub use solidcraft_smlib::stop::Stop;
@@ -874,9 +874,8 @@ pub(crate) fn call_error(error: &solidcraft_smlib::Error) -> solidcraft_kernel_a
     solidcraft_kernel_api::CallError { words: error.to_string(), status }
 }
 
-/// Most guide rails a loft takes. solidcore states the same limit (`solidcore::sweep::loft_rails`);
-/// the kernel does not depend on solidcore, so the number is repeated here.
-pub const MAX_LOFT_RAILS: usize = 16;
+/// Most guide rails a loft takes: kernel-api's, so every build names it.
+pub use solidcraft_kernel_api::op_values::MAX_LOFT_RAILS;
 
 /// The mesher's error as the kernel's: the same words.
 pub(crate) fn tess_error(e: solidcore_tess::TessError) -> KernelError {

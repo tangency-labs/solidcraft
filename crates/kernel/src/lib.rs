@@ -118,6 +118,8 @@ pub use modelling::{
 /// SolidCraft's kernel interface: the trait each kernel's adapter implements, its operations,
 /// inputs and errors. The router's own, so the stub build has it too.
 pub use solidcraft_kernel_api as api;
+/// The display mesh's facet angle (`cad-mesh`'s), in every build.
+pub use solidcraft_kernel_api::DISPLAY_ANGLE;
 /// A sweep path's segment, kernel-api's `PathSpan` under the name the applications use, in every
 /// build: the type the solidcore adapter re-exports as `PathSeg` too.
 pub use solidcraft_kernel_api::PathSpan as PathSeg;
@@ -146,9 +148,10 @@ pub use solidcraft_kernel_api::op_values::{
     Boundary, BridgedWalls, ChannelFill, Contact, ContactKind, Contour, CornerFill, CornerOption, CornerRefusal, CornerReport, CurveCuspHeal,
     EdgeSpec, ExtendMode, FaceOffset, FaceSpec, FairOptions, FairReport, FillFailure, FillNote, FillOptions, FillRefusal, FillSide, Frame, GapRepair,
     Growth, Hole, IsoLine, LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, MAX_CHAIN_DEGREE, MAX_CHAIN_POINTS,
-    MAX_FAIR_ITERATIONS, MeetingEdge, MorphMapMode, MorphOptions, MorphProjection, OffsetFrom, OpenStretch, PatchReport, PatchSpec, PrismSection,
-    RadiusSpline, RebuiltFace, RefusedFace, RepairOptions, RepairReport, Ruled, RuledCorners, RuledMode, RunArc, RunningOn, SeamHeal, SectionNearest,
-    SewnGap, SpaceLoftSection, SurfSpec, SurfaceKind, Taper, ToleranceHeal, UntrimHoles,
+    MAX_FAIR_ITERATIONS, MAX_LOFT_RAILS, MAX_NETWORK_CURVES, MAX_TRIANGLES, MeetingEdge, MorphMapMode, MorphOptions, MorphProjection, OffsetFrom,
+    OpenStretch, PatchReport, PatchSpec, PrismSection, RadiusSpline, RebuiltFace, RefusedFace, RepairOptions, RepairReport, Ruled, RuledCorners,
+    RuledMode, RunArc, RunningOn, SeamHeal, SectionNearest, SewnGap, SpaceLoftSection, Straight, StraightBy, SurfSpec, SurfaceKind, Taper,
+    ToleranceHeal, UntrimHoles,
 };
 /// The record's planar region boundaries and their history, as solidcore's adapter names them.
 pub use solidcraft_kernel_api::record::{BoundaryLoop, InputBoundary, RegionWithHistory};

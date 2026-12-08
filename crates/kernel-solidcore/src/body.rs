@@ -5422,13 +5422,13 @@ fn within_knots(knots: &[f64], n: usize, lo: f64, hi: f64) -> Option<()> {
 /// the kernel's failure.
 /// The direction faces `faces` (each a body and a record face index of it; several bodies may
 /// take part) all run straight along within the zone tolerance, proved
-/// ([`solidcore_ops::measure::straight_direction`]); [`solidcore_ops::measure::Straight`] says
+/// ([`solidcore_ops::measure::straight_direction`]); [`crate::Straight`] (kernel-api's) says
 /// which faces gave it, or why there is none.
 ///
 /// # Errors
 /// [`KernelError::Invalid`] for an index past a body's faces; [`KernelError::Failed`] for a mesh
 /// body and the kernel's failure.
-pub fn straight_direction(faces: &[(&Body, usize)]) -> Result<solidcore_ops::measure::Straight> {
+pub fn straight_direction(faces: &[(&Body, usize)]) -> Result<crate::Straight> {
     let forms = faces.iter().map(|(b, _)| b.exact_form("straight direction")).collect::<Result<Vec<_>>>()?;
     let reads: Vec<(&solidcore_ops::Body, &solidcore_ops::Order, usize)> = forms
         .iter()
@@ -5438,7 +5438,27 @@ pub fn straight_direction(faces: &[(&Body, usize)]) -> Result<solidcore_ops::mea
             (body, order, face)
         })
         .collect();
-    solidcore_ops::measure::straight_direction(&reads).map_err(|e| ops_failure("straight direction", e))
+    solidcore_ops::measure::straight_direction(&reads).map(straight).map_err(|e| ops_failure("straight direction", e))
+}
+
+/// solidcore-ops' answer of [`straight_direction`] as kernel-api's, field for field.
+fn straight(s: solidcore_ops::measure::Straight) -> crate::Straight {
+    use crate::{Straight, StraightBy};
+    use solidcore_ops::measure::{Straight as S, StraightBy as B};
+    match s {
+        S::Along { direction, by } => Straight::Along {
+            direction,
+            by: match by {
+                B::Planes(a, b) => StraightBy::Planes(a, b),
+                B::Axis(a) => StraightBy::Axis(a),
+                B::Bands => StraightBy::Bands,
+            },
+        },
+        S::Undetermined => Straight::Undetermined,
+        S::NotStraight { face } => Straight::NotStraight { face },
+        S::Unproved { face } => Straight::Unproved { face },
+        S::Undecided => Straight::Undecided,
+    }
 }
 
 /// The stretches of a contact's `run` (from [`Body::contacts_with`]) that every body of `others`
