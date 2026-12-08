@@ -11430,7 +11430,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line" || crate::sketch_line_arc::in_arc_mode(t))
     {
         // A deliberate shake while the tip is down switches the segment between line and tangent arc.
-        if !held && primary_nav.is_none() && mode.is_none() {
+        if app.preferences.line_pen_shake_tangent_arc && !held && primary_nav.is_none() && mode.is_none() {
             crate::sketch_line_arc::follow_pen(app, &pen_replay);
         }
         let at = app.pen_release.or_else(|| ui.input(|i| i.pointer.latest_pos())).filter(|p| rect.contains(*p) && !crate::shell::covered(app, *p));

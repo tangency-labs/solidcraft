@@ -1439,3 +1439,30 @@ fn pen_wiggle_a_typed_length_keeps_a_deliberate_line_switch_through_lift() {
     let last = *lines(&h).last().unwrap();
     assert!((last[0].dist(last[1]) - 30.).abs() < 1e-6);
 }
+
+#[test]
+fn pen_shake_option_on_switches_to_an_arc_and_off_keeps_the_line() {
+    use crate::input_sources::Phase;
+    for on in [true, false] {
+        let mut h = chain_with_a_line(false);
+        h.app.preferences.line_pen_shake_tangent_arc = on;
+        let a = pen_wiggle_screen(&mut h, [0., 0.]);
+        let b = pen_wiggle_screen(&mut h, [20., 15.]);
+        pen_wiggle_frame(&mut h, Phase::Down, a, 0.0);
+        pen_wiggle_frame(&mut h, Phase::Move, b, 0.05);
+        for (i, x) in [30., 0., 30.].into_iter().enumerate() {
+            pen_wiggle_frame(&mut h, Phase::Move, b + egui::vec2(x, 0.), 0.1 + i as f64 * 0.05);
+        }
+        assert_eq!(tool(&h), Some(if on { "sketch.arc.tangent" } else { "sketch.line" }), "shake option {on}");
+        pen_wiggle_frame(&mut h, Phase::Up, b + egui::vec2(30., 0.), 0.3);
+        h.settle();
+        assert_eq!(curves(&h), 2, "{:?}", h.app.status);
+        let sk = sketch(&h);
+        let placed = &sk.curves.last().unwrap().kind;
+        if on {
+            assert!(matches!(placed, CurveKind::Arc { .. }), "on: the shaken stroke places a tangent arc");
+        } else {
+            assert!(matches!(placed, CurveKind::Line { .. }), "off: the same stroke places a line, as before");
+        }
+    }
+}
