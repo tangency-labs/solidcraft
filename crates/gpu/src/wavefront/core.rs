@@ -281,79 +281,6 @@ impl LayoutCache {
         Ok((geom, tree))
     }
 }
-#[cfg(test)]
-mod layout_tests {
-    use super::*;
-    fn tri(i: u32) -> Triangle {
-        let x = (i / 3) as f32;
-        Triangle {
-            capture_index: 0,
-            occurrence: i + 1,
-            ggx_alpha: 0.0,
-            dielectric_f0: 0.0,
-            passive_stage: false,
-            multiple_scattering: false,
-            brush: [0.0; 4],
-            vertices: [[x, 0.0, 0.0], [x, 1.0, 0.0], [x, 0.0, 1.0]],
-            color: [0.2, 0.3, 0.4, 0.0],
-            normals: [[0.0; 3]; 3],
-            optics_or_coat: [0.0; 4],
-        }
-    }
-    #[test]
-    fn exact_reuse_reapplies_the_permutation_to_fresh_appearance() {
-        let cache = LayoutCache::default();
-        let a: Vec<_> = (0..51).map(tri).collect(); // repeated centroids stress tie order
-        let mut b = a.clone();
-        let data = cache.pack(a, true).unwrap();
-        b[13].color = [0.6, 0.2, 0.1, 0.0];
-        b[13].ggx_alpha = 0.25;
-        b[13].dielectric_f0 = 0.04;
-        b[13].optics_or_coat = [0.70, 0.12_f32.powi(2), 0.04, 0.0];
-        b[13].normals = [[1.0, 0.0, 0.0]; 3];
-        let hit = cache.pack(b.clone(), true).unwrap();
-        assert_ne!(data.0, hit.0);
-        assert_eq!(data.1, hit.1);
-        assert_eq!(pack(b).unwrap(), hit);
-        let s = cache.snapshot().unwrap();
-        assert_eq!(s.bvh_builds, 1);
-        assert_eq!(s.layout_hits, 1);
-        assert_eq!(s.triangle_records_packed, 102);
-    }
-    #[test]
-    fn key_keeps_bitwise_geometry_occurrence_and_capture_order() {
-        let cache = LayoutCache::default();
-        let mut a: Vec<_> = (0..30).map(tri).collect();
-        cache.pack(a.clone(), true).unwrap();
-        a[0].vertices[0][0] = f32::from_bits(1);
-        cache.pack(a.clone(), true).unwrap();
-        a[4].occurrence += 7;
-        cache.pack(a.clone(), true).unwrap();
-        a.swap(5, 6);
-        cache.pack(a, true).unwrap();
-        let s = cache.snapshot().unwrap();
-        assert_eq!(s.bvh_builds, 4);
-        assert_eq!(s.layout_hits, 0);
-    }
-    #[test]
-    fn bypass_does_not_evict_or_grow_the_resident_entry() {
-        let cache = LayoutCache::default();
-        let a: Vec<_> = (0..LAYOUT_TRIANGLES as u32).map(tri).collect();
-        cache.pack(a.clone(), true).unwrap();
-        let before = cache.snapshot().unwrap().retained_bytes;
-        assert!(before > 0 && before <= LAYOUT_BYTES);
-        let mut big = a.clone();
-        big.push(tri(LAYOUT_TRIANGLES as u32));
-        cache.pack(big, true).unwrap();
-        cache.pack(a.clone(), false).unwrap();
-        cache.pack(a, true).unwrap();
-        let s = cache.snapshot().unwrap();
-        assert_eq!(s.bypasses, 2);
-        assert_eq!(s.bvh_builds, 3);
-        assert_eq!(s.layout_hits, 1);
-        assert_eq!(s.retained_bytes, before);
-    }
-}
 
 pub(super) fn pack_lights(studio: Option<&Studio>) -> Result<Vec<u8>> {
     let mut data = Vec::new();
@@ -498,7 +425,7 @@ impl Device {
     }
     pub(super) fn geometry_binding_limit(&self) -> u64 {
         let limits = self.device.limits();
-        limits.max_buffer_size.min(limits.max_storage_buffer_binding_size as u64)
+        limits.max_buffer_size.min(limits.max_storage_buffer_binding_size)
     }
     // Diagnostic-only dispatch through the same packed geometry, BVH and trace
     // function as the image executor. Does not dispatch shade or make a film.
@@ -657,23 +584,28 @@ impl Device {
         self.device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: Some(Duration::from_secs(30)) })?;
         recv.recv_timeout(Duration::from_secs(5))??;
         let mapped = slice.get_mapped_range()?;
+        let (records, remainder) = mapped.as_chunks::<32>();
+        if !remainder.is_empty() || records.len() != pixels as usize {
+            return Err("unexpected pinhole guide readback length".into());
+        }
         let mut output = Vec::new();
         output.try_reserve_exact(pixels as usize)?;
         // Collision-free capture-local IDs: compact the exact tuple, never hash
         // truncation or names. A foreign job may not reuse this as an ID map.
         let mut exact: Vec<[u32; 4]> = Vec::new();
         exact.try_reserve_exact(pixels as usize)?;
-        for p in mapped.as_chunks::<32>().0 {
-            let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(p[i * 4..(i + 1) * 4].try_into().unwrap()));
-            let tuple = [words[4], words[5], words[6], words[7]];
+        for p in records {
+            let words = p.as_chunks::<4>().0;
+            let tuple = [words[4], words[5], words[6], words[7]].map(u32::from_le_bytes);
             if tuple[0] != 0 {
                 exact.push(tuple)
             }
         }
         exact.sort_unstable();
         exact.dedup();
-        for p in mapped.as_chunks::<32>().0 {
-            let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(p[i * 4..(i + 1) * 4].try_into().unwrap()));
+        for p in records {
+            let bytes = p.as_chunks::<4>().0;
+            let words: [u32; 8] = std::array::from_fn(|i| u32::from_le_bytes(bytes[i]));
             let pos = [words[4], words[5], words[6], words[7]];
             if pos[0] == 0 && words.iter().any(|w| *w != 0) {
                 return Err("invalid pinhole guide miss or traversal error".into());
@@ -1034,6 +966,80 @@ impl Run {
         drop(mapped);
         self.readback.unmap();
         Ok(image)
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    fn tri(i: u32) -> Triangle {
+        let x = (i / 3) as f32;
+        Triangle {
+            capture_index: 0,
+            occurrence: i + 1,
+            ggx_alpha: 0.0,
+            dielectric_f0: 0.0,
+            passive_stage: false,
+            multiple_scattering: false,
+            brush: [0.0; 4],
+            vertices: [[x, 0.0, 0.0], [x, 1.0, 0.0], [x, 0.0, 1.0]],
+            color: [0.2, 0.3, 0.4, 0.0],
+            normals: [[0.0; 3]; 3],
+            optics_or_coat: [0.0; 4],
+        }
+    }
+    #[test]
+    fn exact_reuse_reapplies_the_permutation_to_fresh_appearance() {
+        let cache = LayoutCache::default();
+        let a: Vec<_> = (0..51).map(tri).collect(); // repeated centroids stress tie order
+        let mut b = a.clone();
+        let data = cache.pack(a, true).unwrap();
+        b[13].color = [0.6, 0.2, 0.1, 0.0];
+        b[13].ggx_alpha = 0.25;
+        b[13].dielectric_f0 = 0.04;
+        b[13].optics_or_coat = [0.70, 0.12_f32.powi(2), 0.04, 0.0];
+        b[13].normals = [[1.0, 0.0, 0.0]; 3];
+        let hit = cache.pack(b.clone(), true).unwrap();
+        assert_ne!(data.0, hit.0);
+        assert_eq!(data.1, hit.1);
+        assert_eq!(pack(b).unwrap(), hit);
+        let s = cache.snapshot().unwrap();
+        assert_eq!(s.bvh_builds, 1);
+        assert_eq!(s.layout_hits, 1);
+        assert_eq!(s.triangle_records_packed, 102);
+    }
+    #[test]
+    fn key_keeps_bitwise_geometry_occurrence_and_capture_order() {
+        let cache = LayoutCache::default();
+        let mut a: Vec<_> = (0..30).map(tri).collect();
+        cache.pack(a.clone(), true).unwrap();
+        a[0].vertices[0][0] = f32::from_bits(1);
+        cache.pack(a.clone(), true).unwrap();
+        a[4].occurrence += 7;
+        cache.pack(a.clone(), true).unwrap();
+        a.swap(5, 6);
+        cache.pack(a, true).unwrap();
+        let s = cache.snapshot().unwrap();
+        assert_eq!(s.bvh_builds, 4);
+        assert_eq!(s.layout_hits, 0);
+    }
+    #[test]
+    fn bypass_does_not_evict_or_grow_the_resident_entry() {
+        let cache = LayoutCache::default();
+        let a: Vec<_> = (0..LAYOUT_TRIANGLES as u32).map(tri).collect();
+        cache.pack(a.clone(), true).unwrap();
+        let before = cache.snapshot().unwrap().retained_bytes;
+        assert!(before > 0 && before <= LAYOUT_BYTES);
+        let mut big = a.clone();
+        big.push(tri(LAYOUT_TRIANGLES as u32));
+        cache.pack(big, true).unwrap();
+        cache.pack(a.clone(), false).unwrap();
+        cache.pack(a, true).unwrap();
+        let s = cache.snapshot().unwrap();
+        assert_eq!(s.bypasses, 2);
+        assert_eq!(s.bvh_builds, 3);
+        assert_eq!(s.layout_hits, 1);
+        assert_eq!(s.retained_bytes, before);
     }
 }
 

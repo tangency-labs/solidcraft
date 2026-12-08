@@ -289,6 +289,36 @@ pub fn plan(k: &Kernel, b: &mut Brep, edges: &[EdgeId], d: f64) -> Result<Option
     Ok(None)
 }
 
+/// Whether `edges` lie in one loop of a planar face beside the first of them, and an edge of
+/// that loop borders a screw-swept wall (a modelled thread's flank): the event [`plan`] reads
+/// in full, read from the topology and the faces' kinds alone, with no evaluation and no
+/// bounding box, so a caller can ask it of every chamfer before it decides which construction
+/// builds one. `false` for no edges.
+///
+/// # Errors
+/// The kernel's errors from the topology walks.
+pub fn crosses_a_screw_wall(b: &Brep, edges: &[EdgeId]) -> Result<bool> {
+    let Some(&first) = edges.first() else {
+        return Ok(false);
+    };
+    for face in faces_of(b, first)? {
+        if !matches!(support_of(b, face)?, Some(Support::Plane(..))) {
+            continue;
+        }
+        let Some((_, rim)) = rim_loop(b, face, edges)? else {
+            continue;
+        };
+        for &e in &rim {
+            for wall in faces_of(b, e)? {
+                if wall != face && screw_wall(b, wall)?.is_some() {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// [`plan`] on the planar face `plane`.
 fn plan_on(
     k: &Kernel,
@@ -606,6 +636,8 @@ mod tests {
                 }
             }
             assert_eq!(rims.len(), 1, "the top rim at z = {z}");
+            assert!(!crosses_a_screw_wall(b, &rims)?, "z = {z}");
+            assert!(!crosses_a_screw_wall(b, &[])?);
             for d in [0.5, 1.0, 2.0, 0.0, -1.0, f64::NAN, f64::INFINITY] {
                 assert_eq!(plan(&k, b, &rims, d)?, None, "z = {z}, d = {d}");
             }
@@ -662,6 +694,7 @@ mod tests {
         walls.dedup();
         assert_eq!(walls.len(), 2, "the wall's two faces");
         for picked in [&arcs[..1], &arcs[1..], &arcs[..]] {
+            assert!(!crosses_a_screw_wall(&holed, picked)?);
             for d in [0.5, 1.0, 2.0] {
                 assert_eq!(plan(&k, &mut holed, picked, d)?, None, "d = {d}");
             }

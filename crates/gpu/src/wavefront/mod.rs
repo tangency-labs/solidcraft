@@ -1270,7 +1270,7 @@ fn lower_scene_profile(
                 color: [finish.color[0], finish.color[1], finish.color[2], 0.0],
             });
         }
-        if let Some(glass) = glass_here {
+        if let Some((slot, glass)) = glass_slot.zip(glass_here) {
             let vertices: Vec<_> = triangles[start..].iter().map(|t| t.vertices).collect();
             if glass.mesh {
                 let plane_ids = if glass.tiled_placement {
@@ -1293,7 +1293,7 @@ fn lower_scene_profile(
                 let planes = prism::certify_prism_triangles(&mesh)
                     .and_then(|prism| prism.gpu_planes(glass.eye))
                     .ok_or_else(|| scene_error("Penumbra requires a certified outward triangular prism with camera outside"))?;
-                optical[glass_slot.expect("selected optical body")].prism_planes = Some(planes);
+                optical[slot].prism_planes = Some(planes);
             } else {
                 let extent = if glass.tiled_placement { closed_mesh::TILED_PLACEMENT_EXTENT_MM } else { 256.0 };
                 certify_glass_box(&vertices, glass.eye, glass.lo, glass.hi, extent)?;
