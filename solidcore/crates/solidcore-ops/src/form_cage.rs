@@ -1,6 +1,6 @@
 //! Generate subdivision control cages through the kernel's coordinate primitives.
 
-use solidcore::geom::form_cage as kernel;
+use solidcore::form_cage as kernel;
 use solidcore_convert::{record_vec3, vec3};
 use solidcore_record::Vec3;
 
