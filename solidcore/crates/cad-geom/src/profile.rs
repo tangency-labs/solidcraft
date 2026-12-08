@@ -2,9 +2,11 @@
 //! record): evaluation, derivatives, lengths, areas, containment, polylines and triangles.
 //! Sketches produce profiles; the kernel turns them into faces.
 
-use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::f64::consts::TAU;
+#[cfg(test)]
+use std::f64::consts::{FRAC_PI_2, PI};
 
-use crate::sketch::{bezier_controls as bez, casteljau};
+use crate::sketch::{MIN_POSITIVE, bezier_controls as bez, casteljau};
 use cad_values::{Loop2, MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Region2, Seg2, Vec2};
 
 use crate::Aabb2;
@@ -120,12 +122,8 @@ pub fn bezier(pts: &[Vec2]) -> Option<Seg2> {
     })
 }
 
-/// Smallest radius, conic weight and absolute arc sweep [`Seg2Geom::check`] accepts.
-const MIN_POSITIVE: f64 = 1e-12;
 /// Largest conic weight [`Seg2Geom::check`] accepts.
 const MAX_WEIGHT: f64 = 1e12;
-/// Largest arc start angle either way, in radians, [`Seg2Geom::check`] accepts.
-const MAX_START_ANGLE: f64 = 1e6;
 
 fn require(condition: bool, message: &'static str) -> Result<(), &'static str> {
     if condition { Ok(()) } else { Err(message) }
@@ -489,19 +487,7 @@ impl Seg2Geom for Seg2 {
                 start,
                 sweep,
             } => {
-                coordinates([center.x, center.y], max_abs)?;
-                require(
-                    radius.is_finite() && (MIN_POSITIVE..=max_abs).contains(&radius),
-                    "arc radius",
-                )?;
-                require(
-                    start.is_finite() && start.abs() <= MAX_START_ANGLE,
-                    "arc start angle",
-                )?;
-                require(
-                    sweep.is_finite() && (MIN_POSITIVE..=TAU + 1e-12).contains(&sweep.abs()),
-                    "arc sweep",
-                )?;
+                return crate::sketch::check_arc(center, radius, start, sweep, max_abs);
             }
             Seg2::Cubic { p0, p1, p2, p3 } => controls(&[p0, p1, p2, p3], max_abs)?,
             Seg2::Conic { a, apex, b, w } => {
@@ -737,22 +723,7 @@ impl Seg2Geom for Seg2 {
                 radius,
                 start,
                 sweep,
-            } => {
-                let mut bounds: Aabb2 = [self.start(), self.end()].into_iter().collect();
-                let quarters = [
-                    (0.0, Vec2::new(1.0, 0.0)),
-                    (FRAC_PI_2, Vec2::new(0.0, 1.0)),
-                    (PI, Vec2::new(-1.0, 0.0)),
-                    (3.0 * FRAC_PI_2, Vec2::new(0.0, -1.0)),
-                ];
-                for (at, way) in quarters {
-                    let along = if sweep >= 0.0 { at - start } else { start - at };
-                    if along.rem_euclid(TAU) <= sweep.abs() {
-                        bounds.add(center + way * radius);
-                    }
-                }
-                bounds
-            }
+            } => crate::sketch::arc_bounds(center, radius, start, sweep),
             _ => self.polyline(1e-3).into_iter().collect(),
         }
     }

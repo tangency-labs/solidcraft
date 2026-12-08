@@ -24,7 +24,7 @@ fn first_sketch(s: &Session) -> u64 {
 /// A session with the 600 × 400 rectangle `Frame` (its four line ids returned) and the sketch
 /// `Section`, two concentric circles: a tube's wall.
 fn frame_session(level: ParamCheck) -> (Session, Vec<String>) {
-    let mut s = Session { param_check: level, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(level);
     let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
     run("sketch.create", json!({"plane": "XY", "name": "Frame"}));
     let rectangle = run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [600, 400]}));
@@ -629,7 +629,7 @@ fn matches(schema: schemars::Schema, id: &str, reply: &Value) {
 /// built before the typed replies: the same JSON.
 #[test]
 fn profile_library_replies_match_the_output_schema() {
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
     let listed = run("frame.profile.list", json!({}));
     matches(output_schema_for::<ProfileListResult>(), "frame.profile.list", &listed);
@@ -684,7 +684,7 @@ fn profile_library_replies_match_the_output_schema() {
 /// warning and is what the handler built before.
 #[test]
 fn insert_replies_match_the_output_schema() {
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
     let made = run("sketch.create", json!({"plane": "XY", "name": "Drawing"}));
     let id = made["sketch"].clone();
@@ -878,7 +878,7 @@ fn schemas_cover_trim_parameters_and_results() {
         assert!(serde_json::from_value::<TrimParams>(p.clone()).is_ok(), "{p}");
         assert!(conforms(schema.as_value(), schema.as_value(), &p), "{p}");
     }
-    let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
     for (command, params) in [
         ("sketch.create", json!({"plane": "XY", "name": "Line"})),
         ("sketch.line", json!({"points": [[0, 0], [100, 0]]})),
@@ -907,7 +907,7 @@ fn continuous_member_matches_the_strict_contract_and_result_schema() {
         "profile": {"kind": "round_tube", "diameter": "20 mm", "wall": 2}, "names": {"$path": "Hoop"}});
     assert!(conforms(schema.as_value(), schema.as_value(), &p));
     assert!(serde_json::from_value::<FrameMemberParams>(p).is_ok());
-    let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
     s.execute("sketch.create", &json!({"plane": "XY", "name": "Line"})).unwrap();
     s.execute("sketch.line", &json!({"points": [[0, 0], [100, 0]]})).unwrap();
     s.execute("sketch.finish", &json!({})).unwrap();
@@ -939,7 +939,7 @@ fn cope_contracts_and_physical_dxf_reply_conform() {
     });
     let schema = output_schema_for::<CopeDxfResult>();
     assert!(conforms(schema.as_value(), schema.as_value(), &out));
-    let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
     let err = s.execute("frame.export_cope_dxf", &json!({"member":"Rail", "end":"start", "typo":true})).unwrap_err();
     assert!(err.to_string().contains("typo"));
 }

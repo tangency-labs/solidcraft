@@ -1403,10 +1403,6 @@ crates/geom/src/compare.rs:pieces_estimate cross=1
 crates/geom/src/compare.rs:region_volume cross=1
 crates/geom/src/compare.rs:spacing_for triangles=1
 crates/geom/src/drawing_arrange.rs:Line::of components=2
-crates/geom/src/drawing_break.rs:BreakMap::line dot=2
-crates/geom/src/drawing_break.rs:BreakMap::new dot=1
-crates/geom/src/drawing_break.rs:BreakMap::to_model dot=1
-crates/geom/src/drawing_break.rs:BreakMap::to_paper dot=1
 crates/geom/src/drawing_sheet.rs:SheetLayout::frame_labels components=4
 crates/geom/src/drawing_view.rs:basis_looking cross=2,dot=1,normalized=2
 crates/geom/src/drawing_view.rs:iso cross=1
