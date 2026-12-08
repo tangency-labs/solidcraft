@@ -25,7 +25,7 @@ pub enum Family {
     Offset,
     /// Splits.
     Split,
-    /// Reading and writing exchange files (STEP).
+    /// Reading and writing exchange files (STEP), and bodies built from a record taken apart.
     Exchange,
 }
 
@@ -64,7 +64,8 @@ impl Family {
             OpKind::Fillet | OpKind::Chamfer => Some(Family::Blend),
             OpKind::Shell | OpKind::Thicken | OpKind::OffsetFaces | OpKind::TransformFace | OpKind::Draft => Some(Family::Offset),
             OpKind::Split => Some(Family::Split),
-            OpKind::Exchange => Some(Family::Exchange),
+            // A body built from a record taken apart is read, as an exchange file is.
+            OpKind::Exchange | OpKind::Assemble => Some(Family::Exchange),
             OpKind::Points
             | OpKind::Query
             | OpKind::Planar
