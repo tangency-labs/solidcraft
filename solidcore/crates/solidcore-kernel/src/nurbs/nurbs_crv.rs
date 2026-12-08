@@ -412,7 +412,8 @@ fn knots_already_fixed(knots: &[f64], tol2d: f64, scaled_zero: f64) -> bool {
         if delta < scaled_zero {
             a.to_bits() == b.to_bits()
         } else {
-            !(delta < tol2d)
+            // (`delta < tol2d` is false, as for a NaN on either side)
+            !matches!(delta.partial_cmp(&tol2d), Some(core::cmp::Ordering::Less))
         }
     })
 }
