@@ -4562,8 +4562,12 @@ impl Session {
                 self.doc.apply_dimension_values(&self.doc.evaluation_values(), &mut trial).ok()?;
                 Some(own_values(&trial))
             };
-            if own_values(&k.sketch) == *before && (k.report.keeps_orientation() || asked().is_none_or(|v| v == *before)) {
+            let kept = own_values(&k.sketch) == *before;
+            if kept && (r.error.is_none() || asked().is_none_or(|v| v == *before)) {
                 continue;
+            }
+            if kept && let Some(e) = &r.error {
+                return Err(EngineError::Other(format!("sketch `{}`: {e}; the values were not changed", r.name)));
             }
             if !k.report.keeps_orientation() {
                 let why = k.report.failure(|f| format!("its constraints would conflict ({f})"));
