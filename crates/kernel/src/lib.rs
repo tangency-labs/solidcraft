@@ -14,7 +14,8 @@
 //! and their kinds; the [`boolean`]; the fillets and chamfers, [`fillet`], [`chamfer`] and their
 //! kinds; [`shell`], [`thicken`], [`offset_faces`], [`transform_face`], [`draft`]; the splits and
 //! [`trim_keep`]; the sweeps, [`sweep`] and its kinds, and the lofts, [`loft`] and its kinds; the
-//! sheets made from curves, [`extrude_sheet`] and its kin; the model cache's [`decode_native_body`]; the
+//! sheets made from curves, [`extrude_sheet`] and its kin; the model cache's
+//! [`decode_native_body`]; what a report says of the route, [`kernel_route`] and its kin; the
 //! blends solidcore's adapter used to route part-way through, [`fillet_g2`] and its kin),
 //! each calling a kernel's adapter through the kernel interface. Every other item is still the
 //! adapter's, re-exported under the path it always had (§12, step 10: the split moved the code and
@@ -76,6 +77,9 @@ pub use exchange::{decode_native_body, step_brep_with_forms, step_string};
 #[cfg(feature = "solidcore")]
 pub mod dxf;
 pub mod evaluate;
+/// Open CASCADE beside solidcore, for measurement: which kernel runs what it takes.
+#[cfg(feature = "backend-occt")]
+pub mod foreign;
 #[cfg(feature = "solidcore")]
 pub mod hatch;
 pub mod held_kernel;
@@ -85,7 +89,7 @@ mod modelling;
 pub use modelling::{
     boolean, box_solid, chamfer, chamfer_carrying_face, chamfer_sides, chamfer_sides_carrying_face, cylinder, draft, extrude, extrude_planar_regions,
     extrude_tapered, extrude_tapered_between, extrude_whole_sides, fillet, fillet_each, fillet_removing, fillet_setback, loft, loft_regions,
-    loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, loft_with_rails, offset_faces, revolve, revolve_joining_arcs,
+    loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, loft_with_rails, mirror_symmetric, offset_faces, revolve, revolve_joining_arcs,
     revolve_joining_arcs_and_curves, revolve_whole, revolve_whole_sides, shell, sphere, split_body, split_body_by_faces,
     split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map, sweep, sweep_helix, sweep_helix_radial,
     sweep_point_path_with, sweep_whole_sides, sweep_with, swept_volume, thicken, torus, transform_face, trim_keep, wedge,
@@ -122,8 +126,12 @@ pub mod projection;
 pub mod query;
 pub mod record_eval;
 pub use record_eval::record_eval;
+#[cfg(feature = "solidcore")]
+mod report;
 pub mod result_versions;
 pub mod runtime;
+#[cfg(feature = "solidcore")]
+pub use report::{KernelRoute, active_backend, kernel_route, persistent_cache_backend, route_spelling, route_spelling_words};
 #[cfg(feature = "solidcore")]
 pub mod sections;
 #[cfg(feature = "solidcore")]
