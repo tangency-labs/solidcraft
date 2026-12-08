@@ -7,7 +7,8 @@
 //! (`expr.evaluate`) with a live model preview; Enter or leaving the field applies them.
 //! With "Apply each change as you leave its field" off (a remembered preference, #9279), they
 //! wait instead, without a preview, until Apply or OK sets them in one `parameters.change`.
-//! Escape closes the window and discards pending edits and their preview; Cancel and Escape also
+//! Escape closes the window and discards pending edits and their preview (a larger text field
+//! open over the rows closes first, and the window stays open, #28413); Cancel and Escape also
 //! put back the expressions applied live since the dialog opened, in one undo step (#15377).
 //! Import and export go through `parameters.import` / `parameters.export`.
 //!
@@ -479,6 +480,12 @@ pub(crate) fn cancel_on_escape(app: &mut SolveApp, ctx: &egui::Context) -> bool 
     ctx.input_mut(|i| {
         i.raw.events.retain(|event| !matches!(event, egui::Event::Key { key: egui::Key::Escape, modifiers, .. } if modifiers.matches_logically(egui::Modifiers::NONE)));
     });
+    // A larger text field open over the rows owns the first Escape (#28413): it closes, its
+    // typing stays in its cell, and the window stays open with every other draft.
+    if ui_kit::close_larger_cell_editor(ctx) {
+        app.esc_handled = true;
+        return true;
+    }
     // Dropping the dialog discards every draft. The regular preview update clears its scene.
     // What was applied live goes back first; a refused put-back keeps the dialog open to say so.
     if let Some(mut d) = app.params.take() {
@@ -4531,17 +4538,61 @@ mod tests {
         assert!(h.app.params.is_some(), "Enter finishes the field without closing Parameters");
     }
 
+    /// #28413: the expanded comment field lies over the rows, so the first Escape closes only
+    /// it. Its typing stays in the cell, still in edit, and Parameters stays open with its other
+    /// drafts. The next Escape is the cell's: it closes Parameters and discards (#21003).
     #[test]
-    fn expanded_comment_escape_discards_draft_and_closes_parameters() {
+    fn expanded_comment_escape_closes_the_field_first_and_the_next_escape_closes_parameters() {
         let mut h = escape_dialog();
         let before = escape_state(&h);
         h.step(&json!({"click":{"handle":"param:comment:width:expand"}})).unwrap();
         h.frames(3);
         h.run(&json!([{"key":"A","cmd":true}, {"text":"Expanded pending comment"}])).unwrap();
         assert_eq!(h.app.params.as_ref().unwrap().comments.get("width").map(String::as_str), Some("Expanded pending comment"));
+        assert!(crate::scenario::rect_of("param:comment:width:popup").is_some());
+        let editor = h.ctx.memory(|m| m.focused()).unwrap();
+        escape_key(&mut h, true);
+        escape_key(&mut h, false);
+        h.frames(2);
+        assert!(h.app.params.is_some(), "the expanded field owns the first Escape");
+        assert!(crate::scenario::rect_of("param:comment:width:popup").is_none(), "the first Escape closes the expanded field");
+        assert!(h.ctx.memory(|m| m.has_focus(editor)), "the cell stays in edit");
+        assert_eq!(
+            h.app.params.as_ref().unwrap().comments.get("width").map(String::as_str),
+            Some("Expanded pending comment"),
+            "the typing stays in the cell"
+        );
+        assert_eq!(escape_state(&h), before, "closing the expanded field saves nothing");
         escape_closed(&mut h, &before, "10 mm");
         h.frames(3);
         assert!(crate::scenario::rect_of("param:comment:width:popup").is_none(), "reopening Parameters starts with the compact editor");
+    }
+
+    /// #28413: a long expression opens wide over the cells to its right while it is edited. The
+    /// first Escape puts the field back into its column with its typing, and Parameters stays
+    /// open; the next Escape closes Parameters and discards, as from any cell (#21003).
+    #[test]
+    fn wide_expression_escape_closes_the_field_first_and_the_next_escape_closes_parameters() {
+        let long = "10 mm + 1 mm + 1 mm + 1 mm + 1 mm + 1 mm + 1 mm + 1 mm + 1 mm + 1 mm + 1 mm + 1 mm";
+        let mut h = escape_dialog();
+        let before = escape_state(&h);
+        let cell = crate::scenario::rect_of("param:width").unwrap();
+        escape_type(&mut h, "param:width", long);
+        h.frames(2);
+        let wide = crate::scenario::rect_of("param:width").unwrap();
+        assert!(wide.width() > cell.width() * 1.5, "the edited formula opens wide: {wide:?} vs {cell:?}");
+        assert_eq!(crate::expression_complete::open_state(&h.ctx), (false, false), "no suggestions are open to take the Escape");
+        let editor = h.ctx.memory(|m| m.focused()).unwrap();
+        escape_key(&mut h, true);
+        escape_key(&mut h, false);
+        h.frames(2);
+        assert!(h.app.params.is_some(), "the wide field owns the first Escape");
+        let compact = crate::scenario::rect_of("param:width").unwrap();
+        assert!(compact.width() <= cell.width() + 0.5, "the first Escape puts the field back in its column: {compact:?} vs {cell:?}");
+        assert!(h.ctx.memory(|m| m.has_focus(editor)), "the cell stays in edit");
+        assert_eq!(h.app.params.as_ref().unwrap().editing.get("width").map(String::as_str), Some(long), "the typing stays in the cell");
+        assert_eq!(escape_state(&h), before, "closing the wide field applies nothing");
+        escape_closed(&mut h, &before, "10 mm");
     }
 
     #[test]
