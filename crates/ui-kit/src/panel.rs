@@ -768,12 +768,13 @@ impl<'a> Panel<'a> {
         self
     }
 
-    /// A newly opened manager starts at its first section. Later frames retain user scrolling.
+    /// For a body that draws its own bar at the top: no fade over it while scrolled.
     pub fn pinned_top(mut self) -> Self {
         self.pinned_top = true;
         self
     }
 
+    /// A newly opened manager starts at its first section. Later frames retain user scrolling.
     pub fn reset_scroll(mut self, reset: bool) -> Self {
         self.reset_scroll = reset;
         self
