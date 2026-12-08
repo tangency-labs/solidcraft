@@ -243,15 +243,16 @@ fn plane_through_axis_and_point_contains_both_and_rejects_an_on_axis_point() {
 #[test]
 fn plane_through_axis_and_point_follows_renamed_sources_edits_undo_and_reopen() {
     let mut s = Session::default();
-    run(&mut s, "construct.axis.two_points", json!({"a":{"point":[5,6,7]},"b":{"point":[5,6,17]},"name":"Spine"}));
-    run(&mut s, "construct.point.vertex", json!({"point":{"point":[15,6,7]},"name":"Pin"}));
+    let spine =
+        run(&mut s, "construct.axis.two_points", json!({"a":{"point":[5,6,7]},"b":{"point":[5,6,17]},"name":"Spine"}))["feature"].as_u64().unwrap();
+    let pin = run(&mut s, "construct.point.vertex", json!({"point":{"point":[15,6,7]},"name":"Pin"}))["feature"].as_u64().unwrap();
     run(&mut s, "construct.plane.axis_point", json!({"axis":{"axis":"Spine"},"point":{"construct_point":"Pin"},"name":"Fence"}));
     assert!(parallel(plane(&s, "Fence").normal(), Vec3::Y));
     run(&mut s, "timeline.rename", json!({"feature":"Spine","name":"Mast"}));
     run(&mut s, "timeline.rename", json!({"feature":"Pin","name":"Peg"}));
     let definition = run(&mut s, "timeline.inspect", json!({"feature":"Fence"}));
-    assert_eq!(definition["definition"]["plane"]["axis"]["name"], "Mast");
-    assert_eq!(definition["definition"]["plane"]["point"]["name"], "Peg");
+    assert_eq!(definition["definition"]["plane"]["axis"]["feature"], spine);
+    assert_eq!(definition["definition"]["plane"]["point"]["feature"], pin);
     run(&mut s, "timeline.edit", json!({"feature":"Peg","set":{"def.point":{"type":"point","p":[5,16,7]}}}));
     assert!(parallel(plane(&s, "Fence").normal(), Vec3::X), "point edit rotates the dependent plane");
     run(&mut s, "edit.undo", json!({}));
@@ -320,15 +321,17 @@ fn plane_through_point_square_to_line_accepts_a_model_edge_a_face_axis_and_a_ske
 #[test]
 fn plane_through_point_square_to_line_follows_renamed_sources_edits_undo_and_reopen() {
     let mut s = Session::default();
-    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [5, 6, 7]}, "b": {"point": [5, 6, 17]}, "name": "Spine"}));
-    run(&mut s, "construct.point.vertex", json!({"point": {"point": [15, 6, 7]}, "name": "Pin"}));
+    let spine = run(&mut s, "construct.axis.two_points", json!({"a": {"point": [5, 6, 7]}, "b": {"point": [5, 6, 17]}, "name": "Spine"}))["feature"]
+        .as_u64()
+        .unwrap();
+    let pin = run(&mut s, "construct.point.vertex", json!({"point": {"point": [15, 6, 7]}, "name": "Pin"}))["feature"].as_u64().unwrap();
     run(&mut s, "construct.plane.square_to_line", json!({"line": {"axis": "Spine"}, "point": {"construct_point": "Pin"}, "name": "Ward"}));
     assert!(parallel(plane(&s, "Ward").normal(), Vec3::Z));
     run(&mut s, "timeline.rename", json!({"feature": "Spine", "name": "Mast"}));
     run(&mut s, "timeline.rename", json!({"feature": "Pin", "name": "Peg"}));
     let definition = run(&mut s, "timeline.inspect", json!({"feature": "Ward"}));
-    assert_eq!(definition["definition"]["plane"]["line"]["name"], "Mast");
-    assert_eq!(definition["definition"]["plane"]["point"]["name"], "Peg");
+    assert_eq!(definition["definition"]["plane"]["line"]["feature"], spine);
+    assert_eq!(definition["definition"]["plane"]["point"]["feature"], pin);
     run(&mut s, "timeline.edit", json!({"feature": "Peg", "set": {"def.point": {"type": "point", "p": [5, 16, 17]}}}));
     let pl = plane(&s, "Ward");
     assert!(parallel(pl.normal(), Vec3::Z), "the plane stays square to the axis when the point moves");

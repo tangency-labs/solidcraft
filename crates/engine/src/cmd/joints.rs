@@ -1118,6 +1118,12 @@ fn axis_origin(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
 
     let axis_ref = match a_val {
         Value::String(name) => axis_side(s, name, cmd)?,
+        // A construction axis by name, as designs and scripts wrote it before it was kept by id
+        // (#28953).
+        Value::Object(o) if o.get("type").and_then(Value::as_str) == Some("construction") && o.get("feature").is_none() => {
+            let name = o.get("name").and_then(Value::as_str).ok_or_else(|| bad(cmd, "a construction axis needs its `feature` id"))?;
+            axis_side(s, name, cmd)?
+        }
         Value::Object(_) => serde_json::from_value(a_val.clone()).map_err(|e| bad(cmd, format!("invalid axis definition: {e}")))?,
         _ => return Err(bad(cmd, "`axis` must be an axis name (e.g. \"Z\", \"o:2/origin/X\", \"Axis1\") or an axis definition object")),
     };

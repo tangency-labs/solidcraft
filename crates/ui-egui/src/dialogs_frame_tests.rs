@@ -3139,7 +3139,8 @@ fn a_point_or_line_target_extends_the_member_to_it() {
     )
     .unwrap();
     let e = edit_dialog(&app, f, None).unwrap();
-    assert_eq!(e.inputs[1].items, [Sel::ConstructionPoint { name: "Stop".into(), feature: None }]);
+    let stop = app.session.doc.find_feature("Stop").unwrap().id;
+    assert_eq!(e.inputs[1].items, [Sel::ConstructionPoint { name: "Stop".into(), feature: Some(stop) }]);
 
     // A saved point goes back as the feature saved it, not as the pick that shows it: the
     // origin of the design here, a fixed point a snap leaves behind.
