@@ -80,7 +80,8 @@ impl Family {
             | OpKind::Tessellate
             | OpKind::Runtime
             | OpKind::Profiles
-            | OpKind::ControlNets => None,
+            | OpKind::ControlNets
+            | OpKind::MeshFit => None,
         }
     }
 
