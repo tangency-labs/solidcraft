@@ -3718,9 +3718,12 @@ impl<O: SolutionObject> SpGlobalSolver<'_, '_, O> {
         let op = self.base.operation;
         let tol = self.base.tolerance_3d;
 
-        // skip solving for points too far away to generate a solution
+        // skip solving for points too far away to generate a solution (not upstream: a single
+        // best minimum culls with at most the margin within which a solution merges into the
+        // best, [`GlobalSolver::cull_tolerance`])
         if op == SolverOperation::Minimize || op == SolverOperation::Normalize {
-            let mut dist = patch.pseudo_box.distance_to_point(test_pnt) - tol;
+            let mut dist =
+                patch.pseudo_box.distance_to_point(test_pnt) - self.base.cull_tolerance();
             if dist < 0.0 {
                 dist = 0.0;
             }
