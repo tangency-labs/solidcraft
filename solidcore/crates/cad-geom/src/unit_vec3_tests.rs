@@ -67,3 +67,81 @@ fn the_unit_vector_is_the_vector_normalisation_bit_for_bit() {
         Some(Vec3::new(0.0, 0.6, 0.8))
     );
 }
+
+/// The box of points moved by a map ([`Aabb3::of_moved`]) is the box of the moved copy an
+/// application makes, each point moved `x a + y b + z c + t` and then added in order, to the bit.
+mod moved_box {
+    use crate::Aabb3;
+    use cad_values::Vec3;
+
+    /// The application's move of a point (`m[0][0] * p.x + m[1][0] * p.y + ...`), the reference.
+    fn moved(m: &[[f64; 4]; 4], p: Vec3) -> Vec3 {
+        let c = |i: usize| m[0][i] * p.x + m[1][i] * p.y + m[2][i] * p.z + m[3][i];
+        Vec3::new(c(0), c(1), c(2))
+    }
+
+    fn bits(b: Aabb3) -> [u64; 6] {
+        [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z].map(f64::to_bits)
+    }
+
+    fn copy_box(m: &[[f64; 4]; 4], points: &[Vec3]) -> Aabb3 {
+        points.iter().map(|p| moved(m, *p)).collect()
+    }
+
+    #[test]
+    fn the_box_of_moved_points_is_the_moved_copys_to_the_bit() {
+        let mut seed = 28851_u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64 * 200.0 - 100.0
+        };
+        for _ in 0..200 {
+            let m = [
+                [next(), next(), next(), 0.0],
+                [next(), next(), next(), 0.0],
+                [next(), next(), next(), 0.0],
+                [next(), next(), next(), 1.0],
+            ];
+            let points: Vec<Vec3> = (0..50).map(|_| Vec3::new(next(), next(), next())).collect();
+            assert_eq!(
+                bits(Aabb3::of_moved(&points, &m)),
+                bits(copy_box(&m, &points))
+            );
+        }
+    }
+
+    /// The identity moves `-0.0` to `0.0`, so it gets no shortcut; points that move to numbers
+    /// not finite are skipped, and no points give the empty box.
+    #[test]
+    fn the_identity_and_the_special_values_move_as_the_copy_does() {
+        let id = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let zeros = [Vec3::new(-0.0, -0.0, -0.0), Vec3::new(-0.0, 1.0, 2.0)];
+        let b = Aabb3::of_moved(&zeros, &id);
+        assert_eq!(bits(b), bits(copy_box(&id, &zeros)));
+        assert_eq!(b.min.x.to_bits(), 0.0_f64.to_bits());
+        let odd = [
+            Vec3::new(f64::NAN, 0.0, 0.0),
+            Vec3::new(1e300, 0.0, 0.0),
+            Vec3::new(1.0, 2.0, 3.0),
+        ];
+        let big = [
+            [1e10, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [5.0, 0.0, 0.0, 1.0],
+        ];
+        assert_eq!(
+            bits(Aabb3::of_moved(&odd, &big)),
+            bits(copy_box(&big, &odd))
+        );
+        assert_eq!(Aabb3::of_moved(&odd, &big).min.x, 1e10 + 5.0);
+        assert_eq!(bits(Aabb3::of_moved(&[], &big)), bits(Aabb3::EMPTY));
+    }
+}
