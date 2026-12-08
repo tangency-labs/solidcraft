@@ -1040,6 +1040,19 @@ fn panel_layouts_are_bounded_trees_with_declared_actions() {
     assert!(!parse(&hidden).unwrap().runtime.unwrap().ui.unwrap().panels[0].initially_visible);
     hidden["runtime"]["ui"]["panels"][0]["initially_visible"] = json!("false");
     assert!(parse(&hidden).is_err());
+    assert_eq!(declarations.panels[0].default_height, None, "a panel leaves its height to the host unless it says otherwise");
+    let mut short = valid.clone();
+    short["runtime"]["ui"]["panels"][0]["default_height"] = json!(160);
+    assert_eq!(parse(&short).unwrap().runtime.unwrap().ui.unwrap().panels[0].default_height, Some(160.0));
+    for hostile in [json!(0), json!(-40), json!(1e40), json!("160"), json!(null), json!([160])] {
+        short["runtime"]["ui"]["panels"][0]["default_height"] = hostile.clone();
+        let parsed = parse(&short);
+        if hostile.is_null() {
+            assert_eq!(parsed.unwrap().runtime.unwrap().ui.unwrap().panels[0].default_height, None, "null is the same as leaving it out");
+        } else {
+            assert!(parsed.is_err(), "default_height {hostile} is refused");
+        }
+    }
     let mut importing = importer();
     importing["capabilities"] = json!(["formats@0.2", "ui@0.1"]);
     importing["runtime"]["ui"] = json!({"ui_version":1,"panels":[],"workspaces":[]});
@@ -1472,7 +1485,8 @@ fn an_importer_claims_extensions_needs_formats_and_never_mixes_with_commands() {
     refused(&|v| v["runtime"]["entries"][0]["extensions"] = json!(["xb_"]), "extensions");
     refused(&|v| v["runtime"]["entries"][0]["extensions"] = json!(["_"]), "extensions");
     refused(&|v| v["runtime"]["entries"][0]["extensions"] = json!(["X_B"]), "extensions");
-    refused(&|v| v["runtime"]["entries"][0]["extensions"] = json!(["x-b"]), "extensions");
+    refused(&|v| v["runtime"]["entries"][0]["extensions"] = json!(["-xb"]), "extensions");
+    refused(&|v| v["runtime"]["entries"][0]["extensions"] = json!(["xb-"]), "extensions");
     let mut underscored = importer();
     underscored["runtime"]["entries"][0]["extensions"] = json!(["x_b", "x_t", "xmt_txt"]);
     let u_runtime = parse(&underscored).unwrap().runtime.unwrap();
@@ -1515,6 +1529,20 @@ fn exporter() -> Value {
                     "input_schema":{"type":"object","properties":{"units":{"type":"string","enum":["mm","in"]}}}}],
         "limits":{"fuel":1000,"memory_mib":512,"deadline_ms":300000}
     }})
+}
+
+#[test]
+fn import_and_export_slots_match_hyphenated_extensions() {
+    let file = Path::new("Part.Sample-Bundle");
+    let mut importing = importer();
+    importing["runtime"]["entries"][0]["extensions"] = json!(["sample-bundle"]);
+    let runtime = parse(&importing).unwrap().runtime.unwrap();
+    assert_eq!(runtime.importer_for(file).map(|entry| entry.name.as_str()), Some("convert"));
+
+    let mut exporting = exporter();
+    exporting["runtime"]["entries"][0]["extensions"] = json!(["sample-bundle"]);
+    let runtime = parse(&exporting).unwrap().runtime.unwrap();
+    assert!(runtime.entries[0].writes(file));
 }
 
 #[test]

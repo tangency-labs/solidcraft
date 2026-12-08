@@ -688,9 +688,9 @@
       "measured": {
         "area_mm2": 9122.95856023932,
         "body_count": 1,
-        "edges": 18,
+        "edges": 17,
         "faces": 8,
-        "vertices": 12,
+        "vertices": 11,
         "volume_mm3": 47219.57183620124
       },
       "seconds": 0.079761114,
@@ -2001,5 +2001,5 @@
       "status": "pass"
     }
   },
-  "reason": "Loft (#17014): a smooth closed section has no stored start, so the seam of the circle to ellipse loft in 04-spline-profiles/012 ends on the ellipse at (30, 0, 38), where the chamber extrude's seam starts. The ellipse between them is one closed edge with one vertex, where it was two edges and two vertices: 77 edges and 51 vertices (78 and 52 before). Faces (28), volume and bounding box are unchanged, and the case's analytic volume check passes"
+  "reason": "Holes (#14424): a countersink's bore circle now starts on the cone's seam, so in 05-holes-and-taps/005-countersink the circle where the cone meets the bore is one closed edge with one vertex, where it was two edges and two vertices: 17 edges and 11 vertices (18 and 12 before). Faces (8), volume and area are unchanged"
 }

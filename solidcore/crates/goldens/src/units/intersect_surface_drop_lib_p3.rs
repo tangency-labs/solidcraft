@@ -105,7 +105,7 @@ fn put_curves(o: &mut Vec<f64>, curves: &[BSplineCurve]) -> Result<(), HarnessEr
 }
 
 fn put_record(o: &mut Vec<f64>, f: &DropCurveFail<NoObject>) -> Result<(), HarnessError> {
-    o.push(code(f.fail_status));
+    o.push(code(f.outcome.status()));
     o.push(f.from_call as f64);
     o.push(f64::from(f.create_path_type as u8));
     o.push(if f.has_context { 1.0 } else { 0.0 });

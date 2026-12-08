@@ -119,12 +119,14 @@ use crate::geom::solution_array::{
 use crate::geom::tol::{is_zero, ZONE_TOL_3D};
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{Point3, Vec3};
+use crate::intersect::surface_drop_lib::knot_lines::KnotLines;
 use crate::kernel::Kernel;
 use crate::math::{max2, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::p2::BoundingBoxRequest;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::SurfParamType;
+use crate::nurbs::knots::Side;
 use crate::nurbs::math::gamma;
 use crate::surface::surface::p1::SurfaceSolveContext;
 use crate::surface::surface::p2::surface_cache;
@@ -223,6 +225,7 @@ impl TsectPnt {
             deviation: 0.0,
             user_doubles: [0.0; MAX_USER_DOUBLES],
             user_pointer: [None, None],
+            corner: false,
         }
     }
 }
@@ -375,6 +378,125 @@ struct BoundaryWork {
     edge_crossings: Vec<TsectPnt>,
     /// `sDegeneratePoints`, `s3DPoints`, `sSurfIndex`.
     degenerate: Vec<DegeneratePoint>,
+}
+
+/// Certify the narrow case of a polynomial quadratic boundary against an
+/// axis-aligned bilinear grid. Both parameters must be on the same monotone
+/// side of the quadratic's turning point, and a better solve must witness
+/// the only plane root on that side. Anything outside this case is unchanged.
+fn redundant_quadratic_grid_seed(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+    boundary: &Curve,
+    interval: &Extent1d,
+    seed: &Solution<()>,
+    solutions: &[Solution<()>],
+    mut admitted_crossing: impl FnMut(f64, Point2) -> bool,
+) -> Option<bool> {
+    let SurfaceKind::BSpline(grid) = surface.kind() else {
+        return None;
+    };
+    let net = grid.gw_nurb()?;
+    if net.degrees() != (1, 1) {
+        return None;
+    }
+    let points = net.cpts();
+    let mut points = points.iter().flatten();
+    let first = points.next()?.to_array();
+    let unit = |p: [f64; 4]| {
+        p.iter().all(|x| x.is_finite())
+            && p[2] != crate::nurbs::math::NOZ
+            && (p[3] == 1.0 || p[3] == crate::nurbs::math::NOW)
+    };
+    if !unit(first) {
+        return None;
+    }
+    let mut constant = [true; 3];
+    for p in points {
+        let q = p.to_array();
+        if !unit(q) {
+            return None;
+        }
+        for ((same, x), f) in constant.iter_mut().zip(q).zip(first) {
+            *same &= x == f;
+        }
+    }
+    let mut axes = (0..3).filter(|&i| constant.get(i).copied().unwrap_or(false));
+    let axis = axes.next()?;
+    if axes.next().is_some() {
+        return None;
+    }
+    let pieces = crate::blend::blend_corner::on_face::bezier_spans(k, boundary).ok()??;
+    let [([lo, hi], points)] = pieces.as_slice() else {
+        return None;
+    };
+    let [a, b, c] = points.as_slice() else {
+        return None;
+    };
+    if *lo != interval.min() || *hi != interval.max() || hi <= lo {
+        return None;
+    }
+    if [a, b, c].into_iter().any(|p| p[3] != 1.0) {
+        return None;
+    }
+    let plane = *first.get(axis)?;
+    let [a0, a1, a2] = [*a.get(axis)?, *b.get(axis)?, *c.get(axis)?];
+    let eps = 128.0
+        * f64::EPSILON
+        * plane
+            .abs()
+            .max(a0.abs())
+            .max(a1.abs())
+            .max(a2.abs())
+            .max(1.0);
+    let [p0, p1, p2] = [a0 - plane, a1 - plane, a2 - plane];
+    let (d0, d1) = (p1 - p0, p2 - p1);
+    if d0.abs() <= eps || d1.abs() <= eps || d0.is_sign_positive() == d1.is_sign_positive() {
+        return None;
+    }
+    let pivot = d0 / (d0 - d1);
+    let norm = |t: f64| (t - *lo) / (*hi - *lo);
+    let s = norm(par(&seed.start, 0));
+    // Neither an endpoint nor a seed at the turning point is considered here.
+    let margin = EFF_ZERO_SQRT;
+    if !(s > margin && s < 1.0 - margin && (s - pivot).abs() > margin) {
+        return None;
+    }
+    let offset = |t: f64| (1.0 - t) * ((1.0 - t) * p0 + t * p1) + t * ((1.0 - t) * p1 + t * p2);
+    let pivot_offset = offset(pivot);
+    let side_offset = if s < pivot { p0 } else { p2 };
+    if !(offset(s).abs() > eps
+        && seed.start.solution_value > eps
+        && pivot_offset.abs() > eps
+        && side_offset.abs() > eps
+        && pivot_offset.is_sign_positive() != side_offset.is_sign_positive())
+    {
+        return None;
+    }
+    Some(solutions.iter().any(|hit| {
+        if hit.solution_type != SolutionType::SingleValue || hit.start.solution_value.abs() > eps {
+            return false;
+        }
+        let t = par(&hit.start, 0);
+        let u = norm(t);
+        if !(u > margin
+            && u < 1.0 - margin
+            && (u - pivot).abs() > margin
+            && (u < pivot) == (s < pivot)
+            && offset(u).abs() <= eps)
+        {
+            return false;
+        }
+        let uv = Point2::new(par(&hit.start, 1), par(&hit.start, 2));
+        if !domain.contains_point(uv, EFF_ZERO) {
+            return false;
+        }
+        match (boundary.evaluate_point(k, t), surface.evaluate_point(k, uv)) {
+            (Ok(p), Ok(q)) => p.distance(q) <= eps && admitted_crossing(t, uv),
+            _ => false,
+        }
+    }))
 }
 
 impl SurfaceIntersector<'_> {
@@ -651,6 +773,59 @@ impl SurfaceIntersector<'_> {
                         // point: no previous point)
                         if ignored(self.compute_point_values(k, uvs, &mut tsp, None, None))?
                             .is_none()
+                        {
+                            continue;
+                        }
+
+                        if tsp.point_type == IntersectionPointType::Crossing
+                            && sol.start.solution_value > self.this_approx_tol_3d / 100.0
+                            && redundant_quadratic_grid_seed(
+                                k,
+                                self.surface(other),
+                                &other_domain,
+                                &tgt_curve,
+                                &bsc_ivl,
+                                &sol,
+                                &solutions,
+                                |t, uv| {
+                                    let mut witness_uvs = [Point2::new(0.0, 0.0); 2];
+                                    *at_mut(&mut witness_uvs, this) = this_uv(t);
+                                    *at_mut(&mut witness_uvs, other) = uv;
+                                    // An exact solve is only a witness if the normal
+                                    // crossing-admission checks would keep it.
+                                    let regular = |side| {
+                                        matches!(
+                                            surface_is_singularity(
+                                                k,
+                                                self.surface(side),
+                                                *at(&witness_uvs, side),
+                                            ),
+                                            Ok(false)
+                                        )
+                                    };
+                                    if !regular(this) || !regular(other) {
+                                        return false;
+                                    }
+                                    let mut witness = TsectPnt::zeroed();
+                                    witness.point_type = IntersectionPointType::Unknown;
+                                    if !matches!(
+                                        ignored(self.compute_point_values(
+                                            k,
+                                            witness_uvs,
+                                            &mut witness,
+                                            None,
+                                            None,
+                                        )),
+                                        Ok(Some(()))
+                                    ) || witness.point_type != IntersectionPointType::Crossing
+                                    {
+                                        return false;
+                                    }
+                                    matches!(self.classify_boundary_point(k, &witness),
+                                        Ok(class) if !class.degenerate && !class.beside_seam)
+                                },
+                            ) == Some(true)
+                            && !self.classify_boundary_point(k, &tsp)?.degenerate
                         {
                             continue;
                         }
@@ -1395,6 +1570,147 @@ impl SurfaceIntersector<'_> {
         Ok(res)
     }
 
+    /// Not upstream (#18488): where the trace stalls at its last point `at` (its step no
+    /// longer moves the point, or every shorter one is refused)
+    /// beside a `C0` knot line of a surface across which a first derivative jumps, `at` is
+    /// put on that line and the point the trace goes on from is returned: `at` again,
+    /// evaluated from the line's other side and marked [`TsectPnt::corner`].
+    ///
+    /// Across such a line the surface's derivatives, and with them the curve's direction in
+    /// that surface's parameters, jump: a degree-1 profile's corner, or a degree-1 surface's
+    /// crease. The trace cannot step across the corner, since every step past the line is
+    /// solved from the wrong side's derivatives, and stops a rounding error before the line.
+    /// A line counts when `at` is within the parameter zero of it and the trace heads for it
+    /// ([`KnotLines::ahead_within_zero`]); within that zero a parameter is the knot, as
+    /// the drop takes it (`KnotLines::settle`). `at` keeps its curve parameter, is evaluated
+    /// from the side it came from, and must stay a crossing point whose two surface points
+    /// are within the approximation tolerance, with the span from the point before it
+    /// passing the span test again; the returned point must be a crossing point whose UV
+    /// tangents leave each line into its other side. Otherwise `None`, `at` is unchanged
+    /// and the trace stops there, as upstream's. A step that crosses a line is not
+    /// touched: only a stalled trace turns a corner.
+    ///
+    /// The point is evaluated and the span tested by this intersector's own methods, not
+    /// through `IntersectorVirtuals`: a trace that overrides them (the fillet trace) runs on
+    /// offset surfaces, which [`KnotLines::of_trace`] gives no lines, so it never gets here.
+    ///
+    /// # Errors
+    ///
+    /// Unported callees and cancellation in the evaluations; an unknown point id is
+    /// [`SolidError::InvalidInput`].
+    pub(crate) fn corner_at_stall(&mut self, k: &Kernel, at: TsectId) -> Result<Option<TsectPnt>> {
+        let last = self.point(at)?.clone();
+        if last.point_type != IntersectionPointType::Crossing {
+            return Ok(None);
+        }
+        let surfaces = [SrfIndex::First, SrfIndex::Second];
+        let mut uvs = surfaces.map(|s| last.uv_pos(s));
+        // each surface's (u side, v side) the trace comes from and goes to: the span
+        // ending at the knot (right) below it, the one starting there (left) above it
+        let mut came = [(Side::Left, Side::Left); 2];
+        let mut goes = came;
+        // the sign of the UV tangent's component that leaves each line into its other side
+        let mut leaving: [(Option<f64>, Option<f64>); 2] = [(None, None); 2];
+        let per_surface = surfaces
+            .into_iter()
+            .zip(&self.uv_domains)
+            .zip(uvs.iter_mut())
+            .zip(came.iter_mut().zip(goes.iter_mut()))
+            .zip(leaving.iter_mut());
+        for ((((s, domain), uv), (came, goes)), leaving) in per_surface {
+            let along = last.uv_deriv(s);
+            let lines = KnotLines::of_trace(self.surface(s), domain)?;
+            let Some(line) = lines.ahead_within_zero(*uv, along) else {
+                continue;
+            };
+            if !line.jumps_at(k, self.surface(s), *uv)? {
+                continue;
+            }
+            let (from, to, sign) = if line.offset(*uv) < 0.0 {
+                (Side::Right, Side::Left, 1.0)
+            } else {
+                (Side::Left, Side::Right, -1.0)
+            };
+            if line.direction == SurfParamType::U {
+                (came.0, goes.0, leaving.0) = (from, to, Some(sign));
+            } else {
+                (came.1, goes.1, leaving.1) = (from, to, Some(sign));
+            }
+            *uv = line.put_on(*uv);
+        }
+        if leaving == [(None, None); 2] {
+            return Ok(None);
+        }
+
+        // `at` on the lines, from `sides`: the same UV points, a crossing point, both
+        // surface points within the tolerance
+        let tol = self.this_approx_tol_3d;
+        let evaluate =
+            |previous: &TsectPnt, sides: [(Side, Side); 2]| -> Result<Option<TsectPnt>> {
+                let mut p = last.clone();
+                match self.compute_point_values_on(k, uvs, &mut p, Some(previous), None, sides) {
+                    Ok(()) => {}
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    Err(_) => return Ok(None),
+                }
+                let kept = surfaces
+                    .into_iter()
+                    .zip(uvs)
+                    .all(|(s, uv)| p.uv_pos(s) == uv);
+                let gap = p
+                    .srf_pos(SrfIndex::First)
+                    .distance(p.srf_pos(SrfIndex::Second));
+                p.curve_parameter = last.curve_parameter;
+                p.deviation = last.deviation;
+                p.corner = false;
+                Ok(
+                    (kept && gap <= tol && p.point_type == IntersectionPointType::Crossing)
+                        .then_some(p),
+                )
+            };
+        let Some(on) = evaluate(&last, came)? else {
+            return Ok(None);
+        };
+        let Some(mut corner) = evaluate(&on, goes)? else {
+            return Ok(None);
+        };
+        let into = |x: f64, sign: Option<f64>| sign.is_none_or(|sign| x * sign > 0.0);
+        let leaves = surfaces.into_iter().zip(leaving).all(|(s, (su, sv))| {
+            let d = corner.uv_deriv(s);
+            into(d.x, su) && into(d.y, sv)
+        });
+        if !leaves {
+            return Ok(None);
+        }
+
+        // the span ending at `at` is tested again with `at` on the lines, and `at` takes
+        // that span's deviation; `at` stays the second point of a corner it was already
+        // (a second line turned at the same point)
+        let mut on = on;
+        on.corner = last.corner;
+        *self.point_mut(at)? = on;
+        let before = match self.curve_points.as_slice() {
+            [.., before, last_id] if *last_id == at => Some(*before),
+            _ => None,
+        };
+        if let Some(before) = before {
+            let acc = match self.test_span_accuracy(k, before, at) {
+                Ok(acc) => Some(acc),
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => None,
+            };
+            let Some(acc) = acc.filter(|acc| acc.found_good_point) else {
+                *self.point_mut(at)? = last;
+                return Ok(None);
+            };
+            if let Some(d) = acc.deviation_found {
+                self.point_mut(at)?.deviation = d;
+            }
+        }
+        corner.corner = true;
+        Ok(Some(corner))
+    }
+
     /// Not upstream (solidcraft#19261): the intersection point beside a seam, for the
     /// corrected UV points `uvs` of a trace step from `prev`, when they lie on the seam of a
     /// closed direction that runs along the curve there
@@ -1740,6 +2056,25 @@ pub fn update_tsect_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Size
     next: TsectId,
     new: TsectId,
 ) -> Result<()> {
+    let uvs = {
+        let new_tsp = v.intersector().point(new)?;
+        [
+            new_tsp.uv_pos(SrfIndex::First),
+            new_tsp.uv_pos(SrfIndex::Second),
+        ]
+    };
+    update_tsect_point_at_with(v, k, prev, next, new, uvs)
+}
+
+/// [`update_tsect_point_with`] with `next` put at `uvs` instead of the new point's own.
+pub fn update_tsect_point_at_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
+    v: &mut V,
+    k: &Kernel,
+    prev: TsectId,
+    next: TsectId,
+    new: TsectId,
+    uvs: [Point2; 2],
+) -> Result<()> {
     if prev == next {
         return Err(SolidError::invalid_input(
             OP_UPDATE,
@@ -1755,12 +2090,6 @@ pub fn update_tsect_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Size
 
     // get parameter Step between pPrev1 and rNextTSP
     let step = next_tsp.curve_parameter - prev_tsp.curve_parameter;
-
-    // get NewTSP UV values
-    let uvs = [
-        new_tsp.uv_pos(SrfIndex::First),
-        new_tsp.uv_pos(SrfIndex::Second),
-    ];
 
     // copy rNextTSP user values from pNewTSP
     next_tsp.user_doubles = new_tsp.user_doubles;
@@ -1783,6 +2112,40 @@ pub fn update_tsect_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Size
         p.curve_parameter = next_param;
     }
     Ok(())
+}
+
+/// Not upstream (#17218): the through point's uv on each surface, moved by whole periods
+/// (where `si` has one) to the image nearest `prev`'s uv.
+///
+/// A parameter is moved only where the span `prev` to `next` runs away from the through
+/// point's own value: a trace still running towards it (one that began a period over and
+/// comes round into the period, #18618) reaches the stored point there, as upstream, while
+/// one that has run on past the seam never comes back to it.
+fn periodic_uvs_near(
+    si: &SurfaceIntersector<'_>,
+    through: &TsectPnt,
+    prev: &TsectPnt,
+    next: &TsectPnt,
+) -> [Point2; 2] {
+    let mut uvs = [
+        through.uv_pos(SrfIndex::First),
+        through.uv_pos(SrfIndex::Second),
+    ];
+    for ((uv, periods), srf) in uvs
+        .iter_mut()
+        .zip(si.uv_periods.iter())
+        .zip([SrfIndex::First, SrfIndex::Second])
+    {
+        let (near, ahead) = (prev.uv_pos(srf), next.uv_pos(srf));
+        let [pu, pv] = *periods;
+        if let Some(p) = pu.filter(|_| (uv.x - ahead.x) * (ahead.x - near.x) <= 0.0) {
+            uv.x += p * ((near.x - uv.x) / p).round();
+        }
+        if let Some(p) = pv.filter(|_| (uv.y - ahead.y) * (ahead.y - near.y) <= 0.0) {
+            uv.y += p * ((near.y - uv.y) / p).round();
+        }
+    }
+    uvs
 }
 
 /// [`SurfaceIntersector::test_point`] on the intersector of `v`, the snapping
@@ -1818,17 +2181,27 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
         let on_through = v.landed_on_through_point(next, through)?;
 
         // if through point is on hermite curve from pPrev1 point to rNextTSP point
+        let through_tsp = v.intersector().point(through)?.clone();
+        let uvs = periodic_uvs_near(
+            v.intersector(),
+            &through_tsp,
+            v.intersector().point(p1)?,
+            v.intersector().point(next)?,
+        );
+        let mut shifted = through_tsp;
+        *shifted.uv_pos_mut(SrfIndex::First) = uvs[0];
+        *shifted.uv_pos_mut(SrfIndex::Second) = uvs[1];
         if on_through
             || is_point_on_tsect_curve(
                 k,
-                v.intersector().point(through)?,
+                &shifted,
                 v.intersector().point(p1)?,
                 v.intersector().point(next)?,
                 tol,
             )?
         {
             // modify the rNextTSP to correspond to the through point
-            update_tsect_point_with(v, k, p1, next, through)?;
+            update_tsect_point_at_with(v, k, p1, next, through, uvs)?;
 
             // remove the through point from the list - we're done with it
             unlink(&mut v.intersector_mut().through_points, through);
@@ -1935,8 +2308,10 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
         }
     }
 
-    // If we have a start point check for a closed curve situation
-    if let Some(sp) = v.intersector().start_point {
+    // If we have a start point check for a closed curve situation (not upstream: a boundary
+    // start point too)
+    let start_point = v.intersector().start_point;
+    if let Some(sp) = start_point.or_else(|| v.intersector().boundary_start) {
         // Don't check if we are only starting the curve
         if prev1 != Some(sp) {
             let p1 = need_prev()?;
@@ -1947,14 +2322,29 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
                 .curve_points
                 .get(n.saturating_sub(2))
                 .copied();
+            // Not upstream: a step that lands on the boundary start point is back at it. A
+            // curve that touches the boundary there is clipped to the boundary at the touch, so
+            // its step lands on the point exactly, and the span test leaves a span's ends out.
+            let landed = start_point.is_none() && {
+                let i = v.intersector();
+                let (a, b) = (i.point(sp)?, i.point(next)?);
+                let same_uv = |s: SrfIndex, d: usize| {
+                    let domain = i.uv_domains.get(d).map_or(0.0, Extent2d::max_dimension);
+                    a.uv_pos(s).distance(b.uv_pos(s)) < EFF_ZERO * (1.0 + domain)
+                };
+                a.crv_pos().distance(b.crv_pos()) < tol
+                    && same_uv(SrfIndex::First, 0)
+                    && same_uv(SrfIndex::Second, 1)
+            };
             if prev2 != Some(sp)
-                && is_point_on_tsect_curve(
-                    k,
-                    v.intersector().point(sp)?,
-                    v.intersector().point(p1)?,
-                    v.intersector().point(next)?,
-                    tol,
-                )?
+                && (landed
+                    || is_point_on_tsect_curve(
+                        k,
+                        v.intersector().point(sp)?,
+                        v.intersector().point(p1)?,
+                        v.intersector().point(next)?,
+                        tol,
+                    )?)
             {
                 // Have found loop around
                 update_tsect_point_with(v, k, p1, next, sp)?;
@@ -2585,6 +2975,69 @@ mod tests {
         assert_eq!(si.test_point(&Kernel::default(), next).expect("test"), None);
         assert!(si.through_points().is_empty());
         assert!(si.clipped_by_through_point);
+    }
+
+    /// A through point at v 0.03 against a span at v 0.98..1.08: (matched, next v, stored v).
+    fn through_point_one_period_away(period: Option<f64>) -> (bool, f64, f64) {
+        through_point_one_period_away_on(period, [0.98, 1.08])
+    }
+
+    /// As [`through_point_one_period_away`], the span running from v `span[0]` to `span[1]`.
+    fn through_point_one_period_away_on(period: Option<f64>, span: [f64; 2]) -> (bool, f64, f64) {
+        let k = &Kernel::default();
+        let (a, b) = two_planes();
+        let mut si = intersector(k, &a, &b);
+        si.uv_periods[1][1] = period;
+        let with_v = |mut p: TsectPnt, u: f64, v: f64| {
+            *p.uv_pos_mut(SrfIndex::Second) = Point2::new(u, v);
+            p
+        };
+        let p0 = si.alloc_point(with_v(crossing(&si, 0.2, 0.0), 0.2, span[0]));
+        let th = si.alloc_point(with_v(crossing(&si, 0.4, -1.0), 0.4, 0.03));
+        let next = si.alloc_point(with_v(crossing(&si, 0.6, 0.4), 0.6, span[1]));
+        si.add_point_to_curve(p0).expect("curve");
+        si.add_through_point(th).expect("through");
+        si.test_point(k, next).expect("test");
+        let matched = si.through_points().is_empty();
+        let next_v = si.point(next).expect("next").uv_pos(SrfIndex::Second).y;
+        let through_v = si
+            .point(th)
+            .expect("through point")
+            .uv_pos(SrfIndex::Second)
+            .y;
+        (matched, next_v, through_v)
+    }
+
+    /// #17218: a through point a period away in v matches once shifted; the stored one keeps its v.
+    #[test]
+    fn a_through_point_a_period_away_in_v_matches_once_shifted() {
+        let (matched, next_v, through_v) = through_point_one_period_away(Some(1.0));
+        assert!(matched, "the shifted through point lies on the span");
+        assert!((next_v - 1.03).abs() < 1e-9, "next v {next_v}");
+        assert!(
+            (through_v - 0.03).abs() < 1e-12,
+            "stored through v {through_v}"
+        );
+    }
+
+    /// #18618: a span a period over running back towards the through point's own v (a trace
+    /// that began past the seam and comes round into the period) does not take the copy a
+    /// period over: it reaches the stored point there, as upstream.
+    #[test]
+    fn a_through_point_is_not_shifted_for_a_span_running_towards_it() {
+        let (matched, next_v, through_v) =
+            through_point_one_period_away_on(Some(1.0), [1.08, 0.98]);
+        assert!(!matched, "the stored through point is ahead of the span");
+        assert!((next_v - 0.98).abs() < 1e-12, "next v {next_v}");
+        assert!((through_v - 0.03).abs() < 1e-12);
+    }
+
+    /// Without a period nothing is shifted, so the same through point is not matched.
+    #[test]
+    fn a_through_point_is_not_shifted_without_a_period() {
+        let (matched, _, through_v) = through_point_one_period_away(None);
+        assert!(!matched);
+        assert!((through_v - 0.03).abs() < 1e-12);
     }
 
     #[test]

@@ -2,9 +2,9 @@
 //! Absorption remains Transmission::extinction; scattering is a scalar collision
 //! rate in inverse millimetres, not an invented density or surface-opacity hack.
 use super::TransmissionError;
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_api::record::Vec3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -25,15 +25,15 @@ fn pattern(text: &str) -> Pattern {
 fn assembly() -> Session {
     let mut s = Session::default();
     let script = json!({"commands": [
-        {"command": "solid.box", "params": {"length": 420, "width": 120, "height": 10, "corner": [-60, -40, -10], "body_name": "Base plate"}},
+        {"command": "solid.box", "params": {"length": 420, "width": 120, "height": 10, "corner": [-60, -40, -10], "body_name": "Base plate", "name": "Shape A"}},
         {"command": "sketch.create", "params": {"plane": "XY", "name": "Bolt holes"}},
         {"command": "sketch.circle.center", "params": {"center": [40, 20], "diameter": 22}},
         {"command": "sketch.finish", "params": {}},
         {"command": "construct.plane.offset", "params": {"base": "XY", "offset": 150, "name": "Bolt line"}},
         {"command": "component.create", "params": {"name": "Column"}},
-        {"command": "solid.box", "params": {"length": 40, "width": 40, "height": 300, "corner": [0, 0, 0], "body_name": "Column web"}},
+        {"command": "solid.box", "params": {"length": 40, "width": 40, "height": 300, "corner": [0, 0, 0], "body_name": "Column web", "name": "Shape B"}},
         {"command": "component.create", "params": {"name": "Bolt M20", "parent": "Column"}},
-        {"command": "solid.cylinder", "params": {"radius": 10, "height": 80, "base": [20, -20, 80], "axis": "Y", "body_name": "Bolt shank"}},
+        {"command": "solid.cylinder", "params": {"radius": 10, "height": 80, "base": [20, -20, 80], "axis": "Y", "body_name": "Bolt shank", "name": "Shape C"}},
         {"command": "component.activate", "params": {"component": "Column"}},
         {"command": "occurrence.copy", "params": {"component": "Bolt M20", "translate": [0, 0, 120]}},
         {"command": "component.activate", "params": {"component": "root"}},
@@ -41,7 +41,7 @@ fn assembly() -> Session {
         {"command": "occurrence.copy", "params": {"component": "Bolt M20", "parent": "root", "translate": [150, 0, -60]}},
         {"command": "occurrence.copy", "params": {"component": "Bolt M20", "parent": "root", "translate": [190, 0, -60]}},
         {"command": "component.create", "params": {"name": "Washer M20"}},
-        {"command": "solid.cylinder", "params": {"radius": 18, "height": 3, "base": [20, -23, 80], "axis": "Y", "body_name": "Washer"}},
+        {"command": "solid.cylinder", "params": {"radius": 18, "height": 3, "base": [20, -23, 80], "axis": "Y", "body_name": "Washer", "name": "Shape D"}},
         {"command": "component.activate", "params": {"component": "root"}}
     ]});
     if let Err(e) = s.run_script(&script) {
@@ -244,12 +244,12 @@ fn every_kind_is_counted_whatever_is_listed() {
     // `bolt`: six placements, six shanks, the Bolt holes sketch, the Bolt line plane, no joint, no canvas.
     let counts = |search: &crate::browser_find::Search| Kind::ALL.map(|k| search.count(k));
     let all = find(&s, Some(&pattern("bolt")), &[]);
-    assert_eq!(counts(&all), [6, 6, 1, 1, 0, 0]);
+    assert_eq!(counts(&all), [6, 6, 1, 1, 0, 0, 0, 0]);
     let bodies = find(&s, Some(&pattern("bolt")), &[Kind::Body]);
-    assert_eq!((bodies.total, counts(&bodies)), (6, [6, 6, 1, 1, 0, 0]));
-    assert_eq!(counts(&find_within(&s, Some(&pattern("bolt")), &[Kind::Sketch], 0, usize::MAX)), [6, 6, 1, 1, 0, 0]);
+    assert_eq!((bodies.total, counts(&bodies)), (6, [6, 6, 1, 1, 0, 0, 0, 0]));
+    assert_eq!(counts(&find_within(&s, Some(&pattern("bolt")), &[Kind::Sketch], 0, usize::MAX)), [6, 6, 1, 1, 0, 0, 0, 0]);
     // No text: every kind the design has.
-    assert_eq!(counts(&find(&s, None, &[Kind::Joint])), [9, 10, 1, 1, 1, 0]);
+    assert_eq!(counts(&find(&s, None, &[Kind::Joint])), [9, 10, 1, 1, 1, 0, 10, 0]);
 }
 
 #[test]
@@ -319,7 +319,7 @@ fn browser_find_checks_its_params() {
         json!({"kinds": "body"}),
         json!({"kinds": ["bodies"]}),
         json!({"kinds": [1]}),
-        json!({"kinds": ["body", "body", "body", "body", "body", "body", "body"]}),
+        json!({"kinds": ["body", "body", "body", "body", "body", "body", "body", "body", "body"]}),
         json!({"text": null, "kinds": null}),
         json!({"text": "bolt", "kinds": [null]}),
     ] {
@@ -438,4 +438,55 @@ fn canvases_are_found_counted_and_filtered_by_kind() {
     assert_eq!(listed["found"][0]["name"], "Side blueprint");
     assert_eq!(listed["found"][0]["key"], side.to_string());
     assert!(listed["found"][0].get("item").is_none());
+}
+
+#[test]
+fn features_are_searchable_by_name_and_kind_in_each_placement() {
+    let mut s = assembly();
+    let result = run(&mut s, "browser.find", json!({"text":"shape c", "kinds":["feature"]}));
+    assert_eq!(result["total"], 6);
+    let feature = s.doc.find_feature("Shape C").unwrap().id;
+    let found = result["found"].as_array().unwrap();
+    assert!(found.iter().all(|row| row["kind"] == "feature" && row["item"] == json!({"type":"feature","id":feature})));
+    let paths: std::collections::HashSet<_> = found.iter().map(|row| row["path"].to_string()).collect();
+    assert_eq!(paths.len(), 6);
+}
+
+#[test]
+fn groups_are_searchable_by_name_and_kind_across_folders_and_placements() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Body1"}));
+    let fasteners = run(&mut s, "browser.group", json!({"folder": "bodies", "name": "Fasteners", "items": ["Body1"]}))["group"].as_u64().unwrap();
+    let bolts = run(&mut s, "browser.group", json!({"folder": "bodies", "name": "Hex Bolts", "parent": fasteners}))["group"].as_u64().unwrap();
+    let sketch_group = run(&mut s, "browser.group", json!({"folder": "sketches", "name": "Layout Sketches"}))["group"].as_u64().unwrap();
+
+    // Exact #26235 repro: searching for the group name finds the group.
+    let direct = run(&mut s, "browser.find", json!({"text": "Fasteners"}));
+    assert_eq!(direct["total"], 1, "{direct}");
+    assert_eq!(direct["found"][0]["kind"], "group");
+    assert_eq!(direct["found"][0]["name"], "Fasteners");
+    assert_eq!(direct["found"][0]["key"], fasteners.to_string());
+    assert!(direct["found"][0].get("item").is_none());
+
+    // Filtering by kinds: ["group"] lists every group across folders.
+    let only_groups = run(&mut s, "browser.find", json!({"kinds": ["group"]}));
+    assert_eq!(only_groups["total"], 3, "{only_groups}");
+    let keys: Vec<String> = only_groups["found"].as_array().unwrap().iter().map(|r| r["key"].as_str().unwrap().to_string()).collect();
+    assert_eq!(keys, [fasteners.to_string(), bolts.to_string(), sketch_group.to_string()]);
+
+    // Groups inside a placed component are returned per occurrence with the placement path.
+    let created = run(&mut s, "component.create", json!({"name": "Bracket"}));
+    let comp = created["component"].as_u64().unwrap();
+    let occ1 = created["occurrence"].as_u64().unwrap();
+    let hardware = run(&mut s, "browser.group", json!({"component": comp, "folder": "bodies", "name": "Hardware"}))["group"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let occ2 = run(&mut s, "occurrence.copy", json!({"component": "Bracket", "translate": [40, 0, 0]}))["occurrence"].as_u64().unwrap();
+
+    let placed = run(&mut s, "browser.find", json!({"text": "hard*", "kinds": ["group"]}));
+    assert_eq!(placed["total"], 2, "{placed}");
+    let found = placed["found"].as_array().unwrap();
+    let hardware_key = hardware.to_string();
+    assert!(found.iter().all(|row| row["kind"] == "group" && row["key"].as_str() == Some(hardware_key.as_str())));
+    assert_eq!(found[0]["path"], json!([occ1]));
+    assert_eq!(found[1]["path"], json!([occ2]));
 }
