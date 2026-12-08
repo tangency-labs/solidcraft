@@ -236,7 +236,7 @@
     "cmd.select.boundary": "Hautatu muga",
     "cmd.select.edge_loop": "Hautatu ertz-begizta",
     "cmd.select_mode": "Hautapen-modua",
-    "cmd.select_sharp_edges": "Hautatu ertz bizkorrak",
+    "cmd.select_sharp_edges": "Hautatu ertz zorrotzak",
     "cmd.selection_get": "Lortu hautapena",
     "cmd.settings_profile_apply": "Aplikatu ezarpen-profila",
     "cmd.settings_profile_delete": "Ezabatu ezarpen-profila",
