@@ -3014,9 +3014,9 @@ fn recover_numbered_projected_face(body: &ModelBody, name: &str, pick: Vec3) -> 
 /// the whole face whatever piece it was saved on; no other feature may use this.
 fn recover_numbered_round_face(body: &ModelBody, name: &str, pick: Vec3) -> Option<(usize, Vec3)> {
     let (face, _) = numbered_whole_face(body, name, pick)?;
-    let record = body.body.record().faces.get(face)?;
+    let exact = body.body.face_exact(face)?;
     let round = matches!(
-        record.surface,
+        exact.surface,
         solidcraft_kernel::api::record::brep::Surface::Cylinder { .. } | solidcraft_kernel::api::record::brep::Surface::Cone { .. }
     );
     if !round {
@@ -3079,9 +3079,9 @@ fn recover_renumbered_round_face(body: &ModelBody, name: &str, pick: Vec3) -> Op
         }
     }
     let face = found?;
-    let record = body.body.record().faces.get(face)?;
+    let exact = body.body.face_exact(face)?;
     let round = matches!(
-        record.surface,
+        exact.surface,
         solidcraft_kernel::api::record::brep::Surface::Cylinder { .. } | solidcraft_kernel::api::record::brep::Surface::Cone { .. }
     );
     (round && names.info.get(face)?.verified).then(|| on_face(body, face, pick)).flatten()

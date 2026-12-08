@@ -3665,7 +3665,19 @@ impl Session {
         path: Option<&str>,
         validation: solidcraft_kernel::Validation,
     ) -> (Self, Vec<String>) {
-        Self::opened_at_validating_inner(doc, saved, path, validation, true)
+        Self::opened_at_validating_inner(doc, saved, path, validation, false, true)
+    }
+
+    /// Read-only linked-design open: adopts a thinned cache's final state without re-evaluating
+    /// omitted intermediate states when the final state is already cached and valid (#27286),
+    /// and skips provenance chain disk reads that linked-design loading does not use.
+    pub(crate) fn opened_at_validating_with_repairs_final_only(
+        doc: Document,
+        saved: Option<&solidcraft_doc::SavedModel>,
+        path: Option<&str>,
+        validation: solidcraft_kernel::Validation,
+    ) -> (Self, Vec<String>) {
+        Self::opened_at_validating_inner(doc, saved, path, validation, true, false)
     }
 
     /// [`Self::opened_at_validating_with_repairs`] without re-opening the container on disk to read
@@ -3677,7 +3689,7 @@ impl Session {
         path: Option<&str>,
         validation: solidcraft_kernel::Validation,
     ) -> (Self, Vec<String>) {
-        Self::opened_at_validating_inner(doc, saved, path, validation, false)
+        Self::opened_at_validating_inner(doc, saved, path, validation, false, false)
     }
 
     fn opened_at_validating_inner(
@@ -3685,6 +3697,7 @@ impl Session {
         saved: Option<&solidcraft_doc::SavedModel>,
         path: Option<&str>,
         validation: solidcraft_kernel::Validation,
+        final_only: bool,
         read_provenance: bool,
     ) -> (Self, Vec<String>) {
         // A design saved without linked bodies: what could not be read is said by its feature.
@@ -3697,8 +3710,32 @@ impl Session {
             super::component_link::LinkedRead::All,
             &mut repairs,
         );
-        let session = Self::opened_validating(doc, saved, validation);
-        let opened = if read_provenance { session.located(path) } else { session.located_with(path, None) };
+        // Body-name pinning and dropped-link-name pinning (`#17229`) inspect per-feature results;
+        // fall back to full validation when the document statically needs either, or when the
+        // adopted final state reveals unpinned/unreserved body names.
+        let opened = if final_only && !Self::doc_needs_body_name_pinning(&doc) && !Self::doc_has_dropped_link_names(&doc) {
+            let mut session = Self::opened_validating_final_only(doc, saved, validation);
+            if session.model.has_unkept() {
+                if session.final_state_needs_body_name_pinning() {
+                    let fallback = Self::opened_validating((*session.doc).clone(), saved, validation);
+                    if read_provenance { fallback.located(path) } else { fallback.located_with(path, None) }
+                } else {
+                    session.path = path.map(str::to_owned);
+                    // `follow_design_token` reads only `Arc::downgrade(&self.doc)` (no intermediate
+                    // feature results); pinning checks already ran above or fell back.
+                    session.follow_design_token();
+                    session.saved = session.doc.clone();
+                    session
+                }
+            } else if read_provenance {
+                session.located(path)
+            } else {
+                session.located_with(path, None)
+            }
+        } else {
+            let session = Self::opened_validating(doc, saved, validation);
+            if read_provenance { session.located(path) } else { session.located_with(path, None) }
+        };
         for warning in warnings {
             log::warn!("{}: {warning}", path.unwrap_or("design"));
         }
