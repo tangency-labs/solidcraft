@@ -1231,6 +1231,24 @@ fn a_line_picked_under_the_pointer_draws_no_view() {
     assert_ne!(drawn_serial(&s), before, "a view drawn again moves the serial");
 }
 
+/// A picked line says how far its view is turned on the sheet, as the line is drawn (#27445): a
+/// dimension's direction is read on the view's own axes, so a Dimension tool turns the line back.
+#[test]
+fn a_picked_line_says_its_views_turn() {
+    use crate::drawing_dimension_paper::Turn;
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let d = s.drawing("test").unwrap().clone();
+    let centre = super::views_on(&s, &d, sheet).unwrap().into_iter().find(|(id, ..)| *id == front).map(|(.., c)| c).unwrap();
+    for turn in [0.0, 30.0, 90.0] {
+        run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"rotation": turn}}));
+        let hit = line_at(&mut s, sheet, centre, 50.0).unwrap().unwrap();
+        assert_eq!((hit.view, hit.turn), (front, Turn::of(turn)));
+        let Some(Seg2::Line { a, b }) = hit.path.first().copied() else { panic!("a straight edge: {:?}", hit.path) };
+        let run = hit.turn.back(b) - hit.turn.back(a);
+        assert!(run.x.abs() < 1e-9 || run.y.abs() < 1e-9, "turned {turn}: the box's edge is along the view's own axes: {run:?}");
+    }
+}
+
 /// The window's sheet never waits for the search for a font to fall back to: a title block text in
 /// a script the drawing's font lacks is off the sheet until the search answers, `step` says there
 /// is more to do though no view is waiting, and the settled sheet is the one `build` gives (which
@@ -2674,9 +2692,14 @@ fn a_view_past_the_sheets_records_leaves_out_only_itself() {
         let (scene, states, ..) = assemble_for_test(&record, Projection::Third, &labels(&record), &[], &[], views).unwrap().finish().unwrap();
         let statuses: Vec<&'static str> = states.iter().map(|v| v.status.name()).collect();
         assert_eq!(statuses, ["drawn", "failed", "drawn"]);
+        // Each view's own count, the refused one's too.
+        assert_eq!(states.iter().map(|v| v.records).collect::<Vec<_>>(), [Some(left - 20), Some(32), Some(20)]);
         let records = scene.groups.iter().map(Group::records).sum::<usize>() + fonts(&scene);
         assert_eq!((scene.groups.len(), records), (empty.groups.len() + 2, MAX_RECORDS));
         assert!(matches!(&states[1].status, Status::Failed(why) if why.contains("put it on another sheet")), "{:?}", states[1]);
+        // It says what the view needs and what the sheet holds, so it reads as the sheet being full.
+        let said = format!("its lines need 32 records and the sheet already holds {} of a paper scene's {MAX_RECORDS}:", MAX_RECORDS - 20);
+        assert!(matches!(&states[1].status, Status::Failed(why) if why.starts_with(&said)), "{:?}", states[1]);
     }
 }
 
@@ -9498,6 +9521,52 @@ fn a_section_view_draws_its_cutting_line_with_arrows_and_letter_on_its_parent() 
     assert!(letters.iter().all(|text| text.text == "A"), "each run reads the letter");
     let (a, b) = (letters[0].origin, letters[1].origin);
     assert!((b.x - a.x).abs() < 1e-9 && (b.y - a.y - 40.0).abs() < 1e-9, "the letters at the two ends: {a:?} {b:?}");
+}
+
+/// A detail or section moved to a sheet of its own keeps its mark on the parent (#26730): the
+/// parent's sheet still draws the detail's outline and the section's cut, and the child's sheet
+/// keeps its label text alone, as ISO 128 puts a mark on the parent wherever the child's label sits.
+#[test]
+fn a_moved_detail_and_section_keep_their_mark_on_the_parent() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let made = run(
+        &mut s,
+        "drawing.view.detail",
+        json!({"parent": ids::encode(front), "boundary": {"circle": {"centre": [100.0, 20.0], "radius": 10.0}}, "place": {"at": [300.0, 100.0]}}),
+    );
+    let detail = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let made = run(
+        &mut s,
+        "drawing.view.section",
+        json!({"parent": ids::encode(front), "line": {"kind": "full", "points": [[50.0, -10.0], [50.0, 70.0]], "arrows": "right"}, "place": {"at": [300.0, 60.0]}}),
+    );
+    let section = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    run(&mut s, "drawing.sheet.add", json!({"name": "Other"}));
+    let other = s.drawing("test").unwrap().sheets.iter().find(|x| x.id != sheet).unwrap().id;
+    run(&mut s, "drawing.view.move_to_sheet", json!({"view": ids::encode(detail), "sheet": "Other", "break_alignment": true}));
+    run(&mut s, "drawing.view.move_to_sheet", json!({"view": ids::encode(section), "sheet": "Other", "break_alignment": true}));
+    // The parent's sheet keeps both marks: the detail's closed outline and the section's arrows.
+    let scene = built(&s, sheet);
+    let marks = |scene: &SheetScene, view: u64, filled: bool| {
+        scene.scene.groups.iter().any(|g| {
+            g.object == view
+                && g.kind == ObjectKind::ViewLabel
+                && g.items.iter().any(|i| match i {
+                    Item::Stroke { closed: true, .. } => !filled,
+                    Item::Fill { .. } => filled,
+                    _ => false,
+                })
+        })
+    };
+    assert!(marks(&scene, detail, false), "the detail's mark stays on its parent's sheet");
+    assert!(marks(&scene, section, true), "the section's cut stays on its parent's sheet");
+    // The child's sheet keeps its label text and none of the marks: the parent isn't there to draw
+    // them on, and the letters read the child's label.
+    let on_other = built(&s, other);
+    assert!(!marks(&on_other, detail, false), "the detail's mark is not on the child's sheet");
+    assert!(!marks(&on_other, section, true), "the section's cut is not on the child's sheet");
+    let lettered = |view: u64| on_other.scene.groups.iter().any(|g| g.object == view && g.items.iter().any(|i| matches!(i, Item::Text(_))));
+    assert!(lettered(detail) && lettered(section), "each label text is on the child's sheet");
 }
 
 /// A section view's cutting line on its parent (#26788): the narrow chain line along its whole path,
