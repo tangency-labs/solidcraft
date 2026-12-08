@@ -705,17 +705,21 @@ fn check(app: &mut SolveApp, e: &str, unit: &str) -> Result<String, String> {
 /// `(unit, expression)` so unchanged frames and view-only updates do not re-evaluate (#28252).
 pub(super) fn check_cached(app: &mut SolveApp, d: &mut ParamsDialog, e: &str, unit: &str) -> Result<String, String> {
     let rev_key = (app.session.document_id.clone(), app.session.model_revision());
-    if d.expr_cache.as_ref().is_none_or(|(k, _)| *k != rev_key) {
-        d.expr_cache = Some((rev_key, std::collections::HashMap::new()));
-    }
-    let cache = &mut d.expr_cache.as_mut().expect("initialized above").1;
     let entry_key = (unit.to_owned(), e.to_owned());
-    if let Some(cached) = cache.get(&entry_key) {
+    if let Some((k, cache)) = &d.expr_cache
+        && *k == rev_key
+        && let Some(cached) = cache.get(&entry_key)
+    {
         return cached.clone();
     }
     let result = check(app, e, unit);
     d.edit_checks += 1;
-    cache.insert(entry_key, result.clone());
+    if d.expr_cache.as_ref().is_none_or(|(k, _)| *k != rev_key) {
+        d.expr_cache = Some((rev_key, std::collections::HashMap::new()));
+    }
+    if let Some((_, cache)) = d.expr_cache.as_mut() {
+        cache.insert(entry_key, result.clone());
+    }
     result
 }
 
