@@ -59,6 +59,33 @@ pub(crate) fn eval(doc: &Document, text: &str, kind: Kind) -> solidcraft_engine:
     doc.eval(&expression(doc, text, kind), kind)
 }
 
+/// Evaluate a value field where blank text means "not typed" (`None`), never handing `""` to
+/// the expression parser (#28157).
+pub(crate) fn eval_optional(doc: &Document, text: &str, kind: Kind) -> Option<solidcraft_engine::doc::Result<f64>> {
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| eval(doc, trimmed, kind))
+}
+
+/// Evaluate a zero-defaulted value field: blank text evaluates to `0.0` instead of an empty
+/// expression error (#28157).
+pub(crate) fn eval_or_zero(doc: &Document, text: &str, kind: Kind) -> solidcraft_engine::doc::Result<f64> {
+    eval_optional(doc, text, kind).unwrap_or(Ok(0.0))
+}
+
+/// Text to send to a command for a zero-defaulted value field: blank text becomes `0` in the
+/// field's unit so an emptied field never sends `""` to the expression parser (#28157).
+pub(crate) fn or_zero(doc: &Document, text: &str, kind: Kind) -> String {
+    if text.trim().is_empty() {
+        match kind {
+            Kind::Length => default(doc, "0"),
+            Kind::Angle => "0 deg".to_string(),
+            _ => "0".to_string(),
+        }
+    } else {
+        text.to_string()
+    }
+}
+
 /// Legacy bare literals are millimetres, including decimal-comma literals. An unchanged
 /// edit must identify that unit before the UI applies its current design-unit default.
 pub(crate) fn stored(doc: &Document, text: &str) -> String {
@@ -405,5 +432,20 @@ mod tests {
             let mm = eval(&doc, text, Kind::Length).unwrap();
             assert!((mm - inches * 25.4).abs() < 1e-9, "{text}: {mm}");
         }
+    }
+
+    #[test]
+    fn empty_value_helpers_never_send_blank_text_to_parser() {
+        let mm = Document::default();
+        let inches = Document { units: "in".into(), ..Document::default() };
+        assert!(eval_optional(&mm, "", Kind::Length).is_none());
+        assert!(eval_optional(&mm, "   ", Kind::Angle).is_none());
+        assert_eq!(eval_optional(&mm, "12", Kind::Length).unwrap().unwrap(), 12.0);
+        assert_eq!(eval_or_zero(&mm, "", Kind::Length).unwrap(), 0.0);
+        assert_eq!(eval_or_zero(&mm, "  ", Kind::Angle).unwrap(), 0.0);
+        assert_eq!(or_zero(&mm, "", Kind::Length), "0 mm");
+        assert_eq!(or_zero(&inches, "  ", Kind::Length), "0 in");
+        assert_eq!(or_zero(&mm, "", Kind::Angle), "0 deg");
+        assert_eq!(or_zero(&mm, "15 mm", Kind::Length), "15 mm");
     }
 }
