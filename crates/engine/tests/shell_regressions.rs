@@ -79,6 +79,24 @@ fn shell_saddle_corner_with_an_overhang_thinner_than_the_wall() {
     assert!((got - want).abs() < 1e-6 * want, "shell volume {got}, want {want}");
 }
 
+/// #17065: a 40 × 20 × 10 box with a 3 × 10 rib along the middle of its top (y 8.5 to 11.5, its
+/// whole length), shelled with the bottom open and a wall thicker than half the rib, was refused
+/// ("its walls meet", status 1042). The rib stays solid and the cavity is the box less its
+/// walls, `(40 - 2t) × (20 - 2t) × (10 - t)`.
+#[test]
+fn a_shell_thicker_than_half_a_rib_in_the_middle_of_a_face_keeps_the_rib_solid() {
+    for t in [1.6, 2.0] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40.0, "width": 20.0, "height": 10.0}));
+        run(&mut s, "solid.box", json!({"corner": [0.0, 8.5, 10.0], "length": 40.0, "width": 3.0, "height": 10.0, "operation": "join"}));
+        run(&mut s, "solid.shell", json!({"faces": [[20.0, 10.0, 0.0]], "thickness": t}));
+        sound(&s);
+        let want = 40.0 * 20.0 * 10.0 + 40.0 * 3.0 * 10.0 - (40.0 - 2.0 * t) * (20.0 - 2.0 * t) * (10.0 - t);
+        let got = volume(&s);
+        assert!((got - want).abs() < 1e-6 * want, "thickness {t}: shell volume {got}, want {want}");
+    }
+}
+
 fn volume(s: &Session) -> f64 {
     s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).map(|m| m.volume).unwrap_or(f64::NAN)).sum()
 }
