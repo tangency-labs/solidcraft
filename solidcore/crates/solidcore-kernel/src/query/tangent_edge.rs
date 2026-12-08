@@ -4447,8 +4447,14 @@ mod tests {
             let got = angle_lower_end(p, q);
             assert!(got > PI - 1e-12 && got <= PI, "|P| from {lo:e}: {got}");
         }
-        let square = angle_lower_end([Ivl::from(1.0), Ivl::from(0.0), Ivl::from(0.0)], Ivl::from(0.0));
-        assert!(square > FRAC_PI_2 - 1e-12 && square <= FRAC_PI_2, "{square}");
+        let square = angle_lower_end(
+            [Ivl::from(1.0), Ivl::from(0.0), Ivl::from(0.0)],
+            Ivl::from(0.0),
+        );
+        assert!(
+            square > FRAC_PI_2 - 1e-12 && square <= FRAC_PI_2,
+            "{square}"
+        );
     }
 
     /// `P` and `Q` constant and in proportion (`P = Q / 2`): `G` and `R` are 0, so the bound is
