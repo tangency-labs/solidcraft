@@ -3949,9 +3949,16 @@ impl Body {
 
     /// Index of the edge closest to `p` (by polyline distance).
     pub fn nearest_edge(&self, p: Vec3, tol: f64) -> Result<Option<(usize, f64)>> {
-        let edges = self.edge_polylines(tol)?;
+        Ok(Body::nearest_edge_on_lines(&self.edge_polylines(tol)?, p))
+    }
+
+    /// The edge of `lines` (each edge's polyline, as [`Body::edge_polylines`] gives them) closest
+    /// to `p`, and its distance: what [`Body::nearest_edge`] answers from its polylines, for a
+    /// caller that samples them once for many points. Edges in order, a segment replacing the best
+    /// only when strictly nearer, so the first of equally near edges; `None` with no segment.
+    pub fn nearest_edge_on_lines(lines: &[Vec<Vec3>], p: Vec3) -> Option<(usize, f64)> {
         let mut best: Option<(usize, f64)> = None;
-        for (index, points) in edges.iter().enumerate() {
+        for (index, points) in lines.iter().enumerate() {
             for w in points.windows(2) {
                 if let (Some(a), Some(b)) = (w.first(), w.get(1)) {
                     let d = p.dist_to_segment(*a, *b);
@@ -3961,7 +3968,7 @@ impl Body {
                 }
             }
         }
-        Ok(best)
+        best
     }
 
     /// Where `p` lies against the body, decided exactly on its faces' surfaces and edges' curves

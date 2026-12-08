@@ -5565,18 +5565,19 @@ fn blend_candidates(st: &ModelState, edges: &[Vec3]) -> Option<Vec<usize>> {
     // Each pick finds its body among all of them: the read set is every body near any pick, and
     // a pick with no edge near it may take one anywhere.
     let mut all = Vec::new();
+    let mut lines = PickLines::default();
     for &p in edges {
         let near: Vec<usize> =
             st.bodies.iter().enumerate().filter(|(_, b)| b.outline_bounds().inflated(BLEND_REACH).contains(p)).map(|(i, _)| i).collect();
         let mut hit = false;
-        for b in near.iter().filter_map(|i| st.bodies.get(*i)) {
+        for (i, b) in near.iter().filter_map(|&i| Some((i, st.bodies.get(i)?))) {
             if b.body.is_mesh() {
                 return None;
             }
             let tol = (b.body.size() * 2e-3).max(1e-3);
             // A note names every body with an edge within twice this distance
             // ([`body_on_edge_noted`]): those too are among the bodies near.
-            hit |= matches!(b.body.nearest_edge(p, tol), Ok(Some((_, d))) if 2.0 * d + 1e-3 <= BLEND_REACH);
+            hit |= matches!(lines.nearest(i, &b.body, p, tol), Some((_, d)) if 2.0 * d + 1e-3 <= BLEND_REACH);
         }
         if !hit {
             return None;
@@ -13825,14 +13826,36 @@ fn blend_edge_reach(size: f64) -> f64 {
     size * 0.05 + 1e-3
 }
 
-/// How far `p` is from the nearest edge of `b`, when within [`blend_edge_reach`].
-fn edge_within_reach(b: &ModelBody, p: Vec3) -> Option<f64> {
+/// How far `p` is from the nearest edge of `b` (body `i` of the state), when within
+/// [`blend_edge_reach`]. The body's polylines come from `lines`, kept for one pass over the picks.
+fn edge_within_reach(lines: &mut PickLines, i: usize, b: &ModelBody, p: Vec3) -> Option<f64> {
     if b.body.is_mesh() {
         return None;
     }
     let size = b.body.size();
-    let (_, d) = b.body.nearest_edge(p, (size * 1e-3).max(1e-3)).ok()??;
+    let (_, d) = lines.nearest(i, &b.body, p, (size * 1e-3).max(1e-3))?;
     (d <= blend_edge_reach(size)).then_some(d)
+}
+
+/// Each body's edge polylines ([`Body::edge_polylines`]) for one pass over a command's edge
+/// picks, by body index, at one chord: sampled when a pick first asks for that body and dropped
+/// with the pass. [`Body::nearest_edge`] sampled every edge of the body again for each pick
+/// (#28834). `None`: the sampling failed, as `nearest_edge` then did for every pick.
+#[derive(Default)]
+struct PickLines(std::collections::HashMap<usize, (u64, Option<Vec<Vec<Vec3>>>)>);
+
+impl PickLines {
+    /// The edge of `body` (body `i` of the state) nearest `p` and its distance, as
+    /// `body.nearest_edge(p, tol)` gives them; `None` where that gives `Ok(None)` or an error.
+    fn nearest(&mut self, i: usize, body: &Body, p: Vec3, tol: f64) -> Option<(usize, f64)> {
+        let bits = tol.to_bits();
+        if self.0.get(&i).is_none_or(|(kept, _)| *kept != bits) {
+            #[cfg(test)]
+            cost_tests::count(|c| c.pick_samplings += 1);
+            self.0.insert(i, (bits, body.edge_polylines(tol).ok()));
+        }
+        Body::nearest_edge_on_lines(self.0.get(&i)?.1.as_deref()?, p)
+    }
 }
 
 /// Edge reference points re-found on the body, preserving each kept pick's index in `pts`: points
@@ -13943,7 +13966,7 @@ pub fn blend_target(state: &ModelState, body: &Option<crate::BodyName>, edges: &
         }
         solid_count += 1;
         sole_solid = i;
-        if let Some(d) = edge_within_reach(b, *p)
+        if let Some(d) = edge_within_reach(&mut PickLines::default(), i, b, *p)
             && best.is_none_or(|(_, bd)| d < bd)
         {
             best = Some((i, d));
@@ -14117,8 +14140,8 @@ fn body_on_edge(st: &ModelState, p: Vec3) -> Option<usize> {
 /// The body (index) an edge picked at `p` without a name lies on (within [`blend_edge_reach`]),
 /// and the note when `p` lies on edges of other bodies too: every body with an edge about as near
 /// as the nearest one, the window the `solid.fillet` command refuses such a pick with (#20517).
-fn body_on_edge_noted(st: &ModelState, p: Vec3) -> (Option<usize>, Option<String>) {
-    let near: Vec<(usize, f64)> = st.bodies.iter().enumerate().filter_map(|(i, b)| Some((i, edge_within_reach(b, p)?))).collect();
+fn body_on_edge_noted(st: &ModelState, lines: &mut PickLines, p: Vec3) -> (Option<usize>, Option<String>) {
+    let near: Vec<(usize, f64)> = st.bodies.iter().enumerate().filter_map(|(i, b)| Some((i, edge_within_reach(lines, i, b, p)?))).collect();
     let Some(&(chosen, d_min)) = near.iter().min_by(|a, b| a.1.total_cmp(&b.1)) else { return (None, None) };
     let mut names: Vec<&str> =
         near.iter().filter(|(_, d)| *d <= 2.0 * d_min + 1e-3).filter_map(|(i, _)| Some(st.bodies.get(*i)?.name.as_str())).collect();
@@ -14229,8 +14252,9 @@ fn blend_bodies(
         let mut out = Vec::with_capacity(pts.len());
         let mut notes = Vec::new();
         let mut lost = 0usize;
+        let mut lines = PickLines::default();
         for &p in pts {
-            let (on, note) = body_on_edge_noted(st, p);
+            let (on, note) = body_on_edge_noted(st, &mut lines, p);
             notes.extend(note);
             match on {
                 Some(ti) => out.push(BlendPickTarget::Body(ti)),
@@ -14248,6 +14272,7 @@ fn blend_bodies(
     let mut out = Vec::with_capacity(pts.len());
     let mut notes = Vec::new();
     let mut lost = 0usize;
+    let mut lines = PickLines::default();
     for (i, &p) in pts.iter().enumerate() {
         if let Some(stored) = f.edge_names.get(i).filter(|n| !n.is_empty()) {
             let Some(name) = trusted_edge_name(f, i, p) else {
@@ -14264,7 +14289,7 @@ fn blend_bodies(
                 }
             }
         } else {
-            let (on, note) = body_on_edge_noted(st, p);
+            let (on, note) = body_on_edge_noted(st, &mut lines, p);
             notes.extend(note);
             match on {
                 Some(ti) => out.push(BlendPickTarget::Body(ti)),

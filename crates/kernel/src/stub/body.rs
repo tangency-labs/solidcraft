@@ -639,6 +639,12 @@ impl Body {
         refused("the edge nearest a point")
     }
 
+    /// The edge of `lines` nearest `p`: none in the stub build, which measures no edge.
+    #[must_use]
+    pub fn nearest_edge_on_lines(_lines: &[Vec<Vec3>], _p: Vec3) -> Option<(usize, f64)> {
+        unanswered("Body::nearest_edge_on_lines", None)
+    }
+
     /// The face at point `p`.
     ///
     /// # Errors
