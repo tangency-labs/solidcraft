@@ -125,6 +125,12 @@ impl Used {
         self.0 & family.bit() != 0
     }
 
+    /// These and `family`.
+    #[must_use]
+    pub const fn with(self, family: Family) -> Used {
+        Used(self.0 | family.bit())
+    }
+
     /// The families used, in [`Family::ALL`] order.
     pub fn families(self) -> impl Iterator<Item = Family> {
         Family::ALL.into_iter().filter(move |f| self.has(*f))

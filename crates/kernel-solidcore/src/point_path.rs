@@ -261,9 +261,9 @@ pub fn project_onto_face(
 /// the face's normal there (its exact normal from the record) and `along`: SMLib's section curves
 /// on that face, as record curves on their intervals.
 pub fn face_section_along(body: &Body, face: usize, at: Vec3, along: Vec3) -> Result<Vec<(brep::Curve, [f64; 2])>> {
-    use solidcraft_kernel_services::brep::eval::SurfaceEval;
+    use solidcore_ops::eval_surface::ExactSurface;
     let f = body.record().faces.get(face).ok_or_else(|| KernelError::Invalid(format!("the body has no face {face}")))?;
-    let eval = SurfaceEval::new(f.parameters()).map_err(|e| KernelError::Failed(format!("face section: {e}")))?;
+    let eval = ExactSurface::new(f.parameters()).map_err(|e| KernelError::Failed(format!("face section: {e}")))?;
     let [[u0, u1], [v0, v1]] = f.domain;
     let size = body.size().max(1e-9);
     let uv = eval
