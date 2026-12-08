@@ -815,7 +815,7 @@ mod tests {
             for i in 0..32 {
                 let gap = 1e-15 * (1.0 + f64::from(i) / 32.0);
                 let source = Source::Line { start: [gap, gap, 0.0], direction: [1.0, 1.0, 0.0] };
-                let end = |t: f64| End { t, theta: (gap + t).atan2(gap + t), u: 0.0, v: 0.0, du: 0.0, dv: 0.0, d_theta: 0.0 };
+                let end = |t: f64| End { t, theta: det::atan2(gap + t, gap + t), u: 0.0, v: 0.0, du: 0.0, dv: 0.0, d_theta: 0.0 };
                 let verdict = match lift_bound(&ax, &source, [end(0.0), end(1.0)]) {
                     Ok(Verdict::Unbounded) => "unbounded".to_string(),
                     Ok(Verdict::Kink(at)) => format!("a kink at {at}"),
