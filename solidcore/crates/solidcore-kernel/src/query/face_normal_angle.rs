@@ -194,7 +194,10 @@ fn axial_interval(
         * (corners.iter().map(|p| p.length()).fold(0.0, f64::max) + o.length() + r0.abs());
     // the face may reach the apex, a point with no normal, but not past it into the other
     // nappe
-    let radii: Vec<f64> = corners.iter().map(|&p| r0 + slope * (p - o).dot(a)).collect();
+    let radii: Vec<f64> = corners
+        .iter()
+        .map(|&p| r0 + slope * (p - o).dot(a))
+        .collect();
     let m = slope.abs() * 2.0 * e + e;
     let sign = if radii.iter().all(|&r| r > -m) && radii.iter().any(|&r| r > m) {
         1.0

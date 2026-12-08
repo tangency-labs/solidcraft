@@ -1571,6 +1571,7 @@ fn a_body_of_unknown_naming_is_refused_by_the_check() {
 ///   cylinder, frustum or pointed tip's side proves its one angle; a bad index or direction is refused.
 #[test]
 fn a_face_normal_angle_interval_holds_every_normal_s_angle() {
+    use solidcore_ops::sweep::{revolve, Curve};
     all_fixes();
     let b = make_box([0.0, 0.0, 0.0], [1.0, 2.0, 3.0]).unwrap();
     let (_, order) = b.to_record().unwrap();
@@ -1708,7 +1709,6 @@ fn a_face_normal_angle_interval_holds_every_normal_s_angle() {
     }
     // A pointed tip, (r, z) from (10, 10) to the apex (0, 20): from down its normals are
     // all three eighths of a turn.
-    use solidcore_ops::sweep::{revolve, Curve};
     let pts = [
         [0.0, 0.0, 0.0],
         [10.0, 0.0, 0.0],

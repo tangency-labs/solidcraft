@@ -651,6 +651,12 @@ fn runs_on_past(
 /// gives to rounding.
 const CAP_ANGLE: f64 = 1e-7;
 
+/// The least normal angle a face may have and still face back along the extrude (a start cap).
+const START_CAP_ANGLE: f64 = std::f64::consts::PI - CAP_ANGLE;
+
+/// The largest normal angle a face may have and still turn the extrude back, not let it past.
+const BLOCKING_ANGLE: f64 = std::f64::consts::FRAC_PI_2 + CAP_ANGLE;
+
 /// What a face of a To Next prism ([`extrude_to_next`]) stands for through the booleans: the
 /// record faces of the prism it is a piece of, whether one of them is the start or the far cap,
 /// and the faces of the bodies in its way (`(body, record face)`) it is a piece of.
@@ -793,7 +799,7 @@ pub fn extrude_to_next(
             Carrier::Face(i),
             Origin {
                 prism: BTreeSet::from([i]),
-                start: angle.is_some_and(|[lo, _]| lo >= std::f64::consts::PI - CAP_ANGLE),
+                start: angle.is_some_and(|[lo, _]| lo >= START_CAP_ANGLE),
                 far: angle.is_some_and(|[_, hi]| hi <= CAP_ANGLE),
                 ..Origin::default()
             },
@@ -868,7 +874,7 @@ pub fn extrude_to_next(
         };
         match body.face_normal_angle_interval(&rorder, f, along)? {
             None => return Ok(ToNext::Unproved { body: b, face: bf }),
-            Some([_, hi]) if hi > std::f64::consts::FRAC_PI_2 + CAP_ANGLE => {
+            Some([_, hi]) if hi > BLOCKING_ANGLE => {
                 return Ok(ToNext::RunsOnPast { body: b, face: bf });
             }
             Some(_) => {}
