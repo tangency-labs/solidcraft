@@ -28,7 +28,7 @@
     "prefs.background_picture_fallback": "Ezin izan da aukeratutako irudia erabili; berezkoa erakusten da",
     "prefs.background_picture_refused": "Irudi hau ezin da atzeko planoko efektu baterako erabili: {picture}",
     "prefs.background_shader": "Atzeko planoko efektua",
-    "prefs.background_shader_after_loss": "{name} atzeko planoko efektua desaktibatu da, berrezartzea eragin balu ere; aktibatu berriro «Hobespenak > Plugins» atalean.",
+    "prefs.background_shader_after_loss": "{name} atzeko planoko efektua desaktibatu da, berrezartzea hark eragin izan zezakeelako; aktibatu berriro «Hobespenak > Plugins» atalean.",
     "prefs.background_shader_failed": "Ezin izan da atzeko planoko efektua marraztu",
     "prefs.background_shader_missing": "bere plugin-a ez dago instalatuta edo desaktibatuta dago",
     "prefs.background_unreadable": "Ezin izan da atzeko planoko irudia irakurri",
