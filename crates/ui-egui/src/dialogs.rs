@@ -7815,8 +7815,10 @@ fn object_target(s: &Session, reference: &cad_values::Plane, sel: &Sel) -> bool 
                 .is_none_or(|face| reference.normal().dot(face.normal()).abs() < 1.0 - 1e-9 || reference.height(face.origin).abs() > TOLERANCE)
         }
         Sel::Vertex { point, .. } => reference.height(*point).abs() > TOLERANCE,
-        Sel::Plane { name } => plane_by_name(s, name)
-            .is_some_and(|plane| reference.normal().dot(plane.normal()).abs() < 1.0 - 1e-9 || reference.height(plane.origin).abs() > TOLERANCE),
+        // Any plane but the profiles' own: one of its points is off their plane.
+        Sel::Plane { name } => plane_by_name(s, name).is_some_and(|plane| {
+            [plane.origin, plane.origin + plane.x, plane.origin + plane.y].iter().any(|p| reference.height(*p).abs() > TOLERANCE)
+        }),
         Sel::ConstructionPoint { name } => point_by_name(s, name).is_some_and(|point| reference.height(point).abs() > TOLERANCE),
         _ => false,
     }
