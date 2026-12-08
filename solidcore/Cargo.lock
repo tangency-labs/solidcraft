@@ -492,6 +492,7 @@ version = "0.1.0"
 name = "solidcore-forms"
 version = "1.0.1"
 dependencies = [
+ "cad-geom",
  "solidcore-kernel",
 ]
 
