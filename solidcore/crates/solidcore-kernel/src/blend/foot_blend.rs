@@ -56,7 +56,10 @@
 
 pub mod bead_end;
 pub mod foot_end;
-pub use bead_end::{bead_pair, face_holds, read_edge_use, BeadEnd};
+pub use bead_end::{
+    bead_pair, face_holds, face_holds_except, face_holds_over_holes, hole_loops, read_edge_use,
+    BeadEnd,
+};
 use bead_end::{continuing_faces, held_on_any, reach_box, reaching_support};
 
 use crate::blend::fillet_executive::supported::is_radius_supported;

@@ -412,6 +412,77 @@ fn a_hole_under_the_strip_between_the_stations_is_refused_with_the_leg_that_fits
     assert!(state(&k, &web, &base) == before, "a part changed");
 }
 
+/// Which loops of a face are holes (#24180 W19 item 2): a hole through the base and a pocket in it
+/// are (inner loops, clockwise, every rim edge convex); a boss standing on the base is not (its
+/// rim is concave), nor is anything on a rod's side face. A toe over the hole is on the face once
+/// the face's holes are ignored, and not before; away from the hole the answer is the same.
+#[test]
+fn faces_tell_their_holes_from_bosses_and_ends() {
+    use solidcore::blend::foot_blend::bead_end::{
+        dropped, face_holds, face_holds_over_holes, hole_loops,
+    };
+    use solidcore::boolean::api_brep::{boolean_difference, boolean_union};
+    use solidcore::topology::face::p2::surface;
+    let mut k = kernel();
+    let top_of = |k: &Kernel, b: &Brep| face_at(k, b, [50.0, 0.0, 10.0], [0.0, 50.0, 10.0]);
+    let base = block(&mut k, [0.0; 3], [100.0, 100.0, 10.0]);
+    let hole = block(&mut k, [40.0, 41.0, -1.0], [4.0, 8.0, 12.0]);
+    let mut holed = boolean_difference(&mut k, base, hole).unwrap();
+    let top = top_of(&k, &holed);
+    assert_eq!(hole_loops(&k, &mut holed, top).unwrap().len(), 1, "a hole");
+    let uv = |k: &Kernel, b: &Brep, p: [f64; 3]| {
+        let s = surface(b, top).unwrap().unwrap().clone();
+        let domain = s.natural_uv_domain_with_nurb(k).unwrap();
+        dropped(k, &s, &domain, Point3::new(p[0], p[1], p[2]), None)
+            .unwrap()
+            .unwrap()
+    };
+    let over = uv(&k, &holed, [42.0, 45.0, 10.0]);
+    assert!(
+        !face_holds(&k, &mut holed, top, over).unwrap(),
+        "in the hole"
+    );
+    assert!(
+        face_holds_over_holes(&k, &mut holed, top, over).unwrap(),
+        "holes ignored"
+    );
+    // away from the hole, ignoring holes changes nothing
+    for p in [[20.0, 20.0, 10.0], [150.0, 50.0, 10.0]] {
+        let at = uv(&k, &holed, p);
+        assert_eq!(
+            face_holds_over_holes(&k, &mut holed, top, at).unwrap(),
+            face_holds(&k, &mut holed, top, at).unwrap(),
+            "{p:?}"
+        );
+    }
+
+    let base = block(&mut k, [0.0; 3], [100.0, 100.0, 10.0]);
+    let pocket = block(&mut k, [40.0, 41.0, 5.0], [4.0, 8.0, 6.0]);
+    let mut pocketed = boolean_difference(&mut k, base, pocket).unwrap();
+    let top = top_of(&k, &pocketed);
+    assert_eq!(
+        hole_loops(&k, &mut pocketed, top).unwrap().len(),
+        1,
+        "a pocket"
+    );
+
+    let base = block(&mut k, [0.0; 3], [100.0, 100.0, 10.0]);
+    let boss = block(&mut k, [40.0, 41.0, 10.0], [4.0, 8.0, 5.0]);
+    let mut bossed = boolean_union(&mut k, base, boss).unwrap();
+    let top = top_of(&k, &bossed);
+    assert!(
+        hole_loops(&k, &mut bossed, top).unwrap().is_empty(),
+        "a boss is no hole"
+    );
+
+    let mut rod = create_cylinder(&mut k, Point3::new(50.0, 50.0, 10.0), 15.0, 50.0).unwrap();
+    let side = face_at(&k, &rod, [65.0, 50.0, 10.0], [65.0, 50.0, 60.0]);
+    assert!(
+        hole_loops(&k, &mut rod, side).unwrap().is_empty(),
+        "a rod's side has none"
+    );
+}
+
 /// The hole under the web's foot (x from 40 to 50, y from 40 to 60): the joint crosses it,
 /// so the base's top holds neither side of the root there.
 #[test]
