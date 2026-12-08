@@ -12,7 +12,7 @@ use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 use serde::Serialize;
 use serde_json::Value;
-use solidcraft_doc::weld::{MAX_WELDS, NDT_METHODS, TYPES, WeldRecord, WeldSpans};
+use solidcraft_doc::weld::{MAX_WELDS, TYPES, WeldRecord, WeldSpans};
 use std::collections::BTreeMap;
 
 const CMD: &str = "weld.export";
@@ -23,6 +23,11 @@ const FORMAT: &str = "solidcraft.weld_qa";
 const VERSION: u32 = 1;
 /// The sizes a CSV row has a column for, in column order: lengths in millimetres, then the count.
 const SIZE_COLUMNS: [&str; 13] = ["a", "z", "z1", "z2", "h", "s", "d", "w", "t", "l", "e", "c", "n"];
+
+/// The NDT methods with a CSV column, in column order. The list is the export's own, not
+/// `solidcraft_doc::weld::NDT_METHODS`: the columns of version 1 never move, so a method added to
+/// the records later gets its column after the last one of the row, never among these.
+const NDT_COLUMNS: [&str; 5] = ["VT", "PT", "MT", "UT", "RT"];
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Export Welds", crate::checked!("weld.export", export))
     .icon("weld")
@@ -157,7 +162,7 @@ fn csv(entries: &[Entry]) -> (String, usize) {
     header.extend(SIZE_COLUMNS.iter().map(|key| if *key == "n" { "size_n".to_string() } else { format!("size_{key}_mm") }));
     header.extend(["spans_count", "spans_length_mm", "spans_pitch_mm", "joint_length_mm", "deposited_length_mm"].map(String::from));
     header.extend(["passes", "layer_count", "pass_total", "process", "position", "wps", "execution_class", "quality"].map(String::from));
-    header.extend(NDT_METHODS.iter().map(|method| format!("ndt_{}_percent", method.to_ascii_lowercase())));
+    header.extend(NDT_COLUMNS.iter().map(|method| format!("ndt_{}_percent", method.to_ascii_lowercase())));
     header.extend(["ndt_note", "filler", "tail_text", "status", "status_reason"].map(String::from));
     let mut out = header.iter().map(|name| quote(name)).collect::<Vec<_>>().join(",");
     out.push('\n');
@@ -182,7 +187,7 @@ fn csv(entries: &[Entry]) -> (String, usize) {
             row.push(number(weld.layer_count));
             row.push(number(weld.pass_total));
             row.extend([&weld.process, &weld.position, &weld.wps, &weld.execution_class, &weld.quality].map(text));
-            row.extend(NDT_METHODS.iter().map(|method| number(weld.ndt.as_ref().and_then(|ndt| ndt.methods.get(*method)))));
+            row.extend(NDT_COLUMNS.iter().map(|method| number(weld.ndt.as_ref().and_then(|ndt| ndt.methods.get(*method)))));
             row.push(text(&weld.ndt.as_ref().and_then(|ndt| ndt.note.clone())));
             row.extend([&weld.filler, &weld.tail_text, &weld.status, &weld.status_reason].map(text));
             out.push_str(&row.iter().map(|field| quote(field)).collect::<Vec<_>>().join(","));

@@ -256,3 +256,57 @@ fn a_design_without_welds_gives_an_empty_list() {
     assert_eq!((&reply["welds"], &reply["rows"]), (&json!(0), &json!(0)));
     assert_eq!(records(reply["text"].as_str().unwrap()).len(), 1, "the header alone");
 }
+
+/// A continuous fillet on the arrow side: no spans, so no deposited length, for the weld or its
+/// side; a continuous weld may cover only part of its joint.
+#[test]
+fn a_continuous_fillet_has_no_deposited_length() {
+    let mut s = Session::default();
+    weld(&mut s, 1, 1, WeldSettings { process: Some("135".into()), ..WeldSettings::default() });
+    let list: Value = serde_json::from_str(run(&mut s, json!({}))["text"].as_str().unwrap()).unwrap();
+    let weld = &list["welds"][0];
+    assert_eq!((&weld["weld_type"], &weld["joint_length_mm"], &weld["deposited_length_mm"]), (&json!("fillet"), &Value::Null, &Value::Null));
+    assert_eq!(weld["sides"], json!([{"side": "arrow", "size": {"a": 3.0}, "spans": null, "deposited_length_mm": null}]));
+    let rows = records(run(&mut s, json!({"format": "csv"}))["text"].as_str().unwrap());
+    assert_eq!(rows.len(), 2);
+    let row: BTreeMap<&str, &str> = rows[0].iter().map(String::as_str).zip(rows[1].iter().map(String::as_str)).collect();
+    assert_eq!((row["side"], row["side_count"], row["weld_type"], row["size_a_mm"]), ("arrow", "1", "fillet", "3.0"));
+    for column in ["spans_count", "spans_length_mm", "spans_pitch_mm", "joint_length_mm", "deposited_length_mm"] {
+        assert_eq!(row[column], "", "{column}");
+    }
+}
+
+/// A weld on the other side only is one side and one row, named `other`, with its own deposit.
+#[test]
+fn a_weld_on_the_other_side_alone_is_one_other_row() {
+    let mut s = Session::default();
+    let settings =
+        WeldSettings { side: "other".into(), spans: Some(WeldSpans { count: 3, length_mm: 25., pitch_mm: 60. }), ..WeldSettings::default() };
+    weld(&mut s, 7, 1, settings);
+    let list: Value = serde_json::from_str(run(&mut s, json!({}))["text"].as_str().unwrap()).unwrap();
+    let weld = &list["welds"][0];
+    let sides = weld["sides"].as_array().unwrap();
+    assert_eq!(sides.len(), 1, "{sides:?}");
+    assert_eq!((&sides[0]["side"], &sides[0]["deposited_length_mm"], &weld["deposited_length_mm"]), (&json!("other"), &json!(75.0), &json!(75.0)));
+    let reply = run(&mut s, json!({"format": "csv"}));
+    assert_eq!(reply["rows"], json!(1));
+    let rows = records(reply["text"].as_str().unwrap());
+    assert_eq!(rows.len(), 2, "the header and exactly one row");
+    let row: BTreeMap<&str, &str> = rows[0].iter().map(String::as_str).zip(rows[1].iter().map(String::as_str)).collect();
+    assert_eq!((row["id"], row["side"], row["side_count"], row["deposited_length_mm"]), ("7", "other", "1", "75.0"));
+}
+
+/// The CSV's columns only ever grow at the end. Every size key and NDT method a record can hold
+/// has its column, so a key or method added to the records fails here until it is given one, and
+/// the header test above keeps the columns of version 1 where they are.
+#[test]
+fn every_size_key_and_ndt_method_has_a_column_and_the_first_columns_stay() {
+    for key in solidcraft_doc::weld::SIZE_KEYS {
+        assert!(SIZE_COLUMNS.contains(key), "size key `{key}` has no CSV column: add it after the last column");
+    }
+    for method in solidcraft_doc::weld::NDT_METHODS {
+        assert!(NDT_COLUMNS.contains(method), "NDT method `{method}` has no CSV column: add it after the last column");
+    }
+    assert_eq!(NDT_COLUMNS[..5], ["VT", "PT", "MT", "UT", "RT"]);
+    assert_eq!(SIZE_COLUMNS[..13], ["a", "z", "z1", "z2", "h", "s", "d", "w", "t", "l", "e", "c", "n"]);
+}
