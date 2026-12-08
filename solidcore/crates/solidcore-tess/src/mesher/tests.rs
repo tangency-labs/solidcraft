@@ -146,11 +146,17 @@ fn circle_holes_touching(shift: f64) -> brep::Brep {
 /// [12 - pi / 2, 12 - pi / 2 + 2 pi chord] (the holes' perimeters are pi each).
 #[test]
 fn circle_holes_touching_inside_their_edges_mesh() {
+    assert_touching_holes_mesh(0.0);
+}
+
+/// [`circle_holes_touching`] at `shift` meshes at the display chord 500 nm, with nothing filled
+/// leniently, and its area is within [`circle_holes_touching_inside_their_edges_mesh`]'s bounds.
+fn assert_touching_holes_mesh(shift: f64) {
     let chord = 5e-4;
-    let (p, stats) = plan(&circle_holes_touching(0.0), &crate::MeshTolerance::display(chord), 1.0).unwrap();
-    assert!(stats.lenient.is_empty() && stats.unmeshed.is_empty(), "{stats:?}");
+    let (p, stats) = plan(&circle_holes_touching(shift), &crate::MeshTolerance::display(chord), 1.0).unwrap();
+    assert!(stats.lenient.is_empty() && stats.unmeshed.is_empty(), "shift {shift:e}: {stats:?}");
     let (mesh, refused) = p.evaluate();
-    assert!(refused.is_empty(), "{refused:?}");
+    assert!(refused.is_empty(), "shift {shift:e}: {refused:?}");
     let area: f64 = mesh
         .triangles
         .iter()
@@ -160,29 +166,21 @@ fn circle_holes_touching_inside_their_edges_mesh() {
         })
         .sum();
     let face = 12.0 - std::f64::consts::FRAC_PI_2;
-    assert!(area > face - 1e-12 && area < face + std::f64::consts::TAU * chord, "area {area}, the face's {face}");
+    assert!(area > face - 1e-12 && area < face + std::f64::consts::TAU * chord, "shift {shift:e}: area {area}, the face's {face}");
 }
 
 /// The face of [`circle_holes_touching_inside_their_edges_mesh`] with the left circle's control
 /// point at the touch moved down the tangent there: by 3 * 2^-54 (to 0.49999999999999983, three
 /// doubles below 0.5, where `PCBCraft`'s construction of the same face, its circles turned onto
-/// the face's (u, v), leaves it) and by 1e-9. Either way the holes still touch, well within the
-/// edges' 1e-5, and the face is the same within its tolerance: it should mesh as that test's
-/// does. Today the display mesher refuses both ("triangulation does not follow the boundary") and
-/// fills the face leniently, at 500 nm and at 0.01 and 0.05 too, which `PCBCraft` reports as "could
-/// not produce a complete planar display mesh". Moved by 1 or 2 doubles or by 1e-12 it is refused
-/// as "boundary crosses itself"; moved by 1e-7, or apart or into each other by 1e-12, it meshes
-/// (tangency-labs/solidcraft#27250). Fails when it comes out right.
+/// the face's (u, v), leaves it), by 1e-12 and by 1e-9, and up by 1e-12. Either way the holes
+/// still touch, well within the edges' 1e-5, and the face is the same within its tolerance: it
+/// meshes as that test's does, the two circles' nodes there one point of the face
+/// (tangency-labs/solidcraft#27250).
 #[test]
-fn circle_holes_touching_a_hair_off_the_same_point_known_failing() {
-    let mut passing = Vec::new();
-    for shift in [0.75 * f64::EPSILON, 1e-9] {
-        let (_, stats) = plan(&circle_holes_touching(-shift), &crate::MeshTolerance::display(5e-4), 1.0).unwrap();
-        if stats.lenient.is_empty() && stats.unmeshed.is_empty() {
-            passing.push(format!("shift {shift:e}"));
-        }
+fn circle_holes_touching_a_hair_off_the_same_point_mesh() {
+    for shift in [0.75 * f64::EPSILON, 1e-12, 1e-9, -1e-12] {
+        assert_touching_holes_mesh(-shift);
     }
-    assert!(passing.is_empty(), "passes, though listed as failing: {passing:#?}");
 }
 
 /// A face meeting itself along a line (a hole's wall tangent inside the wall round it, cut from
@@ -1224,3 +1222,4 @@ fn dense_trimmed_periodic_bspline_face_plans_at_display_tolerance() {
         );
     }
 }
+
