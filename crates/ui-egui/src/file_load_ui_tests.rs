@@ -586,9 +586,12 @@ fn update_links_and_open_linked_design_ask_before_a_network_location() {
 fn switching_designs_drops_a_pending_network_question() {
     use crate::network_prompt::{NetworkPrompt, Then};
     let mut h = crate::scenario::Harness::new();
-    crate::documents::new_design(&mut h.app);
+    crate::documents::new_tab(&mut h.app);
+    h.settle();
+    assert_eq!(h.app.docs.active, 1, "a second design is open");
     h.app.network_prompt = Some(NetworkPrompt { hosts: vec!["selected.example".into()], then: Then::UpdateLinks(Some(vec![1])) });
     crate::documents::switch(&mut h.app, 0);
+    assert_eq!(h.app.docs.active, 0);
     assert_eq!(h.app.network_prompt, None);
     assert!(h.app.file_load.idle());
 }
