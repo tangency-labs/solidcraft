@@ -155,7 +155,7 @@ fn interval(
 /// of directions at that angle `beta`, or at `pi - beta`, from the axis, the outward normal
 /// at one point deciding which. From a `d` at `theta` to the axis the circle's angles run
 /// from `|theta - beta|` to `min(theta + beta, 2 pi - theta - beta)`. `None` where the box
-/// is not proved or reaches the apex, or where the circle gives the whole `0..=pi`.
+/// is not proved or reaches past the apex, or where the circle gives the whole `0..=pi`.
 fn axial_interval(
     k: &Kernel,
     b: &Brep,
@@ -175,18 +175,28 @@ fn axial_interval(
     }
     let a = a / a_len;
     let (r0, slope) = (c.base_radius(), c.tan_semi_angle());
-    let Some(bx) = crate::query::face::p1::proved_bounding_box(k, b, f, &mut None)?
-        .filter(Extent3d::is_defined)
-    else {
+    // the generator runs straight, so the radius is affine along it and the corners of the
+    // face's proved UV box bound it over the face
+    let Some(uv) = proved_uv_box(k, b, f, &mut None)? else {
         return Ok(None);
     };
-    let corners = bx.corners();
-    let e = gamma(16)
+    let mut corners = [Vec3::new(0.0, 0.0, 0.0); 4];
+    for (i, (nx, ny)) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].into_iter().enumerate() {
+        corners[i] = match qbrep::evaluate_surface_point(k, Some(surface), uv.evaluate(nx, ny)) {
+            Ok(p) => p,
+            Err(SolidError::InvalidInput { .. }) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+    }
+    let e = gamma(64)
         * (corners.iter().map(|p| p.length()).fold(0.0, f64::max) + o.length() + r0.abs());
+    // the face may reach the apex, a point with no normal, but not past it into the other
+    // nappe
     let radii = corners.map(|p| r0 + slope * (p - o).dot(a));
-    let sign = if radii.iter().all(|&r| r > slope.abs() * 2.0 * e + e) {
+    let m = slope.abs() * 2.0 * e + e;
+    let sign = if radii.iter().all(|&r| r > -m) && radii.iter().any(|&r| r > m) {
         1.0
-    } else if radii.iter().all(|&r| r < -(slope.abs() * 2.0 * e + e)) {
+    } else if radii.iter().all(|&r| r < m) && radii.iter().any(|&r| r < -m) {
         -1.0
     } else {
         return Ok(None);
