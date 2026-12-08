@@ -650,6 +650,39 @@ fn esc_and_right_click_end_a_chain_drawing_arcs_as_they_end_a_line_chain() {
     }
 }
 
+/// A Line chain whose last click lands on its first point has closed its outline: the tool ends,
+/// back to selecting. An open chain goes on as before.
+#[test]
+fn a_line_chain_that_closes_on_its_first_point_ends_the_tool() {
+    let mut h = harness("sketch.line");
+    for at in [[-20.0, -10.0], [20.0, -10.0], [20.0, 15.0]] {
+        click_at(&mut h, at);
+    }
+    assert_eq!((curves(&h), tool(&h)), (2, Some("sketch.line")), "an open chain goes on");
+    assert_eq!(h.app.tool.as_ref().map(|t| t.pts.len()), Some(1));
+    click_at(&mut h, [-20.0, -10.0]);
+    assert_eq!(curves(&h), 3, "{:?}", h.app.status);
+    assert_eq!(tool(&h), None, "the closed outline ends the tool");
+    let sk = sketch(&h);
+    let (Some(a), Some(b)) = (sk.resolve_point(&format!("{}.start", sk.curves[0].id)), sk.resolve_point(&format!("{}.end", sk.curves[2].id))) else {
+        panic!("the ends")
+    };
+    assert!((sk.point(a).unwrap() - sk.point(b).unwrap()).len() < 1e-9, "the last line ends on the first point");
+}
+
+/// The same when the closing segment is a tangent arc drawn in the Line tool (#9489).
+#[test]
+fn a_line_chain_closed_by_a_tangent_arc_ends_the_tool() {
+    let mut h = chain_with_a_line(true);
+    click_at(&mut h, [0.0, 20.0]);
+    assert_eq!(curves(&h), 2);
+    leave_and_rest(&mut h, [0.0, 20.0], REST);
+    assert_eq!(tool(&h), Some("sketch.arc.tangent"));
+    click_at(&mut h, [-20.0, 0.0]);
+    assert_eq!(curves(&h), 3, "{:?}", h.app.status);
+    assert_eq!(tool(&h), None, "the closed outline ends the tool");
+}
+
 #[test]
 fn undo_takes_back_one_arc_as_it_takes_back_one_segment() {
     let mut h = chain_with_a_line(true);
