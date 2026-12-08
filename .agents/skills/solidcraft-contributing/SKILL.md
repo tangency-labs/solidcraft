@@ -75,6 +75,7 @@ The PR workflow in detail: `.agents/skills/solidcraft-file-pr/SKILL.md` (writing
   error shape, API, format or schema) gets a design review before later parts are accepted. Drawings
   work targets the `drawings` branch. A UI addition needs full-flow 1280×720 screenshots and a
   small-window check.
+- **UI changes are tried by hand before ready.** A PR that changes what users see or do stays a draft until a person has used that exact commit in a running build. The PR body then says `Manually tested in the app: yes` and what was tried. Harness tests and agent screenshots do not replace it; a fix for something that looks broken is no exception.
 - **Evidence.** Screenshots go in the PR up front, only in these cases:
   1. A visible UI change (a new or changed dialog, panel, menu, control, label or layout): before and
      after, at 1280×720, plus a small-window check for a UI addition.
