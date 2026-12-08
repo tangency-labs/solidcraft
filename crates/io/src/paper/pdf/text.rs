@@ -88,7 +88,7 @@ impl TextBook {
         }
         let mut current = None;
         let mut cluster_end = 0usize;
-        let mut spans = run.clusters.iter().filter(|c| c.glyphs.len() > 1 && !run.rtl).peekable();
+        let mut spans = run.clusters().filter(|c| c.glyphs.len() > 1 && !run.rtl).peekable();
         for (i, g) in run.glyphs.iter().enumerate() {
             let text = texts.get(i).cloned().flatten();
             let glyph = font.glyphs.get(&g.id);
@@ -215,7 +215,7 @@ impl TextBook {
 /// later glyph of a cluster, which `ActualText` covers.
 fn glyph_texts(run: &TextRun) -> Vec<Option<String>> {
     let mut texts = vec![None; run.glyphs.len()];
-    for c in &run.clusters {
+    for c in run.clusters() {
         let text = run.text.get(c.text.start as usize..c.text.end as usize).map(str::to_string);
         if let Some(slot) = texts.get_mut(c.glyphs.start as usize) {
             *slot = text;

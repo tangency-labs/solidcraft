@@ -3,8 +3,9 @@
 //! Fair Surface, Match Surface and Split Face. Each has a live preview and Edit Feature.
 
 use crate::dialogs::put;
-use crate::ui_kit::BackingTooltipExt as _;
-use crate::ui_kit::{choice_row, expr_row, hint_row};
+use crate::dialogs::tool_body::{ToolBody, render};
+use crate::tool_form::{Field, Numeric};
+
 use serde_json::{Map, Value, json};
 pub(crate) use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
@@ -14,12 +15,11 @@ use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::kernel::{Construction, Continuity};
 
 use crate::SolveApp;
-use crate::dialogs::{Kind, OP_LABELS, OPS, combo, form_row, op_index};
+use crate::dialogs::{Kind, OP_LABELS, OPS, op_index};
 use crate::selection::{
     AXES, AXIS_PICKS, BODIES, CURVES, EDGES, FACES, PLANES, POINTS, PROFILES, SKETCH_LINES, SNAP_POINTS, SelInput, SelectionExt as _, VERTICES,
     items, point_value as pt,
 };
-use crate::ui_kit;
 
 crate::dialog_descriptor::dialog_descriptors! {
     /// A surface tool dialog's values.
@@ -74,6 +74,37 @@ crate::dialog_descriptor::dialog_descriptors! {
             "swap_uv": swap_uv,
             "keep_original": keep_original,
         });
+        // The two faces are picked, each where its surface is kept (#24974): the command takes a
+        // point on each, which also says which side of the other surface stays.
+        Fillet("surface.fillet", "cmd.surface_fillet", [("ui.surface_fillet_first", FACES, false), ("ui.surface_fillet_second", FACES, false)],
+            FeatureKind::SurfaceFillet { radius, trim, extend, .. }) {
+            radius: String = "2 mm".into() => radius.to_string(),
+            trim: usize = 0 => trim_index(trim),
+            extend: bool = false => *extend,
+        } => trim_params(json!({"radius": radius, "extend": extend}), *trim);
+        // `ctype`: an index into [`crate::dialogs::CHAMFER_TYPES`]; `distance2` and `angle` are
+        // sent for their type only.
+        Chamfer("surface.chamfer", "cmd.surface_chamfer", [("ui.surface_fillet_first", FACES, false), ("ui.surface_fillet_second", FACES, false)],
+            FeatureKind::SurfaceChamfer { distance, distance2, angle, flip, trim, extend, .. }) {
+            distance: String = "2 mm".into() => distance.to_string(),
+            ctype: usize = 0 => if distance2.is_some() { 1 } else { usize::from(angle.is_some()) * 2 },
+            distance2: String = "2 mm".into() => distance2.as_ref().map_or_else(|| "2 mm".into(), |d| d.to_string()),
+            angle: String = "45 deg".into() => angle.as_ref().map_or_else(|| "45 deg".into(), |a| a.to_string()),
+            flip: bool = false => *flip,
+            trim: usize = 0 => trim_index(trim),
+            extend: bool = false => *extend,
+        } => {
+            let mut p = json!({"distance": distance, "extend": extend});
+            match *ctype {
+                1 => p["distance2"] = json!(distance2),
+                2 => p["angle"] = json!(angle),
+                _ => {}
+            }
+            if *ctype > 0 {
+                p["flip"] = json!(flip);
+            }
+            trim_params(p, *trim)
+        };
         ; custom {
             /// `direction`: an index into [`EXTRUDE_SIDES`]; `to_object`: the extent is To Object
             /// (the To Object input holds the pick), with `to_offset` past it (empty: none);
@@ -195,33 +226,19 @@ impl Surf {
 /// `allowed` (what the construction builds, `Construction::offered`). Its labels are the orders'
 /// plain words and its hover text a line per order naming its code, both from the kernel's one
 /// table of orders; a value not in `allowed` shows the first. Tokens: `row, dropdown`.
-pub(crate) fn continuity_row(ui: &mut egui::Ui, label: &str, id: &str, value: &mut Continuity, allowed: &[Continuity]) -> egui::Response {
-    continuity_row_explained(ui, label, id, value, allowed, &continuity_tip(allowed))
+pub(crate) fn continuity_row(host: &mut impl ToolBody, label: &str, id: &str, value: &mut Continuity, allowed: &[Continuity]) {
+    continuity_row_explained(host, label, id, value, allowed, &continuity_tip(allowed))
 }
 
 /// [`continuity_row`] whose hover text says what each order builds there (`tip`, which names
 /// each order's code), for a choice whose orders stand for constructions (a fillet's corners).
-pub(crate) fn continuity_row_explained(
-    ui: &mut egui::Ui,
-    label: &str,
-    id: &str,
-    value: &mut Continuity,
-    allowed: &[Continuity],
-    tip: &str,
-) -> egui::Response {
-    ui_kit::row(ui, label, |ui| continuity_dropdown(ui, id, value, allowed, tip))
-}
-
-/// The dropdown of [`continuity_row_explained`] without its row, for a row that holds more than
-/// one control (a boundary curve's continuity beside its tangent strength).
-pub(crate) fn continuity_dropdown(ui: &mut egui::Ui, id: &str, value: &mut Continuity, allowed: &[Continuity], tip: &str) -> egui::Response {
-    let labels: Vec<&str> = allowed.iter().map(|g| g.label_id()).collect();
-    let mut index = allowed.iter().position(|g| g == value).unwrap_or(0);
-    let response = ui_kit::dropdown(ui, id, &mut index, &labels);
-    if let Some(g) = allowed.get(index) {
-        *value = *g;
+pub(crate) fn continuity_row_explained(host: &mut impl ToolBody, label: &str, id: &str, value: &mut Continuity, allowed: &[Continuity], tip: &str) {
+    let labels: Vec<_> = allowed.iter().map(|order| order.label_id()).collect();
+    let mut index = allowed.iter().position(|order| order == value).unwrap_or(0);
+    render(host, [Field::choice(id, label, &mut index, &labels).with_help(tip)]);
+    if let Some(selected) = allowed.get(index) {
+        *value = *selected;
     }
-    response.backing_on_hover_text(tip)
 }
 
 /// The hover text of a continuity choice: each order's own line, which names its code.
@@ -254,6 +271,45 @@ pub(crate) fn boundary_orders() -> Vec<Continuity> {
 
 /// The continuity of a surface matched to its target's edge chain.
 const MATCH_CONTINUITY: [(&str, &str); 3] = [("Tangent (G1)", "g1"), ("Curvature (G2)", "g2"), ("Curvature change (G3)", "g3")];
+
+/// What Surface Fillet and Surface Chamfer leave of the two surfaces: both cut back and sewn,
+/// only the first, or neither (the round or bevel alone).
+const FILLET_TRIMS: [(&str, &str); 3] = [("Both", "both"), ("ui.surface_fillet_trim_first", "first"), ("None", "none")];
+
+/// A saved trim as an index into [`FILLET_TRIMS`].
+fn trim_index(trim: &solidcraft_engine::doc::FilletTrim) -> usize {
+    use solidcraft_engine::doc::FilletTrim;
+    match trim {
+        FilletTrim::Both => 0,
+        FilletTrim::First => 1,
+        FilletTrim::None => 2,
+    }
+}
+
+/// `p` with the trim at `index`; the default (both) is left out, as the feature saves it.
+fn trim_params(mut p: Value, index: usize) -> Value {
+    if let Some((_, word)) = FILLET_TRIMS.get(index).filter(|_| index > 0) {
+        p["trim"] = json!(word);
+    }
+    p
+}
+
+/// One of the two faces of a Surface Fillet or Chamfer as the command takes it: its body and the
+/// picked point, which also chooses the side of the other surface that is kept.
+fn fillet_face(picks: &[Sel], which: &str) -> Result<Value, String> {
+    match picks.first() {
+        Some(Sel::Face { body, point, .. }) => Ok(json!({"body": body, "point": pt(*point)})),
+        _ => Err(format!("pick a face of the {which} surface, on the side to keep")),
+    }
+}
+
+/// The rows Surface Fillet and Surface Chamfer share: what is left of the two surfaces, and
+/// whether a surface that stops short is extended to meet the other.
+fn fillet_trim_rows(host: &mut impl ToolBody, trim: &mut usize, extend: &mut bool) -> bool {
+    let enter = render(host, [Field::choice("fillet_trim", "ui.trim", trim, &FILLET_TRIMS.map(|(label, _)| label))]);
+    render(host, [Field::section("fillet_options", "Options", true, vec![Field::toggle("extend", "Extend to meet", extend)])]);
+    enter
+}
 
 /// What a boundary surface becomes: a body of its own, or part of the body of its edges.
 const BOUNDARY_OPS: [&str; 2] = ["New Body", "Join"];
@@ -384,84 +440,100 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
 
 /// The rows after the inputs; true when Enter was pressed in a field. A choice that adds or
 /// removes a pick input (To Object of Extend and Surface Extrude) changes `inputs` and `active`.
-pub fn rows(ui: &mut egui::Ui, k: &mut Surf, inputs: &mut Vec<SelInput>, active: &mut usize) -> bool {
+pub(crate) fn rows(
+    host: &mut impl ToolBody,
+    k: &mut Surf,
+    inputs: &mut Vec<SelInput>,
+    active: &mut usize,
+    drafts: &mut crate::dialogs::ModeDrafts,
+) -> bool {
     let mut enter = false;
     match k {
         Surf::Fair { strength, iterations, keep_edges, tolerance } => {
-            form_row(ui, "ui.fair_strength", |ui| {
-                ui_kit::scalar_field(ui, strength, f64::MIN_POSITIVE..=1.0);
-            });
-            form_row(ui, "ui.fair_iterations", |ui| {
-                ui_kit::number_field(ui, iterations, 1..=1000, 1.0, "");
-            });
-            enter |= hint_row(ui, "Tolerance", tolerance, solidcraft_ui_text::tr_label("ui.fair_tolerance_default"));
-            ui_kit::options(ui, "fair_options", &mut [("ui.fair_keep_edges", keep_edges)]);
+            enter |= render(host, [Field::numeric("strength", Numeric::Number("ui.fair_strength", strength, f64::MIN_POSITIVE..=1.0, 0.01, ""))]);
+            enter |= render(host, [Field::numeric("iterations", Numeric::Unsigned("ui.fair_iterations", iterations, 1..=1000, 1.0, ""))]);
+            enter |= render(host, [Field::expr("tolerance", "Tolerance", tolerance, solidcraft_ui_text::tr_label("ui.fair_tolerance_default"))]);
+            render(host, [Field::section("fair_options", "Options", true, vec![Field::toggle("keep_edges", "ui.fair_keep_edges", keep_edges)])]);
         }
         Surf::Match { order } => {
-            choice_row(ui, "Continuity", "match_order", order, &MATCH_CONTINUITY.map(|(label, _)| label));
+            enter |= render(host, [Field::choice("match_order", "Continuity", order, &MATCH_CONTINUITY.map(|(label, _)| label))]);
+        }
+        Surf::Fillet { radius, trim, extend } => {
+            enter |= render(host, [Field::positive("radius", "Radius", radius, "")]);
+            enter |= fillet_trim_rows(host, trim, extend);
+        }
+        Surf::Chamfer { distance, ctype, distance2, angle, flip, trim, extend } => {
+            render(host, [Field::choice("ch_type", "Chamfer Type", ctype, &crate::dialogs::CHAMFER_TYPES)]);
+            enter |= render(host, [Field::positive("distance", if *ctype == 0 { "Distance" } else { "Distance 1" }, distance, "")]);
+            match *ctype {
+                1 => enter |= render(host, [Field::positive("distance_2", "ui.distance_2", distance2, "")]),
+                2 => enter |= render(host, [Field::expr("angle", "ui.angle", angle, "")]),
+                _ => {}
+            }
+            if *ctype > 0 {
+                render(host, [Field::toggle("flip", "Flip", flip)]);
+            }
+            enter |= fillet_trim_rows(host, trim, extend);
         }
         Surf::Morph { map_mode, scale, tolerance, flip_u, flip_v, swap_uv, keep_original } => {
-            choice_row(ui, "ui.morph_map_mode", "morph_map_mode", map_mode, &["ui.morph_normal_to_normal", "ui.morph_translate"]);
-            enter |= expr_row(ui, "ui.morph_scale", scale);
-            enter |= expr_row(ui, "Tolerance", tolerance);
-            ui_kit::options(
-                ui,
-                "morph_options",
-                &mut [
-                    ("ui.morph_flip_u", flip_u),
-                    ("ui.morph_flip_v", flip_v),
-                    ("ui.morph_swap_uv", swap_uv),
-                    ("ui.morph_keep_original", keep_original),
-                ],
+            enter |=
+                render(host, [Field::choice("morph_map_mode", "ui.morph_map_mode", map_mode, &["ui.morph_normal_to_normal", "ui.morph_translate"])]);
+            enter |= render(host, [Field::expr("scale", "ui.morph_scale", scale, "")]);
+            enter |= render(host, [Field::expr("tolerance", "Tolerance", tolerance, "")]);
+            render(
+                host,
+                [Field::section(
+                    "morph_options",
+                    "Options",
+                    true,
+                    vec![
+                        Field::toggle("flip_u", "ui.morph_flip_u", flip_u),
+                        Field::toggle("flip_v", "ui.morph_flip_v", flip_v),
+                        Field::toggle("swap_uv", "ui.morph_swap_uv", swap_uv),
+                        Field::toggle("keep_original", "ui.morph_keep_original", keep_original),
+                    ],
+                )],
             );
         }
         Surf::Stitch { tolerance } => {
-            enter |= hint_row(ui, "Tolerance", tolerance, tr!("ui.stitch_tolerance_hint"));
+            enter |= render(host, [Field::expr("tolerance", "Tolerance", tolerance, tr!("ui.stitch_tolerance_hint"))]);
         }
         Surf::Thicken { thickness, symmetric, operation } => {
-            enter |= expr_row(ui, "Thickness", thickness);
-            form_row(ui, "Direction", |ui| {
-                let mut dir = usize::from(*symmetric);
-                ui_kit::segmented(ui, &mut dir, &["One Side", "Symmetric"], Default::default());
-                *symmetric = dir == 1;
-            });
-            choice_row(ui, "Operation", "th_op", operation, &OP_LABELS);
+            enter |= render(host, [Field::expr("thickness", "Thickness", thickness, "")]);
+            let mut dir = usize::from(*symmetric);
+            render(host, [Field::segments("symmetric", "Direction", &mut dir, &["One Side", "Symmetric"], &[])]);
+            *symmetric = dir == 1;
+            enter |= render(host, [Field::choice("th_op", "Operation", operation, &OP_LABELS).reveals(&[crate::dialogs::targets::TARGETS])]);
         }
         Surf::Extend { distance, to_object } => {
             let mut extent = usize::from(*to_object);
-            form_row(ui, "Extent Type", |ui| {
-                combo(ui, "sx_ext", &EXTENTS, &mut extent);
-            });
+            render(host, [Field::choice("sx_ext", "Extent Type", &mut extent, &EXTENTS).reveals(&[EXTEND_TO])]);
             *to_object = extent == 1;
-            crate::dialogs::set_object_accepting(inputs, active, EXTEND_TO, EXTEND_TARGETS, *to_object);
+            drafts.pick(inputs, active, EXTEND_TO, EXTEND_TARGETS, *to_object);
             if !*to_object {
-                enter |= expr_row(ui, "Distance", distance);
+                enter |= render(host, [Field::expr("distance", "Distance", distance, "")]);
             }
         }
         Surf::Revolve { angle, symmetric, .. } => {
-            enter |= expr_row(ui, "Angle", angle);
-            form_row(ui, "Direction", |ui| {
-                let mut dir = usize::from(*symmetric);
-                ui_kit::segmented(ui, &mut dir, &["One Side", "Symmetric"], Default::default());
-                *symmetric = dir == 1;
-            });
+            enter |= render(host, [Field::expr("angle", "Angle", angle, "")]);
+            let mut dir = usize::from(*symmetric);
+            render(host, [Field::segments("symmetric", "Direction", &mut dir, &["One Side", "Symmetric"], &[])]);
+            *symmetric = dir == 1;
         }
         Surf::Offset { distance, chain } => {
-            enter |= expr_row(ui, "Distance", distance);
-            ui_kit::options(ui, "offset_options", &mut [("Tangent chain", chain)]);
+            enter |= render(host, [Field::expr("distance", "Distance", distance, "")]);
+            render(host, [Field::section("offset_options", "Options", true, vec![Field::toggle("chain", "Tangent chain", chain)])]);
         }
         Surf::Ruled { distance, mode, angle, flip, round } => {
-            enter |= expr_row(ui, "Distance", distance);
-            choice_row(ui, "Type", "ru_mode", mode, &RULED_MODES.map(|(label, _)| label));
+            enter |= render(host, [Field::expr("distance", "Distance", distance, "")]);
+            enter |= render(host, [Field::choice("ru_mode", "Type", mode, &RULED_MODES.map(|(label, _)| label))]);
             if RULED_MODES.get(*mode).is_some_and(|(_, m)| *m == "angle") {
-                enter |= expr_row(ui, "Angle", angle);
+                enter |= render(host, [Field::expr("angle", "Angle", angle, "")]);
             }
-            form_row(ui, "Corners", |ui| {
-                let mut corner = usize::from(*round);
-                ui_kit::segmented(ui, &mut corner, &["Mitre", "Round"], Default::default());
-                *round = corner == 1;
-            });
-            ui_kit::options(ui, "ruled_options", &mut [("Flip", flip)]);
+            let mut corner = usize::from(*round);
+            render(host, [Field::segments("round", "Corners", &mut corner, &["Mitre", "Round"], &[])]);
+            *round = corner == 1;
+            render(host, [Field::section("ruled_options", "Options", true, vec![Field::toggle("flip", "Flip", flip)])]);
         }
         Surf::Extrude { distance, direction, to_object, to_next, to_offset, taper, taper_present } => {
             let mut extent = if *to_object {
@@ -471,64 +543,79 @@ pub fn rows(ui: &mut egui::Ui, k: &mut Surf, inputs: &mut Vec<SelInput>, active:
             } else {
                 0
             };
-            form_row(ui, "Extent Type", |ui| {
-                combo(ui, "se_ext", &EXTRUDE_EXTENTS, &mut extent);
-            });
+            let old_extent = extent;
+            render(host, [Field::choice("se_ext", "Extent Type", &mut extent, &EXTRUDE_EXTENTS).reveals(&[crate::dialogs::TO_OBJECT])]);
             *to_object = extent == 1;
             *to_next = extent == 2;
             // The To Object input, the same one Extrude picks its object in.
-            crate::dialogs::set_to_object(inputs, active, *to_object);
+            drafts.object(inputs, active, crate::dialogs::TO_OBJECT, *to_object);
+            if old_extent != extent {
+                if old_extent != 1 {
+                    drafts.surface_directions[usize::from(old_extent == 2)] = Some(*direction);
+                }
+                if extent != 1 {
+                    *direction =
+                        drafts.surface_directions[usize::from(extent == 2)].unwrap_or(if extent == 2 && *direction != 2 { 0 } else { *direction });
+                }
+            }
             if *to_object {
                 // To Object goes one way, toward the object.
-                enter |= expr_row(ui, "To Offset", to_offset);
+                enter |= render(host, [Field::expr("to_offset", "To Offset", to_offset, "")]);
             } else if *to_next {
                 // To Next goes one way, along the normal or flipped: no length to type.
                 let mut side = usize::from(*direction == 2);
-                form_row(ui, "Direction", |ui| {
-                    ui_kit::segmented(
-                        ui,
+                render(
+                    host,
+                    [Field::segments(
+                        "next_direction",
+                        "Direction",
                         &mut side,
                         &TO_NEXT_SIDES.map(|i| EXTRUDE_SIDES.get(i).map_or("", |(label, _)| *label)),
-                        Default::default(),
-                    );
-                });
+                        &[],
+                    )],
+                );
                 *direction = TO_NEXT_SIDES.get(side).copied().unwrap_or(0);
             } else {
-                enter |= expr_row(ui, "Distance", distance);
-                form_row(ui, "Direction", |ui| {
-                    ui_kit::segmented(ui, direction, &EXTRUDE_SIDES.map(|(label, _)| label), Default::default());
-                });
+                enter |= render(host, [Field::expr("distance", "Distance", distance, "")]);
+                render(host, [Field::segments("direction", "Direction", direction, &EXTRUDE_SIDES.map(|(label, _)| label), &[])]);
                 // A taper leans the walls of one side, as Extrude's does.
                 if extrude_tapers(*direction) {
-                    form_row(ui, "Taper Angle", |ui| {
-                        let before = taper.clone();
-                        enter |= ui_kit::stepped_field(ui, taper, "", "1 deg", |text, delta| crate::dialogs::angle_step(text, delta, 1.0, None));
-                        if *taper != before {
-                            *taper_present = !taper.trim().is_empty();
-                        }
-                    });
+                    let before = taper.clone();
+                    enter |= render(
+                        host,
+                        [Field::step("taper", "Taper Angle", taper, "", "1 deg", &|value, delta| {
+                            crate::dialogs::angle_step(value, delta, 1.0, None)
+                        })],
+                    );
+                    if *taper != before {
+                        *taper_present = !taper.trim().is_empty();
+                    }
                 }
             }
         }
         Surf::Untrim { holes, outer, in_place } => {
-            choice_row(ui, "Holes", "ut_holes", holes, &UNTRIM_HOLES);
-            ui_kit::options(ui, "untrim_options", &mut [("Restore outer boundary", outer), ("In place (surfaces)", in_place)]);
+            enter |= render(host, [Field::choice("ut_holes", "Holes", holes, &UNTRIM_HOLES)]);
+            render(
+                host,
+                [Field::section(
+                    "untrim_options",
+                    "Options",
+                    true,
+                    vec![Field::toggle("outer", "Restore outer boundary", outer), Field::toggle("in_place", "In place (surfaces)", in_place)],
+                )],
+            );
         }
         Surf::Patch { continuity } => {
-            continuity_row_explained(ui, "Continuity", "pa_cont", continuity, &patch_orders(), &patch_continuity_tip());
+            continuity_row_explained(host, "Continuity", "pa_cont", continuity, &patch_orders(), &patch_continuity_tip());
         }
         Surf::Blend { continuity, bulge, stitch } => {
             let [from, to] = continuity;
             let [from_bulge, to_bulge] = bulge;
-            continuity_row(ui, "Start continuity", "bl_cont0", from, &blend_orders());
-            form_row(ui, "Start bulge", |ui| {
-                ui_kit::scalar_field(ui, from_bulge, -0.9..=3.0);
-            });
-            continuity_row(ui, "End continuity", "bl_cont1", to, &blend_orders());
-            form_row(ui, "End bulge", |ui| {
-                ui_kit::scalar_field(ui, to_bulge, -0.9..=3.0);
-            });
-            ui_kit::options(ui, "blend_options", &mut [("Stitch to both bodies", stitch)]);
+            continuity_row(host, "Start continuity", "bl_cont0", from, &blend_orders());
+            enter |= render(host, [Field::numeric("from_bulge", Numeric::Number("Start bulge", from_bulge, -0.9..=3.0, 0.01, ""))]);
+            continuity_row(host, "End continuity", "bl_cont1", to, &blend_orders());
+            enter |= render(host, [Field::numeric("to_bulge", Numeric::Number("End bulge", to_bulge, -0.9..=3.0, 0.01, ""))]);
+            render(host, [Field::section("blend_options", "Options", true, vec![Field::toggle("stitch", "Stitch to both bodies", stitch)])]);
         }
         Surf::Boundary { continuity, join, .. } => {
             // Every curve on a body's edges takes this row's continuity, except a curve whose own
@@ -536,18 +623,24 @@ pub fn rows(ui: &mut egui::Ui, k: &mut Surf, inputs: &mut Vec<SelInput>, active:
             // Patch keeps an edge's own continuity beside its one for all. Choosing this row's
             // value for such a curve in the list makes it follow this row again
             // (`boundary_curves::chosen`).
-            continuity_row(ui, "Continuity", "bo_cont", continuity, &boundary_orders());
-            form_row(ui, "Operation", |ui| {
-                let mut op = usize::from(*join);
-                combo(ui, "bo_op", &BOUNDARY_OPS, &mut op);
-                *join = op == 1;
-            });
+            continuity_row(host, "Continuity", "bo_cont", continuity, &boundary_orders());
+            let mut op = usize::from(*join);
+            render(host, [Field::choice("bo_op", "Operation", &mut op, &BOUNDARY_OPS)]);
+            *join = op == 1;
         }
         Surf::Trim { extend, stitch, .. } => {
-            ui_kit::options(ui, "trim_options", &mut [("Extend to meet", extend), ("Stitch the kept pieces", stitch)]);
+            render(
+                host,
+                [Field::section(
+                    "trim_options",
+                    "Options",
+                    true,
+                    vec![Field::toggle("extend", "Extend to meet", extend), Field::toggle("stitch", "Stitch the kept pieces", stitch)],
+                )],
+            );
         }
-        Surf::Sweep(opts) => enter |= crate::dialogs_sweep::rows(ui, opts, "ss"),
-        Surf::Loft { rail_fit } => crate::dialogs_sweep::rail_fit_row(ui, "sl", rail_fit),
+        Surf::Sweep(opts) => enter |= crate::dialogs_sweep::rows(host, opts, "ss"),
+        Surf::Loft { rail_fit } => crate::dialogs_sweep::rail_fit_row(host, "sl", rail_fit),
         Surf::SplitFace | Surf::RefinedWeld | Surf::Unstitch | Surf::ReverseNormal => {}
     }
     enter
@@ -870,9 +963,12 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             if sections.len() < 2 {
                 return Err("pick at least two sections".into());
             }
+            let count = sections.len();
             let mut p = json!({ "sections": sections });
             let rails: Vec<&[Sel]> = (1..inputs.len()).map(|i| items(inputs, i)).collect();
             crate::dialogs_sweep::rail_params(app, *rail_fit, &rails, &mut p)?;
+            // Connectors and end leaves set with the canvas handles (#16528).
+            crate::loft_handles::shape_params(extra, count, &mut p);
             ("surface.loft", p)
         }
         Surf::Blend { continuity, bulge, stitch } => {
@@ -1028,6 +1124,12 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             let mut p = json!({"body": body, "faces": faces});
             put(&mut p, &[("tolerance", tolerance)]);
             ("surface.fair", p)
+        }
+        Surf::Fillet { .. } | Surf::Chamfer { .. } => {
+            let a = fillet_face(items(inputs, 0), "first")?;
+            let b = fillet_face(items(inputs, 1), "second")?;
+            let cmd = if matches!(k, Surf::Fillet { .. }) { "surface.fillet" } else { "surface.chamfer" };
+            (cmd, json!({"a": a, "b": b}))
         }
         Surf::Match { .. } => {
             let (body, faces) = body_and_faces(items(inputs, 0))?;
@@ -1393,7 +1495,16 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
             }
             (Surf::Boundary { continuity: g, join: *operation == solidcraft_engine::doc::Operation::Join, curves: settings }, fill)
         }
-        FeatureKind::SurfaceLoft { sections, rails, rail_fit, .. } => {
+        FeatureKind::SurfaceLoft { sections, rails, rail_fit, continuity, crown, connectors, leave, .. } => {
+            // What the dialog does not show is kept as it was: each end's continuity and crown,
+            // and the connectors and end leaves the canvas handles edit (#16528).
+            if *continuity != [Continuity::G0, Continuity::G0] {
+                kept.insert("continuity".into(), json!(continuity.map(Continuity::as_str)));
+            }
+            if *crown != [0.0, 0.0] {
+                kept.insert("crown".into(), json!(crown));
+            }
+            crate::loft_handles::restore(&mut kept, connectors, leave);
             let picked: Vec<Sel> = sections
                 .iter()
                 .flat_map(|sec| {
@@ -1525,6 +1636,12 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
                 fill.push(edges.iter().map(|p| crate::dialogs::edge_sel_on(s, Some(target.as_ref()), p.0)).collect::<Option<Vec<_>>>()?);
             }
             (Surf::simple_restore(kind)?, fill)
+        }
+        FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => {
+            // Each face comes back at its saved point, on its own body: the point is also the
+            // side that is kept.
+            let face = |f: &FaceAt| crate::dialogs::face_sel_on(s, Some(f.body.as_ref()), f.point.0);
+            (Surf::simple_restore(kind)?, vec![vec![face(a)?], vec![face(b)?]])
         }
         FeatureKind::SurfaceMorph { body, faces, base, base_face, control, control_face, projection, .. } => {
             let source = if faces.is_empty() {

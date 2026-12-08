@@ -239,8 +239,8 @@ pub fn reference_edge_names(st: &ModelState, at: Vec3, edges: &[Vec3]) -> Vec<St
     }
 }
 
-/// The persistent names of a cylinder's reference edges (#6380), on the body it stands on at
-/// `base` (its coordinates are numbers when it has reference edges).
+/// The persistent names of a cylinder's (#6380) or a cone's (#24230) reference edges, on the body
+/// it stands on at `base` (its coordinates are numbers when it has reference edges).
 pub fn cylinder_edge_names(st: &ModelState, base: &crate::PointExpr, references: &[crate::HoleReference]) -> Vec<String> {
     let [x, y, z] = base.clone().map(|c| c.parse::<f64>().unwrap_or(0.0));
     let edges: Vec<Vec3> = references.iter().map(|r| r.edge.0).collect();

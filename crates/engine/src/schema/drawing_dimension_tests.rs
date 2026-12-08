@@ -3,6 +3,7 @@ use solidcraft_derive::json;
 use solidcraft_doc::drawing::dimension::{MAX_CHAIN_POINTS, MAX_SET_TARGETS};
 
 use super::{AddParams, DimensionSet, EditParams, InspectParams, NUMBERED_SLOTS, RepairParams, SlotParam, TargetsSet};
+use crate::schema::check::Contract;
 use crate::schema::input_schema_for;
 use crate::schema::tests::assert_keys;
 
@@ -10,7 +11,7 @@ use crate::schema::tests::assert_keys;
 fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<AddParams>(),
-        &["decimals", "dry_run", "kind", "line_through_mm", "offset_mm", "override_text", "text", "text_to_mm", "view"],
+        &["decimals", "dry_run", "kind", "line_through_mm", "offset_mm", "override_text", "text", "text_to_mm", "tolerance", "view"],
     );
     assert_keys(input_schema_for::<InspectParams>(), &["dimension"]);
     assert_keys(input_schema_for::<EditParams>(), &["dimension", "set"]);
@@ -29,6 +30,7 @@ fn schemas_and_the_key_check_agree() {
             "targets",
             "text",
             "text_to_mm",
+            "tolerance",
         ],
     );
     assert_keys(input_schema_for::<TargetsSet>(), &["add", "remove"]);
@@ -48,5 +50,30 @@ fn a_slot_is_a_word_or_a_chain_points_number() {
     assert_eq!(read(json!("origin")), Ok(SlotParam::Origin));
     for v in [json!(NUMBERED_SLOTS), json!(-1), json!("c"), json!("Origin"), json!(1.5)] {
         assert!(read(v.clone()).is_err_and(|e| e.contains("a slot is")), "{v}: {:?}", read(v.clone()));
+    }
+}
+
+#[test]
+fn tolerance_contract_accepts_three_shapes_and_refuses_bad_ones() {
+    use crate::schema::TypedContract;
+    let add = TypedContract::<AddParams>::new();
+    let edit = TypedContract::<EditParams>::new();
+    let base = json!({"view": "0000000000001", "kind": {"length": {"edge": [0, 0, 0]}}});
+    for tol in [json!({"plus": 0.1, "minus": 0.1}), json!({"upper": 20.1, "lower": 19.9}), json!({"fit": "H7"})] {
+        let mut p = base.clone();
+        p["tolerance"] = tol.clone();
+        assert!(add.check(&p).is_empty(), "{tol}: {:?}", add.check(&p));
+        let ep = json!({"dimension": "0000000000002", "set": {"tolerance": tol}});
+        assert!(edit.check(&ep).is_empty(), "{ep}: {:?}", edit.check(&ep));
+    }
+    // `edit` accepts `null` to clear, whereas `add` refuses `null`.
+    assert!(edit.check(&json!({"dimension": "0000000000002", "set": {"tolerance": null}})).is_empty());
+    for bad_add in [
+        json!({"view": "0000000000001", "kind": {"length": {"edge": [0, 0, 0]}}, "tolerance": null}),
+        json!({"view": "0000000000001", "kind": {"length": {"edge": [0, 0, 0]}}, "tolerance": {"plus": 0.1}}),
+        json!({"view": "0000000000001", "kind": {"length": {"edge": [0, 0, 0]}}, "tolerance": {"plus": 0.1, "minus": 0.1, "fit": "H7"}}),
+        json!({"view": "0000000000001", "kind": {"length": {"edge": [0, 0, 0]}}, "tolerance": "H7"}),
+    ] {
+        assert!(!add.check(&bad_add).is_empty(), "expected contract failure: {bad_add}");
     }
 }

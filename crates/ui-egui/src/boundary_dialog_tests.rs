@@ -208,6 +208,15 @@ fn the_list_shows_a_named_row_per_curve_and_tags_the_curves() {
     assert!(!shown("dialog:list:Curves:U3:remove"), "two edges that meet are one curve");
     assert!(painted(&h, &format!("U1  {body}, 2 edges")), "the chain's row");
     assert!(painted(&h, "U2  Top t"), "the sketch curve's row");
+    let title = format!("U1  {body}, 2 edges");
+    let header = crate::scenario::rect_of(&format!("dialog:card_header:{title}")).unwrap();
+    let delete = crate::scenario::rect_of("dialog:list:Curves:U1:remove").unwrap();
+    assert!(header.right() <= delete.left());
+    assert_eq!(header.center().y, delete.center().y);
+    if let Some(path) = std::env::var_os("SOLIDCRAFT_BOUNDARY_NORMS_EVIDENCE") {
+        crate::test_support::capture_tool_panel(&mut h.app, path);
+        h.frames(2);
+    }
     // The edge curve has its continuity and (Tangent, the row's) its strength; the sketch curve none.
     assert!(shown("dialog:U1 continuity") && shown("dialog:U1 tangent strength"));
     assert!(!shown("dialog:U2 continuity") && !shown("dialog:U2 tangent strength"));

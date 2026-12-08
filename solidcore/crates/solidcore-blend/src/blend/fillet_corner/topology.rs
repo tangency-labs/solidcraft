@@ -14,6 +14,7 @@
 //! | [`FilletCorner::make_closed_turn_topology`] ([`closed_turn`]) | the blend corner's closed Turn, in place of `SmFilletNx1ClosedCorner::MakeCornerTopology` (#2349) |
 //! | [`FilletCorner::make_3x2_mixed_corner_topology`] ([`mixed_3x2`]) | `SmFillet3x2MixedConvexityCorner::MakeCornerTopology` |
 //! | `make_4x2_concave_corner_topology` (crate, `concave_4x2`) | `SmFilletNx2Corner::Make4x2ConcaveCornerTopology` |
+//! | `FilletCorner::make_end_face_mitre_topology` (crate, `end_face_mitre`) | none: the Mitre turn of two blended edges next to each other round a vertex of four, which `SmFilletNx2Corner::MakeCornerTopology` refuses |
 //! | 4x3, open and degenerate corners ([`end_corners`]) | `SmFillet4x3Corner`, `SmFilletOpenCorner`, `SmFilletDegenerateCorner` `::MakeCornerTopology` |
 //!
 //! Deviations: the caller lends the actual target, pseudo-B-rep and solver.
@@ -41,6 +42,7 @@ pub mod closed_turn;
 mod concave_4x2;
 pub mod concave_nxn;
 pub mod end_corners;
+mod end_face_mitre;
 pub mod end_smooth;
 pub mod join;
 mod mixed;
@@ -992,10 +994,17 @@ impl FilletCorner {
     /// Allocations and corner-list insertions occur in native order and remain visible
     /// if a later operation fails. Vertex geometry is computed later.
     ///
+    /// Not upstream: at four edges with the two filleted edge uses next to each other
+    /// round the vertex, the corner is the Mitre turn that ends on the face between its
+    /// side edges ([`FilletCorner::make_end_face_mitre_topology`]).
+    ///
     /// # Errors
     /// [`BlendFailure::CornerShapeNotBuilt`] (`SM_ERR`) for more than four edge uses around
-    /// the corner, filleted edge uses not among them or adjacent in a 4x2 corner, or a
-    /// first blended edge not between two faces; [`SolidError::InvalidInput`] for a different corner kind or missing
+    /// the corner, filleted edge uses not among them in a 4x2 corner, or a
+    /// first blended edge not between two faces; [`BlendFailure::CornerUnbuildable`] for
+    /// two filleted edges next to each other among four that are not mitred onto their end
+    /// face (a side edge of the other convexity, or rails that do not cross beside the
+    /// vertex); [`SolidError::InvalidInput`] for a different corner kind or missing
     /// topology upstream dereferences; those of the convexity, continuity, solver and
     /// pseudo-topology operations.
     #[allow(clippy::too_many_lines)] // one upstream routine
@@ -1075,9 +1084,17 @@ impl FilletCorner {
             ) else {
                 return Err(shape_not_built(OP_NX2, CornerShape::BlendedEdgeOffRing));
             };
-            // the two filleted edgeuses must not be adjacent to each other
+            // Not upstream (which refuses them): two filleted edge uses next to each other
+            // round the vertex share a face, and a face between the two side edges
+            // separates their other faces: the Mitre turn that ends on that face
             if (found1 + found2) % 2 != 0 {
-                return Err(shape_not_built(OP_NX2, CornerShape::AdjacentBlendedEdges));
+                return self.make_end_face_mitre_topology(Nx2TopologyEnv {
+                    k,
+                    target,
+                    pseudo,
+                    corner,
+                    solvers: [fil_solver1, fil_solver2],
+                });
             }
             // Check the non-filleted (side) edges for mixed convexity
             for &side in &all {

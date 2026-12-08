@@ -131,7 +131,18 @@ fn from_model(s: &mut Session, p: &Value) -> Result<Value> {
 /// `measure` placed on `view` as `drawing.dimension.add` places a dimension, when its view draws
 /// and measures it and it reads its model dimension's value; else why it is skipped.
 fn place(s: &mut Session, staged: &mut Drawing, view: u64, measure: Measure) -> Result<std::result::Result<Dimension, (SkipReason, String)>> {
-    let new = NewDimension { view, kind: measure.kind, offset_mm: None, text: None, decimals: None, override_text: None, choose_diameter: false };
+    let fit_sheet = matches!(measure.kind, DimensionKind::Radial { .. });
+    let new = NewDimension {
+        view,
+        kind: measure.kind,
+        offset_mm: None,
+        text: None,
+        decimals: None,
+        override_text: None,
+        tolerance: None,
+        choose_diameter: false,
+        fit_sheet,
+    };
     let (dimension, read) = match placed(s, staged, FROM_MODEL, new)? {
         Ok(placed) => placed,
         Err(Refused::NotDrawn(e)) => return Ok(Err((SkipReason::NotDrawn, e.to_string()))),

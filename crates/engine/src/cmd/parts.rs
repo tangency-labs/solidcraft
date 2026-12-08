@@ -3855,6 +3855,40 @@ mod tests {
         assert!(warnings(&r).contains("through_bolt"), "{r}");
     }
 
+    /// A hole a keyway interrupts, or one that breaks out of the plate's edge but keeps more than
+    /// half a turn of wall and 0.1 rad more, is a bore its fastener is sized through: 10 + 5.2 +
+    /// 2 = 17.2 mm, the 20 mm screw. A half hole on the edge is a notch, not a bore: no stack, and
+    /// the length stays the default with the reason.
+    #[test]
+    fn auto_length_sizes_through_a_keyway_hole_and_an_edge_breakout_but_not_a_notch() {
+        // Ø6.4 through a 40 x 30 x 10 plate at (x, 15); a keyway 2 wide along +y when asked.
+        let screw = |x: f64, keyway: bool| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "Plate"}));
+            run(
+                &mut s,
+                "solid.cylinder",
+                json!({"radius": 3.2, "height": 12, "base": [x, 15, -1], "axis": "Z", "operation": "cut", "targets": ["Plate"]}),
+            );
+            if keyway {
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({"corner": [x - 1.0, 15, -1], "length": 2, "width": 5, "height": 12, "operation": "cut", "targets": ["Plate"]}),
+                );
+            }
+            let p = json!({"family": "socket_head_cap_screw", "size": "M6", "at": [x + 3.2, 15, 10], "auto_length": true, "through_bolt": true});
+            let r = run(&mut s, "parts.fastener", p);
+            (placed_length(&s, &r), r)
+        };
+        assert_eq!(screw(20.0, true).0, Some(20.0), "keyway");
+        // At x = 1.6 the edge cuts the wall where cos = -1/2: 240 degrees of wall are left.
+        assert_eq!(screw(1.6, false).0, Some(20.0), "edge breakout");
+        let (length, r) = screw(0.0, false);
+        assert_eq!((length, r.get("length_mm")), (Some(16.0), None), "notch: {r}");
+        assert!(warnings(&r).contains("no hole stack"), "{r}");
+    }
+
     /// #24091: a fastener placed on a hole (including a split two-half-cylinder bore) inside an
     /// inner component whose bounding box is enclosed by an earlier hollow frame attaches to the
     /// inner component rather than the enclosing frame.

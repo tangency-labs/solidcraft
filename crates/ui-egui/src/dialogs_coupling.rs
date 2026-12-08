@@ -4,19 +4,16 @@
 //! face also picks the joint it turns on. Play turns the driving joint so the coupling shows its
 //! motion before OK.
 
-use crate::ui_kit::BackingTooltipExt as _;
-use crate::ui_kit::{StatusTone, choice_row, expr_row, status_line};
-use egui::RichText;
+use crate::dialogs::tool_body::ToolBody;
+use crate::tool_form::Field;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::Session;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 
 use crate::SolveApp;
-use crate::dialogs::{field, form_row};
 use crate::dialogs_assembly::Asm;
 use crate::selection::{EDGES, FACES, SelInput};
-use solidcraft_theme::Tokens;
 
 /// What a round-face input takes: a face, or an edge of one.
 const ROUND: crate::selection::Accept = FACES | EDGES;
@@ -122,23 +119,21 @@ fn size(s: &Session, f: &CouplingForm, inputs: &[SelInput], i: usize) -> Option<
 }
 
 /// A joint row: the joints `list` offers, `sel` the chosen id.
-fn joint_row(ui: &mut egui::Ui, label: &str, salt: &str, list: &[(u64, String)], sel: &mut u64) {
+fn joint_row(host: &mut impl ToolBody, label: &str, salt: &str, list: &[(u64, String)], sel: &mut u64) {
     let labels: Vec<&str> = list.iter().map(|j| j.1.as_str()).collect();
     let mut pos = list.iter().position(|j| j.0 == *sel).unwrap_or(0);
-    choice_row(ui, label, salt, &mut pos, &labels);
+    host.show([Field::choice(salt, label, &mut pos, &labels)]);
     *sel = list.get(pos).map(|j| j.0).unwrap_or(0);
 }
 
 /// The dialog's rows; true when Enter was pressed in a value.
-pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, f: &mut CouplingForm, inputs: &[SelInput]) -> bool {
-    let t = Tokens::get();
+pub fn rows<H: ToolBody>(app: &mut SolveApp, host: &mut H, f: &mut CouplingForm, inputs: &[SelInput]) -> bool {
     let s = &app.session;
     let ([role_a, role_b], turn_b) = roles(f.command);
     let (la, lb) = (joints_that(s, true), joints_that(s, turn_b));
     if la.is_empty() || lb.is_empty() {
         let need = if turn_b { "needs two joints that turn" } else { "needs a joint that turns and one that slides" };
-        status_line(ui, need, StatusTone::Dim);
-        return false;
+        return host.show([Field::hint("coupling_needs_joints", solidcraft_ui_text::tr_label(need))]);
     }
     // A face picked on a part chooses the joint that part turns on, once.
     for (i, slot) in [&mut f.a, &mut f.b].into_iter().enumerate() {
@@ -157,43 +152,43 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, f: &mut CouplingForm, inputs:
             *p = body;
         }
     }
-    let mut enter = false;
-    let size_row = |ui: &mut egui::Ui, label: &str, i: usize, text: &mut String, enter: &mut bool| {
-        form_row(ui, label, |ui| {
-            match (pick(inputs, i), picked_radius(s, inputs, i)) {
-                (_, Some(r)) => {
-                    ui.label(format!("{} mm  ({})", trim(r), solidcraft_ui_text::tr_label("picked")));
-                }
-                // A pick on a flat face or a straight edge has no radius: say so rather than fail on OK.
-                (Some(_), None) => {
-                    ui.label(RichText::new(solidcraft_ui_text::tr_label("not a round face")).color(t.warning));
-                }
-                (None, None) => *enter |= field(ui, text),
-            }
-        });
+    let labels_a: Vec<&str> = la.iter().map(|j| j.1.as_str()).collect();
+    let labels_b: Vec<&str> = lb.iter().map(|j| j.1.as_str()).collect();
+    let mut pos_a = la.iter().position(|j| j.0 == f.a).unwrap_or(0);
+    let mut pos_b = lb.iter().position(|j| j.0 == f.b).unwrap_or(0);
+    let joint_a = Field::choice("cp_a", role_a, &mut pos_a, &labels_a);
+    let joint_b = Field::choice("cp_b", role_b, &mut pos_b, &labels_b);
+    let radius_row = |host: &mut H, i, id, label, value: &mut String| {
+        if let Some(radius) = picked_radius(s, inputs, i) {
+            let text = format!("{} mm  ({})", trim(radius), solidcraft_ui_text::tr_label("picked"));
+            host.show([Field::value(id, label, &text)])
+        } else if pick(inputs, i).is_some() {
+            host.show([Field::value(id, label, solidcraft_ui_text::tr_label("not a round face"))])
+        } else {
+            host.show([Field::expr(id, label, value, "")])
+        }
     };
-    joint_row(ui, role_a, "cp_a", &la, &mut f.a);
     let [s0, s1] = &mut f.sizes;
+    let mut enter = host.show([joint_a]);
     match f.command {
         "joint.gear" => {
-            size_row(ui, "Radius 1", 0, s0, &mut enter);
-            joint_row(ui, role_b, "cp_b", &lb, &mut f.b);
-            size_row(ui, "Radius 2", 1, s1, &mut enter);
+            enter |= radius_row(host, 0, "radius_1", "Radius 1", s0);
+            enter |= host.show([joint_b]);
+            enter |= radius_row(host, 1, "radius_2", "Radius 2", s1);
         }
         "joint.rack_pinion" => {
-            size_row(ui, "Radius", 0, s0, &mut enter);
-            joint_row(ui, role_b, "cp_b", &lb, &mut f.b);
+            enter |= radius_row(host, 0, "radius", "Radius", s0);
+            enter |= host.show([joint_b]);
         }
-        _ => {
-            joint_row(ui, role_b, "cp_b", &lb, &mut f.b);
-            enter |= expr_row(ui, "Pitch", s0);
-        }
+        _ => enter |= host.show([joint_b, Field::expr("pitch", "Pitch", s0, "")]),
     }
+    f.a = la.get(pos_a).map(|j| j.0).unwrap_or(0);
+    f.b = lb.get(pos_b).map(|j| j.0).unwrap_or(0);
+    let mut options = vec![Field::toggle("reverse", "Reverse", &mut f.reverse)];
     if f.command == "joint.gear" {
-        crate::ui_kit::options(ui, "coupling_options", &mut [("Internal gear", &mut f.internal), ("Reverse", &mut f.reverse)]);
-    } else {
-        crate::ui_kit::options(ui, "coupling_options", &mut [("Reverse", &mut f.reverse)]);
+        options.insert(0, Field::toggle("internal", "Internal gear", &mut f.internal));
     }
+    host.show([Field::section("coupling_options", "Options", true, options)]);
     // What the coupling does, as joint.list gives a link's ratio.
     let sign = |neg: bool| if neg { -1.0 } else { 1.0 };
     let shown = match f.command {
@@ -203,23 +198,20 @@ pub fn rows(app: &mut SolveApp, ui: &mut egui::Ui, f: &mut CouplingForm, inputs:
         "joint.rack_pinion" => size(s, f, inputs, 0).map(|r| format!("{} mm / deg", trim(r.to_radians() * sign(f.reverse)))),
         _ => size(s, f, inputs, 0).map(|p| format!("{} mm / deg", trim(p / 360.0 * sign(f.reverse)))),
     };
-    form_row(ui, "Ratio", |ui| {
-        ui.label(RichText::new(shown.unwrap_or_else(|| "-".into())).color(t.text_dim));
-    });
-    form_row(ui, "Animate", |ui| {
-        let label = if f.animate { tr!("ui.joint_stop") } else { tr!("ui.joint_play") };
-        let r = crate::ui_kit::button(ui, label, crate::ui_kit::Button::Normal)
-            .backing_on_hover_text(solidcraft_ui_text::tr_label("Play the joint's motion in the view"));
-        crate::scenario::publish_handle("dialog:Animate", r.rect.center());
-        if r.clicked() {
-            f.animate = !f.animate;
-        }
-    });
+    host.show([Field::value("ratio", "Ratio", shown.as_deref().unwrap_or("-"))]);
+    let mut toggle_animation = false;
+    let label = if f.animate { tr!("ui.joint_stop") } else { tr!("ui.joint_play") };
+    host.show([Field::labeled_action("animate", "Animate", label, true, &mut toggle_animation)
+        .target("dialog:Animate")
+        .with_help(solidcraft_ui_text::tr_label("Play the joint's motion in the view"))]);
+    if toggle_animation {
+        f.animate = !f.animate;
+    }
     if f.animate {
-        let now = ui.input(|i| i.time);
+        let now = host.time_seconds();
         // 48 steps over 4 s: each one a preview.
         f.phase = ((now / 4.0).fract() * 48.0).floor() / 48.0;
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
+        host.request_frame_after(std::time::Duration::from_millis(30));
     }
     enter
 }

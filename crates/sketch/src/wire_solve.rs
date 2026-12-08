@@ -20,6 +20,7 @@ use solidcraft_kernel::api::record::Vec3;
 
 use crate::linalg::{self, Mat};
 use crate::model::{CEILING_CONSTRAINTS, Result, Sketch, SketchError, in_range3};
+use crate::sparse::{Normal, Pattern, Slots};
 use crate::union_find::{find, union};
 use crate::wire::{Wire, arc_from_3_points, arc_polyline};
 
@@ -1925,23 +1926,114 @@ enum Lm {
     OutOfTime,
 }
 
+/// Minimum number of unknowns in a connected 3D wire group before solving its damped normal
+/// equations with sparse Cholesky ([`crate::sparse`]) instead of dense Gaussian elimination.
+const SPARSE_MIN_VARS: usize = 64;
+
+/// Sparse normal equations for a large 3D wire group (`n >= SPARSE_MIN_VARS`): fill-reducing
+/// Cholesky structure, sparse `JᵀJ` storage, bound factor slots, diagonal slots, per-block pair
+/// slots, and a reusable diagonal shift buffer.
+struct WireSparse {
+    pattern: Pattern,
+    normal: Normal,
+    slots: Slots,
+    diag: Vec<Option<usize>>,
+    pairs: Vec<Vec<Option<usize>>>,
+    shift: Vec<f64>,
+    solve_ops: f64,
+}
+
+impl WireSparse {
+    fn new(n: usize, block_cols: &[Vec<usize>]) -> WireSparse {
+        let pattern = Pattern::new(n, block_cols);
+        let normal = Normal::new(n, block_cols);
+        let slots = pattern.bind(&normal);
+        let diag = (0..n).map(|c| normal.slot(c, c)).collect();
+        let pairs = block_cols
+            .iter()
+            .map(|cols| cols.iter().flat_map(|&ci| cols.iter().map(move |&cj| (ci, cj))).map(|(ci, cj)| normal.slot(ci, cj)).collect())
+            .collect();
+        let solve_ops = pattern.solve_ops();
+        WireSparse { pattern, normal, slots, diag, pairs, shift: vec![0.0; n], solve_ops }
+    }
+
+    /// Assemble `JᵀJ` into [`Self::normal`] and `−Jᵀr` into `g` (zeroed by the caller), in the
+    /// same row order as the dense normal-equations loop.
+    fn fill(&mut self, blocks: &[Block], block_cols: &[Vec<usize>], x: &[f64], hold: Option<usize>, target: Option<Vec3>, g: &mut [f64]) {
+        self.normal.clear();
+        for ((b, cols), pairs) in blocks.iter().zip(block_cols).zip(&self.pairs) {
+            let m = cols.len();
+            let rows = b.jacobian(x);
+            for row in &rows {
+                for (i, ci) in cols.iter().enumerate() {
+                    let ji = row.d.get(i).copied().unwrap_or(0.0);
+                    if ji == 0.0 {
+                        continue;
+                    }
+                    if let Some(gi) = g.get_mut(*ci) {
+                        *gi -= ji * row.v;
+                    }
+                    let row_pairs = pairs.get(i * m..(i + 1) * m).unwrap_or(&[]);
+                    for (j, &slot) in row_pairs.iter().enumerate() {
+                        let jj = row.d.get(j).copied().unwrap_or(0.0);
+                        if jj != 0.0
+                            && let Some(a) = slot.and_then(|s| self.normal.vals.get_mut(s))
+                        {
+                            *a += ji * jj;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(h) = hold {
+            let t = target.unwrap_or(Vec3::ZERO);
+            let d = Block::at(x, h) - t;
+            for (axis, v) in xyz(d).into_iter().enumerate() {
+                if let Some(a) = self.diag.get(3 * h + axis).copied().flatten().and_then(|s| self.normal.vals.get_mut(s)) {
+                    *a += 1.0;
+                }
+                if let Some(gi) = g.get_mut(3 * h + axis) {
+                    *gi -= v;
+                }
+            }
+        }
+    }
+
+    fn max_diag(&self) -> f64 {
+        self.diag.iter().map(|&s| s.and_then(|idx| self.normal.vals.get(idx)).copied().unwrap_or(0.0)).fold(0.0f64, f64::max)
+    }
+
+    /// Solve `(JᵀJ + damp I) dx = g` via sparse Cholesky, falling back to dense elimination on a
+    /// small pivot so near-singular systems behave identically to the dense path.
+    fn solve(&mut self, damp: f64, g: &[f64], work: &mut f64) -> Option<Vec<f64>> {
+        self.shift.fill(damp);
+        *work += self.solve_ops;
+        self.pattern.solve_bound(&self.normal, &self.slots, &self.shift, g, &|| false).or_else(|| {
+            let mut damped = self.normal.dense();
+            for c in 0..damped.rows {
+                damped.add(c, c, damp);
+            }
+            linalg::solve_counted(damped, g.to_vec(), work)
+        })
+    }
+}
+
+enum NormalSystem {
+    Dense(Mat),
+    Sparse(Box<WireSparse>),
+}
+
 /// Levenberg–Marquardt on one connected group of `n` unknowns from `x0`; with `hold`, that
 /// unknown point is also pulled to where it starts. The damping is the same for every unknown
 /// (so a step moves the points as little as it can) and scales with the largest curvature (so a
 /// group solves alike at any size); no point moves more than [`MAX_STEP`] of the group's size
 /// in one step.
 fn lm(blocks: &[Block], n: usize, x0: &[f64], hold: Option<usize>, work: &mut f64) -> Lm {
+    lm_with_threshold(blocks, n, x0, hold, work, SPARSE_MIN_VARS)
+}
+
+fn lm_with_threshold(blocks: &[Block], n: usize, x0: &[f64], hold: Option<usize>, work: &mut f64, sparse_min: usize) -> Lm {
     let target = hold.map(|h| Block::at(x0, h));
-    let residuals = |x: &[f64]| -> Vec<f64> {
-        let mut r = Vec::new();
-        for b in blocks {
-            b.residuals(x, &mut r);
-        }
-        if let (Some(h), Some(t)) = (hold, target) {
-            r.extend(xyz(Block::at(x, h) - t));
-        }
-        r
-    };
     let cost = |r: &[f64]| r.iter().map(|v| v * v).sum::<f64>();
     // The group's size: every point its constraints read, fixed ones too.
     let size = {
@@ -1953,8 +2045,34 @@ fn lm(blocks: &[Block], n: usize, x0: &[f64], hold: Option<usize>, work: &mut f6
         let (lo, hi) = all.fold((far, far * -1.0), |(lo, hi), p| (lo.min(p), hi.max(p)));
         if lo.x <= hi.x { lo.dist(hi).max(1.0) } else { 1.0 }
     };
+    let block_cols: Vec<Vec<usize>> = blocks.iter().map(|b| b.vars.iter().flat_map(|v| [3 * v, 3 * v + 1, 3 * v + 2]).collect()).collect();
+    let mut system =
+        if n >= sparse_min { NormalSystem::Sparse(Box::new(WireSparse::new(n, &block_cols))) } else { NormalSystem::Dense(Mat::zeros(n, n)) };
+    let mut g = vec![0.0; n];
     let mut x = x0.to_vec();
-    let mut r = residuals(&x);
+    let mut r = Vec::new();
+    let mut mm_ranges: Vec<(usize, usize)> = Vec::new();
+    for b in blocks {
+        let start = r.len();
+        b.residuals(&x, &mut r);
+        if b.kind.in_mm() {
+            mm_ranges.push((start, r.len()));
+        }
+    }
+    if let (Some(h), Some(t)) = (hold, target) {
+        r.extend(xyz(Block::at(&x, h) - t));
+    }
+    let r_cap = r.len();
+    let residuals = |x: &[f64]| -> Vec<f64> {
+        let mut out = Vec::with_capacity(r_cap);
+        for b in blocks {
+            b.residuals(x, &mut out);
+        }
+        if let (Some(h), Some(t)) = (hold, target) {
+            out.extend(xyz(Block::at(x, h) - t));
+        }
+        out
+    };
     let mut costs = vec![cost(&r)];
     let mut lambda = 1e-3;
     let mut nudges = 0;
@@ -1969,59 +2087,70 @@ fn lm(blocks: &[Block], n: usize, x0: &[f64], hold: Option<usize>, work: &mut f6
             }
         }
         // (JᵀJ + λI) dx = −Jᵀr, built constraint by constraint over the unknowns each reads.
-        let mut a = Mat::zeros(n, n);
-        let mut g = vec![0.0; n];
-        for b in blocks {
-            let rows = b.jacobian(&x);
-            let cols: Vec<usize> = b.vars.iter().flat_map(|v| [3 * v, 3 * v + 1, 3 * v + 2]).collect();
-            for row in &rows {
-                for (i, ci) in cols.iter().enumerate() {
-                    let ji = row.d.get(i).copied().unwrap_or(0.0);
-                    if ji == 0.0 {
-                        continue;
-                    }
-                    if let Some(gi) = g.get_mut(*ci) {
-                        *gi -= ji * row.v;
-                    }
-                    for (j, cj) in cols.iter().enumerate() {
-                        let jj = row.d.get(j).copied().unwrap_or(0.0);
-                        if jj != 0.0 {
-                            a.add(*ci, *cj, ji * jj);
+        g.fill(0.0);
+        let top = match &mut system {
+            NormalSystem::Sparse(sys) => {
+                sys.fill(blocks, &block_cols, &x, hold, target, &mut g);
+                sys.max_diag()
+            }
+            NormalSystem::Dense(a) => {
+                a.data.fill(0.0);
+                for (b, cols) in blocks.iter().zip(&block_cols) {
+                    let rows = b.jacobian(&x);
+                    for row in &rows {
+                        for (i, ci) in cols.iter().enumerate() {
+                            let ji = row.d.get(i).copied().unwrap_or(0.0);
+                            if ji == 0.0 {
+                                continue;
+                            }
+                            if let Some(gi) = g.get_mut(*ci) {
+                                *gi -= ji * row.v;
+                            }
+                            for (j, cj) in cols.iter().enumerate() {
+                                let jj = row.d.get(j).copied().unwrap_or(0.0);
+                                if jj != 0.0 {
+                                    a.add(*ci, *cj, ji * jj);
+                                }
+                            }
                         }
                     }
                 }
-            }
-        }
-        if let Some(h) = hold {
-            let t = target.unwrap_or(Vec3::ZERO);
-            let d = Block::at(&x, h) - t;
-            for (axis, v) in xyz(d).into_iter().enumerate() {
-                a.add(3 * h + axis, 3 * h + axis, 1.0);
-                if let Some(gi) = g.get_mut(3 * h + axis) {
-                    *gi -= v;
+                if let Some(h) = hold {
+                    let t = target.unwrap_or(Vec3::ZERO);
+                    let d = Block::at(&x, h) - t;
+                    for (axis, v) in xyz(d).into_iter().enumerate() {
+                        a.add(3 * h + axis, 3 * h + axis, 1.0);
+                        if let Some(gi) = g.get_mut(3 * h + axis) {
+                            *gi -= v;
+                        }
+                    }
                 }
+                (0..n).map(|c| a.get(c, c)).fold(0.0f64, f64::max)
             }
-        }
-        let top = (0..n).map(|c| a.get(c, c)).fold(0.0f64, f64::max);
+        };
         // How far a point has still to go, from the residuals that are lengths and the held
         // point's distance from where it was put.
         let held_off = hold.zip(target).map_or(0.0, |(h, t)| Block::at(&x, h).dist(t));
-        let off_mm = blocks.iter().filter(|b| b.kind.in_mm()).fold(held_off, |m, b| {
-            let mut v = Vec::new();
-            b.residuals(&x, &mut v);
-            v.iter().fold(m, |m, r| m.max(r.abs()))
-        });
+        let off_mm = mm_ranges.iter().fold(held_off, |m, &(start, end)| r.get(start..end).unwrap_or(&[]).iter().fold(m, |m, v| m.max(v.abs())));
+        let mut cur_cost = cost(&r);
         let mut improved = false;
         for _ in 0..12 {
             if *work > WORK_BUDGET {
                 // Out of work, though perhaps already solved to what is accepted.
                 return if r.iter().all(|v| v.abs() <= ACCEPT) { Lm::Done(x) } else { Lm::OutOfTime };
             }
-            let mut damped = a.clone();
-            for c in 0..n {
-                damped.add(c, c, lambda * (top + 1e-12));
-            }
-            let Some(mut dx) = linalg::solve_counted(damped, g.clone(), work) else {
+            let damp = lambda * (top + 1e-12);
+            let step = match &mut system {
+                NormalSystem::Sparse(sys) => sys.solve(damp, &g, work),
+                NormalSystem::Dense(a) => {
+                    let mut damped = a.clone();
+                    for c in 0..n {
+                        damped.add(c, c, damp);
+                    }
+                    linalg::solve_counted(damped, g.clone(), work)
+                }
+            };
+            let Some(mut dx) = step else {
                 lambda *= 10.0;
                 continue;
             };
@@ -2034,16 +2163,20 @@ fn lm(blocks: &[Block], n: usize, x0: &[f64], hold: Option<usize>, work: &mut f6
             }
             let trial: Vec<f64> = x.iter().zip(&dx).map(|(a, b)| a + b).collect();
             let rt = residuals(&trial);
-            if rt.iter().all(|v| v.is_finite()) && cost(&rt) < cost(&r) {
-                x = trial;
-                r = rt;
-                lambda = (lambda / 3.0).max(1e-12);
-                improved = true;
-                break;
+            if rt.iter().all(|v| v.is_finite()) {
+                let trial_cost = cost(&rt);
+                if trial_cost < cur_cost {
+                    x = trial;
+                    r = rt;
+                    cur_cost = trial_cost;
+                    lambda = (lambda / 3.0).max(1e-12);
+                    improved = true;
+                    break;
+                }
             }
             lambda *= 4.0;
         }
-        costs.push(cost(&r));
+        costs.push(cur_cost);
         if !improved {
             // No step lowers the cost: a constraint whose residual does not change to first
             // order where it starts (lines exactly or nearly parallel that must make an angle,

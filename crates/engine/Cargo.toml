@@ -6,6 +6,8 @@ description = "SolidCraft engine: the session, the command registry (everything 
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+# The integration tests are listed below ([[test]]): most share one binary.
+autotests = false
 
 [lints]
 workspace = true
@@ -24,6 +26,10 @@ param-audit = []
 # Count the commands the person runs, by id, for the app's anonymous usage statistics
 # (docs/privacy.md, `src/usage.rs`). Off: nothing is counted.
 usage-stats = []
+# The Mac App Store build (issue #26091; the app's `mas` feature turns it on): plugins install
+# from a file the user picks only, never from GitHub or another address (App Review guideline
+# 2.5.2). Never a default feature; every other build is unchanged.
+mas = []
 solver-profiling = ["solidcraft-sketch/solver-profiling"]
 # Lets a test stop the clock its plugin calls' time limits read (`plugin::AppState::set_time_limit_clock_stopped`).
 # Enable it only as a dev-dependency.
@@ -46,9 +52,19 @@ name = "sketch_target_bench"
 required-features = ["solver-profiling"]
 
 [dependencies]
-solidcraft-mesh-fit = { workspace = true }
-solidcraft-features-plastic = { workspace = true }
-solidcraft-features-drawing = { workspace = true }
+# Security-scoped bookmarks of opened files and linked designs (Mac App Store build, #26091);
+# does nothing in any other build.
+solidcraft-bookmarks = { workspace = true }
+solidcraft-feature-cell-grid = { workspace = true }
+solidcraft-feature-fabrication = { workspace = true }
+solidcraft-feature-frames = { workspace = true }
+solidcraft-feature-holes = { workspace = true }
+solidcraft-feature-shaft-spline = { workspace = true }
+solidcraft-feature-weld = { workspace = true }
+solidcraft-feature-mesh-fit = { workspace = true }
+solidcraft-feature-plastic = { workspace = true }
+solidcraft-feature-drawing = { workspace = true }
+solidcraft-feature-route = { workspace = true }
 craft-plugin = { workspace = true }
 solidcraft-viewport = { workspace = true }
 # The printed look of an inserted circuit board (src/cmd/board_layers.rs): its layers drawn
@@ -64,7 +80,7 @@ solidcraft-control = { workspace = true }
 solidcraft-geom = { workspace = true }
 solidcraft-sketch = { workspace = true }
 solidcraft-kernel = { workspace = true }
-solidcraft-features-cam = { workspace = true }
+solidcraft-feature-cam = { workspace = true }
 solidcraft-doc = { workspace = true }
 solidcraft-dynamics = { workspace = true }
 solidcraft-io = { workspace = true }
@@ -83,6 +99,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 toml_edit = "0.25"
+# the generator package file (generator.toml) and its scripts
+toml = { workspace = true }
+craft-script = { workspace = true }
 schemars = { workspace = true }
 semver = { workspace = true }
 serde_path_to_error = { workspace = true }
@@ -97,12 +116,12 @@ solidcraft-derive = { workspace = true }
 # The engine's own tests may stop a plugin call's time-limit clock.
 craft-plugin = { workspace = true, features = ["test-support"] }
 solidcraft-profile = { workspace = true, features = ["enabled"] }
-# Model-cache tests also run in a source tarball build (no git commit).
-solidcraft-io = { workspace = true, features = ["dxf-legacy-baseline-tests", "trust-unknown-source"] }
+# Export tests simulate portal destinations. Model-cache tests also run without a git commit.
+solidcraft-io = { workspace = true, features = ["dxf-legacy-baseline-tests", "test-support", "trust-unknown-source"] }
 # Normal CI exercises profiling assertions without enabling the production feature.
 solidcraft-sketch = { workspace = true, features = ["solver-profiling", "test-font-gate"] }
 # Sheet metal tests read the joints of a sheet made from surfaces.
-solidcraft-develop = { workspace = true }
+solidcraft-feature-sheet-metal = { workspace = true }
 # Render-job tests that check exact native RAM-ledger totals own their ledger.
 solidcraft-render = { workspace = true, features = ["test-support"] }
 # Sheet PDF tests inflate the pages' content to read them back.
@@ -142,3 +161,19 @@ craft-plugin-wasm = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 wat = "1"
+
+# Most integration tests share one binary, tests/integration.rs, which takes each file in tests/ as
+# a module: every test binary links this crate and everything below it, which took minutes and about
+# a gigabyte of disk a binary. `atomic_commands` and `step_export_regressions` stay on their own:
+# .config/nextest.toml names them with `binary(...)`.
+[[test]]
+name = "atomic_commands"
+path = "tests/atomic_commands.rs"
+
+[[test]]
+name = "step_export_regressions"
+path = "tests/step_export_regressions.rs"
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
