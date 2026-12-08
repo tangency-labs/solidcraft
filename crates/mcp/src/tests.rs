@@ -2275,7 +2275,8 @@ fn execute_checks_its_expect_like_batch() {
 
 /// Step mode: `delta` says what one command did. A 40 x 30 x 10 box is one new body of
 /// 12,000 mm³ with 6 faces and 12 edges. A Ø5 hole through its 10 mm takes π·2.5²·10 mm³ away
-/// and adds one cylindrical wall and the two circles where it meets the top and the bottom. A
+/// and adds one cylindrical wall and three edges: the two circles where it meets the top and the
+/// bottom, and the wall's one seam line (a closed cylinder face carries a seam). A
 /// parameter change that makes the hole deeper than the box fails the hole, which the delta
 /// names. Reads keep no undo step and get no delta.
 #[test]
@@ -2315,7 +2316,7 @@ fn execute_delta_reports_what_each_step_did() {
     assert_eq!(changed["name"], "Body1", "{d}");
     assert!(rel(changed["volume_change_mm3"].as_f64().unwrap(), -hole) < 1e-6, "{d}");
     assert!(rel(changed["volume_mm3"].as_f64().unwrap(), 12000.0 - hole) < 1e-6, "{d}");
-    assert_eq!((changed["faces_change"].as_i64(), changed["edges_change"].as_i64()), (Some(1), Some(2)), "{d}");
+    assert_eq!((changed["faces_change"].as_i64(), changed["edges_change"].as_i64()), (Some(1), Some(3)), "{d}");
     assert!(changed.get("bbox").is_none(), "the box is where it was: {d}");
     assert!(rel(d["total"]["volume_mm3"].as_f64().unwrap(), 12000.0 - hole) < 1e-6, "{d}");
 
