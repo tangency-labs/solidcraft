@@ -1012,6 +1012,47 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
         )
     }
 
+    fn remate_edge(
+        &mut self,
+        kernels: &mut BooleanKernels<'_>,
+        primary: &mut Brep,
+        other: &mut Brep,
+        attributes: &mut AttributeStore,
+        from: (EdgeId, EdgeId),
+        to: (EdgeId, EdgeId),
+    ) -> Result<()> {
+        let pair_of = |(e, oe): (EdgeId, EdgeId)| {
+            (
+                arena_pair::encode(EntityRef::Edge(e), false),
+                arena_pair::encode(EntityRef::Edge(oe), true),
+            )
+        };
+        let (from, to) = (pair_of(from), pair_of(to));
+        Context::with_notification_context(kernels.primary, |k, context| {
+            let mut pair = ArenaPair::new(
+                primary,
+                Some(other),
+                &mut self.curves,
+                &mut self.extra_curves,
+                &mut self.records,
+                attributes,
+                cache_kernels(k, kernels.other.as_deref(), context),
+                context,
+                kernels.other.as_deref_mut().map(|k| &mut k.context),
+                self.keys,
+            );
+            self.merge.intersector.with_intersector(
+                &mut self.intersector,
+                arena_pair::encode,
+                arena_pair::decode,
+                |ti| {
+                    ti.remove_relationship(Some(from.0), Some(from.1))?;
+                    ti.relate(k, &mut pair, Some(to.0), Some(to.1))
+                },
+            )
+        })?
+    }
+
     fn close_intersection_loop(
         &mut self,
         kernels: &mut BooleanKernels<'_>,
