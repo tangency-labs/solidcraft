@@ -2576,6 +2576,9 @@ pub struct CutShort {
     /// Whether the joint's start and its end are where the other face's part ends (an end that
     /// is the edge's own end is not).
     pub ends: [bool; 2],
+    /// Whether the joint's start and its end face another stretch of the same edge on the other
+    /// face: a gap in the joint (a hole, slot or notch in that part), not the part's end.
+    pub gaps: [bool; 2],
 }
 
 /// [`joints_between`], each joint with whether it was cut short. An edge of one face that lies on
@@ -2639,10 +2642,13 @@ pub fn joints_found_between(
             // joint's own end up to a margin inside its edge
             let slack = tol + 2.0 * margin;
             let whole = || curve.length(k, &interval, LENGTH_ACCURACY);
-            for (mut stretch, ends) in stretches {
+            let last = stretches.len().saturating_sub(1);
+            for (at, (mut stretch, ends)) in stretches.into_iter().enumerate() {
                 if stretch == interval {
                     continue;
                 }
+                // an end with another stretch of this edge past it is a gap in the joint
+                let gaps = [at > 0, at < last];
                 let mut piece = curve.clone();
                 piece.trim(k, &mut stretch, TrimMode::Silent)?;
                 if joint(&piece)? {
@@ -2650,6 +2656,7 @@ pub fn joints_found_between(
                         length: piece.length(k, &stretch, LENGTH_ACCURACY)?,
                         edge_length: whole()?,
                         ends,
+                        gaps,
                     };
                     cuts.push((piece, stretch, Some(cut), slack));
                 }

@@ -588,6 +588,9 @@ pub struct CutShort {
     /// Whether the joint's start and its end are where a part ends (the bead stops there); an
     /// end that is the edge's own end is not. Spans are fractions of the joint from its start.
     pub ends: [bool; 2],
+    /// Whether the joint's start and its end face another stretch of the same edge: a gap in the
+    /// joint (a hole, slot or notch in the other part), not that part's end.
+    pub gaps: [bool; 2],
 }
 
 /// What [`meet_read`] reads of a [`Meet`].
@@ -608,6 +611,18 @@ pub struct MeetRead {
     /// How many joints the faces meet along: more than one where an edge meets the other face
     /// along several stretches (an opening in a plate under a web), or along several edges.
     pub joints: usize,
+    /// Every joint found, in the joints' order: its ends and its length, as
+    /// [`MeetRead::ends`] and [`MeetRead::length`] give the first's.
+    pub each: Vec<JointRead>,
+}
+
+/// One joint of a [`Meet`] as [`meet_read`] reads it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct JointRead {
+    /// Its start and end, in the order its spans count from.
+    pub ends: [[f64; 3]; 2],
+    /// Its length along its own curve, between its ends.
+    pub length: f64,
 }
 
 /// The angle of `meet` ([`meet_angle`]) and the joints of it cut short where a part ends, or
@@ -635,18 +650,28 @@ pub fn meet_read(parts: &[(&Body, &Order)], meet: &Meet) -> Result<Option<MeetRe
             return Ok(Ok(None));
         };
         let cut_short = found.iter().filter_map(|(_, cut)| *cut).collect();
-        let read = angle_and_middle(k, &refs, first).and_then(|(angle, middle)| {
-            joint_ends(k, first).map(|(ends, length)| (angle, middle, ends, length))
+        let each: solidcore::Result<Vec<JointRead>> = found
+            .iter()
+            .map(|(joint, _)| joint_ends(k, joint).map(|(ends, length)| JointRead { ends, length }))
+            .collect();
+        let read = each.and_then(|each| {
+            angle_and_middle(k, &refs, first).map(|(angle, middle)| (angle, middle, each))
         });
         match read {
-            Ok((angle, middle, ends, length)) => Ok(Ok(Some(MeetRead {
-                angle,
-                middle,
-                cut_short,
-                ends,
-                length,
-                joints: found.len(),
-            }))),
+            Ok((angle, middle, each)) => {
+                let Some(&JointRead { ends, length }) = each.first() else {
+                    return Ok(Ok(None));
+                };
+                Ok(Ok(Some(MeetRead {
+                    angle,
+                    middle,
+                    cut_short,
+                    ends,
+                    length,
+                    joints: found.len(),
+                    each,
+                })))
+            }
             Err(e) => first_refused(k, &refs, e),
         }
     })?
@@ -803,6 +828,7 @@ fn meet_joints(
                 length: c.length,
                 edge_length: c.edge_length,
                 ends: c.ends,
+                gaps: c.gaps,
             });
             let joint = BeadJoint::Faces {
                 bodies: meet.parts,
