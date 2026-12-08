@@ -61,6 +61,7 @@ pub mod forms;
 pub mod hatch;
 pub mod held;
 pub mod history;
+pub mod hlr;
 pub mod import;
 pub mod lines;
 pub mod look;
