@@ -5,13 +5,13 @@ use solidcraft_math::det::DetMath;
 
 pub use solidcore_ops::axial_section::AxialPiece;
 use solidcore_ops::axial_section::Revolved;
+use solidcore_ops::eval_surface::ExactSurface as RecordSurfaceEval;
 use solidcore_ops::face_surface::{Exact, FaceSurface as ExactSurface};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Brep, Curve, Face, Surface};
 use solidcraft_geom::UnitVec3;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel_api::HeldSurface;
-use solidcraft_kernel_services::brep::eval::SurfaceEval;
 
 use crate::offset::{Surf, surf_of};
 use crate::{Body, KernelError, Result};
@@ -274,7 +274,7 @@ fn torus_of_face(b: &Body, face: usize) -> Option<FaceSurface> {
         solidcore_record::brep::Surface::RationalSpline { .. } | solidcore_record::brep::Surface::Spline { .. } => {}
         _ => return None,
     }
-    let eval = SurfaceEval::new(f.parameters()).ok()?;
+    let eval = RecordSurfaceEval::new(f.parameters()).ok()?;
     let [ru, rv] = f.domain;
     if !(ru[0].is_finite() && ru[1].is_finite() && rv[0].is_finite() && rv[1].is_finite()) {
         return None;
@@ -290,7 +290,7 @@ fn torus_of_face(b: &Body, face: usize) -> Option<FaceSurface> {
 
 /// Test if iso-curves in one parameter at stations of the other are circles of equal radius whose
 /// centers lie on a circular axis of the torus.
-fn find_torus(eval: &SurfaceEval, u0: f64, u1: f64, v0: f64, v1: f64, tol: f64, swapped: bool) -> Option<FaceSurface> {
+fn find_torus(eval: &RecordSurfaceEval, u0: f64, u1: f64, v0: f64, v1: f64, tol: f64, swapped: bool) -> Option<FaceSurface> {
     const N_STATIONS: usize = 5;
     const N_ARC: usize = 16;
     let (s0, s1, t0, t1) = if swapped { (v0, v1, u0, u1) } else { (u0, u1, v0, v1) };

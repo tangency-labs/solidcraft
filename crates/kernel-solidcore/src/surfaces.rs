@@ -19,10 +19,10 @@ use solidcraft_geom::prelude::*;
 use solidcraft_math::det::DetMath;
 use std::collections::BTreeSet;
 
+use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_record::brep::{self as b, Brep, Curve2};
 use solidcore_record::{Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::bspline::{HPoint, NurbsSurface};
-use solidcraft_kernel_services::brep::eval::CurveEval;
 
 use crate::body::Body;
 use crate::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History};
@@ -483,7 +483,7 @@ pub(crate) fn edge_near(body: &Body, p: Vec3) -> Option<usize> {
     let r = body.record();
     let mut best: Option<(f64, usize)> = None;
     for (i, e) in r.edges.iter().enumerate() {
-        let Ok(c) = CurveEval::new(e.parameters()) else { continue };
+        let Ok(c) = ExactCurve::read(e.parameters()) else { continue };
         let [t0, t1] = e.interval;
         for k in 0..=32 {
             let Some(q) = c.point(t0 + (t1 - t0) * k as f64 / 32.0) else { continue };
@@ -624,7 +624,7 @@ fn supported_cap_chain(body: &Body, at: &[Vec3], tolerance: f64) -> Result<Chain
             .enumerate()
             .filter(|(_, edge)| edge.uses.len() == 1)
             .filter_map(|(i, edge)| {
-                let curve = CurveEval::new(edge.parameters()).ok()?;
+                let curve = ExactCurve::read(edge.parameters()).ok()?;
                 let distance =
                     [curve.point(edge.interval[0])?, curve.point(edge.interval[1])?].into_iter().map(|p| p.dist(point)).fold(f64::INFINITY, f64::min);
                 let distance = nearest_parameter(&curve, edge.interval, point).map_or(distance, |(_, d)| distance.min(d));
@@ -683,7 +683,7 @@ pub fn patch_edges_on_face(body: &Body, at: &[Vec3], support: &Body, face: usize
         let mut chain = supported_cap_chain(body, at, tolerance)?;
         let &(first, forward) = chain.first().ok_or_else(|| invalid("the cap rim is empty"))?;
         let edge = body.record().edges.get(first).ok_or_else(|| invalid("supported cap edge reference"))?;
-        let curve = CurveEval::new(edge.parameters()).map_err(|e| invalid(e.to_string()))?;
+        let curve = ExactCurve::read(edge.parameters()).map_err(|e| invalid(e.to_string()))?;
         let t = (edge.interval[0] + edge.interval[1]) * 0.5;
         let (point, tangent) =
             curve.jet(t).map(|jet| (jet.point, jet.tangent)).ok_or_else(|| invalid("the cap rim has no regular finite tangent"))?;
@@ -692,7 +692,7 @@ pub fn patch_edges_on_face(body: &Body, at: &[Vec3], support: &Body, face: usize
             .iter()
             .filter_map(|use_| {
                 let edge = support.record().edges.get(use_.edge as usize)?;
-                let curve = CurveEval::new(edge.parameters()).ok()?;
+                let curve = ExactCurve::read(edge.parameters()).ok()?;
                 let (parameter, gap) = nearest_parameter(&curve, edge.interval, point)?;
                 let direction = curve.jet(parameter)?.tangent * if use_.forward { 1.0 } else { -1.0 };
                 Some((gap, solidcore_ops::form_curves::component_along(direction, tangent)))
@@ -923,7 +923,7 @@ fn without_t_junctions(c: Canonical, offsets: &Offsets, tol: f64) -> Result<Cano
     let point = |v: u32| r.vertices.get(v as usize).map(|x| Vec3::new(x.point[0], x.point[1], x.point[2]));
     let mut splits: Vec<(u32, f64)> = Vec::new();
     for (e, (edge, ke)) in r.edges.iter().zip(&input_of_edge).enumerate() {
-        let Ok(curve) = CurveEval::new(edge.parameters()) else { continue };
+        let Ok(curve) = ExactCurve::read(edge.parameters()) else { continue };
         let ends: Vec<Vec3> = edge.vertices.iter().filter_map(|v| point(*v)).collect();
         // Only vertices within a chord's reach of the edge's samples can lie on it.
         let [a, z] = edge.interval;
@@ -964,13 +964,13 @@ const SAMPLES: usize = 64;
 
 /// The parameter of the curve's point nearest `p` inside `interval`, and the distance: the
 /// nearest of evenly spaced samples, then a golden-section search between its neighbours.
-pub(crate) fn nearest_parameter(c: &CurveEval, interval: [f64; 2], p: Vec3) -> Option<(f64, f64)> {
+pub(crate) fn nearest_parameter(c: &ExactCurve, interval: [f64; 2], p: Vec3) -> Option<(f64, f64)> {
     nearest_parameter_in(c, interval, p, SAMPLES)
 }
 
 /// [`nearest_parameter`] from `samples` evenly spaced samples: a curve of many spans needs
 /// several in each, or the search can settle beside the point on the wrong span.
-pub(crate) fn nearest_parameter_in(c: &CurveEval, [a, b]: [f64; 2], p: Vec3, samples: usize) -> Option<(f64, f64)> {
+pub(crate) fn nearest_parameter_in(c: &ExactCurve, [a, b]: [f64; 2], p: Vec3, samples: usize) -> Option<(f64, f64)> {
     let samples = samples.max(1);
     let dist = |t: f64| c.point(t).map_or(f64::INFINITY, |q| q.dist(p));
     let at = |k: usize| a + (b - a) * k as f64 / samples as f64;
@@ -1240,7 +1240,7 @@ fn numbered(chains: &[Vec<Seg2>]) -> Vec<Vec<Numbered>> {
 fn swept_from(r: &Brep, start: &Plane, pieces: &[Numbered], runs: &[BTreeSet<usize>]) -> Vec<FaceProv> {
     let mut from: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); r.faces.len()];
     for e in &r.edges {
-        let Some(mid) = CurveEval::new(e.parameters()).ok().and_then(|c| c.point(0.5 * (e.interval[0] + e.interval[1]))) else { continue };
+        let Some(mid) = ExactCurve::read(e.parameters()).ok().and_then(|c| c.point(0.5 * (e.interval[0] + e.interval[1]))) else { continue };
         let near = 4.0 * e.tolerance.max(r.tolerance);
         if start.height(mid).abs() > near {
             continue;
@@ -2507,7 +2507,6 @@ fn open_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool>]
 
 /// SMLib's side of this module.
 mod imp {
-    use solidcraft_math::det::DetMath;
     use solidcraft_smlib::sweeps::{Affine, Curve, Ends, SweepFrame};
     use solidcraft_smlib::{Brep as SmBrep, CheckLevel};
 
@@ -2958,9 +2957,8 @@ mod imp {
 mod tests {
     use super::*;
     use crate::{box_solid, cylinder, measure, trim};
+    use solidcore_ops::eval_surface::ExactSurface;
     use solidcore_record::Loop2;
-    use solidcraft_kernel_services::brep::eval::SurfaceEval;
-    use solidcraft_math::det::DetMath;
 
     fn rel(a: f64, b: f64) -> f64 {
         (a - b).abs() / b.abs().max(1e-9)
@@ -3300,7 +3298,7 @@ mod tests {
         let normal = |body: &Body, p: Vec3| {
             let faces = crate::blend::Faces::of(body).unwrap();
             let on = |f: usize| {
-                let surface = SurfaceEval::new(faces.rec.faces.get(f)?.parameters()).ok()?;
+                let surface = ExactSurface::new(faces.rec.faces.get(f)?.parameters()).ok()?;
                 surface.point(surface.project(p, None, 1e-6)?).filter(|q| q.dist(p) < 1e-6)
             };
             let found: Vec<Vec3> = (0..faces.rec.faces.len()).filter(|f| on(*f).is_some()).filter_map(|f| faces.normal_at(f, p, 1e-6)).collect();
@@ -3356,7 +3354,7 @@ mod tests {
         let normal = |body: &Body, p: Vec3| {
             let faces = crate::blend::Faces::of(body).unwrap();
             let on = |f: usize| {
-                let surface = SurfaceEval::new(faces.rec.faces.get(f)?.parameters()).ok()?;
+                let surface = ExactSurface::new(faces.rec.faces.get(f)?.parameters()).ok()?;
                 surface.point(surface.project(p, None, 1e-6)?).filter(|q| q.dist(p) < 1e-6)
             };
             let found: Vec<Vec3> = (0..faces.rec.faces.len()).filter(|f| on(*f).is_some()).filter_map(|f| faces.normal_at(f, p, 1e-6)).collect();
@@ -3513,7 +3511,7 @@ mod tests {
         let normal = |body: &Body, p: Vec3| {
             let faces = crate::blend::Faces::of(body).unwrap();
             let on = |f: usize| {
-                let surface = SurfaceEval::new(faces.rec.faces.get(f)?.parameters()).ok()?;
+                let surface = ExactSurface::new(faces.rec.faces.get(f)?.parameters()).ok()?;
                 surface.point(surface.project(p, None, 1e-6)?).filter(|q| q.dist(p) < 1e-6)
             };
             let found: Vec<Vec3> = (0..faces.rec.faces.len()).filter(|f| on(*f).is_some()).filter_map(|f| faces.normal_at(f, p, 1e-6)).collect();
@@ -3842,8 +3840,7 @@ mod tests {
         let (c, s) = (std::f64::consts::FRAC_PI_4.det_cos(), std::f64::consts::FRAC_PI_4.det_sin());
         let face = copy_faces(&ring, &[Vec3::new((20.0 + 5.0 * c) * c, (20.0 + 5.0 * c) * s, 5.0 * s)]).unwrap();
         let mesh = face.mesh(&crate::MeshTolerance::chord(0.01)).unwrap();
-        let angles: Vec<(f64, f64)> =
-            mesh.positions.iter().map(|p| (p.z.det_atan2((p.x * p.x + p.y * p.y).sqrt() - 20.0), p.y.det_atan2(p.x))).collect();
+        let angles: Vec<(f64, f64)> = mesh.positions.iter().map(|p| (p.z.det_atan2((p.x * p.x + p.y * p.y).sqrt() - 20.0), p.y.det_atan2(p.x))).collect();
         let span = |f: &dyn Fn(&(f64, f64)) -> f64| {
             let (lo, hi) = angles.iter().map(f).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| (a.min(x), b.max(x)));
             (lo, hi)
@@ -4127,8 +4124,7 @@ mod tests {
             let s = a / outer;
             2.0 * PI * s * s / (1.0 + (1.0 - s * s).sqrt()) * (r1.det_powi(3) - r0.det_powi(3)) / 3.0
         };
-        let within =
-            |r: f64, r0: f64, r1: f64| 2.0 * PI / 3.0 * (r1.det_powi(3) * shell((r / r1).det_powi(2)) - r0.det_powi(3) * shell((r / r0).det_powi(2)));
+        let within = |r: f64, r0: f64, r1: f64| 2.0 * PI / 3.0 * (r1.det_powi(3) * shell((r / r1).det_powi(2)) - r0.det_powi(3) * shell((r / r0).det_powi(2)));
         let bound = |v: f64, r: f64, r1: f64, tau: f64| {
             let s = r / outer;
             1e-8 * v + 2.0 * PI * r * t * (r1 / outer).det_powi(2) * tau * (1.0 + s) / (1.0 - s * s).sqrt()

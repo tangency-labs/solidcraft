@@ -1,6 +1,7 @@
 //! solidcore's curves and fitting ([`Curves`]): each the solidcore-ops call this crate's callers
 //! made before the interface existed, its refusal's words kept whole.
 
+use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::{curve, curve_fit, curve_knots, fit_projection, pcurve, point_identity, rational_rim, spline, sweep};
 use solidcore_record::brep::{Curve, Curve2};
 use solidcore_record::curve_query::{Crossing, CubicPiece, CurvePoint, CurveRayPoint, FitSplineBounds, PlanarBsplineClosest, PlaneSection};
@@ -8,7 +9,6 @@ use solidcore_record::projection::PlanarSpline;
 use solidcore_record::{Plane, Seg2, Vec2};
 use solidcraft_kernel_api::curves::{EllipseArc, RationalCurveRef, RimError, RimPiece};
 use solidcraft_kernel_api::{CurveAt, CurveOrder, CurveRefused, CurveSample, Curves};
-use solidcraft_kernel_services::brep::eval::CurveEval;
 
 use super::Solidcore;
 
@@ -111,7 +111,7 @@ impl Curves for Solidcore {
     }
 
     fn curve_at(&self, curve: &Curve, t: f64, order: CurveOrder) -> Result<Option<CurveAt>, CurveRefused> {
-        let eval = CurveEval::new(curve).map_err(|e| CurveRefused(e.to_string()))?;
+        let eval = ExactCurve::read(curve).map_err(|e| CurveRefused(e.to_string()))?;
         Ok(match order {
             CurveOrder::Point => eval.point(t).map(CurveAt::Point),
             CurveOrder::Velocity => eval.derivs(t).map(|(point, first)| CurveAt::Velocity { point, first }),
@@ -244,7 +244,7 @@ impl Curves for Solidcore {
 
     fn curve_points(&self, curve: &Curve, ts: &[f64]) -> Option<Vec<Option<[f64; 3]>>> {
         let exact = solidcore_ops::eval_curve::ExactCurve::new(curve).ok()?;
-        Some(ts.iter().map(|&t| exact.point(t)).collect())
+        Some(ts.iter().map(|&t| exact.point(t).map(|p| [p.x, p.y, p.z])).collect())
     }
 
     fn seg_curve(&self, seg: &Seg2, plane: &Plane) -> Result<Option<Curve>, CurveRefused> {
@@ -417,7 +417,7 @@ mod tests {
         }
     }
 
-    /// The adapter's curve evaluation is the services' `CurveEval`, bit for bit, at every order;
+    /// The adapter's curve evaluation is the services' `ExactCurve`, bit for bit, at every order;
     /// a record it cannot evaluate is refused in its words.
     #[test]
     fn the_adapters_curve_at_is_curve_eval() {
@@ -438,7 +438,7 @@ mod tests {
             },
         ];
         for curve in &curves {
-            let eval = CurveEval::new(curve).unwrap();
+            let eval = ExactCurve::read(curve).unwrap();
             for t in [0.0, 0.25, 0.4, 0.7, 1.0, 1.5, f64::NAN] {
                 assert_eq!(Solidcore.curve_at(curve, t, CurveOrder::Point), Ok(eval.point(t).map(CurveAt::Point)));
                 let velocity = eval.derivs(t).map(|(point, first)| CurveAt::Velocity { point, first });
@@ -448,7 +448,7 @@ mod tests {
             }
         }
         let bad = Curve::Spline { knots: vec![0.0, 1.0], points: vec![[0.0; 3]; 3] };
-        let words = CurveEval::new(&bad).unwrap_err().to_string();
+        let words = ExactCurve::read(&bad).unwrap_err().to_string();
         assert_eq!(Solidcore.curve_at(&bad, 0.5, CurveOrder::Point), Err(CurveRefused(words)));
     }
 

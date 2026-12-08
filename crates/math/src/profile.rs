@@ -763,7 +763,7 @@ impl Loop2Geom for Loop2 {
         if self.is_ccw() { self.clone() } else { self.reversed() }
     }
     fn joints(&self) -> impl Iterator<Item = (&Seg2, &Seg2)> + Clone {
-        crate::chain::around(&self.segs)
+        cad_geom::ring::around(&self.segs)
     }
     fn polyline(&self, tol: f64) -> Ring<Vec2> {
         self.segs

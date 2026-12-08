@@ -9905,6 +9905,11 @@ impl Model {
                 // What it used, as the evaluation that made it did when it was taken from one.
                 let results = match &cached {
                     Some(c) => c.results,
+                    // An import is a file read, whether or not this evaluation read it again
+                    // (an import kept from an earlier read calls no exchange operation).
+                    None if matches!(f.kind, FeatureKind::Import { .. }) => {
+                        Some(kernel::result_versions::take_used().with(kernel::result_versions::Family::Exchange))
+                    }
                     None => Some(kernel::result_versions::take_used()),
                 };
                 let internal = matches!(r, Err(kernel::KernelError::Internal(_)));
@@ -20458,7 +20463,7 @@ fn drop_scaled_threads(st: &mut ModelState, bodies: &[crate::BodyName], origin: 
 }
 
 /// Reflection in a plane (column-major).
-fn mirror_matrix(pl: &Plane) -> Mat {
+pub(crate) fn mirror_matrix(pl: &Plane) -> Mat {
     let n = pl.normal();
     let d = pl.origin.dot(n);
     let m = |i: usize, j: usize| {
@@ -27623,10 +27628,13 @@ fn eval_feature_kind(
             // as the copies of a tapped hole do.
             let unthreaded = hole_threads(doc, vals, st, f, f.id, spots.iter().map(|spot| spot.at), dir, &reaches, removed_nothing, None)?;
             if unthreaded > 0 {
-                let note = if unthreaded == 1 {
+                // The wording follows the spot count: one unthreaded spot of several is not the
+                // whole feature unthreaded.
+                let total = spots.len();
+                let note = if total <= 1 {
                     "the hole is not threaded: its wall cannot take the thread".to_string()
                 } else {
-                    format!("{unthreaded} holes are not threaded: their walls cannot take the thread")
+                    format!("{unthreaded} of {total} holes are not threaded: their walls cannot take the thread")
                 };
                 append_warning(warning, note);
             }

@@ -1,11 +1,11 @@
 //! Independent current-geometry intervals for uniform prisms, read off the body's schema 4
 //! record. These are not mesh measurements or certificates of construction history.
 use crate::prism_curve::{Run, segment};
+use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_record::brep::{Brep, Curve, Loop, Shell, Surface};
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::Ring;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_services::brep::eval::CurveEval;
 use solidcraft_math::det::DetMath;
 
 fn v3(p: [f64; 3]) -> Vec3 {
@@ -333,7 +333,7 @@ fn wall_supports_cap(
             continue;
         }
         let support = Curve::RationalSpline { knots: knots.to_vec(), homogeneous: projected };
-        let eval = CurveEval::new(&support).ok()?;
+        let eval = ExactCurve::read(&support).ok()?;
         let ends = [eval.point(interval[0])?, eval.point(interval[1])?];
         let Some(fit) = segment(&Run { curve: &support, interval, forward: true, ends }, plane, tol, work) else {
             continue;
@@ -581,7 +581,7 @@ fn certificate(record: &Brep, body_size: f64, plane: &Plane, tol: f64) -> Option
             if !matches!(run.curve, Curve::Line { .. }) {
                 return None;
             }
-            let eval = CurveEval::new(run.curve).ok()?;
+            let eval = ExactCurve::read(run.curve).ok()?;
             let (p, q) = (eval.point(run.interval[0])?, eval.point(run.interval[1])?);
             if p.dist(run.ends[0]) > tol || q.dist(run.ends[1]) > tol {
                 return None;
@@ -832,7 +832,6 @@ fn separated_material(loops: &[CapLoop], clearance: f64, work: &mut usize) -> Op
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use solidcraft_math::det::DetMath;
 
     fn drilled(radius: f64, shift: f64) -> crate::Body {
         use solidcore_record::{Loop2, Region2};

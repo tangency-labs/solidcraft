@@ -125,7 +125,7 @@ mod native_tests {
         let side = cyl.faces.iter().find(|f| matches!(f.surface, b::Surface::Cylinder { .. })).unwrap();
         // The side is on SMLib's NURBS form of the cylinder (its domain is the form's): the whole
         // turn, so its domain's two u ends meet, from the base to the top.
-        let form = solidcraft_kernel_services::brep::eval::SurfaceEval::new(side.parameters()).unwrap();
+        let form = solidcore_ops::eval_surface::ExactSurface::new(side.parameters()).unwrap();
         let [[u0, u1], [v0, v1]] = side.domain;
         for v in [v0, v1] {
             let (a, z) = (form.point([u0, v]).unwrap(), form.point([u1, v]).unwrap());
@@ -135,7 +135,7 @@ mod native_tests {
         assert!(heights.iter().any(|h| h.abs() < 1e-9) && heights.iter().any(|h| (h - 10.0).abs() < 1e-9), "{heights:?}");
         for e in &cyl.edges {
             // Evaluated on the curve its interval is on (a circle's NURBS form).
-            let eval = solidcraft_kernel_services::brep::eval::CurveEval::new(e.parameters()).unwrap();
+            let eval = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()).unwrap();
             let [a, z] = e.interval;
             // Ends on the edge's vertices.
             for (t, v) in [(a, e.vertices[0]), (z, e.vertices[1])] {
@@ -188,9 +188,8 @@ mod native_tests {
             })
         };
         // On the curve the interval is on (a circle's NURBS form).
-        let middle = |e: &b::Edge| {
-            solidcraft_kernel_services::brep::eval::CurveEval::new(e.parameters()).unwrap().point(0.5 * (e.interval[0] + e.interval[1])).unwrap()
-        };
+        let middle =
+            |e: &b::Edge| solidcore_ops::eval_curve::ExactCurve::read(e.parameters()).unwrap().point(0.5 * (e.interval[0] + e.interval[1])).unwrap();
         let copies: Vec<&b::Edge> = record.edges.iter().filter(|e| on_line(e)).collect();
         assert_eq!(copies.len(), 2);
         for copy in copies {

@@ -19,12 +19,12 @@ fn kernel() -> String {
 }
 
 /// An error when `SOLIDCRAFT_KERNEL` names a kernel this build has none of: the cases would run
-/// on solidcore under that kernel's name. The router's own (solidcore, the loopback, Open
-/// CASCADE) and the kernels this binary is built with ([`crate::compiled_kernels`]) are known.
+/// on solidcore under that kernel's name. The router's own this build has (solidcore always, the
+/// loopback and Open CASCADE with their features: `held_kernel::built_in`) and the kernels this
+/// binary is built with ([`crate::compiled_kernels`]) are known.
 fn kernel_known() -> Result<(), String> {
     let name = kernel();
-    let built_in = ["solidcore", "loopback", "occt"].contains(&name.as_str());
-    if built_in || crate::compiled_kernels().iter().any(|k| k.backend().0 == name) {
+    if solidcraft_engine::kernel::held_kernel::built_in(&name) || crate::compiled_kernels().iter().any(|k| k.backend().0 == name) {
         return Ok(());
     }
     Err(format!("kernel-cases: SOLIDCRAFT_KERNEL={name}: this build has no such kernel, so the cases would run on solidcore"))
