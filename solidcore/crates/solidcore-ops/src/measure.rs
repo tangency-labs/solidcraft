@@ -327,6 +327,31 @@ pub fn locate_points(
         .collect()
 }
 
+/// Like [`locate_points`], with each point carrying its own 3D zone tolerance (for example, a
+/// witness vertex of another operand whose vertex tolerance may be coarser than `b`'s). Each
+/// point is classified at the larger of its own tolerance and `b`'s zone tolerance, matching
+/// the intersection band between a vertex and `b`'s boundary.
+#[must_use]
+pub(crate) fn locate_points_with_tolerances(
+    k: &Kernel,
+    b: &Brep,
+    points: &[([f64; 3], f64)],
+) -> Vec<std::result::Result<Located, LocateFailure>> {
+    let body_tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+    let mut classifier = BrepClassifier::of_brep(b);
+    points
+        .iter()
+        .map(|&(p, tol)| {
+            let tol = if tol.is_finite() && tol > body_tol {
+                tol
+            } else {
+                body_tol
+            };
+            locate(k, &mut classifier, tol, p)
+        })
+        .collect()
+}
+
 /// One point of [`locate_points`] through `classifier` at zone tolerance `tol`.
 fn locate(
     k: &Kernel,
