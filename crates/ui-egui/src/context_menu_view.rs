@@ -319,10 +319,11 @@ fn section_view(app: &mut SolveApp, on: Sel) {
     let section_hatch = app.session.section_hatch;
     app.start_section_edit();
     if let Some(d) = app.dialog.as_mut()
-        && let crate::dialogs::Kind::Section { add, flip, hatch, .. } = &mut d.kind
+        && let crate::dialogs::Kind::Section { add, flip, hatch, edit, .. } = &mut d.kind
     {
-        // A new section, beside any on show; it starts with their hatch.
-        (*add, *flip) = (true, false);
+        // A new section, beside any on show; it starts with their hatch. It replaces no plane:
+        // a recalled dialog may still hold the plane it edited last.
+        (*add, *flip, *edit) = (true, false, None);
         if adding {
             *hatch = section_hatch;
         }
