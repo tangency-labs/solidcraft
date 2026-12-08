@@ -7645,6 +7645,17 @@ fn bound_trim_pair(
     if !kinks(&psi, r0, r1).is_empty() {
         return finish(memo_key, TrimBoundOutcome::Unproved);
     }
+    // (solidcore#3578: every bound below is the bisection's gap, at least 0, plus `c_slack`,
+    // rounded up, and the outcome is `ExceedsOver` for one past `over`. Where `c_slack` alone,
+    // the curve's slack and the net's own distance to its surface, is past `over`, no gap
+    // brings the bound within it: the answer is known before a piece is cut. The bisection
+    // finds it only after cutting pieces that cannot close at `enough` (its cutoff, `enough`
+    // less `c_slack`, is below zero), then again at the knot cuts and recentred: tens of
+    // thousands of pieces for each trim of a cylinder read from STEP whose net's seam tears
+    // past its edges' tolerance, on every rigid move of every copy.)
+    if c_slack > over {
+        return finish(memo_key, TrimBoundOutcome::ExceedsOver);
+    }
     let budget_stopped = Cell::new(false);
     // (the bound of the curve data `cn` against the net `net` through the reparametrisation
     // `psi`, the curve's slack added, with the pieces closing at `enough`)
