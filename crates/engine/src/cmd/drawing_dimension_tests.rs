@@ -3482,6 +3482,31 @@ fn renaming_the_plate_keeps_its_five_dimensions() {
     read_as(&mut s, &five, PLATE);
 }
 
+/// Hidden-body lists in every drawing follow the same rename and history as dimensions.
+#[test]
+fn rename_keeps_drawing_view_body_lists_through_history() {
+    use solidcraft_doc::drawing_view::HiddenBody;
+    use std::sync::Arc;
+
+    let (mut s, _, _) = plate_with_five();
+    let doc = Arc::make_mut(&mut s.doc);
+    let drawing = Arc::make_mut(&mut doc.drawings[0]);
+    Arc::make_mut(&mut drawing.views[0]).settings.hide_bodies = Some(Arc::from([HiddenBody { path: Vec::new(), body: "Plate".into() }]));
+    let mut second = drawing.clone();
+    second.id += 1;
+    doc.drawings.push(Arc::new(second));
+    let before = s.doc.drawings.clone();
+    in_the_model(&mut s, "body.rename", json!({"body": "Plate", "name": "Base"}));
+    for drawing in &s.doc.drawings {
+        assert_eq!(drawing.views[0].settings.hide_bodies.as_ref().unwrap()[0].body, "Base");
+    }
+    let after = s.doc.drawings.clone();
+    in_the_model(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.drawings, before);
+    in_the_model(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.drawings, after);
+}
+
 /// A point of a reply, `[x, y]`.
 fn xy(v: &Value) -> Vec2 {
     Vec2::new(v[0].as_f64().unwrap(), v[1].as_f64().unwrap())
