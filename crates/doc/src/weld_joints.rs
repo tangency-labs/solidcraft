@@ -201,14 +201,19 @@ pub fn joint_of(settings: &WeldSettings, parts: [&Body; 2], reach: f64) -> Resul
     else {
         return Ok(None);
     };
-    if let Some([s, e]) = settings.stretch {
-        let [a, b] = joint.path;
-        let at = |t: f64| [0, 1, 2].map(|k| a[k] + t * (b[k] - a[k]));
-        let gap = |t: f64| joint.gap[0] + t * (joint.gap[1] - joint.gap[0]);
-        joint.path = [at(s), at(e)];
-        joint.gap = [gap(s), gap(e)];
+    if let Some(stretch) = settings.stretch {
+        joint = cut(&joint, stretch);
     }
     Ok(Some(joint))
+}
+
+/// `joint` cut to the stretch `[s, e]` of its path (fractions from its first end), the gap at the
+/// cut ends read along the run's.
+pub fn cut(joint: &FoundJoint, [s, e]: [f64; 2]) -> FoundJoint {
+    let [a, b] = joint.path;
+    let at = |t: f64| [0, 1, 2].map(|k| a[k] + t * (b[k] - a[k]));
+    let gap = |t: f64| joint.gap[0] + t * (joint.gap[1] - joint.gap[0]);
+    FoundJoint { path: [at(s), at(e)], gap: [gap(s), gap(e)], ..joint.clone() }
 }
 
 /// `p` moved onto planar face `face` of `part` along its normal (across a joint's gap); `p` itself

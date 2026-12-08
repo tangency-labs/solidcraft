@@ -31,15 +31,15 @@ use solidcraft_kernel::bead::End;
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::{Body, BoolOp, Contour, FaceSurface, FillOptions, KernelError, extrude_planar_regions, face_surface, fill_channel, revolve};
 
-use crate::weld::WeldSettings;
+use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_edge::{EdgeFace, EdgeNotice, EdgeRefusal, edge_weld_found};
-use crate::weld_fillet::{FilletFace, FilletPick, FilletSize, FilletWeld, fillet_weld};
+use crate::weld_fillet::{FilletFace, FilletPick, FilletSize, FilletWeld, Row, fillet_weld};
 use crate::weld_fillet_apart::fillet_weld_between;
 use crate::weld_fusion::{FusionRefusal, FusionShape, FusionWeld, fusion_seam_site, fusion_weld};
 use crate::weld_groove::{Backing, GroovePick, GrooveRefusal, MARK_HEIGHT, NoGroove, WeldNote, groove_weld, groove_weld_on_backing};
 use crate::weld_groove_bent::{BentPick, BentRefusal, bent_groove_weld};
 use crate::weld_groove_revolved::{RevolvedRefusal, revolved_groove_weld};
-use crate::weld_joints::{DEFAULT_REACH_MM, FoundJoint, JointKind, find_joints};
+use crate::weld_joints::{DEFAULT_REACH_MM, FoundJoint, JointKind, cut, find_joints};
 use crate::weld_passes::{PassRefusal, weld_passes};
 use crate::weld_plug::{PROPOSED_CROWN, PlugFace, PlugFill, PlugRefusal, PlugStyle, plug_weld};
 use crate::weld_projection::{Projection, ProjectionRefusal, ProjectionShape, ProjectionWeld, projection_site, projection_weld};
@@ -93,6 +93,11 @@ pub enum WeldNotice {
     AllAround,
     /// The weld asks for its passes, which are shown on straight grooves only for now.
     PassesNotShown,
+    /// The weld saves intermittent lengths ([`crate::weld::WeldSpans`]), which only a fillet
+    /// builds for now (T345): it is built whole. A butt, edge or seam weld could take them once
+    /// its builder lays its bead along a span; a spot, plug, stud or surfacing weld has no length
+    /// to lay them along, and a tack weld is laid out by its own length and pitch or count.
+    SpansNotShown,
     /// The size asked for does not fit the joint: the weld is built at `share` of it (0 to 1).
     SizeReduced {
         share: f64,
@@ -140,6 +145,7 @@ impl WeldNotice {
             Self::PassesNotShown => Some("Passes are shown on straight grooves only for now.".to_owned()),
             Self::PlugGap { gap } => Some(format!("The part below lies {gap:.2} mm under the hole: the gap is not filled.")),
             Self::AllAround => Some("The picked edges close a loop: the weld runs all around and has no ends.".to_owned()),
+            Self::SpansNotShown => Some("Intermittent lengths are built on fillet welds only for now: this weld is built whole.".to_owned()),
             _ => None,
         }
     }
@@ -203,12 +209,42 @@ type Result<T> = std::result::Result<T, WeldBuildRefusal>;
 /// [`WeldBuildRefusal::NoSize`] for a size the type needs, [`WeldBuildRefusal::NotBuiltYet`] for
 /// what no builder takes yet; the builder's refusal otherwise.
 pub fn build_weld(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
+    Ok(build(settings, parts)?.0)
+}
+
+/// [`build_weld`], saving in `settings` the start its intermittent lengths chose afresh (T345): a
+/// `start` pick, the face of a part at the joint's end they start from, so the lengths keep their
+/// end through rebuilds and moves.
+///
+/// # Errors
+/// As [`build_weld`]'s; `settings` is then left as it was.
+pub fn build_saving_start(settings: &mut WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
+    let (built, start) = build(settings, parts)?;
+    if let Some(start) = start {
+        settings.picks.insert("start".to_owned(), vec![start]);
+    }
+    Ok(built)
+}
+
+/// [`build_weld`], and the `start` pick a fillet's intermittent lengths chose afresh.
+fn build(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<(BuiltWeld, Option<WeldPick>)> {
     let _span = solidcraft_profile::span("weld", "build_weld");
     let s = settings;
     let level = level(s);
+    let mut start = None;
     let mut built = match s.weld_type.as_str() {
-        "fillet" => fillet(s, parts, level)?,
-        "butt" => return butt(s, parts),
+        "fillet" => {
+            let (built, chosen) = fillet(s, parts, level)?;
+            start = chosen;
+            built
+        }
+        "butt" => {
+            let mut built = butt(s, parts)?;
+            if s.spans.is_some() {
+                built.notices.push(WeldNotice::SpansNotShown);
+            }
+            return Ok((built, None));
+        }
         "spot" => spot(s, parts)?,
         "seam" => seam(s, parts)?,
         "plug" => plug(s, parts)?,
@@ -221,7 +257,10 @@ pub fn build_weld(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Bu
     if wants_passes(s) {
         built.notices.push(WeldNotice::PassesNotShown);
     }
-    Ok(built)
+    if s.spans.is_some() && s.weld_type != "fillet" {
+        built.notices.push(WeldNotice::SpansNotShown);
+    }
+    Ok((built, start))
 }
 
 /// One edge or face pick, read: the part (its place in `parts`), its record index, the point
@@ -309,29 +348,30 @@ fn contour(s: &WeldSettings) -> Contour {
 
 /// A fillet on the side asked for: the arrow side (the joint picked), the other side (the corner
 /// on the far side of the standing part), or one bead on each.
-fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<BuiltWeld> {
+/// Also the `start` pick its intermittent lengths chose afresh (T345), from the side picked.
+fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(BuiltWeld, Option<WeldPick>)> {
     // a run closed round its joint (a ring round a stud, a rod or a tube) has one side only
     let closed = fillet_runs_closed(s, parts);
     if s.both_sides && !closed {
-        let mut built = fillet_side(s, parts, level, false)?;
-        let far = fillet_side(s, parts, level, true)?;
+        let (mut built, start) = fillet_side(s, parts, level, false)?;
+        let (far, _) = fillet_side(s, parts, level, true)?;
         built.bodies.extend(far.bodies);
         built.notices.extend(far.notices);
-        return Ok(built);
+        return Ok((built, start));
     }
     let other = s.side == "other" && !closed;
-    let mut built = fillet_side(s, parts, level, other)?;
+    let (mut built, start) = fillet_side(s, parts, level, other)?;
     // all around a joint that is not closed: the bead on the standing part's other side as
     // well, where it has one to take (its ends are not welded round yet)
     if s.all_around
         && !closed
         && far_side_is_free(s, parts)
-        && let Ok(far) = fillet_side(s, parts, level, !other)
+        && let Ok((far, _)) = fillet_side(s, parts, level, !other)
     {
         built.bodies.extend(far.bodies);
         built.notices.extend(far.notices);
     }
-    Ok(built)
+    Ok((built, start))
 }
 
 /// Whether a fillet all around its joints takes the corner behind the standing part as well:
@@ -545,11 +585,15 @@ fn far_pick(pick: &FilletPick, parts: &[(&str, &Body)]) -> Option<FilletPick> {
     far_side(pair, parts).map(FilletPick::Faces)
 }
 
-fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: bool) -> Result<BuiltWeld> {
+/// One side of a fillet, and the `start` pick its intermittent lengths chose afresh.
+fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: bool) -> Result<(BuiltWeld, Option<WeldPick>)> {
     let _span = solidcraft_profile::span("weld", "fillet_side");
-    if s.spans.is_some() {
-        return Err(WeldBuildRefusal::NotBuiltYet("a fillet weld's spans from the saved weld"));
-    }
+    // intermittent lengths, from the end of the joint the saved start's face touches (T345)
+    let row = s.spans.as_ref().map(|r| Row { count: r.count, length: r.length_mm, pitch: r.pitch_mm });
+    let start = match row {
+        Some(_) => picked(s, "start", parts)?.first().map(|p| (parts[p.part].1, p.index)),
+        None => None,
+    };
     let line = picked(s, "line", parts)?;
     // the joints picked; `as_faces`: an edge where two separate parts meet (a tube's foot on a
     // plate) as the pair of faces meeting there, which is how a joint between parts is named
@@ -617,10 +661,10 @@ fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: boo
     // along a cylinder: the bead made directly as an exact prism or ring with its flat, convex
     // or concave face, in a moment (no blend to build and certify)
     // (the joints it cannot make this way go on to the general builder below, the ones it can
-    // are kept and given back with that builder's bead)
+    // are kept and given back with that builder's bead; intermittent lengths go to that builder)
     let mut quick_bodies: Vec<Body> = Vec::new();
     let mut picks = picks;
-    if matches!(end, End::Square) {
+    if matches!(end, End::Square) && row.is_none() {
         let across = if far { picks.iter().map(|p| far_pick(p, parts)).collect::<Option<Vec<FilletPick>>>() } else { Some(picks.clone()) };
         if let Some(quick_picks) = across {
             let largest = match size {
@@ -667,7 +711,7 @@ fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: boo
                     if skipped > 0 {
                         notices.push(WeldNotice::PicksSkipped { count: skipped });
                     }
-                    return Ok(BuiltWeld { bodies: quick_bodies, notices });
+                    return Ok((BuiltWeld { bodies: quick_bodies, notices }, None));
                 }
                 picks = rest.into_iter().map(|(pick, _)| pick).collect();
             }
@@ -682,6 +726,8 @@ fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: boo
             face,
             other_side,
             spans: Vec::new(),
+            row,
+            start,
             ends: [end; 2],
             family: Family::of(&s.symbol_standard),
             level,
@@ -714,7 +760,7 @@ fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: boo
     let attempt = |size: FilletSize| attempt_with(&picks, size, other_side);
     // the joints made directly stand even where the rest make no bead
     if built.is_err() && !quick_bodies.is_empty() {
-        return Ok(BuiltWeld { bodies: quick_bodies, notices: vec![WeldNotice::PicksSkipped { count: skipped + picks.len() }] });
+        return Ok((BuiltWeld { bodies: quick_bodies, notices: vec![WeldNotice::PicksSkipped { count: skipped + picks.len() }] }, None));
     }
     // a size that does not fit: the user is told which size was used
     let mut shrunk = None;
@@ -783,7 +829,7 @@ fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: boo
                 }
             }
             bodies.extend(quick_bodies);
-            Ok(BuiltWeld { bodies, notices })
+            Ok((BuiltWeld { bodies, notices }, f.start.and_then(|st| start_pick(parts, &order, st))))
         }
         // two parts apart, one joint picked: the fillet across the gap between them (flat faces
         // only for now); the gap builder takes one joint, so more picks keep the refusal
@@ -812,11 +858,39 @@ fn fillet_side(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, far: boo
                 return Err(e.into());
             };
             let options = FillOptions { face: contour(s), second_face: None, depth: None };
-            let f = fillet_weld_between(pair, joint, legs, &options, s, level)?;
-            Ok(BuiltWeld { bodies: vec![f.body], notices: f.notices.into_iter().map(WeldNotice::FilletApart).collect() })
+            let Some(row) = row else {
+                let f = fillet_weld_between(pair, joint, legs, &options, s, level)?;
+                return Ok((BuiltWeld { bodies: vec![f.body], notices: f.notices.into_iter().map(WeldNotice::FilletApart).collect() }, None));
+            };
+            // intermittent lengths (T345) along the joint the parts meet along (a web longer than
+            // its base: the stretch over the base), each length the joint cut to it
+            let [a, b] = joint.path;
+            let d = vsub(b, a);
+            let mut told = Vec::new();
+            let spans = crate::weld_fillet::row_spans(row, dot(d, d).sqrt(), 1, &mut told)?;
+            let (spans, chosen) = crate::weld_fillet::from_start(start, &pair, spans, [Vec3::from(a), Vec3::from(b)])?;
+            let mut notices: Vec<WeldNotice> = told.into_iter().map(WeldNotice::Fillet).collect();
+            let mut bodies = Vec::new();
+            for span in spans {
+                let f = fillet_weld_between(pair, &cut(joint, span), legs, &options, s, level)?;
+                bodies.push(f.body);
+                for n in f.notices.into_iter().map(WeldNotice::FilletApart) {
+                    if !notices.contains(&n) {
+                        notices.push(n);
+                    }
+                }
+            }
+            Ok((BuiltWeld { bodies, notices }, chosen.and_then(|st| start_pick(parts, &order, st))))
         }
         Err(e) => Err(e.into()),
     }
+}
+
+/// The start a fillet's intermittent lengths chose afresh ([`crate::weld_fillet::RowStart`], its
+/// part a place in `order`), as a face pick on its part for the weld to save.
+fn start_pick(parts: &[(&str, &Body)], order: &[usize], st: crate::weld_fillet::RowStart) -> Option<WeldPick> {
+    let (name, _) = parts[*order.get(st.part)?];
+    Some(WeldPick { point: None, edge: None, face: Some(st.at), body: Some(name.to_owned()), index: Some(st.face) })
 }
 
 /// The joints a fillet's picks name, and how many picks name none. An edge is its own part's
