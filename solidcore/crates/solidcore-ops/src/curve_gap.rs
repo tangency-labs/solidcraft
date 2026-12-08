@@ -12,6 +12,7 @@ use solidcore::nurbs::crv_basic::Curve as NurbCurve;
 use solidcore::nurbs::math::{CPoint, NOW};
 use solidcore::query::curve_surface_gap::trim_same_parameter_gap_bound_within;
 use solidcore::surface::face_surface::{face_surface, FaceSurface};
+use solidcore::surface::from_parameters::from_parameters as surface_from_parameters;
 use solidcore::SolidError;
 use solidcore_record::brep::{
     check_curve, check_curve2, check_interval, check_surface, Budget, Curve as Record, Curve2,
@@ -87,19 +88,28 @@ impl GapCurve {
     }
 }
 
-/// The surface a record face evaluates as (a spline, a NURBS form or a plane), made by the
-/// kernel's constructor of a record face's surface
-/// ([`solidcore::surface::face_surface::face_surface`]) where the kernel takes the record's
-/// pcurves as the face's trims: the surface its pcurves' gaps are bounded on
+/// The surface a record face evaluates as (a spline, a NURBS form or a plane), where the kernel
+/// takes the record's pcurves as the face's trims: the surface its pcurves' gaps are bounded on
 /// ([`GapFace::same_parameter_gap`]), made once for all of them. A face on a NURBS form is made
 /// from the form alone: the record pairs it with its label, which evaluates as the form.
+///
+/// A spline is the kernel's B-spline of the record's numbers
+/// ([`solidcore::surface::from_parameters::from_parameters`]), not the analytic surface the
+/// kernel's constructor of a record face's surface may take it for
+/// ([`solidcore::surface::face_surface::face_surface`]: a rational spline that is an extruded
+/// circle is made its cylinder, holding the spline as its form). The record's face is the
+/// spline the file wrote, and the reader's gaps are the spline's; the cylinder evaluates an angle
+/// just short of its seam on the seam, up to about 1.05e-7 mm off its form at the default zone
+/// tolerance (`query::curve_surface_gap::cone_residual`), which every bound on it carries and
+/// no bisection closes below (#17740). A plane is made by that constructor, which scales its
+/// parameters as the kernel's plane takes them.
 pub struct GapFace(FaceSurface);
 
 impl GapFace {
     /// `surface` with no NURBS form, over `domain` (the face's parameter box in `surface`'s
-    /// parameters), as the kernel makes a record face's surface; `None` where the kernel does not
-    /// take the record's pcurves as the face's trims (an analytic label, whose trims it builds
-    /// from the edges in parameters of its own) or refuses the surface or the box
+    /// parameters), as the record's face evaluates; `None` where the kernel does not take the
+    /// record's pcurves as the face's trims (an analytic label, whose trims it builds from the
+    /// edges in parameters of its own) or refuses the surface or the box
     /// ([`SolidError::InvalidInput`]: a box past a spline's knots, a plane's box of no area).
     ///
     /// # Errors
@@ -111,8 +121,22 @@ impl GapFace {
             return Err(Error::Argument);
         }
         let label = solidcore_convert::surface(surface).map_err(|_| Error::Argument)?;
+        let spline = matches!(
+            surface,
+            Surface::Spline { .. } | Surface::RationalSpline { .. }
+        );
         run("curve_gap::GapFace::new", |k| {
-            match face_surface(k, &label, None, domain, &[]) {
+            let made = if spline {
+                surface_from_parameters(k, &label, domain).map(|(surface, uv_domain)| FaceSurface {
+                    surface,
+                    uv_domain,
+                    trims: true,
+                    scale: [1.0, 1.0],
+                })
+            } else {
+                face_surface(k, &label, None, domain, &[])
+            };
+            match made {
                 Ok(made) if made.trims => Ok(Some(GapFace(made))),
                 Ok(_) | Err(SolidError::InvalidInput { .. }) => Ok(None),
                 Err(e) => Err(e),
