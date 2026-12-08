@@ -4758,6 +4758,8 @@ mod seam_completion_fault_tests {
     fn seam_endpoint_overshoot_within_edge_tolerance() {
         use crate::eval::{Curve as RecordCurve, Surface as Record};
         use crate::nurbs::b_spline_curve::p1::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as Net;
+        use crate::nurbs::math::{CPoint, NOW};
         let mut k = Kernel::default();
         let (mut b, face) = wall_of_a_cylinder(&mut k);
         let record = Record::PlacedRevolution {
@@ -4813,12 +4815,10 @@ mod seam_completion_fault_tests {
         b.edge_mut(e).unwrap().curve = Some(edge);
         b.edge_mut(e).unwrap().interval = ivl;
         b.face_mut(face).unwrap().surface = Some(surface);
-        use crate::nurbs::crv_basic::Curve as Net;
-        use crate::nurbs::math::{CPoint, NOW};
         // A cubic straight pcurve with a short parameter interval: the geometric
         // sliver is larger than period rounding but smaller than knot snapping.
         let controls = (0..4)
-            .map(|i| CPoint::new(lo + (hi + 5e-9 - lo) * i as f64 / 3.0, 0.0, 0.0, NOW))
+            .map(|i| CPoint::new(lo + (hi + 5e-9 - lo) * f64::from(i) / 3.0, 0.0, 0.0, NOW))
             .collect();
         let mut trim = Curve::from(BSplineCurve::from_nurb(
             Net::new(controls, 3, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]).unwrap(),
@@ -4847,6 +4847,7 @@ mod seam_completion_fault_tests {
     fn seam_endpoint_overshoot_with_sentinel_pcurve() {
         use crate::eval::{Curve as RecordCurve, Surface as Record};
         use crate::nurbs::b_spline_curve::p1::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as Net;
         let mut k = Kernel::default();
         let (mut b, face) = wall_of_a_cylinder(&mut k);
         let record = Record::PlacedRevolution {
@@ -4902,7 +4903,6 @@ mod seam_completion_fault_tests {
         b.edge_mut(e).unwrap().curve = Some(edge);
         b.edge_mut(e).unwrap().interval = ivl;
         b.face_mut(face).unwrap().surface = Some(surface);
-        use crate::nurbs::crv_basic::Curve as Net;
         use crate::nurbs::math::{CPoint, NOW, NOZ};
         // Greville abscissae reproduce an affine UV line exactly on ten cubic spans.
         let mut knots = vec![0.0; 4];
