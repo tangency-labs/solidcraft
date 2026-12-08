@@ -545,6 +545,43 @@ impl Session {
         out
     }
 
+    /// A copy of the placement `from` placed at `to` shows hidden what `from` shows hidden
+    /// (#25107): each body hidden itself under `from` (`before`: the names then, `hidden`: the
+    /// hidden ones) hides its copy, which `body` and `occurrence` name in the copy (`None`: not
+    /// copied).
+    pub(crate) fn hide_copied_bodies(
+        &mut self,
+        before: &PlacedNames,
+        hidden: &[String],
+        (from, to): (&[u64], &[u64]),
+        body: impl Fn(&str) -> Option<String>,
+        occurrence: impl Fn(u64) -> Option<u64>,
+    ) {
+        if hidden.is_empty() {
+            return;
+        }
+        let after = self.placed_body_names();
+        let mut hid = false;
+        for ((source, path), world) in before {
+            let Some(rest) = path.strip_prefix(from) else { continue };
+            if !hidden.contains(world) {
+                continue;
+            }
+            let Some(copy) = body(source) else { continue };
+            let Some(rest) = rest.iter().map(|o| occurrence(*o)).collect::<Option<Vec<u64>>>() else { continue };
+            let path = [to, &rest].concat();
+            if let Some(name) = after.get(&(copy, path))
+                && !self.visibility.hidden_bodies.contains(name)
+            {
+                self.visibility.hidden_bodies.push(name.clone());
+                hid = true;
+            }
+        }
+        if hid {
+            self.refresh_display();
+        }
+    }
+
     /// The bodies' display opacity follows their names through a move of placements (`moves`: each
     /// one's path before and after), which can change how a body in them is told apart from its
     /// copies. `before`: their names before the move.

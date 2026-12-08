@@ -30,7 +30,7 @@
 use std::io::Write;
 use std::ops::RangeInclusive;
 
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 use solidcraft_geom::paper::{Clip, GridDashes, GridItem, GridPath, GridReport, Picture, Pictures, Prepared};
 use solidcraft_geom::pixel_grid::{GridWindow, MAX_SIDE_PX, PixelGrid, PixelGridError};
 use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, PremultipliedColorU8, Stroke, StrokeDash, Transform};

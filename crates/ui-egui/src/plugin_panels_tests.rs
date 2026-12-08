@@ -76,3 +76,20 @@ fn a_panel_shader_stops_when_its_plugin_is_turned_off_and_comes_back_when_on() {
     super::forget(&mut h.app, "frost");
     assert!(h.app.plugin_panels.loading.is_none());
 }
+
+#[test]
+fn a_panel_shader_whose_plugin_is_off_or_removed_falls_back_quietly_and_stays_chosen() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.preferences.panel_shader = "liquid-craft/glass".into();
+    h.app.preferences.disabled_plugins.insert("liquid-craft".into());
+    assert!(!super::allowed(&mut h.app, "liquid-craft/glass"), "a turned-off plugin's shader must not draw");
+    assert!(h.app.status.is_none(), "no error at start for a turned-off plugin: {:?}", h.app.status);
+    h.app.preferences.disabled_plugins.remove("liquid-craft");
+    assert!(super::allowed(&mut h.app, "liquid-craft/glass"));
+    assert_eq!(crate::plugin_shaders::folder_of(&h.app, "liquid-craft/glass"), None, "the plugin is not installed");
+    super::missing(&mut h.app, "liquid-craft/glass");
+    assert!(h.app.status.is_none(), "no error at start for a removed plugin: {:?}", h.app.status);
+    assert_eq!(h.app.plugin_panels.failed.as_deref(), Some("liquid-craft/glass"), "not tried every frame");
+    assert_eq!(h.app.preferences.panel_shader, "liquid-craft/glass", "the choice stays for when the plugin is back");
+    assert!(!h.app.blur.panel_hook_active(), "panels draw the plain blur");
+}

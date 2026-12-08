@@ -1,8 +1,9 @@
 //! `sketch.merge_lines` (#20317): lines joined end to end on one straight line become one line.
 
-use serde_json::{Value, json};
-use solidcore_record::Vec2;
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec2;
 use solidcraft_sketch::{ConstraintKind, CurveKind, Sketch};
 
 use crate::Session;

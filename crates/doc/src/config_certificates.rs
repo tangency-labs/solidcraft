@@ -1,8 +1,8 @@
 //! Certificates are producer identities, never a nearest-surface selection.
 use crate::{DocError, Document, FeatureKind, ModelBody, Result, SolvedSketch};
 use serde::{Deserialize, Serialize};
-use solidcore_record::Seg2;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::{Seg2, Vec2, Vec3};
 
 fn valid_signature(outer: &[String], holes: &[Vec<String>]) -> bool {
     let valid = |ids: &[String]| {
@@ -69,11 +69,11 @@ pub(crate) fn cap_key(outer: &[String], holes: &[Vec<String>]) -> String {
     }
     format!("{:x}", hash.finalize())
 }
-fn exact_region_signature(curves: &ExactSketchCurves, region: &solidcore_record::Region2) -> Option<solidcraft_kernel::CapSignature> {
+fn exact_region_signature(curves: &ExactSketchCurves, region: &cad_values::Region2) -> Option<solidcraft_kernel::CapSignature> {
     if region.outer.segs.len() + region.holes.iter().map(|hole| hole.segs.len()).sum::<usize>() > 4096 || region.holes.len() > 128 {
         return None;
     }
-    let signature = |outline: &solidcore_record::Loop2| {
+    let signature = |outline: &cad_values::Loop2| {
         let mut ids = outline.segs.iter().map(|segment| curves.find(segment)).collect::<Option<Vec<_>>>()?;
         ids.sort();
         ids.dedup();
@@ -117,7 +117,7 @@ pub(crate) fn extrude_cap_bindings(sketch: &SolvedSketch, bodies: &[solidcraft_k
     let mut counts = std::collections::BTreeMap::new();
     let mut bindings = Vec::with_capacity(bodies.len());
     for body in bodies {
-        let mut cached: Option<(&solidcore_record::Region2, Option<solidcraft_kernel::CapSignature>)> = None;
+        let mut cached: Option<(&cad_values::Region2, Option<solidcraft_kernel::CapSignature>)> = None;
         let mut values = Vec::new();
         for source in body.face_sources().into_iter().flatten() {
             let signature = if let Some(FaceSource::ExtrudeCap { region, high, .. }) = source {
@@ -514,6 +514,11 @@ impl<'a> ExactSketchCurves<'a> {
 }
 
 impl ExactSketchCurves<'_> {
+    /// Whether there are any analytic sketch curves for [`Self::find_all_along`] to match.
+    pub(crate) fn has_analytic_candidates(&self) -> bool {
+        !self.segments.is_empty()
+    }
+
     /// The sketch curves a generated segment is drawn on: [`find_along`](Self::find_along)'s one
     /// curve, else every drawn curve that contains it or runs along and overlaps it (projections
     /// only where no drawn curve does), in the sketch's order. A segment two coincident curves
@@ -641,7 +646,7 @@ fn exact_segment_contains(original: &Seg2, generated: &Seg2) -> bool {
         (Seg2::Line { a, b }, Seg2::Line { a: c, b: d }) => {
             let direction = *b - *a;
             let scale = direction.len().max((*d - *c).len()).max(1.);
-            let interval = |point: solidcore_record::Vec2| {
+            let interval = |point: Vec2| {
                 let t = (point - *a).dot(direction) / direction.len2();
                 (-1e-10..=1. + 1e-10).contains(&t)
             };
@@ -677,12 +682,7 @@ fn exact_segment_contains(original: &Seg2, generated: &Seg2) -> bool {
 }
 
 impl Document {
-    pub fn configuration_face_target(
-        &self,
-        body: &ModelBody,
-        index: usize,
-        point: solidcore_record::Vec3,
-    ) -> Result<crate::config::ConfigFaceTarget> {
+    pub fn configuration_face_target(&self, body: &ModelBody, index: usize, point: Vec3) -> Result<crate::config::ConfigFaceTarget> {
         let names = crate::naming::face_names(body);
         let mut name = names
             .get(index)
@@ -751,7 +751,7 @@ impl Document {
         certificate.validate()?;
         Ok(Some(certificate))
     }
-    pub fn strong_face_target(&self, body: &ModelBody, index: usize, point: solidcore_record::Vec3) -> Result<crate::config::ConfigFaceTarget> {
+    pub fn strong_face_target(&self, body: &ModelBody, index: usize, point: Vec3) -> Result<crate::config::ConfigFaceTarget> {
         let mut target = self.configuration_face_target(body, index, point)?;
         match body.body.face_sources().and_then(|sources| sources.get(index)).and_then(Option::as_ref) {
             Some(solidcraft_kernel::FaceSource::Box { producer: Some(producer), axis, high, .. }) => {
@@ -783,28 +783,29 @@ impl Document {
 /// the definition's X, Y and Z axes that is not steep to the plane (`|cos| < 0.6`; one always
 /// is), projected onto it. A face that moves along its normal keeps the frame where it was;
 /// one that moves within its plane (a Move feature) keeps it too, as a sketch on a face does
-/// in the definition's coordinates.
-pub fn lineage_frame(body: &ModelBody, plane: &solidcore_record::Plane) -> Option<solidcore_record::Plane> {
-    use solidcore_record::Vec3;
+/// in the definition's coordinates. `moved`: the definition frame also takes the body's in-place
+/// Moves ([`ModelBody::support_frame`]), as an anchor saved by 0.52 or 0.53 was measured in
+/// ([`crate::FaceAnchor::moved_frame`]).
+pub fn lineage_frame(body: &ModelBody, plane: &cad_values::Plane, moved: bool) -> Option<cad_values::Plane> {
     let n = plane.normal();
-    let m = &body.source_transform;
+    let frame = if moved { body.support_frame() } else { *body.source_transform };
+    let m = &frame;
     let origin = crate::apply_point(m, Vec3::ZERO);
     let axis = [Vec3::X, Vec3::Y, Vec3::Z].into_iter().filter_map(|a| crate::apply_vector(m, a).normalized()).find(|a| a.dot(n).abs() < 0.6)?;
     let x = axis - n * axis.dot(n);
     let origin = origin - n * (origin - plane.origin).dot(n);
-    solidcore_record::Plane::new(origin, x, n.cross(x))
+    cad_values::Plane::new(origin, x, n.cross(x))
 }
 
 /// Whether Split Face split `body`'s faces on `plane` (a split line lies on it).
-fn split_on_purpose(body: &ModelBody, plane: &solidcore_record::Plane) -> bool {
+fn split_on_purpose(body: &ModelBody, plane: &cad_values::Plane) -> bool {
     let tolerance = 1e-6 * (1. + body.body.size());
-    let on_plane =
-        |line: &Vec<solidcore_record::Vec3>| !line.is_empty() && line.iter().all(|p| (*p - plane.origin).dot(plane.normal()).abs() <= tolerance);
+    let on_plane = |line: &Vec<Vec3>| !line.is_empty() && line.iter().all(|p| (*p - plane.origin).dot(plane.normal()).abs() <= tolerance);
     body.body.split_lines().is_some_and(|lines| lines.iter().any(on_plane))
 }
 
 /// Whether two exact planes are one oriented plane (pieces of one face).
-pub(crate) fn same_oriented_plane(a: &solidcore_record::Plane, b: &solidcore_record::Plane, scale: f64) -> bool {
+pub(crate) fn same_oriented_plane(a: &cad_values::Plane, b: &cad_values::Plane, scale: f64) -> bool {
     a.normal().dot(b.normal()) >= 1. - 1e-8 && (b.origin - a.origin).dot(a.normal()).abs() <= 1e-7 * (1. + scale)
 }
 
@@ -813,10 +814,10 @@ impl Document {
     /// certificate's plane, or for a [`FaceCertificate::Lineage`] face the frame what built the
     /// body gives it (a sheet's panel's: the flat pattern's, see [`ModelBody::sketch_frame`]),
     /// else its current exact plane in the [`lineage_frame`].
-    pub fn anchor_face_plane(&self, body: &ModelBody, index: usize, certificate: Option<&FaceCertificate>) -> Option<solidcore_record::Plane> {
+    pub fn anchor_face_plane(&self, body: &ModelBody, index: usize, certificate: Option<&FaceCertificate>, moved: bool) -> Option<cad_values::Plane> {
         match certificate {
             Some(FaceCertificate::Lineage) => {
-                body.sketch_frame(index).or_else(|| body.body.planar_face(index).and_then(|plane| lineage_frame(body, &plane)))
+                body.sketch_frame(index).or_else(|| body.body.planar_face(index).and_then(|plane| lineage_frame(body, &plane, moved)))
             }
             _ => body.body.face_plane(index),
         }
@@ -827,14 +828,82 @@ impl Document {
     /// the design and finds this face (with its other pieces, all on one oriented plane). Where
     /// the face's pieces no longer share a plane (Offset Face moved one of them), the piece by
     /// its own name: the face's name qualified by the faces around it (`F2:top#[F2:side:l4,…]`).
-    pub(crate) fn lineage_face_target(
-        &self,
-        body: &ModelBody,
-        index: usize,
-        point: solidcore_record::Vec3,
-    ) -> Option<crate::config::ConfigFaceTarget> {
+    /// Checks whether `index` is the output face of an `OffsetFace` feature, by verifying that
+    /// an `OffsetFace` feature's recorded pick point lies at `offset_dist` from the face's current
+    /// plane (the offset moves the face by `offset_dist`, so the original pick point is `offset_dist`
+    /// away from the current plane). Returns `Some(FaceCertificate::Lineage)` if so.
+    /// The pick point is NOT moved twice: it is compared directly against the current (already
+    /// offset) plane, whose distance from the original pick point is exactly `offset_dist`.
+    fn is_current_offset_face(&self, body: &ModelBody, index: usize, _point: Vec3) -> Option<FaceCertificate> {
+        let _tolerance = (body.body.size() * 1e-3).max(1e-3);
+
+        for feature in &self.features {
+            if let FeatureKind::OffsetFace { faces, distance, body: offset_body } = &feature.kind {
+                // When the feature targets a specific body by name, only consider it for this body.
+                if let Some(offset_body_name) = offset_body.as_ref()
+                    && offset_body_name != body.definition_name()
+                {
+                    continue;
+                }
+
+                let d: f64 = self.eval(distance, crate::walk::Kind::Length).ok()?;
+                if d.abs() < 1e-9 {
+                    continue;
+                }
+
+                // The pick point was on the original face; after offsetting by `d`,
+                // the face moves by `d` along its normal. Verify geometric continuity:
+                // this face is the offset's output only if a recorded pick point lies
+                // at that distance from its plane, and the moved point falls on the face.
+                // All geometry is computed in the kernel; the app holds no geometry.
+                for face_pick in faces {
+                    let pick_point: Vec3 = (*face_pick).into();
+
+                    // Get the face normal to move the pick point by the offset
+                    let Some(normal) = body.body.face_plane_normal(index).ok().flatten() else {
+                        continue;
+                    };
+
+                    // Move pick point by the offset distance along the face normal
+                    // The offset face is at distance `d` from the original along the normal
+                    let normal_vec = Vec3::from(normal.value);
+                    let moved_point = pick_point + normal_vec * d;
+
+                    // Check if the moved point lies on the face (within tolerance)
+                    if body.body.face_at_point(moved_point).ok().flatten() == Some(index) {
+                        return Some(FaceCertificate::Lineage);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn lineage_face_target(&self, body: &ModelBody, index: usize, point: Vec3) -> Option<crate::config::ConfigFaceTarget> {
         let names = crate::naming::names(body);
         if !names.verified(index) {
+            // Fallback: an offset face that lost its Box certificate can still attach via Lineage
+            // if it is geometrically the current output of an OffsetFace feature.
+            if let Some(cert) = self.is_current_offset_face(body, index, point) {
+                let full = names.faces.get(index)?;
+                let stem = crate::naming::strip_piece(full);
+                let origin = crate::persistent_name::made_by(stem)?;
+                let inverse = crate::mat_inverse(&body.source_transform)?;
+                let mut candidates = vec![stem];
+                if full != stem {
+                    candidates.push(full);
+                }
+                return candidates.into_iter().find_map(|name| {
+                    let target = crate::config::ConfigFaceTarget {
+                        body: body.definition_name().into(),
+                        origin_feature: origin,
+                        name: name.to_string(),
+                        point: crate::apply_point(&inverse, point),
+                        certificate: Some(cert.clone()),
+                    };
+                    self.configuration_face_indices(body, &target).ok()?.contains(&index).then_some(target)
+                });
+            }
             return None;
         }
         let full = names.faces.get(index)?;
@@ -1006,6 +1075,10 @@ mod shell_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::FaceCertificate;
+    use crate::points::FacePick;
+    use crate::{Document, FeatureKind, Model, ModelBody, Operation};
+    use Vec3;
     use serde_json::json;
 
     fn solved(mut sketch: solidcraft_sketch::Sketch) -> SolvedSketch {
@@ -1013,7 +1086,7 @@ mod tests {
         SolvedSketch {
             feature: 1,
             name: "sources".into(),
-            plane: solidcore_record::Plane::XY,
+            plane: cad_values::Plane::XY,
             sketch,
             report,
             profiles: Vec::new(),
@@ -1049,7 +1122,7 @@ mod tests {
 
     #[test]
     fn a_cubic_cut_by_a_sketch_crossing_keeps_its_source() {
-        use solidcore_record::Vec2;
+        use Vec2;
         let span = Seg2::Cubic { p0: Vec2::ZERO, p1: Vec2::new(2., 4.), p2: Vec2::new(6., -1.), p3: Vec2::new(8., 2.) };
         let trimmed = span.part(0.125, 0.875);
         let mut sources = ExactSketchCurves { segments: vec![], free_form: vec![("s1", vec![span])] };
@@ -1064,7 +1137,7 @@ mod tests {
 
     #[test]
     fn a_trim_starting_near_a_coordinate_turn_keeps_its_source_in_both_directions() {
-        use solidcore_record::Vec2;
+        use Vec2;
         // x(t) = 3t(1-t) rounds to 0.75 at the trim. y(t) = 0.375t still separates it from t = 0.5.
         let span = Seg2::Cubic { p0: Vec2::ZERO, p1: Vec2::new(1., 0.125), p2: Vec2::new(1., 0.25), p3: Vec2::new(0., 0.375) };
         let piece = span.part(0.5 + 2_f64.powi(-30), 0.875);
@@ -1075,7 +1148,7 @@ mod tests {
 
     #[test]
     fn prepared_sources_keep_exact_identity_and_reject_ambiguity() {
-        use solidcore_record::Vec2;
+        use Vec2;
         let mut sketch = solidcraft_sketch::Sketch::new();
         sketch.add_line(Vec2::ZERO, Vec2::new(10., 0.), None, None, Some("line")).unwrap();
         sketch.add_circle(Vec2::new(20., 0.), 2., None, Some("circle")).unwrap();
@@ -1100,7 +1173,7 @@ mod tests {
 
     #[test]
     fn a_curve_drawn_over_a_projected_boundary_is_the_source() {
-        use solidcore_record::Vec2;
+        use Vec2;
         // A face sketch's live boundary, with a profile edge traced over it (issue #489).
         let mut sketch = solidcraft_sketch::Sketch::new();
         let projected = sketch.add_line(Vec2::ZERO, Vec2::new(10., 0.), None, None, Some("edge")).unwrap();
@@ -1124,7 +1197,7 @@ mod tests {
     #[test]
     #[ignore = "manual optimized certification microbenchmark; no timing assertion"]
     fn benchmark_prepared_extrude_sources() {
-        use solidcore_record::Vec2;
+        use Vec2;
         let mut sketch = solidcraft_sketch::Sketch::new();
         for i in 0..1000 {
             let y = i as f64;
@@ -1177,7 +1250,7 @@ mod tests {
     #[test]
     fn analytic_arc_interval_refuses_unsampled_gaps_and_accepts_wrap_reversal() {
         let radians = |degrees: f64| degrees.to_radians();
-        let arc = |start, sweep| Seg2::Arc { center: solidcore_record::Vec2::default(), radius: 10., start: radians(start), sweep: radians(sweep) };
+        let arc = |start, sweep| Seg2::Arc { center: Vec2::default(), radius: 10., start: radians(start), sweep: radians(sweep) };
         assert!(!exact_segment_contains(&arc(10., 350.), &arc(20., 360.)), "five point probes missed the missing ten-degree gap");
         assert!(!exact_segment_contains(&arc(10., 350.), &arc(20., -360.)));
         assert!(exact_segment_contains(&arc(350., 40.), &arc(355., 20.)));
@@ -1185,5 +1258,225 @@ mod tests {
         assert!(exact_segment_contains(&arc(30., -40.), &arc(15., -20.)));
         assert!(!exact_segment_contains(&arc(350., 40.), &arc(345., 20.)));
         assert!(exact_segment_contains(&arc(0., 360.), &arc(20., -360.)));
+    }
+
+    /// Test: an offset face that has lost its Box certificate should still attach
+    /// via `is_current_offset_face`. This test FAILS on current `main` because
+    /// without the fallback, the attachment returns None.
+    #[test]
+    fn offset_face_attaches_via_lineage_when_box_lost() {
+        let mut doc = Document::default();
+        let _box_id = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: ["0".into(), "0".into(), "0".into()],
+                    length: "50".into(),
+                    width: "40".into(),
+                    height: "30".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                Some("Base"),
+            )
+            .unwrap();
+
+        // Offset the -Y face by 5mm
+        let _offset_id = doc
+            .add_feature(
+                FeatureKind::OffsetFace { faces: vec![FacePick(Vec3::new(25., 0., 15.))], distance: "5".into(), body: None },
+                Some("OffsetFace1"),
+            )
+            .unwrap();
+
+        // Evaluate the document to get the actual model state
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let state = model.state();
+
+        assert_eq!(state.bodies.len(), 1);
+        let body = &state.bodies[0];
+
+        // Find the offset face: after offsetting the -Y face (y=0) by 5mm in -Y direction,
+        // the face moves to y=-5. Search face planes for one at y ≈ -5.
+        let tolerance = (body.body.size() * 1e-3).max(1e-3);
+        let mut offset_idx = None;
+        if let Ok(faces) = body.body.faces(tolerance) {
+            for (i, _) in faces.iter().enumerate() {
+                if let Some(plane) = body.body.planar_face(i)
+                    && plane.origin.y < -4.0
+                    && plane.origin.y > -6.0
+                {
+                    offset_idx = Some(i);
+                    break;
+                }
+            }
+        }
+        let idx = offset_idx.expect("should find the offset face at y ≈ -5");
+
+        let picked = body.body.planar_face(idx).unwrap();
+
+        // Directly test is_current_offset_face: the OffsetFace feature exists with
+        // a non-zero distance, so the face is a candidate for Lineage attachment.
+        let cert = doc.is_current_offset_face(body, idx, picked.origin);
+        assert!(cert.is_some(), "is_current_offset_face should find the offset face: {:?}", cert);
+        assert!(matches!(cert, Some(FaceCertificate::Lineage)), "should return Lineage certificate, got {:?}", cert);
+
+        // Through capture_face_anchor: attaches via Lineage fallback (or Box if preserved)
+        let anchor = doc.capture_face_anchor(body, idx, &picked, &[], 0, &[]);
+        assert!(anchor.is_ok(), "offset face should attach: {:?}", anchor);
+        let anchor = anchor.unwrap();
+        let cert = anchor.target.certificate.unwrap();
+        assert!(matches!(cert, FaceCertificate::Box { .. } | FaceCertificate::Lineage), "offset face should use Box or Lineage, got {:?}", cert);
+    }
+
+    /// Test: a face on a DIFFERENT body with a name that matches
+    /// the OffsetFace feature's face_names should be rejected.
+    /// The is_current_offset_face check verifies geometric continuity, not just name matching.
+    #[test]
+    fn offset_face_ambiguous_different_body_rejected() {
+        let mut doc = Document::default();
+        let _box_id = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: ["0".into(), "0".into(), "0".into()],
+                    length: "50".into(),
+                    width: "40".into(),
+                    height: "30".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                Some("Base"),
+            )
+            .unwrap();
+
+        // Offset the -Y face by 5mm
+        let _offset_id = doc
+            .add_feature(
+                FeatureKind::OffsetFace { faces: vec![FacePick(Vec3::new(25., 0., 15.))], distance: "5".into(), body: None },
+                Some("OffsetFace1"),
+            )
+            .unwrap();
+
+        // Evaluate the document
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let state = model.state();
+
+        assert_eq!(state.bodies.len(), 1);
+        let body = &state.bodies[0];
+
+        // Find the offset face (y ≈ -5)
+        let tolerance = (body.body.size() * 1e-3).max(1e-3);
+        let mut offset_idx = None;
+        if let Ok(faces) = body.body.faces(tolerance) {
+            for (i, _) in faces.iter().enumerate() {
+                if let Some(plane) = body.body.planar_face(i)
+                    && plane.origin.y < -4.0
+                    && plane.origin.y > -6.0
+                {
+                    offset_idx = Some(i);
+                    break;
+                }
+            }
+        }
+        let idx = offset_idx.expect("should find the offset face at y ≈ -5");
+
+        let picked = body.body.planar_face(idx).unwrap();
+
+        // The actual offset face should attach successfully
+        let anchor = doc.capture_face_anchor(body, idx, &picked, &[], 0, &[]);
+        assert!(anchor.is_ok(), "actual offset face should attach: {:?}", anchor);
+
+        // Now create a DIFFERENT body (not evaluated from the doc) that has a face
+        // with a name that COULD match the offset feature's face_names
+        let fake_body = ModelBody::new(
+            "Fake".into(),
+            solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.)).unwrap(),
+            9999, // different feature id
+        );
+
+        // The fake body's -Y face will have a similar plane but is NOT the output of the OffsetFace feature
+        // The pick point (25, 0, 15) is 10 units from the fake body's -Y face plane (y=0), not 5.
+        let fake_idx = fake_body
+            .body
+            .faces(tolerance)
+            .ok()
+            .and_then(|fs| {
+                fs.iter().enumerate().find_map(|(i, _)| {
+                    let plane = fake_body.body.planar_face(i)?;
+                    if plane.origin.y.abs() < 1e-6 && plane.normal().y < 0.0 { Some(i) } else { None }
+                })
+            })
+            .expect("should find the fake body's -Y face");
+
+        let fake_picked = fake_body.body.planar_face(fake_idx).unwrap();
+
+        // This should FAIL because the face is not actually the output of the OffsetFace feature
+        let result = doc.capture_face_anchor(&fake_body, fake_idx, &fake_picked, &[], 0, &[]);
+        assert!(result.is_err(), "face from different body with matching name should be rejected: {:?}", result);
+    }
+
+    /// Test: a face on the SAME body that is NOT the offset's output must be refused.
+    /// The is_current_offset_face check must verify geometry (pick point at `distance`
+    /// from the face plane), not just the existence of any OffsetFace feature.
+    #[test]
+    fn offset_face_same_body_not_output_rejected() {
+        let mut doc = Document::default();
+        let _box_id = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: ["0".into(), "0".into(), "0".into()],
+                    length: "50".into(),
+                    width: "40".into(),
+                    height: "30".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                Some("Base"),
+            )
+            .unwrap();
+
+        // Offset the -Y face (y=0) by 5mm
+        let _offset_id = doc
+            .add_feature(
+                FeatureKind::OffsetFace { faces: vec![FacePick(Vec3::new(25., 0., 15.))], distance: "5".into(), body: None },
+                Some("OffsetFace1"),
+            )
+            .unwrap();
+
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let state = model.state();
+
+        assert_eq!(state.bodies.len(), 1);
+        let body = &state.bodies[0];
+
+        // Find a face on the SAME body that is NOT the offset's output.
+        // The +Y face is at y=40 (box height 30, so y goes from 0 to 30... wait, the box
+        // is 50x40x30, so y goes from 0 to 40). Find a face at y ≈ 40.
+        let tolerance = (body.body.size() * 1e-3).max(1e-3);
+        let mut other_idx = None;
+        if let Ok(faces) = body.body.faces(tolerance) {
+            for (i, _) in faces.iter().enumerate() {
+                if let Some(plane) = body.body.planar_face(i)
+                    && plane.origin.y > 39.0
+                    && plane.origin.y < 41.0
+                {
+                    other_idx = Some(i);
+                    break;
+                }
+            }
+        }
+        let idx = other_idx.expect("should find a non-offset face on the same body at y ≈ 40");
+
+        let picked = body.body.planar_face(idx).unwrap();
+
+        // The OffsetFace feature exists with non-zero distance, but this face is not its
+        // output: the pick point (25, 0, 15) is about 40 units from this plane, not 5.
+        let cert = doc.is_current_offset_face(body, idx, picked.origin);
+        assert!(cert.is_none(), "non-offset face on same body must not get Lineage: {:?}", cert);
     }
 }

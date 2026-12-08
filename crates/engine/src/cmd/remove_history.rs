@@ -43,19 +43,19 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("body.remove_history", 
         "body: its name → feature, name: the base feature that now holds the body's B-rep; removed: [the features that went: those that built only this body, and the sketches only they used]; kept: [features that built this body and also build or change other bodies, so they stay]; remove?: the Remove feature added before the base when kept features still build the body; faces, edges, vertices, volume_before, volume_after: the body before and after; broken: [{feature, error}] (features that worked and now fail); notes?: [references to the body's faces that could not move to the base feature's]. One undo step; refused, with why, when nothing can be removed",
     )];
 
-enum FrozenPayload {
+pub(super) enum FrozenPayload {
     Records(solidcraft_kernel::SharedRecords),
     Step(std::sync::Arc<str>),
 }
 
 /// The body as it is frozen, and the base feature's payload with each of its faces' place in it.
-struct Frozen {
-    payload: FrozenPayload,
+pub(super) struct Frozen {
+    pub(super) payload: FrozenPayload,
     /// For each face of the body (by index), the face of the imported base it became when
     /// uniquely identified.
-    faces: Vec<Option<usize>>,
-    names: std::sync::Arc<Vec<String>>,
-    component: u64,
+    pub(super) faces: Vec<Option<usize>>,
+    pub(super) names: std::sync::Arc<Vec<String>>,
+    pub(super) component: u64,
 }
 
 fn try_freeze_native(body: &ModelBody) -> Option<FrozenPayload> {
@@ -65,13 +65,13 @@ fn try_freeze_native(body: &ModelBody) -> Option<FrozenPayload> {
     if !matches!(solidcraft_kernel::failing_check(&body.body), Ok(None)) {
         return None;
     }
-    let entry = solidcraft_kernel::NativeRecordBody { name: body.name.clone(), body: &body.body };
+    let entry = solidcraft_kernel::NativeRecordBody { name: body.name.clone(), body: &body.body, issues: Vec::new() };
     let (records, _) = solidcraft_kernel::records_from_bodies(&body.name, &[entry]).ok()?;
     let imp = solidcraft_kernel::records_import(&records).ok()?;
     (imp.bodies.len() == 1 && imp.warnings.is_empty()).then_some(FrozenPayload::Records(records))
 }
 
-fn freeze(s: &Session, body: &ModelBody) -> Result<Frozen> {
+pub(super) fn freeze(s: &Session, body: &ModelBody) -> Result<Frozen> {
     let names = solidcraft_doc::naming::face_names(body);
     let component = s.doc.model_body_component(body);
     if let Some(payload) = try_freeze_native(body) {
@@ -110,7 +110,7 @@ struct Trial {
 
 /// A body's shape as the checks compare it: faces, edges, vertices, shells, volume, centroid, and bounds.
 #[derive(Clone, Copy, Debug)]
-struct Shape {
+pub(super) struct Shape {
     faces: usize,
     edges: usize,
     vertices: usize,
@@ -121,7 +121,7 @@ struct Shape {
     bbox_max: [f64; 3],
 }
 
-fn shape(body: &ModelBody) -> Result<Shape> {
+pub(super) fn shape(body: &ModelBody) -> Result<Shape> {
     let m = solidcraft_kernel::measure(&body.body)?;
     Ok(Shape {
         faces: body.body.face_count(),
@@ -156,7 +156,7 @@ fn same_coords(a: [f64; 3], b: [f64; 3], tolerance: f64) -> bool {
 }
 
 /// The same topology and, within the kernel's measuring accuracy, the same volume, centroid, and bounds.
-fn same_shape(a: Shape, b: Shape) -> bool {
+pub(super) fn same_shape(a: Shape, b: Shape) -> bool {
     let vol_tol = 1e-6 * a.volume.abs().max(b.volume.abs()).max(1.0);
     let len_tol = 1e-4 * shape_scale(a).max(shape_scale(b)).max(1.0);
     (a.faces, a.edges, a.vertices, a.shells) == (b.faces, b.edges, b.vertices, b.shells)
@@ -183,7 +183,7 @@ fn rewrite_strings(v: &mut Value, f: &dyn Fn(&str) -> Option<String>) -> bool {
 }
 
 /// `item` with every face or edge name in it moved through `faces`; unchanged when none is.
-fn moved<T: serde::Serialize + serde::de::DeserializeOwned>(item: &mut T, rename: &dyn Fn(&str) -> Option<String>) -> Result<()> {
+pub(super) fn moved<T: serde::Serialize + serde::de::DeserializeOwned>(item: &mut T, rename: &dyn Fn(&str) -> Option<String>) -> Result<()> {
     let mut value = serde_json::to_value(&*item).map_err(|e| bad(CMD, e.to_string()))?;
     if rewrite_strings(&mut value, rename) {
         *item = serde_json::from_value(value).map_err(|e| bad(CMD, e.to_string()))?;
@@ -467,11 +467,11 @@ fn trial(
         if map.is_empty() || !text.contains(':') || text.len() > 64 * 1024 {
             return None;
         }
-        // Only a name the map moves: anything else is left as it was written.
-        if solidcraft_doc::remap_topology(text, &none, &none_bodies) != text {
-            return None;
-        }
-        solidcraft_doc::remap_topology_faces(text, &none, &none_bodies, &map).ok().filter(|new| new != text)
+        // Only a name the map moves: an order-only canonicalization from `remap_topology` must
+        // neither rewrite untouched strings nor block rewriting an unsorted legacy edge name.
+        let baseline = solidcraft_doc::remap_topology(text, &none, &none_bodies);
+        let mapped = solidcraft_doc::remap_topology_faces(text, &none, &none_bodies, &map).ok()?;
+        (mapped != baseline).then_some(mapped)
     };
     // Features before the base still find the faces the features kept before them made.
     let at = doc.feature_index(base).unwrap_or(usize::MAX);
@@ -495,6 +495,12 @@ fn trial(
     }
     let mut model = probe;
     model.evaluate(&doc);
+    // A Remove feature kept from before that took away bodies only the removed features made (a
+    // piece a removed cut split off, whose history was removed before) now finds none of them:
+    // it goes with them, or keeps only the bodies still there, rather than failing from then on.
+    if fold_moot_removes(s, &mut doc, &model, remove, &mut removed)? {
+        model.evaluate(&doc);
+    }
     if let Some(error) = model.result(base).and_then(|r| r.error.clone()) {
         return Err(bad(CMD, format!("the base feature fails: {error}")));
     }
@@ -528,4 +534,50 @@ fn trial(
     }
     let broken = super::edit::newly_broken_in_history(&s.doc, &s.model, &doc, &model);
     Ok(Trial { doc, model, base, remove, removed, broken, notes })
+}
+
+/// Fold into the removal each Remove feature of the design before (`s`) that worked there and
+/// fails in `doc` (evaluated as `model`) because bodies it takes away are no longer built before
+/// it: one whose bodies are all gone is deleted (named in `removed`), one with some left keeps
+/// only those. `added` is the Remove feature this removal put in, never folded. Whether anything
+/// changed, so `doc` is evaluated again.
+fn fold_moot_removes(s: &Session, doc: &mut Document, model: &Model, added: Option<u64>, removed: &mut Vec<u64>) -> Result<bool> {
+    let mut deleted = Vec::new();
+    let mut trimmed: Vec<(u64, Vec<BodyName>)> = Vec::new();
+    for (i, f) in doc.features.iter().enumerate() {
+        let FeatureKind::Remove { bodies } = &f.kind else { continue };
+        let worked = s.model.result(f.id).is_some_and(|r| r.error.is_none());
+        let fails = model.result(f.id).is_some_and(|r| r.error.is_some());
+        if Some(f.id) == added || !worked || !fails {
+            continue;
+        }
+        // The bodies there just before it, in the design as it is now: none before the first feature.
+        let left: Vec<BodyName> = match i.checked_sub(1).and_then(|k| doc.features.get(k)) {
+            None => Vec::new(),
+            Some(previous) => {
+                let Some(before) = model.result(previous.id).map(|r| r.state.clone()) else { continue };
+                bodies.iter().filter(|b| before.body(&b.0).is_some()).cloned().collect()
+            }
+        };
+        if left.len() == bodies.len() {
+            continue;
+        }
+        if left.is_empty() {
+            deleted.push(f.id);
+        } else {
+            trimmed.push((f.id, left));
+        }
+    }
+    let changed = !deleted.is_empty() || !trimmed.is_empty();
+    for (id, left) in trimmed {
+        if let Some(f) = doc.feature_mut(id) {
+            f.kind = FeatureKind::Remove { bodies: left };
+        }
+    }
+    for id in deleted {
+        if doc.feature(id).is_some() {
+            removed.extend(doc.delete_feature(id)?);
+        }
+    }
+    Ok(changed)
 }

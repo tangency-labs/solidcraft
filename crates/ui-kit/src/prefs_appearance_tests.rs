@@ -137,11 +137,10 @@ fn fields_are_the_keys_the_settings_are_stored_under() {
 fn the_defaults_are_the_settings_a_fresh_install_starts_from() {
     let d = AppearanceSettings::default();
     assert_eq!((d.theme.as_str(), d.theme_day.as_str(), d.theme_night.as_str()), ("dark", "light", "dark"));
-    assert_eq!((d.accent.as_str(), d.ui_font.as_str()), ("", ""), "the theme's accent and the built-in font");
+    assert_eq!(d.ui_font.as_str(), "", "the built-in font");
     assert_eq!(d.color_vision, ColorVision::Off);
     assert_eq!(d.ui_scale, 1.0);
     assert!(UI_SCALE.contains(&d.ui_scale) && UI_SCALE_PRESETS.contains(&d.ui_scale));
-    assert!(ACCENTS.iter().all(|hex| solidcraft_theme::parse_accent(hex).is_some()));
     let saved = serde_json::json!({"theme": "light", "ui_scale": 1.25, "color_vision": "a mode from a newer release"});
     let read: AppearanceSettings = serde_json::from_value(saved).unwrap();
     assert_eq!((read.theme.as_str(), read.ui_scale, read.color_vision), ("light", 1.25, ColorVision::Off), "missing keys keep their defaults");
@@ -185,20 +184,15 @@ fn the_day_and_night_themes_fall_back_to_their_base_and_never_to_system() {
     s.theme = "gruvbox-dark".into();
     assert!(!s.follows_system());
     assert_eq!(s.active_theme(true, known), "gruvbox-dark");
-    assert_eq!(
-        AppearanceSettings { accent: "#22c55e".into(), ..Default::default() }.accent_colour(),
-        Some(egui::Color32::from_rgb(0x22, 0xc5, 0x5e))
-    );
-    assert_eq!(AppearanceSettings::default().accent_colour(), None, "no accent: the theme's");
 }
 
 #[test]
 fn taking_changes_keeps_what_the_host_changed_meanwhile() {
     let before = AppearanceSettings::default();
-    let edited = AppearanceSettings { accent: "#ef4444".into(), ui_scale: 1.5, ..before.clone() };
+    let edited = AppearanceSettings { ui_scale: 1.5, ..before.clone() };
     let mut host = AppearanceSettings { theme: "light".into(), ui_font: "Host Sans".into(), ..before.clone() };
     host.take_changes(&before, &edited);
-    assert_eq!(host, AppearanceSettings { theme: "light".into(), ui_font: "Host Sans".into(), accent: "#ef4444".into(), ui_scale: 1.5, ..before });
+    assert_eq!(host, AppearanceSettings { theme: "light".into(), ui_font: "Host Sans".into(), ui_scale: 1.5, ..before });
 }
 
 #[test]
@@ -232,7 +226,7 @@ fn the_page_draws_the_hosts_rows_in_their_places() {
         host.hooks,
         ["theme_picker", "theme_rows", "view_rows", "theme_file_rows", "scale_preview", "font_family_row", "font_file_row", "colour_vision_samples"]
     );
-    assert!(registry::rect_of("prefs:accent:theme").is_some() && registry::rect_of("prefs:scale").is_some());
+    assert!(registry::rect_of("prefs:scale").is_some());
     assert!(registry::rect_of("prefs:color_vision").is_some(), "the colour vision segments are published");
     assert_eq!(host.sets, 0, "drawing alone writes nothing back");
 }
@@ -240,56 +234,23 @@ fn the_page_draws_the_hosts_rows_in_their_places() {
 #[test]
 fn rows_the_host_does_not_offer_are_left_out() {
     let ctx = crate::test_support::context();
-    let mut host = NoAppHost { missing: vec!["theme", "accent", "ui_font", "color_vision"], ..Default::default() };
+    let mut host = NoAppHost { missing: vec!["theme", "ui_font", "color_vision"], ..Default::default() };
     page_frame(&ctx, &mut host, Vec::new());
     assert_eq!(host.hooks, ["view_rows", "theme_file_rows", "scale_preview"]);
-    assert!(registry::rect_of("prefs:accent:theme").is_none() && registry::rect_of("prefs:color_vision").is_none());
+    assert!(registry::rect_of("prefs:color_vision").is_none());
     assert!(registry::rect_of("prefs:scale").is_some());
 }
 
 #[test]
 fn a_click_writes_the_change_back_once_onto_the_hosts_settings() {
     let (ctx, mut host) = drawn();
-    click(&ctx, &mut host, "prefs:accent:#22c55e");
-    assert_eq!(host.appearance.accent, "#22c55e");
     click(&ctx, &mut host, "prefs:scale_preset:125");
     assert_eq!(host.appearance.ui_scale, 1.25);
-    assert_eq!(host.sets, 2, "one write for each change");
-    click(&ctx, &mut host, "prefs:accent:theme");
-    assert_eq!(host.appearance.accent, "", "the theme's own accent again");
+    assert_eq!(host.sets, 1, "one write for each change");
     // The host's own rows change the theme on the frame the page changes the scale: both stay.
     host.picks = Some("light");
     click(&ctx, &mut host, "prefs:scale_preset:150");
     assert_eq!((host.appearance.theme.as_str(), host.appearance.ui_scale), ("light", 1.5));
-}
-
-#[test]
-fn a_theme_that_keeps_its_own_accent_disables_the_row() {
-    struct OwnAccent(NoAppHost);
-    impl AppearanceHost for OwnAccent {
-        fn appearance(&self) -> AppearanceSettings {
-            self.0.appearance()
-        }
-        fn set_appearance(&mut self, settings: AppearanceSettings) {
-            self.0.set_appearance(settings);
-        }
-        fn accent_accepted(&self) -> bool {
-            false
-        }
-    }
-    let ctx = crate::test_support::context();
-    let mut host = OwnAccent(NoAppHost::default());
-    for _ in 0..2 {
-        registry::clear_handles();
-        crate::test_support::raw_frame(&ctx, egui::RawInput::default(), |ui| appearance_page(ui, &mut host));
-    }
-    let at = registry::rect_of("prefs:accent:#22c55e").map(|rect| rect.center()).unwrap_or_else(|| panic!("the presets are shown"));
-    for pressed in [true, false] {
-        crate::test_support::raw_frame(&ctx, egui::RawInput { events: pointer(at, pressed), ..Default::default() }, |ui| {
-            appearance_page(ui, &mut host)
-        });
-    }
-    assert_eq!(host.0.appearance.accent, "", "a disabled preset does nothing");
 }
 
 const PAGES: &[Page<NoAppHost>] = &[Page::Host(HostPage {

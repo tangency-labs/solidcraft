@@ -7,7 +7,7 @@ use crate::viewport::{Hit, pick, pick_all, projection};
 
 #[test]
 fn only_an_outline_pick_builds_the_display_outline_index() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let mesh = std::sync::Arc::new(solidcraft_engine::geom::Mesh {
         positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y],
         triangles: vec![[0, 1, 2]],
@@ -33,7 +33,7 @@ fn only_an_outline_pick_builds_the_display_outline_index() {
 /// once. Hovering a part on grid100 used to pay 0.4–9.5 ms a mesh, on the window thread.
 #[test]
 fn a_large_mesh_is_indexed_on_the_worker_and_a_small_one_in_the_frame() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let positions = vec![Vec3::ZERO, Vec3::X, Vec3::Y];
     let small = std::sync::Arc::new(solidcraft_engine::geom::Mesh { positions: positions.clone(), triangles: vec![[0, 1, 2]], ..Default::default() });
     let large =
@@ -76,7 +76,7 @@ fn indexed_picks_match_the_full_scan() {
         app.ui.perspective = perspective;
         app.cam.yaw = yaw;
         app.cam.pitch = pitch;
-        app.cam.target = solidcore_record::Vec3::new(20.0, 15.0, 12.0);
+        app.cam.target = cad_values::Vec3::new(20.0, 15.0, 12.0);
         app.cam.distance = 110.0;
         let proj = projection(&app, rect);
         for j in 0..48 {
@@ -102,7 +102,7 @@ fn indexed_picks_match_the_full_scan() {
 // face under the cursor. The gate makes both decisions happen before the index is ready.
 #[test]
 fn hover_yields_to_the_worker_but_a_click_can_pick_a_large_scan() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::doc::{Document, FeatureKind, MeshData};
     let mut doc = Document::new("Large mesh");
     let mesh = MeshData {
@@ -111,6 +111,7 @@ fn hover_yields_to_the_worker_but_a_click_can_pick_a_large_scan() {
         triangles: [0, 1, 2].repeat(525_000).into(),
         color: None,
         corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
     };
     doc.add_feature(FeatureKind::MeshImport { file: "scan.stl".into(), meshes: vec![mesh] }, Some("Scan")).unwrap();
     let mut app = SolveApp::new(solidcraft_engine::Session::new(doc), crate::Services::default());
@@ -135,9 +136,9 @@ fn hover_yields_to_the_worker_but_a_click_can_pick_a_large_scan() {
 fn indexes_follow_the_model_state() {
     let mut app = assembly();
     let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 480.0));
-    app.cam.target = solidcore_record::Vec3::new(20.0, 15.0, 12.0);
+    app.cam.target = cad_values::Vec3::new(20.0, 15.0, 12.0);
     let proj = projection(&app, rect);
-    let centre = proj.to_screen(solidcore_record::Vec3::new(20.0, 15.0, 10.0)).unwrap();
+    let centre = proj.to_screen(cad_values::Vec3::new(20.0, 15.0, 10.0)).unwrap();
     pick(&app, &proj, centre);
     assert!(app.viewport.pick_index.len() >= 1);
     app.session.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [-20, -20, 0], "operation": "new_body"})).unwrap();
@@ -265,7 +266,7 @@ fn sketch_hover_timing() {
         began.elapsed().as_secs_f64()
     );
     // Points on the lines (where Trim and Extend show something), then a grid over the sketch.
-    let mut at: Vec<(String, solidcore_record::Vec2)> = Vec::new();
+    let mut at: Vec<(String, cad_values::Vec2)> = Vec::new();
     for c in &ss.sketch.curves {
         if let solidcraft_engine::sketch::CurveKind::Line { a, b } = c.kind
             && at.len() < 60
@@ -280,7 +281,7 @@ fn sketch_hover_timing() {
     for j in 0..6 {
         for i in 0..10 {
             let size = bounds.max - bounds.min;
-            let r = solidcore_record::Vec2::new(size.x * (f64::from(i) + 0.5) / 10.0, size.y * (f64::from(j) + 0.5) / 6.0);
+            let r = cad_values::Vec2::new(size.x * (f64::from(i) + 0.5) / 10.0, size.y * (f64::from(j) + 0.5) / 6.0);
             at.push((String::new(), bounds.min + r));
         }
     }

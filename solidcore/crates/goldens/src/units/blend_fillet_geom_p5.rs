@@ -1197,11 +1197,14 @@ mod tests {
     /// `fillet_statuses_pass_on` was removed (WR-661; the near-knot snap of WR-664 leaves
     /// them refused by the same `set_min_max`). Each end point of the rail drops back
     /// onto the rail before its start point, so the trim interval `[param1, param2]` has
-    /// `param1 > param2` and is not an interval. `Extent1d::set_min_max` refuses it.
-    /// Upstream ignored that status and trimmed the rail to its previous interval, but set
-    /// the vertex uses at the reversed parameters.
+    /// `param1 > param2` and is not an interval. `Extent1d::set_min_max` refused it
+    /// (`SM_ERR_INVALID_INPUT`); since solidcraft#25137 the trim names that reversal first,
+    /// `BlendFailure::RailEndsCross` with how far the ends pass each other, at the same
+    /// status. Upstream ignored that status and trimmed the rail to its previous interval,
+    /// but set the vertex uses at the reversed parameters.
     #[test]
     fn wr661_moved_rail_trims_end_before_they_start() {
+        use solidcore::error::blend::BlendFailure;
         const MOVED: [&str; 13] = [
             "gen0001", "gen0023", "gen0073", "gen0092", "gen0105", "gen0113", "gen0124",
             "gen0142", "gen0154", "gen0178", "gen0196", "gen0268", "gen0269",
@@ -1233,14 +1236,12 @@ mod tests {
                 .expect_err("the rail trim is refused");
             assert!(
                 matches!(
-                    e,
-                    SolidError::InvalidInput {
-                        operation: "geom::extent1d::Extent1d::set_min_max",
-                        ..
-                    }
+                    e.blend_failure(),
+                    Some(&BlendFailure::RailEndsCross { overlap }) if overlap > 0.0
                 ),
                 "{name}: {e:?}"
             );
+            assert_eq!(e.upstream_status(), Some(1007), "{name}: {e:?}");
             // The refused interval is [param1, param2]: each end is the rail parameter
             // stored on its processed vertex use, else the rail's natural end. The
             // reversal must be real, not a snap: the rail's points at the two ends are
@@ -1363,5 +1364,98 @@ mod tests {
         "gen0234", "gen0241", "gen0242", "gen0245", "gen0247", "gen0248", "gen0255", "gen0257",
         "gen0258", "gen0260", "gen0270", "gen0272", "gen0274", "gen0277", "gen0293", "gen0297",
         "gen0299",
+    ];
+
+    /// solidcraft#10850 item 3: every rail trim of this unit's cases that builds leaves each
+    /// trimmed rail's UV line on the fillet surface exactly on its interval. `TrimRailCurves`
+    /// (and `TrimCliffRails`, for a plain rail) makes that line the iso-v line of the side
+    /// of the fillet surface the rail follows, and trims it with the rail. Knot insertion
+    /// put the cut line's ends at affine combinations of its old ends, which round off the
+    /// interval the trim kept: on this unit's cases 26 ends of 24 lines (in the 22 cases of
+    /// [`RAIL_LINES_OFF_THEIR_INTERVALS`]) were one ulp off it, up to 4.4e-16 (gen0277's rail 0
+    /// line started at 0.8931476807480186 on [0.8931476807480185, 2.711763804759327]), and
+    /// 16 of those ends missed their vertex use's UV point, which is at the interval's end.
+    /// The line's ends are now put back on that interval: its end control points are
+    /// `(min, v)` and `(max, v)` of its own knots, exactly.
+    #[test]
+    fn trimmed_rail_lines_end_exactly_on_their_intervals() {
+        use solidcore::blend::fillet_geom::p1::FilletEdgeType;
+        let cases = Runner
+            .cases(&CaseContext {
+                root: crate::case::repo_root(),
+                seeds: 16,
+            })
+            .expect("cases");
+        let mut checked = Vec::new();
+        for case in &cases {
+            let i: Inputs = case.parse().expect("inputs");
+            let Query::TrimRails { g } = &i.query else {
+                continue;
+            };
+            let mut rm = RustModel::build(&i.model).expect("model");
+            let solvers: Vec<FilletSolver> = i
+                .solvers
+                .iter()
+                .map(|s| FilletSolver::new(s.approx, s.ang, s.tang))
+                .collect();
+            for gi in 0..i.model.geoms.len() {
+                if let Ok(si) = u32::try_from(geom_solver(&i, gi)) {
+                    let gid = rm.geom(gi).expect("geometry");
+                    rm.fb.geom_mut(gid).expect("geometry").solver = Some(FilletSolverId(si));
+                }
+            }
+            let k = Kernel::default();
+            let target = rm.target.clone_standing_for_self().expect("target");
+            let gid = rm.geom(*g).expect("geometry");
+            if rm.fb.trim_rail_curves(&k, gid, &solvers, &target).is_err() {
+                continue;
+            }
+            let fb = &rm.fb;
+            let geom = fb.geom(gid).expect("geometry");
+            let rails = (0..2)
+                .filter_map(|ri| geom.rail(ri))
+                .chain(geom.other_rails1.iter().chain(&geom.other_rails2).copied());
+            for rail in rails {
+                // a cliff rail's UV curve is the fillet surface's intersection with its side
+                if fb.fillet_edge(rail).expect("edge").fillet_edge_type() == FilletEdgeType::CliffRail
+                {
+                    continue;
+                }
+                let prim = eu1::primary_edgeuse(fb.brep(), rail)
+                    .expect("edge use")
+                    .expect("primary");
+                let Some(uv) = fb.brep().edgeuse(prim).expect("edge use").uv_trim_curve.as_ref()
+                else {
+                    continue;
+                };
+                let line = b_spline_of(Some(uv)).expect("a B-spline line");
+                let nurb = line.gw_nurb().expect("its NURB");
+                let (p, u) = (nurb.cpts(), nurb.knots());
+                assert_eq!((nurb.degree(), p.len()), (1, 2), "{}: {p:?}", case.name);
+                let (first, last) = (p[0], p[1]);
+                let (lo, hi) = (u[0], u[u.len() - 1]);
+                assert!(
+                    first.x == lo && last.x == hi && first.y == last.y,
+                    "{}: rail line from ({:?}, {:?}) to ({:?}, {:?}) on [{lo:?}, {hi:?}]",
+                    case.name,
+                    first.x,
+                    first.y,
+                    last.x,
+                    last.y
+                );
+                checked.push(case.name.as_str());
+            }
+        }
+        for name in RAIL_LINES_OFF_THEIR_INTERVALS {
+            assert!(checked.contains(name), "{name}: no trimmed rail line checked");
+        }
+    }
+
+    /// The cases of [`trimmed_rail_lines_end_exactly_on_their_intervals`] whose rail lines
+    /// ended one ulp off their intervals before solidcraft#10850.
+    const RAIL_LINES_OFF_THEIR_INTERVALS: &[&str] = &[
+        "gen0003", "gen0004", "gen0040", "gen0045", "gen0057", "gen0077", "gen0079", "gen0086",
+        "gen0090", "gen0103", "gen0112", "gen0125", "gen0126", "gen0161", "gen0197", "gen0213",
+        "gen0227", "gen0230", "gen0272", "gen0277", "gen0281", "gen0292",
     ];
 }

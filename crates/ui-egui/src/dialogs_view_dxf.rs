@@ -1,6 +1,7 @@
 //! Export the camera at the instant Export is pressed, with a remembered hidden-edge choice
 //! and a remembered zero point (the camera target or the model's origin).
-use crate::dialogs::form_row;
+use crate::dialogs::tool_body::ToolBody;
+use crate::tool_form::{Accessory, Field, Numeric};
 use crate::{SolveApp, dialogs::Kind, selection::SelInput};
 use serde_json::json;
 
@@ -13,52 +14,43 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     })
 }
 
-pub fn rows(app: &SolveApp, ui: &mut egui::Ui, dashed: &mut bool, tolerance: &mut f64, zero_origin: &mut bool) {
-    crate::ui_kit::text(ui, app.tr_label("Hidden edges"), crate::ui_kit::Text::Note("hidden"));
-    // An organization's DxfDashedHiddenLines policy sets the choice: shown, greyed out and noted.
-    let locked = app.policy.locks("view_dxf_dashed");
-    crate::policy::row_below(ui, locked, |ui| {
-        ui.vertical(|ui| {
-            for (value, key, label) in [(false, "omit", "Do not export hidden edges"), (true, "dashed", "Export hidden edges as dashed lines")] {
-                let r = crate::ui_kit::list_picker(ui, key, app.tr_label(label), *dashed == value);
-                crate::scenario::publish_handle(&format!("dialog:dxf:{key}"), r.rect.center());
-                if r.clicked() && !locked {
-                    *dashed = value;
-                }
-            }
-        });
-    });
-    crate::ui_kit::text(ui, tr!(app, "dxf.zero"), crate::ui_kit::Text::Note("zero"));
-    // DxfOrigin sets the zero point the same way.
-    let zero_locked = app.policy.locks("view_dxf_zero");
-    crate::policy::row_below(ui, zero_locked, |ui| {
-        ui.vertical(|ui| {
-            for (value, key, label) in [(false, "zero_target", "dxf.zero_target"), (true, "zero_origin", "dxf.zero_origin")] {
-                let r = crate::ui_kit::list_picker(ui, key, app.tr_by_id(label), *zero_origin == value);
-                crate::scenario::publish_handle(&format!("dialog:dxf:{key}"), r.rect.center());
-                if r.clicked() && !zero_locked {
-                    *zero_origin = value;
-                }
-            }
-        });
-    });
-    crate::ui_kit::text(ui, tr!(app, "dxf.zero_help"), crate::ui_kit::Text::Note("zero help"));
-    // DxfTolerance sets the tolerance the same way.
-    crate::policy::row_below(ui, app.policy.locks("view_dxf_tolerance"), |ui| {
-        form_row(ui, "dxf.tolerance", |ui| {
-            let r = crate::ui_kit::bounded_length_field(ui, tolerance, &app.session.doc.units, 8, 0.0001..=1.0, 0.001);
-            crate::scenario::publish_handle("dialog:dxf:tolerance", r.rect.center());
-        });
-    });
-    crate::ui_kit::text(
-        ui,
-        app.tr_label(if app.cam.fov > 0.0 { "Current perspective view" } else { "Current orthographic view (1:1 mm)" }),
-        crate::ui_kit::Text::Note("projection"),
-    );
-    crate::ui_kit::text(ui, app.tr_label("dxf.tolerance_help"), crate::ui_kit::Text::Note("tolerance"));
+pub fn rows(app: &SolveApp, host: &mut impl ToolBody, dashed: &mut bool, tolerance: &mut f64, zero_origin: &mut bool) {
+    let (mut edges, mut zero) = (usize::from(*dashed), usize::from(*zero_origin));
+    let managed = |id, locked, fields| Field::accessory(id, Accessory::Managed { locked, children: fields });
+    let edge_choices = [("Do not export hidden edges", "dialog:dxf:omit"), ("Export hidden edges as dashed lines", "dialog:dxf:dashed")];
+    let zero_choices = [("dxf.zero_target", "dialog:dxf:zero_target"), ("dxf.zero_origin", "dialog:dxf:zero_origin")];
+    host.show([
+        managed(
+            "edges_policy",
+            app.policy.locks("view_dxf_dashed"),
+            vec![Field::accessory("hidden", Accessory::PickList { label: "Hidden edges", selected: &mut edges, choices: &edge_choices })],
+        ),
+        managed(
+            "zero_policy",
+            app.policy.locks("view_dxf_zero"),
+            vec![Field::accessory("zero", Accessory::PickList { label: "dxf.zero", selected: &mut zero, choices: &zero_choices })],
+        ),
+        Field::hint("zero_help", tr!(app, "dxf.zero_help")),
+        managed(
+            "tolerance_policy",
+            app.policy.locks("view_dxf_tolerance"),
+            vec![
+                Field::numeric(
+                    "tolerance",
+                    Numeric::BoundedLength(tr!(app, "dxf.tolerance"), tolerance, &app.session.doc.units, 8, 0.0001..=1.0, 0.001),
+                )
+                .target("dialog:dxf:tolerance"),
+            ],
+        ),
+    ]);
+    *dashed = edges == 1;
+    *zero_origin = zero == 1;
+    let projection = app.tr_label(if app.cam.fov > 0.0 { "Current perspective view" } else { "Current orthographic view (1:1 mm)" });
+    let mut fields = vec![Field::hint("projection", projection), Field::hint("tolerance_help", app.tr_label("dxf.tolerance_help"))];
     if !crate::viewport::section_planes(app).is_empty() {
-        crate::ui_kit::text(ui, tr!(app, "dxf.sectioned"), crate::ui_kit::Text::Note("sectioned"));
+        fields.push(Field::hint("sectioned", tr!(app, "dxf.sectioned")));
     }
+    host.show(fields);
 }
 
 pub fn run(app: &mut SolveApp, dashed: bool, tolerance: f64, zero_origin: bool) -> Result<(), String> {
@@ -112,7 +104,7 @@ pub(crate) fn progress_text(work: Option<(&str, usize, usize)>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_viewport::StandardView;
 
     #[test]

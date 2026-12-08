@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_doc::drawing::view::ViewPlace;
 use solidcraft_doc::drawing_view::ViewSettings;
 
@@ -35,6 +36,7 @@ fn schemas_and_the_key_check_agree() {
         "exploded",
         "hide",
         "hide_bodies",
+        "overlays",
         "pose",
         "position_mm",
         "reference_hides_model",
@@ -74,13 +76,14 @@ fn the_edit_contract_lists_a_saved_views_settings() {
         line_group: Some(Default::default()),
         exploded: Some(Default::default()),
         pose: Some(Default::default()),
+        overlays: Some(Vec::new().into()),
         configuration: Some(Default::default()),
     };
     let own = serde_json::to_value(all).unwrap_or_default();
     let named = |key: &String| if key == "occurrences" { "source".to_string() } else { key.clone() };
     let mut theirs: Vec<String> = own.as_object().map(|o| o.keys().map(named).collect()).unwrap_or_default();
-    // And the view's label (#13044), which isn't a setting a child follows.
-    theirs.extend(["axonometry", "label", "linked", "place", "reference_shown_percent", "view"].map(String::from));
+    // And the view's label, its turn and its axonometry (#13044), which aren't settings a child follows.
+    theirs.extend(["axonometry", "label", "linked", "place", "reference_shown_percent", "rotation", "view"].map(String::from));
     theirs.sort();
     let schema = input_schema_for::<ViewSet>();
     let mut ours: Vec<String> = schema.as_value()["properties"].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
@@ -174,7 +177,7 @@ fn strict_keeps_todays_errors() {
 fn exact_sheet_segments_do_not_broaden_projected_view_paths() {
     use crate::schema::drawing_scene::SheetPathSegResult;
     use crate::schema::output_schema_for;
-    use solidcore_record::{MAX_BEZIER_CTRL, Seg2, Vec2};
+    use cad_values::{MAX_BEZIER_CTRL, Seg2, Vec2};
     let projected = output_schema_for::<super::PathSegResult>();
     let sheet = output_schema_for::<SheetPathSegResult>();
     let accepts = |schema: &schemars::Schema, value: &Value| conforms(schema.as_value(), schema.as_value(), value);

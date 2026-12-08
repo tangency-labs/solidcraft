@@ -149,6 +149,8 @@ const AMBIGUOUS_KEYS: &[&str] = &["path", "paths", "source", "root"];
 /// File extensions that make a bare word a file name.
 const FILE_EXTENSIONS: &[&str] = &[
     "sc",
+    "scprt",
+    "scasm",
     "solidcraft",
     "json",
     "csv",
@@ -172,6 +174,7 @@ const FILE_EXTENSIONS: &[&str] = &[
     "py",
     "toml",
     "scdwg",
+    "scdwgt",
     "hdr",
     "exr",
     "tif",
@@ -220,6 +223,7 @@ fn reads_only(id: &str) -> bool {
                 | "plugin.check"
                 | "plugin.tools"
                 | "doc.info"
+                | "motion.load_case"
         )
 }
 
@@ -509,7 +513,7 @@ fn without_limits(params: &Value) -> Value {
 }
 
 /// Keys of a request (not of a command's params) that limit the folders it may use.
-const REQUEST_LIMITS: &[&str] = &["allow_paths", "design_folders"];
+const REQUEST_LIMITS: &[&str] = &["allow_paths", "design_folders", "allow_open_design"];
 
 /// What "Always allow" remembers for a request: the command it runs (`batch` for a batch).
 pub fn tool_key(method: &str, params: &Value) -> String {
@@ -902,6 +906,37 @@ mod tests {
         assert!(matches!(exec("solid.box", json!({"path": "PART.SC"})), Verdict::Ask(_)));
         // An edge or curve named like one is still geometry.
         assert_eq!(exec("solid.sweep", json!({"path": ["sc", "c.1"], "path_sketch": "S"})), Verdict::Run { change: true });
+    }
+
+    /// A part load case that writes its result to a file asks like any other file writer; one that
+    /// writes nothing runs without a question (#24244).
+    #[test]
+    fn a_load_case_with_an_output_path_asks() {
+        let case = |extra: serde_json::Value| {
+            let mut p = json!({"occurrence": "Arm", "simulation": {"duration": 1}});
+            if let (Some(map), Some(more)) = (p.as_object_mut(), extra.as_object()) {
+                map.extend(more.clone());
+            }
+            p
+        };
+        for path in ["case.json", "out/case.csv", "/tmp/case.csv"] {
+            let p = case(json!({"output_path": path}));
+            assert!(matches!(exec("motion.load_case", p.clone()), Verdict::Ask(_)), "{p}");
+        }
+        for extra in [json!({}), json!({"output_path": null})] {
+            let p = case(extra);
+            assert!(!matches!(exec("motion.load_case", p.clone()), Verdict::Ask(_)), "{p}");
+        }
+    }
+
+    /// A load case only reads (the design does not move, `.noundo()`): without an output path it is
+    /// no change to take back, and with one it still asks (#24244).
+    #[test]
+    fn a_load_case_is_not_a_change() {
+        let p = json!({"occurrence": "Arm", "simulation": {"duration": 1}});
+        assert_eq!(exec("motion.load_case", p.clone()), Verdict::Run { change: false });
+        let own = request_as("engine.execute", &json!({"command": "motion.load_case", "params": p}), 5, Reach::OwnFiles);
+        assert_eq!(own, Verdict::Run { change: false });
     }
 
     /// Every registered `file.*` and `doc.*` command asks, so a new one cannot slip through by

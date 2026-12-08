@@ -8,8 +8,8 @@ mod surface_import;
 use super::{ImageMethod, materials, setups};
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::{SolveApp, ui_kit};
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::doc::Document;
 use solidcraft_theme::Tokens;
 use std::{
@@ -441,7 +441,12 @@ pub(super) fn tile_sphere(entry: &Value) -> ui_kit::Sphere {
     ui_kit::Sphere { color, kind, opacity: Some(opacity as f32) }
 }
 fn user_count(entry: &Value) -> usize {
-    ["bodies", "faces", "components"].iter().filter_map(|key| entry[*key].as_array()).map(Vec::len).fold(0, usize::saturating_add)
+    crate::dialogs_appearance::IN_DESIGN_USERS.iter().filter_map(|key| entry[*key].as_array()).map(Vec::len).fold(0, usize::saturating_add)
+}
+/// Where a design look comes from (`assigned`, `material`, `imported`), as an `appearance.list`
+/// `in_design` entry gives it; empty for a library entry the design does not use.
+fn usage_sources(usage: &Value) -> Vec<String> {
+    usage["sources"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
 }
 fn usage_for<'a>(entry: &Value, used: &'a [Value]) -> Option<&'a Value> {
     let source = entry.get("resource").unwrap_or(entry);
@@ -1129,7 +1134,7 @@ fn browse_contents(app: &mut SolveApp, ui: &mut egui::Ui, stage_card: bool) {
             let p = preview_parameters(entry);
             let usage = usage_for(entry, &used).unwrap_or(entry);
             let users = user_count(usage);
-            let names: Vec<_> = ["bodies", "faces", "components"]
+            let names: Vec<_> = crate::dialogs_appearance::IN_DESIGN_USERS
                 .iter()
                 .filter_map(|key| usage[*key].as_array())
                 .flatten()
@@ -1137,7 +1142,10 @@ fn browse_contents(app: &mut SolveApp, ui: &mut egui::Ui, stage_card: bool) {
                 .filter_map(|user| user.as_str().or_else(|| user["body"].as_str()))
                 .collect();
             let scalar = |value: &Value| value.as_f64().map(|n| format!("{n:.2}")).unwrap_or_else(|| "—".into());
-            format!(
+            // Where the look comes from, as the Appearance dialog's In This Design shows it (#14856).
+            let sources = crate::dialogs_appearance::sources_text(app, &usage_sources(usage));
+            let sources = if sources.is_empty() { String::new() } else { format!("\n{sources}") };
+            let tip = format!(
                 "{}\n{}\n{}: {} · {}: {}\n{}: {} · {}: {}\n{}: {} {}\n{}",
                 entry["name"].as_str().unwrap_or(id),
                 entry["category"].as_str().or_else(|| entry["family"].as_str()).unwrap_or(tr!(app, "render.library_in_design")),
@@ -1160,7 +1168,8 @@ fn browse_contents(app: &mut SolveApp, ui: &mut egui::Ui, stage_card: bool) {
                         "native_appearance"
                     }))
                 )
-            )
+            );
+            format!("{tip}{sources}")
         })
         .collect();
     let identities: Vec<_> = entries.iter().map(|(_, id, _)| format!("render:library:{id}")).collect();
@@ -2009,7 +2018,7 @@ mod studio_browser_tests {
         h.app.run("select.set", json!({"items":[solidcraft_engine::Sel::Body{name:"Sample".into()}]})).unwrap();
         let camera = solidcraft_viewport::Camera {
             distance: 73.0,
-            target: solidcore_record::Vec3::new(10.0, 7.5, 5.0),
+            target: cad_values::Vec3::new(10.0, 7.5, 5.0),
             yaw: 0.3,
             pitch: -0.2,
             ..Default::default()
@@ -2267,8 +2276,7 @@ mod studio_browser_tests {
             let available = host.descriptor_for(Integrator::Raytrace).is_ok();
             h.app.session.set_render_job_host(Some(host.clone())).unwrap();
             h.app.run("solid.box", json!({"length":20,"width":15,"height":10,"body_name":"Sample"})).unwrap();
-            let saved_camera =
-                solidcraft_viewport::Camera { distance: 60.0, target: solidcore_record::Vec3::new(10.0, 7.5, 5.0), ..Default::default() };
+            let saved_camera = solidcraft_viewport::Camera { distance: 60.0, target: cad_values::Vec3::new(10.0, 7.5, 5.0), ..Default::default() };
             h.app.run("render.settings.set",json!({"name":"Studio","set":{"width":8,"height":8,"camera":saved_camera,"job":{"method":"cpu_raytrace","options":{"progressive":{"samples_per_pixel":2,"seed":47},"area_samples":4,"seed":731,"output":{"linear_exr":true}}}}})).unwrap();
             super::super::enter(&mut h.app, true).unwrap();
             h.app.render_workspace.view.live_paused = true;
@@ -2718,6 +2726,23 @@ mod studio_browser_tests {
         h.app.run("render.library.appearance.apply", json!({"id":"SURF-001","variant":"uniform_opaque","bodies":["Sample"]})).unwrap();
         let reply = h.app.run("appearance.list", json!({})).unwrap();
         assert_eq!(user_count(usage_for(&entry, reply["in_design"].as_array().unwrap()).unwrap()), 1);
+    }
+    #[test]
+    fn a_design_looks_tooltip_source_comes_from_its_in_design_entry() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Sample"})).unwrap();
+        h.app.run("appearance.assign", json!({"bodies":["Sample"],"appearance":"ABS - Red"})).unwrap();
+        let mut view = View { collection: 3, ..Default::default() };
+        refresh(&mut h.app, &mut view).unwrap();
+        let used = h.app.run("appearance.list", json!({})).unwrap()["in_design"].as_array().cloned().unwrap();
+        let usage = usage_for(&view.entries[0], &used).unwrap_or(&view.entries[0]);
+        assert_eq!(usage_sources(usage), ["assigned"]);
+        let both = usage_sources(&json!({"sources":["material","imported"]}));
+        let text = crate::dialogs_appearance::sources_text(&h.app, &both);
+        assert_eq!(text.split(", ").count(), 2, "{text}");
+        // A library entry the design does not use has no source, so its tooltip gets no source line.
+        assert!(usage_sources(&json!({"name":"ABS - Blue"})).is_empty());
+        assert_eq!(crate::dialogs_appearance::sources_text(&h.app, &[]), "");
     }
     #[test]
     fn preferences_round_trip_favorites_and_recent_without_saving_them_in_design() {

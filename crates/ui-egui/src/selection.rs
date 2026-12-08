@@ -2,8 +2,8 @@
 //! widget (a fixed size on screen), ray tests against planar quads, and window/crossing box
 //! selection. The pure parts are unit tested; the viewport uses them.
 
+use cad_values::Vec3;
 use egui::{Pos2, Rect};
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
 
@@ -11,6 +11,7 @@ use crate::viewport::Hit;
 
 pub(crate) use solidcraft_engine::pick_pieces::polyline_mid;
 pub(crate) use solidcraft_engine::selection_context::same_item;
+pub(crate) use solidcraft_viewport_egui::nearest_glyph;
 
 /// A set of picks by [`same_item`] identity: model edges and faces by body and index in a hash
 /// set, anything else in a list.
@@ -82,7 +83,7 @@ pub(crate) fn coincident_operands(selection: &[Sel]) -> Option<serde_json::Value
 }
 
 /// The current middle of a finite straight sketch edge.
-pub(crate) fn line_midpoint(sk: &solidcraft_engine::sketch::Sketch, line: usize) -> Option<solidcore_record::Vec2> {
+pub(crate) fn line_midpoint(sk: &solidcraft_engine::sketch::Sketch, line: usize) -> Option<cad_values::Vec2> {
     let curve = sk.curves.get(line)?;
     if curve.infinite {
         return None;
@@ -166,6 +167,15 @@ pub struct SelInput {
     pub(crate) chain_seeds: Vec<(Sel, Option<Vec<Sel>>)>,
     /// The items as the chains last wrote them: a difference is a pick or a removal to follow.
     pub(crate) chain_written: Vec<Sel>,
+    /// The input takes geometry from outside the sketch being edited, never that sketch's own
+    /// curves and points (Project and Intersect: the command refuses them, "a sketch cannot
+    /// project its own geometry"). A click on one falls through to what lies under it, such as
+    /// the body edge a face sketch's projected line covers (#25300).
+    pub other_sketches: bool,
+    /// The pick box shows because a control asked for it (Extrude's Extent Type for To Object):
+    /// that control draws it right under itself, not the pick list at the top of the dialog
+    /// ([`crate::dialogs::PickSlots`]).
+    pub follows_control: bool,
 }
 
 impl SelInput {
@@ -182,12 +192,27 @@ impl SelInput {
             chain: None,
             chain_seeds: Vec::new(),
             chain_written: Vec::new(),
+            other_sketches: false,
+            follows_control: false,
         }
+    }
+
+    /// This input drawn by the control that shows it (see [`SelInput::follows_control`]).
+    pub fn follows_control(mut self) -> SelInput {
+        self.follows_control = true;
+        self
     }
 
     /// This input with face picks as places (see [`SelInput::places`]).
     pub fn places(mut self) -> SelInput {
         self.places = true;
+        self
+    }
+
+    /// This input never takes the open sketch's own curves or points (see
+    /// [`SelInput::other_sketches`]).
+    pub fn other_sketches(mut self) -> SelInput {
+        self.other_sketches = true;
         self
     }
 
@@ -222,13 +247,21 @@ impl SelInput {
     /// exactly the joint-origin kinds: one that takes more besides them (Measure's items take
     /// sketch curves too) handles them itself.
     pub fn rejects(&self, sel: &Sel) -> bool {
-        self.accept == crate::dialogs_assembly::SNAPS && matches!(sel, Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. })
+        (self.accept == crate::dialogs_assembly::SNAPS && matches!(sel, Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }))
+            // A curve or point of the open sketch itself, as a pre-selection or a marquee has it.
+            || (self.other_sketches
+                && matches!(sel, Sel::SketchCurve { sketch: None, .. } | Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. }))
     }
 
     /// The selection a hit stands for, if this input accepts it. A curve of another sketch than
     /// the `active` one names its sketch: curve ids repeat from one sketch to the next (#3726).
     pub fn accepts(&self, h: &Hit, active: Option<u64>, planar: impl Fn(&str, usize) -> bool) -> Option<Sel> {
         let a = self.accept;
+        if self.other_sketches
+            && matches!(h, Hit::SketchCurve { sketch, .. } | Hit::SketchPoint { sketch, .. } | Hit::SketchMidpoint { sketch, .. } if Some(*sketch) == active)
+        {
+            return None;
+        }
         match h {
             Hit::Profile { sketch, index } if a & PROFILES != 0 => Some(Sel::Profile { sketch: *sketch, index: *index }),
             Hit::Edge { body, index, mid, .. } if a & EDGES != 0 => Some(Sel::Edge { body: body.clone(), index: *index, point: *mid }),
@@ -462,6 +495,11 @@ impl BoxSel {
             return pts.iter().all(|p| self.rect.contains(*p));
         }
         pts.iter().any(|p| self.rect.contains(*p)) || pts.windows(2).any(|w| segment_hits_rect(w[0], w[1], self.rect))
+    }
+
+    /// Does the marquee take the rectangular footprint of an on-screen selection target?
+    pub(crate) fn takes_rect(&self, rect: Rect) -> bool {
+        self.takes(&[rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom(), rect.left_top()])
     }
 
     /// Every point inside the closed lasso, and no segment crossing its outline (a concave lasso

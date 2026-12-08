@@ -5,9 +5,11 @@
 //! plane through the axis is its two lines, kept where the face is (T49, #18500).
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)] // test helpers
 use solidcore::geom::axial_section::{
-    axial_section, common_axis, holds_axis, AxialPiece, CommonAxis, Revolved,
+    axial_section, common_axis, holds_axis, points_round_axis, spread_about_axis, AxialPiece,
+    CommonAxis, Revolved,
 };
 use solidcore::geom::vector3d::Vec3;
+use solidcore::math::det;
 
 const TOL: f64 = 1e-5;
 
@@ -150,7 +152,7 @@ fn a_land_cut_through_the_axis_is_its_two_lines() {
         v(-1.0, -42.0, 0.0),
     ];
     let on_face = |p: Vec3| -> Result<bool, ()> {
-        let r = solidcore::math::det::hypot(p.y, p.z);
+        let r = det::hypot(p.y, p.z);
         Ok((40.0..=42.0).contains(&r) && (p.x + 1.0).abs() < 1e-9)
     };
     let pieces = axial_section(
@@ -205,4 +207,93 @@ fn a_plane_section_that_overflows_gives_none_and_keeps_the_axis_verdict() {
         panic!("no point reaches on_face")
     });
     assert_eq!(got.unwrap(), None);
+}
+
+/// `n` points evenly round a circle of radius `r` about the line through (1, 2, 3) along z, at
+/// height `z`, over the half turn from angle 0 when `half`.
+fn circle(n: usize, r: f64, z: f64, half: bool) -> Vec<Vec3> {
+    let turn = if half {
+        std::f64::consts::PI
+    } else {
+        2.0 * std::f64::consts::PI
+    };
+    let steps = if half { n - 1 } else { n };
+    (0..n)
+        .map(|i| {
+            let (sin, cos) = det::sin_cos(turn * i as f64 / steps as f64);
+            v(1.0 + r * cos, 2.0 + r * sin, z)
+        })
+        .collect()
+}
+
+/// Points on a circle about the axis lie at its radius; a full circle of `n` leaves a gap of
+/// one `n`th of a turn, a half circle half a turn; a normal along the axis leans 1, one square
+/// to it 0, one at 60 degrees to it a half (T49, #24786).
+#[test]
+fn points_about_an_axis_spread_in_closed_form() {
+    let (o, z) = (v(1.0, 2.0, 0.0), v(0.0, 0.0, 2.0));
+    let tau = 2.0 * std::f64::consts::PI;
+    let full = spread_about_axis(o, z, &circle(12, 3.0, 5.0, false), &[]).unwrap();
+    assert!(
+        (full.near - 3.0).abs() < 1e-12 && (full.far - 3.0).abs() < 1e-12,
+        "{full:?}"
+    );
+    assert!(
+        (full.gap - tau / 12.0).abs() < 1e-12 && full.lean == 0.0,
+        "{full:?}"
+    );
+    let half = spread_about_axis(o, z, &circle(7, 4.0, -1.0, true), &[]).unwrap();
+    assert!(
+        (half.gap - tau / 2.0).abs() < 1e-12 && (half.far - 4.0).abs() < 1e-12,
+        "{half:?}"
+    );
+    // A point on the axis counts toward the distances only.
+    let mut on = circle(12, 3.0, 0.0, false);
+    on.push(v(1.0, 2.0, 7.0));
+    let with = spread_about_axis(o, z, &on, &[]).unwrap();
+    assert!(
+        with.near == 0.0 && (with.far - 3.0).abs() < 1e-12,
+        "{with:?}"
+    );
+    assert!((with.gap - tau / 12.0).abs() < 1e-12, "{with:?}");
+    let s = spread_about_axis(o, z, &[v(4.0, 2.0, 0.0)], &[v(0.0, 0.0, -5.0)]).unwrap();
+    assert!(s.gap == tau && (s.lean - 1.0).abs() < 1e-12, "{s:?}");
+    let square = spread_about_axis(o, z, &[v(4.0, 2.0, 0.0)], &[v(1.0, 1.0, 0.0)]).unwrap();
+    assert!(square.lean.abs() < 1e-12, "{square:?}");
+    let sixty = spread_about_axis(o, z, &[v(4.0, 2.0, 0.0)], &[v(3f64.sqrt(), 0.0, 1.0)]).unwrap();
+    assert!((sixty.lean - 0.5).abs() < 1e-12, "{sixty:?}");
+}
+
+/// No points, a direction of no length or a number that is not finite give none.
+#[test]
+fn points_about_no_axis_have_no_spread() {
+    let p = [v(1.0, 0.0, 0.0)];
+    assert!(spread_about_axis(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), &[], &[]).is_none());
+    assert!(spread_about_axis(v(0.0, 0.0, 0.0), v(0.0, 0.0, 0.0), &p, &[]).is_none());
+    assert!(spread_about_axis(v(f64::NAN, 0.0, 0.0), v(0.0, 0.0, 1.0), &p, &[]).is_none());
+    assert!(spread_about_axis(
+        v(0.0, 0.0, 0.0),
+        v(0.0, 0.0, 1.0),
+        &[v(f64::NAN, 0.0, 0.0)],
+        &[]
+    )
+    .is_none());
+    assert!(points_round_axis(v(0.0, 0.0, 0.0), v(0.0, 0.0, 0.0), 1.0, 2.0, 4).is_none());
+}
+
+/// Probe points lie at the radius from the axis, at the level along it, a quarter turn apart.
+#[test]
+fn points_round_an_axis_lie_at_its_radius_and_level() {
+    let (o, z) = (v(1.0, 2.0, 3.0), v(0.0, 0.0, 4.0));
+    let pts = points_round_axis(o, z, 2.5, 6.0, 4).unwrap();
+    assert_eq!(pts.len(), 4);
+    for p in &pts {
+        assert!((p.z - 5.5).abs() < 1e-12, "{p:?}");
+        assert!(
+            (((p.x - 1.0) * (p.x - 1.0) + (p.y - 2.0) * (p.y - 2.0)).sqrt() - 6.0).abs() < 1e-12,
+            "{p:?}"
+        );
+    }
+    let s = spread_about_axis(o, z, &pts, &[]).unwrap();
+    assert!((s.gap - std::f64::consts::FRAC_PI_2).abs() < 1e-12, "{s:?}");
 }

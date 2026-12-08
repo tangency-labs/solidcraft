@@ -4,8 +4,8 @@
 //! Cancel leaves the design and its undo history as they were. Scripts are not affected.
 use std::sync::Arc;
 
+use cad_values::Vec3;
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::FeatureKind;
 use solidcraft_engine::geom::PlaneGeom as _;
