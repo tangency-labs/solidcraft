@@ -1963,6 +1963,7 @@ impl Sketch {
         } else {
             false
         };
+        let mut ambiguous = false;
         if let Some(cur) = &cur
             && points.len() == lay.pts.len()
             && cur.len() == lay.curves.len()
@@ -1980,7 +1981,7 @@ impl Sketch {
                 && !flat(cur, &old)
                 && !flat(&lay.curves, &lay.pts);
             let loop_roles = loop_roles_required.then(|| loops::roles(cur, &old, &lay.curves, &lay.pts, in_name_order && one_for_one)).flatten();
-            let ambiguous = loop_roles_required && loop_roles.is_none();
+            ambiguous = loop_roles_required && loop_roles.is_none();
             if ambiguous && !picked {
                 self.set_link_lost(id, true);
                 return Err(SketchError::Invalid(
@@ -2231,7 +2232,15 @@ impl Sketch {
         // open is still made again, #20280), whatever their names say.
         let by_place: Vec<(usize, usize)> = geometric.iter().flat_map(|map| map.iter().copied().enumerate()).collect();
         let identities = if geometric.is_some() { by_place.as_slice() } else { identities };
-        self.rebuild_link(id, &lay, &points, &curves, cur.as_deref(), if one_for_one { identities } else { &[] })?;
+        // A picked face can have a hole where the old one had its outer side: outer sides only
+        // become outer sides. Where the loops of a boundary taken only because it was picked can't
+        // be told apart, nothing is matched, and the constraints on it are reported.
+        let depths = cur.as_ref().filter(|_| picked && self.link(id).is_some_and(closed_boundary)).and_then(|cur| {
+            let old: Vec<Vec2> = points.iter().map(|i| self.point(*i)).collect::<Option<_>>()?;
+            loops::depths(cur, &old).zip(loops::depths(&lay.curves, &lay.pts))
+        });
+        let cur = cur.as_deref().filter(|_| depths.is_some() || !(ambiguous || unmatched));
+        self.rebuild_link(id, &lay, &points, &curves, cur, if one_for_one { identities } else { &[] }, depths.as_ref())?;
         // What the rebuild could not move to a matching new entity went: those constraints are
         // reported, so the sketch's warning can name them.
         let kept: std::collections::BTreeSet<&str> = self.constraints.iter().map(|c| c.id.as_str()).collect();

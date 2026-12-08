@@ -471,6 +471,35 @@ fn a_face_is_repaired_onto_one_whose_hole_has_other_proportions() {
     assert!((hole_radius(&evaluated(&s), &link).unwrap() - 12.0).abs() < 1e-6, "it follows the new face");
 }
 
+/// Two square frames, the second one's hole exactly as large as the first one's outline and at the
+/// same place: a dimension to the outer left side goes to the new outer left side, not to the side
+/// of the hole that lies where the old outer side was. A constraint on the hole is reported.
+#[test]
+fn a_face_repaired_onto_a_larger_frame_keeps_its_outer_sides_outside() {
+    let mut s = Session::default();
+    let frame = |s: &mut Session, name: &str, outer: f64, hole: f64, height: f64| {
+        run(s, "solid.box", json!({"length":2.0*outer,"width":2.0*outer,"height":height,"corner":[-outer,-outer,0],"body_name":name}));
+        run(s, "solid.box", json!({"length":2.0*hole,"width":2.0*hole,"height":height,"corner":[-hole,-hole,0],"operation":"cut","targets":[name]}));
+    };
+    frame(&mut s, "Small", 10.0, 2.0, 10.0);
+    frame(&mut s, "Large", 20.0, 10.0, 20.0);
+    let sketch = run(&mut s, "sketch.create", json!({"plane":"XY"}))["sketch"].as_u64().unwrap();
+    let r = run(&mut s, "sketch.project", json!({"refs":[{"face":[5,5,10],"body":"Small"}]}));
+    let link = r["links"][0]["link"].as_str().unwrap().to_string();
+    let left = on_x(&link_lines(&s, sketch, &link, true), -10.0).unwrap();
+    let circle = run(&mut s, "sketch.circle.center", json!({"center":[-6,5],"radius":1}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.dimension", json!({"entities":[format!("{circle}.center"),left],"value":4}));
+    // A line held parallel to the hole's left side, which is too far from where it was to be matched.
+    let hole = on_x(&link_lines(&s, sketch, &link, true), -2.0).unwrap();
+    let own = run(&mut s, "sketch.line", json!({"points":[[-30,0],[-30,5]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.parallel", json!({"a":own,"b":hole}));
+    let r = run(&mut s, "sketch.repair_link", json!({"link":link,"ref":{"face":[15,15,20],"body":"Large"}}));
+    assert_eq!(r["dropped_constraints"].as_array().unwrap().len(), 1, "only the one on the hole: {r}");
+    let lines = link_lines(&s, sketch, &link, true);
+    assert_eq!(on_x(&lines, -20.0), Some(left.clone()), "the outer left side is still the outer left side");
+    assert_ne!(on_x(&lines, -10.0), Some(left), "and not the hole's");
+}
+
 #[test]
 fn update_with_files_reports_an_unavailable_design_and_keeps_geometry() {
     let dir = std::env::temp_dir().join(format!("solidcraft-placed-link-{}", std::process::id()));
