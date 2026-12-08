@@ -1827,9 +1827,9 @@ fn conic_lies_on_its_chord(sk: &Sketch, ci: usize, tol: f64) -> bool {
         return false;
     }
     let (Some(a), Some(apex), Some(b)) = (sk.point(a), sk.point(apex), sk.point(b)) else { return false };
-    let along = b - a;
-    let len = along.length();
-    len > MERGE_TOL && (apex - a).cross(along).abs() <= tol * len
+    // The same sideways distance a line already uses. The chord is long enough to be a line,
+    // and the apex sits within `tol` of it.
+    a.dist(b) > MERGE_TOL && side_of(&Shape::Line { a, b }, apex).abs() <= tol
 }
 
 fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
