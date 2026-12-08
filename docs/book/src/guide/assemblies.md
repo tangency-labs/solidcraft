@@ -1114,7 +1114,7 @@ you tick, each with how many it matches, or with nothing typed lists everything 
 **All kinds** clears them. **Select all** selects what was found, and **Hide others** hides every
 body it didn't find; the line under the field then says how many it hid, with **Undo**. Esc, **×**
 or the magnifier in the box ends the search and closes the box. Scripts and agents
-search the same way with `browser.find`.
+search the same way with `browser.find`; each match names the browser groups holding it in `groups`.
 
 ## Secondary joint alignment
 

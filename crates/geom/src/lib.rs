@@ -84,6 +84,7 @@ pub use blend::hermite_bezier;
 pub use bvh::Bvh;
 pub use bvh::MeshIndex;
 pub use bvh::MeshIndexWire;
+pub use bvh::NearestBoxes;
 pub use bvh::PointCloudIndex;
 pub use grid::Grid;
 pub use mesh::Aabb3;

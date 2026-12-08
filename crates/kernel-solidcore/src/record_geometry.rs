@@ -1,7 +1,7 @@
 //! solidcore's evaluation of the record ([`ExactCurve`], [`ExactSurface`]) behind kernel-api's
 //! read-only eval traits ([`solidcraft_kernel_api::eval`]).
 use solidcore_ops::eval_curve::ExactCurve;
-use solidcore_ops::eval_surface::{ExactSurface, MAX_PARTIAL_ORDER};
+use solidcore_ops::eval_surface::{Domain, ExactSurface, MAX_PARTIAL_ORDER};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Curve, Surface};
 use solidcraft_kernel_api::eval::{self as api, EvalRefused};
@@ -24,6 +24,11 @@ pub struct RecordSurface(pub ExactSurface);
 pub struct SurfaceRef<'a>(pub &'a ExactSurface);
 
 const _: () = assert!(api::MAX_PARTIAL_ORDER == MAX_PARTIAL_ORDER);
+
+fn param_domain(d: Domain) -> api::ParamDomain {
+    let Domain { range, period } = d;
+    api::ParamDomain { range, period }
+}
 
 impl api::RecordEval for RecordGeometry {
     type Curve = RecordCurve;
@@ -55,6 +60,12 @@ impl api::SurfaceEval for RecordSurface {
     fn partials(&self, u: f64, v: f64) -> Option<api::Partials> {
         self.0.partials(u, v)
     }
+    fn domain(&self) -> api::ParamDomain {
+        param_domain(self.0.domain())
+    }
+    fn project(&self, p: Vec3, near: Option<[f64; 2]>, accept: f64) -> Option<[f64; 2]> {
+        self.0.project(p, near, accept)
+    }
 }
 
 impl api::SurfaceEval for SurfaceRef<'_> {
@@ -66,5 +77,11 @@ impl api::SurfaceEval for SurfaceRef<'_> {
     }
     fn partials(&self, u: f64, v: f64) -> Option<api::Partials> {
         self.0.partials(u, v)
+    }
+    fn domain(&self) -> api::ParamDomain {
+        param_domain(self.0.domain())
+    }
+    fn project(&self, p: Vec3, near: Option<[f64; 2]>, accept: f64) -> Option<[f64; 2]> {
+        self.0.project(p, near, accept)
     }
 }

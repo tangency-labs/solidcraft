@@ -8,6 +8,7 @@
 
 use cad_values::{Seg2, Vec3};
 use serde::Serialize;
+use solidcore_record::brep::Curve;
 
 /// How exactly a drawn curve stands for its source: the record's.
 pub use solidcore_record::CurveAccuracy;
@@ -249,4 +250,8 @@ pub struct Silhouette {
     /// Points along it, from its start to its end: on the curve itself where `accuracy` is
     /// analytic, on its sampled approximation (within `accuracy`) otherwise.
     pub points: Vec<[f64; 2]>,
+    /// The silhouette as the exact curve it is, where it is a spline (a revolution's profile
+    /// turned onto its outline, seen square to the axis): in space, placed, with the
+    /// parameters of its ends and the ends themselves. `None` otherwise.
+    pub exact: Option<(Curve, [f64; 2], [Vec3; 2])>,
 }
