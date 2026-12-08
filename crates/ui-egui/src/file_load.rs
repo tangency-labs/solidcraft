@@ -996,9 +996,13 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> Option<Result<(), String
         solidcraft_engine::io::vfs::check(&request.path).map_err(|e| e.to_string())?;
         // Let the command validate import-specific options, even for an existing tab. The
         // caller's own `verify` is such an option; the Verify preference's automatic one and a
-        // boolean `read_only` flag do not block showing a design already open in a tab.
+        // control-channel `doc.open`'s boolean `read_only` flag do not block showing a design
+        // already open in a tab (while desktop `open_path_async_with_options` with `read_only`
+        // still opens read-only as requested).
         let only_reuse_safe = request.options.iter().all(|(key, value)| {
-            value.is_null() || (key == "verify" && request.auto_verify && value.as_bool() == Some(true)) || (key == "read_only" && value.is_boolean())
+            value.is_null()
+                || (key == "verify" && request.auto_verify && value.as_bool() == Some(true))
+                || (request.reply.is_some() && key == "read_only" && value.is_boolean())
         });
         if !only_reuse_safe {
             return Ok(None);
