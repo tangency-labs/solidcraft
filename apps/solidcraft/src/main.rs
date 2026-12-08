@@ -1818,6 +1818,10 @@ fn cli_exit(code: std::process::ExitCode) -> ! {
 }
 
 fn main() -> eframe::Result {
+    // The commit and build date, stamped in the CLI crate (its build_stamp.rs), not in the library
+    // crates, so a new commit rebuilds only the programs.
+    solidcraft_engine::io::set_source_commit(solidcraft_cli::COMMIT);
+    solidcraft_ui_egui::help::set_build(solidcraft_cli::SHORT_COMMIT, solidcraft_cli::BUILD_DATE);
     // `solidcraft --gpu-probe <api>`: the graphics start-up test's child (`gpu_probe`). It runs
     // before anything else: no window, no crash handler, nothing written.
     if std::env::args_os().nth(1).is_some_and(|a| a == gpu_probe::ARG) {
@@ -2023,7 +2027,7 @@ fn main() -> eframe::Result {
             log::warn!("policy: LogFolder {} can't be written; the log stays in the data folder", folder.display());
         }
     }
-    log::info!("SolidCraft {} ({}) started", solidcraft_ui_egui::help::VERSION, solidcraft_ui_egui::help::COMMIT);
+    log::info!("SolidCraft {} ({}) started", solidcraft_ui_egui::help::VERSION, solidcraft_ui_egui::help::commit());
     // `--max-file-size 2GB`: the largest files this run reads, over Preferences, never saved (#4086).
     if let Some(value) = max_file_size {
         let applied = startup::max_file_size(value.as_deref()).and_then(|bytes| solidcraft_engine::io::limits::set_override(Some(bytes)));
@@ -2091,7 +2095,7 @@ fn main() -> eframe::Result {
     // graphics driver again (#24655).
     let tracked = control_port.is_none();
     let previous_failed = failed_starts > 0 || after_driver_loss;
-    let safe_build = format!("{} {}|{}", solidcraft_ui_egui::help::VERSION, solidcraft_ui_egui::help::COMMIT, gpu_probe::drivers_fingerprint());
+    let safe_build = format!("{} {}|{}", solidcraft_ui_egui::help::VERSION, solidcraft_ui_egui::help::commit(), gpu_probe::drivers_fingerprint());
     let safe_graphics = match backend_path_for_safe.as_ref() {
         Some(path) => match startup::update_safe_graphics(path, |record| {
             if let Some((failures, sticky)) = record.for_build(&safe_build) {
@@ -2149,7 +2153,7 @@ fn main() -> eframe::Result {
     let probe = if cpu_renderer {
         gpu_probe::Choice::default()
     } else {
-        let build = format!("{} {}", solidcraft_ui_egui::help::VERSION, solidcraft_ui_egui::help::COMMIT);
+        let build = format!("{} {}", solidcraft_ui_egui::help::VERSION, solidcraft_ui_egui::help::commit());
         let adapter = graphics().and_then(|v| v.get("adapter").and_then(serde_json::Value::as_str).map(str::to_string));
         let choice = gpu_probe::run_for_launch(settings.as_deref(), backend_launch.backend.as_deref(), adapter.as_deref(), &build, previous_failed);
         mark("graphics start-up test");
@@ -2243,8 +2247,8 @@ fn main() -> eframe::Result {
         .map(|dir| {
             let build = solidcraft_engine::crash::Build {
                 version: solidcraft_ui_egui::help::VERSION,
-                commit: solidcraft_ui_egui::help::COMMIT,
-                built: solidcraft_ui_egui::help::BUILD_DATE,
+                commit: solidcraft_ui_egui::help::commit(),
+                built: solidcraft_ui_egui::help::build_date(),
             };
             solidcraft_engine::crash::install(dir, build)
         })

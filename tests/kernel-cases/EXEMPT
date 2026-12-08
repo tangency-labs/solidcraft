@@ -11,6 +11,7 @@
 
 annotation.begin                  model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.cancel                 model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.check                  model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.choices                model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.datum.add              model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.datum.delete           model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
@@ -44,6 +45,9 @@ assembly.constraint.create        assembly placement: tested in joints_relations
 assembly.constraint.edit          assembly placement: tested in joints_relations_tests.rs
 assembly.propagate                updates linked designs on disk, no geometry of its own: crates/engine/src/cmd/where_used_tests.rs
 assembly.stability                 read-only statics over the mass properties; closed-form chassis, payload and study cases in crates/engine/src/cmd/assembly_stability_tests.rs
+bend_note.delete                  bend notes: no geometry, tested in crates/engine/src/cmd/sheet_tests.rs
+bend_note.list                    bend notes: no geometry, tested in crates/engine/src/cmd/sheet_tests.rs
+bend_note.place                   bend notes: no geometry, tested in crates/engine/src/cmd/sheet_tests.rs
 body.collision                    URDF collision shape: no geometry built (crates/engine/src/cmd/urdf_tests.rs)
 body.edge_lines                   display only: which bodies draw their edge lines (crates/engine/src/cmd/component_properties_tests.rs)
 body.print_faces                  reports which bodies have a print face; crates/engine/src/cmd/print_face.rs tests
@@ -363,6 +367,15 @@ layout.workspace.select           application panel layout; no geometry (engine/
 library.apply                     material and appearance libraries
 library.export                    material and appearance libraries
 library.inspect                   material and appearance libraries
+markup.add                        review markups: crates/engine/src/cmd/markups_tests.rs
+markup.delete                     review markups: crates/engine/src/cmd/markups_tests.rs
+markup.edit                       review markups: crates/engine/src/cmd/markups_tests.rs
+markup.image                      review markups: crates/engine/src/cmd/markups_tests.rs
+markup.list                       review markups: crates/engine/src/cmd/markups_tests.rs
+markup.reject                     review markups: crates/engine/src/cmd/markups_tests.rs
+markup.reopen                     review markups: crates/engine/src/cmd/markups_tests.rs
+markup.reply                      review markups: crates/engine/src/cmd/markups_tests.rs
+markup.resolve                    review markups: crates/engine/src/cmd/markups_tests.rs
 material.delete                   materials and their properties
 material.edit                     materials and their properties
 material.inspect                  materials and their properties
@@ -549,6 +562,7 @@ settings.profile.rename           settings profiles: preferences saved, applied 
 settings.profile.save             settings profiles: preferences saved, applied and shared
 shaft_spline.insert               crates/engine/src/cmd/shaft_spline_tests.rs (volumes and faces against hand-derived values) and the tooth outline tests in crates/feature-shaft-spline/src/tests.rs
 sheet.bead                        formed beads pressed into a panel: crates/engine/src/cmd/sheet_surface_bead_tests.rs and crates/feature-sheet-metal/src/flat/bead_tests.rs
+sheet.bend_notes.add              bend notes: no geometry, tested in crates/engine/src/cmd/sheet_tests.rs
 sheet.convert                     every face a panel: crates/engine/src/cmd/sheet_surface_convert_tests.rs and sheet_convert_tests.rs (thin solids are sheet.recognize, which the convert-named cases here run)
 sheet.corner_join                 named flange sources, overlap modes and atomic refusal: crates/doc/src/sheet_surface_features.rs
 sheet.hardware                    a hole in a sheet's flat, no kernel operation of its own: crates/engine/src/cmd/sheet_surface_cut_tests.rs and crates/ui-egui/src/dialogs_sheet_tests.rs
@@ -796,6 +810,7 @@ view.render_live                  live-image pause state only: crates/ui-egui/sr
 view.render_select                the view: camera, layout, display
 view.render_stage                 the view: camera, layout, display
 view.reset_home                   the view: crates/engine/src/cmd/browser.rs and crates/ui-egui/src/view_gizmo.rs
+view.review                       the view: crates/ui-egui/src/review_pins_tests.rs
 view.ribbon_tabs_only             the view: camera, layout, display
 view.right                        the view: camera, layout, display
 view.save                         the view: camera, layout, display
@@ -816,6 +831,7 @@ view.zoom_mode                    the view: camera only: crates/ui-egui/src/nav_
 weld.create                       a weld graphic record, no geometry: crates/engine/src/tests.rs and crates/ui-egui/src/dialogs_weld_tests.rs
 weld.delete                       removes a weld graphic record: crates/engine/src/tests.rs
 weld.size_up_to                   a fillet's size up to a picked edge, face or vertex, measured on the parts: crates/doc/src/weld_build_tests.rs and crates/engine/src/schema/weld.rs
+weld.status                       reads where each weld stands with its parts, nothing saved: crates/doc/src/weld_follow_tests.rs and crates/engine/src/schema/weld.rs
 weld.symbol.place                 moves a weld symbol's 3D place, no geometry: crates/engine/src/schema/weld.rs::tests::weld_symbol_place
 window.options.use_as_default     copies pop-out presentation settings to preferences; no geometry
 

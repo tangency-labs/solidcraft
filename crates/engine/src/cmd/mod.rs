@@ -21,12 +21,15 @@ macro_rules! planned {
 }
 
 pub(crate) mod annotation;
+pub(crate) mod annotation_check;
 pub(crate) mod annotation_mode;
 pub mod assembly_stability;
+mod bend_notes;
 mod board_import;
 mod board_layers;
 mod bom;
 pub(crate) mod browser;
+pub use browser::camera_of as named_view_camera;
 mod cam;
 #[cfg(test)]
 mod cam_tests;
@@ -184,7 +187,7 @@ pub use file::staged_step_body_index;
 pub(crate) use file::up_form;
 pub(crate) use file::usable_path;
 pub use file::use_import_cache_dir;
-pub use file::use_step_import_store;
+pub use file::{use_step_import_store, wait_for_kept_designs};
 pub use frame::member_section_view;
 pub use frame_end_plate::{MemberEndFace, end_plate_refusal, end_plate_refusals, member_end_faces};
 pub use gears::gear_diameters;
@@ -219,7 +222,7 @@ pub use sketch_construction::construction_line_takes_length;
 pub use sketch_construction::construction_segment;
 pub use sketch_create::tangent_arc_preview;
 pub use sketch_create::tangent_arc_starts_at;
-pub use sketch_extend_freeform::extend_spline_preview;
+pub use sketch_extend_freeform::{extend_conic_preview, extend_spline_preview};
 pub(crate) use sketch_group::close_unedited;
 pub use sketch_import::drawing_import_command;
 pub use sketch_modify::TrimHover;
@@ -265,6 +268,7 @@ pub(crate) mod joints;
 mod libraries;
 mod limit_warnings;
 mod machinability;
+mod markups;
 pub mod mass_properties;
 mod material_properties;
 mod materials;
@@ -278,7 +282,7 @@ pub(crate) mod motion;
 mod motion_simulate;
 mod named_selection;
 mod notes;
-mod open_saved_model;
+pub(crate) mod open_saved_model;
 mod parts;
 mod plugin;
 #[cfg(test)]
@@ -848,8 +852,11 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(browser::COMMANDS.iter());
     v.extend(remove_history::COMMANDS.iter());
     v.extend(notes::COMMANDS.iter());
+    v.extend(bend_notes::COMMANDS.iter());
     v.extend(annotation::COMMANDS.iter());
+    v.extend(annotation_check::COMMANDS.iter());
     v.extend(annotation_mode::COMMANDS.iter());
+    v.extend(markups::COMMANDS.iter());
     v.extend(delete::COMMANDS.iter());
     v.extend(edit::COMMANDS.iter());
     v.extend(selection::COMMANDS.iter());
