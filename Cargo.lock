@@ -6661,6 +6661,7 @@ dependencies = [
 name = "solidcraft-feature-shaft-spline"
 version = "0.58.1"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "serde",
  "serde_json",
