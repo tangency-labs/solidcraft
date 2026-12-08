@@ -240,6 +240,14 @@ Every failure says where the time or the calls went, what it means and what to d
 numbers go to `perf.json` beside `results.json`. Nightly, the verdict goes to the shard's job summary
 and the issue.
 
+**Red means failed, yellow means shown** (#28168). When a check does not block, because CI compared
+with an older main run (`KERNEL_PERF_GATE=older`: a difference may come from main) or the run only
+reports (`warn`, as the nightly does), the report opens with why, a case is marked "shown (not
+blocking)" instead of FAIL, and its annotation is a yellow warning titled "(not blocking)" that says
+why first. A red error annotation always means the check failed. Every finding ends with the
+command that checks its case on your machine before you push again (`cargo xtask perf --area
+<area>`, or `--ladder`).
+
 The thresholds are far outside the noise. The gate on one build against itself, on a quiet
 machine, saw the ladder's cases of 0.25 s or more differ by at most 1.07× (median 1.006×), and
 by at most 1.45× on a machine busy with other work (170 cases, #26304). A slow machine only adds
