@@ -35,11 +35,11 @@ const IO_TIMEOUT: Duration = Duration::from_secs(30);
 const REFUSAL_WAIT: Duration = Duration::from_millis(250);
 const DEFAULT_MAX_UPLOAD: u64 = 256 << 20;
 
-pub const USAGE: &str = "  solidcraft-cli serve --dir FOLDER|DESIGN.sc [--listen 127.0.0.1:8787] [--web DIR] [--token-file FILE | --no-token] [--max-sessions 4] [--session-idle 30]\n                      [--max-upload 256MB] [--allow-origin ORIGIN]... [--allow-plugins] [--param-check off|warn|strict] [--compact]\n      (the server edition, docs/server-edition.md: MCP over HTTP at /mcp, the folder at /api/v1/ and, with --web,\n       the browser app; --dir is any folder (a git checkout too; saves go in place) or a design to open in it; the\n       token comes from SOLIDCRAFT_SERVE_TOKEN or --token-file, at least 32 characters, sent as `Authorization: Bearer\n       TOKEN`; --no-token only on 127.0.0.1; plain HTTP, so use a TLS reverse proxy or `tailscale serve` off this computer)\n";
+pub const USAGE: &str = "  solidcraft-cli serve --dir FOLDER|DESIGN.sc [--listen 127.0.0.1:8787] [--web DIR] [--token-file FILE | --no-token] [--max-sessions 4] [--session-idle 30]\n                      [--max-upload 256MB] [--allow-origin ORIGIN]... [--allow-plugins] [--param-check off|warn|strict] [--compact] [--all-tools]\n      (the server edition, docs/server-edition.md: MCP over HTTP at /mcp, the folder at /api/v1/ and, with --web,\n       the browser app; --dir is any folder (a git checkout too; saves go in place) or a design to open in it; the\n       token comes from SOLIDCRAFT_SERVE_TOKEN or --token-file, at least 32 characters, sent as `Authorization: Bearer\n       TOKEN`; --no-token only on 127.0.0.1; plain HTTP, so use a TLS reverse proxy or `tailscale serve` off this computer)\n";
 
 const OPTIONS: &[&str] =
     &["--dir", "--data", "--listen", "--web", "--token-file", "--max-sessions", "--session-idle", "--max-upload", "--allow-origin", "--param-check"];
-const SWITCHES: &[&str] = &["--allow-plugins", "--compact", "--no-token"];
+const SWITCHES: &[&str] = &["--all-tools", "--allow-plugins", "--compact", "--no-token"];
 
 struct Config {
     /// `None`: `--no-token`, on loopback only.
@@ -160,7 +160,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         );
     }
     // Tests and scripts read this line for the port (`--listen 127.0.0.1:0`).
-    eprintln!(
+    solidcraft_engine::note!(
         "solidcraft serve: listening on http://{local} (folder {}{}{}{}{})",
         config.store.root().display(),
         config.open.as_deref().map(|n| format!(", opening {n}")).unwrap_or_default(),

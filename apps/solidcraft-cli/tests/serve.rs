@@ -271,7 +271,8 @@ fn an_mcp_tool_call_over_http_saves_into_the_data_folder() {
     let session = initialize(&s.addr);
     let tools = mcp(&s.addr, Some(&session), &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).json();
     let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
-    assert!(names.contains(&"execute") && names.contains(&"save"), "{names:?}");
+    // The core tools (docs/mcp.md); `execute`, `save` and the rest still answer when called.
+    assert!(names.contains(&"find_commands") && names.contains(&"call_command"), "{names:?}");
 
     let made = tool(
         &s.addr,

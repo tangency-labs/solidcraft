@@ -107,7 +107,7 @@ Docker is the second way to run it, for a long-running service with a volume ("D
 ```text
 solidcraft-cli serve --dir FOLDER|DESIGN.sc [--listen ADDR:PORT] [--web DIR] [--token-file FILE | --no-token]
                      [--max-sessions N] [--session-idle MINUTES] [--max-upload SIZE]
-                     [--allow-origin ORIGIN]... [--allow-plugins] [--param-check off|warn|strict] [--compact]
+                     [--allow-origin ORIGIN]... [--allow-plugins] [--param-check off|warn|strict] [--compact] [--all-tools]
 ```
 
 | Option | Default | What it does |
@@ -121,9 +121,9 @@ solidcraft-cli serve --dir FOLDER|DESIGN.sc [--listen ADDR:PORT] [--web DIR] [--
 | `--max-sessions N` | 4 | MCP sessions at once. Each has its own design in memory. |
 | `--session-idle MINUTES` | 30 | An MCP session with no request for this long ends, and its unsaved design with it. |
 | `--max-upload SIZE` | 256MB | The largest file the HTTP API takes in one request. |
-| `--allow-origin ORIGIN` | none | Another origin allowed to call the API from a browser (see the threat model). |
+| `--allow-origin ORIGIN` | none | Another origin allowed to call the API from a browser (see the threat model). Behind a reverse proxy that rewrites `Host`, give each public origin here, such as `--allow-origin https://cad.example.com`; a proxy that passes `Host` on needs none. |
 | `--allow-plugins` | off | Let MCP sessions list, install and run plugins (see "MCP over HTTP"). |
-| `--param-check`, `--compact` | as `mcp` | The same as for `solidcraft-cli mcp` (docs/mcp.md). |
+| `--param-check`, `--compact`, `--all-tools` | as `mcp` | The same as for `solidcraft-cli mcp` (docs/mcp.md). |
 
 The server runs in the folder (it is the working folder), so an agent can say `open case.sc` as
 well as the full path.
