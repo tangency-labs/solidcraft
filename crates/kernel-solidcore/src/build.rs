@@ -172,13 +172,8 @@ fn whole_side_pieces(pieces: &NumberedRegion, one_curve: &dyn Fn(&Seg2, &Seg2) -
     swept
 }
 
-/// `t` carries on from `s` in the same straight line: the turn at their meeting point is within
-/// rounding of none, measured against both lengths.
-pub fn continues_straight(s: &Seg2, t: &Seg2) -> bool {
-    let (u, v) = (s.end() - s.start(), t.end() - t.start());
-    let (lu, lv) = (u.len(), v.len());
-    lu > 0.0 && lv > 0.0 && s.end().dist(t.start()) <= 1e-9 * (lu + lv) && u.dot(v) > 0.0 && u.cross(v).abs() <= 1e-9 * lu * lv
-}
+/// `t` carries on from `s` in the same straight line (solidcraft-math's, under its old path).
+pub use solidcraft_math::numbered::continues_straight;
 
 /// Choose the per-profile axis sign whose positive rotation follows the sketch normal.
 pub fn canonical_revolve_axis(plane: &Plane, region: &Region2, axis_origin: Vec2, axis_dir: Vec2) -> Result<Vec3> {

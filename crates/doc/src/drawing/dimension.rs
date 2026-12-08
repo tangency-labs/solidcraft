@@ -2318,7 +2318,7 @@ fn axis_refusal(why: solidcraft_kernel::affine::AxisRefusal) -> DocError {
 
 /// The faces of `b` that `name` finds: the ones with that name, else the pieces of it; and whether
 /// it found one face by exact history.
-fn faces_named(b: &ModelBody, name: &str) -> (Vec<usize>, bool) {
+pub(crate) fn faces_named(b: &ModelBody, name: &str) -> (Vec<usize>, bool) {
     let named: Vec<usize> = (0..b.body.face_count()).filter(|f| face_has_name(b, *f, name)).collect();
     match named.as_slice() {
         [f] => {

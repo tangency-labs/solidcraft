@@ -2073,6 +2073,33 @@ mod tests {
         assert!(m.shells == 1 && (added - want).abs() < 1e-9 * want, "by sides: added {added}, want {want}");
     }
 
+    /// A round pocket r 20, 0.5 deep in the top of a 60 x 60 x 10 plate, its outline one circle
+    /// starting at 45°, its floor's edge chamfered 1: carried on past the rim and clipped at the
+    /// top, the section is the racetrack's, d h - h^2 / 2, turned all the way round the pocket's
+    /// axis, by Pappus 2 pi (20 x 0.375 - (d^3 - (d - h)^3) / 6). The edge's quarter points
+    /// are on the diagonals, 14.14 from the axis along x and y, where the edge itself reaches
+    /// 20: the fill must cover the whole edge, not only those points. One valid shell, below the top.
+    #[test]
+    fn a_concave_chamfer_of_a_round_pockets_floor_past_its_rim_fills_the_whole_circle() {
+        let (d, h, r) = (1.0, 0.5, 20.0);
+        let plate = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(60.0, 60.0, 10.0)).unwrap();
+        let circle = Loop2 {
+            segs: vec![Seg2::Arc { center: Vec2::new(30.0, 30.0), radius: r, start: std::f64::consts::FRAC_PI_4, sweep: std::f64::consts::TAU }],
+        };
+        let pocket = crate::build::extrude(&Plane::XY, &[Region2 { outer: circle, holes: vec![] }], 10.0 - h, 11.0).unwrap().pop().unwrap();
+        let body = crate::boolean(&plate, &pocket, crate::BoolOp::Cut).unwrap().unwrap();
+        let picks = [Vec3::new(30.0 + r, 30.0, 10.0 - h)];
+        assert!(chamfer(&body, &picks, d).is_err());
+        let out = chamfer_carrying_face(&body, &picks, d).unwrap();
+        assert!(out.validity().is_empty(), "{:?}", out.validity());
+        let section = d * h - h * h / 2.0;
+        let want = std::f64::consts::TAU * (r * section - (d.det_powi(3) - (d - h).det_powi(3)) / 6.0);
+        let m = crate::measure(&out).unwrap();
+        let added = m.volume - crate::measure(&body).unwrap().volume;
+        assert!(m.shells == 1 && (added - want).abs() < 1e-9 * want, "added {added}, want {want}");
+        assert!(m.bbox.max.z <= 10.0 + 1e-9, "{:?}", m.bbox);
+    }
+
     /// A slot 4 wide (|y| <= 2) cut along the whole length of a cylinder r 10, 20 long, its flat
     /// floor at x = 9.5, so its walls rise only to the cylinder at x = sqrt(96); both floor edges
     /// chamfered 0.5, which would pass the rims. Clipped at the cylinder, each edge's section is

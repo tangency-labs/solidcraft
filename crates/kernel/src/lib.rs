@@ -7,7 +7,7 @@
 //!
 //! The router's own parts live here: [`held_kernel`], the registration of the kernels compiled
 //! in; [`which`], the kernel that runs each operation; and the families whose dispatch moved up
-//! ([`affine`], [`curves`], [`developables`], [`dxf`], exchange ([`step_string`],
+//! ([`affine`], [`assemble`], [`curves`], [`developables`], [`dxf`], exchange ([`step_string`],
 //! [`step_brep_with_forms`]), [`hatch`], [`nets`], [`planar`], [`points`], [`probe`], [`profiles`],
 //! [`projection`], [`query`], [`runtime`], [`sections`], [`tessellate`], [`threads`]; the
 //! primitives, [`box_solid`] and its kind; the extrusions and revolutions, [`extrude`], [`revolve`]
@@ -43,6 +43,8 @@ pub use stub::body::*;
 pub use stub::query;
 
 pub mod affine;
+#[cfg(feature = "solidcore")]
+pub mod assemble;
 #[cfg(feature = "solidcore")]
 mod blends;
 #[cfg(feature = "solidcore")]
@@ -94,6 +96,8 @@ pub mod profiles;
 pub mod projection;
 #[cfg(feature = "solidcore")]
 pub mod query;
+pub mod record_eval;
+pub use record_eval::record_eval;
 pub mod runtime;
 #[cfg(feature = "solidcore")]
 pub mod sections;

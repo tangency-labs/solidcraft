@@ -18,6 +18,8 @@ solidcore-ops = { workspace = true }
 solidcraft-smlib = { workspace = true }
 solidcore-tess = { workspace = true }
 solidcraft-geom = { workspace = true }
+# Profile-segment numbering and the shared plain maths (cad-values only).
+solidcraft-math = { workspace = true }
 solidcraft-kernel-api = { workspace = true }
 solidcraft-profile = { workspace = true }
 solidcore-step = { workspace = true }

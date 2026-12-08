@@ -6726,6 +6726,7 @@ dependencies = [
  "serde",
  "serde_json",
  "solidcore-record",
+ "solidcraft-kernel-api",
  "solidcraft-kernel-services",
  "solidcraft-math",
  "thiserror 2.0.21",
@@ -6856,6 +6857,7 @@ dependencies = [
  "solidcore-ops",
  "solidcore-record",
  "solidcore-tess",
+ "solidcraft-kernel-api",
  "solidcraft-math",
  "thiserror 2.0.21",
 ]
