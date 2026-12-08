@@ -1919,7 +1919,3 @@ pub struct MeasurementResult {
     /// `exact`, or `approximate` for an edge found again only by its pieces.
     pub status: &'static str,
 }
-
-#[cfg(test)]
-#[path = "drawing_view_tests.rs"]
-mod tests;

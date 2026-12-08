@@ -29,7 +29,7 @@ impl Drop for HdrFile {
 /// A design with two saved render setups, `Gpu` (the GPU path tracer) and `Cpu` (the CPU
 /// raytracer), at the parameter-check level `level`.
 fn with_setups(level: ParamCheck) -> Session {
-    let mut s = Session { param_check: level, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(level);
     for (name, job) in [("Gpu", json!({"method": "gpu_path"})), ("Cpu", json!({"method": "cpu_raytrace", "options": {"budget": "studio"}}))] {
         let p = json!({"name": name, "set": {"job": job}});
         s.execute("render.settings.set", &p).unwrap_or_else(|e| panic!("{p}: {e}"));

@@ -47,7 +47,8 @@ pub mod assembly_stability;
 mod check;
 #[cfg_attr(target_arch = "wasm32", path = "record_wasm.rs")]
 mod record;
-mod types;
+#[doc(hidden)]
+pub mod types;
 
 #[cfg(test)]
 mod coverage_tests;

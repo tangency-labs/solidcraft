@@ -277,7 +277,7 @@ fn replies_match_the_output_schema() {
     let dir = folder("replies");
     let (stl, threemf) = cube_files(&dir);
     let robot = glb(&dir);
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     let mut run = |p: Value| {
         let r = s.execute("file.insert_mesh", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
         assert!(r.get("param_warnings").is_none(), "{p}: {r}");
@@ -324,7 +324,7 @@ fn strict_runs_the_calls_that_work() {
     let dir = folder("strict");
     let (stl, _) = cube_files(&dir);
     let robot = glb(&dir);
-    let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
     for p in [
         json!({"path": stl, "units": "mm"}),
         json!({"path": stl, "crease_angle_degrees": null}),

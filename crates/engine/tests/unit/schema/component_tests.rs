@@ -297,7 +297,7 @@ fn matches(schema: impl std::borrow::Borrow<schemars::Schema>, id: &str, reply: 
 
 #[test]
 fn component_list_reports_occurrence_context() {
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     let schema = output_schema_for::<ListResult>();
     let check = |s: &mut Session, component: u64, path: &[u64]| {
         let before = (s.active_component, s.active_occurrence_path.clone(), s.revision);
@@ -335,7 +335,7 @@ fn component_list_reports_occurrence_context() {
 /// published schema requires the one key they read.
 #[test]
 fn history_visibility_answers_the_component_and_the_flag() {
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     let made = s.execute("component.create", &json!({"name": "Arm"})).unwrap();
     let id = made["component"].as_u64().unwrap();
     let schema = output_schema_for::<HistoryVisibilityResult>().as_value().clone();
@@ -369,7 +369,7 @@ fn history_visibility_answers_the_component_and_the_flag() {
 /// three bytes the palette uses, and the published schema requires the one key it reads.
 #[test]
 fn cycle_color_answers_the_component_and_its_colour() {
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     let made = s.execute("component.create", &json!({"name": "Arm"})).unwrap();
     let id = made["component"].as_u64().unwrap();
     let schema = output_schema_for::<CycleColorResult>().as_value().clone();
@@ -406,7 +406,7 @@ fn cycle_color_answers_the_component_and_its_colour() {
 /// colour is its own; the published schema requires the component and takes the colour either way.
 #[test]
 fn set_color_answers_the_colour_and_whether_it_is_the_components_own() {
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     let id = s.execute("component.create", &json!({"name": "Arm"})).unwrap()["component"].as_u64().unwrap();
     let schema = output_schema_for::<SetColorResult>().as_value().clone();
     let described = s.execute("engine.describe", &json!({"command": "component.set_color"})).unwrap();
@@ -477,7 +477,7 @@ fn rig_file(name: &str) -> String {
 /// are also checked for warnings), and a key spelt wrongly on purpose is reported.
 #[test]
 fn replies_match_the_output_schemas_of_the_component_commands() {
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
 
     let arm = run("component.create", json!({"name": "Arm"}));
@@ -585,7 +585,7 @@ fn replies_match_the_output_schemas_of_the_component_commands() {
 #[test]
 fn create_refuses_an_unknown_key_as_before() {
     for level in ParamCheck::ALL {
-        let mut s = Session { param_check: level, ..Session::default() };
+        let mut s = crate::schema::tests::session_at(level);
         let e = s.execute("component.create", &json!({"nme": "A"})).unwrap_err().to_string();
         assert!(e.contains("unknown parameter `nme`") ^ (level == ParamCheck::Strict), "{level:?}: {e}");
         assert!(e.contains("nme"), "{e}");
@@ -761,7 +761,7 @@ fn sketches_moved_to_a_part_while_an_exploded_view_is_shown_save_what_they_save_
 /// Two ungrounded parts, `A` (with a box, `ABox`, and a sketch, `S`) and an empty `B`, in the
 /// design: the session at `level`, and the ids of their placements.
 fn two_parts(level: ParamCheck) -> (Session, u64, u64) {
-    let mut s = Session { param_check: level, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(level);
     let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
     let a = run("component.create", json!({"name": "A", "parent": 0, "grounded": false}))["occurrence"].as_u64().unwrap_or(0);
     run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "ABox"}));
@@ -1180,7 +1180,7 @@ fn plates(s: &mut Session) -> (Value, Value, Value) {
 /// also checked for warnings), and a key spelt wrongly on purpose is reported.
 #[test]
 fn replies_match_the_output_schemas_of_the_occurrence_commands() {
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     let (base, plate, spare) = plates(&mut s);
     let (base_at, pl, spare_at) = (base["occurrence"].clone(), plate["occurrence"].clone(), spare["occurrence"].clone());
     let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
@@ -1361,7 +1361,7 @@ fn replies_match_the_output_schemas_of_the_occurrence_commands() {
 /// describes.
 #[test]
 fn a_move_its_joints_undo_matches_the_output_schema() {
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
     let base = run("component.create", json!({"name": "Base"}))["occurrence"].clone();
     run("solid.box", json!({"length": 10, "width": 10, "height": 10}));

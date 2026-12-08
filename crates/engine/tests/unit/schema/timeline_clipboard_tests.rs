@@ -7,7 +7,7 @@ use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, confo
 use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 fn warn_session() -> Session {
-    Session { param_check: ParamCheck::Warn, ..Session::default() }
+    crate::schema::tests::session_at(ParamCheck::Warn)
 }
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
@@ -109,7 +109,7 @@ fn paste_strict_keeps_todays_errors() {
             let mut p = case.clone();
             p["from_design"] = json!(design);
             let error = |level: ParamCheck| {
-                let mut s = Session { param_check: level, ..Session::default() };
+                let mut s = crate::schema::tests::session_at(level);
                 plate(&mut s);
                 s.foreign_copy = source.foreign_copy.clone();
                 run(&mut s, "timeline.copy", json!({"features": ["S"]}));

@@ -15,11 +15,6 @@ use crate::schema::component::DragResult;
 use crate::{EngineError, Result, Session};
 
 #[cfg(test)]
-#[path = "component_drag_tests.rs"]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests;
-
-#[cfg(test)]
 #[path = "component_drag_perf_tests.rs"]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod perf_tests;

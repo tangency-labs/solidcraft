@@ -8259,10 +8259,6 @@ mod patterns_tests;
 mod model_axis_tests;
 
 #[cfg(test)]
-#[path = "sweep_options_tests.rs"]
-mod sweep_options_tests;
-
-#[cfg(test)]
 #[path = "solid_move_copy_tests.rs"]
 mod solid_move_copy_tests;
 
