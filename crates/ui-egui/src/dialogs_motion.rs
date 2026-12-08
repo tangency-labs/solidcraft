@@ -711,11 +711,7 @@ pub(crate) fn export_saved_animation(app: &mut SolveApp, selector: Value, name: 
     save_animation(app, name, move |_| Ok(selector));
 }
 
-fn save_animation(
-    app: &mut SolveApp,
-    name: &str,
-    motion: impl FnOnce(&mut Session) -> solidcraft_engine::Result<Value> + 'static,
-) {
+fn save_animation(app: &mut SolveApp, name: &str, motion: impl FnOnce(&mut Session) -> solidcraft_engine::Result<Value> + 'static) {
     // The view as the viewport shows it: its camera, its background/theme, and its grid and axes.
     let (camera, guides) = (app.cam, crate::control::window_guides(app));
     let bg = match app.preferences.viewport_background_colours() {

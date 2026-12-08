@@ -54,9 +54,7 @@ pub fn enter(app: &mut crate::SolveApp, workspace: &str) -> Result<(), String> {
     if workspace.starts_with("plugin:") {
         return crate::plugin_workspaces::enter(app, workspace);
     }
-    if !matches!(workspace, "design" | "render" | "drawing")
-        && !(workspace == "animation" && crate::animation_workspace::available(app))
-    {
+    if !matches!(workspace, "design" | "render" | "drawing") && !(workspace == "animation" && crate::animation_workspace::available(app)) {
         return Err(tr!(app, "ui.plugin_workspace.unknown").to_owned());
     }
     // Leaving is best effort: a plugin workspace that cannot restore its layout must never trap
