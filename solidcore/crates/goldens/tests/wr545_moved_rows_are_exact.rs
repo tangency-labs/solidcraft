@@ -369,7 +369,7 @@ fn wr545_moved_rows_replay_and_are_exact() {
         goldens::dump::capture();
         let out = runner.run_rust(case);
         let captured = goldens::dump::take();
-        out.unwrap();
+        let out = out.unwrap();
         let label = if unit == "blend.fillet_executive_p3" {
             "shell_mass"
         } else {
