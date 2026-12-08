@@ -1745,6 +1745,35 @@ fn fillet_rounds_arcs_and_lines_meeting_at_a_t_junction_or_crossing() {
         assert!(k.center(ai).unwrap().dist(Vec2::new(22.0, 3.0)) < 1e-6, "{:?}", k.center(ai));
     }
 
+    // 4b. T-junction on a side carrying `Midpoint` and `Equal` constraints preserves both on a
+    //     construction support line spanning the original full side.
+    {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-20, 0], "p1": [20, 30]}));
+        run(&mut s, "sketch.constraint.midpoint", json!({"point": "origin", "line": "l1"}));
+        run(&mut s, "sketch.constraint.equal", json!({"a": "l1", "b": "l3"}));
+        let stem = curves(&run(&mut s, "sketch.line", json!({"points": [[5, 0], [5, 15]], "connect": false})))[0].clone();
+        let r = run(&mut s, "sketch.fillet", json!({"a": stem, "b": "l1", "radius": 2}));
+        assert!(solved(&s), "{r}");
+        let k = sk(&s);
+        let mid_line = k
+            .constraints
+            .iter()
+            .find_map(|c| match c.kind {
+                solidcraft_sketch::ConstraintKind::Midpoint { p: 0, l } => Some(l),
+                _ => None,
+            })
+            .expect("origin midpoint constraint must stay a Midpoint on the full side");
+        assert!(k.curves[mid_line].construction, "support line must be construction");
+        let (ma, mb) = k.curves[mid_line].kind.ends().unwrap();
+        let (pa, pb) = (k.point(ma).unwrap(), k.point(mb).unwrap());
+        assert!((pa.dist(pb) - 40.0).abs() < 1e-6, "support line must span the original 40 mm side: {pa:?}..{pb:?}");
+        assert!(
+            k.constraints.iter().any(|c| matches!(c.kind, solidcraft_sketch::ConstraintKind::Equal { a, b } if a == mid_line || b == mid_line)),
+            "Equal constraint must stay on the full-side support line"
+        );
+    }
+
     // 5. Disjoint arcs that neither touch nor cross are still refused and change nothing.
     {
         let mut s = new_sketch();

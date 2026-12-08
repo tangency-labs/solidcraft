@@ -2760,20 +2760,6 @@ fn meet_lines(sk: &mut Sketch, p: &Value, cmd: &str) -> Result<()> {
     Ok(())
 }
 
-/// Interior parameter of `pt` on bounded line or arc `sh` (strictly away from both ends).
-fn interior_param(sh: &Shape, pt: Vec2) -> Option<f64> {
-    let t = on_bounded(sh, pt)?;
-    let (t0, t1) = sh.range();
-    if t <= t0 || t >= t1 {
-        return None;
-    }
-    let on = sh.point(t);
-    if on.dist(sh.point(t0)) <= BREAK_GAP || on.dist(sh.point(t1)) <= BREAK_GAP {
-        return None;
-    }
-    Some(t)
-}
-
 /// Whether curve `c` is an editable line or arc that can be split or trimmed at a corner.
 fn editable_line_or_arc(sk: &Sketch, c: usize) -> Option<(usize, usize)> {
     if sk.is_linked_curve(c) || sk.is_ellipse_axis(c) {
@@ -2786,18 +2772,6 @@ fn editable_line_or_arc(sk: &Sketch, c: usize) -> Option<(usize, usize)> {
     match curve.kind {
         CurveKind::Line { a, b } | CurveKind::Arc { a, b, .. } => Some((a, b)),
         _ => None,
-    }
-}
-
-/// Arc or line lengths of the two pieces of `sh` on either side of parameter `t`.
-fn split_piece_lengths(sh: &Shape, t: f64) -> (f64, f64) {
-    let (t0, t1) = sh.range();
-    match *sh {
-        Shape::Line { a, b } => {
-            let len = a.dist(b);
-            ((t - t0) * len, (t1 - t) * len)
-        }
-        Shape::Round { r, .. } => ((t - t0) * r, (t1 - t) * r),
     }
 }
 
@@ -2837,23 +2811,27 @@ fn other_piece_is_free_overhang(sk: &Sketch, ci: usize, sh: &Shape, t: f64, keep
 fn choose_keep_first(sk: &Sketch, ci: usize, sh: &Shape, t: f64, far_end: bool) -> bool {
     let Some((end0, end1)) = editable_line_or_arc(sk, ci) else { return !far_end };
     let (att0, att1) = (end_attached(sk, ci, end0), end_attached(sk, ci, end1));
-    let (len0, len1) = split_piece_lengths(sh, t);
+    let (t0, t1) = sh.range();
     let default_first = match (att0, att1) {
         (true, false) => true,
         (false, true) => false,
-        _ => len0 >= len1,
+        _ => t - t0 >= t1 - t,
     };
     if far_end { !default_first } else { default_first }
 }
 
 /// Split curve `ci` at interior parameter `t`, keeping the chosen side on `ci` (so it retains its
 /// curve id and radius constraints) and ending it on `shared_end` (or on the new split point).
-/// Discards the other piece when it is a free overhang; otherwise keeps it attached to the corner.
-/// Returns the corner point's index after any cleanup.
-fn split_or_trim_at(sk: &mut Sketch, ci: usize, t: f64, shared_end: Option<usize>, keep_first: bool, cmd: &str) -> Result<usize> {
+/// Discards the other piece when it is a free overhang; otherwise keeps it attached to the corner
+/// and moves any full-side `Equal` / `Midpoint` constraints onto a construction support line
+/// before splitting. Returns the corner point's index and the ids of any moved constraints.
+fn split_or_trim_at(sk: &mut Sketch, ci: usize, t: f64, shared_end: Option<usize>, keep_first: bool, cmd: &str) -> Result<(usize, Vec<String>)> {
     let sh = sk.shape(ci).ok_or_else(|| bad(cmd, "curve"))?;
     let discard_other = other_piece_is_free_overhang(sk, ci, &sh, t, keep_first);
     let is_line = matches!(sk.curves.get(ci).map(|c| &c.kind), Some(CurveKind::Line { .. }));
+    // Preserve full-side `Equal` / `Midpoint` relations on a construction copy of the original
+    // side before `release_extent` drops or downgrades them, whenever both original endpoints stay.
+    let moved = if is_line && !discard_other { keep_side_relations(sk, ci)? } else { Vec::new() };
     loosen_along(sk, ci);
     release_extent(sk, ci);
     let tangencies = endpoint_tangencies(sk, ci);
@@ -2894,14 +2872,14 @@ fn split_or_trim_at(sk: &mut Sketch, ci: usize, t: f64, shared_end: Option<usize
             tie(sk, &pieces)?;
         }
     }
-    Ok(sk.resolve_point(&corner_id).unwrap_or(corner_pt))
+    Ok((sk.resolve_point(&corner_id).unwrap_or(corner_pt), moved))
 }
 
 /// Bring a line or arc that ends on another line or arc's middle (a T-junction left by Trim,
 /// #28556), or an arc crossing another line or arc, to a shared corner point so `fillet_corner` /
-/// `round_corner` can round it. Returns the two curve ids naming the corner when it split or
-/// trimmed a curve.
-fn meet_touching_or_crossing(sk: &mut Sketch, p: &Value, far_end: bool, cmd: &str) -> Result<Option<(String, String)>> {
+/// `round_corner` can round it. Returns the two curve ids naming the corner and any full-side
+/// constraint ids moved to construction support geometry when it split or trimmed a curve.
+fn meet_touching_or_crossing(sk: &mut Sketch, p: &Value, far_end: bool, cmd: &str) -> Result<Option<(String, String, Vec<String>)>> {
     if let Some(r) = str_(p, "point") {
         let Some(q) = sk.resolve_point(r) else { return Ok(None) };
         let Some(pq) = sk.point(q) else { return Ok(None) };
@@ -2912,7 +2890,7 @@ fn meet_touching_or_crossing(sk: &mut Sketch, p: &Value, far_end: bool, cmd: &st
         }
         let mut hits: Vec<(usize, f64)> = (0..sk.curves.len())
             .filter(|&c| c != stem && editable_line_or_arc(sk, c).is_some())
-            .filter_map(|c| Some((c, interior_param(&sk.shape(c)?, pq)?)))
+            .filter_map(|c| Some((c, sk.shape(c)?.param_on(pq, BREAK_GAP)?)))
             .collect();
         if hits.len() > 1 {
             let solid: Vec<_> = hits.iter().copied().filter(|(c, _)| sk.curves.get(*c).is_some_and(|cv| !cv.construction)).collect();
@@ -2938,8 +2916,8 @@ fn meet_touching_or_crossing(sk: &mut Sketch, p: &Value, far_end: bool, cmd: &st
         super::sketch_group::refuse_members(sk, std::slice::from_ref(&bar_id), cmd)?;
         let Some(sh_bar) = sk.shape(bar) else { return Ok(None) };
         let keep_first = choose_keep_first(sk, bar, &sh_bar, t_bar, far_end);
-        split_or_trim_at(sk, bar, t_bar, Some(q), keep_first, cmd)?;
-        return Ok(Some((stem_id, bar_id)));
+        let (_, moved) = split_or_trim_at(sk, bar, t_bar, Some(q), keep_first, cmd)?;
+        return Ok(Some((stem_id, bar_id, moved)));
     }
 
     let (Some(id_a), Some(id_b)) = (str_(p, "a"), str_(p, "b")) else { return Ok(None) };
@@ -2957,7 +2935,7 @@ fn meet_touching_or_crossing(sk: &mut Sketch, p: &Value, far_end: bool, cmd: &st
 
     // Case 1: T-junction — an end of one curve lies on the interior of the other.
     let end_on = |ends: [usize; 2], target_shape: &Shape| -> Option<(usize, f64)> {
-        ends.into_iter().find_map(|e| Some((e, interior_param(target_shape, sk.point(e)?)?)))
+        ends.into_iter().find_map(|e| Some((e, target_shape.param_on(sk.point(e)?, BREAK_GAP)?)))
     };
     let junction = end_on([a0, a1], &sb).map(|(q, t)| (cb, q, t)).or_else(|| end_on([b0, b1], &sa).map(|(q, t)| (ca, q, t)));
     if let Some((bar, q, t_bar)) = junction {
@@ -2968,8 +2946,8 @@ fn meet_touching_or_crossing(sk: &mut Sketch, p: &Value, far_end: bool, cmd: &st
         if both_lines && other_piece_is_free_overhang(sk, bar, &sh_bar, t_bar, keep_first) {
             return Ok(None);
         }
-        split_or_trim_at(sk, bar, t_bar, Some(q), keep_first, cmd)?;
-        return Ok(Some((id_a.to_string(), id_b.to_string())));
+        let (_, moved) = split_or_trim_at(sk, bar, t_bar, Some(q), keep_first, cmd)?;
+        return Ok(Some((id_a.to_string(), id_b.to_string(), moved)));
     }
 
     // Case 2: an arc crossing another line or arc in both curves' interiors.
@@ -2978,7 +2956,7 @@ fn meet_touching_or_crossing(sk: &mut Sketch, p: &Value, far_end: bool, cmd: &st
     }
     let mut hits: Vec<(Vec2, f64, f64)> = Vec::new();
     for x in intersections_within(&sa, &sb, TOL * 10.0) {
-        if let (Some(ta), Some(tb)) = (interior_param(&sa, x), interior_param(&sb, x))
+        if let (Some(ta), Some(tb)) = (sa.param_on(x, BREAK_GAP), sb.param_on(x, BREAK_GAP))
             && !hits.iter().any(|(o, _, _)| o.dist(x) <= BREAK_GAP)
         {
             hits.push((x, ta, tb));
@@ -2990,10 +2968,11 @@ fn meet_touching_or_crossing(sk: &mut Sketch, p: &Value, far_end: bool, cmd: &st
     let (_, ta, tb) = if far_end && hits.len() > 1 { hits[1] } else { hits[0] };
     let keep_a = choose_keep_first(sk, ca, &sa, ta, false);
     let keep_b = choose_keep_first(sk, cb, &sb, tb, false);
-    let q = split_or_trim_at(sk, ca, ta, None, keep_a, cmd)?;
+    let (q, mut moved) = split_or_trim_at(sk, ca, ta, None, keep_a, cmd)?;
     let cb = sk.curve_index(id_b).ok_or_else(|| bad(cmd, "curve"))?;
-    split_or_trim_at(sk, cb, tb, Some(q), keep_b, cmd)?;
-    Ok(Some((id_a.to_string(), id_b.to_string())))
+    let (_, moved_b) = split_or_trim_at(sk, cb, tb, Some(q), keep_b, cmd)?;
+    moved.extend(moved_b);
+    Ok(Some((id_a.to_string(), id_b.to_string(), moved)))
 }
 
 /// What a curve is called in a message about a corner's sides.
@@ -3719,7 +3698,11 @@ fn fillet_corner(sk: &mut Sketch, p: &Value, r: f64, far_end: bool, cmd: &str) -
     refuse_infinite_corner(sk, p, cmd)?;
     refuse_offset_corner(sk, p, cmd)?;
     weld_corner(sk, p);
-    let resolved = meet_touching_or_crossing(sk, p, far_end, cmd)?.map(|(a, b)| json!({ "a": a, "b": b }));
+    let mut split_moved = Vec::new();
+    let resolved = meet_touching_or_crossing(sk, p, far_end, cmd)?.map(|(a, b, moved)| {
+        split_moved = moved;
+        json!({ "a": a, "b": b })
+    });
     let p = resolved.as_ref().unwrap_or(p);
     meet_lines(sk, p, cmd)?;
     let (la, lb, c, fa, fb) = match corner(sk, p, cmd) {
@@ -3728,9 +3711,11 @@ fn fillet_corner(sk: &mut Sketch, p: &Value, r: f64, far_end: bool, cmd: &str) -
         // The free-form corner goes first: it leaves out construction curves that end there too.
         Err(e) => {
             if let Some((arc, cons)) = super::sketch_corner_freeform::round_freeform_corner(sk, p, r, cmd)? {
-                return Ok((arc, cons, CornerKept::default()));
+                return Ok((arc, cons, CornerKept { virtual_corner: None, moved: split_moved }));
             }
-            return round_corner(sk, p, r, cmd)?.ok_or(e);
+            let (arc, cons, mut kept) = round_corner(sk, p, r, cmd)?.ok_or(e)?;
+            kept.moved.extend(split_moved);
+            return Ok((arc, cons, kept));
         }
     };
     if [la, lb].into_iter().any(|line| sk.is_control_polygon_segment(line)) {
@@ -3786,7 +3771,8 @@ fn fillet_corner(sk: &mut Sketch, p: &Value, r: f64, far_end: bool, cmd: &str) -
     let bis = (u + v).normalized().ok_or_else(|| bad(cmd, "the lines are parallel"))?;
     let center = pc + bis * (r / half.sin());
     let (da, db) = (if spent_a { short(len_a) } else { d }, if spent_b { short(len_b) } else { d });
-    let (ta, tb, _, kept) = cut_corner(sk, la, lb, c, fa, fb, da, db, false, cmd)?;
+    let (ta, tb, _, mut kept) = cut_corner(sk, la, lb, c, fa, fb, da, db, false, cmd)?;
+    kept.moved.extend(split_moved);
     let (qa, qb) = (sk.point(ta).unwrap_or_default(), sk.point(tb).unwrap_or_default());
     let ccw = (qa - center).cross(qb - center) > 0.0;
     let arc = if ccw {
