@@ -3395,7 +3395,9 @@ fn curve_edges(s: &Session, sel: &Sel) -> Vec<Sel> {
 /// How close two edge ends are to be one vertex (mm).
 const VERTEX_TOLERANCE: f64 = 1e-6;
 
-/// A picked face's edges but its seams and its smooth joins with a round, which leave nothing to fillet.
+/// A picked face's edges but its seams and its smooth joins with a round, which leave nothing to
+/// fillet. The Fillet dialog asks at every frame, so which edges are smooth is remembered with the
+/// body ([`solidcraft_engine::doc::ModelBody::smooth_edges`]).
 fn face_round_edges(b: &solidcraft_engine::doc::ModelBody, face: usize) -> Vec<usize> {
     let m = b.mesh();
     let edges: Vec<usize> = m
@@ -3403,10 +3405,9 @@ fn face_round_edges(b: &solidcraft_engine::doc::ModelBody, face: usize) -> Vec<u
         .into_iter()
         .filter(|&e| !m.seams.get(e).copied().unwrap_or(false) && m.edges.get(e).is_some())
         .collect();
-    let mids: Vec<Vec3> = edges.iter().map(|&e| polyline_mid(&m.edges[e])).collect();
-    match solidcraft_engine::kernel::smooth_picks(&b.body, &mids) {
-        Ok(smooth) => edges.into_iter().zip(smooth).filter(|(_, s)| !s).map(|(e, _)| e).collect(),
-        Err(_) => edges,
+    match b.smooth_edges(&edges, |e| m.edges.get(e).map(|p| polyline_mid(p)).unwrap_or_default()) {
+        Some(smooth) => edges.into_iter().zip(smooth).filter(|(_, s)| !s).map(|(e, _)| e).collect(),
+        None => edges,
     }
 }
 
@@ -12336,7 +12337,26 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             d.kind = Kind::simple_restore(&f.kind)?;
             if let Some(inp) = d.inputs.first_mut() {
                 let body = body.as_ref().map(ToString::to_string).unwrap_or_default();
-                inp.items = vertices.iter().map(|p| Sel::Vertex { body: body.clone(), point: p.0 }).collect();
+                // The corners are kept in the body's own frame; the window shows and sends them
+                // where the body is placed (a moved component), as the edge and face picks are.
+                // A corner kept without its body's name is on the body with a corner there, as
+                // `edge_sel_on` finds an edge's.
+                let st = crate::open_meshing::session_world(s);
+                let frames = stored_frames(s);
+                let world = |p: Vec3| {
+                    let near = |b: &solidcraft_engine::doc::ModelBody| {
+                        let q = stored_on(&frames, &b.name, p);
+                        let d = b.mesh().edges.iter().flatten().map(|v| v.dist(q)).fold(f64::INFINITY, f64::min);
+                        (d, q)
+                    };
+                    st.bodies
+                        .iter()
+                        .filter(|b| body.is_empty() || b.name == body || b.definition_name() == body)
+                        .map(near)
+                        .min_by(|a, b| a.0.total_cmp(&b.0))
+                        .map_or(p, |(_, q)| q)
+                };
+                inp.items = vertices.iter().map(|p| Sel::Vertex { body: body.clone(), point: world(p.0) }).collect();
             }
             d
         }

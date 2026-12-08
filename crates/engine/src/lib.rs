@@ -6236,6 +6236,13 @@ impl Session {
         }
     }
 
+    /// Drops the model's evaluation from every undo and redo step: taking a step evaluates it.
+    pub(crate) fn forget_step_evaluations(&mut self) {
+        for step in self.undo.iter_mut().chain(&mut self.redo) {
+            step.evaluated = None;
+        }
+    }
+
     /// Total bytes of superseded `FeatureKind::Import` payloads (`Arc<str>` STEP text and
     /// `SharedRecords`) retained in `self.undo` that are not shared with `self.doc`, deduplicated
     /// by `Arc` pointer.
@@ -6453,6 +6460,11 @@ impl Session {
         self.design_revision = computed.design_revision;
         self.ids = computed.ids;
         self.model = computed.model;
+        // A copy taken while the design was rebuilt beside the window, back after that rebuild
+        // landed: its model is built on the other build's, so the design is rebuilt again.
+        if computed.recheck.is_some() && self.recheck.is_none() {
+            self.recheck = cmd::open_saved_model::Recheck::start(self.doc.clone(), None, self.model.state(), self.validation());
+        }
         let prev_world_cache = std::mem::replace(&mut self.world_cache, computed.world_cache);
         // The joints in error for that model, as the computation's own refresh found them (#27039).
         self.joint_issues = computed.joint_issues;
