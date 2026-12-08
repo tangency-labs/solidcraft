@@ -1526,16 +1526,9 @@ mod web {
         fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
             // First, so everything after sees the buttons the browser holds.
             crate::mouse_buttons::reconcile(&self.mouse_buttons, ctx, raw);
-            // The raw stream carries Safari's stylus identity, which egui's Touch event lacks.
+            // Match named and unnamed pen mirrors before duplicate-press recovery runs.
             let input = std::mem::take(&mut *self.pointer_stream.borrow_mut());
-            let pen_touches: Vec<_> = input
-                .touch_sources
-                .iter()
-                .filter_map(|(id, source)| {
-                    use solidcraft_ui_egui::input_sources::Source;
-                    matches!(source, Source::Pen | Source::Eraser).then_some(*id)
-                })
-                .collect();
+            let pen_touches = self.app.pointers.pen_touch_ids(&input, &raw.events);
             // The browser's buttons are already right: a focus move inside the page lets go of none.
             solidcraft_ui_egui::window_chrome::release_stale_input_with_tracked_buttons_and_pen_touches(ctx, raw, &pen_touches);
             let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
