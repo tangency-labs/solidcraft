@@ -1700,20 +1700,35 @@ fn command_profiles(set: &Value, cmd: &str) -> Result<Value> {
 /// the name and suppression, which timeline.rename and timeline.suppress change.
 const NOT_EDITABLE: &[&str] = &["id", "type", "name", "suppressed", "param_names", "edge_refs", "edge_names", "face_names"];
 
-/// timeline.edit keeps accepting names for pattern and mirror seeds and for construction planes
-/// (#1134): each name in the merged definition resolves to the feature's id, refused when it
-/// finds no feature, as the commands that take names refuse it.
+/// timeline.edit keeps accepting names for pattern and mirror seeds and for construction planes,
+/// axes and points (#1134, #28953): each name in the merged definition resolves to the feature's
+/// id, refused when it finds no feature, as the commands that take names refuse it.
 fn resolve_feature_names(v: &mut Value, doc: &solidcraft_doc::Document, component: u64, cmd: &str) -> Result<()> {
     match v {
         Value::Object(o) => {
-            if o.get("type").and_then(Value::as_str) == Some("construction") {
-                // Only a construction plane's name becomes an id: a revolve axis with the same
-                // shape names a construction axis, which is still keyed by name.
-                if let Some(name) = o.get("name").and_then(Value::as_str)
-                    && let Some(f) = doc.find_feature_in(name, component).filter(|f| matches!(f.kind, FeatureKind::ConstructionPlane { .. }))
-                {
-                    o.remove("name");
-                    o.insert("feature".into(), json!(f.id));
+            // A construction plane or axis (`construction`), or a construction axis or point a
+            // construction feature is built from, by its name. An axis called X, Y or Z, or a
+            // datum key, is an origin axis, as the commands read it.
+            let origin = |name: &str| {
+                matches!(name.to_ascii_uppercase().as_str(), "X" | "Y" | "Z") || solidcraft_doc::construct::DatumRef::parse_key(name).is_some()
+            };
+            let wanted: Option<fn(&FeatureKind) -> bool> = match o.get("type").and_then(Value::as_str) {
+                Some("construction") => Some(|k| matches!(k, FeatureKind::ConstructionPlane { .. } | FeatureKind::ConstructionAxis { .. })),
+                Some("axis") => Some(|k| matches!(k, FeatureKind::ConstructionAxis { .. })),
+                Some("construct_point") => Some(|k| matches!(k, FeatureKind::ConstructionPoint { .. })),
+                _ => None,
+            };
+            if let Some(wanted) = wanted {
+                if let Some(name) = o.get("name").and_then(Value::as_str).filter(|name| !origin(name)) {
+                    let found = doc.find_one_feature_in(name, Some(component), |f| wanted(&f.kind)).map_err(|ids| {
+                        let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+                        bad(cmd, format!("several construction features are called `{name}` (ids {ids}): give its id"))
+                    })?;
+                    if let Some(f) = found {
+                        let id = f.id;
+                        o.remove("name");
+                        o.insert("feature".into(), json!(id));
+                    }
                 }
                 return Ok(());
             }
@@ -1727,7 +1742,7 @@ fn resolve_feature_names(v: &mut Value, doc: &solidcraft_doc::Document, componen
                 if let Some(entries) = skips.as_array_mut() {
                     for item in entries {
                         if let Some(name) = item.get(1).and_then(Value::as_str) {
-                            let id = doc.seed_feature_in(name, component).ok_or_else(|| bad(cmd, format!("no feature `{name}`")))?.id;
+                            let id = doc.seed_feature_in(name, component).map_err(|e| bad(cmd, e.to_string()))?.id;
                             item[1] = json!(id);
                         }
                     }
@@ -1740,7 +1755,7 @@ fn resolve_feature_names(v: &mut Value, doc: &solidcraft_doc::Document, componen
                 for s in seeds.iter_mut() {
                     if let Value::String(name) = s {
                         let name = name.clone();
-                        let id = doc.seed_feature_in(&name, component).ok_or_else(|| bad(cmd, format!("no feature `{name}`")))?;
+                        let id = doc.seed_feature_in(&name, component).map_err(|e| bad(cmd, e.to_string()))?;
                         *s = json!(id.id);
                     }
                 }

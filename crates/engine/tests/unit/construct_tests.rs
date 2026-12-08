@@ -118,6 +118,11 @@ fn renamed_construction_references_survive_edits_and_reopening() {
         run(&mut s, "edit.redo", json!({}));
     }
     assert_eq!(*s.doc, renamed);
+    // An edit may still name a construction point or axis: it is kept by its id.
+    run(&mut s, "timeline.edit", json!({"feature": "Brace", "set": {"def.a": {"type": "construct_point", "name": "Peg"}}}));
+    run(&mut s, "timeline.edit", json!({"feature": "Fence", "set": {"plane.line": {"type": "axis", "name": "mast"}}}));
+    assert_eq!(run(&mut s, "timeline.inspect", json!({"feature": "Brace"}))["definition"]["def"]["a"]["feature"], pin);
+    assert_eq!(run(&mut s, "timeline.inspect", json!({"feature": "Fence"}))["definition"]["plane"]["line"]["feature"], spine);
     run(&mut s, "timeline.edit", json!({"feature": "Mast", "set": {"def.b": {"type": "plane", "plane": {"type": "origin", "name": "XY"}}}}));
     let saved = serde_json::to_vec(&*s.doc).unwrap();
     let mut reopened = Session::new(serde_json::from_slice(&saved).unwrap());
