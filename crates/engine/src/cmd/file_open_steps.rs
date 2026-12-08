@@ -5,6 +5,7 @@
 //! place as `doc.open` does. The result is the same design, evaluated the same way: each step
 //! moves a copy's history marker one feature on, so the evaluation reuses every result before it.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -36,6 +37,8 @@ pub struct OpenSteps {
     linked: Vec<String>,
     /// Whether the design's saves keep the bodies of linked designs ([`Session::linked_bodies`]).
     linked_bodies: bool,
+    /// The drawings' lines the file keeps, none for a signed file (as its model cache).
+    sheets: BTreeMap<u64, solidcraft_io::FiledSheet>,
     /// The design as a model cache another build computed has it, to show while it is
     /// evaluated here ([`Self::take_provisional`]).
     provisional: Option<Session>,
@@ -143,6 +146,7 @@ impl OpenSteps {
             checked,
             linked,
             linked_bodies,
+            sheets: file.sheets,
             provisional,
             stale,
             // Kept again only when this open evaluates the design.
@@ -218,8 +222,10 @@ impl OpenSteps {
             // `Session::opened` keeps.
             self.model.evaluate_shared(&self.doc);
         }
-        let opened = Session { linked_bodies: self.linked_bodies, ..Session::with_model(self.doc, self.visibility, self.model) }
+        let mut opened = Session { linked_bodies: self.linked_bodies, ..Session::with_model(self.doc, self.visibility, self.model) }
             .located_with(Some(&self.path), self.checked.chain.clone());
+        // The drawings' lines the file keeps (none for a signed file), taken up as each drawing opens.
+        opened.drawing_scenes.filed = self.sheets;
         let keep = self.kept.filter(|_| evaluated).and_then(|kept| kept.prepare(&opened));
         let rebuild = (self.taken.is_some() || self.kept_stale) && !evaluated;
         // Another build's model that could not be taken after all (another check mode): the

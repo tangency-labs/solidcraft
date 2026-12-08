@@ -2528,7 +2528,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         None => (None, Some(doc)),
     };
     let rebuild = leapt.is_some();
-    let opened = match (leapt, doc) {
+    let mut opened = match (leapt, doc) {
         (Some(session), _) => session,
         (None, Some(doc)) => {
             // Otherwise another build's model is shown view-only while this build evaluates the
@@ -2552,6 +2552,8 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         (None, None) => return Err(EngineError::Other(format!("{path}: the design could not be opened"))),
     }
     .located_with(Some(path), checked.chain.clone());
+    // The drawings' lines the file keeps (none for a signed file), taken up as each drawing opens.
+    opened.drawing_scenes.filed = file.sheets;
     // A kept model this open did not take (one kept under another check mode) is no reason to
     // leave the file's model uncompared: the design was evaluated here.
     let kept_taken = kept_current && opened.model.recomputed == 0;
@@ -4039,6 +4041,7 @@ impl Session {
         let geometry = cache.then(|| saved_geometry(self, &design)).flatten();
         let preview = preview.then(|| saved_preview(self)).flatten();
         let thumbnail = cache.then(|| crate::thumbnail::png(self)).flatten();
+        let sheets = if cache { crate::drawing_scene::sheet_lines(self) } else { Default::default() };
         match provenance {
             Some(save) => solidcraft_io::write_design_container_with_provenance(
                 &design,
@@ -4052,23 +4055,15 @@ impl Session {
             // are copied as they are, instead of being encoded and compressed again. A part is
             // copied only when its name (the SHA-256 of its content), length and CRC-32 match what
             // this save writes, so the file reads back the same either way.
-            None => match self.reuse_container().as_deref() {
-                Some(bytes) => solidcraft_io::write_design_container_reusing(
-                    &design,
-                    compression,
-                    preview.as_ref(),
-                    geometry.as_ref(),
-                    thumbnail.as_deref(),
-                    bytes,
-                ),
-                None => solidcraft_io::write_design_container_with_thumbnail(
-                    &design,
-                    compression,
-                    preview.as_ref(),
-                    geometry.as_ref(),
-                    thumbnail.as_deref(),
-                ),
-            },
+            None => solidcraft_io::write_design_container_with_sheets(
+                &design,
+                compression,
+                preview.as_ref(),
+                geometry.as_ref(),
+                thumbnail.as_deref(),
+                &sheets,
+                self.reuse_container().as_deref(),
+            ),
         }
     }
 

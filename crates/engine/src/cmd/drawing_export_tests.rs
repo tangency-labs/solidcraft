@@ -1995,10 +1995,11 @@ fn the_milestone_plate_runs_the_m2_checkpoint_by_commands_alone() {
     run(&mut s, "edit.redo", json!({}));
     assert!(updated(&mut s) == (fixed.clone(), 0), "the repair redone");
 
-    // Saved, and opened in a new session: it waits for an update, then exports and reads the same.
+    // Saved, and opened in a new session: its views come back current from the lines the file kept
+    // (#18338), so nothing waits for an update, and it exports and reads the same.
     let mut opened = reopened(&mut s, drawing, "plate.solidcraft");
     let status = run(&mut opened, "drawing.status", json!({}));
-    assert_eq!((&status["held"], &status["waiting"]), (&json!(true), &json!(3)), "opened again: {status}");
+    assert_eq!((status.get("held"), &status["waiting"]), (None, &json!(0)), "opened again: {status}");
     assert!(updated(&mut opened) == (fixed, 0), "opened again and updated");
     assert_eq!(read_and_shown(&mut opened, &dimensions), (wide.clone(), wide));
 

@@ -167,7 +167,7 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
     crate::print_face_ui::sync(&mut app.session, &app.preferences);
     #[cfg(not(target_arch = "wasm32"))]
     if app.saving.is_none() && app.file_picker.is_none() && !app.file_load_holds() {
-        let mut copy = app.session.scratch();
+        let mut copy = app.session.scratch_for_save();
         // The copy has no file: the command saves to this session's (and names the design after it).
         copy.path.clone_from(&app.session.path);
         // This is the user's own Save: only this path may sign with the keyring.
@@ -228,7 +228,7 @@ pub(crate) fn start_host(
     let original_path = app.session.path.clone();
     let original_name = app.session.doc.name.clone();
     let original_revision = app.session.revision;
-    let mut copy = app.session.scratch();
+    let mut copy = app.session.scratch_for_save();
     copy.path.clone_from(&original_path);
     if let Some(level) = check {
         copy.param_check = level;
@@ -530,7 +530,7 @@ fn collect_save_all_targets(app: &mut SolveApp) -> (Vec<SaveAllTarget>, Vec<Save
                     seen_paths.push(p);
                 }
                 session.keep_print_faces = prefs_keep_print_faces;
-                let mut copy = session.scratch();
+                let mut copy = session.scratch_for_save();
                 copy.path.clone_from(&session.path);
                 copy.signing_allowed = true;
                 targets.push(SaveAllTarget {
@@ -1578,6 +1578,36 @@ mod tests {
         let (status, _, is_error) = h.app.status.as_ref().expect("status set");
         assert!(!is_error);
         assert!(status.contains("3"), "{status}");
+    }
+
+    /// Save All keeps a drawing's lines in the design's file (the sheet cache, #3890), as Save does:
+    /// the copy of each tab it saves is made to save ([`solidcraft_engine::Session::scratch_for_save`]),
+    /// so it holds the drawing's current lines.
+    #[test]
+    fn save_all_keeps_a_drawings_lines_in_the_file() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.workspace_follows_view = false;
+        h.app.home.open = false;
+        let path = h.dir.join("drawn.sc");
+        h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 3})).unwrap();
+        h.app.run("file.save_as", json!({"path": path.to_string_lossy()})).unwrap();
+        crate::workspace::enter(&mut h.app, "drawing").unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:1", "position_mm": [150, 150]})).unwrap();
+        let drawing = h.app.session.open_drawing.unwrap();
+        let sheet = h.app.session.drawing("test").unwrap().sheets[0].id;
+        solidcraft_engine::drawing_scene::extract(&mut h.app.session, sheet).unwrap();
+        while solidcraft_engine::drawing_scene::step(&mut h.app.session) {}
+        let current = h.app.run("drawing.status", json!({})).unwrap();
+        assert_eq!(current["views"][0]["status"], "current", "{current}");
+        assert!(h.app.session.is_dirty());
+
+        assert!(super::start_all(&mut h.app));
+        super::tick(&mut h.app, true);
+        assert!(h.app.saving.is_none() && !h.app.session.is_dirty());
+        let no_preview = None::<fn(solidcraft_engine::io::DesignPreview)>;
+        let file = solidcraft_engine::io::read_design_file_once(&path.to_string_lossy(), no_preview, false).unwrap();
+        assert!(file.sheets.contains_key(&drawing), "the drawing's lines are in the file");
     }
 
     #[test]

@@ -76,8 +76,8 @@
 
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use cad_values::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_doc::bom::{Tree, Unlisted};
@@ -125,6 +125,7 @@ pub mod fill;
 #[path = "drawing_scene_kept.rs"]
 mod kept;
 use kept::{Kept, KeptFill, KeptLines, KeptSketch};
+use solidcraft_io::{PictureData, SheetLines, SheetPixels};
 pub mod sketch;
 pub mod symbol;
 use marks::Mark;
@@ -586,6 +587,17 @@ fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool
     let d = s.drawing(CMD)?.clone();
     let answer = if draw {
         extract(s, sheet)?;
+        // Lines read from the design's file name no body: those of this sheet are drawn again first.
+        let read: Vec<u64> = resolved_on(&d, sheet)?
+            .into_iter()
+            .filter(|(id, ..)| {
+                s.drawing_scenes.views.get(id).is_some_and(|e| e.view.flat.is_none() && e.drawn.group.is_some() && e.drawn.owners.is_none())
+            })
+            .map(|(id, ..)| id)
+            .collect();
+        for id in read {
+            s.drawing_scenes.redraw(id);
+        }
         settle(s, &d);
         extract(s, sheet)?
     } else {
@@ -809,7 +821,9 @@ struct BuiltSheet {
 /// as it is, is taken as it was last drawn instead of being drawn again: a command that reads a
 /// sheet the window has drawn projects nothing (#25781). The lines are the ones drawing it again
 /// would give, as a view's job draws as [`build`] does. A view whose reason was replaced since it
-/// was drawn is drawn again, so the read says all that drawing it says.
+/// was drawn is drawn again, so the read says all that drawing it says; so is one whose lines came
+/// from the design's file, which name no body ([`kept::from_file`]), so the read says what each
+/// view draws (`drawing.check`'s coverage).
 fn built_sheet(
     s: &Session,
     drawing: &Drawing,
@@ -825,7 +839,7 @@ fn built_sheet(
     let standing = cache.and_then(|_| s.world_state().ok());
     let last_drawn = |id: u64, view: &DrawnView, choice: &Choice| {
         let (cache, state) = (cache?, standing.as_ref()?);
-        let entry = cache.views.get(&id).filter(|entry| !entry.retold)?;
+        let entry = cache.views.get(&id).filter(|entry| !entry.retold && entry.drawn.owners.is_some())?;
         (choice.is_placed() && cache.fresh(id, state, view)).then(|| (entry.drawn.clone(), entry.shows.clone()))
     };
     // Where the design places its parts, as the provider draws them.
@@ -1040,6 +1054,10 @@ fn record_built(s: &mut Session, d: &Drawing, recorded: Vec<RecordedView>) {
             let serial = cache.serial;
             let pixels = cache.views.remove(&id).map(|e| e.pixels).unwrap_or_default();
             cache.views.insert(id, Entry { state: state.clone(), shows, view, drawn, marks, serial, pixels, retold: false });
+        } else if let Some(entry) = cache.views.get_mut(&id).filter(|entry| entry.drawn.owners.is_none()) {
+            // Lines from the design's file, current but naming no body: the same lines drawn again
+            // name theirs. The view's serial stays, so its pictures stay current with it.
+            (entry.drawn, entry.marks) = (drawn, marks);
         }
         let Some(view_serial) = cache.views.get(&id).map(|e| e.serial) else { continue };
         cache.serial = cache.serial.wrapping_add(1);
@@ -1226,6 +1244,10 @@ struct Drawn {
     boundary: Option<Aabb2>,
     /// The frame its lines were drawn through, for its dimensions.
     frame: Option<ViewFrame>,
+    /// The point of the view's plane its frame puts at the view's centre
+    /// ([`crate::drawing_view::frame_centre`]): with the view's plane and scale, the frame again, for
+    /// lines kept in the design's file.
+    centre: Vec2,
     /// What drew each item of `group`, for [`line_at`].
     owners: Option<Arc<Owners>>,
     /// What it says beside its lines ([`ViewState::why`]).
@@ -1437,6 +1459,7 @@ fn draw(
         stats: None,
         boundary,
         frame: None,
+        centre: Vec2::ZERO,
         owners: None,
         why: why.clone(),
         hatches: Vec::new(),
@@ -1464,8 +1487,7 @@ fn draw(
         prepared
     };
     let tangent_edges = view.tangent_edges.value == TangentEdges::Show;
-    // The margin keeps the mesh's chord at or above its floor once divided back by the factor.
-    let chord_mm = CHORD_MM.max(MIN_MODEL_CHORD_MM * view.scale.value.factor() * (1.0 + 1e-9));
+    let chord_mm = view_chord_mm(view);
     let reference_hides_model = view.reference_hides_model.value;
     let (hidden, reference_hidden) = (view.visual_style.value.draws_hidden(), view.reference_style.value.draws_hidden());
     let request = LineRequest { shows: around, hidden, reference_hidden, reference_hides_model, tangent_edges, chord_mm };
@@ -1558,6 +1580,7 @@ fn draw(
                 stats: Some(lines.stats),
                 boundary,
                 frame: Some(frame),
+                centre: crate::drawing_view::frame_centre(view, &extents.model),
                 owners,
                 why: says,
                 hatches,
@@ -1566,6 +1589,14 @@ fn draw(
         }
         Err(e) => none(Status::Failed(reason(e))),
     }
+}
+
+/// The paper chord (`mm`) [`draw`] samples `view`'s curves at: [`CHORD_MM`], or coarser past 100:1,
+/// where that would ask the mesh for chords finer than [`MIN_MODEL_CHORD_MM`]. Lines kept in the
+/// design's file take it too, so a sheet past [`MAX_RECORDS`] compacts them as it compacts drawn ones.
+fn view_chord_mm(view: &ResolvedView) -> f64 {
+    // The margin keeps the mesh's chord at or above its floor once divided back by the factor.
+    CHORD_MM.max(MIN_MODEL_CHORD_MM * view.scale.value.factor() * (1.0 + 1e-9))
 }
 
 /// Simplifies contiguous `Seg2::Line` runs inside a view group's strokes to within `chord_mm`
@@ -1736,8 +1767,18 @@ fn draw_flat(s: &Session, id: u64, view: &ResolvedView, of: &FlatOf) -> Drawn {
     let flat = crate::drawing_view::flat(s, of, view.rotation, CMD);
     let placing = crate::drawing_view::flat_measured(&flat);
     let boundary = crate::drawing_view::placed(view, placing, Vec2::ZERO, CMD).ok().map(|placed| placed.boundary);
-    let none =
-        |status| Drawn { group: None, status, stats: None, boundary, frame: None, owners: None, why: None, hatches: Vec::new(), chord_mm: None };
+    let none = |status| Drawn {
+        group: None,
+        status,
+        stats: None,
+        boundary,
+        frame: None,
+        centre: Vec2::ZERO,
+        owners: None,
+        why: None,
+        hatches: Vec::new(),
+        chord_mm: None,
+    };
     if let Some(why) = crate::drawing_view::not_drawable_flat(view) {
         return none(Status::Failed(why.into()));
     }
@@ -1759,6 +1800,7 @@ fn draw_flat(s: &Session, id: u64, view: &ResolvedView, of: &FlatOf) -> Drawn {
         stats: None,
         boundary,
         frame: Some(frame),
+        centre: flat.model.center(),
         owners: None,
         why: None,
         hatches: Vec::new(),
@@ -3158,6 +3200,12 @@ pub struct Cache {
     serial: u64,
     /// The views' lines of each drawing closed, for when it opens again. They outlive the rest.
     kept: KeptLines,
+    /// Each drawing's lines and pictures its design's file kept, unread: taken up when it opens
+    /// ([`Self::take_kept`]), and saved again as they came until then. They outlive the rest too.
+    pub(crate) filed: BTreeMap<u64, solidcraft_io::FiledSheet>,
+    /// What a copy of the session made to save it saves ([`Session::scratch_for_save`]): the
+    /// session's lines, as [`sheet_lines`] collected them. The copy has none of its own.
+    pub(crate) saving: Option<Arc<Vec<(u64, SheetLines)>>>,
     /// The latest view asked of [`begin`]: the one result [`finish`] may take.
     requested: Option<u64>,
     /// A drawing's view boxes as its page last drew them, by view id, in a preview's copy of the session
@@ -3397,11 +3445,29 @@ impl Pixels {
     fn current(&self, now: &DrawnFrom) -> bool {
         self.from.same(now)
     }
+
+    /// Picture `source`'s pixels for the design's file to keep, when they were drawn for the view's
+    /// drawing numbered `serial`, from looks that have a number, at a dpi; none for pixels that
+    /// couldn't be drawn.
+    fn for_file(&self, source: u64, serial: u64) -> Option<SheetPixels> {
+        let (Ok(rows), Some(dpi), Some(looks)) = (&self.rows, self.from.dpi, self.from.looks.digest()) else { return None };
+        (self.from.serial == serial).then(|| SheetPixels {
+            source,
+            looks,
+            dpi,
+            tests: self.tests,
+            size: [self.grid.width, self.grid.height],
+            data: PictureData::Rows(rows.clone()),
+        })
+    }
 }
 
 /// What a picture's pixels are drawn from: its view's drawing (by serial, which holds the picture's
 /// rectangle), the bodies' looks, and the dpi of the sheet the page shows, which sets its grid. The
 /// one rule for whether pixels, a picture being drawn or one asked for are still the ones wanted.
+/// Two copies of the looks are the same looks when their numbers are ([`Looks::digest`]): a drawing
+/// opened again, from memory or from the design's file, finds its pixels current when its bodies
+/// look as they did.
 #[derive(Clone, Debug)]
 struct DrawnFrom {
     serial: u64,
@@ -3418,7 +3484,8 @@ impl DrawnFrom {
     }
 
     fn same(&self, other: &DrawnFrom) -> bool {
-        self.serial == other.serial && Arc::ptr_eq(&self.looks, &other.looks) && self.dpi == other.dpi
+        let looks = Arc::ptr_eq(&self.looks, &other.looks) || self.looks.digest().is_some_and(|a| other.looks.digest() == Some(a));
+        self.serial == other.serial && self.dpi == other.dpi && looks
     }
 }
 
@@ -3429,31 +3496,47 @@ fn dpi_now(s: &Session) -> Option<f64> {
 }
 
 /// How the bodies of a world state stand and look in a picture: each body's geometry key and its
-/// colours, in the world state's order. Pictures drawn from equal looks are the same pixels. None,
+/// colours, in the world state's order. Pictures drawn from equal looks are the same pixels. No rows,
 /// equal to no other, when a body's geometry has no key or the bodies couldn't be read.
-#[derive(Debug)]
-struct Looks(Option<Vec<(u64, Look)>>);
+#[derive(Debug, Default)]
+struct Looks {
+    rows: Option<Vec<(u64, Look)>>,
+    /// The rows as a number, worked out once; for looks a design's file kept, the number alone.
+    digest: OnceLock<Option<u64>>,
+}
 
 /// A body's colours in a picture, as [`ProductScene`] gives them.
 type Look = ([u8; 3], f64, Option<OpaqueSurface>, Option<Transmission>, Vec<FaceAppearance>);
 
 impl PartialEq for Looks {
     fn eq(&self, other: &Looks) -> bool {
-        matches!((&self.0, &other.0), (Some(a), Some(b)) if a == b)
+        matches!((&self.rows, &other.rows), (Some(a), Some(b)) if a == b)
     }
 }
 
 impl Looks {
     /// `scene`'s, the bodies of world state `state` in its order.
     fn of(state: &ModelState, scene: Option<&ProductScene>) -> Looks {
-        let Some(scene) = scene.filter(|scene| scene.meshes.len() == state.bodies.len()) else { return Looks(None) };
+        let Some(scene) = scene.filter(|scene| scene.meshes.len() == state.bodies.len()) else { return Looks::default() };
         let look = |(body, mesh): (&solidcraft_doc::ModelBody, &solidcraft_render::ProductMesh)| {
             // Every field named, so a field the renderer gains stops the build here, to be decided: the
             // name never changes pixels, and the geometry key stands for the mesh.
             let solidcraft_render::ProductMesh { name: _, mesh: _, color, opacity, surface, transmission, faces } = mesh;
             Some((body.geometry_key()?, (*color, *opacity, *surface, *transmission, faces.clone())))
         };
-        Looks(state.bodies.iter().zip(&scene.meshes).map(look).collect())
+        Looks { rows: state.bodies.iter().zip(&scene.meshes).map(look).collect(), digest: OnceLock::new() }
+    }
+
+    /// Looks a design's file kept, as the number it kept ([`Looks::digest`]): equal to looks now
+    /// with that number, never to rows ([`PartialEq`]).
+    fn filed(digest: u64) -> Looks {
+        Looks { rows: None, digest: OnceLock::from(Some(digest)) }
+    }
+
+    /// The rows as a number ([`kept::number`]): the same in every run of one build, the only build
+    /// that reads a file's. None with no rows.
+    fn digest(&self) -> Option<u64> {
+        *self.digest.get_or_init(|| self.rows.as_ref().map(kept::number))
     }
 }
 
@@ -3620,18 +3703,39 @@ impl Cache {
         }
     }
 
-    /// Drawing `drawing`'s entries kept when it closed, back as its views' and dimensions', numbered
+    /// An empty cache whose file keeps `lines` ([`sheet_lines`]): the copy a save runs on.
+    pub(crate) fn saving(lines: Arc<Vec<(u64, SheetLines)>>) -> Cache {
+        Cache { saving: Some(lines), ..Cache::default() }
+    }
+
+    /// Drawing `d`'s entries kept when it closed, back as its views' and dimensions', numbered
     /// again from the cache's serial, which started over at the close. Drawn from a world state that
     /// has gone ([`Kept::closing`]), so each view is out of date until [`keep_what_shows_the_same`]
     /// finds it shows the same, and each dimension is read again once its view is up to date (its
     /// `view_serial`, from before the close, never matches its view's new one either). A held drawing
-    /// draws neither, so it shows them as they were.
-    fn take_kept(&mut self, drawing: u64) {
+    /// draws neither, so it shows them as they were. Lines none kept in this session since it opened
+    /// come from the design's file, if it kept any ([`kept::from_file`]). Pixels drawn for a view's
+    /// lines take the lines' new number: they are current again once the view is, when the bodies
+    /// look as they did and the sheet's dpi is the same ([`DrawnFrom::same`]). Says which views' lines
+    /// came from the file, which keeps no dimensions ([`read_filed_dimensions`]).
+    fn take_kept(&mut self, d: &Drawing) -> BTreeSet<u64> {
         self.section_prepared = SectionCaches::default();
-        let Kept { views, dimensions, sketches, fills } = self.kept.take(drawing);
+        let filed = self.filed.remove(&d.id);
+        let (kept, from_file) = match filed {
+            Some(filed) if self.kept.of(d.id).is_none() => {
+                let kept = kept::from_file(d, &filed);
+                let views: BTreeSet<u64> = kept.views.keys().copied().collect();
+                (kept, views)
+            }
+            _ => (self.kept.take(d.id), BTreeSet::new()),
+        };
+        let Kept { views, dimensions, sketches, fills } = kept;
         for (id, mut entry) in views {
             self.serial += 1;
-            entry.serial = self.serial;
+            let was = std::mem::replace(&mut entry.serial, self.serial);
+            for pixels in entry.pixels.values_mut().filter(|pixels| pixels.from.serial == was) {
+                pixels.from.serial = entry.serial;
+            }
             self.views.insert(id, entry);
         }
         for (id, mut entry) in dimensions {
@@ -3648,6 +3752,7 @@ impl Cache {
             let entry = SketchEntry { source: kept.source, context: kept.context, drawn: kept.drawn, serial: self.serial };
             self.sketches.insert(id, entry);
         }
+        from_file
     }
 
     /// `d` is deferred, and `state` isn't the one its last [`update`] took.
@@ -3860,8 +3965,10 @@ pub struct Standing {
 
 /// Each view of `d`, the drawing open, in id order, as the provider last drew it, whichever sheet it
 /// is on, and the dimensions and notes shown as they last were. It reads the cache, caught up first
-/// ([`catch_up`]): nothing is drawn. A view that drew but didn't fit its sheet's scene is as the last
-/// assembly left it, while that is still its sheet's scene ([`Cache::assembled`]).
+/// ([`catch_up`]): no view is drawn, though a held drawing whose views came back from the design's
+/// file reads their dimensions once ([`read_filed_dimensions`]). A view that drew but didn't fit its
+/// sheet's scene is as the last assembly left it, while that is still its sheet's scene
+/// ([`Cache::assembled`]).
 pub fn standing(s: &mut Session, d: &Drawing) -> Standing {
     forget_closed(s);
     let state = s.world_state().ok();
@@ -4710,14 +4817,52 @@ fn by_their_jobs(s: &Session, on: &[(u64, DrawnView, Vec2)]) -> BTreeSet<u64> {
 /// Brings the cache to `d`, the drawing open, and `state`, before anything reads or draws from it:
 /// the lines kept when `d` closed come back, and each of the views `on` that shows the same takes
 /// `state` ([`keep_what_shows_the_same`]). [`extract`], [`step`], [`begin`] and [`standing`] all start
-/// here, so each says the same of a view.
+/// here, so each says the same of a view. Lines that came from the design's file bring no dimensions,
+/// which a held drawing then reads once ([`read_filed_dimensions`]).
 fn catch_up(s: &mut Session, d: &Drawing, on: impl Iterator<Item = u64> + Clone, state: &Arc<ModelState>) {
     let cache = &mut s.drawing_scenes;
+    let mut filed = BTreeSet::new();
     if cache.drawing != Some(d.id) {
-        cache.take_kept(d.id);
+        filed = cache.take_kept(d);
         cache.drawing = Some(d.id);
     }
     keep_what_shows_the_same(s, on, state);
+    if !filed.is_empty() && s.drawing_scenes.holds(d, state) {
+        read_filed_dimensions(s, d, &filed, state);
+    }
+}
+
+/// The dimensions, notes and balloons of the views `filed` of `d`, whose lines came back from the
+/// design's file, read once through the frames they came back with, while `d` holds: the file keeps
+/// none and a held drawing reads none ([`Cache::holds`]), so its views up to date would show without
+/// them until an update. Those of a view out of date stay out of date with it, as do those of a view
+/// whose copy evaluates the design, which only its job reads.
+fn read_filed_dimensions(s: &mut Session, d: &Drawing, filed: &BTreeSet<u64>, state: &Arc<ModelState>) {
+    // Each of them, on whichever sheet, takes `state` when it shows the same.
+    keep_what_shows_the_same(s, filed.iter().copied(), state);
+    let on: Vec<(u64, DrawnView, Vec2)> = filed.iter().filter_map(|id| Some((*id, drawn_view(s, d, *id).ok()?, d.view_centre(*id).ok()?))).collect();
+    let (lettering, revision) = (Lettering::of(s, d), s.revision);
+    let jobs = by_their_jobs(s, &on);
+    let stale = s.drawing_scenes.stale_dimensions(d, &on, state, &lettering, revision);
+    let these: Vec<Annotation> = stale.into_iter().filter(|record| !jobs.contains(&record.view())).collect();
+    if these.is_empty() {
+        return;
+    }
+    let cache = &s.drawing_scenes;
+    let frame = |view: u64| cache.views.get(&view).and_then(|e| Some((e.drawn.frame?, e.view.line_group.value)));
+    // Clear of what each view draws, as `set_waiting_dimensions` reads them.
+    let near = all_neighbours(d, &cache.boxes(&on));
+    let shape = |view: u64| {
+        let neighbours = near.get(&view).map_or(&[][..], Vec::as_slice);
+        cache.views.get(&view).map_or_else(ViewShape::default, |e| e.drawn.shape(neighbours))
+    };
+    let lines = draw_dimensions(s, Some(&mut ViewSessions::new(s)), d, &these, frame, shape, false);
+    let cache = &mut s.drawing_scenes;
+    for (record, drawn) in these.into_iter().zip(lines) {
+        let Some(view_serial) = cache.views.get(&record.view()).map(|e| e.serial) else { continue };
+        cache.serial = cache.serial.wrapping_add(1);
+        cache.keep_dimensions(vec![record], vec![drawn], state, view_serial, &lettering, revision);
+    }
 }
 
 /// Sets the text of each dimension and note on `on` that waited for its font, once the search has
@@ -4758,9 +4903,9 @@ fn set_waiting_dimensions(s: &mut Session, d: &Drawing, on: &[(u64, DrawnView, V
 /// Each view of `on` drawn from another world state that showed what `state` shows takes `state`:
 /// drawn as it draws now, it is then up to date ([`Cache::fresh`]) and draws nothing. What a view
 /// shows is what it draws: the design as it places its parts, whose shown set is worked out once and
-/// kept for [`step`] to draw from, or its exploded view's (#13048), one for each exploded view behind.
-/// Each is worked out only when a view drawing it is behind. A view of another configuration is left
-/// behind: its copy evaluates the design, which only its job does ([`Job::run`]).
+/// kept for [`step`] to draw from, or its exploded view's (#13048), one for each exploded view behind
+/// ([`shows_now`]). Each is worked out only when a view drawing it is behind. A view of another
+/// configuration is left behind: its copy evaluates the design, which only its job does ([`Job::run`]).
 fn keep_what_shows_the_same(s: &mut Session, on: impl Iterator<Item = u64> + Clone, state: &Arc<ModelState>) {
     // Each by the key of the session it draws from, so a view of the active row is the design's.
     let behind: Vec<(u64, Choice, DrawnView)> = {
@@ -4830,7 +4975,7 @@ fn bodies(s: &mut Session, state: &Arc<ModelState>) -> (std::result::Result<Arc<
     if let (Err(why), Some(was)) = (&scene, &s.drawing_scenes.bodies) {
         return (Err(why.clone()), was.looks.clone());
     }
-    let looks = copy.world_state().map_or(Looks(None), |placed| Looks::of(&placed, scene.as_ref().ok()));
+    let looks = copy.world_state().map_or_else(|_| Looks::default(), |placed| Looks::of(&placed, scene.as_ref().ok()));
     let looks = match &s.drawing_scenes.bodies {
         Some(was) if *was.looks == looks => was.looks.clone(),
         _ => Arc::new(looks),
@@ -5059,6 +5204,68 @@ fn sheet_pictures(s: &mut Session, d: &Drawing, on: &[(u64, DrawnView, Vec2)], s
     (pictures.into(), waiting)
 }
 
+/// What view `view` shows now: what the session it draws from shows ([`ViewSessions::choice`]), the
+/// design as it places its parts or its copy in an exploded view, a position or a study step, each
+/// worked out once in `shown`. None for a view of another configuration: its copy evaluates the
+/// design, which only its view's job does ([`Choice::evaluates`]). With its overlays, as its job keys
+/// it ([`Job::run`]) and as [`keep_what_shows_the_same`] reads it: the rule the lines kept in the
+/// design's file are current by ([`sheet_lines`]).
+fn shows_now(
+    sessions: &mut ViewSessions,
+    shown: &mut BTreeMap<Choice, std::result::Result<ShownSet, Unmeasured>>,
+    view: &DrawnView,
+) -> Option<Arc<SourceKey>> {
+    let choice = sessions.choice(view);
+    if choice.evaluates() {
+        return None;
+    }
+    let set = shown.entry(choice).or_insert_with_key(|choice| sessions.drawing(choice).and_then(|(from, _)| crate::drawing_view::shown(from)));
+    let overlays = match &*set {
+        Ok(set) => crate::drawing_view::overlays(sessions, view, &set.of_view(view)),
+        Err(_) => Vec::new(),
+    };
+    SourceKey::of(set, overlays.iter().map(|(_, set)| set.as_ref().map_err(|why| *why)))
+}
+
+/// Each drawing's lines for the design's file to keep ([`solidcraft_io::SheetLines`]): the views
+/// that are current ([`kept::saved`]) of the drawing open, of those another Sheet tile shows
+/// ([`Cache::parked`]) and of those closed, and, for a drawing not opened since the design was, the
+/// lines its file kept, as they came. Nothing is drawn: a view not up to date is left out. A copy
+/// made to save the session has the session's ([`Cache::saving`]).
+pub(crate) fn sheet_lines(s: &Session) -> Arc<Vec<(u64, SheetLines)>> {
+    let cache = &s.drawing_scenes;
+    if let Some(saving) = &cache.saving {
+        return saving.clone();
+    }
+    // What each state of the design a view draws shows now ([`shows_now`]), worked out once each, and
+    // only for a drawing with lines to check.
+    let mut sessions = ViewSessions::new(s);
+    let mut shown = BTreeMap::new();
+    let mut lines = Vec::new();
+    for d in &s.doc.drawings {
+        let views = if cache.drawing == Some(d.id) {
+            Some(&cache.views)
+        } else if let Some(parked) = cache.parked.get(&d.id) {
+            Some(&parked.views)
+        } else {
+            cache.kept.of(d.id).map(|kept| &kept.views)
+        };
+        let Some(views) = views else {
+            if let Some(filed) = cache.filed.get(&d.id) {
+                lines.push((d.id, SheetLines::Kept(filed.clone())));
+            }
+            continue;
+        };
+        let saved = views.iter().filter_map(|(id, entry)| {
+            let view = drawn_view(s, d, *id).ok()?;
+            let now = shows_now(&mut sessions, &mut shown, &view)?;
+            kept::saved(*id, entry, &view, &now)
+        });
+        lines.push((d.id, SheetLines::Views(saved.collect())));
+    }
+    Arc::new(lines)
+}
+
 /// Drawings with real, still-open Sheet tiles retain their live scenes and request tokens.
 /// Legacy inline drawing sessions retain only their current cache, as before.
 fn live_scene_drawings(s: &Session) -> BTreeSet<u64> {
@@ -5100,6 +5307,7 @@ pub(crate) fn forget_closed(s: &mut Session) {
     let mut current = std::mem::take(&mut s.drawing_scenes);
     let mut parked = std::mem::take(&mut current.parked);
     let mut kept = std::mem::take(&mut current.kept);
+    let mut filed = std::mem::take(&mut current.filed);
     let retired: Vec<_> = parked.keys().copied().filter(|id| !live.contains(id) || s.doc.drawing(*id).is_none()).collect();
     for drawing in retired {
         if let Some(cache) = parked.remove(&drawing)
@@ -5123,8 +5331,10 @@ pub(crate) fn forget_closed(s: &mut Session) {
         current = s.open_drawing.and_then(|drawing| parked.remove(&drawing)).map(|cache| *cache).unwrap_or_default();
     }
     kept.retain(|drawing| s.doc.drawings.iter().any(|record| record.id == drawing));
+    filed.retain(|drawing, _| s.doc.drawing(*drawing).is_some());
     current.parked = parked;
     current.kept = kept;
+    current.filed = filed;
     s.drawing_scenes = current;
 }
 

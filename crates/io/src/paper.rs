@@ -17,6 +17,7 @@ pub use dxf::{DxfReport, paper_dxf};
 pub use pdf::{
     PdfMetadata, PdfOptions, PdfPictures, PdfReport, PdfText, paper_pdf, paper_pdf_pages, paper_pdf_pages_with, paper_pdf_pages_with_metadata,
 };
+pub(crate) use png::picture_png;
 pub use png::{DPI, MAX_PICTURE_DPI, MAX_POINTS, PICTURE_DPI, PngColour, PngOptions, PngReport, paper_png};
 pub use svg::{SvgReport, paper_svg, paper_svg_on};
 
