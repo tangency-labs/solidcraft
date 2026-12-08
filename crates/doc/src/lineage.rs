@@ -10,14 +10,12 @@
 //! sweep, the cap they are). Naming (`history_names`) reads it; nothing here samples geometry.
 
 use solidcraft_geom::prelude::*;
-use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 
 use cad_values::{Region2, Vec3};
-use solidcore_record::brep::history::{Failed, mark_shared_split};
 use solidcraft_feature_mesh_fit::ops::mesh::{FACE_ORDER_VERSION, ReconstructionKind};
 use solidcraft_kernel::Body;
-use solidcraft_kernel::history::{BodyHistory, Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History, Side};
+use solidcraft_kernel::history::{BodyHistory, Change, EdgeProv, FaceOrigin, FaceProv, History};
 
 use crate::SolvedSketch;
 
@@ -115,18 +113,18 @@ impl Lineage {
         Self::from_history(result.history()?.clone(), inputs)
     }
 
-    pub(crate) fn from_history(history: History, inputs: &[&Lineage]) -> Option<Lineage> {
+    pub(crate) fn from_history(mut history: History, inputs: &[&Lineage]) -> Option<Lineage> {
         if history.operands != inputs.len() {
             return None;
         }
+        // Each operand's operands come in at its place, all in one pass (#28865).
         let inners: Vec<&History> = inputs.iter().map(|input| &input.history).collect();
-        let history = match substitute_all(history, &inners) {
-            Ok(history) => history,
-            Err(e) => {
-                log::debug!("no lineage: {e}");
-                return None;
-            }
-        };
+        #[cfg(test)]
+        COMPOSED.with(|c| c.set(c.get() + history.faces.len() + history.edges.len()));
+        if let Err(e) = history.substitute_all(&inners) {
+            log::debug!("no lineage: {e}");
+            return None;
+        }
         let operands: Vec<Arc<Operand>> = inputs.iter().flat_map(|l| l.operands.iter().cloned()).collect();
         (history.operands == operands.len()).then_some(Lineage { history, operands, cap_pieces: Vec::new(), pieces: None })
     }
@@ -242,157 +240,9 @@ impl Lineage {
 
 #[cfg(test)]
 thread_local! {
-    /// Face and edge entries [`substitute_all`] composed on this thread.
+    /// Face and edge entries [`Lineage::from_history`] handed to [`History::substitute_all`] on
+    /// this thread, which composes each once.
     pub(crate) static COMPOSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// A face origin as origins of a composed operation, with the inner face's change where it came
-/// from one.
-type Mapped = Result<(Vec<FaceOrigin>, Option<Change>), Failed>;
-
-/// `history` composed with `inners[k]`, the history of the operation that made its operand `k`,
-/// for every `k`: what [`History::substitute`] gives for each operand in turn, last first, in one
-/// pass over the faces and edges rather than one per operand, which made a join of many bodies
-/// quadratic (#28865). Operand `j` of inner `k` is numbered after the inners before it, as the
-/// steps numbered it; it fails where one of the steps would.
-fn substitute_all(history: History, inners: &[&History]) -> Result<History, Failed> {
-    let n = inners.len();
-    if n == 0 {
-        return Ok(history);
-    }
-    #[cfg(test)]
-    COMPOSED.with(|c| c.set(c.get() + history.faces.len() + history.edges.len()));
-    let offsets: Vec<usize> = inners
-        .iter()
-        .scan(0, |next, inner| {
-            let at = *next;
-            *next += inner.operands;
-            Some(at)
-        })
-        .collect();
-    let total: usize = inners.iter().map(|inner| inner.operands).sum();
-    // An origin on an operand past the last moved past each step's operands.
-    let past = |op: usize| op - n + total;
-    let inner_face = |k: usize, face: usize| inners[k].faces.get(face).ok_or(Failed("a face origin lies outside the inner result"));
-    let inner_edge = |k: usize, edge: usize| inners[k].edges.get(edge).ok_or(Failed("an edge origin lies outside the inner result"));
-    // As `History::substitute` maps an origin on the operand it substitutes.
-    let map_face = |o: FaceOrigin| -> Mapped {
-        match o {
-            FaceOrigin::Face { operand: k, face } if k < n => {
-                let inner = inner_face(k, face)?;
-                Ok((inner.origins.iter().map(|x| x.map_operand(|op| op + offsets[k])).collect(), Some(inner.change)))
-            }
-            FaceOrigin::Offset { operand: k, face } if k < n => match inner_face(k, face)?.origins.as_slice() {
-                [FaceOrigin::Face { operand, face }] => Ok((vec![FaceOrigin::Offset { operand: operand + offsets[k], face: *face }], None)),
-                _ => Err(Failed("an offset of a face the inner operation generated or merged")),
-            },
-            FaceOrigin::Edge { operand: k, edge } if k < n => {
-                let origins = &inner_edge(k, edge)?.origins;
-                let pieces: Vec<FaceOrigin> = origins
-                    .iter()
-                    .map_while(|o| match o {
-                        EdgeOrigin::Edge { operand, edge } => Some(FaceOrigin::Edge { operand: operand + offsets[k], edge: *edge }),
-                        EdgeOrigin::Meet { .. } => None,
-                    })
-                    .collect();
-                if pieces.is_empty() || pieces.len() != origins.len() {
-                    return Err(Failed("a blend of an edge the inner operation generated"));
-                }
-                Ok((pieces, None))
-            }
-            other => Ok((vec![other.map_operand(past)], None)),
-        }
-    };
-    let mut faces = history.faces.iter().map(|f| composed_face(f, n, &map_face)).collect::<Result<Vec<_>, Failed>>()?;
-    mark_shared_split(&mut faces);
-    let side = |s: &Side| -> Result<Side, Failed> {
-        let mut origins = Vec::new();
-        for o in s.origins() {
-            origins.extend(map_face(*o)?.0);
-        }
-        Side::new(origins).ok_or(Failed("an edge meets a face the inner operation made from nothing"))
-    };
-    let edges = history
-        .edges
-        .iter()
-        .map(|e| -> Result<EdgeProv, Failed> {
-            let mut origins = BTreeSet::new();
-            for o in &e.origins {
-                match o {
-                    EdgeOrigin::Edge { operand: k, edge } if *k < n => {
-                        origins.extend(inner_edge(*k, *edge)?.origins.iter().map(|x| x.map_operand(|op| op + offsets[*k])));
-                    }
-                    EdgeOrigin::Edge { .. } => {
-                        origins.insert(o.map_operand(past));
-                    }
-                    EdgeOrigin::Meet { a, b } => {
-                        origins.insert(EdgeOrigin::meet(side(a)?, side(b)?));
-                    }
-                }
-            }
-            Ok(EdgeProv { faces: e.faces.clone(), origins: origins.into_iter().collect() })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(History { operands: total, faces, edges })
-}
-
-/// Face `f` of a history over `n` operands, composed as the per-operand steps compose it, before
-/// the last step marks the faces that share an origin `Split`. Each step gave every face a change
-/// from its change before and its origins after; a step that maps none of a face's origins leaves
-/// that change as it is once the first step (the last operand's) has put it in line with them, so
-/// that step and those on the face's own operands are replayed. A step's `Split` mark before the
-/// last is left out: it only stopped a later `Kept`, and the faces that shared that one origin
-/// share what it maps to, so the last step marks the face `Split` again.
-fn composed_face(f: &FaceProv, n: usize, map_face: &impl Fn(FaceOrigin) -> Mapped) -> Result<FaceProv, Failed> {
-    let operand = |o: &FaceOrigin| match *o {
-        FaceOrigin::Face { operand, .. } | FaceOrigin::Edge { operand, .. } | FaceOrigin::Offset { operand, .. } => Some(operand).filter(|k| *k < n),
-        FaceOrigin::Profile { .. } | FaceOrigin::Cap { .. } => None,
-    };
-    let is_face = |o: &FaceOrigin| matches!(o, FaceOrigin::Face { .. });
-    // The change a step gives: as `History::substitute` works it out.
-    let next = |before: Change, kept: bool, origins: usize, has_face: bool| {
-        if before == Change::Generated || !has_face {
-            Change::Generated
-        } else if origins > 1 {
-            Change::Merged
-        } else if kept {
-            Change::Kept
-        } else {
-            Change::Modified
-        }
-    };
-    // Origins a step will map, last operand first; the others no step maps, it only renumbers them.
-    let distinct: BTreeSet<FaceOrigin> = f.origins.iter().copied().collect();
-    let (mut pending, others): (Vec<FaceOrigin>, Vec<FaceOrigin>) = distinct.into_iter().partition(|o| operand(o).is_some());
-    pending.sort_by_key(|o| std::cmp::Reverse(operand(o)));
-    let mut origins = BTreeSet::new();
-    for o in others {
-        origins.extend(map_face(o)?.0);
-    }
-    let mut mapped_faces = origins.iter().filter(|o| is_face(o)).count();
-    let mut pending_faces = pending.iter().filter(|o| is_face(o)).count();
-    let mut left = pending.as_slice();
-    let mut change = f.change;
-    if left.first().and_then(operand) != Some(n - 1) {
-        change = next(change, change == Change::Kept, origins.len() + left.len(), mapped_faces + pending_faces > 0);
-    }
-    while let Some(k) = left.first().and_then(operand) {
-        let (now, later) = left.split_at(left.iter().take_while(|o| operand(o) == Some(k)).count());
-        let mut kept = change == Change::Kept;
-        for o in now {
-            let (mapped, inner) = map_face(*o)?;
-            kept &= inner.is_none_or(|c| c == Change::Kept);
-            pending_faces -= usize::from(is_face(o));
-            for x in mapped {
-                if origins.insert(x) && is_face(&x) {
-                    mapped_faces += 1;
-                }
-            }
-        }
-        left = later;
-        change = next(change, kept, origins.len() + left.len(), mapped_faces + pending_faces > 0);
-    }
-    Ok(FaceProv { origins: origins.into_iter().collect(), change })
 }
 
 /// A body made during a feature, with its lineage (`None`: not known; it is then named from
