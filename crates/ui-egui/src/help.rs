@@ -184,7 +184,7 @@ fn connect_one(view: &ConnectView, client: &'static str, file: &std::path::Path)
     let name = crate::ai_connect::client_name(client);
     let result = match &view.cli {
         Some(cli) => match setup::connect(&setup::Env::from_process(), cli, client, file) {
-            Ok(said) => (tr!("help.connect_done", name = name, detail = said).to_string(), false),
+            Ok(said) => (tr!("help.connect_done", name = name, detail = &said).to_string(), false),
             Err(e) => (format!("{name}: {e}"), true),
         },
         None => (view.problem.clone().unwrap_or_default(), true),
