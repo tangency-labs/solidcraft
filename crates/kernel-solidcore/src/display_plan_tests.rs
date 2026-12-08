@@ -1,14 +1,15 @@
-use solidcraft_geom::tess::EvaluateMesh as _;
+use crate::services::tess::EvaluateMesh as _;
 use std::collections::HashMap;
 
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_geom::Mesh;
 
+use crate::services::tess::from_kernel;
 use solidcore_record::brep::Curve;
 use solidcore_tess::PlanStats;
+use solidcore_tess::TessPlan;
 use solidcraft_geom::prelude::*;
-use solidcraft_geom::tess::TessPlan;
-use solidcraft_geom::tess::from_kernel;
+use solidcraft_kernel_api::DisplayPlan as _;
 
 use crate::history::BodyHistory;
 use crate::{Body, BoolOp};
@@ -16,7 +17,7 @@ use crate::{Body, BoolOp};
 /// The mesher's plan of `b` at chord tolerance `tol` and, when given, a facet angle: its public
 /// entry with the tolerance as given (a size of 0 leaves the chord as it is).
 fn plan(b: &solidcore_record::brep::Brep, tol: f64, angle: Option<f64>) -> crate::Result<(TessPlan, PlanStats)> {
-    Ok(solidcore_tess::plan(b, &crate::MeshTolerance { chord: tol, angle }, 0.0)?)
+    solidcore_tess::plan(b, &crate::MeshTolerance { chord: tol, angle }, 0.0).map_err(crate::tess_error)
 }
 
 /// Every triangle edge, with vertices merged by exact position, is shared by exactly two
@@ -485,13 +486,13 @@ fn iso_groove(p: f64, d: f64, wall: f64, internal: bool) -> [(f64, f64); 4] {
 /// parabolic segment) that flat triangles bridge rather than follow: a face no wider than its
 /// chords sag (the thread's crest band where it runs out through the block's end, 0.06 mm sag
 /// at 0.1) takes up to that much more or less area however it is triangulated inside.
-fn assert_faces_lie_flat(name: &str, plan: &solidcraft_geom::tess::TessPlan, tol: f64) {
+fn assert_faces_lie_flat(name: &str, plan: &TessPlan, tol: f64) {
     for fp in &plan.faces {
         let Some(s) = fp.surface.and_then(|i| plan.surfaces.get(i as usize)) else { continue };
         let at = |i: u32| {
             fp.fixed.get(i as usize).copied().unwrap_or_else(|| {
                 let q = fp.uv[i as usize];
-                solidcraft_geom::tess::from_kernel(s.eval(q[0], q[1]).0)
+                crate::services::tess::from_kernel(s.eval(q[0], q[1]).0)
             })
         };
         let (mut flat, mut surface) = (0.0, 0.0);
@@ -508,7 +509,7 @@ fn assert_faces_lie_flat(name: &str, plan: &solidcraft_geom::tess::TessPlan, tol
                     for &(di, dj) in pieces {
                         let (x, y) = ((i as f64 + di) / N as f64, (j as f64 + dj) / N as f64);
                         let q = [a[0] + (b[0] - a[0]) * x + (c[0] - a[0]) * y, a[1] + (b[1] - a[1]) * x + (c[1] - a[1]) * y];
-                        if let Some((_, su, sv)) = s.derivs(q[0], q[1]).map(solidcraft_geom::tess::from_kernel3) {
+                        if let Some((_, su, sv)) = s.derivs(q[0], q[1]).map(crate::services::tess::from_kernel3) {
                             surface += su.cross(sv).len() * area / (N * N) as f64;
                         }
                     }
@@ -558,7 +559,11 @@ fn a_modelled_thread_in_a_bore_meshes_inside_its_block() {
         let m = closed_display_mesh("thread in a bore", &body, tol);
         let chord = max_chord(&body, &m);
         assert!(chord <= tol * 1.05, "thread in a bore at {tol}: chord {chord}");
-        assert_faces_lie_flat("thread in a bore", &ok(body.mesh_plan(&crate::MeshTolerance { chord: tol, angle: Some(crate::DISPLAY_ANGLE) })), tol);
+        assert_faces_lie_flat(
+            "thread in a bore",
+            &TessPlan::from_data(&ok(body.mesh_plan(&crate::MeshTolerance { chord: tol, angle: Some(crate::DISPLAY_ANGLE) }))),
+            tol,
+        );
     }
 }
 
@@ -583,7 +588,11 @@ fn a_thread_root_band_running_out_through_an_end_face_lies_on_its_surface() {
         let chord = max_chord(&body, &m);
         assert!(chord <= tol * 1.05, "thread run out at {tol}: chord {chord}");
         assert!(m.triangles.len() < 60_000, "thread run out at {tol}: {} triangles", m.triangles.len());
-        assert_faces_lie_flat("thread run out", &ok(body.mesh_plan(&crate::MeshTolerance { chord: tol, angle: Some(crate::DISPLAY_ANGLE) })), tol);
+        assert_faces_lie_flat(
+            "thread run out",
+            &TessPlan::from_data(&ok(body.mesh_plan(&crate::MeshTolerance { chord: tol, angle: Some(crate::DISPLAY_ANGLE) }))),
+            tol,
+        );
     }
 }
 
@@ -923,7 +932,7 @@ fn public_exact_face_and_edge_adapters_preserve_boundaries_and_parameters() {
         let ids: Vec<_> = (0..mesh.edges.len()).collect();
         let curves = crate::edge_geometry(&body, &ids).unwrap();
         for ((curve, polyline), source) in curves.iter().zip(&mesh.edges).zip(&body.record().edges) {
-            let exact = solidcraft_kernel_services::brep::eval::CurveEval::new(source.parameters()).unwrap();
+            let exact = solidcore_ops::eval_curve::ExactCurve::read(source.parameters()).unwrap();
             for fraction in [0.0, 0.21, 0.67, 1.0] {
                 let [a, b] = source.interval;
                 let parameter = a * (1.0 - fraction) + b * fraction;
@@ -1126,5 +1135,50 @@ fn an_oblique_clevis_meshes_after_a_step_round_trip() {
         assert!(!export.triangles.is_empty(), "{name}");
         assert!(stats.lenient.is_empty(), "{name}: {:?}", stats.lenient);
         assert_watertight(&export, name);
+    }
+}
+
+/// #14915: a sphere of radius 20 sunk 0.1 mm into a 60 x 60 x 10 plate meets the plate's top at
+/// about 5.7° round a circle of radius about 2 mm. The export mesh (solidcore-tess's `mesh`, which
+/// aims for 25° angles, and these faces have no boundary corner sharper than 90°) used to put
+/// needles under 1° into the top face along that circle and folded facets at a chord of 0.098 mm.
+/// At each reported chord every triangle keeps an angle near the aim, faces its own side, and the
+/// mesh is closed with the body's volume (60·60·10 + 4/3·π·20³ − the 0.1 mm cap, π·0.1²·(60 − 0.1)/3).
+#[test]
+fn a_sphere_meeting_a_plate_at_a_shallow_angle_exports_without_needles_or_folds() {
+    let plate = ok(crate::box_solid(Vec3::new(-30.0, -30.0, -10.0), Vec3::new(30.0, 30.0, 0.0)));
+    let center = Vec3::new(0.0, 0.0, 19.9);
+    let ball = ok(crate::sphere(center, 20.0));
+    let Some(part) = ok(crate::boolean(&plate, &ball, BoolOp::Union)) else { panic!("join") };
+    let volume = 36_000.0 + 4.0 / 3.0 * PI * 8000.0 - PI * 0.01 * 59.9 / 3.0;
+    assert!((ok(crate::measure(&part)).volume - volume).abs() < 0.01);
+    for chord in [0.085, 0.098, 0.110] {
+        let name = format!("chord {chord}");
+        let (m, stats) = ok(part.export_mesh(&crate::MeshSpec::chord(chord)));
+        assert!(stats.lenient.is_empty(), "{name}: {:?}", stats.lenient);
+        assert_watertight(&m, &name);
+        let measured = m.measure();
+        assert!((measured.volume - volume).abs() <= measured.area * chord, "{name}: volume {} vs {volume}", measured.volume);
+        let mut smallest = 180f64;
+        for t in &m.triangles {
+            let [a, b, c] = t.map(|i| m.positions[i as usize]);
+            let corner = |p: Vec3, q: Vec3, r: Vec3| ((q - p).dot(r - p) / ((q - p).len() * (r - p).len())).clamp(-1.0, 1.0).acos().to_degrees();
+            smallest = smallest.min(corner(a, b, c)).min(corner(b, c, a)).min(corner(c, a, b));
+            let n = (b - a).cross(c - a);
+            let mid = (a + b + c) * (1.0 / 3.0);
+            // The side each triangle must face: up on the plate's top, down on its bottom, out
+            // of the sphere above the plate and out of the box on its sides.
+            let out = if [a, b, c].iter().all(|p| p.z.abs() < 1e-6) {
+                Vec3::Z
+            } else if [a, b, c].iter().all(|p| (p.z + 10.0).abs() < 1e-6) {
+                -Vec3::Z
+            } else if mid.z > 0.05 {
+                mid - center
+            } else {
+                Vec3::new(mid.x, mid.y, 0.0)
+            };
+            assert!(n.dot(out) > 0.0, "{name}: folded facet {a:?} {b:?} {c:?}");
+        }
+        assert!(smallest > 20.0, "{name}: a needle of {smallest:.3}°");
     }
 }

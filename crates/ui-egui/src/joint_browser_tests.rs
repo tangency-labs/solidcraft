@@ -468,6 +468,87 @@ fn each_placement_lists_the_joints_that_attach_it() {
     assert_eq!(rows("Joints").len(), 3, "the root's, A's and C's");
 }
 
+/// A joint lights the faces it was picked on (#27919): each side's face on its own placement's
+/// body, found by the name the joint stores. Picking the joint adds them to what the view shows
+/// as selected; hovering its row or its symbol lights the same faces.
+#[test]
+fn a_joint_lights_the_faces_it_was_picked_on() {
+    let mut h = harness();
+    let hinge = id(&h, "Hinge");
+    let joint = h.app.session.doc.assembly.joints.iter().find(|j| j.id == hinge).cloned().unwrap();
+    let face_of = |side: &solidcraft_engine::doc::joints::JointOrigin| match &side.snap {
+        solidcraft_engine::doc::joints::Snap::FaceCenter { face: Some(f), .. } => f.clone(),
+        other => panic!("Hinge was picked on faces: {other:?}"),
+    };
+    let (face_a, face_b) = (face_of(&joint.a), face_of(&joint.b));
+
+    let lit = crate::joint_references::references(&h.app, hinge);
+    assert_eq!(lit.len(), 2, "one face for each side: {lit:?}");
+    let st = crate::open_meshing::shown_world(&h.app);
+    let named = |sel: &solidcraft_engine::Sel| match sel {
+        solidcraft_engine::Sel::Face { body, index, .. } => {
+            let b = st.bodies.iter().find(|b| b.name == *body).unwrap();
+            solidcraft_engine::doc::naming::face_names(b)[*index].clone()
+        }
+        other => panic!("a face, not {other:?}"),
+    };
+    assert_eq!((named(&lit[0]), named(&lit[1])), (face_a, face_b), "each face is the one the joint stores");
+    let a_bodies = h.app.session.occurrence_bodies(&[occurrence(&h, "A:1")], false).unwrap();
+    let b_bodies = h.app.session.occurrence_bodies(&[occurrence(&h, "B:1")], false).unwrap();
+    let body = |sel: &solidcraft_engine::Sel| match sel {
+        solidcraft_engine::Sel::Face { body, .. } => body.clone(),
+        _ => String::new(),
+    };
+    assert!(a_bodies.contains(&body(&lit[0])) && b_bodies.contains(&body(&lit[1])), "on A's body and B's body");
+
+    // Picked: the faces are shown as selected, and no longer once the pick goes.
+    let shown = |h: &Harness| h.app.highlighted();
+    assert!(lit.iter().all(|f| !shown(&h).contains(f)));
+    h.app.tree.picked_joints = vec![hinge];
+    assert!(lit.iter().all(|f| shown(&h).contains(f)), "a picked joint lights its faces");
+    h.app.tree.picked_joints.clear();
+    assert!(lit.iter().all(|f| !shown(&h).contains(f)));
+
+    // Hovered: its Browser row or its symbol in the view.
+    assert_eq!(crate::joint_references::hovered_joint(&h.app), None);
+    h.app.viewport.hover_glyph = Some(hinge);
+    assert_eq!(crate::joint_references::hovered_joint(&h.app), Some(hinge), "the symbol under the pointer");
+    h.app.viewport.hover_glyph = None;
+    h.app.viewport.hover_joint = Some(hinge);
+    assert_eq!(crate::joint_references::hovered_joint(&h.app), Some(hinge), "the Browser row under the pointer");
+
+    // A joint that is gone lights nothing.
+    assert!(crate::joint_references::references(&h.app, u64::MAX).is_empty());
+}
+
+/// A joint picked on edges lights those edges while its row is hovered, not only its faces.
+#[test]
+fn a_hovered_joint_lights_the_edges_it_was_picked_on() {
+    use solidcraft_engine::doc::joints::Snap;
+    let mut h = harness();
+    let hinge = id(&h, "Hinge");
+    let st = crate::open_meshing::shown_world(&h.app);
+    let edge_on = |occ: &str| {
+        let bodies = h.app.session.occurrence_bodies(&[occurrence(&h, occ)], false).unwrap();
+        let b = st.bodies.iter().find(|b| bodies.contains(&b.name)).unwrap();
+        solidcraft_engine::doc::naming::edge_names(b)[0].clone()
+    };
+    let (edge_a, edge_b) = (edge_on("A:1"), edge_on("B:1"));
+    drop(st);
+    let doc = std::sync::Arc::make_mut(&mut h.app.session.doc);
+    let joint = doc.assembly.joints.iter_mut().find(|j| j.id == hinge).unwrap();
+    for (side, edge) in [(&mut joint.a, edge_a), (&mut joint.b, edge_b)] {
+        side.snap = Snap::Edge { pick: cad_values::Vec3::new(0.0, 0.0, 0.0), edge: Some(edge), face: None, corner: None, axis: None };
+    }
+    let lit = crate::joint_references::references(&h.app, hinge);
+    assert!(lit.len() == 2 && lit.iter().all(|x| matches!(x, solidcraft_engine::Sel::Edge { .. })), "one edge for each side: {lit:?}");
+
+    let lines = |h: &Harness| crate::viewport::build_highlight(&h.app).merged().lines.len();
+    let dark = lines(&h);
+    h.app.viewport.hover_joint = Some(hinge);
+    assert!(lines(&h) > dark, "hovering the joint's row lights its edges");
+}
+
 mod delete {
     //! Joint history and Browser selection must be the target of the Delete key.
     use serde_json::{Value, json};
@@ -1148,6 +1229,31 @@ fn dragging_a_datum_moves_it_on_its_plane_in_one_step() {
     assert!(h.app.dialog.is_none(), "a drag opens no tool");
     h.app.run("edit.undo", json!({})).unwrap();
     assert_eq!(h.app.session.doc.annotations.planes[0].datums[0].at, [40.0, -10.0]);
+}
+
+/// RFC 0025 §4.6 (S1W): a weld's symbol is drawn on the model at its joint, from the weld's own
+/// record, and listed under Weld Symbols in the root's Annotations folder; that group's eye hides
+/// them all, one undo step.
+#[test]
+fn a_welds_symbol_is_drawn_at_its_joint_and_its_eye_hides_it() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    let id = h.app.run("weld.create", json!({"weld_type": "fillet", "size": {"a": "4"}, "picks": {"line": [{"point": [40, 0, 30]}]}})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    h.frames(3);
+    let rect = crate::model_weld_symbols::drawn_rect(id).expect("the symbol is drawn");
+    assert!(rect.width() > 10.0 && rect.height() > 10.0, "{rect:?}");
+    assert!(crate::scenario::handle_at("row:Weld Symbols").is_some(), "{:?}", crate::browser::drawn_rows());
+    assert!(crate::scenario::handle_at("row:W1").is_some());
+    let steps = h.app.session.undo.len();
+    click(&mut h, "eye:Weld Symbols");
+    h.frames(2);
+    assert!(!crate::model_weld_symbols::shown(&h.app), "the group's eye hides them");
+    assert!(crate::model_weld_symbols::drawn_rect(id).is_none());
+    assert_eq!(h.app.session.undo.len(), steps + 1);
 }
 
 /// RFC 0025: what is lost reads lost, never vanishes. A plane whose construction plane is deleted

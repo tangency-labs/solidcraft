@@ -25,7 +25,14 @@ fn edge() -> ModelEdge {
 }
 
 fn corner() -> ModelPoint {
-    ModelPoint { body: "B".into(), origin_feature: 1, edges: vec!["e".into(), "f".into()], centre: false, end_of_first: None, path: Vec::new() }
+    ModelPoint::Body(solidcraft_doc::drawing::dimension::BodyPoint {
+        body: "B".into(),
+        origin_feature: 1,
+        edges: vec!["e".into(), "f".into()],
+        centre: false,
+        end_of_first: None,
+        path: Vec::new(),
+    })
 }
 
 fn face() -> ModelFace {
@@ -59,7 +66,7 @@ fn laid(dimension: &Dimension, resolved: &Resolved, frame: &ViewFrame) -> Option
 
 /// `dimension` on paper in the built-in font, in English, at `rotation` degrees and `direction`.
 fn laid_as(dimension: &Dimension, resolved: &Resolved, frame: &ViewFrame, rotation: f64, direction: TextDirection) -> Option<OnPaper> {
-    paper_group(dimension, resolved, frame, rotation, LineGroup::DEFAULT, direction, &PaperFonts::new("", "en", true), ViewShape::default())
+    paper_group(dimension, resolved, frame, rotation, None, LineGroup::DEFAULT, direction, &PaperFonts::new("", "en", true), ViewShape::default())
 }
 
 fn drawn(kind: DimensionKind, offset: f64, points: &[[f64; 2]], text: &str, scale: &str) -> Group {
@@ -95,6 +102,7 @@ fn a_dimensions_lines_are_its_groups_thin_line() {
             &read(&[[0.0, 0.0], [40.0, 0.0]], "40.00"),
             &view_at("1:1"),
             0.0,
+            None,
             group,
             TextDirection::Aligned,
             &PaperFonts::new("", "en", true),
@@ -490,7 +498,7 @@ fn an_ordinate_leader_on_a_turned_view_starts_past_its_outline() {
     let leaders = |shape| {
         let d = dimension(kind.clone(), 10.0, TextPlace::Centred);
         let mut lines =
-            parts(&paper_group(&d, &r, &view_at("1:1"), 90.0, LineGroup::DEFAULT, TextDirection::Aligned, &fonts, shape).unwrap().group).0;
+            parts(&paper_group(&d, &r, &view_at("1:1"), 90.0, None, LineGroup::DEFAULT, TextDirection::Aligned, &fonts, shape).unwrap().group).0;
         lines.sort_by(|a, b| a[0].y.total_cmp(&b[0].y));
         lines
     };
@@ -532,7 +540,7 @@ fn an_ordinate_set_on_a_view_turned_45_degrees_stands_10_past_its_outline() {
     let shape = ViewShape { boundary: Some(corners.into_iter().collect()), lines: Some(&outline), neighbours: &[] };
     let d = dimension(kind, 10.0, TextPlace::Centred);
     let fonts = PaperFonts::new("", "en", true);
-    let lines = parts(&paper_group(&d, &r, &view_at("1:1"), 45.0, LineGroup::DEFAULT, TextDirection::Aligned, &fonts, shape).unwrap().group).0;
+    let lines = parts(&paper_group(&d, &r, &view_at("1:1"), 45.0, None, LineGroup::DEFAULT, TextDirection::Aligned, &fonts, shape).unwrap().group).0;
     let back = |p: Vec2| Vec2::new(cos * p.x + sin * p.y, -sin * p.x + cos * p.y);
     assert_eq!(lines.len(), 2, "{lines:?}");
     for line in &lines {
@@ -973,7 +981,8 @@ fn off_the_line(layout: &Layout, p: Vec2) -> f64 {
 fn a_dragged_dimension_lays_out_where_it_was_dragged() {
     let (frame, fonts) = (view_at("1:1"), PaperFonts::new("", "en", true));
     let after = |d: &Dimension, r: &Resolved, drag: Drag| {
-        let (offset_mm, text) = dragged(d, r, &frame, 0.0, TextDirection::Aligned, &fonts, drag).unwrap_or_else(|why| panic!("{drag:?}: {why:?}"));
+        let (offset_mm, text) =
+            dragged(d, r, &frame, 0.0, None, TextDirection::Aligned, &fonts, drag).unwrap_or_else(|why| panic!("{drag:?}: {why:?}"));
         laid(&Dimension { offset_mm, text, ..d.clone() }, r, &frame).unwrap().layout
     };
     let at = Vec2::new;
@@ -999,7 +1008,7 @@ fn a_dragged_dimension_lays_out_where_it_was_dragged() {
             assert!(off_the_line(&after(&d, &shaft, Drag::Line(p)), p) < 1e-9, "{p:?}");
             assert!(box_centre(&after(&d, &shaft, Drag::Text(p))).dist(p) < 1e-9, "{p:?}");
         }
-        assert_eq!(dragged(&d, &shaft, &frame, 0.0, TextDirection::Aligned, &fonts, Drag::Line(at(20.0, 0.0))), Err(NotDragged::BetweenEnds));
+        assert_eq!(dragged(&d, &shaft, &frame, 0.0, None, TextDirection::Aligned, &fonts, Drag::Line(at(20.0, 0.0))), Err(NotDragged::BetweenEnds));
     }
 
     // An angle and a cone, each with its vertex at the origin.
@@ -1035,7 +1044,7 @@ fn a_dragged_dimension_lays_out_where_it_was_dragged() {
     let p = at(25.0, -12.0);
     let moved = after(&chain, &holes, Drag::Line(p));
     assert!(moved.arrows.len() == 6 && moved.arrows.iter().all(|(tip, _)| close(tip.y, p.y)), "{moved:?}");
-    assert_eq!(dragged(&chain, &holes, &frame, 0.0, TextDirection::Aligned, &fonts, Drag::Text(p)), Err(NotDragged::ChainText));
+    assert_eq!(dragged(&chain, &holes, &frame, 0.0, None, TextDirection::Aligned, &fonts, Drag::Text(p)), Err(NotDragged::ChainText));
 }
 
 /// Any measured points and offsets, at the sizes and shapes that break layouts (zero spans, equal
@@ -1077,7 +1086,7 @@ fn hostile_points_and_offsets_never_panic() {
             let d = dimension(kind, offset, text);
             let direction = if next() % 2 == 0 { TextDirection::Aligned } else { TextDirection::Unidirectional };
             for drag in [Drag::Text(to), Drag::Line(to)] {
-                let _ = dragged(&d, &read(&points, "1"), &view_at("1:5"), 0.0, direction, &fonts, drag);
+                let _ = dragged(&d, &read(&points, "1"), &view_at("1:5"), 0.0, None, direction, &fonts, drag);
             }
             if let Some(on) = laid_as(&d, &read(&points, "1"), &view_at("1:5"), 0.0, direction) {
                 let layout = on.layout;
@@ -1161,7 +1170,7 @@ fn unidirectional_drag_and_rotated_view_keep_text_horizontal() {
         assert_eq!(lines_as(&on.layout, LineRole::Dimension).len(), 2, "rotation {rotation}: {:?}", on.layout);
 
         for p in [at(25.0, 30.0), at(-15.0, 20.0)] {
-            let (offset_mm, text) = dragged(&d, &r, &frame, rotation, TextDirection::Unidirectional, &fonts, Drag::Text(p)).unwrap();
+            let (offset_mm, text) = dragged(&d, &r, &frame, rotation, None, TextDirection::Unidirectional, &fonts, Drag::Text(p)).unwrap();
             let moved = laid_as(&Dimension { offset_mm, text, ..d.clone() }, &r, &frame, rotation, TextDirection::Unidirectional).unwrap();
             assert!(box_centre(&moved.layout).dist(p) < 1e-9, "rotation {rotation} {p:?}: {:?}", moved.layout);
             assert!(close(runs(&moved.group)[0].angle, 0.0), "rotation {rotation} {p:?}");

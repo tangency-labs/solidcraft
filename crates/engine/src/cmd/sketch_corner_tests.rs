@@ -961,10 +961,10 @@ fn a_fillet_where_a_line_runs_on_smoothly_into_a_conic_is_refused() {
     assert_eq!(sk(&s), before);
 }
 
-/// A chamfer cuts a corner with a conic or a spline side as a fillet rounds it: each side
+/// A chamfer cuts a corner with an arc, a conic or a spline side as a fillet rounds it: each side
 /// is cut back exactly, in place, to its point at the chamfer distance from the corner (straight
 /// distance), and a line joins the two cut ends. A spline side stays one spline, its kept part on
-/// the spline as drawn; a conic stays a conic; the corner goes. Two distances go to the sides in
+/// the spline as drawn; a conic stays a conic, an arc an arc on its circle; the corner goes. Two distances go to the sides in
 /// the order the corner names them.
 #[test]
 fn a_chamfer_cuts_a_corner_with_a_curved_side_exactly() {
@@ -979,8 +979,16 @@ fn a_chamfer_cuts_a_corner_with_a_curved_side_exactly() {
         curves(&run(s, "sketch.spline.control_point", json!({"points": [[0, 0], [10, 5], [20, -3], [30, 4], [40, 0]], "connect": false})))[0].clone()
     };
     let conic = |s: &mut Session| curves(&run(s, "sketch.conic", json!({"start": [0, 0], "apex": [20, 10], "end": [40, 0], "rho": 0.5})))[0].clone();
-    let cases: [(&str, fn(&mut Session) -> String, (f64, f64)); 4] =
-        [("fit", fit, (3.0, 3.0)), ("control", control, (2.0, 2.0)), ("conic", conic, (3.0, 2.0)), ("fit two", fit, (4.0, 1.5))];
+    // Drawn counter-clockwise (bulging down), so its end is at (40, 0) as the others' are.
+    let arc = |s: &mut Session| curves(&run(s, "sketch.arc.three_point", json!({"start": [0, 0], "end": [40, 0], "through": [20, -10]})))[0].clone();
+    let cases: [(&str, fn(&mut Session) -> String, (f64, f64)); 6] = [
+        ("fit", fit, (3.0, 3.0)),
+        ("control", control, (2.0, 2.0)),
+        ("conic", conic, (3.0, 2.0)),
+        ("fit two", fit, (4.0, 1.5)),
+        ("arc", arc, (3.0, 3.0)),
+        ("arc two", arc, (2.5, 4.0)),
+    ];
     for (name, draw, (da, db)) in cases {
         let mut s = new_sketch();
         let curve = draw(&mut s);
@@ -1019,6 +1027,48 @@ fn a_chamfer_cuts_a_corner_with_a_curved_side_exactly() {
         assert_eq!(after.curves.len(), before.curves.len() + 1, "{name}: one line is added, nothing else");
         assert!(solved(&s), "{name}");
     }
+}
+
+/// Two arcs meeting at a corner are chamfered as an arc and a line are: both stay arcs on their
+/// own circles, cut back to the chamfer distance from the corner, and a line joins them. An arc
+/// whose length is dimensioned is refused, with nothing changed: the chamfer would shorten what
+/// the dimension measures.
+#[test]
+fn a_chamfer_cuts_a_corner_of_two_arcs_and_keeps_arc_dimensions_whole() {
+    let mut s = new_sketch();
+    // Away from the origin: a corner on it is held there, and could not go.
+    let a1 = curves(&run(&mut s, "sketch.arc.three_point", json!({"start": [90, 0], "end": [100, 0], "through": [95, -5]})))[0].clone();
+    let a2 = curves(&run(&mut s, "sketch.arc.three_point", json!({"start": format!("{a1}.end"), "end": [110, 0], "through": [105, 2]})))[0].clone();
+    let before = sk(&s);
+    let circle = |k: &solidcraft_sketch::Sketch, id: &str| {
+        let CurveKind::Arc { c, a, .. } = k.curves[k.curve_index(id).unwrap()].kind else { panic!("{id} is an arc") };
+        (k.point(c).unwrap(), k.point(c).unwrap().dist(k.point(a).unwrap()))
+    };
+    let corner = Vec2::new(100.0, 0.0);
+    let out = run(&mut s, "sketch.chamfer.two_distance", json!({"a": a1, "b": a2, "distance": 2, "distance2": 3}));
+    let after = sk(&s);
+    let line = after.curve_index(&curves(&out)[0]).unwrap();
+    let CurveKind::Line { a, b } = after.curves[line].kind else { panic!("the chamfer is a line: {out}") };
+    let (ta, tb) = (after.point(a).unwrap(), after.point(b).unwrap());
+    assert!((ta.dist(corner) - 2.0).abs() < 1e-9 && (tb.dist(corner) - 3.0).abs() < 1e-9, "{ta:?} {tb:?}");
+    for (id, end) in [(&a1, ta), (&a2, tb)] {
+        let ((c0, r0), (c1, r1)) = (circle(&before, id), circle(&after, id));
+        assert!(c0.dist(c1) < 1e-9 && (r0 - r1).abs() < 1e-9, "{id} stays on its circle");
+        assert!((c1.dist(end) - r1).abs() < 1e-9, "{id}: the chamfer starts on its circle");
+    }
+    assert!(after.points.iter().all(|p| p.pos.dist(corner) > 1e-6), "the corner goes");
+    assert!(solved(&s));
+    let mut s = new_sketch();
+    let l = curves(&run(&mut s, "sketch.line", json!({"points": [[0, 20], [0, 10]]})))[0].clone();
+    let a = curves(&run(&mut s, "sketch.arc.three_point", json!({"start": format!("{l}.end"), "end": [10, 0], "through": [7.0710678, 7.0710678]})))
+        [0]
+    .clone();
+    let r = run(&mut s, "sketch.dimension", json!({"entities": [a.clone(), format!("{a}.end")], "value": std::f64::consts::FRAC_PI_2 * 10.0}));
+    assert_eq!(r["type"], "ArcLengthDimension", "{r}");
+    let before = sk(&s);
+    let e = s.execute("sketch.chamfer.equal_distance", &json!({"a": l, "b": a, "distance": 2})).unwrap_err().to_string();
+    assert!(e.contains("measures how far"), "{e}");
+    assert_eq!(sk(&s), before);
 }
 
 /// A fit point spline side is rounded like a control point spline: it becomes the control point
@@ -1435,4 +1485,305 @@ fn a_fillet_on_3d_lines_refuses_what_has_no_corner_to_round() {
         json!({"a": c[0], "b": c[1], "distance": 5}),
         "not supported yet: chamfering 3D or linked sketch curves",
     );
+}
+
+/// Two whole circles that cross (#2379): each loses its shorter piece between the crossings, as
+/// two lines that run past each other do, and both crossings are rounded alike, tangent outside
+/// both circles. Circles that don't cross or only touch, a circle and a line, and another curve
+/// across the piece that would go are refused and change nothing.
+#[test]
+fn a_fillet_of_two_crossing_circles_rounds_both_crossings() {
+    use std::f64::consts::PI;
+    let mut s = new_sketch();
+    let a = curves(&run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 30})))[0].clone();
+    let b = curves(&run(&mut s, "sketch.circle.center", json!({"center": [40, 0], "radius": 30})))[0].clone();
+    let dof = run(&mut s, "sketch.inspect", json!({}))["dof"].clone();
+    let r = run(&mut s, "sketch.fillet", json!({"a": a, "b": b, "radius": "10 mm"}));
+    assert_eq!(r["sketch"]["dof"], dof, "{r}");
+    assert!(solved(&s));
+    let k = sk(&s);
+    assert_eq!(k.curves.len(), 4, "two arcs of the circles and two rounds");
+    // A round 10 mm outside both: its centre 40 mm from both centres, at (20, ±√1200).
+    let h = 1200f64.sqrt();
+    let arcs = curves(&r);
+    let mut tops = Vec::new();
+    for id in &arcs {
+        let i = k.curve_index(id).unwrap();
+        let CurveKind::Arc { c, .. } = k.curves[i].kind else { panic!("{id} is an arc") };
+        let p = k.point(c).unwrap();
+        assert!((p.x - 20.0).abs() < 1e-7 && (p.y.abs() - h).abs() < 1e-7, "{id} centre {p:?}");
+        assert!((k.radius(i).unwrap() - 10.0).abs() < 1e-7);
+        tops.push(p.y > 0.0);
+    }
+    assert_eq!(tops.len(), 2);
+    assert_ne!(tops[0], tops[1], "one round at each crossing");
+    for id in [&a, &b] {
+        let i = k.curve_index(id).unwrap();
+        assert!(matches!(k.curves[i].kind, CurveKind::Arc { .. }), "{id} is cut to an arc");
+    }
+    // The outline: both discs, less their lens, and the two webs the rounds fill (a triangle of
+    // the three centres, each side 40 mm, less the circles' and the round's 60° sectors in it).
+    let lens = 2.0 * 900.0 * (2.0f64 / 3.0).acos() - 20.0 * 2000f64.sqrt();
+    let web = 0.5 * 40.0 * h - (900.0 * PI / 3.0 - lens / 2.0) - 100.0 * PI / 6.0;
+    let want = 2.0 * PI * 900.0 - lens + 2.0 * web;
+    assert!((area(&s) - want).abs() < 1e-6 * want, "area {} against {want}", area(&s));
+
+    // Nothing to round, or a piece that the cut would leave in pieces: refused, nothing changes.
+    let cases = [
+        (json!([[[0, 0], 10], [[40, 0], 10]]), None, "the circles don't cross"),
+        (json!([[[0, 0], 30], [[5, 0], 10]]), None, "the circles don't cross"),
+        (json!([[[0, 0], 10], [[20, 0], 10]]), None, "the circles only touch"),
+        (json!([[[0, 0], 30], [[40, 0], 30]]), Some(json!([[25, -40], [25, 40]])), "another curve crosses the piece of"),
+    ];
+    for (circles, line, why) in cases {
+        let mut s = new_sketch();
+        let ids: Vec<String> = circles
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| curves(&run(&mut s, "sketch.circle.center", json!({"center": c[0], "radius": c[1]})))[0].clone())
+            .collect();
+        if let Some(points) = line {
+            run(&mut s, "sketch.line", json!({"points": points, "connect": false}));
+        }
+        let before = s.doc.to_json();
+        let e = s.execute("sketch.fillet", &json!({"a": ids[0], "b": ids[1], "radius": 5})).unwrap_err().to_string();
+        assert!(e.contains(why), "{circles}: {e}");
+        assert_eq!(s.doc.to_json(), before, "{circles}");
+    }
+    // A circle and a line are still not a corner.
+    let mut s = new_sketch();
+    let c = curves(&run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 30})))[0].clone();
+    let l = curves(&run(&mut s, "sketch.line", json!({"points": [[-40, 10], [40, 10]], "connect": false})))[0].clone();
+    let e = s.execute("sketch.fillet", &json!({"a": l, "b": c, "radius": 5})).unwrap_err().to_string();
+    assert!(e.contains(&format!("`{c}` is a circle")), "{e}");
+}
+
+/// A small circle that lies mostly inside a large one keeps its inner piece, its longer one
+/// (#2379): the large circle comes out notched by the small one, and the rounds sit inside the
+/// large circle and outside the small one, 27 mm from (0, 0) and 13 mm from (25, 0).
+#[test]
+fn a_fillet_of_a_circle_mostly_inside_another_notches_the_large_one() {
+    use std::f64::consts::PI;
+    let mut s = new_sketch();
+    let a = curves(&run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 30})))[0].clone();
+    let b = curves(&run(&mut s, "sketch.circle.center", json!({"center": [25, 0], "radius": 10})))[0].clone();
+    let dof = run(&mut s, "sketch.inspect", json!({}))["dof"].clone();
+    let r = run(&mut s, "sketch.fillet", json!({"a": a, "b": b, "radius": 3}));
+    assert_eq!(r["sketch"]["dof"], dof, "{r}");
+    assert!(solved(&s));
+    let k = sk(&s);
+    // 27² - x² = 13² - (x - 25)²: x = 23.7.
+    let h = (27.0f64 * 27.0 - 23.7 * 23.7).sqrt();
+    for id in curves(&r) {
+        let i = k.curve_index(&id).unwrap();
+        let CurveKind::Arc { c, .. } = k.curves[i].kind else { panic!("{id} is an arc") };
+        let p = k.point(c).unwrap();
+        assert!((p.x - 23.7).abs() < 1e-7 && (p.y.abs() - h).abs() < 1e-7, "{id} centre {p:?}");
+    }
+    // The area by Green's theorem round the outline, counter-clockwise: the large circle from its
+    // upper tangent point the long way round, the lower round, the small circle's inner piece
+    // (clockwise about its centre), the upper round. Angles from the centres found above.
+    let arc =
+        |(cx, cy): (f64, f64), r: f64, a0: f64, a1: f64| 0.5 * (r * r * (a1 - a0) + r * (cx * (a1.sin() - a0.sin()) - cy * (a1.cos() - a0.cos())));
+    let (t1, t2) = (h.atan2(23.7), h.atan2(23.7 - 25.0));
+    let on1 = (30.0 * t1.cos(), 30.0 * t1.sin());
+    let on2 = (25.0 + 10.0 * t2.cos(), 10.0 * t2.sin());
+    let (f1, f2) = ((on1.1 - h).atan2(on1.0 - 23.7), (on2.1 - h).atan2(on2.0 - 23.7));
+    let round = (f1 - f2).rem_euclid(2.0 * PI);
+    let want = arc((0.0, 0.0), 30.0, t1, 2.0 * PI - t1)
+        + arc((23.7, -h), 3.0, -f1, -f1 + round)
+        + arc((25.0, 0.0), 10.0, 2.0 * PI - t2, t2)
+        + arc((23.7, h), 3.0, f2, f2 + round);
+    assert!((area(&s) - want).abs() < 1e-6 * want, "area {} against {want}", area(&s));
+    // A round of 50 mm needs more of the small circle's piece than is left: refused, nothing
+    // changes.
+    let mut s = new_sketch();
+    let a = curves(&run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 30})))[0].clone();
+    let b = curves(&run(&mut s, "sketch.circle.center", json!({"center": [25, 0], "radius": 10})))[0].clone();
+    let before = s.doc.to_json();
+    let e = s.execute("sketch.fillet", &json!({"a": a, "b": b, "radius": 50})).unwrap_err().to_string();
+    assert!(e.contains("that radius does not fit the corner"), "{e}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// A circle projected from the model is the model's edge (#2379): Fillet refuses to cut it until
+/// Break Link, as Trim does, and changes nothing; after Break Link the crossing is rounded.
+#[test]
+fn a_fillet_refuses_a_projected_circle_until_break_link() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 10}));
+    let link = run(&mut s, "sketch.create", json!({"plane": {"face": [0, 0, 10]}}))["projected"].as_str().unwrap().to_string();
+    let k = sk(&s);
+    let (a, c) = k
+        .curves
+        .iter()
+        .enumerate()
+        .find_map(|(i, cv)| match cv.kind {
+            CurveKind::Circle { c, .. } if k.is_linked_curve(i) => Some((cv.id.clone(), c)),
+            _ => None,
+        })
+        .expect("the top edge is projected as a circle");
+    let p = k.point(c).unwrap();
+    let (x, y) = (p.x + 15.0, p.y);
+    let b = curves(&run(&mut s, "sketch.circle.center", json!({"center": [x, y], "radius": 10})))[0].clone();
+    let before = sk(&s).curves.len();
+    let err = s.execute("sketch.fillet", &json!({"a": a, "b": b, "radius": "3 mm"})).unwrap_err().to_string();
+    assert!(err.contains("projected") && err.contains("Break Link"), "{err}");
+    assert_eq!(sk(&s).curves.len(), before, "nothing was cut");
+    run(&mut s, "sketch.break_link", json!({"link": link}));
+    let r = run(&mut s, "sketch.fillet", json!({"a": a, "b": b, "radius": "3 mm"}));
+    assert_eq!(curves(&r).len(), 2, "a round at each crossing: {r}");
+}
+
+/// #28556: Sketch Fillet accepts an arc that ends on another arc's middle (such as a T-junction
+/// left by `sketch.trim`), by curve pair (with `end: "start"` or `"end"`) or by the meeting point,
+/// as well as crossing arcs / lines-and-arcs and connected line T-junctions.
+#[test]
+fn fillet_rounds_arcs_and_lines_meeting_at_a_t_junction_or_crossing() {
+    // 1. Exact #28556 geometry: rounded 157 x 135 plate with R10 bottom-right corner arc `a3`
+    //    centred at (68.5, -57.5) from (68.5, -67.5) to (78.5, -57.5), intersected by a large
+    //    circle centred at (188.90, 0) and trimmed so the large arc ends at p ≈ (76.298, -63.760)
+    //    partway along `a3`.
+    let build_28556 = || -> (Session, String, String, String) {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-78.5, -67.5], "p1": [78.5, 67.5]}));
+        // Fillet bottom-right and top-right corners to R10 arcs.
+        let br = curves(&run(&mut s, "sketch.fillet", json!({"a": "l1", "b": "l2", "radius": "10 mm"})))[0].clone();
+        let _tr = curves(&run(&mut s, "sketch.fillet", json!({"a": "l2", "b": "l3", "radius": "10 mm"})))[0].clone();
+        // Large circle centred at (188.90, 0) passing through the point on `br` at (76.298, -63.760).
+        let r_big = Vec2::new(76.29814021182153, -63.76011255783569).dist(Vec2::new(188.90, 0.0));
+        let big = curves(&run(&mut s, "sketch.circle.center", json!({"center": [188.90, 0.0], "radius": r_big})))[0].clone();
+        // Trim the outer right half of the large circle so it becomes an arc ending on `br` and `tr`.
+        run(&mut s, "sketch.trim", json!({"curve": big, "at": [188.90 + r_big, 0.0]}));
+        let k = sk(&s);
+        let big_idx = k.curve_index(&big).unwrap();
+        let (e0, e1) = k.curves[big_idx].kind.ends().unwrap();
+        let p_bot = if k.point(e0).unwrap().y < 0.0 { e0 } else { e1 };
+        let p_bot_id = k.points[p_bot].id.clone();
+        (s, big, br, p_bot_id)
+    };
+
+    // By curve pair (`end: "start"`), by flipped curve pair (`end: "end"`), and by meeting point.
+    for (params_kind, expected_centre) in
+        [("pair_start", Vec2::new(73.8384, -63.4583)), ("point", Vec2::new(73.8384, -63.4583)), ("pair_end", Vec2::new(76.2463, -59.4986))]
+    {
+        let (mut s, big, br, p_bot) = build_28556();
+        let before = s.doc.to_json();
+        let params = match params_kind {
+            "pair_start" => json!({"a": big, "b": br, "end": "start", "radius": "2 mm"}),
+            "point" => json!({"point": p_bot, "radius": "2 mm"}),
+            _ => json!({"a": big, "b": br, "end": "end", "radius": "2 mm"}),
+        };
+        let r = run(&mut s, "sketch.fillet", params);
+        assert!(solved(&s), "{params_kind}: {r}");
+        let k = sk(&s);
+        let arc_id = curves(&r)[0].clone();
+        let ai = k.curve_index(&arc_id).unwrap();
+        assert!((k.radius(ai).unwrap() - 2.0).abs() < 1e-6, "{params_kind}: radius {:?}", k.radius(ai));
+        let cen = k.center(ai).unwrap();
+        assert!(cen.dist(expected_centre) < 1e-3, "{params_kind}: centre {cen:?} vs {expected_centre:?}");
+        // One undo restores the sketch exactly.
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.to_json(), before, "{params_kind}: undo");
+    }
+
+    // 2. Free-overhang T-junction: an arc ending on another arc whose far end is unconnected trims
+    //    the free stub cleanly (leaving only the two arcs and the fillet).
+    {
+        let mut s = new_sketch();
+        let bar = curves(&run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "end": [-10, 0], "connect": false})))[0]
+            .clone();
+        let stem = curves(&run(&mut s, "sketch.line", json!({"points": [[0, 10], [0, 25]], "connect": false})))[0].clone();
+        let r = run(&mut s, "sketch.fillet", json!({"a": stem, "b": bar, "radius": 2}));
+        assert!(solved(&s), "{r}");
+        let k = sk(&s);
+        assert_eq!(k.curves.len(), 3, "free overhang is trimmed: only line, arc, and fillet remain");
+        let ai = k.curve_index(&curves(&r)[0]).unwrap();
+        assert!((k.radius(ai).unwrap() - 2.0).abs() < 1e-6);
+    }
+
+    // 3. Crossing line-and-arc and crossing arcs: trimmed to their crossing and rounded cleanly.
+    {
+        let mut s = new_sketch();
+        let arc =
+            curves(&run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "end": [0, 10], "connect": false})))[0].clone();
+        let line = curves(&run(&mut s, "sketch.line", json!({"points": [[-5, 6], [15, 6]], "connect": false})))[0].clone();
+        let r = run(&mut s, "sketch.fillet", json!({"a": line, "b": arc, "radius": 1.5}));
+        assert!(solved(&s), "{r}");
+        let k = sk(&s);
+        assert_eq!(k.curves.len(), 3, "both free overhangs are trimmed at the crossing");
+        let ai = k.curve_index(&curves(&r)[0]).unwrap();
+        assert!((k.radius(ai).unwrap() - 1.5).abs() < 1e-6);
+    }
+    {
+        let mut s = new_sketch();
+        let a1 =
+            curves(&run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "end": [0, 10], "connect": false})))[0].clone();
+        let a2 = curves(&run(&mut s, "sketch.arc.center_point", json!({"center": [12, 0], "start": [12, 10], "end": [2, 0], "connect": false})))[0]
+            .clone();
+        let r = run(&mut s, "sketch.fillet", json!({"a": a1, "b": a2, "radius": 2}));
+        assert!(solved(&s), "{r}");
+        let k = sk(&s);
+        assert_eq!(k.curves.len(), 3, "both crossing arc overhangs are trimmed");
+        let ai = k.curve_index(&curves(&r)[0]).unwrap();
+        assert!((k.radius(ai).unwrap() - 2.0).abs() < 1e-6);
+    }
+
+    // 4. Connected line T-junction: vertical stem ending on a rectangle's horizontal side rounds
+    //    while keeping the rest of the horizontal side intact and collinear.
+    {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+        let stem = curves(&run(&mut s, "sketch.line", json!({"points": [[25, 0], [25, 15]], "connect": false})))[0].clone();
+        let r = run(&mut s, "sketch.fillet", json!({"a": stem, "b": "l1", "radius": 3}));
+        assert!(solved(&s), "{r}");
+        let k = sk(&s);
+        let ai = k.curve_index(&curves(&r)[0]).unwrap();
+        assert!((k.radius(ai).unwrap() - 3.0).abs() < 1e-6);
+        // Longer side of `l1` is 0..25 (left), so the R3 fillet centre sits at (22, 3).
+        assert!(k.center(ai).unwrap().dist(Vec2::new(22.0, 3.0)) < 1e-6, "{:?}", k.center(ai));
+    }
+
+    // 4b. T-junction on a side carrying `Midpoint` and `Equal` constraints preserves both on a
+    //     construction support line spanning the original full side.
+    {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-20, 0], "p1": [20, 30]}));
+        run(&mut s, "sketch.constraint.midpoint", json!({"point": "origin", "line": "l1"}));
+        run(&mut s, "sketch.constraint.equal", json!({"a": "l1", "b": "l3"}));
+        let stem = curves(&run(&mut s, "sketch.line", json!({"points": [[5, 0], [5, 15]], "connect": false})))[0].clone();
+        let r = run(&mut s, "sketch.fillet", json!({"a": stem, "b": "l1", "radius": 2}));
+        assert!(solved(&s), "{r}");
+        let k = sk(&s);
+        let mid_line = k
+            .constraints
+            .iter()
+            .find_map(|c| match c.kind {
+                solidcraft_sketch::ConstraintKind::Midpoint { p: 0, l } => Some(l),
+                _ => None,
+            })
+            .expect("origin midpoint constraint must stay a Midpoint on the full side");
+        assert!(k.curves[mid_line].construction, "support line must be construction");
+        let (ma, mb) = k.curves[mid_line].kind.ends().unwrap();
+        let (pa, pb) = (k.point(ma).unwrap(), k.point(mb).unwrap());
+        assert!((pa.dist(pb) - 40.0).abs() < 1e-6, "support line must span the original 40 mm side: {pa:?}..{pb:?}");
+        assert!(
+            k.constraints.iter().any(|c| matches!(c.kind, solidcraft_sketch::ConstraintKind::Equal { a, b } if a == mid_line || b == mid_line)),
+            "Equal constraint must stay on the full-side support line"
+        );
+    }
+
+    // 5. Disjoint arcs that neither touch nor cross are still refused and change nothing.
+    {
+        let mut s = new_sketch();
+        let a =
+            curves(&run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "end": [0, 10], "connect": false})))[0].clone();
+        let b = curves(&run(&mut s, "sketch.arc.center_point", json!({"center": [50, 0], "start": [60, 0], "end": [50, 10], "connect": false})))[0]
+            .clone();
+        let before = s.doc.to_json();
+        let err = s.execute("sketch.fillet", &json!({"a": a, "b": b, "radius": 2})).unwrap_err().to_string();
+        assert!(err.contains("share a corner point"), "{err}");
+        assert_eq!(s.doc.to_json(), before);
+    }
 }
