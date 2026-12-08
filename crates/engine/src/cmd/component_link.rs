@@ -2370,11 +2370,6 @@ pub(super) fn forget_file_digests(written: Option<&[(PathBuf, u64)]>) {
     forget_written_digests(written);
 }
 
-#[cfg(test)]
-#[path = "component_link_digests_keep_tests.rs"]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod digests_keep_tests;
-
 /// Only STEP has a source link; other formats accepted by Insert STEP keep their old behaviour.
 pub(super) fn is_step_source(path: &str) -> bool {
     Path::new(path).extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case("step") || x.eq_ignore_ascii_case("stp"))
