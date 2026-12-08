@@ -13,12 +13,13 @@
 #   request, so the list only shrinks).
 # - The ladder fails on any case whose status or counts differ from
 #   tests/kernel-cases/ladder/golden.json; a right change is re-recorded (`--record "why"`).
-# - On pull requests, merge groups and batch branches, the speed and quality gate (#26304,
-#   xtask/src/kernel_perf.rs) compares every case with what main recorded for it on its own rig run
-#   (the results.json each main run keeps): no second build. A case this change makes more than 2x
-#   and 0.25 s slower (confirmed by more runs of this build), or worse (an open or twice as dense
-#   mesh, twice the faces, twice the kernel calls with a slower case), fails it, unless the change
-#   accepts it in tests/kernel-cases/SLOWDOWNS_ACCEPTED. The comparison is in each shard's job summary.
+# - On pull requests, merge groups and batch branches, the result-number check (#28683,
+#   xtask/src/kernel_perf.rs, --versions-only) compares every case's features with what main
+#   recorded for it on its own rig run (the results.json each main run keeps): a feature whose
+#   bodies changed with the same inputs and result numbers fails. No time is compared and nothing
+#   runs twice. Speed is compared nightly on main (kernel-speed-nightly.yml) and locally with
+#   `cargo xtask perf`, never per pull request: the per-PR timing cost a second build and repeated
+#   runs. The check is in each shard's job summary.
 #
 # Pull requests and merge groups run the rig inside CI: ci.yml calls this workflow (workflow_call)
 # for them, and its required `ci` check fails when the rig does. A called workflow sees the
@@ -166,7 +167,7 @@ jobs:
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.build == 'true' }}
     runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 60
-    # actions: read lets the speed and quality gate download main's recorded results (another run's
+    # actions: read lets the result-number check download main's recorded results (another run's
     # artifacts); nothing else here uses it.
     permissions:
       contents: read
@@ -233,7 +234,7 @@ jobs:
       - name: Build without the compiler cache if it could not be set up
         if: steps.sccache.outcome == 'failure'
         run: echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
-      # The speed and quality gate's base: what main recorded for the cases on its own rig run of the
+      # The result-number check's base: what main recorded for the cases on its own rig run of the
       # main commit this change is merged onto (a pull request's merge HEAD~1, a merge group's base,
       # a batch's base). Nothing is built for it: each main run keeps its results.json (90 days). If
       # main has no finished run of that commit (a newer push cancelled it, or it is still running), a
@@ -241,9 +242,9 @@ jobs:
       # between its commit and the base, so its results are what the base's would be. Failing that,
       # main's last finished run before the base is compared in report-only mode (the shards get
       # KERNEL_PERF_GATE=older): kernel code changed on main since, so a finding may be main's own and
-      # is shown, not failed. Without any run, the gate is left out with a warning; the change is
+      # is shown, not failed. Without any run, the check is left out with a warning; the change is
       # never failed or slowed down for it.
-      - name: Fetch main's recorded results, for the speed and quality gate
+      - name: Fetch main's recorded results, for the result-number check
         id: base_results
         if: needs.plan.outputs.shards != '[]' && (github.event_name == 'pull_request' || github.event_name == 'merge_group' || inputs.batch_base != '')
         continue-on-error: true
@@ -252,9 +253,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BASE_SHA: ${{ github.event_name == 'pull_request' && steps.merged.outputs.main_sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || inputs.batch_base }}
         run: |
-          # Left out, nothing of main's side stays for the steps after it: no OLDER marker (it is
-          # written before the download), so main's CLI is not built for results that are not there.
-          warn() { rm -rf "$RUNNER_TEMP/bin/base"; echo "::warning::The speed and quality gate is left out of this run: $1 The cases still run and are graded as usual."; exit 0; }
+          warn() { echo "::warning::The result-number check is left out of this run: $1 The cases still run and are graded as usual."; exit 0; }
           [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] || warn "no main commit to compare with ('$BASE_SHA')."
           out="$RUNNER_TEMP/bin/base"
           git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null || git fetch -q --no-tags --depth=1 origin "$BASE_SHA" || warn "main's commit $BASE_SHA could not be fetched."
@@ -301,58 +300,17 @@ jobs:
           done
           rm -rf "$out/download"
           compgen -G "$out/results/*" > /dev/null || warn "main's run $id kept no results."
-          # The accepted slowdowns of the commit main's results come from: history, as those results
-          # already have them. Any line added since accepts a slowdown they do not have yet: this
-          # change's own, and main's own when the results are of an older main commit (#28168:
-          # main accepted #27834's slowdown after its last recorded run, and the gate blamed every
-          # pull request for it). With main's run of the base itself, both lists are the same.
-          git show "$sha:tests/kernel-cases/SLOWDOWNS_ACCEPTED" > "$out/SLOWDOWNS_ACCEPTED" 2>/dev/null || : > "$out/SLOWDOWNS_ACCEPTED"
           if [ -f "$out/OLDER" ]; then
-            echo "::notice::Speed and quality gate: main's last finished rig run before $BASE_SHA is run $id (commit $sha), and kernel code changed on main since. Main's CLI at $BASE_SHA is built next: if it builds, the gate checks the cases on it within the job's time (see the next notice); if not, what this comparison finds is shown and does not fail this change."
+            echo "::notice::Result-number check, report only: main's last finished rig run before $BASE_SHA is run $id (commit $sha), and kernel code changed on main since, so what it finds is shown and does not fail this change."
           else
-            echo "::notice::Speed and quality gate: comparing with main's recorded run $id (commit $sha) for main at $BASE_SHA."
+            echo "::notice::Result-number check: comparing with main's recorded run $id (commit $sha) for main at $BASE_SHA."
           fi
       # A fetch stopped by its time limit says nothing itself.
-      - name: Say that the speed and quality gate is left out
+      - name: Say that the result-number check is left out
         if: steps.base_results.outcome == 'failure'
         run: |
           rm -rf "$RUNNER_TEMP/bin/base"
-          echo "::warning::The speed and quality gate is left out of this run: main's recorded results could not be fetched (see the step above). The cases still run and are graded as usual."
-      # Compared with an older main run (OLDER above), a difference may be main's own: main's CLI at
-      # the base is built too, first, in this same checkout (the build directory is main's, so it is
-      # nearly up to date), and the shards run each case that differs from the recorded run again on
-      # both builds, alternating, and fail it as usual (#28168: #27880 passed in report-only mode
-      # with three fillet cases 7 to 18 times slower, and main got them). Without this build, the
-      # comparison stays report-only.
-      - name: Build main's CLI at the base, when only an older main run was recorded
-        if: steps.base_results.outcome == 'success'
-        env:
-          # For the notice only: whether what the check on main's CLI finds blocks.
-          KERNEL_PERF_GATE: ${{ vars.KERNEL_PERF_GATE }}
-          BASE_SHA: ${{ github.event_name == 'pull_request' && steps.merged.outputs.main_sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || inputs.batch_base }}
-        run: |
-          [ -f "$RUNNER_TEMP/bin/base/OLDER" ] || exit 0
-          here=$(git rev-parse HEAD)
-          built=''
-          # At most 20 minutes, so the job's 60 leave room for the change's own build after it: a
-          # build stopped there is a build that failed (report-only), and the checkout is restored.
-          if git checkout -q --detach "$BASE_SHA" && timeout 20m cargo build --profile profiling --locked -p solidcraft-cli; then
-            mkdir -p "$RUNNER_TEMP/bin/base/cli" && cp target/profiling/solidcraft-cli "$RUNNER_TEMP/bin/base/cli/" && built=yes
-            # The base's own accepted slowdowns go with its build: main's lines up to the base are
-            # history then, as the comparison is with the base itself, not with the older run.
-            git show "$BASE_SHA:tests/kernel-cases/SLOWDOWNS_ACCEPTED" > "$RUNNER_TEMP/bin/base/cli/SLOWDOWNS_ACCEPTED" 2>/dev/null               || : > "$RUNNER_TEMP/bin/base/cli/SLOWDOWNS_ACCEPTED"
-          fi
-          git checkout -q --detach "$here"
-          [ "$(git rev-parse HEAD)" = "$here" ] || { echo "::error::Could not return to the change's commit $here after building main's CLI."; exit 1; }
-          if [ -n "$built" ]; then
-            if [ "${KERNEL_PERF_GATE:-}" = warn ]; then
-              echo "::notice::Speed and quality gate: main's CLI at $BASE_SHA was built, so the gate checks the cases on it within the job's time; in the gate's warning-only rollout (KERNEL_PERF_GATE=warn) what it finds is shown and does not fail this change."
-            else
-              echo "::notice::Speed and quality gate: main's CLI at $BASE_SHA was built, so the gate checks the cases on it within the job's time. What it measures there fails as usual; a case it had no time for is shown as not checked and fails nothing."
-            fi
-          else
-            echo "::warning::Main's CLI at $BASE_SHA could not be built, so the comparison with main's older recorded run stays report-only."
-          fi
+          echo "::warning::The result-number check is left out of this run: main's recorded results could not be fetched (see the step above). The cases still run and are graded as usual."
       # The profiling profile is the release profile without LTO: the same opt-level 3 code, and
       # the thin-LTO link alone took about 11 minutes and 10.8 GB (#25070). On all 1044 cases the
       # results were the same as the release build's, with 2 percent more instructions.
@@ -374,7 +332,7 @@ jobs:
         if: needs.plan.outputs.shards != '[]'
         run: |
           tar -cf "$RUNNER_TEMP/kernel-rig-bin.tar" -C target profiling/solidcraft-cli debug/xtask
-          # Main's recorded results for the speed and quality gate, when fetched: target/base/.
+          # Main's recorded results for the result-number check, when fetched: target/base/.
           if [ -d "$RUNNER_TEMP/bin/base" ]; then tar -rf "$RUNNER_TEMP/kernel-rig-bin.tar" -C "$RUNNER_TEMP/bin" base; fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: needs.plan.outputs.shards != '[]'
@@ -401,9 +359,6 @@ jobs:
         # needs splitting.
         group: ${{ fromJSON(needs.plan.outputs.groups) }}
     steps:
-      # The job's start, so the gate's optional runs end in time however long the setup takes.
-      - name: Note when the job started
-        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The build job's merge (its main commit), so the cases match the binary.
       - uses: ./.github/actions/merge-main
@@ -428,66 +383,20 @@ jobs:
       - name: Run the cases against the known-failing list (the ladder against its golden)
         env:
           AREAS: ${{ matrix.group.areas }}
-          # `warn` (a repository variable) reports the speed and quality gate without failing, for
-          # a rollout that watches before it blocks; unset, the gate fails what it finds.
+          # `warn` (a repository variable) reports the result-number check without failing, for
+          # a rollout that watches before it blocks; unset, the check fails what it finds.
           KERNEL_PERF_GATE: ${{ vars.KERNEL_PERF_GATE }}
         run: |
-          # The gate's extra runs (on main's CLI, and the confirming runs with them) are optional: they
-          # must leave every later area the time its own grading needs, and the job's 30 minutes room
-          # for the uploads after this step. So they end by 26 minutes after the job started (the
-          # setup counts), and each area may use for them only its share of what is left once the
-          # later areas' grading is set aside: their cases' time in main's recorded run (4 cases at a
-          # time, the ladder one at a time) and at least its longest case's, twice for a slower change,
-          # and 30 s each to start. An area
-          # main has no recorded run of is set aside its cases' whole time limits (`timeout_s`, or
-          # the rig's 180 s), 4 at a time, as nothing smaller is known of it. A case the extra runs
-          # could not finish in is shown as not checked.
-          end=$(( ${JOB_START:-$(date +%s)} + 26 * 60 ))
-          needs() {
-            python3 - "$@" <<'PY'
-          import glob, json, math, sys
-          total = 0
-          for area in sys.argv[1:]:
-              try:
-                  rows = json.load(open(f"target/base/results/{area}/results.json"))
-              except (OSError, ValueError):
-                  limits = []
-                  for expected in glob.glob(f"tests/kernel-cases/{area}/*/expected.json"):
-                      try:
-                          limits.append(min(max(int(json.load(open(expected)).get("timeout_s") or 180), 180), 1800))
-                      except (OSError, ValueError, TypeError, AttributeError):
-                          limits.append(180)
-                  total += math.ceil(max(sum(limits) / (1 if area == "ladder" else 4), max(limits, default=180))) + 30
-                  continue
-              times = [float(r.get("process_seconds") or r.get("seconds") or 0) for r in rows if isinstance(r, dict)]
-              total += math.ceil(2 * max(sum(times) / (1 if area == "ladder" else 4), max(times, default=0))) + 30
-          print(total)
-          PY
-          }
-          read -r -a areas <<< "$AREAS"
           failed=
-          for i in "${!areas[@]}"; do
-            area=${areas[$i]}
-            later=("${areas[@]:$((i + 1))}")
-            now=$(date +%s)
-            share=$(( (end - now - $(needs "${later[@]}")) / (${#later[@]} + 1) ))
-            export KERNEL_PERF_DEADLINE=$(( now + (share > 0 ? share : 0) ))
+          for area in $AREAS; do
             echo "::group::$area"
-            # The speed and quality gate, when the build job fetched main's results for this area.
+            # The result-number check, when the build job fetched main's results for this area. Only
+            # that: no time is compared here and no case runs twice (speed is nightly and local).
             perf=()
             if [ -f "target/base/results/$area/results.json" ]; then
-              perf=(--base-results "target/base/results/$area/results.json" --accepted-base target/base/SLOWDOWNS_ACCEPTED)
-              # An older main run (kernel code changed since): report only, unless already warn, or
-              # unless main's CLI at the base was built, which checks each difference and blocks.
+              perf=(--base-results "target/base/results/$area/results.json" --versions-only)
+              # An older main run (kernel code changed since): report only, unless already warn.
               if [ -f target/base/OLDER ] && [ "${KERNEL_PERF_GATE:-}" != warn ]; then export KERNEL_PERF_GATE=older; fi
-              # Whatever the mode: the comparison is with an older main run, which the report says
-              # (in `warn` too, a difference not checked on main's CLI may be main's own).
-              if [ -f target/base/OLDER ]; then export KERNEL_PERF_BASE=older; fi
-              # Checked on main's build of the base, the base's accepted list is the history.
-              if [ -f target/base/OLDER ] && [ -x target/base/cli/solidcraft-cli ]; then
-                perf=(--base-results "target/base/results/$area/results.json" --accepted-base target/base/cli/SLOWDOWNS_ACCEPTED
-                      --base-cli target/base/cli/solidcraft-cli)
-              fi
             fi
             if [ "$area" = ladder ]; then
               set -- --ladder --gate

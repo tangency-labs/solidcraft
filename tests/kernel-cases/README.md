@@ -205,19 +205,30 @@ job runs for this check on any change to `crates/engine/src/cmd/`, a recipe or `
 
 A case can keep its right answer and still get much worse: 10 times slower, or with a mesh 15
 times as dense and no longer closed (#25995). The rig grades answers, so such a change merged
-green; 15 were reported in one month (#26304). On pull requests, merge groups and batches, the rig
-compares every case of its areas, and the ladder, with **what main recorded for the same case** on
-its own rig run of the main commit the change is merged onto (`xtask/src/kernel_perf.rs`). Every
-run on main keeps its `results.json` (90 days), so nothing more is built for a pull request. When
-main has no finished run of that commit (a newer push cancelled it), a main run of a commit with the
-same kernel code and cases counts; failing that, main's last run before it is compared, and main's
-CLI at the base commit is built too, so that each case that differs is checked on it (below), and
-with none the gate is left out with a warning. `cargo xtask perf` runs the same comparison locally against a build of main, both builds
-on one machine:
+green; 15 were reported in one month (#26304). The speed gate runs every case of an area, and the
+ladder, on two builds side by side on one machine (`xtask/src/kernel_perf.rs`), and grades the
+differences below. It runs in two places, **never on pull requests** (timing a pull request took a
+second build of main and repeated runs on every kernel change):
+
+- **Locally, before you push a kernel speed change:** `cargo xtask perf --area <area>` (or
+  `--ladder`) builds your branch and main on your machine and compares them (commands below).
+- **Nightly on main** (`.github/workflows/kernel-speed-nightly.yml`): tonight's main against last
+  night's build of main, on the same runner type. A case that got dramatically slower or worse, and
+  that `SLOWDOWNS_ACCEPTED` does not accept, opens one issue ("Nightly speed gate: main got
+  dramatically slower or worse"), or adds a comment to it while it is open, with the cases and the
+  pull requests merged since last night. A night with no change to what the rig grades runs nothing.
+
+Pull requests, merge groups and batches keep the rig's correctness checks (the case status against
+`KNOWN_FAILING`, the ladder's golden) and the **result-number check** below, which reads what main
+recorded for the same cases on its own rig run of the main commit the change is merged onto (every
+run on main keeps its `results.json`, 90 days): no build and no repeated run. When main has no
+finished run of that commit (a newer push cancelled it), a main run of a commit with the same kernel
+code and cases counts; failing that, main's last run before it is compared in report-only mode, and
+with none the check is left out with a warning.
 
 | A case fails when the change makes it | Measured |
 |---|---|
-| more than 2× **and** 0.25 s slower | the commands' time (`seconds`); a case over the line on its first run gets 3 more runs on this build (on each build, alternating, locally), and fails only when the fastest of them is still that much slower |
+| more than 2× **and** 0.25 s slower | the commands' time (`seconds`); a case over the line on its first run gets 3 more runs on each build, alternating, and fails only when the fastest of them is still that much slower |
 | open its mesh (closed on the base), its holes 2× as many edges and 10 more, or more bodies unmeshed | `mesh`: each body's mesh (at the case's `tolerance.mesh_mm`, else 0.01 mm when it asks for `watertight`, else 0.1 mm), its open and over-shared edges |
 | 2× as dense (and 1,000 triangles more), or 2× the faces (and 10 more) | `mesh.triangles` (when the same bodies meshed on both), `measured.faces` |
 | call into the kernel 2× as often (and 100 calls more) **and** be 1.3× slower | `work`: how many times each profiler span ran; `calls.solidcore` is the calls into the kernel. The counts are the same in every run, so they prove a slowdown real; more calls alone (a cheaper algorithm may make more) is a warning |
@@ -225,61 +236,25 @@ on one machine:
 From 1.3× slower (and 0.25 s more) it is a warning; a case 2× faster or with a mesh half as dense,
 or one that now passes checks it failed, is reported as better. A case whose status changed is not
 compared: one that now fails is the rig's own gate's, and one that now passes does more by design.
-Every failure says where the time or the calls went, what it means and what to do; the verdict goes
-to the shard's job summary and, on GitHub, an annotation per case; every case's numbers go to
-`perf.json` beside `results.json`. The repository variable `KERNEL_PERF_GATE=warn` reports without
-failing, for a rollout. CI compares with main's recorded run of the pull request's base, or with an
-earlier run of main whose kernel paths are the same (an equivalent run, which blocks as usual).
-Only when it finds neither (main's newer runs were cancelled or are still running) does it compare
-with main's last recorded run before the base. A difference may then come from main, so the build
-job also builds main's CLI at the base commit, in the same checkout before the change's own build
-(main's build directory makes that build nearly incremental), and each case that differs from the
-recorded run runs again on both builds, alternating, 4 times each, and is graded on those runs,
-blocking as usual: the report opens with a note saying so, and each such finding ends "checked on
-main's build of the base". This change's earlier runs are not reused: its 4 runs are new ones,
-taken between the base build's, so a runner that got quieter between them makes no difference of
-its own. The accepted slowdowns are then the base commit's (`SLOWDOWNS_ACCEPTED` as it was there),
-as the comparison is with the base itself. A case main's build could not run to its end is shown as
-a warning, never failed, and a line accepting it is not called unneeded.
+Every failure says where the time or the calls went, what it means and what to do; every case's
+numbers go to `perf.json` beside `results.json`. Nightly, the verdict goes to the shard's job summary
+and the issue.
 
-Main may also have got faster, or fixed a case's output, after its recorded run, and a change that
-takes that back matches the recorded run. So every case that ran to its end also runs on main's
-build, the cases in parallel as the area's own run does: once, or twice when it took 0.25 s or more
-here, so that one slow run there cannot hide a slowdown alone (a shorter case cannot fail on time,
-and its output does not depend on the machine). One that looks slower there on either run (1.3
-times, a margin for one run on a shared machine), calls the kernel twice as often, or has another
-output is graded on the alternating runs as a difference is; these runs never fail a case by
-themselves. The extra runs end by a deadline CI sets (`KERNEL_PERF_DEADLINE`), so they never
-outlast the job, and each area gets only its share of the time, after the later areas' own grading
-is set aside: a case they could not finish is shown as "not checked", and the report counts the
-cases that got no run on main's build at all. Main's CLI itself is built within 20 minutes.
-
-Before this, such a run only showed what it found: #27880 passed that way with three fillet cases 7
-to 18 times slower, and main got them (#28168). Outside the warning-only rollout
-(`KERNEL_PERF_GATE=warn`, which never blocks), only a main CLI that cannot be built leaves the run
-report-only (`KERNEL_PERF_GATE=older`), as a difference may then come from main; in the rollout,
-an older comparison that was not checked on main's CLI is worded as one too.
-
-A case result with a status the gate has no rule for (any but `pass`, `fail`, `crash`, `hang`,
-`unsupported` and `fallback`), on either side, is not compared on speed or output. It goes to the
-maintainers: a yellow annotation "Speed and quality gate: unknown result (for maintainers)" and a
-section of the job summary with both raw results, the command that runs the case, and what to do
-(`KNOWN_STATUSES` in `xtask/src/kernel_perf.rs`). Whether the case passed is still graded by its
-area's `KNOWN_FAILING`, as for any case.
-In both report-only modes, a report
-whose verdict would fail a blocking check opens with why it does not block, each such case is
-marked "shown (not blocking)" instead of FAIL, and its annotation is a yellow warning titled "(not
-blocking)" that starts with the reason: a red error annotation always means the check failed.
+**Red means failed, yellow means shown** (#28168). When a check does not block, because CI compared
+with an older main run (`KERNEL_PERF_GATE=older`: a difference may come from main) or the run only
+reports (`warn`, as the nightly does), the report opens with why, a case is marked "shown (not
+blocking)" instead of FAIL, and its annotation is a yellow warning titled "(not blocking)" that says
+why first. A red error annotation always means the check failed. Every finding ends with the
+command that checks its case on your machine before you push again (`cargo xtask perf --area
+<area>`, or `--ladder`).
 
 The thresholds are far outside the noise. The gate on one build against itself, on a quiet
 machine, saw the ladder's cases of 0.25 s or more differ by at most 1.07× (median 1.006×), and
-by at most 1.45× on a machine busy with other work (170 cases, #26304). Between two of main's own CI
-runs on different runners, a case's time differed by 1.11× at the median and 1.30× at most. A
-slow runner only adds time, and this build's fastest of 4 runs is what is compared, so a failure is
-the change's, not the runner's. The exact signals (faces, the mesh, the kernel calls) are the same
-on every machine. **What the gate does not catch:** smaller slowdowns, which add up over many
-changes. Nothing catches them yet: a nightly comparison with the best version is a planned
-follow-up of #26304, not part of this gate.
+by at most 1.45× on a machine busy with other work (170 cases, #26304). A slow machine only adds
+time, and the fastest of 4 runs of each build is what is compared, so a failure is the change's,
+not the machine's. The exact signals (faces, the mesh, the kernel calls) are the same on every
+machine. **What the gate does not catch:** smaller slowdowns, which add up over many changes; a
+comparison with the best version is a planned follow-up of #26304.
 
 **A slowdown worth its price** (an exact result where an approximate one was, a case that used to
 be refused) is accepted in [`SLOWDOWNS_ACCEPTED`](SLOWDOWNS_ACCEPTED): `<case> <limit> <why>`, one
@@ -287,18 +262,18 @@ line a case, where the limit is how many times as slow the case may get (`3x`): 
 again. The line is the author's request; **a maintainer decides**, as they decide what goes into
 main: the PR checks fail a pull request that adds a line until a maintainer adds the
 `slowdown-accepted` label (the check re-runs when the label is added, and fails again if it is
-taken off). When a later push fixes the slowdown instead, nobody has to unblock anything: the gate
-passes, it asks to remove the line it no longer needs, and once the pull request adds no line the
-PR checks take the label off again (best effort: a fork's token can't), so an old approval never
-stands for a line a later push adds. A line counts only for the change that adds it, or raises its limit (the gate compares the list with that of the commit main's side comes from, and a raised limit needs the label like a new line; a reworded reason does not). Main's side is the base, or, with main's recorded results, the commit of the run they come from: a line main added after that run counts too, as those results do not have its slowdown yet (#28168);
-once merged, the base has the slowdown too and the line stays as its record. A line for a case
-the change does not make slower or worse fails, as does one naming no case.
+taken off). Once the pull request adds no line, the PR checks take the label off again (best
+effort: a fork's token can't), so an old approval never stands for a line a later push adds. A
+line counts only for the change that adds it, or raises its limit (the gate compares the list with
+the base's: locally, main's; nightly, last night's), so the nightly run does not report a slowdown
+accepted that day; once on main for a night, the line stays as the slowdown's record. Locally, a
+line for a case the change does not make slower or worse fails, as does one naming no case.
 
 **Result numbers.** A saved design keeps each feature's result, tagged with the number of every
 kernel family the feature called (make, boolean, blend, offset, split, exchange:
 `RESULT_VERSIONS` in `crates/kernel/src/result_versions.rs`). Another build opens it with those
 results up to the first feature whose fingerprint (its inputs) or tag numbers differ, and evaluates
-the rest. So the gate also compares each case's features (`features` in `results.json`: name,
+the rest. So the rig also compares each case's features, on pull requests and merge groups too, (`features` in `results.json`: name,
 fingerprint, tag and a digest of the bodies after the feature, read from what the commands already
 computed) with main's: up to the first feature whose fingerprint or numbers differ, a feature whose
 bodies changed fails, and no acceptance covers it. The message names the families the feature
@@ -306,23 +281,21 @@ called: raise the one whose operations now give another result. If the feature's
 and not the kernel's, change its fingerprint in `fingerprint()` (`crates/doc/src/eval.rs`) instead.
 A main run from before the check recorded no features, so it checks nothing then.
 
-**Before pushing** a change that can affect geometry or speed, run the same comparison:
+**Run it before you push a kernel speed change.** CI compares speed only nightly, after the change
+is on main, so this is where you see it first:
 
 ```sh
-cargo xtask perf                      # the areas this change reaches (CI's plan) and the ladder, against upstream/main
-cargo xtask perf --area fillets       # one area; --ladder, --all; --base REF for another base
+cargo xtask perf --area fillets       # one area against main (upstream/main, else origin/main)
+cargo xtask perf --ladder             # the ladder
+cargo xtask perf                      # the areas this change reaches (CI's plan) and the ladder
+cargo xtask perf --all                # every area; --base REF for another base
 cargo xtask perf --cli A --base-cli B # two builds you already have
 ```
 
-It builds the base in `target/perf-base` (a worktree at the merge-base, kept so the next build is
-incremental).
-
-**After the gate flags a case**, every message says how to check it on your machine: the
-annotation on the pull request names the `cargo xtask perf` scope of its case (`--area <area>`, or
-`--ladder`), and the job summary asks you to run it before you push the fix. It builds your
-branch and its merge-base with upstream/main and compares them, so you see in minutes whether the
-fix works, instead of waiting for the next CI run. By hand: `cargo xtask kernel-cases [--ladder] [--area A] --cli BIN --base-cli BASE
---accepted-base FILE`.
+It builds both CLIs with the `profiling` profile (release without LTO, as CI's rig does), the
+base's in `target/perf-base` (a worktree at the merge-base, kept so the next build is incremental),
+and writes each area's results and `perf.json` to `target/perf/<area>/`. By hand: `cargo xtask
+kernel-cases [--ladder] [--area A] --cli BIN --base-cli BASE --accepted-base FILE`.
 
 ## The complexity ladder
 

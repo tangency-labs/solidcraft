@@ -28,14 +28,6 @@ pub(crate) struct Options {
     pub(crate) cli: Option<String>,
     pub(crate) area: Option<String>,
     timeout: Duration,
-    /// An upper bound on each case's run, over its own `timeout_s` too: the speed and quality
-    /// gate's extra runs on main's build must end within the job's time (`kernel_perf`). A run
-    /// stopped by it is a `hang`, which the gate does not grade. `None`: the timeouts as given.
-    limit: Option<Duration>,
-    /// When the gate's extra runs must have ended (the job's time, `kernel_perf`): a case is not
-    /// started with less than [`MIN_START`] left (it is a `hang` that says so), and one started
-    /// is stopped at it, whichever wave of a parallel run it is in. `None`: no deadline.
-    deadline: Option<Instant>,
     pub(crate) jobs: usize,
     /// The run's output folder: `results.json` and the kernel's dumps (`dumps/`).
     pub(crate) out: PathBuf,
@@ -48,20 +40,19 @@ pub(crate) struct Options {
     /// kernel-cases --export`), then DIR/manifest.json; no report is written.
     pub(crate) export: Option<PathBuf>,
     /// `--base-cli PATH`: the base's build (`main`), which every case also runs on for the speed
-    /// and quality gate (`kernel_perf`). With `--base-results` (CI, when those results are of an
-    /// older main commit), the recorded results pick which cases are graded on it: every case that
-    /// ran to its end here runs on it once, for a slowdown or a change main made since its recorded
-    /// run, and a case that differs from the recorded run, looks slower or worse on that one run, or
-    /// is named by a new acceptance, is run again on both builds, alternating, and graded there.
+    /// and quality gate (`kernel_perf`).
     pub(crate) base_cli: Option<String>,
     /// `--base-results FILE`: the results main recorded for these cases on its own rig run (its
     /// `results.json`), compared with this run's instead of running a base build (CI: no second
     /// build per pull request).
     pub(crate) base_results: Option<PathBuf>,
-    /// `--accepted-base FILE`: the `SLOWDOWNS_ACCEPTED` of the commit main's side comes from (the
-    /// base build's, or the commit of main's recorded run), whose lines are history, not this
+    /// `--accepted-base FILE`: the base's `SLOWDOWNS_ACCEPTED`, whose lines are history, not this
     /// change's acceptances (required with `--base-cli` or `--base-results`; a missing file has none).
     pub(crate) accepted_base: Option<String>,
+    /// `--versions-only` (with `--base-results`): compare only the features' results with main's
+    /// (the result-number check), no times and no repeated runs. Pull requests and merge groups run
+    /// this; the speed comparison runs nightly and locally (`cargo xtask perf`).
+    pub(crate) versions_only: bool,
     /// The run is the ladder's (`--ladder`), for the gate's report.
     pub(crate) ladder: bool,
     /// This tree's list of accepted slowdowns (`tests/kernel-cases/SLOWDOWNS_ACCEPTED`).
@@ -79,26 +70,6 @@ impl Options {
     /// The same run with another build, its output in `out`.
     pub(crate) fn with_cli(&self, cli: &str, out: PathBuf) -> Options {
         Options { cli: Some(cli.to_string()), out, ..self.clone() }
-    }
-
-    /// The same run with each case stopped after at most `limit` (see `limit`).
-    pub(crate) fn with_limit(&self, limit: Duration) -> Options {
-        Options { limit: Some(limit), ..self.clone() }
-    }
-
-    /// The same run with no case started or running past `deadline` (see `deadline`).
-    pub(crate) fn with_deadline(&self, deadline: Instant) -> Options {
-        Options { deadline: Some(deadline), ..self.clone() }
-    }
-
-    /// The same run with no deadline (see `deadline`).
-    pub(crate) fn without_deadline(&self) -> Options {
-        Options { deadline: None, ..self.clone() }
-    }
-
-    /// The run's deadline, if it has one (see `deadline`).
-    pub(crate) fn deadline(&self) -> Option<Instant> {
-        self.deadline
     }
 
     /// The same run, `jobs` cases at a time.
@@ -146,13 +117,20 @@ pub(crate) fn options(rest: &[&str], out: &str) -> Result<Options, String> {
     });
     let base_cli = arg("--base-cli");
     let base_results = arg("--base-results").map(PathBuf::from);
-    if base_results.is_some() && (arg("--cli").is_none() || arg("--accepted-base").is_none()) {
+    if base_cli.is_some() && base_results.is_some() {
+        return Err("--base-cli and --base-results are two ways to give the base: give one".into());
+    }
+    let versions_only = rest.contains(&"--versions-only");
+    if versions_only && base_results.is_none() {
+        return Err("--versions-only compares the features' results with main's recorded run: give --base-results FILE".into());
+    }
+    if base_results.is_some() && !versions_only && (arg("--cli").is_none() || arg("--accepted-base").is_none()) {
         return Err("--base-results needs --cli (the build whose cases are compared) and --accepted-base FILE (the base's \
                     tests/kernel-cases/SLOWDOWNS_ACCEPTED, a missing file for none), so that only this change's lines accept a slowdown"
             .into());
     }
     if base_cli.is_some() && (arg("--cli").is_none() || arg("--accepted-base").is_none()) {
-        return Err("--base-cli needs --cli (the gate compares two builds, both given) and --accepted-base FILE (the base's tests/kernel-cases/SLOWDOWNS_ACCEPTED, a missing file for none), so that only this change's lines accept a slowdown"
+        return Err("--base-cli needs --cli (the gate compares two builds, both given) and --accepted-base FILE (the base's                     tests/kernel-cases/SLOWDOWNS_ACCEPTED, a missing file for none), so that only this change's lines accept a slowdown"
             .into());
     }
     let accepted_base = arg("--accepted-base")
@@ -167,8 +145,6 @@ pub(crate) fn options(rest: &[&str], out: &str) -> Result<Options, String> {
         cli: arg("--cli"),
         area: arg("--area"),
         timeout: Duration::from_secs(secs),
-        limit: None,
-        deadline: None,
         jobs,
         out,
         known_failing,
@@ -177,6 +153,7 @@ pub(crate) fn options(rest: &[&str], out: &str) -> Result<Options, String> {
         base_cli,
         base_results,
         accepted_base,
+        versions_only,
         ladder: rest.contains(&"--ladder"),
         accepted: root().join(crate::kernel_perf::ACCEPTED),
         strict: rest.contains(&"--strict"),
@@ -283,18 +260,8 @@ fn wait_draining(mut child: std::process::Child, timeout: Duration) -> Result<Op
     Ok(Some(std::process::Output { status, stdout: join(stdout)?, stderr: join(stderr)? }))
 }
 
-/// The shortest time a case is started with under a deadline (`Options::deadline`): one that
-/// cannot finish in it is left out, as a `hang` that says why, rather than started and stopped.
-pub(crate) const MIN_START: Duration = Duration::from_secs(5);
-
 fn run_case(o: &Options, case: &Path) -> Value {
     let rel = case.strip_prefix(root()).unwrap_or(case).to_path_buf();
-    let left = o.deadline.map(|d| d.saturating_duration_since(Instant::now()));
-    if left.is_some_and(|l| l < MIN_START) {
-        let area = case.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        let id = case.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        return json!({"case": id, "area": area, "status": "hang", "error": "not started: the job's time for this run had run out"});
-    }
     let mut cmd = match &o.cli {
         Some(bin) => Command::new(bin),
         None => {
@@ -343,8 +310,6 @@ fn run_case(o: &Options, case: &Path) -> Value {
     };
     // A case may need longer than the run's timeout (`timeout_s`, at most 30 min).
     let timeout = read(&case.join("expected.json"))["timeout_s"].as_u64().map_or(o.timeout, |s| Duration::from_secs(s.min(1800)).max(o.timeout));
-    let timeout = o.limit.map_or(timeout, |l| timeout.min(l));
-    let timeout = left.map_or(timeout, |l| timeout.min(l));
     let start = Instant::now();
     let out = match wait_draining(child, timeout) {
         Ok(Some(out)) => out,
