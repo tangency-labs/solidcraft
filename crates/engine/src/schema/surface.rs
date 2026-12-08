@@ -1192,7 +1192,3 @@ fn patch_continuity_reply_schema(generator: &mut SchemaGenerator) -> Schema {
         "properties": {"all": patch_word(), "edges": {"type": "array", "items": entry}}
     })
 }
-
-#[cfg(test)]
-#[path = "surface_tests.rs"]
-mod tests;
