@@ -378,6 +378,7 @@ fn describe_returns_both_schemas() {
     let mut s = Session::default();
     let d = s.execute("engine.describe", &json!({"command": "solid.box"})).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(d["id"], "solid.box");
+    assert_eq!(d["state"], json!({"checked": null, "pressed": false}));
     assert!(d["input"]["properties"].get("length").is_some());
     assert!(d["output"]["properties"].get("created_bodies").is_some());
     // Its own output schema lists the warnings warn mode can add.
@@ -1053,10 +1054,14 @@ fn material_replies_match_their_schemas() {
 #[test]
 fn the_command_list_matches_its_schema() {
     let mut strict = Session { param_check: ParamCheck::Strict, ..Session::default() };
+    run(&mut strict, "inspect.colored_components", json!({"enabled": true}));
     let list = run(&mut strict, "engine.commands", json!({}));
     let schema = output_schema_for::<Vec<CommandEntry>>();
     assert!(conforms(schema.as_value(), schema.as_value(), &list), "{list}");
     assert_eq!(list.as_array().map(Vec::len), Some(crate::command_specs().len()));
+    let colors = list.as_array().unwrap().iter().find(|c| c["id"] == "inspect.colored_components").unwrap();
+    assert_eq!(colors["state"], json!({"checked": true, "pressed": true}));
+    assert_eq!(run(&mut strict, "engine.describe", json!({"command": "INSPECT.COLORED_COMPONENTS"}))["state"], colors["state"]);
     assert!(list.as_array().is_some_and(|l| l.iter().any(|c| c["id"] == "engine.commands" && c["enabled"] == true && c["shortcut"].is_null())));
     assert!(list.as_array().is_some_and(|l| l.iter().any(|c| c["id"] == "inspect.measure" && c["shortcut"] == "I")));
     let error = strict.execute("engine.commands", &json!({"lst": 1})).err().map(|e| e.to_string()).unwrap_or_default();

@@ -719,13 +719,16 @@ pub fn remove_feature_with_crossing_patches(
     remove_extended_feature(body, order, faces, true)
 }
 
-/// Remove a connected group of rolling-ball faces by extending their neighbours
-/// into its single boundary loop. The caller identifies the round and its end caps.
-/// Return `None` when the selection is disconnected or the loop cannot be closed.
+/// Remove a connected group of faces bounded by a single loop by extending their
+/// neighbours, each on its own surface (plane, cylinder, B-spline...), into that loop and
+/// trimming them where they meet: a straight round with its rolling-ball end caps, or a
+/// flat top beside a groove whose wall and curved side extend to meet. The extended
+/// neighbours are joined back to the faces they came from. Return `None` when the
+/// selection is disconnected or the loop cannot be closed.
 ///
 /// # Errors
 /// As [`remove_feature_with_crossing_patches`].
-pub fn remove_round_junction(
+pub fn remove_extending_neighbours(
     body: &Body,
     order: &Order,
     faces: &[usize],
@@ -754,7 +757,7 @@ fn remove_extended_feature(
     let operation = if crossing_pair {
         "remove_feature_with_crossing_patches"
     } else {
-        "remove_round_junction"
+        "remove_extending_neighbours"
     };
     let boundary_count = if crossing_pair { 2 } else { 1 };
     let mut trimmed = false;

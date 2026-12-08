@@ -81,6 +81,40 @@ fn dragging_a_free_part_moves_it_in_one_undo_step() {
     assert!(origin(&h, &[free]).dist(Vec3::ZERO) < 1e-9, "{:?}", origin(&h, &[free]));
 }
 
+/// Only the primary button drags a part (owner, 12-04): a right drag and a middle drag on the
+/// free part leave it where it was, start no part drag and add no undo step; the middle one pans
+/// the view instead. A left drag after them still moves it.
+#[test]
+fn only_the_primary_button_drags_a_part() {
+    let (mut h, _, free) = two_parts();
+    let undo = h.app.session.undo.len();
+    let view = h.app.cam;
+    for button in [egui::PointerButton::Secondary, egui::PointerButton::Middle] {
+        let cam = h.app.cam;
+        let (a, b) = (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
+        h.app.synthetic.push(egui::Event::PointerMoved(a));
+        h.app.synthetic.push(egui::Event::PointerButton { pos: a, button, pressed: true, modifiers: Default::default() });
+        h.app.synthetic.extend((1..=12).map(|k| egui::Event::PointerMoved(a + (b - a) * (k as f32 / 12.0))));
+        play(&mut h);
+        assert!(h.app.viewport.occurrence_drag.is_none(), "{button:?}: no part drag");
+        h.app.synthetic.push(egui::Event::PointerButton { pos: b, button, pressed: false, modifiers: Default::default() });
+        play(&mut h);
+        h.app.viewport.context_menu = None;
+        assert!(origin(&h, &[free]).dist(Vec3::ZERO) < 1e-9, "{button:?} moved the part: {:?}", origin(&h, &[free]));
+        assert_eq!(h.app.session.undo.len(), undo, "{button:?}: no undo step");
+        if button == egui::PointerButton::Middle {
+            assert_ne!(h.app.cam, cam, "the middle drag pans the view");
+        }
+    }
+    // Back to the top view the right and middle drags turned and panned.
+    h.app.cam = view;
+    h.frames(2);
+    let (a, b) = (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
+    press_and_move(&mut h, a, b, Default::default());
+    release(&mut h, b);
+    assert!(origin(&h, &[free]).dist(Vec3::new(0.0, 30.0, 0.0)) < 0.5, "a left drag still moves it: {:?}", origin(&h, &[free]));
+}
+
 /// A drag on the grounded part, from empty space, or with Shift, Ctrl or Alt held on a free part
 /// draws a selection box and moves nothing.
 #[test]

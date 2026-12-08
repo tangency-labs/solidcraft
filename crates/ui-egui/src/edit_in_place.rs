@@ -587,9 +587,7 @@ fn finish_with(app: &mut SolveApp, save: bool) -> Result<bool, String> {
 /// answer: a dialog or tool, a feature being computed or edited, a sketch, a prompt or Home.
 fn can_finish(app: &SolveApp) -> bool {
     !working(app)
-        && app.docs.closing.is_none()
-        && app.docs.quitting.is_none()
-        && app.docs.batch.is_none()
+        && !app.docs.save_prompt_busy()
         && app.network_prompt.is_none()
         && app.lock_prompts.is_empty()
         && !app.disk_prompt

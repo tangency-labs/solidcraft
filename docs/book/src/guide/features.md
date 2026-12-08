@@ -95,6 +95,18 @@ and a feature you edit keeps its own. Pipe, Thicken and Boundary Fill start as a
 **Choose the operation automatically** (Preferences › Design, on by default) turns this choice
 off: each window then keeps the operation it opens with, Extrude its own Join or Cut, as before.
 
+Extrude also offers **New Component**, which it never chooses by itself. It makes a New Body in a
+new component under the active one, and the active component stays as it was. Every body the
+Extrude makes goes into that one component. The **Component** box under Operation names it; left empty, it gets the
+default name (`Component1`, `Component2` and so on). When you edit the Extrude you can change
+between New Body and New Component. SolidCraft refuses the change when it would move a body or give
+a later feature another result, and names that feature: a later cut that names no bodies, for
+example, reaches the bodies of the active component, or every body when that component has none, so
+moving a body into a new component can change what it cuts. It also refuses to take an Extrude out of a component
+that has been moved or turned, by a step in the history or now, or has a joint. An Extrude made with New Component shows
+it when you edit it. Choosing another operation takes it back to the parent component, and removes
+the component if nothing else uses it.
+
 **Target Bodies** shows the bodies a Join, Cut or Intersect will use, in Extrude, Revolve, Sweep,
 Loft, Coil, Pipe, Thicken and the Box, Cylinder, Sphere, Torus and Cone, and OK stores exactly
 those. In Extrude, Revolve, Sweep and Loft it starts with the body the profile is sketched on (or

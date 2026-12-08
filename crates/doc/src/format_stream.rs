@@ -27,6 +27,13 @@ fn skips_anchors(key: &str) -> bool {
     matches!(key, "sketch" | "meshes" | "step" | "configs" | "appearances" | "materials")
 }
 
+fn validate_raw_face_anchor(raw: Option<&RawValue>) -> Result<()> {
+    let Some(raw) = raw.filter(|raw| raw.get() != "null") else { return Ok(()) };
+    // An extrude-cap attachment can store 2,000 curve names of 128 bytes, plus their JSON value slots.
+    let anchor = from_str_bounded(raw.get(), MAX_SMALL_VALUE_BYTES).map_err(|e| DocError::Invalid(format!("invalid face anchor: {e}")))?;
+    crate::face_anchor::validate_face_anchor_json(&anchor)
+}
+
 /// Validate a design's JSON text (the file itself for the current format, an upgraded older one
 /// written back out) in a single streaming pass without building a whole-document
 /// `serde_json::Value`. The only design validator: add a design rule here and nowhere else.
@@ -197,15 +204,8 @@ impl<'de> Visitor<'de> for NumberDepthAnchorSeed<'_> {
                 })?;
             }
         }
-        if is_face_type
-            && let Some(raw) = raw_anchor
-            && raw.get() != "null"
-        {
-            let anchor = from_str_bounded(raw.get(), 64 * 1024)
-                .map_err(|_| fail::<A::Error>(self.error, DocError::Invalid("face anchor must be an object".into())))?;
-            if let Err(err) = crate::face_anchor::validate_face_anchor_json(&anchor) {
-                return Err(fail(self.error, err));
-            }
+        if is_face_type && let Err(err) = validate_raw_face_anchor(raw_anchor) {
+            return Err(fail(self.error, err));
         }
         Ok(())
     }
@@ -902,14 +902,9 @@ impl<'de> Visitor<'de> for FeatureItemSeed<'_> {
         }
 
         if feature_type.as_deref() == Some("face")
-            && let Some(raw) = raw_anchor
-            && raw.get() != "null"
+            && let Err(err) = validate_raw_face_anchor(raw_anchor)
         {
-            let anchor = from_str_bounded(raw.get(), 64 * 1024)
-                .map_err(|_| fail::<A::Error>(self.error, DocError::Invalid("face anchor must be an object".into())))?;
-            if let Err(err) = crate::face_anchor::validate_face_anchor_json(&anchor) {
-                return Err(fail(self.error, err));
-            }
+            return Err(fail(self.error, err));
         }
 
         match feature_type.as_deref() {
@@ -3820,6 +3815,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         component: u64,
         #[serde(default)]
+        started_component: u64,
+        #[serde(default)]
         edge_refs: Vec<crate::EdgeRef>,
         #[serde(default)]
         edge_names: Vec<String>,
@@ -3862,6 +3859,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 requested_body_names: w.requested_body_names,
                 param_names: w.param_names,
                 component: w.component,
+                started_component: w.started_component,
                 edge_refs: w.edge_refs,
                 edge_names: w.edge_names,
                 face_names: w.face_names,
@@ -3896,6 +3894,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         param_names: Vec<String>,
         #[serde(default)]
         component: u64,
+        #[serde(default)]
+        started_component: u64,
         #[serde(default)]
         edge_refs: Vec<crate::EdgeRef>,
         #[serde(default)]
@@ -3947,6 +3947,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 requested_body_names: w.requested_body_names,
                 param_names: w.param_names,
                 component: w.component,
+                started_component: w.started_component,
                 edge_refs: w.edge_refs,
                 edge_names: w.edge_names,
                 face_names: w.face_names,
@@ -3988,6 +3989,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         param_names: Vec<String>,
         #[serde(default)]
         component: u64,
+        #[serde(default)]
+        started_component: u64,
         #[serde(default)]
         edge_refs: Vec<crate::EdgeRef>,
         #[serde(default)]
@@ -4031,6 +4034,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 requested_body_names: w.requested_body_names,
                 param_names: w.param_names,
                 component: w.component,
+                started_component: w.started_component,
                 edge_refs: w.edge_refs,
                 edge_names: w.edge_names,
                 face_names: w.face_names,

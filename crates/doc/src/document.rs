@@ -304,8 +304,18 @@ pub enum Operation {
 }
 
 impl Operation {
+    /// Whether `s` spells New Component: a New Body that goes into a component of its own, which
+    /// `solid.extrude` makes. [`Self::parse`] reads it as New Body.
+    pub fn names_new_component(s: &str) -> bool {
+        Self::spelling(s) == "newcomponent"
+    }
+
+    fn spelling(s: &str) -> String {
+        s.to_ascii_lowercase().replace([' ', '_', '-'], "")
+    }
+
     pub fn parse(s: &str) -> Option<Operation> {
-        Some(match s.to_ascii_lowercase().replace([' ', '_', '-'], "").as_str() {
+        Some(match Self::spelling(s).as_str() {
             "new" | "newbody" | "newcomponent" => Operation::NewBody,
             "join" | "union" | "add" => Operation::Join,
             "cut" | "subtract" | "difference" => Operation::Cut,
@@ -5856,6 +5866,10 @@ pub struct Feature {
     /// The component the feature (and what it makes) belongs to; 0 = the root.
     #[serde(default, skip_serializing_if = "is_root")]
     pub component: u64,
+    /// The component this Extrude was made with by its New Component operation; 0 = none. Only
+    /// meaningful while it is also `component` (see `Document::component_started_by`).
+    #[serde(default, skip_serializing_if = "is_root")]
+    pub started_component: u64,
     /// For each picked edge (fillets, chamfers): where it sat in its body when picked, so it
     /// is found again when earlier edits move or resize the body.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -6149,6 +6163,64 @@ pub struct StandardPart {
     pub thread: Option<String>,
 }
 
+/// An involute spur gear inserted as a component: what to rebuild its teeth from.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SpurGear {
+    /// Module (mm).
+    pub module: f64,
+    /// Number of teeth.
+    pub teeth: u32,
+    /// Pressure angle (degrees).
+    pub pressure_angle: f64,
+    /// Thickness along +Z (mm).
+    pub face_width: f64,
+    /// Profile shift coefficient.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub profile_shift: f64,
+    /// Backlash (mm).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub backlash: f64,
+    /// Points along each flank.
+    pub flank_points: u32,
+    /// Clearance coefficient (0.25 unless saved otherwise).
+    #[serde(default = "default_gear_clearance", skip_serializing_if = "is_default_gear_clearance")]
+    pub clearance: f64,
+    /// The backlash thickens the teeth instead of thinning them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub backlash_thicker: bool,
+    /// An internal gear: a ring with its teeth pointing inward.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub internal: bool,
+    /// Ring thickness outside the tooth roots of an internal gear (mm).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub rim_thickness: f64,
+    /// Diameter of the axle hole through an external gear (mm); 0 for none.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub bore_diameter: f64,
+    /// How far the axle hole's centre is from the gear's along +X (mm).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub bore_offset: f64,
+    /// Helix angle on the pitch circle (degrees); 0 for straight teeth, positive for right-hand.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub helix_angle: f64,
+    /// Two mirrored helical halves.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub double_helical: bool,
+}
+
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
+/// The clearance every gear saved before it could be set was built with.
+fn default_gear_clearance() -> f64 {
+    0.25
+}
+
+fn is_default_gear_clearance(v: &f64) -> bool {
+    *v == 0.25
+}
+
 /// A component whose contents come from a design or STEP source file: where that file
 /// is, and the Import feature in the component that holds its bodies (Update Links replaces
 /// them; Break Link keeps them and forgets the file).
@@ -6408,6 +6480,10 @@ pub struct Document {
     /// Joints between occurrences, joint origins and motion links.
     #[serde(default, skip_serializing_if = "crate::joints::Assembly::is_empty")]
     pub assembly: crate::joints::Assembly,
+    /// Routes of the root assembly. Keep them as a separate file field so older builds that
+    /// cannot read routes preserve them even when they add the first joint or origin.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cable_routes: Vec<crate::routes::CableRoute>,
     /// Sheet metal rules.
     #[serde(default, skip_serializing_if = "crate::sheet::SheetSettings::is_empty")]
     pub sheet: crate::sheet::SheetSettings,
@@ -6417,6 +6493,9 @@ pub struct Document {
     /// Components that are standard parts (by component id): what to rebuild them from.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub parts: std::collections::BTreeMap<u64, StandardPart>,
+    /// Components that are spur gears (by component id): what to rebuild their teeth from.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub gears: std::collections::BTreeMap<u64, SpurGear>,
     /// Components linked to another design file (by component id).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub links: std::collections::BTreeMap<u64, DesignLink>,
@@ -6840,6 +6919,7 @@ impl Document {
             .chain(a.studies.iter().map(|s| s.id))
             .chain(a.exploded.iter().map(|v| v.id))
             .chain(a.rigid_groups.iter().map(|g| g.id))
+            .chain(self.cable_routes.iter().map(|r| r.id))
             .chain(self.configs.rows.iter().map(|r| r.id))
             .max()
             .unwrap_or(0);
@@ -6876,10 +6956,12 @@ impl Document {
             next_component_color_index: 0,
             occurrences: Vec::new(),
             assembly: Default::default(),
+            cable_routes: Vec::new(),
             sheet: Default::default(),
             plastic: Default::default(),
             configs: Default::default(),
             parts: Default::default(),
+            gears: Default::default(),
             links: Default::default(),
             linked_bodies_left_out: false,
             body_components: Default::default(),
@@ -7164,6 +7246,26 @@ impl Document {
         }
         let mut normalized = previous.clone();
         normalized.appearances = self.appearances.clone();
+        *self == normalized
+    }
+
+    /// Only sketches' own colours (#18115) changed: evaluation leaves them out of the sketch's
+    /// fingerprint and display reads them from the design, so the model stays valid. The same
+    /// whole-Document proof as [`Document::differs_only_in_render`].
+    pub fn differs_only_in_sketch_colors(&self, previous: &Document) -> bool {
+        fn colors(doc: &Document) -> Vec<Option<[u8; 3]>> {
+            doc.features.iter().map(|f| if let FeatureKind::Sketch { sketch, .. } = &f.kind { sketch.view.color } else { None }).collect()
+        }
+        let now = colors(self);
+        if self.features.len() != previous.features.len() || now == colors(previous) {
+            return false;
+        }
+        let mut normalized = previous.clone();
+        for (f, color) in normalized.features.iter_mut().zip(now) {
+            if let FeatureKind::Sketch { sketch, .. } = &mut f.kind {
+                sketch.view.color = color;
+            }
+        }
         *self == normalized
     }
 
@@ -7479,7 +7581,7 @@ impl Document {
     /// or placed from a source, keeps the component it was given; any other is
     /// [`Document::legacy_body_component`]'s. `feature_component` finds a feature's component:
     /// the timeline for one body, a map built once for many ([`Document::body_owners`]).
-    fn model_body_component_with(&self, body: &crate::ModelBody, feature_component: impl FnOnce(u64) -> Option<u64>) -> u64 {
+    pub(crate) fn model_body_component_with(&self, body: &crate::ModelBody, feature_component: impl FnOnce(u64) -> Option<u64>) -> u64 {
         if body.transferred || body.source_name.is_some() {
             body.component
         } else {
@@ -7809,6 +7911,7 @@ impl Document {
             requested_body_names: Vec::new(),
             param_names: Vec::new(),
             component,
+            started_component: 0,
             edge_refs: Vec::new(),
             edge_names: Vec::new(),
             face_names: Vec::new(),
@@ -8388,6 +8491,13 @@ impl Document {
             Some(_) => Err(DocError::Invalid(format!("feature {id} is not a sketch"))),
             None => Err(DocError::Unknown(format!("sketch {id}"))),
         }
+    }
+
+    /// The colour sketch `id` was given (#18115), if it is a sketch and has one. Display reads
+    /// it from the design, not from the model's solved copy: evaluation leaves the colour out of
+    /// the sketch's fingerprint, so the solved copy may still hold the colour it had before.
+    pub fn sketch_color(&self, id: u64) -> Option<[u8; 3]> {
+        self.sketch(id).ok().and_then(|sketch| sketch.view.color)
     }
 
     /// Apply parameter values to every dimension in a sketch, to its points placed by parameters

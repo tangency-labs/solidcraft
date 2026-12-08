@@ -46,8 +46,21 @@ fn fresh_headless_devices_finish_and_their_process_exits() {
     const COMPLETE: &str = "headless GPU lifetimes completed: 10";
     const UNAVAILABLE: &str = "headless GPU lifetimes unavailable";
     if std::env::var_os(CHILD).as_deref() == Some(std::ffi::OsStr::new("1")) {
+        // NVIDIA's Linux driver deadlocks when a thread ends while another destroys a Vulkan
+        // device: the ending thread's EGL cleanup waits for the driver's lock, and the device's
+        // destruction waits for a driver thread that waits for it too (#10232's third freeze).
+        // Neither worker ends until both have dropped every device; the wait is in a guard, so
+        // a worker that panics still lets the other go.
+        struct Together<'a>(&'a std::sync::Barrier);
+        impl Drop for Together<'_> {
+            fn drop(&mut self) {
+                self.0.wait();
+            }
+        }
+        let barrier = std::sync::Barrier::new(2);
         let made = std::thread::scope(|scope| {
             let create = || {
+                let _together = Together(&barrier);
                 let mut made = 0;
                 for _ in 0..5 {
                     let Some(device) = gpu() else { return made };
@@ -58,7 +71,15 @@ fn fresh_headless_devices_finish_and_their_process_exits() {
                 made
             };
             let first = scope.spawn(create);
-            let second = scope.spawn(create);
+            // A second worker that can't start would leave the first waiting for it: wait in
+            // its place, so the first ends and the failure shows at once.
+            let second = match std::thread::Builder::new().spawn_scoped(scope, create) {
+                Ok(second) => second,
+                Err(e) => {
+                    barrier.wait();
+                    panic!("the second GPU worker could not start: {e}");
+                }
+            };
             [ok(first.join()), ok(second.join())]
         });
         if made == [0, 0] && std::env::var_os("SOLIDCRAFT_REQUIRE_GPU").is_none() {

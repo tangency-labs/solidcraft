@@ -682,6 +682,18 @@ pub(crate) fn planar_edges_tolerance_at(size: f64) -> f64 {
     (size * 1e-7).max(1e-9) * 10.0
 }
 
+/// How far an edge held as a spline may keep from a circle and still be read as round, on a part
+/// of size `size` (mm): `(size * 1e-7).max(1e-9) * 100`, ten times [`planar_edges_tolerance_at`].
+/// [`crate::edge_circle`] takes a curve whose points lie this near the circle through its start,
+/// middle and end as that circle, and [`Body::end_tangent_circle_projection`] takes an edge that
+/// keeps this near the circle its ends and end directions give as that one. Only the tolerance is
+/// shared: on a variable round's end, which bulges off the ball it ends on, the two are different
+/// circles (R2.998451 and R3 on the R3 end of a round along 80 mm that holds 5 to halfway, then
+/// shrinks to 3).
+pub(crate) fn round_edge_tolerance_at(size: f64) -> f64 {
+    (size * 1e-7).max(1e-9) * 100.0
+}
+
 /// Box diagonal of a record's vertices and points along its edges (0 when it has none or no
 /// finite extent). The edges count: SMLib closes a sphere, a cylinder or a torus along seams, so
 /// its vertices alone can be two poles or a single point (a torus came out 1 mm across, and its
@@ -3242,6 +3254,27 @@ impl Body {
         // A planar rim readable in the view: the kernel's certified circular reading of the
         // complete native curve, which finds a shelled wall's marched rim as its circle (#20280).
         solidcore_ops::spline_projection::cylinder_edge_projection(&record, plane, index, tol)
+    }
+
+    /// Edge `edge` (canonical index), lying in a plane parallel to `plane` and held as a spline, as
+    /// the arc of the circle its ends and the directions it leaves them in give
+    /// (`solidcore_ops::spline_projection::end_tangent_circle_projection`), certified to keep to
+    /// that circle within ten times [`Body::planar_edges_tolerance`], the tolerance
+    /// [`crate::edge_circle`] reads an edge held as a spline round with: the end of a variable
+    /// round, read as the circle of the ball it ends on, whose radius is the round's there. `None`
+    /// for a mesh body, an edge not in a plane parallel to `plane` (within
+    /// [`Body::planar_edges_tolerance`]), an analytic curve, a closed edge, an edge that leaves its
+    /// end off square to that circle or stands off its chord within the tolerance, and an edge
+    /// further off the circle.
+    pub fn end_tangent_circle_projection(&self, plane: &solidcore_record::Plane, edge: usize) -> Option<Vec<crate::PlanarPiece>> {
+        if self.is_mesh() {
+            return None;
+        }
+        let (record, index) = self.projection_record(edge);
+        if !solidcore_ops::spline_projection::has_parallel_projection(&record, plane, index, self.planar_edges_tolerance()) {
+            return None;
+        }
+        solidcore_ops::spline_projection::end_tangent_circle_projection(&record, plane, index, round_edge_tolerance_at(self.size()))
     }
 
     /// Edge `index` of `record` ([`Body::projection_record`]), which is not read in a plane

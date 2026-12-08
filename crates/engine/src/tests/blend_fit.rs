@@ -21,6 +21,22 @@ fn chamfer_error(s: &Session) -> Option<String> {
     s.model.results.iter().find(|r| r.name == "Chamfer1").and_then(|r| r.error.clone())
 }
 
+#[test]
+fn chamfer_and_fillet_explain_how_to_blend_an_open_rim() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    let line = run(&mut s, "sketch.line", json!({"points": [[10, -5], [10, 5]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.revolve", json!({"curves": line["curves"], "axis": "Z"}));
+
+    let rim = [[-10, 0, -5]];
+    for (command, params) in [("solid.chamfer", json!({"edges": rim, "distance": 0.1})), ("solid.fillet", json!({"edges": rim, "radius": 0.1}))] {
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(error.contains("This open rim belongs to only one face."), "{command}: {error}");
+        assert!(error.contains("thicken the surface first"), "{command}: {error}");
+    }
+}
+
 /// The report's design: a 20 mm cube with a 10 mm square opening into each of three faces,
 /// then a 9 mm chamfer on the top edge over one side opening. The openings are 5 mm from the
 /// edge, so the chamfer runs over their rims: it is cut by them. Of its section, the triangle
@@ -715,4 +731,32 @@ fn groove_then_chamfer_tube_2_5_has_the_derived_volume() {
         }
     }
     assert!(!lines.iter().any(|l| l.contains("FAIL")), "{}", lines.join("\n"));
+}
+
+/// [T-4812](https://tickets.solidcraft.io/t/4812): a block with its long top edges rounded, cut
+/// through by a periodic spline that leaves a sliver ("Body1"), and the sliver's rim rounded 2 mm
+/// with Certify geometry off (the design as filed). The rim is one tangent chain of four edges:
+/// two straight ones on the flat top, whose rounds are built exactly (an arc in two rational
+/// spans), and two along the first rounds, kept as their definitions (an arc in one span). Where
+/// an exact round meets the next one, the section they share was trimmed on the exact round by a
+/// UV line that lies on the same arc but at other parameters: up to 0.15 mm from the edge's point
+/// at the same parameter. The display plan left that face out, so the part showed a hole where
+/// the round should be. The rim builds, the body passes the check, and every face meshes.
+#[test]
+fn a_sliver_rim_rounded_with_certify_off_meshes_every_face() {
+    solidcraft_kernel::rigor::following_designs(|| {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/t4812-spline-cut-sliver-rim-round.sc");
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name))).collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        let state = s.model.state();
+        let body = &state.body("Body1").unwrap().body;
+        assert!(body.validity().is_empty(), "{:?}", body.validity());
+        // the sliver's top, its spline wall, the two first rounds and the rim's four rounds
+        assert_eq!(body.face_count(), 8);
+        let plan = body.mesh_plan(&solidcraft_kernel::display_tolerance(body.size())).unwrap();
+        let meshed = plan.faces_with_triangles(body.face_count());
+        assert!(meshed.iter().all(|&m| m), "faces left out of the mesh: {meshed:?}");
+    });
 }

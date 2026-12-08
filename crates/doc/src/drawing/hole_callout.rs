@@ -531,7 +531,7 @@ fn measure(
     };
     let diameter = length(diameter, "diameter")?;
     // A hole measured from its position (#21556) is called out from the face it enters.
-    let shift = crate::eval::hole_measure_shifts(vals, before, f, &holes, dir)?.get(index).copied().unwrap_or(0.0);
+    let shift = crate::eval::hole_measure_shifts(doc, vals, before, f, &holes, dir)?.get(index).copied().unwrap_or(0.0);
     let hole = &crate::eval::hole_kind_shifted(vals, hole, shift)?;
     let (form, head_clearance) = match hole {
         HoleKind::Simple => (Form::Simple, 0.0),

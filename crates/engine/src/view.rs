@@ -281,9 +281,9 @@ fn warm_visible_meshes(bodies: &[&solidcraft_doc::ModelBody]) {
 }
 
 /// Bounds of everything visible now, in world space: shown bodies where their occurrences,
-/// joints and moves place them, and the sketches the view draws (not ones used by a feature,
-/// hidden ones, or ones in hidden components). What Home, Fit and the orbit pivot frame. A model
-/// that cannot be placed is the error.
+/// joints and moves place them, the sketches the view draws (not ones used by a feature,
+/// hidden ones, or ones in hidden components), and healthy saved routes. What Home, Fit and
+/// the orbit pivot frame. A model that cannot be placed is the error.
 pub fn bounds(s: &Session) -> Result<Aabb3> {
     bounds_by(s, true, |body| body.mesh_bounds())
 }
@@ -319,6 +319,13 @@ fn bounds_by(s: &Session, warm: bool, of: impl Fn(&solidcraft_doc::ModelBody) ->
     }
     for c in shown_point_clouds(s) {
         for p in c.world_corners().into_iter().flatten() {
+            b.add(p);
+        }
+    }
+    // Healthy routes are drawn in the scene, so Home and Fit frame them too. A route with a
+    // broken anchor is not drawn, and stays out.
+    for (_, points) in s.shown_routes() {
+        for p in points {
             b.add(p);
         }
     }
@@ -839,18 +846,41 @@ pub fn sketch_lines_with_sampler(
     determined: &[bool],
     sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
 ) -> Vec<(Vec<Vec3>, Rgb, bool)> {
-    sketch_lines_in(sk, plane, active, determined, sampler, &Palette::DEFAULT)
+    sketch_lines_in(sk, plane, active, determined, None, sampler, &Palette::DEFAULT)
 }
 
-/// [`sketch_lines_with_sampler`] in the colours of `p`.
+/// [`sketch_lines_with_sampler`] for a sketch given a colour of its own (#18115), `own`, which
+/// the caller reads from the design ([`solidcraft_doc::Document::sketch_color`]): the model's
+/// solved copy may still hold an older one, as a colour rebuilds nothing.
+pub fn sketch_lines_in_own_color(
+    sk: &Sketch,
+    plane: &Plane,
+    active: bool,
+    determined: &[bool],
+    own: Option<[u8; 3]>,
+    sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
+) -> Vec<(Vec<Vec3>, Rgb, bool)> {
+    sketch_lines_in(sk, plane, active, determined, own, sampler, &Palette::DEFAULT)
+}
+
+/// [`sketch_lines_with_sampler`] in the colours of `p`. A sketch's own colour `own` (#18115)
+/// takes the place of the finished-sketch colour while the sketch is not being edited: its
+/// ordinary curves and drawn 3D curves. Projected, lost, locked, construction and centreline
+/// curves keep the palette's colours, and an edited sketch keeps its state colours, which tell
+/// what is still free.
 fn sketch_lines_in(
     sk: &Sketch,
     plane: &Plane,
     active: bool,
     determined: &[bool],
+    own: Option<[u8; 3]>,
     mut sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
     p: &Palette,
 ) -> Vec<(Vec<Vec3>, Rgb, bool)> {
+    let done = match own {
+        Some([r, g, b]) if !active => Rgb(r, g, b),
+        _ => p.sketch_done,
+    };
     let mut out = Vec::new();
     let in_group: std::collections::HashSet<&str> =
         sk.groups.iter().flat_map(|b| b.curves.iter().chain(std::iter::once(&b.axis))).map(String::as_str).collect();
@@ -878,7 +908,7 @@ fn sketch_lines_in(
         } else if c.construction {
             if active && determined.get(i).copied().unwrap_or(false) { p.sketch_fixed } else { p.sketch_construction }
         } else if !active {
-            p.sketch_done
+            done
         } else if determined_now {
             p.sketch_fixed
         } else {
@@ -904,7 +934,7 @@ fn sketch_lines_in(
         } else if active {
             p.sketch
         } else {
-            p.sketch_done
+            done
         };
         out.push((w.pts.clone(), col, false));
     }
@@ -988,7 +1018,14 @@ pub struct SketchPointVisibility<'a> {
 
 impl<'a> SketchPointVisibility<'a> {
     pub fn new(sk: &'a Sketch) -> Self {
-        let outputs: std::collections::HashSet<&str> = sk.freeform_offsets.iter().map(|o| o.output.as_str()).collect();
+        // A trimmed or chain offset's curves too (#4590 on the tracker): their control points
+        // are the offset's, not the user's, and showed as hundreds of dots along a fillet's rim.
+        let outputs: std::collections::HashSet<&str> = sk
+            .freeform_offsets
+            .iter()
+            .map(|o| o.output.as_str())
+            .chain(sk.freeform_chain_offsets.iter().flat_map(|o| o.outputs.iter().map(String::as_str)))
+            .collect();
         // A repeated link ID names its first link, as Sketch::link does.
         let mut seen = std::collections::HashSet::new();
         let text: std::collections::HashSet<&str> = sk
@@ -1178,7 +1215,9 @@ fn build_scene(
     cosmetic_threads: bool,
     tracked_out: Option<&mut Option<Vec<TrackedOccurrence>>>,
 ) -> Result<Scene> {
-    let track_motions = tracked_out.is_some();
+    // A route can join independently moving occurrences and change shape between frames.
+    // Do not freeze the line in the first scene of an animation that only updates motion slots.
+    let track_motions = tracked_out.is_some() && s.doc.cable_routes.is_empty();
     let st = s.world_state()?;
     let section: Vec<SectionPlane> =
         section.iter().filter(|c| c.origin.is_finite() && c.normal.is_finite() && c.normal.len() > 1e-9).take(MAX_SECTION_PLANES).copied().collect();
@@ -1358,6 +1397,7 @@ fn build_scene(
             // A Thickness analysis's values, measured at this mesh's positions.
             values: matches!(s.analysis, Some(crate::SurfaceAnalysis::Thickness { .. }))
                 .then(|| s.thickness_map(body))
+                .flatten()
                 .filter(|m| m.skipped.is_none() && Arc::ptr_eq(&m.mesh, &mesh))
                 .map(|m| m.values.clone()),
             motion_slot,
@@ -1417,7 +1457,8 @@ fn build_scene(
         if tracked_ok && s.doc.feature(ss.feature).is_some_and(|f| f.component != 0) {
             tracked_ok = false;
         }
-        for (pts, col, cons) in sketch_lines_in(&ss.sketch, &ss.plane, active, &ss.report.curve_determined, &mut sampler, p) {
+        let own = s.doc.sketch_color(ss.feature);
+        for (pts, col, cons) in sketch_lines_in(&ss.sketch, &ss.plane, active, &ss.report.curve_determined, own, &mut sampler, p) {
             sc.lines.push(SceneLine { points: pts, color: col, alpha: 1.0, width: if cons { 1.0 } else { 1.6 }, on_top: active, motion_slot: 0 });
         }
         for wire in &ss.sketch.wires {
@@ -1433,6 +1474,9 @@ fn build_scene(
                 });
             }
         }
+    }
+    for (_, points) in s.shown_routes() {
+        sc.lines.push(SceneLine { points, color: p.sketch_centerline, alpha: 1.0, width: 1.6, on_top: true, motion_slot: 0 });
     }
     if let Some(out) = tracked_out {
         *out = tracked_ok.then_some(tracked);
@@ -1992,6 +2036,44 @@ mod tests {
         let sc = scene(&s, &cam).unwrap();
         assert!(sc.meshes.iter().any(|m| m.color == Rgb(220, 60, 40)));
         assert!(sc.meshes.iter().any(|m| m.face_colors.iter().any(|(_, c, _)| *c == Rgb(40, 170, 80))));
+    }
+
+    #[test]
+    fn a_saved_route_does_not_freeze_in_a_reused_animation_scene() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        let cam = home_camera(&s).unwrap();
+        let capture = |s: &Session| scene_with_motion_slots(s, &cam, &[], &Palette::DEFAULT, Guides::default()).unwrap();
+        assert!(capture(&s).1.is_some(), "the same assembly without a route can reuse its scene");
+        s.execute("route.create", &json!({"anchors": [{"occurrence": [], "point": [0, 0, 24]}, {"occurrence": [], "point": [10, 0, 24]}]})).unwrap();
+        let (scene, tracked) = capture(&s);
+        assert!(tracked.is_none(), "a route may change shape, so it cannot be frozen in the animation's first scene");
+        assert!(scene.lines.iter().any(|line| line.on_top && line.points == [Vec3::new(0.0, 0.0, 24.0), Vec3::new(10.0, 0.0, 24.0)]));
+    }
+
+    /// Home and Fit frame the healthy routes the view draws too: a route reaching past the
+    /// bodies is inside the fitted view, and one whose anchor broke stays out, as it is
+    /// not drawn.
+    #[test]
+    fn bounds_frame_the_healthy_routes_the_view_draws() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        s.execute("component.create", &json!({"name": "Guide"})).unwrap();
+        s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        s.execute("route.create", &json!({"anchors": [{"occurrence": [], "point": [1000, 0, 24]}, {"occurrence": [], "point": [1010, 0, 24]}]}))
+            .unwrap();
+        s.execute(
+            "route.create",
+            &json!({"name": "Far", "anchors": [{"occurrence": "Guide:1", "point": [2000, 0, 3]}, {"occurrence": "Guide:1", "point": [2010, 0, 3]}]}),
+        )
+        .unwrap();
+        let far = bounds(&s).unwrap();
+        assert_eq!(far.max.x, 2010.0, "both healthy routes are framed: {far:?}");
+        let guide = s.doc.occurrences.iter().find(|o| o.name == "Guide:1").unwrap().id;
+        s.execute("selection.delete", &json!({"occurrences": [guide]})).unwrap();
+        let broken = bounds(&s).unwrap();
+        assert_eq!(broken.max.x, 1010.0, "the broken-anchor route is not drawn, so it does not stretch the frame: {broken:?}");
     }
 
     /// A headless picture draws each body's own display mesh, the allocation the model holds:

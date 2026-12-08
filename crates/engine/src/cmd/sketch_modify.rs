@@ -733,7 +733,7 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
     let at = pick_to_plane(s, p, cmd, pick)?;
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
         let ci = curve_arg(sk, p, cmd)?;
-        let released = release_trim_offsets(sk, doc, ci, cmd)?;
+        let released = release_trim_offsets(sk, doc, ci, at, cmd)?;
         let (out, _) = remove_piece(sk, ci, at, cmd)?;
         if model_edit {
             doc.prune_model_params();
@@ -765,8 +765,9 @@ fn released_family(kind: &CurveKind) -> Option<Released> {
 /// copy releases the whole copy (#8074), as a fillet at its corner does: a copy made from several
 /// lines and arcs, mixed or not, or from one line, circle or arc. Trimming a source releases its
 /// offsets when they are all lines or all round; a source in a chain mixing lines with arcs keeps
-/// its offset's association.
-fn release_trim_offsets(sk: &mut Sketch, doc: &solidcraft_doc::Document, ci: usize, cmd: &str) -> Result<Vec<String>> {
+/// its offset's association, unless the trim removes the whole curve: an association cannot
+/// outlive its source (#26522).
+fn release_trim_offsets(sk: &mut Sketch, doc: &solidcraft_doc::Document, ci: usize, at: Vec2, cmd: &str) -> Result<Vec<String>> {
     let Some(curve) = sk.curves.get(ci) else { return Ok(Vec::new()) };
     let id = curve.id.clone();
     // A trimmed chain offset's source: the offset's curves stay as ordinary geometry, and the
@@ -795,6 +796,11 @@ fn release_trim_offsets(sk: &mut Sketch, doc: &solidcraft_doc::Document, ci: usi
     let line_or_arc = |id: &String| {
         sk.curve_index(id).and_then(|i| sk.curves.get(i)).is_some_and(|c| matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. }))
     };
+    // Nothing crosses the picked curve: the trim takes all of it.
+    let deletes = sk.offsets.iter().any(|offset| offset.sources.iter().any(|(source, _)| source == &id)) && {
+        let mut trial = sk.clone();
+        matches!(remove_piece(&mut trial, ci, at, cmd), Ok((TrimOutcome::Deleted { .. }, _)))
+    };
     let affected: Vec<usize> = sk
         .offsets
         .iter()
@@ -808,7 +814,7 @@ fn release_trim_offsets(sk: &mut Sketch, doc: &solidcraft_doc::Document, ci: usi
             let lines_and_arcs = offset.outputs.iter().all(line_or_arc) && offset.sources.iter().all(|(source, _)| line_or_arc(source));
             (offset.topology.is_none()
                 && offset.sources.len() == offset.outputs.len()
-                && ((one_family && (of_source || (of_copy && offset.sources.len() == 1))) || (of_copy && lines_and_arcs)))
+                && ((one_family && (of_source || (of_copy && offset.sources.len() == 1))) || ((of_copy || (of_source && deletes)) && lines_and_arcs)))
                 .then_some(i)
         })
         .collect();
@@ -1174,10 +1180,11 @@ fn trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
             // A piece trim refuses (a closed spline crossed once) stays as it was.
             let before = sk.clone();
             let id: Vec<String> = sk.curves.get(ci).map(|c| c.id.clone()).into_iter().collect();
-            let cut = super::sketch_group::refuse_members(sk, &id, cmd).and_then(|()| release_trim_offsets(sk, doc, ci, cmd)).and_then(|released| {
-                let (out, gone) = remove_piece(sk, ci, q, cmd)?;
-                Ok((out.released(released), gone))
-            });
+            let cut =
+                super::sketch_group::refuse_members(sk, &id, cmd).and_then(|()| release_trim_offsets(sk, doc, ci, q, cmd)).and_then(|released| {
+                    let (out, gone) = remove_piece(sk, ci, q, cmd)?;
+                    Ok((out.released(released), gone))
+                });
             match cut {
                 Ok((out, gone)) => {
                     trimmed.push(out);
@@ -5592,8 +5599,9 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
         // As Move does (#2980): what ties the picked geometry to what stays and no longer holds
         // after the turn is let go, else the solve drags the shape back and bends it (#15697).
         let held = holding(sk, &involved_points(sk, &cs, &ps), stretched);
+        let axes = stretched_ellipse_axes(sk, &ellipses, &f, cmd)?;
         transform_in_place(sk, &cs, &ps, &f, k, cmd)?;
-        place_stretched_ellipses(sk, &ellipses, &f);
+        place_stretched_ellipses(sk, axes);
         sk.scale_group_lengths(&groups, k)?;
         let moved = involved_points(sk, &cs, &ps);
         let before: Vec<String> = sk.constraints.iter().map(|c| c.id.clone()).collect();
@@ -5601,7 +5609,8 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
         sk.hold_added(&groups, &before);
         scale_dimensions(sk, doc, &cs, &moved, k)?;
         released.extend(release_broken(sk, &held));
-        // An arc's centre that nothing uses any more goes with the arc it was the centre of.
+        // An arc's centre or a fit spline's inner point that nothing uses any more goes with the
+        // curve it was part of.
         if !centres.is_empty() {
             let used: std::collections::BTreeSet<usize> =
                 sk.curves.iter().flat_map(|c| c.kind.point_ids()).chain(sk.constraints.iter().flat_map(|c| sk.constraint_points(&c.kind))).collect();
@@ -5616,12 +5625,15 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// A different width and height cannot keep a group's captured shape or a driving dimension
-/// inside the selection: refused, naming which, before anything changes.
+/// inside the selection: refused, naming which, before anything changes. A circle left out of
+/// the selection keeps its radius wherever its centre goes, so its size is not inside.
 fn refuse_stretch(sk: &Sketch, cs: &[usize], ps: &[usize], groups: &[String], cmd: &str) -> Result<()> {
     let moving = involved_points(sk, cs, ps);
+    let unpicked_circle = |l: usize| !cs.contains(&l) && matches!(sk.curves.get(l).map(|x| &x.kind), Some(CurveKind::Circle { .. }));
     let dimension = sk.constraints.iter().find(|c| {
         let pts = sk.constraint_points(&c.kind);
-        !c.driven && c.kind.is_dimension() && !pts.is_empty() && pts.iter().all(|q| moving.contains(q))
+        let kept = matches!(c.kind, ConstraintKind::Radius { c: l, .. } | ConstraintKind::Diameter { c: l, .. } if unpicked_circle(l));
+        !c.driven && c.kind.is_dimension() && !kept && !pts.is_empty() && pts.iter().all(|q| moving.contains(q))
     });
     let what = match (groups.first(), dimension) {
         (Some(g), _) => format!("the group `{g}` its shape"),
@@ -5632,10 +5644,12 @@ fn refuse_stretch(sk: &Sketch, cs: &[usize], ps: &[usize], groups: &[String], cm
 }
 
 /// Before a stretch (a different width and height): every arc of `cs` becomes the exact rational
-/// spline it is, which the stretch then keeps exact, and every circle an ellipse. Constraints
-/// naming those arcs or circles as curves (a tangency, an equal radius) are let go into
-/// `released`. Returns each ellipse with its centre and two conjugate half axes before the
-/// stretch (for [`place_stretched_ellipses`]), and the arcs' former centres.
+/// spline it is, which the stretch then keeps exact, every circle an ellipse, and every fit spline
+/// of one open piece the exact control spline it is (its fit points' chord lengths would change,
+/// and the curve through the stretched points with them). Constraints naming those arcs or circles as curves (a
+/// tangency, an equal radius) are let go into `released`. Returns each ellipse with its centre and
+/// two conjugate half axes before the stretch (for [`stretched_ellipse_axes`]), and the points
+/// the curves no longer use: the arcs' former centres and the fit splines' inner points.
 #[allow(clippy::type_complexity)]
 fn stretch_round_curves(sk: &mut Sketch, cs: &[usize], released: &mut Vec<Value>) -> Result<(Vec<(usize, Vec2, Vec2, Vec2)>, Vec<usize>)> {
     let (mut ellipses, mut centres, mut changed) = (Vec::new(), Vec::new(), std::collections::BTreeSet::new());
@@ -5669,6 +5683,39 @@ fn stretch_round_curves(sk: &mut Sketch, cs: &[usize], released: &mut Vec<Value>
                 ellipses.push((i, o, Vec2::new(r, 0.0), Vec2::new(0.0, r)));
                 changed.insert(i);
             }
+            // An open fit spline of one piece becomes its exact control spline: the ends stay the
+            // ends, a spline stays a spline, so its constraints keep their meaning. A closed one,
+            // one with tangent handles or of more pieces moves its fit points and handles, as
+            // before the stretch kept shapes exact.
+            CurveKind::Spline { pts, control: false, periodic, handles, .. } => {
+                let fit: Vec<Vec2> = pts.iter().map(|&q| pos(sk, q)).collect();
+                let pieces = if periodic || !handles.is_empty() {
+                    Vec::new()
+                } else {
+                    solidcraft_sketch::Nurbs::from_fit_points(&fit, false).unwrap_or_default()
+                };
+                let ([(control, nurbs)], [first, .., last]) = (pieces.as_slice(), pts.as_slice()) else { continue };
+                let end = control.len().saturating_sub(1);
+                let mut controls = Vec::with_capacity(control.len());
+                for (n, q) in control.iter().enumerate() {
+                    controls.push(match n {
+                        0 => *first,
+                        n if n == end => *last,
+                        _ => sk.add_point(*q, None)?,
+                    });
+                }
+                centres.extend(pts.iter().filter(|q| *q != first && *q != last));
+                if let Some(curve) = sk.curves.get_mut(i) {
+                    curve.kind = CurveKind::Spline {
+                        pts: controls,
+                        control: true,
+                        degree: 3,
+                        periodic: false,
+                        nurbs: Some(nurbs.clone()),
+                        handles: Vec::new(),
+                    };
+                }
+            }
             // An ellipse stays one: its constraints keep their meaning.
             CurveKind::Ellipse { c, m, r } => {
                 let major = pos(sk, m) - pos(sk, c);
@@ -5688,24 +5735,54 @@ fn stretch_round_curves(sk: &mut Sketch, cs: &[usize], released: &mut Vec<Value>
     Ok((ellipses, centres))
 }
 
-/// After a stretch: each ellipse of `ellipses` (centre and conjugate half axes before it) gets the
-/// major axis end and minor radius of its image through `f`, and its axis lines follow.
-fn place_stretched_ellipses(sk: &mut Sketch, ellipses: &[(usize, Vec2, Vec2, Vec2)], f: &dyn Fn(Vec2) -> Vec2) {
+/// Before a stretch: each ellipse of `ellipses` (centre and conjugate half axes before it) gets
+/// the minor radius and the major axis end of its image through `f`, and its axis lines' ends
+/// follow: returned as the ellipse, its radius and where each of those points goes. The major
+/// axis can swap with the minor one, so a point held fixed or projected that this would move
+/// refuses the stretch, as [`transform_in_place`] refuses one `f` moves.
+#[allow(clippy::type_complexity)]
+fn stretched_ellipse_axes(
+    sk: &Sketch,
+    ellipses: &[(usize, Vec2, Vec2, Vec2)],
+    f: &dyn Fn(Vec2) -> Vec2,
+    cmd: &str,
+) -> Result<Vec<(usize, f64, Vec<(usize, Vec2)>)>> {
+    let mut out = Vec::with_capacity(ellipses.len());
     for &(i, o, u, v) in ellipses {
+        let Some(CurveKind::Ellipse { m, .. }) = sk.curves.get(i).map(|x| &x.kind) else { continue };
         let c = f(o);
         let axes = sk.ellipse_axis_lines(i);
         let minor_line = axes.and_then(|(_, minor)| minor);
         // Each end of the minor axis keeps its side.
-        let toward = minor_line.and_then(|(_, a, _)| sk.point(a)).map_or(Vec2::ZERO, |q| q - c);
+        let toward = minor_line.and_then(|(_, a, _)| sk.point(a)).map_or(Vec2::ZERO, |q| f(q) - c);
         let (major, minor) = solidcraft_sketch::ellipse_axes(f(o + u) - c, f(o + v) - c, toward);
-        let Some(CurveKind::Ellipse { m, r, .. }) = sk.curves.get_mut(i).map(|x| &mut x.kind) else { continue };
-        *r = minor.len();
         let mut at = vec![(*m, c + major)];
         if let Some((Some((_, other)), _)) = axes {
             at.push((other, c - major));
         }
         if let Some((_, a, b)) = minor_line {
             at.extend([(a, c + minor), (b, c - minor)]);
+        }
+        for &(q, to) in &at {
+            if let Some(x) = sk.points.get(q)
+                && (x.fixed || x.link.is_some())
+                && x.pos.dist(to) > TOL
+            {
+                let reason = if x.link.is_some() { "projected" } else { "fixed" };
+                return Err(bad(cmd, format!("point `{}` is {reason} and cannot move", x.id)));
+            }
+        }
+        out.push((i, minor.len(), at));
+    }
+    Ok(out)
+}
+
+/// After a stretch: each ellipse takes the radius and its points the places
+/// [`stretched_ellipse_axes`] found.
+fn place_stretched_ellipses(sk: &mut Sketch, axes: Vec<(usize, f64, Vec<(usize, Vec2)>)>) {
+    for (i, radius, at) in axes {
+        if let Some(CurveKind::Ellipse { r, .. }) = sk.curves.get_mut(i).map(|x| &mut x.kind) {
+            *r = radius;
         }
         for (q, to) in at {
             if let Some(x) = sk.points.get_mut(q) {

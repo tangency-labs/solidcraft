@@ -281,3 +281,31 @@ fn hostile_places_never_panic() {
     let all = note_group(&note([0.0, 0.0], None), "ROUND", &many, LINE_MM, &PaperFonts::new("", "en", true));
     assert_eq!(all.group.kind, ObjectKind::Note);
 }
+
+/// A hole table as one note: `lines` lines, each "H<i> X<x> Y<y> DIA 1 THRU".
+fn hole_table(lines: usize) -> String {
+    (0..lines).map(|i| format!("H{} X{} Y{} DIA 1 THRU", i + 1, 2 + 2 * (i % 20), 2 + 2 * (i / 20))).collect::<Vec<_>>().join("\n")
+}
+
+/// A long note is drawn, every line of it (B22): fifty lines, 1,078 characters, past a sketch text's
+/// 1,000, are fifty runs reading the fifty lines, with its leader, and nothing said against it.
+#[test]
+fn a_long_note_is_drawn_every_line() {
+    let text = hole_table(50);
+    assert!(text.chars().count() > solidcraft_sketch::MAX_TEXT_CHARS);
+    let on = drawn(&note([20.0, 260.0], Some(1.0)), &text, Some(Vec2::new(-40.0, 0.0)));
+    assert_eq!(on.why, None);
+    let read: Vec<&str> = runs(&on.group).iter().map(|run| run.text.as_str()).collect();
+    assert_eq!(read, text.split('\n').collect::<Vec<_>>());
+    assert!(leader_of(&on.group).is_some());
+}
+
+/// A note whose text can't be set draws nothing, not even its leader, and says why: the scene leaves
+/// it out rather than drawing a blank note (B22). Past what text on paper holds is one such text.
+#[test]
+fn a_note_whose_text_cant_be_set_draws_nothing_and_says_why() {
+    let text = "A".repeat(solidcraft_sketch::MAX_PAPER_TEXT_CHARS + 1);
+    let on = drawn(&note([20.0, 260.0], None), &text, Some(Vec2::new(-40.0, 0.0)));
+    assert!(on.group.items.is_empty(), "{:?}", on.group.items.len());
+    assert!(on.why.as_deref().is_some_and(|why| why.contains("a text on paper is at most 4096 characters")), "{:?}", on.why);
+}

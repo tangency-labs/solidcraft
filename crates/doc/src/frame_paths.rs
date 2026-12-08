@@ -125,7 +125,7 @@ fn layout(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &Mode
         return Err(DocError::Invalid("not a frame member feature".into()));
     };
     let path_sketch = path_sketch.ok_or_else(|| DocError::Invalid("curved or continuous members need a path sketch".into()))?;
-    let ps = st.sketch(path_sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {path_sketch} (it must come earlier in the timeline)")))?;
+    let ps = crate::eval::require_sketch(doc, st, path_sketch.0, "sketch")?;
     let mapped =
         if ps.sketch.wires.is_empty() { Cow::Owned(sketch_in_feature_frame(doc, ps, f.component)?) } else { path_in_frame(doc, ps, f.component)? };
     let mut paths = member_paths(mapped.as_ref(), lines, *continuous)?;

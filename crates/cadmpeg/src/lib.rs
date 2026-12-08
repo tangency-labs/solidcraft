@@ -66,6 +66,9 @@ pub struct DesignHistory {
     /// id), in model coordinates: its carrier at the middle of its range. An edge whose point
     /// cannot be computed is absent.
     pub edge_points: std::collections::HashMap<String, solidcraft_kernel::api::record::Vec3>,
+    /// How many B-rep faces the file's model holds. None: the file has no solid or surface to
+    /// import, only sketches or other edges.
+    pub faces: usize,
 }
 
 /// A component placement of a [`MeshScene`].

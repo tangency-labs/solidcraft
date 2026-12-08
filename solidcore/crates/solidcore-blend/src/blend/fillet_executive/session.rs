@@ -480,6 +480,11 @@ struct SessionObjects<'target> {
     /// ([`FilletSession::set_roll_over_pass`]), and its vertices V, the corners where the
     /// concave chain meets the cliff (empty: not the second pass).
     roll_over_ends: Vec<VertexId>,
+    /// Not upstream (T-4583): the rounds of several whose rail rolls over onto a face that no
+    /// face at an open end of their edge meets, each with the largest radius that rolls no rail
+    /// (`tangent_rollover::rolled_end_unbuilt`); refused by
+    /// `FilletExecutive::refuse_rolled_ends_unbuilt`.
+    rolled_ends_unbuilt: Vec<(FilletSolverId, f64)>,
     /// Not upstream (#16404): the point of the first vertex where the corners step found a
     /// face beside a blended edge closing to a point
     /// ([`crate::blend::fillet_corner::p3::face_closes_to_a_point`]).
@@ -2180,6 +2185,7 @@ impl<'target> FilletSession<'target> {
                 roll_over_classify: false,
                 roll_overs: Vec::new(),
                 roll_over_ends: Vec::new(),
+                rolled_ends_unbuilt: Vec::new(),
                 narrowing_vertex: None,
                 set_back_vertices: Vec::new(),
                 set_back_fills: Vec::new(),
@@ -5339,6 +5345,34 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
         )
     }
 
+    fn creation_unseeded_wall_fit(
+        &mut self,
+        k: &Kernel,
+        solver: FilletObject,
+        margin: f64,
+    ) -> Result<Option<crate::blend::fillet_executive::p3::FaceFit<FilletObject>>> {
+        let FilletObject::Solver(id) = solver else {
+            return Err(invalid("object is not a solver"));
+        };
+        let current = self
+            .solvers
+            .get(id.0 as usize)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| invalid("solver is not live in this session"))?;
+        Ok(
+            fit_size::unseeded_wall_fit(k, self.target, current, margin)?.map(|f| {
+                crate::blend::fillet_executive::p3::FaceFit {
+                    size: f.size,
+                    kind: f.kind,
+                    face: f.face.map(|face| {
+                        FilletObject::Topology(FilletBody::Target, EntityRef::Face(face))
+                    }),
+                    at: f.at,
+                }
+            }),
+        )
+    }
+
     fn creation_corner_leaves_face(
         &mut self,
         k: &mut Kernel,
@@ -5514,6 +5548,18 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
 
     fn creation_clear_tight_corner_bridges(&mut self) {
         self.clear_tight_corner_bridges();
+    }
+
+    fn creation_rolled_end_unbuilt(&self, solver: FilletObject) -> Result<Option<f64>> {
+        let FilletObject::Solver(id) = solver else {
+            return Err(invalid("object is not a solver"));
+        };
+        Ok(self
+            .rolled_ends_unbuilt
+            .iter()
+            .filter(|(s, _)| *s == id)
+            .map(|&(_, limit)| limit)
+            .reduce(f64::min))
     }
 
     fn creation_ball_past_an_end(
@@ -11138,6 +11184,59 @@ mod tests {
                 "the edge's box {size} against the curve's {whole}"
             );
         }
+    }
+
+    /// The reported rim size, on one shared multi-span spline. Count box candidates,
+    /// rather than elapsed time: giving every edge the whole curve's hull retains all
+    /// 426² ordered pairs. Local span hulls must discard at least nine tenths of them.
+    #[test]
+    fn a_426_span_rims_edge_boxes_prune_distant_pairs() {
+        use crate::geom::extent1d::Extent1d;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::math::CPoint;
+
+        let k = Kernel::new(&crate::kernel::KernelOptions::default());
+        let spans = 426_u32;
+        // A clamped cubic with 429 control points has 426 nonzero knot spans.
+        // Its control polygon follows a radius-269 ring (538 mm overall).
+        let points: Vec<CPoint> = (0..=spans + 2)
+            .map(|i| {
+                let a = 2.0 * std::f64::consts::PI * f64::from(i) / f64::from(spans + 2);
+                CPoint::new(269.0 * det::cos(a), 269.0 * det::sin(a), 0.0, 1.0)
+            })
+            .collect();
+        let mut knots = vec![0.0; 4];
+        knots.extend((1..spans).map(f64::from));
+        knots.extend([f64::from(spans); 4]);
+        let curve = Curve::from(
+            BSplineCurve::from_data(3, points.len() - 1, knots.len() - 1, 3, &points, &knots)
+                .unwrap(),
+        );
+        let boxes: Vec<_> = (0..spans)
+            .map(|i| {
+                let interval = Extent1d::from_min_max(f64::from(i), f64::from(i + 1));
+                let bounds = edge_hull_box(&k, &curve, &interval).unwrap();
+                for j in 0..=4 {
+                    let p = curve
+                        .evaluate_point(&k, interval.evaluate(f64::from(j) / 4.0))
+                        .unwrap();
+                    assert!(bounds.contains_point(p, 1e-9));
+                }
+                bounds
+            })
+            .collect();
+        let candidates = boxes
+            .iter()
+            .flat_map(|a| boxes.iter().map(move |b| (a, b)))
+            .filter(|(a, b)| !a.are_disjoint(b, 0.0))
+            .count();
+        // Each cubic span lies in four neighbouring control points' hull. Even
+        // including the spans at its knot endpoints, that angular footprint is
+        // below 0.1 radians; distant portions of the ring have disjoint boxes.
+        assert!(
+            candidates < boxes.len() * boxes.len() / 10,
+            "{candidates} candidates"
+        );
     }
 
     /// The per-rail band reach bound stays close to the true band width (instead of the whole

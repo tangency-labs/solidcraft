@@ -170,6 +170,21 @@ use crate::surface::surface::p1::SurfaceBoxes;
 use crate::surface::surface::p5::SS_NONE;
 use crate::surface::surface::{Surface, SurfaceKind};
 
+thread_local! {
+    /// The polar boxes of surface patches this thread's cache trees computed (each a pass over
+    /// the patch's control net): a count of work read by tests, the same on every machine. Only
+    /// counting: nothing reads it to decide anything.
+    static POLAR_BOXES_BUILT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many polar boxes of surface patches this thread's surface caches have computed so far
+/// (a count of work, never of time). Tests read it before and after a call to see the work the
+/// call did; nothing else reads it.
+#[must_use]
+pub fn polar_boxes_built() -> u64 {
+    POLAR_BOXES_BUILT.with(std::cell::Cell::get)
+}
+
 /// `SmSurfaceCache_TYPE` (`SURF_BASE_TYPE + 100`).
 pub const TYPE: i64 = 15100;
 
@@ -1783,6 +1798,111 @@ impl LazyPolarBoxes {
     }
 }
 
+/// The most nodes' boxes [`PolarMemo`] keeps under one set of kernel inputs; past it a box
+/// is built and not kept.
+const POLAR_MEMO_BOXES: usize = 1 << 16;
+
+/// The domain and the basis guess a polar box is built for, bit for bit
+/// ([`PolarBox::bits`]).
+type PolarMemoKey = ([u64; 4], Option<[u64; 14]>);
+
+/// The polar boxes kept under one set of kernel inputs.
+type PolarMemoBoxes = Vec<(
+    LazyPolarInputs,
+    std::collections::BTreeMap<PolarMemoKey, PolarBox>,
+)>;
+
+/// Not upstream: the polar boxes of a surface's value ([`SurfaceCache`]'s
+/// `compute_polar_box`, `CalculateBoundingBox` asked for the polar box alone), by the
+/// kernel inputs they are built under ([`LazyPolarInputs`], as [`LazyPolarBoxes`]), the
+/// domain and the basis guess. Every cache of a surface builds its nodes' boxes again from
+/// the tree's root, each with its parent's box as guess, and the copies a solve takes of
+/// a cache ([`SurfaceCache::map_handles`], [`SurfaceCache::clone_for_evaluation`]) start
+/// with none: a split of one face by many tools built the same chains of boxes for every
+/// tool, each over the whole control net. The box is a function of the surface's value,
+/// the domain, the guess and those inputs, so an exact copy (an evaluation copy,
+/// [`Surface::clone_exact_bounded`]) shares the memo, a [`Clone`] (the copy constructor,
+/// which may fix the knot vectors up) starts an empty one and an edit through `&mut`
+/// replaces it with an empty one, as the surface's continuity memo; a hit gives what a
+/// fresh build gives, so no result depends on the memo or on who filled it. Only the
+/// kinds whose box reads their own value alone are kept ([`polar_memo_kind`]).
+#[derive(Default)]
+pub(crate) struct PolarMemo(std::sync::OnceLock<std::sync::Arc<std::sync::Mutex<PolarMemoBoxes>>>);
+
+impl core::fmt::Debug for PolarMemo {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // the memo is not part of the surface's observable state
+        f.write_str("PolarMemo")
+    }
+}
+
+impl PolarMemo {
+    /// An empty memo of its own.
+    pub(crate) const fn new() -> Self {
+        Self(std::sync::OnceLock::new())
+    }
+
+    /// A memo shared with this one (for an exact copy of the surface).
+    pub(crate) fn share(&self) -> Self {
+        let slot = std::sync::Arc::clone(self.0.get_or_init(std::sync::Arc::default));
+        let shared = std::sync::OnceLock::new();
+        let _ = shared.set(slot);
+        Self(shared)
+    }
+
+    /// The box kept for `key` under `inputs` (only built boxes are kept: a build that
+    /// gives none is done again each time).
+    fn get(&self, inputs: &LazyPolarInputs, key: &PolarMemoKey) -> Option<PolarBox> {
+        let slot = self.0.get()?;
+        let kept = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.iter()
+            .find(|(i, _)| i == inputs)
+            .and_then(|(_, boxes)| boxes.get(key))
+            .copied()
+    }
+
+    /// Keeps `b`, the box built for `key` under `inputs`.
+    fn put(&self, inputs: LazyPolarInputs, key: PolarMemoKey, b: PolarBox) {
+        let slot = self.0.get_or_init(std::sync::Arc::default);
+        let mut kept = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let at = if let Some(at) = kept.iter().position(|(i, _)| *i == inputs) {
+            at
+        } else {
+            if kept.len() >= LAZY_POLAR_INPUTS {
+                // (the oldest inputs' boxes go first; rebuilt from an iterator, which
+                // cannot panic, where `Vec::remove` can)
+                *kept = core::mem::take(&mut *kept).into_iter().skip(1).collect();
+            }
+            kept.push((inputs, std::collections::BTreeMap::new()));
+            kept.len() - 1
+        };
+        if let Some((_, boxes)) = kept.get_mut(at) {
+            if boxes.len() < POLAR_MEMO_BOXES {
+                boxes.insert(key, b);
+            }
+        }
+    }
+}
+
+/// Whether `surface`'s polar box is kept in its [`PolarMemo`]: B-spline, plane, cone,
+/// sphere and torus surfaces build it from their own value (their net, their own
+/// `EvaluateNormal`), as their continuity and boundary memos; the other kinds hold
+/// curves, other surfaces or volumes with state of their own, and build it each time.
+fn polar_memo_kind(surface: &Surface) -> bool {
+    matches!(
+        surface.kind(),
+        SurfaceKind::BSpline(_)
+            | SurfaceKind::Plane(_)
+            | SurfaceKind::Cone(_)
+            | SurfaceKind::Sphere(_)
+            | SurfaceKind::Torus(_)
+    )
+}
+
 /// The state bits of a [`SurfaceCache`] that `GlobalPointSolve`'s fast-drop face test
 /// reads (whether the cache is trimmed, point testing, the modified-face bit, and the
 /// face the cache is bound to), read from the cache without copying it:
@@ -3046,8 +3166,39 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
             expand_by_zone_tol: true,
             expand_tolerance: None,
         };
+        // (not upstream: the box built before for this surface value, domain and guess,
+        // [`PolarMemo`]; the memo off: built each time)
+        let memo = polar_memo_kind(surface)
+            .then(|| crate::curve::curve::p5::CurveMemoKey::of_kernel(k))
+            .flatten()
+            .map(|key| {
+                let inputs: LazyPolarInputs =
+                    (key, k.blend_net_tolerance.get().to_bits(), k.uncertified());
+                let at: PolarMemoKey = (
+                    [
+                        domain.min().x.to_bits(),
+                        domain.min().y.to_bits(),
+                        domain.max().x.to_bits(),
+                        domain.max().y.to_bits(),
+                    ],
+                    guess.map(PolarBox::bits),
+                );
+                (inputs, at)
+            });
+        if let Some(hit) = memo
+            .as_ref()
+            .and_then(|(inputs, at)| surface.polar_memo().get(inputs, at))
+        {
+            return Ok(Some(hit));
+        }
+        POLAR_BOXES_BUILT.with(|n| n.set(n.get().saturating_add(1)));
         let boxes = ignored(calculate_bounding_box(k, surface, &domain, &req))?;
-        Ok(boxes.and_then(|b| b.polar))
+        let polar = boxes.and_then(|b| b.polar);
+        // (a failure, whose status upstream ignores, is built again each time)
+        if let (Some((inputs, at)), Some(b)) = (memo, polar) {
+            surface.polar_memo().put(inputs, at, b);
+        }
+        Ok(polar)
     }
 
     // ---- tree queries -------------------------------------------------------------

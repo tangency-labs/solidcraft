@@ -29,6 +29,7 @@ fn kept(text: &str) -> ImportRecords {
             sheet: s.sheet,
             copy_of: None,
             mesh: None,
+            unchecked_faces: Vec::new(),
         })
         .collect();
     let tree = vec![StepNode {
@@ -455,6 +456,7 @@ fn shared_records_wire_compatible_and_ptr_eq_short_circuit() {
         mesh: Some(RecordMesh { positions: vec![[f64::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], triangles: vec![[0, 1, 2]] }),
         copy_of: None,
         sheet: false,
+        unchecked_faces: Vec::new(),
     };
     let nan_raw = ImportRecords::new(vec![nan_body], Vec::new(), Vec::new(), String::new());
     let nan_a = SharedRecords::new(nan_raw.clone());
@@ -502,6 +504,7 @@ fn streaming_digest_matches_serialized_text_key_and_sha256_bit_for_bit() {
         mesh: Some(RecordMesh { positions: vec![[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [0.0, 5.0, 0.0]], triangles: vec![[0, 1, 2]] }),
         copy_of: None,
         sheet: false,
+        unchecked_faces: Vec::new(),
     };
     records.bodies.push(copy);
     records.bodies.push(mesh);
@@ -748,6 +751,7 @@ fn parallel_records_import_matches_serial_and_respects_cancellation() {
             sheet: false,
             copy_of: Some(orig_index),
             mesh: None,
+            unchecked_faces: Vec::new(),
         });
         indices.push(copy_index);
     }

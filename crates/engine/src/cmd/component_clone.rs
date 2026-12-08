@@ -271,6 +271,35 @@ pub(super) fn build_into(s: &Session, origin: &Source<'_>, component: u64, into:
     build_to(s, origin, component, None, solidcraft_doc::IDENTITY, Destination::Into { component: into, path }, &Value::Null)
 }
 
+/// The body of a feature that edits one body at its picked faces, where it names none: it edits the
+/// body nearest its first pick.
+fn picked_face_body(kind: &mut FeatureKind) -> Option<&mut Option<BodyName>> {
+    match kind {
+        FeatureKind::Shell { body, .. }
+        | FeatureKind::Dome { body, .. }
+        | FeatureKind::Draft { body, .. }
+        | FeatureKind::Dogbone { body, .. }
+        | FeatureKind::SplitFace { body, .. }
+        | FeatureKind::OffsetFace { body, .. }
+        | FeatureKind::DeleteFace { body, .. }
+        | FeatureKind::ReplaceFace { body, .. }
+        | FeatureKind::Boss { body, .. }
+        | FeatureKind::Lip { body, .. }
+        | FeatureKind::SnapFit { body, .. }
+        | FeatureKind::Rest { body, .. } => Some(body).filter(|body| body.is_none()),
+        _ => None,
+    }
+}
+
+/// The one body feature `id` changed, from the model just before it and just after it.
+fn edited_body(model: &solidcraft_doc::Model, id: u64) -> Option<String> {
+    let after = &model.result(id)?.state;
+    let before = model.state_before(id);
+    let mut changed = before.bodies.iter().filter(|b| after.body(&b.name).is_some_and(|a| !a.body.same(&b.body)));
+    let name = changed.next()?.name.clone();
+    changed.next().is_none().then_some(name)
+}
+
 fn build_to(
     s: &Session,
     origin: &Source<'_>,
@@ -640,6 +669,12 @@ fn build_to(
             doc: &scratch.doc,
             same_document: !origin.other_design,
         };
+        // The copy starts where its source is: without a name, its picks would take the source's body.
+        if let Some(body) = picked_face_body(&mut f.kind)
+            && let Some(name) = edited_body(origin.model, old.id).filter(|name| bodies.contains_key(name))
+        {
+            *body = Some(BodyName(name));
+        }
         f.remap_clone(&features, &names, &bodies, &parameters, Some(&placements))?;
         if f.profile_frame.is_some()
             && let Some(old_sketch) = old.kind.constructor_profile_sketch()
@@ -760,6 +795,9 @@ fn build_to(
         }
         if let Some(part) = source.parts.get(old) {
             scratch.doc_mut().parts.insert(*new, part.clone());
+        }
+        if let Some(gear) = source.gears.get(old) {
+            scratch.doc_mut().gears.insert(*new, gear.clone());
         }
         if let Some(look) = source.appearances.components.get(old) {
             scratch.doc_mut().appearances.components.insert(*new, look.clone());

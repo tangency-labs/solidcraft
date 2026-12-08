@@ -1348,8 +1348,8 @@ fn a_hole_moved_off_the_part_says_it_removes_no_material() {
     assert!(said(&s, "H2").contains("1 of 2 holes remove no material"), "{}", said(&s, "H2"));
 }
 
-/// A hole wider than the part takes all of it away and says so (#10702): at creation, and when
-/// a parameter widens it later. A hole across the part's width keeps the rest, silently.
+/// Widening a hole until it takes all of the part away says so (#10702). A hole across the
+/// part's width keeps the remaining material silently, even if it is in two pieces.
 #[test]
 fn a_hole_wider_than_the_part_says_it_removes_all_of_it() {
     let mut s = Session::default();
@@ -1357,7 +1357,21 @@ fn a_hole_wider_than_the_part_says_it_removes_all_of_it() {
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "name": "Plate"}));
     run(&mut s, "solid.hole", json!({"position": [10, 10, 10], "diameter": "hd", "name": "H1"}));
     assert_eq!(said(&s, "H1"), "");
-    assert_eq!(s.model.state().bodies.len(), 1);
+    // At y = 30 the circle touches the plate edge at x = 10. To either side of that
+    // contact the right piece spans the full plate, while the left piece exists only
+    // where the circle's left branch is inside the plate, y > 10 + sqrt(300).
+    assert_eq!(s.model.state().bodies.len(), 2);
+    assert!(solid_at(&s, 35.0, 15.0, 5.0));
+    assert!(solid_at(&s, 1.0, 29.0, 5.0));
+    // Integrate the right width 30 - sqrt(400 - t²) and the left width
+    // 10 - sqrt(400 - t²), with t = y - 10, then multiply by the plate thickness.
+    let circle_integral = |t: f64| 0.5 * (t * (400.0 - t * t).sqrt() + 400.0 * (t / 20.0).asin());
+    let left_start = 300.0_f64.sqrt();
+    let right_area = 30.0 * 30.0 - (circle_integral(20.0) - circle_integral(-10.0));
+    let left_area = 10.0 * (20.0 - left_start) - (circle_integral(20.0) - circle_integral(left_start));
+    let expected = 10.0 * (right_area + left_area);
+    let actual = volume(&mut s);
+    assert!((actual - expected).abs() < 1e-3, "{actual} vs {expected}");
     change(&mut s, "hd", "100 mm");
     assert!(s.model.state().bodies.is_empty());
     assert!(said(&s, "H1").contains("the hole removes all of Body1"), "{}", said(&s, "H1"));

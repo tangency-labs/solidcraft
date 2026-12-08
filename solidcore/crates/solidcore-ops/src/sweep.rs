@@ -1827,6 +1827,13 @@ pub enum LoftPointRefusal {
         /// The most cells.
         most: usize,
     },
+    /// The walls between `section` and the next, paired as matched, would fold through
+    /// themselves: the outlines run opposite ways at paired points, and no start of a smooth
+    /// section pairs them without it.
+    WallsFold {
+        /// The first of the two sections.
+        section: usize,
+    },
 }
 
 impl LoftPointRefusal {
@@ -1892,6 +1899,7 @@ impl LoftPointRefusal {
                 second,
                 most,
             },
+            SweepFailure::LoftWallsFold { section } => Self::WallsFold { section },
             _ => return None,
         })
     }

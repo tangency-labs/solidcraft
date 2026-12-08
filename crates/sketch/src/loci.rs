@@ -906,6 +906,7 @@ pub(crate) fn read_leaving_out(
 
     let mut rels = Vec::new();
     let mut ties = Vec::new();
+    let mut touch_index = None;
     let mut rel = |p: usize, q: usize, r: Rel| {
         if p != q && p < n && q < n {
             rels.push((p, q, r));
@@ -977,7 +978,7 @@ pub(crate) fn read_leaving_out(
                         ties.push(Tie::Offset { p: rd.c, l, len });
                     }
                     // The radius to the touch point is normal to the line.
-                    if let Some(e) = crate::solver::touch_point(sk, k, on_curve).filter(|e| *e < n && *e != rd.c) {
+                    if let Some(e) = crate::solver::touch_point(sk, k, on_curve, &mut touch_index).filter(|e| *e < n && *e != rd.c) {
                         ties.push(Tie::Normal { p: rd.c, e, l });
                     }
                 } else if let (Some(r1), Some(r2), Some(k1), Some(k2)) = (r_of(a), r_of(b), round(a), round(b)) {

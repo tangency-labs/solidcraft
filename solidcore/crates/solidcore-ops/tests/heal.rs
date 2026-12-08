@@ -407,6 +407,47 @@ fn with_vertex_gap(mut rec: Record, corner: [f64; 3], by: [f64; 3]) -> Record {
     rec
 }
 
+/// A 10 mm cube whose top face's UV trim of the edge from (0, 0, 10) to (10, 0, 10) ends
+/// `short` mm before the edge's end (u = 10 - `short` on the top's plane, whose parameters are
+/// millimetres along x and y): the edge's line, its vertices and every other trim are exact, so
+/// at the corner (10, 0, 10) the loop's trims leave a gap of exactly `short` in 3D, and nothing
+/// else in the body is off. This is what a kernel-fitted trim looks like where its fit stops
+/// short of the edge's end inside the edge's tolerance.
+fn cube_with_a_short_trim(short: f64, tols: Tols) -> Record {
+    let corners = [
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, 10.0, 0.0],
+        [0.0, 10.0, 0.0],
+        [0.0, 0.0, 10.0],
+        [10.0, 0.0, 10.0],
+        [10.0, 10.0, 10.0],
+        [0.0, 10.0, 10.0],
+    ];
+    let cycles: [&[usize]; 6] = [
+        &[0, 3, 2, 1], // bottom
+        &[4, 5, 6, 7], // top
+        &[0, 1, 5, 4], // front
+        &[2, 3, 7, 6], // back
+        &[1, 2, 6, 5], // right
+        &[0, 4, 7, 3], // left
+    ];
+    let mut rec = polyhedron(&corners, &cycles, tols);
+    let Loop::Edges { edges } = &mut rec.faces[1].loops[0] else {
+        panic!("an edge loop");
+    };
+    assert!(
+        edges[0].forward,
+        "the top's first use runs from (0, 0, 10) to (10, 0, 10)"
+    );
+    let Curve2::Spline { points, .. } = &mut edges[0].pcurve else {
+        panic!("a straight spline pcurve");
+    };
+    assert_eq!(points[1], [10.0, 0.0]);
+    points[1][0] -= short;
+    rec
+}
+
 const TOLS: Tols = Tols {
     body: 1e-5,
     edge: 1e-3,
@@ -735,6 +776,72 @@ fn a_block_notched_twice_the_tolerance_deep_is_valid() {
             );
         }
     }
+}
+
+/// A UV trim that ends short of its edge's end inside the tolerance the file gave the edge keeps
+/// a tolerance that covers it through the read's heal. The loop test (`SmTrimmingTools` test 0)
+/// measures a corner on the face's images of the two trims that meet there, and holds the gap to
+/// the two edges' zone tolerances summed (validity-and-tolerances.md §9, invariant 6). On the cube
+/// of [`cube_with_a_short_trim`] that gap is 4e-4: the read's edges (1e-3 in the record, zones of
+/// 5e-4) hold it, so the body read as built is valid. The heal re-measures every edge from its
+/// gaps (`Fix_TolSizes`, §7.2); it measured a loop's gap on the edges' 3D curves alone, which meet
+/// exactly here, and shrank both edges to the body's zone of 1e-5, so the check refused the healed
+/// body at that corner (4e-4 against 2e-5). The loop gap is now measured as the check measures
+/// it, and each of the two edges takes §5.2's `1.1 · g_ee / 2`, whose sum covers the gap with the
+/// gap gain's margin; every other edge still shrinks.
+#[test]
+fn a_trim_ending_short_of_its_edge_inside_its_tolerance_keeps_a_cover_through_the_heal() {
+    let short = 4e-4;
+    let rec = cube_with_a_short_trim(short, TOLS);
+    let (as_built, _) = Body::from_record(&rec, true).unwrap();
+    let report = as_built.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let (healed, _) = Body::from_record(&rec, false).unwrap();
+    let report = healed.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let (after, _) = healed.to_record().unwrap();
+    let corner = [10.0, 0.0, 10.0];
+    // §5.2's 1.1 · g_ee / 2 as each edge's zone tolerance, which a record states twice
+    // (`solidcore_record::brep`: the record's tolerance is the zone's double)
+    // the gap as stored: the trim ends at the double nearest 10 - `short`, and 10 less that is
+    // exact (Sterbenz)
+    let gap = 10.0 - (10.0 - short);
+    let cover = 2.0 * (1.1 * gap / 2.0);
+    let ends = |e: &Edge| e.vertices.map(|v| after.vertices[v as usize].point);
+    // what the heal gives an edge with no gap: the bottom's edge along y at x = 0
+    let gapless = after
+        .edges
+        .iter()
+        .find(|e| {
+            ends(e) == [[0.0, 0.0, 0.0], [0.0, 10.0, 0.0]]
+                || ends(e) == [[0.0, 10.0, 0.0], [0.0, 0.0, 0.0]]
+        })
+        .unwrap()
+        .tolerance;
+    assert!(gapless < TOLS.edge && gapless < cover, "{gapless}");
+    let mut covering = 0;
+    for e in &after.edges {
+        let ends = ends(e);
+        let at_corner = ends.contains(&corner);
+        let on_top = ends.iter().all(|p| p[2] == 10.0);
+        if at_corner && on_top {
+            // the two edges whose trims meet at the corner on the top, to the part-scale rounding
+            // floor (no gate below about 1e-10 at tens of millimetres:
+            // definitions-and-certificates.md §5); without the trims' gap the heal leaves them at
+            // the gapless edges' tolerance, 4.2e-4 under the cover
+            assert!(
+                (e.tolerance - cover).abs() <= 1e-10,
+                "{ends:?}: {} against {cover}",
+                e.tolerance
+            );
+            covering += 1;
+        } else if !at_corner {
+            // every other edge shrinks as a gapless one: the same floor of the same formula, so
+            // the same value, not a measured one
+            assert_eq!(e.tolerance, gapless, "{ends:?}");
+        }
+    }
+    assert_eq!(covering, 2);
 }
 
 /// #17689: a U held to 1e-7 (a STEP file's uncertainty) whose base is 1.17e-6 thick, far past

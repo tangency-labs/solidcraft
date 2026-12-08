@@ -12,7 +12,7 @@ use super::*;
 use crate::thread_forms::{self as forms, ScrewThread, SteepFlank, ThreadGroove, ThreadGroup, ThreadHand, ThreadItem, ThreadTip};
 use solidcraft_kernel::threads::TipStandard;
 
-/// A cosmetic thread: on which cylinder, its thread, and the threaded part of the axis.
+/// A thread: on which cylinder, its thread, and the threaded part of the axis.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ThreadInfo {
     pub feature: u64,
@@ -1190,6 +1190,13 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         // Resolve against the starting model, before a modelled thread removes a picked surface.
         if !selected.iter().any(|old| old.info.body == on.info.body && old.cyl == on.cyl) {
             selected.push(on);
+        }
+    }
+    // Record every selected face's modelled thread before a grouped cut can return early, so the
+    // grouped paths list them too (#26387).
+    if *modeled {
+        for on in &selected {
+            st.modelled_threads.entry(f.id).or_default().push(on.info.clone());
         }
     }
     if *modeled && *tip == ThreadTip::None && selected.len() > 1 && super::EVAL_VALIDATION.get() == kernel::Validation::EachFeature {

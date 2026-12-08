@@ -201,6 +201,20 @@ pub fn long_defaults(vendor: u16, product: u16) -> Option<BTreeMap<u8, Action>> 
     from_rows(MEASURED, vendor, product, Long)
 }
 
+/// Every button we have measured on this device, by number, with or without a default job: the
+/// keys a settings list can show before any of them is pressed. Empty for a device we haven't
+/// measured.
+pub fn measured(vendor: u16, product: u16) -> Vec<u8> {
+    let mut numbers: Vec<u8> = MEASURED
+        .iter()
+        .filter(|row| row.0 == vendor && row.1 == product)
+        .filter_map(|row| u8::try_from(row.2).ok().filter(|&number| number >= 1))
+        .collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    numbers
+}
+
 fn from_rows(rows: &[Row], vendor: u16, product: u16, hold: Hold) -> Option<BTreeMap<u8, Action>> {
     let out: BTreeMap<u8, Action> = rows
         .iter()
@@ -216,6 +230,19 @@ fn from_rows(rows: &[Row], vendor: u16, product: u16, hold: Hold) -> Option<BTre
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn measured_lists_every_key_once_with_or_without_a_job() {
+        let enterprise = measured(0x256f, 0xc633);
+        assert_eq!(enterprise.len(), 31, "all 31 keys, a key with a long row once");
+        for number in [3, 9, 13, 22, 27, 77, 78, 103, 105, 176] {
+            assert!(enterprise.contains(&number), "{number}");
+        }
+        assert!(enterprise.windows(2).all(|pair| pair[0] < pair[1]), "in order");
+        let pro = measured(0x046d, 0xc62b);
+        assert!(pro.contains(&13) && pro.contains(&16) && pro.contains(&27), "{pro:?}");
+        assert!(measured(0x1234, 0x5678).is_empty());
+    }
 
     #[test]
     fn pro_rows_resolve() {

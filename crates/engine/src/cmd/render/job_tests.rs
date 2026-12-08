@@ -4092,3 +4092,65 @@ fn a_saved_cpu_job_over_its_camera_envelope_is_refused_where_the_request_is_chec
     assert_eq!(admitted["cpu_budget"], "studio");
     assert!(admitted["resolved"]["warnings"].as_array().unwrap().is_empty());
 }
+
+/// #26679: a CPU raytrace request inside the camera-sample envelope whose per-visit
+/// shading cost pushes estimated work past the profile's limit emits an advisory
+/// warning in `render.preflight` and reports `admission.estimated_work_units`, while
+/// raster requests omit `estimated_work_units`.
+#[cfg(all(feature = "raytrace-cpu", not(target_arch = "wasm32")))]
+#[test]
+fn cpu_preflight_warns_when_estimated_work_exceeds_profile_budget() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length":50,"width":68,"height":1.5,"name":"Plate","body_name":"Plate"})).unwrap();
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let path = std::env::temp_dir().join(format!("solidcraft-preflight-work-{}-{nonce}.hdr", std::process::id()));
+    let mut bytes = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\nPRIMARIES=0.64 0.33 0.30 0.60 0.15 0.06 0.3127 0.3290\n\n-Y 2 +X 4\n".to_vec();
+    for _ in 0..8 {
+        bytes.extend_from_slice(&[128, 64, 32, 129]);
+    }
+    std::fs::write(&path, &bytes).unwrap();
+    let info = s.execute("render.hdr.inspect", &json!({"path":path})).unwrap();
+    s.execute(
+        "render.settings.capture_hdr",
+        &json!({
+            "name": "HeavyCompact",
+            "path": path,
+            "expected_sha256": info["sha256"],
+            "samples": 64,
+            "set": {
+                "width": 4096,
+                "height": 1024,
+                "job": {"method": "cpu_raytrace", "options": {"budget": "compact", "primary_samples": 4, "shadows": true}}
+            }
+        }),
+    )
+    .unwrap();
+    std::fs::remove_file(path).unwrap();
+    s.set_render_job_host(Some(CpuHost::for_platform().unwrap())).unwrap();
+    s.execute("render.scene", &json!({})).unwrap();
+
+    let checked = s.execute("render.preflight", &json!({"setup": "HeavyCompact"})).unwrap();
+    let estimated = checked["admission"]["estimated_work_units"].as_u64().expect("CPU raytrace estimated_work_units");
+    let max_work = checked["cpu_limits"]["max_work_units"].as_u64().unwrap();
+    assert!(estimated > max_work, "estimated {estimated} should exceed Compact max_work_units {max_work}");
+    let warnings = checked["warnings"].as_array().expect("work warning array");
+    assert!(warnings.iter().any(|w| w.as_str().is_some_and(|text| text.contains("Compact") && text.contains("Studio"))), "{warnings:?}");
+
+    let studio = s
+        .execute(
+            "render.preflight",
+            &json!({
+                "integrator": "raytrace",
+                "settings": {"width": 4096, "height": 1024},
+                "raytrace": {"budget": "studio", "primary_samples": 4, "shadows": true},
+                "environment": {"resource": info["sha256"], "samples": 64}
+            }),
+        )
+        .unwrap();
+    assert_eq!(studio["admission"]["estimated_work_units"].as_u64(), Some(estimated));
+    assert!(estimated <= studio["cpu_limits"]["max_work_units"].as_u64().unwrap());
+    assert!(studio.get("warnings").is_none(), "{studio}");
+
+    let raster = s.execute("render.preflight", &json!({"settings": {"width": 64, "height": 64}})).unwrap();
+    assert!(raster["admission"].get("estimated_work_units").is_none());
+}

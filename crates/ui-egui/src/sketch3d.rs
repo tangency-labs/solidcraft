@@ -712,6 +712,11 @@ pub fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         if let Some(s) = proj.to_screen(p) {
             let on = sel.as_ref().is_some_and(|(sw, si)| *sw == w && *si == i);
             painter.rect_filled(Rect::from_center_size(s, vec2(6.0, 6.0)), 0.0, if on { tk.accent } else { tk.sketch_point_free });
+            // The selected point wears the ring a planar sketch point's selection wears (#26634),
+            // so a click on it reads as selected from any distance.
+            if on {
+                painter.circle_stroke(s, 6.0, Stroke::new(2.0, tk.sel_edge));
+            }
         }
     }
     for (p, lost) in linked_points(app) {

@@ -788,8 +788,9 @@ pub struct BrowserOrdered {
     pub param_warnings: Vec<String>,
 }
 
-/// A list of item keys (strings, or numbers read as text), as `keys` in `cmd/browser.rs` reads
-/// one: at most 10000, no key empty or over 256 characters.
+/// A list of item keys (strings or numbers), as `keys` in `cmd/browser.rs` checks one: at most
+/// 10000, no key empty or over 256 characters. `features` reads a number as text; `items` reads it
+/// as an id and text as a name first (`item_keys` there).
 fn item_keys(value: Value, key: &str) -> Result<Vec<Value>, String> {
     let list = match value {
         Value::Array(a) if a.iter().all(|x| x.is_string() || x.as_u64().is_some()) => a,
@@ -833,7 +834,9 @@ impl JsonSchema for ShownItems {
         "ShownItems".into()
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        keys_schema("Sketches (id or name), bodies, construction items, joints or origin items (O, X, Y, Z, XY, XZ, YZ), by name.")
+        keys_schema(
+            "Sketches (id as a number, or name), bodies, construction items, joints or origin items (O, X, Y, Z, XY, XZ, YZ), by name. Text is a name first: a body named 1 is that body; text that names nothing is read as an id.",
+        )
     }
 }
 

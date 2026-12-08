@@ -1680,8 +1680,8 @@ fn walk_scope(run: &mut Run<'_>, doc: &Document, st: &ModelState, stem: &str, ct
         tree.traverse(&mut queue, &usable, &adj, &mut taken)?;
         drain_placed(&mut tree, &mut ready_occs, &mut waiting_occs, &mut ready_joints, &mut waiting_joints);
         let done = |t: &Tree<'_>, occ: u64| t.placed.contains_key(&occ) || left_out.contains(&occ);
-        // A floating group: anchored at its first joint's A side, as the solver anchors one
-        // when nothing is grounded; then what no joint reaches, parents first.
+        // A floating group: anchored at its first joint's A side, which is the hold the solver
+        // gives one; then what no joint reaches, parents first.
         let next_joint = loop {
             let Some(&idx) = ready_joints.first() else { break None };
             let (j, _) = usable[idx];

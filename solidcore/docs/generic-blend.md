@@ -439,22 +439,47 @@ side an outside one: a sign, decided at zero, as the smooth case below is taken 
 - **Smooth:** two edges running on at the vertex (a tangent line and arc, or collinear pieces,
   their directions within the angle zero) already share one square end: joined as they are, no
   piece.
+- **Crossing (T27):** two beads that share no face at the vertex (lapped bars: one bead above the
+  joint, one below, each between one bar's side and the other's face) cross there: each runs
+  through whole, square at its end, and they are joined as they are (a union), no piece; where
+  they overlap the overlap is counted once, and each keeps its own length.
 - **Inside corner, 90 degrees or more:** the bodies joined as they are (a union). Flat equal legs
   at 90 degrees give the 45-degree mitre exactly; three beads at a corner (two on the floor, one
   up the walls' edge) are joined the same way.
 - **Inside corner below 90 degrees:** each bead runs into the other's wall and is cut there by a
-  block behind the wall's plane (a difference) before the join. The block is sized from the legs
-  of the bead it cuts: the bead's part behind the wall runs at most `lead / sin θ` from the vertex
-  (`lead` the larger leg plus the sagitta's size), so the block is `4 lead / sin θ` deep and twice
-  that wide each way. A bead no longer than that part lies wholly behind the wall and is refused.
-  Only the toes inside the block are excused from the toe check: just what the cut removes. Both
-  walls must be planes, each square to the floor where its bead meets it, to the weld's fit
-  tolerance as at an outside corner: the block's size is a square wall's (behind a leaning wall
-  a bead's part runs farther along it).
-- **Outside corner:** two beads only, of the same legs on each face, the shared face (the floor)
-  a plane, whose normal is the turning axis, positive about `u1 × u2` (the directions to the floor
-  feet). The first bead's end section is turned onto the second's by the angle between them (180
-  degrees less the walls' angle). The first bead's end profile (its root, its two rungs and its
+  block behind the wall (a difference) before the join: behind the wall's plane, or inside the
+  wall's own cylinder where the wall is a rod or a tube's outside (T29). The block is sized from
+  the legs of the bead it cuts: the bead's part behind the wall runs at most `lead / sin θ` from
+  the vertex (`lead` the larger leg plus the sagitta's size), so the block is `4 lead / sin θ`
+  deep and twice that wide each way. Where the bead runs on smoothly into the next (a tube's foot
+  split by its seam) the next is cut as well, from the bead's other end on, until their lengths
+  together pass that part, along material that runs on (a weld in spans has a gap at a bead's
+  other end, and stops there). A run no longer than that part may lie wholly behind the wall and
+  is refused; the bound is a plane's, so a short bead against a cylinder can be refused although
+  its cut would leave some of it. Only the toes inside the block are excused from the toe check:
+  just what the cut removes, a face met farther along the toe's normal still counts. Each wall
+  must be a plane or a cylinder holding its material inside, square to the floor where its bead
+  meets it, to the weld's fit tolerance as at an outside corner: the block's size is a square
+  wall's (behind a leaning wall a bead's part runs farther along it); other free-form walls are
+  refused.
+- **Outside corner, wrapped:** two beads wrap round it by default, the shared face (the floor) a
+  plane, whose normal is the turning axis, positive about `u1 × u2` (the directions to the floor
+  feet). The piece is a blended revolve (`sweep::blended_revolve`): its section changes from the
+  first bead's end profile (the root, the floor's rung, the end section, the wall's rung) into
+  the second's round the turn, so the beads may have different legs and lie on different faces
+  (Q06). A wall whose foot stands out over its bead past the weld's fit tolerance (a wall leaning
+  out) would carry the piece into the part near the walls' corner: both walls must then be flat,
+  the part's corner (the block behind both walls' planes) is cut from the piece, and the weld
+  reports `BeadNotice::WrapOnLeaningWalls` with the larger lean (Q287). A wall leaning away from
+  its bead is refused. With the same profile at both ends the piece is a solid of revolution (a
+  cone and planes for a flat bead; Pappus gives its volume).
+- **Outside corner, mitred:** asked for (`OutsideCorner::Mitre`, Q03), or the outside pair at a
+  vertex of three or more beads (an L of sheets on a plate welded on both sides, its two beads
+  on each sheet back to back): two beads of the same legs on each face, mitred to a sharp point,
+  each carried past the vertex along its own joint and cut on the plane halfway between the two,
+  straight joints between planes. The floor is a plane as for the wrap, the first bead's end
+  section turned onto the second's by the angle between them (180 degrees less the walls'
+  angle). The first bead's end profile (its root, its two rungs and its
   section) turned onto the second's has to meet the second's end profile within the weld's fit
   tolerance (0.01 mm), as every rung of a bead, the gap bounded over the whole profile
   (`turned_gap`): the roots apart, the rungs by their ends, and the two sections, rational curves
@@ -466,16 +491,20 @@ side an outside one: a sign, decided at zero, as the smooth case below is taken 
   normal there. The wall's rung sweeps a cone about the axis, which follows the walls' corner only
   where the walls are square there: two walls leaning alike turn one section onto the other
   exactly, yet their rungs' cone cuts into their corner. So a wall off square, or curved in its
-  section and upright only at the foot, is refused; a wall curved along the joint may be built (a
-  boss's arc). The piece
-  is a solid of revolution (a cone and planes for a flat bead; Pappus gives its volume).
+  section and upright only at the foot, is refused.
 
 The section faces keep their foot blend definitions through the joins and cuts (their records
-are the whole edge's; the cut is the face's trim). Spans or a shaped end at the vertex, an edge
-with both ends there, a third bead or different legs round an outside corner, a floor that is not
-a plane there, a wall off square to the floor (round an outside corner, or in an inside one
-below 90 degrees), walls that are not planes below 90 degrees, beads with no
-face in common and a bead wholly behind the other's wall are refused, naming the vertex.
+are the whole edge's; the cut is the face's trim). With spans, a corner joins only the beads
+whose span reaches the vertex (the first span starting there, or the last ending there), square
+there whatever end shape the weld asks: tapered and rounded ends go on the chain's free ends.
+Where fewer than two spans reach the vertex there is no corner: each end there is a free end
+with the weld's shape, and the beads are united as they are. Refused, naming the vertex: an edge
+with both ends there that its spans both reach; round an outside corner, a floor that is not a
+plane there, a wall leaning away from its bead, a wall leaning out while either wall is not
+flat, and for a mitre different legs or a wall off square to the floor; below 90 degrees, a
+wall off square to the floor or neither a plane nor a cylinder; two beads that share both faces
+without running on; two that share no face and leave the vertex the same way; and a bead no
+longer than the bound on its part behind the other's wall.
 
 **Refusals.** Every refusal is typed, with a size that builds where one is proved:
 

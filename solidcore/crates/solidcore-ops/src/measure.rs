@@ -3,6 +3,10 @@
 //! application's picks compare, and each face's area, centroid and plane normal and each edge's
 //! length and middle. Every number is the kernel's; ops converts and compares.
 
+// ops' own checks here still report a kernel status (`Error::Status`, RFC 0024 §6.2: each
+// becomes `Argument` or a named cause when the status goes)
+#![allow(deprecated)]
+
 use solidcore::curve::from_parameters;
 use solidcore::error::EntityRef;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
@@ -26,7 +30,7 @@ use solidcore::query::api_queries::{
     self as q, brep_bounding_box, brep_is_manifold_solid, brep_material_census,
     edge_face_gap_samples, edge_trim_gap_bound, face_internal_point, face_normal_at_edge,
 };
-use solidcore::query::brep::{BrepClassifier, BrepQuery, LiveBrepObjects, Ray};
+use solidcore::query::brep::{BrepClassifier, BrepQuery, LazyBrep, LiveBrepObjects, Ray};
 use solidcore::query::face::p1 as face_p1;
 use solidcore::query::face_normal_angle::normal_angle_interval;
 use solidcore::topology::brep::mirror::transform_matrix;
@@ -2366,6 +2370,8 @@ impl Body {
     /// when its control net's box is that flat). The normal is the one
     /// [`Body::face_normal_at_edge`] gives at the first edge the kernel lists for the face: the
     /// sense of its use that faces out of its material, or for a sheet its upward use.
+    /// An existing trim can be read directly. If evaluating the edge needs to prepare the
+    /// B-rep, that edit runs under rollback.
     ///
     /// # Errors
     /// [`Error::Argument`] for an index past the faces; [`Error::Unsupported`] for a planar face
@@ -2374,28 +2380,15 @@ impl Body {
     /// (a face without a surface, a refused certification).
     pub fn face_plane_normal(&self, order: &Order, face: usize) -> Result<Option<Normal>> {
         let f = order::face(order, face)?;
-        let n = with_body("face_plane_normal", self, |k, b| {
-            let planar = {
-                let surface = face::surface(b, f)?
-                    .ok_or_else(|| solidcore::SolidError::null_pointer("ops::face_plane_normal"))?;
-                surface.is_planar(k, face::tolerance(b, f)?)?.is_planar
-            };
-            if !planar {
-                return Ok(Ok(None));
-            }
-            let Some(&e) = face::edges(b, f, None, false, None)?.first() else {
-                return Ok(Err(Error::Unsupported("a planar face with no edge")));
-            };
-            let fu = match outer_faceuse(b, f)? {
-                Ok(fu) => fu,
-                Err(e) => return Ok(Err(e)),
-            };
-            face_normal_at_edge(k, b, e, f, fu).map(|n| Ok(Some(n)))
-        })??;
-        Ok(n.map(|n| Normal {
-            value: array(n.normal.value),
-            bound: n.normal.bound,
-        }))
+        read_else_edit(
+            "face_plane_normal",
+            self,
+            |k, b| match plane_normal(k, LazyBrep::Prepared(b), f) {
+                Err(solidcore::SolidError::PreparationRequired { .. }) => Ok(None),
+                answer => answer.map(Some),
+            },
+            |k, b| plane_normal(k, b.into(), f),
+        )?
     }
 
     /// Outward normals and estimated areas of this body's planar faces, in record-face order.
@@ -2778,6 +2771,31 @@ fn rim_edges(b: &Brep, set: &[FaceId]) -> solidcore::Result<Result<Vec<EdgeId>>>
         }
     }
     Ok(Ok(rims))
+}
+
+fn plane_normal(
+    k: &Kernel,
+    mut brep: LazyBrep<'_>,
+    f: FaceId,
+) -> solidcore::Result<Result<Option<Normal>>> {
+    let b = brep.get();
+    let surface = face::surface(b, f)?
+        .ok_or_else(|| solidcore::SolidError::null_pointer("ops::face_plane_normal"))?;
+    if !surface.is_planar(k, face::tolerance(b, f)?)?.is_planar {
+        return Ok(Ok(None));
+    }
+    let Some(&e) = face::edges(b, f, None, false, None)?.first() else {
+        return Ok(Err(Error::Unsupported("a planar face with no edge")));
+    };
+    let fu = match outer_faceuse(b, f)? {
+        Ok(fu) => fu,
+        Err(e) => return Ok(Err(e)),
+    };
+    let n = q::face_normal_at_edge_in(k, &mut brep, e, f, fu)?.normal;
+    Ok(Ok(Some(Normal {
+        value: array(n.value),
+        bound: n.bound,
+    })))
 }
 
 pub(crate) fn outer_faceuse(b: &Brep, f: FaceId) -> solidcore::Result<Result<FaceuseId>> {
@@ -4406,6 +4424,55 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(lengths, [4, 4, 4]);
+    }
+
+    #[test]
+    fn a_prepared_flat_spline_face_normal_does_not_snapshot_the_body() {
+        use solidcore_record::brep::Surface;
+
+        all_fixes();
+        let (mut record, _) = make_box([0.0; 3], [1.0, 2.0, 3.0])
+            .unwrap()
+            .to_record()
+            .unwrap();
+        let top = record
+            .faces
+            .iter()
+            .position(|f| {
+                matches!(f.surface, Surface::Plane { origin, u_axis, v_axis }
+                    if origin[2] == 3.0 && u_axis[2] == 0.0 && v_axis[2] == 0.0)
+            })
+            .unwrap();
+        let face = &mut record.faces[top];
+        let Surface::Plane {
+            origin,
+            u_axis,
+            v_axis,
+        } = face.surface
+        else {
+            panic!("the box top is a plane");
+        };
+        let [[u0, u1], [v0, v1]] = face.domain;
+        let at = |u: f64, v: f64| [0, 1, 2].map(|i| origin[i] + u * u_axis[i] + v * v_axis[i]);
+        face.surface = Surface::Spline {
+            u_knots: vec![u0, u0, u1, u1],
+            v_knots: vec![v0, v0, v1, v1],
+            points: vec![vec![at(u0, v0), at(u0, v1)], vec![at(u1, v0), at(u1, v1)]],
+        };
+        face.nurbs = None;
+        let (b, order) = Body::from_record(&record, true).unwrap();
+
+        // A snapshot is refused while any surface owner is cleared. Use another face so
+        // the queried face, including its existing UV trims, is exactly as imported.
+        let other = order.faces[usize::from(top == 0)];
+        b.lock().begin_surface_owner_cleared(other);
+        let normal = b.face_plane_normal(&order, top);
+        b.lock().end_surface_owner_cleared(other);
+
+        let n = normal.unwrap().expect("the bilinear box top is planar");
+        for (actual, expected) in n.value.into_iter().zip([0.0, 0.0, 1.0]) {
+            assert!((actual - expected).abs() <= n.bound + 1e-15, "{n:?}");
+        }
     }
 
     /// A cylinder r 2, h 5 and a ball r 3: the side's area 2πrh and centroid on the axis at mid

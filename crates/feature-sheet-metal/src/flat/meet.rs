@@ -12,8 +12,8 @@
 //! once, halving a curve's span until its reach is known to [`REACH`]
 //! ([`Region2::extent_along`], at most the kernel's piece limit).
 
-use super::Zone;
 use super::layout::loop_box;
+use super::{Joint, JointKind, Lap, Sheet, Zone};
 use cad_values::Vec2;
 use cad_values::{Region2, Seg2};
 use solidcraft_math::prelude::*;
@@ -120,4 +120,44 @@ pub fn shared_edge_ways(a: &Region2, b: &Region2, zone: &Zone) -> Option<(f64, f
         }
     }
     Some((along, across))
+}
+
+/// Widest mitre gap (mm) that a rip joint closing two straight-sided flanges can take without
+/// cutting either flange back past its existing outline before the corner closed.
+///
+/// Returns `(limit, slope, panel, edge_start)` for the tightest flange of `joint`, or `None`
+/// when `joint` is not a mitre rip, a panel's outline has non-line segments, or a flange already
+/// ends nearer the mitre line than a zero-gap mitre cuts it.
+#[must_use]
+pub fn rip_gap_limit(before: &Sheet, joint: &Joint, t: f64) -> Option<(f64, f64, usize, Vec2)> {
+    let JointKind::Rip(rip) = &joint.kind else { return None };
+    if !matches!(rip.lap, Lap::Miter { .. }) {
+        return None;
+    }
+    let turn = *rip.turns.first()?;
+    let (none, one) = (Lap::Miter { gap: 0.0 }.cuts(turn, t), Lap::Miter { gap: 1.0 }.cuts(turn, t));
+    let mut best: Option<(f64, f64, usize, Vec2)> = None;
+    for (panel, edge, base, slope) in [(joint.a.panel, &rip.edges.0, none.0, one.0 - none.0), (joint.b.panel, &rip.edges.1, none.1, one.1 - none.1)] {
+        // A flange cut back at no angle to its line (the lap cuts nothing) bounds nothing.
+        if !(slope > 1e-9) {
+            continue;
+        }
+        let (start, end) = (*edge.first()?, *edge.last()?);
+        let way = (end - start).normalized()?;
+        let region = &before.panels.get(panel)?.region;
+        let toward = if (region.outer.centroid() - start).dot(way.perp()) < 0.0 { -way.perp() } else { way.perp() };
+        let mut reach = f64::INFINITY;
+        for seg in &region.outer.segs {
+            let Seg2::Line { a, .. } = seg else { return None };
+            reach = reach.min((*a - start).dot(toward));
+        }
+        let limit = (reach - base) / slope;
+        if !(limit > 0.0 && limit.is_finite()) {
+            return None;
+        }
+        if best.is_none_or(|(l, ..)| limit < l) {
+            best = Some((limit, slope, panel, start));
+        }
+    }
+    best
 }

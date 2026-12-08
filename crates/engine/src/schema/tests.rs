@@ -1617,3 +1617,450 @@ fn precompile_schema_keys() {
         assert!(keys.contains(field), "{field} missing from {keys:?}");
     }
 }
+
+// #23215: how commands read lengths and points today. Nothing here changes behaviour: the list
+// and the table record it, so that the units rule planned for a versioned interface changes it
+// on purpose, field by field, with a reviewed reason for each changed line.
+
+/// The schema types that carry a length or a point.
+const LENGTH_TYPES: [&str; 7] = ["LengthExpr", "PointExpr2", "PointExpr3", "Point2", "Point3", "Move2", "Move3"];
+
+/// Every property under `node`, with its path from the command's top level: `.key`, `<Def>` for a
+/// shared definition entered through `$ref`, `[]` for an item. `inside` holds the definitions
+/// already entered on the way down, so a definition that contains itself stops there, while two
+/// fields of the same type are both walked.
+fn walk_schema(node: &Value, root: &Value, path: &str, inside: &mut BTreeSet<String>, visit: &mut dyn FnMut(&str, &Value)) {
+    if let Some(r) = node.get("$ref").and_then(Value::as_str) {
+        let name = r.rsplit('/').next().unwrap_or(r);
+        visit(path, node);
+        if !inside.contains(name)
+            && let Some(def) = root.get("$defs").and_then(|d| d.get(name))
+        {
+            inside.insert(name.to_string());
+            walk_schema(def, root, &format!("{path}<{name}>"), inside, visit);
+            inside.remove(name);
+        }
+    }
+    for (key, property) in node.get("properties").and_then(Value::as_object).into_iter().flatten() {
+        walk_schema(property, root, &format!("{path}.{key}"), inside, visit);
+    }
+    for key in ["anyOf", "oneOf", "allOf", "prefixItems"] {
+        for item in node.get(key).and_then(Value::as_array).into_iter().flatten() {
+            walk_schema(item, root, path, inside, visit);
+        }
+    }
+    for key in ["items", "additionalProperties"] {
+        if let Some(item) = node.get(key).filter(|v| v.is_object()) {
+            walk_schema(item, root, &format!("{path}[]"), inside, visit);
+        }
+    }
+}
+
+/// `command path Type` for every length or point field of every command's contract, sorted.
+fn length_fields() -> Vec<String> {
+    let mut lines = BTreeSet::new();
+    for spec in crate::cmd::command_specs() {
+        let Some(c) = spec.contract else { continue };
+        let schema = c.input_schema();
+        let root = schema.as_value();
+        let mut seen = BTreeSet::new();
+        walk_schema(root, root, "", &mut seen, &mut |path, node| {
+            let name = node.get("$ref").and_then(Value::as_str).and_then(|r| r.rsplit('/').next()).unwrap_or("");
+            if LENGTH_TYPES.contains(&name) {
+                lines.insert(format!("{} {} {name}", spec.id, if path.is_empty() { "." } else { path }));
+            }
+        });
+    }
+    lines.into_iter().collect()
+}
+
+const LENGTH_FIELDS: &str = include_str!("../../../../tests/units/length_fields.txt");
+
+/// Every length and point field any command takes is listed in `tests/units/length_fields.txt`,
+/// with its schema type, so that a new one (or a changed type) shows in review and the units rule
+/// (#23215) has the whole list to decide on. `LENGTH_FIELDS_BLESS=1 cargo test -p solidcraft-engine
+/// every_length_and_point_field_is_listed` rewrites the list.
+#[test]
+fn every_length_and_point_field_is_listed() {
+    let now = length_fields();
+    let listed: Vec<&str> = LENGTH_FIELDS.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
+    if std::env::var_os("LENGTH_FIELDS_BLESS").is_some() {
+        let header = LENGTH_FIELDS.lines().take_while(|l| l.starts_with('#')).collect::<Vec<_>>().join("\n");
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/units/length_fields.txt");
+        std::fs::write(path, format!("{header}\n{}\n", now.join("\n"))).unwrap();
+        return;
+    }
+    let listed_set: BTreeSet<&str> = listed.iter().copied().collect();
+    let now_set: BTreeSet<&str> = now.iter().map(String::as_str).collect();
+    let added: Vec<&&str> = now_set.difference(&listed_set).take(20).collect();
+    let gone: Vec<&&str> = listed_set.difference(&now_set).take(20).collect();
+    assert!(
+        added.is_empty() && gone.is_empty(),
+        "tests/units/length_fields.txt is out of date (LENGTH_FIELDS_BLESS=1 rewrites it)\nnew: {added:#?}\ngone: {gone:#?}"
+    );
+    assert!(now.len() > 1000, "only {} length and point fields were found", now.len());
+}
+
+// How each length and point field reads a bare value today (#23215), recorded per field.
+//
+// `tests/units/recipes/<command>.json` holds one recipe per field: the setup a valid call needs, the
+// call with `"$V"` where the value goes, and one number to read back that grows with the length (a
+// box size or position, or a number from a reply). Each recipe runs in an inch design with the value
+// written three ways: `"v in"`, the JSON number `v` and the text `"v"`. What each run read (or that it
+// was refused) is recorded next to the recipe, with the rule it shows: `design` (a bare value is in
+// the design's unit), `mm`, `refused`, or, for fields that take no unit (picks), `taken`/`refused`,
+// and `rejected` where every form is refused. A recipe that can't be measured this way (the runs
+// with units don't move the reading, or it isn't linear) is recorded as `skip`, with the reason, and
+// the check says when that changes.
+//
+// A change in what a field reads is a change in what scripts build: it belongs to the versioned units
+// rule, with a reason. `UNITS_RECIPES_BLESS=1 cargo test -p solidcraft-engine units_recipes` runs every
+// recipe again (with `"2v in"` and `"3v in"` as well, to work out the rule) and rewrites the records.
+
+/// Shards, so the test runner spreads the recipes over its threads.
+const RECIPE_SHARDS: usize = 16;
+
+fn recipes_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/units/recipes")
+}
+
+/// Every recipe file, as (command, path), sorted by command.
+fn recipe_files() -> Vec<(String, std::path::PathBuf)> {
+    let mut files: Vec<(String, std::path::PathBuf)> = std::fs::read_dir(recipes_dir())
+        .unwrap()
+        .filter_map(|e| {
+            let path = e.ok()?.path();
+            let command = path.file_name()?.to_str()?.strip_suffix(".json")?.to_string();
+            Some((command, path))
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+fn read_recipes(path: &std::path::Path) -> Vec<Value> {
+    let text = std::fs::read_to_string(path).unwrap();
+    match serde_json::from_str(&text).unwrap() {
+        Value::Array(a) => a,
+        other => panic!("{}: a recipe file is a list, not {other}", path.display()),
+    }
+}
+
+/// The files of one shard: each file goes whole to the shard with the fewest recipes so far, so a
+/// rewrite touches each file from one shard only.
+fn shard_files(shard: usize) -> Vec<(String, std::path::PathBuf)> {
+    let mut files: Vec<(usize, String, std::path::PathBuf)> = recipe_files().into_iter().map(|(c, p)| (read_recipes(&p).len(), c, p)).collect();
+    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut load = [0usize; RECIPE_SHARDS];
+    let mut mine = Vec::new();
+    for (n, command, path) in files {
+        let k = (0..RECIPE_SHARDS).min_by_key(|&k| (load[k], k)).unwrap_or(0);
+        load[k] += n;
+        if k == shard {
+            mine.push((command, path));
+        }
+    }
+    mine
+}
+
+/// One run of a recipe: the number it read, or the call was refused, or something else failed (the
+/// setup, the steps after the call, or the reading).
+#[derive(Clone, Debug)]
+enum Run {
+    Read(f64),
+    Refused(String),
+    Broken(String),
+}
+
+fn fill(node: &Value, v: &Value) -> Value {
+    match node {
+        Value::String(s) if s == "$V" => v.clone(),
+        Value::String(s) if s == "$-V" => match v {
+            Value::Number(n) => Value::from(-n.as_f64().unwrap_or(f64::NAN)),
+            Value::String(t) => Value::String(t.strip_prefix('-').map_or_else(|| format!("-{t}"), str::to_string)),
+            other => other.clone(),
+        },
+        Value::Array(a) => Value::Array(a.iter().map(|x| fill(x, v)).collect()),
+        Value::Object(o) => Value::Object(o.iter().map(|(k, x)| (k.clone(), fill(x, v))).collect()),
+        other => other.clone(),
+    }
+}
+
+fn dig<'a>(mut v: &'a Value, path: &str) -> Option<&'a Value> {
+    for part in path.split('.').filter(|p| !p.is_empty()) {
+        v = match v {
+            Value::Array(a) => a.get(part.parse::<usize>().ok()?)?,
+            Value::Object(o) => o.get(part)?,
+            _ => return None,
+        };
+    }
+    Some(v)
+}
+
+fn steps<'a>(recipe: &'a Value, key: &str) -> &'a [Value] {
+    recipe.get(key).and_then(Value::as_array).map_or(&[], Vec::as_slice)
+}
+
+/// Runs a recipe in a fresh inch design with `value` in place of `"$V"`.
+fn run_recipe(recipe: &Value, value: &Value) -> Run {
+    let go = || -> Run {
+        let mut s = Session::default();
+        if let Err(e) = s.execute("document.units", &json!({"units": "in"})) {
+            return Run::Broken(format!("document.units: {e}"));
+        }
+        let step = |s: &mut Session, what: &str, i: usize, step: &Value, value: Option<&Value>| -> Result<Value, String> {
+            let id = step["command"].as_str().unwrap_or("");
+            let params = step.get("params").cloned().unwrap_or(json!({}));
+            let params = value.map_or(params.clone(), |v| fill(&params, v));
+            s.execute(id, &params).map_err(|e| format!("{what} step {} ({id}): {e}", i + 1))
+        };
+        for (i, st) in steps(recipe, "setup").iter().enumerate() {
+            if let Err(e) = step(&mut s, "setup", i, st, None) {
+                return Run::Broken(e);
+            }
+        }
+        let reply = match step(&mut s, "call", 0, &recipe["call"], Some(value)) {
+            Ok(r) => r,
+            Err(e) => return Run::Refused(e),
+        };
+        for (i, st) in steps(recipe, "after").iter().enumerate() {
+            if let Err(e) = step(&mut s, "after", i, st, None) {
+                return Run::Broken(e);
+            }
+        }
+        let read = &recipe["read"];
+        let x = if let Some(path) = read.get("reply").and_then(Value::as_str) {
+            dig(&reply, path).and_then(Value::as_f64)
+        } else if let Some(query) = read.get("query") {
+            match step(&mut s, "query", 0, query, None) {
+                Ok(r) => dig(&r, read["path"].as_str().unwrap_or("")).and_then(Value::as_f64),
+                Err(e) => return Run::Broken(e),
+            }
+        } else {
+            let m = match s.execute("inspect.measure", &json!({})) {
+                Ok(m) => m,
+                Err(e) => return Run::Broken(format!("inspect.measure: {e}")),
+            };
+            let axis = ["x", "y", "z"].iter().position(|a| read["bbox"].as_str() == Some(*a)).unwrap_or(0);
+            let bodies = m["bodies"].as_array().map_or(&[][..], Vec::as_slice);
+            let lo = bodies.iter().filter_map(|b| b["bbox"]["min"][axis].as_f64()).fold(f64::INFINITY, f64::min);
+            let hi = bodies.iter().filter_map(|b| b["bbox"]["max"][axis].as_f64()).fold(f64::NEG_INFINITY, f64::max);
+            let x = match read["stat"].as_str().unwrap_or("size") {
+                "center" => (hi + lo) / 2.0,
+                "min" => lo,
+                "max" => hi,
+                _ => hi - lo,
+            };
+            x.is_finite().then_some(x)
+        };
+        x.map_or_else(|| Run::Broken(format!("nothing to read with {read}")), Run::Read)
+    };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(go)).unwrap_or_else(|_| Run::Broken("panicked".into()))
+}
+
+fn recipe_value(recipe: &Value) -> f64 {
+    recipe["value"].as_f64().unwrap_or(f64::NAN)
+}
+
+/// The value written with its unit: `"<k·v> in"`.
+fn inches(recipe: &Value, k: f64) -> Value {
+    let v = &recipe["value"];
+    let text = if k == 1.0 { v.to_string() } else { (k * recipe_value(recipe)).to_string() };
+    Value::String(format!("{text} in"))
+}
+
+/// The three forms the check runs, by name.
+fn forms(recipe: &Value) -> [(&'static str, Value); 3] {
+    let v = recipe["value"].clone();
+    [("unit", inches(recipe, 1.0)), ("number", v.clone()), ("text", Value::String(v.to_string()))]
+}
+
+fn recorded_run(r: &Run) -> Value {
+    match r {
+        Run::Read(x) => Value::from((x * 1e6).round() / 1e6),
+        Run::Refused(_) => Value::from("refused"),
+        Run::Broken(e) => Value::from(format!("broken: {e}")),
+    }
+}
+
+fn same_reading(got: &Run, want: &Value) -> bool {
+    match (got, want) {
+        (Run::Read(x), Value::Number(w)) => w.as_f64().is_some_and(|w| (x - w).abs() <= 1e-5 * w.abs().max(1.0)),
+        (Run::Refused(_), Value::String(w)) => w == "refused",
+        (Run::Broken(_), Value::String(w)) => w.starts_with("broken"),
+        _ => false,
+    }
+}
+
+/// Works out the rule a recipe shows and what it reads, as written next to it.
+fn bless_recipe(recipe: &Value) -> Value {
+    let v = recipe_value(recipe);
+    let [unit, number, text] = forms(recipe).map(|(_, f)| run_recipe(recipe, &f));
+    let reads = json!({"unit": recorded_run(&unit), "number": recorded_run(&number), "text": recorded_run(&text)});
+    let unit_read = reads["unit"].clone();
+    let skip = |why: String| json!({ "skip": why, "unit": unit_read });
+    if let Run::Refused(e) = &unit {
+        if !matches!(run_recipe(recipe, &inches(recipe, 2.0)), Run::Refused(_)) {
+            return skip(format!("only one of the runs with units was refused: {e}"));
+        }
+        let label = |r: &Run| match r {
+            Run::Read(_) => Some("taken"),
+            Run::Refused(_) => Some("refused"),
+            Run::Broken(_) => None,
+        };
+        return match (label(&number), label(&text)) {
+            (Some("refused"), Some("refused")) => json!({"number": "rejected", "text": "rejected", "reads": reads, "why": e}),
+            (Some(n), Some(t)) => json!({"number": n, "text": t, "units": "takes no units", "reads": reads, "why": e}),
+            _ => skip(format!("a bare run failed: {reads}")),
+        };
+    }
+    let (Run::Read(u1), Run::Read(u2), Run::Read(u3)) =
+        (unit.clone(), run_recipe(recipe, &inches(recipe, 2.0)), run_recipe(recipe, &inches(recipe, 3.0)))
+    else {
+        return skip(format!("a run with units failed: {}", recorded_run(&unit)));
+    };
+    if (u2 - u1).abs() < 1e-9 {
+        return skip(format!("the reading doesn't change with the value ({u1})"));
+    }
+    // reading = a + b × length in mm, through (25.4 v, u1) and (50.8 v, u2)
+    let b = (u2 - u1) / (25.4 * v);
+    let a = u1 - b * 25.4 * v;
+    let as_mm = |r: f64| (r - a) / b;
+    if (as_mm(u3) - 76.2 * v).abs() > 1e-4 * (76.2 * v).max(1.0) {
+        return skip(format!("the reading isn't linear in the length (3v in reads as {} mm)", as_mm(u3)));
+    }
+    let rule = |r: &Run| -> Option<String> {
+        match r {
+            Run::Refused(_) => Some("refused".into()),
+            Run::Broken(_) => None,
+            Run::Read(x) => {
+                let mm = as_mm(*x);
+                let tol = 1e-4 * (25.4 * v).abs().max(1.0);
+                Some(if (mm - 25.4 * v).abs() <= tol {
+                    "design".into()
+                } else if (mm - v).abs() <= tol {
+                    "mm".into()
+                } else {
+                    format!("unclear ({mm:.6} mm)")
+                })
+            }
+        }
+    };
+    match (rule(&number), rule(&text)) {
+        (Some(n), Some(t)) => json!({"number": n, "text": t, "reads": reads}),
+        _ => skip(format!("a bare run failed: {reads}")),
+    }
+}
+
+/// Runs one shard's recipes and checks each reads what is recorded (or, blessing, records it).
+fn check_recipe_shard(shard: usize) {
+    let bless = std::env::var_os("UNITS_RECIPES_BLESS").is_some();
+    let mut wrong = Vec::new();
+    for (command, path) in shard_files(shard) {
+        let mut recipes = read_recipes(&path);
+        for recipe in &mut recipes {
+            let field = recipe["field"].as_str().unwrap_or("?").to_string();
+            if bless {
+                let recorded = bless_recipe(recipe);
+                if let Some(o) = recipe.as_object_mut() {
+                    o.insert("recorded".into(), recorded);
+                }
+                continue;
+            }
+            let recorded = &recipe["recorded"];
+            if recorded.get("skip").is_some() {
+                // Not measurable this way today (often a bug of its own): one run with its unit says
+                // when a change moves the reading, so the record catches up.
+                let got = run_recipe(recipe, &inches(recipe, 1.0));
+                if !same_reading(&got, &recorded["unit"]) {
+                    let (want, now) = (&recorded["unit"], recorded_run(&got));
+                    wrong.push(format!("{command} {field}: recorded as not measurable ({want} with its unit), now {now}"));
+                }
+                continue;
+            }
+            for (name, form) in forms(recipe) {
+                let got = run_recipe(recipe, &form);
+                let want = &recorded["reads"][name];
+                if !same_reading(&got, want) {
+                    let rule = format!("number {}, text {}", recorded["number"], recorded["text"]);
+                    wrong.push(format!("{command} {field}: {name} {form} recorded {want} ({rule}), now {}", recorded_run(&got)));
+                }
+            }
+        }
+        if bless {
+            // Write beside the file and rename over it, so another shard reading the
+            // recipes meanwhile sees the old file or the new one, never half of one. The
+            // process id keeps two blessing runs from sharing a staging file, and
+            // `recipe_files` skips the `.json.<pid>.tmp` name.
+            let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+            std::fs::write(&tmp, format!("{}\n", serde_json::to_string_pretty(&recipes).unwrap())).unwrap();
+            std::fs::rename(&tmp, &path).unwrap();
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "a field reads a value differently than recorded in tests/units/recipes (#23215): a change in what \
+         scripts build belongs to the versioned units rule; if it is meant, UNITS_RECIPES_BLESS=1 records it\n{}",
+        wrong.join("\n")
+    );
+}
+
+macro_rules! recipe_shards {
+    ($($name:ident = $k:expr),* $(,)?) => {
+        $(
+            #[test]
+            fn $name() {
+                check_recipe_shard($k);
+            }
+        )*
+    };
+}
+
+recipe_shards!(
+    units_recipes_00 = 0,
+    units_recipes_01 = 1,
+    units_recipes_02 = 2,
+    units_recipes_03 = 3,
+    units_recipes_04 = 4,
+    units_recipes_05 = 5,
+    units_recipes_06 = 6,
+    units_recipes_07 = 7,
+    units_recipes_08 = 8,
+    units_recipes_09 = 9,
+    units_recipes_10 = 10,
+    units_recipes_11 = 11,
+    units_recipes_12 = 12,
+    units_recipes_13 = 13,
+    units_recipes_14 = 14,
+    units_recipes_15 = 15,
+);
+
+/// Every recipe names a command that exists and a field `tests/units/length_fields.txt` lists for
+/// it, and has been recorded.
+#[test]
+fn units_recipes_name_listed_fields() {
+    let listed: BTreeSet<(&str, &str)> = LENGTH_FIELDS
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            Some((w.next()?, w.next()?))
+        })
+        .collect();
+    let mut bad = Vec::new();
+    let mut covered = BTreeSet::new();
+    for (command, path) in recipe_files() {
+        for recipe in read_recipes(&path) {
+            let field = recipe["field"].as_str().unwrap_or("");
+            if !listed.contains(&(command.as_str(), field)) {
+                bad.push(format!("{command} {field}: not in length_fields.txt"));
+            }
+            if recipe.get("recorded").is_none() {
+                bad.push(format!("{command} {field}: not recorded yet (UNITS_RECIPES_BLESS=1)"));
+            }
+            covered.insert((command.clone(), field.to_string()));
+        }
+    }
+    assert!(bad.is_empty(), "tests/units/recipes:\n{}", bad.join("\n"));
+    assert!(covered.len() > 400, "only {} fields have a recipe", covered.len());
+}

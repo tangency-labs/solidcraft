@@ -13145,3 +13145,27 @@ fn edge_flange_targets_active_component_and_ignores_hidden_or_inactive_coinciden
     assert_eq!(st.surface_sheets.iter().find(|sh| sh.body == "RootSheet").unwrap().sheet.panels.len(), 1);
     assert_eq!(st.surface_sheets.iter().find(|sh| sh.body == "SubSheet").unwrap().sheet.panels.len(), 2);
 }
+
+/// A 90 degree edge flange and a shallow one on two adjacent edges of a plate (#26223). The two
+/// flange planes meet along a line that leans from the plate's by only the shallow flange's
+/// angle, so closing the corner on it ran the 90 degree flange's end out along it, `height /
+/// tan(angle)` past the plate: a wedge hundreds of mm long. Neither flange may reach past the
+/// shallow flange alone, which ends the furthest out.
+#[test]
+fn a_ninety_degree_flange_beside_a_shallow_one_is_not_run_out_into_a_wedge() {
+    let max_x = |edges: Vec<Value>| {
+        let mut s = Session::default();
+        base(&mut s, 500.0, 1000.0);
+        run(&mut s, "sheet.flange", json!({"edges": edges, "height": "50"}));
+        assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
+        bbox(&mut s)["max"][0].as_f64().unwrap_or(f64::NAN)
+    };
+    // Flanges 15 degrees and more off the plane meet on a line that leans enough to mitre on.
+    for angle in [2.8, 10.0] {
+        let shallow = json!({"point": [500, 500, 1], "angle": format!("{angle} deg"), "height": "50"});
+        let wall = json!({"point": [250, 0, 1], "angle": "90 deg", "height": "50"});
+        let alone = max_x(vec![shallow.clone()]);
+        let both = max_x(vec![wall, shallow]);
+        assert!(both <= alone + 1e-6, "{angle} deg: the corner ran a flange out to x = {both}, the shallow flange alone ends at {alone}");
+    }
+}

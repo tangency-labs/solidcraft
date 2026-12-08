@@ -26,8 +26,10 @@ use crate::topology::brep::validation;
 use crate::topology::{edge, face, vertex, Brep, EdgeId, FaceId, VertexId};
 
 /// Delete the selected round sections together and join their surviving supports along
-/// the sharp edges. A single face uses the ordinary straight or ring removal. A group
-/// must form one open or closed chain. A refusal restores the original B-rep.
+/// the sharp edges. The selection is taken one group at a time, a group being the faces
+/// joined to each other by shared edges (two separate rounds are two groups). A group of one
+/// face uses the ordinary straight or ring removal; a larger group must form one open or
+/// closed chain. A refusal of any group restores the original B-rep.
 ///
 /// # Errors
 ///
@@ -39,9 +41,9 @@ pub fn delete_fillet_faces(
     faces: &[FaceId],
     tol_3d: Option<f64>,
 ) -> Result<()> {
-    let Some(&first) = faces.first() else {
+    if faces.is_empty() {
         return Err(null("no fillet faces selected"));
-    };
+    }
     if !b.editing_enabled() {
         return Err(editing_disabled());
     }
@@ -65,30 +67,72 @@ pub fn delete_fillet_faces(
     let edit = |k: &mut Kernel| {
         b.with_rollback_untouched(
             |b| {
-                if faces.len() == 1 {
-                    return delete_fillet_face(k, b, first, Some(tol));
+                for group in joined_groups(b, &selected)? {
+                    delete_group(k, b, &group, tol)?;
                 }
-                let mut bands = BTreeMap::new();
-                for &id in &selected {
-                    bands.insert(id, Band::read(k, b, id, &selected)?);
-                }
-                check_connected(first, &bands)?;
-                let mut sections = Vec::new();
-                let mut junctions = BTreeMap::new();
-                for (&id, band) in &bands {
-                    sections.push(band.plan(k, b, id, tol, &mut junctions)?);
-                }
-                let input = validation::standing(k, &mut b.clone_standing_for_self()?)?;
-                let junctions: Vec<_> = junctions.into_values().collect();
-                remove_chain(k, b, &sections, &junctions, tol)?;
-                b.refresh_cached_topology();
-                let found = validation::standing(k, &mut b.clone_standing_for_self()?)?;
-                validate_chain(&input, &found)
+                Ok(())
             },
             Result::is_ok,
         )
     };
     Context::with_committed_notifications(k, edit)
+}
+
+/// The selected faces in groups joined by shared edges, each group in face order and the
+/// groups in the order of their first faces. Removing one group leaves the faces of the
+/// others as they are (only their neighbours change), so the groups are read up front.
+fn joined_groups(b: &Brep, selected: &BTreeSet<FaceId>) -> Result<Vec<BTreeSet<FaceId>>> {
+    let mut groups = Vec::new();
+    let mut placed = BTreeSet::new();
+    for &start in selected {
+        if placed.contains(&start) {
+            continue;
+        }
+        let mut group = BTreeSet::new();
+        let mut visit = vec![start];
+        while let Some(f) = visit.pop() {
+            if !group.insert(f) {
+                continue;
+            }
+            for e in face::p4::edges(b, f, None, false, None)? {
+                visit.extend(
+                    edge::faces(b, e, None)?
+                        .into_iter()
+                        .filter(|g| selected.contains(g) && !group.contains(g)),
+                );
+            }
+        }
+        placed.extend(group.iter().copied());
+        groups.push(group);
+    }
+    Ok(groups)
+}
+
+/// Delete one group of joined round sections: a face alone by the ordinary removal, more
+/// than one as a chain.
+fn delete_group(k: &mut Kernel, b: &mut Brep, group: &BTreeSet<FaceId>, tol: f64) -> Result<()> {
+    let Some(&first) = group.first() else {
+        return Err(defect("a group holds the face it was started from"));
+    };
+    if group.len() == 1 {
+        return delete_fillet_face(k, b, first, Some(tol));
+    }
+    let mut bands = BTreeMap::new();
+    for &id in group {
+        bands.insert(id, Band::read(k, b, id, group)?);
+    }
+    check_connected(first, &bands)?;
+    let mut sections = Vec::new();
+    let mut junctions = BTreeMap::new();
+    for (&id, band) in &bands {
+        sections.push(band.plan(k, b, id, tol, &mut junctions)?);
+    }
+    let input = validation::standing(k, &mut b.clone_standing_for_self()?)?;
+    let junctions: Vec<_> = junctions.into_values().collect();
+    remove_chain(k, b, &sections, &junctions, tol)?;
+    b.refresh_cached_topology();
+    let found = validation::standing(k, &mut b.clone_standing_for_self()?)?;
+    validate_chain(&input, &found)
 }
 
 fn validate_chain(input: &validation::Standing, found: &validation::Standing) -> Result<()> {

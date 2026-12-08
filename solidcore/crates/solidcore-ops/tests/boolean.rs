@@ -2665,14 +2665,16 @@ fn a_round_notch_a_tolerance_over_a_revolved_cones_seam_is_cut() {
 /// less the r 0.06 notch from z = 999.5 to the top, centred on the r 0.5 circle at the angle
 /// (0.06 + d) / 0.5 from the seam (the half plane y = 0, x > 0), for d = 2e-5 (the issue's
 /// script), turned about +z to d = 1e-5, 0 and -1e-5. The notch's wall dips across the round's
-/// seam by up to 1.2e-4 between where it meets the seam at the round's foot and higher up the
-/// round. Its curve runs within tolerance of the seam from the foot and is kept on the seam
-/// there; that run ends where the curve leaves the seam, 3.5e-5 from it, and the boolean puts
-/// the run's end vertex on the seam. The step after the merge's cleanup that moves a vertex onto
-/// the corner its faces define then moved that vertex 3.5e-5 off the seam, onto the wall's
-/// corner with the round, and the round's seam test refused the result (test 36, "Face Near
-/// missing Seam"). Each turn is one valid solid of 7 faces, 16 edges and 11 vertices (15 edges
-/// and 10 vertices at d = -1e-5).
+/// seam by up to 1.5e-4 between where it meets the seam at the round's foot and higher up the
+/// round. The cut once kept the stretch of that curve within tolerance of the seam on the seam,
+/// as an edge of its own ending at a vertex on the seam where the curve leaves it, 3.5e-5 away.
+/// The step after the merge's cleanup that moves a vertex onto the corner its faces define moved
+/// that vertex 3.5e-5 off the seam, onto the wall's corner with the round, and the round's seam
+/// test refused the result (test 36, "Face Near missing Seam"). The cut is one edge along the
+/// notch's wall from the round's foot to where the wall meets the seam's plane again on the
+/// round, both ends worked by hand. Each turn is one valid solid of 7 faces, 15 edges and 10
+/// vertices (14 edges and 9 vertices at d = -1e-5, where the notch's foot on the cone is on the
+/// seam).
 /// V = the rounded frustum less the notch: the frustum up to where the round meets the cone and
 /// the round's torus above it, by Pappus in closed form, less the integral over z of the area
 /// the notch's disc shares with the profile's circle there (two circles' lens, in closed form),
@@ -2736,10 +2738,10 @@ fn a_round_notch_beside_a_rounded_cone_rims_seam_is_cut() {
     let want = rounded - on_cone - on_round;
     let cone = include_bytes!("data/issue_22814_rounded_cone.smb");
     for (d, counts) in [
-        (2e-5, [7, 16, 11]),
-        (1e-5, [7, 16, 11]),
-        (0.0, [7, 16, 11]),
-        (-1e-5_f64, [7, 15, 10]),
+        (2e-5, [7, 15, 10]),
+        (1e-5, [7, 15, 10]),
+        (0.0, [7, 15, 10]),
+        (-1e-5_f64, [7, 14, 9]),
     ] {
         let notch = read(include_bytes!("data/issue_22814_notch.smb"));
         // the turn about +z that takes the notch's centre from d = 2e-5 to d (`p' = p·A`)
@@ -2756,6 +2758,36 @@ fn a_round_notch_beside_a_rounded_cone_rims_seam_is_cut() {
             .unwrap()
             .unwrap();
         one_valid_solid_of_volume(&cut, counts, want, 1e-9);
+        // the notch's wall (centre `at`, radius r) meets the seam's plane on the round at `x`,
+        // where the round's torus is at height `top[2]`; the cut runs there from the round's foot
+        let at = [c[0] * co - c[1] * s, c[0] * s + c[1] * co];
+        let x = at[0] - (r * r - at[1] * at[1]).sqrt();
+        let foot = [cone_at(zt), 0.0, zt];
+        let top = [x, 0.0, zc + (round * round - (x - rc) * (x - rc)).sqrt()];
+        let (record, order) = cut.to_record().unwrap();
+        let fractions: Vec<f64> = (0..=8).map(|i| f64::from(i) / 8.0).collect();
+        let samples = cut.edge_samples(&order, &fractions).unwrap();
+        let apart = |p: [f64; 3], q: [f64; 3]| {
+            ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt()
+        };
+        let cuts = record
+            .edges
+            .iter()
+            .zip(&samples)
+            .filter(|(edge, points)| {
+                let on_wall = points
+                    .iter()
+                    .all(|p| (det::hypot(p[0] - at[0], p[1] - at[1]) - r).abs() <= edge.tolerance);
+                let tol = |end: usize| record.vertices[edge.vertices[end] as usize].tolerance;
+                let ends = [points[0], points[points.len() - 1]];
+                let joins = |a, b| apart(ends[0], a) <= tol(0) && apart(ends[1], b) <= tol(1);
+                on_wall && (joins(foot, top) || joins(top, foot))
+            })
+            .count();
+        assert_eq!(
+            cuts, 1,
+            "d {d}: edges on the notch's wall from the round's foot to its seam"
+        );
     }
 }
 
@@ -6003,6 +6035,243 @@ fn curved_pockets_touching_along_a_vertical_spline_edge_cut_after_round_trip() {
     assert!(near(got, want), "volume {got} vs closed form {want}");
 }
 
+/// #10564's bracket, an L section extruded 69 along y (floor x in [0, 86], z in [0, 10]; wall
+/// x in [0, 10], z in [0, 45]; volume 1210 * 69), and a rib, the section through `corners`
+/// (x, z) extruded 10 from y = 45, with the section's area by the shoelace formula.
+fn bracket_and_rib(corners: &[[f64; 2]]) -> (Body, Body, f64) {
+    let section = |y: f64, corners: &[[f64; 2]]| -> Vec<Curve> {
+        (0..corners.len())
+            .map(|i| {
+                let [a, b] = [corners[i], corners[(i + 1) % corners.len()]];
+                Curve::Line {
+                    start: [a[0], y, a[1]],
+                    end: [b[0], y, b[1]],
+                }
+            })
+            .collect()
+    };
+    let solid = |curves: &[Curve], length: f64| {
+        extrude(
+            curves,
+            [0.0, 1.0, 0.0],
+            length,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap()
+    };
+    let bracket = solid(
+        &section(
+            0.0,
+            &[
+                [0.0, 0.0],
+                [86.0, 0.0],
+                [86.0, 10.0],
+                [10.0, 10.0],
+                [10.0, 45.0],
+                [0.0, 45.0],
+            ],
+        ),
+        69.0,
+    );
+    let rib = solid(&section(45.0, corners), 10.0);
+    let area = (0..corners.len())
+        .map(|i| {
+            let [a, b] = [corners[i], corners[(i + 1) % corners.len()]];
+            a[0] * b[1] - b[0] * a[1]
+        })
+        .sum::<f64>()
+        / 2.0;
+    assert!(
+        near(volume(&bracket), 1210.0 * 69.0),
+        "{}",
+        volume(&bracket)
+    );
+    assert!(near(volume(&rib), 10.0 * area.abs()), "{}", volume(&rib));
+    (bracket, rib, 10.0 * area.abs())
+}
+
+/// The sliver notch of #10564's rib sketches: how far apart its two edges are at their far ends.
+const NOTCH: f64 = 0.0007;
+
+/// `boolean` of #10564's bracket and a rib, checked: one valid solid of volume `want`.
+fn bracket_rib_boolean(corners: &[[f64; 2]], op: BooleanOp, want: impl Fn(f64) -> f64) -> Body {
+    let (bracket, rib, rib_volume) = bracket_and_rib(corners);
+    let r = boolean(bracket, rib, op).unwrap().unwrap();
+    let report = r.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert_eq!(r.solid_count().unwrap(), 1);
+    let want = want(rib_volume);
+    assert!(near(volume(&r), want), "volume {} vs {want}", volume(&r));
+    r
+}
+
+/// #10564: a rib joined to a bracket, lying on its floor, filling x in [7.5, 10] inside its
+/// wall, with a sketch's sliver notch: the slab's top z = 20 - d and the gusset's underside from
+/// (10, 20 - d) to (35, 20), d = 0.0007, meet at a tip on the wall face x = 10. The line where
+/// the rib's sides y = 45 and y = 55 cross the wall face runs through the tip. There the two
+/// edges leave a hair apart, and the vertex sector, whose "too small to be inside" rule took the
+/// unsigned angle between them, read the turn round the tip, all of it the rib's, as the sliver:
+/// outside from both directions. The line was dropped, the wall face was not split, and the union
+/// deleted the bracket ("the union deleted face .. and the solid it bounded merged into the
+/// outside"). It is one valid solid of 1210 * 69 + 10 * (1160 - 63.5 d) - 875: the rib's section
+/// 87.5 + 76 (10 - d) + 12.5 (25 + d), less its part inside the wall, 2.5 * 35 * 10.
+#[test]
+fn a_rib_whose_sketch_notch_ends_on_the_bracket_wall_joins_it() {
+    all_fixes();
+    let d = NOTCH;
+    let rib = [
+        [7.5, 10.0],
+        [86.0, 10.0],
+        [86.0, 20.0 - d],
+        [10.0, 20.0 - d],
+        [35.0, 20.0],
+        [10.0, 45.0],
+        [7.5, 45.0],
+    ];
+    let r = bracket_rib_boolean(&rib, BooleanOp::Union, |v| {
+        assert!(near(v, 10.0 * (1160.0 - 63.5 * d)), "{v}");
+        1210.0 * 69.0 + v - 875.0
+    });
+    // faces: the two ends, x = 0, z = 0, x = 86 (the plate's and the rib's ends one face), the
+    // floor and the wall's inner face each side of the rib (4), the wall's top, the rib's slab
+    // top, notch underside and gusset, and each rib side as two faces (slab and gusset), which
+    // meet only at the notch's tip: 17; V - E + F = 2
+    assert_eq!(r.counts().unwrap(), [17, 39, 24]);
+}
+
+/// #10564's rib with its gusset reaching z = 60, above the wall: the wall's top edge crosses the
+/// rib's sides above the notch's tip, so the line through the tip ends on that edge, not at a
+/// vertex of the rib. One valid solid of 1210 * 69 + 10 * (1385 - 63.5 d) - 875.
+#[test]
+fn a_tall_rib_whose_sketch_notch_ends_on_the_bracket_wall_joins_it() {
+    all_fixes();
+    let d = NOTCH;
+    let rib = [
+        [7.5, 10.0],
+        [86.0, 10.0],
+        [86.0, 20.0 - d],
+        [10.0, 20.0 - d],
+        [35.0, 20.0],
+        [10.0, 60.0],
+        [7.5, 60.0],
+    ];
+    let r = bracket_rib_boolean(&rib, BooleanOp::Union, |v| {
+        assert!(near(v, 10.0 * (1385.0 - 63.5 * d)), "{v}");
+        1210.0 * 69.0 + v - 875.0
+    });
+    // V - E + F = 2
+    assert_eq!(r.counts().unwrap(), [19, 47, 30]);
+}
+
+/// #10564's rib with two sliver notches whose tips lie on the wall face, at z = 20 - d and
+/// 30 - d, so a stretch of the line through them runs between two tips. Its union, difference
+/// and intersection with the bracket are the solids they are: the rib's part inside the wall is
+/// 2.5 * 35 * 10 = 875 whatever the notches, so union 1210 * 69 + rib - 875, difference
+/// 1210 * 69 - 875 and intersection 875.
+#[test]
+fn a_rib_with_two_sketch_notches_on_the_bracket_wall_combines_with_it() {
+    all_fixes();
+    let d = NOTCH;
+    let rib = [
+        [7.5, 10.0],
+        [86.0, 10.0],
+        [86.0, 20.0 - d],
+        [10.0, 20.0 - d],
+        [35.0, 20.0],
+        [35.0, 30.0 - d],
+        [10.0, 30.0 - d],
+        [35.0, 30.0],
+        [10.0, 45.0],
+        [7.5, 45.0],
+    ];
+    // each V - E + F = 2; the difference and the intersection hold no edge of the notches' tips
+    // on the wall: the intersection is the box [7.5, 10] x [45, 55] x [10, 45]
+    let union = bracket_rib_boolean(&rib, BooleanOp::Union, |v| 1210.0 * 69.0 + v - 875.0);
+    assert_eq!(union.counts().unwrap(), [22, 50, 30]);
+    let difference = bracket_rib_boolean(&rib, BooleanOp::Subtract, |_| 1210.0 * 69.0 - 875.0);
+    assert_eq!(difference.counts().unwrap(), [12, 30, 20]);
+    let intersection = bracket_rib_boolean(&rib, BooleanOp::Intersect, |_| 875.0);
+    assert_eq!(intersection.counts().unwrap(), [6, 12, 8]);
+}
+
+/// #15449: a wall [0, 1] x [0, 10] x [0, 10] and a floor plate [1, 11] x [0, 10] x [-1, 0],
+/// joined into one body that touches itself along the line x = 1, z = 0 only, in two shells. A
+/// record round trip (SolidCraft's body between features) gives each shell vertices of its own,
+/// so the line comes back as two copies with two vertices at each end, the form the reporter's
+/// imported housing had. A block [0, 1] x [0, 10] x [-5, 0] joined under the wall fills the notch
+/// between the wall and the plate, coinciding with the wall's underside and the plate's side. The
+/// union related the block's edge along the line to one copy only, its faces flooded across the
+/// other copy, and it was refused: "the union deleted face .. and the solid it bounded merged
+/// into the outside". With the copies' end vertices glued first and then the copies (WR-754), it
+/// is one valid closed solid of 100 + 100 + 50 = 250: a prism along y over an 8-sided section, 10
+/// faces, 24 edges and 16 vertices.
+#[test]
+fn a_join_filling_a_notch_beside_a_self_touch_line_with_split_ends_is_one_solid() {
+    all_fixes();
+    let wall = make_box([0.0, 0.0, 0.0], [1.0, 10.0, 10.0]).unwrap();
+    let floor = make_box([1.0, 0.0, -1.0], [10.0, 10.0, 1.0]).unwrap();
+    let housing = boolean(wall, floor, BooleanOp::Union).unwrap().unwrap();
+    let (rec, _) = housing.to_record().unwrap();
+    // the round trip's form: two copies of the line, and two vertices at each of its ends
+    let at = |q: [f64; 3]| rec.vertices.iter().filter(|v| v.point == q).count();
+    assert_eq!(at([1.0, 0.0, 0.0]), 2);
+    assert_eq!(at([1.0, 10.0, 0.0]), 2);
+    let on_line = |p: [f64; 3]| p[0] == 1.0 && p[2] == 0.0;
+    let copies = rec
+        .edges
+        .iter()
+        .filter(|e| {
+            let [a, b] = e.vertices;
+            a != b
+                && on_line(rec.vertices[a as usize].point)
+                && on_line(rec.vertices[b as usize].point)
+        })
+        .count();
+    assert_eq!(copies, 2);
+    let housing = Body::from_record(&rec, true).unwrap().0;
+    assert!(near(volume(&housing), 200.0), "{}", volume(&housing));
+    let block = make_box([0.0, 0.0, -5.0], [1.0, 10.0, 5.0]).unwrap();
+    let r = boolean(housing, block, BooleanOp::Union).unwrap().unwrap();
+    let report = r.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert_eq!(r.solid_count().unwrap(), 1);
+    assert!(near(volume(&r), 250.0), "{}", volume(&r));
+    // the section along y, (0, -5) (1, -5) (1, -1) (11, -1) (11, 0) (1, 0) (1, 10) (0, 10): 8 sides
+    // and 2 ends; the wall's and the block's faces x = 0 one face
+    assert_eq!(r.counts().unwrap(), [10, 24, 16]);
+}
+
+/// #15449's vertex glue only joins the ends of two copies of a line: two unit cubes touching at
+/// the corner (1, 1, 1) come back from a record round trip with a vertex each at that point, and
+/// no copy of a line joins them, so a union with a box [0, 1] x [0, 1] x [-1, 0] under the first
+/// cube keeps both. The result is the 1 x 1 x 2 block of the first cube and the box (6 faces,
+/// 12 edges, 8 vertices) and the second cube (6, 12, 8), still touching at the one point
+/// through two vertices: 12 faces, 24 edges, 16 vertices (15 had the corner been glued),
+/// volume 3.
+#[test]
+fn coincident_vertices_of_bodies_touching_at_a_point_are_not_glued() {
+    all_fixes();
+    let a = make_box([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
+    let b = make_box([1.0, 1.0, 1.0], [1.0, 1.0, 1.0]).unwrap();
+    let pair = boolean(a, b, BooleanOp::Union).unwrap().unwrap();
+    let (rec, _) = pair.to_record().unwrap();
+    let corner = rec
+        .vertices
+        .iter()
+        .filter(|v| v.point == [1.0, 1.0, 1.0])
+        .count();
+    assert_eq!(corner, 2, "the round trip writes the touching corner twice");
+    let pair = Body::from_record(&rec, true).unwrap().0;
+    let under = make_box([0.0, 0.0, -1.0], [1.0, 1.0, 1.0]).unwrap();
+    let r = boolean(pair, under, BooleanOp::Union).unwrap().unwrap();
+    let report = r.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert!(near(volume(&r), 3.0), "{}", volume(&r));
+    assert_eq!(r.counts().unwrap(), [12, 24, 16]);
+}
+
 #[test]
 fn union_all_mixed_touching_and_apart_preserves_volume_solids_and_validity() {
     let mut bodies = vec![
@@ -8328,6 +8597,216 @@ fn the_size_rule_leaves_a_part_of_normal_size_at_the_default_tolerance() {
     assert!(((b.volume(1e-10).unwrap()) - s * s * h).abs() <= 1e-12);
 }
 
+/// #24636: a concave-neck rod and its coaxial washer share the bore and a cap.
+/// The washer touches the rod only at z=-2.5, so volumes add. Green's theorem
+/// gives the outline area: each line contributes cross(a,b)/2; each circular
+/// arc contributes (cross(center,b-a) + radius²*sweep)/2.
+#[test]
+#[allow(clippy::disallowed_methods)] // analytic construction and area in a test
+fn a_turned_concave_neck_rod_joins_its_bored_ring() {
+    all_fixes();
+    let v = |x, y| Vec2 { x, y };
+    let cross = |a: Vec2, b: Vec2| a.x * b.y - a.y * b.x;
+    let mut counts = Vec::new();
+    for degrees in [5.0_f64, 30.0] {
+        let t = (degrees - 5.0).to_radians();
+        let at = |x: f64, y: f64| {
+            v(
+                (35.0 + (x - 35.0) * det::cos(t) - y * det::sin(t))
+                    .mul_add(1e6, 0.0)
+                    .round()
+                    / 1e6,
+                ((x - 35.0) * det::sin(t) + y * det::cos(t))
+                    .mul_add(1e6, 0.0)
+                    .round()
+                    / 1e6,
+            )
+        };
+        let a = at(30.954185, -4.430732);
+        let b = at(30.246262, 3.660871);
+        let c = at(26.015459, 1.344574);
+        let d = at(-0.051804, -0.936016);
+        let e = at(0.318175, -5.164886);
+        let f = at(26.385437, -2.884296);
+        // The arc through a, m and b, from the kernel's three-point circle.
+        let arc = |a: Vec2, m: Vec2, b: Vec2| {
+            let p = |q: Vec2| solidcore::geom::vector3d::Vec3::new(q.x, q.y, 0.0);
+            let circle =
+                solidcore::geom::geom_utility::p1::circle_from_3_points(p(a), p(m), p(b), 2, false)
+                    .unwrap();
+            let (x, y) = (circle.x_axis, circle.y_axis);
+            let turn = if x.x * y.y - x.y * y.x > 0.0 {
+                1.0
+            } else {
+                -1.0
+            };
+            let center = v(circle.center.x, circle.center.y);
+            let radius = circle.radius;
+            let start = det::atan2(x.y, x.x);
+            let sweep = turn * (circle.domain.max() - circle.domain.min()).to_radians();
+            let area = (cross(center, v(b.x - a.x, b.y - a.y)) + radius * radius * sweep) / 2.0;
+            (
+                Seg2::Arc {
+                    center,
+                    radius,
+                    start,
+                    sweep,
+                },
+                area,
+            )
+        };
+        let (ab, sab) = arc(a, at(40.977168, 0.522934), b);
+        let (bc, sbc) = arc(b, at(28.373866, 2.058865), c);
+        let (fa, sfa) = arc(f, at(28.83205, -3.178202), a);
+        // The neck arcs' centers, where their faces' axes must be.
+        let necks: Vec<Vec2> = [&bc, &fa]
+            .iter()
+            .filter_map(|seg| match seg {
+                Seg2::Arc { center, .. } => Some(*center),
+                _ => None,
+            })
+            .collect();
+        let area = sab + sbc + sfa + (cross(c, d) + cross(d, e) + cross(e, f)) / 2.0;
+        let center = v(35.0, 0.0);
+        let rod = Region2 {
+            outer: Loop2 {
+                segs: vec![
+                    ab,
+                    bc,
+                    Seg2::Line { a: c, b: d },
+                    Seg2::Line { a: d, b: e },
+                    Seg2::Line { a: e, b: f },
+                    fa,
+                ],
+            },
+            holes: vec![Loop2::circle(center, 4.0)],
+        };
+        let ring = Region2 {
+            outer: Loop2::circle(center, 6.0),
+            holes: vec![Loop2::circle(center, 4.0)],
+        };
+        let rod = extrude_planar_regions(&Plane::XY, &[rod], -2.5, 2.5).unwrap();
+        let ring = extrude_planar_regions(&Plane::XY, &[ring], -3.175, -2.5).unwrap();
+        let joined = boolean(round_tripped(&rod), round_tripped(&ring), BooleanOp::Union)
+            .unwrap_or_else(|e| panic!("{degrees} degrees: {e:?}"))
+            .unwrap();
+        let report = joined.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{degrees} degrees: {}", report.text);
+        assert!(joined.is_manifold_solid().unwrap());
+        assert_eq!(joined.solid_count().unwrap(), 1);
+        let want = 5.0 * (area - 16.0 * PI) + 0.675 * 20.0 * PI;
+        let got = volume(&joined);
+        assert!(
+            (got - want).abs() < 1e-7 * want,
+            "{degrees} degrees: {got} vs {want}"
+        );
+        // Every vertex lies on the rod's top or bottom plane or the ring's bottom plane, and
+        // outside the shared 4 mm bore.
+        let (_, brep) = common::kernel_copy(&joined);
+        for id in brep.vertices().ids() {
+            let p = brep.vertex(id).unwrap().point;
+            let plane = [2.5, -2.5, -3.175]
+                .iter()
+                .map(|z| (p.z - z).abs())
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                plane < 1e-9,
+                "{degrees} degrees: vertex {p:?} is off the planes"
+            );
+            let from_axis = det::hypot(p.x - 35.0, p.y);
+            assert!(
+                from_axis > 4.0 - 1e-9,
+                "{degrees} degrees: vertex {p:?} is inside the bore"
+            );
+        }
+        // Faces (13): planes for the rod's top and bottom, the ring's bottom and the three
+        // straight sides; cylinders for the two R6 neck arcs, the R6 end round above the ring,
+        // the ring's outside in two halves (split at x = 29 and x = 41), and the 4 mm bore,
+        // through rod and ring, in two halves (split at x = 31 and x = 39). Nothing of the
+        // ring's top is left: the ring is the end round's own circle, under the rod.
+        // Loops (15): one per face, plus the bore's hole in the rod's top and the ring's bottom.
+        // Vertices (20): the outline's six corners at z = 2.5 and at z = -2.5, the bore's two
+        // split points at z = 2.5 and z = -3.175, and the ring's two split points at z = -2.5 and
+        // z = -3.175. Edges (31): eight at the top (six outline, two bore halves); nine at
+        // z = -2.5 (three lines, two neck arcs, the end round's arc split at x = 41, the ring's
+        // circle under the neck split at x = 29); four at the bottom (two halves each of the
+        // ring's outside and the bore); and ten upright (six at the corners, two bore seams, two
+        // ring seams). One shell with one through hole (genus 1), so Euler-Poincare gives
+        // V - E + F - (L - F) = 2 (shells - genus) = 0.
+        let record = joined.to_record().unwrap().0;
+        let loops: usize = record.faces.iter().map(|f| f.loops.len()).sum();
+        let [faces, edges, vertices] = joined.counts().unwrap();
+        assert_eq!(faces, 13, "{degrees} degrees: faces");
+        assert_eq!(loops, 15, "{degrees} degrees: loops");
+        assert_eq!(
+            vertices + 2 * faces,
+            edges + loops,
+            "{degrees} degrees: V - E + 2F - L must be 0"
+        );
+        assert_eq!(
+            [edges, vertices],
+            [31, 20],
+            "{degrees} degrees: edges and vertices"
+        );
+        // Where the curved faces are: every cylinder is upright; the bore's two halves (r = 4),
+        // the end round and the ring's two halves (r = 6) are on the bore's axis; the two R6
+        // neck arcs touch the end round from outside, so their axes are 12 mm from it (the
+        // points are kept to 1e-6 mm, so the arcs are within 1e-5 of that).
+        let mut cylinders = Vec::new();
+        let mut planes = 0;
+        for face in &record.faces {
+            match &face.surface {
+                Surface::Cylinder { frame, radius } => {
+                    let [x, y] = [frame.x_axis, frame.y_axis];
+                    let axis_z = x[0] * y[1] - x[1] * y[0];
+                    assert!(
+                        (axis_z.abs() - 1.0).abs() < 1e-9,
+                        "{degrees} degrees: a cylinder is not vertical"
+                    );
+                    let from_bore = det::hypot(frame.origin[0] - 35.0, frame.origin[1]);
+                    if from_bore > 1.0 {
+                        let on_a_neck = necks.iter().any(|n| {
+                            det::hypot(frame.origin[0] - n.x, frame.origin[1] - n.y) < 1e-4
+                        });
+                        assert!(
+                            on_a_neck,
+                            "{degrees} degrees: a cylinder's axis at {:?} is on neither neck arc's center",
+                            frame.origin
+                        );
+                    }
+                    cylinders.push([
+                        (radius * 1e4).round() / 1e4,
+                        (from_bore * 1e4).round() / 1e4,
+                    ]);
+                }
+                Surface::Plane { .. } | Surface::PlaneThrough { .. } => planes += 1,
+                other => panic!("{degrees} degrees: unexpected surface {other:?}"),
+            }
+        }
+        cylinders.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(
+            cylinders,
+            [
+                [4.0, 0.0],
+                [4.0, 0.0],
+                [6.0, 0.0],
+                [6.0, 0.0],
+                [6.0, 0.0],
+                [6.0, 12.0],
+                [6.0, 12.0],
+            ],
+            "{degrees} degrees: cylinders as [radius, distance of the axis from the bore's]"
+        );
+        assert_eq!(planes, 6, "{degrees} degrees: planes");
+        counts.push([faces, edges, vertices]);
+    }
+    // Turning the outline about the bore's axis changes no face, edge or vertex.
+    assert_eq!(
+        counts[0], counts[1],
+        "faces, edges and vertices at 5 and 30 degrees"
+    );
+}
+
 /// The arc of a sketch through `p`, `m` and `q` (in that order) in the plane through `o`
 /// with axes `ex`, `ey`: the circle through the three points, counter-clockwise about
 /// `ex × ey` when the turn p, m, q is, else about its opposite.
@@ -8575,6 +9054,95 @@ fn a_crown_whose_peak_touches_a_paddles_flat_top_intersects_it() {
                 }
             }
             other => failures.push(format!("lift {lift}: {other:?}")),
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// #24628: a ring joined on a disc of its outside radius, overlapping the disc's top by a
+/// hair, is one body. The two seams lie along each other over the overlap; at 0.001 to
+/// 0.01 the ends of that shared piece of seam became one proto vertex, the rim circles were
+/// taken for the piece, and the join was refused ("another entity is already related").
+/// The union's volume is the disc's and the ring's less the overlap: π r² h + π (r² - ri²)
+/// (h' - overlap). Its faces are the base, one outside wall, the ring's top, the bore's wall
+/// and its floor (5); its edges the four circles and the two walls' seams (6); a vertex on
+/// each circle (4).
+#[test]
+fn a_ring_joined_on_a_disc_overlapping_it_by_a_hair_is_one_body() {
+    all_fixes();
+    let circle = |r: f64, up: bool| Curve::Arc {
+        center: [0.0; 3],
+        axis: if up {
+            [0.0, 0.0, 1.0]
+        } else {
+            [0.0, 0.0, -1.0]
+        },
+        reference: [1.0, 0.0, 0.0],
+        radius: r,
+        start: if up { 0.0 } else { -TAU },
+        end: if up { TAU } else { 0.0 },
+    };
+    let mut failures = Vec::new();
+    // (the issue's Ø20 disc 8 thick with a Ø20/Ø14 ring 9 tall, and its Ø152/Ø114 pair)
+    for (r, ri, h, rh) in [(10.0, 7.0, 8.0, 9.0), (76.0, 57.0, 8.0, 9.0)] {
+        for overlap in [0.0, 1e-4, 1e-3, 5e-3, 1e-2, 2e-2, 0.1, 1.0] {
+            let disc = extrude(
+                &[circle(r, true)],
+                [0.0, 0.0, 1.0],
+                h,
+                0.0,
+                DraftCorner::Curvature,
+                true,
+            )
+            .unwrap();
+            let ring = extrude(
+                &[circle(r, true), circle(ri, false)],
+                [0.0, 0.0, 1.0],
+                rh,
+                0.0,
+                DraftCorner::Curvature,
+                true,
+            )
+            .unwrap();
+            ring.transform(&[
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, h - overlap, 1.0],
+            ])
+            .unwrap();
+            let want = PI * r * r * h + PI * (r * r - ri * ri) * (rh - overlap);
+            match boolean(disc, ring, BooleanOp::Union) {
+                Ok(Some(u)) => {
+                    let report = u.check(CheckLevel::All).unwrap();
+                    if !report.is_valid() {
+                        failures.push(format!(
+                            "r {r} overlap {overlap}: not valid: {}",
+                            report.text
+                        ));
+                    }
+                    if u.solid_count().unwrap() != 1 {
+                        failures.push(format!(
+                            "r {r} overlap {overlap}: {} solids",
+                            u.solid_count().unwrap()
+                        ));
+                    }
+                    let b = u.to_record().unwrap().0;
+                    let counts = [b.faces.len(), b.edges.len(), b.vertices.len()];
+                    if counts != [5, 6, 4] {
+                        failures.push(format!(
+                            "r {r} overlap {overlap}: faces, edges, vertices {counts:?}"
+                        ));
+                    }
+                    let v = volume(&u);
+                    if (v - want).abs() > 1e-6 * want {
+                        failures.push(format!(
+                            "r {r} overlap {overlap}: V {v}, closed form {want}"
+                        ));
+                    }
+                }
+                other => failures.push(format!("r {r} overlap {overlap}: {other:?}")),
+            }
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));

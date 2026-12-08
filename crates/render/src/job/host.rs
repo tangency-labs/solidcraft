@@ -2434,6 +2434,19 @@ impl ImageHost {
             features.push(crate::RenderFeature::Refraction);
         }
         let mut admission = self.admit_layout(&scene, &request, options)?;
+        if request.integrator == Integrator::Raytrace
+            && let Some(env) = environment.as_ref()
+        {
+            let defaults = super::RaytraceOptions::default();
+            let raytrace = request.raytrace.as_ref().unwrap_or(&defaults);
+            let (trace_w, trace_h) = if raytrace.supersampling == 2 {
+                super::supersampled_dimensions(request.width, request.height, raytrace.supersampling)?
+            } else {
+                (request.width, request.height)
+            };
+            admission.estimated_work_units =
+                Some(raytrace.budget.estimate_work(trace_w, trace_h, admission.triangles, raytrace, env.metadata().samples)?.estimated_work_units);
+        }
         let estimated_total_bytes = admission.estimated_total_bytes;
         let environment_bytes = environment
             .as_ref()

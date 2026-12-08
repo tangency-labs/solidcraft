@@ -91,6 +91,49 @@ fn a_sheet_exports_as_its_scenes_svg() {
     assert_ne!(other["svg"], reply["svg"]);
 }
 
+#[test]
+fn iso_projection_symbol_centre_lines_use_the_sheets_narrow_width() {
+    use solidcraft_geom::paper::{Item, ObjectKind, Scene};
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5}));
+    run(&mut s, "drawing.create", json!({"template": "iso-a3-part", "projection": "first"}));
+    let iso = s.drawing("test").unwrap().sheets[0].id;
+
+    let check = |s: &mut Session, sheet, width| {
+        let check_scene = |scene: &Scene| {
+            let group = scene.groups.iter().find(|g| g.kind == ObjectKind::TitleBlock).unwrap();
+            let strokes: Vec<_> = group
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Stroke { width_mm, pattern, .. } => Some((*width_mm, pattern.as_ref())),
+                    _ => None,
+                })
+                .collect();
+            // The symbol is the last five strokes of the title block.
+            let [axis, cross, outlines @ ..] = strokes.last_chunk::<5>().expect("missing projection symbol");
+            for (actual, pattern) in [axis, cross] {
+                assert_eq!(*actual, width, "projection centre line must use the expected paper width");
+                assert_eq!(pattern.unwrap().lengths_mm, [24.0 * width, 3.0 * width, width, 3.0 * width]);
+            }
+            assert_eq!(outlines, &[(0.35, None); 3]);
+        };
+        check_scene(&sheet_scene(s, sheet));
+        check_scene(&crate::drawing_scene::extract(s, sheet).unwrap().scene);
+    };
+
+    check(&mut s, iso, 0.25);
+    // With no views, a drawing-level change must still refresh the title block in the cached scene.
+    run(&mut s, "drawing.set", json!({"line_group": "0.25"}));
+    check(&mut s, iso, 0.13);
+    run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(iso), "line_group": "0.35"}));
+    check(&mut s, iso, 0.18);
+    let asme = run(&mut s, "drawing.sheet.add", json!({"size": {"standard": "ansi_b"}, "title_block": "built-in", "line_group": "0.35"}));
+    let asme = ids::decode(asme["sheet"].as_str().unwrap()).unwrap();
+    check(&mut s, asme, 0.175);
+}
+
 /// A sheet with the built-in title block exports its labels and values as text: in SVG one path of
 /// filled outlines for each run of the scene, and in PNG its pixels (#4890 B3).
 #[test]
@@ -774,6 +817,54 @@ fn a_sheet_with_an_offset_section_draws_only_the_jog_beside_a_blind_pocket() {
     // This section looks along -Y with paper up along -Z, so the upper half of the
     // block, Z = 10..20, projects to paper Y = 70..80 mm.
     assert_eq!(offset_jog_spans(&mut s, 100, 60, 28), [(70_000, 80_000)]);
+}
+
+/// The cubic side of a 100 × 40 × 1 mm plate's round lies a little off its circular rims.
+#[test]
+fn a_thin_section_across_a_spline_round_fills_and_exports() {
+    use solidcraft_geom::Region2Geom;
+    use solidcraft_geom::paper::{Item, ObjectKind};
+
+    let folder = Folder::new("drawing-thin-section-spline-round");
+    let step = folder.path("plate.step");
+    std::fs::write(&step, include_bytes!("../../../../tests/step-regressions/thin_plate_spline_round.step")).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": step}));
+    run(&mut s, "drawing.create", json!({"template": "iso-a3-part", "projection": "first", "units": "mm"}));
+    let std = run(&mut s, "drawing.view.standard", json!({"sheet": "Sheet 1"}));
+    assert_eq!(std["scale"]["text"], "1:1");
+    let section = run(
+        &mut s,
+        "drawing.view.section",
+        json!({"parent": std["top"], "line": {"kind": "full", "points": [[-10, 37], [110, 37]], "arrows": "left"}}),
+    );
+    let reply = run(&mut s, "drawing.scene", json!({"sheet": "Sheet 1"}));
+    let view = reply["views"].as_array().unwrap().iter().find(|v| v["view"] == section["view"]).unwrap();
+    assert_eq!(view["status"], "drawn", "{view}");
+    assert_eq!(view["hatches"][0]["filled"], true, "{view}");
+
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let id = ids::decode(section["view"].as_str().unwrap()).unwrap();
+    let scene = sheet_scene(&s, sheet);
+    let group = scene.groups.iter().find(|g| g.object == id && g.kind == ObjectKind::View).unwrap();
+    let fills: Vec<_> = group
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Fill { region } => Some(region),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fills.len(), 1);
+    // The cut is a 1 mm tall rectangle ending where y = 37 meets the r = 10 round centered at (90, 30).
+    let expected_area = 90.0 + 51.0_f64.sqrt();
+    let area = fills[0].area();
+    assert!((area - expected_area).abs() < 1e-4, "filled area {area} mm², expected {expected_area} mm²");
+
+    let pdf = exported(&mut s, json!({"sheet": "Sheet 1", "format": "pdf"}));
+    assert!(pdf.starts_with(b"%PDF-"));
+    let dxf = exported(&mut s, json!({"sheet": "Sheet 1", "format": "dxf"}));
+    solidcraft_io::read_dxf_file(std::str::from_utf8(&dxf).unwrap()).unwrap();
 }
 
 /// Intersect the rendered hatch strokes with two horizontal lines through a blind pocket.
@@ -2276,6 +2367,45 @@ fn verify_export(s: &mut Session, path: &str) -> Value {
     let schema = output_schema_for::<crate::schema::export_stamp::VerifyExportResult>();
     assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
     reply
+}
+
+/// A sheet drawn up to the paper scene's record limit (a big part's, with every dimension and note
+/// that fits) still exports as a PDF. The provenance line, one more run of text, no longer fits
+/// beside it, so the file is written without the line and says so; it was refused as a scene of
+/// more than 100,000 records.
+#[test]
+fn a_pdf_of_a_sheet_drawn_to_the_record_limit_is_written_unstamped_not_refused() {
+    use solidcraft_geom::paper::{Group, MAX_RECORDS, Scene};
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let folder = Folder::new("drawing-export-full-sheet");
+    run(&mut s, "file.save_as", json!({"path": folder.path("Plate.sc")}));
+    let records = |s: &Session| {
+        let scene = sheet_scene(s, sheet);
+        let held: usize = scene.groups.iter().map(Group::records).sum();
+        held + Scene::new(scene.size_mm, Vec::new()).font_records_beyond(&scene.fonts)
+    };
+    // Notes of the words "abcd", each as long as the room left allows, until little is left.
+    for _ in 0..200 {
+        let room = MAX_RECORDS - records(&s);
+        if room <= 30 {
+            break;
+        }
+        let words = (room / 12).clamp(1, 600);
+        let content = "abcd ".repeat(words);
+        run(&mut s, "drawing.note.add", json!({"anchor": {"view": ids::encode(front)}, "at": [0, -20], "content": content}));
+        assert!(records(&s) <= MAX_RECORDS);
+    }
+    let left = MAX_RECORDS - records(&s);
+    assert!(left <= 30, "the sheet is filled to {left} records short of the limit");
+
+    let pdf = folder.path("Full.pdf");
+    let reply = run(&mut s, CMD, json!({"sheet": ids::encode(sheet), "format": "pdf", "path": pdf}));
+    assert!(std::fs::read(&pdf).unwrap().starts_with(b"%PDF"), "{reply}");
+    assert!(reply.get("stamp").is_none(), "{reply}");
+    let note = reply["stamp_note"].as_str().unwrap_or_else(|| panic!("{reply}"));
+    assert!(note.starts_with("not stamped: ") && note.contains("100000"), "{note}");
+    // The same sheet as an SVG, which is stamped only when asked, is written whole.
+    assert!(run(&mut s, CMD, json!({"sheet": ids::encode(sheet)}))["svg"].is_string());
 }
 
 /// The provenance stamp (owner request 2026-12-04): a drawing PDF is stamped unless asked not to,

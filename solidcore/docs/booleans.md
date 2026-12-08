@@ -99,6 +99,18 @@ temporary origin shift (`merge/p1.rs`, `temporary_brep_transform`) that it undoe
 | 5 merge | copy B's kept faces into A, delete the dropped ones, set each region solid or void, find the infinite region, remove redundant edges and vertices | `make_other_faces`, `delete_faces`, `result_solid`, `boolean_post_process` (`merge/p4.rs`, `merge/p1.rs`) | kernel |
 | contract | faces left, and solid operands give a closed, outward solid (touching along edges or at vertices allowed) | `finish` (`solidcore-ops/src/body.rs`), `boolean` (`solidcore-ops/src/boolean.rs`) | ops |
 
+**Operands that touch themselves.** Before step 1, each operand that touches itself along a line
+has the copies of that line glued into one edge of four faces, the form the merge handles
+(`glue_self_touching_edges`, `boolean/api_brep.rs`; WR-754). The record format writes such a line
+as one copy per face pair, and a solid whose two shells touch along it with vertices of each
+shell's own at its ends; those end vertices are glued first, only where two copies need them
+(every two vertices one glue joins within both their tolerances, the copies' curves proved within
+the body's tolerance). The end-vertex glues are all or nothing: when the copies they were for are
+not all glued into one edge, the operand goes back to its state before them, and only the copies
+that already shared both vertices are glued. Left as copies, the other operand's edge along the
+line is related to one copy only, the face sets flood across the other, and a union filling a
+notch beside the line lost a solid to the outside (refused by the leak check of §8).
+
 **The region of a copied face.** `make_faceuse` builds a face only in a region that every edge
 it already shares with A borders. In a difference, where the region found for an unmated face of B
 is none of those (`region_cannot_take_face`, `merge/p1.rs`), it was read wrong at a single edge,

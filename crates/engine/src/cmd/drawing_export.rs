@@ -14,7 +14,7 @@ use solidcraft_doc::drawing::DEFAULT_DPI;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::ids;
 use solidcraft_geom::paper::line::LineKind;
-use solidcraft_geom::paper::{GridReport, Pictures, Prepared};
+use solidcraft_geom::paper::{GridReport, Group, MAX_RECORDS, Pictures, Prepared, Scene};
 use solidcraft_io::MAX_DRAWING_BYTES;
 use solidcraft_io::paper::{DPI, PaperColour, PdfMetadata, PdfOptions, PdfPictures, PngColour, PngOptions};
 
@@ -408,6 +408,18 @@ fn stamp_sheets(
         let line = stamp.line(super::export_stamp::sheet_revision(d, sheet).as_deref());
         let (group, fonts) = super::export_stamp::sheet_line(d, sheet, &line)?;
         lines.push((line, group, fonts));
+    }
+    // A sheet drawn up to the paper scene's record limit has no room for the line: every sheet is
+    // checked before any takes it, so a file is stamped on all its pages or on none.
+    for (built, (_, group, fonts)) in drawn.iter().zip(&lines) {
+        let held = built.scene.groups.iter().map(Group::records).fold(0usize, usize::saturating_add);
+        let font_records = Scene::new(built.scene.size_mm, Vec::new()).font_records_beyond(&built.scene.fonts);
+        let more = group.records().saturating_add(built.scene.font_records_beyond(fonts));
+        if held.saturating_add(font_records).saturating_add(more) > MAX_RECORDS {
+            return Err(format!(
+                "its line of {more} records does not fit in the sheet beside what it already holds, within the {MAX_RECORDS} records a paper scene takes"
+            ));
+        }
     }
     let mut first = None;
     for (built, (line, group, fonts)) in drawn.iter_mut().zip(lines) {

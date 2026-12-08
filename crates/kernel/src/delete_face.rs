@@ -12,7 +12,9 @@
 //! to move (the apex of a V notch or groove), drops out of that edge. Where the gap is left
 //! between neighbours on one plane, that plane extends across it: the region is filled and the
 //! faces on the plane become one. If the planes cannot close the gap, a chain of curved fillet
-//! faces can also be taken off together where the kernel can restore their sharp edges.
+//! faces can also be taken off together where the kernel can restore their sharp edges, and a
+//! flat face whose curved neighbour cannot move (a top between a groove's wall and a round or
+//! spline side) goes to SolidCore, which extends every neighbour on its own surface to meet.
 
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -33,14 +35,16 @@ fn fail(m: impl Into<String>) -> KernelError {
 }
 
 /// Extend the supports of a recognized feature. Carry the original face and edge names into the repaired body.
-fn heal_from_extensions(body: &Body, selected: &BTreeSet<usize>, neighbours: &BTreeSet<usize>, round_junction: bool) -> Result<Option<Body>> {
+/// `one_loop`: the selection has one boundary loop ([`solidcore_ops::trim::remove_extending_neighbours`]);
+/// else two whose extensions cross ([`solidcore_ops::trim::remove_feature_with_crossing_patches`]).
+fn heal_from_extensions(body: &Body, selected: &BTreeSet<usize>, neighbours: &BTreeSet<usize>, one_loop: bool) -> Result<Option<Body>> {
     let Some(form) = body.ops_body() else { return Ok(None) };
     let (operand, order) = &*form;
     let picks: Vec<_> = selected.iter().copied().collect();
     drop(solidcore_ops::session::take_failure_detail());
     let heal = || -> solidcore_ops::Result<_> {
-        let removed = if round_junction {
-            solidcore_ops::trim::remove_round_junction(operand, order, &picks)?
+        let removed = if one_loop {
+            solidcore_ops::trim::remove_extending_neighbours(operand, order, &picks)?
         } else {
             solidcore_ops::trim::remove_feature_with_crossing_patches(operand, order, &picks)?
         };
@@ -692,7 +696,7 @@ fn heal_selection(body: &Body, faces: &[usize]) -> Result<Body> {
     if let Some((f, by)) = curved_neighbour(&rec, &del, takes) {
         let refused = curved_refusal(&rec, by, f);
         if del.iter().any(|&g| matches!(surf_of(&rec, g), Some(Surf::Plane { .. }))) {
-            return Err(refused);
+            return guard("delete face", || heal_extending_curved(body, &rec, &del))?.ok_or(refused);
         }
         return delete_rounds(body, &del, refused);
     }
@@ -916,6 +920,40 @@ fn heal_by_wedge(
 /// finds no removable fillet; solidcore's other refusals and errors are returned as its own.
 fn delete_rounds(body: &Body, del: &BTreeSet<usize>, refused: KernelError) -> Result<Body> {
     delete_fillet_chain(body, del)?.ok_or(refused)
+}
+
+/// A selection with a flat face that the planar healer refuses because a neighbour is curved
+/// where it cannot move one (a flat top between a groove's slanted wall and a round or spline
+/// side, whose wall must rise until it meets the side): solidcore extends every neighbour on its
+/// own surface into the selection's one boundary loop and trims them where they meet. The
+/// result is taken only where every face that was not picked is still in it: Delete Face never
+/// takes away a face that was not picked (a pocket flat's end walls would close inside the
+/// shaft). `None` where solidcore cannot close the loop that way (for any reason: these
+/// selections were all refused before), or that is what it would do, so the planar refusal
+/// stands; a stop is passed on.
+fn heal_extending_curved(body: &Body, rec: &Brep, del: &BTreeSet<usize>) -> Result<Option<Body>> {
+    let neighbours: BTreeSet<usize> =
+        rec.edges.iter().map(faces_of).filter(|fs| fs.iter().any(|f| del.contains(f))).flatten().filter(|f| !del.contains(f)).collect();
+    let healed = match heal_from_extensions(body, del, &neighbours, true) {
+        Ok(healed) => healed,
+        Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => return Err(e),
+        Err(e) => {
+            log::debug!("delete_faces: extending the curved neighbours failed: {e}");
+            None
+        }
+    };
+    let Some(healed) = healed else { return Ok(None) };
+    let Some(history) = healed.history() else { return Ok(None) };
+    let kept: BTreeSet<usize> = history
+        .faces
+        .iter()
+        .flat_map(|f| &f.origins)
+        .filter_map(|o| match *o {
+            FaceOrigin::Face { operand: 0, face } => Some(face),
+            _ => None,
+        })
+        .collect();
+    Ok((0..rec.faces.len()).all(|f| del.contains(&f) || kept.contains(&f)).then_some(healed))
 }
 
 /// Main's feature heals, tried in its order before the planes: a ring groove between two
@@ -2893,6 +2931,85 @@ mod tests {
         assert!(why.contains("a cylinder") && why.contains("requires planar neighbours"), "{why}");
     }
 
+    /// `body` (top at z = 20) with a V groove along y across its top: apex x = 0 at z = 14, walls
+    /// at 45° (z = 14 + |x|), mouth x = ±6. Also the top face beside the groove at x ≥ 6.
+    fn grooved_top(body: &crate::Body) -> (crate::Body, Vec<usize>) {
+        let cutter = convex_polyhedron(&[
+            half(Vec3::new(1.0, 0.0, -1.0), -14.0),
+            half(Vec3::new(-1.0, 0.0, -1.0), -14.0),
+            half(Vec3::new(0.0, 0.0, 1.0), 21.0),
+            half(Vec3::new(0.0, 1.0, 0.0), 21.0),
+            half(Vec3::new(0.0, -1.0, 0.0), 21.0),
+        ])
+        .unwrap();
+        let grooved = boolean(body, &cutter, BoolOp::Cut).unwrap().unwrap();
+        let top = faces_where(&grooved, |p| (p.z - 20.0).abs() < 1e-6 && p.x > 5.9);
+        assert_eq!(top.len(), 1, "{top:?}");
+        (grooved, top)
+    }
+
+    /// The flat top beside a V groove on a round post (r 10, 20 high): the groove's wall rises
+    /// until it meets the post's side along an ellipse, where the planar healer refused the
+    /// cylinder. The post less the groove, 2·∫₀⁶ (6 − x)·2√(100 − x²) dx, is
+    /// 2000π − 1200·asin 0.6 + 224/3; the face's gap adds ∫∫ (x − 6) dA over the disc's segment
+    /// x ≥ 6, 1024/3 − 6·(50π − 48 − 100·asin 0.6): 1700π − 600·asin 0.6 + 704 in all.
+    #[test]
+    fn deleting_a_flat_top_beside_a_groove_raises_its_wall_to_a_round_side() {
+        use std::f64::consts::PI;
+        let post = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
+        let (grooved, top) = grooved_top(&post);
+        let asin = 0.6f64.asin();
+        let cut = 2000.0 * PI - 1200.0 * asin + 224.0 / 3.0;
+        let v = grooved.volume_at(1e-3).unwrap();
+        assert!((v - cut).abs() < 1e-6 * cut, "{v} vs {cut}");
+        let back = delete_faces(&grooved, &top).unwrap();
+        let whole = 1700.0 * PI - 600.0 * asin + 704.0;
+        let v = back.volume_at(1e-3).unwrap();
+        assert!((v - whole).abs() < 1e-6 * whole, "{v} vs {whole}");
+        // The wall and the side each run on into the gap as the same face.
+        assert_eq!(back.face_count(), grooved.face_count() - 1);
+        // Under the risen wall (z = 23 at x = 9); the groove's other side stays open.
+        assert_eq!(back.classify_point(Vec3::new(9.0, 0.0, 22.0)).unwrap(), crate::PointClass::Inside);
+        assert_eq!(back.classify_point(Vec3::new(-2.0, 0.0, 19.0)).unwrap(), crate::PointClass::Outside);
+        sound(&back);
+    }
+
+    /// The same on a block whose right side is a spline: the cubic (10, −10), (16, −10/3),
+    /// (16, 10/3), (10, 10) is the parabola x = 10 + 0.045·(100 − y²). The profile is 400 + 60,
+    /// 20 high, less the groove's 36 · 20: 8480. The face's gap adds ∫∫ (x − 6) dA over
+    /// 6 ≤ x ≤ 10 + 0.045·(100 − y²), ∫ (8.5 − 0.045·y²)² / 2 dy over y ±10 = 508: 8988.
+    #[test]
+    fn deleting_a_flat_top_beside_a_groove_raises_its_wall_to_a_spline_side() {
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+        let v = Vec2::new;
+        let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+        let outer = Loop2 {
+            segs: vec![
+                line(v(-10.0, -10.0), v(10.0, -10.0)),
+                Seg2::Cubic { p0: v(10.0, -10.0), p1: v(16.0, -10.0 / 3.0), p2: v(16.0, 10.0 / 3.0), p3: v(10.0, 10.0) },
+                line(v(10.0, 10.0), v(-10.0, 10.0)),
+                line(v(-10.0, 10.0), v(-10.0, -10.0)),
+            ],
+        };
+        let block = crate::extrude(&Plane::XY, &[Region2 { outer, holes: vec![] }], 0.0, 20.0).unwrap().pop().unwrap();
+        let (grooved, top) = grooved_top(&block);
+        let record = crate::brep_record(&grooved).unwrap();
+        assert!((0..record.faces.len()).any(|f| crate::offset::surf_of(&record, f).is_none()), "the side is a spline");
+        let cut = grooved.volume_at(1e-3).unwrap();
+        assert!((cut - 8480.0).abs() < 1e-6 * 8480.0, "{cut}");
+        let back = delete_faces(&grooved, &top).unwrap();
+        let v = back.volume_at(1e-3).unwrap();
+        assert!((v - 8988.0).abs() < 1e-6 * 8988.0, "{v}");
+        // The planes' extensions join their faces. The spline's is a new B-spline that SolidCore
+        // does not join to the side without growing a tolerance, so it stays a face of its own:
+        // one face gone, one made.
+        assert_eq!(back.face_count(), grooved.face_count());
+        // Under the risen wall (z = 26 at x = 12), inside the side (x = 14.5 at y = 0).
+        assert_eq!(back.classify_point(Vec3::new(12.0, 0.0, 22.0)).unwrap(), crate::PointClass::Inside);
+        assert_eq!(back.classify_point(Vec3::new(-2.0, 0.0, 19.0)).unwrap(), crate::PointClass::Outside);
+        sound(&back);
+    }
+
     #[test]
     fn deleting_a_flat_away_from_the_seam_gives_the_round_shaft() {
         let shaft = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 40.0).unwrap();
@@ -3015,10 +3132,13 @@ mod tests {
     }
 
     /// A cut across a shaft's sloping notch: the shaft's corners would move to the notch wall's
-    /// two ends, and no ruling joins them (the wall meets the shaft in an ellipse). The shaft is
-    /// not taken, so the refusal is the curved neighbour's.
+    /// two ends, and no ruling joins them (the wall meets the shaft in an ellipse), so the planar
+    /// healer cannot take the shaft. SolidCore's extension of the neighbours closes the gap: the
+    /// notched shaft comes back. The notch takes the disc's segment x ≥ d = 0.3·z − 4 over
+    /// z 30 to 40, ∫ A(d) dd / 0.3 over d 5 to 8 with A(d) = 100·acos(d/10) − d·√(100 − d²),
+    /// whose antiderivative is F(d) = 100·(d·acos(d/10) − √(100 − d²)) + (100 − d²)^(3/2) / 3.
     #[test]
-    fn a_moving_shaft_that_would_close_off_a_ruling_is_refused_as_a_curved_neighbour() {
+    fn a_cut_across_a_shaft_notch_heals_back_to_the_notched_shaft() {
         let shaft = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 40.0).unwrap();
         // The notch: above z = 30, beyond a wall from x = 5 at the floor to x = 8 at the top.
         let notch = crate::convex_polyhedron(&[
@@ -3046,8 +3166,16 @@ mod tests {
             .filter(|i| matches!(crate::offset::surf_of(&record, *i), Some(crate::offset::Surf::Plane { n, .. }) if n.y.abs() > 0.5))
             .collect();
         assert_eq!(across.len(), 1, "{across:?}");
-        let why = delete_faces(&cut, &across).unwrap_err().to_string();
-        assert!(why.contains(&format!("face {} (a plane), borders face", across[0])) && why.contains("a cylinder"), "{why}");
+        let back = delete_faces(&cut, &across).unwrap();
+        let f = |d: f64| 100.0 * (d * (d / 10.0).acos() - (100.0 - d * d).sqrt()) + (100.0 - d * d).powf(1.5) / 3.0;
+        let whole = 4000.0 * std::f64::consts::PI - (f(8.0) - f(5.0)) / 0.3;
+        let v = back.volume_at(1e-3).unwrap();
+        assert!((v - whole).abs() < 1e-6 * whole, "{v} vs {whole}");
+        // The shaft, its top, the notch's wall and floor, and the bottom.
+        assert_eq!(back.face_count(), 5);
+        // Where the cut took material: y + z/2 = 22.2, inside the shaft and short of the notch.
+        assert_eq!(back.classify_point(Vec3::new(0.0, 9.7, 25.0)).unwrap(), crate::PointClass::Inside);
+        sound(&back);
     }
 
     /// The faces a round or chamfer on the x = 8 shaft flat adds: not the lateral (radius 10), the caps or the flat.

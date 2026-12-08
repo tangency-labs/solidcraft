@@ -896,6 +896,23 @@ fn convert_to_sheet(
             (sheet, solid)
         }
     };
+    // A rule gap wider than the body's flanges stand apart at a corner cuts them back: say where,
+    // and by how much.
+    if keep_body.is_none()
+        && let (Some(own), Some(first)) = (conversion.own_gap, conversion.cut_corners.first())
+    {
+        let n = conversion.cut_corners.len();
+        let (corners, are) = if n == 1 { ("corner", "is") } else { ("corners", "are") };
+        let less = source.body.volume_at(0.0).zip(solid.volume_at(0.0)).map(|(was, now)| was - now).filter(|d| *d > 1e-6);
+        let less = less.map_or(String::new(), |d| format!(": {d:.3} mm³ less"));
+        append_warning(
+            warning,
+            format!(
+                "{n} {corners} where flanges stand {own:.3} mm apart (one at {first}) {are} cut back to the rule's gap of {:.3} mm{less}",
+                conversion.reliefs.gap
+            ),
+        );
+    }
     // Its faces named from the faces of the body its panels were (see `PanelMade::Converted`).
     let none = vec![None; source.body.face_count()];
     let before = match &plain {
@@ -1302,6 +1319,21 @@ pub(super) fn replay_sheet_fold(
 }
 
 impl Document {
+    /// The gap Recognize reads from body `mb` for a rule `rule` made from it (#24293): the widest
+    /// gap its flanges stand apart at their closed corners that cuts none of them back, where that
+    /// is less than the rule's own (see [`crate::recognized_gap`]).
+    pub fn recognized_gap(
+        &self,
+        vals: &BTreeMap<String, Value>,
+        rule: &sheet::SheetRule,
+        mb: &ModelBody,
+        face: Option<Vec3>,
+        skip: &[Vec3],
+    ) -> Option<f64> {
+        let values = convert_rule(&self.rule_values_at(vals, rule, None).ok()?);
+        crate::recognized_gap(mb, face, skip, values, &crate::IDENTITY).filter(|own| *own < values.gap)
+    }
+
     /// The side a fold keeps put (see [`crate::FoldSide`]), decided as the fold is made, on the
     /// sheet as `st` has it before the fold: by its `fixed` point, else as the sheet joins on
     /// either side ([`crate::SurfaceSheet::fold_side`]). None for a feature that is no fold on a

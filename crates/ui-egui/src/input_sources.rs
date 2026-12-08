@@ -257,6 +257,10 @@ pub struct Contact {
 #[derive(Clone, Debug, Default)]
 pub struct Pointers {
     contacts: Vec<Contact>,
+    /// A single unchorded contact that can still become a short, still tap.
+    tool_tap: Option<PointerEvent>,
+    tool_tap_release: Option<(Pos2, Pos2)>,
+    held_tool_tap_release: Option<(Pos2, Pos2)>,
     /// The pen tip that pressed on the canvas, with every button held before its lift.
     pen_contact: Option<(i64, u16)>,
     /// An eraser press, independent of the contact retained while a barrel button is held.
@@ -265,6 +269,8 @@ pub struct Pointers {
     latest: Option<(Source, Pos2)>,
     /// This frame's events, kept for tools to read.
     frame: PointerFrame,
+    /// A pen hold opened a row's menu: the tip's lift is dropped (`pencil::pen_hold_menu`).
+    pub(crate) hold_menu: bool,
     /// Features reported by pens or their selected digitizer since the app started.
     pen_caps: PenCaps,
     /// Capabilities confirmed by pointer input, kept separate from a shared digitizer descriptor.
@@ -399,10 +405,75 @@ impl Pointers {
         self.contacts.iter().filter(|c| c.source == Source::Touch).count()
     }
 
+    /// This frame's short, still pen or finger tap, matched to the viewport click separately.
+    pub(crate) fn tool_tap(&self, could_click: bool) -> Option<(Pos2, Pos2)> {
+        self.tool_tap_release.filter(|_| could_click)
+    }
+
+    /// Keep a tool's tap with a click held after typing, including a filtered finger click.
+    pub(crate) fn hold_tool_tap(&mut self, held: bool) {
+        if held {
+            self.held_tool_tap_release = self.tool_tap_release.take().or(self.held_tool_tap_release);
+        } else {
+            self.tool_tap_release = self.tool_tap_release.or(self.held_tool_tap_release.take());
+        }
+    }
+
+    pub(crate) fn has_held_tool_tap(&self) -> bool {
+        self.held_tool_tap_release.is_some()
+    }
+
     /// Take in a frame's pointer events and work out what Pencil mode and the click logic need
     /// to know about this frame's taps. `events` is egui's input for the frame so far: a pen's
     /// lift is matched to the primary release eframe made for it.
     pub fn begin_frame(&mut self, frame: PointerFrame, events: &[Event]) -> PlatformTaps {
+        self.tool_tap_release = None;
+        let mut active: Vec<_> = self.contacts.iter().map(|c| (c.source, c.id)).collect();
+        for event in &frame.events {
+            if matches!(event.phase, Phase::Down | Phase::Cancel) {
+                self.tool_tap_release = None;
+                self.held_tool_tap_release = None;
+            }
+            if event.phase == Phase::Down {
+                self.tool_tap = (active.is_empty()
+                    && self.tool_tap.is_none()
+                    && matches!(event.source, Source::Pen | Source::Touch)
+                    && event.on_canvas
+                    && event.is_primary
+                    && (event.source == Source::Touch || (event.button == Some(0) && event.buttons == 1)))
+                    .then(|| event.clone());
+                active.push((event.source, event.id));
+            } else if let Some(start) = &self.tool_tap
+                && start.id == event.id
+                && (start.source == event.source || (start.source == Source::Pen && event.source == Source::Eraser))
+            {
+                let elapsed = event.sample.time - start.sample.time;
+                if event.phase == Phase::Up
+                    && event.source != Source::Eraser
+                    && event.on_canvas
+                    && (0.0..=0.4).contains(&elapsed)
+                    && event.buttons == 0
+                {
+                    self.tool_tap_release = Some((start.sample.pos, event.sample.pos));
+                }
+                if !event.on_canvas
+                    || event.source == Source::Eraser
+                    || elapsed > 0.4
+                    || event.buttons & !1 != 0
+                    || matches!(event.phase, Phase::Up | Phase::Cancel | Phase::Leave)
+                {
+                    self.tool_tap = None;
+                }
+            }
+            if event.phase == Phase::Cancel || (event.phase == Phase::Up && (event.buttons == 0 || event.source == Source::Touch)) {
+                active.retain(|key| *key != (event.source, event.id));
+            }
+        }
+        if frame.lost || frame.dropped != 0 {
+            self.tool_tap = None;
+            self.tool_tap_release = None;
+            self.held_tool_tap_release = None;
+        }
         let mut taps = PlatformTaps {
             stylus: stylus_touches(&self.contacts, self.pen_contact.map(|(id, _)| id), &mut self.eraser_contact, &frame, events),
             ..Default::default()
@@ -585,6 +656,119 @@ mod tests {
             f.push(e);
         }
         f
+    }
+
+    #[test]
+    fn tool_taps_require_one_short_still_pen_or_finger_contact() {
+        for source in [Source::Pen, Source::Touch, Source::Mouse, Source::Eraser, Source::Unknown] {
+            for (duration, could_click, second, lost) in
+                [(0.1, true, false, false), (0.6, true, false, false), (0.1, false, false, false), (0.1, true, true, false), (0.1, true, false, true)]
+            {
+                let mut pointers = Pointers::default();
+                let at = egui::pos2(100.0, 100.0);
+                let event = |id, phase, pos, time| {
+                    let mut e = PointerEvent::new(source, id, phase, pos, time);
+                    e.button = Some(0);
+                    e.buttons = if phase == Phase::Up { 0 } else { 1 };
+                    e
+                };
+                let mut start = PointerFrame::default();
+                start.push(event(1, Phase::Down, at, 1.0));
+                if second {
+                    start.push(event(2, Phase::Down, at, 1.0));
+                }
+                pointers.begin_frame(start, &[]);
+                let mut movement = PointerFrame::default();
+                movement.push(event(1, Phase::Move, at, 1.01));
+                pointers.begin_frame(movement, &[]);
+                let mut end = PointerFrame { lost, ..Default::default() };
+                end.push(event(1, Phase::Up, at, 1.0 + duration));
+                pointers.begin_frame(end, &[]);
+                assert_eq!(
+                    pointers.tool_tap(could_click).is_some_and(|(_, pos)| pos == at),
+                    matches!(source, Source::Pen | Source::Touch) && duration < 0.4 && could_click && !second && !lost
+                );
+                pointers.begin_frame(PointerFrame::default(), &[]);
+                assert!(pointers.tool_tap(true).is_none(), "a release lasts one frame");
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_contact_discards_a_held_tool_tap() {
+        for source in [None, Some(Source::Pen), Some(Source::Touch), Some(Source::Mouse)] {
+            let mut pointers = Pointers::default();
+            pointers.begin_frame(frame(vec![pen(1, Phase::Down, P, 1, true), pen(1, Phase::Up, P, 0, true)]), &[]);
+            pointers.hold_tool_tap(true);
+            assert!(pointers.has_held_tool_tap());
+            let next = source.map(|source| PointerEvent { source, ..pen(2, Phase::Down, P, 1, true) });
+            pointers.begin_frame(frame(next.into_iter().collect()), &[]);
+            pointers.hold_tool_tap(false);
+            assert_eq!(pointers.tool_tap(true).is_some(), source.is_none(), "a new contact discards a held tool tap");
+        }
+    }
+
+    #[test]
+    fn eraser_events_cancel_a_pen_tool_tap() {
+        for (phase, buttons) in [(Phase::Move, 1), (Phase::Move, 32), (Phase::Up, 0)] {
+            let mut pointers = Pointers::default();
+            pointers.begin_frame(frame(vec![pen(1, Phase::Down, P, 1, true)]), &[]);
+            let eraser = PointerEvent { source: Source::Eraser, button: Some(5), ..pen(1, phase, P, buttons, true) };
+            pointers.begin_frame(frame(vec![eraser]), &[]);
+            assert!(pointers.tool_tap(true).is_none(), "an eraser contact cancels a pen tool tap");
+            pointers.begin_frame(frame(vec![pen(1, Phase::Up, P, 0, true)]), &[]);
+            assert!(pointers.tool_tap(true).is_none(), "an eraser contact cancels a pen tool tap");
+        }
+    }
+
+    #[test]
+    fn another_button_keeps_a_contact_active_during_a_pen_tap() {
+        for (phase, remaining, allowed) in [(Phase::Up, 2, false), (Phase::Up, 0, true), (Phase::Cancel, 2, true)] {
+            let mut pointers = Pointers::default();
+            pointers.begin_frame(frame(vec![PointerEvent { source: Source::Mouse, ..pen(9, Phase::Down, P, 3, true) }]), &[]);
+            let mouse = PointerEvent { source: Source::Mouse, ..pen(9, phase, P, remaining, true) };
+            pointers.begin_frame(frame(vec![mouse, pen(1, Phase::Down, P, 1, true), pen(1, Phase::Up, P, 0, true)]), &[]);
+            assert_eq!(pointers.tool_tap(true).is_some(), allowed, "a held mouse button prevents a pen tool tap");
+        }
+    }
+
+    #[test]
+    fn tool_taps_ignore_another_pointers_hover() {
+        for source in [Source::Pen, Source::Touch] {
+            for hover in [Source::Mouse, Source::Pen, Source::Touch] {
+                let mut pointers = Pointers::default();
+                let mut down = pen(1, Phase::Down, P, 1, true);
+                down.source = source;
+                pointers.begin_frame(frame(vec![down]), &[]);
+                pointers.begin_frame(frame(vec![PointerEvent::new(hover, 2, Phase::Move, P, 0.0)]), &[]);
+                let mut up = pen(1, Phase::Up, P, 0, true);
+                up.source = source;
+                pointers.begin_frame(frame(vec![up]), &[]);
+                assert_eq!(pointers.tool_tap(true), Some((P, P)), "{source:?} with {hover:?} hovering");
+            }
+        }
+    }
+
+    #[test]
+    fn tool_taps_reject_cancels_chords_failed_clicks_and_dropped_events() {
+        for cause in 0..6 {
+            let mut pointers = Pointers::default();
+            pointers.begin_frame(frame(vec![pen(1, Phase::Down, P, 1, true)]), &[]);
+            let mut event = pen(1, Phase::Move, P, 1, true);
+            match cause {
+                0 => event.phase = Phase::Cancel,
+                1 => event.buttons = 3,
+                3 => event.on_canvas = false,
+                _ => {}
+            }
+            let mut movement = frame(vec![event]);
+            movement.dropped = u32::from(cause == 4);
+            pointers.begin_frame(movement, &[]);
+            let mut lift = frame(vec![pen(1, Phase::Up, P, 0, true)]);
+            lift.dropped = u32::from(cause == 5);
+            pointers.begin_frame(lift, &[]);
+            assert!(pointers.tool_tap(cause != 2).is_none(), "cause {cause}");
+        }
     }
 
     #[test]

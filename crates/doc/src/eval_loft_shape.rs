@@ -572,9 +572,7 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             let mut found = Vec::with_capacity(sections.len());
             let mut holes = false;
             for sec in sections {
-                let ss = st
-                    .sketch(sec.sketch.0)
-                    .ok_or_else(|| DocError::Unknown(format!("sketch {} (it must come earlier in the timeline)", sec.sketch)))?;
+                let ss = super::require_sketch(doc, st, sec.sketch.0, "sketch")?;
                 let ss = super::sketch_in_feature_frame(doc, ss, component)?;
                 let regions = solidcraft_sketch::merge_regions(&super::select_profiles(&ss, &sec.profiles)?);
                 let [r] = &regions[..] else { return Err(DocError::Invalid("each loft section must be one profile".into())) };
@@ -616,7 +614,7 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
                         "not supported yet: connectors and end arrows on a surface loft through 3D sketch curves or a body's edges".into(),
                     ));
                 }
-                let raw = super::surface::loft_section_sketch(st, sec)?;
+                let raw = super::surface::loft_section_sketch(doc, st, sec)?;
                 found.push(super::surface::planar_loft_section_in(doc, raw, component, sec)?);
             }
             let sections: Vec<ShapeSection> = found.iter().map(|(ss, segs)| ShapeSection { ss, segs: segs.as_slice() }).collect();

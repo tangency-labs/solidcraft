@@ -379,3 +379,40 @@ fn a_components_own_color_is_set_and_cleared_and_leaves_the_colored_components_s
     }
     assert_eq!(own(&s), Some([12, 34, 56]), "a refused call changes nothing");
 }
+
+/// #18115: a finished sketch with its own colour draws its curves in it; without one, in the
+/// finished-sketch colour.
+#[test]
+fn a_sketch_colour_draws_the_finished_sketch_in_it() {
+    let mut sk = Sketch::new();
+    line(&mut sk, 1.);
+    let determined = vec![false; sk.curves.len()];
+    let sample = |_: &Sketch, i: usize, _: &Plane| vec![vec![Vec3::new(0., i as f64, 0.), Vec3::new(2., i as f64, 0.)]];
+    let own = [92, 161, 230];
+    let drawn = |color| sketch_lines_in_own_color(&sk, &Plane::XY, false, &determined, color, sample);
+    assert!(drawn(Some(own)).iter().all(|l| l.1 == Rgb(own[0], own[1], own[2])));
+    assert!(drawn(None).iter().all(|l| l.1 == colors::SKETCH_DONE));
+}
+
+/// #18115: `sketch.set_color` gives a sketch a colour and takes it away; undo and redo step
+/// through both.
+#[test]
+fn a_sketch_colour_is_set_cleared_undone_and_redone() {
+    let mut s = Session::default();
+    s.execute("sketch.create", &json!({"name":"Layout"})).unwrap();
+    s.execute("sketch.line", &json!({"points":[[0,0],[10,0]]})).unwrap();
+    let sketch = s.active_sketch.unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    let own = [230, 92, 161];
+
+    s.execute("sketch.set_color", &json!({"sketch":"Layout","color":"#e65ca1"})).unwrap();
+    assert_eq!(s.doc.sketch_color(sketch), Some(own));
+    s.execute("sketch.set_color", &json!({"sketch":"Layout"})).unwrap();
+    assert_eq!(s.doc.sketch_color(sketch), None);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.sketch_color(sketch), Some(own));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.sketch_color(sketch), None);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.doc.sketch_color(sketch), Some(own));
+}

@@ -1,6 +1,6 @@
 //! Joints between two parts, for picking a weld's place (Q79: joint finding is part of picking,
 //! no tool of its own). Picking two parts, or two faces, asks [`find_joints`] where a weld could
-//! run between them; the app highlights what it finds and the user makes each weld (Q44). A found
+//! run between them; the app highlights what it finds and the user makes each weld (Q44), or all of them at once (T265). A found
 //! joint carries no proposed weld type: the panel keeps the last used one (Q211).
 //!
 //! Two kinds, read from planar faces and straight edges of the parts as they are placed:
@@ -20,7 +20,10 @@
 //!
 //! [`find_joints`] sees two parts. [`find_joints_among`] takes every part picked and cuts each
 //! run where another of them stands on it (a plate standing in a wall's corner on a base, a
-//! gusset), so no run goes through a third part.
+//! gusset), so no run goes through a third part, and says which stretch of the run is kept.
+//!
+//! [`welds_on_joints`] makes one weld of the current settings on each joint the user left ticked
+//! (T265: weld all found joints), its picks the joint's two faces and its stretch the one kept.
 //!
 //! The search is the kernel's (`solidcore::query::edge_contacts`, through
 //! [`Body::side_edges`], [`Body::edges_on_faces`] and [`flush_edges`]): this module only names
@@ -31,7 +34,10 @@
 //! Curved faces and curved edges are not searched yet (tubes, pipes, bent sheet), and a mesh part
 //! has no joints.
 
-use solidcraft_kernel::{Body, Result, flush_edges};
+use solidcraft_geom::prelude::*;
+use solidcraft_kernel::{Body, Result, api::record::Vec3, flush_edges};
+
+use crate::weld::{WeldPick, WeldSettings};
 
 /// How far apart parts may be for their joint to be found: AWS D1.1's largest fillet root
 /// opening (D1.1:2000 5.22.1, D1.1:2020 7.21.1), the widest gap the weld tolerances build.
@@ -81,6 +87,157 @@ pub struct PickedJoint {
     pub parts: [usize; 2],
     /// The joint, its path a stretch no other given part stands on.
     pub joint: FoundJoint,
+    /// Where another part cut the joint: the stretch kept, its start and end as fractions of the
+    /// run [`find_joints`] gives for the two parts alone. None: the whole run.
+    pub stretch: Option<[f64; 2]>,
+}
+
+/// Why [`welds_on_joints`] gave a found joint no weld.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotApplied {
+    /// The weld type is not made along a joint: plug, spot, seam, stud and surfacing welds are
+    /// placed on a face, a point or an area.
+    NotAlongAJoint,
+    /// The weld type does not go in this kind of joint: a fillet in a flush joint, a butt or edge
+    /// weld in an inside corner.
+    WrongJoint,
+    /// The joint names a part the call was given no name for.
+    NoPartName,
+    /// No point beside the joint's run lies on one of its two faces as the kernel bounds it, so
+    /// the face cannot be picked.
+    NoPointOnFace,
+}
+
+/// The welds the current settings make on the picked joints (T265: weld all found joints).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct JointWelds {
+    /// `(joint, settings)`: each joint given (its index) that the weld type goes in, and the
+    /// settings of its weld.
+    pub welds: Vec<(usize, WeldSettings)>,
+    /// `(joint, why)`: the joints given that got no weld, in order.
+    pub not_applied: Vec<(usize, NotApplied)>,
+}
+
+/// The pick group a weld of `weld_type` names its joint's two faces in, and the kinds of joint it
+/// goes in; None for a type not made along a joint.
+fn joint_group(weld_type: &str) -> Option<(&'static str, &'static [JointKind])> {
+    match weld_type {
+        "fillet" => Some(("line", &[JointKind::InsideCorner])),
+        "butt" => Some(("groove", &[JointKind::Flush])),
+        "edge" => Some(("line", &[JointKind::Flush])),
+        "tack" => Some(("line", &[JointKind::InsideCorner, JointKind::Flush])),
+        _ => None,
+    }
+}
+
+/// One weld of `template` on each of `joints` that its type goes in (T265; Q212 a: the same
+/// settings on other picked joints). The app passes the joints the user left ticked and gives each
+/// weld the next number. Each weld's picks are its joint's two faces, the face of
+/// the part given first to [`find_joints_among`] first: the part's name in `names` (indexed as the
+/// parts given there), the face's record index and a point of the face across from the run's
+/// middle, inside the face's bounds as the kernel decides it ([`point_beside`]); [`joint_of`] finds
+/// the joint again from them. They replace the picks of `template` in the type's group (`line`, or
+/// `groove` for a butt weld); the other groups are dropped. Its `stretch` is the joint's. A fillet goes in inside
+/// corners, butt and edge welds in flush joints, a tack in either; plug, spot, seam, stud and
+/// surfacing welds are not made along a joint. Nothing is built: each weld builds from its settings
+/// as one picked by hand.
+pub fn welds_on_joints(template: &WeldSettings, joints: &[PickedJoint], parts: &[&Body], names: &[&str]) -> JointWelds {
+    let mut out = JointWelds::default();
+    let Some((group, kinds)) = joint_group(&template.weld_type) else {
+        out.not_applied = (0..joints.len()).map(|i| (i, NotApplied::NotAlongAJoint)).collect();
+        return out;
+    };
+    for (i, picked) in joints.iter().enumerate() {
+        if !kinds.contains(&picked.joint.kind) {
+            out.not_applied.push((i, NotApplied::WrongJoint));
+            continue;
+        }
+        let mut faces = picked.joint.faces;
+        faces.sort_by_key(|f| f.part);
+        let named = picked.parts.map(|at| parts.get(at).zip(names.get(at)));
+        let [Some(first), Some(second)] = named else {
+            out.not_applied.push((i, NotApplied::NoPartName));
+            continue;
+        };
+        let tol = tolerance(&[*first.0, *second.0]);
+        let picks: Option<Vec<WeldPick>> = faces
+            .iter()
+            .map(|face| {
+                let (part, name) = if face.part == 0 { first } else { second };
+                let point = point_beside(part, face.face, &picked.joint, tol)?;
+                Some(WeldPick { point: None, edge: None, face: Some(point), body: Some((*name).to_owned()), index: Some(face.face) })
+            })
+            .collect();
+        let Some(picks) = picks else {
+            out.not_applied.push((i, NotApplied::NoPointOnFace));
+            continue;
+        };
+        let mut settings = template.clone();
+        settings.picks = [(group.to_owned(), picks)].into_iter().collect();
+        settings.stretch = picked.stretch;
+        out.welds.push((i, settings));
+    }
+    out
+}
+
+/// The joint a weld from [`welds_on_joints`] runs along, found again between its two parts as
+/// they are placed now: `parts` are the bodies its two picks name, in pick order. The joint of
+/// [`find_joints`] between them on the two picked faces, cut to the weld's `stretch` (the gap at
+/// the cut ends read along the run's, straight between its ends on planar faces). Where the two
+/// faces meet more than once (a wall's edge crossing a hole in the face it stands on), the contact
+/// whose run passes nearest the first pick's point. None when the picks are not two faces in the
+/// weld type's group or the parts no longer meet on those faces.
+///
+/// # Errors
+/// The kernel's failure reading a face or an edge.
+pub fn joint_of(settings: &WeldSettings, parts: [&Body; 2], reach: f64) -> Result<Option<FoundJoint>> {
+    let Some((group, kinds)) = joint_group(&settings.weld_type) else {
+        return Ok(None);
+    };
+    let Some([(Some(f), Some(at)), (Some(g), Some(_))]) = settings.picks.get(group).and_then(|p| match p.as_slice() {
+        [a, b] => Some([(a.index, a.face), (b.index, b.face)]),
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
+    let picked = [PartFace { part: 0, face: f }, PartFace { part: 1, face: g }];
+    let at = Vec3::from(at);
+    let off = |j: &FoundJoint| at.dist_to_segment(j.path[0].into(), j.path[1].into());
+    let Some(mut joint) = find_joints(parts, reach)?
+        .into_iter()
+        .filter(|j| kinds.contains(&j.kind) && (j.faces == picked || j.faces == [picked[1], picked[0]]))
+        .min_by(|a, b| off(a).total_cmp(&off(b)))
+    else {
+        return Ok(None);
+    };
+    if let Some([s, e]) = settings.stretch {
+        let [a, b]: [Vec3; 2] = joint.path.map(Vec3::from);
+        let gap = |t: f64| joint.gap[0] + t * (joint.gap[1] - joint.gap[0]);
+        joint.path = [a.lerp(b, s).into(), a.lerp(b, e).into()];
+        joint.gap = [gap(s), gap(e)];
+    }
+    Ok(Some(joint))
+}
+
+/// A point of face `face` of `part` across from the middle of `joint`'s run, inside the face's
+/// bounds: the middle dropped onto the face's surface (across the gap of an inside corner), or,
+/// where the face stops short of it (the far face of a flush joint across its gap), the point the
+/// gap to either side of the run across it, dropped likewise. The kernel drops each point and
+/// decides it lies on the face as bounded ([`Body::point_lies_on_face`], exact); None when no such
+/// point does, or the kernel fails.
+fn point_beside(part: &Body, face: usize, joint: &FoundJoint, tol: f64) -> Option<[f64; 3]> {
+    let [a, b]: [Vec3; 2] = joint.path.map(Vec3::from);
+    let middle = a.lerp(b, 0.5);
+    let gap = 0.5 * (joint.gap[0] + joint.gap[1]).abs();
+    let reach = gap + tol;
+    let mut tries = vec![middle];
+    if let Some(side) = solidcraft_feature_weld::run::across(joint.path, joint.air).map(Vec3::from) {
+        tries.extend([middle + side * gap, middle - side * gap]);
+    }
+    tries.into_iter().find_map(|p| {
+        let dropped = part.point_lies_on_face(face, p, reach).ok()??;
+        part.point_lies_on_face(face, dropped, tol).ok()?.map(Into::into)
+    })
 }
 
 /// The joints between `parts[0]` and `parts[1]`, as placed, no farther apart than `reach` mm.
@@ -149,7 +306,8 @@ pub fn find_joints_among(parts: &[&Body], reach: f64) -> Result<Vec<PickedJoint>
                     pieces = kept;
                 }
                 for (path, gap) in pieces {
-                    out.push(PickedJoint { parts: [i, j], joint: FoundJoint { path, gap, ..joint.clone() } });
+                    let stretch = solidcraft_feature_weld::run::fractions(joint.path, path, tol);
+                    out.push(PickedJoint { parts: [i, j], joint: FoundJoint { path, gap, ..joint.clone() }, stretch });
                 }
             }
         }

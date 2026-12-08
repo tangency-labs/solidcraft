@@ -20,7 +20,9 @@
 //! and thickness (starting at the board's own, read from its file) and whether the board is a solid
 //! or a mesh. A board always asks, whatever the preference says: it had its own window before the
 //! preference existed, and turning the preference off must not take its choices away. A board
-//! chosen to insert opens as a design of its own, as it always has (`doc.open` reads boards).
+//! opened, or dropped into a design, opens as a design of its own, as it always has (`doc.open`
+//! reads boards); a board chosen with Insert PCB goes into the design being worked in instead,
+//! beside the window, which is the same board component linked to the same file.
 //!
 //! Only interactive entry points ask ([`crate::file_load::begin`]): a script, the control channel
 //! or MCP calls the commands with their own options and never meets this dialog.
@@ -258,6 +260,20 @@ fn next_prompt(app: &mut SolveApp) {
 /// while the preference is off (see the module docs). A file asked while another waits (several
 /// dropped at once) waits its turn, and is asked once that one is answered.
 pub fn ask(app: &mut SolveApp, path: &str, insert: bool) -> bool {
+    ask_about(app, path, insert, false)
+}
+
+/// Ask a KiCad board's import options before Insert PCB inserts it into the design being worked
+/// in: the same rows File → Open shows for the board, and the board goes in beside the window with
+/// the values chosen, linked to its file as an opened one is. Returns whether the board was held
+/// for the answer.
+pub fn ask_board_insert(app: &mut SolveApp, path: &str) -> bool {
+    ask_about(app, path, true, true)
+}
+
+/// Ask for `path`'s import options: an insert, or an open; `board_inserts`: a KiCad board is
+/// inserted into the design being worked in rather than opened as a design of its own.
+fn ask_about(app: &mut SolveApp, path: &str, insert: bool, board_inserts: bool) -> bool {
     let Some(target) = formats::import_for_path(path).and_then(|f| f.import.as_ref()).map(|i| i.target) else { return false };
     let board = target == ImportTarget::Kicad;
     if !app.preferences.ask_import_options && !board {
@@ -268,8 +284,9 @@ pub fn ask(app: &mut SolveApp, path: &str, insert: bool) -> bool {
     if values.fields.is_empty() {
         return false;
     }
-    // A board chosen to insert opens as a design of its own (see the module docs).
-    let insert = insert && !board;
+    // A board opened, or dropped into a design, opens as a design of its own (see the module
+    // docs): only Insert PCB puts it into the design being worked in.
+    let insert = insert && (board_inserts || !board);
     let tab = insert.then(|| app.docs.active_tab());
     enqueue(app, Prompt::Options(Ask { path: path.into(), insert, values, tab }));
     true
@@ -283,6 +300,9 @@ fn request(app: &SolveApp, ask: &Ask) -> file_load::Request {
     let mut request = file_load::Request::new(&ask.path, kind);
     request.options = ask.values.params_now(&ask.path, &file_load::preferred_options(app, &ask.path));
     request.tab = ask.tab;
+    // Insert PCB takes a board as it takes a board's fabrication files: one command, with the
+    // picked file as its `set`.
+    request.pcb = ask.insert && ask.values.format == "kicad";
     request
 }
 
@@ -322,7 +342,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     match action {
         ui_kit::Action::Ok => {
             let r = request(app, &ask);
-            let _ = file_load::begin_request(app, r);
+            // A refused insert says why: the browser refuses a board whose design is gone, and the
+            // request has no reply channel to carry it (#26309).
+            if let Err(error) = file_load::begin_request(app, r) {
+                app.set_localized_status(error, true);
+            }
         }
         ui_kit::Action::None if !closed => {
             app.import_options = Some(ask);

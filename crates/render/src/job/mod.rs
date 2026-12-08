@@ -53,6 +53,7 @@ pub mod volume;
 pub use caustics::CausticOptions;
 pub use cpu_budget::CpuBudget;
 pub use cpu_budget::CpuBudgetLimits;
+pub use cpu_budget::CpuWorkEstimate;
 pub use cpu_budget::MAX_CPU_BODIES;
 pub use cpu_budget::MAX_CPU_SAMPLES_PER_PIXEL;
 pub use cpu_budget::MAX_CPU_TRIANGLES;

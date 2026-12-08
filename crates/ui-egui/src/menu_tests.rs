@@ -2044,6 +2044,32 @@ fn double_click_on_a_body_row_renames_it_in_the_row() {
     assert!(h.app.session.model.state().body("Base").is_some());
 }
 
+/// #25147: renaming one body to a name another body has takes the next free number, as several
+/// bodies renamed at once do (#12341), so bodies can be named after their filament one after
+/// another.
+#[test]
+fn renaming_a_body_to_a_taken_name_numbers_it() {
+    let mut h = crate::scenario::Harness::new();
+    for (i, name) in ["White", "A", "B"].into_iter().enumerate() {
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20.0 * i as f64, 0, 0], "body_name": name})).unwrap();
+    }
+    let names = |h: &crate::scenario::Harness| {
+        let mut names: Vec<String> = h.app.session.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        names.sort();
+        names
+    };
+    let rename = |h: &mut crate::scenario::Harness, body: &str| {
+        context_menu::start_rename(&mut h.app, context_menu::RenameWhat::Body(body.into()), pos2(300.0, 200.0));
+        context_menu::finish_rename(&mut h.app, Some("White"), true)
+    };
+    rename(&mut h, "A").unwrap();
+    rename(&mut h, "B").unwrap();
+    assert_eq!(names(&h), ["White", "White (2)", "White (3)"]);
+    // A free name is used as it is, and a body keeps its own name.
+    rename(&mut h, "White").unwrap();
+    assert_eq!(names(&h), ["White", "White (2)", "White (3)"]);
+}
+
 /// A command's menu opens Preferences › Keyboard Shortcuts on that command, waiting for the new key.
 #[test]
 fn a_commands_menu_changes_its_keyboard_shortcut() {
@@ -2527,6 +2553,62 @@ fn faces_of_a_body_moved_into_a_component_still_open_their_features() {
         act(&mut app, &Target::Viewport, "Edit Feature");
         assert_eq!(app.dialog.as_ref().unwrap().editing.unwrap().0, block, "{moved}");
     }
+}
+
+/// A body transfer says which bodies it moves and the components it moves them from and to, by
+/// name, and its menu leads to the component they came from and to the features that built them,
+/// which sit in that component's history (#26732).
+#[test]
+fn a_body_transfer_names_what_it_moves_and_leads_back_to_where_it_was_built() {
+    use solidcraft_engine::Sel;
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let housing = app.run("component.create", json!({"name": "Housing"})).unwrap()["component"].as_u64().unwrap();
+    app.run("sketch.create", json!({"plane": "XY", "name": "Cap Sketch"})).unwrap();
+    app.run("sketch.circle.center", json!({"center": [0, 0], "diameter": 20})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    app.run("solid.extrude", json!({"sketch": "Cap Sketch", "distance": 3, "name": "Cap Disc"})).unwrap();
+    let cap = body(&app);
+    app.run("solid.fillet", json!({"edges": [[10, 0, 3]], "radius": 0.5, "name": "Cap Round"})).unwrap();
+    app.run("component.activate", json!({"component": "root"})).unwrap();
+    let to = app.run("component.create", json!({"name": "Cap"})).unwrap()["component"].as_u64().unwrap();
+    app.run("component.activate", json!({"component": "root"})).unwrap();
+    app.run("component.move_bodies", json!({"bodies": [&cap], "component": to})).unwrap();
+    let id = |name: &str| app.session.doc.features.iter().find(|f| f.name == name).map(|f| f.id);
+    let (sketch, disc, round) = (id("Cap Sketch").unwrap(), id("Cap Disc").unwrap(), id("Cap Round").unwrap());
+    let transfer = app.session.doc.features.iter().rfind(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::BodyTransfer { .. })).unwrap();
+    let (transfer, kind) = (transfer.id, transfer.kind.clone());
+
+    // The tooltip line both Histories and the Browser row show.
+    let tip = crate::timeline::transfer_tip(&app.session.doc, &kind).unwrap();
+    assert_eq!(tip, format!("Moves {cap} from Housing to Cap"));
+    let shown = crate::timeline::feature_tooltip("BodyTransfer1", "BodyTransferFeature", None, false, None, Some(tip.clone()));
+    assert!(shown.tail.lines().any(|line| line == tip), "{:?}", shown.tail);
+    // Any other feature has none.
+    assert_eq!(crate::timeline::transfer_tip(&app.session.doc, &app.session.doc.feature(disc).unwrap().kind), None);
+
+    // The History's menu has both items too.
+    let history = crate::timeline::feature_items(&app, transfer);
+    assert_eq!(find(&history, "Find Source Component in Browser").params, Some(json!({"component": housing})));
+    assert_eq!(find(&history, "Find Body Features in Timeline").params, Some(json!({"transfer": transfer})));
+    // Find Source Component in Browser opens the rows down to Housing's placement.
+    let items = context_menu::items(&app, &Target::Feature { id: transfer });
+    assert_eq!(find(&items, "Find Source Component in Browser").params, Some(json!({"component": housing})));
+    act(&mut app, &Target::Feature { id: transfer }, "Find Source Component in Browser");
+    let path = app.session.doc.first_path(housing);
+    assert_eq!(app.tree.reveal_occurrence, Some(path.clone()));
+    assert_eq!(app.session.selection, vec![Sel::Occurrence { path }], "Housing's placement is selected");
+
+    // Find Body Features in Timeline selects the features that built the cap, not the transfer.
+    act(&mut app, &Target::Feature { id: transfer }, "Find Body Features in Timeline");
+    let mut selected = app.session.selection.clone();
+    selected.sort_by_key(|s| format!("{s:?}"));
+    let mut built = vec![Sel::Feature { id: disc }, Sel::Feature { id: round }];
+    built.sort_by_key(|s| format!("{s:?}"));
+    assert_eq!(selected, built, "the sketch {sketch} builds no body itself");
+
+    // A feature that is not a transfer has neither item.
+    let labels: Vec<String> = context_menu::items(&app, &Target::Feature { id: disc }).iter().map(|i| i.label.clone()).collect();
+    assert!(!labels.iter().any(|l| l == "Find Source Component in Browser" || l == "Find Body Features in Timeline"), "{labels:?}");
 }
 
 /// A face of an inserted design keeps its menu: Edit Feature and Find in Timeline act on the
@@ -3807,7 +3889,7 @@ fn opacity_of(app: &SolveApp, t: &Target) -> Item {
 }
 
 fn current(item: &Item) -> Vec<String> {
-    item.children.iter().filter(|i| i.shortcut == "current").map(|i| i.label.clone()).collect()
+    item.children.iter().filter(|i| i.checked == Some(true)).map(|i| i.label.clone()).collect()
 }
 
 #[test]

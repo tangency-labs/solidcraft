@@ -4400,3 +4400,45 @@ fn polyline_fraction_and_point_measure_by_length() {
     assert_eq!(polyline_point_at(&still, 0.5), None);
     assert_eq!(polyline_point_at(&line, f64::NAN), None);
 }
+
+#[test]
+fn offset_face_refusal_names_known_limits_and_smaller_distance_advice() {
+    use solidcore_ops::{Error, OffsetRefusal};
+    use solidcraft_smlib::Error as SmError;
+    let refusal = |why| SmError::Refused(Error::OffsetRefused { face: Some(2), why });
+    let cases = [
+        (OffsetRefusal::Collapses { distance: -5.0, radius: 4.0 }, "less than 4 mm"),
+        (OffsetRefusal::PastSide { largest: 2.5 }, "below 2.5 mm"),
+        (OffsetRefusal::FaceCloses { largest: 1.25 }, "below 1.25 mm"),
+        (OffsetRefusal::FacesApart, "a smaller distance may work"),
+        (OffsetRefusal::EdgeVanishes, "a smaller distance may work"),
+    ];
+    for (why, expected) in cases {
+        let error = crate::offset_backend::refused("offset faces", None, refusal(why));
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+    let diagnostic = |why| SmError::RefusedWithDiagnostic { refusal: Error::OffsetRefused { face: Some(2), why }, diagnostic: "offset::test".into() };
+    for (why, expected) in [
+        (OffsetRefusal::Collapses { distance: -5.0, radius: 4.0 }, "less than 4 mm"),
+        (OffsetRefusal::PastSide { largest: 2.5 }, "below 2.5 mm"),
+        (OffsetRefusal::FaceCloses { largest: 1.25 }, "below 1.25 mm"),
+        (OffsetRefusal::FacesApart, "a smaller distance may work"),
+        (OffsetRefusal::EdgeVanishes, "a smaller distance may work"),
+    ] {
+        let error = crate::offset_backend::refused("offset faces", None, diagnostic(why.clone()));
+        assert!(error.to_string().contains(expected), "{error}");
+        let shell = crate::offset_backend::refused("shell", Some(2.0), diagnostic(why));
+        assert!(!shell.to_string().contains(expected), "{shell}");
+    }
+    let unresolved =
+        crate::offset_backend::refused("offset faces", None, refusal(OffsetRefusal::DistanceUnresolved { distance: 1e-10, resolution: 1e-6 }));
+    assert!(!unresolved.to_string().contains("smaller distance"), "{unresolved}");
+    assert!(unresolved.to_string().contains("below the body's resolution"), "{unresolved}");
+    // Only local face moves receive the new guidance; shell and draft retain their wording.
+    let shell = crate::offset_backend::refused("shell", Some(2.0), refusal(OffsetRefusal::FacesApart));
+    assert!(!shell.to_string().contains("a smaller distance may work"), "{shell}");
+    let draft = crate::offset_backend::refused("draft", None, refusal(OffsetRefusal::DraftConeCloses));
+    assert!(draft.to_string().contains("a drafted cone would close within the face"), "{draft}");
+    let no_room = crate::offset_backend::refused("offset faces", None, SmError::NoRoom);
+    assert!(no_room.to_string().contains("the face moves in too far"), "{no_room}");
+}

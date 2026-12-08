@@ -70,6 +70,7 @@ fn arenas_of(model: &cadmpeg_ir::document::Model) -> Result<Arenas, String> {
         placements: HashMap::new(),
         pattern_axes: HashMap::new(),
         edge_points: HashMap::new(),
+        faces: model.faces.len(),
     })
 }
 

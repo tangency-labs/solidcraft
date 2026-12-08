@@ -2627,6 +2627,79 @@ mod tests {
         assert_eq!(kind(&s, "T"), (false, true), "a redefine keeps what the design built");
     }
 
+    /// #2693: thickening a closed hexagonal torus sheet (`surface.sweep` of a closed hexagon round
+    /// a circle) produces a hollow two-shell solid with exact Pappus volume, both one-sided and
+    /// symmetric; an inward thickness past the hexagon's inradius is refused clearly.
+    #[test]
+    fn surface_thicken_closed_hexagonal_torus_builds_hollow_solid() {
+        use std::f64::consts::PI;
+        let r0 = 5.0 * 3.0_f64.sqrt();
+        let build_hex_torus = |s: &mut Session| {
+            run(s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+            run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": 40}));
+            run(s, "sketch.finish", json!({}));
+            run(s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Hex"}));
+            run(s, "sketch.line", json!({"points": [[50, 0], [45, r0], [35, r0], [30, 0], [35, -r0], [45, -r0]], "closed": true}));
+            run(s, "sketch.finish", json!({}));
+            run(s, "surface.sweep", json!({"sketch": "Hex", "curves": ["l1", "l2", "l3", "l4", "l5", "l6"], "path_sketch": "Path", "path": ["c1"]}));
+        };
+        let hex_vol = |r: f64| 160.0 * 3.0_f64.sqrt() * PI * r * r;
+        let v_out = hex_vol(r0 + 2.0) - hex_vol(r0);
+        let v_in = hex_vol(r0) - hex_vol(r0 - 2.0);
+        let v_sym = hex_vol(r0 + 1.0) - hex_vol(r0 - 1.0);
+
+        let mut s = Session::default();
+        build_hex_torus(&mut s);
+        assert!(s.world_state().unwrap().body("Body1").unwrap().is_closed_sheet());
+        run(&mut s, "surface.thicken", json!({"bodies": ["Body1"], "thickness": "2 mm", "symmetric": false, "operation": "new_body"}));
+        let st = s.world_state().unwrap();
+        let solid = st.body("Body2").unwrap();
+        assert!(solid.is_closed() && !solid.is_surface());
+        assert_eq!(solid.body.shell_count(), 2);
+        assert_eq!(solid.body.face_count(), 12);
+        assert!(solid.body.validity().is_empty());
+        let got_pos = solidcraft_kernel::measure(&solid.body).unwrap().volume;
+        let outward = (got_pos - v_out).abs() < (got_pos - v_in).abs();
+        let want_pos = if outward { v_out } else { v_in };
+        assert!((got_pos - want_pos).abs() < want_pos * 1e-7, "{got_pos} vs {want_pos}");
+
+        // Symmetric thicken: exact volume 9600*pi mm^3.
+        let mut s_sym = Session::default();
+        build_hex_torus(&mut s_sym);
+        run(&mut s_sym, "surface.thicken", json!({"bodies": ["Body1"], "thickness": "2 mm", "symmetric": true, "operation": "new_body"}));
+        let st_sym = s_sym.world_state().unwrap();
+        let solid_sym = st_sym.body("Body2").unwrap();
+        assert!(solid_sym.is_closed() && solid_sym.body.shell_count() == 2 && solid_sym.body.face_count() == 12);
+        let got_sym = solidcraft_kernel::measure(&solid_sym.body).unwrap().volume;
+        assert!((got_sym - v_sym).abs() < v_sym * 1e-7, "{got_sym} vs {v_sym}");
+
+        // Too thick inward (> r0 ≈ 8.660 mm) is refused clearly.
+        let mut s_bad = Session::default();
+        build_hex_torus(&mut s_bad);
+        let bad_t = if outward { "-9 mm" } else { "9 mm" };
+        let err = s_bad
+            .execute("surface.thicken", &json!({"bodies": ["Body1"], "thickness": bad_t, "symmetric": false, "operation": "new_body"}))
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("invalid argument"), "expected clear refusal, got: {err}");
+
+        // An ordinary closed solid (not a surface body) is refused by name.
+        let mut s_solid = Session::default();
+        run(&mut s_solid, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Solid"}));
+        assert!(!s_solid.world_state().unwrap().body("Solid").unwrap().is_surface());
+        for sym in [false, true] {
+            let err = s_solid
+                .execute(
+                    "surface.thicken",
+                    &json!({"bodies": ["Solid"], "thickness": "2 mm", "symmetric": sym, "operation": "new_body", "body_name": "Rind"}),
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("is a solid, not a surface body"), "sym={sym}: {err}");
+            assert!(s_solid.world_state().unwrap().body("Rind").is_none());
+        }
+    }
+
     /// Surface Sweep: a line along y carried up a path in the XZ plane, straight then round a
     /// quarter turn (every point of it 5 from the arc's axis: 10 × (5 + 5π/2)), or round a
     /// corner (10 × both legs); a rectangle's walls up the straight leg; undo, redo, reopening.

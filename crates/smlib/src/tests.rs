@@ -175,17 +175,25 @@ const ANSWERING: &[&str] = &[
     "blend",
     "blend_dropping",
     "blend_dropping_turns",
+    "blend_dropping_turns_edges",
+    "blend_dropping_edges",
     "blend_setback",
+    "blend_setback_edges",
     "blend_setback_open",
+    "blend_setback_open_edges",
     "fillet_variable",
+    "fillet_variable_edge",
     "fillet_variable_chain",
+    "fillet_variable_chain_edges",
     "chamfer_sides",
+    "chamfer_sides_edges",
     "fillet_two_distances",
     "shell",
     "shell_faces",
     "offset_faces",
     "transform_face",
     "thicken",
+    "thicken_closed",
     "offset_solid",
     "merge_faces",
     "merge_faces_keeping_edges",
@@ -333,13 +341,24 @@ fn every_entry_point_answers() {
         "blend_dropping_turns",
         a.blend_dropping_turns(Blend::Round, Turn::Mitre, &[crate::EdgeTurn { turn: Turn::Auto, group: 0 }], &edge, &[1.0], 0.1),
     );
+    says(
+        "blend_dropping_turns_edges",
+        a.blend_dropping_turns_edges(Blend::Round, Turn::Mitre, &[crate::EdgeTurn { turn: Turn::Auto, group: 0 }], &[0], &[1.0]),
+    );
+    says("blend_dropping_edges", a.blend_dropping_edges(Blend::Round, Turn::Mitre, &[0], &[1.0]));
+    assert!(a.blend_dropping_edges(Blend::Round, Turn::Mitre, &[usize::MAX], &[1.0]).is_err());
     let corner = [p(10.0, 10.0, 10.0)];
     let three = [p(5.0, 10.0, 10.0), p(10.0, 5.0, 10.0), p(10.0, 10.0, 5.0)];
     says("blend_setback", a.blend_setback(Blend::Round, &three, &[1.0; 3], &corner, &[2.0], 0.1));
+    says("blend_setback_edges", a.blend_setback_edges(Blend::Round, &[0, 1, 2], &[1.0; 3], &corner, &[2.0], 0.1));
     says("blend_setback_open", a.blend_setback_open(Blend::Round, &three, &[1.0; 3], &corner, &[2.0], 0.1));
+    says("blend_setback_open_edges", a.blend_setback_open_edges(Blend::Round, &[0, 1, 2], &[1.0; 3], &corner, &[2.0], 0.1));
     says("fillet_variable", a.fillet_variable(edge[0], 0.1, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
+    says("fillet_variable_edge", a.fillet_variable_edge(0, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
     says("fillet_variable_chain", a.fillet_variable_chain(&edge, 0.1, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
+    says("fillet_variable_chain_edges", a.fillet_variable_chain_edges(&[0], p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
     says("chamfer_sides", a.chamfer_sides(&edge, 0.1, 1.0, ChamferSecond::Distance(2.0), p(0.0, 0.0, 1.0)));
+    says("chamfer_sides_edges", a.chamfer_sides_edges(&[0], 1.0, ChamferSecond::Distance(2.0), p(0.0, 0.0, 1.0)));
     says("fillet_two_distances", a.fillet_two_distances(&edge, 0.1, [1.0, 2.0], false));
     says("shell", a.shell(&top, 0.1, 1.0));
     says("shell_faces", a.shell_faces(&[0], 1.0));

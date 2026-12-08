@@ -30,6 +30,16 @@ pub(crate) fn reveal(app: &mut SolveApp, id: u64, body: &str) {
     if matches!(feature.kind, FeatureKind::Sketch { .. }) {
         return; // Sketches are listed in Sketches, not Features.
     }
+    // With "Hide the Features folder" on there is no row to reach here: Find goes to the History
+    // panel instead. (With the History in the Browser, Find uses `reveal_in_history`.)
+    if app.preferences.browser_hide_features_folder && !app.preferences.history_in_browser {
+        app.tree.reveal_feature = None;
+        app.ui.show_timeline = true;
+        crate::timeline_left::reveal_feature(app, id);
+        super::request_timeline_reveal(app, id);
+        reveal_shared_panel(app, "history");
+        return;
+    }
     let component = feature.component;
     let Some(source) = crate::open_meshing::session_world(&app.session).body(body).map(|selected| selected.definition_name().to_string()) else {
         return;
@@ -96,6 +106,11 @@ pub(super) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>, component: u64, path
     // Compact history: every feature of the component, sketches too, in history order with the
     // marker, in place of the timeline.
     let compact = app.preferences.history_in_browser;
+    // "Hide the Features folder": the History panel lists the features. A search returned above, so
+    // it still shows them.
+    if !compact && app.preferences.browser_hide_features_folder {
+        return;
+    }
     let shown = shown_features(app, compact);
     let has_features = match current_model(app) {
         Some(model) if compact => !model.history_features(&app.session, component).is_empty(),
@@ -724,6 +739,7 @@ fn feature_row(
     let (component, path) = (here.component, here.path);
     let (id, label, icon) = (feature.id, feature.name.clone(), crate::timeline::icon_of(&feature.kind));
     let is_sketch = matches!(feature.kind, FeatureKind::Sketch { .. });
+    let transfer_tip = crate::timeline::transfer_tip(&app.session.doc, &feature.kind);
     let is_construction = feature.kind.is_construction();
     let sketch = crate::timeline::TimelineKind::of(&feature.kind).profile_sketch();
     // Behind the history marker or suppressed: not built, drawn faint as in the timeline.
@@ -763,8 +779,9 @@ fn feature_row(
     let sketch_state = (is_sketch && app.preferences.sketch_state_icons)
         .then(|| app.session.model.state().sketch(id).map(crate::sketch_state::SketchState::of))
         .flatten();
-    let state_tip = sketch_state.map(crate::sketch_state::SketchState::text);
-    let ink = sketch_state.and_then(|state| state.ink(&Tokens::get()));
+    // A body transfer says what it moves and from where to where (#26732).
+    let state_tip = sketch_state.map(crate::sketch_state::SketchState::text).or(transfer_tip);
+    let ink = is_sketch.then(|| crate::sketch_state::icon_ink(app, id, sketch_state, &Tokens::get())).flatten();
     // A cut feature has a dashed outline until Paste moves it.
     let cut = app.cut.features.contains(&id);
     let r = node_row(
@@ -1775,9 +1792,8 @@ mod tests {
     }
 
     /// While the Browser's rows start closed (Preferences › Layout, #8768), Find in Browser
-    /// opens the rows down to the body it finds and no others, and lights them from the path it
-    /// found, without walking the placements again. The next find closes the rows the last one
-    /// opened, but not rows opened or closed by hand since.
+    /// opens the rows down to the body it finds and no others, and lights them. The next find
+    /// closes the rows the last one opened, but not rows opened or closed by hand since.
     #[test]
     fn browser_find_opens_only_the_found_bodys_rows_and_the_next_find_closes_them() {
         let mut h = Harness::new();
@@ -1813,7 +1829,6 @@ mod tests {
         );
         h.app.viewport.hover = None;
         assert_eq!(Lit::of(&mut h.app).paths, std::slice::from_ref(&second), "the rows above the found body are marked");
-        assert!(!h.app.tree.model.as_ref().unwrap().body_paths_walked(), "from the path found once");
 
         // By hand: the first Assembly opens, and Part in the second is closed and opened again.
         crate::test_support::click(&mut h, &format!("fold:occurrence:{assembly}"));
@@ -1961,6 +1976,40 @@ mod tests {
             let edit = items.into_iter().find(|item| item.id == "ui.editSketch").unwrap_or_else(|| panic!("{menu}: no Edit Profile Sketch"));
             assert_eq!((edit.label.as_str(), edit.tip.as_deref(), edit.enabled), ("Edit Profile Sketch", Some(named), true), "{menu}");
         }
+    }
+
+    /// #20405: a sketch's menu lists the features built from it, read from their inputs; picking one
+    /// selects it. A sketch nothing is built from has the entry off, saying so.
+    #[test]
+    fn a_sketch_menu_lists_the_features_that_use_it() {
+        let mut h = Harness::new();
+        let sketch = h.app.run("sketch.create", json!({"plane":"XY","name":"Lid outline"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,15]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let plate = h.app.run("solid.extrude", json!({"sketch": sketch, "distance":10,"body_name":"Plate"})).unwrap()["feature"].as_u64().unwrap();
+        let spare = h.app.run("sketch.create", json!({"plane":"XZ","name":"Spare"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.circle.center", json!({"center":[40,5],"radius":3})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let lid = h.app.run("solid.extrude", json!({"sketch": sketch, "distance":2,"body_name":"Lid"})).unwrap()["feature"].as_u64().unwrap();
+        assert_eq!(crate::timeline::sketch_users(&h.app, sketch), vec![plate, lid]);
+
+        let used_by = |app: &SolveApp, id: u64| {
+            crate::context_menu::items(app, &Target::Sketch { id })
+                .into_iter()
+                .find(|item| item.id == "ui.sketchUsedBy")
+                .expect("Used by in the sketch menu")
+        };
+        let item = used_by(&h.app, sketch);
+        assert!(item.enabled);
+        let names: Vec<String> = [plate, lid].iter().map(|id| crate::i18n::tr_name(&h.app.session.doc.feature(*id).unwrap().name)).collect();
+        assert_eq!(item.children.iter().map(|child| child.label.clone()).collect::<Vec<_>>(), names);
+
+        let none = used_by(&h.app, spare);
+        assert!(!none.enabled && none.children.is_empty());
+        assert_eq!(none.tip.as_deref(), Some(h.app.tr_by_id("browser.sketch_used_by_none")));
+
+        crate::context_menu::run_item(&mut h.app, &item.children[1], egui::pos2(0.0, 0.0));
+        assert_eq!(h.app.session.selection, vec![Sel::Feature { id: lid }], "picking a user selects it");
     }
 
     /// A feature's browser row has the timeline's actions: its sketch button and menu edit the

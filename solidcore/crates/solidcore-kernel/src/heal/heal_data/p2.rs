@@ -120,9 +120,10 @@ use crate::math::{BIG_DOUBLE, EFF_ZERO, UNDEF_DOUBLE};
 use crate::topology::brep::validation::{vertex_ball_reaches, GROWTH_PAST_RATIO};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p2 as face_p2;
+use crate::topology::trimming_tools::edge_uv_extremes;
 use crate::topology::{
-    edge, vertex, vertexuse, Brep, EdgeId, EdgeuseId, FaceId, LoopId, RegionId, ShellId, VertexId,
-    VertexuseId,
+    edge, loopuse, vertex, vertexuse, Brep, EdgeId, EdgeuseId, FaceId, LoopId, RegionId, ShellId,
+    VertexId, VertexuseId,
 };
 use crate::EntityRef;
 
@@ -244,6 +245,10 @@ pub struct EdgeProps {
     pub max_gap_3d_edge_edge: Option<EdgeuseId>,
     /// `m_pMaxGap3d_EdgeFace`: the edge use whose edge/face gap is the largest.
     pub max_gap_3d_edge_face: Option<EdgeuseId>,
+    /// Not upstream: the largest loop gap at either end of one of the edge's uses as the loop
+    /// test measures it, on the face's images of the UV trims that meet there
+    /// ([`trim_loop_gap`]); `0` where no use has a trim on both sides of an end.
+    pub max_trim_loop_gap: f64,
     /// `m_bBadSmallZoneTol3d`.
     pub bad_small_zone_tol_3d: Tri,
     /// `m_bBadLargeZoneTol3d`.
@@ -281,6 +286,77 @@ fn ve_gap_length(b: &Brep, vu: VertexuseId) -> Result<f64> {
     Ok(b.vertexuse(vu)?.vertex_edge_gap.gap_3d)
 }
 
+/// Not upstream: the loop gap at the end of edge use `eu` as the loop test (`check_loop`,
+/// `SmTrimmingTools` test 0) measures it: the distance between the face surface's points at
+/// `eu`'s UV end and its CCW neighbour's UV start, both read as the test reads them
+/// ([`edge_uv_extremes`]), on the loop use the test walks. Two evaluations of the surface, no
+/// sampling: the gap is the test's own value. `0` where either use has no UV trim (the vertex
+/// use's UV point stands in for a missing trim in the test, and the 3D curves' gap measures that
+/// corner), where a trim's end lies farther from the corner's vertex than its edge's and the
+/// vertex's tolerances (validity-and-tolerances.md §9, invariant 6), on the mate loop use, or
+/// where the use has no neighbour, vertex, face or surface.
+///
+/// # Errors
+///
+/// Those of [`edge_uv_extremes`] and of the surface's evaluation.
+fn trim_loop_gap(k: &Kernel, b: &mut Brep, eu: EdgeuseId) -> Result<f64> {
+    // the test walks each loop's primary loop use (`loop_edgeuses`); the mate loop use runs the
+    // other way round its face, so its CCW neighbour is not the test's (the primary's uses of
+    // the same edges carry its corners)
+    let Some(lu) = eu1::loopuse(b, eu)? else {
+        return Ok(0.0);
+    };
+    let Some(l) = loopuse::loop_(b, lu)? else {
+        return Ok(0.0);
+    };
+    if loopuse::loop_loopuse(b, l)? != Some(lu) {
+        return Ok(0.0);
+    }
+    let Some(next) = eu1::ccw_edgeuse(b, eu)? else {
+        return Ok(0.0);
+    };
+    if eu1::uv_trim_curve(b, eu)?.0.is_none() || eu1::uv_trim_curve(b, next)?.0.is_none() {
+        return Ok(0.0);
+    }
+    let Some(f) = eu1::face(b, eu)? else {
+        return Ok(0.0);
+    };
+    let Some(v) = eu1::vertexuse(b, next)?
+        .map(|vu| vertexuse::vertex(b, vu))
+        .transpose()?
+        .flatten()
+    else {
+        return Ok(0.0);
+    };
+    let tolerance = |u: EdgeuseId| -> Result<f64> {
+        Ok(match eu1::edge(b, u)? {
+            Some(e) => edge::tolerance(b, e)?,
+            None => 0.0,
+        })
+    };
+    let (eu_tol, next_tol) = (tolerance(eu)?, tolerance(next)?);
+    let (corner, vertex_tol) = (b.vertex(v)?.point, b.vertex(v)?.tolerance);
+    let end = edge_uv_extremes(k, b, eu)?.end;
+    let start = edge_uv_extremes(k, b, next)?.start;
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(0.0);
+    };
+    let (at_end, at_start) = (
+        surface.evaluate_point(k, end)?,
+        surface.evaluate_point(k, start)?,
+    );
+    // invariant 6's proviso: both trims meet the corner's vertex within their own edge's and the
+    // vertex's tolerances. A trim that does not (one that runs against its edge, or ends at
+    // another vertex) is not a gap at this corner: the read's end check refuses it, and the
+    // heal makes it again.
+    if at_end.distance(corner) > eu_tol + vertex_tol
+        || at_start.distance(corner) > next_tol + vertex_tol
+    {
+        return Ok(0.0);
+    }
+    Ok(at_end.distance(at_start))
+}
+
 /// The length of the cached vertex/face gap of `vu`.
 fn vf_gap_length(b: &Brep, vu: VertexuseId) -> Result<f64> {
     Ok(b.vertexuse(vu)?.vertex_face_gap.gap_3d)
@@ -302,6 +378,7 @@ impl EdgeProps {
             natural_interval: Extent1d::new(),
             max_gap_3d_edge_edge: None,
             max_gap_3d_edge_face: None,
+            max_trim_loop_gap: 0.0,
             bad_small_zone_tol_3d: Tri::Unsure,
             bad_large_zone_tol_3d: Tri::Unsure,
             warn_large_gap_3d: Tri::Unsure,
@@ -348,6 +425,7 @@ impl EdgeProps {
         // SetProps()
         self.max_gap_3d_edge_edge = None;
         self.max_gap_3d_edge_face = None;
+        self.max_trim_loop_gap = 0.0;
         self.bad_small_zone_tol_3d = Tri::Unsure;
         self.bad_large_zone_tol_3d = Tri::Unsure;
         self.warn_large_gap_3d = Tri::Unsure;
@@ -423,6 +501,25 @@ impl EdgeProps {
             .map_or(Ok(0.0), |eu| ee_gap_length(b, eu))
     }
 
+    /// Not upstream: the loop gap an edge's tolerance must cover, the larger of
+    /// [`EdgeProps::max_edge_edge_gap_length`] (the edges' 3D curves) and
+    /// [`EdgeProps::max_trim_loop_gap`] (the trims' images, where the loop test measures a
+    /// corner). Upstream computes the tolerance from the 3D curves' gap alone: a trim that ends
+    /// short of its edge's end inside the edge's tolerance leaves a gap that the 3D curves do not
+    /// have, a tolerance re-measured from them shrinks below it, and the check refuses the corner
+    /// (validity-and-tolerances.md §5.2: `g_ee` is the gap between an edge use's end and its loop
+    /// neighbour's start). Only the tolerance computations take it; the recorded gap stays the
+    /// 3D curves'.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::NotFound`] for a dangling edge use.
+    pub fn tolerance_loop_gap_length(&self, b: &Brep) -> Result<f64> {
+        Ok(self
+            .max_edge_edge_gap_length(b)?
+            .max(self.max_trim_loop_gap))
+    }
+
     /// The current length of the largest edge/face gap (`0` without one).
     ///
     /// # Errors
@@ -473,6 +570,16 @@ impl EdgeProps {
             let edge_ccw_edge_gap = eu1::edge_ccw_edge_gap(k, b, eu, false)?;
             let edge_face_gap = eu1::max_edge_face_gap(k, b, eu, false)?;
 
+            // Not upstream: the loop gaps at both of the use's ends as the loop test measures
+            // them, on the trims (`tolerance_loop_gap_length`): a gap is held to the two edges'
+            // tolerances summed, so each edge at a corner covers it
+            let previous = match eu1::cw_edgeuse(b, eu)? {
+                Some(cw) => trim_loop_gap(k, b, cw)?,
+                None => 0.0,
+            };
+            let trims = trim_loop_gap(k, b, eu)?.max(previous);
+            self.max_trim_loop_gap = self.max_trim_loop_gap.max(trims);
+
             // save Max EdgeEndPt/CCWEdgeStartPt Gap
             if let Some(g) = edge_ccw_edge_gap {
                 let len = g.gap_3d;
@@ -511,9 +618,10 @@ impl EdgeProps {
         let edge_edge_max_gap_length_3d = self.max_edge_edge_gap_length(b)?;
         let edge_face_max_gap_length_3d = self.max_edge_face_gap_length(b)?;
         // Don't send MaxFaceZoneTol, as those Tols haven't been set yet.
+        // (not upstream: the tolerance covers the trims' loop gap too)
         let calc_zone_tol_3d = brep_size_calc_gap_zone_tol_3d(
             k,
-            edge_edge_max_gap_length_3d,
+            self.tolerance_loop_gap_length(b)?,
             edge_face_max_gap_length_3d,
             b,
             None,
@@ -2019,13 +2127,14 @@ fn gap_histogram() -> Vec<u64> {
     vec![0; GAPSIZE_BUCKET_CNT]
 }
 
-/// Drops an upstream status the caller ignores; [`SolidError::Unported`],
+/// Drops a failed routine ([`SolidError::is_failed_routine`]) or an NLib failure, which the
+/// caller ignores; every other error propagates, among them [`SolidError::Unported`],
 /// [`SolidError::InvalidInput`] (null pointers upstream dereferences) and
-/// [`SolidError::NotFound`] propagate.
+/// [`SolidError::NotFound`].
 fn ignore_status(r: Result<()>) -> Result<()> {
     match r {
         Ok(()) => Ok(()),
-        Err(e) if e.upstream_status().is_some() || e.is_nurbs_failure() => Ok(()),
+        Err(e) if e.is_failed_routine() || e.is_nurbs_failure() => Ok(()),
         Err(e) => Err(e),
     }
 }
@@ -3162,7 +3271,7 @@ impl<O: LoopObject> HealData<O> {
                 k,
                 b,
                 bad_tol_edge,
-                p.max_edge_edge_gap_length(b)?,
+                p.tolerance_loop_gap_length(b)?,
                 p.max_edge_face_gap_length(b)?,
                 max_face_tol,
                 b.tolerance(),
@@ -3364,7 +3473,7 @@ impl<O: LoopObject> HealData<O> {
                 };
                 max_face_tol = max_face_tol.max(t);
             }
-            let edge_edge = p.max_edge_edge_gap_length(b)?;
+            let edge_edge = p.tolerance_loop_gap_length(b)?;
             let edge_face = p.max_edge_face_gap_length(b)?;
             remeasured.push((e, edge_edge, edge_face, kept));
             if kept {

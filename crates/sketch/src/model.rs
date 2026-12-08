@@ -869,6 +869,13 @@ pub struct SketchView {
     /// 3D sketch: drawing may leave the sketch plane.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub three_d: bool,
+    /// The sketch's own colour, as red, green and blue (#18115). While the sketch is not being
+    /// edited, its finished curves take it in the view and its icon is drawn in it; projected,
+    /// lost, construction, centreline and locked curves keep their theme colours. None: the
+    /// theme's colours. Only display reads it: evaluation leaves it out of the sketch's
+    /// fingerprint, so a new colour rebuilds nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<[u8; 3]>,
 }
 
 /// Where a sketch's 2D geometry lies for its 3D curves ([`Sketch::frame`]): derived from the
@@ -2258,8 +2265,9 @@ impl Sketch {
 
     /// Exact boundary segments of a free-form curve: ellipses as four conics, conics, fit
     /// splines and control splines up to `MAX_BEZIER_DEGREE` as Béziers (one a knot span for a
-    /// spline with its own knots, conics for a rational quadratic one). None for other curves
-    /// (and for higher-degree or other rational splines, which stay polylines).
+    /// spline with its own knots, conics for a rational one whose spans are conics, raised in
+    /// degree or not). None for other curves (and for higher-degree or other rational splines,
+    /// which stay polylines).
     pub fn exact_segs(&self, ci: usize) -> Option<Vec<Seg2>> {
         let cu = self.curves.get(ci)?;
         let pt = |i: &usize| self.point(*i);

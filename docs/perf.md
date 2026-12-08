@@ -1784,3 +1784,67 @@ hidden ones included. For the same reason a view without hidden lines reports fe
 `covered_pieces`: a hidden piece under a visible one no longer counts.
 
 Apple M2 Max, `profiling` builds, display on.
+
+## A design change meshes and indexes only the bodies it changed (2026-12-04)
+
+On the Drawing sheet, a change to the design redrew the sheet's four views in about as long as
+drawing them the first time: 1.6 s against 1.7 s on a design of 104 bodies, whether the change
+touched two bodies or twenty. The first view after the change did most of it: it meshed every
+shown body again for the mesh projection, and welded each mesh and built its triangle tree again,
+though the change left all but a few bodies as they were. The sheet let go of the meshes after
+every redraw and on every change to the design.
+
+Now the sheet keeps each body's mesh, found again only for the very same body (the same record,
+split lines and mesh, showing the same placement) at the same tolerance, and what it made of each
+mesh for finding lines, found again for a mesh with the same contents at the same merge tolerance.
+Each is kept within 256 MiB.
+
+Changing a parameter and back, on the design of 104 bodies with spline skins, its four standard
+views on a sheet (3 rounds of 4 changes each, the builds alternating; main 340cd0f562; Apple M2
+Max, `profiling` builds, display on):
+
+| | Main | With the change |
+|---|---:|---:|
+| the sheet redrawn after a change | 1.57 to 1.68 s | 1.36 to 1.48 s |
+| of which the first view prepares | 555 to 635 ms | 375 to 424 ms |
+| heap held once drawn | 405 MB | 525 MB |
+
+The sheets the two builds export are the same. What is left of a change's redraw is the exact
+bodies prepared again (their estimate is 667 MB, over the 256 MiB the sheet keeps) and each view's
+hidden lines found again, as every view holds a body that changed.
+
+On an assembly of 2,244 bodies, its front, top and iso views take 9.6, 6.8 and 7.2 s with the
+change against 11.8, 8.5 and 7.5 s on main (one run each), and the heap held after them is the
+same (5.70 and 5.75 GB).
+
+## A sheet keeps at most 512 MiB between drawings (2026-12-05)
+
+A drawing sheet keeps what it made between drawings: prepared bodies, the bodies' meshes, the
+index over the meshes and the scenes `hlr` drew. It keeps one store of these for the design's views
+and one for each section view. Each kind in each store had its own cap, so a sheet with sections
+held several caps' worth at once. On the design of 104 bodies above, with its four standard views,
+two full sections and a detail view, the stores held about 806 MB once drawn:
+
+| Store | Prepared bodies | Meshes | Index | Scenes |
+|---|---:|---:|---:|---:|
+| the design's | 80 MB | 151 MB | 203 MB | 3 MB |
+| one section's | 37 MB | 30 MB | 117 MB | 0 MB |
+| the other's | 52 MB | 27 MB | 105 MB | 1 MB |
+
+Now, once no view waits, the sheet lets go of what it keeps beyond 512 MiB in all
+(`SHEET_KEPT_BYTES`). It goes by kind, the quickest to make again for its bytes first: the index,
+then the meshes, the prepared bodies and the scenes. Within each kind, the section drawn longest ago
+goes first and the design's own store last.
+
+On that sheet (3 rounds, the builds alternating; main 4222519f4c; Apple M2 Max, `profiling` builds,
+display on):
+
+| | Main | With the change |
+|---|---:|---:|
+| heap held once drawn (`heap -s`) | 1,374 to 1,376 MB | 1,060 to 1,061 MB |
+| four views drawn | 1.55 to 1.65 s | 1.56 to 1.60 s |
+| a parameter changed, four views | 2.59 to 2.70 s | 2.63 to 3.07 s |
+| a parameter changed, seven views | 6.06 to 6.49 s | 6.11 to 6.86 s |
+
+A change with seven views costs up to about 0.4 s more, as part of the index is made again. The
+sheets the two builds export are the same.

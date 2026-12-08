@@ -14,6 +14,8 @@
 //! | [`inside_corner_slit`] | `sheet_surface_features::slit_inside_corners`     |
 //! | [`stretch_through`]    | `sheet_surface_features::slit_edge`               |
 //! | [`opening_corner_slit`] | `sheet_surface_convert::cut_opening_corners`     |
+//! | [`opening_corner_apart`] | `sheet_surface_convert::cut_opening_corners`    |
+//! | [`wall_to_corner`]     | `sheet_surface_convert::cut_opening_corners`      |
 //! | [`slit_side_across`]   | `sheet_surface_convert::cut_opening_corners`      |
 //! | [`wall_beyond_slit`]   | `sheet_surface_convert::cut_opening_corners`      |
 //!
@@ -138,6 +140,94 @@ pub fn opening_corner_slit(
     let depth = a.1.setback(t).max(b.1.setback(t)) + t;
     let slit = inside_corner_slit(outer, holes, corner, far_a, far_b, gap, spread, depth)?;
     Some((corner, slit, end_a, end_b))
+}
+
+/// A corner of a panel's opening where two walls standing round it stand apart (#11903), as
+/// [`opening_corner_apart`] finds it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ApartCorner {
+    /// The point where the walls' lines on the panel cross.
+    pub corner: Vec2,
+    /// The slit that parts the walls there, [`opening_corner_slit`]'s at the corner.
+    pub slit: [Vec2; 4],
+    /// For each line, whether the corner lies past its end (else before its origin).
+    pub at_end: (bool, bool),
+    /// How far short of the corner each line stops.
+    pub short: (f64, f64),
+    /// The square of the panel between the walls' ends, past both lines, that goes with the slit:
+    /// its corners in turn, from the corner.
+    pub square: [Vec2; 4],
+}
+
+/// Where two walls standing round a panel's opening stand apart at one of its corners (#11903).
+/// The walls bend from the panel along the lines `a` and `b` on it, as for
+/// [`opening_corner_slit`], and each stops short of the point where the lines cross by more than
+/// `near` and no more than the sheet's thickness `t` (and `near`): each wall ends on the other's
+/// inner face, and the panel's material fills the square between their ends, past both lines.
+/// Laid flat in the opening, the walls would both take the opening's corner, as walls that meet
+/// there would: that point is the corner, the square goes, and the slit is the one walls meeting
+/// there are parted by. `None` where the lines are parallel, cross on either one, stop further
+/// short, or the panel's material does not fill the square.
+#[must_use]
+pub fn opening_corner_apart(
+    outer: &Loop2,
+    holes: &[Loop2],
+    a: (&Anchor, &Bend),
+    b: (&Anchor, &Bend),
+    t: f64,
+    k: f64,
+    gap: f64,
+    near: f64,
+) -> Option<ApartCorner> {
+    let ((an_a, bend_a), (an_b, bend_b)) = (a, b);
+    let den = an_a.dir.cross(an_b.dir);
+    if den.abs() <= IN_LINE {
+        return None;
+    }
+    let from = an_b.origin - an_a.origin;
+    // How far along each line the other crosses it.
+    let (s, u) = (from.cross(an_b.dir) / den, from.cross(an_a.dir) / den);
+    let corner = an_a.origin + an_a.dir * s;
+    // Each line's end next to the corner, its other end, whether the corner lies past its end, and
+    // how far short of the corner it stops.
+    let ends = |(an, bend): (&Anchor, &Bend), at: f64| {
+        let far = an.origin + an.dir * bend.length;
+        if at < 0.0 { (an.origin, far, false, -at) } else { (far, an.origin, true, at - bend.length) }
+    };
+    let (next_a, far_a, end_a, short_a) = ends(a, s);
+    let (next_b, far_b, end_b, short_b) = ends(b, u);
+    if ![short_a, short_b].iter().all(|short| *short > near && *short <= t + near) {
+        return None;
+    }
+    let square = [corner, next_a, next_a + (next_b - corner), next_b];
+    let middle = corner.lerp(square[2], 0.5);
+    let held = loop_holds(outer, middle)? && !holes.iter().map(|h| loop_holds(h, middle)).collect::<Option<Vec<bool>>>()?.contains(&true);
+    if !held {
+        return None;
+    }
+    // The slit, as the panel leaves the corner once the square has gone.
+    let mut without = holes.to_vec();
+    without.push(Loop2::polygon(&square).ccw());
+    let spread = [bend_a, bend_b].iter().map(|bend| bend.allowance(t, k) - 2.0 * bend.setback(t)).fold(0.0, f64::max);
+    let depth = bend_a.setback(t).max(bend_b.setback(t)) + t;
+    let slit = inside_corner_slit(outer, &without, corner, far_a, far_b, gap, spread, depth)?;
+    Some(ApartCorner { corner, slit, at_end: (end_a, end_b), short: (short_a, short_b), square })
+}
+
+/// What a wall standing apart at an opening's corner (see [`opening_corner_apart`]) takes on to
+/// run to the corner, as walls meeting there do: the strip on its anchor's material side (`side`,
+/// 1 on the left) from the anchor's origin back `short` toward the corner, or from its end (at
+/// `length` along it, `at_end`) on as far, reaching past the wall's outline `outer`. Cut on the
+/// corner's diagonal ([`wall_beyond_slit`]), the strip leaves the wall what its bend needs to run
+/// on to the slit's side. `None` for an outline with no extent, or no strip.
+#[must_use]
+pub fn wall_to_corner(outer: &Loop2, origin: Vec2, dir: Vec2, side: f64, length: f64, short: f64, at_end: bool) -> Option<[Vec2; 4]> {
+    let (from, to) = if at_end { (length, length + short) } else { (-short, 0.0) };
+    let b = super::layout::loop_box(outer);
+    let reach = (b.max - b.min).len() + short + 1.0;
+    let up = dir.perp() * side;
+    let (p, q) = (origin + dir * from, origin + dir * to);
+    (reach.is_finite() && short > 0.0 && up.len() >= 0.5).then(|| [p, q, q + up * reach, p + up * reach])
 }
 
 /// Where the side of the slit `slit` (its corners as [`inside_corner_slit`] gives them) that
@@ -350,6 +440,86 @@ mod tests {
             Anchor { panel: 0, origin: Vec2::new(-20.0, -10.0), dir: Vec2::new(0.0, -1.0) },
         );
         assert_eq!(opening_corner_slit(&outer, &holes, (&outside.0, &b10), (&outside.1, &b10), t, k, gap, 1e-9), None);
+    }
+
+    #[test]
+    fn two_walls_standing_apart_at_a_corner_of_the_hole_give_up_the_square_between_them_and_are_parted_by_its_slit() {
+        use super::super::{Datum, Relief, Tail, ZoneEnds};
+        let bend = |length: f64| Bend {
+            angle: std::f64::consts::FRAC_PI_2,
+            radius: 1.0,
+            toward_material: false,
+            datum: Datum::Sharp,
+            length,
+            ends: ZoneEnds { near: (0.0, length), far: (0.0, length) },
+            tails: (Tail::Keep, Tail::Keep),
+            relief: (Relief::None, Relief::None),
+        };
+        let (b9, (t, k, gap)) = (bend(9.0), (1.0, 0.44, 0.5));
+        // The 50 x 50 plate with a 9 x 9 opening at (1, 1) … (10, 10), and the walls' feet beside
+        // it, 1 thick: one along its bottom edge from x = 1, one along its left edge down to
+        // y = 1. The plate's square (0, 0) … (1, 1) stays between their ends, and the hole runs
+        // round it.
+        let outer = rect(-20.0, -20.0, 30.0, 30.0);
+        let hole = Loop2::polygon(&[
+            Vec2::new(1.0, 0.0),
+            Vec2::new(10.0, 0.0),
+            Vec2::new(10.0, 10.0),
+            Vec2::new(0.0, 10.0),
+            Vec2::new(0.0, 1.0),
+            Vec2::new(1.0, 1.0),
+        ])
+        .ccw();
+        let holes = vec![hole];
+        // The walls bend on their feet's far sides: y = 0 from (1, 0) toward +x, and x = 0 from
+        // (0, 10) down to (0, 1). Each stops 1 (t) short of where the lines cross, (0, 0).
+        let bottom = Anchor { panel: 0, origin: Vec2::new(1.0, 0.0), dir: Vec2::X };
+        let left = Anchor { panel: 0, origin: Vec2::new(0.0, 10.0), dir: Vec2::new(0.0, -1.0) };
+        assert_eq!(opening_corner_slit(&outer, &holes, (&bottom, &b9), (&left, &b9), t, k, gap, 1e-9), None, "their lines share no end");
+        let found = opening_corner_apart(&outer, &holes, (&bottom, &b9), (&left, &b9), t, k, gap, 1e-9).unwrap();
+        // The corner is where the lines cross: before the bottom line's origin, past the left's end.
+        assert!(found.corner.dist(Vec2::ZERO) < 1e-12 && found.at_end == (false, true), "{found:?}");
+        let square = [Vec2::ZERO, Vec2::new(1.0, 0.0), Vec2::new(1.0, 1.0), Vec2::new(0.0, 1.0)];
+        assert!(found.square.iter().zip(square).all(|(p, q)| p.dist(q) < 1e-12), "{:?}", found.square);
+        // The slit is the one walls meeting at a corner of a plain hole there are parted by:
+        // the hole's own corner once the square has gone.
+        let (plain, plain_holes) = holed();
+        let spread = b9.allowance(t, k) - 2.0 * b9.setback(t);
+        let want =
+            inside_corner_slit(&plain, &plain_holes, Vec2::ZERO, Vec2::new(10.0, 0.0), Vec2::new(0.0, 10.0), gap, spread, b9.setback(t) + t).unwrap();
+        assert!(found.slit.iter().zip(want).all(|(p, q)| p.dist(q) < 1e-12), "{:?} vs {want:?}", found.slit);
+        // The lines the other way round find the same corner, its ends swapped.
+        let back = opening_corner_apart(&outer, &holes, (&left, &b9), (&bottom, &b9), t, k, gap, 1e-9).unwrap();
+        assert!(back.corner.dist(Vec2::ZERO) < 1e-12 && back.at_end == (true, false), "{back:?}");
+        // Lines that stop further short than t, or meet the other on it, or run parallel, have none.
+        assert_eq!(opening_corner_apart(&outer, &holes, (&bottom, &b9), (&left, &bend(8.0)), t, k, gap, 1e-9), None, "2 short");
+        let across = Anchor { panel: 0, origin: Vec2::new(5.0, 10.0), dir: Vec2::new(0.0, -1.0) };
+        assert_eq!(opening_corner_apart(&outer, &holes, (&bottom, &b9), (&across, &b9), t, k, gap, 1e-9), None, "on the bottom line");
+        let top = Anchor { panel: 0, origin: Vec2::new(1.0, 10.0), dir: Vec2::X };
+        assert_eq!(opening_corner_apart(&outer, &holes, (&bottom, &b9), (&top, &b9), t, k, gap, 1e-9), None, "parallel");
+        // The same lines on a plain hole, each 1 short of its corner: no material between their
+        // ends to give up.
+        assert_eq!(opening_corner_apart(&plain, &plain_holes, (&bottom, &b9), (&left, &b9), t, k, gap, 1e-9), None, "the hole's corner");
+    }
+
+    #[test]
+    fn a_wall_standing_apart_runs_on_to_the_corner_on_its_material_side() {
+        // A wall 30 long and 20 high on the anchor y = 0 from (0, 0) toward +x, its material
+        // above (side 1), stopping 0.8 short of the corner.
+        let wall = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(30.0, 0.0), Vec2::new(30.0, 20.0), Vec2::new(0.0, 20.0)]);
+        let tall = |q: [Vec2; 4]| q[2].y >= 20.0 && q[3].y >= 20.0 && (q[2].x - q[1].x).abs() < 1e-12 && (q[3].x - q[0].x).abs() < 1e-12;
+        // The corner before the anchor's origin: the strip from x = -0.8 to 0, up past the wall.
+        let q = wall_to_corner(&wall, Vec2::ZERO, Vec2::X, 1.0, 30.0, 0.8, false).unwrap();
+        assert!(q[0].dist(Vec2::new(-0.8, 0.0)) < 1e-12 && q[1].dist(Vec2::ZERO) < 1e-12 && tall(q), "{q:?}");
+        // Past its end: from x = 30 to 30.8.
+        let q = wall_to_corner(&wall, Vec2::ZERO, Vec2::X, 1.0, 30.0, 0.8, true).unwrap();
+        assert!(q[0].dist(Vec2::new(30.0, 0.0)) < 1e-12 && q[1].dist(Vec2::new(30.8, 0.0)) < 1e-12 && tall(q), "{q:?}");
+        // The same anchor run the other way, the material on its right (side -1): still up.
+        let q = wall_to_corner(&wall, Vec2::new(30.0, 0.0), Vec2::new(-1.0, 0.0), -1.0, 30.0, 0.8, true).unwrap();
+        assert!(q[0].dist(Vec2::ZERO) < 1e-12 && q[1].dist(Vec2::new(-0.8, 0.0)) < 1e-12 && tall(q), "{q:?}");
+        // No way short: no strip.
+        assert_eq!(wall_to_corner(&wall, Vec2::ZERO, Vec2::X, 1.0, 30.0, 0.0, false), None);
+        assert_eq!(wall_to_corner(&Loop2 { segs: Vec::new() }, Vec2::ZERO, Vec2::X, 1.0, 30.0, 0.8, false), None);
     }
 
     #[test]

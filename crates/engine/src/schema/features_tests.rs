@@ -63,6 +63,7 @@ fn schemas_and_the_key_check_agree() {
             "body",
             "body_name",
             "body_names",
+            "component_name",
             "convention",
             "curves",
             "direction",
@@ -77,6 +78,7 @@ fn schemas_and_the_key_check_agree() {
             "fixed",
             "from",
             "name",
+            "new_component",
             "operation",
             "participants",
             "profiles",
@@ -1008,6 +1010,7 @@ fn feature_result_serializes_like_the_old_reply() {
             warning: warning.clone(),
             ms,
             param_warnings: vec![],
+            component: None,
             notice: None,
             note: None,
         };

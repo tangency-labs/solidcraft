@@ -389,7 +389,8 @@ fn apply_pieces(body: &Body, pieces: Vec<Body>, depth: f64) -> Result<Body> {
 }
 
 /// Wrap sketch arc length around a cylindrical wall (outside, or a bore), retaining exact radial depth.
-/// Profiles of any segments must lie inside one uninterrupted wall face.
+/// Profiles of any segments must lie inside one uninterrupted wall face; on a complete cylinder or
+/// sleeve, across its seam as well (the body is turned about its axis to clear it).
 pub fn emboss_cylinder(body: &Body, plane: &Plane, regions: &[Region2], depth: f64) -> Result<Body> {
     emboss_impl(body, None, plane, regions, depth, false).and_then(EmbossOutcome::body)
 }
@@ -419,7 +420,8 @@ impl EmbossOutcome {
 /// Qualify a tangent cylindrical target without changing it. A tangent exterior
 /// cylinder with an unsupported profile or depth returns an explicit error;
 /// a body without such a tangent wall returns `None` for planar compatibility.
-/// The anchor lies on a validated profile boundary, clear of seams and endcaps.
+/// The anchor lies on a validated profile boundary, clear of endcaps, and of seams unless the
+/// profiles cross the seam of a complete cylinder or sleeve (its whole wall is then the target).
 pub fn infer_cylinder_emboss(body: &Body, plane: &Plane, regions: &[Region2], depth: f64) -> Result<Option<(usize, Vec3)>> {
     if body.is_mesh() {
         return Ok(None);
@@ -622,6 +624,17 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                 face_axial_bounds(&rec, fi, o, axis)?.ok_or_else(|| fail("cylindrical face bounds"))?
             }
         };
+        // A complete cylinder or sleeve is the same solid at any turn about its axis, so where its
+        // wall face has its seam is a detail of how it was built: profiles that would cross the
+        // seam are wrapped onto the body turned so the face's angles centre on theirs
+        // (tangency-labs/solidcore#3409). Profiles already clear of it are wrapped as they were.
+        let s0 = (plane.origin - o).dot(tangent);
+        let z0 = (plane.origin - o).dot(axis);
+        let turned = match whole.and_then(|_| wall_segments(plane, regions, s0, z0, tangent, axis)) {
+            Some(segs) => turned_clear(body, &rec, fi, &flat::Axes { o, axis, radial, tangent, r }, (alo, ahi), &segs, tol)?,
+            None => None,
+        };
+        let (rec, alo, ahi) = turned.unwrap_or((rec, alo, ahi));
         // A partial outside wall carries the wrap on onto the planes tangent to it (#5358).
         let flats = if whole.is_none() && outside && outline.is_none() {
             flat::tangent_flats(&rec, &surfaces, fi, &flat::Axes { o, axis, radial, tangent, r }, (alo, ahi), (lo, hi), tol)
@@ -665,8 +678,6 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                 return Err(fail("saved selection no longer identifies the sketch's cylindrical face"));
             }
         }
-        let z0 = (plane.origin - o).dot(axis);
-        let s0 = (plane.origin - o).dot(tangent);
         let mut count = 0usize;
         // The regions mapped onto the wall as given (their loops' turning may differ from the
         // sketch's): profile numbering follows them.
@@ -961,6 +972,81 @@ fn complete_wall(rec: &Brep, surfaces: &[Option<Surf>], o: Vec3, axis: Vec3, r: 
     }
     let [a, b] = caps.as_slice() else { return None };
     Some(WholeWall { lo: a.min(*b), hi: a.max(*b), inner, outer })
+}
+
+/// The profiles' segments as [`on_wall`] lays them on the wall. `None` past the profiles'
+/// segment budget, or for a segment the wrap below refuses (not finite, too large, not mapped):
+/// that check then refuses it.
+fn wall_segments(plane: &Plane, regions: &[Region2], s0: f64, z0: f64, tangent: Vec3, axis: Vec3) -> Option<Vec<Seg2>> {
+    let mut out = Vec::new();
+    for s in regions.iter().flat_map(|reg| std::iter::once(&reg.outer).chain(&reg.holes)).flat_map(|lp| &lp.segs) {
+        if out.len() >= 4096 || s.check(1e7).is_err() {
+            return None;
+        }
+        out.push(on_wall(s, plane, s0, z0, tangent, axis)?);
+    }
+    Some(out)
+}
+
+/// For profile segments `segs` (wall coordinates) on a complete cylinder's wall face `face` of
+/// the record `rec`, whose angles are `angles` (from `axes.radial` towards `axes.tangent`): when
+/// a segment reaches the face's seam, as the wrap's own check finds it, and the profiles' span
+/// overlaps the face's angles and is narrower than the face, the body's record turned about the
+/// axis so the face's angles centre on the span, with the face's angles read again from it (on
+/// the span's turn). `None` when the profiles keep clear of the seam, lie off the face's angles
+/// or cannot fit between them, when a cylinder of the body is in more than one face, or when a
+/// face of the turned record is not that of `rec` to `tol` (a cap off square or a wall off the
+/// axis by more, or faces numbered afresh): the wrap then goes on, or refuses, as before.
+fn turned_clear(
+    body: &Body,
+    rec: &Brep,
+    face: usize,
+    axes: &flat::Axes,
+    angles: (f64, f64),
+    segs: &[Seg2],
+    tol: f64,
+) -> Result<Option<(Brep, f64, f64)>> {
+    let flat::Axes { o, axis, radial, tangent, r } = *axes;
+    let (alo, ahi) = angles;
+    let (lo, hi) = (Vec2::new(alo * r + tol, f64::NEG_INFINITY), Vec2::new(ahi * r - tol, f64::INFINITY));
+    if segs.iter().all(|s| clear_within(*s, lo, hi, tol, &mut 256)) {
+        return Ok(None);
+    }
+    // The turn moves only seams where each cylinder of the body is one face. A cylinder in
+    // several faces (a wall split along its axis) has edges of the design's own between them,
+    // which the turn would carry round, and the other pieces with them.
+    let cylinders: Vec<(f64, bool)> = (0..rec.faces.len())
+        .filter_map(|f| match surf_of(rec, f) {
+            Some(Surf::Cylinder { r, convex, .. }) => Some((r, convex)),
+            _ => None,
+        })
+        .collect();
+    if cylinders.iter().enumerate().any(|(i, (r, convex))| cylinders[..i].iter().any(|(s, c)| c == convex && (r - s).abs() <= tol)) {
+        return Ok(None);
+    }
+    let (xlo, xhi) = segs.iter().map(seg_box).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), (l, h)| (a.min(l.x), b.max(h.x)));
+    if xhi <= alo * r || xlo >= ahi * r || xhi - xlo >= (ahi - alo) * r - 2.0 * tol {
+        return Ok(None);
+    }
+    let centre = 0.5 * (xlo + xhi) / r;
+    // A turn about `radial × tangent` carries angles from `radial` towards `tangent`.
+    let turned = solidcraft_kernel::transform(body, Vec3::ZERO, o, radial.cross(tangent), centre - 0.5 * (alo + ahi))?;
+    let moved = record(&turned)?;
+    let size = body.size();
+    let same = |f: usize| match (surf_of(rec, f), surf_of(&moved, f)) {
+        (Some(Surf::Plane { n, d }), Some(Surf::Plane { n: m, d: e })) => (n - m).len() * size + (d - e).abs() <= tol,
+        (Some(Surf::Cylinder { o: p, a, r: s, convex }), Some(Surf::Cylinder { o: q, a: b, r: t, convex: c })) => {
+            let off = (q - p) - a * (q - p).dot(a);
+            convex == c && (s - t).abs() <= tol && a.cross(b).len() * size + off.len() <= tol
+        }
+        _ => false,
+    };
+    if moved.faces.len() != rec.faces.len() || !(0..rec.faces.len()).all(same) {
+        return Ok(None);
+    }
+    let Some((lo, hi)) = wall_angles(&moved, face, o, axis, radial, tangent) else { return Ok(None) };
+    let shift = std::f64::consts::TAU * ((centre - 0.5 * (lo + hi)) / std::f64::consts::TAU).round();
+    Ok(Some((moved, lo + shift, hi + shift)))
 }
 
 /// `x` brought to (-pi, pi].
@@ -2750,6 +2836,85 @@ mod tests {
         assert!(emboss_cylinder_at(&sleeve, -Vec3::Y * 8. + Vec3::Z * 7.5, &plane(), &[profile()], 1.).is_err());
         assert!(emboss_cylinder_at(&sleeve, -Vec3::Y * 10. + Vec3::Z * 20., &plane(), &[profile()], 1.).is_err());
         assert_eq!(solidcraft_kernel::step_export(&[&sleeve], "unchanged").unwrap(), before);
+    }
+
+    /// Where a complete cylinder's wall face has its seam is a detail of how the body was built:
+    /// profiles inside the wall wrap wherever they lie round it, across the seam as well
+    /// (tangency-labs/solidcore#3409). A Ø174 cylinder 205 long, extruded both ways from a circle
+    /// on the XZ plane so that the XY plane touches it, and the same with a Ø120 bore, are
+    /// embossed and debossed 15 deep by two 40 tall outlines 281 wide together, and by one outline
+    /// as wide, slid a whole turn round the wall (the issue's offsets 4.9, 5 and 10 among them).
+    /// Profiles clear of the outer wall's seam keep it where it was; the others cross it.
+    #[test]
+    fn a_complete_wall_wraps_profiles_across_its_seam() {
+        let xz = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+        let ring = |bore: Option<f64>| Region2 {
+            outer: Loop2::circle(Vec2::new(0., -87.), 87.),
+            holes: bore.map(|b| Loop2::circle(Vec2::new(0., -87.), b)).into_iter().collect(),
+        };
+        let rect = |x0: f64, x1: f64| Region2 {
+            outer: Loop2::polygon(&[Vec2::new(x0, -20.), Vec2::new(x1, -20.), Vec2::new(x1, 20.), Vec2::new(x0, 20.)]),
+            holes: vec![],
+        };
+        // The wall point at sketch x (arc length from the line the sketch touches), height y and
+        // radius `rho` about the axis, the line x = 0, z = -87.
+        let at = |x: f64, y: f64, r: f64, rho: f64| Vec3::new(rho * (x / r).sin(), y, -87. + rho * (x / r).cos());
+        let mut crossed = 0;
+        // The wall's radius, the bore if any, and the height of the sketch plane touching that wall.
+        for (r, bore, height) in [(87., None, 0.), (60., Some(60.), -27.)] {
+            let body = solidcraft_kernel::extrude(&xz, &[ring(bore)], -102.5, 102.5).unwrap().remove(0);
+            let before = volume(&body);
+            let (base_faces, base_edges, base_vertices) = (body.face_count(), body.edge_count(), body.vertex_count());
+            let sketch = Plane::new(Vec3::Z * height, Vec3::X, Vec3::Y).unwrap();
+            let turn = std::f64::consts::TAU * r;
+            // The outer wall's seam, at sketch x `seam` (and a turn on): its window is the turn
+            // centred opposite it.
+            let seam_points: Vec<Vec3> = record(&body).unwrap().vertices.iter().map(|v| Vec3::from(v.point)).collect();
+            let seam = seam_points.iter().map(|p| r * p.x.atan2(p.z + 87.)).find(|_| bore.is_none());
+            let offsets = [4.9, 5., 10.].into_iter().chain((0..8).map(|k| f64::from(k) * turn / 8. - turn / 2.));
+            for (offset, depth) in offsets.flat_map(|o| [(o, -15.), (o, 15.)]) {
+                // Positive depth is out of the material: away from the axis outside, towards it in
+                // the bore. Each outline adds or takes the ring between `r` and `rr` over its angle.
+                let rr = if bore.is_none() { r + depth } else { r - depth };
+                let per_area = depth.signum() * (rr * rr - r * r).abs() / (2. * r);
+                for (regions, faces, edges, vertices) in [
+                    (vec![rect(offset - 140.5, offset - 5.), rect(offset + 5., offset + 140.5)], 10, 24, 16),
+                    (vec![rect(offset - 140.5, offset + 140.5)], 5, 12, 8),
+                ] {
+                    let case = format!("r {r}, offset {offset}, depth {depth}, {} outlines", regions.len());
+                    let result = emboss_cylinder_at(&body, at(0., 50., r, r), &sketch, &regions, depth).unwrap_or_else(|e| panic!("{case}: {e}"));
+                    assert!(result.validity().is_empty(), "{case}");
+                    assert_eq!(result.shell_count(), 1, "{case}");
+                    let counts = (result.face_count(), result.edge_count(), result.vertex_count());
+                    assert_eq!(counts, (base_faces + faces, base_edges + edges, base_vertices + vertices), "{case}");
+                    let want = regions.iter().map(|g| g.area().abs() * per_area).sum::<f64>();
+                    // SMLib's measure is within 2e-7 of an analytic solid's volume, for each body.
+                    let got = volume(&result) - before;
+                    assert!((got - want).abs() < 4e-7 * before, "{case}: {got} vs {want}");
+                    // Material where each outline is (raised) or is not (sunk), half way to `rr`,
+                    // and the other way past the outlines' ends and between the two.
+                    let mesh = result.mesh(&solidcraft_kernel::MeshTolerance::chord(0.01)).unwrap();
+                    let rho = 0.5 * (r + rr);
+                    let raised = depth > 0.;
+                    for g in &regions {
+                        let (lo, hi) =
+                            g.outer.segs.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), s| (a.min(s.start().x), b.max(s.start().x)));
+                        assert_eq!(mesh.contains(at(0.5 * (lo + hi), 0., r, rho)), raised, "{case}: inside an outline");
+                    }
+                    for x in [offset - 143., offset + 143.].into_iter().chain((regions.len() == 2).then_some(offset)) {
+                        assert_eq!(mesh.contains(at(x, 0., r, rho)), !raised, "{case}: off the outlines at {x}");
+                    }
+                    let Some(seam) = seam else { continue };
+                    let centre = (seam - 0.5 * turn) - turn * ((seam - 0.5 * turn) / turn).round();
+                    let clear = offset - 140.5 > centre - 0.5 * turn && offset + 140.5 < centre + 0.5 * turn;
+                    let points: Vec<Vec3> = record(&result).unwrap().vertices.iter().map(|v| Vec3::from(v.point)).collect();
+                    let kept = seam_points.iter().all(|p| points.iter().any(|q| q.dist(*p) < 1e-9));
+                    assert_eq!(kept, clear, "{case}: the seam stays only where the profiles keep clear of it");
+                    crossed += usize::from(!clear);
+                }
+            }
+        }
+        assert!(crossed > 0);
     }
 
     /// The face of `body` on the surface `which` picks.
