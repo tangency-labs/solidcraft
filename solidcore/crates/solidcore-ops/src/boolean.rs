@@ -494,8 +494,8 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
 
 /// One pairwise union step for [`union_all_with`]: bodies proved apart unite side by side, while
 /// any other pair is the union [`boolean`] takes (`boolean_union_constrained`: a face copied from
-/// `b` goes only into a region of `a` that all its mated edges border), so a list unites a pair
-/// as [`boolean`] does. Either result gets [`after_boolean`]'s update, so both routes leave the
+/// `b` prefers a region of `a` that all its mated edges border), so a list unites a pair as
+/// [`boolean`] does. Either result gets [`after_boolean`]'s update, so both routes leave the
 /// same tolerances for the next level.
 fn union_step(k: &mut Kernel, mut a: Brep, mut b: Brep) -> KernelResult<Brep> {
     sized_tolerances(k, &mut a, &mut b)?;
