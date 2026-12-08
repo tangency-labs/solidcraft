@@ -1048,7 +1048,7 @@ fn dragging_the_base_dot_offsets_one_side_into_two_sides_and_back() {
         let (lo, hi) = if off > 0.0 { (3.0, 10.0) } else { (-10.0, -3.0) };
         assert!((bounds.min.z - lo).abs() < 1e-7 && (bounds.max.z - hi).abs() < 1e-7, "{params}: {bounds:?}");
     }
-    // Gabe's offset extrude (Distance -27 mm, Distance 2 15.5 mm): the dot sets the offset anew,
+    // An offset extrude (Distance -27 mm, Distance 2 15.5 mm): the dot sets the offset anew,
     // and back onto the sketch it is One Side.
     let mut h = make(json!({"distance":"-27 mm","distance2":"15.5 mm"}));
     open(&mut h);
