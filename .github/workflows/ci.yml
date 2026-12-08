@@ -1971,6 +1971,15 @@ jobs:
           - check: publish dry run
             key: publish
             runner: ${{ vars.CI_RUNNER || 'blacksmith-4vcpu-ubuntu-2404' }}
+          # det's pinned bits (#13866) where the platform's C libm differs from glibc's: macOS
+          # (aarch64) and Windows (the MSVC CRT). Linux runs the test with SolidCore's tests, and
+          # wasm32 in the wasm check.
+          - check: det bits (macOS)
+            key: det
+            runner: ${{ vars.CI_RUNNER_MACOS || 'blacksmith-6vcpu-macos-15' }}
+          - check: det bits (Windows)
+            key: det
+            runner: ${{ vars.CI_RUNNER_WINDOWS || 'blacksmith-8vcpu-windows-2025' }}
     defaults:
       run:
         working-directory: solidcore
@@ -2085,6 +2094,26 @@ jobs:
         run: |
           rustup target add wasm32-unknown-unknown
           cargo check -p solidcore --target wasm32-unknown-unknown
+
+      # The same table on wasm32-wasip1, run by wasmtime (a release pinned by its checksum).
+      - name: det's pinned bits on wasm32
+        if: matrix.check == 'wasm'
+        env:
+          WASMTIME: wasmtime-v48.0.11-x86_64-linux
+          WASMTIME_SHA256: 662d75719d9619feb70f4b365592c195dc9f62adf9707d4c7f10b0feac938192
+          CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/$WASMTIME.tar.xz" \
+            "https://github.com/bytecodealliance/wasmtime/releases/download/v48.0.11/$WASMTIME.tar.xz"
+          echo "$WASMTIME_SHA256  $RUNNER_TEMP/$WASMTIME.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/$WASMTIME.tar.xz" -C "$RUNNER_TEMP"
+          export PATH="$RUNNER_TEMP/$WASMTIME:$PATH"
+          rustup target add wasm32-wasip1
+          cargo test -p cad-geom --test det_bits --target wasm32-wasip1 --locked
+
+      - name: det's pinned bits
+        if: matrix.key == 'det'
+        run: cargo test -p cad-geom --test det_bits --locked
 
       # SolidCore's deny job (licences, bans, sources) with its deny.toml, plus the advisories, as
       # the workspace's Dependency advisories check them (unmaintained crates reported, not fatal).
