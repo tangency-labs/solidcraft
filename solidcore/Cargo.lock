@@ -447,6 +447,7 @@ dependencies = [
  "serde_json",
  "solidcore-blend",
  "solidcore-kernel",
+ "solidcore-local",
  "solidcore-offset",
  "solidcore-sweep",
 ]
@@ -499,6 +500,13 @@ dependencies = [
  "solidcore-failure",
  "spade",
  "thiserror",
+]
+
+[[package]]
+name = "solidcore-local"
+version = "1.0.1"
+dependencies = [
+ "solidcore-kernel",
 ]
 
 [[package]]
