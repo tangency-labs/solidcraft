@@ -1,6 +1,6 @@
-//! How far to revolve a planar profile so it meets a plane (not upstream).
+//! How far to revolve a planar profile so it meets a plane.
 //!
-//! The sweep angle is the same one the revolve-to-plane command has always built: a plane
+//! The sweep angle: a plane
 //! through the axis is met within a half turn, and any other plane at the first extremum of
 //! signed distance along the orbit. The angle comes from the sketch frame and the plane, not
 //! from samples of the profile. Which side the profile is on, and whether a sweep actually
