@@ -98,6 +98,7 @@ pub mod projection;
 pub mod query;
 pub mod record_eval;
 pub use record_eval::record_eval;
+pub mod result_versions;
 pub mod runtime;
 #[cfg(feature = "solidcore")]
 pub mod sections;
@@ -142,9 +143,10 @@ pub enum Which {
 }
 
 /// The kernel that runs `op`. Only solidcore is compiled in, so it runs every operation; the stub
-/// build has none.
+/// build has none. Marks `op`'s family used on this thread ([`result_versions::take_used`]).
 #[must_use]
-pub const fn which(_op: OpKind) -> Which {
+pub fn which(op: OpKind) -> Which {
+    result_versions::mark(op);
     #[cfg(feature = "solidcore")]
     return Which::Solidcore;
     #[cfg(not(feature = "solidcore"))]
