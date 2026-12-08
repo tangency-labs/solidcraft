@@ -105,7 +105,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_loft")
         .contract(&SURFACE_LOFT_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("sections: [{sketch, curves?: [curve ids], profiles?} | {body, edges: [[x,y,z]]}] (2…50 in order; each one chain: a profile without holes, or curves meeting end to end, planar or of a 3D sketch; all open or all closed (all open with a 3D sketch curve); a body edge chain takes the face the chain bounds as the surface the end repeats); continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how much of the surface at the first and last section the loft repeats — the tangent plane, the curvature, or how that curvature changes); crown?: [number, number] (default 0: how full each end leaves, -0.9 flattest to 3 fullest); rails?, rail_fit? (as solid.loft; sketch sections, both ends g0); faced?: bool (default true: through planar sketch sections, the walls face out of the region closed sections bound, as solid.loft's faces do, and an open section's direction crossed with its sketch normal, as surface.extrude's; false: each wall along its skinned surface's normal, as surface lofts saved before it keep); name?, body_name? (a surface body: ruled between two sections, smooth through three or more; no caps); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)"),
+        .params("sections: [{sketch, curves?: [curve ids], profiles?} | {body, edges: [[x,y,z]]}] (2…50 in order; each one chain: a profile without holes, or curves meeting end to end, planar or of a 3D sketch; all open or all closed (all open with a 3D sketch curve); a body edge chain takes the face the chain bounds as the surface the end repeats); continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how much of the surface at the first and last section the loft repeats — the tangent plane, the curvature, or how that curvature changes); crown?: [number, number] (default 0: how full each end leaves, -0.9 flattest to 3 fullest); rails?, rail_fit? (as solid.loft; sketch sections, both ends g0); connectors?, leave? (as solid.loft; planar sketch sections, both ends g0; on open sections each connector also splits the sections into strips that pair); faced?: bool (default true: through planar sketch sections, the walls face out of the region closed sections bound, as solid.loft's faces do, and an open section's direction crossed with its sketch normal, as surface.extrude's; false: each wall along its skinned surface's normal, as surface lofts saved before it keep); name?, body_name? (a surface body: ruled between two sections, smooth through three or more; no caps); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)"),
     CommandSpec::new("surface.offset", "Offset Surface", crate::checked!("surface.offset", offset)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_offset")
@@ -539,6 +539,12 @@ fn surface_sweep(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn surface_loft(s: &mut Session, p: &Value) -> Result<Value> {
+    let kind = surface_loft_kind(s, p)?;
+    add_feature(s, p, kind)
+}
+
+/// The Surface Loft feature `surface.loft` makes with `p`.
+pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKind> {
     let cmd = "surface.loft";
     let given = p.get("sections").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`sections` must list the sections in order"))?;
     if !(2..=50).contains(&given.len()) {
@@ -600,7 +606,11 @@ fn surface_loft(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`faced` must be true or false"))?,
     };
     let stays_surface = stays_surface(p, cmd)?;
-    add_feature(s, p, FeatureKind::SurfaceLoft { sections, continuity, crown, rails, rail_fit, faced, stays_surface })
+    let (connectors, leave) = super::features::loft_shape_params(p, cmd, sections.len())?;
+    if !connectors.is_empty() && sections.iter().any(|sec| sec.body.is_some()) {
+        return Err(bad(cmd, "a section picked from a body's edges takes no connector yet: remove the connectors, or draw that section in a sketch"));
+    }
+    Ok(FeatureKind::SurfaceLoft { sections, continuity, crown, rails, rail_fit, faced, stays_surface, connectors, leave })
 }
 
 fn offset(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2615,6 +2625,79 @@ mod tests {
         params.as_object_mut().unwrap().remove("name");
         run(&mut s, "timeline.redefine", json!({"feature": "Sweep", "command": "surface.sweep", "params": params}));
         assert_eq!(kind(&s, "T"), (false, true), "a redefine keeps what the design built");
+    }
+
+    /// #2693: thickening a closed hexagonal torus sheet (`surface.sweep` of a closed hexagon round
+    /// a circle) produces a hollow two-shell solid with exact Pappus volume, both one-sided and
+    /// symmetric; an inward thickness past the hexagon's inradius is refused clearly.
+    #[test]
+    fn surface_thicken_closed_hexagonal_torus_builds_hollow_solid() {
+        use std::f64::consts::PI;
+        let r0 = 5.0 * 3.0_f64.sqrt();
+        let build_hex_torus = |s: &mut Session| {
+            run(s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+            run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": 40}));
+            run(s, "sketch.finish", json!({}));
+            run(s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Hex"}));
+            run(s, "sketch.line", json!({"points": [[50, 0], [45, r0], [35, r0], [30, 0], [35, -r0], [45, -r0]], "closed": true}));
+            run(s, "sketch.finish", json!({}));
+            run(s, "surface.sweep", json!({"sketch": "Hex", "curves": ["l1", "l2", "l3", "l4", "l5", "l6"], "path_sketch": "Path", "path": ["c1"]}));
+        };
+        let hex_vol = |r: f64| 160.0 * 3.0_f64.sqrt() * PI * r * r;
+        let v_out = hex_vol(r0 + 2.0) - hex_vol(r0);
+        let v_in = hex_vol(r0) - hex_vol(r0 - 2.0);
+        let v_sym = hex_vol(r0 + 1.0) - hex_vol(r0 - 1.0);
+
+        let mut s = Session::default();
+        build_hex_torus(&mut s);
+        assert!(s.world_state().unwrap().body("Body1").unwrap().is_closed_sheet());
+        run(&mut s, "surface.thicken", json!({"bodies": ["Body1"], "thickness": "2 mm", "symmetric": false, "operation": "new_body"}));
+        let st = s.world_state().unwrap();
+        let solid = st.body("Body2").unwrap();
+        assert!(solid.is_closed() && !solid.is_surface());
+        assert_eq!(solid.body.shell_count(), 2);
+        assert_eq!(solid.body.face_count(), 12);
+        assert!(solid.body.validity().is_empty());
+        let got_pos = solidcraft_kernel::measure(&solid.body).unwrap().volume;
+        let outward = (got_pos - v_out).abs() < (got_pos - v_in).abs();
+        let want_pos = if outward { v_out } else { v_in };
+        assert!((got_pos - want_pos).abs() < want_pos * 1e-7, "{got_pos} vs {want_pos}");
+
+        // Symmetric thicken: exact volume 9600*pi mm^3.
+        let mut s_sym = Session::default();
+        build_hex_torus(&mut s_sym);
+        run(&mut s_sym, "surface.thicken", json!({"bodies": ["Body1"], "thickness": "2 mm", "symmetric": true, "operation": "new_body"}));
+        let st_sym = s_sym.world_state().unwrap();
+        let solid_sym = st_sym.body("Body2").unwrap();
+        assert!(solid_sym.is_closed() && solid_sym.body.shell_count() == 2 && solid_sym.body.face_count() == 12);
+        let got_sym = solidcraft_kernel::measure(&solid_sym.body).unwrap().volume;
+        assert!((got_sym - v_sym).abs() < v_sym * 1e-7, "{got_sym} vs {v_sym}");
+
+        // Too thick inward (> r0 ≈ 8.660 mm) is refused clearly.
+        let mut s_bad = Session::default();
+        build_hex_torus(&mut s_bad);
+        let bad_t = if outward { "-9 mm" } else { "9 mm" };
+        let err = s_bad
+            .execute("surface.thicken", &json!({"bodies": ["Body1"], "thickness": bad_t, "symmetric": false, "operation": "new_body"}))
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("invalid argument"), "expected clear refusal, got: {err}");
+
+        // An ordinary closed solid (not a surface body) is refused by name.
+        let mut s_solid = Session::default();
+        run(&mut s_solid, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Solid"}));
+        assert!(!s_solid.world_state().unwrap().body("Solid").unwrap().is_surface());
+        for sym in [false, true] {
+            let err = s_solid
+                .execute(
+                    "surface.thicken",
+                    &json!({"bodies": ["Solid"], "thickness": "2 mm", "symmetric": sym, "operation": "new_body", "body_name": "Rind"}),
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("is a solid, not a surface body"), "sym={sym}: {err}");
+            assert!(s_solid.world_state().unwrap().body("Rind").is_none());
+        }
     }
 
     /// Surface Sweep: a line along y carried up a path in the XZ plane, straight then round a

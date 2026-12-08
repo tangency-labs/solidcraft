@@ -27,9 +27,9 @@ const STEP_DEG: f64 = 5.0;
 /// The pad's footprint: a circle of the diameter, or the rectangle of the length along `along`
 /// and the width across it.
 fn footprint(app: &SolveApp, d: &Dialog, base: Vec3, n: Vec3) -> Vec<Vec3> {
-    let Kind::Plastic(Pl::Rest { round, width, length, .. }) = &d.kind else { return Vec::new() };
+    let Kind::Plastic(Pl::Rest { round, diameter, width, length, .. }) = &d.kind else { return Vec::new() };
     if *round {
-        circle(base, n, len(app, width) * 0.5)
+        circle(base, n, len(app, diameter) * 0.5)
     } else {
         rect(base, n, dir_at(n, angle(app, d, n)), len(app, length) * 0.5, len(app, width) * 0.5)
     }

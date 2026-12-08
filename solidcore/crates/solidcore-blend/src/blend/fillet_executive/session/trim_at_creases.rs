@@ -65,7 +65,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::cliff_overflow::SOLVER_EDGE;
 use super::{invalid, FilletBody, FilletExecutive, FilletObject, FilletSession, SessionObjects};
 use crate::blend::fillet_cliff_overflow::{
-    cut_fillet_at_open_end, section_edge, section_end, section_end_face, Refusal, SectionEnd,
+    continued_surface, cut_fillet_at_open_end, section_edge, section_end, section_end_face,
+    Refusal, SectionEnd,
 };
 use crate::blend::fillet_corner::p3::FilletCorner;
 use crate::blend::fillet_executive::p3::NoRoomReason;
@@ -74,7 +75,7 @@ use crate::blend::fillet_geom::p1::{
 };
 use crate::blend::fillet_overflow::{
     creases, edge_curve, edge_on_surface, extend, in_material, make_extension_face, outward_plane,
-    ExtendOutcome, Extension, Rail,
+    plane_of, ExtendOutcome, Extension, Rail,
 };
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::curve::curve::{Curve, CurveKind};
@@ -95,6 +96,7 @@ use crate::nurbs::iges::clamp_curve;
 use crate::nurbs::knots::Side;
 use crate::nurbs::nurbs_crv::is_clamped;
 use crate::query::brep::BrepIdentity;
+use crate::surface::offset_surface::OffsetSurface;
 use crate::surface::plane::Plane;
 use crate::surface::procedural_blend::NetScope;
 use crate::surface::surface::p4::NoObject;
@@ -541,7 +543,7 @@ fn move_edge_onto_crease(
     // the trim checks the moved edge's faces against their planes (below, after the
     // faces past the creases are deleted): a crease on a curved face is not moved
     let planar = match face::p2::surface(b, f)? {
-        Some(surface) => crate::blend::fillet_overflow::plane_of(k, surface)?.is_some(),
+        Some(surface) => plane_of(k, surface)?.is_some(),
         None => false,
     };
     if !planar {
@@ -701,7 +703,7 @@ fn move_leftovers_kept(k: &Kernel, target: &Brep, moves: &MovedEdges, tol: f64) 
         }
         for g in edge::faces(target, e, None)? {
             let plane = match face::p2::surface(target, g)? {
-                Some(surface) => crate::blend::fillet_overflow::plane_of(k, surface)?,
+                Some(surface) => plane_of(k, surface)?,
                 None => None,
             };
             let on_plane = plane.is_some_and(|(at, normal)| {
@@ -745,7 +747,7 @@ fn crosses_surface(
     let Some(surface) = face::p2::surface(b, f)? else {
         return Ok(None);
     };
-    let plane = crate::blend::fillet_overflow::plane_of(k, surface)?;
+    let plane = plane_of(k, surface)?;
     let domain = if plane.is_none() {
         Some(surface.natural_uv_domain_with_nurb(k)?)
     } else {
@@ -1562,6 +1564,8 @@ impl SessionObjects<'_> {
                     .ok_or_else(|| input_missing(OverflowInput::EdgeCurve))?
                     .evaluate_point(k, edge::interval(target, fil_edge)?.evaluate(0.5))?;
                 let vertex_point = vertex::point(target, v)?;
+                // whether a non-planar end face's surface is continued past the fillet
+                let mut continued = false;
                 let end_surface = if end.section {
                     // WR-706: a section end (WR-674) is cut by the section through the vertex,
                     // normal to the filleted edge
@@ -1577,9 +1581,30 @@ impl SessionObjects<'_> {
                     section_solvers.push(end.solver);
                     Surface::from(Plane::from_normal(vertex_point, section.normal))
                 } else {
-                    face::p2::surface(target, end_face)?
-                        .ok_or_else(|| input_missing(OverflowInput::FaceSurface))?
-                        .clone_for_evaluation()?
+                    let surface = face::p2::surface(target, end_face)?
+                        .ok_or_else(|| input_missing(OverflowInput::FaceSurface))?;
+                    if plane_of(k, surface)?.is_some()
+                        || !OffsetSurface::continues_as_itself(surface)
+                    {
+                        surface.clone_for_evaluation()?
+                    } else {
+                        // not the fork's: an end face that is not planar but continues as
+                        // itself (a cylinder, cone, sphere or torus) cuts the fillet by its
+                        // surface continued past the fillet's corners
+                        let mut corners = Vec::new();
+                        let faces = faces_of.get(&end.solver).map_or(&[][..], Vec::as_slice);
+                        for &(_, f) in faces {
+                            let Some(f) = f else {
+                                continue;
+                            };
+                            for v in face::p4::vertices(&sheet, f, None, false, None)? {
+                                corners.push(vertex::point(&sheet, v)?);
+                            }
+                        }
+                        let surface = continued_surface(k, target, end_face, &corners, solver_tol)?;
+                        continued = surface.exact;
+                        surface.surface
+                    }
                 };
                 let entry = faces_of.get_mut(&end.solver).ok_or_else(|| {
                     null_defect(
@@ -1594,6 +1619,7 @@ impl SessionObjects<'_> {
                     &mut sheet,
                     &mut faces,
                     &end_surface,
+                    continued,
                     vertex_point,
                     edge_mid,
                     solver_tol,
@@ -3581,14 +3607,10 @@ mod tests {
             .find(|&e| {
                 edge::faces(&c, e, None).unwrap().iter().any(|&g| {
                     let surface = face::p2::surface(&c, g).unwrap().unwrap();
-                    crate::blend::fillet_overflow::plane_of(&k, surface)
-                        .unwrap()
-                        .is_none()
+                    plane_of(&k, surface).unwrap().is_none()
                 }) && edge::faces(&c, e, None).unwrap().iter().any(|&g| {
                     let surface = face::p2::surface(&c, g).unwrap().unwrap();
-                    crate::blend::fillet_overflow::plane_of(&k, surface)
-                        .unwrap()
-                        .is_some()
+                    plane_of(&k, surface).unwrap().is_some()
                 })
             })
             .expect("a rim between a cap and the side");

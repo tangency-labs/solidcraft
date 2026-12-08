@@ -121,3 +121,36 @@ fn a_setback_too_short_for_the_fill_is_refused_naming_the_one_that_builds() {
     let out = fillet_setback(&b, &edges, 3.0, &[(corner, least)]).unwrap();
     assert!(out.validity().is_empty(), "{:?}", out.validity());
 }
+
+/// The pyramid on the rectangle (±10, ±6, 0) with its apex at (0, 0, 12), all eight edges
+/// rounded r 3/2 (brep-bench `fillet/rectangular-pyramid-all-edges`, MIT/Apache). No ball
+/// touches the four faces at the apex (the rectangle has no inscribed circle), so the apex
+/// is no setback fill: the result is (K ⊖ B) ⊕ B, a ridge round about y = 0,
+/// z = 12 − 3√5/2 from x = −x′ to x′, x′ = (5√5 − √61)/4, closed by a sphere at each end, and
+/// a sphere at each base corner: 5 planes, 9 cylinders and 6 sphere patches. Its volume and
+/// area are Steiner's, V′ + S′r + M′r² + 4πr³/3 and S′ + 2M′r + 4πr², over the pyramid
+/// shrunk by r (the case file's closed form, evaluated: 848.69097216022387 and
+/// 527.66072666645737).
+#[test]
+fn a_pyramid_apex_without_a_common_ball_rounds_to_its_ridge_exactly() {
+    let (l, s) = (5f64.sqrt(), 61f64.sqrt());
+    let mut faces = vec![HalfSpace { n: Vec3::new(0.0, 0.0, -1.0), d: 0.0 }];
+    for k in [-1.0, 1.0] {
+        faces.push(HalfSpace { n: Vec3::new(0.0, 2.0 * k / l, 1.0 / l), d: 12.0 / l });
+        faces.push(HalfSpace { n: Vec3::new(6.0 * k / s, 0.0, 5.0 / s), d: 60.0 / s });
+    }
+    let pyramid = convex_polyhedron(&faces).unwrap();
+    let mut edges = vec![Vec3::new(0.0, -6.0, 0.0), Vec3::new(0.0, 6.0, 0.0), Vec3::new(-10.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0)];
+    for x in [-5.0, 5.0] {
+        for y in [-3.0, 3.0] {
+            edges.push(Vec3::new(x, y, 6.0));
+        }
+    }
+    let out = fillet(&pyramid, &edges, 1.5).unwrap();
+    assert!(out.validity().is_empty(), "{:?}", out.validity());
+    let m = measure(&out).unwrap();
+    let rel = |a: f64, b: f64| (a - b).abs() / b;
+    assert!(rel(m.volume, 848.690_972_160_223_9) < 1e-9, "volume {}", m.volume);
+    assert!(rel(m.area, 527.660_726_666_457_3) < 1e-9, "area {}", m.area);
+    assert_eq!(m.faces, 20);
+}

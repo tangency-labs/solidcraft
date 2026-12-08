@@ -41,7 +41,9 @@
 //! passes, 24 probe directions); there is no recursion.
 
 use crate::math::det;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
 
 use crate::error::{Result, SolidError};
 use crate::geom::certified::next_up;
@@ -60,6 +62,13 @@ const OP: &str = "intersect::surface_intersector::tangent_tracer";
 
 /// The directions `Probe` tries on its circle.
 const PROBE_DIRS: i32 = 24;
+
+/// The most surface evaluations a tracer keeps ([`TangentTracer::eval`]); past it the
+/// evaluations it has are still answered and new ones are not kept.
+const EVALS_KEPT: usize = 1 << 16;
+
+/// The surface evaluations a tracer made, by surface and the bits of `(u, v)`.
+type Evals = HashMap<(usize, u64, u64), Option<TcSrfEval>>;
 
 fn oob() -> SolidError {
     SolidError::invalid_input(OP, "index out of range")
@@ -209,6 +218,13 @@ pub(crate) struct TangentTracer<'a> {
     pub tangent: bool,
     /// `m_iFix2` / `m_dFix2`: a second parameter held on a domain boundary.
     fix2: Cell<Option<(usize, f64)>>,
+    /// Not the fork's: the evaluations [`Self::eval`] made, shared with the tracer's
+    /// copies ([`Self::solve_node`]'s). An evaluation depends only on the surface and the
+    /// point, so a point asked for again (a step's start, the centre of a probe's
+    /// directions, a span's ends on every refinement pass, a solve started where an
+    /// earlier one was) is answered with the same evaluation, bit for bit, without
+    /// evaluating the surface again: a procedural blend's is a station solve.
+    evals: Rc<RefCell<Evals>>,
 }
 
 /// Resets the second held parameter when a step returns (the fork's `TcFix2Guard`).
@@ -234,18 +250,34 @@ impl<'a> TangentTracer<'a> {
             sign: 1.0,
             tangent: true,
             fix2: Cell::new(None),
+            evals: Rc::new(RefCell::new(HashMap::new())),
         }
     }
 
     /// `Eval`: surface `s` at `(u, v)` with its second derivatives, unit normal and the
     /// normal's derivatives; at a degenerate point (a pole, a collapsed or folded edge)
     /// the limit normal with zero derivatives. `None` where the surface cannot be
-    /// evaluated.
+    /// evaluated. A point evaluated before is answered with that evaluation (not the
+    /// fork's: the tracer's `evals`); an error is not kept.
     ///
     /// # Errors
     ///
     /// [`SolidError::Unported`] from the evaluations.
     pub fn eval(&self, k: &Kernel, s: usize, u: f64, v: f64) -> Result<Option<TcSrfEval>> {
+        let key = (s, u.to_bits(), v.to_bits());
+        if let Some(&kept) = self.evals.borrow().get(&key) {
+            return Ok(kept);
+        }
+        let e = self.evaluate(k, s, u, v)?;
+        let mut evals = self.evals.borrow_mut();
+        if evals.len() < EVALS_KEPT {
+            evals.insert(key, e);
+        }
+        Ok(e)
+    }
+
+    /// The evaluation [`Self::eval`] answers with, made.
+    fn evaluate(&self, k: &Kernel, s: usize, u: f64, v: f64) -> Result<Option<TcSrfEval>> {
         let srf = *self.surfaces.get(s).ok_or_else(oob)?;
         let uv = Point2::new(u, v);
         let flags = EvaluateFlags {
@@ -1422,6 +1454,35 @@ mod tests {
                 assert!(dirs[0].y * dirs[1].y < 0.0, "at {c}: {dirs:?}");
             }
         }
+    }
+
+    /// A point asked for again is answered with its first evaluation, bit for bit, by the
+    /// tracer and its copies, without solving the round's station again; the point one
+    /// ulp beside it is evaluated.
+    #[test]
+    fn a_point_asked_for_again_is_not_evaluated_again() {
+        let (k, round) = crate::surface::extend::test_support::round_blend(1, true);
+        let round = Surface::from(round);
+        let plane = plane_z(0.0);
+        let doms = [
+            round.natural_uv_domain_with_nurb(&k).unwrap(),
+            plane.natural_uv_domain_with_nurb(&k).unwrap(),
+        ];
+        let tr = TangentTracer::new([&round, &plane], doms, 1e-6, 20.0);
+        let mid = doms[0].evaluate(0.5, 0.5);
+        let evaluations = || k.blend_counts.get().evaluations;
+        let n = evaluations();
+        let first = tr.eval(&k, 0, mid.x, mid.y).unwrap().unwrap();
+        assert_eq!(evaluations(), n + 1);
+        assert_eq!(tr.eval(&k, 0, mid.x, mid.y).unwrap(), Some(first));
+        assert_eq!(tr.clone().eval(&k, 0, mid.x, mid.y).unwrap(), Some(first));
+        assert_eq!(evaluations(), n + 1);
+        // what the surface itself gives there
+        assert_eq!(tr.evaluate(&k, 0, mid.x, mid.y).unwrap(), Some(first));
+        assert_eq!(evaluations(), n + 2);
+        let beside = next_up(mid.x);
+        assert!(tr.eval(&k, 0, beside, mid.y).unwrap().is_some());
+        assert_eq!(evaluations(), n + 3);
     }
 
     /// The parabola tangents of three points, the polyline distance and the near test.

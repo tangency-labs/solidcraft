@@ -3,14 +3,15 @@
 //! it. The corners are picked edges, or the inside corners at picked planar faces (a pocket's
 //! floor, a plate's face a slot runs through). The kernel says which face each face pick means
 //! (on the exact faces), which edges are inside corners and where each relief cylinder goes
-//! (`solidcraft_kernel::dogbone`); this module picks the body and the edges, cuts the cylinders
+//! (`solidcraft_feature_fabrication::dogbone_body`); this module picks the body and the edges, cuts the cylinders
 //! and keeps what was relieved and skipped.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use solidcore_record::Vec3;
-use solidcraft_kernel::{self as kernel, dogbone as db};
+use solidcraft_feature_fabrication::dogbone_body as db;
+use solidcraft_kernel as kernel;
 
 use crate::expr::{Kind, Value};
 use crate::{DocError, Document, Feature, FeatureKind, ModelState, Operation, Result};
@@ -188,7 +189,7 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
         let all: Vec<usize> = (0..edges.len()).collect();
         let placed = crate::eval::bodies_placed_before(doc, f, &mb);
         let sole_solid = st.bodies.iter().filter(|b| !b.body.is_mesh()).count() == 1;
-        let res = crate::eval::blend_edges_on(doc, &mb, f, edges, &all, placed, sole_solid)?;
+        let res = crate::eval::blend_edges_on(doc, &mb, f, edges, &all, placed, sole_solid, false)?;
         notes.extend(res.warning);
         if res.suppressed_count > 0 {
             let list = res.suppressed_makers.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");

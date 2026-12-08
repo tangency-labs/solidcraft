@@ -277,56 +277,232 @@ fn join_of_a_profile_sketched_on_a_face_leaves_a_neighbour_it_lies_on() {
     }
 }
 
-/// #6424: an extrude that runs to another body and joins it makes one body of the tool, the
-/// body it was sketched on and the body it runs to. The body it runs to is the scope the app
-/// picks when the call names none; a call that names its targets keeps that body apart
-/// (#19671).
-#[test]
-fn join_extrude_to_another_body_joins_that_body() {
-    let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"length":40,"width":40,"height":10,"body_name":"Base"}));
-    run(&mut s, "solid.box", json!({"corner":[0,0,40],"length":40,"width":40,"height":20,"body_name":"Target"}));
-    // A profile on the base's top face, extruded up to the target's bottom face.
-    let sketch = run(&mut s, "sketch.create", json!({"plane":{"face":[20,20,10]}}))["sketch"].as_u64().unwrap();
+/// A base, a target 30 mm above it, and a profile sketched on the base's top face, to extrude up
+/// to the target's bottom face at [20, 20, 40]: the sketch's id.
+fn base_and_target(s: &mut Session) -> u64 {
+    run(s, "solid.box", json!({"length":40,"width":40,"height":10,"body_name":"Base"}));
+    run(s, "solid.box", json!({"corner":[0,0,40],"length":40,"width":40,"height":20,"body_name":"Target"}));
+    let sketch = run(s, "sketch.create", json!({"plane":{"face":[20,20,10]}}))["sketch"].as_u64().unwrap();
     let plane = s.model.state().sketch(sketch).unwrap().plane;
     let at = |x: f64, y: f64| {
         let p = plane.to_local(Vec3::new(x, y, 10.0));
         json!([p.x, p.y])
     };
-    run(&mut s, "sketch.rectangle.two_point", json!({"p0": at(10.0,10.0), "p1": at(30.0,30.0)}));
-    run(&mut s, "sketch.finish", json!({}));
-    // The join takes the body the profile was sketched on; the body it runs to joins too.
-    run(&mut s, "solid.extrude", json!({"sketch":sketch,"to":[20,20,40],"operation":"join"}));
+    run(s, "sketch.rectangle.two_point", json!({"p0": at(10.0,10.0), "p1": at(30.0,30.0)}));
+    run(s, "sketch.finish", json!({}));
+    sketch
+}
+
+/// Whether the tool joined the target too: one body of 60 000 mm³ (the base's 16 000, the tool's
+/// 20 × 20 × 30 = 12 000 and the target's 32 000), else the base with the tool (28 000) and the
+/// target untouched (32 000).
+fn check_target_joined(s: &Session, joined: bool) {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     let state = s.model.state();
     let volume = |name: &str| solidcraft_kernel::measure(&state.body(name).unwrap().body).unwrap().volume;
-    assert_eq!(state.bodies.len(), 1, "the tool, the base and the target are one body");
-    assert!((volume("Base") - 60_000.0).abs() < 1e-6, "the target took the tool: {}", volume("Base"));
-    assert_eq!(state.body("Base").unwrap().body.lumps().map_or(1, |l| l.len()), 1, "one piece");
+    if joined {
+        assert_eq!(state.bodies.len(), 1, "the tool, the base and the target are one body");
+        assert!((volume("Base") - 60_000.0).abs() < 1e-6, "the target took the tool: {}", volume("Base"));
+        assert_eq!(state.body("Base").unwrap().body.lumps().map_or(1, |l| l.len()), 1, "one piece");
+    } else {
+        assert_eq!(state.bodies.len(), 2, "the body the extrude runs to stays its own body");
+        assert!((volume("Base") - 28_000.0).abs() < 1e-6, "the base took the tool: {}", volume("Base"));
+        assert!((volume("Target") - 32_000.0).abs() < 1e-6, "the target is untouched: {}", volume("Target"));
+    }
 }
 
-/// A base with a target above it, and a profile on the base's top face: the extrude runs to the
-/// target's bottom face.
-fn base_and_target() -> (Session, u64) {
+/// The extrude `id`'s targets and whether it keeps the body it runs to apart.
+fn join_scope(s: &Session, id: &Value) -> (Vec<String>, bool) {
+    let FeatureKind::Extrude { targets, extent, .. } = &s.doc.feature(id.as_u64().unwrap()).unwrap().kind else { panic!("an extrude") };
+    (targets.iter().map(|t| t.0.clone()).collect(), extent.to_body_apart)
+}
+
+/// #6424: an extrude that runs to another body and joins it, naming no targets, makes one body of
+/// the tool, the body it was sketched on and the body it runs to. The body it runs to is one of
+/// its stored targets, next to the face's body, so the Extrude window shows it.
+#[test]
+fn join_extrude_to_another_body_joins_that_body() {
     let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"length":40,"width":40,"height":10,"body_name":"Base"}));
-    run(&mut s, "solid.box", json!({"corner":[0,0,40],"length":40,"width":40,"height":20,"body_name":"Target"}));
-    let sketch = run(&mut s, "sketch.create", json!({"plane":{"face":[20,20,10]}}))["sketch"].as_u64().unwrap();
-    let plane = s.model.state().sketch(sketch).unwrap().plane;
-    let at = |x: f64, y: f64| {
-        let p = plane.to_local(Vec3::new(x, y, 10.0));
-        json!([p.x, p.y])
-    };
-    run(&mut s, "sketch.rectangle.two_point", json!({"p0": at(10.0,10.0), "p1": at(30.0,30.0)}));
-    run(&mut s, "sketch.finish", json!({}));
-    (s, sketch)
+    let sketch = base_and_target(&mut s);
+    let extrude = run(&mut s, "solid.extrude", json!({"sketch":sketch,"to":[20,20,40],"operation":"join"}))["feature"].clone();
+    check_target_joined(&s, true);
+    assert_eq!(join_scope(&s, &extrude), (vec!["Base".to_string(), "Target".to_string()], true));
+}
+
+/// #18428: a Join To Object with explicit targets joins those bodies only. The body it runs to
+/// sets where it ends, and stays its own body unless it is one of them.
+#[test]
+fn join_extrude_to_another_body_with_targets_joins_only_them() {
+    let mut s = Session::default();
+    let sketch = base_and_target(&mut s);
+    let extrude = run(&mut s, "solid.extrude", json!({"sketch":sketch,"to":[20,20,40],"operation":"join","targets":["Base"]}))["feature"].clone();
+    check_target_joined(&s, false);
+    assert_eq!(join_scope(&s, &extrude), (vec!["Base".to_string()], true));
+    check_target_joined(&Session::new(Document::from_json(&s.doc.to_json()).unwrap()), false);
+    // Naming the body it runs to joins it.
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature":extrude,"command":"solid.extrude","params":{"sketch":sketch,"to":[20,20,40],"operation":"join","targets":["Base","Target"]}}),
+    );
+    check_target_joined(&s, true);
+}
+
+/// `all_bodies_touched` (the Extrude window's All) stores no targets and no participants: the
+/// Join takes every body the tool touches at each rebuild, a hidden one too, rather than the face's
+/// body as a default or the shown bodies (#2464). Without it, a hidden body is left alone.
+#[test]
+fn join_extrude_with_all_bodies_touched_takes_hidden_bodies_too() {
+    for all in [true, false] {
+        let mut s = Session::default();
+        let sketch = base_and_target(&mut s);
+        run(&mut s, "browser.visibility", json!({"items":["Target"],"visible":false}));
+        let extrude =
+            run(&mut s, "solid.extrude", json!({"sketch":sketch,"to":[20,20,40],"operation":"join","all_bodies_touched":all}))["feature"].clone();
+        check_target_joined(&s, all);
+        let f = s.doc.feature(extrude.as_u64().unwrap()).unwrap();
+        let FeatureKind::Extrude { targets, .. } = &f.kind else { panic!("an extrude") };
+        if all {
+            assert!(targets.is_empty() && f.participants.is_empty(), "{targets:?} {:?}", f.participants);
+        } else {
+            assert_eq!(targets.iter().map(|t| t.0.as_str()).collect::<Vec<_>>(), ["Base"], "the face's body, not the hidden one");
+        }
+    }
+}
+
+/// `all_bodies_touched` on a Revolve from a profile on a body's face takes no default: every body
+/// the ring touches joins, not only the face's body. Without it the face's body is its target, as
+/// for an extrude (#17895). Sweep and Loft read it the same way.
+#[test]
+fn a_revolve_from_a_face_with_all_bodies_touched_joins_every_body_it_touches() {
+    for all in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":20,"width":20,"height":10,"body_name":"Base"}));
+        // Crossed by the ring on the other side of the Z axis, apart from Base.
+        run(&mut s, "solid.box", json!({"length":4,"width":4,"height":4,"corner":[-12,-2,3],"body_name":"Target"}));
+        // On Base's side face in the XZ plane, which holds the Z axis: a ring of radii 5 to 10.
+        let sketch = run(&mut s, "sketch.create", json!({"plane":{"face":[10,0,5]}}))["sketch"].as_u64().unwrap();
+        let plane = s.model.state().sketch(sketch).unwrap().plane;
+        let at = |x: f64, z: f64| {
+            let p = plane.to_local(Vec3::new(x, 0.0, z));
+            json!([p.x, p.y])
+        };
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": at(5.0, 2.0), "p1": at(10.0, 8.0)}));
+        run(&mut s, "sketch.finish", json!({}));
+        let params = json!({"sketch":sketch,"axis":"Z","angle":"360 deg","operation":"join","all_bodies_touched":all});
+        let id = run(&mut s, "solid.revolve", params)["feature"].as_u64().unwrap();
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let f = s.doc.feature(id).unwrap();
+        let FeatureKind::Revolve { targets, .. } = &f.kind else { panic!("a revolve") };
+        let bodies = s.model.state().bodies.len();
+        if all {
+            assert!(targets.is_empty() && f.participants.is_empty(), "{targets:?} {:?}", f.participants);
+            assert_eq!(bodies, 1, "the ring joins Base and Target");
+        } else {
+            assert_eq!(targets.iter().map(|t| t.0.as_str()).collect::<Vec<_>>(), ["Base"]);
+            assert_eq!(bodies, 2, "Target stays apart");
+        }
+    }
+}
+
+/// A redefine that asks for All (`all_bodies_touched`, no targets) takes every body the tool
+/// touches: participants stored before, the shown bodies when a body was hidden (#2464), are no
+/// scope of it. A redefine that doesn't ask for All keeps them.
+#[test]
+fn redefining_an_extrude_as_all_drops_its_old_participants() {
+    let mut s = Session::default();
+    let sketch = base_and_target(&mut s);
+    run(&mut s, "browser.visibility", json!({"items":["Target"],"visible":false}));
+    let params = json!({"sketch":sketch,"distance":5,"direction":"negative","operation":"cut"});
+    let extrude = run(&mut s, "solid.extrude", params.clone())["feature"].as_u64().unwrap();
+    assert_eq!(s.doc.feature(extrude).unwrap().participants, ["Base"], "the shown bodies, while one is hidden");
+    run(&mut s, "timeline.redefine", json!({"feature":extrude,"command":"solid.extrude","params":params.clone()}));
+    assert_eq!(s.doc.feature(extrude).unwrap().participants, ["Base"], "an edit that doesn't ask for All keeps them");
+    let mut all = params;
+    all["all_bodies_touched"] = json!(true);
+    run(&mut s, "timeline.redefine", json!({"feature":extrude,"command":"solid.extrude","params":all}));
+    assert!(s.doc.feature(extrude).unwrap().participants.is_empty(), "{:?}", s.doc.feature(extrude).unwrap().participants);
+}
+
+/// To Object on a construction plane has no face, so no body to join (#8527): its point, the
+/// plane's origin, sits on a corner of the target here, and the target is still no default target.
+#[test]
+fn a_join_to_a_construction_plane_adds_no_body_to_its_targets() {
+    let mut s = Session::default();
+    let sketch = base_and_target(&mut s);
+    run(&mut s, "construct.plane.offset", json!({"base":"XY","offset":40,"name":"Lid"}));
+    let extrude = run(&mut s, "solid.extrude", json!({"sketch":sketch,"to":"Lid","operation":"join"}))["feature"].clone();
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert_eq!(join_scope(&s, &extrude).0, ["Base"]);
+    assert_eq!(s.model.state().bodies.len(), 2, "the target, which the extrusion meets face to face, stays its own body");
+}
+
+/// The body an edit finds the extrude runs to is the one the extrude joins: at a point two bodies'
+/// faces share, the extrude's stored face name decides. An older Join To Object joins that body
+/// whatever its targets say, hidden or not, so its edit names a hidden one too; a Join made since
+/// leaves a hidden body to be picked.
+#[test]
+fn the_body_an_edit_finds_a_join_to_object_runs_to_is_the_one_it_joins() {
+    for (apart, hidden) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut s = Session::default();
+        let sketch = base_and_target(&mut s);
+        // A block whose top meets the target's bottom corner at the picked point.
+        run(&mut s, "solid.box", json!({"corner":[40,0,30],"length":10,"width":10,"height":10,"body_name":"Block"}));
+        if hidden {
+            run(&mut s, "browser.visibility", json!({"items":["Target"],"visible":false}));
+        }
+        let extrude = run(
+            &mut s,
+            "solid.extrude",
+            json!({"sketch":sketch,"to":[40,0,40],"operation":"join","targets":["Base"],"to_body_apart":apart}),
+        )["feature"]
+            .as_u64()
+            .unwrap();
+        let found = crate::feature_to_object_target(&s, extrude, false);
+        let expected = (!apart || !hidden).then(|| "Target".to_string());
+        assert_eq!(found, expected, "to_body_apart: {apart}, hidden: {hidden}");
+        if !apart {
+            let state = s.model.state();
+            assert!(state.body("Target").is_none() && state.body("Block").is_some(), "the target is the body it joins");
+        }
+    }
+}
+
+/// A Join To Object made before the body it runs to became one of its targets (format 40 up to
+/// this change: no `to_body_apart`) still joins that body whatever its targets say: on opening,
+/// and through an edit that doesn't say otherwise. The Extrude window's edit, which says
+/// `to_body_apart: true`, makes its targets alone decide.
+#[test]
+fn join_extrude_to_another_body_made_before_it_was_a_target_still_joins_it() {
+    let mut s = Session::default();
+    let sketch = base_and_target(&mut s);
+    let params = json!({"sketch":sketch,"to":[20,20,40],"operation":"join","targets":["Base"],"to_body_apart":false});
+    let extrude = run(&mut s, "solid.extrude", params.clone())["feature"].clone();
+    check_target_joined(&s, true);
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    assert!(saved["features"].as_array().unwrap().iter().all(|f| f["extent"].get("to_body_apart").is_none()), "saved as older designs are");
+    saved["format"] = json!("solidcraft/61");
+    saved.as_object_mut().unwrap().remove("format_pending");
+    let mut old = Session::new(solidcraft_doc::format::read(&saved.to_string()).unwrap());
+    check_target_joined(&old, true);
+    let mut unsaid = params.clone();
+    unsaid.as_object_mut().unwrap().remove("to_body_apart");
+    run(&mut old, "timeline.redefine", json!({"feature":extrude,"command":"solid.extrude","params":unsaid}));
+    check_target_joined(&old, true);
+    assert_eq!(join_scope(&old, &extrude), (vec!["Base".to_string()], false));
+    let mut apart = params;
+    apart["to_body_apart"] = json!(true);
+    run(&mut old, "timeline.redefine", json!({"feature":extrude,"command":"solid.extrude","params":apart}));
+    check_target_joined(&old, false);
+    assert!(old.execute("solid.extrude", &json!({"sketch":sketch,"to":[20,20,40],"operation":"join","to_body_apart":"no"})).is_err());
 }
 
 /// #19671: a Join To Object that names its Target Bodies joins only those: the body it runs to
 /// stays its own body, and the design keeps two bodies.
 #[test]
 fn join_extrude_to_another_body_keeps_that_body_apart() {
-    let (mut s, sketch) = base_and_target();
+    let mut s = Session::default();
+    let sketch = base_and_target(&mut s);
     // The face to run to is on the target body: the join takes the profile into the base and
     // stops there, leaving the target its own body.
     run(&mut s, "solid.extrude", json!({"sketch":sketch,"to":[20,20,40],"operation":"join","targets":["Base"]}));
@@ -347,7 +523,8 @@ fn join_extrude_to_another_body_keeps_that_body_apart() {
 /// its targets, which is what every Join To Object did before (#6424).
 #[test]
 fn join_extrude_to_another_body_joins_that_body_on_request() {
-    let (mut s, sketch) = base_and_target();
+    let mut s = Session::default();
+    let sketch = base_and_target(&mut s);
     run(&mut s, "solid.extrude", json!({"sketch":sketch,"to":[20,20,40],"operation":"join","targets":["Base"],"to_body_apart":false}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     let state = s.model.state();
@@ -361,7 +538,8 @@ fn join_extrude_to_another_body_joins_that_body_on_request() {
 /// bodies the edit names are the ones it joins.
 #[test]
 fn a_redefine_that_adds_the_to_object_keeps_the_body_it_runs_to_apart() {
-    let (mut s, sketch) = base_and_target();
+    let mut s = Session::default();
+    let sketch = base_and_target(&mut s);
     // The plain extrude: a distance, no object to run to.
     let extrude = run(&mut s, "solid.extrude", json!({"sketch":sketch,"distance":10,"operation":"join","targets":["Base"]}))["feature"].clone();
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
@@ -383,7 +561,8 @@ fn a_redefine_that_adds_the_to_object_keeps_the_body_it_runs_to_apart() {
 /// operation that never joins that body, is refused with the reason.
 #[test]
 fn to_body_apart_needs_a_join_to_an_object() {
-    let (mut s, sketch) = base_and_target();
+    let mut s = Session::default();
+    let sketch = base_and_target(&mut s);
     // No To Object: nothing to keep apart.
     let error = s
         .execute("solid.extrude", &json!({"sketch":sketch,"distance":10,"operation":"join","targets":["Base"],"to_body_apart":true}))
@@ -395,19 +574,27 @@ fn to_body_apart_needs_a_join_to_an_object() {
     assert!(error.contains("to_body_apart"), "{error}");
 }
 
-/// A Join that runs to a body on its second side (`to2`) keeps that body apart as the first
-/// side's does: the call names its targets, so they alone take the tool, and `to_body_apart`
-/// may say so. The base and the target, with a body under the base for the second side.
+/// A Join whose second side (`to2`) runs to another body treats that body as the first side's
+/// (#24929): it joins only as one of the targets, and a call that names none gets it among them,
+/// with the body the sketch is on. `to_body_apart: false`, what older designs keep, joins it
+/// whatever the targets say, through an edit too. The base and the target, with a body under the
+/// base for the second side.
 #[test]
 fn a_join_whose_second_side_runs_to_another_body_keeps_that_body_apart() {
-    let under = |s: &mut Session| {
-        run(s, "solid.box", json!({"corner":[0,0,-30],"length":40,"width":40,"height":10,"body_name":"Under"}));
+    let start = || {
+        let mut s = Session::default();
+        let sketch = base_and_target(&mut s);
+        run(&mut s, "solid.box", json!({"corner":[0,0,-30],"length":40,"width":40,"height":10,"body_name":"Under"}));
+        (s, sketch)
     };
     let volume = |s: &Session, name: &str| solidcraft_kernel::measure(&s.model.state().body(name).unwrap().body).unwrap().volume;
+    let targets = |s: &Session| {
+        let FeatureKind::Extrude { targets, .. } = &s.doc.features.last().unwrap().kind else { panic!("an extrude") };
+        targets.iter().map(|t| t.0.clone()).collect::<Vec<_>>()
+    };
     // Up 5 mm, and down to the top of the body under the base: 20 x 20 x 25 joined to the base.
     for to_body_apart in [None, Some(true)] {
-        let (mut s, sketch) = base_and_target();
-        under(&mut s);
+        let (mut s, sketch) = start();
         let mut p = json!({"sketch":sketch,"distance":5,"to2":[20,20,-20],"operation":"join","targets":["Base"]});
         if let Some(apart) = to_body_apart {
             p["to_body_apart"] = json!(apart);
@@ -418,16 +605,29 @@ fn a_join_whose_second_side_runs_to_another_body_keeps_that_body_apart() {
         assert!((volume(&s, "Base") - 26_000.0).abs() < 1e-6, "{to_body_apart:?}: the base took the tool: {}", volume(&s, "Base"));
         assert!((volume(&s, "Under") - 16_000.0).abs() < 1e-6, "{to_body_apart:?}: the body under it is untouched");
     }
-    // Both sides to an object: up to the target and down to the body under the base, both kept.
-    let (mut s, sketch) = base_and_target();
-    under(&mut s);
+    // No targets named: the body the sketch is on and the body the second side runs to, stored
+    // as the targets, and both join: 16 000 + 16 000 + 20 x 20 x 25.
+    let (mut s, sketch) = start();
+    run(&mut s, "solid.extrude", json!({"sketch":sketch,"distance":5,"to2":[20,20,-20],"operation":"join"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert_eq!(targets(&s), ["Base", "Under"]);
+    assert_eq!(s.model.state().bodies.len(), 2, "the body under the base joins");
+    assert!((volume(&s, "Base") - 42_000.0).abs() < 1e-6, "the base took it: {}", volume(&s, "Base"));
+    // Both sides to an object, the targets named: up to the target and down to the body under
+    // the base, both kept.
+    let (mut s, sketch) = start();
     run(&mut s, "solid.extrude", json!({"sketch":sketch,"to":[20,20,40],"to2":[20,20,-20],"operation":"join","targets":["Base"]}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     assert_eq!(s.model.state().bodies.len(), 3, "both bodies it runs to stay their own");
     assert!((volume(&s, "Base") - 36_000.0).abs() < 1e-6, "the base took the tool: {}", volume(&s, "Base"));
-    // `false` takes the body under the base too, as a call naming no targets does.
-    let (mut s, sketch) = base_and_target();
-    under(&mut s);
+    // Both sides, no targets named: both bodies it runs to are among the stored targets.
+    let (mut s, sketch) = start();
+    run(&mut s, "solid.extrude", json!({"sketch":sketch,"to":[20,20,40],"to2":[20,20,-20],"operation":"join"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert_eq!(targets(&s), ["Base", "Target", "Under"]);
+    assert_eq!(s.model.state().bodies.len(), 1, "all three join");
+    // `false` takes the body under the base too, whatever the targets say.
+    let (mut s, sketch) = start();
     run(&mut s, "solid.extrude", json!({"sketch":sketch,"distance":5,"to2":[20,20,-20],"operation":"join","targets":["Base"],"to_body_apart":false}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     assert_eq!(s.model.state().bodies.len(), 2, "the body under the base joins");
@@ -450,18 +650,10 @@ fn a_join_whose_second_side_runs_to_another_body_keeps_that_body_apart() {
 #[test]
 fn join_extrude_to_another_body_saved_before_it_joined_keeps_that_body() {
     let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"length":40,"width":40,"height":10,"body_name":"Base"}));
-    run(&mut s, "solid.box", json!({"corner":[0,0,40],"length":40,"width":40,"height":20,"body_name":"Target"}));
-    let sketch = run(&mut s, "sketch.create", json!({"plane":{"face":[20,20,10]}}))["sketch"].as_u64().unwrap();
-    let plane = s.model.state().sketch(sketch).unwrap().plane;
-    let at = |x: f64, y: f64| {
-        let p = plane.to_local(Vec3::new(x, y, 10.0));
-        json!([p.x, p.y])
-    };
-    run(&mut s, "sketch.rectangle.two_point", json!({"p0": at(10.0,10.0), "p1": at(30.0,30.0)}));
-    run(&mut s, "sketch.finish", json!({}));
+    let sketch = base_and_target(&mut s);
     // A feature after the extrude names the body it runs to, as the lid's sketch and moves did.
-    // The join leaves no such body to name, so the move is made first and put last below.
+    // A join that took that body in would leave no such body to name, so the move is made
+    // first and put last below.
     let moved = run(&mut s, "solid.move", json!({"bodies":["Target"],"translate":[0,0,5]}))["feature"].clone();
     // The extrude joins the body it runs to, as every Join To Object did until the call named
     // its targets (#19671); a design saved before that keeps the body apart.
@@ -476,14 +668,7 @@ fn join_extrude_to_another_body_saved_before_it_joined_keeps_that_body() {
     saved["format"] = json!("solidcraft/39");
     saved.as_object_mut().unwrap().remove("format_pending");
     let mut old = Session::new(solidcraft_doc::format::read(&saved.to_string()).unwrap());
-    let check = |s: &Session| {
-        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
-        let state = s.model.state();
-        let volume = |name: &str| solidcraft_kernel::measure(&state.body(name).unwrap().body).unwrap().volume;
-        assert_eq!(state.bodies.len(), 2, "the body the extrude runs to stays its own body");
-        assert!((volume("Base") - 28_000.0).abs() < 1e-6, "the base took the tool: {}", volume("Base"));
-        assert!((volume("Target") - 32_000.0).abs() < 1e-6, "the target is untouched: {}", volume("Target"));
-    };
+    let check = |s: &Session| check_target_joined(s, false);
     check(&old);
     run(
         &mut old,
@@ -493,4 +678,92 @@ fn join_extrude_to_another_body_saved_before_it_joined_keeps_that_body() {
     check(&old);
     // The design saves the choice and opens with it again.
     check(&Session::new(solidcraft_doc::format::read(&old.doc.to_json()).unwrap()));
+}
+
+/// Press Pull with `body` or `face_body` on a curved face touching a planar face of another body
+/// must inspect planarity on the named body and route to `solid.offset_face` with that body.
+#[test]
+fn press_pull_respects_body_for_curved_face_touching_planar_face() {
+    for key in ["body", "face_body"] {
+        let mut s = Session { param_check: crate::schema::ParamCheck::Strict, ..Session::default() };
+        run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":40,"width":20,"height":20,"body_name":"Plate"}));
+        run(&mut s, "solid.cylinder", json!({"base":[20,-10,0],"radius":10,"height":20,"body_name":"Pin"}));
+        let before_plate = s.model.state().body("Plate").unwrap().body.clone();
+
+        // Point [20, 0, 10] lies on both Plate's planar y=0 face and Pin's tangent cylinder wall.
+        let mut params = json!({"face":[20,0,10],"distance":2});
+        params[key] = json!("Pin");
+        run(&mut s, "solid.press_pull", params);
+
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let state = s.model.state();
+        let pin_vol = solidcraft_kernel::measure(&state.body("Pin").unwrap().body).unwrap().volume;
+        let expected_pin = std::f64::consts::PI * 12.0 * 12.0 * 20.0;
+        assert!((pin_vol - expected_pin).abs() < 1e-3, "{key}: expected {expected_pin}, got {pin_vol}");
+        assert!(state.body("Plate").unwrap().body.same(&before_plate), "{key}: Plate must stay untouched");
+    }
+}
+
+/// Press Pull with `body` at a point shared by one body's chamfer face and another body's flat
+/// face must edit the chamfer only when the chamfered body is named, and pull the flat face when
+/// the other body is named.
+#[test]
+fn press_pull_respects_body_for_blend_face_touching_flat_body() {
+    let make = || {
+        let mut s = Session { param_check: crate::schema::ParamCheck::Strict, ..Session::default() };
+        run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":20,"width":20,"height":20,"body_name":"Chamfered"}));
+        run(&mut s, "solid.chamfer", json!({"edges":[[10,20,20]],"distance":4,"body":"Chamfered"}));
+        // A second block whose z=18 bottom face touches the chamfer face at [10, 18, 18].
+        run(&mut s, "solid.box", json!({"corner":[0,18,18],"length":20,"width":10,"height":10,"body_name":"Mate"}));
+        s
+    };
+
+    // Naming Mate pulls Mate's flat bottom face instead of editing Chamfered's chamfer.
+    let mut s = make();
+    let before_chamfered = s.model.state().body("Chamfered").unwrap().body.clone();
+    run(&mut s, "solid.press_pull", json!({"face":[10,18,18],"body":"Mate","distance":2}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let state = s.model.state();
+    assert!(state.body("Chamfered").unwrap().body.same(&before_chamfered), "Chamfered must stay untouched");
+    let mate_vol = solidcraft_kernel::measure(&state.body("Mate").unwrap().body).unwrap().volume;
+    assert!((mate_vol - 2400.0).abs() < 1e-3, "Mate should grow from 2000 to 2400 mm³, got {mate_vol}");
+
+    // Naming Chamfered edits Chamfered's chamfer from 4 mm to 6 mm and leaves Mate untouched.
+    let mut s = make();
+    let before_mate = s.model.state().body("Mate").unwrap().body.clone();
+    let reply = run(&mut s, "solid.press_pull", json!({"face":[10,18,18],"body":"Chamfered","distance":2}));
+    assert!(reply.get("edited").is_some(), "expected chamfer feature edit: {reply}");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let state = s.model.state();
+    assert!(state.body("Mate").unwrap().body.same(&before_mate), "Mate must stay untouched");
+    let expected_chamfered = 8000.0 - 0.5 * 6.0 * 6.0 * 20.0;
+    let ch_vol = solidcraft_kernel::measure(&state.body("Chamfered").unwrap().body).unwrap().volume;
+    assert!((ch_vol - expected_chamfered).abs() < 1e-3, "Chamfered expected {expected_chamfered}, got {ch_vol}");
+}
+
+/// Face-picked `solid.fillet` in a multi-body model infers and saves the owning body (matching
+/// `solid.shell`, `solid.draft`, `face.delete`, and `solid.offset_face`) and stays scoped to it
+/// when another body is edited later.
+#[test]
+fn face_fillet_infers_body_in_multi_body_model() {
+    let mut s = Session { param_check: crate::schema::ParamCheck::Strict, ..Session::default() };
+    run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":20,"width":20,"height":20,"body_name":"A"}));
+    run(&mut s, "solid.box", json!({"corner":[50,0,0],"length":20,"width":20,"height":20,"body_name":"B"}));
+    let before_a = s.model.state().body("A").unwrap().body.clone();
+
+    let reply = run(&mut s, "solid.fillet", json!({"faces":[[60,10,20]],"radius":2}));
+    let fid = reply["feature"].as_u64().unwrap();
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    match &s.doc.feature(fid).unwrap().kind {
+        FeatureKind::Fillet { body, .. } => assert_eq!(body.as_deref(), Some("B"), "expected inferred body B"),
+        other => panic!("expected Fillet, got {other:?}"),
+    }
+    assert!(s.model.state().body("A").unwrap().body.same(&before_a), "A must stay untouched");
+
+    // Re-evaluating after editing A keeps B's face-fillet valid and scoped to B.
+    let vol_b = solidcraft_kernel::measure(&s.model.state().body("B").unwrap().body).unwrap().volume;
+    run(&mut s, "solid.press_pull", json!({"face":[20,10,10],"body":"A","distance":5}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let vol_b_after = solidcraft_kernel::measure(&s.model.state().body("B").unwrap().body).unwrap().volume;
+    assert!((vol_b_after - vol_b).abs() < 1e-6, "B volume changed: {vol_b} -> {vol_b_after}");
 }
