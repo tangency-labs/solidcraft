@@ -10,6 +10,7 @@ mod placed_mesh;
 mod placement_reuse;
 
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
@@ -43,6 +44,15 @@ const FACES_KEPT: usize = 4;
 /// A body's isoparametric curves worked out so far ([`ModelBody::iso_lines`]), with the body they
 /// were worked out on: by face, count each way and display quality.
 type IsoLines = (Option<Body>, std::collections::HashMap<(usize, usize, usize), Arc<[kernel::IsoLine]>>);
+
+/// Which of a body's edges are smooth joins, as far as asked ([`ModelBody::smooth_edges`]): for
+/// each body they were worked out on, the latest first, by display edge, `None` where the kernel
+/// could not tell.
+type SmoothEdges = Vec<(Body, std::collections::HashMap<usize, Option<bool>>)>;
+
+/// How many bodies' smooth joins a body's clones keep ([`ModelBody::smooth_edges`]): clones share
+/// them, and a clone whose body was replaced must not drop the others' answers.
+const SMOOTH_KEPT: usize = 4;
 
 /// O(1) weak identity of a body's lazy rigid mesh placement (if any), preventing ABA reuse
 /// without retaining the placement or triggering tessellation.
@@ -182,6 +192,8 @@ pub struct ModelBody {
     surface: Arc<OnceLock<(Body, bool)>>,
     /// [`ModelBody::iso_lines`] worked out so far, shared by clones.
     iso: Arc<std::sync::Mutex<IsoLines>>,
+    /// [`ModelBody::smooth_edges`] worked out so far, shared by clones.
+    smooth: Arc<std::sync::Mutex<SmoothEdges>>,
     /// What cutting it by tools of a recipe gave (see [`ModelBody::cut`]), the latest first;
     /// shared like the mesh, so every unchanged copy of it in later models knows them too.
     cuts: Arc<std::sync::Mutex<Vec<Cut>>>,
@@ -404,6 +416,7 @@ impl ModelBody {
             measured: Arc::new(OnceLock::new()),
             surface: Arc::new(OnceLock::new()),
             iso: Default::default(),
+            smooth: Default::default(),
             cuts: Default::default(),
             sections: Default::default(),
             repair_issue: None,
@@ -1013,6 +1026,42 @@ impl ModelBody {
         let lines = make()?;
         cache.1.insert(key, lines.clone());
         Ok(lines)
+    }
+
+    /// Whether each of display edges `edges` is a smooth join, its faces meeting tangentially all
+    /// along it, so a blend has nothing to round there ([`kernel::smooth_picks`] at `at(edge)`, a
+    /// point inside the edge). `None` when the kernel cannot tell for one of them.
+    ///
+    /// Worked out once per edge and shared by every clone of this body: a Fillet dialog with a
+    /// picked face asks for the face's edges at every frame it draws, and each ask of the kernel
+    /// reads the whole body's faces again.
+    pub fn smooth_edges(&self, edges: &[usize], at: impl Fn(usize) -> Vec3) -> Option<Vec<bool>> {
+        let work = |edges: &[usize]| {
+            #[cfg(test)]
+            cost_tests::count(|c| c.smooth_edges += 1);
+            kernel::smooth_picks(&self.body, &edges.iter().map(|&e| at(e)).collect::<Vec<_>>()).ok()
+        };
+        let Ok(mut cache) = self.smooth.lock() else { return work(edges) };
+        // This body's answers first: a body replaced in a clone since has answers of its own.
+        match cache.iter().position(|(body, _)| body.same(&self.body)) {
+            Some(i) => cache.get_mut(..=i).into_iter().for_each(|latest| latest.rotate_right(1)),
+            None => {
+                cache.insert(0, (self.body.clone(), Default::default()));
+                cache.truncate(SMOOTH_KEPT);
+            }
+        }
+        let Some((_, known)) = cache.first_mut() else { return work(edges) };
+        let mut missing: Vec<usize> = edges.iter().copied().filter(|e| !known.contains_key(e)).collect();
+        missing.sort_unstable();
+        missing.dedup();
+        if !missing.is_empty() {
+            match work(&missing) {
+                Some(smooth) if smooth.len() == missing.len() => known.extend(missing.into_iter().zip(smooth.into_iter().map(Some))),
+                // A refusal is kept too: a body never changes in place, so it is refused again.
+                _ => known.extend(missing.into_iter().map(|e| (e, None))),
+            }
+        }
+        edges.iter().map(|e| known.get(e).copied().flatten()).collect()
     }
 }
 
@@ -3177,6 +3226,8 @@ pub struct Model {
     placement_local: bool,
     /// A failed sketch shown while it is edited ([`Model::hold_failed_sketch`]).
     held: Option<HeldSketch>,
+    /// The design's weld beads laid on the final state ([`Model::lay_weld_beads`]).
+    beads: crate::weld_beads::Beads,
     /// The [`placement_digest`] each [`pose_only`] feature was last evaluated at, by feature id.
     /// Their fingerprints leave it out, so a pose change doesn't reach the features after them.
     poses: std::collections::HashMap<u64, u64>,
@@ -8427,13 +8478,31 @@ impl Model {
         self.import_digests.heal_digest(id)
     }
 
-    /// The final model state.
+    /// The final model state, with the design's weld beads ([`Model::lay_weld_beads`]).
     pub fn state(&self) -> Arc<ModelState> {
+        let base = self.state_without_beads();
+        self.beads.shown_on(&base).unwrap_or(base)
+    }
+
+    /// The final model state without the weld beads: what the welds are built on.
+    pub(crate) fn state_without_beads(&self) -> Arc<ModelState> {
         let last = self.evaluated_state();
         match &self.held {
             Some(held) if Arc::ptr_eq(&held.base, &last) => held.shown.clone(),
             _ => last,
         }
+    }
+
+    /// Lays the beads of `doc`'s welds on the final state ([`crate::weld_beads`]): each weld built
+    /// where its picks' names find its parts. [`Model::evaluate`] does it; call it again when only
+    /// the welds changed and the timeline was not evaluated. A weld whose settings and parts did
+    /// not change is not built again.
+    pub fn lay_weld_beads(&mut self, doc: &Document) {
+        if self.shown_only {
+            return;
+        }
+        let base = self.state_without_beads();
+        self.beads.lay(doc, &base);
     }
 
     /// The state after the last feature evaluated, without a failed sketch held for its editor.
@@ -8868,6 +8937,7 @@ impl Model {
     pub fn evaluate(&mut self, doc: &Document) {
         let rigor = kernel::rigor::for_design(doc.certify_geometry);
         kernel::with_rigor(rigor, || self.evaluate_at(doc, rigor));
+        self.lay_weld_beads(doc);
     }
 
     /// [`Model::evaluate`] at `rigor`, which the calling thread's kernel work already runs at.
@@ -17305,8 +17375,13 @@ fn named_extrude(plane: &Plane, region: &Region2, start: f64, end: f64, roles: c
     // A side drawn in collinear pieces is one face (#1788), and so is a side along one ellipse
     // or spline, whatever pieces the profile holds it in.
     let curves = sketch.map(crate::config::ExactSketchCurves::new);
+    // A thin wall's offsets of one curve on one side are one wall too, where it says so.
+    let thin = roles.thin;
+    let offset_of =
+        |s: &cad_values::Seg2| thin.and_then(|t| t.owners.iter().find(|(x, _, _)| x == s || x.reversed() == *s)).map(|(_, k, left)| (*k, *left));
     let one_curve = |s: &cad_values::Seg2, t: &cad_values::Seg2| {
         curves.as_ref().is_some_and(|c| c.find_free_form(s).is_some_and(|id| c.find_free_form(t).is_some_and(|other| other == id)))
+            || offset_of(s).is_some_and(|o| offset_of(t) == Some(o))
     };
     let bodies = kernel::extrude_whole_sides(&Plane::XY, std::slice::from_ref(region), start, end, &one_curve)?;
     if *plane == Plane::XY {
@@ -17346,20 +17421,24 @@ fn thin_distances(vals: &BTreeMap<String, Value>, thin: &crate::ThinWall) -> Res
     Ok((inside, outside))
 }
 
+/// Each curve of a thin wall as its exact segments, in the order the wall lists them.
+fn thin_curves(ss: &SolvedSketch, thin: &crate::ThinWall) -> Result<Vec<Vec<cad_values::Seg2>>> {
+    thin.curves
+        .iter()
+        .map(|id| {
+            let ci = ss.sketch.curve_index(id).ok_or_else(|| DocError::Unknown(format!("curve `{id}` of {}", ss.name)))?;
+            Ok(ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci)))
+        })
+        .collect()
+}
+
 /// The regions a thin extrude's wall covers in its sketch.
 pub(crate) fn thin_regions(vals: &BTreeMap<String, Value>, ss: &SolvedSketch, thin: &crate::ThinWall) -> Result<Vec<Region2>> {
     if thin.curves.is_empty() || thin.curves.len() > 1000 {
         return Err(DocError::Invalid("a thin extrude needs 1…1000 sketch curves".into()));
     }
     let (inside, outside) = thin_distances(vals, thin)?;
-    let curves = thin
-        .curves
-        .iter()
-        .map(|id| {
-            let ci = ss.sketch.curve_index(id).ok_or_else(|| DocError::Unknown(format!("curve `{id}` of {}", ss.name)))?;
-            Ok(ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci)))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let curves = thin_curves(ss, thin)?;
     solidcraft_sketch::thin_wall_regions(&curves, inside, outside).map_err(|e| DocError::Invalid(format!("thin wall: {e}")))
 }
 
@@ -17665,7 +17744,19 @@ fn feature_tools_with_constructor(
             let thin_roles = match thin {
                 Some(thin) => {
                     let (inside, outside) = thin_distances(vals, thin)?;
-                    Some(crate::lineage::ThinWallRoles { curves: thin.curves.clone(), distances: [inside, outside] })
+                    // With whole curves, the offset pieces of one spline or ellipse on one side
+                    // are one wall, named by the curve and the side.
+                    let owners = if thin.whole_curves {
+                        let curves = thin_curves(&ss, thin)?;
+                        regions
+                            .iter()
+                            .flat_map(|r| solidcraft_sketch::offset_owners(&curves, r, inside, outside))
+                            .filter_map(|(seg, k)| k.map(|(k, left)| (seg, k, left)))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    Some(crate::lineage::ThinWallRoles { curves: thin.curves.clone(), distances: [inside, outside], owners })
                 }
                 None => None,
             };
@@ -18581,7 +18672,7 @@ fn feature_tools_with_constructor(
             }
             Ok(tools)
         }
-        FeatureKind::Revolve { sketch, profiles, axis, angle, angle2, symmetric, convention, join_profile_arcs, to, .. } => {
+        FeatureKind::Revolve { sketch, profiles, axis, angle, angle2, symmetric, convention, join_profile_arcs, join_profile_curves, to, .. } => {
             let ss = constructor_profile_in_frame(doc, require_sketch(doc, st, sketch.0, "sketch")?, f)?;
             let regions = solidcraft_sketch::merge_regions(&select_profiles(&ss, profiles)?);
             let (o, d) = revolve_axis(
@@ -18638,12 +18729,25 @@ fn feature_tools_with_constructor(
                 })
                 .collect::<Result<Vec<_>>>()?;
             let (operation, _) = feature_op(f);
-            let revolve = if *join_profile_arcs {
-                kernel::revolve_joining_arcs
-            } else if operation == Operation::NewBody {
-                kernel::revolve_whole
-            } else {
-                kernel::revolve
+            // A side along one ellipse or spline is one face, whatever pieces the profile holds it
+            // in, as Extrude makes it one wall (#11687): a fit spline through 96 points turned into
+            // 95 faces, each ring between two of them an edge (#27291). A Revolve saved before
+            // `join_profile_curves` keeps a face per span, and one saved before
+            // `join_profile_arcs` a face per piece of its arcs too.
+            let curves = crate::config::ExactSketchCurves::new(&ss);
+            let one_curve = |s: &cad_values::Seg2, t: &cad_values::Seg2| {
+                curves.find_free_form(s).is_some_and(|id| curves.find_free_form(t).is_some_and(|other| other == id))
+            };
+            let revolve = |plane: &Plane, regions: &[Region2], o: Vec2, d: Vec2, angle: f64| {
+                if *join_profile_curves {
+                    kernel::revolve_joining_arcs_and_curves(plane, regions, o, d, angle, &one_curve)
+                } else if *join_profile_arcs {
+                    kernel::revolve_joining_arcs(plane, regions, o, d, angle)
+                } else if operation == Operation::NewBody {
+                    kernel::revolve_whole(plane, regions, o, d, angle)
+                } else {
+                    kernel::revolve(plane, regions, o, d, angle)
+                }
             };
             let axis_w = ss.plane.dir_to_world(d);
             let origin_w = ss.plane.to_world(o);
@@ -19812,7 +19916,7 @@ fn rotate(groups: &[Vec<kernel::PathSeg>], k: usize) -> Vec<kernel::PathSeg> {
 /// The point of the record curve `c` on `[t0, t1]` nearest `p`, and the parameter there: the
 /// curve sampled and the nearest sample's piece narrowed.
 fn closest_on_curve(c: &solidcraft_kernel::api::record::brep::Curve, [t0, t1]: [f64; 2], p: Vec3) -> Option<(f64, Vec3)> {
-    let eval = solidcraft_kernel::services::brep::eval::CurveEval::new(c).ok()?;
+    let eval = solidcraft_kernel::record_eval().curve(c).ok()?;
     /// Samples along the curve to find the nearest piece.
     const SAMPLES: usize = 64;
     let step = (t1 - t0) / SAMPLES as f64;
@@ -20257,10 +20361,11 @@ fn scale_keeps_thread(t: &ThreadInfo, origin: Vec3, eff: [f64; 3]) -> bool {
 }
 
 /// Scaling a body by any factor other than 1 invalidates its thread records (the scaled faces no
-/// longer match the recorded standard diameter, pitch, or axis). Drop them and warn once per
+/// longer match the recorded standard diameter, pitch, or axis), cosmetic and modelled alike: a
+/// scaled groove is no longer that standard thread either (#27481). Drop them and warn once per
 /// scaled body that carried threads.
 fn drop_scaled_threads(st: &mut ModelState, bodies: &[crate::BodyName], origin: Vec3, k: [f64; 3], warning: &mut Option<String>) {
-    if st.threads.is_empty() || bodies.is_empty() || k == [1.0, 1.0, 1.0] {
+    if (st.threads.is_empty() && st.modelled_threads.is_empty()) || bodies.is_empty() || k == [1.0, 1.0, 1.0] {
         return;
     }
     let mut unique: Vec<&str> = Vec::new();
@@ -20292,6 +20397,19 @@ fn drop_scaled_threads(st: &mut ModelState, bodies: &[crate::BodyName], origin: 
         dropped_by_body.entry(key).or_default().push(t.designation.clone());
         false
     });
+    for made in st.modelled_threads.values_mut() {
+        made.retain(|t| {
+            let Some((&key, &count)) = counts.get_key_value(t.body.as_str()) else {
+                return true;
+            };
+            if scale_keeps_thread(t, origin, eff_of(count)) {
+                return true;
+            }
+            dropped_by_body.entry(key).or_default().push(t.designation.clone());
+            false
+        });
+    }
+    st.modelled_threads.retain(|_, made| !made.is_empty());
     for name in unique {
         let Some(dropped) = dropped_by_body.get(name) else { continue };
         match dropped.as_slice() {
@@ -29681,9 +29799,10 @@ fn lost_turn_line(origin: Vec3, axis: Vec3, why: String, warning: &mut Option<St
 /// The thread record is the thread's place on the body. A plain move carries the body and would
 /// leave that place behind, so the record is carried by the same motion and stays the thread
 /// feature's. The body transform runs once per listing, so a name listed more than once takes
-/// the motion once for each; a step the motion cannot place leaves the record as it was.
+/// the motion once for each; a step the motion cannot place leaves the record as it was. A
+/// modelled thread's record is carried as a cosmetic one's is (#27481).
 fn move_threads(st: &mut ModelState, bodies: &[crate::BodyName], m: &Mat) {
-    for t in &mut st.threads {
+    for t in st.threads.iter_mut().chain(st.modelled_threads.values_mut().flatten()) {
         let n = bodies.iter().filter(|name| **name == t.body).count();
         let mut moved = (n > 0).then(|| t.clone());
         for _ in 0..n {
