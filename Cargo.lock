@@ -6882,6 +6882,7 @@ dependencies = [
  "cad-geom",
  "cad-values",
  "serde",
+ "syn 3.0.6",
 ]
 
 [[package]]
