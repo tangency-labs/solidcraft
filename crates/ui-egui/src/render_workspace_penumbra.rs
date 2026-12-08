@@ -41,9 +41,9 @@ pub(super) fn controls(app: &mut SolveApp, ui: &mut egui::Ui) {
     if !enabled() || !prepare::enabled(app) {
         return;
     }
-    use crate::ui_kit::{Button, button};
+    use crate::ui_kit;
     let label = tr!(app, "render.penumbra.title");
-    crate::ui_kit::section(ui, "penumbra_experimental", label, false, |ui| {
+    ui_kit::section(ui, "penumbra_experimental", label, false, |ui| {
         ui.small(tr!(app, "render.penumbra.help"));
         if app.render_workspace.view.method != ImageMethod::GpuRaytrace {
             ui.small(tr!(app, "render.penumbra.method"));
@@ -51,7 +51,7 @@ pub(super) fn controls(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         match &app.render_workspace.penumbra_host {
             PathHost::NotStarted => {
-                if button(ui, tr!(app, "render.penumbra.start_device"), Button::Normal).clicked() {
+                if ui_kit::button(ui, tr!(app, "render.penumbra.start_device"), ui_kit::Button::Normal).clicked() {
                     app.render_workspace.penumbra_host.start(|| solidcraft_gpu::wavefront::host().map_err(|e| e.to_string()));
                     ui.ctx().request_repaint();
                 }
@@ -74,11 +74,11 @@ pub(super) fn controls(app: &mut SolveApp, ui: &mut egui::Ui) {
         let manual = app.render_workspace.penumbra_manual;
         let mut next = manual;
         let manual_label = tr!(app, "render.penumbra.manual");
-        crate::ui_kit::checkbox(ui, manual_label, &mut next);
+        ui_kit::checkbox(ui, manual_label, &mut next);
         app.render_workspace.penumbra_manual = next;
         let enabled = ready(app);
-        let check = button(ui, tr!(app, "cmd.render_preflight"), Button::Enabled(enabled)).clicked();
-        let start = button(ui, tr!(app, "render.penumbra.render"), Button::Enabled(enabled)).clicked();
+        let check = ui_kit::button(ui, tr!(app, "cmd.render_preflight"), ui_kit::Button::Enabled(enabled)).clicked();
+        let start = ui_kit::button(ui, tr!(app, "render.penumbra.render"), ui_kit::Button::Enabled(enabled)).clicked();
         let result = if check {
             request(app, next).and_then(|params| prepare::begin_ui(app, Kind::Check, params))
         } else if start {
