@@ -186,16 +186,8 @@ fn recorded_feature(cmd: &str, raw: &Map<String, Value>) -> Result<Feature> {
     Ok(f)
 }
 
-/// Capture persistent face and edge names from the current model state when a `timeline.add`
-/// definition omits them (`timeline.inspect` strips `face_names`/`edge_names`/`edge_refs` as
-/// non-editable metadata, and hand-written definitions supply only coordinates; #28744).
-/// Any `face_names`, `edge_names`, or `edge_refs` explicitly present in the recorded step (and
-/// `plain_face_names: true`) are kept verbatim so exported scripts replay unchanged.
-fn capture_pick_names(s: &mut Session, step_raw: &Map<String, Value>, f: &mut Feature) {
-    let need_edge_names = !step_raw.contains_key("edge_names") && f.edge_names.is_empty();
-    let need_edge_refs = need_edge_names && !step_raw.contains_key("edge_refs") && f.edge_refs.is_empty();
-    let need_face_names = !step_raw.contains_key("face_names") && !f.plain_face_names && f.face_names.is_empty() && !f.kind.face_points().is_empty();
-    let has_edge_picks = match &f.kind {
+fn has_edge_picks(kind: &FeatureKind) -> bool {
+    match kind {
         FeatureKind::Fillet { edges, .. }
         | FeatureKind::Chamfer { edges, .. }
         | FeatureKind::Dogbone { edges, .. }
@@ -208,7 +200,19 @@ fn capture_pick_names(s: &mut Session, step_raw: &Map<String, Value>, f: &mut Fe
             !bends.is_empty()
         }
         _ => false,
-    };
+    }
+}
+
+/// Capture persistent face and edge names from the current model state when a `timeline.add`
+/// definition omits them (`timeline.inspect` strips `face_names`/`edge_names`/`edge_refs` as
+/// non-editable metadata, and hand-written definitions supply only coordinates; #28744).
+/// Any `face_names`, `edge_names`, or `edge_refs` explicitly present in the recorded step (and
+/// `plain_face_names: true`) are kept verbatim so exported scripts replay unchanged.
+fn capture_pick_names(s: &mut Session, step_raw: &Map<String, Value>, f: &mut Feature) {
+    let need_edge_names = !step_raw.contains_key("edge_names") && f.edge_names.is_empty();
+    let need_edge_refs = need_edge_names && !step_raw.contains_key("edge_refs") && f.edge_refs.is_empty();
+    let need_face_names = !step_raw.contains_key("face_names") && !f.plain_face_names && f.face_names.is_empty() && !f.kind.face_points().is_empty();
+    let has_edge_picks = has_edge_picks(&f.kind);
     if !need_face_names && !(has_edge_picks && (need_edge_names || need_edge_refs)) {
         return;
     }
@@ -579,6 +583,21 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
                 // The feature keeps its id; its references follow the items to
                 // the ids the replay gives them.
                 let mut feature = serde_json::to_value(f).map_err(|e| EngineError::Other(e.to_string()))?;
+                // Preserve explicitly empty saved pick lists so replaying a script exported from
+                // an older design does not synthesize names that were absent in the original (#28744).
+                if let Some(o) = feature.as_object_mut() {
+                    if has_edge_picks(&f.kind) {
+                        if f.edge_names.is_empty() {
+                            o.insert("edge_names".into(), Value::Array(Vec::new()));
+                        }
+                        if f.edge_refs.is_empty() {
+                            o.insert("edge_refs".into(), Value::Array(Vec::new()));
+                        }
+                    }
+                    if !f.kind.face_points().is_empty() && !f.plain_face_names && f.face_names.is_empty() {
+                        o.insert("face_names".into(), Value::Array(Vec::new()));
+                    }
+                }
                 remap_replay_refs(&mut feature, &comp_map, &occ_map)?;
                 let mut params = json!({"feature": feature});
                 if let (Some(list), Some(o)) = (brings.get(&f.id), params.as_object_mut()) {
