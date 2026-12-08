@@ -8,8 +8,24 @@ use crate::ui_kit;
 use crate::ui_kit::BackingTooltipExt as _;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const COMMIT: &str = env!("SOLIDCRAFT_COMMIT");
-pub const BUILD_DATE: &str = env!("SOLIDCRAFT_BUILD_DATE");
+static BUILD: std::sync::OnceLock<(&'static str, &'static str)> = std::sync::OnceLock::new();
+
+/// Records the running program's commit (short, with `+` when its tree had changes) and its UTC
+/// build date (`YYYY-MM-DD`). The program stamps both in its own build script and calls this when
+/// it starts, so a new commit rebuilds the program and not this crate. The first call wins.
+pub fn set_build(commit: &'static str, date: &'static str) {
+    let _ = BUILD.set((commit, date));
+}
+
+/// The commit [`set_build`] recorded: `"unknown"` without Git, or before a program set it (tests).
+pub fn commit() -> &'static str {
+    BUILD.get().map_or("unknown", |build| build.0)
+}
+
+/// The build date [`set_build`] recorded, `"unknown"` like [`commit`].
+pub fn build_date() -> &'static str {
+    BUILD.get().map_or("unknown", |build| build.1)
+}
 /// The user and developer guide (docs/book, published by .github/workflows/pages.yml).
 pub const DOCS_URL: &str = "https://docs.solidcraft.io/";
 const ATTRIBUTION: &str = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/ATTRIBUTION.md"));
@@ -43,7 +59,9 @@ pub(crate) fn diagnostics_for_session(
     let renderer = if has_gpu { "GPU" } else { "CPU" };
     let count = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     format!(
-        "SolidCraft {VERSION} ({COMMIT}, built {BUILD_DATE})\nOS: {} {}\nRenderer: {renderer}{}\n{}\nWindow: {}\nDesign: {} ({}, {}){}",
+        "SolidCraft {VERSION} ({}, built {})\nOS: {} {}\nRenderer: {renderer}{}\n{}\nWindow: {}\nDesign: {} ({}, {}){}",
+        commit(),
+        build_date(),
         std::env::consts::OS,
         std::env::consts::ARCH,
         gpu.map(|g| format!(", {g}")).unwrap_or_default(),
@@ -228,7 +246,7 @@ fn about(app: &mut SolveApp, ctx: &egui::Context) {
         .cards(2.0)
         .actions("", "ui.close", None)
         .show(ctx, true, |ui| {
-            ui_kit::text(ui, &tr!("help.build", version = VERSION, commit = COMMIT, date = BUILD_DATE), ui_kit::Text::Report("version", false));
+            ui_kit::text(ui, &tr!("help.build", version = VERSION, commit = commit(), date = build_date()), ui_kit::Text::Report("version", false));
             ui_kit::text(
                 ui,
                 solidcraft_ui_text::tr_label("Open-source parametric 3D CAD in Rust. Licensed MIT OR Apache-2.0."),
@@ -330,7 +348,7 @@ mod tests {
 
     #[test]
     fn about_knows_its_build_and_diagnostics_say_where_it_runs() {
-        assert!(!COMMIT.is_empty() && BUILD_DATE.len() == 10, "{COMMIT} {BUILD_DATE}");
+        assert!(!commit().is_empty() && !build_date().is_empty(), "{} {}", commit(), build_date());
         assert!(ATTRIBUTION.contains("ATTRIBUTION") || ATTRIBUTION.contains("Attribution"));
         let app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         let d = diagnostics(&app);

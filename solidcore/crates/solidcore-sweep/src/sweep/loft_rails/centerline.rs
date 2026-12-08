@@ -57,8 +57,9 @@ use super::{
 };
 use crate::error::Result;
 use crate::kernel::Kernel;
-use crate::math::{Point3, Vec3};
+use crate::math::{Point2, Point3, Vec3};
 use crate::nurbs::crv_basic::Curve as NurbCurve;
+use crate::prism::profile::Loop2;
 use crate::sweep::api_surfaces::SkinPrimitive;
 use crate::sweep::stations::{
     apply, fractions, stations, transpose_rotation, Laws, Path, Station, Stop,
@@ -306,4 +307,92 @@ pub fn loft_centerline(
         wires: wires.len(),
         crossings,
     })
+}
+
+/// A section a single rail may run through the middle of: a point of its plane, two unit axes in
+/// it square to each other, and its outline, a closed loop in those axes.
+#[derive(Debug, Clone, Copy)]
+pub struct OutlinedPlane<'a> {
+    /// A point of the plane, the outline's origin.
+    pub origin: Point3,
+    /// The first axis.
+    pub x: Vec3,
+    /// The second axis.
+    pub y: Vec3,
+    /// The section's outline on the plane.
+    pub outline: &'a Loop2,
+}
+
+/// Whether the polyline `rail` runs through the middle of every one of `sections` (in the loft's
+/// order) rather than along their outlines: from one of its ends it crosses each section's plane
+/// in turn, each after the last, at a point inside the outline ([`Loop2::holds`]) and more than
+/// a tolerance from it: 10⁻⁴ of the rail's size, at least [`super::RELATIVE_TOLERANCE_FLOOR`]. Such a rail touches no section, so it cannot guide a loft; it is the loft's
+/// centerline, a curve from the middle of the first section to the middle of the last.
+///
+/// `false` for fewer than two sections or two points, anything not finite, axes that are not
+/// square, an outline the even-odd test cannot decide there, and an outline with a free-form
+/// segment (its distance has no closed form here, so the rail is left a guide rail).
+#[must_use]
+pub fn rail_through_middles(sections: &[OutlinedPlane], rail: &[Point3]) -> bool {
+    let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+    if sections.len() < 2 || rail.len() < 2 || !rail.iter().all(|p| finite(*p)) {
+        return false;
+    }
+    let Some(&start) = rail.first() else {
+        return false;
+    };
+    let (lo, hi) = rail.iter().fold((start, start), |(lo, hi), p| {
+        (
+            Vec3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z)),
+            Vec3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z)),
+        )
+    });
+    let tol = ((hi - lo).length() * 1e-4).max(super::RELATIVE_TOLERANCE_FLOOR);
+    let planes: Option<Vec<(Vec3, &OutlinedPlane)>> = sections
+        .iter()
+        .map(|s| {
+            let ok = finite(s.origin) && finite(s.x) && finite(s.y) && s.x.dot(s.y).abs() <= 1e-9;
+            let n = s.x.cross(s.y).length_and_unit().map(|(_, n)| n);
+            n.filter(|_| ok).map(|n| (n, s))
+        })
+        .collect();
+    let Some(planes) = planes else { return false };
+    let through = |points: &[Point3]| {
+        // The crossing walked to so far: the rail's piece and the fraction along it.
+        let mut cursor = (0usize, 0.0f64);
+        planes.iter().all(|(n, s)| {
+            let side = |q: Point3| (q - s.origin).dot(*n);
+            let mut hit = None;
+            for (i, w) in points.windows(2).enumerate().skip(cursor.0) {
+                let &[a, b] = w else { continue };
+                let (fa, fb) = (side(a), side(b));
+                let from = if i == cursor.0 { cursor.1 } else { 0.0 };
+                let t = if i == 0 && from == 0.0 && fa.abs() <= tol {
+                    0.0
+                } else if fb.abs() <= tol {
+                    1.0
+                } else if fa * fb < 0.0 {
+                    fa / (fa - fb)
+                } else {
+                    continue;
+                };
+                if t > from || (i == 0 && t == 0.0 && cursor == (0, 0.0)) {
+                    hit = Some((i, t, a + (b - a) * t));
+                    break;
+                }
+            }
+            let Some((i, t, at)) = hit else { return false };
+            cursor = (i, t);
+            let d = at - s.origin;
+            let p = Point2::new(d.dot(s.x), d.dot(s.y));
+            let near = s
+                .outline
+                .segs
+                .iter()
+                .map(|g| g.distance_to(p))
+                .try_fold(f64::INFINITY, |m, d| d.map(|d| m.min(d)));
+            s.outline.holds(p) == Some(true) && near.is_some_and(|d| d > tol)
+        })
+    };
+    through(rail) || through(&rail.iter().rev().copied().collect::<Vec<_>>())
 }

@@ -4,8 +4,10 @@
 //! are ordinary sketch lines and arcs. The 3D Line, Arc, Spline, Control Point Spline and Point
 //! commands have their own tools: every point they take is a world point, with no on-plane
 //! downgrade.
-//! A drawn 3D point drags parallel to the sketch plane, as other sketch points do; moving along
-//! X, Y or Z is Move/Copy's job (its triad, `sketch.move` with `z`). A control point spline drawn
+//! A drawn 3D point drags in the plane of the view (the plane through the point that faces the
+//! camera), as the centre ball of Move/Copy's triad does, so it follows the pointer from every
+//! view direction (#27651); moving along X, Y or Z is Move/Copy's job (its triad, `sketch.move`
+//! with `z`). A control point spline drawn
 //! in 3D shows its control polygon, dashed: its inner control points lie off the curve.
 //! The 3D Blend Curve tool takes two curve ends instead of points: an end of a curve drawn in 3D
 //! or of a model edge included in the sketch, each picked near where it is on screen, and it shows
@@ -614,7 +616,7 @@ pub fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2) -> bool {
     let how = if app.preferences.sketch_move_classic {
         "drag an arrow (X, Y, Z) or the square (in the sketch plane)"
     } else {
-        "drag it to move it parallel to the sketch plane, or use Move/Copy to move it along X, Y or Z"
+        "drag it to move it in the plane of the view, or use Move/Copy to move it along X, Y or Z"
     };
     app.set_tool_hint(format!(
         "{w} at {}, {}, {}: {how}; Delete removes it",
@@ -633,10 +635,14 @@ pub fn delete_selected(app: &mut SolveApp) -> bool {
     true
 }
 
-/// A drag in progress: its axis or plane, the undo depth when it began and the pointer's offset.
+/// A drag in progress: its axis or its plane's normal, the undo depth when it began and the
+/// pointer's offset.
 #[derive(Clone, Copy)]
 struct Drag {
     axis: Option<Vec3>,
+    /// The drag plane's normal when there is no axis: the view direction at the press, or the
+    /// sketch plane's normal for the square of the older handles.
+    normal: Vec3,
     depth: usize,
     grab: Vec3,
 }
@@ -646,34 +652,38 @@ pub fn drag_start(app: &SolveApp, proj: &Proj, press: Pos2) -> bool {
     if !active(app) {
         return false;
     }
-    let (axis, p) = if app.preferences.sketch_move_classic {
+    // The view direction at the press: the drag plane faces the camera for the whole drag.
+    let view = proj.ray(press).1;
+    let (axis, normal, p) = if app.preferences.sketch_move_classic {
         let Some((axis, _, _)) = handles(app, proj).into_iter().find(|(_, tip, _)| tip.distance(press) < 9.0) else { return false };
         let Some((_, _, p)) = selected(app) else { return false };
-        (axis, p)
+        // The older handles' square stays in the sketch plane, as its hint says.
+        (axis, sketch_normal(app).unwrap_or(view), p)
     } else {
         let Some((w, i, p)) = drawn_at(app, proj, press) else { return false };
         SELECTED.with(|t| *t.borrow_mut() = Some((w, i)));
-        (None, p)
+        (None, view, p)
     };
-    let grab = target(app, proj, press, axis, p).map(|g| p - g).unwrap_or(Vec3::ZERO);
-    DRAG.with(|d| *d.borrow_mut() = Some(Drag { axis, depth: app.session.undo.len(), grab }));
+    let grab = target(proj, press, axis, normal, p).map(|g| p - g).unwrap_or(Vec3::ZERO);
+    DRAG.with(|d| *d.borrow_mut() = Some(Drag { axis, normal, depth: app.session.undo.len(), grab }));
     true
 }
 
-/// Where the pointer puts the point: along `axis` through `p`, or in the plane through `p`
-/// parallel to the sketch plane.
-fn target(app: &SolveApp, proj: &Proj, pos: Pos2, axis: Option<Vec3>, p: Vec3) -> Option<Vec3> {
-    let (o, d) = proj.ray(pos);
-    if let Some(u) = axis {
-        let w0 = p - o;
-        let (a, b, c) = (u.dot(u), u.dot(d), d.dot(d));
-        let den = a * c - b * b;
-        return (den.abs() >= 1e-12).then(|| p + u * ((b * d.dot(w0) - c * u.dot(w0)) / den));
-    }
+/// The open sketch's plane normal, in the world.
+fn sketch_normal(app: &SolveApp) -> Option<Vec3> {
     let st = crate::open_meshing::session_world(&app.session);
-    let n = app.session.active_sketch.and_then(|s| st.sketch(s))?.plane.normal();
-    let den = d.dot(n);
-    (den.abs() > 1e-12).then(|| o + d * ((p - o).dot(n) / den))
+    Some(app.session.active_sketch.and_then(|s| st.sketch(s))?.plane.normal())
+}
+
+/// Where the pointer puts the point: along `axis` through `p`, or in the plane through `p` with
+/// `normal` (the view direction: the plane faces the camera, so the pointer's ray always meets it).
+fn target(proj: &Proj, pos: Pos2, axis: Option<Vec3>, normal: Vec3, p: Vec3) -> Option<Vec3> {
+    let Some(u) = axis else { return crate::gizmo::on_plane(proj, pos, p, normal) };
+    let (o, d) = proj.ray(pos);
+    let w0 = p - o;
+    let (a, b, c) = (u.dot(u), u.dot(d), d.dot(d));
+    let den = a * c - b * b;
+    (den.abs() >= 1e-12).then(|| p + u * ((b * d.dot(w0) - c * u.dot(w0)) / den))
 }
 
 pub fn dragging() -> bool {
@@ -681,9 +691,9 @@ pub fn dragging() -> bool {
 }
 
 pub fn drag_to(app: &mut SolveApp, proj: &Proj, pos: Pos2) {
-    let Some(Drag { axis, depth, grab }) = DRAG.with(|d| *d.borrow()) else { return };
+    let Some(Drag { axis, normal, depth, grab }) = DRAG.with(|d| *d.borrow()) else { return };
     let Some((w, i, p)) = selected(app) else { return };
-    let Some(to) = target(app, proj, pos, axis, p).map(|t| t + grab) else { return };
+    let Some(to) = target(proj, pos, axis, normal, p).map(|t| t + grab) else { return };
     if app.session.execute("sketch.move3d", &json!({"wire": w, "index": i, "to": [to.x, to.y, to.z]})).is_ok() {
         app.session.undo.truncate(depth + 1);
     }

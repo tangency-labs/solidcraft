@@ -102,6 +102,7 @@ fn schemas_and_the_key_check_agree() {
             "to_offset",
             "to_offset2",
             "touching",
+            "whole_curves",
         ],
     );
     assert_keys(
@@ -122,6 +123,7 @@ fn schemas_and_the_key_check_agree() {
             "face_body",
             "fixed",
             "join_profile_arcs",
+            "join_profile_curves",
             "name",
             "new_component",
             "operation",
@@ -573,6 +575,12 @@ fn plane_at_angle_check_takes_one_line_without_a_base() {
         (json!({"axis": {"sketch": 1}, "angle": 30}), false),
         (json!({"axis": {"sketch": 1, "point": "p1"}, "angle": 30}), false),
         (json!({"axis": {"sketch": true, "curve": "l1"}, "angle": 30}), false),
+        // Read as the form that comes first: a sketch point, a vertex or a saved reference.
+        (json!({"axis": {"sketch": 1, "curve": "l1", "point": "p1"}, "angle": 30}), false),
+        (json!({"axis": {"sketch": 1, "curve": "l1", "vertex": [1, 2, 3]}, "angle": 30}), false),
+        (json!({"axis": {"type": "sketch_point", "sketch": 1, "curve": "l1", "point": "p1"}, "angle": 30}), false),
+        // Not a point's id, so the curve is read.
+        (json!({"axis": {"sketch": 1, "curve": "l1", "point": null}, "angle": 30}), true),
         (json!({"axis": {"sketch": 1, "curve": "l1"}}), false),
         (json!({"angle": 30}), false),
     ] {
