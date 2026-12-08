@@ -3270,6 +3270,24 @@ fn a_saved_automatic_thread_keeps_its_old_size() {
     assert_eq!(thread["old_auto_size"], json!(true));
 }
 
+/// Before format 77 the automatic metric sizes skipped M9. A 9 mm bore took M10
+/// by its tap drill. Reopening the design must keep that bore and thread (#27778).
+#[test]
+fn reopening_an_older_automatic_metric_thread_keeps_its_size_and_bore() {
+    let mut s = block_with_bore(9.0);
+    run(&mut s, "solid.thread", json!({"face": [4.5, 0, 10], "modeled": true}));
+    let size = |s: &mut Session| run(s, "model.threads", json!({}))["threads"][0]["designation"].clone();
+    assert_eq!(size(&mut s), "M9");
+
+    let mut old: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    old["format"] = json!("solidcraft/65");
+    old.as_object_mut().unwrap().remove("format_pending");
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+    assert_eq!(size(&mut reopened), "M10");
+    assert!((across_crests(&reopened, "Blk") - 9.0).abs() < 1e-6);
+    assert!(reopened.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()));
+}
+
 /// Editing a saved automatic thread (which keeps its old size) does not change its size.
 #[test]
 fn editing_a_saved_automatic_thread_keeps_its_old_size() {
