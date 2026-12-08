@@ -10238,6 +10238,36 @@ fn tapered_extrude_of_a_profile_mixing_lines_and_an_arc() {
     assert!(rel(volume(&mut s), expect) < 1e-3, "{} vs {expect}", volume(&mut s));
 }
 
+/// #15679: a circle extruded 3 mm with an inward taper of 45° narrows by 3 mm over the 3 mm.
+/// Radius 2 reaches its axis 2 mm up and radius 3 at the far end: they were refused (the body
+/// was not closed, or the taper failed outright). Each is now its cone, π r² · r / 3, ending at
+/// its apex; radius 10 is the frustum π · 3 · (10² + 10 · 7 + 7²) / 3 and 45° outward from
+/// radius 2 the frustum π · 3 · (2² + 2 · 5 + 5²) / 3. The report's case, the radius 3 circle
+/// pulled down from the bottom of a 30 x 30 x 10 block and joined, adds its cone to the block.
+#[test]
+fn a_circle_extruded_with_a_45_degree_inward_taper_closes_to_a_cone() {
+    for (r, taper, expect) in [(2.0, -45.0, PI * 8.0 / 3.0), (3.0, -45.0, PI * 9.0), (10.0, -45.0, 219.0 * PI), (2.0, 45.0, 39.0 * PI)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": r}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": "3 mm", "taper": format!("{taper} deg"), "operation": "new", "body_name": "Tapered"}));
+        let got = volume(&mut s);
+        assert!(rel(got, expect) < 1e-6, "r {r} taper {taper}: {got} vs {expect}");
+        let state = s.model.state();
+        let body = &state.body("Tapered").unwrap().body;
+        assert!(body.validity().is_empty(), "r {r} taper {taper}: {:?}", body.validity());
+    }
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 10}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [15, 15], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "3 mm", "direction": "negative", "taper": "-45 deg", "operation": "join"}));
+    assert_eq!(s.model.state().bodies.len(), 1);
+    assert!(rel(volume(&mut s), 9000.0 + 9.0 * PI) < 1e-6, "{}", volume(&mut s));
+}
+
 /// A tapered extrude To a curved face ends on that face, as an untapered one does (#15820),
 /// not on a flat cap where the profile's middle meets it. A circle r 4 on XY, with or without a
 /// hole r 1.5, up to a ball R 10 at z 20. A wall r(z) = r₀ + s·z (s = tan of the taper for the
