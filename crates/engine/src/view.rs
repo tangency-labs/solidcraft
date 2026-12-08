@@ -1032,7 +1032,8 @@ pub fn spline_handle_display_line(sk: &Sketch, i: usize) -> Option<(Vec2, Vec2)>
 
 /// Point roles shown and picked individually. Associated offsets keep their generated
 /// fit nodes private until their association is broken, except an open offset's two ends,
-/// which other curves snap and constrain to. Build once per sketch/frame.
+/// which other curves snap and constrain to. A projected control point spline shows its two
+/// ends only. Build once per sketch/frame.
 pub struct SketchPointVisibility<'a> {
     hidden: std::collections::HashSet<&'a str>,
 }
@@ -1064,7 +1065,11 @@ impl<'a> SketchPointVisibility<'a> {
             .filter(|p| p.link.as_deref().is_some_and(|l| text.contains(l) || concealed.contains(l)))
             .map(|p| p.id.as_str())
             .collect();
-        for curve in sk.curves.iter().filter(|c| outputs.contains(c.id.as_str())) {
+        // A projected (linked) control point spline is fixed to its source and its control points
+        // lie off the curve and cannot be moved, so they only cluttered it: it shows as the curve
+        // and its two ends.
+        let projected = |c: &&solidcraft_sketch::Curve| c.link.is_some() && matches!(c.kind, CurveKind::Spline { control: true, .. });
+        for curve in sk.curves.iter().filter(|c| outputs.contains(c.id.as_str()) || projected(c)) {
             let ends = curve.kind.ends();
             let interior = curve.kind.point_ids().into_iter().filter(|i| ends.is_none_or(|(a, b)| *i != a && *i != b));
             hidden.extend(interior.filter_map(|i| sk.points.get(i).map(|p| p.id.as_str())));
