@@ -597,7 +597,7 @@ mod tests {
             dimensions: vec![
                 PmiDimension {
                     measured: PmiMeasured::Size { size: PmiSize::Diameter, items: vec![PmiItem::Face(PmiFace { body: 1, face: side })] },
-                    value_mm: 10.0,
+                    value: 10.0,
                     deviations: Some([0.1, -0.05]),
                     qualifier: None,
                     fit: None,
@@ -607,7 +607,7 @@ mod tests {
                         from: vec![PmiItem::Edge(PmiEdge { body: 0, edge: left })],
                         to: vec![PmiItem::Edge(PmiEdge { body: 0, edge: right })],
                     },
-                    value_mm: 40.0,
+                    value: 40.0,
                     deviations: Some([0.2, -0.2]),
                     qualifier: None,
                     fit: None,
@@ -617,7 +617,7 @@ mod tests {
                         from: vec![PmiItem::Face(PmiFace { body: 0, face: box_face(&block, 1, false) })],
                         to: vec![PmiItem::Face(PmiFace { body: 0, face: box_face(&block, 1, true) })],
                     },
-                    value_mm: 30.0,
+                    value: 30.0,
                     deviations: None,
                     qualifier: None,
                     fit: None,
@@ -850,6 +850,83 @@ mod tests {
         }
     }
 
+    /// Angles (RFC 0025 S3): an angle between two faces reads back as an `ANGULAR_LOCATION`
+    /// between their shape aspects, its nominal value and limits as plane angle items in the
+    /// export's radian unit, and its angle selection `.SMALL.` under 180°, `.EQUAL.` at 180° and
+    /// `.LARGE.` above; an angle out of (0, 360°) or with an ISO 286 class refuses the export.
+    #[test]
+    fn angles_are_written_as_angular_locations_in_the_exports_angle_unit() {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let with_angle = |value: f64| {
+            move |p: &mut StepPmi| {
+                let block = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+                let face = |axis, high| vec![PmiItem::Face(PmiFace { body: 0, face: box_face(&block, axis, high) })];
+                p.dimensions = vec![PmiDimension {
+                    measured: PmiMeasured::Angle { from: face(2, false), to: face(0, false) },
+                    value,
+                    deviations: Some([0.5f64.to_radians(), -0.25f64.to_radians()]),
+                    qualifier: None,
+                    fit: None,
+                }];
+            }
+        };
+        let (block, _, written) = dimension_export(with_angle(FRAC_PI_2));
+        let written = written.unwrap();
+        let ex = p21::parse(&written.text).unwrap();
+        let named = |kind: &str| ex.entities.iter().filter(move |(_, e)| e.name() == kind).map(|(id, e)| (*id, e)).collect::<Vec<_>>();
+        let angles = named("ANGULAR_LOCATION");
+        let [(angle, location)] = angles.as_slice() else { panic!("one angle\n{}", written.text) };
+        assert_eq!(location.params()[0].as_str(), Some("angular location"));
+        assert_eq!(location.params()[4], p21::Param::Enum("SMALL".into()));
+        let items = |aspect: u64| -> Vec<u64> {
+            named("GEOMETRIC_ITEM_SPECIFIC_USAGE")
+                .iter()
+                .filter(|(_, u)| u.params()[2].as_ref_id() == Some(aspect))
+                .map(|(_, u)| u.params()[4].as_ref_id().unwrap())
+                .collect()
+        };
+        let ends = [items(location.params()[2].as_ref_id().unwrap()), items(location.params()[3].as_ref_id().unwrap())];
+        assert_eq!(ends, [vec![written.face_ids[0][box_face(&block, 2, false)]], vec![written.face_ids[0][box_face(&block, 0, false)]]]);
+        // Each plane angle item: its value, its unit (the export's radian) and its name.
+        let unit = ex.entities.iter().find(|(_, e)| e.has("PLANE_ANGLE_UNIT")).map(|(id, _)| *id).unwrap();
+        assert!(ex.get(unit).unwrap().record("SI_UNIT").is_some_and(|p| p[1] == p21::Param::Enum("RADIAN".into())));
+        let angle_item = |id: u64| -> (f64, String) {
+            let e = ex.get(id).unwrap();
+            assert!(e.has("PLANE_ANGLE_MEASURE_WITH_UNIT") && e.has("MEASURE_REPRESENTATION_ITEM"));
+            let m = e.record("MEASURE_WITH_UNIT").unwrap();
+            let p21::Param::Typed(kind, v) = &m[0] else { panic!("a typed angle measure") };
+            assert_eq!((kind.as_str(), m[1].as_ref_id()), ("PLANE_ANGLE_MEASURE", Some(unit)));
+            (v[0].as_f64().unwrap(), e.record("REPRESENTATION_ITEM").unwrap()[0].as_str().unwrap().to_owned())
+        };
+        let (_, dcr) =
+            named("DIMENSIONAL_CHARACTERISTIC_REPRESENTATION").into_iter().find(|(_, d)| d.params()[0].as_ref_id() == Some(*angle)).unwrap();
+        let shape = ex.get(dcr.params()[1].as_ref_id().unwrap()).unwrap();
+        assert_eq!(angle_item(shape.params()[1].as_list().unwrap()[0].as_ref_id().unwrap()), (FRAC_PI_2, "nominal value".to_owned()));
+        let tolerances = named("PLUS_MINUS_TOLERANCE");
+        let [(_, tolerance)] = tolerances.as_slice() else { panic!("one tolerance") };
+        assert_eq!(tolerance.params()[1].as_ref_id(), Some(*angle));
+        let range = ex.get(tolerance.params()[0].as_ref_id().unwrap()).unwrap();
+        assert_eq!(angle_item(range.params()[0].as_ref_id().unwrap()), (-0.25f64.to_radians(), "lower limit".to_owned()));
+        assert_eq!(angle_item(range.params()[1].as_ref_id().unwrap()), (0.5f64.to_radians(), "upper limit".to_owned()));
+        assert_eq!(crate::step_import(&written.text).unwrap().bodies.len(), 2);
+        // The angle selection follows the value: straight and reflex angles.
+        for (value, selection) in [(PI, "EQUAL"), (1.5 * PI, "LARGE")] {
+            let text = dimension_export(with_angle(value)).2.unwrap().text;
+            let ex = p21::parse(&text).unwrap();
+            let (_, location) = ex.entities.iter().find(|(_, e)| e.name() == "ANGULAR_LOCATION").unwrap();
+            assert_eq!(location.params()[4], p21::Param::Enum(selection.into()), "{value}");
+        }
+        for value in [0.0, -FRAC_PI_2, 2.0 * PI, f64::NAN] {
+            assert!(matches!(dimension_export(with_angle(value)).2, Err(KernelError::Invalid(_))), "{value}");
+        }
+        let fitted = dimension_export(|p| {
+            with_angle(FRAC_PI_2)(p);
+            p.dimensions[0].deviations = None;
+            p.dimensions[0].fit = Some(PmiFit { deviation: "H".into(), grade: "7".into() });
+        });
+        assert!(matches!(fitted.2, Err(KernelError::Invalid(_))), "a class on an angle");
+    }
+
     /// A dimension the writer cannot write as given refuses the whole export.
     #[test]
     fn dimensions_that_cannot_be_written_refuse_the_export() {
@@ -865,7 +942,7 @@ mod tests {
                     to.clear();
                 }
             }),
-            ("zero value", &|p| p.dimensions[0].value_mm = 0.0),
+            ("zero value", &|p| p.dimensions[0].value = 0.0),
             ("upper below lower", &|p| p.dimensions[0].deviations = Some([-0.1, 0.1])),
             ("not a number", &|p| p.dimensions[2].deviations = Some([f64::NAN, 0.0])),
         ];
