@@ -178,7 +178,7 @@ struct Chain {
 
 /// Checks a section curve: degree, counts, clamped non-decreasing finite knots with a span,
 /// finite points and positive finite weights.
-fn check(c: &SectionCurve) -> Result<()> {
+pub(crate) fn check(c: &SectionCurve) -> Result<()> {
     let p = c.degree;
     let n = c.points.len();
     if !(1..=MAX_DEGREE).contains(&p) || n <= p || n > MAX_SPANS || c.knots.len() != n + p + 1 {
