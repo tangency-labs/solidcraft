@@ -11378,6 +11378,18 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // A two-point shape being dragged out (#1630) follows the pointer and ends where it is let go,
     // even over the shape's own dimension box, which rides along beside the pointer.
     app.viewport.draw_drag_handled = false;
+    // A tangent arc dragged out of the Line chain's last point follows the pointer, and the
+    // release places it.
+    let mut arc_dragged = false;
+    if crate::sketch_line_arc::dragging(app) {
+        let at = ui.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p) && !crate::shell::covered(app, *p));
+        if resp.drag_stopped() || !primary_down {
+            crate::sketch_line_arc::end_drag(app, &proj, at, mods.shift);
+            arc_dragged = true;
+        } else if let Some(p) = at {
+            crate::sketch_line_arc::drag_to(app, &proj, p, mods.shift);
+        }
+    }
     if let Some(from) = app.viewport.draw_drag {
         let at = ui.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p) && !crate::shell::covered(app, *p));
         if resp.drag_stopped() || !primary_down {
@@ -11467,6 +11479,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary))
         && let Some(p) = hover.filter(|p| rect.contains(*p))
         && crate::sketch_dims::over_tool_boxes(app, ui.ctx(), p)
+        && !arc_dragged
         && sketch_point_at(app, &proj, p).is_some_and(|(_, id)| id.is_some())
     {
         crate::tools::on_hover(app, &proj, p, mods.shift);
@@ -11509,6 +11522,21 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && crate::dialogs::finish_on_empty_tap(app);
     if finish_tap {
         ui.ctx().request_repaint();
+    }
+    // A press on the Line chain's last point that turns into a drag draws a tangent arc. Not only
+    // `inside`: by the time it is a drag the pointer can be over the new segment's own value boxes,
+    // which ride beside that point.
+    if app.tool.is_some()
+        && !freehand
+        && !held
+        && !app.viewport.touch.owned()
+        && primary_nav.is_none()
+        && mode.is_none()
+        && !crate::dim_view::consumed_outside_press()
+        && resp.drag_started_by(egui::PointerButton::Primary)
+        && let Some(a) = ui.input(|i| i.pointer.press_origin()).filter(|a| rect.contains(*a))
+    {
+        crate::sketch_line_arc::start_drag(app, &proj, a);
     }
     if let Some(p) = hover.filter(|_| inside && !finger_double_tap) {
         let pen_select = resp.clicked_by(egui::PointerButton::Primary) && crate::pencil::is_pen_release(app.pen_release, p);
@@ -11553,6 +11581,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         } else if app.tool.is_some()
             && !freehand
             && !app.viewport.trim_drag
+            && !crate::sketch_line_arc::dragging(app)
             && !crate::dim_view::consumed_outside_press()
             && !held
             && !finger_navigates
