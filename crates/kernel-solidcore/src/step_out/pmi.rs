@@ -1,5 +1,5 @@
-//! AP242 semantic PMI (datum features, datums and geometric tolerances) written after a flat
-//! export's DATA section, on the `ADVANCED_FACE`s the export wrote.
+//! AP242 semantic PMI (datum features, datums, geometric tolerances and dimensions) written after a
+//! flat export's DATA section, on the `ADVANCED_FACE`s and `EDGE_CURVE`s the export wrote.
 //!
 //! This is the entity writing only. Which SolidCraft annotation becomes which record is decided
 //! above the kernel (`solidcraft-io`'s `step_pmi`); here every record is written as given or the
@@ -12,11 +12,15 @@
 //! - a tolerance with datums names a `DATUM_SYSTEM` of `DATUM_REFERENCE_COMPARTMENT`s, primary first;
 //! - a diameter or spherical zone is a `TOLERANCE_ZONE` with its `TOLERANCE_ZONE_FORM`;
 //! - Ⓜ and Ⓛ are `GEOMETRIC_TOLERANCE_WITH_MODIFIERS` on the tolerance and simple datum
-//!   reference modifiers on a compartment.
+//!   reference modifiers on a compartment;
+//! - a size is a `DIMENSIONAL_SIZE` on one shape aspect and a distance a `DIMENSIONAL_LOCATION`
+//!   between two, each with its nominal value in a `SHAPE_DIMENSION_REPRESENTATION` and its
+//!   deviations as a `PLUS_MINUS_TOLERANCE` of lower and upper limits.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use solidcore_record::brep::{Brep, Loop};
 use solidcore_step::p21::{self, Exchange, Param};
 use solidcore_step::write::{real, string};
 
@@ -27,6 +31,20 @@ use crate::{KernelError, Result};
 pub struct PmiFace {
     pub body: usize,
     pub face: usize,
+}
+
+/// An edge the export wrote: input body index and the body's record edge index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PmiEdge {
+    pub body: usize,
+    pub edge: usize,
+}
+
+/// A face or an edge a dimension measures to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PmiItem {
+    Face(PmiFace),
+    Edge(PmiEdge),
 }
 
 /// A material modifier, on a tolerance zone or a datum reference.
@@ -158,16 +176,53 @@ pub struct PmiTolerance {
     pub faces: Vec<PmiFace>,
 }
 
+/// The size a `DIMENSIONAL_SIZE` gives, written as its name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PmiSize {
+    Diameter,
+    Radius,
+}
+
+impl PmiSize {
+    fn name(self) -> &'static str {
+        match self {
+            PmiSize::Diameter => "diameter",
+            PmiSize::Radius => "radius",
+        }
+    }
+}
+
+/// What a dimension measures.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PmiMeasured {
+    /// A size of one feature (`DIMENSIONAL_SIZE`), on its faces or edges.
+    Size { size: PmiSize, items: Vec<PmiItem> },
+    /// A linear distance between two features (`DIMENSIONAL_LOCATION`, `linear distance`).
+    Distance { from: Vec<PmiItem>, to: Vec<PmiItem> },
+}
+
+/// A dimension and its tolerance.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PmiDimension {
+    pub measured: PmiMeasured,
+    /// The nominal value, mm.
+    pub value_mm: f64,
+    /// The deviations from the nominal, mm, upper first (`+0.1 / -0.05` is `[0.1, -0.05]`);
+    /// none for a dimension the general tolerance covers.
+    pub deviations: Option<[f64; 2]>,
+}
+
 /// The semantic PMI to write with an export.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StepPmi {
     pub datums: Vec<PmiDatum>,
     pub tolerances: Vec<PmiTolerance>,
+    pub dimensions: Vec<PmiDimension>,
 }
 
 impl StepPmi {
     pub fn is_empty(&self) -> bool {
-        self.datums.is_empty() && self.tolerances.is_empty()
+        self.datums.is_empty() && self.tolerances.is_empty() && self.dimensions.is_empty()
     }
 }
 
@@ -198,12 +253,13 @@ fn refs(ids: &[u64]) -> String {
     format!("({})", ids.iter().map(|id| r(*id)).collect::<Vec<_>>().join(","))
 }
 
-/// What the PMI points at in the export: the part's shape, its length unit and the
-/// representation each face is an item of.
+/// What the PMI points at in the export: the part's shape, its length unit, the representation
+/// each face is an item of and each representation's context.
 struct Anchors {
     pds: u64,
     mm: u64,
     rep_of_face: BTreeMap<u64, u64>,
+    context_of_rep: BTreeMap<u64, u64>,
 }
 
 fn anchors(ex: &Exchange) -> Result<Anchors> {
@@ -236,9 +292,13 @@ fn anchors(ex: &Exchange) -> Result<Anchors> {
         "ORIENTED_FACE",
     ];
     let mut rep_of_face = BTreeMap::new();
+    let mut context_of_rep = BTreeMap::new();
     for (id, e) in &ex.entities {
         if !matches!(e.name(), "ADVANCED_BREP_SHAPE_REPRESENTATION" | "MANIFOLD_SURFACE_SHAPE_REPRESENTATION") {
             continue;
+        }
+        if let Some(context) = e.params().get(2).and_then(Param::as_ref_id) {
+            context_of_rep.insert(*id, context);
         }
         let mut todo: Vec<u64> = e.params().get(1).and_then(Param::as_list).unwrap_or(&[]).iter().filter_map(Param::as_ref_id).collect();
         let mut seen = std::collections::BTreeSet::new();
@@ -254,7 +314,7 @@ fn anchors(ex: &Exchange) -> Result<Anchors> {
             }
         }
     }
-    Ok(Anchors { pds: *pds, mm, rep_of_face })
+    Ok(Anchors { pds: *pds, mm, rep_of_face, context_of_rep })
 }
 
 fn collect_refs(params: &[Param], out: &mut Vec<u64>) {
@@ -267,15 +327,100 @@ fn collect_refs(params: &[Param], out: &mut Vec<u64>) {
     }
 }
 
-/// The STEP text of a single-part export with `pmi` written into its DATA section. `face_ids` are
-/// the export's own (`StepExport::face_ids`). Refused, with nothing written, when a record names a
-/// face the export did not write, a datum letter no datum of `pmi` has, a value that is not a
-/// positive length, or a datum system its tolerance kind cannot carry.
-pub fn write_pmi(text: &str, face_ids: &[Vec<u64>], pmi: &StepPmi) -> Result<String> {
+/// The `EDGE_CURVE`s of each bound of a written `ADVANCED_FACE`, in the order the file lists them;
+/// a `VERTEX_LOOP` has none.
+fn face_bounds(ex: &Exchange, face: u64) -> Vec<Vec<u64>> {
+    let param = |id: u64, at: usize| ex.get(id).and_then(|e| e.params().get(at));
+    let bounds = param(face, 1).and_then(Param::as_list).unwrap_or(&[]);
+    bounds
+        .iter()
+        .filter_map(Param::as_ref_id)
+        .map(|bound| {
+            let lp = param(bound, 1).and_then(Param::as_ref_id).unwrap_or(0);
+            let oriented = param(lp, 1).and_then(Param::as_list).unwrap_or(&[]);
+            oriented.iter().filter_map(|o| param(o.as_ref_id()?, 3)?.as_ref_id()).collect()
+        })
+        .collect()
+}
+
+/// Where an `EDGE_CURVE` starts and ends, from its `VERTEX_POINT`s' points.
+pub(crate) fn edge_ends(ex: &Exchange, edge: u64) -> Option<[[f64; 3]; 2]> {
+    let param = |id: u64, at: usize| ex.get(id).and_then(|e| e.params().get(at));
+    let point = |at: usize| -> Option<[f64; 3]> {
+        let vertex = param(edge, at)?.as_ref_id()?;
+        let xyz = param(param(vertex, 1)?.as_ref_id()?, 1)?.as_list()?;
+        Some([xyz.first()?.as_f64()?, xyz.get(1)?.as_f64()?, xyz.get(2)?.as_f64()?])
+    };
+    Some([point(1)?, point(2)?])
+}
+
+/// The `EDGE_CURVE` each record edge of each input body was written as, 0 for one the export did
+/// not write or that can't be told. The writer writes a face's loops in record order and each
+/// loop's oriented edges in record order, or reversed for a face written from its other side, so
+/// a use at `position` of a loop of `n` edges is the `EDGE_CURVE` at `position` or at
+/// `n - 1 - position`. The edge is the one every use agrees on and, if that leaves more than one,
+/// the one that runs between the record's vertices.
+pub(crate) fn edge_ids(ex: &Exchange, records: &[&Brep], face_ids: &[Vec<u64>]) -> Vec<Vec<u64>> {
+    records
+        .iter()
+        .zip(face_ids)
+        .map(|(b, faces)| {
+            let mut bounds: BTreeMap<u32, Vec<Vec<u64>>> = BTreeMap::new();
+            b.edges
+                .iter()
+                .map(|edge| {
+                    let mut agreed: Option<Vec<u64>> = None;
+                    for u in &edge.uses {
+                        let Some(&face) = faces.get(u.face as usize).filter(|id| **id != 0) else { return 0 };
+                        let loops = bounds.entry(u.face).or_insert_with(|| face_bounds(ex, face));
+                        let (Some(written), Some(Loop::Edges { edges })) =
+                            (loops.get(u.r#loop as usize), b.faces.get(u.face as usize).and_then(|f| f.loops.get(u.r#loop as usize)))
+                        else {
+                            return 0;
+                        };
+                        let k = u.position as usize;
+                        if written.len() != edges.len() || k >= edges.len() {
+                            return 0;
+                        }
+                        let here = [written[k], written[edges.len() - 1 - k]];
+                        agreed = Some(match agreed {
+                            None => here.to_vec(),
+                            Some(was) => was.into_iter().filter(|id| here.contains(id)).collect(),
+                        });
+                    }
+                    let mut candidates = agreed.unwrap_or_default();
+                    candidates.sort_unstable();
+                    candidates.dedup();
+                    if candidates.len() > 1 {
+                        let at = |v: u32| b.vertices.get(v as usize).map(|v| v.point);
+                        let reach = edge.tolerance.max(1e-6);
+                        let near = |p: [f64; 3], q: Option<[f64; 3]>| q.is_some_and(|q| (0..3).all(|i| (p[i] - q[i]).abs() <= reach));
+                        candidates
+                            .retain(|id| edge_ends(ex, *id).is_some_and(|[s, e]| near(s, at(edge.vertices[0])) && near(e, at(edge.vertices[1]))));
+                    }
+                    match candidates.as_slice() {
+                        [id] => *id,
+                        _ => 0,
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The STEP text of a single-part export of `records` with `pmi` written into its DATA section,
+/// and the `EDGE_CURVE` id of each record edge ([`edge_ids`]; none when `pmi` is empty, which
+/// leaves the text as it is). `face_ids` are the export's own
+/// (`StepExport::face_ids`). Refused, with nothing written, when a record names a face or edge the
+/// export did not write, a datum letter no datum of `pmi` has, a value that is not a positive
+/// length, deviations whose upper is below their lower, or a datum system its tolerance kind
+/// cannot carry.
+pub fn write_pmi(text: &str, records: &[&Brep], face_ids: &[Vec<u64>], pmi: &StepPmi) -> Result<(String, Vec<Vec<u64>>)> {
     if pmi.is_empty() {
-        return Ok(text.to_owned());
+        return Ok((text.to_owned(), Vec::new()));
     }
     let ex = p21::parse(text).map_err(|e| invalid(format!("the export does not read back: {e}")))?;
+    let edge_ids = edge_ids(&ex, records, face_ids);
     let at = anchors(&ex)?;
     let end = text.rfind("ENDSEC;").ok_or_else(|| invalid("the export has no DATA section end"))?;
     let max = ex.entities.keys().next_back().copied().unwrap_or(0);
@@ -291,21 +436,49 @@ pub fn write_pmi(text: &str, face_ids: &[Vec<u64>], pmi: &StepPmi) -> Result<Str
             (id, Some(rep)) => Ok((id, rep)),
         }
     };
-    let usages = |out: &mut Lines, aspect: u64, faces: &[PmiFace]| -> Result<()> {
-        if faces.is_empty() {
-            return Err(invalid("a datum feature or toleranced feature needs at least one face"));
+    // An edge is held by the representation of the faces it bounds.
+    let edge_of = |e: &PmiEdge| -> Result<(u64, u64)> {
+        let id = edge_ids.get(e.body).and_then(|b| b.get(e.edge)).copied().unwrap_or(0);
+        let rep = records
+            .get(e.body)
+            .and_then(|b| b.edges.get(e.edge))
+            .and_then(|edge| edge.uses.iter().find_map(|u| face_ids.get(e.body)?.get(u.face as usize).and_then(|f| at.rep_of_face.get(f)).copied()));
+        match (id, rep) {
+            (0, _) | (_, None) => Err(invalid(format!("edge {} of body {} was not written", e.edge, e.body))),
+            (id, Some(rep)) => Ok((id, rep)),
         }
-        for f in faces {
-            let (face, rep) = face_of(f)?;
-            out.add(&format!("GEOMETRIC_ITEM_SPECIFIC_USAGE('','',{},{},{})", r(aspect), r(rep), r(face)));
+    };
+    let item_of = |item: &PmiItem| match item {
+        PmiItem::Face(f) => face_of(f),
+        PmiItem::Edge(e) => edge_of(e),
+    };
+    // One usage per face or edge; the representation of the last one.
+    let usages = |out: &mut Lines, aspect: u64, items: &[PmiItem]| -> Result<u64> {
+        let mut last = Err(invalid("a datum feature, toleranced feature or dimensioned feature needs at least one face or edge"));
+        for item in items {
+            let (id, rep) = item_of(item)?;
+            out.add(&format!("GEOMETRIC_ITEM_SPECIFIC_USAGE('','',{},{},{})", r(aspect), r(rep), r(id)));
+            last = Ok(rep);
         }
-        Ok(())
+        last
+    };
+    let face_usages = |out: &mut Lines, aspect: u64, faces: &[PmiFace]| -> Result<u64> {
+        usages(out, aspect, &faces.iter().copied().map(PmiItem::Face).collect::<Vec<_>>())
     };
     let length = |v: f64| -> Result<String> {
         if !(v.is_finite() && v > 0.0) {
             return Err(invalid(format!("{v} is not a positive length")));
         }
         Ok(format!("LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE({}),{})", real(v), r(at.mm)))
+    };
+    // A length as a representation item named `name` (a dimension's value or one of its limits).
+    let length_item = |v: f64, name: &str| {
+        format!(
+            "(LENGTH_MEASURE_WITH_UNIT()MEASURE_REPRESENTATION_ITEM()MEASURE_WITH_UNIT(LENGTH_MEASURE({}),{})REPRESENTATION_ITEM({}))",
+            real(v),
+            r(at.mm),
+            string(name)
+        )
     };
 
     let mut datums: BTreeMap<&str, u64> = BTreeMap::new();
@@ -314,7 +487,7 @@ pub fn write_pmi(text: &str, face_ids: &[Vec<u64>], pmi: &StepPmi) -> Result<Str
             return Err(invalid(format!("datum `{}` is empty or repeated", d.label)));
         }
         let feature = out.add(&format!("DATUM_FEATURE({},'',{},.T.)", string(&d.label), r(pds)));
-        usages(&mut out, feature, &d.faces)?;
+        face_usages(&mut out, feature, &d.faces)?;
         let datum = out.add(&format!("DATUM({},'',{},.F.,{})", string(&d.label), r(pds), string(&d.label)));
         out.add(&format!("SHAPE_ASPECT_RELATIONSHIP('','',{},{})", r(feature), r(datum)));
         datums.insert(&d.label, datum);
@@ -331,7 +504,7 @@ pub fn write_pmi(text: &str, face_ids: &[Vec<u64>], pmi: &StepPmi) -> Result<Str
             return Err(invalid(format!("tolerance `{}` ({}) takes no datum", t.name, t.kind.entity())));
         }
         let aspect = out.add(&format!("SHAPE_ASPECT('','',{},.T.)", r(pds)));
-        usages(&mut out, aspect, &t.faces)?;
+        face_usages(&mut out, aspect, &t.faces)?;
         let magnitude = out.add(&length(t.value_mm)?);
         let system = if t.datums.is_empty() {
             None
@@ -377,9 +550,41 @@ pub fn write_pmi(text: &str, face_ids: &[Vec<u64>], pmi: &StepPmi) -> Result<Str
         }
     }
 
+    for d in &pmi.dimensions {
+        let aspect = |out: &mut Lines, items: &[PmiItem]| -> Result<(u64, u64)> {
+            let aspect = out.add(&format!("SHAPE_ASPECT('','',{},.T.)", r(pds)));
+            Ok((aspect, usages(out, aspect, items)?))
+        };
+        let (dimension, rep) = match &d.measured {
+            PmiMeasured::Size { size, items } => {
+                let (aspect, rep) = aspect(&mut out, items)?;
+                (out.add(&format!("DIMENSIONAL_SIZE({},{})", r(aspect), string(size.name()))), rep)
+            }
+            PmiMeasured::Distance { from, to } => {
+                let (from, rep) = aspect(&mut out, from)?;
+                let (to, _) = aspect(&mut out, to)?;
+                (out.add(&format!("DIMENSIONAL_LOCATION('linear distance','',{},{})", r(from), r(to))), rep)
+            }
+        };
+        length(d.value_mm)?;
+        let context = at.context_of_rep.get(&rep).copied().ok_or_else(|| invalid("the representation of a dimensioned feature has no context"))?;
+        let nominal = out.add(&length_item(d.value_mm, "nominal value"));
+        let shape = out.add(&format!("SHAPE_DIMENSION_REPRESENTATION('',({}),{})", r(nominal), r(context)));
+        out.add(&format!("DIMENSIONAL_CHARACTERISTIC_REPRESENTATION({},{})", r(dimension), r(shape)));
+        if let Some([upper, lower]) = d.deviations {
+            if !(upper.is_finite() && lower.is_finite() && upper >= lower) {
+                return Err(invalid(format!("deviations +{upper} / {lower} are not an upper and a lower deviation")));
+            }
+            let lower = out.add(&length_item(lower, "lower limit"));
+            let upper = out.add(&length_item(upper, "upper limit"));
+            let range = out.add(&format!("TOLERANCE_VALUE({},{})", r(lower), r(upper)));
+            out.add(&format!("PLUS_MINUS_TOLERANCE({},{})", r(range), r(dimension)));
+        }
+    }
+
     let mut written = String::with_capacity(text.len() + out.text.len());
     written.push_str(&text[..end]);
     written.push_str(&out.text);
     written.push_str(&text[end..]);
-    Ok(written)
+    Ok((written, edge_ids))
 }
