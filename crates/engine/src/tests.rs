@@ -897,6 +897,7 @@ fn peg_front_round(from: f64) -> f64 {
 /// wall comes back from SMLib a cylinder of radius 8.
 #[test]
 fn rounds_on_a_bar_running_tangent_into_a_cylinder() {
+    use solidcraft_kernel::api::eval::SurfaceEval as _;
     let mut s = Session::default();
     let v0 = peg(&mut s);
     run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 10]], "radius": 2}));
@@ -924,7 +925,7 @@ fn rounds_on_a_bar_running_tangent_into_a_cylinder() {
         .iter()
         .map(|f| &f.surface)
         .filter(|s| {
-            let e = solidcraft_kernel::services::brep::eval::SurfaceEval::new(s).ok();
+            let e = solidcraft_kernel::record_surface(s).ok();
             e.and_then(|e| e.project(p0, None, 1e-6).and_then(|uv| e.point(uv))).is_some_and(|q| q.dist(p0) < 1e-6)
         })
         .collect();
