@@ -20,7 +20,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use solidcore_record::brep::{Brep, Loop};
+use solidcore_record::brep::Brep;
 use solidcore_step::p21::{self, Exchange, Param};
 use solidcore_step::write::{real, string};
 
@@ -327,100 +327,17 @@ fn collect_refs(params: &[Param], out: &mut Vec<u64>) {
     }
 }
 
-/// The `EDGE_CURVE`s of each bound of a written `ADVANCED_FACE`, in the order the file lists them;
-/// a `VERTEX_LOOP` has none.
-fn face_bounds(ex: &Exchange, face: u64) -> Vec<Vec<u64>> {
-    let param = |id: u64, at: usize| ex.get(id).and_then(|e| e.params().get(at));
-    let bounds = param(face, 1).and_then(Param::as_list).unwrap_or(&[]);
-    bounds
-        .iter()
-        .filter_map(Param::as_ref_id)
-        .map(|bound| {
-            let lp = param(bound, 1).and_then(Param::as_ref_id).unwrap_or(0);
-            let oriented = param(lp, 1).and_then(Param::as_list).unwrap_or(&[]);
-            oriented.iter().filter_map(|o| param(o.as_ref_id()?, 3)?.as_ref_id()).collect()
-        })
-        .collect()
-}
-
-/// Where an `EDGE_CURVE` starts and ends, from its `VERTEX_POINT`s' points.
-pub(crate) fn edge_ends(ex: &Exchange, edge: u64) -> Option<[[f64; 3]; 2]> {
-    let param = |id: u64, at: usize| ex.get(id).and_then(|e| e.params().get(at));
-    let point = |at: usize| -> Option<[f64; 3]> {
-        let vertex = param(edge, at)?.as_ref_id()?;
-        let xyz = param(param(vertex, 1)?.as_ref_id()?, 1)?.as_list()?;
-        Some([xyz.first()?.as_f64()?, xyz.get(1)?.as_f64()?, xyz.get(2)?.as_f64()?])
-    };
-    Some([point(1)?, point(2)?])
-}
-
-/// The `EDGE_CURVE` each record edge of each input body was written as, 0 for one the export did
-/// not write or that can't be told. The writer writes a face's loops in record order and each
-/// loop's oriented edges in record order, or reversed for a face written from its other side, so
-/// a use at `position` of a loop of `n` edges is the `EDGE_CURVE` at `position` or at
-/// `n - 1 - position`. The edge is the one every use agrees on and, if that leaves more than one,
-/// the one that runs between the record's vertices.
-pub(crate) fn edge_ids(ex: &Exchange, records: &[&Brep], face_ids: &[Vec<u64>]) -> Vec<Vec<u64>> {
-    records
-        .iter()
-        .zip(face_ids)
-        .map(|(b, faces)| {
-            let mut bounds: BTreeMap<u32, Vec<Vec<u64>>> = BTreeMap::new();
-            b.edges
-                .iter()
-                .map(|edge| {
-                    let mut agreed: Option<Vec<u64>> = None;
-                    for u in &edge.uses {
-                        let Some(&face) = faces.get(u.face as usize).filter(|id| **id != 0) else { return 0 };
-                        let loops = bounds.entry(u.face).or_insert_with(|| face_bounds(ex, face));
-                        let (Some(written), Some(Loop::Edges { edges })) =
-                            (loops.get(u.r#loop as usize), b.faces.get(u.face as usize).and_then(|f| f.loops.get(u.r#loop as usize)))
-                        else {
-                            return 0;
-                        };
-                        let k = u.position as usize;
-                        if written.len() != edges.len() || k >= edges.len() {
-                            return 0;
-                        }
-                        let here = [written[k], written[edges.len() - 1 - k]];
-                        agreed = Some(match agreed {
-                            None => here.to_vec(),
-                            Some(was) => was.into_iter().filter(|id| here.contains(id)).collect(),
-                        });
-                    }
-                    let mut candidates = agreed.unwrap_or_default();
-                    candidates.sort_unstable();
-                    candidates.dedup();
-                    if candidates.len() > 1 {
-                        let at = |v: u32| b.vertices.get(v as usize).map(|v| v.point);
-                        let reach = edge.tolerance.max(1e-6);
-                        let near = |p: [f64; 3], q: Option<[f64; 3]>| q.is_some_and(|q| (0..3).all(|i| (p[i] - q[i]).abs() <= reach));
-                        candidates
-                            .retain(|id| edge_ends(ex, *id).is_some_and(|[s, e]| near(s, at(edge.vertices[0])) && near(e, at(edge.vertices[1]))));
-                    }
-                    match candidates.as_slice() {
-                        [id] => *id,
-                        _ => 0,
-                    }
-                })
-                .collect()
-        })
-        .collect()
-}
-
-/// The STEP text of a single-part export of `records` with `pmi` written into its DATA section,
-/// and the `EDGE_CURVE` id of each record edge ([`edge_ids`]; none when `pmi` is empty, which
-/// leaves the text as it is). `face_ids` are the export's own
-/// (`StepExport::face_ids`). Refused, with nothing written, when a record names a face or edge the
+/// The STEP text of a single-part export of `records` with `pmi` written into its DATA section
+/// (the text as it is when `pmi` is empty). `face_ids` and `edge_ids` are the export's own
+/// (`StepExport::face_ids`, `StepExport::edge_ids`). Refused, with nothing written, when a record names a face or edge the
 /// export did not write, a datum letter no datum of `pmi` has, a value that is not a positive
 /// length, deviations whose upper is below their lower, or a datum system its tolerance kind
 /// cannot carry.
-pub fn write_pmi(text: &str, records: &[&Brep], face_ids: &[Vec<u64>], pmi: &StepPmi) -> Result<(String, Vec<Vec<u64>>)> {
+pub fn write_pmi(text: &str, records: &[&Brep], face_ids: &[Vec<u64>], edge_ids: &[Vec<u64>], pmi: &StepPmi) -> Result<String> {
     if pmi.is_empty() {
-        return Ok((text.to_owned(), Vec::new()));
+        return Ok(text.to_owned());
     }
     let ex = p21::parse(text).map_err(|e| invalid(format!("the export does not read back: {e}")))?;
-    let edge_ids = edge_ids(&ex, records, face_ids);
     let at = anchors(&ex)?;
     let end = text.rfind("ENDSEC;").ok_or_else(|| invalid("the export has no DATA section end"))?;
     let max = ex.entities.keys().next_back().copied().unwrap_or(0);
@@ -586,5 +503,5 @@ pub fn write_pmi(text: &str, records: &[&Brep], face_ids: &[Vec<u64>], pmi: &Ste
     written.push_str(&text[..end]);
     written.push_str(&out.text);
     written.push_str(&text[end..]);
-    Ok((written, edge_ids))
+    Ok(written)
 }

@@ -51,9 +51,8 @@ pub struct StepExport {
     /// `ADVANCED_FACE` ids indexed by input body, then source record face.
     /// A face used by no shell has id 0.
     pub face_ids: Vec<Vec<u64>>,
-    /// `EDGE_CURVE` ids indexed by input body, then source record edge, 0 for an edge not written
-    /// or not told apart. Only [`step_export_bodies_with_pmi`] with PMI to write fills it; empty
-    /// otherwise.
+    /// `EDGE_CURVE` ids indexed by input body, then source record edge, 0 for an edge no written
+    /// face uses.
     pub edge_ids: Vec<Vec<u64>>,
 }
 
@@ -135,7 +134,8 @@ pub fn step_export_bodies_with_face_names(
     let written =
         product::bodies_with_face_names(bodies.iter().map(export_body).collect(), &product_header(header), face_name).map_err(kernel_error)?;
     let face_ids = written.face_ids.into_iter().next().ok_or_else(|| KernelError::Failed("STEP export omitted its product face map".into()))?;
-    Ok(StepExport { text: written.text, face_ids, edge_ids: Vec::new() })
+    let edge_ids = written.edge_ids.into_iter().next().ok_or_else(|| KernelError::Failed("STEP export omitted its product edge map".into()))?;
+    Ok(StepExport { text: written.text, face_ids, edge_ids })
 }
 
 /// [`step_export_bodies_with_face_names`] with AP242 semantic PMI (datums, geometric tolerances
@@ -151,8 +151,8 @@ pub fn step_export_bodies_with_pmi(
     let written = step_export_bodies_with_face_names(bodies, header, face_name)?;
     let _span = solidcraft_profile::span("kernel", "step_export_pmi");
     let records: Vec<&Brep> = bodies.iter().map(|b| b.body.record()).collect();
-    let (text, edge_ids) = pmi::write_pmi(&written.text, &records, &written.face_ids, pmi)?;
-    Ok(StepExport { text, face_ids: written.face_ids, edge_ids })
+    let text = pmi::write_pmi(&written.text, &records, &written.face_ids, &written.edge_ids, pmi)?;
+    Ok(StepExport { text, ..written })
 }
 
 #[cfg(test)]
@@ -637,8 +637,8 @@ mod tests {
             .unwrap()
     }
 
-    /// Dimension round trip (RFC 0025 S3): each record edge's `EDGE_CURVE` id is the edge the
-    /// file has between the record's vertices; a size and two distances read back on those very
+    /// Dimension round trip (RFC 0025 S3): each record edge has the writer's `EDGE_CURVE` id; a
+    /// size and two distances read back on those very
     /// faces and edges, with their nominal values and limits; every reference resolves and the
     /// geometry still imports.
     #[test]
@@ -646,20 +646,11 @@ mod tests {
         let (block, pin, written) = dimension_export(|_| {});
         let written = written.unwrap();
         let ex = p21::parse(&written.text).unwrap();
-        // Edge ids: one EDGE_CURVE per record edge, each running between that edge's vertices.
+        // Edge ids: the writer's EDGE_CURVE of each record edge (solidcore-step tests that each
+        // runs between its record vertices).
         for (body, ids) in [&block, &pin].into_iter().zip(&written.edge_ids) {
-            let r = body.record();
-            assert_eq!(ids.len(), r.edges.len());
-            let mut distinct = ids.clone();
-            distinct.sort_unstable();
-            distinct.dedup();
-            assert_eq!(distinct.len(), ids.len(), "every edge has an id of its own");
-            for (e, id) in r.edges.iter().zip(ids) {
-                assert_eq!(ex.get(*id).map(|x| x.name()), Some("EDGE_CURVE"));
-                let [start, end] = pmi::edge_ends(&ex, *id).unwrap();
-                let near = |p: [f64; 3], v: u32| (0..3).all(|i| (p[i] - r.vertices[v as usize].point[i]).abs() < 1e-9);
-                assert!(near(start, e.vertices[0]) && near(end, e.vertices[1]), "edge #{id} runs between its record vertices");
-            }
+            assert_eq!(ids.len(), body.record().edges.len());
+            assert!(ids.iter().all(|id| ex.get(*id).map(|x| x.name()) == Some("EDGE_CURVE")));
         }
         for (id, e) in &ex.entities {
             let mut out = Vec::new();
