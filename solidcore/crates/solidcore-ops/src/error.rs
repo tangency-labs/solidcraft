@@ -769,10 +769,182 @@ impl Error {
         }
     }
 
-    /// What a caller can do about this error (RFC 0024 §5.4, §6.1).
+    /// What a caller can do about this error: ask another size ([`Remedy::Resize`], with the
+    /// size where the error names one), change a part of the input it names, nothing (this
+    /// kernel does not build it, [`Remedy::Unsupported`]), run again with more fuel, or report a
+    /// defect. `None` where the error names no way out: the caller shows the message. Derived
+    /// from the variant and its fields, never stored (RFC 0024 §5.4, §6.1).
+    ///
+    /// One arm per variant and no wildcard, so a new variant does not compile until it states
+    /// its remedy. Each follows the variant's doc comment:
+    /// - a size the variant names is the remedy's [`Fit`]: what it sizes, which way a size must
+    ///   move, and whether the size itself meets the refusing check, as the doc states them. A
+    ///   refusal a different size is the way out of that names none (or names one that is not
+    ///   finite and positive) is a resize with no size.
+    /// - a variant that carries the kernel's kind ([`Error::BlendFailed`], [`Error::Invariant`],
+    ///   [`OffsetRefusal::Phrase`]) has that kind's remedy
+    ///   ([`solidcore::error::ErrorKind::remedy`]).
+    /// - a missed intersection, a caught panic and a built body that fails what its input
+    ///   passed are the kernel's fault: [`Remedy::Report`].
+    /// - every other variant has none: no remedy is invented. [`Error::NoRoom`] is one: a blend
+    ///   larger than its faces allow gives it, and so does a weld bead where no leg builds.
     #[must_use]
+    #[allow(deprecated)] // every variant has its remedy, the deprecated one too: none
     pub fn remedy(&self) -> Option<Remedy> {
-        None
+        use FitMeasure::{Distance, Radius, Setback, Wall};
+        // a different size, with no size named
+        const SOME_SIZE: Option<Remedy> = Some(Remedy::Resize { fit: None });
+        // `size` as the fit, where it is finite and positive; a different size otherwise
+        let resize = |size: f64, measure, bound, inclusive: bool, edge| {
+            if !(size.is_finite() && size > 0.0) {
+                return SOME_SIZE;
+            }
+            let fit = if inclusive {
+                Fit::closed(size, measure, bound, edge)
+            } else {
+                Fit::open(size, measure, bound, edge)
+            };
+            Some(Remedy::Resize { fit: Some(fit) })
+        };
+        let at_most = |size: Option<f64>, measure| match size {
+            Some(size) => resize(size, measure, Bound::AtMost, true, None),
+            None => SOME_SIZE,
+        };
+        match self {
+            Error::EmptyRefuted { .. } | Error::Internal(..) => Some(Remedy::Report),
+            Error::OutOfFuel { .. } => Some(Remedy::MoreFuel),
+            Error::BlendFailed { class, .. } | Error::Invariant { class, .. } => class.remedy(None),
+            // what this kernel does not build: its own words say so
+            Error::WallsTouch
+            | Error::Unsupported(..)
+            | Error::CornerUnsupported { .. }
+            | Error::Dome(DomeRefusal::ReverseNotSupported)
+            | Error::TurnRefused { room: false, .. }
+            | Error::CornerRefused { .. }
+            | Error::TaperEndUnsupported { .. }
+            | Error::BlendsNotFollowed { exact: true, .. }
+            | Error::DraftCornerRefused { .. }
+            | Error::Unported(..) => Some(Remedy::Unsupported),
+            Error::TooLarge {
+                size, kind, builds, ..
+            } => resize(*size, kind.measure(), Bound::AtMost, *builds, None),
+            Error::WallFolds { largest, .. } => at_most(*largest, Wall),
+            Error::RoundsCross { fit, .. } => at_most(*fit, Radius),
+            Error::RoomRunsOut { largest, .. } => at_most(Some(*largest), Radius),
+            Error::TooFar { largest } => at_most(*largest, Distance),
+            Error::RoundTooSmall { edge, smallest, .. } => {
+                resize(*smallest, Radius, Bound::AtLeast, true, Some(*edge))
+            }
+            // `least` builds where the fill's test named it; past the rails' crossing, a
+            // setback must reach beyond it
+            Error::SetbackTooShort { least, builds, .. } => {
+                resize(*least, Setback, Bound::AtLeast, *builds, None)
+            }
+            // one below `largest` fits
+            Error::SetbackTooLong { largest, .. } => {
+                resize(*largest, Setback, Bound::AtMost, false, None)
+            }
+            // a thinner wall, a shallower draft, a section within its arc's radius; an angle's
+            // bound names no measure yet
+            Error::WallLeavesNoRoom { .. }
+            | Error::DraftCutsThrough { .. }
+            | Error::SectionPastCorner { .. }
+            | Error::ChamferAngleTooLarge { .. } => SOME_SIZE,
+            Error::ContinuesInto { continues_into, .. } => Some(Remedy::ChangeInput {
+                what: InputChange::AlsoBlend {
+                    edge: Some(*continues_into),
+                },
+            }),
+            Error::OffsetRefused { why, .. } => match why {
+                OffsetRefusal::Phrase { class, .. } => class.remedy(None),
+                OffsetRefusal::Unsound { .. } => Some(Remedy::Report),
+                OffsetRefusal::LoopsCross { .. }
+                | OffsetRefusal::ReachUncertified
+                | OffsetRefusal::SideMissesFace { .. }
+                | OffsetRefusal::FeatureOverhangsOpening { .. }
+                | OffsetRefusal::SeamIncidence { .. }
+                | OffsetRefusal::EdgeVanishes => Some(Remedy::Unsupported),
+                // the offset collapses at `radius` itself
+                OffsetRefusal::Collapses { radius, .. } => {
+                    resize(*radius, Wall, Bound::AtMost, false, None)
+                }
+                OffsetRefusal::WallsMeetAcross { largest, .. } => {
+                    resize(*largest, Wall, Bound::AtMost, true, None)
+                }
+                OffsetRefusal::DistanceUnresolved { resolution, .. } => {
+                    resize(*resolution, Wall, Bound::AtLeast, true, None)
+                }
+                OffsetRefusal::PastSide { largest } => {
+                    resize(*largest, Distance, Bound::AtMost, true, None)
+                }
+                // the face closes at `largest` itself
+                OffsetRefusal::FaceCloses { largest } => {
+                    resize(*largest, Distance, Bound::AtMost, false, None)
+                }
+                // a smaller draft angle (an angle's bound names no measure yet); any wall but
+                // half the dome's radius
+                OffsetRefusal::DraftClosesWall { .. }
+                | OffsetRefusal::DraftConeCloses
+                | OffsetRefusal::VoidsTouch { .. } => SOME_SIZE,
+                // no wall size helps; the extension is the kernel's, not a size the caller asks
+                OffsetRefusal::NotCertified { .. }
+                | OffsetRefusal::ToleranceUnresolved { .. }
+                | OffsetRefusal::SeamOpened
+                | OffsetRefusal::ExactCurveUncut
+                | OffsetRefusal::FacesApart
+                | OffsetRefusal::DraftNeutralPlanePastApex
+                | OffsetRefusal::LoopGapUncertified
+                | OffsetRefusal::TangentGapUncertified
+                | OffsetRefusal::NotExtended { .. } => None,
+            },
+            // no way out the error names
+            Error::Status(..)
+            | Error::Refused { .. }
+            | Error::Argument
+            | Error::Mesh(..)
+            | Error::Empty
+            | Error::NotSolid
+            | Error::NotSolidBecause(..)
+            | Error::NoRoom
+            | Error::BlendNotCertified { .. }
+            | Error::FaceClosesToPoint { .. }
+            | Error::Dome(..)
+            | Error::TurnRefused { room: true, .. }
+            | Error::FacesCloseAtBothEnds
+            | Error::NoEffect
+            | Error::CurveDoesNotCut
+            | Error::NotExact
+            | Error::ToolStopsShort
+            | Error::BlendsNotFollowed { exact: false, .. }
+            | Error::Profile(..)
+            | Error::Declined { .. }
+            | Error::Degenerate
+            | Error::UnsureRegion { .. }
+            | Error::PathUndecided { .. }
+            | Error::PathGap { .. }
+            | Error::BoundaryGap { .. }
+            | Error::NoCrossing { .. }
+            | Error::NetworkGap { .. }
+            | Error::Boundary(..)
+            | Error::BoundarySource { .. }
+            | Error::PastTolerance { .. }
+            | Error::OffsetPastTolerance { .. }
+            | Error::RailPastTolerance { .. }
+            | Error::Exception
+            | Error::ContactUndecided { .. }
+            | Error::Cancelled
+            | Error::DefinitionNotCertified { .. }
+            | Error::Reentered
+            | Error::ChangedMeanwhile
+            | Error::NotOneFoot { .. }
+            | Error::LoopLeftOpen(..)
+            | Error::Record(..)
+            | Error::EdgeNotBlendable { .. }
+            | Error::SeamMismatch { .. }
+            | Error::EdgeLeftBehind { .. }
+            | Error::Datum(..)
+            | Error::Develop(..) => None,
+        }
     }
 }
 
@@ -1396,6 +1568,19 @@ impl FitKind {
             FitKind::Chord => "chord width",
             FitKind::Leg => "leg",
             FitKind::Sagitta => "sagitta",
+        }
+    }
+
+    /// What the size measures, as a remedy's [`Fit`] names it.
+    #[must_use]
+    pub const fn measure(self) -> FitMeasure {
+        match self {
+            FitKind::Radius => FitMeasure::Radius,
+            FitKind::Distance => FitMeasure::Distance,
+            FitKind::Scale => FitMeasure::Scale,
+            FitKind::Chord => FitMeasure::Chord,
+            FitKind::Leg => FitMeasure::Leg,
+            FitKind::Sagitta => FitMeasure::Sagitta,
         }
     }
 }
@@ -2777,9 +2962,7 @@ mod remedy_tests {
             ),
             (Error::PastTolerance { bound: 0.1 }, None),
             (
-                Error::TooFar {
-                    largest: Some(4.0),
-                },
+                Error::TooFar { largest: Some(4.0) },
                 closed(4.0, Distance, Bound::AtMost, None),
             ),
             (Error::TooFar { largest: None }, SOME_SIZE),
@@ -2825,10 +3008,7 @@ mod remedy_tests {
                 },
                 Some(Remedy::MoreFuel),
             ),
-            (
-                Error::DefinitionNotCertified { face: 2, eps: 1e-6 },
-                None,
-            ),
+            (Error::DefinitionNotCertified { face: 2, eps: 1e-6 }, None),
             (Error::Reentered, None),
             (Error::ChangedMeanwhile, None),
             (Error::NotOneFoot { found: 2 }, None),
@@ -2913,10 +3093,7 @@ mod remedy_tests {
                 },
                 SOME_SIZE,
             ),
-            (
-                offset(OffsetRefusal::NotCertified { distance: 1.0 }),
-                None,
-            ),
+            (offset(OffsetRefusal::NotCertified { distance: 1.0 }), None),
             (
                 offset(OffsetRefusal::Collapses {
                     distance: -2.0,
@@ -3029,7 +3206,10 @@ mod remedy_tests {
                 },
                 SOME_SIZE,
             ),
-            (Error::Datum(crate::datum::DatumRefusal::ParallelPlanes), None),
+            (
+                Error::Datum(crate::datum::DatumRefusal::ParallelPlanes),
+                None,
+            ),
             (
                 Error::Develop(crate::develop::DevelopRefusal {
                     face: None,
