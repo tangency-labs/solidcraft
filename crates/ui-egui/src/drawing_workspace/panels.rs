@@ -203,17 +203,20 @@ fn scale(ui: &mut egui::Ui, scale: Option<String>) {
     }
 }
 
+fn visual_style_labels() -> [&'static str; VisualStyle::ALL.len()] {
+    VisualStyle::ALL.map(|style| match style {
+        VisualStyle::Visible => tr!("ui.drawing_panel.visible"),
+        VisualStyle::VisibleHidden => tr!("ui.drawing_panel.hidden"),
+        VisualStyle::Shaded => tr!("ui.drawing_panel.shaded"),
+        VisualStyle::ShadedVisible => tr!("ui.drawing_panel.shaded_visible"),
+        VisualStyle::ShadedVisibleHidden => tr!("ui.drawing_panel.shaded_hidden"),
+        VisualStyle::UnlitVisible => tr!("ui.drawing_panel.unlit_visible"),
+    })
+}
+
 fn visual_style(ui: &mut egui::Ui, label: &str, style: VisualStyle) {
-    let options = [
-        "ui.drawing_panel.visible",
-        "ui.drawing_panel.hidden",
-        "ui.drawing_panel.shaded",
-        "ui.drawing_panel.shaded_visible",
-        "ui.drawing_panel.shaded_hidden",
-    ]
-    .map(tr);
     let selected = VisualStyle::ALL.iter().position(|candidate| *candidate == style).unwrap_or_default();
-    choice(ui, label, selected, &options);
+    choice(ui, label, selected, &visual_style_labels());
 }
 
 pub(super) struct ViewEdit {
@@ -426,13 +429,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     let app_has_exploded = !app.session.doc.assembly.exploded.is_empty();
     let mut exploded_index = exploded_choices.iter().position(|(choice, _)| *choice == edit.exploded).unwrap_or_default();
     let styles = VisualStyle::ALL;
-    let labels = [
-        tr!("ui.drawing_panel.visible"),
-        tr!("ui.drawing_panel.hidden"),
-        tr!("ui.drawing_panel.shaded"),
-        tr!("ui.drawing_panel.shaded_visible"),
-        tr!("ui.drawing_panel.shaded_hidden"),
-    ];
+    let labels = visual_style_labels();
     let mut index = styles.iter().position(|candidate| *candidate == edit.style).unwrap_or_default();
     let (cancel, apply, ok) = super::inset(ui, |ui| {
         ui_kit::section_heading(ui, tr!("ui.drawing_panel.display"));
