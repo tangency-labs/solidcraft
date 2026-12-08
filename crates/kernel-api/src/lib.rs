@@ -59,6 +59,7 @@ pub mod fit;
 pub mod foot_blend;
 pub mod forms;
 pub mod hatch;
+pub mod heal_preference;
 pub mod held;
 pub mod history;
 pub mod hlr;

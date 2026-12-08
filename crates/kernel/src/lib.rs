@@ -116,6 +116,11 @@ pub use solidcraft_kernel_api::face_sources::{CapSignature, FaceSource};
 pub use solidcraft_kernel_api::fit::{
     BlendFit, built_fit_note, largest_fit_note, named_blend_fit, named_fit, names_largest_fit, scale_fit_note, with_fit_note, without_fit_note,
 };
+/// Whether imports and Repair heal a part's tolerance-scale defects: the app's preference, kept the
+/// same in every build.
+pub use solidcraft_kernel_api::heal_preference::{
+    HealPreferenceForTests, heal_preference_for_tests, heals_tolerance_defects, set_heals_tolerance_defects,
+};
 pub use solidcraft_kernel_api::hlr::OUTLINE_TRIM_SAMPLES;
 /// The record's planar region boundaries and their history, as solidcore's adapter names them.
 pub use solidcraft_kernel_api::record::{BoundaryLoop, InputBoundary, RegionWithHistory};

@@ -796,6 +796,38 @@ pub fn planar_faces_on(_body: &Body, _plane: &Plane, _tolerance: f64) -> Result<
     refused("planar faces on a plane")
 }
 
+/// The points of the edges that continue the edges `picks` take tangentially.
+///
+/// # Errors
+/// Always, in the stub build: it reads no edge.
+pub fn tangent_chain(_body: &Body, _picks: &[Vec3]) -> Result<Vec<Vec3>> {
+    refused("a tangent chain")
+}
+
+/// [`tangent_chain`] as edge indices.
+///
+/// # Errors
+/// Always, in the stub build: it reads no edge.
+pub fn tangent_chain_edges(_body: &Body, _picks: &[Vec3]) -> Result<Vec<usize>> {
+    refused("a tangent chain")
+}
+
+/// Whether the tangent chain of the edge at `pick` closes on itself.
+///
+/// # Errors
+/// Always, in the stub build: it reads no edge.
+pub fn tangent_chain_closes(_body: &Body, _pick: Vec3) -> Result<bool> {
+    refused("a tangent chain")
+}
+
+/// Points along each edge of the tangent chain past the picked edges.
+///
+/// # Errors
+/// Always, in the stub build: it reads no edge.
+pub fn tangent_chain_beyond_points(_body: &Body, _picks: &[Vec3], _per_edge: usize) -> Result<Vec<Vec<Vec3>>> {
+    refused("a tangent chain")
+}
+
 /// Whether `a` and `b` share area: counted, and not decided, in the stub build.
 #[must_use]
 pub fn regions_overlap(_a: &Region2, _b: &Region2, _eps: f64) -> Option<bool> {
