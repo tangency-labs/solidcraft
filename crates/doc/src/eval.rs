@@ -7407,7 +7407,7 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
     // The faces To / From Object names, in `face_points` order.
     let object_names = match &f.kind {
         FeatureKind::Extrude { extent, .. } | FeatureKind::SurfaceExtrude { extent, .. } => {
-            usize::from(extent.to.is_some()) + usize::from(extent.from.is_some()) + usize::from(extent.to2.is_some())
+            extent.named_picks().into_iter().filter(|named| *named).count()
         }
         FeatureKind::Revolve { to, .. } => usize::from(to.is_some()),
         _ => 0,
@@ -17524,7 +17524,8 @@ pub fn to_object_body(
 ) -> Option<String> {
     // The face names follow the picks as the extrude reads them: To, From, then the second side's To.
     let (p, at) = if second {
-        (extent.to2?, usize::from(extent.to.is_some()) + usize::from(extent.from.is_some()))
+        let [to_named, from_named, _] = extent.named_picks();
+        (extent.to2?, usize::from(to_named) + usize::from(from_named))
     } else {
         (extent.to.filter(|_| extent.to_ref.is_none())?, 0)
     };
@@ -17838,7 +17839,7 @@ fn feature_tools_with_constructor(
             let st: &ModelState = &shown;
             // The face names follow `face_points`: To, then From.
             let name = |k: usize| f.face_names.get(k).map(String::as_str);
-            let (to_name, from_name) = if extent.to.is_some() { (name(0), name(1)) } else { (None, name(0)) };
+            let (to_name, from_name) = if extent.named_picks()[0] { (name(0), name(1)) } else { (None, name(0)) };
             // To / From Object on a construction plane or point has no face (#8527).
             let to_face = extent.to.filter(|_| extent.to_ref.is_none()).and_then(|p| object_face_at_level(&tst, to_name, p.0, &ss.plane));
             // A vertex or an edge point where a plane the extrusion runs along meets another face:
@@ -18093,7 +18094,8 @@ fn feature_tools_with_constructor(
             // (#18691), measured as the first side is, from where the extrude starts.
             let second_end = match (extent.through_all2, extent.to2) {
                 (_, Some(p)) => {
-                    let name = f.face_names.get(usize::from(extent.to.is_some()) + usize::from(extent.from.is_some())).map(String::as_str);
+                    let [to_named, from_named, _] = extent.named_picks();
+                    let name = f.face_names.get(usize::from(to_named) + usize::from(from_named)).map(String::as_str);
                     let face = object_face_at_level(&tst, name, p.0, &ss.plane);
                     let end_face = face.filter(|face| !on_edge_without_cap(&tst, *face, p.0, n));
                     // A Join to it joins that body too, as for the first side.
@@ -26370,7 +26372,8 @@ pub fn same_extrude_from_face(doc: &Document, st: &ModelState, a: &Feature, b: &
         let FeatureKind::Extrude { extent, .. } = &f.kind else { return None };
         let p = extent.from?;
         let tst = state_in_frame_pinned_to(doc, st, f.component, &extent.picked_placements).ok()?;
-        let name = f.face_names.get(usize::from(extent.to.is_some())).map(String::as_str);
+        let [to_named, from_named, _] = extent.named_picks();
+        let name = f.face_names.get(usize::from(to_named)).filter(|_| from_named).map(String::as_str);
         let (bi, fi) = object_face(&tst, name, p.0, None)?;
         let body = tst.bodies.get(bi)?;
         matches!(
@@ -26392,7 +26395,8 @@ pub fn same_extrude_from_face(doc: &Document, st: &ModelState, a: &Feature, b: &
         let FeatureKind::Extrude { extent, .. } = &f.kind else { return None };
         let p = extent.from?;
         let tst = state_in_frame_pinned_to(doc, st, f.component, &extent.picked_placements).ok()?;
-        let name = f.face_names.get(usize::from(extent.to.is_some())).map(String::as_str);
+        let [to_named, from_named, _] = extent.named_picks();
+        let name = f.face_names.get(usize::from(to_named)).filter(|_| from_named).map(String::as_str);
         let (bi, fi) = object_face(&tst, name, p.0, None)?;
         let b = tst.bodies.get(bi)?;
         let Some(kernel::FaceSurface::Plane { normal, point }) = kernel::face_surface(&b.body, fi) else { return None };
