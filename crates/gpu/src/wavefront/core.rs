@@ -392,8 +392,8 @@ impl Device {
         let mut limits = wgpu::Limits::downlevel_defaults();
         limits.max_storage_buffers_per_shader_stage = preferred.min(adapter.limits().max_storage_buffers_per_shader_stage).max(minimum);
         if tiled_final {
-            // Increasing the advertised binding envelope does not allocate
-            // memory. The film and geometry admission checks still apply.
+            // Request a larger binding envelope only on the experimental Final
+            // device; this request does not allocate or relax job admission.
             let supported = adapter.limits();
             let binding = supported.max_storage_buffer_binding_size.min(supported.max_buffer_size).min(256 << 20);
             limits.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size.max(binding);
