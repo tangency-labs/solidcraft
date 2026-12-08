@@ -1,3 +1,6 @@
+//! The geometry of a sketch plane ([`Plane`]): made from directions, and mapping points to and
+//! from it.
+
 use cad_values::{Plane, Vec2, Vec3};
 
 use crate::vec_geom::Vec3Geom;
@@ -14,9 +17,13 @@ pub trait PlaneGeom {
     /// The same plane seen from its other side: a half turn about the sketch x axis (y
     /// reversed), or about the y axis (x reversed) when `about_y`. Still right-handed.
     fn flipped(&self, about_y: bool) -> Plane;
+    /// The unit normal, `x × y`.
     fn normal(&self) -> Vec3;
+    /// The point in space at sketch point `p`.
     fn to_world(&self, p: Vec2) -> Vec3;
+    /// The direction in space of sketch direction `d`.
     fn dir_to_world(&self, d: Vec2) -> Vec3;
+    /// The sketch point under `p`, projected along the normal.
     fn to_local(&self, p: Vec3) -> Vec2;
     /// Signed distance of `p` above the plane (along the normal).
     fn height(&self, p: Vec3) -> f64;

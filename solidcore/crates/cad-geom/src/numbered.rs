@@ -20,14 +20,18 @@ pub fn profile_loops(regions: &[Region2]) -> impl Iterator<Item = &Loop2> {
 /// is re-split; a segment split in two leaves both pieces over it).
 #[derive(Clone, Debug)]
 pub struct NumberedLoop {
+    /// The loop.
     pub lp: Loop2,
+    /// For each of its segments, the profile segments it runs over.
     pub from: Vec<Vec<usize>>,
 }
 
 /// A region of numbered loops (outer, then holes).
 #[derive(Clone, Debug)]
 pub struct NumberedRegion {
+    /// The outer loop.
     pub outer: NumberedLoop,
+    /// The holes.
     pub holes: Vec<NumberedLoop>,
 }
 
@@ -53,22 +57,25 @@ pub fn number_regions(regions: &[Region2]) -> Vec<NumberedRegion> {
 impl NumberedLoop {
     /// The profile segments under segment `i`.
     pub fn numbers(&self, i: usize) -> &[usize] {
-        self.from.get(i).map(Vec::as_slice).unwrap_or(&[])
+        self.from.get(i).map_or(&[], Vec::as_slice)
     }
 
     /// Run the other way round.
+    #[must_use]
     pub fn reversed(&self) -> NumberedLoop {
         NumberedLoop { lp: self.lp.reversed(), from: self.from.iter().rev().cloned().collect() }
     }
 
     /// Counter-clockwise (as [`Loop2::ccw`]); clockwise when `hole`. Every builder orients its
     /// loops this way, through [`NumberedRegion::oriented`] or this.
+    #[must_use]
     pub fn oriented(&self, hole: bool) -> NumberedLoop {
         let ccw = if self.lp.is_ccw() { self.clone() } else { self.reversed() };
         if hole { ccw.reversed() } else { ccw }
     }
 
     /// Each segment replaced by `f` of it (the same segment, moved).
+    #[must_use]
     pub fn map_segs(&self, f: impl Fn(&Seg2) -> Seg2) -> NumberedLoop {
         NumberedLoop { lp: Loop2 { segs: self.lp.segs.iter().map(f).collect() }, from: self.from.clone() }
     }
@@ -83,6 +90,7 @@ impl NumberedLoop {
 
     /// This loop (a full circle) re-split as `pieces` (arcs of the same circle): each piece runs
     /// over every arc of this loop it overlaps.
+    #[must_use]
     pub fn resplit_circle(&self, pieces: Loop2) -> NumberedLoop {
         let from = arc_overlaps(&pieces.segs, &self.lp.segs).into_iter().map(|js| union(js.iter().map(|j| self.numbers(*j)))).collect();
         NumberedLoop { lp: pieces, from }
@@ -94,6 +102,7 @@ impl NumberedLoop {
     /// clockwise, or clockwise when `clockwise`), otherwise from the first of them at the lead's
     /// perimeter `fractions` (the share of the lead's length before each vertex; evenly when
     /// those are unusable).
+    #[must_use]
     pub fn resample(&self, n: usize, angles: &[f64], fractions: &[f64], clockwise: bool) -> NumberedLoop {
         let lp = &self.lp;
         let circle = lp.segs.iter().all(|s| matches!(s, Seg2::Arc { .. }))
@@ -127,6 +136,7 @@ impl NumberedLoop {
 
     /// The loop as matched for a loft (`solidcore_ops::sweep::match_loft_sections`): `segs`, each
     /// over the numbers of the segments of this loop `from` names.
+    #[must_use]
     pub fn matched(&self, segs: Vec<Seg2>, from: &[Vec<usize>]) -> NumberedLoop {
         let from = from
             .iter()
@@ -138,6 +148,7 @@ impl NumberedLoop {
     /// Each run of lines that `joins` says continue one another as a single line, over what
     /// they all ran over. (Adjacent profiles merged into one region keep a vertex where each
     /// shared edge met the outline.)
+    #[must_use]
     pub fn merged_lines(&self, joins: impl Fn(&Seg2, &Seg2) -> bool) -> NumberedLoop {
         let n = self.lp.segs.len();
         let join = |i: usize, j: usize| match (self.lp.segs.get(i), self.lp.segs.get(j)) {
@@ -166,6 +177,7 @@ impl NumberedLoop {
 
     /// The same loop started at a segment `joins` does not join to the one before it, so no run of
     /// joined segments wraps round the loop's end (as it is when every segment joins the next).
+    #[must_use]
     pub fn starting_a_run(&self, joins: impl Fn(&Seg2, &Seg2) -> bool) -> NumberedLoop {
         let segs = &self.lp.segs;
         let n = segs.len();
@@ -193,11 +205,13 @@ impl NumberedLoop {
 
 impl NumberedRegion {
     /// The region as the builders build it: outer loop counter-clockwise, holes clockwise.
+    #[must_use]
     pub fn oriented(&self) -> NumberedRegion {
         NumberedRegion { outer: self.outer.oriented(false), holes: self.holes.iter().map(|h| h.oriented(true)).collect() }
     }
 
     /// Each loop replaced by `f` of it.
+    #[must_use]
     pub fn map_loops(&self, f: impl Fn(&NumberedLoop) -> NumberedLoop) -> NumberedRegion {
         NumberedRegion { outer: f(&self.outer), holes: self.holes.iter().map(f).collect() }
     }

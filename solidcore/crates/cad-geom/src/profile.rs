@@ -20,8 +20,11 @@ pub const MAX_DERIVATIVE_ORDER: usize = 4;
 /// after mirroring it across the x axis when `mirrored`, and scales its radius by `scale`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ArcMap {
+    /// The turn, in radians, after the mirror.
     pub angle: f64,
+    /// Whether it mirrors across the x axis first.
     pub mirrored: bool,
+    /// The factor on the radius.
     pub scale: f64,
 }
 
@@ -64,14 +67,20 @@ impl Similarity2 {
         Some(Similarity2 { scale, angle, shift, cos: cos * scale, sin: sin * scale })
     }
 
+    /// The scale about the origin.
+    #[must_use]
     pub fn scale(&self) -> f64 {
         self.scale
     }
 
+    /// The turn, in radians counter-clockwise.
+    #[must_use]
     pub fn angle(&self) -> f64 {
         self.angle
     }
 
+    /// The image of the point `p`.
+    #[must_use]
     pub fn apply(&self, p: Vec2) -> Vec2 {
         Vec2::new(self.cos * p.x - self.sin * p.y, self.sin * p.x + self.cos * p.y) + self.shift
     }
@@ -143,7 +152,7 @@ fn bezier_derivatives(c: &[Vec2], t: f64, order: usize) -> Option<Vec<Vec2>> {
             out.push(Vec2::ZERO);
             continue;
         }
-        diffs = diffs.windows(2).map(|w| w[1] - w[0]).collect();
+        diffs = diffs.iter().zip(diffs.iter().skip(1)).map(|(a, b)| *b - *a).collect();
         scale *= (n + 1 - j) as f64;
         out.push(casteljau(&diffs, t).0 * scale);
     }
@@ -162,6 +171,7 @@ const GL5: [(f64, f64); 5] = [
 /// The largest distance from a point inside `loops` (even-odd) to their sides, by a grid search
 /// over their box refined around the best point. Zero for an empty or degenerate outline.
 fn max_clearance(loops: &[Ring<Vec2>]) -> f64 {
+    const N: usize = 32;
     let sides: Vec<(Vec2, Vec2)> = loops.iter().flat_map(|pl| pl.edges().map(|(a, b)| (*a, *b))).filter(|(a, b)| a.dist(*b) > 0.0).collect();
     let corners: Aabb2 = sides.iter().map(|s| s.0).collect();
     if corners.is_empty() {
@@ -190,7 +200,6 @@ fn max_clearance(loops: &[Ring<Vec2>]) -> f64 {
             })
             .fold(f64::INFINITY, f64::min)
     };
-    const N: usize = 32;
     let size = hi - lo;
     let mut best = (0.0, (lo + hi) * 0.5);
     for i in 0..=N {
@@ -220,6 +229,13 @@ fn max_clearance(loops: &[Ring<Vec2>]) -> f64 {
 /// Most boundary segment pairs [`regions_apart`] compares before it gives up (and says no).
 const APART_BUDGET: usize = 50_000_000;
 
+/// One region's outline for [`regions_apart`]: its loops as polylines, their box and a point inside.
+struct Outline {
+    loops: Vec<Ring<Vec2>>,
+    bounds: Aabb2,
+    inside: Vec2,
+}
+
 /// Whether no two of the regions meet or come within `gap` of each other (their boundaries
 /// are farther apart than `gap` and none lies inside another; one inside another's hole is
 /// apart). Tools made from them alike (extruded over one interval) are then apart too, and
@@ -232,11 +248,6 @@ pub fn regions_apart(regions: &[Region2], gap: f64) -> bool {
     // apart are apart.
     let tol = gap / 4.0;
     let reach = gap + 2.0 * tol;
-    struct Outline {
-        loops: Vec<Ring<Vec2>>,
-        bounds: Aabb2,
-        inside: Vec2,
-    }
     let mut outlines = Vec::with_capacity(regions.len());
     for r in regions {
         let loops: Vec<Ring<Vec2>> = r.loops().map(|l| l.polyline(tol)).collect();
@@ -250,7 +261,7 @@ pub fn regions_apart(regions: &[Region2], gap: f64) -> bool {
     }
     let mut order: Vec<usize> = (0..outlines.len()).collect();
     order.sort_by(|&i, &j| {
-        let x = |k: usize| outlines.get(k).map(|o| o.bounds.min.x).unwrap_or(0.0);
+        let x = |k: usize| outlines.get(k).map_or(0.0, |o| o.bounds.min.x);
         x(i).total_cmp(&x(j))
     });
     let mut work = 0usize;
@@ -330,14 +341,19 @@ pub trait Seg2Geom {
     /// above [`MAX_DERIVATIVE_ORDER`], `t` is not finite or a value is not finite, as with a
     /// degenerate rational piece.
     fn derivatives(&self, t: f64, order: usize) -> Option<Vec<Vec2>>;
+    /// The point it starts at.
     fn start(&self) -> Vec2;
+    /// The point it ends at.
     fn end(&self) -> Vec2;
+    /// The point at parameter `t` (0 at the start, 1 at the end).
     fn point_at(&self, t: f64) -> Vec2;
+    /// The point at parameter one half.
     fn mid(&self) -> Vec2;
     /// Unit tangent at the start (direction of travel).
     fn start_tangent(&self) -> Vec2;
     /// Unit tangent at the end (direction of travel).
     fn end_tangent(&self) -> Vec2;
+    /// The same segment run from its end to its start.
     fn reversed(&self) -> Seg2;
     /// The segment with each control point mapped by `f`: exact for any affine map of lines,
     /// Béziers and conics. An arc is returned as it is, so callers go through [`Seg2Geom::mapped`];
@@ -354,6 +370,7 @@ pub trait Seg2Geom {
     /// The smallest box round the piece: exact for a line and an arc, and for a curve within a
     /// thousandth of a unit, read off its polyline.
     fn bounds(&self) -> Aabb2;
+    /// Its length along the curve.
     fn length(&self) -> f64;
     /// The nearest to either end, in parameter, that [`Seg2Geom::split_at`] splits a segment.
     const MIN_SPLIT: f64;
@@ -428,7 +445,7 @@ impl Seg2Geom for Seg2 {
             }
             Seg2::Bezier { n, ref p } => {
                 let c = bez(n, p);
-                let diffs: Vec<Vec2> = c.windows(2).map(|w| (w[1] - w[0]) * (c.len() - 1) as f64).collect();
+                let diffs: Vec<Vec2> = c.iter().zip(c.iter().skip(1)).map(|(a, b)| (*b - *a) * (c.len() - 1) as f64).collect();
                 casteljau(&diffs, t).0
             }
         }
@@ -487,14 +504,15 @@ impl Seg2Geom for Seg2 {
                     _ => 0.0,
                 };
                 let den = weight(0);
-                if !(den.abs() > 1e-300) {
+                if den.abs().partial_cmp(&1e-300) != Some(std::cmp::Ordering::Greater) {
                     return None;
                 }
                 let mut x = vec![quotient(0) / den];
                 for j in 1..=MAX_DERIVATIVE_ORDER {
                     let mut v = quotient(j);
-                    for i in 1..=j {
-                        v -= x[j - i] * (weight(i) * binom(j, i));
+                    // x holds j values here: x[j - i] for i = 1..=j is x read backwards.
+                    for (i, xv) in (1..=j).zip(x.iter().rev()) {
+                        v -= *xv * (weight(i) * binom(j, i));
                     }
                     x.push(v / den);
                 }
@@ -635,6 +653,7 @@ impl Seg2Geom for Seg2 {
         tail.split_at(s).0
     }
     fn closest_param(&self, p: Vec2) -> f64 {
+        const N: usize = 64;
         let finite = |p: Vec2| p.x.is_finite() && p.y.is_finite();
         match *self {
             Seg2::Line { a, b } if finite(a) && finite(b) && finite(p) => {
@@ -658,7 +677,6 @@ impl Seg2Geom for Seg2 {
             }
             _ => {}
         }
-        const N: usize = 64;
         let at = |i: usize| i as f64 / N as f64;
         let dist: [f64; N + 1] = std::array::from_fn(|i| self.point_at(at(i)).dist(p));
         // Refined from sample `i`, within its neighbours.
@@ -668,7 +686,9 @@ impl Seg2Geom for Seg2 {
         };
         let lowest = dist.iter().enumerate().min_by(|a, b| a.1.total_cmp(b.1)).map_or(0, |(i, _)| i);
         let (mut t, mut near) = refine(lowest);
-        for i in (0..=N).filter(|&i| i != lowest && (i == 0 || dist[i] < dist[i - 1]) && (i == N || dist[i] <= dist[i + 1])) {
+        let below = |i: usize, j: usize| dist.get(i).zip(dist.get(j)).is_some_and(|(a, b)| a < b);
+        let not_above = |i: usize, j: usize| dist.get(i).zip(dist.get(j)).is_some_and(|(a, b)| a <= b);
+        for i in (0..=N).filter(|&i| i != lowest && (i == 0 || below(i, i - 1)) && (i == N || not_above(i, i + 1))) {
             let (other, d) = refine(i);
             // Clearly nearer only: two parts of a curve the same distance away keep the first answer.
             if d + 1e-12 * (1.0 + d) < near {
@@ -728,6 +748,7 @@ pub trait Loop2Geom {
     fn inradius(&self, tol: f64) -> f64;
     /// Signed area: positive when counter-clockwise.
     fn signed_area(&self) -> f64;
+    /// The same loop run the other way round.
     fn reversed(&self) -> Loop2;
     /// Whether the loop runs counter-clockwise ([`Loop2::ccw`] keeps it as it is).
     fn is_ccw(&self) -> bool;
@@ -803,9 +824,11 @@ impl Loop2Geom for Loop2 {
 
 /// The geometry of a profile region ([`Region2`]): area, containment, inradius and triangles.
 pub trait Region2Geom {
+    /// The area inside the outer loop less the holes'.
     fn area(&self) -> f64;
     /// A point strictly inside the region (for picking and labels).
     fn interior_point(&self) -> Vec2;
+    /// Whether `p` lies inside the region.
     fn contains(&self, p: Vec2) -> bool;
     /// The radius of the largest circle inside the region: how far its sides can move inwards
     /// before they meet (a taper going in closes it there). Found by a grid search refined
@@ -815,6 +838,7 @@ pub trait Region2Geom {
     /// heights: inside each slab the boundary edges don't cross, so consecutive crossings pair
     /// up into trapezoids.
     fn triangulate(&self, tol: f64) -> Vec<[Vec2; 3]>;
+    /// The region's centre of area.
     fn centroid(&self) -> Vec2;
 }
 
@@ -835,7 +859,7 @@ impl Region2Geom for Region2 {
             y1 = y1.max(p.y);
         }
         for k in 1..16 {
-            let y = y0 + (y1 - y0) * k as f64 / 16.0;
+            let y = y0 + (y1 - y0) * f64::from(k) / 16.0;
             let mut xs: Vec<f64> = Vec::new();
             for l in self.loops() {
                 let pl = l.polyline(1e-2);
@@ -892,8 +916,7 @@ impl Region2Geom for Region2 {
         let mut next = 0;
         let mut span: Vec<&(Vec2, Vec2)> = Vec::new();
         let mut out = Vec::new();
-        for w in ys.windows(2) {
-            let (y0, y1) = (w[0], w[1]);
+        for (&y0, &y1) in ys.iter().zip(ys.iter().skip(1)) {
             let ym = (y0 + y1) * 0.5;
             while let Some(e) = edges.get(next)
                 && e.0.y <= ym
@@ -956,7 +979,7 @@ fn integrate(seg: &Seg2, f: impl Fn(&Seg2, f64) -> f64) -> f64 {
     let n = 16;
     let mut sum = 0.0;
     for k in 0..n {
-        let (t0, h) = (k as f64 / n as f64, 1.0 / n as f64);
+        let (t0, h) = (f64::from(k) / f64::from(n), 1.0 / f64::from(n));
         for (x, w) in GL5 {
             sum += w * h * f(seg, t0 + x * h);
         }
@@ -1058,16 +1081,16 @@ mod tests {
         assert_eq!(tiny.closest_param(Vec2::new(0.5e-12, 1.0)), 0.5);
         for line in [line, line.reversed(), tiny] {
             for k in 0..53 {
-                let p = Vec2::new((k * 17 % 37) as f64 - 18.0, (k * 31 % 29) as f64 - 14.0);
+                let p = Vec2::new(f64::from(k * 17 % 37) - 18.0, f64::from(k * 31 % 29) - 14.0);
                 let closest = line.point_at(line.closest_param(p)).dist(p);
-                let dense = (0..=8192).map(|i| line.point_at(i as f64 / 8192.0).dist(p)).fold(f64::INFINITY, f64::min);
+                let dense = (0..=8192).map(|i| line.point_at(f64::from(i) / 8192.0).dist(p)).fold(f64::INFINITY, f64::min);
                 assert!(closest <= dense + 1e-12);
             }
         }
     }
 
     fn sampled_closest(s: &Seg2, p: Vec2) -> f64 {
-        let mut t = (0..=64).map(|i| i as f64 / 64.0).min_by(|x, y| s.point_at(*x).dist(p).total_cmp(&s.point_at(*y).dist(p))).unwrap_or(0.0);
+        let mut t = (0..=64).map(|i| f64::from(i) / 64.0).min_by(|x, y| s.point_at(*x).dist(p).total_cmp(&s.point_at(*y).dist(p))).unwrap_or(0.0);
         for _ in 0..30 {
             let (q, d) = (s.point_at(t), s.derivative(t));
             let (d2, h) = ((s.derivative((t + 1e-6).min(1.0)) - s.derivative((t - 1e-6).max(0.0))) / 2e-6, q - p);
@@ -1099,7 +1122,7 @@ mod tests {
         ];
         for (i, s) in curves.iter().enumerate() {
             for k in 0..101 {
-                let p = Vec2::new((k * 17 % 37) as f64 - 18.0, (k * 31 % 29) as f64 - 14.0);
+                let p = Vec2::new(f64::from(k * 17 % 37) - 18.0, f64::from(k * 31 % 29) - 14.0);
                 let old = sampled_closest(s, p);
                 let new = s.closest_param(p);
                 // Curves other than lines and arcs keep today's answer wherever it was the nearest.
@@ -1107,7 +1130,7 @@ mod tests {
                     assert!((new - old).abs() < 1e-9, "{s:?} {p:?}");
                 }
                 assert!(s.point_at(new).dist(p) <= s.point_at(old).dist(p) + 1e-10);
-                let on_curve = s.point_at(k as f64 / 100.0);
+                let on_curve = s.point_at(f64::from(k) / 100.0);
                 assert!(s.point_at(s.closest_param(on_curve)).dist(on_curve) < 1e-9);
             }
         }
@@ -1131,7 +1154,7 @@ mod tests {
         let line = Seg2::Line { a: v(0.0, 0.0), b: v(10.0, 0.0) };
         assert!((line.distance_to(v(5.0, 3.0)) - 3.0).abs() < 1e-12);
         assert!((line.distance_to(v(13.0, 4.0)) - 5.0).abs() < 1e-12, "past the end, from the end");
-        let quarter = Seg2::Arc { center: v(0.0, 0.0), radius: 10.0, start: 0.0, sweep: std::f64::consts::FRAC_PI_2 };
+        let quarter = Seg2::Arc { center: v(0.0, 0.0), radius: 10.0, start: 0.0, sweep: FRAC_PI_2 };
         assert!(quarter.distance_to(v(0.0, 10.0)) < 1e-9, "on the arc");
         assert!((quarter.distance_to(v(-10.0, 0.0)) - 200f64.sqrt()).abs() < 1e-9, "on the circle past the arc, from its end");
     }
@@ -1184,7 +1207,7 @@ mod tests {
         let v = Vec2::new;
         let arch = Seg2::Cubic { p0: v(0.0, 0.0), p1: v(0.3, 10.0), p2: v(9.7, 10.0), p3: v(10.0, 0.0) };
         for k in 0..400 {
-            let p = v(5.0, k as f64 * 0.0173 - 3.0);
+            let p = v(5.0, f64::from(k) * 0.0173 - 3.0);
             assert!((arch.closest_param(p) - sampled_closest(&arch, p)).abs() < 1e-9, "{p:?}");
         }
     }
@@ -1205,7 +1228,9 @@ mod tests {
             let mut at = |r: f64| Vec2::new((unit() * 2.0 - 1.0) * r, (unit() * 2.0 - 1.0) * r);
             let (p0, p3) = (at(10.0), at(10.0));
             let mut control = [Vec2::ZERO; MAX_BEZIER_CTRL];
-            control.iter_mut().for_each(|q| *q = at(30.0));
+            for q in control.iter_mut() {
+                *q = at(30.0);
+            }
             let (center, radius) = (at(5.0), 0.5 + at(10.0).x.abs());
             let curves = [
                 Seg2::Cubic { p0, p1: at(10.0), p2: at(10.0), p3 },
@@ -1219,7 +1244,7 @@ mod tests {
             for s in curves {
                 for p in [at(60.0), s.point_at(at(0.5).x + 0.5) + at(2.0), s.start() + at(0.5), s.end() + at(0.5)] {
                     let closest = s.point_at(s.closest_param(p)).dist(p);
-                    let dense = (0..=2048).map(|i| s.point_at(i as f64 / 2048.0).dist(p)).fold(f64::INFINITY, f64::min);
+                    let dense = (0..=2048).map(|i| s.point_at(f64::from(i) / 2048.0).dist(p)).fold(f64::INFINITY, f64::min);
                     assert!(closest <= dense + 1e-9 * (1.0 + dense), "{s:?} {p:?}: {closest} against {dense}");
                 }
             }
@@ -1330,10 +1355,10 @@ mod tests {
         assert!((sq.signed_area() - 12.0).abs() < 1e-12);
         assert!((sq.reversed().signed_area() + 12.0).abs() < 1e-12);
         let c = Loop2::circle(Vec2::new(5.0, 5.0), 2.0);
-        assert!((c.signed_area() - std::f64::consts::PI * 4.0).abs() < 1e-9);
+        assert!((c.signed_area() - PI * 4.0).abs() < 1e-9);
         assert!(c.is_closed(1e-9));
         let r = Region2 { outer: Loop2::circle(Vec2::ZERO, 10.0), holes: vec![Loop2::circle(Vec2::ZERO, 5.0).reversed()] };
-        assert!((r.area() - std::f64::consts::PI * 75.0).abs() < 1e-9);
+        assert!((r.area() - PI * 75.0).abs() < 1e-9);
         let ip = r.interior_point();
         assert!(r.contains(ip), "{ip:?}");
         assert!(sq.contains(Vec2::new(1.0, 1.0)) && !sq.contains(Vec2::new(5.0, 1.0)));
