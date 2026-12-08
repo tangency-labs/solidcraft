@@ -97,12 +97,13 @@
 mod ray;
 
 pub use ray::solve_mutable_brep_point;
+pub(crate) use ray::solve_mutable_brep_point_kept;
 pub use ray::PreparationRequest;
 pub use ray::RayPreparation;
 pub(crate) use ray::RaySurfaceContext;
 pub use ray::{
-    BrepFaceServices, CurveFaceObject, CurveFaceServices, FaceCaches, LiveBrepObjects, SideObject,
-    SidedFaceServices,
+    BrepFaceServices, CurveFaceObject, CurveFaceServices, FaceCaches, KeptFaceCaches,
+    LiveBrepObjects, SideObject, SidedFaceServices,
 };
 
 use core::cell::OnceCell;
@@ -135,7 +136,7 @@ use crate::topology::brep::{p1 as bp1, p2 as bp2};
 use crate::topology::brep_cache::{
     arena_identity, make_brep_cache, BrepCache, BrepObjects, CacheObject, CacheSource,
 };
-use crate::topology::{edge, face, vertex, Brep, BrepId, FaceId, NamingScheme, RegionId};
+use crate::topology::{edge, face, vertex, Brep, BrepEdit, BrepId, FaceId, NamingScheme, RegionId};
 
 const OP_TIGHT_BOX: &str = "query::brep::calculate_tight_bounding_box";
 const OP_CLASSIFY: &str = "query::brep::BrepQuery::point_3d_classify";
@@ -965,7 +966,7 @@ pub struct BrepQuery<'a> {
     cache: OnceCell<BrepCache>,
     /// The face surface caches the classification solves made, kept for the next solve
     /// as upstream keeps them on the surfaces (`smsurf_GetSurfaceCache`).
-    face_caches: ray::KeptFaceCaches,
+    face_caches: KeptFaceCaches,
     bbox: OnceCell<Extent3d>,
 }
 
@@ -1014,7 +1015,7 @@ impl<'a> BrepQuery<'a> {
         Self {
             identity,
             cache: OnceCell::new(),
-            face_caches: ray::KeptFaceCaches::new(),
+            face_caches: KeptFaceCaches::new(),
             bbox: OnceCell::new(),
         }
     }
@@ -1033,14 +1034,14 @@ impl<'a> BrepQuery<'a> {
         Self {
             identity: ProvenBrepIdentity::plain(identity),
             cache: OnceCell::from(cache),
-            face_caches: ray::KeptFaceCaches::new(),
+            face_caches: KeptFaceCaches::new(),
             bbox: OnceCell::new(),
         }
     }
 
     /// The kept face caches of this query.
     #[must_use]
-    pub const fn face_caches(&self) -> &ray::KeptFaceCaches {
+    pub const fn face_caches(&self) -> &KeptFaceCaches {
         &self.face_caches
     }
 
@@ -1108,7 +1109,7 @@ impl<'a> BrepQuery<'a> {
             tolerance,
             None,
             |b, point, options| {
-                ray::solve_mutable_brep_point_kept(
+                solve_mutable_brep_point_kept(
                     k,
                     b,
                     &identity,
@@ -1144,16 +1145,37 @@ impl<'a> BrepQuery<'a> {
     /// [`SolidError::InvalidInput`] for a hit face without a surface; those of the cache, the
     /// solve and the surface's evaluation.
     pub fn first_face_hit(&self, k: &Kernel, b: &mut Brep, ray: Ray) -> Result<Option<FaceRayHit>> {
+        let cache = self.cache(k, b)?;
+        self.first_face_hit_in(k, &mut BrepEdit::new(b), cache, &self.face_caches, ray)
+    }
+
+    /// (Not upstream) [`Self::first_face_hit`] walking `cache`, a B-rep cache of `b` that its
+    /// caller keeps between rays (made as [`Self::cache`] makes it, for `b` as it is now),
+    /// with the face surface caches `faces` holds from earlier solves of `b` unchanged since
+    /// (kept for the next as this query keeps its own), instead of the ones this query
+    /// makes: the same hit, without the trees of every face, and a face's trimmed cache,
+    /// made again for each ray.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::first_face_hit`].
+    pub fn first_face_hit_in(
+        &self,
+        k: &Kernel,
+        b: &mut BrepEdit<'_>,
+        cache: &BrepCache,
+        faces: &KeptFaceCaches,
+        ray: Ray,
+    ) -> Result<Option<FaceRayHit>> {
         let tolerance = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
         let identity = self.effective_identity();
-        let cache = self.cache(k, b)?;
         let vectors = [ray.direction];
-        let solutions = ray::solve_mutable_brep_point_kept(
+        let solutions = solve_mutable_brep_point_kept(
             k,
-            b,
+            b.reborrow(),
             &identity,
             cache,
-            &self.face_caches,
+            faces,
             ray.origin,
             TopologySolveOptions {
                 operation: SolverOperation::Rayfire,
@@ -1185,7 +1207,7 @@ impl<'a> BrepQuery<'a> {
                     continue;
                 };
                 let on_ray = ray.origin + ray.direction * distance;
-                let entity = match self.entity_at(k, b, on_ray, tolerance)? {
+                let entity = match self.entity_at_in(k, b, cache, faces, on_ray, tolerance)? {
                     Some(entity) => Some(entity),
                     None => solution
                         .objects
@@ -1250,14 +1272,34 @@ impl<'a> BrepQuery<'a> {
         point: Point3,
         tolerance: f64,
     ) -> Result<Option<EntityRef>> {
-        let identity = self.effective_identity();
         let cache = self.cache(k, b)?;
-        let solutions = ray::solve_mutable_brep_point_kept(
+        self.entity_at_in(
             k,
-            b,
-            &identity,
+            &mut BrepEdit::new(b),
             cache,
             &self.face_caches,
+            point,
+            tolerance,
+        )
+    }
+
+    /// [`Self::entity_at`] walking `cache` and `faces` ([`Self::first_face_hit_in`]'s).
+    fn entity_at_in(
+        &self,
+        k: &Kernel,
+        b: &mut BrepEdit<'_>,
+        cache: &BrepCache,
+        faces: &KeptFaceCaches,
+        point: Point3,
+        tolerance: f64,
+    ) -> Result<Option<EntityRef>> {
+        let identity = self.effective_identity();
+        let solutions = solve_mutable_brep_point_kept(
+            k,
+            b.reborrow(),
+            &identity,
+            cache,
+            faces,
             point,
             TopologySolveOptions {
                 operation: SolverOperation::Intersect,
@@ -1366,9 +1408,9 @@ impl<'a> BrepQuery<'a> {
             } else {
                 let b = target.mutable()?;
                 let cache = self.cache(k, b)?;
-                ray::solve_mutable_brep_point_kept(
+                solve_mutable_brep_point_kept(
                     k,
-                    b,
+                    b.into(),
                     &identity,
                     cache,
                     &self.face_caches,
@@ -1424,7 +1466,7 @@ impl<'a> BrepQuery<'a> {
                     point_zone_tol_3d,
                     None,
                     |b, point, options| {
-                        ray::solve_mutable_brep_point_kept(
+                        solve_mutable_brep_point_kept(
                             k,
                             b,
                             &identity,

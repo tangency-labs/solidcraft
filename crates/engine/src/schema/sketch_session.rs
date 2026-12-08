@@ -1212,6 +1212,38 @@ pub enum OptionsReply {
 }
 
 // ---------------------------------------------------------------------------------------------
+// sketch.set_color
+
+/// Give a sketch a colour of its own, or take it away (#18115). While the sketch is not being
+/// edited, its finished curves take the colour in the view and its icon in the Timeline and
+/// Browser is drawn in it; projected, lost, construction, centreline and locked curves, and every
+/// curve while the sketch is edited, keep the theme's colours. The colour is saved with the
+/// design and nothing is evaluated again. One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SetColorParams {
+    /// The sketch. Default: the one being edited.
+    #[serde(default)]
+    pub sketch: Option<SketchTarget>,
+    /// The colour, `"#rrggbb"` or `[r, g, b]` (0–255). `null`, or left out, takes the sketch's
+    /// own colour away: it is drawn in the theme's colours again.
+    #[serde(default)]
+    pub color: Option<crate::schema::appearance::ColorParam>,
+}
+
+/// What `sketch.set_color` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SetColorResult {
+    /// The sketch, by feature id.
+    pub sketch: u64,
+    /// Its own colour now, as red, green and blue; null when it has none.
+    pub color: Option<[u8; 3]>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------------------------
 // sketch.chain, sketch.solve
 
 fn curve_required(schema: &mut Schema) {

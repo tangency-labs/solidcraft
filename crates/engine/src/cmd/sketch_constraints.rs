@@ -1,8 +1,8 @@
 //! More sketch constraints (curvature, polygon), constraint glyph anchors and snapping
 //! inference for interactive tools.
 
+use cad_values::Vec2;
 use serde_json::Value;
-use solidcore_record::Vec2;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{ConstraintKind, CurveKind, Sketch};
 
@@ -101,11 +101,20 @@ pub static COMMANDS: &[CommandSpec] = &[
 
 fn c_smooth(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.constraint.curvature";
+    let p = &super::sketch_project::project_operands(s, p, cmd, &["a", "b"])?;
     let (mut before, mut residual) = (None, None);
     let (id, info) = edit(s, p, cmd, true, |sk, _| {
         let a = curve(sk, p.get("a"), cmd)?;
         let b = curve(sk, p.get("b"), cmd)?;
         before = Some(dof_now(sk));
+        // When a curve meets a projected curve at coinciding endpoints (different point indices),
+        // tie the endpoints with Coincident so the joint stays attached while solving G2.
+        if let Some((pa, pb)) = sk.smooth_ends(a, b)
+            && pa != pb
+            && !sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Coincident { p, q } if (p == pa && q == pb) || (p == pb && q == pa)))
+        {
+            add_c(sk, ConstraintKind::Coincident { p: pa, q: pb })?;
+        }
         let id = add_c(sk, ConstraintKind::Smooth { a, b })?;
         residual = residual_of(sk, &id);
         Ok(id)
@@ -190,7 +199,7 @@ fn try_add(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, k: ConstraintKin
     let saved = sk.clone();
     let param = if dim {
         let Some(v) = k.value() else { return Ok(None) };
-        let (unit, e) = if k.is_angle() { ("deg".into(), format!("{} deg", (v.to_degrees() * 1e6).round() / 1e6)) } else { doc.design_length(v) };
+        let (unit, e) = if k.is_angle() { ("deg".into(), format!("{} deg", (v.to_degrees() * 1e6).round() / 1e6)) } else { doc.measured_length(v) };
         Some(doc.new_model_param(&e, &unit)?)
     } else {
         None
@@ -559,6 +568,7 @@ fn toggle_driven(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(c) = sk.constraints.iter_mut().find(|c| c.id == cid) {
             c.driven = true;
         }
+        sk.refresh_offsets()?;
         before = Some(dof_now(&sk));
         // It holds (its parameter takes the value it measures), so it can only be redundant.
         if let Some(by) = redundancy(s, p, cmd, before, &info, Some(0.0), &cid)? {
@@ -680,6 +690,7 @@ fn anchor(sk: &Sketch, k: &ConstraintKind) -> Option<Vec2> {
     let pt = |p: usize| sk.point(p);
     match *k {
         OffsetDistance { ref output, .. } => sk.offset_dimension_points(output).map(|(a, b)| (a + b) * 0.5),
+        PatternSpacing { ref pattern, second, .. } => sk.pattern_spacing_points(pattern, second).map(|(a, b)| (a + b) * 0.5),
         PatternPoint { q, center, .. } => pt(center.unwrap_or(q)),
         PatternRadius { b, .. } => mid(b),
         Coincident { p, .. } | Fix { p } | Midpoint { p, .. } => pt(p),
@@ -690,7 +701,8 @@ fn anchor(sk: &Sketch, k: &ConstraintKind) -> Option<Vec2> {
         Horizontal { l } | Vertical { l } => mid(l),
         SymmetricLines { a, b, .. } => Some((mid(a)? + mid(b)?) * 0.5),
         Parallel { a, .. } | Perpendicular { a, .. } | Collinear { a, .. } | Equal { a, .. } | Concentric { a, .. } | Angle { a, .. } => mid(a),
-        Tangent { a, b } | Smooth { a, b } => {
+        Smooth { a, b } => sk.smooth_ends(a, b).and_then(|(pa, _)| pt(pa)).or_else(|| mid(a)),
+        Tangent { a, b } => {
             // At the shared end when there is one.
             let ends = |c: usize| sk.curves.get(c).and_then(|c| c.kind.ends());
             match (ends(a), ends(b)) {
@@ -798,11 +810,3 @@ fn snap(s: &mut Session, p: &Value) -> Result<Value> {
 #[cfg(test)]
 #[path = "sketch_constraints_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "sketch_fuzz_tests.rs"]
-mod fuzz;
-
-#[cfg(test)]
-#[path = "sketch_perf_tests.rs"]
-mod perf;

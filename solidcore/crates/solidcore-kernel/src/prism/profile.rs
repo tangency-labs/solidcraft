@@ -31,6 +31,7 @@ use crate::eval::Frame;
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::certified::Bounded;
 use crate::geom::extent1d::Extent1d;
+use crate::geom::extent2d::Extent2d;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::{Point2, Vec2};
@@ -465,7 +466,7 @@ impl Seg2 {
             return false;
         };
         let controls = [p0, p1, p2, p3];
-        let mut hull = crate::geom::extent2d::Extent2d::new();
+        let mut hull = Extent2d::new();
         for p in controls {
             hull.add_point(p);
         }
@@ -1751,6 +1752,44 @@ pub fn to_local(frame: &Frame, q: Point3) -> Point2 {
     Vec2::new(d.dot(x), d.dot(y))
 }
 
+/// Pad the narrow axis of a backing plane when a transverse outer edge spans
+/// that axis and its endpoint tolerance zones are distinct. The caller keeps
+/// the original bounds as the face's trim domain.
+#[must_use]
+pub fn plane_support_bounds(
+    frame: &Frame,
+    mut bounds: Extent2d,
+    outer: &[Point3],
+    seam_tol: f64,
+    endpoint_zone: f64,
+    coincidence_tol: f64,
+) -> Extent2d {
+    let u_is_narrow = bounds.x_length() < bounds.y_length();
+    let width = bounds.x_length().min(bounds.y_length());
+    if width <= seam_tol
+        && outer
+            .iter()
+            .zip(outer.iter().cycle().skip(1))
+            .any(|(&a, &b)| {
+                let delta = to_local(frame, b) - to_local(frame, a);
+                let (across, along) = if u_is_narrow {
+                    (delta.x.abs(), delta.y.abs())
+                } else {
+                    (delta.y.abs(), delta.x.abs())
+                };
+                across > along && across > 2. * endpoint_zone && width - across <= coincidence_tol
+            })
+    {
+        let margin = if u_is_narrow {
+            Vec2::new(seam_tol, 0.)
+        } else {
+            Vec2::new(0., seam_tol)
+        };
+        bounds.expand_absolute_vec(margin);
+    }
+    bounds
+}
+
 /// `q`'s height above `frame`: `(q - o).n`.
 #[must_use]
 pub fn height(frame: &Frame, q: Point3) -> f64 {
@@ -2082,4 +2121,30 @@ pub fn rational_curve(knots: &[f64], homogeneous: &[[f64; 4]]) -> Result<Curve> 
         trim: None,
     };
     Ok(Curve::from(BSplineCurve::create_canonical(&data)?))
+}
+
+#[cfg(test)]
+mod conic_factor_tests {
+    use super::conic_factor;
+    use crate::math::det;
+
+    /// A parabola (`w = 1`) takes 2/3 of its control triangle; a hyperbola (`w = cosh 1`) takes
+    /// `cosh 1 (sinh 1 cosh 1 - 1) / sinh³ 1`; across `w = 1` the share is continuous; a weight
+    /// that isn't positive has none.
+    #[test]
+    fn a_conics_share_of_its_control_triangle_is_its_closed_form() {
+        let share = |w: f64| conic_factor(w).map(|(value, _)| value);
+        assert!(share(1.).is_some_and(|v| (v - 2. / 3.).abs() < 1e-15));
+        let (c, sh) = (det::cosh(1.), det::sinh(1.));
+        assert!(share(c).is_some_and(|v| (v - c * (sh * c - 1.) / (sh * sh * sh)).abs() < 1e-12));
+        for w in [1. - 1.1e-4, 1. - 0.9e-4, 1. + 0.9e-4, 1. + 1.1e-4] {
+            assert!(
+                share(w).is_some_and(|v| (v - (2. / 3. - 4. / 15. * (1. - w))).abs() < 1e-8),
+                "{w}"
+            );
+        }
+        for w in [0., -0.5, f64::NAN] {
+            assert!(share(w).is_none(), "{w}");
+        }
+    }
 }

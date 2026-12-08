@@ -141,6 +141,28 @@ pub fn faces_facing_apart(b: &Brep) -> Option<[u32; 2]> {
 /// # Errors
 /// The first record that disagrees, and how.
 pub fn agreement(b: &Brep) -> std::result::Result<(), Mismatch> {
+    with_view(b, solidcore::eval::agreement::check)
+}
+
+/// The largest distance [`agreement`] measures between two points of the record that should
+/// coincide, and where ([`solidcore::eval::agreement::largest_gap`]): how far the record's
+/// geometry strays from its topology, past its tolerances or within them. `Ok(None)` for a record
+/// with nothing to measure. Call on a record its structural validation accepted.
+///
+/// # Errors
+/// What [`agreement`] refuses other than a gap past its tolerance.
+pub fn largest_gap(b: &Brep) -> std::result::Result<Option<Gap>, Mismatch> {
+    with_view(b, solidcore::eval::agreement::largest_gap)
+}
+
+pub use solidcore::eval::agreement::Gap;
+
+/// `f` on the record as the agreement check reads it (its curves, surfaces and pcurves in the
+/// kernel's evaluation types); a record too deep to convert is refused as unevaluable.
+fn with_view<T>(
+    b: &Brep,
+    f: impl FnOnce(&solidcore::eval::agreement::View<'_>) -> std::result::Result<T, Mismatch>,
+) -> std::result::Result<T, Mismatch> {
     use solidcore::eval::agreement as a;
     let unconvertible = |record: Record, e: Invalid| Mismatch {
         record,
@@ -224,7 +246,7 @@ pub fn agreement(b: &Brep) -> std::result::Result<(), Mismatch> {
                 .collect(),
         })
         .collect();
-    a::check(&a::View {
+    f(&a::View {
         edges: &edges,
         vertices: &vertices,
         faces: &faces,

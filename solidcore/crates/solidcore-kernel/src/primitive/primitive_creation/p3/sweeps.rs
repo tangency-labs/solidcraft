@@ -58,6 +58,7 @@ use crate::kernel::Kernel;
 use crate::math::{max4, Point3, Vec3, EFF_ZERO, EFF_ZERO_SQRT, PI};
 use crate::nurbs::b_spline_curve::p1::BSplineCurve;
 use crate::nurbs::crv_basic::CONIC_ANGLE_TOL_DEG;
+use crate::nurbs::math::{NOW, NOZ};
 use crate::primitive::primitive_creation::p1::PrimitiveCreation;
 use crate::surface::surf_of_revolution::p1::SurfOfRevolution;
 use crate::surface::surface::Surface;
@@ -127,6 +128,30 @@ impl Default for RepeatedSweepOptions {
     }
 }
 
+/// How far a piece of a profile may lie from its chord and still be straight
+/// ([`joined_free_form`]): [`STRAIGHT_ULPS`] units in the last place of its largest coordinate
+/// (at least 1), the rounding a line held in a spline carries, and never more than a thousandth
+/// of `tol`, the body's tolerance.
+///
+/// # Errors
+///
+/// Those of reading the piece's control points.
+fn straight_bound(piece: &BSplineCurve, tol: f64) -> Result<f64> {
+    let size = piece.control_points()?.iter().fold(1.0_f64, |m, c| {
+        let w = if c.w == NOW { 1.0 } else { c.w };
+        let z = if c.z == NOZ { 0.0 } else { c.z };
+        m.max((c.x / w).abs())
+            .max((c.y / w).abs())
+            .max((z / w).abs())
+    });
+    Ok((STRAIGHT_ULPS * f64::EPSILON * size).min(tol * 1e-3))
+}
+
+/// How far from its chord, in units in the last place of its largest coordinate, a profile
+/// piece that is a line held in a spline lies: rounding, the allowance a joint knot's removal
+/// has in a loft's section curves (`sweep::loft_sections::runs::REMOVAL`).
+const STRAIGHT_ULPS: f64 = 128.0;
+
 /// Not upstream (owner report 2026-11-28): `curve` cut where upstream cuts it
 /// (`SubdivideAtDiscontinuity` at `SM_CT_C1`: every joint C1 or worse, also one that is C1 or
 /// G1 without matching curvature), except where two free-form pieces meet smoothly: a joint
@@ -157,8 +182,11 @@ fn joined_free_form(k: &Kernel, curve: &BSplineCurve, tol: f64) -> Result<Vec<BS
             // polynomial piece only comes near a circle, and short Hermite pieces of a
             // free-form curve come within the tolerance of one.
             // Straight to rounding, as a line held in a spline is: a short Hermite piece near
-            // an inflection lies within the body's tolerance of its chord without being one.
-            Ok(p.is_rational()? || p.is_line(16, tol * 1e-3)?.is_some())
+            // an inflection lies within the body's tolerance of its chord without being one,
+            // and so does any piece short enough (a piece of chord c bending at radius r lies
+            // c^2 / 8r from its chord: 3e-9 at c = 1.5e-4, r = 1), so the bound is the
+            // rounding of the piece's own coordinates ([`straight_bound`]).
+            Ok(p.is_rational()? || p.is_line(16, straight_bound(p, tol)?)?.is_some())
         })
         .collect::<Result<Vec<bool>>>()?;
     let mut cuts = Vec::new();
@@ -315,6 +343,48 @@ pub fn split_curves_on_axis(
     }
     *curves = out;
     Ok(())
+}
+
+/// A lone full tangent circle can move its seam without changing the swept shape.
+/// At the contact the pole bounds the torus instead of collapsing an interior row.
+fn tangent_circle_at_axis(
+    k: &Kernel,
+    curve: &Curve,
+    axis_base: Point3,
+    axis: Vec3,
+    tol: f64,
+) -> Result<Option<Curve>> {
+    let CurveKind::Ellipse(circle) = curve.kind() else {
+        return Ok(None);
+    };
+    let data = circle.canonical();
+    if !circle.is_circle_class()
+        || data.inside_out
+        || (data.domain.length() - 360.0).abs() > EFF_ZERO
+    {
+        return Ok(None);
+    }
+    let axis = axis.unitize()?;
+    let centre = data.position.origin();
+    let normal = data.position.z_axis();
+    let radius = data.radius_x;
+    let toward_axis = axis_base + axis * line_closest_point(axis_base, axis, centre) - centre;
+    let gap = toward_axis.length() - radius;
+    let fit = tol.min(crate::sweep::analytic_revolution::FIT_REL * (1.0 + radius));
+    // Do not move the circle's centre or radius, or change the crossing-profile path.
+    if !(0.0..=fit).contains(&gap)
+        || normal.dot(axis).abs() > EFF_ZERO
+        || normal.dot(toward_axis).abs() > fit
+        || line_point_distance(axis_base, axis, curve.ends(k)?.start).0 <= fit
+    {
+        return Ok(None);
+    }
+    let in_plane = toward_axis - normal * normal.dot(toward_axis);
+    let x = in_plane.unitize()?;
+    let frame = Axis2Placement::new(centre, x, normal.cross(x));
+    Ok(Some(Curve::from(Ellipse::create_canonical_circle(
+        k, &frame, radius, None, None,
+    )?)))
 }
 
 fn entity(b: BrepId, item: EntityRef) -> Result<SweepEntity> {
@@ -556,7 +626,8 @@ impl PrimitiveCreation {
         // Not upstream (#1491): fork 9853e54 deletes the one-curve special case
         // (sm_CreateAnalyticRotationalSweep), whose whole-circle torus puts its seam a
         // quarter turn from the profile; the per-curve rule below covers a one-curve
-        // profile too
+        // profile too. Keep its seam unless a tangent circle needs it at the pole.
+        let single_curve = curves.len() == 1;
         for slot in curves.iter_mut() {
             let curve = slot
                 .as_ref()
@@ -618,6 +689,12 @@ impl PrimitiveCreation {
                     // Not upstream (WR-448, #545): the curve's cylinder, cone,
                     // sphere or torus, else the surface of revolution
                     let tolerance = a.brep(brep)?.tolerance();
+                    let reseamed = if single_curve {
+                        tangent_circle_at_axis(a.kernel(brep)?, curve, axis_base, axis, tolerance)?
+                    } else {
+                        None
+                    };
+                    let curve = reseamed.as_ref().unwrap_or(curve);
                     let analytic = analytic_revolution(
                         a.kernel(brep)?,
                         curve,
