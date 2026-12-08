@@ -68,6 +68,11 @@
 //! - **Not upstream (WR-528).** `CloseIntersectionLoop` relates the target edge to the
 //!   sole other edge between the mated vertices only when its midpoint drops within the
 //!   edges' tolerance (the fork's tangency-labs/smlib@e881cdb).
+//! - **Not upstream (#28719).** `IIREdgeBrep` snapshots the edge's curve before building
+//!   its two classifications. Splitting the edge inside `MergeCurveClasses` trims the
+//!   edge's live curve in place via `MakeVertexSplitEdge`, which for a B-spline drops the
+//!   discarded half's knots and would clamp subsequent evaluations on that half to the
+//!   split vertex.
 //! - **Deleted curves.** `IntersectTopology` and `IntersectInsertRelate` return the
 //!   curve handles deleted (by `SplitIntersectingProtoEdges`, the resolution, the
 //!   imprint and the manager's destructor), as [`p1`](super::p1) does.
@@ -980,7 +985,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         (swap_order, force_face_intersections): (bool, bool),
         out: &mut DeletedTopology<O>,
     ) -> Result<()> {
-        let curve = brep
+        let edge_curve_h = brep
             .edge_curve(edge)
             .ok_or(invalid(OP_IIR_EDGE, "edge handle is unknown"))?
             .ok_or(invalid(OP_IIR_EDGE, "edge without curve"))?;
@@ -988,6 +993,17 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             .edge_interval(edge)
             .ok_or(invalid(OP_IIR_EDGE, "edge handle is unknown"))?;
         let tolerance = tol_of(brep, edge)?;
+
+        // Not upstream (#28719): snapshot `edge`'s curve before classifying and merging.
+        // Splitting `edge` during `merge_curve_classes` calls `MakeVertexSplitEdge`, which
+        // trims `edge`'s live curve in place to one half; for a B-spline that drops the
+        // other half's knots, so `merge_point_class` and `merge_edge_interval` (and the
+        // target-side imprint) would clamp evaluations on the discarded half to the split
+        // vertex.
+        let curve_copy = curve_of(&*brep, Some(edge_curve_h))?.clone();
+        let curve = brep
+            .insert_curve(curve_copy)
+            .ok_or(invalid(OP_IIR_EDGE, "curve store is full"))?;
 
         // construct 1st CurveClassification to map curve to pEdge
         let mut crv_class1 = new_curve_classification(k, curve, &interval, None, tolerance)?;

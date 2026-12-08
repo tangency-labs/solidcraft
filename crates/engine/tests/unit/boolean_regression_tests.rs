@@ -4574,3 +4574,58 @@ fn joining_thin_plates_with_a_slightly_shifted_corner_builds() {
     let got = solidcraft_kernel::measure(body).unwrap().volume;
     assert!((got - expected).abs() <= 1e-8 * expected, "volume {got} vs {expected}");
 }
+
+/// #28719: cutting a revolved ring with a coaxial cylinder whose debossed slot's floor chamfer
+/// meets the outer rim (depth == chamfer distance == 0.2 mm). During intersection-loop closing,
+/// `IIREdgeBrep` split the rim B-spline edge while both classifications still pointed to the
+/// edge's live curve, which `MakeVertexSplitEdge` trimmed in place to one half so the other half
+/// clamped to the split vertex and failed with `EdgeMergeOverreaches`.
+#[test]
+fn cutting_revolved_band_with_debossed_pocket_chamfer_meeting_rim() {
+    let mut s = Session::default();
+    for (command, params) in [
+        ("solid.cylinder", json!({"radius": 22.0, "height": 20, "body_name": "Sleeve"})),
+        ("sketch.create", json!({"plane": {"origin": [0, 22.0, 0], "x_dir": [-1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Badge"})),
+        ("sketch.line", json!({"points": [[-0.5, 6], [-0.5, 8]]})),
+        ("sketch.arc.three_point", json!({"start": [-0.5, 8], "end": [0.5, 8], "through": [0, 8.5]})),
+        ("sketch.line", json!({"points": [[0.5, 8], [0.5, 6]]})),
+        ("sketch.arc.three_point", json!({"start": [0.5, 6], "end": [-0.5, 6], "through": [0, 5.5]})),
+        ("sketch.finish", json!({})),
+        (
+            "solid.emboss",
+            json!({"sketch": "Badge", "profiles": "all", "face": [0, 22.0, 7.0], "depth": 0.2, "mode": "deboss", "targets": ["Sleeve"]}),
+        ),
+        (
+            "solid.chamfer",
+            json!({"body": "Sleeve", "edges": [[-0.4954118937887585, 21.79437007705184, 7.0]], "distance": "0.2 mm", "tangent_chain": true}),
+        ),
+        ("sketch.create", json!({"plane": "XZ", "name": "Ring"})),
+        ("sketch.line", json!({"points": [[21.0, -10], [22.0, -10], [22.0, -4], [21.0, -4]], "closed": true})),
+        ("sketch.finish", json!({})),
+        (
+            "solid.revolve",
+            json!({"sketch": "Ring", "axis": "y", "angle": "360 deg", "operation": "new", "body_name": "Band", "profiles": [{"point": [21.5, -7]}]}),
+        ),
+        ("solid.combine", json!({"operation": "cut", "target": "Band", "tools": ["Sleeve"], "keep_tools": true})),
+    ] {
+        let result = s.execute(command, &params);
+        assert!(result.is_ok(), "{command}: {result:?}");
+    }
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let state = s.model.state();
+    let band = &state.body("Band").unwrap().body;
+    let validity = band.validity();
+    assert!(validity.is_empty(), "{validity:?}");
+    assert_eq!(band.shell_count(), 1);
+
+    let m = solidcraft_kernel::measure(band).unwrap();
+    assert_eq!((m.merged.faces, m.merged.edges, m.merged.vertices), (11, 22, 13));
+    // Planar frustum of the chamfered 2 mm × 1 mm rounded slot (depth = chamfer = 0.2 mm):
+    // ∫_0^0.2 (2*(0.6 + 2s) + π*(0.3 + s)²) ds = 0.32 + π*(0.5³ - 0.3³)/3 ≈ 0.4226 mm³,
+    // slightly reduced by cylindrical curvature at R = 22 mm (≈ 0.4219 mm³).
+    assert!(m.volume > 0.42 && m.volume < 0.425, "unexpected Band volume: {}", m.volume);
+    assert!(m.centroid.x.abs() < 1e-6, "Band centroid not symmetric in X: {:?}", m.centroid);
+    assert!((m.centroid.z - 7.0).abs() < 1e-6, "Band centroid not centered at z = 7: {:?}", m.centroid);
+}
