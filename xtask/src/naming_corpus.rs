@@ -10,7 +10,7 @@ use std::path::PathBuf;
 /// other name is a kernel the CLI is built with (`kernel-probe`'s probe).
 fn feature(kernel: &str) -> Option<&'static str> {
     match kernel {
-        "loopback" => Some("solidcraft-kernel/backend-loopback"),
+        "loopback" => Some("solidcraft-cli/kernel-loopback"),
         "probe" => Some("solidcraft-cli/kernel-probe"),
         _ => None,
     }
@@ -62,7 +62,7 @@ mod tests {
 
     #[test]
     fn the_kernels_the_router_builds_in_take_their_features() {
-        assert_eq!(feature("loopback"), Some("solidcraft-kernel/backend-loopback"));
+        assert_eq!(feature("loopback"), Some("solidcraft-cli/kernel-loopback"));
         assert_eq!(feature("probe"), Some("solidcraft-cli/kernel-probe"));
         assert_eq!(feature("missing"), None);
         assert!(run(&["--kernel", "missing"]).is_err());
