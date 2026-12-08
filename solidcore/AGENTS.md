@@ -243,7 +243,7 @@ own constructions. The policy (owner, 2026-11-04; supersedes 2026-11-02 and #101
   removed here, never held off in SolidCraft.
 - **Name upstream defects, don't hide them.** When solidcore is more correct than the C++ for
   a case, the fix's commit message names the C++ defect (its symbol, trigger and how it was
-  confirmed), and the goldens the fix moves are blessed with their justification (§1). Never
+  confirmed), and the results the fix moves are declared with their justification (§1). Never
   loosen a tolerance.
 - **Cases with images.** A pull request that makes a kernel case pass, or turns a known failure
   into a correct refusal, updates the case's entry (its expectation, and its `gallery_note` if the

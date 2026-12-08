@@ -61,10 +61,10 @@ linked or run here.
 export CARGO_BUILD_JOBS=2                     # shared machine
 G="nice -n 10 cargo run --profile goldens -p goldens --"
 $G --list                                     # registered units and their case counts
-$G --unit nlib.knots --goldens                # one unit against its golden
-$G --unit 'nlib.*' --goldens                  # globs (`*`, `?`) over the registered units
-$G --all --goldens --jobs 0                   # every unit, one child process per core (CI)
-$G --unit nlib.knots --bless                  # rewrite the unit's changed and added cases from this run
+$G --unit nlib.knots --bless --goldens-dir /tmp/base         # record one unit's results
+$G --unit 'nlib.*' --bless --goldens-dir /tmp/base           # globs (`*`, `?`) over the units
+$G --unit nlib.knots --goldens --goldens-dir /tmp/base       # check a run against those results
+$G --all --bless --soundness --goldens-dir DIR --jobs 0      # every unit, one child per core (nightly)
 nice -n 10 cargo test -p goldens              # the harness's and the runners' own tests
 ```
 
@@ -75,12 +75,13 @@ nice -n 10 cargo test -p goldens              # the harness's and the runners' o
 |---|---|
 | `--unit <id>` | one unit (repeatable; `*` and `?` match several registered units) |
 | `--all` | every registered unit |
-| `--goldens` | check each unit against `expected/<unit>.jsonl` |
-| `--bless` | rewrite each unit's golden from this run: changed cases are rewritten, added ones added, unchanged ones keep their old line (with `--filter`, only the cases it ran); a unit with a broken case is never blessed |
+| `--goldens` | check each unit against its result file in the `--goldens-dir` directory (recorded earlier with `--bless`; nothing is committed under `expected/`) |
+| `--bless` | write each unit's result file from this run: changed cases are rewritten, added ones added, unchanged ones keep their old line (with `--filter`, only the cases it ran); a unit with a broken case is never blessed |
+| `--soundness` | measure every result body the B-rep runners record (each once) and add the line's `soundness` field ([above](#the-nightly-results-check)) |
 | `--reverse` | run each unit's cases in reverse order: a result that depends on what ran before shows as a change (beyond the tolerance) |
-| `--goldens-dir <dir>` | read and write goldens there instead of `expected/` |
+| `--goldens-dir <dir>` | read and write the result files there (`expected/` holds only `known_failing.json`) |
 | `--filter S` | only cases whose name contains `S` |
-| `--seeds N` | generated cases per unit (default 16; the goldens hold 16) |
+| `--seeds N` | generated cases per unit (default 16; the nightly runs 16) |
 | `--jobs N` / `-j N` | N units at a time, each in its own child process (default 1; 0 = every core); the output is the same as a serial run's |
 | `--report-dir D` / `--no-report` | where `--jobs` keeps each unit's wall time (`times.tsv`, default `reports/goldens/`), which orders the next run's queue / keep none |
 | `--digest-dir D` | Rust outputs as digests, no golden ([below](#digests-native-against-wasm32)) |
