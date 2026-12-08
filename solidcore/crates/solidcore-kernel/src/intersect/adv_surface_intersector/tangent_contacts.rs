@@ -120,6 +120,25 @@ struct TpEval<T = f64> {
     pvv: V3<T>,
 }
 
+/// [`tp_evaluate`] at `uv`, or the evaluation `last` holds when it is of the same point
+/// (not the fork's: [`tp_newton`]'s projection steps hold one surface's point, and its
+/// Newton steps start where they end, so a point is evaluated once, bit for bit).
+fn tp_evaluate_kept(
+    k: &Kernel,
+    srf: &Surface,
+    uv: Point2,
+    last: &mut Option<(Point2, TpEval)>,
+) -> Result<TpEval> {
+    if let Some((at, e)) = *last {
+        if at.x.to_bits() == uv.x.to_bits() && at.y.to_bits() == uv.y.to_bits() {
+            return Ok(e);
+        }
+    }
+    let e = tp_evaluate(k, srf, uv)?;
+    *last = Some((uv, e));
+    Ok(e)
+}
+
 /// `tp_Evaluate`: `Evaluate(uv, 2, 2, TRUE, TRUE, TRUE, aD, FALSE)`.
 fn tp_evaluate(k: &Kernel, srf: &Surface, uv: Point2) -> Result<TpEval> {
     let d = srf.evaluate(
@@ -299,11 +318,13 @@ fn tp_newton(
         0.25 * size_b.y,
     ];
     let mut par = [uv_a.x, uv_a.y, uv_b.x, uv_b.y];
+    // (the last point each surface was evaluated at, and its evaluation)
+    let (mut last_a, mut last_b) = (None, None);
 
     // a few Gauss-Newton projection steps first so (s,t) starts at the foot of Sa(u,v)
     for _ in 0..8 {
-        let a = tp_evaluate(k, sa, Point2::new(par[0], par[1]))?;
-        let b = tp_evaluate(k, sb, Point2::new(par[2], par[3]))?;
+        let a = tp_evaluate_kept(k, sa, Point2::new(par[0], par[1]), &mut last_a)?;
+        let b = tp_evaluate_kept(k, sb, Point2::new(par[2], par[3]), &mut last_b)?;
         let d = tp_sub(a.p, b.p);
         let a11 = tp_dot(b.pu, b.pu);
         let a12 = tp_dot(b.pu, b.pv);
@@ -329,8 +350,8 @@ fn tp_newton(
     }
 
     for _ in 0..25 {
-        let a = tp_evaluate(k, sa, Point2::new(par[0], par[1]))?;
-        let b = tp_evaluate(k, sb, Point2::new(par[2], par[3]))?;
+        let a = tp_evaluate_kept(k, sa, Point2::new(par[0], par[1]), &mut last_a)?;
+        let b = tp_evaluate_kept(k, sb, Point2::new(par[2], par[3]), &mut last_b)?;
         let (f, j) = stationary_system(a, b);
         let rhs = [-f[0], -f[1], -f[2], -f[3]];
         let Some(mut dx) = tp_solve4(j, rhs) else {
@@ -613,6 +634,30 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(out.curve_types, [TsectCurveType::Touching; 2]);
+    }
+
+    /// The point evaluated last is answered with that evaluation, bit for bit, without
+    /// solving the round's station again; the point one ulp beside it is evaluated.
+    #[test]
+    fn the_point_evaluated_last_is_not_evaluated_again() {
+        let (k, round) = crate::surface::extend::test_support::round_blend(1, true);
+        let round = Surface::from(round);
+        let uv = round
+            .natural_uv_domain_with_nurb(&k)
+            .unwrap()
+            .evaluate(0.5, 0.5);
+        let evaluations = || k.blend_counts.get().evaluations;
+        let mut last = None;
+        let first = tp_evaluate_kept(&k, &round, uv, &mut last).unwrap();
+        let n = evaluations();
+        let again = tp_evaluate_kept(&k, &round, uv, &mut last).unwrap();
+        assert_eq!(evaluations(), n);
+        assert_eq!(format!("{again:?}"), format!("{first:?}"));
+        let fresh = tp_evaluate(&k, &round, uv).unwrap();
+        assert_eq!(format!("{fresh:?}"), format!("{first:?}"));
+        let beside = Point2::new(crate::geom::certified::next_up(uv.x), uv.y);
+        tp_evaluate_kept(&k, &round, beside, &mut last).unwrap();
+        assert_eq!(evaluations(), n + 2);
     }
 
     #[test]

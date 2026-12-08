@@ -189,11 +189,11 @@ fn assert_rebuilds_base(
             *x = edit(key, i, *x);
         }
     }
-    let now = crate::golden::encode(case, out);
+    let now = crate::golden_format1::encode(case, out);
     let base = base_row(unit, case);
     assert_ne!(now, base, "{unit} {case}: the row did not move");
     assert_eq!(
-        crate::golden::encode(case, &old),
+        crate::golden_format1::encode(case, &old),
         base,
         "{unit} {case}: the row with the moved values put back is not main's"
     );

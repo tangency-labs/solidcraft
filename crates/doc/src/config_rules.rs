@@ -299,6 +299,10 @@ impl Document {
                 switched.push((feature, value));
             }
         }
+        if !switched.is_empty() {
+            let switched_ids: BTreeSet<u64> = switched.iter().map(|(id, _)| *id).collect();
+            self.restore_active_configuration_body_names(Some(&switched_ids));
+        }
         switched
     }
 
@@ -577,7 +581,7 @@ mod tests {
         doc.set_param("width", "10 mm", None, None).unwrap();
         doc.set_param("depth", "5 mm", None, None).unwrap();
         doc.configs.columns = vec![Column::Param("width".into()), Column::Param("depth".into())];
-        doc.configs.rows.push(ConfigRow { id: 1, name: "Default".into(), cells: vec!["10 mm".into(), "5 mm".into()] });
+        doc.configs.rows.push(std::sync::Arc::new(ConfigRow { id: 1, name: "Default".into(), cells: vec!["10 mm".into(), "5 mm".into()] }));
         doc
     }
     fn rule(id: &str, condition: RuleCondition, effect: RuleEffect) -> ConfigRule {
@@ -600,7 +604,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        doc.configs.rows.push(ConfigRow { id: 2, name: "A".into(), cells: vec!["20 mm".into(), "5 mm".into()] });
+        doc.configs.rows.push(std::sync::Arc::new(ConfigRow { id: 2, name: "A".into(), cells: vec!["20 mm".into(), "5 mm".into()] }));
         doc.configs.rules.push(rule(
             "optional",
             RuleCondition::Parameter { parameter: "width".into(), operator: RuleOperator::Gt, expression: "15 mm".into() },
@@ -653,7 +657,7 @@ mod tests {
             ),
         ];
         doc.apply_configuration("Default").unwrap();
-        doc.configs.rows[0].cells[0] = "15 mm".into();
+        std::sync::Arc::make_mut(&mut doc.configs.rows[0]).cells[0] = "15 mm".into();
         let before = doc.clone();
         assert!(doc.apply_configuration("Default").unwrap_err().to_string().contains("choices"));
         assert_eq!(doc, before);
@@ -717,7 +721,7 @@ mod tests {
         doc.set_param("angle", "45 deg", Some("deg"), None).unwrap();
         doc.set_param("count", "1", Some(""), None).unwrap();
         doc.configs.columns.push(Column::Param("count".into()));
-        doc.configs.rows[0].cells.push("1".into());
+        std::sync::Arc::make_mut(&mut doc.configs.rows[0]).cells.push("1".into());
         doc.configs.rules.push(rule(
             "angle-drive",
             RuleCondition::Parameter { parameter: "angle".into(), operator: RuleOperator::Gt, expression: "1".into() },
@@ -875,7 +879,7 @@ mod tests {
         doc.rename_param(&width, "width").unwrap();
         doc.rename_param(&depth, "depth").unwrap();
         doc.configs.columns = vec![Column::Param("width".into()), Column::Param("depth".into())];
-        doc.configs.rows.push(ConfigRow { id: 2, name: "Default".into(), cells: vec!["10 mm".into(), "5 mm".into()] });
+        doc.configs.rows.push(std::sync::Arc::new(ConfigRow { id: 2, name: "Default".into(), cells: vec!["10 mm".into(), "5 mm".into()] }));
         doc.units = "in".into();
         let mut first =
             rule("first", RuleCondition::Always, RuleEffect::DriveParameter { parameter: "width".into(), expression: "depth + 1".into() });
