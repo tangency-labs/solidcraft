@@ -729,7 +729,8 @@ fn mirror_move_scale_and_pattern_replies_match_the_output_schema() {
 /// Spatial Move/Copy accepts ordinary curves. The shared centre-rectangle fixture also
 /// creates two construction diagonals, so use a rectangle with just its four sides here.
 fn editing_spatial(level: ParamCheck) -> (Session, Vec<String>) {
-    let mut s = Session { param_check: level, ..Session::default() };
+    let mut s = Session::default();
+    s.param_check = level;
     run(&mut s, "sketch.create", json!({"plane":"XY"}));
     let rectangle = run(&mut s, "sketch.rectangle.two_point", json!({"p0":[-10,-10],"p1":[10,10]}));
     let sides = rectangle["curves"].as_array().unwrap().iter().map(|id| id.as_str().unwrap().to_owned()).collect::<Vec<_>>();
