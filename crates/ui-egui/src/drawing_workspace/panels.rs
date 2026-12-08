@@ -44,6 +44,12 @@ pub(super) enum Tool {
 }
 
 impl Tool {
+    /// Drawn as its own tool card ([`super::tool_card`]), not in the drawing's docked panel. Each
+    /// tool moved to a card is listed here.
+    pub(super) fn carded(self) -> bool {
+        false
+    }
+
     /// The placed object whose options these are, if they are one's.
     pub(super) fn object(self) -> Option<u64> {
         match self {
