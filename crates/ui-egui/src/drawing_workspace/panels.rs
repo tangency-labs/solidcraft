@@ -45,13 +45,14 @@ pub(super) enum Tool {
     Image,
     Export,
     Detail,
+    Break,
 }
 
 impl Tool {
     /// The placed object whose options these are, if they are one's.
     pub(super) fn object(self) -> Option<u64> {
         match self {
-            Self::Base | Self::Projected | Self::CentreMark | Self::CentreLine | Self::Image | Self::Export | Self::Detail => None,
+            Self::Base | Self::Projected | Self::CentreMark | Self::CentreLine | Self::Image | Self::Export | Self::Detail | Self::Break => None,
             Self::Edit(object)
             | Self::Dimension(object)
             | Self::Note(object)
@@ -81,6 +82,7 @@ impl Tool {
             "drawing.image" => Some(Self::Image),
             "drawing.export" => Some(Self::Export),
             "drawing.view.detail" | "drawing.view.detail.planned" => Some(Self::Detail),
+            "drawing.view.break" => Some(Self::Break),
             _ => None,
         }
     }
@@ -102,6 +104,7 @@ impl Tool {
             Self::Image => tr!("ui.drawing_panel.image"),
             Self::Export => tr!("ui.drawing_export.title"),
             Self::Detail => tr!("ui.drawing_detail.title"),
+            Self::Break => tr!("cmd.drawing.view.break"),
         }
     }
 }
@@ -180,7 +183,8 @@ pub(super) fn tool_body(app: &SolveApp, ui: &mut egui::Ui, tool: Tool) -> Option
         | Tool::CentreLine
         | Tool::Image
         | Tool::Export
-        | Tool::Detail => {}
+        | Tool::Detail
+        | Tool::Break => {}
         Tool::PartsList(table) => return parts_list(ui, drawing, sheet, table, &app.session.doc.name),
     }
     None
