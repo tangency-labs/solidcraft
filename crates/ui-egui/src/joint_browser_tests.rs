@@ -526,7 +526,12 @@ fn a_subassembly_lists_its_own_joints_apart_from_the_designs() {
     // The design's row lists Bolt but not Slide; S's own row, opened, lists Slide above its Origin.
     let rows = |label: &str| crate::browser::drawn_rows().into_iter().filter(|r| r.0 == label).count();
     assert_eq!((rows("Bolt"), rows("Slide")), (1, 0));
-    h.app.tree.expanded.insert(format!("o:{s_occurrence}/own-joints"));
+    // A link to Slide (an assistant's answer) opens S and its own Joints row, even with S closed.
+    h.app.tree.expanded.remove(&format!("o:{s_occurrence}"));
+    h.app.tree.collapsed.insert(format!("o:{s_occurrence}"));
+    let slide_id = id(&h, "Slide");
+    assert_eq!(h.app.session.doc.assembly.joints.iter().find(|j| j.id == slide_id).unwrap().owner_path(&doc), [s_occurrence]);
+    crate::browser::reveal_joint(&mut h.app, slide_id);
     h.frames(3);
     assert_eq!(rows("Slide"), 1);
     let order: Vec<String> = crate::browser::drawn_rows().into_iter().map(|r| r.0).collect();

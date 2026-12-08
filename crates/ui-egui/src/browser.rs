@@ -146,6 +146,20 @@ pub(crate) fn reveal_sketch(app: &mut SolveApp, id: u64) {
     open_found_item_rows(app, component, &path, "sketches", &id.to_string());
 }
 
+/// Show the Browser and open the Joints folder that lists joint `id`: the design's own, or the
+/// one of the subassembly that holds both its parts, with the placements above it.
+pub(crate) fn reveal_joint(app: &mut SolveApp, id: u64) {
+    let path = app.session.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.owner_path(&app.session.doc)).unwrap_or_default();
+    reveal_joints(app);
+    if path.is_empty() {
+        return;
+    }
+    for depth in 1..=path.len() {
+        set_open(app, &occurrence_key(&path[..depth]), true, true);
+    }
+    set_open(app, &format!("{}/own-joints", occurrence_key(&path)), true, true);
+}
+
 /// Show the Browser and open the root Joints folder.
 pub(crate) fn reveal_joints(app: &mut SolveApp) {
     sync_reveals(app);
