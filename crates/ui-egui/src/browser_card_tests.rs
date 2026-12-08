@@ -311,7 +311,9 @@ fn a_component_renamed_to_a_taken_name_takes_the_next_number() {
 
 #[test]
 fn folder_visibility_target_clears_when_the_user_moves_on() {
-    for action in ["body click", "selection command", "empty click", "escape", "design tab", "model edit", "tool"] {
+    for action in
+        ["body click", "selection command", "empty click", "escape", "design tab", "model edit", "tool", "save prompt escape", "save prompt cancel"]
+    {
         let mut h = Harness::new();
         h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"One"})).unwrap();
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
@@ -340,6 +342,19 @@ fn folder_visibility_target_clears_when_the_user_moves_on() {
             "tool" => {
                 h.app.start("file.save_mesh");
                 h.settle();
+            }
+            // A modal card has the keys while it is up, yet the click or Escape that answers it
+            // still ends the folder target.
+            "save prompt escape" | "save prompt cancel" => {
+                h.app.docs.closing = Some(h.app.docs.active);
+                h.frames(3);
+                if action == "save prompt escape" {
+                    h.step(&json!({"key":"Escape"})).unwrap();
+                } else {
+                    h.step(&json!({"click":{"handle":"dialog:Cancel"}})).unwrap();
+                }
+                h.frames(3);
+                assert!(h.app.docs.closing.is_none(), "{action}: the card answered Cancel");
             }
             _ => panic!("unknown test action: {action}"),
         }

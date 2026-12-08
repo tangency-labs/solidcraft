@@ -5,6 +5,7 @@
 //! same end after the design changes; an x reference keeps the origin's turn about its axis.
 
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
 use std::collections::BTreeMap;
 
 use cad_values::{Loop2, Plane, Vec2, Vec3};
@@ -182,12 +183,9 @@ pub(super) fn outline_centre(body: &solidcraft_kernel::Body, face: usize, centro
         let mut ring = Vec::new();
         for &(e, forward) in edges {
             let edge = body.edge_exact(e as usize)?;
-            let eval = solidcraft_kernel::services::brep::eval::CurveEval::new(edge.parameters()).ok()?;
+            let eval = solidcraft_kernel::record_eval().curve(edge.parameters()).ok()?;
             let [t0, t1] = edge.interval;
-            let n_samples = match &eval {
-                solidcraft_kernel::services::brep::eval::CurveEval::Line { .. } => 1,
-                _ => 16,
-            };
+            let n_samples = if matches!(edge.parameters(), solidcraft_kernel::api::record::brep::Curve::Line { .. }) { 1 } else { 16 };
             for k in 0..n_samples {
                 let frac = k as f64 / n_samples as f64;
                 let t = if forward { t0 + (t1 - t0) * frac } else { t1 - (t1 - t0) * frac };

@@ -295,12 +295,9 @@ pub(super) fn planar_normal_at(b: &Body, p: Vec3) -> Option<Vec3> {
             let mut pts = Vec::new();
             for (e, forward) in edges {
                 let Some(edge) = b.edge_exact(e as usize) else { continue };
-                let Ok(eval) = solidcraft_kernel::services::brep::eval::CurveEval::new(edge.parameters()) else { continue };
+                let Ok(eval) = solidcraft_kernel::record_eval().curve(edge.parameters()) else { continue };
                 let [t0, t1] = edge.interval;
-                let n_samples = match &eval {
-                    solidcraft_kernel::services::brep::eval::CurveEval::Line { .. } => 1,
-                    _ => 8,
-                };
+                let n_samples = if matches!(edge.parameters(), solidcraft_kernel::api::record::brep::Curve::Line { .. }) { 1 } else { 8 };
                 for k in 0..n_samples {
                     let frac0 = k as f64 / n_samples as f64;
                     let frac1 = (k + 1) as f64 / n_samples as f64;
