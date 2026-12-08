@@ -68,7 +68,8 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
 /// The tool at paper point `point` of sheet `sheet`: a click within `band` millimetres of an edge of
 /// a drawn view picks it, and the next click places the balloon with its centre there. The edge a
 /// click would pick, and the one picked, are shaded. An outline line is a curved face's, not an edge,
-/// so a balloon's leader can't end on it: the tool passes over it.
+/// so a balloon's leader can't end on it: the tool passes over it. An edge of the design's own body
+/// isn't shaded, and a click on one says a balloon needs a component.
 pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen, sheet: u64, point: Vec2, band: f64, clicked: bool) {
     let revision = app.session.revision;
     let mut draft = app.drawing_workspace.balloon.take().filter(|d| d.sheet == sheet && d.revision == revision);
@@ -80,6 +81,13 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
                 None
             }
             None => match edge_pick::pick(app, sheet, point, band, true) {
+                // A balloon numbers a part placed as a component (the engine's rule, `check_balloon`):
+                // an edge of the design's own body is refused here, in plain words, not after the
+                // second click in the engine's.
+                Ok(Some((_, edge))) if !edge.is_outline() && edge.path.is_empty() => {
+                    app.set_status(tr!("ui.drawing_balloon_tool.not_component").to_owned(), true);
+                    None
+                }
                 Ok(hit) => hit.filter(|(_, edge)| !edge.is_outline()).map(|(view, picked)| Draft { sheet, revision, view, picked }),
                 Err(error) => {
                     app.set_status(error, true);
@@ -88,7 +96,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
             },
         };
     }
-    let hovered = edge_pick::hovered(app, at, sheet, point, band, draft.is_none()).filter(|(_, edge)| !edge.is_outline());
+    let hovered = edge_pick::hovered(app, at, sheet, point, band, draft.is_none()).filter(|(_, edge)| !edge.is_outline() && !edge.path.is_empty());
     if let Some((_, edge)) = hovered {
         edge_pick::paint_pick(painter, at, edge.shape, &edge.stroke);
     }

@@ -1201,7 +1201,12 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
         v.push(Item::sep());
     }
     if drawing.is_some() {
-        for (id, label) in [("drawing.view.base.planned", "Base View"), ("drawing.dimension", "Dimension"), ("drawing.note", "Note")] {
+        for (id, label) in [
+            ("drawing.view.base.planned", "Base View"),
+            ("drawing.dimension", "Dimension"),
+            ("drawing.centre_mark", "Center Mark"),
+            ("drawing.note", "Note"),
+        ] {
             v.push(tool(app, id, label, true));
         }
         v.push(Item::sep());
