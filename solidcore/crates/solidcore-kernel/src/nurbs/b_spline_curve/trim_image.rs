@@ -896,7 +896,10 @@ pub(crate) fn radius_clears_in_space(
     tol: f64,
 ) -> Result<bool> {
     let curve = NurbsCurve::of(trim)?;
-    if !curve.pw.chunks(4).all(|p| p.get(3) == Some(&1.0)) || has_corner_knot(&curve, lo, hi) {
+    if curve.pw.len() % 4 != 0
+        || !curve.pw.iter().skip(3).step_by(4).all(|w| *w == 1.0)
+        || has_corner_knot(&curve, lo, hi)
+    {
         return Ok(false);
     }
     // Center the enclosure at the nearer endpoint. Its collapsed controls
