@@ -650,7 +650,7 @@ fn replies_match_the_output_schema() {
 fn mirror_replies_match_the_output_schema() {
     let schema = output_schema_for::<MirrorComponentsResult>();
     let schema = schema.as_value();
-    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap();
     s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 4, "corner": [20, 0, 0]})).unwrap();
     s.execute("component.activate", &json!({"component": "root"})).unwrap();
