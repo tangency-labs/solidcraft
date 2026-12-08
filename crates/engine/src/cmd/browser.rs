@@ -2140,6 +2140,27 @@ fn replace_body_name(v: &mut Value, old: &str, new: &str, names_body: bool, dept
     }
 }
 
+/// Multi-body counterpart to [`replace_body_name`]: applies a batch of `(old, new)` body renames
+/// in a single traversal of a serialized feature's parameters.
+fn replace_body_names(v: &mut Value, renames: &BTreeMap<String, String>, names_body: bool, depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    match v {
+        Value::String(s) if names_body => {
+            if let Some(new) = renames.get(s.as_str()) {
+                *s = new.clone();
+                true
+            } else {
+                false
+            }
+        }
+        Value::Array(a) => a.iter_mut().fold(false, |acc, x| replace_body_names(x, renames, names_body, depth + 1) | acc),
+        Value::Object(o) => o.iter_mut().fold(false, |acc, (k, x)| replace_body_names(x, renames, BODY_KEYS.contains(&k.as_str()), depth + 1) | acc),
+        _ => false,
+    }
+}
+
 /// A frame member feature's bodies by member id (line, pair or piece), as its own result made
 /// them: what pins each member's name to its member. `None` for any other feature, or when they
 /// don't pair up: not one body per member, or a body named what another member is pinned to.
@@ -2705,6 +2726,9 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str, mo
                 }
             }
         }
+        if matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::MeshImport { .. }) {
+            continue;
+        }
         let Ok(mut v) = serde_json::to_value(&f.kind) else { continue };
         if replace_body_name(&mut v, &old, name, false, 0) {
             match serde_json::from_value(v) {
@@ -2727,6 +2751,241 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str, mo
         s.refresh_from(&previous, false);
     }
     Ok(BodyRenamed { body: old, name: name.to_string(), renamed: Vec::new(), param_warnings: Vec::new() })
+}
+
+/// Batch version of [`rename_one`] for `component.relink` (`names: "sync"`, `move_removed = false`)
+/// on an import feature `fid`: validates each `(old, slot, target)` in order, records per-body
+/// conflict/`Remove` warnings cleanly, and applies all accepted renames in a single document pass so
+/// callers only refresh once. Returns `true` when at least one body was renamed.
+pub(super) fn rename_import_bodies_batch(
+    s: &mut Session,
+    cmd: &str,
+    fid: u64,
+    candidates: &[(String, usize, String)],
+    warnings: &mut Vec<String>,
+) -> bool {
+    if candidates.is_empty() {
+        return false;
+    }
+    let st = s.model.state();
+    let made = s.model.result(fid).map_or(&st.bodies, |r| &r.state.bodies);
+    let siblings: Vec<String> = made.iter().filter(|x| x.feature == fid).map(|x| x.name.clone()).collect();
+    let sibling_index: std::collections::HashMap<&str, usize> = siblings.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
+    let (own_left_out, _) =
+        s.model.result(fid).map(|r| (r.state.pattern_left_out(fid).to_vec(), r.state.pattern_body_layout(fid).cloned())).unwrap_or_default();
+
+    let mut live_names: HashSet<String> = st.bodies.iter().map(|b| b.name.clone()).collect();
+    let mut remove_targets: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for f in &s.doc.features {
+        if let FeatureKind::Remove { bodies } = &f.kind {
+            for b in bodies {
+                remove_targets.entry(b.0.clone()).or_insert_with(|| f.name.clone());
+            }
+        }
+    }
+
+    let warnings_before = warnings.len();
+    let mut accepted: Vec<(String, usize, String)> = Vec::new();
+    for (old, _slot, target) in candidates {
+        if !live_names.contains(old.as_str()) {
+            let e = bad(cmd, format!("no body `{old}`"));
+            warnings.push(format!("body {old} keeps its name instead of {target}: {e}"));
+            continue;
+        }
+        if live_names.contains(target.as_str()) {
+            let e = bad(cmd, format!("another body is called `{target}`"));
+            warnings.push(format!("body {old} keeps its name instead of {target}: {e}"));
+            continue;
+        }
+        if let Some(remove) = remove_targets.get(target.as_str()) {
+            let e = bad(cmd, format!("`{target}` is still used by Remove feature `{remove}`; choose a different body name"));
+            warnings.push(format!("body {old} keeps its name instead of {target}: {e}"));
+            continue;
+        }
+        live_names.remove(old.as_str());
+        live_names.insert(target.clone());
+        if let Some(remove) = remove_targets.remove(old.as_str()) {
+            remove_targets.entry(target.clone()).or_insert(remove);
+        }
+        let k = sibling_index.get(old.as_str()).copied().unwrap_or(0);
+        accepted.push((old.clone(), k, target.clone()));
+    }
+
+    if accepted.is_empty() {
+        return false;
+    }
+
+    let before_doc = s.doc.clone();
+    let placed = s.doc.body_frames_with_source(&st);
+    let at = s.doc.features.iter().position(|f| f.id == fid);
+    let any_counts = at.and_then(|i| s.doc.features.get(i)).is_some_and(|f| accepted.iter().any(|(_, k, _)| counted(f, *k)));
+    let derived_prefixes: Vec<String> = accepted.iter().map(|(old, _, _)| format!("{old} (")).collect();
+    let later: Vec<_> = match at {
+        Some(at) => s
+            .doc
+            .features
+            .iter()
+            .skip(at + 1)
+            .filter_map(|f| {
+                let state = &s.model.result(f.id)?.state;
+                let made: Vec<String> = state.bodies.iter().filter(|x| x.feature == f.id).map(|x| x.name.clone()).collect();
+                let keep =
+                    (any_counts && (0..made.len()).any(|i| counted(f, i))) || made.iter().any(|n| derived_prefixes.iter().any(|p| n.starts_with(p)));
+                keep.then(|| (f.id, made, state.pattern_left_out(f.id).to_vec(), state.pattern_body_layout(f.id).cloned()))
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    let later_pins: Vec<Option<BTreeMap<String, String>>> = later.iter().map(|(id, _, _, _)| member_pins(s, *id)).collect();
+
+    let renames_btree: BTreeMap<String, String> = accepted.iter().map(|(old, _, target)| (old.clone(), target.clone())).collect();
+    let pairs: Vec<(String, String)> = accepted.iter().map(|(old, _, target)| (old.clone(), target.clone())).collect();
+    let max_k = accepted.iter().map(|(_, k, _)| *k).max().unwrap_or(0);
+
+    let apply = |d: &mut solidcraft_doc::Document| -> Result<()> {
+        for ((id, made, left_out, layout), pins) in later.iter().zip(&later_pins) {
+            if let Some(f) = d.feature_mut(*id) {
+                if let (Some(pins), FeatureKind::FrameMember { names, .. }) = (pins, &mut f.kind) {
+                    *names = pins.clone();
+                    f.body_names.clear();
+                } else {
+                    f.pin_body_names(made, left_out, layout.as_ref());
+                }
+            }
+        }
+        let f = d.feature_mut(fid).ok_or_else(|| bad(cmd, "the body's feature is gone"))?;
+        let slots = f.body_name_slots_left_out(siblings.len().max(max_k + 1), &own_left_out);
+        for &(_, k, ref target) in &accepted {
+            if let Some(slot) = slots.get(k) {
+                f.set_requested_body_name(*slot, target);
+            }
+        }
+        if let Some(end) = slots.last().map(|s| s + 1).filter(|end| f.body_names.len() < *end) {
+            f.body_names.resize(end, String::new());
+        }
+        for (slot, current) in slots.iter().zip(&siblings) {
+            if let Some(stored) = f.body_names.get_mut(*slot) {
+                stored.clone_from(current);
+            }
+        }
+        for &(_, k, ref target) in &accepted {
+            if let Some(stored) = slots.get(k).and_then(|slot| f.body_names.get_mut(*slot)) {
+                stored.clone_from(target);
+            }
+        }
+
+        let mut failed = None;
+        for f in d.features.iter_mut().filter(|f| f.id != fid) {
+            for b in &mut f.participants {
+                if let Some(target) = renames_btree.get(b.as_str()) {
+                    b.clone_from(target);
+                }
+            }
+            f.kind.remap_bodies(&renames_btree);
+            if let FeatureKind::Sketch { plane, sketch } = &mut f.kind
+                && let Some(anchor) = super::sketch::face::anchor_mut(plane)
+                && let Some(new_body) = renames_btree.get(&anchor.target.body)
+            {
+                let prev_body = anchor.target.body.clone();
+                let ids = BTreeMap::from([(anchor.target.origin_feature, anchor.target.origin_feature)]);
+                let bodies = BTreeMap::from([(prev_body.clone(), new_body.clone())]);
+                anchor.remap_target(&ids, &bodies)?;
+                for link in &mut sketch.links {
+                    if link.auto_face && matches!(&link.source, solidcraft_sketch::LinkSource::Face { body, .. } if *body == prev_body) {
+                        link.face_name = Some(anchor.target.name.clone());
+                    }
+                }
+            }
+            if let FeatureKind::FramePlate { plane, .. } = &mut f.kind
+                && let Some(anchor) = super::sketch::face::anchor_mut(plane)
+                && renames_btree.contains_key(&anchor.target.body)
+            {
+                let ids = BTreeMap::from([(anchor.target.origin_feature, anchor.target.origin_feature)]);
+                anchor.remap_target(&ids, &renames_btree)?;
+            }
+            {
+                let end_planes: Vec<&mut solidcraft_doc::PlaneRef> = match &mut f.kind {
+                    FeatureKind::FrameEndCap { ends, .. } => ends.iter_mut().map(|e| &mut e.plane).collect(),
+                    FeatureKind::FrameEndPlate { ends, .. } => ends.iter_mut().map(|e| &mut e.plane).collect(),
+                    _ => Vec::new(),
+                };
+                for plane in end_planes {
+                    if let Some(anchor) = super::sketch::face::anchor_mut(plane)
+                        && renames_btree.contains_key(&anchor.target.body)
+                    {
+                        let ids = BTreeMap::from([(anchor.target.origin_feature, anchor.target.origin_feature)]);
+                        anchor.remap_target(&ids, &renames_btree)?;
+                    }
+                }
+            }
+            if let FeatureKind::FrameTrim { to, .. } = &mut f.kind {
+                for target in to {
+                    if let solidcraft_doc::frame::TrimTarget::Plane { plane } = target
+                        && let Some(anchor) = super::sketch::face::anchor_mut(plane)
+                        && renames_btree.contains_key(&anchor.target.body)
+                    {
+                        let ids = BTreeMap::from([(anchor.target.origin_feature, anchor.target.origin_feature)]);
+                        anchor.remap_target(&ids, &renames_btree)?;
+                    }
+                }
+            }
+            if let FeatureKind::FrameGusset { supports, .. } = &mut f.kind {
+                for support in supports {
+                    if let Some(anchor) = super::sketch::face::anchor_mut(&mut support.plane)
+                        && renames_btree.contains_key(&anchor.target.body)
+                    {
+                        let ids = BTreeMap::from([(anchor.target.origin_feature, anchor.target.origin_feature)]);
+                        anchor.remap_target(&ids, &renames_btree)?;
+                    }
+                }
+            }
+            if matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::MeshImport { .. }) {
+                continue;
+            }
+            let Ok(mut v) = serde_json::to_value(&f.kind) else { continue };
+            if replace_body_names(&mut v, &renames_btree, false, 0) {
+                match serde_json::from_value(v) {
+                    Ok(k) => f.kind = k,
+                    Err(e) => failed = Some(e.to_string()),
+                }
+            }
+        }
+        if let Some(e) = failed {
+            return Err(bad(cmd, e));
+        }
+        d.rename_body_keys_batch(&pairs);
+        if !d.canvases.is_empty() {
+            for (old, _, target) in &accepted {
+                d.rename_canvas_body(old, target, &st);
+            }
+        }
+        super::sketch_project::follow_placed_renames_batch(d, &st, &placed, &renames_btree);
+        Ok(())
+    };
+
+    if apply(s.doc_mut()).is_err() {
+        // Fall back to sequential per-body renames to isolate a single body's anchor/JSON error.
+        s.doc = before_doc;
+        warnings.truncate(warnings_before);
+        let mut any = false;
+        for (old, _, target) in candidates {
+            let before = s.doc.clone();
+            match rename_one(s, cmd, old, target, false) {
+                Ok(_) => {
+                    s.refresh();
+                    any = true;
+                }
+                Err(e) => {
+                    s.doc = before;
+                    s.refresh();
+                    warnings.push(format!("body {old} keeps its name instead of {target}: {e}"));
+                }
+            }
+        }
+        return any;
+    }
+
+    true
 }
 
 /// Whether sketch `id` fails on its new plane (`trial`) only for projections it lost, so the

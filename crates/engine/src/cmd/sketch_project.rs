@@ -658,16 +658,38 @@ pub(super) type PlacedBodies = Vec<(String, String, u64, Vec<u64>, solidcraft_do
 /// `before` (the placed bodies before the rename) now names what that body is called in `doc`.
 /// `renamed` is the body renamed (old name, new name), if one was.
 pub(super) fn follow_placed_renames(doc: &mut Document, st: &solidcraft_doc::ModelState, before: &PlacedBodies, renamed: Option<(&str, &str)>) {
+    apply_placed_renames(doc, st, before, |own| match renamed {
+        Some((old, new)) if own == old => Some(new),
+        _ => None,
+    });
+}
+
+/// Batch variant of [`follow_placed_renames`] for multiple `(old, new)` own-body renames.
+pub(super) fn follow_placed_renames_batch(
+    doc: &mut Document,
+    st: &solidcraft_doc::ModelState,
+    before: &PlacedBodies,
+    renamed: &std::collections::BTreeMap<String, String>,
+) {
+    if renamed.is_empty() {
+        return;
+    }
+    apply_placed_renames(doc, st, before, |own| renamed.get(own).map(String::as_str));
+}
+
+fn apply_placed_renames<'r>(
+    doc: &mut Document,
+    st: &solidcraft_doc::ModelState,
+    before: &PlacedBodies,
+    resolve_source: impl Fn(&str) -> Option<&'r str>,
+) {
     let renames: std::collections::HashMap<String, String> = {
         let names = solidcraft_doc::WorldNames::new(doc, st);
         before
             .iter()
             .filter(|(world, own, ..)| world != own)
             .filter_map(|(world, own, component, path, _)| {
-                let source = match renamed {
-                    Some((old, new)) if own == old => new,
-                    _ => own.as_str(),
-                };
+                let source = resolve_source(own.as_str()).unwrap_or(own.as_str());
                 let now = names.name(source, *component, path);
                 (now != *world).then(|| (world.clone(), now))
             })
