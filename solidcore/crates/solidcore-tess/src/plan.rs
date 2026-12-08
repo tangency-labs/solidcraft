@@ -88,6 +88,118 @@ impl cad_mesh::DisplayPlan for TessPlan {
     }
 }
 
+impl TessPlan {
+    /// The plan as plain data ([`cad_mesh::TessPlan`]), every value copied as it is.
+    #[must_use]
+    pub fn to_data(&self) -> cad_mesh::TessPlan {
+        use cad_mesh::plan::{Curve, Surface};
+        use solidcore_convert::record_vec3;
+        let surfaces = self
+            .surfaces
+            .iter()
+            .map(|s| match s {
+                EvalSurface::Plane { origin, du, dv } => Surface::Plane {
+                    origin: record_vec3(*origin),
+                    du: record_vec3(*du),
+                    dv: record_vec3(*dv),
+                },
+                EvalSurface::Nurbs {
+                    degree,
+                    knots,
+                    count,
+                    ctrl,
+                    closed,
+                } => Surface::Nurbs {
+                    degree: *degree,
+                    knots: knots.clone(),
+                    count: *count,
+                    ctrl: ctrl.clone(),
+                    closed: *closed,
+                },
+                EvalSurface::Revolved {
+                    profile,
+                    origin,
+                    axis,
+                    transform,
+                    swap,
+                } => Surface::Revolved {
+                    profile: Curve {
+                        degree: profile.degree,
+                        knots: profile.knots.clone(),
+                        ctrl: profile.ctrl.clone(),
+                    },
+                    origin: record_vec3(*origin),
+                    axis: record_vec3(*axis),
+                    transform: *transform,
+                    swap: *swap,
+                },
+            })
+            .collect();
+        cad_mesh::TessPlan {
+            surfaces,
+            faces: self.faces.clone(),
+            edges: self.edges.clone(),
+            edge_faces: self.edge_faces.clone(),
+        }
+    }
+
+    /// A plan from its plain data ([`TessPlan::to_data`]), every value copied as it is: a
+    /// plan sent through `to_data` and back is equal to itself.
+    #[must_use]
+    pub fn from_data(d: &cad_mesh::TessPlan) -> Self {
+        use cad_mesh::plan::Surface;
+        use solidcore::eval::plan::EvalCurve;
+        use solidcore_convert::vec3;
+        let surfaces = d
+            .surfaces
+            .iter()
+            .map(|s| match s {
+                Surface::Plane { origin, du, dv } => EvalSurface::Plane {
+                    origin: vec3(*origin),
+                    du: vec3(*du),
+                    dv: vec3(*dv),
+                },
+                Surface::Nurbs {
+                    degree,
+                    knots,
+                    count,
+                    ctrl,
+                    closed,
+                } => EvalSurface::Nurbs {
+                    degree: *degree,
+                    knots: knots.clone(),
+                    count: *count,
+                    ctrl: ctrl.clone(),
+                    closed: *closed,
+                },
+                Surface::Revolved {
+                    profile,
+                    origin,
+                    axis,
+                    transform,
+                    swap,
+                } => EvalSurface::Revolved {
+                    profile: EvalCurve {
+                        degree: profile.degree,
+                        knots: profile.knots.clone(),
+                        ctrl: profile.ctrl.clone(),
+                    },
+                    origin: vec3(*origin),
+                    axis: vec3(*axis),
+                    transform: *transform,
+                    swap: *swap,
+                },
+            })
+            .collect();
+        Self {
+            surfaces,
+            faces: d.faces.clone(),
+            edges: d.edges.clone(),
+            edge_faces: d.edge_faces.clone(),
+        }
+    }
+}
+
 /// Minimum total vertices across faces to evaluate faces in parallel (thread wakeup overhead).
 const PARALLEL_EVAL_VERTICES: usize = 2048;
 /// Minimum vertices on curved (non-planar) faces to evaluate in parallel.

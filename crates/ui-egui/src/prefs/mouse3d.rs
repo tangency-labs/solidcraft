@@ -31,7 +31,7 @@ fn device(app: &mut SolveApp, ui: &mut egui::Ui) {
                             ui_kit::text(ui, device, ui_kit::Text::Inline);
                             ui_kit::settings_state_badge(ui, tr!(app, "ui.nav_bridge_connected"), ui_kit::SettingsBadgeTone::Success);
                             // A device app sends calibrated motion: no warning that it isn't calibrated here.
-                            let from_app = device.starts_with(crate::space_mouse::BRIDGE_DEVICE_PREFIX);
+                            let from_app = crate::space_mouse::read_by_device_app(device);
                             if saved || !from_app {
                                 ui_kit::settings_state_badge(
                                     ui,

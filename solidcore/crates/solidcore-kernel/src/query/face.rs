@@ -20,4 +20,5 @@ pub mod p3;
 pub mod p4;
 
 // Supported public paths; numbered modules are implementation partitions.
+pub use bounds_memo::key_of_face;
 pub use p1::{calculate_bounding_box, calculate_shell_bounding_box};

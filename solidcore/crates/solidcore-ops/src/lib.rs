@@ -70,6 +70,7 @@ pub mod edge_contacts;
 pub mod endpoint_incidence;
 pub mod error;
 pub mod eval_curve;
+pub mod eval_surface;
 pub mod extend;
 pub mod extended_levels;
 pub mod face_pair;
