@@ -1090,8 +1090,8 @@ fn lighting(o: JobOptions, origin: Vec3) -> Result<(Studio, V3, V3)> {
         }
         let (axis, cone) = if let Some(c) = l.cone {
             let [x, y, z] = c.emitted_axis;
-            let unit = Vec3::new(x, y, z).normalized().ok_or_else(|| invalid("invalid spot emitted axis"))?;
-            (vec(unit), Some([c.outer_half_angle_radians.cos() as f32, c.inner_half_angle_radians.cos() as f32]))
+            let unit = UnitVec3::new(Vec3::new(x, y, z)).ok_or_else(|| invalid("invalid spot emitted axis"))?;
+            (vec(unit.vec()), Some([c.outer_half_angle_radians.cos() as f32, c.inner_half_angle_radians.cos() as f32]))
         } else {
             ([0.; 3], None)
         };
