@@ -1005,6 +1005,12 @@ mod tests {
         let at = crate::scenario::handle_at("sketch_palette:toggle:dimension_hide_design_unit").unwrap();
         h.call("ui.click", json!({"x": at.x, "y": at.y}));
         assert!(!h.app.ui.dimension_hide_design_unit);
+        // `ui.set` changes only what it names: the palette's choice stays through a projection
+        // switch and a layout change.
+        h.app.ui.dimension_hide_design_unit = true;
+        h.call("ui.set", json!({"perspective": false}));
+        h.call("ui.set", json!({"layout": "docked"}));
+        assert!(h.app.ui.dimension_hide_design_unit, "ui.set keeps the palette's display choice");
     }
 
     #[test]
