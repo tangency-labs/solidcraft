@@ -901,6 +901,7 @@ fn crate_sources() -> &'static [(String, String)] {
         let ops = solidcore.join("../solidcore-ops");
         let sweep = solidcore.join("../solidcore-sweep");
         let blend = solidcore.join("../solidcore-blend");
+        let forms = solidcore.join("../solidcore-forms");
         let offset = solidcore.join("../solidcore-offset");
         let deform = solidcore.join("../solidcore-deform");
         let hlr = solidcore.join("../solidcore-hlr");
@@ -909,6 +910,7 @@ fn crate_sources() -> &'static [(String, String)] {
             ("solidcore", solidcore, 400),
             ("solidcore-blend", &*blend, 100),
             ("solidcore-deform", &*deform, 3),
+            ("solidcore-forms", &*forms, 10),
             ("solidcore-hlr", &*hlr, 8),
             ("solidcore-offset", &*offset, 18),
             ("solidcore-ops", &*ops, 20),
