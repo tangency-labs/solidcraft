@@ -3861,7 +3861,7 @@ fn edge_face_gap_bound(
 /// # Errors
 ///
 /// Those of `curve_face_gap_bound_within`.
-pub fn curve_face_gap_bound(
+pub(crate) fn curve_face_gap_bound(
     k: &Kernel,
     b: &Brep,
     (curve, interval): (&Curve, &Extent1d),
@@ -3884,24 +3884,42 @@ pub fn curve_face_gap_bound(
         _ => return Ok(None),
     };
     let ivl = *interval;
+    let (lo, hi) = (ivl.min(), ivl.max());
+    let floor = TRIM_BOUND_FLOOR * fit;
     // (the caller only asks whether the bound is within `within`)
     let enough = within / (1.0 + 4.0 * f64::EPSILON) - slack;
     // (#21124: a corner patch of a round's ball answers in closed form where its witness shows
-    // the gap within `enough`; the bisection below is the answer otherwise, unchanged)
-    let face = b.face(f)?;
-    if let Some(surface) = face.surface.as_ref() {
-        let (shown, pieces) = crate::query::ball_patch_gap::ball_patch_gap_bound(
-            k,
-            surface,
-            &face.uv_domain,
-            bs,
-            [ivl.min(), ivl.max()],
-            [enough, over],
-        )?;
-        k.work_counters.add_ball_patch_gap_pieces(pieces);
-        if let Some(g) = shown {
-            k.work_counters.add_ball_patch_gap_bound();
-            return Ok(Some((g + slack) * (1.0 + 4.0 * f64::EPSILON)));
+    // the gap within `enough`; the bisection below is the answer otherwise, unchanged. It is
+    // tried only where the bisection would bound the gap and try its plane bound first, as
+    // `curve_face_gap_bound_within_counted` checks it: a valid range, floor and target, then
+    // the face. It spends none of the caller's fuel; an answer polls once, as the bisection's
+    // first poll would. A decline or an error leaves the call to the bisection, which meets the
+    // same input as before.)
+    let valid = lo.is_finite()
+        && hi.is_finite()
+        && lo < hi
+        && floor.is_finite()
+        && floor >= 0.0
+        && enough.is_finite();
+    let face = if valid { b.face(f).ok() } else { None };
+    if let Some(face) = face {
+        if let Some(surface) = face.surface.as_ref() {
+            let shortcut = crate::query::ball_patch_gap::ball_patch_gap_bound(
+                k,
+                surface,
+                &face.uv_domain,
+                bs,
+                [lo, hi],
+                [enough, over],
+            );
+            if let Ok((shown, pieces)) = shortcut {
+                k.work_counters.add_ball_patch_gap_pieces(pieces);
+                if let Some(g) = shown {
+                    k.check_cancelled(OP)?;
+                    k.work_counters.add_ball_patch_gap_bound();
+                    return Ok(Some((g + slack) * (1.0 + 4.0 * f64::EPSILON)));
+                }
+            }
         }
     }
     let (gap, pieces) = crate::query::curve_surface_gap::curve_face_gap_bound_within_counted(
@@ -3909,12 +3927,30 @@ pub fn curve_face_gap_bound(
         b,
         f,
         bs,
-        [ivl.min(), ivl.max()],
-        TRIM_BOUND_FLOOR * fit,
+        [lo, hi],
+        floor,
         [enough, over],
     )?;
     k.work_counters.add_face_gap_pieces(pieces);
     Ok(gap.map(|g| (g + slack) * (1.0 + 4.0 * f64::EPSILON)))
+}
+
+/// [`curve_face_gap_bound`] for the unit tests of the layer crates above (#21124: the work of
+/// the stitch's cover of a ball patch edge, counted on a rounded body).
+///
+/// # Errors
+///
+/// Those of [`curve_face_gap_bound`].
+#[cfg(any(test, feature = "test-support"))]
+pub fn curve_face_gap_bound_for_tests(
+    k: &Kernel,
+    b: &Brep,
+    (curve, interval): (&Curve, &Extent1d),
+    f: FaceId,
+    fit: f64,
+    within: [f64; 2],
+) -> Result<Option<f64>> {
+    curve_face_gap_bound(k, b, (curve, interval), f, fit, within)
 }
 
 /// Not upstream (#18162): a proved upper bound on how far the image of `trim` (a UV trim of

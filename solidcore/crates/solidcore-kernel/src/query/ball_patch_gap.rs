@@ -80,7 +80,8 @@ const WITNESS_DEGREE: usize = 5;
 /// The deepest halving of a curve segment.
 const MAX_DEPTH: u32 = 4;
 
-/// The most pieces bounded in one call, answered or not.
+/// The most pieces bounded in one call, answered or not. A curve with more segments than that
+/// in the range is declined before any of them is copied: each is one piece at least.
 const MAX_PIECES: usize = 64;
 
 /// The largest degree of `X H_w` (its work grows with the square of it).
@@ -501,6 +502,10 @@ fn stored_curve(c: &BSplineCurve) -> Option<NurbsCurve> {
 /// the structure is not met or the bound is not reached within the pieces allowed (the caller
 /// bisects then).
 ///
+/// Its polls see a real cancellation ([`crate::kernel::CancelToken::cancel`]) and spend none of
+/// a fuel budget ([`crate::kernel::CancelToken::with_fuel`]): it is a shortcut the caller may
+/// decline to bisect, and a decline leaves the bisection the fuel it had.
+///
 /// # Errors
 ///
 /// The kernel's unported and cancelled statuses.
@@ -545,6 +550,25 @@ pub fn ball_patch_gap_bound(
     {
         return Ok(none);
     }
+    // (a face's parameters are a finite box: an end that is not, NaN among them, would fall out
+    // of the windows below, `f64::max` and `f64::min` taking the net's end in its place)
+    let bounds = [
+        face_domain.u_min(),
+        face_domain.u_max(),
+        face_domain.v_min(),
+        face_domain.v_max(),
+    ];
+    if !bounds.iter().all(|x| x.is_finite()) {
+        return Ok(none);
+    }
+    // (polls that see a real cancellation only: a copy of the kernel whose token counts nothing)
+    let quiet;
+    let k = if k.cancel_token().is_some() {
+        quiet = k.real_cancel_view();
+        &quiet
+    } else {
+        k
+    };
     let surface = surface.clone_for_evaluation()?;
     // (the witness lies in the face's part of the net's box: the gap to a face whose parameters
     // are a part of the net's is not the gap to the whole patch)
@@ -580,19 +604,31 @@ pub fn ball_patch_gap_bound(
     let nodes: Vec<f64> = (0..=r)
         .map(|i| 0.5 * (1.0 - det::cos(std::f64::consts::PI * (i as f64) / (r as f64))))
         .collect();
-    // the segments meeting `range`, as pieces
-    let mut stack: Vec<Piece> = Vec::new();
     let mut starts: Vec<f64> = Vec::new();
     for &x in &cn.u {
         if starts.last() != Some(&x) {
             starts.push(x);
         }
     }
+    // the segments meeting `range`, counted before any is copied: past [`MAX_PIECES`] of them
+    // the proof cannot finish (each is one piece at least), and the caller bisects at once
+    let meets = |ends: &[f64]| matches!(ends, &[a, b] if a < hi && lo < b);
+    let mut roots = 0_usize;
+    for ends in starts.windows(2) {
+        k.check_cancelled(OP)?;
+        roots += usize::from(meets(ends));
+    }
+    if roots > MAX_PIECES {
+        return Ok(none);
+    }
+    // the segments meeting `range`, as pieces
+    let mut stack: Vec<Piece> = Vec::new();
     for (j, ends) in starts.windows(2).enumerate() {
+        k.check_cancelled(OP)?;
         let &[a, b] = ends else {
             return Ok(none);
         };
-        if !(a < hi && lo < b) {
+        if !meets(ends) {
             continue;
         }
         let mut points = Vec::new();
@@ -677,3 +713,6 @@ pub fn ball_patch_gap_bound(
     let answer = (worst <= enough && worst <= over && worst.is_finite()).then_some(worst);
     Ok((answer, pieces))
 }
+
+#[cfg(test)]
+mod tests;

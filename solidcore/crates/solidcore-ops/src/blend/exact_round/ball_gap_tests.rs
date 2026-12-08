@@ -8,7 +8,7 @@ use solidcore::nurbs::b_spline_curve::BSplineCurve;
 use solidcore::nurbs::b_spline_surface::BSplineSurface;
 use solidcore::nurbs::math::CPoint;
 use solidcore::query::api_queries::surface_closest_point;
-use solidcore::query::ball_patch_gap::ball_patch_gap_bound;
+use solidcore::query::ball_patch_gap_bound;
 use solidcore::surface::ball_patch::BallPatch;
 use solidcore::surface::surface::Surface as KSurface;
 use solidcore::Brep;
@@ -334,7 +334,6 @@ fn the_bound_majorizes_the_sampled_gap_of_random_arcs() {
     let k = Kernel::default();
     let mut rng = Lcg(0x5eed_21124);
     let mut answered = 0;
-    let mut past = 0;
     for _ in 0..80 {
         let c = [
             rng.next() * 4.0 - 2.0,
@@ -407,19 +406,15 @@ fn the_bound_majorizes_the_sampled_gap_of_random_arcs() {
             b >= seen - 1.0e-12,
             "bound {b} below the sampled gap {seen}"
         );
-        if seen > 1.0e-3 * radius {
-            past += 1;
-        }
     }
     assert!(answered >= 30, "only {answered} random arcs were answered");
-    let _ = past;
 }
 
 /// The work of showing every edge of a ball patch face of the rounded body within its tolerance
 /// of the face: the pieces the bisection bounds and the pieces the closed bound does, on the
 /// same calls (the edge's tolerance as the target, the floor as the cover gives it), and the
-/// same calls through [`solidcore::topology::edgeuse::p3::curve_face_gap_bound`], which takes
-/// the closed bound first.
+/// same calls through `curve_face_gap_bound` (the kernel's `curve_face_gap_bound_for_tests`),
+/// which takes the closed bound first.
 #[derive(Debug)]
 struct GapWork {
     edges: usize,
@@ -501,7 +496,7 @@ fn gap_work(k: &Kernel, b: &Brep) -> GapWork {
             w.closed_pieces += after;
             w.answered += usize::from(shown.is_some());
             // the same call through the cover's entry
-            let gap = solidcore::topology::edgeuse::p3::curve_face_gap_bound(
+            let gap = solidcore::topology::edgeuse::p3::curve_face_gap_bound_for_tests(
                 k,
                 b,
                 (curve, &rec.interval),
@@ -549,12 +544,26 @@ fn rounding_every_edge_spares_the_bisection_of_the_corner_patches() {
     }
 }
 
+/// The kernel's counters of the stitch's cover, read on the rounding call alone.
+#[derive(Debug)]
+struct CoverCounts {
+    /// Calls of `cover_joined_faces`.
+    cover: u64,
+    /// Closed bounds of a ball patch edge that answered.
+    ball_bounds: u64,
+    /// Pieces the closed bounds bounded.
+    ball_pieces: u64,
+    /// Pieces the bisection bounded.
+    face_gap_pieces: u64,
+}
+
 /// The cube of side 10 with every edge rounded, `exact_round` active (no switch): the closed form
 /// does not cover a corner of rounds of different radii, nor a swept turn, so the fillet sessions
 /// build the corner's ball patch and the stitch covers its edges against it (`cover_joined_faces`).
-/// Counts of the kernel's work on the whole call, then (on the result) of the bisection the
-/// ball patch edges would have taken against the closed bound's.
-fn rounded_cube_counts(sizes: &[f64], turn: crate::blend::Turn) -> (Kernel, GapWork) {
+/// Counts of the kernel's work on the rounding call, read as soon as it returns (the checks of
+/// the result below call the same bounds on the same kernel), then (on the result) of the
+/// bisection the ball patch edges would have taken against the closed bound's.
+fn rounded_cube_counts(sizes: &[f64], turn: crate::blend::Turn) -> (CoverCounts, GapWork) {
     use crate::blend::{blend_on_body, Blend, BlendOptions, Corners};
     let rec = crate::make_box([0.0; 3], [10.0; 3])
         .unwrap()
@@ -587,8 +596,15 @@ fn rounded_cube_counts(sizes: &[f64], turn: crate::blend::Turn) -> (Kernel, GapW
     )
     .unwrap()
     .unwrap();
+    let c = &k.work_counters;
+    let counts = CoverCounts {
+        cover: c.cover_joined_faces_calls(),
+        ball_bounds: c.ball_patch_gap_bounds(),
+        ball_pieces: c.ball_patch_gap_pieces(),
+        face_gap_pieces: c.face_gap_pieces(),
+    };
     let w = gap_work(&k, &b);
-    (k, w)
+    (counts, w)
 }
 
 /// Two inputs on main that reach a ball patch's cover with the closed form active: the cube with
@@ -604,33 +620,20 @@ fn a_cube_rounded_by_the_sessions_covers_its_ball_patch_edges_in_one_piece_each(
         ("mixed radii", mixed, Turn::Mitre, 1_000),
         ("swept", vec![1.0; 12], Turn::Swept, 50),
     ] {
-        let (k, w) = rounded_cube_counts(&sizes, turn);
-        let c = &k.work_counters;
-        eprintln!(
-            "CUBE {name}: cover {} ball_bounds {} face_gap_pieces {} ball_pieces {} ; on the result: {w:?}",
-            c.cover_joined_faces_calls(),
-            c.ball_patch_gap_bounds(),
-            c.face_gap_pieces(),
-            c.ball_patch_gap_pieces()
-        );
+        let (c, w) = rounded_cube_counts(&sizes, turn);
+        eprintln!("CUBE {name}: {c:?} ; on the result: {w:?}");
+        assert!(c.cover > 0, "{name}: the stitch covered no edge");
         assert!(
-            c.cover_joined_faces_calls() > 0,
-            "{name}: the stitch covered no edge"
-        );
-        assert!(
-            c.ball_patch_gap_bounds() > 0,
+            c.ball_bounds > 0,
             "{name}: no ball patch edge reached the closed bound"
         );
         // measured 12 and 16 bounds in 12 and 16 pieces; room for a 3x margin
-        assert!(
-            c.ball_patch_gap_pieces() <= 3 * c.ball_patch_gap_bounds().max(1) + 40,
-            "{name}"
-        );
+        assert!(c.ball_pieces <= 3 * c.ball_bounds.max(1) + 40, "{name}");
         // the bisection that is left is the other faces' (measured 658 and 0)
         assert!(
-            c.face_gap_pieces() <= bisection_ceiling,
+            c.face_gap_pieces <= bisection_ceiling,
             "{name}: {}",
-            c.face_gap_pieces()
+            c.face_gap_pieces
         );
         // what the ball patch edges of the result would have cost the bisection
         assert!(w.edges > 0 && w.answered == w.edges, "{name}: {w:?}");

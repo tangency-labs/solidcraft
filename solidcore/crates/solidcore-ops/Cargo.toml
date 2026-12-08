@@ -67,6 +67,8 @@ profile = ["solidcore/profile"]
 [dev-dependencies]
 flate2 = "1.1"
 serde_json = { version = "1", features = ["float_roundtrip"] }
+# (the kernel's test helpers for the unit tests: the same crate as above, no new dependency)
+solidcore = { path = "../solidcore", features = ["test-support"] }
 
 [lints]
 workspace = true

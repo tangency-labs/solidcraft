@@ -1628,6 +1628,34 @@ impl CancelToken {
         })
     }
 
+    /// Not upstream (#21124): a token that fires with this one's [`Self::cancel`] (on it, or on
+    /// a token it was joined with by [`Self::either`]) and counts no polls: an optional shortcut
+    /// polls it without spending the caller's fuel or moving an [`Self::after_polls`] count.
+    pub(crate) fn real_only(&self) -> Self {
+        // (the joined tokens' flags, then the chain rebuilt from its end: no recursion)
+        let mut flags = Vec::new();
+        let mut next = self.also.as_deref();
+        while let Some(token) = next {
+            flags.push(Arc::clone(&token.flag));
+            next = token.also.as_deref();
+        }
+        let mut also = None;
+        while let Some(flag) = flags.pop() {
+            also = Some(Arc::new(Self {
+                flag,
+                also,
+                polls: None,
+                proof_observer: None,
+            }));
+        }
+        Self {
+            flag: Arc::clone(&self.flag),
+            also,
+            polls: None,
+            proof_observer: None,
+        }
+    }
+
     // Visit the original flat chain without incrementing any PollCount. Real
     // cancellation dominates already-spent fuel, as stopped_error does normally.
     fn observed_stop(&self, operation: &'static str) -> Option<SolidError> {
@@ -2066,6 +2094,16 @@ impl Kernel {
         view.cancel = cancel;
         view.context.set_proof_work(Some(work.clone()));
         Some(view)
+    }
+
+    /// Not upstream (#21124): the snapshot of [`Self::metadata_view`] whose polls see a real
+    /// cancellation only ([`CancelToken::real_only`]): an optional shortcut run on it spends
+    /// none of the caller's fuel, so a caller that declines it and does the work it stands for
+    /// has the budget it had.
+    pub(crate) fn real_cancel_view(&self) -> Self {
+        let mut view = self.metadata_view(&self.context);
+        view.cancel = self.cancel.as_ref().map(CancelToken::real_only);
+        view
     }
 }
 

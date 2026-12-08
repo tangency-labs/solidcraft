@@ -5,7 +5,11 @@
 //! `SmTopologyTraverser` in `source/SMLib`, and `SM_API/SmApiQueries`.
 
 pub mod api_queries;
-pub mod ball_patch_gap;
+pub(crate) mod ball_patch_gap;
+/// Not upstream (#21124): the closed bound of a curve's gap to a ball patch face, for the unit
+/// tests of the layer crates above.
+#[cfg(any(test, feature = "test-support"))]
+pub use ball_patch_gap::ball_patch_gap_bound;
 pub mod brep;
 pub mod contact;
 pub mod continuity;
