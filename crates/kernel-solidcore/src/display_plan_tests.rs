@@ -1,14 +1,14 @@
-use solidcraft_geom::tess::EvaluateMesh as _;
+use crate::services::tess::EvaluateMesh as _;
 use std::collections::HashMap;
 
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_geom::Mesh;
 
+use crate::services::tess::from_kernel;
 use solidcore_record::brep::Curve;
 use solidcore_tess::PlanStats;
 use solidcore_tess::TessPlan;
 use solidcraft_geom::prelude::*;
-use solidcraft_geom::tess::from_kernel;
 use solidcraft_kernel_api::DisplayPlan as _;
 
 use crate::history::BodyHistory;
@@ -492,7 +492,7 @@ fn assert_faces_lie_flat(name: &str, plan: &TessPlan, tol: f64) {
         let at = |i: u32| {
             fp.fixed.get(i as usize).copied().unwrap_or_else(|| {
                 let q = fp.uv[i as usize];
-                solidcraft_geom::tess::from_kernel(s.eval(q[0], q[1]).0)
+                crate::services::tess::from_kernel(s.eval(q[0], q[1]).0)
             })
         };
         let (mut flat, mut surface) = (0.0, 0.0);
@@ -509,7 +509,7 @@ fn assert_faces_lie_flat(name: &str, plan: &TessPlan, tol: f64) {
                     for &(di, dj) in pieces {
                         let (x, y) = ((i as f64 + di) / N as f64, (j as f64 + dj) / N as f64);
                         let q = [a[0] + (b[0] - a[0]) * x + (c[0] - a[0]) * y, a[1] + (b[1] - a[1]) * x + (c[1] - a[1]) * y];
-                        if let Some((_, su, sv)) = s.derivs(q[0], q[1]).map(solidcraft_geom::tess::from_kernel3) {
+                        if let Some((_, su, sv)) = s.derivs(q[0], q[1]).map(crate::services::tess::from_kernel3) {
                             surface += su.cross(sv).len() * area / (N * N) as f64;
                         }
                     }
