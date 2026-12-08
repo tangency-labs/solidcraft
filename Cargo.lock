@@ -6132,6 +6132,7 @@ name = "solidcore"
 version = "1.0.1"
 dependencies = [
  "solidcore-blend",
+ "solidcore-deform",
  "solidcore-kernel",
  "solidcore-numerics",
  "solidcore-offset",
@@ -6163,6 +6164,13 @@ version = "0.1.0"
 dependencies = [
  "solidcore",
  "solidcore-record",
+]
+
+[[package]]
+name = "solidcore-deform"
+version = "1.0.1"
+dependencies = [
+ "solidcore-kernel",
 ]
 
 [[package]]
