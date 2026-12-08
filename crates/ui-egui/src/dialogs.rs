@@ -12336,7 +12336,26 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             d.kind = Kind::simple_restore(&f.kind)?;
             if let Some(inp) = d.inputs.first_mut() {
                 let body = body.as_ref().map(ToString::to_string).unwrap_or_default();
-                inp.items = vertices.iter().map(|p| Sel::Vertex { body: body.clone(), point: p.0 }).collect();
+                // The corners are kept in the body's own frame; the window shows and sends them
+                // where the body is placed (a moved component), as the edge and face picks are.
+                // A corner kept without its body's name is on the body with a corner there, as
+                // `edge_sel_on` finds an edge's.
+                let st = crate::open_meshing::session_world(s);
+                let frames = stored_frames(s);
+                let world = |p: Vec3| {
+                    let near = |b: &solidcraft_engine::doc::ModelBody| {
+                        let q = stored_on(&frames, &b.name, p);
+                        let d = b.mesh().edges.iter().flatten().map(|v| v.dist(q)).fold(f64::INFINITY, f64::min);
+                        (d, q)
+                    };
+                    st.bodies
+                        .iter()
+                        .filter(|b| body.is_empty() || b.name == body || b.definition_name() == body)
+                        .map(near)
+                        .min_by(|a, b| a.0.total_cmp(&b.0))
+                        .map_or(p, |(_, q)| q)
+                };
+                inp.items = vertices.iter().map(|p| Sel::Vertex { body: body.clone(), point: world(p.0) }).collect();
             }
             d
         }

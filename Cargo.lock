@@ -6823,6 +6823,7 @@ version = "0.58.1"
 dependencies = [
  "cad-geom",
  "cad-mesh",
+ "cad-refusals",
  "cad-values",
  "serde",
  "serde_json",
