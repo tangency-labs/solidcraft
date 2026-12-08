@@ -3672,9 +3672,7 @@ fn paint_cloud_snap(
     // Where the sample lies on the plane's normal through the point, the line has no length and
     // draws nothing. Only the part inside the view is dashed: in a grazing view the projection
     // can lie far off screen, and every dash is a shape.
-    if let Some((from, to)) = clip_segment(sample, at, proj.rect) {
-        painter.add(egui::Shape::dashed_line(&[from, to], Stroke::new(1.0, view.sketch_projected), 4.0, 3.0));
-    }
+    painter.extend(crate::ui_kit::dashed_line(&[sample, at], proj.rect, Stroke::new(1.0, view.sketch_projected), 4.0, 3.0));
     crate::tools::highlight_point(painter, at);
     let label = cloud_snap_label(app, cloud.off_plane);
     let font = egui::FontId::proportional(tk.font_micro);
@@ -3686,30 +3684,6 @@ fn paint_cloud_snap(
     painter.galley(rect.min, galley, tk.text);
     crate::scenario::publish_rect("viewport:cloud_snap_offset", rect);
     crate::scenario::publish_count("sketch_cloud_snap_off_plane_mm", cloud.off_plane);
-}
-
-/// The part of the segment `a`–`b` inside `rect` (Liang–Barsky), or None when none of it is.
-pub(crate) fn clip_segment(a: egui::Pos2, b: egui::Pos2, rect: egui::Rect) -> Option<(egui::Pos2, egui::Pos2)> {
-    if !(a.x.is_finite() && a.y.is_finite() && b.x.is_finite() && b.y.is_finite()) {
-        return None;
-    }
-    let d = b - a;
-    let (mut t0, mut t1) = (0.0_f32, 1.0_f32);
-    for (p, q) in [(-d.x, a.x - rect.min.x), (d.x, rect.max.x - a.x), (-d.y, a.y - rect.min.y), (d.y, rect.max.y - a.y)] {
-        if p == 0.0 {
-            if q < 0.0 {
-                return None;
-            }
-        } else {
-            let t = q / p;
-            if p < 0.0 {
-                t0 = t0.max(t);
-            } else {
-                t1 = t1.min(t);
-            }
-        }
-    }
-    (t0 <= t1).then(|| (a + d * t0, a + d * t1))
 }
 
 /// How far the snapped sample lies off the sketch plane, as the view says it. It is a reading, so

@@ -1,7 +1,7 @@
 //! Sketch points snap to point-cloud samples (#14352).
 #![allow(clippy::unwrap_used)]
+use cad_values::{Vec2, Vec3};
 use serde_json::json;
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_engine::doc::point_cloud::{ColorBy, Colors, PointCloud, Points};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_viewport::Camera;
@@ -89,7 +89,7 @@ fn a_sketch_point_snaps_to_the_projection_of_a_cloud_sample_not_the_cursor_ray()
     let (h, proj, at) = fixture(true, true);
     // Where the ray under the cursor meets the sketch plane: the point without the snap.
     let (o, d) = proj.ray(at);
-    let plane = solidcore_record::Plane { origin: Vec3::new(PLANE_ORIGIN[0], PLANE_ORIGIN[1], PLANE_ORIGIN[2]), x: Vec3::X, y: Vec3::Y };
+    let plane = cad_values::Plane { origin: Vec3::new(PLANE_ORIGIN[0], PLANE_ORIGIN[1], PLANE_ORIGIN[2]), x: Vec3::X, y: Vec3::Y };
     let ray_point = plane.to_local(plane.intersect_ray(o, d).unwrap());
     assert!(ray_point.dist(Vec2::new(PROJECTED[0], PROJECTED[1])) > 1.0, "the slanted view must separate the two: {ray_point:?}");
 
@@ -274,7 +274,7 @@ fn a_query_that_ends_on_a_sketch_point_forgets_the_sample() {
 fn a_line_midpoint_wins_over_a_sample() {
     let (mut h, proj, at) = fixture(true, true);
     let (o, d) = proj.ray(at);
-    let plane = solidcore_record::Plane { origin: Vec3::new(PLANE_ORIGIN[0], PLANE_ORIGIN[1], PLANE_ORIGIN[2]), x: Vec3::X, y: Vec3::Y };
+    let plane = cad_values::Plane { origin: Vec3::new(PLANE_ORIGIN[0], PLANE_ORIGIN[1], PLANE_ORIGIN[2]), x: Vec3::X, y: Vec3::Y };
     let under = plane.to_local(plane.intersect_ray(o, d).unwrap());
     // A 30 mm line whose midpoint is where the cursor's ray meets the plane; its ends are far off.
     h.app.run("sketch.line", json!({"points": [[under.x - 15.0, under.y + 0.01], [under.x + 15.0, under.y + 0.01]]})).unwrap();
@@ -317,19 +317,4 @@ fn a_sample_takes_no_snap_outside_drawing() {
     let (p, _) = crate::viewport::sketch_point_at(&h.app, &proj, at).unwrap();
     assert!(!near(p, PROJECTED), "{p:?}");
     assert_eq!(crate::sketch_tools::cloud_snap(), None);
-}
-
-/// The dashed line from a sample to its projection is cut to the view, so a projection far off
-/// screen in a grazing view doesn't make millions of dashes (#14352).
-#[test]
-fn the_guide_to_a_projection_off_screen_is_cut_to_the_view() {
-    use crate::sketch_tools::clip_segment;
-    let view = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
-    let (a, b) = clip_segment(egui::pos2(400.0, 300.0), egui::pos2(400.0, 3.0e7), view).unwrap();
-    assert_eq!(a, egui::pos2(400.0, 300.0));
-    assert!((b.y - 600.0).abs() < 1e-3 && (b.x - 400.0).abs() < 1e-3, "{b:?}");
-    // Inside the view the segment is kept as it is; wholly outside, nothing is drawn.
-    assert_eq!(clip_segment(egui::pos2(10.0, 10.0), egui::pos2(20.0, 30.0), view), Some((egui::pos2(10.0, 10.0), egui::pos2(20.0, 30.0))));
-    assert_eq!(clip_segment(egui::pos2(-10.0, -10.0), egui::pos2(-20.0, 900.0), view), None);
-    assert_eq!(clip_segment(egui::pos2(f32::NAN, 0.0), egui::pos2(1.0, 1.0), view), None);
 }

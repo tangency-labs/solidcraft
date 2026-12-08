@@ -745,7 +745,7 @@ fn cloud_json(
     input: &Input,
     h: &solidcraft_engine::point_cloud_pick::CloudPickHit,
     dist_px: Option<f32>,
-    sketch_plane: Option<&solidcore_record::Plane>,
+    sketch_plane: Option<&cad_values::Plane>,
 ) -> Value {
     let mut j = json!({
         "pixel": input.raw,
