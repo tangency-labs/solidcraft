@@ -404,6 +404,7 @@ fn a_command_panic_is_reported_once_with_the_design_and_the_command() {
     assert_eq!(v["app"]["version"], "9.9.9");
     assert_eq!(v["app"]["commit"], "abc1234");
     assert_eq!(v["system"]["environment"], "Renderer: test");
+    assert_eq!(v["kernel"], serde_json::to_value(solidcraft_kernel::kernel_route()).unwrap(), "the kernel that made the bodies: {v}");
     assert!(v["run"]["pid"].as_u64().is_some() && v["run"]["start"].as_str().is_some(), "the run, for its log: {v}");
     assert!(v["message"].as_str().unwrap().contains("an internal error in a command"), "{v}");
     assert!(v["location"].as_str().unwrap().contains("diagnostics.rs"), "{v}");
@@ -691,6 +692,8 @@ fn an_abort_is_reported_at_the_next_start_with_a_replay() {
     assert_eq!(s.kind, "unclean_exit");
     assert!(s.message.contains("while running `diagnostics.crash_test`"), "{}", s.message);
     assert_eq!(v["app"]["version"], "9.9.9");
+    // The kernel of the run that aborted, from its journal.
+    assert_eq!(v["kernel"], serde_json::to_value(solidcraft_kernel::kernel_route()).unwrap(), "{v}");
     // From a new design: the box, then the command in flight.
     let replay: Value = serde_json::from_slice(&fs::read(v["replay_path"].as_str().unwrap()).unwrap()).unwrap();
     let ids: Vec<&str> = replay["commands"].as_array().unwrap().iter().map(|c| c["command"].as_str().unwrap()).collect();
@@ -1067,12 +1070,25 @@ fn a_lost_graphics_device_met_inside_wgpu_is_not_a_crash() {
     let lost = "called `Result::unwrap()` on an `Err` value: Lost";
     let windows = r"C:\Users\runneradmin\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wgpu-core-30.0.1\src\device\queue.rs:503";
     let linux = "/home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-30.0.1/src/device/queue.rs:503";
-    assert!(graphics_device_lost(lost, windows));
-    assert!(graphics_device_lost(lost, linux));
-    assert!(!graphics_device_lost(lost, "crates/gpu/src/view.rs:3189"), "not inside wgpu");
-    assert!(!graphics_device_lost("called `Result::unwrap()` on an `Err` value: OutOfMemory", linux));
-    assert!(!graphics_device_lost("Error in Queue::submit: Validation Error", linux));
-    assert!(!graphics_device_lost(lost, "/home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-30.0.1/src/api/queue.rs:1"));
+    assert!(graphics_device_lost(lost, windows, None));
+    assert!(graphics_device_lost(lost, linux, None));
+    assert!(!graphics_device_lost(lost, "crates/gpu/src/view.rs:3189", None), "not inside wgpu");
+    assert!(!graphics_device_lost("called `Result::unwrap()` on an `Err` value: OutOfMemory", linux, None));
+    assert!(!graphics_device_lost("Error in Queue::submit: Validation Error", linux, None));
+    assert!(!graphics_device_lost(lost, "/home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-30.0.1/src/api/queue.rs:1", None));
+    // wgpu's panic for a lost device's poll, on the thread that releases it and survives it
+    // (#27752). The same panic on another thread (a frame, a plugin screen's poll) ends the app
+    // and is still a crash, as are wgpu's other fatal errors.
+    let backend = "~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-30.0.2/src/backend/wgpu_core.rs:1924";
+    let poll = "Error in Device::poll: Validation Error\n\nCaused by:\n  Parent device is lost\n";
+    let releasing = Some("lost device");
+    assert!(graphics_device_lost(poll, backend, releasing));
+    assert!(!graphics_device_lost(poll, backend, Some("main")), "a poll the thread doesn't survive");
+    assert!(!graphics_device_lost(poll, backend, None));
+    let submit = "Error in Queue::submit: Validation Error\n\nCaused by:\n  Parent device is lost\n";
+    assert!(!graphics_device_lost(submit, backend, releasing), "only the poll is survived");
+    assert!(!graphics_device_lost(poll, "crates/window-gpu/src/painter.rs:790", releasing), "not inside wgpu");
+    assert!(!graphics_device_lost("Error in Device::poll: Validation Error\n\nCaused by:\n  Out of memory\n", backend, releasing));
 }
 
 #[test]

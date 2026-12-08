@@ -28,13 +28,8 @@ fn fixture(count: usize) -> ProductScene {
             let y_cells = q.div_ceil(x_cells);
             let positions: Vec<_> = (0..=y_cells)
                 .flat_map(|j| {
-                    (0..=x_cells).map(move |i| {
-                        Vec3::new(
-                            x + (i as f64 / x_cells as f64 - 0.5) * 15.0,
-                            y + (j as f64 / y_cells as f64 - 0.5) * 15.0,
-                            0.0,
-                        )
-                    })
+                    (0..=x_cells)
+                        .map(move |i| Vec3::new(x + (i as f64 / x_cells as f64 - 0.5) * 15.0, y + (j as f64 / y_cells as f64 - 0.5) * 15.0, 0.0))
                 })
                 .collect();
             let triangles: Vec<_> = (0..q)
@@ -44,22 +39,13 @@ fn fixture(count: usize) -> ProductScene {
                     [[at, at + 1, at + step + 1], [at, at + step + 1, at + step]]
                 })
                 .collect();
-            let mesh = Mesh {
-                normals: vec![Vec3::Z; positions.len()],
-                tri_face: vec![0; triangles.len()],
-                positions,
-                triangles,
-                ..Default::default()
-            };
+            let mesh =
+                Mesh { normals: vec![Vec3::Z; positions.len()], tri_face: vec![0; triangles.len()], positions, triangles, ..Default::default() };
             bounds = bounds.union(&mesh.bounds());
             ProductMesh {
                 name: format!("Synthetic tile {id}"),
                 mesh: Arc::new(mesh),
-                color: [
-                    72 + (17 * id % 155) as u8,
-                    92 + (9 * id % 130) as u8,
-                    134 + (19 * id % 110) as u8,
-                ],
+                color: [72 + (17 * id % 155) as u8, 92 + (9 * id % 130) as u8, 134 + (19 * id % 110) as u8],
                 opacity: 1.0,
                 surface: None,
                 transmission: None,
@@ -75,14 +61,7 @@ fn request() -> ImageRequest {
         height: 289,
         transparent_background: true,
         background: [0; 3],
-        camera: Camera {
-            target: Vec3::ZERO,
-            yaw: 0.,
-            pitch: std::f64::consts::FRAC_PI_2,
-            distance: 480.,
-            fov: 0.,
-            ..Default::default()
-        },
+        camera: Camera { target: Vec3::ZERO, yaw: 0., pitch: std::f64::consts::FRAC_PI_2, distance: 480., fov: 0., ..Default::default() },
         studio_weights: None,
         environment: None,
         textures: None,
@@ -96,23 +75,14 @@ fn maps(count: usize, base_rgba: u8) -> Result<Arc<RuntimeTextures>, Box<dyn Err
     for i in 0..74u8 {
         let rgba = [base_rgba, i + 40, 255 - 2 * i, 255];
         let mut bytes = Vec::new();
-        image::codecs::png::PngEncoder::new(&mut bytes).write_image(
-            &rgba.repeat(512 * 512),
-            512,
-            512,
-            image::ExtendedColorType::Rgba8,
-        )?;
+        image::codecs::png::PngEncoder::new(&mut bytes).write_image(&rgba.repeat(512 * 512), 512, 512, image::ExtendedColorType::Rgba8)?;
         assets.push(TextureMap::new(bytes, MapRole::BaseColor)?);
     }
     let bindings = (0..count)
         .map(|id| TextureBinding {
             body_index: id,
             body_name: format!("Synthetic tile {id}"),
-            frame: PlanarFrame {
-                origin: [0.; 3],
-                u: [20., 0., 0.],
-                v: [0., 20., 0.],
-            },
+            frame: PlanarFrame { origin: [0.; 3], u: [20., 0., 0.], v: [0., 20., 0.] },
             normal_strength: 1.,
             base_color: Some(assets[id % 74].clone()),
             normal: None,
@@ -126,123 +96,53 @@ fn maps(count: usize, base_rgba: u8) -> Result<Arc<RuntimeTextures>, Box<dyn Err
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let output = std::env::args_os()
-        .nth(1)
-        .ok_or("usage: penumbra_tiled_scene_capacity OUT_DIR")?;
+    let output = std::env::args_os().nth(1).ok_or("usage: penumbra_tiled_scene_capacity OUT_DIR")?;
     let output = Path::new(&output);
     fs::create_dir(output)?;
     let host = wavefront::tiled_final_host()?;
     let ordinary = wavefront::host()?;
-    let opts = JobOptions {
-        samples: 2,
-        max_depth: 16,
-        seed: 37,
-        linear_exr: true,
-        ..Default::default()
-    };
+    let opts = JobOptions { samples: 2, max_depth: 16, seed: 37, linear_exr: true, ..Default::default() };
     let r = request();
     let scene = fixture(TRIANGLES);
     assert_eq!(scene.meshes.len(), BODIES);
-    assert_eq!(
-        scene
-            .meshes
-            .iter()
-            .map(|b| b.mesh.triangles.len())
-            .sum::<usize>(),
-        TRIANGLES
-    );
+    assert_eq!(scene.meshes.iter().map(|b| b.mesh.triangles.len()).sum::<usize>(), TRIANGLES);
     let error = ordinary
         .prepare_submission(scene.clone(), r.clone(), opts, None, CancelToken::default())
         .err()
         .ok_or("ordinary path unexpectedly admitted oversized geometry")?;
-    assert!(
-        error
-            .to_string()
-            .contains("geometry is empty or over its admission bound")
-    );
+    assert!(error.to_string().contains("geometry is empty or over its admission bound"));
     let p = host.prepare_submission(scene, r.clone(), opts, None, CancelToken::default())?;
     let a = p.admission();
     assert_eq!(a.triangles, TRIANGLES as u64);
-    let j = host.submit_prepared(
-        JobId {
-            session: 2604,
-            serial: 1,
-            generation: 1,
-        },
-        1,
-        p,
-    )?;
+    let j = host.submit_prepared(JobId { session: 2604, serial: 1, generation: 1 }, 1, p)?;
     let st = j.wait_timeout(Duration::from_secs(90))?;
     assert_eq!(st.progress.phase, Phase::Completed, "{st:?}");
     let frame = j.frame()?.ok_or("missing frame")?;
     fs::write(output.join("large.png"), frame.png())?;
-    fs::write(
-        output.join("large.exr"),
-        frame.linear_exr().ok_or("missing EXR")?,
-    )?;
+    fs::write(output.join("large.exr"), frame.linear_exr().ok_or("missing EXR")?)?;
     drop(frame);
     drop(j);
     let mut mapped = r.clone();
     mapped.textures = Some(maps(104, 244)?);
-    let p = host.prepare_submission(
-        fixture(TRIANGLES),
-        mapped.clone(),
-        opts,
-        None,
-        CancelToken::default(),
-    )?;
+    let p = host.prepare_submission(fixture(TRIANGLES), mapped.clone(), opts, None, CancelToken::default())?;
     assert_eq!(p.admission().triangles, TRIANGLES as u64);
-    let j = host.submit_prepared(
-        JobId {
-            session: 2604,
-            serial: 2,
-            generation: 1,
-        },
-        1,
-        p,
-    )?;
+    let j = host.submit_prepared(JobId { session: 2604, serial: 2, generation: 1 }, 1, p)?;
     let st = j.wait_timeout(Duration::from_secs(90))?;
     assert_eq!(st.progress.phase, Phase::Completed, "{st:?}");
     let frame = j.frame()?.ok_or("missing mapped frame")?;
     fs::write(output.join("large-mapped.png"), frame.png())?;
-    fs::write(
-        output.join("large-mapped.exr"),
-        frame.linear_exr().ok_or("missing mapped EXR")?,
-    )?;
+    fs::write(output.join("large-mapped.exr"), frame.linear_exr().ok_or("missing mapped EXR")?)?;
     drop(frame);
     drop(j);
     mapped.textures = Some(maps(105, 244)?);
-    let rejected = host
-        .prepare_submission(
-            fixture(TRIANGLES),
-            mapped,
-            opts,
-            None,
-            CancelToken::default(),
-        )
-        .err()
-        .ok_or("105 bindings should refuse")?;
-    assert!(
-        rejected.to_string().contains("at most 104 body bindings"),
-        "{rejected:?}"
-    );
-    let upper = host.prepare_submission(
-        fixture(750_000),
-        r.clone(),
-        opts,
-        None,
-        CancelToken::default(),
-    )?;
+    let rejected =
+        host.prepare_submission(fixture(TRIANGLES), mapped, opts, None, CancelToken::default()).err().ok_or("105 bindings should refuse")?;
+    assert!(rejected.to_string().contains("at most 104 body bindings"), "{rejected:?}");
+    let upper = host.prepare_submission(fixture(750_000), r.clone(), opts, None, CancelToken::default())?;
     assert_eq!(upper.admission().triangles, 750_000);
     drop(upper);
-    let over = host
-        .prepare_submission(fixture(750_002), r, opts, None, CancelToken::default())
-        .err()
-        .ok_or("tiled geometry ceiling disappeared")?;
-    assert!(
-        over.to_string().contains("750002 triangles > 750000"),
-        "{over:?}"
-    );
+    let over = host.prepare_submission(fixture(750_002), r, opts, None, CancelToken::default()).err().ok_or("tiled geometry ceiling disappeared")?;
+    assert!(over.to_string().contains("750002 triangles > 750000"), "{over:?}");
     println!("exact instance count {BODIES}; geometry {}", a.triangles);
     println!("peak admitted work bytes: {}", a.estimated_total_bytes);
     Ok(())

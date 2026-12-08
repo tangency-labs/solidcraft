@@ -583,6 +583,16 @@ the two vertices the model has; q ≥ k keeps a ∝ s^(k/2) at P. Every point of
 is certified as that rib is, against E moved by λ(t) n at the section t; a standoff past what the
 model allows is refused as before (`blend::fillet_geom::tangent_end_rib::Standoff`).
 
+**A tangent end on a wall held as two faces.** The face across the seam T may reach the rail's
+other side edge only through a second face of the same wall: a cylinder cut at the level of the
+face it stands on, or built in layers as two cylinders that agree within the model's tolerance.
+Four edges then meet at the vertex: the blended edge, T, the other side edge and the cut between
+the two wall faces. Where those two faces meet tangentially at the vertex along the cut, and the
+surface of the face across T, continued as itself, holds the other side edge within the corner's
+tolerance, the cut is no edge of the corner and the end is the tangent end on that surface, as on
+one face (`fillet_corner::topology::wall_in_two_faces`). A face between T and the other side edge
+that is not such a continuation only touches the blend, and the rail ends on T as on any edge.
+
 ### 3.2 Corners
 
 One class, `SmBlendCorner`, classifies every blended vertex once and builds one of these events. It
@@ -711,9 +721,15 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   top edges after its upright edges were chamfered). Where their bands reach past each other
   across the edge, the End ribs cross and the chamfer planes meet the end face in a point no
   per-vertex End makes. A chamfer between planes keeps a half-space near the corner, and
-  intersections commute, so such a selection is built in two passes, no two picks of a pass
-  meeting this way and picks that share a vertex in one pass: each End of the second pass is
-  the single-edge End on the first pass's chamfer (`blend_corner/crossing_ends.rs`, #17026).
+  intersections commute, so such a selection is built in passes, no two picks of a pass
+  meeting this way and picks that share a vertex in one pass: each End of a later pass is
+  the single-edge End on an earlier pass's chamfer (`blend_corner/crossing_ends.rs`, #17026).
+  Where picks sharing vertices link the two picks of a meeting (a box's four top edges after
+  one upright edge was chamfered), the later of the two leaves them (the earlier, where the
+  later runs straight on into another pick) and its corners with them are built in turns, the
+  same solid; meetings that close an odd ring take a third pass. With the Facet asked, a pick
+  ending at a corner whose every edge is picked never leaves (in turns that corner would be the
+  mitre); the other pick of the meeting does, or with neither free the selection is not planned.
   Parallel or converging picks, whose bands overlap along their length, are not split.
 - **A seam that cuts a short piece off the chain.** A seam is the surface's parameterisation,
   not a feature, and two pieces of a chain joined at a seam's vertex are blended as two

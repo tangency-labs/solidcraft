@@ -19,10 +19,10 @@ frame_end_plate
     Hole Diameter = ep.hole (Length)
     Hole Edge Limit = ep.edge_limit (Length)
     Corner Chamfer = ep.corner (Length)
-    Top Chamfer = ep.top (Length)
-    Bottom Chamfer = ep.bottom (Length)
-    Hole Top Chamfer = ep.hole_top (Length)
-    Hole Bottom Chamfer = ep.hole_bottom (Length)
+    Bottom Chamfer = ep.top (Length)
+    Top Chamfer = ep.bottom (Length)
+    Hole Bottom Chamfer = ep.hole_top (Length)
+    Hole Top Chamfer = ep.hole_bottom (Length)
     Hole X = ep.hole1.x (Length)
     Hole Y = ep.hole1.y (Length)
     Hole X = ep.hole2.x (Length)
@@ -37,10 +37,10 @@ frame_end_plate
     Hole Diameter = fp.hole (Length)
     Hole Edge Limit = fp.edge_limit (Length)
     Corner Chamfer = fp.corner (Length)
-    Top Chamfer = fp.top (Length)
-    Bottom Chamfer = fp.bottom (Length)
-    Hole Top Chamfer = fp.hole_top (Length)
-    Hole Bottom Chamfer = fp.hole_bottom (Length)
+    Bottom Chamfer = fp.top (Length)
+    Top Chamfer = fp.bottom (Length)
+    Hole Bottom Chamfer = fp.hole_top (Length)
+    Hole Top Chamfer = fp.hole_bottom (Length)
     Slot = fp.slot (Length)
   expressions: ep1.angle, ep1.offset, ep.x0, ep.x1, ep.y0, ep.y1, ep.thickness, ep.hole, ep.edge_limit, ep.corner, ep.top, ep.bottom, ep.hole_top, ep.hole_bottom, ep.hole1.x, ep.hole1.y, ep.hole2.x, ep.hole2.y, ep.bolt, ep.slot, fp.x0, fp.x1, fp.y0, fp.y1, fp.thickness, fp.hole, fp.edge_limit, fp.corner, fp.top, fp.bottom, fp.hole_top, fp.hole_bottom, fp.slot, 0, 0, 0
 frame_member_turn
@@ -183,6 +183,16 @@ cone_references
     Reference distance = cone.reference1 (Length)
     Reference distance = cone.reference2 (Length)
   expressions: cone.radius, cone.top_radius, cone.height, cone.reference1, cone.reference2, 0, 0, 0, 0, 0, 1
+wedge
+  inputs:
+    Length = wdg.length (Length)
+    Width = wdg.width (Length)
+    Height = wdg.height (Length)
+    Top x min = wdg.x0 (Length)
+    Top x max = wdg.x1 (Length)
+    Top z min = wdg.z0 (Length)
+    Top z max = wdg.z1 (Length)
+  expressions: wdg.length, wdg.width, wdg.height, wdg.x0, wdg.x1, wdg.z0, wdg.z1, wdg.x, wdg.y, wdg.z
 combine
 finger_joint
   inputs:
