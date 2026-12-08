@@ -104,6 +104,7 @@ mod legacy_dir;
 pub mod library;
 pub mod library_files;
 pub mod limits;
+pub mod markups;
 pub mod mjcf;
 #[cfg(test)]
 mod mutate;
@@ -321,9 +322,27 @@ use solidcraft_doc::{Document, Metadata, ModelState};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{MassProperties, Mesh, weld_distance};
 
-/// Source commit of the checkout at build time, or `"unknown"` without Git.
-/// Identifies committed source; uncommitted changes are not marked.
-pub const SOURCE_COMMIT: &str = env!("SOLIDCRAFT_SOURCE_COMMIT");
+static SOURCE_COMMIT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// Records the commit the running program was built from, for [`source_commit`] and the import
+/// caches' key. Each program stamps it in its own build script and calls this when it starts, so
+/// a new commit rebuilds the program, not this crate and every crate above it. The first call
+/// wins.
+pub fn set_source_commit(commit: &'static str) {
+    let _ = SOURCE_COMMIT.set(commit);
+}
+
+/// The commit the running program was built from ([`set_source_commit`]): `"unknown"` without
+/// Git, or in a program that never set it (a test or an example). Identifies committed source;
+/// uncommitted changes are not marked.
+pub fn source_commit() -> &'static str {
+    source_commit_set().unwrap_or("unknown")
+}
+
+/// The commit [`set_source_commit`] recorded, if the program set one.
+pub(crate) fn source_commit_set() -> Option<&'static str> {
+    SOURCE_COMMIT.get().copied()
+}
 
 /// Design file extension: new designs, autosaves and recovery files are written as `.sc`.
 pub const DESIGN_EXT: &str = "sc";
@@ -2568,7 +2587,7 @@ mod tests {
 
     #[test]
     fn blend_editable_cages_preserve_units_faces_creases_and_multiple_objects() {
-        use solidcraft_geom::subdivision::{EdgeCrease, VertexCrease, primitives::Parameters};
+        use solidcraft_feature_forms::{EdgeCrease, VertexCrease, primitives::Parameters};
         let mut cage = Parameters { segments: [1; 3], dimensions: [4., 6., 8.], ..Default::default() }.build().unwrap();
         let edge = [cage.faces[0][0], cage.faces[0][1]];
         cage.edge_creases.push(EdgeCrease { edge, sharpness: 2.5 });
@@ -2615,7 +2634,7 @@ mod tests {
 
     #[test]
     fn blend_hostile_headers_layouts_pointers_and_truncation_are_errors() {
-        let cage = solidcraft_geom::subdivision::primitives::Parameters { segments: [1; 3], ..Default::default() }.build().unwrap();
+        let cage = solidcraft_feature_forms::primitives::Parameters { segments: [1; 3], ..Default::default() }.build().unwrap();
         let bytes = blend::write(&[blend::Object { name: "Hostile reference".into(), cage, levels: 2 }]).unwrap();
         for n in (0..bytes.len()).step_by(37) {
             assert!(blend::read(&bytes[..n]).is_err(), "truncated at {n}");

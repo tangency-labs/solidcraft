@@ -22,6 +22,9 @@ use serde::{Deserialize, Serialize};
 use solidcore_record::brep::Brep;
 use solidcore_record::brep::history::History;
 
+/// The display plan a GPU viewport evaluates, as a kernel hands it (`cad-mesh`, which belongs to no
+/// kernel; [`held::HeldBody::display_plan`]).
+pub use cad_mesh::DisplayPlan;
 /// The kernel-neutral values (points, planes, profiles): `cad-values`, which belongs to no kernel
 /// (`docs/design/kernel-layer.md` §3, "The neutral crate").
 pub use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -32,11 +35,14 @@ pub use solidcore_record as record;
 
 pub mod affine;
 pub mod asked;
+pub mod continuity;
 pub mod curves;
 pub mod developables;
 pub mod dxf;
 pub mod exact;
 pub mod exchange;
+pub mod face_sources;
+pub mod face_surface;
 pub mod faces;
 pub mod foot_blend;
 pub mod hatch;
@@ -50,6 +56,7 @@ pub mod probe;
 pub mod profiles;
 pub mod projection;
 pub mod query;
+pub mod refusals;
 pub mod regions;
 pub mod route;
 pub mod runtime;
@@ -58,9 +65,11 @@ pub mod sweep;
 pub mod tessellate;
 pub mod threads;
 pub mod topology;
+pub mod validation;
 
 pub use affine::{Affine, AffineRefused, AxisRefusal, LoopPlacement, Matrix, OffsetQuad, SignedArea, SquareFaceLevel};
-pub use curves::{CurveRefused, CurveSample, Curves};
+pub use continuity::{Construction, Continuity, ContinuityLevels, NotBuilt, Shipped};
+pub use curves::{CurveAt, CurveOrder, CurveRefused, CurveSample, Curves};
 pub use developables::{DevelopRefused, Developables, FlatEdge};
 pub use dxf::Dxf;
 pub use exact::{ExactAssembled, ExactBody, ExactBound, ExactEdge, ExactExported, ExactFace, ExactHistory, ExactKind, ExactUse};
@@ -83,6 +92,7 @@ pub use probe::{BodyProbe, PointMaterial, ProbeHit, Probes, SplineNet};
 pub use profiles::{ProfileCurve, ProfileRefused, Profiles};
 pub use projection::{ProjectionRefused, Projections};
 pub use query::{FaceHit, FaceSurfaceSample, MembersClosest, OutlineStretch, Queries, QueryRefused, SurfacePoint, TrimmedFace};
+pub use refusals::{CallError, CheckFailure, FailedTest, HealFailure, LipRefusal, RepairRefusal};
 pub use regions::{PlanarFaceOn, PlaneDirection, RegionPlace, Regions};
 pub use runtime::{ErrorClass, ErrorCode, FailureCode, Runtime};
 pub use sections::{BlendFrame, FramesRefused, Sections, TurnRefusal};

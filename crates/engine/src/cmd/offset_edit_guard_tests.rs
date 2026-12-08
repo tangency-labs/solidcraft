@@ -183,3 +183,172 @@ fn offset_guard_complete_delete_keeps_dangling_profile_loadable_without_circle_r
     check(&reopened);
     assert_eq!(reopened.doc.to_json(), saved);
 }
+
+/// A 4-span fit point spline `s1` and its 2 mm offset: one compact fit point spline, kept with
+/// its source as a one-source chain offset. Returns the sketch and the offset's curve id.
+fn compact_offset() -> (Session, u64, String) {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    let sketch = s.active_sketch.unwrap();
+    run(&mut s, "sketch.spline.fit_point", json!({"points":[[0,0],[10,5],[20,-3],[30,4],[40,0]],"ids":["s1"]}));
+    let result = run(&mut s, "sketch.offset", json!({"curves":["s1"],"distance":"2 mm","chain":true}));
+    let output: String = result["curves"][0].as_str().unwrap().into();
+    let sk = solved(&s, sketch);
+    assert!(sk.freeform_offsets.is_empty(), "not a linked offset");
+    assert_eq!(sk.freeform_chain_offsets.len(), 1, "a compact offset kept with its source");
+    assert!(matches!(sk.curves[sk.curve_index(&output).unwrap()].kind, CurveKind::Spline { control: false, .. }), "a fit point spline");
+    (s, sketch, output)
+}
+
+/// A place halfway along curve `id`, and its last point.
+fn middle_and_end(s: &Session, sketch: u64, id: &str) -> (Vec2, Vec2) {
+    let sk = solved(s, sketch);
+    let poly = sk.polyline(sk.curve_index(id).unwrap());
+    (poly[poly.len() / 2], *poly.last().unwrap())
+}
+
+/// The nearest and farthest that curve `output`'s points are from curve `source` (both as
+/// drawn polylines).
+fn gap(sk: &Sketch, source: &str, output: &str) -> (f64, f64) {
+    let source = sk.polyline(sk.curve_index(source).unwrap());
+    let output = sk.polyline(sk.curve_index(output).unwrap());
+    let near = |q: Vec2| {
+        source
+            .windows(2)
+            .map(|w| {
+                let d = w[1] - w[0];
+                let t = ((q - w[0]).dot(d) / d.dot(d)).clamp(0.0, 1.0);
+                q.dist(w[0] + d * t)
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+    output.iter().fold((f64::INFINITY, 0.0_f64), |(lo, hi), q| (lo.min(near(*q)), hi.max(near(*q))))
+}
+
+/// The compact offset still runs 2 mm from its source, and is still the one curve it holds.
+fn follows(s: &Session, sketch: u64, output: &str) {
+    let sk = solved(s, sketch);
+    assert_eq!(sk.freeform_chain_offsets.len(), 1);
+    assert_eq!(sk.freeform_chain_offsets[0].outputs, vec![output.to_string()]);
+    let (lo, hi) = gap(&sk, "s1", output);
+    assert!((lo - 2.0).abs() < 0.02 && (hi - 2.0).abs() < 0.02, "{lo}..{hi} mm from the source");
+}
+
+/// Trim, Break and Extend refuse a compact offset's curve as they refuse a linked offset's: its
+/// rebuild would put back what they cut.
+#[test]
+fn compact_offset_output_refuses_trim_break_and_extend() {
+    let (mut s, sketch, output) = compact_offset();
+    let (mid, end) = middle_and_end(&s, sketch, &output);
+    for (command, params) in [
+        ("sketch.trim", json!({"curve": output.as_str(), "at": [mid.x, mid.y]})),
+        ("sketch.break", json!({"curve": output.as_str(), "points": [[mid.x, mid.y]]})),
+        ("sketch.extend", json!({"curve": output.as_str(), "at": [end.x + 1.0, end.y]})),
+    ] {
+        let error = refuses_atomically(&mut s, command, params);
+        assert!(error.contains("break the offset association"), "{command}: {error}");
+    }
+}
+
+/// A trim path that crosses only a compact offset's curve passes it over, as it does a linked
+/// offset's.
+#[test]
+fn compact_offset_output_is_passed_over_by_a_trim_path() {
+    let (mut s, sketch, output) = compact_offset();
+    let (mid, _) = middle_and_end(&s, sketch, &output);
+    let _ = s.execute("sketch.trim.path", &json!({"points": [[mid.x, mid.y - 0.5], [mid.x, mid.y + 0.5]]}));
+    follows(&s, sketch, &output);
+}
+
+#[test]
+fn compact_offset_output_refuses_detach_point() {
+    let (mut s, _, output) = compact_offset();
+    let error = refuses_atomically(&mut s, "sketch.detach_point", json!({"curve": output.as_str(), "point": format!("{output}.end")}));
+    assert!(error.contains("break the offset association"), "{error}");
+}
+
+#[test]
+fn compact_offset_output_refuses_inserted_and_removed_points() {
+    let (mut s, sketch, output) = compact_offset();
+    let (mid, _) = middle_and_end(&s, sketch, &output);
+    let error = refuses_atomically(&mut s, "sketch.spline.insert_point", json!({"curve": output.as_str(), "at": [mid.x, mid.y]}));
+    assert!(error.contains("offset spline follows its source"), "{error}");
+    let sk = solved(&s, sketch);
+    let CurveKind::Spline { pts, .. } = &sk.curves[sk.curve_index(&output).unwrap()].kind else { panic!("a spline") };
+    let point = sk.points[pts[pts.len() / 2]].id.clone();
+    let error = refuses_atomically(&mut s, "sketch.spline.remove_point", json!({"curve": output.as_str(), "point": point}));
+    assert!(error.contains("offset spline follows its source"), "{error}");
+}
+
+#[test]
+fn compact_offset_output_refuses_tangent_handles() {
+    let (mut s, _, output) = compact_offset();
+    let error = refuses_atomically(&mut s, "sketch.spline.handles", json!({"curve": output.as_str()}));
+    assert!(error.contains("no tangent handles"), "{error}");
+}
+
+/// The source of a compact offset takes and gives up points: the offset is fitted again from
+/// whatever the source has become (a linked offset, one node role per source piece, refuses).
+#[test]
+fn compact_offset_follows_points_inserted_into_and_removed_from_its_source() {
+    let (mut s, sketch, output) = compact_offset();
+    run(&mut s, "sketch.spline.insert_point", json!({"curve": "s1", "at": [15, 2]}));
+    follows(&s, sketch, &output);
+    let sk = solved(&s, sketch);
+    let CurveKind::Spline { pts, .. } = &sk.curves[sk.curve_index("s1").unwrap()].kind else { panic!("a spline") };
+    assert_eq!(pts.len(), 6);
+    let point = sk.points[pts[4]].id.clone();
+    run(&mut s, "sketch.spline.remove_point", json!({"curve": "s1", "point": point}));
+    follows(&s, sketch, &output);
+}
+
+/// Dragging a compact offset's source moves the offset with every step, as it moves a linked
+/// offset: the drag solves the sketch again whenever it holds a free-form offset of either kind.
+#[test]
+fn compact_offset_follows_a_live_drag_of_its_source() {
+    let (mut s, sketch, output) = compact_offset();
+    let sk = solved(&s, sketch);
+    let CurveKind::Spline { pts, .. } = &sk.curves[sk.curve_index("s1").unwrap()].kind else { panic!("a spline") };
+    let point = sk.points[pts[2]].id.clone();
+    let before = sk.polyline(sk.curve_index(&output).unwrap());
+    run(&mut s, "sketch.drag", json!({"entity": point.as_str(), "from": [20, -3], "to": [20, 3], "live": true}));
+    let dragged = s.doc.sketch(sketch).unwrap();
+    assert!(dragged.points[pts[2]].pos.dist(Vec2::new(20.0, 3.0)) < 1e-6, "the source point moved");
+    let after = dragged.polyline(dragged.curve_index(&output).unwrap());
+    assert!(before.iter().zip(&after).any(|(a, b)| a.dist(*b) > 1.0), "the offset moved with its source");
+    let (lo, hi) = gap(dragged, "s1", &output);
+    assert!((lo - 2.0).abs() < 0.02 && (hi - 2.0).abs() < 0.02, "{lo}..{hi} mm from the source");
+    run(&mut s, "sketch.drag_end", json!({}));
+    follows(&s, sketch, &output);
+}
+
+#[test]
+fn offset_guard_unfix_refuses_offset_pinned_point_until_broken() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let sketch = s.active_sketch.unwrap();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-20, -12], "p1": [20, 12]}));
+    let off = run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 5, "side": [0, 25]}));
+    let out_curve = off["curves"][0].as_str().unwrap().to_string();
+    let sk = solved(&s, sketch);
+    let CurveKind::Line { a, .. } = sk.curves[sk.curve_index(&out_curve).unwrap()].kind else { panic!("offset line") };
+    let pt_id = sk.points[a].id.clone();
+    assert_eq!(sk.offset_pinned_point_curve(a), Some(out_curve.as_str()));
+
+    // Both explicit unfix and toggle Fix/Unfix refuse atomically with guidance to break the offset.
+    let err = refuses_atomically(&mut s, "sketch.constraint.fix", json!({"entities": [pt_id.as_str()], "fixed": false}));
+    assert!(err.contains("Break Offset Association"), "{err}");
+    let toggle_err = refuses_atomically(&mut s, "sketch.constraint.fix", json!({"entities": [pt_id.as_str()]}));
+    assert!(toggle_err.contains("Break Offset Association"), "{toggle_err}");
+
+    // Breaking the offset frees its points so Fix/Unfix and constraint deletion work normally.
+    run(&mut s, "sketch.offset.break", json!({"curve": out_curve.as_str()}));
+    let broken = solved(&s, sketch);
+    assert_eq!(broken.offset_pinned_point_curve(a), None);
+    assert!(!broken.points[a].fixed);
+    run(&mut s, "sketch.constraint.fix", json!({"entities": [pt_id.as_str()], "fixed": true}));
+    let fixed = solved(&s, sketch);
+    let fix_id = fixed.constraints.iter().find(|c| matches!(c.kind, solidcraft_sketch::ConstraintKind::Fix { p } if p == a)).unwrap().id.clone();
+    run(&mut s, "sketch.delete", json!({"entities": [fix_id.as_str()]}));
+    assert!(!solved(&s, sketch).point_locked(a));
+}

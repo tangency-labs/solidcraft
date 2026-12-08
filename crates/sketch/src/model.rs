@@ -313,6 +313,32 @@ fn control_polygon_sides(points: &[usize], periodic: bool) -> impl Iterator<Item
     points.iter().copied().zip(points.iter().copied().skip(1)).chain(closing)
 }
 
+/// The extension of a counter-clockwise arc (`start`, `sweep` in radians) out to a virtual corner
+/// at `p` on its circle, as short pieces from the corner round to the arc's nearer end. None when
+/// the corner is on the arc itself or at one of its ends.
+fn arc_extension(p: Vec2, center: Vec2, radius: f64, start: f64, sweep: f64) -> Vec<(Vec2, Vec2)> {
+    use std::f64::consts::TAU;
+    if !(radius.is_finite() && radius > 0.0 && start.is_finite() && sweep.is_finite()) {
+        return Vec::new();
+    }
+    // Angular tolerance matching the 1e-9 mm the line case allows at an end.
+    let tol = 1e-9 / radius;
+    let along = ((p - center).angle() - start).rem_euclid(TAU);
+    let past_end = along - sweep;
+    let before_start = TAU - along;
+    if past_end <= tol || before_start <= tol {
+        return Vec::new();
+    }
+    // Round from the corner to the end it is nearer along the circle.
+    let (from, span) = if past_end <= before_start { (start + along, -past_end) } else { (start + along, before_start) };
+    let pieces = (span.abs() / 5f64.to_radians()).ceil().clamp(1.0, 72.0) as usize;
+    let at = |k: usize| {
+        let a = from + span * k as f64 / pieces as f64;
+        center + Vec2::new(a.cos(), a.sin()) * radius
+    };
+    (0..pieces).map(|k| (if k == 0 { p } else { at(k) }, at(k + 1))).collect()
+}
+
 /// How two circles lie, for a [`ConstraintKind::CircleCircleDistance`]: which gap between their
 /// edges it measures, along the line through their centres.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2320,6 +2346,14 @@ impl Sketch {
             let Some(p) = self.point(i) else { continue };
             let mut ext = Vec::new();
             for c in on {
+                // An arc's extension runs on round along its circle, and only when the corner is
+                // beyond its ends: a corner on the arc itself needs none.
+                if self.curves.get(c).is_some_and(|c| matches!(c.kind, CurveKind::Arc { .. })) {
+                    if let Some(Seg2::Arc { center, radius, start, sweep }) = self.line_or_arc_seg(c) {
+                        ext.extend(arc_extension(p, center, radius, start, sweep));
+                    }
+                    continue;
+                }
                 let Some((a, b)) = self.curves.get(c).and_then(|c| c.kind.ends()) else { continue };
                 let (Some(pa), Some(pb)) = (self.point(a), self.point(b)) else { continue };
                 let near = if p.dist(pa) <= p.dist(pb) { pa } else { pb };
@@ -2422,7 +2456,7 @@ impl Sketch {
 
     /// Is curve `c` held in place: fixed or projected (linked).
     pub fn curve_locked(&self, c: usize) -> bool {
-        self.curves.get(c).is_some_and(|c| c.fixed || c.link.is_some() || self.freeform_offsets.iter().any(|offset| offset.output == c.id))
+        self.curves.get(c).is_some_and(|c| c.fixed || c.link.is_some() || self.is_freeform_offset_output(&c.id))
     }
 
     /// Radius of a circle or arc.
@@ -2768,7 +2802,7 @@ impl Sketch {
                 CurveKind::Spline { control: false, ref handles, .. }
                     if handles.is_empty()
                         && curve.link.is_none()
-                        && !self.freeform_offsets.iter().any(|offset| offset.output == curve.id)
+                        && !self.is_freeform_offset_output(&curve.id)
                         && !self.offsets.iter().any(|offset| offset.owns_output(&curve.id)) =>
                 {
                     Some(index)
@@ -2802,7 +2836,7 @@ impl Sketch {
         {
             return Err(SketchError::Invalid("a patterned spline has no tangent handles".into()));
         }
-        if self.freeform_offsets.iter().any(|offset| offset.output == spline_id) || self.offsets.iter().any(|offset| offset.owns_output(spline_id)) {
+        if self.is_freeform_offset_output(spline_id) || self.offsets.iter().any(|offset| offset.owns_output(spline_id)) {
             return Err(SketchError::Invalid("an offset's spline follows its source; it has no tangent handles".into()));
         }
         Ok(())
@@ -3163,7 +3197,7 @@ impl Sketch {
             .iter()
             .filter_map(|i| self.curves.get(*i))
             .flat_map(|c| match &c.kind {
-                _ if self.freeform_offsets.iter().any(|r| r.output == c.id) => c.kind.point_ids(),
+                _ if self.is_freeform_offset_output(&c.id) => c.kind.point_ids(),
                 CurveKind::Spline { handles, .. } => handles.clone(),
                 _ => Vec::new(),
             })

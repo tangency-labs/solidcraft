@@ -423,6 +423,16 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// The body's display plan at the same tolerances as [`HeldBody::tessellate`]: every face's
+    /// triangulation in its own parameters with the surfaces to evaluate it on
+    /// ([`cad_mesh::DisplayPlan`]), so a GPU viewport evaluates the surfaces itself. Faces are
+    /// numbered as the record the body exports numbers them; a plan of a kernel that names
+    /// faces by its own ids ([`HeldBody::topology`]) is not used. `None`: the kernel gives no
+    /// plan, and the viewport draws the body's triangles.
+    fn display_plan(&self, _chord: f64, _angle: Option<f64>) -> Option<Result<std::sync::Arc<dyn cad_mesh::DisplayPlan>, BackendError>> {
+        None
+    }
+
     /// The faces the ray from `origin` along `direction` meets, nearest first. A kernel that
     /// gives its topology ([`HeldBody::topology`]) names each face by its id there, which the
     /// router numbers; one that gives none, by its index in the record it exports. `None`: the
@@ -552,6 +562,13 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
 pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     /// The kernel's name, as the bodies it holds give it ([`HeldBody::backend`]).
     fn backend(&self) -> BackendId;
+
+    /// The continuity orders this kernel builds exactly for `by`. A dialog offers these; an order
+    /// outside them (a saved design's) the router hands to solidcore and counts, or refuses naming
+    /// this kernel and the order. A kernel that says nothing builds up to tangent (G1).
+    fn continuity_levels(&self, by: crate::Construction) -> crate::ContinuityLevels {
+        crate::ContinuityLevels::default_for(by)
+    }
 
     /// The kernel's version, as a bug or crash report records it beside its name
     /// (`docs/design/kernel-layer.md` §5). `None`: the report says "unknown".

@@ -169,6 +169,7 @@ pub use blend::chamfer_sides_with;
 pub use blend::edge_faces_along;
 pub use blend::edge_faces_along_ordered;
 pub use blend::edges_share_wedge;
+pub use blend::fill_past_rim_ordered;
 pub use blend::fillet_variable;
 pub use blend::fillet_variable_chain_from;
 pub use blend::fillet_variable_from;
@@ -179,6 +180,8 @@ pub use blend::fillet_variable_with;
 pub use blend::plane_face_survives;
 pub use blend::rolled_off_other_face;
 pub use blend::tangent_chain;
+pub use blend::tangent_chain_with;
+pub use blend::with_estimated_sizes;
 pub use blend::BandRoom;
 pub use blend::Blend;
 pub use blend::BlendOptions;
@@ -189,8 +192,10 @@ pub use blend::ChamferSecond;
 pub use blend::Corners;
 pub use blend::EdgeTurn;
 pub use blend::EndRoom;
+pub use blend::FillPastRim;
 pub use blend::Hole;
 pub use blend::HoleEdge;
+pub use blend::RimBound;
 pub use blend::Room;
 pub use blend::SetBack;
 pub use blend::Turn;
@@ -262,6 +267,7 @@ pub use order::Order;
 pub use solidcore::mesh_reduce::ReducedMesh;
 pub use step_assembly::placed_bodies;
 pub use step_assembly::PlacedBody;
+pub use tangent::ChainAngles;
 
 /// Reduce a mesh under the current cooperative cancellation context.
 pub fn reduce_mesh(
