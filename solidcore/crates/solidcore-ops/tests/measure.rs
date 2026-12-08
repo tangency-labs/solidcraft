@@ -1938,6 +1938,59 @@ fn same_parameter_gap_bounds_a_record_pcurve_on_its_face() {
     );
 }
 
+/// #17740: a STEP cylinder written as its rational spline, the radius-5 circle about z at z = 0
+/// and z = 10 ruled along v (the rows of [`tube`]'s rings), and its rim circle at z = 0 with the
+/// pcurve from (0, 0) to (1, 0) along that row: the circle is the row, so the gap at equal
+/// parameters is rounding only. The kernel takes such a surface for its cylinder, whose evaluation
+/// snaps an angle just short of the seam onto it (up to about 1.05e-7 mm off the spline at the
+/// default zone tolerance), but the record's face is the spline the file wrote, and the bound is
+/// the spline's: far below half a 1e-7 mm tolerance, so an exact rim keeps the file's tolerance.
+#[test]
+fn same_parameter_gap_of_a_rim_on_a_rational_cylinder_is_the_splines() {
+    use solidcore_ops::curve_gap::GapFace;
+    use solidcore_record::brep::Curve2;
+
+    let r = 5.0;
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let knots = vec![
+        0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+    ];
+    let square = [
+        (r, 0.0, 1.0),
+        (r, r, w),
+        (0.0, r, 1.0),
+        (-r, r, w),
+        (-r, 0.0, 1.0),
+        (-r, -r, w),
+        (0.0, -r, 1.0),
+        (r, -r, w),
+        (r, 0.0, 1.0),
+    ];
+    let at = |z: f64| square.map(|(x, y, w)| [x * w, y * w, z * w, w]);
+    let (bottom, top) = (at(0.0), at(10.0));
+    let cylinder = Surface::RationalSpline {
+        u_knots: knots.clone(),
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        homogeneous: bottom.iter().zip(top).map(|(b, t)| vec![*b, t]).collect(),
+    };
+    let rim = Curve::RationalSpline {
+        knots,
+        homogeneous: bottom.to_vec(),
+    };
+    let row = Curve2::Spline {
+        knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: vec![[0.0, 0.0], [1.0, 0.0]],
+    };
+    let face = GapFace::new(&cylinder, [[0.0, 1.0], [0.0, 1.0]])
+        .unwrap()
+        .unwrap();
+    let bound = face
+        .same_parameter_gap(&rim, [0.0, 1.0], &row, 1e-9, [5e-8, f64::INFINITY])
+        .unwrap()
+        .unwrap();
+    assert!(bound < 1e-10, "the rim on its row: {bound}");
+}
+
 /// `Body::face_internal_point` and `Body::face_internal_points` return a point strictly inside
 /// each face of a box and of a holed plate, match per-face calls bit for bit, reject bad indices,
 /// handle empty orders, and stop mid-loop when cancelled.
