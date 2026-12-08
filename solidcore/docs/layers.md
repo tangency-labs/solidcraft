@@ -89,6 +89,7 @@ solidcore          -> the kernel's own crates (re-exports only, no code)
 solidcore-offset   -> solidcore-blend, solidcore-sweep, solidcore-kernel
 solidcore-blend    -> solidcore-sweep, solidcore-kernel
 solidcore-sweep    -> solidcore-kernel
+solidcore-forms    -> solidcore-kernel
 solidcore-kernel   -> solidcore-failure, cad-geom, cad-nurbs, cad-refusals
 solidcore-convert  -> solidcore, solidcore-record
 solidcore-ops      -> solidcore, solidcore-record, solidcore-convert, cad-geom, cad-nurbs, cad-refusals
@@ -98,7 +99,7 @@ feature crates     -> cad-values only; a kernel through the application's kernel
 ```
 
 - **`solidcore` is the kernel's one public crate.** It holds no code: it re-exports the kernel's own crates, so every `solidcore::<module>::…` path names the same item wherever the module lives. Nothing but `solidcore` and the kernel's own crates names a crate behind it.
-- **Inside the kernel, a crate depends only on crates below it.** Its code is being cut into layered crates, from the top down: `solidcore-sweep`, `solidcore-blend` and `solidcore-offset` are cut, and `solidcore-kernel` holds what is not cut yet. `layers.toml` gives every crate its layer and assigns each module still in `solidcore-kernel` to the crate it will be cut into (numerics, base, geom, nurbs, geometry, intersect, brep, from the bottom). A reference from one of those modules up to a module of a higher layer is listed in `scripts/ci/layer-violations.tsv`; the list only shrinks, and a crate is cut once no row points into it.
+- **Inside the kernel, a crate depends only on crates below it.** Its code is being cut into layered crates, from the top down: `solidcore-sweep`, `solidcore-blend`, `solidcore-offset` and `solidcore-forms` are cut, and `solidcore-kernel` holds what is not cut yet. `layers.toml` gives every crate its layer and assigns each module still in `solidcore-kernel` to the crate it will be cut into (numerics, base, geom, nurbs, geometry, intersect, brep, from the bottom). A reference from one of those modules up to a module of a higher layer is listed in `scripts/ci/layer-violations.tsv`; the list only shrinks, and a crate is cut once no row points into it.
 - **A feature crate** (SolidCraft's `crates/feature-*`) holds one feature's maths and names no crate of this tree but `cad-values`. When a feature needs an operation any CAD app would need and the interface lacks it, the operation is added as a pair: an entry in the kernel interface and its implementation in `solidcore-ops` over the kernel's own. Laying a developable surface flat with proved bounds is such an operation (`solidcore::develop`); what a sheet metal part is made of is the feature's.
 
 - **`cad-values` belongs to no kernel.** It lives in this tree so the mirror builds on its own, but it depends on nothing here, and an application may name it without naming solidcore: an app that reaches its kernel through an interface takes its points, planes and profiles from it.

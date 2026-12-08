@@ -6136,6 +6136,7 @@ name = "solidcore"
 version = "1.0.1"
 dependencies = [
  "solidcore-blend",
+ "solidcore-forms",
  "solidcore-kernel",
  "solidcore-offset",
  "solidcore-sweep",
@@ -6171,6 +6172,13 @@ dependencies = [
 [[package]]
 name = "solidcore-failure"
 version = "0.1.0"
+
+[[package]]
+name = "solidcore-forms"
+version = "1.0.1"
+dependencies = [
+ "solidcore-kernel",
+]
 
 [[package]]
 name = "solidcore-kernel"

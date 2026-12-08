@@ -1,10 +1,10 @@
 //! Rotation-minimizing quad sweeps and closed-loop frame correction.
 
 use super::{bad, length};
-use crate::eval::vec::VecExt;
-use crate::geom::form_cage::{CageGeometry, MAX_FACES, MAX_POINTS};
-use crate::math::det;
-use crate::{Result, Vec3};
+use crate::form_cage::{CageGeometry, MAX_FACES, MAX_POINTS};
+use solidcore_kernel::eval::vec::VecExt;
+use solidcore_kernel::math::det;
+use solidcore_kernel::{Result, Vec3};
 use std::f64::consts::{PI, TAU};
 
 /// Maximum gap between source path endpoints that are meant to join.
