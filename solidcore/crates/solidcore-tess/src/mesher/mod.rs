@@ -1615,7 +1615,7 @@ fn touching_nodes(
             }
             match (inner(n, i), inner(on, o)) {
                 (true, true) if e > oe => moves.push(((e, i), (oe, o), q)),
-                (true, true) | (false, true) => moves.push(((oe, o), (e, i), p)),
+                (_, true) => moves.push(((oe, o), (e, i), p)),
                 (true, false) => moves.push(((e, i), (oe, o), q)),
                 (false, false) => {}
             }
