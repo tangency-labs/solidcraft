@@ -30,7 +30,7 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::vector2d::Point2;
 use crate::kernel::Kernel;
 use crate::math::det;
-use crate::math::{Point3, Vec3, EFF_ZERO_RAD, EFF_ZERO_SQRT, PI};
+use crate::math::{Point3, Vec3, EFF_ZERO, EFF_ZERO_RAD, EFF_ZERO_SQRT, PI};
 use crate::nurbs::knots::Side;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
@@ -88,10 +88,10 @@ fn leaving_tangent(
     }
 }
 
-/// How far past an end vertex a rail can project along `edge_id` when a side edge of
-/// one of `edge_id`'s faces leaves that vertex obliquely backward (past the end of
-/// `edge_id` at an obtuse interior corner). Returns `0.0` when no side edge runs
-/// backward past either end vertex (orthogonal or acute corners, or a closed edge).
+/// How far past an end vertex a rail can project along `edge_id` when a straight
+/// side edge of one of `edge_id`'s faces leaves that vertex obliquely backward
+/// (past the end of `edge_id` at an obtuse interior corner). Returns `0.0` when
+/// neither end has such a side edge, or when the filleted edge is closed.
 fn oblique_end_reach(
     k: &Kernel,
     target: &Brep,
@@ -135,6 +135,15 @@ fn oblique_end_reach(
             let cos_back = t_side.dot(-t_fil);
             let sin_theta = t_side.cross(t_fil).length();
             if cos_back > 0.0 && sin_theta > EFF_ZERO_RAD {
+                // The cotangent gives the run along a straight side. Use the same
+                // linearity test as the rail solve's 3D line continuation. A curved
+                // side can turn away from that line, even at a nearly tangent end.
+                let Some(side_curve) = edge::curve(target, side)? else {
+                    continue;
+                };
+                if !side_curve.is_linear(k, EFF_ZERO, false)?.linear {
+                    continue;
+                }
                 let proj = d_rail * (cos_back / smos_max(sin_theta, MIN_SLOPE_SIN));
                 if proj.is_finite() {
                     max_along = smos_max(max_along, proj);

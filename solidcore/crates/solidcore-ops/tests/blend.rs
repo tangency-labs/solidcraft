@@ -112,23 +112,30 @@ fn a_slotted_sphere_with_rounded_rims_can_round_its_floor_ring() {
     assert!(check.is_valid(), "{check:?}");
     assert_eq!(body.solid_count().unwrap(), 1);
     assert_eq!(body.to_record().unwrap().0.shells.len(), 1);
+    // The eight input faces stay and the six picks each add one band. The
+    // wall-to-rim joins and the ends on the sphere each split four vertices in
+    // two. The closed sphere boundary gives E = V + F - 2.
+    assert_eq!(body.counts().unwrap(), [14, 34, 22]);
 
-    // The two straight floor edges between planes give one exact cylindrical
-    // round each. Read their definitions from the faces the floor blend made.
+    // The two straight floor edges between planes give exact cylinders. The
+    // other four floor edges turn on the R2 faces and give procedural rounds.
     {
         let brep = body.kernel();
-        let cylinders = rounded
-            .made
-            .iter()
-            .filter(|&&index| {
-                let surface = face::surface(&brep, brep.face_list()[index])
-                    .unwrap()
-                    .unwrap();
-                matches!(surface.procedural_blend(), Some(BlendRef::Exact { round, .. })
-                    if round.class == ExactClass::Line)
-            })
-            .count();
-        assert_eq!(cylinders, 2);
+        let mut cylinders = 0;
+        let mut turns = 0;
+        for index in rounded.made {
+            let surface = face::surface(&brep, brep.face_list()[index])
+                .unwrap()
+                .unwrap();
+            match surface.procedural_blend() {
+                Some(BlendRef::Exact { round, .. }) if round.class == ExactClass::Line => {
+                    cylinders += 1;
+                }
+                Some(BlendRef::Procedural(_)) => turns += 1,
+                _ => panic!("unexpected floor blend face {index}"),
+            }
+        }
+        assert_eq!([cylinders, turns], [2, 4]);
     }
 
     // At y = 0 each concave round is a quarter circle with centre one radius in
