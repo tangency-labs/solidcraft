@@ -547,11 +547,20 @@ pub fn check_unit(
         let line = match rust {
             Ok(out) => {
                 let mut line = encode(&case.name, &out);
+                let sound = opts
+                    .soundness
+                    .then(|| crate::soundness::field(&crate::soundness::take()))
+                    .flatten();
                 if let Some(fields) = line.as_object_mut() {
                     fields.insert(
                         "input_hash".to_string(),
                         json!(input_hash(&ctx.root, &case.inputs)),
                     );
+                    // not compared by `diff`: the results gate reads it (a body that turned
+                    // unsound fails there)
+                    if let Some(s) = sound {
+                        fields.insert("soundness".to_string(), s);
+                    }
                 }
                 line
             }

@@ -135,6 +135,48 @@ pub fn measure(brep: &mut Brep) {
     });
 }
 
+/// [`measure`] on a standing copy of `brep` (`Brep::clone_standing_for_self`), so the body
+/// the runner goes on recording is untouched. Off, it does nothing; a body that cannot be
+/// copied is measured as an unsound one with the copy's error.
+pub fn measure_copy(brep: &Brep) {
+    let on = CAPTURED.with(|c| c.borrow().is_some());
+    if !on {
+        return;
+    }
+    let found = match brep.clone_standing_for_self() {
+        Ok(mut copy) => measured(&mut copy),
+        Err(e) => Soundness {
+            check: Err(format!("copy: {e}")),
+            manifold: None,
+            volume: None,
+            counts: [0; 3],
+            enclosure: None,
+            input_solid: INPUT_SOLID.with(|i| *i.borrow()),
+        },
+    };
+    CAPTURED.with(|c| {
+        if let Some(v) = c.borrow_mut().as_mut() {
+            v.push(found);
+        }
+    });
+}
+
+/// The `soundness` field of a result line (`--soundness`): how many result bodies the case
+/// recorded and how many of them are not sound ([`Soundness::sound`]). `None` when the
+/// case recorded no body.
+#[must_use]
+pub fn field(found: &[Soundness]) -> Option<serde_json::Value> {
+    if found.is_empty() {
+        return None;
+    }
+    let unsound: Vec<String> = found.iter().filter(|s| !s.sound()).map(Soundness::line).collect();
+    Some(serde_json::json!({
+        "bodies": found.len(),
+        "unsound": unsound.len(),
+        "first": unsound.first(),
+    }))
+}
+
 fn measured(brep: &mut Brep) -> Soundness {
     let mut k = Kernel::default();
     let input_solid = INPUT_SOLID.with(|i| *i.borrow());

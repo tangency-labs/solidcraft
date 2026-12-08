@@ -79,6 +79,27 @@ class ResultsDiff(unittest.TestCase):
             f.write(text)
         self.assertFalse(r.run(b, h, "")[0])
 
+    def test_a_body_that_turns_unsound_fails_even_when_declared(self):
+        sound = {**BUILT, "soundness": {"bodies": 1, "unsound": 0}}
+        broken = {**BUILT, "soundness": {"bodies": 1, "unsound": 1, "first": "sound=false"}}
+        b, h = self.dirs({"a": sound}, {"a": broken})
+        self.assertEqual(r.compare(b, h).new_unsound, ["u.x/a"])
+        self.assertTrue(r.run(b, h, "Results change: yes")[0])
+        self.assertTrue(r.run(b, h, None)[0], "a truth fails in the queue as well")
+
+    def test_a_refusal_that_now_builds_an_unsound_body_fails(self):
+        broken = {**BUILT, "soundness": {"bodies": 1, "unsound": 1}}
+        b, h = self.dirs({"a": {"error": "status_1001"}}, {"a": broken})
+        rep = r.compare(b, h)
+        self.assertEqual((rep.new_unsound, rep.fixed), (["u.x/a"], ["u.x/a"]))
+        self.assertTrue(r.run(b, h, "Results change: yes")[0])
+
+    def test_soundness_alone_is_not_a_move_and_unknown_base_is_not_judged(self):
+        b, h = self.dirs({"a": BUILT}, {"a": {**BUILT, "soundness": {"bodies": 1, "unsound": 1}}})
+        rep = r.compare(b, h)
+        self.assertEqual((rep.moved, rep.new_unsound), ([], []))
+        self.assertFalse(r.run(b, h, "")[0])
+
     def test_prune_known_drops_only_listed_cases(self):
         b, h = self.dirs({"a": BUILT, "b": BUILT}, {"a": BUILT, "b": BUILT})
         with open(os.path.join(h, "known_failing.json"), "w", encoding="utf-8") as f:

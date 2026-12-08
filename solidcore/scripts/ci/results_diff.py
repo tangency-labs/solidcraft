@@ -103,10 +103,37 @@ def refused(row: dict) -> bool:
 @dataclass
 class Report:
     new_refusals: list[str] = field(default_factory=list)
+    new_unsound: list[str] = field(default_factory=list)
     fixed: list[str] = field(default_factory=list)
     moved: list[str] = field(default_factory=list)
     added: list[str] = field(default_factory=list)
     removed: list[str] = field(default_factory=list)
+
+
+def _results(row: dict | None) -> dict | None:
+    """The row without its `soundness` field, which is never a move: only a truth."""
+    if row is None:
+        return None
+    return {k: v for k, v in row.items() if k != "soundness"}
+
+
+def _unsound(row: dict | None) -> bool | None:
+    """Whether a row records a result body that is not sound, or None when it records none."""
+    s = (row or {}).get("soundness")
+    if not isinstance(s, dict):
+        return None
+    return s.get("unsound", 0) > 0
+
+
+def _became_unsound(b: dict | None, h: dict) -> bool:
+    """A body that was sound on main and is not now, or a case that builds now (where main
+    refused it or did not have it) into a body that is not sound: the open, zero-volume
+    bodies of #17716 are the second kind."""
+    if not _unsound(h) or refused(h):
+        return False
+    if b is None or refused(b):
+        return True
+    return _unsound(b) is False
 
 
 def compare(base_dir: str, head_dir: str) -> Report:
@@ -120,6 +147,9 @@ def compare(base_dir: str, head_dir: str) -> Report:
         for case in sorted(set(base) | set(head)):
             b, h = base.get(case), head.get(case)
             name = f"{unit}/{case}"
+            if h is not None and _became_unsound(b, h):
+                rep.new_unsound.append(name)
+            b, h = _results(b), _results(h)
             if b == h:
                 continue
             if b is None:
@@ -156,6 +186,14 @@ def run(base_dir: str, head_dir: str, body: str | None) -> tuple[bool, list[str]
         if len(names) > MAX_LISTED:
             out.append(f"  ... {len(names) - MAX_LISTED} more")
 
+    section("result body no longer sound (closed, manifold, Level 2 check clean, positive volume)", rep.new_unsound)
+    if rep.new_unsound:
+        failed = True
+        out.append(
+            "FAIL: a result body is not sound where main's was, or a case now builds into a body "
+            "that is not sound. No PR line waives this: fix it, or list the case as known failing "
+            "with its issue."
+        )
     undeclared = [n for n in rep.new_refusals if n not in named]
     section("valid input now refused (built on main)", rep.new_refusals)
     if undeclared and body is not None:
@@ -176,7 +214,7 @@ def run(base_dir: str, head_dir: str, body: str | None) -> tuple[bool, list[str]
             "means to move results says so on that line, with why and the pictures; one that does "
             "not (a speed-up, a refactor) must leave every result as main has it."
         )
-    if not (rep.new_refusals or moves or rep.fixed):
+    if not (rep.new_refusals or rep.new_unsound or moves or rep.fixed):
         out.append("every case's result is main's")
     elif body is None:
         out.append("report only (no pull request body here)")

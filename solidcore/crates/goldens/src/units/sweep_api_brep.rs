@@ -880,6 +880,7 @@ fn box_volume(k: &Kernel, body: &mut Brep) -> solidcore::Result<(i64, f64)> {
 }
 
 fn rust_observation(k: &Kernel, body: &mut Brep, fine: bool) -> solidcore::Result<Vec<f64>> {
+    crate::soundness::measure_copy(body);
     use solidcore::geom::attribute::{AttributeStore, ObjectKey};
     use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
     use solidcore::topology::brep::p1;
