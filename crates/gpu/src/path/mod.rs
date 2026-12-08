@@ -737,12 +737,8 @@ fn admission_with_device_limits(scene: &ProductScene, request: &ImageRequest, op
     if let Some(caustics) = options.caustics.filter(|caustics| caustics.refresh_per_pass) {
         admission.caustic_work = caustics.refresh_work(options.preview_target()?)?;
     }
-    if scene
-        .meshes
-        .iter()
-        .any(|m| (m.opacity != 1.0 && m.transmission.is_none()) || m.faces.iter().any(|f| f.opacity != 1.0 && f.transmission.is_none()))
-    {
-        return Err(JobError::new(ErrorCode::InvalidScene, "gpu-path requires explicit transmission for nonopaque preview appearances"));
+    if let Some(refusal) = scene::see_through_without_glass(scene) {
+        return Err(JobError::new(ErrorCode::InvalidScene, refusal));
     }
     // Peak preparation: f64 triangles + nodes + serialized upload. After preparation:
     // serialized + device geometry + accumulation/readback/RGBA/PNG. These phases don't overlap.

@@ -2548,6 +2548,59 @@ fn admission_rejects_hostile_parameters_and_transparency() {
     assert!(scene::flatten(&scene, Vec3::ZERO, &CancelToken::default()).is_err());
 }
 
+/// A see-through look (opacity below 1, as the library's Glass - Clear at 0.25) with no glass
+/// settings is refused by the body's name, with the number of other such bodies and both ways out,
+/// at admission and at upload alike; each way out it names is then admitted.
+#[test]
+fn a_see_through_look_without_glass_settings_is_refused_by_body_name_with_the_ways_out() {
+    // Three unit spheres 3 mm apart, each of one face: an opaque plate, a cover and a lid.
+    let mut scene = sphere(white());
+    scene.meshes[0].name = "Plate".into();
+    for (name, x) in [("Cover", 3.0), ("Lid", 6.0)] {
+        let mut body = scene.meshes[0].clone();
+        body.name = name.into();
+        // A library look has a colour and an opacity only.
+        body.surface = None;
+        let mesh = Arc::make_mut(&mut body.mesh);
+        mesh.positions.iter_mut().for_each(|p| p.x += x);
+        scene.bounds = scene.bounds.union(&mesh.bounds());
+        scene.meshes.push(body);
+    }
+    let refusal = |scene: &ProductScene| {
+        let admitted = admission(scene, &request(16), JobOptions::default()).unwrap_err();
+        let uploaded = scene::flatten(scene, Vec3::ZERO, &CancelToken::default()).err().unwrap();
+        assert_eq!(admitted, uploaded);
+        assert_eq!(admitted.code, ErrorCode::InvalidScene);
+        for part in ["Glass and absorption", "render.optics.bind", "set the look's opacity to 1"] {
+            assert!(admitted.message.contains(part), "{part:?} is missing from {:?}", admitted.message);
+        }
+        assert!(!admitted.message.contains("Plate"), "{:?}", admitted.message);
+        admitted.message
+    };
+    let admitted = |scene: &ProductScene| {
+        admission(scene, &request(16), JobOptions::default()).unwrap();
+        scene::flatten(scene, Vec3::ZERO, &CancelToken::default()).unwrap();
+    };
+    admitted(&scene);
+
+    scene.meshes[1].opacity = 0.25;
+    assert!(refusal(&scene).starts_with("body \"Cover\" has a see-through look (opacity 0.25) but no glass settings. "));
+    // A see-through look painted on one face of an opaque body counts that body.
+    let face = scene.meshes[2].mesh.tri_face[0];
+    scene.meshes[2].faces.push(solidcraft_render::FaceAppearance { face, color: [90, 96, 104], opacity: 0.45, surface: None, transmission: None });
+    assert!(refusal(&scene).starts_with("body \"Cover\" has a see-through look (opacity 0.25) but no glass settings (so does 1 other body). "));
+
+    // One way out, glass settings on the body: the look keeps its opacity for the raster previews.
+    scene.meshes[1].surface = Some(OpaqueSurface::new(Vec3::ZERO, 0.0, 0.1, 1.5).unwrap());
+    scene.meshes[1].transmission = Some(clear_glass());
+    assert!(refusal(&scene).starts_with("a face of body \"Lid\" has a see-through look (opacity 0.45) but no glass settings. "));
+    // The other, an opaque look. An opacity that two decimals would show as opaque is shown in full.
+    scene.meshes[2].faces[0].opacity = 0.999;
+    assert!(refusal(&scene).starts_with("a face of body \"Lid\" has a see-through look (opacity 0.999) "));
+    scene.meshes[2].faces[0].opacity = 1.0;
+    admitted(&scene);
+}
+
 #[test]
 fn admission_ignores_the_cpu_raster_projected_pixel_limit() {
     let mesh = Mesh {

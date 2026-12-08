@@ -125,7 +125,9 @@ Explicit optical appearances can now select smooth dielectric reflection,
 refraction, Beer–Lambert absorption and ideal thin sheets; see
 [the transmission contract](render-transmission.md). Preview opacity remains a
 separate scalar-alpha approximation. Opacity below one without an explicit
-transmission record is rejected by the path executor. Runtime
+transmission record is rejected by the path executor: the refusal names the first
+such body (and says when the look is on one of its faces), counts the others and
+gives the two ways out, glass settings for the body or an opaque look. Runtime
 [area lights](render-studio-lighting.md), [sun/HDR environment lighting](render-environment.md)
 and [opaque planar color/normal maps](render-runtime-textures.md) are available
 through explicit job inputs. They do not add saved document fields. An optional bounded edge-aware a-trous

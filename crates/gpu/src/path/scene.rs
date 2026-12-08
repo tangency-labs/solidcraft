@@ -374,6 +374,38 @@ pub(super) struct Upload {
 fn invalid(message: &str) -> JobError {
     JobError::new(ErrorCode::InvalidScene, message)
 }
+/// Why the path tracer refuses `scene`, when it does for a see-through look: a body, or one of its
+/// faces, whose look has an opacity below 1 and which has no glass settings. Opacity is the raster
+/// previews' alpha blend; tracing a see-through body takes the glass settings that say how it bends
+/// and absorbs light (`docs/render-transmission.md`). The refusal names the first such body, counts
+/// the others and gives both ways out.
+pub(super) fn see_through_without_glass(scene: &ProductScene) -> Option<String> {
+    let lacks = |opacity: f64, transmission: Option<Transmission>| opacity != 1.0 && transmission.is_none();
+    let mut bodies = scene.meshes.iter().filter_map(|body| {
+        if lacks(body.opacity, body.transmission) {
+            return Some((body, false, body.opacity));
+        }
+        body.faces.iter().find(|face| lacks(face.opacity, face.transmission)).map(|face| (body, true, face.opacity))
+    });
+    let (body, face, opacity) = bodies.next()?;
+    let owner = if face { "a face of body" } else { "body" };
+    // Two decimals (an f32 alpha of 0.83 arrives as 0.8299999833106995), unless that would read as opaque or invisible.
+    let mut shown = format!("{opacity:.2}");
+    if shown == "1.00" || (shown == "0.00" && opacity != 0.0) {
+        shown = opacity.to_string();
+    }
+    let others = match bodies.count() {
+        0 => String::new(),
+        1 => " (so does 1 other body)".into(),
+        n => format!(" (so do {n} other bodies)"),
+    };
+    Some(format!(
+        "{owner} {:?} has a see-through look (opacity {shown}) but no glass settings{others}. The GPU path tracer traces glass, not opacity: \
+         give the body glass settings (Render workspace: pick the body, then Glass and absorption; in a script: render.optics.bind) \
+         or set the look's opacity to 1",
+        body.name
+    ))
+}
 pub(super) fn reserved<T>(count: usize) -> Result<Vec<T>> {
     let mut v = Vec::new();
     v.try_reserve_exact(count).map_err(|_| JobError::new(ErrorCode::AllocationFailed, "path tracer allocation failed"))?;
@@ -385,6 +417,9 @@ pub(super) fn flatten(scene: &ProductScene, origin: Vec3, cancel: &CancelToken) 
     flatten_with_media(scene, origin, cancel, false)
 }
 pub(super) fn flatten_with_media(scene: &ProductScene, origin: Vec3, cancel: &CancelToken, nested: bool) -> Result<Upload> {
+    if let Some(refusal) = see_through_without_glass(scene) {
+        return Err(invalid(&refusal));
+    }
     let model_bytes = model_bytes_per_triangle(scene) as usize;
     let material_bytes = 80 + model_bytes;
     let mut material_flags = if model_bytes > 0 { 0x80000000 } else { 0 };
@@ -439,12 +474,8 @@ pub(super) fn flatten_with_media(scene: &ProductScene, origin: Vec3, cancel: &Ca
             }
             let face = mesh.tri_face.get(index).copied().ok_or_else(|| invalid("missing triangle face"))?;
             let look = faces.binary_search_by_key(&face, |f| f.face).ok().and_then(|i| faces.get(i));
-            let opacity = look.map_or(body.opacity, |f| f.opacity);
             let transmission = look.map_or(body.transmission, |f| f.transmission);
             authored_optical |= transmission.is_some();
-            if opacity != 1.0 && transmission.is_none() {
-                return Err(invalid("gpu-path requires explicit transmission for nonopaque preview appearances"));
-            }
             let color = look.map_or(body.color, |f| f.color);
             let surface = look
                 .map_or(body.surface, |f| f.surface)
