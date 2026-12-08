@@ -23976,6 +23976,10 @@ struct ReplayBuilt {
 /// faces a copy adds, so fewer than three gain nothing.
 const FILLET_COPIES_TOGETHER: usize = 3;
 
+/// The most edge picks one blend call of the kernel takes (`fillet_each` and its kin in
+/// `crates/kernel-solidcore/src/blend.rs` refuse more: "select 1…1000 edges").
+const KERNEL_MAX_PICKS: usize = 1000;
+
 #[cfg(test)]
 thread_local! {
     /// [`FILLET_COPIES_TOGETHER`] for this thread's tests: `usize::MAX` blends one copy at a time,
@@ -23986,6 +23990,19 @@ thread_local! {
     /// The first copies this thread's tests blended on their own and then again one by one,
     /// because a check after that blend did not hold.
     static FILLET_FIRST_COPIES_REDONE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// [`KERNEL_MAX_PICKS`] for this thread's tests, so a test reaches the limit with a few
+    /// copies instead of a thousand.
+    static KERNEL_MAX_PICKS_FOR_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(KERNEL_MAX_PICKS) };
+}
+
+#[cfg(test)]
+fn kernel_max_picks() -> usize {
+    KERNEL_MAX_PICKS_FOR_TESTS.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+fn kernel_max_picks() -> usize {
+    KERNEL_MAX_PICKS
 }
 
 #[cfg(test)]
@@ -24046,6 +24063,12 @@ fn fillet_copies_together(
 ) -> Result<bool> {
     let kept: Vec<&PatternPlacement> = mats.iter().filter(|p| p.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single)))).collect();
     if kept.len() < fillet_copies_together_min() || found.is_empty() {
+        return Ok(false);
+    }
+    // The other copies go to the kernel in one call, which takes at most `KERNEL_MAX_PICKS`
+    // picks: more go one by one, before any pick is resolved or any copy blended twice.
+    let joint = kept.len().saturating_sub(1).checked_mul(found.len());
+    if joint.is_none_or(|n| n > kernel_max_picks()) {
         return Ok(false);
     }
     // Each copy's edges, all on one body (the same for every copy).

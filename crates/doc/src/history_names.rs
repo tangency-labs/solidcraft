@@ -517,15 +517,16 @@ impl<'a> OperandNames<'a> {
     fn edge(&self, edge: usize) -> Option<(String, bool)> {
         match self.operand {
             // A stage's edges are named after its faces' names from its history: the stand-in body
-            // has no names of its own.
-            Operand::Stage(_) => {
+            // has no names of its own. Without meshing (`no_mesh`, a cache entry's names) that
+            // samples every edge, so a stage then keeps to the cached names, as before.
+            Operand::Stage(_) if !self.no_mesh => {
                 let body = self.body.as_ref()?;
                 let names = self.edges.get_or_init(|| crate::naming::edge_names_from(body, &self.names.faces));
                 let verified = !body.body.is_mesh()
                     && body.body.topology().edge_uses(edge).is_some_and(|mut uses| uses.all(|u| self.names.verified(u.face as usize)));
                 Some((names.get(edge)?.clone(), verified))
             }
-            Operand::Body(_) | Operand::Historical(_) => {
+            Operand::Body(_) | Operand::Historical(_) | Operand::Stage(_) => {
                 let body = self.body.as_ref()?;
                 let name = if self.no_mesh {
                     body.names.cached_edge_names(&body.body)?.names.get(edge)?.clone()
