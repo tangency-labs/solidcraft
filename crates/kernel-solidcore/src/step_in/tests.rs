@@ -9598,6 +9598,133 @@ fn rational_bspline_revolution_halves_merge_as_one_surface() {
     }
 }
 
+/// A whole torus of major radius 30 and minor radius 8 stretched twice along its axis, as one
+/// closed rational B-spline face (9 × 9 net, u round the axis and v round the tube, both
+/// starting on the outer equator at angle 0) with its two seam edges, every point turned by
+/// `turn` (rows), as SolidCraft writes it.
+fn stretched_torus_file(turn: [[f64; 3]; 3]) -> String {
+    let s2 = std::f64::consts::FRAC_1_SQRT_2;
+    let square = [
+        (1.0, 0.0, 1.0),
+        (1.0, 1.0, s2),
+        (0.0, 1.0, 1.0),
+        (-1.0, 1.0, s2),
+        (-1.0, 0.0, 1.0),
+        (-1.0, -1.0, s2),
+        (0.0, -1.0, 1.0),
+        (1.0, -1.0, s2),
+        (1.0, 0.0, 1.0),
+    ];
+    let at = |p: [f64; 3]| turn.map(|r| r[0] * p[0] + r[1] * p[1] + r[2] * p[2]);
+    let mut lines = Vec::<String>::new();
+    let mut ids = vec![vec![0usize; 9]; 9];
+    for (i, &(cx, cy, _)) in square.iter().enumerate().take(8) {
+        for (j, &(ax, az, _)) in square.iter().enumerate().take(8) {
+            let r = 30.0 + 8.0 * ax;
+            let q = at([r * cx, r * cy, 16.0 * az]);
+            lines.push(format!("CARTESIAN_POINT('',({:.16},{:.16},{:.16}))", q[0], q[1], q[2]));
+            ids[i][j] = lines.len();
+        }
+        ids[i][8] = ids[i][0];
+    }
+    ids[8] = ids[0].clone();
+    let refs = |row: &[usize]| row.iter().map(|k| format!("#{k}")).collect::<Vec<_>>().join(",");
+    let weights = |wu: f64| square.iter().map(|&(_, _, wv)| format!("{:.16}", wu * wv)).collect::<Vec<_>>().join(",");
+    let net = ids.iter().map(|row| format!("({})", refs(row))).collect::<Vec<_>>().join(",");
+    let net_w = square.iter().map(|&(_, _, wu)| format!("({})", weights(wu))).collect::<Vec<_>>().join(",");
+    let knots = "(3,2,2,2,3),(0.,0.25,0.5,0.75,1.)";
+    let mut add = |s: String| -> usize {
+        lines.push(s);
+        lines.len()
+    };
+    let surface = add(format!(
+        "(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,2,({net}),.UNSPECIFIED.,.U.,.U.,.U.)B_SPLINE_SURFACE_WITH_KNOTS((3,2,2,2,3),(3,2,2,2,3),(0.,0.25,0.5,0.75,1.),(0.,0.25,0.5,0.75,1.),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({net_w}))REPRESENTATION_ITEM('')SURFACE())"
+    ));
+    let vertex = add(format!("VERTEX_POINT('',#{})", ids[0][0]));
+    let column: Vec<usize> = ids.iter().map(|row| row[0]).collect();
+    let curve = |row: &[usize]| {
+        format!(
+            "(BOUNDED_CURVE()B_SPLINE_CURVE(2,({}),.UNSPECIFIED.,.T.,.U.)B_SPLINE_CURVE_WITH_KNOTS({knots},.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE(({}))REPRESENTATION_ITEM(''))",
+            refs(row),
+            weights(1.0)
+        )
+    };
+    let ctx2 = add("(GEOMETRIC_REPRESENTATION_CONTEXT(2)PARAMETRIC_REPRESENTATION_CONTEXT()REPRESENTATION_CONTEXT('2D SPACE',''))".into());
+    let uv: Vec<usize> = [[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]]
+        .iter()
+        .map(|p: &[f64; 2]| add(format!("CARTESIAN_POINT('',({:.1},{:.1}))", p[0], p[1])))
+        .collect();
+    let mut pcurve = |from: usize, to: usize| -> usize {
+        let line = add(format!("B_SPLINE_CURVE_WITH_KNOTS('',1,(#{},#{}),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.)", uv[from], uv[to]));
+        let rep = add(format!("DEFINITIONAL_REPRESENTATION('',(#{line}),#{ctx2})"));
+        add(format!("PCURVE('',#{surface},#{rep})"))
+    };
+    // the meridian at u = 0 and 1, and the outer equator at v = 0 and 1
+    let (m0, m1, e0, e1) = (pcurve(0, 1), pcurve(2, 3), pcurve(0, 2), pcurve(1, 3));
+    let meridian_curve = add(curve(&ids[0]));
+    let equator_curve = add(curve(&column));
+    let meridian_seam = add(format!("SEAM_CURVE('',#{meridian_curve},(#{m0},#{m1}),.CURVE_3D.)"));
+    let equator_seam = add(format!("SEAM_CURVE('',#{equator_curve},(#{e0},#{e1}),.CURVE_3D.)"));
+    let meridian = add(format!("EDGE_CURVE('',#{vertex},#{vertex},#{meridian_seam},.T.)"));
+    let equator = add(format!("EDGE_CURVE('',#{vertex},#{vertex},#{equator_seam},.T.)"));
+    let uses: Vec<String> = [(meridian, false), (equator, true), (meridian, true), (equator, false)]
+        .iter()
+        .map(|&(e, o)| format!("#{}", add(format!("ORIENTED_EDGE('',*,*,#{e},{})", if o { ".T." } else { ".F." }))))
+        .collect();
+    let edge_loop = add(format!("EDGE_LOOP('',({}))", uses.join(",")));
+    let bound = add(format!("FACE_OUTER_BOUND('',#{edge_loop},.T.)"));
+    let face = add(format!("ADVANCED_FACE('',(#{bound}),#{surface},.T.)"));
+    let shell = add(format!("CLOSED_SHELL('',(#{face}))"));
+    let solid = add(format!("MANIFOLD_SOLID_BREP('torus',#{shell})"));
+    let u1 = add("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))".into());
+    let u2 = add("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))".into());
+    let u3 = add("(NAMED_UNIT(*)SOLID_ANGLE_UNIT()SI_UNIT($,.STERADIAN.))".into());
+    let unc = add(format!("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(4.E-5),#{u1},'distance_accuracy_value','confusion accuracy')"));
+    let ctx = add(format!(
+        "(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{unc}))GLOBAL_UNIT_ASSIGNED_CONTEXT((#{u1},#{u2},#{u3}))REPRESENTATION_CONTEXT('c','3D'))"
+    ));
+    add(format!("ADVANCED_BREP_SHAPE_REPRESENTATION('torus',(#{solid}),#{ctx})"));
+    let body: String = lines.iter().enumerate().map(|(i, s)| format!("#{}={s};\n", i + 1)).collect();
+    format!(
+        "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('t'),'2;1');\nFILE_NAME('t.step','2026-01-01T00:00:00',(''),(''),'','','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n{body}ENDSEC;\nEND-ISO-10303-21;\n"
+    )
+}
+
+/// #27204: a whole torus stretched along its axis is a surface of revolution whose meridian is
+/// an ellipse (semi-axes 8 across and 16 along the axis, centre 30 from it), read as one. Turned
+/// so its seam is off the x axis, it reads back whole, its seams completed, with the volume and
+/// area it has: 2π·30 times the ellipse's area π·8·16, 7680π², and 2π·30 times its perimeter,
+/// here Ramanujan's second formula π(a + b)(1 + 3h / (10 + √(4 − 3h))) with h = ((16 − 8) / 24)²
+/// = 1/9, whose error at this h is under 1e-9 of it. Before, the revolution was started on a
+/// half-plane fixed by the axis alone, its seam crossed the face and was not completed, and the
+/// face was measured on its trims past the surface's range: 14034 mm² for the seam turned
+/// 53.13° about the axis, 14503.6 mm² for the issue's turn.
+#[test]
+fn a_stretched_torus_turned_off_its_seam_keeps_its_volume_and_area() {
+    use std::f64::consts::PI;
+    let (a, b) = (8.0_f64, 16.0_f64);
+    let h = ((b - a) / (a + b)).powi(2);
+    let perimeter = PI * (a + b) * (1.0 + 3.0 * h / (10.0 + (4.0 - 3.0 * h).sqrt()));
+    let (area, volume) = (2.0 * PI * 30.0 * perimeter, 7680.0 * PI * PI);
+    let s2 = std::f64::consts::FRAC_1_SQRT_2;
+    let cases = [
+        ("as built", [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
+        ("seam turned 53.13°", [[0.6, -0.8, 0.0], [0.8, 0.6, 0.0], [0.0, 0.0, 1.0]]),
+        ("seam turned 45°", [[s2, -s2, 0.0], [s2, s2, 0.0], [0.0, 0.0, 1.0]]),
+        ("the issue's turn", [[0.6, -0.224, 0.768], [0.8, 0.168, -0.576], [0.0, 0.96, 0.28]]),
+    ];
+    for (name, turn) in cases {
+        let imported = step_import(&stretched_torus_file(turn)).unwrap();
+        assert_eq!(imported.bodies.len(), 1, "{name}: {:?}", imported.warnings);
+        let body = &imported.bodies[0];
+        assert!(body.closed && body.refused.is_none(), "{name}: {:?}", imported.warnings);
+        assert!(!imported.warnings.iter().any(|w| w.contains("were not completed")), "{name}: {:?}", imported.warnings);
+        let m = measure(&body.body).unwrap();
+        assert!(rel(m.volume, volume) < 1e-6, "{name}: volume {} against {volume}", m.volume);
+        assert!(rel(m.area, area) < 1e-6, "{name}: area {} against {area}", m.area);
+    }
+}
+
 /// Oracle `77-fillet-variable-linear`: a linear variable fillet (2 → 5 mm along a 40 mm box edge)
 /// exports as a rational B-spline surface whose exact support is a tilted cone trimmed obliquely by
 /// the `x = 0` and `x = 40` end planes. Re-importing it recognises the cone cleanly with zero
