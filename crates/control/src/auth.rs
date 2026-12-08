@@ -398,11 +398,34 @@ fn write_port_file(path: &Path, port: u16) -> Result<()> {
     let Some(tmp) = tmp else {
         return Err(Error::new(ErrorKind::AlreadyExists, "could not create temporary port file"));
     };
-    if let Err(e) = std::fs::rename(&tmp, path) {
+    if let Err(e) = rename_with_retry(|| std::fs::rename(&tmp, path), cfg!(windows), std::thread::sleep) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
     Ok(())
+}
+
+/// Short bounded waits (ms) when Windows refuses a discovery-file rename with access-denied or a
+/// sharing violation while another reader/indexer temporarily holds `current.port`.
+const PORT_RENAME_WAITS_MS: [u64; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+
+fn refused_by_windows(error: &Error) -> bool {
+    matches!(error.raw_os_error(), Some(5 | 32))
+}
+
+fn rename_with_retry(mut rename: impl FnMut() -> Result<()>, windows: bool, mut wait: impl FnMut(std::time::Duration)) -> Result<()> {
+    let mut result = rename();
+    if !windows {
+        return result;
+    }
+    for milliseconds in PORT_RENAME_WAITS_MS {
+        if !result.as_ref().is_err_and(refused_by_windows) {
+            return result;
+        }
+        wait(std::time::Duration::from_millis(milliseconds));
+        result = rename();
+    }
+    result
 }
 
 /// Remove a token file this launch wrote, and its process file, while it still holds `token`.
@@ -830,5 +853,77 @@ mod tests {
         assert!(!std::fs::symlink_metadata(&port_path).unwrap().file_type().is_symlink());
         assert_eq!(parse_port(&std::fs::read_to_string(&port_path).unwrap()), Some(27880));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_port_file_rename_retries_windows_transient_refusals() {
+        use std::time::Duration;
+
+        // Windows=true: sharing violation (32) then access denied (5) then Ok succeeds after [1ms, 2ms].
+        let mut attempts = 0usize;
+        let mut waits = Vec::new();
+        rename_with_retry(
+            || {
+                attempts += 1;
+                match attempts {
+                    1 => Err(Error::from_raw_os_error(32)),
+                    2 => Err(Error::from_raw_os_error(5)),
+                    _ => Ok(()),
+                }
+            },
+            true,
+            |d| waits.push(d),
+        )
+        .unwrap();
+        assert_eq!(attempts, 3);
+        assert_eq!(waits, vec![Duration::from_millis(1), Duration::from_millis(2)]);
+
+        // Windows=false: os error 5 returns immediately with zero waits.
+        let mut non_win_attempts = 0usize;
+        let mut non_win_waits = Vec::new();
+        let err = rename_with_retry(
+            || {
+                non_win_attempts += 1;
+                Err(Error::from_raw_os_error(5))
+            },
+            false,
+            |d| non_win_waits.push(d),
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(5));
+        assert_eq!(non_win_attempts, 1);
+        assert!(non_win_waits.is_empty());
+
+        // Windows=true: non-refusal error (NotFound) returns immediately with zero waits.
+        let mut not_found_attempts = 0usize;
+        let mut not_found_waits = Vec::new();
+        let err = rename_with_retry(
+            || {
+                not_found_attempts += 1;
+                Err(Error::new(ErrorKind::NotFound, "missing"))
+            },
+            true,
+            |d| not_found_waits.push(d),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert_eq!(not_found_attempts, 1);
+        assert!(not_found_waits.is_empty());
+
+        // Windows=true: persistent os error 5 stops after PORT_RENAME_WAITS_MS.len() waits and returns Err.
+        let mut exhausted_attempts = 0usize;
+        let mut exhausted_waits = Vec::new();
+        let err = rename_with_retry(
+            || {
+                exhausted_attempts += 1;
+                Err(Error::from_raw_os_error(5))
+            },
+            true,
+            |d| exhausted_waits.push(d),
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(5));
+        assert_eq!(exhausted_attempts, PORT_RENAME_WAITS_MS.len() + 1);
+        assert_eq!(exhausted_waits.len(), PORT_RENAME_WAITS_MS.len());
     }
 }
