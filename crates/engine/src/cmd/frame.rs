@@ -856,7 +856,7 @@ fn member(s: &mut Session, p: &Value) -> Result<Value> {
     // A turn of its own is on straight stock only, as Rotate Member turns only straight stock: a pair, a straight line,
     // or a continuous member of one straight line.
     if let FeatureKind::FrameMember { turns, continuous, path_sketch, pairs, lines, .. } = &kind {
-        let sketch = path_sketch.and_then(|ps| s.doc.sketch(ps.0).ok());
+        let sketch = path_sketch.and_then(|ps| super::sketch_store::read(&s.doc, ps.0).ok());
         let straight = |l: &str| sketch.is_some_and(|sk| frame::is_straight_curve(sk, l));
         let curved = |l: &str| match continuous {
             true => !matches!(lines.as_slice(), [one] if straight(one)),
