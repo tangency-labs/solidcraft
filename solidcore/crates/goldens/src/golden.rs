@@ -91,6 +91,14 @@ pub fn default_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("expected")
 }
 
+/// Rows whose values are proved right (a certificate or a closed form), kept for the tests
+/// that check a computation against them: `crates/goldens/certified/<unit>.jsonl`, in the
+/// golden line format. Never re-blessed: a test failing on one is a wrong result or a wrong
+/// proof.
+pub fn certified_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("certified")
+}
+
 /// The golden file of `unit` in `dir`.
 pub fn path_of(dir: &Path, unit: &str) -> PathBuf {
     dir.join(format!("{unit}.jsonl"))

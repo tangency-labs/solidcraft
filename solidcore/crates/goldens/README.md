@@ -94,6 +94,11 @@ blessed), `1` any failure, `2` usage or setup error.
 
 ## Checking and blessing
 
+`expected/` now holds only `known_failing.json`: no outputs are committed. `--goldens` and
+`--bless` work on any directory given with `--goldens-dir`, which is how the results gate uses
+them; `certified/` holds the few rows whose values are proved right, for the tests that check a
+computation against them.
+
 * **What a line keeps** (format 2, `src/golden.rs`): line 1 `{"unit": <id>, "format": 2}`,
   then one JSON object per case, sorted by name, with only the fields that say something:
   * the **status**: `error` (the operation failed, with its normalised code), `deferred`
