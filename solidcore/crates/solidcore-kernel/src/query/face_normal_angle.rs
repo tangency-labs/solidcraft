@@ -22,7 +22,10 @@
 //! surface point is checked to lie in the ball. A plane's normal is the same everywhere, so a
 //! plane needs no ball and any point of it decides the sense. On a cylinder the ball may
 //! give a loose bound or reach the axis. The exact surface net over the proved UV box can
-//! tighten the bound or supply one where the ball could not.
+//! tighten the bound or supply one where the ball could not. Where neither proves anything on
+//! a cylinder or cone (a whole turn, a side that runs to its apex), every outward normal of a
+//! face on one nappe makes one angle with the axis, which bounds the angle from any direction
+//! (`axial_interval`).
 //!
 //! **Nets** (a B-spline surface; an extrusion of a B-spline generator, through its own net,
 //! the generator's net translated by the extrusion vector times the extrusion range's ends,
@@ -44,7 +47,7 @@
 //! (a pole, a collapsed side: no cone holds a zero normal) or is not held in a cone below a
 //! quarter turn by the last split, a face whose box is not proved (no loop, a trim without a
 //! certified box, a periodic trim past the seam), a closed-form cone a quarter turn or wider
-//! with no tighter net bound (for example, a large spherical cap), a ball patch whose net
+//! with no tighter net bound or axial bound (for example, a large spherical cap), a ball patch whose net
 //! is not certified on its sphere, no candidate point with a normal, a faceuse of another face
 //! or of unknown orientation, a direction of no length, or a construction the kernel refuses
 //! on the way (a refusal is not an error here).
