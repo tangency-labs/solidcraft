@@ -121,6 +121,8 @@ pub use solidcraft_kernel_api as api;
 /// A sweep path's segment, kernel-api's `PathSpan` under the name the applications use, in every
 /// build: the type the solidcore adapter re-exports as `PathSeg` too.
 pub use solidcraft_kernel_api::PathSpan as PathSeg;
+/// A body's seam extremes and edge polylines, as values, in every build.
+pub use solidcraft_kernel_api::body_values::{EdgeLines, SeamExtreme, SeamExtremes};
 pub use solidcraft_kernel_api::brep_values::{record_curve_heap_bytes, sketch_record_curve};
 /// What a measurement of a body's seams is asked and answers, as values, in every build.
 pub use solidcraft_kernel_api::continuity::{

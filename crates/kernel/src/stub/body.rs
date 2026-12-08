@@ -977,6 +977,22 @@ impl Body {
         refused("a face's band about its plane")
     }
 
+    /// The body's edges as polylines, for finding the edge nearest a point: none in the stub
+    /// build, which reads no edge's curve.
+    #[must_use]
+    pub fn edge_lines(&self) -> crate::EdgeLines {
+        unanswered("edge_lines", crate::EdgeLines::default())
+    }
+
+    /// Every seam between two faces, each with its largest normal angle and curvature jump over
+    /// `stations` stations.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no face.
+    pub fn seam_extremes(&self, _stations: usize) -> Result<crate::SeamExtremes> {
+        refused("seam extremes")
+    }
+
     /// The mesh of `plan`, a plan [`Body::mesh_plan_shared`] made of this body.
     ///
     /// # Errors
