@@ -2480,3 +2480,40 @@ fn a_half_sphere_lune_is_the_half_on_its_loops_left() {
         }
     }
 }
+
+/// A parameter line on an open spline has the end span's derivatives at the corner, the
+/// partials combined along its direction (d1 = S_u u' + S_v v', d2 and d3 by the binomial
+/// expansion); an interior knot is left to the caller, and an analytic surface has none.
+#[test]
+fn a_spline_parameter_line_has_its_end_span_derivatives_and_other_kinds_none() {
+    let spline = SurfaceEval::new(&Surface::Spline {
+        u_knots: vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: (0..4)
+            .map(|i| {
+                (0..2)
+                    .map(|j| [i as f64, j as f64, (i * i + j) as f64 * 0.25])
+                    .collect()
+            })
+            .collect(),
+    })
+    .unwrap();
+    let (uv, [a, b]) = ([0.0, 0.0], [1.0, -1.0]);
+    let d = spline.partials(uv[0], uv[1]).unwrap();
+    let want = [
+        d[1][0] * a + d[0][1] * b,
+        d[2][0] * (a * a) + d[1][1] * (2.0 * a * b) + d[0][2] * (b * b),
+        d[3][0] * (a * a * a)
+            + d[2][1] * (3.0 * a * a * b)
+            + d[1][2] * (3.0 * a * b * b)
+            + d[0][3] * (b * b * b),
+    ];
+    assert_eq!(spline.spline_line_derivatives(uv, [a, b]), Some(want));
+    assert_eq!(spline.spline_line_derivatives([0.5, 0.3], [a, b]), None);
+    let cylinder = SurfaceEval::new(&Surface::Cylinder {
+        frame: a_frame(),
+        radius: 2.0,
+    })
+    .unwrap();
+    assert_eq!(cylinder.spline_line_derivatives([0.3, 0.5], [a, b]), None);
+}
