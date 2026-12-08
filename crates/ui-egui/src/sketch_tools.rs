@@ -112,6 +112,9 @@ thread_local! {
     /// The point-cloud sample the cursor snapped to (#14352): the measured sample, where it
     /// projects onto the sketch plane, and how far off the plane it lies, for the snap feedback.
     static CLOUD_SNAP: Cell<Option<solidcraft_engine::point_cloud_pick::SketchProjection>> = const { Cell::new(None) };
+    /// Set while a sketch point query places something other than drawn geometry (pasted
+    /// geometry, a dimension's text): a point-cloud sample takes no snap then (#14352).
+    static NO_CLOUD_SNAP: Cell<bool> = const { Cell::new(false) };
     /// The comb tool's options: comb length (a multiplier on the automatic length) and teeth.
     static COMB_OPTIONS: Cell<CombOptions> = const { Cell::new(CombOptions::DEFAULT) };
     /// The points that snap lined the cursor up with, and where it went (#7828).
@@ -818,6 +821,9 @@ pub(crate) fn clear_snap() {
     CLOUD_SNAP.with(|c| c.set(None));
 }
 
+/// The snap badge of a point-cloud sample (#14352); painted as `sketch.cloud_snap_badge`.
+pub(crate) const CLOUD_SNAP_BADGE: &str = "Scan";
+
 /// The point-cloud sample the last drawing snap took (#14352), if it took one.
 pub(crate) fn cloud_snap() -> Option<solidcraft_engine::point_cloud_pick::SketchProjection> {
     CLOUD_SNAP.with(Cell::get)
@@ -828,6 +834,23 @@ pub(crate) fn cloud_snap() -> Option<solidcraft_engine::point_cloud_pick::Sketch
 /// snapping suppressed) can't leave the ring and offset of a sample it no longer uses.
 pub(crate) fn clear_cloud_snap() {
     CLOUD_SNAP.with(|c| c.set(None));
+}
+
+/// Run a sketch point query that places something other than drawn geometry (pasted geometry, a
+/// dimension's text): the Snap to point-cloud samples preference is for drawing, so a sample
+/// takes no snap and the point stays under the cursor's other snaps (#14352).
+pub(crate) fn without_cloud_snap<R>(f: impl FnOnce() -> R) -> R {
+    let before = NO_CLOUD_SNAP.with(|c| c.replace(true));
+    let out = f();
+    NO_CLOUD_SNAP.with(|c| c.set(before));
+    out
+}
+
+/// Whether the point `p` a drawing tool is about to place is the last snap's point-cloud
+/// projection (#14352): it goes exactly there, so no axis snap moves it off the sample the
+/// view marks.
+pub(crate) fn is_cloud_snap_point(p: Vec2) -> bool {
+    cloud_snap().is_some_and(|c| c.local.dist(p) < 1e-9)
 }
 
 /// Whether `cmd` is an extra sketch constraint-picking tool (`Mode::Entities(_)`).
@@ -944,16 +967,19 @@ pub fn refine_snap(
     // midpoints come first. The pick already leaves out hidden, filtered and clipped samples and
     // those out of reach on screen. No snap argument: the point keeps plain coordinates and is
     // never tied to the cloud, so moving, reloading or deleting the cloud leaves it in place.
+    // The snap is for drawing: the Dimension tool and paste don't take it.
     if locked.is_none()
         && !mid_only
         && app.preferences.sketch_snap_to_point_clouds
+        && !NO_CLOUD_SNAP.with(Cell::get)
+        && !app.tool.as_ref().is_some_and(|t| t.kind == Kind::Dimension)
         && let Some(projection) = hits.iter().find_map(|h| match h {
             Hit::PointCloudPoint { point, .. } => solidcraft_engine::point_cloud_pick::project_onto_sketch(*point, plane),
             _ => None,
         })
     {
         CLOUD_SNAP.with(|c| c.set(Some(projection)));
-        locked = Some((projection.local, "Scan", None, vec![SnapTarget::Point(projection.local)], None));
+        locked = Some((projection.local, CLOUD_SNAP_BADGE, None, vec![SnapTarget::Point(projection.local)], None));
     }
     // The two most recent midpoints or centres: snap where their axes meet. Off unless Sketch
     // preferences ask for it. One reference stays a visual guide. Shift skips this. With
@@ -3435,11 +3461,18 @@ fn paint_badge_row(
     let glyph = glyph_px(app.preferences.constraint_glyph_scale);
     let scale = glyph / GLYPH;
     let gap = (3.0 * scale).round();
-    let badges: Vec<(&'static str, Option<&'static str>, f32)> = items
+    let font = egui::FontId::proportional(tk.font_micro * scale);
+    let badges: Vec<(String, Option<&'static str>, f32)> = items
         .iter()
         .map(|&(label, icon)| {
-            let w = if icon.is_some() { glyph } else { (24.0 * scale).max(glyph) };
-            (label, icon, w)
+            if icon.is_some() {
+                return (String::new(), icon, glyph);
+            }
+            // A word on a badge is said in the app's language; a symbol ("+") is not a word.
+            let text = if label == CLOUD_SNAP_BADGE { tr!(app, "sketch.cloud_snap_badge").to_string() } else { label.to_string() };
+            let text_w = painter.layout_no_wrap(text.clone(), font.clone(), tk.accent).size().x + 6.0 * scale;
+            let w = (24.0 * scale).max(glyph).max(text_w);
+            (text, icon, w)
         })
         .collect();
     let total_w: f32 = badges.iter().map(|(_, _, w)| *w).sum::<f32>() + gap * badges.len().saturating_sub(1) as f32;
@@ -3454,7 +3487,7 @@ fn paint_badge_row(
         match icon {
             Some(icon) => crate::icons::paint_accented(painter, badge.shrink(2.0 * scale), icon, None, 1.0),
             None => {
-                painter.text(badge.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(tk.font_micro * scale), tk.accent);
+                painter.text(badge.center(), egui::Align2::CENTER_CENTER, label, font.clone(), tk.accent);
             }
         }
         x += w + gap;
@@ -3510,7 +3543,7 @@ fn snap_hint(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         painter.add(egui::Shape::dashed_line(&[from, sp], Stroke::new(1.0, tk.rubber_band), 5.0, 4.0));
     }
     crate::scenario::publish_count("sketch_align_guides", guides.len() as f64);
-    if let Some(cloud) = cloud_snap().filter(|c| snap.labels.contains(&"Scan") && c.local.dist(snap.at) < 1e-9) {
+    if let Some(cloud) = cloud_snap().filter(|c| snap.labels.contains(&CLOUD_SNAP_BADGE) && c.local.dist(snap.at) < 1e-9) {
         paint_cloud_snap(app, painter, proj, sp, &cloud);
     }
     paint_snap_badges(app, painter, proj.rect, sp, &snap.labels, true);
@@ -3532,8 +3565,11 @@ fn paint_cloud_snap(
     // The sample: a ring, so it reads apart from the filled point the sketch will get.
     painter.circle_stroke(sample, 5.0, Stroke::new(2.0, view.sketch_projected));
     // Where the sample lies on the plane's normal through the point, the line has no length and
-    // draws nothing.
-    painter.add(egui::Shape::dashed_line(&[sample, at], Stroke::new(1.0, view.sketch_projected), 4.0, 3.0));
+    // draws nothing. Only the part inside the view is dashed: in a grazing view the projection
+    // can lie far off screen, and every dash is a shape.
+    if let Some((from, to)) = clip_segment(sample, at, proj.rect) {
+        painter.add(egui::Shape::dashed_line(&[from, to], Stroke::new(1.0, view.sketch_projected), 4.0, 3.0));
+    }
     crate::tools::highlight_point(painter, at);
     let label = cloud_snap_label(app, cloud.off_plane);
     let font = egui::FontId::proportional(tk.font_micro);
@@ -3545,6 +3581,30 @@ fn paint_cloud_snap(
     painter.galley(rect.min, galley, tk.text);
     crate::scenario::publish_rect("viewport:cloud_snap_offset", rect);
     crate::scenario::publish_count("sketch_cloud_snap_off_plane_mm", cloud.off_plane);
+}
+
+/// The part of the segment `a`–`b` inside `rect` (Liang–Barsky), or None when none of it is.
+pub(crate) fn clip_segment(a: egui::Pos2, b: egui::Pos2, rect: egui::Rect) -> Option<(egui::Pos2, egui::Pos2)> {
+    if !(a.x.is_finite() && a.y.is_finite() && b.x.is_finite() && b.y.is_finite()) {
+        return None;
+    }
+    let d = b - a;
+    let (mut t0, mut t1) = (0.0_f32, 1.0_f32);
+    for (p, q) in [(-d.x, a.x - rect.min.x), (d.x, rect.max.x - a.x), (-d.y, a.y - rect.min.y), (d.y, rect.max.y - a.y)] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let t = q / p;
+            if p < 0.0 {
+                t0 = t0.max(t);
+            } else {
+                t1 = t1.min(t);
+            }
+        }
+    }
+    (t0 <= t1).then(|| (a + d * t0, a + d * t1))
 }
 
 /// How far the snapped sample lies off the sketch plane, as the view says it. It is a reading, so

@@ -181,13 +181,16 @@ on the plane.
 
 - **What can snap.** Only samples the view shows: a hidden cloud, a sample a filter hides and a
   sample a section cuts away take no snap. A sample behind a body is hidden by it. A sample takes
-  the snap within a few pixels of the cursor, as a point cloud is picked. Of several samples, those
-  on the front surface count, a back wall behind them does not; of those, the nearest to the
-  cursor wins, then the nearest to the eye, then the lower point index. The same view and cursor
-  give the same sample every time.
+  the snap within a few pixels of the cursor, as a point cloud is picked. Of several samples in one
+  cloud, those on the front surface count, a back wall behind them does not; of those, the nearest
+  to the cursor wins, then the nearest to the eye, then the lower point index. Between two clouds,
+  the sample nearer the cursor on screen wins, as when the cursor hovers a cloud. The same view and
+  cursor give the same sample every time.
 - **What comes first.** The sketch's own points, the model's vertices and the sketch's curve
   crossings and line midpoints win over a sample, so a traced outline still closes on its own
-  points.
+  points. A line end on a sample stays there: the Line tool's horizontal and vertical snap does not
+  move it off the sample. A typed length or angle still wins.
+- **Only while drawing.** Placing a dimension's text and pasting at the cursor take no sample.
 - **No link to the cloud.** The point keeps plain sketch coordinates, as a point typed in would.
   Nothing records which sample it came from. Moving the cloud, changing its units or up axis,
   reloading it or deleting it leaves the sketch as it is. Undo, redo, saving and opening keep the

@@ -283,3 +283,53 @@ fn a_line_midpoint_wins_over_a_sample() {
     assert!(p.dist(Vec2::new(under.x, under.y + 0.01)) < 1e-6, "{p:?}");
     assert_eq!(crate::sketch_tools::cloud_snap(), None, "the sample took no snap");
 }
+
+/// A line end on a sample goes to the sample's projection: the Line tool's axis snap doesn't move
+/// it off the sample the view marks (#14352). The line runs just off horizontal, so the axis snap
+/// would otherwise put the end level with its start.
+#[test]
+fn a_line_end_on_a_sample_is_not_moved_by_the_axis_snap() {
+    let (h, proj, at) = fixture(true, true);
+    let mut line = crate::tools::Tool::for_command("sketch.line").unwrap();
+    line.pts = vec![(Vec2::new(PROJECTED[0] - 10.0, PROJECTED[1] + 0.2), None)];
+    let hover = crate::viewport::sketch_point_at(&h.app, &proj, at).unwrap();
+    assert!(near(hover.0, PROJECTED), "{hover:?}");
+    let placed = crate::sketch_dims::placed(&h.app, &line, &hover);
+    assert!(near(placed.0, PROJECTED), "the end stays on the sample: {placed:?}");
+    // Without the sample, the same point is pulled level with the start: the case is real.
+    crate::sketch_tools::clear_cloud_snap();
+    let level = crate::sketch_dims::placed(&h.app, &line, &hover);
+    assert!((level.0.y - (PROJECTED[1] + 0.2)).abs() < 1e-9, "{level:?}");
+}
+
+/// Placing a dimension's text or pasted geometry takes no sample: the preference is for drawing
+/// (#14352). The Dimension tool's hover takes none either.
+#[test]
+fn a_sample_takes_no_snap_outside_drawing() {
+    let (mut h, proj, at) = fixture(true, true);
+    let (p, _) = crate::sketch_tools::without_cloud_snap(|| crate::viewport::sketch_point_at(&h.app, &proj, at)).unwrap();
+    assert!(!near(p, PROJECTED), "{p:?}");
+    assert_eq!(crate::sketch_tools::cloud_snap(), None);
+    // Drawing again afterwards still takes it.
+    assert!(near(crate::viewport::sketch_point_at(&h.app, &proj, at).unwrap().0, PROJECTED));
+    h.app.tool = crate::tools::Tool::for_command("sketch.dimension");
+    assert!(h.app.tool.is_some());
+    let (p, _) = crate::viewport::sketch_point_at(&h.app, &proj, at).unwrap();
+    assert!(!near(p, PROJECTED), "{p:?}");
+    assert_eq!(crate::sketch_tools::cloud_snap(), None);
+}
+
+/// The dashed line from a sample to its projection is cut to the view, so a projection far off
+/// screen in a grazing view doesn't make millions of dashes (#14352).
+#[test]
+fn the_guide_to_a_projection_off_screen_is_cut_to_the_view() {
+    use crate::sketch_tools::clip_segment;
+    let view = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+    let (a, b) = clip_segment(egui::pos2(400.0, 300.0), egui::pos2(400.0, 3.0e7), view).unwrap();
+    assert_eq!(a, egui::pos2(400.0, 300.0));
+    assert!((b.y - 600.0).abs() < 1e-3 && (b.x - 400.0).abs() < 1e-3, "{b:?}");
+    // Inside the view the segment is kept as it is; wholly outside, nothing is drawn.
+    assert_eq!(clip_segment(egui::pos2(10.0, 10.0), egui::pos2(20.0, 30.0), view), Some((egui::pos2(10.0, 10.0), egui::pos2(20.0, 30.0))));
+    assert_eq!(clip_segment(egui::pos2(-10.0, -10.0), egui::pos2(-20.0, 900.0), view), None);
+    assert_eq!(clip_segment(egui::pos2(f32::NAN, 0.0), egui::pos2(1.0, 1.0), view), None);
+}
