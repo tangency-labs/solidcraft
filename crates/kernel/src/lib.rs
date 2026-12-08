@@ -58,6 +58,10 @@ pub use stub::import::{
 /// The stub build's analytic surfaces of a record's faces, as `solidcraft_kernel::offset`.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::offset;
+/// The stub build's modelling operations and reads the solidcore build names at the root, each
+/// refused or unanswered.
+#[cfg(not(feature = "solidcore"))]
+pub use stub::ops::*;
 /// The stub build's sweep path searches, under the names the solidcore build re-exports from its
 /// adapter, each unanswered.
 #[cfg(not(feature = "solidcore"))]
@@ -166,12 +170,10 @@ pub mod projection;
 pub mod query;
 pub mod record_eval;
 pub use record_eval::{RecordCurve, RecordEvaluator, RecordSurface, record_eval};
-#[cfg(feature = "solidcore")]
 mod report;
 pub mod result_versions;
 pub mod rigor;
 pub mod runtime;
-#[cfg(feature = "solidcore")]
 pub use report::{KernelRoute, active_backend, kernel_route, persistent_cache_backend, route_spelling, route_spelling_words};
 pub mod sections;
 #[cfg(feature = "solidcore")]
