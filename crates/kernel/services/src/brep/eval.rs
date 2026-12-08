@@ -617,4 +617,11 @@ impl solidcraft_kernel_api::eval::SurfaceEval for SurfaceEval {
     fn partials(&self, u: f64, v: f64) -> Option<solidcraft_kernel_api::eval::Partials> {
         SurfaceEval::partials(self, u, v)
     }
+    fn domain(&self) -> solidcraft_kernel_api::eval::ParamDomain {
+        let Domain { range, period } = SurfaceEval::domain(self);
+        solidcraft_kernel_api::eval::ParamDomain { range, period }
+    }
+    fn project(&self, p: Vec3, near: Option<[f64; 2]>, accept: f64) -> Option<[f64; 2]> {
+        SurfaceEval::project(self, p, near, accept)
+    }
 }

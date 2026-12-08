@@ -13,11 +13,11 @@
 pub mod numbered;
 mod plane;
 mod profile;
-pub mod rigid;
 
 /// The unit vector is the neutral placement maths' (`cad-geom`), so a kernel's interface names
 /// the same type.
 pub use cad_geom::UnitVec3;
+pub use cad_geom::rigid::{Rigid2, Rigid3};
 /// The boxes and chains are `cad-geom`'s too, named here until this crate's callers name them
 /// there.
 pub use cad_geom::ring::*;
@@ -37,7 +37,6 @@ pub use profile::bezier;
 pub use profile::binom;
 pub use profile::coordinates;
 pub use profile::regions_apart;
-pub use rigid::{Rigid2, Rigid3};
 
 /// The maths traits, for a glob import.
 pub mod prelude {

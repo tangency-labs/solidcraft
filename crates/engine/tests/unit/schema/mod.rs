@@ -60,6 +60,13 @@ pub(crate) mod compare {
     mod tests;
 }
 #[path = "."]
+pub(crate) mod component {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::component::*;
+    #[path = "component_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod config {
     #[allow(unused_imports)]
     pub use solidcraft_engine::schema::config::*;
@@ -137,6 +144,13 @@ pub(crate) mod drawing_table {
     mod tests;
 }
 #[path = "."]
+pub(crate) mod drawing_view {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::drawing_view::*;
+    #[path = "drawing_view_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod fastener_rationalize {
     #[allow(unused_imports)]
     pub use solidcraft_engine::schema::fastener_rationalize::*;
@@ -172,6 +186,13 @@ pub(crate) mod file_locks {
     mod tests;
 }
 #[path = "."]
+pub(crate) mod frame {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::frame::*;
+    #[path = "frame_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod frame_plate {
     #[allow(unused_imports)]
     pub use solidcraft_engine::schema::frame_plate::*;
@@ -183,6 +204,13 @@ pub(crate) mod hole_callout {
     #[allow(unused_imports)]
     pub use solidcraft_engine::schema::hole_callout::*;
     #[path = "hole_callout_tests.rs"]
+    mod tests;
+}
+#[path = "."]
+pub(crate) mod insert_mesh {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::insert_mesh::*;
+    #[path = "insert_mesh_tests.rs"]
     mod tests;
 }
 #[path = "."]
@@ -333,10 +361,24 @@ pub(crate) mod point_cloud {
     mod tests;
 }
 #[path = "."]
+pub(crate) mod render_bindings {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::render_bindings::*;
+    #[path = "render_bindings_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod render_camera {
     #[allow(unused_imports)]
     pub use solidcraft_engine::schema::render_camera::*;
     #[path = "render_camera_tests.rs"]
+    mod tests;
+}
+#[path = "."]
+pub(crate) mod render_hdr {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::render_hdr::*;
+    #[path = "render_hdr_tests.rs"]
     mod tests;
 }
 #[path = "."]
@@ -351,6 +393,13 @@ pub(crate) mod render_library {
     #[allow(unused_imports)]
     pub use solidcraft_engine::schema::render_library::*;
     #[path = "render_library_tests.rs"]
+    mod tests;
+}
+#[path = "."]
+pub(crate) mod render_presets {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::render_presets::*;
+    #[path = "render_presets_tests.rs"]
     mod tests;
 }
 #[path = "."]
@@ -389,10 +438,31 @@ pub(crate) mod routes {
     mod tests;
 }
 #[path = "."]
+pub(crate) mod save {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::save::*;
+    #[path = "save_tests.rs"]
+    mod tests;
+}
+#[path = "."]
+pub(crate) mod select {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::select::*;
+    #[path = "select_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod selection {
     #[allow(unused_imports)]
     pub use solidcraft_engine::schema::selection::*;
     #[path = "selection_tests.rs"]
+    mod tests;
+}
+#[path = "."]
+pub(crate) mod settings {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::settings::*;
+    #[path = "settings_tests.rs"]
     mod tests;
 }
 #[path = "."]
@@ -596,6 +666,13 @@ pub(crate) mod tab_views {
     #[allow(unused_imports)]
     pub use solidcraft_engine::schema::tab_views::*;
     #[path = "tab_views_tests.rs"]
+    mod tests;
+}
+#[path = "."]
+pub(crate) mod timeline_clipboard {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::timeline_clipboard::*;
+    #[path = "timeline_clipboard_tests.rs"]
     mod tests;
 }
 #[path = "."]

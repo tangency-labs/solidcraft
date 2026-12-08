@@ -1012,6 +1012,47 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
         )
     }
 
+    fn remate_edge(
+        &mut self,
+        kernels: &mut BooleanKernels<'_>,
+        primary: &mut Brep,
+        other: &mut Brep,
+        attributes: &mut AttributeStore,
+        from: (EdgeId, EdgeId),
+        to: (EdgeId, EdgeId),
+    ) -> Result<()> {
+        let pair_of = |(e, oe): (EdgeId, EdgeId)| {
+            (
+                arena_pair::encode(EntityRef::Edge(e), false),
+                arena_pair::encode(EntityRef::Edge(oe), true),
+            )
+        };
+        let (from, to) = (pair_of(from), pair_of(to));
+        Context::with_notification_context(kernels.primary, |k, context| {
+            let mut pair = ArenaPair::new(
+                primary,
+                Some(other),
+                &mut self.curves,
+                &mut self.extra_curves,
+                &mut self.records,
+                attributes,
+                cache_kernels(k, kernels.other.as_deref(), context),
+                context,
+                kernels.other.as_deref_mut().map(|k| &mut k.context),
+                self.keys,
+            );
+            self.merge.intersector.with_intersector(
+                &mut self.intersector,
+                arena_pair::encode,
+                arena_pair::decode,
+                |ti| {
+                    ti.remove_relationship(Some(from.0), Some(from.1))?;
+                    ti.relate(k, &mut pair, Some(to.0), Some(to.1))
+                },
+            )
+        })?
+    }
+
     fn close_intersection_loop(
         &mut self,
         kernels: &mut BooleanKernels<'_>,
@@ -2626,6 +2667,102 @@ mod tests {
         data.curve = Some(crate::curve::line::Line::from_points(Vec3::ZERO, Vec3::X, 3).into());
         data.interval = crate::geom::extent1d::Extent1d::from_raw(0.0, 1.0);
         e
+    }
+
+    #[test]
+    fn boolean_solve_reads_the_kept_tree_and_discards_an_interrupted_build() {
+        use crate::boolean::topology_intersector::p1::solve_with_face_caches;
+        use crate::kernel::CancelToken;
+        use crate::query::face::p2::face_surface_cache;
+
+        let mut k = Kernel::default();
+        let mut brep =
+            crate::primitive::api_primitives::create_cylinder(&mut k, Vec3::ZERO, 3.0, 10.0)
+                .unwrap();
+        k.context.set_doing_boolean(true);
+        let face = brep
+            .faces()
+            .ids()
+            .find(|&face| {
+                !matches!(
+                    brep.face(face).unwrap().surface.as_ref().unwrap().kind(),
+                    crate::surface::surface::p2::SurfaceKind::Plane(_)
+                )
+            })
+            .unwrap();
+        let face_handle = arena_pair::encode(EntityRef::Face(face), false);
+        let solve = |k: &mut Kernel, brep: &mut Brep| {
+            Context::with_notification_context(k, |k, context| {
+                let mut curves = Vec::new();
+                let mut extra = Vec::new();
+                let mut records = crate::topology::topology::NotifyRecords::new();
+                let mut attrs = AttributeStore::new();
+                let settings = cache_kernels(k, None, context);
+                let mut pair = ArenaPair::new(
+                    brep,
+                    None,
+                    &mut curves,
+                    &mut extra,
+                    &mut records,
+                    &mut attrs,
+                    settings,
+                    context,
+                    None,
+                    NotificationKeys::Namespace(4),
+                );
+                solve_with_face_caches(k, &mut pair, |objects| {
+                    let handle = objects.face_surface(face_handle)?;
+                    let surface = objects.surface(handle)?;
+                    objects
+                        .surface_solve_context()
+                        .unwrap()
+                        .build_surface_cache(k, surface, Some(handle))
+                })
+            })
+            .unwrap()
+        };
+
+        assert!(solve(&mut k, &mut brep).unwrap().have_t_surface_cache);
+        let mut kept = face_surface_cache(&k, &mut brep, face).unwrap();
+        assert!(kept.cache.base().have_t_surface_cache);
+        kept.cache.base_mut().process_boundary_curves = true;
+        kept.release();
+        assert!(solve(&mut k, &mut brep).unwrap().process_boundary_curves);
+
+        let has_cache = |b: &Brep| {
+            b.face(face)
+                .unwrap()
+                .surface
+                .as_ref()
+                .unwrap()
+                .has_trim_cache()
+        };
+        brep.face(face)
+            .unwrap()
+            .surface
+            .as_ref()
+            .unwrap()
+            .delete_trim_cache();
+        let unbuilt = face_surface_cache(&k, &mut brep, face).unwrap();
+        assert!(unbuilt.cache.base().tree().is_none());
+        unbuilt.release();
+        assert!(has_cache(&brep));
+        k.set_cancel_token(CancelToken::after_polls(1));
+        assert!(matches!(
+            solve(&mut k, &mut brep),
+            Err(SolidError::Cancelled { .. })
+        ));
+        k.clear_cancel_token();
+        // The interrupted build published nothing: the kept cache is still without tree.
+        assert!(has_cache(&brep));
+        let unbuilt = face_surface_cache(&k, &mut brep, face).unwrap();
+        assert!(unbuilt.cache.base().tree().is_none());
+        unbuilt.release();
+        assert!(solve(&mut k, &mut brep).unwrap().have_t_surface_cache);
+        // The next solve's build became the kept tree.
+        let kept = face_surface_cache(&k, &mut brep, face).unwrap();
+        assert!(kept.cache.base().have_t_surface_cache);
+        kept.release();
     }
 
     #[test]

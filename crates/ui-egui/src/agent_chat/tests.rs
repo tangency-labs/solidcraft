@@ -11339,3 +11339,94 @@ fn linked_assembly_hierarchy_reservation_protects_open_linked_tabs() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn background_tab_releases_kernel_forms_only_after_assistant_turn_and_jobs_finish() {
+    // 1. Per-tab session: switching away during an active turn keeps forms; `poll` releases them
+    //    when the background turn ends.
+    let (mut app, script, ctx) = app_with_script();
+    app.preferences.agent_shared_session = false;
+    app.home.open = false;
+    app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+    assert!(app.session.model.state().bodies[0].body.holds_kernel_form());
+
+    send(&mut app, &ctx, "keep working".into());
+    crate::documents::open_tab(&mut app, solidcraft_engine::Session::default()).unwrap();
+    app.run("solid.box", boxed(20.0)["params"].clone()).unwrap();
+    assert!(app.docs.slot(0).unwrap().session.model.state().bodies[0].body.holds_kernel_form(), "active background turn prevents release on switch");
+    assert!(app.session.model.state().bodies[0].body.holds_kernel_form());
+
+    ended(&script, "");
+    poll(&mut app, &ctx);
+    assert!(
+        app.docs.slot(0).unwrap().session.model.state().bodies.iter().all(|b| !b.body.holds_kernel_form()),
+        "background tab forms are released once per-tab turn ends"
+    );
+    assert!(app.session.model.state().bodies[0].body.holds_kernel_form(), "active tab forms must stay intact");
+
+    // 2. Shared session: switching away while a turn targets tab 0 keeps tab 0's forms until
+    //    `poll` receives `TurnEnded`.
+    let (mut app, script, ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    app.home.open = false;
+    app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+    send(&mut app, &ctx, "shared turn".into());
+    crate::documents::open_tab(&mut app, solidcraft_engine::Session::default()).unwrap();
+    app.run("solid.box", boxed(20.0)["params"].clone()).unwrap();
+    assert!(app.docs.slot(0).unwrap().session.model.state().bodies[0].body.holds_kernel_form(), "busy shared turn keeps forms on switch");
+
+    ended(&script, "");
+    poll(&mut app, &ctx);
+    assert!(
+        app.docs.slot(0).unwrap().session.model.state().bodies.iter().all(|b| !b.body.holds_kernel_form()),
+        "background tab forms are released once shared turn ends"
+    );
+    assert!(app.session.model.state().bodies[0].body.holds_kernel_form(), "active tab forms must stay intact");
+
+    // 3. Background job outliving the turn: forms stay held until BOTH the turn and the job finish.
+    let (mut app, script, ctx) = app_with_script();
+    let (tx, rx) = channel();
+    app.agent_chat.tools_rx = Some(rx);
+    app.preferences.agent_shared_session = false;
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.apply_off_thread = Some(std::time::Duration::ZERO);
+    app.preferences.agent_off_thread = true;
+    app.home.open = false;
+    app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+
+    send(&mut app, &ctx, "add second box".into());
+    crate::documents::open_tab(&mut app, solidcraft_engine::Session::default()).unwrap();
+    app.run("solid.box", boxed(40.0)["params"].clone()).unwrap();
+
+    let reply = ask(&tx, "engine.execute", boxed(20.0));
+    frame(&mut app);
+    assert!(app.docs.slot(0).unwrap().jobs.chat_jobs.job.is_some(), "off-thread job should be queued in background slot");
+
+    // End the turn while the background job is still in flight.
+    ended(&script, "");
+    poll(&mut app, &ctx);
+    assert!(!app.docs.slot(0).unwrap().agent_chat.has_active_turn());
+    assert!(app.docs.slot(0).unwrap().jobs.chat_jobs.job.is_some());
+    assert!(
+        app.docs.slot(0).unwrap().session.model.state().bodies[0].body.holds_kernel_form(),
+        "forms must not release while background job is still active"
+    );
+
+    // Finish the background job via `poll_control_jobs`; now tab 0 is idle and releases forms.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let done = loop {
+        if let Ok(v) = reply.try_recv() {
+            break v;
+        }
+        app.poll_control_jobs(&ctx);
+        assert!(std::time::Instant::now() < deadline, "background job did not finish");
+        std::thread::yield_now();
+    };
+    assert_eq!(done["ok"], false, "ending the turn cancels its in-flight chat job: {done}");
+    assert!(app.docs.slot(0).unwrap().jobs.is_idle());
+    assert!(
+        app.docs.slot(0).unwrap().session.model.state().bodies.iter().all(|b| !b.body.holds_kernel_form()),
+        "background tab forms are released once the last background job completes"
+    );
+    assert!(app.session.model.state().bodies[0].body.holds_kernel_form(), "active tab forms must never be released");
+}

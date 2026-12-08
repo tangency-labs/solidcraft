@@ -69,7 +69,13 @@ in this order:
 1. `SOLIDCRAFT_CLI`, when it is set;
 2. the `solidcraft-cli` it downloaded earlier for its own version;
 3. a `solidcraft-cli` on `PATH` (an installed SolidCraft), when it is the same minor version or newer;
-4. otherwise it downloads its own version's `solidcraft-cli` once: this platform's CLI archive from
+4. the installed app's `solidcraft-cli`, the launcher that runs the app itself as the CLI
+   (`SolidCraft --cli`), when it is the same minor version or newer: in `/Applications` or
+   `~/Applications` on macOS; `/usr/bin`, `/usr/local/bin`, `/snap/bin/solidcraft.cli`,
+   `~/.local/bin` (the AppImage's wrapper) or `~/.nix-profile/bin` on Linux and FreeBSD;
+   `Program Files\SolidCraft` or `%LocalAppData%\Programs\SolidCraft` on Windows. An installed app
+   needs no second copy;
+5. otherwise it downloads its own version's `solidcraft-cli` once: this platform's CLI archive from
    the GitHub release `v<version>` (about 100 MB), checked
    against that release's `SHA256SUMS.txt` before anything runs (a mismatch is refused and
    deleted). It prints one line to stderr while it does, and keeps the binary in the user cache:

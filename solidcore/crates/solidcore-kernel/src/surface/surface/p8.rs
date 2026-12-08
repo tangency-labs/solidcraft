@@ -437,8 +437,16 @@ struct BoundaryMemoEntry {
 /// too. Lent by reference: the check only reads the curves. One entry per live surface,
 /// freed with it; no `unsafe`, and the surface stays `Send`. The entry is boxed so the
 /// memo adds only a small cell, not the whole entry, to every `Surface` value.
+///
+/// Its second cell keeps the digest of the surface's exact net
+/// ([`Surface::exact_net_digest`]) under the same rules: filled once, empty in a copy,
+/// replaced by an edit. (It lives here, not in a field of its own, so the surface's `Debug`
+/// text, which some goldens hash, stays as it was.)
 #[derive(Default)]
-pub(crate) struct BoundaryMemo(OnceLock<Box<BoundaryMemoEntry>>);
+pub(crate) struct BoundaryMemo(
+    OnceLock<Box<BoundaryMemoEntry>>,
+    pub(super) OnceLock<crate::geom::content::ContentId>,
+);
 
 impl core::fmt::Debug for BoundaryMemo {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -450,7 +458,7 @@ impl core::fmt::Debug for BoundaryMemo {
 impl BoundaryMemo {
     /// An empty memo.
     pub(crate) const fn new() -> Self {
-        Self(OnceLock::new())
+        Self(OnceLock::new(), OnceLock::new())
     }
 }
 

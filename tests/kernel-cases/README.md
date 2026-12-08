@@ -253,6 +253,18 @@ stands for a line a later push adds. A line counts only for the change that adds
 once merged, the base has the slowdown too and the line stays as its record. A line for a case
 the change does not make slower or worse fails, as does one naming no case.
 
+**Result numbers.** A saved design keeps each feature's result, tagged with the number of every
+kernel family the feature called (make, boolean, blend, offset, split, exchange:
+`RESULT_VERSIONS` in `crates/kernel/src/result_versions.rs`). Another build opens it with those
+results up to the first feature whose fingerprint (its inputs) or tag numbers differ, and evaluates
+the rest. So the gate also compares each case's features (`features` in `results.json`: name,
+fingerprint, tag and a digest of the bodies after the feature, read from what the commands already
+computed) with main's: up to the first feature whose fingerprint or numbers differ, a feature whose
+bodies changed fails, and no acceptance covers it. The message names the families the feature
+called: raise the one whose operations now give another result. If the feature's own code changed
+and not the kernel's, change its fingerprint in `fingerprint()` (`crates/doc/src/eval.rs`) instead.
+A main run from before the check recorded no features, so it checks nothing then.
+
 **Before pushing** a change that can affect geometry or speed, run the same comparison:
 
 ```sh
