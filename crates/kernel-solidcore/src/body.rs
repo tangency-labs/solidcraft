@@ -3128,7 +3128,8 @@ impl Body {
     /// hold, and the cache's budget binds near where its memory does (#19629). A lazily moved
     /// copy is counted by its source record, which it will match once made, and is not made for
     /// this. A body another kernel holds is counted by the topology its kernel gives
-    /// ([`Body::topology`]) alone, with no record made for it.
+    /// ([`Body::topology`]) and the bytes its kernel keeps for its geometry
+    /// ([`solidcraft_kernel_api::HeldBody::geometry_bytes`]), with no record made for it.
     pub fn retained_bytes(&self) -> usize {
         use crate::topology::BodyTopology;
         if let Some(m) = &self.mesh {
@@ -3143,7 +3144,7 @@ impl Body {
         let by_topology = topology.face_count().saturating_mul(2048).saturating_add(topology.loop_places().saturating_mul(512 + 96));
         match topology {
             BodyTopology::Record(record) => by_topology.saturating_add(record.heap_bytes()).saturating_add(std::mem::size_of::<Brep>()),
-            BodyTopology::Held(_) => by_topology,
+            BodyTopology::Held(_) => by_topology.saturating_add(self.held_body().and_then(|h| h.geometry_bytes()).unwrap_or(0)),
         }
     }
 
@@ -3563,6 +3564,28 @@ impl Body {
     /// that read only the points (picking an edge, its ends), which run on every pick.
     pub fn edge_polylines(&self, tol: f64) -> Result<Vec<Vec<Vec3>>> {
         self.each_edge(tol, |_, _, points| points)
+    }
+
+    /// Each edge's two ends, in record order: the first and last points of its
+    /// [`Body::edge_polylines`] polyline, the curve at the ends of its interval, without sampling
+    /// the curve between them. `tol` is the polylines' chord, which only a mesh body's edges read;
+    /// a mesh edge without points is left out.
+    pub fn edge_ends(&self, tol: f64) -> Result<Vec<[Vec3; 2]>> {
+        if self.mesh.is_some() {
+            let ends = self.each_edge(tol, |_, _, points| Some([*points.first()?, *points.last()?]))?;
+            return Ok(ends.into_iter().flatten().collect());
+        }
+        if let RecordCell::Held(cell) = &self.record
+            && let Some(topology) = cell.topology()
+        {
+            return (0..topology.edges.len())
+                .map(|index| {
+                    let exact = self.edge_exact(index).ok_or_else(|| KernelError::Invalid(format!("edge {index} has no curve")))?;
+                    edge_end_points(&edge_of_exact(exact))
+                })
+                .collect();
+        }
+        self.record().edges.iter().map(edge_end_points).collect()
     }
 
     /// `make(index, edge, polyline)` for each edge in record order; `edge` is the B-rep edge the
@@ -5136,6 +5159,14 @@ fn crossed_segment_budget(edges: usize) -> usize {
         return least.max(per_edge.saturating_mul(edges));
     }
     100_000usize.max(64usize.saturating_mul(edges))
+}
+
+/// The first and last points [`edge_points`] gives `e`: its curve at the ends of its interval.
+fn edge_end_points(e: &brep::Edge) -> Result<[Vec3; 2]> {
+    let curve = solidcraft_kernel_services::brep::eval::CurveEval::new(e.parameters()).map_err(|err| KernelError::Invalid(err.to_string()))?;
+    let at = |t: f64| curve.point(t).ok_or_else(|| KernelError::Invalid(format!("edge curve has no point at {t}")));
+    let [t0, t1] = e.interval;
+    Ok([at(t0)?, at(t1)?])
 }
 
 /// Points of an edge's curve over its interval, within `chord` of it: lines by their ends, the

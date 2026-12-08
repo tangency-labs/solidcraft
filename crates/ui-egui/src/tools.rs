@@ -1427,12 +1427,17 @@ fn project_pick(app: &mut SolveApp, hits: &[Hit]) -> Option<(String, bool)> {
         Hit::SketchPoint { sketch, id, .. } if *sketch != active => Some((json!({"sketch": sketch, "point": id}), "vertex")),
         _ => None,
     })?;
+    // A curve or point of another sketch that this sketch already holds a projection of is
+    // picked as that projection (#28355): its copy may be hidden, so the click reaches the
+    // source, and projecting it again is refused.
+    if let Some(held) = held_projection(app, active, &r) {
+        return Some(held);
+    }
     let v = match app.run("sketch.project", json!({"refs": [r]})) {
         Ok(v) => v,
         Err(error) => {
-            // A pick may refuse, but it must not silently do nothing: the reference is
-            // already projected, or its source cannot be projected. The dialog paths say
-            // why too (`already_linked`).
+            // A pick may refuse, but it must not silently do nothing: its source cannot be
+            // projected. The dialog paths say why too (`already_linked`).
             app.set_status(error, true);
             return None;
         }
@@ -1446,6 +1451,28 @@ fn project_pick(app: &mut SolveApp, hits: &[Hit]) -> Option<(String, bool)> {
         app.set_status(solidcraft_ui_text::tr_by_id(&format!("sketch.projected_{what}")), false);
     }
     picked
+}
+
+/// The projection sketch `active` holds of another sketch's curve or point, named by `r` as
+/// `sketch.project` takes it (`{sketch, curve}` or `{sketch, point}`): the projected curve
+/// (`true`), or the projected point (`false`) where there is no curve (a point, or a curve
+/// seen end-on). `None` for a model reference and for one not projected yet.
+fn held_projection(app: &SolveApp, active: u64, r: &Value) -> Option<(String, bool)> {
+    use solidcraft_engine::sketch::{LinkKind, LinkSource};
+    let source = r.get("sketch")?.as_u64()?;
+    let (curve, point) = (r.get("curve").and_then(Value::as_str), r.get("point").and_then(Value::as_str));
+    let sk = app.session.doc.sketch(active).ok()?;
+    let link = sk.links.iter().find(|l| {
+        l.kind == LinkKind::Project
+            && match &l.source {
+                LinkSource::SketchCurve { sketch, curve: id } => *sketch == source && curve == Some(id.as_str()),
+                LinkSource::SketchPoint { sketch, point: id } => *sketch == source && point == Some(id.as_str()),
+                _ => false,
+            }
+    })?;
+    let projected_curve = sk.link_curves(&link.id).first().and_then(|i| sk.curves.get(*i)).map(|c| (c.id.clone(), true));
+    let projected_point = || sk.link_points(&link.id).first().and_then(|i| sk.points.get(*i)).map(|p| (p.id.clone(), false));
+    projected_curve.filter(|_| curve.is_some()).or_else(projected_point)
 }
 
 fn run_pick(app: &mut SolveApp, t: &Tool) -> bool {
