@@ -258,6 +258,7 @@ fn connect(app: &mut SolveApp, ctx: &egui::Context) {
                     );
                 }
                 if let Some(cli) = &view.cli {
+                    ui.add_space(solidcraft_theme::Tokens::get().space_8);
                     ui_kit::text(ui, tr!("help.connect_other"), ui_kit::Text::Heading("connect_other"));
                     ui_kit::text(ui, tr!("help.connect_other_note"), ui_kit::Text::Note("connect_other_note"));
                     let snippet = solidcraft_engine::agent_setup::snippet(cli);
