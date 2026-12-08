@@ -12,7 +12,7 @@
 
 use super::*;
 use crate::routes::{CableRoute, RouteAnchor};
-use solidcraft_feature_route::shape::{ArcPiece, Hold, ShapeAnchor, ShapeError, ShapeOptions, shape};
+use solidcraft_feature_route::shape::{Hold, ShapeAnchor, ShapeError, ShapeOptions, shape};
 use solidcraft_feature_route::{LaidError, RoundedOutcome, Unrounded, laid_arcs};
 
 /// How far the cable turns between two points the swept arcs pass through, radians. Exact arcs
@@ -37,17 +37,10 @@ pub(super) fn tool(doc: &Document, f: &Feature, route: u64) -> Result<Traced> {
         .ok_or_else(|| invalid(format!("cable route `{}` needs the cable's outside diameter for its body", route.name)))?;
     let placed = route.anchors.iter().enumerate().map(|(i, a)| placed_anchor(doc, route, i, a)).collect::<Result<Vec<_>>>()?;
     let region = Region2 { outer: Loop2::circle(Vec2::ZERO, radius), holes: Vec::new() };
-    let pieces = match &route.lengths {
+    let segs: Vec<kernel::PathSeg> = match &route.lengths {
         Some(lengths) => solved(route, &placed, lengths)?,
         None => laid(route, &placed)?,
     };
-    let segs: Vec<kernel::PathSeg> = pieces
-        .into_iter()
-        .map(|piece| match piece {
-            ArcPiece::Line { a, b } => kernel::PathSeg::Line { a, b },
-            ArcPiece::Arc { a, center, axis, angle } => kernel::PathSeg::Arc { a, center, axis, angle },
-        })
-        .collect();
     let first = segs.first().ok_or_else(|| invalid("the cable has no length"))?;
     let (t, _) = first.tangents().ok_or_else(|| invalid("the cable's first anchors are at one point"))?;
     let plane = Plane::from_normal(first.start(), t).ok_or_else(|| invalid("the cable's section plane"))?;
@@ -85,7 +78,7 @@ fn anchor_frame(doc: &Document, a: &RouteAnchor) -> Option<Mat> {
 
 /// The least-bending cable of `lengths` through the placed anchors, as tangent arcs through its
 /// solved centreline: each anchor and evenly spaced points of each span between.
-fn solved(route: &CableRoute, placed: &[(Vec3, Option<Vec3>)], lengths: &[f64]) -> Result<Vec<ArcPiece>> {
+fn solved(route: &CableRoute, placed: &[(Vec3, Option<Vec3>)], lengths: &[f64]) -> Result<Vec<kernel::PathSeg>> {
     let anchors: Vec<ShapeAnchor> = route
         .anchors
         .iter()
@@ -117,7 +110,7 @@ fn solved(route: &CableRoute, placed: &[(Vec3, Option<Vec3>)], lengths: &[f64]) 
 /// The cable along its placed anchors: straight between them, round at each corner it rounds.
 /// A corner it turns without rounding, or rounds more widely than its spans hold, is the
 /// feature's error, naming the anchor: a tube swept through either would not keep the route.
-fn laid(route: &CableRoute, placed: &[(Vec3, Option<Vec3>)]) -> Result<Vec<ArcPiece>> {
+fn laid(route: &CableRoute, placed: &[(Vec3, Option<Vec3>)]) -> Result<Vec<kernel::PathSeg>> {
     let pose: Vec<Vec3> = placed.iter().map(|&(p, _)| p).collect();
     let corners: Vec<(usize, f64)> = route.anchors.iter().enumerate().filter_map(|(i, a)| a.round.then_some((i, a.radius?))).collect();
     let name = &route.name;

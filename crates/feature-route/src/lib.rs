@@ -5,6 +5,7 @@ pub mod shape;
 
 use std::f64::consts::PI;
 
+use cad_geom::vector::{EFF_ZERO_SQ, angle_between};
 use cad_values::Vec3;
 use solidcraft_math::Vec3Geom;
 
@@ -369,7 +370,7 @@ pub enum LaidError {
 /// and its bend radius), as [`centreline`] draws it. Anchors the route passes straight through,
 /// or that sit on their neighbour, join one line. A corner it turns without rounding, or arcs
 /// that do not fit, are refused ([`LaidError`]).
-pub fn laid_arcs(pose: &[Vec3], corners: &[(usize, f64)]) -> Result<Vec<shape::ArcPiece>, LaidError> {
+pub fn laid_arcs(pose: &[Vec3], corners: &[(usize, f64)]) -> Result<Vec<shape::PathSpan>, LaidError> {
     if pose.len() < 2 || pose.iter().any(|p| !p.is_finite()) || (!corners.is_empty() && valid_corners(pose.len(), corners).is_none()) {
         return Err(LaidError::Invalid);
     }
@@ -380,22 +381,23 @@ pub fn laid_arcs(pose: &[Vec3], corners: &[(usize, f64)]) -> Result<Vec<shape::A
     built.resize_with(pose.len(), || None);
     let mut out = Vec::new();
     let mut from = pose[0];
-    let line_to = |out: &mut Vec<shape::ArcPiece>, a: Vec3, b: Vec3| {
+    let line_to = |out: &mut Vec<shape::PathSpan>, a: Vec3, b: Vec3| {
         if (b - a).len() > 0.0 {
-            out.push(shape::ArcPiece::Line { a, b });
+            out.push(shape::PathSpan::Line { a, b });
         }
     };
     for i in 1..pose.len() - 1 {
         if let Some(arc) = built[i].take() {
             line_to(&mut out, from, arc.from);
-            let axis = arc.along.cross(arc.inward);
-            out.push(shape::ArcPiece::Arc { a: arc.from, center: arc.from + arc.inward * arc.radius, axis, angle: arc.sweep });
+            // The corner's arc: leaving where it meets the incoming span, along it, to where it meets
+            // the outgoing one.
+            out.push(cad_geom::arc_fit::arc_leaving(arc.from, arc.along, arc.to));
             from = arc.to;
             continue;
         }
         // Not rounded: the route must pass straight on (or the anchor sit on a neighbour).
-        let (Some(u), Some(v)) = ((pose[i] - pose[i - 1]).normalized(), (pose[i + 1] - pose[i]).normalized()) else { continue };
-        if u.cross(v).len() > 1e-9 || u.dot(v) < 0.0 {
+        let turn = angle_between((pose[i] - pose[i - 1]).into(), (pose[i + 1] - pose[i]).into(), EFF_ZERO_SQ);
+        if turn.is_some_and(|t| t > 1e-9) {
             return Err(LaidError::Sharp { corner: i });
         }
     }
@@ -776,18 +778,18 @@ mod tests {
     /// unrounded, or arcs that do not fit, are refused and named.
     #[test]
     fn the_route_lays_as_exact_lines_and_arcs() {
-        use super::{LaidError, laid_arcs, shape::ArcPiece};
+        use super::{LaidError, laid_arcs, shape::PathSpan};
         let pose = [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 0.0)];
         let pieces = laid_arcs(&pose, &[(1, 5.0)]).unwrap();
         assert_eq!(pieces.len(), 3, "{pieces:?}");
-        assert_eq!(pieces[0], ArcPiece::Line { a: Vec3::ZERO, b: Vec3::new(5.0, 0.0, 0.0) });
-        let ArcPiece::Arc { a, center, axis, angle } = pieces[1] else { panic!("{pieces:?}") };
+        assert_eq!(pieces[0], PathSpan::Line { a: Vec3::ZERO, b: Vec3::new(5.0, 0.0, 0.0) });
+        let PathSpan::Arc { a, center, axis, angle } = pieces[1] else { panic!("{pieces:?}") };
         assert!(a.dist(Vec3::new(5.0, 0.0, 0.0)) < 1e-9 && center.dist(Vec3::new(5.0, 5.0, 0.0)) < 1e-9, "{pieces:?}");
         assert!(axis.dist(Vec3::new(0.0, 0.0, 1.0)) < 1e-9 && (angle - PI / 2.0).abs() < 1e-12, "{pieces:?}");
-        let ArcPiece::Line { a, b } = pieces[2] else { panic!("{pieces:?}") };
+        let PathSpan::Line { a, b } = pieces[2] else { panic!("{pieces:?}") };
         assert!(a.dist(Vec3::new(10.0, 5.0, 0.0)) < 1e-9 && b == pose[2], "{pieces:?}");
         let straight = [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0), Vec3::new(20.0, 0.0, 0.0)];
-        assert_eq!(laid_arcs(&straight, &[]).unwrap(), vec![ArcPiece::Line { a: Vec3::ZERO, b: straight[3] }]);
+        assert_eq!(laid_arcs(&straight, &[]).unwrap(), vec![PathSpan::Line { a: Vec3::ZERO, b: straight[3] }]);
         assert!(matches!(laid_arcs(&pose, &[]), Err(LaidError::Sharp { corner: 1 })));
         let tight = [Vec3::ZERO, Vec3::new(5.0, 0.0, 0.0), Vec3::new(5.0, 5.0, 0.0)];
         assert!(matches!(laid_arcs(&tight, &[(1, 10.0)]), Err(LaidError::Rounding(RoundedOutcome::Short { .. }))));
