@@ -11322,6 +11322,7 @@ pub fn select_profiles(ss: &SolvedSketch, sel: &ProfileSel) -> Result<Vec<Region
         | ProfileSel::WholeBoundaries { .. }
         | ProfileSel::TextRegions { .. }
         | ProfileSel::LinkedFaces { .. }
+        | ProfileSel::Mixed { .. }
         | ProfileSel::SidedCurves { .. } => crate::profile_selection_indices_lenient(ss, sel)?
             .0
             .into_iter()

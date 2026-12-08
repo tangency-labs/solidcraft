@@ -1304,10 +1304,14 @@ impl<'de> Deserialize<'de> for ProfilesParam {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let v = Value::deserialize(d)?;
         // A list that mixes forms is read with the feature's sketch (`features::sketch_profiles`).
-        match crate::cmd::feature_profiles(&json!({ "profiles": v }), "profiles")
-            .map(drop)
-            .or_else(|e| if matches!(crate::cmd::mixed_profile_picks(&v, "profiles"), Ok(Some(_))) { Ok(()) } else { Err(e) })
-        {
+        match crate::cmd::feature_profiles(&json!({ "profiles": v }), "profiles").map(drop).or_else(|e| {
+            match crate::cmd::mixed_profile_picks(&v, "profiles") {
+                Ok(Some(_)) => Ok(()),
+                // A list that mixes forms but names one wrongly says so, as a list of one form does.
+                Err(mixed) => Err(mixed),
+                Ok(None) => Err(e),
+            }
+        }) {
             Ok(()) => Ok(ProfilesParam(v)),
             // The helper's messages as they are, apart from two terse ones, which get the
             // contract's `must be` wording.

@@ -576,7 +576,7 @@ fn extrude_base(s: &Session, p: &Value) -> Option<(Vec3, Vec3)> {
             ps.get(*indices.first()?)?.region.interior_point()
         }
         // Where the feature builds, also after a change of the regions (#22548).
-        selection @ ProfileSel::SidedCurves { .. } => {
+        selection @ (ProfileSel::SidedCurves { .. } | ProfileSel::Mixed { .. }) => {
             let (indices, _) = solidcraft_doc::profile_selection_indices_lenient(ss, &selection).ok()?;
             ps.get(*indices.first()?)?.region.interior_point()
         }
@@ -851,129 +851,146 @@ pub(super) fn feature_sketch(s: &Session, p: &Value, cmd: &str) -> Result<u64> {
 /// profile that reference geometry cuts into regions takes the whole drawn profile
 /// ([`drawn_profile_regions`], #5302).
 pub(super) fn stable_profiles(s: &Session, kind: &mut FeatureKind, exact: bool) -> Result<()> {
-    use solidcraft_doc::sketch::profile_at_point;
     let st = s.model.state();
     for (sketch, sel) in kind.profile_sels_mut() {
         let Some(ss) = st.sketch(sketch) else { continue };
-        // An empty selection (a patch asked for only the sketch's 3D loops, #741) has nothing to
-        // capture: it stays empty.
-        if matches!(sel, ProfileSel::Indices { indices } if indices.is_empty()) {
-            continue;
-        }
-        let mut given_points = None;
-        let indices = match sel {
-            ProfileSel::Indices { indices } => {
-                let have = ss.profiles.len();
-                if indices.len() > have {
-                    return Err(EngineError::Other(format!("{} profiles are listed, but {} has {have}", indices.len(), ss.name)));
-                }
-                if let Some(i) = indices.iter().find(|i| **i >= have) {
-                    return Err(EngineError::Other(format!("there is no profile {i} in {} (it has {have})", ss.name)));
-                }
-                solidcraft_doc::profile_selection_indices(ss, sel)?
-            }
-            ProfileSel::Points { points } => {
-                if points.len() > ss.profiles.len() {
-                    return Err(EngineError::Other(format!(
-                        "{} profile points are given, but {} has {} profiles",
-                        points.len(),
-                        ss.name,
-                        ss.profiles.len()
-                    )));
-                }
-                let Some(indices) = points.iter().map(|point| profile_at_point(&ss.profiles, *point)).collect::<Option<Vec<_>>>() else { continue };
-                let mut seen = std::collections::BTreeSet::new();
-                if let Some(i) = indices.iter().find(|i| !seen.insert(**i)) {
-                    return Err(EngineError::Other(format!("two profile points pick the same profile ({i}) in {}", ss.name)));
-                }
-                given_points = Some(points.clone());
-                indices
-            }
-            ProfileSel::Curves { loops, .. } => {
-                // The command's ordinary curve lists are sets, including repeated
-                // caller IDs. Saved graph-span multisets retain their legacy meaning.
-                // Reserved offset roles never use this ordinary normalization.
-                let mut normalized = loops.clone();
-                let mut dynamic_loops = Vec::with_capacity(normalized.len());
-                let reserved = ss
-                    .sketch
-                    .offsets
-                    .iter()
-                    .filter_map(|offset| offset.topology.as_ref())
-                    .flat_map(|topology| topology.roles.iter().map(|role| role.output.as_str()))
-                    .collect::<std::collections::BTreeSet<_>>();
-                for curves in &mut normalized {
-                    let dynamic = curves.iter().any(|curve| reserved.contains(curve.as_str()));
-                    dynamic_loops.push(dynamic);
-                    if !dynamic {
-                        let mut seen = std::collections::BTreeSet::new();
-                        curves.retain(|curve| seen.insert(curve.clone()));
-                    }
-                }
-                let count = normalized.len();
-                let mut selection = ProfileSel::Curves { loops: normalized, sides: Vec::new() };
-                let found = solidcraft_doc::profile_selection_indices(ss, &selection)?;
-                // The side of each curve the named profiles lie on, so the pick still names them
-                // when a change makes a twin bounded by the same curves (#23291). Offset roles are
-                // renamed by their offset, so loops with them keep their curves alone.
-                if found.len() == count
-                    && let ProfileSel::Curves { loops, sides } = &mut selection
-                {
-                    *sides = solidcraft_doc::picked_sides(ss, &found, loops, &dynamic_loops);
-                }
-                *sel = selection;
-                continue;
-            }
-            ProfileSel::OffsetBoundaries { .. }
-            | ProfileSel::WholeBoundaries { .. }
-            | ProfileSel::TextRegions { .. }
-            | ProfileSel::LinkedFaces { .. }
-            | ProfileSel::SidedCurves { .. } => {
-                // Explicit identities retain the caller's semantics. Validate through the
-                // same resolver as recomputation, including reserved-role precedence.
-                solidcraft_doc::profile_selection_indices(ss, sel)?;
-                continue;
-            }
-            ProfileSel::All => continue,
-        };
-        let picked = if exact { indices.clone() } else { drawn_profile_regions(ss, &indices) };
-        let captured = solidcraft_doc::capture_profile_selection(ss, &picked)?;
-        // Twins (regions the curves around them can't tell apart, such as the halves of a lens a
-        // line cuts) are captured by the sides of those curves they lie on (#22548), or else by
-        // their numbers, which name other regions or none once a parameter changes the sketch's
-        // regions. A pick by points keeps its points instead: each finds the region it lies in
-        // (#22390).
-        let captured = match (captured, given_points) {
-            (ProfileSel::Indices { .. } | ProfileSel::SidedCurves { .. }, Some(points)) if picked == indices => ProfileSel::Points { points },
-            (captured, _) => captured,
-        };
-        *sel = match captured {
-            ProfileSel::OffsetBoundaries { associations }
-                if associations.iter().any(|id| {
-                    s.doc
-                        .sketch(sketch)
-                        .is_ok_and(|raw| !raw.offsets.iter().filter_map(|offset| offset.topology.as_ref()).any(|topology| topology.id == *id))
-                }) =>
-            {
-                // Legacy upgrade descriptors belong to the solved copy. Persist the
-                // complete original role IDs instead of an unsaved association ID.
-                let loops = associations
-                    .iter()
-                    .map(|id| {
-                        ss.sketch
-                            .offsets
-                            .iter()
-                            .filter_map(|offset| offset.topology.as_ref())
-                            .find(|topology| topology.id == *id)
-                            .map(|topology| topology.roles.iter().map(|role| role.output.clone()).collect())
-                            .ok_or_else(|| EngineError::Other(format!("offset association `{id}` changed during profile capture")))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                ProfileSel::Curves { loops, sides: Vec::new() }
-            }
-            captured => captured,
-        };
+        stable_one(s, sketch, ss, sel, exact)?;
     }
+    Ok(())
+}
+
+/// [`stable_profiles`] for one selection of one sketch. A mixed list keeps each entry as that
+/// entry's own form is kept when it is alone in a list: an index by the curves around its region,
+/// a point by the point, a curve pick by its curves.
+fn stable_one(s: &Session, sketch: u64, ss: &solidcraft_doc::SolvedSketch, sel: &mut ProfileSel, exact: bool) -> Result<()> {
+    use solidcraft_doc::sketch::profile_at_point;
+    if let ProfileSel::Mixed { picks } = sel {
+        for pick in picks.iter_mut() {
+            if matches!(pick, ProfileSel::Mixed { .. }) {
+                return Err(EngineError::Other("a mixed profile list cannot hold another".into()));
+            }
+            stable_one(s, sketch, ss, pick, exact)?;
+        }
+        return Ok(());
+    }
+    // An empty selection (a patch asked for only the sketch's 3D loops, #741) has nothing to
+    // capture: it stays empty.
+    if matches!(sel, ProfileSel::Indices { indices } if indices.is_empty()) {
+        return Ok(());
+    }
+    let mut given_points = None;
+    let indices = match sel {
+        ProfileSel::Indices { indices } => {
+            let have = ss.profiles.len();
+            if indices.len() > have {
+                return Err(EngineError::Other(format!("{} profiles are listed, but {} has {have}", indices.len(), ss.name)));
+            }
+            if let Some(i) = indices.iter().find(|i| **i >= have) {
+                return Err(EngineError::Other(format!("there is no profile {i} in {} (it has {have})", ss.name)));
+            }
+            solidcraft_doc::profile_selection_indices(ss, sel)?
+        }
+        ProfileSel::Points { points } => {
+            if points.len() > ss.profiles.len() {
+                return Err(EngineError::Other(format!(
+                    "{} profile points are given, but {} has {} profiles",
+                    points.len(),
+                    ss.name,
+                    ss.profiles.len()
+                )));
+            }
+            let Some(indices) = points.iter().map(|point| profile_at_point(&ss.profiles, *point)).collect::<Option<Vec<_>>>() else { return Ok(()) };
+            let mut seen = std::collections::BTreeSet::new();
+            if let Some(i) = indices.iter().find(|i| !seen.insert(**i)) {
+                return Err(EngineError::Other(format!("two profile points pick the same profile ({i}) in {}", ss.name)));
+            }
+            given_points = Some(points.clone());
+            indices
+        }
+        ProfileSel::Curves { loops, .. } => {
+            // The command's ordinary curve lists are sets, including repeated
+            // caller IDs. Saved graph-span multisets retain their legacy meaning.
+            // Reserved offset roles never use this ordinary normalization.
+            let mut normalized = loops.clone();
+            let mut dynamic_loops = Vec::with_capacity(normalized.len());
+            let reserved = ss
+                .sketch
+                .offsets
+                .iter()
+                .filter_map(|offset| offset.topology.as_ref())
+                .flat_map(|topology| topology.roles.iter().map(|role| role.output.as_str()))
+                .collect::<std::collections::BTreeSet<_>>();
+            for curves in &mut normalized {
+                let dynamic = curves.iter().any(|curve| reserved.contains(curve.as_str()));
+                dynamic_loops.push(dynamic);
+                if !dynamic {
+                    let mut seen = std::collections::BTreeSet::new();
+                    curves.retain(|curve| seen.insert(curve.clone()));
+                }
+            }
+            let count = normalized.len();
+            let mut selection = ProfileSel::Curves { loops: normalized, sides: Vec::new() };
+            let found = solidcraft_doc::profile_selection_indices(ss, &selection)?;
+            // The side of each curve the named profiles lie on, so the pick still names them
+            // when a change makes a twin bounded by the same curves (#23291). Offset roles are
+            // renamed by their offset, so loops with them keep their curves alone.
+            if found.len() == count
+                && let ProfileSel::Curves { loops, sides } = &mut selection
+            {
+                *sides = solidcraft_doc::picked_sides(ss, &found, loops, &dynamic_loops);
+            }
+            *sel = selection;
+            return Ok(());
+        }
+        ProfileSel::OffsetBoundaries { .. }
+        | ProfileSel::WholeBoundaries { .. }
+        | ProfileSel::TextRegions { .. }
+        | ProfileSel::LinkedFaces { .. }
+        | ProfileSel::SidedCurves { .. } => {
+            // Explicit identities retain the caller's semantics. Validate through the
+            // same resolver as recomputation, including reserved-role precedence.
+            solidcraft_doc::profile_selection_indices(ss, sel)?;
+            return Ok(());
+        }
+        ProfileSel::All | ProfileSel::Mixed { .. } => return Ok(()),
+    };
+    let picked = if exact { indices.clone() } else { drawn_profile_regions(ss, &indices) };
+    let captured = solidcraft_doc::capture_profile_selection(ss, &picked)?;
+    // Twins (regions the curves around them can't tell apart, such as the halves of a lens a
+    // line cuts) are captured by the sides of those curves they lie on (#22548), or else by
+    // their numbers, which name other regions or none once a parameter changes the sketch's
+    // regions. A pick by points keeps its points instead: each finds the region it lies in
+    // (#22390).
+    let captured = match (captured, given_points) {
+        (ProfileSel::Indices { .. } | ProfileSel::SidedCurves { .. }, Some(points)) if picked == indices => ProfileSel::Points { points },
+        (captured, _) => captured,
+    };
+    *sel = match captured {
+        ProfileSel::OffsetBoundaries { associations }
+            if associations.iter().any(|id| {
+                s.doc
+                    .sketch(sketch)
+                    .is_ok_and(|raw| !raw.offsets.iter().filter_map(|offset| offset.topology.as_ref()).any(|topology| topology.id == *id))
+            }) =>
+        {
+            // Legacy upgrade descriptors belong to the solved copy. Persist the
+            // complete original role IDs instead of an unsaved association ID.
+            let loops = associations
+                .iter()
+                .map(|id| {
+                    ss.sketch
+                        .offsets
+                        .iter()
+                        .filter_map(|offset| offset.topology.as_ref())
+                        .find(|topology| topology.id == *id)
+                        .map(|topology| topology.roles.iter().map(|role| role.output.clone()).collect())
+                        .ok_or_else(|| EngineError::Other(format!("offset association `{id}` changed during profile capture")))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            ProfileSel::Curves { loops, sides: Vec::new() }
+        }
+        captured => captured,
+    };
     Ok(())
 }
 
@@ -1842,11 +1859,10 @@ pub(crate) fn mixed_picks(v: &Value, cmd: &str) -> Result<Option<Vec<MixedPick>>
     Ok(Some(picks))
 }
 
-/// A mixed `profiles` list as the indices of the regions it names in the sketch as now solved:
-/// an index as it is, a point the region it lies in, a curve pick the one region its curves
-/// bound. The feature then keeps them as it keeps a list of indices ([`stable_profiles`]), by the
-/// curves around each region, so nothing new is saved. A region named twice is refused, as a
-/// list of indices or of points refuses it.
+/// A mixed `profiles` list checked against the sketch as now solved: an index must exist, a point
+/// lie in a region, a curve pick bound exactly one region, and no region may be named twice (as a
+/// list of indices or of points refuses it). Each entry stays a selection of its own form
+/// ([`ProfileSel::Mixed`]), which [`stable_profiles`] keeps as that form is kept alone in a list.
 fn resolve_mixed_picks(s: &Session, sketch: u64, picks: Vec<MixedPick>, cmd: &str) -> Result<ProfileSel> {
     use solidcraft_doc::sketch::profile_at_point;
     let st = s.model.state();
@@ -1860,17 +1876,20 @@ fn resolve_mixed_picks(s: &Session, sketch: u64, picks: Vec<MixedPick>, cmd: &st
         .flat_map(|topology| topology.roles.iter().map(|role| role.output.as_str()))
         .collect();
     let mut seen = std::collections::BTreeSet::new();
-    let mut indices = Vec::with_capacity(picks.len());
+    let mut kept = Vec::with_capacity(picks.len());
     for pick in picks {
-        let index = match pick {
+        let (index, entry) = match pick {
             MixedPick::Index(i) => {
                 if i >= ss.profiles.len() {
                     return Err(bad(cmd, format!("there is no profile {i} in {} (it has {})", ss.name, ss.profiles.len())));
                 }
-                i
+                (i, ProfileSel::Indices { indices: vec![i] })
             }
-            MixedPick::Point(q) => profile_at_point(&ss.profiles, q)
-                .ok_or_else(|| bad(cmd, format!("no profile of {} contains the point [{}, {}]", ss.name, q.x, q.y)))?,
+            MixedPick::Point(q) => {
+                let i = profile_at_point(&ss.profiles, q)
+                    .ok_or_else(|| bad(cmd, format!("no profile of {} contains the point [{}, {}]", ss.name, q.x, q.y)))?;
+                (i, ProfileSel::Points { points: vec![q] })
+            }
             MixedPick::Curves(mut ids) => {
                 if !ids.iter().any(|id| reserved.contains(id.as_str())) {
                     let mut once = std::collections::BTreeSet::new();
@@ -1879,7 +1898,7 @@ fn resolve_mixed_picks(s: &Session, sketch: u64, picks: Vec<MixedPick>, cmd: &st
                 let found = solidcraft_doc::profile_selection_indices(ss, &ProfileSel::Curves { loops: vec![ids.clone()], sides: Vec::new() })
                     .map_err(|e| bad(cmd, e.to_string()))?;
                 match found.as_slice() {
-                    [one] => *one,
+                    [one] => (*one, ProfileSel::Curves { loops: vec![ids], sides: Vec::new() }),
                     _ => return Err(bad(cmd, format!("the curves {} do not bound one profile of {}", ids.join(", "), ss.name))),
                 }
             }
@@ -1887,13 +1906,13 @@ fn resolve_mixed_picks(s: &Session, sketch: u64, picks: Vec<MixedPick>, cmd: &st
         if !seen.insert(index) {
             return Err(bad(cmd, format!("two picks name the same profile ({index}) of {}", ss.name)));
         }
-        indices.push(index);
+        kept.push(entry);
     }
-    Ok(ProfileSel::Indices { indices })
+    Ok(ProfileSel::Mixed { picks: kept })
 }
 
 /// A feature's `profiles` as given, read with its sketch: a list that mixes forms
-/// ([`mixed_picks`]) becomes the indices of the regions it names; anything else is read by
+/// ([`mixed_picks`]) becomes a [`ProfileSel::Mixed`] of its entries; anything else is read by
 /// [`profiles`], as before.
 pub(crate) fn sketch_profiles(s: &Session, p: &Value, sketch: u64, cmd: &str) -> Result<ProfileSel> {
     profiles(p, cmd).or_else(|e| match p.get("profiles").map(|v| mixed_picks(v, cmd)).transpose()?.flatten() {
