@@ -383,7 +383,7 @@ mod tests {
 
     #[test]
     fn generic_planar_tensor_and_trimmed_sheets_keep_their_original_uv_map() {
-        use solidcraft_geom::brep::eval::SurfaceEval;
+        use crate::services::brep::eval::SurfaceEval;
         let knots = [vec![2.0, 2.0, 2.0, 5.0, 5.0, 5.0], vec![-3.0, -3.0, -3.0, 7.0, 7.0, 7.0]];
         let mut points = Vec::new();
         let mut weights = Vec::new();
@@ -425,16 +425,16 @@ mod tests {
         assert_eq!(supported.edge_count(), exact.edge_count());
         assert_eq!(supported.record().faces[0].surface, exact.record().faces[0].surface);
         assert_eq!(supported.record().faces[0].domain, exact.record().faces[0].domain);
-        let eval = solidcraft_geom::brep::eval::SurfaceEval::new(supported.record().faces[0].parameters()).unwrap();
+        let eval = crate::services::brep::eval::SurfaceEval::new(supported.record().faces[0].parameters()).unwrap();
         for uv in [[0.1, 0.2], [0.5, 0.5], [0.8, 0.7]] {
             assert!(eval.point(uv).unwrap().dist(surface.eval(uv[0], uv[1]).unwrap()) < 1e-12);
         }
     }
     #[test]
     fn fitted_planar_tensor_sheets_use_regular_supports_with_exact_rational_trims() {
+        use crate::services::brep::eval::{CurveEval, SurfaceEval};
         use solidcore_record::brep::{self as b, Curve2};
         use solidcraft_feature_forms::primitives::Parameters;
-        use solidcraft_geom::brep::eval::{CurveEval, SurfaceEval};
         use solidcraft_geom::bspline::HPoint;
         let cage = Parameters { kind: "plane".into(), dimensions: [10.0; 3], segments: [1; 3], ..Default::default() }.build().unwrap();
         let fitted = cage.fit_patches(0.05).unwrap().patches.remove(0);
@@ -488,7 +488,7 @@ mod tests {
         let (body, deviation) = super::fitted_nurbs_sheet(&surface, 0.0).unwrap();
         assert_eq!(deviation, 0.0);
         assert!(matches!(body.record().faces[0].surface, solidcore_record::brep::Surface::Spline { .. }));
-        let exact = solidcraft_geom::brep::eval::SurfaceEval::new(body.record().faces[0].parameters()).unwrap();
+        let exact = crate::services::brep::eval::SurfaceEval::new(body.record().faces[0].parameters()).unwrap();
         let centre = exact.derivs(0.5, 0.5).unwrap().0;
         assert!((centre.z - 5.625e-9).abs() < 1e-20);
     }
@@ -509,13 +509,13 @@ mod tests {
         let record = body.record();
         let face = &record.faces[0];
         assert!(matches!(face.surface, solidcore_record::brep::Surface::Spline { .. }));
-        let exact = solidcraft_geom::brep::eval::SurfaceEval::new(face.parameters()).unwrap();
+        let exact = crate::services::brep::eval::SurfaceEval::new(face.parameters()).unwrap();
         assert!((exact.derivs(0.5, 0.5).unwrap().0.z - 5.625e-9).abs() < 1e-20);
         let [solidcore_record::brep::Loop::Edges { edges }] = face.loops.as_slice() else { panic!("expected one trim") };
         for use_ in edges {
             let edge = &record.edges[use_.edge as usize];
             let t = f64::midpoint(edge.interval[0], edge.interval[1]);
-            let p = solidcraft_geom::brep::eval::CurveEval::new(edge.parameters()).unwrap().point(t).unwrap();
+            let p = crate::services::brep::eval::CurveEval::new(edge.parameters()).unwrap().point(t).unwrap();
             let [u, v] = solidcore_ops::pcurve::eval(&use_.pcurve, t).unwrap();
             assert!(exact.derivs(u, v).unwrap().0.dist(p) < 2e-7);
         }
@@ -594,9 +594,9 @@ mod tests {
 
     #[test]
     fn dissolved_subdivision_cusps_use_exact_pole_charts_and_close_as_cad() {
+        use crate::services::brep::eval::{CurveEval, SurfaceEval};
         use solidcore_record::brep;
         use solidcraft_feature_forms::primitives::Parameters;
-        use solidcraft_geom::brep::eval::{CurveEval, SurfaceEval};
         let cube = Parameters { segments: [1; 3], dimensions: [10.0; 3], ..Default::default() }.build().unwrap();
         let cage = cube.dissolve_edge([cube.faces[0][0], cube.faces[0][1]]).unwrap();
         assert!(cage.faces.iter().any(|face| face.len() > 4));
@@ -635,9 +635,9 @@ mod tests {
 
     #[test]
     fn recharted_leaf_trims_keep_original_curves_and_exact_native_pcurves() {
+        use crate::services::brep::eval::{CurveEval, SurfaceEval};
         use solidcore_record::brep;
         use solidcraft_feature_forms::primitives::Parameters;
-        use solidcraft_geom::brep::eval::{CurveEval, SurfaceEval};
         let mut cage = Parameters { kind: "face".into(), dimensions: [10.0; 3], segments: [2; 3], ..Default::default() }.build().unwrap();
         cage.points[2].z = 2.0;
         let source = cage.fit_patches(0.05).unwrap().patches.remove(0);
