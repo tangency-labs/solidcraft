@@ -435,3 +435,141 @@ fn a_train_placed_by_its_sketch_turns_with_it() {
     assert!((p.bodies[2].frame.z[1] - 1.0).abs() < 1e-12);
     assembly_matches_preview(&p);
 }
+
+fn tg(x: f64, teeth: u32, z: f64) -> crate::plan::TrainGear {
+    crate::plan::TrainGear {
+        center: V2::new(x, 0.0),
+        teeth,
+        module: 2.0,
+        shift: 0.0,
+        helix: 0.0,
+        ring: false,
+        z,
+        face: 10.0,
+        face_a: 0.0,
+        face_b: 0.0,
+        herringbone: false,
+        source: 0,
+    }
+}
+
+fn link(a: usize, b: usize, kind: LinkKind) -> crate::plan::TrainLink {
+    crate::plan::TrainLink { a, b, kind }
+}
+
+fn bar(x: f64, from: f64, to: f64, gears: Vec<usize>) -> crate::plan::TrainShaft {
+    crate::plan::TrainShaft { center: V2::new(x, 0.0), from, to, diameter: 6.0, gears }
+}
+
+fn train_plan(t: crate::plan::Train) -> Result<Plan, String> {
+    crate::plan(&Spec { kind: Kind::Spur, train: Some(t), ..Spec::default() })
+}
+
+/// Two gears on one built shaft, in separate layers and with no Compound link, turn together:
+/// gear 3 is driven by gear 1 through the shaft.
+#[test]
+fn gears_on_one_built_shaft_turn_together() {
+    let t = crate::plan::Train {
+        gears: vec![tg(0.0, 20, 0.0), tg(50.0, 30, 0.0), tg(50.0, 20, 20.0), tg(90.0, 20, 20.0)],
+        links: vec![link(0, 1, LinkKind::External), link(2, 3, LinkKind::External)],
+        shafts: vec![bar(50.0, -5.0, 35.0, vec![1, 2])],
+    };
+    let p = train_plan(t).unwrap_or_else(|e| panic!("{e}"));
+    let speed: Vec<f64> = p.preview.iter().map(|g| g.speed).collect();
+    assert!((speed[2] - speed[1]).abs() < 1e-12, "{speed:?}");
+    assert!((speed[3] - 20.0 / 30.0).abs() < 1e-12, "{speed:?}");
+    assert_eq!(p.clusters, vec![vec![1, 2]]);
+}
+
+/// Coaxial compound gears in separate layers, each with its own shaft: both bars are built.
+#[test]
+fn every_shaft_of_a_compound_unit_is_built() {
+    let t = crate::plan::Train {
+        gears: vec![tg(0.0, 20, 0.0), tg(50.0, 30, 0.0), tg(50.0, 20, 20.0), tg(90.0, 20, 20.0)],
+        links: vec![link(0, 1, LinkKind::External), link(1, 2, LinkKind::Compound), link(2, 3, LinkKind::External)],
+        shafts: vec![bar(50.0, -5.0, 12.0, vec![1]), bar(50.0, 18.0, 35.0, vec![2])],
+    };
+    let p = train_plan(t).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(p.shafts.len(), 2, "{:?}", p.shafts);
+    assert_eq!(p.shafts[0].body, p.shafts[1].body);
+    // One shaft still makes one bar.
+    let t = crate::plan::Train {
+        gears: vec![tg(0.0, 20, 0.0), tg(50.0, 30, 0.0), tg(50.0, 20, 20.0), tg(90.0, 20, 20.0)],
+        links: vec![link(0, 1, LinkKind::External), link(1, 2, LinkKind::Compound), link(2, 3, LinkKind::External)],
+        shafts: vec![bar(50.0, -5.0, 35.0, vec![1, 2])],
+    };
+    assert_eq!(train_plan(t).unwrap_or_else(|e| panic!("{e}")).shafts.len(), 1);
+}
+
+/// V teeth don't mesh with single-helix teeth, even with their mid planes level.
+#[test]
+fn herringbone_teeth_do_not_mesh_with_single_helix_teeth() {
+    let mut v = tg(0.0, 20, 0.0);
+    (v.helix, v.herringbone) = (20.0, true);
+    // At the helical centre distance, m (z1 + z2) / (2 cos β).
+    let mut h = tg(50.0 / 20f64.to_radians().cos(), 30, 0.0);
+    h.helix = -20.0;
+    let t = crate::plan::Train { gears: vec![v.clone(), h.clone()], links: vec![link(0, 1, LinkKind::External)], shafts: vec![] };
+    let e = train_plan(t).unwrap_err();
+    assert!(e.contains("mesh only with herringbone teeth"), "{e}");
+    h.herringbone = true;
+    let t = crate::plan::Train { gears: vec![v, h], links: vec![link(0, 1, LinkKind::External)], shafts: vec![] };
+    train_plan(t).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// A loop of meshes is held all the way round or refused: the mesh closing it is checked
+/// against the shifts the others give.
+#[test]
+fn a_loop_of_meshes_holds_every_drawn_distance_or_is_refused() {
+    use crate::sketch_rules::{GroupMesh, ShiftFail, group_shifts};
+    let g = Spec { module: 1.0, ..Spec::defaults_for(Kind::Pair) }.involute(20, 0.0, 0.0);
+    let mesh = |a: usize, b: usize, dist: f64| GroupMesh { a, b, internal: false, dist };
+    let held = group_shifts(&[g; 3], &[false; 3], &[mesh(0, 1, 20.0), mesh(1, 2, 20.0), mesh(0, 2, 20.0)]).unwrap();
+    assert!(held.iter().all(|x| x.abs() < 1e-9), "{held:?}");
+    let e = group_shifts(&[g; 3], &[false; 3], &[mesh(0, 1, 20.0), mesh(1, 2, 20.0), mesh(0, 2, 21.0)]).unwrap_err();
+    assert!(matches!(e, ShiftFail::Unreachable(..)), "{e:?}");
+}
+
+/// Three concentric circles (all on one shaft) sit on three layers.
+#[test]
+fn three_gears_on_one_shaft_get_three_layers() {
+    let circles = vec![circle(0.0, 0.0, 20.0), circle(0.0, 0.0, 30.0), circle(0.0, 0.0, 40.0), circle(80.0, 0.0, 40.0)];
+    let sized = size_train(&circles.iter().map(|c| TrainCircle::of(*c)).collect::<Vec<_>>(), Kind::Spur, &Simple::default(), &Spec::default());
+    let spec = sized.spec.unwrap_or_else(|| panic!("{:?}", sized.error));
+    let z: Vec<f64> = spec.train.as_ref().unwrap().gears.iter().map(|g| g.z).collect();
+    assert!(z[0] != z[1] && z[1] != z[2] && z[0] != z[2], "{z:?}");
+}
+
+/// Each gear keeps its drawn place along the shafts: faces drawn 0.08 mm apart that overlap by
+/// 0.08 mm mesh (not both put at the group's plane, where they would only meet).
+#[test]
+fn gears_keep_their_drawn_places_along_the_shafts() {
+    use crate::plan::SidePreset;
+    let at = |x: f64, z: f64, sides: SidePreset| TrainCircle {
+        z: Some(z),
+        face_width: Some(10.0),
+        sides: Some(sides),
+        ..TrainCircle::of(circle(x, 0.0, 20.0))
+    };
+    let sized = size_train(&[at(0.0, 0.0, SidePreset::AOnly), at(40.0, 0.08, SidePreset::BOnly)], Kind::Spur, &Simple::default(), &Spec::default());
+    let spec = sized.spec.unwrap_or_else(|| panic!("{:?}", sized.error));
+    let z: Vec<f64> = spec.train.as_ref().unwrap().gears.iter().map(|g| g.z).collect();
+    assert_eq!(z, vec![0.0, 0.08]);
+    crate::plan(&spec).unwrap_or_else(|e| panic!("{e}"));
+    // Opposite faces starting on one plane still only meet, and are refused.
+    let sized = size_train(&[at(0.0, 0.0, SidePreset::AOnly), at(40.0, 0.0, SidePreset::BOnly)], Kind::Spur, &Simple::default(), &Spec::default());
+    assert!(sized.spec.is_none_or(|s| crate::plan(&s).is_err()));
+}
+
+/// A worm's far-side line must lie beyond its pitch line, away from the wheel: one as far off
+/// on the wheel's other side is refused.
+#[test]
+fn a_worm_far_side_line_across_the_wheel_is_refused() {
+    let hline = |y: f64| Line { a: V2::new(-50.0, y), b: V2::new(50.0, y) };
+    let d = |far: f64| Drawn { points: vec![], circles: vec![circle(0.0, 0.0, 30.0)], lines: vec![hline(30.0), hline(far)] };
+    let picks = [None, Some(0), Some(0), Some(1)];
+    let m = crate::sketch_rules::measure(Kind::Worm, &d(50.0), &picks).unwrap();
+    assert!((m.worm_diameter - 20.0).abs() < 1e-9);
+    let e = crate::sketch_rules::measure(Kind::Worm, &d(-50.0), &picks).unwrap_err();
+    assert!(e.contains("beyond the pitch line"), "{e}");
+}

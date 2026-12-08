@@ -419,9 +419,44 @@ pub(crate) fn build(s: &Spec, t: &Train, p: &mut Plan) {
         p.refuse(e);
         return;
     }
-    if build_checked(s, t, p).is_none() {
+    if build_checked(s, &with_shaft_links(t), p).is_none() {
         p.refuse("the gear train's links or shafts name gears it doesn't have");
     }
+}
+
+/// The train with the gears each built shaft carries tied by Compound links, where Compound links
+/// don't tie them already: they turn as one, as their body is built (added after the train's own
+/// links, which keep their indices).
+fn with_shaft_links(t: &Train) -> Train {
+    let mut out = t.clone();
+    // Which gears Compound links tie already (a union–find by gear).
+    let mut root: Vec<usize> = (0..t.gears.len()).collect();
+    let top = |root: &[usize], mut i: usize| {
+        while let Some(&up) = root.get(i).filter(|&&up| up != i) {
+            i = up;
+        }
+        i
+    };
+    let join = |root: &mut Vec<usize>, a: usize, b: usize| {
+        let (x, y) = (top(root, a), top(root, b));
+        if let Some(r) = root.get_mut(y).filter(|_| x != y) {
+            *r = x;
+            return true;
+        }
+        false
+    };
+    for l in t.links.iter().filter(|l| l.kind == LinkKind::Compound) {
+        join(&mut root, l.a, l.b);
+    }
+    for sh in &t.shafts {
+        let Some((&first, rest)) = sh.gears.split_first() else { continue };
+        for &g in rest {
+            if join(&mut root, first, g) {
+                out.links.push(TrainLink { a: first, b: g, kind: LinkKind::Compound });
+            }
+        }
+    }
+    out
 }
 
 /// [`build`] for a train [`check`] passed; `None` only if a link or a shaft names a gear the
@@ -492,7 +527,15 @@ fn build_checked(s: &Spec, t: &Train, p: &mut Plan) -> Option<()> {
     for l in t.links.iter().filter(|l| l.kind != LinkKind::Compound) {
         let (ga, gb) = (t.gears.get(l.a)?, t.gears.get(l.b)?);
         let v = |g: &TrainGear| (herring || g.herringbone) && g.helix != 0.0;
-        if (v(ga) || v(gb)) && (mid(l.a) - mid(l.b)).abs() > 1e-6 {
+        if v(ga) != v(gb) {
+            p.refuse(format!(
+                "gears {} and {}: herringbone teeth turn back at mid face, so they mesh only with herringbone teeth; give both V teeth or neither",
+                l.a + 1,
+                l.b + 1
+            ));
+            return Some(());
+        }
+        if v(ga) && (mid(l.a) - mid(l.b)).abs() > 1e-6 {
             p.warn(format!(
                 "gears {} and {}: herringbone teeth mesh only with their V's apexes level, and their faces' mid planes are {} mm apart; give them the same face sides and width",
                 l.a + 1,
@@ -843,7 +886,8 @@ fn build_checked(s: &Spec, t: &Train, p: &mut Plan) -> Option<()> {
     let mut body = vec![None; n];
     let units = rigid_units(t);
     for unit in &units {
-        let shaft = unit.shaft.and_then(|k| t.shafts.get(k));
+        let shafts: Vec<(usize, &TrainShaft)> = unit.shafts.iter().filter_map(|&k| Some((k, t.shafts.get(k)?))).collect();
+        let shaft = shafts.first().map(|(_, sh)| *sh);
         let gears: Vec<usize> = unit.gears.iter().copied().filter(|i| built.get(*i).is_some_and(Option::is_some)).collect();
         let Some(&first) = gears.first() else {
             continue;
@@ -874,9 +918,9 @@ fn build_checked(s: &Spec, t: &Train, p: &mut Plan) -> Option<()> {
                 steps.push(st);
             }
         }
-        if let Some(sh) = shaft {
+        for (_, sh) in &shafts {
             let region = Region { outer: vec![Outline::circle(V2::ZERO, sh.diameter / 2.0)], holes: vec![] };
-            steps.push(super::Step::Prism { region, z0: 0.0, height: sh.to - sh.from, twist: 0.0, op: super::Op::Join });
+            steps.push(super::Step::Prism { region, z0: sh.from - base, height: sh.to - sh.from, twist: 0.0, op: super::Op::Join });
         }
         let teeth_of = |i: usize| t.gears.get(i).map_or(0, |g| g.teeth);
         let label = if gears.len() == 1 {
@@ -884,13 +928,17 @@ fn build_checked(s: &Spec, t: &Train, p: &mut Plan) -> Option<()> {
         } else {
             format!("Gears {}", gears.iter().map(|i| format!("{} z{}", i + 1, teeth_of(*i))).collect::<Vec<_>>().join(" + "))
         };
-        let label = if let Some(sh) = shaft { format!("{label} on shaft Ø{}", num(sh.diameter)) } else { label };
+        let label = match shafts.as_slice() {
+            [] => label,
+            [(_, sh)] => format!("{label} on shaft Ø{}", num(sh.diameter)),
+            all => format!("{label} on shafts {}", all.iter().map(|(_, sh)| format!("Ø{}", num(sh.diameter))).collect::<Vec<_>>().join(" + ")),
+        };
         let index = p.bodies.len();
         for &i in &gears {
             *body.get_mut(i)? = Some(index);
         }
         p.bodies.push(Body { name: name(s, &label), frame: Frame::at(s.origin).shifted([c.x, c.y, base]), steps });
-        if let (Some(k), Some(sh)) = (unit.shaft, shaft) {
+        for &(k, sh) in &shafts {
             p.shafts.push(crate::plan::PlanShaft { body: index, gears: sh.gears.clone(), diameter: sh.diameter, length: sh.to - sh.from });
             p.fact(format!("shaft {} diameter", k + 1), sh.diameter, Unit::Mm);
             p.fact(format!("shaft {} length", k + 1), sh.to - sh.from, Unit::Mm);
@@ -1030,10 +1078,10 @@ pub(crate) fn assembly_edges(t: &Train) -> Vec<crate::plan::AssemblyLink> {
         .collect()
 }
 
-/// A member that turns as one: gears on one axis (with their shaft, if one is built).
+/// A member that turns as one: gears on one axis (with their shafts, if any are built).
 struct RigidUnit {
     gears: Vec<usize>,
-    shaft: Option<usize>,
+    shafts: Vec<usize>,
 }
 
 /// The train's members that turn as one, in the order of their first gear: each shaft's gears,
@@ -1072,8 +1120,15 @@ fn rigid_units(t: &Train) -> Vec<RigidUnit> {
                 *u = Some(id);
             }
         }
-        let shaft = shaft.or_else(|| list.iter().find_map(|g| t.shafts.iter().position(|sh| sh.gears.contains(g))));
-        units.push(RigidUnit { gears: list, shaft });
+        // Every shaft carrying its gears (coaxial gears in separate layers can each have their
+        // own), the first gear's first.
+        let mut shafts: Vec<usize> = shaft.into_iter().collect();
+        for (k, sh) in t.shafts.iter().enumerate() {
+            if !shafts.contains(&k) && sh.gears.iter().any(|g| list.contains(g)) {
+                shafts.push(k);
+            }
+        }
+        units.push(RigidUnit { gears: list, shafts });
     }
     units
 }

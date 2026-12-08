@@ -330,8 +330,10 @@ pub(super) fn pulley(s: &Spec, p: &mut Plan) {
         let o = pu.outline(phase);
         let mut steps =
             vec![Step::Prism { region: Region { outer: vec![o.clone()], holes: vec![] }, z0: 0.0, height: total, twist: 0.0, op: Op::New }];
+        let mut reach = od / 2.0;
         if s.flanges {
             let rf = od / 2.0 + 1.5 * (depth + belt.pld) + 0.5;
+            reach = reach.max(rf);
             p.fact(format!("{pre}flange diameter"), 2.0 * rf, Unit::Mm);
             for z0 in [0.0, tf + tooth_len] {
                 steps.push(Step::Prism {
@@ -346,9 +348,9 @@ pub(super) fn pulley(s: &Spec, p: &mut Plan) {
         // (`sm` is a copy: hand over its own bore, so gear 2 still gets gear 2's shafts and hardware.)
         let bore = if std::ptr::eq(bore, &raw const s.bore2) { &sm.bore2 } else { &sm.bore };
         hub_steps(&sm, bore, od / 2.0 - depth, total, &mut steps, p, who);
-        (steps, o, dp / 2.0, od / 2.0)
+        (steps, o, dp / 2.0, reach)
     };
-    let (st1, o1, r1, _) = build(z1, "pulley 1", &s.bore, 0.0, p);
+    let (st1, o1, r1, reach1) = build(z1, "pulley 1", &s.bore, 0.0, p);
     if z2 == 0 {
         if wanted(s, 1) {
             p.bodies.push(Body { name: name(s, &format!("Pulley {label} z{z1}")), frame: Frame::at(s.origin), steps: st1 });
@@ -372,7 +374,19 @@ pub(super) fn pulley(s: &Spec, p: &mut Plan) {
     if in_mesh < 6.0 {
         p.warn(format!("only {in_mesh} teeth in mesh on the smaller pulley (6 or more is usual)"));
     }
-    let (st2, o2, _, _) = build(z2, "pulley 2", &s.bore2, PI, p);
+    let (st2, o2, _, reach2) = build(z2, "pulley 2", &s.bore2, PI, p);
+    // The whole belt teeth can pull the pulleys closer than asked: they must still clear.
+    if reach1 + reach2 >= a {
+        p.refuse(format!(
+            "the pulleys overlap: {} mm apart on a {}-tooth belt, but they reach {} mm and {} mm from their axes{}; use a longer centre distance",
+            num(a),
+            num(teeth_belt),
+            num(reach1),
+            num(reach2),
+            if s.flanges { " (flanges included)" } else { "" }
+        ));
+        return;
+    }
     if wanted(s, 1) {
         p.bodies.push(Body { name: name(s, &format!("Pulley {label} z{z1}")), frame: Frame::at(s.origin), steps: st1 });
     }
@@ -835,14 +849,28 @@ pub(super) fn spline(s: &Spec, p: &mut Plan) {
 // ------------------------------------------------------------------------------------------
 // Face gears
 
-pub(super) fn face_gear(s: &Spec, p: &mut Plan) {
-    let m = s.module;
+/// A face gear set's pinion, its face gear, and the radius asked for the teeth's inner end (the
+/// inner Ø, else where the pinion stops undercutting them).
+fn face_gear_parts(s: &Spec) -> (Involute, FaceGear, f64) {
     // (The plain rack: the tooth tuning doesn't apply to a face gear, see `left_out`.)
     let plain = Spec { clearance: 0.0, xy_compensation: 0.0, tip_shortening: 0.0, ..s.clone() };
     let pinion = plain.involute(s.teeth, 0.0, 0.0);
     let fg = FaceGear::new(pinion, s.teeth2, s.backlash);
+    let asked = if s.inner_diameter > 0.0 { s.inner_diameter / 2.0 } else { fg.undercut_radius() };
+    (pinion, fg, asked)
+}
+
+/// How far from the face gear's axis its teeth, and its pinion's body, start (as
+/// [`face_gear`] builds them).
+pub(crate) fn face_gear_inner(s: &Spec) -> f64 {
+    let (_, fg, asked) = face_gear_parts(s);
+    asked.max(fg.undercut_radius())
+}
+
+pub(super) fn face_gear(s: &Spec, p: &mut Plan) {
+    let m = s.module;
+    let (pinion, fg, asked) = face_gear_parts(s);
     let (r_min, r_max) = (fg.undercut_radius(), fg.pointed_radius());
-    let asked = if s.inner_diameter > 0.0 { s.inner_diameter / 2.0 } else { r_min };
     let mut ri = asked;
     if ri < r_min - 1e-9 {
         p.warn(format!("the teeth's inner end is raised to Ø{}: inside it the pinion undercuts them", num(2.0 * r_min)));
