@@ -1,6 +1,7 @@
 //! Resolve persistent segment identities and apply their source-specific overrides.
-use crate::kernel::{api::Vec3, forms_pipe};
-use solidcraft_geom::subdivision::{
+use crate::kernel::{self, api::Vec3};
+use solidcraft_feature_forms::pipe_network as forms_pipe;
+use solidcraft_feature_forms::{
     SubdivisionError,
     pipe_network::{BuiltPipe, Chain, PathEdge, PipeSettings, SegmentGeometry},
 };
@@ -14,7 +15,7 @@ fn bad(message: &str) -> SubdivisionError {
 pub struct Network {
     source: forms_pipe::Network,
     chains: Vec<Chain>,
-    /// Kernel chain index for each segment in persistent-name order.
+    /// Source chain index for each segment in persistent-name order.
     order: Vec<usize>,
 }
 
@@ -45,7 +46,7 @@ impl Network {
             return Err(bad("pipe source edge identities must be distinct"));
         }
 
-        let source = forms_pipe::Network::new(edges)?;
+        let source = forms_pipe::Network::new(kernel::pipe_geometry().map_err(|error| bad(&error.to_string()))?, edges)?;
         let mut named = Vec::with_capacity(source.chains().len());
         for (index, chain) in source.chains().iter().enumerate() {
             let mut identities = chain
@@ -66,7 +67,7 @@ impl Network {
     /// Average intervals per source edge; the kernel distributes them by arc length.
     pub fn sample(&self, chain: usize, samples: usize) -> Result<Vec<Vec3>> {
         let index = self.order.get(chain).ok_or_else(|| bad("pipe chain index is outside the path"))?;
-        self.source.sample(*index, samples)
+        self.source.sample(kernel::pipe_geometry().map_err(|error| bad(&error.to_string()))?, *index, samples)
     }
 
     pub fn build(&self, settings: &PipeSettings) -> Result<BuiltPipe> {
@@ -84,7 +85,7 @@ impl Network {
                 }
             })
             .collect();
-        let built = self.source.build(&parameters, settings.section_density)?;
+        let built = self.source.build(kernel::pipe_geometry().map_err(|error| bad(&error.to_string()))?, &parameters, settings.section_density)?;
         let segments = self
             .chains
             .iter()

@@ -1,5 +1,5 @@
 use super::*;
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 use solidcraft_derive::json;
 use solidcraft_sketch::{CurveKind, LinkGeom, LinkKind, LinkSource};
 
@@ -184,6 +184,28 @@ fn spline_tangent_guides_are_hidden_from_normal_sketch_drawing_and_extend_both_s
         vec![vec![Vec3::ZERO, Vec3::X]]
     });
     assert!(!sampled.contains(&helper), "tangent guides are drawn only by the selected-spline viewport path");
+}
+
+#[test]
+fn an_arcs_virtual_corner_extension_is_one_dashed_polyline() {
+    // A quarter arc from (6, 0) to (0, 6) and a corner 30 degrees past its end, also on a line:
+    // the arc's extension comes as 5 degree pieces, drawn as one polyline so its dashes run on.
+    let mut sk = Sketch::new();
+    let corner = Vec2::new(-3., 27f64.sqrt());
+    let p = sk.add_point(corner, None).unwrap();
+    let arc = sk.add_arc(Vec2::ZERO, Vec2::new(6., 0.), Vec2::new(0., 6.), [None; 3], None).unwrap();
+    let line = sk.add_line(Vec2::new(-3., 10.), Vec2::new(-3., 8.), None, None, None).unwrap();
+    for c in [arc, line] {
+        sk.add_constraint(solidcraft_sketch::ConstraintKind::PointOnCurve { p, c }, None).unwrap();
+    }
+    let lines = sketch_lines_with_sampler(&sk, &Plane::XY, true, &[], |_, _, _| Vec::new());
+    let ext: Vec<&Vec<Vec3>> =
+        lines.iter().filter(|(_, col, construction)| *col == colors::SKETCH_CONSTRUCTION && *construction).map(|(pts, _, _)| pts).collect();
+    assert_eq!(ext.len(), 2, "one polyline round the arc, one along the line: {ext:?}");
+    assert_eq!(ext[0].len(), 7);
+    assert_eq!(ext[0][0], Vec3::new(corner.x, corner.y, 0.));
+    assert!(ext[0].last().unwrap().dist(Vec3::new(0., 6., 0.)) < 1e-9);
+    assert_eq!(*ext[1], vec![Vec3::new(corner.x, corner.y, 0.), Vec3::new(-3., 8., 0.)]);
 }
 
 #[test]
@@ -378,4 +400,41 @@ fn a_components_own_color_is_set_and_cleared_and_leaves_the_colored_components_s
         assert!(s.execute("component.set_color", &refused).is_err(), "{refused} is refused");
     }
     assert_eq!(own(&s), Some([12, 34, 56]), "a refused call changes nothing");
+}
+
+/// #18115: a finished sketch with its own colour draws its curves in it; without one, in the
+/// finished-sketch colour.
+#[test]
+fn a_sketch_colour_draws_the_finished_sketch_in_it() {
+    let mut sk = Sketch::new();
+    line(&mut sk, 1.);
+    let determined = vec![false; sk.curves.len()];
+    let sample = |_: &Sketch, i: usize, _: &Plane| vec![vec![Vec3::new(0., i as f64, 0.), Vec3::new(2., i as f64, 0.)]];
+    let own = [92, 161, 230];
+    let drawn = |color| sketch_lines_in_own_color(&sk, &Plane::XY, false, &determined, color, sample);
+    assert!(drawn(Some(own)).iter().all(|l| l.1 == Rgb(own[0], own[1], own[2])));
+    assert!(drawn(None).iter().all(|l| l.1 == colors::SKETCH_DONE));
+}
+
+/// #18115: `sketch.set_color` gives a sketch a colour and takes it away; undo and redo step
+/// through both.
+#[test]
+fn a_sketch_colour_is_set_cleared_undone_and_redone() {
+    let mut s = Session::default();
+    s.execute("sketch.create", &json!({"name":"Layout"})).unwrap();
+    s.execute("sketch.line", &json!({"points":[[0,0],[10,0]]})).unwrap();
+    let sketch = s.active_sketch.unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    let own = [230, 92, 161];
+
+    s.execute("sketch.set_color", &json!({"sketch":"Layout","color":"#e65ca1"})).unwrap();
+    assert_eq!(s.doc.sketch_color(sketch), Some(own));
+    s.execute("sketch.set_color", &json!({"sketch":"Layout"})).unwrap();
+    assert_eq!(s.doc.sketch_color(sketch), None);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.sketch_color(sketch), Some(own));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.sketch_color(sketch), None);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.doc.sketch_color(sketch), Some(own));
 }
