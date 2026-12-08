@@ -384,7 +384,9 @@ mod tests {
         let k = Kernel::default();
         let mut state = 0x9e37_79b9_7f4a_7c15_u64;
         let mut next = move || {
-            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
             fraction(state)
         };
         let (mut apart, mut near) = (0, 0);
@@ -405,7 +407,11 @@ mod tests {
                 owner_zone: None,
             };
             let expected = whole_fold_disjoint(&k, &point, &support);
-            assert_eq!(point.disjoint(&k, 0.0, &support, 0.0), expected, "case {case}");
+            assert_eq!(
+                point.disjoint(&k, 0.0, &support, 0.0),
+                expected,
+                "case {case}"
+            );
             assert_eq!(
                 support.disjoint(&k, 0.0, &point, 0.0),
                 whole_fold_disjoint(&k, &support, &point),
