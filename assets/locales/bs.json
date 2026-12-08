@@ -1329,6 +1329,7 @@
   "config.column_filter_empty": "Nema odgovarajućih kolona",
   "config.rule_parameter_columns": "Prikazani su samo parametri koji imaju kolonu u tabeli. Dodajte kolonu pomoću Dodaj kolonu (+) da biste parametar koristili ovdje.",
   "config.rule_suppression_columns": "Prikazane su samo operacije koje imaju kolonu Potisni u tabeli. Dodajte kolonu pomoću Dodaj kolonu (+) da biste ovdje mogli upravljati operacijom.",
+  "config.update": "Ažuriraj",
   "contact.components_count": "Komponente: {count}",
   "contact.enabled_label": "omogućeno",
   "coupling.gear_1": "Zupčanik 1",

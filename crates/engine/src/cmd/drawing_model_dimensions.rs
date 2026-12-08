@@ -12,8 +12,8 @@ use std::collections::HashSet;
 use std::f64::consts::{FRAC_PI_2, PI};
 use std::sync::Arc;
 
+use cad_values::{Plane, Vec2, Vec3};
 use serde_json::Value;
-use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::coverage::{is_cap, made_by};
 use solidcraft_doc::drawing::dimension::{CornerPick, Dimension, DimensionKind, EdgePick, ModelDimension, ModelFace, Status};
@@ -381,7 +381,7 @@ fn round_size(s: &Session, state: &ModelState, f: &Feature, label: &str, diamete
         let made = |face: u32| usize::try_from(face).ok().and_then(|i| names.get(i)).is_some_and(|name| made_by(name) == Some(f.id));
         let record = body.body.record();
         let found = record.edges.iter().position(|e| {
-            matches!(e.curve, solidcore_record::brep::Curve::Circle { radius: r, .. } if near(r)) && e.uses.iter().any(|u| made(u.face))
+            matches!(e.curve, solidcraft_kernel::api::record::brep::Curve::Circle { radius: r, .. } if near(r)) && e.uses.iter().any(|u| made(u.face))
         });
         if let Some(index) = found {
             let pick = EdgePick::Index { body: body.name.clone(), index };

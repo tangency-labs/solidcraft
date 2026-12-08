@@ -5,7 +5,7 @@
 use solidcraft_geom::prelude::*;
 use std::sync::Arc;
 
-use solidcore_record::{Plane, Vec2, Vec3};
+use cad_values::{Plane, Vec2, Vec3};
 use solidcraft_color::AnalysisColors;
 use solidcraft_geom::Aabb3;
 use solidcraft_sketch::{CurveKind, Sketch};
@@ -346,7 +346,7 @@ pub fn sketch_bounds(ss: &solidcraft_doc::SolvedSketch) -> Aabb3 {
     let mut b = Aabb3::EMPTY;
     // All four corners: on a tilted plane two opposite ones don't span the rectangle.
     if let Some((lo, hi)) = ss.sketch.bounds() {
-        for p in [lo, hi, solidcore_record::Vec2::new(lo.x, hi.y), solidcore_record::Vec2::new(hi.x, lo.y)] {
+        for p in [lo, hi, cad_values::Vec2::new(lo.x, hi.y), cad_values::Vec2::new(hi.x, lo.y)] {
             b.add(ss.plane.to_world(p));
         }
     }
@@ -928,10 +928,22 @@ fn sketch_lines_in(
         }
     }
     // Virtual sharp corners (kept by fillets and chamfers): thin extension lines from the
-    // curves to the corner, like construction geometry.
+    // curves to the corner, like construction geometry. An arc's extension comes as short pieces
+    // end to end: they join into one polyline, so its dashes run on instead of restarting at each.
     for (_, ext) in sk.virtual_corners() {
+        let mut run: Vec<Vec2> = Vec::new();
         for (a, b) in ext {
-            out.push((vec![plane.to_world(a), plane.to_world(b)], p.sketch_construction, true));
+            if !run.is_empty() && run.last() != Some(&a) {
+                out.push((run.iter().map(|q| plane.to_world(*q)).collect(), p.sketch_construction, true));
+                run.clear();
+            }
+            if run.is_empty() {
+                run.push(a);
+            }
+            run.push(b);
+        }
+        if !run.is_empty() {
+            out.push((run.iter().map(|q| plane.to_world(*q)).collect(), p.sketch_construction, true));
         }
     }
     // 3D curves are in world coordinates already.
@@ -1872,7 +1884,8 @@ fn consumed_sketches(doc: &solidcraft_doc::Document) -> impl Iterator<Item = u64
         | FeatureKind::SheetTab { sketch, .. }
         | FeatureKind::SheetBead { sketch, .. }
         | FeatureKind::Hole { points: Some(SketchPoints { sketch, single: false, .. }), .. }
-        | FeatureKind::SheetPerforate { sketch: Some(sketch), .. } => Some(sketch.0),
+        | FeatureKind::SheetPerforate { sketch: Some(sketch), .. }
+        | FeatureKind::SheetFlange { profile: Some(sketch), .. } => Some(sketch.0),
         _ => None,
     })
 }
