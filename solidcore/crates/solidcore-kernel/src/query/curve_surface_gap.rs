@@ -8759,6 +8759,48 @@ mod tests {
         }
     }
 
+    /// tangency-labs/solidcore#3578: a trim's bound is the bisection's gap (at least zero) plus
+    /// the curve's slack and the net's own distance off its cone; where that distance is
+    /// already past `over`, the bound cannot come within `over`, and the answer is that it
+    /// exceeds `over` without a piece cut. The row of a full-turn cylinder's net against the
+    /// UV line under it, over its last `2e-7` of `u` (the seam's tear, over `1e-8` there), asked
+    /// within `1e-9`: the bisection cut 4179 pieces to find the same answer.
+    #[test]
+    fn a_trim_whose_net_is_off_its_cone_past_over_is_not_bisected() {
+        let mut k = Kernel::default();
+        let at = Point3::new(1.0e4, 0.0, 0.0);
+        let (s, row, uv, [_, t1]) = lifted_row(&mut k, at, 0.0);
+        let range = [t1 - 2.0e-7, t1];
+        let worst = measured(&k, &row, &uv, &s, range);
+        assert!(worst > 1.0e-8, "the tear is {worst:e}");
+        let (curve, uv) = (
+            Curve::from(row.clone_exact()),
+            Curve::from(uv.clone_exact()),
+        );
+        k.work_counters.reset();
+        let g = trim_image_gap_bound_within(
+            &k,
+            &s,
+            &curve,
+            &uv,
+            range,
+            1.0e-14,
+            [1.0e-9, 1.0e-9],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            g,
+            Some(f64::INFINITY),
+            "a bound within 1e-9 of a gap of {worst:e}"
+        );
+        assert_eq!(
+            k.work_counters.trim_bisection_pieces(),
+            0,
+            "pieces cut for a bound that cannot be within `over`"
+        );
+    }
+
     /// [`curve_uv_gap_lower_bound`] takes a cone's own distance off its net off the bound
     /// (#21600): the formula's image of the UV line is on the surface, so its gap there is
     /// zero, and a lower bound that leaves the seam's tear in it is positive.
