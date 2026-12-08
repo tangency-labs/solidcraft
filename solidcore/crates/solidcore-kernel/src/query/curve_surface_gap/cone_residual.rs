@@ -1535,7 +1535,15 @@ fn bisect(
             worst = worst.max(b.min(cap));
         } else {
             *pieces += 1;
-            for half in [[s0, m], [m, s1]] {
+            // (the last pushed is taken first: a half inside the range is bounded before one
+            // reaching past it, so its bound can end the other's halving sooner; the answer is
+            // the largest bound, whatever the order)
+            let halves = if reaches_past([m, s1]) && !reaches_past([s0, m]) {
+                [[m, s1], [s0, m]]
+            } else {
+                [[s0, m], [m, s1]]
+            };
+            for half in halves {
                 if meets(half) {
                     stack.push((half, depth + 1, cut_cap));
                 }
