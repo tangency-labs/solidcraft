@@ -12,7 +12,7 @@ use solidcraft_kernel_api::record::brep::{Curve, Curve2};
 use solidcraft_kernel_api::record::projection::PlanarSpline;
 use solidcraft_kernel_api::record::{Plane, Seg2, Vec2};
 
-pub use solidcraft_kernel_api::curves::{CurveAt, CurveOrder, CurveRefused, CurveSample, RimError};
+pub use solidcraft_kernel_api::curves::{CurveAt, CurveOrder, CurveRefused, CurveSample, EllipseArc, RimError};
 pub use solidcraft_kernel_api::record::curve_query::{
     Crossing, CubicPiece, CubicStanding, CurvePoint, CurveRayPoint, FitSplineBounds, PlanarBsplineClosest, PlanePart, PlaneSection,
 };
@@ -115,6 +115,17 @@ pub fn join_curves(a: &Curve, b: &Curve, tolerance: f64) -> Result<Curve, CurveR
         Which::Solidcore => Solidcore.join_curves(a, b, tolerance),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
+    }
+}
+
+/// The elliptical arc a rational quadratic conic runs on, or `None`
+/// ([`Curves::conic_ellipse_arc`]).
+pub fn conic_ellipse_arc(a: Vec2, apex: Vec2, b: Vec2, w: f64) -> Option<EllipseArc> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.conic_ellipse_arc(a, apex, b, w),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
     }
 }
 

@@ -32,6 +32,7 @@ mod boundary;
 mod boundary_network;
 mod bridge;
 pub mod build;
+pub mod checks;
 /// solidcore's fillets and chamfers, made by solidcore: the router's (`crates/kernel`) ask a
 /// registered kernel first.
 pub use blend::{chamfer, chamfer_carrying_face, chamfer_sides, chamfer_sides_carrying_face, fillet, fillet_each, fillet_removing, fillet_setback};
@@ -201,6 +202,7 @@ mod ray_pick;
 pub mod record;
 #[cfg(test)]
 mod record_eval_tests;
+pub mod record_geometry;
 mod repair;
 pub mod route;
 #[cfg(test)]
@@ -357,6 +359,8 @@ pub use build::PathSeg;
 pub use build::canonical_revolve_axis;
 pub use build::level_on_plane;
 pub use build::offset_loop;
+pub use build::path_nearest;
+pub use build::path_plane_normal;
 pub use build::path_polyline;
 pub use build::planar_face_record;
 pub use build::plane_gap;
@@ -497,11 +501,11 @@ pub use meshbody::mesh_body_with_normals;
 pub use meshbody::reduce_mesh;
 pub use native::body_from_smlib;
 pub use native::brep_record;
-pub use native::decode_native_body;
 pub use native::encode_native_body;
 pub use native::native_preview_mesh;
 pub use native::shared_brep_record;
 pub use native::smlib_body;
+pub use native::{RestoreHeld, decode_native_body, decode_native_body_with};
 pub use offset::with_same_surface;
 pub use offset_curve::FaceOffset;
 pub use offset_curve::OffsetFrom;
@@ -563,7 +567,7 @@ pub use repair::RepairRefusal;
 pub use repair::RepairReport;
 pub use repair::SewnGap;
 pub use repair::repair;
-#[cfg(any(test, feature = "backend-loopback"))]
+#[cfg(feature = "backend-loopback")]
 pub(crate) use route::held_kernel;
 pub use sew::EdgeSpec;
 pub use sew::FaceSpec;
@@ -572,7 +576,6 @@ pub use sew::SurfSpec;
 pub use sew::sew;
 pub use sew::sew_touching;
 pub use sew::sew_touching_traced;
-pub use solidcore_ops::MaterialSides;
 pub use solidcore_ops::affine::direction_cosine;
 pub use solidcore_ops::edge_contacts::{Contact, ContactKind, EdgeOnFace, FlushEdges, OpenStretch, RunArc, SideEdges, flush_edges};
 pub use solidcore_ops::error::{DomeRefusal, DomeShape};
@@ -595,6 +598,7 @@ pub use solidcore_tess::GuidedMesh;
 pub use solidcraft_kernel_api as api;
 pub use solidcraft_kernel_api::EdgeExact;
 pub use solidcraft_kernel_api::FaceExact;
+pub use solidcraft_kernel_api::body_values::MaterialSides;
 pub use solidcraft_smlib::hold_a_kernel;
 pub use solidcraft_smlib::start;
 pub use solidcraft_smlib::stop::Stop;
@@ -675,11 +679,27 @@ pub use step_in::wait_for_kept_imports;
 pub use step_in::with_import_store;
 pub use step_out::ExportBody;
 pub use step_out::ExportProduct;
+pub use step_out::PmiDatum;
+pub use step_out::PmiDatumRef;
+pub use step_out::PmiDimension;
+pub use step_out::PmiEdge;
+pub use step_out::PmiFace;
+pub use step_out::PmiFit;
+pub use step_out::PmiItem;
+pub use step_out::PmiMaterial;
+pub use step_out::PmiMeasured;
+pub use step_out::PmiQualifier;
+pub use step_out::PmiSize;
+pub use step_out::PmiTolerance;
+pub use step_out::PmiToleranceKind;
+pub use step_out::PmiZone;
 pub use step_out::StepExport;
 pub use step_out::StepHeader;
+pub use step_out::StepPmi;
 pub use step_out::step_export_bodies;
 pub use step_out::step_export_bodies_with_face_ids;
 pub use step_out::step_export_bodies_with_face_names;
+pub use step_out::step_export_bodies_with_pmi;
 pub use step_out::step_export_products;
 pub use stitch_split::stitch_split;
 pub use surface_extend::ExtendLimit;
@@ -823,96 +843,10 @@ pub use validity::smlib_dump_dir;
 pub use validity::validity;
 pub use vertex_chamfer::chamfer_vertices;
 
-#[derive(Debug, Clone, PartialEq, thiserror::Error)]
-pub enum KernelError {
-    #[error("invalid input: {0}")]
-    Invalid(String),
-    /// A stored B-rep number failed the coordinate ceiling check.
-    #[error("invalid input: {cause}", cause = solidcore_record::brep::Invalid(BREP_COORDINATE_CEILING))]
-    CoordinateCeiling,
-    #[error("the operation failed: {0}")]
-    Failed(String),
-    /// A call of the solidcore wrapper that failed, with the wrapper's error kept as the
-    /// interface's data ([`call_error`]: its words and the status it stands for): `call` names
-    /// the step (`SMLib chamfer: operation`), `error` is what the wrapper gave, and `note` is what
-    /// a caller said after it (the tangent chain a blend cannot end at, a hint), empty where none
-    /// did. The same words as [`KernelError::Failed`] of `{call}: {error}{note}`, so a caller
-    /// reads the cause from `error`'s status and never from the words.
-    #[error("the operation failed: {}", wrapper_words(.call, .error, .note))]
-    Wrapper { call: String, error: solidcraft_kernel_api::CallError, note: String },
-    /// A blend or other size too large for the geometry around it (a smaller size may work);
-    /// shown like any feature that isn't supported yet.
-    #[error("the operation failed: not supported yet: {0}")]
-    TooLarge(String),
-    /// The vendored kernel panicked; the model is unchanged.
-    #[error("kernel internal error: {0}")]
-    Internal(String),
-    /// A lip's band that leaves no sound face beside it.
-    #[error("the operation failed: raising a band: {0}")]
-    Lip(#[from] LipRefusal),
-    /// A repair that has nothing it can do: the part needs none, or SMLib's check fails it for
-    /// what the repair does not fix.
-    #[error("the operation failed: {0}")]
-    Repair(#[from] RepairRefusal),
-    /// A heal of a part's tolerance-scale defects that gave no answer: stopped, or it could not
-    /// run ([`heal_tolerance_defects`]).
-    #[error("the operation failed: {0}")]
-    Heal(#[from] HealFailure),
-    /// A dome the face or the height cannot take.
-    #[error("the operation failed: {0}")]
-    Dome(#[from] DomeRefusal),
-    /// An offset (`op`: a thicken, a shell, an offset) whose wall is thicker than a face curves,
-    /// so the face's offset would fold: SMLib's refusal from solidcore's one construction, with the
-    /// face's least radius of curvature on that side (the kernel's largest wall; the words name it
-    /// as a bound the wall must be under, not as a wall that builds) and a point where the fold
-    /// is proved, where the kernel names them. The same words as an invalid input.
-    #[error("invalid input: {}", fold_words(.op, .largest, .at))]
-    WallFolds { op: String, largest: Option<f64>, at: Option<[f64; 3]> },
-    /// A datum construction the inputs do not allow (parallel planes, a curve that is not a
-    /// circle, ...), as solidcore-ops states it: the caller words it for the construct asked.
-    #[error("invalid input: {0}")]
-    Datum(solidcore_ops::datum::DatumRefusal),
-    /// An operation the route sends to another kernel (`kernel`) that it did not make (`why`:
-    /// it does not take it, failed, or an operand is not its body), refused because the run
-    /// asks for no fallback to solidcore (`SOLIDCRAFT_KERNEL_FALLBACK=refuse`, a measurement).
-    #[error("the operation failed: {op}: the kernel {kernel} {why}, and this run takes no fallback to solidcore")]
-    Refused { op: String, kernel: String, why: String },
-}
-
-/// The words of [`KernelError::WallFolds`] after "invalid input: ". A largest wall that rounds
-/// to 0 mm is a crease or a point where the face has no radius to speak of on that side (two
-/// control points that coincide make one): no wall works there, which the words say instead.
-pub(crate) fn fold_words(op: &str, largest: &Option<f64>, at: &Option<[f64; 3]>) -> String {
-    let mm = blend::trimmed_mm;
-    let place = at.map(|[x, y, z]| format!(" at ({}, {}, {})", mm(x), mm(y), mm(z))).unwrap_or_default();
-    match largest {
-        Some(w) if mm(*w) == "0" => format!(
-            "{op}: the face comes to a sharp crease or point{place}, where it curves with a radius under 0.000001 mm on that side, so the face's offset would fold there at any wall on that side (control points that coincide make such a crease); make the face smooth there by moving those control points apart"
-        ),
-        Some(w) => format!(
-            "{op}: the wall is thicker than the face curves{place}, so the face's offset would fold there; on that side the wall must be thinner than {} mm",
-            mm(fold_wall_bound(*w))
-        ),
-        None => format!("{op}: the wall is thicker than a face curves{place}, so the face's offset would fold there"),
-    }
-}
-
-/// The bound a fold refusal names for a face whose least radius of curvature on the wall's side
-/// is `radius` (the kernel's largest wall): a wall must be thinner than the radius, since a wall
-/// of the radius or more folds or collapses the face's offset there (#20781). It is a bound, not
-/// a wall that builds: under it the face's offset does not fold, and the rest of the offset is
-/// still to be built. Rounded UP to a hundredth of a millimetre (to two significant figures under
-/// 0.1 mm), so that "thinner than" stays true of the radius itself: the least multiple of that
-/// step at or above `radius`. 0.668634 names 0.67, 0.25 names 0.25.
-pub(crate) fn fold_wall_bound(radius: f64) -> f64 {
-    if !(radius.is_finite() && radius > 0.0) {
-        return radius;
-    }
-    // the step in micrometres: 10 from 0.1 mm up, else a tenth of the radius's leading digit
-    let um = radius * 1000.0;
-    let step = if radius >= 0.1 { 10.0 } else { 10f64.powf(um.log10().floor() - 1.0) };
-    (um / step).ceil() * step / 1000.0
-}
+pub(crate) use solidcraft_kernel_api::error::{BREP_COORDINATE_CEILING, wrapper_words};
+/// The application's error, kernel-api's ([`solidcraft_kernel_api::error`]): solidcore's causes
+/// turn into it here (`smlib_error`, `call_error`, `tess_error`).
+pub use solidcraft_kernel_api::error::{KernelError, Result};
 
 /// A failed call of the solidcore wrapper as the interface keeps it ([`KernelError::Wrapper`]):
 /// its words, and the status it stands for: SMLib's own ([`solidcraft_smlib::Error::Status`]), or
@@ -931,35 +865,17 @@ pub(crate) fn call_error(error: &solidcraft_smlib::Error) -> solidcraft_kernel_a
     solidcraft_kernel_api::CallError { words: error.to_string(), status }
 }
 
-/// The words of [`KernelError::Wrapper`] after "the operation failed: ".
-pub(crate) fn wrapper_words(call: &str, error: &solidcraft_kernel_api::CallError, note: &str) -> String {
-    format!("{call}: {error}{note}")
-}
-
-pub type Result<T> = std::result::Result<T, KernelError>;
-
-const BREP_COORDINATE_CEILING: &str = "non-finite or excessive coordinate";
-
 /// Most guide rails a loft takes. solidcore states the same limit (`solidcore::sweep::loft_rails`);
 /// the kernel does not depend on solidcore, so the number is repeated here.
 pub const MAX_LOFT_RAILS: usize = 16;
 
 /// The mesher's error as the kernel's: the same words.
-/// An order the kernels do not build (`Continuity::built_by`) is invalid input.
-impl From<solidcraft_kernel_api::NotBuilt> for KernelError {
-    fn from(e: solidcraft_kernel_api::NotBuilt) -> Self {
-        KernelError::Invalid(e.0)
-    }
-}
-
-impl From<solidcore_tess::TessError> for KernelError {
-    fn from(e: solidcore_tess::TessError) -> KernelError {
-        match e {
-            solidcore_tess::TessError::Invalid(m) => KernelError::Invalid(m),
-            solidcore_tess::TessError::Failed(m) => KernelError::Failed(m),
-            solidcore_tess::TessError::Internal(m) => KernelError::Internal(m),
-            e @ solidcore_tess::TessError::TooManyVertices { .. } => KernelError::TooLarge(e.to_string()),
-        }
+pub(crate) fn tess_error(e: solidcore_tess::TessError) -> KernelError {
+    match e {
+        solidcore_tess::TessError::Invalid(m) => KernelError::Invalid(m),
+        solidcore_tess::TessError::Failed(m) => KernelError::Failed(m),
+        solidcore_tess::TessError::Internal(m) => KernelError::Internal(m),
+        e @ solidcore_tess::TessError::TooManyVertices { .. } => KernelError::TooLarge(e.to_string()),
     }
 }
 
@@ -971,7 +887,7 @@ pub(crate) trait Cause: std::fmt::Display {
         None
     }
 
-    /// The wrapper's error, when the cause is one: [`KernelError::smlib`] keeps it whole.
+    /// The wrapper's error, when the cause is one: [`smlib_error`] keeps it whole.
     fn wrapper(&self) -> Option<&solidcraft_smlib::Error> {
         None
     }
@@ -1007,64 +923,16 @@ impl<T: Cause + ?Sized> Cause for &T {
     }
 }
 
-impl KernelError {
-    /// A kernel step's failure, `context` before its cause: a panic the solidcore wrapper caught
-    /// (its kernel replaced by a fresh one) stays an internal error ([`KernelError::Internal`]),
-    /// so the engine reports it as one; any other error of the wrapper is the operation's failure
-    /// with that error kept whole ([`KernelError::Wrapper`]), and any other cause the operation's
-    /// failure in its words.
-    pub(crate) fn smlib(context: impl std::fmt::Display, e: impl Cause) -> KernelError {
-        match (e.panic(), e.wrapper()) {
-            (Some(m), _) => KernelError::Internal(format!("{context}: {m}")),
-            (None, Some(error)) => KernelError::Wrapper { call: context.to_string(), error: call_error(error), note: String::new() },
-            (None, None) => KernelError::Failed(format!("{context}: {e}")),
-        }
-    }
-
-    /// The words after "the operation failed: " of the operation's failure:
-    /// [`KernelError::Failed`]'s, or a failed call of the solidcore wrapper's
-    /// ([`KernelError::Wrapper`]). `None` for any other error.
-    pub fn failed_words(&self) -> Option<String> {
-        match self {
-            KernelError::Failed(m) => Some(m.clone()),
-            KernelError::Wrapper { call, error, note } => Some(wrapper_words(call, error, note)),
-            _ => None,
-        }
-    }
-
-    /// The operation's failure ([`KernelError::Failed`], [`KernelError::Wrapper`]) with `words`
-    /// said after its own; a failed wrapper call keeps its error whole. Any other error as it is.
-    #[must_use]
-    pub fn failed_and(self, words: &str) -> KernelError {
-        match self {
-            KernelError::Failed(m) => KernelError::Failed(m + words),
-            KernelError::Wrapper { call, error, note } => KernelError::Wrapper { call, error, note: note + words },
-            e => e,
-        }
-    }
-
-    /// The status a failed call of the solidcore wrapper ([`KernelError::Wrapper`]) stands for,
-    /// as [`call_error`] read it from the wrapper's error. `None` for a wrapper error that names
-    /// none, and for every other error.
-    pub fn wrapper_status(&self) -> Option<i32> {
-        let KernelError::Wrapper { error, .. } = self else { return None };
-        error.status
-    }
-
-    /// The largest fitting size in mm named by a [`KernelError::TooLarge`] refusal, if any.
-    pub fn largest_fit(&self) -> Option<f64> {
-        match self {
-            KernelError::TooLarge(why) => blend::named_fit(why),
-            _ => None,
-        }
-    }
-
-    /// The typed largest fitting size named by a [`KernelError::TooLarge`] refusal, if any.
-    pub fn blend_fit(&self) -> Option<BlendFit> {
-        match self {
-            KernelError::TooLarge(why) => blend::named_blend_fit(why),
-            _ => None,
-        }
+/// A kernel step's failure, `context` before its cause: a panic the solidcore wrapper caught
+/// (its kernel replaced by a fresh one) stays an internal error ([`KernelError::Internal`]),
+/// so the engine reports it as one; any other error of the wrapper is the operation's failure
+/// with that error kept whole ([`KernelError::Wrapper`]), and any other cause the operation's
+/// failure in its words.
+pub(crate) fn smlib_error(context: impl std::fmt::Display, e: impl Cause) -> KernelError {
+    match (e.panic(), e.wrapper()) {
+        (Some(m), _) => KernelError::Internal(format!("{context}: {m}")),
+        (None, Some(error)) => KernelError::Wrapper { call: context.to_string(), error: call_error(error), note: String::new() },
+        (None, None) => KernelError::Failed(format!("{context}: {e}")),
     }
 }
 
@@ -1086,7 +954,7 @@ pub fn guarded() -> bool {
 /// A panic inside a solidcore call, caught there and reported as the kernel's internal error
 /// ([`KernelError::Internal`]): the crash-report check (`diagnostics.crash_test`'s kernel mode).
 pub fn crash_test() -> Result<()> {
-    solidcraft_smlib::crash_test().map_err(|e| KernelError::smlib("crash test", e))
+    solidcraft_smlib::crash_test().map_err(|e| crate::smlib_error("crash test", e))
 }
 
 /// Is this thread a Rayon pool thread?
