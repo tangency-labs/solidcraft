@@ -1605,7 +1605,7 @@ fn analytic_nurb_slack(
             _ => return Ok(None),
         },
         SurfaceKind::SurfOfRevolution(r) => Some(r.position.origin()),
-        SurfaceKind::SurfOfExtrusion(e) => Some(e.origin),
+        SurfaceKind::SurfOfExtrusion(e) => Some(e.origin()),
         _ => return Ok(None),
     };
     let Some(nurb) = form.gw_nurb() else {
