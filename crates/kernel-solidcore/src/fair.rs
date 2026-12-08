@@ -970,8 +970,8 @@ fn held_face(surface: &b::Surface, opts: &FairOptions) -> Result<Option<FairRepo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solidcore_ops::eval_curve::ExactCurve;
     use solidcraft_geom::prelude::*;
-    use solidcraft_kernel_services::brep::eval::CurveEval;
 
     /// A clamped uniform knot vector over `[0, spans]` of degree `degree`: `spans + degree`
     /// control points.
@@ -1268,7 +1268,7 @@ mod tests {
         let tolerance = 5.0;
         let opts = FairOptions::new(1.0, 8, false, tolerance).unwrap();
         let (faired, report) = fair_bspline_curve(&curve, &opts).unwrap();
-        let (fe, ce) = (CurveEval::new(&faired).unwrap(), CurveEval::new(&curve).unwrap());
+        let (fe, ce) = (ExactCurve::read(&faired).unwrap(), ExactCurve::read(&curve).unwrap());
         let mut off = 0.0f64;
         for k in 0..=64 {
             let t = 9.0 * f64::from(k) / 64.0;

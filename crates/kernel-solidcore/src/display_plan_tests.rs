@@ -6,9 +6,10 @@ use solidcraft_geom::Mesh;
 
 use solidcore_record::brep::Curve;
 use solidcore_tess::PlanStats;
+use solidcore_tess::TessPlan;
 use solidcraft_geom::prelude::*;
-use solidcraft_geom::tess::TessPlan;
 use solidcraft_geom::tess::from_kernel;
+use solidcraft_kernel_api::DisplayPlan as _;
 
 use crate::history::BodyHistory;
 use crate::{Body, BoolOp};
@@ -485,7 +486,7 @@ fn iso_groove(p: f64, d: f64, wall: f64, internal: bool) -> [(f64, f64); 4] {
 /// parabolic segment) that flat triangles bridge rather than follow: a face no wider than its
 /// chords sag (the thread's crest band where it runs out through the block's end, 0.06 mm sag
 /// at 0.1) takes up to that much more or less area however it is triangulated inside.
-fn assert_faces_lie_flat(name: &str, plan: &solidcraft_geom::tess::TessPlan, tol: f64) {
+fn assert_faces_lie_flat(name: &str, plan: &TessPlan, tol: f64) {
     for fp in &plan.faces {
         let Some(s) = fp.surface.and_then(|i| plan.surfaces.get(i as usize)) else { continue };
         let at = |i: u32| {
@@ -558,7 +559,11 @@ fn a_modelled_thread_in_a_bore_meshes_inside_its_block() {
         let m = closed_display_mesh("thread in a bore", &body, tol);
         let chord = max_chord(&body, &m);
         assert!(chord <= tol * 1.05, "thread in a bore at {tol}: chord {chord}");
-        assert_faces_lie_flat("thread in a bore", &ok(body.mesh_plan(&crate::MeshTolerance { chord: tol, angle: Some(crate::DISPLAY_ANGLE) })), tol);
+        assert_faces_lie_flat(
+            "thread in a bore",
+            &TessPlan::from_data(&ok(body.mesh_plan(&crate::MeshTolerance { chord: tol, angle: Some(crate::DISPLAY_ANGLE) }))),
+            tol,
+        );
     }
 }
 
@@ -583,7 +588,11 @@ fn a_thread_root_band_running_out_through_an_end_face_lies_on_its_surface() {
         let chord = max_chord(&body, &m);
         assert!(chord <= tol * 1.05, "thread run out at {tol}: chord {chord}");
         assert!(m.triangles.len() < 60_000, "thread run out at {tol}: {} triangles", m.triangles.len());
-        assert_faces_lie_flat("thread run out", &ok(body.mesh_plan(&crate::MeshTolerance { chord: tol, angle: Some(crate::DISPLAY_ANGLE) })), tol);
+        assert_faces_lie_flat(
+            "thread run out",
+            &TessPlan::from_data(&ok(body.mesh_plan(&crate::MeshTolerance { chord: tol, angle: Some(crate::DISPLAY_ANGLE) }))),
+            tol,
+        );
     }
 }
 
@@ -923,7 +932,7 @@ fn public_exact_face_and_edge_adapters_preserve_boundaries_and_parameters() {
         let ids: Vec<_> = (0..mesh.edges.len()).collect();
         let curves = crate::edge_geometry(&body, &ids).unwrap();
         for ((curve, polyline), source) in curves.iter().zip(&mesh.edges).zip(&body.record().edges) {
-            let exact = solidcraft_kernel_services::brep::eval::CurveEval::new(source.parameters()).unwrap();
+            let exact = solidcore_ops::eval_curve::ExactCurve::read(source.parameters()).unwrap();
             for fraction in [0.0, 0.21, 0.67, 1.0] {
                 let [a, b] = source.interval;
                 let parameter = a * (1.0 - fraction) + b * fraction;
