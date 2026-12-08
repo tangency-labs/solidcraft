@@ -131,7 +131,7 @@ mod tests {
 
     #[test]
     fn break_view_uses_its_drawing_artwork_as_an_implemented_command() {
-        let command = solidcraft_engine::find_command("drawing.view.break").unwrap();
+        let command = solidcraft_engine_app::find_command("drawing.view.break").unwrap();
         assert!(command.planned.is_none());
         assert_eq!(command.icon, "drawing_view_break");
         assert_eq!(solidcraft_engine::cmd::drawing_icon(command.id), Some(command.icon));
