@@ -828,6 +828,8 @@ pub const SECTIONS: &[Section] = &[
         promoted: 2,
         ids: &["mesh.reduce", "mesh.convert", "mesh.section_stack", "file.insert_mesh", "file.save_mesh"],
     },
+    // Assemble mode (#28099): drag parts into place, and spin free ones, until Finish.
+    Section { tab: "ASSEMBLE", panel: "ASSEMBLE MODE", promoted: 2, ids: &["assemble.begin", "assemble.finish"] },
     Section {
         tab: "ASSEMBLE",
         panel: "COMPONENTS",
@@ -1166,6 +1168,8 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("annotation.frame.add", "GD&T"),
     ("annotation.plane.add", "Plane"),
     ("appearance.assign", "Appearance"),
+    ("assemble.begin", "Start"),
+    ("assemble.finish", "Finish"),
     ("component.activate.parent", "Parent"),
     ("component.capture_position", "Capture Pos."),
     ("component.create", "New Comp."),

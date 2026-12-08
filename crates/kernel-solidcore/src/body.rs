@@ -3065,7 +3065,8 @@ impl Body {
     /// hold, and the cache's budget binds near where its memory does (#19629). A lazily moved
     /// copy is counted by its source record, which it will match once made, and is not made for
     /// this. A body another kernel holds is counted by the topology its kernel gives
-    /// ([`Body::topology`]) alone, with no record made for it.
+    /// ([`Body::topology`]) and the bytes its kernel keeps for its geometry
+    /// ([`solidcraft_kernel_api::HeldBody::geometry_bytes`]), with no record made for it.
     pub fn retained_bytes(&self) -> usize {
         use crate::topology::BodyTopology;
         if let Some(m) = &self.mesh {
@@ -3080,7 +3081,7 @@ impl Body {
         let by_topology = topology.face_count().saturating_mul(2048).saturating_add(topology.loop_places().saturating_mul(512 + 96));
         match topology {
             BodyTopology::Record(record) => by_topology.saturating_add(record.heap_bytes()).saturating_add(std::mem::size_of::<Brep>()),
-            BodyTopology::Held(_) => by_topology,
+            BodyTopology::Held(_) => by_topology.saturating_add(self.held_body().and_then(|h| h.geometry_bytes()).unwrap_or(0)),
         }
     }
 
