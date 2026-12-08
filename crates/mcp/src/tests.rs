@@ -2334,6 +2334,65 @@ fn execute_delta_reports_what_each_step_did() {
     assert!(rel(volume(&mut s), before) < 1e-12, "a refused delta runs nothing");
 }
 
+/// Step mode in `batch`: every step that keeps an undo step gets its own delta, measured against
+/// the step before. Each Ø5 hole through the 10 mm box takes π·2.5²·10 mm³ and adds one face. A
+/// read in between gets none and changes nothing. `edit.undo` keeps no undo step, so it gets no
+/// delta, but it puts the second hole back: the hole after it must be measured against the design
+/// the undo left (one hole), not the one before the undo (two), or it would show no change at all.
+/// A server in step mode adds the delta without being asked, and `delta: false` still turns it off.
+#[test]
+fn batch_delta_per_step_and_step_mode() {
+    let mut s = Server::new(Box::new(Headless::default())).with_options(crate::Options { step_mode: true, ..Default::default() });
+    let hole = std::f64::consts::PI * 2.5 * 2.5 * 10.0;
+    let r = tool(
+        &mut s,
+        "batch",
+        json!({"rollback": false, "verbose": false, "timings": true, "commands": [
+            {"command": "solid.box", "params": {"length": 40, "width": 30, "height": 10, "corner": [0, 0, 0]}},
+            {"command": "solid.hole", "params": {"position": [10, 10, 10], "diameter": 5, "depth": 10}},
+            {"command": "inspect.measure", "params": {}},
+            {"command": "solid.hole", "params": {"position": [30, 20, 10], "diameter": 5, "depth": 10}},
+            {"command": "edit.undo", "params": {}},
+            {"command": "solid.hole", "params": {"position": [30, 10, 10], "diameter": 5, "depth": 10}},
+        ]}),
+    );
+    let results = r["results"].as_array().unwrap();
+    assert_eq!(results.len(), 6, "{r}");
+    let d = &results[0]["delta"];
+    assert_eq!(d["bodies"]["added"][0]["name"], "Body1", "{d}");
+    assert!(rel(d["total"]["volume_change_mm3"].as_f64().unwrap(), 12000.0) < 1e-9, "{d}");
+    for i in [1, 3, 5] {
+        let d = &results[i]["delta"];
+        assert_eq!(d["valid"], true, "step {i}: {d}");
+        let changed = &d["bodies"]["changed"][0];
+        assert_eq!(changed["name"], "Body1", "step {i}: {d}");
+        assert!(rel(changed["volume_change_mm3"].as_f64().unwrap(), -hole) < 1e-6, "step {i}: {d}");
+        assert_eq!(changed["faces_change"], 1, "step {i}: {d}");
+    }
+    assert!(rel(results[5]["delta"]["total"]["volume_mm3"].as_f64().unwrap(), 12000.0 - 2.0 * hole) < 1e-6, "{r}");
+    for i in [2, 4] {
+        assert!(results[i].get("delta").is_none(), "step {i} keeps no undo step: {r}");
+    }
+    let timings = r["timings"].as_array().unwrap();
+    assert!(timings.iter().all(|row| row.get("delta_ms").is_some() == [0, 1, 3, 5].contains(&row["index"].as_u64().unwrap())), "{r}");
+
+    let r = tool(
+        &mut s,
+        "batch",
+        json!({"delta": false, "commands": [{"command": "solid.box", "params": {"length": 1, "width": 1, "height": 1, "corner": [50, 0, 0]}}]}),
+    );
+    assert!(r["results"][0].get("delta").is_none(), "{r}");
+    let r = tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 1, "width": 1, "height": 1, "corner": [60, 0, 0]}}));
+    assert_eq!(r["delta"]["bodies"]["added"].as_array().map(Vec::len), Some(1), "step mode adds it unasked: {r}");
+    let defs = crate::tool_definitions_with(crate::Options { step_mode: true, ..Default::default() });
+    let batch = defs.iter().find(|t| t["name"] == "batch").unwrap();
+    assert!(batch["inputSchema"]["properties"]["delta"]["description"].as_str().unwrap().contains("step mode"), "{batch}");
+
+    let mut plain = server();
+    let r = tool(&mut plain, "execute", json!({"command": "solid.box", "params": {"length": 1, "width": 1, "height": 1}}));
+    assert!(r.get("delta").is_none(), "off unless asked: {r}");
+}
+
 #[test]
 fn helper_sketches_can_be_hidden() {
     let mut s = server();
