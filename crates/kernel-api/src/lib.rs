@@ -61,6 +61,7 @@ pub mod forms;
 pub mod hatch;
 pub mod held;
 pub mod history;
+pub mod import;
 pub mod lines;
 pub mod look;
 pub mod measure;
@@ -102,6 +103,7 @@ pub use held::{
     EdgeExact, EdgeTaper, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldMass, HeldMesh,
     HeldMorph, HeldPlane, HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology, RadiusLaw, StoredBody, Validity,
 };
+pub use import::{ImportCheckProgress, ImportCheckStage, ImportIssue, IssueKind, LeftOut, StepMetadata, StepNode};
 pub use lines::Lines;
 pub use measure::{BodyMeasure, MassMeasure, Measures, TopoCounts};
 pub use modelling::{

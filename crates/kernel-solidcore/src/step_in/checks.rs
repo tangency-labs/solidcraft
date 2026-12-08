@@ -26,7 +26,7 @@ use std::sync::{
 
 use std::collections::HashMap;
 
-use super::{IDENTITY, ImportIssue, ImportedBody, IssueKind, M4, parallel};
+use super::{IDENTITY, ImportCheckProgress, ImportCheckStage, ImportIssue, ImportedBody, IssueKind, M4, parallel};
 use crate::body::Body;
 use crate::validation::CheckFailure;
 
@@ -480,26 +480,6 @@ pub(super) type AfterEnd = Box<dyn FnOnce(Ended) + Send>;
 /// A new run's number, which names its row in the operations panel.
 static NEXT_RUN: AtomicU64 = AtomicU64::new(1);
 
-/// Which of an import's two background stages is under way.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ImportCheckStage {
-    /// SMLib's check of the parts, one or more at a time.
-    Checking,
-    /// Healing the parts the checks failed.
-    Healing,
-}
-
-/// How far an import's background checks are, for a window's operations panel.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ImportCheckProgress {
-    /// The stage under way.
-    pub stage: ImportCheckStage,
-    /// Parts (or, healing, items) finished of `total`.
-    pub done: usize,
-    pub total: usize,
-    /// A token stopped the run: it is finishing, and nothing it finds is kept.
-    pub cancelled: bool,
-}
 struct Shared {
     /// The run's number: names its row in the operations panel while it runs, so a later check
     /// of the same import is not taken for this one.
