@@ -313,6 +313,7 @@ doesn't change the last known login state.
 | OpenCode | `npm install -g opencode-ai` (`opencode acp`) |
 | Mistral Vibe | `uv tool install mistral-vibe` (`vibe-acp`) |
 | XAI Grok | [Grok Build installer](https://docs.x.ai/build/overview), then `grok login` (`grok agent stdio` speaks ACP) |
+| omp | `bun install -g @oh-my-pi/pi-coding-agent` (`omp acp`) |
 | GitHub Copilot CLI, Qwen Code, goose | listed with their install command when missing |
 
 The panel lists agents that aren't installed with their install command and a **Copy** button.
@@ -352,7 +353,12 @@ These permissions apply to SolidCraft for your user account:
   network access, including making an enabled control server reachable from the host.
 
 Restart SolidCraft after applying the override. Other agents or installation folders
-may need different filesystem permissions.
+may need different filesystem permissions. omp, installed with bun, needs its program folder
+and its settings folder:
+
+```sh
+flatpak override --user io.tangencylabs.solidcraft --filesystem=~/.bun/bin:ro --filesystem=~/.omp --share=network
+```
 
 Starting from a computer with no Node, these steps set up Claude Code for the Flatpak. They were
 tested on Linux Mint:
