@@ -762,3 +762,77 @@ fn a_bottom_moves_out_past_two_pins_overlapping_or_apart() {
         bottom_moved_past_two_pins(y, 0.07);
     }
 }
+
+/// tangency-labs/solidcraft#25355: the pins touch exactly (y 0.07), side to side along the
+/// line x 1.5, y 0, and share no area, so the bottom moved out 0.07 leaves
+/// 4 x 4 x 1.07 + 2 pi 0.07^2 0.07 = 17.12 + 0.0021551326 = 17.1221551326 (and moved in 0.05,
+/// 16 x 0.95 + 2 pi 0.07^2 0.19). The move was refused before anything changed: the boolean
+/// splits each pin's side in two at the touch, so at the touch on the bottom four cylinder
+/// faces meet, two pieces of each pin's cylinder, and the extension reach had no bound for a
+/// corner of three quadrics unless every two are parallel.
+#[test]
+fn a_bottom_moves_past_two_pins_that_touch() {
+    let want = 17.12 + 0.07 * 2.0 * PI * 0.0049;
+    assert!(
+        (want - 17.122_155_132_6).abs() < 1e-9,
+        "the closed form {want}"
+    );
+    assert!(
+        lens(0.07, 0.07).abs() < 1e-18,
+        "touching pins share no area"
+    );
+    bottom_moved_past_two_pins(0.07, 0.07);
+    bottom_moved_past_two_pins(0.07, -0.05);
+}
+
+/// #25285's review: a wall across the touch that the operation moves too is checked on its new
+/// surface. The touching pins of #25355 with the bottom and the first pin's side (about
+/// y -0.07) moved in 0.01: the bottom rises to z 0.01 and that side to radius 0.06, so the
+/// pins part by 0.01 at the moved bottom and both stand from z -0.14 to z 0.01, 0.15 long:
+/// 16 x 0.99 + 0.15 pi (0.07^2 + 0.06^2) = 15.84 + 0.15 pi 0.0085 = 15.8440055306.
+#[test]
+fn a_bottom_moved_in_with_one_touching_pins_side_parts_the_pins() {
+    let want = 16.0 * 0.99 + 0.15 * PI * (0.0049 + 0.0036);
+    assert!(
+        (want - 15.844_005_530_6).abs() < 1e-9,
+        "the closed form {want}"
+    );
+    // the kernel SolidCraft runs (every fix on)
+    let mut k = Kernel {
+        fixes: solidcore::kernel::UpstreamFixes::all(),
+        ..Kernel::default()
+    };
+    let mut b = block_with_two_pins(&mut k, 0.07);
+    let bottom = b
+        .face_list()
+        .iter()
+        .copied()
+        .filter(|&f| is_plane(&b, f) && face_points(&b, f).iter().all(|p| p.z.abs() < 1e-9));
+    // the first pin's side: its faces lie at y <= 0, the touch at y 0 included
+    let side = b.face_list().iter().copied().filter(|&f| {
+        let points = face_points(&b, f);
+        !is_plane(&b, f) && points.iter().all(|p| p.y <= 1e-9) && points.iter().any(|p| p.y < -1e-9)
+    });
+    let moved: Vec<FaceId> = bottom.chain(side).collect();
+    assert!(
+        moved.len() >= 2,
+        "the bottom and the first pin's side: {moved:?}"
+    );
+    let mut ex = OffsetFacesExecutive::new();
+    let done = ex.offset_faces(&mut k, &mut b, &moved, -0.01);
+    assert!(done.is_ok(), "{done:?}: {:?} {}", ex.refusal(), ex.reason());
+    assert!(brep_is_manifold_solid(&b).unwrap());
+    // the pins part, so the moved bottom (z 0.01) is bounded by three loops: the block's
+    // outline and one round each pin, which no longer touch
+    let top = b
+        .face_list()
+        .iter()
+        .copied()
+        .find(|&f| is_plane(&b, f) && face_points(&b, f).iter().all(|p| (p.z - 0.01).abs() < 1e-9))
+        .unwrap();
+    let fu = face2::upward_faceuse(&b, top).unwrap().unwrap();
+    let loops = b.faceuse(fu).unwrap().loopuses.len();
+    assert_eq!(loops, 3, "the moved bottom's loops");
+    let got = volume(&k, &mut b);
+    assert!(near(got, want, 1e-9), "volume {got}, want {want}");
+}

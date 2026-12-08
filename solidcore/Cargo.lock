@@ -36,6 +36,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "cad-geom"
+version = "0.1.0"
+dependencies = [
+ "cad-nurbs",
+ "cad-values",
+ "serde",
+]
+
+[[package]]
+name = "cad-mesh"
+version = "0.1.0"
+dependencies = [
+ "cad-values",
+ "serde",
+]
+
+[[package]]
+name = "cad-nurbs"
+version = "0.1.0"
+dependencies = [
+ "solidcore-numerics",
+]
+
+[[package]]
+name = "cad-refusals"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "cad-values"
 version = "0.1.0"
 dependencies = [
@@ -198,8 +229,7 @@ dependencies = [
  "solidcore",
  "solidcore-record",
  "solidcore-ssi",
- "ssi",
- "step-export",
+ "solidcore-step-export",
 ]
 
 [[package]]
@@ -263,13 +293,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
-]
-
-[[package]]
-name = "nurbs-grid-mesh"
-version = "0.1.0"
-dependencies = [
- "solidcore",
 ]
 
 [[package]]
@@ -385,9 +408,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -425,7 +448,21 @@ version = "1.0.1"
 dependencies = [
  "serde",
  "serde_json",
+ "solidcore-blend",
+ "solidcore-deform",
  "solidcore-kernel",
+ "solidcore-numerics",
+ "solidcore-offset",
+ "solidcore-sweep",
+]
+
+[[package]]
+name = "solidcore-blend"
+version = "1.0.1"
+dependencies = [
+ "serde_json",
+ "solidcore-kernel",
+ "solidcore-sweep",
 ]
 
 [[package]]
@@ -452,19 +489,51 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcore-deform"
+version = "1.0.1"
+dependencies = [
+ "solidcore-kernel",
+]
+
+[[package]]
+name = "solidcore-failure"
+version = "0.1.0"
+
+[[package]]
 name = "solidcore-kernel"
 version = "1.0.1"
 dependencies = [
+ "cad-geom",
+ "cad-nurbs",
+ "cad-refusals",
  "serde",
  "serde_json",
+ "solidcore-failure",
  "spade",
  "thiserror",
+]
+
+[[package]]
+name = "solidcore-numerics"
+version = "0.1.0"
+
+[[package]]
+name = "solidcore-offset"
+version = "1.0.1"
+dependencies = [
+ "serde_json",
+ "solidcore-blend",
+ "solidcore-kernel",
+ "solidcore-sweep",
 ]
 
 [[package]]
 name = "solidcore-ops"
 version = "0.1.0"
 dependencies = [
+ "cad-geom",
+ "cad-nurbs",
+ "cad-refusals",
  "flate2",
  "serde",
  "serde_json",
@@ -489,7 +558,6 @@ name = "solidcore-ssi"
 version = "0.1.0"
 dependencies = [
  "solidcore",
- "ssi",
 ]
 
 [[package]]
@@ -503,9 +571,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcore-step-export"
+version = "0.1.0"
+dependencies = [
+ "solidcore",
+ "solidcore-record",
+]
+
+[[package]]
+name = "solidcore-sweep"
+version = "1.0.1"
+dependencies = [
+ "solidcore-kernel",
+]
+
+[[package]]
 name = "solidcore-tess"
 version = "0.1.0"
 dependencies = [
+ "cad-mesh",
  "flate2",
  "rayon",
  "serde",
@@ -528,21 +612,6 @@ dependencies = [
  "num-traits",
  "robust",
  "smallvec",
-]
-
-[[package]]
-name = "ssi"
-version = "0.1.0"
-dependencies = [
- "solidcore",
-]
-
-[[package]]
-name = "step-export"
-version = "0.1.0"
-dependencies = [
- "solidcore",
- "solidcore-record",
 ]
 
 [[package]]
@@ -597,6 +666,9 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 [[package]]
 name = "xtask"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "zlib-rs"

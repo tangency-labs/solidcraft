@@ -2,8 +2,8 @@
 
 use std::collections::BTreeMap;
 
+use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
 use crate::expr::{Kind, Value};
@@ -19,11 +19,16 @@ pub struct PlateMember {
 }
 
 /// The frame member line whose face supports a plate, so frame edits move it with that member;
-/// `None` when the face does not come from a Frame Member.
+/// `None` when the face does not belong to a body directly produced by a Frame Member (such as a
+/// plain solid or a patterned copy of a member).
 pub fn plate_member(doc: &Document, state: &ModelState, plane: &crate::PlaneRef) -> Result<Option<PlateMember>> {
     let anchor = crate::face_anchor::plane_face_anchor(plane).ok_or_else(|| invalid("plate support needs a persistent face"))?;
     let source = doc.feature(anchor.target.origin_feature).ok_or_else(|| invalid("plate support producer no longer exists"))?;
     if !matches!(&source.kind, FeatureKind::FrameMember { .. }) {
+        return Ok(None);
+    }
+    let body = state.body(&anchor.target.body).ok_or_else(|| invalid("plate support body no longer exists"))?;
+    if body.feature != source.id {
         return Ok(None);
     }
     let line = crate::frame::member_of_body(doc, state, source, &anchor.target.body)?

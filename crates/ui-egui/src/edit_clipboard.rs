@@ -667,7 +667,7 @@ pub fn paste_into(app: &mut SolveApp, at: Option<Pos2>, new_copy: bool, into: Op
 /// Place the copied design's origin on the pointed solid surface, otherwise its parent's
 /// XY plane. With no viewport point or a parallel/behind-camera ray, use the parent origin.
 fn paste_placement(app: &SolveApp, at: Option<Pos2>) -> (Vec<u64>, [f64; 3]) {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::doc;
     let path = app.session.active_occurrence_path.clone().unwrap_or_else(|| app.session.doc.first_path(app.session.active_component));
     let frame = app.session.occurrence_placement(&path).map(|p| p.world).unwrap_or(doc::IDENTITY);
@@ -824,11 +824,12 @@ const MIDDLE_PASTE_WINDOW: f64 = 0.3;
 
 /// The frame's Copy, Cut and Paste events (and Ctrl+C / Ctrl+X / Ctrl+V sent as key presses), plus any
 /// clipboard text a menu's Copy left. Called by the global shortcuts when no text field has the
-/// keyboard.
-pub fn handle(app: &mut SolveApp, ctx: &egui::Context) {
+/// keyboard. Returns the sorted indices in the remaining pressed-key stream where a handled clipboard
+/// event occurred, so the shortcut loop resets `app.last_escape` in exact event order.
+pub fn handle(app: &mut SolveApp, ctx: &egui::Context) -> Vec<usize> {
     let release_id = egui::Id::unique("edit_clipboard_middle_release");
     let last_release = ctx.data(|d| d.get_temp::<f64>(release_id));
-    let (copies, cuts, pastes, shift, pointer, release) = ctx.input(|i| {
+    let (copies, cuts, pastes, shift, pointer, release, escape_reset_at) = ctx.input_mut(|i| {
         let mut copies = 0;
         let mut cuts = 0;
         let mut pastes = 0;
@@ -851,23 +852,61 @@ pub fn handle(app: &mut SolveApp, ctx: &egui::Context) {
         } else {
             last_release
         };
+        let keep = |e: &egui::Event| match e {
+            egui::Event::Copy | egui::Event::Cut => false,
+            egui::Event::Paste(_) if !middle_navigation => false,
+            egui::Event::Key { key: egui::Key::C | egui::Key::X, pressed: true, modifiers, .. }
+                if modifiers.command && !modifiers.shift && !modifiers.alt =>
+            {
+                false
+            }
+            egui::Event::Key { key: egui::Key::V, pressed: true, modifiers, .. } if modifiers.command && !modifiers.alt => false,
+            _ => true,
+        };
+        let mut kept_pressed = 0usize;
+        let mut escape_reset_at = Vec::new();
         for e in &i.events {
-            match e {
-                egui::Event::Copy => copies += 1,
-                egui::Event::Cut => cuts += 1,
-                egui::Event::Paste(_) if !middle_navigation => pastes += 1,
+            let handled = match e {
+                egui::Event::Copy => {
+                    copies += 1;
+                    true
+                }
+                egui::Event::Cut => {
+                    cuts += 1;
+                    true
+                }
+                egui::Event::Paste(_) if !middle_navigation => {
+                    pastes += 1;
+                    true
+                }
                 egui::Event::Key { key: egui::Key::C, pressed: true, modifiers, .. } if modifiers.command && !modifiers.shift && !modifiers.alt => {
-                    copies += 1
+                    copies += 1;
+                    true
                 }
                 egui::Event::Key { key: egui::Key::X, pressed: true, modifiers, .. } if modifiers.command && !modifiers.shift && !modifiers.alt => {
-                    cuts += 1
+                    cuts += 1;
+                    true
                 }
-                egui::Event::Key { key: egui::Key::V, pressed: true, modifiers, .. } if modifiers.command && !modifiers.alt => pastes += 1,
-                _ => {}
+                egui::Event::Key { key: egui::Key::V, pressed: true, modifiers, .. } if modifiers.command && !modifiers.alt => {
+                    pastes += 1;
+                    true
+                }
+                _ => false,
+            };
+            if handled {
+                if escape_reset_at.last().copied() != Some(kept_pressed) {
+                    escape_reset_at.push(kept_pressed);
+                }
+            } else if matches!(e, egui::Event::Key { pressed: true, .. }) {
+                kept_pressed += 1;
             }
         }
+        if copies > 0 || cuts > 0 || pastes > 0 {
+            i.events.retain(keep);
+            i.raw.events.retain(keep);
+        }
         // The window system's paste event carries no keys: Shift held makes it Ctrl+Shift+V.
-        (copies, cuts, pastes, i.modifiers.shift, i.pointer.latest_pos(), release)
+        (copies, cuts, pastes, i.modifiers.shift, i.pointer.latest_pos(), release, escape_reset_at)
     });
     ctx.data_mut(|d| {
         if let Some(t) = release {
@@ -890,6 +929,7 @@ pub fn handle(app: &mut SolveApp, ctx: &egui::Context) {
         }
     }
     flush(app, ctx);
+    escape_reset_at
 }
 
 /// Write clipboard text a copy left.

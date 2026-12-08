@@ -69,7 +69,9 @@ fn cache_kernels(k: &Kernel, other: Option<&Kernel>, context: &Context) -> [Kern
 }
 
 // Every topology class has its own slot in the caller-reserved namespace.
-pub(crate) fn notification_key(namespace: u32, other: bool, entity: EntityRef) -> ObjectRef {
+/// The notification key of `entity` in the caller-reserved `namespace`: one slot per topology class,
+/// `other` choosing the second body's.
+pub fn notification_key(namespace: u32, other: bool, entity: EntityRef) -> ObjectRef {
     let (kind, type_code, index) = match entity {
         EntityRef::Region(v) => (1, 16012, v.index()),
         EntityRef::Face(v) => (2, 16002, v.index()),
@@ -91,10 +93,7 @@ pub(crate) fn notification_key(namespace: u32, other: bool, entity: EntityRef) -
 
 /// The operand slot (`true` for the other B-rep) and entity that [`notification_key`]
 /// names `key` in `namespace`, if any (its inverse on keys).
-pub(crate) fn entity_of_notification_key(
-    namespace: u32,
-    key: ObjectKey,
-) -> Option<(bool, EntityRef)> {
+pub fn entity_of_notification_key(namespace: u32, key: ObjectKey) -> Option<(bool, EntityRef)> {
     if key.0 >> 37 != u64::from(namespace) {
         return None;
     }
@@ -132,7 +131,7 @@ pub(crate) fn entity_of_notification_key(
 /// # Errors
 ///
 /// [`SolidError::NotFound`] for a dangling record (none in practice).
-pub(crate) fn adopt_namespace_owners(b: &mut Brep, namespace: u32, other: bool) -> Result<()> {
+pub fn adopt_namespace_owners(b: &mut Brep, namespace: u32, other: bool) -> Result<()> {
     use crate::topology::NamingScheme;
     let name = |e: EntityRef| -> Option<ObjectRef> {
         match b.naming() {
@@ -856,8 +855,11 @@ impl RegionLookup for Regions<'_> {
     }
 }
 
-impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
-    fn transform_brep(
+impl ManifoldKernelAdapter<'_> {
+    /// [`ManifoldIntersector::transform_brep`], or with `kept` the temporary scope's
+    /// [`ManifoldIntersector::shift_brep`]: the operand moved in its live kernel with the
+    /// adapter's notification records and the scope's attributes.
+    fn transform_operand(
         &mut self,
         kernels: &mut BooleanKernels<'_>,
         brep: &mut Brep,
@@ -866,6 +868,7 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
         placement: &Axis2Placement,
         scale: Option<Vec3>,
         scale_tolerance: bool,
+        kept: Option<&mut crate::topology::edgeuse::p3::TemporaryMove>,
     ) -> Result<()> {
         let keys = self.keys;
         let key_of = |e| keys.object(other, e);
@@ -882,15 +885,71 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
                 context: Some(context),
                 key_of: &key_of,
             };
-            crate::topology::brep::p5::transform_with_notifications(
-                k,
-                scope.body,
-                placement,
-                scale,
-                scale_tolerance,
-                Some(&mut env),
-            )
+            match kept {
+                Some(kept) => crate::topology::brep::p5::transform_temporarily(
+                    k,
+                    scope.body,
+                    placement,
+                    scale,
+                    scale_tolerance,
+                    Some(&mut env),
+                    kept,
+                ),
+                None => crate::topology::brep::p5::transform_with_notifications(
+                    k,
+                    scope.body,
+                    placement,
+                    scale,
+                    scale_tolerance,
+                    Some(&mut env),
+                ),
+            }
         })?
+    }
+}
+
+impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
+    fn transform_brep(
+        &mut self,
+        kernels: &mut BooleanKernels<'_>,
+        brep: &mut Brep,
+        other: bool,
+        attributes: &mut AttributeStore,
+        placement: &Axis2Placement,
+        scale: Option<Vec3>,
+        scale_tolerance: bool,
+    ) -> Result<()> {
+        self.transform_operand(
+            kernels,
+            brep,
+            other,
+            attributes,
+            placement,
+            scale,
+            scale_tolerance,
+            None,
+        )
+    }
+
+    fn shift_brep(
+        &mut self,
+        kernels: &mut BooleanKernels<'_>,
+        brep: &mut Brep,
+        other: bool,
+        attributes: &mut AttributeStore,
+        placement: &Axis2Placement,
+        kept: &mut crate::topology::edgeuse::p3::TemporaryMove,
+    ) -> Result<()> {
+        self.transform_operand(
+            kernels,
+            brep,
+            other,
+            attributes,
+            placement,
+            None,
+            true,
+            Some(kept),
+        )
     }
 
     fn intersect_insert_relate(
@@ -1670,6 +1729,125 @@ mod tests {
         assert!(made);
         assert!(deleted.0.is_empty() && deleted.1.is_empty());
         assert!(!adapter.topology_deleted());
+    }
+
+    /// The attempts `solve_with_face_caches` makes for the edge/B-rep solve of `edge`
+    /// against its own B-rep, and the solve's count of answers; `after` runs after the
+    /// solve of each attempt, with its number (#26689).
+    fn edge_brep_solve_attempts(
+        k: &mut Kernel,
+        brep: &mut Brep,
+        edge: EdgeId,
+        mut after: impl FnMut(&Kernel, usize) -> Result<()>,
+    ) -> (usize, Result<usize>) {
+        use crate::boolean::topology_intersector::p1::{solve_with_face_caches, IntersectorBrep};
+        use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+        use crate::intersect::topology_solver::p1::{CurveRef, TopologySolver};
+        use crate::intersect::topology_solver::p2::TopologySolveOptions;
+        use crate::math::BIG_DOUBLE;
+
+        Context::with_notification_context(k, |k, context| {
+            let mut curves = Vec::new();
+            let mut extra = Vec::new();
+            let mut records = crate::topology::topology::NotifyRecords::new();
+            let mut attrs = AttributeStore::new();
+            let settings = cache_kernels(k, None, context);
+            let mut pair = ArenaPair::new(
+                &mut *brep,
+                None,
+                &mut curves,
+                &mut extra,
+                &mut records,
+                &mut attrs,
+                settings,
+                context,
+                None,
+                NotificationKeys::Namespace(4),
+            );
+            let target = arena_pair::brep_h(0);
+            let edge = arena_pair::encode(EntityRef::Edge(edge), false);
+            let old_edit = pair.set_editing_enabled(target, false)?;
+            let mut attempts = 0_usize;
+            let solved = solve_with_face_caches(k, &mut pair, |objects| {
+                attempts += 1;
+                let curve = objects.edge_curve(edge)?.unwrap();
+                let interval = objects.edge_interval(edge)?;
+                let solved = TopologySolver::brep_curve_solve(
+                    k,
+                    objects,
+                    Some(target),
+                    CurveRef {
+                        curve: objects.curve(curve)?,
+                        handle: curve,
+                    },
+                    &interval,
+                    TopologySolveOptions {
+                        operation: SolverOperation::Intersect,
+                        requested: SolutionRequested::All,
+                        tolerance_3d: objects.edge_tolerance(edge)?,
+                        best_answer_so_far_sq: BIG_DOUBLE,
+                        opt_vectors: &[],
+                    },
+                );
+                after(k, attempts)?;
+                solved
+            });
+            pair.set_editing_enabled(target, old_edit)?;
+            Ok((attempts, solved.map(|s| s.as_slice().len())))
+        })
+        .and_then(|out| out)
+        .unwrap()
+    }
+
+    // #26689: an edge/B-rep solve asks for the cache of each face its curve's box meets,
+    // first its state (the fast-drop face test), then its tree. One attempt per request
+    // made 2n + 1 attempts for n faces; now one attempt asks for the states of all of
+    // them, the next for their trees, and the third has them, however many faces.
+    #[test]
+    fn an_edge_brep_solve_asks_for_its_face_caches_together() {
+        use crate::primitive::api_primitives::create_cylinder;
+
+        let mut k = Kernel::default();
+        let mut brep = create_cylinder(&mut k, Vec3::ZERO, 3.0, 10.0).unwrap();
+        k.context.set_doing_boolean(true);
+        let mut most = 0_usize;
+        let edges: Vec<EdgeId> = brep.edges().ids().collect();
+        for edge in edges {
+            let (attempts, solved) =
+                edge_brep_solve_attempts(&mut k, &mut brep, edge, |_, _| Ok(()));
+            // the edge lies on its own B-rep: the solve finds it
+            assert!(solved.unwrap() > 0, "edge {edge:?}");
+            assert!(attempts <= 3, "edge {edge:?}: {attempts} attempts");
+            most = most.max(attempts);
+        }
+        // two states, two trees: three attempts (not five) on a cylinder's rim
+        assert_eq!(most, 3);
+    }
+
+    // #26689: an attempt goes on past its cache requests, so it can also be cancelled; the
+    // cancel ends the solve at once, not after the caches and another attempt
+    #[test]
+    fn an_edge_brep_solve_stops_at_a_cancel_after_its_cache_requests() {
+        use crate::kernel::CancelToken;
+        use crate::primitive::api_primitives::create_cylinder;
+
+        let mut k = Kernel::default();
+        let mut brep = create_cylinder(&mut k, Vec3::ZERO, 3.0, 10.0).unwrap();
+        k.context.set_doing_boolean(true);
+        let edges: Vec<EdgeId> = brep.edges().ids().collect();
+        for edge in edges {
+            let token = CancelToken::new();
+            k.set_cancel_token(token.clone());
+            let (attempts, solved) = edge_brep_solve_attempts(&mut k, &mut brep, edge, |k, _| {
+                token.cancel();
+                k.check_cancelled("an_edge_brep_solve_stops_at_a_cancel")
+            });
+            assert_eq!(attempts, 1, "edge {edge:?}");
+            assert!(
+                matches!(solved, Err(SolidError::Cancelled { .. })),
+                "edge {edge:?}: {solved:?}"
+            );
+        }
     }
 
     #[test]

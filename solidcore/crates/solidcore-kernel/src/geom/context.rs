@@ -737,7 +737,7 @@ impl Context {
     ///
     /// `InvalidInput` once the domain has issued every geometry key, or while a crate
     /// edit has lent the context's callbacks ([`Context::lend_notify`]).
-    pub(crate) fn geometry_key(&mut self, slot: &mut IdentitySlot) -> Result<ObjectKey> {
+    pub fn geometry_key(&mut self, slot: &mut IdentitySlot) -> Result<ObjectKey> {
         self.check_not_lent()?;
         if let Some(i) = &slot.0 {
             if Arc::ptr_eq(&i.domain, &self.identities.token) {
@@ -788,7 +788,7 @@ impl Context {
     ///
     /// `InvalidInput` once the domain has issued every serial, or while a crate edit
     /// has lent the context's callbacks ([`Context::lend_notify`]).
-    pub(crate) fn brep_serial(&mut self, slot: &mut IdentitySlot) -> Result<u64> {
+    pub fn brep_serial(&mut self, slot: &mut IdentitySlot) -> Result<u64> {
         self.check_not_lent()?;
         if let Some(serial) = self.issued_brep_serial(slot) {
             return Ok(serial);
@@ -802,7 +802,7 @@ impl Context {
     }
 
     /// The serial this context's domain issued the B-rep owning `slot`, if it did.
-    pub(crate) fn issued_brep_serial(&self, slot: &IdentitySlot) -> Option<u64> {
+    pub fn issued_brep_serial(&self, slot: &IdentitySlot) -> Option<u64> {
         slot.0
             .as_ref()
             .filter(|i| Arc::ptr_eq(&i.domain, &self.identities.token))
@@ -830,7 +830,7 @@ impl Context {
     ///
     /// `InvalidInput`, before anything moves, when they are already lent (a nested
     /// lend would notify nobody, in another domain).
-    pub(crate) fn with_notification_context<T>(
+    pub fn with_notification_context<T>(
         k: &mut Kernel,
         action: impl FnOnce(&mut Kernel, &mut Context) -> T,
     ) -> Result<T> {
@@ -857,7 +857,7 @@ impl Context {
     /// unwinds: upstream has one context, so an edit nested in the lend notifies
     /// and names through it like any other. With no stand-in, or a kernel context
     /// that is not lent, `action` runs as is.
-    pub(crate) fn with_lease_returned<T>(
+    pub fn with_lease_returned<T>(
         k: &mut Kernel,
         lent: Option<&mut Self>,
         action: impl FnOnce(&mut Kernel) -> T,
@@ -1057,7 +1057,7 @@ impl Context {
     /// Run an atomic edit with its usual identity domain, topology records and attributes.
     /// Publish its observer calls in order only after it commits. A refused or unwound
     /// edit discards its calls and returns the enclosing notification scope, if any.
-    pub(crate) fn with_committed_notifications<T>(
+    pub fn with_committed_notifications<T>(
         k: &mut Kernel,
         edit: impl FnOnce(&mut Kernel) -> Result<T>,
     ) -> Result<T> {
@@ -1145,7 +1145,7 @@ impl Context {
     /// [`Context::restore_notify_lease`] without the lent check: a crate lending helper
     /// installing a lease on its stand-in, or giving a lease back to the context that
     /// lent it (which ends the lend).
-    pub(crate) fn install_lease(&mut self, lease: NotifyLease) {
+    pub fn install_lease(&mut self, lease: NotifyLease) {
         self.user_notify_callback = lease.user;
         self.sys_notify_callback = lease.sys;
         self.pending_notifications = lease.pending;
@@ -1161,7 +1161,7 @@ impl Context {
     ///
     /// `InvalidInput` when they are already lent (a nested edit), before anything
     /// moves.
-    pub(crate) fn lend_notify(&mut self) -> Result<NotifyLease> {
+    pub fn lend_notify(&mut self) -> Result<NotifyLease> {
         self.check_not_lent()?;
         let lease = self.take_lease();
         self.identities.lent = true;
