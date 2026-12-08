@@ -1805,8 +1805,8 @@ fn a_sketch_curve_blending_into_its_coloured_host_gets_a_halo_and_keeps_its_colo
         let tokens = solidcraft_theme::Tokens::get();
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
         let halo = super::c4(tokens.sketch_halo);
-        let ink = super::c4(tokens.sketch);
-        // (halo lines, lines in the sketch colour) of an open sketch on the top face.
+        let ink = super::c4(tokens.sketch_fixed);
+        // (halo lines, lines in the finished-sketch colour) of a sketch on the top face.
         let drawn = |colour: Option<[u8; 3]>, hidden: bool| {
             let mut app = SolveApp::new(Session::default(), Services::default());
             app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
@@ -1819,6 +1819,8 @@ fn a_sketch_curve_blending_into_its_coloured_host_gets_a_halo_and_keeps_its_colo
             }
             app.run("sketch.create", json!({"plane":{"face":[20,15,20]}})).unwrap();
             app.run("sketch.line", json!({"points":[[-4,0],[4,0]]})).unwrap();
+            app.run("sketch.finish", json!({})).unwrap();
+            crate::prefs::set(&mut app, &json!({"sketch_halo": false, "dimension_rim": false})).unwrap();
             let scene = super::build_sketch_scene(&app, &super::projection(&app, rect));
             let (lines, _) = scene.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>();
             let count = |c: [u8; 4]| lines.iter().filter(|line| line_color(&scene, *line) == c).count();
