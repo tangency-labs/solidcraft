@@ -4832,7 +4832,15 @@ fn faces_at_many_points_are_those_each_point_finds_alone() {
     assert_eq!(b.faces_and_dists_at(&pts, tol).unwrap(), near);
     let (on, within) = (at.iter().flatten().count(), near.iter().flatten().count());
     assert!(on > 30 && within > on && within < pts.len(), "{on} on a face, {within} within reach");
-    pts.push(Vec3::new(f64::NAN, 0.0, 0.0));
-    assert!(b.face_at_point(Vec3::new(f64::NAN, 0.0, 0.0)).is_err());
-    assert!(b.faces_at_points(&pts).is_err() && b.faces_and_dists_at(&pts, tol).is_err());
+    // Not finite, mixed in with the others: `face_and_dist_at` answers no face, and so does the
+    // pass, which goes on for the rest; `face_at_point` fails, and so does its pass.
+    for (k, bad) in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY].into_iter().enumerate() {
+        pts.insert(3 * k + 1, Vec3::new(bad, 15.0, 5.0));
+        pts.push(Vec3::new(20.0, 15.0, bad));
+    }
+    let near: Vec<Option<(f64, usize)>> = pts.iter().map(|p| b.face_and_dist_at(*p, tol)).collect();
+    assert_eq!(b.faces_and_dists_at(&pts, tol).unwrap(), near);
+    assert_eq!(near.iter().flatten().count(), within);
+    assert_eq!(b.faces_and_dists_at(&[Vec3::new(f64::NAN, 0.0, 0.0)], tol).unwrap(), [None]);
+    assert!(b.face_at_point(Vec3::new(f64::NAN, 0.0, 0.0)).is_err() && b.faces_at_points(&pts).is_err());
 }

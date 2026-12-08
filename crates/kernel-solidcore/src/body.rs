@@ -2306,10 +2306,13 @@ impl Body {
     }
 
     /// [`Body::face_and_dist_at`] of each of `pts`, in order, from one kernel pass for many points
-    /// instead of one per point. `Err` where the pass fails (a point that is not finite, a face the
-    /// kernel cannot measure near any of the points): each point's own call still answers then.
+    /// instead of one per point. A point that is not finite has no face, as its own call answers,
+    /// and only the finite points are measured. `Err` where the pass fails (a face the kernel
+    /// cannot measure near any of the points): each point's own call still answers then.
     pub fn faces_and_dists_at(&self, pts: &[Vec3], tol: f64) -> Result<Vec<Option<(f64, usize)>>> {
-        Ok(self.face_distances_near_each(pts, tol)?.into_iter().map(|near| nearest_within(near, tol)).collect())
+        let finite: Vec<Vec3> = pts.iter().copied().filter(|p| p.is_finite()).collect();
+        let mut near = self.face_distances_near_each(&finite, tol)?.into_iter();
+        Ok(pts.iter().map(|p| if p.is_finite() { near.next().and_then(|n| nearest_within(n, tol)) } else { None }).collect())
     }
 
     /// The face holding `p` within the body's modelling tolerance. Distances are to the exact
@@ -2322,7 +2325,8 @@ impl Body {
     }
 
     /// [`Body::face_at_point`] of each of `pts`, in order, from one kernel pass for many points
-    /// instead of one per point. `Err` where the pass fails, as [`Body::faces_and_dists_at`].
+    /// instead of one per point. `Err` where the pass fails, as [`Body::faces_and_dists_at`], and
+    /// for a point that is not finite, as `face_at_point` fails for it.
     pub fn faces_at_points(&self, pts: &[Vec3]) -> Result<Vec<Option<usize>>> {
         let tolerance = self.tolerance();
         Ok(self.face_distances_near_each(pts, tolerance)?.into_iter().map(|near| holding(near, tolerance)).collect())

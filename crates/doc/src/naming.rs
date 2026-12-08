@@ -2658,7 +2658,8 @@ mod tests {
         let alone: Vec<String> = pts.iter().flat_map(|p| face_names_at(&st, std::slice::from_ref(p))).collect();
         assert_eq!(alone, finite);
         assert!(finite.iter().filter(|n| !n.is_empty()).count() > pts.len() / 3, "too few points on a face: {finite:?}");
-        // A point that is not finite fails the kernel's call for all: each is then asked alone.
+        // A point that is not finite fails the pass for the face holding each point (each is then
+        // asked alone); the pass for the nearest face within reach answers it with none.
         pts.extend([Vec3::new(f64::NAN, 0., 5.), Vec3::new(f64::INFINITY, 1., 1.), Vec3::new(1e300, 0., 0.)]);
         assert_eq!(face_names_at(&st, &pts), face_names_at_one_by_one(&st, &pts));
     }
