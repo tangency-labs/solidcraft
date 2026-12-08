@@ -2091,7 +2091,7 @@ jobs:
           mkdir -p results
           cp crates/goldens/expected/known_failing.json results/
           # a bless into an empty directory records every case; it refuses a unit with a broken case
-          dist/goldens --all --bless --goldens-dir results --jobs 0 --no-report
+          dist/goldens --all --bless --soundness --goldens-dir results --jobs 0 --no-report
       - name: Upload main's results
         if: ${{ !cancelled() && matrix.check == 'kernel rig and goldens' && steps.binaries.outcome == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -2143,7 +2143,7 @@ jobs:
           if [ "$FOUND" != 1 ]; then
             # No base to compare with: the cases still run, and a broken one still fails.
             mkdir -p head && cp crates/goldens/expected/known_failing.json head/
-            dist/goldens --all --bless --goldens-dir head --jobs 0 --no-report
+            dist/goldens --all --bless --soundness --goldens-dir head --jobs 0 --no-report
             exit 0
           fi
           # A bless into a copy of main's results rewrites only the cases that moved past the
@@ -2151,7 +2151,7 @@ jobs:
           cp -r base head
           cp crates/goldens/expected/known_failing.json head/
           python3 -I scripts/ci/results_diff.py --prune-known head
-          dist/goldens --all --bless --goldens-dir head --jobs 0 --no-report
+          dist/goldens --all --bless --soundness --goldens-dir head --jobs 0 --no-report
           body=()
           if [ -n "$PR" ]; then
             # read now, not from the event, so an edited body counts on a re-run
