@@ -55,8 +55,8 @@ struct Jobs {
 
 /// A preview worked out off the window thread.
 struct Built {
-    /// Its beads and what the user is told about them, or why there are none.
-    beads: Result<(Vec<Body>, Vec<String>), String>,
+    /// Its beads, what the user is told about them and its path's length, or why there are none.
+    beads: Result<(Vec<Body>, Vec<String>, Option<f64>), String>,
     /// For a butt weld, the shape of the groove the plates are cut to.
     groove: Option<&'static str>,
     /// For a fillet, whether its run is closed round the joint (a ring round a stud or a tube).
@@ -207,16 +207,18 @@ fn start_telling(world: Arc<ModelState>, items: &[Sel]) -> Option<Slot<Option<&'
 
 /// Show `built` as the preview: its beads ghost white in the view, or why the weld cannot be
 /// placed in red under the panel.
-fn show_preview(state: &mut WeldDialog, built: Result<(Vec<Body>, Vec<String>), String>) {
+fn show_preview(state: &mut WeldDialog, built: Result<(Vec<Body>, Vec<String>, Option<f64>), String>) {
     let beads = match built {
-        Ok((beads, notes)) => {
+        Ok((beads, notes, path)) => {
             state.why = None;
             state.notes = notes;
+            state.panel.path_length = path;
             beads
         }
         Err(why) => {
             state.why = Some(why);
             state.notes.clear();
+            state.panel.path_length = None;
             Vec::new()
         }
     };
@@ -335,7 +337,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
                 ));
             }
             Ok(None) => {
-                show_preview(state, Ok((Vec::new(), Vec::new())));
+                show_preview(state, Ok((Vec::new(), Vec::new(), None)));
                 read_closed(state, false);
             }
             Err(why) => show_preview(state, Err(why)),
@@ -347,7 +349,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
         if key == state.previewed {
             // OK places these beads as they are: the weld is not built a second time, which
             // would hold the window for as long as the preview took
-            if let Ok((beads, _)) = &built.beads {
+            if let Ok((beads, _, _)) = &built.beads {
                 app.session.keep_weld_preview(built.from.0, &built.from.1, beads.clone());
             }
             show_preview(state, built.beads);

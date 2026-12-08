@@ -337,7 +337,14 @@ fn weld_from_to_is_saved_on_the_types_that_build_it_and_edit_keeps_its_start() {
     use crate::weld_panel::WeldType;
     let mut dialog = WeldDialog::default();
     (dialog.panel.extent, dialog.panel.extent_start, dialog.panel.extent_length) = (true, String::new(), "25".into());
-    for (kind, sent) in [(WeldType::Fillet, true), (WeldType::Butt, true), (WeldType::Edge, true), (WeldType::Seam, true), (WeldType::Spot, false), (WeldType::Tack, false)] {
+    for (kind, sent) in [
+        (WeldType::Fillet, true),
+        (WeldType::Butt, true),
+        (WeldType::Edge, true),
+        (WeldType::Seam, true),
+        (WeldType::Spot, false),
+        (WeldType::Tack, false),
+    ] {
         dialog.panel.pick_type(kind);
         let p = params(&dialog).unwrap();
         assert_eq!(p.get("extent").cloned(), sent.then(|| json!(["0", "25"])), "{kind:?}");
@@ -358,7 +365,11 @@ fn weld_from_to_is_saved_on_the_types_that_build_it_and_edit_keeps_its_start() {
     assert!(d.inputs[0].items.is_empty(), "the saved start is no pick of the user's: {:?}", d.inputs[0].items);
     d.inputs[0].items = vec![Sel::Face { body: "Body 1".into(), index: 2, point: solidcore_record::Vec3::new(1.0, 2.0, 3.0) }];
     let Kind::Weld(state) = &d.kind else { panic!() };
-    assert!(state.panel.extent && state.panel.extent_start == "5" && state.panel.extent_length == "20", "{:?}", (&state.panel.extent_start, &state.panel.extent_length));
+    assert!(
+        state.panel.extent && state.panel.extent_start == "5" && state.panel.extent_length == "20",
+        "{:?}",
+        (&state.panel.extent_start, &state.panel.extent_length)
+    );
     let p = request(d).unwrap();
     assert_eq!(p["picks"]["start"], start);
     assert_eq!(p["extent"], json!(["5", "20"]));

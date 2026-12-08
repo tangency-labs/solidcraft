@@ -223,6 +223,9 @@ pub struct WeldPanelState {
     pub extent: bool,
     pub extent_start: String,
     pub extent_length: String,
+    /// The length of the weld's path (mm), as its preview's builder tells it; none before a
+    /// preview, or where the builder does not tell it.
+    pub path_length: Option<f64>,
     pub both_sides: bool,
     pub staggered: bool,
     pub ends: usize,
@@ -304,6 +307,7 @@ impl Default for WeldPanelState {
             extent: false,
             extent_start: "0".into(),
             extent_length: "100".into(),
+            path_length: None,
             both_sides: false,
             staggered: false,
             ends: 0,

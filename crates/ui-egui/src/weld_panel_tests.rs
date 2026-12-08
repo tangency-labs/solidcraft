@@ -976,3 +976,36 @@ fn weld_fillet_all_around_is_offered_and_a_closed_run_has_no_side_or_ends() {
     state.pick_type(WeldType::Butt);
     assert!(!has(&shown(&mut state), "all_around"));
 }
+
+/// 6a: the Length section shows the path's length its preview told, with or without From/To, and
+/// nothing before a preview has told one.
+#[test]
+fn weld_length_section_shows_the_path_length() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use crate::tool_form::{Element, Field};
+
+    #[derive(Default)]
+    struct Host(Vec<(String, String)>);
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<Field<'_>>) {
+            self.0.extend(fields.iter().filter_map(|field| match field.element {
+                Element::Value(_, text) => Some((field.id.to_string(), text.to_string())),
+                _ => None,
+            }));
+        }
+    }
+
+    crate::i18n::install();
+    let shown = |state: &mut WeldPanelState| {
+        let mut host = Host::default();
+        let _event = show_body(&mut host, state);
+        host.0.into_iter().find(|(id, _)| id == "path_length").map(|(_, text)| text)
+    };
+    let mut state = WeldPanelState { weld_type: WeldType::Butt, ..Default::default() };
+    assert_eq!(shown(&mut state), None);
+    state.path_length = Some(120.0);
+    assert_eq!(shown(&mut state).as_deref(), Some("120.0 mm"));
+    state.extent = true;
+    assert_eq!(shown(&mut state).as_deref(), Some("120.0 mm"));
+}

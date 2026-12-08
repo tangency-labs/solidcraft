@@ -169,6 +169,9 @@ pub struct Fillet {
     /// The start a row chose afresh, for the weld to save (T345); none where the saved start
     /// held, or the weld has no row.
     pub start: Option<RowStart>,
+    /// The length of the weld's path (mm), its runs' together; none where a joint has no length
+    /// of its own (faces met along several stretches).
+    pub length: Option<f64>,
 }
 
 /// Where a row starts: face `face` of the weld's part `part` (0 its part, then its others in
@@ -266,8 +269,9 @@ pub fn fillet_weld(weld: &FilletWeld) -> Result<Fillet> {
             from_start(weld.start, &[weld.part], spans, ends)?
         }
     };
+    let length = runs.iter().map(|run| edge_length(weld.part, run.edge).ok()).sum();
     let body = bead::weld(weld.part, &runs, sagitta, &spans, weld.ends)?;
-    Ok(Fillet { body, notices, start })
+    Ok(Fillet { body, notices, start, length })
 }
 
 /// `spans`, fractions of a joint with ends `ends` from its first, laid from the end the weld's
@@ -490,9 +494,20 @@ fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
             from_start(weld.start, &parts, spans, ends)?
         }
     };
+    let length = placed
+        .iter()
+        .map(|(p, _, _)| match p {
+            Placed::Run { part, run } => edge_length(parts[*part], run.edge).ok(),
+            Placed::Meet(_) => match meet_joint {
+                Some((1, length, _)) => Some(length),
+                _ => None,
+            },
+            _ => None,
+        })
+        .sum();
     let joints: Vec<Placed> = placed.into_iter().map(|(j, _, _)| j).collect();
     let body = bead::weld_among(&parts, &joints, sagitta, &spans, weld.ends)?;
-    Ok(Fillet { body, notices, start })
+    Ok(Fillet { body, notices, start, length })
 }
 
 /// The width of a fillet's face, between its toes, at the angle `angle` (radians) between its

@@ -463,7 +463,11 @@ fn length(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     if !state.extent_built() {
         return;
     }
+    let path = state.path_length.map(|l| format!("{l:.1} mm"));
     group_titled(host, "length", "Length", |sink| {
+        if let Some(path) = &path {
+            render(sink, [Field::value("path_length", "Path length", path)]);
+        }
         render(sink, [Field::toggle("extent", "Part of the path (From/To)", &mut state.extent)]);
         if state.extent {
             render(
@@ -471,7 +475,10 @@ fn length(host: &mut impl ToolBody, state: &mut WeldPanelState) {
                 [
                     Field::text("extent_start", "Start, mm after the path's start", &mut state.extent_start, "0"),
                     Field::text("extent_length", "Length, mm", &mut state.extent_length, "100"),
-                    Field::hint("extent_hint", "The path starts at the joint's end the weld keeps as its start. A length past the path's end stops there."),
+                    Field::hint(
+                        "extent_hint",
+                        "The path starts at the joint's end the weld keeps as its start. A length past the path's end stops there.",
+                    ),
                 ],
             );
         }

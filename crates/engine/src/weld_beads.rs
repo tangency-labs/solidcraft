@@ -64,13 +64,19 @@ pub fn build_weld_preview_noted(settings: &WeldSettings, world: &ModelState) -> 
 }
 
 /// [`build_weld_preview_noted`], saving in `settings` the start its From/To or intermittent
-/// lengths chose afresh (a `start` pick, T345), for OK to place with the weld.
-pub fn build_weld_preview_saving(settings: &mut WeldSettings, world: &ModelState) -> Result<(Vec<Body>, Vec<String>), String> {
+/// lengths chose afresh (a `start` pick, T345), for OK to place with the weld; with the length of
+/// the weld's path where its builder tells it (6a, for the panel's Length section).
+pub fn build_weld_preview_saving(settings: &mut WeldSettings, world: &ModelState) -> Result<(Vec<Body>, Vec<String>, Option<f64>), String> {
+    use solidcraft_doc::weld_build::WeldNotice;
     let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
     solidcraft_doc::weld_build::build_saving_start(settings, &parts)
         .map(|built| {
-            let notes = built.notices.iter().filter_map(solidcraft_doc::weld_build::WeldNotice::text).collect();
-            (built.bodies, notes)
+            let notes = built.notices.iter().filter_map(WeldNotice::text).collect();
+            let path = built.notices.iter().find_map(|n| match n {
+                WeldNotice::PathLength { length } => Some(*length),
+                _ => None,
+            });
+            (built.bodies, notes, path)
         })
         .map_err(|e| e.to_string())
 }
