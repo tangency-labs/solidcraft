@@ -53,6 +53,7 @@ fn drawn_from(mut s: Session, named: NamedView) -> (Session, u64) {
         settings,
         reference_shown_percent: 0.0,
         centre_marks: None,
+        breaks: None,
         label: None,
         rotation: 0.0,
     })]);
@@ -384,6 +385,30 @@ fn an_offset_given_keeps_its_sign() {
     let (mut s, view) = front_view();
     assert_eq!(offset_of(&mut s, view, json!({"length": {"edge": [40, 0, 0]}}), json!({"offset_mm": 10})), 10.0, "into the box");
     assert_eq!(offset_of(&mut s, view, json!({"length": {"edge": [40, 0, 30]}}), json!({"offset_mm": -5})), -5.0, "into the box");
+}
+
+/// At the upper-right sheet edge the unbroken 80 mm span extends 20 mm past the drawing space.
+/// The 20..60 mm break with a 5 mm gap removes 35 mm, so the shortened span fits horizontally.
+/// Only its inward (negative) offset fits vertically; the fit check must use those same anchors.
+#[test]
+fn a_broken_views_default_dimension_fits_using_its_shortened_paper_span() {
+    let (mut s, view) = front_view();
+    let record = &s.drawing("test").unwrap().sheets[0];
+    let paper = record.sheet.size_mm().unwrap();
+    let space = record.drawing_space().unwrap();
+    let view = ids::encode(view);
+    run(&mut s, "drawing.view.edit", json!({"view":view,"set":{"place":{"at":[space.max.x-20.0,paper.y-15.0-11.0]}}}));
+    run(&mut s, "drawing.view.break", json!({"view":view,"angle_rad":-std::f64::consts::FRAC_PI_2,"breaks":[{"start":20,"end":60,"gap_mm":5}]}));
+    let kind = json!({"linear":{"a":[0,0,30],"b":[80,0,30],"direction":"horizontal"}});
+    let automatic = run(&mut s, ADD, json!({"view":view,"kind":kind}));
+    let manual = run(&mut s, ADD, json!({"view":view,"kind":kind,"offset_mm":10.0}));
+    reads(&automatic, 80.0, "80.00");
+    assert_eq!(automatic["record"]["offset_mm"], json!(-10.0));
+    assert_eq!(manual["record"]["offset_mm"], json!(10.0));
+    let sheet = sheet_now(&s);
+    let bounds = drawn_box(&sheet, &automatic);
+    assert!(space.contains(bounds.min) && space.contains(bounds.max), "the default dimension {bounds:?} leaves {space:?}");
+    assert!(drawn_box(&sheet, &manual).max.y > paper.y);
 }
 
 /// A copied view's dimensions are copies with ids of their own, measuring the same, and one undo
@@ -1193,6 +1218,7 @@ fn the_block_beside(others: &[(NamedView, [f64; 2])]) -> (Session, u64, Vec<u64>
             settings,
             reference_shown_percent: 0.0,
             centre_marks: None,
+            breaks: None,
             label: None,
             rotation: 0.0,
         })]);
@@ -4617,6 +4643,7 @@ fn asme_dimensions_use_unidirectional_horizontal_text_in_a_broken_line() {
         centre_marks: None,
         label: None,
         rotation: 0.0,
+        breaks: None,
     })]);
     d.validate().unwrap();
     s.doc_mut().put_drawing(Arc::new(d));

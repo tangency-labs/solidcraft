@@ -26,6 +26,9 @@ use solidcore_record::brep::history::History;
 /// The display plan a GPU viewport evaluates, as a kernel hands it (`cad-mesh`, which belongs to no
 /// kernel; [`held::HeldBody::display_plan`]).
 pub use cad_mesh::DisplayPlan;
+/// A body's display plan as plain data: what a kernel's display plan hands the application, which
+/// it reads through [`DisplayPlan`] and gives back to the kernel to evaluate or move.
+pub use cad_mesh::TessPlan;
 /// The display mesh and the tolerance a mesher is asked for (`cad-mesh`), named here so a build
 /// with no kernel crate has them.
 pub use cad_mesh::{Mesh, MeshTolerance};

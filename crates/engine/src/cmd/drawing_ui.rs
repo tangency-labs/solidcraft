@@ -7,8 +7,8 @@
 
 use super::CommandSpec;
 
-/// Original Drawing artwork, tracked for owner review.
-pub const PENDING_ICONS: &[(&str, &str)] = &[
+/// Original Drawing artwork, tracked for owner review independently of command implementation.
+pub const ICONS: &[(&str, &str)] = &[
     ("drawing.annotations.align", "drawing_align_annotations"),
     ("drawing.annotations.space", "drawing_space_annotations"),
     ("drawing.balloon", "drawing_balloon"),
@@ -55,8 +55,15 @@ pub const PENDING_ICONS: &[(&str, &str)] = &[
     ("drawing.weld", "drawing_weld"),
 ];
 
+/// The Drawing artwork remains discoverable when a command becomes implemented.
+pub fn icon(id: &str) -> Option<&'static str> {
+    ICONS.iter().find(|(command, _)| *command == id).map(|(_, icon)| *icon)
+}
+
+/// Artwork for an entry in this metadata-only command table. Such entries must stay planned;
+/// executable commands own their specification elsewhere.
 pub fn pending_icon(id: &str) -> Option<&'static str> {
-    PENDING_ICONS.iter().find(|(command, _)| *command == id).map(|(_, icon)| *icon)
+    if COMMANDS.iter().any(|command| command.id == id) { icon(id) } else { None }
 }
 
 pub static COMMANDS: &[CommandSpec] = &[
@@ -82,7 +89,6 @@ pub static COMMANDS: &[CommandSpec] = &[
     planned!("drawing.update.planned", "Update Drawing", "4892").at("DRAWING REVIEW", "CHANGES").icon("drawing_update"),
     planned!("drawing.check.planned", "Check Drawing", "4894").at("DRAWING REVIEW", "CHANGES").icon("drawing_check"),
     planned!("drawing.revision", "Add Drawing Revision", "4894").at("DRAWING REVIEW", "REVISION").icon("drawing_revision"),
-    planned!("drawing.view.break", "Break View", "7578").at("DRAWING LAYOUT", "VIEWS").icon("drawing_view_break"),
     planned!("drawing.view.auxiliary.planned", "Auxiliary View", "13044").at("DRAWING LAYOUT", "VIEWS").icon("drawing_view_auxiliary"),
     planned!("drawing.view.pictorial", "Pictorial View", "13044").at("DRAWING LAYOUT", "VIEWS").icon("drawing_view_pictorial"),
     planned!("drawing.view.draft", "Draft View", "4894").at("DRAWING LAYOUT", "VIEWS").icon("drawing_view_draft"),

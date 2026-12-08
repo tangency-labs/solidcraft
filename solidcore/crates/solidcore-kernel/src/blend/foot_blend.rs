@@ -900,6 +900,18 @@ impl FootBlend {
         Ok(det::atan2(a.cross(b).length(), a.dot(b)))
     }
 
+    /// The root at the middle of the leader, where [`FootBlend::middle_angle`] reads the angle.
+    /// (not upstream, #28032: the point a weld reads its parts' thickness at, on the stretch two
+    /// parts' faces really meet along, where a part ends before the other's edge does.)
+    ///
+    /// # Errors
+    ///
+    /// Those of the evaluation.
+    pub fn middle_root(&self, k: &Kernel) -> Result<Point3> {
+        self.root_at(k, self.interval.evaluate(0.5))
+            .map(|(root, _)| root)
+    }
+
     /// Support `i`'s foot at the root `root` (tangent `tangent`) at the leg `z`: from the
     /// root's direction into the face, and, where that misses, from `near`'s foot (the
     /// previous station's). The foot, its parameters and the root's, or why it was missed.

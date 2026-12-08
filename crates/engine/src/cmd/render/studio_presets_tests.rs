@@ -146,7 +146,7 @@ fn resource_availability_and_original_previews_are_bounded_and_nonmutating() {
     assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
     assert_eq!(preview["sha256"], json!(solidcraft_doc::render_resources::HdrId::of(&bytes)));
     assert_eq!(preview["fidelity"], "authored_base_color_source_map_not_a_render");
-    for id in ["../SURF-001", "HDR-001", "MAT-001", "SURF-999"] {
+    for id in ["../SURF-001", "HDR-999", "MAT-001", "SURF-999"] {
         assert!(s.execute("render.library.preview", &json!({"id":id})).is_err());
     }
     let targets = s.execute("render.library.targets", &json!({"query":"Subject"})).unwrap();

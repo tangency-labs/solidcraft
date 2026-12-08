@@ -35,8 +35,9 @@ pub struct QuickMeasure {
 #[derive(Clone, PartialEq)]
 struct Key {
     selection: Vec<Sel>,
+    document_id: String,
     doc: usize,
-    revision: u64,
+    model_revision: u64,
 }
 
 impl QuickMeasure {
@@ -104,7 +105,12 @@ pub(crate) fn poll(app: &mut SolveApp, ctx: &egui::Context) {
         app.quick_measure = QuickMeasure::default();
         return;
     }
-    let key = Key { selection, doc: std::sync::Arc::as_ptr(&app.session.doc) as usize, revision: app.session.revision };
+    let key = Key {
+        selection,
+        document_id: app.session.document_id.clone(),
+        doc: std::sync::Arc::as_ptr(&app.session.doc) as usize,
+        model_revision: app.session.model_revision(),
+    };
     if app.quick_measure.key.as_ref() != Some(&key) {
         app.quick_measure = QuickMeasure { job: start(app, &key.selection), key: Some(key), ..QuickMeasure::default() };
     }
