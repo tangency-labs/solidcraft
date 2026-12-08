@@ -40,6 +40,7 @@ solidcraft-feature-forms = { workspace = true }
 solidcraft-feature-sheet-metal = { workspace = true }
 solidcraft-sketch = { workspace = true }
 cad-values = { workspace = true }
+cad-geom = { workspace = true }
 solidcraft-kernel = { workspace = true }
 solidcraft-profile = { workspace = true }
 solidcraft-render = { workspace = true }

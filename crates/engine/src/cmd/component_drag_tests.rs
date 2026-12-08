@@ -128,6 +128,22 @@ fn assemble_mode_captures_each_drag_and_spin_as_its_own_step() {
     assert!(!s.assembling(), "a sheet sketch leaves Assemble mode");
 }
 
+/// A checkpoint keeps Assemble mode as it was: restoring one taken outside the mode leaves it,
+/// and restoring one taken in it comes back to it.
+#[test]
+fn restoring_a_checkpoint_restores_assemble_mode() {
+    let mut s = Session::default();
+    part(&mut s, "A", [0.0, 0.0, 0.0]);
+    let outside = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].clone();
+    run(&mut s, "assemble.begin", json!({}));
+    let inside = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].clone();
+    run(&mut s, "assemble.finish", json!({}));
+    run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": inside}));
+    assert!(s.assembling(), "taken in the mode");
+    run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": outside}));
+    assert!(!s.assembling(), "taken outside the mode");
+}
+
 #[test]
 fn rotate_turns_a_free_part_about_a_world_line_and_refuses_bad_turns() {
     let mut s = Session::default();

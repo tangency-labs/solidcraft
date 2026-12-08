@@ -3469,6 +3469,8 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     // buttons' first letters when that preference is on. No shortcut reaches the design behind it,
     // and none takes a letter's text the card answers to (S was Search Commands, not Save).
     if ui_kit::Container::modal_input_blocked(ctx) {
+        // The click or Escape that answers the card still ends the Browser's folder target.
+        crate::browser::update_folder_pick(app, ctx);
         if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
             app.escape_owner = Some(crate::EscapeOwner::Overlay);
         }
