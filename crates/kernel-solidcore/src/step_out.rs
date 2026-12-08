@@ -12,7 +12,7 @@ use crate::{KernelError, Result};
 mod pmi;
 pub use pmi::{
     PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier, PmiSize, PmiTolerance,
-    PmiToleranceKind, PmiZone, StepPmi,
+    PmiToleranceKind, PmiVertex, PmiZone, StepPmi,
 };
 
 /// A named, optionally coloured body to export (coordinates in its part's frame, mm).
@@ -54,6 +54,9 @@ pub struct StepExport {
     /// `EDGE_CURVE` ids indexed by input body, then source record edge, 0 for an edge no written
     /// face uses.
     pub edge_ids: Vec<Vec<u64>>,
+    /// `VERTEX_POINT` ids indexed by input body, then source record vertex, 0 for a vertex no
+    /// written edge ends at.
+    pub vertex_ids: Vec<Vec<u64>>,
 }
 
 /// The header solidcore-step writes: SolidCraft as the program and system that wrote the file.
@@ -135,12 +138,13 @@ pub fn step_export_bodies_with_face_names(
         product::bodies_with_face_names(bodies.iter().map(export_body).collect(), &product_header(header), face_name).map_err(kernel_error)?;
     let face_ids = written.face_ids.into_iter().next().ok_or_else(|| KernelError::Failed("STEP export omitted its product face map".into()))?;
     let edge_ids = written.edge_ids.into_iter().next().ok_or_else(|| KernelError::Failed("STEP export omitted its product edge map".into()))?;
-    Ok(StepExport { text: written.text, face_ids, edge_ids })
+    let vertex_ids = written.vertex_ids.into_iter().next().ok_or_else(|| KernelError::Failed("STEP export omitted its product vertex map".into()))?;
+    Ok(StepExport { text: written.text, face_ids, edge_ids, vertex_ids })
 }
 
 /// [`step_export_bodies_with_face_names`] with AP242 semantic PMI (datums, geometric tolerances
 /// and dimensions) on the faces and edges written, addressed by body and source record index, and
-/// the export's `EDGE_CURVE` ids. Refused, with nothing written, when a PMI record cannot be
+/// the export's `EDGE_CURVE` and `VERTEX_POINT` ids. Refused, with nothing written, when a PMI record cannot be
 /// written as given ([`pmi::write_pmi`]).
 pub fn step_export_bodies_with_pmi(
     bodies: &[ExportBody],
@@ -151,7 +155,7 @@ pub fn step_export_bodies_with_pmi(
     let written = step_export_bodies_with_face_names(bodies, header, face_name)?;
     let _span = solidcraft_profile::span("kernel", "step_export_pmi");
     let records: Vec<&Brep> = bodies.iter().map(|b| b.body.record()).collect();
-    let text = pmi::write_pmi(&written.text, &records, &written.face_ids, &written.edge_ids, pmi)?;
+    let text = pmi::write_pmi(&written.text, &records, &written.face_ids, &written.edge_ids, &written.vertex_ids, pmi)?;
     Ok(StepExport { text, ..written })
 }
 
@@ -990,6 +994,41 @@ mod tests {
             });
             assert!(matches!(result.2, Err(KernelError::Invalid(_))), "{what}");
         }
+    }
+
+    /// Vertex ends (RFC 0025 S3): a distance from the block's corner at the origin to its right
+    /// bottom edge names the very `VERTEX_POINT` the export wrote for that record vertex, in the
+    /// representation holding its faces; a vertex the export did not write refuses it.
+    #[test]
+    fn a_distance_from_a_vertex_names_the_exported_vertex_point() {
+        let corner = |block: &Body| block.record().vertices.iter().position(|v| (0..3).all(|i| v.point[i].abs() < 1e-9)).unwrap();
+        let from_corner = |vertex: Option<usize>| {
+            move |p: &mut StepPmi| {
+                let block = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+                let vertex = vertex.unwrap_or_else(|| corner(&block));
+                if let PmiMeasured::Distance { from, .. } = &mut p.dimensions[1].measured {
+                    from[0] = PmiItem::Vertex(PmiVertex { body: 0, vertex });
+                }
+            }
+        };
+        let (block, _, written) = dimension_export(from_corner(None));
+        let written = written.unwrap();
+        assert_eq!(written.vertex_ids[0].len(), block.record().vertices.len());
+        let ex = p21::parse(&written.text).unwrap();
+        let (_, location) = ex.entities.iter().find(|(_, e)| e.name() == "DIMENSIONAL_LOCATION").unwrap();
+        let aspect = location.params()[2].as_ref_id().unwrap();
+        let usages: Vec<_> = ex
+            .entities
+            .values()
+            .filter(|e| e.name() == "GEOMETRIC_ITEM_SPECIFIC_USAGE" && e.params()[2].as_ref_id() == Some(aspect))
+            .map(|u| (u.params()[3].as_ref_id().unwrap(), u.params()[4].as_ref_id().unwrap()))
+            .collect();
+        let [(rep, item)] = usages.as_slice() else { panic!("one usage") };
+        assert_eq!(*item, written.vertex_ids[0][corner(&block)]);
+        assert_eq!(ex.get(*item).unwrap().name(), "VERTEX_POINT");
+        assert_eq!(ex.get(*rep).unwrap().name(), "ADVANCED_BREP_SHAPE_REPRESENTATION");
+        assert_eq!(crate::step_import(&written.text).unwrap().bodies.len(), 2);
+        assert!(matches!(dimension_export(from_corner(Some(99))).2, Err(KernelError::Invalid(_))));
     }
 
     /// A dimension the writer cannot write as given refuses the whole export.

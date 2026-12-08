@@ -49,11 +49,19 @@ pub struct PmiEdge {
     pub edge: usize,
 }
 
-/// A face or an edge of a datum feature, a toleranced feature or a dimensioned feature.
+/// A vertex the export wrote: input body index and the body's record vertex index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PmiVertex {
+    pub body: usize,
+    pub vertex: usize,
+}
+
+/// A face, an edge or a vertex of a datum feature, a toleranced feature or a dimensioned feature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PmiItem {
     Face(PmiFace),
     Edge(PmiEdge),
+    Vertex(PmiVertex),
 }
 
 /// A material modifier, on a tolerance zone or a datum reference.
@@ -379,12 +387,19 @@ fn collect_refs(params: &[Param], out: &mut Vec<u64>) {
 }
 
 /// The STEP text of a single-part export of `records` with `pmi` written into its DATA section
-/// (the text as it is when `pmi` is empty). `face_ids` and `edge_ids` are the export's own
-/// (`StepExport::face_ids`, `StepExport::edge_ids`). Refused, with nothing written, when a record names a face or edge the
+/// (the text as it is when `pmi` is empty). `face_ids`, `edge_ids` and `vertex_ids` are the
+/// export's own (`StepExport::face_ids`, `StepExport::edge_ids`, `StepExport::vertex_ids`). Refused, with nothing written, when a record names a face or edge the
 /// export did not write, a datum letter no datum of `pmi` has, a value that is not a positive
 /// length or an angle between 0 and 360°, deviations whose upper is below their lower, or a datum system its tolerance kind
 /// cannot carry.
-pub fn write_pmi(text: &str, records: &[&Brep], face_ids: &[Vec<u64>], edge_ids: &[Vec<u64>], pmi: &StepPmi) -> Result<String> {
+pub fn write_pmi(
+    text: &str,
+    records: &[&Brep],
+    face_ids: &[Vec<u64>],
+    edge_ids: &[Vec<u64>],
+    vertex_ids: &[Vec<u64>],
+    pmi: &StepPmi,
+) -> Result<String> {
     if pmi.is_empty() {
         return Ok(text.to_owned());
     }
@@ -416,13 +431,29 @@ pub fn write_pmi(text: &str, records: &[&Brep], face_ids: &[Vec<u64>], edge_ids:
             (id, Some(rep)) => Ok((id, rep)),
         }
     };
+    // A vertex too, through the edges ending at it.
+    let vertex_of = |v: &PmiVertex| -> Result<(u64, u64)> {
+        let id = vertex_ids.get(v.body).and_then(|b| b.get(v.vertex)).copied().unwrap_or(0);
+        let rep = records.get(v.body).and_then(|b| {
+            b.edges
+                .iter()
+                .filter(|e| e.vertices.contains(&(v.vertex as u32)))
+                .flat_map(|e| &e.uses)
+                .find_map(|u| face_ids.get(v.body)?.get(u.face as usize).and_then(|f| at.rep_of_face.get(f)).copied())
+        });
+        match (id, rep) {
+            (0, _) | (_, None) => Err(invalid(format!("vertex {} of body {} was not written", v.vertex, v.body))),
+            (id, Some(rep)) => Ok((id, rep)),
+        }
+    };
     let item_of = |item: &PmiItem| match item {
         PmiItem::Face(f) => face_of(f),
         PmiItem::Edge(e) => edge_of(e),
+        PmiItem::Vertex(v) => vertex_of(v),
     };
-    // One usage per face or edge; the representation of the last one.
+    // One usage per face, edge or vertex; the representation of the last one.
     let usages = |out: &mut Lines, aspect: u64, items: &[PmiItem]| -> Result<u64> {
-        let mut last = Err(invalid("a datum feature, toleranced feature or dimensioned feature needs at least one face or edge"));
+        let mut last = Err(invalid("a datum feature, toleranced feature or dimensioned feature needs at least one face, edge or vertex"));
         for item in items {
             let (id, rep) = item_of(item)?;
             out.add(&format!("GEOMETRIC_ITEM_SPECIFIC_USAGE('','',{},{},{})", r(aspect), r(rep), r(id)));
