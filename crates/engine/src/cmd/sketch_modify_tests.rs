@@ -8958,11 +8958,11 @@ fn random_mirrors_and_copies_match_the_old_code() {
         // A mirror line through a point of the sketch, so that point stays where it is.
         let a = sk.point(rng.below(sk.points.len())).unwrap_or_default();
         let turn = rng.unit() * std::f64::consts::TAU;
-        let u = Vec2::new(turn.cos(), turn.sin());
+        let u = Vec2::new(turn.det_cos(), turn.det_sin());
         assert_same(&sk, &cs, &ps, &reflection(a, u), true, &on_line(a, u), 1.0, &format!("round {round}: mirror"));
         let t = rng.point();
         assert_same(&sk, &cs, &ps, &|q: Vec2| q + t, false, &|_| false, 1.0, &format!("round {round}: copy"));
-        let (s, c) = turn.sin_cos();
+        let (s, c) = turn.det_sin_cos();
         let scale = 0.5 + rng.unit() * 2.0;
         let turned = |q: Vec2| Vec2::new(q.x * c - q.y * s, q.x * s + q.y * c) * scale;
         assert_same(&sk, &cs, &ps, &turned, false, &|q: Vec2| q.x > 0.0, scale, &format!("round {round}: turned, half kept"));

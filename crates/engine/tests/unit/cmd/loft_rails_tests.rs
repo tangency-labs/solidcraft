@@ -340,7 +340,7 @@ fn a_loft_to_a_point_follows_three_or_four_rails() {
             .map(|k| {
                 let a = f64::from(k) * 2.0 * PI / f64::from(n);
                 let pts: Vec<[f64; 3]> =
-                    (0..=2).map(|i| f64::from(i) / 2.0).map(|f| [10.0 * (1.0 - f) * a.cos(), 10.0 * (1.0 - f) * a.sin(), 40.0 * f]).collect();
+                    (0..=2).map(|i| f64::from(i) / 2.0).map(|f| [10.0 * (1.0 - f) * a.det_cos(), 10.0 * (1.0 - f) * a.det_sin(), 40.0 * f]).collect();
                 let id = run(&mut s, "sketch.spline3d", json!({ "points": pts }))["curves"][0].as_str().unwrap().to_string();
                 json!({"sketch": "Rails3d", "curves": [id]})
             })

@@ -1984,7 +1984,7 @@ mod tests {
         }
 
         let shift_rad = -0.0005_f64;
-        let (s, c) = shift_rad.sin_cos();
+        let (s, c) = shift_rad.det_sin_cos();
         for f in &mut record.faces {
             if !matches!(f.surface, Surface::Cylinder { .. }) {
                 continue;
@@ -2013,7 +2013,7 @@ mod tests {
                 (0.0, std::f64::consts::TAU, 0.0, 20.0)
             };
             let uv_of = |p: [f64; 3]| -> [f64; 2] {
-                let a = (p[1].atan2(p[0]) - shift_rad).rem_euclid(std::f64::consts::TAU);
+                let a = (p[1].det_atan2(p[0]) - shift_rad).rem_euclid(std::f64::consts::TAU);
                 [u_min + a * (u_period / std::f64::consts::TAU), v_min + (p[2] / 20.0) * v_period]
             };
             f.surface = surf;

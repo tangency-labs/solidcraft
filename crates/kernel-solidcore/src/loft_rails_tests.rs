@@ -749,7 +749,7 @@ fn four_rails_to_the_apex_of_a_pyramid() {
 fn three_rails_up_a_cone_leave_the_cone() {
     let apex = Vec3::new(0.0, 0.0, 30.0);
     let rails: Vec<Vec<Vec3>> =
-        (0..3).map(|i| 2.0 * PI * f64::from(i) / 3.0).map(|a| to_apex_from(20.0 * a.cos(), 20.0 * a.sin(), |t| 1.0 - t)).collect();
+        (0..3).map(|i| 2.0 * PI * f64::from(i) / 3.0).map(|a| to_apex_from(20.0 * a.det_cos(), 20.0 * a.det_sin(), |t| 1.0 - t)).collect();
     let b = crate::loft_to_point_with_rails(&at(0.0), &circle(20.0), apex, &rails, RailFit::Scale).unwrap();
     let want = 4000.0 * PI;
     assert!(close(volume(&b), want, 1e-4), "volume {} vs {want}", volume(&b));
