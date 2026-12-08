@@ -654,6 +654,53 @@ fn step_export_with_pmi_writes_datums_and_frames_on_edges_on_their_edge_curves()
     }
 }
 
+/// RFC 0025 S3: a datum on the hole's Ø12 dimension is written with the size as one
+/// `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE` (no separate datum feature or size), and a frame on the
+/// bottom face names that datum.
+#[test]
+fn step_export_with_pmi_writes_a_datum_on_a_size_as_a_size_with_datum_feature() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": plane, "entities": [{"edge": [46, 0, 15], "body": "Box"}], "type": "diameter", "text_at": [60, 30], "tolerance": {"plus": 0.1, "minus": 0.05}}),
+    );
+    let constraint = run(&mut s, "annotation.list", json!({"kind": "dimension"}))["items"][0]["id"].as_str().unwrap().to_owned();
+    let datum = run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"dimension": constraint}, "at": [60, 50]}));
+    let letters = datum["text"].as_str().unwrap().to_owned();
+    run(
+        &mut s,
+        "annotation.frame.add",
+        json!({"plane": plane, "controls": {"face": [40, 20, 0]}, "at": [0, -20], "characteristic": "perpendicularity", "tolerance_mm": 0.05, "datums": [{"letters": letters}]}),
+    );
+    let dir = std::env::temp_dir().join(format!("solidcraft-pmi-datum-size-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Box.step");
+    let reply = run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(
+        (reply["pmi"]["datums"].as_u64(), reply["pmi"]["tolerances"].as_u64(), reply["pmi"]["dimensions"].as_u64()),
+        (Some(1), Some(1), Some(1)),
+        "{reply}"
+    );
+    assert!(reply["pmi"].get("not_written").is_none(), "{reply}");
+    for (entity, count) in [
+        ("DIMENSIONAL_SIZE_WITH_DATUM_FEATURE(", 1),
+        ("=DIMENSIONAL_SIZE(", 0),
+        ("=DATUM_FEATURE(", 0),
+        ("=DATUM(", 1),
+        ("PERPENDICULARITY_TOLERANCE(", 1),
+        ("PLUS_MINUS_TOLERANCE(", 1),
+    ] {
+        assert_eq!(text.matches(entity).count(), count, "{entity}\n{text}");
+    }
+    assert!(text.contains(&format!("DIMENSIONAL_SIZE_WITH_DATUM_FEATURE('{letters}','',")), "{text}");
+    assert!(text.contains(",.T.,*,'diameter')"), "{text}");
+    assert_eq!(solidcraft_kernel::step_import(&text).unwrap().bodies.len(), 1);
+}
+
 /// RFC 0025 S3: `file.export_step {pmi: true}` writes an angle between two projected model edges
 /// as an AP242 angular location between those very edges: the 90° +0.5°/-0.25° between the box's
 /// left side edge and its bottom front edge, value and limits in radians, `.SMALL.`.

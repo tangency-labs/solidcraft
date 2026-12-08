@@ -12,6 +12,8 @@
 //!   angular location between those edges, in radians. ± deviations and limits become the dimension's lower and upper limits, an ISO 286
 //!   class its limits-and-fits class; an exact (basic) or auxiliary dimension is qualified as
 //!   theoretical or auxiliary.
+//! - A datum on a Ø or R dimension that is written becomes part of that size: one size with
+//!   datum feature and its datum.
 //! - A datum or a frame on a model edge is written on that edge's `EDGE_CURVE`.
 //! - Not written yet, each listed with why: a frame on a dimension
 //!   that is not a Ø or R of a model circle, a projected zone, annotations on parts placed in an
@@ -257,7 +259,7 @@ fn dimension(bodies: &[&ModelBody], plane: &AnnotationPlane, c: &Constraint) -> 
         Some(DimensionTolerance::Limits { upper, lower }) => (Some([upper - value, lower - value]), None),
         Some(DimensionTolerance::Fit { fit }) => (None, Some(fit_class(fit)?)),
     };
-    Ok(PmiDimension { measured, value, deviations, qualifier, fit })
+    Ok(PmiDimension { measured, value, deviations, qualifier, fit, datum: None })
 }
 
 /// An ISO 286 class (`H7`, `js6`) split into its deviation letters and its grade.
@@ -283,14 +285,30 @@ fn items(bodies: &[&ModelBody], plane: &AnnotationPlane, controls: &ModelControl
 pub(crate) fn step_pmi(annotations: &Annotations, units: &str, bodies: &[&ModelBody]) -> (StepPmi, PmiReport) {
     let mut pmi = StepPmi::default();
     let mut report = PmiReport::default();
-    for plane in &annotations.planes {
+    // Datums on a Ø or R dimension that is written: (plane, dimension id, letters). The dimension
+    // carries them, as one size with datum feature.
+    let mut on_sizes: Vec<(usize, String, String)> = Vec::new();
+    let mut letters: Vec<String> = Vec::new();
+    for (index, plane) in annotations.planes.iter().enumerate() {
         for d in &plane.datums {
-            if pmi.datums.iter().any(|w| w.label == d.letters) {
+            if letters.contains(&d.letters) {
                 report.not_written.push(format!("datum {} on {}: another datum {} is written already", d.letters, plane.name, d.letters));
                 continue;
             }
+            if let ModelControls::Dimension { constraint } = &d.controls
+                && !on_sizes.iter().any(|(p, id, _)| *p == index && id == constraint)
+                && let Some(c) = plane.sketch.constraints.iter().find(|c| c.id == *constraint)
+                && matches!(dimension(bodies, plane, c), Ok(PmiDimension { measured: PmiMeasured::Size { .. }, .. }))
+            {
+                on_sizes.push((index, constraint.clone(), d.letters.clone()));
+                letters.push(d.letters.clone());
+                continue;
+            }
             match items(bodies, plane, &d.controls) {
-                Ok(items) => pmi.datums.push(PmiDatum { label: d.letters.clone(), items }),
+                Ok(items) => {
+                    letters.push(d.letters.clone());
+                    pmi.datums.push(PmiDatum { label: d.letters.clone(), items });
+                }
                 Err(why) => report.not_written.push(format!("datum {} on {}: {why}", d.letters, plane.name)),
             }
         }
@@ -304,7 +322,7 @@ pub(crate) fn step_pmi(annotations: &Annotations, units: &str, bodies: &[&ModelB
                 if f.zone.projected_height_mm.is_some() {
                     return Err("a projected zone is not written yet".to_owned());
                 }
-                if let Some(missing) = f.datums.iter().find(|r| !pmi.datums.iter().any(|d| d.label == r.identifier)) {
+                if let Some(missing) = f.datums.iter().find(|r| !letters.contains(&r.identifier)) {
                     return Err(format!("it names datum {}, which is not written", missing.identifier));
                 }
                 let items = items(bodies, plane, &f.controls)?;
@@ -329,15 +347,18 @@ pub(crate) fn step_pmi(annotations: &Annotations, units: &str, bodies: &[&ModelB
             }
         }
     }
-    for plane in &annotations.planes {
+    for (index, plane) in annotations.planes.iter().enumerate() {
         for c in plane.sketch.constraints.iter().filter(|c| c.kind.is_dimension()) {
             match dimension(bodies, plane, c) {
-                Ok(d) => pmi.dimensions.push(d),
+                Ok(mut d) => {
+                    d.datum = on_sizes.iter().find(|(p, id, _)| *p == index && *id == c.id).map(|(_, _, letters)| letters.clone());
+                    pmi.dimensions.push(d);
+                }
                 Err(why) => report.not_written.push(format!("dimension {} on {}: {why}", c.id, plane.name)),
             }
         }
     }
-    report.datums = pmi.datums.len();
+    report.datums = letters.len();
     report.tolerances = pmi.tolerances.len();
     report.dimensions = pmi.dimensions.len();
     (pmi, report)
