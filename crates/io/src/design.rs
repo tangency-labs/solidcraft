@@ -3361,7 +3361,6 @@ mod tests {
     /// model is computed from, committed and uncommitted, and nothing else.
     #[cfg(not(target_arch = "wasm32"))]
     mod evaluation_scope {
-        use solidcraft_math::det::DetMath;
         use crate::build_script;
         use std::fs;
         use std::path::{Path, PathBuf};

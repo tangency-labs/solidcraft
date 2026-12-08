@@ -15,7 +15,6 @@
 //! same thing, and Enter adds it where the preview is ([`place_preview`]). Esc drops the picks, then leaves the tool,
 //! through the workspace's own Esc.
 use solidcraft_math::det::DetMath;
-use solidcraft_math::det;
 use cad_values::{Seg2, Vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::cmd::DrawingOutline;

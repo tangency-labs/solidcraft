@@ -1,5 +1,4 @@
 //! Exact Forms region selection. Capture is read-only; preparation and queries run off-thread.
-use solidcraft_math::det::DetMath;
 use super::*;
 use solidcraft_engine::doc::forms::SelectionGuides;
 use solidcraft_engine::geom::bspline::HPoint;

@@ -1,4 +1,6 @@
 //! Each ribbon feature form keeps its parameter builder while sharing the dense layout.
+// solidcore's own test support, read as it is: its expected volumes, not a design's geometry.
+#[allow(clippy::disallowed_methods)]
 #[path = "../../../solidcore/crates/solidcore/tests/support/annular_samples.rs"]
 mod annular_samples;
 
