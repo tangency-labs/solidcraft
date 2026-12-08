@@ -127,7 +127,7 @@ pub use drawing_dimension::outline as drawing_outline;
 pub use drawing_dimension::preview_scene as drawing_dimension_preview;
 pub(crate) use drawing_note::alone_on_view as note_alone_on_view;
 pub(crate) use drawing_sketch::refuse_outside_drawing;
-pub use drawing_ui::pending_icon as drawing_pending_icon;
+pub use drawing_ui::{icon as drawing_icon, pending_icon as drawing_pending_icon};
 pub(crate) use edit::pick_mode;
 pub(crate) use face::FaceRefForm;
 pub(crate) use face::face_ref_form;
@@ -346,7 +346,10 @@ pub(crate) use sheet::flange_edge;
 pub(crate) use sheet::flange_edge_list;
 pub(crate) use sheet::flange_position;
 pub(crate) use sheet::flange_type;
+pub(crate) use sheet::flat_hardware;
 pub(crate) use sheet::flat_reply;
+#[cfg(test)]
+pub(crate) use sheet::flats_worked_out;
 pub(crate) use sheet::fold_points;
 pub(crate) use sheet::fold_position;
 pub(crate) use sheet::fold_stays;
@@ -674,7 +677,8 @@ impl CommandSpec {
     }
     /// Run inside another command: when it is allowed, its `run` (the caller's command owns the
     /// undo step and the evaluation).
-    pub(crate) fn run_nested(&self, s: &mut Session, p: &Value) -> Result<Value> {
+    #[doc(hidden)]
+    pub fn run_nested(&self, s: &mut Session, p: &Value) -> Result<Value> {
         s.run_nested_edit(self, p, false)
     }
     /// Rebuild/continue an existing operation without entering another edit mode.

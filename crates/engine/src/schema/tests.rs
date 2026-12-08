@@ -1347,6 +1347,7 @@ fn step_and_component_link_schema_keys_and_replies() {
             "overwrite",
             "parent",
             "path",
+            "pmi",
             "reader",
             "split_folder",
             "split_to_files",

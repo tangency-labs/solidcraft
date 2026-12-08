@@ -1,8 +1,12 @@
-//! A bounding volume hierarchy over boxes: the nearest hit along a ray, or every item whose box
-//! passes a test, without looking at each item. Built once (median split on the widest axis of
+//! A bounding volume hierarchy over boxes: the nearest hit along a ray, the items nearest a box,
+//! or every item whose box passes a test, without looking at each item. Built once (median split on the widest axis of
 //! the box centres, a few items per leaf) and only read afterwards. [`MeshIndex`] holds one over
 //! a mesh's triangles and one over its edge segments, for picking.
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+use crate::mesh_distance::box_gap;
 use crate::prelude::*;
 use crate::{Aabb3, Mesh};
 use cad_values::Vec3;
@@ -279,6 +283,109 @@ impl Bvh {
                     }
                 }
             }
+        }
+    }
+
+    /// The items one at a time, nearest first by the [`box_gap`] between `target` and their boxes
+    /// (`boxes`, the boxes this hierarchy was built over), ties by item: the items at a finite gap
+    /// in the order of the list of them sorted by (gap, item), without working out every gap.
+    pub fn nearest_boxes<'a>(&'a self, boxes: &'a [Aabb3], target: Aabb3) -> NearestBoxes<'a> {
+        let mut walk = NearestBoxes { bvh: self, boxes, target, heap: BinaryHeap::new() };
+        walk.push_node(0);
+        walk
+    }
+}
+
+/// [`Bvh::nearest_boxes`]' best-first walk: the nodes and items met so far, by [`Step`] order. An
+/// item is on top only once every node left is farther than it (a node at the same gap comes
+/// first), and a node's items are no nearer than the node, so no item still in a node comes
+/// before it.
+///
+/// A node's box is the union of its items' boxes (exact minima and maxima), so its [`box_gap`] to
+/// the target is at most the gap of each item in it. On each axis, `node.min - t.max <= item.min -
+/// t.max` and `t.min - node.max <= t.min - item.max` still hold after rounding, as rounding keeps
+/// order (an overflow to infinity too); the maxima with 0, the squares of those non-negative
+/// values, their sum and its square root keep it too; and every gap is `+0.0` or more, so
+/// `total_cmp` orders them alike. That needs every value finite and no NaN: the hierarchy holds
+/// finite boxes only (it leaves the others out), and the target must be finite.
+pub struct NearestBoxes<'a> {
+    bvh: &'a Bvh,
+    boxes: &'a [Aabb3],
+    target: Aabb3,
+    heap: BinaryHeap<Reverse<Step>>,
+}
+
+/// A node (`item: false`) or an item of a [`Bvh`], and its gap to the target.
+#[derive(Clone, Copy)]
+struct Step {
+    gap: f64,
+    item: bool,
+    id: u32,
+}
+
+/// By gap (`total_cmp`), a node before an item at the same gap, then by index.
+impl Ord for Step {
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        self.gap.total_cmp(&o.gap).then(self.item.cmp(&o.item)).then(self.id.cmp(&o.id))
+    }
+}
+
+impl PartialOrd for Step {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+
+impl PartialEq for Step {
+    fn eq(&self, o: &Self) -> bool {
+        self.cmp(o) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for Step {}
+
+impl NearestBoxes<'_> {
+    /// The next item and its gap, unless that gap is more than `bound`: then `None`, and the walk
+    /// stays where it is, so a later call with a larger bound goes on from there. Nodes farther
+    /// than `bound` are not opened. A NaN `bound` holds nothing back.
+    pub fn next_within(&mut self, bound: f64) -> Option<(f64, u32)> {
+        let (bvh, boxes) = (self.bvh, self.boxes);
+        while let Some(&Reverse(step)) = self.heap.peek() {
+            if step.gap > bound {
+                return None;
+            }
+            self.heap.pop();
+            if step.item {
+                return Some((step.gap, step.id));
+            }
+            let Some(node) = bvh.nodes.get(step.id as usize) else { continue };
+            if node.count > 0 {
+                let (a, b) = (node.first as usize, node.first as usize + node.count as usize);
+                for &i in bvh.order.get(a..b).unwrap_or(&[]) {
+                    if let Some(item) = boxes.get(i as usize) {
+                        self.push(Step { gap: box_gap(&self.target, item), item: true, id: i });
+                    }
+                }
+            } else {
+                self.push_node(node.first);
+                if let Some(right) = node.first.checked_add(1) {
+                    self.push_node(right);
+                }
+            }
+        }
+        None
+    }
+
+    fn push_node(&mut self, k: u32) {
+        if let Some(node) = self.bvh.nodes.get(k as usize) {
+            self.push(Step { gap: box_gap(&self.target, &node.bounds), item: false, id: k });
+        }
+    }
+
+    /// `step`, unless it is infinitely far: then so is each item in it, and none is met.
+    fn push(&mut self, step: Step) {
+        if step.gap < f64::INFINITY {
+            self.heap.push(Reverse(step));
         }
     }
 }
