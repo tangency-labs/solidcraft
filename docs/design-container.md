@@ -87,7 +87,7 @@ redundant display data unless they ask. `cache/preview.bin` is stored Deflate-co
 separate from the native B-rep cache below. Saving never triangulates a cold body for this
 cache. Pending occurrence moves, active sketch edits, feature errors and oversized
 previews omit it. The cache is bounded to 8 MiB, 1,024 bodies and 100,000 triangles;
-its manifest is at most 64 KiB. Body names/colours and contiguous binary mesh slices
+its manifest is at most 128 KiB. Body names/colours and contiguous binary mesh slices
 use the same lossless encoding as imported meshes. Extra cache size is optional;
 it is omitted if it would put the container near the file-size cap.
 
