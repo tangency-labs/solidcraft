@@ -41,6 +41,7 @@ fn budget(assembly: &Assembly) -> Result<()> {
         assembly.contact_sets.len(),
         assembly.studies.len(),
         assembly.exploded.len(),
+        assembly.rigid_groups.len(),
     ];
     if counts.iter().any(|n| *n > MAX_RECORDS) {
         return Err(invalid("too many assembly records"));
@@ -67,6 +68,7 @@ fn budget(assembly: &Assembly) -> Result<()> {
         if !joint.values.iter().all(|v| v.is_finite())
             || !joint.limits.iter().flatten().all(|(lo, hi)| lo.is_finite() && hi.is_finite() && lo <= hi)
             || !joint.offset.is_finite()
+            || !joint.offset_xy.iter().all(|v| v.is_finite())
             || !joint.angle.is_finite()
         {
             return Err(invalid("joint contains invalid motion values"));
@@ -266,6 +268,9 @@ fn origin(
                     remap(datum)?;
                 }
             }
+            solidcraft_doc::joints::Snap::BetweenFaces { snap: Some(inner), .. } => {
+                datum_side(inner, occurrences, doc)?;
+            }
             _ => {}
         }
         Some(())
@@ -274,6 +279,12 @@ fn origin(
     out.occurrence = *occurrences.get(&origin.occurrence)?;
     out.inside = origin.inside.iter().map(|o| occurrences.get(o).copied()).collect::<Option<_>>()?;
     datum_side(&mut out.snap, occurrences, doc)?;
+    if let Some(feature) = out.snap.secondary_axis_feature_mut() {
+        *feature = *features.get(feature)?;
+    }
+    if let Some(sketch) = out.snap.sketch_feature_mut() {
+        *sketch = *features.get(sketch)?;
+    }
     for face in out.snap.face_names_mut() {
         *face = face_name(face, features, bodies)?;
     }
@@ -287,6 +298,7 @@ fn report(messages: &mut Vec<String>, kind: &str, name: &str) {
 /// Called with a scratch document after geometry cloning. Only wholly internal records
 /// are copied; cross-boundary relationships are reported and omitted without truncation.
 /// The assembly is swapped in only after every map, allocation and aggregate check passes.
+#[cfg(test)]
 pub(super) fn clone_assembly(
     doc: &mut Document,
     source: &Document,
@@ -352,7 +364,17 @@ pub(super) fn clone_assembly_with_joint_ids(
     let mut joint_names = a.joints.iter().map(|j| j.name.clone()).collect();
     let mut joints = BTreeMap::new();
     let mut touched_joints = BTreeSet::new();
-    for old in &source.assembly.joints {
+    // The joints a flexible occurrence of a linked subassembly has from its linked design, and
+    // its pose, are that link's: a copy that is no occurrence of the link is rigid, as the
+    // linked design was saved.
+    let linked: BTreeSet<u64> = source
+        .links
+        .values()
+        .filter_map(|link| link.tree.as_ref())
+        .flat_map(|tree| tree.flexible.values())
+        .flat_map(|joints| joints.values().copied())
+        .collect();
+    for old in source.assembly.joints.iter().filter(|old| !linked.contains(&old.id)) {
         if !occurrences.contains_key(&old.a.occurrence) && !occurrences.contains_key(&old.b.occurrence) {
             continue;
         }
@@ -453,6 +475,26 @@ pub(super) fn clone_assembly_with_joint_ids(
         } else {
             report(&mut messages, "exploded view", &old.name);
         }
+    }
+    // A rigid group goes with its parts: the copy holds the copies of the parts it held, under
+    // the copy of its component (reached through any placement of that component).
+    for old in &source.assembly.rigid_groups {
+        let members: Vec<u64> = old.members.iter().filter_map(|m| occurrences.get(m).copied()).collect();
+        if members.is_empty() {
+            continue;
+        }
+        let copied = source
+            .occurrences
+            .iter()
+            .filter(|o| o.component == old.component)
+            .find_map(|o| occurrences.get(&o.id))
+            .and_then(|new| doc.occurrences.iter().find(|o| o.id == *new));
+        let Some(component) = copied.map(|o| o.component) else { continue };
+        if component == 0 || a.rigid_groups.iter().any(|g| g.component == component) {
+            continue;
+        }
+        let name = doc.components.iter().find(|c| c.id == component).map_or_else(|| old.name.clone(), |c| c.name.clone());
+        a.rigid_groups.push(solidcraft_doc::joints::RigidGroup { id: next_id(&mut item_id)?, name, component, members });
     }
     budget(&a)?;
     doc.next_id = item_id.checked_add(1).ok_or_else(|| invalid("assembly identifier space is exhausted"))?;

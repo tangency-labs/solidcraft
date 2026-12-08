@@ -11,7 +11,7 @@
 //! Control point splines take no new points yet: their knots are uniform, so one more control
 //! point re-spreads every span and the whole curve moves, wherever the point goes.
 
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
 
 use crate::model::{ConstraintKind, CurveKind, Result, Sketch, SketchError};
@@ -149,17 +149,26 @@ impl Sketch {
     /// the spline would no longer end where it is joined.
     pub fn remove_spline_point(&mut self, ci: usize, p: usize) -> Result<bool> {
         let curve = self.curves.get(ci).ok_or_else(|| SketchError::Unknown(format!("curve {ci}")))?;
-        let CurveKind::Spline { pts, periodic, .. } = &curve.kind else {
+        let CurveKind::Spline { pts, periodic, control, nurbs, .. } = &curve.kind else {
             return Err(SketchError::WrongKind(curve.id.clone(), "only a spline has points to remove".into()));
         };
+        if *control && self.curves.iter().any(|guide| guide.spline_control_polygon_of.as_deref() == Some(curve.id.as_str())) {
+            return Err(SketchError::Invalid("remove the control polygon before removing a spline point".into()));
+        }
+        if *control && *periodic {
+            return Err(SketchError::Invalid("not supported yet: removing a control point from a closed control spline".into()));
+        }
+        if nurbs.is_some() {
+            return Err(SketchError::Invalid("a spline with its own knots keeps every control point: its knots would no longer fit the rest".into()));
+        }
         let (pts, periodic) = (pts.clone(), *periodic);
         if curve.link.is_some() {
             return Err(SketchError::Invalid("a projected spline follows its source; its points can't be removed".into()));
         }
-        if self.freeform_offsets.iter().any(|o| o.output == curve.id) {
+        if self.is_freeform_offset_output(&curve.id) {
             return Err(SketchError::Invalid("an offset spline follows its source; break the offset association first".into()));
         }
-        if self.freeform_offsets.iter().any(|o| o.source == curve.id) {
+        if self.is_linked_freeform_offset_source(&curve.id) {
             return Err(SketchError::Invalid(
                 "not supported yet: removing a point from a spline that has an offset; break the offset association first".into(),
             ));
@@ -235,8 +244,8 @@ impl Sketch {
     /// Reverse spline `ci`'s direction: its last point becomes its first and the curve runs the
     /// other way along the same path. Its points are reversed in place, so every point, and every
     /// constraint on them and on the curve, stays. The shape doesn't change: a fit spline's chord
-    /// lengths and natural ends, a control point spline's uniform clamped knots and a closed
-    /// spline's cyclic fit (whose closing point repeats its first) read the same both ways.
+    /// lengths and natural ends, a control point spline's mirrored knots and reversed weights,
+    /// and a closed spline's cyclic fit read the same both ways.
     pub fn reverse_spline(&mut self, ci: usize) -> Result<()> {
         let curve = self.curves.get(ci).ok_or_else(|| SketchError::Unknown(format!("curve {ci}")))?;
         if !matches!(curve.kind, CurveKind::Spline { .. }) {
@@ -248,13 +257,17 @@ impl Sketch {
         let id = curve.id.as_str();
         // An offset's side is taken along its sources' directions.
         let offset = self.freeform_offsets.iter().any(|o| o.source == id || o.output == id)
+            || self.freeform_chain_offsets.iter().any(|o| o.sources.iter().any(|(source, _)| source == id) || o.outputs.iter().any(|out| out == id))
             || self.offsets.iter().any(|o| o.sources.iter().any(|(source, _)| source == id) || o.owns_output(id));
         if offset {
             return Err(SketchError::Invalid("the spline is part of an offset; break the offset association first".into()));
         }
         let mut mirrored = Vec::new();
-        if let Some(CurveKind::Spline { pts, handles, periodic, .. }) = self.curves.get_mut(ci).map(|c| &mut c.kind) {
+        if let Some(CurveKind::Spline { pts, handles, periodic, nurbs, .. }) = self.curves.get_mut(ci).map(|c| &mut c.kind) {
             pts.reverse();
+            if let Some(knots) = nurbs {
+                *knots = knots.reversed();
+            }
             if !handles.is_empty() {
                 if *periodic {
                     // The closing point repeats the first, which keeps its place: the handles of
@@ -294,10 +307,10 @@ impl Sketch {
         if curve.link.is_some() {
             return Err(SketchError::Invalid("a projected spline follows its source; it takes no points of its own".into()));
         }
-        if self.freeform_offsets.iter().any(|o| o.output == curve.id) {
+        if self.is_freeform_offset_output(&curve.id) {
             return Err(SketchError::Invalid("an offset spline follows its source; break the offset association first".into()));
         }
-        if self.freeform_offsets.iter().any(|o| o.source == curve.id) {
+        if self.is_linked_freeform_offset_source(&curve.id) {
             return Err(SketchError::Invalid(
                 "not supported yet: adding a point to a spline that has an offset; break the offset association first".into(),
             ));

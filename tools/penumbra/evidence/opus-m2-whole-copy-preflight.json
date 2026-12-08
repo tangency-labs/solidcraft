@@ -1,0 +1,32 @@
+{
+  "scope": "separate complete private scene copy; connectivity-only repair to one archived optical body",
+  "public_source_or_copy_included": false,
+  "original_or_candidate_rendered": false,
+  "archive_integrity": {
+    "copy_only": true,
+    "original_unchanged": true,
+    "original_asset_public": false,
+    "archive_members_total": 517,
+    "unchanged_archive_members": 515,
+    "changed_triangle_rows": 25,
+    "changed_index_values": 55,
+    "retained_triangles": 50,
+    "changed_vertex_positions": 0,
+    "raw_corner_normal_bytes_changed": false,
+    "materials_lighting_camera_metadata_byte_identical": true
+  },
+  "backends": {
+    "radeon": {
+      "untouched_original_first_gate": "self-crossing inside one glass body",
+      "whole_candidate_first_gate": "verified transverse glass-opaque contact",
+      "matched_prior_independent_geometry_audit": true,
+      "unchanged_50_glass_native_exports": 16
+    },
+    "software": {
+      "untouched_original_first_gate": "self-crossing inside one glass body",
+      "whole_candidate_first_gate": "verified transverse glass-opaque contact",
+      "matched_prior_independent_geometry_audit": true,
+      "unchanged_50_glass_native_exports": 16
+    }
+  }
+}

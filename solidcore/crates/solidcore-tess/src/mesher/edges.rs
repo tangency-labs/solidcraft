@@ -9,9 +9,11 @@ use crate::vec::VecExt as _;
 
 use super::size::{Rules, SizeAt};
 use crate::{Result, TessError};
+use solidcore::math::det;
 
 /// How near, as a fraction of its segment's parameter length, a node put in on an edge may lie to
-/// another before it is that node ([`insert_at`]).
+/// another shaping request before it is that node ([`insert_at`]). Crossing events are
+/// merged by identity instead and never use this spacing cutoff.
 const NEAR: f64 = 1e-6;
 /// Most nodes on one edge.
 pub(crate) const MAX_EDGE_NODES: usize = 20_000;
@@ -193,6 +195,41 @@ pub(crate) fn bisect_at(
     Ok(Nodes { points: out.iter().map(|p| p.1).collect(), params: out.iter().map(|p| p.0).collect(), snapped: Vec::new(), capped })
 }
 
+/// Merge exact bounded display parameters once per native edge, preserving its
+/// existing canonical endpoints and contact metadata. These are not snapped
+/// contacts and never borrow another edge's point.
+pub(crate) fn insert_parameters(b: &brep::Brep, ei: usize, nodes: &mut Nodes, parameters: &[f64]) -> Result<()> {
+    let fail = |why: &str| TessError::Failed(format!("not supported yet: guided tessellation: edge {ei}: {why}"));
+    let edge = b.edges.get(ei).ok_or_else(|| fail("missing edge"))?;
+    let [low, high] = edge.interval;
+    if nodes.points.len() != nodes.params.len()
+        || parameters.len() > MAX_EDGE_NODES
+        || parameters.iter().any(|t| !t.is_finite() || *t < low || *t > high)
+    {
+        return Err(fail("invalid bounded parameter stations"));
+    }
+    let mut extra = parameters.to_vec();
+    extra.sort_by(f64::total_cmp);
+    extra.dedup();
+    extra.retain(|t| nodes.params.binary_search_by(|p| p.total_cmp(t)).is_err());
+    let count = nodes.params.len().checked_add(extra.len()).ok_or_else(|| fail("node count overflow"))?;
+    if count > MAX_EDGE_NODES {
+        return Err(fail("edge node budget exhausted"));
+    }
+    let curve = kernel::curve(edge.parameters()).map_err(|error| fail(&error.to_string()))?;
+    let curve = CurveEval::new(&curve).map_err(|error| fail(&error.to_string()))?;
+    let mut all: Vec<_> = nodes.params.iter().copied().zip(nodes.points.iter().copied()).collect();
+    all.try_reserve(extra.len()).map_err(|_| fail("edge allocation refused"))?;
+    for parameter in extra {
+        let point = curve.point(parameter).filter(|point| point.is_finite()).ok_or_else(|| fail("curve station does not evaluate"))?;
+        all.push((parameter, point));
+    }
+    all.sort_by(|a, b| a.0.total_cmp(&b.0));
+    nodes.params = all.iter().map(|&(parameter, _)| parameter).collect();
+    nodes.points = all.into_iter().map(|(_, point)| point).collect();
+    Ok(())
+}
+
 /// Edge `ei`'s nodes with each of its segments `segs` (counted from its start) halved at the
 /// middle of its curve parameters, the new node on the curve (on a line, halfway between the two,
 /// as [`sample_edge`] spaces a line's nodes). A segment too short to halve in floating point keeps
@@ -244,17 +281,29 @@ pub(crate) fn split_segments(b: &brep::Brep, ei: usize, nodes: &mut Nodes, segs:
 /// so every face of it takes the node. Two faces splitting one side in a round give its
 /// fraction each in its own metric, apart by their rounding: a parameter within [`NEAR`] of
 /// its segment's length from a node, or from one put in before it, is the same node and left
-/// out, so no two nodes lie a rounding apart. The nodes are unchanged on an error: more than
-/// [`MAX_EDGE_NODES`] nodes, or a curve that does not evaluate there, naming the edge.
-pub(crate) fn insert_at(b: &brep::Brep, ei: usize, nodes: &mut Nodes, ts: &[f64]) -> Result<()> {
+/// out. Returns false, leaving the edge unchanged, if the optional shaping would exceed the
+/// node limit. A curve which cannot be evaluated is still an error.
+pub(crate) fn insert_at(b: &brep::Brep, ei: usize, nodes: &mut Nodes, ts: &[f64]) -> Result<bool> {
+    insert(b, ei, nodes, ts, true)
+}
+
+/// Insert identity-deduplicated crossing requests, with no minimum spacing. Only parameters
+/// strictly inside a segment whose evaluated points differ from its ends can add a node.
+pub(crate) fn insert_crossings(
+    b: &brep::Brep,
+    ei: usize,
+    nodes: &mut Nodes,
+    ts: &[f64],
+) -> Result<()> {
+    insert(b, ei, nodes, ts, false).map(|_| ())
+}
+
+fn insert(b: &brep::Brep, ei: usize, nodes: &mut Nodes, ts: &[f64], shaping: bool) -> Result<bool> {
     let fail = |why: String| TessError::Failed(format!("tessellation: edge {ei}: {why}"));
     let edge = b.edges.get(ei).ok_or_else(|| fail("no such edge".into()))?;
     let mut ts: Vec<f64> = ts.iter().copied().filter(|t| t.is_finite()).collect();
     ts.sort_by(f64::total_cmp);
     ts.dedup();
-    if nodes.points.len() + ts.len() > MAX_EDGE_NODES {
-        return Err(fail(format!("more than {MAX_EDGE_NODES} nodes")));
-    }
     let curve = match edge.curve {
         Curve::Line { .. } => None,
         _ => Some(CurveEval::new(&kernel::curve(edge.parameters()).map_err(|e| fail(e.to_string()))?).map_err(|e| fail(crate::eval_message(e)))?),
@@ -262,6 +311,7 @@ pub(crate) fn insert_at(b: &brep::Brep, ei: usize, nodes: &mut Nodes, ts: &[f64]
     let n = nodes.points.len().min(nodes.params.len());
     let (mut points, mut params) = (Vec::new(), Vec::new());
     let mut next = ts.into_iter().peekable();
+    let mut added = 0;
     for k in 0..n {
         let (Some(&p), Some(&t)) = (nodes.points.get(k), nodes.params.get(k)) else { continue };
         points.push(p);
@@ -270,22 +320,31 @@ pub(crate) fn insert_at(b: &brep::Brep, ei: usize, nodes: &mut Nodes, ts: &[f64]
         // The last node of the segment so far: the one at `t`, then each put in.
         let mut last = t;
         while let Some(m) = next.next_if(|m| *m < u) {
-            let near = NEAR * (u - t);
+            let near = if shaping { NEAR * (u - t) } else { 0.0 };
             if !(m - last > near && u - m > near) {
                 continue;
             }
-            last = m;
             let pm = match &curve {
                 None => p + (q - p) * ((m - t) / (u - t)),
                 Some(c) => c.point(m).filter(|p| p.is_finite()).ok_or_else(|| fail(format!("the curve does not evaluate at t = {m}")))?,
             };
+            // Exact equality protects against a parameter step that evaluates to an existing
+            // endpoint or the preceding inserted point: neither can form a new mesh side.
+            if pm == p || pm == q || points.last() == Some(&pm) {
+                continue;
+            }
+            last = m;
+            if n + added >= MAX_EDGE_NODES {
+                return if shaping { Ok(false) } else { Err(fail(format!("more than {MAX_EDGE_NODES} nodes"))) };
+            }
+            added += 1;
             points.push(pm);
             params.push(m);
         }
     }
     nodes.points = points;
     nodes.params = params;
-    Ok(())
+    Ok(true)
 }
 
 /// Edge `ei`'s nodes with `add` (each a parameter strictly inside a segment and the point there)
@@ -331,7 +390,7 @@ pub(crate) fn turn(a: Vec3, b: Vec3) -> f64 {
     if !(la > 0.0 && lb > 0.0) {
         return 0.0;
     }
-    (a.dot(b) / (la * lb)).clamp(-1.0, 1.0).acos()
+    det::acos((a.dot(b) / (la * lb)).clamp(-1.0, 1.0))
 }
 
 #[cfg(test)]

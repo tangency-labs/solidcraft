@@ -1,4 +1,4 @@
-use serde_json::json;
+use solidcraft_derive::json;
 use solidcraft_doc::drawing::Drawing;
 
 use super::*;
@@ -91,7 +91,11 @@ fn rows_are_saved_with_the_drawing() {
     let saved = s.drawing("test").unwrap().to_json().unwrap();
     let v: Value = serde_json::from_str(&saved).unwrap();
     assert_eq!(v["revisions"]["rows"][0]["id"], json!(row));
-    assert!(v["format_pending"].as_array().unwrap().contains(&json!("revisions")), "{}", v["format_pending"]);
+    // Revisions are a change of drawing format 2 (folded for 0.45.0-rc.1): the drawing is
+    // written at 2 or later and no longer names the change as pending.
+    let format = v["format"].as_str().and_then(|f| solidcraft_doc::format::DRAWING.version_of(f));
+    assert!(format.is_some_and(|n| n >= 2), "{}", v["format"]);
+    assert!(!v["format_pending"].as_array().is_some_and(|names| names.contains(&json!("revisions"))), "{}", v["format_pending"]);
     assert_eq!(Drawing::from_json(&saved).unwrap().revisions, s.drawing("test").unwrap().revisions);
     // A damaged record is refused as the drawing is read, and one kept per sheet isn't a drawing's yet.
     for (path, bad) in [("/revisions/rows/0/revision", json!("A\nB")), ("/revisions/per_sheet", json!(true))] {
@@ -158,10 +162,15 @@ fn hostile_revision_calls_are_refused() {
     ] {
         refused(&mut s, cmd, p);
     }
-    // A record holds at most 1000 rows.
+    // A record holds at most 1000 rows. The other 999 go straight into the record: adding them one
+    // command at a time answered each with every row so far, 500,000 rows in all (#25666).
+    let mut d = (**s.drawing("test").unwrap()).clone();
     for _ in 1..solidcraft_geom::revision::MAX_ROWS {
-        add(&mut s, json!({}));
+        let id = d.allocate_id(&mut s.ids).unwrap();
+        Arc::make_mut(&mut d.revisions).add(None, id).unwrap();
     }
+    s.doc_mut().put_drawing(Arc::new(d));
+    assert_eq!(listed(&mut s)["rows"].as_array().unwrap().len(), solidcraft_geom::revision::MAX_ROWS);
     assert!(refused(&mut s, ADD, json!({})).contains("at most 1000 rows"));
 }
 

@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_render::job::{Admission, CancelToken, CpuHost, ImageHost, ImageRequest, ImageTask, ImageWork, JobId, JobOptions};
 
 use super::{GPU_ONLY, RUNTIME_ONLY, RenderChecked, RenderRequest, RenderStarted};
@@ -56,6 +57,7 @@ fn schemas_and_the_key_check_agree() {
             "denoise_diagnostics",
             "denoise_settings",
             "environment",
+            "experimental_executor",
             "finishing",
             "integrator",
             "led_samples",
@@ -430,6 +432,18 @@ fn replies_match_the_output_schemas() {
     }
 }
 
+#[test]
+fn replaced_jobs_are_reported_in_the_start_output_schema() {
+    let mut s = Session::default();
+    s.set_render_job_host(Some(CpuHost::cooperative())).unwrap();
+    s.param_check = ParamCheck::Warn;
+    let schema = output_schema_for::<RenderStarted>();
+    let first = reply(&mut s, "render.start", &json!({"settings":{"width":8,"height":8}}), &schema);
+    assert!(first.get("replaced").is_none());
+    let replacement = reply(&mut s, "render.start", &json!({"settings":{"width":8,"height":8},"replace":true}), &schema);
+    assert_eq!(replacement["replaced"], json!([first["job"]]));
+}
+
 /// #13311: CPU ray tracing replies as the output schemas say too, with the sections only it has:
 /// the CPU filter's denoising and a setup's clear coats.
 #[cfg(all(feature = "raytrace-cpu", not(target_arch = "wasm32")))]
@@ -493,5 +507,25 @@ fn requests_the_contract_takes_run_as_before() {
         assert!(warned.get("param_warnings").is_none(), "{p}: {warned}");
         let started = session(ParamCheck::Warn).execute("render.start", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
         assert!(started["job"].is_object() && started.get("param_warnings").is_none(), "{p}: {started}");
+    }
+}
+
+#[test]
+fn explicit_penumbra_saved_selector_does_not_replace_saved_options() {
+    for setup in [
+        json!({"setup":"Portable look","experimental_executor":"wavefront_v2"}),
+        json!({"settings":{"job":{"method":"gpu_path","options":{"samples":24}}},"experimental_executor":"wavefront_v2"}),
+    ] {
+        assert!(serde_json::from_value::<RenderRequest>(setup).is_ok());
+    }
+    for (setup, message) in [
+        (json!({"settings":{"job":{"method":"gpu_path"}},"experimental_executor":"wavefront_v2","samples":99}), "saved job already defines"),
+        (json!({"settings":{"job":{"method":"raster"}},"experimental_executor":"wavefront_v2"}), "saved job already defines"),
+        (json!({"settings":{"job":{"method":"cpu_raytrace"}},"experimental_executor":"wavefront_v2"}), "saved job already defines"),
+        (json!({"experimental_executor":"wavefront_v2"}), "requires progressive rendering"),
+        (json!({"settings":{"job":{"method":"gpu_path"}},"experimental_executor":"unknown"}), "saved job already defines"),
+    ] {
+        let error = serde_json::from_value::<RenderRequest>(setup).unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
     }
 }

@@ -32,14 +32,17 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
 use super::check::{located, whole};
-use super::component::{MatrixParam, MatrixTolerance};
+use super::component::{ExprMatrixParam, MatrixTolerance};
 use super::diagnostics::ProfileReport;
-use super::file::{HistoryParam, NamesParam, UpParam};
+use super::file::{HistoryParam, NamesParam, ReaderParam, UpParam};
 use super::types::not_blank_pattern;
 
 /// What `folder` says when it is neither true nor false, as `step_options` has it.
 const FOLDER_MESSAGE: &str =
     "`folder` must be true (an import that brings more than one item goes into a `Group #N` history folder) or false (no folder)";
+
+/// What `flatten` says when it is neither true nor false; the handler says the same.
+pub(crate) const FLATTEN_MESSAGE: &str = "`flatten` must be true (every solid comes in as a body of the import's component, with no subcomponents or joints) or false (the file's assembly structure is kept)";
 
 /// `path` as `path_arg` reads it: text that is not blank and under 4096 bytes, refused with the
 /// handler's own message.
@@ -59,13 +62,85 @@ fn folder_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error>
     value.as_bool().map(Some).ok_or_else(|| D::Error::custom(whole(FOLDER_MESSAGE)))
 }
 
-/// `matrix`: as given, `null` as left out, which is how the handler has it.
-fn matrix_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<MatrixParam>, D::Error> {
+/// `link`: true or false, `null` as left out, with the handler's refusal message.
+fn link_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
     let value = Value::deserialize(d)?;
     if value.is_null() {
         return Ok(None);
     }
-    Ok(Some(MatrixParam(value)))
+    value.as_bool().map(Some).ok_or_else(|| D::Error::custom(whole("`link` must be a boolean")))
+}
+
+/// `flatten`: true or false, `null` as left out, with the handler's message for anything else.
+fn flatten_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    let value = Value::deserialize(d)?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    value.as_bool().map(Some).ok_or_else(|| D::Error::custom(whole(FLATTEN_MESSAGE)))
+}
+
+/// What `split_to_files` says when it is neither true nor false.
+pub(crate) const SPLIT_TO_FILES_MESSAGE: &str = "`split_to_files` must be a boolean";
+
+/// `split_to_files`: true or false, `null` as left out.
+fn split_to_files_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    let value = Value::deserialize(d)?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    value.as_bool().map(Some).ok_or_else(|| D::Error::custom(whole(SPLIT_TO_FILES_MESSAGE)))
+}
+
+/// `overwrite` with split: true or false, `null` as left out.
+fn overwrite_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    let value = Value::deserialize(d)?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    value.as_bool().map(Some).ok_or_else(|| D::Error::custom(whole("`overwrite` must be a boolean")))
+}
+
+/// What `structure` says when it is neither true nor false.
+pub(crate) const STRUCTURE_MESSAGE: &str = "`structure` must be a boolean";
+
+/// `structure` with split: true or false, `null` as left out.
+fn structure_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    let value = Value::deserialize(d)?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    value.as_bool().map(Some).ok_or_else(|| D::Error::custom(whole(STRUCTURE_MESSAGE)))
+}
+
+/// `matrix`: as given, `null` as left out, which is how the handler has it.
+fn matrix_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ExprMatrixParam>, D::Error> {
+    let value = Value::deserialize(d)?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(ExprMatrixParam(value)))
+}
+
+/// What `envelope` says when it is not `"box"`, as `insert_step` has it.
+pub(crate) const ENVELOPE_MESSAGE: &str = "`envelope` must be \"box\" (a box around the import, kept in its component and hidden) or null (none)";
+
+/// `envelope`: `"box"`, `null` as left out, with the handler's message for anything else.
+fn envelope_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::String(kind) if kind == "box" => Ok(Some(kind)),
+        _ => Err(D::Error::custom(whole(ENVELOPE_MESSAGE))),
+    }
+}
+
+/// The envelopes `file.insert_step` can add.
+#[derive(JsonSchema)]
+#[allow(dead_code)]
+enum EnvelopeParam {
+    /// A box around every body of the import, where each is placed.
+    #[serde(rename = "box")]
+    Box,
 }
 
 /// The keys `file.insert_step` reads. See [`InsertStepParams`], which leaves out the keys the
@@ -76,7 +151,7 @@ pub struct InsertStepKeys {
     // Optional in the type and required in the schema (`insert_step_schema`): left out, the
     // handler refuses the call with its own message.
     /// The file to insert: `.step`, `.stp`, `.igs`, `.iges`, `.fcstd` or `.3dm` (any case), not
-    /// blank and fewer than 4096 UTF-8 bytes. Any other kind of file is refused.
+    /// blank and fewer than 4096 UTF-8 bytes; also accepts files an installed importer reads.
     #[serde(default, deserialize_with = "path_key", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub path: Option<String>,
@@ -84,6 +159,27 @@ pub struct InsertStepKeys {
     /// product's name in the file, else the file's.
     #[serde(default)]
     pub name: Option<String>,
+    /// Importer id; applies only to files outside the built-in STEP family.
+    #[serde(default)]
+    pub format: Option<String>,
+    /// Options passed to the importer.
+    #[serde(default)]
+    pub options: Option<serde_json::Map<String, Value>>,
+    /// Importer placement, as component.insert_design accepts it.
+    #[serde(default)]
+    pub parent: Option<super::component_link::ComponentRef>,
+    /// Importer placement, as component.insert_design accepts it.
+    #[serde(default)]
+    pub translate: Option<super::component_link::Translation>,
+    /// Importer placement, as component.insert_design accepts it.
+    #[serde(default)]
+    pub axis: Option<super::types::Direction3>,
+    /// Importer placement, as component.insert_design accepts it.
+    #[serde(default)]
+    pub angle: Option<super::component::MoveAngle>,
+    /// Importer placement, as component.insert_design accepts it.
+    #[serde(default)]
+    pub origin: Option<super::types::Point3>,
     /// Which way is up in the file: `z` (its axes are kept, the default) or `y` (the file has Y
     /// up, so the import's component is turned a quarter turn about X and its Y becomes Z).
     #[serde(default)]
@@ -92,8 +188,8 @@ pub struct InsertStepKeys {
     /// `instance`.
     #[serde(default)]
     pub names: Option<NamesParam>,
-    /// true puts an import that brings more than one item into the history (its Import feature
-    /// and the rigid joints holding its parts) into a new history folder named `Group #N`.
+    /// true puts an assembly's import (one with subcomponents) into a new history folder named
+    /// `Group #N`.
     /// Default: false.
     #[serde(default, deserialize_with = "folder_key", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<bool>")]
@@ -102,16 +198,68 @@ pub struct InsertStepKeys {
     /// default), or only its solids as one Import feature.
     #[serde(default)]
     pub history: Option<HistoryParam>,
+    /// true brings every solid in as a body of the import's own component: no components below
+    /// it, no occurrences and no joints, a part the file places several times one body per
+    /// placement where the file places it. Each body's name is prefixed with the outermost named
+    /// part holding it (`R63: Terminal`), a placeholder name (empty, a bare number, or an
+    /// exporter's `… STEP translator …`) giving way to its nearest named product's. Default:
+    /// false (the file's assembly structure is kept).
+    #[serde(default, deserialize_with = "flatten_key", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<bool>")]
+    pub flatten: Option<bool>,
+    /// For a STEP (`.step`, `.stp`), IGES (`.igs`, `.iges`), FreeCAD or Rhino file (ignored for
+    /// other files): which reader reads it, `solidcraft` (the default) or `cadmpeg`.
+    #[serde(default)]
+    pub reader: Option<ReaderParam>,
+    /// For a STEP file (`.step`, `.stp`) read by SolidCraft's own reader: import only the body
+    /// occurrence with this zero-based index, in the reader's order. A body that cannot be read
+    /// keeps its index, and each placement of a repeated part has an index of its own. An index
+    /// past the last, or a file or reader that cannot select, is refused. Default: every body.
+    #[serde(default)]
+    pub body_index: Option<usize>,
+    /// Keep a STEP source link for Update Links (default true). False keeps an independent
+    /// copy; without a disk path the web app keeps a copy.
+    #[serde(default, deserialize_with = "link_key", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<bool>")]
+    pub link: Option<bool>,
     /// Where the import goes in the active component, as a rigid move applied after `up`: a
     /// row-major 3×4 (12 numbers) or 4×4 (16 numbers) matrix, flat or as rows, as
-    /// `occurrence.move` takes it. The reply gives the placement it made as `transform`.
+    /// `occurrence.move` takes it; its translation column may be length expressions that name
+    /// parameters, which the import then follows (#8192). The reply gives the placement it
+    /// made as `transform`.
     #[serde(default, deserialize_with = "matrix_key", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Option<MatrixParam>")]
-    pub matrix: Option<MatrixParam>,
+    #[schemars(with = "Option<ExprMatrixParam>")]
+    pub matrix: Option<ExprMatrixParam>,
     /// With `matrix` only: the largest accepted |RᵀR − I| per entry, above 0 and at most 0.001.
     /// Default: 1e-9. Read nowhere else, and `matrix::rigid` is the one that refuses both.
     #[serde(default)]
     pub tolerance: Option<MatrixTolerance>,
+    /// `box` also adds the import's envelope: a Bounding Solid around every body it placed (its
+    /// subcomponents' at any depth), in the import's component and axes, named `<component>
+    /// Envelope` and hidden. It moves with the import; `inspect.clearance` and
+    /// `inspect.interference` check it instead of the parts with `envelopes: true`. Default: none.
+    #[serde(default, deserialize_with = "envelope_key", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<EnvelopeParam>")]
+    pub envelope: Option<String>,
+    /// On a STEP file (`.step` / `.stp`): true writes each leaf product once as a `.sc` and each
+    /// assembly as a `.sc` that links its children, under `split_folder`, then inserts the top
+    /// assembly. Mutually exclusive with `flatten`. Default: false.
+    #[serde(default, deserialize_with = "split_to_files_key", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<bool>")]
+    pub split_to_files: Option<bool>,
+    /// With `split_to_files`: folder for the written `.sc` files. Default: the STEP file's directory.
+    #[serde(default)]
+    pub split_folder: Option<String>,
+    /// With `split_to_files`: replace an existing `.sc` at the same path. Default: false (refused).
+    #[serde(default, deserialize_with = "overwrite_key", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<bool>")]
+    pub overwrite: Option<bool>,
+    /// With `split_to_files`: true (the default when splitting) keeps each linked assembly's
+    /// components, as `component.insert_design` with `structure: true`. False puts every body of
+    /// a linked assembly into that one component. Refused without `split_to_files`.
+    #[serde(default, deserialize_with = "structure_key", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<bool>")]
+    pub structure: Option<bool>,
 }
 
 /// Leaves out the keys the handler does not read for this call, in the order it looks at them.
@@ -122,7 +270,24 @@ fn leave_unread(value: &mut Value) {
     };
     if !solidcraft_io::is_step_path(path) {
         // A file of another kind is refused before any other key is read.
-        for key in ["name", "up", "names", "folder", "history", "matrix", "tolerance"] {
+        for key in [
+            "name",
+            "up",
+            "names",
+            "folder",
+            "history",
+            "flatten",
+            "reader",
+            "matrix",
+            "tolerance",
+            "envelope",
+            "link",
+            "body_index",
+            "split_to_files",
+            "split_folder",
+            "overwrite",
+            "structure",
+        ] {
             keys.remove(key);
         }
         return;
@@ -136,7 +301,8 @@ fn leave_unread(value: &mut Value) {
 /// Insert a STEP, IGES, FreeCAD or Rhino file into the design as an Import base feature, in a new
 /// component named after the file and placed in the active component. An assembly's products
 /// become nested components held as one rigid group until `component.unlock`, and a part the file
-/// places more than once becomes one component with an occurrence per placement.
+/// places more than once becomes one component with an occurrence per placement; with `flatten` every
+/// solid is a body of the import's component instead.
 #[derive(Debug)]
 pub struct InsertStepParams(pub InsertStepKeys);
 
@@ -166,7 +332,7 @@ impl JsonSchema for InsertStepParams {
     }
 }
 
-const INSERT_STEP: &str = "Insert a STEP, IGES, FreeCAD or Rhino file into the design as an Import base feature, in a new component named after the file and placed in the active component. An assembly's products become nested components held as one rigid group until `component.unlock`, and a part the file places more than once becomes one component with an occurrence per placement.";
+const INSERT_STEP: &str = "Insert a STEP, IGES, FreeCAD or Rhino file into the design as an Import base feature, in a new component named after the file and placed in the active component. An assembly's products become nested components held as one rigid group until `component.unlock`, and a part the file places more than once becomes one component with an occurrence per placement. With `flatten`, every solid is a body of the import's own component instead, with no subcomponents or joints.";
 
 /// `path` is required, as the handler has it (not blank, fewer than 4096 bytes; `maxLength`
 /// counts characters, so 4095 is as close as the schema gets). `tolerance` has its shape only
@@ -188,7 +354,15 @@ fn insert_step_schema(schema: &mut Schema) {
     schema.insert("anyOf".into(), json!([{"properties": {"matrix": {"type": "null"}}}, {"properties": {"tolerance": shape}}]));
 }
 
-/// What `file.insert_step` returns.
+/// Built-in files return the STEP reply; importer files return Insert Design's reply.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum InsertPartResult {
+    Step(Box<StepInserted>),
+    Importer(Box<super::component_link::InsertDesignResult>),
+}
+
+/// What `file.insert_step` returns for built-in files.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct StepInserted {
     /// The file, as given.
@@ -203,11 +377,13 @@ pub struct StepInserted {
     pub created_bodies: Vec<String>,
     /// What the file reader noticed and put right.
     pub warnings: Vec<String>,
-    /// A FreeCAD file only: `"features"` when its sketches and features were rebuilt; absent
-    /// when its solids came in as one Import feature.
+    /// A FreeCAD file only: `"features"` when its sketches and features were rebuilt;
+    /// `"sketches"` when its solids came in as one Import feature with its sketches beside them;
+    /// absent when its solids came in alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history: Option<String>,
-    /// FreeCAD only, with `history: features`: the ids of the features the rebuild added.
+    /// FreeCAD only, with `history: features` or `sketches`: the ids of the features the rebuild
+    /// added (with `sketches`, the sketches).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub features_added: Option<Vec<u64>>,
     /// The program the file's header names as writing it.
@@ -230,20 +406,23 @@ pub struct StepInserted {
     /// there are some.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subcomponents: Option<usize>,
-    /// How many rigid joints hold its contents together. Only when `subcomponents` is given.
+    /// How many occurrences its rigid group holds together. Only when `subcomponents` is given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rigid_joints: Option<usize>,
+    pub rigid_members: Option<usize>,
     /// With `up: y`: the occurrence that was turned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stand_up: Option<u64>,
-    /// With `folder: true`: the history folder the import's feature and joints went into. Only
-    /// when the import has joints to put in one.
+    /// With `folder: true`: the history folder the import's feature went into. Only for an
+    /// assembly's import.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<u64>,
     /// With `matrix`: the import's placement in the active component after the move, as the design
     /// stores a placement: 4 rows of 4 numbers, its translation in the last row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transform: Option<[[f64; 4]; 4]>,
+    /// With `envelope`: the envelope body's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envelope: Option<String>,
     /// While the profiler records: the import's share of what it recorded, as `diagnostics.profile`
     /// reports it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -251,6 +430,45 @@ pub struct StepInserted {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+    /// With `split_to_files`: the top assembly (or part) `.sc` that was written and inserted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_root: Option<String>,
+    /// With `split_to_files`: every `.sc` written, including `split_root`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_files: Option<Vec<String>>,
+    /// The bodies that came in as open surfaces of their faces because no closed solid could be made
+    /// of them (they have no volume, so clearance and interference checks cannot see them), each with
+    /// why. Only when there are some.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub surface_bodies: Vec<SurfaceBody>,
+    /// The STEP header the file gives, for `split_to_files` to write into the top-level `.sc` as
+    /// `step.import`. Only for a STEP file read by SolidCraft's own reader.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_import: Option<StepImportHeader>,
+}
+
+/// The STEP header fields a split writes into the top-level `.sc` as `step.import`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct StepImportHeader {
+    pub file_name: String,
+    pub time_stamp: String,
+    pub authors: Vec<String>,
+    pub organizations: Vec<String>,
+    pub authorization: String,
+    pub schema: String,
+    pub originating_system: String,
+    pub preprocessor_version: String,
+    pub description: String,
+}
+
+/// A body of a STEP file that came in as open surfaces instead of a closed solid.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SurfaceBody {
+    /// The body's name, as the import names it (one of `bodies`, before the design numbers repeats).
+    pub name: String,
+    /// Why no solid could be made of it, as the import's warning says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[cfg(test)]

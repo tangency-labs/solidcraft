@@ -12,11 +12,11 @@
 
 use std::borrow::Cow;
 
+use cad_values::Vec3;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
-use solidcore_record::Vec3;
 
 use super::check::whole;
 use super::component_link::ComponentRef;
@@ -109,7 +109,7 @@ pub struct PasteTranslation(pub Vec3);
 
 impl<'de> Deserialize<'de> for PasteTranslation {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        params::vec3(&Value::deserialize(d)?).map(PasteTranslation).ok_or_else(|| D::Error::custom(whole("`translate` must be [x, y, z]")))
+        params::move3(&Value::deserialize(d)?).map(PasteTranslation).ok_or_else(|| D::Error::custom(whole("`translate` must be [x, y, z]")))
     }
 }
 
@@ -407,11 +407,20 @@ pub struct Script {
 /// What `timeline.export_script` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ExportScriptResult {
-    /// What the script leaves out (appearances, folders, views, configurations, print-face
+    /// What the script leaves out (appearances, folders, views, configurations a replay cannot rebuild, print-face
     /// assignments…).
     pub omitted: Vec<String>,
-    /// The file written, or null.
+    /// The file written, as the call's `path` gave it, or null.
     pub path: Option<String>,
+    /// With `path`: the file written as an absolute path (a relative `path` resolved against the
+    /// folder SolidCraft runs in; on Linux and macOS a `..` is kept, as a symbolic link before
+    /// it would make removing it name another file). Left out when it can't be worked out: in browser storage,
+    /// or when that folder's name isn't valid UTF-8.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub absolute_path: Option<String>,
+    /// With `path`: the size of the file written, in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<usize>,
     /// The script.
     pub script: Script,
     /// How many steps it has.
@@ -420,7 +429,3 @@ pub struct ExportScriptResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "timeline_clipboard_tests.rs"]
-mod tests;

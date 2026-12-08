@@ -184,7 +184,12 @@ fn invalid_sizes_indices_opacity_and_large_work_lists_fail_without_a_frame() {
     }
     let mut body = body;
     Arc::make_mut(&mut body.mesh).triangles.resize(MAX_TRIANGLES as usize + 1, [0, 1, 2]);
-    assert_eq!(ImageTask::new(scene(vec![body]), request(), CancelToken::default()).err().unwrap().code, ErrorCode::LimitExceeded);
+    let error = ImageTask::new(scene(vec![body]), request(), CancelToken::default()).err().unwrap();
+    assert_eq!(error.code, ErrorCode::LimitExceeded);
+    // The message names what is over, how many, the cap and the setting that raises it (#16623).
+    for part in [format!("at least {} triangles", MAX_TRIANGLES + 1), format!("cap of {MAX_TRIANGLES}"), "CPU profile".into()] {
+        assert!(error.message.contains(&part), "{part:?} in {:?}", error.message);
+    }
     assert_eq!(std::mem::size_of::<Draw>(), 16, "admission accounts for each of the three lists");
 }
 
@@ -564,6 +569,37 @@ fn an_orthographic_picture_is_lit_from_its_eye() {
     // The square covers paper x 40..60 and y 15..35: pixel (50, 25) is its middle.
     let rows = picture(part(), request);
     assert_eq!(rows[(25 * 100 + 50) * 4..][..4], product);
+}
+
+#[test]
+fn unlit_pictures_keep_body_and_face_colours_from_different_directions() {
+    let (front, grid) = front_view();
+    let angled = OrthoFrame { basis: Plane::new(Vec3::ZERO, Vec3::new(0.8, 0.6, 0.0), Vec3::Z).unwrap(), ..front };
+    let body_colour = [217, 129, 60];
+    let face_colour = [48, 112, 181];
+    let finish = |colour: [u8; 3]| {
+        let [r, g, b] = colour.map(decode);
+        solidcraft_viewport::surface::OpaqueSurface::new(Vec3::new(r, g, b), 0.6, 0.3, 1.5).unwrap()
+    };
+    let mut part = square("Part", body_colour, 1.0, Vec3::ZERO);
+    part.surface = Some(finish(body_colour));
+    part.faces.push(FaceAppearance { face: 0, color: face_colour, opacity: 1.0, surface: Some(finish(face_colour)), transmission: None });
+    let scene = scene(vec![part]);
+
+    for frame in [front, angled] {
+        let request = PictureRequest {
+            projection: Projection::Ortho { frame, grid },
+            tiles: tiles(100, 50, 1, 1),
+            supersample: Supersample::default(),
+            roles: vec![BodyRole::Unlit],
+            background: None,
+        };
+        let rows = picture(scene.clone(), request);
+        let pixel = |x: usize, y: usize| &rows[(y * 100 + x) * 4..][..4];
+        assert_eq!(pixel(46, 25), &[217, 129, 60, 255]);
+        assert_eq!(pixel(54, 25), &[48, 112, 181, 255]);
+        assert_eq!(pixel(0, 0), &[0; 4]);
+    }
 }
 
 /// The orthographic map puts a point where its frame says it lies on paper, to 1e-9 mm, for a

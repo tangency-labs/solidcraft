@@ -15,6 +15,17 @@ pub fn validate(b: &Brep) -> Result<()> {
     geometry(b)
 }
 
+/// [`Brep::validate_file`] for a file of `file_bytes`, then [`geometry`].
+///
+/// # Errors
+/// The first check the record fails, as text. Past the file's item cap the message says the
+/// file is valid but too large and names the count and the cap. A geometric record the kernel
+/// refuses is that error's message (`to_string`).
+pub fn validate_file(b: &Brep, file_bytes: u64) -> std::result::Result<(), String> {
+    b.validate_file(file_bytes)?;
+    geometry(b).map_err(|e| e.to_string())
+}
+
 /// [`Brep::validate_built`] (a record the kernel built), then [`geometry`].
 ///
 /// # Errors
@@ -39,7 +50,7 @@ pub fn geometry(b: &Brep) -> Result<()> {
     for f in &b.faces {
         // (a blend's label is its definition, which its structural validation checks and the
         // kernel certifies its net against when the face is built; its geometry is its form)
-        if !matches!(f.surface, Surface::Blend { .. }) {
+        if !matches!(f.surface, Surface::Blend { .. } | Surface::Sweep { .. }) {
             surface(&f.surface)?;
         }
         if let Some(n) = &f.nurbs {
@@ -77,6 +88,50 @@ pub fn surface(s: &Surface) -> Result<()> {
 
 pub use solidcore::eval::agreement::{Mismatch, Problem, Record, AREA_SAMPLES};
 
+/// Two faces of a sheet that face different ways: the first edge (in record order) between two
+/// faces of open shells that both run along it the same way in their sides' walks, ascending.
+/// Neighbours facing one way run along the edge they share in opposite directions; a face's walk
+/// is its loops' order about the side its shell uses it by (`forward`), so a use runs along its
+/// edge when it does in the loop (`!upper`) and the face is used forward, or neither. `None`
+/// where every pair of open-shell neighbours faces one way. An edge with other than two uses, or
+/// both on one face (a seam), says nothing.
+#[must_use]
+pub fn faces_facing_apart(b: &Brep) -> Option<[u32; 2]> {
+    use solidcore_record::brep::Shell;
+    let mut side: Vec<Option<bool>> = vec![None; b.faces.len()];
+    for (i, shell) in b.shells.iter().enumerate() {
+        let Shell::Faces { faces, .. } = shell else {
+            continue;
+        };
+        let listed = b
+            .regions
+            .iter()
+            .filter(|g| g.shells.iter().any(|&x| x as usize == i))
+            .count();
+        if listed != 1 {
+            continue;
+        }
+        for f in faces {
+            if let Some(slot) = side.get_mut(f.face as usize) {
+                slot.get_or_insert(f.forward);
+            }
+        }
+    }
+    let along = |u: &solidcore_record::brep::EdgeUseRef| {
+        side.get(u.face as usize)
+            .copied()
+            .flatten()
+            .map(|forward| u.upper != forward)
+    };
+    b.edges.iter().find_map(|e| match e.uses.as_slice() {
+        [x, y] if x.face != y.face => {
+            let (a, z) = (along(x)?, along(y)?);
+            (a == z).then(|| [x.face.min(y.face), x.face.max(y.face)])
+        }
+        _ => None,
+    })
+}
+
 /// That the record's geometry agrees with its topology, within its tolerances
 /// ([`solidcore::eval::agreement::check`]): each edge's curve meets its vertices, each pcurve lifts
 /// onto its edge's curve and continues the use before it, each loop encloses (u, v) area and turns
@@ -86,6 +141,28 @@ pub use solidcore::eval::agreement::{Mismatch, Problem, Record, AREA_SAMPLES};
 /// # Errors
 /// The first record that disagrees, and how.
 pub fn agreement(b: &Brep) -> std::result::Result<(), Mismatch> {
+    with_view(b, solidcore::eval::agreement::check)
+}
+
+/// The largest distance [`agreement`] measures between two points of the record that should
+/// coincide, and where ([`solidcore::eval::agreement::largest_gap`]): how far the record's
+/// geometry strays from its topology, past its tolerances or within them. `Ok(None)` for a record
+/// with nothing to measure. Call on a record its structural validation accepted.
+///
+/// # Errors
+/// What [`agreement`] refuses other than a gap past its tolerance.
+pub fn largest_gap(b: &Brep) -> std::result::Result<Option<Gap>, Mismatch> {
+    with_view(b, solidcore::eval::agreement::largest_gap)
+}
+
+pub use solidcore::eval::agreement::Gap;
+
+/// `f` on the record as the agreement check reads it (its curves, surfaces and pcurves in the
+/// kernel's evaluation types); a record too deep to convert is refused as unevaluable.
+fn with_view<T>(
+    b: &Brep,
+    f: impl FnOnce(&solidcore::eval::agreement::View<'_>) -> std::result::Result<T, Mismatch>,
+) -> std::result::Result<T, Mismatch> {
     use solidcore::eval::agreement as a;
     let unconvertible = |record: Record, e: Invalid| Mismatch {
         record,
@@ -169,7 +246,7 @@ pub fn agreement(b: &Brep) -> std::result::Result<(), Mismatch> {
                 .collect(),
         })
         .collect();
-    a::check(&a::View {
+    f(&a::View {
         edges: &edges,
         vertices: &vertices,
         faces: &faces,

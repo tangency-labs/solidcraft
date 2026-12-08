@@ -1,7 +1,7 @@
 //! #2091 (WR-670): each iso-u integral of `SmODEAreaIFEO` runs knot span by knot span
 //! (WR-494), but every piece's last point was evaluated in the knot span above it (upstream's
 //! `bVFromLeft = TRUE`). Where the surface's derivatives jump at a v knot (a G2 but
-//! not C2 section, merged into one face under `geometric_g2_continuity`), the integrand
+//! not C2 section, merged into one face by the geometric G2 test), the integrand
 //! jumped at each piece's end and the Runge-Kutta steps shrank toward every knot; at the
 //! C0 double knot of #1435's multi-span patch they underflowed at accuracies 1e-9 and
 //! tighter. Each piece's end is now evaluated from the piece's own span (the one-sided
@@ -13,17 +13,25 @@ use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::extent2d::Extent2d;
 use solidcore::geom::extent3d::Extent3d;
 use solidcore::geom::tol;
+use solidcore::heal::stitch::p2::stitch_into_solid;
+use solidcore::kernel::UpstreamFixes;
 use solidcore::mass::integrator::properties::{
-    boundary_properties, brep_volume, face_properties, PropertyAttributes,
+    boundary_properties, brep_mass_properties, brep_volume, face_properties, PropertyAttributes,
 };
-use solidcore::mass::integrator::{OdeIntegrator, OdeOptions, StepCounts};
+use solidcore::mass::integrator::{gamma, OdeIntegrator, OdeOptions, StepCounts};
+use solidcore::math::det;
 use solidcore::math::{Point3, Vec3};
 use solidcore::nurbs::b_spline_curve::BSplineCurve;
 use solidcore::nurbs::b_spline_surface::BSplineSurface;
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore::nurbs::math::CPoint;
+use solidcore::primitive::api_trim_ops::create_planar_faces;
 use solidcore::surface::surface::Surface;
 use solidcore::sweep::api_surfaces::create_skin_primitive;
+use solidcore::topology::brep::p1;
+use solidcore::topology::brep::p3::{
+    merge_brep, notify_serial, topology_ref, with_kernel_callbacks,
+};
 use solidcore::topology::face::p2::{OdeIsoCurveLength, PrecisePropertyLayout, PPF_ALL};
 use solidcore::topology::Brep;
 use solidcore::Kernel;
@@ -43,10 +51,10 @@ fn section(z: f64) -> Vec<Curve> {
         let half = deg.to_radians() / 2.0;
         let mid = start + half;
         let end = start + 2.0 * half;
-        let w = half.cos();
-        let p0 = Vec3::new(z, RADIUS * start.cos(), RADIUS * start.sin());
-        let p1 = Vec3::new(z, RADIUS * mid.cos() / w, RADIUS * mid.sin() / w);
-        let p2 = Vec3::new(z, RADIUS * end.cos(), RADIUS * end.sin());
+        let w = det::cos(half);
+        let p0 = Vec3::new(z, RADIUS * det::cos(start), RADIUS * det::sin(start));
+        let p1 = Vec3::new(z, RADIUS * det::cos(mid) / w, RADIUS * det::sin(mid) / w);
+        let p2 = Vec3::new(z, RADIUS * det::cos(end), RADIUS * det::sin(end));
         let cpw = [
             CPoint::new(p0.x, p0.y, p0.z, 1.0),
             CPoint::new(p1.x * w, p1.y * w, p1.z * w, w),
@@ -64,13 +72,11 @@ fn section(z: f64) -> Vec<Curve> {
 }
 
 fn kernel() -> Kernel {
-    let mut k = Kernel::default();
-    k.fixes.geometric_g2_continuity = true;
-    k
+    Kernel::default()
 }
 
 /// The capped prism lofted between the two sections: one side face across all six
-/// spans under `geometric_g2_continuity`.
+/// spans.
 fn prism(k: &mut Kernel) -> Brep {
     let curves: Vec<Curve> = section(0.0).into_iter().chain(section(HEIGHT)).collect();
     let refs: Vec<_> = curves.iter().map(Some).collect();
@@ -240,7 +246,7 @@ fn multispan_surface() -> Surface {
 fn gauss_legendre(n: usize) -> Vec<(f64, f64)> {
     (1..=n)
         .map(|i| {
-            let mut x = (PI * (i as f64 - 0.25) / (n as f64 + 0.5)).cos();
+            let mut x = det::cos(PI * (i as f64 - 0.25) / (n as f64 + 0.5));
             for _ in 0..100 {
                 let (mut p0, mut p1) = (1.0, x);
                 for k in 2..=n {
@@ -376,7 +382,7 @@ fn long_strip(n: usize) -> Surface {
             (0..n + 3)
                 .map(|j| {
                     let (x, y) = (0.5 * f64::from(i), j as f64);
-                    let z = 0.3 * (0.7 * y).sin() + 0.1 * x * x + 0.05 * x * y.cos();
+                    let z = 0.3 * det::sin(0.7 * y) + 0.1 * x * x + 0.05 * x * det::cos(y);
                     let w = if i == 1 { 0.9 } else { 1.0 };
                     CPoint::new(x * w, y * w, z * w, w)
                 })
@@ -548,6 +554,182 @@ fn a_long_face_costs_linearly_in_its_knot_spans() {
     );
 }
 
+/// Each property group's error against `reference` (indexed by `layout`), over the
+/// largest reference value of the group: area, volume, then the moment groups.
+fn group_errors(
+    p: &solidcore::mass::integrator::properties::PreciseProperties,
+    reference: &[f64],
+    layout: &PrecisePropertyLayout,
+) -> Vec<f64> {
+    let r = |i: usize| reference[i];
+    let mut groups = vec![(vec![p.area], vec![r(layout.area)])];
+    groups.push((vec![p.volume], vec![r(layout.volume)]));
+    let moments = |m: &[Vec3], idx: &[usize]| {
+        let got: Vec<f64> = m.iter().flat_map(|v| [v.x, v.y, v.z]).collect();
+        let want: Vec<f64> = idx
+            .iter()
+            .flat_map(|&i| [r(i), r(i + 1), r(i + 2)])
+            .collect();
+        (got, want)
+    };
+    for range in [0..1, 1..4, 4..5, 5..8] {
+        groups.push(moments(&p.moments[range.clone()], &layout.moments[range]));
+    }
+    groups
+        .iter()
+        .map(|(got, want)| {
+            let size = want.iter().fold(0.0_f64, |m, w| m.max(w.abs()));
+            got.iter()
+                .zip(want.iter())
+                .fold(0.0_f64, |m, (g, w)| m.max((g - w).abs()))
+                / size
+        })
+        .collect()
+}
+
+/// #14460: a face whose trims cross fewer knot lines than banding needs keeps one iso-u
+/// base, so each trim sample's iso-u line runs the face's height in v, span by span (a
+/// thread's run-out cylinder, whose iso-u lines are quarter turns). Its trim pieces were
+/// integrated by nested Runge-Kutta, at least 144 iso-curve evaluations a piece and many
+/// steps a line: this 8-span strip cost 964,934 evaluations at accuracy 1e-9, with errors
+/// up to 3.5e-12 against an independent Gauss-Legendre quadrature. With nested 7-point
+/// Gauss-Kronrod, as the bands are, it costs 534,807, and every error is below 3e-15.
+#[test]
+fn an_unbanded_long_face_integrates_its_trim_pieces_by_gauss_kronrod() {
+    let k = Kernel::default();
+    let origin = Vec3::new(0.3, -0.2, -1.0);
+    let layout = PrecisePropertyLayout::new(PPF_ALL);
+    let n = 8_usize;
+    let surface = long_strip(n);
+    let reference = strip_reference(&k, &surface, n, origin, &layout, 16);
+    let check = strip_reference(&k, &surface, n, origin, &layout, 24);
+    for (r, c) in reference.iter().zip(check.iter()) {
+        assert!((r - c).abs() <= 1e-13 * r.abs().max(1.0), "{r} vs {c}");
+    }
+    let face_box = Extent3d::from_points(
+        Point3::new(-1.0, -1.0, -1.0),
+        Point3::new(2.0, n as f64 + 1.0, 1.0),
+    );
+    let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, n as f64);
+    for accuracy in [1e-9, 1e-11] {
+        k.work_counters.reset();
+        let p = boundary_properties(
+            &k,
+            &surface,
+            &strip_trims(n),
+            &domain,
+            &face_box,
+            OrientType::Opposite,
+            accuracy,
+            origin,
+            0.5 * n as f64 / 10.0,
+            0.0,
+            PPF_ALL,
+        )
+        .unwrap();
+        let evaluations = k.work_counters.mass_iso_evaluations();
+        let errors = group_errors(&p, &reference, &layout);
+        eprintln!("accuracy {accuracy:e}: {evaluations} iso evaluations, errors {errors:?}");
+        for (gi, err) in errors.iter().enumerate() {
+            assert!(
+                *err <= 1e-13,
+                "accuracy {accuracy:e}, group {gi}: {err:e} off"
+            );
+        }
+        if accuracy == 1e-9 {
+            assert!(evaluations <= 700_000, "{evaluations} iso evaluations");
+        }
+    }
+}
+
+/// A trim along the trims' lowest v, the base of every iso-u integral, adds nothing: each
+/// of its points' iso-u integrals runs from the base to itself. It evaluates nothing
+/// either; before, each of its trim samples took the inner quadrature's seven samples of
+/// that zero-width line, at least 49 iso evaluations a piece.
+#[test]
+fn a_trim_along_the_base_evaluates_no_iso_line() {
+    let k = Kernel::default();
+    let n = 1_usize;
+    let surface = long_strip(n);
+    let base_trim = strip_trims(n).into_iter().next().unwrap();
+    let face_box = Extent3d::from_points(Point3::new(-1.0, -1.0, -1.0), Point3::new(2.0, 2.0, 1.0));
+    let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, n as f64);
+    k.work_counters.reset();
+    let p = boundary_properties(
+        &k,
+        &surface,
+        &[base_trim],
+        &domain,
+        &face_box,
+        OrientType::Opposite,
+        1e-9,
+        Vec3::new(0.3, -0.2, -1.0),
+        0.05,
+        0.0,
+        PPF_ALL,
+    )
+    .unwrap();
+    assert_eq!(k.work_counters.mass_iso_evaluations(), 0);
+    assert_eq!(p.area, 0.0, "{p:?}");
+    assert_eq!(p.volume, 0.0, "{p:?}");
+}
+
+/// A non-finite accuracy is refused, typed, before any integration: a NaN one passed
+/// every quadrature piece's error test (`estimate > NaN` is false), so a trimmed face's
+/// properties came back unchecked, and an infinite one holds no piece to any accuracy.
+#[test]
+fn a_non_finite_accuracy_is_refused() {
+    let k = Kernel::default();
+    let n = 2_usize;
+    let surface = long_strip(n);
+    let trims = strip_trims(n);
+    let face_box = Extent3d::from_points(
+        Point3::new(-1.0, -1.0, -1.0),
+        Point3::new(2.0, n as f64 + 1.0, 1.0),
+    );
+    let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, n as f64);
+    for accuracy in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let r = boundary_properties(
+            &k,
+            &surface,
+            &trims,
+            &domain,
+            &face_box,
+            OrientType::Opposite,
+            accuracy,
+            Vec3::new(0.3, -0.2, -1.0),
+            0.5 * n as f64 / 10.0,
+            0.0,
+            PPF_ALL,
+        );
+        assert!(
+            matches!(r, Err(solidcore::SolidError::InvalidInput { .. })),
+            "accuracy {accuracy}: {r:?}"
+        );
+    }
+    let mut k = Kernel::default();
+    let mut b = solidcore::topology::brep::p3::new_brep(&mut k, tol::USE_DEFAULT, tol::USE_DEFAULT)
+        .unwrap();
+    let f = create_face_from_surface(&mut k, &mut b, &multispan_surface()).unwrap();
+    for accuracy in [f64::NAN, f64::INFINITY] {
+        let r = face_properties(
+            &k,
+            &mut b,
+            f,
+            OrientType::Opposite,
+            accuracy,
+            Point3::new(0.0, 0.0, 0.0),
+            1.0,
+            0.0,
+            PPF_ALL,
+        );
+        assert!(
+            matches!(r, Err(solidcore::SolidError::InvalidInput { .. })),
+            "face_properties, accuracy {accuracy}: {r:?}"
+        );
+    }
+}
+
 /// A bicubic patch `[0, n]²` with `n` unit knot spans each way, wavy, as a G2 corner patch
 /// is a dense spline grid in both directions.
 fn dense_grid(n: usize) -> Surface {
@@ -556,7 +738,7 @@ fn dense_grid(n: usize) -> Surface {
             (0..n + 3)
                 .map(|j| {
                     let (x, y) = (i as f64, j as f64);
-                    let z = 3.0 * (x / 8.0).sin() * (y / 10.0).cos() + 0.02 * x * y;
+                    let z = 3.0 * det::sin(x / 8.0) * det::cos(y / 10.0) + 0.02 * x * y;
                     CPoint::new(x, y, z, 1.0)
                 })
                 .collect()
@@ -630,7 +812,8 @@ fn grid_reference(
 /// integral has a cell per band and u knot span, each integrated along u and, at each u
 /// sample, along v. With nested Runge-Kutta steps (two of six samples each at the least)
 /// this grid cost 826 iso-curve evaluations a cell at the app's accuracy 1e-8; with
-/// nested 7-point Gauss-Kronrod (49 a cell when no piece is halved) it costs 321. Every
+/// nested 7-point Gauss-Kronrod (49 a cell when no piece is halved) it costs 321, and 258
+/// with its trim pieces integrated the same way. Every
 /// property still holds its accuracy against an independent tensor Gauss-Legendre
 /// quadrature, more tightly than before.
 #[test]
@@ -708,4 +891,245 @@ fn a_dense_grid_face_costs_few_evaluations_per_cell() {
         );
     }
     assert!(per_cell[0] <= 450.0, "iso evaluations a cell {per_cell:?}");
+}
+
+/// A latitude-longitude rectangle on a sphere about the origin, between longitudes `lon` and
+/// latitudes `lat` (degrees), as the sphere and its four trims (iso lines of its NURBS
+/// parameters, run counter-clockwise in them), with its domain.
+fn sphere_rectangle(
+    k: &Kernel,
+    r: f64,
+    lon: (f64, f64),
+    lat: (f64, f64),
+) -> (Surface, Vec<Curve>, Extent2d) {
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::geom::vector2d::Point2;
+    use solidcore::surface::sphere::Sphere;
+    let frame = Axis2Placement::new(
+        Point3::new(0.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(1.0, 0.0, 0.0),
+    );
+    let surface = Surface::from(Sphere::create_canonical(k, &frame, r).unwrap());
+    let at = |u: f64, v: f64| {
+        let p = surface
+            .convert_uv_from_step_to_nurbs(k, Point2::new(u, v))
+            .unwrap();
+        (p.x, p.y)
+    };
+    let corners = [
+        at(lon.0, lat.0),
+        at(lon.1, lat.0),
+        at(lon.1, lat.1),
+        at(lon.0, lat.1),
+    ];
+    let line = |a: (f64, f64), b: (f64, f64)| {
+        Curve::from(
+            solidcore::primitive::api_curves::create_line_segment(
+                Point3::new(a.0, a.1, 0.0),
+                Point3::new(b.0, b.1, 0.0),
+            )
+            .unwrap(),
+        )
+    };
+    let trims = (0..4)
+        .map(|i| line(corners[i], corners[(i + 1) % 4]))
+        .collect();
+    let domain = surface.natural_uv_domain_with_nurb(k).unwrap();
+    (surface, trims, domain)
+}
+
+/// A sphere face's precise properties, integrated along its trims: at each trim point an
+/// iso-u integral up the sphere's rational form, a smooth integrand that is no polynomial.
+/// A latitude-longitude rectangle's area is `r² Δλ (sin φ₁ − sin φ₀)`, and its volume
+/// component, `∫ x nₓ dA` (x = r cos φ cos λ, nₓ = x / r, dA = r² cos φ dφ dλ), is
+/// `r³ [Δλ/2 + (sin 2λ₁ − sin 2λ₀)/4] [sin φ − sin³φ / 3]` from φ₀ to φ₁, both held to the
+/// accuracy asked (their sign is the face's orientation); and the iso-curve evaluations it
+/// costs are bounded.
+#[test]
+fn a_sphere_faces_trim_integrals_cost_few_evaluations() {
+    let k = Kernel::default();
+    let r = 2.0;
+    let (lon, lat) = ((20.0_f64, 110.0_f64), (-30.0_f64, 50.0_f64));
+    let (surface, trims, domain) = sphere_rectangle(&k, r, lon, lat);
+    let area = r
+        * r
+        * (lon.1 - lon.0).to_radians()
+        * (det::sin(lat.1.to_radians()) - det::sin(lat.0.to_radians()));
+    let face_box = Extent3d::from_points(Point3::new(-r, -r, -r), Point3::new(r, r, r));
+    let accuracy = 1e-8;
+    k.work_counters.reset();
+    let p = boundary_properties(
+        &k,
+        &surface,
+        &trims,
+        &domain,
+        &face_box,
+        OrientType::Same,
+        accuracy,
+        Point3::new(0.0, 0.0, 0.0),
+        area,
+        0.0,
+        PPF_ALL,
+    )
+    .unwrap();
+    let evaluations = k.work_counters.mass_iso_evaluations();
+    eprintln!(
+        "area {} vs {area}, volume {}, {evaluations} iso evaluations",
+        p.area, p.volume
+    );
+    assert!(
+        (p.area.abs() - area).abs() <= accuracy * area,
+        "{} vs {area}",
+        p.area
+    );
+    let (l0, l1) = (lon.0.to_radians(), lon.1.to_radians());
+    let g = |phi: f64| det::sin(phi.to_radians()) - det::powi(det::sin(phi.to_radians()), 3) / 3.0;
+    let volume = det::powi(r, 3)
+        * ((l1 - l0) / 2.0 + (det::sin(2.0 * l1) - det::sin(2.0 * l0)) / 4.0)
+        * (g(lat.1) - g(lat.0));
+    assert!(
+        (p.volume.abs() - volume).abs() <= accuracy * volume,
+        "{} vs {volume}",
+        p.volume
+    );
+    // each trim point's iso line by the 15-point rule: 3 780 (the 7-point rule took 19 404,
+    // upstream's Runge-Kutta pair 23 244)
+    assert!(evaluations <= 8_000, "{evaluations} iso evaluations");
+}
+
+/// A tetrahedron stitched from the four planar triangles of `v`.
+fn tetrahedron(k: &mut Kernel, v: &[Point3; 4]) -> Brep {
+    let mut combined: Option<Brep> = None;
+    for f in [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]] {
+        let edges: Vec<Curve> = (0..3)
+            .map(|i| {
+                let (a, b) = (v[f[i]], v[f[(i + 1) % 3]]);
+                Curve::from(solidcore::primitive::api_curves::create_line_segment(a, b).unwrap())
+            })
+            .collect();
+        let mut facet = create_planar_faces(k, &edges).unwrap();
+        match &mut combined {
+            None => combined = Some(facet),
+            Some(acc) => {
+                acc.set_editing_enabled(true);
+                let serial = notify_serial(&mut k.context, &mut facet).unwrap();
+                let source_key = move |e| topology_ref(serial, e);
+                let facet = &facet;
+                with_kernel_callbacks(k, acc, |k, b, env| {
+                    merge_brep(k, env, b, facet, &source_key, None, None, false)
+                })
+                .unwrap();
+            }
+        }
+    }
+    let mut b = combined.unwrap();
+    let stitched = stitch_into_solid(k, &mut b).unwrap();
+    assert_eq!(stitched.lamina_edges, 0);
+    assert!(stitched.produces_a_solid);
+    b
+}
+
+/// tangency-labs/solidcore#3325: on a plane, a face's point is affine in `(u, v)` and its
+/// area element constant, so each iso-u integrand (up to the second moments' point squared
+/// times the volume element) is a polynomial of degree 3 at most in v, and its integral one
+/// of degree 4 in `(u, v)`; along a straight trim the outer integrand is of degree 4 at most.
+/// One 3-point Gauss piece, exact to degree 5, integrates each level: 3 x 3 iso evaluations
+/// a trim piece, where the adaptive rules took 7 x 15 at the least. A tetrahedron with no
+/// edge along an axis: its volume, centroid and second moments match their closed forms to
+/// rounding.
+#[test]
+fn a_planar_solid_with_straight_trims_costs_nine_iso_evaluations_a_trim_piece() {
+    let v = [
+        [1.0, 2.0, 3.0],
+        [5.0, 2.5, 3.5],
+        [2.0, 6.0, 4.0],
+        [2.5, 3.0, 8.0],
+    ];
+    let points = v.map(|p| Point3::new(p[0], p[1], p[2]));
+    let mut k = Kernel {
+        fixes: UpstreamFixes::all(),
+        ..Kernel::default()
+    };
+    let mut b = tetrahedron(&mut k, &points);
+    let counts = [
+        p1::faces(&b, None).unwrap().len(),
+        p1::edges(&b, None).unwrap().len(),
+        p1::vertices(&b, None).unwrap().len(),
+    ];
+    assert_eq!(counts, [4, 6, 4], "faces, edges, vertices");
+    let store = AttributeStore::default();
+    let attrs = PropertyAttributes {
+        store: &store,
+        key_of: &|_| ObjectKey(0),
+    };
+    k.work_counters.reset();
+    let origin = Point3::new(0.0, 0.0, 0.0);
+    let m = brep_mass_properties(&k, &mut b, 1e-8, 1.0, origin, &attrs).unwrap();
+    let evaluations = k.work_counters.mass_iso_evaluations();
+    eprintln!("{m:?}, {evaluations} iso evaluations");
+
+    // closed forms: V = |det(B - A, C - A, D - A)| / 6, the centroid the vertices' mean, and
+    // the integral of x_i x_j over the tetrahedron V / 20 (sum_k v_ki v_kj + s_i s_j), s the
+    // vertices' sum
+    let e = |a: usize, i: usize| v[a][i] - v[0][i];
+    let det3 = e(1, 0) * (e(2, 1) * e(3, 2) - e(2, 2) * e(3, 1))
+        - e(1, 1) * (e(2, 0) * e(3, 2) - e(2, 2) * e(3, 0))
+        + e(1, 2) * (e(2, 0) * e(3, 1) - e(2, 1) * e(3, 0));
+    let volume = det3.abs() / 6.0;
+    let s: [f64; 3] = core::array::from_fn(|i| v.iter().map(|p| p[i]).sum());
+    let second = |i: usize, j: usize| {
+        volume / 20.0 * (v.iter().map(|p| p[i] * p[j]).sum::<f64>() + s[i] * s[j])
+    };
+    let inertia = [
+        second(1, 1) + second(2, 2),
+        second(0, 0) + second(2, 2),
+        second(0, 0) + second(1, 1),
+    ];
+    let products = [second(1, 2), second(2, 0), second(0, 1)];
+    // A rounding allowance, the integration being exact: each value sums 12 trims' Green
+    // terms, each the strip under its trim, inside its face's box (at most `d` square, `d` the
+    // longest edge) times a length of at most `r` (the farthest coordinate) to the moment's
+    // power, and each term is allowed 256 roundings (evaluation, rule, sums, the shift to
+    // `origin`).
+    let r = v.iter().flatten().fold(0.0_f64, |m, x| m.max(x.abs()));
+    let d = points
+        .iter()
+        .flat_map(|p| points.iter().map(move |q| (*p - *q).length()))
+        .fold(0.0_f64, f64::max);
+    let tol = |power: i32| gamma(256) * 12.0 * d * d * det::powi(r, power + 1);
+    assert!(
+        (m.properties.volume - volume).abs() <= tol(0),
+        "volume {} vs {volume}",
+        m.properties.volume
+    );
+    let centroid = [m.centroid.x, m.centroid.y, m.centroid.z];
+    for (i, c) in centroid.iter().enumerate() {
+        assert!(
+            (c - s[i] / 4.0).abs() <= tol(1) / volume,
+            "centroid {i}: {c} vs {}",
+            s[i] / 4.0
+        );
+    }
+    let got = [
+        (m.inertia.x, inertia[0]),
+        (m.inertia.y, inertia[1]),
+        (m.inertia.z, inertia[2]),
+        (m.products.x, products[0]),
+        (m.products.y, products[1]),
+        (m.products.z, products[2]),
+    ];
+    for (i, (g, want)) in got.iter().enumerate() {
+        assert!(
+            (g - want).abs() <= tol(2),
+            "second moment {i}: {g} vs {want}"
+        );
+    }
+    // 4 faces of 3 straight trims (a line has no knot inside, a plane no knot line), each
+    // followed at most by the straight uv line closing its loop's gap (`close_loops`): 24
+    // pieces at most, each of 3 x 3 iso evaluations
+    assert!(
+        evaluations <= 2 * 4 * 3 * 9,
+        "{evaluations} iso evaluations"
+    );
 }

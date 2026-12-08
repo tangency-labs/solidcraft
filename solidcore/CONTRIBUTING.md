@@ -11,16 +11,16 @@ case, replacing the code they supersede. This page is the short version;
 
 - **Fix what has been reported.** solidcore replaced SMLib as SolidCraft's kernel in 0.40, and
   the switch came with bugs: not everything works yet. Take an open reported issue: `urgent`
-  first (a red goldens job on main comes before everything), then `help wanted`. A defect you find yourself in code
+  first (a red SolidCore nightly on main comes before everything), then `help wanted`. A defect you find yourself in code
   no user reaches, an unrequested improvement or a speed trick: file it as an issue with a real
   reproduction and leave it for triage. A pull request names, in its first lines, the issue it
   fixes. [AGENTS.md §0](AGENTS.md) has the details.
-- **Put the work in its layer.** [docs/layers.md](docs/layers.md) says where each job lives. Geometry is computed only in the kernel (`solidcore`). The modelling API (`solidcore-ops`) only chooses and sequences kernel calls. Applications compute no geometry. If a workflow needs maths the kernel lacks, add it to the kernel with tests.
+- **Put the work in its layer.** [docs/layers.md](docs/layers.md) says where each job lives. Geometry is computed only in the kernel (`solidcore`). The modelling API (`solidcore-ops`) only chooses and sequences kernel calls. Only kernel operations go in solidcore: would any CAD app need this operation, or is it one application's feature? A feature's own math (a cam profile, a flat pattern, shaft spline teeth) stays in the application and calls the kernel. If a workflow needs an operation any CAD app would need and the kernel lacks it, add it to the kernel with tests.
 - **Read the docs for the area.**
   - For fillets and chamfers, read [docs/generic-blend.md](docs/generic-blend.md): what the blend
     builds, its events, its exact classes, its open work, and how each step is ported (§9).
-  - For any unit, read its `plan/units/<id>.toml`, plus its `plan/findings/` and
-    `plan/upstream-issues/` entries.
+  - For any code you change, read its history (`git log` of its files): a defect's commit
+    message says what was wrong, and its test pins it.
 - **Check what's already open.** Look at open pull requests, the issues for the area, and its
   hub issue (fillets and chamfers: [#2243](https://github.com/tangency-labs/solidcore/issues/2243)).
   Claim an issue before you start, and build on others' work rather than next to it.
@@ -45,6 +45,9 @@ case, replacing the code they supersede. This page is the short version;
 - **Tests first.** Commit the failing test before the fix, in the area's existing test file. Gate on
   values a wrong result changes (exact volumes, distances to the exact surface, counts), never on
   time.
+- **Record a defect where you fix it.** The commit message says what was wrong, where, what
+  triggered it and how it was confirmed; the test pins the case. A defect too big for one change,
+  or found and not fixed, is a GitHub issue with its reproduction. There are no record files.
 
 ## The new construction replaces the old
 
@@ -55,24 +58,32 @@ case, replacing the code they supersede. This page is the short version;
 - **No compatibility flags.** A fix changes the default result, with a test that fails without
   it; no old path is kept behind a flag, and a saved design rebuilds with today's correct result.
   Say in the PR which results change and show the evidence. Retiring the `UpstreamFixes` flags
-  left from the port (turn on, delete the old path) is welcome work.
+  left from the port (turn on, delete the old path and the flag's file
+  `crates/solidcore-kernel/src/kernel/fixes/<flag>.md`) is welcome work. SolidCraft runs every flag on,
+  so a broken fix is fixed or removed in solidcore, never held off.
 - **Don't extend the old paths.** Improve the construction that replaces them.
-- **Keep history linear.** Rebase your branch onto `main`; never merge `main` into it.
+- **Bring your branch up to date** with the latest `main` by merging `main` in or by rebasing;
+  both are fine. Merging costs less: when the PR already passed and the merge leaves your change
+  as it was, CI carries the passing run; a rebase re-runs the full suite and needs
+  `--force-with-lease`. Never force-push `main` or a branch someone else works on.
 
 ## Goldens
 
-Every unit's cases are checked against its golden, `crates/goldens/expected/<unit>.jsonl`: the
-output solidcore produced for each case when the golden was blessed. CI fails on any case whose
-output changed, any case added or missing, and any case that breaks.
+Pull requests run the kernel's unit tests and the kernel rig. Every unit's cases (the goldens'
+workloads) run nightly on main and are compared with the night before's: nothing is committed
+or blessed (`crates/goldens/README.md`, "The nightly results check"). Any move opens or updates
+one issue with the changed rows and the day's pull requests, so write your PR body for it:
 
-- **Check:** `cargo run --profile goldens -p goldens -- --unit <id> --goldens` (`--all --jobs 0`
-  for every unit, as CI runs it).
-- **Bless** a change you made on purpose: `... --unit <id> --bless`, then commit the golden with
-  its reason. The commit message and the pull request list the cases that changed with their
-  old and new values, say why the new ones are right, and show pictures before and after for
-  geometry. A golden change without that justification is not reviewed.
-- **A golden proves a result unchanged, not correct.** Correctness comes from closed forms,
-  geometric checks and invariants. Never loosen a tolerance to keep a golden.
+- **A case that breaks** (a harness error or a panic) always fails, and so does a result body
+  that is no longer sound (level 2 check clean, a manifold body of positive volume).
+- **Valid input never becomes a refusal.** A case that built and is refused now fails, unless
+  your PR body names it on its own line: `New refusal: <unit>/<case>: <why>`.
+- **Moves are declared.** Any other moved, added or removed case fails unless the PR body has
+  the line `Results change: yes`, with the cases, their old and new values, why the new ones are
+  right, and pictures before and after for geometry. A speed-up or a refactor moves nothing.
+- **Check locally** with the commands in `crates/goldens/README.md`.
+- **A result is right because closed forms, geometric checks and invariants say so**, never
+  because it matches an earlier run. Never loosen a tolerance to hide a move.
 - **The C++ is a reading reference.** `upstream/` is read for inputs, expected values and known
   constructions; nothing here builds, links or runs it.
 
@@ -86,8 +97,8 @@ The fillet and chamfer cases are shown in the site's case gallery
 ([docs/generic-blend.md §7](docs/generic-blend.md#7-case-gallery)), each with its render and its
 state: passes, refused as expected, or known failing (with its reason). The gallery is generated
 from the cases, so never edit a doc for it. When your change makes a case pass, or fixes a known
-failure, update the case's entry (its expectation, and its `gallery_note` if needed), its line in
-`known_failing.json` **and its image** in the same pull request: a new render of the result
+failure, update the case's entry (its expectation, and its `gallery_note` if needed), its file in
+`kernel_cases_known_failing/` **and its image** in the same pull request: a new render of the result
 (`crates/solidcore/tests/kernel_cases/<area>/<case>.jpg`) whose view shows the case's issue (the
 corner, the seam, the spot refused or fixed), framed close on it, not a fixed angle. Agents: choose
 the view from the case's geometry. A changed status without a new image is not accepted.
@@ -109,5 +120,6 @@ the view from the case's geometry. A changed status without a new image is not a
 - **One topic per pull request,** with a closing keyword (`Fixes #n`) where it fixes an issue.
 - **Every commit builds,** and the tests it touches pass, or are listed known failing with their
   reason.
-- **Show the evidence:** the commands you ran and their results
-  ([the completion evidence checklist](docs/porting.md#completion-evidence-checklist)).
+- **Show the evidence:** the commands you ran and their results, and for each operation you
+  touched whether a successful result is checked, a refusal is expected, or a path is still
+  blocked.

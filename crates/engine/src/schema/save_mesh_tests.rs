@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::{SaveMeshParams, SaveMeshResult};
 use crate::Session;
@@ -292,6 +293,7 @@ fn replies_with_a_slicer_match_the_output_schema() {
 fn the_reply_type_serializes_as_before() {
     use super::{SaveMeshResult, SlicerDelivery};
     let reply = |delivery| SaveMeshResult {
+        skipped: Vec::new(),
         path: "a.stl".into(),
         bytes: 5,
         format: "StlBinary".into(),

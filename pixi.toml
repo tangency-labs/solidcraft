@@ -1,0 +1,272 @@
+# SolidCraft development environment (pixi, https://pixi.sh).
+#
+#   pixi install            # every tool the local loop needs
+#   pixi run setup          # once: the pinned Rust toolchain, rustfmt, clippy, wasm32
+#   pixi run doctor         # what this environment resolves; fails if the Rust pin drifted
+#   pixi task list          # everything below, with descriptions
+#
+# Rust itself is rustup's, not conda's. The repository pins one compiler in rust-toolchain.toml
+# (1.99.1) and CI installs the same version (dtolnay/rust-toolchain@1.99.1); a conda `rust` here
+# would be a second compiler with its own cache, and conda's wasm32 std is only built for
+# linux-64 and win-64. Install rustup from https://rustup.rs, then let `pixi run setup` install
+# what rust-toolchain.toml asks for. Keep this file's tool list in step with that file: if the
+# channel changes, `pixi run doctor` tells you the environment no longer matches.
+#
+# Activation puts rustup's shims first on PATH (scripts/dev/activate-rust.*), so
+# `pixi run cargo ...` uses the pinned toolchain even where Homebrew, Nix or a distro Rust comes
+# earlier in PATH. doctor reports the compiler, the compilers found on PATH, and the wasm target.
+#
+# Linux also needs the desktop runtime libraries a plain install assumes (X11/Wayland, EGL,
+# D-Bus) and a C linker; NixOS has none of them on LD_LIBRARY_PATH, so use the flake's
+# `nix develop` there (docs/nix.md). macOS needs the Xcode command line tools; Windows the MSVC
+# build tools. All three are what rustup itself requires. On Windows, the tasks that shell out
+# to bash (`ci`, `ts-check`) need Git Bash on PATH.
+
+[workspace]
+name = "solidcraft"
+version = "0.1.0"
+channels = ["conda-forge"]
+# The platforms this project ships for (release.yml), so the lock file covers every contributor.
+platforms = ["linux-64", "linux-aarch64", "osx-64", "osx-arm64", "win-64"]
+
+[dependencies]
+# xtask's icon collection and scripts/ci (Python 3.11+, CONTRIBUTING "Get it running").
+python = ">=3.11,<3.14"
+# cargo xtask book, apps/solidcraft-web's trunk, the TypeScript client's bun.
+mdbook = "*"
+trunk = "*"
+bun = "*"
+# CI's test runner and checks: cargo-nextest (.config/nextest.toml), cargo-deny (deny.toml),
+# cargo-mutants (.cargo/mutants.toml).
+cargo-nextest = "*"
+cargo-deny = "*"
+cargo-mutants = "*"
+# The Python client's tests (python/pyproject.toml [project.optional-dependencies] test).
+pytest = "*"
+numpy = "*"
+# PR work: reading CI, reviews and issues on a pull request (babysit-pr skill).
+gh = "*"
+
+# A -sys crate that probes the system needs pkg-config; the Linux desktop libraries themselves
+# stay the system's (see the header) so pixi never shadows a GL or Vulkan driver.
+[target.unix.dependencies]
+pkg-config = "*"
+
+[activation.env]
+# Backtraces in test failures and crashes; the code has no panic in non-test paths, tests do.
+RUST_BACKTRACE = "1"
+
+[target.unix.activation]
+scripts = ["scripts/dev/activate-rust.sh"]
+
+[target.win-64.activation]
+scripts = ["scripts/dev/activate-rust.bat"]
+
+[tasks]
+
+# --- Environment -------------------------------------------------------------------------
+
+[tasks.setup]
+description = "Install the pinned Rust toolchain from rust-toolchain.toml, rustfmt, clippy and the wasm32 target"
+# The rustup shim (first on PATH, see activation) installs rust-toolchain.toml's channel,
+# components and target on first use; the two adds make a partially provisioned toolchain whole.
+cmd = "cargo --version && rustup component add rustfmt clippy && rustup target add wasm32-unknown-unknown"
+
+[tasks.doctor]
+description = "Report what this environment resolves: Rust against rust-toolchain.toml, wasm32, tools, Chrome"
+cmd = "python scripts/dev/doctor.py"
+
+[tasks.clean]
+description = "Remove build output: the root target/ and solidcore's bin/"
+cmd = "cargo clean && cargo clean --manifest-path solidcore/Cargo.toml"
+
+# --- Build ------------------------------------------------------------------------------
+
+[tasks.build]
+description = "Debug build of the desktop app (profile dev: opt-level 1, line tables)"
+cmd = "cargo build -p solidcraft"
+
+[tasks.build-cli]
+description = "Debug build of solidcraft-cli"
+cmd = "cargo build -p solidcraft-cli"
+
+[tasks.build-ci]
+description = "Build the desktop app with the ci profile, as cargo xtask ci and CI compile it"
+cmd = "cargo build --profile ci -p solidcraft"
+
+[tasks.build-ci-cli]
+description = "Build solidcraft-cli with the ci profile (the TypeScript check's input)"
+cmd = "cargo build --profile ci -p solidcraft-cli"
+
+[tasks.build-release]
+description = "Production build of the desktop app (profile release: opt-level 3, thin LTO)"
+cmd = "cargo build --release -p solidcraft"
+
+[tasks.build-release-cli]
+description = "Production build of solidcraft-cli"
+cmd = "cargo build --release -p solidcraft-cli"
+
+# --- Run --------------------------------------------------------------------------------
+
+[tasks.run]
+description = "Run the desktop app in debug; extra arguments pass through, e.g. pixi run run part.step"
+cmd = "cargo run -p solidcraft --"
+
+[tasks.run-sample]
+description = "Run the desktop app in debug with the sample part"
+cmd = "cargo run -p solidcraft -- --sample"
+
+[tasks.run-release]
+description = "Run the production build with the sample part"
+cmd = "cargo run --release -p solidcraft -- --sample"
+
+[tasks.run-cli]
+description = "Run solidcraft-cli in debug; e.g. pixi run run-cli commands, or run-cli mcp"
+cmd = "cargo run -p solidcraft-cli --"
+
+# --- Test -------------------------------------------------------------------------------
+
+[tasks.test]
+description = "Build the tests with the ci profile and run them all (cargo xtask test)"
+cmd = "cargo xtask test"
+
+[tasks.test-ci]
+description = "Run CI's test profile through nextest, as the test jobs do (heavy tests filtered)"
+cmd = "cargo nextest run --locked --cargo-profile ci --profile ci"
+
+[tasks.test-package]
+description = "nextest one package with the CI profile: pixi run test-package solidcraft-sketch"
+cmd = "cargo nextest run --locked --cargo-profile ci --profile ci -p"
+
+[tasks.fast]
+description = "The pre-commit gate: fmt, cheap gates, clippy and the tests of what you changed"
+cmd = "cargo xtask fast"
+
+[tasks.ci]
+description = "The full pre-push gate: everything your change needs (cargo xtask ci)"
+cmd = "cargo xtask ci"
+
+# --- Lint and repository gates ---------------------------------------------------------
+
+[tasks.fmt]
+description = "Format the workspace (cargo xtask fmt, Windows-safe about command length)"
+cmd = "cargo xtask fmt"
+
+[tasks.fmt-check]
+description = "Check formatting without writing"
+cmd = "cargo xtask fmt --check"
+
+[tasks.clippy]
+description = "Clippy over the workspace and all targets with -D warnings (CI's lint)"
+cmd = "cargo clippy --workspace --all-targets --profile ci -- -D warnings"
+
+[tasks.layers]
+description = "Crate layering, the solidcore seam, kernel coupling and the path counts"
+cmd = "cargo xtask layers"
+
+[tasks.lists]
+description = "Sorted lists: message catalogs, tests/KNOWN_FAILING_TESTS (--fix to sort)"
+cmd = "cargo xtask lists"
+
+[tasks.skills]
+description = "The agent skill router and both skill folders"
+cmd = "cargo xtask skills"
+
+[tasks.assets]
+description = "Every non-code asset is attributed in ATTRIBUTION.md"
+cmd = "cargo xtask assets"
+
+[tasks.licences]
+description = "THIRD-PARTY-LICENSES.txt is current (--check only reports)"
+cmd = "cargo xtask licences --check"
+
+[tasks.icons]
+description = "UI icon standards, discovery and the review tool (Python 3.11+)"
+cmd = "cargo xtask icons"
+
+[tasks.ui-containers]
+description = "One outer container for every UI host, and the kit's tooltips"
+cmd = "cargo xtask ui-containers"
+
+[tasks.ui-text-ids]
+description = "New interface text is read with tr!(id), not a string key"
+cmd = "cargo xtask ui-text-ids"
+
+[tasks.mesh-decisions]
+description = "Model decisions use exact geometry, not meshes"
+cmd = "cargo xtask mesh-decisions"
+
+[tasks.app-geometry]
+description = "The apps compute no geometry (shrink-only allowlist)"
+cmd = "cargo xtask app-geometry"
+
+[tasks.package-includes]
+description = "Compile-time includes stay inside their package"
+cmd = "cargo xtask package-includes"
+
+[tasks.deny]
+description = "Advisories, licences, bans and sources for the locked dependencies"
+cmd = "cargo deny --locked check --warn unmaintained advisories bans sources"
+
+[tasks.mutants]
+description = "Mutation testing through cargo-mutants (.cargo/mutants.toml)"
+cmd = "cargo mutants"
+
+# --- Web and documentation -------------------------------------------------------------
+
+[tasks.wasm]
+description = "Check every library crate and the web app for wasm32-unknown-unknown"
+cmd = "cargo xtask wasm"
+
+[tasks.web]
+description = "Serve the web app with trunk at http://127.0.0.1:8781 (release, no autoreload)"
+cwd = "apps/solidcraft-web"
+cmd = "trunk serve --release --no-autoreload"
+
+[tasks.web-build]
+description = "Build the web app into dist/web (release, with the offline service worker)"
+cwd = "apps/solidcraft-web"
+cmd = "trunk build --release"
+
+[tasks.web-offline-test]
+description = "Check offline use and updates of the web build in headless Chrome (if installed)"
+cmd = "cargo xtask web-offline-test"
+
+[tasks.book]
+description = "Generate and build the documentation book into target/book"
+cmd = "cargo xtask book"
+
+[tasks.doc]
+description = "Build the API documentation into target/doc"
+cmd = "cargo doc --workspace --no-deps --locked"
+
+# --- Kernel rig and performance --------------------------------------------------------
+
+[tasks.kernel-cases]
+description = "The kernel regression rig over tests/kernel-cases; flags pass through, e.g. --area boolean"
+cmd = "cargo xtask kernel-cases"
+
+[tasks.perf-big]
+description = "The big-design benchmark: a generated robot of ~2,500 bodies, interactions timed"
+cmd = "cargo xtask perf-big"
+
+# --- Clients (python/ and typescript/) -------------------------------------------------
+
+[tasks.python-gen]
+description = "Regenerate the Python client's bindings (python/src/solidcraft/_generated)"
+cmd = "cargo xtask python"
+
+[tasks.python-test]
+description = "Run the Python client's tests with pytest (generate the bindings first: pixi run python-gen)"
+cwd = "python"
+env = { PYTHONPATH = "src" }
+cmd = "python -m pytest tests"
+
+[tasks.ts-gen]
+description = "Regenerate the TypeScript client's bindings (typescript/src/generated)"
+cmd = "cargo xtask typescript"
+
+[tasks.ts-check]
+description = "Type-check and test the TypeScript client against a ci-profile CLI (Unix: needs bash)"
+depends-on = ["build-ci-cli"]
+cmd = "scripts/ci/typescript-client.sh target/ci/solidcraft-cli"

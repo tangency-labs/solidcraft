@@ -33,6 +33,8 @@ def fingerprint(root: Path, paths: list[Path]) -> dict[str, str]:
 
 def input_snapshot() -> dict[str, str]:
     paths = [p for p in PACK.rglob("*") if p.is_file()]
+    paths += [p for owner in ("render", "doc")
+              for p in (ROOT / "crates" / owner / "inputs/assets/render").rglob("*") if p.is_file()]
     paths += [p for p in (ROOT / "docs/render-materials").rglob("*") if p.is_file()]
     paths += [ROOT / name for name in (
         "Cargo.toml", "Cargo.lock", "crates/render/Cargo.toml",

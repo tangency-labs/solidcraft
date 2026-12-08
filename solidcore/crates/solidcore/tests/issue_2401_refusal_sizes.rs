@@ -32,6 +32,7 @@ use solidcore::boolean::api_brep::{boolean_difference, boolean_union};
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::kernel::UpstreamFixes;
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
+use solidcore::math::det;
 use solidcore::math::{Point3, PI};
 use solidcore::primitive::api_primitives::{create_box, create_cylinder};
 use solidcore::query::api_queries::edge_closest_point;
@@ -147,16 +148,18 @@ fn simpson(f: impl Fn(f64) -> f64, a: f64, b: f64, n: usize) -> f64 {
 
 /// The arc-ended box rounded `r` along its top edge x = 10, z = 30: the box less the
 /// cylinder's cut, less the round's corner section (r - sqrt(r^2 - (x - 10 + r)^2) high at
-/// x) along y from 0 to the cylinder, in x = 10 - r + r sin(t).
+/// x) along y from 0 to the cylinder, in x = 10 - r + r sin(t). Past r = 10 the section
+/// starts at the box's side x = 0, where sin(t) = (r - 10) / r.
 fn arc_ended_box_volume(r: f64) -> f64 {
     let n = 4000;
     let cut = simpson(|x| (20.0 - end_at(x)) * 30.0, 0.0, 10.0, n);
+    let from = det::asin(((r - 10.0) / r).max(0.0));
     let removed = simpson(
         |t| {
-            let x = 10.0 - r + r * t.sin();
-            (r - r * t.cos()) * end_at(x) * r * t.cos()
+            let x = 10.0 - r + r * det::sin(t);
+            (r - r * det::cos(t)) * end_at(x) * r * det::cos(t)
         },
-        0.0,
+        from,
         PI / 2.0,
         n,
     );
@@ -166,17 +169,19 @@ fn arc_ended_box_volume(r: f64) -> f64 {
 const TOP_EDGE: Point3 = Point3::new(10.0, 9.0, 30.0);
 
 /// Past r = 10 the rail on the top runs past its far edge x = 0: a cliff overflow, which
-/// reaches the cylindrical end, a face its plane cannot cut the round by
-/// (`CliffEndFaceNotPlanar`). Below 10 the round stays on its faces: the fit is 10 (open)
-/// less the margin.
+/// reaches the cylindrical end. That end cuts the round by its cylinder continued past the
+/// box (#26203), so the round builds, not refused for a non-planar end face: the box less
+/// the section [`arc_ended_box_volume`] takes from x = 0, within the fillet's tolerance over
+/// the round's section as below.
 #[test]
-fn an_overflow_past_a_cylindrical_end_names_where_it_stays_on_its_faces() {
+fn an_overflow_past_a_cylindrical_end_is_cut_by_the_cylinder_continued() {
     for r in [12.0, 10.01] {
         let mut k = kernel();
         let mut b = arc_ended_box(&mut k);
-        let m = margin(&k, &b, TOP_EDGE);
-        let got = blend(&mut k, &mut b, &[TOP_EDGE], r, 1);
-        assert_refused(got, NoRoomReason::CliffEndFaceNotPlanar, 10.0 - m);
+        blend(&mut k, &mut b, &[TOP_EDGE], r, 1).unwrap();
+        let want = arc_ended_box_volume(r);
+        let bound = 4.0e-5 * (1.0 - PI / 4.0) * r * r;
+        assert_one_sound_solid(&mut k, &mut b, want, bound / want);
     }
 }
 
@@ -373,4 +378,23 @@ fn the_cornered_block_s_rim_at_its_corners_radius_builds() {
     blend(&mut k, &mut b, &rim, 5.0, 1).unwrap();
     let removed = 754.0 * 25.0 * (1.0 - PI / 4.0) + 4.0 * (PI / 2.0) * (62.5 - 125.0 / 3.0);
     assert_one_sound_solid(&mut k, &mut b, before - removed, 1e-7);
+}
+
+// ---- an overflow the trim keeps nothing of, no corner taking any of its edge ----------
+
+/// A 10 cube's lone top edge x = 10, z = 10 chamfered 30: the chord runs past both faces,
+/// the edge's ends are open ends (no other edge is blended there, so no corner takes any of
+/// it) and the trim keeps none of it. Refused as an overflow that keeps nothing (class 129;
+/// before, under corners taking the whole edge, 110), naming the overflow's own bound, where
+/// the rails stay on their faces, unchanged: the faces' width 10 (open) less the margin.
+#[test]
+fn a_chamfer_the_trim_keeps_nothing_of_names_where_it_stays_on_its_faces() {
+    let at = Point3::new(10.0, 5.0, 10.0);
+    let mut k = kernel();
+    let mut b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+    let m = margin(&k, &b, at);
+    let got = blend(&mut k, &mut b, &[at], 30.0, 0);
+    assert_refused(got, NoRoomReason::OverflowKeepsNothing, 10.0 - m);
+    let class = solidcore::error::blend::no_room_class(NoRoomReason::OverflowKeepsNothing);
+    assert_eq!(class as u16, 129);
 }

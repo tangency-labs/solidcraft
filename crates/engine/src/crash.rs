@@ -30,6 +30,9 @@
 //!   and on Windows a minidump next to the journal ([`native_paths`]); the next start puts them
 //!   into the unclean exit's report.
 //!
+//! - **Lost graphics devices** ([`device_lost`]): the app closes and starts again by itself, and
+//!   the run that lost its device writes a `device_lost` report first, so the next start offers it.
+//!
 //! Reports are folders `crashes/<time>-<signature>/` holding `report.json`, and when known
 //! `design.sc` (`design.solidcraft` in reports from earlier releases), `replay.json` and `minidump.dmp`. Nothing is ever sent anywhere.
 
@@ -82,7 +85,8 @@ pub struct Build {
 pub struct Summary {
     /// The report's id, which `diagnostics.crash_report` reads.
     pub id: String,
-    /// `command_panic`, `panic`, `kernel_panic_recovered` or `unclean_exit`.
+    /// `command_panic`, `panic`, `kernel_panic_recovered`, `unclean_exit`, `device_lost` or
+    /// `device_lost_recovered`.
     pub kind: String,
     /// When the report was first recorded (UTC). Unclean exits are recorded at a later launch,
     /// which may be days after the session ended, rather than at the exact exit time.
@@ -99,6 +103,13 @@ pub struct Summary {
     pub path: String,
     /// `replay.json` and the design (`design.sc`) are there: the crash can be replayed.
     pub replayable: bool,
+    /// The renderer of the run that crashed, as it recorded it ([`set_environment`]), if it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renderer: Option<String>,
+    /// The graphics failed ([`graphics_failure`]): the device was lost, the run died in a graphics
+    /// startup step, or the native crash was in a graphics driver.
+    #[serde(default)]
+    pub graphics_failure: bool,
 }
 
 struct State {
@@ -309,8 +320,12 @@ fn frames(bt: &str) -> Vec<String> {
             out.push(sym.to_string());
         }
     }
-    // Drop the hook and the panic machinery on top (everything up to where the panic began),
-    // everything below the thread's start, and the standard library's own frames between.
+    clean(out)
+}
+
+/// Drops the hook and the panic machinery on top (everything up to where the panic began),
+/// everything below the thread's start, and the standard library's own frames between.
+fn clean(out: Vec<String>) -> Vec<String> {
     let entry = ["panicking::begin_panic", "panic::panic_any", "rust_begin_unwind", "core::panicking::", "__rust_end_short_backtrace"];
     let skip = out.iter().take(40).rposition(|f| entry.iter().any(|e| f.contains(e))).map_or(0, |i| i + 1);
     let mut v: Vec<String> = out.into_iter().skip(skip).collect();
@@ -320,6 +335,17 @@ fn frames(bt: &str) -> Vec<String> {
     v.retain(|f| !f.contains("(rustc/"));
     v.truncate(MAX_FRAMES);
     v
+}
+
+/// This run's backtrace as frames: named from the app bundle's symbol index when it carries one
+/// ([`crate::crash_symbols`], the stripped release app), else from the running binary's own
+/// symbol table, as a development build has.
+fn backtrace_frames() -> Vec<String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(frames) = crate::crash_symbols::frames() {
+        return clean(frames);
+    }
+    frames(&Backtrace::force_capture().to_string())
 }
 
 /// Install the panic hook and start this run's journal; reports the runs that crashed without a
@@ -468,6 +494,222 @@ pub fn end_session() {
     }
 }
 
+/// The window's graphics device was lost (#4172) and the app is closing to start again: a
+/// `device_lost` report, written now (the next start can't learn the reason any other way), so
+/// the next start offers it with this run's renderer and log as it does a crash. The same loss
+/// again (its signature: the driver's reason, digits ignored) is counted, not written again.
+/// Returns the report's id when one was written.
+pub fn device_lost(reason: &str) -> Option<String> {
+    device_lost_report(reason, false)
+}
+
+/// A lost graphics device that was replaced in the same session (our window runner's in-place
+/// recovery): nothing closed, so it is no crash, but it is kept as a report of its own kind,
+/// `device_lost_recovered`, with the run's renderer (API, adapter, driver: [`set_environment`]),
+/// so how often drivers reset can be counted (`diagnostics.crash_reports`). Like recovered kernel
+/// panics it is not announced and is dropped first when reports are pruned.
+pub fn device_lost_recovered(reason: &str) -> Option<String> {
+    device_lost_report(reason, true)
+}
+
+fn device_lost_report(reason: &str, recovered: bool) -> Option<String> {
+    let state = STATE.get()?;
+    let reason = limited(reason.trim(), MAX_MESSAGE);
+    let said = if reason.is_empty() { "no reason given".to_string() } else { reason.clone() };
+    let (message, location, kind) = if recovered {
+        (
+            format!("The graphics device was lost and SolidCraft made a new one; the session went on: {said}"),
+            "graphics device lost, replaced",
+            "device_lost_recovered",
+        )
+    } else {
+        (format!("The graphics device was lost (the graphics driver stopped responding or was reset): {said}"), "graphics device lost", "device_lost")
+    };
+    let p = Panic {
+        message,
+        location: location.into(),
+        thread: std::thread::current().name().unwrap_or("(unnamed)").to_string(),
+        backtrace: Vec::new(),
+        recovered,
+        on_pool: false,
+        signature: signature(location, &said),
+    };
+    let known = state.known.lock().ok().and_then(|k| k.get(&p.signature).map(|e| e.1.clone()));
+    let (written, on_file) = match known {
+        Some(id) => {
+            bump(&state.dir, &id, 1);
+            (None, Some(id))
+        }
+        None => {
+            let id = write_from_journal(state, kind, Some(&p));
+            (id.clone(), id)
+        }
+    };
+    // Reported (or counted): the journal left behind, should the process end before its clean
+    // exit, is not an unclean exit at the next start.
+    // A replaced device leaves the session running: a later crash in it is still its own report.
+    if let Some(id) = on_file.as_ref().filter(|_| !recovered)
+        && let Ok(mut j) = state.journal.try_lock()
+    {
+        j.record(&json!({ "reported": id }));
+    }
+    if let Some(id) = &written {
+        if recovered {
+            solidcraft_geom::note!("SolidCraft graphics: device lost and replaced; recorded in {}", state.dir.join(id).display());
+        } else {
+            solidcraft_geom::note!("SolidCraft graphics: device lost; crash report {}", state.dir.join(id).display());
+        }
+    }
+    written
+}
+
+/// The startup steps that are the graphics coming up (egui-wgpu's and the app's): a run that died
+/// in one died in the graphics driver, as far as anyone can tell.
+pub const GRAPHICS_STEPS: &[&str] = &[
+    "graphics instance",
+    "window surface",
+    "adapter request",
+    "adapter chosen",
+    "device creation",
+    "egui renderer (shader compile)",
+    "surface configure",
+    "first frame (present)",
+    "viewport pipelines (shader compile)",
+    "first frame",
+];
+
+/// The start of a native crash's module name (lowercase, no folder) that is a graphics driver
+/// or graphics API runtime: Intel, NVIDIA, AMD, Apple, Mesa, and the APIs' loaders.
+const GRAPHICS_MODULES: &[&str] = &[
+    "igvk",
+    "igd",
+    "ig9icd",
+    "ig7icd",
+    "ig75icd",
+    "igxelp",
+    "igc",
+    "nvogl",
+    "nvwgf",
+    "nvd3dum",
+    "nvldumd",
+    "nvvk",
+    "nvcuda",
+    "atio",
+    "atig",
+    "atiumd",
+    "aticfx",
+    "amdvlk",
+    "amdxc",
+    "amdxx",
+    "vulkan-1",
+    "d3d12",
+    "d3d11",
+    "dxgi",
+    "opengl32",
+    "libgl",
+    "libegl",
+    "libvulkan",
+    "libnvidia",
+    "libagx",
+    "agxmetal",
+    "libmetal",
+    "radeonsi",
+    "iris_dri",
+    "swrast_dri",
+    "libvk_swiftshader",
+];
+
+/// Whether a report (`report.json`) is a graphics failure: a lost device, a run that died in a
+/// graphics startup step ([`GRAPHICS_STEPS`]), or a native crash in a graphics driver
+/// ([`GRAPHICS_MODULES`]).
+pub fn graphics_failure(report: &Value) -> bool {
+    let kind = report.get("kind").and_then(Value::as_str).unwrap_or_default();
+    if kind == "device_lost" || kind == "device_lost_recovered" {
+        return true;
+    }
+    if kind != "unclean_exit" {
+        return false;
+    }
+    let step = report.get("startup_phase").and_then(|p| p.get("step")).and_then(Value::as_str);
+    if step.is_some_and(|s| GRAPHICS_STEPS.contains(&s)) {
+        return true;
+    }
+    let module = report.get("native").and_then(|n| n.get("module")).and_then(Value::as_str).unwrap_or_default();
+    let short = module.rsplit(['\\', '/']).next().unwrap_or_default().to_ascii_lowercase();
+    !short.is_empty() && GRAPHICS_MODULES.iter().any(|m| short.starts_with(m))
+}
+
+/// The graphics a run recorded ([`set_environment`]): its API, adapter and driver.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Graphics {
+    /// The API as wgpu names it (`Vulkan`, `Dx12`, `Gl`, `Metal`).
+    pub api: String,
+    /// The adapter's name.
+    pub adapter: String,
+    /// `IntegratedGpu`, `DiscreteGpu`, `Cpu`, … when recorded.
+    pub device_type: Option<String>,
+    /// The driver's name and version, when recorded.
+    pub driver: Option<String>,
+}
+
+impl Graphics {
+    /// The API as the Graphics preference names it (`vulkan`, `dx12`, `gl`, `metal`).
+    pub fn api_id(&self) -> Option<&'static str> {
+        match self.api.as_str() {
+            "Vulkan" => Some("vulkan"),
+            "Dx12" => Some("dx12"),
+            "Gl" => Some("gl"),
+            "Metal" => Some("metal"),
+            _ => None,
+        }
+    }
+}
+
+/// The graphics in a renderer line ([`set_environment`]): `Renderer: <API> <adapter>
+/// (<device type>, driver <driver>)[, MSAA <n>x]`, and from earlier releases `Renderer: <API>
+/// <adapter> (<driver>), MSAA <n>x`. None for a line that names no API.
+pub fn graphics(environment: &str) -> Option<Graphics> {
+    let line = environment.trim().strip_prefix("Renderer:")?.trim();
+    let line = match line.rfind(", MSAA ") {
+        Some(i) if line[i..].ends_with('x') => &line[..i],
+        _ => line,
+    };
+    let (api, rest) = line.split_once(' ').unwrap_or((line, ""));
+    if !matches!(api, "Vulkan" | "Dx12" | "Gl" | "Metal" | "BrowserWebGpu") {
+        return None;
+    }
+    let rest = rest.trim();
+    // The last bracketed group, brackets inside it (a driver's `Mesa 25.0 (LLVM 19.1.7)`) kept.
+    let open = rest.strip_suffix(')').and_then(|body| {
+        let mut depth = 0usize;
+        for (i, c) in body.char_indices().rev() {
+            match c {
+                ')' => depth += 1,
+                '(' if depth == 0 => return Some(i),
+                '(' => depth -= 1,
+                _ => {}
+            }
+        }
+        None
+    });
+    let (adapter, inner) = match open {
+        Some(i) => (&rest[..i], Some(&rest[i + 1..rest.len() - 1])),
+        None => (rest, None),
+    };
+    let (device_type, driver) = match inner {
+        Some(inner) => match inner.split_once(", driver ") {
+            Some((t, d)) => (Some(t.trim().to_string()), Some(d.trim().to_string())),
+            None => match inner.strip_prefix("driver ") {
+                Some(d) => (None, Some(d.trim().to_string())),
+                None if inner.ends_with("Gpu") || inner == "Cpu" || inner == "Other" => (Some(inner.to_string()), None),
+                None => (None, Some(inner.trim().to_string())),
+            },
+        },
+        None => (None, None),
+    };
+    Some(Graphics { api: api.to_string(), adapter: adapter.trim().to_string(), device_type, driver: driver.filter(|d| !d.is_empty()) })
+}
+
 /// The panic hook. Returns true when the panic was recorded for a command or the kernel (which
 /// will catch it), so the default "thread panicked" message is not printed.
 fn hook(info: &std::panic::PanicHookInfo<'_>) -> bool {
@@ -477,10 +719,10 @@ fn hook(info: &std::panic::PanicHookInfo<'_>) -> bool {
     }
     let message = limited(info.payload_as_str().unwrap_or("(not a text message)"), MAX_MESSAGE);
     let location = info.location().map_or_else(|| "(unknown)".to_string(), |l| format!("{}:{}", l.file(), l.line()));
-    if graphics_device_lost(&message, &location) {
+    if graphics_device_lost(&message, &location, std::thread::current().name()) {
         // What met the loss survives it (the window's painter, a command), and the app starts
         // again as for any lost device: not a crash to report.
-        eprintln!("SolidCraft graphics: the device was lost during GPU work ({location}); starting again");
+        solidcraft_geom::note!("SolidCraft graphics: the device was lost during GPU work ({location}); starting again");
         IN_HOOK.store(false, Ordering::SeqCst);
         return true;
     }
@@ -520,7 +762,7 @@ fn hook(info: &std::panic::PanicHookInfo<'_>) -> bool {
         return quiet;
     }
     let thread = std::thread::current().name().unwrap_or("(unnamed)").to_string();
-    let backtrace = frames(&Backtrace::force_capture().to_string());
+    let backtrace = backtrace_frames();
     let p = Panic { message, location, thread, backtrace, recovered, on_pool, signature: sig };
     let suppress = if in_command {
         // Reported with the design and the command when the outermost command ends.
@@ -591,9 +833,21 @@ fn write_panic_now(state: &State, p: &Panic) {
 /// A panic inside wgpu that unwraps the driver's `Lost`: a graphics device reset (Windows' TDR)
 /// met first by a queue write or a present, which wgpu-core unwraps instead of losing the device
 /// (`PendingWrites::activate`, #10240). It is the device loss, not a SolidCraft bug.
-fn graphics_device_lost(message: &str, location: &str) -> bool {
-    location.contains("wgpu-core") && message.ends_with(": Lost")
+fn graphics_device_lost(message: &str, location: &str, thread: Option<&str>) -> bool {
+    let unwrapped = location.contains("wgpu-core") && message.ends_with(": Lost");
+    // wgpu's own panic for a poll error it can't return, whose cause is the lost device, on the
+    // thread that releases a lost device (#27752): that thread survives it and goes on releasing
+    // (`window-gpu`'s `survive_lost_poll`). The same panic anywhere else ends the app and is a
+    // crash to report.
+    let released = thread == Some(LOST_DEVICE_THREAD)
+        && location.contains("wgpu_core.rs")
+        && message.starts_with("Error in Device::poll:")
+        && message.lines().map(str::trim).rfind(|l| !l.is_empty()) == Some("Parent device is lost");
+    unwrapped || released
 }
+
+/// The name of `window-gpu`'s thread that releases a lost device (`Painter::reset_device`).
+const LOST_DEVICE_THREAD: &str = "lost device";
 
 /// Marks a command running on this thread; panics inside it wait for [`command_done`].
 pub(crate) struct Scope(bool);
@@ -706,17 +960,20 @@ pub(crate) fn command_done(
         }
         let kind = if p.recovered { "kernel_panic_recovered" } else { "command_panic" };
         let (openable, left_out) = drawing::openable(before);
-        let design = solidcraft_io::write_design(&openable);
+        // A container, as the design's own file is: it carries binary data a JSON design can't.
+        // Kept even when it would not open again: that may be the fault.
+        let design = solidcraft_io::write_design_container_as_is(&openable).ok();
         let replay = json!({ "commands": [{ "command": id, "params": params }], "ids": ids });
         let recent = if journaled { read_live_journal(state).recent } else { Vec::new() };
         let extra = Extra {
             command: Some(json!({ "command": id, "params": params })),
-            design: Some(design),
+            design,
             replay: Some(replay),
             recent,
             base: json!("the design as it was when the command started"),
             notes: left_out,
-            fields: serde_json::Map::new(),
+            // This run, as its journal names it: the log the app keeps finds its lines by it.
+            fields: [("run".to_string(), json!({ "pid": std::process::id(), "start": utc(state.started) }))].into_iter().collect(),
             attach: Vec::new(),
         };
         write_report(state, kind, Some(&p), extra);
@@ -767,7 +1024,14 @@ impl Journal {
         let path = dir.join("sessions").join(format!("{}-{}-{seq}.jsonl", stamp(started), std::process::id()));
         // Append-only handles cannot truncate on Windows; seek explicitly for each write.
         let file = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&path).ok().filter(|f| f.try_lock().is_ok());
-        let header = json!({ "start": utc(started), "pid": std::process::id(), "version": build.version, "commit": build.commit }).to_string();
+        let header = json!({
+            "start": utc(started),
+            "pid": std::process::id(),
+            "version": build.version,
+            "commit": build.commit,
+            "kernel": solidcraft_kernel::kernel_route(),
+        })
+        .to_string();
         let mut j = Journal {
             path: file.as_ref().map(|_| path),
             file,
@@ -879,6 +1143,9 @@ struct JournalRead {
     phase: Option<(String, u64)>,
     /// The renderer, once known.
     environment: Option<String>,
+    /// A line did not read (cut off as the app died while writing it, or damaged), or the file
+    /// did not: what follows the last good line is not known.
+    torn: bool,
 }
 
 // Read through the lock-owning file object. On Windows an independently opened
@@ -893,13 +1160,14 @@ fn read_journal(path: &Path) -> JournalRead {
 
 fn read_journal_file(mut file: File) -> JournalRead {
     let mut text = String::new();
-    if file.seek(SeekFrom::Start(0)).is_ok() {
-        let _ = file.take(MAX_JOURNAL_BYTES + (64 << 10)).read_to_string(&mut text);
-    }
-    let mut r = JournalRead { complete: true, ..Default::default() };
+    let read = file.seek(SeekFrom::Start(0)).is_ok() && file.take(MAX_JOURNAL_BYTES + (64 << 10)).read_to_string(&mut text).is_ok();
+    let mut r = JournalRead { complete: true, torn: !read || !(text.is_empty() || text.ends_with('\n')), ..Default::default() };
     let mut running: Option<Value> = None;
     for (i, line) in text.lines().enumerate() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            r.torn |= !line.trim().is_empty();
+            continue;
+        };
         if i == 0 {
             r.header = v;
             continue;
@@ -949,6 +1217,78 @@ fn read_journal_file(mut file: File) -> JournalRead {
     r
 }
 
+/// The largest native crash record [`dead_session`] reads.
+const MAX_NATIVE_BYTES: u64 = 256 << 10;
+
+/// What a run that died left in its journal, read before [`install`] turns it into a report: what
+/// a restart after the crash tells the user (`apps/solidcraft/src/watchdog.rs`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeadSession {
+    /// Changes made after the last recovery copy (autosave) or save: what the copy lacks. Counted
+    /// only while the journal recorded every command ([`DeadSession::complete`]).
+    pub changes_since_copy: usize,
+    /// The journal recorded every command since its base (it did not fill up or skip any).
+    pub complete: bool,
+    /// The command that was running when the run died, if one was.
+    pub in_flight: Option<String>,
+    /// The run died in its graphics: a startup step that is graphics ([`GRAPHICS_STEPS`]) or a
+    /// native crash in a graphics driver ([`GRAPHICS_MODULES`]).
+    pub graphics: bool,
+    /// A native crash handler recorded the crash (Windows, macOS).
+    pub native: bool,
+}
+
+/// The journal `run` left in the crash folder `dir`, once it has ended (nobody holds its lock):
+/// its process id, last written while the run lasted. `None` when there is none, or when it says
+/// the run ended cleanly or was reported already.
+pub fn dead_session(dir: &Path, run: &crate::recovery::Run) -> Option<DeadSession> {
+    let written = |p: &Path| {
+        fs::metadata(p).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs())
+    };
+    // This run's journal by its name and time first, then whether anybody holds it.
+    let path = fs::read_dir(dir.join("sessions"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("jsonl") && journal_pid(p) == Some(run.pid))
+        .take(100)
+        .find(|p| written(p).is_some_and(|t| run.covers(t)) && File::open(p).is_ok_and(|f| f.try_lock().is_ok()))?;
+    let j = read_journal(&path);
+    if j.reported {
+        return None;
+    }
+    // A native record is small; a bigger one is not read.
+    let native = File::open(native_paths_for(&path).0)
+        .ok()
+        .and_then(|f| {
+            let mut bytes = Vec::new();
+            f.take(MAX_NATIVE_BYTES + 1).read_to_end(&mut bytes).ok()?;
+            (bytes.len() as u64 <= MAX_NATIVE_BYTES).then_some(bytes)
+        })
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .filter(Value::is_object);
+    let step = j.phase.as_ref().map(|(p, _)| p.as_str()).filter(|p| *p != RUNNING);
+    let module = native.as_ref().and_then(|n| n.get("module")).and_then(Value::as_str).unwrap_or_default();
+    let short = module.rsplit(['\\', '/']).next().unwrap_or_default().to_ascii_lowercase();
+    let graphics = step.is_some_and(|s| GRAPHICS_STEPS.contains(&s)) || (!short.is_empty() && GRAPHICS_MODULES.iter().any(|m| short.starts_with(m)));
+    Some(DeadSession {
+        changes_since_copy: j.replay.len(),
+        complete: j.complete && !j.torn,
+        in_flight: j.in_flight.as_ref().and_then(|c| c.get("command")).and_then(Value::as_str).map(|c| limited(c, 200)),
+        graphics,
+        native: native.is_some(),
+    })
+}
+
+/// The process id in a journal's name (`<time>-<pid>-<seq>.jsonl`).
+fn journal_pid(path: &Path) -> Option<u32> {
+    let stem = path.file_stem()?.to_str()?;
+    let mut parts = stem.rsplitn(3, '-');
+    let _seq = parts.next()?;
+    parts.next()?.parse().ok()
+}
+
 /// Journals of apps that are not running any more (nobody holds their lock).
 fn dead_journals(dir: &Path) -> Vec<PathBuf> {
     fs::read_dir(dir.join("sessions"))
@@ -983,6 +1323,18 @@ fn unclean_exit(dir: &Path, build: &Build, journal: &Path) {
         (None, Some(c)) => format!("while running `{c}`"),
         (None, None) => "between commands".to_string(),
     };
+    // Another version that was up and idle, with nothing a crash handler caught: an update or an
+    // installer most likely closed it, which skips the clean exit (#17890). Not a crash to offer.
+    // Only when the journal shows it: a run that never recorded getting up, or whose journal
+    // stopped recording (it may have been in a command), is still reported.
+    let up = j.phase.as_ref().is_some_and(|(p, _)| p == RUNNING);
+    if up && j.complete && native.is_none() && doing.is_none() && was != "?" && was != build.version {
+        solidcraft_geom::note!(
+            "SolidCraft: {was} (started {when}) ended without a clean exit between commands; not reported, as this is {}",
+            build.version
+        );
+        return;
+    }
     let field = |k: &str| native.as_ref().and_then(|n| n.get(k)).and_then(Value::as_str).map(|v| limited(v, 300));
     let (message, location, signature_text, backtrace) = match &native {
         Some(_) => {
@@ -1123,8 +1475,18 @@ fn from_journal(j: JournalRead) -> Extra {
         notes.push("the design changed outside commands before this; it cannot be rebuilt from the journal".into());
     }
     let mut fields = serde_json::Map::new();
+    // Which run it was: the log the app keeps finds the run's own lines by them.
+    let pid = j.header.get("pid").and_then(Value::as_u64);
+    let start = j.header.get("start").and_then(Value::as_str);
+    if pid.is_some() || start.is_some() {
+        fields.insert("run".into(), json!({ "pid": pid, "start": start }));
+    }
     if let Some((p, ms)) = j.phase.filter(|(p, _)| p != RUNNING) {
         fields.insert("startup_phase".into(), json!({ "step": p, "ms": ms }));
+    }
+    // The kernel the run that crashed had, not this run's.
+    if let Some(kernel) = j.header.get("kernel") {
+        fields.insert("kernel".into(), kernel.clone());
     }
     Extra {
         command: j.in_flight,
@@ -1223,6 +1585,9 @@ fn write_report(state: &State, kind: &str, p: Option<&Panic>, extra: Extra) -> O
             for (k, v) in extra.fields {
                 r.entry(k).or_insert(v);
             }
+            // Which kernel made the bodies (the crashed run's, from its journal, when it was an
+            // earlier run), so triage replays on the route the report names.
+            r.entry("kernel").or_insert_with(|| serde_json::to_value(solidcraft_kernel::kernel_route()).unwrap_or(Value::Null));
         }
         let bytes = serde_json::to_vec_pretty(&report).ok()?;
         solidcraft_io::write_atomic(&folder.join("report.json"), &bytes, false).ok()?;
@@ -1299,7 +1664,7 @@ pub fn prune(dir: &Path, now_secs: u64) {
             continue;
         }
         let recovered = read_report_file(&folder.join("report.json"))
-            .and_then(|v| v.get("kind").and_then(Value::as_str).map(|k| k == "kernel_panic_recovered"))
+            .and_then(|v| v.get("kind").and_then(Value::as_str).map(|k| k == "kernel_panic_recovered" || k == "device_lost_recovered"))
             .unwrap_or(false);
         keep.push((id, recovered, folder_bytes(&folder)));
     }
@@ -1332,6 +1697,13 @@ pub fn list(dir: &Path) -> Vec<Summary> {
                 version: v.get("app").and_then(|a| a.get("version")).and_then(Value::as_str).unwrap_or_default().to_string(),
                 path: folder.to_string_lossy().into_owned(),
                 replayable: folder.join("replay.json").is_file(),
+                renderer: v
+                    .get("system")
+                    .and_then(|s| s.get("environment"))
+                    .and_then(Value::as_str)
+                    .filter(|e| !e.is_empty())
+                    .map(|e| limited(e, 500)),
+                graphics_failure: graphics_failure(&v),
                 id,
             })
         })

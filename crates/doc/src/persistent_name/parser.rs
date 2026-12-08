@@ -3,8 +3,16 @@
 use super::lexer::*;
 use super::*;
 
+#[cfg(test)]
+thread_local! {
+    /// How many times [`FaceName::parse`] has run on this thread.
+    pub(crate) static FACE_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl FaceName {
     pub fn parse(s: &str) -> Result<FaceName, NameError> {
+        #[cfg(test)]
+        FACE_PARSES.with(|c| c.set(c.get() + 1));
         Self::parse_at(s, 0)
     }
 
@@ -189,6 +197,14 @@ impl<'a> Parser<'a> {
                     let offsets = FaceName::parse_at(inner, depth + 1)?;
                     self.skip_past(close)?;
                     FaceName { base: Base::Inner { feature, offsets: Box::new(offsets) }, suffixes: Vec::new() }
+                } else if rest.starts_with("relief(") {
+                    // A sheet's corner relief wall, after the edge between where its two bends
+                    // stand: the edge must read, and the role is kept as written.
+                    let (inner, close) = self.nested_text(at + "relief(".len())?;
+                    EdgeName::parse_at(inner, depth + 1)?;
+                    self.skip_past(close)?;
+                    let role = self.s.get(at..=close).ok_or(NameError::Expected { at, what: "a name" })?;
+                    FaceName { base: Base::Made { feature, role: Role::Other(role.to_string()) }, suffixes: Vec::new() }
                 } else if self.keyword("blend") {
                     self.at += 2;
                     self.blend(feature, depth)?
