@@ -8939,7 +8939,7 @@ fn line_chain(n: usize) -> Sketch {
     let mut a = batch.add_point(Vec2::new(0.0, 0.0), None).unwrap();
     for i in 1..=n {
         let x = i as f64;
-        let b = batch.add_point(Vec2::new(x, (x * 0.7).sin()), None).unwrap();
+        let b = batch.add_point(Vec2::new(x, (x * 0.7).det_sin()), None).unwrap();
         batch.add_curve(CurveKind::Line { a, b }, None).unwrap();
         a = b;
     }
