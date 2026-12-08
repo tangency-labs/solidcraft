@@ -18,13 +18,13 @@ mod profile;
 /// The unit vector is the neutral placement maths' (`cad-geom`), so a kernel's interface names
 /// the same type.
 pub use cad_geom::UnitVec3;
-/// The vector maths is `cad-geom`'s (`vec_geom`), named here until this crate's callers name it
-/// there.
-pub use cad_geom::vec_geom::{EPS, UNIT_ZERO_SQ, Vec2Geom, Vec3Geom, line_point_distance, span_along};
+pub use cad_geom::rigid::{Rigid2, Rigid3};
 /// The boxes and chains are `cad-geom`'s too, named here until this crate's callers name them
 /// there.
 pub use cad_geom::ring::*;
-pub use cad_geom::rigid::{Rigid2, Rigid3};
+/// The vector maths is `cad-geom`'s (`vec_geom`), named here until this crate's callers name it
+/// there.
+pub use cad_geom::vec_geom::{EPS, UNIT_ZERO_SQ, Vec2Geom, Vec3Geom, line_point_distance, span_along};
 pub use cad_geom::{Aabb2, Box2};
 pub use cad_values::{Loop2, MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Plane, Region2, Seg2, Vec2, Vec3};
 pub use plane::PlaneGeom;
