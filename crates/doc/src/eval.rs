@@ -3380,6 +3380,13 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // railed skin as one curve (#25084), rebuild once.
         "loft-many-rails-joined-25084".hash(&mut h);
     }
+    if let FeatureKind::Extrude { thin: Some(_), extent, .. } = &f.kind
+        && extent.taper.is_some()
+    {
+        // Saved tapered thin extrudes predating a closed curve's wall keeping its thickness
+        // (#7016) rebuild once.
+        "thin-taper-7016".hash(&mut h);
+    }
     if let FeatureKind::Loft { sections, .. } = &f.kind
         && sections.iter().any(|s| doc.feature(s.sketch.0).is_some_and(|g| g.component != f.component))
     {
@@ -11228,6 +11235,47 @@ fn drafted_tool(
     Ok(roles.tool(body, None))
 }
 
+/// The thin wall `r` of one closed chain of curves of `ss` (its outline the chain's outer side,
+/// `hole` its inner side) drafted by `taper` over `len` along `sign` times the normal of
+/// `start_plane`, both sides leaning the way the outline does: the wall's section at every height
+/// is the section at the start moved out (or in) with its curves, so the wall is as thick across
+/// at the end as at the start. A profile with a hole leans the hole's side the other way, as the
+/// material round a hole does ([`drafted_tool`]), which made such a wall thicker as it rose
+/// (#7016). Built as the outline drafted, less the inner side drafted as an outline of its own;
+/// that one runs past both ends, so no face of it lies on a cap. Refused where the taper closes
+/// either side. The faces are named as [`drafted_tool`] names them: the caps by `caps` and their
+/// synonyms, the sides by the curves they run beside (`thin`).
+#[allow(clippy::too_many_arguments)]
+fn drafted_closed_wall(
+    ss: &SolvedSketch,
+    r: &Region2,
+    hole: &Loop2,
+    start_plane: &Plane,
+    len: f64,
+    sign: f64,
+    taper: f64,
+    corner: Option<kernel::DraftCorner>,
+    (caps, cap_synonyms): (&[Option<String>; 2], &[Vec<String>; 2]),
+    thin: Option<&crate::lineage::ThinWallRoles>,
+    notes: &mut Vec<String>,
+) -> Result<Traced> {
+    let outline = Region2 { outer: r.outer.clone(), holes: Vec::new() };
+    let inner = Region2 { outer: hole.clone(), holes: Vec::new() };
+    let roles =
+        crate::lineage::ProfileRoles { sketch: Some(ss), region: Some(&outline), caps: caps.clone(), cap_synonyms: cap_synonyms.clone(), thin };
+    let wall = drafted_tool(ss, &outline, start_plane, (0.0, len), sign, taper, corner, roles, notes)?;
+    // The inner side's caps lie outside the wall: they name nothing.
+    let roles = crate::lineage::ProfileRoles { sketch: Some(ss), region: Some(&inner), caps: [None, None], cap_synonyms: Default::default(), thin };
+    let past = CLOSED_WALL_PAST * len.max(1.0);
+    let cut = drafted_tool(ss, &inner, start_plane, (-past, len + past), sign, taper, corner, roles, notes)?;
+    let made = kernel::boolean(&wall.body, &cut.body, BoolOp::Cut)?.ok_or_else(|| DocError::Invalid("the taper closes the thin wall".into()))?;
+    Ok(Traced::step(made, &[&wall, &cut]))
+}
+
+/// How far past each end the inner side of a tapered closed thin wall is built before it is cut
+/// out ([`drafted_closed_wall`]), as a share of the extrude's length (of 1 mm for a shorter one).
+const CLOSED_WALL_PAST: f64 = 1e-3;
+
 /// The corner rule a taper takes for profile `r` of `ss` when the user chose none: preserve
 /// curvature, unless a corner of the profile cannot keep it exactly (a curve that is neither a
 /// line nor an arc), then the tangent rule, with a note in `notes` saying where and why.
@@ -17497,14 +17545,17 @@ fn thin_curves(ss: &SolvedSketch, thin: &crate::ThinWall) -> Result<Vec<Vec<cad_
         .collect()
 }
 
-/// The regions a thin extrude's wall covers in its sketch.
-pub(crate) fn thin_regions(vals: &BTreeMap<String, Value>, ss: &SolvedSketch, thin: &crate::ThinWall) -> Result<Vec<Region2>> {
+/// The regions a thin extrude's wall covers in its sketch, each with whether it is the wall of
+/// one closed chain of curves that no other curve meets
+/// (`solidcraft_sketch::thin_wall_regions_closed`): its outline is the chain's outer side and its
+/// one hole the chain's inner side.
+fn thin_regions_closed(vals: &BTreeMap<String, Value>, ss: &SolvedSketch, thin: &crate::ThinWall) -> Result<Vec<(Region2, bool)>> {
     if thin.curves.is_empty() || thin.curves.len() > 1000 {
         return Err(DocError::Invalid("a thin extrude needs 1…1000 sketch curves".into()));
     }
     let (inside, outside) = thin_distances(vals, thin)?;
     let curves = thin_curves(ss, thin)?;
-    solidcraft_sketch::thin_wall_regions(&curves, inside, outside).map_err(|e| DocError::Invalid(format!("thin wall: {e}")))
+    solidcraft_sketch::thin_wall_regions_closed(&curves, inside, outside).map_err(|e| DocError::Invalid(format!("thin wall: {e}")))
 }
 
 /// The body one side of an extrude To Object from `sketch`, authored in `component`, runs to:
@@ -17790,8 +17841,15 @@ fn feature_tools_with_constructor(
         FeatureKind::Form { .. } => Ok(vec![form_tool(doc, vals, f, st)?.tool]),
         FeatureKind::Extrude { sketch, profiles, extent, operation, targets, thin } => {
             let ss = constructor_profile_in_frame(doc, require_sketch(doc, st, sketch.0, "sketch")?, f)?;
+            // Which regions are a closed curve's thin wall (see `thin_regions_closed`); none
+            // without a thin wall.
+            let mut closed_walls: Vec<bool> = Vec::new();
             let regions = match thin {
-                Some(thin) => thin_regions(vals, &ss, thin)?,
+                Some(thin) => {
+                    let (regions, closed): (Vec<Region2>, Vec<bool>) = thin_regions_closed(vals, &ss, thin)?.into_iter().unzip();
+                    closed_walls = closed;
+                    regions
+                }
                 None if SLIVERS.with(|s| s.wanted.get()) => {
                     let picked = select_profiles(&ss, profiles)?;
                     let all: Vec<Region2> = ss.profiles.iter().map(|p| p.region.clone()).collect();
@@ -18424,7 +18482,27 @@ fn feature_tools_with_constructor(
                 let mut notes = Vec::new();
                 let mut tools: Vec<Traced> = regions
                     .iter()
-                    .map(|r| {
+                    .enumerate()
+                    .map(|(k, r)| {
+                        // A closed curve's thin wall keeps its thickness (#7016): both of its
+                        // sides lean the way the outer one does. Its outline alone is drafted,
+                        // and its inner side, drafted the same way as an outline of its own,
+                        // is cut out of that.
+                        if let (Some(true), [hole]) = (closed_walls.get(k), r.holes.as_slice()) {
+                            return drafted_closed_wall(
+                                &ss,
+                                r,
+                                hole,
+                                &start_plane,
+                                len,
+                                sign,
+                                taper,
+                                extent.corner,
+                                (&caps, &cap_synonyms),
+                                thin_roles.as_ref(),
+                                &mut notes,
+                            );
+                        }
                         let roles = crate::lineage::ProfileRoles {
                             sketch: Some(&ss),
                             region: Some(r),
