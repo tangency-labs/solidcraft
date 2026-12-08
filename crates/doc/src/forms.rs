@@ -1539,8 +1539,8 @@ mod tests {
     }
     #[test]
     fn moved_circular_surface_quilt_retains_the_resized_source_rim_at_saved_tolerance() {
-        use solidcraft_kernel::api::eval::CurveEval as _;
         use solidcraft_kernel::api::Vec3;
+        use solidcraft_kernel::api::eval::CurveEval as _;
         let mut doc = crate::Document::new("Moved circular Surface display");
         let source = doc
             .add_feature(
