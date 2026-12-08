@@ -27,7 +27,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use solidcraft_kernel::api::record::Vec2;
+use cad_values::Vec2;
 
 use crate::sketch2d::{MAX_DRAWING_BYTES, MAX_ENTITIES};
 use crate::{Geom2, IoError, Result};

@@ -75,7 +75,8 @@ Server lets only administrators run installers unless the `DisableMsi` policy al
 
 ### macOS
 
-Open the release `.dmg` and drag `SolidCraft.app` onto Applications.
+Open the release `.dmg` for your Mac (`aarch64` for Apple silicon, `x86_64` for Intel) and drag
+`SolidCraft.app` onto Applications.
 
 The release `.dmg` is signed with a Developer ID and notarized by Apple, and the app and the disk
 image carry the notarization ticket, so macOS opens SolidCraft normally, even offline.
@@ -406,7 +407,10 @@ for `appearance.assign`, the command the Appearance dialog runs — the picture 
 window would show with the same appearance assigned.
 
 `--tool NAME` is the common case in one option: that body solid in the tool colour, every
-other body see-through around it. `--section z=27` cuts the model at a plane so the inside
+other body see-through around it. NAME may also be a part inserted with `parts.insert` or
+`file.insert_step`, or one of its placements, named by the name that insert was given: the
+bodies inside it are the ones drawn, so a build-step picture can point at "motor screw 1"
+without knowing the body name inside it. `--section z=27` cuts the model at a plane so the inside
 shows, as `inspect.section` does: an axis and the world coordinate to cut at, `,flip` to keep
 the other side, `XY`, `XZ` or `YZ` for a plane through the origin, or the command's own JSON.
 

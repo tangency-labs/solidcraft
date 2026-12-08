@@ -1,5 +1,5 @@
+use cad_values::Vec3;
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::Session;
 
 use super::*;
@@ -421,4 +421,114 @@ fn the_freedom_line_follows_the_moving_part() {
     let r = Refs { shapes: [RefShape::Plane, RefShape::Plane], parts: [3, 7], params: None };
     assert_eq!(held_and_moving(&r, Some(Constraint::Mate)), (3, 7));
     assert_eq!(held_and_moving(&r, None), (3, 7));
+}
+
+/// Two pins added to `app`, each a 5 mm cylinder 10 mm high on its own part: one standing at
+/// (75, 20) on the plate, one above it at z 40. Their side faces fit only the round rules.
+fn add_pins(app: &mut SolveApp) {
+    let s = &mut app.session;
+    let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    for (name, z) in [("Lower pin", 10), ("Upper pin", 40)] {
+        run("component.activate", json!({"component": "root"}));
+        run("component.create", json!({ "name": name }));
+        run("solid.cylinder", json!({"radius": 5, "height": 10, "base": [75, 20, z]}));
+    }
+    run("component.activate", json!({"component": "root"}));
+}
+
+/// The Constrain dialog with the two pins' side faces picked.
+fn pins_picked(app: &mut SolveApp) {
+    app.start("assembly.constraint.create");
+    pick_again(app, [Vec3::new(80.0, 20.0, 15.0), Vec3::new(80.0, 20.0, 45.0)]);
+}
+
+/// Replace both references of the open dialog with the faces at `points`.
+fn pick_again(app: &mut SolveApp, points: [Vec3; 2]) {
+    let mut d = app.dialog.take().unwrap();
+    for (i, p) in points.into_iter().enumerate() {
+        d.active = i;
+        d.inputs[i].items.clear();
+        let pick = face(app, p);
+        d.pick(&app.session, pick);
+    }
+    app.dialog = Some(d);
+}
+
+/// A Distance applied with Apply, then the window closed. With Remember command dialog values on,
+/// the next Constrain on two faces offers Distance with its 15 mm, but not Flip, which belonged to
+/// the faces picked before (#27345). With the preference off, it offers Mate at 0 mm, as before.
+#[test]
+fn a_new_constrain_offers_the_last_rule_applied_when_remembering_values() {
+    for remember in [true, false] {
+        let mut h = crate::scenario::Harness::new();
+        *h.app = plate_and_block();
+        h.app.preferences.remember_dialog_values = remember;
+        picked(&mut h.app);
+        {
+            let f = form(&mut h.app);
+            f.rule = Some(Constraint::Distance);
+            f.offset = "15 mm".into();
+            f.flip = true;
+        }
+        h.frames(3);
+        h.step(&json!({"click": {"handle": "dialog:Apply"}})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.session.doc.assembly.joints.first().and_then(|j| j.constraint), Some(Constraint::Distance));
+        // The next rule in the same window: nothing is picked yet, so no rule is chosen.
+        assert_eq!(form(&mut h.app).rule, None, "remember {remember}");
+        h.step(&json!({"click": {"handle": "dialog:Cancel"}})).unwrap();
+        h.frames(2);
+        assert!(h.app.dialog.is_none());
+
+        picked(&mut h.app);
+        shown(&mut h.app);
+        let want = if remember { (Some(Constraint::Distance), "15 mm") } else { (Some(Constraint::Mate), "0 mm") };
+        let f = form(&mut h.app);
+        assert_eq!((f.rule, f.offset.as_str(), f.flip), (want.0, want.1, false), "remember {remember}");
+        let c = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let rule = want.0.map(Constraint::name);
+        assert_eq!((c[0].1["type"].as_str(), c[0].1["offset"].as_str(), c[0].1.get("flip")), (rule, Some(want.1), None), "{}", c[0].1);
+    }
+}
+
+/// A Distance applied with OK is remembered too, but two pins do not fit it: the next Constrain
+/// on them offers the round rule it always offers first, Concentric, with no distance (#27345).
+/// Concentric was only the likeliest rule, so when two faces replace the picks in the same window,
+/// it offers Distance again. A rule chosen in the Type row stays when the picks change.
+#[test]
+fn a_remembered_rule_that_does_not_fit_the_picks_leaves_the_usual_rule() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = plate_and_block();
+    add_pins(&mut h.app);
+    h.app.preferences.remember_dialog_values = true;
+    picked(&mut h.app);
+    {
+        let f = form(&mut h.app);
+        f.rule = Some(Constraint::Distance);
+        f.offset = "15 mm".into();
+    }
+    h.frames(3);
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.frames(2);
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.session.doc.assembly.joints.first().and_then(|j| j.constraint), Some(Constraint::Distance));
+
+    pins_picked(&mut h.app);
+    shown(&mut h.app);
+    let f = form(&mut h.app);
+    assert_eq!((f.rule, f.offset.as_str()), (Some(Constraint::Concentric), "0 mm"));
+    let c = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(c[0].1["type"].as_str(), Some("concentric"), "{}", c[0].1);
+
+    let faces = [Vec3::new(5.0, 5.0, 10.0), Vec3::new(31.0, 41.0, 50.0)];
+    pick_again(&mut h.app, faces);
+    shown(&mut h.app);
+    let f = form(&mut h.app);
+    assert_eq!((f.rule, f.offset.as_str()), (Some(Constraint::Distance), "15 mm"));
+    // Flush chosen in the Type row, then other faces picked: Flush stays.
+    form(&mut h.app).rule = Some(Constraint::Flush);
+    shown(&mut h.app);
+    pick_again(&mut h.app, [Vec3::new(95.0, 95.0, 10.0), Vec3::new(49.0, 59.0, 50.0)]);
+    shown(&mut h.app);
+    assert_eq!(form(&mut h.app).rule, Some(Constraint::Flush));
 }
