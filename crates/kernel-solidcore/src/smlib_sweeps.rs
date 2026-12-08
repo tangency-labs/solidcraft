@@ -141,7 +141,7 @@ mod imp {
     use crate::record;
 
     fn failed(what: &str, e: impl crate::Cause) -> KernelError {
-        KernelError::smlib(format!("SMLib {what}"), e)
+        crate::smlib_error(format!("SMLib {what}"), e)
     }
 
     fn corner(c: crate::DraftCorner) -> DraftCorner {

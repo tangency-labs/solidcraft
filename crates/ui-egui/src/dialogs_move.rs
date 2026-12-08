@@ -1239,13 +1239,13 @@ fn length(app: &SolveApp, v: f64) -> String {
 }
 
 fn len(app: &SolveApp, s: &str) -> Result<f64, String> {
-    crate::length_input::eval(&app.session.doc, s, ValueKind::Length)
+    crate::length_input::eval_or_zero(&app.session.doc, s, ValueKind::Length)
         .map_err(|e| e.to_string())
         .and_then(|v| if v.is_finite() { Ok(v) } else { Err("not a number".into()) })
 }
 
 fn ang(app: &SolveApp, s: &str) -> Result<f64, String> {
-    crate::length_input::eval(&app.session.doc, s, ValueKind::Angle)
+    crate::length_input::eval_or_zero(&app.session.doc, s, ValueKind::Angle)
         .map_err(|e| e.to_string())
         .and_then(|v| if v.is_finite() { Ok(v) } else { Err("not a number".into()) })
 }
@@ -1441,15 +1441,17 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
     // parameter conversion which unit these distances use.
     let point_delta = |t: Vec3| json!(<[f64; 3]>::from(t).map(|distance| format!("{distance} mm")));
     let mut p = targets_json(app, d);
+    let axis_len = |s: &str| crate::length_input::or_zero(&app.session.doc, s, ValueKind::Length);
+    let axis_ang = |s: &str| crate::length_input::or_zero(&app.session.doc, s, ValueKind::Angle);
     match *mode {
-        TRANSLATE => p["translate"] = json!([x, y, z]),
+        TRANSLATE => p["translate"] = json!([axis_len(x), axis_len(y), axis_len(z)]),
         FREE => {
             let a = [ang(app, rx)?, ang(app, ry)?, ang(app, rz)?];
             let turned: Vec<usize> = (0..3).filter(|i| a[*i].abs() > 1e-12).collect();
             let zero_param: Vec<usize> =
                 (0..3).filter(|i| a[*i].abs() <= 1e-12 && !solidcraft_engine::doc::expr::references([rx, ry, rz][*i]).is_empty()).collect();
             if turned.is_empty() && zero_param.is_empty() {
-                p["translate"] = json!([x, y, z]);
+                p["translate"] = json!([axis_len(x), axis_len(y), axis_len(z)]);
                 // A rotation kept from an edited move about another axis.
                 for k in ["axis", "angle", "origin"] {
                     if let Some(v) = d.extra.get(k) {
@@ -1467,7 +1469,7 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
                 let r = gizmo::turn_of(a, order(d));
                 let (axis, th) = gizmo::axis_angle(&r);
                 p["origin"] = if items(d, 1).is_empty() { d.extra.get("origin").cloned().unwrap_or_else(|| num(piv)) } else { num(piv) };
-                p["translate"] = json!([x, y, z]);
+                p["translate"] = json!([axis_len(x), axis_len(y), axis_len(z)]);
                 let single = match turned.as_slice() {
                     [i] => Some(*i),
                     [] => zero_param.first().copied(),
@@ -1477,7 +1479,7 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
                     // A single turn keeps its angle expression and pivot independently.
                     Some(i) => {
                         p["axis"] = json!([[1, 0, 0], [0, 1, 0], [0, 0, 1]][i]);
-                        p["angle"] = json!([rx, ry, rz][i]);
+                        p["angle"] = json!(axis_ang([rx, ry, rz][i]));
                     }
                     None => {
                         p["axis"] = json!([axis.x, axis.y, axis.z]);
@@ -1503,7 +1505,7 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
                 p["axis"] = json!([a.x, a.y, a.z]);
             }
             ang(app, angle)?;
-            p["angle"] = json!(angle);
+            p["angle"] = json!(axis_ang(angle));
             // A body's edge or round face is kept as a reference, so the turn follows it when an
             // earlier step moves the body (#17974).
             if let Some(about) = items(d, 1).first().and_then(turn_about) {
