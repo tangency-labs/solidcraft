@@ -675,10 +675,10 @@ impl Rib<'_, '_> {
     /// Krawczyk's test runs on `z = y − c(t)`, `c` the quadratic through the three Newton
     /// roots: `F(t, c(t))` is enclosed by its mean-value form about the middle, which
     /// shrinks with the piece's width squared where a fixed centre's shrinks with it once.
-    /// Where that is not proved, the line through `mid` with the quadratic's slope
-    /// ([`Self::path_about`]). `None` also where an end's box ([`End::root`]) is not inside
-    /// the path there: its errors are then not proved to be the path's.
+    /// `None` also where an end's box ([`End::root`]) is not inside the path there: its
+    /// errors are then not proved to be the path's.
     fn path_over(&self, a: &End, b: &End, mid: [f64; 3]) -> Result<Option<Path>> {
+        let tm = 0.5 * (a.t + b.t);
         let h = 0.5 * (b.t - a.t);
         // c(t) = mid + beta (t − t_m) + gamma (t − t_m)², per unknown
         let quad = |ya: f64, ym: f64, yb: f64| {
@@ -696,30 +696,6 @@ impl Rib<'_, '_> {
         {
             return Ok(None);
         }
-        if let Some(path) = self.path_about(a, b, mid, coef)? {
-            return Ok(Some(path));
-        }
-        // Near a tangent end the roots are ill-conditioned along the Jacobian's least
-        // singular direction, and the quadratic's curvature, their second difference over
-        // h², carries that rounding into c′ magnified by 1/h²: S_alpha c′ and E_u c′ cancel
-        // there but their enclosures add, so F(t, c(t)) keeps a width that no halving
-        // shrinks (#28037: 1e-9 to 6e-9 mm on pieces 1.5e-5 to 5e-7 wide, against C's u row
-        // of 1.4e5, while F at the middle is 1e-12). Any
-        // centre proves the root, so the line through `mid` with the quadratic's slope,
-        // whose slope is a number, is tried where the quadratic is not proved.
-        self.path_about(a, b, mid, coef.map(|(m, be, _)| (m, be, 0.0)))
-    }
-
-    /// [`Self::path_over`] about the centre `c(t) = m + beta (t − t_m) + gamma (t − t_m)²`
-    /// with the coefficients `coef`, per unknown.
-    fn path_about(
-        &self,
-        a: &End,
-        b: &End,
-        mid: [f64; 3],
-        coef: [(f64, f64, f64); 3],
-    ) -> Result<Option<Path>> {
-        let tm = 0.5 * (a.t + b.t);
         let t = Ivl::new(a.t, b.t);
         let d = t - Ivl::from(tm);
         let two = Ivl::from(2.0);
