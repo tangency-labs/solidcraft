@@ -948,7 +948,7 @@ mod tests {
                 // Rested past the active time, the ball is no longer the 3D mouse read.
                 client.tick_at(&mut app, &ctx, now + ACTIVE_FOR);
                 assert_eq!(app.space_mouse.device, None);
-                assert!(!client.reads_3d_mouse());
+                assert_eq!(client.shared.lock().unwrap().reading(now + ACTIVE_FOR), None);
             }
         }
     }
