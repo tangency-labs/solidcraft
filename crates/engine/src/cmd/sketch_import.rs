@@ -1187,7 +1187,8 @@ fn export_svg(s: &mut Session, p: &Value) -> Result<Value> {
             CurveKind::Line { a, b } => SvgShape::Line(pt(*a), pt(*b)),
             CurveKind::Circle { c, r } => SvgShape::Circle(pt(*c), *r),
             CurveKind::Arc { c, a, b } => SvgShape::Arc { c: pt(*c), a: pt(*a), b: pt(*b) },
-            _ => SvgShape::Polyline(sk.polyline(i)),
+            // Ellipses, conics and splines go as their exact pieces (cubics, conic arcs), not sampled.
+            _ => SvgShape::Curve(sk.exact_pieces(i)),
         });
     }
     let elements = shapes.len();
@@ -2803,6 +2804,24 @@ EOF
         assert!(s.execute("sketch.export_svg", &json!({"units": "furlong"})).is_err());
         assert!(s.execute("sketch.export_svg", &json!({"units": 5})).is_err());
         assert!(s.execute("sketch.export_svg", &json!({"path": 5})).is_err());
+    }
+
+    /// A spline goes as SVG cubics, one per span: the exact curve, not hundreds of sampled lines.
+    #[test]
+    fn export_svg_writes_a_spline_as_cubics() {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        s.execute("sketch.spline.fit_point", &json!({"points": [[0, 0], [20, 8], [40, 0], [60, 10]]})).unwrap();
+        let out = s.execute("sketch.export_svg", &json!({})).unwrap();
+        let svg = out["svg"].as_str().unwrap();
+        assert_eq!(out["elements"], 1, "{out}");
+        let path = svg.lines().find(|l| l.starts_with("<path")).unwrap();
+        assert!(!path.contains('L'), "the spline was sampled into lines: {path}");
+        assert_eq!(path.matches('C').count(), 3, "one cubic per fit span: {path}");
+        // It reads back as a curve through the same ends.
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let r = s.execute("sketch.insert_svg", &json!({"text": svg})).unwrap();
+        assert!(r["curves"].as_u64().is_some_and(|n| n >= 1), "{r}");
     }
 
     #[test]
