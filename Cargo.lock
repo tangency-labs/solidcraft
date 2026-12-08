@@ -770,6 +770,9 @@ dependencies = [
 [[package]]
 name = "cad-nurbs"
 version = "0.1.0"
+dependencies = [
+ "solidcore-numerics",
+]
 
 [[package]]
 name = "cad-refusals"
@@ -6137,6 +6140,7 @@ version = "1.0.1"
 dependencies = [
  "solidcore-blend",
  "solidcore-kernel",
+ "solidcore-numerics",
  "solidcore-offset",
  "solidcore-sweep",
 ]
@@ -6184,6 +6188,10 @@ dependencies = [
  "spade",
  "thiserror 2.0.21",
 ]
+
+[[package]]
+name = "solidcore-numerics"
+version = "0.1.0"
 
 [[package]]
 name = "solidcore-offset"

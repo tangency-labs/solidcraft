@@ -80,8 +80,9 @@ Allowed edges between workspace crates (`layers.toml`, checked by `cargo xtask l
 ```
 cad-values         -> (none: serde only)
 cad-mesh           -> cad-values (serde, no geometry crate)
-cad-geom           -> cad-values, cad-nurbs (next_up/next_down only)
-cad-nurbs          -> (none)
+cad-geom           -> cad-values, cad-nurbs (next_up/next_down, re-exported from solidcore-numerics)
+solidcore-numerics -> (none)
+cad-nurbs          -> solidcore-numerics (next_up/next_down only)
 cad-refusals       -> (none; thiserror only)
 solidcore-failure  -> (none)
 solidcore-record   -> cad-values (no geometry crate)
@@ -104,7 +105,8 @@ feature crates     -> cad-values only; a kernel through the application's kernel
 - **`cad-values` belongs to no kernel.** It lives in this tree so the mirror builds on its own, but it depends on nothing here, and an application may name it without naming solidcore: an app that reaches its kernel through an interface takes its points, planes and profiles from it.
 - **`cad-mesh` belongs to no kernel either.** It depends only on `cad-values` (and serde), and tess re-exports its `Mesh`, so the mesh tess builds and the mesh an app draws are one type: an app that reaches its kernel through an interface takes the mesh shape from it, with no copy. The same holds for the display plan: an app reads tess's `TessPlan` through `cad_mesh::DisplayPlan`, its surfaces borrowed, with no copy.
 - **`cad-geom` belongs to no kernel, and computes.** It holds the placement maths an application needs even with no kernel behind its interface (a stub build still places and measures things), on plain arrays and on `cad-values`' points and planes; its one other dependency is `cad-nurbs`, for the single copy of `next_up`/`next_down` its certified interval rounds outward with. Each function keeps the arithmetic of the kernel code it came from, so results are bit-identical; the kernel's `Transform` and `Vec3` call it for the same operations, so there is one implementation, and a test in `solidcore-kernel` pins the two together. It is a shared-maths exception to the rule above that kernel and application maths are two libraries.
-- **`cad-nurbs` belongs to no kernel, and computes.** It holds spline maths on plain numbers (the B-spline basis and its span search, a local basis's knot splits and Bernstein coefficients, the rational rim gap bound), with no dependency at all. The kernel's plan evaluator calls it and re-exports it, so the kernel and an application that evaluates its own splines run one implementation. It is the only neutral crate without the no-geometry ban: shared maths is its job.
+- **`solidcore-numerics` is the bottom of the kernel's crates.** It holds plain-number maths with no dependency at all, today the one-ulp steps (`next_up`, `next_down`) every certified bound rounds outward with. It is the first crate cut from the kernel's planned layers (`layers.toml` `[planned]`); the modules `layers.toml` assigns to it move into it as their references to higher layers go. The facade re-exports it as `solidcore::numerics`, and an application may depend on it directly.
+- **`cad-nurbs` belongs to no kernel, and computes.** It holds spline maths on plain numbers (the B-spline basis and its span search, a local basis's knot splits and Bernstein coefficients, the rational rim gap bound); its one dependency is `solidcore-numerics`, for the one-ulp steps it rounds that bound outward with. The kernel's plan evaluator calls it and re-exports it, so the kernel and an application that evaluates its own splines run one implementation. It is the only neutral crate without the no-geometry ban: shared maths is its job.
 - **`cad-refusals` belongs to no kernel either.** It holds the typed refusals an application reads by their variants (a datum construction's, a dome's) with their words, and depends on nothing in this tree; ops and the kernel re-export them, and map the kernel's own failures onto them, so a refusal is defined once and an application's kernel interface names it without naming solidcore.
 - **Apps never depend on `solidcore` directly.** A modelling call goes through `solidcore-ops`. A number an app needs (a distance, an area, a nearest face) is an ops call.
 - **The kernel depends on no other layer.** Record ↔ kernel conversion is `solidcore-convert`'s job, so the kernel never sees the record.
