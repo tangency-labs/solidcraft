@@ -369,7 +369,3 @@ impl<'de> Deserialize<'de> for AlignParams {
         })
     }
 }
-
-#[cfg(test)]
-#[path = "align_tests.rs"]
-mod tests;

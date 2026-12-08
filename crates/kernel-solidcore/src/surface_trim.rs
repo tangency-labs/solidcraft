@@ -3,9 +3,9 @@
 //! of a point or the regions points pick; and Mutual Trim: two surfaces cut by each other, each
 //! keeping its picked side, extended to meet first when one stops short of the other.
 
+use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_record::{Plane, Seg2, Vec3};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_services::brep::eval::CurveEval;
 
 use crate::body::Body;
 use crate::splitface::{SplitTool, ToolSide};
@@ -55,7 +55,7 @@ pub fn trim_sheet_keep(body: &Body, sheet: &Body, keep: TrimKeep) -> Result<Body
         let (target, order) = crate::splitface::tagged("trim sheet", body)?;
         let tool = crate::native::smlib_body(sheet)?;
         let points: Vec<[f64; 3]> = keep.points().iter().map(|p| [p.x, p.y, p.z]).collect();
-        let result = target.trim_sheet(&tool, &points).map_err(|e| KernelError::smlib("trim sheet", e))?;
+        let result = target.trim_sheet(&tool, &points).map_err(|e| crate::smlib_error("trim sheet", e))?;
         let (mut out, history) = crate::splitface::brought_back("trim sheet", body, &order, &result)?;
         out.regularization_protected = true;
         Ok(out.with_checked_history(Some(history), &crate::record::counts(&[body])))
@@ -87,7 +87,7 @@ pub fn split_sheet_where_it_cuts(body: &Body, sheet: &Body) -> Result<Option<Vec
         let parts = match target.split_sheet(&tool) {
             Ok(parts) => parts,
             Err(solidcraft_smlib::Error::Refused(solidcore_ops::Error::CurveDoesNotCut)) => return Ok(None),
-            Err(e) => return Err(KernelError::smlib("split sheet", e)),
+            Err(e) => return Err(crate::smlib_error("split sheet", e)),
         };
         let counts = crate::record::counts(&[body]);
         parts
@@ -275,7 +275,7 @@ fn dropped_refusal(e: solidcraft_smlib::Error) -> KernelError {
                 .into(),
         ),
         solidcraft_smlib::Error::Refused(Ops::Unsupported(why)) => KernelError::Invalid(why.to_string()),
-        e => KernelError::smlib("SMLib trim", e),
+        e => crate::smlib_error("SMLib trim", e),
     }
 }
 
@@ -383,7 +383,7 @@ fn nearest_boundary_edge(x: &Body, side: &ToolSide) -> Result<Vec3> {
     let record = crate::native::brep_record(x)?;
     let mut best: Option<(f64, Vec3)> = None;
     for e in record.edges.iter().filter(|e| e.uses.len() == 1) {
-        let curve = CurveEval::new(e.parameters()).map_err(|err| KernelError::Failed(format!("trim: an edge's curve: {err}")))?;
+        let curve = ExactCurve::read(e.parameters()).map_err(|err| KernelError::Failed(format!("trim: an edge's curve: {err}")))?;
         let Some(mid) = curve.point(0.5 * (e.interval[0] + e.interval[1])) else { continue };
         let d = side.at(mid).abs();
         if d.is_finite() && best.is_none_or(|(b, _)| d < b) {
