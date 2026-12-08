@@ -32,6 +32,10 @@ pub(crate) struct Options {
     /// gate's extra runs on main's build must end within the job's time (`kernel_perf`). A run
     /// stopped by it is a `hang`, which the gate does not grade. `None`: the timeouts as given.
     limit: Option<Duration>,
+    /// When the gate's extra runs must have ended (the job's time, `kernel_perf`): a case is not
+    /// started with less than [`MIN_START`] left (it is a `hang` that says so), and one started
+    /// is stopped at it, whichever wave of a parallel run it is in. `None`: no deadline.
+    deadline: Option<Instant>,
     pub(crate) jobs: usize,
     /// The run's output folder: `results.json` and the kernel's dumps (`dumps/`).
     pub(crate) out: PathBuf,
@@ -80,6 +84,16 @@ impl Options {
     /// The same run with each case stopped after at most `limit` (see `limit`).
     pub(crate) fn with_limit(&self, limit: Duration) -> Options {
         Options { limit: Some(limit), ..self.clone() }
+    }
+
+    /// The same run with no case started or running past `deadline` (see `deadline`).
+    pub(crate) fn with_deadline(&self, deadline: Instant) -> Options {
+        Options { deadline: Some(deadline), ..self.clone() }
+    }
+
+    /// The run's deadline, if it has one (see `deadline`).
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.deadline
     }
 
     /// The same run, `jobs` cases at a time.
@@ -149,6 +163,7 @@ pub(crate) fn options(rest: &[&str], out: &str) -> Result<Options, String> {
         area: arg("--area"),
         timeout: Duration::from_secs(secs),
         limit: None,
+        deadline: None,
         jobs,
         out,
         known_failing,
@@ -263,8 +278,18 @@ fn wait_draining(mut child: std::process::Child, timeout: Duration) -> Result<Op
     Ok(Some(std::process::Output { status, stdout: join(stdout)?, stderr: join(stderr)? }))
 }
 
+/// The shortest time a case is started with under a deadline (`Options::deadline`): one that
+/// cannot finish in it is left out, as a `hang` that says why, rather than started and stopped.
+pub(crate) const MIN_START: Duration = Duration::from_secs(5);
+
 fn run_case(o: &Options, case: &Path) -> Value {
     let rel = case.strip_prefix(root()).unwrap_or(case).to_path_buf();
+    let left = o.deadline.map(|d| d.saturating_duration_since(Instant::now()));
+    if left.is_some_and(|l| l < MIN_START) {
+        let area = case.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let id = case.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        return json!({"case": id, "area": area, "status": "hang", "error": "not started: the job's time for this run had run out"});
+    }
     let mut cmd = match &o.cli {
         Some(bin) => Command::new(bin),
         None => {
@@ -314,6 +339,7 @@ fn run_case(o: &Options, case: &Path) -> Value {
     // A case may need longer than the run's timeout (`timeout_s`, at most 30 min).
     let timeout = read(&case.join("expected.json"))["timeout_s"].as_u64().map_or(o.timeout, |s| Duration::from_secs(s.min(1800)).max(o.timeout));
     let timeout = o.limit.map_or(timeout, |l| timeout.min(l));
+    let timeout = left.map_or(timeout, |l| timeout.min(l));
     let start = Instant::now();
     let out = match wait_draining(child, timeout) {
         Ok(Some(out)) => out,
