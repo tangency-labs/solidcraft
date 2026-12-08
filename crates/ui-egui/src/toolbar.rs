@@ -3699,9 +3699,13 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             continue;
         }
         // Enter places the Dimension tool's dimension where its preview is, as a click there does
-        // (#22661). A focused button keeps its own Enter: no shortcut runs while a widget has the
-        // keyboard (above). Otherwise Enter goes on to the keymap.
-        if drawing && k == Key::Enter && mods.is_none() && crate::drawing_workspace::dimension::place_preview(app) {
+        // (#22661), and is the Center Line tool's OK (#19942). A focused button keeps its own Enter:
+        // no shortcut runs while a widget has the keyboard (above). Otherwise Enter goes on to the keymap.
+        if drawing
+            && k == Key::Enter
+            && mods.is_none()
+            && (crate::drawing_workspace::dimension::place_preview(app) || crate::drawing_workspace::centre_line::apply_by_enter(app))
+        {
             continue;
         }
         // Delete and Backspace delete the selection through the model's own path.

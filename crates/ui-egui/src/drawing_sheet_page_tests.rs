@@ -563,7 +563,7 @@ fn right_click_opens_the_shared_menu_on_what_is_under_the_pointer() {
     assert_eq!(picked(&h), [dimension], "the right-click selects the dimension under it");
     let rows = labels(&h);
     assert_eq!(&rows[..2], ["Edit Text", "Delete"], "{rows:?}");
-    for row in ["Base View", "Dimension", "Center Mark", "Note", "Undo", "Redo"] {
+    for row in ["Base View", "Dimension", "Center Mark", "Center Line", "Note", "Undo", "Redo"] {
         assert!(rows.iter().any(|label| label == row), "{row} is offered: {rows:?}");
     }
     let undo = h.app.session.undo.len();
@@ -611,6 +611,14 @@ fn right_click_opens_the_shared_menu_on_what_is_under_the_pointer() {
     h.step(&json!({"click": screen(300.0, 60.0), "button": "right"})).unwrap();
     h.frames(3);
     assert!(!crate::drawing_workspace::placing_centre_mark(&h.app));
+    h.step(&json!({"click": screen(300.0, 60.0), "button": "right"})).unwrap();
+    h.frames(3);
+    crate::context_menu::pick(&mut h.app, "Center Line").unwrap();
+    h.frames(3);
+    assert!(crate::drawing_workspace::placing_centre_line(&h.app), "the menu's Center Line starts the tool");
+    h.step(&json!({"click": screen(300.0, 60.0), "button": "right"})).unwrap();
+    h.frames(3);
+    assert!(!crate::drawing_workspace::placing_centre_line(&h.app));
 
     // `ui.menu` at a point opens the same menu on what is there.
     h.call("ui.menu", json!({"x": screen(140.0, 180.0)[0], "y": screen(140.0, 180.0)[1]}));
@@ -1583,6 +1591,31 @@ fn centre_line_tool_makes_a_pitch_circle_from_four_picked_holes() {
     assert!(crate::drawing_workspace::placing_centre_line(&h.app), "still in hand");
     h.app.run("edit.undo", json!({})).unwrap();
     assert_eq!(centre_records(&h), (0, 0, 0), "one undo step takes it all back");
+}
+
+/// Enter with the sheet taking keys is the Center Line tool's OK (#19942's hands-on check): with one
+/// hole picked it does nothing; with four it adds the pitch circle in one undo step, and the tool
+/// starts again, still in hand.
+#[test]
+fn centre_line_tool_enter_on_the_sheet_is_ok() {
+    use crate::drawing_workspace::centre_line::picked;
+    let (mut h, _) = bolt_circle_plate();
+    click_paper(&mut h, RIMS[0].0, RIMS[0].1);
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(2);
+    assert_eq!((centre_records(&h), picked(&h.app)), ((0, 0, 0), 1), "one hole: Enter adds nothing and keeps the pick");
+    for (x, y) in &RIMS[1..] {
+        h.frames(30);
+        click_paper(&mut h, *x, *y);
+    }
+    assert_eq!(picked(&h.app), 4);
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(2);
+    assert_eq!(centre_records(&h), (0, 0, 1), "Enter adds the pitch circle, as OK does");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
+    assert_eq!(picked(&h.app), 0, "the tool starts again");
+    assert!(crate::drawing_workspace::placing_centre_line(&h.app), "still in hand");
 }
 
 /// Two holes make a centre mark on each and one centre line between their centres, in one undo

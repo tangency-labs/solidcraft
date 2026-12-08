@@ -147,6 +147,21 @@ pub(crate) fn apply(app: &mut SolveApp) {
     }
 }
 
+/// Enter with the sheet, not a field, taking keys: OK, when OK is on (two or more holes picked, as
+/// of this revision). Whether the tool took the key; otherwise Enter is left to the rest of the app,
+/// as the Dimension tool's Enter is ([`super::dimension::place_preview`]).
+pub(crate) fn apply_by_enter(app: &mut SolveApp) -> bool {
+    if !super::placing_centre_line(app) {
+        return false;
+    }
+    drop_stale(app);
+    let ready = app.drawing_workspace.centre_line.as_ref().and_then(|draft| draft.picks.as_ref()).is_some_and(|picks| picks.holes.len() >= 2);
+    if ready {
+        apply(app);
+    }
+    ready
+}
+
 /// The overshoot field's length on paper in millimetres: a number, a parameter or a formula.
 fn overshoot_mm(doc: &Document, text: &str) -> Result<f64, String> {
     let label = tr(OVERSHOOT);

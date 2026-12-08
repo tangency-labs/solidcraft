@@ -1205,6 +1205,7 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
             ("drawing.view.base.planned", "Base View"),
             ("drawing.dimension", "Dimension"),
             ("drawing.centre_mark", "Center Mark"),
+            ("drawing.centre_line", "Center Line"),
             ("drawing.note", "Note"),
         ] {
             v.push(tool(app, id, label, true));
