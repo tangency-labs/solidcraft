@@ -1822,3 +1822,14 @@ pub fn boundary_surface(_u: &[BoundaryCurve], _v: &[BoundaryCurve]) -> Result<Bo
 pub fn running_on(_b: &Body) -> solidcraft_kernel_api::op_values::RunningOn {
     unanswered("running_on", solidcraft_kernel_api::op_values::RunningOn::default())
 }
+
+/// `body` repaired as `opts` asks, with what was done.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn repair(
+    _body: &Body,
+    _opts: &solidcraft_kernel_api::op_values::RepairOptions,
+) -> Result<(Body, solidcraft_kernel_api::op_values::RepairReport)> {
+    refused("repair")
+}
