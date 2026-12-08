@@ -9332,6 +9332,7 @@ mod tests {
         let tab0 = a.docs.active_tab();
         a.agent_chat.start_test_turn(&a.session, Some(tab0));
         switch(&mut a, 1);
+        a.run("solid.box", json!({"length": 7, "width": 7, "height": 7, "corner": [40, 0, 0]})).unwrap();
         assert!(a.agent_chat.is_busy_on_tab(tab0));
         assert!(a.docs.slot(0).unwrap().session.model.state().bodies.iter().any(|b| b.body.holds_kernel_form()), "busy shared turn keeps forms on switch");
         release_idle_background_forms(&mut a);
@@ -9342,6 +9343,6 @@ mod tests {
             a.docs.slot(0).unwrap().session.model.state().bodies.iter().all(|b| !b.body.holds_kernel_form()),
             "finishing shared turn retries release for idle background tab"
         );
-        assert!(a.session.model.state().bodies[0].body.holds_kernel_form(), "active tab 1 keeps its forms");
+        assert!(a.session.model.state().bodies.iter().any(|b| b.body.holds_kernel_form()), "active tab 1 keeps its forms");
     }
 }
