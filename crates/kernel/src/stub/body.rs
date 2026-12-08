@@ -993,6 +993,45 @@ impl Body {
         refused("seam extremes")
     }
 
+    /// The same body: the stub keeps no shell certificates.
+    ///
+    /// # Errors
+    /// None in the stub build.
+    pub fn with_shell_certificate(self, _producer: u64) -> Result<Self> {
+        Ok(self)
+    }
+
+    /// The number of open boundary edges.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no topology of its own.
+    pub fn open_edge_count(&self) -> Result<usize> {
+        refused("open boundary edges")
+    }
+
+    /// The display this body shows placed by a matrix, when it is a placed copy of another body:
+    /// none in the stub build, which places no display.
+    #[must_use]
+    pub fn display_share(&self) -> Option<(DisplayShare, [[f64; 4]; 4])> {
+        None
+    }
+
+    /// Edge `edge` projected onto `plane`, reading a big net only within `nets`.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no edge's curve.
+    pub fn projected_edge_within(
+        &self,
+        _plane: &Plane,
+        _edge: usize,
+        _limit: usize,
+        _max_coord: f64,
+        _nets: &mut usize,
+    ) -> std::result::Result<Option<Vec<solidcraft_kernel_api::record::projection::Projection>>, solidcraft_kernel_api::projection::ProjectionRefused>
+    {
+        Err(solidcraft_kernel_api::projection::ProjectionRefused(format!("projecting an edge: {NO_KERNEL}")))
+    }
+
     /// The mesh of `plan`, a plan [`Body::mesh_plan_shared`] made of this body.
     ///
     /// # Errors
@@ -1067,6 +1106,10 @@ impl Body {
         refused("a mesh body")
     }
 }
+
+/// A placed body's shared display: none exists in the stub build, which places no display.
+#[derive(Clone, Debug)]
+pub struct DisplayShare(super::Never);
 
 /// `plan` moved by the rotation and translation `m`. The stub build makes no plan
 /// ([`Body::mesh_plan_shared`] refuses), so none reaches this; it gives `plan` back unmoved.
