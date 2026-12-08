@@ -51,7 +51,7 @@ impl Standard {
 ///
 /// A raw `drawing.scene` reply deserializes directly into this type; optional fields carry
 /// companion metadata from `drawing.view.inspect`, `drawing.inspect`, and dimension kinds.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct SheetBundle {
     #[serde(default)]
     pub sheet: Option<String>,
@@ -79,6 +79,10 @@ pub struct SheetBundle {
     /// Optional sheet/view scale text (e.g. `"1:2"`), checked against ISO 5455 preferred scales.
     #[serde(default)]
     pub scale: Option<String>,
+    #[serde(default)]
+    pub(super) sufficiency: Option<super::sufficiency::Input>,
+    #[serde(default)]
+    pub(super) remeasure: Option<super::remeasure::RemeasureBundle>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -248,6 +252,18 @@ pub struct SceneObject {
 pub struct SceneDimension {
     #[serde(default)]
     pub dimension: String,
+    #[serde(default)]
+    pub view: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub drawn: bool,
+}
+
+impl SceneDimension {
+    pub(super) fn usable(&self) -> bool {
+        self.drawn && self.status == "ok"
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize)]

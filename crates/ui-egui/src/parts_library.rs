@@ -12,8 +12,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use cad_values::Vec3;
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::geom::prelude::*;
 
 use crate::SolveApp;
@@ -444,7 +444,7 @@ fn drop_point(app: &SolveApp, proj: &crate::viewport::Proj, pos: egui::Pos2) -> 
     }
     let (o, d) = proj.ray(pos);
     let up = if app.cam.up == solidcraft_viewport::UpAxis::Y { Vec3::Y } else { Vec3::Z };
-    solidcore_record::Plane::from_normal(Vec3::ZERO, up)
+    cad_values::Plane::from_normal(Vec3::ZERO, up)
         .and_then(|ground| ground.intersect_ray(o, d))
         .filter(|p| proj.to_screen(*p).is_some())
         .unwrap_or(Vec3::ZERO)

@@ -366,9 +366,12 @@ pub fn classify_exact_blend(
         return Ok(blend);
     };
     let section = fsg.fillet_surface_generator_type();
-    if section != FilletSurfaceGeneratorType::Circular
-        && section != FilletSurfaceGeneratorType::Linear
-    {
+    if !matches!(
+        section,
+        FilletSurfaceGeneratorType::Circular
+            | FilletSurfaceGeneratorType::Linear
+            | FilletSurfaceGeneratorType::Conic
+    ) {
         return Ok(blend);
     }
 
@@ -812,7 +815,8 @@ pub fn ball_zone_state(
         }
     }
     if focal.is_none()
-        && touches_at_one_point(&other)
+        && (touches_at_one_point(&other)
+            || (axis.kind == QuadricKind::Line && other.kind == QuadricKind::Line))
         && fixed_centre(&axis, &other, mid, approx).is_some()
     {
         return Ok(CollapsedBallZone::ClosedPointBall);
@@ -832,8 +836,8 @@ fn touches_at_one_point(other: &BlendQuadric) -> bool {
 
 /// Not the fork's (#18190, #17379): the fixed centre of a ball whose offset of one face is
 /// `collapsed` (a point, a line, or a circle: a torus's centre circle) and of the other `other`
-/// (a plane, sphere, cylinder or cone): that point, or where the curve crosses `other`, nearest
-/// `near`. `None` where they do not cross transversally.
+/// (a plane, sphere, cylinder, cone, or a second non-parallel intersecting line): that point, or
+/// where the curve crosses `other`, nearest `near`. `None` where they do not cross transversally.
 fn fixed_centre(
     collapsed: &BlendQuadric,
     other: &BlendQuadric,
@@ -843,6 +847,9 @@ fn fixed_centre(
     match collapsed.kind {
         QuadricKind::Point => Some(collapsed.point),
         QuadricKind::Line => {
+            if other.kind == QuadricKind::Line {
+                return lines_meet(collapsed.point, collapsed.dir, other.point, other.dir, tol);
+            }
             // in a frame at the line's point, so `other`'s implicit constant is read from its
             // own place relative to the line, not from a world origin far away
             let (p, d) = (collapsed.point, collapsed.dir);
@@ -2177,6 +2184,24 @@ fn exact_fillet_geom_of_class(
     let (Some(first), Some(last)) = (tsects.first(), tsects.last()) else {
         return Ok(false);
     };
+    let conic = generator_type(ops) == Some(FilletSurfaceGeneratorType::Conic);
+    if conic {
+        // Setbacks along the faces and along their section rays coincide when
+        // both supports are straight in the section plane.
+        let supports = blend.faces.map(|face| face.kind);
+        let supported = matches!(
+            (blend.spine, supports),
+            (BlendSpine::Line, [QuadricKind::Plane, QuadricKind::Plane])
+                | (
+                    BlendSpine::Circle,
+                    [QuadricKind::Plane, QuadricKind::Cylinder]
+                        | [QuadricKind::Cylinder, QuadricKind::Plane]
+                )
+        );
+        if !supported {
+            return Ok(false);
+        }
+    }
     match blend.spine {
         BlendSpine::Line => {
             let generator = generator_type(ops).ok_or_else(|| {
@@ -2184,6 +2209,7 @@ fn exact_fillet_geom_of_class(
             })?;
             if generator != FilletSurfaceGeneratorType::Circular
                 && generator != FilletSurfaceGeneratorType::Linear
+                && !conic
             {
                 return Ok(false);
             }
@@ -2197,12 +2223,12 @@ fn exact_fillet_geom_of_class(
             if c[0].distance(c[1]) <= EFF_ZERO_SQRT * 1.0_f64.max(blend.radius) {
                 return Ok(false);
             }
-            if generator == FilletSurfaceGeneratorType::Linear {
-                // a chamfer on a straight spine: its rails are lines along the spine, so
+            if generator == FilletSurfaceGeneratorType::Linear || conic {
+                // a two-offset blend on a straight spine: its rails are lines along the spine, so
                 // the section from rail to rail sweeps a plane, built exactly from the
                 // stations at the trace's ends and run on as far as the round's cylinder
                 // (#22797: no trace, whose domains end short of a mitre past a short edge)
-                return FilletSolver::calc_line_spine_chamfer_geom(
+                return FilletSolver::calc_line_spine_two_offset_geom(
                     ops,
                     k,
                     b,
@@ -3006,5 +3032,29 @@ mod tests {
             c_cyl.distance(Point3::new(-16.08, y_c, 9.0)) < 1e-11,
             "{c_cyl:?}"
         );
+    }
+
+    #[test]
+    fn fixed_centre_handles_two_intersecting_collapsed_lines() {
+        let tol = 1e-7;
+        let theta = 22.5_f64.to_radians();
+        let (ct, st) = (det::cos(theta), det::sin(theta));
+        let apex = Point3::new(2.0 / st, 0.0, 8.0);
+        let d0 = Vec3::new(ct, -st, 0.0);
+        let d1 = Vec3::new(ct, st, 0.0);
+        let l0 = cylinder(apex + d0 * 5.0, d0, 2.0, -1.0).offset(2.0, 1e-9);
+        let l1 = cylinder(apex + d1 * 7.0, d1, 2.0, -1.0).offset(2.0, 1e-9);
+        assert_eq!(l0.kind, QuadricKind::Line);
+        assert_eq!(l1.kind, QuadricKind::Line);
+
+        // Two non-parallel intersecting cylinder axes meet at the fixed sphere centre.
+        let c = fixed_centre(&l0, &l1, Point3::new(0.0, 0.0, 8.0), tol).unwrap();
+        assert!(c.distance(apex) < 1e-12, "{c:?} vs {apex:?}");
+
+        // Parallel and skew lines have no single transversal intersection.
+        let parallel = cylinder(apex + Vec3::new(0.0, 1.0, 0.0), d0, 2.0, -1.0).offset(2.0, 1e-9);
+        assert!(fixed_centre(&l0, &parallel, apex, tol).is_none());
+        let skew = cylinder(apex + Vec3::new(0.0, 0.0, 1.0), d1, 2.0, -1.0).offset(2.0, 1e-9);
+        assert!(fixed_centre(&l0, &skew, apex, tol).is_none());
     }
 }

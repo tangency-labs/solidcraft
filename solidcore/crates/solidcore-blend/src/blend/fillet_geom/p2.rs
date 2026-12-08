@@ -210,6 +210,7 @@ use crate::error::blend::{BlendFailure, FilletSetUp, SolverFailure};
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
+use crate::geom::extent3d::Extent3d;
 use crate::geom::geom_utility::p1::line_line_closest_point;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::tol::{approx_tol3d, zone_tol3d, ANG_TOL_RAD};
@@ -1598,6 +1599,20 @@ fn on_closed_seam(
 /// onto it. `None` where `stop` is not on such a seam, where the rest is not traced, or where it
 /// does not run from `stop` to `end`: the curve is then a candidate as it was.
 ///
+/// A `stop` within `100 * approx_tol` of `end` is where the trace reached `end`, and the answer
+/// is `None`, unless the caller found the trace stopped short of `end` at the seam
+/// (`short_of_end`, [`stops_short_at_seam`], solidcraft#27122). Then the rest is traced and
+/// joined as above, however short it is.
+///
+/// Not the #21416 case (#26203): a trace that never left the start, because the start lies on
+/// the seam and was taken on the side away from `end` (a split face's edge on a cone's seam,
+/// the trace leaving the domain at once). It has no direction of its own: the rest is traced
+/// from the start along the caller's `start_dir`, on the seam's side `end` lies nearer, and is
+/// the whole curve, with its UV curves on both surfaces (it does not cross the seam). A trace
+/// short of `end` (`short_of_end`) never left its start only where it starts at `stop`, within
+/// `approx_tol`: a trace from a start just before the seam to it (both ends within
+/// `100 * approx_tol` of the seam) has a piece of its own, which is joined to the rest.
+///
 /// # Errors
 /// Those of the seam tests, the evaluations, the join and the drop.
 #[allow(clippy::too_many_arguments)]
@@ -1606,13 +1621,15 @@ fn on_across_closed_seam(
     traced: &Curve,
     stop: Point3,
     end: Point3,
+    short_of_end: bool,
+    start_dir: Vec3,
     end_dir: Option<Vec3>,
     surfaces: [(&Surface, &Extent2d); 2],
     ssi_tol: f64,
     approx_tol: f64,
 ) -> Result<Option<SrfSrfCurves>> {
     let near = 100.0 * approx_tol;
-    if stop.distance(end) < near {
+    if !short_of_end && stop.distance(end) < near {
         return Ok(None);
     }
     let [(surf1, domain1), (surf2, domain2)] = surfaces;
@@ -1620,11 +1637,23 @@ fn on_across_closed_seam(
         return Ok(None);
     };
     let ivl = traced.natural_interval();
-    let dir = traced
-        .evaluate(k, ivl.max(), 1, true, true)?
-        .get(1)
-        .copied()
-        .ok_or_else(|| defect(OP_SRF_SRF, SHORT_EVALUATION))?;
+    // a trace that stopped where it started has no piece to run on from (solidcraft#27122:
+    // short of a near end, only one that starts at the stop itself)
+    let started_at = traced.evaluate_point(k, ivl.min())?.distance(stop);
+    let from_start = if short_of_end {
+        started_at <= approx_tol
+    } else {
+        started_at < near
+    };
+    let dir = if from_start {
+        start_dir
+    } else {
+        traced
+            .evaluate(k, ivl.max(), 1, true, true)?
+            .get(1)
+            .copied()
+            .ok_or_else(|| defect(OP_SRF_SRF, SHORT_EVALUATION))?
+    };
     let Ok(dir) = dir.unitize() else {
         return Ok(None);
     };
@@ -1673,7 +1702,7 @@ fn on_across_closed_seam(
         *slot = dropped;
     }
     let [uvs1, uvs2] = &uvs;
-    let Some(rest) = ignore_status(surf1.point_based_surface_intersect(
+    let Some(pi) = ignore_status(surf1.point_based_surface_intersect(
         k,
         domain1,
         surf2,
@@ -1685,7 +1714,10 @@ fn on_across_closed_seam(
         Some(ssi_tol),
         Some(PI / 6.0),
     ))?
-    .and_then(|pi| pi.curve_3d) else {
+    else {
+        return Ok(None);
+    };
+    let Some(rest) = pi.curve_3d else {
         return Ok(None);
     };
     let rest_ivl = rest.natural_interval();
@@ -1693,6 +1725,13 @@ fn on_across_closed_seam(
         || rest.evaluate_point(k, rest_ivl.max())?.distance(end) >= near
     {
         return Ok(None);
+    }
+    if from_start {
+        return Ok(Some(SrfSrfCurves {
+            curve_3d: Some(rest),
+            uv_curve1: pi.surface1_uv_curve,
+            uv_curve2: pi.surface2_uv_curve,
+        }));
     }
     joined_across_seam(k, [traced, &rest], crossed, surfaces, approx_tol)
 }
@@ -1717,6 +1756,121 @@ fn crossed_seam(
     ];
     let [on1, on2] = crossed;
     Ok((on1 != on2).then_some(crossed))
+}
+
+/// Not upstream (solidcore-native, solidcraft#27122): whether a trace of the intersection of
+/// `surfaces` that stopped at `stop` stopped there only because it reached the seam of one of
+/// them ([`crossed_seam`]), its domain's side, while `end` lies off that seam
+/// ([`on_closed_seam`], both within `tol`): the curve then has a piece still to run across the
+/// seam to `end`, however near `end` the seam passes. A trace stops at a closed surface's seam
+/// wherever the curve crosses it; that `end` lies within the trace's end allowance
+/// (`100 * tol`) of that point does not make it the curve's end (a round's end on a cone that
+/// crosses the cone's seam 0.0033 from the rail's end, solidcraft#27122, was taken whole and
+/// its edge stopped short of its vertex).
+///
+/// `false` where `stop` is on no such seam or on both surfaces' seams, and where `end` is on
+/// the seam too. Also `false` where that surface does not take `end` (its drop fails or lands
+/// more than `100 * tol` from it), and where `stop` is a point the seam's closed direction
+/// shrinks to (a cone's apex, a sphere's pole: every point of that direction is on the seam
+/// there, so the trace did not stop at the domain's side). The trace is then the curve, as
+/// before.
+///
+/// # Errors
+/// Those of the seam tests, the drops and the evaluations.
+fn stops_short_at_seam(
+    k: &Kernel,
+    stop: Point3,
+    end: Point3,
+    surfaces: [(&Surface, &Extent2d); 2],
+    tol: f64,
+) -> Result<bool> {
+    let Some(crossed) = crossed_seam(k, stop, surfaces, tol)? else {
+        return Ok(false);
+    };
+    for ((surface, domain), crosses) in surfaces.into_iter().zip(crossed) {
+        if !crosses {
+            continue;
+        }
+        let dropped =
+            surface.drop_point::<NoObject>(k, end, domain, &DropPointOptions::default())?;
+        if !dropped.success
+            || surface.evaluate_point(k, dropped.result_uv)?.distance(end) > 100.0 * tol
+            || at_closed_pole(k, surface, domain, stop, tol)?
+            || on_closed_seam(k, surface, domain, Some(end), tol)?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Not upstream (solidcore-native, solidcraft#27122): whether `p` lies where a closed direction
+/// of `surface` over `domain` shrinks to one point (a cone's apex, a sphere's pole): the points
+/// of that direction's iso-line through `p` a quarter, half and three quarters round from `p`'s
+/// own all lie within `tol` of `p`. One of them farther than `tol` proves the iso-line is not
+/// one point there; a closed iso-line that only crosses itself at `p` (a figure eight, which
+/// meets `p` again halfway round) is not taken for a pole. `false` for a surface closed in
+/// neither direction and for a point the surface does not take.
+///
+/// The kernel's whole-iso-line classifier (`eval::collapse`) reads the evaluator's surfaces
+/// (`eval::SurfaceEval`), not the kernel surfaces a trace runs on (procedural blends, offsets,
+/// revolutions): none of those converts to it here. A point wrongly answered a pole only keeps
+/// the trace the whole curve, as before solidcraft#27122 ([`stops_short_at_seam`]).
+///
+/// # Errors
+/// Those of the closure tests, the drop (but its not finding the point) and the evaluations.
+fn at_closed_pole(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+    p: Point3,
+    tol: f64,
+) -> Result<bool> {
+    let closed_u = surface
+        .is_closed(k, domain, SurfParamType::U, None, false)?
+        .0;
+    let closed_v = surface
+        .is_closed(k, domain, SurfParamType::V, None, false)?
+        .0;
+    if !closed_u && !closed_v {
+        return Ok(false);
+    }
+    let dropped = surface.drop_point::<NoObject>(k, p, domain, &DropPointOptions::default())?;
+    if !dropped.success {
+        return Ok(false);
+    }
+    let uv = dropped.result_uv;
+    let (u, v) = (domain.u_interval(), domain.v_interval());
+    // `x` moved `turn` of the period `hi - lo` on, wrapped back into the domain
+    let round = |x: f64, lo: f64, hi: f64, turn: f64| {
+        let y = x + turn * (hi - lo);
+        if y > hi {
+            y - (hi - lo)
+        } else {
+            y
+        }
+    };
+    for (closed, along_u) in [(closed_u, true), (closed_v, false)] {
+        if !closed {
+            continue;
+        }
+        let mut collapsed = true;
+        for turn in [0.25, 0.5, 0.75] {
+            let at = if along_u {
+                Point2::new(round(uv.x, u.min(), u.max(), turn), uv.y)
+            } else {
+                Point2::new(uv.x, round(uv.y, v.min(), v.max(), turn))
+            };
+            if surface.evaluate_point(k, at)?.distance(p) > tol {
+                collapsed = false;
+                break;
+            }
+        }
+        if collapsed {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Not upstream (solidcore-native, #21416): whether `pieces`, the first ending where the second
@@ -2172,6 +2326,7 @@ pub fn srf_srf_intersection_with_context(
             // error here just means that it couldn't find a solution), so the intersector's
             // own failures still mean "no curve" and the search goes on below.
             let mut fallback_dir = *dir;
+            let start_dir = *dir;
             let r = ignore_status(two_pnts_intersection(
                 k,
                 start_pnt,
@@ -2216,9 +2371,35 @@ pub fn srf_srf_intersection_with_context(
                     let trim_ivl = curve_3d.natural_interval();
                     let p1 = curve_3d.evaluate_point(k, trim_ivl.min())?;
                     let p2 = curve_3d.evaluate_point(k, trim_ivl.max())?;
-                    if p1.distance(start_pnt) < 100.0 * approx_tol
-                        && p2.distance(end_pnt) < 100.0 * approx_tol
-                    {
+                    let at_start = p1.distance(start_pnt) < 100.0 * approx_tol;
+                    let near_end = p2.distance(end_pnt) < 100.0 * approx_tol;
+                    // Not upstream (solidcraft#27122): a trace that stopped on the seam of a
+                    // closed surface the end does not lie on stopped at its domain's side, short
+                    // of the end however near the end it stopped; it runs on across the seam
+                    // below. Asked only of a trace that stopped more than `approx_tol` from the
+                    // end (one that reached it is the curve). A seam test that fails, or that
+                    // the kernel cannot run (unported), leaves the trace the whole curve, as
+                    // before; a cancellation or spent work budget is passed on.
+                    let short_at_seam = at_start
+                        && near_end
+                        && p2.distance(end_pnt) > approx_tol
+                        && match stops_short_at_seam(
+                            k,
+                            p2,
+                            end_pnt,
+                            [(surf1, &domain1), (surf2, &domain2)],
+                            approx_tol,
+                        ) {
+                            Ok(short) => short,
+                            Err(e)
+                                if e.is_unported_or_cancelled()
+                                    && !matches!(e, SolidError::Unported { .. }) =>
+                            {
+                                return Err(e)
+                            }
+                            Err(_) => false,
+                        };
+                    if at_start && near_end && !short_at_seam {
                         return Ok(SrfSrfCurves {
                             curve_3d: Some(curve_3d),
                             uv_curve1: uv1,
@@ -2229,13 +2410,15 @@ pub fn srf_srf_intersection_with_context(
                     // Not upstream (#21416): a trace from the start stops where it reaches the
                     // seam of a closed surface, its domain's side; the curve runs on across the
                     // seam, traced from the seam's other side to the end
-                    if p1.distance(start_pnt) < 100.0 * approx_tol {
+                    if at_start {
                         // (a failure of the continuation leaves the trace a candidate)
                         if let Some(across) = ignore_status(on_across_closed_seam(
                             k,
                             &curve_3d,
                             p2,
                             end_pnt,
+                            short_at_seam,
+                            start_dir,
                             opt_end_dir,
                             [(surf1, &domain1), (surf2, &domain2)],
                             ssi_tol,
@@ -2245,6 +2428,16 @@ pub fn srf_srf_intersection_with_context(
                         {
                             return Ok(across);
                         }
+                    }
+
+                    // (#27122) a trace stopped at a seam near the end whose run on across it is
+                    // not proved one curve (`joined_across_seam`) is the curve, as before
+                    if short_at_seam {
+                        return Ok(SrfSrfCurves {
+                            curve_3d: Some(curve_3d),
+                            uv_curve1: uv1,
+                            uv_curve2: uv2,
+                        });
                     }
 
                     // Got a result, but apparently not the whole curve
@@ -3406,6 +3599,71 @@ impl FilletBrep {
     /// [`crate::blend::blend_corner::end::SIDE_EDGE_CHAIN_STEPS`], then `SM_ERR`; the fork
     /// has no bound).
     #[allow(clippy::too_many_arguments)]
+    /// Not upstream (#23834): the face the rail at `rail_index` lies on (its original face),
+    /// where the corner is a convex round's End on its end face: only there does the rail end
+    /// on the end face's tangent continuation past its side edge
+    /// ([`side_edgeuse_across_end_face_run_on`]). A convex round takes material off up to the
+    /// body's surface, the end face and its continuation; a concave round adds material up to
+    /// its end face's plane, which a face beyond does not bound. A chamfer keeps its End as
+    /// before, and so does a sheet's edge (no material to call it convex). `None` there, and
+    /// where a lookup fails: the run-on is then not taken, the path before #23834.
+    ///
+    /// # Errors
+    /// Only an unported or cancelled step's.
+    ///
+    /// [`side_edgeuse_across_end_face_run_on`]:
+    ///     crate::blend::blend_corner::end::side_edgeuse_across_end_face_run_on
+    #[allow(clippy::too_many_arguments)]
+    fn end_face_run_on_rail_face(
+        &self,
+        k: &Kernel,
+        target: &mut Brep,
+        corners: CornerLookup<'_>,
+        corner: FilletCornerId,
+        solvers: &RailSolvers<'_>,
+        g1: FilletGeomId,
+        rail_index: usize,
+    ) -> Result<Option<FaceId>> {
+        let mut find = || -> Result<Option<FaceId>> {
+            let the_corner = corners.corner(corner)?;
+            if !the_corner
+                .blend
+                .is_some_and(crate::blend::blend_corner::BlendCorner::is_end_on_end_face)
+            {
+                return Ok(None);
+            }
+            let geom = self.geom(g1)?;
+            match geom.fillet_solver() {
+                Some(id) if solvers.solver(id)?.chamfer.is_none() => {}
+                _ => return Ok(None),
+            }
+            let Some(eu) = the_corner
+                .solver_eus
+                .as_deref()
+                .and_then(|eus| eus.first().copied())
+            else {
+                return Ok(None);
+            };
+            let Some(e) = eu1::edge(target, eu)? else {
+                return Ok(None);
+            };
+            if !edge::is_manifold(target, e)?
+                || crate::blend::fillet_solver::p5::is_concave_edge(k, target, e)?
+            {
+                return Ok(None);
+            }
+            match geom.rail(rail_index) {
+                Some(rail) => Ok(self.fillet_edge(rail)?.original_face()),
+                None => Ok(None),
+            }
+        };
+        match find() {
+            Err(e) if e.is_unported_or_cancelled() => Err(e),
+            Err(_) => Ok(None),
+            Ok(face) => Ok(face),
+        }
+    }
+
     fn calc_rail_int_edgeuse_with_solvers(
         &mut self,
         k: &Kernel,
@@ -3543,7 +3801,6 @@ impl FilletBrep {
             // this on (SER)
             let rail_index = self
                 .rail_index_of_side_eu_resolved(g1, side_eu1, target, &|id| solvers.solver(id))?;
-
             // Not upstream (solidcore-native, [`crate::blend::fillet_tangent_rollover`]): a rail rolled over a smooth far
             // edge of its solver's face, the whole length, lies on the face beyond, which the
             // side edge at the corner does not bound. The rail ends on the next side edge, across
@@ -3721,7 +3978,10 @@ impl FilletBrep {
             // end away from the corner's vertex) is not on the side edge: it is looked for
             // across the cliff's tangent seam there (below). One found behind the corner's
             // vertex stays as any pass takes it.
-            if found && corners.corner(corner)?.roll_over {
+            // Not upstream (#23834): nor is one found there where the end face runs on
+            // tangentially past that far end into a face H (a rib's side into the fillet at its
+            // foot): it is looked for on the edge between the rail's face and H (below).
+            if found && !is_closed {
                 let slack = EFF_ZERO * (1.0 + ivl.length());
                 let far_is_max = edge::start_vertex(target, side_edge)? == cp_vertex;
                 let past_far = if far_is_max {
@@ -3730,7 +3990,28 @@ impl FilletBrep {
                     edgeuse_parameter < ivl.min() - slack
                 };
                 if past_far {
-                    found = false;
+                    let far = if far_is_max {
+                        edge::end_vertex(target, side_edge)?
+                    } else {
+                        edge::start_vertex(target, side_edge)?
+                    };
+                    let tol_deg =
+                        crate::math::rad_to_deg(corners.corner(corner)?.tangency_tol_radians);
+                    let rail_face = self.end_face_run_on_rail_face(
+                        k, target, corners, corner, solvers, g1, rail_index,
+                    )?;
+                    let runs_on = match (far, rail_face) {
+                        (Some(far), Some(rail_face)) => {
+                            crate::blend::blend_corner::end::side_edgeuse_across_end_face_run_on(
+                                k, target, side_eu1, far, rail_face, tol_deg,
+                            )?
+                            .is_some()
+                        }
+                        _ => false,
+                    };
+                    if corners.corner(corner)?.roll_over || runs_on {
+                        found = false;
+                    }
                 }
             }
 
@@ -3778,6 +4059,24 @@ impl FilletBrep {
                         };
                     }
                 }
+                // Not upstream (#23834): where the end face runs on tangentially past the side
+                // edge's far end into a face H (a rib's side into the fillet at its foot), the
+                // rail that runs past that end ends on the edge between the rail's face and H
+                let mut run_on = None;
+                if next.is_none() {
+                    let rail_face = self.end_face_run_on_rail_face(
+                        k, target, corners, corner, solvers, g1, rail_index,
+                    )?;
+                    next = match (far, rail_face) {
+                        (Some(far), Some(rail_face)) => {
+                            crate::blend::blend_corner::end::side_edgeuse_across_end_face_run_on(
+                                k, target, side_eu1, far, rail_face, tol_deg,
+                            )?
+                        }
+                        _ => None,
+                    };
+                    run_on = next;
+                }
                 if let (Some(next), Some(far)) = (next, far) {
                     if depth >= crate::blend::blend_corner::end::SIDE_EDGE_CHAIN_STEPS {
                         return Err(SolidError::blend(
@@ -3787,10 +4086,12 @@ impl FilletBrep {
                             },
                         ));
                     }
-                    self.fillet_vertex_mut(v)?.set_point_class(
+                    let record = self.fillet_vertex_mut(v)?;
+                    record.set_point_class(
                         crate::intersect::point_class::PointClassType::Edgeuse,
                         Some(EntityRef::Edgeuse(next)),
                     );
+                    record.set_end_face_run_on(run_on);
                     return self.calc_rail_int_edgeuse_with_solvers(
                         k,
                         v,
@@ -5359,6 +5660,22 @@ impl FilletBrep {
         target: &mut Brep,
         corners: &[FilletCorner],
     ) -> Result<()> {
+        self.update_edge_split_face_apart_from(k, e, orig_face, new_face, target, corners, None)
+    }
+
+    /// [`Self::update_edge_split_face`] with a proved box holding the split-off face:
+    /// a rail apart from it stays on its original face without classifying a point.
+    /// A saving only; not upstream (#2811).
+    pub(crate) fn update_edge_split_face_apart_from(
+        &mut self,
+        k: &Kernel,
+        e: EdgeId,
+        orig_face: Option<FaceId>,
+        new_face: Option<FaceId>,
+        target: &mut Brep,
+        corners: &[FilletCorner],
+        new_face_box: Option<&Extent3d>,
+    ) -> Result<()> {
         let rail_face = self.fillet_edge(e)?.original_face();
         if rail_face == orig_face {
             // This FilletEdge was in the Face that got split.
@@ -5366,7 +5683,8 @@ impl FilletBrep {
             let (Some(orig), Some(new)) = (orig_face, new_face) else {
                 return Err(SolidError::blend(OP_SPLIT, BlendFailure::SplitFaceNotGiven));
             };
-            let swap = self.should_swap_faces(k, e, orig, new, target, corners)?;
+            let swap =
+                self.should_swap_faces_apart_from(k, e, orig, new, target, corners, new_face_box)?;
             if swap {
                 let fe = self.fillet_edge_mut(e)?;
                 fe.set_original_face(Some(new));
@@ -5874,6 +6192,225 @@ mod tests {
         let plane = Surface::from(plane);
         let plane_domain = plane.natural_uv_domain_with_nurb(&k).unwrap();
         assert!(!on_closed_seam(&k, &plane, &plane_domain, Some(on_circle(5.0)), tol).unwrap());
+    }
+
+    /// solidcraft#27122: a trace of the plane z = 5 with the cylinder that stopped on the
+    /// cylinder's seam stopped short of an end off the seam, however near: 0.0013 along the
+    /// circle, within the trace's end allowance of 100 times the tolerance. It reached an end on
+    /// the seam (0.002 up the seam's line), and a stop off the seam is no stop at it. An end
+    /// 0.01 off the cylinder (more than 100 times the tolerance) is no end on it, and a stop at
+    /// a sphere's pole, where every meridian meets the seam's, is no stop at the domain's side.
+    #[test]
+    fn a_trace_stopped_at_a_seam_is_short_of_an_end_off_it_however_near() {
+        let k = Kernel::default();
+        let tol = 4e-5;
+        let cylinder = seamed_cylinder(&k, 5.0);
+        let cylinder_domain = cylinder.natural_uv_domain_with_nurb(&k).unwrap();
+        let frame = Axis2Placement::new(
+            Point3::new(0.0, 0.0, 5.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        let mut plane = Plane::create_canonical(&frame).unwrap();
+        let mut pd = Extent2d::default();
+        pd.set_min_max_coords(-30.0, -30.0, 30.0, 30.0).unwrap();
+        plane.adjust_step_uv_domain(&pd).unwrap();
+        let plane = Surface::from(plane);
+        let plane_domain = plane.natural_uv_domain_with_nurb(&k).unwrap();
+        let surfaces = [(&plane, &plane_domain), (&cylinder, &cylinder_domain)];
+        let stop = on_circle(5.0);
+        // 0.0013 along the circle before the seam: within 100 tol of the stop, off the seam
+        let off = on_circle(5.0 - (0.0013_f64 / 10.0).to_degrees());
+        assert!(off.distance(stop) < 100.0 * tol);
+        assert!(stops_short_at_seam(&k, stop, off, surfaces, tol).unwrap());
+        // an end on the seam's line
+        let on = stop + Vec3::new(0.0, 0.0, 0.002);
+        assert!(!stops_short_at_seam(&k, stop, on, surfaces, tol).unwrap());
+        // a stop off the seam
+        assert!(!stops_short_at_seam(&k, on_circle(20.0), off, surfaces, tol).unwrap());
+        // an end 0.01 out from the cylinder, off its seam: the cylinder does not take it
+        let t = 5.0_f64.to_radians();
+        let outside = off + Vec3::new(det::cos(t), det::sin(t), 0.0) * 0.01;
+        assert!(!on_closed_seam(&k, &cylinder, &cylinder_domain, Some(outside), tol).unwrap());
+        assert!(!stops_short_at_seam(&k, stop, outside, surfaces, tol).unwrap());
+        // the sphere of radius 10 about the origin, its poles on z and its seam's meridian in
+        // the half-plane y = 0, x > 0: its north pole is on the seam and is a pole; an end
+        // 0.002 from it in x and 0.001 in y is off the seam's meridian by about 0.001
+        let sphere_frame = Axis2Placement::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        let sphere = Surface::from(
+            crate::surface::sphere::Sphere::create_canonical(&k, &sphere_frame, 10.0).unwrap(),
+        );
+        let sphere_domain = sphere.natural_uv_domain_with_nurb(&k).unwrap();
+        let pole = Point3::new(0.0, 0.0, 10.0);
+        let by_pole = Point3::new(0.002, 0.001, (100.0_f64 - 0.000_005).sqrt());
+        assert!(on_closed_seam(&k, &sphere, &sphere_domain, Some(pole), tol).unwrap());
+        assert!(!on_closed_seam(&k, &sphere, &sphere_domain, Some(by_pole), tol).unwrap());
+        assert!(at_closed_pole(&k, &sphere, &sphere_domain, pole, tol).unwrap());
+        assert!(!at_closed_pole(&k, &sphere, &sphere_domain, by_pole, tol).unwrap());
+        assert!(!at_closed_pole(&k, &cylinder, &cylinder_domain, stop, tol).unwrap());
+        let at_pole = [(&plane, &plane_domain), (&sphere, &sphere_domain)];
+        assert!(!stops_short_at_seam(&k, pole, by_pole, at_pole, tol).unwrap());
+    }
+
+    /// solidcraft#27122 review: a closed iso-line that only crosses itself is no pole. The
+    /// figure eight of the cubic Bézier loops (0,0) (4,4) (4,-4) (0,0) to the right and
+    /// (0,0) (-4,4) (-4,-4) (0,0) to the left, each split at its middle (de Casteljau: the
+    /// tips (3,0) and (-3,0)), run from the right tip (u from 0 to 4, one piece per unit; the
+    /// tangents at both ends 3 ((3,-1) - (3,0)) = (0,-3): closed), extruded from z = 0 to 1.
+    /// Its u iso-line through (0,0,0.5) at u = 1 meets that point again halfway round (u = 3),
+    /// where the single halfway sample took it for a pole; a quarter round on, at u = 2 or 4
+    /// (0), it is (-3,0,0.5) or (3,0,0.5), 3 from it. The sphere's pole and the cylinder's seam
+    /// point above keep their answers.
+    #[test]
+    fn a_closed_iso_line_crossing_itself_is_no_pole() {
+        use crate::nurbs::b_spline_curve::KnotType;
+        use crate::nurbs::b_spline_surface::{
+            BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData,
+        };
+        let k = Kernel::default();
+        let tol = 4e-5;
+        let eight = [
+            (3.0, 0.0),
+            (3.0, -1.0),
+            (2.0, -2.0),
+            (0.0, 0.0),
+            (-2.0, 2.0),
+            (-3.0, 1.0),
+            (-3.0, 0.0),
+            (-3.0, -1.0),
+            (-2.0, -2.0),
+            (0.0, 0.0),
+            (2.0, 2.0),
+            (3.0, 1.0),
+            (3.0, 0.0),
+        ];
+        let mut points = Vec::new();
+        for (x, y) in eight {
+            for z in [0.0, 1.0] {
+                points.push(Point3::new(x, y, z));
+            }
+        }
+        let surface = Surface::from(
+            BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                u_degree: 3,
+                v_degree: 1,
+                control_points: &points,
+                form: BSplineSurfaceForm::Unspecified,
+                u_multiplicities: &[4, 3, 3, 3, 4],
+                v_multiplicities: &[2, 2],
+                u_knots: &[0.0, 1.0, 2.0, 3.0, 4.0],
+                v_knots: &[0.0, 1.0],
+                knot_type: KnotType::Unspecified,
+                weights: None,
+                uv_domain: None,
+            })
+            .unwrap(),
+        );
+        let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+        assert!(
+            surface
+                .is_closed(&k, &domain, SurfParamType::U, None, false)
+                .unwrap()
+                .0
+        );
+        let crossing = Point3::new(0.0, 0.0, 0.5);
+        for u in [1.0, 3.0] {
+            let at = surface.evaluate_point(&k, Point2::new(u, 0.5)).unwrap();
+            assert!(at.distance(crossing) <= 1e-12, "u = {u}: {at:?}");
+        }
+        for (u, x) in [(0.0, 3.0), (2.0, -3.0), (4.0, 3.0)] {
+            let at = surface.evaluate_point(&k, Point2::new(u, 0.5)).unwrap();
+            assert!(
+                at.distance(Point3::new(x, 0.0, 0.5)) <= 1e-12,
+                "u = {u}: {at:?}"
+            );
+        }
+        assert!(!at_closed_pole(&k, &surface, &domain, crossing, tol).unwrap());
+    }
+
+    /// The unit cylinder about y with its seam at 45 degrees from x towards z (`seamed`) and the
+    /// unit cylinder about x (its seam along -z, away from the points here), as the two-point
+    /// tracer takes them: their intersection's branch in the plane x = y is the ellipse
+    /// `(cos s, cos s, sin s)`, which crosses `seamed`'s seam at s = 45 degrees, at the speed
+    /// `sqrt(1 + sin^2 s)`, `sqrt(1.5)` there. The curve between the branch's points at `from`
+    /// and `to` degrees, its start's tangent the given direction.
+    fn traced_on_branch(k: &Kernel, from: f64, to: f64, tol: f64) -> SrfSrfCurves {
+        let r = 0.5_f64.sqrt();
+        let seamed = unit_cylinder(
+            k,
+            Point3::new(0.0, -5.0, 0.0),
+            Vec3::new(r, 0.0, r),
+            Vec3::new(r, 0.0, -r),
+        );
+        let about_x = unit_cylinder(
+            k,
+            Point3::new(-5.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, -1.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        assert!(on_closed_seam(k, &seamed.0, &seamed.1, Some(on_branch(1.0, 45.0)), tol).unwrap());
+        let s = from.to_radians();
+        let mut dir = Vec3::new(-det::sin(s), -det::sin(s), det::cos(s));
+        srf_srf_intersection_with_context(
+            k,
+            Some(on_branch(1.0, from)),
+            Some(on_branch(1.0, to)),
+            Some(&mut dir),
+            None,
+            &seamed.0,
+            &about_x.0,
+            tol,
+            0.1,
+            SrfSrfOptions::default(),
+            None,
+        )
+        .unwrap()
+    }
+
+    /// solidcraft#27122 end to end: the two-point trace of `traced_on_branch` stops at the
+    /// seam. An end past the seam within the trace's end allowance (100 times the tolerance
+    /// 4e-5, 0.004) used to be taken as reached, and the curve ended short of it. Now the curve
+    /// runs on across the seam to the end, for every gap from just over the tolerance (5e-5)
+    /// up to the allowance (0.0033, the issue's R0.14), with no UV curve on the seamed cylinder
+    /// (the merge cuts it there). The same from a start just before the seam (both ends within
+    /// the allowance of it: the trace from the start is a piece of its own, not the start). An
+    /// end before the seam is the plain trace, with both UV curves.
+    #[test]
+    fn a_curve_ending_just_past_a_seam_runs_on_across_it_to_its_end() {
+        let k = Kernel::default();
+        let tol = 4e-5;
+        // the branch's angle `gap` along it from the seam
+        let along = |gap: f64| 45.0 + (gap / 1.5_f64.sqrt()).to_degrees();
+        for gap in [5e-5, 1e-4, 5e-4, 1e-3, 2e-3, 3.3e-3] {
+            for from in [0.0, along(-3e-3)] {
+                let (start, end) = (on_branch(1.0, from), on_branch(1.0, along(gap)));
+                let got = traced_on_branch(&k, from, along(gap), tol);
+                let curve = got.curve_3d.expect("a curve");
+                let (a, b) = curve_ends(&k, &curve);
+                assert!(
+                    a.distance(start) <= tol && b.distance(end) <= tol,
+                    "gap {gap}, from {from}: {} {}",
+                    a.distance(start),
+                    b.distance(end)
+                );
+                assert!(got.uv_curve1.is_none(), "gap {gap}, from {from}");
+                assert!(got.uv_curve2.is_some(), "gap {gap}, from {from}");
+            }
+        }
+        // an end 0.002 before the seam: the trace reaches it
+        let (start, end) = (on_branch(1.0, 0.0), on_branch(1.0, along(-2e-3)));
+        let got = traced_on_branch(&k, 0.0, along(-2e-3), tol);
+        let curve = got.curve_3d.expect("a curve");
+        let (a, b) = curve_ends(&k, &curve);
+        assert!(
+            a.distance(start) <= tol && b.distance(end) <= tol,
+            "{a:?} {b:?}"
+        );
+        assert!(got.uv_curve1.is_some() && got.uv_curve2.is_some());
     }
 
     #[test]
