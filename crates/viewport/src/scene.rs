@@ -4,8 +4,8 @@
 
 use std::sync::Arc;
 
+use cad_mesh::Mesh;
 use cad_values::Vec3;
-use solidcore_tess::Mesh;
 
 use crate::SceneAnalysis;
 use crate::hatch::{HATCH_COLOURS, Hatch};

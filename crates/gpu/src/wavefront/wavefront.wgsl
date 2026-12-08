@@ -736,16 +736,24 @@ fn hit_analytic_rect(origin:vec3<f32>,d:vec3<f32>,light:Light)->vec4<f32> {
 }
 
 fn dispersive() -> bool { return (camera.optical_meta.y&1u)!=0u; }
+fn film_xy(i: u32) -> vec2<u32> {
+    return vec2(i % camera.dims.x, i / camera.dims.x) + camera.film_window.zw;
+}
+fn film_pixel(xy: vec2<u32>) -> u32 {
+    return xy.y * camera.film_window.x + xy.x;
+}
 fn camera_band(i: u32) -> u32 {
-    // One fixed band per path; each three-sample batch includes all bands.
-    return (hash32(i ^ camera.dims.z ^ 0x4f505449u) % 3u + camera.dims.w % 3u) % 3u;
+    // Both launch and dielectric shading pass the local ray slot. The band
+    // uses the same full-film pixel in every tile, including partial tiles.
+    let pixel = film_pixel(film_xy(i));
+    return (hash32(pixel ^ camera.dims.z ^ 0x4f505449u) % 3u + camera.dims.w % 3u) % 3u;
 }
 
 @compute @workgroup_size(64)
 fn primary(@builtin(global_invocation_id) id: vec3<u32>) {
     let i=id.x;if i>=camera.dims.x*camera.dims.y{return;}
-    let xy=vec2(i%camera.dims.x,i/camera.dims.x)+camera.film_window.zw;
-    let global_pixel=xy.y*camera.film_window.x+xy.x;
+    let xy=film_xy(i);
+    let global_pixel=film_pixel(xy);
     var rng=global_pixel^camera.dims.z^(camera.dims.w*0x9e3779b9u);
     var offsets=vec2<f32>(random(&rng),random(&rng));
     if camera.right.w>0.0 {offsets=camera_sobol(camera.dims.z,global_pixel,camera.dims.w);}
@@ -769,7 +777,7 @@ fn primary(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     var initial=vec4(1.0);
     if dispersive() {
-        let lane=camera_band(global_pixel);
+        let lane=camera_band(i);
         initial=vec4(0.0,0.0,0.0,1.0);
         initial[lane]=3.0;
     }
@@ -1520,6 +1528,7 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     rays[i]=ray;
 }
+const SHADOW_CROSSING_ERROR: u32 = 32u;
 struct ShadowVisibility { transmission: vec3<f32>, error: u32 };
 fn straight_shadow_visibility(origin:vec3<f32>, d:vec3<f32>, limit:f32, source:u32) -> ShadowVisibility {
     let blocked=ShadowVisibility(vec3<f32>(0.0),0u);
@@ -1528,16 +1537,26 @@ fn straight_shadow_visibility(origin:vec3<f32>, d:vec3<f32>, limit:f32, source:u
     var remaining=limit;
     var medium=0.0;
     var excluded=source;
+    var penultimate=MISS;
+    var last_stalled=false;
     // The branch is nonphysical by design: fixed ray, external-angle
     // reciprocal interface Fresnel, unshifted Beer chords, no extra RNG.
-    for (var cross_index=0u; cross_index<=100u; cross_index++) {
+    // Every transmitting hit is on an uploaded planar mesh triangle.
+    // A straight line intersects each plane at most once. Allow one final
+    // miss/occlusion query after the last possible crossing, even if a
+    // nonconvex shell produced more than two crossings on this ray.
+    let crossing_budget=arrayLength(&triangles);
+    for (var cross_index=0u; cross_index<=crossing_budget; cross_index++) {
         let h=trace(o,d,remaining,false,medium,excluded,vec3(0.0));
         if h.error!=0u {return ShadowVisibility(vec3<f32>(0.0),h.error);}
         if h.index==MISS {
             if medium!=0.0 {return blocked;}
             return ShadowVisibility(result,0u);
         }
-        if cross_index==100u || h.index>=arrayLength(&triangles) {return blocked;}
+        if h.index>=crossing_budget {return blocked;}
+        // More hits than uploaded triangles imply numerical re-hits, not
+        // physical occlusion. Preserve the diagnostic instead of painting black.
+        if cross_index==crossing_budget {return ShadowVisibility(vec3<f32>(0.0), SHADOW_CROSSING_ERROR);}
         let t=triangles[h.index];
         if t.glass.w<1.0 || t.brush.x<=0.0 {return blocked;}
         var marked=false;
@@ -1564,11 +1583,21 @@ fn straight_shadow_visibility(origin:vec3<f32>, d:vec3<f32>, limit:f32, source:u
         if !any(result>vec3<f32>(0.0)) {return blocked;}
         // No arbitrary offset, so a thin but valid chord remains measurable.
         // trace already suppresses only the last plane within this shell.
-        o+=d*h.distance;
+        let next_o=o+d*h.distance;
+        let stalled=all(next_o==o);
+        // Distinct coincident/rounded entry and exit triangles may each be
+        // valid. Returning immediately to the identical primitive without
+        // moving on either step is not a new crossing of a straight ray.
+        if stalled && last_stalled && h.index==penultimate {
+            return ShadowVisibility(vec3<f32>(0.0), SHADOW_CROSSING_ERROR);
+        }
+        o=next_o;
         remaining-=h.distance;
+        penultimate=excluded;
         excluded=h.index;
+        last_stalled=stalled;
     }
-    return blocked;
+    return ShadowVisibility(vec3<f32>(0.0), SHADOW_CROSSING_ERROR);
 }
 
 @compute @workgroup_size(64)

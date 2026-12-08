@@ -1,0 +1,27 @@
+{
+  "ar": {
+    "render.penumbra.auto_fallback": "{method} (Penumbra غير متاح)",
+    "render.penumbra.auto_preparing": "تلقائي (جارٍ إعداد Penumbra)",
+    "render.penumbra.auto_ready": "تلقائي (Penumbra)"
+  },
+  "he": {
+    "render.penumbra.auto_fallback": "{method} (Penumbra אינו זמין)",
+    "render.penumbra.auto_preparing": "אוטומטי (מכין את Penumbra)",
+    "render.penumbra.auto_ready": "אוטומטי (Penumbra)"
+  },
+  "ja": {
+    "render.penumbra.auto_fallback": "{method}（Penumbra は利用できません）",
+    "render.penumbra.auto_preparing": "自動（Penumbra を準備中）",
+    "render.penumbra.auto_ready": "自動（Penumbra）"
+  },
+  "vi": {
+    "render.penumbra.auto_fallback": "{method} (Penumbra không khả dụng)",
+    "render.penumbra.auto_preparing": "Tự động (đang chuẩn bị Penumbra)",
+    "render.penumbra.auto_ready": "Tự động (Penumbra)"
+  },
+  "zh": {
+    "render.penumbra.auto_fallback": "{method}（Penumbra 不可用）",
+    "render.penumbra.auto_preparing": "自动（正在准备 Penumbra）",
+    "render.penumbra.auto_ready": "自动（Penumbra）"
+  }
+}

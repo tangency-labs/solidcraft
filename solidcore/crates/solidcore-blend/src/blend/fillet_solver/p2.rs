@@ -1014,29 +1014,19 @@ impl FilletSolver {
         store_parts(ops.solver(), pseudo, fillet_geom, parts)
     }
 
-    /// Not the fork's (#22797): the plane of a chamfer (a linear section) whose spine
-    /// `blend` classifies as a line, the chamfer's counterpart of
-    /// [`FilletSolver::calc_line_spine_fillet_geom`]. Both offsets are lines along the
-    /// spine there, so each rail is a line parallel to it (the centres' feet on the faces'
-    /// quadrics) and the section from rail to rail sweeps the plane through the two rails:
-    /// the bilinear patch on the rails' ends at the first and last stations, run on past
-    /// them as the round's cylinder is (the extension factor, or the trace's reach along
-    /// the edge where that is longer), its analytic plane recognised and keeping the
-    /// chamfer's definition, the chord between the planes (`FilletSolver::line_spine_chord`,
-    /// certified at once). Returns `true`: the chamfer is built; `false` (traced as
-    /// before) where a face is not a plane.
+    /// Sweep the section of a two-offset blend along its exact line spine between planes.
+    /// A chord sweeps a plane and keeps its certified chord definition. A tangent conic
+    /// sweeps an exact rational surface by translation.
     ///
-    /// u runs along the edge from the first station to the last, v from the rail on the
-    /// first face (v min) to the rail on the second (v max), as the linear section of
-    /// the circle spine's cone runs; the centre line is the spine's piece between the
-    /// stations' centres, on the surface's u range.
+    /// The sweep extends along the spine as the trace requires, with u along the spine
+    /// and v across the section. Returns false where a support is curved.
     ///
     /// # Errors
     ///
     /// `SM_ERR` for offsets that change between the stations or a foot not found on a
     /// face's quadric; [`SolidError::InvalidInput`] for no tsect points; those of
     /// `SetupOffsetValues`, the evaluations, the constructors and the store.
-    pub fn calc_line_spine_chamfer_geom(
+    pub fn calc_line_spine_two_offset_geom(
         ops: &mut dyn FilletSolverOps,
         k: &Kernel,
         b: &Brep,
@@ -1114,41 +1104,85 @@ impl FilletSolver {
             center1 += center_ext;
         }
 
-        // the plane through the rails: u along the edge, v from the first face's rail
-        let patch =
-            BSplineSurface::create_bilinear_surface(start_pnt0, end_pnt0, start_pnt1, end_pnt1)?;
-        let mut plane = patch.copy_and_add_analytics(k)?;
-        // the plane keeps the chamfer's definition, the chord between its supports (as
-        // the traced chord between planes does, #2486), certified at once: a plane the
-        // certificate refuses refuses the chamfer, never kept bare
-        let chord = Self::line_spine_chord(
-            ops,
-            k,
-            [start_pnt0, start_pnt1],
-            [center0, center1],
-            b.tolerance(),
-        )?;
-        chord.recertify(k, &plane)?;
-        plane.set_exact_round(Some(chord));
-        let uv_domain = plane.natural_uv_domain_with_nurb(k)?;
-        let rail0 = plane
+        // u runs along the spine and v from the first rail to the second.
+        let surface = if fsg_type(ops.solver())? == FilletSurfaceGeneratorType::Conic {
+            let start = Self::tangent_conic(center0, start_pnt0, start_pnt1)?;
+            let mut end = start.clone();
+            let mut translation = Axis2Placement::default();
+            translation.translate(center1 - center0);
+            end.transform(&translation, None)?;
+            Surface::from(BSplineSurface::create_ruled_surface(
+                &start,
+                &end,
+                SurfParamType::U,
+            )?)
+        } else {
+            let patch = BSplineSurface::create_bilinear_surface(
+                start_pnt0, end_pnt0, start_pnt1, end_pnt1,
+            )?;
+            let mut plane = patch.copy_and_add_analytics(k)?;
+            let chord = Self::line_spine_chord(
+                ops,
+                k,
+                [start_pnt0, start_pnt1],
+                [center0, center1],
+                b.tolerance(),
+            )?;
+            chord.recertify(k, &plane)?;
+            plane.set_exact_round(Some(chord));
+            plane
+        };
+        let uv_domain = surface.natural_uv_domain_with_nurb(k)?;
+        let rail0 = surface
             .create_iso_parametric_curve(k, SurfParamType::V, uv_domain.min.y, 0.0, None, false)?
             .curve;
         let rail_ivl0 = rail0.natural_interval();
-        let rail1 = plane
+        let rail1 = surface
             .create_iso_parametric_curve(k, SurfParamType::V, uv_domain.max.y, 0.0, None, false)?
             .curve;
         let rail_ivl1 = rail1.natural_interval();
         let u_range = Extent1d::from_min_max(uv_domain.min.x, uv_domain.max.x);
         let center_line = line_segment(center0, center1, &u_range)?;
         let parts = FilletGeomParts {
-            surface: plane,
+            surface,
             rails: [rail0, rail1],
             rail_intervals: [Some(rail_ivl0), Some(rail_ivl1)],
             center_line: Some(Curve::from(center_line)),
         };
         store_parts(ops.solver(), pseudo, fillet_geom, parts)?;
         Ok(true)
+    }
+
+    /// A rational quadratic with its middle control point at the tangent intersection.
+    /// With equal setbacks the control triangle is isosceles, so the middle weight
+    /// sin(wedge / 2) makes the ordinary circular section. Scaling each setback along
+    /// its ray is an affine map of that circle and preserves the rational weights.
+    fn tangent_conic(center: Point3, first: Point3, second: Point3) -> Result<BSplineCurve> {
+        use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
+
+        let n0 = (center - first).unitize()?;
+        let n1 = (center - second).unitize()?;
+        let tangent = n0.cross(n1).cross(n0).unitize()?;
+        let divisor = tangent.dot(n1);
+        let weight = (0.5 * (1.0 + n0.dot(n1))).sqrt();
+        if !(divisor > EFF_ZERO && weight > 0.0 && weight < 1.0) {
+            return Err(SolidError::invalid_input(
+                OP,
+                "a conic section needs a nondegenerate wedge",
+            ));
+        }
+        let corner = first + tangent * ((second - first).dot(n1) / divisor);
+        BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 2,
+            control_points: &[first, corner, second],
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &[3, 3],
+            knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: Some(&[1.0, weight, 1.0]),
+            trim: None,
+        })
     }
 
     /// The face the solver's `rail` runs on: its offset's base surface.
@@ -1168,7 +1202,7 @@ impl FilletSolver {
             .base_surface())
     }
 
-    /// The definition [`FilletSolver::calc_line_spine_chamfer_geom`]'s plane keeps: the
+    /// The definition [`FilletSolver::calc_line_spine_two_offset_geom`]'s plane keeps: the
     /// chord between its two planar supports (`ExactRound::chord`), read at `feet` (the
     /// rails' first ends) and the centre `centres[0]` on the offsets' line, with the
     /// centre's signed offsets along the faces' normals; its sizes are those the solver
@@ -1657,9 +1691,9 @@ impl FilletSolver {
     /// end one, without `IsArc`'s start angle (WR-568), and exactly 360 degrees along a
     /// whole closed edge whose end section is its start one (WR-789).
     ///
-    /// `SM_ERR` when the generator is not circular, the edge curve is not an arc, the
-    /// radius is tiny or changes, or the nearest point on the edge is not unique; those
-    /// of `SetupOffsetValues`, the evaluations and the constructors;
+    /// `SM_ERR` when the generator cannot be revolved, the edge curve is not an arc, a
+    /// radius needed by the section is tiny or changes, or the nearest edge point is not
+    /// unique; those of `SetupOffsetValues`, the evaluations and the constructors;
     /// [`SolidError::InvalidInput`] where upstream dereferences `NULL` (also a rail
     /// missing from `pseudo` in the rail end checks of an open edge that does not extend
     /// after).
@@ -1787,7 +1821,9 @@ impl FilletSolver {
         // get cross-section radius size at begin and end fillet points
         let radius = offset_radius(ops, t_first)?;
         let radius1 = offset_radius(ops, t_last)?;
-        if radius < EFF_ZERO {
+        // A sized chamfer joins its two feet even when its centre lies on one support.
+        // The line constructor checks that the feet themselves are separated.
+        if radius < EFF_ZERO && !(linear_section && ops.solver().chamfer.is_some()) {
             return Err(fail(SolverFailure::RadiusVanishes { radius }));
         }
         if (radius1 - radius).abs() > EFF_ZERO {
@@ -1850,7 +1886,9 @@ impl FilletSolver {
 
         // allocate the arc from the points [centerPoint, sP0, sP1] (a linear section: the
         // line from rail to rail)
-        let mut arc = if linear_section {
+        let mut arc = if section == FilletSurfaceGeneratorType::Conic {
+            Self::tangent_conic(arc_center, p0, p1)?
+        } else if linear_section {
             BSplineCurve::create_line_segment(3, p0, p1)?
         } else {
             BSplineCurve::create_arc_from_points(arc_center, p0, p1, NurbCircleParam::Quadratic)?
@@ -2733,6 +2771,38 @@ impl FilletSolver {
         let sol = ls.solve_it(&guess_t, tol)?;
         if !sol.found {
             return Ok(None);
+        }
+        // `RailUvCurveIntersectEnfo` equates `side_eu`'s trim curve (on its face's surface) with
+        // the rail surface's UV coordinates. After a rollover onto a sharp edge (`onto_edge`),
+        // the rail sits on `EdgeSupport` (whose UV is fan angle x spine parameter, unrelated to
+        // any face's UV), so a UV match can sit arbitrarily far from `side_eu` in 3D; reject
+        // any solution where the 3D points on the side edge and rail surface do not meet within
+        // `tol` so the end corner handles the vertex `NoIntRailEu`.
+        if ops
+            .solver()
+            .rolled_edges
+            .get(rail_index)
+            .and_then(Option::as_ref)
+            .is_some()
+        {
+            let side_id = side_edge.ok_or_else(|| invalid("edge use without edge"))?;
+            let side_pt = edge::curve(b, side_id)?
+                .ok_or_else(|| invalid("edge without curve"))?
+                .evaluate_point(k, sol_at(&sol.x, 0)?)?;
+            let rail_pt = ops
+                .solver_surface(rail_index)?
+                .ok_or_else(|| invalid("no offset surface"))?
+                .base_surface()
+                .evaluate_point(
+                    k,
+                    Point2::new(
+                        sol_at(&sol.x, surf1_index)?,
+                        sol_at(&sol.x, surf1_index + 1)?,
+                    ),
+                )?;
+            if side_pt.distance(rail_pt) > tol {
+                return Ok(None);
+            }
         }
 
         // lSurf2Index is set by LoadInitialValues (uninitialised otherwise)
