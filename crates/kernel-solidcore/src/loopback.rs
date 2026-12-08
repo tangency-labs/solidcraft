@@ -1389,6 +1389,27 @@ mod tests {
         }
     }
 
+    /// The loopback's split of a face, as the router adopts it, keeps what solidcore's own split
+    /// keeps beside the shape: the line the face was split along, so the coplanar pieces stay
+    /// apart through later rebuilds, as solidcore's do.
+    #[test]
+    fn a_held_split_keeps_its_pieces_apart_as_solidcores_does() {
+        use solidcraft_kernel_api::HeldKernel as _;
+        let solid = boxed();
+        let held = hold(solid.clone());
+        let top = solid.face_at(Vec3::new(5.0, 10.0, 30.0), 1e-6).unwrap();
+        let plane = solidcore_record::Plane { origin: Vec3::new(5.0, 0.0, 0.0), x: Vec3::new(0.0, 1.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
+        let want = crate::split_faces(&solid, &[top], &crate::SplitTool::Plane(plane)).unwrap();
+        let tool = solidcraft_kernel_api::HeldSplitTool::Plane(plane);
+        let made = LoopbackKernel.split_faces(held.held_body().unwrap(), &[top as u64], &tool).unwrap().unwrap();
+        let (got, map) = crate::adopt::split_faces(made, &held).unwrap();
+        assert_eq!((got.face_count(), want.face_count()), (7, 7));
+        assert_eq!(map.iter().filter(|&&f| f == top).count(), 2, "the top, in two pieces");
+        assert_eq!(want.split_keep().len(), 1, "one line across the top");
+        assert_eq!(got.split_keep(), want.split_keep());
+        assert!(got.regularization_protected && want.regularization_protected, "an authored boundary");
+    }
+
     #[test]
     fn a_body_held_already_is_held_as_it_is() {
         let held = hold(boxed());

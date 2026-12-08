@@ -174,6 +174,28 @@ pub struct StateCount {
     pub count: usize,
 }
 
+/// What one view's lines count toward its sheet's record limit.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ViewRecords {
+    /// The view, by id.
+    pub view: String,
+    /// The records its lines count, whether they are on the sheet or were refused at the limit.
+    pub records: usize,
+}
+
+/// What one sheet holds of a paper scene's record limit: an export refuses a sheet over it.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SheetRecords {
+    /// The sheet, by id.
+    pub sheet: String,
+    /// The records of everything drawn on it: views, dimensions, notes, tables, the border, the text's fonts.
+    pub records: usize,
+    /// The most a sheet holds.
+    pub limit: usize,
+    /// Each view with lines, in id order.
+    pub views: Vec<ViewRecords>,
+}
+
 /// What `drawing.check` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct CheckResult {
@@ -188,6 +210,8 @@ pub struct CheckResult {
     pub coverage: Vec<Coverage>,
     /// Each state found, with how many, in the schema's order.
     pub coverage_counts: Vec<StateCount>,
+    /// Each sheet checked, in sheet order, with what it holds of the record limit.
+    pub records: Vec<SheetRecords>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
