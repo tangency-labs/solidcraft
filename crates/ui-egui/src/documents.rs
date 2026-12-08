@@ -9334,9 +9334,15 @@ mod tests {
         switch(&mut a, 1);
         a.run("solid.box", json!({"length": 7, "width": 7, "height": 7, "corner": [40, 0, 0]})).unwrap();
         assert!(a.agent_chat.is_busy_on_tab(tab0));
-        assert!(a.docs.slot(0).unwrap().session.model.state().bodies.iter().any(|b| b.body.holds_kernel_form()), "busy shared turn keeps forms on switch");
+        assert!(
+            a.docs.slot(0).unwrap().session.model.state().bodies.iter().any(|b| b.body.holds_kernel_form()),
+            "busy shared turn keeps forms on switch"
+        );
         release_idle_background_forms(&mut a);
-        assert!(a.docs.slot(0).unwrap().session.model.state().bodies.iter().any(|b| b.body.holds_kernel_form()), "retry must not release while shared turn is busy");
+        assert!(
+            a.docs.slot(0).unwrap().session.model.state().bodies.iter().any(|b| b.body.holds_kernel_form()),
+            "retry must not release while shared turn is busy"
+        );
         crate::agent_chat::disconnect(&mut a);
         assert!(!a.agent_chat.is_busy_on_tab(tab0));
         assert!(
