@@ -2044,8 +2044,8 @@ impl JsonSchema for PatternAxis {
 
 /// Plane at Angle's `axis`, as `features::plane_angle` reads it: an [`AxisLine`], or a sketch
 /// line `{sketch, curve}` (or as saved, `{type: "sketch_curve", …}`) that the plane goes through
-/// and follows (#17274). Kept as given, for the handler, which checks that the sketch and line
-/// exist and that no `base` is given with a sketch line.
+/// and follows (#17274), with or without a `base` (#28545). Kept as given, for the handler, which
+/// checks that the sketch and line exist.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlaneAxis(pub Value);
 
