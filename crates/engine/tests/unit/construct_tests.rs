@@ -412,6 +412,37 @@ fn axis_through_an_edge() {
     assert!(s.execute("construct.axis.edge", &json!({"edge": {"edge": [65, 0, 10]}})).is_err());
 }
 
+/// Every axis reports the command that made it and the parameter each of its saved references
+/// belongs under (`picked_axis_refs`), which is what Edit Feature fills the command's form from.
+#[test]
+fn every_axis_kind_reports_its_command_and_reference_parameters() {
+    use solidcraft_doc::construct::{AxisDef, GeoRef};
+    let mut s = part();
+    for (command, params) in [
+        ("construct.axis.through_cylinder", json!({"face": {"face": [65, 0, 5]}})),
+        ("construct.axis.normal_to_face", json!({"face": {"face": [10, 10, 20]}, "point": {"point": [10, 10, 25]}})),
+        ("construct.axis.two_planes", json!({"a": {"plane": "XZ"}, "b": {"plane": "YZ"}})),
+        ("construct.axis.two_points", json!({"a": {"vertex": [0.5, 0.5, 0.5]}, "b": {"point": [30, 30, 30]}})),
+        ("construct.axis.edge", json!({"edge": {"edge": [20, 0, 0]}})),
+    ] {
+        let id = run(&mut s, command, params)["feature"].as_u64().unwrap();
+        let solidcraft_doc::FeatureKind::ConstructionAxis { def } = &s.doc.feature(id).unwrap().kind else {
+            panic!("{command}: not a construction axis");
+        };
+        let (found, refs) = crate::cmd::picked_axis_refs(def);
+        assert_eq!(found, command);
+        let (keys, saved): (&[&str], &[&GeoRef]) = match def {
+            AxisDef::ThroughFace { face } => (&["face"], &[face]),
+            AxisDef::NormalToFace { face, point } => (&["face", "point"], &[face, point]),
+            AxisDef::TwoPlanes { a, b } => (&["a", "b"], &[a, b]),
+            AxisDef::TwoPoints { a, b } => (&["a", "b"], &[a, b]),
+            AxisDef::Edge { edge } => (&["edge"], &[edge]),
+        };
+        assert_eq!(refs.iter().map(|(key, _)| *key).collect::<Vec<_>>(), keys, "{command}");
+        assert!(refs.iter().zip(saved).all(|((_, reference), saved)| reference == saved), "{command}: {refs:?}");
+    }
+}
+
 #[test]
 fn axis_through_an_edge_of_one_of_several_bodies_sharing_its_name() {
     // A bar along X and a wall along Y, members of one Frame Member feature, so their edges share names. An axis

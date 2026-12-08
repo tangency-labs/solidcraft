@@ -19,8 +19,8 @@ use std::sync::{Arc, OnceLock};
 
 use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcraft_geom::tess::TessPlan;
 use solidcraft_geom::{Mesh, UnitVec3, regions_apart};
+use solidcraft_kernel::api::TessPlan;
 use solidcraft_kernel::api::record::brep::part::Contact;
 use solidcraft_kernel::{self as kernel, Body, BoolOp};
 use solidcraft_sketch::{CurveKind, Profile, SolveReport, find_profiles};
@@ -913,11 +913,7 @@ impl ModelBody {
     /// see [`crate::display_quality::refinement_for`]). Step 0 is the cached plan at `q`; finer
     /// steps are made on each call and kept by the viewport, which evicts them when it runs over
     /// its budget. `None` when the body has no plan at that step.
-    pub fn refined_display(
-        &self,
-        q: crate::display_quality::DisplayQuality,
-        k: u8,
-    ) -> Option<(Arc<solidcraft_kernel::services::tess::TessPlan>, Arc<Mesh>)> {
+    pub fn refined_display(&self, q: crate::display_quality::DisplayQuality, k: u8) -> Option<(Arc<TessPlan>, Arc<Mesh>)> {
         if k == 0 {
             return Some((self.display_plan_at(q)?, self.plan_mesh_at(q)?));
         }
@@ -928,32 +924,22 @@ impl ModelBody {
     /// what [`ModelBody::refinement_identity`] names: a rigidly placed copy's definition, or the
     /// body itself. Every placement of a part, and every pose a motion study moves it to, is
     /// drawn from the one refinement ([`ModelBody::refined_in_place`]).
-    pub fn refined_source(
-        &self,
-        q: crate::display_quality::DisplayQuality,
-        k: u8,
-    ) -> Option<(Arc<solidcraft_kernel::services::tess::TessPlan>, Arc<Mesh>)> {
+    pub fn refined_source(&self, q: crate::display_quality::DisplayQuality, k: u8) -> Option<(Arc<TessPlan>, Arc<Mesh>)> {
         let body = self.mesh_placement.as_deref().map_or(&self.body, placed_mesh::PlacedMesh::body);
-        let plan = match body.mesh_plan(&solidcraft_kernel::MeshTolerance { chord: q.refined_chord(body.size(), k), angle: Some(q.refined_angle(k)) })
-        {
-            Ok(plan) => plan,
+        match body.mesh_plan_and_mesh(&solidcraft_kernel::MeshTolerance { chord: q.refined_chord(body.size(), k), angle: Some(q.refined_angle(k)) }) {
+            Ok((plan, mesh)) => Some((plan, Arc::new(mesh))),
             Err(e) => {
                 log::debug!("{}: no display plan refined {k} steps ({e})", self.name);
-                return None;
+                None
             }
-        };
-        let mesh = body.mesh_of(&plan).ok()?;
-        Some((Arc::new(plan), Arc::new(mesh)))
+        }
     }
 
     /// A refinement [`ModelBody::refined_source`] made, in this body's place: moved by its
     /// placement, or the very same plan and mesh for a body that is its own definition.
-    pub fn refined_in_place(
-        &self,
-        (plan, mesh): &(Arc<solidcraft_kernel::services::tess::TessPlan>, Arc<Mesh>),
-    ) -> (Arc<solidcraft_kernel::services::tess::TessPlan>, Arc<Mesh>) {
+    pub fn refined_in_place(&self, (plan, mesh): &(Arc<TessPlan>, Arc<Mesh>)) -> (Arc<TessPlan>, Arc<Mesh>) {
         match self.mesh_placement.as_deref() {
-            Some(placed) => (Arc::new(plan.transformed(placed.transform())), Arc::new(placed.moved(mesh))),
+            Some(placed) => (Arc::new(solidcraft_kernel::transformed_plan(plan, placed.transform())), Arc::new(placed.moved(mesh))),
             None => (plan.clone(), mesh.clone()),
         }
     }
