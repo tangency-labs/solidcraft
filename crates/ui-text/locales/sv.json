@@ -17,7 +17,6 @@
   "prefs.context_menu_ring": "Snabbmeny · håll nedtryckt för radialmenyn",
   "prefs.cpu": "CPU (programvara)",
   "prefs.curved_surfaces": "Krökta ytor",
-  "prefs.cut_preview_tint_help": "En förhandsvisning fyller det material som en funktion tar bort, och den form den ersätter, med ett rött genomskinligt spöke. När det är av är fyllningarna helt genomskinliga och bara deras konturer ritas.",
   "prefs.dark_parts_shading_help": "Skuggar vyn i linjärt ljus med en mjuk himmelsfyllnad, så att mörka ytor behåller en gradient i stället för att bli svarta",
   "prefs.dialog_buttons": "Dialogknappar",
   "prefs.dialogs": "Dialogrutor",
