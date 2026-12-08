@@ -1030,6 +1030,61 @@ fn extend_and_break_a_projected_edge_stay_live() {
     assert!((reach(&sk) + 5.0).abs() < 1e-6);
 }
 
+/// The rest of a projected edge's life after a live trim (#8979): one undo step, save and
+/// reload, Break Link making the pieces plain geometry, and the last piece going with its source.
+#[test]
+fn a_live_trimmed_edge_undoes_reloads_and_breaks_free() {
+    let mut s = Session::default();
+    let (sid, bottom, _) = top_face_sketch(&mut s);
+    run(&mut s, "sketch.line", json!({"points": [[10, -5], [10, 10]], "ids": ["cut"]}));
+    let before = s.doc.to_json();
+    let undo = s.undo.len();
+    let r = run(&mut s, "sketch.trim", json!({"curve": bottom, "at": [5, 0]}));
+    let piece = r["result"]["trimmed"].as_str().unwrap().to_string();
+    assert_eq!(s.undo.len(), undo + 1, "one undo step");
+    // Save and reload: the piece still names its source, and the source stays hidden.
+    let reloaded = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let sk = reloaded.doc.sketch(sid).unwrap();
+    assert_eq!(sk.curves[sk.curve_index(&piece).unwrap()].cut_from.as_deref(), Some(bottom.as_str()));
+    assert!(sk.cut_source_of(sk.curve_index(&bottom).unwrap()));
+    // Undo puts the edge back whole.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "sketch.trim", json!({"curve": bottom, "at": [5, 0]}));
+    // Deleting the only piece takes the hidden source with it, and the link stays for the rest.
+    run(&mut s, "sketch.delete", json!({"entities": [piece]}));
+    let sk = s.doc.sketch(sid).unwrap();
+    assert!(sk.curve_index(&bottom).is_none() && sk.curves.iter().all(|c| c.cut_from.is_none()));
+    assert_eq!(sk.links.len(), 1, "the link stays for its other edges");
+    // Break Link after a trim leaves the pieces, free, and no hidden source.
+    run(&mut s, "edit.undo", json!({}));
+    let link = s.doc.sketch(sid).unwrap().links[0].id.clone();
+    run(&mut s, "sketch.break_link", json!({"link": link}));
+    let sk = s.doc.sketch(sid).unwrap();
+    assert!(sk.curves.iter().all(|c| c.link.is_none() && c.cut_from.is_none()), "plain geometry now");
+    assert!(sk.curve_index(&bottom).is_none(), "the hidden source is gone");
+    assert!(sk.curve_index(&piece).is_some(), "the piece stays where it was");
+}
+
+/// A projected spline and projected text are refused for a live cut, with the way out named.
+#[test]
+fn live_cut_refuses_what_it_cannot_follow() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Source"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 8], [20, 0], [30, 8]], "ids": ["s1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Target"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"sketch": "Source", "curve": "s1"}]}));
+    let sk = s.doc.sketch(s.active_sketch.unwrap()).unwrap();
+    let id = sk.curves.iter().find(|c| c.link.is_some() && c.kind.is_freeform()).unwrap().id.clone();
+    let before = s.doc.to_json();
+    for cmd in ["sketch.trim", "sketch.break"] {
+        let e = s.execute(cmd, &json!({"curve": id, "at": [10, 8]})).unwrap_err().to_string();
+        assert!(e.contains("Break Link"), "{cmd}: {e}");
+    }
+    assert_eq!(s.doc.to_json(), before, "a refusal changes nothing");
+}
+
 /// The sketch's curves as evaluated (after its links were refreshed): (id, construction).
 fn evaluated_curves(s: &Session, id: u64) -> Vec<(String, bool)> {
     s.model.state().sketch(id).unwrap().sketch.curves.iter().map(|c| (c.id.clone(), c.construction)).collect()

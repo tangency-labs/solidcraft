@@ -2203,6 +2203,7 @@ impl Sketch {
             self.remove_curves(&[second]);
             // Constraints on the dropped line go with it, and are reported as a rebuild's are.
             let dropped = before.into_iter().filter(|c| !self.constraints.iter().any(|k| &k.id == c)).collect();
+            self.release_cut_pieces();
             return Ok((LinkUpdate { rebuilt: true, dropped }, None));
         }
         // Rebuild: new entities, and what the sketch held on the old ones moves to them. A curve
@@ -2239,6 +2240,7 @@ impl Sketch {
                 }
             }
         }
+        self.release_cut_pieces();
         Ok((LinkUpdate { rebuilt: true, dropped }, in_order()))
     }
 
@@ -2438,6 +2440,19 @@ impl Sketch {
         if self.link(id).is_none() {
             return Err(SketchError::Unknown(id.into()));
         }
+        // The hidden sources of cut pieces (#8979) go: the pieces stand for them, and become
+        // ordinary geometry where they lie.
+        let sources: Vec<usize> =
+            (0..self.curves.len()).filter(|&i| self.curves.get(i).is_some_and(|c| c.link.as_deref() == Some(id)) && self.cut_source_of(i)).collect();
+        if !sources.is_empty() {
+            let gone: Vec<String> = sources.iter().filter_map(|&i| self.curves.get(i).map(|c| c.id.clone())).collect();
+            for c in &mut self.curves {
+                if c.cut_from.as_ref().is_some_and(|f| gone.contains(f)) {
+                    c.cut_from = None;
+                }
+            }
+            self.remove_curves(&sources);
+        }
         for c in &mut self.curves {
             if c.link.as_deref() == Some(id) {
                 c.link = None;
@@ -2459,6 +2474,17 @@ impl Sketch {
         }
         self.links.retain(|l| l.id != id);
         Ok(())
+    }
+
+    /// Pieces cut from a linked curve that a rebuild took away (#8979) become ordinary curves of
+    /// the sketch where they lie: they no longer name a source.
+    pub(crate) fn release_cut_pieces(&mut self) {
+        let linked: std::collections::BTreeSet<String> = self.curves.iter().filter(|c| c.link.is_some()).map(|c| c.id.clone()).collect();
+        for c in &mut self.curves {
+            if c.cut_from.as_ref().is_some_and(|f| !linked.contains(f)) {
+                c.cut_from = None;
+            }
+        }
     }
 
     /// Remove links that no longer own any curve or point.
