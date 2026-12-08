@@ -4,8 +4,9 @@
 //! Only builds with the `backend-loopback` feature have this module, and no build we ship turns
 //! it on. In such a build, `SOLIDCRAFT_KERNEL=loopback` holds every solid body solidcore makes
 //! ([`hold`]) behind the held-body handle ([`crate::Body::held`]'s cell), the way a body another
-//! kernel made is held: the body keeps its own form (here, solidcore's body), answers what a
-//! viewport asks from that form, and its record is made only when something reads it. Every
+//! kernel made is held: the body keeps its own form (here, solidcore's body made again from
+//! what solidcore's adapter exports, the record and the history: [`Loopback::of`]), answers
+//! what a viewport asks from that form, and its record is made only when something reads it. Every
 //! such read is counted by the line that asked ([`crate::record_reads`]).
 //!
 //! That makes two measurements possible with no second kernel:
