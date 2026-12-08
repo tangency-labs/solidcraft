@@ -1327,7 +1327,8 @@ impl Annotation {
     /// balloon's number its parts list and the design's parts.
     fn reads_document(&self) -> bool {
         match self {
-            Annotation::Dimension(_) => false,
+            // A model annotation's dimension shows the model dimension's tolerance.
+            Annotation::Dimension(d) => matches!(d.from_model, Some(solidcraft_doc::drawing::dimension::ModelDimension::Annotation { .. })),
             Annotation::Note(note, _) => note.hardware.is_some() || note.content.0.iter().any(|part| matches!(part, Part::Field { .. })),
             Annotation::Balloon(_) => true,
         }
