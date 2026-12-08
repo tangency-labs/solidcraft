@@ -2038,6 +2038,7 @@ impl Model {
         // One saved with the pose `doc` gives it is `doc`'s result as it is.
         let posed = doc.features.iter().zip(&results).any(|(f, r)| !r.skipped && pose_only(f) && !poses.contains_key(&f.id));
         let skip_unkept_eval = final_only
+            && fingerprints_match
             && unkept > 0
             && !posed
             && !any_errored
@@ -2713,5 +2714,10 @@ mod tests {
         let err_fallback = Model::adopt_final_only(&err_doc, &err_thinned).expect("errored falls back cleanly");
         assert!(err_fallback.last_recomputed > 0);
         assert_eq!(err_fallback.results[1].error, err_model.results[1].error);
+
+        // 8. When fingerprints are not asked to match (`another-build` mode), the final-only fast path must refuse.
+        let another_build = Model::adopt_inner(&doc, &thinned, false, true).expect("fingerprints_match=false falls back cleanly");
+        assert!(another_build.last_recomputed > 0);
+        assert!(!another_build.has_unkept());
     }
 }
