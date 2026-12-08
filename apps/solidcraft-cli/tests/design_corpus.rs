@@ -108,11 +108,11 @@ fn body_names_saved_before_exact_history_open_marked_and_evaluate() {
 
 /// Flat faces that can't take an attached sketch yet, by cause: (design, body, the faces'
 /// planes as outward normal and distance from the origin, or every flat face of the body,
-/// issue). Face indices are not used: they can change between builds. Each issue has an
-/// ignored test below that checks its faces; a listed plane whose face attaches fails the main
-/// check until it is removed from here.
+/// issue). Face indices are not used: they can change between builds. A listed plane whose face
+/// attaches fails the main check until it is removed from here. Empty now: the last entry, the
+/// lid of #616 under #628, attaches on every flat face.
 type Planes = &'static [([f64; 3], f64)];
-const NO_ATTACHMENT_YET: [(&str, &str, Option<Planes>, u32); 1] = [("issue-616-lid-ribs", "Lid", None, 628)];
+const NO_ATTACHMENT_YET: [(&str, &str, Option<Planes>, u32); 0] = [];
 
 /// The issue a face is listed under, and whether it is listed by its plane (not as every face).
 fn known_without_attachment(design: &str, body: &str, normal: [f64; 3], distance: f64) -> Option<(u32, bool)> {
@@ -195,7 +195,7 @@ fn flat_face_attachments() -> Vec<(String, String, usize, Option<(u32, bool)>, O
             }
             match s.execute("construct.plane.offset", &json!({"base": plane, "offset": 5})) {
                 Ok(_) => undo_to(&mut s, before),
-                Err(e) => problem = Some(problem.map_or(String::new(), |p| p + "; ") + &format!("construct.plane.offset: {e}")),
+                Err(e) => problem = Some(problem.map_or(String::new(), |p| p + "; ") + format!("construct.plane.offset: {e}").as_str()),
             }
             let known = known_without_attachment(&name, &body, normal, distance);
             out.push((name.clone(), body, index, known, problem));
@@ -222,21 +222,6 @@ fn every_flat_face_of_every_corpus_design_takes_an_attached_sketch() {
         })
         .collect();
     assert!(problems.is_empty(), "{} of {} faces:\n{}", problems.len(), all.len(), problems.join("\n"));
-}
-
-fn known_faces_attach(issue: u32) {
-    let problems: Vec<String> = flat_face_attachments()
-        .into_iter()
-        .filter(|(.., known, problem)| known.is_some_and(|(known, _)| known == issue) && problem.is_some())
-        .map(|(design, body, face, _, problem)| format!("{design}: {body} face {face}: {}", problem.unwrap_or_default()))
-        .collect();
-    assert!(problems.is_empty(), "{}", problems.join("\n"));
-}
-
-#[test]
-#[ignore = "fails until #628 is fixed"]
-fn faces_of_a_lid_with_joined_ribs_take_an_attached_sketch() {
-    known_faces_attach(628);
 }
 
 /// A small deterministic generator (xorshift).

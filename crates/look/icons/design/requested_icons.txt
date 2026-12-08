@@ -34,6 +34,7 @@ c_collinear	false
 c_concentric	false
 c_equal	false
 c_fix	false
+c_group	false
 c_horizontal	false
 c_hv	false
 c_midpoint	false
@@ -116,6 +117,7 @@ drawing_base_view	false
 drawing_centre_mark	false
 drawing_chamfer_note	false
 drawing_check	false
+drawing_datum	false
 drawing_detail_view	false
 drawing_dimension	false
 drawing_dimension_chain	false
@@ -157,6 +159,7 @@ emboss	false
 end_cap	false
 end_cap_inward	false
 end_cap_outward	false
+end_plate	false
 environment_map	false
 equation_curve	false
 eraser	false
@@ -166,6 +169,7 @@ export	false
 export_tray	false
 extend	false
 extrude	false
+extrude_cut	false
 eye	false
 fastener	false
 feature_group	false
@@ -209,6 +213,7 @@ intersection_curve	false
 iso_analysis	false
 iso_curve	false
 isolate	false
+jog	false
 joint	false
 joint_origin	false
 kofi	false
@@ -238,6 +243,7 @@ offset_face	false
 open	false
 orbit	false
 origin	false
+overhang_analysis	false
 pan	false
 panel_dock_bottom	false
 panel_dock_left	false
@@ -289,6 +295,7 @@ prefs_graphics	false
 prefs_layout	false
 prefs_mouse3d	false
 prefs_navigation	false
+prefs_pen	false
 prefs_plugins	false
 prefs_shortcuts	false
 prefs_sketch	false
@@ -426,13 +433,10 @@ update	false
 warning	false
 web	false
 weld	false
-weld_both_sides	false
 weld_face_concave	false
 weld_face_convex	false
 weld_face_flat	false
 weld_flag_tack	false
-weld_new_bead	false
-weld_tangent_chain	false
 weld_type_fillet	false
 weld_type_groove	false
 weld_type_spot	false

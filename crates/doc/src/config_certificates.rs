@@ -514,6 +514,11 @@ impl<'a> ExactSketchCurves<'a> {
 }
 
 impl ExactSketchCurves<'_> {
+    /// Whether there are any analytic sketch curves for [`Self::find_all_along`] to match.
+    pub(crate) fn has_analytic_candidates(&self) -> bool {
+        !self.segments.is_empty()
+    }
+
     /// The sketch curves a generated segment is drawn on: [`find_along`](Self::find_along)'s one
     /// curve, else every drawn curve that contains it or runs along and overlaps it (projections
     /// only where no drawn curve does), in the sketch's order. A segment two coincident curves

@@ -1,0 +1,103 @@
+# The Mac App Store build (issue #26091): SolidCraft.app with the `mas` feature, sandboxed and
+# signed for the store, in a signed installer package (packaging/macos/mas.sh).
+#
+# Manual only: it never runs on a push, a pull request or a schedule. Without the store secrets
+# (MAS_APP_CERT_PEM, MAS_INSTALLER_CERT_PEM, MAS_API_KEY_ID, MAS_API_KEY_P8, with the existing
+# APPLE_API_ISSUER and APPLE_TEAM_ID) it skips and says so in the summary, unless `adhoc` asks for
+# an ad-hoc signed sandboxed app to try on a Mac. `upload` sends the package to App Store Connect
+# (TestFlight); it is off unless ticked.
+#
+#   gh workflow run mas-build.yml --ref main
+name: Mac App Store build
+
+on:
+  workflow_dispatch:
+    inputs:
+      upload:
+        description: "Upload the signed package to App Store Connect (TestFlight)"
+        type: boolean
+        default: false
+      adhoc:
+        description: "Without the store certificates: build the sandboxed app ad-hoc signed, to try on a Mac"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mas-build
+  cancel-in-progress: false
+
+jobs:
+  mas:
+    name: Mac App Store package
+    runs-on: blacksmith-6vcpu-macos-15
+    timeout-minutes: 150
+    env:
+      HAVE_SECRETS: ${{ secrets.MAS_APP_CERT_PEM != '' && secrets.MAS_INSTALLER_CERT_PEM != '' && secrets.MAS_API_KEY_ID != '' && secrets.MAS_API_KEY_P8 != '' && secrets.APPLE_API_ISSUER != '' && secrets.APPLE_TEAM_ID != '' }}
+      ADHOC: ${{ inputs.adhoc }}
+      UPLOAD: ${{ inputs.upload }}
+    steps:
+      - name: Decide what runs
+        run: |
+          if [ "$ADHOC" = true ]; then
+            echo "MODE=adhoc" >>"$GITHUB_ENV"
+            echo "Ad-hoc signed sandboxed app, not for the store." >>"$GITHUB_STEP_SUMMARY"
+          elif [ "$HAVE_SECRETS" = true ]; then
+            echo "MODE=store" >>"$GITHUB_ENV"
+          else
+            echo "MODE=skip" >>"$GITHUB_ENV"
+            echo "The Mac App Store secrets aren't set (issue #26091 lists them): nothing built." >>"$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.MODE != 'skip'
+      - uses: dtolnay/rust-toolchain@1.99.1
+        if: env.MODE != 'skip'
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        if: env.MODE != 'skip'
+        with:
+          key: mas
+      - name: Version
+        if: env.MODE != 'skip'
+        run: |
+          . packaging/env.sh
+          {
+            echo "SOLIDCRAFT_VERSION=$VERSION"
+            echo "SOLIDCRAFT_BUILD_DATE=$(date -u +%F)"
+            echo "MAS_BUILD_NUMBER=$GITHUB_RUN_NUMBER"
+          } >>"$GITHUB_ENV"
+      - name: Set up the store certificates, API key and provisioning profiles
+        if: env.MODE == 'store'
+        env:
+          MAS_APP_CERT_PEM: ${{ secrets.MAS_APP_CERT_PEM }}
+          MAS_INSTALLER_CERT_PEM: ${{ secrets.MAS_INSTALLER_CERT_PEM }}
+          MAS_API_KEY_ID: ${{ secrets.MAS_API_KEY_ID }}
+          MAS_API_KEY_P8: ${{ secrets.MAS_API_KEY_P8 }}
+          MAS_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: packaging/macos/mas-signing.sh --setup
+      - name: Build, sign and package
+        if: env.MODE != 'skip'
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          MAS_API_KEY_ID: ${{ secrets.MAS_API_KEY_ID }}
+          MAS_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          args=()
+          if [ "$MODE" = adhoc ]; then args+=(--adhoc); fi
+          if [ "$MODE" = store ] && [ "$UPLOAD" = true ]; then args+=(--upload); fi
+          packaging/macos/mas.sh "${args[@]}"
+      - name: Remove the keychain, API key and profiles
+        if: always() && env.MODE == 'store'
+        run: packaging/macos/mas-signing.sh --cleanup
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: env.MODE != 'skip'
+        with:
+          name: mas-${{ env.MODE }}
+          path: |
+            dist/release/*-mas.pkg
+            dist/release/*-mas-adhoc.zip
+          if-no-files-found: error

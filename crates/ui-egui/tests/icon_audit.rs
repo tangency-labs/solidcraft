@@ -23,7 +23,10 @@ fn click(h: &mut Harness, handle: &str) {
 
 fn escape(h: &mut Harness) {
     h.step(&json!({"key":"Escape"})).unwrap();
-    h.call("ui.menu", json!({"close":true}));
+    // What `ui.menu {"close":true}` does, without the frames a control call settles with: the
+    // Escape step has just run them, and the next surface runs its own. This test closes about
+    // 2,500 surfaces, so those frames took about 40 s of its 5 minutes (#25666).
+    solidcraft_ui_egui::context_menu::close(&mut h.app);
     h.app.params = None;
     h.app.design_properties = None;
 }
@@ -341,7 +344,14 @@ fn assistant(h: &mut Harness, requested: &mut BTreeMap<String, bool>) {
     use solidcraft_ui_egui::agent_chat::{Item, backend::ToolStatus};
     h.call("ui.agent_chat", json!({"features":true,"open":true,"picker":false,"width":440}));
     h.app.agent_chat.items = vec![
-        Item::User { text: "Round the plate edges".into(), image: false, pictures: vec![], context: Default::default(), files: vec![] },
+        Item::User {
+            text: "Round the plate edges".into(),
+            image: false,
+            pictures: vec![],
+            context: Default::default(),
+            files: vec![],
+            quotes: vec![],
+        },
         Item::Tool {
             id: "audit".into(),
             title: "solid.fillet".into(),
@@ -373,8 +383,8 @@ fn panels(h: &mut Harness, requested: &mut BTreeMap<String, bool>) {
         }
         let info = command.info(&h.app.session);
         let surface = format!("tool panel:{} enabled={} reason={:?}", command.id, info.enabled, info.disabled_reason);
+        // The call settles: its frames draw the panel, so it needs none of its own here.
         assert_eq!(h.call("ui.start", json!({"command":command.id}))["ok"], true, "{}", command.id);
-        h.frames(2);
         collect(h, &surface, requested);
         escape(h);
     }

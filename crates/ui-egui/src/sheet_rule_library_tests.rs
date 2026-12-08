@@ -125,9 +125,9 @@ fn a_rule_pack_imports_into_the_personal_rules_and_they_export_as_one() {
     let written = std::fs::read(&out).unwrap();
     let back = solidcraft_engine::doc::sheet_library::read(&written).unwrap();
     assert_eq!(back.pack.rules.iter().map(|r| r.rule.clone()).collect::<Vec<_>>(), rules);
-    // A rule that unfolds from a chart's 90° value exports with the K-factor it works out to. One
-    // whose value reads a design's parameter has none outside that design: left out and named,
-    // never written with its stored K-factor (#6794).
+    // A rule that unfolds from a chart's 90° value keeps its `unfold_method` and `unfold_value`
+    // on export (alongside the K-factor it works out to). One whose value reads a design's
+    // parameter cannot be worked out outside that design: left out and named (#6794, #25852).
     let chart = |name: &str, value: &str| solidcraft_engine::doc::sheet::SheetRule {
         thickness: "2 mm".into(),
         bend_radius: "2 mm".into(),
@@ -141,10 +141,26 @@ fn a_rule_pack_imports_into_the_personal_rules_and_they_export_as_one() {
     h.step(&json!({"click":{"handle":"dialog:sheet.library:export"}})).unwrap();
     h.frames(4);
     let back = solidcraft_engine::doc::sheet_library::read(&std::fs::read(&out).unwrap()).unwrap();
-    let k_of = |name: &str| back.pack.rules.iter().find(|r| r.rule.name == name).map(|r| r.rule.k_factor.parse::<f64>().unwrap_or(f64::NAN));
-    assert!(k_of("Chart 3.5").is_some_and(|k| (k - 0.432394487827058).abs() < 1e-12), "{:?}", k_of("Chart 3.5"));
-    assert_eq!(k_of("Chart BD90"), None);
+    let rule_of = |name: &str| back.pack.rules.iter().find(|r| r.rule.name == name).map(|r| &r.rule);
+    let exported = rule_of("Chart 3.5").expect("Chart 3.5 exported");
+    assert_eq!((exported.unfold_method.as_str(), exported.unfold_value.as_str()), ("deduction", "3.5 mm"));
+    let k = exported.k_factor.parse::<f64>().unwrap_or(f64::NAN);
+    assert!((k - 0.432394487827058).abs() < 1e-12, "{k}");
+    assert_eq!(rule_of("Chart BD90"), None);
     assert!(status(&h).contains("Chart BD90") && !status(&h).contains("Chart 3.5"), "{}", status(&h));
+    // Re-importing the exported pack into a clean personal rules store keeps `unfold_method` and
+    // `unfold_value` unchanged.
+    h.app.preferences.personal_sheet_rules = Default::default();
+    let chosen = out.to_string_lossy().into_owned();
+    h.app.services.pick_file = Some(Box::new(move |_, _| {
+        let result = Some(chosen.clone());
+        Box::pin(async move { result })
+    }));
+    h.step(&json!({"click":{"handle":"dialog:sheet.library:import"}})).unwrap();
+    h.frames(4);
+    let imported = h.app.preferences.personal_sheet_rules.sheet_rules().0;
+    let reimported = imported.iter().find(|r| r.name == "Chart 3.5").expect("Chart 3.5 re-imported");
+    assert_eq!((reimported.unfold_method.as_str(), reimported.unfold_value.as_str()), ("deduction", "3.5 mm"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

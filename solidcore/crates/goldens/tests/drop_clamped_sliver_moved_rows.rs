@@ -42,6 +42,7 @@
 
 use goldens::case::repo_root;
 use goldens::golden::{default_dir, diff, encode, read};
+use goldens::golden_format1;
 use goldens::{CaseContext, Output};
 
 include!("drop_clamped_sliver_moved_rows/main_values.rs");
@@ -289,21 +290,21 @@ fn main_values_are_mains_lines() {
     let golden = read(&default_dir(), UNIT).unwrap();
     for ((case, main, _, _), line) in MOVED.iter().zip(MAIN_LINES) {
         let want: serde_json::Value = serde_json::from_str(line).unwrap();
-        let got = encode(case, &Output::new().values("rec", main.to_vec()));
+        let got = golden_format1::encode(case, &Output::new().values("rec", main.to_vec()));
         assert_eq!(
-            diff(&want, &got, &[]),
+            golden_format1::diff(&want, &got, &[]),
             None,
             "{case}: main's values are not main's line"
         );
-        let ours = encode(case, &this_branch(case));
+        let out = this_branch(case);
         let committed = golden.get(*case).unwrap();
         assert_eq!(
-            diff(committed, &ours, &[]),
+            diff(committed, &encode(case, &out), &[]),
             None,
             "{case}: not the committed line"
         );
         assert!(
-            diff(&want, &ours, &[]).is_some(),
+            golden_format1::diff(&want, &golden_format1::encode(case, &out), &[]).is_some(),
             "{case}: the row did not move"
         );
     }
@@ -345,14 +346,14 @@ fn kept_rows_are_mains_bit_for_bit() {
     let golden = read(&default_dir(), UNIT).unwrap();
     for ((case, main), line) in KEPT.iter().zip(KEPT_LINES) {
         let want: serde_json::Value = serde_json::from_str(line).unwrap();
-        let mains = encode(case, &Output::new().values("rec", main.to_vec()));
+        let mains = Output::new().values("rec", main.to_vec());
         assert_eq!(
-            diff(&want, &mains, &[]),
+            golden_format1::diff(&want, &golden_format1::encode(case, &mains), &[]),
             None,
             "{case}: main's values are not main's line"
         );
         assert_eq!(
-            diff(golden.get(*case).unwrap(), &want, &[]),
+            diff(golden.get(*case).unwrap(), &encode(case, &mains), &[]),
             None,
             "{case}: the line moved"
         );

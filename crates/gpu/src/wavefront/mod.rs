@@ -1774,6 +1774,7 @@ impl ImageExecutor for Executor {
             face_appearances: faces,
             projected_pixel_tests: None,
             caustic_work: None,
+            estimated_work_units: None,
             cpu_workers: None,
             host_memory: None,
             geometry_bytes,
