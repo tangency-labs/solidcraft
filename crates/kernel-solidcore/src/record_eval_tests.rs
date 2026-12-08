@@ -1592,6 +1592,7 @@ mod differential {
     use solidcraft_geom::prelude::*;
     use solidcraft_kernel_services::brep::eval as svc;
     use solidcraft_kernel_services::brep::normal_section as svc_section;
+    use solidcraft_math::det::DetMath;
     use std::collections::BTreeMap;
 
     struct Rng(u64);
