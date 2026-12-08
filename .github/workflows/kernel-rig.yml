@@ -401,6 +401,9 @@ jobs:
         # needs splitting.
         group: ${{ fromJSON(needs.plan.outputs.groups) }}
     steps:
+      # The job's start, so the gate's optional runs end in time however long the setup takes.
+      - name: Note when the job started
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The build job's merge (its main commit), so the cases match the binary.
       - uses: ./.github/actions/merge-main
@@ -431,14 +434,15 @@ jobs:
         run: |
           # The gate's extra runs (on main's CLI, and the confirming runs with them) are optional: they
           # must leave every later area the time its own grading needs, and the job's 30 minutes room
-          # for the setup before this step and the uploads after it. So they end by 24 minutes after
-          # this step starts, and each area may use for them only its share of what is left once the
+          # for the uploads after this step. So they end by 26 minutes after the job started (the
+          # setup counts), and each area may use for them only its share of what is left once the
           # later areas' grading is set aside: their cases' time in main's recorded run (4 cases at a
-          # time, the ladder one at a time), twice for a slower change, and 30 s each to start. An area
+          # time, the ladder one at a time) and at least its longest case's, twice for a slower change,
+          # and 30 s each to start. An area
           # main has no recorded run of is set aside its cases' whole time limits (`timeout_s`, or
           # the rig's 180 s), 4 at a time, as nothing smaller is known of it. A case the extra runs
           # could not finish in is shown as not checked.
-          end=$(( $(date +%s) + 24 * 60 ))
+          end=$(( ${JOB_START:-$(date +%s)} + 26 * 60 ))
           needs() {
             python3 - "$@" <<'PY'
           import glob, json, math, sys
@@ -447,16 +451,16 @@ jobs:
               try:
                   rows = json.load(open(f"target/base/results/{area}/results.json"))
               except (OSError, ValueError):
-                  limits = 0
+                  limits = []
                   for expected in glob.glob(f"tests/kernel-cases/{area}/*/expected.json"):
                       try:
-                          limits += min(max(int(json.load(open(expected)).get("timeout_s") or 180), 180), 1800)
-                      except (OSError, ValueError, TypeError):
-                          limits += 180
-                  total += math.ceil(limits / (1 if area == "ladder" else 4)) + 30
+                          limits.append(min(max(int(json.load(open(expected)).get("timeout_s") or 180), 180), 1800))
+                      except (OSError, ValueError, TypeError, AttributeError):
+                          limits.append(180)
+                  total += math.ceil(max(sum(limits) / (1 if area == "ladder" else 4), max(limits, default=180))) + 30
                   continue
-              seconds = sum(float(r.get("process_seconds") or r.get("seconds") or 0) for r in rows if isinstance(r, dict))
-              total += math.ceil(2 * seconds / (1 if area == "ladder" else 4)) + 30
+              times = [float(r.get("process_seconds") or r.get("seconds") or 0) for r in rows if isinstance(r, dict)]
+              total += math.ceil(2 * max(sum(times) / (1 if area == "ladder" else 4), max(times, default=0))) + 30
           print(total)
           PY
           }
