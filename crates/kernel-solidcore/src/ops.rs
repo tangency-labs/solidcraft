@@ -301,7 +301,7 @@ pub(crate) fn inner_box(x: &Body) -> Option<solidcraft_geom::Aabb3> {
                 add_full_conic_extrema(&mut b, map_point(frame.origin), map_dir(frame.x_axis) * radii[0], map_dir(frame.y_axis) * radii[1]);
             }
             curve => {
-                if let Ok(eval) = solidcraft_kernel_services::brep::eval::CurveEval::new(curve) {
+                if let Ok(eval) = solidcore_ops::eval_curve::ExactCurve::read(curve) {
                     for i in 1..samples {
                         if let Some(p) = eval.point(t0 + (t1 - t0) * f64::from(i) / f64::from(samples)) {
                             let p = map_point([p.x, p.y, p.z]);

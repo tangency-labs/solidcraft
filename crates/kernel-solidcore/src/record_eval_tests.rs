@@ -762,7 +762,7 @@ fn the_flux_of_p_over_3_out_of_a_tetrahedron_is_its_volume() {
         let mut sum = 0.0;
         for of in faces {
             let face = &b.faces[of.face as usize];
-            let s = eval::SurfaceEval::new(&face.surface).unwrap();
+            let s = solidcore_ops::eval_surface::ExactSurface::new(&face.surface).unwrap();
             let loops: Vec<Vec<(&Curve2, bool)>> = face
                 .loops
                 .iter()
@@ -1878,7 +1878,7 @@ mod differential {
                     Curve::Line { .. } => rng.range(-2.0, 3.0),
                     _ => rng.range(-7.0, 7.0),
                 };
-                note(&mut stats, format!("{name} point"), pair(a.point(t), b.point(t).map(Vec3::from), |x, y| rel3(*x, *y)));
+                note(&mut stats, format!("{name} point"), pair(a.point(t), b.point(t), |x, y| rel3(*x, *y)));
                 note(&mut stats, format!("{name} derivs"), pair(a.derivs(t), b.derivs(t), |x, y| rel3(x.0, y.0).max(rel3(x.1, y.1))));
                 note(
                     &mut stats,

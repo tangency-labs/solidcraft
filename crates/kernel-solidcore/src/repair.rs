@@ -28,10 +28,10 @@
 //! When none of that applies, SMLib's full check (the one operations run on their results)
 //! decides the answer: "nothing to repair" only when it passes, else the tests it fails.
 
+use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b, Brep};
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_services::brep::eval::CurveEval;
 
 use crate::body::{Body, SurfaceKind};
 use crate::{Continuity, KernelError, Result};
@@ -574,7 +574,7 @@ struct Pair {
 /// An edge's points, evenly in its parameter (ends included).
 fn points(r: &Brep, e: u32, n: usize) -> Vec<Vec3> {
     let Some(edge) = r.edges.get(e as usize) else { return Vec::new() };
-    let Ok(c) = CurveEval::new(edge.parameters()) else { return Vec::new() };
+    let Ok(c) = ExactCurve::read(edge.parameters()) else { return Vec::new() };
     let [t0, t1] = edge.interval;
     (0..=n).filter_map(|k| c.point(t0 + (t1 - t0) * k as f64 / n as f64)).collect()
 }
@@ -583,7 +583,7 @@ fn points(r: &Brep, e: u32, n: usize) -> Vec<Vec3> {
 /// point on `b`), `None` where `b` cannot be evaluated.
 fn reach(r: &Brep, a: &[Vec3], b: u32) -> Option<f64> {
     let edge = r.edges.get(b as usize)?;
-    let c = CurveEval::new(edge.parameters()).ok()?;
+    let c = ExactCurve::read(edge.parameters()).ok()?;
     let ends = [c.point(edge.interval[0])?, c.point(edge.interval[1])?];
     a.iter()
         .map(|p| {
