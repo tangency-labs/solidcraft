@@ -3447,8 +3447,11 @@ fn body(
         render(ui, [ToolField::error_status("plugin_error", error)]);
     } else if let Some(why) = why_not
         && dialog.fields.is_some()
-        // Said at its field already.
-        && !field_errors.values().any(|(message, _)| message == why)
+        // Said at its field already; a message for no drawn field (an edit form's check of
+        // the whole input) still goes here.
+        && !field_errors.iter().any(|(key, (message, _))| {
+            message == why && dialog.fields.iter().flatten().any(|(field, _)| field.visible && &field.key == key)
+        })
         && shown(app, plugin)
         && !other_design
         && missing.is_empty()
