@@ -3,7 +3,13 @@
 use super::*;
 
 /// The original cavity assignment: every outer shell's winding is evaluated, in outer order.
-fn reference_assign(k: &Kernel, mesh: &TriMesh, outer: &[usize], volumes: &[f64], triangles: &[Vec<usize>]) -> Result<Vec<Vec<usize>>> {
+fn reference_assign(
+    k: &Kernel,
+    mesh: &TriMesh,
+    outer: &[usize],
+    volumes: &[f64],
+    triangles: &[Vec<usize>],
+) -> Result<Vec<Vec<usize>>> {
     let mut cavities = vec![Vec::new(); volumes.len()];
     for (i, &v) in volumes.iter().enumerate() {
         if v >= 0. {
@@ -20,14 +26,21 @@ fn reference_assign(k: &Kernel, mesh: &TriMesh, outer: &[usize], volumes: &[f64]
         let mut best: Option<(f64, usize)> = None;
         for &o in outer {
             k.check_cancelled("reconstruct mesh")?;
-            let contains = if outer.len() == 1 { true } else { winding(mesh, triangles.get(o).map_or(&[], Vec::as_slice), q)?.abs() > 0.5 };
+            let contains = if outer.len() == 1 {
+                true
+            } else {
+                winding(mesh, triangles.get(o).map_or(&[], Vec::as_slice), q)?.abs() > 0.5
+            };
             let size = volumes.get(o).copied().unwrap_or(f64::INFINITY);
             if contains && best.is_none_or(|(v, _)| size < v) {
                 best = Some((size, o));
             }
         }
         let (_, o) = best.ok_or_else(|| invalid("a cavity lies in no solid"))?;
-        cavities.get_mut(o).ok_or_else(|| invalid("missing cavity shell"))?.push(i);
+        cavities
+            .get_mut(o)
+            .ok_or_else(|| invalid("missing cavity shell"))?
+            .push(i);
     }
     Ok(cavities)
 }
@@ -35,13 +48,35 @@ fn reference_assign(k: &Kernel, mesh: &TriMesh, outer: &[usize], volumes: &[f64]
 fn add_box(mesh: &mut TriMesh, lo: [f64; 3], hi: [f64; 3], outward: bool) {
     let base = mesh.positions.len() as u32;
     for z in [lo[2], hi[2]] {
-        for (x, y) in [(lo[0], lo[1]), (hi[0], lo[1]), (hi[0], hi[1]), (lo[0], hi[1])] {
+        for (x, y) in [
+            (lo[0], lo[1]),
+            (hi[0], lo[1]),
+            (hi[0], hi[1]),
+            (lo[0], hi[1]),
+        ] {
             mesh.positions.push(Vec3::new(x, y, z));
         }
     }
-    let faces = [[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7], [1, 2, 6], [1, 6, 5]];
+    let faces = [
+        [0, 2, 1],
+        [0, 3, 2],
+        [4, 5, 6],
+        [4, 6, 7],
+        [0, 1, 5],
+        [0, 5, 4],
+        [2, 3, 7],
+        [2, 7, 6],
+        [3, 0, 4],
+        [3, 4, 7],
+        [1, 2, 6],
+        [1, 6, 5],
+    ];
     for [a, b, c] in faces {
-        mesh.triangles.push(if outward { [base + a, base + b, base + c] } else { [base + a, base + c, base + b] });
+        mesh.triangles.push(if outward {
+            [base + a, base + b, base + c]
+        } else {
+            [base + a, base + c, base + b]
+        });
     }
 }
 
@@ -62,15 +97,26 @@ fn run(mesh: &TriMesh) -> Run {
     }
     let groups = vec![Some(0); mesh.triangles.len()];
     let (_, volumes, triangles) = shells(mesh, &touching, &groups).unwrap();
-    let outer: Vec<_> = volumes.iter().enumerate().filter_map(|(i, &v)| (v > 0.).then_some(i)).collect();
+    let outer: Vec<_> = volumes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &v)| (v > 0.).then_some(i))
+        .collect();
     let k = Kernel::default();
     WINDING_COUNTS.with(|c| c.set((0, 0)));
     let new = assign_cavities(&k, mesh, &outer, &volumes, &triangles).map_err(|e| format!("{e:?}"));
     let new_counts = WINDING_COUNTS.with(std::cell::Cell::get);
     WINDING_COUNTS.with(|c| c.set((0, 0)));
-    let old = reference_assign(&k, mesh, &outer, &volumes, &triangles).map_err(|e| format!("{e:?}"));
+    let old =
+        reference_assign(&k, mesh, &outer, &volumes, &triangles).map_err(|e| format!("{e:?}"));
     let old_counts = WINDING_COUNTS.with(std::cell::Cell::get);
-    Run { new, old, new_counts, old_counts, outer }
+    Run {
+        new,
+        old,
+        new_counts,
+        old_counts,
+        outer,
+    }
 }
 
 fn parity(mesh: &TriMesh) -> Run {
@@ -102,7 +148,12 @@ fn random_nested_boxes_match_the_full_scan() {
             let lo = [rng.below(16), rng.below(16), rng.below(16)];
             let size = [1. + rng.below(12), 1. + rng.below(12), 1. + rng.below(12)];
             let outward = rng.below(3) != 0.;
-            add_box(&mut mesh, lo, [lo[0] + size[0], lo[1] + size[1], lo[2] + size[2]], outward);
+            add_box(
+                &mut mesh,
+                lo,
+                [lo[0] + size[0], lo[1] + size[1], lo[2] + size[2]],
+                outward,
+            );
         }
         let r = parity(&mesh);
         if r.new.is_ok() {
@@ -117,7 +168,16 @@ fn random_nested_boxes_match_the_full_scan() {
 #[test]
 fn a_point_at_the_margin_or_on_the_shell_is_not_filtered_wrongly() {
     // The box edge is 10, so the filter margin is 0.01: probe just either side of it and on the shell.
-    for x in [10., 9.999, 10.005, 10.01 - 1e-9, 10.01, 10.01 + 1e-9, 10.02, 11.] {
+    for x in [
+        10.,
+        9.999,
+        10.005,
+        10.01 - 1e-9,
+        10.01,
+        10.01 + 1e-9,
+        10.02,
+        11.,
+    ] {
         let mut mesh = TriMesh::default();
         add_box(&mut mesh, [0.; 3], [10.; 3], true);
         add_box(&mut mesh, [-50.; 3], [50.; 3], true);
@@ -125,7 +185,11 @@ fn a_point_at_the_margin_or_on_the_shell_is_not_filtered_wrongly() {
         let r = parity(&mesh);
         // On the shell the winding is a rounding-sensitive one half: only the far cases are asserted.
         if x == 9.999 || x == 11. {
-            assert_eq!(r.new.unwrap().iter().position(|c| !c.is_empty()), Some(if x < 10. { 0 } else { 1 }), "x {x}");
+            assert_eq!(
+                r.new.unwrap().iter().position(|c| !c.is_empty()),
+                Some(usize::from(x >= 10.)),
+                "x {x}"
+            );
         }
     }
 }
@@ -138,7 +202,10 @@ fn equal_volumes_keep_the_first_outer_shell() {
     add_box(&mut mesh, [-1.; 3], [11.; 3], true);
     add_box(&mut mesh, [2.; 3], [4.; 3], false);
     let r = parity(&mesh);
-    assert_eq!(r.new.unwrap().first().map(Vec::as_slice), Some([3].as_slice()));
+    assert_eq!(
+        r.new.unwrap().first().map(Vec::as_slice),
+        Some([3].as_slice())
+    );
 }
 
 #[test]
@@ -183,11 +250,14 @@ fn unusable_coordinates_fall_back_to_the_full_scan() {
     add_box(&mut mesh, [2.; 3], [4.; 3], false);
     let nan = [f64::NAN, 1., 1.];
     let volumes = [1000., 8000., -8.];
-    let triangles: Vec<Vec<usize>> = vec![(0..12).collect(), (12..24).collect(), (24..36).collect()];
+    let triangles: Vec<Vec<usize>> =
+        vec![(0..12).collect(), (12..24).collect(), (24..36).collect()];
     mesh.positions[16] = Vec3::new(nan[0], nan[1], nan[2]);
     let k = Kernel::default();
-    let new = assign_cavities(&k, &mesh, &[0, 1], &volumes, &triangles).map_err(|e| format!("{e:?}"));
-    let old = reference_assign(&k, &mesh, &[0, 1], &volumes, &triangles).map_err(|e| format!("{e:?}"));
+    let new =
+        assign_cavities(&k, &mesh, &[0, 1], &volumes, &triangles).map_err(|e| format!("{e:?}"));
+    let old =
+        reference_assign(&k, &mesh, &[0, 1], &volumes, &triangles).map_err(|e| format!("{e:?}"));
     assert_eq!(new, old);
 }
 
@@ -201,7 +271,12 @@ fn grid(outers: usize, holes: usize) -> TriMesh {
         add_box(&mut mesh, [x, y, 0.], [x + size, y + size, size], true);
         for h in 0..holes {
             let z = 1. + 2. * h as f64;
-            add_box(&mut mesh, [x + 1., y + 1., z], [x + 2.5, y + 2.5, z + 1.], false);
+            add_box(
+                &mut mesh,
+                [x + 1., y + 1., z],
+                [x + 2.5, y + 2.5, z + 1.],
+                false,
+            );
         }
     }
     mesh
@@ -212,8 +287,18 @@ fn the_box_filter_cuts_winding_work_by_a_large_factor() {
     let mesh = grid(36, 2);
     let r = parity(&mesh);
     assert_eq!(r.outer.len(), 36);
-    assert!(r.old_counts.0 >= 36 * 72 && r.new_counts.0 * 20 <= r.old_counts.0, "{:?} vs {:?}", r.new_counts, r.old_counts);
-    assert!(r.new_counts.1 * 20 <= r.old_counts.1, "{:?} vs {:?}", r.new_counts, r.old_counts);
+    assert!(
+        r.old_counts.0 >= 36 * 72 && r.new_counts.0 * 20 <= r.old_counts.0,
+        "{:?} vs {:?}",
+        r.new_counts,
+        r.old_counts
+    );
+    assert!(
+        r.new_counts.1 * 20 <= r.old_counts.1,
+        "{:?} vs {:?}",
+        r.new_counts,
+        r.old_counts
+    );
 }
 
 #[test]
@@ -221,7 +306,18 @@ fn the_box_filter_cuts_winding_work_by_a_large_factor() {
 fn bench_cavity_assignment_counts() {
     let mesh = grid(256, 3);
     let r = parity(&mesh);
-    println!("outer shells {}, cavities {}, triangles {}", r.outer.len(), 256 * 3, mesh.triangles.len());
-    println!("before: winding calls {}, triangles walked {}", r.old_counts.0, r.old_counts.1);
-    println!("after:  winding calls {}, triangles walked {}", r.new_counts.0, r.new_counts.1);
+    println!(
+        "outer shells {}, cavities {}, triangles {}",
+        r.outer.len(),
+        256 * 3,
+        mesh.triangles.len()
+    );
+    println!(
+        "before: winding calls {}, triangles walked {}",
+        r.old_counts.0, r.old_counts.1
+    );
+    println!(
+        "after:  winding calls {}, triangles walked {}",
+        r.new_counts.0, r.new_counts.1
+    );
 }

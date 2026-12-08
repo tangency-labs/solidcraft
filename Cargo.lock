@@ -6142,6 +6142,7 @@ dependencies = [
  "solidcore-deform",
  "solidcore-forms",
  "solidcore-kernel",
+ "solidcore-meshfit",
  "solidcore-numerics",
  "solidcore-offset",
  "solidcore-sweep",
@@ -6204,6 +6205,14 @@ dependencies = [
  "solidcore-failure",
  "spade",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcore-meshfit"
+version = "1.0.1"
+dependencies = [
+ "solidcore-kernel",
+ "spade",
 ]
 
 [[package]]
@@ -6651,14 +6660,11 @@ dependencies = [
  "cad-values",
  "rayon",
  "serde",
- "solidcore",
- "solidcore-convert",
  "solidcore-ops",
  "solidcore-record",
  "solidcraft-kernel",
  "solidcraft-kernel-api",
  "solidcraft-math",
- "spade",
  "thiserror 2.0.21",
 ]
 

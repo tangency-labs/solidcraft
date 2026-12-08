@@ -452,6 +452,7 @@ dependencies = [
  "solidcore-deform",
  "solidcore-forms",
  "solidcore-kernel",
+ "solidcore-meshfit",
  "solidcore-numerics",
  "solidcore-offset",
  "solidcore-sweep",
@@ -520,6 +521,14 @@ dependencies = [
  "solidcore-failure",
  "spade",
  "thiserror",
+]
+
+[[package]]
+name = "solidcore-meshfit"
+version = "1.0.1"
+dependencies = [
+ "solidcore-kernel",
+ "spade",
 ]
 
 [[package]]
