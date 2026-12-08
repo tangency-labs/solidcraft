@@ -1457,7 +1457,7 @@ fn held_projection(app: &SolveApp, active: u64, r: &Value) -> Option<(String, bo
     use solidcraft_engine::sketch::{LinkKind, LinkSource};
     let source = r.get("sketch")?.as_u64()?;
     let (curve, point) = (r.get("curve").and_then(Value::as_str), r.get("point").and_then(Value::as_str));
-    let sk = app.session.doc.sketch(active)?;
+    let sk = app.session.doc.sketch(active).ok()?;
     let link = sk.links.iter().find(|l| {
         l.kind == LinkKind::Project
             && match &l.source {
