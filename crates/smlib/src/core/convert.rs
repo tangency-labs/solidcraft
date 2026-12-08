@@ -1254,43 +1254,73 @@ fn good_weights(w: &[f64]) -> bool {
     w.iter().all(|&x| x > 0.0)
 }
 
+type ValidateResult<T> = std::result::Result<T, String>;
+
+fn surface_kind_name(t: i64) -> &'static str {
+    match t {
+        SURFACE_NURBS_I => "NURBS",
+        SURFACE_PLANE_I => "plane",
+        SURFACE_CYLINDER_I => "cylinder",
+        SURFACE_CONE_I => "cone",
+        SURFACE_SPHERE_I => "sphere",
+        SURFACE_TORUS_I => "torus",
+        SURFACE_BALL_PATCH_I => "ball patch",
+        _ => "unknown",
+    }
+}
+
 /// `GoodNurbsCurves`: one family of NURBS curves; with `optional`, a curve of count and order 0
 /// is none.
-fn good_nurbs_curves(count: &[i64], order: &[i64], cvs: &[f64], knots: &[f64], weights: &[f64], dim: i64, optional: bool) -> bool {
+fn good_nurbs_curves(
+    what: &str,
+    indices: Option<&[usize]>,
+    count: &[i64],
+    order: &[i64],
+    cvs: &[f64],
+    knots: &[f64],
+    weights: &[f64],
+    dim: i64,
+    optional: bool,
+) -> ValidateResult<()> {
     if count.len() != order.len() {
-        return false;
+        return Err(format!("{what}: NURBS count/order length mismatch"));
     }
     let (mut points, mut knot_total) = (0i64, 0i64);
-    for (&c, &o) in count.iter().zip(order) {
+    for (idx, (&c, &o)) in count.iter().zip(order).enumerate() {
         if optional && c == 0 && o == 0 {
             continue;
         }
         if !(2..=MAX_ORDER).contains(&o) || c < o || c > MAX_FLAT_LEN {
-            return false;
+            let report_idx = indices.and_then(|m| m.get(idx).copied()).unwrap_or(idx);
+            return Err(format!("{what} {report_idx}: invalid NURBS count {c} or order {o}"));
         }
         points += c;
         knot_total += c + o;
         if points > MAX_FLAT_LEN || knot_total > MAX_FLAT_LEN {
-            return false;
+            return Err(format!("{what}: NURBS total size exceeds limit"));
         }
     }
-    if i64::try_from(cvs.len()).ok() != Some(dim * points) || i64::try_from(knots.len()).ok() != Some(knot_total) {
-        return false;
+    if i64::try_from(cvs.len()).ok() != Some(dim * points) {
+        return Err(format!("{what}: NURBS control point array length mismatch"));
+    }
+    if i64::try_from(knots.len()).ok() != Some(knot_total) {
+        return Err(format!("{what}: NURBS knot array length mismatch"));
     }
     if !weights.is_empty() && (i64::try_from(weights.len()).ok() != Some(points) || !good_weights(weights)) {
-        return false;
+        return Err(format!("{what}: invalid NURBS weights"));
     }
     let mut k = 0usize;
-    for (&c, &o) in count.iter().zip(order) {
+    for (idx, (&c, &o)) in count.iter().zip(order).enumerate() {
         if optional && c == 0 {
             continue;
         }
         if !knots.get(k..).is_some_and(|s| good_knots(s, c, o)) {
-            return false;
+            let report_idx = indices.and_then(|m| m.get(idx).copied()).unwrap_or(idx);
+            return Err(format!("{what} {report_idx}: invalid NURBS knot vector"));
         }
         k += (c + o) as usize;
     }
-    true
+    Ok(())
 }
 
 /// One edge family's arrays (`GoodEdges`, `MakeEdgeCurve`).
@@ -1345,33 +1375,47 @@ impl<'a> EdgeIn<'a> {
 }
 
 /// `GoodEdges`: an edge family's ranges against its curves.
-fn good_edges(e: &EdgeIn<'_>, n: usize, n_vertices: usize) -> bool {
+fn good_edges(kind: &str, e: &EdgeIn<'_>, n: usize, n_vertices: usize) -> ValidateResult<()> {
     // a NURBS form is given for circles and ellipses only, one flag per edge, or for none
     if !e.form.is_empty() && (e.form.len() != n || !bits(e.form)) {
-        return false;
+        return Err(format!("{kind}s: invalid NURBS form flags"));
     }
-    if e.form.iter().zip(e.ty).any(|(&f, &t)| f == 1 && t != CURVE_CIRCLE_I && t != CURVE_ELLIPSE_I) {
-        return false;
+    for (i, (&f, &t)) in e.form.iter().zip(e.ty).enumerate() {
+        if f == 1 && t != CURVE_CIRCLE_I && t != CURVE_ELLIPSE_I {
+            return Err(format!("{kind} {i}: NURBS form on non-conic curve type {t}"));
+        }
     }
-    let Ok(last_vertex) = i64::try_from(n_vertices).map(|v| v - 1) else { return false };
-    if e.ty.len() != n
-        || Some(e.vertices.len()) != n.checked_mul(2)
-        || Some(e.range.len()) != n.checked_mul(2)
-        || !in_range(e.ty, CURVE_NURBS_I, CURVE_ELLIPSE_I)
-        || !in_range(e.vertices, 0, last_vertex)
-    {
-        return false;
+    let Ok(last_vertex) = i64::try_from(n_vertices).map(|v| v - 1) else {
+        return Err(format!("{kind}s: vertex count overflow"));
+    };
+    if e.ty.len() != n {
+        return Err(format!("{kind}s: curve type count mismatch"));
     }
-    let (mut n_n, mut n_c, mut n_l, mut n_e) = (0usize, 0usize, 0usize, 0usize);
+    if Some(e.vertices.len()) != n.checked_mul(2) {
+        return Err(format!("{kind}s: vertex index array length mismatch"));
+    }
+    if Some(e.range.len()) != n.checked_mul(2) {
+        return Err(format!("{kind}s: range array length mismatch"));
+    }
+    if !in_range(e.ty, CURVE_NURBS_I, CURVE_ELLIPSE_I) {
+        return Err(format!("{kind}s: curve type out of range"));
+    }
+    if !in_range(e.vertices, 0, last_vertex) {
+        return Err(format!("{kind}s: vertex index out of range"));
+    }
+    let (mut nurbs_edges, mut n_c, mut n_l, mut n_e) = (Vec::new(), 0usize, 0usize, 0usize);
     for (i, &t) in e.ty.iter().enumerate() {
-        n_n += usize::from(t == CURVE_NURBS_I || has_form(e.form, i));
+        if t == CURVE_NURBS_I || has_form(e.form, i) {
+            nurbs_edges.push(i);
+        }
         n_c += usize::from(t == CURVE_CIRCLE_I);
         n_l += usize::from(t == CURVE_LINE_I);
         n_e += usize::from(t == CURVE_ELLIPSE_I);
     }
-    if e.count.len() != n_n || !good_nurbs_curves(e.count, e.order, e.cvs, e.knots, e.weights, 3, false) {
-        return false;
+    if e.count.len() != nurbs_edges.len() {
+        return Err(format!("{kind}s: NURBS curve count mismatch"));
     }
+    good_nurbs_curves(kind, Some(&nurbs_edges), e.count, e.order, e.cvs, e.knots, e.weights, 3, false)?;
     if e.circle_center.len() != 3 * n_c
         || e.circle_axis.len() != 3 * n_c
         || e.circle_ref.len() != 3 * n_c
@@ -1384,114 +1428,144 @@ fn good_edges(e: &EdgeIn<'_>, n: usize, n_vertices: usize) -> bool {
         || e.ellipse_x.len() != n_e
         || e.ellipse_y.len() != n_e
     {
-        return false;
+        return Err(format!("{kind}s: analytic curve array length mismatch"));
     }
-    for i in 0..n_c {
-        if !(e.circle_radius.get(i).is_some_and(|&r| r > 0.0)) || !good_frame(e.circle_axis, e.circle_ref, i) {
-            return false;
-        }
-    }
-    for i in 0..n_l {
-        if !get3(e.line_direction, i).is_ok_and(|d| d.length() > 1e-12) {
-            return false;
-        }
-    }
-    for i in 0..n_e {
-        if !(e.ellipse_x.get(i).is_some_and(|&r| r > 0.0) && e.ellipse_y.get(i).is_some_and(|&r| r > 0.0))
-            || !good_frame(e.ellipse_axis, e.ellipse_ref, i)
-        {
-            return false;
-        }
-    }
-    // each edge's range: non-empty; inside its NURBS curve's knot interval; at most one turn
-    // for circles and ellipses (radians)
+    // Check per-edge analytic geometry and ranges in edge order so diagnostics name the exact edge.
+    let (mut i_c, mut i_l, mut i_e) = (0usize, 0usize, 0usize);
     let (mut i_nurbs, mut knot) = (0usize, 0usize);
     for i in 0..n {
-        let (Some(&lo), Some(&hi)) = (e.range.get(2 * i), e.range.get(2 * i + 1)) else { return false };
         let t = e.ty.get(i).copied().unwrap_or(-1);
+        match t {
+            CURVE_CIRCLE_I => {
+                if !e.circle_radius.get(i_c).is_some_and(|&r| r > 0.0) {
+                    return Err(format!("{kind} {i}: non-positive circle radius"));
+                }
+                if !good_frame(e.circle_axis, e.circle_ref, i_c) {
+                    return Err(format!("{kind} {i}: degenerate circle frame"));
+                }
+                i_c += 1;
+            }
+            CURVE_LINE_I => {
+                if !get3(e.line_direction, i_l).is_ok_and(|d| d.length() > 1e-12) {
+                    return Err(format!("{kind} {i}: line direction length <= 1e-12"));
+                }
+                i_l += 1;
+            }
+            CURVE_ELLIPSE_I => {
+                if !(e.ellipse_x.get(i_e).is_some_and(|&r| r > 0.0) && e.ellipse_y.get(i_e).is_some_and(|&r| r > 0.0)) {
+                    return Err(format!("{kind} {i}: non-positive ellipse radius"));
+                }
+                if !good_frame(e.ellipse_axis, e.ellipse_ref, i_e) {
+                    return Err(format!("{kind} {i}: degenerate ellipse frame"));
+                }
+                i_e += 1;
+            }
+            _ => {}
+        }
+        // each edge's range: non-empty; inside its NURBS curve's knot interval; at most one turn
+        // for circles and ellipses (radians)
+        let (Some(&lo), Some(&hi)) = (e.range.get(2 * i), e.range.get(2 * i + 1)) else {
+            return Err(format!("{kind} {i}: missing range"));
+        };
         if !(lo < hi) {
-            return false;
+            return Err(format!("{kind} {i}: empty or reversed range [{lo}, {hi}]"));
         }
         if t == CURVE_NURBS_I || has_form(e.form, i) {
-            let (Some(&c), Some(&o)) = (e.count.get(i_nurbs), e.order.get(i_nurbs)) else { return false };
-            let (Ok(cu), Ok(ou)) = (usize::try_from(c), usize::try_from(o)) else { return false };
-            let (Some(&k0), Some(&k1)) = (e.knots.get(knot + ou - 1), e.knots.get(knot + cu)) else { return false };
+            let (Some(&c), Some(&o)) = (e.count.get(i_nurbs), e.order.get(i_nurbs)) else {
+                return Err(format!("{kind} {i}: missing NURBS count or order"));
+            };
+            let (Ok(cu), Ok(ou)) = (usize::try_from(c), usize::try_from(o)) else {
+                return Err(format!("{kind} {i}: negative NURBS count or order"));
+            };
+            let (Some(&k0), Some(&k1)) = (e.knots.get(knot + ou - 1), e.knots.get(knot + cu)) else {
+                return Err(format!("{kind} {i}: missing NURBS knot bounds"));
+            };
             let tol = 1e-9 * (k1 - k0).max(1.0);
             if lo < k0 - tol || hi > k1 + tol {
-                return false;
+                return Err(format!("{kind} {i}: range [{lo}, {hi}] outside NURBS knot domain [{k0}, {k1}]"));
             }
             knot += cu + ou;
             i_nurbs += 1;
-        } else if (t == CURVE_CIRCLE_I || t == CURVE_ELLIPSE_I)
-            && (hi - lo > std::f64::consts::TAU + 1e-9
-                || lo.abs() > std::f64::consts::TAU * (1.0 + 1e-9)
-                || hi.abs() > std::f64::consts::TAU * (1.0 + 1e-9))
-        {
-            return false; // SmCircle/SmEllipse::CreateCanonical take [-360, 360] degrees
+        } else if t == CURVE_CIRCLE_I || t == CURVE_ELLIPSE_I {
+            // SmCircle/SmEllipse::CreateCanonical take [-360, 360] degrees
+            if hi - lo > std::f64::consts::TAU + 1e-9 {
+                return Err(format!("{kind} {i}: circle/ellipse span exceeds 2*pi ([{lo}, {hi}])"));
+            }
+            if lo.abs() > std::f64::consts::TAU * (1.0 + 1e-9) || hi.abs() > std::f64::consts::TAU * (1.0 + 1e-9) {
+                return Err(format!("{kind} {i}: circle/ellipse bounds exceed [-2*pi, 2*pi] ([{lo}, {hi}])"));
+            }
         } else if t == CURVE_LINE_I && (lo.abs() > INFINITE_PARAMETER || hi.abs() > INFINITE_PARAMETER) {
-            return false; // an imported line is unbounded over +-SM_INFINITE_PARAMETER
+            // an imported line is unbounded over +-SM_INFINITE_PARAMETER
+            return Err(format!("{kind} {i}: line range exceeds infinite parameter ([{lo}, {hi}])"));
         }
     }
-    true
+    Ok(())
 }
 
 fn face_has_nurbs(f: &In<'_>, i: usize) -> bool {
     matches!(f.i(FACE_SURFACE_TYPE).get(i), Some(&(SURFACE_NURBS_I | SURFACE_BALL_PATCH_I))) || has_form(f.i(FACE_NURBS_FORM), i)
 }
 
-/// `Validate`: every check the build relies on; `None` on anything malformed.
-fn validate(f: &In<'_>) -> Option<Shape> {
+/// `Validate`: every check the build relies on; `Err(reason)` naming the failing invariant and
+/// entity (`"face {i}: ..."`, `"edge {i}: ..."`, etc.) on anything malformed.
+fn validate(f: &In<'_>) -> ValidateResult<Shape> {
     let mut s = Shape::default();
     // every double is finite and of sane magnitude
-    if f.0.reals.values().flatten().any(|x| !x.is_finite() || x.abs() > MAX_VALUE) {
-        return None;
+    for (&id, vals) in &f.0.reals {
+        if vals.iter().any(|x| !x.is_finite() || x.abs() > MAX_VALUE) {
+            return Err(format!("real array {id} has non-finite value or magnitude > {MAX_VALUE}"));
+        }
     }
 
     // B-rep data
     let tol = f.r(TOLERANCE);
     if tol.len() != 1 || !tol.iter().all(|&t| t > 0.0 && t <= 1.0) {
-        return None;
+        return Err("invalid body tolerance".to_string());
     }
     if !f.r(EXTENT).is_empty() && f.r(EXTENT).len() != 6 {
-        return None;
+        return Err("extent array must have 0 or 6 reals".to_string());
     }
     if f.i(SOURCE).len() > 1 || !bits(f.i(SOURCE)) {
-        return None;
+        return Err("invalid source flag".to_string());
     }
 
     // Regions
     s.regions = f.i(REGION_SHELL_COUNT).len();
-    let shells = sum_counts(f.i(REGION_SHELL_COUNT))?;
+    let shells = sum_counts(f.i(REGION_SHELL_COUNT)).ok_or_else(|| "invalid region shell counts".to_string())?;
     if s.regions < 1 || s.regions > MAX_TOPOLOGY as usize || f.i(REGION_TYPE).len() != s.regions || !bits(f.i(REGION_TYPE)) {
-        return None;
+        return Err("invalid region arrays".to_string());
     }
     s.shells = shells as usize;
 
     // Shells: a faceuse shell, a wire-edge shell (one edge) or a point shell
     let (fu_count, we_count, pt_type) = (f.i(SHELL_FACEUSE_COUNT), f.i(SHELL_WIRE_EDGE_COUNT), f.i(SHELL_POINT_TYPE));
     if fu_count.len() != s.shells || we_count.len() != s.shells || pt_type.len() != s.shells || !bits(we_count) || !bits(pt_type) {
-        return None;
+        return Err("invalid shell arrays".to_string());
     }
-    let faceuses = sum_counts(fu_count)?;
+    let faceuses = sum_counts(fu_count).ok_or_else(|| "invalid shell faceuse counts".to_string())?;
     if faceuses % 2 != 0 {
-        return None;
+        return Err("odd total faceuse count".to_string());
     }
     for i in 0..s.shells {
-        let (fu, we, pt) = (fu_count.get(i)?, we_count.get(i)?, pt_type.get(i)?);
+        let (fu, we, pt) = (
+            fu_count.get(i).ok_or_else(|| format!("shell {i}: missing faceuse count"))?,
+            we_count.get(i).ok_or_else(|| format!("shell {i}: missing wire-edge count"))?,
+            pt_type.get(i).ok_or_else(|| format!("shell {i}: missing point type"))?,
+        );
         if *fu > 0 {
             if *we != 0 {
-                return None;
+                return Err(format!("shell {i}: has both faceuses and wire edges"));
             }
         } else if *we == 0 {
             if *pt != 1 {
-                return None;
+                return Err(format!("shell {i}: empty shell is not a point shell"));
             }
             s.point_shells += 1;
         }
     }
-    s.wire_edges = sum_counts(we_count)? as usize;
+    s.wire_edges = sum_counts(we_count).ok_or_else(|| "invalid shell wire-edge counts".to_string())? as usize;
     if f.r(SHELL_POINT_POSITION).len() != 3 * s.point_shells {
-        return None;
+        return Err("shell point position array length mismatch".to_string());
     }
 
     // Faceuses: each face has exactly two, one on each side
@@ -1499,14 +1573,14 @@ fn validate(f: &In<'_>) -> Option<Shape> {
     s.faces = s.faceuses / 2;
     let (fu_face, fu_orient) = (f.i(FACEUSE_FACE), f.i(FACEUSE_ORIENTATION));
     if fu_face.len() != s.faceuses || fu_orient.len() != s.faceuses || !bits(fu_orient) || !in_range(fu_face, 0, s.faces as i64 - 1) {
-        return None;
+        return Err("invalid faceuse arrays".to_string());
     }
     let mut sides = vec![0u8; s.faces];
     for (&face, &o) in fu_face.iter().zip(fu_orient) {
         let bit = if o == 1 { 1 } else { 2 };
-        let side = sides.get_mut(face as usize)?;
+        let side = sides.get_mut(face as usize).ok_or_else(|| format!("face {face}: faceuse face index out of range"))?;
         if *side & bit != 0 {
-            return None;
+            return Err(format!("face {face}: duplicate faceuse orientation"));
         }
         *side |= bit;
     }
@@ -1521,43 +1595,64 @@ fn validate(f: &In<'_>) -> Option<Shape> {
         || !in_range(surface_type, SURFACE_NURBS_I, SURFACE_BALL_PATCH_I)
         || !in_range(loop_count, 1, MAX_TOPOLOGY)
     {
-        return None;
+        return Err("invalid face arrays".to_string());
     }
     // A ball patch's definition: four reals (its sphere's centre and radius) each, in face order.
     let patches = surface_type.iter().filter(|&&t| t == SURFACE_BALL_PATCH_I).count();
     let definitions = f.i(FACE_DEFINITION_REAL_COUNT);
     if definitions.len() != patches || definitions.iter().any(|&c| c != 4) || f.r(FACE_DEFINITION_REALS).len() != 4 * patches {
-        return None;
+        return Err("invalid ball patch definition arrays".to_string());
     }
     let form = f.i(FACE_NURBS_FORM);
     if !form.is_empty() {
         if form.len() != s.faces || !bits(form) {
-            return None;
+            return Err("invalid face NURBS form flags".to_string());
         }
-        if form.iter().zip(surface_type).any(|(&fm, &t)| fm == 1 && (t == SURFACE_NURBS_I || t == SURFACE_PLANE_I || t == SURFACE_BALL_PATCH_I)) {
-            return None;
+        for (i, (&fm, &t)) in form.iter().zip(surface_type).enumerate() {
+            if fm == 1 && (t == SURFACE_NURBS_I || t == SURFACE_PLANE_I || t == SURFACE_BALL_PATCH_I) {
+                return Err(format!("face {i}: NURBS form not allowed for {} surface", surface_kind_name(t)));
+            }
         }
     }
     for i in 0..s.faces {
-        let (u0, v0, u1, v1) = (*range.get(4 * i)?, *range.get(4 * i + 1)?, *range.get(4 * i + 2)?, *range.get(4 * i + 3)?);
+        let (u0, v0, u1, v1) = (
+            *range.get(4 * i).ok_or_else(|| format!("face {i}: missing u0"))?,
+            *range.get(4 * i + 1).ok_or_else(|| format!("face {i}: missing v0"))?,
+            *range.get(4 * i + 2).ok_or_else(|| format!("face {i}: missing u1"))?,
+            *range.get(4 * i + 3).ok_or_else(|| format!("face {i}: missing v1"))?,
+        );
         if !(u0 < u1) || !(v0 < v1) {
-            return None;
+            return Err(format!("face {i}: empty or reversed UV range [{u0}, {u1}] x [{v0}, {v1}]"));
         }
         // angular parameters (radians): at most one turn, near the principal range; a sphere's
         // latitude within [-pi/2, pi/2]. A face given with its NURBS form has a NURBS range.
-        let t = if face_has_nurbs(f, i) { SURFACE_NURBS_I } else { *surface_type.get(i)? };
+        let t = if face_has_nurbs(f, i) { SURFACE_NURBS_I } else { *surface_type.get(i).ok_or_else(|| format!("face {i}: missing surface type"))? };
         let u_angle = t == SURFACE_SPHERE_I || t == SURFACE_TORUS_I || t == SURFACE_CYLINDER_I || t == SURFACE_CONE_I;
         let v_angle = t == SURFACE_SPHERE_I || t == SURFACE_TORUS_I;
         let pi = std::f64::consts::PI;
         let (turn, far) = (2.0 * pi * (1.0 + 1e-9), 4.0 * pi);
-        if (u_angle && (u1 - u0 > turn || u0.abs() > far || u1.abs() > far))
-            || (v_angle && (v1 - v0 > turn || v0.abs() > far || v1.abs() > far))
-            || (t == SURFACE_SPHERE_I && (v0 < -0.5 * pi - 1e-9 || v1 > 0.5 * pi + 1e-9))
-        {
-            return None;
+        let kind = surface_kind_name(t);
+        if u_angle {
+            if u1 - u0 > turn {
+                return Err(format!("face {i}: {kind} u span exceeds 2*pi ([{u0}, {u1}])"));
+            }
+            if u0.abs() > far || u1.abs() > far {
+                return Err(format!("face {i}: {kind} u bounds out of range ([{u0}, {u1}])"));
+            }
+        }
+        if v_angle {
+            if v1 - v0 > turn {
+                return Err(format!("face {i}: {kind} v span exceeds 2*pi ([{v0}, {v1}])"));
+            }
+            if v0.abs() > far || v1.abs() > far {
+                return Err(format!("face {i}: {kind} v bounds out of range ([{v0}, {v1}])"));
+            }
+        }
+        if t == SURFACE_SPHERE_I && (v0 < -0.5 * pi - 1e-9 || v1 > 0.5 * pi + 1e-9) {
+            return Err(format!("face {i}: sphere latitude v out of [-pi/2, pi/2] ([{v0}, {v1}])"));
         }
     }
-    s.loops = sum_counts(loop_count)? as usize;
+    s.loops = sum_counts(loop_count).ok_or_else(|| "invalid face loop counts".to_string())? as usize;
 
     // Vertices
     s.vertices = f.i(VERTEX_POINT_TYPE).len();
@@ -1566,37 +1661,36 @@ fn validate(f: &In<'_>) -> Option<Shape> {
         || !in_range(f.i(VERTEX_POINT_TYPE), 1, 1)
         || f.r(VERTEX_POSITION).len() != 3 * s.vertices
     {
-        return None;
+        return Err("invalid vertex arrays".to_string());
     }
     // per-edge and per-vertex tolerances: none, or one each
     let tolerances_ok = |t: &[f64], n: usize| t.is_empty() || (t.len() == n && t.iter().all(|&x| x.is_finite() && x > 0.0 && x <= 1.0));
     if !tolerances_ok(f.r(VERTEX_TOLERANCE), s.vertices) {
-        return None;
+        return Err("invalid vertex tolerances".to_string());
     }
 
     // Loops
     let (lp_count, lp_vertex) = (f.i(LOOP_EDGEUSE_COUNT), f.i(LOOP_VERTEX));
     if lp_count.len() != s.loops || lp_vertex.len() != s.loops {
-        return None;
+        return Err("loop array length mismatch".to_string());
     }
-    s.edgeuses = sum_counts(lp_count)? as usize;
-    for (&n, &v) in lp_count.iter().zip(lp_vertex) {
+    s.edgeuses = sum_counts(lp_count).ok_or_else(|| "invalid loop edgeuse counts".to_string())? as usize;
+    for (l, (&n, &v)) in lp_count.iter().zip(lp_vertex).enumerate() {
         if if n == 0 { !(v >= 0 && v < s.vertices as i64) } else { v != -1 } {
-            return None;
+            return Err(format!("loop {l}: invalid loop vertex {v} for edgeuse count {n}"));
         }
     }
 
     // Edges and wire edges
     s.edges = f.i(EDGE_CURVE_TYPE).len();
     if s.edges > MAX_TOPOLOGY as usize || s.edges + s.wire_edges > MAX_TOPOLOGY as usize || s.wire_edges + s.edgeuses > MAX_TOPOLOGY as usize {
-        return None;
+        return Err("edge count exceeds topology limit".to_string());
     }
     if !tolerances_ok(f.r(EDGE_TOLERANCE), s.edges) {
-        return None;
+        return Err("invalid edge tolerances".to_string());
     }
-    if !good_edges(&EdgeIn::new(f, &EDGES), s.edges, s.vertices) || !good_edges(&EdgeIn::new(f, &WIRE_EDGES), s.wire_edges, s.vertices) {
-        return None;
-    }
+    good_edges("edge", &EdgeIn::new(f, &EDGES), s.edges, s.vertices)?;
+    good_edges("wire edge", &EdgeIn::new(f, &WIRE_EDGES), s.wire_edges, s.vertices)?;
 
     // Edgeuses
     let (eu_edge, eu_orient, eu_next, eu_entry) = (f.i(EDGEUSE_EDGE), f.i(EDGEUSE_ORIENTATION), f.i(EDGEUSE_NEXT_RADIAL), f.i(EDGEUSE_RADIAL_ENTRY));
@@ -1609,7 +1703,7 @@ fn validate(f: &In<'_>) -> Option<Shape> {
         || !in_range(eu_edge, 0, s.edges as i64 - 1)
         || !in_range(eu_next, 0, s.edgeuses as i64 - 1)
     {
-        return None;
+        return Err("invalid edgeuse arrays".to_string());
     }
     {
         // the radial lists: NEXT_RADIAL is a permutation that stays on each edge and cycles once
@@ -1618,32 +1712,38 @@ fn validate(f: &In<'_>) -> Option<Shape> {
         let mut hit = vec![false; s.edgeuses];
         let mut first = vec![-1i64; s.edges];
         for i in 0..s.edgeuses {
-            let e = *eu_edge.get(i)? as usize;
-            let n = *eu_next.get(i)? as usize;
-            if eu_edge.get(n)? != eu_edge.get(i)? || *hit.get(n)? {
-                return None;
+            let e = *eu_edge.get(i).ok_or_else(|| format!("edgeuse {i}: missing edge index"))? as usize;
+            let n = *eu_next.get(i).ok_or_else(|| format!("edgeuse {i}: missing next radial index"))? as usize;
+            if eu_edge.get(n) != eu_edge.get(i) {
+                return Err(format!("edgeuse {i}: next radial edgeuse {n} belongs to a different edge"));
             }
-            *hit.get_mut(n)? = true;
-            *per_edge.get_mut(e)? += 1;
-            if *first.get(e)? < 0 {
-                *first.get_mut(e)? = i as i64;
+            let hit_slot = hit.get_mut(n).ok_or_else(|| format!("edgeuse {i}: next radial index {n} out of range"))?;
+            if *hit_slot {
+                return Err(format!("edgeuse {i}: duplicate radial target {n}"));
+            }
+            *hit_slot = true;
+            *per_edge.get_mut(e).ok_or_else(|| format!("edgeuse {i}: edge index {e} out of range"))? += 1;
+            let first_slot = first.get_mut(e).ok_or_else(|| format!("edgeuse {i}: edge index {e} out of range"))?;
+            if *first_slot < 0 {
+                *first_slot = i as i64;
             }
         }
         for e in 0..s.edges {
-            let start = *first.get(e)?;
+            let start = *first.get(e).ok_or_else(|| format!("edge {e}: missing first edgeuse"))?;
             if start < 0 {
-                return None;
+                return Err(format!("edge {e}: has no edgeuses"));
             }
+            let expected = *per_edge.get(e).ok_or_else(|| format!("edge {e}: missing edgeuse count"))?;
             let (mut steps, mut cur) = (0i64, start);
             loop {
-                cur = *eu_next.get(cur as usize)?;
+                cur = *eu_next.get(cur as usize).ok_or_else(|| format!("edge {e}: radial index out of range"))?;
                 steps += 1;
-                if cur == start || steps > *per_edge.get(e)? {
+                if cur == start || steps > expected {
                     break;
                 }
             }
-            if steps != *per_edge.get(e)? {
-                return None;
+            if steps != expected {
+                return Err(format!("edge {e}: radial edgeuse list is not a single cycle"));
             }
         }
     }
@@ -1653,60 +1753,68 @@ fn validate(f: &In<'_>) -> Option<Shape> {
         let ev = f.i(EDGE_VERTICES);
         let mut used = vec![false; s.vertices];
         for &v in ev.iter().chain(f.i(WIRE_EDGE_VERTICES)) {
-            *used.get_mut(v as usize)? = true;
+            *used.get_mut(v as usize).ok_or_else(|| format!("vertex {v}: out of range"))? = true;
         }
         let mut eu = 0usize;
         for l in 0..s.loops {
-            let n = *lp_count.get(l)? as usize;
+            let n = *lp_count.get(l).ok_or_else(|| format!("loop {l}: missing edgeuse count"))? as usize;
             if n == 0 {
-                *used.get_mut(*lp_vertex.get(l)? as usize)? = true;
+                let v = *lp_vertex.get(l).ok_or_else(|| format!("loop {l}: missing vertex"))?;
+                *used.get_mut(v as usize).ok_or_else(|| format!("loop {l}: vertex {v} out of range"))? = true;
                 continue;
             }
             for k in 0..n {
                 let (a, b) = (eu + k, eu + (k + 1) % n);
-                let (ea, eb) = (*eu_edge.get(a)? as usize, *eu_edge.get(b)? as usize);
-                let end_a = ev.get(2 * ea + usize::from(*eu_orient.get(a)? == 1))?;
-                let start_b = ev.get(2 * eb + usize::from(*eu_orient.get(b)? != 1))?;
+                let ea = *eu_edge.get(a).ok_or_else(|| format!("loop {l}: missing edgeuse {a}"))? as usize;
+                let eb = *eu_edge.get(b).ok_or_else(|| format!("loop {l}: missing edgeuse {b}"))? as usize;
+                let oa = *eu_orient.get(a).ok_or_else(|| format!("loop {l}: missing orientation {a}"))?;
+                let ob = *eu_orient.get(b).ok_or_else(|| format!("loop {l}: missing orientation {b}"))?;
+                let end_a = ev.get(2 * ea + usize::from(oa == 1)).ok_or_else(|| format!("loop {l}: edge {ea} end vertex out of range"))?;
+                let start_b = ev.get(2 * eb + usize::from(ob != 1)).ok_or_else(|| format!("loop {l}: edge {eb} start vertex out of range"))?;
                 if end_a != start_b {
-                    return None;
+                    return Err(format!("loop {l}: open edgeuse chain at position {k}"));
                 }
             }
             eu += n;
         }
         if !used.iter().all(|&u| u) {
-            return None;
+            return Err("unused vertex".to_string());
         }
     }
 
     // UV trim curves: none, or one record per edgeuse
     let (uv_count, uv_order) = (f.i(EDGEUSE_NURBS_VERTEX_COUNT), f.i(EDGEUSE_NURBS_ORDER));
     if uv_count.len() != uv_order.len() || (!uv_count.is_empty() && uv_count.len() != s.edgeuses) {
-        return None;
+        return Err("UV trim count/order length mismatch".to_string());
     }
     s.uv_curves = !uv_count.is_empty();
     if uv_count.iter().zip(uv_order).any(|(&c, &o)| (c == 0) != (o == 0)) {
-        return None;
+        return Err("UV trim has zero count with non-zero order or vice versa".to_string());
     }
-    if !good_nurbs_curves(uv_count, uv_order, f.r(EDGEUSE_NURBS_CVS), f.r(EDGEUSE_NURBS_KNOTS), f.r(EDGEUSE_NURBS_WEIGHTS), 2, true) {
-        return None;
-    }
+    good_nurbs_curves("UV trim", None, uv_count, uv_order, f.r(EDGEUSE_NURBS_CVS), f.r(EDGEUSE_NURBS_KNOTS), f.r(EDGEUSE_NURBS_WEIGHTS), 2, true)?;
 
     // Surfaces
     let mut n_t = [0usize; 7];
     for &t in surface_type {
-        *n_t.get_mut(t as usize)? += 1;
+        *n_t.get_mut(t as usize).ok_or_else(|| format!("face surface type {t} out of range"))? += 1;
     }
-    let n_n = (0..s.faces).filter(|&i| face_has_nurbs(f, i)).count();
+    let nurbs_faces: Vec<usize> = (0..s.faces).filter(|&i| face_has_nurbs(f, i)).collect();
+    let n_n = nurbs_faces.len();
     let [_, n_p, n_cy, n_co, n_s, n_to, _] = n_t;
     let (cu_v, cv_v, ou_v, ov_v) = (f.i(FACE_NURBS_U_VERTEX_COUNT), f.i(FACE_NURBS_V_VERTEX_COUNT), f.i(FACE_NURBS_U_ORDER), f.i(FACE_NURBS_V_ORDER));
     if cu_v.len() != n_n || cv_v.len() != n_n || ou_v.len() != n_n || ov_v.len() != n_n {
-        return None;
+        return Err("NURBS surface count/order array length mismatch".to_string());
     }
     {
         let (uks, vks) = (f.r(FACE_NURBS_U_KNOTS), f.r(FACE_NURBS_V_KNOTS));
         let (mut points, mut uk, mut vk) = (0i64, 0i64, 0i64);
-        for i in 0..n_n {
-            let (cu, cv, ou, ov) = (*cu_v.get(i)?, *cv_v.get(i)?, *ou_v.get(i)?, *ov_v.get(i)?);
+        for (i, &fi) in nurbs_faces.iter().enumerate() {
+            let (cu, cv, ou, ov) = (
+                *cu_v.get(i).ok_or_else(|| format!("face {fi}: missing NURBS u count"))?,
+                *cv_v.get(i).ok_or_else(|| format!("face {fi}: missing NURBS v count"))?,
+                *ou_v.get(i).ok_or_else(|| format!("face {fi}: missing NURBS u order"))?,
+                *ov_v.get(i).ok_or_else(|| format!("face {fi}: missing NURBS v order"))?,
+            );
             if !(2..=MAX_ORDER).contains(&ou)
                 || !(2..=MAX_ORDER).contains(&ov)
                 || cu < ou
@@ -1715,49 +1823,59 @@ fn validate(f: &In<'_>) -> Option<Shape> {
                 || cv > MAX_FLAT_LEN
                 || cu * cv > MAX_FLAT_LEN
             {
-                return None;
+                return Err(format!("face {fi}: invalid NURBS grid ({cu}x{cv}, orders {ou}x{ov})"));
             }
             points += cu * cv;
             uk += cu + ou;
             vk += cv + ov;
             if points > MAX_FLAT_LEN || uk > MAX_FLAT_LEN || vk > MAX_FLAT_LEN {
-                return None;
+                return Err(format!("face {fi}: NURBS surface total size exceeds limit"));
             }
         }
         if f.r(FACE_NURBS_CVS).len() as i64 != 3 * points || uks.len() as i64 != uk || vks.len() as i64 != vk {
-            return None;
+            return Err("NURBS surface control point or knot array length mismatch".to_string());
         }
         let w = f.r(FACE_NURBS_WEIGHTS);
         if !w.is_empty() && (w.len() as i64 != points || !good_weights(w)) {
-            return None;
+            return Err("invalid NURBS surface weights".to_string());
         }
         let (mut uk, mut vk) = (0usize, 0usize);
-        for i in 0..n_n {
-            let (cu, cv, ou, ov) = (*cu_v.get(i)?, *cv_v.get(i)?, *ou_v.get(i)?, *ov_v.get(i)?);
-            if !good_knots(uks.get(uk..)?, cu, ou) || !good_knots(vks.get(vk..)?, cv, ov) {
-                return None;
+        for (i, &fi) in nurbs_faces.iter().enumerate() {
+            let (cu, cv, ou, ov) = (
+                *cu_v.get(i).ok_or_else(|| format!("face {fi}: missing NURBS u count"))?,
+                *cv_v.get(i).ok_or_else(|| format!("face {fi}: missing NURBS v count"))?,
+                *ou_v.get(i).ok_or_else(|| format!("face {fi}: missing NURBS u order"))?,
+                *ov_v.get(i).ok_or_else(|| format!("face {fi}: missing NURBS v order"))?,
+            );
+            if !uks.get(uk..).is_some_and(|s| good_knots(s, cu, ou)) || !vks.get(vk..).is_some_and(|s| good_knots(s, cv, ov)) {
+                return Err(format!("face {fi}: invalid NURBS surface knot vector"));
             }
             uk += (cu + ou) as usize;
             vk += (cv + ov) as usize;
         }
         // each NURBS face's range overlaps its surface's knot domain (MakeTopologyFromData
         // intersects the two)
-        let (mut i_n, mut uk, mut vk) = (0usize, 0usize, 0usize);
-        for i in 0..s.faces {
-            if !face_has_nurbs(f, i) {
-                continue;
-            }
-            let (cu, cv, ou, ov) = (*cu_v.get(i_n)? as usize, *cv_v.get(i_n)? as usize, *ou_v.get(i_n)? as usize, *ov_v.get(i_n)? as usize);
-            let (u_lo, u_hi) = (*uks.get(uk + ou - 1)?, *uks.get(uk + cu)?);
-            let (v_lo, v_hi) = (*vks.get(vk + ov - 1)?, *vks.get(vk + cv)?);
-            if !(range.get(4 * i + 2)?.min(u_hi) > range.get(4 * i)?.max(u_lo))
-                || !(range.get(4 * i + 3)?.min(v_hi) > range.get(4 * i + 1)?.max(v_lo))
-            {
-                return None;
+        let (mut uk, mut vk) = (0usize, 0usize);
+        for (i_n, &fi) in nurbs_faces.iter().enumerate() {
+            let (cu, cv, ou, ov) = (
+                *cu_v.get(i_n).ok_or_else(|| format!("face {fi}: missing NURBS u count"))? as usize,
+                *cv_v.get(i_n).ok_or_else(|| format!("face {fi}: missing NURBS v count"))? as usize,
+                *ou_v.get(i_n).ok_or_else(|| format!("face {fi}: missing NURBS u order"))? as usize,
+                *ov_v.get(i_n).ok_or_else(|| format!("face {fi}: missing NURBS v order"))? as usize,
+            );
+            let u_lo = *uks.get(uk + ou - 1).ok_or_else(|| format!("face {fi}: missing u knot lower bound"))?;
+            let u_hi = *uks.get(uk + cu).ok_or_else(|| format!("face {fi}: missing u knot upper bound"))?;
+            let v_lo = *vks.get(vk + ov - 1).ok_or_else(|| format!("face {fi}: missing v knot lower bound"))?;
+            let v_hi = *vks.get(vk + cv).ok_or_else(|| format!("face {fi}: missing v knot upper bound"))?;
+            let r_u0 = *range.get(4 * fi).ok_or_else(|| format!("face {fi}: missing u0"))?;
+            let r_v0 = *range.get(4 * fi + 1).ok_or_else(|| format!("face {fi}: missing v0"))?;
+            let r_u1 = *range.get(4 * fi + 2).ok_or_else(|| format!("face {fi}: missing u1"))?;
+            let r_v1 = *range.get(4 * fi + 3).ok_or_else(|| format!("face {fi}: missing v1"))?;
+            if !(r_u1.min(u_hi) > r_u0.max(u_lo)) || !(r_v1.min(v_hi) > r_v0.max(v_lo)) {
+                return Err(format!("face {fi}: NURBS UV range does not overlap surface knot domain"));
             }
             uk += cu + ou;
             vk += cv + ov;
-            i_n += 1;
         }
     }
     let lens = |id: i32, n: usize| f.r(id).len() == n;
@@ -1783,42 +1901,53 @@ fn validate(f: &In<'_>) -> Option<Shape> {
         && lens(FACE_TORUS_MAJOR_RADIUS, n_to)
         && lens(FACE_TORUS_MINOR_RADIUS, n_to))
     {
-        return None;
+        return Err("analytic surface array length mismatch".to_string());
     }
     let positive = |id: i32, i: usize| f.r(id).get(i).is_some_and(|&r| r > 0.0);
-    for i in 0..n_p {
-        if !good_frame(f.r(FACE_PLANE_AXIS), f.r(FACE_PLANE_REF_DIRECTION), i) {
-            return None;
+    let half = 0.5 * std::f64::consts::PI * (1.0 - 1e-9);
+    let (mut i_p, mut i_cy, mut i_co, mut i_s, mut i_to) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    for (fi, &t) in surface_type.iter().enumerate() {
+        match t {
+            SURFACE_PLANE_I => {
+                if !good_frame(f.r(FACE_PLANE_AXIS), f.r(FACE_PLANE_REF_DIRECTION), i_p) {
+                    return Err(format!("face {fi}: degenerate plane frame"));
+                }
+                i_p += 1;
+            }
+            SURFACE_CYLINDER_I => {
+                if !positive(FACE_CYLINDER_RADIUS, i_cy) || !good_frame(f.r(FACE_CYLINDER_AXIS), f.r(FACE_CYLINDER_REF_DIRECTION), i_cy) {
+                    return Err(format!("face {fi}: invalid cylinder radius or frame"));
+                }
+                i_cy += 1;
+            }
+            SURFACE_CONE_I => {
+                if !f.r(FACE_CONE_RADIUS).get(i_co).is_some_and(|&r| r >= 0.0)
+                    || !f.r(FACE_CONE_SEMI_ANGLE).get(i_co).is_some_and(|a| a.abs() < half)
+                    || !good_frame(f.r(FACE_CONE_AXIS), f.r(FACE_CONE_REF_DIRECTION), i_co)
+                {
+                    return Err(format!("face {fi}: invalid cone radius, semi-angle or frame"));
+                }
+                i_co += 1;
+            }
+            SURFACE_SPHERE_I => {
+                if !positive(FACE_SPHERE_RADIUS, i_s) || !good_frame(f.r(FACE_SPHERE_AXIS), f.r(FACE_SPHERE_REF_DIRECTION), i_s) {
+                    return Err(format!("face {fi}: invalid sphere radius or frame"));
+                }
+                i_s += 1;
+            }
+            SURFACE_TORUS_I => {
+                if !positive(FACE_TORUS_MAJOR_RADIUS, i_to)
+                    || !positive(FACE_TORUS_MINOR_RADIUS, i_to)
+                    || !good_frame(f.r(FACE_TORUS_AXIS), f.r(FACE_TORUS_REF_DIRECTION), i_to)
+                {
+                    return Err(format!("face {fi}: invalid torus radii or frame"));
+                }
+                i_to += 1;
+            }
+            _ => {}
         }
     }
-    for i in 0..n_cy {
-        if !positive(FACE_CYLINDER_RADIUS, i) || !good_frame(f.r(FACE_CYLINDER_AXIS), f.r(FACE_CYLINDER_REF_DIRECTION), i) {
-            return None;
-        }
-    }
-    for i in 0..n_co {
-        let half = 0.5 * std::f64::consts::PI * (1.0 - 1e-9);
-        if !f.r(FACE_CONE_RADIUS).get(i).is_some_and(|&r| r >= 0.0)
-            || !f.r(FACE_CONE_SEMI_ANGLE).get(i).is_some_and(|a| a.abs() < half)
-            || !good_frame(f.r(FACE_CONE_AXIS), f.r(FACE_CONE_REF_DIRECTION), i)
-        {
-            return None;
-        }
-    }
-    for i in 0..n_s {
-        if !positive(FACE_SPHERE_RADIUS, i) || !good_frame(f.r(FACE_SPHERE_AXIS), f.r(FACE_SPHERE_REF_DIRECTION), i) {
-            return None;
-        }
-    }
-    for i in 0..n_to {
-        if !positive(FACE_TORUS_MAJOR_RADIUS, i)
-            || !positive(FACE_TORUS_MINOR_RADIUS, i)
-            || !good_frame(f.r(FACE_TORUS_AXIS), f.r(FACE_TORUS_REF_DIRECTION), i)
-        {
-            return None;
-        }
-    }
-    Some(s)
+    Ok(s)
 }
 
 // ---- import: FlatToBrepData --------------------------------------------------------------------
@@ -2697,7 +2826,7 @@ pub(crate) fn from_arrays(a: &Arrays) -> Result<Body> {
 /// Reuse an enclosing shell order only for trusted arrays exported from a checked body.
 pub(crate) fn from_arrays_with_shell_order(a: &Arrays, shell_order_proven: bool) -> Result<(Body, bool)> {
     let f = In(a);
-    let s = validate(&f).ok_or(Error::Record(crate::import::Unsupported::Invalid("flat arrays")))?;
+    let s = validate(&f).map_err(|why| Error::Record(crate::import::Unsupported::invalid(format!("flat arrays: {why}"))))?;
     let (b, proven) = run("BrepFromFlat", |k| Ok(brep_from_flat(k, &f, &s, shell_order_proven)))??;
     Ok((Body::from_kernel(b), proven))
 }

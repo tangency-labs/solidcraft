@@ -71,7 +71,7 @@ pub(super) fn analytic(brep: &b::Brep) -> R<Cow<'_, b::Brep>> {
             range[1] = first_turn(range[1]);
         }
         let flip = agree((&f.surface, f.domain), (&surface, range), tol)?;
-        let face = out.get_or_insert_with(|| brep.clone()).faces.get_mut(i).ok_or(Unsupported::Invalid("face"))?;
+        let face = out.get_or_insert_with(|| brep.clone()).faces.get_mut(i).ok_or_else(|| Unsupported::invalid("face"))?;
         face.surface = surface;
         // A face with a NURBS form keeps its domain: it is the form's (its trims are on the form),
         // not the analytic surface's range.
@@ -219,10 +219,10 @@ fn trimmed(brep: &b::Brep, f: &b::Face) -> R<[[f64; 2]; 2]> {
     let mut lo = [f64::INFINITY; 2];
     let mut hi = [f64::NEG_INFINITY; 2];
     for l in &f.loops {
-        let b::Loop::Edges { edges } = l else { return Err(Unsupported::Invalid("a vertex loop on a cylinder's face")) };
+        let b::Loop::Edges { edges } = l else { return Err(Unsupported::invalid("a vertex loop on a cylinder's face")) };
         for u in edges {
-            let interval = brep.edges.get(u.edge as usize).ok_or(Unsupported::Invalid("edge"))?.interval;
-            let [ru, rv] = pcurve_box(&u.pcurve, interval).ok_or(Unsupported::Invalid("a pcurve that does not evaluate"))?;
+            let interval = brep.edges.get(u.edge as usize).ok_or_else(|| Unsupported::invalid("edge"))?.interval;
+            let [ru, rv] = pcurve_box(&u.pcurve, interval).ok_or_else(|| Unsupported::invalid("a pcurve that does not evaluate"))?;
             for (k, r) in [ru, rv].into_iter().enumerate() {
                 lo[k] = lo[k].min(r[0]);
                 hi[k] = hi[k].max(r[1]);
@@ -230,7 +230,7 @@ fn trimmed(brep: &b::Brep, f: &b::Face) -> R<[[f64; 2]; 2]> {
         }
     }
     if !(lo.iter().chain(&hi).all(|x| x.is_finite()) && lo[0] <= hi[0] && lo[1] <= hi[1]) {
-        return Err(Unsupported::Invalid("a face without trims"));
+        return Err(Unsupported::invalid("a face without trims"));
     }
     Ok([[lo[0], hi[0]], [lo[1], hi[1]]])
 }
@@ -377,7 +377,7 @@ impl Revolution {
         let det = c0.dot(c1.cross(c2));
         let place = |p: Vec3| c0 * p.x + c1 * p.y + c2 * p.z + t;
         let turn = |d: Vec3| c0 * d.x + c1 * d.y + c2 * d.z;
-        let z = turn(v3(axis)).normalized().ok_or(Unsupported::Invalid("revolution axis"))? * det.signum();
+        let z = turn(v3(axis)).normalized().ok_or_else(|| Unsupported::invalid("revolution axis"))? * det.signum();
         let placed_curve = |c: &b::Curve| -> R<b::Curve> {
             let p = |q: [f64; 3]| arr(place(v3(q)));
             Ok(match c {
@@ -406,7 +406,7 @@ impl Revolution {
             b::Curve::Line { start, end } => Some([v3(*start), v3(*end)]),
             _ => None,
         };
-        let profile = CurveEval::new(&world).map_err(|_| Unsupported::Invalid("revolution profile"))?;
+        let profile = CurveEval::new(&world).map_err(|_| Unsupported::invalid("revolution profile"))?;
         Ok(Revolution { profile, line, o: place(v3(origin)), z, forward })
     }
 
@@ -426,7 +426,7 @@ impl Revolution {
     /// half-plane, v as the surface's kind has it.
     fn analytic(&self, domain: [[f64; 2]; 2]) -> R<(b::Surface, [[f64; 2]; 2])> {
         let (t, angle) = self.ranges(domain);
-        let at = |s: f64| self.profile.point(s).ok_or(Unsupported::Invalid("revolution profile"));
+        let at = |s: f64| self.profile.point(s).ok_or_else(|| Unsupported::invalid("revolution profile"));
         let samples: Vec<Vec3> = (0..=16).map(|i| at(t[0] + (t[1] - t[0]) * f64::from(i) / 16.0)).collect::<R<_>>()?;
         // The profile's half-plane: the radial direction of its point farthest from the axis.
         let far = samples.iter().map(|p| self.split(*p).2).fold(Vec3::ZERO, |best, r| if r.len() > best.len() { r } else { best });
@@ -566,7 +566,7 @@ fn analytic_uv(s: &b::Surface, p: Vec3, near: [f64; 2]) -> Option<[f64; 2]> {
 /// `tol`, and says whether their natural normals are opposite (the face must be turned over),
 /// read at the domain's middle.
 fn agree((record, domain): (&b::Surface, [[f64; 2]; 2]), (analytic, range): (&b::Surface, [[f64; 2]; 2]), tol: f64) -> R<bool> {
-    let bad = Unsupported::Invalid("a surface its analytic form does not match");
+    let bad = Unsupported::invalid("a surface its analytic form does not match");
     let s = SurfaceEval::new(record).map_err(|_| bad.clone())?;
     let a = SurfaceEval::new(analytic).map_err(|_| bad.clone())?;
     let [[u0, u1], [v0, v1]] = domain;
@@ -629,9 +629,9 @@ fn circle(c: &CurveEval, fit: [f64; 2], t: [f64; 2]) -> Option<(Vec3, f64, Vec3)
 /// each of its edges' uses names its new place. The solid is unchanged.
 fn turn_over(brep: &mut b::Brep, face: usize) -> R<()> {
     use std::collections::HashMap;
-    let index = |x: usize| u32::try_from(x).map_err(|_| Unsupported::Invalid("index"));
+    let index = |x: usize| u32::try_from(x).map_err(|_| Unsupported::invalid("index"));
     let fi = index(face)?;
-    let f = brep.faces.get_mut(face).ok_or(Unsupported::Invalid("face"))?;
+    let f = brep.faces.get_mut(face).ok_or_else(|| Unsupported::invalid("face"))?;
     // (loop, old position) -> (new position, the use's new direction).
     let mut moved: HashMap<(u32, u32), (u32, bool)> = HashMap::new();
     for (li, l) in f.loops.iter_mut().enumerate() {
@@ -646,7 +646,7 @@ fn turn_over(brep: &mut b::Brep, face: usize) -> R<()> {
     }
     for e in &mut brep.edges {
         for u in e.uses.iter_mut().filter(|u| u.face == fi) {
-            let &(position, forward) = moved.get(&(u.r#loop, u.position)).ok_or(Unsupported::Invalid("edge use"))?;
+            let &(position, forward) = moved.get(&(u.r#loop, u.position)).ok_or_else(|| Unsupported::invalid("edge use"))?;
             u.position = position;
             u.upper = !forward;
         }

@@ -16,6 +16,7 @@
 //! the record (`crate::export`). [`arrays`] sends the copies as they are; a boolean's operand goes
 //! through [`arrays_touching`], which gives them back to SMLib shared (`touching`).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use solidcore_record::brep as b;
@@ -26,9 +27,15 @@ use crate::flat;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Unsupported {
     /// The record failed `Brep::validate`.
-    Invalid(&'static str),
+    Invalid(Cow<'static, str>),
     /// A part of schema 4 this mapping does not carry yet.
     NotYet(&'static str),
+}
+
+impl Unsupported {
+    pub(crate) fn invalid(why: impl Into<Cow<'static, str>>) -> Self {
+        Self::Invalid(why.into())
+    }
 }
 
 impl std::fmt::Display for Unsupported {
@@ -71,7 +78,7 @@ impl Arrays {
 }
 
 fn int(n: usize) -> R<i64> {
-    i64::try_from(n).map_err(|_| Unsupported::Invalid("count"))
+    i64::try_from(n).map_err(|_| Unsupported::invalid("count"))
 }
 
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
@@ -96,7 +103,7 @@ fn z_axis(f: &b::Frame) -> [f64; 3] {
 /// The record as flat arrays. `trusted`: the record comes from a modeller that keeps SMLib's
 /// rules (SMLib then skips its healer); otherwise SMLib heals it on import.
 pub fn arrays(brep: &b::Brep, trusted: bool) -> R<Arrays> {
-    solidcore_ops::record_check::validate_built(brep).map_err(|e| Unsupported::Invalid(e.0))?;
+    solidcore_ops::record_check::validate_built(brep).map_err(|e| Unsupported::invalid(e.0))?;
     let brep = analytic::analytic(brep)?;
     laid_out(brep.as_ref(), trusted, true, &HashSet::new(), &[])
 }
@@ -109,7 +116,7 @@ pub fn arrays_touching(brep: &b::Brep, trusted: bool) -> R<Option<Arrays>> {
     if !touching::may_share(brep) {
         return Ok(None);
     }
-    solidcore_ops::record_check::validate_built(brep).map_err(|e| Unsupported::Invalid(e.0))?;
+    solidcore_ops::record_check::validate_built(brep).map_err(|e| Unsupported::invalid(e.0))?;
     let brep = analytic::analytic(brep)?;
     let Some(glued) = touching::shared(brep.as_ref())? else { return Ok(None) };
     laid_out(&glued.brep, trusted, true, &HashSet::new(), &glued.joined).map(Some)
@@ -120,7 +127,7 @@ pub fn arrays_touching(brep: &b::Brep, trusted: bool) -> R<Option<Arrays>> {
 /// bilinear patch, to compare what SMLib makes of splines with what it makes of its own analytic
 /// surfaces. A revolution is still refused (SMLib has no such surface).
 pub fn arrays_keeping_splines(brep: &b::Brep, trusted: bool) -> R<Arrays> {
-    solidcore_ops::record_check::validate_built(brep).map_err(|e| Unsupported::Invalid(e.0))?;
+    solidcore_ops::record_check::validate_built(brep).map_err(|e| Unsupported::invalid(e.0))?;
     laid_out(brep, trusted, false, &HashSet::new(), &[])
 }
 
@@ -178,7 +185,7 @@ fn laid_out(brep: &b::Brep, trusted: bool, analytic: bool, bare: &HashSet<(u32, 
         for members in runtime {
             let mut uses: Vec<(u32, bool)> = Vec::new();
             for k in members {
-                let s = region.shells.get(k).copied().ok_or(Unsupported::Invalid("region shell"))?;
+                let s = region.shells.get(k).copied().ok_or_else(|| Unsupported::invalid("region shell"))?;
                 let Some(b::Shell::Faces { faces, wires }) = brep.shells.get(s as usize) else {
                     return Err(Unsupported::NotYet("wire and vertex shells"));
                 };
@@ -189,7 +196,7 @@ fn laid_out(brep: &b::Brep, trusted: bool, analytic: bool, bare: &HashSet<(u32, 
                     // A closed shell: the outward normals (out of the material) point into the
                     // region that is not material. As the outer shell of region r (k == 0) the
                     // shell encloses r; as an inner shell r lies outside it.
-                    let inside = enclosed_by.get(&s).copied().ok_or(Unsupported::Invalid("closed shell encloses no region"))?;
+                    let inside = enclosed_by.get(&s).copied().ok_or_else(|| Unsupported::invalid("closed shell encloses no region"))?;
                     let inside_is_void = brep.regions.get(inside).is_some_and(|e| e.void);
                     let normals_into_this = if k == 0 && r > 0 { inside_is_void } else { !inside_is_void };
                     uses.extend(faces.iter().map(|f| (f.face, f.forward == normals_into_this)));
@@ -225,13 +232,13 @@ fn laid_out(brep: &b::Brep, trusted: bool, analytic: bool, bare: &HashSet<(u32, 
     let mut next = vec![-1i64; usize::try_from(n).unwrap_or(0)];
     let mut entry = vec![0i64; next.len()];
     for e in &brep.edges {
-        let at = |u: &b::EdgeUseRef| eu_index.get(&(u.face, u.r#loop, u.position)).copied().ok_or(Unsupported::Invalid("edge use"));
+        let at = |u: &b::EdgeUseRef| eu_index.get(&(u.face, u.r#loop, u.position)).copied().ok_or_else(|| Unsupported::invalid("edge use"));
         for (k, u) in e.uses.iter().enumerate() {
             let here = at(u)?;
-            let after = e.uses.get((k + 1) % e.uses.len()).ok_or(Unsupported::Invalid("edge use"))?;
-            let slot = usize::try_from(here).map_err(|_| Unsupported::Invalid("edge use"))?;
-            *next.get_mut(slot).ok_or(Unsupported::Invalid("edge use"))? = at(after)?;
-            *entry.get_mut(slot).ok_or(Unsupported::Invalid("edge use"))? = i64::from(u.upper);
+            let after = e.uses.get((k + 1) % e.uses.len()).ok_or_else(|| Unsupported::invalid("edge use"))?;
+            let slot = usize::try_from(here).map_err(|_| Unsupported::invalid("edge use"))?;
+            *next.get_mut(slot).ok_or_else(|| Unsupported::invalid("edge use"))? = at(after)?;
+            *entry.get_mut(slot).ok_or_else(|| Unsupported::invalid("edge use"))? = i64::from(u.upper);
         }
     }
 
@@ -265,10 +272,19 @@ fn laid_out(brep: &b::Brep, trusted: bool, analytic: bool, bare: &HashSet<(u32, 
                 true
             }
             // SMLib's tube angle counts from the outer equator, the record's from its tube start.
+            // Wrap periodic surface angles by whole turns into [-2π, 2π] (safely inside SMLib's
+            // [-4π, 4π] limit) and clamp tiny floating-point overshoot past a full turn.
             (None, _) => match f.surface {
                 b::Surface::Torus { tube_start, .. } => {
                     let [u, v] = f.domain;
-                    surface(&mut a, &f.surface, [u, v.map(|t| t + tube_start)], analytic)?
+                    let (u, _) = wrap_turn(u);
+                    let (v, _) = wrap_turn(v.map(|t| t + tube_start));
+                    surface(&mut a, &f.surface, [u, v], analytic)?
+                }
+                b::Surface::Cylinder { .. } | b::Surface::Cone { .. } | b::Surface::Sphere { .. } => {
+                    let [u, v] = f.domain;
+                    let (u, _) = wrap_turn(u);
+                    surface(&mut a, &f.surface, [u, v], analytic)?
                 }
                 _ => surface(&mut a, &f.surface, f.domain, analytic)?,
             },
@@ -362,7 +378,7 @@ fn laid_out(brep: &b::Brep, trusted: bool, analytic: bool, bare: &HashSet<(u32, 
 }
 
 fn idx(i: usize) -> R<u32> {
-    u32::try_from(i).map_err(|_| Unsupported::Invalid("index"))
+    u32::try_from(i).map_err(|_| Unsupported::invalid("index"))
 }
 
 /// A NURBS net's control points and weights, cartesian, U-major.
@@ -380,7 +396,7 @@ fn nurbs_face(a: &mut Arrays, u_knots: &[f64], v_knots: &[f64], nu: usize, nv: u
 
 /// A NURBS block's sizes, orders and knots.
 fn nurbs_sizes(a: &mut Arrays, u_knots: &[f64], v_knots: &[f64], nu: usize, nv: usize) -> R<()> {
-    let order = |k: &[f64], n: usize| k.len().checked_sub(n).filter(|o| *o >= 2).ok_or(Unsupported::Invalid("spline order"));
+    let order = |k: &[f64], n: usize| k.len().checked_sub(n).filter(|o| *o >= 2).ok_or_else(|| Unsupported::invalid("spline order"));
     a.i(flat::FACE_NURBS_U_VERTEX_COUNT).push(int(nu)?);
     a.i(flat::FACE_NURBS_V_VERTEX_COUNT).push(int(nv)?);
     a.i(flat::FACE_NURBS_U_ORDER).push(int(order(u_knots, nu)?)?);
@@ -401,7 +417,7 @@ fn nurbs_block(a: &mut Arrays, s: &b::Surface) -> R<()> {
             nurbs_sizes(a, u_knots, v_knots, homogeneous.len(), homogeneous.first().map_or(0, Vec::len))?;
             net(a, homogeneous.iter().flatten().map(|h| ([h[0] / h[3], h[1] / h[3], h[2] / h[3]], h[3])));
         }
-        _ => return Err(Unsupported::Invalid("NURBS form is not a NURBS")),
+        _ => return Err(Unsupported::invalid("NURBS form is not a NURBS")),
     }
     Ok(())
 }
@@ -467,9 +483,9 @@ fn surface(a: &mut Arrays, s: &b::Surface, domain: [[f64; 2]; 2], analytic_plane
             return Ok(true);
         }
         b::Surface::PlacedRevolution { profile, origin, axis, matrix, forward } => revolution(a, profile, *origin, *axis, matrix, *forward, domain)?,
-        b::Surface::BallPatch { .. } => return Err(Unsupported::Invalid("a ball patch without its NURBS form")),
-        b::Surface::Blend { .. } => return Err(Unsupported::Invalid("a blend without its NURBS form")),
-        b::Surface::Sweep { .. } => return Err(Unsupported::Invalid("a sweep without its NURBS form")),
+        b::Surface::BallPatch { .. } => return Err(Unsupported::invalid("a ball patch without its NURBS form")),
+        b::Surface::Blend { .. } => return Err(Unsupported::invalid("a blend without its NURBS form")),
+        b::Surface::Sweep { .. } => return Err(Unsupported::invalid("a sweep without its NURBS form")),
     }
     Ok(false)
 }
@@ -527,7 +543,7 @@ fn revolution(
     };
     let len = dot(axis, axis).sqrt();
     if !(len > 0.0) {
-        return Err(Unsupported::Invalid("revolution axis"));
+        return Err(Unsupported::invalid("revolution axis"));
     }
     let z = scale(axis, 1.0 / len);
     // The record's u and v: the profile's parameter and the angle, or the other way round.
@@ -599,7 +615,7 @@ fn plane(a: &mut Arrays, origin: [f64; 3], u: [f64; 3], v: [f64; 3], domain: [[f
     let n = cross(u, v);
     let (lu, ln) = (dot(u, u).sqrt(), dot(n, n).sqrt());
     if !(lu > 0.0 && ln > 0.0 && lu.is_finite() && ln.is_finite()) {
-        return Err(Unsupported::Invalid("plane axes"));
+        return Err(Unsupported::invalid("plane axes"));
     }
     let (x, z) = (scale(u, 1.0 / lu), scale(n, 1.0 / ln));
     let y = cross(z, x);
@@ -624,16 +640,23 @@ fn plane(a: &mut Arrays, origin: [f64; 3], u: [f64; 3], v: [f64; 3], domain: [[f
     Ok(())
 }
 
-/// A circle's or ellipse's interval (radians) as SMLib takes it, within [-2π, 2π]: schema 4
-/// lets one run past a full turn (a quarter arc after the seam, [2π, 2.5π]), SMLib's circles
-/// take angles up to one turn either way. The same arc a whole turn back, and that shift, by
-/// which the edge's pcurves move too (their parameter is the edge's).
-fn turned(c: &b::Curve, interval: [f64; 2]) -> ([f64; 2], f64) {
+/// Maximum floating-point overshoot past a full turn (`2π`) clamped back to one turn.
+/// Larger spans are genuinely multi-turn and left intact so validation rejects them.
+const TURN_OVERSHOOT_TOL: f64 = 1e-6;
+
+/// Shift a periodic angle interval (radians) by an integer multiple of `2π` so it lies within
+/// `[-2π, 2π]`, clamping tiny floating-point overshoot past one turn (`<= 2π + 1e-6`).
+/// Intervals already within `[-2π, 2π]` with span `<= 2π` (or with non-finite endpoints) are
+/// returned unchanged with shift `0.0`.
+fn wrap_turn(interval: [f64; 2]) -> ([f64; 2], f64) {
     use std::f64::consts::TAU;
-    if !matches!(c, b::Curve::Circle { .. } | b::Curve::Ellipse { .. }) {
+    let [lo, mut hi] = interval;
+    if !(lo.is_finite() && hi.is_finite()) {
         return (interval, 0.0);
     }
-    let [lo, hi] = interval;
+    if hi - lo > TAU && hi - lo <= TAU + TURN_OVERSHOOT_TOL {
+        hi = lo + TAU;
+    }
     let shift = if hi > TAU {
         -TAU * ((hi - TAU) / TAU).ceil()
     } else if lo < -TAU {
@@ -641,7 +664,22 @@ fn turned(c: &b::Curve, interval: [f64; 2]) -> ([f64; 2], f64) {
     } else {
         0.0
     };
-    ([lo + shift, hi + shift], shift)
+    let (lo, mut hi) = if shift == 0.0 { (lo, hi) } else { (lo + shift, hi + shift) };
+    if hi - lo > TAU && hi - lo <= TAU + TURN_OVERSHOOT_TOL {
+        hi = lo + TAU;
+    }
+    ([lo, hi], shift)
+}
+
+/// A circle's or ellipse's interval (radians) as SMLib takes it, within [-2π, 2π]: schema 4
+/// lets one run past a full turn (a quarter arc after the seam, [2π, 2.5π]), SMLib's circles
+/// take angles up to one turn either way. The same arc a whole turn back, and that shift, by
+/// which the edge's pcurves move too (their parameter is the edge's).
+fn turned(c: &b::Curve, interval: [f64; 2]) -> ([f64; 2], f64) {
+    if !matches!(c, b::Curve::Circle { .. } | b::Curve::Ellipse { .. }) {
+        return (interval, 0.0);
+    }
+    wrap_turn(interval)
 }
 
 /// A pcurve as the edgeuse's UV trim, its parameter moved by `shift` (the edge's, see
@@ -651,7 +689,7 @@ fn trim(a: &mut Arrays, c: &b::Curve2, forward: bool, shift: f64) -> R<()> {
         b::Curve2::Spline { knots, points } => (knots, points.iter().map(|p| (*p, 1.0)).collect()),
         b::Curve2::RationalSpline { knots, homogeneous } => (knots, homogeneous.iter().map(|h| ([h[0] / h[2], h[1] / h[2]], h[2])).collect()),
     };
-    let order = knots.len().checked_sub(pts.len()).filter(|o| *o >= 2).ok_or(Unsupported::Invalid("pcurve order"))?;
+    let order = knots.len().checked_sub(pts.len()).filter(|o| *o >= 2).ok_or_else(|| Unsupported::invalid("pcurve order"))?;
     let mut k: Vec<f64> = knots.iter().map(|t| t + shift).collect();
     if !forward {
         pts.reverse();
@@ -675,7 +713,7 @@ fn nurbs_curve(a: &mut Arrays, knots: &[f64], pts: impl ExactSizeIterator<Item =
 /// An edge NURBS block (counts, points, weights, knots) with no curve kind of its own.
 fn nurbs_curve_block(a: &mut Arrays, knots: &[f64], pts: impl ExactSizeIterator<Item = ([f64; 3], f64)>) -> R<()> {
     let n = pts.len();
-    let order = knots.len().checked_sub(n).filter(|o| *o >= 2).ok_or(Unsupported::Invalid("spline order"))?;
+    let order = knots.len().checked_sub(n).filter(|o| *o >= 2).ok_or_else(|| Unsupported::invalid("spline order"))?;
     a.i(flat::EDGE_NURBS_VERTEX_COUNT).push(int(n)?);
     a.i(flat::EDGE_NURBS_ORDER).push(int(order)?);
     for (p, w) in pts {
@@ -693,7 +731,7 @@ fn edge_nurbs_block(a: &mut Arrays, c: &b::Curve) -> R<()> {
         b::Curve::RationalSpline { knots, homogeneous } => {
             nurbs_curve_block(a, knots, homogeneous.iter().map(|h| ([h[0] / h[3], h[1] / h[3], h[2] / h[3]], h[3])))
         }
-        _ => Err(Unsupported::Invalid("NURBS form is not a NURBS")),
+        _ => Err(Unsupported::invalid("NURBS form is not a NURBS")),
     }
 }
 
@@ -783,7 +821,7 @@ impl crate::Brep {
             if faces.is_empty() && marked.is_empty() {
                 return Ok(self);
             }
-            return Err(crate::Error::Record(Unsupported::Invalid("the body built has another number of faces than its record")));
+            return Err(crate::Error::Record(Unsupported::invalid("the body built has another number of faces than its record")));
         }
         if !faces.is_empty() {
             crate::core::definition::adopt(self.core(), &faces)?;

@@ -450,3 +450,152 @@ fn a_plane_import_still_maps_scaled_and_skew_axes() {
         assert_eq!(a.reals[&flat::FACE_RANGE], range);
     }
 }
+
+/// A synthetic one-face torus patch on `u ∈ [0, π/2]`, `w = v + tube_start ∈ [0, π/2]` (mod 2π),
+/// with arbitrary whole-turn offsets on `u`, `v` and `tube_start`.
+fn torus_patch_record(u_domain: [f64; 2], v_domain: [f64; 2], tube_start: f64) -> Record {
+    use std::f64::consts::FRAC_PI_2;
+    let frame = |origin, x_axis, y_axis| solidcore_record::brep::Frame { origin, x_axis, y_axis };
+    let dummy_pcurve = Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[0.0, 0.0], [1.0, 0.0]] };
+    let vertices = vec![
+        Vertex { point: [12.0, 0.0, 0.0], tolerance: 1e-6 },
+        Vertex { point: [0.0, 12.0, 0.0], tolerance: 1e-6 },
+        Vertex { point: [0.0, 10.0, 2.0], tolerance: 1e-6 },
+        Vertex { point: [10.0, 0.0, 2.0], tolerance: 1e-6 },
+    ];
+    let edge_defs = [
+        (Curve::Circle { frame: frame([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]), radius: 12.0 }, [0, 1], true),
+        (Curve::Circle { frame: frame([0.0, 10.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]), radius: 2.0 }, [1, 2], true),
+        (Curve::Circle { frame: frame([0.0, 0.0, 2.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]), radius: 10.0 }, [3, 2], false),
+        (Curve::Circle { frame: frame([10.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]), radius: 2.0 }, [0, 3], false),
+    ];
+    let edges: Vec<Edge> = edge_defs
+        .iter()
+        .enumerate()
+        .map(|(k, (curve, verts, forward))| Edge {
+            nurbs: None,
+            curve: curve.clone(),
+            interval: [0.0, FRAC_PI_2],
+            vertices: *verts,
+            tolerance: 1e-6,
+            uses: vec![EdgeUseRef { face: 0, r#loop: 0, position: k as u32, upper: !forward }],
+        })
+        .collect();
+    let oriented: Vec<OrientedEdge> = edge_defs
+        .iter()
+        .enumerate()
+        .map(|(k, (_, _, forward))| OrientedEdge { edge: k as u32, forward: *forward, pcurve: dummy_pcurve.clone() })
+        .collect();
+    Record {
+        version: b::VERSION,
+        tolerance: 1e-6,
+        regions: vec![Region { shells: vec![0], void: false }],
+        shells: vec![Shell::Faces { faces: vec![OrientedFace { face: 0, forward: true }], wires: Vec::new() }],
+        faces: vec![Face {
+            nurbs: None,
+            surface: Surface::Torus {
+                frame: frame([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+                major_radius: 10.0,
+                minor_radius: 2.0,
+                tube_start,
+            },
+            domain: [u_domain, v_domain],
+            loops: vec![Loop::Edges { edges: oriented }],
+        }],
+        edges,
+        vertices,
+    }
+}
+
+/// #27284: a torus face whose `v + tube_start` (or `u`) falls outside `[-4π, 4π]` wraps by whole
+/// turns into `[-2π, 2π]` instead of failing flat-array validation.
+#[test]
+fn torus_face_with_large_tube_start_wraps_and_imports() {
+    use std::f64::consts::{FRAC_PI_2, PI, TAU};
+    let cases = [
+        // v + tube_start = [4π, 4.5π] (> 4π without wrapping)
+        ([0.0, FRAC_PI_2], [0.5 * PI, PI], 3.5 * PI),
+        // v + tube_start = [-6π, -5.5π] (< -4π without wrapping)
+        ([0.0, FRAC_PI_2], [-2.5 * PI, -2.0 * PI], -3.5 * PI),
+        // Both u = [4π, 4.5π] and v + tube_start = [4π, 4.5π] exceed 4π
+        ([4.0 * PI, 4.5 * PI], [0.5 * PI, PI], 3.5 * PI),
+    ];
+    for (u_domain, v_domain, tube_start) in cases {
+        let rec = torus_patch_record(u_domain, v_domain, tube_start);
+        let a = arrays_with_bare_uses(&rec, &HashSet::new()).unwrap();
+        let range = &a.reals[&flat::FACE_RANGE];
+        let [u0, v0, u1, v1] = [range[0], range[1], range[2], range[3]];
+        assert!(u0.abs() <= TAU + 1e-12 && u1.abs() <= TAU + 1e-12, "u not wrapped: [{u0}, {u1}]");
+        assert!(v0.abs() <= TAU + 1e-12 && v1.abs() <= TAU + 1e-12, "v not wrapped: [{v0}, {v1}]");
+        assert!(((u1 - u0) - FRAC_PI_2).abs() < 1e-12, "u span changed: {u0}..{u1}");
+        assert!(((v1 - v0) - FRAC_PI_2).abs() < 1e-12, "v span changed: {v0}..{v1}");
+        let body = crate::Brep::from_arrays(&a).unwrap();
+        assert_eq!(body.counts().unwrap(), [1, 4, 4]);
+    }
+}
+
+/// A synthetic one-face planar disk bounded by a single conic edge (circle or ellipse) on `interval`.
+fn planar_conic_disk_record(curve: Curve, vertex: [f64; 3], interval: [f64; 2]) -> Record {
+    let dummy_pcurve = Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[0.0, 0.0], [1.0, 0.0]] };
+    Record {
+        version: b::VERSION,
+        tolerance: 1e-5,
+        regions: vec![Region { shells: vec![0], void: false }],
+        shells: vec![Shell::Faces { faces: vec![OrientedFace { face: 0, forward: true }], wires: Vec::new() }],
+        faces: vec![Face {
+            nurbs: None,
+            surface: Surface::Plane { origin: [0.0, 0.0, 0.0], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] },
+            domain: [[-5.0, 5.0], [-5.0, 5.0]],
+            loops: vec![Loop::Edges { edges: vec![OrientedEdge { edge: 0, forward: true, pcurve: dummy_pcurve }] }],
+        }],
+        edges: vec![Edge {
+            nurbs: None,
+            curve,
+            interval,
+            vertices: [0, 0],
+            tolerance: 1e-5,
+            uses: vec![EdgeUseRef { face: 0, r#loop: 0, position: 0, upper: false }],
+        }],
+        vertices: vec![Vertex { point: vertex, tolerance: 1e-5 }],
+    }
+}
+
+/// #27284: `turned()` clamps tiny floating-point overshoot past `2π` on circle/ellipse edges so
+/// full-turn arcs pass flat-array validation, while genuinely multi-turn spans (`3 * TAU`) are
+/// still rejected with the specific `"flat arrays: edge ..."` diagnostic.
+#[test]
+fn turned_guards_tiny_overshoot_and_rejects_multi_turn_arcs() {
+    use std::f64::consts::TAU;
+    let frame = solidcore_record::brep::Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+    let circle = Curve::Circle { frame: frame.clone(), radius: 2.0 };
+    let ellipse = Curve::Ellipse { frame, radii: [3.0, 2.0] };
+
+    for curve in [&circle, &ellipse] {
+        for interval in [[0.0, TAU + 1e-7], [-1e-7, TAU + 1e-7], [5.0, 5.0 + TAU + 1e-8], [-5.0 - TAU - 1e-8, -5.0]] {
+            let ([lo, hi], _) = turned(curve, interval);
+            assert!(hi - lo <= TAU + 1e-12, "overshoot not clamped for {interval:?}: [{lo}, {hi}]");
+            assert!(lo.abs() <= TAU + 1e-12 && hi.abs() <= TAU + 1e-12, "bounds outside [-TAU, TAU] for {interval:?}: [{lo}, {hi}]");
+        }
+        // Truly invalid multi-turn spans must NOT be clamped.
+        let ([lo, hi], _) = turned(curve, [0.0, 3.0 * TAU]);
+        assert!((hi - lo - 3.0 * TAU).abs() < 1e-12, "multi-turn span was wrongly clamped: [{lo}, {hi}]");
+        let ([lo, hi], _) = turned(curve, [0.0, TAU + 1e-3]);
+        assert!(hi - lo > TAU + 1e-4, "non-tiny overshoot was wrongly clamped: [{lo}, {hi}]");
+    }
+
+    // End-to-end import: tiny rounding overshoot succeeds, multi-turn fails with exact diagnostic.
+    for (curve, vertex) in [(circle, [2.0, 0.0, 0.0]), (ellipse, [3.0, 0.0, 0.0])] {
+        for interval in [[0.0, TAU + 1e-7], [-1e-7, TAU + 1e-7]] {
+            let rec = planar_conic_disk_record(curve.clone(), vertex, interval);
+            let a = arrays_with_bare_uses(&rec, &HashSet::new()).unwrap();
+            let body = crate::Brep::from_arrays(&a).unwrap();
+            assert_eq!(body.counts().unwrap(), [1, 1, 1]);
+        }
+        let bad_rec = planar_conic_disk_record(curve, vertex, [0.0, 3.0 * TAU]);
+        let bad_arrays = arrays_with_bare_uses(&bad_rec, &HashSet::new()).unwrap();
+        let err = crate::Brep::from_arrays(&bad_arrays).unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, crate::Error::Record(Unsupported::Invalid(_))), "unexpected error variant: {err:?}");
+        assert!(msg.contains("flat arrays: edge 0: circle/ellipse span exceeds 2*pi"), "unexpected diagnostic: {msg}");
+    }
+}
