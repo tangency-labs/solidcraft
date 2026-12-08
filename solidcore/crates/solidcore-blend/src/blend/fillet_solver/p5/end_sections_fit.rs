@@ -36,6 +36,7 @@ use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
+use crate::geom::tol::xsect_tol_3d_from_zones;
 use crate::intersect::curve_class::p1::{CurveClassification, CurveInterval};
 use crate::intersect::curve_class::p2::ResetOptions;
 use crate::intersect::point_class::{PointClassType, PointClassification};
@@ -543,7 +544,10 @@ fn fold_factors_beyond(
 impl FilletSolver {
     /// The fork's `SmFilletSolver::EndSectionsFitTheirFaces` (tangency-labs/smlib
     /// `a307480`): whether the fillet's end section at each Nx1 end lies on the end
-    /// face (`false` when it runs off it).
+    /// face (`false` when it runs off it). Where a convex blend's section leaves a
+    /// planar end face past a side run's far vertex that has a corner, and the
+    /// boundary there needs the cut, it also returns that vertex and the rail's face:
+    /// the first such end only, the other end's is not reported.
     ///
     /// At a vertex of three edges where only this edge is filleted (an Nx1 corner) the
     /// fillet ends on the third face E, the end face: its end section is where the
@@ -571,8 +575,9 @@ impl FilletSolver {
         target: &mut Brep,
         fillets: &mut FilletBrep,
         context: &mut impl RailClassificationContext,
-    ) -> Result<bool> {
+    ) -> Result<(bool, Option<(VertexId, FaceId)>)> {
         let mut fit = true;
+        let mut past_corner = None;
         let fil_eu = solver.solver().edgeuse(0)?.ok_or_else(|| {
             SolidError::blend_solver(OP, SolverFailure::SolverEdgeUseMissing { index: 0 })
         })?;
@@ -588,7 +593,7 @@ impl FilletSolver {
         // the fillet as it does any other (not the fork's, whose `IsConcaveEdge` fails there,
         // and the fillet with it).
         if !edge_bounds_material(target, fil_edge)? {
-            return Ok(true);
+            return Ok((true, None));
         }
         let concave = is_concave_edge(k, target, fil_edge)?;
         let approx_tol = solver.solver().this_approx_tol_3d();
@@ -833,6 +838,13 @@ impl FilletSolver {
                                         tangency_tol,
                                     )? {
                                         fit = false;
+                                        if past_corner.is_none()
+                                            && end_normal.is_some()
+                                            && convex_off_face
+                                            && context.corner_of_vertex(far)?.is_some()
+                                        {
+                                            past_corner = Some((far, face));
+                                        }
                                         break;
                                     }
                                 }
@@ -921,12 +933,40 @@ impl FilletSolver {
                         continue;
                     }
                     // The section's ends lie on the side edges: a first or last run off the
-                    // face no longer than the classification's tolerance is its end on
-                    // that edge.
+                    // face no longer than the classification's intersection tolerance against
+                    // the boundary entity it meets (`approx_tol + entity_tol`, matching
+                    // `curve_class::p9::edge_solutions`) is its end on that edge.
                     if j == 0 || j + 1 == n {
                         let a = section.evaluate_point(k, ivl.interval.min())?;
                         let b = section.evaluate_point(k, ivl.interval.max())?;
-                        if a.distance(b) <= approx_tol {
+                        let mut boundary_zone = 0.0_f64;
+                        for pc in [&ivl.start, &ivl.end] {
+                            match (pc.point_class(), pc.object()) {
+                                (PointClassType::Edge, Some(o)) => {
+                                    if let Ok(EntityRef::Edge(e)) = o.target_entity() {
+                                        let zone = target.edge(e)?.tolerance;
+                                        if zone.is_finite() && zone > boundary_zone {
+                                            boundary_zone = zone;
+                                        }
+                                    }
+                                }
+                                (PointClassType::Vertex, Some(o)) => {
+                                    if let Ok(EntityRef::Vertex(v)) = o.target_entity() {
+                                        let zone = target.vertex(v)?.tolerance;
+                                        if zone.is_finite() && zone > boundary_zone {
+                                            boundary_zone = zone;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        let end_tol = if boundary_zone > 0.0 {
+                            xsect_tol_3d_from_zones(k, boundary_zone, approx_tol)
+                        } else {
+                            approx_tol
+                        };
+                        if a.distance(b) <= end_tol {
                             continue;
                         }
                     }
@@ -957,6 +997,6 @@ impl FilletSolver {
                 }
             }
         }
-        Ok(fit)
+        Ok((fit, past_corner))
     }
 }

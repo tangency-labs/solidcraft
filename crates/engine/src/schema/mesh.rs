@@ -7,6 +7,19 @@ use serde::{Deserialize, Serialize};
 use super::sketch_session::SketchPlane;
 use super::types::{LengthExpr, StringList};
 
+/// How Convert Mesh finds the mesh's faces.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MeshConvertMethodParam {
+    /// Planes and cylinders where the kernel can certify them (straight-extrusion parts and
+    /// planar shoulders), else the faceted solid the triangles describe.
+    Standard,
+    /// Paint the mesh into face groups, fit each a plane, cylinder, cone, sphere or torus within
+    /// `tolerance` (kept between 1e-5 and 1e-2 of the mesh's diagonal), and rebuild the solid on
+    /// those surfaces; a face no primitive holds stays planar facets. One closed body only.
+    Reconstruct,
+}
+
 /// Rebuild a closed mesh body as an editable solid, with a parametric feature in the timeline.
 /// The solid keeps the mesh body's name and colour.
 ///
@@ -24,6 +37,9 @@ pub struct MeshConvertParams {
     /// an arc becomes a cylinder. From 0.000001 mm to 1 mm. Default: 0.05 mm.
     #[serde(default)]
     pub tolerance: Option<LengthExpr>,
+    /// How the faces are found. Default: `standard`.
+    #[serde(default)]
+    pub method: Option<MeshConvertMethodParam>,
     /// Repair the mesh first, without moving it: corners a hair apart made one, doubled facets and
     /// fins taken out, faces that meet part way along an edge split there, edges of more than two
     /// triangles left with two, every sheet turned outward, holes filled over their own corners,

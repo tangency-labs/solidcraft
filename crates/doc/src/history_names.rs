@@ -26,7 +26,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
-use solidcraft_kernel::api::record::Vec3;
+use cad_values::Vec3;
 use solidcraft_kernel::history::{FaceOrigin, FaceProv, History};
 
 use crate::ModelBody;
@@ -704,10 +704,7 @@ fn qualify_at(named: Vec<Named>, adjacent: &[(usize, usize)], centres: Option<&d
     };
     let n = named.len();
     let mut bounds: Vec<BTreeSet<String>> = vec![BTreeSet::new(); n];
-    // A face named only by its place in the kernel's order (`F7:face:12`, unverified) does not
-    // tell its neighbours apart: the next evaluation can give that number to another face, and
-    // a piece qualified by it would change its name, or take another's, while still exact.
-    let tells_apart = |x: &Named, stem: &str| x.verified || !named_by_index(stem);
+    let tells_apart = |x: &Named, stem: &str| qualifies_neighbours(stem, x.verified, &x.synonyms);
     for &(a, b) in adjacent {
         let (Some(na), Some(nb)) = (named.get(a), named.get(b)) else { continue };
         let (sa, sb) = (crate::naming::strip_piece(&na.name), crate::naming::strip_piece(&nb.name));
@@ -833,6 +830,24 @@ fn qualify_at(named: Vec<Named>, adjacent: &[(usize, usize)], centres: Option<&d
     Names { faces: Arc::new(names), info }
 }
 
+/// A kernel index can move to another face on the next evaluation. Such a face cannot
+/// tell its neighbours apart. Sphere sides used to have only an index, so keep them
+/// out of their neighbours' names too (#19455), even on copies of the sphere.
+pub(crate) fn qualifies_neighbours(stem: &str, verified: bool, synonyms: &[String]) -> bool {
+    if !verified && named_by_index(stem) {
+        return false;
+    }
+    if synonyms.is_empty() {
+        return true;
+    }
+    let (core, instance) = instance_suffix(stem);
+    let Some(feature) = crate::naming::strip_piece(core).strip_suffix(":side") else { return true };
+    !synonyms.iter().any(|s| {
+        let (role, copy) = instance_suffix(s);
+        copy == instance && role.strip_suffix(":sphere") == Some(feature)
+    })
+}
+
 /// Whether `stem` names a face by its index alone (`F7:face:12`, `Body1:face:3`).
 pub(crate) fn named_by_index(stem: &str) -> bool {
     stem.rsplit_once(":face:").is_some_and(|(_, index)| !index.is_empty() && index.bytes().all(|c| c.is_ascii_digit()))
@@ -914,21 +929,22 @@ pub(crate) enum Match {
 
 /// How the stored name `name` matches face `index` (`None`: not at all).
 pub(crate) fn matches(names: &Names, index: usize, name: &str) -> Option<Match> {
-    matches_read(names, index, name, crate::persistent_name::FaceName::parse(name).ok())
+    let wanted = crate::persistent_name::FaceName::parse(name).ok();
+    matches_read(names, index, name, wanted.as_ref())
 }
 
 /// [`matches`], with the wanted name already read: a name of many faces is compared with each of
 /// them, and reading it once keeps that cheap.
-pub(crate) fn matches_read(names: &Names, index: usize, name: &str, wanted: Option<crate::persistent_name::FaceName>) -> Option<Match> {
+pub(crate) fn matches_read(names: &Names, index: usize, name: &str, wanted: Option<&crate::persistent_name::FaceName>) -> Option<Match> {
     let face = names.faces.get(index)?;
     let info = names.info.get(index);
-    if face == name || wanted.as_ref().is_some_and(|w| crate::persistent_name::same_face_read(face, w)) {
+    if face == name || wanted.is_some_and(|w| crate::persistent_name::same_face_read(face, w)) {
         return Some(Match::Exact);
     }
     // A name in the older form reads as the name it was, and is compared in today's form: the
     // checks below compare names as they are written now. The face's own name is written in
     // today's form too, unless it too was written in the older one.
-    let canonical = wanted.as_ref().filter(|_| crate::persistent_name::in_old_form(name)).map(|w| w.to_string());
+    let canonical = wanted.filter(|_| crate::persistent_name::in_old_form(name)).map(|w| w.to_string());
     let name = canonical.as_deref().unwrap_or(name);
     let today = crate::persistent_name::written_now(face);
     let current: &str = &today;

@@ -1,8 +1,8 @@
 //! A left-button drag on a free part repositions it (#2804).
+use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_kernel::api::record::Vec3;
 
 use crate::scenario::Harness;
 
@@ -79,6 +79,40 @@ fn dragging_a_free_part_moves_it_in_one_undo_step() {
     assert!(!h.app.session.log.iter().any(|l| l.contains("Drag Occurrence")), "frames are not echoed: {:?}", h.app.session.log);
     run(&mut h, "edit.undo", json!({}));
     assert!(origin(&h, &[free]).dist(Vec3::ZERO) < 1e-9, "{:?}", origin(&h, &[free]));
+}
+
+/// Only the primary button drags a part (owner, 12-04): a right drag and a middle drag on the
+/// free part leave it where it was, start no part drag and add no undo step; the middle one pans
+/// the view instead. A left drag after them still moves it.
+#[test]
+fn only_the_primary_button_drags_a_part() {
+    let (mut h, _, free) = two_parts();
+    let undo = h.app.session.undo.len();
+    let view = h.app.cam;
+    for button in [egui::PointerButton::Secondary, egui::PointerButton::Middle] {
+        let cam = h.app.cam;
+        let (a, b) = (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
+        h.app.synthetic.push(egui::Event::PointerMoved(a));
+        h.app.synthetic.push(egui::Event::PointerButton { pos: a, button, pressed: true, modifiers: Default::default() });
+        h.app.synthetic.extend((1..=12).map(|k| egui::Event::PointerMoved(a + (b - a) * (k as f32 / 12.0))));
+        play(&mut h);
+        assert!(h.app.viewport.occurrence_drag.is_none(), "{button:?}: no part drag");
+        h.app.synthetic.push(egui::Event::PointerButton { pos: b, button, pressed: false, modifiers: Default::default() });
+        play(&mut h);
+        h.app.viewport.context_menu = None;
+        assert!(origin(&h, &[free]).dist(Vec3::ZERO) < 1e-9, "{button:?} moved the part: {:?}", origin(&h, &[free]));
+        assert_eq!(h.app.session.undo.len(), undo, "{button:?}: no undo step");
+        if button == egui::PointerButton::Middle {
+            assert_ne!(h.app.cam, cam, "the middle drag pans the view");
+        }
+    }
+    // Back to the top view the right and middle drags turned and panned.
+    h.app.cam = view;
+    h.frames(2);
+    let (a, b) = (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
+    press_and_move(&mut h, a, b, Default::default());
+    release(&mut h, b);
+    assert!(origin(&h, &[free]).dist(Vec3::new(0.0, 30.0, 0.0)) < 0.5, "a left drag still moves it: {:?}", origin(&h, &[free]));
 }
 
 /// A drag on the grounded part, from empty space, or with Shift, Ctrl or Alt held on a free part
@@ -400,4 +434,51 @@ fn a_selection_box_released_over_the_axis_view_selects_nothing() {
     release(&mut h, b);
     assert!(h.app.viewport.boxsel.is_none());
     assert!(h.app.session.selection.is_empty(), "{:?}", h.app.session.selection);
+}
+
+/// Drag the free cube of [`two_parts`] in Assemble mode by its top face's centre to a point
+/// `off` (in x and y) from the base's top face centre, and let go. Its origin after the drop.
+fn drag_near_base_centre(h: &mut Harness, free: u64, off: f64) -> Vec3 {
+    let (a, b) = (screen(h, Vec3::new(25.0, 5.0, 10.0)), screen(h, Vec3::new(off, off, 10.0)));
+    press_and_move(h, a, b, Default::default());
+    release(h, b);
+    origin(h, &[free])
+}
+
+/// In Assemble mode a dragged part snaps (#28099): dropped a fraction of a millimetre from the
+/// base's top face centre, the free cube's top face centre lands on it exactly, so its corners and
+/// edge middles meet the base's too, in the drag's one undo step. A point behind (the base's
+/// bottom face centre, on the same spot of the screen from the top) does not pull it down.
+#[test]
+fn in_assemble_mode_a_dragged_part_snaps_centre_to_centre() {
+    let (mut h, _, free) = two_parts();
+    run(&mut h, "assemble.begin", json!({}));
+    h.frames(2);
+    let undo = h.app.session.undo.len();
+    let landed = drag_near_base_centre(&mut h, free, 0.3);
+    assert!(landed.dist(Vec3::new(-25.0, -5.0, 0.0)) < 1e-6, "snapped onto the base's centre: {landed:?}");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for the snapped drag");
+    assert!(h.app.viewport.occurrence_drag.is_none());
+    run(&mut h, "edit.undo", json!({}));
+    assert!(origin(&h, &[free]).dist(Vec3::ZERO) < 1e-9);
+}
+
+/// The snap bar shows in Assemble mode's options panel; with every kind turned off there, the same
+/// drop lands where the pointer let go. The bar leaves with the mode.
+#[test]
+fn the_snap_bar_turns_snapping_off() {
+    let (mut h, _, free) = two_parts();
+    run(&mut h, "assemble.begin", json!({}));
+    h.frames(3);
+    let kinds = ["centres", "middles", "corners", "axes"];
+    for kind in kinds {
+        let at = crate::scenario::handle_at(&format!("sketch_palette:toggle:assemble_snap_{kind}")).expect("the snap bar shows in Assemble mode");
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+    }
+    assert!(!h.app.viewport.assemble_snap.any(), "each row turns its snap off");
+    let landed = drag_near_base_centre(&mut h, free, 0.3);
+    assert!(landed.dist(Vec3::new(-24.7, -4.7, 0.0)) < 0.5 && landed.dist(Vec3::new(-25.0, -5.0, 0.0)) > 1e-3, "{landed:?}");
+    run(&mut h, "assemble.finish", json!({}));
+    h.frames(3);
+    assert!(crate::scenario::handle_at("sketch_palette:toggle:assemble_snap_centres").is_none(), "the bar leaves with the mode");
 }

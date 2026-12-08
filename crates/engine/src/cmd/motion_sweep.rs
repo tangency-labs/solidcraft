@@ -8,13 +8,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_doc::Document;
 use solidcraft_doc::joints::JointKind;
 
 use super::analysis::{MAX_BUDGET_S, checked_pairs, part_place};
-use super::contact_sweep::{ContactGeometry, Gap, ran_out};
+use super::contact_sweep::{ContactGeometry, Gap, MemberKey, member_pair, ran_out};
 use super::{drive_with_contact, joint_id, value};
 use crate::params::{bad, bool_, num};
 use crate::schema::joint_sweep::{NearestGap, SampleGap, SweepResult, SweepSample};
@@ -384,7 +384,6 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
     // Nearer than this is touching (well below any `refine`).
     let touch = 1e-6 * scale;
     let mut work = 0usize;
-    let key = |x: u64, y: u64| (x.min(y), x.max(y));
     // Pairs touching where the sweep starts (parts joined face to face, a door on its frame)
     // stop it only when they pass into each other, deeper than they start (by more than their
     // meshes can be off): a door resting on its frame cannot sweep through it. Each pair of their
@@ -396,10 +395,10 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
     let Some(start) = within(geometry.gaps(&t, touch, &mut work, budget), &mut ran)? else {
         return Ok(unchecked(from, ran, &geometry, t.doc.clone()));
     };
-    let touching: BTreeSet<(u64, u64)> = start.iter().map(|g| key(g.a.0, g.b.0)).collect();
+    let touching: BTreeSet<(MemberKey, MemberKey)> = start.iter().map(|g| member_pair(&g.a.0, &g.b.0)).collect();
     let touching_names: Vec<[String; 2]> = start.iter().map(|g| [g.a.1.clone(), g.b.1.clone()]).collect();
     let touching_parts: Vec<[PartPlace; 2]> = start.iter().map(|g| [place(&geometry, g.bodies.0), place(&geometry, g.bodies.1)]).collect();
-    let resting = geometry.take_pairs(|x, y| touching.contains(&key(x, y)));
+    let resting = geometry.take_pairs(|x, y| touching.contains(&member_pair(x, y)));
     let rest_depth: Vec<f64> = if resting.has_pairs() {
         match within(resting.depths(&t, &mut work, budget), &mut ran)? {
             Some(d) => d,
@@ -411,12 +410,12 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
     // A pair of bodies' own margin: flat faces against flat faces are exact.
     let margin = |i: usize| touch.max(2.0 * resting.pair_chord(i));
     // Parts already passing into each other, deeper than a touch: the deepest of their bodies.
-    let mut overlapping: BTreeMap<(u64, u64), (String, String, f64)> = BTreeMap::new();
+    let mut overlapping: BTreeMap<(MemberKey, MemberKey), (String, String, f64)> = BTreeMap::new();
     for (i, depth) in rest_depth.iter().enumerate() {
         if *depth > margin(i)
             && let Some((a, b)) = resting.members(i)
         {
-            let entry = overlapping.entry(key(a.0, b.0)).or_insert((a.1, b.1, 0.0));
+            let entry = overlapping.entry(member_pair(&a.0, &b.0)).or_insert((a.1, b.1, 0.0));
             entry.2 = entry.2.max(*depth);
         }
     }

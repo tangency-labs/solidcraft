@@ -281,6 +281,12 @@ pub enum BlendFailure {
         /// The crossings found.
         crossings: usize,
     },
+    /// The step of the fillet executive that computes a corner's edges failed ("Fillet Corner
+    /// Error: Corner Edge Computation Failure" in its error info): [`Self::ExecutiveStepFailed`]
+    /// of that step, named apart so a caller can tell it by its kind
+    /// ([`ErrorKind::CornerEdgesNotComputed`]), neither a defect nor a refusal on its own, so
+    /// the kept cause decides; status `SM_ERR`.
+    CornerEdgesNotComputed,
     /// A fillet corner step is given a corner, or a pseudo-B-rep, that is not as the corner
     /// topology makes it: `input` names what it lacks or holds otherwise, `entity` the
     /// entity it is about (of the pseudo-B-rep, of the target body, or the corner's vertex)
@@ -1203,7 +1209,8 @@ pub enum BlendFailure {
     },
     /// A variable round's skin of balls' touch circles was still measured farther than
     /// `asked` from its balls when its refinement reached its most rounds or stations
-    /// (#15256): the worst distance measured was `reached` (infinite where a span's section
+    /// (#15256), or at a round after the first that left some span unmeasured (#27335): the
+    /// worst distance measured was `reached` (infinite where a span's section
     /// could not be placed on the skin to be measured), with `stations` stations after
     /// `rounds` rounds. Not within the tolerance ([`ErrorKind::NotWithinTolerance`]): no
     /// tolerance is loosened and the skin is not kept.
@@ -1463,6 +1470,7 @@ impl BlendFailure {
             Self::ClosedCliffWouldNotSplit { .. } => SM_ERR,
             Self::CornerCurvesDoNotMeet => SM_ERR,
             Self::CornerCurvesMeetMoreThanOnce { .. } => SM_ERR,
+            Self::CornerEdgesNotComputed => SM_ERR,
             Self::CornerInputInvalid { input, .. } => input.upstream_status(),
             Self::CornerPatchFaceNotFound { .. } => SM_ERR_NULL_POINTER,
             Self::CornerPatchNotMade(miss) => miss.upstream_status(),
@@ -1642,6 +1650,7 @@ impl BlendFailure {
             Self::ClosedCliffWouldNotSplit { .. } => ErrorKind::Failed,
             Self::CornerCurvesDoNotMeet => ErrorKind::NotFound,
             Self::CornerCurvesMeetMoreThanOnce { .. } => ErrorKind::Unsupported,
+            Self::CornerEdgesNotComputed => ErrorKind::CornerEdgesNotComputed,
             Self::CornerInputInvalid { .. } => ErrorKind::InvalidInput,
             Self::CornerPatchFaceNotFound { .. } => ErrorKind::NotFound,
             Self::CornerPatchNotMade(miss) => miss.class(),
@@ -1724,7 +1733,7 @@ impl BlendFailure {
             Self::OverflowPointDoesNotDrop(_) => ErrorKind::NotFound,
             Self::ParameterListSizes { .. } => ErrorKind::InvalidInput,
             // built by no library site, and deleted with the other phrase causes (#21566)
-            Self::PassedOn { status, .. } => ErrorKind::of_status(*status),
+            Self::PassedOn { status, .. } => super::kind_of_status(*status),
             Self::PerEdgeListLength { .. } => ErrorKind::InvalidInput,
             Self::PlaneCurveEndOff { .. } => ErrorKind::NotFound,
             Self::PlaneCurveFitCap { .. } => ErrorKind::NotWithinTolerance,
@@ -1834,6 +1843,7 @@ impl BlendFailure {
             Self::ClosedCliffWouldNotSplit { .. } => true,
             Self::CornerCurvesDoNotMeet => true,
             Self::CornerCurvesMeetMoreThanOnce { .. } => true,
+            Self::CornerEdgesNotComputed => true,
             Self::CornerInputInvalid { .. } => true,
             Self::CornerPatchFaceNotFound { .. } => true,
             Self::CornerPatchNotMade(_) => true,
@@ -2078,6 +2088,12 @@ impl core::fmt::Display for BlendFailure {
             Self::CornerCurvesMeetMoreThanOnce { crossings } => write!(
                 f,
                 "{}: the corner's two intersection curves cross {crossings} times, not once",
+                self.class()
+            ),
+            Self::CornerEdgesNotComputed => write!(
+                f,
+                "{}: the fillet executive could not compute the edges of a corner (the error info \
+                 says which)",
                 self.class()
             ),
             Self::CornerInputInvalid { input, .. } => {
@@ -4673,6 +4689,7 @@ mod tests {
     #[test]
     fn the_stage_error_is_the_source_and_the_classes_follow_the_cause_chain() {
         use crate::error::blend::NoRoomReason as R;
+        use crate::error::Remedy;
         use std::error::Error as _;
         let refusal = SolidError::blend("blend::stage", BlendFailure::NoRoom(R::BandsOverlap));
         let collapsed = Failure::new("blend::op", BlendFailure::Failed("the stage failed"))
@@ -4698,6 +4715,14 @@ mod tests {
             .caused_by(defect)
             .into_error();
         assert!(over.is_defect() && !over.is_refusal() && !over.sized());
+        // the remedy follows the same chain: a resize where the refusal decides, a report
+        // where the defect does, and the failure's own where no cause is classed
+        let remedy = |e: &SolidError| e.failure().and_then(Failure::remedy);
+        let resize = Some(Remedy::Resize { fit: None });
+        assert_eq!(remedy(&collapsed), resize);
+        assert_eq!(remedy(&stage), resize);
+        assert_eq!(remedy(&refusal), resize);
+        assert_eq!(remedy(&over), Some(Remedy::Report));
         // the message still shows the chain, as before
         assert_eq!(
             collapsed.to_string(),
@@ -4879,6 +4904,11 @@ mod tests {
             ),
             (BlendFailure::CornerRefused, ErrorKind::Failed, SM_ERR),
             (BlendFailure::ExecutiveStepFailed, ErrorKind::Failed, SM_ERR),
+            (
+                BlendFailure::CornerEdgesNotComputed,
+                ErrorKind::CornerEdgesNotComputed,
+                SM_ERR,
+            ),
         ];
         for (cause, class, status) in rows {
             assert!(!cause.is_phrase(), "{cause:?}");
@@ -5324,6 +5354,7 @@ mod tests {
     fn the_kept_feature_and_crease_trim_causes_keep_their_status_and_class() {
         let mut rows = Vec::new();
         for (stop, class) in [
+            (KeepStop::BossOnCurvedFace, ErrorKind::Unsupported),
             (KeepStop::WallsNotUpright, ErrorKind::Unsupported),
             (KeepStop::WallsNotAllCopied, ErrorKind::Failed),
             (KeepStop::WallMeetsNoRound, ErrorKind::NotFound),

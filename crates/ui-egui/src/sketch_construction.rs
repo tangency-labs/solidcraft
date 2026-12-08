@@ -1,10 +1,10 @@
 //! Interactive construction-line family: reference picks, shared analytic previews and commits.
 
+use cad_values::Vec2;
 use egui::Stroke;
 use serde_json::{Value, json};
 use solidcraft_engine::cmd::{construction_line_choice, construction_line_mode, construction_line_solutions, construction_segment};
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_kernel::api::record::Vec2;
 
 use crate::SolveApp;
 use crate::tools::Tool;
