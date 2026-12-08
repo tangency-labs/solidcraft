@@ -377,7 +377,7 @@ pub fn revolve(
         |k| k.revolve(plane, regions, axis, angle, whole, sides),
         |bodies| {
             let one_curve = match sides {
-                RevolveSides::JoinFreeForm(f) => Some(f),
+                RevolveSides::JoinFreeForm(f) | RevolveSides::JoinArcsAndFreeForm(f) => Some(f),
                 _ => None,
             };
             let plans = crate::build::revolution_plans_of(plane, regions, axis.origin, axis.dir, angle, one_curve)?;

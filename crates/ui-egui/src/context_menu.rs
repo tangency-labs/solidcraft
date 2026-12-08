@@ -88,6 +88,8 @@ pub enum Target {
     },
     /// View › Visual style: the four styles, the current one marked (#8868).
     VisualStyle,
+    /// Restore Named View started from the toolbar: the views to choose from (#28025).
+    RestoreView,
     /// View › Navigation tool: Orbit, Pan, Zoom; the latched one marked (#8868).
     ViewTool,
     /// Selection filter: Faces, Bodies, Components; the current one marked (#11505).
@@ -282,8 +284,11 @@ pub struct MenuState {
     pub target: Target,
     /// The radial ring is shown (viewport menus).
     pub radial: bool,
-    /// `ui.menu` asked to open at a point once the pointer got there.
-    pending: Option<(Pos2, Target)>,
+    /// The viewport menu shows as the pen wheel (a pen's right-click).
+    pub(crate) wheel: Option<crate::pen_wheel::Wheel>,
+    /// `ui.menu` asked to open at a point once the pointer got there, as a pen's right-click when
+    /// the flag is set.
+    pending: Option<(Pos2, Target, bool)>,
     /// An inline rename in progress.
     pub rename: Option<Rename>,
     /// The Custom Opacity card, asking for a percentage.
@@ -674,7 +679,7 @@ pub fn isolate_component_item(app: &SolveApp, id: u64, bodies: &[String]) -> Opt
 pub fn radial_items(app: &SolveApp) -> Vec<Item> {
     let key = crate::keymap::display_for(app, "edit.repeat").unwrap_or_default();
     let repeat = match &app.last_command {
-        Some((_, label)) => act("ui.repeat", &format!("Repeat {label}"), "redo").key(&key),
+        Some((_, label)) => act("ui.repeat", &format!("Repeat {label}"), "redo").key(&key).on(app.repeat_refusal().is_none()),
         None => act("ui.repeat", "Repeat", "redo").key(&key).on(false),
     };
     let delete = act("ui.delete", "Delete", "delete").key("Del").on(app.session.has_selection());
@@ -864,6 +869,11 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
                 .collect();
             if items.is_empty() { vec![act("ui.editSketch", tr!(app, "ui.edit_sketch_empty"), "sketch").on(false)] } else { items }
         }
+        Target::RestoreView => crate::browser::STANDARD_VIEWS
+            .iter()
+            .map(|(label, _)| act("ui.restoreView", label, "home").with(json!({"view": label})))
+            .chain(app.session.doc.named_views.iter().map(|v| act("ui.restoreView", &v.name, "camera").with(json!({"view": v.name, "saved": true}))))
+            .collect(),
         Target::VisualStyle => crate::navigation_slots::VISUAL_STYLES
             .iter()
             .enumerate()
@@ -1045,10 +1055,13 @@ fn moved_from(doc: &solidcraft_engine::doc::Document, body: &str, component: u64
 
 /// A feature and its profile sketch, if it has one.
 fn feature_and_sketch(app: &SolveApp, f: Option<u64>) -> (Option<u64>, Option<u64>) {
-    let sketch = f
-        .and_then(|f| app.session.doc.feature(f))
-        .and_then(|f| serde_json::to_value(&f.kind).ok())
-        .and_then(|v| v.get("sketch").and_then(Value::as_u64).or_else(|| v.as_object()?.values().find_map(|x| x.get("sketch")?.as_u64())));
+    let feature = f.and_then(|f| app.session.doc.feature(f));
+    // An edge flange's profile sketch is its `profile`, not a `sketch` field (#3516).
+    let sketch = feature.and_then(|f| crate::timeline::TimelineKind::of(&f.kind).profile_sketch().map(|s| s.0)).or_else(|| {
+        feature
+            .and_then(|f| serde_json::to_value(&f.kind).ok())
+            .and_then(|v| v.get("sketch").and_then(Value::as_u64).or_else(|| v.as_object()?.values().find_map(|x| x.get("sketch")?.as_u64())))
+    });
     (f, sketch)
 }
 
@@ -1212,7 +1225,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
     let mut v = Vec::new();
     if let Some((_, label)) = &app.last_command {
         let key = crate::keymap::display_for(app, "edit.repeat").unwrap_or_default();
-        v.push(act("ui.repeat", &format!("Repeat {label}"), "redo").key(&key));
+        v.push(act("ui.repeat", &format!("Repeat {label}"), "redo").key(&key).on(app.repeat_refusal().is_none()));
         v.push(Item::sep());
     }
     // Everything under the cursor, for what lies beneath something else.
@@ -1350,8 +1363,8 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         }
         v.push(cmd(app, "select.boundary", "Select Boundary"));
         v.push(cmd(app, "inspect.measure", "Measure"));
-        // What cannot act on these faces is left out.
-        v.retain(|i| i.enabled || i.is_sep());
+        // What cannot act on these faces is left out; Repeat stays, greyed (#28162).
+        v.retain(|i| i.enabled || i.is_sep() || i.id == "ui.repeat");
     } else if has(|s| matches!(s, Sel::Edge { .. })) {
         let body = sel.iter().find_map(|s| if let Sel::Edge { body, .. } = s { Some(body.clone()) } else { None }).unwrap_or_default();
         v.push(cmd(app, "solid.fillet", "Fillet"));
@@ -1906,6 +1919,14 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
                 Some(if item.id == "ui.export" { json!({"bodies": bodies, "component": placement.component}) } else { json!({"bodies": bodies}) });
             item.enabled = has_bodies && (item.id != "ui.sendToSlicer" || crate::dialogs_save_mesh::available(app));
         }
+        // The new group shows under this placement's row, which may not be the component's first.
+        "ui.newGroup" => item.params = Some(json!({"component": placement.component, "path": path})),
+        // New Group makes a group for this component's bodies; no group holds placements. With
+        // several placements selected it is left out, as it would read as grouping them (#27732).
+        "ui.group.organize" if selected_paths.len() > 1 => {
+            item.children.retain(|c| c.id != "ui.newGroup");
+            item.enabled = item.children.iter().any(|c| c.enabled);
+        }
         // A flyout's row is on while any of its entries is, as `group` made it; the entries
         // above may have changed (each row is visited after its entries).
         id if id.starts_with("ui.group.") && !item.children.is_empty() => item.enabled = item.children.iter().any(|c| c.enabled),
@@ -2180,7 +2201,15 @@ fn component_items(app: &SolveApp, id: u64) -> Vec<Item> {
     }
     v.push(zoom_item(bodies.iter().map(|name| Sel::Body { name: name.clone() }).collect(), !bodies.is_empty()));
     v.push(Item::sep());
-    let mut organize = vec![act("ui.newGroup", "New Group", "folder").with(json!({ "component": id }))];
+    // New Group makes a group for this component's bodies; no group holds components. With several
+    // components selected, this one among them, it is left out: there it read as a way to group
+    // the selection, and added an empty group to this component instead (#27732).
+    let picked = &app.tree.picked_components;
+    let several = id != 0 && picked.len() > 1 && picked.contains(&id);
+    let mut organize = Vec::new();
+    if !several {
+        organize.push(act("ui.newGroup", "New Group", "folder").with(json!({ "component": id })));
+    }
     if id != 0 {
         // Keep the component in the design but leave its features out of the History bar (#10393).
         let hidden = doc.component_history_hidden(id);
@@ -3460,6 +3489,7 @@ pub(crate) fn open_while_placing_radial(app: &SolveApp) -> bool {
 
 fn open_target(app: &mut SolveApp, at: Pos2, target: Target) {
     app.menu.radial = target == Target::Viewport && app.preferences.radial_context_menu && !crate::mouse_gesture::active(app);
+    app.menu.wheel = None;
     app.menu.target = target;
     app.menu.opener = None;
     app.menu.shown = false;
@@ -3537,6 +3567,7 @@ pub fn open_from(app: &SolveApp, opener: Rect, target: &Target) -> bool {
 
 pub fn close(app: &mut SolveApp) {
     app.viewport.context_menu = None;
+    app.menu.wheel = None;
     app.menu.ink_sketch = None;
     app.menu.profile_sketch = None;
     app.menu.opener = None;
@@ -3544,10 +3575,11 @@ pub fn close(app: &mut SolveApp) {
 }
 
 /// Open the menu at a point for automation: the pointer moves there first so what is under it
-/// counts, then the menu opens on a later frame.
-pub fn request_open(app: &mut SolveApp, at: Pos2, target: Target) {
+/// counts, then the menu opens on a later frame. `pen`: as a pen's right-click, so the view's
+/// menu opens as the pen wheel.
+pub fn request_open(app: &mut SolveApp, at: Pos2, target: Target, pen: bool) {
     app.synthetic.push(egui::Event::PointerMoved(at));
-    app.menu.pending = Some((at, target));
+    app.menu.pending = Some((at, target, pen));
 }
 
 /// What a right-click can open a menu on is there (for `ui.menu`'s `target`): a body, feature,
@@ -3563,6 +3595,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         | Target::InsertDesign
         | Target::EditSketch
         | Target::VisualStyle
+        | Target::RestoreView
         | Target::ViewTool
         | Target::SelectionFilter
         | Target::SelectionMode
@@ -3680,6 +3713,7 @@ pub fn describe(app: &SolveApp) -> Value {
         "at": [at.x, at.y],
         "target": app.menu.target,
         "radial": describe_items(radial),
+        "wheel": app.menu.wheel.is_some(),
         "items": describe_items(rows),
         // A rename begun in another design is given up at the next frame; never reported for this one.
         "rename": app.menu.rename.as_ref().filter(|r| r.session == app.session.uid).map(|r| r.text.clone()),
@@ -3736,11 +3770,16 @@ fn list_place(center: Pos2, height: f32, screen: Rect) -> Pos2 {
 /// Show the open menu, the rename box and the Properties window.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     dismiss_if_browser_took(app);
-    if let Some((at, target)) = app.menu.pending.clone()
+    if let Some((at, target, pen)) = app.menu.pending.clone()
         && app.synthetic.is_empty()
     {
         app.menu.pending = None;
-        if target == Target::Viewport { open(app, at, crate::tool_modifiers::Held::default()) } else { open_for(app, at, target) }
+        let held = crate::tool_modifiers::Held::default();
+        match target {
+            Target::Viewport if pen && app.preferences.pen_wheel => crate::pen_wheel::open(app, at, held, false),
+            Target::Viewport => open(app, at, held),
+            target => open_for(app, at, target),
+        }
     }
     let marking = app.preferences.radial_context_menu && !crate::mouse_gesture::active(app);
     let can_start = app.tool.is_none()
@@ -3786,6 +3825,14 @@ fn show_menu(app: &mut SolveApp, ctx: &egui::Context) {
     let pointer = ctx.pointer_hover_pos();
     let just_opened = !std::mem::replace(&mut app.menu.shown, true);
     let id = egui::Id::unique("sc_context_menu");
+    if app.menu.wheel.is_some() {
+        if let Some(item) = crate::pen_wheel::show(app, ctx, at, &list) {
+            run_item(app, &item, at);
+        }
+        // More… shows the list from the next frame on.
+        app.menu.shown = false;
+        return;
+    }
     let output = if app.menu.radial {
         Menu::marking_popup(ctx, id, at, &list, &radial_items(app), just_opened)
     } else {
@@ -4276,6 +4323,37 @@ mod tests {
         let missing = h.call("engine.execute", json!({"command":"view.visual_style","params":{}}));
         assert_eq!(missing["ok"], false);
         assert!(h.app.viewport.context_menu.is_none());
+    }
+
+    /// Restore Named View from the toolbar sent `view.apply` with nothing to restore and showed
+    /// its refusal (#28025): it offers the views to choose from instead.
+    #[test]
+    fn restore_named_view_toolbar_start_offers_the_views_not_an_error() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("view.save", json!({"name": "Photo", "camera": h.app.cam})).unwrap();
+        let error = |h: &crate::scenario::Harness| h.app.status.as_ref().is_some_and(|(_, _, error)| *error);
+        h.app.status = None;
+        h.call("ui.start", json!({"command":"view.apply"}));
+        assert!(!error(&h), "{:?}", h.app.status);
+        assert_eq!(h.app.menu.target, Target::RestoreView);
+        let labels: Vec<_> = items(&h.app, &Target::RestoreView).iter().map(|i| i.label.clone()).collect();
+        assert_eq!(labels, ["Top", "Front", "Right", "Home", "Photo"]);
+        h.call("ui.menuPick", json!({"item":"Photo"}));
+        assert!(!error(&h), "{:?}", h.app.status);
+        assert!(h.app.viewport.context_menu.is_none());
+        // A view saved under a standard view's name restores its own camera, not the standard one.
+        let mut camera = h.app.cam;
+        camera.yaw = 0.7;
+        camera.pitch = 0.3;
+        h.app.run("view.save", json!({"name": "Top", "camera": camera})).unwrap();
+        let rows = items(&h.app, &Target::RestoreView);
+        let saved = rows.iter().filter(|i| i.label == "Top").nth(1).expect("the saved Top row");
+        run_item(&mut h.app, saved, egui::pos2(0.0, 0.0));
+        assert!(!error(&h), "{:?}", h.app.status);
+        // The view turns there: the end of the animation, or the camera itself without one.
+        let applied = h.app.cam_anim.map_or(h.app.cam, |a| a.to);
+        assert!((applied.yaw - 0.7).abs() < 1e-9 && (applied.pitch - 0.3).abs() < 1e-9, "{applied:?}");
     }
 
     #[test]
@@ -4826,6 +4904,173 @@ mod tests {
         assert_eq!(describe(&h.app)["radial"].as_array().unwrap().len(), DIRS);
         open_for(&mut h.app, pos2(point[0] as f32, point[1] as f32), Target::Origin);
         assert!(!h.app.menu.radial, "browser menus remain lists when radial menus are enabled");
+    }
+
+    /// A pen's right-click (here its barrel button set to Right-click) opens the view's menu as
+    /// the pen wheel on the press. Let go where it pressed and it stays for a tap; a tap on More
+    /// opens the usual list, a flick to More does too, and Esc closes the wheel. With the setting
+    /// on Menu, or from a mouse, the list opens as before.
+    #[test]
+    fn a_pen_right_click_opens_the_pen_wheel_and_a_mouse_keeps_the_menu() {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        use crate::pen_buttons::{PenButton, PenJob};
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.pen_buttons.insert(PenButton::Barrel, PenJob::RightClick);
+        h.settle();
+        let point = h.at(&json!({"world":[0,0,0]})).unwrap();
+        let at = pos2(point[0] as f32, point[1] as f32);
+        let input = |source: Source, phase: Phase, pos: Pos2, buttons: u16| {
+            let mut frame = PointerFrame::default();
+            frame.push(PointerEvent { buttons, on_canvas: true, ..PointerEvent::new(source, 1, phase, pos, 0.0) });
+            frame
+        };
+        let button = |button: egui::PointerButton, pos: Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // The barrel pressed and let go in place: the platform reports it as the middle button.
+        let barrel = |h: &mut crate::scenario::Harness, to: Pos2| {
+            h.frame_with_input(
+                vec![egui::Event::PointerMoved(at), button(egui::PointerButton::Middle, at, true)],
+                input(Source::Pen, Phase::Down, at, 2),
+            );
+            assert!(crate::pen_wheel::is_open(&h.app) || !h.app.preferences.pen_wheel, "the wheel opens on the press");
+            h.frame_with_input(vec![egui::Event::PointerMoved(to)], input(Source::Pen, Phase::Move, to, 2));
+            h.frame_with_input(vec![button(egui::PointerButton::Middle, to, false)], input(Source::Pen, Phase::Up, to, 0));
+            h.frame();
+        };
+        let tap = |h: &mut crate::scenario::Harness, to: Pos2| {
+            h.frame_with_input(
+                vec![egui::Event::PointerMoved(to), button(egui::PointerButton::Primary, to, true)],
+                input(Source::Pen, Phase::Down, to, 1),
+            );
+            h.frame_with_input(vec![button(egui::PointerButton::Primary, to, false)], input(Source::Pen, Phase::Up, to, 0));
+            h.frame();
+        };
+
+        barrel(&mut h, at);
+        assert!(crate::pen_wheel::is_open(&h.app), "let go in place: the wheel stays for a tap");
+        assert_eq!(describe(&h.app)["wheel"], true);
+        let more = h.at(&json!({"handle": format!("radial:{}", crate::pen_wheel::MORE)})).unwrap();
+        let more = pos2(more[0] as f32, more[1] as f32);
+        tap(&mut h, more);
+        assert!(h.app.viewport.context_menu.is_some() && h.app.menu.wheel.is_none(), "More opens the list");
+        close(&mut h.app);
+        h.frame();
+
+        // A flick toward More and a release there opens the list too.
+        barrel(&mut h, more);
+        assert!(h.app.viewport.context_menu.is_some() && h.app.menu.wheel.is_none(), "a flick to More opens the list");
+        close(&mut h.app);
+        h.frame();
+
+        // Esc closes the wheel and leaves the selection alone.
+        barrel(&mut h, at);
+        assert!(crate::pen_wheel::is_open(&h.app));
+        h.step(&json!({"key":"Escape"})).unwrap();
+        assert!(h.app.viewport.context_menu.is_none(), "Esc closes the wheel");
+
+        // A tap in the wheel's hole closes it.
+        barrel(&mut h, at);
+        let hole = Menu::marking_center(at, h.ctx.content_rect());
+        tap(&mut h, hole);
+        assert!(h.app.viewport.context_menu.is_none(), "a tap in the hole closes the wheel");
+
+        // Pen right-click opens: Menu.
+        h.app.preferences.pen_wheel = false;
+        barrel(&mut h, at);
+        assert!(h.app.viewport.context_menu.is_some() && h.app.menu.wheel.is_none(), "the setting on Menu opens the list");
+        close(&mut h.app);
+        h.frame();
+
+        // A mouse's right-click opens the list, whatever the setting.
+        h.app.preferences.pen_wheel = true;
+        h.frame_with_input(vec![egui::Event::PointerMoved(at)], input(Source::Mouse, Phase::Move, at, 0));
+        h.step(&json!({"click":point,"button":"right"})).unwrap();
+        assert!(h.app.viewport.context_menu.is_some() && h.app.menu.wheel.is_none(), "a mouse keeps the list");
+    }
+
+    #[test]
+    fn an_open_pen_wheel_blocks_delete_and_backspace_from_the_design() {
+        for key in ["Delete", "Backspace"] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.run("solid.box", json!({"length":20,"width":10,"height":5,"body_name":"Body1"})).unwrap();
+            h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+            h.settle();
+            let at = h.ctx.content_rect().center();
+            crate::pen_wheel::open(&mut h.app, at, Default::default(), false);
+            h.frame();
+            assert!(Menu::any_open(&h.ctx));
+            let before = h.app.session.doc.to_json();
+            let selected = h.app.session.selection.clone();
+            h.step(&json!({"key":key})).unwrap();
+            assert_eq!(h.app.session.doc.to_json(), before, "{key} must belong to the wheel");
+            assert_eq!(h.app.session.selection, selected);
+            assert!(crate::pen_wheel::is_open(&h.app));
+            // Keyboard handling runs before the list draws in the first frame after More.
+            let more = h.at(&json!({"handle":format!("radial:{}", crate::pen_wheel::MORE)})).unwrap();
+            let more = pos2(more[0] as f32, more[1] as f32);
+            let button =
+                |pressed| egui::Event::PointerButton { pos: more, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            h.frame_with(vec![egui::Event::PointerMoved(more), button(true)]);
+            assert!(h.app.viewport.context_menu.is_some() && h.app.menu.wheel.is_none());
+            h.frame_with(vec![
+                button(false),
+                egui::Event::Key {
+                    key: if key == "Delete" { egui::Key::Delete } else { egui::Key::Backspace },
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+            assert_eq!(h.app.session.doc.to_json(), before, "{key} must stay with More's list");
+            assert_eq!(h.app.session.selection, selected);
+            assert!(h.app.viewport.context_menu.is_some());
+        }
+    }
+
+    #[test]
+    fn a_pen_wheel_press_leaves_the_simulated_break_off_glyph_its_click() {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        use crate::pen_buttons::{PenButton, PenJob};
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.pen_buttons.insert(PenButton::Barrel, PenJob::RightClick);
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let line = h.app.run("sketch.line", json!({"points":[[-20,0],[5,5],[5,20]],"connect":false,"infer":false})).unwrap()["curves"][0]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        h.app.session.selection = vec![Sel::SketchCurve { id: line, sketch: None }];
+        h.call("ui.view", json!({"view":"top"}));
+        h.settle();
+        let shared = h.at(&json!({"world":[5,5,0]})).unwrap();
+        let shared = pos2(shared[0] as f32, shared[1] as f32);
+        h.frame_with(vec![egui::Event::PointerMoved(shared)]);
+        h.frames(2);
+        let glyph = (-40..=40)
+            .flat_map(|x| (-40..=40).map(move |y| shared + egui::vec2(x as f32, y as f32)))
+            .find(|p| crate::sketch_tools::detach_simulated_hit(&h.app, *p))
+            .expect("the rendered break-off glyph");
+        let before = h.app.session.doc.to_json();
+        for (phase, pressed, buttons) in [(Phase::Down, true, 2), (Phase::Up, false, 0)] {
+            let mut input = PointerFrame::default();
+            input.push(PointerEvent { buttons, on_canvas: true, ..PointerEvent::new(Source::Pen, 1, phase, glyph, 0.0) });
+            h.frame_with_input(
+                vec![
+                    egui::Event::PointerMoved(glyph),
+                    egui::Event::PointerButton { pos: glyph, button: egui::PointerButton::Middle, pressed, modifiers: egui::Modifiers::NONE },
+                ],
+                input,
+            );
+            assert!(!crate::pen_wheel::is_open(&h.app), "the glyph owns the press and release");
+        }
+        assert_ne!(h.app.session.doc.to_json(), before, "the existing right-click handler detaches the endpoint");
     }
 
     /// #20011: in the browser, Firefox takes a Shift+right-click for itself: it opens its own
