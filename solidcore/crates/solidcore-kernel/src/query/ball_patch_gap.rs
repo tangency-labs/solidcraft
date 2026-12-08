@@ -50,11 +50,14 @@
 //! distance to the patch is at most the distance to any of its points.
 //!
 //! Where the structure is not met (not one Bezier patch, a curve that is not a chain of Bezier
-//! segments, a weight not positive, a degree past [`MAX_COMPOSED_DEGREE`]) or the target is
+//! segments, a weight not positive, a degree past [`COMPOSED_MAX_DEGREE`]) or the target is
 //! not reached, there is no answer and the caller bisects as before.
 //!
 //! Deviations: no recursion (an explicit stack, depth-bounded by [`MAX_DEPTH`]).
 
+use super::curve_surface_gap::{
+    bezier_chain, binomial, composed_piece_bound, split_bezier, COMPOSED_MAX_DEGREE,
+};
 use crate::blend::fillet_section::certificate::NurbsCurve;
 use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::station::Nurbs;
@@ -84,15 +87,9 @@ const MAX_DEPTH: u32 = 4;
 /// in the range is declined before any of them is copied: each is one piece at least.
 const MAX_PIECES: usize = 64;
 
-/// The largest degree of `X H_w` (its work grows with the square of it).
-const MAX_COMPOSED_DEGREE: usize = 40;
-
 /// A side of the patch: whether the free parameter along it is u, the other parameter's value on
 /// it, and its control points' indices.
 type Side = (bool, f64, Vec<(usize, usize)>);
-
-/// A polynomial in Bernstein form.
-type Poly = Vec<Ivl>;
 
 /// A curve piece's homogeneous Bezier points, its parameter range and depth.
 struct Piece {
@@ -110,70 +107,6 @@ struct Patch<'a> {
     v: [f64; 2],
     nv: usize,
     pw: &'a [f64],
-}
-
-/// `n` choose `k`, exact for the sizes used here.
-fn binomial(n: usize, k: usize) -> Option<f64> {
-    if k > n || n > 50 {
-        return None;
-    }
-    let mut c = 1.0_f64;
-    for i in 0..k {
-        c = c * ((n - i) as f64) / ((i + 1) as f64);
-        c = c.round();
-    }
-    Some(c)
-}
-
-/// The Bernstein form of the product of `a` and `b`.
-fn product(a: &[Ivl], b: &[Ivl]) -> Option<Poly> {
-    let (m, n) = (a.len().checked_sub(1)?, b.len().checked_sub(1)?);
-    let mut out = vec![Ivl::from(0.0); m + n + 1];
-    for (i, &x) in a.iter().enumerate() {
-        for (j, &y) in b.iter().enumerate() {
-            let ratio =
-                Ivl::from(binomial(m, i)? * binomial(n, j)?) / Ivl::from(binomial(m + n, i + j)?);
-            let slot = out.get_mut(i + j)?;
-            *slot = *slot + ratio * x * y;
-        }
-    }
-    Some(out)
-}
-
-/// `a` to the power `e` in Bernstein form.
-fn power(a: &[Ivl], e: usize) -> Option<Poly> {
-    let mut out = vec![Ivl::from(1.0)];
-    for _ in 0..e {
-        out = product(&out, a)?;
-    }
-    Some(out)
-}
-
-/// The two halves of the Bezier points `pts` (de Casteljau at 1/2).
-fn halve(pts: &[[Ivl; 4]]) -> (Vec<[Ivl; 4]>, Vec<[Ivl; 4]>) {
-    let half = Ivl::from(0.5);
-    let mut row = pts.to_vec();
-    let mut left = Vec::new();
-    let mut right = Vec::new();
-    while let (Some(&first), Some(&last)) = (row.first(), row.last()) {
-        left.push(first);
-        right.push(last);
-        let next: Vec<[Ivl; 4]> = row
-            .windows(2)
-            .map(|w| match w {
-                [a, b] => [
-                    (a[0] + b[0]) * half,
-                    (a[1] + b[1]) * half,
-                    (a[2] + b[2]) * half,
-                    (a[3] + b[3]) * half,
-                ],
-                _ => [Ivl::from(0.0); 4],
-            })
-            .collect();
-        row = next;
-    }
-    right.reverse();
-    (left, right)
 }
 
 /// The coefficients of the degree-`r` Bernstein polynomial that takes `values` at `nodes`
@@ -229,107 +162,6 @@ fn interpolate(nodes: &[f64], values: &[f64]) -> Option<Vec<f64>> {
         .collect()
 }
 
-/// The upper bound of the norm of the vector of intervals.
-fn norm_upper(v: [Ivl; 3]) -> Option<f64> {
-    let sq = |a: Ivl| {
-        let m = Ivl::from(a.mag());
-        m * m
-    };
-    let s = sq(v[0]) + sq(v[1]) + sq(v[2]);
-    let hi = s.sqrt().hi;
-    (v.iter().all(|a| a.is_finite()) && hi.is_finite()).then_some(hi)
-}
-
-/// The proved bound of `max |C(t) - S(psi(t))|` over one piece, `psi` given by the Bernstein
-/// coefficients `cu`, `cv` (within the patch's box).
-fn piece_bound(patch: &Patch<'_>, piece: &[[Ivl; 4]], cu: &[f64], cv: &[f64]) -> Option<f64> {
-    let (p, q) = (patch.p, patch.q);
-    let first = piece.first()?;
-    let w0 = first[3];
-    // (the reference point: any float does, as it moves the curve and the patch alike)
-    let reference: [f64; 3] = [
-        (first[0] / w0).mid(),
-        (first[1] / w0).mid(),
-        (first[2] / w0).mid(),
-    ];
-    let moved = |h: [Ivl; 4]| -> [Ivl; 4] {
-        let w = h[3];
-        [
-            h[0] - Ivl::from(reference[0]) * w,
-            h[1] - Ivl::from(reference[1]) * w,
-            h[2] - Ivl::from(reference[2]) * w,
-            w,
-        ]
-    };
-    // (`A = u - u_a`, `B = u_b - u`, `E = v - v_a`, `F = v_b - v`, as polynomials of the piece)
-    let [ua, ub] = patch.u;
-    let [va, vb] = patch.v;
-    let lin = |c: &[f64], f: &dyn Fn(f64) -> Ivl| -> Poly { c.iter().map(|&x| f(x)).collect() };
-    let a = lin(cu, &|x| Ivl::from(x) - Ivl::from(ua));
-    let b = lin(cu, &|x| Ivl::from(ub) - Ivl::from(x));
-    let e = lin(cv, &|x| Ivl::from(x) - Ivl::from(va));
-    let f = lin(cv, &|x| Ivl::from(vb) - Ivl::from(x));
-    let pa: Vec<Poly> = (0..=p).map(|i| power(&a, i)).collect::<Option<_>>()?;
-    let pb: Vec<Poly> = (0..=p).map(|i| power(&b, i)).collect::<Option<_>>()?;
-    let pe: Vec<Poly> = (0..=q).map(|i| power(&e, i)).collect::<Option<_>>()?;
-    let pf: Vec<Poly> = (0..=q).map(|i| power(&f, i)).collect::<Option<_>>()?;
-    let r = cu.len().checked_sub(1)?;
-    let degree = r.checked_mul(p + q)?;
-    let mut h = vec![vec![Ivl::from(0.0); degree + 1]; 4];
-    for i in 0..=p {
-        let bu = product(pa.get(i)?, pb.get(p - i)?)?;
-        for k in 0..=q {
-            let bv = product(pe.get(k)?, pf.get(q - k)?)?;
-            let basis = product(&bu, &bv)?;
-            let c = Ivl::from(binomial(p, i)?) * Ivl::from(binomial(q, k)?);
-            let at = i.checked_mul(patch.nv)?.checked_add(k)?;
-            let s = patch.pw.get(4 * at..4 * at + 4)?;
-            let pt = moved([
-                Ivl::from(*s.first()?),
-                Ivl::from(*s.get(1)?),
-                Ivl::from(*s.get(2)?),
-                Ivl::from(*s.get(3)?),
-            ]);
-            for (hd, &coord) in h.iter_mut().zip(pt.iter()) {
-                let coord = coord * c;
-                for (slot, &x) in hd.iter_mut().zip(basis.iter()) {
-                    *slot = *slot + coord * x;
-                }
-            }
-        }
-    }
-    let x: Vec<Poly> = (0..4)
-        .map(|c| {
-            piece
-                .iter()
-                .map(|&pt| moved(pt).get(c).copied().unwrap_or_else(Ivl::whole))
-                .collect()
-        })
-        .collect();
-    let (hw, xw) = (h.get(3)?, x.get(3)?);
-    let mut g: Vec<Poly> = Vec::new();
-    for dim in 0..3 {
-        let left = product(x.get(dim)?, hw)?;
-        let right = product(h.get(dim)?, xw)?;
-        g.push(left.iter().zip(&right).map(|(&l, &r)| l - r).collect());
-    }
-    let den = product(xw, hw)?;
-    let least = den.iter().map(|c| c.lo).fold(f64::INFINITY, f64::min);
-    if !(least > 0.0 && least.is_finite()) {
-        return None;
-    }
-    let mut most = 0.0_f64;
-    for m in 0..den.len() {
-        most = most.max(norm_upper([
-            *g.first()?.get(m)?,
-            *g.get(1)?.get(m)?,
-            *g.get(2)?.get(m)?,
-        ])?);
-    }
-    let bound = (Ivl::from(most) / Ivl::from(least)).hi;
-    bound.is_finite().then_some(bound)
-}
-
 /// The patch of `net` when it is one rational Bezier patch of positive weights.
 fn bezier_patch(net: &Nurbs) -> Option<Patch<'_>> {
     let (p, q) = (net.p, net.q);
@@ -357,32 +189,6 @@ fn bezier_patch(net: &Nurbs) -> Option<Patch<'_>> {
             nv: net.nv,
             pw: &net.pw,
         })
-}
-
-/// Whether the knots `k` of a curve of degree `p` with `n` points are those of a chain of
-/// Bezier segments (clamped, every interior knot of multiplicity `p`).
-fn is_bezier_chain(k: &[f64], p: usize, n: usize) -> bool {
-    if p == 0 || k.len() != n + p + 1 || n < p + 1 || (n - 1).checked_rem(p) != Some(0) {
-        return false;
-    }
-    let mut runs: Vec<(f64, usize)> = Vec::new();
-    for &x in k {
-        if !x.is_finite() {
-            return false;
-        }
-        match runs.last_mut() {
-            Some((y, m)) if *y == x => *m += 1,
-            Some((y, _)) if *y > x => return false,
-            _ => runs.push((x, 1)),
-        }
-    }
-    let Some((&(_, first), rest)) = runs.split_first() else {
-        return false;
-    };
-    let Some((&(_, last), interior)) = rest.split_last() else {
-        return false;
-    };
-    first == p + 1 && last == p + 1 && interior.iter().all(|&(_, m)| m == p)
 }
 
 /// Whether two homogeneous points are one point to a few ulps of their size (the control points
@@ -509,7 +315,7 @@ fn stored_curve(c: &BSplineCurve) -> Option<NurbsCurve> {
 /// # Errors
 ///
 /// The kernel's unported and cancelled statuses.
-pub fn ball_patch_gap_bound(
+pub(super) fn ball_patch_gap_bound(
     k: &Kernel,
     surface: &Surface,
     face_domain: &Extent2d,
@@ -540,9 +346,11 @@ pub fn ball_patch_gap_bound(
         (Some(&d0), Some(&d1)) if d0 <= lo && hi <= d1
     );
     if !inside
-        || degree > MAX_COMPOSED_DEGREE
+        || degree > COMPOSED_MAX_DEGREE
         || cn.pw.len() != 4 * cn.n
-        || !is_bezier_chain(&cn.u, cn.p, cn.n)
+        || cn.n < cn.p + 1
+        || (cn.n - 1).checked_rem(cn.p) != Some(0)
+        || !bezier_chain(&cn.u, cn.p, cn.n)
         || !cn
             .pw
             .chunks_exact(4)
@@ -649,6 +457,7 @@ pub fn ball_patch_gap_bound(
         });
     }
     stack.reverse();
+    let patch_knots = [vec![patch.u[0], patch.u[1]], vec![patch.v[0], patch.v[1]]];
     let mut worst = 0.0_f64;
     let mut pieces = 0_usize;
     while let Some(piece) = stack.pop() {
@@ -678,10 +487,31 @@ pub fn ball_patch_gap_bound(
             let vs: Vec<f64> = uvs.iter().map(|w| w.y).collect();
             match (interpolate(&nodes, &us), interpolate(&nodes, &vs)) {
                 (Some(cu), Some(cv)) => {
-                    // (clamped into the box: the witness is in the patch)
-                    let cu: Vec<f64> = cu.iter().map(|&x| x.max(win_u[0]).min(win_u[1])).collect();
-                    let cv: Vec<f64> = cv.iter().map(|&x| x.max(win_v[0]).min(win_v[1])).collect();
-                    piece_bound(&patch, &piece.points, &cu, &cv)
+                    // (polynomial trim with weights 1, clamped into the face window of the patch)
+                    let tw: Vec<[Ivl; 3]> = cu
+                        .iter()
+                        .zip(&cv)
+                        .map(|(&u, &v)| {
+                            [
+                                Ivl::from(u.clamp(win_u[0], win_u[1])),
+                                Ivl::from(v.clamp(win_v[0], win_v[1])),
+                                Ivl::from(1.0),
+                            ]
+                        })
+                        .collect();
+                    let reference = piece.points.first().and_then(|first| {
+                        let w0 = first[3];
+                        let r = [
+                            (first[0] / w0).mid(),
+                            (first[1] / w0).mid(),
+                            (first[2] / w0).mid(),
+                        ];
+                        r.iter().all(|x| x.is_finite()).then(|| r.map(Ivl::from))
+                    });
+                    let mut cuts = 0_usize;
+                    reference.and_then(|r| {
+                        composed_piece_bound(&piece.points, tw, &net, &patch_knots, r, &mut cuts)
+                    })
                 }
                 _ => None,
             }
@@ -695,7 +525,7 @@ pub fn ball_patch_gap_bound(
                 if piece.depth >= MAX_DEPTH || hopeless {
                     return Ok((None, pieces));
                 }
-                let (left, right) = halve(&piece.points);
+                let (left, right) = split_bezier(&piece.points, 0.5);
                 let mid = 0.5 * (ta + tb);
                 stack.push(Piece {
                     points: right,

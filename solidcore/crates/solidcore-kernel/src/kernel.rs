@@ -312,7 +312,6 @@ pub struct WorkCounters {
     uv_trim_builds: Cell<u64>,
     trim_deviation_bounds: Cell<u64>,
     face_gap_pieces: Cell<u64>,
-    cover_joined_faces_calls: Cell<u64>,
     ball_patch_gap_bounds: Cell<u64>,
     ball_patch_gap_pieces: Cell<u64>,
     split_face_classifications: Cell<u64>,
@@ -742,20 +741,12 @@ impl WorkCounters {
     }
 
     /// Pieces the bisection of a curve-to-face gap bound bounded
-    /// (`topology::edgeuse::p3::curve_face_gap_bound`, through
-    /// `query::curve_surface_gap::curve_face_gap_bound_within_counted`): the work a closed bound
+    /// (`query::curve_surface_gap::curve_face_gap_bound_within_counted`): the work a closed bound
     /// that answers at once spares (none where the plane bound or the ball patch's does). Not
     /// the fork's (#21124).
     #[must_use]
     pub fn face_gap_pieces(&self) -> u64 {
         self.face_gap_pieces.get()
-    }
-
-    /// Calls of `topology::edgeuse::p3::cover_joined_faces`: the stitch's cover of one joined edge
-    /// against the faces its joins gave it. Not the fork's (#21124).
-    #[must_use]
-    pub fn cover_joined_faces_calls(&self) -> u64 {
-        self.cover_joined_faces_calls.get()
     }
 
     /// Closed bounds of a curve's gap to a ball patch face that answered
@@ -1008,7 +999,6 @@ impl WorkCounters {
         self.uv_trim_builds.set(0);
         self.trim_deviation_bounds.set(0);
         self.face_gap_pieces.set(0);
-        self.cover_joined_faces_calls.set(0);
         self.ball_patch_gap_bounds.set(0);
         self.ball_patch_gap_pieces.set(0);
         self.split_face_classifications.set(0);
@@ -1127,12 +1117,6 @@ impl WorkCounters {
     pub(crate) fn add_face_gap_pieces(&self, n: usize) {
         self.face_gap_pieces
             .set(self.face_gap_pieces.get().saturating_add(n as u64));
-    }
-
-    /// Counts one call of `cover_joined_faces`.
-    pub(crate) fn add_cover_joined_faces_call(&self) {
-        self.cover_joined_faces_calls
-            .set(self.cover_joined_faces_calls.get().saturating_add(1));
     }
 
     /// Counts one closed bound of a curve's gap to a ball patch that answered.

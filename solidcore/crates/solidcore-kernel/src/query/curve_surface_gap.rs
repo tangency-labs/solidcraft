@@ -2949,11 +2949,27 @@ pub fn curve_face_gap_bound_within_counted(
                         return Ok((Some(g), 0));
                     }
                 }
+                let (shown, ball_pieces) = crate::query::ball_patch_gap::ball_patch_gap_bound(
+                    k,
+                    &surface,
+                    &rec.uv_domain,
+                    curve,
+                    range,
+                    [enough, over],
+                )?;
+                if ball_pieces > 0 {
+                    k.work_counters.add_ball_patch_gap_pieces(ball_pieces);
+                }
+                if let Some(g) = shown {
+                    k.work_counters.add_ball_patch_gap_bound();
+                    return Ok((Some(g), 0));
+                }
             }
         }
     }
     let pieces = Cell::new(0_usize);
     let gap = bisected_face_gap_bound(k, brep, face, curve, range, floor, [enough, over], &pieces)?;
+    k.work_counters.add_face_gap_pieces(pieces.get());
     Ok((gap, pieces.get()))
 }
 
@@ -4521,7 +4537,7 @@ fn bilinear_net(net: &Nurbs) -> Option<([V3<Ivl>; 3], f64)> {
 /// Whether the knots `k` of a curve of degree `p` with `n` points are clamped and every
 /// interior knot has multiplicity exactly `p`, the distinct knots increasing: the curve is a
 /// chain of rational Bézier segments, each set by its own `p + 1` points.
-fn bezier_chain(k: &[f64], p: usize, n: usize) -> bool {
+pub(super) fn bezier_chain(k: &[f64], p: usize, n: usize) -> bool {
     if p == 0 || k.len() != n + p + 1 {
         return false;
     }
@@ -4545,9 +4561,9 @@ fn bezier_chain(k: &[f64], p: usize, n: usize) -> bool {
     first == p + 1 && last == p + 1 && interior.iter().all(|&(_, m)| m == p)
 }
 
-/// Not upstream (#22930): the largest degree of the difference [`composed_trim_gap_bound`]
-/// composes (its work grows with the square of it).
-const COMPOSED_MAX_DEGREE: usize = 32;
+/// Not upstream (#22930, #21124): the largest degree of the difference [`composed_trim_gap_bound`]
+/// and `query::ball_patch_gap` compose (their work grows with the square of it).
+pub(super) const COMPOSED_MAX_DEGREE: usize = 40;
 
 /// Not upstream (#22930): the third case of [`structured_trim_gap_bound_as`], a bound at equal
 /// parameters, `max |C(s) - S(W(s))|` over `range` (with `ψ` the identity, also one of the
@@ -4722,7 +4738,7 @@ const COMPOSED_CUT_PAST: f64 = 1.0e-10;
 /// [`composed_segment_bound`] on one piece of a segment: the curve's homogeneous points `cw`
 /// and the trim's `tw` (enclosures of the exact points), cut where the trim crosses a knot
 /// line of the net while `cuts` lasts, each part bounded and the larger bound kept.
-fn composed_piece_bound(
+pub(super) fn composed_piece_bound(
     cw: &[[Ivl; 4]],
     mut tw: Vec<[Ivl; 3]>,
     net: &Nurbs,
@@ -4906,7 +4922,10 @@ fn knot_crossing(tw: &[[Ivl; 3]], knots: &[Vec<f64>; 2]) -> Option<f64> {
 /// over `[0, s]`, then the part over `[s, 1]`. Each new coordinate `x0 + s (x1 - x0)` is a
 /// convex combination of the two it comes from, so its enclosure is cut to their hull: a
 /// coordinate the points share stays exact (a trim along its net's end row stays on it).
-fn split_bezier<const N: usize>(pts: &[[Ivl; N]], s: f64) -> (Vec<[Ivl; N]>, Vec<[Ivl; N]>) {
+pub(super) fn split_bezier<const N: usize>(
+    pts: &[[Ivl; N]],
+    s: f64,
+) -> (Vec<[Ivl; N]>, Vec<[Ivl; N]>) {
     let t = Ivl::from(s);
     let mut work: Vec<[Ivl; N]> = pts.to_vec();
     let n = work.len();
@@ -5073,7 +5092,8 @@ fn patch_speeds(
 /// Pascal's triangle up to [`COMPOSED_MAX_DEGREE`] (0 past each row's end), made once. Each
 /// `C(n, k)` is the product `Π_{i=1..k} (n - k + i) / i` in integers: after `i` factors it is
 /// `C(n - k + i, i)`, so each division is exact, and the largest value before one,
-/// `i C(n - k + i, i)`, is at most `32 C(32, 16)`, far below `2^53` (each is exact as an `f64`).
+/// `i C(n - k + i, i)`, is at most `40 C(40, 20)` (`~5.5e12`), far below `2^53` (each is exact as
+/// an `f64`).
 static BINOMIALS: std::sync::LazyLock<[[f64; COMPOSED_MAX_DEGREE + 1]; COMPOSED_MAX_DEGREE + 1]> =
     std::sync::LazyLock::new(|| {
         core::array::from_fn(|n| {
@@ -5087,7 +5107,7 @@ static BINOMIALS: std::sync::LazyLock<[[f64; COMPOSED_MAX_DEGREE + 1]; COMPOSED_
     });
 
 /// `C(n, k)`, exactly; `None` past [`COMPOSED_MAX_DEGREE`] or for `k > n`.
-fn binomial(n: usize, k: usize) -> Option<f64> {
+pub(super) fn binomial(n: usize, k: usize) -> Option<f64> {
     if k > n {
         return None;
     }
@@ -5153,7 +5173,7 @@ fn cross(a: V3<Ivl>, b: V3<Ivl>) -> V3<Ivl> {
 /// # Errors
 ///
 /// Those of [`curve_face_gap_bound_within`].
-fn bisected_face_gap_bound(
+pub(super) fn bisected_face_gap_bound(
     k: &Kernel,
     brep: &crate::topology::Brep,
     face: crate::topology::FaceId,
