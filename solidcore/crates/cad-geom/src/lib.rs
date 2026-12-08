@@ -12,11 +12,17 @@ pub mod affine;
 pub mod bezier;
 pub mod constraint;
 pub mod det;
+pub mod eigen;
 pub mod exact;
+pub mod forms;
+pub mod frame;
 pub mod interval;
+pub mod mass;
 pub mod path;
 pub mod planar;
+pub mod ray_frame;
 pub mod sketch;
+pub mod surf;
 pub mod values;
 pub mod vector;
 
