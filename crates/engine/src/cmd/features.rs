@@ -4137,7 +4137,7 @@ fn construction_ids(s: &Session, cmd: &str, p: &Value, key: &str) -> Result<Vec<
             // the feature id the text reads as, so an axis named "12" is not feature 12.
             let f = match v {
                 Value::Number(n) => n.as_u64().and_then(|id| s.doc.feature(id)),
-                Value::String(name) => Some(s.doc.resolve_feature_name(name).map_err(|e| bad(cmd, format!("`{key}`: {e}")))?),
+                Value::String(name) => Some(s.doc.resolve_feature_name_in(name, s.active_component).map_err(|e| bad(cmd, format!("`{key}`: {e}")))?),
                 _ => None,
             };
             match f {
@@ -4257,10 +4257,7 @@ fn source_features(s: &Session, p: &Value, cmd: &str) -> Result<Vec<solidcraft_d
     // evaluation used to resolve them (a shared sketch name does not win over the geometry).
     // The seed is found in the component that asks for it, since a name belongs to the
     // component that holds the feature (#11258).
-    names
-        .iter()
-        .map(|n| s.doc.seed_feature_in(n, s.active_component).map(|f| f.id.into()).ok_or_else(|| bad(cmd, format!("no feature `{n}`"))))
-        .collect()
+    names.iter().map(|n| s.doc.seed_feature_in(n, s.active_component).map(|f| f.id.into()).map_err(|e| bad(cmd, e.to_string()))).collect()
 }
 
 /// An axis line from its parameter, with what it follows: an edge or round face of the model
@@ -4781,7 +4778,7 @@ fn pattern_member_exclusions(s: &Session, p: &Value, cmd: &str) -> Result<Vec<so
                 solidcraft_doc::FeatureId(id)
             } else {
                 let name = item.source.as_str().ok_or_else(|| bad(cmd, "the skipped source must be a feature name or ID"))?;
-                solidcraft_doc::FeatureId(s.doc.seed_feature(name).ok_or_else(|| bad(cmd, format!("no feature `{name}`")))?.id)
+                solidcraft_doc::FeatureId(s.doc.seed_feature_in(name, s.active_component).map_err(|e| bad(cmd, e.to_string()))?.id)
             };
             Ok(solidcraft_doc::PatternMember(item.address, source, item.member))
         })
@@ -5773,16 +5770,23 @@ pub(super) fn plane_param(s: &Session, v: Option<&Value>, cmd: &str) -> Result<s
 pub(super) fn plane_param_named(s: &Session, v: Option<&Value>, cmd: &str, key: &str) -> Result<solidcraft_doc::PlaneRef> {
     use solidcraft_doc::PlaneRef;
     const WANT: &str = PLANE_FORMS;
-    let construction = |r: &str| match s.doc.find_feature_in(r, s.active_component) {
-        Some(f) if matches!(f.kind, FeatureKind::ConstructionPlane { .. }) => Ok(PlaneRef::Construction { feature: f.id.into(), placement: None }),
-        Some(f) => Err(bad(cmd, format!("`{key}`: `{}` is not a construction plane (a plane is {WANT})", f.name))),
-        None => Err(bad(cmd, format!("`{key}`: no plane `{r}` (a plane is {WANT})"))),
+    // A construction plane by the one rule every name lookup follows (#11258, #28953).
+    let is_plane = |f: &solidcraft_doc::Feature| matches!(f.kind, FeatureKind::ConstructionPlane { .. });
+    let plane_named = |r: &str| s.doc.find_one_feature_in(r, Some(s.active_component), is_plane);
+    let construction = |r: &str| match plane_named(r) {
+        Ok(Some(f)) => Ok(PlaneRef::Construction { feature: f.id.into(), placement: None }),
+        Ok(None) => match s.doc.find_feature(r) {
+            Some(f) => Err(bad(cmd, format!("`{key}`: `{}` is not a construction plane (a plane is {WANT})", f.name))),
+            None => Err(bad(cmd, format!("`{key}`: no plane `{r}` (a plane is {WANT})"))),
+        },
+        Err(ids) => {
+            let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+            Err(bad(cmd, format!("`{key}`: several construction planes are called `{r}` (ids {ids}): give the plane's id")))
+        }
     };
     match v {
         Some(Value::String(n)) if cad_values::Plane::named(n.trim()).is_some() => {
-            if let Some(f) = s.doc.find_feature_in(n.trim(), s.active_component)
-                && matches!(f.kind, FeatureKind::ConstructionPlane { .. })
-            {
+            if let Ok(Some(f)) = plane_named(n.trim()) {
                 return Err(bad(
                     cmd,
                     format!(
@@ -5799,7 +5803,7 @@ pub(super) fn plane_param_named(s: &Session, v: Option<&Value>, cmd: &str, key: 
             // A construction plane feature by name first, so a name that looks like a datum key
             // still reaches it; a component origin plane is saved as its datum, so it follows
             // the placement instead of staying where it was picked.
-            if s.doc.find_feature_in(n.trim(), s.active_component).is_some() {
+            if !matches!(plane_named(n.trim()), Ok(None)) {
                 return construction(n.trim());
             }
             match crate::origins::datum(n).filter(|d| matches!(d.item, DatumItem::XY | DatumItem::XZ | DatumItem::YZ)) {

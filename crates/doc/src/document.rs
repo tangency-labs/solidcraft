@@ -7964,20 +7964,62 @@ impl Document {
         }
     }
 
-    /// The one feature `keep` accepts that `r` names: an id written as a number, else a name in
-    /// any letter case. A name that several such features share is ambiguous: `Err` lists their
-    /// ids, for the caller to refuse it and ask for one (#28953). `Ok(None)`: nothing found.
-    pub fn find_one_feature(&self, r: &str, keep: impl Fn(&Feature) -> bool) -> std::result::Result<Option<&Feature>, Vec<u64>> {
-        if let Ok(id) = r.parse::<u64>()
-            && let Some(f) = self.feature(id).filter(|f| keep(f))
-        {
-            return Ok(Some(f));
+    /// The one feature `keep` accepts that the text `r` names, for a feature of `component`. Every
+    /// lookup of a typed name or a pick uses this one rule, in this order:
+    /// - the exact name in `component`, since a name belongs to the component that holds the
+    ///   feature (#11258);
+    /// - the exact name anywhere in the design;
+    /// - the id the text reads as: an exact name wins over an id it looks like (#9748);
+    /// - the name in any letter case, in `component` first, for older scripts.
+    ///
+    /// The first step that finds any feature decides. Several features found there are ambiguous:
+    /// `Err` lists their ids, for the caller to refuse the name and ask for an id (#28953). `None`
+    /// for `component` skips the component's own steps. `Ok(None)`: nothing found.
+    pub fn find_one_feature_in(
+        &self,
+        r: &str,
+        component: Option<u64>,
+        keep: impl Fn(&Feature) -> bool,
+    ) -> std::result::Result<Option<&Feature>, Vec<u64>> {
+        self.find_one_preferring(r, component, keep, |_| false)
+    }
+
+    /// [`Self::find_one_feature_in`], where several features found at one step count as one when
+    /// exactly one of them is one `prefer` accepts.
+    fn find_one_preferring(
+        &self,
+        r: &str,
+        component: Option<u64>,
+        keep: impl Fn(&Feature) -> bool,
+        prefer: impl Fn(&Feature) -> bool,
+    ) -> std::result::Result<Option<&Feature>, Vec<u64>> {
+        let own = |f: &Feature| component.is_some_and(|c| f.component == c);
+        let exact = |f: &Feature| f.name == r;
+        let any_case = |f: &Feature| same_feature_name(&f.name, r);
+        let by_id = |f: &Feature| r.parse::<u64>().is_ok_and(|id| f.id == id);
+        let steps: [&dyn Fn(&Feature) -> bool; 5] = [&|f| own(f) && exact(f), &exact, &by_id, &|f| own(f) && any_case(f), &any_case];
+        for step in steps {
+            let found: Vec<&Feature> = self.features.iter().filter(|f| keep(f) && step(f)).collect();
+            let preferred: Vec<&Feature> = found.iter().copied().filter(|f| prefer(f)).collect();
+            match (&found[..], &preferred[..]) {
+                ([], _) => {}
+                ([f], _) | (_, [f]) => return Ok(Some(*f)),
+                _ => return Err(found.iter().map(|f| f.id).collect()),
+            }
         }
-        let named: Vec<&Feature> = self.features.iter().filter(|f| same_feature_name(&f.name, r) && keep(f)).collect();
-        match named[..] {
-            [] => Ok(None),
-            [f] => Ok(Some(f)),
-            _ => Err(named.iter().map(|f| f.id).collect()),
+        Ok(None)
+    }
+
+    /// The one feature [`Self::find_one_feature_in`] finds, or why there is none: `what` names
+    /// the kind of feature in the message.
+    fn one_feature<'a>(r: &str, what: &str, found: std::result::Result<Option<&'a Feature>, Vec<u64>>) -> Result<&'a Feature> {
+        match found {
+            Ok(Some(f)) => Ok(f),
+            Ok(None) => Err(DocError::Invalid(format!("no {what} `{r}`"))),
+            Err(ids) => {
+                let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+                Err(DocError::Invalid(format!("ambiguous {what} `{r}`: the features {ids} have that name. Use its numeric id")))
+            }
         }
     }
 
@@ -7988,21 +8030,6 @@ impl Document {
             return Some(f);
         }
         self.features.iter().find(|f| same_feature_name(&f.name, r))
-    }
-
-    /// [`Self::find_feature`] for the component that asks: the feature of `component` wins when
-    /// several features carry the name, since a name belongs to the component that holds the
-    /// feature (#11258).
-    pub fn find_feature_in(&self, r: &str, component: u64) -> Option<&Feature> {
-        if let Ok(id) = r.parse::<u64>()
-            && let Some(f) = self.feature(id)
-        {
-            return Some(f);
-        }
-        self.features
-            .iter()
-            .find(|f| f.component == component && same_feature_name(&f.name, r))
-            .or_else(|| self.features.iter().find(|f| same_feature_name(&f.name, r)))
     }
 
     /// Whether a new feature of `kind` called `name` would be ambiguous in `component`. Plane
@@ -8042,67 +8069,36 @@ impl Document {
         if taken(name) { copy_name(name, taken) } else { name.to_string() }
     }
 
-    /// Resolve a textual timeline reference. An exact name wins even when it looks like an id.
-    /// Older scripts also pass ids as strings or use a different case for a unique name.
+    /// Resolve a textual timeline reference, by [`Self::find_one_feature_in`]'s rule. An exact
+    /// name wins even when it looks like an id. Older scripts also pass ids as strings or use a
+    /// different case for a unique name.
     pub fn resolve_feature_name(&self, name: &str) -> Result<&Feature> {
-        self.resolve_feature_name_with(name, None)
+        Self::one_feature(name, "feature", self.find_one_feature_in(name, None, |_| true))
     }
 
-    /// [`Self::resolve_feature_name`] for the component that asks: the feature of `component`
-    /// wins when several features carry the name, since a name belongs to the component that
-    /// holds the feature (#11258).
+    /// [`Self::resolve_feature_name`] for the component that asks: its own feature of that name
+    /// wins, since a name belongs to the component that holds the feature (#11258).
     pub fn resolve_feature_name_in(&self, name: &str, component: u64) -> Result<&Feature> {
-        self.resolve_feature_name_with(name, Some(component))
+        Self::one_feature(name, "feature", self.find_one_feature_in(name, Some(component), |_| true))
     }
 
-    fn resolve_feature_name_with(&self, name: &str, component: Option<u64>) -> Result<&Feature> {
-        let of_component = |f: &Feature| component.is_some_and(|c| f.component == c);
-        // The exact name in the component that asks: a name belongs to the component that holds
-        // the feature (#11258), so two components may hold features with the same name and each
-        // of them finds its own.
-        if let Some(feature) = self.features.iter().filter(|f| of_component(f)).find(|f| f.name == name) {
-            return Ok(feature);
-        }
-        if let Some(feature) = self.features.iter().find(|f| f.name == name) {
-            return Ok(feature);
-        }
-        if let Ok(id) = name.parse::<u64>()
-            && let Some(feature) = self.feature(id)
-        {
-            return Ok(feature);
-        }
-        // A name that only the case tells apart is ambiguous, as it always was: the components do
-        // not make it a name of one of them.
-        let mut matches = self.features.iter().filter(|f| same_feature_name(&f.name, name));
-        let feature = matches.next().ok_or_else(|| DocError::Invalid(format!("no feature `{name}`")))?;
-        if matches.next().is_some() {
-            return Err(DocError::Invalid(format!("ambiguous feature `{name}`. Use its exact name or numeric id")));
-        }
-        Ok(feature)
+    /// The feature a pattern or mirror seed names, by [`Self::find_one_feature_in`]'s rule, as
+    /// `replay()` resolved seed names before seeds were keyed by id (#1134): where a feature that
+    /// is not a sketch or a construction plane shares the name, it wins. A sketch and its extrude
+    /// often share a name, and the feature that makes geometry is the one to copy.
+    pub fn seed_feature(&self, name: &str) -> Result<&Feature> {
+        self.seed_feature_with(name, None)
     }
 
-    /// The feature a pattern or mirror seed names, resolved the way `replay()` resolved seed
-    /// names before seeds were keyed by id (#1134): an exact name match on a feature that is
-    /// not a sketch or a construction plane wins — a sketch and its extrude often share a
-    /// name, and the feature that makes geometry is the one to copy. Other references use
-    /// the timeline lookup.
-    pub fn seed_feature(&self, name: &str) -> Option<&Feature> {
-        self.features
-            .iter()
-            .find(|x| x.name == name && !matches!(x.kind, FeatureKind::Sketch { .. } | FeatureKind::ConstructionPlane { .. }))
-            .or_else(|| self.resolve_feature_name(name).ok())
+    /// [`Self::seed_feature`] for the component that asks: its own feature of that name wins,
+    /// since a name belongs to the component that holds the feature (#11258).
+    pub fn seed_feature_in(&self, name: &str, component: u64) -> Result<&Feature> {
+        self.seed_feature_with(name, Some(component))
     }
 
-    /// [`Self::seed_feature`] for the component that asks: the feature of `component` wins when
-    /// several features carry the name, since a name belongs to the component that holds the
-    /// feature (#11258).
-    pub fn seed_feature_in(&self, name: &str, component: u64) -> Option<&Feature> {
+    fn seed_feature_with(&self, name: &str, component: Option<u64>) -> Result<&Feature> {
         let geometry = |x: &Feature| !matches!(x.kind, FeatureKind::Sketch { .. } | FeatureKind::ConstructionPlane { .. });
-        self.features
-            .iter()
-            .find(|x| x.component == component && x.name == name && geometry(x))
-            .or_else(|| self.features.iter().find(|x| x.name == name && geometry(x)))
-            .or_else(|| self.resolve_feature_name_in(name, component).ok())
+        Self::one_feature(name, "feature", self.find_one_preferring(name, component, |_| true, geometry))
     }
 
     /// The name a new feature of `base`'s kind gets (`Extrude` → `Extrude3`): the first number not taken.

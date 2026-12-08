@@ -3567,6 +3567,12 @@ fn two_components_may_hold_features_with_the_same_name() {
     let error = s.execute("timeline.rename", &json!({"feature": other, "name": "Mid"})).unwrap_err().to_string();
     assert!(error.contains("another feature is called `Mid`"), "{error}");
     assert_eq!(s.doc.feature(other).unwrap().name, "Left's plane");
+    // From the design root, which holds neither, the shared name is refused with both ids.
+    let right_component = s.doc.feature(right).unwrap().component;
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let error = s.execute("timeline.rename", &json!({"feature": "Mid", "name": "Middle"})).unwrap_err().to_string();
+    assert!(error.contains(&format!("the features {left}, {right} have that name")), "{error}");
+    run(&mut s, "component.activate", json!({"component": right_component}));
     // The name finds the feature of the component that asks for it.
     run(&mut s, "timeline.rename", json!({"feature": "Mid", "name": "Middle"}));
     assert_eq!(s.doc.feature(right).unwrap().name, "Middle", "the plane of the active component is renamed");

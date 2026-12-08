@@ -3479,6 +3479,18 @@ fn a_feature_name_is_unique_inside_its_component() {
     // The name is found in the component that asks for it.
     assert_eq!(doc.resolve_feature_name_in("Mid", left).unwrap().id, mid);
     assert_eq!(doc.resolve_feature_name_in("Mid", right).unwrap().id, other);
+    // In another letter case too, the asking component's own feature is found.
+    assert_eq!(doc.resolve_feature_name_in("mid", left).unwrap().id, mid);
+    assert_eq!(doc.seed_feature_in("Mid", left).unwrap().id, mid);
+    // From a component that holds neither, the name is refused, in any letter case: it lists
+    // both features' ids rather than taking the first.
+    for name in ["Mid", "mid"] {
+        let error = doc.resolve_feature_name_in(name, 0).unwrap_err().to_string();
+        assert!(error.contains(&format!("the features {mid}, {other} have that name")), "{error}");
+        assert!(doc.seed_feature_in(name, 0).is_err());
+    }
+    // A number written as text is the id when no feature has that name.
+    assert_eq!(doc.resolve_feature_name_in(&other.to_string(), left).unwrap().id, other);
     // Inside the component that holds it, the name is refused.
     let error = doc.add_feature_in(plane(), Some("Mid"), right).unwrap_err().to_string();
     assert!(error.contains("another feature is called `Mid`"), "{error}");

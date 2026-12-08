@@ -449,8 +449,8 @@ fn each_component_turns_about_its_own_axis_of_a_shared_name() {
     check(&Session::new(Document::from_json(&s.doc.to_json()).unwrap()));
 }
 
-/// Renaming one component's axis carries its own revolve to the new name, and leaves the other
-/// component's revolve on the axis of the old name (#11258).
+/// Renaming one component's axis leaves each revolve on its own component's axis: the revolve
+/// keeps the axis by its id (#11258, #28953).
 #[test]
 fn renaming_one_components_axis_leaves_the_other_components_revolve_on_its_own() {
     let mut s = Session::default();
@@ -461,7 +461,7 @@ fn renaming_one_components_axis_leaves_the_other_components_revolve_on_its_own()
     let turn_b = turn_about_own_axis(&mut s, 50.0);
     run(&mut s, "timeline.rename", json!({"feature":axis_a,"name":"AxisA"}));
     let axis_of = |s: &Session, id: u64| match &s.doc.feature(id).unwrap().kind {
-        FeatureKind::Revolve { axis: solidcraft_doc::AxisRef::Construction { name }, .. } => name.to_string(),
+        FeatureKind::Revolve { axis: solidcraft_doc::AxisRef::Construction { feature }, .. } => s.doc.feature_label(feature.0),
         other => panic!("{other:?}"),
     };
     assert_eq!(axis_of(&s, turn_a), "AxisA");
