@@ -5106,12 +5106,12 @@ impl PointDragTransform {
     }
 
     fn apply(self, pointer: Vec2) -> Vec2 {
-        Vec2::new(pointer.x * self.scale.x + self.offset.x, pointer.y * self.scale.y + self.offset.y)
+        solidcraft_kernel::curves::fit_point_drag_apply(pointer, self.offset, self.scale).unwrap_or(pointer)
     }
 
     /// The scale components are always -1 or 1, so the inverse is the same reflection.
     fn pointer_at(self, point: Vec2) -> Vec2 {
-        Vec2::new((point.x - self.offset.x) * self.scale.x, (point.y - self.offset.y) * self.scale.y)
+        solidcraft_kernel::curves::fit_point_drag_pointer(point, self.offset, self.scale).unwrap_or(point)
     }
 }
 
@@ -5132,7 +5132,10 @@ fn point_drag_mapping(sk: &solidcraft_engine::sketch::Sketch, id: &str, hit_at: 
         .any(|(handle, mirror)| handle == index && mirror.dist(hit_at) <= 1e-9 && mirror.dist(point) > 1e-9);
     let axis = mirrored.then(|| spline_tangent_axis_constraint(sk, index)).flatten();
     let scale = tangent_handle_drag_scale(mirrored, axis);
-    PointDragTransform { offset: point - Vec2::new(pointer_at.x * scale.x, pointer_at.y * scale.y), scale }
+    let Some(offset) = solidcraft_kernel::curves::fit_point_drag_offset(point, pointer_at, scale) else {
+        return PointDragTransform::identity();
+    };
+    PointDragTransform { offset, scale }
 }
 
 fn spline_tangent_axis_constraint(sk: &solidcraft_engine::sketch::Sketch, handle: usize) -> Option<TangentAxisConstraint> {
@@ -5241,7 +5244,7 @@ fn preview_handle_at(app: &SolveApp, proj: &Proj, at: Pos2) -> Option<PreviewSpl
                     continue;
                 }
                 let Some(screen) = proj.to_screen(ss.plane.to_world(end)) else { continue };
-                let distance = screen.distance(at);
+                let distance = screen_point_distance(screen, at);
                 if distance < 8.0 && best.as_ref().is_none_or(|b| distance < b.0) {
                     best = Some((distance, PreviewSplineHandle::Tangent { curve: id.clone(), point: guide.fit_index, mirrored }));
                 }
@@ -5257,8 +5260,11 @@ fn preview_handle_at(app: &SolveApp, proj: &Proj, at: Pos2) -> Option<PreviewSpl
                     else {
                         continue;
                     };
-                    let distance =
-                        screen.distance(at).min(if fit.distance(at) > 8.0 { screen_segment_distance(at, fit, screen) } else { f32::INFINITY });
+                    let distance = screen_point_distance(screen, at).min(if screen_point_distance(fit, at) > 8.0 {
+                        screen_segment_distance(at, fit, screen)
+                    } else {
+                        f32::INFINITY
+                    });
                     if distance < 8.0 && best.as_ref().is_none_or(|b| distance <= b.0) {
                         best = Some((distance, PreviewSplineHandle::Derivative { point }));
                     }
@@ -5280,8 +5286,8 @@ fn preview_handle_at(app: &SolveApp, proj: &Proj, at: Pos2) -> Option<PreviewSpl
                     else {
                         continue;
                     };
-                    let distance = tip.distance(at);
-                    if fit.distance(tip) <= 0.5 && distance < 8.0 && best.as_ref().is_none_or(|prior| distance < prior.0) {
+                    let distance = screen_point_distance(tip, at);
+                    if screen_point_distance(fit, tip) <= 0.5 && distance < 8.0 && best.as_ref().is_none_or(|prior| distance < prior.0) {
                         best = Some((distance, PreviewSplineHandle::Derivative { point }));
                     }
                 }
@@ -5844,15 +5850,15 @@ fn update_alt_spline_drag(app: &mut SolveApp, proj: &Proj, pointer: Pos2, drag: 
                 let original = *start_pointer - *start_fit;
                 let current = at - *start_fit;
                 let vector = *start_handle - *start_fit;
-                let Some(rotated) = solidcraft_kernel::curves::rotate_vector_between(original, current, vector) else { return };
-                *start_fit + rotated
+                let Some(rotated) = solidcraft_kernel::curves::rotate_point_between(*start_fit, original, current, vector) else { return };
+                rotated
             } else {
                 // A mirrored tip reverses the stored handle's movement, except perpendicular to
                 // an H/V constraint: there the solver translates the constrained tangent with
                 // the fit point, so the mirrored tip follows the handle's movement directly.
                 let scale = tangent_handle_drag_scale(*mirrored, axis_constraint);
-                let delta = at - *start_pointer;
-                *start_handle + Vec2::new(delta.x * scale.x, delta.y * scale.y)
+                let Some(target) = solidcraft_kernel::curves::fit_point_drag_delta(*start_handle, *start_pointer, at, scale) else { return };
+                target
             };
             let fixed = {
                 let st = crate::open_meshing::shown_world(app);
@@ -5883,12 +5889,15 @@ fn update_alt_spline_drag(app: &mut SolveApp, proj: &Proj, pointer: Pos2, drag: 
                 let original = *start_pointer - *start_fit;
                 let current = at - *start_fit;
                 let vector = *start_handle - *start_fit;
-                let Some(rotated) = solidcraft_kernel::curves::rotate_vector_between(original, current, vector) else { return };
-                *start_fit + rotated
+                let Some(rotated) = solidcraft_kernel::curves::rotate_point_between(*start_fit, original, current, vector) else { return };
+                rotated
             } else {
                 // The handle tip changes derivative magnitude and direction. The arm itself is
                 // the rotation affordance, which preserves the handle's length.
-                at + (*start_handle - *start_pointer)
+                let Some(target) = solidcraft_kernel::curves::fit_point_drag_delta(*start_handle, *start_pointer, at, Vec2::new(1.0, 1.0)) else {
+                    return;
+                };
+                target
             };
             let _ = drag_spline_point(app, handle, target, fixed, *depth, repaint);
         }

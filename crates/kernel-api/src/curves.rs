@@ -274,12 +274,38 @@ pub trait Curves: Backend {
     fn fit_point_derivative_tip(&self, point: Vec2, derivative: Vec2, order: usize, at_final: bool) -> Result<Vec2, CurveRefused>;
     /// Whether adjacent Bezier spans can share one fit-point derivative handle row at `degree`.
     fn spans_share_fit_point_handles(&self, left: &[Vec2], right: &[Vec2], degree: usize) -> Result<bool, CurveRefused>;
+    /// Whether a fit spline's points and visible derivative tips lie on one span's endpoint chord.
+    fn fit_point_spline_stays_on_chord_line(&self, points: &[Vec2], tips: &[Vec<Vec2>], degree: usize, continuity: usize, span: usize) -> bool;
+    /// Whether polynomial Bezier controls stay on their endpoint chord and travel forward.
+    fn bezier_is_forward_on_chord(&self, controls: &[Vec2]) -> bool;
+    /// One bounded Newton refinement for a fit-spline interval and local Bezier parameter.
+    fn fit_point_spline_cursor_refinement_step(
+        &self,
+        point: Vec2,
+        nearby_point: Vec2,
+        tangent: Vec2,
+        interval: f64,
+        nearby_interval: f64,
+        parameter: f64,
+        target: Vec2,
+        bounds: [f64; 2],
+    ) -> Option<(f64, f64)>;
     /// Distance between two finite planar points.
     fn point_distance(&self, a: Vec2, b: Vec2) -> Option<f64>;
     /// Whether two finite vectors point to opposite sides of a line through their origin.
     fn vectors_have_negative_dot(&self, a: Vec2, b: Vec2) -> Option<bool>;
-    /// Rotate `vector` by the signed angle from `from` to `to`, preserving its magnitude.
-    fn rotate_vector_between(&self, from: Vec2, to: Vec2, vector: Vec2) -> Option<Vec2>;
+    /// Rotate `vector` from `from` toward `to` around `center`, preserving its length.
+    fn rotate_point_between(&self, center: Vec2, from: Vec2, to: Vec2, vector: Vec2) -> Option<Vec2>;
+    /// Map a sketch pointer to the dragged point under the mirrored tangent scale and offset.
+    fn fit_point_drag_apply(&self, pointer: Vec2, offset: Vec2, scale: Vec2) -> Option<Vec2>;
+    /// Map a dragged point back to the sketch pointer under the mirrored tangent scale and offset.
+    fn fit_point_drag_pointer(&self, point: Vec2, offset: Vec2, scale: Vec2) -> Option<Vec2>;
+    /// Offset that maps a pointer to an existing point under an axis-aligned mirror scale.
+    fn fit_point_drag_offset(&self, point: Vec2, pointer: Vec2, scale: Vec2) -> Option<Vec2>;
+    /// Move a dragged handle by a scaled pointer delta.
+    fn fit_point_drag_delta(&self, handle: Vec2, pointer_start: Vec2, pointer_now: Vec2, scale: Vec2) -> Option<Vec2>;
+    /// The centre and radius of the osculating circle from a point and its first two derivatives.
+    fn osculating_circle_from_derivatives(&self, point: Vec2, tangent: Vec2, acceleration: Vec2) -> Option<(Vec2, f64)>;
     /// Acceleration at `fit` for the osculating circle through `pointer`, keeping its tangential
     /// component from `current_acceleration`.
     fn osculating_circle_acceleration(&self, fit: Vec2, pointer: Vec2, tangent: Vec2, current_acceleration: Vec2) -> Option<Vec2>;

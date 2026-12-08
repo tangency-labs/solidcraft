@@ -401,19 +401,13 @@ impl FitSplineIntervalPreview {
     /// A common line for all fit points and prescribed derivatives is invariant under changes to
     /// the intervals. Solver-owned derivative tips are deliberately excluded from this check.
     pub fn stays_on_chord_line(&self) -> bool {
-        let Some((&start, &end)) = self.points.get(self.span).zip(self.points.get(self.span + 1)) else { return false };
-        let Some(axis) = (end - start).normalized() else { return false };
-        let order = usize::from(self.degree.saturating_sub(1) / 2);
-        let visible = order.saturating_sub(usize::from(self.continuity).saturating_sub(order));
-        let on_line = |p: Vec2| {
-            let offset = p - start;
-            offset.cross(axis).abs() <= 32.0 * f64::EPSILON * (1.0 + offset.len())
-        };
-        self.points.iter().copied().all(on_line)
-            && self.tips.iter().enumerate().all(|(i, row)| {
-                let count = if i == 0 || i + 1 == self.points.len() { order } else { visible };
-                row.iter().take(count).copied().all(on_line)
-            })
+        solidcraft_kernel::curves::fit_point_spline_stays_on_chord_line(
+            &self.points,
+            &self.tips,
+            usize::from(self.degree),
+            usize::from(self.continuity),
+            self.span,
+        )
     }
 
     /// Whether a span remains on its endpoint chord and travels forward along it.
@@ -425,26 +419,8 @@ impl FitSplineIntervalPreview {
                 _ => return None,
             })
         }
-        fn check(segment: Seg2, origin: Vec2, axis: Vec2, tolerance: f64, depth: usize) -> bool {
-            let Some(controls) = controls(segment) else { return false };
-            let along = |p: Vec2| (p - origin).dot(axis);
-            if controls.iter().any(|p| (*p - origin).cross(axis).abs() > tolerance) {
-                return false;
-            }
-            if controls.windows(2).all(|p| along(p[0]) <= along(p[1]) + tolerance) {
-                return true;
-            }
-            if depth == 0 || along(segment.start()) > along(segment.end()) + tolerance {
-                return false;
-            }
-            let (left, right) = segment.split_half();
-            check(left, origin, axis, tolerance, depth - 1) && check(right, origin, axis, tolerance, depth - 1)
-        }
-
-        let chord = segment.end() - segment.start();
-        let Some(axis) = chord.normalized() else { return false };
-        let tolerance = 32.0 * f64::EPSILON * (1.0 + chord.len());
-        check(segment, segment.start(), axis, tolerance, 12)
+        let Some(controls) = controls(segment) else { return false };
+        solidcraft_kernel::curves::bezier_is_forward_on_chord(&controls)
     }
 
     /// Refine the interval and span parameter together for a target in sketch coordinates.
@@ -456,8 +432,12 @@ impl FitSplineIntervalPreview {
             return FitSplineCursorHit::Stop;
         };
         let point = span.point_at(parameter);
-        let error = target - point;
-        if error.len() <= 1e-8 * (1.0 + span.start().dist(span.end())) {
+        let (Some(error_distance), Some(chord_length)) =
+            (solidcraft_kernel::curves::point_distance(target, point), solidcraft_kernel::curves::point_distance(span.start(), span.end()))
+        else {
+            return FitSplineCursorHit::Stop;
+        };
+        if error_distance <= 1e-8 * (1.0 + chord_length) {
             return FitSplineCursorHit::Reached(point);
         }
         if !bounds[0].is_finite() || bounds[0] <= 0.0 || !bounds[1].is_finite() || bounds[1] <= bounds[0] {
@@ -471,22 +451,21 @@ impl FitSplineIntervalPreview {
         let Some(nearby_span) = self.segments(Some(nearby)).and_then(|segments| segments.get(self.span).copied()) else {
             return FitSplineCursorHit::Stop;
         };
-        let along_interval = (nearby_span.point_at(parameter) - point) / (nearby - interval);
-        let along_parameter = span.derivative(parameter);
-        let determinant = along_interval.cross(along_parameter);
-        if !determinant.is_finite() || determinant.abs() <= 1e-12 * along_interval.len() * along_parameter.len() {
+        let nearby_point = nearby_span.point_at(parameter);
+        let tangent = span.derivative(parameter);
+        let Some((next_interval, next_parameter)) = solidcraft_kernel::curves::fit_point_spline_cursor_refinement_step(
+            point,
+            nearby_point,
+            tangent,
+            interval,
+            nearby,
+            parameter,
+            target,
+            bounds,
+        ) else {
             return FitSplineCursorHit::Stop;
-        }
-        let step_interval = error.cross(along_parameter) / determinant;
-        let step_parameter = along_interval.cross(error) / determinant;
-        let damping = (0.25 * interval / step_interval.abs()).min(0.25 / step_parameter.abs()).min(1.0);
-        let next_interval = (interval + damping * step_interval).clamp(bounds[0], bounds[1]);
-        let next_parameter = (parameter + damping * step_parameter).clamp(0.0, 1.0);
-        if !next_interval.is_finite() || !next_parameter.is_finite() || (next_interval == interval && next_parameter == parameter) {
-            FitSplineCursorHit::Stop
-        } else {
-            FitSplineCursorHit::Step { interval: next_interval, parameter: next_parameter }
-        }
+        };
+        FitSplineCursorHit::Step { interval: next_interval, parameter: next_parameter }
     }
 }
 
@@ -518,14 +497,8 @@ fn spline_span_osculating_circle(segment: &Seg2, at_end: bool) -> Option<(Vec2, 
     let tangent = *derivatives.first()?;
     let acceleration = *derivatives.get(1)?;
     let point = segment.point_at(parameter);
-    let cross = tangent.x * acceleration.y - tangent.y * acceleration.x;
-    let speed_squared = tangent.x * tangent.x + tangent.y * tangent.y;
-    if !cross.is_finite() || !speed_squared.is_finite() || speed_squared <= 1e-18 || cross.abs() <= 1e-12 * speed_squared {
-        return None;
-    }
-    let center = point + Vec2::new(-tangent.y, tangent.x) * (speed_squared / cross);
-    let radius = center.dist(point);
-    (in_range(center) && radius.is_finite() && (1e-9..crate::MAX_COORD).contains(&radius)).then_some((center, radius))
+    let (center, radius) = solidcraft_kernel::curves::osculating_circle_from_derivatives(point, tangent, acceleration)?;
+    (in_range(center) && (1e-9..crate::MAX_COORD).contains(&radius)).then_some((center, radius))
 }
 
 fn deserialize_sketch_curves<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Vec<Curve>, D::Error> {

@@ -402,6 +402,187 @@ pub fn point_distance(a: Vec2, b: Vec2) -> Option<f64> {
     distance.is_finite().then_some(distance)
 }
 
+/// Whether all fit points and the visible derivative tips lie on the chord of one spline span.
+/// Solver-owned higher derivatives are omitted when their slots exceed the visible handle count.
+pub fn stays_on_chord_line(
+    points: &[Vec2],
+    tips: &[Vec<Vec2>],
+    degree: usize,
+    continuity: usize,
+    span: usize,
+) -> bool {
+    let Ok(order) = degree_order(degree) else {
+        return false;
+    };
+    if tips.len() != points.len() {
+        return false;
+    }
+    let Some((&start, &end)) = points.get(span).zip(points.get(span.saturating_add(1))) else {
+        return false;
+    };
+    let chord = end - start;
+    let Some(axis) = crate::math::unit_2d([chord.x, chord.y]).map(Vec2::from_array) else {
+        return false;
+    };
+    let visible = order.saturating_sub(continuity.saturating_sub(order));
+    let on_line = |point: Vec2| {
+        let offset = point - start;
+        let cross = offset.x * axis.y - offset.y * axis.x;
+        cross.abs() <= 32.0 * f64::EPSILON * (1.0 + crate::math::det::hypot(offset.x, offset.y))
+    };
+    points.iter().copied().all(on_line)
+        && tips.iter().enumerate().all(|(index, row)| {
+            let count = if index == 0 || index + 1 == points.len() {
+                order
+            } else {
+                visible
+            };
+            row.iter().take(count).copied().all(on_line)
+        })
+}
+
+/// Whether a polynomial Bezier segment stays on its endpoint chord and travels forward along it.
+pub fn bezier_is_forward_on_chord(controls: &[Vec2]) -> bool {
+    fn check(controls: &[Vec2], origin: Vec2, axis: Vec2, tolerance: f64, depth: usize) -> bool {
+        let along = |point: Vec2| (point - origin).dot(axis);
+        if controls.iter().any(|point| {
+            let offset = *point - origin;
+            (offset.x * axis.y - offset.y * axis.x).abs() > tolerance
+        }) {
+            return false;
+        }
+        if controls.windows(2).all(|pair| match pair {
+            [first, second] => along(*first) <= along(*second) + tolerance,
+            _ => false,
+        }) {
+            return true;
+        }
+        let (Some(first), Some(last)) = (controls.first().copied(), controls.last().copied())
+        else {
+            return false;
+        };
+        if depth == 0 || along(first) > along(last) + tolerance {
+            return false;
+        }
+        let count = controls.len();
+        let mut row = [Vec2::ZERO; 10];
+        let mut left = [Vec2::ZERO; 10];
+        let mut right = [Vec2::ZERO; 10];
+        let (Some(row_controls), Some(left_first), Some(right_last)) = (
+            row.get_mut(..count),
+            controls.first().copied(),
+            controls.last().copied(),
+        ) else {
+            return false;
+        };
+        row_controls.copy_from_slice(controls);
+        let (Some(left_start), Some(right_end)) = (left.first_mut(), right.get_mut(count - 1))
+        else {
+            return false;
+        };
+        *left_start = left_first;
+        *right_end = right_last;
+        let mut size = count;
+        while size > 1 {
+            for index in 0..size.saturating_sub(1) {
+                let Some(next) = index.checked_add(1) else {
+                    return false;
+                };
+                let (Some(first), Some(second)) = (row.get(index).copied(), row.get(next).copied())
+                else {
+                    return false;
+                };
+                let Some(target) = row.get_mut(index) else {
+                    return false;
+                };
+                *target = (first + second) * 0.5;
+            }
+            size -= 1;
+            let (Some(left_point), Some(right_point)) =
+                (row.first().copied(), row.get(size - 1).copied())
+            else {
+                return false;
+            };
+            let (Some(left_target), Some(right_target)) =
+                (left.get_mut(count - size), right.get_mut(size - 1))
+            else {
+                return false;
+            };
+            *left_target = left_point;
+            *right_target = right_point;
+        }
+        let (Some(left_controls), Some(right_controls)) = (left.get(..count), right.get(..count))
+        else {
+            return false;
+        };
+        check(left_controls, origin, axis, tolerance, depth - 1)
+            && check(right_controls, origin, axis, tolerance, depth - 1)
+    }
+
+    if !(2..=10).contains(&controls.len()) || controls.iter().any(|point| !finite(*point)) {
+        return false;
+    }
+    let (Some(start), Some(end)) = (controls.first().copied(), controls.last().copied()) else {
+        return false;
+    };
+    let chord = end - start;
+    let Some(axis) = crate::math::unit_2d([chord.x, chord.y]).map(Vec2::from_array) else {
+        return false;
+    };
+    let tolerance = 32.0 * f64::EPSILON * (1.0 + crate::math::det::hypot(chord.x, chord.y));
+    check(controls, start, axis, tolerance, 12)
+}
+
+/// One bounded Newton refinement for a fit-spline interval and its local Bezier parameter.
+pub fn cursor_refinement_step(
+    point: Vec2,
+    nearby_point: Vec2,
+    tangent: Vec2,
+    interval: f64,
+    nearby_interval: f64,
+    parameter: f64,
+    target: Vec2,
+    bounds: [f64; 2],
+) -> Option<(f64, f64)> {
+    if !finite(point)
+        || !finite(nearby_point)
+        || !finite(tangent)
+        || !finite(target)
+        || !interval.is_finite()
+        || interval <= 0.0
+        || !nearby_interval.is_finite()
+        || nearby_interval == interval
+        || !parameter.is_finite()
+        || !bounds[0].is_finite()
+        || bounds[0] <= 0.0
+        || !bounds[1].is_finite()
+        || bounds[1] <= bounds[0]
+    {
+        return None;
+    }
+    let along_interval = (nearby_point - point) / (nearby_interval - interval);
+    let error = target - point;
+    let determinant = along_interval.x * tangent.y - along_interval.y * tangent.x;
+    let along_interval_length = crate::math::det::hypot(along_interval.x, along_interval.y);
+    let tangent_length = crate::math::det::hypot(tangent.x, tangent.y);
+    if !determinant.is_finite()
+        || determinant.abs() <= 1e-12 * along_interval_length * tangent_length
+    {
+        return None;
+    }
+    let step_interval = (error.x * tangent.y - error.y * tangent.x) / determinant;
+    let step_parameter = (along_interval.x * error.y - along_interval.y * error.x) / determinant;
+    let damping = (0.25 * interval / step_interval.abs())
+        .min(0.25 / step_parameter.abs())
+        .min(1.0);
+    let next_interval = (interval + damping * step_interval).clamp(bounds[0], bounds[1]);
+    let next_parameter = (parameter + damping * step_parameter).clamp(0.0, 1.0);
+    (next_interval.is_finite()
+        && next_parameter.is_finite()
+        && (next_interval != interval || next_parameter != parameter))
+        .then_some((next_interval, next_parameter))
+}
+
 /// Whether two finite vectors point to opposite sides of a line through their origin.
 pub fn vectors_have_negative_dot(a: Vec2, b: Vec2) -> Option<bool> {
     if !finite(a) || !finite(b) {
@@ -420,7 +601,7 @@ pub fn vectors_have_negative_dot(a: Vec2, b: Vec2) -> Option<bool> {
 }
 
 /// Rotate `vector` by the signed angle from `from` to `to`, preserving its magnitude.
-pub fn rotate_vector_between(from: Vec2, to: Vec2, vector: Vec2) -> Option<Vec2> {
+fn rotate_vector_between(from: Vec2, to: Vec2, vector: Vec2) -> Option<Vec2> {
     if !finite(from) || !finite(to) || !finite(vector) {
         return None;
     }
@@ -442,6 +623,72 @@ pub fn rotate_vector_between(from: Vec2, to: Vec2, vector: Vec2) -> Option<Vec2>
         vector.x * sine + vector.y * cosine,
     );
     finite(rotated).then_some(rotated)
+}
+
+/// Rotate `vector` from `from` toward `to` around `center`, preserving its length.
+pub fn rotate_point_between(center: Vec2, from: Vec2, to: Vec2, vector: Vec2) -> Option<Vec2> {
+    let point = center + rotate_vector_between(from, to, vector)?;
+    finite(point).then_some(point)
+}
+
+/// Map a sketch pointer to the dragged point, applying its mirrored tangent scale and offset.
+pub fn fit_point_drag_apply(pointer: Vec2, offset: Vec2, scale: Vec2) -> Option<Vec2> {
+    let point = Vec2::new(
+        pointer.x * scale.x + offset.x,
+        pointer.y * scale.y + offset.y,
+    );
+    finite(point).then_some(point)
+}
+
+/// Map a dragged point back to the sketch pointer, applying the inverse mirror and offset.
+pub fn fit_point_drag_pointer(point: Vec2, offset: Vec2, scale: Vec2) -> Option<Vec2> {
+    let pointer = Vec2::new(
+        (point.x - offset.x) * scale.x,
+        (point.y - offset.y) * scale.y,
+    );
+    finite(pointer).then_some(pointer)
+}
+
+/// Offset that maps a pointer to an existing point under an axis-aligned mirror scale.
+pub fn fit_point_drag_offset(point: Vec2, pointer: Vec2, scale: Vec2) -> Option<Vec2> {
+    let offset = Vec2::new(point.x - pointer.x * scale.x, point.y - pointer.y * scale.y);
+    finite(offset).then_some(offset)
+}
+
+/// Move a dragged handle by a scaled pointer delta.
+pub fn fit_point_drag_delta(
+    handle: Vec2,
+    pointer_start: Vec2,
+    pointer_now: Vec2,
+    scale: Vec2,
+) -> Option<Vec2> {
+    let delta = pointer_now - pointer_start;
+    let target = Vec2::new(handle.x + delta.x * scale.x, handle.y + delta.y * scale.y);
+    finite(target).then_some(target)
+}
+
+/// The centre and radius of the osculating circle from a point and its first two derivatives.
+pub fn osculating_circle_from_derivatives(
+    point: Vec2,
+    tangent: Vec2,
+    acceleration: Vec2,
+) -> Option<(Vec2, f64)> {
+    if !finite(point) || !finite(tangent) || !finite(acceleration) {
+        return None;
+    }
+    let cross = tangent.x * acceleration.y - tangent.y * acceleration.x;
+    let speed_squared = tangent.x * tangent.x + tangent.y * tangent.y;
+    if !cross.is_finite()
+        || !speed_squared.is_finite()
+        || speed_squared <= 1e-18
+        || cross.abs() <= 1e-12 * speed_squared
+    {
+        return None;
+    }
+    let center = point + Vec2::new(-tangent.y, tangent.x) * (speed_squared / cross);
+    let radius = crate::math::det::hypot(center.x - point.x, center.y - point.y);
+    (bounded(center) && radius.is_finite() && radius > 0.0 && radius < MAX_COORDINATE)
+        .then_some((center, radius))
 }
 
 /// Acceleration at `fit` for the osculating circle through `pointer`, keeping the tangential

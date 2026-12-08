@@ -1570,20 +1570,19 @@ pub(super) fn leaving_dir(sk: &Sketch, ci: usize, pi: usize) -> Option<Vec2> {
         CurveKind::Line { a, b } => {
             let (pa, pb) = (sk.point(a)?, sk.point(b)?);
             if pi == b {
-                (pb - pa).normalized()
+                kernel_unit_between(pa, pb)
             } else if pi == a {
-                (pa - pb).normalized()
+                kernel_unit_between(pb, pa)
             } else {
                 None
             }
         }
         CurveKind::Arc { c, a, b } => {
             let (pc, q) = (sk.point(c)?, sk.point(pi)?);
-            let ccw = (q - pc).perp().normalized()?;
             if pi == b {
-                Some(ccw)
+                kernel_left_normal_between(pc, q)
             } else if pi == a {
-                Some(-ccw)
+                kernel_left_normal_between(q, pc)
             } else {
                 None
             }
@@ -1599,20 +1598,28 @@ pub(super) fn leaving_dir(sk: &Sketch, ci: usize, pi: usize) -> Option<Vec2> {
             let spans = sk.exact_segs(ci)?;
             let span = if at_end { spans.last()? } else { spans.first()? };
             let derivative = span.derivative(if at_end { 1.0 } else { 0.0 });
-            if at_end { derivative.normalized() } else { (-derivative).normalized() }
+            if at_end { kernel_unit_between(Vec2::ZERO, derivative) } else { kernel_unit_between(derivative, Vec2::ZERO) }
         }
         CurveKind::Conic { a, b, apex, .. } => {
             let x = sk.point(apex)?;
             if pi == b {
-                (sk.point(b)? - x).normalized()
+                kernel_unit_between(x, sk.point(b)?)
             } else if pi == a {
-                (sk.point(a)? - x).normalized()
+                kernel_unit_between(x, sk.point(a)?)
             } else {
                 None
             }
         }
         _ => None,
     }
+}
+
+fn kernel_unit_between(from: Vec2, to: Vec2) -> Option<Vec2> {
+    solidcraft_kernel::planar::unit_between([from.x, from.y], [to.x, to.y]).map(|[x, y]| Vec2::new(x, y))
+}
+
+fn kernel_left_normal_between(from: Vec2, to: Vec2) -> Option<Vec2> {
+    solidcraft_kernel::planar::left_normal_between([from.x, from.y], [to.x, to.y]).map(|[x, y]| Vec2::new(x, y))
 }
 
 /// The centre of the arc that leaves `start` in direction `dir` and ends at `end`, and whether it
@@ -2096,6 +2103,102 @@ mod blend_tests {
         };
         assert_eq!(a.last(), b.first());
         assert_ne!(ah.last(), bh.first());
+    }
+
+    #[test]
+    fn spline_conversion_commands_preserve_exact_shape() {
+        let mut s = new_sketch();
+        let control =
+            ids(&run(&mut s, "sketch.spline.control_point", json!({"points": [[0., 0.], [10., 6.], [20., -4.], [30., 5.]]}))["curves"])[0].clone();
+        let before_sketch = sketch(&s);
+        let before = before_sketch.exact_segs(before_sketch.curve_index(&control).unwrap()).unwrap();
+        let converted = run(&mut s, "sketch.spline.convert_to_fit_point", json!({"curve": control.clone()}));
+        let converted_ids = ids(&converted["curves"]);
+        assert_eq!(converted_ids.len(), 1);
+        assert_eq!(converted_ids[0], control);
+        let after_sketch = sketch(&s);
+        let after = after_sketch.exact_segs(after_sketch.curve_index(&converted_ids[0]).unwrap()).unwrap();
+        assert_eq!(before.len(), after.len());
+        for (old, new) in before.iter().zip(&after) {
+            for t in [0.0, 0.2, 0.5, 0.8, 1.0] {
+                assert!(old.point_at(t).dist(new.point_at(t)) < 1e-8);
+            }
+        }
+        assert!(matches!(
+            &after_sketch.curves[after_sketch.curve_index(&converted_ids[0]).unwrap()].kind,
+            CurveKind::Spline { control: false, degree: 5, .. }
+        ));
+
+        let cubic = ids(&run(&mut s, "sketch.spline.fit_point", json!({"points": [[0., 0.], [10., 8.], [20., 0.]]}))["curves"])[0].clone();
+        let before_sketch = sketch(&s);
+        let before = before_sketch.exact_segs(before_sketch.curve_index(&cubic).unwrap()).unwrap();
+        run(&mut s, "sketch.spline.convert_to_polynomial", json!({"curve": cubic.clone()}));
+        let after_sketch = sketch(&s);
+        let after = after_sketch.exact_segs(after_sketch.curve_index(&cubic).unwrap()).unwrap();
+        assert_eq!(before.len(), after.len());
+        for (old, new) in before.iter().zip(&after) {
+            for t in [0.0, 0.2, 0.5, 0.8, 1.0] {
+                assert!(old.point_at(t).dist(new.point_at(t)) < 1e-8);
+            }
+        }
+        assert!(after_sketch.curves[after_sketch.curve_index(&cubic).unwrap()].is_polynomial_fit_point_spline());
+    }
+
+    #[test]
+    fn spline_degree_differentiability_and_parameter_commands_update_the_spline() {
+        let mut s = new_sketch();
+        let id = ids(&run(&mut s, "sketch.spline.fit_point_5", json!({"points": [[0., 0.], [10., 8.], [20., 0.]]}))["curves"])[0].clone();
+        run(&mut s, "sketch.spline.change_differentiability", json!({"curves": [id.clone()], "differentiability": 3}));
+        let sk = sketch(&s);
+        assert_eq!(sk.curves[sk.curve_index(&id).unwrap()].spline_differentiability(), 3);
+
+        run(&mut s, "sketch.spline.change_degree", json!({"curves": [id.clone()], "degree": 7}));
+        let sk = sketch(&s);
+        let curve = &sk.curves[sk.curve_index(&id).unwrap()];
+        assert!(matches!(&curve.kind, CurveKind::Spline { degree: 7, .. }));
+        assert_eq!(curve.spline_differentiability(), 4);
+
+        run(&mut s, "sketch.spline.change_degree", json!({"curves": [id.clone()], "degree": 3}));
+        run(&mut s, "sketch.spline.change_differentiability", json!({"curves": [id.clone()], "differentiability": 1}));
+        let mut sk = sketch(&s);
+        let index = sk.curve_index(&id).unwrap();
+        let curve = &sk.curves[index];
+        assert!(matches!(&curve.kind, CurveKind::Spline { degree: 3, .. }));
+        assert_eq!(curve.spline_differentiability(), 1);
+        let before = sk.fit_point_parameters(index).unwrap();
+        run(&mut s, "sketch.spline.parameter_interval", json!({"curve": id.clone(), "span": 0, "interval": 2.0}));
+        sk = sketch(&s);
+        let after = sk.fit_point_parameters(sk.curve_index(&id).unwrap()).unwrap();
+        assert!((after[1] - after[0] - 2.0).abs() < 1e-12);
+        assert_ne!(before, after);
+    }
+
+    #[test]
+    fn spline_join_command_keeps_adjacent_straight_spans() {
+        let mut s = new_sketch();
+        let left = ids(&run(&mut s, "sketch.spline.fit_point_5", json!({"points": [[0., 0.], [10., 0.]]}))["curves"])[0].clone();
+        let left_sketch = sketch(&s);
+        let left_curve = left_sketch.curve_index(&left).unwrap();
+        let CurveKind::Spline { pts, .. } = &left_sketch.curves[left_curve].kind else { panic!("expected a spline") };
+        let joint = left_sketch.points[*pts.last().unwrap()].id.clone();
+        let right = ids(&run(&mut s, "sketch.spline.fit_point_5", json!({"points": [joint.clone(), [20., 0.]]}))["curves"])[0].clone();
+        let before_sketch = sketch(&s);
+        let before: Vec<_> = [left.as_str(), right.as_str()]
+            .into_iter()
+            .flat_map(|id| before_sketch.exact_segs(before_sketch.curve_index(id).unwrap()).unwrap())
+            .collect();
+        let joined = run(&mut s, "sketch.spline.join", json!({"a": left.clone(), "b": right, "point": joint}));
+        let joined_ids = ids(&joined["curves"]);
+        assert_eq!(joined_ids.len(), 1);
+        assert_eq!(joined_ids[0], left);
+        let after_sketch = sketch(&s);
+        let after = after_sketch.exact_segs(after_sketch.curve_index(&joined_ids[0]).unwrap()).unwrap();
+        assert_eq!(before.len(), after.len());
+        for (old, new) in before.iter().zip(&after) {
+            for t in [0.0, 0.2, 0.5, 0.8, 1.0] {
+                assert!(old.point_at(t).dist(new.point_at(t)) < 1e-8);
+            }
+        }
     }
 
     #[test]

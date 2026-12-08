@@ -280,6 +280,28 @@ impl Curves for Solidcore {
         fit_projection::spans_share_fit_point_handles(left, right, degree).map_err(refused)
     }
 
+    fn fit_point_spline_stays_on_chord_line(&self, points: &[Vec2], tips: &[Vec<Vec2>], degree: usize, continuity: usize, span: usize) -> bool {
+        fit_projection::fit_point_spline_stays_on_chord_line(points, tips, degree, continuity, span)
+    }
+
+    fn bezier_is_forward_on_chord(&self, controls: &[Vec2]) -> bool {
+        fit_projection::bezier_is_forward_on_chord(controls)
+    }
+
+    fn fit_point_spline_cursor_refinement_step(
+        &self,
+        point: Vec2,
+        nearby_point: Vec2,
+        tangent: Vec2,
+        interval: f64,
+        nearby_interval: f64,
+        parameter: f64,
+        target: Vec2,
+        bounds: [f64; 2],
+    ) -> Option<(f64, f64)> {
+        fit_projection::fit_point_spline_cursor_refinement_step(point, nearby_point, tangent, interval, nearby_interval, parameter, target, bounds)
+    }
+
     fn point_distance(&self, a: Vec2, b: Vec2) -> Option<f64> {
         fit_projection::point_distance(a, b)
     }
@@ -288,8 +310,28 @@ impl Curves for Solidcore {
         fit_projection::vectors_have_negative_dot(a, b)
     }
 
-    fn rotate_vector_between(&self, from: Vec2, to: Vec2, vector: Vec2) -> Option<Vec2> {
-        fit_projection::rotate_vector_between(from, to, vector)
+    fn rotate_point_between(&self, center: Vec2, from: Vec2, to: Vec2, vector: Vec2) -> Option<Vec2> {
+        fit_projection::rotate_point_between(center, from, to, vector)
+    }
+
+    fn fit_point_drag_apply(&self, pointer: Vec2, offset: Vec2, scale: Vec2) -> Option<Vec2> {
+        fit_projection::fit_point_drag_apply(pointer, offset, scale)
+    }
+
+    fn fit_point_drag_pointer(&self, point: Vec2, offset: Vec2, scale: Vec2) -> Option<Vec2> {
+        fit_projection::fit_point_drag_pointer(point, offset, scale)
+    }
+
+    fn fit_point_drag_offset(&self, point: Vec2, pointer: Vec2, scale: Vec2) -> Option<Vec2> {
+        fit_projection::fit_point_drag_offset(point, pointer, scale)
+    }
+
+    fn fit_point_drag_delta(&self, handle: Vec2, pointer_start: Vec2, pointer_now: Vec2, scale: Vec2) -> Option<Vec2> {
+        fit_projection::fit_point_drag_delta(handle, pointer_start, pointer_now, scale)
+    }
+
+    fn osculating_circle_from_derivatives(&self, point: Vec2, tangent: Vec2, acceleration: Vec2) -> Option<(Vec2, f64)> {
+        fit_projection::osculating_circle_from_derivatives(point, tangent, acceleration)
     }
 
     fn osculating_circle_acceleration(&self, fit: Vec2, pointer: Vec2, tangent: Vec2, current_acceleration: Vec2) -> Option<Vec2> {

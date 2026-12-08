@@ -185,6 +185,47 @@ pub fn spans_share_fit_point_handles(left: &[Vec2], right: &[Vec2], degree: usiz
     fit_kernel::spans_share_fit_point_handles(&points(left), &points(right), degree).map_err(status)
 }
 
+/// Whether a fit spline's points and visible derivative tips lie on one span's endpoint chord.
+pub fn fit_point_spline_stays_on_chord_line(
+    fit_points: &[Vec2],
+    tips: &[Vec<Vec2>],
+    degree: usize,
+    continuity: usize,
+    span: usize,
+) -> bool {
+    let points_core = points(fit_points);
+    let tips_core: Vec<_> = tips.iter().map(|row| points(row)).collect();
+    fit_kernel::stays_on_chord_line(&points_core, &tips_core, degree, continuity, span)
+}
+
+/// Whether polynomial Bezier controls stay on their endpoint chord and travel forward.
+pub fn bezier_is_forward_on_chord(controls: &[Vec2]) -> bool {
+    fit_kernel::bezier_is_forward_on_chord(&points(controls))
+}
+
+/// One bounded Newton refinement for a fit-spline interval and local Bezier parameter.
+pub fn fit_point_spline_cursor_refinement_step(
+    point: Vec2,
+    nearby_point: Vec2,
+    tangent: Vec2,
+    interval: f64,
+    nearby_interval: f64,
+    parameter: f64,
+    target: Vec2,
+    bounds: [f64; 2],
+) -> Option<(f64, f64)> {
+    fit_kernel::cursor_refinement_step(
+        vec2(point),
+        vec2(nearby_point),
+        vec2(tangent),
+        interval,
+        nearby_interval,
+        parameter,
+        vec2(target),
+        bounds,
+    )
+}
+
 /// Distance between two finite planar points.
 pub fn point_distance(a: Vec2, b: Vec2) -> Option<f64> {
     fit_kernel::point_distance(vec2(a), vec2(b))
@@ -195,9 +236,51 @@ pub fn vectors_have_negative_dot(a: Vec2, b: Vec2) -> Option<bool> {
     fit_kernel::vectors_have_negative_dot(vec2(a), vec2(b))
 }
 
-/// Rotate `vector` by the signed angle from `from` to `to`, preserving its magnitude.
-pub fn rotate_vector_between(from: Vec2, to: Vec2, vector: Vec2) -> Option<Vec2> {
-    fit_kernel::rotate_vector_between(vec2(from), vec2(to), vec2(vector)).map(record_vec2)
+/// Rotate `vector` from `from` toward `to` around `center`, preserving its length.
+pub fn rotate_point_between(center: Vec2, from: Vec2, to: Vec2, vector: Vec2) -> Option<Vec2> {
+    fit_kernel::rotate_point_between(vec2(center), vec2(from), vec2(to), vec2(vector))
+        .map(record_vec2)
+}
+
+/// Map a sketch pointer to the dragged point under the mirrored tangent scale and offset.
+pub fn fit_point_drag_apply(pointer: Vec2, offset: Vec2, scale: Vec2) -> Option<Vec2> {
+    fit_kernel::fit_point_drag_apply(vec2(pointer), vec2(offset), vec2(scale)).map(record_vec2)
+}
+
+/// Map a dragged point back to the sketch pointer under the mirrored tangent scale and offset.
+pub fn fit_point_drag_pointer(point: Vec2, offset: Vec2, scale: Vec2) -> Option<Vec2> {
+    fit_kernel::fit_point_drag_pointer(vec2(point), vec2(offset), vec2(scale)).map(record_vec2)
+}
+
+/// Offset that maps a pointer to an existing point under an axis-aligned mirror scale.
+pub fn fit_point_drag_offset(point: Vec2, pointer: Vec2, scale: Vec2) -> Option<Vec2> {
+    fit_kernel::fit_point_drag_offset(vec2(point), vec2(pointer), vec2(scale)).map(record_vec2)
+}
+
+/// Move a dragged handle by a scaled pointer delta.
+pub fn fit_point_drag_delta(
+    handle: Vec2,
+    pointer_start: Vec2,
+    pointer_now: Vec2,
+    scale: Vec2,
+) -> Option<Vec2> {
+    fit_kernel::fit_point_drag_delta(
+        vec2(handle),
+        vec2(pointer_start),
+        vec2(pointer_now),
+        vec2(scale),
+    )
+    .map(record_vec2)
+}
+
+/// The centre and radius of the osculating circle from a point and its first two derivatives.
+pub fn osculating_circle_from_derivatives(
+    point: Vec2,
+    tangent: Vec2,
+    acceleration: Vec2,
+) -> Option<(Vec2, f64)> {
+    fit_kernel::osculating_circle_from_derivatives(vec2(point), vec2(tangent), vec2(acceleration))
+        .map(|(center, radius)| (record_vec2(center), radius))
 }
 
 /// Acceleration at `fit` for the osculating circle through `pointer`.

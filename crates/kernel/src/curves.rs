@@ -390,6 +390,38 @@ pub fn spans_share_fit_point_handles(left: &[Vec2], right: &[Vec2], degree: usiz
     }
 }
 
+/// Whether a fit spline's points and visible derivative tips lie on one span's endpoint chord.
+pub fn fit_point_spline_stays_on_chord_line(points: &[Vec2], tips: &[Vec<Vec2>], degree: usize, continuity: usize, span: usize) -> bool {
+    match which(OpKind::Curves) {
+        Which::Solidcore => Solidcore.fit_point_spline_stays_on_chord_line(points, tips, degree, continuity, span),
+    }
+}
+
+/// Whether polynomial Bezier controls stay on their endpoint chord and travel forward.
+pub fn bezier_is_forward_on_chord(controls: &[Vec2]) -> bool {
+    match which(OpKind::Curves) {
+        Which::Solidcore => Solidcore.bezier_is_forward_on_chord(controls),
+    }
+}
+
+/// One bounded Newton refinement for a fit-spline interval and local Bezier parameter.
+pub fn fit_point_spline_cursor_refinement_step(
+    point: Vec2,
+    nearby_point: Vec2,
+    tangent: Vec2,
+    interval: f64,
+    nearby_interval: f64,
+    parameter: f64,
+    target: Vec2,
+    bounds: [f64; 2],
+) -> Option<(f64, f64)> {
+    match which(OpKind::Curves) {
+        Which::Solidcore => {
+            Solidcore.fit_point_spline_cursor_refinement_step(point, nearby_point, tangent, interval, nearby_interval, parameter, target, bounds)
+        }
+    }
+}
+
 /// Distance between two finite planar points.
 pub fn point_distance(a: Vec2, b: Vec2) -> Option<f64> {
     match which(OpKind::Curves) {
@@ -404,10 +436,45 @@ pub fn vectors_have_negative_dot(a: Vec2, b: Vec2) -> Option<bool> {
     }
 }
 
-/// Rotate `vector` by the signed angle from `from` to `to`, preserving its magnitude.
-pub fn rotate_vector_between(from: Vec2, to: Vec2, vector: Vec2) -> Option<Vec2> {
+/// Rotate `vector` from `from` toward `to` around `center`, preserving its length.
+pub fn rotate_point_between(center: Vec2, from: Vec2, to: Vec2, vector: Vec2) -> Option<Vec2> {
     match which(OpKind::Curves) {
-        Which::Solidcore => Solidcore.rotate_vector_between(from, to, vector),
+        Which::Solidcore => Solidcore.rotate_point_between(center, from, to, vector),
+    }
+}
+
+/// Map a sketch pointer to the dragged point under the mirrored tangent scale and offset.
+pub fn fit_point_drag_apply(pointer: Vec2, offset: Vec2, scale: Vec2) -> Option<Vec2> {
+    match which(OpKind::Curves) {
+        Which::Solidcore => Solidcore.fit_point_drag_apply(pointer, offset, scale),
+    }
+}
+
+/// Map a dragged point back to the sketch pointer under the mirrored tangent scale and offset.
+pub fn fit_point_drag_pointer(point: Vec2, offset: Vec2, scale: Vec2) -> Option<Vec2> {
+    match which(OpKind::Curves) {
+        Which::Solidcore => Solidcore.fit_point_drag_pointer(point, offset, scale),
+    }
+}
+
+/// Offset that maps a pointer to an existing point under an axis-aligned mirror scale.
+pub fn fit_point_drag_offset(point: Vec2, pointer: Vec2, scale: Vec2) -> Option<Vec2> {
+    match which(OpKind::Curves) {
+        Which::Solidcore => Solidcore.fit_point_drag_offset(point, pointer, scale),
+    }
+}
+
+/// Move a dragged handle by a scaled pointer delta.
+pub fn fit_point_drag_delta(handle: Vec2, pointer_start: Vec2, pointer_now: Vec2, scale: Vec2) -> Option<Vec2> {
+    match which(OpKind::Curves) {
+        Which::Solidcore => Solidcore.fit_point_drag_delta(handle, pointer_start, pointer_now, scale),
+    }
+}
+
+/// The centre and radius of the osculating circle from a point and its first two derivatives.
+pub fn osculating_circle_from_derivatives(point: Vec2, tangent: Vec2, acceleration: Vec2) -> Option<(Vec2, f64)> {
+    match which(OpKind::Curves) {
+        Which::Solidcore => Solidcore.osculating_circle_from_derivatives(point, tangent, acceleration),
     }
 }
 

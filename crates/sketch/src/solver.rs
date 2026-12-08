@@ -629,8 +629,8 @@ impl State<'_> {
     /// Unit tangent of any curve at its point `p` (an end point for open free-form curves).
     fn tangent_at(&self, c: usize, p: usize) -> Option<Vec2> {
         match self.sk.curves.get(c).map(|c| &c.kind)? {
-            CurveKind::Line { a, b } => (self.p(*b) - self.p(*a)).normalized(),
-            CurveKind::Circle { .. } | CurveKind::Arc { .. } => (self.p(p) - self.round(c).0).perp().normalized(),
+            CurveKind::Line { a, b } => kernel_unit_between(self.p(*a), self.p(*b)),
+            CurveKind::Circle { .. } | CurveKind::Arc { .. } => kernel_left_normal_between(self.round(c).0, self.p(p)),
             CurveKind::Spline { pts, control, degree, periodic, handles, .. } => {
                 let q = self.spline_points(pts, *periodic && !*control);
                 let differentiability = self.sk.curves.get(c).map_or(0, |curve| curve.spline_differentiability());
@@ -638,7 +638,7 @@ impl State<'_> {
                     let pieces = self.segs(c);
                     let at_end = pts.last() == Some(&p) && pts.first() != Some(&p);
                     let seg = if at_end { pieces.last()? } else { pieces.first()? };
-                    (if at_end { seg.end_tangent() } else { seg.start_tangent() }).normalized()
+                    kernel_unit_direction(if at_end { seg.end_tangent() } else { seg.start_tangent() })
                 } else if *control {
                     crate::curves::spline_end_tangent_mode(&q, *control, *periodic, pts.last() == Some(&p) && pts.first() != Some(&p))
                 } else {
@@ -648,9 +648,9 @@ impl State<'_> {
             }
             CurveKind::Conic { a, b, apex, .. } => {
                 if p == *a {
-                    (self.p(*apex) - self.p(*a)).normalized()
+                    kernel_unit_between(self.p(*a), self.p(*apex))
                 } else if p == *b {
-                    (self.p(*b) - self.p(*apex)).normalized()
+                    kernel_unit_between(self.p(*apex), self.p(*b))
                 } else {
                     None
                 }
@@ -659,10 +659,22 @@ impl State<'_> {
                 let poly = self.poly(c);
                 let q = self.p(p);
                 let k = (0..poly.len().saturating_sub(1)).min_by(|i, j| poly[*i].dist(q).total_cmp(&poly[*j].dist(q)))?;
-                (*poly.get(k + 1)? - *poly.get(k)?).normalized()
+                kernel_unit_between(*poly.get(k)?, *poly.get(k + 1)?)
             }
         }
     }
+}
+
+fn kernel_unit_between(from: Vec2, to: Vec2) -> Option<Vec2> {
+    solidcraft_kernel::planar::unit_between([from.x, from.y], [to.x, to.y]).map(|[x, y]| Vec2::new(x, y))
+}
+
+fn kernel_unit_direction(vector: Vec2) -> Option<Vec2> {
+    kernel_unit_between(Vec2::ZERO, vector)
+}
+
+fn kernel_left_normal_between(from: Vec2, to: Vec2) -> Option<Vec2> {
+    solidcraft_kernel::planar::left_normal_between([from.x, from.y], [to.x, to.y]).map(|[x, y]| Vec2::new(x, y))
 }
 
 fn wrap_angle(a: f64) -> f64 {
