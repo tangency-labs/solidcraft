@@ -47,6 +47,8 @@ pub struct Body {
     /// Its opacity, face colours, colour names and layer for export, kept as the solidcore build
     /// keeps them ([`Paint::cleaned`]).
     paint: Option<Arc<Paint>>,
+    /// The lines its faces were split along on purpose (Split Face).
+    splits: Option<Arc<Vec<Vec<Vec3>>>>,
 }
 
 /// The topology of a body whose kernel gives none: no faces, edges or vertices.
@@ -124,7 +126,7 @@ impl Body {
     /// The body `held`, which its own kernel holds.
     #[must_use]
     pub fn held(held: Arc<dyn HeldBody>) -> Body {
-        Body { held, numbered: Arc::new(OnceLock::new()), color: None, paint: None }
+        Body { held, numbered: Arc::new(OnceLock::new()), color: None, paint: None, splits: None }
     }
 
     /// The body's topology in canonical order and the kernel's id of each index, walked once from
@@ -236,11 +238,10 @@ impl Body {
         self.topology().vertex_count()
     }
 
-    /// Lines faces were split along on purpose (Split Face). No operation runs in the stub build,
-    /// so no body has any.
+    /// Lines faces were split along on purpose (Split Face), as [`Body::with_split_lines`] set them.
     #[must_use]
     pub fn split_lines(&self) -> Option<&Arc<Vec<Vec<Vec3>>>> {
-        None
+        self.splits.as_ref()
     }
 
     /// Drops the kernel forms kept for the body. The stub keeps none.
@@ -1177,6 +1178,75 @@ pub fn shared_brep_record(_body: &Body) -> Result<Arc<solidcraft_kernel_api::rec
 #[must_use]
 pub fn face_label(_b: &Body, _face: usize) -> FaceLabel {
     unanswered("face_label", FaceLabel::Other)
+}
+
+/// The stub build's body bookkeeping the solidcore build keeps on its bodies: none of it is
+/// read by a kernel, so the stub keeps what it can and answers the rest with nothing.
+impl Body {
+    /// A mesh body's corner normals: none, in the stub build, which makes no mesh body.
+    #[must_use]
+    pub fn triangle_corner_normals(&self) -> Option<&[[Vec3; 3]]> {
+        None
+    }
+
+    /// The same body: the stub checks no faces, so it keeps no list of faces to skip.
+    #[must_use]
+    pub fn with_unchecked_faces(self, _faces: Vec<usize>) -> Body {
+        self
+    }
+
+    /// The same body: the stub knows no rounds to blend again later.
+    ///
+    /// # Errors
+    /// None in the stub build.
+    pub fn with_rounds_of(self, _before: &Body, _edges: Vec<(usize, f64)>, _turn: crate::FilletTurn) -> Result<Body> {
+        Ok(self)
+    }
+
+    /// The same body: the stub keeps no import certificate.
+    ///
+    /// # Errors
+    /// None in the stub build.
+    pub fn with_import_certificate(self, _digest: &str, _producer: u64) -> Result<Self> {
+        Ok(self)
+    }
+
+    /// The same body: the stub keeps no extrude certificates.
+    ///
+    /// # Errors
+    /// None in the stub build.
+    pub fn with_extrude_certificates(self, _producer: u64, _sketch: u64, _curves: &[Option<String>]) -> Result<Self> {
+        Ok(self)
+    }
+
+    /// The same body: the stub keeps no cylinder certificate.
+    ///
+    /// # Errors
+    /// None in the stub build.
+    pub fn with_cylinder_certificate(self, _producer: u64) -> Result<Self> {
+        Ok(self)
+    }
+
+    /// The same body: the stub keeps no box certificate.
+    ///
+    /// # Errors
+    /// None in the stub build.
+    pub fn with_box_certificate(self, _producer: u64) -> Result<Self> {
+        Ok(self)
+    }
+
+    /// The measurements kept with the body: none, in the stub build.
+    #[must_use]
+    pub fn cached_measure_bits(&self) -> (Option<[u64; 5]>, Option<[u64; 6]>) {
+        (None, None)
+    }
+
+    /// The same body with split lines `s` (none when empty).
+    #[must_use]
+    pub fn with_split_lines(mut self, s: Option<Arc<Vec<Vec<Vec3>>>>) -> Body {
+        self.splits = s.filter(|l| !l.is_empty());
+        self
+    }
 }
 
 #[cfg(test)]
