@@ -317,6 +317,7 @@ fn shown_error(id: &str, e: &str) -> String {
 
 pub fn cancel() {
     EDIT.with(|edit| *edit.borrow_mut() = None);
+    name_prompt::close_alone();
     PLACEMENT.with(|preview| *preview.borrow_mut() = None);
     RADIAL_MODE.with(|mode| mode.set(None));
     CONSUMED_OUTSIDE_PRESS.set(false);
@@ -1716,6 +1717,9 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
     let sk = &ss.sketch;
     if sk.view.hide_dimensions {
         DRAWN.with(|d| d.borrow_mut().clear());
+        // The dimension a name was being asked for is no longer shown: its prompt goes with it,
+        // or it would wait unseen and keep clicks from the view.
+        name_prompt::close_alone();
         if draft.is_none() {
             return;
         }
@@ -2102,11 +2106,20 @@ pub fn pick_reference(app: &mut SolveApp, ctx: &egui::Context, pos: Pos2, double
 
 /// The prompt naming a clicked driven dimension is open.
 fn naming() -> bool {
-    EDIT.with(|e| e.try_borrow().ok().is_some_and(|e| e.as_ref().is_some_and(|e| e.naming.is_some())))
+    name_prompt::alone() || EDIT.with(|e| e.try_borrow().ok().is_some_and(|e| e.as_ref().is_some_and(|e| e.naming.is_some())))
+}
+
+/// Ask for a name for the driven dimension `constraint` of the sketch being edited, from its
+/// right-click menu (#28554): the prompt a click shows while a value is typed, with the same
+/// suggested name. The dimension gets the name and nothing else changes.
+pub fn name_driven(app: &SolveApp, constraint: &str) {
+    if unnamed_driven(app, constraint) {
+        name_prompt::open_alone(app, constraint);
+    }
 }
 
 /// `id` is a driven dimension of the sketch being edited that has no read-only name.
-fn unnamed_driven(app: &SolveApp, id: &str) -> bool {
+pub(crate) fn unnamed_driven(app: &SolveApp, id: &str) -> bool {
     let Some(sketch) = app.session.active_sketch else { return false };
     app.session.doc.sketch(sketch).ok().is_some_and(|sk| sk.constraints.iter().any(|c| c.id == id && c.driven && c.driven_param.is_none()))
 }
@@ -2287,6 +2300,7 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
         CONSUMED_OUTSIDE_PRESS.set(false);
     }
     let menu_was_over = MENU_OVER_PLACEMENT.replace(crate::context_menu::open_while_placing_radial(app));
+    name_prompt::show_alone(app, ctx);
     let Some(mut e) = EDIT.with(|x| x.borrow_mut().take()) else { return };
     if menu_was_over && !MENU_OVER_PLACEMENT.get() {
         // The menu closed (Esc, a click outside it, or a row that leaves the placement on): the

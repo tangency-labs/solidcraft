@@ -1,6 +1,6 @@
 //! Coordinate stencils used by an editable Catmull–Clark cage.
-use crate::eval::vec::VecExt;
-use crate::Vec3;
+use solidcore_kernel::eval::vec::VecExt;
+use solidcore_kernel::Vec3;
 
 /// Numerical edge data in the caller's stable topology order.
 #[derive(Clone, Copy)]
@@ -18,12 +18,12 @@ pub const MAX_STEP_POINTS: usize = 600_000;
 /// Maximum number of source faces in one evaluation step.
 pub const MAX_STEP_FACES: usize = 500_000;
 
-fn bad(reason: &'static str) -> crate::SolidError {
-    crate::SolidError::invalid_input("Form subdivision", reason)
+fn bad(reason: &'static str) -> solidcore_kernel::SolidError {
+    solidcore_kernel::SolidError::invalid_input("Form subdivision", reason)
 }
 
 /// Coordinate centroid in supplied order; no sorted or parallel reduction.
-pub fn centroid(points: impl ExactSizeIterator<Item = Vec3>) -> crate::Result<Vec3> {
+pub fn centroid(points: impl ExactSizeIterator<Item = Vec3>) -> solidcore_kernel::Result<Vec3> {
     let count = points.len();
     if !(1..=MAX_STEP_POINTS).contains(&count) {
         return Err(bad("centroid point budget exceeded"));
@@ -63,7 +63,7 @@ fn validate_step_incidence(
     faces: &[Vec<usize>],
     edges: &[StepEdge],
     incident: &[Vec<usize>],
-) -> crate::Result<()> {
+) -> solidcore_kernel::Result<()> {
     use std::collections::{BTreeMap, BTreeSet};
     let mut lookup = BTreeMap::new();
     let mut degree = vec![0usize; count];
@@ -183,7 +183,7 @@ pub fn step_points(
     edges: &[StepEdge],
     incident: &[Vec<usize>],
     corners: &[f64],
-) -> crate::Result<Vec<Vec3>> {
+) -> solidcore_kernel::Result<Vec<Vec3>> {
     let size = points
         .len()
         .checked_add(edges.len())
@@ -226,10 +226,10 @@ pub fn step_points(
             let controls = face
                 .iter()
                 .map(|&id| point(id))
-                .collect::<crate::Result<Vec<_>>>()?;
+                .collect::<solidcore_kernel::Result<Vec<_>>>()?;
             centroid(controls.into_iter())
         })
-        .collect::<crate::Result<Vec<_>>>()?;
+        .collect::<solidcore_kernel::Result<Vec<_>>>()?;
     let mut output = Vec::with_capacity(size);
     for (vertex, (&p, adjacent)) in points.iter().zip(incident).enumerate() {
         let mut boundary = Vec::new();
@@ -289,7 +289,7 @@ pub fn step_points(
         let rule = |corner: bool, count: usize| if corner { 3 } else { count.min(3) };
         let parent = rule(corner > 0.0, creases.len());
         let child = rule(corner > 1.0, surviving.len());
-        let mask = |rule, creases: &[(f64, usize)]| -> crate::Result<Vec3> {
+        let mask = |rule, creases: &[(f64, usize)]| -> solidcore_kernel::Result<Vec3> {
             match rule {
                 0 | 1 => Ok(smooth),
                 2 => {
@@ -350,7 +350,10 @@ pub fn step_points(
 
 /// Area-weighted display normals from an explicitly supplied fan triangulation.
 /// Degenerate vertices keep the existing display-only positive-Z fallback.
-pub fn vertex_normals(points: &[Vec3], triangles: &[[u32; 3]]) -> crate::Result<Vec<Vec3>> {
+pub fn vertex_normals(
+    points: &[Vec3],
+    triangles: &[[u32; 3]],
+) -> solidcore_kernel::Result<Vec<Vec3>> {
     if points.len() > MAX_STEP_POINTS
         || triangles.len() > 2 * MAX_STEP_FACES
         || points.iter().any(|p| !p.is_finite())
@@ -446,12 +449,12 @@ pub struct TrimWallGeometry {
 }
 
 /// Validate a nonzero derived-wall displacement within the Form extent.
-pub fn validate_trim_wall_delta(delta: Vec3) -> crate::Result<()> {
+pub fn validate_trim_wall_delta(delta: Vec3) -> solidcore_kernel::Result<()> {
     if !delta.is_finite()
         || delta.length() < 1e-9
         || delta.x.abs().max(delta.y.abs()).max(delta.z.abs()) > 200_000.0
     {
-        return Err(crate::SolidError::invalid_input(
+        return Err(solidcore_kernel::SolidError::invalid_input(
             "Form trim wall",
             "trim wall needs a finite nonzero displacement within the Form bounds",
         ));
@@ -460,7 +463,7 @@ pub fn validate_trim_wall_delta(delta: Vec3) -> crate::Result<()> {
 }
 
 /// Add an editing displacement and validate before publishing the new wall.
-pub fn move_trim_wall(delta: Vec3, offset: Vec3) -> crate::Result<Vec3> {
+pub fn move_trim_wall(delta: Vec3, offset: Vec3) -> solidcore_kernel::Result<Vec3> {
     let moved = delta + offset;
     validate_trim_wall_delta(moved)?;
     Ok(moved)
@@ -471,8 +474,8 @@ pub fn trim_wall(
     base: &[Vec3],
     controls: [Vec3; 2],
     delta: Vec3,
-) -> crate::Result<TrimWallGeometry> {
-    let bad = |reason| crate::SolidError::invalid_input("Form trim wall", reason);
+) -> solidcore_kernel::Result<TrimWallGeometry> {
+    let bad = |reason| solidcore_kernel::SolidError::invalid_input("Form trim wall", reason);
     validate_trim_wall_delta(delta)?;
     if !(2..=1_000_000).contains(&base.len()) {
         return Err(bad("trim preview path needs bounded stations"));
@@ -497,7 +500,7 @@ pub fn trim_wall(
                 .normalized()
                 .ok_or_else(|| bad("trim wall displacement is along its seam"))
         })
-        .collect::<crate::Result<Vec<_>>>()?;
+        .collect::<solidcore_kernel::Result<Vec<_>>>()?;
     Ok(TrimWallGeometry {
         top,
         normals,
@@ -597,8 +600,8 @@ mod tests {
 
     #[test]
     fn step_refuses_forged_incidence_before_evaluating_coordinates() {
-        let cage = crate::geom::form_cage::build(
-            crate::geom::form_cage::Primitive::Box,
+        let cage = crate::form_cage::build(
+            crate::form_cage::Primitive::Box,
             [2.0; 3],
             [1; 3],
             [0.0; 2],
@@ -631,7 +634,7 @@ mod tests {
         let mut duplicate_edge = edges.clone();
         duplicate_edge[1] = duplicate_edge[0];
         assert!(evaluate(&cage.faces, &duplicate_edge, &incident).is_err());
-        let mut disconnected = crate::geom::form_cage::CageGeometry {
+        let mut disconnected = crate::form_cage::CageGeometry {
             points: cage.points.clone(),
             faces: cage.faces.clone(),
         };
@@ -666,8 +669,8 @@ mod tests {
 
     #[test]
     fn closed_cube_step_uses_smooth_and_fractional_two_crease_masks() {
-        let cage = crate::geom::form_cage::build(
-            crate::geom::form_cage::Primitive::Box,
+        let cage = crate::form_cage::build(
+            crate::form_cage::Primitive::Box,
             [2.0; 3],
             [1; 3],
             [0.0; 2],

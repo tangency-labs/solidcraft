@@ -9620,3 +9620,93 @@ fn large_near_equal_crossing_cylinders_intersect_and_cut() {
         "rotated intersect vol {vol_r} outside [{lo}, {hi}]"
     );
 }
+
+/// solidcraft#28340: intersecting a plate whose cylindrical hole carries a coarse vertex
+/// sitting 0.001 mm inside the hole wall (within its own 0.002 mm vertex tolerance, as on an
+/// imported STEP thread crest) with a coaxial fine plug cylinder of the exact hole radius is
+/// empty (`Ok(None)`), not refused with `EmptyRefuted`.
+#[test]
+fn empty_boolean_respects_coarse_vertex_tolerance() {
+    all_fixes();
+    let make_plate_with_coarse_hole = || {
+        let block = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 4.0]).unwrap();
+        let bore = solidcore_ops::make_cylinder([5.0, 5.0, -1.0], 2.0, 6.0).unwrap();
+        let plate = boolean(block, bore, BooleanOp::Subtract).unwrap().unwrap();
+        {
+            let mut g = plate.lock();
+            let mut shifted = 0usize;
+            let ids: Vec<_> = g.vertex_list().to_vec();
+            for vid in ids {
+                let v = g.vertex_mut(vid).unwrap();
+                let dx = v.point.x - 5.0;
+                let dy = v.point.y - 5.0;
+                if (dx * dx + dy * dy - 4.0).abs() < 1e-3 {
+                    let scale = 1.999 / 2.0;
+                    v.point.x = 5.0 + dx * scale;
+                    v.point.y = 5.0 + dy * scale;
+                    shifted += 1;
+                }
+                if v.tolerance < 0.002 {
+                    v.tolerance = 0.002;
+                }
+            }
+            assert!(shifted >= 2, "expected hole-wall vertices, got {shifted}");
+            let eids: Vec<_> = g.edge_list().to_vec();
+            for eid in eids {
+                let e = g.edge_mut(eid).unwrap();
+                if e.tolerance < 0.002 {
+                    e.tolerance = 0.002;
+                }
+            }
+            let fids: Vec<_> = g.face_list().to_vec();
+            for fid in fids {
+                let f = g.face_mut(fid).unwrap();
+                if f.tolerance < 0.002 {
+                    f.tolerance = 0.002;
+                }
+            }
+            g.set_tolerance(0.002);
+        }
+        let check = plate.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "coarse plate must be valid: {check:?}");
+        plate
+    };
+    let make_plug = || solidcore_ops::make_cylinder([5.0, 5.0, -0.1], 2.0, 4.2).unwrap();
+
+    // Confirm the perturbed hole vertex lies strictly inside the fine plug at the plug's own
+    // tolerance (which is what made the old witness check refute the empty result).
+    {
+        let plate = make_plate_with_coarse_hole();
+        let plug = make_plug();
+        let g = plate.lock();
+        let inside_plug = g.vertex_list().iter().any(|&vid| {
+            let p = g.vertex(vid).unwrap().point;
+            plug.classify_point([p.x, p.y, p.z]).unwrap() == PointClass::Inside
+        });
+        assert!(
+            inside_plug,
+            "perturbed hole vertex should sit inside the fine plug at the plug's own tolerance"
+        );
+    }
+
+    // Both operand orders and intersect_copies must return Ok(None) (not EmptyRefuted).
+    assert!(boolean(
+        make_plate_with_coarse_hole(),
+        make_plug(),
+        BooleanOp::Intersect
+    )
+    .unwrap()
+    .is_none());
+    assert!(boolean(
+        make_plug(),
+        make_plate_with_coarse_hole(),
+        BooleanOp::Intersect
+    )
+    .unwrap()
+    .is_none());
+    assert!(
+        solidcore_ops::boolean::intersect_copies(&make_plate_with_coarse_hole(), &make_plug())
+            .unwrap()
+            .is_none()
+    );
+}

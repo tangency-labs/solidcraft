@@ -15,7 +15,7 @@ use solidcraft_gpu::wavefront;
 use solidcraft_kernel_api::Vec3;
 use solidcraft_render::{
     ProductMesh, ProductScene,
-    job::{CancelToken, ImageHost, ImageRequest, JobId, JobOptions, Phase},
+    job::{self, CancelToken, ErrorCode, ImageHost, ImageRequest, JobError, JobHandle, JobId, JobOptions, JobStatus, Phase},
 };
 use solidcraft_viewport::Camera;
 use std::{
@@ -27,6 +27,7 @@ use std::{
     time::{Duration, Instant},
 };
 type R<T> = Result<T, Box<dyn Error>>;
+const WORKER_RETIRE_BUDGET: Duration = Duration::from_secs(5);
 const GROUPS: [&str; 5] = ["optical", "materials", "mechanical", "vehicle", "backdrop"];
 
 fn req(camera: Camera, width: u32, height: u32) -> ImageRequest {
@@ -187,7 +188,7 @@ fn export(host: &ImageHost, out: &Path, name: &str, id: u64, scene: ProductScene
     let prepared = host.prepare_submission(scene, r, o, None, CancelToken::default()).map_err(|e| format!("{name} native preflight: {e}"))?;
     let a = prepared.admission();
     let j = host.submit_prepared(JobId { session: 2609, serial: id, generation: 1 }, 1, prepared)?;
-    let st = j.wait_timeout(Duration::from_secs(110))?;
+    let st = wait_or_retire(host, &j, Duration::from_secs(110))?;
     if st.progress.phase != Phase::Completed {
         return Err(format!("{name}: {:?}", st.error).into());
     }
@@ -201,6 +202,31 @@ fn export(host: &ImageHost, out: &Path, name: &str, id: u64, scene: ProductScene
     )?;
     Ok(())
 }
+/// Wait for the job's *work* barrier, not just its terminal phase. The status lock
+/// can be held while a driver releases work, so it must not control this deadline.
+/// This fixture owns its host: after timeout, stop that host instead of admitting
+/// another frame alongside work we could not retire.
+fn wait_or_retire(host: &ImageHost, job: &JobHandle, timeout: Duration) -> job::Result<JobStatus> {
+    let started = Instant::now();
+    while !job.work_released() {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            let stopped = host.close(WORKER_RETIRE_BUDGET);
+            return Err(JobError::new(ErrorCode::TimedOut, format!("render wait timed out; fixture host retired: {stopped}")));
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
+    job.status()
+}
+
+fn record_preview_failure(out: &Path, name: &str, failure: Box<dyn Error>) -> R<()> {
+    fs::write(out.join(format!("{name}-failure.json")), serde_json::to_vec_pretty(&json!({"actual_error":failure.to_string()}))?)?;
+    if failure.downcast_ref::<JobError>().is_some_and(|e| e.code == ErrorCode::TimedOut) {
+        return Err(failure);
+    }
+    Ok(())
+}
+
 fn render_extensions(v: &Value, out: &Path) -> R<()> {
     let host = wavefront::tiled_final_host()?;
     // Separate frames retain each station's authored light/camera. The
@@ -226,13 +252,13 @@ fn render_extensions(v: &Value, out: &Path) -> R<()> {
             stations::station(name, phase)?
         };
         if let Err(e) = export(&host, out, name, i as u64 + 1, scene, req(cam, 560, 336), options) {
-            fs::write(out.join(format!("{name}-failure.json")), serde_json::to_vec_pretty(&json!({"actual_error":e.to_string()}))?)?;
+            record_preview_failure(out, name, e)?;
         }
     }
     let addition = vehicle::scene(style_groups(v, 0.35, -47.)?.into_iter().flat_map(|(_, s)| s.meshes).collect());
     if let Err(e) = export(&host, out, "all-additions", 99, addition, req(camera_overview(Vec3::new(-90., 25., 270.)), 640, 410), overview_options()?)
     {
-        fs::write(out.join("all-additions-failure.json"), serde_json::to_vec_pretty(&json!({"actual_error":e.to_string()}))?)?;
+        record_preview_failure(out, "all-additions", e)?;
     }
     Ok(())
 }
@@ -255,6 +281,8 @@ fn mesh_data(p: &ProductMesh) -> MeshData {
         positions: p.mesh.positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect(),
         triangles: p.mesh.triangles.iter().flatten().copied().collect(),
         corner_normals: normals.into(),
+        // These procedural meshes already supply triangles, not imported polygon fans.
+        fan_diagonals: Default::default(),
         color: Some(p.color.map(|x| f32::from(x) / 255.)),
     }
 }
@@ -472,33 +500,70 @@ fn add_extension(input: &Path, v: &Value, out: &Path) -> R<()> {
     let artifact = out.join("Opus V.sc");
     fs::OpenOptions::new().create_new(true).write(true).open(&artifact)?.write_all(&bytes)?;
     assert_eq!(fs::read(input)?, original_bytes, "the original was not to be edited");
-    let host = wavefront::tiled_final_host()?;
-    reopen.register_render_job_host(host)?;
-    let input = json!({"setup":"Opus V","experimental_executor":"wavefront_v2"});
-    let attempted = match reopen.execute("render.preflight", &input) {
-        Err(err) => {
-            json!({"admitted":false,"actual_first_refusal":err.to_string(),"whole_render_started":false})
-        }
-        Ok(_) => {
-            let j: JobId = serde_json::from_value(reopen.execute("render.start", &input)?["job"].clone())?;
-            let status = reopen.render_job_handle(j)?.wait_timeout(Duration::from_secs(120))?;
-            if status.progress.phase == Phase::Completed {
-                reopen.execute("render.export", &json!({"job":j,"format":"png","path":out.join("Opus V.png")}))?;
-                reopen.execute("render.export", &json!({"job":j,"format":"exr","path":out.join("Opus V.exr")}))?;
-            }
-            json!({"admitted":true,"whole_render_started":true,"status":format!("{:?}",status.progress.phase)})
-        }
-    };
-    fs::write(
-        out.join("whole-scene.json"),
-        serde_json::to_vec_pretty(&json!({
-            "name":"Opus V","base_bodies":rows.len(),"base_triangles":729874,"added_bodies":extra_names.len(),
-            "total_triangles":body_count(&saved)?,"groups":GROUPS,"original_unchanged":true,
-            "original_saved_setup_unchanged":true,"phase":0.35,"road_clearance":route_audit,"whole_scene_check":attempted
-        }))?,
-    )?;
-    Ok(())
+    let provenance = json!({
+        "name":"Opus V","base_bodies":rows.len(),"base_triangles":729874,"added_bodies":extra_names.len(),
+        "total_triangles":body_count(&saved)?,"groups":GROUPS,"original_unchanged":true,
+        "original_saved_setup_unchanged":true,"phase":0.35,"road_clearance":route_audit
+    });
+    write_whole_scene_receipt(out, provenance, || check_whole_scene(&mut reopen, out, wavefront::tiled_final_host().map_err(Into::into)))
 }
+
+fn write_whole_scene_receipt(out: &Path, mut provenance: Value, check: impl FnOnce() -> (Value, R<()>)) -> R<()> {
+    let (attempt, outcome) = check();
+    provenance["whole_scene_check"] = attempt;
+    fs::write(out.join("whole-scene.json"), serde_json::to_vec_pretty(&provenance)?)?;
+    outcome
+}
+
+fn check_whole_scene(session: &mut Session, out: &Path, host: R<ImageHost>) -> (Value, R<()>) {
+    let input = json!({"setup":"Opus V","experimental_executor":"wavefront_v2"});
+    let mut receipt = json!({"admitted":false,"whole_render_started":false,"exports":{"png":false,"exr":false}});
+    let mut stage = "host";
+    let result = (|| -> R<()> {
+        let host = host?;
+        session.register_render_job_host(host.clone())?;
+        stage = "preflight";
+        session.execute("render.preflight", &input)?;
+        receipt["admitted"] = true.into();
+        stage = "start";
+        let started = session.execute("render.start", &input)?;
+        receipt["whole_render_started"] = true.into();
+        stage = "job_handle";
+        let handle = (|| -> R<JobHandle> {
+            let id = serde_json::from_value(started["job"].clone())?;
+            Ok(session.render_job_handle(id)?)
+        })();
+        let job = match handle {
+            Ok(job) => job,
+            Err(error) => {
+                receipt["worker_retired"] = host.close(WORKER_RETIRE_BUDGET).into();
+                return Err(error);
+            }
+        };
+        stage = "wait";
+        let status = wait_or_retire(&host, &job, Duration::from_secs(120))?;
+        receipt["status"] = format!("{:?}", status.progress.phase).into();
+        if status.progress.phase != Phase::Completed {
+            stage = "render";
+            return Err(status.error.map_or_else(|| "render ended without a completed image".into(), Into::into));
+        }
+        for (format, name) in [("png", "Opus V.png"), ("exr", "Opus V.exr")] {
+            stage = if format == "png" { "export_png" } else { "export_exr" };
+            session.execute("render.export", &json!({"job":job.id(),"format":format,"path":out.join(name)}))?;
+            receipt["exports"][format] = true.into();
+        }
+        Ok(())
+    })();
+    if let Err(error) = &result {
+        receipt["failed_stage"] = stage.into();
+        let field = if stage == "preflight" { "actual_first_refusal" } else { "actual_error" };
+        receipt[field] = error.to_string().into();
+    }
+    // A measured preflight refusal is an expected diagnostic, not a failed
+    // attempt to execute the command. Other failures retain a nonzero exit.
+    (receipt, if stage == "preflight" { Ok(()) } else { result })
+}
+
 fn main() -> R<()> {
     let a: Vec<_> = std::env::args_os().collect();
     if !(a.len() == 4 || a.len() == 5) {
@@ -514,4 +579,56 @@ fn main() -> R<()> {
         return add_extension(Path::new(&a[4]), &v, output);
     }
     Err("invalid Opus V command".into())
+}
+
+#[cfg(test)]
+mod qualification_tests {
+    use super::*;
+
+    #[test]
+    fn timed_out_preview_retires_its_lease_before_returning() -> R<()> {
+        // No GPU or timing race: a cooperative host cannot execute queued work
+        // until pumped, and this test never pumps it.
+        let host = ImageHost::cooperative();
+        let prepared = host.prepare_submission(
+            ProductScene { meshes: Vec::new(), bounds: solidcraft_geom::Aabb3::EMPTY },
+            req(Camera::default(), 8, 8),
+            JobOptions::default(),
+            None,
+            CancelToken::default(),
+        )?;
+        let job = host.submit_prepared(JobId { session: 2610, serial: 1, generation: 1 }, 1, prepared)?;
+        assert!(!job.work_released());
+        let error = wait_or_retire(&host, &job, Duration::ZERO).expect_err("queued fixture must time out");
+        assert_eq!(error.code, ErrorCode::TimedOut);
+        assert!(job.work_released());
+        assert_eq!(job.status()?.progress.phase, Phase::Cancelled);
+        assert!(job.frame()?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn host_failure_writes_the_derivative_receipt_without_claiming_a_render() -> R<()> {
+        let serial = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+        let out = std::env::temp_dir().join(format!("penumbra-receipt-{}-{serial}", std::process::id()));
+        fs::create_dir(&out)?;
+        let result = (|| -> R<()> {
+            let mut session = Session::new(Default::default());
+            let failure = write_whole_scene_receipt(&out, json!({"original_unchanged":true}), || {
+                check_whole_scene(&mut session, &out, Err("synthetic host refusal".into()))
+            })
+            .expect_err("host failure must retain a nonzero command result");
+            assert_eq!(failure.to_string(), "synthetic host refusal");
+            let receipt: Value = serde_json::from_slice(&fs::read(out.join("whole-scene.json"))?)?;
+            let attempt = &receipt["whole_scene_check"];
+            assert_eq!(receipt["original_unchanged"], true);
+            assert_eq!(attempt["failed_stage"], "host");
+            assert_eq!(attempt["actual_error"], "synthetic host refusal");
+            assert_eq!(attempt["whole_render_started"], false);
+            assert_eq!(attempt["exports"], json!({"png":false,"exr":false}));
+            Ok(())
+        })();
+        fs::remove_dir_all(&out)?;
+        result
+    }
 }
