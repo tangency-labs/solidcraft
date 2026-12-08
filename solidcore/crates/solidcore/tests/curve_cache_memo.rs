@@ -195,7 +195,11 @@ fn edge_loops_build_the_source_cache_again_only_after_a_write() {
         let mut k = kernel(true);
         k.work_counters.reset();
         let out = observe(&mut k, name);
-        assert!(out.starts_with("Ok("), "{name}: {}", out.lines().next().unwrap_or(""));
+        assert!(
+            out.starts_with("Ok("),
+            "{name}: {}",
+            out.lines().next().unwrap_or("")
+        );
         built.push((name, k.work_counters.edge_source_caches_built()));
     }
     assert_eq!(
