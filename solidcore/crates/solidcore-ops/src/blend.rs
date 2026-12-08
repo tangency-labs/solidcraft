@@ -98,6 +98,9 @@ use crate::{Error, FitKind, Result, RoomReason, Unblendable};
 mod exact_round;
 mod room;
 pub use room::{band_room, BandRoom, EndRoom, Room};
+pub use solidcore::blend::fit_search::{
+    fit_step, largest_that_fits, FitRefusal, FitSearch, FIT_CANDIDATES,
+};
 
 /// A fillet chain removed from a copy, with the input record entities that survive the edit.
 #[derive(Debug)]
