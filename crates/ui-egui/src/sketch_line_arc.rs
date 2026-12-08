@@ -289,6 +289,19 @@ pub fn finish(app: &mut SolveApp) -> bool {
     true
 }
 
+/// The chain's last segment ends on the point its first began at: the outline is closed, and the
+/// Line tool is done.
+pub fn closed(app: &SolveApp, t: &Tool) -> bool {
+    if t.cmd != LINE && !in_arc_mode(t) {
+        return false;
+    }
+    let (Some(first), Some(last)) = (t.chain.back.get(1).and_then(|b| b.1.as_deref()), t.chain.curve.as_deref()) else { return false };
+    let state = crate::open_meshing::session_world(&app.session);
+    let Some(sketch) = app.session.active_sketch.and_then(|s| state.sketch(s)).map(|ss| &ss.sketch) else { return false };
+    let at = |id: String| sketch.resolve_point(&id).and_then(|i| sketch.point(i));
+    matches!((at(format!("{first}.start")), at(format!("{last}.end"))), (Some(a), Some(b)) if a.dist(b) < 1e-9)
+}
+
 /// A click while drawing tangent arcs: the arc, by the tangent arc command, tangent to the chain's
 /// last curve, its end the chain's new last point.
 pub fn place_arc(app: &mut SolveApp, tool: &mut Tool, end: &(Vec2, Option<String>)) {
@@ -307,6 +320,9 @@ pub fn place_arc(app: &mut SolveApp, tool: &mut Tool, end: &(Vec2, Option<String
         tool.pts = vec![(end.0, Some(format!("{id}.end")))];
         if let Some(start) = drawn_from {
             tool.chain.placed(id, start);
+        }
+        if closed(app, tool) {
+            crate::sketch_tools::end_tool();
         }
     }
 }

@@ -897,8 +897,9 @@ pub fn place(app: &mut SolveApp, p: (Vec2, Option<String>)) {
     crate::sketch_line_arc::rejoin(app, &mut tool);
     if tool.kind == Kind::Ext {
         crate::sketch_tools::place_point(app, &mut tool, p);
-        // A placed text opens Edit Text, which ends the tool.
-        if !crate::sketch_text::editing(app) {
+        // A placed text opens Edit Text, which ends the tool; so does a tangent arc that closes the
+        // Line tool's chain.
+        if !crate::sketch_text::editing(app) && !crate::sketch_tools::take_ended() {
             app.tool = Some(tool);
         }
         return;
@@ -946,6 +947,10 @@ pub fn place(app: &mut SolveApp, p: (Vec2, Option<String>)) {
                     // The chain needs only its current endpoint, even after many segments.
                     tool.pts = vec![tool.pts[last].clone()];
                     tool.chain.placed(id, a.clone());
+                    // The chain closed on its first point: the outline is done, and so is the tool.
+                    if crate::sketch_line_arc::closed(app, &tool) {
+                        return;
+                    }
                 }
                 crate::sketch_dims::reset(&mut tool);
             } else {
