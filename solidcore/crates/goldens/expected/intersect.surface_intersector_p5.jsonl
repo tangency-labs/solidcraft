@@ -388,7 +388,7 @@
 {"case":"gen0255","input_hash":"92f49a15c11ac5be","values":{"rec":{"m":[1e+20,1e+20,1.1764706e+19,197.6125,0.0,1e+20],"n":17}}}
 {"case":"gen0256","input_hash":"767daa19ffc9518c","values":{"rec":{"m":["-inf","inf","NaN","inf",-1.7976931e+308,1.7976931e+308],"n":87}}}
 {"case":"gen0257","input_hash":"1aa4df5595b21e01","values":{"rec":{"m":[9.8534198,9.8534198,2.9663294,197.03329,0.0,2.2940785],"n":17}}}
-{"case":"gen0258","input_hash":"0de1d449795bccbb","values":{"rec":{"m":["-inf","inf","NaN","inf",-1.7976931e+308,1.7976931e+308],"n":87}}}
+{"case":"gen0258","input_hash":"de7509378ceea96d","values":{"rec":{"m":["-inf","inf","NaN","inf",-1.7976931e+308,1.7976931e+308],"n":87}}}
 {"case":"gen0259","input_hash":"98fa36385e062406","values":{"rec":{"m":[1e+20,1e+20,1.1764706e+19,202.7856,0.0,1e+20],"n":17}}}
 {"case":"gen0260","input_hash":"45e5e23591884d9f","values":{"rec":{"m":[8.209105,8.209105,2.6091733,194.33657,0.0,1.4439386],"n":17}}}
 {"case":"gen0261","input_hash":"6219a09dea915dbe","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,1e+20],"n":87}}}
@@ -596,7 +596,7 @@
 {"case":"gen0463","input_hash":"babf3057902f5501","values":{"rec":{"m":[1e+20,1e+20,1.1764706e+19,174.51162,0.0,1e+20],"n":17}}}
 {"case":"gen0464","input_hash":"8e11dedc17ae7e8c","values":{"rec":{"m":[1e+20,1e+20,1.1764706e+19,194.70971,0.0,1e+20],"n":17}}}
 {"case":"gen0465","input_hash":"d4217035dc7a2636","values":{"rec":{"m":[1e+20,1e+20,1.1764706e+19,239.94325,0.0,1e+20],"n":17}}}
-{"case":"gen0466","input_hash":"9c48bf184c16eeef","values":{"rec":[1006.0]}}
+{"case":"gen0466","input_hash":"73e37298ffc9b166","values":{"rec":[1006.0]}}
 {"case":"gen0467","input_hash":"4d6e70897248ec78","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,1e+20],"n":87}}}
 {"case":"gen0468","input_hash":"282469af4aeaa6ce","values":{"rec":{"m":[1e+20,1e+20,1.1764706e+19,227.57321,0.0,1e+20],"n":17}}}
 {"case":"gen0469","input_hash":"26e0308e75cff379","values":{"rec":{"m":[38908.183,38908.183,9487.0099,174.23082,0.0,10486.292],"n":17}}}
@@ -951,7 +951,7 @@
 {"case":"gen0818","input_hash":"7da4bbf56b71364f","values":{"rec":{"m":[8.0937048,8.0937048,2.2625264,180.86632,0.0,1.6005424],"n":17}}}
 {"case":"gen0819","input_hash":"8ec048ab6b1a76e9","values":{"rec":{"m":[7.1202772,7.1202772,2.242047,193.41071,0.0,1.1501323],"n":17}}}
 {"case":"gen0820","input_hash":"4809b570cc549c88","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14033.0],"n":933}}}
-{"case":"gen0821","input_hash":"1631360c10356e22","values":{"rec":{"m":["-inf","inf","NaN","inf",-1.7976931e+308,1.7976931e+308],"n":87}}}
+{"case":"gen0821","input_hash":"1009c8d83ad9924b","values":{"rec":{"m":["-inf","inf","NaN","inf",-1.7976931e+308,1.7976931e+308],"n":87}}}
 {"case":"gen0822","input_hash":"6320d265cc70f028","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14033.0],"n":87}}}
 {"case":"gen0823","input_hash":"ef202352e05c194d","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14033.0],"n":168}}}
 {"case":"gen0824","input_hash":"fdefd84e7adffb43","values":{"rec":{"m":[1e+20,1e+20,1.1764706e+19,200.94249,0.0,1e+20],"n":17}}}
@@ -1147,7 +1147,7 @@
 {"case":"gen1014","input_hash":"e8cc7292ba8466f0","values":{"rec":{"m":[8.5040376,8.5040376,2.6954468,204.29504,0.0,1.5496272],"n":17}}}
 {"case":"gen1015","input_hash":"6b74345bfa92e90e","values":{"rec":{"m":["-inf","inf","NaN","inf",-1.7976931e+308,1.7976931e+308],"n":87}}}
 {"case":"gen1016","input_hash":"0c90c20309c1dcec","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14033.0],"n":123}}}
-{"case":"gen1017","input_hash":"d9a68c7ee4d8ba52","values":{"rec":{"m":["-inf","inf","NaN","inf",-1.7976931e+308,1.7976931e+308],"n":87}}}
+{"case":"gen1017","input_hash":"b75f879de3ba1ed4","values":{"rec":{"m":["-inf","inf","NaN","inf",-1.7976931e+308,1.7976931e+308],"n":87}}}
 {"case":"gen1018","input_hash":"02e39477561d095a","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14033.0],"n":123}}}
 {"case":"gen1019","input_hash":"62378afc357f7287","values":{"rec":{"m":[1e+20,1e+20,1.1764706e+19,159.91907,0.0,1e+20],"n":17}}}
 {"case":"gen1020","input_hash":"0b59a963d7651988","values":{"rec":{"m":[13.984963,13.984963,3.5834341,199.94948,0.0,4.2514523],"n":17}}}
@@ -1205,7 +1205,7 @@
 {"case":"gen1072","input_hash":"cf3d7e45c717254f","values":{"rec":{"m":[14.470052,14.470052,4.0893405,185.92825,0.0,3.1936955],"n":17}}}
 {"case":"gen1073","input_hash":"a194cb220a01662a","values":{"rec":{"m":[1e+20,1e+20,1.1764706e+19,257.02387,0.0,1e+20],"n":17}}}
 {"case":"gen1074","input_hash":"2129b7ac16455ea6","values":{"rec":{"m":[5.9303442,5.9303442,1.9435358,200.20845,0.0,1.0],"n":17}}}
-{"case":"gen1075","input_hash":"f9acc93befc76f09","values":{"rec":{"m":["-inf","inf","NaN","inf",-1.7976931e+308,1.7976931e+308],"n":87}}}
+{"case":"gen1075","input_hash":"4e10ffb28a89e73c","values":{"rec":{"m":["-inf","inf","NaN","inf",-1.7976931e+308,1.7976931e+308],"n":87}}}
 {"case":"gen1076","input_hash":"ffd9ffc4f9d1085c","values":{"rec":{"m":[1e+20,1e+20,1.1764706e+19,160.33292,0.0,1e+20],"n":17}}}
 {"case":"gen1077","input_hash":"7b744d809293773f","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14033.0],"n":123}}}
 {"case":"gen1078","input_hash":"b236acb6ec95a214","values":{"rec":{"m":[1e+20,1e+20,1.1764706e+19,198.06794,0.0,1e+20],"n":17}}}
@@ -1333,7 +1333,7 @@
 {"case":"gen1200","input_hash":"27a978d2b7849ada","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14033.0],"n":123}}}
 {"case":"gen1201","input_hash":"db1fe0f70a2bc2ad","values":{"rec":{"m":[12.947426,12.947426,3.5822441,207.74623,0.0,2.9282971],"n":17}}}
 {"case":"gen1202","input_hash":"25647b744e38c6fd","values":{"rec":{"m":["-inf","inf","NaN","inf",-1.7976931e+308,1.7976931e+308],"n":87}}}
-{"case":"gen1203","input_hash":"6e6f7f5d1addb71e","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14033.0],"n":123}}}
+{"case":"gen1203","input_hash":"8243dacd16be44e0","values":{"rec":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14033.0],"n":229}}}
 {"case":"gen1204","input_hash":"ec40834b6e677a5c","values":{"rec":{"m":[1e+20,1e+20,1.1764706e+19,166.05043,0.0,1e+20],"n":17}}}
 {"case":"gen1205","input_hash":"05d16878bd00dad5","values":{"rec":{"m":[1e+20,1e+20,1.1764706e+19,265.47675,0.0,1e+20],"n":17}}}
 {"case":"gen1206","input_hash":"f8c47072bb7639d5","values":{"rec":[0.0,0.0]}}

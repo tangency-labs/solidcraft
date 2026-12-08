@@ -155,7 +155,7 @@
 {"case":"gen0041","input_hash":"8603a56704029e88","ints":{"status_and_more":[1000,0]},"values":{"geometry":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14010.0],"n":79}}}
 {"case":"gen0042","input_hash":"32a5154f4a46d2c1","ints":{"status_and_more":[1000,0]},"values":{"geometry":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14010.0],"n":79}}}
 {"case":"gen0043","input_hash":"9315a9ed4c7ef2fd","ints":{"status_and_more":[1000,0]},"values":{"geometry":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,3245628.6],"n":79}}}
-{"case":"gen0044","input_hash":"319ab41c3cde4ef6","ints":{"status_and_more":[1000,0]},"values":{"geometry":{"m":[213780.97,214140.97,91867.765,14943.891,-90.0,14021.0],"n":760}}}
+{"case":"gen0044","input_hash":"319ab41c3cde4ef6","ints":{"status_and_more":[1000,0]},"values":{"geometry":{"m":[213780.97,214140.97,91867.765,14947.464,-90.0,14021.0],"n":760}}}
 {"case":"gen0045","input_hash":"542a074a4065b415","ints":{"status_and_more":[1000,0]},"values":{"geometry":{"m":[18746814.0,27926395.0,7902231.9,1652.22,-950576.71,1798808.7],"n":82}}}
 {"case":"gen0046","input_hash":"15e218f4170233d1","ints":{"status_and_more":[1000,0]},"values":{"geometry":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,4000000.0],"n":79}}}
 {"case":"gen0047","input_hash":"0ad256e2c2541ee2","ints":{"status_and_more":[1000,0]},"values":{"geometry":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,4000000.0],"n":42}}}
@@ -717,7 +717,7 @@
 {"case":"gen0603","input_hash":"7fcbf116616ca925","ints":{"status_and_more":[1000,0]},"values":{"geometry":{"m":[13280614.0,22237426.0,5331658.8,1647.6906,-927508.27,1187488.5],"n":82}}}
 {"case":"gen0604","input_hash":"c50f294ae73db390","ints":{"status_and_more":[1000,0]},"values":{"geometry":{"m":["-inf","inf","-inf","inf",-1.7976931e+308,14010.0],"n":79}}}
 {"case":"gen0605","input_hash":"619aba70aca0b580","ints":{"status_and_more":[1000,0]},"values":{"geometry":{"m":[21589995.0,26397756.0,9723236.8,1644.705,-497859.97,2274695.3],"n":82}}}
-{"case":"gen0606","input_hash":"f2acb2b27fe7a0cb","ints":{"status_and_more":[1000,0]},"values":{"geometry":{"m":[316665850.0,344001070.0,150910280.0,8715.6956,-1136150.4,7138643.5],"n":512}}}
+{"case":"gen0606","input_hash":"f2acb2b27fe7a0cb","ints":{"status_and_more":[1000,0]},"values":{"geometry":{"m":[316665850.0,344001070.0,150910280.0,8715.7126,-1136150.4,7138643.5],"n":512}}}
 {"case":"gen0607","input_hash":"9b668183d4f89c46","ints":{"status_and_more":[1000,0]},"values":{"geometry":{"m":[14433.228,14435.228,610.66282,983.53858,-1.0,14022.0],"n":82}}}
 {"case":"gen0608","input_hash":"6d7b538b2b1b0d04","ints":{"status_and_more":[1000,0]},"values":{"geometry":[0.0,0.0,0.0,0.0,0.0]}}
 {"case":"gen0609","input_hash":"9a8f938ed096c0df","ints":{"status_and_more":[1000,0]},"values":{"geometry":[0.0,0.0,0.0,0.0,0.0]}}

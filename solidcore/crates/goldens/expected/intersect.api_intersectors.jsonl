@@ -182,7 +182,7 @@
 {"case":"segment-crosses-circle-twice","input_hash":"bfd95997a0f0bd8d","values":{"record":[3.0,0.3,0.5,-2.0,0.0,0.0,0.7,0.0,2.0,0.0,0.0,0.7,1.0,2.0,0.0,0.0],"status":[1000.0]}}
 {"case":"segments-overlap","input_hash":"d1cf2c904571553f","values":{"record":[1.0,0.5,0.0,1.0,0.0,0.0],"status":[1000.0]}}
 {"case":"segments-parallel-no-hit","input_hash":"794dac04fa8a6154","values":{"record":[0.0],"status":[1001.0]}}
-{"case":"ssi-cone-cone-apex-to-apex","input_hash":"a76deb424a805d1e","values":{"record":{"m":[14055.0,14055.0,1182.9583,569.52791,0.0,14033.0],"n":24},"status":[1000.0]}}
+{"case":"ssi-cone-cone-apex-to-apex","input_hash":"a76deb424a805d1e","values":{"record":{"m":[14055.0,14055.0,1182.9583,575.07309,0.0,14033.0],"n":24},"status":[1000.0]}}
 {"case":"ssi-cone-cone-coaxial-crossing","input_hash":"e69c18fc696437a9","values":{"record":{"m":[14054.886,14060.886,1179.0648,327.53021,-1.4999766,14033.0],"n":24},"status":[1000.0]}}
 {"case":"ssi-cone-cone-coaxial-same","input_hash":"744d59895615d68f","values":{"record":{"m":[42148.5,42160.5,15060.229,669.72836,-2.0,14033.0],"n":70},"status":[1000.0]}}
 {"case":"ssi-cone-cylinder-tangent-circle","input_hash":"75bd58c3f8a32166","values":{"record":{"m":[14056.0,14060.0,1183.2083,286.80804,-1.0,14033.0],"n":24},"status":[1000.0]}}
@@ -197,10 +197,10 @@
 {"case":"ssi-cone-plane-parabola-swapped","input_hash":"1f863a9937c17f8f","values":{"record":{"m":[14050.015,14056.784,1177.6007,336.04791,-1.7320508,14033.0],"n":24},"status":[1000.0]}}
 {"case":"ssi-cone-plane-tangent-along-ruling","input_hash":"bee1cca49eb6dbe2","values":{"record":{"m":[14027.0,14027.0,1178.125,241.86962,0.0,14010.0],"n":24},"status":[1000.0]}}
 {"case":"ssi-cone-plane-tangent-along-ruling-swapped","input_hash":"bf2736caeeb264fc","values":{"record":{"m":[14027.0,14027.0,1178.125,241.86962,0.0,14010.0],"n":24},"status":[1000.0]}}
-{"case":"ssi-cone-plane-through-apex-along-axis","input_hash":"017bd90362b9dca3","values":{"record":{"m":[28044.0,28054.0,8064.8511,449.08187,-2.0,14010.0],"n":47},"status":[1000.0]}}
-{"case":"ssi-cone-plane-through-apex-along-axis-swapped","input_hash":"3d2baae25c2c1c4f","values":{"record":{"m":[28044.0,28054.0,8064.8511,449.08187,-2.0,14010.0],"n":47},"status":[1000.0]}}
-{"case":"ssi-cone-plane-through-apex-oblique","input_hash":"54e58882564d83f4","values":{"record":{"m":[14055.0,14055.0,1182.9583,182.83597,-6.6613381e-16,14033.0],"n":24},"status":[1000.0]}}
-{"case":"ssi-cone-plane-through-apex-oblique-swapped","input_hash":"66cd27ad4e6eef3e","values":{"record":{"m":[14055.0,14055.0,1182.9583,182.83597,-6.6613381e-16,14033.0],"n":24},"status":[1000.0]}}
+{"case":"ssi-cone-plane-through-apex-along-axis","input_hash":"017bd90362b9dca3","values":{"record":{"m":[28044.0,28054.0,8064.8511,463.63796,-2.0,14010.0],"n":47},"status":[1000.0]}}
+{"case":"ssi-cone-plane-through-apex-along-axis-swapped","input_hash":"3d2baae25c2c1c4f","values":{"record":{"m":[28044.0,28054.0,8064.8511,463.63796,-2.0,14010.0],"n":47},"status":[1000.0]}}
+{"case":"ssi-cone-plane-through-apex-oblique","input_hash":"54e58882564d83f4","values":{"record":{"m":[14055.0,14055.0,1182.9583,171.74561,0.0,14033.0],"n":24},"status":[1000.0]}}
+{"case":"ssi-cone-plane-through-apex-oblique-swapped","input_hash":"66cd27ad4e6eef3e","values":{"record":{"m":[14055.0,14055.0,1182.9583,171.74561,0.0,14033.0],"n":24},"status":[1000.0]}}
 {"case":"ssi-cone-plane-through-apex-perpendicular","input_hash":"11b7ab033b42f163","values":{"record":{"m":[14055.0,14055.0,1182.9583,171.74561,0.0,14033.0],"n":24},"status":[1000.0]}}
 {"case":"ssi-cone-plane-through-apex-perpendicular-swapped","input_hash":"0cf7a29892abdbff","values":{"record":{"m":[14055.0,14055.0,1182.9583,171.74561,0.0,14033.0],"n":24},"status":[1000.0]}}
 {"case":"ssi-cone-plane-tiny-scale","input_hash":"8662978b10024edb","values":{"record":{"m":[14024.01,14024.018,1168.7156,344.83633,-0.0018461538,14022.0],"n":24},"status":[1000.0]}}
