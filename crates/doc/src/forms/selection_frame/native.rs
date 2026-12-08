@@ -1,7 +1,7 @@
 //! Directed stations on the accepted native Form Surface routes and cells.
 use super::*;
 use crate::kernel::{Body, DisplayGuidePoint, RecordEvaluator, RecordSurface};
-use solidcraft_kernel::api::eval::{RecordEval as _, SurfaceEval as _, SurfaceForm};
+use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _, SurfaceEval as _, SurfaceForm};
 use solidcraft_kernel::api::record::brep::{Brep, Curve, Curve2, Edge, Loop, OrientedEdge, Shell, Surface};
 use solidcraft_kernel::curves::pcurve_eval;
 

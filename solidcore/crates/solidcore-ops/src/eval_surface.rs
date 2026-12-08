@@ -27,18 +27,60 @@ pub struct FormFrame {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Form<'a> {
     /// `origin + u·du + v·dv`.
-    Plane { origin: Vec3, du: Vec3, dv: Vec3 },
+    Plane {
+        /// The point at (0, 0).
+        origin: Vec3,
+        /// The step per unit u.
+        du: Vec3,
+        /// The step per unit v.
+        dv: Vec3,
+    },
     /// Angle u about the frame's z axis, height v along it.
-    Cylinder { frame: FormFrame, radius: f64 },
+    Cylinder {
+        /// The frame.
+        frame: FormFrame,
+        /// The radius.
+        radius: f64,
+    },
     /// As a cylinder, with the radius `radius_at_origin + slope·v`.
-    Cone { frame: FormFrame, radius_at_origin: f64, slope: f64 },
+    Cone {
+        /// The frame.
+        frame: FormFrame,
+        /// The radius at v = 0.
+        radius_at_origin: f64,
+        /// The radius's change per unit height.
+        slope: f64,
+    },
     /// Longitude u about the frame's z axis, latitude v.
-    Sphere { frame: FormFrame, radius: f64 },
+    Sphere {
+        /// The frame.
+        frame: FormFrame,
+        /// The radius.
+        radius: f64,
+    },
     /// Angle u about the frame's z axis, tube angle v from `tube` at v = 0.
-    Torus { frame: FormFrame, major: f64, minor: f64, tube: f64 },
+    Torus {
+        /// The frame.
+        frame: FormFrame,
+        /// The ring's radius.
+        major: f64,
+        /// The tube's radius.
+        minor: f64,
+        /// The tube angle at v = 0.
+        tube: f64,
+    },
     /// A rational tensor B-spline: control `(i, j)` is `ctrl[j·count[0] + i]`, homogeneous
     /// `[x·w, y·w, z·w, w]`.
-    Nurbs { degree: [usize; 2], knots: [&'a [f64]; 2], count: [usize; 2], ctrl: &'a [[f64; 4]] },
+    Nurbs {
+        /// The degree in u and v.
+        degree: [usize; 2],
+        /// The knots in u and v.
+        knots: [&'a [f64]; 2],
+        /// The control count in u and v.
+        count: [usize; 2],
+        /// The homogeneous controls.
+        ctrl: &'a [[f64; 4]],
+    },
     /// A profile turned about an axis.
     Other,
 }
@@ -83,19 +125,42 @@ impl ExactSurface {
             },
             SurfaceEval::Eval(EvalSurface::Nurbs(n), _) => {
                 let [ku, kv] = n.knots();
-                Form::Nurbs { degree: n.degree(), knots: [ku, kv], count: n.count(), ctrl: n.ctrl() }
+                Form::Nurbs {
+                    degree: n.degree(),
+                    knots: [ku, kv],
+                    count: n.count(),
+                    ctrl: n.ctrl(),
+                }
             }
             SurfaceEval::Eval(EvalSurface::Revolved { .. }, _) => Form::Other,
-            SurfaceEval::Cylinder { axes, radius } => Form::Cylinder { frame: frame(axes), radius: *radius },
-            SurfaceEval::Cone { axes, radius_at_origin, slope } => Form::Cone {
+            SurfaceEval::Cylinder { axes, radius } => Form::Cylinder {
+                frame: frame(axes),
+                radius: *radius,
+            },
+            SurfaceEval::Cone {
+                axes,
+                radius_at_origin,
+                slope,
+            } => Form::Cone {
                 frame: frame(axes),
                 radius_at_origin: *radius_at_origin,
                 slope: *slope,
             },
-            SurfaceEval::Sphere { axes, radius } => Form::Sphere { frame: frame(axes), radius: *radius },
-            SurfaceEval::Torus { axes, major, minor, tube } => {
-                Form::Torus { frame: frame(axes), major: *major, minor: *minor, tube: *tube }
-            }
+            SurfaceEval::Sphere { axes, radius } => Form::Sphere {
+                frame: frame(axes),
+                radius: *radius,
+            },
+            SurfaceEval::Torus {
+                axes,
+                major,
+                minor,
+                tube,
+            } => Form::Torus {
+                frame: frame(axes),
+                major: *major,
+                minor: *minor,
+                tube: *tube,
+            },
         }
     }
 
