@@ -1,7 +1,7 @@
 //! Thin file/provenance controls. Native codecs run once on a scratch-session worker;
 //! only a complete, still-current command transaction reaches the displayed design.
-use solidcraft_math::det::DetMath;
 use super::*;
+use solidcraft_math::det::DetMath;
 
 #[derive(Clone, Debug)]
 pub(super) struct View {

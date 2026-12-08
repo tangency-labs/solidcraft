@@ -1,8 +1,8 @@
-use solidcraft_math::det::DetMath;
 use cad_values::Vec2;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 use solidcraft_sketch::{ConstraintKind, CurveKind, LinkSource, Shape};
 
 use crate::Session;
@@ -1230,7 +1230,9 @@ fn arc_extend_grows_a_free_end_in_place_to_the_first_geometry() {
     assert_eq!((sk.curves.len(), sk.points.len()), (before.curves.len(), before.points.len()), "the arc itself reaches the stop");
     let (start, sweep) = round(&sk, ci);
     assert!(start.abs() < 1e-6 && (sweep - 200.0).abs() < 1e-6, "{start}, {sweep}");
-    assert!(sk.shape(ci).is_some_and(|sh| sh.dist(Vec2::new(10.0 * 200.0_f64.to_radians().det_cos(), 10.0 * 200.0_f64.to_radians().det_sin())) < 1e-6));
+    assert!(
+        sk.shape(ci).is_some_and(|sh| sh.dist(Vec2::new(10.0 * 200.0_f64.to_radians().det_cos(), 10.0 * 200.0_f64.to_radians().det_sin())) < 1e-6)
+    );
     // The other way round: clockwise from the arc's start to the 300° cutter, again in place.
     cut(&mut s, 300.0);
     let before = sketch(&s);

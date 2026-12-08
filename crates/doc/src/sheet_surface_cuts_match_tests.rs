@@ -648,8 +648,9 @@ fn scenarios() -> Vec<Scenario> {
         only_the_match: Some(64 * 11),
     });
     // An outline of 2048 lines read again, starting elsewhere.
-    let pts: Vec<Vec2> =
-        (0..2048).map(|i| Vec2::new(300.0, 200.0) + Vec2::new((TAU * i as f64 / 2048.0).det_cos(), (TAU * i as f64 / 2048.0).det_sin()) * 150.0).collect();
+    let pts: Vec<Vec2> = (0..2048)
+        .map(|i| Vec2::new(300.0, 200.0) + Vec2::new((TAU * i as f64 / 2048.0).det_cos(), (TAU * i as f64 / 2048.0).det_sin()) * 150.0)
+        .collect();
     let long = Loop2::polygon(&pts);
     let mut turned = long.segs.clone();
     turned.rotate_left(700);

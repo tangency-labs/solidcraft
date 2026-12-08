@@ -1,5 +1,5 @@
-use solidcraft_math::det::DetMath;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 

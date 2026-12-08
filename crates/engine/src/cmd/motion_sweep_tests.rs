@@ -4,11 +4,11 @@
 //! `joint.find_limits` against the same stops met both ways, a slider, the four-bar's toggles
 //! and the Hinge Assembly sample.
 
-use solidcraft_math::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 
 use super::{four_bar, meet, occ, part, pin, run};
 use crate::Session;
@@ -582,7 +582,8 @@ fn find_limits_sees_arms_meet_behind_pins_already_in_each_other() {
     run(&mut s, "joint.create", json!({"type": "revolute", "a": at("Post"), "b": at("Arm"), "flip": true, "name": "Swing"}));
     let corners = [(40.0f64, 10.0f64), (50.0, 10.0), (40.0, 20.0), (50.0, 20.0)];
     let max = corners.iter().map(|(x, y)| y.det_atan2(*x) - (2.0 / x.det_hypot(*y)).det_asin()).fold(f64::INFINITY, f64::min).to_degrees();
-    let min = corners.iter().map(|(x, y)| y.det_atan2(*x) + (2.0 / x.det_hypot(*y)).det_asin()).fold(f64::NEG_INFINITY, f64::max).to_degrees() - 360.0;
+    let min =
+        corners.iter().map(|(x, y)| y.det_atan2(*x) + (2.0 / x.det_hypot(*y)).det_asin()).fold(f64::NEG_INFINITY, f64::max).to_degrees() - 360.0;
     let r = run(&mut s, "joint.find_limits", json!({"joint": "Swing", "refine": 0.001}));
     let (lo, hi, lo_by, hi_by) = limits(&r);
     // The joint's value may grow either way round Z.

@@ -2,11 +2,11 @@
 //! across the whole view, a boundary along its whole line, never trimmed, filleted or in a
 //! profile.
 
-use solidcraft_math::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::Vec2;
+use solidcraft_math::det::DetMath;
 use solidcraft_sketch::{ConstraintKind, CurveKind, Sketch};
 
 use crate::Session;

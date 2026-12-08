@@ -28,10 +28,10 @@
 //! place-first flow), and the window opens on the placed text: a window following the pointer
 //! could never be reached.
 
-use solidcraft_math::det::DetMath;
 use super::*;
 use crate::prefs::{DIMENSION_STEP_DEG, DIMENSION_STEP_MM, DimensionInput};
 use solidcraft_engine::doc::expr::{Kind, unit_info};
+use solidcraft_math::det::DetMath;
 
 /// The window's area.
 const AREA: &str = "sc_dim_window";

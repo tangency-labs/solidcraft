@@ -9,10 +9,10 @@
 //! along its end tangent, [`DraftCorner::Round`] closes it with an arc about the corner. Where the
 //! corner turns into the offset the offset curves overlap and every rule trims them where they
 //! cross.
-use solidcraft_math::det::DetMath;
 use serde::{Deserialize, Serialize};
 use solidcore_record::{Region2, Seg2, Vec2};
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 
 use crate::Result;
 

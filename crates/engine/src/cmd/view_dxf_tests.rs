@@ -1,8 +1,8 @@
-use solidcraft_math::det::DetMath;
 use super::*;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::{Vec2, Vec3};
+use solidcraft_math::det::DetMath;
 use solidcraft_viewport::StandardView;
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {

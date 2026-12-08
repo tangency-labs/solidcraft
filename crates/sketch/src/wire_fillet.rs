@@ -219,9 +219,9 @@ impl Sketch {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
     use cad_values::Vec3;
+    use solidcraft_math::det::DetMath;
 
     fn v(x: f64, y: f64, z: f64) -> Vec3 {
         Vec3::new(x, y, z)

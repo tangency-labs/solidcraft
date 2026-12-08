@@ -1,7 +1,7 @@
-use solidcraft_math::det::DetMath;
-use solidcraft_math::det;
 use crate::*;
 use cad_values::{MAX_BEZIER_CTRL, Plane, Seg2, Vec2, Vec3};
+use solidcraft_math::det;
+use solidcraft_math::det::DetMath;
 
 fn cube_mesh(s: f64) -> Mesh {
     let p = |x: f64, y: f64, z: f64| Vec3::new(x * s, y * s, z * s);
@@ -1504,8 +1504,8 @@ mod close_pairs {
 }
 
 mod blend {
-    use solidcraft_math::det::DetMath;
     use super::*;
+    use solidcraft_math::det::DetMath;
 
     /// `j!` for the small orders the Hermite and quotient identities use.
     fn fact(j: usize) -> f64 {

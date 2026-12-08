@@ -1,11 +1,11 @@
 //! Region growing on a fitted surface (js/regionGrow.js): grow, refit, grow again until the region settles.
 
-use solidcraft_math::det::DetMath;
 use super::fit::{Fit, fit_region_as};
 use super::geom::*;
 use super::mesh::Mesh;
 use super::surface::{Kind, Surface};
 use super::watch::Watch;
+use solidcraft_math::det::DetMath;
 use std::collections::{HashSet, VecDeque};
 
 pub type Region = HashSet<usize>;

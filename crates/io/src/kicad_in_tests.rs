@@ -1,5 +1,5 @@
-use solidcraft_math::det::DetMath;
 use super::*;
+use solidcraft_math::det::DetMath;
 
 const BOARD: &str = r#"(kicad_pcb
   (version 20250101)

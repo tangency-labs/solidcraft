@@ -31,13 +31,13 @@
 //! The landing on a wall repeats what the kernel's `emboss_project_face` and its wrap do
 //! (`laid`, `wall_frame`); `emboss_tests.rs` holds it to what the build makes.
 
-use solidcraft_math::det::DetMath;
 use cad_values::{Plane, Region2, Vec2, Vec3};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{FeatureKind, ProfileSel, SolvedSketch};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::kernel::{self, FaceSurface};
+use solidcraft_math::det::DetMath;
 
 use super::{Place, PlaceSource, Spec, Turn, angle_of, dir_at, one, stepped};
 use crate::SolveApp;

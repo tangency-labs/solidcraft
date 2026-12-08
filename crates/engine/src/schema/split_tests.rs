@@ -555,7 +555,8 @@ fn split_body_splits_a_closed_surface_body_into_its_regions() {
 fn split_body_splits_a_surface_body_along_sketch_curves() {
     let pi = std::f64::consts::PI;
     let whole = 2.0 * pi * 50.0 * 100.0;
-    for (cut, past) in [("line", 10000.0 * 0.6f64.det_acos()), ("line extended", 10000.0 * 0.6f64.det_acos()), ("arc", 10000.0 * 0.82f64.det_acos())] {
+    for (cut, past) in [("line", 10000.0 * 0.6f64.det_acos()), ("line extended", 10000.0 * 0.6f64.det_acos()), ("arc", 10000.0 * 0.82f64.det_acos())]
+    {
         let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
         let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
         run("sketch.create", json!({"plane": "XY", "name": "ShellSketch"}));

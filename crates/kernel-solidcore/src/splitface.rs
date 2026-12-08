@@ -17,8 +17,8 @@
 //! point. Every patch's normal points to the tool's positive side: a plane's normal, a face's
 //! outward side, the left of a sketch curve (inside a closed one, counter-clockwise).
 
-use solidcraft_math::det::DetMath;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 use std::f64::consts::TAU;
 
 use solidcore_record::brep::{self, Frame, Surface};
@@ -1264,9 +1264,9 @@ fn split_by_sheet(body: &Body, sheet: &Body, face: usize, faces: &[usize]) -> Re
 }
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::{box_solid, cylinder, measure, split_faces};
+    use solidcraft_math::det::DetMath;
 
     fn rel(a: f64, b: f64) -> f64 {
         (a - b).abs() / b.abs().max(1e-9)

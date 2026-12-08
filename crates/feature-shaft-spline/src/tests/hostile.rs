@@ -837,7 +837,11 @@ fn sweep_seat_and_section(s: &mut Sweep) {
     let plain_face = RoundFace { axis_point: Vec3::ZERO, axis: Vec3::Z, radius: 10.0, start: 0.0, end: 30.0 };
     let tooth = [
         Piece::Arc { centre: [0.0, 0.0], radius: 10.0, start: -0.2, sweep: 0.4, role: Role::Tip },
-        Piece::Line { from: [10.0 * 0.2_f64.det_cos(), 10.0 * 0.2_f64.det_sin()], to: [8.0 * 0.3_f64.det_cos(), 8.0 * 0.3_f64.det_sin()], role: Role::Flank },
+        Piece::Line {
+            from: [10.0 * 0.2_f64.det_cos(), 10.0 * 0.2_f64.det_sin()],
+            to: [8.0 * 0.3_f64.det_cos(), 8.0 * 0.3_f64.det_sin()],
+            role: Role::Flank,
+        },
     ];
     for k in 0..HOSTILE.len() {
         let hostile_frame = plane_of(v(k), v(k + 3), v(k + 5));

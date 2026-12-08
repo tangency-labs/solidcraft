@@ -451,12 +451,12 @@ pub fn fillet_radii(body: &Body, edges: &[(Vec3, f64)]) -> Result<Body> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::blend::Faces;
     use crate::{box_solid, fillet, measure};
     use solidcraft_geom::prelude::*;
     use solidcraft_kernel_services::brep::eval::CurveEval;
+    use solidcraft_math::det::DetMath;
 
     /// The 20 mm box and the three edges at its corner (20, 0, 20): `a` along y, `b` along x,
     /// `c` up.

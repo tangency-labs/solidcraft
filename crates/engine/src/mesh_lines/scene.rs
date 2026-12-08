@@ -820,8 +820,8 @@ pub(crate) fn drawing_from(scene: &Scene, index: &Index, sketch: &[Part], view: 
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
+    use solidcraft_math::det::DetMath;
     use solidcraft_viewport::Camera;
     #[test]
     fn coverage_handles_disjoint_spans_and_early_complete_coverage() {

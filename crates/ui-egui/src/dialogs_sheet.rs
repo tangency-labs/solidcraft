@@ -3,7 +3,6 @@
 //! Sheet Metal Rules (the rule manager) and Create Flat Pattern (a flat view of the part with
 //! its bend lines, the bend table and DXF export).
 
-use solidcraft_math::det::DetMath;
 use crate::dialogs::put;
 use crate::dialogs::tool_body::{ToolBody, render};
 use crate::tool_form::{Accessory, Content, Control, Field, Report};
@@ -17,6 +16,7 @@ use solidcraft_engine::doc::sheet::SheetRule;
 use solidcraft_engine::doc::{CornerJoinKind, FeatureKind, FoldSide, ModelState, ProfileSel, SheetEdgeName};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::io::{DxfExportProfile, DxfLinetype, DxfRole, DxfRoleStyle};
+use solidcraft_math::det::DetMath;
 use solidcraft_panel_layout::form::Quantity;
 
 use crate::SolveApp;

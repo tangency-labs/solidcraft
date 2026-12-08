@@ -596,8 +596,8 @@ fn transform(app: &mut SolveApp, ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
+    use solidcraft_math::det::DetMath;
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -1046,8 +1046,8 @@ mod tests {
 
 #[cfg(test)]
 mod soft_transform_tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
+    use solidcraft_math::det::DetMath;
 
     fn plane() -> SolveApp {
         let mut app = SolveApp::new(Default::default(), Default::default());

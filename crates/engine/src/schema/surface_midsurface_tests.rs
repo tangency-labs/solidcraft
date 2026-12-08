@@ -1,6 +1,6 @@
-use solidcraft_math::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
+use solidcraft_math::det::DetMath;
 
 use super::{MidsurfaceAnalysis, MidsurfaceAnalyzeParams, MidsurfaceParams};
 use crate::Session;

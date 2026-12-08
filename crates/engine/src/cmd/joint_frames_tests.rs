@@ -1,10 +1,10 @@
 //! A joint origin on a face or a hole keeps its turn about z as the geometry tilts.
 
-use solidcraft_math::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 
 use super::tests::{occ, run};
 use crate::Session;

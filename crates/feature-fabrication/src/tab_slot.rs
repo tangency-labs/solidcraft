@@ -22,10 +22,10 @@
 //! | [`apart`]                    | none     |
 //! | [`vary`], [`stretch_seed`]    | none     |
 
-use solidcraft_math::det::DetMath;
 use crate::dogbone;
 use crate::{Refused, Result};
 use solidcraft_kernel::affine::{LoopPlacement, loop_distance, loop_holds, loop_placement};
+use solidcraft_math::det::DetMath;
 use solidcraft_math::prelude::*;
 use solidcraft_math::{Loop2, Region2, Seg2, Vec2, Vec3};
 

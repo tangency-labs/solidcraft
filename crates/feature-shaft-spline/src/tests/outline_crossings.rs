@@ -50,7 +50,8 @@ fn refused_as_crossing(outline: &crate::Result<Outline>) -> bool {
 #[test]
 fn shapes_that_cross_themselves_or_run_the_wrong_way_are_refused() {
     // A pentagram: each point joined to the one two on.
-    let star: Vec<Point> = (0..5).map(|k| [10.0 * (TAU * f64::from(2 * k) / 5.0).det_cos(), 10.0 * (TAU * f64::from(2 * k) / 5.0).det_sin()]).collect();
+    let star: Vec<Point> =
+        (0..5).map(|k| [10.0 * (TAU * f64::from(2 * k) / 5.0).det_cos(), 10.0 * (TAU * f64::from(2 * k) / 5.0).det_sin()]).collect();
     assert!(refused_as_crossing(&polygon(&star)));
     assert!(Body::new(star.clone(), Material::Inside).is_err());
     // A bow tie has no area to run around; a square run clockwise runs the wrong way.

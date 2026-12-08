@@ -1,6 +1,5 @@
 //! The record evaluator's tests (`solidcraft_geom::brep`), with solidcore's checks as the oracle,
 //! and the record motions' ([`crate::placement`]) and face flux's ([`crate::face_flux`]).
-use solidcraft_math::det::DetMath;
 use crate::placement;
 use solidcore_ops::{label, pcurve, record_check as check};
 use solidcore_record::Vec3;
@@ -8,6 +7,7 @@ use solidcore_record::brep::*;
 use solidcraft_geom::brep::{eval, form};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel_api::Projections as _;
+use solidcraft_math::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 fn segment(a: f64, b: f64) -> Curve2 {
@@ -564,8 +564,10 @@ fn a_hole_beside_the_seam_lies_in_its_face_turn() {
     let cylinder = Surface::Cylinder { frame: Frame { origin: [0.; 3], x_axis: [1., 0., 0.], y_axis: [0., 1., 0.] }, radius: r };
     let s = -10f64.to_radians();
     let at = |a: f64, z: f64| [r * a.det_cos(), r * a.det_sin(), z];
-    let ring =
-        |z: f64| Curve::Circle { frame: Frame { origin: [0., 0., z], x_axis: [s.det_cos(), s.det_sin(), 0.], y_axis: [-s.det_sin(), s.det_cos(), 0.] }, radius: r };
+    let ring = |z: f64| Curve::Circle {
+        frame: Frame { origin: [0., 0., z], x_axis: [s.det_cos(), s.det_sin(), 0.], y_axis: [-s.det_sin(), s.det_cos(), 0.] },
+        radius: r,
+    };
     let (bottom, top) = (ring(0.), ring(h));
     let seam = Curve::Line { start: at(s, 0.), end: at(s, h) };
     let (a0, a1) = (15f64.to_radians(), 25f64.to_radians());

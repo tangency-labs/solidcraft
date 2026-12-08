@@ -1,8 +1,8 @@
-use solidcraft_math::det::DetMath;
-use solidcraft_math::det;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det;
+use solidcraft_math::det::DetMath;
 
 use crate::Session;
 
@@ -1256,7 +1256,8 @@ fn a_noisy_mesh_section_keeps_its_outlines_closed() {
 /// A prism of radius 7 and 30 mm tall with `n` sides, as a mesh without normals: its sides, a
 /// quad of two triangles each, and a fan at each end.
 fn prism(n: u32) -> Session {
-    let ring = |z: f64| (0..n).map(move |k| f64::from(k) * std::f64::consts::TAU / f64::from(n)).flat_map(move |a| [7. * a.det_cos(), 7. * a.det_sin(), z]);
+    let ring =
+        |z: f64| (0..n).map(move |k| f64::from(k) * std::f64::consts::TAU / f64::from(n)).flat_map(move |a| [7. * a.det_cos(), 7. * a.det_sin(), z]);
     let positions: Vec<f64> = ring(0.).chain(ring(30.)).chain([0., 0., 0., 0., 0., 30.]).collect();
     let (bottom, top) = (2 * n, 2 * n + 1);
     let mut triangles = Vec::new();
@@ -3807,7 +3808,8 @@ fn against_true_outline(s: &Session, sketch: u64) -> (f64, f64) {
     let off = got.iter().map(|p| truth.iter().map(|seg| to_segment(*p, *seg)).fold(f64::MAX, f64::min)).fold(0.0, f64::max);
     let short = (0..16)
         .map(|k| {
-            let u = cad_values::Vec2::new((f64::from(k) * std::f64::consts::PI / 8.0).det_cos(), (f64::from(k) * std::f64::consts::PI / 8.0).det_sin());
+            let u =
+                cad_values::Vec2::new((f64::from(k) * std::f64::consts::PI / 8.0).det_cos(), (f64::from(k) * std::f64::consts::PI / 8.0).det_sin());
             let reach = |pts: &mut dyn Iterator<Item = cad_values::Vec2>| pts.map(|p| p.dot(u)).fold(f64::MIN, f64::max);
             reach(&mut truth.iter().flat_map(|(a, b)| [*a, *b])) - reach(&mut got.iter().copied())
         })

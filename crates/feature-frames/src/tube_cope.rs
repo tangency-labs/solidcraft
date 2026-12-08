@@ -23,8 +23,8 @@
 //!
 //! Deviations: no upstream counterpart.
 
-use solidcraft_math::det::DetMath;
 use cad_values::Vec3;
+use solidcraft_math::det::DetMath;
 use solidcraft_math::prelude::*;
 
 pub use crate::tube_cope_api::{CopeRefusal as Refusal, TemplateRefusal};
@@ -270,7 +270,12 @@ pub fn template(
         }
         points.push([radius * TAU * i as f64 / n as f64, station]);
     }
-    Ok(Ok(Template { points, seam_direction: t.x * seam.det_cos() + t.y * seam.det_sin(), circumference: TAU * radius, outer_diameter: 2.0 * radius }))
+    Ok(Ok(Template {
+        points,
+        seam_direction: t.x * seam.det_cos() + t.y * seam.det_sin(),
+        circumference: TAU * radius,
+        outer_diameter: 2.0 * radius,
+    }))
 }
 
 /// Whether the two end cuts of one straight tube, reaching `start` and `end` mm in from its two
@@ -283,8 +288,8 @@ pub fn ends_cross(start: f64, end: f64, length: f64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
+    use solidcraft_math::det::DetMath;
 
     const X: Vec3 = Vec3::new(1.0, 0.0, 0.0);
     const Y: Vec3 = Vec3::new(0.0, 1.0, 0.0);

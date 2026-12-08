@@ -2,7 +2,6 @@
 //! the value grows (into the body on an outside edge, into the open corner on an inside one),
 //! and dragging out along it increases the value.
 
-use solidcraft_math::det::DetMath;
 use crate::canvas::{anchor, blend_grow_dir};
 use crate::dialogs::Kind;
 use crate::scenario::Harness;
@@ -10,6 +9,7 @@ use cad_values::Vec3;
 use serde_json::json;
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_math::det::DetMath;
 
 /// A 40 x 30 x 20 block with a 20 x 30 x 10 step on its left half: the edge along y at x 20,
 /// z 20 is inside (concave); the block's right top edge (x 40, z 20) and the step's top right

@@ -26,9 +26,9 @@
 //! Every function checks its input and returns invalid input for a number that is
 //! not finite or out of range; nothing here panics on input.
 
-use solidcraft_math::det::DetMath;
 use crate::{Refused, Result};
 use solidcore_record::brep::Surface;
+use solidcraft_math::det::DetMath;
 use solidcraft_math::prelude::*;
 use solidcraft_math::{UNIT_ZERO_SQ, Vec3};
 

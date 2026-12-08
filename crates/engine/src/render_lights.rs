@@ -1,9 +1,9 @@
 //! Shared light inspection and numerical adapters; no document or view-state mutation.
-use solidcraft_math::det::DetMath;
 use crate::schema::render_lights::{Geometry, Light};
 use solidcraft_doc::render_settings::{RenderJob, RenderSetup};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::Vec3;
+use solidcraft_math::det::DetMath;
 use solidcraft_render::job::LightingPreset;
 use solidcraft_render::job::{
     AreaLight, AreaLights, DirectionalLightOptions, DirectionalLights, PunctualLightOptions, PunctualLights, RectangleLightOptions, SpotConeOptions,

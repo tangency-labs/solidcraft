@@ -2,12 +2,12 @@
 //! record edges. A record's lines and circles are read as they are; a spline is read span by
 //! span (its Bézier pieces): samples propose a circle, and only positive rational Bernstein
 //! bounds accept it.
-use solidcraft_math::det::DetMath;
 use solidcore_record::brep::{Brep, Curve};
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::bspline::{self, HPoint};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel_services::brep::eval::CurveEval;
+use solidcraft_math::det::DetMath;
 
 const MAX_DEGREE: usize = 32;
 /// How far an arc read off a curve may end from the curve's end (mm): half the gap a profile
@@ -582,8 +582,8 @@ fn arc(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
+    use solidcraft_math::det::DetMath;
 
     fn choose(n: usize, k: usize) -> f64 {
         (0..k).fold(1., |v, i| v * (n - i) as f64 / (i + 1) as f64)
@@ -748,7 +748,11 @@ mod tests {
         // A rational quadratic piece of the ellipse (a cos t, b sin t) from t0 to t0 + 2h.
         let piece = |a: f64, b: f64, t0: f64, h: f64| {
             let (w, mid, t1) = (h.det_cos(), t0 + h, t0 + 2. * h);
-            let homogeneous = vec![[a * t0.det_cos(), b * t0.det_sin(), 0., 1.], [a * mid.det_cos(), b * mid.det_sin(), 0., w], [a * t1.det_cos(), b * t1.det_sin(), 0., 1.]];
+            let homogeneous = vec![
+                [a * t0.det_cos(), b * t0.det_sin(), 0., 1.],
+                [a * mid.det_cos(), b * mid.det_sin(), 0., w],
+                [a * t1.det_cos(), b * t1.det_sin(), 0., 1.],
+            ];
             Curve::RationalSpline { knots: bezier_knots(2), homogeneous }
         };
         // 0.036 mm of a circle of radius 15 (its sagitta 1.08e-5), and 0.08 mm of an ellipse of

@@ -1,5 +1,5 @@
-use solidcraft_math::det::DetMath;
 use super::*;
+use solidcraft_math::det::DetMath;
 
 /// A chamfer refused for room is told about its offset, not a fillet's rolling ball (#12128);
 /// a round keeps the ball's words.

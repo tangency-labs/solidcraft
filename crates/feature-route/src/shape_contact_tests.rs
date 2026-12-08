@@ -1,8 +1,8 @@
 //! Parity of the box-pruned `Shape::closest_contact` with the all-pairs scan it replaced, and
 //! counts of the segment distances each one evaluates.
 
-use solidcraft_math::det::DetMath;
 use super::*;
+use solidcraft_math::det::DetMath;
 
 fn v(x: f64, y: f64, z: f64) -> Vec3 {
     Vec3::new(x, y, z)

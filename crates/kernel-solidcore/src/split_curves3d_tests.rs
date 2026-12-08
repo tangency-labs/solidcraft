@@ -1,11 +1,11 @@
 //! Split Face by curves in space (3D sketch curves, #22414): on the scratch sheet (a circular arc
 //! 40 mm wide with an 8 mm rise, radius 29 mm, extruded 30 mm) and on a box's top, each piece's
 //! area against its closed form.
-use solidcraft_math::det::DetMath;
 use crate::*;
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::bspline::HPoint;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 const R: f64 = 29.0;

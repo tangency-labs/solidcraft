@@ -2,11 +2,11 @@
 //! corners of a constrained rectangle, several corners at once, and radii too large for the
 //! corner (a clear error that leaves the sketch as it was).
 
-use solidcraft_math::det::DetMath;
 use cad_values::Vec2;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 use solidcraft_sketch::CurveKind;
 
 use crate::Session;
@@ -1585,8 +1585,9 @@ fn a_fillet_of_a_circle_mostly_inside_another_notches_the_large_one() {
     // The area by Green's theorem round the outline, counter-clockwise: the large circle from its
     // upper tangent point the long way round, the lower round, the small circle's inner piece
     // (clockwise about its centre), the upper round. Angles from the centres found above.
-    let arc =
-        |(cx, cy): (f64, f64), r: f64, a0: f64, a1: f64| 0.5 * (r * r * (a1 - a0) + r * (cx * (a1.det_sin() - a0.det_sin()) - cy * (a1.det_cos() - a0.det_cos())));
+    let arc = |(cx, cy): (f64, f64), r: f64, a0: f64, a1: f64| {
+        0.5 * (r * r * (a1 - a0) + r * (cx * (a1.det_sin() - a0.det_sin()) - cy * (a1.det_cos() - a0.det_cos())))
+    };
     let (t1, t2) = (h.det_atan2(23.7), h.det_atan2(23.7 - 25.0));
     let on1 = (30.0 * t1.det_cos(), 30.0 * t1.det_sin());
     let on2 = (25.0 + 10.0 * t2.det_cos(), 10.0 * t2.det_sin());

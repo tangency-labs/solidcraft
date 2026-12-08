@@ -129,8 +129,8 @@ pub fn joined(runs: &[[[f64; 3]; 2]], tol: f64) -> Vec<Vec<(usize, bool)>> {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
+    use solidcraft_math::det::DetMath;
 
     #[test]
     fn runs_meeting_end_to_end_join_in_order_whichever_way_each_points() {

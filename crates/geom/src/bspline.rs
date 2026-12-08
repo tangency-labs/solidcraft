@@ -833,9 +833,9 @@ fn restrict_row(p: usize, knots: &[f64], ctrl: &[HPoint], range: [f64; 2]) -> Sp
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::prelude::*;
+    use solidcraft_math::det::DetMath;
 
     /// A small deterministic generator for test data.
     pub(crate) struct Lcg(pub(crate) u64);
@@ -1449,8 +1449,8 @@ impl ArcLength {
 
 #[cfg(test)]
 mod curve_n_tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
+    use solidcraft_math::det::DetMath;
 
     #[test]
     fn interpolates_its_points_and_their_slope() {

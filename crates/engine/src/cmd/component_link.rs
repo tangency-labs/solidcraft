@@ -12,8 +12,8 @@
 //! one (a linked subassembly), and each occurrence of it is rigid or flexible
 //! (`component_link_tree`).
 
-use solidcraft_math::det::DetMath;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;

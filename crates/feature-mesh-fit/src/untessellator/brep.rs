@@ -5,13 +5,13 @@
 //! wrong) stay one planar face each, and so does a face whose corners or edges its neighbours' surfaces do not meet
 //! near the mesh: the shell is closed whenever the mesh is. Math only: untessellator-export writes it as STEP.
 
-use solidcraft_math::det::DetMath;
 use super::deviation::Verdict;
 use super::geom::*;
 use super::mesh::Mesh;
 use super::paint::Painted;
 use super::surface::Surface;
 use super::watch::{Error, Stage, Watch};
+use solidcraft_math::det::DetMath;
 use std::collections::HashMap;
 
 /// The solid: its bodies' faces, their edges and those edges' end vertices, every curve and surface with its

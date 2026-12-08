@@ -1,5 +1,5 @@
-use solidcraft_math::det::DetMath;
 use solidcraft_geom::{MeshGeom, Vec3Geom};
+use solidcraft_math::det::DetMath;
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use std::sync::Arc;

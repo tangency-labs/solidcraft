@@ -10,8 +10,8 @@
 //! difference. The edges keep their ends (edges stay joined, vertices stay where they are).
 //! Display only: picking, measuring, exports and the B-rep use the reference mesh.
 
-use solidcraft_math::det::DetMath;
 use cad_values::Vec3;
+use solidcraft_math::det::DetMath;
 
 /// The most a simplified edge may move on the screen (physical pixels). The edges are drawn about
 /// 1.3 px wide, anti-aliased.

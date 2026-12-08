@@ -14,8 +14,8 @@
 //! Parameter names follow `gear.insert` (#13431) where they mean the same: `teeth`,
 //! `bore_diameter`, `bore_offset`, `name`.
 
-use solidcraft_math::det::DetMath;
 use serde_json::{Value, json};
+use solidcraft_math::det::DetMath;
 
 use super::CommandSpec;
 use crate::params::{bad, bool_, num, str_};

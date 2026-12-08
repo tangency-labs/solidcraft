@@ -12,7 +12,6 @@
 //! pointer on those polylines on screen and writes the dialog's `connectors` and `leave`, which go
 //! to the command as they are.
 
-use solidcraft_math::det::DetMath;
 use crate::SolveApp;
 use crate::dialogs::tool_body::ToolBody;
 use crate::dialogs::{Dialog, Kind};
@@ -26,6 +25,7 @@ use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{LoftConnector, LoftConnectorPoint, LoftEndLeave, LoftHandleAt, LoftHandleSection, LoftHandles};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_kernel::api::Vec3;
+use solidcraft_math::det::DetMath;
 use solidcraft_theme::Tokens;
 use std::sync::Arc;
 

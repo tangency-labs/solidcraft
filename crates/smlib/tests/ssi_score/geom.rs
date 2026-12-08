@@ -3,8 +3,8 @@
 //! `bspline_basis`, `Nurbs.eval`). Arithmetic follows numpy's order of operations so the
 //! numbers match the Python scorer to the last few bits.
 
-use solidcraft_math::det::DetMath;
 use serde_json::Value;
+use solidcraft_math::det::DetMath;
 
 pub type V3 = [f64; 3];
 

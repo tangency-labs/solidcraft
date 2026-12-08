@@ -3,12 +3,12 @@
 //! directly on the body's schema 4 record (the band's walls continue the walls below, which a
 //! boolean union can't join: their faces would coincide).
 
-use solidcraft_math::det::DetMath;
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec3};
 use solidcore_record::brep::{Brep, Curve, Frame, Surface};
 use solidcraft_geom::Ring;
 use solidcraft_kernel::affine::loop_crosses_itself;
 pub use solidcraft_kernel::lip_refusal::LipRefusal;
+use solidcraft_math::det::DetMath;
 use solidcraft_math::prelude::*;
 
 use solidcraft_kernel::affine::{LoopPlacement, loop_placement};

@@ -691,8 +691,8 @@ fn refused(e: Refused) -> String {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
+    use solidcraft_math::det::DetMath;
 
     /// A view's lines refused say what happened and what to do on a drawing, never in a DXF's terms.
     #[test]

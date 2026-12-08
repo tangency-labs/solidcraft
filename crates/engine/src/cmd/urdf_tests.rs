@@ -1,8 +1,8 @@
 //! URDF export (#719, docs/urdf.md): files, names, limits, mass and forward kinematics against
 //! the joint solver.
 
-use solidcraft_math::det::DetMath;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 use std::path::PathBuf;
 
 use serde_json::Value;

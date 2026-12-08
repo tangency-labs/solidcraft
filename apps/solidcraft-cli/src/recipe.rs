@@ -3,8 +3,8 @@
 //! A recipe lists features with sketch entities in sketch-local coordinates; point references
 //! (`l1.end`) share points. Each feature becomes one or more commands.
 
-use solidcraft_math::det::DetMath;
 use serde_json::{Value, json};
+use solidcraft_math::det::DetMath;
 
 fn plane_param(pl: &Value) -> Value {
     let r = pl.get("ref").and_then(Value::as_str).unwrap_or("");

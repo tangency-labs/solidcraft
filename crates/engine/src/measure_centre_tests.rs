@@ -2,8 +2,8 @@
 //! distances with the closest and farthest listed too, diameters and radii, slot sizes. Every
 //! expected value is worked out by hand from the part's dimensions.
 
-use solidcraft_math::det::DetMath;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 use std::f64::consts::{PI, TAU};
 
 use cad_values::Vec3;
@@ -111,9 +111,12 @@ fn curves_drawn_in_a_3d_sketch_measure_like_sketch_curves() {
 #[test]
 fn connected_lines_measure_the_corner_regardless_of_endpoint_or_selection_order() {
     // cos(angle) = -3/5: the corner is 126.869898°, not its 53.130102° supplement.
-    for (end, want) in
-        [([-24.0, 32.0], (-0.6f64).det_acos().to_degrees()), ([24.0, 32.0], 0.6f64.det_acos().to_degrees()), ([0.0, 40.0], 90.0), ([-40.0, 0.0], 180.0)]
-    {
+    for (end, want) in [
+        ([-24.0, 32.0], (-0.6f64).det_acos().to_degrees()),
+        ([24.0, 32.0], 0.6f64.det_acos().to_degrees()),
+        ([0.0, 40.0], 90.0),
+        ([-40.0, 0.0], 180.0),
+    ] {
         for reverse_a in [false, true] {
             for reverse_b in [false, true] {
                 let mut s = Session::default();

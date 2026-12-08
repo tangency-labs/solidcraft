@@ -4,10 +4,10 @@
 //! DOI 10.1016/0097-8493(78)90021-3. The union of excluded intervals is complemented.
 //! Coordinates are finite within ±100000; margins are finite within 0..=5000 paper units.
 
-use solidcraft_math::det::DetMath;
 use crate::{Refused, Result};
 use cad_values::Vec2;
 use cad_values::Vec3;
+use solidcraft_math::det::DetMath;
 use solidcraft_math::prelude::*;
 
 pub(super) const LIMIT: f64 = 100_000.0;

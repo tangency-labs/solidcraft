@@ -1496,8 +1496,8 @@ fn fallback(ui: &egui::Ui, proj: &Proj, mesh: &Mesh, color: egui::Color32) {
 }
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
+    use solidcraft_math::det::DetMath;
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn create_capped_form(app: &mut SolveApp) -> usize {

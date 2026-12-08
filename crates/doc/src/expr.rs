@@ -1723,8 +1723,8 @@ pub fn param_edges(params: &[ParamDef]) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
+    use solidcraft_math::det::DetMath;
 
     fn ev(s: &str, k: Kind) -> Result<f64, DocError> {
         let look = |n: &str| match n {

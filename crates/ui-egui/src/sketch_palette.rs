@@ -986,8 +986,8 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
+    use solidcraft_math::det::DetMath;
 
     #[test]
     fn sketch_palette_controls_dimension_unit_suffix_without_a_saved_preference() {

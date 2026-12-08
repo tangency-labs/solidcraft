@@ -1,8 +1,8 @@
 //! Gerber outline and image layer reader tests. Every fixture is written by hand here, except the contributor's
 //! own board outline in `tests/fixtures/pcb/`; expected values are worked out by hand.
 
-use solidcraft_math::det::DetMath;
 use super::*;
+use solidcraft_math::det::DetMath;
 
 fn p(x: f64, y: f64) -> Vec2 {
     Vec2::new(x, y)

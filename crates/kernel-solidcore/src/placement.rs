@@ -8,13 +8,13 @@
 //! ([`reflected`]) keeps a record of planes, splines, lines and conics with its parameters too,
 //! each face used from its other side and the edges numbered again; of other geometry it is
 //! the kernel's as well.
-use solidcraft_math::det::DetMath;
 use solidcore_record::brep::blend::{
     BlendDefinition, BlendDefinitionRecord, NurbsCurveRecord, NurbsSurfaceRecord, PlaneSupportRecord, ProceduralBlendRecord, RevolutionRecord,
     SupportRecord,
 };
 use solidcore_record::brep::sweep::{SweepDefinition, SweepMotion};
 use solidcore_record::brep::{Brep, Curve, Frame, Surface};
+use solidcraft_math::det::DetMath;
 
 /// A rotation (rows of an orthonormal matrix with determinant +1) and a translation:
 /// `p ↦ rotation · p + translation`.

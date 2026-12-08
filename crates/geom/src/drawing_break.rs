@@ -14,8 +14,8 @@
 //! indistinguishable definitions are refused. Centre view-plane coordinates
 //! near the geometry: the input caps are not a numerical-accuracy certificate.
 
-use solidcraft_math::det::DetMath;
 use serde::{Deserialize, Serialize};
+use solidcraft_math::det::DetMath;
 
 use crate::EPS;
 use crate::drawing_view::Scale;

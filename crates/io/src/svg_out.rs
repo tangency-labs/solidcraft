@@ -342,8 +342,8 @@ pub fn write_svg(shapes: &[SvgShape<'_>], unit: &str, per_mm: f64) -> Result<Str
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
+    use solidcraft_math::det::DetMath;
 
     fn rect(w: f64, h: f64) -> Loop2 {
         let c = [Vec2::new(0.0, 0.0), Vec2::new(w, 0.0), Vec2::new(w, h), Vec2::new(0.0, h)];

@@ -5,8 +5,8 @@
 //! the command refuses; then the warnings `joint.drive` and `motion.study` give for values beyond
 //! limits.
 
-use solidcraft_math::det::DetMath;
 use serde_json::{Value, json};
+use solidcraft_math::det::DetMath;
 
 use crate::Session;
 

@@ -5765,8 +5765,8 @@ mod robot_links_tests;
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
+    use solidcraft_math::det::DetMath;
 
     /// #9449: a 3MF export carries a picture of the part as its package thumbnail.
     #[test]

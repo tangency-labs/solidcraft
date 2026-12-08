@@ -1,7 +1,7 @@
-use solidcraft_math::det::DetMath;
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::tess::EvaluateMesh as _;
+use solidcraft_math::det::DetMath;
 
 use super::*;
 use crate::{BoolOp, boolean, box_solid, cylinder, extrude, fillet, measure, revolve, sphere, step_export, torus};
@@ -7956,7 +7956,9 @@ fn coil_wire_file(pitch: f64, spans: usize, scale: f64, cut: f64) -> String {
         let tp = [-R * a.det_cos() / l, -R * a.det_sin() / l, 0.0];
         let (bc, bd) = (cross3(tp, n), cross3(tangent, np));
         let bp = [0, 1, 2].map(|i| bc[i] + bd[i]);
-        [0, 1, 2].map(|i| -(hp[i] * da + (n[i] * (-phi.det_sin()) + b[i] * phi.det_cos()) * TUBE + (np[i] * phi.det_cos() + bp[i] * phi.det_sin()) * (TUBE * da)))
+        [0, 1, 2].map(|i| {
+            -(hp[i] * da + (n[i] * (-phi.det_sin()) + b[i] * phi.det_cos()) * TUBE + (np[i] * phi.det_cos() + bp[i] * phi.det_sin()) * (TUBE * da))
+        })
     };
     // A piece of the cut over `t` in `[a, b]`: cubic pieces through its points and slopes.
     let hermite = |a: f64, b: f64, pieces: usize| -> (Vec<P3>, Vec<f64>) {
@@ -8921,7 +8923,14 @@ fn cylinder_with_bottom_vertices_shifted(shift: f64) -> String {
     t += &format!("#22=CIRCLE('',#15,{});\n#23=EDGE_CURVE('',#21,#21,#22,.T.);\n", f(r));
     for k in 0..4 {
         let a = shift + f64::from(k) * std::f64::consts::FRAC_PI_2;
-        t += &format!("#{}=CARTESIAN_POINT('',({},{},0.));\n#{}=VERTEX_POINT('',#{});\n", 30 + k, f(r * a.det_cos()), f(r * a.det_sin()), 40 + k, 30 + k);
+        t += &format!(
+            "#{}=CARTESIAN_POINT('',({},{},0.));\n#{}=VERTEX_POINT('',#{});\n",
+            30 + k,
+            f(r * a.det_cos()),
+            f(r * a.det_sin()),
+            40 + k,
+            30 + k
+        );
         t += &format!("#{}=CIRCLE('',#14,{});\n#{}=EDGE_CURVE('',#{},#{},#{},.T.);\n", 50 + k, f(r), 60 + k, 40 + k, 40 + (k + 1) % 4, 50 + k);
     }
     let bottom = |sense: &str| (0..4).map(|k| format!("#{}=ORIENTED_EDGE('',*,*,#{},{});\n", 70 + k, 60 + k, sense)).collect::<String>();

@@ -7,11 +7,11 @@
 //! step's start) and the kinetic energy it lost, which is counted as dissipated. A value that
 //! rests on a limit is met again only after it has left it.
 
-use solidcraft_math::det::DetMath;
 use crate::endstop::{Bound, Impact, ImpactOn, MAX_IMPACTS};
 use crate::model::{Integrator, MAX_MAGNITUDE, MAX_STEPS, Model, Settings};
 use crate::system::{StopPush, System};
 use crate::{DynamicsError, Result, Sample, Stats, Trajectory};
+use solidcraft_math::det::DetMath;
 
 mod events;
 

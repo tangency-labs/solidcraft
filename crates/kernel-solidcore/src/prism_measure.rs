@@ -1,12 +1,12 @@
 //! Independent current-geometry intervals for uniform prisms, read off the body's schema 4
 //! record. These are not mesh measurements or certificates of construction history.
-use solidcraft_math::det::DetMath;
 use crate::prism_curve::{Run, segment};
 use solidcore_record::brep::{Brep, Curve, Loop, Shell, Surface};
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::Ring;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel_services::brep::eval::CurveEval;
+use solidcraft_math::det::DetMath;
 
 fn v3(p: [f64; 3]) -> Vec3 {
     Vec3::new(p[0], p[1], p[2])
@@ -831,8 +831,8 @@ fn separated_material(loops: &[CapLoop], clearance: f64, work: &mut usize) -> Op
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
+    use solidcraft_math::det::DetMath;
 
     fn drilled(radius: f64, shift: f64) -> crate::Body {
         use solidcore_record::{Loop2, Region2};

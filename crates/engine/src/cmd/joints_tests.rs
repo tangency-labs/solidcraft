@@ -1,5 +1,5 @@
-use solidcraft_math::det::DetMath;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 use std::f64::consts::FRAC_PI_2;
 
 use cad_values::Vec3;
@@ -2273,7 +2273,11 @@ fn slotted_arm_drives(yaw_first: bool, gap: f64) {
     }
     // The clamp's pin reaches a point on its circle, the arm following.
     let (th, at) = (20f64.to_radians(), place(&s, "Clamp", pin_at));
-    let r = run(&mut s, "joint.reach", json!({"occurrence": "Clamp", "at": [at.x, at.y, at.z], "point": [26.0 * th.det_cos(), 26.0 * th.det_sin(), 0.0]}));
+    let r = run(
+        &mut s,
+        "joint.reach",
+        json!({"occurrence": "Clamp", "at": [at.x, at.y, at.z], "point": [26.0 * th.det_cos(), 26.0 * th.det_sin(), 0.0]}),
+    );
     assert!(r["reached"] == json!(true) && r["stopped_by_loop"].is_null(), "yaw first {yaw_first}, gap {gap}, reach: {r}");
     check(&s, &format!("yaw first {yaw_first}, gap {gap}, reach"));
     // A limit on the arm stops the yaw where the arm meets it.
@@ -2332,7 +2336,11 @@ fn a_loop_whose_axes_are_a_hair_out_of_parallel_still_moves() {
     }
     // Dragged by its crank pin (the viewport's drag of a part joints hold), the rod follows too.
     let (at, th) = (place(&s, "Crank", Vec3::new(0.0, 20.0, 0.0)), 110f64.to_radians());
-    let r = run(&mut s, "joint.reach", json!({"occurrence": "Crank", "at": [at.x, at.y, at.z], "point": [20.0 * th.det_cos(), 20.0 * th.det_sin(), 0.0]}));
+    let r = run(
+        &mut s,
+        "joint.reach",
+        json!({"occurrence": "Crank", "at": [at.x, at.y, at.z], "point": [20.0 * th.det_cos(), 20.0 * th.det_sin(), 0.0]}),
+    );
     assert!(r["reached"] == json!(true) && r["stopped_by_loop"].is_null(), "{r}");
     let q = rocker_pin(0.0, 20.0, q0);
     assert!(close(place(&s, "Rod", q0 + up), q), "reach: {:?} wants {q:?}", place(&s, "Rod", q0 + up));
@@ -3765,7 +3773,8 @@ mod motion_sweep;
 /// otherwise the crescent the pin shares with the plate, against the textbook lens of two circles. The pin is chamfered, so it is not a plain prism.
 #[test]
 fn interference_of_a_pin_a_hair_off_its_hole() {
-    let crescent = |r: f64, e: f64| std::f64::consts::PI * r * r - (2.0 * r * r * (e / (2.0 * r)).det_acos() - e / 2.0 * (4.0 * r * r - e * e).sqrt());
+    let crescent =
+        |r: f64, e: f64| std::f64::consts::PI * r * r - (2.0 * r * r * (e / (2.0 * r)).det_acos() - e / 2.0 * (4.0 * r * r - e * e).sqrt());
     for offset in [0.0, 1e-6, 5.9e-4, 1e-2] {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 5, "corner": [-10, -10, 0], "body_name": "Plate"}));
@@ -3789,7 +3798,8 @@ fn interference_of_a_pin_a_hair_off_its_hole() {
 /// two walls of one radius that never meet along the axis don't stop the crescent from counting.
 #[test]
 fn interference_of_a_headed_pin_a_hair_off_a_bush_of_its_heads_radius() {
-    let crescent = |r: f64, e: f64| std::f64::consts::PI * r * r - (2.0 * r * r * (e / (2.0 * r)).det_acos() - e / 2.0 * (4.0 * r * r - e * e).sqrt());
+    let crescent =
+        |r: f64, e: f64| std::f64::consts::PI * r * r - (2.0 * r * r * (e / (2.0 * r)).det_acos() - e / 2.0 * (4.0 * r * r - e * e).sqrt());
     let offset = 5.9e-4;
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"radius": 5.25, "height": 10, "base": [0, 0, 0], "operation": "new", "body_name": "Bush"}));
@@ -3808,7 +3818,8 @@ fn interference_of_a_headed_pin_a_hair_off_a_bush_of_its_heads_radius() {
 /// whichever body comes first.
 #[test]
 fn interference_of_a_headed_pin_made_before_its_plate() {
-    let crescent = |r: f64, e: f64| std::f64::consts::PI * r * r - (2.0 * r * r * (e / (2.0 * r)).det_acos() - e / 2.0 * (4.0 * r * r - e * e).sqrt());
+    let crescent =
+        |r: f64, e: f64| std::f64::consts::PI * r * r - (2.0 * r * r * (e / (2.0 * r)).det_acos() - e / 2.0 * (4.0 * r * r - e * e).sqrt());
     let offset = 5.6e-4;
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 12, "base": [offset, 0, -2.35], "operation": "new", "body_name": "Pin"}));

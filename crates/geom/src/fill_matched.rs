@@ -46,13 +46,13 @@
 //! stands along the plane's normal, is refused, never filled with wrong geometry. Input is
 //! hostile: sizes are capped and every evaluation checked; nothing here panics.
 
-use solidcraft_math::det::DetMath;
 use crate::bspline::{SplineError, SplineResult, invalid};
 use crate::fill::{Grid, LoopFill, LoopFrame, MAX_LOOP_POINTS, SMOOTHNESS, check_projectable, loop_frame};
 use crate::fill_general::Station;
 use crate::fill_solve::Band;
 use crate::prelude::*;
 use cad_values::Vec3;
+use solidcraft_math::det::DetMath;
 
 /// Most spans of the height field across the box's longer side.
 pub const MAX_MATCHED_SPANS: usize = 128;

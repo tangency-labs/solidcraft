@@ -5,8 +5,8 @@
 //! and plates, plates read from STEP files whose walls come in pieces, plates with recesses, and
 //! sheet metal parts read back from STEP.
 
-use solidcraft_math::det::DetMath;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, PI, SQRT_2};
 
 use serde_json::Value;

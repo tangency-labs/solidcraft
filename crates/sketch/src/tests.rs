@@ -1,5 +1,5 @@
-use solidcraft_math::det::DetMath;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use cad_values::{Plane, Seg2, Vec2, Vec3};
@@ -4185,7 +4185,8 @@ fn a_free_group_is_left_to_lm_unless_two_of_its_points_are_placed() {
 #[test]
 fn the_seed_reads_no_constraint_a_group_holds() {
     let (mut sk, l, _, o, axis) = profile_group(GroupScale::Fixed);
-    let slope = sk.add_line(v(-50.0, 0.0), v(-50.0 + 30f64.to_radians().det_cos() * 20.0, 30f64.to_radians().det_sin() * 20.0), None, None, None).unwrap();
+    let slope =
+        sk.add_line(v(-50.0, 0.0), v(-50.0 + 30f64.to_radians().det_cos() * 20.0, 30f64.to_radians().det_sin() * 20.0), None, None, None).unwrap();
     sk.curves[slope].fixed = true;
     sk.add_constraint(ConstraintKind::Parallel { a: axis, b: slope }, None).unwrap();
     sk.add_constraint(ConstraintKind::Coincident { p: o, q: 0 }, None).unwrap();
@@ -4228,7 +4229,8 @@ fn ungrouping_a_turned_group_drops_the_relations_that_no_longer_hold() {
     let mut ids = group_ids(&sk, &l);
     ids.push(sk.curves[c].id.clone());
     let made = sk.make_group(&ids, GroupScale::Fixed, None, None).unwrap();
-    let slope = sk.add_line(v(-50.0, 0.0), v(-50.0 + 30f64.to_radians().det_cos() * 20.0, 30f64.to_radians().det_sin() * 20.0), None, None, None).unwrap();
+    let slope =
+        sk.add_line(v(-50.0, 0.0), v(-50.0 + 30f64.to_radians().det_cos() * 20.0, 30f64.to_radians().det_sin() * 20.0), None, None, None).unwrap();
     sk.curves[slope].fixed = true;
     sk.add_constraint(ConstraintKind::Parallel { a: l[0], b: slope }, None).unwrap();
     assert!(solve(&mut sk).ok());

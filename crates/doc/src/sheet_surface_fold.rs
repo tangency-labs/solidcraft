@@ -8,8 +8,8 @@
 //! Bézier pieces of degree 7 elsewhere, such as a slanted edge across a bend, which folds to a
 //! helix.
 
-use solidcraft_math::det::DetMath;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 use std::sync::Arc;
 
 use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};

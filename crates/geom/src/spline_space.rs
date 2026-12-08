@@ -211,9 +211,9 @@ pub fn embed<T: Linear>(from: &Space, ctrl: &[T], to: &Space) -> SplineResult<Ve
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::prelude::*;
+    use solidcraft_math::det::DetMath;
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-10

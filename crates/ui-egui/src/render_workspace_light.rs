@@ -1,5 +1,4 @@
 //! Selected-light editor and transient visibility. Saved settings are edited only by commands.
-use solidcraft_math::det::DetMath;
 use super::{ImageMethod, RenderSelection, cpu, setups, studio};
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::{SolveApp, ui_kit};
@@ -8,6 +7,7 @@ use solidcraft_engine::doc::render_settings::{CpuJob, GpuJob, RenderJob, RenderS
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::render::job::{AreaLights, StudioLighting};
 use solidcraft_engine::schema::render_lights::{Geometry, Light, LightIdRemap, Visibility};
+use solidcraft_math::det::DetMath;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct View {
@@ -541,7 +541,13 @@ pub(super) fn preview(app: &SolveApp) -> Result<Vec<[f32; 16]>, String> {
             }
             Geometry::Spot {
                 emitted_axis, inner_half_angle_radians, outer_half_angle_radians, reference_distance_mm, minimum_distance_mm, ..
-            } => (emitted_axis, inner_half_angle_radians.det_cos(), outer_half_angle_radians.det_cos(), reference_distance_mm.det_powi(2), minimum_distance_mm),
+            } => (
+                emitted_axis,
+                inner_half_angle_radians.det_cos(),
+                outer_half_angle_radians.det_cos(),
+                reference_distance_mm.det_powi(2),
+                minimum_distance_mm,
+            ),
             Geometry::Area { edge_u_mm: [ux, uy, uz], edge_v_mm: [vx, vy, vz], .. } => {
                 let normal = cad_values::Vec3::new(ux, uy, uz).cross(cad_values::Vec3::new(vx, vy, vz));
                 let area = normal.len();

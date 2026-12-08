@@ -1,10 +1,10 @@
 //! More sketch constraints (curvature, polygon), constraint glyph anchors and snapping
 //! inference for interactive tools.
 
-use solidcraft_math::det::DetMath;
 use cad_values::Vec2;
 use serde_json::Value;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 use solidcraft_sketch::{ConstraintKind, CurveKind, Sketch};
 
 use super::sketch::{add_c, dof_now, edit, keep_redundant, listed, redundancy, residual_of};

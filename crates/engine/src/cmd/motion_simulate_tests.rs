@@ -722,7 +722,10 @@ fn a_spring_to_the_ground_oscillates_a_free_block_at_its_natural_period() {
     let omega = (10.0 / m).sqrt();
     // A spring does no work on the run: its stored energy is reported (10 mm at 10 N/m: 0.5 mJ), its input is not.
     let e0 = &r["samples"][0]["energy"];
-    assert!((num(&e0["spring"]) - 0.5 * 10.0 * 0.01_f64.det_powi(2)).abs() < 1e-9 && num(&e0["dissipated"]) == 0.0 && e0.get("input").is_none(), "{e0}");
+    assert!(
+        (num(&e0["spring"]) - 0.5 * 10.0 * 0.01_f64.det_powi(2)).abs() < 1e-9 && num(&e0["dissipated"]) == 0.0 && e0.get("input").is_none(),
+        "{e0}"
+    );
     for smp in r["samples"].as_array().unwrap() {
         let t = num(&smp["time"]);
         let pose = &smp["groups"][0];

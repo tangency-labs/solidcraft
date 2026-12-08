@@ -2581,10 +2581,10 @@ mod test_unmeshable {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
     use cad_values::Vec3;
     use solidcraft_doc::{FeatureKind, Model, Operation, point_expr};
+    use solidcraft_math::det::DetMath;
 
     #[test]
     fn blend_editable_cages_preserve_units_faces_creases_and_multiple_objects() {

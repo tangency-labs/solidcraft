@@ -6,9 +6,9 @@
 //! Not upstream (SolidCraft's sheet development, moved into the kernel, docs/layers.md §1).
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
-use solidcraft_math::det::DetMath;
 use crate::data::{Bend, Datum, Lap};
 use cad_values::Vec3;
+use solidcraft_math::det::DetMath;
 
 use solidcraft_math::prelude::*;
 

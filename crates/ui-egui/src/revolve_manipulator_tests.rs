@@ -1,8 +1,8 @@
-use solidcraft_math::det::DetMath;
 use crate::scenario::Harness;
 use serde_json::{Value, json};
 use solidcraft_engine::doc::{FeatureKind, kernel};
 use solidcraft_engine::geom::MeshGeom;
+use solidcraft_math::det::DetMath;
 
 fn fixture(mut h: Harness, extra: Value) -> Harness {
     h.app.run("sketch.create", json!({"plane":"XY","name":"Profile"})).unwrap();

@@ -700,10 +700,10 @@ fn failed(what: &str, e: impl crate::Cause) -> KernelError {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::{measure, patch_region};
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+    use solidcraft_math::det::DetMath;
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
     fn rel(a: f64, b: f64) -> f64 {

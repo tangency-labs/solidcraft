@@ -21,8 +21,8 @@
 //! Not upstream (SolidCraft's sheet-metal bead, moved into the kernel, docs/layers.md §1).
 //!
 //! Deviations: none (no upstream counterpart).
-use solidcraft_math::det::DetMath;
 use crate::data::{Bead, BeadFace, BeadForm, BeadOutline, BeadPart, FormEdge, FormFace, FormSurface};
+use solidcraft_math::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use super::fold::Fold;

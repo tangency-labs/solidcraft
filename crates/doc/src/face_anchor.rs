@@ -1,12 +1,12 @@
 //! Exact ordinary face attachments. Missing identities never invoke a proximity fallback; the one
 //! fallback is an extrude cap whose sketch loop changed (`Document::anchored_face_indices`).
-use solidcraft_math::det::DetMath;
 use crate::config::ConfigFaceTarget;
 use crate::{DocError, Document, EmbossFace, FeatureKind, Model, ModelBody, ModelState, PlaneRef, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use solidcore_record::Plane;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

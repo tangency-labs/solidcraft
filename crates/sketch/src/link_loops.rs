@@ -1,11 +1,11 @@
 //! Conservative analytic boundary roles for associative face identity.
 //! Endpoint walks exclude support centres. Crossings/touches refuse before nesting.
-use solidcraft_math::det::DetMath;
 use super::{LCurve, curve_points};
 use crate::{Shape, intersections};
 use cad_values::Vec2;
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 use std::f64::consts::TAU;
 
 #[cfg(test)]

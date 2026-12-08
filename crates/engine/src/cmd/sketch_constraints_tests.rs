@@ -1,8 +1,8 @@
-use solidcraft_math::det::DetMath;
 use cad_values::Vec2;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 use solidcraft_sketch::ConstraintKind;
 
 use crate::Session;
@@ -1216,7 +1216,13 @@ fn line_symmetry_keeps_the_length_of_whichever_line_moves() {
         let reply = run(&mut s, "parameters.change", json!({"name": "ang", "expression": format!("{deg} deg")}));
         let t = deg.to_radians();
         let what = format!("r at {deg}: {reply}");
-        assert_on_support(&s, "l", (Vec2::new(-3.0, 0.0), Vec2::new(-t.det_cos(), t.det_sin())), (Vec2::new(-3.0, 0.0), Vec2::new(-3.0, 10.0)), &what);
+        assert_on_support(
+            &s,
+            "l",
+            (Vec2::new(-3.0, 0.0), Vec2::new(-t.det_cos(), t.det_sin())),
+            (Vec2::new(-3.0, 0.0), Vec2::new(-3.0, 10.0)),
+            &what,
+        );
     }
     // r is fixed and the axis through the origin turns to w = (cos a, sin a): l follows on r's
     // reflection v -> 2 (v . w) w - v, through the image of (3, 0) along the image of (0, 1). (At 45

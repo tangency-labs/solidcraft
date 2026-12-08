@@ -4,8 +4,8 @@
 //! face on the sheet's surface; a cut through a pocket takes it with the material; what the
 //! sheet can't keep is refused, and the sheet stays as it was.
 
-use solidcraft_math::det::DetMath;
 use solidcraft_derive::json;
+use solidcraft_math::det::DetMath;
 use std::f64::consts::{PI, SQRT_2};
 
 use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
@@ -620,7 +620,8 @@ fn a_hole_drilled_through_a_roll_is_cut_as_its_shadow() {
     run(&mut s, "solid.cylinder", json!({"radius": r, "height": 20, "base": [0, 40, 20], "axis": "Y", "operation": "cut"}));
     // sin(angle) = (r / 48) sin(phi): the rim's length r cos(phi) either side, at each angle.
     let k = r / 48.0;
-    let area = simpson(|phi: f64| 2.0 * r * phi.det_cos() * k * phi.det_cos() / (1.0 - (k * phi.det_sin()).det_powi(2)).sqrt(), -PI / 2.0, PI / 2.0, 2000);
+    let area =
+        simpson(|phi: f64| 2.0 * r * phi.det_cos() * k * phi.det_cos() / (1.0 - (k * phi.det_sin()).det_powi(2)).sqrt(), -PI / 2.0, PI / 2.0, 2000);
     let want = v0 - roll_prism(area);
     assert!((exact_volume(&s) - want).abs() < 1e-5 * roll_prism(area), "{} vs {want}", exact_volume(&s));
 }

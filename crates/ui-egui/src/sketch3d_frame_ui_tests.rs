@@ -1,9 +1,9 @@
 //! Real 3D drawing and triad input in a rotated second component occurrence.
 
-use solidcraft_math::det::DetMath;
 use cad_values::Vec3;
 use serde_json::json;
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_math::det::DetMath;
 
 #[test]
 fn bridge_line_snaps_to_points_on_two_visible_sketch_planes() {

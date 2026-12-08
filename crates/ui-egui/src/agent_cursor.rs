@@ -670,10 +670,10 @@ pub fn paint(app: &SolveApp, ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::Services;
     use solidcraft_engine::Session;
+    use solidcraft_math::det::DetMath;
 
     fn app() -> SolveApp {
         let mut s = Session::default();

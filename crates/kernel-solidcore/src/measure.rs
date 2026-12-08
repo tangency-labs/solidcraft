@@ -349,9 +349,9 @@ pub fn reach_past(b: &Body, end: solidcore_record::Vec3, toward: solidcore_recor
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::{BoolOp, boolean, cylinder, torus};
+    use solidcraft_math::det::DetMath;
 
     /// A line meets a box when it passes through it or along a side, never when it passes by, and
     /// never an empty box or a zero direction.

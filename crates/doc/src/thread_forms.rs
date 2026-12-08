@@ -758,9 +758,9 @@ fn show(v: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
     use solidcraft_kernel::threads::ThreadProfile;
+    use solidcraft_math::det::DetMath;
 
     const INCH: f64 = 25.4;
 

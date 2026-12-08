@@ -1,7 +1,7 @@
-use solidcraft_math::det::DetMath;
 use super::*;
 use cad_values::Vec2;
 use solidcraft_geom::drawing_view::{NamedView, ProjectedSide, Scale, ViewFrame, basis_looking, projected_basis};
+use solidcraft_math::det::DetMath;
 
 const EPS: f64 = 1e-12;
 

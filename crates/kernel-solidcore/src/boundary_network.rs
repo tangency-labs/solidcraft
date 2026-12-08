@@ -852,11 +852,11 @@ fn index(i: usize) -> Result<u32> {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::patch_region;
     use solidcore_record::{Loop2, Region2};
     use solidcraft_kernel_services::brep::eval::SurfaceEval;
+    use solidcraft_math::det::DetMath;
 
     fn sketch(label: &str, plane: Plane, segs: Vec<Seg2>) -> BoundaryCurve<'static> {
         BoundaryCurve { label: label.into(), source: CurveSource::Sketch { plane, segs }, continuity: Continuity::G0, strength: 1.0 }

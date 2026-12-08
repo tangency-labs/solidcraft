@@ -466,8 +466,14 @@ fn d_through_stations(twist: f64, grow: f64, hole: bool) -> (f64, usize) {
     let d = vec![arc, Curve::Line { start: at(a1), end: at(a0) }];
     let profile = if hole {
         // the hole runs the other way: its arc clockwise about z
-        let back =
-            Curve::Arc { center: [0.0; 3], axis: [0.0, 0.0, -1.0], reference: [a1.det_cos(), a1.det_sin(), 0.0], radius: 8.0, start: 0.0, end: a1 - a0 };
+        let back = Curve::Arc {
+            center: [0.0; 3],
+            axis: [0.0, 0.0, -1.0],
+            reference: [a1.det_cos(), a1.det_sin(), 0.0],
+            radius: 8.0,
+            start: 0.0,
+            end: a1 - a0,
+        };
         let mut p = polygon(&[[-20.0, -20.0, 0.0], [20.0, -20.0, 0.0], [20.0, 20.0, 0.0], [-20.0, 20.0, 0.0]]);
         p.extend([Curve::Line { start: at(a0), end: at(a1) }, back]);
         p

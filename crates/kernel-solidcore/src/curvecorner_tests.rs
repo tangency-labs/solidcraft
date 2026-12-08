@@ -1,7 +1,7 @@
-use solidcraft_math::det::DetMath;
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::tess::EvaluateMesh as _;
+use solidcraft_math::det::DetMath;
 
 use crate::Body;
 
@@ -57,7 +57,10 @@ fn removed(round: bool, pts: &[Vec3]) -> f64 {
 
 /// The part's material at `p`.
 fn in_part(p: Vec3) -> bool {
-    (0.0..=CX).contains(&p.x) && (-21.0..=0.0).contains(&p.y) && (0.0..=10.0).contains(&p.z) && (p.x <= X0 || (p.x - CX).det_hypot(p.y + 21.0) >= 21.0)
+    (0.0..=CX).contains(&p.x)
+        && (-21.0..=0.0).contains(&p.y)
+        && (0.0..=10.0).contains(&p.z)
+        && (p.x <= X0 || (p.x - CX).det_hypot(p.y + 21.0) >= 21.0)
 }
 
 /// Rounds of radius 2 about the top front corner of the arc: what each edge's round alone

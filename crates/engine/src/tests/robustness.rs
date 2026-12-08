@@ -1,9 +1,9 @@
 //! Cases found by the robustness runs (`solidcraft-cli fuzz`, docs/robustness.md), cut down to
 //! the steps that matter, and a fixed set of seeds that must keep running clean.
 
-use solidcraft_math::det::DetMath;
 use solidcraft_geom::MeshGeom;
 use solidcraft_geom::tess::EvaluateMesh as _;
+use solidcraft_math::det::DetMath;
 use std::f64::consts::PI;
 
 use serde_json::Value;

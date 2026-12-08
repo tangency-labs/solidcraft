@@ -51,11 +51,11 @@ pub const EPS: f64 = 1e-9;
 
 /// The maths traits, for a glob import.
 pub mod prelude {
-    pub use crate::det::DetMath as _;
     pub use crate::Loop2Geom as _;
     pub use crate::PlaneGeom as _;
     pub use crate::Region2Geom as _;
     pub use crate::Seg2Geom as _;
     pub use crate::Vec2Geom as _;
     pub use crate::Vec3Geom as _;
+    pub use crate::det::DetMath as _;
 }

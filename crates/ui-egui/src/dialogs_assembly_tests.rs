@@ -1,5 +1,5 @@
-use solidcraft_math::det::DetMath;
 use solidcraft_math::det;
+use solidcraft_math::det::DetMath;
 
 #[test]
 fn secondary_alignment_panel_is_available_for_joint_creation() {
@@ -2368,8 +2368,10 @@ fn body_of_a_further_instance_is_its_own_occurrence() {
 /// Round edges snap to their centre; straight ones are not circles.
 #[test]
 fn circles_from_edge_polylines() {
-    let pts: Vec<Vec3> =
-        (0..=24).map(|i| f64::from(i) / 24.0 * std::f64::consts::TAU).map(|t| Vec3::new(5.0 + 3.0 * t.det_cos(), 2.0 + 3.0 * t.det_sin(), 7.0)).collect();
+    let pts: Vec<Vec3> = (0..=24)
+        .map(|i| f64::from(i) / 24.0 * std::f64::consts::TAU)
+        .map(|t| Vec3::new(5.0 + 3.0 * t.det_cos(), 2.0 + 3.0 * t.det_sin(), 7.0))
+        .collect();
     let (c, n) = circle_of(&pts).unwrap();
     assert!(c.dist(Vec3::new(5.0, 2.0, 7.0)) < 1e-9 && n.cross(Vec3::Z).len() < 1e-9);
     let line: Vec<Vec3> = (0..10).map(|i| Vec3::new(f64::from(i), 0.0, 0.0)).collect();

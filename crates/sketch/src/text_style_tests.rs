@@ -1,8 +1,8 @@
 //! Text styles: alignment along and up or down, letter and line spacing, a made-up italic, a bold the font lacks, and
 //! text that follows a curve of its sketch; and text measured (`TextMetrics`) by the rule that draws it.
 
-use solidcraft_math::det::DetMath;
 use cad_values::Vec2;
+use solidcraft_math::det::DetMath;
 
 use super::*;
 use crate::{CurveKind, Sketch, font_data};

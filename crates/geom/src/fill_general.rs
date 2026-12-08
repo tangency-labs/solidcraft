@@ -52,12 +52,12 @@
 //! - **A crown** fills the middle out along the surface's own normals, on control points clear of
 //!   the loop, so it moves neither the loop nor the conditions across it.
 
-use solidcraft_math::det::DetMath;
 use crate::bspline::{HPoint, NurbsSurface, SplineError, SplineResult, invalid};
 use crate::fill::{Grid, MAX_LOOP_POINTS, SMOOTHNESS, inside_loop, segments_meet};
 use crate::fill_solve::Band;
 use crate::prelude::*;
 use cad_values::Vec3;
+use solidcraft_math::det::DetMath;
 
 /// Most spans of the surface along the domain's longer side.
 pub const MAX_GENERAL_SPANS: usize = 64;

@@ -1,5 +1,5 @@
-use solidcraft_math::det::DetMath;
 use solidcraft_geom::MeshGeom;
+use solidcraft_math::det::DetMath;
 use std::f64::consts::PI;
 
 use serde_json::Value;
@@ -9249,7 +9249,8 @@ fn an_exact_pick_of_a_region_cut_by_the_face_outline_takes_only_that_region() {
     run(&mut s, "sketch.finish", json!({}));
     // The two circles' lens, and the rest of the drawn circle past the face.
     let (r1, r2, d) = (10.0_f64, 6.0_f64, 10.0_f64);
-    let lens = r1 * r1 * ((d * d + r1 * r1 - r2 * r2) / (2.0 * d * r1)).det_acos() + r2 * r2 * ((d * d + r2 * r2 - r1 * r1) / (2.0 * d * r2)).det_acos()
+    let lens = r1 * r1 * ((d * d + r1 * r1 - r2 * r2) / (2.0 * d * r1)).det_acos()
+        + r2 * r2 * ((d * d + r2 * r2 - r1 * r1) / (2.0 * d * r2)).det_acos()
         - 0.5 * ((-d + r1 + r2) * (d + r1 - r2) * (d - r1 + r2) * (d + r1 + r2)).sqrt();
     let disc = PI * r2 * r2;
     let crescent = disc - lens;

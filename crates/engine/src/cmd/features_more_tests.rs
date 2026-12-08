@@ -1,8 +1,8 @@
-use solidcraft_math::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::tess::EvaluateMesh as _;
+use solidcraft_math::det::DetMath;
 
 use crate::Session;
 
@@ -2809,7 +2809,10 @@ fn cylinder_auto_inference_retains_selected_holes_and_nested_islands() {
         for (s, raised) in [(0., true), (0.75, false), (1.5, true)] {
             let theta = s / 10.0_f64;
             let radius = if mode == "emboss" { 10.5 } else { 9.5 };
-            assert_eq!(mesh.contains(Vec3::new(-radius * theta.det_sin(), radius * theta.det_cos(), 7.5)), if mode == "emboss" { raised } else { !raised });
+            assert_eq!(
+                mesh.contains(Vec3::new(-radius * theta.det_sin(), radius * theta.det_cos(), 7.5)),
+                if mode == "emboss" { raised } else { !raised }
+            );
         }
     }
 }
@@ -3367,7 +3370,8 @@ fn a_tapered_cut_that_widens_cuts_from_small_corners() {
         run(&mut s, "solid.extrude", cut);
         // The pocket: a rounded rectangle grown by k·t at depth t.
         let (l, c) = (depth, 4.0 - std::f64::consts::PI);
-        let pocket = w * h * l + k * (w + h) * l * l + 4.0 / 3.0 * k * k * l.det_powi(3) - c * (r * r * l + r * k * l * l + k * k * l.det_powi(3) / 3.0);
+        let pocket =
+            w * h * l + k * (w + h) * l * l + 4.0 / 3.0 * k * k * l.det_powi(3) - c * (r * r * l + r * k * l * l + k * k * l.det_powi(3) / 3.0);
         let v = volume(&mut s);
         assert!((v - (318.0 * 212.0 * 20.0 - pocket)).abs() < 1e-3 * pocket, "{deg}°: {v}, a {pocket} mm³ pocket");
         assert_eq!(s.world_state().unwrap().bodies.len(), 1);

@@ -26,8 +26,8 @@
 //! Deviations: none (no upstream counterpart). No recursion. Each hole takes a fixed number of
 //! evaluations.
 
-use solidcraft_math::det::DetMath;
 use crate::data::{HoleMass, HolePanel};
+use solidcraft_math::det::DetMath;
 use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::PI;
 

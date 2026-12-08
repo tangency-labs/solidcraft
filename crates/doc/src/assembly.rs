@@ -8,10 +8,10 @@
 //! gathered for display, measuring and export (`world_bodies`). Commands take world coordinates
 //! and the engine maps a new feature's geometry into the active component's frame.
 
-use solidcraft_math::det::DetMath;
 use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 
 use crate::{DocError, Document, FeatureKind, PlaneRef, Result};
 

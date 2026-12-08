@@ -1,8 +1,8 @@
-use solidcraft_math::det::DetMath;
 use super::*;
 use crate::thread_forms::{ThreadHand, ThreadItem};
 use cad_values::Vec2;
 use solidcraft_geom::drawing_view::{NamedView, Scale, ViewFrame, basis_looking};
+use solidcraft_math::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 /// A small deterministic generator for seeded test data.

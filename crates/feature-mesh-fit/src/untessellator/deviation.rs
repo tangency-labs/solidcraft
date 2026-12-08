@@ -6,10 +6,10 @@
 //! its surface (or the part's tolerance, Mesh::on_rel); up to DOUBT_DEV (1e-3), or twice the tolerance when that is
 //! more, doubtful; past that likely wrong. A group with no surface (freeform) has none.
 
-use solidcraft_math::det::DetMath;
 use super::geom::{V3, cmp_f64};
 use super::mesh::{Mesh, exact_key};
 use super::paint::Painted;
+use solidcraft_math::det::DetMath;
 use std::collections::HashSet;
 
 /// Up to this (x the diagonal) a group is on its surface (the export's preflight bar).

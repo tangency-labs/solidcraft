@@ -1,9 +1,9 @@
 //! Raw, clamped native tensor charts and closed raw pcurve trims.
-use solidcraft_math::det::DetMath;
 use super::tensor::{self as ray, Control, Interval as I, MAX_DEGREE, ProofError, RayProof};
 use crate::ray_spline::{Axis, Grid, MAX_CONTROLS, MAX_SPANS, Span, SplineError, reserved, trim_parity};
 use solidcore_record::brep::blend::BlendDefinition;
 use solidcore_record::brep::{Brep, Curve2, Face, Loop, Surface, Vertex};
+use solidcraft_math::det::DetMath;
 
 const MAX_TRIM_EDGES: usize = 4_096;
 

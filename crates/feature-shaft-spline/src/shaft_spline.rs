@@ -17,13 +17,13 @@
 //! any client could use (docs/layers.md §1). No recursion. Inputs are hostile: every number is
 //! checked before it is used.
 
-use solidcraft_math::det::DetMath;
 use crate::Refused;
 use crate::involute::{self, External};
 use crate::master_spline::{self, Form};
 use crate::straight::{self, Serration, StraightSpline, TipCorner};
 use crate::teeth_error::{FILLET_SEPARATION, PlanRefusal, RequiredUnit, SplineQuantity, TeethFailure, Why};
 use crate::{Pair, fit};
+use solidcraft_math::det::DetMath;
 
 /// The kind of teeth of a shaft spline.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

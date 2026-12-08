@@ -12,8 +12,8 @@
 //! ([`covered_on_both_sides`]) and so which of a jog's edges is drawn, clipped or left out
 //! ([`jog_edge`]).
 
-use solidcraft_math::det::DetMath;
 use cad_values::Vec3;
+use solidcraft_math::det::DetMath;
 use solidcraft_math::prelude::*;
 
 /// How far a box with half sizes `half` (its centre at the origin, its sides along the axes)

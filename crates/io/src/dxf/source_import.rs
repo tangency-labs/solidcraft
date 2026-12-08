@@ -1,9 +1,9 @@
 //! The bounded existing sketch-import projection of the shared typed DXF file.
 //! Source records retain actual DXF fields. No Geom2 or token cache is stored.
 
-use solidcraft_math::det::DetMath;
 use super::*;
 use crate::{DxfFileEntity, DxfVertex};
+use solidcraft_math::det::DetMath;
 
 struct SourceBudget {
     bytes: usize,

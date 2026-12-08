@@ -1,10 +1,10 @@
 //! `motion.plot` against the analytic motion of a four-bar and a slider-crank, and
 //! `motion.interference` on two blocks pushed through each other at a known step.
 
-use solidcraft_math::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_kernel::api::record::Vec3;
+use solidcraft_math::det::DetMath;
 
 use super::{four_bar, occ, part, pin, rocker_pin, run, slider_crank};
 use crate::Session;
@@ -79,7 +79,11 @@ fn slider_crank_piston_acceleration_matches_its_analytic_form() {
         let th = (90.0 + 2.0 * k as f64).to_radians();
         let root = (b * b - (a * th.det_sin()).det_powi(2)).sqrt();
         assert!((at("position", k, 0) - (a * th.det_cos() + root)).abs() < 1e-6, "{k}");
-        let want = w * w * (-a * th.det_cos() - a * a * (2.0 * th).det_cos() / root - a.det_powi(4) * (th.det_sin() * th.det_cos()).det_powi(2) / root.det_powi(3));
+        let want = w
+            * w
+            * (-a * th.det_cos()
+                - a * a * (2.0 * th).det_cos() / root
+                - a.det_powi(4) * (th.det_sin() * th.det_cos()).det_powi(2) / root.det_powi(3));
         peak = peak.max(want.abs());
         // The ends take one-sided differences; inside, central ones.
         let tolerance = if k == 0 || k == 180 { 2e-2 } else { 2e-3 };

@@ -13,8 +13,8 @@
 //! stays a revolution, which the import sends as its exact rational B-spline; any other spline
 //! stays a spline.
 
-use solidcraft_math::det::DetMath;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 use std::borrow::Cow;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
@@ -664,8 +664,8 @@ fn turn_over(brep: &mut b::Brep, face: usize) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
+    use solidcraft_math::det::DetMath;
 
     #[test]
     fn a_wider_fit_off_the_extrusion_axis_preserves_the_aligned_fit() {

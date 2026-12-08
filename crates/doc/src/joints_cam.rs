@@ -12,8 +12,8 @@
 //! oscillating one from its arm pointing away from the cam's axis) and stops where it first
 //! touches the profile: the follower stays in contact, as a spring would hold it.
 
-use solidcraft_math::det::DetMath;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 use std::f64::consts::TAU;
 
 use cad_values::{Vec2, Vec3};
@@ -930,8 +930,8 @@ pub fn follower_offset(doc: &Document, st: &ModelState, l: &MotionLink, c: &Cam)
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
+    use solidcraft_math::det::DetMath;
 
     /// A circle of radius `r` about `c` as a polygon of `n` points (its sag is r·(1 − cos π/n)).
     fn circle(c: Vec2, r: f64, n: usize) -> Ring<Vec2> {

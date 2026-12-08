@@ -1,5 +1,5 @@
-use solidcraft_math::det::DetMath;
 use cad_values::Vec3;
+use solidcraft_math::det::DetMath;
 
 use super::*;
 use crate::WireSpace;

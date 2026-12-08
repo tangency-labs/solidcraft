@@ -6,8 +6,8 @@
 //! supported yet: a curved seam where the edge chain turns"); now the contact is held on the curved
 //! seam itself.
 
-use solidcraft_math::det::DetMath;
 use solidcraft_derive::json;
+use solidcraft_math::det::DetMath;
 use std::f64::consts::PI;
 
 use cad_values::Vec3;
@@ -27,7 +27,8 @@ fn bent_tube(s: &mut Session) {
     for i in 0..5 {
         let t = TURN * i as f64 / 4.0;
         let name = format!("S{i}");
-        let plane = json!({"origin": [BEND * t.det_sin(), BEND * (1.0 - t.det_cos()), 0], "x_dir": [0, 0, 1], "y_dir": [t.det_sin(), -t.det_cos(), 0]});
+        let plane =
+            json!({"origin": [BEND * t.det_sin(), BEND * (1.0 - t.det_cos()), 0], "x_dir": [0, 0, 1], "y_dir": [t.det_sin(), -t.det_cos(), 0]});
         run(s, "sketch.create", json!({"plane": plane, "name": name}));
         run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": TUBE}));
         run(s, "sketch.finish", json!({}));

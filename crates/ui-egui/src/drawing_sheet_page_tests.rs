@@ -1,8 +1,8 @@
-use solidcraft_math::det::DetMath;
 use cad_values::{Loop2, Region2, Seg2, Vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::geom::paper::{Dashes, Group, Item, ObjectKind, Scene};
 use solidcraft_engine::{Sel, geom::Loop2Geom};
+use solidcraft_math::det::DetMath;
 
 use super::*;
 use crate::scenario::Harness;

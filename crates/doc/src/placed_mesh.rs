@@ -1,7 +1,7 @@
 //! Reference triangles belong to a definition, even while its occurrences move. Keep one lazy
 //! source mesh and map it into each pose; retain the exact placed B-rep separately in ModelBody.
-use solidcraft_math::det::DetMath;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 use std::sync::{Arc, OnceLock};
 
 use cad_values::Vec3;
@@ -419,8 +419,8 @@ fn proper_rigid(m: &crate::Mat) -> bool {
 }
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use cad_values::{Plane, Vec2};
+    use solidcraft_math::det::DetMath;
 
     use super::*;
     use solidcraft_geom::tess::EvaluateMesh as _;

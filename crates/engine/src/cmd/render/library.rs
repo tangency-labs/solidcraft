@@ -1,7 +1,7 @@
 //! Built-in authored resources and explicit runtime projections. The source catalogs
 //! retain their original authoring status; unsupported concepts never become fake presets.
-use solidcraft_math::det::DetMath;
 use solidcraft_geom::MeshGeom;
+use solidcraft_math::det::DetMath;
 use std::{
     collections::BTreeMap,
     sync::{Arc, OnceLock},

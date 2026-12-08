@@ -8,7 +8,6 @@
 //! surface. A group its exact neighbours' surfaces cover entirely is given away to them (on gallery part
 //! 00006241_002, two pieces of a cylinder with a few facets of their fillet's edge, painted as spheres).
 
-use solidcraft_math::det::DetMath;
 use super::fit::fit_region_as;
 use super::geom::*;
 use super::mesh::Mesh;
@@ -17,6 +16,7 @@ use super::par::par_map;
 use super::supergroup::{fit_on, holds, worst_distance};
 use super::surface::{Kind, Surface};
 use super::watch::Watch;
+use solidcraft_math::det::DetMath;
 use std::collections::BTreeMap;
 
 /// How many facets deep a group gives back from its boundary.
@@ -957,7 +957,9 @@ pub fn chord_fillets(mesh: &Mesh, groups: &mut [Group], owner: &mut [i64], watch
             let axis = normalize(cross(na, nb));
             // the strip runs along the axis, facing between the two
             let (x, y) = (dot(na, sn).clamp(-1.0, 1.0).det_acos(), dot(sn, nb).clamp(-1.0, 1.0).det_acos());
-            if dot(sn, axis).abs() > FILLET_TILT.det_sin() || !(x > FILLET_ANGLE / 2.0 && y > FILLET_ANGLE / 2.0 && x + y <= angle + FILLET_ANGLE / 2.0) {
+            if dot(sn, axis).abs() > FILLET_TILT.det_sin()
+                || !(x > FILLET_ANGLE / 2.0 && y > FILLET_ANGLE / 2.0 && x + y <= angle + FILLET_ANGLE / 2.0)
+            {
                 continue;
             }
             fillet = ends.iter().find_map(|&h| {
@@ -2239,8 +2241,8 @@ pub fn regrow_freeform(mesh: &Mesh, groups: Vec<Group>, owner: &mut [i64], watch
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
+    use solidcraft_math::det::DetMath;
 
     /// Directions are counted round the circle: two 0.1° apart across ±180° are one, however the axis' frame
     /// falls.

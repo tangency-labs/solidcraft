@@ -5,10 +5,10 @@
 //! cubic and higher Béziers B-splines on their own control points; conics rational quadratic
 //! Béziers (exact ellipses, parabolas and hyperbolas).
 
-use solidcraft_math::det::DetMath;
 use solidcore_record::brep::{Curve, Curve2, Surface};
 use solidcore_record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 
 use crate::{KernelError, Result};
 

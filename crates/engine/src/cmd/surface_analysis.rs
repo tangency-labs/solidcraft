@@ -1400,8 +1400,8 @@ impl Summary {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use serde_json::{Value, json};
+    use solidcraft_math::det::DetMath;
 
     use super::{THICKNESS_FACE_TESTS, THICKNESS_GENERAL_RAYS, THICKNESS_SLOW_RAYS, ThicknessBudget, measuring_order, spread_order};
     use crate::{Session, SurfaceAnalysis};

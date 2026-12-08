@@ -12,8 +12,8 @@
 //! the previous or next change (one pixel with ⌥ or where there is none), Space asks to play it.
 //! The ends and the length are fields too; a field's value may be typed relative, as `+30`.
 
-use solidcraft_math::det::DetMath;
 use egui::{Color32, Mesh, Pos2, Rect, Sense, Stroke, Ui, vec2};
+use solidcraft_math::det::DetMath;
 
 use crate::ui_kit;
 

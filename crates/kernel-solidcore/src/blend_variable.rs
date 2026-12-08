@@ -5,10 +5,10 @@
 //! two planar faces the band a radius law takes from the faces is checked against the faces
 //! first, which also gives a [`taper`] its room along the edge.
 
-use solidcraft_math::det::DetMath;
 use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel_services::brep::eval::CurveEval;
+use solidcraft_math::det::DetMath;
 
 use crate::blend::{Faces, too_large, unsupported};
 use crate::body::Body;
@@ -526,9 +526,9 @@ pub fn fillet_chord(body: &Body, edges: &[Vec3], chord: f64) -> Result<Body> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::{box_solid, measure};
+    use solidcraft_math::det::DetMath;
 
     /// The number of edge uses of each face of `b`, and its vertex points.
     fn faces_and_vertices(b: &Body) -> (Vec<usize>, Vec<Vec3>) {

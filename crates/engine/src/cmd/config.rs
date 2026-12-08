@@ -959,8 +959,8 @@ mod style_tests;
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use serde_json::{Value, json};
+    use solidcraft_math::det::DetMath;
 
     use crate::Session;
 

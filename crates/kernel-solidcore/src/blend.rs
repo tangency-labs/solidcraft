@@ -7,8 +7,8 @@
 //! The helpers here read a body's schema 4 record: planar faces' outward normals, the direction
 //! into a face across an edge, an edge's tangent at its ends.
 
-use solidcraft_math::det::DetMath;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 use std::collections::BTreeSet;
 
 use solidcore_record::Vec3;
@@ -1866,9 +1866,9 @@ pub(crate) fn with_continuation(e: KernelError, next: Option<Vec3>) -> KernelErr
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+    use solidcraft_math::det::DetMath;
 
     /// The plate with its r16 corner, boss and cut (SolidCraft's filletfile.sc).
     fn boss_on_rounded_plate() -> Body {

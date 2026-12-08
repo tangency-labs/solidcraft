@@ -3,11 +3,11 @@
 //! sketch's own geometry. Round items report their diameter and radius, and a pair with a
 //! round item measures from its centre or axis, with the closest and farthest distances too.
 
-use solidcraft_math::det::DetMath;
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_geom::UnitVec3;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 
 use std::f64::consts::{PI, TAU};
 
@@ -387,9 +387,9 @@ pub(crate) fn slot_from_faces(picked: &Shape, picked_pts: &[Vec3], faces: &[(sol
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
     use cad_values::Vec2;
+    use solidcraft_math::det::DetMath;
 
     fn circle(c: Vec3, r: f64) -> Shape {
         Shape::Round { center: c, axis: UnitVec3::Z, radius: r, angle: TAU, planar: true, lo: 0.0, hi: 0.0 }

@@ -4,12 +4,12 @@
 //! where a knife on the circle of radius R + r would be, a flat face at e·cos θ + R; an
 //! oscillating follower's roller sits where its arm's circle meets the circle of radius R + r.
 
-use solidcraft_math::det::DetMath;
 use super::*;
 use solidcraft_derive::json;
 use solidcraft_doc::joints::Coupling;
 use solidcraft_doc::joints::Size;
 use solidcraft_doc::joints::cam::{CamProfile, Follower};
+use solidcraft_math::det::DetMath;
 
 /// The cam's eccentricity and radius (mm).
 const E: f64 = 10.0;

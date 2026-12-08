@@ -279,8 +279,9 @@ fn connected(lines: Vec<Line>) -> Vec<Vec<Line>> {
 fn group_order(g: &Group, key: &impl Fn(usize) -> (usize, usize), at: &[Vec3]) -> Vec<(usize, bool, bool)> {
     let length = |k: usize| g.lines.get(k).map_or(0.0, |l| l.length);
     // Ties: nearer the sketch's X axis, to 0.01°, then drawn first.
-    let tie =
-        |k: usize| g.lines.get(k).map(|l| ((l.dir.dot(g.y).abs().det_atan2(l.dir.dot(g.x).abs()).to_degrees() * 100.0).round() as i64, key(l.member)));
+    let tie = |k: usize| {
+        g.lines.get(k).map(|l| ((l.dir.dot(g.y).abs().det_atan2(l.dir.dot(g.x).abs()).to_degrees() * 100.0).round() as i64, key(l.member)))
+    };
     let all: Vec<usize> = (0..g.lines.len()).collect();
     let (walked, bridges) = outline(&g.lines, g.x, g.y, at);
     let order = if walked.iter().all(Option::is_none) {

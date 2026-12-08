@@ -14,9 +14,9 @@
 //! linkage, a slider-crank) are met by moving the values of the other joints around the loop;
 //! those that still disagree are reported.
 
-use solidcraft_math::det::DetMath;
-use solidcraft_math::det;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det;
+use solidcraft_math::det::DetMath;
 use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 

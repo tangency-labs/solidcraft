@@ -1711,7 +1711,6 @@ pub(crate) mod tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod contribution_tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::{
         Services, SolveApp,
@@ -1721,6 +1720,7 @@ mod contribution_tests {
     use serde_json::json;
     use solidcraft_engine::geom::MeshGeom;
     use solidcraft_engine::{Sel, Session};
+    use solidcraft_math::det::DetMath;
     fn hole() -> (SolveApp, Dialog) {
         let mut app = SolveApp::new(Session::default(), Services::default());
         app.run("solid.box", json!({"length":20,"width":20,"height":10,"body_name":"Plate"})).unwrap();

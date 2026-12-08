@@ -1,8 +1,8 @@
 //! #2421: shelling a circular-meridian barrel must retain its curved wall through the rim.
 
 // The adapter's own tests and examples, written against the router's name for it.
-use solidcraft_math::det::DetMath;
 use solidcraft_math::det;
+use solidcraft_math::det::DetMath;
 
 extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
 

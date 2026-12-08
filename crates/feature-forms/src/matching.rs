@@ -1,5 +1,4 @@
 //! Bounded matching of an opening, with analytic CAD jets and independent seam checks.
-use solidcraft_math::det::DetMath;
 use super::{
     Cage, Result, bad,
     fitting::{Fit, RootBasis},
@@ -10,6 +9,7 @@ use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::tess::SurfaceJet;
+use solidcraft_math::det::DetMath;
 use std::collections::BTreeSet;
 
 mod continuation;

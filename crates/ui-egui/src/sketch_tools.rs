@@ -3,11 +3,11 @@
 //! tools for free-form curves and slots, text placement, and constraint glyphs. Like `tools`,
 //! these are UI state only: every action runs a command.
 
-use solidcraft_math::det::DetMath;
 use crate::i18n::tr_engine_error;
 use crate::icons::markers::{glyph_icon, snap_icon};
 use crate::ui_kit::BackingTooltipExt as _;
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_math::det::DetMath;
 use std::cell::{Cell, RefCell};
 
 use cad_values::{Plane, Vec2, Vec3};
@@ -4148,8 +4148,8 @@ mod trim_drag_ui_tests;
 
 #[cfg(test)]
 mod project_surface_tests {
-    use solidcraft_math::det::DetMath;
     use serde_json::json;
+    use solidcraft_math::det::DetMath;
 
     /// Project to Surface's Direction choice (#6994): with a top sketch open, a rectangle drawn on a
     /// front plane meets a vertical cylinder only along its own sketch's normal. Choosing Source

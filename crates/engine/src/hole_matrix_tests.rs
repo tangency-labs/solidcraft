@@ -13,8 +13,8 @@
 //! case that passes fails the test (take it off the list), and so does an unlisted one that fails.
 //! `HOLE_MATRIX_BLESS=1 cargo test -p solidcraft-engine hole_matrix` rewrites the list.
 
-use solidcraft_math::det::DetMath;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 use std::f64::consts::PI;
 
 use cad_values::Vec3;

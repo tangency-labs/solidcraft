@@ -517,9 +517,9 @@ fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use serde_json::{Value, json};
     use solidcraft_geom::prelude::*;
+    use solidcraft_math::det::DetMath;
 
     use crate::Session;
 

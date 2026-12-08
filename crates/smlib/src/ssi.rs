@@ -6,8 +6,8 @@
 //! degrees. Each surface's UV domain is SMLib's natural one ([`Surface::domain`]): (u, v) itself
 //! for planes, the parameterisation of SMLib's internal NURBS form for the other analytic kinds.
 
-use solidcraft_math::det::DetMath;
 use solidcore_record::brep as b;
+use solidcraft_math::det::DetMath;
 
 use std::sync::OnceLock;
 
@@ -344,8 +344,8 @@ pub fn intersect(a: &Surface, b: &Surface, method: Method, approx_tol: f64) -> R
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
+    use solidcraft_math::det::DetMath;
 
     /// Refused here, before solidcore sees the surface.
     #[test]

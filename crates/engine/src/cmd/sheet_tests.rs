@@ -1,5 +1,5 @@
-use solidcraft_math::det::DetMath;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
 
 use serde_json::Value;
@@ -4276,7 +4276,8 @@ fn elliptic_cut_out_stays_exact_in_the_flat_pattern_and_follows_arcs_when_folded
     let shapes = flat(&mut s)["cutout_shapes"].as_array().cloned().unwrap_or_default();
     let curves: Vec<Vec<Value>> = shapes[0]["segments"].as_array().into_iter().flatten().filter_map(|x| x["polyline"].as_array().cloned()).collect();
     assert!(shapes.len() == 1 && curves.len() == 4 && shapes[0]["segments"].as_array().is_some_and(|a| a.len() == 4), "{} curves", curves.len());
-    let off = |p: &Value| ((p[0].as_f64().unwrap_or(0.0) - 40.0) / 15.0).det_powi(2) + ((p[1].as_f64().unwrap_or(0.0) - 30.0) / 8.0).det_powi(2) - 1.0;
+    let off =
+        |p: &Value| ((p[0].as_f64().unwrap_or(0.0) - 40.0) / 15.0).det_powi(2) + ((p[1].as_f64().unwrap_or(0.0) - 30.0) / 8.0).det_powi(2) - 1.0;
     assert!(curves.iter().all(|c| c.len() > 2 && c.iter().all(|p| off(p).abs() < 1e-9)));
     // Folded, the cut-out's wall is cylinders over tangent arcs: fewer than half the 264
     // chords of 0.001 mm (four quarters of √(2·17/0.008) = 66 each).
@@ -6079,7 +6080,11 @@ fn a_corner_of_five_degrees_in_the_zone_is_refused_and_two_arcs_meeting_smoothly
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Blank"}));
     run(&mut s, "sketch.line", json!({"points": [q, [q[0], 60.0], [0.0, 60.0], [0.0, 0.0], [100.0, 0.0], [100.0, 30.0]]}));
     run(&mut s, "sketch.arc.three_point", json!({"start": [100, 30], "through": [120.0 - 20.0 * a.det_cos(), 30.0 + 20.0 * a.det_sin()], "end": p}));
-    run(&mut s, "sketch.arc.three_point", json!({"start": p, "through": [120.0 - 40.0 * c + 20.0 * a.det_cos(), 50.0 - 20.0 * a.det_sin()], "end": q}));
+    run(
+        &mut s,
+        "sketch.arc.three_point",
+        json!({"start": p, "through": [120.0 - 40.0 * c + 20.0 * a.det_cos(), 50.0 - 20.0 * a.det_sin()], "end": q}),
+    );
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "sheet.flange", json!({"sketch": "Blank"}));
     // 100 x 30, then 10 at x 120 less the first arc's bite, 10 at 120 − 20√3 plus the second
@@ -12040,7 +12045,8 @@ fn a_cut_passing_a_hair_off_a_flange_corner_builds() {
             // How far the flange's corner (y c, z 30) lies from the cut's outline: along, from the
             // taper through (c + d, 30) and (0, 10), the nearer of its edges, |d|·20/√((c + d)² + 20²);
             // past, from the taper through (0, 10) at slope (20 + d)/c, |d|·c/√(c² + (20 + d)²).
-            let off = if along { d.abs() * 20.0 / ((c + d).det_powi(2) + 400.0).sqrt() } else { d.abs() * c / (c * c + (20.0 + d).det_powi(2)).sqrt() };
+            let off =
+                if along { d.abs() * 20.0 / ((c + d).det_powi(2) + 400.0).sqrt() } else { d.abs() * c / (c * c + (20.0 + d).det_powi(2)).sqrt() };
             if off > solidcraft_geom::LINEAR_TOL && off < reach {
                 let e = s.execute("solid.extrude", &cut).err().map(|e| e.to_string()).unwrap_or_default();
                 assert!(e.contains("from a corner of `Part`") && e.contains("not through it"), "{what}: {off:e} from the corner: {e}");

@@ -104,8 +104,8 @@ fn split_open(mut points: impl Iterator<Item = [f64; 2]>, smooth_turn_cos: f64) 
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
+    use solidcraft_math::det::DetMath;
 
     /// 30 degrees: the turn a regular 12-gon makes at each corner.
     const COS_30: f64 = 0.866;

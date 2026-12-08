@@ -10,7 +10,6 @@
 //! Where no sum of angles can make a turn, the turns so far go into the move made so far and the
 //! angle starts over (`bake_turn`).
 
-use solidcraft_math::det::DetMath;
 use crate::dialogs::tool_body::{ToolBody, render};
 use crate::selection::SelectionExt as _;
 use crate::tool_form::Field;
@@ -22,6 +21,7 @@ use solidcraft_engine::doc::joints::{self, JointKind};
 use solidcraft_engine::doc::{Mat, apply_point, apply_vector, is_identity, mat_inverse, mat_mul, rigid};
 use solidcraft_engine::geom::Aabb3;
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_math::det::DetMath;
 
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};

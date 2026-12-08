@@ -1,5 +1,4 @@
 //! Independent physical-pixel and interaction proofs for display-only sampling.
-use solidcraft_math::det::DetMath;
 use crate::scenario::Harness;
 use crate::sketch_display::{curve_sample, projection_key};
 use crate::viewport::{Hit, Proj, pick, projection};
@@ -7,6 +6,7 @@ use cad_values::{Plane, Vec2, Vec3};
 use serde_json::json;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::render::{SampledPath, SamplingQuality};
+use solidcraft_math::det::DetMath;
 use std::sync::Arc;
 
 fn circle(h: &mut Harness) -> u64 {

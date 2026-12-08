@@ -1,9 +1,9 @@
 //! Two bores of one radius crossing each other (#788): the surfaces touch where the two ellipses
 //! of the crossing meet, which a mesh intersection cannot trace and a boolean cannot take in the
 //! middle of a face.
-use solidcraft_math::det::DetMath;
 use crate::*;
 use solidcore_record::Vec3;
+use solidcraft_math::det::DetMath;
 use std::f64::consts::PI;
 
 const SIDE: f64 = 45.0;

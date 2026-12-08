@@ -1,11 +1,11 @@
 //! Booleans that failed, panicked or hung, replayed from the scripts in
 //! `examples/regressions/` (each script's description says what went wrong).
 
-use solidcraft_math::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 use std::path::Path;
 
 use crate::Session;
@@ -492,7 +492,8 @@ fn eighteen_tabs_join_the_ribs_of_a_chamfered_base() {
         println!("#2059 volume {got:.6} / {expected:.6} mm³; one valid shell, eighteen tabs");
         for k in 0..6 {
             let angle = k as f64 * std::f64::consts::TAU / 6.0;
-            let p = |x: f64, y: f64, z| cad_values::Vec3::new(x * angle.det_cos() - y * angle.det_sin(), x * angle.det_sin() + y * angle.det_cos(), z);
+            let p =
+                |x: f64, y: f64, z| cad_values::Vec3::new(x * angle.det_cos() - y * angle.det_sin(), x * angle.det_sin() + y * angle.det_cos(), z);
             for x in [15.5, 25.5, 35.5] {
                 assert!(mesh.contains(p(x, 0.0, 12.0)), "tab {k} at {x}");
                 assert!(!mesh.contains(p(x, 1.2, 12.0)), "tab {k} grew sideways at {x}");

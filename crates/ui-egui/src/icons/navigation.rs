@@ -1,6 +1,6 @@
 //! Navigation drawing definitions. Camera projection and picking remain in the UI widgets.
-use solidcraft_math::det::DetMath;
 use egui::{Pos2, Shape, Stroke, vec2};
+use solidcraft_math::det::DetMath;
 use solidcraft_theme::Tokens;
 pub(crate) fn arrow(painter: &egui::Painter, at: Pos2, direction: egui::Vec2, hover: bool, t: Tokens) {
     let side = vec2(-direction.y, direction.x);

@@ -2,8 +2,8 @@
 //! point of it reaches a target (and an axis of it points a given way), every value within its
 //! limits, motion links followed, and the closed loops those values are in kept closed.
 
-use solidcraft_math::det::DetMath;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::f64::consts::{PI, TAU};
@@ -800,9 +800,9 @@ fn approach(
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::super::tests::{PLACEMENT_INSERTS, PLACEMENT_STEPS, chain, placement_tree};
     use super::*;
+    use solidcraft_math::det::DetMath;
 
     /// A ball joint's quaternion is the turn `motion` places it by, and its angles come back
     /// from it: the nearer of the two sets, and at pitch 0 the yaw it had.

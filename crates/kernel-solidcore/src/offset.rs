@@ -3,10 +3,10 @@
 //! Moving faces along their normals (offset faces, shell, draft) is SMLib's
 //! (`crate::offset_backend`).
 
-use solidcraft_math::det::DetMath;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Brep, Frame, Loop, Surface};
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 
 use crate::body::Body;
 

@@ -1,8 +1,8 @@
 //! Dimension creation is an editable draft, accepted by the real focused value field.
-use solidcraft_math::det::DetMath;
 use crate::scenario::Harness;
 use serde_json::json;
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_math::det::DetMath;
 
 fn line(end: [f64; 2]) -> Harness {
     crate::dim_view::cancel();

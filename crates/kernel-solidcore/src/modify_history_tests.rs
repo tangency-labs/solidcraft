@@ -645,9 +645,9 @@ fn chamfer_after_box_cuts() {
 /// Shell, offset faces and draft straight through `crate::offset_backend`: refusals, and their
 /// histories checked against the geometry and their numbers against the analytic ones.
 mod smlib {
-    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::offset_backend;
+    use solidcraft_math::det::DetMath;
 
     /// tangency-labs/solidcore#380: a closed shell whose wall leaves no room inside the body is
     /// refused before SMLib's offset sees it, by the body's own inradius (the L's legs are 15

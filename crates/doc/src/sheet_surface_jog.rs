@@ -4,10 +4,10 @@
 //! it was and `offset` from it. Both bends take their zones from the panels' own material, so the
 //! flat keeps its size.
 
-use solidcraft_math::det::DetMath;
 use solidcraft_feature_sheet_metal::JointKind;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::{Vec2, Vec3};
+use solidcraft_math::det::DetMath;
 
 use crate::{DocError, FoldSide, Result, SurfaceSheet};
 

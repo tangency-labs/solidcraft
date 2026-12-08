@@ -460,10 +460,10 @@ pub fn commands(p: &Place) -> Result<Vec<(String, Value)>, String> {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::scenario::{Harness, handle_at};
     use solidcraft_engine::geom::prelude::*;
+    use solidcraft_math::det::DetMath;
 
     fn svg_file(name: &str) -> String {
         svg_text_file(

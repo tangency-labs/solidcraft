@@ -6,8 +6,8 @@
 //! or short of it, flat and convex, and a leg off its face and a fillet with no groove under it
 //! refused.
 
-use solidcraft_math::det::DetMath;
 use super::*;
+use solidcraft_math::det::DetMath;
 
 /// The pick of `faces` on `plate`, its outer face the one facing `outer`.
 fn picked<'a>(plate: &'a Body, faces: &'a [usize], outer: [f64; 3]) -> GroovePick<'a> {

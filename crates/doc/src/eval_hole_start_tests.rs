@@ -2,9 +2,9 @@
 //! it (#27943). A body whose exact box, grown by `mouth_reach`, is nowhere near the spot is not
 //! classified: only the bodies the spot is near are, and the answer is the old scan's.
 
-use solidcraft_math::det::DetMath;
 use super::*;
 use crate::{Document, FeatureKind};
+use solidcraft_math::det::DetMath;
 use std::cell::Cell;
 
 thread_local! {

@@ -1,6 +1,6 @@
-use solidcraft_math::det::DetMath;
 use super::*;
 use solidcraft_derive::json;
+use solidcraft_math::det::DetMath;
 use solidcraft_render::job::{CpuHost, JobId};
 
 #[cfg(not(target_arch = "wasm32"))]

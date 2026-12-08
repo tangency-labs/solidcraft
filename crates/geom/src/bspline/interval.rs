@@ -97,8 +97,8 @@ impl Blend for HInterval {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
+    use solidcraft_math::det::DetMath;
 
     /// Each operation holds its exact result (checked with a fused multiply-add, which rounds
     /// once, so its sign is the exact one's), including where it rounds below the normal range or

@@ -20,9 +20,9 @@
 //!
 //! No recursion.
 
-use solidcraft_math::det::DetMath;
 use super::Anchor;
 use cad_values::{Loop2, Vec2, Vec3};
+use solidcraft_math::det::DetMath;
 use solidcraft_math::prelude::*;
 
 /// How far out along a flange its bend's anchor lies from the bend's outer virtual sharp: none

@@ -2505,9 +2505,9 @@ fn validate_profiles(regions: &[Region2], tol: f64) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
     use solidcraft_geom::prelude::*;
+    use solidcraft_math::det::DetMath;
     fn profile() -> Region2 {
         Region2 { outer: Loop2::polygon(&[Vec2::new(-2., 5.), Vec2::new(2., 5.), Vec2::new(2., 10.), Vec2::new(-2., 10.)]), holes: vec![] }
     }

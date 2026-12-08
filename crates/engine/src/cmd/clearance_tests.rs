@@ -1,6 +1,6 @@
-use solidcraft_math::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
+use solidcraft_math::det::DetMath;
 
 use crate::Session;
 
@@ -450,7 +450,8 @@ fn a_pin_seated_line_to_line_in_its_bushing_is_measured() {
 /// against the lens of two circles.
 #[test]
 fn a_pin_a_hair_off_its_hole_shares_its_crescent() {
-    let crescent = |r: f64, e: f64| std::f64::consts::PI * r * r - (2.0 * r * r * (e / (2.0 * r)).det_acos() - e / 2.0 * (4.0 * r * r - e * e).sqrt());
+    let crescent =
+        |r: f64, e: f64| std::f64::consts::PI * r * r - (2.0 * r * r * (e / (2.0 * r)).det_acos() - e / 2.0 * (4.0 * r * r - e * e).sqrt());
     for offset in [5.9e-4, 1e-2] {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 5, "corner": [-10, -10, 0], "body_name": "Plate"}));

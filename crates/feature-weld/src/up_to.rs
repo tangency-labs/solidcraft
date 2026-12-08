@@ -99,8 +99,8 @@ pub fn across_to(from: &Plane, to: &Plane) -> Option<[f64; 3]> {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
+    use solidcraft_math::det::DetMath;
 
     /// A web's right face, x = 4 facing +x, and a plate's top, z = 8 facing +z.
     const WEB: Plane = [[4.0, 0.0, 20.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];

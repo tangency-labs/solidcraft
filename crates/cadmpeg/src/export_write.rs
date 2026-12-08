@@ -17,10 +17,10 @@
 //! - FreeCAD `.FCStd`: refused. cadmpeg 0.6.12's FreeCAD writer only writes back a FreeCAD file it
 //!   read (it patches the file's own `Document.xml` and makes none), so it cannot write a design.
 
-use solidcraft_math::det::DetMath;
 use cadmpeg_ir::codec::write::{EncodeInput, target::TargetRequest};
 use cadmpeg_ir::document::CadIr;
 use cadmpeg_registry::{Format as Codec, build_encoder};
+use solidcraft_math::det::DetMath;
 
 use crate::export_build::{self, Writes};
 use crate::{ExchangeError, ExportModel, ExportOptions, Exported, FREECAD_REFUSED, RHINO_IN_BROWSER};

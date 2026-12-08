@@ -1,8 +1,8 @@
-use solidcraft_math::det::DetMath;
 use super::*;
 use solidcraft_derive::json;
 use solidcraft_doc::render_settings::RenderJob;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 
 fn save(s: &mut Session, patch: Value) {
     s.execute("render.settings.set", &json!({"name":"Studio", "set":patch})).unwrap();

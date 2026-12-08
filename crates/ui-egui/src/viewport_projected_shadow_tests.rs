@@ -1,5 +1,5 @@
-use solidcraft_math::det::DetMath;
 use super::*;
+use solidcraft_math::det::DetMath;
 
 #[test]
 fn projected_ground_shadow_preserves_gaps_and_display_opacity() {

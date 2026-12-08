@@ -20,8 +20,8 @@
 //! edge's own curve as a NURBS where it stands on the body), and the faces are stitched by SMLib
 //! along the side edges they share.
 
-use solidcraft_math::det::DetMath;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 use std::collections::HashMap;
 
 use solidcore_record::Vec3;

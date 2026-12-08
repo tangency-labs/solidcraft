@@ -4,11 +4,11 @@
 //! bounds their distance everywhere, rather than just at selected samples. At the
 //! node limit, interior splits align the curves geometrically instead of requiring
 //! identical parameter speeds; stored nodes and interpolation remain unchanged.
-use solidcraft_math::det::DetMath;
 use crate::{CurveKind, Sketch, SketchError, fit_beziers_mode};
 use cad_values::{Seg2, Vec2};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 
 mod trim;
 pub use trim::FreeformOffsetOutput;
@@ -810,8 +810,8 @@ impl Sketch {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
+    use solidcraft_math::det::DetMath;
 
     #[test]
     fn certified_offset_irregular_closed_spline_at_node_limit() {

@@ -1,8 +1,8 @@
 //! Excellon reader tests. The drill files are written by hand to look like what common PCB
 //! tools export; expected values are worked out by hand from the format rules.
 
-use solidcraft_math::det::DetMath;
 use super::*;
+use solidcraft_math::det::DetMath;
 
 fn close(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-9

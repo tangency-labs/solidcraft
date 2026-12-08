@@ -1,12 +1,12 @@
 //! The Measure and Check families on solidcore's primitives: mass properties, area and bounds
 //! against their closed forms ([`crate::measure::closed`]), one solid each, edges on their faces.
 
-use solidcraft_math::det::DetMath;
 use super::{Body, area, bounds, check, edge_face_distance, is_manifold_solid, make_box, make_cone, make_cylinder, make_sphere, make_torus};
 use super::{counts, mass_properties, solid_count};
 use crate::check::CheckLevel;
 use crate::measure::MEASURE_ACCURACY;
 use crate::measure::closed::{self, Closed};
+use solidcraft_math::det::DetMath;
 
 /// The tolerance every quantity meets, relative.
 const TOL: f64 = 1e-9;

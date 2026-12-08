@@ -1,8 +1,8 @@
 //! What the application draws of a large sheet with small bends and holes, and that what
 //! reads the same mesh (bounds, picks, inside tests) answers as before.
 
-use solidcraft_math::det::DetMath;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 use cad_values::Vec3;
@@ -102,8 +102,12 @@ fn a_large_sheet_shows_its_small_bends_and_holes_round() {
     }
     // And the scene the renderers take draws those same polylines.
     let scene = crate::view::scene(&s, &crate::view::home_camera(&s).unwrap()).unwrap();
-    let drawn: usize =
-        scene.lines.iter().filter(|l| l.points.iter().all(|p| ((p.x - 30.0).det_hypot(p.y - 20.0) - 2.0).abs() < 1e-6)).map(|l| l.points.len() - 1).sum();
+    let drawn: usize = scene
+        .lines
+        .iter()
+        .filter(|l| l.points.iter().all(|p| ((p.x - 30.0).det_hypot(p.y - 20.0) - 2.0).abs() < 1e-6))
+        .map(|l| l.points.len() - 1)
+        .sum();
     assert!(drawn >= 2 * (TAU / DISPLAY_ANGLE).ceil() as usize, "{drawn} rim segments in the scene");
 }
 

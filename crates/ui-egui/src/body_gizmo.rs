@@ -11,11 +11,11 @@
 //! through a small depth-buffered raster (drawn on the CPU, shown as a texture): hidden faces
 //! stay hidden and each sample knows its triangle, so hover and click name the face actually
 //! seen. Edges stay crisp vector lines, cut where the raster says something nearer covers them.
-use solidcraft_math::det::DetMath;
 use super::*;
 use crate::prefs::NavigatorTexture;
 use crate::view_gizmo::Shape;
 use solidcraft_engine::geom::Mesh;
+use solidcraft_math::det::DetMath;
 use std::sync::{Arc, Mutex};
 
 /// The body's bounding sphere, in the navigator's design units: the navigator's own (half

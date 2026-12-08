@@ -1676,9 +1676,9 @@ fn delete_fillet_chain(body: &Body, selected: &BTreeSet<usize>) -> Result<Option
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use solidcore_record::Vec3;
     use solidcraft_geom::MeshGeom;
+    use solidcraft_math::det::DetMath;
 
     use super::delete_faces;
     use crate::{BoolOp, HalfSpace, boolean, box_solid, chamfer, convex_polyhedron, cylinder, fillet};

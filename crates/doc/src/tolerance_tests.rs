@@ -1,4 +1,3 @@
-use solidcraft_math::det::DetMath;
 use crate::display_units::{
     AlternatePlacement, AlternateUnit, AngleFormat, AngleToleranceRuns, DecimalMarker, DeviationSign, DimensionPresentation, DimensionStyle,
     DimensionValue, NumberFormat, PresentedPrimary, Ties, format_angle_dimension_runs, format_dimension, format_presented_dimension,
@@ -8,6 +7,7 @@ use crate::tolerance::{
     DecimalsRow, DimensionWarning, Frame, GeneralTolerance, Indicator, RangeRow, Repeat, Role, Tolerance, TolerancePresentation, ToleranceText,
 };
 use crate::{DocError, Result};
+use solidcraft_math::det::DetMath;
 
 fn value(nominal: f64, tolerance: Tolerance) -> DimensionValue {
     DimensionValue {

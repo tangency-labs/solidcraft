@@ -10,11 +10,11 @@
 //! like a linked offset; a corner's arc is exact. Every pair of fitted spans is proven
 //! apart except at the nodes they share. The result is ordinary curves: it is not linked
 //! to its source.
-use solidcraft_math::det::DetMath;
 use super::{Certificate, H, MAX_OFFSET_WORK, MAX_PIECES, OFFSET_TOLERANCE, Result, bad, certify, certify_hermite, normal_point};
 use crate::{CurveKind, Sketch, fit_beziers_mode};
 use cad_values::{Seg2, Vec2};
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 
 /// Samples of the plain offset used to find its crossings (whole chain).
 const MAX_SAMPLES: usize = 32_768;

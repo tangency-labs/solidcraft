@@ -19,8 +19,8 @@
 //! Mathematical Functions*, NBS Applied Mathematics Series 55, 1964, eq. 7.1.26 (error function
 //! rational approximation).
 
-use solidcraft_math::det::DetMath;
 use serde_json::Value;
+use solidcraft_math::det::DetMath;
 
 use super::CommandSpec;
 use crate::params::bad;

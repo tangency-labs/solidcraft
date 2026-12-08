@@ -7,11 +7,11 @@
 //! its centre circle it covers (a torus). Spines that meet end to end with one radius are chained into one run: a
 //! fillet along an edge and round its corners is one line.
 
-use solidcraft_math::det::DetMath;
 use super::geom::*;
 use super::mesh::Mesh;
 use super::paint::Group;
 use super::surface::Surface;
+use solidcraft_math::det::DetMath;
 
 /// One run of rounds. `raw` is each round's own spine as fitted, in order along the run; `points` is the run
 /// aligned (align): one radius, and its rounds' ends met at the midpoints of the gaps between them, so one line.

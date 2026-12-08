@@ -491,7 +491,8 @@ fn parts_that_are_not_at_a_finite_place_are_refused_by_the_measurement() -> crat
 
 #[test]
 fn a_pentagram_a_bow_tie_and_a_clockwise_square_are_refused() {
-    let star: Vec<Point> = (0..5).map(|k| [10.0 * (TAU * f64::from(2 * k) / 5.0).det_cos(), 10.0 * (TAU * f64::from(2 * k) / 5.0).det_sin()]).collect();
+    let star: Vec<Point> =
+        (0..5).map(|k| [10.0 * (TAU * f64::from(2 * k) / 5.0).det_cos(), 10.0 * (TAU * f64::from(2 * k) / 5.0).det_sin()]).collect();
     let lines =
         |p: &[Point]| -> Vec<Piece> { (0..p.len()).map(|k| Piece::Line { from: p[k], to: p[(k + 1) % p.len()], role: Role::Flank }).collect() };
     assert!(crossing_refusal(&Outline::new(1, lines(&star), 0.01)));

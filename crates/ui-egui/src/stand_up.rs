@@ -16,9 +16,9 @@
 //! Either says "assembly" when the file brought more than one body or a component tree. The
 //! context menu's "Turn Up Axis" fixes it any time.
 
-use solidcraft_math::det::DetMath;
 use serde_json::json;
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_math::det::DetMath;
 
 use crate::SolveApp;
 use crate::prefs::StandUpUnknown;

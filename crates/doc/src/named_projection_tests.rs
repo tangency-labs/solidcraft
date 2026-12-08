@@ -1,7 +1,7 @@
-use solidcraft_math::det::DetMath;
 use crate::{Document, ModelBody, ModelState, PlaneRef};
 use cad_values::{Plane, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 use solidcraft_sketch::{LinkGeom, LinkKind, LinkSource, Sketch};
 use std::collections::BTreeMap;
 use std::sync::Arc;

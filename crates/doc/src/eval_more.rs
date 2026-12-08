@@ -1,7 +1,6 @@
 //! Evaluation of Emboss, Rib/Web, Replace Face, Align and Remove (features built from the
 //! kernel's extrude, boolean, offset and transform operations).
 
-use solidcraft_math::det::DetMath;
 use super::*;
 use crate::EmbossFace;
 use crate::apply_point;
@@ -9,6 +8,7 @@ use crate::sheet;
 use cad_values::{Loop2, Seg2};
 use solidcraft_feature_sheet_metal::Rigid3;
 use solidcraft_geom::{Aabb3, ArcMap, Ring};
+use solidcraft_math::det::DetMath;
 
 pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
     match &f.kind {

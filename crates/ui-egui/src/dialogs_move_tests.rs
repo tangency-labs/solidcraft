@@ -1,8 +1,8 @@
 //! The Move window's main value: the one the canvas box shows and the keyboard types into.
 //! It follows the move type, because each type uses a different value.
-use solidcraft_math::det::DetMath;
 use serde_json::json;
 use solidcraft_engine::{PickMode, Session};
+use solidcraft_math::det::DetMath;
 
 use super::*;
 use crate::Services;

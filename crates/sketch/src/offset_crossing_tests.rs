@@ -2,9 +2,9 @@
 //!
 //! `pairs_bench` (ignored; run with `--ignored --nocapture`) prints the pairs and boxes each
 //! one visits on a 1000-piece outline.
-use solidcraft_math::det::DetMath;
 use super::*;
 use crate::tests::Lcg;
+use solidcraft_math::det::DetMath;
 use std::cell::Cell;
 
 thread_local! {
@@ -140,7 +140,8 @@ fn random_polygons_and_arcs_agree() {
 #[test]
 fn simple_rings_agree_and_are_not_crossing() {
     for n in [3usize, 4, 7, 50, 999, 1000] {
-        let ring: Vec<Vec2> = (0..n).map(|i| Vec2::new(50.0 * (i as f64 / n as f64 * TAU).det_cos(), 50.0 * (i as f64 / n as f64 * TAU).det_sin())).collect();
+        let ring: Vec<Vec2> =
+            (0..n).map(|i| Vec2::new(50.0 * (i as f64 / n as f64 * TAU).det_cos(), 50.0 * (i as f64 / n as f64 * TAU).det_sin())).collect();
         let outline = polygon(&ring);
         assert!(!crosses_itself(&outline, true));
         both(&outline);

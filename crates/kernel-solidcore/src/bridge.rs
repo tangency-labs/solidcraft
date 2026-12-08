@@ -16,12 +16,12 @@
 //! curvature. Open spline spans supply these derivatives directly, including at corners.
 //! Other supports and interior knots use the five-point stencils on the support.
 
-use solidcraft_math::det::DetMath;
 use solidcore_record::Vec3;
 use solidcore_record::brep::Brep;
 use solidcraft_geom::bspline::{CurveN, HPoint, NurbsSurface};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel_services::brep::eval::{CurveEval, SurfaceEval};
+use solidcraft_math::det::DetMath;
 
 use crate::body::Body;
 use crate::continuity_order::Construction;

@@ -110,7 +110,6 @@
 //! The fill's boundary is exact, whatever its inside: a station's gap is nought by construction.
 //! Input is hostile: sizes are capped and every evaluation checked; nothing here panics.
 
-use solidcraft_math::det::DetMath;
 use crate::bspline::{HPoint, MAX_SPLINE_DEGREE, NurbsSurface, SplineError, SplineResult, check_knots, invalid, segment};
 use crate::fill_general::Across;
 use crate::fill_solve::Normal;
@@ -118,6 +117,7 @@ use crate::linkage::MAX_CONTINUITY;
 use crate::prelude::*;
 use crate::spline_space::{Cond, Interpolant, Space};
 use cad_values::Vec3;
+use solidcraft_math::det::DetMath;
 
 /// Most spans of the fill's space.
 pub const MAX_ISO_SPANS: usize = 64;

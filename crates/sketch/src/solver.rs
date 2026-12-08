@@ -13,11 +13,11 @@
 //! the dense matrices: values the constructive seed placed stay constants for LM, and the rank
 //! analysis runs only on what remains.
 
-use solidcraft_math::det::DetMath;
 use cad_values::{Seg2, Vec2};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::curves::{CurveAt, CurveOrder};
+use solidcraft_math::det::DetMath;
 
 use crate::decompose::Budget;
 use crate::linalg::{Mat, Reduced, solve as lin_solve, solve_unless};
@@ -5334,8 +5334,8 @@ mod continuation_unit_tests {
 
 #[cfg(test)]
 mod typed_dimension_tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
+    use solidcraft_math::det::DetMath;
 
     #[test]
     fn failed_signed_sweep_restores_arc_orientation_and_coordinates() {
@@ -5487,8 +5487,8 @@ mod typed_dimension_tests {
 
 #[cfg(test)]
 mod touch_gap_tests {
-    use solidcraft_math::det::DetMath;
     use super::touch_gap;
+    use solidcraft_math::det::DetMath;
 
     /// #11535: an open curve that touches the other at its end (the gap y = 9t^2 - 8t^3 starts at
     /// zero with zero slope, and has its interior maximum 1.63 further on) has residual zero.

@@ -1,10 +1,10 @@
 //! `sketch.spline.control_point` at the degree it is given (#12323): open, and closed into a loop.
 
-use solidcraft_math::det::DetMath;
 use cad_values::Vec2;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::MeshGeom;
+use solidcraft_math::det::DetMath;
 use solidcraft_sketch::{CurveKind, Sketch};
 
 use crate::{EngineError, Session};

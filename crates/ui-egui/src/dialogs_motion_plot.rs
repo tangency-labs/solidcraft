@@ -3,10 +3,10 @@
 //! the step shown; and the parts that collide as the study plays (`motion.interference`). Both
 //! are worked out on a scratch copy, again only when what they are for changes.
 
-use solidcraft_math::det::DetMath;
 use crate::dialogs_assembly::stop_text;
 #[cfg(test)]
 use crate::tool_form::motion_controls::value_at;
+use solidcraft_math::det::DetMath;
 use std::hash::{Hash, Hasher};
 
 use serde_json::{Value, json};

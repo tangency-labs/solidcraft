@@ -50,8 +50,8 @@
 //! (neither is developable), a bend on the edge of a roll, and a shell's face that meets the
 //! sheet at a sharp edge but is not a plane (it is left out).
 
-use solidcraft_math::det::DetMath;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -546,8 +546,10 @@ pub(crate) fn bend_cut(v: Vec3, d: Vec3, m: Vec3, normals: (Vec3, Vec3), toward:
     let (cu, cv) = (ua.dot(m), across.dot(m));
     let lowest = (-cv).det_atan2(-cu).rem_euclid(std::f64::consts::TAU);
     let turns = [0.0, theta, if lowest <= theta { lowest } else { 0.0 }];
-    let nearest =
-        turns.iter().flat_map(|a| [r, r + t].map(|radius| (axis - v).dot(m) + radius * (a.det_cos() * cu + a.det_sin() * cv))).fold(f64::INFINITY, f64::min);
+    let nearest = turns
+        .iter()
+        .flat_map(|a| [r, r + t].map(|radius| (axis - v).dot(m) + radius * (a.det_cos() * cu + a.det_sin() * cv)))
+        .fold(f64::INFINITY, f64::min);
     Some(((gap / 2.0 - nearest) / away).max(0.0))
 }
 
@@ -3676,7 +3678,8 @@ fn chart_way(surface: &Surface, place: &Rigid3, c: Vec2, d: Vec2) -> Vec3 {
         Surface::Cone { half_angle, material_inward } => {
             let a = turned(c.y, material_inward);
             let (sin, cos) = half_angle.det_sin_cos();
-            Vec3::new(sin * a.det_cos(), sin * a.det_sin(), cos) * d.x + Vec3::new(-a.det_sin(), a.det_cos(), 0.0) * (c.x * sin * turned(d.y, material_inward))
+            Vec3::new(sin * a.det_cos(), sin * a.det_sin(), cos) * d.x
+                + Vec3::new(-a.det_sin(), a.det_cos(), 0.0) * (c.x * sin * turned(d.y, material_inward))
         }
     };
     place.vector(local)

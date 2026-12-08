@@ -1,8 +1,8 @@
 //! Thin walls against areas worked out by hand: a wall along a chain covers its length times
 //! the thickness, less what corners overlap and plus what mitres add.
 
-use solidcraft_math::det::DetMath;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 use std::f64::consts::PI;
 
 use cad_values::{Loop2, Region2, Seg2, Vec2};
@@ -240,7 +240,9 @@ fn turns(curves: &[Vec<Seg2>], closed: bool) -> Vec<f64> {
     let segs: Vec<Seg2> = curves.iter().flatten().copied().collect();
     let n = segs.len();
     (0..if closed { n } else { n - 1 })
-        .map(|i| segs[i].end_tangent().cross(segs[(i + 1) % n].start_tangent()).det_atan2(segs[i].end_tangent().dot(segs[(i + 1) % n].start_tangent())))
+        .map(|i| {
+            segs[i].end_tangent().cross(segs[(i + 1) % n].start_tangent()).det_atan2(segs[i].end_tangent().dot(segs[(i + 1) % n].start_tangent()))
+        })
         .collect()
 }
 
@@ -798,7 +800,8 @@ fn a_rounded_rectangle_with_slightly_kinked_fillets_is_one_ring() {
     let joints = turns(&curves, true);
     assert!(joints.iter().all(|a| (a.abs() - kink).abs() < 1e-9), "{joints:?}");
     let length: f64 = curves.iter().flatten().map(|s| s.length()).sum();
-    let bends: f64 = curves.iter().flatten().map(|s| s.start_tangent().cross(s.end_tangent()).det_atan2(s.start_tangent().dot(s.end_tangent()))).sum();
+    let bends: f64 =
+        curves.iter().flatten().map(|s| s.start_tangent().cross(s.end_tangent()).det_atan2(s.start_tangent().dot(s.end_tangent()))).sum();
     let corners: f64 = joints.iter().map(|a| (a / 2.0).det_tan()).sum();
     for (inside, outside) in [(0.2266, 0.0), (0.1133, 0.1133), (0.2266, 0.0199)] {
         let what = format!("{inside} + {outside}");

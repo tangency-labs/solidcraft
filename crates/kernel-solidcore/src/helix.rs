@@ -1,9 +1,9 @@
 //! Helical sweeps (coils, springs) and lofts to a point (pyramids, cones).
 
-use solidcraft_math::det::DetMath;
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_geom::Mesh;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 
 use crate::body::Body;
 use crate::{KernelError, Result};
@@ -260,9 +260,9 @@ pub fn loft_to_point_with_rails(plane: &Plane, lp: &Loop2, apex: Vec3, rails: &[
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
     use solidcore_record::Seg2;
+    use solidcraft_math::det::DetMath;
 
     /// A plane across the axis (a circle on XY, axis Z): the speed across the plane is the rise
     /// alone, pitch / 2π, one sign everywhere, so it sweeps (a twisted extrusion). The axial plane

@@ -1,7 +1,7 @@
-use solidcraft_math::det::DetMath;
 use super::*;
 use crate::space_mouse::Motion;
 use egui::vec2;
+use solidcraft_math::det::DetMath;
 
 fn boat() -> &'static Model {
     model().expect("the built-in model reads")

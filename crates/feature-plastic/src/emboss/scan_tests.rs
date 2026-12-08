@@ -4,10 +4,10 @@
 //! tolerance, with doublons, degenerate segments and numbers that are not finite or are huge. The
 //! counts of the work each does are printed by the ignored bench.
 
-use solidcraft_math::det::DetMath;
 use super::scan::{self, count};
 use super::*;
 use solidcraft_kernel::numbered::number_regions;
+use solidcraft_math::det::DetMath;
 use solidcraft_math::prelude::*;
 use std::fmt::Debug;
 

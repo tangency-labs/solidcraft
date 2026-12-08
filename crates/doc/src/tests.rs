@@ -1,7 +1,7 @@
-use solidcraft_math::det::DetMath;
 use cad_values::{Plane, Vec2, Vec3};
 use solidcraft_geom::Vec3Geom;
 use solidcraft_kernel::measure;
+use solidcraft_math::det::DetMath;
 use solidcraft_sketch::{ConstraintKind, Sketch};
 
 use crate::*;

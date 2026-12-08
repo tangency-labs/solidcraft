@@ -933,7 +933,8 @@ fn assert_within(name: &str, chain: &[Point], at: &dyn Fn(f64) -> Point, from: f
     let slack = 1e-12 * (1.0 + size);
     // A chord's sag is about an eighth of the second difference of its neighbours; a quarter is
     // taken.
-    let sag = dense.windows(3).map(|w| (w[0][0] - 2.0 * w[1][0] + w[2][0]).det_hypot(w[0][1] - 2.0 * w[1][1] + w[2][1])).fold(0.0_f64, f64::max) / 4.0;
+    let sag =
+        dense.windows(3).map(|w| (w[0][0] - 2.0 * w[1][0] + w[2][0]).det_hypot(w[0][1] - 2.0 * w[1][1] + w[2][1])).fold(0.0_f64, f64::max) / 4.0;
     let mut k = 0;
     for (i, &p) in dense.iter().enumerate() {
         let d = to_polyline(p, chain, &mut k);

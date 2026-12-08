@@ -1,7 +1,7 @@
-use solidcraft_math::det::DetMath;
 use cad_values::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::paper::{Dashes, Group, Item, ObjectKind, Picture, Scene};
+use solidcraft_math::det::DetMath;
 
 use super::*;
 

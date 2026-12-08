@@ -5,8 +5,8 @@
 //! it rests in (slide), and the gauge beside it rises and falls (pull up, press down).
 //! It's a generic cap on a round base, drawn in code, not any maker's device.
 
-use solidcraft_math::det::DetMath;
 use egui::{Pos2, Shape, Stroke};
+use solidcraft_math::det::DetMath;
 use solidcraft_space_mouse::{Calibration, Kind, Step};
 
 #[cfg(test)]
@@ -428,8 +428,8 @@ fn ring(radius: f32, height: f32) -> Vec<P3> {
 }
 
 pub(crate) mod ball {
-    use solidcraft_math::det::DetMath;
     use egui::{Pos2, Shape, Stroke};
+    use solidcraft_math::det::DetMath;
 
     use super::{BASE_HEIGHT, BASE_RADIUS, P3, add, apply, dot, eye, hull, ring, rotate_x, rotate_y, rotate_z, scaled, view};
 

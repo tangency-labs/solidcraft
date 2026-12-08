@@ -6,10 +6,10 @@
 //! green mask, lighter where copper runs under it, exposed copper tinned or gold, white print.
 //! The image is display only; nothing is decided from it.
 
-use solidcraft_math::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_io::{Geom2, MAX_DRAWING_BYTES};
 use solidcraft_kernel::api::record::Vec2;
+use solidcraft_math::det::DetMath;
 use tiny_skia::{FillRule, Mask, Path, PathBuilder, Transform};
 
 use super::board_import::{CMD, fetch, run};

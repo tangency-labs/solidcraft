@@ -2,8 +2,8 @@
 //! from the construction — and everything it cannot hold is an error rather than a quiet
 //! approximation.
 
-use solidcraft_math::det::DetMath;
 use super::*;
+use solidcraft_math::det::DetMath;
 
 /// The angle between two vectors, in degrees.
 fn angle_deg(a: Vec3, b: Vec3) -> f64 {

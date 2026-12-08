@@ -177,7 +177,8 @@ fn outline_loop_typed(teeth: u32, pitch: f64, tooth: &[Piece], top: f64, turn: f
         };
         piece_segs(piece, tolerance, &mut template, &mut points)?;
         // Where the piece starts, when that is a point of the largest circle.
-        let corner = template.get(first).and_then(seg_start).filter(|p| (p.x.det_hypot(p.y) - top).abs() <= 1e-6 * (1.0 + top)).map(|p| p.y.det_atan2(p.x));
+        let corner =
+            template.get(first).and_then(seg_start).filter(|p| (p.x.det_hypot(p.y) - top).abs() <= 1e-6 * (1.0 + top)).map(|p| p.y.det_atan2(p.x));
         one.push(LoopPiece {
             top: arc_on_top.is_some(),
             role: piece.role(),

@@ -1,8 +1,8 @@
 //! Technical weld sections, in the specification's 176 × 120 drawing coordinates.
 //! These are illustrations only; dimension hit targets focus the corresponding form field.
 
-use solidcraft_math::det::DetMath;
 use egui::{Color32, FontId, Painter, Pos2, Sense, Shape, Stroke, TextFormat, Vec2, pos2, vec2};
+use solidcraft_math::det::DetMath;
 use solidcraft_theme::Tokens;
 
 pub(crate) use solidcraft_panel_layout::form::weld::{FigureState, SizeFigure};

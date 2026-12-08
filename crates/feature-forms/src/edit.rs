@@ -341,8 +341,8 @@ impl Cage {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::super::primitives::Parameters;
+    use solidcraft_math::det::DetMath;
     #[test]
     fn hierarchical_face_extrusion_replays_after_serialization_and_refinement() {
         use super::super::hierarchy::Hierarchy;

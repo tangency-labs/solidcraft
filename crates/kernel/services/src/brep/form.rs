@@ -18,9 +18,9 @@
 //! axis; a sphere the arcs times arcs of latitude (from `−π/2` to `π/2`); a torus the arcs times
 //! the arcs of its tube. A line is the degree-1 B-spline on its own parameter.
 
-use solidcraft_math::det::DetMath;
 use super::{Curve, Frame, Surface};
 use cad_values::Vec3;
+use solidcraft_math::det::DetMath;
 use solidcraft_math::prelude::*;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_8, TAU};
 

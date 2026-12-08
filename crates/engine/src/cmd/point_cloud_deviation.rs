@@ -339,8 +339,8 @@ fn deviation(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use serde_json::{Value, json};
+    use solidcraft_math::det::DetMath;
 
     use super::sample_step;
     use crate::Session;

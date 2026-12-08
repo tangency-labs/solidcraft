@@ -17,11 +17,11 @@
 //! profile points, joined by the mesh's edges into a chain), and a clamped cubic B-spline through that profile, with
 //! as few control points as will do, holds every vertex within the tolerance (Mesh::exact).
 
-use solidcraft_math::det::DetMath;
 use super::geom::*;
 use super::mesh::Mesh;
 use super::paint::Group;
 use super::par::par_map;
+use solidcraft_math::det::DetMath;
 use std::collections::HashMap;
 
 /// A facet belongs to an extrusion along d only when its normal is this square to d (|n . d|, about 1 degree).

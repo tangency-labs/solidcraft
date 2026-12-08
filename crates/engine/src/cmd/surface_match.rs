@@ -70,11 +70,11 @@ fn match_surface(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::Session;
     use serde_json::json;
     use solidcraft_kernel::api::record::Vec3;
+    use solidcraft_math::det::DetMath;
 
     fn run(s: &mut Session, c: &str, p: Value) -> Value {
         s.execute(c, &p).unwrap_or_else(|e| panic!("{c}: {e}"))

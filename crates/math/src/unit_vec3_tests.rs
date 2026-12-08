@@ -1,8 +1,8 @@
 //! The unit vector's tests, kept with the maths crate that re-exports it from `cad-geom`: its
 //! reading as a vector, and that `cad-geom`'s normalisation is this crate's, bit for bit.
 
-use crate::det::DetMath;
 use crate::UnitVec3;
+use crate::det::DetMath;
 use crate::prelude::*;
 use cad_values::Vec3;
 

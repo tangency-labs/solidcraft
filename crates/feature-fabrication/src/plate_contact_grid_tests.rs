@@ -1,8 +1,8 @@
 //! Parity of the grid-pre-filtered [`plate_faces`] with its old all-pairs form, and the counts
 //! that show the pairs tested drop. The old body is kept here verbatim as the reference.
 
-use solidcraft_math::det::DetMath;
 use super::*;
+use solidcraft_math::det::DetMath;
 use std::cell::Cell;
 
 thread_local! {

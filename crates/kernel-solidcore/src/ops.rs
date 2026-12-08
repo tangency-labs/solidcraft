@@ -1,11 +1,11 @@
 //! Operations on bodies: booleans, placements and splits by a plane, through SMLib. Bodies apart
 //! from each other join without any intersection work, their records side by side.
 
-use solidcraft_math::det::DetMath;
 use crate::placement::Rigid;
 use solidcore_record::Vec3;
 use solidcore_record::brep::part;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 
 use crate::body::Body;
 use crate::history::{BodyHistory, History};

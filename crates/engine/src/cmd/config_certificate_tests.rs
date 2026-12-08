@@ -1,4 +1,3 @@
-use solidcraft_math::det::DetMath;
 use crate::Session;
 use cad_values::Vec3;
 use serde_json::Value;
@@ -8,6 +7,7 @@ use solidcraft_doc::{
     config::{Column, FaceCertificate},
 };
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 
 fn run(session: &mut Session, command: &str, params: Value) -> Value {
     session.execute(command, &params).unwrap_or_else(|error| panic!("{command} {params}: {error}"))

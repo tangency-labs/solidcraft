@@ -897,8 +897,8 @@ mod imp {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use solidcore_record::Vec3;
+    use solidcraft_math::det::DetMath;
 
     use super::*;
     use crate::history::{Change, FaceOrigin};

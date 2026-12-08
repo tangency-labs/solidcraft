@@ -4,11 +4,11 @@
 //!
 //! `gap_counter` (ignored; run with `--ignored --nocapture`) measures how often the numerical
 //! solver alone mirrors a rigid sub-triangle on each family, and what the decomposition does.
-use solidcraft_math::det::DetMath;
 use super::*;
 use crate::construct::switch;
 use crate::model::{Constraint, ConstraintKind, CurveKind, Sketch};
 use crate::solver::{SolveReport, solve};
+use solidcraft_math::det::DetMath;
 
 use crate::tests::Lcg;
 

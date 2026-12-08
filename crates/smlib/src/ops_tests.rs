@@ -1,9 +1,9 @@
 //! The operations against analytic volumes and topology counts. `SMLIB_OPS_SHOTS=<dir>` also
 //! writes every result there as a native `.smb`, to render.
 
-use solidcraft_math::det::DetMath;
 use super::*;
 use crate::CheckLevel;
+use solidcraft_math::det::DetMath;
 
 /// Relative accuracy of SMLib's volume integration in these tests.
 const ACC: f64 = 1e-7;

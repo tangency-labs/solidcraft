@@ -5,7 +5,6 @@
 //! which become dimension constraints. Values are expressions ("25", "1 in", "d1 * 2"), or
 //! `name = expression`, which also defines the user parameter `name` (#7567).
 
-use solidcraft_math::det::DetMath;
 use crate::ui_kit::{Container, Surface};
 use cad_values::Vec2;
 use egui::{Pos2, vec2};
@@ -14,6 +13,7 @@ use solidcraft_engine::doc::Document;
 use solidcraft_engine::doc::expr::{Kind as ValueKind, definition};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_kernel::planar as arcs;
+use solidcraft_math::det::DetMath;
 
 use crate::SolveApp;
 use crate::tools::Tool;

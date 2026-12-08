@@ -496,8 +496,8 @@ impl Modelling for Occt {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
+    use solidcraft_math::det::DetMath;
 
     /// `$op` in the router's order (crates/kernel's modelling.rs): Open CASCADE when chosen, else
     /// solidcore's own.

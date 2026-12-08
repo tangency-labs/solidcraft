@@ -1,8 +1,8 @@
 //! Native routing for view-tab drags. The strips report client coordinates and the
 //! source translates its captured pointer to desktop pixels before hit testing.
 
-use solidcraft_math::det::DetMath;
 use egui::{Align2, Context, Id, LayerId, Order, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
+use solidcraft_math::det::DetMath;
 use solidcraft_theme::Tokens;
 use solidcraft_views::{DesignView, WindowId};
 
@@ -1183,7 +1183,8 @@ fn morph(ctx: &Context, view: u64, origin: Rect, goal: Rect, form: Form, pointer
         Form::Window => 0.2,
     };
     let progress = if move_enabled { ((now - state.began) / duration).clamp(0.0, 1.0) as f32 } else { 1.0 };
-    let spring = if progress >= 1.0 { 1.0 } else { (1.0 - (1.0 + 7.0 * progress) * (-7.0 * progress).det_exp()) / (1.0 - 8.0 * (-7.0_f32).det_exp()) };
+    let spring =
+        if progress >= 1.0 { 1.0 } else { (1.0 - (1.0 + 7.0 * progress) * (-7.0 * progress).det_exp()) / (1.0 - 8.0 * (-7.0_f32).det_exp()) };
     state.rect = lerp_rect(state.from, goal, spring);
     state.detail = egui::lerp(state.from_detail..=if form == Form::Tab { 0.0 } else { 1.0 }, spring);
     state.tilt = if move_enabled && form == Form::Window {

@@ -8,7 +8,6 @@
 //!
 //! Call on validated records. Evaluation of a well-formed record never panics: a point that
 //! cannot be had (a vanishing weight, a Newton step that does not converge) is `None`.
-use solidcraft_math::det::DetMath;
 use super::normal_section::normal_section;
 use super::{Curve, Frame, Surface};
 use crate::plan_glue::partials::{Partials, tabulate, trig_derivative};
@@ -16,6 +15,7 @@ use crate::plan_glue::uv::{self, Domain};
 use crate::plan_glue::{EvalCurve, EvalSurface, MAX_EVAL_KNOTS, MAX_EVAL_POINTS, from_kernel, from_kernel3, to_kernel};
 use cad_values::Vec3;
 use solidcore_record::brep::MAX_SPLINE_DEGREE;
+use solidcraft_math::det::DetMath;
 use solidcraft_math::prelude::*;
 use std::f64::consts::{FRAC_PI_2, TAU};
 

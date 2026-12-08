@@ -1,8 +1,8 @@
 //! The sweeps through SMLib ([`crate::smlib_sweeps`]): analytic volumes, and the history and
 //! construction sources the builders' vocabulary gives each face.
 
-use solidcraft_math::det::DetMath;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -475,8 +475,9 @@ fn a_twisted_sweep_builds_circles_about_its_path_as_exact_cylinders() {
     // A hexagon (circumradius 2.5, across flats 4.33, clear of the extruded tube's r 2) with the
     // same bore, twisted 30 degrees: the hexagon's walls are skinned, the bore cut as the exact
     // cylinder and named by its circle. The join is A + B less A's ring over 1.25.
-    let hex =
-        Loop2::polygon(&(0..6).map(|i| Vec2::new(2.5 * (f64::from(i) * PI / 3.0).det_cos(), 2.5 * (f64::from(i) * PI / 3.0).det_sin())).collect::<Vec<_>>());
+    let hex = Loop2::polygon(
+        &(0..6).map(|i| Vec2::new(2.5 * (f64::from(i) * PI / 3.0).det_cos(), 2.5 * (f64::from(i) * PI / 3.0).det_sin())).collect::<Vec<_>>(),
+    );
     let hexed = Region2 { outer: hex, holes: vec![Loop2::circle(Vec2::ZERO, 1.5)] };
     let ctl = crate::SweepControl { twist: 30f64.to_radians(), ..Default::default() };
     let b = crate::sweep_with(&Plane::XY, &hexed, &up, &ctl).unwrap();

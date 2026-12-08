@@ -1099,10 +1099,10 @@ pub fn capture_profile_selection(ss: &SolvedSketch, indices: &[usize]) -> Result
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
-    use solidcraft_math::det::DetMath;
     use super::*;
     use cad_values::{Plane, Vec2};
     use serde_json::json;
+    use solidcraft_math::det::DetMath;
     use solidcraft_sketch::{Sketch, find_profiles, solve};
 
     fn rounded_source(sketch: &mut Sketch, radius: f64) -> Vec<(String, bool)> {

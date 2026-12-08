@@ -8,7 +8,6 @@
 //! (a gear's teeth): such copies often lie on one surface of revolution about that axis. Each candidate collects the
 //! groups whose vertices it holds; the candidate holding the most area wins and its groups are taken, then the next.
 
-use solidcraft_math::det::DetMath;
 use super::fit::{Fit, fit_region_as};
 use super::geom::*;
 use super::grow::tolerances;
@@ -17,6 +16,7 @@ use super::paint::Group;
 use super::par::par_map;
 use super::surface::{Kind, Surface};
 use super::watch::Watch;
+use solidcraft_math::det::DetMath;
 use std::collections::BTreeSet;
 
 /// A group lies on a surface when every vertex is within this many times its own fit's largest deviation of it (it

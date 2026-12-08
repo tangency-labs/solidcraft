@@ -3,12 +3,12 @@
 //! round the profiles is outlined where it is built. On a cylinder the marker is held to what OK
 //! builds.
 
-use solidcraft_math::det::DetMath;
 use cad_values::Vec3;
 use serde_json::json;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::FeatureKind;
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_math::det::DetMath;
 
 use super::{angle_of, nearer};
 use crate::dialogs::Kind;

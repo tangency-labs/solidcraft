@@ -1,8 +1,8 @@
-use solidcraft_math::det::DetMath;
 use super::*;
 use crate::{Body, BoolOp, ExportBody, StepHeader, boolean, box_solid, cylinder, fillet, iges_export_bodies, measure, sphere, torus};
 use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 
 fn rel(a: f64, b: f64) -> f64 {
     (a - b).abs() / b.abs().max(1e-9)

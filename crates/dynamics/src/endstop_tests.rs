@@ -4,8 +4,8 @@
 //! takes out (linear with a return spring, quadratic to the end of its stroke, tabulated), a
 //! compliant stop's half period, and hostile input.
 
-use solidcraft_math::det::DetMath;
 use crate::*;
+use solidcraft_math::det::DetMath;
 
 const G: f64 = STANDARD_GRAVITY;
 

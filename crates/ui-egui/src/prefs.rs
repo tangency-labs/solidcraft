@@ -1,9 +1,9 @@
 //! Grouped preferences composed with the shared UI kit. Changes apply immediately; Cancel
 //! restores the opening snapshot, Apply keeps editing, and Defaults affects the current page.
 
-use solidcraft_math::det::DetMath;
 use crate::ui_kit::BackingTooltipExt as _;
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_math::det::DetMath;
 use std::collections::BTreeMap;
 
 use cad_values::Vec3;
@@ -15635,9 +15635,9 @@ mod graphics_preset_tests {
 
 #[cfg(test)]
 mod perspective_fov_tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
     use egui::{Event, Key, Modifiers, PointerButton, pos2};
+    use solidcraft_math::det::DetMath;
 
     fn press(h: &mut crate::scenario::Harness, at: egui::Pos2, pressed: bool) {
         h.app.synthetic.push(Event::PointerMoved(at));

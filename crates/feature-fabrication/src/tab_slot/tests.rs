@@ -1,9 +1,9 @@
 //! Design 16.1's layout and laser outline cases; every number is from the design's rules
 //! (`v2-numbers.py`, or the `python3 -I` sums named beside them).
 
-use solidcraft_math::det::DetMath;
 use super::*;
 use solidcraft_kernel::affine::region_extent_along;
+use solidcraft_math::det::DetMath;
 
 const LASER: f64 = 0.7; // laser_g_min(0.1, 0.5)
 

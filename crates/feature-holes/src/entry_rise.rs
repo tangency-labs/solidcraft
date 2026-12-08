@@ -6,10 +6,10 @@
 
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
-use solidcraft_math::det::DetMath;
 use cad_values::Vec3;
 use solidcore_record::brep::{MAX_SPLINE_DEGREE, Surface};
 use solidcraft_kernel::probe::{self, BodyProbe, SurfaceEval};
+use solidcraft_math::det::DetMath;
 use solidcraft_math::prelude::*;
 
 /// An analytic face surface in plain data for entry-rise queries.

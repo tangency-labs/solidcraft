@@ -3188,9 +3188,9 @@ mod parse_tests;
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::naming::{NameCell, edge_name_index, vertex_name_index};
+    use solidcraft_math::det::DetMath;
 
     #[test]
     fn old_sphere_numbers_require_their_saved_face_edge_or_vertex_picks() {

@@ -56,7 +56,6 @@
 //! condition is: the kernel's fitters through the ends fix an end derivative, length and all,
 //! where a smooth join here fixes only the direction and leaves its length to the fit.
 
-use solidcraft_math::det::DetMath;
 use crate::Refused;
 use crate::bound::{self, exact};
 use crate::bspline::{self, MAX_DEGREE};
@@ -66,6 +65,7 @@ use crate::{MAX_CURVE_POINTS, MAX_LENGTH, in_range};
 use cad_values::{MAX_BEZIER_CTRL, Vec2};
 use solidcraft_kernel::affine::solve_banded;
 use solidcraft_kernel::curves::{self, Spline as KernelSpline};
+use solidcraft_math::det::DetMath;
 use solidcraft_math::interval::{gamma, next_up};
 use solidcraft_math::prelude::*;
 

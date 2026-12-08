@@ -2,8 +2,8 @@
 //! inputs (geometry picked in the viewport, never typed), then runs its command; it never
 //! changes the design itself. Things selected before the command starts become its input.
 
-use solidcraft_math::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_math::det::DetMath;
 use std::hash::{Hash, Hasher};
 
 use serde_json::{Map, Value, json};
@@ -15690,9 +15690,9 @@ mod section_plane_tests {
 
 #[cfg(test)]
 mod fillet_chain_pick_tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::scenario::Harness;
+    use solidcraft_math::det::DetMath;
 
     #[test]
     fn fillet_and_chamfer_dialogs_accept_tangent_chain_through_a_small_chamfer_fillet_arc() {

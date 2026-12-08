@@ -1,8 +1,8 @@
-use solidcraft_math::det::DetMath;
 use crate::test_support::run_all;
 use cad_values::Vec3;
 use serde_json::json;
 use solidcraft_engine::Session;
+use solidcraft_math::det::DetMath;
 
 use super::*;
 use crate::Services;

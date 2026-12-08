@@ -1,9 +1,9 @@
 //! Booleans of bodies with faces in a common plane. Every expected volume is what the two bodies
 //! define.
 #![allow(clippy::unwrap_used, clippy::panic)]
-use solidcraft_math::det::DetMath;
 use crate::*;
 use solidcore_record::Vec3;
+use solidcraft_math::det::DetMath;
 
 /// An l x w x h block with two bottom edges chamfered by 1 mm: no prism along any axis, so
 /// its booleans are not done on sections.

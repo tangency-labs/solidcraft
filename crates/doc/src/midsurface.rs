@@ -3210,10 +3210,10 @@ pub fn surface_bodies(sheets: &[Sheet], sew: bool) -> Result<Vec<Body>> {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
     use cad_values::{Loop2, Vec2};
     use solidcraft_kernel::extrude;
+    use solidcraft_math::det::DetMath;
     use std::f64::consts::{FRAC_PI_2, PI};
 
     fn rect(w: f64, h: f64) -> Region2 {

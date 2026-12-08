@@ -2,9 +2,9 @@
 //! (0,0,0)–(160,100,6) and `Wall` (20,30,6)–(140,36,66), `t = 6`. Every number is worked by hand
 //! beside its assertion.
 
-use solidcraft_math::det::DetMath;
 use super::*;
 use solidcraft_math::MAX_BEZIER_CTRL;
+use solidcraft_math::det::DetMath;
 
 fn plane(px: f64, py: f64, pz: f64, nx: f64, ny: f64, nz: f64) -> Plane {
     Plane::through(Vec3::new(px, py, pz), Vec3::new(nx, ny, nz)).expect("plane")

@@ -5,8 +5,8 @@
 //! before the click. Joints and drives preview on the placed (world) model: the moving
 //! component shows where it goes, and with Animate the joint plays its motion.
 
-use solidcraft_math::det::DetMath;
 use crate::ui_kit::type_face::RichTextExt as _;
+use solidcraft_math::det::DetMath;
 use std::collections::{HashMap, HashSet};
 
 use crate::dialogs::tool_body::ToolBody;

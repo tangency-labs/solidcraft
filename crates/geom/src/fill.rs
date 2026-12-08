@@ -10,11 +10,11 @@
 //! B-spline curve, eq. 3.4: control values at the knot averages reproduce a linear function),
 //! A2.1 (span search).
 
-use solidcraft_math::det::DetMath;
 use crate::bspline::{Dir, HPoint, NurbsSurface, Side, SplineError, SplineResult, find_span, invalid, local_basis_array};
 use crate::fill_solve::Band;
 use crate::prelude::*;
 use cad_values::Vec3;
+use solidcraft_math::det::DetMath;
 
 /// Most loop points a fill takes.
 pub const MAX_LOOP_POINTS: usize = 8192;
@@ -760,8 +760,8 @@ impl Grid {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
+    use solidcraft_math::det::DetMath;
 
     /// The closed polygon through `corners` in space, side `k` from corner `k` to `k+1`.
     fn polygon3(corners: &[Vec3]) -> impl FnMut(usize, f64) -> Option<Vec3> + '_ {

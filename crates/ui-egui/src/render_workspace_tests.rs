@@ -1,8 +1,8 @@
-use solidcraft_math::det::DetMath;
 use super::*;
 use crate::scenario::Harness;
 use egui::Color32;
 use solidcraft_engine::Session;
+use solidcraft_math::det::DetMath;
 
 #[test]
 fn scoped_render_projection_uses_pending_view_options_before_paint() {

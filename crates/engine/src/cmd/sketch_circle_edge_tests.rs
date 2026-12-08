@@ -4,11 +4,11 @@
 //! inside the other); it drives that distance, follows its parameter, and survives undo and
 //! reopening.
 
-use solidcraft_math::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::Vec2;
+use solidcraft_math::det::DetMath;
 
 use crate::Session;
 

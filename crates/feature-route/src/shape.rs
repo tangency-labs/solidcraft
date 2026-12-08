@@ -10,9 +10,9 @@
 //! What the shape is then checked for: its tightest bends against the cable's minimum radius,
 //! and parts of it that come nearer each other than the cable's diameter (self-contact).
 
-use solidcraft_math::det::DetMath;
 use cad_values::Vec3;
 use solidcraft_math::Vec3Geom;
+use solidcraft_math::det::DetMath;
 
 /// How an anchor holds the cable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1166,8 +1166,8 @@ fn lu_solve(a: &mut [f64], n: usize, mut b: Vec<f64>) -> Option<Vec<f64>> {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
+    use solidcraft_math::det::DetMath;
 
     fn v(x: f64, y: f64, z: f64) -> Vec3 {
         Vec3::new(x, y, z)

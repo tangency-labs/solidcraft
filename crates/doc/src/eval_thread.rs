@@ -8,10 +8,10 @@
 //! from the words that designation comes to on each rebuild until it is edited (its
 //! `series_from_designation`, [`crate::thread_forms::formless_series`]).
 
-use solidcraft_math::det::DetMath;
 use super::*;
 use crate::thread_forms::{self as forms, ScrewThread, SteepFlank, ThreadGroove, ThreadGroup, ThreadHand, ThreadItem, ThreadTip};
 use solidcraft_kernel::threads::TipStandard;
+use solidcraft_math::det::DetMath;
 
 /// A thread: on which cylinder, its thread, and the threaded part of the axis.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1895,8 +1895,8 @@ pub(super) fn replace_empty_trim_for_test(value: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
+    use solidcraft_math::det::DetMath;
     use std::cell::Cell;
 
     thread_local! {

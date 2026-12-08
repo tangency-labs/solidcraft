@@ -5,9 +5,9 @@
 //! and its sweep, every line its direction, every point its side of its lines.
 //! Deterministic (fixed LCG seeds), no timing.
 
-use solidcraft_math::det::DetMath;
 use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 
 use crate::construct::{Placement, seed};
 use crate::decompose::Budget;

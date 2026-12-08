@@ -1058,8 +1058,8 @@ fn integrate(seg: &Seg2, f: impl Fn(&Seg2, f64) -> f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use crate::det::DetMath;
     use super::*;
+    use crate::det::DetMath;
 
     fn square(x: f64, y: f64, size: f64) -> Loop2 {
         Loop2::polygon(&[Vec2::new(x, y), Vec2::new(x + size, y), Vec2::new(x + size, y + size), Vec2::new(x, y + size)])

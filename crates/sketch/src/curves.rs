@@ -2,8 +2,8 @@
 //! control points) and conics (rational quadratic Béziers). Evaluation works on positions so
 //! the solver can use it with trial values.
 
-use solidcraft_math::det::DetMath;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 use std::f64::consts::TAU;
 
 use cad_values::{Vec2, Vec3};
@@ -839,8 +839,8 @@ pub fn polyline_signed_dist(poly: &[Vec2], q: Vec2) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
+    use solidcraft_math::det::DetMath;
 
     #[test]
     fn an_arc_s_spline_lies_on_its_circle_from_end_to_end() {

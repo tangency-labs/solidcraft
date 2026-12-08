@@ -3,8 +3,8 @@
 //! (1 − π/4) r².
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use solidcraft_math::det::DetMath;
 use super::*;
+use solidcraft_math::det::DetMath;
 use std::f64::consts::PI;
 
 const SPANDREL: f64 = 1.0 - PI / 4.0;

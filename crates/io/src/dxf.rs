@@ -5,10 +5,10 @@
 //! arcs and points (free-form curves as polylines); the flat pattern's drawing, with ELLIPSE and SPLINE, is
 //! [`crate::write_dxf_file`].
 
-use solidcraft_math::det::DetMath;
 use cad_values::{MAX_BEZIER_DEGREE, Vec2};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::dxf::import::{scale_point, scale_value};
+use solidcraft_math::det::DetMath;
 
 use crate::sketch2d::{Geom2, MAX_DRAWING_BYTES, MAX_ENTITIES, bulge_arc};
 // Shared X2 model; the partial reader below consumes the real metadata API.
@@ -1667,7 +1667,9 @@ impl Affine {
                 let w = u.perp() * (minor / u.len().max(1e-300));
                 match self.uniform() {
                     Some(s) => Geom2::Ellipse { c: self.p(*c), major: self.p(*major), minor: minor * s },
-                    None => self.sampled(&|t| *c + u * (t * std::f64::consts::TAU).det_cos() + w * (t * std::f64::consts::TAU).det_sin(), true, work)?,
+                    None => {
+                        self.sampled(&|t| *c + u * (t * std::f64::consts::TAU).det_cos() + w * (t * std::f64::consts::TAU).det_sin(), true, work)?
+                    }
                 }
             }
             Geom2::Spline { pts, control, degree } => {

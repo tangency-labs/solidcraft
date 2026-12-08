@@ -2,9 +2,9 @@
 //! first, every point of the weld in a pass, no pass in a part, the cap standing proud; one pass
 //! holding the whole weld; the same passes in a turned frame; layouts refused.
 
-use solidcraft_math::det::DetMath;
 use cad_values::Vec3;
 use solidcraft_kernel::profiles::ProfileCurve;
+use solidcraft_math::det::DetMath;
 
 use super::*;
 

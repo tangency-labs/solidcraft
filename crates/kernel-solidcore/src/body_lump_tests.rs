@@ -1,6 +1,6 @@
-use solidcraft_math::det::DetMath;
 use super::*;
 use crate::{BoolOp, boolean, box_solid, measure, sphere, step_export, step_import};
+use solidcraft_math::det::DetMath;
 
 fn cube(half: f64) -> Body {
     box_solid(Vec3::new(-half, -half, -half), Vec3::new(half, half, half)).unwrap()

@@ -1,4 +1,3 @@
-use solidcraft_math::det::DetMath;
 use super::*;
 use crate::cmd::{Part, command_specs, find_command};
 use crate::tests::Folder;
@@ -7,6 +6,7 @@ use solidcraft_doc::drawing::{Units, Updates, template};
 use solidcraft_doc::ids::IdSource;
 use solidcraft_geom::cell::Projection;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
     s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"))

@@ -2,10 +2,10 @@
 //! planar geometry — included 3D edges, curves projected onto surfaces, intersection curves.
 //! They are reference geometry: drawn and usable as paths, not part of profiles or the solver.
 
-use solidcraft_math::det::DetMath;
 use cad_values::{Plane, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 
 use crate::link::{Link, LinkGeom, LinkKind, LinkSource};
 use crate::model::{Result, Sketch, SketchError, in_range3, radius_in_range};
@@ -966,8 +966,8 @@ pub(crate) fn over_plane_arc_point(arc: &WireArc, plane: &Plane, q: Vec2, near: 
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use cad_values::Vec2;
+    use solidcraft_math::det::DetMath;
 
     use super::*;
 
@@ -1019,7 +1019,8 @@ mod tests {
     /// the closing point as everywhere else; an open one keeps its mirrored end tangents.
     #[test]
     fn a_closed_spline_is_smooth_where_it_closes() {
-        let ring: Vec<Vec3> = (0..=12).map(|k| f64::from(k) * std::f64::consts::TAU / 12.0).map(|a| Vec3::new(a.det_cos(), a.det_sin(), 0.0)).collect();
+        let ring: Vec<Vec3> =
+            (0..=12).map(|k| f64::from(k) * std::f64::consts::TAU / 12.0).map(|a| Vec3::new(a.det_cos(), a.det_sin(), 0.0)).collect();
         let pts = fit_polyline(&ring);
         let dir = |a: Vec3, b: Vec3| (b - a).normalized().unwrap();
         let n = pts.len();

@@ -3,9 +3,9 @@
 //! along a line give separate shells, and near-tangent numbers from the sketch solver (a
 //! circle 1e-13 mm past the side) behave like exact ones.
 
-use solidcraft_math::det::DetMath;
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_geom::MeshGeom;
+use solidcraft_math::det::DetMath;
 
 use crate::*;
 

@@ -525,8 +525,8 @@ pub fn plan(spec: &CamSpec) -> Result<CamPlan, CamRefusal> {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
+    use solidcraft_math::det::DetMath;
 
     fn standard_harmonic_cam(roller_radius: f64) -> CamSpec {
         CamSpec {

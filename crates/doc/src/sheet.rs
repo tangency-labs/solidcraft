@@ -10,11 +10,11 @@
 //! face of its body was made for (`face_names`). The `sheet:` face names designs saved before
 //! keep ([`sheet_face_name`]) are read here too; no sheet names a face so now.
 
-use solidcraft_math::det::DetMath;
 use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, Ring};
+use solidcraft_math::det::DetMath;
 
 use crate::expr::{self, Kind, Value};
 use crate::{DocError, Document, Result};

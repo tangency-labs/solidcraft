@@ -1,6 +1,6 @@
-use solidcraft_math::det::DetMath;
 use super::*;
 use cad_values::Vec3;
+use solidcraft_math::det::DetMath;
 
 use crate::Vec3Geom;
 

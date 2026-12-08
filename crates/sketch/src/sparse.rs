@@ -332,9 +332,9 @@ pub(crate) struct Slots {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::linalg::{Mat, solve};
+    use solidcraft_math::det::DetMath;
 
     /// A chain of unknowns, each tied to the next: tridiagonal, no fill.
     #[test]

@@ -1,8 +1,8 @@
 //! Analytical verification and hostile-input tests for `inspect.tolerance_stack` (#24699).
 
-use solidcraft_math::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
+use solidcraft_math::det::DetMath;
 
 use crate::Session;
 

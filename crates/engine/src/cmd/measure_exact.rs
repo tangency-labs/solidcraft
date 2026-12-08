@@ -9,12 +9,12 @@
 //! less its holes'. The display mesh's polygon for a round hole runs inside the circle, so
 //! the mesh's holes are too small and the face reads too big.
 
-use solidcraft_math::det::DetMath;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Mesh, UnitVec3};
 use solidcraft_kernel::api::record::Vec3;
 use solidcraft_kernel::api::record::brep::Curve;
 use solidcraft_kernel::{Body, FaceSurface};
+use solidcraft_math::det::DetMath;
 
 /// The area of the patch of faces `patch` of `body`, worked out on the surface behind
 /// them: a flat patch, a cylinder's band, or a sphere. `None` where the surface does not

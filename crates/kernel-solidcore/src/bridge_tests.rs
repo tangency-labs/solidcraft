@@ -1,9 +1,9 @@
 //! Tests of the bridge core: the support surface's shape is read off a real body, and a bridge's
 //! continuity is measured back off the surface it built.
 
-use solidcraft_math::det::DetMath;
 use super::*;
 use crate::{box_solid, cylinder};
+use solidcraft_math::det::DetMath;
 
 #[test]
 fn nearest_distance_uses_a_point_on_the_curve_not_its_chord() {

@@ -4,8 +4,8 @@
 //! (`solidcraft_space_mouse::Wizard`), and saves what it found for the device it started with.
 //! The window closes with Preferences, and when another device (or none) is read instead.
 
-use solidcraft_math::det::DetMath;
 use crate::ui_kit::BackingTooltipExt as _;
+use solidcraft_math::det::DetMath;
 use solidcraft_space_mouse::{Calibration, Kind, Problem, Stage, Wizard};
 
 use crate::SolveApp;

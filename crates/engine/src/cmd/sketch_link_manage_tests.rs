@@ -2,12 +2,12 @@
 //! status, removing members and whole links, hiding, freezing, pending moves, repair and linked
 //! design files.
 
-use solidcraft_math::det::DetMath;
 use super::Vec2;
 use crate::Session;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 use solidcraft_sketch::{CurveKind, LinkGeom, Sketch};
 
 #[test]

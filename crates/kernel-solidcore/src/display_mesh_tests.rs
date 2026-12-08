@@ -1,8 +1,8 @@
 //! The display mesh of a large body with small radii: bends and holes look round, the mesh
 //! stays closed, and the cost stays bounded.
 
-use solidcraft_math::det::DetMath;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 

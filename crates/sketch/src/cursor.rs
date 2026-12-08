@@ -1,6 +1,5 @@
 //! Feasible cursor motion: optimize only within the design Jacobian's null space, then
 //! retract to the constraint manifold. Mouse error never competes with design residuals.
-use solidcraft_math::det::DetMath;
 use super::{
     ACCEPT, Hold, Layout, State, TOL, build_blocks, columns, initial_x, layout, lm_capped_with_budget, local_system, max_abs, points_on_curves,
     residual_work, system, within_budget,
@@ -12,6 +11,7 @@ use crate::{
 };
 use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 
 const MAX_VARIABLES: usize = 400;
 const MAX_STEPS: usize = 96;

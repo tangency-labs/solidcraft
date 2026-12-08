@@ -1,13 +1,13 @@
 //! Pre-selection fills every input of a command, each item going to the input that takes its
 //! type, whether the command starts from a shortcut, the toolbar or a menu.
 
-use solidcraft_math::det::DetMath;
 use crate::test_support::app_with_script as app_with;
 use cad_values::{Vec2, Vec3};
 use serde_json::json;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::{Sel, Session};
+use solidcraft_math::det::DetMath;
 
 #[test]
 fn material_selector_starts_with_the_assigned_material() {

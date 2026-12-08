@@ -1,10 +1,10 @@
 //! Equation curves (#8352): a fit point spline from formulas over the design's parameters.
 
-use solidcraft_math::det::DetMath;
 use cad_values::Vec2;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
+use solidcraft_math::det::DetMath;
 use solidcraft_sketch::{CurveKind, VariableUnit};
 
 use crate::{Session, Vec3};

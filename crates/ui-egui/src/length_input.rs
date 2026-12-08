@@ -1,11 +1,11 @@
 //! Lengths at the UI boundary. Bare values use the current design unit; explicit units and
 //! parameter expressions keep their meaning. The engine and saved geometry remain in mm.
 
-use solidcraft_math::det::DetMath;
 use solidcraft_engine::doc::{
     Document,
     expr::{Kind, unit_info},
 };
+use solidcraft_math::det::DetMath;
 
 pub(crate) fn unit(doc: &Document) -> &str {
     solidcraft_engine::doc::expr::length_unit_or_mm(&doc.units)

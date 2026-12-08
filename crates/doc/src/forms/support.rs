@@ -1,5 +1,4 @@
 //! Exact closed support boundaries, sampled only to choose an arc-length parameter.
-use solidcraft_math::det::DetMath;
 use super::{Definition, Placement, association::domain_layout};
 use crate::{DocError, Result, kernel};
 use solidcraft_feature_forms::{
@@ -9,6 +8,7 @@ use solidcraft_feature_forms::{
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::tess::SurfaceJet;
 use solidcraft_kernel::api::{Plane, Vec3};
+use solidcraft_math::det::DetMath;
 
 #[path = "support_binding.rs"]
 mod binding;

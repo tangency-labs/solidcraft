@@ -6,8 +6,8 @@
 //! `foreshortened` says a measured line isn't parallel to the view's plane, so the two differ. The
 //! view's scale and place on the sheet never change a measurement.
 
-use solidcraft_math::det::DetMath;
 use serde::{Deserialize, Serialize};
+use solidcraft_math::det::DetMath;
 
 use solidcraft_geom::EPS;
 use solidcraft_geom::drawing_view::{Invalid, PARALLEL};

@@ -949,11 +949,11 @@ fn normalized(value: i16) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::Services;
     use solidcraft_engine::Session;
     use solidcraft_engine::geom::prelude::*;
+    use solidcraft_math::det::DetMath;
     use solidcraft_viewport::Camera;
 
     /// The camera math the page applies the motion with (`navigation::device`): `sketch` keeps

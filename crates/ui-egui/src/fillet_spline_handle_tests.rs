@@ -1,8 +1,8 @@
-use solidcraft_math::det::DetMath;
 use crate::scenario::Harness;
 use serde_json::{Value, json};
 use solidcraft_engine::doc::{FeatureKind, FilletStyle, kernel};
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_math::det::DetMath;
 
 /// A plate whose top narrows from 20 to 2 mm along 40 mm, against a wall behind its slanted
 /// side from z = -15 to 30 (so a blend of its front edges has no cliff to run over and is cut

@@ -1,10 +1,10 @@
 //! Tests of the multi-section blend: analytic cross-sections given as frames, and the surface
 //! measured back off the face it built (a grid of points, five-point differences along the run).
 
-use solidcraft_math::det::DetMath;
 use super::*;
 use crate::bridge::{bridge, sample_grid};
 use solidcraft_kernel_services::brep::eval::SurfaceEval;
+use solidcraft_math::det::DetMath;
 
 /// The blend's surface: it is one face.
 fn surface_of(body: &Body) -> SurfaceEval {
