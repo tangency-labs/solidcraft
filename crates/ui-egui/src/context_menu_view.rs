@@ -104,6 +104,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
         "ui.origin" => app.set_origin_shown(!app.origin_shown()),
         "ui.unsection" => drop(app.run("inspect.section", json!({"clear": true}))),
         "ui.analysisVisible" => crate::browser::set_analysis_shown(app, app.session.section_folder.is_some()),
+        "ui.nameDimension" => {
+            if let Some(constraint) = p.get("constraint").and_then(Value::as_str) {
+                crate::dim_view::name_driven(app, constraint);
+            }
+        }
         "ui.sectionView" => {
             // A face, or an origin or construction plane by its name (#28448).
             let face = p.get("face").and_then(|f| serde_json::from_value::<Sel>(f.clone()).ok());
