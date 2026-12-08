@@ -18,11 +18,12 @@
 //! A drawing view's tangent edges are wider ([`tangent_joins`]): every join whose faces meet
 //! with one tangent plane (G1) at every station, a fillet's boundary included, and never an
 //! authored split.
+use solidcore_ops::eval_curve::ExactCurve;
+use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Brep, Loop, Shell};
 use solidcraft_geom::Mesh;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_services::brep::eval::{CurveEval, SurfaceEval};
 
 use crate::body::Body;
 
@@ -106,7 +107,7 @@ pub(crate) fn tangent_joins(body: &Body, mesh: &Mesh) -> Vec<bool> {
 
 /// A face ready to evaluate: its surface and the sign that turns the natural normal outward.
 struct FaceEval {
-    surface: SurfaceEval,
+    surface: ExactSurface,
     side: f64,
 }
 
@@ -128,7 +129,7 @@ fn face_evals(record: &Brep) -> Vec<Option<FaceEval>> {
         .iter()
         .zip(forward)
         .map(|(face, forward)| {
-            let surface = SurfaceEval::new(face.parameters()).ok()?;
+            let surface = ExactSurface::new(face.parameters()).ok()?;
             Some(FaceEval { surface, side: if forward? { 1.0 } else { -1.0 } })
         })
         .collect()
@@ -207,7 +208,7 @@ fn join(record: &Brep, faces: &[Option<FaceEval>], e: usize, length: f64, work: 
     if !(t0.is_finite() && t1.is_finite() && t0 < t1 && edge.tolerance.is_finite() && edge.tolerance >= 0.) {
         return unknown;
     }
-    let curve = CurveEval::new(edge.parameters()).ok();
+    let curve = ExactCurve::read(edge.parameters()).ok();
     let (mut measured, mut smooth, mut crease, mut tangent) = (false, true, false, true);
     // The middles of the spans, then the two ends (`true`: an end, skipped where it says nothing).
     let middles = (0..STATIONS).map(|k| (t0 + (t1 - t0) * (k as f64 + 0.5) / STATIONS as f64, false));
@@ -330,7 +331,7 @@ fn whole_joins(record: &Brep, measured: &[usize], smooth: &mut [bool], mut work:
     let mut ends: std::collections::HashMap<u32, Vec<(usize, Vec<u32>, Vec3)>> = std::collections::HashMap::new();
     for &e in measured {
         let Some(edge) = record.edges.get(e) else { continue };
-        let Some(curve) = CurveEval::new(edge.parameters()).ok() else { continue };
+        let Some(curve) = ExactCurve::read(edge.parameters()).ok() else { continue };
         let mut faces: Vec<u32> = edge.uses.iter().map(|u| u.face).collect();
         faces.sort_unstable();
         faces.dedup();
@@ -675,7 +676,7 @@ mod tests {
     #[test]
     fn a_degenerate_normal_says_nothing() {
         let face = FaceEval {
-            surface: SurfaceEval::new(&Surface::Sphere {
+            surface: ExactSurface::new(&Surface::Sphere {
                 frame: solidcore_record::brep::Frame { origin: [0.; 3], x_axis: [1., 0., 0.], y_axis: [0., 1., 0.] },
                 radius: 2.,
             })
