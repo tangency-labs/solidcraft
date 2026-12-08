@@ -555,6 +555,61 @@ fn a_plane_dimension_is_a_driven_sketch_dimension_and_a_position_frame_goes_on_i
     assert!(s.doc.annotations.planes.is_empty());
 }
 
+/// RFC 0025 S3: `file.export_step {pmi: true}` writes the datums and frames as AP242 semantic PMI
+/// on the faces they control (the hole's position on its Ø dimension's cylinder), lists what it
+/// can't write yet (a datum on an edge), and the file still imports as the same box.
+#[test]
+fn step_export_with_pmi_writes_datums_and_frames_on_their_faces_and_lists_the_rest() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    for at in [[40.0, 20.0, 0.0], [0.0, 20.0, 15.0], [40.0, 40.0, 25.0]] {
+        run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": at}, "at": [0, -10]}));
+    }
+    run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"edge": {"edge": [20, 0, 30]}}, "at": [20, 40]}));
+    let made = run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": plane, "entities": [{"edge": [46, 0, 15], "body": "Box"}], "type": "diameter", "text_at": [60, 30]}),
+    );
+    let constraint = run(&mut s, "annotation.list", json!({"kind": "dimension"}))["items"][0]["id"].as_str().unwrap().to_owned();
+    assert!(made["driven"].as_bool().unwrap_or(false), "{made}");
+    run(
+        &mut s,
+        "annotation.frame.add",
+        json!({"plane": plane, "controls": {"dimension": constraint}, "at": [60, 40], "characteristic": "position", "tolerance_mm": 0.1,
+               "diameter": true, "material": "maximum", "datums": [{"letters": "A"}, {"letters": "B"}, {"letters": "C"}]}),
+    );
+    run(
+        &mut s,
+        "annotation.frame.add",
+        json!({"plane": plane, "controls": {"face": [40, 20, 0]}, "at": [0, -20], "characteristic": "flatness", "tolerance_mm": 0.05}),
+    );
+    let dir = std::env::temp_dir().join(format!("solidcraft-pmi-export-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Box.step");
+    let reply = run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+    assert_eq!((reply["pmi"]["datums"].as_u64(), reply["pmi"]["tolerances"].as_u64()), (Some(3), Some(2)), "{reply}");
+    let not_written = reply["pmi"]["not_written"].as_array().unwrap();
+    assert_eq!(not_written.len(), 1, "{reply}");
+    assert!(not_written[0].as_str().unwrap().contains("on an edge"), "{reply}");
+    let text = std::fs::read_to_string(&path).unwrap();
+    for (entity, count) in
+        [("DATUM(", 3), ("DATUM_FEATURE(", 3), ("FLATNESS_TOLERANCE(", 1), ("POSITION_TOLERANCE(", 1), ("DATUM_SYSTEM(", 1), ("TOLERANCE_ZONE(", 1)]
+    {
+        assert_eq!(text.matches(entity).count(), count, "{entity}\n{text}");
+    }
+    assert!(text.contains("GEOMETRIC_TOLERANCE_WITH_MODIFIERS((.MAXIMUM_MATERIAL_REQUIREMENT.))"), "{text}");
+    let ex = solidcraft_kernel::step_import(&text).unwrap();
+    assert_eq!(ex.bodies.len(), 1);
+    // Without `pmi` the file has none, as before.
+    let plain = dir.join("Plain.step");
+    run(&mut s, "file.export_step", json!({"path": plain.to_string_lossy()}));
+    let plain_text = std::fs::read_to_string(&plain).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(!plain_text.contains("DATUM"));
+    assert!(refused(&mut s, "file.export_step", json!({"path": plain.to_string_lossy(), "pmi": "yes"})).contains("`pmi` must be true or false"));
+}
+
 #[test]
 fn sketch_project_names_an_annotation_plane_and_a_spacing_is_measured_between_centres() {
     // RFC 0025: `sketch.project {sketch: <plane>}` brings model edges onto a plane that is never
