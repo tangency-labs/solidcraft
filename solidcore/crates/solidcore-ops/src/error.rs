@@ -50,8 +50,9 @@ pub enum Error {
     NotSolid,
     /// A body that is not a closed solid facing out, and the test it fails (the kernel's
     /// [`SolidTest`], the first that fails in the order the tests run). [`Error::NotSolid`]
-    /// stays for the calls that return it; [`crate::Body::check_solid`] and the result check of
-    /// an operation under [`crate::Contract::Proved`] return this one.
+    /// stays for the calls that return it; [`crate::Body::check_solid`], the result check of
+    /// an operation under [`crate::Contract::Proved`], and a blend's result that fails the
+    /// validity check at level 2 where its solid input passes it return this one.
     #[non_exhaustive]
     NotSolidBecause(SolidTest),
     /// No room for the operation: faces moved in or a closed sheet thickened inward leave none
@@ -502,6 +503,11 @@ pub enum Error {
         /// rails', which `least` passes only), and the kernel's fill is the corner (no other
         /// patch replaces it).
         builds: bool,
+        /// Where the rails (contact lines) of the rounds beside the corner's edges cross
+        /// them, the farthest from the vertex, when that test refused the setback asked (the
+        /// kernel's `SetbackTooShortWhy::RailsCross`); `None` where the fill's test refused
+        /// it. A setback must reach past it; `least` is this crossing then.
+        rails_cross: Option<f64>,
     },
     /// A corner's setback that does not fit on its edges, or on its rounds where a far
     /// corner cuts one (the kernel's `BlendRefusal::SetbackTooLong`): one below `largest`

@@ -4070,15 +4070,25 @@ fn toggle_model_changes(app: &mut SolveApp, index: usize) {
 /// The requests the agent's tools sent through the chat's endpoint: each one passes the gate.
 fn pump_tools(app: &mut SolveApp) {
     if let Some(tab) = app.agent_chat.target_tab().filter(|tab| *tab != app.docs.current_tab()) {
-        let SolveApp { agent_chat, docs, preferences, policy, control_held, .. } = app;
+        let SolveApp { agent_chat, docs, preferences, policy, control_held, chat_jobs, .. } = app;
         if let Some(slot) = docs.slot_for_tab_mut(tab) {
-            pump_tools_for(agent_chat, &mut slot.session, preferences, policy, &mut slot.jobs.chat_jobs.held, Some(control_held), false);
+            pump_tools_for(
+                agent_chat,
+                &mut slot.session,
+                preferences,
+                policy,
+                &mut slot.jobs.chat_jobs.held,
+                Some(control_held),
+                Some(&mut chat_jobs.held),
+                false,
+            );
         }
         return;
     }
-    pump_tools_for(&mut app.agent_chat, &mut app.session, &app.preferences, &app.policy, &mut app.chat_jobs.held, None, true);
+    pump_tools_for(&mut app.agent_chat, &mut app.session, &app.preferences, &app.policy, &mut app.chat_jobs.held, None, None, true);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pump_tools_for(
     chat: &mut AgentChat,
     session: &mut solidcraft_engine::Session,
@@ -4086,6 +4096,7 @@ fn pump_tools_for(
     policy: &crate::policy::Policy,
     out_held: &mut std::collections::VecDeque<ControlRequest>,
     mut foreground_held: Option<&mut std::collections::VecDeque<ControlRequest>>,
+    mut document_routed_held: Option<&mut std::collections::VecDeque<ControlRequest>>,
     foreground: bool,
 ) {
     let Some(rx) = chat.tools_rx.take() else { return };
@@ -4199,7 +4210,11 @@ fn pump_tools_for(
                     }
                     turn.changes += 1;
                 }
-                if let Some(fg) = foreground_held.as_deref_mut()
+                if let Some(doc_queue) = document_routed_held.as_deref_mut()
+                    && req.params.get("document").is_some_and(|v| !v.is_null())
+                {
+                    doc_queue.push_back(req);
+                } else if let Some(fg) = foreground_held.as_deref_mut()
                     && requires_foreground_in_shared_session(&req)
                 {
                     fg.push_back(req);
@@ -4493,7 +4508,7 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
                 for (endpoint, models) in chat.models_cache.drain() {
                     agent_chat.models_cache.insert(endpoint, models);
                 }
-                pump_tools_for(&mut chat, session, preferences, policy, &mut chat_jobs.held, Some(control_held), false);
+                pump_tools_for(&mut chat, session, preferences, policy, &mut chat_jobs.held, Some(control_held), None, false);
             } else if let Some(target_slot) = docs.slot_for_tab_mut(target) {
                 poll_background_events(
                     &mut chat,
@@ -4519,6 +4534,7 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
                     policy,
                     &mut target_slot.jobs.chat_jobs.held,
                     Some(control_held),
+                    Some(&mut chat_jobs.held),
                     false,
                 );
             }
@@ -4537,7 +4553,7 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
             }
             continue;
         }
-        let SolveApp { docs, preferences, policy, agent_chat, .. } = app;
+        let SolveApp { docs, preferences, policy, agent_chat, chat_jobs, .. } = app;
         let Some(slot) = docs.slot_mut(idx) else { continue };
         take_loaded_on(&mut slot.agent_chat, ctx);
         poll_background_events(&mut slot.agent_chat, &mut slot.session, &slot.cam, preferences, policy, &entries, viewport_dark, show_grid);
@@ -4548,7 +4564,16 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
         for (endpoint, models) in slot.agent_chat.models_cache.drain() {
             agent_chat.models_cache.insert(endpoint, models);
         }
-        pump_tools_for(&mut slot.agent_chat, &mut slot.session, preferences, policy, &mut slot.jobs.chat_jobs.held, None, false);
+        pump_tools_for(
+            &mut slot.agent_chat,
+            &mut slot.session,
+            preferences,
+            policy,
+            &mut slot.jobs.chat_jobs.held,
+            None,
+            Some(&mut chat_jobs.held),
+            false,
+        );
         if slot.jobs.chat_jobs.has_chat_work() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         } else if matches!(slot.agent_chat.state(), State::Busy | State::Starting) || !slot.agent_chat.held.is_empty() {
