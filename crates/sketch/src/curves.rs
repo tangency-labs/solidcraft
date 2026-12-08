@@ -145,19 +145,6 @@ pub fn arc_nurbs(o: Vec2, from: Vec2, to: Vec2) -> (Vec<Vec2>, crate::Nurbs) {
     (pts, crate::Nurbs { knots, weights })
 }
 
-/// The point on the perpendicular bisector of `a` and `b` nearest `o`: the centre of the circle
-/// through `a` and `b` closest to `o`. Leaves `o` unchanged when `a` and `b` already lie at the
-/// same distance from it, when `a` and `b` coincide, or when any coordinate is not finite.
-pub fn arc_center_on_bisector(o: Vec2, a: Vec2, b: Vec2) -> Vec2 {
-    if !(o.x.is_finite() && o.y.is_finite() && a.x.is_finite() && a.y.is_finite() && b.x.is_finite() && b.y.is_finite()) {
-        return o;
-    }
-    let Some(along) = (b - a).normalized() else { return o };
-    let mid = a.lerp(b, 0.5);
-    let projected = o - along * (o - mid).dot(along);
-    if projected.x.is_finite() && projected.y.is_finite() { projected } else { o }
-}
-
 /// The middle of the counter-clockwise arc about `o` from `start` to `end`, at the radius of
 /// `start`. `None` for an arc of no radius.
 pub fn arc_middle(o: Vec2, start: Vec2, end: Vec2) -> Option<Vec2> {
@@ -1019,25 +1006,5 @@ mod tests {
         assert!(c.iter().all(|q| (q.len() - 10.0).abs() < 1e-9));
         let e = ellipse_polyline(Vec2::ZERO, Vec2::new(5.0, 0.0), 2.0);
         assert!(e.iter().all(|q| ((q.x / 5.0).powi(2) + (q.y / 2.0).powi(2) - 1.0).abs() < 1e-9));
-    }
-
-    #[test]
-    fn arc_center_on_bisector_restores_equal_radii() {
-        // Already equidistant: centre stays put.
-        let c = Vec2::new(3.0, -2.0);
-        let a = c + Vec2::new(5.0, 0.0);
-        let b = c + Vec2::new(0.0, 5.0);
-        assert!(arc_center_on_bisector(c, a, b).dist(c) < 1e-12);
-        // One end shifted radially by 5e-5 (within import weld tolerance): centre moves onto
-        // the perpendicular bisector, making both radii equal and preserving arc orientation.
-        let a_welded = c + Vec2::new(5.00005, 0.0);
-        let moved = arc_center_on_bisector(c, a_welded, b);
-        assert!((moved.dist(a_welded) - moved.dist(b)).abs() < 1e-12);
-        assert!(moved.dist(c) < 5e-5, "minimum shift: {}", moved.dist(c));
-        assert!((a_welded - moved).cross(b - moved) > 0.0);
-        // Coincident ends or non-finite input: returns the original centre without NaN.
-        assert_eq!(arc_center_on_bisector(c, a, a), c);
-        let nan = Vec2::new(f64::NAN, 0.0);
-        assert!(arc_center_on_bisector(c, nan, b) == c);
     }
 }

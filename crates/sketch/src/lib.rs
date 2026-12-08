@@ -59,7 +59,6 @@ mod wire_solve;
 
 pub use curves::MAX_SPLINE_POINTS;
 pub use curves::ToleranceFit;
-pub use curves::arc_center_on_bisector;
 pub use curves::arc_middle;
 pub use curves::arc_nurbs;
 pub use curves::bezier_distance;

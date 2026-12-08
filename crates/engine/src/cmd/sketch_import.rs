@@ -156,7 +156,14 @@ pub(super) fn add_geometry(sk: &mut Sketch, geom: &[Geom2], f: &dyn Fn(Vec2) -> 
                     && fc.dist(f(*a)) > 1e-12
                     && let (Some(pa), Some(pb)) = (sk.sketch().point(a_i), sk.sketch().point(b_i))
                 {
-                    let c_pos = solidcraft_sketch::arc_center_on_bisector(fc, pa, pb);
+                    let c_pos = if fc.x.is_finite() && fc.y.is_finite() {
+                        solidcraft_kernel::planar::bisector_centre([pa.x, pa.y], [pb.x, pb.y], [fc.x, fc.y])
+                            .map(|[x, y]| Vec2::new(x, y))
+                            .filter(|q| q.x.is_finite() && q.y.is_finite())
+                            .unwrap_or(fc)
+                    } else {
+                        fc
+                    };
                     if c_pos.dist(pa) > 1e-12 {
                         let c_i = sk.add_point(c_pos, None)?;
                         Some(CurveKind::Arc { c: c_i, a: a_i, b: b_i })
