@@ -537,7 +537,8 @@ pub(super) fn surface_edit_solved<T>(
     let out = f(&mut sk, &mut doc)?;
     // Across a periodic chart direction a line has many images: take the one nearest its start,
     // so the drawn line goes the short way round the seam instead of a whole turn the long way.
-    if let Some(period) = chart.period()[0] {
+    // The period is the chart's (millimetres), not the surface parameter's.
+    if let Some(period) = chart.chart_period()[0] {
         for curve in &sk.curves {
             let solidcraft_sketch::CurveKind::Line { a, b } = curve.kind else { continue };
             let (Some(pa), Some(pb)) = (sk.point(a), sk.point(b)) else { continue };
@@ -6646,8 +6647,9 @@ fn surface_drag_frame(s: &mut Session, p: &Value, cmd: &str, id: u64, to: Vec2, 
     };
     let d = surface_drag(&mut sk, e, &with, from, to);
     // Across a periodic chart direction a line has many images: take the one nearest its start,
-    // so the drawn line goes the short way round the seam (as a drawn line does).
-    if let Some(period) = chart.period()[0] {
+    // so the drawn line goes the short way round the seam (as a drawn line does). The period is
+    // the chart's, in millimetres.
+    if let Some(period) = chart.chart_period()[0] {
         for curve in &sk.curves {
             let CurveKind::Line { a, b } = curve.kind else { continue };
             let (Some(pa), Some(pb)) = (sk.point(a), sk.point(b)) else { continue };

@@ -208,11 +208,17 @@ impl DimensionDraft {
         remember_axis(self.sketch, &self.entities, &params, &result);
         let param = result.get("param").and_then(serde_json::Value::as_str).ok_or("The dimension value is unavailable")?;
         let state = crate::open_meshing::session_world(&scratch);
-        let solved = state.sketch(self.sketch).ok_or("The dimension sketch is unavailable")?;
-        if !solved.report.ok() {
+        // A sketch on a curved face is solved in its chart and kept apart from the planar ones
+        // (`ModelState::surface_sketches`), so both are asked before the sketch is "unavailable".
+        let (solved_ok, sketch) = match (state.sketch(self.sketch), state.surface_sketch(self.sketch)) {
+            (Some(solved), _) => (solved.report.ok(), solved.sketch.clone()),
+            (_, Some(solved)) => (solved.report.solved(), solved.sketch.clone()),
+            _ => return Err("The dimension sketch is unavailable".into()),
+        };
+        if !solved_ok {
             return Err("That value conflicts with the sketch constraints".into());
         }
-        if let Some(kind) = solved.sketch.constraints.iter().find(|c| c.param.as_deref() == Some(param)).map(|c| &c.kind)
+        if let Some(kind) = sketch.constraints.iter().find(|c| c.param.as_deref() == Some(param)).map(|c| &c.kind)
             && !kind.is_angle()
             && let Some(value) = kind.value()
         {
@@ -541,7 +547,6 @@ struct Placement {
     path: Option<Vec<u64>>,
     pending: std::collections::BTreeMap<u64, solidcraft_engine::doc::Mat>,
     entities: Vec<String>,
-    at: Vec2,
     draft: Option<(String, DimensionDraft)>,
 }
 
@@ -550,6 +555,9 @@ fn placement_preview(app: &SolveApp) -> Option<(String, DimensionDraft)> {
     let at = tool.hover.as_ref()?.0;
     PLACEMENT.with(|preview| {
         let mut preview = preview.borrow_mut();
+        // Where the whole dimension is placed does not change what it measures, only where its
+        // text sits, and an extra solve per pointer move is a freeze on a curved face (a surface
+        // solve costs the solver a full LM run). So the preview is keyed on what it measures.
         let current = preview.as_ref().is_some_and(|p| {
             Arc::ptr_eq(&p.baseline, &app.session.doc)
                 && p.sketch == app.session.active_sketch
@@ -557,7 +565,6 @@ fn placement_preview(app: &SolveApp) -> Option<(String, DimensionDraft)> {
                 && p.path == app.session.active_occurrence_path
                 && p.pending == app.session.pending_moves
                 && p.entities == tool.picks
-                && p.at == at
         });
         if !current {
             let draft = dimension_draft(app, tool.picks.clone(), Some(at)).ok().map(|(param, _, draft)| (param, draft));
@@ -568,7 +575,6 @@ fn placement_preview(app: &SolveApp) -> Option<(String, DimensionDraft)> {
                 path: app.session.active_occurrence_path.clone(),
                 pending: app.session.pending_moves.clone(),
                 entities: tool.picks.clone(),
-                at,
                 draft,
             });
         }

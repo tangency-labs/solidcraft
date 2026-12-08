@@ -56,6 +56,26 @@ fn determined_pattern_geometry_does_not_attempt_conflicting_held_solves() {
     assert!((pt(&s, "l1.start").dist(pt(&s, "l1.end")) - 3.0).abs() < 1e-6);
 }
 
+/// A dimension between two lines on a wall is the angle between them: it is measured, solved
+/// and given a parameter (the solver's Angle), not refused as a planar-only kind.
+#[test]
+fn a_dimension_between_two_lines_on_a_wall_is_their_angle() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 10, "body_name": "Wall"}));
+    let wall = curved_face_at(&s, [5.0, 0.0, 5.0]);
+    run(&mut s, "sketch.create", json!({"plane": {"body": "Wall", "index": wall, "face": [5.0, 0.0, 5.0]}}));
+    run(&mut s, "sketch.line", json!({"points": [[0.0, 1.0], [4.0, 1.0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[0.0, 1.0], [3.0, 4.0]]}));
+    let d = run(&mut s, "sketch.dimension", json!({"entities": ["l1", "l2"]}));
+    assert_eq!(d["type"], "AngularDimension", "{d}");
+    assert!(d["param"].is_string(), "{d}");
+    // The chart angle is 45 degrees; the wall's metric bends it a little (circumference against
+    // height), so it is measured near 45 rather than exactly, and it solves.
+    let measured = d["measured"].as_f64().expect("a measured angle");
+    assert!((43.0..45.5).contains(&measured), "{d}");
+    assert_eq!(d["sketch"]["solved"], true, "{d}");
+}
+
 /// A sphere's whole skin is one face, and it is now named ("surface"): a sketch on it is made
 /// and solves in its chart. Before the name, `strong_face_target` refused it as a face with no
 /// supported stable semantic lineage.

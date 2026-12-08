@@ -254,6 +254,25 @@ impl<'a> SurfaceChart<'a> {
         self.surface.domain().period
     }
 
+    /// The surface's period written in chart millimetres, per chart axis: a chart coordinate's
+    /// seam runs one period of the surface parameter it is built along, and the axis scale (in
+    /// the surface's (u, v) per millimetre) is what turns one into the other. `None` where that
+    /// axis follows a bounded parameter, or a mix of both (no single seam step then).
+    #[must_use]
+    pub fn chart_period(&self) -> [Option<f64>; 2] {
+        let [pu, pv] = self.surface.domain().period;
+        let along = |axis: [f64; 2]| -> Option<f64> {
+            let [a, b] = axis;
+            let one = 1e-12 * (a.abs() + b.abs()).max(1.0);
+            match (pu.filter(|_| b.abs() <= one), pv.filter(|_| a.abs() <= one)) {
+                (Some(p), _) if a.abs() > one => Some(p / a.abs()),
+                (_, Some(p)) if b.abs() > one => Some(p / b.abs()),
+                _ => None,
+            }
+        };
+        [along(self.chart.u_axis), along(self.chart.v_axis)]
+    }
+
     /// A geodesic solver over this chart's surface, at the chart's tolerance: the shortest path
     /// between two chart points, its length, and the intrinsic quantities a sketch needs.
     #[must_use]

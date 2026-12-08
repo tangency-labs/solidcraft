@@ -9557,18 +9557,19 @@ pub(crate) fn seg_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
 /// surface, or at a singular point (a pole or a seam the chart cannot trust) — never fudged.
 fn surface_cursor(app: &SolveApp, proj: &Proj, pos: Pos2, frame: &solidcraft_engine::doc::SketchFrame<'_>, sid: u64) -> Option<Vec2> {
     let solidcraft_engine::doc::SketchFrame::Surface { face, chart } = frame else { return None };
-    // The display mesh's hit point can sit up to its sag off the surface, and the inverse from it
-    // can miss: the mesh pick is the fast path, and when it gives no point on this face the
-    // kernel's own ray crossings (what Select Other asks for) are exact.
-    surface_cursor_on(app, sid, face, chart, pick_for_tool(app, proj, pos)).or_else(|| {
-        surface_cursor_on(
-            app,
-            sid,
-            face,
-            chart,
-            pick_hits(app, proj, pos, PickOptions { inner_faces: true, ..PickOptions::default() }).unwrap_or_default(),
-        )
-    })
+    // The kernel's own ray crossings (what Select Other asks for) are exact, and the display
+    // mesh's hit point is not: its sag moves the point along the ray, and a face seen nearly
+    // edge-on turns that into a large screen error (the cursor drifts toward the silhouette). So
+    // the exact crossing is asked for first; the mesh pick answers only for a body that has no
+    // exact face to cross (a mesh body).
+    surface_cursor_on(
+        app,
+        sid,
+        face,
+        chart,
+        pick_hits(app, proj, pos, PickOptions { inner_faces: true, ..PickOptions::default() }).unwrap_or_default(),
+    )
+    .or_else(|| surface_cursor_on(app, sid, face, chart, pick_for_tool(app, proj, pos)))
 }
 
 /// [`surface_cursor`] over one pick's hits: the first exact crossing of the sketch's own face,
@@ -9591,7 +9592,7 @@ fn surface_cursor_on(
         // points already in the sketch (or its origin), so a curve takes the short way round the
         // seam instead of a whole turn the long way.
         let mut x = x;
-        if let Some(period) = chart.period()[0] {
+        if let Some(period) = chart.chart_period()[0] {
             let st = crate::open_meshing::shown_world(app);
             let target = st
                 .surface_sketch(sid)

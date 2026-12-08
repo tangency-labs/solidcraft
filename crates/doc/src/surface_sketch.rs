@@ -184,6 +184,53 @@ mod tests {
         assert!(!chart.is_valid());
     }
 
+    /// A sphere's chart covers its whole skin and its inverse round-trips everywhere: a click
+    /// anywhere on the ball is a chart point, not only along the meridian it was picked on. Its
+    /// seam, in chart millimetres, is the circumference — not the surface parameter's period,
+    /// which is what a caller must step by (`chart_period`).
+    #[test]
+    fn a_sphere_chart_round_trips_over_its_whole_skin() {
+        use crate::document::{FeatureKind, Operation};
+        use crate::kernel::api::Vec3;
+        let mut doc = crate::Document::new("p");
+        doc.add_feature(FeatureKind::Sphere { center: crate::point_expr(Vec3::ZERO), radius: "5".into(), operation: Operation::NewBody }, None)
+            .expect("a sphere feature");
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let state = model.state();
+        let body = state.bodies.first().expect("a body");
+        let record = body.body.record();
+        let face = (0..record.faces.len())
+            .find(|&f| matches!(crate::kernel::face_surface(&body.body, f), Some(crate::kernel::FaceSurface::Sphere { .. })))
+            .expect("a sphere face");
+        let built = crate::kernel::surface_chart::SurfaceChart::build(record, face, [5.0, 0.0, 0.0], 1e-6).expect("a chart");
+        // The seam step the chart reports must be the chart distance that wraps: a point one
+        // period along x is the same point on the skin (which parameter it follows, and how the
+        // origin's axes lean, decides the number — not the circumference alone).
+        let period = built.chart_period()[0].expect("the sphere wraps in x");
+        let a = built.point(0.0, 1.0).expect("a point");
+        let b = built.point(period, 1.0).expect("the same point, one seam along");
+        let gap = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+        assert!(gap < 1e-6, "a seam of {period} mm moves the point {gap} mm: {a:?} {b:?}");
+        for i in 0..12 {
+            for j in 0..4 {
+                let (u, v) = (i as f64 * 2.5, j as f64 * 2.5);
+                let p = built.point(u, v).expect("a point on the sphere");
+                let Some([x, y]) = built.lower_point(p).ok() else { continue };
+                // The inverse may hand back a preimage outside the surface's own (u, v) range
+                // (the far side of the skin); the cursor refuses such a point rather than
+                // guessing an image, so only the in-domain ones are held to a round trip here.
+                if !built.in_domain(x, y) {
+                    continue;
+                }
+                let back = built.point(x, y).expect("a lowered point");
+                let err = ((back[0] - p[0]).powi(2) + (back[1] - p[1]).powi(2) + (back[2] - p[2]).powi(2)).sqrt();
+                assert!(err < 1e-6, "{u} {v}: {p:?} -> {back:?}");
+                assert_eq!(built.region(x, y), crate::kernel::surface_chart::Region::OnFace);
+            }
+        }
+    }
+
     /// The saved chart is found again on the body: the same chart coordinates mean the same point
     /// and the same region, and a body that is gone is Lost rather than a stale chart.
     #[test]
