@@ -3086,13 +3086,12 @@ mod imp {
         curves(plane, pieces)
     }
 
-    /// [`loft_to_point`] following one or two guide `rails` (polylines from the section to the
-    /// apex), `fit` saying how they reshape the section on the way: the base is the start cap, each
-    /// wall comes from the segment it stands on.
+    /// [`loft_to_point`] following 1…[`crate::MAX_LOFT_RAILS`] guide `rails` (polylines from the
+    /// section to the apex), `fit` saying how one or two reshape the section on the way (three or
+    /// more warp it onto them): the base is the start cap, each wall comes from the segment it
+    /// stands on.
     pub(crate) fn loft_to_point_with_rails(plane: &Plane, pieces: &[Piece], apex: Vec3, rails: &[Vec<Vec3>], fit: crate::RailFit) -> Result<Body> {
-        if rails.is_empty() || rails.len() > 2 {
-            return Err(KernelError::Invalid("a loft to a point takes one or two guide rails".into()));
-        }
+        check_rail_count(rails.len())?;
         let segs: Vec<Seg2> = pieces.iter().map(|x| x.seg).collect();
         let base = crate::loft_rails::Section::of(plane, &segs, pieces.iter().map(|x| x.numbers.clone()).collect())?;
         let (rows, along) = crate::loft_rails::railed_to_point(&base, apex, rails, fit)?;

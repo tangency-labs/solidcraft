@@ -1105,8 +1105,9 @@ pub fn loft_to_point_tangent(plane: &Plane, lp: &Loop2, apex: Vec3) -> Result<Bo
     Solidcore.loft_to_point_tangent(plane, lp, apex)
 }
 
-/// [`loft_to_point`] following one or two guide `rails` (polylines from the loop to the apex),
-/// `fit` saying how they reshape the section on the way. Without rails, the plain loft to a point.
+/// [`loft_to_point`] following 1…[`crate::MAX_LOFT_RAILS`] guide `rails` (polylines from the loop
+/// to the apex), `fit` saying how one or two reshape the section on the way. Without rails, the
+/// plain loft to a point.
 pub fn loft_to_point_with_rails(plane: &Plane, lp: &Loop2, apex: Vec3, rails: &[Vec<Vec3>], fit: RailFit) -> Result<Body> {
     if let Some(made) = held_make(OpKind::Loft, |k| k.loft_to_point(plane, lp, apex, rails, fit)) {
         return made;
