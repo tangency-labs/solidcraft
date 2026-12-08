@@ -28,6 +28,9 @@ The kernel is `solidcore/`. Where code goes is in `.agents/skills/solidcraft-lay
 - You may always add a new case beside the old one.
 - A test fixed by your change: drop its line from `tests/KNOWN_FAILING_TESTS` in the same PR. Kernel cases go in `solidcore/crates/solidcore/tests/kernel_cases/` (`.agents/skills/solidcraft-tests/SKILL.md`).
 
+## Speed
+- Run `cargo xtask perf --area <area>` (or `--ladder`) before you push a kernel speed change: it builds your branch and main on your machine and compares the rig's cases side by side. CI does not time pull requests; it compares speed nightly on main and opens an issue naming the cases and the day's merged pull requests (`tests/kernel-cases/README.md`, "The speed and quality gate").
+
 ## The PR
 - A kernel result change is not a changed default: write `Changes a default: no`.
 - Give expected and measured values, and the unit or rig results before and after.
