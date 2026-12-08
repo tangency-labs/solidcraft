@@ -674,6 +674,23 @@ fn a_millimetre_field_is_a_length_in_the_designs_units() {
     let (scale, _) = crate::prefs::unit_scale("in");
     assert_eq!(crate::prefs::parse_length_mm("2*3 mm", scale), Some(6.0), "typed arithmetic with a unit");
     assert!(crate::prefs::parse_length_mm("1", scale).is_some_and(|mm| (mm - 25.4).abs() < 1e-9), "a bare number is in the design's units");
+
+    // A length with no default starts empty, and what is typed into it is read the same way.
+    let schema = json!({"type":"object","properties":{
+        "gap":{"type":"number","unit":"mm"},
+        "count":{"type":"number"}
+    }});
+    let mut fields = form(&schema).unwrap();
+    follow_length_units(&mut fields, "in");
+    assert_eq!(params(&fields).unwrap(), json!({}), "an empty optional length sends nothing");
+    for (typed, mm) in [("1", 25.4), ("2*3 mm", 6.0), ("1/4 in", 6.35)] {
+        for (field, input) in &mut fields {
+            *input = Input::Typed(if field.key == "gap" { typed } else { "1" }.into());
+        }
+        let sent = params(&fields).unwrap();
+        assert!(sent["gap"].as_f64().is_some_and(|v| (v - mm).abs() < 1e-9), "{typed}: {sent}");
+        assert_eq!(sent["count"], json!(1.0), "a plain number stays a number");
+    }
 }
 
 #[test]

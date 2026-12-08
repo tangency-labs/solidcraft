@@ -32,7 +32,7 @@ fn images(ui: &egui::Ui, plugin: &Listed, field: &Field) -> Vec<Option<String>> 
 
 /// Whether a number field is a length in millimetres: its own unit is `mm`, not one a sibling
 /// choice sets (`x-solidcraft-unit-from`), where the plugin reads the number in the chosen unit.
-fn is_length(field: &Field) -> bool {
+pub(super) fn is_length(field: &Field) -> bool {
     field.layout.unit_from.is_none() && matches!(&field.kind, Kind::Number { unit: Some(unit), .. } if unit.trim() == "mm")
 }
 
@@ -105,6 +105,8 @@ pub(super) fn describe_field(
             before != *value
         }
         (Kind::Number { unit, .. } | Kind::Integer { unit, .. }, Input::Typed(text)) => {
+            // A length without a number yet is typed in the design's units, like the others.
+            let unit = if is_length(field) { &Some(app.session.doc.units.clone()) } else { unit };
             let hint = match (field.required, unit) {
                 (true, Some(unit)) => format!("{hint} ({unit})"),
                 (_, Some(unit)) => unit.clone(),
