@@ -3147,7 +3147,7 @@ fn a_point_or_line_target_extends_the_member_to_it() {
     let snap = json!({"type": "snap", "of": {"type": "edge", "at": [0, 0, 0]}, "kind": "middle", "at": [400, 30, 0]});
     let mut e = edit_dialog(&app, f, None).unwrap();
     let Kind::FrameTrim(t) = &mut e.kind else { panic!("not a trim") };
-    t.point_refs = vec![(Sel::ConstructionPoint { name: "Stop".into(), feature: None }, snap.clone())];
+    t.point_refs = vec![(Sel::ConstructionPoint { name: "Stop".into(), feature: Some(stop) }, snap.clone())];
     let c = apply_commands(&app, &e).unwrap();
     assert_eq!(c[0].1["params"]["to"], json!([{"point": snap}]), "{}", c[0].1);
 }
