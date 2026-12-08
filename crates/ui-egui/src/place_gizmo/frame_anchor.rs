@@ -607,11 +607,11 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
             }
             Target::Arrow(i) => {
                 if let (Some(slot), Some(id), Some(Some(a))) = (arrow_hits.get_mut(i), arrow_ids.get(i), arrows.get(i)) {
-                    *slot = Some(ui.interact(arrow_area(a), *id, egui::Sense::drag()));
+                    *slot = Some(motion::handle(ui, arrow_area(a), *id, egui::Sense::drag()));
                 }
             }
-            Target::Rotate => rotate = Some(ui.interact(press_area(at), rotate_id, egui::Sense::drag())),
-            Target::Marker => marker = Some(ui.interact(press_area(at), marker_id, egui::Sense::drag())),
+            Target::Rotate => rotate = Some(motion::handle(ui, press_area(at), rotate_id, egui::Sense::drag())),
+            Target::Marker => marker = Some(motion::handle(ui, press_area(at), marker_id, egui::Sense::drag())),
         }
     }
     if marker.iter().chain(arrow_hits.iter().flatten()).chain(rotate.iter()).any(egui::Response::dragged) {

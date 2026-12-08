@@ -2093,7 +2093,12 @@ impl FilletCorner {
                 // Error out if m_bDoGlobalMerge is FALSE or the type of edge is not
                 // qualify for global merge afterwards (the calculator's error is kept as
                 // the cause, #13790).
+                // Not upstream: the end ribs of the mitre that ends on its end face are its
+                // construction (each round ends on that face along its rib, from the crease's
+                // end): a rib that fails fails the corner, whatever another corner asked of
+                // the global merge, which would cut the round by the body instead.
                 if !global_merge(context)
+                    || self.end_face_mitre.is_some()
                     || pseudo(context).fillet_edge(curr_edge)?.edge_type
                         != FilletEdgeType::FilletXSideFace
                 {
@@ -3288,7 +3293,9 @@ impl FilletCorner {
                 return Err(miss(CornerPatchMiss::ConstantRadiusLinearGenerator))
             }
             // no solver is made: pNewFS->SetFilletExecutive on NULL
-            FilletSurfaceGeneratorType::Unknown => return Err(deref()),
+            FilletSurfaceGeneratorType::Unknown | FilletSurfaceGeneratorType::Conic => {
+                return Err(deref())
+            }
         };
         // the temporary solver's identity: past the solver table
         let new_fs_id = FilletSolverId(

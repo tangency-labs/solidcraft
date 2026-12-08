@@ -17,7 +17,7 @@
 use solidcore::boolean::apart::{union_if_apart, Apart};
 use solidcore::boolean::api_brep::{self as sm, Boolean2dOutcome};
 use solidcore::boolean::merge::MergeOptions;
-use solidcore::boolean::operand_tolerances::matched_tolerances;
+use solidcore::boolean::operand_tolerances::{matched_tolerances, sized_tolerances};
 use solidcore::error::boolean::BooleanFailure;
 use solidcore::error::topology::TopologyFailure;
 use solidcore::error::Reason;
@@ -26,6 +26,7 @@ use solidcore::kernel::Kernel;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
 use solidcore::topology::api_files::rebuild_native;
 use solidcore::topology::brep::p3::brep_copy;
+use solidcore::topology::brep::p4::shrink_folded_faces;
 use solidcore::topology::brep::validation::update_tolerances_after_boolean;
 use solidcore::Result as KernelResult;
 use solidcore::{Brep, SolidError};
@@ -74,14 +75,20 @@ fn finished(k: &mut Kernel, r: Brep, expect: Expect, contract: Contract) -> Kern
     })
 }
 
-/// The tolerance update a boolean's result gets before the result contract checks it
+/// What a boolean's result gets before the result contract checks it. First each face whose
+/// B-spline surface's net doubles back on itself is shrunk to the part of the surface it uses
+/// ([`shrink_folded_faces`]): a sweep round a bend tighter than its profile folds through
+/// itself on the side towards the bend, and a cut that keeps only the wall's other side (its
+/// fold outside the body it cuts, inside a hole or in open space) then keeps a surface that
+/// does not fold. Faces whose surfaces pass are left alone. Then the tolerance update
 /// ([`update_tolerances_after_boolean`]): a vertex a grazing cut left wider than the check
 /// allows is centred on its edges' ends, then marginal edge/vertex, vertex/face and edge/face
 /// gaps are covered by growing tolerances. Only a vertex wider than the check allows moves;
 /// elsewhere tolerances only grow. Without it, the validity check of [`finished`] refuses a
-/// sound result for a sub-micron gap. The update can itself fail with the kernel's error, which
+/// sound result for a sub-micron gap. Either can itself fail with the kernel's error, which
 /// then comes back in place of the [`Error::NotSolidBecause`] the check would have given.
 fn after_boolean(k: &mut Kernel, r: &mut Brep) -> KernelResult<()> {
+    shrink_folded_faces(k, r)?;
     update_tolerances_after_boolean(k, r).map(|_| ())
 }
 
@@ -182,6 +189,7 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
         let mut operands = [take(a), take(b)];
         let expect = expect_of(k, &mut operands, contract)?;
         let [(mut ca, _), (mut cb, _)] = operands;
+        sized_tolerances(k, &mut ca, &mut cb)?;
         matched_tolerances(k, &mut ca, &mut cb)?;
         let witnesses = Witnesses::of(k, &ca, &cb, op, expect)?;
         let mut r = if op == BooleanOp::Union {
@@ -300,6 +308,7 @@ fn union_pair(
     expect: Expect,
     contract: Contract,
 ) -> KernelResult<Done> {
+    sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
     let mut r = sm::boolean_union(k, a, b)?;
     after_boolean(k, &mut r)?;
@@ -313,6 +322,7 @@ fn union_pair_constrained(
     expect: Expect,
     contract: Contract,
 ) -> KernelResult<Done> {
+    sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
     let mut r = sm::boolean_union_constrained(k, a, b)?;
     after_boolean(k, &mut r)?;
@@ -387,6 +397,7 @@ fn intersect_pair(
     expect: Expect,
     contract: Contract,
 ) -> KernelResult<Done> {
+    sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
     let witnesses = Witnesses::of(k, &a, &b, BooleanOp::Intersect, expect)?;
     let mut r = sm::boolean_intersection(k, a, b)?;
@@ -485,6 +496,7 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
 /// any other pair is `SmApiBoolean`'s union. Either result gets [`after_boolean`]'s update, so
 /// both routes leave the same tolerances for the next level.
 fn union_step(k: &mut Kernel, mut a: Brep, mut b: Brep) -> KernelResult<Brep> {
+    sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
     let mut r = match union_if_apart(k, a, b)? {
         Apart::United(r) => *r,
@@ -562,6 +574,7 @@ pub fn imprint_with(body: Body, tool: Body, contract: Contract) -> Result<(Body,
             Contract::Closed => Expect::FACES,
             Contract::Proved => Expect::under(k, &mut a, proof, contract)?,
         };
+        sized_tolerances(k, &mut a, &mut t)?;
         matched_tolerances(k, &mut a, &mut t)?;
         let options = MergeOptions::new(false, true, false, false, true);
         let r = sm::boolean_with_options(k, a, t, BooleanOperation::Imprint, options)?.result;

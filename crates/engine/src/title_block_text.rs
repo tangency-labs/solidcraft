@@ -275,13 +275,25 @@ pub fn lay(block: &TitleBlock, layout: &TitleBlockLayout, fonts: &PaperFonts, sh
 /// The least a value is shrunk to fit its box's width, as a part of its cap height.
 const MIN_SHRINK: f64 = 0.4;
 
+/// The least cap height a value is shrunk to, in millimetres (#25953): the smallest lettering for a
+/// title block's entries (ASME Y14.2, ISO 3098-0). A cell whose own size is smaller isn't shrunk.
+const MIN_CAP_MM: f64 = 2.5;
+
 /// What stands for the characters a clipped value leaves off.
 const ELLIPSIS: &str = "...";
 
+/// The least cap height a value set at `cap_mm` is shrunk to: [`MIN_CAP_MM`], or `cap_mm` when
+/// that is smaller, and never less than [`MIN_SHRINK`] of `cap_mm`.
+fn least_cap(cap_mm: f64) -> f64 {
+    cap_mm.min(MIN_CAP_MM).max(cap_mm * MIN_SHRINK)
+}
+
 /// `value`'s lines in `value_box`, as `fonts` sets them, by the cell text rule, and where the
-/// first starts. A line wider than the box is set smaller, down to [`MIN_SHRINK`] of the cell's cap
-/// height, and past that its value is clipped to the box with [`ELLIPSIS`], so no ink reaches past
-/// the box (its first baseline stays where the cell's own size puts it); either is added to `notes` as [`Warning::Width`], and a clipped one as
+/// first starts. A line wider than the box is set smaller, down to [`least_cap`] of the cell's cap
+/// height. Past that, a value that stays on one line breaks between words onto more lines when
+/// they fit the box ([`broken_to_fit`]); otherwise it is clipped to the box with [`ELLIPSIS`], so
+/// no ink reaches past the box (its first baseline stays where the cell's own size puts it). A
+/// value set smaller or clipped is added to `notes` as [`Warning::Width`], and a clipped one as
 /// [`Warning::Clipped`] too. What else doesn't fit is added to `notes`.
 fn value_lines(text: &TextCell, value_box: Aabb2, fonts: &PaperFonts, value: &str, notes: &mut Vec<Note>) -> Result<(PaperLines, Vec2), SketchError> {
     let width = value_box.size().x;
@@ -297,9 +309,18 @@ fn value_lines(text: &TextCell, value_box: Aabb2, fonts: &PaperFonts, value: &st
     let mut lines = fonts.lines(value, cap, wrap, &style)?;
     notes.extend(text.fit.warn_chars(value).map(Note::Fit));
     if widest(&lines) > width + EPS {
-        notes.push(Note::Fit(Warning::Width));
-        cap = (cap * width / widest(&lines) * (1.0 - 1e-9)).max(cap * MIN_SHRINK);
+        cap = (cap * width / widest(&lines) * (1.0 - 1e-9)).max(least_cap(cap));
         lines = fonts.lines(value, cap, wrap, &style)?;
+        if widest(&lines) > width + EPS
+            && !text.fit.wrap
+            && let Some((broken, broken_cap, at)) = broken_to_fit(text, value_box, fonts, value, &style)?
+        {
+            if broken_cap < text.cap_mm - EPS {
+                notes.push(Note::Fit(Warning::Width));
+            }
+            return Ok((broken, at));
+        }
+        notes.push(Note::Fit(Warning::Width));
         if widest(&lines) > width + EPS {
             // Still too wide at the least size: keep the most characters that fit, with an ellipsis.
             let chars: Vec<char> = value.chars().collect();
@@ -331,6 +352,41 @@ fn value_lines(text: &TextCell, value_box: Aabb2, fonts: &PaperFonts, value: &st
         .map_err(|e| SketchError::Invalid(e.to_string()))?;
     notes.extend(height.map(Note::Fit));
     Ok((lines, at))
+}
+
+/// The most sizes [`broken_to_fit`] tries between a cell's own cap height and its least.
+const BREAK_TRIES: f64 = 32.0;
+
+/// `value` broken between words onto lines that fit `value_box`'s width and height, running down
+/// from its top, at the largest cap height that fits from the cell's own down to [`least_cap`] of
+/// it (in steps of at least 0.25 mm): its lines, that cap height and where the first starts. `None`
+/// when no size fits, as for one word wider than the box or a box too short for a second line.
+fn broken_to_fit(
+    text: &TextCell,
+    value_box: Aabb2,
+    fonts: &PaperFonts,
+    value: &str,
+    style: &TextStyle,
+) -> Result<Option<(PaperLines, f64, Vec2)>, SketchError> {
+    let width = value_box.size().x;
+    let least = least_cap(text.cap_mm);
+    let step = ((text.cap_mm - least) / BREAK_TRIES).max(0.25);
+    let mut cap = text.cap_mm;
+    loop {
+        let lines = fonts.lines(value, cap, Some(width), style)?;
+        if lines.lines.iter().all(|(_, w)| *w <= width + EPS) {
+            let (at, height) =
+                place_lines(value_box, lines.lines.len(), cap, lines.pitch, text.align, true).map_err(|e| SketchError::Invalid(e.to_string()))?;
+            if height.is_none() {
+                return Ok(Some((lines, cap, at)));
+            }
+        }
+        // `max` keeps `least` when the step leaves no number, so this always ends.
+        if cap.is_nan() || cap <= least {
+            return Ok(None);
+        }
+        cap = (cap - step).max(least);
+    }
 }
 
 /// The frame's labels on `sheet` ([`SheetLayout::frame_labels`]: the zone letters and numbers and the

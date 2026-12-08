@@ -117,6 +117,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<CoilParams>(),
         &[
+            "all_bodies_touched",
             "axis",
             "base",
             "body_name",

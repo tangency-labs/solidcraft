@@ -229,6 +229,53 @@ const NURBS_MEMO: usize = 8;
 pub struct NurbsMemo {
     kept: Vec<(NurbCell, Arc<Nurbs>)>,
     next: usize,
+    /// [`knot_line_turns_memo`]'s answers: the net (held, so its address names it while
+    /// kept), the line's direction, the knot's bits and the other parameter's span.
+    turns: Vec<KnotTurn>,
+    turns_next: usize,
+}
+
+/// A [`NurbsMemo`] answer of [`knot_line_turns`]: the net, (direction, knot bits, span of the
+/// other parameter), and whether the line turns there.
+type KnotTurn = (Arc<Nurbs>, (usize, u64, usize), bool);
+
+/// [`NurbsMemo`]'s count of [`knot_line_turns`] answers kept: a foot's two lines in each
+/// direction on its two supports, for the few spans a definition's feet cross.
+const TURNS_MEMO: usize = 64;
+
+/// [`knot_line_turns`] of a net [`NurbsMemo::of`] gave, from `k`'s memo where it was asked
+/// before. Its answer depends on `at` only through the span of the other parameter holding
+/// it, and on the net only through its values, which an `Arc` the memo holds keeps, so a
+/// hit is what [`knot_line_turns`] gives now. A definition asks it at every evaluation
+/// ([`foot_pieces`]), with the same few lines and spans.
+#[must_use]
+pub fn knot_line_turns_memo(k: &Kernel, n: &Arc<Nurbs>, c: usize, kn: f64, at: f64) -> bool {
+    let (ov, q, ocount) = if c == 0 {
+        (&n.v, n.q, n.nv)
+    } else {
+        (&n.u, n.p, n.nu)
+    };
+    let key = (c, kn.to_bits(), span(ov, q, ocount, at));
+    if let Some(&(_, _, hit)) = k
+        .station_nurbs
+        .borrow()
+        .turns
+        .iter()
+        .find(|(m, mk, _)| Arc::ptr_eq(m, n) && *mk == key)
+    {
+        return hit;
+    }
+    let turns = knot_line_turns(n, c, kn, at);
+    let mut memo = k.station_nurbs.borrow_mut();
+    let slot = memo.turns_next;
+    memo.turns_next = (slot + 1) % TURNS_MEMO;
+    let entry = (Arc::clone(n), key, turns);
+    if let Some(e) = memo.turns.get_mut(slot) {
+        *e = entry;
+    } else {
+        memo.turns.push(entry);
+    }
+    turns
 }
 
 impl NurbsMemo {
@@ -383,6 +430,153 @@ pub fn sided_span(u: &[f64], p: usize, n: usize, x: f64, side: i32) -> usize {
         }
     }
     k
+}
+
+/// Maximum B-spline degree handled with stack buffers in [`ders_basis_into`].
+pub(crate) const MAX_STACK_DEG: usize = 8;
+const MAX_STACK_DIM: usize = MAX_STACK_DEG + 1;
+
+/// Small-degree (`p <= 3`) stack specialization of [`ders_basis_into`]: avoids zeroing
+/// 81-element stack arrays on cubic and lower-degree NURBS curves and surfaces.
+/// Shared B-spline basis-derivative recurrence operating on caller-provided scratch slices
+/// (`ndu` of length `(p + 1)^2`, `left`/`right` of length `p + 1`, `a` of length `2 * (p + 1)`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn ders_basis_with_scratch<T: GnScalar>(
+    u: &[f64],
+    k: usize,
+    p: usize,
+    x: T,
+    d: usize,
+    ndu: &mut [T],
+    left: &mut [T],
+    right: &mut [T],
+    a: &mut [T],
+    out: &mut [T],
+) {
+    let stride = p + 1;
+    let zero = T::of(0.0);
+    let ki = k as isize;
+    let at = |s: &[T], idx: usize| s.get(idx).copied().unwrap_or(zero);
+    let set = |s: &mut [T], idx: usize, v: T| {
+        if let Some(slot) = s.get_mut(idx) {
+            *slot = v;
+        }
+    };
+    set(ndu, 0, T::of(1.0));
+    for j in 1..=p {
+        let ji = j as isize;
+        set(left, j, x - T::of(knot(u, ki + 1 - ji)));
+        set(right, j, T::of(knot(u, ki + ji)) - x);
+        let mut saved = zero;
+        for r in 0..j {
+            let ri = r as isize;
+            // the knots are exact: their difference is rounded in T (outward for an
+            // interval), never as a double first (#2559)
+            let denom = T::of(knot(u, ki + ri + 1)) - T::of(knot(u, ki + 1 - ji + ri));
+            set(ndu, j * stride + r, denom);
+            let temp = at(ndu, r * stride + (j - 1)) / denom;
+            set(ndu, r * stride + j, saved + at(right, r + 1) * temp);
+            saved = at(left, j - r) * temp;
+        }
+        set(ndu, j * stride + j, saved);
+    }
+    for j in 0..=p {
+        set(out, j, at(ndu, j * stride + p));
+    }
+    let du = d.min(p);
+    for r in 0..=p {
+        let (mut s1, mut s2) = (0usize, 1usize);
+        set(a, 0, T::of(1.0));
+        for kk in 1..=du {
+            let mut dd = zero;
+            let rk = r as isize - kk as isize;
+            let pk = p - kk;
+            if r >= kk {
+                let rku = rk as usize;
+                let v = at(a, s1 * stride) / at(ndu, (pk + 1) * stride + rku);
+                set(a, s2 * stride, v);
+                dd = v * at(ndu, rku * stride + pk);
+            }
+            let j1 = if rk >= -1 { 1usize } else { (-rk) as usize };
+            let j2 = if (r as isize) - 1 <= pk as isize {
+                kk - 1
+            } else {
+                p - r
+            };
+            for j in j1..=j2 {
+                let rkj = (rk + j as isize) as usize;
+                let v = (at(a, s1 * stride + j) - at(a, s1 * stride + (j - 1)))
+                    / at(ndu, (pk + 1) * stride + rkj);
+                set(a, s2 * stride + j, v);
+                dd = dd + v * at(ndu, rkj * stride + pk);
+            }
+            if r <= pk {
+                let v = (zero - at(a, s1 * stride + (kk - 1))) / at(ndu, (pk + 1) * stride + r);
+                set(a, s2 * stride + kk, v);
+                dd = dd + v * at(ndu, r * stride + pk);
+            }
+            set(out, kk * stride + r, dd);
+            core::mem::swap(&mut s1, &mut s2);
+        }
+    }
+    let mut f = p as f64;
+    for kk in 1..=du {
+        let tf = T::of(f);
+        let row = kk * stride;
+        for j in 0..=p {
+            let v = at(out, row + j) * tf;
+            set(out, row + j, v);
+        }
+        f *= (p - kk) as f64;
+    }
+}
+
+/// Fast path of [`ders_basis_into`] for `p <= 3` (compact 4-element scratch buffers).
+fn ders_basis_into_deg3<T: GnScalar>(u: &[f64], k: usize, p: usize, x: T, d: usize, out: &mut [T]) {
+    const DIM: usize = 4;
+    let zero = T::of(0.0);
+    let mut ndu = [zero; DIM * DIM];
+    let mut left = [zero; DIM];
+    let mut right = [zero; DIM];
+    let mut a = [zero; 2 * DIM];
+    ders_basis_with_scratch(u, k, p, x, d, &mut ndu, &mut left, &mut right, &mut a, out);
+}
+
+/// Computes `ders[r * (p + 1) + j]` for `0 <= r <= d`, `0 <= j <= p` into `out` (which must
+/// have length at least `(d + 1) * (p + 1)`), using stack buffers for `p <= MAX_STACK_DEG`.
+pub(crate) fn ders_basis_into<T: GnScalar>(
+    u: &[f64],
+    k: usize,
+    p: usize,
+    x: T,
+    d: usize,
+    out: &mut [T],
+) {
+    let stride = p + 1;
+    let total = (d + 1) * stride;
+    let zero = T::of(0.0);
+    if let Some(slice) = out.get_mut(..total) {
+        slice.fill(zero);
+    } else {
+        out.fill(zero);
+    }
+    if p <= 3 {
+        ders_basis_into_deg3(u, k, p, x, d, out);
+        return;
+    }
+    if p > MAX_STACK_DEG {
+        let m = ders_basis_flat(u, k, p, x, d);
+        for (dst, &src) in out.iter_mut().zip(&m.data) {
+            *dst = src;
+        }
+        return;
+    }
+    let mut ndu = [zero; MAX_STACK_DIM * MAX_STACK_DIM];
+    let mut left = [zero; MAX_STACK_DIM];
+    let mut right = [zero; MAX_STACK_DIM];
+    let mut a = [zero; 2 * MAX_STACK_DIM];
+    ders_basis_with_scratch(u, k, p, x, d, &mut ndu, &mut left, &mut right, &mut a, out);
 }
 
 /// Flat matrix version of [`ders_basis`], returning `ders.at(r, j)` for `0 <= r <= d`,
@@ -606,6 +800,33 @@ pub fn as_b_spline<'a>(k: &Kernel, s: &'a Surface) -> Result<Option<Cow<'a, BSpl
 /// tolerance). Converging quadratically, the root is then within that step of the
 /// computed feet, which bounds the stations' error ([`super::recertify::precision_floor`]).
 pub const STATION_STEP: f64 = 1.0e-12;
+
+/// The station solve's other stop (#25627): a step that moves each foot, to first order, by no
+/// more than `STATION_ROUNDING_ULPS` units in the last place of the feet's coordinates
+/// (`STATION_ROUNDING_ULPS * EPSILON * max(1, |P|)`, with the residual within the tolerance).
+/// The feet are computed from their surfaces' points, each known only to the rounding of
+/// its coordinates: far from the origin that rounding moves the computed feet, and so the
+/// Newton step, by more than [`STATION_STEP`] of their parameters, and the solve could not
+/// stop although the residual was at its rounding (a round 10000 from the origin: steps of
+/// 1.2e-12 of the parameters, residual 8.1e-13, its tolerance 1e-5). Near the origin this
+/// floor is far below [`STATION_STEP`]'s in space, which stops first, as before. The feet's
+/// error it leaves is bounded in [`super::recertify::precision_floor`].
+pub const STATION_ROUNDING_ULPS: f64 = 64.0;
+
+/// How far, to first order, a step `du`, `dv` of its parameters moves the foot whose partials
+/// are `p`, and how far that foot lies from the origin.
+fn foot_move(p: &Partials<f64>, du: f64, dv: f64) -> (f64, f64) {
+    let (at, pu, pv) = (p.at(0, 0), p.at(1, 0), p.at(0, 1));
+    let (x, y, z) = (
+        pu.x * du + pv.x * dv,
+        pu.y * du + pv.y * dv,
+        pu.z * du + pv.z * dv,
+    );
+    (
+        (x * x + y * y + z * z).sqrt(),
+        (at.x * at.x + at.y * at.y + at.z * at.z).sqrt(),
+    )
+}
 
 /// `sm_SurfacePartials`: the partials of a face's surface at `uv` up to total order `lk`:
 /// a NURBS (every analytic surface is one, evaluated in its net's parameters) by its net,
@@ -2665,13 +2886,19 @@ fn solve_station_body(
             res = smax(res, bi.abs());
         }
         let dx = solve4(&jac, &b)?;
+        // (each foot's move in space and its distance from the origin, before the step)
+        let [d0, d1, d2, d3] = dx;
+        let (move0, far0) = foot_move(p0, d0, d1);
+        let (move1, far1) = foot_move(p1, d2, d3);
+        let rounding = STATION_ROUNDING_ULPS * f64::EPSILON * smax(1.0, smax(far0, far1));
         let mut step = 0.0_f64;
         for (xq, &dq) in x.iter_mut().zip(&dx) {
             *xq += dq;
             step = smax(step, dq.abs() / (1.0 + xq.abs()));
         }
-        // converged: the residual within the tolerance and the step at rounding
-        if res <= tol && step <= STATION_STEP {
+        // converged: the residual within the tolerance and the step at rounding: of the
+        // parameters, or of the feet's coordinates (#25627)
+        if res <= tol && (step <= STATION_STEP || smax(move0, move1) <= rounding) {
             converged = true;
         }
         last = Some((res, step));
@@ -3038,7 +3265,13 @@ pub fn foot_pieces(
                 kn > first
                     && kn < last
                     && kv.iter().filter(|&&kj| kj == kn).count() >= p
-                    && knot_line_turns(&n, c, kn, x.get(2 * f + 1 - c).copied().unwrap_or(f64::NAN))
+                    && knot_line_turns_memo(
+                        k,
+                        &n,
+                        c,
+                        kn,
+                        x.get(2 * f + 1 - c).copied().unwrap_or(f64::NAN),
+                    )
             };
             if let Some(slot) = pieces.get_mut(q) {
                 *slot = Some(FootPiece {

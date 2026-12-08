@@ -1007,6 +1007,83 @@ pub fn parallelogram_point(corner: Point3, u: Vec3, v: Vec3, s: f64, t: f64) -> 
     corner + u * s + v * t
 }
 
+/// Not upstream: the most turns [`nearest_in_plane`] takes, both to slide a surface's point back
+/// onto the plane and to take each surface's point nearest the other's: two settle two flat
+/// faces; the rest are for curved ones.
+pub const NEAREST_IN_PLANE_TURNS: usize = 8;
+
+/// Not upstream: the nearest points of two surfaces held to a plane, and their distance. The
+/// plane runs through `origin` square to `along`. Surface `k` (0 or 1) is read through
+/// `nearest(k, p)`, its point nearest `p`, and `normal(k, p)`, its unit normal at its point `p`;
+/// either answers `None` where it has none.
+///
+/// A surface's point nearest `p` in the plane is its nearest point, slid along the surface (to
+/// first order: `along` laid in the surface's tangent plane) back onto the plane until it lies
+/// within `tol` of it; on a flat face that is the nearest point of the face's line in the plane.
+/// A surface square to the plane meets it only on its edge: its point stays where it is. From
+/// `origin`, each surface's point is taken so, then by turns surface 1's point nearest surface
+/// 0's and 0's nearest 1's, until their distance stops shrinking by more than `tol`, at most
+/// [`NEAREST_IN_PLANE_TURNS`] turns of each. `None` where `nearest` or `normal` has no answer.
+///
+/// # Errors
+/// The first error `nearest` or `normal` gives.
+pub fn nearest_in_plane<E>(
+    origin: Point3,
+    along: Vec3,
+    tol: f64,
+    mut nearest: impl FnMut(usize, Point3) -> Result<Option<Point3>, E>,
+    mut normal: impl FnMut(usize, Point3) -> Result<Option<Vec3>, E>,
+) -> Result<Option<([Point3; 2], f64)>, E> {
+    let mut in_plane = |k: usize, p: Point3| -> Result<Option<Point3>, E> {
+        let Some(mut foot) = nearest(k, p)? else {
+            return Ok(None);
+        };
+        for _ in 0..NEAREST_IN_PLANE_TURNS {
+            let off = foot.distance_along(origin, along);
+            if off.abs() <= tol {
+                break;
+            }
+            let Some(n) = normal(k, foot)? else {
+                return Ok(None);
+            };
+            let laid = along - n * along.dot(n);
+            let rate = along.dot(laid);
+            if rate <= tol {
+                break;
+            }
+            let Some(next) = nearest(k, foot - laid * (off / rate))? else {
+                return Ok(None);
+            };
+            foot = next;
+        }
+        Ok(Some(foot))
+    };
+    let Some(mut a) = in_plane(0, origin)? else {
+        return Ok(None);
+    };
+    let Some(mut b) = in_plane(1, origin)? else {
+        return Ok(None);
+    };
+    let mut gap = f64::INFINITY;
+    for _ in 0..NEAREST_IN_PLANE_TURNS {
+        let Some(next) = in_plane(1, a)? else {
+            return Ok(None);
+        };
+        b = next;
+        let Some(next) = in_plane(0, b)? else {
+            return Ok(None);
+        };
+        a = next;
+        let d = a.distance(b);
+        let shrunk = gap - d;
+        gap = d;
+        if shrunk <= tol {
+            break;
+        }
+    }
+    Ok(Some(([a, b], gap)))
+}
+
 /// Why [`box_extent_along`], [`axis_along_own_axes`] and [`plane_offset_square_to`] refuse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AxisRefusal {
@@ -1560,6 +1637,33 @@ pub fn distance_2d(a: [f64; 2], b: [f64; 2]) -> f64 {
     length_2d(sub_2d(b, a))
 }
 
+/// Not upstream: the circle the short lines `lines` (each its two ends) all lie on, as a curve
+/// drawn as its chords does: its centre and radius. The circle is the one through three ends
+/// far apart: the first, the end furthest from it, and the end furthest from both. `None`
+/// unless there are at least three lines, every end lies on that circle within `tol` times one
+/// more than the distance between the first two of those ends, and no line is longer than the
+/// radius (a sixth of the circle), so that a few lines meeting at corners that lie on one
+/// circle (two lines, three sides of a rectangle) are no arc; `None` too for a `tol` or an end
+/// that is not finite.
+#[must_use]
+pub fn lines_on_circle_2d(lines: &[[[f64; 2]; 2]], tol: f64) -> Option<([f64; 2], f64)> {
+    if lines.len() < 3 || !(tol.is_finite() && tol >= 0.0) {
+        return None;
+    }
+    let ends = || lines.iter().flatten().copied();
+    let furthest =
+        |from: &dyn Fn([f64; 2]) -> f64| ends().max_by(|p, q| from(*p).total_cmp(&from(*q)));
+    let a = ends().next()?;
+    let b = furthest(&|p| distance_2d(p, a))?;
+    let c = furthest(&|p| distance_2d(p, a).min(distance_2d(p, b)))?;
+    let centre = circumcentre_2d(a, b, c)?;
+    let radius = distance_2d(centre, a);
+    let near = tol * (1.0 + distance_2d(a, b));
+    let on_circle = ends().all(|p| (distance_2d(p, centre) - radius).abs() <= near);
+    let short = lines.iter().all(|[p, q]| distance_2d(*p, *q) <= radius);
+    (radius.is_finite() && near.is_finite() && on_circle && short).then_some((centre, radius))
+}
+
 /// Not upstream: the side of the line from `p` to `q` the region lies on that is on the left
 /// of the piece from `a` to `b` (a piece of a counter-clockwise loop lying on that line):
 /// `Some(true)` left of the line seen from `p` towards `q`, `Some(false)` right. `None` when
@@ -1639,6 +1743,37 @@ mod tests {
         assert_eq!(points, [to.to_array()]);
         assert!(
             Transform::translation_between(Vec3::ZERO, Vec3::new(f64::INFINITY, 0.0, 0.0)).is_err()
+        );
+    }
+
+    #[test]
+    fn nearest_points_held_to_a_plane_stay_in_it_where_a_face_slopes() {
+        // surface 0: the plane z = 0; surface 1: the plane z = 8 + x / 4, sloping along X; held
+        // to the plane x = 0, their nearest points are (0, 0, 0) and (0, 0, 8), not the
+        // unconstrained pair that drifts to negative x
+        let m = Vec3::new(-0.25, 0.0, 1.0) * (1.0 / 1.0625_f64.sqrt());
+        let on_one = Point3::new(0.0, 0.0, 8.0);
+        let nearest = |k: usize, p: Point3| -> Result<Option<Point3>, ()> {
+            Ok(Some(match k {
+                0 => Point3::new(p.x, p.y, 0.0),
+                _ => p - m * p.distance_along(on_one, m),
+            }))
+        };
+        let normal = |k: usize, _: Point3| -> Result<Option<Vec3>, ()> {
+            Ok(Some(if k == 0 { Vec3::Z } else { m }))
+        };
+        let origin = Point3::new(0.0, 0.0, 4.0);
+        let ([a, b], gap) = nearest_in_plane(origin, Vec3::X, 1e-9, nearest, normal)
+            .unwrap()
+            .unwrap();
+        assert!((a - Point3::ZERO).length() < 1e-9, "{a:?}");
+        assert!((b - on_one).length() < 1e-9, "{b:?}");
+        assert!((gap - 8.0).abs() < 1e-9, "{gap}");
+        // a surface with no normal where one is needed gives no answer
+        let none = |_: usize, _: Point3| -> Result<Option<Vec3>, ()> { Ok(None) };
+        assert_eq!(
+            nearest_in_plane(origin, Vec3::X, 1e-9, nearest, none),
+            Ok(None)
         );
     }
 
@@ -2504,6 +2639,92 @@ mod tests {
             left_side_inside_circle_2d(c, 3.04, f64::NAN, c, 3.04, 1e-9),
             None
         );
+    }
+
+    /// Short lines along a circle, as a curve drawn as its chords is, give its centre and radius:
+    /// a quarter of a fillet in 1000 lines, a whole circle in 64, a slight bend of a big arc,
+    /// three lines, and pieces in any order. Lines along an ellipse give none, nor do a few lines
+    /// meeting at corners that lie on one circle (two lines, three sides of a rectangle, a
+    /// square), a bad tolerance or an end that is not finite.
+    #[test]
+    fn short_lines_on_a_circle_give_its_centre_and_radius() {
+        use core::f64::consts::{FRAC_PI_2, PI, TAU};
+        let centre = [127.0, 183.0];
+        let lines = |at: &dyn Fn(f64) -> [f64; 2], from: f64, to: f64, n: usize| {
+            let t = |i: usize| from + (to - from) * i as f64 / n as f64;
+            (0..n).map(|i| [at(t(i)), at(t(i + 1))]).collect::<Vec<_>>()
+        };
+        let ellipse = |rx: f64, ry: f64| {
+            move |t: f64| {
+                let (s, c) = det::sin_cos(t);
+                [centre[0] + rx * c, centre[1] + ry * s]
+            }
+        };
+        let circle = |r: f64| ellipse(r, r);
+        let mut reordered = lines(&circle(2.0), 0.0, PI, 40);
+        reordered.reverse();
+        reordered.swap(3, 17);
+        for (path, r) in [
+            (lines(&circle(2.0), FRAC_PI_2, PI, 1000), 2.0),
+            (lines(&circle(2.0), 0.0, TAU, 64), 2.0),
+            (lines(&circle(500.0), 0.0, 0.1, 50), 500.0),
+            (lines(&circle(2.0), 0.0, FRAC_PI_2, 3), 2.0),
+            (reordered, 2.0),
+        ] {
+            let found = lines_on_circle_2d(&path, 1e-6);
+            assert!(
+                found.is_some_and(
+                    |(c, radius)| distance_2d(c, centre) < 1e-6 && (radius - r).abs() < 1e-6
+                ),
+                "{found:?} for {} lines of radius {r}",
+                path.len()
+            );
+        }
+        // An end may lie off the circle by `tol` times one more than the span between the first
+        // end and the one furthest from it: 1e-6 * (1 + 2 * sqrt(2)), about 3.83e-6, for a
+        // quarter of radius 2. One end of the 100 is pushed out by a little less, then more.
+        for (by, fits) in [(3.7e-6, true), (3.9e-6, false)] {
+            let mut path = lines(&circle(2.0), 0.0, FRAC_PI_2, 100);
+            let (s, c) = det::sin_cos(FRAC_PI_2 * 0.2);
+            path[20][0] = [centre[0] + (2.0 + by) * c, centre[1] + (2.0 + by) * s];
+            assert_eq!(
+                lines_on_circle_2d(&path, 1e-6).is_some(),
+                fits,
+                "pushed out by {by}"
+            );
+        }
+        let corners = |at: &[[f64; 2]]| at.windows(2).map(|w| [w[0], w[1]]).collect::<Vec<_>>();
+        let quarter = lines(&circle(2.0), 0.0, FRAC_PI_2, 100);
+        let mut bad_end = quarter.clone();
+        bad_end[50][1][0] = f64::NAN;
+        for (path, tol) in [
+            (lines(&ellipse(2.0, 1.9), 0.0, FRAC_PI_2, 100), 1e-6),
+            (corners(&[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]]), 1e-6),
+            (
+                corners(&[[0.0, 0.0], [10.0, 0.0], [10.0, 5.0], [0.0, 5.0]]),
+                1e-6,
+            ),
+            (
+                corners(&[
+                    [0.0, 0.0],
+                    [10.0, 0.0],
+                    [10.0, 10.0],
+                    [0.0, 10.0],
+                    [0.0, 0.0],
+                ]),
+                1e-6,
+            ),
+            (lines(&circle(2.0), 0.0, FRAC_PI_2, 2), 1e-6),
+            (quarter.clone(), f64::NAN),
+            (quarter, -1e-6),
+            (bad_end, 1e-6),
+        ] {
+            assert_eq!(
+                lines_on_circle_2d(&path, tol),
+                None,
+                "{path:?} within {tol}"
+            );
+        }
     }
 
     #[test]

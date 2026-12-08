@@ -104,6 +104,7 @@ use crate::intersect::surface_intersector::p1::TsectPnt;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
 use crate::nurbs::b_spline_curve::BSplineCurve;
+use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::knots::Side;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
@@ -501,7 +502,11 @@ impl FilletSolver {
         c2_clean_ends(ops, &mut cx, &mut st)?;
 
         // :1955-2011 analytic fillet (WR-669, opt-in: the round's exact class instead)
-        let exact = if cx.k.fixes.fillet_exact_round_classes {
+        let conic = matches!(
+            ops.solver().fsg,
+            Some(super::p1::FilletSurfaceGenerator::Conic)
+        );
+        let exact = if conic || cx.k.fixes.fillet_exact_round_classes {
             c3_exact_by_class(ops, &mut cx, &mut st)?
         } else {
             c3_try_analytic(ops, &mut cx, &mut st)?
@@ -2359,6 +2364,22 @@ fn c3_trace_setup(
     Ok([surface1, surface2])
 }
 
+/// Not upstream (#17218): each surface's `[u, v]` period, `None` where not periodic.
+fn uv_periods_of(k: &Kernel, surfaces: &[Surface; 2]) -> Result<[[Option<f64>; 2]; 2]> {
+    let mut periods = [[None; 2]; 2];
+    for (surface, period) in surfaces.iter().zip(periods.iter_mut()) {
+        let [pu, pv] = period;
+        let nat = surface.natural_uv_domain_if_built();
+        if surface.is_periodic(k, &nat, SurfParamType::U)? {
+            *pu = Some(nat.size().x);
+        }
+        if surface.is_periodic(k, &nat, SurfParamType::V)? {
+            *pv = Some(nat.size().y);
+        }
+    }
+    Ok(periods)
+}
+
 /// :2037-2052: `SmFilletIntersector sFI(*pOffsetSrf1, sDomain1, *pOffsetSrf2,
 /// sDomain2, *this)`; with an extension flag set and an arc edge curve
 /// (`IsArc(5, m_dThisApproxTol3d, ..)`), `SetExtensionDistance(|5 * offset 0|)`.
@@ -2379,6 +2400,7 @@ fn c3_make_intersector<'s>(
     // the curve traced, compared in 3D, or it runs round past the trace's own span and the
     // fillet surface covers that span twice.
     fi.base.base.extension_stops_on_closure = true;
+    fi.base.base.uv_periods = uv_periods_of(k, &st.base_surfaces)?;
 
     // If we need to trace beyond the end and we are tracing along an arc, put a stop
     // tracing criterion to avoid possible infinite looping (`IsArc` only runs when an
@@ -5355,6 +5377,12 @@ impl crate::blend::fillet_intersector::FilletSolverOps for IntersectorSolver<'_>
     /// The solver's virtual `GetRadiusParameter` (the fork's 6eecf04).
     fn radius_parameter(&mut self, point: &TsectPnt) -> Option<f64> {
         self.ops.radius_parameter(point)
+    }
+
+    fn rail_base_surface(&self, rail: usize) -> Option<&Surface> {
+        offset_surface(&*self.ops, rail)
+            .ok()
+            .map(OffsetSurface::base_surface)
     }
 
     /// `GetSurface(rail)->Evaluate1stDerivatives(uv, TRUE, TRUE, ..)` on the solver's

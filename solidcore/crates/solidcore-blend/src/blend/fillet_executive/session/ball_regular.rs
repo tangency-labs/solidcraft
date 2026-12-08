@@ -24,6 +24,7 @@
 //! | `ball_section_at` (private) | `sm_BallSectionAt`                               |
 //! | `solve_section` (private)  | none (`sm_BallSectionAt`'s solves, wrapping a closed base's seam) |
 //! | `regular_at` (private)     | `sm_RegularAt`                                    |
+//! | `dip_pass` (private)       | none (#3459: the ball where the faces' wedge dips) |
 //!
 //! Deviations: the solver's virtuals are a match on the session's concrete solver
 //! (`SmConstantRadiusAssistedFS` and `SmSurfaceSurfaceFS` inherit `SmConstantRadiusFS`'s;
@@ -33,7 +34,8 @@
 //! the port's [`OffsetSurface::evaluate_point_extending`] keeps it the same way, so the
 //! acting surface `GetExtendedBaseSurface` names is the fork's. Every loop is bounded by
 //! fixed counts (32 steps, 40 bisections, 80 golden-section steps, 24 steps out, and
-//! halvings down to a millionth of the radius); there is no recursion.
+//! halvings down to a millionth of the radius; the dip pass's 25 golden-section steps, 6
+//! halvings, 24 steps up and 24 bisections); there is no recursion.
 
 // the fork's NaN-safe tests (`!(a > b)`) are kept as written
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
@@ -44,6 +46,7 @@ use crate::blend::fillet_solver::p1::{
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::{BlendFailure, SolverFailure};
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
+use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::vector2d::Point2;
 use crate::intersect::surface_intersector::p1::{SrfIndex, TsectPnt};
@@ -1010,6 +1013,10 @@ fn regular_at(
 /// by bisection, least along the edge; for a law the radius where it first stops being
 /// regular. A [`BallCheck::Regular`] station where none fails.
 ///
+/// Not the fork's (#3459): a constant ball is also judged where the wedge between its faces
+/// dips along the edge ([`dip_pass`]), where it may fold over a stretch narrower than the
+/// stations' spacing.
+///
 /// `target` holds the solver's edge use.
 ///
 /// # Errors
@@ -1021,16 +1028,34 @@ pub fn ball_is_regular(
     target: &mut Brep,
     solver: &mut SolverObject,
 ) -> Result<BallStation> {
-    let mut first = BallStation {
-        check: BallCheck::Regular,
-        ..BallStation::default()
-    };
-    let base = solver.base();
-    if base.surface(0)?.is_none() || base.surface(1)?.is_none() {
+    let first = ball_is_regular_scan(k, target, solver)?;
+    let (rolls, on_edge) = rolls_a_ball(solver);
+    if !rolls
+        || on_edge
+        || first.law
+        || !matches!(
+            first.check,
+            BallCheck::Regular | BallCheck::NotEnclosed | BallCheck::Regressive
+        )
+    {
         return Ok(first);
     }
+    dip_pass(k, target, solver, first)
+}
+
+/// The solver's edge (its first edge use's): its evaluation curve, interval and whether it is
+/// closed; `None` without both offset surfaces or an edge use.
+///
+/// # Errors
+///
+/// `SM_ERR_NULL_POINTER` for an edge use without an edge or an edge without a curve.
+fn edge_of(target: &Brep, solver: &SolverObject) -> Result<Option<(Curve, Extent1d, bool)>> {
+    let base = solver.base();
+    if base.surface(0)?.is_none() || base.surface(1)?.is_none() {
+        return Ok(None);
+    }
     let Some(edgeuse) = base.edgeuse(0)? else {
-        return Ok(first);
+        return Ok(None);
     };
     let edge_id = eu::edge(target, edgeuse)?.ok_or_else(|| {
         SolidError::blend_at(
@@ -1046,6 +1071,22 @@ pub fn ball_is_regular(
         .clone();
     let ivl = edge::interval(target, edge_id)?;
     let closed = edge::is_closed(target, edge_id)?;
+    Ok(Some((curve, ivl, closed)))
+}
+
+/// [`ball_is_regular`]'s scan along the edge: the fork's `BallIsRegular`.
+fn ball_is_regular_scan(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &mut SolverObject,
+) -> Result<BallStation> {
+    let mut first = BallStation {
+        check: BallCheck::Regular,
+        ..BallStation::default()
+    };
+    let Some((curve, ivl, closed)) = edge_of(target, solver)? else {
+        return Ok(first);
+    };
     // a solver that rolls no ball (unequal offsets) has only its offsets judged (check 1)
     let (rolls, _) = rolls_a_ball(solver);
     let mut sections: Vec<Near> = vec![Near::default(); STEPS];
@@ -1426,6 +1467,441 @@ pub fn ball_is_regular(
         refine(solver, target, &mut first, worst_t, &worst_near)?;
     }
     Ok(first)
+}
+
+/// The least depth in degrees of a wedge's dip below the nearer of its neighbouring peaks along
+/// the edge for it to be judged (#3459): a shallower one varies as slowly as the scan's
+/// stations resolve.
+const DIP_DEPTH: f64 = 1.0;
+
+/// The golden-section steps that locate a dip's least wedge, and those of its refine.
+const DIP_STEPS: usize = 25;
+
+/// The quick pass's radii, as factors on the ball's: each a step of the climb below the last
+/// (0.8 = 1 / [`CLIMB`]).
+const QUICK: [f64; 3] = [1.0, 0.8, 0.64];
+
+/// The climb's step up, as a factor on the radius.
+const CLIMB: f64 = 1.25;
+
+/// The climb's steps up at most: from r/64 by [`CLIMB`] past r takes 19.
+const CLIMB_STEPS: usize = 24;
+
+/// The climb's halvings down from the ball's radius (r/2 ... r/64).
+const HALVINGS: usize = 6;
+
+/// The bisection steps between the last regular radius and the first that is not.
+const DIP_BISECTIONS: usize = 24;
+
+/// The unit normals of the faces at the edge's `t`, each toward the ball: its base surface's
+/// normal at the seed [`ball_section_at`] drops on it (the edge point), by its offset's sign.
+/// `None` for a rail rolled over an edge (no face normal there) or a drop that fails.
+fn face_normals_at(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &mut SolverObject,
+    edge_curve: &Curve,
+    t: f64,
+) -> Result<Option<[Vec3; 2]>> {
+    let ops = ops_of(solver);
+    if ops.solver().rolled_edges.iter().any(Option::is_some) {
+        return Ok(None);
+    }
+    let orientations = ops.solver().orientations;
+    let bases: [Surface; 2] = {
+        let s0 = ops
+            .solver()
+            .surface(0)?
+            .ok_or_else(offset_surface_missing)?;
+        let s1 = ops
+            .solver()
+            .surface(1)?
+            .ok_or_else(offset_surface_missing)?;
+        [
+            s0.surface.base_surface().clone(),
+            s1.surface.base_surface().clone(),
+        ]
+    };
+    let point = edge_curve.evaluate_point(k, t)?;
+    let seeds =
+        crate::blend::fillet_tangent_rollover::section_seeds(k, target, ops.solver(), point)?;
+    let mut normals = [Vec3::UNDEF; 2];
+    for (((base, seed), orientation), normal) in bases
+        .iter()
+        .zip(seeds)
+        .zip(orientations)
+        .zip(normals.iter_mut())
+    {
+        let mut domain = base.natural_uv_domain_with_nurb(k)?;
+        ops.setup_offset_extension(k, base, &mut domain)?;
+        let drop = base.drop_point::<NoObject>(
+            k,
+            seed.point,
+            &domain,
+            &DropPointOptions {
+                tgt_seam_side: seed.seam_side,
+                ..DropPointOptions::default()
+            },
+        )?;
+        if !drop.success {
+            return Ok(None);
+        }
+        *normal = base.evaluate_normal(k, drop.result_uv, Side::Left, Side::Left)? * orientation;
+    }
+    Ok(Some(normals))
+}
+
+/// The wedge between the faces at the edge's `t`, in degrees: 180 less the angle between their
+/// normals toward the ball. `None` where [`face_normals_at`] has none.
+fn wedge_at(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &mut SolverObject,
+    edge_curve: &Curve,
+    t: f64,
+) -> Result<Option<f64>> {
+    let Some([n0, n1]) = face_normals_at(k, target, solver, edge_curve, t)? else {
+        return Ok(None);
+    };
+    let cos = smos_max(-1.0, smos_min(1.0, n0.dot(n1)));
+    Ok(Some(180.0 - det::acos(cos).to_degrees()))
+}
+
+/// A section of a constant ball tried at a station by the dip pass (#3459).
+#[derive(Debug, Clone, Copy)]
+struct DipTrial {
+    /// Found, its centre in the station's plane (to the solver's tolerance), and judged
+    /// [`BallCheck::Regular`].
+    good: bool,
+    /// Found in the station's plane and judged not regular: a fold (`Regressive`) or a face
+    /// curving tighter than the ball (`NotEnclosed`).
+    judged_not: Option<BallCheck>,
+    /// The ball's centre, the first face's offset point.
+    centre: Point3,
+}
+
+/// The constant ball's section at the edge's `t` at the trial `radius`, its offsets back at the
+/// solver's own after; `near` the guess where the edge point's drops find none, then this
+/// section when it is good.
+fn dip_trial(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &mut SolverObject,
+    edge_curve: &Curve,
+    t: f64,
+    radius: f64,
+    near: &mut Near,
+) -> Result<DipTrial> {
+    let mut trial = DipTrial {
+        good: false,
+        judged_not: None,
+        centre: Point3::UNDEF,
+    };
+    let own = ball_law(k, solver, &TsectPnt::new())?.r[0];
+    if !set_ball_radius(solver, radius)? {
+        return Ok(trial);
+    }
+    let result = (|| -> Result<()> {
+        let Some(pnt) = ball_section_at(
+            k,
+            target,
+            solver,
+            edge_curve,
+            t,
+            near.0.as_ref(),
+            SeamDomain::Wrapped,
+        )?
+        else {
+            return Ok(());
+        };
+        let pv = edge_curve.evaluate(k, t, 1, true, false)?;
+        let (Some(&point), Some(&tangent)) = (pv.first(), pv.get(1)) else {
+            return Ok(());
+        };
+        if !(tangent.length() > EFF_ZERO) {
+            return Ok(());
+        }
+        let normal = tangent.unitize()?;
+        let tol = solver.base().this_approx_tol_3d();
+        let centre = ops_of(solver)
+            .solver_mut()
+            .surface_mut(0)?
+            .ok_or_else(surfaces_checked)?
+            .surface
+            .surface
+            .evaluate_point_extending(k, pnt.uv_pos(SrfIndex::First))?;
+        if !((centre - point).dot(normal).abs() <= tol) {
+            return Ok(()); // the plane moved: a ball elsewhere along the edge
+        }
+        let station = judge_ball_at(k, solver, &pnt)?;
+        trial.centre = centre;
+        match station.check {
+            BallCheck::Regular => {
+                trial.good = true;
+                near.0 = Some(pnt);
+            }
+            BallCheck::Regressive | BallCheck::NotEnclosed => {
+                trial.judged_not = Some(station.check);
+            }
+            _ => {}
+        }
+        Ok(())
+    })();
+    // the solver's own radius back, whatever the solve did
+    let _ = set_ball_radius(solver, own);
+    result?;
+    Ok(trial)
+}
+
+/// The dip pass's limit at the edge's `t`, its wedge `wedge` (degrees), for the constant ball of
+/// radius `r`: `None` where the ball is fine there or nothing is proved; else the largest radius
+/// below `r` whose section is regular there, with the check that fails just above it.
+///
+/// A quick pass at r, 0.8 r and 0.64 r, each found in the station's plane, regular, and its
+/// centre moving no more than `3 dr / sin(wedge / 2)` from the one before: fine. (In a straight
+/// wedge the centre runs along the bisector, `dr / sin(wedge / 2)`; 3 is slack for the faces'
+/// curvature.) Otherwise a
+/// climb from below: the radius halved until a section is regular, then stepped up by
+/// [`CLIMB`] (with the same centre test, which catches a solve onto another branch) to the first
+/// that is not regular, then bisected. Inside the bisection a section is judged only by being
+/// regular in its plane (the centre runs ever faster near the fold, so the step test would trip
+/// there before the fold); one whose centre moves more than a whole step's limit has jumped to
+/// another branch, and proves nothing. The limit stands only where the trial just above it was
+/// judged: a fold, or a face curving tighter than the ball. No section found is never proof
+/// (#16768).
+fn dip_limit(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &mut SolverObject,
+    edge_curve: &Curve,
+    t: f64,
+    wedge: f64,
+    r: f64,
+) -> Result<Option<(f64, BallCheck)>> {
+    let half = det::sin(0.5 * wedge.to_radians());
+    if !(half > EFF_ZERO) {
+        return Ok(None);
+    }
+    let step_limit = |from: f64, to: f64| 3.0 * (from - to).abs() / half;
+    let mut near = Near::default();
+    let mut fine = true;
+    let mut last: Option<(Point3, f64)> = None;
+    for factor in QUICK {
+        let radius = r * factor;
+        let trial = dip_trial(k, target, solver, edge_curve, t, radius, &mut near)?;
+        let steady = last
+            .is_none_or(|(centre, from)| centre.distance(trial.centre) <= step_limit(from, radius));
+        if !trial.good || !steady {
+            fine = false;
+            break;
+        }
+        last = Some((trial.centre, radius));
+    }
+    if fine {
+        return Ok(None);
+    }
+    let mut near = Near::default();
+    let mut lo = 0.0;
+    let mut centre = Point3::UNDEF;
+    let mut radius = 0.5 * r;
+    for _ in 0..HALVINGS {
+        let trial = dip_trial(k, target, solver, edge_curve, t, radius, &mut near)?;
+        if trial.good {
+            lo = radius;
+            centre = trial.centre;
+            break;
+        }
+        radius *= 0.5;
+    }
+    if !(lo > 0.0) {
+        return Ok(None);
+    }
+    let mut hi = None;
+    for _ in 0..CLIMB_STEPS {
+        let radius = smos_min(r, lo * CLIMB);
+        let trial = dip_trial(k, target, solver, edge_curve, t, radius, &mut near)?;
+        if trial.good && centre.distance(trial.centre) <= step_limit(lo, radius) {
+            if radius >= r {
+                return Ok(None); // regular up to the ball's radius
+            }
+            lo = radius;
+            centre = trial.centre;
+        } else {
+            hi = Some((radius, trial.judged_not));
+            break;
+        }
+    }
+    let Some((mut hi, mut above)) = hi else {
+        return Ok(None);
+    };
+    for _ in 0..DIP_BISECTIONS {
+        let mid = 0.5 * (lo + hi);
+        let trial = dip_trial(k, target, solver, edge_curve, t, mid, &mut near)?;
+        if trial.good {
+            if centre.distance(trial.centre) > step_limit(lo, lo * CLIMB) {
+                return Ok(None); // another branch
+            }
+            lo = mid;
+            centre = trial.centre;
+        } else {
+            hi = mid;
+            above = trial.judged_not;
+        }
+    }
+    Ok(above.filter(|_| lo < r).map(|check| (lo, check)))
+}
+
+/// The dip pass of [`ball_is_regular`] (#3459): where the wedge between the faces dips along the
+/// edge (a cross hole's opening at its thin wall), the rolling ball can fold over a stretch
+/// narrower than the scan's step, and past the radius where its two contacts' offsets touch no
+/// section is found in the plane there at all, so the scan sees nothing. At each dip's least
+/// wedge, located from the faces' normals on the edge alone, [`dip_limit`] judges the ball; the
+/// least limit along the edge within a station of it is the radius that works.
+///
+/// `first` is the scan's result; it is returned unless a dip's limit is less than its `works`
+/// (by more than a thousandth), or the scan passed.
+fn dip_pass(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &mut SolverObject,
+    first: BallStation,
+) -> Result<BallStation> {
+    let Some((curve, ivl, closed)) = edge_of(target, solver)? else {
+        return Ok(first);
+    };
+    let r = ball_law(k, solver, &TsectPnt::new())?.r[0];
+    if !(r > EFF_ZERO) {
+        return Ok(first);
+    }
+    let n = STEPS;
+    let t_at = |j: usize| ivl.evaluate((j as f64 + 0.5) / n as f64);
+    let mut wedges = Vec::new();
+    for j in 0..n {
+        let Some(w) = wedge_at(k, target, solver, &curve, t_at(j))? else {
+            return Ok(first);
+        };
+        wedges.push(w);
+    }
+    let step = ivl.length() / n as f64;
+    let wrap = |t: f64| {
+        if closed {
+            let mut d = (t - ivl.min()) % ivl.length();
+            if d < 0.0 {
+                d += ivl.length();
+            }
+            ivl.min() + d
+        } else {
+            smos_max(ivl.min(), smos_min(ivl.max(), t))
+        }
+    };
+    let mut result = first;
+    for j in dips(&wedges, closed) {
+        let (t_w, least) = golden_least(t_at(j) - step, t_at(j) + step, |t| {
+            Ok(wedge_at(k, target, solver, &curve, wrap(t))?.unwrap_or(BIG_DOUBLE))
+        })?;
+        let t_w = wrap(t_w);
+        let Some((works, check)) = dip_limit(k, target, solver, &curve, t_w, least, r)? else {
+            continue;
+        };
+        let (lo, hi) = if closed {
+            (t_w - step, t_w + step)
+        } else {
+            (
+                smos_max(ivl.min(), t_w - step),
+                smos_min(ivl.max(), t_w + step),
+            )
+        };
+        let (_, near_least) = golden_least(lo, hi, |t| {
+            let t = wrap(t);
+            let Some(w) = wedge_at(k, target, solver, &curve, t)? else {
+                return Ok(r);
+            };
+            Ok(dip_limit(k, target, solver, &curve, t, w, r)?.map_or(r, |(lo, _)| lo))
+        })?;
+        let works = smos_min(works, near_least);
+        if result.check == BallCheck::Regular || works < result.works * (1.0 - 1.0e-3) {
+            result = BallStation {
+                check,
+                radius: r,
+                works,
+                ..BallStation::default()
+            };
+        }
+    }
+    Ok(result)
+}
+
+/// The least of `f` over `[a, b]` by [`DIP_STEPS`] golden-section steps: where, and its value.
+fn golden_least(a: f64, b: f64, mut f: impl FnMut(f64) -> Result<f64>) -> Result<(f64, f64)> {
+    let golden = 0.5 * (f64::sqrt(5.0) - 1.0);
+    let (mut da, mut db) = (a, b);
+    let mut x1 = db - golden * (db - da);
+    let mut x2 = da + golden * (db - da);
+    let mut f1 = f(x1)?;
+    let mut f2 = f(x2)?;
+    for _ in 0..DIP_STEPS {
+        if f1 < f2 {
+            db = x2;
+            x2 = x1;
+            f2 = f1;
+            x1 = db - golden * (db - da);
+            f1 = f(x1)?;
+        } else {
+            da = x1;
+            x1 = x2;
+            f1 = f2;
+            x2 = da + golden * (db - da);
+            f2 = f(x2)?;
+        }
+    }
+    Ok(if f1 < f2 { (x1, f1) } else { (x2, f2) })
+}
+
+/// The stations of a dip in `wedges` (the scan's stations' wedges along an edge, `closed` or
+/// not): a local least (across the ends of a closed edge; an open edge's interior only; of two
+/// equal stations the later) at least [`DIP_DEPTH`] below the nearer of the peaks either side.
+fn dips(wedges: &[f64], closed: bool) -> Vec<usize> {
+    let n = wedges.len();
+    // the station after (`up`) or before `j`, across a closed edge's ends
+    let next = |j: usize, up: bool| -> Option<usize> {
+        if up {
+            if j + 1 < n {
+                Some(j + 1)
+            } else {
+                closed.then_some(0)
+            }
+        } else if j > 0 {
+            Some(j - 1)
+        } else if closed {
+            n.checked_sub(1)
+        } else {
+            None
+        }
+    };
+    let wedge = |j: Option<usize>| j.and_then(|j| wedges.get(j)).copied();
+    // the peak reached climbing from `j` one way, within one lap
+    let peak = |j: usize, up: bool| -> f64 {
+        let (mut i, mut most) = (j, wedge(Some(j)).unwrap_or(BIG_DOUBLE));
+        for _ in 0..n {
+            match next(i, up).and_then(|k| wedge(Some(k)).map(|v| (k, v))) {
+                Some((k, v)) if v >= most => (i, most) = (k, v),
+                _ => break,
+            }
+        }
+        most
+    };
+    (0..n)
+        .filter(|&j| {
+            let (Some(here), Some(before), Some(after)) =
+                (wedge(Some(j)), wedge(next(j, false)), wedge(next(j, true)))
+            else {
+                return false;
+            };
+            here <= before
+                && here < after
+                && smos_min(peak(j, false), peak(j, true)) - here >= DIP_DEPTH
+        })
+        .collect()
 }
 
 /// Whether the solver's ball section is one section moved along its edge (#21435): a constant

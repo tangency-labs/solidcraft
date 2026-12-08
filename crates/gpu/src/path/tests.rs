@@ -2933,7 +2933,7 @@ fn skinny_polar_triangles_do_not_shadow_themselves() {
 #[test]
 fn native_host_cancel_never_publishes_a_frame() {
     let Some(executor) = executor() else { return };
-    let host = ImageHost::with_executor(Arc::new(executor)).unwrap();
+    let mut host = ImageHost::with_executor(Arc::new(executor)).unwrap();
     let job = host
         .submit_with_options(
             solidcraft_render::job::JobId { session: 1, serial: 1, generation: 1 },
@@ -2956,6 +2956,9 @@ fn native_host_cancel_never_publishes_a_frame() {
     job.cancel().unwrap();
     assert_eq!(job.wait_timeout(Duration::from_secs(30)).unwrap().progress.phase, Phase::Cancelled);
     assert!(job.frame().unwrap().is_none());
+    // The worker drops the cancelled GPU task after it publishes `Cancelled`. Returning first let
+    // it destroy the device while the NVIDIA driver ran its exit handlers: a SIGSEGV (#26345).
+    host.join_worker_for_test().unwrap();
 }
 
 /// Explicit benchmark: large allocation and sustained GPU load must not run in ordinary CI.

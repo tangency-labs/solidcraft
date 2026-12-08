@@ -1,4 +1,0 @@
-{
-  "issue": "tangency-labs/solidcraft#24852",
-  "reason": "refused as not a manifold solid: the arc's inset (r 11.3125) and the open face's plane y = 0 do not meet, so the edge where the arc meets the open face has no mitre; the arc's offset face stops on the edge's normal line and the open face keeps its whole outline, leaving a 1.5 mm strip along that edge with no face. The right result rounds the wall about the edge with radius 1.5 and trims the open face to meet it, which no offset construction builds yet"
-}

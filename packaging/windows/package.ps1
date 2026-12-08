@@ -100,6 +100,11 @@ if ($Phase -ne 'package') {
   Copy-Item (Join-Path $Bin 'solidcraft-cli-bundle.exe') (Join-Path $Stage 'solidcraft-cli.exe')
   Copy-Item (Join-Path $Bin 'solidcraft-cli.exe') (Join-Path $Stage 'solidcraft-cli-full.exe')
   foreach ($f in 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE', 'THIRD-PARTY-LICENSES.txt') { Copy-Item (Join-Path $Root $f) $Stage }
+  # The file types' document icons (solidcraft.wxs installs them in the icons folder).
+  New-Item -ItemType Directory -Force -Path (Join-Path $Stage 'icons') | Out-Null
+  foreach ($kind in 'part', 'assembly', 'drawing', 'drawing-template') {
+    Copy-Item (Join-Path $Root "assets/icons/documents/windows/exports/$kind.ico") (Join-Path $Stage 'icons')
+  }
 }
 $CheckDir = $Stage
 
