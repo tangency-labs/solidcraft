@@ -86,6 +86,7 @@ fn wood(input: &Path, out: &Path) -> R<()> {
     Ok(())
 }
 fn main() -> R<()> {
+    solidcraft_engine_app::install();
     let a = std::env::args_os().collect::<Vec<_>>();
     if a.len() == 4 && a[1] == "--wood" {
         return wood(Path::new(&a[2]), Path::new(&a[3]));
