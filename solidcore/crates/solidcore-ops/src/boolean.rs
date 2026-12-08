@@ -193,16 +193,12 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
         sized_tolerances(k, &mut ca, &mut cb)?;
         matched_tolerances(k, &mut ca, &mut cb)?;
         let witnesses = Witnesses::of(k, &ca, &cb, op, expect)?;
-        let mut r = if op == BooleanOp::Union {
-            sm::boolean_union_constrained(k, ca, cb)?
+        let res = if op == BooleanOp::Union {
+            sm::boolean_union_constrained(k, ca, cb)
         } else {
-            sm::boolean(k, ca, cb, operation(op))?.result
+            sm::boolean(k, ca, cb, operation(op)).map(|out| out.result)
         };
-        after_boolean(k, &mut r)?;
-        Ok(match finished(k, r, expect, contract)? {
-            Done::Empty => witnesses.refute(k),
-            d => d,
-        })
+        finish_or_refute_empty(k, res, witnesses, expect, contract)
     })?;
     result(d, Ok(None))
 }
@@ -401,7 +397,37 @@ fn intersect_pair(
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
     let witnesses = Witnesses::of(k, &a, &b, BooleanOp::Intersect, expect)?;
-    let mut r = sm::boolean_intersection(k, a, b)?;
+    let res = sm::boolean_intersection(k, a, b);
+    finish_or_refute_empty(k, res, witnesses, expect, contract)
+}
+
+/// Finishes a Boolean result, letting operand-vertex refutation (`EmptyRefuted`) keep priority
+/// both on an empty B-rep and when the kernel refused an empty result via `LoopLeftOpenAcrossCut`.
+fn finish_or_refute_empty(
+    k: &mut Kernel,
+    res: KernelResult<Brep>,
+    witnesses: Witnesses,
+    expect: Expect,
+    contract: Contract,
+) -> KernelResult<Done> {
+    let mut r = match res {
+        Ok(r) => r,
+        Err(e)
+            if matches!(
+                e.boolean_failure(),
+                Some(BooleanFailure::LoopLeftOpenAcrossCut {
+                    result_empty: true,
+                    ..
+                })
+            ) =>
+        {
+            if let d @ Done::Refused(_) = witnesses.refute(k) {
+                return Ok(d);
+            }
+            return Err(e);
+        }
+        Err(e) => return Err(e),
+    };
     after_boolean(k, &mut r)?;
     Ok(match finished(k, r, expect, contract)? {
         Done::Empty => witnesses.refute(k),

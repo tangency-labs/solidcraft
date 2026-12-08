@@ -3287,7 +3287,9 @@ fn editing_stages(
     // Not upstream (#23570): a loop left open across a cut is refused (`open_loop_evidence`), at
     // the end, where the merge would otherwise accept its result: the named refusals that come
     // later in the merge (WR-619's leak) keep priority, and a proved witness on a deleted face
-    // refutes an empty result here too instead of returning an empty B-rep as success (#28719).
+    // refutes an empty result here too instead of returning an empty B-rep as success (#28719;
+    // `result_empty` lets ops still give `EmptyRefuted` priority where an operand vertex proves
+    // material).
     // Passes that never settled leave the common edges unsure, and give no evidence.
     let open_loop = if state.intersection_loop_closed || !settled {
         None
@@ -3420,6 +3422,7 @@ fn editing_stages(
                 face: conflict.face,
                 edge: conflict.edge,
                 in_other: conflict.in_other,
+                result_empty: primary.face_list().is_empty(),
             },
         ));
     }

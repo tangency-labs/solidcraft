@@ -4952,9 +4952,13 @@ pub fn collapse_proved_coincident_two_edge_faces(
         if tol <= 0.0 {
             continue;
         }
-        if other_face_edge_uses(b, keep, f)?.is_none()
-            || other_face_edge_uses(b, gone, f)?.is_none()
-        {
+        let (Some(rest_keep), Some(rest_gone)) = (
+            other_face_edge_uses(b, keep, f)?,
+            other_face_edge_uses(b, gone, f)?,
+        ) else {
+            continue;
+        };
+        if eu1::face(b, rest_keep[0])? == eu1::face(b, rest_gone[0])? {
             continue;
         }
         let (Some(c_keep), Some(c_gone)) =
