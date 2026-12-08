@@ -180,8 +180,8 @@ mod tests {
         }
     }
 
-    /// Rays from points round a tilted bounded cylinder, over its whole box and over a
-    /// part of it: wherever the closed form decides, it gives the general solve's nearest
+    /// Rays from points round a tilted bounded cylinder (most of them aimed near its axis),
+    /// over its whole box and over a part of it: wherever the closed form decides, it gives the general solve's nearest
     /// crossing ahead of the ray (none where that has none) to rounding, and it decides
     /// most rays.
     #[test]
@@ -211,7 +211,14 @@ mod tests {
         for i in 0..400 {
             let domain = if i % 2 == 0 { natural } else { part };
             let p = Point3::new(1.0 + 6.0 * next(), -2.0 + 6.0 * next(), 3.0 + 6.0 * next());
-            let d = Vec3::new(next(), next(), next());
+            // three rays in four aimed near the cylinder's axis, the fourth anywhere
+            let d = if i % 4 == 3 {
+                Vec3::new(next(), next(), next())
+            } else {
+                let along = Vec3::new(0.8, -0.6, 0.0) * (2.5 + 3.5 * next());
+                let off = Vec3::new(next(), next(), next()) * 2.5;
+                Point3::new(1.0, -2.0, 0.5) + along + off - p
+            };
             if d.length() < 0.1 {
                 continue;
             }
@@ -249,6 +256,6 @@ mod tests {
             }
         }
         assert!(decided > 300, "{decided}");
-        assert!(hits > 50, "{hits}");
+        assert!(hits > 100, "{hits}");
     }
 }
