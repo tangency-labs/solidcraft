@@ -171,6 +171,7 @@ pub(crate) fn presentation(app: &SolveApp) -> Option<crate::panel_runtime::Panel
 /// The snap bar: one checkbox per kind of snap a dragged part takes.
 pub(crate) fn bar(app: &mut SolveApp, ui: &mut egui::Ui) {
     let k = app.viewport.assemble_snap;
+    let top = ui.cursor().top();
     let clicked = crate::ui_kit::scope(ui, |ui| {
         crate::ui_kit::section(ui, "assemble_snap", tr!("ui.assemble_snap"), true, |ui| {
             [
@@ -181,6 +182,8 @@ pub(crate) fn bar(app: &mut SolveApp, ui: &mut egui::Ui) {
             ]
         })
     });
+    // The section sizes to its own rows, not the column or a sketch's height left from before.
+    crate::panel_runtime::report_content_extent(ui, top, ui.min_rect().bottom() - top, false);
     let Some([centres, middles, corners, axes]) = clicked else { return };
     let k = &mut app.viewport.assemble_snap;
     k.centres ^= centres;

@@ -88,8 +88,9 @@ pending. Scripts and agents do the same with `occurrence.drag {occurrence or pat
 which moves the placement by `point - at` in world coordinates and answers the placements it
 `moved`.
 
-**Snap parts together in Assemble mode.** While you drag a part in Assemble mode, it snaps to
-the other parts: its corners, the middles of its straight edges, its faces' centers and the
+**Snap parts together in Assemble mode.** Choose **Assemble > Assemble Mode** to enter the mode
+(**Finish** or Esc twice leaves it). While you drag a free part (one no joint holds) in the mode,
+it snaps to the other parts: its corners, the middles of its straight edges, its faces' centers and the
 centers of its holes and round edges (a pin's end centers) land exactly on the same kinds of
 points of another part when you bring them within a few pixels. Center to center, center to middle
 and corner to corner all snap, and a hole's or pin's center also slides onto another part's
