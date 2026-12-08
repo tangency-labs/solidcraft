@@ -1315,16 +1315,6 @@ fn trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
         }
         Ok(trims)
     })?;
-    let trimmed = trimmed
-        .into_iter()
-        .map(|o| {
-            let source = match &o {
-                TrimOutcome::Trimmed { trimmed: id, .. } => source_of(s, p, cmd, id),
-                _ => None,
-            };
-            o.following(source)
-        })
-        .collect();
     Ok(TrimPathResult { trimmed, removed, skipped, sketch: info, dry_run: None, created: None, param_warnings: Vec::new() })
 }
 
@@ -1346,8 +1336,9 @@ fn trim_along(sk: &mut Sketch, doc: &solidcraft_doc::Document, path: &[Vec2], cm
         let id: Vec<String> = sk.curves.get(ci).map(|c| c.id.clone()).into_iter().collect();
         let cut = super::sketch_group::refuse_members(sk, &id, cmd).and_then(|()| release_trim_offsets(sk, doc, ci, q, cmd)).and_then(|released| {
             let ci = detach_linked(sk, ci, cmd)?;
+            let follows = sk.curves.get(ci).and_then(|c| c.cut_from.clone());
             let (out, gone) = remove_piece(sk, ci, q, cmd)?;
-            Ok((out.released(released), gone))
+            Ok((out.released(released).following(follows), gone))
         });
         match cut {
             Ok((out, gone)) => {
