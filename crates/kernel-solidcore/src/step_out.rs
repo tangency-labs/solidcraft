@@ -11,8 +11,8 @@ use crate::{KernelError, Result};
 
 mod pmi;
 pub use pmi::{
-    PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiItem, PmiMaterial, PmiMeasured, PmiSize, PmiTolerance, PmiToleranceKind, PmiZone,
-    StepPmi,
+    PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier, PmiSize, PmiTolerance,
+    PmiToleranceKind, PmiZone, StepPmi,
 };
 
 /// A named, optionally coloured body to export (coordinates in its part's frame, mm).
@@ -599,6 +599,8 @@ mod tests {
                     measured: PmiMeasured::Size { size: PmiSize::Diameter, items: vec![PmiItem::Face(PmiFace { body: 1, face: side })] },
                     value_mm: 10.0,
                     deviations: Some([0.1, -0.05]),
+                    qualifier: None,
+                    fit: None,
                 },
                 PmiDimension {
                     measured: PmiMeasured::Distance {
@@ -607,6 +609,8 @@ mod tests {
                     },
                     value_mm: 40.0,
                     deviations: Some([0.2, -0.2]),
+                    qualifier: None,
+                    fit: None,
                 },
                 PmiDimension {
                     measured: PmiMeasured::Distance {
@@ -615,6 +619,8 @@ mod tests {
                     },
                     value_mm: 30.0,
                     deviations: None,
+                    qualifier: None,
+                    fit: None,
                 },
             ],
             ..StepPmi::default()
@@ -772,6 +778,76 @@ mod tests {
             p.tolerances[0].items[0] = PmiItem::Edge(PmiEdge { body: 0, edge: 99 });
         });
         assert!(matches!(refused.2, Err(KernelError::Invalid(_))));
+    }
+
+    /// Basic and reference dimensions and ISO 286 classes (RFC 0025 S3): the pin's Ø10 as H7
+    /// reads back as a `PLUS_MINUS_TOLERANCE` of `LIMITS_AND_FITS('H','hole','7','')`, the 40 as a
+    /// basic dimension and the 30 as a reference one each carry their `dimensional note` in their
+    /// value's representation, with no tolerance; a basic dimension with a tolerance, a fit with
+    /// deviations, or a class that isn't one refuses the export.
+    #[test]
+    fn basic_and_reference_dimensions_and_fits_are_written_as_the_recommended_practice_says() {
+        let qualified = |p: &mut StepPmi| {
+            p.dimensions[0].deviations = None;
+            p.dimensions[0].fit = Some(PmiFit { deviation: "H".into(), grade: "7".into() });
+            p.dimensions[1].deviations = None;
+            p.dimensions[1].qualifier = Some(PmiQualifier::Theoretical);
+            p.dimensions[2].qualifier = Some(PmiQualifier::Auxiliary);
+        };
+        let (_, _, written) = dimension_export(qualified);
+        let text = written.unwrap().text;
+        let ex = p21::parse(&text).unwrap();
+        let named = |kind: &str| ex.entities.iter().filter(move |(_, e)| e.name() == kind).map(|(id, e)| (*id, e)).collect::<Vec<_>>();
+        let fits = named("LIMITS_AND_FITS");
+        let [(fit, class)] = fits.as_slice() else { panic!("one class\n{text}") };
+        assert_eq!(class.params().iter().map(|p| p.as_str().unwrap()).collect::<Vec<_>>(), ["H", "hole", "7", ""]);
+        let tolerances = named("PLUS_MINUS_TOLERANCE");
+        let [(_, tolerance)] = tolerances.as_slice() else { panic!("only the class is a tolerance\n{text}") };
+        assert_eq!(tolerance.params()[0].as_ref_id(), Some(*fit));
+        assert_eq!(ex.get(tolerance.params()[1].as_ref_id().unwrap()).unwrap().name(), "DIMENSIONAL_SIZE");
+        // Each dimension's note, read through its characteristic representation.
+        let note = |kind: &str| -> Vec<String> {
+            let (dimension, _) = named(kind).into_iter().next().unwrap();
+            named("DIMENSIONAL_CHARACTERISTIC_REPRESENTATION")
+                .iter()
+                .filter(|(_, c)| c.params()[0].as_ref_id() == Some(dimension))
+                .flat_map(|(_, c)| ex.get(c.params()[1].as_ref_id().unwrap()).unwrap().params()[1].as_list().unwrap().to_vec())
+                .filter_map(|item| {
+                    let item = ex.get(item.as_ref_id().unwrap()).unwrap();
+                    (item.name() == "DESCRIPTIVE_REPRESENTATION_ITEM").then(|| {
+                        assert_eq!(item.params()[0].as_str(), Some("dimensional note"));
+                        item.params()[1].as_str().unwrap().to_owned()
+                    })
+                })
+                .collect()
+        };
+        assert_eq!(note("DIMENSIONAL_SIZE"), Vec::<String>::new());
+        let locations: Vec<Vec<String>> = named("DIMENSIONAL_LOCATION")
+            .iter()
+            .map(|(id, _)| {
+                named("DIMENSIONAL_CHARACTERISTIC_REPRESENTATION")
+                    .iter()
+                    .filter(|(_, c)| c.params()[0].as_ref_id() == Some(*id))
+                    .flat_map(|(_, c)| ex.get(c.params()[1].as_ref_id().unwrap()).unwrap().params()[1].as_list().unwrap().to_vec())
+                    .filter_map(|item| ex.get(item.as_ref_id().unwrap()).unwrap().params().get(1).and_then(|p| p.as_str()).map(str::to_owned))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(locations, [vec!["theoretical".to_owned()], vec!["auxiliary".to_owned()]]);
+        assert_eq!(crate::step_import(&text).unwrap().bodies.len(), 2);
+        let refused: [(&str, &dyn Fn(&mut StepPmi)); 4] = [
+            ("basic with a tolerance", &|p| p.dimensions[1].deviations = Some([0.1, -0.1])),
+            ("fit and deviations", &|p| p.dimensions[0].deviations = Some([0.1, -0.1])),
+            ("not a class", &|p| p.dimensions[0].fit = Some(PmiFit { deviation: "H".into(), grade: "x".into() })),
+            ("mixed case", &|p| p.dimensions[0].fit = Some(PmiFit { deviation: "Js".into(), grade: "6".into() })),
+        ];
+        for (what, edit) in refused {
+            let result = dimension_export(|p| {
+                qualified(p);
+                edit(p);
+            });
+            assert!(matches!(result.2, Err(KernelError::Invalid(_))), "{what}");
+        }
     }
 
     /// A dimension the writer cannot write as given refuses the whole export.

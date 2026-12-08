@@ -16,7 +16,10 @@
 //!   reference modifiers on a compartment;
 //! - a size is a `DIMENSIONAL_SIZE` on one shape aspect and a distance a `DIMENSIONAL_LOCATION`
 //!   between two, each with its nominal value in a `SHAPE_DIMENSION_REPRESENTATION` and its
-//!   deviations as a `PLUS_MINUS_TOLERANCE` of lower and upper limits.
+//!   deviations as a `PLUS_MINUS_TOLERANCE` of lower and upper limits, or its ISO 286 class as a
+//!   `PLUS_MINUS_TOLERANCE` of a `LIMITS_AND_FITS`;
+//! - a basic (theoretical) or reference (auxiliary) dimension has a `DESCRIPTIVE_REPRESENTATION_ITEM`
+//!   named `dimensional note` with that word in its value's representation.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -202,6 +205,33 @@ pub enum PmiMeasured {
     Distance { from: Vec<PmiItem>, to: Vec<PmiItem> },
 }
 
+/// What kind of dimension it is, beside its plain toleranced value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PmiQualifier {
+    /// Basic (ASME) or theoretically exact (ISO): no tolerance of its own.
+    Theoretical,
+    /// Reference (ASME) or auxiliary (ISO): for information only.
+    Auxiliary,
+}
+
+impl PmiQualifier {
+    fn word(self) -> &'static str {
+        match self {
+            PmiQualifier::Theoretical => "theoretical",
+            PmiQualifier::Auxiliary => "auxiliary",
+        }
+    }
+}
+
+/// An ISO 286 tolerance class, `H7` as deviation `H` and grade `7`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PmiFit {
+    /// The fundamental deviation's letters: upper case for a hole, lower case for a shaft.
+    pub deviation: String,
+    /// The tolerance grade (`01`, `0`, `1` to `18`).
+    pub grade: String,
+}
+
 /// A dimension and its tolerance.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PmiDimension {
@@ -211,6 +241,10 @@ pub struct PmiDimension {
     /// The deviations from the nominal, mm, upper first (`+0.1 / -0.05` is `[0.1, -0.05]`);
     /// none for a dimension the general tolerance covers.
     pub deviations: Option<[f64; 2]>,
+    /// Basic or reference; none for a plain dimension.
+    pub qualifier: Option<PmiQualifier>,
+    /// Its ISO 286 class, for a dimension toleranced by one in place of deviations.
+    pub fit: Option<PmiFit>,
 }
 
 /// The semantic PMI to write with an export.
@@ -483,8 +517,18 @@ pub fn write_pmi(text: &str, records: &[&Brep], face_ids: &[Vec<u64>], edge_ids:
         };
         length(d.value_mm)?;
         let context = at.context_of_rep.get(&rep).copied().ok_or_else(|| invalid("the representation of a dimensioned feature has no context"))?;
-        let nominal = out.add(&length_item(d.value_mm, "nominal value"));
-        let shape = out.add(&format!("SHAPE_DIMENSION_REPRESENTATION('',({}),{})", r(nominal), r(context)));
+        let has_tolerance = d.deviations.is_some() || d.fit.is_some();
+        if d.qualifier == Some(PmiQualifier::Theoretical) && has_tolerance {
+            return Err(invalid("a theoretical (basic) dimension has no tolerance"));
+        }
+        if d.deviations.is_some() && d.fit.is_some() {
+            return Err(invalid("a dimension has deviations or a fit, not both"));
+        }
+        let mut items = vec![out.add(&length_item(d.value_mm, "nominal value"))];
+        if let Some(q) = d.qualifier {
+            items.push(out.add(&format!("DESCRIPTIVE_REPRESENTATION_ITEM('dimensional note',{})", string(q.word()))));
+        }
+        let shape = out.add(&format!("SHAPE_DIMENSION_REPRESENTATION('',{},{})", refs(&items), r(context)));
         out.add(&format!("DIMENSIONAL_CHARACTERISTIC_REPRESENTATION({},{})", r(dimension), r(shape)));
         if let Some([upper, lower]) = d.deviations {
             if !(upper.is_finite() && lower.is_finite() && upper >= lower) {
@@ -494,6 +538,17 @@ pub fn write_pmi(text: &str, records: &[&Brep], face_ids: &[Vec<u64>], edge_ids:
             let upper = out.add(&length_item(upper, "upper limit"));
             let range = out.add(&format!("TOLERANCE_VALUE({},{})", r(lower), r(upper)));
             out.add(&format!("PLUS_MINUS_TOLERANCE({},{})", r(range), r(dimension)));
+        }
+        if let Some(fit) = &d.fit {
+            let letters = !fit.deviation.is_empty() && fit.deviation.len() <= 2 && fit.deviation.chars().all(|c| c.is_ascii_alphabetic());
+            let one_case = fit.deviation == fit.deviation.to_ascii_uppercase() || fit.deviation == fit.deviation.to_ascii_lowercase();
+            let grade = !fit.grade.is_empty() && fit.grade.len() <= 2 && fit.grade.chars().all(|c| c.is_ascii_digit());
+            if !(letters && one_case && grade) {
+                return Err(invalid(format!("`{}{}` is not an ISO 286 tolerance class", fit.deviation, fit.grade)));
+            }
+            let zone = if fit.deviation == fit.deviation.to_ascii_uppercase() { "hole" } else { "shaft" };
+            let class = out.add(&format!("LIMITS_AND_FITS({},'{zone}',{},'')", string(&fit.deviation), string(&fit.grade)));
+            out.add(&format!("PLUS_MINUS_TOLERANCE({},{})", r(class), r(dimension)));
         }
     }
 
