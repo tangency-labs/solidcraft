@@ -990,7 +990,7 @@ crates/feature-fabrication/src/machinability.rs:cleared dot=1
 crates/feature-fabrication/src/machinability.rs:corners dot=2,normalized=1
 crates/feature-fabrication/src/machinability.rs:extent dot=1
 crates/feature-fabrication/src/machinability.rs:gap_overlap components=1,dot=2
-crates/feature-fabrication/src/machinability.rs:gaps components=1,dot=4
+crates/feature-fabrication/src/machinability.rs:gaps_with components=1,dot=4
 crates/feature-fabrication/src/machinability.rs:interior dot=1,normalized=1
 crates/feature-fabrication/src/machinability.rs:overlap components=1,dot=2
 crates/feature-fabrication/src/machinability.rs:reachability dot=3
