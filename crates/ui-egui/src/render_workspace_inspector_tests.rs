@@ -1069,15 +1069,17 @@ fn actual_output_ratio_is_local_and_orientation_saves_once_preserving_other_capt
 }
 
 #[test]
-fn contextual_scope_notes_wrap_with_native_tokens_instead_of_clipping() {
+fn scene_overview_keeps_stage_links_in_bounds_without_the_removed_scope_note() {
     let mut h = fixture();
     select_editor(&mut h.app, Editor::Scene);
     h.frames(3);
-    let rect = crate::scenario::rect_of("dialog:note:render.scene_preserves_design").unwrap();
     let inspector = crate::scenario::rect_of("render:inspector").unwrap();
-    assert!(rect.height() > Tokens::get().font_small + Tokens::get().space_8, "long scope notice must have more than one line");
-    assert!(inspector.contains_rect(rect));
-    assert!(rect.bottom() < inspector.bottom());
+    assert!(crate::scenario::rect_of("dialog:note:render.scene_preserves_design").is_none());
+    for stage in ["look", "light", "frame", "output"] {
+        let handle = format!("render:scene:{stage}");
+        let rect = crate::scenario::rect_of(&handle).unwrap();
+        assert!(inspector.contains_rect(rect), "{handle} is clipped");
+    }
     assert!(crate::scenario::rect_of("render:job-footer").is_none());
 }
 

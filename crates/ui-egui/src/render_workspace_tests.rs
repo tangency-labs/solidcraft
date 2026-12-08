@@ -7127,6 +7127,7 @@ fn output_viewer_check_lists_preflight_results_without_starting_and_marks_edits_
     let document = h.app.session.doc.clone();
     let undo = h.app.session.undo.len();
     h.app.run("view.render_select", json!({"kind":"check"})).unwrap();
+    h.frames(2);
     assert!(h.app.render_workspace.view.inspector.checked.is_none());
     h.step(&json!({"click":{"handle":"render:check"}})).unwrap();
     assert!(h.app.render_workspace.view.job.is_none());

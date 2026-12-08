@@ -296,6 +296,15 @@ mod tests {
     #[test]
     fn ordinary_quality_resolution_and_studio_choices_keep_the_new_shot_on_penumbra() {
         let mut h = fixture();
+        // The cooperative harness has no native CPU worker, so entering Render
+        // normally seeds Raster. Exercise the desktop's progressive CPU
+        // fallback explicitly without requiring that worker or its feature.
+        super::super::select_image_method(&mut h.app, super::super::ImageMethod::CpuRaytrace);
+        let baseline = super::super::setups::draft(&h.app).unwrap();
+        let view = &mut h.app.render_workspace.view;
+        view.explicit_image_method = false;
+        view.automatic_shot = Some((view.name.clone(), Box::new(baseline)));
+        assert!(eligible_new_shot(&h.app));
         h.app.render_workspace.penumbra_host = PathHost::Ready(job::ImageHost::with_executor(Arc::new(TestHost(true))).unwrap());
         for (id, spp) in [("Q-001", 16), ("Q-002", 32), ("Q-003", 64)] {
             let mut plan = h
@@ -309,7 +318,9 @@ mod tests {
                 )
                 .unwrap();
             plan["settings"] = json!({"width":800,"height":480});
-            super::super::inspector::apply_quality_transaction(&mut h.app, &plan).unwrap();
+            let method = h.app.render_workspace.view.method;
+            super::super::inspector::apply_quality_transaction(&mut h.app, &plan)
+                .unwrap_or_else(|error| panic!("CPU fallback projection for {id} ({method:?}): {error}"));
             let params = super::super::single_image_params(&h.app).unwrap();
             assert_eq!(params["experimental_executor"], "wavefront_v2");
             assert_eq!(params["settings"]["width"], 800);
