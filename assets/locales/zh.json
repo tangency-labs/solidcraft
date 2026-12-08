@@ -6029,7 +6029,6 @@
   "render.quality_review": "审阅采样预算",
   "render.quality_summary": "{width} × {height} · {samples} 次采样 · 深度 {depth} · 种子 {seed} · {denoise}",
   "render.queue_pending": "此界面没有自动生产队列或动画渲染器；已完成的静止图像仍可单独导出。",
-  "render.quick_resolution": "分辨率",
   "render.radial_assign": "指定外观",
   "render.radial_compare": "比较",
   "render.radial_distortion": "径向畸变",

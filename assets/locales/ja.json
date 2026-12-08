@@ -6029,7 +6029,6 @@
   "render.quality_review": "サンプリング予算を確認",
   "render.quality_summary": "{width} × {height} · {samples} サンプル · 深度 {depth} · シード {seed} · {denoise}",
   "render.queue_pending": "このUIには自動の本番キューやアニメーションレンダラーはありません。完了した静止画像は個別に書き出せます。",
-  "render.quick_resolution": "解像度",
   "render.radial_assign": "外観を割り当て",
   "render.radial_compare": "比較",
   "render.radial_distortion": "放射状歪み",

@@ -5330,7 +5330,6 @@
   "render.quality_review": "Проверить бюджет сэмплов",
   "render.quality_summary": "{width} × {height} · сэмплов: {samples} · глубина {depth} · начальное значение {seed} · {denoise}",
   "render.queue_pending": "В этом интерфейсе нет автоматической очереди рендера и средства рендера анимации. Готовые неподвижные изображения по-прежнему можно экспортировать отдельно.",
-  "render.quick_resolution": "Разрешение",
   "render.radial_assign": "Назначить внешний вид",
   "render.radial_compare": "Сравнить",
   "render.radial_distortion": "Радиальная дисторсия",

@@ -3936,7 +3936,6 @@
   "render.quality_review": "Esamina il budget di campionamento",
   "render.quality_summary": "{width} × {height} · {samples} campioni · profondità {depth} · seme {seed} · {denoise}",
   "render.queue_pending": "In questa interfaccia non esiste una coda di produzione automatica né un renderer di animazioni. Le immagini fisse completate restano esportabili separatamente.",
-  "render.quick_resolution": "Risoluzione",
   "render.radial_assign": "Assegna aspetto",
   "render.radial_compare": "Confronta",
   "render.radial_distortion": "Distorsione radiale",

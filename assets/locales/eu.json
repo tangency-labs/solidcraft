@@ -297,7 +297,6 @@
   "plugin_error.deadline_request_stopped": "This plugin used all {allowed} ms of guest time allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
   "plugin_error.fuel_request_stopped": "This plugin used all {allowed} fuel allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
   "plugin_error.memory_request_stopped": "This plugin needed more than the {allowed} MiB of memory allowed.{request} Ask the plugin author to raise runtime.limits in its manifest, then reinstall the plugin and approve the new request.",
-  "render.quick_resolution": "Bereizmena",
   "ui.construction.ribbon_label": "Eraikuntza-lerroak",
   "ui.material_review.axes": "Materialaren ardatz lokalak; ez zaio gorputzari orientaziorik esleitu.",
   "ui.material_review.claims": "Iturriak eta lizentziak egiaztatu gabeko aldarrikapenak dira. Falta diren balioak ezezagun gisa geratzen dira.",

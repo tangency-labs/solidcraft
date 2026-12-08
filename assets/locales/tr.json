@@ -4716,7 +4716,6 @@
   "render.quality_review": "Örnekleme bütçesini incele",
   "render.quality_summary": "{width} × {height} · {samples} örnek · derinlik {depth} · tohum {seed} · {denoise}",
   "render.queue_pending": "Bu arayüzde otomatik bir üretim kuyruğu veya animasyon işleyici yoktur. Tamamlanmış durağan görüntüler ayrı ayrı dışa aktarılabilir kalır.",
-  "render.quick_resolution": "Çözünürlük",
   "render.radial_assign": "Görünüm Ata",
   "render.radial_compare": "Karşılaştır",
   "render.radial_distortion": "Radyal bozulma",

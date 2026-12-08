@@ -4656,7 +4656,6 @@
   "render.quality_review": "審閱採樣預算",
   "render.quality_summary": "{width} × {height} · {samples} 次採樣 · 深度 {depth} · 種子 {seed} · {denoise}",
   "render.queue_pending": "此界面沒有自動生產隊列或動畫算圖器；已完成的靜止圖像仍可單獨導出。",
-  "render.quick_resolution": "解析度",
   "render.radial_assign": "指定外觀",
   "render.radial_compare": "比較",
   "render.radial_distortion": "徑向畸變",

@@ -3310,7 +3310,6 @@
   "render.quality_projection_help": "Presetările Q includ cerințe viitoare. Această acțiune proiectează doar un buget fix de eșantioane pentru PNG acceptat și omite explicit oprirea adaptivă, ieșirea liniară brută și limitele independente de transmisie.",
   "render.quality_review": "Revizuiește bugetul de eșantionare",
   "render.queue_pending": "În această interfață nu există o coadă de producție automată sau un motor de randare a animației. Imaginile statice finalizate rămân exportabile separat.",
-  "render.quick_resolution": "Rezoluție",
   "render.radial_assign": "Atribuie aspectul",
   "render.radial_compare": "Compară",
   "render.radial_distortion": "Distorsiune radială",

@@ -6003,7 +6003,6 @@
   "render.quality_review": "샘플링 예산 검토",
   "render.quality_summary": "{width} × {height} · 샘플 {samples}개 · 깊이 {depth} · 시드 {seed} · {denoise}",
   "render.queue_pending": "이 UI에는 자동 프로덕션 대기열이나 애니메이션 렌더러가 없습니다. 완료된 정지 이미지는 별도로 내보낼 수 있습니다.",
-  "render.quick_resolution": "해상도",
   "render.radial_assign": "외관 지정",
   "render.radial_compare": "비교",
   "render.radial_distortion": "방사 왜곡",

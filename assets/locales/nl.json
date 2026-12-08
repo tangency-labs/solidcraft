@@ -3327,7 +3327,6 @@
   "render.quality_projection_help": "De Q-voorinstellingen bevatten toekomstige vereisten. Deze actie projecteert alleen een ondersteund PNG-budget met een vast aantal samples en laat adaptief stoppen, ruwe lineaire uitvoer en onafhankelijke transmissielimieten uitdrukkelijk weg.",
   "render.quality_review": "Samplingbudget beoordelen",
   "render.queue_pending": "Deze UI heeft geen automatische productiewachtrij of animatierenderer. Voltooide stilstaande beelden blijven afzonderlijk exporteerbaar.",
-  "render.quick_resolution": "Resolutie",
   "render.radial_assign": "Uiterlijk toewijzen",
   "render.radial_compare": "Vergelijken",
   "render.radial_distortion": "Radiale vervorming",

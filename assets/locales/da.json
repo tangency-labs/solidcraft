@@ -3310,7 +3310,6 @@
   "render.quality_projection_help": "Denne gennemgang ændrer kun opløsning, samplebudget, Path-dybde, startværdi og støjreduktion. Andre indstillinger bevares. Budgettet certificerer ikke konvergens.",
   "render.quality_review": "Gennemgå sampling-budget",
   "render.queue_pending": "Der er ingen automatisk produktionskø eller animationsrenderingsmotor i denne brugerflade. Færdige stillbilleder kan stadig eksporteres enkeltvis.",
-  "render.quick_resolution": "Opløsning",
   "render.radial_assign": "Tildel udseende",
   "render.radial_compare": "Sammenlign",
   "render.radial_distortion": "Radial forvrængning",

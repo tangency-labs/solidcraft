@@ -6029,7 +6029,6 @@
   "render.quality_review": "مراجعة ميزانية العيّنات",
   "render.quality_summary": "{width} × {height} · {samples} عينة · العمق {depth} · البذرة {seed} · {denoise}",
   "render.queue_pending": "لا توجد في هذه الواجهة قائمة إنتاج تلقائية ولا مُصيّر للرسوم المتحركة. تبقى الصور الثابتة المكتملة قابلة للتصدير كلٌّ على حدة.",
-  "render.quick_resolution": "الدقة",
   "render.radial_assign": "تعيين مظهر",
   "render.radial_compare": "مقارنة",
   "render.radial_distortion": "تشوه شعاعي",

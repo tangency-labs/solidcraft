@@ -6029,7 +6029,6 @@
   "render.quality_review": "Revisar presupuesto de muestras",
   "render.quality_summary": "{width} × {height} · {samples} muestras · profundidad {depth} · semilla {seed} · {denoise}",
   "render.queue_pending": "Esta interfaz no contiene cola automática de producción ni renderizador de animaciones. Las imágenes terminadas se exportan por separado.",
-  "render.quick_resolution": "Resolución",
   "render.radial_assign": "Asignar Aspecto",
   "render.radial_compare": "Comparar",
   "render.radial_distortion": "Distorsión radial",

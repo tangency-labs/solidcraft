@@ -3310,7 +3310,6 @@
   "render.quality_projection_help": "Preset Q mencakup persyaratan di masa depan. Aksi ini hanya memproyeksikan anggaran PNG dengan sampel tetap yang didukung dan secara eksplisit menghilangkan penghentian adaptif, keluaran linear mentah, dan batas transmisi independen.",
   "render.quality_review": "Tinjau anggaran sampling",
   "render.queue_pending": "UI ini tidak memiliki antrean produksi otomatis atau renderer animasi. Gambar diam yang sudah selesai tetap dapat diekspor secara terpisah.",
-  "render.quick_resolution": "Resolusi",
   "render.radial_assign": "Tetapkan Tampilan",
   "render.radial_compare": "Bandingkan",
   "render.radial_distortion": "Distorsi radial",

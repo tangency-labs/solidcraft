@@ -5240,7 +5240,6 @@
   "render.quality_review": "სემპლინგის ბიუჯეტის გადახედვა",
   "render.quality_summary": "{width} × {height} · სემპლი: {samples} · სიღრმე: {depth} · საწყისი რიცხვი: {seed} · {denoise}",
   "render.queue_pending": "ამ ინტერფეისში არ არის წარმოების ავტომატური რიგი ან ანიმაციის რენდერერი. დასრულებული სტატიკური გამოსახულებების ექსპორტი ცალ-ცალკე შეიძლება.",
-  "render.quick_resolution": "გარჩევადობა",
   "render.radial_assign": "იერსახის მინიჭება",
   "render.radial_compare": "შედარება",
   "render.radial_distortion": "რადიალური დამახინჯება",

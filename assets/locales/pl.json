@@ -4942,7 +4942,6 @@
   "render.quality_review": "Przejrzyj budżet próbkowania",
   "render.quality_summary": "{width} × {height} · próbki: {samples} · głębokość {depth} · ziarno {seed} · {denoise}",
   "render.queue_pending": "W tym interfejsie nie ma automatycznej kolejki produkcyjnej ani renderowania animacji. Ukończone obrazy statyczne można eksportować osobno.",
-  "render.quick_resolution": "Rozdzielczość",
   "render.radial_assign": "Przypisz wygląd",
   "render.radial_compare": "Porównaj",
   "render.radial_distortion": "Dystorsja promienista",

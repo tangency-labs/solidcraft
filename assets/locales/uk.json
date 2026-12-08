@@ -4930,7 +4930,6 @@
   "render.quality_review": "Переглянути ліміт вибірок",
   "render.quality_summary": "{width} × {height} · вибірок {samples} · глибина {depth} · початкове значення {seed} · {denoise}",
   "render.queue_pending": "У цьому інтерфейсі немає автоматичної виробничої черги чи рендерера анімації. Завершені нерухомі зображення можна експортувати окремо.",
-  "render.quick_resolution": "Роздільна здатність",
   "render.radial_assign": "Призначити вигляд",
   "render.radial_compare": "Порівняти",
   "render.radial_distortion": "Радіальне спотворення",

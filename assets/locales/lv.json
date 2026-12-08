@@ -6029,7 +6029,6 @@
   "render.quality_review": "Pārskatīt paraugu budžetu",
   "render.quality_summary": "{width} × {height} · {samples} paraugi · dziļums {depth} · sēkla {seed} · {denoise}",
   "render.queue_pending": "Šajā saskarnē nav automātiskas ražošanas rindas vai animācijas renderētāja. Pabeigtos nekustīgos attēlus joprojām var eksportēt atsevišķi.",
-  "render.quick_resolution": "Izšķirtspēja",
   "render.radial_assign": "Piešķirt izskatu",
   "render.radial_compare": "Salīdzināt",
   "render.radial_distortion": "Radiālais kropļojums",

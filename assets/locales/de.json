@@ -6007,7 +6007,6 @@
   "render.quality_review": "Sampling-Budget prüfen",
   "render.quality_summary": "{width} × {height} · {samples} Samples · Tiefe {depth} · Startwert {seed} · {denoise}",
   "render.queue_pending": "In dieser Oberfläche gibt es keine automatische Produktionswarteschlange und keinen Animations-Renderer. Fertige Einzelbilder bleiben separat exportierbar.",
-  "render.quick_resolution": "Auflösung",
   "render.radial_assign": "Erscheinungsbild zuweisen",
   "render.radial_compare": "Vergleichen",
   "render.radial_distortion": "Radiale Verzeichnung",

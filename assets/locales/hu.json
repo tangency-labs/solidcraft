@@ -3310,7 +3310,6 @@
   "render.quality_projection_help": "A Q előbeállítások jövőbeli követelményeket is tartalmaznak. Ez a művelet csak egy támogatott, rögzített mintaszámú PNG-keretet vetít ki, és kifejezetten kihagyja az adaptív leállítást, a nyers lineáris kimenetet és a független transzmissziós korlátokat.",
   "render.quality_review": "Mintakeret áttekintése",
   "render.queue_pending": "Ebben a felületen nincs automatikus gyártási sor vagy animációs renderelő. A kész állóképek külön exportálhatók.",
-  "render.quick_resolution": "Felbontás",
   "render.radial_assign": "Megjelenés hozzárendelése",
   "render.radial_compare": "Összehasonlítás",
   "render.radial_distortion": "Radiális torzítás",

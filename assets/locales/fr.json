@@ -6029,7 +6029,6 @@
   "render.quality_review": "Examiner le budget d’échantillonnage",
   "render.quality_summary": "{width} × {height} · {samples} échantillons · profondeur {depth} · graine {seed} · {denoise}",
   "render.queue_pending": "Cette interface ne propose ni file de production automatique ni moteur de rendu d’animation. Les images fixes terminées restent exportables séparément.",
-  "render.quick_resolution": "Résolution",
   "render.radial_assign": "Attribuer une apparence",
   "render.radial_compare": "Comparer",
   "render.radial_distortion": "Distorsion radiale",

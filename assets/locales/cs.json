@@ -5417,7 +5417,6 @@
   "render.quality_review": "Zkontrolovat rozpočet vzorkování",
   "render.quality_summary": "{width} × {height} · vzorky {samples} · hloubka {depth} · seed {seed} · {denoise}",
   "render.queue_pending": "V tomto rozhraní není automatická produkční fronta ani vykreslovač animací. Dokončené statické obrazy lze nadále exportovat samostatně.",
-  "render.quick_resolution": "Rozlišení",
   "render.radial_assign": "Přiřadit vzhled",
   "render.radial_compare": "Porovnat",
   "render.radial_distortion": "Radiální zkreslení",

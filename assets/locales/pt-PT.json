@@ -2052,7 +2052,6 @@
   "render.quality_projection_help": "As predefinições Q incluem requisitos futuros. Esta ação projeta apenas um orçamento PNG suportado de amostras fixas e omite explicitamente a paragem adaptativa, a saída linear em bruto e os limites de transmissão independentes.",
   "render.quality_review": "Rever orçamento de amostragem",
   "render.queue_pending": "Esta interface não tem fila de produção automática nem renderizador de animação. As imagens estáticas concluídas continuam a poder ser exportadas separadamente.",
-  "render.quick_resolution": "Resolução",
   "render.radial_distortion": "Distorção radial",
   "render.regrade_action": "Reajustar original em bruto (sem redução de ruído)",
   "render.regrade_help": "Cria um PNG separado a partir do original em bruto concluído selecionado, com estes controlos de apresentação. Não traça raios, não altera o tamanho/câmara/luzes capturados nem substitui o EXR. A redução de ruído não é reaplicada: os originais em bruto não retêm as suas guias. O derivado continua exportável através dos mesmos controlos da tarefa.",

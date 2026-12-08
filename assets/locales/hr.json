@@ -3310,7 +3310,6 @@
   "render.quality_projection_help": "Q postavke uključuju buduće zahtjeve. Ova radnja projicira samo podržani PNG proračun s fiksnim brojem uzoraka i izričito izostavlja prilagodljivo zaustavljanje, sirovi linearni izlaz i neovisna ograničenja propuštanja.",
   "render.quality_review": "Pregledaj proračun uzorkovanja",
   "render.queue_pending": "U ovom sučelju nema automatskog produkcijskog reda ni iscrtavača animacija. Dovršene statične slike i dalje se mogu zasebno izvesti.",
-  "render.quick_resolution": "Razlučivost",
   "render.radial_assign": "Dodijeli izgled",
   "render.radial_compare": "Usporedi",
   "render.radial_distortion": "Radijalno izobličenje",

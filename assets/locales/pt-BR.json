@@ -5204,7 +5204,6 @@
   "render.quality_review": "Revisar orçamento de amostragem",
   "render.quality_summary": "{width} × {height} · {samples} amostras · profundidade {depth} · semente {seed} · {denoise}",
   "render.queue_pending": "Não há fila de produção automática nem renderizador de animação nesta interface. As imagens estáticas concluídas continuam exportáveis separadamente.",
-  "render.quick_resolution": "Resolução",
   "render.radial_assign": "Atribuir aparência",
   "render.radial_compare": "Comparar",
   "render.radial_distortion": "Distorção radial",

@@ -6029,7 +6029,6 @@
   "render.quality_review": "סקירת תקציב הדגימה",
   "render.quality_summary": "{width} × {height} · {samples} דגימות · עומק {depth} · זרע {seed} · {denoise}",
   "render.queue_pending": "בממשק זה אין תור הפקה אוטומטי ואין מנוע הדמיה לאנימציה. תמונות סטילס גמורות נשארות ניתנות לייצוא כל אחת בנפרד.",
-  "render.quick_resolution": "רזולוציה",
   "render.radial_assign": "הקצה מראה",
   "render.radial_compare": "השוואה",
   "render.radial_distortion": "עיוות רדיאלי",

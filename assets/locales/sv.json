@@ -3311,7 +3311,6 @@
   "render.quality_projection_help": "Q-förinställningar omfattar framtida krav. Den här åtgärden projicerar endast en PNG-budget med fast antal sampel som stöds och utelämnar uttryckligen adaptivt stopp, rå linjär utdata och oberoende transmissionsgränser.",
   "render.quality_review": "Granska samplingsbudget",
   "render.queue_pending": "Det finns ingen automatisk produktionskö eller animationsrenderare i det här gränssnittet. Färdiga stillbilder kan fortfarande exporteras separat.",
-  "render.quick_resolution": "Upplösning",
   "render.radial_assign": "Tilldela utseende",
   "render.radial_compare": "Jämför",
   "render.radial_distortion": "Radiell distorsion",

@@ -6029,7 +6029,6 @@
   "render.quality_review": "Xem xét định mức lấy mẫu",
   "render.quality_summary": "{width} × {height} · {samples} mẫu · độ sâu {depth} · hạt giống {seed} · {denoise}",
   "render.queue_pending": "Không có hàng đợi sản xuất tự động hay bộ kết xuất hoạt hình trong giao diện này. Ảnh tĩnh đã hoàn thành vẫn có thể xuất riêng lẻ.",
-  "render.quick_resolution": "Độ phân giải",
   "render.radial_assign": "Gán diện mạo",
   "render.radial_compare": "So sánh",
   "render.radial_distortion": "Độ méo hướng tâm",

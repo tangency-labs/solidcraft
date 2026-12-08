@@ -3311,7 +3311,6 @@
   "render.quality_projection_help": "Os axustes predefinidos Q inclúen requisitos futuros. Esta acción só proxecta un orzamento compatible de PNG con mostras fixas e omite explicitamente a parada adaptativa, a saída lineal en bruto e os límites de transmisión independentes.",
   "render.quality_review": "Revisar o orzamento de mostraxe",
   "render.queue_pending": "Nesta interface non hai ningunha cola de produción automática nin motor de renderizado de animacións. As imaxes fixas completadas poden exportarse por separado.",
-  "render.quick_resolution": "Resolución",
   "render.radial_assign": "Asignar aparencia",
   "render.radial_compare": "Comparar",
   "render.radial_distortion": "Distorsión radial",

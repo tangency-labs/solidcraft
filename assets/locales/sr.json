@@ -4920,7 +4920,6 @@
   "render.quality_review": "Прегледај буџет узорковања",
   "render.quality_summary": "{width} × {height} · {samples} узорака · дубина {depth} · семе {seed} · {denoise}",
   "render.queue_pending": "У овом интерфејсу нема аутоматског продукцијског реда ни рендерера анимација. Завршене статичне слике и даље се могу засебно извести.",
-  "render.quick_resolution": "Резолуција",
   "render.radial_assign": "Додели изглед",
   "render.radial_compare": "Упореди",
   "render.radial_distortion": "Радијално изобличење",

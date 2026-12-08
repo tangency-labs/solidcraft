@@ -5157,7 +5157,6 @@
   "render.quality_review": "Tarkista näytteistysbudjetti",
   "render.quality_summary": "{width} × {height} · {samples} näytettä · syvyys {depth} · siemen {seed} · {denoise}",
   "render.queue_pending": "Tässä käyttöliittymässä ei ole automaattista tuotantojonoa eikä animaatiorenderöijää. Valmiit still-kuvat voi edelleen viedä erikseen.",
-  "render.quick_resolution": "Resoluutio",
   "render.radial_assign": "Määritä ulkoasu",
   "render.radial_compare": "Vertaa",
   "render.radial_distortion": "Säteittäinen vääristymä",

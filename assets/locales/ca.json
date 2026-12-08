@@ -6029,7 +6029,6 @@
   "render.quality_review": "Revisar el pressupost de mostres",
   "render.quality_summary": "{width} × {height} · {samples} mostres · profunditat {depth} · llavor {seed} · {denoise}",
   "render.queue_pending": "Aquesta interfície no té cap cua automàtica de producció ni renderitzador d'animacions. Les imatges fixes acabades es poden exportar per separat.",
-  "render.quick_resolution": "Resolució",
   "render.radial_assign": "Assignar l'aparença",
   "render.radial_compare": "Comparar",
   "render.radial_distortion": "Distorsió radial",
