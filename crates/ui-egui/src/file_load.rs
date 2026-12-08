@@ -3099,7 +3099,7 @@ mod tests {
         let mut request = Request::new("part.step", Kind::Insert);
         request.serial = 7;
         load.queued.push_back(request);
-        load.warm = Some((7, Box::new(Session::default())));
+        load.warm = Some((7, Box::new(solidcraft_engine_app::session())));
         load.cancel_queued(0);
         assert!(load.warm.is_none(), "the cached session goes with its cancelled request");
     }
@@ -3162,7 +3162,7 @@ mod tests {
         std::fs::write(&path, solidcraft_engine::io::write_design(&doc).unwrap()).unwrap();
         h.app.session.plugin_state.plugins_dir = Some(h.dir.join("plugins"));
         h.app.session.plugin_state.user.user_settings_dir = Some(h.dir.join("settings"));
-        let mut scratch = Session::default();
+        let mut scratch = solidcraft_engine_app::session();
         scratch.plugin_state = h.app.session.plugin_state.clone();
         let request = Request::new(&path.to_string_lossy(), Kind::Open);
         let (command, params) = request.command();
@@ -3236,7 +3236,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = SolveApp::new(Session::default(), Default::default());
         let open = |app: &mut SolveApp, name: &str| {
-            let mut part = Session::default();
+            let mut part = solidcraft_engine_app::session();
             part.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
             Arc::make_mut(&mut part.doc).name = name.into();
             part.path = Some(format!("{name}.solidcraft"));
@@ -3253,14 +3253,14 @@ mod tests {
         assert_eq!(open(&mut app, "knob"), ("knob in neuem Tab geöffnet".into(), false));
         // No tab left (and no blank design to take): the open says so, and names nothing it did not open
         while app.docs.count() < crate::documents::MAX_OPEN {
-            let mut saved = Session::default();
+            let mut saved = solidcraft_engine_app::session();
             saved.path = Some(format!("tab{}.solidcraft", app.docs.count()));
             crate::documents::open_tab(&mut app, saved).unwrap();
         }
         let mut request = Request::new("full.solidcraft", Kind::Open);
         let (tx, reply) = std::sync::mpsc::channel();
         request.reply = Some(tx);
-        completed_open(&mut app, request, Session::default());
+        completed_open(&mut app, request, solidcraft_engine_app::session());
         tick(&mut app, &ctx);
         let (status, _, error) = app.status.clone().unwrap_or_default();
         assert!(error && status.contains(&crate::documents::MAX_OPEN.to_string()), "{status}");
@@ -3504,7 +3504,7 @@ M30
     #[test]
     fn repeated_queued_opens_reply_once_and_keep_one_session() {
         let mut app = SolveApp::new(Session::default(), Default::default());
-        let mut session = Session::default();
+        let mut session = solidcraft_engine_app::session();
         session.path = Some("queued.solidcraft".into());
         let mut first = Request::new("queued.solidcraft", Kind::Open);
         let (tx, first_reply) = std::sync::mpsc::channel();
@@ -3558,7 +3558,7 @@ M30
         let dir = std::env::temp_dir().join(format!("solidcraft-read-only-open-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("plate.sc").to_string_lossy().into_owned();
-        let mut part = Session::default();
+        let mut part = solidcraft_engine_app::session();
         part.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
         part.execute("file.save", &json!({"path": path, "cache": false})).unwrap();
         let mut app = SolveApp::new(Session::default(), Default::default());
@@ -3585,7 +3585,7 @@ M30
         let dir = std::env::temp_dir().join(format!("solidcraft-read-only-bak-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let saved = dir.join("plate.sc").to_string_lossy().into_owned();
-        let mut part = Session::default();
+        let mut part = solidcraft_engine_app::session();
         part.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
         part.execute("file.save", &json!({"path": saved, "cache": false})).unwrap();
         let path = dir.join("plate.sc.bak").to_string_lossy().into_owned();
@@ -3638,7 +3638,7 @@ M30
         let undo = app.session.undo.len();
         let camera = app.cam;
         crate::documents::new_tab(&mut app);
-        let mut loaded = Session::default();
+        let mut loaded = solidcraft_engine_app::session();
         loaded.path = Some("existing.solidcraft".into());
         let mut request = Request::new("existing.solidcraft", Kind::Open);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -3677,7 +3677,7 @@ M30
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("existing.sc").to_string_lossy().into_owned();
-        let mut part = Session::default();
+        let mut part = solidcraft_engine_app::session();
         part.execute("solid.box", &json!({"length": 3, "width": 4, "height": 5})).unwrap();
         part.execute("file.save_as", &json!({"path": file})).unwrap();
 
@@ -3846,7 +3846,7 @@ M30
             assert_eq!(h.app.cam, cam);
 
             // The success path is equally read-only, even if the worker has another session.
-            let mut other = Session::default();
+            let mut other = solidcraft_engine_app::session();
             other.execute("file.new", &json!({"name":"Worker must not replace the current design"})).unwrap();
             let mut request = Request::new("drawing.dxf", kind.clone());
             let (reply_tx, reply_rx) = std::sync::mpsc::channel();
@@ -3926,7 +3926,7 @@ M30
         let key = format!("file:{}", running.request.serial);
         let (worker, result) = std::sync::mpsc::channel();
         running.rx = result;
-        worker.send(Ok(Made { session: Session::default(), result: json!({"svg": "<svg/>"}), thumbnail: false })).unwrap();
+        worker.send(Ok(Made { session: solidcraft_engine_app::session(), result: json!({"svg": "<svg/>"}), thumbnail: false })).unwrap();
         crate::operations::control(&mut app, &json!({"cancel": key})).unwrap();
         tick(&mut app, &crate::fonts::test_context());
         assert_eq!(reply.try_recv().unwrap(), json!({"ok": false, "error": "file operation cancelled"}));
@@ -4021,7 +4021,7 @@ M30
             let newer = app.session.doc.clone();
             tick(&mut app, &crate::fonts::test_context());
             assert!(app.file_load.running.as_ref().unwrap().preview.is_none());
-            tx.send(Ok(Made { session: Session::default(), result: Value::Null, thumbnail: false })).unwrap();
+            tx.send(Ok(Made { session: solidcraft_engine_app::session(), result: Value::Null, thumbnail: false })).unwrap();
             tick(&mut app, &crate::fonts::test_context());
             assert!(Arc::ptr_eq(&newer, &app.session.doc));
             assert!(app.status.as_ref().unwrap().0.contains("discarded"));
@@ -4040,7 +4040,7 @@ M30
             let mut app = SolveApp::new(Session::default(), Default::default());
             app.session.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
             let part = || {
-                let mut part = Session::default();
+                let mut part = solidcraft_engine_app::session();
                 part.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
                 part.path = Some("part.sc".into());
                 part
@@ -4132,7 +4132,7 @@ M30
             app.preferences.language = "de".into();
             app.session.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
             let part = || {
-                let mut part = Session::default();
+                let mut part = solidcraft_engine_app::session();
                 part.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
                 part.doc_mut().name = sentence.into();
                 part.path = Some("part.sc".into());
@@ -4272,7 +4272,7 @@ M30
             let mut queued = Request::new("queued.step", Kind::Open);
             queued.reply = Some(queued_tx);
             app.file_load.queued.push_back(queued);
-            let mut computed = Session::default();
+            let mut computed = solidcraft_engine_app::session();
             computed.execute("solid.box", &json!({"length":10,"width":10,"height":10})).unwrap();
             let made = Ok(Made { session: computed, result: Value::Null, thumbnail: false });
             // Both races: the result was queued before Cancel, or arrives afterwards.
@@ -4304,7 +4304,7 @@ M30
         let dir = std::env::temp_dir().join(format!("solidcraft-staged-step-selection-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("boxes.step").to_string_lossy().into_owned();
-        let mut source = Session::default();
+        let mut source = solidcraft_engine_app::session();
         for x in [0, 20] {
             source.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]})).unwrap();
         }
@@ -4334,7 +4334,7 @@ M30
         let dir = std::env::temp_dir().join(format!("solidcraft-staged-step-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("boxes.step").to_string_lossy().into_owned();
-        let mut part = Session::default();
+        let mut part = solidcraft_engine_app::session();
         for i in 0..6 {
             part.execute("solid.box", &serde_json::json!({"length": 10, "width": 10, "height": 10, "corner": [i * 20, 0, 0]})).unwrap();
         }
@@ -4454,13 +4454,13 @@ M30
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("staged.sc").to_string_lossy().into_owned();
         let step = solidcraft_kernel::STEP_CYLINDER_SEAM_PATH;
-        let mut part = Session::default();
+        let mut part = solidcraft_engine_app::session();
         part.execute("solid.box", &serde_json::json!({"length": 10, "width": 10, "height": 10})).unwrap();
         part.execute("file.insert_step", &serde_json::json!({"path": step})).unwrap();
         part.execute("component.activate", &serde_json::json!({"component": "root"})).unwrap();
         part.execute("solid.box", &serde_json::json!({"length": 5, "width": 5, "height": 5, "corner": [40, 0, 0]})).unwrap();
         part.execute("file.save", &serde_json::json!({"path": path, "cache": false})).unwrap();
-        let mut whole = Session::default();
+        let mut whole = solidcraft_engine_app::session();
         // Not keeping the model it evaluates (`reuse_import`), so the staged open below evaluates too.
         whole.execute("doc.open", &serde_json::json!({"path": path, "reuse_import": false})).unwrap();
         let names = |s: &Session| s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
@@ -4522,7 +4522,7 @@ M30
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("staged.sc").to_string_lossy().into_owned();
         let step = solidcraft_kernel::STEP_CYLINDER_SEAM_PATH;
-        let mut part = Session::default();
+        let mut part = solidcraft_engine_app::session();
         part.execute("file.insert_step", &serde_json::json!({"path": step})).unwrap();
         part.execute("component.activate", &serde_json::json!({"component": "root"})).unwrap();
         part.execute("solid.box", &serde_json::json!({"length": 5, "width": 5, "height": 5, "corner": [40, 0, 0]})).unwrap();
@@ -4606,7 +4606,7 @@ M30
         h.app.preferences.language = "de".into();
         let _language = solidcraft_ui_text::scope("de");
         let path = stitch_path(&h.dir);
-        completed_open(&mut h.app, Request::new(&path, Kind::ExportDxf), Session::default());
+        completed_open(&mut h.app, Request::new(&path, Kind::ExportDxf), solidcraft_engine_app::session());
         let mut running = h.app.file_load.running.take().expect("the export is running");
         running.ready = Some(running.rx.recv().expect("the export finished"));
         land_now(&mut h.app, running);
@@ -4639,7 +4639,7 @@ M30
         h.app.preferences.language = "de".into();
         let _language = solidcraft_ui_text::scope("de");
         let path = stitch_path(&h.dir);
-        completed_open(&mut h.app, Request::new(&path, Kind::Open), Session::default());
+        completed_open(&mut h.app, Request::new(&path, Kind::Open), solidcraft_engine_app::session());
         let mut running = h.app.file_load.running.take().expect("the open is running");
         running.ready = Some(running.rx.recv().expect("the open finished"));
         behind(&mut h.app, running);
@@ -4729,7 +4729,7 @@ M30
         assert_eq!(queued.tab, None, "new_tab opens must not pin the caller's origin tab");
 
         // Switch to a different tab and make the active tab non-quiet (sketch open).
-        crate::documents::open_tab_behind(&mut app, Session::default()).unwrap();
+        crate::documents::open_tab_behind(&mut app, solidcraft_engine_app::session()).unwrap();
         crate::documents::switch(&mut app, 1);
         assert_ne!(app.docs.current_tab(), origin_tab);
         app.run("sketch.create", json!({"plane": "XY"})).unwrap();
@@ -4749,7 +4749,7 @@ M30
             built: None,
             provisional: Default::default(),
             staged: None,
-            ready: Some(Ok(Made { session: Session::default(), result: json!({"ok": true}), thumbnail: false })),
+            ready: Some(Ok(Made { session: solidcraft_engine_app::session(), result: json!({"ok": true}), thumbnail: false })),
             sketch: None,
             request,
         };
@@ -4813,7 +4813,7 @@ M30
             built: None,
             provisional: Default::default(),
             staged: None,
-            ready: Some(Ok(Made { session: Session::default(), result: json!({"updated": 1}), thumbnail: false })),
+            ready: Some(Ok(Made { session: solidcraft_engine_app::session(), result: json!({"updated": 1}), thumbnail: false })),
             sketch: None,
         };
         assert!(matches!(landing(&app, &r), Land::Wait));
@@ -4871,7 +4871,7 @@ M30
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("part.solidcraft");
-        let mut src = Session::default();
+        let mut src = solidcraft_engine_app::session();
         src.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
         src.execute("file.save_as", &json!({"path": path})).unwrap();
 

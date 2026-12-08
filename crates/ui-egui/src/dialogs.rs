@@ -3915,7 +3915,7 @@ mod face_snap_tests {
     /// asks for it several times a frame, and each lookup tessellates the body.
     #[test]
     fn a_planar_face_is_looked_up_once_per_model_state() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length":40,"width":30,"height":20})).unwrap();
         let top = |s: &Session| {
             let st = s.world_state().unwrap();
@@ -5709,7 +5709,7 @@ fn already_linked(error: &str) -> bool {
 /// command this dialog runs, so the sketch ended or the mode changed under it.
 fn command_disabled(app: &SolveApp, d: &Dialog, error: &str) -> bool {
     let Some(id) = d.command() else { return false };
-    let Some(spec) = solidcraft_engine::find_command(id) else { return false };
+    let Some(spec) = solidcraft_engine_app::find_command(id) else { return false };
     spec.disabled_refusal(&app.session).is_some_and(|refusal| refusal == error)
 }
 
@@ -5783,7 +5783,7 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                 dialog_commands(app, d).ok().and_then(|c| c.iter().find_map(|(_, p)| p.get("operation").and_then(Value::as_str).map(str::to_string)));
             let message = crate::refused_part::message(&part, operation.as_deref());
             let (mut repair, mut show) = (false, false);
-            let enabled = solidcraft_engine::find_command(crate::refused_part::REPAIR).is_some_and(|c| c.info(&app.session).enabled);
+            let enabled = solidcraft_engine_app::find_command(crate::refused_part::REPAIR).is_some_and(|c| c.info(&app.session).enabled);
             let mut fields = vec![
                 Field::content("error", Content::Error(&message)),
                 Field::action("repair_part", tr!("refused.repair"), enabled, &mut repair).target("dialog:repair_part"),
@@ -5883,7 +5883,7 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
             }
             if !matches!(plain, Some(FilletRefusal::InField)) {
                 if repair_operand.is_some() {
-                    let enabled = solidcraft_engine::find_command(crate::refused_part::REPAIR).is_some_and(|c| c.info(&app.session).enabled);
+                    let enabled = solidcraft_engine_app::find_command(crate::refused_part::REPAIR).is_some_and(|c| c.info(&app.session).enabled);
                     fields.push(Field::action("repair_part", tr!("refused.repair"), enabled, &mut repair).target("dialog:repair_part"));
                 }
                 fields.push(Field::action("issue", "Create Issue…", true, &mut report).target("dialog:create_issue"));
@@ -6759,7 +6759,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     );
     // A Press Pull's extrude shows the Press Pull command, not Extrude (#11705).
     let spec = if press_pull_extrude(&d) {
-        solidcraft_engine::find_command("solid.press_pull")
+        solidcraft_engine_app::find_command("solid.press_pull")
     } else {
         dense::command(&d.kind).and_then(solidcraft_engine::find_command)
     };
@@ -13749,7 +13749,7 @@ mod param_refusal_tests {
     fn a_refused_parameter_change_shows_why() {
         // A triangle whose sides are parameters: a side longer than the other two together
         // has no solution, so the change is refused and the table shows the reason.
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("sketch.create", &json!({"plane": "XY", "name": "Tri"})).unwrap();
         s.execute("sketch.line", &json!({"points": [[0, 0], [40, 0], [20, 30]], "closed": true})).unwrap();
         for l in ["l1", "l2", "l3"] {
@@ -13813,7 +13813,7 @@ mod refused_ok_tests {
 
     #[test]
     fn corner_join_dialog_sends_named_sources_not_viewport_picks() {
-        let mut app = corner_join_app(Session::default());
+        let mut app = corner_join_app(solidcraft_engine_app::session());
         let body = app.session.model.state().surface_sheets[0].body.to_string();
         let mut dialog = Dialog::for_command(&app, "sheet.corner_join").unwrap();
         assert_eq!(dialog.command(), Some("sheet.corner_join"));
@@ -13862,7 +13862,7 @@ mod refused_ok_tests {
     #[test]
     fn corner_join_dialog_uses_definition_names_for_rotated_component_picks() {
         for (translate, axis, angle) in [([140, -25, 35], [0, 0, 1], "90 deg"), ([-80, 45, 12], [1, 0, 0], "37 deg")] {
-            let mut session = Session::default();
+            let mut session = solidcraft_engine_app::session();
             let component = session.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap();
             let occurrence = component["occurrence"].as_u64().unwrap();
             let mut app = corner_join_app(session);
@@ -13909,7 +13909,7 @@ mod refused_ok_tests {
 
     #[test]
     fn corner_join_dialog_refills_expressions_and_swaps_named_sources_without_picks() {
-        let app = corner_join_app(Session::default());
+        let app = corner_join_app(solidcraft_engine_app::session());
         let state = app.session.model.state();
         let sheet = &state.surface_sheets[0];
         let body = state.body(&sheet.body).unwrap();
@@ -13942,12 +13942,12 @@ mod refused_ok_tests {
 
     #[test]
     fn flange_corner_join_dialog_refills_and_swaps_without_losing_edge_overrides() {
-        let reference = corner_join_app(Session::default());
+        let reference = corner_join_app(solidcraft_engine_app::session());
         let state = reference.session.model.state();
         let sheet = &state.surface_sheets[0];
         let body = state.body(&sheet.body).unwrap();
         let sources = [sheet.bend_source_edge(0, body).unwrap(), sheet.bend_source_edge(1, body).unwrap()];
-        let mut session = Session::default();
+        let mut session = solidcraft_engine_app::session();
         for (command, params) in [
             ("sketch.create", json!({"plane": "XY", "name": "Base"})),
             ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})),
@@ -14024,7 +14024,7 @@ mod refused_ok_tests {
     #[test]
     fn flange_corner_join_dialog_discovers_only_actual_new_corner_sources() {
         for existing_flange in [false, true] {
-            let mut session = Session::default();
+            let mut session = solidcraft_engine_app::session();
             for (command, params) in [
                 ("sketch.create", json!({"plane": "XY", "name": "Base"})),
                 ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})),
@@ -14088,7 +14088,7 @@ mod refused_ok_tests {
     fn flange_corner_discovery_ignores_preview_toggle_and_discards_unmatched_overrides() {
         use crate::dialogs_sheet::{FlangeCorner, Sm, discover_flange_corners};
 
-        let mut session = Session::default();
+        let mut session = solidcraft_engine_app::session();
         for (command, params) in [
             ("sketch.create", json!({"plane": "XY", "name": "Base"})),
             ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})),
@@ -14332,7 +14332,7 @@ mod refused_ok_tests {
     /// and axis do: the plane through the line, square to its sketch at 0 degrees, drawn see-through.
     #[test]
     fn one_sketch_line_builds_the_tilted_preview_plane() {
-        let mut session = Session::default();
+        let mut session = solidcraft_engine_app::session();
         let sketch = session.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
         session.execute("sketch.line", &json!({"points":[[0,0],[30,0]],"ids":["hinge"]})).unwrap();
         session.execute("sketch.finish", &json!({})).unwrap();
@@ -14377,7 +14377,7 @@ mod refused_ok_tests {
     /// nor an edge it still asks for a plane.
     #[test]
     fn an_edge_alone_builds_a_plane_at_angle() {
-        let mut session = Session::default();
+        let mut session = solidcraft_engine_app::session();
         session.execute("solid.box", &serde_json::json!({"length": 40, "width": 30, "height": 20})).unwrap();
         let app = SolveApp::new(session, Default::default());
         let mut dialog = Dialog::for_command(&app, "construct.plane.at_angle").expect("the command has a dialog");
@@ -14397,7 +14397,7 @@ mod refused_ok_tests {
     /// Feature shows the line again.
     #[test]
     fn a_plane_and_a_sketch_line_build_a_plane_that_keeps_the_line() {
-        let mut session = Session::default();
+        let mut session = solidcraft_engine_app::session();
         let sketch = session.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
         session.execute("sketch.line", &json!({"points":[[0,10],[30,10]],"ids":["hinge"]})).unwrap();
         session.execute("sketch.finish", &json!({})).unwrap();

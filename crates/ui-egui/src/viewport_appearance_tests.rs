@@ -273,7 +273,7 @@ fn placed_step_body_uses_imported_opacity_until_a_design_look_overrides_it() {
         )
         .unwrap();
     document.features.iter_mut().find(|f| f.id == feature).unwrap().component = component;
-    let mut session = Session::new(document);
+    let mut session = solidcraft_engine_app::session_new(document);
     let source = session.model.state().bodies[0].name.clone();
     assert!((session.doc.model_body_opacity(&session.model.state().bodies[0]) - 0.4).abs() < 1e-6);
     session.execute("occurrence.copy", &json!({"component":component,"translate":[30,0,0]})).unwrap();
@@ -817,7 +817,7 @@ fn inspect_menu_toggles_component_colors_without_a_dialog_and_refreshes_scene() 
     let mut h = crate::scenario::Harness::new();
     h.app.preferences.language = "en".into();
     h.frames(3);
-    let command = solidcraft_engine::find_command("inspect.colored_components").unwrap();
+    let command = solidcraft_engine_app::find_command("inspect.colored_components").unwrap();
     let info = command.info(&h.app.session);
     assert_eq!((info.label, info.icon), ("Component Colors", "colored_components"));
     h.step(&json!({"click": {"handle": "tab:INSPECT"}})).unwrap();

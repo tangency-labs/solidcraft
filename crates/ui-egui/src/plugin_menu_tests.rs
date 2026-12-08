@@ -244,7 +244,7 @@ fn completed_form_replies_wait_for_the_originating_session() {
             json!({"ok":true,"result":{"result":{},"forms":[{"plugin":"inserts","entry":"seats","params":{"depth":7}}]}})
         };
         deliver_form_reply(&mut h.app, value);
-        crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+        crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
         let other = h.app.session.doc.clone();
         poll(&mut h.app);
         assert_eq!(h.app.plugin_menu.dialogs.len(), 1, "{kind}: no forms on the other tab");
@@ -291,7 +291,7 @@ fn requested_forms_keep_the_dispatch_revision_across_edits_and_deferred_replies(
             let reply = json!({"ok":true,"result":{"result":{},"forms":[{"plugin":"inserts","entry":"seats","params":{"depth":7}}]}});
             request.reply.send(reply).unwrap();
             if deferred {
-                crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+                crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
                 poll(&mut h.app);
                 let running = h.app.plugin_menu.dialog().unwrap().running.as_ref().unwrap();
                 assert!(running.received.is_some(), "the completed reply waits for its original session");
@@ -811,6 +811,7 @@ fn font_dialog_filters_picks_with_keyboard_and_click_and_renders() {
 
 #[test]
 fn shared_field_definitions_are_drawn_like_inline_fields() {
+    solidcraft_engine_app::install();
     let manifest = json!({"id":"sample","name":"Sample","version":"1","capabilities":["commands@0.1"],
         "$defs":{"angle":{"type":"string","title":"Angle","enum":["14.5","20","25"],"default":"20"}},
         "runtime":{"module":"plugin.wasm","commands":[],"entries":[{"name":"make","input_schema":{"type":"object",
@@ -1552,7 +1553,7 @@ fn exporter_dialog_keeps_hook_values_and_waits_for_its_session_before_showing_co
     assert!(apply_hook_reply(dialog, 0, update));
     assert_eq!(h.app.plugin_menu.dialog().unwrap().ready(&h.app).unwrap()["width"], 24.0);
     deliver_form_reply(&mut h.app, json!({"ok":true,"result":{"path":"bracket.smp","warnings":["export note"]}}));
-    crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+    crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
     poll(&mut h.app);
     assert!(h.app.plugin_menu.dialog().unwrap().running.as_ref().unwrap().received.is_some());
     crate::documents::switch(&mut h.app, 0);
@@ -1588,7 +1589,7 @@ fn export_save_callback_queues_for_the_dialogs_original_session() {
     let mut h = hook_dialog_harness();
     let dialog = h.app.plugin_menu.dialog().unwrap();
     let (id, session) = (dialog.id, dialog.session);
-    crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+    crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
     queue(&mut h.app, id, json!({"command":"file.export","params":{"path":"bracket.smp"}}), None);
     let request = h.app.control_held.pop_back().unwrap();
     assert_eq!(h.app.plugin_menu.pending.last(), Some(&(request.serial, session)));
@@ -3277,7 +3278,7 @@ fn prefilled_directory_values_keep_extras_and_require_the_install_grant() {
 
 #[test]
 fn a_previewed_run_has_none_of_the_plugins_grants() {
-    let mut session = solidcraft_engine::Session::default();
+    let mut session = solidcraft_engine_app::session();
     let grants = session.plugin_state.grants.entry("inserts".into()).or_default();
     grants.package_hash = Some("hash".into());
     grants.command_groups.insert("file".into());
@@ -3514,7 +3515,7 @@ mod native {
         let mut h = crate::scenario::Harness::new();
         write_panel_plugin(&h.dir.join("sample"));
         h.app.session.plugin_state.plugins_dir = Some(h.dir.clone());
-        let mut other = solidcraft_engine::Session::default();
+        let mut other = solidcraft_engine_app::session();
         other.plugin_state.plugins_dir = Some(h.dir.clone());
         assert!(other.plugin_panels().is_empty());
         crate::documents::open_tab(&mut h.app, other).unwrap();
@@ -3694,7 +3695,7 @@ mod native {
         run_panel(&mut h.app, "sample.make".into(), json!({})).unwrap();
         let request = h.app.control_held.pop_back().unwrap();
         check_dispatch(&mut h.app, &request).unwrap();
-        crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+        crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
         request.reply.send(asks).unwrap();
         poll(&mut h.app);
         assert!(opened(&h).is_none(), "not over another design");
@@ -3831,7 +3832,7 @@ mod native {
         open_entry(&mut h.app, 0, 0);
         let first = h.app.session.uid;
         // Another tab, then Run: refused at once, nothing queued.
-        crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+        crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
         assert_ne!(h.app.session.uid, first);
         assert_eq!(run(&mut h.app), Err(h.app.tr_by_id("ui.plugin_dialog_other_design").to_string()));
         assert!(h.app.control_held.is_empty());

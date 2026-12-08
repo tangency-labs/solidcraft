@@ -793,7 +793,7 @@ mod tests {
     /// the feature keeps a corridor wider than its own step and is nobody's dependent.
     #[test]
     fn a_feature_is_never_its_own_prerequisite() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         for (cmd, p) in [
             ("solid.box", serde_json::json!({"length": 10, "width": 10, "height": 10})),
             ("construct.plane.offset", serde_json::json!({"base": "XY", "offset": 5})),
@@ -818,7 +818,7 @@ mod tests {
     /// join with no participants comes after the body it may join: no corridor lets either swap.
     #[test]
     fn an_edge_between_two_features_and_a_join_keep_their_order() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         for corner in [[0, 0, 0], [0, 0, 10], [40, 0, 0]] {
             s.execute("solid.box", &serde_json::json!({"length": 10, "width": 10, "height": 10, "corner": corner})).unwrap();
         }

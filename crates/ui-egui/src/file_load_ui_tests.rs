@@ -64,7 +64,7 @@ impl Win {
 /// A design whose timeline takes a while to rebuild: a plate with `n` posts joined and `n`
 /// holes cut, saved into `dir`.
 fn large_design(dir: &std::path::Path, n: usize) -> String {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("solid.box", &json!({"length": 400, "width": 400, "height": 10, "corner": [-200, -200, 0]})).unwrap();
     for i in 0..n {
         let (x, y) = ((i % 12) as f64 * 30.0 - 165.0, (i / 12) as f64 * 30.0 - 165.0);
@@ -103,7 +103,7 @@ fn fingerprint(s: &Session) -> serde_json::Value {
 fn the_window_keeps_drawing_and_moving_while_a_large_design_opens() {
     let dir = scratch("drag");
     let path = large_design(&dir, 4);
-    let mut sync = Session::default();
+    let mut sync = solidcraft_engine_app::session();
     sync.execute("doc.open", &json!({"path": path})).unwrap();
 
     // The card over the design, with its Cancel: the design waits (Preferences > Wait for files).
@@ -203,7 +203,7 @@ fn update_links_names_the_design_it_reads_while_the_window_draws() {
     // A plate with two holes (three features: the read can be held at the third), saved without
     // its model so reading it rebuilds the features.
     let save_part = |height: f64| {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 40, "width": 20, "height": height})).unwrap();
         for x in [10, 30] {
             s.execute("solid.cylinder", &json!({"radius": 2, "height": 200, "base": [x, 10, -1], "operation": "cut"})).unwrap();
@@ -277,7 +277,7 @@ fn insert_design_reads_the_saved_design_while_the_window_draws() {
     // A plate with two holes (three features: the read can be held at the third), saved without
     // its model so inserting it rebuilds the features.
     let part = h.dir.join("plate.solidcraft");
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("solid.box", &json!({"length": 40, "width": 20, "height": 5})).unwrap();
     for x in [10, 30] {
         s.execute("solid.cylinder", &json!({"radius": 2, "height": 200, "base": [x, 10, -1], "operation": "cut"})).unwrap();
@@ -517,7 +517,7 @@ fn update_links_and_open_linked_design_ask_before_a_network_location() {
     let case = dir.join("case.solidcraft");
     let crafted = r"\\evil.example\share\plate.solidcraft";
     let save_part = |height: f64| {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 10, "width": 10, "height": height})).unwrap();
         s.execute("file.save", &json!({"path": part})).unwrap();
         // The same file under the crafted name, beside the design (a plain file name on Unix).
@@ -656,7 +656,7 @@ fn a_control_open_with_new_tab_lands_in_a_tab_of_its_own() {
     let paths: Vec<String> = [("a", 5), ("b", 6)]
         .into_iter()
         .map(|(name, side)| {
-            let mut s = Session::default();
+            let mut s = solidcraft_engine_app::session();
             s.execute("solid.box", &json!({"length": side, "width": side, "height": side})).unwrap();
             let path = dir.join(format!("{name}.solidcraft")).to_string_lossy().into_owned();
             s.execute("file.save", &json!({"path": path})).unwrap();
@@ -717,7 +717,7 @@ fn a_control_open_with_new_tab_lands_in_a_tab_of_its_own() {
 fn a_control_open_answers_after_loading_without_freezing_the_window() {
     let dir = scratch("control");
     let path = large_design(&dir, 4);
-    let mut sync = Session::default();
+    let mut sync = solidcraft_engine_app::session();
     let expected = sync.execute("doc.open", &json!({"path": path})).unwrap();
     let mut w = Win::new();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -761,7 +761,7 @@ fn a_control_open_answers_after_loading_without_freezing_the_window() {
 fn a_control_import_passes_up_and_names_on() {
     let dir = scratch("import-options");
     let path = dir.join("tall_in_y.step").to_string_lossy().to_string();
-    let mut src = Session::default();
+    let mut src = solidcraft_engine_app::session();
     src.execute("solid.box", &json!({"length": 10, "width": 40, "height": 5})).unwrap();
     src.execute("file.export", &json!({"path": path})).unwrap();
     // Another program's file: SolidCraft's own exports are not offered (#5150).
@@ -788,7 +788,7 @@ fn a_control_import_passes_up_and_names_on() {
         }
         let reply = reply.expect("the import was answered");
         assert_eq!(reply["ok"], true, "{params}: {reply}");
-        let mut sync = Session::default();
+        let mut sync = solidcraft_engine_app::session();
         assert_eq!(reply["result"], sync.execute("file.insert_step", &params).unwrap(), "the window's reply is the session's");
         let b = solidcraft_engine::view::bounds(&w.app.session).unwrap();
         (reply, [b.max.x - b.min.x, b.max.y - b.min.y, b.max.z - b.min.z], w.app.stand_up.is_some())
@@ -813,7 +813,7 @@ fn a_control_import_passes_up_and_names_on() {
 fn stand_up_memory_applies_after_an_off_thread_open() {
     let dir = scratch("stand-up-memory");
     let path = dir.join("plate.step").to_string_lossy().to_string();
-    let mut src = Session::default();
+    let mut src = solidcraft_engine_app::session();
     src.execute("solid.box", &json!({"length": 10, "width": 40, "height": 5})).unwrap();
     src.execute("file.export", &json!({"path": path})).unwrap();
     let text = std::fs::read_to_string(&path).unwrap().replace("'SolidCraft','SolidCraft'", "'SolidCraft','Example CAD'");
@@ -851,7 +851,7 @@ fn stand_up_memory_applies_after_an_off_thread_open() {
 fn a_control_import_passes_its_matrix_and_name_on() {
     let dir = scratch("import-matrix");
     let path = dir.join("plate.step").to_string_lossy().to_string();
-    let mut src = Session::default();
+    let mut src = solidcraft_engine_app::session();
     src.execute("solid.box", &json!({"length": 60, "width": 40, "height": 5})).unwrap();
     src.execute("file.export", &json!({"path": path})).unwrap();
     let params = json!({"path": path, "matrix": [1, 0, 0, 100, 0, 1, 0, 0, 0, 0, 1, 0], "name": "Bracket"});
@@ -870,7 +870,7 @@ fn a_control_import_passes_its_matrix_and_name_on() {
     }
     let reply = reply.expect("the import was answered");
     assert_eq!(reply["ok"], true, "{reply}");
-    let mut sync = Session::default();
+    let mut sync = solidcraft_engine_app::session();
     assert_eq!(reply["result"], sync.execute("file.insert_step", &params).unwrap(), "the window's reply is the session's");
     let b = solidcraft_engine::view::bounds(&w.app.session).unwrap();
     assert!((b.min.x - 100.0).abs() < 1e-6 && (b.max.x - 160.0).abs() < 1e-6, "moved by the matrix: {b:?}");
@@ -1004,7 +1004,7 @@ fn a_screenshot_after_an_open_waits_for_the_whole_design() {
 /// An assembly of a few rounded parts placed many times, as a STEP file: an import that takes a
 /// while to read, place and mesh.
 fn step_assembly(dir: &std::path::Path) -> String {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     // Distinct parts (each meshed on its own), each placed a few times (placed copies share it).
     for k in 0..40 {
         let len = 30.0 + k as f64;
@@ -1078,10 +1078,10 @@ fn opening_a_large_design_never_stalls_the_window() {
 fn cancelling_a_step_open_releases_the_slot_before_the_worker_returns() {
     let dir = scratch("step-cancel-reopen");
     let path = dir.join("box.step").to_string_lossy().to_string();
-    let mut src = Session::default();
+    let mut src = solidcraft_engine_app::session();
     src.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
     src.execute("file.export", &json!({"path": path})).unwrap();
-    let mut expected = Session::default();
+    let mut expected = solidcraft_engine_app::session();
     expected.execute("doc.open", &json!({"path": path})).unwrap();
 
     // The card over the design, with its Cancel: the design waits (Preferences > Wait for files).
@@ -1207,7 +1207,7 @@ fn an_opened_design_comes_up_at_the_home_view() {
 fn a_newer_design_opens_with_a_notice_and_no_dialog() {
     let mut app = SolveApp::new(Session::default(), Default::default());
     let dir = scratch("newer_design");
-    let mut design = Session::default();
+    let mut design = solidcraft_engine_app::session();
     design.execute("solid.box", &json!({"length": 2, "width": 3, "height": 4})).unwrap();
     let mut file: serde_json::Value = serde_json::from_str(&design.doc.to_json()).unwrap();
     let (reads, newer) = (solidcraft_engine::doc::format::FORMAT, solidcraft_engine::doc::format::FORMAT + 1);
@@ -1235,7 +1235,7 @@ fn newer_drawing_notices_put_the_name_in_the_translated_sentence() {
     use solidcraft_engine::doc::format::DRAWING;
 
     let dir = scratch("newer_drawing_notice");
-    let mut design = Session::default();
+    let mut design = solidcraft_engine_app::session();
     design.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5})).unwrap();
     design.execute("drawing.create", &json!({"name": "Plate {format}"})).unwrap();
     let source = serde_json::from_str::<serde_json::Value>(&design.doc.to_json()).unwrap();
@@ -1280,7 +1280,7 @@ fn a_design_with_a_missing_plugins_data_opens_and_names_the_plugin() {
     let mut app = SolveApp::new(Session::default(), Default::default());
     let dir = scratch("missing_plugin_data");
     app.session.plugin_state.plugins_dir = Some(dir.join("plugins"));
-    let mut design = Session::default();
+    let mut design = solidcraft_engine_app::session();
     design.execute("solid.box", &json!({"length": 2, "width": 3, "height": 4})).unwrap();
     let meta = br#"{"plugin":"manufacture","name":"Manufacture","plugin_version":"1.4","format":3}"#;
     let data = design.doc_mut();
@@ -1337,7 +1337,7 @@ fn editing_an_imported_body_reports_nothing_to_edit() {
 /// A STEP file of a 10 x 20 x 30 box in `dir`.
 fn step_box(dir: &std::path::Path) -> String {
     let path = dir.join("box.step").to_string_lossy().to_string();
-    let mut src = Session::default();
+    let mut src = solidcraft_engine_app::session();
     src.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
     src.execute("file.export", &json!({"path": path})).unwrap();
     path
@@ -1544,7 +1544,7 @@ fn a_waiting_result_does_not_hold_the_queue_and_a_closed_tab_releases_it() {
     let (started, release) = hold_next(&mut w);
     crate::file_load::begin(&mut w.app, &step, true);
     started.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
-    crate::documents::open_tab(&mut w.app, Session::default()).unwrap();
+    crate::documents::open_tab(&mut w.app, solidcraft_engine_app::session()).unwrap();
     release.send(()).unwrap();
     frames_until(&mut w, "the insert is ready", |app| crate::operations::current(app).iter().any(|r| r.waiting));
     // An open runs while that result waits: the waiting one is out of the worker's way.
@@ -1577,7 +1577,7 @@ fn an_insert_waits_for_its_designs_tab() {
     let (started, release) = hold_next(&mut w);
     crate::file_load::begin(&mut w.app, &step, true);
     started.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
-    crate::documents::open_tab(&mut w.app, Session::default()).unwrap();
+    crate::documents::open_tab(&mut w.app, solidcraft_engine_app::session()).unwrap();
     release.send(()).unwrap();
     frames_until(&mut w, "the insert is ready", |app| crate::operations::current(app).iter().any(|r| r.waiting));
     for _ in 0..5 {
@@ -1601,7 +1601,7 @@ fn an_insert_waits_for_its_designs_tab() {
 fn the_stand_up_offer_waits_beside_the_window_for_the_bodies_meshed_on_open() {
     let dir = scratch("stand-up-later");
     let path = dir.join("on_its_back.step").to_string_lossy().to_string();
-    let mut src = Session::default();
+    let mut src = solidcraft_engine_app::session();
     // Tall in Z, thin in Y: it rests on faces across Y, a Y-up part lying on its back here.
     src.execute("solid.box", &json!({"length": 10, "width": 5, "height": 40})).unwrap();
     src.execute("file.export", &json!({"path": path})).unwrap();
@@ -1641,7 +1641,7 @@ fn the_stand_up_offer_waits_beside_the_window_for_the_bodies_meshed_on_open() {
 fn a_waiting_stand_up_offer_follows_the_preferences_when_it_is_made() {
     let dir = scratch("stand-up-later-prefs");
     let path = dir.join("on_its_back.step").to_string_lossy().to_string();
-    let mut src = Session::default();
+    let mut src = solidcraft_engine_app::session();
     src.execute("solid.box", &json!({"length": 10, "width": 5, "height": 40})).unwrap();
     src.execute("file.export", &json!({"path": path})).unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
@@ -1679,7 +1679,7 @@ fn a_waiting_stand_up_offer_follows_the_preferences_when_it_is_made() {
 fn settle_waits_for_the_stand_up_estimate_after_the_bodies_are_meshed() {
     let dir = scratch("stand-up-settle");
     let path = dir.join("on_its_back.step").to_string_lossy().to_string();
-    let mut src = Session::default();
+    let mut src = solidcraft_engine_app::session();
     src.execute("solid.box", &json!({"length": 10, "width": 5, "height": 40})).unwrap();
     src.execute("file.export", &json!({"path": path})).unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
@@ -1996,7 +1996,7 @@ fn importer_with_expected_options(h: &mut crate::scenario::Harness, expected: se
         .plugin_importer_options
         .insert("sample".into(), [("convert".into(), crate::plugin_menu::ImporterMemory::new(json!({"size":7}), false))].into());
     let path = h.dir.join("bracket.smp");
-    std::fs::write(&path, solidcraft_engine::io::write_design(&Session::default().doc).unwrap()).unwrap();
+    std::fs::write(&path, solidcraft_engine::io::write_design(&solidcraft_engine_app::session().doc).unwrap()).unwrap();
     path.to_string_lossy().into_owned()
 }
 
@@ -2174,13 +2174,13 @@ fn importer_folder_prompt_is_reserved_for_interactive_opens() {
 fn opening_a_saved_link_cycle_in_the_background_warns_and_keeps_the_model() {
     let dir = scratch("open-link-cycle");
     let (a, b, c) = (dir.join("a.sc"), dir.join("b.sc"), dir.join("c.sc"));
-    let mut part = Session::default();
+    let mut part = solidcraft_engine_app::session();
     part.execute("solid.box", &json!({"length": 2, "width": 3, "height": 4})).unwrap();
     part.execute("file.save", &json!({"path": b})).unwrap();
-    let mut assembly = Session::default();
+    let mut assembly = solidcraft_engine_app::session();
     assembly.execute("component.insert_design", &json!({"path": b})).unwrap();
     assembly.execute("file.save", &json!({"path": a})).unwrap();
-    let mut outer = Session::default();
+    let mut outer = solidcraft_engine_app::session();
     outer.execute("component.insert_design", &json!({"path": a})).unwrap();
     outer.execute("file.save", &json!({"path": c})).unwrap();
     // Copy a saved design with a relative link to A into B, closing A → B → A on disk.
@@ -2251,7 +2251,7 @@ fn meshes_dropped_at_once_join_the_empty_design_instead_of_opening_tabs() {
     assert_eq!(bodies.len(), 2, "both meshes are bodies of the one design: {bodies:?}");
 
     let design = h.dir.join("plate.sc");
-    let mut saved = Session::default();
+    let mut saved = solidcraft_engine_app::session();
     saved.execute("solid.box", &json!({"length": 40, "width": 30, "height": 2})).unwrap();
     saved.execute("file.save_as", &json!({"path": design})).unwrap();
     h.drop_files(egui::pos2(800.0, 500.0), vec![dropped(&design)]);
@@ -2283,7 +2283,7 @@ fn german_open_linked_design_statuses_keep_a_stitch_diagnostic_file_name() {
 #[test]
 #[cfg(all(not(target_arch = "wasm32"), any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn insert_routing_uses_an_installed_importer() {
-    let mut source = solidcraft_engine::Session::default();
+    let mut source = solidcraft_engine_app::session();
     source.execute("solid.box", &json!({"length": 1, "width": 2, "height": 3})).unwrap();
     let bytes = solidcraft_engine::io::write_design(&source.doc).unwrap();
     let (mut h, path) = importer_window("insert-routing", &bytes, "unused");
@@ -2304,7 +2304,7 @@ fn mcp_doc_open_new_tab_completes_when_tab_switches_or_ui_is_busy() {
     w.app.control_rx = Some(rx);
 
     w.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
-    crate::documents::open_tab_behind(&mut w.app, Session::default()).unwrap();
+    crate::documents::open_tab_behind(&mut w.app, solidcraft_engine_app::session()).unwrap();
     crate::documents::switch(&mut w.app, 0);
     assert_eq!((w.app.docs.count(), w.app.docs.active), (2, 0));
 

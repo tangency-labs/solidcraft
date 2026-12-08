@@ -1275,6 +1275,7 @@ mod tests {
 
     #[test]
     fn reference_curve_commands_keep_the_drawing_line_type_policy() {
+        solidcraft_engine_app::install();
         for id in [
             "sketch.project",
             "sketch.intersect",
@@ -1566,7 +1567,7 @@ mod tests {
             .iter()
             .copied()
             .filter(|id| {
-                let label = solidcraft_engine::find_command(id).unwrap().label;
+                let label = solidcraft_engine_app::find_command(id).unwrap().label;
                 tree.nodes.iter().any(|(_, n)| n.label() == Some(label) && n.toggled() == Some(egui::accesskit::Toggled::True))
             })
             .collect()

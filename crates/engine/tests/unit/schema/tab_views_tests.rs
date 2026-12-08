@@ -342,6 +342,6 @@ fn the_view_shortcuts_are_the_defaults() {
         ("tab.view.move_to_window", Some("Ctrl+Alt+W")),
         ("tab.window.clean", Some("F11")),
     ] {
-        assert_eq!(crate::find_command(id).map(|c| c.shortcut), Some(key), "{id}");
+        assert_eq!(crate::cmd::find_command(id).map(|c| c.shortcut), Some(key), "{id}");
     }
 }
