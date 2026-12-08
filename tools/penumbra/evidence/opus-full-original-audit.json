@@ -1,0 +1,32 @@
+{
+  "body_count": 511,
+  "triangles": 729874,
+  "texture_assignments": 104,
+  "unique_catalog_role_digests": 74,
+  "clearcoats": 6,
+  "optical_bodies": 30,
+  "optics_by_boundary": {
+    "closed_mesh": 30
+  },
+  "optical_triangle_total": 192198,
+  "optical_maximum_triangles": 89600,
+  "optical_over_5120_triangles": 5,
+  "transparent_shadow_requests": 30,
+  "optical_optical_aabb_candidates": 2,
+  "optical_other_aabb_candidates": 134,
+  "area_lights": 4,
+  "point_lights": 5,
+  "spot_lights": 2,
+  "aging_layers": 7,
+  "saved_output": {
+    "width": 3840,
+    "height": 2160,
+    "samples": 256,
+    "depth": 16,
+    "tone_map": "aces_fitted"
+  },
+  "geometric_limit": "AABB candidates are not triangle intersections or nested-medium certificates.",
+  "target_preserved": "Audited inventory and saved binding identities; no simplification, substitutions, or rendering.",
+  "inventory_sha256": "40086dc6621e030aec083da98a2cba6b06958dc41afdc822d77137bb64572057",
+  "setup_sha256": "1df231ca265dfe6e19a1886f652830b7eb7d1b84b42dd0052a95e8a64a985130"
+}
