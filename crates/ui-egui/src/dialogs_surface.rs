@@ -270,11 +270,12 @@ pub(crate) fn continuity_row(host: &mut impl ToolBody, label: &str, id: &str, va
     continuity_row_noted(host, label, id, value, allowed, None)
 }
 
-/// A loft's two continuity rows, its first section's and its last's (#20545), over what a loft's
-/// ends build (`Construction::Bridge`), as Blend's two are. `id` prefixes the rows' ids.
+/// A loft's two continuity rows, its first section's and its last's (#20545), over what the
+/// active kernel builds for a loft's ends (`Construction::LoftEnds`). A saved level outside them
+/// stays shown and kept ([`continuity_row`]). `id` prefixes the rows' ids.
 pub(crate) fn loft_continuity_rows(host: &mut impl ToolBody, id: &str, continuity: &mut [Continuity; 2]) {
     let [first, last] = continuity;
-    let offered = Construction::Bridge.offered();
+    let offered = Construction::LoftEnds.offered();
     continuity_row(host, "Start continuity", &format!("{id}_cont0"), first, &offered);
     continuity_row(host, "End continuity", &format!("{id}_cont1"), last, &offered);
 }
@@ -2113,6 +2114,8 @@ mod tests {
         assert_eq!(offered_keeping(Construction::Match, Some(2)), Levels::new(1, 3));
         assert_eq!(offered_keeping(Construction::Match, Some(4)), Levels::new(1, 4));
         assert_eq!(offered_keeping(Construction::Extend, None), Levels::new(1, 2), "Tangent and Curvature beside Natural");
+        assert_eq!(offered_keeping(Construction::LoftEnds, None), Levels::new(0, 3), "a loft's ends, Position to Curvature change");
+        assert_eq!(offered_keeping(Construction::LoftEnds, Some(4)), Levels::new(0, 4));
     }
 
     #[test]

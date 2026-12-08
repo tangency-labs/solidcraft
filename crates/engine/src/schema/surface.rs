@@ -766,7 +766,7 @@ fn loft_continuity<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::
         return Err(D::Error::custom(whole("`continuity` must be two words, one per end")));
     };
     for word in words {
-        params::continuity(LOFT, Some(word), "a `continuity` entry", Construction::Bridge).map_err(|e| D::Error::custom(whole(message(e))))?;
+        params::continuity(LOFT, Some(word), "a `continuity` entry", Construction::LoftEnds).map_err(|e| D::Error::custom(whole(message(e))))?;
     }
     Ok(Some(v))
 }
