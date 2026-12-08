@@ -699,6 +699,23 @@ pub(crate) fn brep_handle(b: &Brep, eu: EdgeuseId) -> Result<Option<ObjectHandle
     }))
 }
 
+fn invalidate_face_tree(b: &Brep, eu: EdgeuseId) -> Result<()> {
+    let Some(faceuse) = faceuse(b, eu)? else {
+        return Ok(());
+    };
+    let Some(face) = faceuse_face(b, faceuse)? else {
+        return Ok(());
+    };
+    if let Some(surface) = b.face(face)?.surface.as_ref() {
+        // A tree under construction installs and reads these trims in one
+        // build. An older stored tree must be invalidated even in that scope.
+        if !b.is_surface_owner_cleared(face) || !surface.trim_cache_in_use() {
+            surface.mark_trim_cache_face_modified();
+        }
+    }
+    Ok(())
+}
+
 /// `SetUVTrimCurve`: attaches `curve` to the [`OrientType::Same`] member of the
 /// mated pair (to the edge use itself without mate), stores a copy of
 /// `drop_curve_fail` beside it, resets both vertex uses' vertex/face gaps, and raises
@@ -745,6 +762,13 @@ pub fn set_uv_trim_curve(
             // else: upstream copies it into a local that is never stored
         }
         return Ok(None);
+    }
+    // Installing a missing trim does not replace geometry a completed tree
+    // read. It can also happen on a validation copy sharing the cache slot.
+    if old_present {
+        for member in [Some(eu), mate_eu].into_iter().flatten() {
+            invalidate_face_tree(b, member)?;
+        }
     }
     let new_curve = match curve {
         UvTrimCurveArg::New(c) => Some(*c),
@@ -853,8 +877,8 @@ pub type ReplacedUvTrimCurve = (Option<Curve>, Option<Box<DropCurveFail<ObjectHa
 
 /// `SetMemberUVTrimCurve`: places `curve` (and `drop_curve_fail` when given) on the
 /// [`OrientType::Same`] member of the mated pair (this edge use when it is the `SAME`
-/// one, else its mate) and makes that member the curve's owner, without any other
-/// bookkeeping; returns what the slots held.
+/// one, else its mate) and makes that member the curve's owner. Replacing a
+/// trim invalidates the face tree. Returns what the slots held.
 ///
 /// # Errors
 ///
@@ -871,6 +895,9 @@ pub fn set_member_uv_trim_curve(
     } else {
         mate(b, eu)?.ok_or_else(|| null("SetMemberUVTrimCurve: edge use without mate"))?
     };
+    if b.edgeuse(owner)?.uv_trim_curve.is_some() {
+        invalidate_face_tree(b, owner)?;
+    }
     // pUVTrimCurve->SetOwner(pOwner), under the B-rep's naming (a UV trim curve notifies
     // nothing), as `set_uv_trim_curve`
     let _ = curve.set_owner(Some(owner_ref_in(b, owner)), None);
