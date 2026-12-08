@@ -251,7 +251,7 @@ pub fn extension_reach(
 ///
 /// Those of the extension, but its refusal of the larger distance asked again (a surface
 /// that cannot go that far keeps what it has).
-pub(super) fn extended_by_margin(k: &Kernel, base: &Surface, margin: f64) -> Result<Surface> {
+pub(crate) fn extended_by_margin(k: &Kernel, base: &Surface, margin: f64) -> Result<Surface> {
     if margin == 0.0 {
         return Ok(base.clone());
     }

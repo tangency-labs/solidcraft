@@ -12,6 +12,7 @@ use cad_values::{Vec2, Vec3};
 
 /// Whether a chain's last item joins its first.
 pub trait Ends: sealed::Sealed {
+    /// Whether the last item joins the first.
     const CLOSED: bool;
 }
 
@@ -51,17 +52,29 @@ pub type Ring<T> = Chain<T, Closed>;
 pub type Path<T> = Chain<T, Open>;
 
 impl<T, E: Ends> Chain<T, E> {
+    /// The chain of `items`, in order.
     pub fn new(items: Vec<T>) -> Chain<T, E> {
-        Chain { items, ends: PhantomData }
+        Chain {
+            items,
+            ends: PhantomData,
+        }
     }
 
     /// Each item with the next: as many edges as items around a ring (the last with the first;
     /// a lone item pairs with itself), one fewer along a path.
     pub fn edges(&self) -> impl Iterator<Item = (&T, &T)> + Clone {
-        let n = if E::CLOSED { self.items.len() } else { self.items.len().saturating_sub(1) };
-        self.items.iter().zip(self.items.iter().cycle().skip(1)).take(n)
+        let n = if E::CLOSED {
+            self.items.len()
+        } else {
+            self.items.len().saturating_sub(1)
+        };
+        self.items
+            .iter()
+            .zip(self.items.iter().cycle().skip(1))
+            .take(n)
     }
 
+    /// Its items, in order.
     pub fn into_vec(self) -> Vec<T> {
         self.items
     }
@@ -71,7 +84,11 @@ impl<T> Ring<T> {
     /// Each item with the one before and the one after it: `(previous, item, next)`, once per
     /// item.
     pub fn corners(&self) -> impl Iterator<Item = (&T, &T, &T)> + Clone {
-        let before = self.items.iter().cycle().skip(self.items.len().saturating_sub(1));
+        let before = self
+            .items
+            .iter()
+            .cycle()
+            .skip(self.items.len().saturating_sub(1));
         before.zip(self.edges()).map(|(p, (c, x))| (p, c, x))
     }
 }
@@ -92,6 +109,7 @@ impl<E: Ends> Chain<Vec2, E> {
 
 /// A point in a plane, whichever type holds it.
 pub trait Planar: Copy {
+    /// Its two coordinates.
     fn xy(self) -> (f64, f64);
 }
 
@@ -144,8 +162,8 @@ impl Ring<Vec3> {
 }
 
 /// [`Ring::edges`] of items held elsewhere, for a type that keeps a closed ring in a field of its
-/// own ([`cad_values::Loop2::joints`]).
-pub(crate) fn around<T>(items: &[T]) -> impl Iterator<Item = (&T, &T)> + Clone {
+/// own (a profile loop's joints).
+pub fn around<T>(items: &[T]) -> impl Iterator<Item = (&T, &T)> + Clone {
     items.iter().zip(items.iter().cycle().skip(1))
 }
 
@@ -196,30 +214,63 @@ mod tests {
 
     #[test]
     fn a_ring_closes_and_a_path_does_not() {
-        assert_eq!(Ring::from([1, 2, 3]).edges().collect::<Vec<_>>(), vec![(&1, &2), (&2, &3), (&3, &1)]);
-        assert_eq!(Path::from([1, 2, 3]).edges().collect::<Vec<_>>(), vec![(&1, &2), (&2, &3)]);
+        assert_eq!(
+            Ring::from([1, 2, 3]).edges().collect::<Vec<_>>(),
+            vec![(&1, &2), (&2, &3), (&3, &1)]
+        );
+        assert_eq!(
+            Path::from([1, 2, 3]).edges().collect::<Vec<_>>(),
+            vec![(&1, &2), (&2, &3)]
+        );
         assert_eq!(Path::from([1, 2, 3]).close().edges().count(), 3);
         assert_eq!(Ring::from([7]).edges().collect::<Vec<_>>(), vec![(&7, &7)]);
         assert_eq!(Path::from([7]).edges().count(), 0);
         assert_eq!(Ring::<u8>::default().edges().count(), 0);
         assert_eq!(Path::<u8>::default().edges().count(), 0);
-        assert_eq!(Ring::from([1, 2, 3]).corners().collect::<Vec<_>>(), vec![(&3, &1, &2), (&1, &2, &3), (&2, &3, &1)]);
+        assert_eq!(
+            Ring::from([1, 2, 3]).corners().collect::<Vec<_>>(),
+            vec![(&3, &1, &2), (&1, &2, &3), (&2, &3, &1)]
+        );
         assert_eq!(Ring::<u8>::default().corners().count(), 0);
     }
 
     #[test]
     fn a_square_encloses_its_area_and_its_inside() {
-        let square = Ring::from([Vec2::new(0.0, 0.0), Vec2::new(2.0, 0.0), Vec2::new(2.0, 2.0), Vec2::new(0.0, 2.0)]);
+        let square = Ring::from([
+            Vec2::new(0.0, 0.0),
+            Vec2::new(2.0, 0.0),
+            Vec2::new(2.0, 2.0),
+            Vec2::new(0.0, 2.0),
+        ]);
         assert_eq!(square.signed_area(), 4.0);
-        assert_eq!(square.iter().rev().copied().collect::<Ring<_>>().signed_area(), -4.0);
+        assert_eq!(
+            square
+                .iter()
+                .rev()
+                .copied()
+                .collect::<Ring<_>>()
+                .signed_area(),
+            -4.0
+        );
         assert!(square.contains(Vec2::new(1.0, 1.0)));
         assert!(!square.contains(Vec2::new(3.0, 1.0)));
         let uv = Ring::from([[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]]);
         assert_eq!(uv.signed_area(), 4.0);
-        let tilted = Ring::from([Vec3::new(0.0, 0.0, 1.0), Vec3::new(2.0, 0.0, 1.0), Vec3::new(2.0, 2.0, 1.0), Vec3::new(0.0, 2.0, 1.0)]);
+        let tilted = Ring::from([
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(2.0, 0.0, 1.0),
+            Vec3::new(2.0, 2.0, 1.0),
+            Vec3::new(0.0, 2.0, 1.0),
+        ]);
         assert_eq!(tilted.area_vector(), Vec3::new(0.0, 0.0, 4.0));
         assert!(uv.contains([1.0, 1.0]) && !uv.contains([3.0, 1.0]));
-        assert_eq!(square.bounds(), Aabb2 { min: Vec2::new(0.0, 0.0), max: Vec2::new(2.0, 2.0) });
+        assert_eq!(
+            square.bounds(),
+            Aabb2 {
+                min: Vec2::new(0.0, 0.0),
+                max: Vec2::new(2.0, 2.0)
+            }
+        );
         assert!(Path::<Vec2>::default().bounds().is_empty());
     }
 }

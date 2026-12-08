@@ -300,3 +300,56 @@ pub fn plane_to_world(p: &Plane, q: Vec2) -> Vec3 {
 pub fn plane_dir_to_world(p: &Plane, d: Vec2) -> Vec3 {
     p.x * d.x + p.y * d.y
 }
+
+/// The sketch point `q` in space as a homogeneous point of weight `w`: `[x·w, y·w, z·w, w]`, the
+/// form a rational spline's control points take.
+pub fn plane_to_world_weighted(p: &Plane, q: Vec2, w: f64) -> [f64; 4] {
+    let r = plane_to_world(p, q);
+    [r.x * w, r.y * w, r.z * w, w]
+}
+
+/// The plane turned over: the same origin and x axis, y reversed, so a turn that is clockwise
+/// on `p` is counter-clockwise on it.
+pub fn plane_turned_over(p: &Plane) -> Plane {
+    Plane {
+        origin: p.origin,
+        x: p.x,
+        y: p.y * -1.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A plane at (1, 2, 3) with x along world y and y along world z: sketch (2, 5) is
+    /// (1, 2 + 2, 3 + 5) = (1, 4, 8), and at weight 0.5 its homogeneous form is (0.5, 2, 4, 0.5).
+    #[test]
+    fn a_weighted_sketch_point_is_the_world_point_scaled_with_its_weight() {
+        let p = Plane {
+            origin: Vec3::new(1.0, 2.0, 3.0),
+            x: Vec3::Y,
+            y: Vec3::Z,
+        };
+        let q = Vec2::new(2.0, 5.0);
+        assert_eq!(plane_to_world(&p, q), Vec3::new(1.0, 4.0, 8.0));
+        assert_eq!(plane_to_world_weighted(&p, q, 0.5), [0.5, 2.0, 4.0, 0.5]);
+        assert_eq!(plane_to_world_weighted(&p, q, 1.0), [1.0, 4.0, 8.0, 1.0]);
+    }
+
+    /// Turning the XY plane over keeps its origin and x axis and reverses y, so its normal
+    /// x × y becomes -z and the sketch point (0, 1) lands at world (0, -1, 0).
+    #[test]
+    fn a_plane_turned_over_reverses_y_and_its_normal() {
+        let t = plane_turned_over(&Plane::XY);
+        assert_eq!(
+            (t.origin, t.x, t.y),
+            (Plane::XY.origin, Vec3::X, Vec3::new(0.0, -1.0, 0.0))
+        );
+        assert_eq!(plane_normal(&t), Vec3::new(0.0, 0.0, -1.0));
+        assert_eq!(
+            plane_to_world(&t, Vec2::new(0.0, 1.0)),
+            Vec3::new(0.0, -1.0, 0.0)
+        );
+    }
+}
