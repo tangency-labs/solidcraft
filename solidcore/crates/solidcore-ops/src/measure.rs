@@ -52,8 +52,8 @@ use crate::body::{Body, RayCache};
 use crate::error::status;
 use crate::order::{self, Order};
 use crate::session::{
-    answer, classify_kept, measure_body, note, note_back, read_body, read_else_edit, run_on,
-    with_body, with_body_rays, Answer, Note,
+    answer, measure_body, note, note_back, read_body, read_else_edit, run_on, with_body,
+    with_body_rays, Answer, Note,
 };
 use crate::split::copies_of;
 use crate::{Error, Result};
@@ -352,24 +352,6 @@ pub(crate) fn locate_points_with_tolerances(
         .collect()
 }
 
-/// One point of [`locate_points`] through a body's kept classifier
-/// ([`crate::body::KeptClassifier`]), at the body's zone tolerance: the copy a
-/// [`BrepClassifier`] of the body makes and the search structures on it, kept between calls.
-fn locate_kept(
-    k: &Kernel,
-    c: &mut crate::body::KeptClassifier,
-    p: [f64; 3],
-) -> std::result::Result<Located, LocateFailure> {
-    let p = point(p).map_err(|_| LocateFailure::NotFinite)?;
-    let query = BrepQuery::of_brep(&c.copy);
-    let pc = RayCache::kept_with_faces(&mut c.rays, k, &c.copy, query.effective_identity().keys)
-        .and_then(|(cache, faces)| {
-            query.point_3d_classify_in(k, &mut c.copy, cache, faces, p, c.tolerance, true)
-        })
-        .map_err(LocateFailure::Classify)?;
-    located(&c.copy, &pc)
-}
-
 /// One point of [`locate_points`] through `classifier` at zone tolerance `tol`.
 fn locate(
     k: &Kernel,
@@ -408,6 +390,13 @@ fn located(
         }
         _ => Err(LocateFailure::Unclassified),
     }
+}
+
+/// The only answer of a [`locate_points`] call on one point.
+fn one(
+    mut v: Vec<std::result::Result<Located, LocateFailure>>,
+) -> std::result::Result<Located, LocateFailure> {
+    v.pop().unwrap_or(Err(LocateFailure::Unclassified))
 }
 
 /// [`Body::locate_points`]'s location of a point [`locate_points`] placed.
@@ -1245,10 +1234,8 @@ impl Body {
     /// the rule of the mass properties too); the kernel's status.
     pub fn classify_point(&self, p: [f64; 3]) -> Result<PointClass> {
         point(p)?;
-        classify_kept("classify_point", self, |k, c| {
-            let located = locate_kept(k, c, p);
-            let keep = located.is_ok();
-            (point_class(located), keep)
+        read_body("classify_point", self, |k, b| {
+            Ok(point_class(one(locate_points(k, b, &[p]))))
         })?
     }
 
@@ -1263,10 +1250,11 @@ impl Body {
     /// Per point: [`Error::Argument`] for a coordinate that is not finite; the kernel's status.
     /// The call: those of the session's call.
     pub fn locate_points(&self, points: &[[f64; 3]]) -> Result<Vec<Result<PointLocation>>> {
-        classify_kept("locate_points", self, |k, c| {
-            let located: Vec<_> = points.iter().map(|&p| locate_kept(k, c, p)).collect();
-            let keep = located.iter().all(std::result::Result::is_ok);
-            (located.into_iter().map(point_location).collect(), keep)
+        read_body("locate_points", self, |k, b| {
+            Ok(locate_points(k, b, points)
+                .into_iter()
+                .map(point_location)
+                .collect())
         })
     }
 
@@ -1282,10 +1270,11 @@ impl Body {
         if points.iter().all(|&p| point(p).is_err()) {
             return Ok(points.iter().map(|_| Err(Error::Argument)).collect());
         }
-        classify_kept("classify_points", self, |k, c| {
-            let located: Vec<_> = points.iter().map(|&p| locate_kept(k, c, p)).collect();
-            let keep = located.iter().all(std::result::Result::is_ok);
-            (located.into_iter().map(point_class).collect(), keep)
+        read_body("classify_points", self, |k, b| {
+            Ok(locate_points(k, b, points)
+                .into_iter()
+                .map(point_class)
+                .collect())
         })
     }
 

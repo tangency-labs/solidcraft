@@ -13,7 +13,6 @@ use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::certified::Verdict;
 use solidcore::geom::extent2d::Extent2d;
 use solidcore::geom::object::ObjectRef;
-use solidcore::geom::tol::{brep_zone_tol_3d, SmallTopoType};
 use solidcore::mass::integrator::properties::{brep_volume, no_unsure_region, PropertyAttributes};
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore::primitive::api_primitives as primitives;
@@ -70,11 +69,6 @@ pub(crate) struct Held {
     /// B-rep is in the [`RayState`] it was made from): any other mutable access drops it, as
     /// it drops the proof ([`BodyGuard`]).
     rays: Option<RayCache>,
-    /// The point classifier the last point classification made ([`KeptClassifier`]), kept for
-    /// the next while the B-rep is as it was then; any mutable access drops it, as it drops
-    /// the kept ray structure. Boxed: it holds a whole B-rep, which would otherwise make
-    /// every body larger whether it classifies points or not.
-    classifier: Option<Box<KeptClassifier>>,
     /// How many times the B-rep has been open to change: every mutable access counts, whether
     /// or not it changed anything ([`BodyGuard`], [`Body::take_from`]). An operation that
     /// builds its result on a copy reads it with the copy and installs the result only while it
@@ -162,38 +156,6 @@ impl FaceInputs {
             .ids()
             .filter_map(|f| FaceInputs::of(b, f).ok().map(|inputs| (f, inputs)))
             .collect()
-    }
-}
-
-/// A body's point classifier, kept between point classifications (#11615): the private copy
-/// of the B-rep the classifications run on (a solve may give the copy missing UV trim curves,
-/// never the body), as [`locate_points`](crate::measure::locate_points) makes it for a batch of
-/// points, and the search structures their solves walk, kept as a ray fire keeps them
-/// ([`RayCache`], made again when a solve has changed the copy's [`RayState`]). A
-/// body classified one point at a time, as the hole feature asks about the points along its
-/// axis, then makes them once rather than once a point: on a body of a few hundred faces
-/// (modelled threads) the copy and the structures were nearly all of a point's time. It
-/// stands for the B-rep as it was when made, under the kernel settings of then
-/// ([`BodyGuard::kept_classifier`] makes it again otherwise).
-#[derive(Debug)]
-pub(crate) struct KeptClassifier {
-    settings: Settings,
-    edits: u64,
-    /// The body's zone tolerance, at which each point is classified.
-    pub(crate) tolerance: f64,
-    pub(crate) copy: Brep,
-    pub(crate) rays: Option<RayCache>,
-}
-
-impl KeptClassifier {
-    fn new(k: &Kernel, b: &Brep, settings: Settings, edits: u64) -> solidcore::Result<Self> {
-        Ok(KeptClassifier {
-            settings,
-            edits,
-            tolerance: brep_zone_tol_3d(k, b, SmallTopoType::NormalSize),
-            copy: b.clone_standing_for_self()?,
-            rays: None,
-        })
     }
 }
 
@@ -412,7 +374,6 @@ impl std::ops::DerefMut for BodyGuard<'_> {
         self.0.outward = None;
         self.0.primitive = None;
         self.0.rays = None;
-        self.0.classifier = None;
         self.0.edits = self.0.edits.wrapping_add(1);
         &mut self.0.brep
     }
@@ -437,40 +398,8 @@ impl BodyGuard<'_> {
         let held = &mut *self.0;
         held.outward = None;
         held.primitive = None;
-        held.classifier = None;
         held.edits = held.edits.wrapping_add(1);
         (&mut held.brep, &mut held.rays)
-    }
-
-    /// The point classifier kept for the B-rep as it is now ([`KeptClassifier`]): the one the
-    /// last classification made when nothing has changed the B-rep since and the kernel's
-    /// settings are the same, else a new one, kept from now on. The B-rep, its proof and the
-    /// kept ray structure are left as they are: the classifier works on its own copy.
-    ///
-    /// # Errors
-    /// Those of the copy ([`Brep::clone_standing_for_self`]); the slot is then left empty.
-    pub(crate) fn kept_classifier(&mut self, k: &Kernel) -> solidcore::Result<&mut KeptClassifier> {
-        let held = &mut *self.0;
-        let settings = Settings::of(k);
-        let edits = held.edits;
-        let kept = held
-            .classifier
-            .take()
-            .filter(|c| c.settings == settings && c.edits == edits);
-        let classifier = if let Some(c) = kept {
-            c
-        } else {
-            let made = Box::new(KeptClassifier::new(k, &held.brep, settings, edits)?);
-            k.work_counters.add_point_classifier_made();
-            made
-        };
-        Ok(&mut **held.classifier.insert(classifier))
-    }
-
-    /// Drops the kept point classifier ([`BodyGuard::kept_classifier`]), for a call whose
-    /// classification failed partway: the next call makes a fresh one.
-    pub(crate) fn drop_classifier(&mut self) {
-        self.0.classifier = None;
     }
 
     /// The B-rep for an edit that takes the body's proof and template with it
@@ -479,7 +408,6 @@ impl BodyGuard<'_> {
     pub(crate) fn take_proof(&mut self) -> (&mut Brep, Proof) {
         let held = &mut *self.0;
         held.rays = None;
-        held.classifier = None;
         let proof = Proof {
             outward: held.outward.take(),
             primitive: held.primitive.take(),
@@ -546,7 +474,6 @@ impl Body {
             primitive: None,
             trusted_record: false,
             rays: None,
-            classifier: None,
             edits: 0,
         }))
     }
@@ -562,7 +489,6 @@ impl Body {
             primitive: Some(t),
             trusted_record: false,
             rays: None,
-            classifier: None,
             edits: 0,
         }))
     }
@@ -605,7 +531,6 @@ impl Body {
             primitive: held.primitive.take(),
         };
         held.rays = None;
-        held.classifier = None;
         held.edits = held.edits.wrapping_add(1);
         (std::mem::replace(&mut held.brep, Brep::new()), proof)
     }
@@ -619,7 +544,6 @@ impl Body {
         held.outward = proof.outward;
         held.primitive = proof.primitive;
         held.rays = None;
-        held.classifier = None;
         held.edits = held.edits.wrapping_add(1);
     }
 
@@ -637,7 +561,6 @@ impl Body {
         held.outward = proof.outward;
         held.primitive = proof.primitive;
         held.rays = None;
-        held.classifier = None;
         held.edits = held.edits.wrapping_add(1);
         true
     }
@@ -724,7 +647,6 @@ impl Body {
             primitive,
             trusted_record,
             rays: None,
-            classifier: None,
             edits: 0,
         }));
         Ok((copy, edits))
@@ -1743,89 +1665,6 @@ mod tests {
         assert!(!body.take_from_unchanged(&stale, seen));
         assert_eq!(faces(&body), built_faces);
         assert_eq!(faces(&stale), 6);
-    }
-
-    /// Points classified one at a time against a body share one classifier (#11615): its copy
-    /// of the B-rep and the search structures on it are made by the first point and kept for
-    /// the next while the body is unchanged, and made again once anything opens the body to
-    /// change. Each point's class is the one a body classifying it alone gives (a classifier of
-    /// its own), and the body is left as it was: the solves give the classifier's copy the
-    /// trims the union's faces lack, never the body. The union's x = 10 face of the cube is
-    /// gone where the cylinder stands on it, so (10, 5, 5) is inside; the cylinder's top at
-    /// z = 10 is boundary.
-    #[test]
-    fn points_classified_one_at_a_time_share_one_classifier_while_the_body_is_unchanged() {
-        use crate::session::counted;
-        use crate::PointClass;
-        use solidcore::kernel::WorkCounters;
-        let mut k = Kernel::default();
-        let body = Body::from_kernel(united(&mut k));
-        let lacking_before = lacking(&body.lock());
-        assert!(
-            lacking_before > 0,
-            "the fixture's solves must have trims to make"
-        );
-        let points = [
-            [5.0, 5.0, 5.0],
-            [12.0, 5.0, 5.0],
-            [20.0, 5.0, 5.0],
-            [10.0, 5.0, 5.0],
-            [12.0, 5.0, 10.0],
-            [-1.0, 5.0, 5.0],
-        ];
-        let (classes, made) = counted(WorkCounters::point_classifiers_made, || {
-            points
-                .iter()
-                .map(|&p| body.classify_point(p))
-                .collect::<Vec<_>>()
-        });
-        assert_eq!(made, 1, "one classifier for six points");
-        let alone: Vec<_> = points
-            .iter()
-            .map(|&p| Body::from_kernel(united(&mut k)).classify_point(p))
-            .collect();
-        assert_eq!(classes, alone);
-        assert_eq!(
-            classes,
-            [
-                Ok(PointClass::Inside),
-                Ok(PointClass::Inside),
-                Ok(PointClass::Outside),
-                Ok(PointClass::Inside),
-                Ok(PointClass::OnBoundary),
-                Ok(PointClass::Outside),
-            ]
-        );
-        assert_eq!(
-            lacking(&body.lock()),
-            lacking_before,
-            "the body gained no trim"
-        );
-
-        // a batch through the same kept classifier makes none
-        let (batch, made) = counted(WorkCounters::point_classifiers_made, || {
-            body.classify_points(&points).unwrap()
-        });
-        assert_eq!(made, 0);
-        assert_eq!(batch, classes);
-        // and so does a location of them, the call SolidCraft's SMLib layer makes
-        let (located, made) = counted(WorkCounters::point_classifiers_made, || {
-            body.locate_points(&points).unwrap()
-        });
-        assert_eq!(made, 0);
-        assert_eq!(located.len(), points.len());
-        assert!(located.iter().all(Result::is_ok));
-
-        // a body opened to change makes a new one for its next point
-        {
-            let mut g = body.lock();
-            let _: &mut Brep = &mut g;
-        }
-        let (again, made) = counted(WorkCounters::point_classifiers_made, || {
-            body.classify_point(points[0])
-        });
-        assert_eq!(made, 1);
-        assert_eq!(again, classes[0]);
     }
 
     /// The faces of `b` without their UV trims.

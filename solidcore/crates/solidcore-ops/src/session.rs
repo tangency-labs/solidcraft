@@ -1196,44 +1196,6 @@ pub(crate) fn read_held<T: Answer>(
     run_on(call, &[("brep", body)], |k| read_locked(body, |b| f(k, b)))
 }
 
-/// Classifies points against `body` through its kept classifier
-/// ([`crate::body::KeptClassifier`], made by the first call and kept while the body is
-/// unchanged): `f` gets it and says, with its answer, whether the classifier may be kept for
-/// the next call. One that is not kept (a classification failed partway, so its copy may hold
-/// a half-made trim) and one a panic left are dropped, so the next call starts from a fresh
-/// copy, as a call without a kept classifier does. The body itself is only read.
-///
-/// # Errors
-/// As [`read_body`]; those of the classifier's copy.
-pub(crate) fn classify_kept<T: Answer>(
-    call: &'static str,
-    body: &Body,
-    f: impl FnOnce(&mut Kernel, &mut crate::body::KeptClassifier) -> (T, bool),
-) -> Result<T> {
-    if body.is_poisoned() {
-        return Err(unfinished(call));
-    }
-    run_on(call, &[("brep", body)], |k| {
-        let mut b = body.lock();
-        let r = catch_unwind(AssertUnwindSafe(|| b.kept_classifier(k).map(|c| f(k, c))));
-        let out = match r {
-            Ok(Ok((answer, keep))) => {
-                if !keep {
-                    b.drop_classifier();
-                }
-                Ok(Ok(answer))
-            }
-            Ok(Err(e)) => Ok(Err(e)),
-            Err(p) => {
-                b.drop_classifier();
-                Err(p)
-            }
-        };
-        drop(b);
-        out.unwrap_or_else(|p| resume_unwind(p))
-    })
-}
-
 /// Reads a body within a running kernel call. Release the unchanged body before sending
 /// a panic on to the session, so a failed read does not poison the input.
 pub(crate) fn read_locked<T>(body: &Body, f: impl FnOnce(&crate::body::BodyGuard<'_>) -> T) -> T {
