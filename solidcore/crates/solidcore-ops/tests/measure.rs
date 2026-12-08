@@ -1567,7 +1567,8 @@ fn a_body_of_unknown_naming_is_refused_by_the_check() {
 /// - a cap of a radius-5 sphere (`|y|, |z| <= 1`): from `+x` its normals turn up to
 ///   `acos(sqrt(23) / 5)` at its corners, the end within 0.06 of it (whole, or split in two
 ///   at the sphere's seam, each half bounded over its own wider ball);
-/// - a whole tube and a whole sphere prove nothing; a bad index or direction is refused.
+/// - a whole tube and a whole sphere prove nothing across the axis; along it, a whole
+///   cylinder or frustum side proves its one angle; a bad index or direction is refused.
 #[test]
 fn a_face_normal_angle_interval_holds_every_normal_s_angle() {
     all_fixes();
@@ -1677,6 +1678,26 @@ fn a_face_normal_angle_interval_holds_every_normal_s_angle() {
                     .unwrap();
                 assert_eq!(got, None, "face {f}");
             }
+        }
+    }
+    // Along the axis a whole turn's normals all make one angle with it: a quarter turn on a
+    // cylinder; on a frustum of radius 10 at z = 0 to 5 at z = 10, atan(1 / 2) from square
+    // to the axis, up, so a quarter turn less that from up and a quarter turn more from down.
+    let tilt = 0.463_647_609_000_806_1;
+    for (whole, want) in [
+        (make_cylinder([0.0; 3], 5.0, 20.0).unwrap(), PI / 2.0),
+        (solidcore_ops::make_cone([0.0; 3], 10.0, 5.0, 10.0).unwrap(), PI / 2.0 - tilt),
+    ] {
+        let (_, order) = whole.to_record().unwrap();
+        let side = (0..order.faces.len())
+            .find(|&f| whole.face_plane_normal(&order, f).unwrap().is_none())
+            .unwrap();
+        for (d, want) in [([0.0, 0.0, 1.0], want), ([0.0, 0.0, -1.0], PI - want)] {
+            let [lo, hi] = whole
+                .face_normal_angle_interval(&order, side, d)
+                .unwrap()
+                .unwrap();
+            assert!(lo <= want && want <= hi && hi - lo < 1e-9, "{lo} {hi} {want}");
         }
     }
 }
