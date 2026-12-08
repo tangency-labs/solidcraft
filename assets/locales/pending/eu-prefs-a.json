@@ -6,7 +6,7 @@
     "prefs.appearance.desktop_only": "Mahaigainean soilik",
     "prefs.appearance.follow_help": "Berriro kargatzen du beste tresna batek fitxategia berridazten duenean.",
     "prefs.appearance.option_count": "{count} aukera",
-    "prefs.appearance.option_count_one": "aukera {count}",
+    "prefs.appearance.option_count_one": "{count} aukera",
     "prefs.applies_on_restart": "Berrabiaraztean aplikatzen da",
     "prefs.assemblies": "Muntaketak",
     "prefs.assistant": "Laguntzailea",
