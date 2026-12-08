@@ -171,6 +171,7 @@ const ANSWERING: &[&str] = &[
     "union_all_tagged",
     "boolean2d",
     "imprint",
+    "imprint_edges",
     "solid_count",
     "fillet",
     "chamfer",
@@ -334,6 +335,7 @@ fn every_entry_point_answers() {
     says("union_all_tagged", Brep::union_all_tagged(&[&a, &t]));
     says("boolean2d", a.boolean2d(&t, BooleanOp::Union));
     says("imprint", a.imprint(&t));
+    says("imprint_edges", a.imprint_edges(&t));
     says("solid_count", a.solid_count());
     says("fillet", a.fillet(&edge, 0.1, 1.0));
     says("chamfer", a.chamfer(&edge, 0.1, 1.0));
