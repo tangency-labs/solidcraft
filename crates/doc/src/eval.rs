@@ -3370,6 +3370,34 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved tapped holes predating the skipped-thread note must rebuild once.
         "hole-thread-note".hash(&mut h);
     }
+    if matches!(
+        f.kind,
+        FeatureKind::SheetBase { .. }
+            | FeatureKind::SheetBead { .. }
+            | FeatureKind::SheetContour { .. }
+            | FeatureKind::SheetConvert { .. }
+            | FeatureKind::SheetCornerJoin { .. }
+            | FeatureKind::SheetFlange { .. }
+            | FeatureKind::SheetFold { .. }
+            | FeatureKind::SheetHem { .. }
+            | FeatureKind::SheetJog { .. }
+            | FeatureKind::SheetPath { .. }
+            | FeatureKind::SheetPerforate { .. }
+            | FeatureKind::SheetRecognize { .. }
+            | FeatureKind::SheetSurfaceConvert { .. }
+            | FeatureKind::SheetTab { .. }
+            | FeatureKind::SheetUnfold { .. }
+            | FeatureKind::Mirror { .. }
+            | FeatureKind::SurfaceRevolve { .. }
+            | FeatureKind::Loft { .. }
+            | FeatureKind::SurfaceLoft { .. }
+    ) {
+        // These kinds work out their own angles (bends, flat patterns, mirrored copies, section
+        // and profile frames) outside the numbered kernel families. Saved results from before
+        // sin, cos and the other transcendental functions gave the same bits on every platform
+        // (#28481) can differ in their last bits, so they rebuild once.
+        "det-maths-28481".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::Loft { .. } | FeatureKind::SurfaceLoft { .. }) {
         // Saved lofts predating the pieces of one drawn curve lofted as one curve, and tangent
         // joints matched across the sections (#17014), rebuild once.

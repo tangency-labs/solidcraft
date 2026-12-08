@@ -98,7 +98,7 @@ impl Family {
 /// Each family's result number. Raise a family's number in the change that makes its operations
 /// give another result for the same input; never lower or reuse one.
 pub const RESULT_VERSIONS: &[(Family, u32)] =
-    &[(Family::Make, 1), (Family::Boolean, 2), (Family::Blend, 2), (Family::Offset, 2), (Family::Split, 1), (Family::Exchange, 1)];
+    &[(Family::Make, 2), (Family::Boolean, 3), (Family::Blend, 3), (Family::Offset, 3), (Family::Split, 2), (Family::Exchange, 1)];
 
 /// This build's number for `family`.
 #[must_use]
