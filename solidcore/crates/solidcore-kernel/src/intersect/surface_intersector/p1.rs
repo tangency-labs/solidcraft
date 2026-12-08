@@ -376,6 +376,13 @@ impl TsectPnt {
         self.corner = other.corner;
     }
 
+    /// Not upstream (#27201): true when the UV point on surface `srf` is classified on a
+    /// side of its domain (start, end or both, in u or in v).
+    #[must_use]
+    pub const fn is_on_domain_side(&self, srf: SrfIndex) -> bool {
+        is_boundary_type(self.u_param_type(srf)) || is_boundary_type(self.v_param_type(srf))
+    }
+
     /// True when either UV point is classified on a natural domain boundary or
     /// outside it (`IsBounded`).
     #[must_use]
