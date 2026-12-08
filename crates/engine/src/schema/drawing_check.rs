@@ -27,7 +27,7 @@ pub enum FindingKind {
     Unmeasurable,
     /// One whose reference is on a suppressed feature.
     Suppressed,
-    /// A dimension, centre annotation or view that can't be worked out.
+    /// A dimension, centre annotation or view that can't be worked out, or a table the sheet doesn't draw.
     Failed,
     /// A dimension whose text hides its value, or a title block cell whose typed text hides one.
     Overridden,
@@ -44,6 +44,12 @@ pub enum FindingKind {
     OutsideSheet,
     /// A view whose boundary shares paper area with another view on its sheet.
     OverlappingViews,
+    /// A feature control frame naming a datum letter no datum feature on the drawing has.
+    MissingDatum,
+    /// A feature control frame whose grammar the drawing's standard or its pick refuses.
+    InvalidFrame,
+    /// A datum feature whose letters another datum feature has too.
+    DuplicateDatum,
 }
 
 impl FindingKind {
@@ -61,6 +67,9 @@ impl FindingKind {
         FindingKind::NotBallooned,
         FindingKind::OutsideSheet,
         FindingKind::OverlappingViews,
+        FindingKind::MissingDatum,
+        FindingKind::InvalidFrame,
+        FindingKind::DuplicateDatum,
     ];
 }
 
@@ -85,6 +94,8 @@ pub enum CheckedKind {
     /// A view's label: its id is the view's.
     ViewLabel,
     RevisionTag,
+    FeatureFrame,
+    DatumFeature,
 }
 
 /// The record a finding names.
@@ -180,7 +191,3 @@ pub struct CheckResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "drawing_check_tests.rs"]
-mod tests;

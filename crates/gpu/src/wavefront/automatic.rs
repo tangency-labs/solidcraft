@@ -2,13 +2,7 @@
 use super::*;
 
 pub(super) fn tiled_executor(gpu: Arc<Device>) -> film::TiledExecutor {
-    film::TiledExecutor::new(Executor {
-        gpu,
-        caustic: None,
-        workload: Workload::TiledFinal,
-        brush: Vec::new(),
-        layout: None,
-    })
+    film::TiledExecutor::new(Executor { gpu, caustic: None, workload: Workload::TiledFinal, brush: Vec::new(), layout: None })
 }
 
 pub fn automatic_host() -> Result<ImageHost> {
@@ -68,15 +62,33 @@ impl ImageExecutor for Automatic {
         d.scratch = whole.scratch;
         Ok(d)
     }
-    fn supports_aging(&self) -> bool { true }
-    fn supports_supersampling(&self) -> bool { true }
-    fn supports_linear_exr(&self) -> bool { true }
-    fn supports_glass_models(&self) -> bool { true }
-    fn memory_limit_bytes(&self) -> u64 { film::TILED_WORK_LIMIT }
-    fn preview_max_pixels(&self) -> Option<u64> { Some(LIMITS.max_pixels) }
-    fn preview_samples(&self, o: JobOptions) -> Option<u32> { self.whole.preview_samples(o) }
-    fn sparse_preview_passes(&self, o: JobOptions) -> Option<[u32; 2]> { self.whole.sparse_preview_passes(o) }
-    fn preview_unavailable_reason(&self, o: JobOptions) -> Option<&'static str> { self.whole.preview_unavailable_reason(o) }
+    fn supports_aging(&self) -> bool {
+        true
+    }
+    fn supports_supersampling(&self) -> bool {
+        true
+    }
+    fn supports_linear_exr(&self) -> bool {
+        true
+    }
+    fn supports_glass_models(&self) -> bool {
+        true
+    }
+    fn memory_limit_bytes(&self) -> u64 {
+        film::TILED_WORK_LIMIT
+    }
+    fn preview_max_pixels(&self) -> Option<u64> {
+        Some(LIMITS.max_pixels)
+    }
+    fn preview_samples(&self, o: JobOptions) -> Option<u32> {
+        self.whole.preview_samples(o)
+    }
+    fn sparse_preview_passes(&self, o: JobOptions) -> Option<[u32; 2]> {
+        self.whole.sparse_preview_passes(o)
+    }
+    fn preview_unavailable_reason(&self, o: JobOptions) -> Option<&'static str> {
+        self.whole.preview_unavailable_reason(o)
+    }
     fn admit(&self, scene: &ProductScene, request: &ImageRequest, options: JobOptions) -> Result<Admission> {
         self.plan(scene, request, options).map(|(_, admission)| admission)
     }

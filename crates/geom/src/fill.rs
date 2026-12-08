@@ -13,7 +13,7 @@
 use crate::bspline::{Dir, HPoint, NurbsSurface, Side, SplineError, SplineResult, find_span, invalid, local_basis_array};
 use crate::fill_solve::Band;
 use crate::prelude::*;
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 
 /// Most loop points a fill takes.
 pub const MAX_LOOP_POINTS: usize = 8192;

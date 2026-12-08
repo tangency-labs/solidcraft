@@ -310,7 +310,7 @@ impl OffsetExecutive {
                 let (Some(sa), Some(sb)) = (sheet(a, pa.outward)?, sheet(b, pb.outward)?) else {
                     continue;
                 };
-                if cell.separates(&sa, &sb) {
+                if cell.separates(&sa, &sb, original.tolerance()) {
                     return Ok(true);
                 }
             }
@@ -415,7 +415,7 @@ impl OffsetExecutive {
                         separated = false;
                         break 'pairs;
                     };
-                    if !hull.separates(&sa, &sb) {
+                    if !hull.separates(&sa, &sb, original.tolerance()) {
                         separated = false;
                         break 'pairs;
                     }

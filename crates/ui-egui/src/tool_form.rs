@@ -1,0 +1,268 @@
+//! A tool describes the meaning and binding of each control. Presentation and focus belong here.
+//! A field borrows only its own draft value. Buttons report intent for the controller to process.
+mod accessory;
+mod catalog;
+pub(crate) mod draft_id;
+mod geometry_pick;
+pub(crate) mod groups;
+pub(crate) mod host;
+pub(crate) mod presets;
+mod weld;
+pub(crate) use accessory::register_choice_image;
+pub(crate) use accessory::register_model_preview;
+#[cfg(test)]
+pub(crate) use catalog::fitted;
+pub(crate) use catalog::register_image;
+pub(crate) mod motion_controls;
+mod numeric;
+mod palette;
+mod readouts;
+mod report;
+pub(crate) use report::filter_claimed_escape;
+pub(crate) mod shaft_figure;
+mod sketch_controls;
+pub(crate) use solidcraft_panel_layout::form::{Accessory, CatalogItem, Content, Control, Element, Field, Numeric, PaletteItem, Report, Swatch};
+
+use crate::ui_kit as kit;
+
+/// The host can scroll the entire validation message and its recovery actions into view.
+pub(crate) fn render_region<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Field<'a>>) -> egui::Rect {
+    ui.scope(|ui| render(ui, fields)).response.rect
+}
+
+/// The result records Enter from any editor. All elements must render even after Enter.
+pub(crate) fn render<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Field<'a>>) -> bool {
+    render_fields(ui, fields, None)
+}
+
+/// Keep the native keyboard and commit event at the presentation boundary.
+pub(crate) fn editing_value(ctx: &egui::Context, id: &str) -> bool {
+    if ctx.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Tab)) {
+        return false;
+    }
+    ctx.data(|d| d.get_temp::<(egui::Id, egui::Id)>(egui::Id::unique("tool_focused_expression")))
+        .is_some_and(|(key, editor)| key == egui::Id::unique(id) && ctx.memory(|m| m.has_focus(editor)))
+}
+
+fn render_fields<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Field<'a>>, parent: Option<&str>) -> bool {
+    let mut enter = false;
+    #[cfg(test)]
+    let fields = {
+        let fields: Vec<_> = fields.into_iter().collect();
+        if let Err(reason) = solidcraft_panel_layout::form::validate(&fields) {
+            panic!("invalid tool form: {reason}");
+        }
+        fields
+    };
+    for Field { id, mut element, help, target, enabled, .. } in fields {
+        // The kit already publishes each editor. Only look up its subrectangle when a
+        // caller requests an additional target, after the editor has actually been drawn.
+        let scoped = match parent {
+            Some(parent) => Some(format!("{parent}/{id}")),
+            None if matches!(element, Element::ReferenceCard { .. }) => Some(format!("dialog:reference:{id}")),
+            None => None,
+        };
+        let editor_alias = (target.is_some() || scoped.is_some()).then_some(()).and_then(|()| match &element {
+            Element::Expression { label, hint: "", positive: false, .. } => Some(target.and_then(|key| key.strip_prefix("dialog:")).unwrap_or(label)),
+            Element::Expression { label, .. } | Element::Text { label, .. } => Some(*label),
+            _ => None,
+        });
+        let expression = matches!(element, Element::Expression { .. });
+        let mut control_rect = None;
+        let host_id = ui.make_persistent_id(id);
+        // Keep editor identity when conditional siblings appear earlier in the form.
+        let row = ui.scope_builder(egui::UiBuilder::new().scope_id(host_id), |ui| {
+            if !enabled {
+                ui.disable();
+            }
+            if let (Element::Expression { label, value, hint: "", positive: false, .. }, Some(handle)) =
+                (&mut element, target.and_then(|key| key.strip_prefix("dialog:")))
+            {
+                kit::expr_row_as(ui, label, handle, value)
+            } else {
+                let draw = |ui: &mut egui::Ui| show(ui, id, host_id, element, help, &mut control_rect, scoped.as_deref());
+                if let Some(help) = help { kit::with_row_label_tooltip(ui, help, draw) } else { draw(ui) }
+            }
+        });
+        if expression && let Some(editor) = ui.memory(|m| m.focused()) {
+            // Follow actual widget ownership: overlapping layers and adjacent editors cannot claim each other's draft.
+            let belongs_to_field = ui.ctx().viewport(|viewport| {
+                let widgets = &viewport.this_pass.widgets;
+                let mut child = editor;
+                while let Some(widget) = widgets.get(child) {
+                    if widget.parent_id == row.response.id {
+                        return true;
+                    }
+                    if widget.parent_id == child {
+                        break;
+                    }
+                    child = widget.parent_id;
+                }
+                false
+            });
+            if belongs_to_field {
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("tool_focused_expression"), (egui::Id::unique(id), editor)));
+            }
+        }
+        enter |= row.inner;
+        if target.is_some() || scoped.is_some() {
+            let rect = control_rect.or_else(|| editor_alias.and_then(|key| crate::scenario::rect_of(&format!("dialog:widget:{key}"))));
+            for alias in target.into_iter().chain(scoped.as_deref()) {
+                visible_target(ui, alias, rect.unwrap_or(row.response.rect));
+            }
+        }
+        if let Some(help) = help {
+            use kit::BackingTooltipExt as _;
+            // The group explains its named control. Screen readers should read that explanation
+            // as a description rather than announcing a second control named after a paragraph.
+            if ui.ctx().has_accesskit_node(row.response.id) {
+                ui.ctx().accesskit_node_builder(row.response.id, |node| node.set_description(help));
+            }
+            row.response.backing_on_hover_help(help);
+        }
+    }
+    enter
+}
+
+/// A partially obscured editor accepts automation input only in its visible part.
+fn visible_target(ui: &egui::Ui, target: &str, rect: egui::Rect) {
+    crate::scenario::publish_rect(target, rect);
+    let shown = rect.intersect(ui.clip_rect());
+    if shown.is_positive() {
+        crate::scenario::publish_handle(target, shown.center());
+    }
+}
+
+fn show(
+    ui: &mut egui::Ui,
+    id: &str,
+    host_id: egui::Id,
+    element: Element<'_>,
+    help: Option<&str>,
+    control_rect: &mut Option<egui::Rect>,
+    scoped: Option<&str>,
+) -> bool {
+    match element {
+        Element::Expression { label, value, hint, positive, .. } => match (positive, hint.is_empty()) {
+            (false, true) => kit::expr_row(ui, label, value),
+            (true, true) => kit::expr_row_positive(ui, label, value),
+            (false, false) => kit::hint_row(ui, label, value, hint),
+            (true, false) => kit::hint_row_positive(ui, label, value, hint),
+        },
+
+        Element::Step { label, value, hint, step, advance } => kit::step_row(ui, label, value, hint, step, advance),
+        Element::Text { label, value, placeholder, changed } => {
+            let (entered, edited) = kit::text_row(ui, label, value, placeholder);
+            if let Some(changed) = changed {
+                *changed = edited;
+            }
+            entered
+        }
+        Element::Choice { label, selected, options, targets, picked } => {
+            if let Some(targets) = targets {
+                let response = kit::row(ui, label, |ui| {
+                    ui.scope(|ui| {
+                        kit::segmented(ui, selected, options, kit::Segments { targets, compact: true, proportional: true, ..Default::default() })
+                    })
+                });
+                *control_rect = Some(response.response.rect);
+                if let Some(picked) = picked {
+                    *picked = response.inner;
+                }
+            } else if let Some(picked) = picked {
+                *picked = kit::row(ui, label, |ui| kit::dropdown_picked(ui, id, selected, options));
+            } else {
+                *control_rect = Some(kit::row(ui, label, |ui| kit::dropdown_with_keyboard_close(ui, id, selected, options)).rect);
+            }
+            false
+        }
+        Element::Binary { label, value, options } => {
+            let translated = options.map(solidcraft_ui_text::tr_label);
+            let mut selected = usize::from(*value);
+            let rect = kit::row(ui, label, |ui| ui.scope(|ui| kit::segmented(ui, &mut selected, &translated, Default::default())).response.rect);
+            *control_rect = Some(rect);
+            *value = selected == 1;
+            false
+        }
+        Element::Toggle(label, value) => {
+            let response = kit::form_checkbox_with_help(ui, label, *value, help);
+            *control_rect = Some(response.rect);
+            let translated = solidcraft_ui_text::tr_label(label);
+            for name in std::iter::once(label).chain((translated != label).then_some(translated)) {
+                for role in ["", "row:", "control:", "checkbox:", "widget:"] {
+                    visible_target(ui, &format!("dialog:{role}{name}"), response.rect);
+                }
+            }
+            if response.clicked() {
+                *value = !*value;
+            }
+            false
+        }
+        Element::Action { row_label, label, enabled, clicked } => {
+            let button = |ui: &mut egui::Ui| kit::button(ui, label, crate::ui_kit::Button::Enabled(enabled));
+            let response = match row_label {
+                Some(name) => kit::row(ui, name, button),
+                None => button(ui),
+            };
+            visible_target(ui, &format!("dialog:action:{id}"), response.rect);
+            *clicked = response.clicked();
+            *control_rect = Some(response.rect);
+            false
+        }
+        Element::Hint(text) => {
+            kit::text(ui, text, kit::Text::Hint(id));
+            false
+        }
+        Element::Status(text, severity) => {
+            use solidcraft_panel_layout::form::ResultSeverity;
+            let tone = match severity {
+                ResultSeverity::Normal => kit::StatusTone::Dim,
+                ResultSeverity::Warning => kit::StatusTone::Warning,
+                ResultSeverity::Error => kit::StatusTone::Error,
+            };
+            *control_rect = Some(kit::status_line(ui, text, tone).rect);
+            false
+        }
+        Element::Value(label, text) => {
+            kit::value_row(ui, label, text);
+            false
+        }
+        Element::Section { label, expanded, reveal, children } => {
+            if reveal {
+                ui.ctx().data_mut(|data| data.insert_persisted(host_id, true));
+            }
+            kit::section_with_key(ui, host_id, label, expanded, |ui| render_fields(ui, children, scoped)).unwrap_or(false)
+        }
+        Element::ReferenceCard { label, icon, expanded, hovered, children, delete } => {
+            let delete_target = delete.as_ref().map(|action| action.target);
+            let enter = kit::card_section_with_trailing(
+                ui,
+                id,
+                label,
+                expanded,
+                (Some(icon), delete.map(|action| kit::CardDelete { tooltip: action.tooltip, target: action.target, clicked: action.clicked })),
+                |over| {
+                    if let Some(hovered) = hovered {
+                        *hovered = over;
+                    }
+                },
+                |ui| render_fields(ui, children, scoped),
+            );
+            if let Some((scoped, target)) = scoped.zip(delete_target)
+                && let Some(rect) = solidcraft_ui_registry::rect_of(target)
+            {
+                visible_target(ui, &format!("{scoped}/delete"), rect);
+            }
+            // The card's stable interaction target toggles its heading even when expanded.
+            *control_rect = solidcraft_ui_registry::rect_of(&format!("dialog:card_header:{label}"));
+            enter.unwrap_or(false)
+        }
+        Element::Accessory(control) => accessory::show(ui, id, control, control_rect),
+        Element::Numeric(control) => {
+            *control_rect = Some(numeric::show(ui, control).rect);
+            false
+        }
+        Element::Content(value) => report::show(ui, id, host_id, value, control_rect),
+        Element::Control(control) => sketch_controls::show(ui, control, scoped),
+    }
+}

@@ -16,16 +16,8 @@ struct Event {
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Outcome {
-    GlassInterface {
-        entering: bool,
-        t_mm: f64,
-        attenuation: [f64; 3],
-    },
-    OpaqueInterface {
-        t_mm: f64,
-        attenuation: [f64; 3],
-        incident_in_glass: bool,
-    },
+    GlassInterface { entering: bool, t_mm: f64, attenuation: [f64; 3] },
+    OpaqueInterface { t_mm: f64, attenuation: [f64; 3], incident_in_glass: bool },
     Miss,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -34,12 +26,7 @@ enum Refusal {
     AmbiguousSeam,
     InconsistentOccupancy,
 }
-fn first_surface(
-    inside: bool,
-    events: &[Event],
-    extinction: [f64; 3],
-    clearance_mm: f64,
-) -> Result<Outcome, Refusal> {
+fn first_surface(inside: bool, events: &[Event], extinction: [f64; 3], clearance_mm: f64) -> Result<Outcome, Refusal> {
     first_surface_impl(inside, events, extinction, clearance_mm, false)
 }
 
@@ -64,16 +51,9 @@ fn first_surface_impl(
         }
     }
     let Some(event) = events.first() else {
-        return if inside {
-            Err(Refusal::InconsistentOccupancy)
-        } else {
-            Ok(Outcome::Miss)
-        };
+        return if inside { Err(Refusal::InconsistentOccupancy) } else { Ok(Outcome::Miss) };
     };
-    if events
-        .get(1)
-        .is_some_and(|next| next.t_mm - event.t_mm <= clearance_mm)
-    {
+    if events.get(1).is_some_and(|next| next.t_mm - event.t_mm <= clearance_mm) {
         // A geometry solver must prove an opposed, positive-area shared
         // patch and that this ray hits its relative interior. Exact equal
         // analytic event distances alone are not a bond certificate.
@@ -81,12 +61,9 @@ fn first_surface_impl(
         let bonded_pair = event.t_mm == other.t_mm
             && matches!(
                 (event.member, event.entering, other.member, other.entering),
-                (Solid::Glass, false, Solid::Opaque, true)
-                    | (Solid::Opaque, true, Solid::Glass, false)
+                (Solid::Glass, false, Solid::Opaque, true) | (Solid::Opaque, true, Solid::Glass, false)
             );
-        let isolated = events
-            .get(2)
-            .is_none_or(|next| next.t_mm - event.t_mm > clearance_mm);
+        let isolated = events.get(2).is_none_or(|next| next.t_mm - event.t_mm > clearance_mm);
         if certified_bond_at_first_hit && inside && bonded_pair && isolated {
             return Ok(Outcome::OpaqueInterface {
                 t_mm: event.t_mm,
@@ -98,22 +75,10 @@ fn first_surface_impl(
         // certified contact rule. Sort order is never a substitute for one.
         return Err(Refusal::AmbiguousSeam);
     }
-    let attenuation = if inside {
-        extinction.map(|sigma| (-sigma * event.t_mm).exp())
-    } else {
-        [1.; 3]
-    };
+    let attenuation = if inside { extinction.map(|sigma| (-sigma * event.t_mm).exp()) } else { [1.; 3] };
     match event.member {
-        Solid::Glass if event.entering != inside => Ok(Outcome::GlassInterface {
-            entering: event.entering,
-            t_mm: event.t_mm,
-            attenuation,
-        }),
-        Solid::Opaque if event.entering => Ok(Outcome::OpaqueInterface {
-            t_mm: event.t_mm,
-            attenuation,
-            incident_in_glass: inside,
-        }),
+        Solid::Glass if event.entering != inside => Ok(Outcome::GlassInterface { entering: event.entering, t_mm: event.t_mm, attenuation }),
+        Solid::Opaque if event.entering => Ok(Outcome::OpaqueInterface { t_mm: event.t_mm, attenuation, incident_in_glass: inside }),
         _ => Err(Refusal::InconsistentOccupancy),
     }
 }
@@ -122,50 +87,19 @@ fn first_surface_impl(
 /// the glass. Exit below the opaque solid is deliberately not followed.
 pub(super) fn reference_control() -> [f64; 3] {
     let events = [
-        Event {
-            t_mm: 2.,
-            member: Solid::Opaque,
-            entering: true,
-        },
-        Event {
-            t_mm: 4.,
-            member: Solid::Glass,
-            entering: false,
-        },
-        Event {
-            t_mm: 5.,
-            member: Solid::Opaque,
-            entering: false,
-        },
+        Event { t_mm: 2., member: Solid::Opaque, entering: true },
+        Event { t_mm: 4., member: Solid::Glass, entering: false },
+        Event { t_mm: 5., member: Solid::Opaque, entering: false },
     ];
     match first_surface(true, &events, [0.25, 0.5, 1.], 0.001).unwrap() {
-        Outcome::OpaqueInterface {
-            t_mm: 2.,
-            attenuation,
-            incident_in_glass: true,
-        } => attenuation,
+        Outcome::OpaqueInterface { t_mm: 2., attenuation, incident_in_glass: true } => attenuation,
         _ => unreachable!(),
     }
 }
 pub(super) fn bonded_reference_control() -> [f64; 3] {
-    let events = [
-        Event {
-            t_mm: 2.,
-            member: Solid::Glass,
-            entering: false,
-        },
-        Event {
-            t_mm: 2.,
-            member: Solid::Opaque,
-            entering: true,
-        },
-    ];
+    let events = [Event { t_mm: 2., member: Solid::Glass, entering: false }, Event { t_mm: 2., member: Solid::Opaque, entering: true }];
     match first_surface_impl(true, &events, [0.25, 0.5, 1.], 0.001, true).unwrap() {
-        Outcome::OpaqueInterface {
-            t_mm: 2.,
-            attenuation,
-            incident_in_glass: true,
-        } => attenuation,
+        Outcome::OpaqueInterface { t_mm: 2., attenuation, incident_in_glass: true } => attenuation,
         _ => unreachable!(),
     }
 }
@@ -174,45 +108,17 @@ pub(super) fn bonded_reference_control() -> [f64; 3] {
 mod tests {
     use super::*;
     fn event(t_mm: f64, member: Solid, entering: bool) -> Event {
-        Event {
-            t_mm,
-            member,
-            entering,
-        }
+        Event { t_mm, member, entering }
     }
     #[test]
     fn intersecting_opaque_front_keeps_incident_medium_and_beer_distance() {
-        assert_eq!(
-            reference_control(),
-            [(-0.5_f64).exp(), (-1.0_f64).exp(), (-2.0_f64).exp()]
-        );
-        let e = [
-            event(1., Solid::Glass, true),
-            event(3., Solid::Opaque, true),
-            event(5., Solid::Glass, false),
-            event(6., Solid::Opaque, false),
-        ];
+        assert_eq!(reference_control(), [(-0.5_f64).exp(), (-1.0_f64).exp(), (-2.0_f64).exp()]);
+        let e = [event(1., Solid::Glass, true), event(3., Solid::Opaque, true), event(5., Solid::Glass, false), event(6., Solid::Opaque, false)];
+        assert_eq!(first_surface(false, &e, [1.; 3], 0.001), Ok(Outcome::GlassInterface { entering: true, t_mm: 1., attenuation: [1.; 3] }));
+        let e = [event(1., Solid::Opaque, true), event(3., Solid::Glass, true), event(5., Solid::Opaque, false), event(6., Solid::Glass, false)];
         assert_eq!(
             first_surface(false, &e, [1.; 3], 0.001),
-            Ok(Outcome::GlassInterface {
-                entering: true,
-                t_mm: 1.,
-                attenuation: [1.; 3]
-            })
-        );
-        let e = [
-            event(1., Solid::Opaque, true),
-            event(3., Solid::Glass, true),
-            event(5., Solid::Opaque, false),
-            event(6., Solid::Glass, false),
-        ];
-        assert_eq!(
-            first_surface(false, &e, [1.; 3], 0.001),
-            Ok(Outcome::OpaqueInterface {
-                t_mm: 1.,
-                attenuation: [1.; 3],
-                incident_in_glass: false
-            })
+            Ok(Outcome::OpaqueInterface { t_mm: 1., attenuation: [1.; 3], incident_in_glass: false })
         );
     }
     #[test]
@@ -221,59 +127,23 @@ mod tests {
         let a = event(2., Solid::Glass, false);
         let b = event(2., Solid::Opaque, true);
         let ok = first_surface_impl(true, &[a, b], [1.; 3], 0.001, true).unwrap();
-        assert_eq!(
-            first_surface_impl(true, &[b, a], [1.; 3], 0.001, true),
-            Ok(ok)
-        );
-        assert_eq!(
-            first_surface_impl(false, &[a, b], [1.; 3], 0.001, true),
-            Err(Refusal::AmbiguousSeam)
-        );
-        assert_eq!(
-            first_surface_impl(
-                true,
-                &[a, b, event(2.00001, Solid::Glass, true)],
-                [1.; 3],
-                0.001,
-                true
-            ),
-            Err(Refusal::AmbiguousSeam)
-        );
-        assert_eq!(
-            first_surface_impl(
-                true,
-                &[a, event(2.00001, Solid::Opaque, true)],
-                [1.; 3],
-                0.001,
-                true
-            ),
-            Err(Refusal::AmbiguousSeam)
-        );
+        assert_eq!(first_surface_impl(true, &[b, a], [1.; 3], 0.001, true), Ok(ok));
+        assert_eq!(first_surface_impl(false, &[a, b], [1.; 3], 0.001, true), Err(Refusal::AmbiguousSeam));
+        assert_eq!(first_surface_impl(true, &[a, b, event(2.00001, Solid::Glass, true)], [1.; 3], 0.001, true), Err(Refusal::AmbiguousSeam));
+        assert_eq!(first_surface_impl(true, &[a, event(2.00001, Solid::Opaque, true)], [1.; 3], 0.001, true), Err(Refusal::AmbiguousSeam));
     }
     #[test]
     fn refuses_ambiguous_priorities_and_missing_exit() {
         for t in [1., 1.0001] {
             let a = event(1., Solid::Glass, true);
             let b = event(t, Solid::Opaque, true);
-            assert_eq!(
-                first_surface(false, &[a, b], [1.; 3], 0.001),
-                Err(Refusal::AmbiguousSeam)
-            );
+            assert_eq!(first_surface(false, &[a, b], [1.; 3], 0.001), Err(Refusal::AmbiguousSeam));
             if t == 1. {
-                assert_eq!(
-                    first_surface(false, &[b, a], [1.; 3], 0.001),
-                    Err(Refusal::AmbiguousSeam)
-                );
+                assert_eq!(first_surface(false, &[b, a], [1.; 3], 0.001), Err(Refusal::AmbiguousSeam));
             }
         }
-        assert_eq!(
-            first_surface(true, &[], [1.; 3], 0.001),
-            Err(Refusal::InconsistentOccupancy)
-        );
+        assert_eq!(first_surface(true, &[], [1.; 3], 0.001), Err(Refusal::InconsistentOccupancy));
         assert_eq!(first_surface(false, &[], [1.; 3], 0.001), Ok(Outcome::Miss));
-        assert_eq!(
-            first_surface(false, &[event(2., Solid::Glass, false)], [1.; 3], 0.001),
-            Err(Refusal::InconsistentOccupancy)
-        );
+        assert_eq!(first_surface(false, &[event(2., Solid::Glass, false)], [1.; 3], 0.001), Err(Refusal::InconsistentOccupancy));
     }
 }

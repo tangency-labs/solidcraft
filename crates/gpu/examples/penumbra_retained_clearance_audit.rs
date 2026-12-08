@@ -13,7 +13,7 @@ mod core {
 }
 
 use optical_components::Triangle as Retained;
-use retained_separation::{MAX_QUERY_STEPS, certify_pair, clearance_if_close};
+use retained_separation::{SeparationBudget, certify_pair, clearance_if_close};
 use solidcraft_kernel_api::Vec3;
 use solidcraft_render::job::{CancelToken, ErrorCode, JobError};
 use std::{
@@ -80,10 +80,7 @@ fn load(p: &Path) -> Result<(Vec<Retained>, Bounds), Box<dyn Error>> {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args_os().skip(1);
-    let p = PathBuf::from(
-        args.next()
-            .ok_or("usage: penumbra_retained_clearance_audit PRIVATE_DIRECTORY")?,
-    );
+    let p = PathBuf::from(args.next().ok_or("usage: penumbra_retained_clearance_audit PRIVATE_DIRECTORY")?);
     if args.next().is_some() {
         return Err("expected one private directory".into());
     }
@@ -99,9 +96,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             || !matches!(kind, "glass" | "opaque")
             || name.len() > 32
             || !name.ends_with(".world32")
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.'))
+            || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.'))
             || bodies.iter().any(|b| b.id == name)
         {
             return Err("invalid private capture manifest".into());
@@ -111,12 +106,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         if tri_count > 2_000_000 {
             return Err("private capture triangle limit".into());
         }
-        bodies.push(Body {
-            id: name.into(),
-            glass: kind == "glass",
-            triangles,
-            bounds,
-        });
+        bodies.push(Body { id: name.into(), glass: kind == "glass", triangles, bounds });
     }
     let cancel = CancelToken::default();
     let mut certified = vec![false; bodies.len()];
@@ -126,26 +116,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         if n_glass > 64 {
             return Err("private capture optical body limit".into());
         }
-        let v: Vec<_> = b
-            .triangles
-            .iter()
-            .map(|t| t.map(|p| Vec3::new(p[0], p[1], p[2])))
-            .collect();
+        let v: Vec<_> = b.triangles.iter().map(|t| t.map(|p| Vec3::new(p[0], p[1], p[2]))).collect();
         let status = closed_mesh::certify_placed_optical_shell(&v, &cancel);
         certified[i] = status.is_ok();
-        println!(
-            "shell\t{}\t{}\t{}\t{}",
-            b.id,
-            b.triangles.len(),
-            certified[i],
-            status.err().map(|e| e.message).unwrap_or_default()
-        );
+        println!("shell\t{}\t{}\t{}\t{}", b.id, b.triangles.len(), certified[i], status.err().map(|e| e.message).unwrap_or_default());
     }
     if n_glass == 0 {
         return Err("no optical bodies in the capture".into());
     }
     let mut n_candidates = 0;
-    let mut total_query_steps = 0;
+    let mut budget = SeparationBudget::default();
+    let (query_limit, membership_limit) = budget.remaining();
     for (i, a) in bodies.iter().enumerate().filter(|(_, body)| body.glass) {
         for (j, b) in bodies.iter().enumerate() {
             if i == j || (b.glass && j < i) {
@@ -158,40 +139,36 @@ fn main() -> Result<(), Box<dyn Error>> {
             if n_candidates > 4096 {
                 return Err("private capture pair limit".into());
             }
-            let mut steps = MAX_QUERY_STEPS;
+            let (before_queries, before_membership) = budget.remaining();
             let verdict = if certified[i] && (!b.glass || certified[j]) {
-                match certify_pair(
-                    &a.triangles,
-                    &b.triangles,
-                    b.glass,
-                    clearance,
-                    &mut steps,
-                    &cancel,
-                ) {
+                match certify_pair(&a.triangles, &b.triangles, b.glass, clearance, &mut budget, &cancel) {
                     Ok(()) => "certified".into(),
                     Err(e) => e.message,
                 }
             } else {
                 "uncertified closed shell".into()
             };
-            total_query_steps += MAX_QUERY_STEPS - steps;
+            let (queries_left, membership_left) = budget.remaining();
             println!(
-                "pair\t{}\t{}\t{:0.9}\t{}\t{}",
+                "pair\t{}\t{}\t{:0.9}\t{}\t{}\t{}",
                 a.id,
                 b.id,
                 clearance,
-                MAX_QUERY_STEPS - steps,
-                verdict
+                before_queries - queries_left,
+                verdict,
+                before_membership - membership_left
             );
         }
     }
+    let (queries_left, membership_left) = budget.remaining();
     println!(
-        "summary\t{}\t{}\t{}\t{}\t{}",
+        "summary\t{}\t{}\t{}\t{}\t{}\t{}",
         bodies.len(),
         tri_count,
         n_glass,
         n_candidates,
-        total_query_steps
+        query_limit - queries_left,
+        membership_limit - membership_left
     );
     Ok(())
 }

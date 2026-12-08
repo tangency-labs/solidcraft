@@ -46,7 +46,7 @@ pub(super) fn remembered_view(ctx: &egui::Context) -> View {
 }
 
 pub(super) fn named(r: &Row) -> bool {
-    r.source == "user" || !auto_name(&r.name)
+    r.unnamed.is_none() && (r.source == "user" || !auto_name(&r.name))
 }
 
 fn auto_name(name: &str) -> bool {
@@ -272,7 +272,9 @@ fn header(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[Ro
                 };
                 let key = if ext.is_empty() { "params:import".to_owned() } else { format!("params:export_{ext}") };
                 crate::scenario::publish_target(&key, response.rect);
-                if response.backing_on_hover_text(label).clicked() {
+                // The icon-only button brings its own tooltip: a second one would stack (#26709).
+                let response = if icons_only { response } else { response.backing_on_hover_text(label) };
+                if response.clicked() {
                     if ext.is_empty() {
                         app.pick_open_command("parameters.import", json!({}), IMPORT_TYPES);
                     } else {
@@ -287,7 +289,7 @@ fn header(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[Ro
 }
 
 /// Switching tables blurs the previous grid. Commit live fields first; held fields stay held.
-fn finish_view_edit(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, all: &[Row]) -> bool {
+pub(super) fn finish_view_edit(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, all: &[Row]) -> bool {
     let Some((_, name, col, _)) = d.typing.clone() else { return true };
     let Some(row) = all.iter().find(|r| r.name == name) else { return true };
     if col == EXPRESSION && row.read_only {
@@ -301,6 +303,13 @@ fn finish_view_edit(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialo
     }
     .cloned();
     let Some(text) = draft else { return true };
+    if col == EXPRESSION && !super::is_text_param(row) && text.trim().is_empty() {
+        // An emptied non-text expression means "not typed": keep the current expression (#28157).
+        d.editing.remove(&name);
+        d.error = None;
+        d.typing = None;
+        return true;
+    }
     let unchanged = text == if col == COMMENT { &row.comment } else { &row.expression }.as_str();
     if unchanged || (col == EXPRESSION && !app.preferences.parameters_apply_live) {
         d.typing = None;
@@ -434,6 +443,7 @@ pub(super) fn renamed(app: &SolveApp, d: &mut ParamsDialog, old: &str, new: &str
     d.redesign.selected.insert(new.to_owned());
     d.redesign.naming = None;
     d.redesign.view = View::Named;
+    let old = if is_unnamed_key(old) { tr!("parameters.redesign.unnamed_driven") } else { old };
     d.redesign.toast = Some((app.session.revision, tr!("parameters.redesign.promoted", old = old, name = new)));
 }
 
@@ -809,7 +819,8 @@ fn name_prefix(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, sele
             d.error = Some(tr!("parameters.redesign.invalid_name").to_owned());
             return;
         }
-        let targets: Vec<_> = selected.iter().map(|r| (r.name.clone(), format!("{}{}", d.redesign.prefix, r.name))).collect();
+        let targets: Vec<_> =
+            selected.iter().filter(|r| r.unnamed.is_none()).map(|r| (r.name.clone(), format!("{}{}", d.redesign.prefix, r.name))).collect();
         let validation = targets.iter().try_for_each(|(old, new)| validate_name(app, old, new, false));
         d.error = validation.err();
         if d.error.is_none() {
@@ -889,8 +900,8 @@ fn compact(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[R
             ui_kit::text(ui, &r.comment, ui_kit::Text::Hint("key_comment"));
             if r.read_only {
                 let shown = show_value(r);
-                let response = ui_kit::text(ui, &shown, ui_kit::Text::Value(&format!("key_value:{}", r.name), r.error.is_some()))
-                    .backing_on_hover_text(&r.expression);
+                let tip = if r.expression.is_empty() || r.expression == shown { shown.clone() } else { format!("{shown}\n{}", r.expression) };
+                let response = ui_kit::value_cell_with_tooltip(ui, &shown, &format!("key_value:{}", r.name), r.error.is_some(), &tip);
                 crate::scenario::publish_target(&format!("params:key:{}", r.name), response.rect);
                 return;
             }
