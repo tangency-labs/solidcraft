@@ -262,8 +262,9 @@ mod tests {
         // The driver on macOS has its own settings; there is nothing to calibrate.
         assert!(!should_offer(Some("3dxware"), false, &none, true));
         // Nor has a device app's 3D mouse: its app sends calibrated motion.
-        assert!(!should_offer(Some(&crate::space_mouse::bridge_device("Rotatrix")), false, &none, true));
-        assert!(!should_offer(Some(&crate::space_mouse::openaxis_device("Rotatrix")), false, &none, true));
+        for device in [crate::space_mouse::bridge_device("Rotatrix"), crate::space_mouse::openaxis_device("Rotatrix")] {
+            assert!(!should_offer(Some(&device), false, &none, true), "{device}");
+        }
     }
 
     #[test]

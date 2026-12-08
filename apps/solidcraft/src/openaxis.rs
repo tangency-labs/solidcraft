@@ -449,13 +449,31 @@ impl Pack {
             0xc0 => Self::Nil,
             0xc2 => Self::Bool(false),
             0xc3 => Self::Bool(true),
-            0xc4 => skip(at, len(at, 1)?)?,
-            0xc5 => skip(at, len(at, 2)?)?,
-            0xc6 => skip(at, len(at, 4)?)?,
+            0xc4 => {
+                let n = len(at, 1)?;
+                skip(at, n)?
+            }
+            0xc5 => {
+                let n = len(at, 2)?;
+                skip(at, n)?
+            }
+            0xc6 => {
+                let n = len(at, 4)?;
+                skip(at, n)?
+            }
             // Extensions: a length, a type byte and the data.
-            0xc7 => skip(at, len(at, 1)?.saturating_add(1))?,
-            0xc8 => skip(at, len(at, 2)?.saturating_add(1))?,
-            0xc9 => skip(at, len(at, 4)?.saturating_add(1))?,
+            0xc7 => {
+                let n = len(at, 1)?.saturating_add(1);
+                skip(at, n)?
+            }
+            0xc8 => {
+                let n = len(at, 2)?.saturating_add(1);
+                skip(at, n)?
+            }
+            0xc9 => {
+                let n = len(at, 4)?.saturating_add(1);
+                skip(at, n)?
+            }
             0xca => Self::Float(f64::from(f32::from_bits(u32::try_from(uint(at, 4)?).map_err(|_| ())?))),
             0xcb => Self::Float(f64::from_bits(uint(at, 8)?)),
             0xcc => Self::Uint(uint(at, 1)?),
@@ -471,13 +489,34 @@ impl Pack {
             0xd6 => skip(at, 5)?,
             0xd7 => skip(at, 9)?,
             0xd8 => skip(at, 17)?,
-            0xd9 => text(at, len(at, 1)?)?,
-            0xda => text(at, len(at, 2)?)?,
-            0xdb => text(at, len(at, 4)?)?,
-            0xdc => array(at, len(at, 2)?)?,
-            0xdd => array(at, len(at, 4)?)?,
-            0xde => pairs(at, len(at, 2)?)?,
-            0xdf => pairs(at, len(at, 4)?)?,
+            0xd9 => {
+                let n = len(at, 1)?;
+                text(at, n)?
+            }
+            0xda => {
+                let n = len(at, 2)?;
+                text(at, n)?
+            }
+            0xdb => {
+                let n = len(at, 4)?;
+                text(at, n)?
+            }
+            0xdc => {
+                let n = len(at, 2)?;
+                array(at, n)?
+            }
+            0xdd => {
+                let n = len(at, 4)?;
+                array(at, n)?
+            }
+            0xde => {
+                let n = len(at, 2)?;
+                pairs(at, n)?
+            }
+            0xdf => {
+                let n = len(at, 4)?;
+                pairs(at, n)?
+            }
             0xe0..=0xff => Self::Int(i64::from(tag as i8)),
             // 0xc1 is never used.
             _ => return Err(()),
