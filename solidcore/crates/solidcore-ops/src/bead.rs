@@ -616,6 +616,15 @@ pub struct MeetRead {
     pub each: Vec<JointRead>,
 }
 
+/// How many stretches the joints `each` make, joints whose ends meet within `reach` one stretch
+/// (a ring of arcs, or an edge split by a vertex, is one), and their length in all: a joint in
+/// more than one stretch stops at a gap and restarts past it (#24180 W19).
+pub fn stretches(each: &[JointRead], reach: f64) -> (usize, f64) {
+    let ends: Vec<[[f64; 3]; 2]> = each.iter().map(|j| j.ends).collect();
+    let lengths: Vec<f64> = each.iter().map(|j| j.length).collect();
+    solidcore::blend::weld_bead::stretches(&ends, &lengths, reach)
+}
+
 /// One joint of a [`Meet`] as [`meet_read`] reads it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct JointRead {

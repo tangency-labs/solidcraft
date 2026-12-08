@@ -39,7 +39,7 @@
 use cad_geom::det::DetMath;
 use solidcraft_kernel::api::Vec3;
 pub use solidcraft_kernel::bead::End;
-use solidcraft_kernel::bead::{self, Meet, Placed, Run, Size};
+use solidcraft_kernel::bead::{self, JointRead, Meet, Placed, Run, Size};
 use solidcraft_kernel::{Body, KernelError, affine, profiles};
 
 use crate::weld_tolerance::{FILLET_CORNER_DEGREES, FILLET_T_DEGREES, Family, Level};
@@ -288,7 +288,7 @@ pub fn fillet_weld(weld: &FilletWeld) -> Result<Fillet> {
     let mut joints = Vec::new();
     let mut notices = Vec::new();
     // each face pick's pieces of joint: their ends and lengths
-    let mut pieces: Vec<(usize, Vec<Piece>)> = Vec::new();
+    let mut pieces: Vec<(usize, Vec<JointRead>)> = Vec::new();
     for (i, pick) in weld.picks.iter().enumerate() {
         let joint = i + 1;
         match *pick {
@@ -308,7 +308,7 @@ pub fn fillet_weld(weld: &FilletWeld) -> Result<Fillet> {
                 if f == g {
                     return Err(FilletRefusal::FacesApart { joint });
                 }
-                let shared = joint_edges(weld.part, f, g, q, reach)?;
+                let shared = joint_edges(weld.part, f, g)?;
                 if shared.is_empty() {
                     return Err(FilletRefusal::FacesApart { joint });
                 }
@@ -438,63 +438,27 @@ fn corner(part: &Body, edge: usize, other_side: bool, joint: usize, notices: &mu
     })
 }
 
-/// A piece of a joint: its ends and its length.
-#[derive(Debug, Clone, Copy)]
-struct Piece {
-    ends: [Vec3; 2],
-    length: f64,
-}
-
-/// The pieces of joint along record edges `edges` of `part`.
-fn edge_pieces(part: &Body, edges: &[usize]) -> Result<Vec<Piece>> {
+/// The joint's pieces along record edges `edges` of `part`: each edge's ends and its length.
+fn edge_pieces(part: &Body, edges: &[usize]) -> Result<Vec<JointRead>> {
     edges
         .iter()
         .map(|&edge| {
             let ends = edge_ends(part, edge).ok_or(FilletRefusal::Invalid("the joint's edge has no ends"))?;
-            Ok(Piece { ends, length: edge_length(part, edge)? })
+            Ok(JointRead { ends: ends.map(<[f64; 3]>::from), length: edge_length(part, edge)? })
         })
         .collect()
 }
 
-/// How many stretches `pieces` make, pieces whose ends meet within `reach` one stretch, and their
-/// length in all.
-fn stretches(pieces: &[Piece], reach: f64) -> (usize, f64) {
-    // each piece's stretch: the lowest piece it is joined to, end to end
-    let mut stretch: Vec<usize> = (0..pieces.len()).collect();
-    fn root(stretch: &mut [usize], mut i: usize) -> usize {
-        while let Some(&up) = stretch.get(i) {
-            if up == i {
-                break;
-            }
-            i = up;
-        }
-        i
-    }
-    for (i, a) in pieces.iter().enumerate() {
-        for (j, b) in pieces.iter().enumerate().skip(i + 1) {
-            let meet =
-                a.ends.iter().any(|p| b.ends.iter().any(|q| ((p.x - q.x).powi(2) + (p.y - q.y).powi(2) + (p.z - q.z).powi(2)).sqrt() <= reach));
-            if meet {
-                let (ri, rj) = (root(&mut stretch, i), root(&mut stretch, j));
-                if let Some(s) = stretch.get_mut(ri.max(rj)) {
-                    *s = ri.min(rj);
-                }
-            }
-        }
-    }
-    let count = (0..pieces.len()).filter(|&i| root(&mut stretch, i) == i).count();
-    (count, pieces.iter().map(|p| p.length).sum())
-}
-
 /// [`FilletNotice::StopsAtGap`] for each joint of `pieces` (a face pick's joint and its pieces) in
-/// more than one stretch, when `weld` is whole (no spans, no intermittent lengths).
-fn gap_notices(weld: &FilletWeld, pieces: &[(usize, Vec<Piece>)], notices: &mut Vec<FilletNotice>) -> Result<()> {
+/// more than one stretch ([`bead::stretches`]), when `weld` is whole (no spans, no intermittent
+/// lengths).
+fn gap_notices(weld: &FilletWeld, pieces: &[(usize, Vec<JointRead>)], notices: &mut Vec<FilletNotice>) -> Result<()> {
     if !weld.spans.is_empty() || weld.row.is_some() {
         return Ok(());
     }
     let reach = profiles::zone_tolerance()?;
     for (joint, pieces) in pieces {
-        let (count, length) = stretches(pieces, reach);
+        let (count, length) = bead::stretches(pieces, reach);
         if count > 1 {
             notices.push(FilletNotice::StopsAtGap { joint: *joint, stretches: count, length });
         }
@@ -502,37 +466,24 @@ fn gap_notices(weld: &FilletWeld, pieces: &[(usize, Vec<Piece>)], notices: &mut 
     Ok(())
 }
 
-/// The joint between faces `f` and `g` of one body `part` (`at` a point of `g`): the edges `f`
-/// shares with `g`, and with each other flat face beside `f` that lies on `g`'s plane, facing the
-/// same way (#24180 W19): a notch or slot that splits `g` in two leaves the joint's stretch past it
-/// on another face, as two parts' joint runs on past it. Each edge with its face on `g`'s side. A
-/// curved `g` is taken alone.
-fn joint_edges(part: &Body, f: usize, g: usize, at: [f64; 3], reach: f64) -> Result<Vec<(usize, usize)>> {
+/// The joint between faces `f` and `g` of one body `part`: the edges `f` shares with `g`, and with
+/// each other face beside `f` flush with `g` (one plane, facing the same way:
+/// [`Body::faces_flush_with`], #24180 W19). A notch or slot that splits `g` in two leaves the
+/// joint's stretch past it on another face, as two parts' joint runs on past it. Each edge with
+/// its face on `g`'s side.
+fn joint_edges(part: &Body, f: usize, g: usize) -> Result<Vec<(usize, usize)>> {
     let mut found: Vec<(usize, usize)> = shared_edges(part, f, g).into_iter().map(|e| (e, g)).collect();
-    let Some(n) = part.face_plane_normal(g)? else {
-        return Ok(found);
-    };
-    let beside: std::collections::BTreeSet<usize> = part
+    let beside: Vec<usize> = part
         .edge_faces_and_points()
         .iter()
         .filter(|(faces, _)| faces.contains(&(f as u32)))
         .flat_map(|(faces, _)| faces.iter().map(|&h| h as usize))
         .filter(|&h| h != f && h != g)
+        .collect::<std::collections::BTreeSet<usize>>()
+        .into_iter()
         .collect();
-    let on_plane = |p: Vec3| ((p.x - at[0]) * n.value[0] + (p.y - at[1]) * n.value[1] + (p.z - at[2]) * n.value[2]).abs() <= reach;
-    for h in beside {
-        let Some(m) = part.face_plane_normal(h)? else {
-            continue;
-        };
-        let along = n.value[0] * m.value[0] + n.value[1] * m.value[1] + n.value[2] * m.value[2];
-        if along < 1.0 - (n.bound + m.bound + 1e-9) {
-            continue;
-        }
-        for e in shared_edges(part, f, h) {
-            if edge_ends(part, e).is_some_and(|ends| ends.into_iter().all(on_plane)) {
-                found.push((e, h));
-            }
-        }
+    for h in part.faces_flush_with(g, &beside)? {
+        found.extend(shared_edges(part, f, h).into_iter().map(|e| (e, h)));
     }
     Ok(found)
 }
@@ -783,7 +734,7 @@ fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
     // the last meet's first joint as the kernel reads it (its count of joints, its length and
     // its ends), which a row's spans are laid along
     let mut meet_joint = None;
-    let mut pieces: Vec<(usize, Vec<Piece>)> = Vec::new();
+    let mut pieces: Vec<(usize, Vec<JointRead>)> = Vec::new();
     for (i, pick) in weld.picks.iter().enumerate() {
         let joint = i + 1;
         match *pick {
@@ -820,7 +771,7 @@ fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
                     if f == g {
                         return Err(FilletRefusal::FacesApart { joint });
                     }
-                    let shared = joint_edges(parts[a], f, g, q, reach)?;
+                    let shared = joint_edges(parts[a], f, g)?;
                     if shared.is_empty() {
                         return Err(FilletRefusal::FacesApart { joint });
                     }
@@ -843,7 +794,7 @@ fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
                         cut_ends.push((ends, FilletNotice::StopsAtPartEnd { joint, length: cut.length, edge_length: cut.edge_length }));
                     }
                 }
-                pieces.push((joint, read.each.iter().map(|j| Piece { ends: j.ends.map(Vec3::from), length: j.length }).collect()));
+                pieces.push((joint, read.each.clone()));
                 meet_joint = Some((read.joints, read.length, read.ends.map(Vec3::from)));
                 placed.push((Placed::Meet(meet), joint, Some((read.angle, Vec3::from(read.middle)))));
             }
