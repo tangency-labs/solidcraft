@@ -899,6 +899,61 @@ fn step_export_with_pmi_writes_plane_dimensions_on_their_faces_and_edges() {
     assert_eq!((text.matches("PLUS_MINUS_TOLERANCE(").count(), text.matches("TOLERANCE_VALUE(").count()), (1, 0), "{text}");
 }
 
+/// A Ø with a count (`2×`) is written on a pattern of the body's like holes, which the kernel finds;
+/// a count that does not match them is listed, not written.
+#[test]
+fn step_export_with_pmi_writes_a_counted_diameter_on_a_pattern_of_like_holes() {
+    let mut s = model_fixture();
+    for x in [15, 65] {
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"radius": 4, "height": 42, "base": [x, -1, 15], "axis": "Y", "operation": "cut", "targets": ["Box"], "name": format!("Hole{x}")}),
+        );
+    }
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": [{"edge": [19, 0, 15], "body": "Box"}], "type": "diameter", "text_at": [15, 30]}));
+    let id = s.doc.annotations.planes[0].sketch.constraints.iter().find(|c| c.kind.is_dimension()).unwrap().id.clone();
+    let export = |s: &mut Session| {
+        let dir = std::env::temp_dir().join(format!("solidcraft-pmi-count-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Box.step");
+        let reply = run(s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        (reply, text)
+    };
+    run(&mut s, "sketch.dimension_tolerance", json!({"sketch": plane, "dimension": id, "count": 2}));
+    let (reply, text) = export(&mut s);
+    assert_eq!(reply["pmi"]["dimensions"].as_u64(), Some(1), "{reply}");
+    let ex = solidcraft_kernel::api::record::step::p21::parse(&text).unwrap();
+    let named = |kind: &str| ex.entities.iter().filter(|(_, e)| e.name() == kind).map(|(id, e)| (*id, e)).collect::<Vec<_>>();
+    let groups = named("COMPOSITE_GROUP_SHAPE_ASPECT");
+    let [(group, g)] = groups.as_slice() else { panic!("one pattern\n{text}") };
+    assert_eq!(g.params()[1].as_str(), Some("pattern of features"));
+    let sizes = named("DIMENSIONAL_SIZE");
+    assert_eq!(sizes.iter().map(|(_, d)| d.params()[0].as_ref_id()).collect::<Vec<_>>(), [Some(*group)], "{text}");
+    // Two members, each the faces of one Ø8 hole: cylinders of radius 4.
+    let members: Vec<u64> =
+        named("SHAPE_ASPECT_RELATIONSHIP").iter().filter(|(_, r)| r.params()[2].as_ref_id() == Some(*group)).map(|(_, r)| r.params()[3].as_ref_id().unwrap()).collect();
+    assert_eq!(members.len(), 2, "{text}");
+    for m in members {
+        let faces: Vec<u64> =
+            named("GEOMETRIC_ITEM_SPECIFIC_USAGE").iter().filter(|(_, u)| u.params()[2].as_ref_id() == Some(m)).map(|(_, u)| u.params()[4].as_ref_id().unwrap()).collect();
+        assert!(!faces.is_empty(), "{text}");
+        for f in faces {
+            let surface = ex.get(ex.get(f).unwrap().params()[2].as_ref_id().unwrap()).unwrap();
+            assert_eq!(surface.name(), "CYLINDRICAL_SURFACE", "{text}");
+            assert!(surface.params()[2].as_f64().is_some_and(|r| (r - 4.0).abs() < 1e-9), "{text}");
+        }
+    }
+    // Three would be one too many: listed with the number found.
+    run(&mut s, "sketch.dimension_tolerance", json!({"sketch": plane, "dimension": id, "count": 3}));
+    let (reply, _) = export(&mut s);
+    assert_eq!(reply["pmi"]["dimensions"].as_u64(), Some(0), "{reply}");
+    assert!(reply["pmi"]["not_written"][0].as_str().unwrap().contains("has 2 like features"), "{reply}");
+}
+
 #[test]
 fn sketch_project_names_an_annotation_plane_and_a_spacing_is_measured_between_centres() {
     // RFC 0025: `sketch.project {sketch: <plane>}` brings model edges onto a plane that is never

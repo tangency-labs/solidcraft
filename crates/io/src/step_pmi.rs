@@ -153,6 +153,23 @@ fn size_faces(bodies: &[&ModelBody], plane: &AnnotationPlane, constraint: &str) 
     Ok(faces)
 }
 
+/// The like features of the feature whose faces a `n×` Ø or R measures, each by its faces: the
+/// kernel finds them (`solidcraft_kernel::like_features`, whole round holes or bosses of one
+/// radius and length); the count names how many there are.
+fn like_features(bodies: &[&ModelBody], faces: &[PmiFace], n: u32) -> Result<Vec<Vec<PmiItem>>, String> {
+    let Some(first) = faces.first() else { return Err("its feature has no faces".into()) };
+    let b = bodies.get(first.body).ok_or_else(|| "its body is not in the export".to_owned())?;
+    let groups = solidcraft_kernel::like_features(&b.body).map_err(|e| format!("its like features are not found: {e}"))?;
+    let group = groups
+        .iter()
+        .find(|g| g.iter().any(|f| faces.iter().all(|x| x.body == first.body && f.faces.contains(&x.face))))
+        .ok_or_else(|| format!("the feature it measures on `{}` is not a whole round hole or boss, so its {n}× is not checked", b.name))?;
+    if group.len() != n as usize {
+        return Err(format!("it says {n}× but `{}` has {} like features of that size", b.name, group.len()));
+    }
+    Ok(group.iter().map(|f| f.faces.iter().map(|face| PmiItem::Face(PmiFace { body: first.body, face: *face })).collect()).collect())
+}
+
 /// The model edge a dimension's end lies on: the edge a projected edge names, or for a projected
 /// face's boundary, the edge its curve `curve` (of the link's curves) was projected from.
 fn end_edge(bodies: &[&ModelBody], sketch: &Sketch, link: &str, curve: Option<usize>) -> Result<PmiItem, String> {
@@ -212,8 +229,9 @@ fn dimension(bodies: &[&ModelBody], plane: &AnnotationPlane, c: &Constraint) -> 
     if qualifier == Some(PmiQualifier::Theoretical) && c.tolerance.is_some() {
         return Err("it is exact (basic) and has a tolerance; a basic dimension has none".into());
     }
-    if c.count.is_some_and(|n| n > 1) {
-        return Err("a count of like features is not written yet".into());
+    let count = c.count.filter(|n| *n > 1);
+    if count.is_some() && !matches!(c.kind, ConstraintKind::Diameter { .. } | ConstraintKind::Radius { .. }) {
+        return Err("a count of like features is written on a Ø or R only".into());
     }
     let sketch = &plane.sketch;
     let centre = |p: usize| {
@@ -243,8 +261,11 @@ fn dimension(bodies: &[&ModelBody], plane: &AnnotationPlane, c: &Constraint) -> 
     let (measured, value) = match c.kind {
         ConstraintKind::Diameter { value, .. } | ConstraintKind::Radius { value, .. } => {
             let size = if matches!(c.kind, ConstraintKind::Diameter { .. }) { PmiSize::Diameter } else { PmiSize::Radius };
-            let items = size_faces(bodies, plane, &c.id)?.into_iter().map(PmiItem::Face).collect();
-            (PmiMeasured::Size { size, items }, value)
+            let faces = size_faces(bodies, plane, &c.id)?;
+            match count {
+                None => (PmiMeasured::Size { size, items: faces.into_iter().map(PmiItem::Face).collect() }, value),
+                Some(n) => (PmiMeasured::PatternSize { size, features: like_features(bodies, &faces, n)? }, value),
+            }
         }
         ConstraintKind::Distance { p, q, value } | ConstraintKind::DistanceX { p, q, value } | ConstraintKind::DistanceY { p, q, value } => {
             (PmiMeasured::Distance { from: vec![point_end(p)?], to: vec![point_end(q)?] }, value)
@@ -291,7 +312,12 @@ fn items(bodies: &[&ModelBody], plane: &AnnotationPlane, controls: &ModelControl
     match controls {
         ModelControls::Face { face, .. } => face_of(bodies, face).map(|f| vec![PmiItem::Face(f)]),
         ModelControls::Edge { edge, .. } => edge_of(bodies, edge).map(|e| vec![PmiItem::Edge(e)]),
-        ModelControls::Dimension { constraint } => Ok(size_faces(bodies, plane, constraint)?.into_iter().map(PmiItem::Face).collect()),
+        ModelControls::Dimension { constraint } => {
+            if plane.sketch.constraints.iter().any(|c| c.id == *constraint && c.count.is_some_and(|n| n > 1)) {
+                return Err("it is on a size of several like features; a pattern of features is written for the size only yet".into());
+            }
+            Ok(size_faces(bodies, plane, constraint)?.into_iter().map(PmiItem::Face).collect())
+        }
     }
 }
 
@@ -313,11 +339,19 @@ pub(crate) fn step_pmi(annotations: &Annotations, units: &str, bodies: &[&ModelB
             if let ModelControls::Dimension { constraint } = &d.controls
                 && !on_sizes.iter().any(|(p, id, _)| *p == index && id == constraint)
                 && let Some(c) = plane.sketch.constraints.iter().find(|c| c.id == *constraint)
-                && matches!(dimension(bodies, plane, c), Ok(PmiDimension { measured: PmiMeasured::Size { .. }, .. }))
             {
-                on_sizes.push((index, constraint.clone(), d.letters.clone()));
-                letters.push(d.letters.clone());
-                continue;
+                match dimension(bodies, plane, c) {
+                    Ok(PmiDimension { measured: PmiMeasured::Size { .. }, .. }) => {
+                        on_sizes.push((index, constraint.clone(), d.letters.clone()));
+                        letters.push(d.letters.clone());
+                        continue;
+                    }
+                    Ok(PmiDimension { measured: PmiMeasured::PatternSize { .. }, .. }) => {
+                        report.not_written.push(format!("datum {} on {}: a datum on a pattern of features is not written yet", d.letters, plane.name));
+                        continue;
+                    }
+                    _ => {}
+                }
             }
             match items(bodies, plane, &d.controls) {
                 Ok(items) => {
