@@ -114,6 +114,43 @@ pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl
     }
 }
 
+/// Stops the kernel calls of work nobody waits for any more (a design that closed, a dialog
+/// cancelled): work runs [`Stop::within`] its token, and once it is stopped, kernel operations
+/// under it refuse to start or stop at their next check. solidcore's, in the build with it.
+#[cfg(feature = "solidcore")]
+pub use solidcraft_kernel_solidcore::Stop;
+
+/// The stub build's stop: a shared flag. No kernel work runs here to stop, so the work within it
+/// runs as it is.
+#[cfg(not(feature = "solidcore"))]
+#[derive(Clone, Debug, Default)]
+pub struct Stop(CancelToken);
+
+#[cfg(not(feature = "solidcore"))]
+impl Stop {
+    /// A stop not stopped.
+    #[must_use]
+    pub fn new() -> Stop {
+        Stop::default()
+    }
+
+    /// Stops it, now and from now on, for every clone.
+    pub fn stop(&self) {
+        self.0.cancel();
+    }
+
+    /// Whether it was stopped.
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        self.0.is_cancelled()
+    }
+
+    /// Runs `f` under this stop. The stub build runs no kernel work, so `f` runs as it is.
+    pub fn within<R>(&self, f: impl FnOnce() -> R) -> R {
+        f()
+    }
+}
+
 /// `f` on every item as [`map_on_threads`] runs it, the results dropped.
 pub fn for_each_on_threads<T: Sync>(items: &[T], max_threads: usize, f: impl Fn(&T) + Sync) {
     let _ = map_on_threads(items, max_threads, f);
