@@ -22,7 +22,7 @@ use core::{Device, Light, Run, Studio, Triangle, V3, cross, dot, sub, vec4};
 pub use core::{LayoutCache, LayoutStats};
 #[doc(hidden)]
 pub use preview_capture::{MatchedMattePreview, capture_matched_matte_preview};
-use solidcraft_geom::{MeshGeom, Vec3Geom};
+use solidcraft_geom::{MeshGeom, UnitVec3};
 use solidcraft_kernel_api::Vec3;
 use solidcraft_render::{
     Availability, ExecutorDescriptor, ExecutorId, ProductScene, RenderFeature, RenderFormat, RenderLimits, RenderMode, RenderOperation,
@@ -413,7 +413,7 @@ pub fn capture_matte_guides(
     }
     let mut triangles = 0usize;
     for mesh in &scene.meshes {
-        triangles = triangles.saturating_add(mesh.mesh.triangles.len());
+        triangles = triangles.saturating_add(mesh.mesh.triangle_count());
         // Equal RGB need not mean equal PBR closure; exclude it until the
         // guide carries capture-local material identities independently.
         if mesh.surface.is_some() || mesh.faces.iter().any(|f| f.surface.is_some()) {
@@ -648,46 +648,30 @@ impl BrushedAppearance {
         b.turn_center = Some(center);
         Ok(b)
     }
-    fn turn_cap_triangle(&self, verts: [V3; 3], center: V3) -> bool {
-        let n = cross(sub(verts[1], verts[0]), sub(verts[2], verts[0]));
-        let len = dot(n, n).sqrt();
-        len > 1e-10 && dot(n, self.axis) / len > 0.99999 && verts.iter().all(|v| dot(sub(*v, center), self.axis).abs() < 2e-5)
+    fn turned_cap(&self, center: V3) -> cad_geom::mesh_qualification::PlanarCap {
+        use cad_geom::mesh_qualification::{PlanarCap, PlanarCapTolerance};
+        PlanarCap::new(
+            center,
+            self.axis,
+            PlanarCapTolerance { min_double_area: 1e-10, min_alignment: 0.99999, plane_distance: 2e-5, edge_slack: 1e-5 },
+        )
     }
+
     fn validate_turned_cap(&self, coupon: &solidcraft_render::ProductMesh, center: [f64; 3], origin: Vec3) -> Result<()> {
+        use cad_geom::mesh_qualification::PlanarCapError;
         let c = bounded(Vec3::new(center[0], center[1], center[2]) - origin)?;
-        if coupon.mesh.tri_face.len() != coupon.mesh.triangles.len() || coupon.mesh.triangles.len() > 16384 {
-            return Err(scene_error("Penumbra turned cap needs complete bounded CAD face identity"));
-        }
-        let mut face = None;
-        let mut interior = false;
-        for (i, t) in coupon.mesh.triangles.iter().enumerate() {
-            let mut p = [[0.; 3]; 3];
-            for (a, id) in p.iter_mut().zip(t) {
-                *a = bounded(*coupon.mesh.positions.get(*id as usize).ok_or_else(|| scene_error("invalid cap vertex"))? - origin)?;
-            }
-            if !self.turn_cap_triangle(p, c) {
-                continue;
-            }
-            let id = coupon.mesh.tri_face[i];
-            if face.is_some_and(|last| last != id) {
-                return Err(scene_error("Penumbra turned center must address one unambiguous cap"));
-            }
-            face = Some(id);
-            if [0, 1, 2].into_iter().all(|j| dot(cross(sub(p[(j + 1) % 3], p[j]), sub(c, p[j])), self.axis) >= -1e-5) {
-                interior = true;
-            }
-        }
-        let face = face.filter(|_| interior).ok_or_else(|| scene_error("Penumbra turned center must lie in the authored planar cap"))?;
-        for (i, t) in coupon.mesh.triangles.iter().enumerate().filter(|(i, _)| coupon.mesh.tri_face[*i] == face) {
-            let mut p = [[0.; 3]; 3];
-            for (a, id) in p.iter_mut().zip(t) {
-                *a = bounded(*coupon.mesh.positions.get(*id as usize).ok_or_else(|| scene_error("invalid cap vertex"))? - origin)?;
-            }
-            if !self.turn_cap_triangle(p, c) {
-                return Err(scene_error(format!("Penumbra turned cap face also owns non-cap triangle {i}")));
-            }
-        }
-        Ok(())
+        self.turned_cap(c)
+            .certify_indexed_face(coupon.mesh.triangle_indices(), &coupon.mesh.tri_face, 16384, |id| {
+                bounded(*coupon.mesh.positions.get(id as usize).ok_or_else(|| scene_error("invalid cap vertex"))? - origin)
+            })
+            .map(|_| ())
+            .map_err(|error| match error {
+                PlanarCapError::InvalidFaceLabels => scene_error("Penumbra turned cap needs complete bounded CAD face identity"),
+                PlanarCapError::Vertex(error) => error,
+                PlanarCapError::AmbiguousFace => scene_error("Penumbra turned center must address one unambiguous cap"),
+                PlanarCapError::CenterOutside => scene_error("Penumbra turned center must lie in the authored planar cap"),
+                PlanarCapError::NonCapTriangle(i) => scene_error(format!("Penumbra turned cap face also owns non-cap triangle {i}")),
+            })
     }
 
     fn validate(&self, s: &ProductScene, r: &ImageRequest, o: JobOptions) -> Result<()> {
@@ -742,7 +726,7 @@ impl BrushedAppearance {
         let mut matched = false;
         for t in geometry.iter_mut().filter(|t| t.occurrence == occ) {
             if let Some(c) = center {
-                if !self.turn_cap_triangle(t.vertices, c) {
+                if !self.turned_cap(c).contains_oriented_triangle(t.vertices) {
                     continue;
                 }
                 matched = true;
@@ -1077,7 +1061,7 @@ fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o:
         return Err(invalid("Penumbra dispersion requires a sample count divisible by three"));
     }
 
-    let n = b.mesh.triangles.len();
+    let n = b.mesh.triangle_count();
     let authored_large = workload == Workload::AuthoredLargeOpticalMesh;
     let extended_placement = matches!(workload, Workload::ExtendedOpticalPlacement | Workload::CombinedOpticalPlacement);
     let mesh_cap = if authored_large || extended_placement {
@@ -1125,7 +1109,7 @@ fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o:
     let lo = bounded(bounds.min - target)?;
     let hi = bounded(bounds.max - target)?;
     for (j, other) in scene.meshes.iter().enumerate() {
-        if index == j || other.mesh.triangles.is_empty() {
+        if index == j || other.mesh.triangle_count() == 0 {
             continue;
         }
         if other.transmission.is_none() && other.faces.iter().any(|f| f.transmission.is_some()) {
@@ -1135,7 +1119,7 @@ fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o:
         // Certify separation in exactly the coordinate system/precision the GPU traverses.
         let other_lo = bounded(other_bounds.min - target)?;
         let other_hi = bounded(other_bounds.max - target)?;
-        let exact_mesh_gate = workload.exact_mesh_separation() && mesh && (other.transmission.is_none() || other.mesh.triangles.len() >= 13);
+        let exact_mesh_gate = workload.exact_mesh_separation() && mesh && (other.transmission.is_none() || other.mesh.triangle_count() >= 13);
         let absorber_gate = workload.ideal_contact() && other.transmission.is_none();
         if !exact_mesh_gate && !absorber_gate && !(0..3).any(|k| other_lo[k] - hi[k] > 0.001 || lo[k] - other_hi[k] > 0.001) {
             return Err(scene_error("experimental smooth glass rejects touching or overlapping body bounds"));
@@ -1162,34 +1146,9 @@ fn optical_volume(scene: &ProductScene, index: usize, request: &ImageRequest, o:
         extended_placement,
     })
 }
-/// A rare F32 cross product can become zero by subtracting two long
-/// nearly equal edges, even though its three packed positions are distinct.
-/// Cyclic rotation preserves winding and positions; check its oriented
-/// f32 area against the f64 capture before using it. Never fabricate the
-/// triangle or recover a collapsed pair of stored vertices.
 fn stable_narrow_triangle<T: Copy>(p: [V3; 3], capture: [Vec3; 3], indices: [T; 3]) -> Option<([V3; 3], [T; 3], V3)> {
-    let cross64 = (capture[1] - capture[0]).cross(capture[2] - capture[0]);
-    let area_sq = cross64.dot(cross64);
-    if !area_sq.is_finite() || area_sq <= 1e-20 {
-        return None;
-    }
-    let rotate = [(1, 2, 0), (2, 0, 1)];
-    let mut best = None;
-    let mut max_error_sq = area_sq / 64.0; // 12.5% relative vector error, not a feature-size claim.
-    for (a, b, c) in rotate {
-        let q = [p[a], p[b], p[c]];
-        let normal = cross(sub(q[1], q[0]), sub(q[2], q[0]));
-        if dot(normal, normal) <= 1e-20 {
-            continue;
-        }
-        let diff = Vec3::new(f64::from(normal[0]), f64::from(normal[1]), f64::from(normal[2])) - cross64;
-        let error = diff.dot(diff);
-        if error < max_error_sq {
-            max_error_sq = error;
-            best = Some((q, [indices[a], indices[b], indices[c]], normal));
-        }
-    }
-    best
+    let (order, normal) = cad_geom::retained_triangle::stable_packed_winding(p, capture)?;
+    Some((order.map(|i| p[i]), order.map(|i| indices[i]), normal))
 }
 
 fn lower_scene(
@@ -1216,7 +1175,7 @@ fn lower_scene_profile(
     triangles.try_reserve_exact(n).map_err(|e| JobError::new(ErrorCode::AllocationFailed, e.to_string()))?;
     for (index, body) in scene.meshes.iter().enumerate() {
         cancel.check()?;
-        if body.mesh.triangles.is_empty() {
+        if body.mesh.triangle_indices().is_empty() {
             continue;
         }
         let glass_slot = optical.iter().position(|entry| entry.body == index);
@@ -1229,7 +1188,7 @@ fn lower_scene_profile(
         let start = triangles.len();
 
         let mut faces = BTreeMap::new();
-        if !body.faces.is_empty() && body.mesh.tri_face.len() != body.mesh.triangles.len() {
+        if !body.faces.is_empty() && body.mesh.tri_face.len() != body.mesh.triangle_count() {
             return Err(scene_error("experimental Render v2 requires complete native face identity for overrides"));
         }
         for f in body.faces.iter().filter(|_| glass_here.is_none()) {
@@ -1239,7 +1198,7 @@ fn lower_scene_profile(
             }
         }
         let occurrence = u32::try_from(index + 1).map_err(|_| scene_error("invalid occurrence index"))?;
-        for (i, t) in body.mesh.triangles.iter().enumerate() {
+        for (i, t) in body.mesh.triangle_indices().iter().enumerate() {
             if i % 1024 == 0 {
                 cancel.check()?;
             }
@@ -1263,7 +1222,8 @@ fn lower_scene_profile(
             let mut shading = [[0.0; 3]; 3];
             if finish.ggx_alpha > 0.0 {
                 let ng = n.map(|x| x / dot(n, n).sqrt());
-                let authored = corner_indices.map(|id| body.mesh.normals.get(id as usize).copied().and_then(|v| v.normalized()).map(vec));
+                let authored =
+                    corner_indices.map(|id| body.mesh.normals.get(id as usize).copied().and_then(UnitVec3::new).map(|normal| vec(normal.vec())));
                 if let [Some(a), Some(b), Some(c)] = authored {
                     let normals = [a, b, c];
                     // Missing, inward or planar normals retain the existing
@@ -1408,7 +1368,7 @@ fn certify_finite_slab_fixture(scene: &ProductScene, request: &ImageRequest, gla
     let corners = [[lo[0], lo[1], lo[2]], [hi[0], lo[1], lo[2]], [hi[0], hi[1], lo[2]], [lo[0], hi[1], lo[2]]];
     let mut seen = [false; 2];
     let get = |i: u32| receiver.mesh.positions.get(i as usize).copied().ok_or_else(fail).and_then(|p| bounded(p - origin));
-    for triangle in &receiver.mesh.triangles {
+    for triangle in receiver.mesh.triangle_indices() {
         let q = [get(triangle[0])?, get(triangle[1])?, get(triangle[2])?];
         let mut matched = None;
         for (i, f) in [[0, 1, 2], [0, 2, 3]].into_iter().enumerate() {
@@ -1449,7 +1409,7 @@ fn certify_finite_slab_fixture(scene: &ProductScene, request: &ImageRequest, gla
     let (right, up, back) = camera.basis();
     let height = (camera.fov * 0.5).tan();
     let horizontal = height * f64::from(request.width) / f64::from(request.height);
-    if eye[2] - lo[2] < pad || g.lo[2] - eye[2] < pad || back.z <= right.z.abs() * horizontal + up.z.abs() * height + 1e-4 {
+    if eye[2] - lo[2] < pad || g.lo[2] - eye[2] < pad || cad_geom::mesh_qualification::frustum_reaches_upper_z(right, up, back, horizontal, height) {
         return Err(scene_error("Penumbra finite slab fixture camera must stay between receiver and slab and look toward receiver"));
     }
     Ok(())
@@ -1523,8 +1483,8 @@ fn lighting(o: JobOptions, origin: Vec3) -> Result<(Studio, V3, V3)> {
         }
         let (axis, cone) = if let Some(c) = l.cone {
             let [x, y, z] = c.emitted_axis;
-            let unit = Vec3::new(x, y, z).normalized().ok_or_else(|| invalid("invalid spot emitted axis"))?;
-            (vec(unit), Some([c.outer_half_angle_radians.cos() as f32, c.inner_half_angle_radians.cos() as f32]))
+            let unit = UnitVec3::new(Vec3::new(x, y, z)).ok_or_else(|| invalid("invalid spot emitted axis"))?;
+            (vec(unit.vec()), Some([c.outer_half_angle_radians.cos() as f32, c.inner_half_angle_radians.cos() as f32]))
         } else {
             ([0.; 3], None)
         };
@@ -1541,8 +1501,8 @@ fn lighting(o: JobOptions, origin: Vec3) -> Result<(Studio, V3, V3)> {
         return Err(invalid("Penumbra supports at most 16 finite emitters"));
     }
     let (direction, rgb) = if let Some(l) = s.directional_lights.iter().next() {
-        let d = Vec3::new(l.direction[0], l.direction[1], l.direction[2]).normalized().ok_or_else(|| invalid("invalid directional light"))?;
-        (vec(d), l.color.map(|c| (c * l.intensity) as f32))
+        let d = UnitVec3::new(Vec3::new(l.direction[0], l.direction[1], l.direction[2])).ok_or_else(|| invalid("invalid directional light"))?;
+        (vec(d.vec()), l.color.map(|c| (c * l.intensity) as f32))
     } else {
         ([0.0, 0.6, 0.8], [0.0; 3])
     };
@@ -1773,7 +1733,7 @@ impl ImageExecutor for Executor {
         let mut faces = 0u64;
         let mut vertices = 0u64;
         for b in &scene.meshes {
-            triangles = triangles.saturating_add(b.mesh.triangles.len() as u64);
+            triangles = triangles.saturating_add(b.mesh.triangle_count() as u64);
             faces = faces.saturating_add(b.faces.len() as u64);
             vertices = vertices.saturating_add(b.mesh.positions.len() as u64);
         }
@@ -1809,7 +1769,7 @@ impl ImageExecutor for Executor {
             if scene.meshes.len() > 512 || request.textures.is_none() {
                 return Err(invalid("Penumbra mixed authored benchmark requires an opaque atlas and at most 512 bodies"));
             }
-            let mut media = scene.meshes.iter().filter(|b| b.transmission.is_some()).map(|b| b.mesh.triangles.len());
+            let mut media = scene.meshes.iter().filter(|b| b.transmission.is_some()).map(|b| b.mesh.triangle_count());
             let (Some(a), b, None) = (media.next(), media.next(), media.next()) else {
                 return Err(scene_error("Penumbra mixed authored benchmark requires one or two optical bodies"));
             };
@@ -1854,9 +1814,9 @@ impl ImageExecutor for Executor {
                     b.opacity != 1.0
                         || !b.faces.is_empty()
                         || if let Some(t) = b.transmission {
-                            b.mesh.triangles.len() != 12 || t.model().is_some() || !t.shadow_transmission()
+                            b.mesh.triangle_count() != 12 || t.model().is_some() || !t.shadow_transmission()
                         } else {
-                            b.mesh.triangles.len() != 2 || b.surface.is_some()
+                            b.mesh.triangle_count() != 2 || b.surface.is_some()
                         }
                 })
             {
@@ -1885,7 +1845,7 @@ impl ImageExecutor for Executor {
             }
             if scene.meshes.iter().filter(|b| b.transmission.is_some()).count() != 1
                 || scene.meshes.iter().any(|b| {
-                    b.mesh.triangles.len() != 12
+                    b.mesh.triangle_count() != 12
                         || b.opacity != 1.0
                         || !b.faces.is_empty()
                         || if let Some(t) = b.transmission {
@@ -1913,7 +1873,7 @@ impl ImageExecutor for Executor {
                 ));
             }
             let mut volumes = scene.meshes.iter().filter(|b| b.transmission.is_some()).peekable();
-            if volumes.peek().is_none() || volumes.any(|b| !(13..=closed_mesh::AUDIT_MAX_FACES).contains(&b.mesh.triangles.len())) {
+            if volumes.peek().is_none() || volumes.any(|b| !(13..=closed_mesh::AUDIT_MAX_FACES).contains(&b.mesh.triangle_count())) {
                 return Err(scene_error("Penumbra combined optical fixture requires certified closed meshes of 13..100000 triangles each"));
             }
         }
@@ -1933,7 +1893,7 @@ impl ImageExecutor for Executor {
             }
             let mut volumes = scene.meshes.iter().filter(|b| b.transmission.is_some());
             let min_faces = if self.workload == Workload::ExtendedOpticalPlacement { 13 } else { closed_mesh::LARGE_FACES + 1 };
-            if !volumes.next().is_some_and(|b| (min_faces..=closed_mesh::AUDIT_MAX_FACES).contains(&b.mesh.triangles.len()))
+            if !volumes.next().is_some_and(|b| (min_faces..=closed_mesh::AUDIT_MAX_FACES).contains(&b.mesh.triangle_count()))
                 || volumes.next().is_some()
             {
                 return Err(scene_error(format!(
@@ -1954,7 +1914,7 @@ impl ImageExecutor for Executor {
                     "Penumbra large polished glass requires pinhole, no maps, at most 16 bodies, 131072 pixels, 48 samples, 12 bounces",
                 ));
             }
-            let mut media = scene.meshes.iter().filter(|b| b.transmission.is_some()).map(|b| b.mesh.triangles.len());
+            let mut media = scene.meshes.iter().filter(|b| b.transmission.is_some()).map(|b| b.mesh.triangle_count());
             if self.workload == Workload::CompatibilityShadows {
                 let (Some(a), b, None) = (media.next(), media.next(), media.next()) else {
                     return Err(scene_error("Penumbra straight-shadow compatibility requires one or two closed optical meshes"));
@@ -2062,7 +2022,7 @@ impl ImageExecutor for Executor {
         let mut geometry = lower_scene_profile(
             scene,
             request.camera.target,
-            limits.triangles as usize,
+            limits.triangle_count() as usize,
             o.metal_energy_compensation,
             &mut glass,
             cancel,
@@ -2094,7 +2054,7 @@ impl ImageExecutor for Executor {
         let mut geometry = lower_scene_profile(
             &scene,
             request.camera.target,
-            limits.triangles as usize,
+            limits.triangle_count() as usize,
             o.metal_energy_compensation,
             &mut glass,
             &cancel,

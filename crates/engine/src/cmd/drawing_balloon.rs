@@ -176,7 +176,7 @@ fn repair(s: &mut Session, p: &Value) -> Result<Value> {
     let now = read.into_iter().next().map(|r| r.status).ok_or_else(unknown)?;
     repair_reference(s, REPAIR, now, |s, copy| {
         let balloon = copy.balloons.index_of(id).and_then(|at| copy.balloons.get_mut(at)).map(Arc::make_mut).ok_or_else(unknown)?;
-        Slot::Edge(&mut balloon.edge).take(s, REPAIR, &request.pick)
+        Slot::Edge(&mut balloon.edge).take(s, REPAIR, &request.pick, None)
     })?;
     answer(s, REPAIR, id)
 }

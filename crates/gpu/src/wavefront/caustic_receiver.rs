@@ -2,6 +2,7 @@
 //! Only the named canonical fixture may consume this texture. The two optical
 //! stages still run outside ImageHost; no scene light is replaced or inferred.
 use super::{ImageRequest, JobOptions, ProductScene, Result, bounded, core, invalid, scene_error};
+use cad_geom::mesh_qualification::{Axis3, BoxCertificateError, certify_box_front};
 use sha2::{Digest, Sha256};
 
 pub(super) const CENTRE_X: f64 = 14.34129;
@@ -350,7 +351,7 @@ impl Fixture {
                     || rotor.transmission != Some(t)
                     || !rotor.faces.is_empty()
                     || rotor.mesh.positions.len() != 360
-                    || rotor.mesh.triangles.len() != 120
+                    || rotor.mesh.triangle_indices().len() != 120
                     || receiver.color != [255; 3]
                 {
                     return Err(scene_error("paired Opus fixture requires the calibrated rotor and white receiver"));
@@ -363,7 +364,7 @@ impl Fixture {
                         digest.update((v as f32).to_le_bytes());
                     }
                 }
-                for tri in &rotor.mesh.triangles {
+                for tri in rotor.mesh.triangle_indices() {
                     for i in tri {
                         digest.update(i.to_le_bytes());
                     }
@@ -383,7 +384,7 @@ impl Fixture {
             || body.transmission.is_some()
             || !body.faces.is_empty()
             || body.mesh.positions.is_empty()
-            || body.mesh.triangles.len() != 12
+            || body.mesh.triangle_indices().len() != 12
             || if opus { request.camera.eye().y >= OPUS_CENTRE[1] } else { request.camera.eye().x >= CENTRE_X }
         {
             return Err(scene_error("optical fixture requires its single matte receiver and a front-side camera"));
@@ -398,54 +399,22 @@ impl Fixture {
         } else {
             ([CENTRE_X, -SIDE / 2.0, -SIDE / 2.0], [CENTRE_X + THICKNESS, SIDE / 2.0, SIDE / 2.0])
         };
-        let mut corners = Vec::new();
-        for p in &body.mesh.positions {
-            let mut bits = 0u8;
-            for (dim, x) in [p.x, p.y, p.z].into_iter().enumerate() {
-                if (x - min[dim]).abs() <= TOLERANCE {
-                    continue;
-                }
-                if (x - max[dim]).abs() > TOLERANCE || !x.is_finite() {
-                    return Err(scene_error("optical fixture receiver moved or is not the certified box"));
-                }
-                bits |= 1 << dim;
-            }
-            corners.push(bits);
-        }
-        let mut faces: [Vec<u8>; 6] = Default::default();
-        for tri in &body.mesh.triangles {
-            let mut m = [0u8; 3];
-            for (dst, i) in m.iter_mut().zip(tri) {
-                *dst = *corners.get(*i as usize).ok_or_else(|| scene_error("invalid receiver triangle"))?;
-            }
-            if m[0] == m[1] || m[1] == m[2] || m[0] == m[2] {
-                return Err(scene_error("degenerate receiver triangle"));
-            }
-            let a = m[0] ^ m[1];
-            let b = m[0] ^ m[2];
-            let common = (!(a | b)) & 7;
-            if common.count_ones() != 1 {
-                return Err(scene_error("receiver triangle is not a certified box face"));
-            }
-            let axis = common.trailing_zeros() as usize;
-            let high = (m[0] & common != 0) as usize;
-            let v = m.map(|mask| std::array::from_fn(|d| f32::from((mask >> d) & 1)));
-            let n = core::cross(core::sub(v[1], v[0]), core::sub(v[2], v[0]));
-            if (if high == 1 { n[axis] } else { -n[axis] }) <= 0.0 {
-                return Err(scene_error("receiver has an inward-oriented face"));
-            }
-            faces[2 * axis + high].push(m.iter().fold(0u8, |bits, c| bits | (1 << c)));
-        }
-        for parts in &faces {
-            if parts.len() != 2 || (parts[0] | parts[1]).count_ones() != 4 {
-                return Err(scene_error("receiver box face is incomplete"));
-            }
-            let diagonal = parts[0] & parts[1];
-            if (diagonal.count_ones() != 2) || ((diagonal.trailing_zeros() ^ (7 - diagonal.leading_zeros())).count_ones() != 2) {
-                return Err(scene_error("receiver face triangles do not share a diagonal"));
-            }
-        }
-        Ok(())
+        let front = if opus { Axis3::Y } else { Axis3::X };
+        certify_box_front(body.mesh.positions.iter().map(|p| [p.x, p.y, p.z]), body.mesh.triangle_indices(), min, max, TOLERANCE, front)
+            .map(|_| ())
+            .map_err(|error| {
+                scene_error(match error {
+                    BoxCertificateError::InvalidBounds | BoxCertificateError::InvalidCorner => {
+                        "optical fixture receiver moved or is not the certified box"
+                    }
+                    BoxCertificateError::InvalidIndex => "invalid receiver triangle",
+                    BoxCertificateError::DegenerateTriangle => "degenerate receiver triangle",
+                    BoxCertificateError::NonFaceTriangle => "receiver triangle is not a certified box face",
+                    BoxCertificateError::InwardFace => "receiver has an inward-oriented face",
+                    BoxCertificateError::IncompleteFace => "receiver box face is incomplete",
+                    BoxCertificateError::NotDiagonal => "receiver face triangles do not share a diagonal",
+                })
+            })
     }
 
     pub(super) fn pack(&self, request: &ImageRequest) -> Result<Vec<u8>> {

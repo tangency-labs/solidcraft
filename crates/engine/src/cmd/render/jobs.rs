@@ -519,8 +519,7 @@ struct Normalized {
 fn job_companion_refusal(object: &serde_json::Map<String, Value>, gpu_path: bool) -> Option<String> {
     let penumbra = gpu_path && object.get("experimental_executor").and_then(Value::as_str) == Some("wavefront_v2");
     let key = object.keys().find(|key| {
-        !matches!(key.as_str(), "setup" | "settings" | "replace" | "studio_weights")
-            && !(penumbra && key.as_str() == "experimental_executor")
+        !matches!(key.as_str(), "setup" | "settings" | "replace" | "studio_weights") && !(penumbra && key.as_str() == "experimental_executor")
     })?;
     Some(format!(
         "saved job already defines the active method and its options; runtime `{key}` cannot override it (use job: null for a runtime request)"

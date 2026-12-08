@@ -447,7 +447,7 @@ fn version_identifies_the_headless_build_without_changing_the_design() {
     let before = (backend.session.revision, backend.session.undo.len(), backend.session.is_dirty());
     assert_eq!(
         version_reply(&mut backend, json!({})),
-        json!({"version": env!("CARGO_PKG_VERSION"), "commit": solidcraft_engine::io::SOURCE_COMMIT, "mode": "headless"})
+        json!({"version": env!("CARGO_PKG_VERSION"), "commit": solidcraft_engine::io::source_commit(), "mode": "headless"})
     );
     assert_eq!((backend.session.revision, backend.session.undo.len(), backend.session.is_dirty()), before);
     assert!(backend.call("ui.help", json!({"item": "about"})).is_err());
@@ -1712,7 +1712,9 @@ fn a_batch_that_leaves_a_feature_failing_is_an_error_that_names_it() {
         let content = r["result"]["content"].as_array().unwrap();
         let first = content[0]["text"].as_str().unwrap().to_string();
         assert!(
-            first.starts_with("features fail after this batch that did not fail before it: Hollow (invalid input: shell: the wall is too thick"),
+            first.starts_with(
+                "features fail after this batch that did not fail before it: Hollow (invalid input: shell: the wall may be too thick: no room for a cavity"
+            ),
             "{first}"
         );
         let body: Value = serde_json::from_str(content[1]["text"].as_str().unwrap()).unwrap();
@@ -4542,6 +4544,51 @@ fn an_app_with_every_connection_taken_refuses_the_call_unrun() {
     app.join().unwrap();
 }
 
+#[test]
+fn batch_refuses_missing_command_and_reports_app_refusal_without_did_not_answer() {
+    use std::io::{BufRead, BufReader, Write};
+
+    // 1. A step using `cmd` instead of `command` fails preflight cleanly before any backend call.
+    let (b, body, is_error) = recorded_batch(Ok(json!({})), json!({"commands": [{"cmd": "document.list", "params": {}}]}));
+    assert!(is_error);
+    assert!(methods(&b).is_empty(), "must refuse before calling backend: {:?}", b.calls);
+    assert_eq!(body["completed"], 0, "{body}");
+    assert_eq!(body["note"], "nothing was run", "{body}");
+    assert!(body["failed"]["error"].as_str().is_some_and(|e| e.contains("missing `command`") && e.contains("cmd")), "{body}");
+
+    // 2. Explicit {"ok": false, "error": ...} from the app (`CallError::Refused`) is returned
+    // directly without claiming "the app did not answer ... it may have run".
+    // 3. A dropped connection without any reply (`CallError::Lost`) keeps "did not answer".
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let app = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+        let req: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(req["method"], "engine.batch");
+        writeln!(&stream, "{}", json!({"id": req["id"], "ok": false, "error": "unknown command `component.tree`"})).unwrap();
+
+        let (stream2, _) = listener.accept().unwrap();
+        let mut line2 = String::new();
+        BufReader::new(stream2.try_clone().unwrap()).read_line(&mut line2).unwrap();
+        drop(stream2);
+        drop(listener);
+    });
+    let mut remote = crate::Remote::new(&addr, Some("0123456789abcdef0123456789abcdef"));
+    let refused = crate::call_tool(&mut remote, "batch", &json!({"commands": [{"command": "component.tree"}]}));
+    assert_eq!(refused["isError"], true, "{refused}");
+    let text = refused["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(text.contains("unknown command `component.tree`") && !text.contains("did not answer") && !text.contains("may have run"), "{text}");
+
+    let lost =
+        crate::call_tool(&mut remote, "batch", &json!({"commands": [{"command": "solid.box", "params": {"length": 1, "width": 1, "height": 1}}]}));
+    assert_eq!(lost["isError"], true, "{lost}");
+    let lost_text = lost["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(lost_text.contains("the app did not answer engine.batch") && lost_text.contains("may have run"), "{lost_text}");
+    app.join().unwrap();
+}
+
 /// Tool annotations never understate what a tool may do (#205): `screenshot` writes a file when
 /// given a `path`, and `execute`, `batch`, `save`, `export` and `open` can overwrite or delete
 /// files, so none of them is read-only and all are destructive and reach the file system.
@@ -5215,8 +5262,9 @@ fn describe_command_and_strict_parameter_checking() {
 
 /// Bridged to an app (#9072), the server checks each call against its command's contract before
 /// sending it, as a headless session does: the app's own session checks nothing. `strict` sends
-/// nothing that breaks a contract, `warn` adds `param_warnings` to the app's reply, and a command
-/// this server has no contract for goes to the app unchecked.
+/// nothing that breaks a contract, `warn` adds `param_warnings` to the app's reply, `off` still
+/// refuses a batch that breaks one, and a command this server has no contract for goes to the app
+/// unchecked.
 #[test]
 fn a_bridged_server_checks_calls_at_its_param_check_level() {
     use solidcraft_engine::schema::ParamCheck;
@@ -5271,6 +5319,11 @@ fn a_bridged_server_checks_calls_at_its_param_check_level() {
     assert_eq!(sent("engine.batch"), 1);
 
     let mut s = bridged(ParamCheck::Off);
+    // At `off` a batch is still checked here, as `call_command` checks a call, and nothing is sent.
+    let r = raw_tool(&mut s, "batch", json!({"commands": [good, misspelt]}));
+    assert_eq!(r["result"]["isError"], json!(true), "{r}");
+    assert!(text(&r).contains(warning), "{r}");
+    assert_eq!(sent("engine.batch"), 1, "refused unsent: only warn's batch went");
     let r = tool(&mut s, "execute", misspelt);
     assert_eq!(r.get("param_warnings"), None, "{r}");
 }
@@ -7701,6 +7754,43 @@ fn call_command_checks_params_then_runs() {
     assert!(refused.to_string().contains("call it on its own"), "{refused}");
 }
 
+/// At the default `--param-check off`, a `batch` step is checked against its command's schema
+/// before anything runs, as `call_command` checks a call: a key the command doesn't take would
+/// otherwise be dropped. A `solid.box` cut given `centred: true` and `corner` (the keys a box
+/// placed by its centre has in the timeline) was built from its corner, and the batch said
+/// nothing.
+#[test]
+fn a_batch_step_is_checked_against_its_schema_as_call_command_is() {
+    let mut s = server();
+    let size = json!({"length": 10, "width": 10, "height": 10});
+    let mut stored = size.clone();
+    stored["centred"] = json!(true);
+    stored["corner"] = json!([0, 0, 5]);
+    let why = "unknown key `centred`; did you mean `center`?";
+    let called = raw_tool(&mut s, "call_command", json!({"id": "solid.box", "params": stored}));
+    assert!(called["result"]["content"][0]["text"].as_str().unwrap_or_default().contains(why), "{called}");
+    for step in
+        [json!({"command": "solid.box", "params": stored}), json!({"command": "call_command", "params": {"id": "solid.box", "params": stored}})]
+    {
+        let r = raw_tool(&mut s, "batch", json!({"commands": [{"command": "solid.box", "params": size}, step]}));
+        assert_eq!(r["result"]["isError"], json!(true), "{r}");
+        let reply: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap_or_default()).unwrap();
+        assert_eq!((&reply["failed"]["index"], &reply["completed"], &reply["not_run"]), (&json!(1), &json!(0), &json!([0, 1])), "{reply}");
+        assert!(reply["failed"]["error"].as_str().unwrap_or_default().contains(why), "{reply}");
+    }
+    assert_eq!(tool(&mut s, "measure", json!({}))["body_count"], 0, "the refused batches ran nothing");
+
+    // The command's own key centres the box.
+    let mut centred = size.clone();
+    centred["center"] = json!([0, 0, 5]);
+    tool(&mut s, "batch", json!({"commands": [{"command": "solid.box", "params": centred}]}));
+    let bbox = tool(&mut s, "measure", json!({}))["bodies"][0]["bbox"].clone();
+    let at = |corner: &str| -> Vec<f64> { bbox[corner].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect() };
+    for (got, want) in at("min").iter().chain(&at("max")).zip([-5.0, -5.0, 0.0, 5.0, 5.0, 10.0]) {
+        assert!((got - want).abs() < 1e-9, "{bbox}");
+    }
+}
+
 #[test]
 fn initialize_advertises_resource_subscribe_and_list_changed_capabilities() {
     let mut s = server();
@@ -8289,4 +8379,26 @@ fn document_argument_targets_remote_calls_and_guards_headless() {
     };
     let ok = raw_tool(&mut headless, "inspect_design", json!({"document": matching_id, "measure": false, "sketches": false}));
     assert_ne!(ok["result"]["isError"], true, "{ok}");
+}
+
+#[test]
+fn document_scoped_batch_preserves_explicit_app_refusal() {
+    let (addr, seen) = scripted_app(|req| match req["method"].as_str() {
+        Some("engine.batch") => {
+            assert_eq!(req["params"]["document"], json!("bg-1"), "{req:?}");
+            json!({"ok": false, "error": "read-only document cannot be modified"})
+        }
+        _ => json!({"ok": true, "result": {}}),
+    });
+    let mut remote = crate::Remote::new(&addr, None);
+    let r = crate::tools::call_tool(
+        &mut remote,
+        "batch",
+        &json!({"document": "bg-1", "commands": [{"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5}}]}),
+    );
+    assert_eq!(r["isError"], true, "{r}");
+    let text = r["content"][0]["text"].as_str().unwrap_or("");
+    assert!(text.contains("read-only document cannot be modified"), "{r}");
+    assert!(!text.contains("did not answer") && !text.contains("may have run"), "{r}");
+    let _log = seen.lock().unwrap();
 }

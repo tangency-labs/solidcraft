@@ -3,7 +3,6 @@
 //! No tolerance welding, geometry repair, or fallback to an analytic proxy.
 use super::core::V3;
 use robust::{Coord3D, orient3d};
-use solidcraft_geom::Vec3Geom;
 use solidcraft_kernel_api::Vec3;
 use solidcraft_render::{
     job::{CancelToken, ErrorCode, JobError, Result},
@@ -442,11 +441,12 @@ fn certify_retained_topology(
     for (f, p) in input.enumerate() {
         cancel.check()?;
         let [a, b, c] = p?;
-        if (b - a).cross(c - a).len() <= 1e-8 {
+        let (area2, signed_volume6) = cad_geom::retained_triangle::area_and_signed_volume6([a, b, c], center);
+        if area2 <= 1e-8 {
             return Err(invalid("degenerate or undersized retained triangle"));
         }
         raw.push([a, b, c]);
-        volume6 += (a - center).dot((b - center).cross(c - center));
+        volume6 += signed_volume6;
         let ids = [a, b, c].map(|p| {
             let at = corners.len();
             *corners.entry([p.x, p.y, p.z].map(|x| if x == 0. { 0 } else { x.to_bits() })).or_insert(at)

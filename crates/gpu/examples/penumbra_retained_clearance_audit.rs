@@ -80,10 +80,7 @@ fn load(p: &Path) -> Result<(Vec<Retained>, Bounds), Box<dyn Error>> {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args_os().skip(1);
-    let p = PathBuf::from(
-        args.next()
-            .ok_or("usage: penumbra_retained_clearance_audit PRIVATE_DIRECTORY")?,
-    );
+    let p = PathBuf::from(args.next().ok_or("usage: penumbra_retained_clearance_audit PRIVATE_DIRECTORY")?);
     if args.next().is_some() {
         return Err("expected one private directory".into());
     }
@@ -99,9 +96,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             || !matches!(kind, "glass" | "opaque")
             || name.len() > 32
             || !name.ends_with(".world32")
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.'))
+            || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.'))
             || bodies.iter().any(|b| b.id == name)
         {
             return Err("invalid private capture manifest".into());
@@ -111,12 +106,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         if tri_count > 2_000_000 {
             return Err("private capture triangle limit".into());
         }
-        bodies.push(Body {
-            id: name.into(),
-            glass: kind == "glass",
-            triangles,
-            bounds,
-        });
+        bodies.push(Body { id: name.into(), glass: kind == "glass", triangles, bounds });
     }
     let cancel = CancelToken::default();
     let mut certified = vec![false; bodies.len()];
@@ -126,20 +116,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         if n_glass > 64 {
             return Err("private capture optical body limit".into());
         }
-        let v: Vec<_> = b
-            .triangles
-            .iter()
-            .map(|t| t.map(|p| Vec3::new(p[0], p[1], p[2])))
-            .collect();
+        let v: Vec<_> = b.triangles.iter().map(|t| t.map(|p| Vec3::new(p[0], p[1], p[2]))).collect();
         let status = closed_mesh::certify_placed_optical_shell(&v, &cancel);
         certified[i] = status.is_ok();
-        println!(
-            "shell\t{}\t{}\t{}\t{}",
-            b.id,
-            b.triangles.len(),
-            certified[i],
-            status.err().map(|e| e.message).unwrap_or_default()
-        );
+        println!("shell\t{}\t{}\t{}\t{}", b.id, b.triangles.len(), certified[i], status.err().map(|e| e.message).unwrap_or_default());
     }
     if n_glass == 0 {
         return Err("no optical bodies in the capture".into());
@@ -161,14 +141,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             let (before_queries, before_membership) = budget.remaining();
             let verdict = if certified[i] && (!b.glass || certified[j]) {
-                match certify_pair(
-                    &a.triangles,
-                    &b.triangles,
-                    b.glass,
-                    clearance,
-                    &mut budget,
-                    &cancel,
-                ) {
+                match certify_pair(&a.triangles, &b.triangles, b.glass, clearance, &mut budget, &cancel) {
                     Ok(()) => "certified".into(),
                     Err(e) => e.message,
                 }
