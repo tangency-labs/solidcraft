@@ -15,6 +15,7 @@ pub mod axis2_placement;
 pub mod certificates;
 pub mod certified;
 pub mod check_memo;
+pub mod closest_pair;
 pub mod content;
 pub mod context;
 pub mod curve_sweep;

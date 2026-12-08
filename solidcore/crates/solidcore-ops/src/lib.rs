@@ -48,6 +48,7 @@ pub mod bspline;
 pub mod cancel;
 pub mod cap;
 pub mod check;
+pub mod closest_pair;
 pub mod conic_projection;
 pub mod constraint;
 pub mod contact;

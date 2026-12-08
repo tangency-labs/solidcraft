@@ -1963,3 +1963,36 @@ fn a_surface_body_through_a_solid_is_unchecked_not_clear() {
     assert!(unchecked.iter().any(|u| u["reason"].as_str().is_some_and(|x| x.starts_with("open body")) && u["b"].is_string()), "{r}");
     assert_ne!(r["unchecked_count"], json!(0), "{r}");
 }
+
+/// #27102: a ball in a socket of almost its radius. A 30 x 30 x 12 box with its top on Z 0 has a
+/// radius 10 bowl cut at the origin; a ball of radius r sits in it, its centre off the bowl's by
+/// 0.05 + (10 - r) - gap along (3, 0, -4) / 5. The two are nearest along the line through their
+/// centres, so the gap is 10 - r less the centres' distance: each case's `gap`.
+#[test]
+fn a_ball_in_its_socket_reports_the_gap_between_them() {
+    for (r, gap) in [(9.9, 0.05), (9.9, 0.01), (9.9, 0.005), (9.5, 0.05), (9.0, 0.05), (5.0, 0.05)] {
+        let off = 10.0 - r - gap;
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 12, "corner": [-15, -15, -12], "body_name": "Socket"}));
+        run(&mut s, "solid.sphere", json!({"radius": 10, "center": [0, 0, 0], "operation": "cut"}));
+        let centre = [off * 0.6, 0.0, -off * 0.8];
+        run(&mut s, "solid.sphere", json!({"radius": r, "center": centre, "operation": "new", "body_name": "Ball"}));
+        let c = run(&mut s, "inspect.clearance", json!({"clearance": 1}));
+        let near = &c["near"][0];
+        assert!((f(&near["distance_mm"]) - gap).abs() < 1e-6, "r {r}, gap {gap}: {c}");
+    }
+}
+
+/// #27102 too: two cylinders of radius 5 side by side, nearest along the line x = 5 + gap / 2,
+/// y = 0. Touching, they read 0.0020 before, at points 1.15° round from that line.
+#[test]
+fn two_cylinders_side_by_side_report_the_gap_between_them() {
+    for gap in [0.0, 0.001, 0.5] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "base": [0, 0, 0], "axis": [0, 0, 1], "operation": "new", "body_name": "A"}));
+        let b = json!({"radius": 5, "height": 20, "base": [10.0 + gap, 0, 0], "axis": [0, 0, 1], "operation": "new", "body_name": "B"});
+        run(&mut s, "solid.cylinder", b);
+        let c = run(&mut s, "inspect.clearance", json!({"clearance": 1}));
+        assert!((f(&c["near"][0]["distance_mm"]) - gap).abs() < 1e-6, "gap {gap}: {c}");
+    }
+}
