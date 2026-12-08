@@ -214,6 +214,9 @@ crates/solidcore-kernel/src/blend/blend_setback/curved.rs	graph_g1_curved	with_c
 crates/solidcore-kernel/src/blend/blend_setback/curved.rs	no_more_concave	with_capacity	1	open	Vec::with_capacity(c.control_points.len())	
 crates/solidcore-kernel/src/blend/blend_setback/curved.rs	t_det_with	int-rem	1	proven	(3 + c) % 2	constant non-zero divisor
 crates/solidcore-kernel/src/blend/blend_setback/graph.rs	fill_from	with_capacity	1	open	Vec::with_capacity(nets.len())	
+crates/solidcore-kernel/src/blend/blend_setback/graph.rs	graph_gk	chunks	1	proven	chunks_exact(unknowns)	unknowns = monomials(d).len() with d >= 3 (at least 10 monomials), so the chunk size is nonzero
+crates/solidcore-kernel/src/blend/blend_setback/graph.rs	graph_gk	chunks	2	proven	chunks_exact_mut(free)	free = zn.len(), and graph_gk returns for this degree first where affine.z is empty, so the chunk size is nonzero
+crates/solidcore-kernel/src/blend/blend_setback/graph.rs	graph_gk	chunks	3	proven	chunks_exact(free)	free = zn.len(), and graph_gk returns for this degree first where affine.z is empty, so the chunk size is nonzero
 crates/solidcore-kernel/src/blend/blend_setback/graph.rs	graph_gk	int-rem	1	open	m % n	
 crates/solidcore-kernel/src/blend/blend_setback/graph.rs	graph_gk	int-rem	2	open	(m + n - 1) % n	
 crates/solidcore-kernel/src/blend/blend_setback/graph.rs	graph_gk	int-rem	3	open	(m + 1) % n	

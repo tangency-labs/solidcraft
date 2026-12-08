@@ -197,7 +197,7 @@ fn error_path(e: &serde_path_to_error::Error<serde_json::Error>) -> String {
 
 /// The top-level property names of a schema, following `allOf`/`anyOf`/`oneOf` and `$ref`s
 /// into the root's `$defs`.
-pub(crate) fn schema_keys(root: &Value) -> BTreeSet<String> {
+pub fn schema_keys(root: &Value) -> BTreeSet<String> {
     fn walk(root: &Value, node: &Value, out: &mut BTreeSet<String>, depth: usize) {
         if depth > 16 {
             return;
