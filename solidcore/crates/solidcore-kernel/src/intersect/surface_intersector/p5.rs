@@ -1336,6 +1336,72 @@ mod tests {
         Extent2d::from_bounds(u - 0.1, v - 0.1, u + 0.1, v + 0.1)
     }
 
+    #[test]
+    fn a_cylinder_and_ring_crossing_reaches_both_contacts() {
+        use crate::surface::cone::Cone;
+        use crate::surface::torus::{Torus, TorusOptions};
+
+        let k = &Kernel::default();
+        let mut cylinder = Cone::new_cylinder_bounded(
+            Vec3::new(0.0, 0.0, 200.0),
+            Vec3::Y,
+            Vec3::Z,
+            30.0,
+            0.0,
+            360.0,
+            300.0,
+            false,
+            false,
+            true,
+        );
+        cylinder.make_nurb(k).unwrap();
+        let cylinder = Surface::from(cylinder);
+        let mut torus = Torus::new(
+            k,
+            Vec3::ZERO,
+            Vec3::Z,
+            Vec3::X,
+            Extent2d::from_bounds(0.0, 90.0, 360.0, 450.0),
+            200.0,
+            30.0,
+            TorusOptions::default(),
+        )
+        .unwrap();
+        torus.make_nurb(k).unwrap();
+        let torus = Surface::from(torus);
+        let tol = 5e-6;
+        let result = cylinder
+            .global_surface_intersect(
+                k,
+                &cylinder.natural_uv_domain_with_nurb(k).unwrap(),
+                &torus,
+                &torus.natural_uv_domain_with_nurb(k).unwrap(),
+                [true, true],
+                Some(tol),
+                None,
+            )
+            .unwrap();
+
+        // The shared profile has x = 0. The other branch has x² = 4R(200 - z)
+        // and meets the profile where z = 200, at y = ±30.
+        let mut ends = Vec::new();
+        for curve in &result.curves_3d {
+            let interval = curve.natural_interval();
+            let mid = 0.5 * (interval.min() + interval.max());
+            if curve.evaluate_point(k, mid).unwrap().x > tol {
+                ends.push(curve.evaluate_point(k, interval.min()).unwrap());
+                ends.push(curve.evaluate_point(k, interval.max()).unwrap());
+            }
+        }
+        for y in [-30.0, 30.0] {
+            let contact = Vec3::new(0.0, y, 200.0);
+            assert!(
+                ends.iter().any(|end| end.distance(contact) <= tol),
+                "crossing must end at {contact:?}, got {ends:?}"
+            );
+        }
+    }
+
     /// The cut of fuzz seed 141 (SolidCraft's boolean regression): a R10 sphere about
     /// (22.5, -10, -12.5) against a R22.5 cylinder about z whose seam is at +x. They meet in a
     /// closed curve that touches the seam at (22.5, 0, -12.5) and stays inside the domain. Its
