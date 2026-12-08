@@ -160,50 +160,11 @@ pub(crate) fn leaving_on(vertices: [u32; 2], curve: &Curve, interval: [f64; 2], 
     }
 }
 
-/// The unit tangent of a record curve at `t`, along increasing `t`.
+/// The unit tangent of a record curve at `t`, along increasing `t` (solidcore's derivative,
+/// [`solidcore_ops::eval_curve::ExactCurve::derivative`]).
 pub(crate) fn curve_tangent(c: &Curve, t: f64) -> Option<Vec3> {
-    curve_derivative(c, t)?.normalized().filter(|d| d.is_finite())
-}
-
-/// The first derivative of a record curve at `t` (of an intersection curve: its unit tangent).
-pub(crate) fn curve_derivative(c: &Curve, t: f64) -> Option<Vec3> {
-    if !t.is_finite() {
-        return None;
-    }
-    let d = match c {
-        Curve::Line { start, end } => v3(*end) - v3(*start),
-        Curve::Circle { frame, radius } => {
-            let (s, co) = t.sin_cos();
-            (v3(frame.y_axis) * co - v3(frame.x_axis) * s) * *radius
-        }
-        Curve::Ellipse { frame, radii } => {
-            let (s, co) = t.sin_cos();
-            v3(frame.y_axis) * (radii[1] * co) - v3(frame.x_axis) * (radii[0] * s)
-        }
-        Curve::Polyline { points } => {
-            let last = points.len().checked_sub(2)?;
-            let i = (t.max(0.0).floor() as usize).min(last);
-            v3(*points.get(i + 1)?) - v3(*points.get(i)?)
-        }
-        Curve::Spline { .. } | Curve::RationalSpline { .. } => match CurveEval::new(c).ok()? {
-            CurveEval::Spline(s) => solidcraft_geom::tess::from_kernel(s.eval(t)?.1),
-            _ => return None,
-        },
-        Curve::SurfaceIntersection { surfaces, leader, .. } => {
-            // Along both surfaces: square to both normals, on the leader's side.
-            let p = CurveEval::new(c).ok()?.point(t)?;
-            let normal = |s: &Surface| -> Option<Vec3> {
-                let e = SurfaceEval::new(s).ok()?;
-                let uv = e.project(p, None, f64::INFINITY)?;
-                let (_, su, sv) = e.derivs(uv[0], uv[1])?;
-                Some(su.cross(sv))
-            };
-            let along = normal(&surfaces[0])?.cross(normal(&surfaces[1])?);
-            let along = along.normalized()?;
-            if along.dot(curve_tangent(leader, t)?) < 0.0 { along * -1.0 } else { along }
-        }
-    };
-    d.is_finite().then_some(d)
+    let d = solidcore_ops::eval_curve::ExactCurve::new(c).ok()?.derivative(t)?;
+    v3(d).normalized().filter(|d| d.is_finite())
 }
 
 /// Curvature-continuous (G2) fillets: each section is SMLib's G2 blend curve between the contact
