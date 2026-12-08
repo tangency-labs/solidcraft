@@ -11337,7 +11337,7 @@ fn visible_models_switches_active_session_on_restore_and_settings_sync() {
     app.agent_chat.model = "carbon".into();
     let calls_legacy = script.calls().len();
     script.report(Event::Models {
-        models: vec![
+        available: vec![
             acp::ModelInfo { id: "carbon".into(), name: "Carbon".into(), description: String::new() },
             acp::ModelInfo { id: "neon".into(), name: "Neon".into(), description: String::new() },
         ],
