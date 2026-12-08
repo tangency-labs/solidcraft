@@ -935,19 +935,69 @@ fn break_link_makes_normal_geometry() {
     assert!(s.execute("sketch.break_link", &json!({"link": "j99"})).is_err());
 }
 
-/// Trim refuses projected edges until Break Link; the message names that command (#8979).
+/// A box_part sketch on its top face (a 40 x 30 projected loop) and the id of the projected edge
+/// along y = 0, the one along x = 40, and the sketch.
+fn top_face_sketch(s: &mut Session) -> (u64, String, String) {
+    box_part(s);
+    run(s, "sketch.create", json!({"plane": {"face": [20, 15, 20]}}));
+    let sid = s.active_sketch.unwrap();
+    let si = inspect(s);
+    let edge = |on: usize, v: f64| {
+        linked_curves(&si)
+            .iter()
+            .find(|c| (c["start_at"][on].as_f64().unwrap() - v).abs() < 1e-9 && (c["end_at"][on].as_f64().unwrap() - v).abs() < 1e-9)
+            .map(|c| c["id"].as_str().unwrap().to_string())
+            .unwrap()
+    };
+    (sid, edge(1, 0.0), edge(0, 40.0))
+}
+
+/// The evaluated sketch (links refreshed, solved) of sketch `id`.
+fn evaluated(s: &Session, id: u64) -> solidcraft_sketch::Sketch {
+    s.model.state().sketch(id).unwrap().sketch.clone()
+}
+
+/// The two end positions of a line, ordered by x.
+fn piece_ends(sk: &solidcraft_sketch::Sketch, id: &str) -> [[f64; 2]; 2] {
+    let c = &sk.curves[sk.curve_index(id).unwrap()];
+    let solidcraft_sketch::CurveKind::Line { a, b } = c.kind else { panic!("{id} is not a line") };
+    let (a, b) = (sk.point(a).unwrap(), sk.point(b).unwrap());
+    if a.x <= b.x { [[a.x, a.y], [b.x, b.y]] } else { [[b.x, b.y], [a.x, a.y]] }
+}
+
+/// Trim works on a projected edge and the result stays live (#8979): the edge stays whole in its
+/// link, hidden, and the kept piece is a curve of the sketch that follows it. This was a refusal
+/// that told the user to Break Link first.
 #[test]
-fn trim_refuses_projected_edges_until_break_link() {
+fn trim_keeps_projected_edge_live() {
     let mut s = Session::default();
-    box_part(&mut s);
-    let r = run(&mut s, "sketch.create", json!({"plane": {"face": [20, 15, 20]}}));
-    let link = r["projected"].as_str().unwrap().to_string();
-    let curve = linked_curves(&inspect(&mut s))[0]["id"].as_str().unwrap().to_string();
-    let err = s.execute("sketch.trim", &json!({"curve": curve, "at": [20, 15]})).unwrap_err().to_string();
-    assert!(err.contains("Break Link"), "{err}");
-    assert!(err.contains("projected"), "{err}");
-    run(&mut s, "sketch.break_link", json!({"link": link}));
-    run(&mut s, "sketch.trim", json!({"curve": curve, "at": [20, 15]}));
+    let (sid, bottom, right) = top_face_sketch(&mut s);
+    // A line 30 mm from the face's right edge, crossing the bottom edge at x = 10.
+    run(&mut s, "sketch.line", json!({"points": [[10, -5], [10, 10]], "ids": ["cut"]}));
+    for end in ["cut.start", "cut.end"] {
+        run(&mut s, "sketch.dimension", json!({"entities": [end, right], "value": 30}));
+    }
+    let r = run(&mut s, "sketch.trim", json!({"curve": bottom, "at": [5, 0]}));
+    assert!(r["result"]["trimmed"].is_string(), "{r}");
+    let piece = r["result"]["trimmed"].as_str().unwrap().to_string();
+    assert_ne!(piece, bottom, "the kept piece is the sketch's own curve, with a new id");
+    let sk = s.doc.sketch(sid).unwrap();
+    let source = &sk.curves[sk.curve_index(&bottom).unwrap()];
+    assert!(source.link.is_some() && source.construction, "the source stays in its link, as construction");
+    assert!(sk.cut_source_of(sk.curve_index(&bottom).unwrap()));
+    assert!(!crate::view::sketch_curve_visible(sk, sk.curve_index(&bottom).unwrap()), "and is not drawn or picked");
+    let kept = &sk.curves[sk.curve_index(&piece).unwrap()];
+    assert!(kept.link.is_none() && kept.cut_from.as_deref() == Some(bottom.as_str()));
+    let [a, b] = piece_ends(sk, &piece);
+    assert!((a[0] - 10.0).abs() < 1e-6 && a[1].abs() < 1e-6 && (b[0] - 40.0).abs() < 1e-6 && b[1].abs() < 1e-6, "{a:?} {b:?}");
+    // Flex: the face's edge moves, and the piece's ends stay on their crossings.
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.change", json!({"name": "width", "expression": "50 mm"}));
+    let sk = evaluated(&s, sid);
+    let [a, b] = piece_ends(&sk, &piece);
+    assert!((a[0] - 20.0).abs() < 1e-6 && a[1].abs() < 1e-6, "the cut end follows the crossing: {a:?}");
+    assert!((b[0] - 50.0).abs() < 1e-6 && b[1].abs() < 1e-6, "the far end follows the model: {b:?}");
+    assert_eq!(sk.curves[sk.curve_index(&piece).unwrap()].id, piece);
 }
 
 /// The sketch's curves as evaluated (after its links were refreshed): (id, construction).

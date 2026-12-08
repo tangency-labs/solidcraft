@@ -207,6 +207,38 @@ fn curve_arg(sk: &Sketch, p: &Value, cmd: &str) -> Result<usize> {
 }
 
 fn curve_by_id(sk: &Sketch, id: &str, cmd: &str) -> Result<usize> {
+    curve_by_id_with(sk, id, cmd, false)
+}
+
+/// [`curve_arg`] for Trim, Extend and Break, which also take a projected (linked) curve and cut
+/// a live copy of it (#8979, [`detach_linked`]).
+fn live_curve_arg(sk: &Sketch, p: &Value, cmd: &str) -> Result<usize> {
+    let id = str_(p, "curve").ok_or_else(|| bad(cmd, "`curve` must be a curve id"))?;
+    curve_by_id_with(sk, id, cmd, true)
+}
+
+/// Why a linked curve cannot be cut live: its link is lost, it is text or a free-form curve
+/// (`split_at` cannot cut those yet), or it is the hidden source of pieces already cut from it.
+fn refuse_unlive(sk: &Sketch, ci: usize, cmd: &str) -> Result<()> {
+    let Some(curve) = sk.curves.get(ci) else { return Ok(()) };
+    let id = &curve.id;
+    if sk.is_text_curve(ci) {
+        return Err(bad(cmd, format!("`{id}` is text from a link: use Break Link on it first")));
+    }
+    if curve.link.as_deref().and_then(|l| sk.link(l)).is_some_and(|l| l.lost) {
+        return Err(bad(cmd, format!("`{id}` is projected from a link that is lost: use Repair Link or Break Link on it first")));
+    }
+    if curve.kind.is_freeform() || matches!(curve.kind, CurveKind::Conic { .. }) {
+        return Err(bad(cmd, format!("`{id}` is a projected spline, ellipse or conic, which cannot be cut live yet: use Break Link on it first")));
+    }
+    if sk.cut_source_of(ci) {
+        let pieces: Vec<&str> = sk.curves.iter().filter(|c| c.cut_from.as_deref() == Some(id.as_str())).map(|c| c.id.as_str()).collect();
+        return Err(bad(cmd, format!("`{id}` is projected from the model and already cut into {}: edit those pieces", pieces.join(", "))));
+    }
+    Ok(())
+}
+
+fn curve_by_id_with(sk: &Sketch, id: &str, cmd: &str, live: bool) -> Result<usize> {
     let c = sk.curve_index(id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?;
     if sk.is_control_polygon_segment(c) {
         return Err(bad(cmd, "control polygon sides cannot be trimmed, split, or extended"));
@@ -215,13 +247,17 @@ fn curve_by_id(sk: &Sketch, id: &str, cmd: &str) -> Result<usize> {
         return Err(bad(cmd, "spline tangent construction lines cannot be trimmed, split, or extended"));
     }
     if sk.is_linked_curve(c) {
-        let action = match cmd {
-            "sketch.trim" => "Trim",
-            "sketch.extend" => "Extend",
-            "sketch.break" => "Break",
-            _ => "edit",
-        };
-        return Err(bad(cmd, format!("`{id}` is projected from the model — use Break Link on it, then {action} again")));
+        if live {
+            refuse_unlive(sk, c, cmd)?;
+        } else {
+            let action = match cmd {
+                "sketch.trim" => "Trim",
+                "sketch.extend" => "Extend",
+                "sketch.break" => "Break",
+                _ => "edit",
+            };
+            return Err(bad(cmd, format!("`{id}` is projected from the model — use Break Link on it, then {action} again")));
+        }
     }
     if sk.is_freeform_offset_output(id)
         || sk.offsets.iter().filter_map(|offset| offset.topology.as_ref()).any(|topology| topology.roles.iter().any(|role| role.output == id))
@@ -230,6 +266,65 @@ fn curve_by_id(sk: &Sketch, id: &str, cmd: &str) -> Result<usize> {
     }
     super::sketch_group::refuse_members(sk, &[id.to_string()], cmd)?;
     Ok(c)
+}
+
+/// Make a projected (linked) curve live-cuttable (#8979): it stays whole in its link, as hidden
+/// construction, and a sketch-owned copy of it takes its place, tied to it by ordinary
+/// constraints, so Trim, Extend and Break run on the copy as on any curve and the pieces follow
+/// the link when it rebuilds. Returns the copy's index, or `ci` itself for a curve that is not
+/// linked. A curve already cut once has pieces of its own, which are edited directly.
+fn detach_linked(sk: &mut Sketch, ci: usize, cmd: &str) -> Result<usize> {
+    if !sk.is_linked_curve(ci) {
+        return Ok(ci);
+    }
+    refuse_unlive(sk, ci, cmd)?;
+    let src = sk.curves.get(ci).cloned().ok_or_else(|| bad(cmd, "curve"))?;
+    let here = |sk: &Sketch, p: usize| sk.point(p).ok_or_else(|| bad(cmd, "the projected curve's point is missing"));
+    let (kind, prefix, joins, equal) = match src.kind {
+        CurveKind::Line { a, b } => {
+            let (pa, pb) = (here(sk, a)?, here(sk, b)?);
+            let (na, nb) = (sk.add_point(pa, None)?, sk.add_point(pb, None)?);
+            (CurveKind::Line { a: na, b: nb }, "l", vec![(na, a), (nb, b)], true)
+        }
+        CurveKind::Arc { c, a, b } => {
+            let (pc, pa, pb) = (here(sk, c)?, here(sk, a)?, here(sk, b)?);
+            let (nc, na, nb) = (sk.add_point(pc, None)?, sk.add_point(pa, None)?, sk.add_point(pb, None)?);
+            (CurveKind::Arc { c: nc, a: na, b: nb }, "a", vec![(nc, c), (na, a), (nb, b)], false)
+        }
+        CurveKind::Circle { c, r } => {
+            let nc = sk.add_point(here(sk, c)?, None)?;
+            (CurveKind::Circle { c: nc, r }, "c", vec![(nc, c)], false)
+        }
+        _ => return Err(bad(cmd, "not supported yet for ellipses, splines and conics")),
+    };
+    let id = sk.fresh(prefix)?;
+    sk.curves.push(Curve {
+        id: id.clone(),
+        kind,
+        construction: src.construction,
+        reversed: src.reversed,
+        link: None,
+        centerline: src.centerline,
+        fixed: false,
+        infinite: false,
+        spline_handle_of: None,
+        spline_control_polygon_of: None,
+        cut_from: Some(src.id.clone()),
+    });
+    let copy = sk.curves.len() - 1;
+    for (p, q) in joins {
+        add_c(sk, ConstraintKind::Coincident { p, q })?;
+    }
+    if equal {
+        add_c(sk, ConstraintKind::Collinear { a: copy, b: ci })?;
+    } else if matches!(src.kind, CurveKind::Circle { .. }) {
+        add_c(sk, ConstraintKind::Equal { a: copy, b: ci })?;
+    }
+    // The source no longer joins profiles or shows: its pieces stand for it.
+    if let Some(c) = sk.curves.get_mut(ci) {
+        c.construction = true;
+    }
+    Ok(copy)
 }
 
 /// Parameter of `p` on the bounded shape, ends included.
@@ -252,7 +347,7 @@ fn cut_points(sk: &Sketch, ci: usize, cmd: &str) -> Result<Vec<(f64, Vec2, usize
     let Some(sh) = sk.shape(ci) else { return Ok(Vec::new()) };
     let mut out: Vec<(f64, Vec2, usize)> = Vec::new();
     for (oi, _) in sk.curves.iter().enumerate() {
-        if oi == ci {
+        if oi == ci || sk.cut_source_of(oi) {
             continue;
         }
         let Some(other) = sk.shape(oi) else { continue };
@@ -348,6 +443,7 @@ fn split_at(sk: &mut Sketch, ci: usize, ts: &[f64], cmd: &str) -> Result<(Vec<us
     let sh = sk.shape(ci).ok_or_else(|| bad(cmd, "curve"))?;
     let kind = sk.curves.get(ci).map(|c| c.kind.clone()).ok_or_else(|| bad(cmd, "curve"))?;
     let construction = sk.curves.get(ci).is_some_and(|c| c.construction);
+    let cut_from = sk.curves.get(ci).and_then(|c| c.cut_from.clone());
     let mut pts = Vec::new();
     for t in ts {
         pts.push(sk.add_point(sh.point(*t), None)?);
@@ -366,6 +462,7 @@ fn split_at(sk: &mut Sketch, ci: usize, ts: &[f64], cmd: &str) -> Result<(Vec<us
             infinite: false,
             spline_handle_of: None,
             spline_control_polygon_of: None,
+            cut_from: cut_from.clone(),
         });
         pieces.push(sk.curves.len() - 1);
         Ok(())
@@ -639,7 +736,7 @@ enum TrimHoverOf {
 pub fn trim_hover(sk: &Sketch, curve: &str) -> Option<TrimHover> {
     let ci = sk.curve_index(curve)?;
     let c = sk.curves.get(ci)?;
-    if c.infinite {
+    if c.infinite || (sk.is_linked_curve(ci) && refuse_unlive(sk, ci, "sketch.trim").is_err()) {
         return None;
     }
     if c.kind.is_freeform() {
@@ -734,8 +831,12 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
         return reply(cmd, TrimResult { result: out, sketch: info, created: None, param_warnings: Vec::new() });
     }
     let at = pick_to_plane(s, p, cmd, pick)?;
+    if let Some(done) = trim_whole_projection(s, p, at, cmd)? {
+        return Ok(done);
+    }
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
-        let ci = curve_arg(sk, p, cmd)?;
+        let ci = live_curve_arg(sk, p, cmd)?;
+        let ci = detach_linked(sk, ci, cmd)?;
         let released = release_trim_offsets(sk, doc, ci, at, cmd)?;
         let (out, _) = remove_piece(sk, ci, at, cmd)?;
         if model_edit {
@@ -744,6 +845,34 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(out.released(released))
     })?;
     reply(cmd, TrimResult { result: out, sketch: info, created: None, param_warnings: Vec::new() })
+}
+
+/// A trim of a projected curve that nothing crosses takes all of it, as Delete does (#8979): the
+/// link stays for its other edges and leaves this one out. `None` when the curve is not such a
+/// curve, and the trim goes on.
+fn trim_whole_projection(s: &mut Session, p: &Value, at: Vec2, cmd: &str) -> Result<Option<Value>> {
+    let Some(id) = str_(p, "curve") else { return Ok(None) };
+    let Ok(sketch) = sketch_store::target(s, p, cmd) else { return Ok(None) };
+    let Ok(sk) = sketch_store::read(&s.doc, sketch) else { return Ok(None) };
+    let Some(ci) = sk.curve_index(id) else { return Ok(None) };
+    if !sk.is_linked_curve(ci) || refuse_unlive(sk, ci, cmd).is_err() || sk.curves.get(ci).is_some_and(|c| c.infinite) {
+        return Ok(None);
+    }
+    let Some(sh) = sk.shape(ci) else { return Ok(None) };
+    if !trim_cuts(sk, ci, cmd)?.around(sh.param(sh.project(at))).0.is_empty() {
+        return Ok(None);
+    }
+    let mut delete = p.clone();
+    if let Some(o) = delete.as_object_mut() {
+        o.remove("curve");
+        o.remove("at");
+        o.insert("entities".into(), Value::from(vec![id.to_string()]));
+        o.insert("preserve_projection_link".into(), Value::Bool(true));
+    }
+    let done = super::sketch::sketch_delete(s, &delete)?;
+    let sketch = done.get("sketch").cloned().unwrap_or(Value::Null);
+    let result = TrimOutcome::Deleted { deleted: id.to_string(), offset_released: Vec::new() };
+    reply(cmd, TrimResult { result, sketch, created: None, param_warnings: Vec::new() }).map(Some)
 }
 
 /// Which family of curve an offset Trim can release: lines, or circles and arcs (round).
@@ -5510,6 +5639,7 @@ fn copy_through(
             infinite,
             spline_handle_of: cu.spline_handle_of,
             spline_control_polygon_of: cu.spline_control_polygon_of,
+            cut_from: None,
         };
         curve_map.insert(cu.id, clone.id.clone());
         clones.push(clone);

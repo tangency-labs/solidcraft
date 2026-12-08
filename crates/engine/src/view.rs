@@ -977,6 +977,10 @@ pub fn sketch_curve_visible(sk: &Sketch, i: usize) -> bool {
     if c.spline_handle_of.is_some() || (c.spline_control_polygon_of.is_some() && sk.view.hide_control_polygons) {
         return false;
     }
+    // The linked source of a trimmed projection stays in its link, but its pieces stand for it.
+    if c.link.is_some() && sk.cut_source_of(i) {
+        return false;
+    }
     if c.link.is_some() && !sk.is_text_curve(i) {
         // A hidden link is left out of the view only (it still bounds profiles).
         return !sk.view.hide_projected && !c.link.as_deref().and_then(|l| sk.link(l)).is_some_and(|l| l.hidden);
