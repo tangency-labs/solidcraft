@@ -87,6 +87,9 @@ pub(crate) struct Finding {
     pub warns: Vec<String>,
     /// What got better (twice as fast, or fewer triangles), for the summary.
     pub better: Vec<String>,
+    /// A feature whose result changed with the same inputs and the same result numbers
+    /// ([`unversioned`]): fails, and no acceptance covers it.
+    pub unversioned: Option<String>,
     /// How many times as long the case took as on the base (the fastest runs), when both timed it.
     pub ratio: Option<f64>,
     /// A difference from main's older recorded run that main's build of the base could not check
@@ -184,8 +187,58 @@ pub(crate) fn needs_confirming(pr: &Value, base: &Value) -> bool {
 
 /// Compare one case's result with its base's. `pr_runs` and `base_runs` are its times, the first
 /// run's and the confirming runs' (only the first when it needed no confirming).
+/// The result-version check: a feature whose result this build makes otherwise than main, with the
+/// same inputs, must carry a raised result number (`RESULT_VERSIONS` in
+/// crates/kernel/src/result_versions.rs). A model saved by one build is taken by another up to the
+/// first feature whose fingerprint differs or whose tag holds a number the other build does not
+/// have; past it everything is evaluated again, so only features before it are checked: the first
+/// whose bodies (`digest`) differ fails, with what to raise. Read from the `features` both runs
+/// recorded (no evaluation of its own); a run without them (a main from before the check) checks
+/// nothing.
+pub(crate) fn unversioned(pr: &Value, base: &Value) -> Option<String> {
+    let (now, then) = (pr["features"].as_array()?, base["features"].as_array()?);
+    let numbers = pr["result_versions"].as_object()?;
+    for (k, (p, b)) in now.iter().zip(then).enumerate() {
+        if p["fingerprint"] != b["fingerprint"] {
+            return None;
+        }
+        // Main's tag, as its saved model would keep it: a feature without one is evaluated again,
+        // and so is one whose number for a family is not this build's.
+        let tag = b["results"].as_object()?;
+        if tag.iter().any(|(family, n)| numbers.get(family) != Some(n)) {
+            return None;
+        }
+        if p["digest"] == b["digest"] {
+            continue;
+        }
+        let name = p["name"].as_str().unwrap_or("?");
+        let families: Vec<String> = tag.iter().map(|(f, n)| format!("{f} {n}")).collect();
+        return Some(if families.is_empty() {
+            format!(
+                "result changed without a new result number: feature {} ({name}) makes other bodies than on main from the same inputs, \
+                 and it calls no numbered kernel family, so a design saved by main would keep main's result for it. Change its \
+                 fingerprint (fingerprint() in crates/doc/src/eval.rs) for the feature kind whose code changed",
+                k + 1
+            )
+        } else {
+            let names: Vec<&str> = tag.keys().map(String::as_str).collect();
+            format!(
+                "result changed without a new result number: feature {} ({name}) makes other bodies than on main from the same inputs, \
+                 and the kernel families it calls keep their numbers ({}), so a design saved by main would keep main's result for it. \
+                 Raise the number of the family whose operations now give another result ({}) in RESULT_VERSIONS, \
+                 crates/kernel/src/result_versions.rs; if the feature's own code changed and not the kernel's, change its fingerprint \
+                 (fingerprint() in crates/doc/src/eval.rs) instead",
+                k + 1,
+                families.join(", "),
+                names.join(" or ")
+            )
+        });
+    }
+    None
+}
+
 pub(crate) fn compare(case: &str, pr: &Value, base: &Value, pr_runs: &[f64], base_runs: &[f64]) -> Finding {
-    let mut out = Finding { case: case.to_string(), ..Finding::default() };
+    let mut out = Finding { case: case.to_string(), unversioned: unversioned(pr, base), ..Finding::default() };
     // A case that does not run to its end on both builds, or whose status changed, has no time or
     // output to compare: its status is the rig's gate's to grade (KNOWN_FAILING, the ladder's
     // golden). One that now passes is worth saying.
@@ -431,11 +484,16 @@ pub(crate) fn verdict_with(
     let mut pass = true;
     let fail = if blocking { "**FAIL**" } else { "shown (not blocking)" };
     let failing: BTreeSet<&str> = findings.iter().filter(|f| !f.fails.is_empty()).map(|f| f.case.as_str()).collect();
-    let rows: Vec<&Finding> = findings.iter().filter(|f| !(f.fails.is_empty() && f.warns.is_empty() && f.better.is_empty())).collect();
+    let rows: Vec<&Finding> =
+        findings.iter().filter(|f| !(f.fails.is_empty() && f.warns.is_empty() && f.better.is_empty() && f.unversioned.is_none())).collect();
     let (mut fails, mut warns, mut better) = (0, 0, 0);
     let mut table = String::from("| Case | Result | Against main |\n|---|---|---|\n");
     for f in &rows {
-        let (result, what) = if !f.fails.is_empty() {
+        let (result, what) = if let Some(m) = &f.unversioned {
+            // No acceptance covers it: the fix is one number.
+            pass = false;
+            ("**FAIL**", std::iter::once(m.clone()).chain(f.fails.iter().cloned()).collect::<Vec<_>>().join("; "))
+        } else if !f.fails.is_empty() {
             match accepted.get(&f.case) {
                 Some(why) if covered(f, accepted) => ("accepted", format!("{} (accepted: {why})", f.fails.join("; "))),
                 Some(why) => {
@@ -479,6 +537,21 @@ pub(crate) fn verdict_with(
     }
     if !unaccepted.is_empty() {
         md += &explain_as(&unaccepted, recorded, blocking);
+    }
+    let unversioned = findings.iter().filter(|f| f.unversioned.is_some()).count();
+    if unversioned > 0 {
+        let _ = write!(
+            md,
+            "\n**Why {} fails on its result number.** A design keeps each feature's result when it is saved, tagged with the number \
+             of every kernel family (make, boolean, blend, offset, split, exchange) the feature called. Another build opens it at once \
+             with those results, up to the first feature whose inputs or numbers differ, and evaluates the rest. The case above makes \
+             another result for a feature whose inputs and numbers are the same as on main, so a design saved by main would show \
+             main's result for it, not this build's. **What to do:** raise the number the message names by one in `RESULT_VERSIONS` \
+             (crates/kernel/src/result_versions.rs) in this pull request. Designs then rebuild that family's features once when they \
+             open. If the change is the feature's own code and not the kernel's, change its fingerprint in fingerprint() \
+             (crates/doc/src/eval.rs) instead, so only that kind of feature is rebuilt.\n",
+            if unversioned == 1 { "this case".to_string() } else { format!("these {unversioned} cases") }
+        );
     }
     if !stale.is_empty() && blocking {
         let _ = write!(
@@ -691,7 +764,7 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
         }
         finding.case = rel(case);
         runs.push(json!({"case": rel(case), "pr_seconds": pr_runs, "base_seconds": base_runs, "pr_work": pr["work"]["calls"], "base_work": b["work"]["calls"],
-            "pr_mesh": pr["mesh"], "base_mesh": b["mesh"], "fails": finding.fails, "warns": finding.warns, "better": finding.better}));
+            "pr_mesh": pr["mesh"], "base_mesh": b["mesh"], "fails": finding.fails, "warns": finding.warns, "better": finding.better, "unversioned": finding.unversioned}));
         findings.push(finding);
     }
     let accepted = new_acceptances(&read_accepted(&o.accepted)?, o.accepted_base.as_deref().unwrap_or_default())?;
@@ -1088,6 +1161,11 @@ pub(crate) fn annotations_as(findings: &[Finding], accepted: &BTreeMap<String, S
     };
     debug_assert_eq!(level == "error", blocks(mode));
     let escape = |s: &str| s.replace('%', "%25").replace('\r', "%0D").replace('\n', "%0A");
+    let numbers = findings.iter().filter_map(|f| {
+        let m = f.unversioned.as_ref()?;
+        let title = escape(&format!("Result number: {}", f.case)).replace(':', "%3A").replace(',', "%2C");
+        Some(format!("::error title={title}::{}", escape(m)))
+    });
     findings
         .iter()
         .filter(|f| !f.fails.is_empty() && !covered(f, accepted))
@@ -1108,6 +1186,7 @@ pub(crate) fn annotations_as(findings: &[Finding], accepted: &BTreeMap<String, S
             };
             format!("::{level} title={title}::{}", escape(&message))
         })
+        .chain(numbers)
         .collect()
 }
 
@@ -2254,5 +2333,82 @@ case \"$*\" in *ungraded*) exec {base_stops} \"$@\";; *) exec {base_runs} \"$@\"
         assert!(md.contains("not slower or worse: remove its line"), "{md}");
         let (md, pass) = verdict("a", &[], &BTreeMap::new(), 0);
         assert!(pass && !md.contains("| Case |"), "{md}");
+    }
+
+    /// A run's features as the CLI records them: (fingerprint, tag, digest) each, with this
+    /// build's numbers.
+    fn features(numbers: Value, list: &[(&str, Value, &str)]) -> Value {
+        let features: Vec<Value> = list
+            .iter()
+            .enumerate()
+            .map(|(k, (fp, tag, digest))| json!({"name": format!("F{}", k + 1), "fingerprint": fp, "results": tag, "digest": digest}))
+            .collect();
+        json!({"status": "pass", "features": features, "result_versions": numbers})
+    }
+
+    #[test]
+    fn a_result_that_changes_needs_a_raised_number() {
+        let one = json!({"make": 1, "boolean": 1, "blend": 1});
+        let base = features(
+            one.clone(),
+            &[("a", json!({"make": 1}), "d1"), ("b", json!({"blend": 1, "boolean": 1}), "d2"), ("c", json!({"make": 1}), "d3")],
+        );
+        // The same bodies: nothing to say.
+        assert_eq!(unversioned(&base, &base), None);
+        // The fillet makes another result with the same inputs and numbers: it fails, naming its families.
+        let changed = features(
+            one.clone(),
+            &[("a", json!({"make": 1}), "d1"), ("b", json!({"blend": 1, "boolean": 1}), "x2"), ("c", json!({"make": 1}), "x3")],
+        );
+        let m = unversioned(&changed, &base).expect("fails");
+        assert!(
+            m.contains("feature 2 (F2)") && m.contains("blend 1, boolean 1") && m.contains("blend or boolean") && m.contains("RESULT_VERSIONS"),
+            "{m}"
+        );
+        assert!(cmp(&changed, &base).unversioned.is_some());
+        // Its blend number raised: a saved model is evaluated again from it, so it and all after it pass.
+        let raised = features(
+            json!({"make": 1, "boolean": 1, "blend": 2}),
+            &[("a", json!({"make": 1}), "d1"), ("b", json!({"blend": 2, "boolean": 1}), "x2"), ("c", json!({"make": 1}), "x3")],
+        );
+        assert_eq!(unversioned(&raised, &base), None);
+        // Another fingerprint (the feature's inputs, or its code's salt): evaluated again too.
+        let salted = features(
+            one.clone(),
+            &[("a", json!({"make": 1}), "d1"), ("b2", json!({"blend": 1, "boolean": 1}), "x2"), ("c2", json!({"make": 1}), "x3")],
+        );
+        assert_eq!(unversioned(&salted, &base), None);
+        // A number raised before it covers it, but one raised only for a family it did not call does not.
+        let first = features(
+            json!({"make": 2, "boolean": 1, "blend": 1}),
+            &[("a", json!({"make": 2}), "d1"), ("b", json!({"blend": 1, "boolean": 1}), "x2")],
+        );
+        assert_eq!(unversioned(&first, &base), None);
+        let other = features(
+            json!({"make": 1, "boolean": 1, "blend": 1, "split": 2}),
+            &[("a", json!({"make": 1}), "d1"), ("b", json!({"blend": 1, "boolean": 1}), "x2")],
+        );
+        assert!(unversioned(&other, &base).is_some());
+        // A feature main kept no tag for is evaluated again from there.
+        let untagged = features(one.clone(), &[("a", Value::Null, "d1"), ("b", json!({"blend": 1, "boolean": 1}), "d2")]);
+        assert_eq!(unversioned(&changed, &untagged), None);
+        // A feature that calls no numbered family is the feature's own code: its fingerprint.
+        let plain = features(one.clone(), &[("a", json!({}), "d1")]);
+        let moved = features(one, &[("a", json!({}), "x1")]);
+        assert!(unversioned(&moved, &plain).is_some_and(|m| m.contains("no numbered kernel family") && m.contains("fingerprint()")));
+        // A main from before the check recorded no features: nothing is checked.
+        assert_eq!(unversioned(&changed, &case(1.0, 1, 1, 1)), None);
+    }
+
+    #[test]
+    fn a_result_number_failure_fails_the_verdict_whatever_is_accepted() {
+        let f =
+            Finding { case: "a/x".into(), unversioned: Some("result changed without a new result number: feature 2".into()), ..Finding::default() };
+        let accepted: BTreeMap<String, String> = [("a/x".to_string(), "3x why".to_string())].into();
+        let (md, pass) = verdict("a", std::slice::from_ref(&f), &accepted, 1);
+        assert!(!pass && md.contains("**FAIL** | result changed without a new result number") && md.contains("RESULT_VERSIONS"), "{md}");
+        let notes = annotations(std::slice::from_ref(&f), &BTreeMap::new());
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].starts_with("::error title=Result number%3A a/x::result changed"), "{}", notes[0]);
     }
 }

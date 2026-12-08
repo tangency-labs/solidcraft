@@ -54,6 +54,14 @@ impl ExactSurface {
         self.0.partials(u, v).map(|d| record_table(&d))
     }
 
+    /// The first three derivatives of the parameter line `uv + t * direction` on an open spline
+    /// ([`SurfaceEval::spline_line_derivatives`]); `None` on any other surface.
+    pub fn spline_line_derivatives(&self, uv: [f64; 2], direction: [f64; 2]) -> Option<[Vec3; 3]> {
+        self.0
+            .spline_line_derivatives(uv, direction)
+            .map(|d| d.map(record_vec3))
+    }
+
     /// The parameters of `p`, a point within `accept` of the surface, from `near` when given.
     pub fn project(&self, p: Vec3, near: Option<[f64; 2]>, accept: f64) -> Option<[f64; 2]> {
         self.0.project(vec3(p), near, accept)
