@@ -125,6 +125,9 @@ fn check(v: f64, want: f64) {
 /// face-owned surfaces. Since `brep_volume` closes tolerant edges' gaps (#16735), +6.1e-5
 /// from the closed form with and without the flag (it was 10400.212799740975 and
 /// 10400.212799756418, +4.26e-4: the old integrator's leak, each move checked on the body).
+/// Since the offset of a surface of revolution is its base's circles turned (#28775), within
+/// 1e-14 of exact rather than a general net within its tolerance, the volume is the closed
+/// form's with and without the flag (it was 10400.212434834219, +6.1e-5).
 #[test]
 fn shelled_plate_with_solidcraft_fixes() {
     let mut fixes = solidcraft_fixes();
@@ -135,7 +138,7 @@ fn shelled_plate_with_solidcraft_fixes() {
     fixes.linear_sweep_arc_is_cylinder = false;
     check(
         shelled_volume(&fixes, 10400.212799756418),
-        10400.212434834219,
+        10400.212373846494,
     );
 }
 
@@ -146,11 +149,13 @@ fn shelled_plate_with_solidcraft_fixes() {
 /// certified offset became the default (#13827), as above; the flag now moves the volume
 /// by 3.1e-10 relative. Since `brep_volume` closes tolerant edges' gaps (#16735), +5.8e-5
 /// and +6.4e-5 (it was 10400.212857439197 and 10400.212854198868), each move checked
-/// within the old integrator's leak bound on the body ([`shelled_volume`]).
+/// within the old integrator's leak bound on the body ([`shelled_volume`]). Since the offset
+/// of a surface of revolution is its base's circles turned (#28775), the closed form's, as
+/// above (it was 10400.212438244882, +6.4e-5).
 #[test]
 fn shelled_plate_with_the_defaults() {
     check(
         shelled_volume(&UpstreamFixes::default(), 10400.212854198868),
-        10400.212438244882,
+        10400.212373846494,
     );
 }
