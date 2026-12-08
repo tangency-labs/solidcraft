@@ -9,9 +9,11 @@ repository = "https://github.com/tangency-labs/solidcore"
 keywords = ["cad", "nurbs", "b-spline"]
 categories = ["mathematics"]
 
-# Layers §3: a kernel-neutral crate depends on no kernel and no geometry crate. This one has no
-# dependencies at all: its functions take knots and parameters as plain numbers.
+# Layers §3: a kernel-neutral crate depends on no kernel and no geometry crate. Its functions take
+# knots and parameters as plain numbers; its one dependency is `solidcore-numerics`, for the one-ulp
+# steps (`next_up`/`next_down`) its rim gap bound rounds outward with.
 [dependencies]
+solidcore-numerics = { version = "0.1.0", path = "../solidcore-numerics" }
 
 [lints]
 workspace = true

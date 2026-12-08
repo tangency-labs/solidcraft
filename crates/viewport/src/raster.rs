@@ -478,20 +478,7 @@ fn kept_span(at: Vec3, dir: Vec3, clip: &[(Vec3, f64)], margin: f64) -> Option<S
 /// signed distance along that normal at the ray origin. Supplying ray-relative
 /// distances also works for a small part placed far from world zero.
 pub fn section_ray_span(dir: Vec3, planes: impl IntoIterator<Item = (Vec3, f64)>) -> Option<([f64; 2], Option<usize>)> {
-    let mut s = Span { lo: f64::NEG_INFINITY, hi: f64::INFINITY, by: None };
-    for (k, (n, r)) in planes.into_iter().take(crate::MAX_SECTION_PLANES).enumerate() {
-        let dn = n.dot(dir);
-        if dn.abs() < 1e-12 {
-            if r < 0.0 {
-                return None;
-            }
-        } else if dn > 0.0 {
-            s.hi = s.hi.min(r / dn);
-        } else if r / dn > s.lo {
-            (s.lo, s.by) = (r / dn, Some(k));
-        }
-    }
-    (s.lo < s.hi).then_some(([s.lo, s.hi], s.by))
+    cad_geom::section::ray_span(dir, planes.into_iter().take(crate::MAX_SECTION_PLANES))
 }
 
 /// The part of segment `p`–`q` the section keeps: what lies inside every plane (within
@@ -586,13 +573,11 @@ mod tests {
     use cad_mesh::Mesh;
     use std::sync::Arc;
 
-    /// Lines are cut by the section in 3D: the kept piece ends on the plane.
     #[test]
-    fn section_ray_span_retains_the_entry_plane_and_both_limits() {
-        assert_eq!(section_ray_span(Vec3::X, []), Some(([f64::NEG_INFINITY, f64::INFINITY], None)));
-        assert_eq!(section_ray_span(Vec3::X, [(Vec3::X, 4.0), (-Vec3::X, -1.0)]), Some(([1.0, 4.0], Some(1))));
-        assert_eq!(section_ray_span(Vec3::X, [(Vec3::X, 1.0), (-Vec3::X, -2.0)]), None);
-        assert_eq!(section_ray_span(Vec3::Y, [(Vec3::X, -1.0)]), None);
+    fn section_ray_uses_only_the_planes_the_viewport_can_show() {
+        let visible = [(Vec3::X, 4.0); MAX_SECTION_PLANES];
+        let planes = visible.into_iter().chain([(-Vec3::X, -5.0)]);
+        assert_eq!(section_ray_span(Vec3::X, planes), Some(([f64::NEG_INFINITY, 4.0], None)));
     }
 
     #[test]

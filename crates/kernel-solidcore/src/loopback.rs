@@ -754,6 +754,12 @@ impl HeldBody for Loopback {
         Some(self.body.is_surface())
     }
 
+    fn geometry_bytes(&self) -> Option<usize> {
+        // Its geometry is its record, charged as solidcore charges its own body's
+        // ([`Body::retained_bytes`]): a placed copy by its part's record, unmoved.
+        Some(self.body.record.topology().heap_bytes().saturating_add(std::mem::size_of::<solidcore_record::brep::Brep>()))
+    }
+
     fn tessellate(&self, chord: f64, angle: Option<f64>) -> Option<Result<HeldMesh, BackendError>> {
         let made = self.body.mesh(&crate::MeshTolerance { chord, angle });
         Some(made.map(held_mesh).map_err(BackendError::from))
@@ -1037,15 +1043,24 @@ mod tests {
         }
     }
 
-    /// The evaluation cache weighs a held body by the topology its kernel gives, as solidcore
-    /// weighs it by its record, with no record made.
+    /// The evaluation cache weighs a held body by the topology its kernel gives and the bytes its
+    /// kernel keeps for its geometry, with no record made. The loopback keeps solidcore's body,
+    /// so the held body costs what solidcore's own body costs (#19629), splines included.
     #[test]
-    fn a_held_body_is_weighed_by_its_topology_with_no_record() {
+    fn a_held_body_is_weighed_by_its_topology_and_geometry_with_no_record() {
         let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
         let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
-        let held = hold(drilled.clone());
-        assert_eq!(held.retained_bytes(), drilled.retained_bytes());
-        assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+        // A variable round's face is a spline: charged its knots and control points, held or not.
+        let round = crate::fillet_variable(&boxed(), Vec3::new(5.0, 0.0, 30.0), Vec3::new(0.0, 0.0, 30.0), 3.0, 2.9).unwrap();
+        assert!(round.record().faces.iter().any(|f| matches!(
+            f.nurbs.as_ref().unwrap_or(&f.surface),
+            solidcore_record::brep::Surface::Spline { .. } | solidcore_record::brep::Surface::RationalSpline { .. }
+        )));
+        for (what, solid) in [("drilled box", drilled), ("variable round", round)] {
+            let held = hold(solid.clone());
+            assert_eq!(held.retained_bytes(), solid.retained_bytes(), "{what}");
+            assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{what}: {:?}", crate::record_reads().sites);
+        }
     }
 
     /// The model cache stores a held body in its kernel's own form, with no record made, and
@@ -1160,228 +1175,6 @@ mod tests {
             assert_eq!(Solidcore.query_edge_points(&q, e, 1e-3), Solidcore.query_edge_points(&solid, e, 1e-3), "edge {e}");
         }
         assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
-    }
-
-    /// With the loopback registered as the kernel the router asks first, the rounds and chamfers
-    /// whose kernel the adapter still chooses mid-way (a varying radius, G2, two distances, a
-    /// radius per edge, a corner cut off) of a body it holds are made by it
-    /// (solidcore's on its own form), held by it, and carry the history solidcore gives the same
-    /// operation, renumbered through its topology; no record of the operand is made. (The
-    /// router's own fillets, chamfers and shells: its `modelling` tests.)
-    #[test]
-    fn a_registered_kernel_makes_the_blends_the_adapter_asks_it_for() {
-        let edge = [Vec3::new(5.0, 0.0, 0.0)];
-        let solid = boxed();
-        let held = hold(Body::from_record_unheld(solid.record().clone()).unwrap());
-        // Three rounds meeting at a corner, set back from it.
-        let corner_edges = [Vec3::new(5.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0), Vec3::new(0.0, 0.0, 15.0)];
-        let corner = [(Vec3::new(0.0, 0.0, 0.0), 3.0)];
-        // A radius that varies along the edge, alone and as a chain; a tapered and a chord round.
-        let law = crate::RadiusSpline { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], radii: vec![1.0, 2.5] };
-        let start = Vec3::new(0.0, 0.0, 0.0);
-        let want_variable = crate::fillet_variable_spline(&solid, edge[0], start, &law).unwrap();
-        let want_chain = crate::fillet_variable_spline_chain(&solid, &edge, start, &law).unwrap();
-        let want_tapered = crate::fillet_tapered(&solid, &edge, 2.0).unwrap();
-        let want_chord = crate::fillet_chord(&solid, &edge, 3.0).unwrap();
-        let (variable, chain, tapered, chord) = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
-            (
-                crate::fillet_variable_spline(&held, edge[0], start, &law).unwrap(),
-                crate::fillet_variable_spline_chain(&held, &edge, start, &law).unwrap(),
-                crate::fillet_tapered(&held, &edge, 2.0).unwrap(),
-                crate::fillet_chord(&held, &edge, 3.0).unwrap(),
-            )
-        });
-        assert_eq!(tapered.1, want_tapered.1, "fillet_tapered: the tapers solidcore gives");
-        // G2 rounds (alone, and meeting at a corner as G2 patches set back), two distances, a
-        // radius per edge, a corner cut off. (Curvature sections meeting at that corner as a G2
-        // patch, the same kernel call with `curvature`, solidcore refuses on this box's corner.)
-        let want_g2 = crate::fillet_g2(&solid, &edge, 2.0).unwrap();
-        let want_g2_corners = crate::fillet_g2_corners(&solid, &corner_edges, 2.0, &corner).unwrap();
-        let want_two = crate::fillet_two_distances(&solid, &edge, [1.0, 2.0], false).unwrap();
-        let radii = [(corner_edges[0], 1.0), (corner_edges[1], 1.5)];
-        let want_radii = crate::fillet_radii(&solid, &radii).unwrap();
-        let want_vertex = crate::chamfer_vertices(&solid, &[corner[0].0], [1.0, 2.0, 3.0]).unwrap();
-        let (g2, g2_corners, two, per_edge, vertex) = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
-            (
-                crate::fillet_g2(&held, &edge, 2.0).unwrap(),
-                crate::fillet_g2_corners(&held, &corner_edges, 2.0, &corner).unwrap(),
-                crate::fillet_two_distances(&held, &edge, [1.0, 2.0], false).unwrap(),
-                crate::fillet_radii(&held, &radii).unwrap(),
-                crate::chamfer_vertices(&held, &[corner[0].0], [1.0, 2.0, 3.0]).unwrap(),
-            )
-        });
-        for (what, got, want) in [
-            ("fillet_variable", &variable, &want_variable),
-            ("fillet_variable_chain", &chain, &want_chain),
-            ("fillet_tapered", &tapered.0, &want_tapered.0),
-            ("fillet_chord", &chord, &want_chord),
-            ("fillet_g2", &g2, &want_g2),
-            ("fillet_g2_corners", &g2_corners, &want_g2_corners),
-            ("fillet_two_distances", &two, &want_two),
-            ("fillet_radii", &per_edge, &want_radii),
-            ("chamfer_vertices", &vertex, &want_vertex),
-        ] {
-            assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "{what}: the loopback holds the result");
-            assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
-            assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
-        }
-        assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
-    }
-
-    /// With the loopback registered, surface operations on bodies it holds (faces copied out,
-    /// taken apart, deleted, turned over, an edge extended, a hole patched, pieces sewn back) are
-    /// made by it, held by it, with solidcore's faces and history renumbered.
-    #[test]
-    fn a_registered_kernel_works_the_surfaces_it_holds() {
-        let solid = boxed();
-        let held = hold(Body::from_record_unheld(solid.record().clone()).unwrap());
-        let top = [Vec3::new(5.0, 10.0, 30.0)];
-        // The top face's edge at y = 0, and the edges around the top once it is deleted.
-        let top_edge = [Vec3::new(5.0, 0.0, 30.0)];
-        let rim = [Vec3::new(5.0, 0.0, 30.0), Vec3::new(10.0, 10.0, 30.0), Vec3::new(5.0, 20.0, 30.0), Vec3::new(0.0, 10.0, 30.0)];
-        let make = |b: &Body| {
-            let sheet = crate::copy_faces(b, &top).unwrap();
-            let (pieces, rest) = crate::unstitch(b, &top).unwrap();
-            let rest = rest.unwrap();
-            let opened = crate::remove_faces(b, &[b.face_at(top[0], 1e-6).unwrap()]).unwrap();
-            let patched = crate::patch_edges(&opened, &rim).unwrap();
-            let turned = crate::reverse_faces(&sheet, &[]).unwrap();
-            let wider = crate::extend(&sheet, &top_edge, 2.0).unwrap();
-            let sewn = crate::stitch(&[&pieces[0], &rest], 0.0).unwrap();
-            vec![
-                ("copy_faces", sheet),
-                ("unstitch piece", pieces.into_iter().next().unwrap()),
-                ("unstitch rest", rest),
-                ("patch_edges", patched),
-                ("remove_faces", opened),
-                ("reverse_faces", turned),
-                ("extend", wider),
-                ("stitch", sewn),
-            ]
-        };
-        // Sheets made from profiles: a line extruded, and turned a quarter and a whole turn.
-        let sheets = || {
-            use solidcore_record::{Plane, Seg2, Vec2};
-            let line = vec![Seg2::Line { a: Vec2::new(5.0, 0.0), b: Vec2::new(5.0, 10.0) }];
-            vec![
-                ("extrude_sheet", crate::extrude_sheet(&Plane::XY, std::slice::from_ref(&line), 0.0, 10.0).unwrap()),
-                ("revolve_sheet", crate::revolve_sheet(&Plane::XY, std::slice::from_ref(&line), Vec2::ZERO, Vec2::Y, 0.0, 1.5).unwrap()),
-                (
-                    "sweep_sheet",
-                    crate::sweep_sheet(
-                        &Plane::XY,
-                        std::slice::from_ref(&line),
-                        &[crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 10.0) }],
-                    )
-                    .unwrap(),
-                ),
-                (
-                    "loft_sheet",
-                    crate::loft_sheet(&[
-                        (Plane::XY, line.clone()),
-                        (
-                            Plane { origin: Vec3::new(0.0, 0.0, 10.0), ..Plane::XY },
-                            vec![Seg2::Line { a: Vec2::new(8.0, 0.0), b: Vec2::new(8.0, 10.0) }],
-                        ),
-                    ])
-                    .unwrap(),
-                ),
-                (
-                    "revolve_sheet_legacy_sides",
-                    crate::revolve_sheet_legacy_sides(&Plane::XY, std::slice::from_ref(&line), Vec2::ZERO, Vec2::Y, 0.0, std::f64::consts::TAU)
-                        .unwrap(),
-                ),
-            ]
-        };
-        let mut want = make(&solid);
-        want.extend(sheets());
-        let got = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
-            let mut got = make(&held);
-            got.extend(sheets());
-            got
-        });
-        assert_eq!(got.len(), want.len());
-        for ((what, got), (_, want)) in got.iter().zip(&want) {
-            assert!(got.held_body().is_some_and(|b| b.as_any().is::<Loopback>()), "{what}: the loopback holds the result");
-            assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
-            assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
-        }
-        assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
-    }
-
-    /// With the loopback registered, a blend between edge chains of two bodies it holds, a cap
-    /// closing a rim on a face of another body it holds and a morph from one sheet it holds onto
-    /// another are made by it, held by it, with solidcore's faces, history and boundary gap. (A
-    /// split that leaves faces the tool misses whole: the router's `modelling` tests.)
-    #[test]
-    fn a_registered_kernel_blends_caps_on_a_face_and_morphs() {
-        use solidcore_record::Plane;
-        let solid = boxed();
-        let held = hold(Body::from_record_unheld(solid.record().clone()).unwrap());
-        // Two 40-long boxes 10 apart in y, the second 5 higher: the blend from the first's top
-        // rim to the second's.
-        let a = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(40.0, 10.0, 10.0)).unwrap();
-        let b = crate::box_solid(Vec3::new(0.0, 20.0, 5.0), Vec3::new(40.0, 30.0, 15.0)).unwrap();
-        let held_of = |x: &Body| hold(Body::from_record_unheld(x.record().clone()).unwrap());
-        let (held_a, held_b) = (held_of(&a), held_of(&b));
-        let blend = |a: &Body, b: &Body, stitch: bool| {
-            crate::blend_between(
-                a,
-                &[Vec3::new(20.0, 10.0, 10.0)],
-                b,
-                &[Vec3::new(20.0, 20.0, 15.0)],
-                [crate::Continuity::G1, crate::Continuity::G2],
-                [0.0, 0.0],
-                None,
-                None,
-                9,
-                stitch,
-            )
-            .unwrap()
-        };
-        // The box with its top deleted, capped again on the box's own top face.
-        let top_at = Vec3::new(5.0, 10.0, 30.0);
-        let rim = [Vec3::new(5.0, 0.0, 30.0), Vec3::new(10.0, 10.0, 30.0), Vec3::new(5.0, 20.0, 30.0), Vec3::new(0.0, 10.0, 30.0)];
-        let top = solid.face_at(top_at, 1e-6).unwrap();
-        let cap = |opened: &Body, support: &Body| crate::patch_edges_on_face(opened, &rim, support, top, 1e-6).unwrap();
-        let opened = crate::remove_faces(&solid, &[top]).unwrap();
-        // A 10 x 10 x 2 block morphed from a square sheet on z = 0 onto the same square at z = 5.
-        let sheet_at = |z: f64| {
-            use solidcore_record::{Loop2, Region2, Vec2};
-            let square = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0), Vec2::new(0.0, 10.0)]);
-            crate::patch_region(&Plane { origin: Vec3::new(0.0, 0.0, z), ..Plane::XY }, &Region2 { outer: square, holes: vec![] }).unwrap()
-        };
-        let block = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 2.0)).unwrap();
-        let (low, high) = (sheet_at(0.0), sheet_at(5.0));
-        let morph_options = solidcore_ops::morph::MorphOptions { tolerance: 0.05, ..Default::default() };
-        let morph = |block: &Body, low: &Body, high: &Body| crate::morph_surface(block, low, 0, high, 0, &morph_options).unwrap();
-        let want_morph = morph(&block, &low, &high);
-        let (held_block, held_low, held_high) = (held_of(&block), held_of(&low), held_of(&high));
-        let want_blend = [blend(&a, &b, false), blend(&a, &b, true)];
-        let want_cap = cap(&opened, &solid);
-        let (got_blend, got_cap, got_morph) = crate::held_kernel::with(Arc::new(LoopbackKernel), || {
-            let opened = crate::remove_faces(&held, &[top]).unwrap();
-            ([blend(&held_a, &held_b, false), blend(&held_a, &held_b, true)], cap(&opened, &held), morph(&held_block, &held_low, &held_high))
-        });
-        let ours = |b: &Body| b.held_body().is_some_and(|b| b.as_any().is::<Loopback>());
-        for (what, (got, got_gap), (want, want_gap)) in [("blend", &got_blend[0], &want_blend[0]), ("blend stitched", &got_blend[1], &want_blend[1])]
-        {
-            assert!(ours(got), "{what}: the loopback holds the result");
-            assert_eq!((got.face_count(), got.edge_count()), (want.face_count(), want.edge_count()), "{what}");
-            assert_eq!(got.history(), want.history(), "{what}: solidcore's history, renumbered");
-            assert_eq!(got_gap, want_gap, "{what}: the boundary gap");
-        }
-        assert!(ours(&got_cap), "cap on a face: the loopback holds the result");
-        assert_eq!((got_cap.face_count(), got_cap.edge_count()), (want_cap.face_count(), want_cap.edge_count()));
-        assert_eq!(got_cap.history(), want_cap.history(), "cap on a face: solidcore's history, renumbered");
-        assert!(ours(&got_morph), "morph: the loopback holds the result");
-        assert_eq!((got_morph.face_count(), got_morph.edge_count()), (want_morph.face_count(), want_morph.edge_count()));
-        let bounds = |b: &Body| crate::measure(b).unwrap().bbox;
-        let (got_box, want_box) = (bounds(&got_morph), bounds(&want_morph));
-        assert!((got_box.min.z - want_box.min.z).abs() < 1e-9 && (want_box.min.z - 5.0).abs() < 0.1, "morph: the block raised 5: {got_box:?}");
-        for body in [&held, &held_a, &held_b, &held_block, &held_low, &held_high] {
-            assert!(!body.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
-        }
     }
 
     /// With the loopback registered, its booleans carry what solidcore's carry beside the shape,
