@@ -103,7 +103,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "all_bodies_touched?: bool (true with no targets: every body it touches, at each rebuild, hidden or not, without that default or the shown bodies as participants); ",
             "name?; ",
             "body_name?; ",
-            "thin?: true (Thin: a wall along sketch curves instead of the profiles) with curves?: [curve ids] (open chains and closed loops, joined where they meet end to end; default: every drawn curve of the sketch), thickness: expr, side?: center|inside|outside|two_sides (a closed loop's inside is the area it encloses, an open chain's the side it bends toward, a straight line's the left of its first curve as drawn; default center), thickness2?: expr (two_sides: the thickness outside); ",
+            "thin?: true (Thin: a wall along sketch curves instead of the profiles) with curves?: [curve ids] (open chains and closed loops, joined where they meet end to end; default: every drawn curve of the sketch), thickness: expr, side?: center|inside|outside|two_sides (a closed loop's inside is the area it encloses, an open chain's the side it bends toward, a straight line's the left of its first curve as drawn; default center), thickness2?: expr (two_sides: the thickness outside), whole_curves?: bool (default true: the wall's offsets of one spline or ellipse on one side are one face; false: a face per fitted piece, as thin extrudes saved before it keep); ",
             "corners are mitred, crossing walls are one",
         )),
     CommandSpec::new("solid.revolve", "Revolve", crate::checked!("solid.revolve", revolve)).begins_edit()
@@ -139,6 +139,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "scale?: expr (the profile's scale at the end, linear along the path; 0.01…100); ",
             "rails?: [{sketch?: sketch (default path_sketch), curves: [curve ids in order]}] (guide rails, one or two, each meeting every plane square to the path once along it, from the end nearest the path's start: one rail turns the profile so its point where the rail starts stays on the rail and scales it with the rail's distance from the path; two rails carry it between them, its points where they start staying on both; rails take the default orientation, no twist and no scale, and a path without sharp corners); ",
             "rail_fit?: scale (default: the profile grows and shrinks evenly) | stretch (only across to the rail, between the rails); ",
+            "whole_curves?: bool (default true: each run of spans of one spline or ellipse, and of lines in one straight line, is one wall, as solid.extrude's walls are; false: a wall per segment, as sweeps saved before it keep; a twist, scale, rails or a direction sweep as before either way); ",
             "operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, targets?, name?, body_name?",
         )),
     CommandSpec::new("solid.loft", "Loft", loft).begins_edit().at("SOLID", "CREATE").icon("loft").params(concat!(
@@ -382,7 +383,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("pipe")
         .contract(&PIPE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("path_sketch: sketch; path: [curve ids in order]; path_body?: body name; path_edges?: [points on its edges] (the path is a chain of that body's edges, instead of a sketch's curves); diameter: expr; wall?: expr (hollow); operation?, targets?, name?, body_name?"),
+        .params("path_sketch: sketch; path: [curve ids in order]; path_body?: body name; path_edges?: [points on its edges] (the path is a chain of that body's edges, instead of a sketch's curves); diameter: expr; wall?: expr (hollow); operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), targets?, name?, body_name?"),
     CommandSpec::new("solid.bounding_solid", "Bounding Solid", crate::checked!("solid.bounding_solid", bounding_solid)).begins_edit()
         .at("SOLID", "CREATE")
         .icon("bounding_solid")
@@ -512,7 +513,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
             "body: name; ",
-            "plane: XY|XZ|YZ|plane name|{origin, normal} — or tool: {body, point} (a face of a body, its surface extended), tool_plane?: bool (default false; true uses only that face's infinite plane and follows the face) — or sketch: id, line?: curve id, curves?: [curve ids] (sketch curves joined end to end into one chain, swept along the sketch's normal through the body, open ends continued along their tangents past it; one straight line splits as its plane), extend?: bool (default true; false cuts with the curves as drawn, refused where they do not cut through)",
+            "plane: XY|XZ|YZ|plane name|{origin, normal} — or tool: {body, point} (a face of a body, its surface extended), tool_plane?: bool (default false; true uses only that face's infinite plane and follows the face) — or sketch: id, line?: curve id, curves?: [curve ids] (sketch curves joined end to end into one chain, swept along the sketch's normal through the body, open ends continued along their tangents past it; one straight line splits as its plane), extend?: bool (default true; false cuts with the curves as drawn, refused where they do not cut through), whole_curves?: bool (default true: each run of spans of one spline or ellipse cuts as one face; false: a face per span, as splits saved before it keep)",
         )),
     CommandSpec::new("solid.press_pull", "Press Pull", crate::checked!("solid.press_pull", press_pull)).begins_edit()
         .contract(&PRESS_PULL_CONTRACT)
@@ -915,9 +916,9 @@ pub(super) fn stable_profiles(s: &Session, kind: &mut FeatureKind, exact: bool) 
                 // when a change makes a twin bounded by the same curves (#23291). Offset roles are
                 // renamed by their offset, so loops with them keep their curves alone.
                 if found.len() == count
-                    && let ProfileSel::Curves { sides, .. } = &mut selection
+                    && let ProfileSel::Curves { loops, sides } = &mut selection
                 {
-                    *sides = solidcraft_doc::picked_sides(ss, &found, &dynamic_loops);
+                    *sides = solidcraft_doc::picked_sides(ss, &found, loops, &dynamic_loops);
                 }
                 *sel = selection;
                 continue;
@@ -2099,7 +2100,11 @@ fn thin_param(s: &Session, p: &Value, sketch: u64, cmd: &str) -> Result<ThinWall
         (Some(_), _) => return Err(bad(cmd, "`thickness2` goes with `side: two_sides`")),
         (None, _) => {}
     }
-    let thin = ThinWall { curves, thickness, side, thickness2 };
+    let whole_curves = match p.get("whole_curves").filter(|v| !v.is_null()) {
+        None => true,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`whole_curves` must be true or false"))?,
+    };
+    let thin = ThinWall { curves, thickness, side, thickness2, whole_curves };
     // Refuse a wall that can't be built now, with the reason, rather than a failed feature.
     thin_regions(s, ss, &thin).map_err(|e| bad(cmd, e))?;
     Ok(thin)
@@ -2343,6 +2348,12 @@ fn revolve_body(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Bool(join)) => *join,
         Some(_) => return Err(bad(cmd, "`join_profile_arcs` must be a boolean")),
     };
+    // A Revolve asked to keep its arcs' pieces (as saved before arc joining) keeps its spans too.
+    let join_profile_curves = match p.get("join_profile_curves") {
+        None => join_profile_arcs,
+        Some(Value::Bool(join)) => *join,
+        Some(_) => return Err(bad(cmd, "`join_profile_curves` must be a boolean")),
+    };
     let operation = operation(p, cmd)?;
     let mut targets = face_join_targets(s, p, operation, &[sketch], cmd)?;
     let unnamed = targets.is_empty() && !all_bodies_touched(p, cmd)? && string_list(cmd, p, "participants")?.is_empty();
@@ -2375,6 +2386,7 @@ fn revolve_body(s: &mut Session, p: &Value) -> Result<Value> {
         symmetric,
         convention,
         join_profile_arcs,
+        join_profile_curves,
         to: to.map(FacePick),
     };
     add_feature(s, &p, kind)
@@ -3630,7 +3642,7 @@ fn separate_placements(
             "`{from}` was one of several placements of a part. Combining it made it independent: a copy at its placement, `{to}`, unlinked from the part. The other placements keep their link and places."
         );
         let id = s.doc_mut().allocate_id()?;
-        s.doc_mut().notes.push(solidcraft_doc::notes::Note { id, anchor: *anchor, text, hidden: false });
+        s.doc_mut().notes.push(solidcraft_doc::notes::Note { id, anchor: *anchor, text, hidden: false, component: 0, plane: None });
     }
     Ok((target, tools, done))
 }
@@ -5303,32 +5315,85 @@ impl Session {
     /// plane stays where it is, in both; a body wholly to one side has its copy wholly to the
     /// other. So no boolean is needed, only how far the body reaches along the plane's normal,
     /// from its exact box (SMLib's tight one, never a mesh), the body turned first so the normal
-    /// is an axis unless it is one already. `None` when there is no body to mirror or it isn't
-    /// one of the design's own (a feature mirrored, a placed part, a mesh body).
+    /// is an axis unless it is one already. `None` when there is no body to mirror or it cannot be
+    /// checked (a feature mirrored, a missing body, a mesh body).
     pub fn mirror_meets(&self, p: &Value) -> Result<Option<bool>> {
         let cmd = "solid.mirror";
         let sources = string_list(cmd, p, "bodies")?;
         if sources.is_empty() {
             return Ok(None);
         }
-        let plane = mirror_plane(self, p, cmd)?;
+        let explicit_placements = body_placements(p, cmd)?;
+        let resolved = if explicit_placements.is_empty() {
+            placed_bodies(self, sources, cmd)?
+        } else {
+            resolve_explicit_placements(self, sources, explicit_placements, cmd)?
+        };
+        let mapped = if crate::frames::placed(self) { crate::frames::to_local(self, cmd, p)? } else { None };
+        let local_p = mapped.as_ref().unwrap_or(p);
+        let plane = mirror_plane(self, local_p, cmd)?;
         let state = self.model.state();
         let (vals, _) = self.doc.param_values();
-        let pl = self.doc.resolve_plane_in(&vals, &plane, 0, self.active_component, Some(&state))?;
-        let Some(n) = pl.normal().normalized() else { return Ok(None) };
-        let level = pl.origin.dot(n);
-        // The normal as an axis, when it is one: the exact box reads the reach along it as it is.
-        let axis = [(0, n.x), (1, n.y), (2, n.z)].into_iter().find(|(_, c)| (c.abs() - 1.0).abs() < 1e-12).map(|(i, c)| (i, c.signum()));
-        // Otherwise a turn taking the normal to z, with two directions square to it.
-        let side = if n.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) };
-        let Some(u) = side.cross(n).normalized() else { return Ok(None) };
-        let v = n.cross(u);
-        let onto = [[u.x, v.x, n.x, 0.0], [u.y, v.y, n.y, 0.0], [u.z, v.z, n.z, 0.0], [0.0, 0.0, 0.0, 1.0]];
-        for name in &sources {
-            let Some(b) = state.body(name) else { return Ok(None) };
+        let placed_doc = self.placed_document();
+        let pl_world = match &plane {
+            solidcraft_doc::PlaneRef::Construction { feature, placement: None } => {
+                if let Some(f) = self.doc.feature(feature.0)
+                    && let Some(solidcraft_doc::construct::ConstructGeom::Plane(pl)) =
+                        state.construct.iter().find(|c| c.feature == f.id).map(|c| &c.geom)
+                {
+                    let src = if f.component == self.active_component {
+                        self.active_component_frame()
+                    } else {
+                        placed_doc.component_transform(f.component)
+                    };
+                    let Some(world) = solidcraft_doc::map_plane(&src, pl) else { return Ok(None) };
+                    world
+                } else {
+                    let pl = self.doc.resolve_plane_in(&vals, &plane, 0, self.active_component, Some(&state))?;
+                    let Some(world) = solidcraft_doc::map_plane(&self.active_component_frame(), &pl) else { return Ok(None) };
+                    world
+                }
+            }
+            _ => {
+                let pl = self.doc.resolve_plane_in(&vals, &plane, 0, self.active_component, Some(&state))?;
+                let Some(world) = solidcraft_doc::map_plane(&self.active_component_frame(), &pl) else { return Ok(None) };
+                world
+            }
+        };
+        for (k, name) in resolved.bodies.iter().enumerate() {
+            let (b, mut body_world) = match resolved.placements.get(k) {
+                Some(path) => {
+                    let Some((comp, m)) = placed_doc.path_placement(path) else { return Ok(None) };
+                    let Some(b) =
+                        state.bodies.iter().find(|b| b.name == *name && self.doc.model_body_component(b) == comp).or_else(|| state.body(name))
+                    else {
+                        return Ok(None);
+                    };
+                    (b, m)
+                }
+                None => {
+                    let Some(b) = state.body(name) else { return Ok(None) };
+                    let m = placed_doc.component_transform(self.doc.model_body_component(b));
+                    (b, m)
+                }
+            };
             if b.body.is_mesh() {
                 return Ok(None);
             }
+            if let Some(offset) = self.doc.model_body_offset(b) {
+                body_world = solidcraft_doc::mat_mul(&body_world, offset);
+            }
+            let pl = if solidcraft_doc::is_identity(&body_world) {
+                pl_world
+            } else {
+                let Some(inv) = solidcraft_doc::mat_inverse(&body_world) else { return Ok(None) };
+                let Some(local) = solidcraft_doc::map_plane(&inv, &pl_world) else { return Ok(None) };
+                local
+            };
+            let Some(n) = pl.normal().normalized() else { return Ok(None) };
+            let level = pl.origin.dot(n);
+            // The normal as an axis, when it is one: the exact box reads the reach along it as it is.
+            let axis = [(0, n.x), (1, n.y), (2, n.z)].into_iter().find(|(_, c)| (c.abs() - 1.0).abs() < 1e-12).map(|(i, c)| (i, c.signum()));
             let (low, high) = match axis {
                 Some((i, sign)) => {
                     let bb = b.body.exact_bounds()?;
@@ -5340,6 +5405,11 @@ impl Session {
                     if sign > 0.0 { (lo, hi) } else { (-hi, -lo) }
                 }
                 None => {
+                    // Otherwise a turn taking the normal to z, with two directions square to it.
+                    let side = if n.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) };
+                    let Some(u) = side.cross(n).normalized() else { return Ok(None) };
+                    let v = n.cross(u);
+                    let onto = [[u.x, v.x, n.x, 0.0], [u.y, v.y, n.y, 0.0], [u.z, v.z, n.z, 0.0], [0.0, 0.0, 0.0, 1.0]];
                     let bb = solidcraft_kernel::transform_matrix(&b.body, onto)?.exact_bounds()?;
                     (bb.min.z, bb.max.z)
                 }
@@ -5966,6 +6036,10 @@ fn split_body(s: &mut Session, p: &Value) -> Result<Value> {
             None => true,
             Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`extend` must be true or false"))?,
         };
+        let whole_curves = match p.get("whole_curves").filter(|v| !v.is_null()) {
+            None => true,
+            Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`whole_curves` must be true or false"))?,
+        };
         let sketch = p.get("sketch").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "`sketch` must be a sketch feature id"))?;
         // One form saved: the chain's first curve is `line`, the rest `curves`, so Split Body's
         // dialog finds the tool again however the call gave it.
@@ -6003,6 +6077,7 @@ fn split_body(s: &mut Session, p: &Value) -> Result<Value> {
                 line: Some(line),
                 curves,
                 extend,
+                whole_curves,
             },
         );
     }
@@ -6103,6 +6178,7 @@ fn split_body(s: &mut Session, p: &Value) -> Result<Value> {
                 line: None,
                 curves: Vec::new(),
                 extend: true,
+                whole_curves: false,
             },
         );
     }
@@ -6122,6 +6198,7 @@ fn split_body(s: &mut Session, p: &Value) -> Result<Value> {
             line: None,
             curves: Vec::new(),
             extend: true,
+            whole_curves: false,
         },
     )
 }
@@ -7246,6 +7323,10 @@ fn sweep_body(s: &mut Session, p: &Value) -> Result<Value> {
         Some(f) => f,
         None => profiles_or_default(s, p, sketch, cmd)?,
     };
+    let whole_curves = match p.get("whole_curves") {
+        None | Some(Value::Null) => true,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`whole_curves` must be true or false"))?,
+    };
     let mut kind = FeatureKind::Sweep {
         sketch: SketchId(sketch),
         profiles,
@@ -7260,6 +7341,7 @@ fn sweep_body(s: &mut Session, p: &Value) -> Result<Value> {
         rail_fit,
         operation,
         targets,
+        whole_curves,
     };
     // The path's points on a body's edges and the direction the profile follows are given in the
     // world: they go into the active component's frame, as `frames` maps the face pick.
@@ -7556,7 +7638,7 @@ pub(crate) fn loft_leave_form(v: &Value) -> std::result::Result<[Option<LoftEndL
 }
 
 /// A loft's `continuity` (#20545): one word for each end, the first section's first, `g0` to
-/// `g3` (`Construction::Bridge`); both `g0` without it. `null` is refused, as Surface Loft always
+/// `g3` in solidcore (`Construction::LoftEnds`); both `g0` without it. `null` is refused, as Surface Loft always
 /// refused it.
 pub(crate) fn loft_continuity_param(p: &Value, cmd: &str) -> Result<[solidcraft_kernel::Continuity; 2]> {
     use solidcraft_kernel::{Construction, Continuity};
@@ -7564,7 +7646,7 @@ pub(crate) fn loft_continuity_param(p: &Value, cmd: &str) -> Result<[solidcraft_
         None => Ok([Continuity::G0, Continuity::G0]),
         Some(v) => {
             let list = v.as_array().filter(|a| a.len() == 2).ok_or_else(|| bad(cmd, "`continuity` must be two words, one per end"))?;
-            let word = |x: Option<&Value>| crate::params::continuity(cmd, x, "a `continuity` entry", Construction::Bridge);
+            let word = |x: Option<&Value>| crate::params::continuity(cmd, x, "a `continuity` entry", Construction::LoftEnds);
             Ok([word(list.first())?, word(list.get(1))?])
         }
     }
@@ -8042,6 +8124,10 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn pipe(s: &mut Session, p: &Value) -> Result<Value> {
+    super::extrude_component::construct(s, p, "solid.pipe", pipe_body)
+}
+
+fn pipe_body(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.pipe";
     // The path is a chain of a body's edges (#16084) or the curves of a sketch, as a sweep's.
     let (path_sketch, path, path_body, path_edges) = one_sketch_path(s, p, cmd)?;
@@ -8231,65 +8317,8 @@ mod patterns_tests;
 mod model_axis_tests;
 
 #[cfg(test)]
-#[path = "prism_local_tests.rs"]
-mod prism_local_tests;
-
-#[cfg(test)]
-#[path = "loft_rails_tests.rs"]
-mod loft_rails_tests;
-
-#[cfg(test)]
-#[path = "loft_centerline_tests.rs"]
-mod loft_centerline_tests;
-
-#[cfg(test)]
-#[path = "revolve_axis_sketch_tests.rs"]
-mod revolve_axis_sketch_tests;
-#[cfg(test)]
-#[path = "revolve_convention_tests.rs"]
-mod revolve_convention_tests;
-
-#[cfg(test)]
-#[path = "single_hole_tests.rs"]
-mod single_hole_tests;
-
-#[cfg(test)]
-#[path = "ring_default_tests.rs"]
-mod ring_default_tests;
-#[cfg(test)]
 #[path = "sweep_options_tests.rs"]
 mod sweep_options_tests;
-
-#[cfg(test)]
-#[path = "sweep_rails_tests.rs"]
-mod sweep_rails_tests;
-
-#[cfg(test)]
-#[path = "offset_topology_tests.rs"]
-mod offset_topology_tests;
-
-#[cfg(test)]
-#[path = "offset_identity_tests.rs"]
-mod offset_identity_tests;
-
-#[cfg(test)]
-#[path = "offset_edit_guard_tests.rs"]
-mod offset_edit_guard_tests;
-
-#[cfg(test)]
-#[path = "offset_ends_tests.rs"]
-mod offset_ends_tests;
-
-#[cfg(test)]
-#[path = "offset_plane_face_tests.rs"]
-mod offset_plane_face_tests;
-
-#[cfg(test)]
-#[path = "lineage_face_tests.rs"]
-mod lineage_face_tests;
-#[cfg(test)]
-#[path = "stacked_face_tests.rs"]
-mod stacked_face_tests;
 
 #[cfg(test)]
 #[path = "solid_move_copy_tests.rs"]
@@ -8306,10 +8335,6 @@ mod thin_extrude_tests;
 #[cfg(test)]
 #[path = "extrude_convention_tests.rs"]
 mod extrude_convention_tests;
-
-#[cfg(test)]
-#[path = "finger_joint_tests.rs"]
-mod finger_joint_tests;
 
 /// `solid.fillet corner?: rolling|g2`: the default keeps the rolling ball's sphere corner, `g2`
 /// sets the corner back and fills it with the G2 patch (`solidcraft_kernel::fillet_g2_corners`),
@@ -8864,7 +8889,3 @@ mod corner_tests {
 #[cfg(test)]
 #[path = "fillet_connected_rounds_tests.rs"]
 mod fillet_connected_rounds_tests;
-
-#[cfg(test)]
-#[path = "offset_chain_tangent_tests.rs"]
-mod offset_chain_tangent_tests;

@@ -162,12 +162,20 @@ pub(crate) fn meeting(st: &ModelState, a: &LinkSource, b: &LinkSource) -> crate:
     // points, the moves within rounding of the bodies' size.
     for (_, curves) in &mut wires {
         for piece in curves.iter_mut() {
-            if let Ok(compact) = crate::kernel::curves::without_smooth_joints(&piece.curve, 1e-9 * size) {
-                piece.curve = compact;
-            }
+            piece.curve = without_smooth_joints(&piece.curve, 1e-9 * size);
         }
     }
     Ok(wires)
+}
+
+/// `curve` without the joints it runs through smoothly (within `tolerance`), or `curve` itself
+/// where the kernel refuses it (an unclamped spline, a line): the piece is kept as it is, so an
+/// intersection or projection that was made is never refused for it.
+pub(crate) fn without_smooth_joints(
+    curve: &solidcraft_kernel::api::record::brep::Curve,
+    tolerance: f64,
+) -> solidcraft_kernel::api::record::brep::Curve {
+    crate::kernel::curves::without_smooth_joints(curve, tolerance).unwrap_or_else(|_| curve.clone())
 }
 
 /// The kernel body a side is intersected as: its model body (and face patch), or the curve's `sheet`.
@@ -627,5 +635,44 @@ fn link_polyline(g: &solidcraft_sketch::LinkGeom) -> Vec<Vec2> {
             solidcraft_sketch::spline_polyline_mode(pts, control, degree, periodic, nurbs.as_ref())
         }
         LinkGeom::Point(_) => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use solidcraft_kernel::api::record::brep::Curve;
+
+    /// A piece the kernel refuses to take joints out of comes back as it was, not as an error:
+    /// an unclamped spline and a line. A clamped spline of two spans of one polynomial loses the
+    /// joint, and so does the same curve as a rational spline (every weight one).
+    #[test]
+    fn a_piece_the_kernel_refuses_is_kept_as_it_is() {
+        let third = 1.0 / 3.0;
+        let points = vec![
+            [0.0, 0.0, 0.0],
+            [third, 0.0, 0.0],
+            [2.0 * third, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [4.0 * third, 2.0, 0.0],
+            [5.0 * third, 4.0, 0.0],
+            [2.0, 8.0, 0.0],
+        ];
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0];
+        let clamped = Curve::Spline { knots: knots.clone(), points: points.clone() };
+        let Curve::Spline { points: fewer, .. } = super::without_smooth_joints(&clamped, 1e-9) else { panic!("a spline") };
+        assert_eq!(fewer.len(), 4);
+        let mut open = knots.clone();
+        open[0] = -1.0;
+        open[10] = 3.0;
+        let homogeneous = points.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect();
+        let Curve::RationalSpline { homogeneous: fewer, .. } = super::without_smooth_joints(&Curve::RationalSpline { knots, homogeneous }, 1e-9)
+        else {
+            panic!("a rational spline")
+        };
+        assert_eq!(fewer.len(), 4);
+        for curve in [Curve::Spline { knots: open, points: points.clone() }, Curve::Line { start: [0.0, 0.0, 0.0], end: [1.0, 0.0, 0.0] }] {
+            assert_eq!(super::without_smooth_joints(&curve, 1e-9), curve);
+        }
     }
 }

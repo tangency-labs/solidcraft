@@ -53,7 +53,7 @@ use solidcore::sweep::api_brep::{
     CornerRefusal as KRefusal, OffsetCornerType, TaperExtrude,
 };
 use solidcore::sweep::api_surfaces::{
-    create_skin_primitive, create_skin_primitive_with_ends,
+    create_skin_primitive, create_skin_primitive_with_ends, create_skin_primitive_with_sources,
     create_skin_primitive_with_sources_and_ends, SkinSources,
 };
 use solidcore::sweep::directed;
@@ -65,6 +65,7 @@ use solidcore::sweep::segments::{
     sweep_round_closed_segments, turn_placements,
 };
 use solidcore::sweep::skin_ends::SkinEnd;
+use solidcore::sweep::skin_round_walls::{arc_round_wall, walls_as_cylinders, RoundWall};
 use solidcore::topology::brep::p1::ParallelProjectionOptions;
 use solidcore::topology::brep::p3::new_brep;
 use solidcore::topology::brep::p4::stitch_faces;
@@ -86,6 +87,12 @@ pub use solidcore::geom::certified::Verdict;
 /// Why [`DraftCorner::Curvature`] could not close a corner ([`Error::DraftCornerRefused`]): the
 /// kernel's own reasons.
 pub use solidcore::sweep::api_brep::TaperCornerRefusal as CornerRefusal;
+/// A station map of [`skin_with_round_walls`]: a point `p` goes to `columns[0] p.x +
+/// columns[1] p.y + columns[2] p.z + translation`.
+pub use solidcore::sweep::skin_round_walls::StationMap;
+
+/// A profile arc of [`skin_with_round_walls`]: its centre, its axis and its radius.
+pub type ProfileArc = ([f64; 3], [f64; 3], f64);
 
 use crate::body::{finish_closed, finish_proved, finish_under, Body, Contract, Expect, Outward};
 use crate::error::status;
@@ -2578,21 +2585,40 @@ pub fn loft_sheet_with_ends(
     skinned_sheet(sections, 3, square_ends(ends)?, true)
 }
 
-/// `ends` as the kernel's skin takes them, checked: at least one square, each square end's
-/// weight a number above 0 and its order 1 to [`LOFT_END_MOST_ORDER`].
+/// `ends` as the kernel's skin takes them, checked: at least one square or drafted, each one's
+/// weight a number above 0, its order 1 to [`LOFT_END_MOST_ORDER`] and its draft a number within
+/// [`LOFT_END_MOST_DRAFT`] (a draft of 0 is square).
 fn square_ends(ends: [LoftEnd; 2]) -> Result<[SkinEnd; 2]> {
     if ends == [LoftEnd::Free; 2] {
         return Err(Error::Argument);
     }
     let mut kernel_ends = [SkinEnd::Free; 2];
     for (to, end) in kernel_ends.iter_mut().zip(ends) {
-        if let LoftEnd::Square { weight, order } = end {
-            if !(weight > 0.0 && weight.is_finite()) || !(1..=LOFT_END_MOST_ORDER).contains(&order)
-            {
-                return Err(Error::Argument);
-            }
-            *to = SkinEnd::Square { weight, order };
+        let (weight, order, angle) = match end {
+            LoftEnd::Free => continue,
+            LoftEnd::Square { weight, order } => (weight, order, 0.0),
+            LoftEnd::Drafted {
+                angle,
+                weight,
+                order,
+            } => (weight, order, angle),
+        };
+        if !(weight > 0.0 && weight.is_finite())
+            || !(1..=LOFT_END_MOST_ORDER).contains(&order)
+            || angle.is_nan()
+            || angle.abs() > LOFT_END_MOST_DRAFT
+        {
+            return Err(Error::Argument);
         }
+        *to = if angle == 0.0 {
+            SkinEnd::Square { weight, order }
+        } else {
+            SkinEnd::Drafted {
+                angle,
+                weight,
+                order,
+            }
+        };
     }
     Ok(kernel_ends)
 }
@@ -2878,7 +2904,27 @@ pub enum LoftEnd {
         /// The derivatives across the section fixed, 1 to [`LOFT_END_MOST_ORDER`].
         order: usize,
     },
+    /// Along the section's drafted extrusion: as [`LoftEnd::Square`], each line of the section
+    /// leaving along the plane through it that leans `angle` (radians) from square, outward
+    /// from the section's inside (positive) or in over it (negative) on the way into the loft,
+    /// each circle arc along the cone about its centre that leans so; with one length for the
+    /// whole section, `weight` times the mean speed of its points' straight ways to the next
+    /// section. It meets that drafted extrusion (a body's drafted walls, where the section is
+    /// its face) with G1, G2 or G3 exactly. Only for sections of one closed loop of lines and
+    /// circle arcs whose corners join two lines or are smooth, within
+    /// [`LOFT_END_MOST_DRAFT`]; at angle 0 it is [`LoftEnd::Square`].
+    Drafted {
+        /// The draft, radians.
+        angle: f64,
+        /// The weight, above 0.
+        weight: f64,
+        /// The derivatives across the section fixed, 1 to [`LOFT_END_MOST_ORDER`].
+        order: usize,
+    },
 }
+
+/// The largest draft a [`LoftEnd::Drafted`] takes either way: 85 degrees, in radians.
+pub const LOFT_END_MOST_DRAFT: f64 = solidcore::sweep::skin_ends::DRAFT_MOST_ANGLE;
 
 /// The most derivatives across its section a [`LoftEnd::Square`] fixes: G3.
 pub const LOFT_END_MOST_ORDER: usize = solidcore::sweep::skin_ends::SQUARE_MOST_ORDER;
@@ -2922,7 +2968,8 @@ pub fn loft_with_ends(sections: &[Vec<Curve>], cap: bool, ends: [LoftEnd; 2]) ->
 ///
 /// # Errors
 /// The kernel's, as it reports them; inside, [`Error::Argument`] for both ends free, a weight
-/// that is not a number above 0 and an order outside 1 to [`LOFT_END_MOST_ORDER`].
+/// that is not a number above 0, an order outside 1 to [`LOFT_END_MOST_ORDER`] and a draft
+/// that is not a number within [`LOFT_END_MOST_DRAFT`].
 pub fn skin_with_ends(
     k: &mut Kernel,
     counts: &[usize],
@@ -3341,6 +3388,69 @@ pub fn sweep_stations(profile: &[Curve], stations: &[Affine], end: Ends) -> Resu
             },
         )
     })
+}
+
+/// The skin through `curves` (`counts[i]` curves a section, interpolated across the sections at
+/// `degree`, the ends capped when `cap`: `SmApiCreateSkinPrimitive`), the sections the profile
+/// placed by each of `stations`, each side wall swept from profile arcs that every station
+/// carries onto one cylinder made that cylinder where it is proved to lie on it. `arcs` names,
+/// per profile curve (a section's curves in order), the arc it is (`(centre, axis, radius)`),
+/// `None` for any other curve; which arcs the stations carry onto a cylinder is the kernel's
+/// test (`arc_round_wall`), and a wall that is not proved on its cylinder, or whose replacement
+/// fails, stays the skin's B-spline (`solidcore::sweep::skin_round_walls`). With no such arc,
+/// the plain skin.
+///
+/// # Errors
+/// The skin's; a wall's rollback snapshot.
+#[allow(clippy::too_many_arguments)] // the skin's arguments, the arcs and the stations
+pub fn skin_with_round_walls(
+    k: &mut Kernel,
+    counts: &[usize],
+    curves: &[Option<&KCurve>],
+    degree: usize,
+    cap: bool,
+    arcs: &[Option<ProfileArc>],
+    stations: &[StationMap],
+) -> std::result::Result<Brep, SolidError> {
+    let round: Vec<Option<RoundWall>> = arcs
+        .iter()
+        .map(|arc| arc.and_then(|(c, a, r)| arc_round_wall(c, a, r, stations)))
+        .collect();
+    if !round.iter().any(Option::is_some) {
+        return create_skin_primitive(k, counts, curves, degree, cap).map(|r| r.brep);
+    }
+    let (skin, sources) = create_skin_primitive_with_sources(k, counts, curves, degree, cap)?;
+    let mut brep = skin.brep;
+    if let SkinSources::Traced(faces) = sources {
+        let walls = round_walls(&faces, &round);
+        if !walls.is_empty() {
+            walls_as_cylinders(k, &mut brep, &walls)?;
+        }
+    }
+    Ok(brep)
+}
+
+/// The side faces of a traced skin swept from curves of one cylinder only (`round`, per profile
+/// curve; a face's curves are indices into every section's curves, `round.len()` a section), each
+/// with that cylinder.
+fn round_walls(
+    faces: &[(FaceId, Vec<usize>)],
+    round: &[Option<RoundWall>],
+) -> Vec<(FaceId, RoundWall)> {
+    let n = round.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    faces
+        .iter()
+        .filter_map(|(f, curves)| {
+            let wall = (*round.get(curves.first()? % n)?)?;
+            curves
+                .iter()
+                .all(|&i| round.get(i % n).copied().flatten() == Some(wall))
+                .then_some((*f, wall))
+        })
+        .collect()
 }
 
 /// The screw sweep of `profile` about the axis through `origin` along `axis`: `turns` turns
@@ -4158,6 +4268,39 @@ mod tests {
         let body = loft(&[lower, upper], 1, true).expect("loft");
         assert_eq!(body.counts().expect("counts"), [6, 12, 8]);
         assert!((body.volume(1.0e-3).expect("volume") - 96.0).abs() < 1.0e-6);
+    }
+
+    /// A whole circle touching the revolve axis must not depend on the position of its seam.
+    #[test]
+    fn full_tangent_circle_revolve_is_independent_of_profile_seam() {
+        let radius = 10.0;
+        for (centre, reference) in [
+            (-10.0, [1.0, 0.0, 0.0]),
+            (10.01, [1.0, 0.0, 0.0]),
+            (10.0, [-1.0, 0.0, 0.0]),
+            (10.0, [1.0, 0.0, 0.0]),
+            (10.0, [0.0, 0.0, 1.0]),
+            (10.0000000001, [1.0, 0.0, 0.0]),
+        ] {
+            let circle = [Curve::Arc {
+                center: [centre, 0.0, 15.91],
+                axis: [0.0, -1.0, 0.0],
+                reference,
+                radius,
+                start: 0.0,
+                end: 2.0 * PI,
+            }];
+            let body = revolve(&circle, [0.0; 3], [0.0, 0.0, -1.0], 2.0 * PI, true).unwrap_or_else(
+                |error| panic!("centre {centre}, reference {reference:?}: {error}"),
+            );
+            body.check_solid().unwrap_or_else(|error| {
+                panic!("centre {centre}, reference {reference:?}: {error}")
+            });
+            assert_eq!(body.solid_count().expect("solid count"), 1);
+            let volume = body.volume(1.0e-3).expect("volume");
+            let expected = 2.0 * PI * PI * centre.abs() * radius * radius;
+            assert!((volume - expected).abs() < 1.0e-3, "{volume} vs {expected}");
+        }
     }
 
     /// #22655: a sweep's plain call tests its solid for closure only ([`finish_closed`],

@@ -139,6 +139,7 @@ pub fn with_values<'c, R>(
 struct SheetValues<'a> {
     drawing: &'a Drawing,
     at: usize,
+    model_units: &'a str,
     design: Option<Option<&'a Session>>,
     id: Option<u64>,
     grams: Option<f64>,
@@ -170,7 +171,7 @@ impl<'a> SheetValues<'a> {
             (Some(Some(design)), Some(id)) if sheets => Some(sheet_metal(design, d, id)),
             _ => None,
         };
-        Self { drawing: d, at, design, id, grams, material, sheet }
+        Self { drawing: d, at, model_units: &s.doc.units, design, id, grams, material, sheet }
     }
 
     fn with<R>(&self, unit: MassUnit, answer: impl FnOnce(&Values) -> R) -> R {
@@ -181,7 +182,7 @@ impl<'a> SheetValues<'a> {
             (Some(None), _) => Documented::Gone,
             _ => Documented::Nothing,
         };
-        answer(&Values { drawing: self.drawing, sheet: self.at, component, answers: None })
+        answer(&Values { drawing: self.drawing, sheet: self.at, component, model_units: Some(self.model_units), answers: None })
     }
 }
 

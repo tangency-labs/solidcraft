@@ -13,14 +13,19 @@
 mod aabb2;
 mod chain;
 pub mod interval;
+pub mod numbered;
 pub mod planar;
 mod plane;
 mod profile;
 pub mod rigid;
-mod unit_vec3;
+#[cfg(test)]
+mod unit_vec3_tests;
 mod vec;
 
 pub use aabb2::Aabb2;
+/// The unit vector is the neutral placement maths' (`cad-geom`), so a kernel's interface names
+/// the same type.
+pub use cad_geom::UnitVec3;
 pub use cad_values::{Loop2, MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Plane, Region2, Seg2, Vec2, Vec3};
 pub use chain::*;
 pub use planar::Box2;
@@ -36,7 +41,6 @@ pub use profile::binom;
 pub use profile::coordinates;
 pub use profile::regions_apart;
 pub use rigid::{Rigid2, Rigid3};
-pub use unit_vec3::UnitVec3;
 pub use vec::UNIT_ZERO_SQ;
 pub use vec::Vec2Geom;
 pub use vec::Vec3Geom;
