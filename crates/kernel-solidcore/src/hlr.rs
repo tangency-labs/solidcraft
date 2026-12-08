@@ -219,7 +219,7 @@ pub fn silhouettes(def: &Prepared, p: &Placement, view: &View, opts: &Options) -
 /// As [`silhouettes`].
 pub fn silhouettes_on(def: &Prepared, p: &Placement, view: &View, opts: &Options, workers: &dyn Workers) -> Result<Vec<Silhouette>, HlrError> {
     let found = k::silhouettes_on(def, &kernel_placement(p), &kernel_view(view), &kernel_options(opts), &KernelWorkers(workers)).map_err(error)?;
-    Ok(found.into_iter().map(|s| Silhouette { face: s.face, geometry: s.geometry, accuracy: s.accuracy, points: s.points }).collect())
+    Ok(found.into_iter().map(|s| Silhouette { face: s.face, geometry: s.geometry, accuracy: s.accuracy, points: s.points, exact: s.exact }).collect())
 }
 
 /// A curve's accuracy on a view's paper: its deviation scaled as the view scales the curve
