@@ -27,6 +27,7 @@ pub mod path;
 pub mod planar;
 pub mod ray_frame;
 pub mod retained_triangle;
+pub mod rigid;
 pub mod ring;
 pub mod run;
 pub mod sketch;
