@@ -18509,16 +18509,17 @@ fn a_chamfer_chain_past_its_corner_rounds_comes_to_a_sharp_inner_corner() {
         taken_off >= (w - 2.0 * r) * 4.5 - 1e-6 && taken_off <= w * 4.5 + 1e-6,
         "{taken_off}"
     );
-    // as deep as the slab: refused, the body as it was. The size named is the chain's ball's
-    // own fit, which the blend was built at (the room checks of the corner bridge are not
-    // turned into a size; see the PR's known limits)
+    // as deep as the slab: refused, the body as it was, naming a size that builds below the
+    // one asked. Today that is the chain's ball's own fit, 2.5, though 10 builds above: the
+    // room checks of the corner bridge are not turned into a size yet (see the PR's known
+    // limits), so only the contract is pinned, not that interim value
     let b = slab_with_round_corners();
     let chain = chain_of(&b);
     let refused = blend(&b, Blend::Chamfer, &chain, &[h], &[], Corners::Filled);
     let Err(Error::TooLarge { size, builds, .. }) = refused else {
         panic!("{refused:?}");
     };
-    assert!(builds && size > 0.0 && size <= r + 1e-9, "{size} {builds}");
+    assert!(builds && size > 0.0 && size < h, "{size} {builds}");
     assert!(rel(volume(&b), rounded) < 1e-9);
     assert_eq!(b.counts().unwrap()[0], 10);
 }

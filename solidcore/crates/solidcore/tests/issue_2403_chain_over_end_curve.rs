@@ -1233,8 +1233,16 @@ fn convex_trapezoid_chamfered_past_its_corner_rounds() {
 /// chamfered `d = 8`, past the corner rounds' radius. The chamfer adds material in the pocket,
 /// the closed form of [`chamfer_past_corners_taken`] (the same plan regions and depths as on
 /// a convex chain, filled instead of taken), and adds 8 faces (4 flank planes, 4 corner cones).
+///
+/// Blend definitions (#2489): the session logs all 8 faces as chamfer faces (each corner cone
+/// takes the place of its arc edge's chamfer). The 4 flank planes carry their chamfer
+/// definitions; the 4 corner cones are exact b-spline nets with no definition record yet (the
+/// chamfer's tight corner has none), so exactly those 4 are bare. When the chamfer corner gets
+/// its definition this count goes to 0.
 #[test]
 fn closed_pocket_floor_chamfered_past_its_corner_rounds() {
+    use solidcore::blend::definition_check::{bare_blend_faces, BlendFaceKind, BlendFaceLog};
+
     let mut k = kernel();
     let plate = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 100.0, 60.0, 20.0).unwrap();
     let pocket = create_box(&mut k, Point3::new(20.0, 10.0, 10.0), 60.0, 40.0, 10.0).unwrap();
@@ -1251,6 +1259,7 @@ fn closed_pocket_floor_chamfered_past_its_corner_rounds() {
     let faces_before = get_faces(&b).unwrap().len();
 
     let d = 8.0_f64;
+    k.blend_face_log = Some(BlendFaceLog::default());
     let floor_edges = concave_edges_on_z_plane(&k, &mut b, 10.0);
     assert_eq!(floor_edges.len(), 8);
     chamfer_distance(&mut k, &mut b, &floor_edges, d)
@@ -1262,6 +1271,23 @@ fn closed_pocket_floor_chamfered_past_its_corner_rounds() {
     assert!(lines.is_empty(), "pocket chamfer check_brep {lines:?}");
     assert!(is_manifold_solid(&b).unwrap());
     assert_eq!(get_faces(&b).unwrap().len(), faces_before + 8);
+
+    let made = k.blend_face_log.as_ref().unwrap().last();
+    assert_eq!(made.len(), 8, "pocket chamfer: made faces {made:?}");
+    assert!(
+        made.iter().all(|m| m.kind == BlendFaceKind::Chamfer),
+        "pocket chamfer: made faces {made:?}"
+    );
+    let bare: Vec<_> = bare_blend_faces(&b, made)
+        .unwrap()
+        .into_iter()
+        .map(|f| (f.kind, f.surface))
+        .collect();
+    assert_eq!(
+        bare,
+        vec![(BlendFaceKind::Chamfer, "b-spline"); 4],
+        "pocket chamfer: bare blend faces"
+    );
 
     let straight = 2.0 * (60.0 - 2.0 * r) + 2.0 * (40.0 - 2.0 * r);
     let added_want = chamfer_past_corners_taken(d, r, straight, &[0.5 * PI; 4]);
