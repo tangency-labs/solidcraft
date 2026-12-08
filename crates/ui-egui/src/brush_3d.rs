@@ -437,6 +437,17 @@ pub(crate) fn input(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, inside: bool
     for event in events {
         let starts = matches!(event, Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, .. }
             if brush_can_start(app, proj, inside, pos));
+        // The face under the press itself. Hovering a face leaves its depth behind after the
+        // pointer leaves it; a stroke started past it takes that depth but does not lie on it.
+        let pressed_face = match &event {
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, .. } if starts && on_faces => {
+                match depth_at(app, proj, *pos, ui.ctx(), None) {
+                    Some(Hit::Face { body, index, .. }) => Some(BrushFace { body, face: index }),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
         let Some(tool) = app.tool.as_mut().filter(|tool| tool.kind == Kind::Brush3d) else { break };
         match event {
             Event::PointerButton { pos, .. } if starts => {
@@ -445,10 +456,7 @@ pub(crate) fn input(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, inside: bool
                 let plane = Plane { origin, x, y };
                 // A kept face wins. Otherwise a stroke that starts on a face follows the model
                 // with Follow curvature on, or keeps to that face with it off.
-                let started_on = match &tool.brush.depth {
-                    Some(Depth::Face { body, face, .. }) if on_faces => Some(BrushFace { body: body.clone(), face: *face }),
-                    _ => None,
-                };
+                let started_on = pressed_face;
                 let kept = tool.brush.face.clone();
                 let on_model = kept.is_none() && follow && started_on.is_some();
                 let face = kept.or(started_on.filter(|_| !follow));
