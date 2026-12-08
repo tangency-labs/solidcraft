@@ -20,7 +20,9 @@
 //! the UV domain's centre and the middles of the UV trim curves of the face's edge uses that
 //! the surface puts inside the ball; where the uv came from does not matter, only that its
 //! surface point is checked to lie in the ball. A plane's normal is the same everywhere, so a
-//! plane needs no ball and any point of it decides the sense. On a cylinder the ball may
+//! plane needs no ball and any point of it decides the sense. If a cone's box stays on one
+//! nappe, the outward normals also lie on a circle about its axis. That circle bounds the
+//! interval even for a full ring, whose box reaches the axis. On a cylinder the ball may
 //! give a loose bound or reach the axis. The exact surface net over the proved UV box can
 //! tighten the bound or supply one where the ball could not.
 //!
@@ -62,8 +64,9 @@
 
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::native_failure;
-use crate::geom::certified::above;
+use crate::geom::certified::{above, dot};
 use crate::geom::extent3d::Extent3d;
+use crate::math::det;
 use crate::nurbs::b_spline_surface::p1::BSplineSurfaceForm;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::{gamma, NOW};
@@ -71,6 +74,8 @@ use crate::nurbs::srf_basic::Surface as NlSurface;
 use crate::query::api_queries::face_normal_at_uv;
 use crate::query::brep as qbrep;
 use crate::query::face::p1::proved_uv_box;
+use crate::query::normal::UnitVector;
+use crate::surface::cone::Cone;
 use crate::surface::surf_of_extrusion::SurfOfExtrusion;
 use crate::surface::surface::fold_certificate::NetNormals;
 use crate::surface::surface::p2::SurfaceKind;
@@ -80,6 +85,7 @@ use crate::topology::face::p2 as fp2;
 use crate::topology::face::p4 as fp4;
 use crate::topology::FaceuseId;
 use crate::{Brep, FaceId, Kernel, Point2, Result, SolidError, Vec3};
+use core::f64::consts::{FRAC_PI_2, PI};
 
 /// A proved interval `[lo, hi]` (radians, within `0..=pi`) of the angle between `direction`
 /// and the outward normal of face `f` (the sense of its use `fu`) at every point of it
@@ -131,17 +137,21 @@ fn interval(
             let ball = native_failure(closed_form_interval(k, b, f, fu, surface, d))?.flatten();
             let trimmed = native_failure(net_interval(k, b, f, fu, surface, d))?
                 .flatten()
-                .filter(|&[lo, hi]| lo > 0.0 || hi < core::f64::consts::PI);
-            Ok(match (ball, trimmed) {
-                (Some([ball_lo, ball_hi]), Some([trim_lo, trim_hi])) => {
-                    let lo = ball_lo.max(trim_lo);
-                    let hi = ball_hi.min(trim_hi);
-                    (lo <= hi).then_some([lo, hi])
-                }
-                (ball, trimmed) => ball.or(trimmed),
-            })
+                .filter(|&[lo, hi]| lo > 0.0 || hi < PI);
+            Ok(intersect_intervals(ball, trimmed))
         }
         _ => closed_form_interval(k, b, f, fu, surface, d),
+    }
+}
+
+fn intersect_intervals(first: Option<[f64; 2]>, second: Option<[f64; 2]>) -> Option<[f64; 2]> {
+    match (first, second) {
+        (Some([a, b]), Some([c, d])) => {
+            let lo = a.max(c);
+            let hi = b.min(d);
+            (lo <= hi).then_some([lo, hi])
+        }
+        (first, second) => first.or(second),
     }
 }
 
@@ -156,8 +166,8 @@ fn closed_form_interval(
 ) -> Result<Option<[f64; 2]>> {
     // a plane's cone does not depend on the ball, and its sense not on the point
     let plane = matches!(surface.kind(), SurfaceKind::Plane(_));
-    let (centre, radius) = if plane {
-        (Vec3::new(0.0, 0.0, 0.0), 0.0)
+    let (centre, radius, bounds) = if plane {
+        (Vec3::new(0.0, 0.0, 0.0), 0.0, None)
     } else {
         // a ball patch has no proved box there (its net is not among the certified nets):
         // its net's piece over the face's proved UV box holds the face
@@ -171,14 +181,26 @@ fn closed_form_interval(
             return Ok(None);
         };
         let centre = bx.mid();
-        (centre, bx.max_distance_to_point(centre) * (1.0 + gamma(4)))
+        (
+            centre,
+            bx.max_distance_to_point(centre) * (1.0 + gamma(4)),
+            Some(bx),
+        )
     };
-    let Some(cone) = surface.normal_cone_in_ball(centre, radius) else {
+    let ball = surface.normal_cone_in_ball(centre, radius);
+    let circle = match (surface.kind(), bounds) {
+        (SurfaceKind::Cone(c), Some(bx)) if !surface.net_is_fitted() => {
+            ConeNormalCircle::of(c, &bx)
+        }
+        _ => None,
+    };
+    if ball.is_none() && circle.is_none() {
         return Ok(None);
-    };
-    // the sense: the outward normal at a point of the surface inside the ball (anywhere on
-    // a plane)
+    }
+    // Read each bound's sense at an outward normal on the surface inside its region.
     let first = fp2::uv_domain(b, f)?.evaluate(0.5, 0.5);
+    let mut ball_interval = None;
+    let mut circle_interval = None;
     for uv in candidate_uvs(k, b, f, first)? {
         let p = match qbrep::evaluate_surface_point(k, Some(surface), uv) {
             Ok(p) => p,
@@ -186,14 +208,88 @@ fn closed_form_interval(
             Err(e) => return Err(e),
         };
         let off = (p - centre).length();
-        if !(off.is_finite() && (plane || above(radius, off * (1.0 + gamma(4))))) {
+        let in_ball = ball.is_some()
+            && ball_interval.is_none()
+            && off.is_finite()
+            && (plane || above(radius, off * (1.0 + gamma(4))));
+        let in_box = circle_interval.is_none()
+            && circle.is_some()
+            && off.is_finite()
+            && bounds.is_some_and(|bx| bx.contains_point(p, 0.0));
+        if !in_ball && !in_box {
             continue;
         }
         if let Some(n) = outward_at(k, b, f, uv, fu)? {
-            return Ok(cone.angle_interval(n.value, d));
+            if in_ball {
+                ball_interval = ball.and_then(|cone| cone.angle_interval(n.value, d));
+            }
+            if in_box {
+                circle_interval = circle.and_then(|normals| normals.interval(n, d));
+            }
+            if (ball.is_none() || ball_interval.is_some())
+                && (circle.is_none() || circle_interval.is_some())
+            {
+                break;
+            }
         }
     }
-    Ok(None)
+    Ok(intersect_intervals(ball_interval, circle_interval))
+}
+
+/// The full circle of unit normals on one nappe of a circular cone, up to orientation.
+#[derive(Clone, Copy)]
+struct ConeNormalCircle {
+    axis: Vec3,
+    semi_angle: f64,
+}
+
+impl ConeNormalCircle {
+    fn of(cone: &Cone, bounds: &Extent3d) -> Option<Self> {
+        let placement = cone.rev().position();
+        let (origin, x, y) = placement.canonical();
+        let unit = |v: Vec3| (v.length() - 1.0).abs() <= gamma(8);
+        if !(cone.rev().planar_generator() && unit(x) && unit(y) && x.dot(y).abs() <= gamma(8)) {
+            return None;
+        }
+        let axis = placement.z_axis();
+        let angle = cone.semi_angle_deg().to_radians();
+        if !(angle.abs() > 0.0 && angle.abs() < FRAC_PI_2) {
+            return None;
+        }
+        let (sin, cos) = (det::sin(angle), det::cos(angle));
+        let radius = cone.base_radius();
+        // The signed radius times cos(angle) is affine in height. If every box corner
+        // has the same proved sign, the apex plane cannot cut the box.
+        let side = |p: Vec3| {
+            let value = radius * cos + (p - origin).dot(axis) * sin;
+            let error = gamma(24) * (radius.abs() + p.length() + origin.length());
+            above(value.abs(), error).then_some(value.is_sign_positive())
+        };
+        let nappe = side(bounds.min())?;
+        bounds
+            .corners()
+            .into_iter()
+            .all(|p| side(p) == Some(nappe))
+            .then_some(Self {
+                axis,
+                semi_angle: angle.abs(),
+            })
+    }
+
+    fn interval(self, normal: UnitVector, d: Vec3) -> Option<[f64; 2]> {
+        let axial = dot(self.axis, normal.value, gamma(4), normal.bound);
+        if !above(axial.value.abs(), axial.bound) {
+            return None;
+        }
+        let axis = self.axis * axial.value.signum();
+        let theta = det::atan2(axis.cross(d).length(), axis.dot(d));
+        let beta = FRAC_PI_2 - self.semi_angle;
+        // The nearest and farthest normals on the circle lie in the axial plane of d.
+        let roundoff = gamma(16) * PI;
+        let lo = ((theta - beta).abs() - roundoff).max(0.0);
+        let hi = (PI - (PI - (theta + beta)).abs() + roundoff).min(PI);
+        theta.is_finite().then_some([lo, hi])
+    }
 }
 
 /// [`interval`] of a face whose normals are given by its exact control net (module docs).
@@ -334,7 +430,7 @@ fn outward_at(
     f: FaceId,
     uv: Point2,
     fu: FaceuseId,
-) -> Result<Option<crate::query::normal::UnitVector>> {
+) -> Result<Option<UnitVector>> {
     match face_normal_at_uv(k, b, f, uv, fu) {
         Ok(n) => Ok(Some(n)),
         Err(SolidError::InvalidInput { .. } | SolidError::Degenerate { .. }) => Ok(None),
@@ -462,6 +558,33 @@ mod tests {
                 (0.5 * PI + side..=0.5 * PI + side + 0.05).contains(&hi),
                 "{hi}"
             );
+        }
+    }
+
+    #[test]
+    fn a_full_frustum_bounds_its_normal_angles_in_both_senses() {
+        let mut k = Kernel::default();
+        let d = Vec3::new(0.6, 0.0, 0.8);
+        let tilt = angle(Vec3::Z, d);
+        for swap in [false, true] {
+            let cone = Cone::new_bounded(
+                Vec3::ZERO,
+                Vec3::X,
+                Vec3::Y,
+                2.0,
+                3.0,
+                0.0,
+                360.0,
+                1.0,
+                swap,
+                false,
+                false,
+            );
+            let [up, down] = sheet_intervals(&mut k, Surface::from(cone), d, 0.01);
+            for ([lo, hi], centre) in [(up, PI * 0.25), (down, PI * 0.75)] {
+                assert!((lo - (centre - tilt)).abs() < 1e-12, "{swap}: {lo}");
+                assert!((hi - (centre + tilt)).abs() < 1e-12, "{swap}: {hi}");
+            }
         }
     }
 

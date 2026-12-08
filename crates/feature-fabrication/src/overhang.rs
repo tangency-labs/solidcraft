@@ -101,15 +101,20 @@ fn report_face(body: &Body, face: usize, cut: Cut) -> std::result::Result<Option
     if plane.is_some_and(|normal| cut.angle(normal.value) <= cut.limit + ANGLE_ROUNDOFF) {
         return Ok(None);
     }
-    // A full cylinder may have no proved normal cone, yet all its normals are perpendicular
-    // to its axis. The acute tilt of the axis from the build direction bounds the overhang.
-    if plane.is_none()
-        && let Some(FaceSurface::Cylinder { axis, .. }) = face_surface(body, face)
-    {
-        let axis = axis.vec();
-        let tilt = axis.cross(cut.direction).len().atan2(axis.dot(cut.direction).abs());
-        if tilt <= cut.limit + ANGLE_ROUNDOFF {
-            return Ok(None);
+    if plane.is_none() {
+        // The wall's half-angle plus its acute axial tilt bounds the overhang in either
+        // sense. Apply the report's angle roundoff directly to this bound.
+        let wall = match face_surface(body, face) {
+            Some(FaceSurface::Cylinder { axis, .. }) => Some((axis, 0.0)),
+            Some(FaceSurface::Cone { axis, half_angle, .. }) if (0.0..std::f64::consts::FRAC_PI_2).contains(&half_angle) => Some((axis, half_angle)),
+            _ => None,
+        };
+        if let Some((axis, half_angle)) = wall {
+            let axis = axis.vec();
+            let tilt = axis.cross(cut.direction).len().atan2(axis.dot(cut.direction).abs());
+            if half_angle + tilt <= cut.limit + ANGLE_ROUNDOFF {
+                return Ok(None);
+            }
         }
     }
 
