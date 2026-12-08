@@ -159,13 +159,17 @@ fn at(p: Road, y: f64, z: f64) -> Vec3 {
 fn ribbon(m: &mut Part, a: Road, b: Road, y0: f64, y1: f64, z: f64) {
     m.quad([at(a, y0, z), at(b, y0, z), at(b, y1, z), at(a, y1, z)]);
 }
+/// For a forward segment, forward × up points towards negative lateral.
+fn wall(m: &mut Part, a: Road, b: Road, y: f64, low: f64, high: f64, positive_lateral: bool) {
+    let [p, q, r, s] = [at(a, y, low), at(b, y, low), at(b, y, high), at(a, y, high)];
+    m.quad(if positive_lateral { [p, s, r, q] } else { [p, q, r, s] });
+}
 fn guard(m: &mut Part, a: Road, b: Road, sign: f64, width: f64) {
     let inside = sign * (width * 0.5 - 2.);
     let outside = sign * (width * 0.5 + 0.9);
-    ribbon(m, a, b, inside, outside, 5.);
-    for y in [inside, outside] {
-        m.quad([at(a, y, -1.7), at(b, y, -1.7), at(b, y, 5.), at(a, y, 5.)]);
-    }
+    ribbon(m, a, b, inside.min(outside), inside.max(outside), 5.);
+    wall(m, a, b, inside, -1.7, 5., sign < 0.);
+    wall(m, a, b, outside, -1.7, 5., sign > 0.);
 }
 fn track_chunk(parts: &mut Vec<ProductMesh>, chunk: Option<usize>, bins: [&mut Part; 4]) -> R<()> {
     for (bin, (label, color, roughness, metallic)) in bins.into_iter().zip([
@@ -220,7 +224,7 @@ fn track(v: &Value, support_floor: Option<f64>) -> R<(Vec<ProductMesh>, Aabb3)> 
         ribbon(&mut road, b, a, -outer, outer, -3.);
         for s in [-1., 1.] {
             let y = outer * s;
-            road.quad([at(a, y, 0.), at(b, y, 0.), at(b, y, -3.), at(a, y, -3.)]);
+            wall(&mut road, a, b, y, -3., 0., s > 0.);
             guard(&mut rails, a, b, s, width);
         }
         if i % 7 < 3 {
@@ -260,12 +264,12 @@ fn shell(m: &mut Part, p: Vec3, f: Basis, stations: &[(f64, [[f64; 2]; 8])]) {
         }
         if i == 0 {
             for j in 1..7 {
-                m.tri([0, j + 1, j].map(|x| shell_point(p, f, a, profile_a[x])));
+                m.tri([0, j, j + 1].map(|x| shell_point(p, f, a, profile_a[x])));
             }
         }
         if i + 2 == stations.len() {
             for j in 1..7 {
-                m.tri([0, j, j + 1].map(|x| shell_point(p, f, b, profile_b[x])));
+                m.tri([0, j + 1, j].map(|x| shell_point(p, f, b, profile_b[x])));
             }
         }
     }
@@ -275,7 +279,9 @@ fn profile(w: f64, bottom: f64, top: f64) -> [[f64; 2]; 8] {
 }
 fn wheel(tire: &mut Part, rim: &mut Part, tread: &mut Part, p: Vec3, f: Basis, a: f64, r: f64, side: f64) -> R<()> {
     let ring = |s: f64, rad: f64, k: usize, n: usize| {
-        let angle = a + TAU * (k % n) as f64 / n as f64;
+        // Telemetry accumulates forward distance/radius. In this X/Z ring
+        // convention a positive ring phase moves the contact patch forward.
+        let angle = TAU * (k % n) as f64 / n as f64 - a;
         f.offset(p, rad * angle.cos(), s, rad * angle.sin())
     };
     let section = [(-5., r * 0.74), (-5.4, r * 0.91), (-4.2, r), (4.2, r), (5.4, r * 0.91), (5., r * 0.74)];
@@ -411,4 +417,57 @@ pub fn station_on_floor(v: &Value, index: usize, overview: bool, backdrop: bool,
         {"center":[x+125.,y+170.,z+170.],"u":[108.,0.,0.],"v":[0.,-82.,0.],"radiance":[2.3,3.8,5.1]}
     ]}}))?;
     Ok((scene(parts), camera, opts))
+}
+
+#[cfg(test)]
+mod orientation_tests {
+    use super::*;
+
+    fn assert_normals(part: &Part, quads: &[(usize, Vec3)]) {
+        for &(first_vertex, dir) in quads {
+            assert!(part.0.normals[first_vertex..first_vertex + 6].iter().all(|n| n.dot(dir) > 0.999_999));
+        }
+    }
+
+    #[test]
+    fn road_and_rail_winding_remains_outward_on_both_banked_sides() {
+        let y = Vec3::new(0., 0.8, 0.6);
+        let z = Vec3::new(0., -0.6, 0.8);
+        let a = Road { p: Vec3::ZERO, y, z, grounded: true };
+        let b = Road { p: Vec3::X * 12., ..a };
+        for sign in [-1., 1.] {
+            let mut road = Part::default();
+            wall(&mut road, a, b, sign * 31., -3., 0., sign > 0.);
+            assert_normals(&road, &[(0, y * sign)]);
+            let mut rail = Part::default();
+            guard(&mut rail, a, b, sign, 62.);
+            assert_normals(&rail, &[(0, z), (6, -y * sign), (12, y * sign)]);
+        }
+    }
+
+    #[test]
+    fn shell_end_caps_face_outward() {
+        let mut mesh = Part::default();
+        let f = Basis { x: Vec3::X, y: Vec3::Y, z: Vec3::Z };
+        let shape = profile(10., -4., 6.);
+        shell(&mut mesh, Vec3::ZERO, f, &[(-3., shape), (3., shape)]);
+        assert_eq!(mesh.0.triangles.len(), 28);
+        assert!(mesh.0.normals[48..66].iter().all(|n| n.dot(-Vec3::X) > 0.999_999));
+        assert!(mesh.0.normals[66..84].iter().all(|n| n.dot(Vec3::X) > 0.999_999));
+    }
+
+    #[test]
+    fn forward_rolling_moves_bottom_tread_backwards_relative_to_axle() {
+        let f = Basis { x: Vec3::X, y: Vec3::Y, z: Vec3::Z };
+        let point = |a| {
+            let (mut tire, mut rim, mut tread) = (Part::default(), Part::default(), Part::default());
+            wheel(&mut tire, &mut rim, &mut tread, Vec3::ZERO, f, a, 12., 1.).unwrap();
+            // Sample k=24 (bottom) starts quad 12, six emitted vertices per quad.
+            tread.0.positions[72]
+        };
+        let start = point(0.);
+        let delta = point(0.01) - start;
+        assert!(start.z < -12. && start.x.abs() < 1e-9);
+        assert!(delta.x < -0.12 && delta.z > 0.);
+    }
 }
