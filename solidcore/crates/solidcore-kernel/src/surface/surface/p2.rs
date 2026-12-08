@@ -1759,6 +1759,21 @@ impl Surface {
         &self.boundary_memo
     }
 
+    /// Not upstream: the digest `digest` makes of this surface's exact net
+    /// ([`crate::surface::surface::exact_pieces::exact_nurbs_surface`], the net
+    /// `NetSurface::of_exact` reads), made once and kept (`BoundaryMemo`; a copy starts
+    /// without it, an edit drops it). Kept as it is first made: the net is this surface's
+    /// own data (a B-spline's, a ball patch's) or the NURB its kind makes once and keeps
+    /// ([`Self::kind_with_nurb`], a plane's or an extrusion's NURB slot), so every later
+    /// read of the net, through any kernel, reads the same bits, and the digest of those
+    /// bits is the one `digest` would make again.
+    pub(crate) fn exact_net_digest(
+        &self,
+        digest: impl FnOnce() -> crate::geom::content::ContentId,
+    ) -> crate::geom::content::ContentId {
+        *self.boundary_memo.1.get_or_init(digest)
+    }
+
     /// The memo of the singular sides `GetSingularities` finds (see `SingularitiesMemo`).
     pub(crate) const fn singularities_memo(&self) -> &SingularitiesMemo {
         &self.singularities_memo
