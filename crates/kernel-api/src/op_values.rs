@@ -198,3 +198,118 @@ impl<B> Clone for ExtendOptions<'_, B> {
     }
 }
 impl<B> Copy for ExtendOptions<'_, B> {}
+
+/// A point on a loft section as the app gives it: the section's piece (its segment index, as
+/// the section is given) and the fraction of that piece's own parameter, 0 at its start and 1 at
+/// its end.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoftPoint {
+    pub piece: usize,
+    pub fraction: f64,
+}
+
+/// How a loft leaves its first section or arrives at its last, against the loft without it:
+/// the direction it leaves in turned by `angle` (degrees, within 85 either way; positive from
+/// the section plane's normal towards the section's outward normal) and its strength scaled by
+/// `strength` (above 0, below 3). The default, angle 0 and strength 1, is the loft as without it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoftLeave {
+    pub angle: f64,
+    pub strength: f64,
+}
+
+impl Default for LoftLeave {
+    fn default() -> Self {
+        Self { angle: 0.0, strength: 1.0 }
+    }
+}
+
+impl LoftLeave {
+    /// The most an end's angle turns, either way (degrees).
+    pub const MOST_ANGLE: f64 = 85.0;
+    /// An end's strength is below this (and above 0).
+    pub const STRENGTH_BELOW: f64 = 3.0;
+
+    /// Whether it leaves as the loft without it does: angle 0 and strength 1.
+    pub fn is_default(&self) -> bool {
+        self.angle == 0.0 && self.strength == 1.0
+    }
+
+    /// Whether its numbers are in range: a finite angle within [`Self::MOST_ANGLE`] either way,
+    /// a strength above 0 and below [`Self::STRENGTH_BELOW`].
+    pub fn in_range(&self) -> bool {
+        self.angle.is_finite()
+            && self.angle.abs() <= Self::MOST_ANGLE
+            && self.strength.is_finite()
+            && self.strength > 0.0
+            && self.strength < Self::STRENGTH_BELOW
+    }
+}
+
+/// A loft's shape control: its connectors, each one point on every section in the order the
+/// sections are given, how it leaves its first and arrives at its last section given, and how
+/// smoothly it meets each end section's extrusion (`continuity`, `g0` at both ends: as without
+/// it). Moved unchanged from solidcore's adapter, whose free functions turn it into solidcore's
+/// loft ends.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoftShape {
+    pub connectors: Vec<Vec<LoftPoint>>,
+    pub leave: [LoftLeave; 2],
+    pub continuity: [crate::Continuity; 2],
+    /// The draft (radians) each end above `g0` leaves along: 0 square to the section's plane,
+    /// otherwise along the section's extrusion drafted by it, outward from its inside when
+    /// positive (a body's drafted walls, where the section is its face).
+    pub draft: [f64; 2],
+}
+
+impl Default for LoftShape {
+    fn default() -> Self {
+        Self { connectors: Vec::new(), leave: [LoftLeave::default(); 2], continuity: [crate::Continuity::G0; 2], draft: [0.0; 2] }
+    }
+}
+
+impl LoftShape {
+    /// Whether it changes nothing: no connector, both ends at their default and at `g0`.
+    pub fn is_plain(&self) -> bool {
+        self.connectors.is_empty() && self.leaves_default() && self.free_ends()
+    }
+
+    /// Whether both ends only pass through their sections (`g0`).
+    pub fn free_ends(&self) -> bool {
+        self.continuity == [crate::Continuity::G0; 2]
+    }
+
+    /// Whether both ends leave as the loft without them does.
+    pub fn leaves_default(&self) -> bool {
+        self.leave.iter().all(LoftLeave::is_default)
+    }
+}
+
+/// What a loft with no end condition does at a point of its first or last section (#16528): what
+/// an end's angle and strength act on there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoftEndFrame {
+    /// The point, on the loft.
+    pub foot: Vec3,
+    /// The unit direction the loft leaves the section in, into the loft.
+    pub leaving: Vec3,
+    /// The length of the loft's derivative across the sections there, the parameter across them
+    /// running from 0 to 1.
+    pub speed: f64,
+    /// The section's unit tangent there.
+    pub tangent: Vec3,
+    /// The section plane's unit normal towards the loft; `None` where the section does not lie
+    /// in a plane.
+    pub normal: Option<Vec3>,
+    /// The section's unit outward normal in its plane there (the side a positive angle turns
+    /// to); `None` with `normal`.
+    pub outward: Option<Vec3>,
+}
+
+/// A connector the loft shows: one given (its place in the list), or a pair of vertices the
+/// matching found by itself (`None`), with its point on every section in the order given.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoftShown {
+    pub connector: Option<usize>,
+    pub points: Vec<LoftPoint>,
+}

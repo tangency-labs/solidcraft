@@ -1929,7 +1929,7 @@ fn sheet_matched(
     if joins.is_none() && !shape.is_plain() {
         return Err(invalid("a loft's connectors and end angles need its sections' runs of one curve"));
     }
-    shape.refuse_leave_with_rails(rails.len())?;
+    loft_shape::refuse_leave_with_rails(shape, rails.len())?;
     if rails.len() > 2 && !shape.connectors.is_empty() {
         return Err(loft_shape::refuse_many_rails());
     }
@@ -1974,7 +1974,7 @@ pub fn loft_sheet_end_frames(
         return Err(invalid("a surface loft along three or more guide rails has no end frames"));
     }
     let lofted = sheet_rows(&matched, all_closed, rails, fit)?;
-    Ok(crate::LoftEndFrame::given(imp::lofted_end_frames(&lofted)?, reversed))
+    Ok(loft_shape::frames_given(imp::lofted_end_frames(&lofted)?, reversed))
 }
 
 fn lofted_sheet(
@@ -1996,7 +1996,7 @@ fn lofted_sheet(
     }
     let lofted = sheet_rows(&matched, all_closed, rails, fit)?;
     // The rows run as the sections were matched: last section first when `reversed`.
-    let (r, sources) = imp::lofted(&lofted, shape.leaves(reversed)?, reversed)?;
+    let (r, sources) = imp::lofted(&lofted, loft_shape::leaves(shape, reversed)?, reversed)?;
     named_sheet(r, sources, &matched, all_closed, faced)
 }
 
@@ -2950,7 +2950,7 @@ mod imp {
         let middle = solidcore_ops::sweep::LoftEndAt { curve: 0, fraction: 0.5 };
         let frames =
             solidcore_ops::sweep::loft_sheet_end_frames(&curves, degree, [middle; 2]).map_err(|e| failed(format!("surface loft end frames: {e}")))?;
-        Ok(frames.map(crate::LoftEndFrame::of))
+        Ok(frames.map(loft_shape::end_frame))
     }
 
     /// A path segment's length (an arc's exactly; a free-form one's by its spans' own lengths).

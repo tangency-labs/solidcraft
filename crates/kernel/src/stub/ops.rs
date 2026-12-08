@@ -5,6 +5,7 @@
 //! cannot refuse answers a value no caller takes for an answer ([`super::unanswered`]).
 
 use solidcraft_kernel_api::history::History;
+use solidcraft_kernel_api::op_values::{LoftEndFrame, LoftPoint, LoftShape, LoftShown};
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{BoolOp, ChamferSide, Continuity, DomeShape, DraftCorner, FilletTurn, Mesh, RailFit, TrimKeep};
 
@@ -1385,4 +1386,112 @@ pub fn offset_on_face(
 #[must_use]
 pub fn loft_end_arrows(_given: &solidcraft_kernel_api::op_values::LoftArrowsGiven) -> Option<(Vec3, Option<Vec3>)> {
     unanswered("loft_end_arrows", None)
+}
+
+/// The end frames of the loft `loft_with_rails_shaped` builds through `sections` without rails
+/// (`crate::loft_end_frames`): planned and skinned through the same curves, the frames turned
+/// back into the order the sections are given.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_end_frames(_sections: &[(Plane, Loop2)], _joins: &[bool], _shape: &LoftShape) -> Result<[LoftEndFrame; 2]> {
+    refused("loft end frames")
+}
+
+/// `loft_regions_joined` with its shape control (#16528), as `loft_with_rails_shaped` takes
+/// it: connectors on sections with holes are refused.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_regions_shaped(_sections: &[(Plane, Region2)], _joins: &[bool], _shape: &LoftShape) -> Result<Body> {
+    refused("loft regions shaped")
+}
+
+/// `loft_with_rails_joined` with its shape control (#16528): `shape`'s connectors pair across
+/// the sections, and its ends leave as it says (refused with rails). With one or two rails, each
+/// rail's point on a section pairs with its point on the next: the rails turn the pairing of
+/// smooth sections without cutting any.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_with_rails_shaped(
+    _sections: &[(Plane, Loop2)],
+    _joins: &[bool],
+    _rails: &[Vec<Vec3>],
+    _fit: RailFit,
+    _shape: &LoftShape,
+) -> Result<Body> {
+    refused("loft with rails shaped")
+}
+
+/// The points the skin of the loft through `sections` (plane and segments, in the order given;
+/// `joins[s]` its segments' joins, `rails` its guide rails, `shape` its connectors) pairs with
+/// `point` on section `section`: one on every section, in the order given (solidcore's
+/// `solidcore_ops::sweep::loft_paired_points`, asked in the order the loft is matched in). `None`
+/// where the skin's pairing cannot be read there.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_paired_points(
+    _sections: &[(Plane, Vec<Seg2>)],
+    _joins: &[Vec<bool>],
+    _rails: &[Vec<Vec3>],
+    _shape: &LoftShape,
+    _section: usize,
+    _point: LoftPoint,
+) -> Result<Option<Vec<LoftPoint>>> {
+    refused("loft paired points")
+}
+
+/// The point of a loft section (`segs` on `plane`, as given) nearest `point`: its piece, the
+/// fraction of that piece's own parameter, and how far it is (solidcore's
+/// `solidcore_ops::sweep::loft_section_point`). `None` for a section with no pieces.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_section_point(_plane: &Plane, _segs: &[Seg2], _point: Vec3) -> Result<Option<(LoftPoint, f64)>> {
+    refused("loft section point")
+}
+
+/// The end frames of the sheet `loft_sheet_shaped` builds (`crate::loft_sheet_end_frames`):
+/// matched and skinned through the same rows, the frames in the order the sections are given.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_sheet_end_frames(
+    _sections: &[(Plane, Vec<Seg2>)],
+    _joins: &[Vec<bool>],
+    _rails: &[Vec<Vec3>],
+    _fit: RailFit,
+    _shape: &LoftShape,
+) -> Result<[LoftEndFrame; 2]> {
+    refused("loft sheet end frames")
+}
+
+/// `loft_sheet_with_rails_joined` (or, with `faced` false, `loft_sheet_with_rails_legacy_sides`)
+/// with its shape control (#16528): `shape`'s connectors pair across the sections (on closed
+/// sections in the matching, on open ones as boundaries of strips that pair), and its ends leave
+/// as it says (refused with rails). With one or two rails on closed sections, each rail's point
+/// on a section pairs with its point on the next. A plain [`LoftShape`] is the loft without it.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_sheet_shaped(
+    _sections: &[(Plane, Vec<Seg2>)],
+    _joins: &[Vec<bool>],
+    _rails: &[Vec<Vec3>],
+    _fit: RailFit,
+    _faced: bool,
+    _shape: &LoftShape,
+) -> Result<Body> {
+    refused("loft sheet shaped")
+}
+
+/// The connectors a loft through `sections` (closed or open, in the order given) shows
+/// (`crate::loft_shown`).
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_shown(_sections: &[(Plane, Vec<Seg2>)], _joins: &[Vec<bool>], _rails: &[Vec<Vec3>], _shape: &LoftShape) -> Result<Vec<LoftShown>> {
+    refused("loft shown")
 }
