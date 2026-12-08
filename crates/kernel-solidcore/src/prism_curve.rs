@@ -582,6 +582,7 @@ fn arc(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     fn choose(n: usize, k: usize) -> f64 {

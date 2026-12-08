@@ -1,7 +1,6 @@
 //! solidcore's curves and fitting ([`Curves`]): each the solidcore-ops call this crate's callers
 //! made before the interface existed, its refusal's words kept whole.
 
-use solidcraft_math::det::DetMath;
 use solidcore_ops::{curve, curve_fit, curve_knots, fit_projection, pcurve, point_identity, rational_rim, spline, sweep};
 use solidcore_record::brep::{Curve, Curve2};
 use solidcore_record::curve_query::{Crossing, CubicPiece, CurvePoint, CurveRayPoint, FitSplineBounds, PlanarBsplineClosest, PlaneSection};
@@ -315,6 +314,7 @@ impl Curves for Solidcore {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     /// One cubic, (t, t³) on 0..2, held as two Bézier spans joined at t = 1: joined, every copy

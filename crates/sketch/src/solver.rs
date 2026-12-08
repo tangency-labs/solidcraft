@@ -5334,6 +5334,7 @@ mod continuation_unit_tests {
 
 #[cfg(test)]
 mod typed_dimension_tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     #[test]
@@ -5486,6 +5487,7 @@ mod typed_dimension_tests {
 
 #[cfg(test)]
 mod touch_gap_tests {
+    use solidcraft_math::det::DetMath;
     use super::touch_gap;
 
     /// #11535: an open curve that touches the other at its end (the gap y = 9t^2 - 8t^3 starts at

@@ -419,6 +419,7 @@ fn proper_rigid(m: &crate::Mat) -> bool {
 }
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use cad_values::{Plane, Vec2};
 
     use super::*;

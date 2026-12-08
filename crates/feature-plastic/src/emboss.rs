@@ -2505,6 +2505,7 @@ fn validate_profiles(regions: &[Region2], tol: f64) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use solidcraft_geom::prelude::*;
     fn profile() -> Region2 {

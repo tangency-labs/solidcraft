@@ -1,5 +1,4 @@
 //! Explicit cyclic C2 fit splines. Missing periodic markers retain natural interpolation.
-use solidcraft_math::det::DetMath;
 use crate::{MAX_SPLINE_POINTS, Sketch, SketchError};
 use cad_values::Vec2;
 #[cfg(test)]
@@ -66,6 +65,7 @@ impl Sketch {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     #[test]
     fn periodic_c2_unequal_chords_and_legacy_natural_are_distinct() {

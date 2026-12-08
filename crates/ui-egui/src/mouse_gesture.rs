@@ -797,6 +797,7 @@ fn editor(app: &mut SolveApp, ctx: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use egui::pos2;
 

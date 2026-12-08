@@ -428,6 +428,7 @@ fn ring(radius: f32, height: f32) -> Vec<P3> {
 }
 
 pub(crate) mod ball {
+    use solidcraft_math::det::DetMath;
     use egui::{Pos2, Shape, Stroke};
 
     use super::{BASE_HEIGHT, BASE_RADIUS, P3, add, apply, dot, eye, hull, ring, rotate_x, rotate_y, rotate_z, scaled, view};

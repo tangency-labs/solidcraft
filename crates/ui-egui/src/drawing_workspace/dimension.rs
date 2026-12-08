@@ -721,6 +721,8 @@ pub(crate) fn picked_shapes(app: &SolveApp) -> Vec<Shape> {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det;
+    use solidcraft_math::det::DetMath;
     use cad_values::Vec3;
 
     use super::*;

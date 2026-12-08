@@ -15635,6 +15635,7 @@ mod graphics_preset_tests {
 
 #[cfg(test)]
 mod perspective_fov_tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use egui::{Event, Key, Modifiers, PointerButton, pos2};
 

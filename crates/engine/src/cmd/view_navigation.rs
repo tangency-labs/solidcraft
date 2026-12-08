@@ -816,6 +816,7 @@ fn continuous(mut cam: Camera, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use cad_values::Vec3;
     use solidcraft_viewport::UpAxis;

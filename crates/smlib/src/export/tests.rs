@@ -1,7 +1,7 @@
-use solidcraft_math::det::DetMath;
 use super::*;
 
 mod native_tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::{CheckLevel, MEASURE_ACCURACY};
     use std::f64::consts::PI;
@@ -462,6 +462,7 @@ mod native_tests {
 
 /// `mapped`: SMLib's UV trim moved onto the edge record's parameter (solidcraft#12365).
 mod mapped_tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use solidcore_ops::pcurve::eval;
     use solidcore_record::brep::{Budget, check_curve2};
@@ -737,6 +738,7 @@ mod mapped_tests {
 /// endpoints and parameters outside the knot range. Degree 17 is refused for record edges.
 /// The kernel uses basis-function sums, so compare coordinates to rounding rather than bits.
 mod spline_point_tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     fn reference<const D: usize>(knots: &[f64], pts: &[[f64; D]], t: f64, clamp: bool) -> Option<Vec<f64>> {
@@ -831,6 +833,7 @@ mod spline_point_tests {
 
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)] // test fixtures
 mod long_spline_tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     /// A clamped cubic spline through `m` samples of a helix over `[t0, t1]`, as a chain of cubic

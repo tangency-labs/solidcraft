@@ -344,6 +344,7 @@ pub fn intersect(a: &Surface, b: &Surface, method: Method, approx_tol: f64) -> R
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     /// Refused here, before solidcore sees the surface.

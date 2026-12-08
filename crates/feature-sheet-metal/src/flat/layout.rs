@@ -2288,6 +2288,7 @@ fn panel_reach(sheet: &Sheet, panel: usize) -> Result<f64, Refusal> {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
     use super::{JointFrame, band_extent, crossings, crossings_of, meetings, prune};

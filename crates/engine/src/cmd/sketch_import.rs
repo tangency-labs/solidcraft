@@ -1205,6 +1205,7 @@ fn export_svg(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use cad_values::Vec2;
     use serde_json::json;
     use solidcraft_geom::prelude::*;

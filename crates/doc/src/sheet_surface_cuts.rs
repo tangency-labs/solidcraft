@@ -2638,6 +2638,7 @@ fn bounded(q: &Query, frame: &Rigid3, group: &[usize], gone: &[Region2], near: f
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use std::f64::consts::{FRAC_PI_2, PI, SQRT_2, TAU};
 
     use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};

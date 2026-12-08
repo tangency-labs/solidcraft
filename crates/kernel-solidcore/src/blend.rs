@@ -1866,6 +1866,7 @@ pub(crate) fn with_continuation(e: KernelError, next: Option<Vec3>) -> KernelErr
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
 

@@ -831,6 +831,7 @@ fn separated_material(loops: &[CapLoop], clearance: f64, work: &mut usize) -> Op
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     fn drilled(radius: f64, shift: f64) -> crate::Body {

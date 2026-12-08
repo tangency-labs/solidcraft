@@ -3004,6 +3004,7 @@ fn orbit_camera_styled(app: &mut SolveApp, dx: f64, dy: f64, free_style: bool) {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     #[test]
     fn canvas_trace_modifier_wheel_normalises_notches_and_keeps_other_events() {
         use egui::vec2;

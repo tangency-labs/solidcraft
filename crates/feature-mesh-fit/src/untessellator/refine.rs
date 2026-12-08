@@ -2239,6 +2239,7 @@ pub fn regrow_freeform(mesh: &Mesh, groups: Vec<Group>, owner: &mut [i64], watch
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     /// Directions are counted round the circle: two 0.1° apart across ±180° are one, however the axis' frame

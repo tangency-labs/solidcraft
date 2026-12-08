@@ -230,6 +230,7 @@ fn shifted_crossing(a: Shifted, b: Shifted, corner: Vec2) -> Option<Vec2> {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use std::f64::consts::PI;
 
     use super::*;

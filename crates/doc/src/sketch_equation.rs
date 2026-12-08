@@ -463,6 +463,7 @@ impl crate::Document {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     fn eq(x: Option<&str>, y: &str, start: &str, end: &str) -> EquationCurve {

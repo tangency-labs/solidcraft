@@ -904,6 +904,7 @@ fn cuts_steel(section: &[Vec<[f64; 2]>], a: Vec2, b: Vec2, r: f64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::{Expr, FeatureKind, PlaneRef};
     use solidcraft_kernel::api::{Plane, Vec3};

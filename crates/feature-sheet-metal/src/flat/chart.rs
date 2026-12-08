@@ -267,6 +267,8 @@ fn refusal(e: DevelopRefused) -> PanelRefusal {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det;
+    use solidcraft_math::det::DetMath;
     use super::{FOLLOW_TOL, Flatten, Loop2, ROLL_K, Region2, Seg2, Vec2};
     use crate::flat::{PanelRefusal, Sheet, Surface};
     use solidcraft_math::prelude::*;

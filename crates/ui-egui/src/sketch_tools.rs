@@ -4148,6 +4148,7 @@ mod trim_drag_ui_tests;
 
 #[cfg(test)]
 mod project_surface_tests {
+    use solidcraft_math::det::DetMath;
     use serde_json::json;
 
     /// Project to Surface's Direction choice (#6994): with a top sketch open, a rectangle drawn on a

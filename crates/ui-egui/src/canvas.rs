@@ -4073,6 +4073,7 @@ pub(crate) fn arrow_wide(painter: &egui::Painter, a: Pos2, b: Pos2, col: Color32
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     #[test]
@@ -4788,6 +4789,7 @@ mod tests {
 
 #[cfg(test)]
 mod taper_limit_tests {
+    use solidcraft_math::det::DetMath;
     use super::{taper_limits, taper_radii};
     use cad_values::{Loop2, Region2, Vec2};
     use solidcraft_engine::geom::prelude::*;

@@ -810,6 +810,7 @@ impl Sketch {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     #[test]

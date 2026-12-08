@@ -111,6 +111,7 @@ fn segment_distance(p: Vec2, q: Vec2, a: Vec2, b: Vec2) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use std::f64::consts::FRAC_PI_2;
 

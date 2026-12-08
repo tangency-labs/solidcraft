@@ -4001,6 +4001,7 @@ mod whole_boundary_tests {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use solidcraft_geom::Aabb2;
 

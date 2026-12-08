@@ -966,6 +966,7 @@ pub(crate) fn over_plane_arc_point(arc: &WireArc, plane: &Plane, q: Vec2, near: 
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use cad_values::Vec2;
 
     use super::*;

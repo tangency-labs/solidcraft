@@ -859,6 +859,7 @@ fn segments(l: &Loop, o: &Opts, straight: f64) -> Vec<Seg> {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use serde_json::json;
 
     use crate::Session;

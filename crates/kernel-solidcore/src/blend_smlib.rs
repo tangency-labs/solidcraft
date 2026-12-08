@@ -13,7 +13,6 @@
 //! The history is SMLib's tags, renumbered into the body's orders; a blend face, which SMLib
 //! leaves untagged, comes from the edge it replaces ([`solidcraft_smlib::history::blends`]).
 
-use solidcraft_math::det::DetMath;
 use solidcore_record::Vec3;
 
 use crate::blend_variable::RadiusSpline;
@@ -898,6 +897,7 @@ mod imp {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use solidcore_record::Vec3;
 
     use super::*;

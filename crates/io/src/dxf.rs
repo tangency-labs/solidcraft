@@ -1791,6 +1791,7 @@ pub fn write_dxf(geom: &[Geom2]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     #[test]
     fn shared_record_boundaries_keep_empty_records_and_section_table_terminators() {
         let text =

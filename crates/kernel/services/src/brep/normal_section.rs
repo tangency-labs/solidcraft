@@ -118,6 +118,7 @@ fn factorial(n: usize) -> f64 {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::brep::eval::SurfaceEval;
     use solidcore_record::brep::{Frame, Surface};

@@ -930,6 +930,7 @@ pub fn follower_offset(doc: &Document, st: &ModelState, l: &MotionLink, c: &Cam)
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     /// A circle of radius `r` about `c` as a polygon of `n` points (its sag is r·(1 − cos π/n)).

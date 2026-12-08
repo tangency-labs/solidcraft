@@ -888,6 +888,7 @@ mod tests {
 
 #[cfg(test)]
 mod number_tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use expr::Kind::{Angle, Length, Mass, Unitless};
 

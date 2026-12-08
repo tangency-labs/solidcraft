@@ -253,6 +253,7 @@ pub(crate) fn same(a: &SurfacePlan, b: &SurfacePlan, glass: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use cad_values::Vec3;
 

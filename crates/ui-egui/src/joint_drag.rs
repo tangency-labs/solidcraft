@@ -459,6 +459,7 @@ pub(crate) fn leave(app: &mut SolveApp) {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use cad_values::Vec3;
     use serde_json::{Value, json};
     use solidcraft_engine::Sel;

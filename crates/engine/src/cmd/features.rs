@@ -1,6 +1,5 @@
 //! Solid feature commands: extrude, revolve, fillet, chamfer, primitives, combine, move.
 
-use solidcraft_math::det::DetMath;
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_doc::construct::{DatumItem, GeoRef, ObjectAt};
@@ -8346,6 +8345,7 @@ mod finger_joint_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod corner_tests {
+    use solidcraft_math::det::DetMath;
     use serde_json::{Value, json};
 
     use crate::Session;

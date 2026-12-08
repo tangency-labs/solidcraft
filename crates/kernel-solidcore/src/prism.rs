@@ -5,7 +5,6 @@
 //! cut at their crossings and never refitted. Also the test of whether a record surface is a wall
 //! swept along a direction.
 
-use solidcraft_math::det::DetMath;
 use solidcore_record::{Plane, Region2, Seg2, Vec2};
 use solidcraft_geom::prelude::*;
 
@@ -430,6 +429,7 @@ mod sheets {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod planar_tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use solidcore_record::Loop2;
     #[test]

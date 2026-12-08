@@ -1787,6 +1787,7 @@ fn bezier_spline(pts: &[Vec2], weights: Option<Vec<f64>>) -> DxfShape {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     #[test]
     fn owned_lwpolyline_refuses_distinct_vertices_lost_at_wire_precision() {
         use super::*;

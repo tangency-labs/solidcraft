@@ -14929,6 +14929,7 @@ pub fn look_at_selection(app: &mut SolveApp) {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     #[test]
     fn native_picture_slots_keep_ground_and_hidden_views_but_forget_foreign_ownership() {
         let mut viewport = super::ViewportState::default();
@@ -25792,6 +25793,7 @@ mod nav_mode_tests;
 
 #[cfg(test)]
 mod grid_plane_tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use solidcraft_viewport::{StandardView, UpAxis};
 

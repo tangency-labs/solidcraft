@@ -283,6 +283,7 @@ pub fn ends_cross(start: f64, end: f64, length: f64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     const X: Vec3 = Vec3::new(1.0, 0.0, 0.0);

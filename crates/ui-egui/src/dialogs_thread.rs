@@ -12,7 +12,6 @@
 //! Profile, Diameter, Pitch and Angle rows make the designation the service writes
 //! ([`CustomRows`]).
 
-use solidcraft_math::det::DetMath;
 use crate::dialogs::tool_body::{ToolBody, render};
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -1712,6 +1711,7 @@ pub(crate) mod tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod contribution_tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::{
         Services, SolveApp,

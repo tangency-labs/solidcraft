@@ -296,6 +296,7 @@ fn refine_panel(f: &mut impl FnMut(f64) -> Option<f64>, left: (f64, f64), middle
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use solidcraft_kernel::{BoolOp, boolean, box_solid, cylinder, extrude, fillet, transform_matrix};
     use solidcraft_math::{Loop2, Plane, Region2, Seg2, Vec2, Vec2Geom};
 

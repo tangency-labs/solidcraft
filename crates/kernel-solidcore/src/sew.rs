@@ -1912,6 +1912,7 @@ fn domain_of(surface: &b::Surface, pcs: &[Vec<Curve2>]) -> Option<[[f64; 2]; 2]>
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     fn quad(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> FaceSpec {

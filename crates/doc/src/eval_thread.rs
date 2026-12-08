@@ -1895,6 +1895,7 @@ pub(super) fn replace_empty_trim_for_test(value: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use std::cell::Cell;
 

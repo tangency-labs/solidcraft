@@ -760,6 +760,7 @@ impl Grid {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     /// The closed polygon through `corners` in space, side `k` from corner `k` to `k+1`.

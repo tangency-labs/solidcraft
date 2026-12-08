@@ -1723,6 +1723,7 @@ pub fn param_edges(params: &[ParamDef]) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     fn ev(s: &str, k: Kind) -> Result<f64, DocError> {

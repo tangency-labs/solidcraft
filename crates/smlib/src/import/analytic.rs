@@ -664,6 +664,7 @@ fn turn_over(brep: &mut b::Brep, face: usize) -> R<()> {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     #[test]

@@ -436,6 +436,7 @@ pub(crate) fn smlib_sweep_points(plane: &Plane, region: &Region2, path: &crate::
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use solidcraft_geom::prelude::*;
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 

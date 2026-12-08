@@ -14337,6 +14337,7 @@ END-ISO-10303-21;\n";
 }
 
 mod chain_order_tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::eval::chain_order as eval_chain_order;
     use solidcraft_sketch::CurveKind;

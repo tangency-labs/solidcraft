@@ -5830,6 +5830,7 @@ impl SurfaceSheet {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use std::f64::consts::PI;
 
     use cad_values::{Loop2, Region2, Seg2, Vec2};

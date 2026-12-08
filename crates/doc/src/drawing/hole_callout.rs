@@ -2305,6 +2305,7 @@ fn words(language: &str) -> Words {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     fn style(units: &str, decimals: u8, language: &str) -> TextStyle {

@@ -526,6 +526,7 @@ pub fn fillet_chord(body: &Body, edges: &[Vec3], chord: f64) -> Result<Body> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::{box_solid, measure};
 

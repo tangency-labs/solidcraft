@@ -13663,6 +13663,7 @@ mod param_refusal_tests {
 
 #[cfg(test)]
 mod refused_ok_tests {
+    use solidcraft_math::det::DetMath;
     //! A refused OK's error lasts only as long as the inputs it was about (#641).
 
     use super::*;
@@ -15689,6 +15690,7 @@ mod section_plane_tests {
 
 #[cfg(test)]
 mod fillet_chain_pick_tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::scenario::Harness;
 

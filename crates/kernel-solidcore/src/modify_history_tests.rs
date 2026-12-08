@@ -643,6 +643,7 @@ fn chamfer_after_box_cuts() {
 /// Shell, offset faces and draft straight through `crate::offset_backend`: refusals, and their
 /// histories checked against the geometry and their numbers against the analytic ones.
 mod smlib {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::offset_backend;
 

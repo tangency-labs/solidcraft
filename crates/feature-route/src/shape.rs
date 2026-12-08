@@ -1166,6 +1166,7 @@ fn lu_solve(a: &mut [f64], n: usize, mut b: Vec<f64>) -> Option<Vec<f64>> {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     fn v(x: f64, y: f64, z: f64) -> Vec3 {

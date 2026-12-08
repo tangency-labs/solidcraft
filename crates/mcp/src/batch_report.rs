@@ -52,7 +52,6 @@
 //! `component.properties`); `report` costs two of those, unless `document.inspect`'s `revision` is
 //! the same after the batch, when the second pass is skipped and the first one reused.
 
-use solidcraft_math::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
@@ -659,6 +658,7 @@ pub(crate) fn attach(b: &mut dyn Backend, before: Option<&Snapshot>, reply: &mut
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     fn body(name: &str, feature: u64, volume: f64, com: Xyz, bbox: (Xyz, Xyz)) -> Body {

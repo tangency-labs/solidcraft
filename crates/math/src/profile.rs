@@ -1058,6 +1058,7 @@ fn integrate(seg: &Seg2, f: impl Fn(&Seg2, f64) -> f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use crate::det::DetMath;
     use super::*;
 
     fn square(x: f64, y: f64, size: f64) -> Loop2 {

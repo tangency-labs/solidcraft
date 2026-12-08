@@ -504,6 +504,7 @@ fn a_corner_of_three_rounds_patched_g3_holds_the_curvature_change_a_g2_patch_doe
 /// The height jets the fill's linkage reads ([`solidcraft_geom::linkage::surface_jet`]), on the
 /// kernel's surface evaluator.
 mod linkage {
+    use solidcraft_math::det::DetMath;
     use solidcore_record::Vec3;
     use solidcore_record::brep::{Frame, Surface};
     use solidcraft_geom::linkage::surface_jet;

@@ -685,6 +685,7 @@ fn too_many_nearly_coaxial_holes_refuse() {
 /// (`reference`), on seeded random inputs and on the inputs the indexes must not trust, and the
 /// counts of the comparisons the indexes save.
 mod parity {
+    use solidcraft_math::det::DetMath;
     use cad_values::Vec3;
     use solidcraft_math::prelude::*;
 

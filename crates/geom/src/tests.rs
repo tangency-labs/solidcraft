@@ -1504,6 +1504,8 @@ mod close_pairs {
 }
 
 mod blend {
+    use solidcraft_math::det;
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     /// `j!` for the small orders the Hermite and quotient identities use.

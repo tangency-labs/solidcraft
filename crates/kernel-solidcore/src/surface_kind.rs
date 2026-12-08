@@ -711,6 +711,7 @@ fn carried_levels(surface: &FaceSurface, plane: &solidcore_record::Plane, points
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     fn near(a: Option<Vec3>, b: Vec3) -> bool {

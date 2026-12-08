@@ -800,6 +800,7 @@ fn approach(
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::super::tests::{PLACEMENT_INSERTS, PLACEMENT_STEPS, chain, placement_tree};
     use super::*;
 

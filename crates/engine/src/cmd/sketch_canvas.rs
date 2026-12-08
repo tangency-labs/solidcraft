@@ -674,6 +674,7 @@ mod outline_tests;
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use cad_values::Vec3;
     use serde_json::json;
     use solidcraft_geom::PlaneGeom as _;

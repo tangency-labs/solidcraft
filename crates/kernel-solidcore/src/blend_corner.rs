@@ -13,7 +13,6 @@
 //! round's. The mitre's seam is no edge to round on its own: picked (a tangent chain reaches it
 //! from the new edge), it only says the corner is blended again.
 
-use solidcraft_math::det::DetMath;
 use std::collections::BTreeSet;
 
 use solidcore_record::Vec3;
@@ -452,6 +451,7 @@ pub fn fillet_radii(body: &Body, edges: &[(Vec3, f64)]) -> Result<Body> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::blend::Faces;
     use crate::{box_solid, fillet, measure};

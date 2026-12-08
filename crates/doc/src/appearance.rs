@@ -1435,6 +1435,7 @@ mod tests {
         assert!(last_len > 0);
     }
     mod starter_pack {
+        use solidcraft_math::det::DetMath;
         use crate::appearance::Look;
         use crate::appearance_pack::*;
         use std::collections::BTreeSet;

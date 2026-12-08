@@ -833,6 +833,7 @@ fn restrict_row(p: usize, knots: &[f64], ctrl: &[HPoint], range: [f64; 2]) -> Sp
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
     use crate::prelude::*;
 
@@ -1448,6 +1449,7 @@ impl ArcLength {
 
 #[cfg(test)]
 mod curve_n_tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     #[test]

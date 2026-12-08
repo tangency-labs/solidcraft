@@ -839,6 +839,7 @@ pub fn polyline_signed_dist(poly: &[Vec2], q: Vec2) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use super::*;
 
     #[test]

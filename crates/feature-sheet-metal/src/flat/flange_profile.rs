@@ -94,6 +94,7 @@ pub fn shift_along(from: &Anchor, to: &Anchor) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use solidcraft_math::det::DetMath;
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, PI};
 
     use super::*;

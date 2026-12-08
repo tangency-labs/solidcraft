@@ -17,7 +17,6 @@
 //! revolutions); the face in the start plane is the start cap, the one in the end plane (or,
 //! where the sweep has no end plane, the planar face left over) the end cap.
 
-use solidcraft_math::det::DetMath;
 use solidcore_record::{Plane, Region2, Seg2, Vec3};
 use solidcraft_geom::prelude::*;
 
@@ -128,6 +127,7 @@ pub(crate) fn refuse(what: &str) -> KernelError {
 }
 
 mod imp {
+    use solidcraft_math::det::DetMath;
     use std::collections::BTreeSet;
 
     use solidcore_ops::sweep::Curve as SkinCurve;
