@@ -490,9 +490,10 @@ pub(crate) fn verdict_with(
     let mut table = String::from("| Case | Result | Against main |\n|---|---|---|\n");
     for f in &rows {
         let (result, what) = if let Some(m) = &f.unversioned {
-            // No acceptance covers it: the fix is one number.
+            // No acceptance covers it: the fix is one number. Against an older main run it is shown,
+            // not failed, as a slowdown is: main may have changed that result itself since.
             pass = false;
-            ("**FAIL**", std::iter::once(m.clone()).chain(f.fails.iter().cloned()).collect::<Vec<_>>().join("; "))
+            (fail, std::iter::once(m.clone()).chain(f.fails.iter().cloned()).collect::<Vec<_>>().join("; "))
         } else if !f.fails.is_empty() {
             match accepted.get(&f.case) {
                 Some(why) if covered(f, accepted) => ("accepted", format!("{} (accepted: {why})", f.fails.join("; "))),
@@ -542,7 +543,7 @@ pub(crate) fn verdict_with(
     if unversioned > 0 {
         let _ = write!(
             md,
-            "\n**Why {} fails on its result number.** A design keeps each feature's result when it is saved, tagged with the number \
+            "\n**Why {} {} on its result number.**{} A design keeps each feature's result when it is saved, tagged with the number \
              of every kernel family (make, boolean, blend, offset, split, exchange) the feature called. Another build opens it at once \
              with those results, up to the first feature whose inputs or numbers differ, and evaluates the rest. The case above makes \
              another result for a feature whose inputs and numbers are the same as on main, so a design saved by main would show \
@@ -550,7 +551,13 @@ pub(crate) fn verdict_with(
              (crates/kernel/src/result_versions.rs) in this pull request. Designs then rebuild that family's features once when they \
              open. If the change is the feature's own code and not the kernel's, change its fingerprint in fingerprint() \
              (crates/doc/src/eval.rs) instead, so only that kind of feature is rebuilt.\n",
-            if unversioned == 1 { "this case".to_string() } else { format!("these {unversioned} cases") }
+            if unversioned == 1 { "this case".to_string() } else { format!("these {unversioned} cases") },
+            if blocking { "fails" } else { "is flagged, without blocking," },
+            if blocking {
+                ""
+            } else {
+                " CI compared with an older main run, and main may have changed that result itself since: nothing is required                  unless your change touches this case."
+            }
         );
     }
     if !stale.is_empty() && blocking {
@@ -749,7 +756,7 @@ pub(crate) fn gate(o: &Options, list: &[PathBuf], results: &[Value]) -> Result<S
         let mut b = b.clone();
         // Every difference from the recorded run, better ones too: faster than an older main run
         // can still be slower than the base, where main got faster since.
-        let differs = !(finding.fails.is_empty() && finding.warns.is_empty() && finding.better.is_empty());
+        let differs = !(finding.fails.is_empty() && finding.warns.is_empty() && finding.better.is_empty() && finding.unversioned.is_none());
         if let Some(base_one) = base_one.as_ref().filter(|_| recheck && differs) {
             match on_base_build(base_one, &pr_one, case, &rel(case), pr, &mut pr_runs) {
                 Some((checked, base_first, runs_there)) => {
@@ -816,7 +823,7 @@ const RECHECK_NOTE: &str = "_Main's last recorded run is of an older main commit
      build and on this change's, alternating, and is graded on those runs: what it shows is this change's own._";
 
 /// Added to [`RECHECK_NOTE`] when main's build could not run some differing case to its end.
-const RECHECK_PARTIAL: &str = "_Main's build did not run every such case to its end: those are marked \"not checked\",      shown and not graded, as a difference there may be main's own._";
+const RECHECK_PARTIAL: &str = "_Main's build did not run every such case to its end: those are marked \"not checked\", shown and not graded, as a difference there may be main's own._";
 
 /// A case that differs from main's recorded run of an older commit, run again on main's build of the
 /// base (`base_one`) and on this build (`pr_one`), alternating, and compared on those runs, so that
@@ -860,7 +867,8 @@ fn unchecked(finding: &mut Finding, case: &str) {
         ", not checked: the case did not run to its end on main's build of the base, so this may be main's own;          nothing is required, and `cargo xtask perf --area {area}` compares it with main on your machine"
     );
     // An improvement on the recorded run is not checked either: it is shown as such, not counted.
-    let moved: Vec<String> = finding.fails.drain(..).chain(finding.better.drain(..)).map(|m| format!("{m}{why}")).collect();
+    let moved: Vec<String> =
+        finding.unversioned.take().into_iter().chain(finding.fails.drain(..)).chain(finding.better.drain(..)).map(|m| format!("{m}{why}")).collect();
     finding.warns.extend(moved);
 }
 
@@ -1163,8 +1171,10 @@ pub(crate) fn annotations_as(findings: &[Finding], accepted: &BTreeMap<String, S
     let escape = |s: &str| s.replace('%', "%25").replace('\r', "%0D").replace('\n', "%0A");
     let numbers = findings.iter().filter_map(|f| {
         let m = f.unversioned.as_ref()?;
-        let title = escape(&format!("Result number: {}", f.case)).replace(':', "%3A").replace(',', "%2C");
-        Some(format!("::error title={title}::{}", escape(m)))
+        let (title, why) = if level == "error" { ("Result number", "") } else { ("Result number (not blocking)", help) };
+        let title = escape(&format!("{title}: {}", f.case)).replace(':', "%3A").replace(',', "%2C");
+        let message = if why.is_empty() { m.clone() } else { format!("{why} Finding: {m}.") };
+        Some(format!("::{level} title={title}::{}", escape(&message)))
     });
     findings
         .iter()
@@ -1460,6 +1470,84 @@ case \"$*\" in *ungraded*) exec {base_stops} \"$@\";; *) exec {base_runs} \"$@\"
         assert!(md.contains("slower: 3.00 s vs 1.00 s (3.0×), fastest of 4 runs each, checked on main's build of the base"), "{md}");
         assert!(md.contains(", not checked: the case did not run to its end on main's build of the base"), "{md}");
         assert!(md.contains("1 dramatically slower or worse") && md.contains("1 warnings"), "{md}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Main's result-number check against an older main run: main may have changed that result
+    /// itself since, so in a mode that does not block the row is shown, not FAIL, its explanation
+    /// says why, and its annotation is a yellow warning saying first that it does not block (as a
+    /// slowdown's is, #28168). Blocking, it is a red FAIL as main has it.
+    #[test]
+    fn a_result_number_against_an_older_main_run_is_shown_not_failed() {
+        let f =
+            Finding { case: "a/x".into(), unversioned: Some("result changed without a new result number: feature 2".into()), ..Finding::default() };
+        let (shown, pass) = verdict_with("a", std::slice::from_ref(&f), &BTreeMap::new(), 1, true, false);
+        assert!(!pass && shown.contains("| a/x | shown (not blocking) |") && !shown.contains("**FAIL**"), "{shown}");
+        assert!(shown.contains("is flagged, without blocking, on its result number.** CI compared with an older main run"), "{shown}");
+        let (failed, pass) = verdict_with("a", std::slice::from_ref(&f), &BTreeMap::new(), 1, true, true);
+        assert!(!pass && failed.contains("| a/x | **FAIL** |") && failed.contains("fails on its result number.**"), "{failed}");
+        let older = annotations_as(std::slice::from_ref(&f), &BTreeMap::new(), Some("older"));
+        assert_eq!(older.len(), 1);
+        assert!(
+            older[0].starts_with("::warning title=Result number (not blocking)%3A a/x::Not blocking: CI compared with an older main run"),
+            "{}",
+            older[0]
+        );
+        let blocking = annotations_as(std::slice::from_ref(&f), &BTreeMap::new(), None);
+        assert!(blocking[0].starts_with("::error title=Result number%3A a/x::result changed without a new result number"), "{}", blocking[0]);
+    }
+
+    /// A result-number difference from main's older recorded run is checked on main's build of the
+    /// base, as a slowdown is: where main's build makes the same bodies as this one, the difference
+    /// is main's own (no fault here); where it makes main's recorded bodies, it is this change's,
+    /// and fails. A case main's build cannot run to its end shows it as not checked.
+    #[cfg(unix)]
+    #[test]
+    fn a_result_number_difference_is_checked_on_the_base_build() {
+        let dir = std::env::temp_dir().join(format!("kernel-perf-numbers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("area/case")).unwrap();
+        let list = vec![dir.join("area/case")];
+        let numbers = json!({"make": 1, "blend": 1});
+        let with = |digest: &str| {
+            json!([{"name": "F1", "fingerprint": "a", "results": {"make": 1}, "digest": "d1"},
+                                         {"name": "F2", "fingerprint": "b", "results": {"blend": 1}, "digest": digest}])
+        };
+        let mesh = json!({"triangles": 12, "open_edges": 0, "over_shared_edges": 0, "unmeshed": 0});
+        let recorded = dir.join("main-results.json");
+        let row = json!([{"area": "area", "case": "case", "status": "pass", "seconds": 1.0, "mesh": mesh, "features": with("old"), "result_versions": numbers}]);
+        std::fs::write(&recorded, row.to_string()).unwrap();
+        let pr = fake_cli(&dir, "pr", &[1.0], &json!({"features": with("new"), "result_versions": numbers}));
+        let run = |base_result: Value, tag: &str| {
+            let base = fake_cli(&dir, &format!("base-{tag}"), &[1.0], &base_result);
+            let args = [
+                "--cli",
+                pr.as_str(),
+                "--base-cli",
+                base.as_str(),
+                "--base-results",
+                recorded.to_str().unwrap(),
+                "--accepted-base",
+                "/nonexistent",
+                "--jobs",
+                "1",
+            ];
+            let o = crate::kernel_cases::options(&args, "x").unwrap().with_cli(&pr, dir.join(format!("out-{tag}")));
+            let results = crate::kernel_cases::run_all(&o, &list);
+            gate(&o, &list, &results)
+        };
+        // Main's build makes the new bodies too: main changed that result since its recorded run.
+        let mains = run(json!({"features": with("new"), "result_versions": numbers}), "mains");
+        assert!(mains.as_ref().is_ok_and(|md| md.starts_with(RECHECK_NOTE) && !md.contains("result changed")), "{mains:?}");
+        // Main's build makes the recorded bodies: this change changed them without a number.
+        let ours = run(json!({"features": with("old"), "result_versions": numbers}), "ours").unwrap_err();
+        assert!(ours.starts_with(RECHECK_NOTE) && ours.contains("result changed without a new result number: feature 2"), "{ours}");
+        // Main's build does not run the case to its end: shown as not checked, not failed.
+        let stops = run(json!({"status": "error"}), "stops").unwrap();
+        assert!(
+            stops.contains("result changed without a new result number: feature 2") && stops.contains(", not checked: the case did not run"),
+            "{stops}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
