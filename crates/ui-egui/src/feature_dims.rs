@@ -1,9 +1,11 @@
 //! A feature's own values on the model while Edit Dimensions shows them (#6642), next to its
 //! sketch's dimensions (`crate::browser::dims_overlay`).
 //!
-//! An extrude's Distance and Distance 2 are dimension lines along the extrude, beside its profile:
-//! a point where the side starts, and a filled arrowhead at its end that is a handle. Dragging
-//! the arrowhead changes the distance in steps of the dimension step (Preferences › Sketch), or
+//! An extrude's Distance and Distance 2 are dimension lines along the extrude, beside its profile,
+//! drawn as every dimension over the model is (the shared line, arrow, font and value box of
+//! `crate::dim_view`); the arrow at the line's end is a handle. Its maths (where the line stands,
+//! the handle, the grips) is `cad_geom::dimension`'s: this module only draws. Dragging
+//! the arrow changes the distance in steps of the dimension step (Preferences › Sketch), or
 //! freely with Alt; letting go changes the feature's input, one undo step. The feature's other
 //! values (a fillet's radius, a chamfer's distance, a taper angle) are listed by the feature's
 //! face or edge. A click on a value or an arrowhead opens a box that takes a number, a unit, an
@@ -14,7 +16,7 @@
 use std::cell::RefCell;
 
 use cad_values::Vec3;
-use egui::{Align2, Color32, CursorIcon, FontId, Painter, Pos2, Rect, Stroke, vec2};
+use egui::{Align2, Color32, CursorIcon, Painter, Pos2, Rect, Stroke, vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::expr::Kind;
 use solidcraft_engine::doc::{Direction, FeatureKind};
@@ -26,10 +28,9 @@ use crate::viewport::Proj;
 
 /// How near the pointer must be to an arrowhead to take it (screen points).
 const GRAB_PX: f32 = 9.0;
-/// The arrowhead at a dimension's moving end, which is the handle (screen points).
-const HANDLE_PX: f32 = 18.0;
-/// A dimension line's width (screen points); its rim is wider by 3.
-const LINE_PX: f32 = 3.0;
+/// The arrowhead at a dimension's moving end, which is the handle: the shared dimension arrow
+/// (`icons::markers::dimension_arrow`), this long (screen points).
+const ARROW_PX: f32 = 9.0;
 /// How far a dimension line stands off the profile, so it does not lie on the model's edge.
 const STANDOFF_PX: f32 = 26.0;
 /// The least a handle stands off where its distance starts, so a short one still has one to grab.
@@ -38,8 +39,6 @@ const STUB_PX: f32 = 30.0;
 /// menu a selection opens sits to the right of the pointer), and the step between rows.
 const LIST_PX: f32 = 22.0;
 const ROW_PX: f32 = 18.0;
-/// A value's box: as far round its words as a sketch dimension's (rowser::sketch_dims).
-const VALUE_PAD: egui::Vec2 = vec2(3.0, 1.0);
 /// The widest the box to type a value in grows (screen points).
 const EDIT_W: f32 = 220.0;
 
@@ -134,27 +133,23 @@ fn remember(view: Rect, frame: u64, shown: Vec<Shown>) {
     });
 }
 
-fn dot(a: Vec3, b: Vec3) -> f64 {
-    a.x * b.x + a.y * b.y + a.z * b.z
+/// A model point or direction as `cad-geom` takes it.
+fn arr(v: Vec3) -> [f64; 3] {
+    [v.x, v.y, v.z]
 }
 
-fn unit(v: Vec3) -> Option<Vec3> {
-    let len = dot(v, v).sqrt();
-    (len.is_finite() && len > 1e-12).then(|| v / len)
+/// A screen point or offset as `cad-geom` takes it, and back.
+fn scr(v: egui::Vec2) -> [f64; 2] {
+    [f64::from(v.x), f64::from(v.y)]
+}
+fn pos(p: [f64; 2]) -> Pos2 {
+    egui::pos2(p[0] as f32, p[1] as f32)
 }
 
 /// Where along the line through `base` in direction `dir` (unit length) the pointer ray `(o, d)`
-/// passes nearest, as the distance from `base`. `None` when the ray runs along the line.
+/// passes nearest, as the distance from `base` (`cad_geom::dimension::ray_on_line`).
 fn along(o: Vec3, d: Vec3, base: Vec3, dir: Vec3) -> Option<f64> {
-    let w = o - base;
-    let (a, b, c) = (dot(d, d), dot(d, dir), dot(dir, dir));
-    let (dd, e) = (dot(d, w), dot(dir, w));
-    let denom = a * c - b * b;
-    if !denom.is_finite() || denom.abs() < 1e-12 * a * c {
-        return None;
-    }
-    let t = (a * e - b * dd) / denom;
-    t.is_finite().then_some(t)
+    cad_geom::dimension::ray_on_line(arr(o), arr(d), arr(base), arr(dir))
 }
 
 /// `value` on the dimension step, or as it is when `free` or the step is not a step.
@@ -209,7 +204,7 @@ fn extrude_lines(app: &SolveApp, proj: &Proj, id: u64, values: &[Input]) -> Vec<
     let st = crate::open_meshing::still_world(app);
     let Some(ss) = st.sketch(sketch.0) else { return Vec::new() };
     let value = |label: &str| values.iter().find(|v| v.label == label).map(|v| v.value);
-    let Some(n) = unit(ss.plane.normal()) else { return Vec::new() };
+    let Some(n) = cad_geom::vector::unit(arr(ss.plane.normal())).map(|n| Vec3::new(n[0], n[1], n[2])) else { return Vec::new() };
     // The profile's points; the dimension stands beside the one furthest right on the screen,
     // out from the profile's middle, as a dimension on a drawing stands off the part.
     let points: Vec<Vec3> = ss.profiles.iter().flat_map(|p| p.region.outer.polyline(1e-2)).map(|p| ss.plane.to_world(p)).collect();
@@ -220,9 +215,12 @@ fn extrude_lines(app: &SolveApp, proj: &Proj, id: u64, values: &[Input]) -> Vec<
     let Some(foot) = points.iter().filter_map(|p| proj.to_screen(*p).map(|s| (*p, s.x))).max_by(|a, b| a.1.total_cmp(&b.1)).map(|(p, _)| p) else {
         return Vec::new();
     };
-    let out = foot - middle;
-    let out = unit(out - n * dot(out, n)).unwrap_or(Vec3::ZERO);
-    let per_mm = proj.to_screen(foot).zip(proj.to_screen(foot + out)).map(|(a, b)| a.distance(b)).filter(|v| v.is_finite() && *v > 1e-4);
+    let out = cad_geom::dimension::outward(arr(middle), arr(foot), arr(n)).map_or(Vec3::ZERO, |o| Vec3::new(o[0], o[1], o[2]));
+    let per_mm = proj
+        .to_screen(foot)
+        .zip(proj.to_screen(foot + out))
+        .map(|(a, b)| cad_geom::dimension::screen_distance(scr(a.to_vec2()), scr(b.to_vec2())) as f32)
+        .filter(|v| v.is_finite() && *v > 1e-4);
     let off = out * f64::from(STANDOFF_PX / per_mm.unwrap_or(STANDOFF_PX));
     let start = value("Start offset").unwrap_or(0.0);
     let base = foot + n * start;
@@ -328,7 +326,7 @@ fn layout(app: &SolveApp, painter: &Painter, proj: &Proj) -> Option<(u64, Vec<Sh
         }
     }
     let lines = extrude_lines(app, proj, id, &values);
-    let font = FontId::proportional(Tokens::get().font_caption * crate::prefs::dimension_text_scale(&app.preferences));
+    let font = crate::dim_view::model_value_font(app);
     let mut out = Vec::new();
     let mut listed = Vec::new();
     for v in values {
@@ -340,15 +338,17 @@ fn layout(app: &SolveApp, painter: &Painter, proj: &Proj) -> Option<(u64, Vec<Sh
         let (Some(a), Some(b)) = (proj.to_screen(line.from + line.off), proj.to_screen(end + line.off)) else { continue };
         // A handle never sits closer to where the line starts than STUB_PX.
         let along_screen = proj.to_screen(line.base + line.off + line.dir).zip(proj.to_screen(line.base + line.off)).map(|(p, q)| p - q);
-        let Some(toward) = along_screen.map(|d| d.normalized()).filter(|d| d.is_finite()) else { continue };
+        let Some(toward) = along_screen.and_then(|d| cad_geom::dimension::screen_unit(scr(d))).map(|u| vec2(u[0] as f32, u[1] as f32)) else {
+            continue;
+        };
         let sign = if v.value < 0.0 { -1.0 } else { 1.0 };
         let toward = toward * sign;
-        let tip = if a.distance(b) >= STUB_PX { b } else { a + toward * STUB_PX };
+        let tip = pos(cad_geom::dimension::handle_end(scr(a.to_vec2()), scr(b.to_vec2()), scr(toward), f64::from(STUB_PX)));
         let galley = painter.layout_no_wrap(shown_text(app, &v, v.value), font.clone(), Color32::PLACEHOLDER);
         let mid = a + (tip - a) * 0.5;
         let across = vec2(-toward.y, toward.x);
         let across = if across.x < 0.0 { -across } else { across };
-        let text = Align2::LEFT_CENTER.anchor_size(mid + across * 8.0, galley.size() + VALUE_PAD * 2.0);
+        let text = Align2::LEFT_CENTER.anchor_size(mid + across * 8.0, crate::dim_view::model_value_size(&galley));
         out.push(Shown { input: v, line: Some(line.clone()), tip: Some((tip, toward)), text });
     }
     if !listed.is_empty()
@@ -357,7 +357,7 @@ fn layout(app: &SolveApp, painter: &Painter, proj: &Proj) -> Option<(u64, Vec<Sh
         for (row, v) in listed.into_iter().enumerate() {
             let words = format!("{} {}", solidcraft_ui_text::tr_label(v.label), shown_text(app, &v, v.value));
             let galley = painter.layout_no_wrap(words, font.clone(), Color32::PLACEHOLDER);
-            let text = Align2::RIGHT_CENTER.anchor_size(at + vec2(-LIST_PX, row as f32 * ROW_PX), galley.size() + VALUE_PAD * 2.0);
+            let text = Align2::RIGHT_CENTER.anchor_size(at + vec2(-LIST_PX, row as f32 * ROW_PX), crate::dim_view::model_value_size(&galley));
             out.push(Shown { input: v, line: None, tip: None, text });
         }
     }
@@ -366,7 +366,7 @@ fn layout(app: &SolveApp, painter: &Painter, proj: &Proj) -> Option<(u64, Vec<Sh
 
 /// The middle of an arrowhead: where it is grabbed.
 fn grip(tip: Pos2, toward: egui::Vec2) -> Pos2 {
-    tip - toward * (HANDLE_PX * 0.5)
+    pos(cad_geom::dimension::behind(scr(tip.to_vec2()), scr(toward), f64::from(ARROW_PX * 0.5)))
 }
 
 /// The value drawn last frame under `pos`, and whether it was its arrowhead.
@@ -375,12 +375,12 @@ fn hit(pos: Pos2) -> Option<(Shown, bool)> {
         let d = d.borrow();
         // The values of the view under the pointer, the newest drawing if two overlap.
         let d = &d.iter().filter(|x| x.view.contains(pos)).max_by_key(|x| x.frame)?.shown;
-        let arrow = d
-            .iter()
-            .filter_map(|s| s.tip.map(|(tip, toward)| (s, grip(tip, toward).distance(pos).min(tip.distance(pos)))))
-            .filter(|(_, dist)| *dist <= GRAB_PX)
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(s, _)| (s.clone(), true));
+        // Each arrowhead is grabbed at its middle or its tip, whichever the pointer is nearer.
+        let arrows: Vec<&Shown> = d.iter().filter(|s| s.tip.is_some()).collect();
+        let grips = arrows.iter().filter_map(|s| s.tip).flat_map(|(tip, toward)| [scr(grip(tip, toward).to_vec2()), scr(tip.to_vec2())]);
+        let arrow = cad_geom::dimension::nearest_within(grips, scr(pos.to_vec2()), f64::from(GRAB_PX))
+            .and_then(|i| arrows.get(i / 2))
+            .map(|s| ((*s).clone(), true));
         arrow.or_else(|| d.iter().rev().find(|s| s.text.expand(2.0).contains(pos)).map(|s| (s.clone(), false)))
     })
 }
@@ -628,54 +628,37 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &Painter, proj: &
             let ext = |p: Vec3| proj.to_screen(p).zip(proj.to_screen(p + line.off * 1.25));
             for p in [line.from, end] {
                 if let Some((a, b)) = ext(p) {
-                    painter.line_segment([a, b], Stroke::new(1.0, colour));
+                    painter.line_segment([a, b], Stroke::new(crate::dim_view::MODEL_LINE_PX, colour));
                 }
             }
-            if let Some(start) = proj.to_screen(line.from + line.off) {
-                let run = [start, tip];
-                if start.distance(tip) > 0.5 {
-                    painter.line_segment(run, Stroke::new(LINE_PX, colour));
-                }
-                if start.distance(tip) > HANDLE_PX {
-                    painter.circle_filled(start, LINE_PX + 1.5, colour);
-                }
+            // The line and the arrow of every dimension over the model (`browser::sketch_dims`).
+            if let Some(start) = proj.to_screen(line.from + line.off)
+                && cad_geom::dimension::screen_distance(scr(start.to_vec2()), scr(tip.to_vec2())) > 0.5
+            {
+                painter.line_segment([start, tip], Stroke::new(crate::dim_view::MODEL_LINE_PX, colour));
             }
-            // An expression's value has no handle to drag: a plain arrowhead marks its end.
+            let back = pos(cad_geom::dimension::behind(scr(tip.to_vec2()), scr(toward), f64::from(ARROW_PX)));
+            crate::icons::markers::dimension_arrow(painter, tip, back, colour);
+            // An expression's value has no handle to drag: its arrow only marks its end.
             let handle = solidcraft_engine::doc::expr::is_literal(&s.input.expression);
-            let len = if handle { HANDLE_PX } else { HANDLE_PX * 0.6 };
-            arrowhead(painter, tip, toward, len, colour);
             if handle {
                 solidcraft_ui_registry::publish_handle(&format!("feature_value:{}", s.input.name), grip(tip, toward));
             }
         }
-        // The value in a box like a sketch dimension's, its background nearly clear, as every
-        // dimension's is over the model (`dim_view::MODEL_VALUE_BACK`).
+        // The value in the box every dimension has over the model (`dim_view::paint_model_value`).
         let words = if s.line.is_some() {
             shown_text(app, &s.input, s.input.value)
         } else {
             format!("{} {}", solidcraft_ui_text::tr_label(s.input.label), shown_text(app, &s.input, s.input.value))
         };
-        let galley =
-            painter.layout_no_wrap(words, FontId::proportional(tk.font_caption * crate::prefs::dimension_text_scale(&app.preferences)), colour);
-        painter.rect_filled(s.text, tk.radius_sm / 2, tk.viewport_top.gamma_multiply(crate::dim_view::MODEL_VALUE_BACK));
-        painter.galley(s.text.min + VALUE_PAD, galley, Color32::PLACEHOLDER);
+        let galley = painter.layout_no_wrap(words, crate::dim_view::model_value_font(app), colour);
+        crate::dim_view::paint_model_value(painter, s.text, galley, colour, 1.0);
         solidcraft_ui_registry::publish_handle(&format!("feature_value_text:{}", s.input.name), s.text.center());
     }
     if drag.is_some() || under.as_ref().is_some_and(|(s, arrow)| *arrow && s.line.is_some()) {
         ui.ctx().set_cursor_icon(if drag.is_some() { CursorIcon::Grabbing } else { CursorIcon::Grab });
     }
     edit_box(app, ui, feature);
-}
-
-/// A filled arrowhead `len` long with its tip at `tip`, pointing along `dir` (screen points).
-fn arrowhead(painter: &Painter, tip: Pos2, dir: egui::Vec2, len: f32, colour: Color32) {
-    let d = dir.normalized();
-    if !d.is_finite() || d.length() < 0.5 {
-        return;
-    }
-    let back = tip - d * len;
-    let side = vec2(-d.y, d.x) * (len * 0.42);
-    painter.add(egui::Shape::convex_polygon(vec![tip, back + side, back - side], colour, Stroke::NONE));
 }
 
 /// The box a click opened: Enter changes the value, Escape or a click elsewhere closes it.

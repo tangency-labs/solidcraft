@@ -7066,6 +7066,7 @@ name = "solidcraft-ui-egui"
 version = "0.58.2"
 dependencies = [
  "arboard",
+ "cad-geom",
  "cad-values",
  "craft-plugin",
  "craft-plugin-wasm",
