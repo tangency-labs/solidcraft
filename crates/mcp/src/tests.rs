@@ -2330,8 +2330,7 @@ fn execute_delta_reports_what_each_step_did() {
 
     let before = volume(&mut s);
     let r = raw_tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 1, "width": 1, "height": 1}, "delta": "yes"}));
-    assert_eq!(r["result"]["isError"], true, "{r}");
-    assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("delta"), "names the argument: {r}");
+    assert!(r["error"]["message"].as_str().unwrap().contains("`delta` must be of type \"boolean\""), "{r}");
     assert!(rel(volume(&mut s), before) < 1e-12, "a refused delta runs nothing");
 }
 
