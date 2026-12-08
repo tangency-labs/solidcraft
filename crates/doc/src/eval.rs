@@ -22356,14 +22356,13 @@ fn new_surface_faces(old: &Body, new: &Body) -> Vec<bool> {
     let tol = (old.size().max(new.size()) * 1e-7).max(1e-7);
     let bounds = |b: &Body| b.exact_bounds().unwrap_or_else(|_| b.outline_bounds());
     let region = bounds(old).union(&bounds(new));
-    let same = |a: &S, b: &S| kernel::same_surface(a, b, tol, &region);
     let olds: Vec<Option<S>> = (0..old.face_count()).map(|fi| kernel::face_surface(old, fi)).collect();
     // A face with no analytic surface is compared by the exact surfaces, the old body's asked
     // only then (a body another kernel holds gives both itself).
     let old_exacts: std::cell::OnceCell<Vec<kernel::FaceExact>> = std::cell::OnceCell::new();
     (0..new.face_count())
         .map(|fi| match kernel::face_surface(new, fi) {
-            Some(surface) => !olds.iter().any(|o| o.as_ref().is_some_and(|o| same(o, &surface))),
+            Some(surface) => !kernel::any_same_surface(&olds, &surface, tol, &region),
             None => {
                 let old_exacts = old_exacts.get_or_init(|| (0..old.face_count()).filter_map(|f| old.face_exact(f)).collect());
                 new.face_exact(fi).is_some_and(|f| !old_exacts.iter().any(|o| kernel::same_exact_surface(o, &f, tol)))

@@ -695,6 +695,7 @@ pub use surface_kind::EdgeCircle;
 pub use surface_kind::FaceLabel;
 pub use surface_kind::FaceSurface;
 pub use surface_kind::FaceSurfaceKind;
+pub use surface_kind::any_same_surface;
 pub use surface_kind::axial_face_section;
 pub use surface_kind::common_axis;
 pub use surface_kind::edge_circle;

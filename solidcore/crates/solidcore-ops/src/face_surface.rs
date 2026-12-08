@@ -442,6 +442,29 @@ pub fn same_surface(
         .map_err(crate::error::status)
 }
 
+/// Whether any of `olds` is one surface with `candidate` by [`same_surface`]
+/// (`same_surface(old, candidate, ..)`) inside the box from `min` to `max`, a pair it refuses
+/// counting as not one (`solidcore::query::same_surface::any_same_surface`): the scan of every
+/// face of a body for one on a surface. The kernel asks the comparison only of the pairs it
+/// cannot rule out by the comparison's own tests; the answer is the scan's.
+pub fn any_same_surface(
+    olds: impl IntoIterator<Item = Analytic>,
+    candidate: Analytic,
+    tol: f64,
+    min: [f64; 3],
+    max: [f64; 3],
+) -> bool {
+    let region = solidcore::geom::extent3d::Extent3d::from_bounds(
+        min[0], min[1], min[2], max[0], max[1], max[2],
+    );
+    solidcore::query::same_surface::any_same_surface(
+        olds.into_iter().map(Analytic::kernel),
+        &candidate.kernel(),
+        tol,
+        &region,
+    )
+}
+
 /// Whether two revolved face surfaces (`PlacedRevolution` or `RationalSpline` recognised as a
 /// revolution, adjusting outward-normal parity when recognition reverses the natural normal) lie
 /// on the same surface of revolution with the same outward side (`a_out`, `b_out`) within `tol`
