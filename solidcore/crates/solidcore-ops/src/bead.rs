@@ -797,6 +797,7 @@ pub fn legs_and_throat(size: Size, angle: f64, sagitta: f64) -> Option<([f64; 2]
             let throat = BeadDefinition::new(chamfer, sagitta).ok()?.throat();
             positive(throat).then_some((legs, throat))
         }
+        _ => None,
     }
 }
 

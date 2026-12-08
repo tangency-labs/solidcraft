@@ -75,6 +75,13 @@ pub fn meet_read(_parts: &[&Body], _meet: &Meet) -> Result<Option<MeetRead>> {
     refused(WHAT)
 }
 
+/// A bead's legs and its effective throat for `size` between faces at `angle`: `None` in the stub
+/// build, which has no bead for any angle or size.
+#[must_use]
+pub fn legs_and_throat(_size: Size, _angle: f64, _sagitta: f64) -> Option<([f64; 2], f64)> {
+    None
+}
+
 /// Whether two parts' faces meet as a tee at `at`.
 ///
 /// # Errors
