@@ -1871,6 +1871,36 @@ fn path_pattern_of_a_feature_follows_a_bend_from_where_the_feature_sits() {
         copy.is_some_and(|p| (0..3).all(|i| (p[i] - on_arc[i]).abs() < 1e-4)),
         "the copy is at {copy:?}, want {on_arc:?} on the arc; all {boxes:?}"
     );
+
+    // A real rib: a wall 6 long, 2 thick, from a line at z 10 down to the top of plate A at
+    // z 5, centred at (40, 0, 7.5), 40 mm along the same L. Its copy 80 mm on, turned along
+    // the second side, stands on plate B at (100, 20): B's top rises to z 10 and the volume
+    // grows by two walls of 6 × 2 × 5 = 60. Measured from the path's start, the copy would
+    // stand at x = 120, past both plates.
+    let mut rib = Session::default();
+    run(&mut rib, "solid.box", json!({"length": 120, "width": 20, "height": 5, "corner": [-10, -10, 0], "body_name": "A"}));
+    run(&mut rib, "solid.box", json!({"length": 20, "width": 90, "height": 5, "corner": [90, 10, 0], "operation": "new_body", "body_name": "B"}));
+    run(&mut rib, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "RibSketch"}));
+    run(&mut rib, "sketch.line", json!({"points": [[37, 10], [43, 10]], "ids": ["r1"]}));
+    run(&mut rib, "sketch.finish", json!({}));
+    run(&mut rib, "solid.rib", json!({"sketch": "RibSketch", "curves": ["r1"], "thickness": 2, "name": "Rib"}));
+    run(&mut rib, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut rib, "sketch.line", json!({"points": [[0, 0], [100, 0]], "connect": false, "ids": ["l1"]}));
+    run(&mut rib, "sketch.line", json!({"points": [[100, 0], [100, 80]], "connect": false, "ids": ["l2"]}));
+    run(&mut rib, "sketch.finish", json!({}));
+    let plates = 120.0 * 20.0 * 5.0 + 20.0 * 90.0 * 5.0;
+    assert!(rel(volume(&mut rib), plates + 60.0) < 1e-6, "the rib itself");
+    run(
+        &mut rib,
+        "solid.pattern.path",
+        json!({"features": ["Rib"], "path_sketch": "Path", "path": ["l1", "l2"], "count": 2, "spacing": 80, "orientation": "path"}),
+    );
+    let err = rib.model.results.last().and_then(|r| r.error.clone()).unwrap_or_default();
+    assert!(err.is_empty(), "{err}");
+    assert!(rel(volume(&mut rib), plates + 120.0) < 1e-6, "two ribs");
+    let boxes = body_boxes(&mut rib);
+    let b = boxes.iter().find(|b| (b[0][1] - 10.0).abs() < 1e-6);
+    assert!(b.is_some_and(|b| (b[1][2] - 10.0).abs() < 1e-6), "the copy does not stand on plate B: {boxes:?}");
 }
 
 /// #6054: with Path orientation each copy keeps the original's place relative to the path.

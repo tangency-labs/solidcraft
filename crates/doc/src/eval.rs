@@ -3272,6 +3272,14 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved body copies predating cosmetic thread propagation must rebuild once.
         "body-copy-threads".hash(&mut h);
     }
+    if let FeatureKind::Pattern { features, bodies, pattern: PatternKind::Path { .. }, .. } = &f.kind
+        && bodies.is_empty()
+        && !features.is_empty()
+    {
+        // Saved path patterns of features, measured from the path's start before #18476 rather
+        // than from where the features sit, rebuild once.
+        "path-pattern-feature-seed-18476".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::Hole { thread: Some(_), .. }) {
         // Saved tapped holes predating the skipped-thread note must rebuild once.
         "hole-thread-note".hash(&mut h);
@@ -21289,6 +21297,12 @@ fn pattern_seed_center(
                 let (spots, _) = hole_spots_raw(doc, vals, st, src, None)?;
                 for spot in spots {
                     bounds.add(spot.at);
+                }
+            } else if matches!(src.kind, FeatureKind::Rib { .. }) {
+                // A rib is built against the bodies its sketch's frame shows, as its copies are.
+                let shown = targets_as_shown(st, src, &["*".to_string()])?;
+                for tool in more::rib_tools(vals, &shown, src, None)? {
+                    bounds = bounds.union(&tool.body.exact_bounds()?);
                 }
             } else {
                 let moved = pattern_source_at_faces(doc, vals, st, st, src)?;
