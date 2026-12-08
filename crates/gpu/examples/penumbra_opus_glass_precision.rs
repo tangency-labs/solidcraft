@@ -4,9 +4,7 @@ use serde_json::{Value, json};
 use solidcraft_engine::{Session, product_scene};
 use solidcraft_geom::MeshGeom;
 use solidcraft_kernel_api::Vec3;
-use solidcraft_render::{
-    optical_boundary::forbidden_contact,
-};
+use solidcraft_render::optical_boundary::forbidden_contact;
 use std::{error::Error, fs, path::Path};
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -50,16 +48,15 @@ fn main() -> Result<(), Box<dyn Error>> {
             })
             .collect();
         let tris: Vec<_> = body.mesh.triangles.iter().map(|t| t.map(|j| rebased[j as usize])).collect();
-        assert_eq!(tris.len(),50);
-        let pair = [25,46];
+        assert_eq!(tris.len(), 50);
+        let pair = [25, 46];
         let world = pair.map(|i| body.mesh.triangles[i].map(|j| body.mesh.positions[j as usize]));
-        let centered = world.map(|p| p.map(|x| x-center));
+        let centered = world.map(|p| p.map(|x| x - center));
         let packed = pair.map(|i| tris[i]);
-        let decide = |[a,b]: [[Vec3;3];2]| forbidden_contact(a,b,true);
+        let decide = |[a, b]: [[Vec3; 3]; 2]| forbidden_contact(a, b, true);
         reports.push(json!({"name":name,"target":target,"pair":pair,"center_world_mm":center,"world_f64":world,
             "centered_f64":centered,"centered_f32":packed,"contact_world_f64":decide(world),
             "contact_centered_f64":decide(centered),"contact_centered_f32":decide(packed)}));
-
     }
     assert_eq!(reports.len(), 1);
     assert_eq!(s.doc.to_json(), original);

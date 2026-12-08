@@ -58,7 +58,11 @@ pub fn certify_box_front(
 ) -> Result<[usize; 2], BoxCertificateError> {
     use BoxCertificateError as Error;
     if !(tolerance >= 0. && tolerance.is_finite())
-        || (0..3).any(|axis| !min[axis].is_finite() || !max[axis].is_finite() || max[axis] - min[axis] <= 2. * tolerance)
+        || (0..3).any(|axis| {
+            !min[axis].is_finite()
+                || !max[axis].is_finite()
+                || max[axis] - min[axis] <= 2. * tolerance
+        })
     {
         return Err(Error::InvalidBounds);
     }
@@ -111,7 +115,9 @@ pub fn certify_box_front(
             return Err(Error::IncompleteFace);
         }
         let diagonal = parts[0] & parts[1];
-        if diagonal.count_ones() != 2 || (diagonal.trailing_zeros() ^ (7 - diagonal.leading_zeros())).count_ones() != 2 {
+        if diagonal.count_ones() != 2
+            || (diagonal.trailing_zeros() ^ (7 - diagonal.leading_zeros())).count_ones() != 2
+        {
             return Err(Error::NotDiagonal);
         }
     }
@@ -157,7 +163,11 @@ pub enum PlanarCapError<E> {
 impl PlanarCap {
     /// Use the authored outward unit normal without renormalizing raster data.
     pub fn new(center: [f32; 3], normal: [f32; 3], tolerance: PlanarCapTolerance) -> Self {
-        Self { center, normal, tolerance }
+        Self {
+            center,
+            normal,
+            tolerance,
+        }
     }
 
     /// Test planarity and outward orientation with strict tolerance boundaries.
@@ -166,7 +176,9 @@ impl PlanarCap {
         let len = dot(n, n).sqrt();
         len > self.tolerance.min_double_area
             && dot(n, self.normal) / len > self.tolerance.min_alignment
-            && verts.iter().all(|v| dot(sub(*v, self.center), self.normal).abs() < self.tolerance.plane_distance)
+            && verts.iter().all(|v| {
+                dot(sub(*v, self.center), self.normal).abs() < self.tolerance.plane_distance
+            })
     }
 
     /// Find exactly one coplanar B-rep face label, containing the authored center,
@@ -185,7 +197,11 @@ impl PlanarCap {
         let mut face = None;
         let mut interior = false;
         for (&label, &[a, b, c]) in face_labels.iter().zip(triangles) {
-            let p = [position(a).map_err(Error::Vertex)?, position(b).map_err(Error::Vertex)?, position(c).map_err(Error::Vertex)?];
+            let p = [
+                position(a).map_err(Error::Vertex)?,
+                position(b).map_err(Error::Vertex)?,
+                position(c).map_err(Error::Vertex)?,
+            ];
             if !self.contains_oriented_triangle(p) {
                 continue;
             }
@@ -193,15 +209,23 @@ impl PlanarCap {
                 return Err(Error::AmbiguousFace);
             }
             face = Some(label);
-            if [0, 1, 2].into_iter().all(|j| dot(cross(sub(p[(j + 1) % 3], p[j]), sub(self.center, p[j])), self.normal) >= -self.tolerance.edge_slack)
-            {
+            if [0, 1, 2].into_iter().all(|j| {
+                dot(
+                    cross(sub(p[(j + 1) % 3], p[j]), sub(self.center, p[j])),
+                    self.normal,
+                ) >= -self.tolerance.edge_slack
+            }) {
                 interior = true;
             }
         }
         let face = face.filter(|_| interior).ok_or(Error::CenterOutside)?;
         for (index, (&label, &[a, b, c])) in face_labels.iter().zip(triangles).enumerate() {
             if label == face {
-                let p = [position(a).map_err(Error::Vertex)?, position(b).map_err(Error::Vertex)?, position(c).map_err(Error::Vertex)?];
+                let p = [
+                    position(a).map_err(Error::Vertex)?,
+                    position(b).map_err(Error::Vertex)?,
+                    position(c).map_err(Error::Vertex)?,
+                ];
                 if !self.contains_oriented_triangle(p) {
                     return Err(Error::NonCapTriangle(index));
                 }
@@ -216,7 +240,11 @@ fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 }
 
 fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
 }
 
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -232,23 +260,50 @@ mod tests {
     }
 
     fn outward_box() -> [[u32; 3]; 12] {
-        [[0, 4, 6], [0, 6, 2], [1, 3, 7], [1, 7, 5], [0, 1, 5], [0, 5, 4], [2, 6, 7], [2, 7, 3], [0, 2, 3], [0, 3, 1], [4, 5, 7], [4, 7, 6]]
+        [
+            [0, 4, 6],
+            [0, 6, 2],
+            [1, 3, 7],
+            [1, 7, 5],
+            [0, 1, 5],
+            [0, 5, 4],
+            [2, 6, 7],
+            [2, 7, 3],
+            [0, 2, 3],
+            [0, 3, 1],
+            [4, 5, 7],
+            [4, 7, 6],
+        ]
     }
 
     #[test]
     fn exact_front_indices_survive_input_order_and_duplicate_positions() {
         let corners = box_corners();
         let triangles = outward_box();
-        assert_eq!(certify_box_front(corners, &triangles, [0.; 3], [1.; 3], 2e-6, Axis3::Y), Ok([4, 5]));
+        assert_eq!(
+            certify_box_front(corners, &triangles, [0.; 3], [1.; 3], 2e-6, Axis3::Y),
+            Ok([4, 5])
+        );
         let reversed = std::array::from_fn::<_, 12, _>(|i| triangles[11 - i].map(|j| j + 8));
-        assert_eq!(certify_box_front(corners.into_iter().chain(corners), &reversed, [0.; 3], [1.; 3], 2e-6, Axis3::Y), Ok([6, 7]));
+        assert_eq!(
+            certify_box_front(
+                corners.into_iter().chain(corners),
+                &reversed,
+                [0.; 3],
+                [1.; 3],
+                2e-6,
+                Axis3::Y
+            ),
+            Ok([6, 7])
+        );
     }
 
     #[test]
     fn refuses_bad_winding_and_corner_coverage() {
         let mut triangles = outward_box();
         triangles[0].swap(1, 2);
-        let test = |t: &[[u32; 3]]| certify_box_front(box_corners(), t, [0.; 3], [1.; 3], 2e-6, Axis3::X);
+        let test =
+            |t: &[[u32; 3]]| certify_box_front(box_corners(), t, [0.; 3], [1.; 3], 2e-6, Axis3::X);
         assert_eq!(test(&triangles), Err(BoxCertificateError::InwardFace));
         triangles[0] = triangles[1];
         assert_eq!(test(&triangles), Err(BoxCertificateError::IncompleteFace));
@@ -256,21 +311,50 @@ mod tests {
         assert_eq!(test(&triangles), Err(BoxCertificateError::NotDiagonal));
         let mut corners = box_corners();
         corners[0][0] = f64::NAN;
-        assert_eq!(certify_box_front(corners, &outward_box(), [0.; 3], [1.; 3], 2e-6, Axis3::X), Err(BoxCertificateError::InvalidCorner));
+        assert_eq!(
+            certify_box_front(corners, &outward_box(), [0.; 3], [1.; 3], 2e-6, Axis3::X),
+            Err(BoxCertificateError::InvalidCorner)
+        );
     }
 
     #[test]
     fn cap_refuses_ambiguous_faces_wrong_winding_and_mixed_face_ownership() {
-        let points = [[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.], [0., 1., 1.]];
+        let points = [
+            [0., 0., 0.],
+            [1., 0., 0.],
+            [1., 1., 0.],
+            [0., 1., 0.],
+            [0., 1., 1.],
+        ];
         let at = |i: u32| points.get(i as usize).copied().ok_or(i);
-        let tolerance = PlanarCapTolerance { min_double_area: 1e-10, min_alignment: 0.99999, plane_distance: 2e-5, edge_slack: 1e-5 };
+        let tolerance = PlanarCapTolerance {
+            min_double_area: 1e-10,
+            min_alignment: 0.99999,
+            plane_distance: 2e-5,
+            edge_slack: 1e-5,
+        };
         let cap = PlanarCap::new([0.5, 0.5, 0.], [0., 0., 1.], tolerance);
         let triangles = [[0, 1, 2], [0, 2, 3]];
         assert_eq!(cap.certify_indexed_face(&triangles, &[7, 7], 2, at), Ok(7));
-        assert_eq!(cap.certify_indexed_face(&triangles, &[7, 8], 2, at), Err(PlanarCapError::AmbiguousFace));
-        assert_eq!(cap.certify_indexed_face(&[[0, 2, 1]], &[7], 2, at), Err(PlanarCapError::CenterOutside));
-        assert_eq!(cap.certify_indexed_face(&[[0, 1, 2], [0, 2, 4]], &[7, 7], 2, at), Err(PlanarCapError::NonCapTriangle(1)));
-        assert_eq!(cap.certify_indexed_face(&[[0, 1, 9]], &[7], 2, at), Err(PlanarCapError::Vertex(9)));
-        assert_eq!(cap.certify_indexed_face(&triangles, &[7, 7], 1, at), Err(PlanarCapError::InvalidFaceLabels));
+        assert_eq!(
+            cap.certify_indexed_face(&triangles, &[7, 8], 2, at),
+            Err(PlanarCapError::AmbiguousFace)
+        );
+        assert_eq!(
+            cap.certify_indexed_face(&[[0, 2, 1]], &[7], 2, at),
+            Err(PlanarCapError::CenterOutside)
+        );
+        assert_eq!(
+            cap.certify_indexed_face(&[[0, 1, 2], [0, 2, 4]], &[7, 7], 2, at),
+            Err(PlanarCapError::NonCapTriangle(1))
+        );
+        assert_eq!(
+            cap.certify_indexed_face(&[[0, 1, 9]], &[7], 2, at),
+            Err(PlanarCapError::Vertex(9))
+        );
+        assert_eq!(
+            cap.certify_indexed_face(&triangles, &[7, 7], 1, at),
+            Err(PlanarCapError::InvalidFaceLabels)
+        );
     }
 }
