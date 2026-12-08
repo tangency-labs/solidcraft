@@ -500,6 +500,8 @@ pub struct ViewportState {
     pub edit_dimensions: Option<u64>,
     /// Model notes: the callout selected and the one under the pointer (`model_notes`).
     pub(crate) notes: crate::model_notes::State,
+    /// Single sketch curve selected by a pen or finger: its quick size label.
+    pub(crate) tap_size: Option<(u64, String)>,
     /// The centre or midpoint most recently hovered for visual H/V tracking.
     pub(crate) tracking: crate::inference::Tracking,
 
@@ -566,9 +568,6 @@ pub struct ViewportState {
     /// The 3D mouse's motion this frame, for the page showing the camera to apply with what its
     /// camera may do (`navigation::device`).
     pub device_motion: Option<crate::space_mouse::DeviceMotion>,
-    /// A device app's motion since the page last took it (`space_mouse::bridge_frame`), applied
-    /// the same way.
-    pub bridge_motion: Option<crate::space_mouse::BridgeMotion>,
     /// The model point the 3D mouse turns the view around: chosen when the cap leaves rest and
     /// kept until it comes back (`navigation::device`, `space_mouse::navigate_frame`).
     pub device_pivot: Option<Vec3>,
@@ -8978,6 +8977,8 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     crate::select_other::hovered_profile(app).hash(&mut h);
     app.viewport.hover_plane.hash(&mut h);
     app.viewport.hover_origin.hash(&mut h);
+    // The hovered joint lights the geometry it uses (#27919).
+    crate::joint_references::hovered_joint(app).hash(&mut h);
     app.preferences.browser_hover_shows_origin.hash(&mut h);
     if let Some((_, item)) = app.dialog.as_ref().and_then(|d| d.list_hover.as_ref()) {
         true.hash(&mut h);
@@ -9664,6 +9665,8 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     // Render's appearance drop target; a whole-object selection mode lights its pick below.
     let component_hover = crate::render_workspace::assign::hover(app).map(|sel| displayed_selection(app, sel));
     let hover = app.viewport.hover.as_ref().filter(|_| component_hover.is_none());
+    // The faces, edges and planes of the joint whose row or symbol is under the pointer (#27919).
+    let joint_refs = crate::joint_references::hovered_joint(app).map(|id| crate::joint_references::references(app, id)).unwrap_or_default();
     // What the model scene sizes its reference geometry by (construction axes and points), at the target.
     let view_size = origin_size(app.cam.half_height());
     // The feature names the origin loops below ask for, cached per document Arc (#7313 review).
@@ -9676,7 +9679,9 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         // Origin planes and construction planes.
         let plane_state = |name: &str| {
             let selected = sel.iter().any(|x| matches!(x, Sel::Plane { name: n } if n == name));
-            let hovered = matches!(hover, Some(Hit::Plane { name: n, .. }) if n == name) || app.viewport.hover_plane.as_deref() == Some(name);
+            let hovered = matches!(hover, Some(Hit::Plane { name: n, .. }) if n == name)
+                || app.viewport.hover_plane.as_deref() == Some(name)
+                || joint_refs.iter().any(|x| matches!(x, Sel::Plane { name: n } if n == name));
             (selected, hovered)
         };
         let mut planes: Vec<(String, [Vec3; 4], Color32)> =
@@ -10314,6 +10319,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     // Timeline modifiers light only their resulting faces; browser rows light whole bodies; in a
     // whole-object selection mode the face under the pointer lights what a click would pick.
     let mut hovered = app.viewport.hover_feature.map(|id| feature_geometry(app, id)).unwrap_or_default();
+    hovered.extend(joint_refs.iter().filter(|x| matches!(x, Sel::Face { .. } | Sel::Edge { .. })).cloned());
     hovered.extend(app.viewport.hover_bodies.iter().map(|name| Sel::Body { name: name.clone() }));
     hovered.extend(crate::select_other::hovered_body(app).map(|name| Sel::Body { name: name.to_owned() }));
     if let Some(path) = crate::select_other::hovered_occurrence(app) {
@@ -10430,6 +10436,24 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 whole_body_edge_lines(&mut feedback, e, hover_edge, 1.5);
             } else if m.edge_faces.get(ei).is_some_and(|fs| fs.iter().any(|f| faces.contains(&(*f as usize)))) {
                 edge_lines(&mut feedback, e, hover_edge, 1.5, &[]);
+            }
+        }
+    }
+    // An edge a hovered joint uses lights as if the pointer were on it; a picked one keeps its
+    // selection colour.
+    let edge_width = crate::prefs::hover_edge_width(&app.preferences);
+    for x in &hovered {
+        if let Sel::Edge { body, index, .. } = x
+            && crate::viewport::body_shown(app, body)
+            && !moving(body)
+            && let Some(b) = st.body(body)
+        {
+            let m = drawn(b);
+            for i in edge_pieces(b, &m, *index) {
+                let picked = sel.iter().any(|s| matches!(s, Sel::Edge { body: sb, index: si, .. } if sb == body && *si == i));
+                if !picked && let Some(e) = m.edges.get(i) {
+                    edge_lines(&mut feedback, e, hover_edge, edge_width, &edge_normals(&m, e));
+                }
             }
         }
     }
@@ -11871,6 +11895,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                         }
                     }
                 }
+                crate::dim_view::tap_size::note_selection(app, ui.ctx());
             }
         }
         // A pen double-tap takes the whole body or sketch under it. Its two taps toggled the
@@ -12494,6 +12519,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     if !primary_down && !ui.input(|i| i.pointer.primary_pressed()) {
         crate::dim_view::clear_consumed_outside_press();
     }
+    crate::dim_view::tap_size::show(app, ui, &proj);
     crate::dim_view::show(app, ui, &painter, &proj);
     crate::sketch_text_handles::show(app, ui, &painter, &proj, hover);
     crate::plane_resize::show(app, ui, &painter, &proj, hover);

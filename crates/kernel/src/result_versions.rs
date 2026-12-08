@@ -98,7 +98,7 @@ impl Family {
 /// Each family's result number. Raise a family's number in the change that makes its operations
 /// give another result for the same input; never lower or reuse one.
 pub const RESULT_VERSIONS: &[(Family, u32)] =
-    &[(Family::Make, 1), (Family::Boolean, 2), (Family::Blend, 1), (Family::Offset, 1), (Family::Split, 2), (Family::Exchange, 1)];
+    &[(Family::Make, 2), (Family::Boolean, 3), (Family::Blend, 2), (Family::Offset, 1), (Family::Split, 3), (Family::Exchange, 2)];
 
 /// This build's number for `family`.
 #[must_use]
@@ -207,8 +207,8 @@ mod tests {
         assert_eq!(from_tag([("offset", u64::from(version(Family::Offset)) + 1)]), None, "another number");
         assert_eq!(from_tag([("warp", 1)]), None, "a family this build does not know");
         // The exact plane/cone rim result changed for both families.
-        assert_eq!(from_tag([("boolean", 1)]), None);
-        assert_eq!(from_tag([("split", 1)]), None);
+        assert_eq!(from_tag([("boolean", 2)]), None);
+        assert_eq!(from_tag([("split", 2)]), None);
         assert_eq!(from_tag([]), Some(Used::default()));
     }
 }
