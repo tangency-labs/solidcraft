@@ -8,7 +8,8 @@
 //! gesture maths ([`view_plane_basis`], [`SnapFrame`], [`ring_angle`], [`pixel_distance`],
 //! [`pixel_component`], [`pixel_segment_distance`]) and viewport picks ([`Projection`],
 //! [`BoundsIndex`], [`curve_hits`], [`segment_hit`], [`visibility`], [`occludes`],
-//! [`distance2`]).
+//! [`distance2`]) and the exact restrictions of native guide curves ([`bezier_pieces`],
+//! [`source_curve`]).
 //!
 //! The router asks the kernel that runs the call ([`crate::which`]). solidcore's Forms maths is the
 //! one implementation: the solidcore build asks it through its adapter. The stub build has no
@@ -24,6 +25,7 @@ use std::fmt;
 use solidcraft_kernel_api::OpKind;
 use solidcraft_kernel_api::affine::Matrix;
 use solidcraft_kernel_api::record::Vec3;
+use solidcraft_kernel_api::record::brep::Curve;
 
 #[cfg(not(feature = "solidcore"))]
 use crate::stub::{NO_KERNEL, unanswered};
@@ -501,6 +503,48 @@ pub fn distance2(point: Vec3, eye: Vec3) -> f64 {
     }
 }
 
+/// One rational Bezier span of a guide curve ([`bezier_pieces`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct BezierPiece {
+    /// The span's parameter interval on the original B-spline. The controls take a local 0..1
+    /// parameter.
+    pub parameter: [f64; 2],
+    /// The exact homogeneous world controls, in Bernstein order.
+    pub controls: Vec<[f64; 4]>,
+}
+
+/// The rational Bezier spans of the clamped B-spline of `degree` with `knots` and homogeneous
+/// `controls`, split at interior knots of multiplicity the degree (or one more), spending
+/// `remaining` work.
+///
+/// # Errors
+/// Another knot structure, a malformed spline or a spent budget, in the kernel's words; always in
+/// the stub build.
+pub fn bezier_pieces(degree: usize, knots: &[f64], controls: &[[f64; 4]], remaining: &mut usize) -> Result<Vec<BezierPiece>, &'static str> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::form_guide_curves::bezier_pieces(degree, knots, controls, remaining)
+            .map(|pieces| pieces.into_iter().map(|piece| BezierPiece { parameter: piece.parameter, controls: piece.controls }).collect()),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err("Form guide Bezier pieces: this build has no geometry kernel"),
+    }
+}
+
+/// The record curve `curve` restricted exactly to its parameter interval `range`, as homogeneous
+/// world controls of rational Bezier spans, spending `remaining` work.
+///
+/// # Errors
+/// A curve over the kernel's budget, one it cannot restrict exactly (a procedural intersection)
+/// or a spent budget, in the kernel's words; always in the stub build.
+pub fn source_curve(curve: &Curve, range: [f64; 2], remaining: &mut usize) -> Result<Vec<Vec<[f64; 4]>>, String> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::form_guide_curves::source_curve(curve, range, remaining),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(format!("Form guide curve: {NO_KERNEL}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -569,6 +613,14 @@ mod tests {
         assert!(seen.is_some_and(|v| v.context_ray().2.is_finite()));
         assert!(occludes(Vec3::ZERO, 10.0, 5.0) && !occludes(Vec3::ZERO, 10.0, 10.0));
         assert_eq!(distance2(Vec3::new(3.0, 4.0, 0.0), Vec3::ZERO), 25.0);
+        // A quadratic Bezier is one span whose controls are its own.
+        let arc = [[0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 0.0, 1.0], [2.0, 0.0, 0.0, 1.0]];
+        let pieces = bezier_pieces(2, &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0], &arc, &mut 1024);
+        assert_eq!(pieces, Ok(vec![BezierPiece { parameter: [0.0, 1.0], controls: arc.to_vec() }]));
+        assert!(bezier_pieces(2, &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0], &arc, &mut 0).is_err());
+        let line = Curve::Polyline { points: vec![[0.0; 3], [2.0, 0.0, 0.0]] };
+        let restricted = source_curve(&line, [0.0, 1.0], &mut 1024);
+        assert!(restricted.as_ref().is_ok_and(|pieces| pieces.len() == 1), "{restricted:?}");
     }
 
     /// The stub build has no kernel to ask, so it refuses or answers nothing a caller takes.
@@ -607,5 +659,9 @@ mod tests {
         assert!(visibility(x, x, x, x, 1.0, false).is_none());
         assert!(!occludes(x, 1.0, 0.0));
         assert!(distance2(x, x).is_nan());
+        let refused = bezier_pieces(1, &[0.0, 0.0, 1.0, 1.0], &[[0.0; 4]; 2], &mut 1024);
+        assert!(refused.is_err_and(|why| why.contains(NO_KERNEL)));
+        let line = Curve::Polyline { points: vec![[0.0; 3], [1.0, 0.0, 0.0]] };
+        assert!(source_curve(&line, [0.0, 1.0], &mut 1024).is_err_and(|why| why.contains(NO_KERNEL)));
     }
 }
