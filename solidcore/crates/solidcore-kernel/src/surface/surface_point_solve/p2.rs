@@ -1143,6 +1143,25 @@ impl SurfPtGlobalSolver<'_> {
             } else {
                 self.base.test_point()
             };
+            // On a procedural surface whose certified B-spline net closely tracks the exact
+            // definition S, converge the guess cheaply on the net first so exact Newton on S
+            // starts within ~bound of the foot and finishes in 1-2 steps. Keep `uv_guess`
+            // intact so a `try_again` grid refinement still starts from the un-refined guess.
+            let use_net_pre_refine = has_certified_net(k, surface);
+            let local_guess = if use_net_pre_refine {
+                pre_refine_uv_on_net(
+                    k,
+                    surface,
+                    surface_obj,
+                    this_domain,
+                    op,
+                    pt_for_local,
+                    uv_guess,
+                    &sol,
+                )?
+            } else {
+                uv_guess
+            };
             match local_point_solve(
                 k,
                 surface,
@@ -1150,7 +1169,7 @@ impl SurfPtGlobalSolver<'_> {
                 this_domain,
                 op,
                 pt_for_local,
-                uv_guess,
+                local_guess,
                 &sol,
             ) {
                 Ok((found, s)) => {
@@ -1203,7 +1222,10 @@ impl SurfPtGlobalSolver<'_> {
 
             if try_again {
                 let save_guess = uv_guess;
-                match self.refine_guess_by_grid(k, uv_guess, best_idx_u, best_idx_v) {
+                // (a guess: a procedural blend's net answers it, as find_rough_guess and refine_guess)
+                match NetScope::with_net(k, || {
+                    self.refine_guess_by_grid(k, uv_guess, best_idx_u, best_idx_v)
+                }) {
                     Ok(refined) => {
                         uv_guess = refined;
                         // eStat is now RefineGuessByGrid's status, even if the
@@ -1215,6 +1237,18 @@ impl SurfPtGlobalSolver<'_> {
                 }
 
                 if stat_ok && !uv_guess.closer_than(EFF_ZERO_SQRT, save_guess) {
+                    if use_net_pre_refine {
+                        uv_guess = pre_refine_uv_on_net(
+                            k,
+                            surface,
+                            surface_obj,
+                            this_domain,
+                            op,
+                            pt_for_local,
+                            uv_guess,
+                            &sol,
+                        )?;
+                    }
                     match local_point_solve(
                         k,
                         surface,
@@ -1434,6 +1468,18 @@ impl SurfPtGlobalSolver<'_> {
             }
         }
         uv = self.seams_status_ignored(k, uv)?;
+        if has_certified_net(k, surface) {
+            uv = pre_refine_uv_on_net(
+                k,
+                surface,
+                surface_obj,
+                domain,
+                SolverOperation::Minimize,
+                self.base.test_point(),
+                uv,
+                found,
+            )?;
+        }
         let (found_answer, mut sol) = local_point_solve(
             k,
             surface,
@@ -1456,6 +1502,62 @@ impl SurfPtGlobalSolver<'_> {
             sol.num_variables = 2;
         }
         Ok(Some(sol))
+    }
+}
+
+/// Whether `surface` is a procedural blend or sweep with a certified B-spline net that
+/// is not already answering directly under the current [`NetScope`].
+pub(crate) fn has_certified_net(k: &Kernel, surface: &Surface) -> bool {
+    if let SurfaceKind::ProceduralBlend(pb) = surface.kind() {
+        let b = pb.bound();
+        if !pb.is_uncertified() && !pb.net_answers(k) && b.is_finite() && b >= 0.0 {
+            return true;
+        }
+    }
+    if let Some(sweep) = surface.procedural_sweep() {
+        let b = sweep.bound();
+        if !sweep.sweep.net_answers(k) && b.is_finite() && b >= 0.0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Converges `uv_guess` cheaply on `surface`'s certified B-spline net before exact local
+/// solve on `S`. Falls back to `uv_guess` if the net solve does not converge in `domain`.
+#[allow(clippy::too_many_arguments)]
+fn pre_refine_uv_on_net<O: SolutionObject>(
+    k: &Kernel,
+    surface: &Surface,
+    surface_obj: Option<O>,
+    domain: &Extent2d,
+    op: SolverOperation,
+    pt_for_local: Point3,
+    uv_guess: Point2,
+    sol: &Solution<O>,
+) -> Result<Point2> {
+    match NetScope::with_net(k, || {
+        local_point_solve(
+            k,
+            surface,
+            surface_obj,
+            domain,
+            op,
+            pt_for_local,
+            uv_guess,
+            sol,
+        )
+    }) {
+        Ok((true, s)) => {
+            let nuv = Point2::new(s.start.param(0)?, s.start.param(1)?);
+            if nuv.x.is_finite() && nuv.y.is_finite() && domain.contains_point(nuv, 0.0) {
+                Ok(nuv)
+            } else {
+                Ok(uv_guess)
+            }
+        }
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Ok((false, _)) | Err(_) => Ok(uv_guess),
     }
 }
 
@@ -3257,6 +3359,127 @@ mod tests {
         assert!(
             d_out <= unconstrained_d + 1e-12,
             "domain fallback distorted distance: {d_out} > {unconstrained_d}"
+        );
+    }
+
+    #[test]
+    fn certified_net_pre_refines_guess_before_exact_solve() {
+        use crate::geom::geom_utility::p2::ContinuityType;
+        use crate::surface::procedural_blend::BlendCounts;
+        use crate::surface::surface::p4::NoObject;
+        use crate::surface::surface::p5::{sp_local_solve, DropPointOptions};
+
+        let (k, pb) = crate::surface::extend::test_support::round_blend(1, true);
+        let round = Surface::from(pb);
+        let domain = round.natural_uv_domain_with_nurb(&k).unwrap();
+        let d_off = 2.0e-4;
+        let r = (2.0 + d_off) / det::sqrt(2.0);
+        let target = Point3::new(5.0, 2.0 - r, 2.0 - r);
+        let expected_foot = Point3::new(5.0, 2.0 - det::sqrt(2.0), 2.0 - det::sqrt(2.0));
+
+        assert!(has_certified_net(&k, &round));
+        {
+            let _scope = NetScope::new(&k);
+            assert!(!has_certified_net(&k, &round));
+        }
+
+        // 1. Global drop_point (no initial guess) -> SurfPtGlobalSolver::solve_body pre-refines on net.
+        k.blend_counts.set(BlendCounts::default());
+        let global_res = round
+            .drop_point::<NoObject>(&k, target, &domain, &DropPointOptions::default())
+            .unwrap();
+        let global_counts = k.blend_counts.get();
+        assert!(global_res.success);
+        assert!(
+            (global_res.gap - d_off).abs() <= 1e-12,
+            "global dist {}",
+            global_res.gap
+        );
+        assert!(
+            round
+                .evaluate_point(&k, global_res.result_uv)
+                .unwrap()
+                .distance(expected_foot)
+                <= 1e-11
+        );
+        assert!(global_counts.net_evaluations > 0, "{global_counts:?}");
+        assert!(global_counts.evaluations > 0, "{global_counts:?}");
+        assert!(
+            global_counts.evaluations <= 20,
+            "expected pre-refined exact Newton to finish in 1-2 steps: {global_counts:?}"
+        );
+
+        // 2. Guessed drop_point starting well off the foot -> Surface::drop_point pre-refines on net.
+        let coarse_guess = domain.evaluate(0.15, 0.2);
+        k.blend_counts.set(BlendCounts::default());
+        let guessed_res = round
+            .drop_point::<NoObject>(
+                &k,
+                target,
+                &domain,
+                &DropPointOptions {
+                    guess_uv: Some(coarse_guess),
+                    ..DropPointOptions::default()
+                },
+            )
+            .unwrap();
+        let guessed_counts = k.blend_counts.get();
+        assert!(guessed_res.success);
+        assert!(
+            (guessed_res.gap - d_off).abs() <= 1e-12,
+            "guessed dist {}",
+            guessed_res.gap
+        );
+        assert!(
+            round
+                .evaluate_point(&k, guessed_res.result_uv)
+                .unwrap()
+                .distance(expected_foot)
+                <= 1e-11
+        );
+        assert!(guessed_counts.net_evaluations > 0, "{guessed_counts:?}");
+        assert!(guessed_counts.evaluations > 0, "{guessed_counts:?}");
+        assert!(
+            guessed_counts.evaluations <= 20,
+            "expected guessed pre-refined exact Newton to finish in 1-2 steps: {guessed_counts:?}"
+        );
+
+        // 3. sp_local_solve -> load_guesses + net pre-refinement before exact local_point_solve.
+        k.blend_counts.set(BlendCounts::default());
+        let sols = sp_local_solve::<NoObject>(
+            &k,
+            &round,
+            &domain,
+            [ContinuityType::C0; 2],
+            [ContinuityType::C0; 2],
+            target,
+            1e-6,
+            SolverOperation::Minimize,
+            true,
+            false,
+        )
+        .unwrap();
+        let sp_counts = k.blend_counts.get();
+        assert!(sols.len() >= 1);
+        let sol = sols.get(0).unwrap();
+        let sp_uv = Point2::new(sol.start.param(0).unwrap(), sol.start.param(1).unwrap());
+        assert!(
+            (sol.start.solution_value - d_off).abs() <= 1e-12,
+            "sp dist {}",
+            sol.start.solution_value
+        );
+        assert!(
+            round
+                .evaluate_point(&k, sp_uv)
+                .unwrap()
+                .distance(expected_foot)
+                <= 1e-11
+        );
+        assert!(sp_counts.net_evaluations > 0, "{sp_counts:?}");
+        assert!(sp_counts.evaluations > 0, "{sp_counts:?}");
+        assert!(
+            sp_counts.evaluations <= 20,
+            "expected sp_local_solve exact Newton to finish in 1-2 steps: {sp_counts:?}"
         );
     }
 }
