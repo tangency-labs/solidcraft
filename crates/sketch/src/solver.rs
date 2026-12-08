@@ -313,8 +313,19 @@ mod spline_memo {
     pub(super) struct Memo {
         pub(super) segs: HashMap<Key, Vec<Seg2>>,
         pub(super) poly: HashMap<Key, Vec<Vec2>>,
-        pub(super) records: HashMap<Key, Option<solidcraft_kernel::api::record::brep::Curve>>,
+        pub(super) records: HashMap<Key, Option<Record>>,
         held: usize,
+    }
+
+    type Record = solidcraft_kernel::api::record::brep::Curve;
+
+    /// What a rational record holds, its knots and homogeneous coordinates, counted against the
+    /// memo's room as a shape's pieces or points are.
+    pub(super) fn record_size(record: &Option<Record>) -> usize {
+        match record {
+            Some(Record::RationalSpline { knots, homogeneous }) => knots.len().saturating_add(homogeneous.len().saturating_mul(4)),
+            _ => 0,
+        }
     }
 
     thread_local! {
@@ -543,7 +554,9 @@ impl State<'_> {
                 }
                 // A general weighted spline has no Seg2 form. Its display chords pull an
                 // on-curve point off the spline, including points used as Break/Trim boundaries.
-                if let Some(record) = nurbs.as_ref().and_then(|n| self.memoized(c, |m| &mut m.records, |_| 0, || n.rational_record(&p, *degree))) {
+                if let Some(record) =
+                    nurbs.as_ref().and_then(|n| self.memoized(c, |m| &mut m.records, spline_memo::record_size, || n.rational_record(&p, *degree)))
+                {
                     let Some(hit) = solidcraft_kernel::curves::closest_point(&record, [q.x, q.y, 0.0], 1e-9).ok().flatten() else {
                         return f64::INFINITY;
                     };
@@ -6298,5 +6311,44 @@ mod spline_memo_tests {
             assert_eq!(get(i), vec![Vec2::new(i as f64, 0.0)]);
             assert_eq!(builds.get(), built, "shape {i}");
         }
+    }
+
+    /// #28952 review: a rational record's knots and coordinates count against the memo's room,
+    /// not only its key. On a weighted cubic of 100 controls, the keys of the 401 records one
+    /// Jacobian builds fit in it and their payloads do not: with two points on the spline, the
+    /// second point's block builds again the records the memo had no room for, with the same bits.
+    #[test]
+    fn rational_records_count_their_payload_against_the_room() {
+        let n = 100;
+        let ctrl: Vec<Vec2> = (0..n).map(|i| Vec2::new(f64::from(i), 3.0 * (0.3 * f64::from(i)).sin())).collect();
+        let knots = (0..n + 4).map(|i| f64::from(i.clamp(3, n) - 3)).collect();
+        let weights = (0..n).map(|i| if i % 2 == 0 { 1.0 } else { 1.5 }).collect();
+        let nurbs = crate::Nurbs { knots, weights };
+        let on: Vec<Vec2> = [0.3, 0.7].iter().map(|t| nurbs.point(&ctrl, 3, *t).unwrap()).collect();
+        let mut sk = Sketch::new();
+        let pts = ctrl.iter().map(|q| sk.add_point(*q, None).unwrap()).collect();
+        let c = sk
+            .add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: Some(nurbs), handles: Vec::new() }, None)
+            .unwrap();
+        for q in on {
+            let p = sk.add_point(q, None).unwrap();
+            sk.add_constraint(ConstraintKind::PointOnCurve { p, c }, None).unwrap();
+        }
+        let lay = layout(&sk, &Hold::default());
+        let (blocks, _) = build_blocks(&sk, &lay, &points_on_curves(&sk));
+        let x = initial_x(&sk, &lay);
+        let assemble = || {
+            let (r, j, _) = system(&sk, &lay, &blocks, &mut x.clone(), true);
+            bits(r.into_iter().chain(j.map(|j| j.data).unwrap_or_default()))
+        };
+        spline_memo::tests::take();
+        let before = spline_memo::tests::unmemoized(assemble);
+        let built_before = spline_memo::tests::take();
+        let after = assemble();
+        let built_after = spline_memo::tests::take();
+        assert_eq!(before, after);
+        // One record at the pose and two per control coordinate; the memo keeps only some.
+        let records = 1 + 4 * 100;
+        assert!(records < built_after && built_after < built_before, "{built_after} records built, {built_before} before, {records} distinct");
     }
 }
