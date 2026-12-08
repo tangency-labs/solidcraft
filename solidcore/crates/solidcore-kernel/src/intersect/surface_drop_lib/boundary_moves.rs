@@ -307,8 +307,7 @@ impl MoveBound {
         // an offset sheet's net (`surface::offset_definition`): the surface evaluates its net,
         // the definition `S + d n` is only kept beside it (for its certified bound), so the
         // net's own bound holds for what a refit moves on it
-        if let (Some(_), SurfaceKind::BSpline(b)) = (surface.offset_definition(), surface.kind())
-        {
+        if let (Some(_), SurfaceKind::BSpline(b)) = (surface.offset_definition(), surface.kind()) {
             return Nurbs::of(b).ok().map(|net| Self {
                 net,
                 offset: None,
