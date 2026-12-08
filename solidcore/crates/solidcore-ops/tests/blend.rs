@@ -158,7 +158,15 @@ fn a_finish_judge_runs_as_the_blend_runs_and_never_refuses_a_valid_result() {
         let token = CancelToken::new();
         let made = cancel::within(&token, || {
             fuel::within(fuel, || {
-                blend_with(&b, Blend::Round, &[edge], &[2.0], &[], Corners::Filled, options)
+                blend_with(
+                    &b,
+                    Blend::Round,
+                    &[edge],
+                    &[2.0],
+                    &[],
+                    Corners::Filled,
+                    options,
+                )
             })
         });
         (b, made, std::mem::take(&mut *SEEN.lock().unwrap()))
