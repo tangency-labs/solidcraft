@@ -174,6 +174,50 @@ impl Body {
         }
     }
 
+    /// The box its kernel gives, to frame a view; empty (counted) where it gives none.
+    #[must_use]
+    pub fn outline_bounds(&self) -> cad_geom::Aabb3 {
+        self.exact_bounds().unwrap_or_else(|_| unanswered("Body::outline_bounds", cad_geom::Aabb3::EMPTY))
+    }
+
+    /// How many bounded material regions (lumps) the body has, from the topology its kernel gives.
+    #[must_use]
+    pub fn material_region_count(&self) -> usize {
+        self.topology().material_region_count()
+    }
+
+    /// Its vertices, from the topology its kernel gives.
+    #[must_use]
+    pub fn vertex_count(&self) -> usize {
+        self.topology().vertex_count()
+    }
+
+    /// Lines faces were split along on purpose (Split Face). No operation runs in the stub build,
+    /// so no body has any.
+    #[must_use]
+    pub fn split_lines(&self) -> Option<&Arc<Vec<Vec<Vec3>>>> {
+        None
+    }
+
+    /// Drops the kernel forms kept for the body. The stub keeps none.
+    pub fn release_kernel_form(&self) {}
+
+    /// Edges with polylines.
+    ///
+    /// # Errors
+    /// The stub's refusal: no kernel meshes its edges.
+    pub fn edges(&self, _tol: f64) -> Result<Vec<EdgeInfo>> {
+        refused("the edges of the body")
+    }
+
+    /// Faces with area and centroid.
+    ///
+    /// # Errors
+    /// The stub's refusal: no kernel measures its faces.
+    pub fn faces(&self, _tol: f64) -> Result<Vec<FaceInfo>> {
+        refused("the faces of the body")
+    }
+
     /// How many shells of faces the body has, from the topology its kernel gives (none, counted,
     /// where it gives none).
     #[must_use]
