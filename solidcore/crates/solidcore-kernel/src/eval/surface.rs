@@ -371,6 +371,16 @@ impl SurfaceEval {
         })
     }
 
+    /// The first three derivatives of the parameter line `uv + t * direction` on an open spline
+    /// ([`EvalSurface::spline_line_derivatives`]): at the boundary, the continuation of the end
+    /// span. `None` on every other surface, at an interior knot and outside the knots.
+    pub fn spline_line_derivatives(&self, uv: [f64; 2], direction: [f64; 2]) -> Option<[Vec3; 3]> {
+        match self {
+            SurfaceEval::Eval(e, _) => e.spline_line_derivatives(uv, direction),
+            _ => None,
+        }
+    }
+
     /// The partial derivatives at (u, v) up to the fourth order ([`Partials`]), exactly: in closed
     /// form on the analytic surfaces (angles differentiate as `cos(t + kπ/2)`), on the display
     /// evaluator otherwise ([`EvalSurface::partials`]).

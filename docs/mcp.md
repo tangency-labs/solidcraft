@@ -525,7 +525,46 @@ not read-only, `destructiveHint` and `openWorldHint` are true.
 
 `solidcraft-cli` is on `PATH` after every package install: the Windows installer adds its folder, the deb, rpm and FreeBSD packages install it in `/usr/bin`, the Homebrew cask links it, the AppImage writes a small `solidcraft-cli` launcher into `~/.local/bin` on its first run (also the command SolidCraft and `mcp setup` put into your AI apps when they run from the AppImage; without that launcher they change nothing there), and the macOS app links it into `/opt/homebrew/bin` or `/usr/local/bin` when it starts (Help > Install solidcraft-cli command does it with an administrator prompt when those are not writable). Two packages keep it out of `PATH` by design: Snap exposes it as `solidcraft.cli`, and Flatpak runs it as `flatpak run --command=solidcraft-cli io.tangencylabs.solidcraft`; use those as the client's `command` (with `mcp` as the arguments).
 
-The quickest way: **Help > Connect AI assistants…** in the app, or
+#### The CLI in each package
+
+There is one program. The SolidCraft app is also the command-line tool: started with `--cli`
+first (`solidcraft --cli mcp`, `SolidCraft --cli run …` on macOS) it runs the CLI with no window and no
+graphics. Each package ships `solidcraft-cli` beside the app as a small launcher that starts the app
+that way, with the same arguments, input, output and exit code, so `solidcraft-cli mcp` and every
+existing setup keep working:
+
+| Package | `solidcraft-cli` |
+| --- | --- |
+| macOS dmg | `SolidCraft.app/Contents/MacOS/solidcraft-cli` |
+| Windows MSI and portable zip | `solidcraft-cli.exe` beside `solidcraft.exe` (the MSI also puts the folder on `PATH`) |
+| deb, rpm, Arch | `/usr/bin/solidcraft-cli` |
+| AppImage | `usr/bin/solidcraft-cli` inside it, and the `~/.local/bin/solidcraft-cli` wrapper it writes |
+| Linux and FreeBSD tar.gz | `bin/solidcraft-cli` |
+| Flatpak | `/app/bin/solidcraft-cli` (`flatpak run --command=solidcraft-cli io.tangencylabs.solidcraft`) |
+| Snap | `$SNAP/usr/bin/solidcraft-cli` (`solidcraft.cli`) |
+| Nix | `$out/bin/solidcraft-cli` (the standalone CLI, built beside the app) |
+
+On Windows `solidcraft.exe` is a window program; started with `--cli` from `solidcraft-cli.exe`
+it attaches to that console, Ctrl+C ends it, and it loads none of the window's graphics libraries,
+so it also runs on Windows Server Core. The CLI-only downloads (`solidcraft-cli-<version>-<platform>`)
+hold the standalone CLI with no app, for servers and CI.
+
+Who starts what:
+
+- **The in-app agent chat** starts the app's own program with `--cli` as its agent's MCP server, so
+  it never looks for a `solidcraft-cli` file. `SOLIDCRAFT_CLI` overrides it.
+- **Help > Connect AI assistants…** and `solidcraft-cli mcp setup` write the `solidcraft-cli`
+  launcher's full path into each assistant's settings, since an assistant starts it later, without
+  the window (from the AppImage, the `~/.local/bin` wrapper, as the AppImage's own folder goes away
+  when it closes).
+- **The Python client** (`uvx solidcraft`) takes `SOLIDCRAFT_CLI`, then its own download, then a
+  `solidcraft-cli` on `PATH` or the installed app's launcher of the same minor version or newer,
+  and downloads the CLI only without one (see [Python API](python-api.md)).
+
+The quickest way: **Help > Connect AI assistants…** in the app. It looks for the assistants
+below each time it opens, shows whether each one has the `solidcraft` server, and has a Connect
+button for each one that does not. For an assistant not in the list it shows the server entry to
+copy into that assistant's MCP settings. From a terminal:
 
 ```sh
 solidcraft-cli mcp setup            # every client found on this computer
@@ -549,6 +588,7 @@ configuration folder exists, and no client program is started. Supported:
 | `windsurf` | `~/.codeium/windsurf/mcp_config.json` |
 | `zed` | Zed's `settings.json` (`context_servers`) |
 | `vscode` | VS Code's user `mcp.json` |
+| `muse` | `$XDG_CONFIG_HOME/muse/settings.json` or `~/.config/muse/settings.json` (Muse Code; a new file gets `"schema_version": 1`) |
 
 Only the `solidcraft` entries change; everything else in the file (other servers, comments, order)
 stays as it was. Updates replace the file atomically and keep the previous version as `<name>.bak`.
