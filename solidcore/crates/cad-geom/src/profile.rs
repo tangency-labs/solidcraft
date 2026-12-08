@@ -1228,7 +1228,7 @@ mod tests {
             let mut at = |r: f64| Vec2::new((unit() * 2.0 - 1.0) * r, (unit() * 2.0 - 1.0) * r);
             let (p0, p3) = (at(10.0), at(10.0));
             let mut control = [Vec2::ZERO; MAX_BEZIER_CTRL];
-            for q in control.iter_mut() {
+            for q in &mut control {
                 *q = at(30.0);
             }
             let (center, radius) = (at(5.0), 0.5 + at(10.0).x.abs());
