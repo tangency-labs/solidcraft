@@ -438,7 +438,7 @@ fn a_required_empty_field_says_so_at_the_field_until_it_is_filled() {
         let mut output = None;
         for _ in 0..2 {
             output = Some(form_frame(&h.ctx, |ui| {
-                show_dialog(&mut h.app, ui.ctx(), dialog);
+                show_dialog(&mut h.app, ui.ctx(), dialog, true);
             }));
         }
         output.unwrap()
