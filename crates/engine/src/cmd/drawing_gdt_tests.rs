@@ -654,6 +654,37 @@ fn step_export_with_pmi_writes_datums_and_frames_on_edges_on_their_edge_curves()
     }
 }
 
+/// RFC 0025 S3: a dimension is written with what it measures on the model exported, not the
+/// value it was saved with: the 80 between the box's side edges reads 100 after the box grows.
+#[test]
+fn step_export_with_pmi_writes_what_a_dimension_measures_now() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": plane, "entities": [{"edge": [0, 0, 15], "body": "Box"}, {"edge": [80, 0, 15], "body": "Box"}], "text_at": [40, -15]}),
+    );
+    let block = s.doc.features[0].id;
+    run(&mut s, "timeline.edit", json!({"feature": block.to_string(), "set": {"length": 100}}));
+    let dir = std::env::temp_dir().join(format!("solidcraft-pmi-now-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Box.step");
+    let reply = run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(reply["pmi"]["dimensions"].as_u64(), Some(1), "{reply}");
+    let ex = solidcraft_kernel::api::record::step::p21::parse(&text).unwrap();
+    let nominal: Vec<f64> = ex
+        .entities
+        .values()
+        .filter(|e| e.record("REPRESENTATION_ITEM").is_some_and(|r| r[0].as_str() == Some("nominal value")))
+        .map(|e| e.record("MEASURE_WITH_UNIT").unwrap()[0].as_f64().unwrap())
+        .collect();
+    assert_eq!(nominal.len(), 1, "{text}");
+    assert!((nominal[0] - 100.0).abs() < 1e-9, "{nominal:?}");
+}
+
 /// RFC 0025 S3: a datum on the hole's Ø12 dimension is written with the size as one
 /// `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE` (no separate datum feature or size), and a frame on the
 /// bottom face names that datum.
