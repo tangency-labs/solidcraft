@@ -10,5 +10,6 @@ pub mod curve_cusps;
 pub mod face_props;
 pub mod gap;
 pub mod heal_data;
+pub mod periodic_seams;
 pub mod stitch;
 pub mod tolerance_defects;

@@ -70,7 +70,7 @@ fn face(doc: &Document, st: &ModelState, f: &Feature, support: &Support) -> Resu
     let to_author = anchor.source_to_author(doc, f.component, body)?;
     let to_source = crate::mat_inverse(&to_author).ok_or_else(|| invalid("gusset support placement is not invertible"))?;
     let tolerance = body.body.planar_edges_tolerance().clamp(1e-9, 1e-3);
-    let record = body.body.record();
+    let topology = body.body.topology();
     let mut source: Option<Plane> = None;
     let mut faces = Vec::new();
     for index in indices {
@@ -78,17 +78,17 @@ fn face(doc: &Document, st: &ModelState, f: &Feature, support: &Support) -> Resu
         let face_plane = solidcraft_feature_frames::frames_route::gusset_support_plane(source.as_ref(), &face_plane, body.body.size(), tolerance)
             .map_err(geometry_error)?;
         source = Some(face_plane);
-        let face = record.faces.get(index).ok_or_else(|| invalid("gusset support face disappeared"))?;
-        if face.loops.len() > MAX_LOOPS {
+        let face_loops = topology.face_loops(index).ok_or_else(|| invalid("gusset support face disappeared"))?;
+        if face_loops.len() > MAX_LOOPS {
             return Err(invalid("gusset support face has too many loops"));
         }
         let mut loops = Vec::new();
         // One budget for the big spline nets of all the face's loops.
         let mut nets = solidcraft_kernel::projection::NET_WORK;
-        for l in &face.loops {
+        for l in &face_loops {
             // A vertex loop (a pole) bounds no area.
-            let solidcraft_kernel::api::record::brep::Loop::Edges { edges } = l else { continue };
-            let ids: Vec<usize> = edges.iter().map(|e| e.edge as usize).collect();
+            let solidcraft_kernel::api::topology::TopoLoop::Edges(edges) = l else { continue };
+            let ids: Vec<usize> = edges.iter().map(|&(edge, _)| edge as usize).collect();
             let mut segs = Vec::new();
             for pieces in body.body.planar_edges_within(&face_plane, &ids, &mut nets) {
                 let pieces = pieces.ok_or_else(|| invalid("gusset support face has an edge that can't be read exactly"))?;

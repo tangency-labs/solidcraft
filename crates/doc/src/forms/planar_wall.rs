@@ -2,7 +2,8 @@
 use crate::kernel::history::{BodyHistory, Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History};
 use crate::{DocError, Result, kernel};
 use solidcraft_kernel::api::Vec3;
-use solidcraft_kernel::api::record::brep::{Curve, Shell};
+use solidcraft_kernel::api::record::brep::Curve;
+use solidcraft_kernel::api::topology::TopoShell;
 use std::collections::BTreeSet;
 
 const MAX_EDGES: usize = 4096;
@@ -13,21 +14,23 @@ fn invalid(why: impl Into<String>) -> DocError {
 }
 
 fn planar_normal(body: &kernel::Body) -> Option<Vec3> {
-    let record = body.record();
+    let topology = body.topology();
     if !body.is_surface()
         || body.is_mesh()
-        || record.edges.len() > MAX_EDGES
-        || !matches!(record.shells.as_slice(), [Shell::Faces { wires, .. }] if wires.is_empty())
+        || topology.edge_count() > MAX_EDGES
+        || !matches!(topology.shells().as_slice(), [TopoShell::Faces { wires, .. }] if wires.is_empty())
     {
         return None;
     }
     let mut spline_boundary = false;
     let mut free = 0;
-    for edge in &record.edges {
-        match edge.uses.len() {
-            1 if edge.vertices[0] != edge.vertices[1] => {
+    for edge in 0..topology.edge_count() {
+        match topology.edge_uses(edge)?.len() {
+            1 if topology.edge_vertices(edge).is_some_and(|[start, end]| start != end) => {
                 free += 1;
-                match edge.parameters() {
+                // The curve the edge's parameter is on, as the kernel holds it: a circle or
+                // ellipse held on a NURBS curve is a spline to the wall, an exact one is not.
+                match body.edge_exact(edge)?.parameters() {
                     Curve::Line { .. } => {}
                     Curve::Spline { .. } | Curve::RationalSpline { .. } => spline_boundary = true,
                     _ => return None,
