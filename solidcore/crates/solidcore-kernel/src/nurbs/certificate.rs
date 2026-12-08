@@ -2375,6 +2375,34 @@ mod halving_tests {
         );
     }
 
+    /// A piece is cut once at each knot line it crosses: from u = 0.055 to 0.12 on the plane in
+    /// 64 spans it crosses the lines at 4/64, 5/64, 6/64 and 7/64, so it is cut into 5 parts
+    /// from its start to its end through those lines, each of some length. A line is the end of
+    /// the patch before it and the start of the one after it (and of every patch across the
+    /// surface's other direction): a part between two cuts at the same line is a point, already
+    /// an end of the parts either side of it, and bounding it again only spends work (#25084: 95%
+    /// of the pieces a railed loft's one wall bounded were such points).
+    #[test]
+    fn a_piece_is_cut_once_at_each_knot_line_it_crosses() {
+        let k = Kernel::default();
+        let patches = BezierPatches::of(&k, &plane(64)).unwrap();
+        let rects = patches.rectangles().unwrap();
+        let seg = Segment {
+            uv0: Point2::new(0.055, 0.5),
+            t0: 0.0,
+            uv1: Point2::new(0.12, 0.5),
+            t1: 1.0,
+            depth: 0,
+        };
+        let parts = cut(seg, &rects, &[]).unwrap();
+        let ends: Vec<f64> = parts.iter().map(|p| p.uv1.x).collect();
+        assert_eq!(ends, [4.0 / 64.0, 5.0 / 64.0, 6.0 / 64.0, 7.0 / 64.0, 0.12]);
+        assert_eq!(parts.first().unwrap().uv0.x, 0.055);
+        for w in parts.windows(2) {
+            assert_eq!(w[0].uv1.x, w[1].uv0.x, "the parts follow on");
+        }
+    }
+
     /// The same span translates only the patches it meets, the 5 from x = 4.6875 to 12.5 of the
     /// plane's 64, and bounds them to the same bits as [`span_bound`] does (#25084: each span
     /// of a railed loft's one wall translated every patch of the wall about its point).
