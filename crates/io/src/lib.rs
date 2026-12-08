@@ -64,6 +64,7 @@ pub use design::large_file_text;
 pub use design::read_container_bytes;
 pub use design::read_design_file;
 pub use design::read_design_file_once;
+pub use design::read_design_file_to_show;
 pub use design::read_design_geometry;
 pub use design::read_design_link_paths;
 pub use design::read_design_link_paths_bytes;
@@ -152,6 +153,7 @@ pub mod safe_write;
 pub mod safe_zip;
 pub mod sdf;
 mod sketch2d;
+mod step_pmi;
 mod svg;
 mod svg_out;
 /// Explicit development-test seams; absent from ordinary production builds.
@@ -242,6 +244,7 @@ pub use safe_write::backup_path;
 pub use safe_write::write_atomic;
 pub use sketch2d::Geom2;
 pub use sketch2d::MAX_DRAWING_BYTES;
+pub use step_pmi::PmiReport;
 pub use svg::CurveWarning;
 pub use svg::SVG_DEFAULT_DPI;
 pub use svg::SvgDrawing;
@@ -1718,7 +1721,24 @@ pub fn export_named_step(
     name: &str,
     meta: &Metadata,
 ) -> Result<(Vec<u8>, Vec<String>)> {
-    export_step_bodies(&selected(state, bodies)?, name, meta, Some(names))
+    export_step_bodies(&selected(state, bodies)?, name, meta, Some(names), None).map(|(bytes, notes, _)| (bytes, notes))
+}
+
+/// A flat STEP export of the given bodies (all when `bodies` is empty) with the model annotations'
+/// datums and geometric tolerances as AP242 semantic PMI (RFC 0025 S3), and face names when
+/// `names` has any. What could not be written is listed in the report, never dropped silently.
+pub fn export_step_with_pmi(
+    state: &ModelState,
+    bodies: &[String],
+    names: Option<&StepFaceNames>,
+    name: &str,
+    meta: &Metadata,
+    annotations: &solidcraft_doc::annotations::Annotations,
+    units: &str,
+) -> Result<(Vec<u8>, Vec<String>, PmiReport)> {
+    let (bytes, notes, report) =
+        export_step_bodies(&selected(state, bodies)?, name, meta, names.filter(|n| !n.is_empty()), Some((annotations, units)))?;
+    Ok((bytes, notes, report.unwrap_or_default()))
 }
 
 fn export_step_bodies(
@@ -1726,42 +1746,55 @@ fn export_step_bodies(
     name: &str,
     meta: &Metadata,
     names: Option<&StepFaceNames>,
-) -> Result<(Vec<u8>, Vec<String>)> {
+    pmi: Option<(&solidcraft_doc::annotations::Annotations, &str)>,
+) -> Result<(Vec<u8>, Vec<String>, Option<PmiReport>)> {
     let (bodies, notes) = exact_bodies(selected, "STEP")?;
     let header = step_header(format!("{name}.step"), meta);
     let exported: Vec<_> =
         bodies.iter().map(|b| solidcraft_kernel::ExportBody { name: b.name.clone(), body: &b.body, color: b.body.color() }).collect();
-    let Some(names) = names else {
-        return Ok((solidcraft_kernel::step_export_bodies(&exported, &header)?.into_bytes(), notes));
-    };
-    let by_body: std::collections::BTreeMap<_, _> = bodies.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
+    if names.is_none() && pmi.is_none() {
+        return Ok((solidcraft_kernel::step_export_bodies(&exported, &header)?.into_bytes(), notes, None));
+    }
     let mut resolved = std::collections::BTreeMap::new();
-    for (body, wanted) in names {
-        let index = *by_body.get(body.as_str()).ok_or_else(|| IoError::Invalid(format!("STEP face names: body {body} is outside the export")))?;
-        let placed = bodies.get(index).ok_or(IoError::Empty)?;
-        let refs = solidcraft_doc::naming::face_names(placed);
-        let mut seen = std::collections::BTreeSet::new();
-        for (face, reference) in refs.iter().enumerate() {
-            if let Some(label) = wanted.get(reference) {
-                if label.trim().is_empty() || label.chars().any(char::is_control) || reference.is_empty() || !seen.insert(reference) {
-                    return Err(IoError::Invalid(format!("STEP face names: invalid name or ambiguous reference on {body}, face {reference}")));
+    if let Some(names) = names {
+        let by_body: std::collections::BTreeMap<_, _> = bodies.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
+        for (body, wanted) in names {
+            let index = *by_body.get(body.as_str()).ok_or_else(|| IoError::Invalid(format!("STEP face names: body {body} is outside the export")))?;
+            let placed = bodies.get(index).ok_or(IoError::Empty)?;
+            let refs = solidcraft_doc::naming::face_names(placed);
+            let mut seen = std::collections::BTreeSet::new();
+            for (face, reference) in refs.iter().enumerate() {
+                if let Some(label) = wanted.get(reference) {
+                    if label.trim().is_empty() || label.chars().any(char::is_control) || reference.is_empty() || !seen.insert(reference) {
+                        return Err(IoError::Invalid(format!("STEP face names: invalid name or ambiguous reference on {body}, face {reference}")));
+                    }
+                    resolved.insert((index, face), label.as_str());
                 }
-                resolved.insert((index, face), label.as_str());
+            }
+            if let Some(missing) = wanted.keys().find(|key| !seen.contains(key)) {
+                return Err(IoError::Invalid(format!("STEP face names: body {body} has no face {missing}")));
             }
         }
-        if let Some(missing) = wanted.keys().find(|key| !seen.contains(key)) {
-            return Err(IoError::Invalid(format!("STEP face names: body {body} has no face {missing}")));
-        }
     }
-    let out = solidcraft_kernel::step_export_bodies_with_face_names(&exported, &header, |body, face| {
-        resolved.get(&(body, face)).copied().unwrap_or_default().to_owned()
-    })?;
+    let (pmi, report) = match pmi {
+        Some((annotations, units)) => {
+            let (pmi, report) = step_pmi::step_pmi(annotations, units, &bodies);
+            (pmi, Some(report))
+        }
+        None => (solidcraft_kernel::StepPmi::default(), None),
+    };
+    let out = solidcraft_kernel::step_export_bodies_with_pmi(
+        &exported,
+        &header,
+        |body, face| resolved.get(&(body, face)).copied().unwrap_or_default().to_owned(),
+        &pmi,
+    )?;
     for ((body, face), label) in resolved {
         if out.face_ids.get(body).and_then(|ids| ids.get(face)).copied().unwrap_or(0) == 0 {
             return Err(IoError::Invalid(format!("STEP face names: the face named {label} belongs to no exported shell")));
         }
     }
-    Ok((out.text.into_bytes(), notes))
+    Ok((out.text.into_bytes(), notes, report))
 }
 
 /// The OBJ export of the given bodies of a model (all when `bodies` is empty): the mesh file
@@ -2128,7 +2161,10 @@ pub fn export_with_parts_noted(
             let meshes: Vec<(String, Mesh)> = items.into_iter().map(|(b, m)| (b.name.clone(), m)).collect();
             (obj(&meshes).into_bytes(), notes)
         }
-        Format::Step => export_step_bodies(&sel, name, meta, None)?,
+        Format::Step => {
+            let (bytes, notes, _) = export_step_bodies(&sel, name, meta, None, None)?;
+            (bytes, notes)
+        }
         Format::Iges => {
             let (exact, notes) = exact_bodies(&sel, "IGES")?;
             let bs: Vec<solidcraft_kernel::ExportBody> =

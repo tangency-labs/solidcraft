@@ -7,7 +7,7 @@
 //!
 //! The router's own parts live here: [`held_kernel`], the registration of the kernels compiled
 //! in; [`which`], the kernel that runs each operation; and the families whose dispatch moved up
-//! ([`affine`], [`curves`], [`developables`], [`dxf`], exchange ([`step_string`],
+//! ([`affine`], [`assemble`], [`curves`], [`developables`], [`dxf`], exchange ([`step_string`],
 //! [`step_brep_with_forms`]), [`hatch`], [`nets`], [`planar`], [`points`], [`probe`], [`profiles`],
 //! [`projection`], [`query`], [`runtime`], [`sections`], [`tessellate`], [`threads`]; the
 //! primitives, [`box_solid`] and its kind; the extrusions and revolutions, [`extrude`], [`revolve`]
@@ -43,6 +43,8 @@ pub use stub::body::*;
 pub use stub::query;
 
 pub mod affine;
+#[cfg(feature = "solidcore")]
+pub mod assemble;
 #[cfg(feature = "solidcore")]
 mod blends;
 #[cfg(feature = "solidcore")]
@@ -94,6 +96,9 @@ pub mod profiles;
 pub mod projection;
 #[cfg(feature = "solidcore")]
 pub mod query;
+pub mod record_eval;
+pub use record_eval::record_eval;
+pub mod result_versions;
 pub mod runtime;
 #[cfg(feature = "solidcore")]
 pub mod sections;
@@ -138,9 +143,10 @@ pub enum Which {
 }
 
 /// The kernel that runs `op`. Only solidcore is compiled in, so it runs every operation; the stub
-/// build has none.
+/// build has none. Marks `op`'s family used on this thread ([`result_versions::take_used`]).
 #[must_use]
-pub const fn which(_op: OpKind) -> Which {
+pub fn which(op: OpKind) -> Which {
+    result_versions::mark(op);
     #[cfg(feature = "solidcore")]
     return Which::Solidcore;
     #[cfg(not(feature = "solidcore"))]
