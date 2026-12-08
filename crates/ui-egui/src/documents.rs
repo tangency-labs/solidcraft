@@ -108,6 +108,14 @@ impl DocSlot {
     pub(crate) fn is_busy_for_edit_in_place(&self) -> bool {
         self.session.active_sketch.is_some() || self.pending_feature_edit.is_some() || self.work.is_working() || self.jobs.chat_jobs.is_busy()
     }
+
+    fn is_idle_for_background_release(&self) -> bool {
+        self.session.active_sketch.is_none()
+            && self.pending_feature_edit.is_none()
+            && !self.work.is_working()
+            && self.jobs.is_idle()
+            && !self.agent_chat.has_active_turn()
+    }
 }
 
 /// Take the active design's dialog, Parameters and Design Properties windows, tool and toolbar
@@ -358,6 +366,9 @@ pub(crate) fn give_up_renames_of_other_designs(app: &mut SolveApp) {
 
 struct SaveGroup {
     rows: Vec<(usize, bool)>,
+    /// Each row's preview picture once it is drawn (#28477), by tab: `None` for a design with
+    /// nothing to draw. A row not listed here yet waits for its picture.
+    previews: Vec<(usize, Option<crate::ui_kit::PreviewTextures>)>,
     pending: Vec<usize>,
     /// A row save restores the shown tab and prompt on cancellation or failure.
     saving_row: Option<(usize, usize)>,
@@ -374,7 +385,7 @@ fn start_group(app: &mut SolveApp, tabs: &[usize]) -> bool {
     }
     app.docs.closing = rows.first().map(|(i, _)| *i);
     app.docs.choice = Answer::Save;
-    app.docs.group = Some(SaveGroup { rows, pending: Vec::new(), saving_row: None });
+    app.docs.group = Some(SaveGroup { rows, previews: Vec::new(), pending: Vec::new(), saving_row: None });
     true
 }
 
@@ -440,6 +451,12 @@ fn close_group_row(app: &mut SolveApp, i: usize) {
     close(app, i, true);
     group.rows.retain(|(row, _)| *row != i);
     for (row, _) in &mut group.rows {
+        if *row > i {
+            *row -= 1;
+        }
+    }
+    group.previews.retain(|(row, _)| *row != i);
+    for (row, _) in &mut group.previews {
         if *row > i {
             *row -= 1;
         }
@@ -689,6 +706,7 @@ fn swap_in(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> DocSlot {
         // A joint drag's shown frame stands for this design: it must not stay with the
         // session, and no drag goes on into the design that comes in.
         crate::joint_drag::leave(app);
+        crate::occurrence_rotate::stop(app);
         crate::control_joint_drive::discard(app);
     }
     let work = take_work(app, presenting);
@@ -853,11 +871,17 @@ pub fn switch(app: &mut SolveApp, i: usize) {
     };
     crate::linked_source::note_unread(app);
     let fit = incoming.fit;
-    let out = swap_in(app, incoming, false);
+    let mut out = swap_in(app, incoming, false);
+    if out.is_idle_for_background_release() && !app.agent_chat.is_busy_on_tab(out.tab) {
+        out.session.release_background_forms();
+    }
     // Showing the tab is seeing what its Assistant finished meanwhile.
     app.agent_chat.unread_done = false;
     // Give up the old design's renames now, before an editor drawn later in this frame commits one.
     give_up_renames_of_other_designs(app);
+    // A network question pending for the old design is about its links; its answer must not act
+    // on this one.
+    app.network_prompt = None;
     if fit && !app.docs.restore_views {
         app.fit_view();
     }
@@ -869,7 +893,7 @@ pub fn switch(app: &mut SolveApp, i: usize) {
     // Closing several tabs, quitting, or a "save changes?" for this tab goes through them, and a
     // save then must not wait for a read: what they missed waits for their return.
     // An assembly reading its links for a part edited in place takes them all up once it is done.
-    if !app.docs.save_prompt_busy() && crate::edit_in_place::refreshing_assembly(app).is_none() {
+    if !app.docs.save_prompt_busy() && crate::edit_in_place::refreshing_assembly(app).is_none() && !app.edit_in_place.rolling_back() {
         crate::linked_source::update_changed(app);
     }
     crate::edit_in_place::attach(app);
@@ -1082,22 +1106,23 @@ struct ViewMotion {
     chord_press: bool,
     centred_pivot: Option<solidcraft_kernel::api::Vec3>,
     right_drag: bool,
-    orbit_pivot: Option<solidcore_record::Vec3>,
+    orbit_pivot: Option<cad_values::Vec3>,
     orbit_pivot_at: Option<egui::Pos2>,
-    twist_pivot: Option<solidcore_record::Vec3>,
+    twist_pivot: Option<cad_values::Vec3>,
     twist_last: Option<f64>,
     orbit_from: Option<crate::navigation::OrbitFrom>,
     cursor_wrap: Option<egui::Vec2>,
     orbit_free: Option<Camera>,
     spin: bool,
-    spin_pivot: Option<solidcore_record::Vec3>,
+    spin_pivot: Option<cad_values::Vec3>,
     spin_pivot_at: Option<egui::Pos2>,
     wheel_zoom_raw_until_idle: bool,
     trackpad_until_idle: bool,
     trackpad_gesture: bool,
     trackpad_gesture_bracketed: bool,
     trackpad_coast: crate::navigation::TrackpadCoast,
-    device_pivot: Option<solidcore_record::Vec3>,
+    device_pivot: Option<cad_values::Vec3>,
+    kept_selection_pivot: Option<(Vec<solidcraft_engine::Sel>, cad_values::Vec3)>,
     key_hold: Option<crate::navigation::KeyHold>,
     mouse: Option<egui::Pos2>,
     hover: Option<crate::viewport::Hit>,
@@ -1139,6 +1164,7 @@ impl ViewMotion {
         std::mem::swap(&mut self.trackpad_gesture_bracketed, &mut app.viewport.trackpad_gesture_bracketed);
         std::mem::swap(&mut self.trackpad_coast, &mut app.viewport.trackpad_coast);
         std::mem::swap(&mut self.device_pivot, &mut app.viewport.device_pivot);
+        std::mem::swap(&mut self.kept_selection_pivot, &mut app.viewport.kept_selection_pivot);
         std::mem::swap(&mut self.key_hold, &mut app.viewport.key_hold);
         std::mem::swap(&mut self.mouse, &mut app.viewport.mouse);
         std::mem::swap(&mut self.hover, &mut app.viewport.hover);
@@ -2125,6 +2151,49 @@ pub(crate) fn edits_mut(app: &mut SolveApp) -> Vec<&mut crate::edit_in_place::Pa
     edits
 }
 
+/// The active edit in place for the open design saved at `path`, shown or in the background.
+pub(crate) fn edit_at<'a>(app: &'a SolveApp, path: &str) -> Option<&'a crate::edit_in_place::PartContext> {
+    if app.session.path.as_deref().is_some_and(|p| same_path(p, path)) {
+        return app.edit_in_place.active.as_ref();
+    }
+    app.docs.slots.iter().flatten().find(|s| s.session.path.as_deref().is_some_and(|p| same_path(p, path))).and_then(|s| s.edit_in_place.as_ref())
+}
+
+/// [`edit_at`], to update it.
+pub(crate) fn edit_at_mut<'a>(app: &'a mut SolveApp, path: &str) -> Option<&'a mut crate::edit_in_place::PartContext> {
+    if app.session.path.as_deref().is_some_and(|p| same_path(p, path)) {
+        return app.edit_in_place.active.as_mut();
+    }
+    app.docs.slots.iter_mut().flatten().find(|s| s.session.path.as_deref().is_some_and(|p| same_path(p, path))).and_then(|s| s.edit_in_place.as_mut())
+}
+
+/// Whether the open design saved at `path` has an open dialog, sketch, tool, pending edit or background job.
+pub(crate) fn slot_busy_at(app: &SolveApp, path: &str) -> bool {
+    if app.session.path.as_deref().is_some_and(|p| same_path(p, path)) {
+        return app.dialog.is_some()
+            || app.applying.is_some()
+            || app.editing_state.is_some()
+            || app.pending_feature_edit.is_some()
+            || app.tool.is_some()
+            || app.session.active_sketch.is_some()
+            || app.params.is_some()
+            || app.design_properties.is_some()
+            || app.deferred.is_some()
+            || !app.deferred_queue.is_empty()
+            || app.delete_check.is_some();
+    }
+    app.docs.slots.iter().flatten().find(|s| s.session.path.as_deref().is_some_and(|p| same_path(p, path))).is_some_and(|slot| {
+        slot.session.active_sketch.is_some()
+            || slot.pending_feature_edit.is_some()
+            || slot.work.dialog.is_some()
+            || slot.work.editing_state.is_some()
+            || slot.work.tool.is_some()
+            || slot.work.params.is_some()
+            || slot.work.design_properties.is_some()
+            || slot.jobs.is_busy()
+    })
+}
+
 /// The open design saved at `path` read every link again without an error, from the files as
 /// `stamps` found them: its record of them (`Documents::link_stamps`, or its tab's) is now that.
 pub(crate) fn record_stamps_at(app: &mut SolveApp, path: &str, stamps: &[(u64, crate::linked_source::Stamp)]) {
@@ -2413,7 +2482,11 @@ pub(crate) fn reuse_path(app: &mut SolveApp, path: &str) -> Result<bool, String>
         app.docs.slots.iter().position(|s| s.as_ref().is_some_and(|s| matches(&s.session)))
     };
     let Some(index) = index else { return Ok(false) };
-    if index != app.docs.active && !app.preferences.agent_follow_opened_tabs && app.agent_chat.following_document {
+    if index != app.docs.active
+        && !app.preferences.agent_follow_opened_tabs
+        && app.agent_chat.following_document
+        && !app.edit_in_place.pending_matches(path)
+    {
         let Some(tab_id) = app.docs.slots[index].as_ref().map(|slot| slot.tab) else {
             return Ok(false);
         };
@@ -2467,14 +2540,9 @@ pub(crate) fn same_path(a: &str, b: &str) -> bool {
         {
             return a == b;
         }
-        // A deleted file can still select its live editing session. Path equality also
-        // accepts redundant separators and `.` without guessing how symlinks resolve `..`.
-        if let (Ok(a), Ok(b)) = (std::path::absolute(a), std::path::absolute(b)) {
-            return a == b;
-        }
     }
-    // Browser VFS keys are exact strings, independent of the host's path conventions.
-    false
+    // A deleted file can still select its live editing session.
+    solidcraft_engine::io::vfs::same_path_text(a, b)
 }
 
 /// Open `session` in a new tab after the active one, leaving the shown design as it is (a file
@@ -2693,14 +2761,25 @@ pub fn adopt_in_new_tab(app: &mut SolveApp, session: Session) -> bool {
 pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Result<Value, String> {
     // A design already open in a tab is shown, as the control channel's loader shows it: opening
     // it again would make a second copy and could lose the unsaved edits of the first.
+    let request_read_only = params.get("read_only").and_then(Value::as_bool) == Some(true);
     if id == "doc.open"
         && let Some(path) = params.get("path").and_then(Value::as_str)
-        && params.as_object().is_some_and(|p| p.iter().all(|(key, value)| key == "path" || value.is_null()))
+        && params
+            .as_object()
+            .is_some_and(|p| p.iter().all(|(key, value)| key == "path" || value.is_null() || (key == "read_only" && value.is_boolean())))
+        && !(request_read_only && session_at(app, path).is_some_and(Session::is_dirty))
         && reuse_path(app, path)?
     {
+        if request_read_only && let Some(s) = session_at_mut(app, path) {
+            s.read_only = true;
+        }
         let s = session_at(app, path).unwrap_or(&app.session);
-        return Ok(json!({"path": path, "features": s.doc.features.len(),
-            "errors": s.model.results.iter().filter(|r| r.error.is_some()).count(), "name": s.doc.name}));
+        let mut reply = json!({"path": path, "features": s.doc.features.len(),
+            "errors": s.model.results.iter().filter(|r| r.error.is_some()).count(), "name": s.doc.name});
+        if s.read_only {
+            reply["read_only"] = json!(true);
+        }
+        return Ok(reply);
     }
     if app.agent_chat.following_document && !app.preferences.agent_follow_opened_tabs {
         open_tab_behind(app, Session::default())?;
@@ -4515,9 +4594,14 @@ fn revert_now(app: &mut SolveApp) {
         app.set_localized_status(format!("{path}: the file is not there to revert to"), true);
         return;
     }
+    let read_only = app.session.read_only;
     let active = app.docs.active;
     close(app, active, true);
-    app.open_path_async(&path);
+    if read_only {
+        app.open_path_async_with_options(&path, serde_json::json!({"read_only": true}));
+    } else {
+        app.open_path_async(&path);
+    }
 }
 
 /// The question File > Revert to Saved asks when the design has unsaved changes.
@@ -4644,11 +4728,27 @@ pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
         .show(ctx, true, |ui| {
             if let Some(group) = app.docs.group.as_mut() {
                 let t = solidcraft_theme::Tokens::get();
-                let row_height = t.control_height + t.font_small + t.space_8 + t.space_8;
+                // Each row leads with the design's picture, as Home shows it (#28477), so
+                // several "Untitled" designs can be told apart.
+                let picture = egui::vec2(t.control_height * 2.0 * 4.0 / 3.0, t.control_height * 2.0);
+                let SaveGroup { rows, previews, .. } = group;
+                // One picture a frame: the prompt opens at once, and a large design holds up
+                // one frame, not the whole list.
+                if let Some(index) = rows.iter().map(|(index, _)| *index).find(|index| !previews.iter().any(|(row, _)| row == index)) {
+                    let session = if index == app.docs.active {
+                        Some(&app.session)
+                    } else {
+                        app.docs.slots.get(index).and_then(Option::as_ref).map(|s| &s.session)
+                    };
+                    let image = session.and_then(crate::home::thumbnail);
+                    previews.push((index, image.map(|image| crate::ui_kit::PreviewTextures::load(ctx, &format!("save_many:{index}"), image))));
+                    ctx.request_repaint();
+                }
+                let row_height = picture.y.max(t.control_height + t.font_small + t.space_8) + t.space_8;
                 let chrome = t.form_close_size + t.form_footer_height + t.space_24 * 3.0;
                 let height = (row_height * 8.0).min((ctx.content_rect().height() - chrome).max(t.control_height));
                 let list = egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
-                    for (index, checked) in &mut group.rows {
+                    for (index, checked) in rows.iter_mut() {
                         let session = if *index == app.docs.active {
                             Some(&app.session)
                         } else {
@@ -4678,6 +4778,14 @@ pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
                                                 )
                                             });
                                             crate::scenario::publish_target(&format!("save_many:tick:{index}"), tick.rect);
+                                            let (frame, hover) = ui.allocate_exact_size(picture, egui::Sense::hover());
+                                            let art = previews
+                                                .iter()
+                                                .find(|(row, _)| row == index)
+                                                .and_then(|(_, made)| made.as_ref())
+                                                .map(|made| made.art());
+                                            ui_kit::file_preview(ui, hover.id.with("preview"), frame, art, hover.hovered(), 1.0);
+                                            crate::scenario::publish_rect(&format!("save_many:preview:{index}"), frame);
                                             ui.vertical(|ui| {
                                                 ui.spacing_mut().item_spacing.y = 0.0;
                                                 ui.spacing_mut().button_padding.x = 0.0;
@@ -6176,6 +6284,20 @@ mod tests {
     }
 
     #[test]
+    fn revert_to_saved_preserves_read_only() {
+        let mut h = crate::scenario::Harness::new();
+        let file = h.dir.join("readonly.solidcraft");
+        h.app.run("solid.sphere", json!({"diameter":4})).unwrap();
+        h.app.run("file.save_as", json!({"path":file.to_string_lossy()})).unwrap();
+        h.app.open_path_async_with_options(&file.to_string_lossy(), json!({"read_only": true}));
+        h.settle();
+        assert!(h.app.session.read_only, "opened read-only");
+        crate::toolbar::FileAction::Revert.run(&mut h.app);
+        h.settle();
+        assert!(h.app.session.read_only, "Revert to Saved keeps the design read-only");
+    }
+
+    #[test]
     fn revert_to_saved_is_refused_without_a_file_and_keeps_changes_when_the_file_is_gone() {
         let mut h = crate::scenario::Harness::new();
         h.app.run("solid.sphere", json!({"diameter":4})).unwrap();
@@ -6364,7 +6486,8 @@ mod tests {
         h.ctx.enable_accesskit();
         let mut textures = std::collections::HashMap::new();
         let mut output = egui::FullOutput::default();
-        for _ in 0..3 {
+        // A picture is drawn each frame (#28477): enough frames for all three rows.
+        for _ in 0..6 {
             output = h.ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))),
@@ -6391,6 +6514,9 @@ mod tests {
             let path = crate::scenario::rect_of(&format!("save_many:path:{index}")).unwrap();
             assert!((name.left() - path.left()).abs() < 1.0, "path aligns with the name");
             assert!(path.top() >= name.bottom(), "path is below its own name");
+            // The design's picture leads its row, before the name (#28477).
+            let preview = crate::scenario::rect_of(&format!("save_many:preview:{index}")).unwrap();
+            assert!(preview.right() <= name.left() && preview.height() > name.height(), "the picture is before the name: {preview:?} {name:?}");
             let save = crate::scenario::rect_of(&format!("save_many:save:{index}")).unwrap();
             let discard = crate::scenario::rect_of(&format!("save_many:discard:{index}")).unwrap();
             assert!(save.left() >= name.right(), "row actions follow the name");
@@ -6401,6 +6527,11 @@ mod tests {
             }
             previous_path = Some(path);
         }
+        // Every design here has a body, so every row has its picture; the two "Untitled" rows
+        // show different ones.
+        let previews = &h.app.docs.group.as_ref().unwrap().previews;
+        assert_eq!(previews.len(), 3, "a picture for each row");
+        assert!(previews.iter().all(|(_, made)| made.is_some()), "each design draws");
         if let Ok(dir) = std::env::var("SOLIDCRAFT_SAVE_MANY_EVIDENCE") {
             let bounds = crate::scenario::rect_of("dialog:window").unwrap().expand(Tokens::get().space_24);
             let image = ui_kit::raster_test_shapes(&h.ctx, output.shapes, output.pixels_per_point, bounds, &textures);
@@ -7362,7 +7493,7 @@ mod tests {
 
     #[test]
     fn inspection_snapshots_drop_stale_sampled_geometry_but_keep_requested_settings() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         use solidcraft_engine::{CombPick, CombView, IsoPick, SurfaceAnalysis};
         let mut session = Session::default();
         session.analysis = Some(SurfaceAnalysis::Zebra { stripes: 7.0 });
@@ -7436,7 +7567,7 @@ mod tests {
             let path = h.dir.join("closed.sc").to_string_lossy().into_owned();
             h.app.run("file.save_as", json!({"path": path})).unwrap();
             h.settle();
-            let camera = Camera { yaw: 2.3, pitch: 0.25, distance: 150.0, target: solidcore_record::Vec3::new(5.0, -3.0, 8.0), ..h.app.cam };
+            let camera = Camera { yaw: 2.3, pitch: 0.25, distance: 150.0, target: cad_values::Vec3::new(5.0, -3.0, 8.0), ..h.app.cam };
             h.app.cam = camera;
             h.frames(2);
             close(&mut h.app, 0, false);

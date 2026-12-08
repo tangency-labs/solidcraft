@@ -15,11 +15,11 @@
 
 use std::borrow::Cow;
 
+use cad_values::Vec2;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 
 use super::check::{located, parse_issue, whole};
 use super::motion::require;
@@ -564,7 +564,7 @@ impl<'de> Deserialize<'de> for SplineDegree {
         Value::deserialize(d)?
             .as_u64()
             .and_then(|d| u8::try_from(d).ok())
-            .filter(|d| (1..=solidcore_record::MAX_BEZIER_DEGREE as u8).contains(d))
+            .filter(|d| (1..=cad_values::MAX_BEZIER_DEGREE as u8).contains(d))
             .map(SplineDegree)
             .ok_or_else(|| D::Error::custom(whole("`degree` must be a whole number from 1 to 9")))
     }
@@ -579,7 +579,7 @@ impl JsonSchema for SplineDegree {
             "description": "The spline's degree: 3 is a cubic. A spline with fewer than degree + 1 control points takes the highest degree they allow; a closed one takes degree 3 to 9. Default: 3.",
             "type": "integer",
             "minimum": 1,
-            "maximum": solidcore_record::MAX_BEZIER_DEGREE,
+            "maximum": cad_values::MAX_BEZIER_DEGREE,
             "default": 3
         })
     }

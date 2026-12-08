@@ -6,7 +6,7 @@
 
 use std::f64::consts::{PI, TAU};
 
-use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
+use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_kernel::{Body, Contour, FaceSurface, FillOptions, face_surface, revolve};
 
 use super::{RevolvedRefusal, revolved_groove_weld};

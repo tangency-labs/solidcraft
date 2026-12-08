@@ -5,8 +5,8 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::PI;
 
+use cad_values::{Plane, Vec3};
 use serde_json::Value;
-use solidcore_record::{Plane, Vec3};
 use solidcraft_derive::json;
 
 use crate::Session;
@@ -312,20 +312,53 @@ fn plane_at_angle_from_one_sketch_line_refuses_arcs_wires_faces_and_options_that
         // A face, a world axis, a 3D sketch line, a sketch arc and a curve that isn't there.
         (json!({"axis": {"face": [45, 0, 5]}, "angle": 10}), "`base` is required"),
         (json!({"axis": "X", "angle": 10}), "`base` is required"),
-        (json!({"axis": {"sketch": wire_sketch, "curve": wire}, "angle": 10}), "3D sketch line"),
+        (json!({"axis": {"sketch": wire_sketch, "curve": wire}, "angle": 10}), "pick a line of a 2D sketch"),
         (json!({"axis": {"sketch": flat, "curve": arc}, "angle": 10}), "not a line"),
         (json!({"axis": {"sketch": flat, "curve": "nope"}, "angle": 10}), "nope"),
         // The options that turn about a base.
         (json!({"axis": {"sketch": flat, "curve": "l"}, "angle": 10, "direction_only": true}), "`direction_only` needs `base`"),
         (json!({"axis": {"sketch": flat, "curve": "l"}, "angle": 10, "pivot": {"point": [0, 0, 0]}}), "`pivot` needs `base`"),
-        // A sketch line with a base: the line places the plane alone.
-        (json!({"base": "XY", "axis": {"sketch": flat, "curve": "l"}, "angle": 10}), "leave out `base`"),
         (json!({"axis": {"sketch": flat, "curve": "l"}, "angle": "1 mm"}), "angle"),
     ] {
         let e = s.execute("construct.plane.at_angle", &p).expect_err("refused").to_string();
         assert!(e.contains(says), "{p}: {e}");
         assert_eq!(s.doc.to_json(), before, "{p} left the design as it was");
     }
+}
+
+/// #28545: a base plane turned about a sketch line keeps the line as its reference, as it keeps
+/// an edge. The plane goes through the line (`through_axis`) and moves with it when a dimension
+/// of the sketch changes; before, the line was saved as fixed numbers and the plane stayed.
+#[test]
+fn plane_at_angle_from_a_base_about_a_sketch_line_follows_the_line() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "d", "expression": "10 mm"}));
+    let guide = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Guide"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[0, 10], [30, 10]], "ids": ["l"], "infer": false}));
+    for end in ["l.start", "l.end"] {
+        run(&mut s, "sketch.dimension", json!({"entities": ["origin", end], "type": "vertical", "value": "d"}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "construct.plane.at_angle",
+        json!({"base": "XZ", "axis": {"sketch": guide, "curve": "l"}, "angle": "45 deg", "through_axis": true, "name": "Slanted"}),
+    );
+    let through = |s: &Session, y: f64| {
+        let pl = slanted(s);
+        assert!(
+            pl.height(Vec3::new(5.0, y, 0.0)).abs() < 1e-6 && pl.height(Vec3::new(25.0, y, 0.0)).abs() < 1e-6,
+            "through the line at y = {y}: {pl:?}"
+        );
+        assert!((pl.normal().y.abs() - 0.5_f64.sqrt()).abs() < 1e-9 && pl.normal().x.abs() < 1e-9, "turned 45 degrees from XZ: {pl:?}");
+    };
+    through(&s, 10.0);
+    run(&mut s, "parameters.change", json!({"name": "d", "expression": "25 mm"}));
+    through(&s, 25.0);
+    // Saved and opened again it still follows.
+    let mut again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    run(&mut again, "parameters.change", json!({"name": "d", "expression": "40 mm"}));
+    through(&again, 40.0);
 }
 
 /// #17274: Plane at Angle from one line takes hostile lines, sketches, curves, bases and angles

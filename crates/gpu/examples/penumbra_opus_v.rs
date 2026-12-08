@@ -44,33 +44,20 @@ fn req(camera: Camera, width: u32, height: u32) -> ImageRequest {
     }
 }
 fn camera_overview(p: Vec3) -> Camera {
-    Camera {
-        target: p,
-        yaw: -0.50,
-        pitch: 0.73,
-        distance: 2820.,
-        fov: 0.55,
-        ..Default::default()
-    }
+    Camera { target: p, yaw: -0.50, pitch: 0.73, distance: 2820., fov: 0.55, ..Default::default() }
 }
 fn overview_options() -> R<JobOptions> {
-    Ok(serde_json::from_value(
-        json!({"samples":12,"max_depth":10,"seed":2036,"linear_exr":true,"tone_map":"aces_fitted",
+    Ok(serde_json::from_value(json!({"samples":12,"max_depth":10,"seed":2036,"linear_exr":true,"tone_map":"aces_fitted",
             "lighting":{"environment":[0.47,0.52,0.62],"area_lights":[
             {"center":[-420.,-420.,1100.],"u":[430.,0.,0.],"v":[0.,-220.,0.],"radiance":[4.2,3.8,3.3]},
-            {"center":[525.,440.,960.],"u":[320.,0.,0.],"v":[0.,-280.,0.],"radiance":[2.0,3.0,4.7]}]}}),
-    )?)
+            {"center":[525.,440.,960.],"u":[320.,0.,0.],"v":[0.,-280.,0.],"radiance":[2.0,3.0,4.7]}]}}))?)
 }
 fn generic_frame(v: &Value, p: &str) -> R<usize> {
     let f = v["frames"].as_array().ok_or("missing vehicle timeline")?;
     let i = match p {
-        "overview" => f
-            .iter()
-            .position(|q| q["up"][2].as_f64().unwrap_or(1.) < -0.5),
+        "overview" => f.iter().position(|q| q["up"][2].as_f64().unwrap_or(1.) < -0.5),
         "jump" => f.iter().position(|q| q["contact"] == false).map(|i| i + 4),
-        "loop" => f
-            .iter()
-            .position(|q| q["up"][2].as_f64().unwrap_or(1.) < -0.97),
+        "loop" => f.iter().position(|q| q["up"][2].as_f64().unwrap_or(1.) < -0.97),
         _ => Some(0),
     }
     .filter(|&i| i < f.len())
@@ -78,14 +65,8 @@ fn generic_frame(v: &Value, p: &str) -> R<usize> {
     Ok(i)
 }
 fn chicane_parts(v: &Value) -> R<Vec<ProductMesh>> {
-    let markers = v["optic_markers"]
-        .as_array()
-        .ok_or("missing chicane markers")?;
-    if !matches!(
-        v["schema"].as_str(),
-        Some("opus-v-vehicle-v2" | "opus-v-vehicle-v3")
-    ) || markers.len() != 3
-    {
+    let markers = v["optic_markers"].as_array().ok_or("missing chicane markers")?;
+    if !matches!(v["schema"].as_str(), Some("opus-v-vehicle-v2" | "opus-v-vehicle-v3")) || markers.len() != 3 {
         return Err("regenerate Opus V vehicle telemetry for the optical chicane".into());
     }
     let mut parts = Vec::new();
@@ -106,8 +87,7 @@ fn chicane_parts(v: &Value) -> R<Vec<ProductMesh>> {
 fn chicane_shot(v: &Value, through_glass: bool) -> R<(ProductScene, Camera, JobOptions)> {
     let frames = v["frames"].as_array().ok_or("missing vehicle timeline")?;
     let marker = if through_glass { 1 } else { 0 };
-    let [x, y, z]: [f64; 3] =
-        serde_json::from_value(v["optic_markers"][marker]["center_mm"].clone())?;
+    let [x, y, z]: [f64; 3] = serde_json::from_value(v["optic_markers"][marker]["center_mm"].clone())?;
     let optical_center = Vec3::new(x, y, z);
     let pos = |f: &Value| -> Option<Vec3> {
         let [x, y, z] = serde_json::from_value::<[f64; 3]>(f["position_mm"].clone()).ok()?;
@@ -118,21 +98,13 @@ fn chicane_shot(v: &Value, through_glass: bool) -> R<(ProductScene, Camera, JobO
         .enumerate()
         .filter(|(_, f)| f["phase"] == "optical_chicane")
         .filter_map(|(i, f)| Some((i, pos(f)?)))
-        .min_by(|(_, a), (_, b)| {
-            ((*a - optical_center).len()).total_cmp(&((*b - optical_center).len()))
-        })
+        .min_by(|(_, a), (_, b)| ((*a - optical_center).len()).total_cmp(&((*b - optical_center).len())))
         .ok_or("missing optical chicane frame")?;
     let (mut scene, _, mut options) = vehicle::station(v, index, false, true)?;
     scene.meshes.extend(chicane_parts(v)?);
-    let target = if through_glass {
-        optical_center
-    } else {
-        car + (optical_center - car) * 0.30
-    };
+    let target = if through_glass { optical_center } else { car + (optical_center - car) * 0.30 };
     let eye = if through_glass {
-        let ray = (optical_center - car)
-            .normalized()
-            .ok_or("coincident car and lens")?;
+        let ray = (optical_center - car).normalized().ok_or("coincident car and lens")?;
         optical_center + ray * 115.
     } else {
         car + Vec3::new(110., 124., 80.)
@@ -162,15 +134,7 @@ fn ground_route(v: &Value) -> bool {
 fn race_translation(v: &Value, floor: f64) -> Vec3 {
     // All non-acrobatic road sections use BASE = 52 mm in the timeline.
     // On the stage they sit 21 mm above the floor, not 550 mm in the air.
-    Vec3::new(
-        -90.,
-        0.,
-        if ground_route(v) {
-            floor + 21. - 52.
-        } else {
-            550.
-        },
-    )
+    Vec3::new(-90., 0., if ground_route(v) { floor + 21. - 52. } else { 550. })
 }
 
 fn style_groups(v: &Value, phase: f64, floor_z: f64) -> R<Vec<(String, ProductScene)>> {
@@ -178,14 +142,8 @@ fn style_groups(v: &Value, phase: f64, floor_z: f64) -> R<Vec<(String, ProductSc
     let ground = ground_route(v);
     for (name, offset) in [
         ("optical", Vec3::new(-1040., -105., 15.)),
-        (
-            "materials",
-            Vec3::new(-18., if ground { 530. } else { 440. }, 12.),
-        ),
-        (
-            "mechanical",
-            Vec3::new(if ground { 872. } else { 774. }, 105., 15.),
-        ),
+        ("materials", Vec3::new(-18., if ground { 530. } else { 440. }, 12.)),
+        ("mechanical", Vec3::new(if ground { 872. } else { 774. }, 105., 15.)),
     ] {
         let (s, _, _) = stations::station(name, phase)?;
         let bodies = s
@@ -209,74 +167,33 @@ fn style_groups(v: &Value, phase: f64, floor_z: f64) -> R<Vec<(String, ProductSc
             .filter(|(_, pose)| pose["phase"] == "optical_chicane")
             .map(|(i, _)| i)
             .collect::<Vec<_>>();
-        *candidates
-            .get(candidates.len() / 2)
-            .ok_or("missing perimeter chicane pose")?
+        *candidates.get(candidates.len() / 2).ok_or("missing perimeter chicane pose")?
     } else {
         generic_frame(v, "overview")?
     };
-    let (race, _, _) = vehicle::station_on_floor(
-        v,
-        frame,
-        true,
-        false,
-        ground.then_some(floor_z - shift.z + 0.1),
-    )?;
-    let race = vehicle::scene(
-        race.meshes
-            .into_iter()
-            .chain(chicane_parts(v)?)
-            .map(|p| vehicle::translate(p, shift))
-            .collect(),
-    );
+    let (race, _, _) = vehicle::station_on_floor(v, frame, true, false, ground.then_some(floor_z - shift.z + 0.1))?;
+    let race = vehicle::scene(race.meshes.into_iter().chain(chicane_parts(v)?).map(|p| vehicle::translate(p, shift)).collect());
     groups.push(("vehicle".into(), race));
-    groups.push((
-        "backdrop".into(),
-        vehicle::scene(vehicle::checkerboard(-90., 0., floor_z, 110., 28, 18)?),
-    ));
-    let unique: BTreeSet<_> = groups
-        .iter()
-        .flat_map(|(_, s)| s.meshes.iter().map(|p| &p.name))
-        .collect();
+    groups.push(("backdrop".into(), vehicle::scene(vehicle::checkerboard(-90., 0., floor_z, 110., 28, 18)?)));
+    let unique: BTreeSet<_> = groups.iter().flat_map(|(_, s)| s.meshes.iter().map(|p| &p.name)).collect();
     if unique.len() != groups.iter().map(|(_, s)| s.meshes.len()).sum::<usize>() {
         return Err("duplicate extension body names".into());
     }
     Ok(groups)
 }
-fn export(
-    host: &ImageHost,
-    out: &Path,
-    name: &str,
-    id: u64,
-    scene: ProductScene,
-    r: ImageRequest,
-    o: JobOptions,
-) -> R<()> {
+fn export(host: &ImageHost, out: &Path, name: &str, id: u64, scene: ProductScene, r: ImageRequest, o: JobOptions) -> R<()> {
     let started = Instant::now();
     let count = scene.meshes.len();
-    let prepared = host
-        .prepare_submission(scene, r, o, None, CancelToken::default())
-        .map_err(|e| format!("{name} native preflight: {e}"))?;
+    let prepared = host.prepare_submission(scene, r, o, None, CancelToken::default()).map_err(|e| format!("{name} native preflight: {e}"))?;
     let a = prepared.admission();
-    let j = host.submit_prepared(
-        JobId {
-            session: 2609,
-            serial: id,
-            generation: 1,
-        },
-        1,
-        prepared,
-    )?;
+    let j = host.submit_prepared(JobId { session: 2609, serial: id, generation: 1 }, 1, prepared)?;
     let st = j.wait_timeout(Duration::from_secs(110))?;
     if st.progress.phase != Phase::Completed {
         return Err(format!("{name}: {:?}", st.error).into());
     }
     let frame = j.frame()?.ok_or("missing native frame")?;
     fs::write(out.join(format!("{name}.png")), frame.png())?;
-    fs::write(
-        out.join(format!("{name}.exr")),
-        frame.linear_exr().ok_or("missing native linear master")?,
-    )?;
+    fs::write(out.join(format!("{name}.exr")), frame.linear_exr().ok_or("missing native linear master")?)?;
     fs::write(
         out.join(format!("{name}.json")),
         serde_json::to_vec_pretty(&json!({"native_render":true,"extension_only":true,
@@ -308,40 +225,14 @@ fn render_extensions(v: &Value, out: &Path) -> R<()> {
         } else {
             stations::station(name, phase)?
         };
-        if let Err(e) = export(
-            &host,
-            out,
-            name,
-            i as u64 + 1,
-            scene,
-            req(cam, 560, 336),
-            options,
-        ) {
-            fs::write(
-                out.join(format!("{name}-failure.json")),
-                serde_json::to_vec_pretty(&json!({"actual_error":e.to_string()}))?,
-            )?;
+        if let Err(e) = export(&host, out, name, i as u64 + 1, scene, req(cam, 560, 336), options) {
+            fs::write(out.join(format!("{name}-failure.json")), serde_json::to_vec_pretty(&json!({"actual_error":e.to_string()}))?)?;
         }
     }
-    let addition = vehicle::scene(
-        style_groups(v, 0.35, -47.)?
-            .into_iter()
-            .flat_map(|(_, s)| s.meshes)
-            .collect(),
-    );
-    if let Err(e) = export(
-        &host,
-        out,
-        "all-additions",
-        99,
-        addition,
-        req(camera_overview(Vec3::new(-90., 25., 270.)), 640, 410),
-        overview_options()?,
-    ) {
-        fs::write(
-            out.join("all-additions-failure.json"),
-            serde_json::to_vec_pretty(&json!({"actual_error":e.to_string()}))?,
-        )?;
+    let addition = vehicle::scene(style_groups(v, 0.35, -47.)?.into_iter().flat_map(|(_, s)| s.meshes).collect());
+    if let Err(e) = export(&host, out, "all-additions", 99, addition, req(camera_overview(Vec3::new(-90., 25., 270.)), 640, 410), overview_options()?)
+    {
+        fs::write(out.join("all-additions-failure.json"), serde_json::to_vec_pretty(&json!({"actual_error":e.to_string()}))?)?;
     }
     Ok(())
 }
@@ -361,12 +252,7 @@ fn mesh_data(p: &ProductMesh) -> MeshData {
     };
     MeshData {
         name: p.name.clone(),
-        positions: p
-            .mesh
-            .positions
-            .iter()
-            .flat_map(|p| [p.x, p.y, p.z])
-            .collect(),
+        positions: p.mesh.positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect(),
         triangles: p.mesh.triangles.iter().flatten().copied().collect(),
         corner_normals: normals.into(),
         color: Some(p.color.map(|x| f32::from(x) / 255.)),
@@ -380,21 +266,13 @@ fn stable_rows(v: &Value) -> R<BTreeMap<String, Value>> {
         .map(|v| {
             let mut row = v.clone();
             let k = serde_json::to_string(&row["stable_target"])?;
-            row.as_object_mut()
-                .ok_or("malformed scene row")?
-                .remove("ordinal");
+            row.as_object_mut().ok_or("malformed scene row")?.remove("ordinal");
             Ok((k, row))
         })
         .collect()
 }
 fn body_count(v: &Value) -> R<u64> {
-    v["bodies"]
-        .as_array()
-        .ok_or("missing body array")?
-        .iter()
-        .try_fold(0u64, |sum, b| {
-            Ok(sum + b["triangles"].as_u64().ok_or("missing mesh count")?)
-        })
+    v["bodies"].as_array().ok_or("missing body array")?.iter().try_fold(0u64, |sum, b| Ok(sum + b["triangles"].as_u64().ok_or("missing mesh count")?))
 }
 fn without_new_looks(base: &Value, next: &Value, p: &BTreeSet<String>) -> R<bool> {
     let mut after = next.clone();
@@ -407,11 +285,7 @@ fn without_new_looks(base: &Value, next: &Value, p: &BTreeSet<String>) -> R<bool
 }
 type BoundsPair = ([f64; 3], [f64; 3]);
 fn bound_point([x, y, z]: [f64; 3]) -> R<Vec3> {
-    if [x, y, z].into_iter().all(f64::is_finite) {
-        Ok(Vec3::new(x, y, z))
-    } else {
-        Err("nonfinite perimeter clearance point".into())
-    }
+    if [x, y, z].into_iter().all(f64::is_finite) { Ok(Vec3::new(x, y, z)) } else { Err("nonfinite perimeter clearance point".into()) }
 }
 fn bounds_from_points(positions: impl IntoIterator<Item = Vec3>) -> BoundsPair {
     let mut lo = [f64::INFINITY; 3];
@@ -425,26 +299,17 @@ fn bounds_from_points(positions: impl IntoIterator<Item = Vec3>) -> BoundsPair {
     (lo, hi)
 }
 fn axis_gap(a: BoundsPair, b: BoundsPair) -> f64 {
-    (0..3)
-        .map(|i| (b.0[i] - a.1[i]).max(a.0[i] - b.1[i]))
-        .fold(f64::NEG_INFINITY, f64::max)
+    (0..3).map(|i| (b.0[i] - a.1[i]).max(a.0[i] - b.1[i])).fold(f64::NEG_INFINITY, f64::max)
 }
 
 /// Conservative CAD-specific audit: original body AABBs and each station,
 /// individual vehicle triangles and the union of adjacent pose envelopes.
 /// The benchmark does not claim a continuous dynamics collision solver.
-fn check_perimeter(
-    v: &Value,
-    input: &Value,
-    additions: &[(String, ProductScene)],
-    floor: f64,
-) -> R<Value> {
+fn check_perimeter(v: &Value, input: &Value, additions: &[(String, ProductScene)], floor: f64) -> R<Value> {
     if !ground_route(v) {
         return Ok(Value::Null);
     }
-    let rows = input["bodies"]
-        .as_array()
-        .ok_or("missing obstacle bodies")?;
+    let rows = input["bodies"].as_array().ok_or("missing obstacle bodies")?;
     let mut obstacles: Vec<BoundsPair> = rows
         .iter()
         .map(|body| {
@@ -463,24 +328,16 @@ fn check_perimeter(
         }
     }
     let measured_gap = |bounds| {
-        obstacles
-            .iter()
-            .copied()
-            .enumerate()
-            .fold((f64::INFINITY, 0), |best, (index, b)| {
-                let d = axis_gap(bounds, b);
-                if d < best.0 { (d, index) } else { best }
-            })
+        obstacles.iter().copied().enumerate().fold((f64::INFINITY, 0), |best, (index, b)| {
+            let d = axis_gap(bounds, b);
+            if d < best.0 { (d, index) } else { best }
+        })
     };
-    let race = additions
-        .iter()
-        .find(|(name, _)| name == "vehicle")
-        .ok_or("missing vehicle stage")?;
+    let race = additions.iter().find(|(name, _)| name == "vehicle").ok_or("missing vehicle stage")?;
     let mut static_clearance = f64::INFINITY;
     for m in &race.1.meshes {
         for t in &m.mesh.triangles {
-            static_clearance = static_clearance
-                .min(measured_gap(bounds_from_points(t.map(|i| m.mesh.positions[i as usize]))).0);
+            static_clearance = static_clearance.min(measured_gap(bounds_from_points(t.map(|i| m.mesh.positions[i as usize]))).0);
         }
     }
     let mut wheel_clearance = f64::INFINITY;
@@ -493,9 +350,7 @@ fn check_perimeter(
         let z = bound_point(serde_json::from_value(f["up"].clone())?)?;
         let y = z.cross(x);
         Ok(std::array::from_fn(|i| {
-            at + x * if i & 1 != 0 { 46. } else { -46. }
-                + y * if i & 2 != 0 { 30. } else { -30. }
-                + z * if i & 4 != 0 { 27. } else { -22. }
+            at + x * if i & 1 != 0 { 46. } else { -46. } + y * if i & 2 != 0 { 30. } else { -30. } + z * if i & 4 != 0 { 27. } else { -22. }
         }))
     };
     for (frame, (a, b)) in frames.iter().zip(frames.iter().cycle().skip(1)).enumerate() {
@@ -512,13 +367,14 @@ fn check_perimeter(
         }
     }
     if static_clearance < 3. || wheel_clearance < 3. {
-        return Err(format!("ground circuit clearance requires 3 mm: static {static_clearance:.3} mm; sampled car {wheel_clearance:.3} mm at {limiting:?}").into());
+        return Err(format!(
+            "ground circuit clearance requires 3 mm: static {static_clearance:.3} mm; sampled car {wheel_clearance:.3} mm at {limiting:?}"
+        )
+        .into());
     }
-    Ok(
-        json!({"layout":"perimeter","static_aabb_gap_mm":static_clearance,"sampled_car_aabb_gap_mm":wheel_clearance,
+    Ok(json!({"layout":"perimeter","static_aabb_gap_mm":static_clearance,"sampled_car_aabb_gap_mm":wheel_clearance,
         "source_bodies":rows.len(),"station_and_source_bounds":obstacles.len(),
-        "car_intervals":frames.len(),"normal_road_above_floor_mm":21.}),
-    )
+        "car_intervals":frames.len(),"normal_road_above_floor_mm":21.}))
 }
 
 fn add_extension(input: &Path, v: &Value, out: &Path) -> R<()> {
@@ -536,8 +392,7 @@ fn add_extension(input: &Path, v: &Value, out: &Path) -> R<()> {
     let old_looks = serde_json::to_value(&original.doc.appearances)?;
     let old_render = serde_json::to_value(&original.doc.render)?;
     let mut new_doc = (*original.doc).clone();
-    let [_, _, base_floor]: [f64; 3] =
-        serde_json::from_value(source_scene["bounds"]["min"].clone())?;
+    let [_, _, base_floor]: [f64; 3] = serde_json::from_value(source_scene["bounds"]["min"].clone())?;
     if !base_floor.is_finite() {
         return Err("benchmark source has no finite bottom bound".into());
     }
@@ -554,23 +409,14 @@ fn add_extension(input: &Path, v: &Value, out: &Path) -> R<()> {
             assert!(extra_names.insert(b.name.clone()));
             let mut look = Look::custom(b.color, b.opacity);
             if let Some(s) = b.surface {
-                look.pbr = Some(
-                    PbrParameters::new(s.metallic(), s.roughness(), s.dielectric_ior())
-                        .map_err(|e| format!("{e:?}"))?,
-                );
+                look.pbr = Some(PbrParameters::new(s.metallic(), s.roughness(), s.dielectric_ior()).map_err(|e| format!("{e:?}"))?);
                 if let Some(c) = s.clear_coat() {
-                    coatings.insert(
-                        b.name.clone(),
-                        json!({"weight":c.weight(),"roughness":c.roughness(),"ior":c.ior()}),
-                    );
+                    coatings.insert(b.name.clone(), json!({"weight":c.weight(),"roughness":c.roughness(),"ior":c.ior()}));
                 }
             }
             if let Some(t) = b.transmission {
                 let [r, g, q] = [t.extinction().x, t.extinction().y, t.extinction().z];
-                let ior = b
-                    .surface
-                    .ok_or("optical material missing real IOR")?
-                    .dielectric_ior();
+                let ior = b.surface.ok_or("optical material missing real IOR")?.dielectric_ior();
                 let mut value = json!({"ior":ior,"absorption_per_mm":[r,g,q],"boundary":"closed_mesh","thickness_mm":0.,
                          "shadow_transmission":t.shadow_transmission()});
                 if let Some(model) = t.model() {
@@ -578,28 +424,15 @@ fn add_extension(input: &Path, v: &Value, out: &Path) -> R<()> {
                 }
                 optical_new.insert(b.name.clone(), value);
             }
-            assert!(
-                new_doc
-                    .appearances
-                    .bodies
-                    .insert(b.name.clone(), look)
-                    .is_none()
-            );
+            assert!(new_doc.appearances.bodies.insert(b.name.clone(), look).is_none());
         }
         new_doc.add_feature(
-            FeatureKind::MeshImport {
-                file: "Opus V procedural additions".into(),
-                meshes: scene.meshes.iter().map(mesh_data).collect(),
-            },
+            FeatureKind::MeshImport { file: "Opus V procedural additions".into(), meshes: scene.meshes.iter().map(mesh_data).collect() },
             Some(&format!("Opus V | {group}")),
         )?;
     }
     assert_eq!(&new_doc.features[..old_features.len()], &old_features);
-    assert!(without_new_looks(
-        &old_looks,
-        &serde_json::to_value(&new_doc.appearances)?,
-        &extra_names
-    )?);
+    assert!(without_new_looks(&old_looks, &serde_json::to_value(&new_doc.appearances)?, &extra_names)?);
     assert_eq!(old_render, serde_json::to_value(&new_doc.render)?);
     let mut derivative = Session::new(new_doc);
     let derived_scene = derivative.execute("render.scene", &json!({}))?;
@@ -617,24 +450,15 @@ fn add_extension(input: &Path, v: &Value, out: &Path) -> R<()> {
     setup["height"] = 2160.into();
     setup["job"]["options"]["samples"] = 24.into();
     setup["job"]["options"]["linear_exr"] = true.into();
-    for b in derived_scene["bodies"]
-        .as_array()
-        .ok_or("missing derivative inventory")?
-    {
+    for b in derived_scene["bodies"].as_array().ok_or("missing derivative inventory")? {
         let name = b["name"].as_str().ok_or("missing derivative body name")?;
         if let Some(optics) = optical_new.remove(name) {
             assert_ne!(b["stable_target"], Value::Null);
-            setup["optics"]
-                .as_array_mut()
-                .ok_or("missing inherited optics")?
-                .push(json!({
+            setup["optics"].as_array_mut().ok_or("missing inherited optics")?.push(json!({
                 "target":b["stable_target"],"optics":optics}));
         }
         if let Some(coat) = coatings.remove(name) {
-            setup["coats"]
-                .as_array_mut()
-                .ok_or("missing inherited coatings")?
-                .push(json!({
+            setup["coats"].as_array_mut().ok_or("missing inherited coatings")?.push(json!({
                 "target":b["stable_target"],"coat":coat}));
         }
     }
@@ -644,21 +468,10 @@ fn add_extension(input: &Path, v: &Value, out: &Path) -> R<()> {
     let mut reopen = Session::new(solidcraft_io::read_design(&bytes)?);
     let saved = reopen.execute("render.scene", &json!({}))?;
     assert_eq!(stable_rows(&saved)?, new_rows);
-    assert_eq!(
-        reopen.execute("render.settings.get", &json!({"name":"OPUS Master"}))?,
-        source_setup
-    );
+    assert_eq!(reopen.execute("render.settings.get", &json!({"name":"OPUS Master"}))?, source_setup);
     let artifact = out.join("Opus V.sc");
-    fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&artifact)?
-        .write_all(&bytes)?;
-    assert_eq!(
-        fs::read(input)?,
-        original_bytes,
-        "the original was not to be edited"
-    );
+    fs::OpenOptions::new().create_new(true).write(true).open(&artifact)?.write_all(&bytes)?;
+    assert_eq!(fs::read(input)?, original_bytes, "the original was not to be edited");
     let host = wavefront::tiled_final_host()?;
     reopen.register_render_job_host(host)?;
     let input = json!({"setup":"Opus V","experimental_executor":"wavefront_v2"});
@@ -667,20 +480,11 @@ fn add_extension(input: &Path, v: &Value, out: &Path) -> R<()> {
             json!({"admitted":false,"actual_first_refusal":err.to_string(),"whole_render_started":false})
         }
         Ok(_) => {
-            let j: JobId =
-                serde_json::from_value(reopen.execute("render.start", &input)?["job"].clone())?;
-            let status = reopen
-                .render_job_handle(j)?
-                .wait_timeout(Duration::from_secs(120))?;
+            let j: JobId = serde_json::from_value(reopen.execute("render.start", &input)?["job"].clone())?;
+            let status = reopen.render_job_handle(j)?.wait_timeout(Duration::from_secs(120))?;
             if status.progress.phase == Phase::Completed {
-                reopen.execute(
-                    "render.export",
-                    &json!({"job":j,"format":"png","path":out.join("Opus V.png")}),
-                )?;
-                reopen.execute(
-                    "render.export",
-                    &json!({"job":j,"format":"exr","path":out.join("Opus V.exr")}),
-                )?;
+                reopen.execute("render.export", &json!({"job":j,"format":"png","path":out.join("Opus V.png")}))?;
+                reopen.execute("render.export", &json!({"job":j,"format":"exr","path":out.join("Opus V.exr")}))?;
             }
             json!({"admitted":true,"whole_render_started":true,"status":format!("{:?}",status.progress.phase)})
         }
