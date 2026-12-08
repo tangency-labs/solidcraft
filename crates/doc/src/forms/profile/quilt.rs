@@ -1,10 +1,8 @@
 //! Derived guide routing on the native quilt, preserving original rim provenance.
 use super::*;
 use kernel::history::{BodyHistory, EdgeOrigin, History};
-use solidcraft_geom::{
-    brep::eval::CurveEval,
-    tess::{from_kernel, from_kernel3, to_kernel, uv},
-};
+use solidcraft_geom::tess::{from_kernel, from_kernel3, to_kernel, uv};
+use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
 use solidcraft_kernel::api::record::brep;
 use solidcraft_kernel::curves::pcurve_eval;
 
@@ -162,20 +160,18 @@ pub(in crate::forms) fn rim_sources(
         };
         Ok(*edge)
     };
-    patch
-        .record()
-        .edges
-        .iter()
-        .enumerate()
-        .map(|(id, edge)| {
-            if edge.uses.len() != 1 {
+    let topology = patch.topology();
+    (0..topology.edge_count())
+        .map(|id| {
+            if topology.edge_uses(id).map_or(0, |uses| uses.len()) != 1 {
                 return Ok(None);
             }
             let open_id = origin(patch_history, id)?;
             let source_id = origin(open_history, open_id)?;
-            let middle = open.record().edges.get(open_id).ok_or_else(|| unsupported("missing open rim edge"))?;
-            let original = source.record().edges.get(source_id).ok_or_else(|| unsupported("missing original rim edge"))?;
-            if !retained_parameters(original, middle) || !retained_parameters(middle, edge) {
+            let edge = patch.edge_exact(id).ok_or_else(|| unsupported("missing native rim edge"))?;
+            let middle = open.edge_exact(open_id).ok_or_else(|| unsupported("missing open rim edge"))?;
+            let original = source.edge_exact(source_id).ok_or_else(|| unsupported("missing original rim edge"))?;
+            if !retained_parameters(&original, &middle) || !retained_parameters(&middle, &edge) {
                 return Err(unsupported("native rim history changed its original intrinsic parameterization"));
             }
             Ok(Some(source_id))
@@ -190,7 +186,7 @@ pub(in crate::forms) fn rim_sources(
 /// A division and multiplication convert each coefficient; the fixed relative
 /// eight-epsilon bound covers small native record conversions, independently
 /// of fitting tolerance. It never chooses the edge's identity.
-pub(in crate::forms) fn retained_parameters(original: &brep::Edge, edge: &brep::Edge) -> bool {
+pub(in crate::forms) fn retained_parameters(original: &kernel::api::EdgeExact, edge: &kernel::api::EdgeExact) -> bool {
     if !original.interval.iter().chain(&edge.interval).all(|value| value.is_finite())
         || original.interval[0] >= original.interval[1]
         || edge.interval[0] >= edge.interval[1]
@@ -250,11 +246,16 @@ impl Atlas<'_> {
         if a.face == b.face {
             return push(pieces, group, a.face, vec![self.station(a)?, self.station(b)?]);
         }
-        let record = self.patch.record();
-        let adjacent = record
-            .edges
-            .iter()
-            .filter(|edge| edge.uses.iter().any(|use_| use_.face as usize == a.face) && edge.uses.iter().any(|use_| use_.face as usize == b.face))
+        let topology = self.patch.topology();
+        let adjacent = (0..topology.edge_count())
+            .filter(|&edge| {
+                let mut on = [false; 2];
+                for use_ in topology.edge_uses(edge).into_iter().flatten() {
+                    on[0] |= use_.face as usize == a.face;
+                    on[1] |= use_.face as usize == b.face;
+                }
+                on == [true; 2]
+            })
             .count();
         if adjacent == 1 {
             if let Ok((edge, parameter)) = self.transition(a, b) {
@@ -385,27 +386,28 @@ impl Atlas<'_> {
         let Some(&fraction) = rim.coordinates.get(&control) else { return Ok(None) };
         let coordinate = rim.support.coordinate(fraction)?;
         let (source_id, parameter) = rim.support.original_parameter(&coordinate)?;
-        let original = source.record().edges.get(source_id).ok_or_else(|| unsupported("missing fixed control source curve"))?;
-        let record = self.patch.record();
+        let original = source.edge_exact(source_id).ok_or_else(|| unsupported("missing fixed control source curve"))?;
+        let closed = source.topology().edge_vertices(source_id).is_some_and(|[a, b]| a == b);
+        let topology = self.patch.topology();
+        let mut intervals = std::collections::BTreeMap::new();
         let mut candidates = Vec::new();
-        for (id, edge) in record
-            .edges
-            .iter()
-            .enumerate()
-            .filter(|(id, edge)| edge.uses.len() == 1 && self.source_edges.get(*id).copied().flatten() == Some(source_id))
-        {
-            if let Some(parameter) = rim_parameter(original, parameter, edge.interval) {
+        for id in (0..topology.edge_count()).filter(|&id| {
+            topology.edge_uses(id).is_some_and(|uses| uses.len() == 1) && self.source_edges.get(id).copied().flatten() == Some(source_id)
+        }) {
+            let interval = self.patch.edge_exact(id).ok_or_else(|| unsupported("missing fixed control rim edge"))?.interval;
+            intervals.insert(id, interval);
+            if let Some(parameter) = rim_parameter(&original, closed, parameter, interval) {
                 candidates.push((id, parameter));
             }
         }
         let &(first, parameter) = candidates.first().ok_or_else(|| unsupported("fixed control has no original native rim interval"))?;
         if candidates.len() > 1 {
             let vertex = |id: usize, t| -> Option<u32> {
-                let edge = record.edges.get(id)?;
-                if t == edge.interval[0] {
-                    Some(edge.vertices[0])
-                } else if t == edge.interval[1] {
-                    Some(edge.vertices[1])
+                let (interval, vertices) = (intervals.get(&id)?, topology.edge_vertices(id)?);
+                if t == interval[0] {
+                    Some(vertices[0])
+                } else if t == interval[1] {
+                    Some(vertices[1])
                 } else {
                     None
                 }
@@ -457,16 +459,17 @@ impl Atlas<'_> {
         pieces: &mut Vec<kernel::DisplayGuide>,
         group: &mut Vec<usize>,
     ) -> Result<()> {
-        let record = self.patch.record();
+        let topology = self.patch.topology();
         let mut native = Vec::new();
         let mut stations: Vec<(f64, Option<(usize, f64)>)> = rim.stations(logical)?.into_iter().map(|t| (t, None)).collect();
-        for (id, edge) in record.edges.iter().enumerate().filter(|(_, edge)| edge.uses.len() == 1) {
+        for id in (0..topology.edge_count()).filter(|&id| topology.edge_uses(id).is_some_and(|uses| uses.len() == 1)) {
             let source_id = self.source_edges.get(id).copied().flatten().ok_or_else(|| unsupported("missing outer edge's original source"))?;
+            let interval = self.patch.edge_exact(id).ok_or_else(|| unsupported("missing native rim edge"))?.interval;
             rim.support
-                .original_coordinate(source_id, edge.interval[0])
+                .original_coordinate(source_id, interval[0])
                 .map_err(|_| unsupported("outer quilt edge does not belong to its original support rim"))?;
-            native.push((id, source_id));
-            for &parameter in &edge.interval {
+            native.push((id, source_id, interval));
+            for &parameter in &interval {
                 let coordinate = rim.support.original_coordinate(source_id, parameter)?;
                 let fraction = rim.support.fraction(&coordinate)?;
                 let distance = if span > 0.0 { (fraction - start).rem_euclid(1.0) } else { -(start - fraction).rem_euclid(1.0) };
@@ -501,33 +504,38 @@ impl Atlas<'_> {
             let coordinate = rim.support.coordinate(fraction)?;
             rim.support.original_parameter(&coordinate)
         };
+        // Each source rim edge's exact curve and ends, read once for every station on it.
+        let mut source_edges = std::collections::BTreeMap::new();
+        for &(_, source_id, _) in &native {
+            if let std::collections::btree_map::Entry::Vacant(slot) = source_edges.entry(source_id) {
+                slot.insert(source.edge_exact(source_id).zip(source.topology().edge_vertices(source_id)));
+            }
+        }
         for pair in stations.windows(2) {
             let &(low, low_exact) = pair.first().ok_or_else(|| unsupported("missing rim station"))?;
             let &(high, high_exact) = pair.get(1).ok_or_else(|| unsupported("missing next rim station"))?;
             let (source_id, parameter) = coordinate_at(0.5 * low + 0.5 * high)?;
             let candidates: Vec<_> = native
                 .iter()
-                .filter(|&&(id, original)| {
-                    original == source_id && record.edges.get(id).is_some_and(|edge| parameter > edge.interval[0] && parameter < edge.interval[1])
-                })
+                .filter(|&&(_, original, interval)| original == source_id && parameter > interval[0] && parameter < interval[1])
                 .collect();
             let [candidate] = candidates.as_slice() else { return Err(unsupported("rim segment does not have one intrinsic native interval")) };
-            let (id, _) = **candidate;
-            let edge = record.edges.get(id).ok_or_else(|| unsupported("missing native rim edge"))?;
+            let (id, _, interval) = **candidate;
             let parameter_on_edge = |t, exact: Option<(usize, f64)>| -> Result<f64> {
                 let (original, parameter) = exact.map_or_else(|| coordinate_at(t), Ok)?;
                 let value = original_parameter_on(source, original, parameter, source_id)?;
-                let source_edge = source.record().edges.get(source_id).ok_or_else(|| unsupported("missing exact source rim edge"))?;
-                rim_parameter(source_edge, value, edge.interval).ok_or_else(|| unsupported(&format!(
+                let (source_edge, source_vertices) =
+                    source_edges.get(&source_id).and_then(Option::as_ref).ok_or_else(|| unsupported("missing exact source rim edge"))?;
+                rim_parameter(source_edge, source_vertices[0] == source_vertices[1], value, interval).ok_or_else(|| unsupported(&format!(
                     "rim station escaped its known native interval: logical={logical:?}, arc=[{start:.17e},{span:.17e}], segment=[{low:.17e},{high:.17e}], t={t:.17e}, exact={exact:?}, original={original}, parameter={parameter:.17e}, source={source_id}, native={id}, value={value:.17e}, interval={:?}, source_interval={:?}, source_vertices={:?}",
-                    edge.interval,source_edge.interval,source_edge.vertices
+                    interval,source_edge.interval,source_vertices
                 )))
             };
             let (a, b) = (parameter_on_edge(low, low_exact)?, parameter_on_edge(high, high_exact)?);
             if a == b {
                 continue;
             }
-            let use_ = edge.uses.first().ok_or_else(|| unsupported("missing outer edge face"))?;
+            let use_ = topology.edge_uses(id).and_then(|mut uses| uses.next()).ok_or_else(|| unsupported("missing outer edge face"))?;
             let edge_id = u32::try_from(id).map_err(|_| unsupported("edge index overflow"))?;
             push(
                 pieces,
@@ -617,7 +625,8 @@ impl Atlas<'_> {
             if parameter < edge.interval[0] || parameter > edge.interval[1] {
                 continue;
             }
-            let on = CurveEval::new(edge.parameters())
+            let on = solidcraft_kernel::record_eval()
+                .curve(edge.parameters())
                 .map_err(|error| unsupported(&error.to_string()))?
                 .point(parameter)
                 .ok_or_else(|| unsupported("edge does not evaluate"))?;
@@ -680,7 +689,8 @@ impl Atlas<'_> {
         let (left, right, _) = self.transition_feet(a, b)?;
         let (lp, rp) = (edge_parameter(&left_use.pcurve, left.uv)?, edge_parameter(&right_use.pcurve, right.uv)?);
         let parameter = (0.5 * lp + 0.5 * rp).clamp(edge.interval[0], edge.interval[1]);
-        let point = CurveEval::new(edge.parameters())
+        let point = solidcraft_kernel::record_eval()
+            .curve(edge.parameters())
             .map_err(|error| unsupported(&error.to_string()))?
             .point(parameter)
             .ok_or_else(|| unsupported("transition curve failed"))?;
@@ -731,14 +741,16 @@ fn original_parameter_on(source: &kernel::Body, from: usize, parameter: f64, to:
 /// The two exact endpoints of one intrinsically closed source edge name the
 /// same original vertex. A split native interval can require the other endpoint
 /// description. No interior parameter, open edge, or nearby value is rewritten.
-pub(in crate::forms) fn rim_parameter(source: &brep::Edge, value: f64, interval: [f64; 2]) -> Option<f64> {
+/// `value` on `source`'s curve as a parameter in `interval`; a `closed` source (its two ends one
+/// vertex) may give its other end.
+pub(in crate::forms) fn rim_parameter(source: &kernel::api::EdgeExact, closed: bool, value: f64, interval: [f64; 2]) -> Option<f64> {
     if !value.is_finite() || !interval.iter().all(|value| value.is_finite()) || interval[0] >= interval[1] {
         return None;
     }
     if value >= interval[0] && value <= interval[1] {
         return Some(value);
     }
-    if source.vertices[0] != source.vertices[1] {
+    if !closed {
         return None;
     }
     let alternative = if value == source.interval[0] {

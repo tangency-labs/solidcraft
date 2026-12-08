@@ -278,10 +278,21 @@ passes the kernel's status. That mapping is open.
 ### 4.3 Room for an inward wall
 
 Before an inward shell or faces moved inward, ops asks `shell_wall_room` (`offset/wall_room.rs`)
-for a witness: a point inside the solid farther than the wall plus max(10 tol, 1e-3 wall) from
-every offset face, found from 5 × 5 samples per face and certified by lower bounds on the face
-distances (`face_distance_lower_bound`). No witness (`WallRoom::NotShown`) is `Error::NoRoom` in
-ops, so a body with room that no sample finds is refused.
+for a witness: a point inside the solid certified farther than the wall plus 5 tol from every
+offset face, so a cavity at least 10 tol (1e-4 mm) across, whatever the part's size or the wall
+(solidcraft#27213; the margin was max(10 tol, 1e-3 wall), which refused a 0.02 mm cavity under a
+12.49 mm wall). The search starts from 5 × 5 samples per face: a direct step of the wall plus
+10 tol inward, then a climb away from the nearest offset face that halves a step that would not
+go deeper, so it closes in on the middle of a slab or the centre of a ball. A witness is
+certified by lower bounds on the face distances: the exact distance from the whole plane or
+sphere for a face on one (`plane_distance_lower_bound`, `sphere_distance_lower_bound`), else
+the NURBS patches' (`face_distance_lower_bound`), which closes in on a cylinder, cone or torus
+only to about a thousandth of its size. No witness (`WallRoom::NotShown`, with the depth asked,
+the deepest point the search reached and whether a point that deep went unproved) is
+`Error::WallLeavesNoRoom` for a shell and the bare `Error::NoRoom` for faces moved in and a
+closed sheet thickened inward; a body with room that no sample finds is refused. The search is
+no proof that there is none. Whether a feature is one the wall fills (`thin_features`, taken off
+before the shell) keeps the old margin, `feature_wall_room`.
 
 ## 5. The construction
 
@@ -440,7 +451,8 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   offset cuts it. At a vertex where those cuts are tangential it ends at the vertex's image
   V + d n(V) instead, where the curve passes nearest it: at a lamina edge's vertex, between two
   faces on one plane, and at a smooth vertex, where every edge is a tangent sector (a round's
-  rail meeting the tangent edge between its support and the next round) and every face moves by
+  rail meeting the tangent edge between its support and the next round) or a sheet's free edge
+  (a cut of a lofted sheet that ends on the sheet's border) and every face moves by
   the one distance (not in a local operation, nor at a face the shell keeps). There every face's
   offset passes through the one image, and a tangential crossing is found only to about the
   square root of its residual along the curve. A cut within 5° of tangent counts only where
@@ -510,10 +522,16 @@ distance there is half that radius, unused by the faces, which take their given 
 (`face::build_local`, `offset_executive/face.rs`); the fold and collapse checks are skipped for it
 (`offset_face_prefix`, `p2.rs`).
 
-Every face is rebuilt and every edge is made again by the mitre, including an edge between two
-faces that did not move, which is the intersection of the same two surfaces again. No path in
-`local_operation.rs` or the executive keeps such an edge as it was; keeping the edges between
-unmoved faces, so the operation changes nothing it does not move, is open.
+Every face is rebuilt, and every edge of a moved face is made again by the mitre. An edge whose
+faces, and every face at its vertices, keep their surfaces is kept as it was: its offset edges keep
+their face's own curves and are not mated again (`keep_unmoved_edges`, `offset_executive/p1.rs`).
+A face whose edges and vertices are all kept and that is not inverted (`is_kept_offset_face`) lies
+on its own surface within its own trims: it is not extended (`extend_result_faces_prefix`, `p2.rs`)
+and not searched for loop gaps or crossing loops (`close_gaps_of_faces` in `step_gaps.rs`,
+`resolve_crossing_loops` in `crossing_loops.rs`), and `restore_kept_edges` puts its edges and trims
+back before the merge. The per-face work of those steps therefore does not grow with the unmoved
+rest of the body, such as the walls of earlier threads in a plate. Copying the faces, the merge and
+the checks before and after the operation still visit every face.
 
 **Tangent edges.** An edge whose faces were tangent in the input is extended and trimmed along its
 old line, unless the reach proves that the new surfaces, a plane and a quadric, cross in every
@@ -569,17 +587,45 @@ drop fails or there is no normal at the nearest point, as at a cone's apex).
 
 **Moving faces** (`offset/offset_faces.rs`, `OffsetFacesExecutive`): the tangent blends on the
 named faces are taken off, the faces moved by a local operation onto their offset surfaces, and the
-blends put back (`take_off`, `move_faces`, `reblend`); refusals are `OffsetFacesRefusal`. "Moved no
-face" is decided face by face against the new surfaces. A new surface is bounded to the extent
-of the face it was offset from, and a face the move grew reaches past it. An analytic one is
+blends put back (`take_off`, `move_faces`, `reblend`); refusals are `OffsetFacesRefusal`. A named
+face that is itself a clean round (a fillet of circular section and constant radius between two
+faces that meet at an angle, as `IdentifyFillet` finds it, that can be taken off and put back) is not
+moved: it is taken off and put back at a new radius, `r − d` where its outward normals point away
+from its section's centre (a round on a convex edge) and `r + d` where they point at it (a fillet in
+a concave one), so it stays tangent to the two faces and its axis moves (`picked_rounds`). The face
+moves the way it is dragged: moving it out never takes material off. Moved onto its offset surface
+instead it would keep its axis and reach neither face moved in, and pass through both moved out. The
+rounds that meet it at its ends come off and go back with it at their own sizes, as a mitred group
+does (`with_rounds_at_their_ends`). Every other named face moves as a face, a blend that is no clean
+round too (of constant chord, a variable radius, a section of higher continuity or no circle, rails
+in pieces, too small to put back, or one `IdentifyFillet` cannot read). So does a clean round named
+with both faces it rolls on, as an outside shell names every wall: the offsets of the two faces and of
+the round are tangent again, the round's on its own axis at the radius `r ± d`.
+
+![Left: a section across a convex edge with the sharp corner C. A round of radius r about its axis is tangent to the top and the side; the round of radius r − d, for a move d out of the body, about an axis nearer C along the bisector is tangent to both too; the offset by d about the old axis, dashed, crosses the top and the side. The middles M and M' of the two rounds lie on the bisector, M' nearer C, moved out of the body. Right: one end of the round seen from above. The edge where the picked round meets the round beside it, a mitre before, is redrawn after the radius changes, the top's edge moves out towards the side, and between the heights where the two rounds leave their sides the side under the picked round meets the round beside it.](offset-and-shell/round-radius.svg)
+
+*Figure 5. Look at the axis: the round of radius r − d is tangent to the top and the side only
+because its axis moves along the bisector; and at the end, the edge both rounds share changes,
+which is why the round beside it comes off and goes back too.*
+
+On a right-angled edge the round of radius `ρ` has its axis `ρ√2` from the sharp corner along the
+bisector and its middle `(√2 − 1) ρ` from it, so the new radius moves the axis by `d√2` and the
+middle by `(√2 − 1) d`. For `d > 0` the middle of a convex round (`ρ = r − d`) moves towards the
+corner and that of a concave one (`ρ = r + d`) away from it: out of the material both times, with
+the direction of the move, as the offset surface would move it, by `(√2 − 1) d` where the offset
+surface moves it by `d`. Where the two faces meet at the angle `α` on the round's side, the middle
+moves `(1 / sin(α/2) − 1) d`.
+
+"Moved no face" is decided face by face against the new surfaces. A new surface is bounded to the
+extent of the face it was offset from, and a face the move grew reaches past it. An analytic one is
 measured by its implicit equation at nine points of the face, and any other kind but an implicit
 offset by dropping those nine points onto it: sampled tests. An implicit offset is decided by a
-proof (`lies_on_offset`): the face's surface must be the net of an offset sheet of the same
-distance (the definition it keeps), and over the box its domain shares with the offset's base
-the net must be within the tolerance of `S + d n` at every parameter, by the certificate the
-sheet's stored bound is proved with (§3.1). The net stands on the base's exact extension, which
-keeps the base's parameters, so its part over the base's own domain is a net of the new surface
-itself; past that domain the new surface does not exist and nothing is compared.
+proof (`lies_on_offset`): the face's surface must be the net of an offset sheet of the same distance
+(the definition it keeps), and over the box its domain shares with the offset's base the net must be
+within the tolerance of `S + d n` at every parameter, by the certificate the sheet's stored bound is
+proved with (§3.1). The net stands on the base's exact extension, which keeps the base's parameters,
+so its part over the base's own domain is a net of the new surface itself; past that domain the new
+surface does not exist and nothing is compared.
 Where every moved face is a plane and a plane face beside one of them, bounded by lines, has each
 vertex on the moved plane or on one parallel plane short of the move, its edges on the moved plane
 edges of moved faces and its other edges not (a chamfer between a pocket's floor and its wall, the
@@ -751,7 +797,8 @@ A reviewer checks each of these on a change to offsets or shells.
 6. **The input's tolerance.** The offset body, the shell's net replacements and the shell's
    boolean run at the input body's tolerance; tolerances only grow.
 7. **Bounded work.** Certificates and searches run fixed budgets (14 rounds, 2048 spans, 20,000
-   patches, 2048 room samples, 48 climbing steps) over explicit stacks, and poll the cancel token.
+   patches, 2048 room samples, 48 climbing steps and 64 halvings of a climb's stride) over
+   explicit stacks, and poll the cancel token.
 8. **Tests gate on values a wrong result changes:** exact volumes (the tube formula
    20 (t L ∓ t² π/4) for the parabolic sheet, closed forms for the cup, the sphere and the torus),
    the named radius, distances to the exact offset, face and edge counts. Never timings.
@@ -772,7 +819,7 @@ local operation.
 | the collapse and fold refusals | `tests/offset_shell_extrusion_extend.rs` (`inset_by_the_rounds_radius_is_refused_naming_why`, `inset_past_face_2s_radius_is_refused_naming_its_largest_wall`); `tests/offset_fillet2_rounded_outset.rs`; `tests/hang_51_extrusion_old_offset.rs` |
 | rounds offset by their definition | `tests/wr669_exact_round_classes.rs` (`a_box_round_offsets_to_the_round_of_r_plus_d_on_the_offset_faces`, `the_offset_of_a_circle_round_is_its_round_of_r_plus_minus_d`); `tests/wr669_exact_conic_rounds.rs` (`the_offset_of_a_conic_round_is_the_round_of_the_moved_radius`, `the_offset_of_a_conic_pair_round_is_the_round_of_the_moved_radius`); `tests/wr698_gn_round_is_its_definition.rs` (`the_offset_of_a_round_is_the_offset_of_its_definition`) |
 | the reach | `offset/offset_executive/reach.rs` tests (`signed_reach_is_the_foot_of_the_offsets_meeting`, `an_unmoved_face_is_met_where_it_stands`) |
-| the room test | `offset/wall_room.rs` tests (`an_open_block_has_room_up_to_its_half_width`, `a_witness_that_does_not_certify_is_passed_over`) |
+| the room test | `offset/wall_room.rs` tests (`an_open_block_has_room_up_to_its_half_width`, `a_witness_that_does_not_certify_is_passed_over`, `a_cavity_is_kept_from_the_resolution_on`, `a_block_has_room_down_to_its_tolerance_whatever_its_size`, `a_ball_has_room_down_to_its_tolerance_whatever_its_size`, `a_feature_the_wall_fills_keeps_its_margin_of_a_thousandth_of_the_wall`, `a_sphere_face_is_bounded_by_its_sphere_or_its_patches`); ops `a_block_shelled_closed_keeps_a_cavity_down_to_the_kernels_tolerance`, `a_ball_shelled_closed_keeps_a_cavity_down_to_the_kernels_tolerance` |
 | drafts | `offset/draft.rs` tests (`a_side_turns_about_its_line_on_the_neutral_plane`, `a_draft_goes_through_its_record_and_certifies_again`) |
 | a moved face whose offset is implicit | `crates/solidcore-ops/src/offset/tests.rs` (`a_spline_wall_between_planes_moves_onto_its_parallel`, `a_spline_wall_leaning_over_its_neighbours_moves_onto_its_parallel`) |
 | the ops recipes | `crates/solidcore-ops/src/offset/tests.rs` |
@@ -786,7 +833,8 @@ local operation.
 - The named `largest` and collapse radius enclosed, not sampled (§4.2).
 - `SheetClass` used: an inverted analytic sheet refused by name (§4.2).
 - `Collapses` mapped through ops with its radius (§4.2).
-- Edges between unmoved faces kept by the local operation (§6).
+- A local operation whose face copy, merge and checks visit only the faces it moves and their
+  neighbours (§6).
 
 ## 10. If you're stuck
 

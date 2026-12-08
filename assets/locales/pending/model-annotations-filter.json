@@ -1,0 +1,68 @@
+{
+  "en": {
+    "ui.annotations_hide_datums": "Hide Datums",
+    "ui.annotations_hide_dimensions": "Hide Dimensions",
+    "ui.annotations_hide_frames": "Hide Frames",
+    "ui.annotations_hide_notes": "Hide Notes",
+    "ui.annotations_notes": "Notes",
+    "ui.annotations_show_datums": "Show Datums",
+    "ui.annotations_show_dimensions": "Show Dimensions",
+    "ui.annotations_show_frames": "Show Frames",
+    "ui.annotations_show_notes": "Show Notes"
+  },
+  "ar": {
+    "ui.annotations_hide_datums": "إخفاء المعالم المرجعية",
+    "ui.annotations_hide_dimensions": "إخفاء الأبعاد",
+    "ui.annotations_hide_frames": "إخفاء الإطارات",
+    "ui.annotations_hide_notes": "إخفاء الملاحظات",
+    "ui.annotations_notes": "الملاحظات",
+    "ui.annotations_show_datums": "إظهار المعالم المرجعية",
+    "ui.annotations_show_dimensions": "إظهار الأبعاد",
+    "ui.annotations_show_frames": "إظهار الإطارات",
+    "ui.annotations_show_notes": "إظهار الملاحظات"
+  },
+  "he": {
+    "ui.annotations_hide_datums": "הסתרת ייחוסים",
+    "ui.annotations_hide_dimensions": "הסתרת מידות",
+    "ui.annotations_hide_frames": "הסתרת מסגרות",
+    "ui.annotations_hide_notes": "הסתרת הערות",
+    "ui.annotations_notes": "הערות",
+    "ui.annotations_show_datums": "הצגת ייחוסים",
+    "ui.annotations_show_dimensions": "הצגת מידות",
+    "ui.annotations_show_frames": "הצגת מסגרות",
+    "ui.annotations_show_notes": "הצגת הערות"
+  },
+  "ja": {
+    "ui.annotations_hide_datums": "データムを非表示",
+    "ui.annotations_hide_dimensions": "寸法を非表示",
+    "ui.annotations_hide_frames": "記入枠を非表示",
+    "ui.annotations_hide_notes": "メモを非表示",
+    "ui.annotations_notes": "メモ",
+    "ui.annotations_show_datums": "データムを表示",
+    "ui.annotations_show_dimensions": "寸法を表示",
+    "ui.annotations_show_frames": "記入枠を表示",
+    "ui.annotations_show_notes": "メモを表示"
+  },
+  "vi": {
+    "ui.annotations_hide_datums": "Ẩn chuẩn",
+    "ui.annotations_hide_dimensions": "Ẩn kích thước",
+    "ui.annotations_hide_frames": "Ẩn khung",
+    "ui.annotations_hide_notes": "Ẩn ghi chú",
+    "ui.annotations_notes": "Ghi chú",
+    "ui.annotations_show_datums": "Hiện chuẩn",
+    "ui.annotations_show_dimensions": "Hiện kích thước",
+    "ui.annotations_show_frames": "Hiện khung",
+    "ui.annotations_show_notes": "Hiện ghi chú"
+  },
+  "zh": {
+    "ui.annotations_hide_datums": "隐藏基准",
+    "ui.annotations_hide_dimensions": "隐藏尺寸",
+    "ui.annotations_hide_frames": "隐藏框格",
+    "ui.annotations_hide_notes": "隐藏注释",
+    "ui.annotations_notes": "注释",
+    "ui.annotations_show_datums": "显示基准",
+    "ui.annotations_show_dimensions": "显示尺寸",
+    "ui.annotations_show_frames": "显示框格",
+    "ui.annotations_show_notes": "显示注释"
+  }
+}

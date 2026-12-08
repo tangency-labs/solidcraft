@@ -18,7 +18,7 @@ fn allowed(app: &SolveApp) -> Vec<StatusId> {
         ids.push(StatusId::Isolate);
     }
     if app.preferences.viewport_analysis_status {
-        ids.extend([StatusId::SurfaceAnalysis, StatusId::Continuity]);
+        ids.extend([StatusId::SurfaceAnalysis, StatusId::Continuity, StatusId::ControlNet]);
     }
     if app.preferences.viewport_section_status {
         ids.push(StatusId::Section);
@@ -154,6 +154,7 @@ pub(crate) fn presentation(app: &SolveApp, effect: &Effect) -> Option<StatusItem
         StatusSetting::Continuity { edge_count } => tr!("ui.viewport_status_edges", count = &edge_count.to_string()),
         StatusSetting::Section { origin_mm, normal, .. } => section_setting(app, origin_mm, normal)?,
         StatusSetting::Isolate { hidden } => tr!("ui.viewport_status_hidden", count = &hidden.to_string()),
+        StatusSetting::ControlNet { face_count } => tr!("ui.viewport_status_faces", count = &face_count.to_string()),
     };
     Some(StatusItem {
         id: identity(effect),

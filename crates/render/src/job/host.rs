@@ -1171,6 +1171,16 @@ fn validate_denoise_mask(bytes: &Vec<u8>, request: &ImageRequest, scale: u32, re
     Ok(())
 }
 
+// Keep the same bounded checkpoint accounting for sparse or dense producer
+// schedules. No skipping is accepted unless an executor declared exact passes.
+fn checkpoint_slots(target: u32, sparse: Option<[u32; 2]>) -> Result<u32> {
+    match sparse {
+        None => Ok(target.saturating_sub(1).min(2)),
+        Some([a, b]) if a > 0 && a < target && (b == 0 || (b > a && b < target)) => Ok(1 + u32::from(b != 0)),
+        Some(_) => Err(JobError::new(ErrorCode::InvalidRequest, "invalid sparse checkpoint schedule")),
+    }
+}
+
 struct Running {
     source_master: Option<Arc<RenderFrame>>,
     task: Option<WorkTask>,
@@ -1180,6 +1190,7 @@ struct Running {
     next_preview_sequence: u32,
     next_checkpoint_pass: u32,
     checkpoint_target: u32,
+    sparse_checkpoint_passes: Option<[u32; 2]>,
     checkpoints: Option<Arc<CheckpointCredits>>,
     // Must remain last: see WorkRelease.
     _work_release: WorkRelease,
@@ -1385,8 +1396,10 @@ impl Running {
         } else {
             0
         };
+        let sparse_checkpoint_passes =
+            if work.regrade.is_none() { work.executor.as_ref().and_then(|executor| executor.sparse_preview_passes(options)) } else { None };
         let checkpoints = (|| {
-            let slots = checkpoint_target.saturating_sub(1).min(2);
+            let slots = checkpoint_slots(checkpoint_target, sparse_checkpoint_passes)?;
             if slots == 0 {
                 return Ok(None);
             }
@@ -1445,6 +1458,7 @@ impl Running {
                 next_preview_sequence: 1,
                 next_checkpoint_pass: 1,
                 checkpoint_target,
+                sparse_checkpoint_passes,
                 checkpoints,
                 _work_release: work._work_release,
             }),
@@ -1585,7 +1599,11 @@ impl Running {
         if let Some(samples_per_pixel) = preview_samples {
             let target_samples = self.checkpoint_target;
             let frame_sequence = self.next_preview_sequence;
-            let expected = Some(self.next_checkpoint_pass);
+            let expected = if let Some(passes) = self.sparse_checkpoint_passes {
+                passes.get((frame_sequence - 1) as usize).copied().filter(|pass| *pass != 0)
+            } else {
+                Some(self.next_checkpoint_pass)
+            };
             if expected != Some(samples_per_pixel) || samples_per_pixel >= target_samples || self.task.is_none() {
                 return Err(JobError::new(ErrorCode::Internal, "invalid progressive checkpoint sequence"));
             }
@@ -2166,7 +2184,7 @@ impl ImageHost {
                 if !(1..=options.preview_target()?).contains(&samples) {
                     return Err(JobError::new(ErrorCode::InvalidRequest, "executor preview target exceeds captured sampling passes"));
                 }
-                let slots = samples.saturating_sub(1).min(2);
+                let slots = checkpoint_slots(samples, executor.sparse_preview_passes(options))?;
                 if slots != 0 {
                     let previews = admission
                         .encoded_limit
@@ -3167,12 +3185,8 @@ mod retained_request_tests {
         request.raytrace.as_mut().unwrap().emissions = Some(values);
         let expected = retained_request_bytes(&request).unwrap() + request.retained_resource_metadata_bytes();
         let mesh = solidcraft_geom::Mesh {
-            positions: vec![
-                solidcraft_kernel_api::record::Vec3::ZERO,
-                solidcraft_kernel_api::record::Vec3::X,
-                solidcraft_kernel_api::record::Vec3::Y,
-            ],
-            normals: vec![solidcraft_kernel_api::record::Vec3::Z; 3],
+            positions: vec![cad_values::Vec3::ZERO, cad_values::Vec3::X, cad_values::Vec3::Y],
+            normals: vec![cad_values::Vec3::Z; 3],
             triangles: vec![[0, 1, 2]],
             tri_face: vec![0],
             ..Default::default()
@@ -3209,9 +3223,9 @@ mod retained_request_tests {
     #[cfg(all(feature = "raytrace-cpu", not(target_arch = "wasm32")))]
     fn cpu_map_capture_fixture(mapped: bool, corrupt: bool) -> (ProductScene, ImageRequest, std::sync::Weak<Vec<u8>>) {
         use super::super::textures::{BaseColorMode, PlanarFrame, RuntimeTextures, TextureBinding, TextureMap};
+        use cad_values::Vec3;
         use image::ImageEncoder;
         use solidcraft_geom::Mesh;
-        use solidcraft_kernel_api::record::Vec3;
         let mut encoded = Vec::new();
         image::codecs::png::PngEncoder::new(&mut encoded).write_image(&[128, 64, 255, 255], 1, 1, image::ExtendedColorType::Rgba8).unwrap();
         if corrupt {
@@ -3550,8 +3564,7 @@ mod surface_request_metadata_tests {
                 bump_amplitude_mm: 0.0,
             });
         }
-        let scene =
-            ProductScene { meshes, bounds: Aabb3 { min: solidcraft_kernel_api::record::Vec3::ZERO, max: solidcraft_kernel_api::record::Vec3::ZERO } };
+        let scene = ProductScene { meshes, bounds: Aabb3 { min: cad_values::Vec3::ZERO, max: cad_values::Vec3::ZERO } };
         let mut request = request();
         request.integrator = Integrator::Raytrace;
         request.raytrace = Some(super::super::RaytraceOptions { surface_effects: Some(effects), ..Default::default() });
