@@ -587,6 +587,7 @@ fn skin_with_scratch(
         a.planar_faces((brep, region), &mut end_curves, approx_tol, end_faces)?;
     }
 
-    // stitch all the faces into a solid
-    a.stitch_faces(brep, approx_tol)
+    // stitch all the faces into a solid (not upstream: the walls and caps share their
+    // curves, so two edges on one curve keep either without measuring)
+    a.stitch_faces_on_shared_curves(brep, approx_tol)
 }
