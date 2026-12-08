@@ -29,6 +29,48 @@ fn pocket_op() -> Value {
     json!({"sketch": "Pocket", "tool": 1, "spindle_rpm": 12000, "feed": 600, "bottom": -5, "stepdown": 2.5, "stepover": 2.5})
 }
 
+#[test]
+fn disabled_cam_operations_are_excluded_from_the_program() {
+    let mut s = pocket_job(0.0, json!({}));
+    let first = run(&mut s, "cam.op.pocket", pocket_op());
+    let mut deep = pocket_op();
+    deep["bottom"] = json!(-10);
+    let second = run(&mut s, "cam.op.pocket", deep);
+    let id = "cam.op.set_enabled";
+    s.param_check = crate::schema::ParamCheck::Strict;
+    let disabled = run(&mut s, id, json!({"setup": "Setup1", "op": "Pocket2", "enabled": false}));
+    assert_eq!(disabled, json!({"operation": second["operation"], "name": "Pocket2", "enabled": false}));
+    assert!(matches!(s.execute(id, &json!({"op": "Pocket2", "enabled": true, "typo": 0})), Err(crate::EngineError::BadParams { .. })));
+    s.param_check = crate::schema::ParamCheck::Off;
+    for bad in [json!({"op": "Pocket2", "enabled": "true"}), json!({"op": "Pocket2", "enabled": null}), json!({"op": "Pocket2"})] {
+        assert!(matches!(s.execute(id, &bad), Err(crate::EngineError::BadParams { .. })), "{bad}");
+    }
+
+    assert_eq!(run(&mut s, "cam.list", json!({}))["setups"][0]["operations"][1]["disabled"], true);
+    let paths = run(&mut s, "cam.toolpath", json!({"points": false}));
+    assert_eq!(paths["operations"].as_array().unwrap().len(), 1);
+    assert_eq!(paths["operations"][0]["id"], first["operation"]);
+    assert_eq!(run(&mut s, "cam.toolpath", json!({"op": "Pocket2", "points": false}))["operations"][0]["disabled"], true);
+    let gcode = run(&mut s, "cam.post", json!({}));
+    let points = cuts(gcode["gcode"].as_str().unwrap());
+    assert!(points.iter().any(|p| p.z == -5.0) && points.iter().all(|p| p.z >= -5.0));
+    assert!(s.execute("cam.post", &json!({"op": "Pocket2"})).unwrap_err().to_string().contains("operation `Pocket2` is disabled"));
+    let stock = json!({"stock": {"min": [0, 0, -10], "max": [40, 30, 0]}, "cell": 1});
+    let sim = run(&mut s, "cam.simulate", stock.clone());
+    assert_eq!(sim["operations"].as_array().unwrap().len(), 1);
+    assert_eq!(sim["operations"][0]["id"], first["operation"]);
+    run(&mut s, id, json!({"op": first["operation"], "enabled": false}));
+    for cmd in ["cam.post", "cam.simulate"] {
+        assert!(s.execute(cmd, &json!({})).unwrap_err().to_string().contains("setup `Setup1` has no enabled operation"));
+    }
+    for op in [first, second] {
+        run(&mut s, id, json!({"op": op["operation"], "enabled": true}));
+    }
+    let gcode = run(&mut s, "cam.post", json!({}));
+    assert!(cuts(gcode["gcode"].as_str().unwrap()).iter().any(|p| p.z == -10.0));
+    assert_eq!(run(&mut s, "cam.simulate", stock)["operations"].as_array().unwrap().len(), 2);
+}
+
 /// The cutting moves of a program, read back from its text.
 fn cuts(gcode: &str) -> Vec<cad_values::Vec3> {
     let moves = solidcraft_cam::parse(gcode).unwrap();
@@ -802,6 +844,7 @@ fn hostile_cam_params_never_panic() {
         "cam.op.pocket",
         "cam.op.drill",
         "cam.op.remove",
+        "cam.op.set_enabled",
         "cam.toolpath",
         "cam.post",
         "cam.list",
