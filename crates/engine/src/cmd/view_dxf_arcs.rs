@@ -1,7 +1,9 @@
 //! Circles and arcs for the view drawing. The drawing's curved edges come from a tessellation, so
 //! a round hole arrives as a ring of short straight lines. A machining program or a CAD program
 //! can't pick that as a circle. This finds the chains of visible lines that are a tessellated
-//! circle or arc and writes them as `CIRCLE` and `ARC` entities; every other line stays a line.
+//! circle or arc and writes them as `CIRCLE` and `ARC` entities; every other line stays a line. A
+//! chain that is neither as a whole is read run by run, so a rounded corner between two straight
+//! edges is an `ARC` too.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -48,16 +50,54 @@ pub(super) fn recognise(mut segments: Vec<(Vec2, Vec2)>, tolerance: f64) -> Vec<
         let chain = chain_from(start, &segments, &nodes, &mut used, &key);
         match fit(&chain.points, chain.closed, tolerance) {
             Some(shape) => out.push(shape),
-            None => {
-                for w in chain.points.windows(2) {
-                    if let [a, b] = w {
-                        out.push(DxfShape::Line(*a, *b));
-                    }
-                }
-            }
+            None => runs(chain, tolerance, &mut out),
         }
     }
     out
+}
+
+/// A chain that is no circle or arc as a whole, in its parts: each run of it that is an arc as an
+/// `ARC`, every other segment a line. An outline of straight edges and rounded corners is one
+/// chain, so its arcs are found run by run (#29064).
+fn runs(mut chain: Chain, tolerance: f64, out: &mut Vec<DxfShape>) {
+    // A closed chain may begin in the middle of an arc. It is turned to begin where its first arc
+    // ends, a point no arc runs through, so no arc is cut in two at the seam.
+    if chain.closed
+        && let Some((_, end)) = (0..chain.points.len()).find_map(|from| arc_from(&chain.points, from, tolerance))
+    {
+        chain.points.pop();
+        let turn = end.min(chain.points.len());
+        chain.points.rotate_left(turn);
+        if let Some(first) = chain.points.first().copied() {
+            chain.points.push(first);
+        }
+    }
+    let mut from = 0;
+    while from + 1 < chain.points.len() {
+        match arc_from(&chain.points, from, tolerance) {
+            Some((shape, end)) => {
+                out.push(shape);
+                from = end;
+            }
+            None => {
+                if let (Some(a), Some(b)) = (chain.points.get(from), chain.points.get(from + 1)) {
+                    out.push(DxfShape::Line(*a, *b));
+                }
+                from += 1;
+            }
+        }
+    }
+}
+
+/// The longest arc that begins at point `from` of `points`, with the index of its last point.
+fn arc_from(points: &[Vec2], from: usize, tolerance: f64) -> Option<(DxfShape, usize)> {
+    let mut end = from + MIN_OPEN;
+    let mut found = fit(points.get(from..=end)?, false, tolerance)?;
+    while let Some(longer) = points.get(from..=end + 1).and_then(|run| fit(run, false, tolerance)) {
+        found = longer;
+        end += 1;
+    }
+    Some((found, end))
 }
 
 /// Moves every point to the first point seen within `reach` of it, so near-coincident points of the
