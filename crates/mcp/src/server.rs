@@ -155,7 +155,9 @@ dof 0 (`sketch.solve` reports it). A pick (`edges: [[x,y,z]]`, `faces: [[x,y,z]]
 or face and follows it when parameters change.\n\n\
 Verify: `measure {}` after each stage and compare volume and bbox with your numbers; `ok: true` alone proves nothing: a cut \
 that leaves the volume unchanged has missed, a join that adds a body did not touch. Positions of holes and bosses come from \
-`body_topology` (cylinder origin, axis and radius), not from the volume or the centre of mass of a symmetric part. To check \
+`body_topology` (cylinder origin, axis and radius), not from the volume or the centre of mass of a symmetric part. \
+`screenshot {}` returns a picture of the design as an image, with no window too: look at the shape with it, and use it \
+whenever the user asks to see the part. To check \
 that the design follows its parameters, `check_parameters {\"set\": {name: value}}` tries the values and puts the design \
 back (volume, errors, cylinder axes), or change them in one `batch` with `coalesce_parameters: true` (one rebuild), `measure`, \
 then set them back the same way before saving.\n\n\
@@ -190,7 +192,9 @@ dof 0 (`sketch.solve` reports it). A pick (`edges: [[x,y,z]]`, `faces: [[x,y,z]]
 or face and follows it when parameters change.\n\n\
 Verify: `measure {}` after each stage and compare volume and bbox with your numbers; `ok: true` alone proves nothing: a cut \
 that leaves the volume unchanged has missed, a join that adds a body did not touch. Positions of holes and bosses come from \
-`body_topology` (cylinder origin, axis and radius), not from the volume or the centre of mass of a symmetric part. To check that the design follows its parameters, change them in one `batch` with \
+`body_topology` (cylinder origin, axis and radius), not from the volume or the centre of mass of a symmetric part. \
+`screenshot {}` returns a picture of the design as an image, with no window too: look at the shape with it, and use it \
+whenever the user asks to see the part. To check that the design follows its parameters, change them in one `batch` with \
 `coalesce_parameters: true` (one rebuild), `measure`, then set them back the same way before saving.\n\n\
 Fix, don't rebuild: a wrong number in a feature is changed with `timeline.edit` or `parameters.change` on its input \
 (`parameters.list {\"filter\":\"feature\"}` names them); `edit.checkpoint` and `edit.restore_checkpoint` go back exactly.\n\n\
