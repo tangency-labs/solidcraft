@@ -6,14 +6,13 @@
 //! that are left run in parallel. A pair whose bodies have not changed or moved since a call
 //! with the same settings measured it is not measured again ([`PairCache`]).
 
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::Value;
 use solidcraft_geom::mesh_distance::{TriangleSet, box_gap};
 use solidcraft_geom::prelude::*;
-use solidcraft_geom::{Aabb3, Mesh};
+use solidcraft_geom::{Aabb3, Bvh, Mesh, NearestBoxes};
 use solidcraft_kernel::{BodyDistance, DistanceShape, KernelFormMask};
 
 use super::CommandSpec;
@@ -1364,9 +1363,9 @@ fn measure_near_origin(body: &solidcraft_kernel::Body, at: cad_values::Vec3) -> 
 ///
 /// A subject's candidates are the bodies of `0..n` that `allowed` (a pure test) lets pair with it
 /// at a finite box gap, met in the order of (box gap, body). They are met one at a time from a
-/// [`BoxTree`] ([`Candidates`]), rather than listed and sorted in full for every subject, and a
-/// subject's measured neighbours are read from the bodies it has a distance to (`met`) rather
-/// than by looking every candidate up in `known`: the same pairs, in the same order.
+/// [`Bvh`] of the boxes ([`Candidates`]), rather than listed and sorted in full for every subject,
+/// and a subject's measured neighbours are read from the bodies it has a distance to (`met`)
+/// rather than by looking every candidate up in `known`: the same pairs, in the same order.
 fn nearest_lists(
     subjects: &[usize],
     n: usize,
@@ -1377,9 +1376,26 @@ fn nearest_lists(
     mut measure: impl FnMut(&[(usize, usize)]) -> Vec<solidcraft_kernel::Result<Option<f64>>>,
 ) -> BTreeMap<usize, Vec<(usize, f64)>> {
     let key = |i: usize, j: usize| (i.min(j), i.max(j));
-    let tree = BoxTree::new(boxes, n);
+    let gap_of = |i: usize, j: usize| match (boxes.get(i), boxes.get(j)) {
+        (Some(a), Some(b)) => box_gap(a, b),
+        _ => f64::INFINITY,
+    };
+    // The hierarchy leaves out boxes that are not finite, and orders gaps exactly only for a
+    // finite target ([`solidcraft_geom::NearestBoxes`]): with such a box, the full sorted list.
+    let finite = |b: &Aabb3| [b.min, b.max].iter().all(|p| p.is_finite());
+    let tree = if boxes.iter().all(|b| b.is_empty() || finite(b)) { Bvh::try_new(boxes.get(..n).unwrap_or(boxes)).ok() } else { None };
     // Each subject's candidates, by box gap.
-    let mut order: BTreeMap<usize, Candidates> = subjects.iter().map(|&i| (i, Candidates::new(&tree, i))).collect();
+    let start = |i: usize| match &tree {
+        Some(t) => Candidates::Tree(t.nearest_boxes(boxes, boxes.get(i).copied().unwrap_or(Aabb3::EMPTY))),
+        None => {
+            #[cfg(test)]
+            tests::LISTED.with(|c| c.set(c.get() + n));
+            let mut c: Vec<(f64, usize)> = (0..n).filter(|&j| allowed(i, j)).map(|j| (gap_of(i, j), j)).filter(|(g, _)| g.is_finite()).collect();
+            c.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
+            Candidates::List(c, 0)
+        }
+    };
+    let mut order: BTreeMap<usize, Candidates> = subjects.iter().map(|&i| (i, start(i))).collect();
     // The bodies each body has a distance to in `known` (only its `key` form is ever looked up).
     let mut met: HashMap<usize, Vec<usize>> = HashMap::new();
     let add_met = |met: &mut HashMap<usize, Vec<usize>>, (a, b): (usize, usize)| {
@@ -1400,10 +1416,10 @@ fn nearest_lists(
         let mut l: Vec<(usize, f64)> = Vec::new();
         for &j in met.get(&i).into_iter().flatten() {
             #[cfg(test)]
-            nearest_tests::SCANNED.with(|c| c.set(c.get() + 1));
+            tests::SCANNED.with(|c| c.set(c.get() + 1));
             if j < n
                 && allowed(i, j)
-                && tree.gap(i, j).is_finite()
+                && gap_of(i, j).is_finite()
                 && let Some(&d) = known.get(&key(i, j))
             {
                 l.push((j, d));
@@ -1418,13 +1434,13 @@ fn nearest_lists(
         let mut todo_set: HashSet<(usize, usize)> = HashSet::new();
         for (&i, c) in order.iter_mut() {
             let have = measured(known, &met, i);
+            // Candidates whose boxes are farther apart than the `count`-th neighbour measured are
+            // left for a later round.
+            let bound = count.checked_sub(1).and_then(|k| have.get(k)).map_or(f64::INFINITY, |x| x.1);
             let mut added = 0;
-            while let Some((g, j)) = c.peek(&tree, allowed) {
-                let bound = if have.len() >= count { have.get(count - 1).map_or(f64::INFINITY, |x| x.1) } else { f64::INFINITY };
-                if g > bound || added >= count {
-                    break;
-                }
-                c.pop();
+            while added < count
+                && let Some(j) = c.next_within(bound, i, allowed)
+            {
                 let k = key(i, j);
                 if !known.contains_key(&k) && !failed.contains(&k) && todo_set.insert(k) {
                     todo.push(k);
@@ -1451,187 +1467,36 @@ fn nearest_lists(
     order.keys().map(|&i| (i, measured(known, &met, i).into_iter().take(count).collect())).collect()
 }
 
-/// Coordinates up to this size keep [`BoxTree`]'s node gaps lower bounds: the sum of the squared
-/// differences of such coordinates cannot overflow.
-const TREE_LIMIT: f64 = 1e150;
-/// Most bodies in a leaf of [`BoxTree`].
-const TREE_LEAF: usize = 8;
-
-/// The bodies' boxes in a hierarchy, so that [`Candidates`] meets a subject's candidates nearest
-/// box first without listing and sorting every body.
-///
-/// A node's box is the union of its bodies' boxes (exact minima and maxima), so its [`box_gap`]
-/// to a subject is at most the gap of each body in it. On each axis, `node.min - a.max <=
-/// body.min - a.max` and `a.min - node.max <= a.min - body.max` still hold after rounding, as
-/// rounding keeps order; the maxima with 0, the squares of those non-negative values, their sum
-/// and its square root keep it too; and both gaps are `+0.0` or more, so `total_cmp` orders them
-/// alike. That needs every value finite and no NaN: when a box that is not empty reaches past
-/// [`TREE_LIMIT`] (or is not finite) the tree is a single leaf with no box, and every body is met
-/// by its own gap, as in the full sorted list.
-struct BoxTree<'a> {
-    boxes: &'a [Aabb3],
-    nodes: Vec<TreeNode>,
-    /// The bodies in the tree; each node holds a range of them.
-    order: Vec<usize>,
+/// One subject's candidates, met in the order of the full list of them sorted by (box gap, body):
+/// from a best-first walk of the boxes' [`Bvh`], or that list itself when some box is not finite.
+enum Candidates<'a> {
+    Tree(NearestBoxes<'a>),
+    /// The list, and the next in it.
+    List(Vec<(f64, usize)>, usize),
 }
 
-struct TreeNode {
-    /// The union of its bodies' boxes (`None`: no bound, the single leaf of the fallback).
-    bounds: Option<Aabb3>,
-    /// Its bodies' range in [`BoxTree::order`].
-    span: (usize, usize),
-    /// Its two halves; `None` for a leaf.
-    children: Option<(usize, usize)>,
-}
-
-impl<'a> BoxTree<'a> {
-    /// The tree over the bodies of `0..n` with a box that is not empty: any other is infinitely
-    /// far from every body (see [`BoxTree::gap`]), so it is nobody's candidate.
-    fn new(boxes: &'a [Aabb3], n: usize) -> Self {
-        let within = |b: &Aabb3| b.is_empty() || [b.min, b.max].iter().all(|p| [p.x, p.y, p.z].iter().all(|v| v.abs() <= TREE_LIMIT));
-        if !boxes.iter().all(within) {
-            let leaf = TreeNode { bounds: None, span: (0, n), children: None };
-            return BoxTree { boxes, nodes: vec![leaf], order: (0..n).collect() };
-        }
-        let mut order: Vec<usize> = (0..n).filter(|&j| boxes.get(j).is_some_and(|b| !b.is_empty())).collect();
-        let mut nodes = vec![TreeNode { bounds: None, span: (0, order.len()), children: None }];
-        let mut todo = vec![0];
-        while let Some(k) = todo.pop() {
-            let Some((start, end)) = nodes.get(k).map(|t| t.span) else { continue };
-            let Some(bodies) = order.get_mut(start..end) else { continue };
-            let bounds = bodies.iter().fold(Aabb3::EMPTY, |u, &j| boxes.get(j).map_or(u, |b| u.union(b)));
-            let mut children = None;
-            if bodies.len() > TREE_LEAF {
-                // Split at the median centre along the widest side.
-                let s = bounds.size();
-                let along = |b: &Aabb3| {
-                    let c = b.center();
-                    if s.x >= s.y && s.x >= s.z {
-                        c.x
-                    } else if s.y >= s.z {
-                        c.y
-                    } else {
-                        c.z
-                    }
-                };
-                let centre = |j: usize| boxes.get(j).map_or(0.0, along);
-                let mid = bodies.len() / 2;
-                bodies.select_nth_unstable_by(mid, |&p, &q| centre(p).total_cmp(&centre(q)));
-                let left = nodes.len();
-                nodes.push(TreeNode { bounds: None, span: (start, start + mid), children: None });
-                nodes.push(TreeNode { bounds: None, span: (start + mid, end), children: None });
-                todo.extend([left, left + 1]);
-                children = Some((left, left + 1));
-            }
-            if let Some(node) = nodes.get_mut(k) {
-                node.bounds = Some(bounds);
-                node.children = children;
-            }
-        }
-        BoxTree { boxes, nodes, order }
-    }
-
-    /// The gap between bodies `i` and `j`'s boxes (infinite for an empty or missing box).
-    fn gap(&self, i: usize, j: usize) -> f64 {
-        match (self.boxes.get(i), self.boxes.get(j)) {
-            (Some(a), Some(b)) => box_gap(a, b),
-            _ => f64::INFINITY,
-        }
-    }
-
-    /// Node `k`'s gap to body `i`, at most that of each body in it (negative infinity with no box).
-    fn node_gap(&self, i: usize, k: usize) -> f64 {
-        match (self.boxes.get(i), self.nodes.get(k).map(|t| t.bounds)) {
-            (_, Some(None)) => f64::NEG_INFINITY,
-            (Some(a), Some(Some(b))) => box_gap(a, &b),
-            _ => f64::INFINITY,
-        }
-    }
-}
-
-/// A node (`body: false`) or a body of a [`BoxTree`], and its gap to the subject.
-#[derive(Clone, Copy)]
-struct Visit {
-    gap: f64,
-    body: bool,
-    id: usize,
-}
-
-/// By gap (`total_cmp`), a node before a body at the same gap, then by index.
-impl Ord for Visit {
-    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
-        self.gap.total_cmp(&o.gap).then(self.body.cmp(&o.body)).then(self.id.cmp(&o.id))
-    }
-}
-
-impl PartialOrd for Visit {
-    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(o))
-    }
-}
-
-impl PartialEq for Visit {
-    fn eq(&self, o: &Self) -> bool {
-        self.cmp(o) == std::cmp::Ordering::Equal
-    }
-}
-
-impl Eq for Visit {}
-
-/// One subject's candidates, met in the order of the full list sorted by (box gap, body): the
-/// nodes and the candidates found so far, by [`Visit`] order. A body is on top only once every
-/// node left is farther than it (a node at the same gap comes first), and a node's bodies are
-/// no nearer than the node, so no candidate still in a node comes before it.
-struct Candidates {
-    subject: usize,
-    heap: BinaryHeap<Reverse<Visit>>,
-}
-
-impl Candidates {
-    fn new(tree: &BoxTree<'_>, subject: usize) -> Self {
-        let mut c = Candidates { subject, heap: BinaryHeap::new() };
-        c.push_node(tree, 0);
-        c
-    }
-
-    /// Node `k`, unless it is infinitely far: then so is each body in it, and none is a candidate.
-    fn push_node(&mut self, tree: &BoxTree<'_>, k: usize) {
-        let gap = tree.node_gap(self.subject, k);
-        if gap < f64::INFINITY {
-            self.heap.push(Reverse(Visit { gap, body: false, id: k }));
-        }
-    }
-
-    /// The next candidate, `(box gap, body)`, opening the nodes up to it.
-    fn peek(&mut self, tree: &BoxTree<'_>, allowed: &dyn Fn(usize, usize) -> bool) -> Option<(f64, usize)> {
-        while let Some(&Reverse(v)) = self.heap.peek() {
-            if v.body {
-                return Some((v.gap, v.id));
-            }
-            self.heap.pop();
-            let Some(node) = tree.nodes.get(v.id) else { continue };
-            if let Some((left, right)) = node.children {
-                self.push_node(tree, left);
-                self.push_node(tree, right);
-                continue;
-            }
-            for &j in tree.order.get(node.span.0..node.span.1).unwrap_or(&[]) {
+impl Candidates<'_> {
+    /// The next candidate of `subject`, unless its box gap is more than `bound`: then `None`, and
+    /// it is still next.
+    fn next_within(&mut self, bound: f64, subject: usize, allowed: &dyn Fn(usize, usize) -> bool) -> Option<usize> {
+        match self {
+            Candidates::Tree(walk) => loop {
+                let (_, j) = walk.next_within(bound)?;
                 #[cfg(test)]
-                nearest_tests::LISTED.with(|c| c.set(c.get() + 1));
-                if allowed(self.subject, j) {
-                    let gap = tree.gap(self.subject, j);
-                    if gap.is_finite() {
-                        self.heap.push(Reverse(Visit { gap, body: true, id: j }));
-                    }
+                tests::LISTED.with(|c| c.set(c.get() + 1));
+                if allowed(subject, j as usize) {
+                    return Some(j as usize);
                 }
+            },
+            Candidates::List(list, next) => {
+                let &(g, j) = list.get(*next)?;
+                if g > bound {
+                    return None;
+                }
+                *next += 1;
+                Some(j)
             }
         }
-        None
-    }
-
-    /// Passes the candidate [`Candidates::peek`] gave.
-    fn pop(&mut self) {
-        self.heap.pop();
     }
 }
 
@@ -1798,7 +1663,3 @@ fn count_allowed_pairs(
 #[cfg(test)]
 #[path = "clearance_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "clearance_nearest_tests.rs"]
-mod nearest_tests;
