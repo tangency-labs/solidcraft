@@ -10102,6 +10102,24 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             }
         }
     }
+    // An edge a hovered joint uses lights as if the pointer were on it; a picked one keeps its
+    // selection colour.
+    let edge_width = crate::prefs::hover_edge_width(&app.preferences);
+    for x in &hovered {
+        if let Sel::Edge { body, index, .. } = x
+            && crate::viewport::body_shown(app, body)
+            && !moving(body)
+            && let Some(b) = st.body(body)
+        {
+            let m = drawn(b);
+            for i in edge_pieces(b, &m, *index) {
+                let picked = sel.iter().any(|s| matches!(s, Sel::Edge { body: sb, index: si, .. } if sb == body && *si == i));
+                if !picked && let Some(e) = m.edges.get(i) {
+                    edge_lines(&mut feedback, e, hover_edge, edge_width, &edge_normals(&m, e));
+                }
+            }
+        }
+    }
     // Hover (pre-highlight). In a joint origin input, the face whose point or edge is under the
     // pointer is lit: the face a pick there lies on (#11476). A whole object the selection mode
     // picks is lit with the hovered set above.
