@@ -11,8 +11,9 @@
 //! Input is hostile: every constructor checks finiteness and sizes and returns
 //! [`SplineError`] instead of panicking; no function here indexes with an unchecked number.
 
+use cad_geom::bezier::split as subdivide;
+pub use cad_geom::bezier::{HPoint, bezier_point};
 pub use cad_nurbs::basis::{Side, basis_derivatives, binomial, local_basis, local_basis_array};
-use std::ops::{Add, AddAssign, Mul, Sub};
 
 use cad_values::Vec3;
 
@@ -47,60 +48,6 @@ pub type SplineResult<T> = Result<T, SplineError>;
 
 pub(crate) fn invalid<T>(msg: impl Into<String>) -> SplineResult<T> {
     Err(SplineError::Invalid(msg.into()))
-}
-
-/// A homogeneous control point `(x·w, y·w, z·w, w)`.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct HPoint {
-    pub x: f64,
-    pub y: f64,
-    pub z: f64,
-    pub w: f64,
-}
-
-impl HPoint {
-    pub const ZERO: HPoint = HPoint { x: 0.0, y: 0.0, z: 0.0, w: 0.0 };
-
-    /// The point `p` with weight `w`.
-    pub fn weighted(p: Vec3, w: f64) -> HPoint {
-        HPoint { x: p.x * w, y: p.y * w, z: p.z * w, w }
-    }
-    /// The Cartesian point, if the weight is usable.
-    pub fn project(self) -> Option<Vec3> {
-        let p = Vec3::new(self.x / self.w, self.y / self.w, self.z / self.w);
-        (self.w.abs() > f64::MIN_POSITIVE && p.is_finite()).then_some(p)
-    }
-    /// The weighted coordinates `(x·w, y·w, z·w)`.
-    pub fn xyz(self) -> Vec3 {
-        Vec3::new(self.x, self.y, self.z)
-    }
-    pub fn is_finite(self) -> bool {
-        self.x.is_finite() && self.y.is_finite() && self.z.is_finite() && self.w.is_finite()
-    }
-}
-
-impl Add for HPoint {
-    type Output = HPoint;
-    fn add(self, o: HPoint) -> HPoint {
-        HPoint { x: self.x + o.x, y: self.y + o.y, z: self.z + o.z, w: self.w + o.w }
-    }
-}
-impl Sub for HPoint {
-    type Output = HPoint;
-    fn sub(self, o: HPoint) -> HPoint {
-        HPoint { x: self.x - o.x, y: self.y - o.y, z: self.z - o.z, w: self.w - o.w }
-    }
-}
-impl Mul<f64> for HPoint {
-    type Output = HPoint;
-    fn mul(self, k: f64) -> HPoint {
-        HPoint { x: self.x * k, y: self.y * k, z: self.z * k, w: self.w * k }
-    }
-}
-impl AddAssign for HPoint {
-    fn add_assign(&mut self, o: HPoint) {
-        *self = *self + o;
-    }
 }
 
 /// A homogeneous control point as knot insertion combines it: in floating point ([`HPoint`]), or
@@ -491,11 +438,6 @@ pub(crate) fn clamp_row<P: Blend>(p: usize, knots: &[f64], row: &[P]) -> SplineR
     Ok((knots, row))
 }
 
-/// A Bézier curve's point at `x ∈ [0, 1]` (de Casteljau, NURBS Book §1.4).
-pub fn bezier_point(ctrl: &[HPoint], x: f64) -> HPoint {
-    subdivide(ctrl, x).0.last().copied().unwrap_or(HPoint::ZERO)
-}
-
 /// The control points of the piece of a Bézier curve over `[a, b] ⊂ [0, 1]` (two de Casteljau
 /// subdivisions).
 pub fn bezier_segment(ctrl: &[HPoint], a: f64, b: f64) -> SplineResult<Vec<HPoint>> {
@@ -505,20 +447,6 @@ pub fn bezier_segment(ctrl: &[HPoint], a: f64, b: f64) -> SplineResult<Vec<HPoin
     // Left part [0, b], then its right part from a/b.
     let left = subdivide(ctrl, b).0;
     Ok(subdivide(&left, a / b).1)
-}
-
-/// Split a Bézier curve at `x` (de Casteljau): control points of `[0, x]` and `[x, 1]`.
-fn subdivide(ctrl: &[HPoint], x: f64) -> (Vec<HPoint>, Vec<HPoint>) {
-    let mut left = Vec::with_capacity(ctrl.len());
-    let mut right = Vec::with_capacity(ctrl.len());
-    let mut pts = ctrl.to_vec();
-    while let (Some(&f), Some(&l)) = (pts.first(), pts.last()) {
-        left.push(f);
-        right.push(l);
-        pts = pts.windows(2).map(|w| if let [a, b] = w { *a * (1.0 - x) + *b * x } else { HPoint::ZERO }).collect();
-    }
-    right.reverse();
-    (left, right)
 }
 
 /// A rational tensor Bézier patch over the parameter rectangle `s × t`: control point `(i, j)`

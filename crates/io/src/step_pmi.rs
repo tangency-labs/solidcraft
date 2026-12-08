@@ -8,20 +8,23 @@
 //!   datums as a datum system, Ⓜ and Ⓛ as modifiers, and a Ø or SØ zone as its zone form.
 //! - A Ø or R dimension becomes a `diameter` or `radius` size on the same faces; a distance
 //!   between two projected model edges (or faces seen edge-on) a linear distance between those
-//!   edges. ± deviations and limits become the dimension's lower and upper limits.
-//! - Not written yet, each listed with why: datums and frames on an edge, a frame on a dimension
+//!   edges. ± deviations and limits become the dimension's lower and upper limits, an ISO 286
+//!   class its limits-and-fits class; an exact (basic) or auxiliary dimension is qualified as
+//!   theoretical or auxiliary.
+//! - A datum or a frame on a model edge is written on that edge's `EDGE_CURVE`.
+//! - Not written yet, each listed with why: a frame on a dimension
 //!   that is not a Ø or R of a model circle, a projected zone, annotations on parts placed in an
 //!   assembly, frames naming a datum that is not written, frames the standard's grammar refuses,
-//!   angles and other dimension kinds, distances from a circle's centre or a model corner, exact
-//!   (basic) and auxiliary dimensions, counts of like features, and fit codes.
+//!   angles and other dimension kinds, distances from a circle's centre or a model corner, counts
+//!   of like features, a basic dimension with a tolerance, and a fit between two classes.
 
 use solidcraft_doc::ModelBody;
 use solidcraft_doc::annotations::{AnnotationPlane, Annotations, ModelControls, annotated_face};
-use solidcraft_doc::model_ref::ModelFace;
+use solidcraft_doc::model_ref::{ModelEdge, ModelFace};
 use solidcraft_geom::gdt::{Characteristic, MaterialModifier, ZoneShape};
 use solidcraft_kernel::{
-    FaceSurface, PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiItem, PmiMaterial, PmiMeasured, PmiSize, PmiTolerance, PmiToleranceKind,
-    PmiZone, StepPmi,
+    FaceSurface, PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier, PmiSize,
+    PmiTolerance, PmiToleranceKind, PmiZone, StepPmi,
 };
 use solidcraft_sketch::{Constraint, ConstraintKind, CurveKind, DimensionRole, DimensionTolerance, LinkSource, Sketch};
 
@@ -82,6 +85,24 @@ fn face_of(bodies: &[&ModelBody], face: &ModelFace) -> Result<PmiFace, String> {
         .ok_or_else(|| format!("body `{}` is not in the export", face.body))?;
     let found = annotated_face(b, &face.name).ok_or_else(|| format!("face `{}` is not found as one face", face.name))?;
     Ok(PmiFace { body: index, face: found })
+}
+
+/// The export's body and record edge that `edge` names: the one edge with that persistent name.
+fn edge_of(bodies: &[&ModelBody], edge: &ModelEdge) -> Result<PmiEdge, String> {
+    if !edge.path.is_empty() {
+        return Err("it is on a part placed in an assembly; a flat export writes PMI for the design's own bodies".into());
+    }
+    let (index, b) = bodies
+        .iter()
+        .enumerate()
+        .find(|(_, b)| b.name == edge.body && b.feature == edge.origin_feature)
+        .ok_or_else(|| format!("body `{}` is not in the export", edge.body))?;
+    let names = solidcraft_doc::naming::edge_names(b);
+    let mut named = names.iter().enumerate().filter(|(_, n)| **n == edge.name).map(|(i, _)| i);
+    match (named.next(), named.next()) {
+        (Some(found), None) => Ok(PmiEdge { body: index, edge: found }),
+        _ => Err(format!("edge `{}` is not found as one edge", edge.name)),
+    }
 }
 
 /// The faces of the feature of size a Ø or R dimension on `plane` measures: the faces of the
@@ -165,10 +186,13 @@ fn end_edge(bodies: &[&ModelBody], sketch: &Sketch, link: &str, curve: Option<us
 /// A plane dimension as a STEP dimension: a Ø or R on the faces of its circle, or a distance
 /// between the model edges its two ends lie on.
 fn dimension(bodies: &[&ModelBody], plane: &AnnotationPlane, c: &Constraint) -> Result<PmiDimension, String> {
-    match c.role {
-        DimensionRole::Normal => {}
-        DimensionRole::Exact => return Err("an exact (basic) dimension is not written yet".into()),
-        DimensionRole::Auxiliary => return Err("an auxiliary dimension is not written yet".into()),
+    let qualifier = match c.role {
+        DimensionRole::Normal => None,
+        DimensionRole::Exact => Some(PmiQualifier::Theoretical),
+        DimensionRole::Auxiliary => Some(PmiQualifier::Auxiliary),
+    };
+    if qualifier == Some(PmiQualifier::Theoretical) && c.tolerance.is_some() {
+        return Err("it is exact (basic) and has a tolerance; a basic dimension has none".into());
     }
     if c.count.is_some_and(|n| n > 1) {
         return Err("a count of like features is not written yet".into());
@@ -215,20 +239,30 @@ fn dimension(bodies: &[&ModelBody], plane: &AnnotationPlane, c: &Constraint) -> 
     {
         return Err("both its ends are on one edge; the length of an edge is not written yet".into());
     }
-    let deviations = match &c.tolerance {
-        None => None,
-        Some(DimensionTolerance::PlusMinus { plus, minus }) => Some([*plus, -*minus]),
-        Some(DimensionTolerance::Limits { upper, lower }) => Some([upper - value, lower - value]),
-        Some(DimensionTolerance::Fit { fit }) => return Err(format!("its fit {fit} is not written yet")),
+    let (deviations, fit) = match &c.tolerance {
+        None => (None, None),
+        Some(DimensionTolerance::PlusMinus { plus, minus }) => (Some([*plus, -*minus]), None),
+        Some(DimensionTolerance::Limits { upper, lower }) => (Some([upper - value, lower - value]), None),
+        Some(DimensionTolerance::Fit { fit }) => (None, Some(fit_class(fit)?)),
     };
-    Ok(PmiDimension { measured, value_mm: value, deviations })
+    Ok(PmiDimension { measured, value_mm: value, deviations, qualifier, fit })
 }
 
-fn faces(bodies: &[&ModelBody], plane: &AnnotationPlane, controls: &ModelControls) -> Result<Vec<PmiFace>, String> {
+/// An ISO 286 class (`H7`, `js6`) split into its deviation letters and its grade.
+fn fit_class(fit: &str) -> Result<PmiFit, String> {
+    if !solidcraft_sketch::tolerance::valid_fit(fit) {
+        return Err(format!("its fit {fit} is not one ISO 286 tolerance class; a fit between two classes is not written yet"));
+    }
+    let deviation = fit.trim_end_matches(|c: char| c.is_ascii_digit());
+    Ok(PmiFit { deviation: deviation.to_owned(), grade: fit[deviation.len()..].to_owned() })
+}
+
+/// The faces or edge a datum or frame controls.
+fn items(bodies: &[&ModelBody], plane: &AnnotationPlane, controls: &ModelControls) -> Result<Vec<PmiItem>, String> {
     match controls {
-        ModelControls::Face { face, .. } => face_of(bodies, face).map(|f| vec![f]),
-        ModelControls::Edge { .. } => Err("it is on an edge; PMI on edges is not written yet".into()),
-        ModelControls::Dimension { constraint } => size_faces(bodies, plane, constraint),
+        ModelControls::Face { face, .. } => face_of(bodies, face).map(|f| vec![PmiItem::Face(f)]),
+        ModelControls::Edge { edge, .. } => edge_of(bodies, edge).map(|e| vec![PmiItem::Edge(e)]),
+        ModelControls::Dimension { constraint } => Ok(size_faces(bodies, plane, constraint)?.into_iter().map(PmiItem::Face).collect()),
     }
 }
 
@@ -243,8 +277,8 @@ pub(crate) fn step_pmi(annotations: &Annotations, units: &str, bodies: &[&ModelB
                 report.not_written.push(format!("datum {} on {}: another datum {} is written already", d.letters, plane.name, d.letters));
                 continue;
             }
-            match faces(bodies, plane, &d.controls) {
-                Ok(faces) => pmi.datums.push(PmiDatum { label: d.letters.clone(), faces }),
+            match items(bodies, plane, &d.controls) {
+                Ok(items) => pmi.datums.push(PmiDatum { label: d.letters.clone(), items }),
                 Err(why) => report.not_written.push(format!("datum {} on {}: {why}", d.letters, plane.name)),
             }
         }
@@ -261,7 +295,7 @@ pub(crate) fn step_pmi(annotations: &Annotations, units: &str, bodies: &[&ModelB
                 if let Some(missing) = f.datums.iter().find(|r| !pmi.datums.iter().any(|d| d.label == r.identifier)) {
                     return Err(format!("it names datum {}, which is not written", missing.identifier));
                 }
-                let faces = faces(bodies, plane, &f.controls)?;
+                let items = items(bodies, plane, &f.controls)?;
                 let on_size = matches!(f.controls, ModelControls::Dimension { .. });
                 Ok(PmiTolerance {
                     kind: kind(f.characteristic, on_size),
@@ -274,7 +308,7 @@ pub(crate) fn step_pmi(annotations: &Annotations, units: &str, bodies: &[&ModelB
                     },
                     material: material(f.zone.material),
                     datums: f.datums.iter().map(|r| PmiDatumRef { label: r.identifier.clone(), material: material(r.material) }).collect(),
-                    faces,
+                    items,
                 })
             })();
             match written {
