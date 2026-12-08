@@ -587,7 +587,19 @@ so `solidcore::<module>::...` paths keep working for anyone who wants one crate.
   frames, meshes and their measures) move into the open maths crates where they are plain maths,
   and into the kernel where they read a body. Each move takes the solidcore copy where one exists
   and deletes the app's (one job per pull request, the corpus identical). What is left in
-  `crates/geom` is state and display.
+  `crates/geom` is state and display. `crates/math` folds into `cad-geom` first, so it goes
+  wherever `cad-geom` goes when it is cut. It was made on 2026-12-03
+  (https://github.com/tangency-labs/solidcraft/pull/25735) under the old rule that a feature
+  crate names no solidcore crate but `cad-values`, and it copies kernel maths: its interval type
+  is the kernel's `Ivl`, its `Rigid2` is the kernel's `develop::rigid`, and its line and plane
+  intersections are `geom_utility`'s. The same move turned about 480 `det::` calls in the
+  feature crates back into plain `std` calls.
+- **Transcendental functions go through `det`.** Every sine, cosine, arctangent, power,
+  exponential and logarithm on a model value, in any crate, calls `cad_geom::det` (later
+  `solidcore-numerics`' `det`), never `std`. `det` is the one place a pinned maths library will
+  give every platform the same bits, so a call that bypasses it stays platform-dependent after
+  the pin lands. solidcore already follows this (about 2,200 `det::` calls and no stray `std`
+  calls in the kernel). Display-only code (camera, gizmos, render) may use `std`.
 - **scx.** Brett's RFC (https://github.com/tangency-labs/solidcraft/issues/28332) proposes scx's
   base crates for the app. The cut above is where those meet: when a solidcore crate is cut, its
   scx counterpart is measured against it job by job, and the better code becomes the one crate.
