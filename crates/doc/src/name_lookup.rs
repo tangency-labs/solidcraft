@@ -1526,10 +1526,7 @@ struct WantedEdge<'a> {
 impl<'a> WantedEdge<'a> {
     fn read(wanted: &'a str) -> Self {
         let read = |n: &'a str| (n, crate::persistent_name::FaceName::parse(n).ok());
-        let splits = wanted
-            .match_indices('|')
-            .filter_map(|(i, _)| Some([read(wanted.get(..i)?), read(wanted.get(i + 1..)?)]))
-            .collect();
+        let splits = wanted.match_indices('|').filter_map(|(i, _)| Some([read(wanted.get(..i)?), read(wanted.get(i + 1..)?)])).collect();
         Self { splits }
     }
 
