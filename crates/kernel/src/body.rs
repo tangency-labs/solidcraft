@@ -2005,6 +2005,26 @@ impl Body {
         self.nearest_face_query(p, reach).ok().flatten()
     }
 
+    /// [`Body::nearest_face`]'s distance for each of `points`, in one kernel pass that prepares
+    /// each face once for all of them (a call per point was most of a pipe groove's read).
+    /// Infinite where none is answered: a mesh or empty body, or the kernel refusing the pass.
+    pub fn nearest_distances(&self, points: &[Vec3]) -> Vec<f64> {
+        let mut out = vec![f64::INFINITY; points.len()];
+        let Some(form) = self.ops_body() else { return out };
+        let (ops, order) = &*form;
+        let reach = self.size().max(1.0) * 100.0;
+        let xyz: Vec<[f64; 3]> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
+        let Ok(rows) = ops.face_distances_within(order, &xyz, reach) else { return out };
+        for row in rows {
+            for (best, d) in out.iter_mut().zip(row) {
+                if let Some(d) = d {
+                    *best = best.min(d);
+                }
+            }
+        }
+        out
+    }
+
     /// The face of `self` nearest `p` within `tol`, or `None`.
     pub fn face_at(&self, p: Vec3, tol: f64) -> Option<usize> {
         self.face_and_dist_at(p, tol).map(|(_, f)| f)

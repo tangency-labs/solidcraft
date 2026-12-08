@@ -2900,24 +2900,21 @@ fn read_plate(body: &Body, other: &Body) -> Option<PlateRead> {
     let has = |fs: &[u32], f: usize| fs.iter().any(|&g| g as usize == f);
     // each edge's points and their distances from the other plate, measured once (an edge bounds
     // two faces), at most EDGE_SAMPLES of them along a curved edge: each is an exact distance to
-    // the other plate, and round a tube's rims they were seconds of a pipe groove's read
+    // the other plate, and round a tube's rims they were seconds of a pipe groove's read; all of
+    // them in one kernel pass (a pass a point was most of the read again)
     // shortcut: a curved edge is read at EDGE_SAMPLES points spread along it, so a dip in its
     // distance between two of them is missed; read every point if a groove is misread on a
     // tightly curved edge
-    let measured: Vec<Vec<([f64; 3], f64)>> = adjacency
+    let picked: Vec<Vec<Vec3>> = adjacency
         .iter()
         .map(|(_, pts)| {
             let n = pts.len();
-            let picked: Vec<usize> = if n <= EDGE_SAMPLES { (0..n).collect() } else { (0..EDGE_SAMPLES).map(|k| k * (n - 1) / (EDGE_SAMPLES - 1)).collect() };
-            picked
-                .into_iter()
-                .map(|k| {
-                    let p = [pts[k].x, pts[k].y, pts[k].z];
-                    (p, distance(other, p))
-                })
-                .collect()
+            if n <= EDGE_SAMPLES { pts.clone() } else { (0..EDGE_SAMPLES).filter_map(|k| pts.get(k * (n - 1) / (EDGE_SAMPLES - 1)).copied()).collect() }
         })
         .collect();
+    let mut distances = other.nearest_distances(&picked.concat()).into_iter();
+    let measured: Vec<Vec<([f64; 3], f64)>> =
+        picked.iter().map(|pts| pts.iter().map(|v| ([v.x, v.y, v.z], distances.next().unwrap_or(f64::INFINITY))).collect()).collect();
     let points_of = |f: usize| -> Vec<([f64; 3], f64)> {
         adjacency.iter().zip(&measured).filter(|((fs, _), _)| has(fs, f)).flat_map(|(_, m)| m.iter().copied()).collect()
     };
@@ -3011,10 +3008,13 @@ fn read_plate(body: &Body, other: &Body) -> Option<PlateRead> {
     let along = vunit(run);
     let mut beside = Vec::new();
     for f in (0..count).filter(|f| !faces.contains(f) && !closed.contains(f)) {
+        // (the edges' points measured above: every point of a tube's rim measured again here was
+        // most of a pipe groove's read)
         let shared: Vec<f64> = adjacency
             .iter()
-            .filter(|(fs, _)| has(fs, f) && faces.iter().any(|&g| has(fs, g)))
-            .flat_map(|(_, pts)| pts.iter().map(|v| distance(other, [v.x, v.y, v.z])))
+            .zip(&measured)
+            .filter(|((fs, _), _)| has(fs, f) && faces.iter().any(|&g| has(fs, g)))
+            .flat_map(|(_, m)| m.iter().map(|(_, d)| *d))
             .collect();
         if shared.is_empty() {
             continue;
