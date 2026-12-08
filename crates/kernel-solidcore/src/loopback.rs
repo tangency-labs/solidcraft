@@ -1344,7 +1344,9 @@ mod tests {
     /// operation then sets what it knows of the result (its history, its faces' construction
     /// sources) on the held body. The loopback's operations hand over their result as finished,
     /// with its form's record: a result handed over as first held has no history, so the router
-    /// renumbers none and the model names its faces from geometry.
+    /// renumbers none and the model names its faces from geometry. What crosses is what the
+    /// kernel interface exports (the record and the history); the construction sources stay with
+    /// the model's body, where the router reads them ([`crate::adopt`]).
     #[test]
     fn a_result_held_while_it_is_made_is_handed_over_finished() {
         use crate::history::BodyHistory as _;
@@ -1362,7 +1364,7 @@ mod tests {
         assert!(form.held_body().is_none(), "solidcore's own body, not held again");
         assert_eq!(form.record(), made.record());
         assert_eq!(form.history.as_deref(), Some(&*history));
-        assert_eq!(form.face_sources.as_deref(), Some(&*sources));
+        assert!(form.face_sources.is_none(), "face sources don't cross the kernel interface");
         let given = handed.history().unwrap().unwrap();
         assert_eq!(given.faces.len(), made.face_count());
     }
@@ -1382,6 +1384,29 @@ mod tests {
             let held = Body::held(LoopbackKernel::hold_made(made.clone()));
             assert_eq!(held.size().to_bits(), made.size().to_bits(), "{} faces", made.face_count());
         }
+    }
+
+    /// The loopback's form of a body is what solidcore's adapter exports, imported again: an
+    /// equal record and history, and nothing shared with the body it came from.
+    #[test]
+    fn a_held_body_is_a_record_form_record_round_trip() {
+        use crate::history::BodyHistory as _;
+        let made = boxed();
+        let history = Arc::new(crate::history::History::identity(&made));
+        let made = Body { history: Some(history.clone()), ..made };
+        made.smlib().unwrap();
+        let held = hold(made.clone());
+        let form = own(&held).unwrap();
+        assert_eq!(form.record(), made.record());
+        assert!(!Arc::ptr_eq(form.record.arc(), made.record.arc()), "a copy of the record");
+        assert!(!Arc::ptr_eq(&form.smlib, &made.smlib), "forms of its own");
+        assert!(form.smlib.get().is_none(), "made from the record when first asked");
+        assert_eq!(form.history.as_deref(), Some(&*history));
+        assert!(form.face_sources.is_none() && form.rounds.is_none() && form.unchecked.is_none());
+        let handed = LoopbackKernel::hold_made(made.clone());
+        let handed = &handed.as_any().downcast_ref::<Loopback>().unwrap().body;
+        assert_eq!(handed.record(), made.record());
+        assert!(!Arc::ptr_eq(handed.record.arc(), made.record.arc()));
     }
 
     #[test]
