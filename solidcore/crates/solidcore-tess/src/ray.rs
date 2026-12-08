@@ -3,7 +3,7 @@
 //! A hit needs a certified material witness before every possible different
 //! identity. Unsupported and unresolved native faces remain possible blockers.
 mod face;
-use crate::ray_tensor as tensor;
+use solidcore::eval::ray_tensor as tensor;
 
 use solidcore_record::brep::Brep;
 use std::borrow::Borrow;

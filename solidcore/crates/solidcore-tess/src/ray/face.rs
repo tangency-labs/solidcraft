@@ -1,6 +1,6 @@
 //! Raw, clamped native tensor charts and closed raw pcurve trims.
 use super::tensor::{self as ray, Control, Interval as I, MAX_DEGREE, ProofError, RayProof};
-use crate::ray_spline::{Axis, Grid, MAX_CONTROLS, MAX_SPANS, Span, SplineError, reserved, trim_parity};
+use solidcore::eval::ray_spline::{Axis, Grid, MAX_CONTROLS, MAX_SPANS, Span, SplineError, reserved, trim_parity};
 use solidcore_record::brep::blend::BlendDefinition;
 use solidcore_record::brep::{Brep, Curve2, Face, Loop, Surface, Vertex};
 
@@ -553,7 +553,7 @@ fn trim_spline(curve: &Curve2, range: [f64; 2], work: &mut usize) -> Result<Vec<
         Curve2::RationalSpline { knots, homogeneous } => (knots, homogeneous.len()),
     };
     let mut axis = Axis::new(knots, count, work)?;
-    let range = crate::ray_spline::clamp_trim_range(range, axis.domain()?).ok_or(FaceError::UnqualifiedTrim)?;
+    let range = solidcore::eval::ray_spline::clamp_trim_range(range, axis.domain()?).ok_or(FaceError::UnqualifiedTrim)?;
     ray::spend(work, 4 * count)?;
     let mut controls = ray::allocate(count)?;
     for (i, p) in controls.iter_mut().enumerate() {
