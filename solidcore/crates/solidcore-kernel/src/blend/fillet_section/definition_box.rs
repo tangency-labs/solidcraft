@@ -19,8 +19,6 @@
 //! | [`bern_taylor_over`]                  | `sm_BernTaylorOver`                              |
 //! | [`definition_partials_naive`]         | `sm_DefinitionPartialsNaive`                     |
 //! | [`definition_partials_over_box`]      | `sm_DefinitionPartialsOverBox`                   |
-//! | [`definition_partials_smooth_over_box`] | (not the fork's)                               |
-//! | [`definition_box_crosses_leader`]     | (not the fork's)                                 |
 //!
 //! Deviations:
 //! - **Ownership.** `sm_GnDefFace` points at the definition and its supports; here they
@@ -617,11 +615,11 @@ fn partials_on(
         }
     };
     let mut crossed = false;
-    for ((f, n), ends) in d.sup_n.iter().enumerate().zip(d.ends) {
+    for (f, n) in d.sup_n.iter().enumerate() {
         let xu = e.x.get(2 * f).map_or_else(Ivl::whole, |x| x.at(0, 0));
         let xv = e.x.get(2 * f + 1).map_or_else(Ivl::whole, |x| x.at(0, 0));
-        crossed |= crosses_a_knot(&n.u, n.p, n.nu, xu.lo, xu.hi, ends.u)
-            || crosses_a_knot(&n.v, n.q, n.nv, xv.lo, xv.hi, ends.v);
+        crossed |= crosses_a_knot(&n.u, n.p, n.nu, xu.lo, xu.hi)
+            || crosses_a_knot(&n.v, n.q, n.nv, xv.lo, xv.hi);
     }
 
     // the arc from the first rail to the second about the ball's centre, weights 1,
@@ -805,7 +803,7 @@ pub fn definition_partials_over_box(
     let (s, t) = box_st(d, ua, ub, va, vb)?;
     let mut out: Option<Partials<Ivl>> = None;
     for (part, leader) in leader_parts(d, s)? {
-        let (p, _) = centred_on(k, d, net, kk, part, leader, t, lk)?;
+        let p = centred_on(k, d, net, kk, part, leader, t, lk)?;
         out = Some(match out {
             None => p,
             Some(h) => partials_hull(h, &p, lk),
@@ -814,59 +812,8 @@ pub fn definition_partials_over_box(
     out.ok_or_else(|| no_part_of_the_box(OP))
 }
 
-/// [`definition_partials_over_box`] where the definition is smooth over the whole box (not
-/// the fork's; #13644): `None` where the box's s crosses a leader's knot or its feet cross a
-/// knot line of a face, where the definition is only as smooth as those pieces join. A
-/// Taylor model's remainder from the partials of order `lk` over a box needs every lower
-/// partial continuous over it, which a hull of each side's partials does not give.
-///
-/// # Errors
-///
-/// Those of [`definition_partials_over_box`].
-#[allow(clippy::too_many_arguments)]
-pub fn definition_partials_smooth_over_box(
-    k: &Kernel,
-    d: &mut GnDefFace<'_>,
-    net: &Nurbs,
-    ku: usize,
-    kv: usize,
-    ua: f64,
-    ub: f64,
-    va: f64,
-    vb: f64,
-    lk: usize,
-) -> Result<Option<Partials<Ivl>>> {
-    if !(lk < MAX_S && (ub > ua || vb > va)) {
-        return definition_partials_naive(k, d, net, ku, kv, ua, ub, va, vb, lk).map(Some);
-    }
-    let kk = if d.swapped { kv } else { ku };
-    let (s, t) = box_st(d, ua, ub, va, vb)?;
-    let [(part, leader)] = leader_parts(d, s)?[..] else {
-        return Ok(None);
-    };
-    let (p, crossed) = centred_on(k, d, net, kk, part, leader, t, lk)?;
-    Ok((!crossed).then_some(p))
-}
-
-/// Whether the box `[ua, ub] x [va, vb]` of the definition's `(u, v)` crosses a knot of its
-/// leader (not the fork's; #13644), where [`definition_partials_smooth_over_box`] is `None`.
-/// False for a box past the leader's knots or not finite, which is refused, not cut.
-#[must_use]
-pub fn definition_box_crosses_leader(
-    d: &GnDefFace<'_>,
-    ua: f64,
-    ub: f64,
-    va: f64,
-    vb: f64,
-) -> bool {
-    box_st(d, ua, ub, va, vb)
-        .and_then(|(s, _)| leader_parts(d, s))
-        .is_ok_and(|parts| parts.len() > 1)
-}
-
 /// [`definition_partials_over_box`] on one part `s x t` (`s` on the leader's piece
-/// `leader`), and whether its feet cross a knot line of a face (the direct enclosure
-/// alone, then; so too where the middle's feet are not proved).
+/// `leader`).
 #[allow(clippy::too_many_arguments)]
 fn centred_on(
     k: &Kernel,
@@ -877,18 +824,13 @@ fn centred_on(
     leader: usize,
     t: Ivl,
     lk: usize,
-) -> Result<(Partials<Ivl>, bool)> {
+) -> Result<Partials<Ivl>> {
     let (wide, crossed) = partials_on(k, d, net, kk, s, leader, t, lk + 1, lk)?;
     if crossed {
-        return Ok((wide, true));
+        return Ok(wide);
     }
     let (sm, tm) = (s.mid(), t.mid());
-    let mid = match partials_on(k, d, net, kk, Ivl::from(sm), leader, Ivl::from(tm), lk, lk) {
-        Ok((mid, _)) => mid,
-        Err(e) if e.is_defect() || matches!(e, SolidError::Cancelled { .. }) => return Err(e),
-        // the middle's feet not proved: the direct enclosure alone, which holds as well
-        Err(_) => return Ok((wide, false)),
-    };
+    let (mid, _) = partials_on(k, d, net, kk, Ivl::from(sm), leader, Ivl::from(tm), lk, lk)?;
     // the part's half widths in (u, v): s = A + B p
     let dp = (s - Ivl::from(sm)) / Ivl::from(d.b[0]);
     let dq = (t - Ivl::from(tm)) / Ivl::from(d.b[1]);
@@ -928,5 +870,5 @@ fn centred_on(
             out.set(a, b, V3 { x, y, z });
         }
     }
-    Ok((out, false))
+    Ok(out)
 }

@@ -641,26 +641,8 @@ pub(crate) fn no_part_of_the_box(op: &'static str) -> SolidError {
 }
 
 /// Whether `[lo, hi]` lies on more than one piece of `knots` (it crosses an inner knot, or
-/// is a point on one), or past their range in a direction that does not `continues`. In
-/// one that does ([`EndContinuation`]) a part past an end lies on the end piece continued,
-/// the same polynomial, so only the part within the range is looked at.
-pub(crate) fn crosses_a_knot(
-    knots: &[f64],
-    p: usize,
-    n: usize,
-    lo: f64,
-    hi: f64,
-    continues: bool,
-) -> bool {
-    if lo.is_nan() || hi.is_nan() || lo > hi {
-        return true;
-    }
-    let (lo, hi) = if continues {
-        let (first, last) = (knot(knots, p as isize), knot(knots, n as isize));
-        (lo.max(first).min(last), hi.min(last).max(first))
-    } else {
-        (lo, hi)
-    };
+/// is a point on one), or past their range.
+pub(crate) fn crosses_a_knot(knots: &[f64], p: usize, n: usize, lo: f64, hi: f64) -> bool {
     knot_cuts(knots, p, n, lo, hi, 0).map_or(true, |c| c.len() > 1)
 }
 
