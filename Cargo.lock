@@ -6141,6 +6141,7 @@ dependencies = [
  "solidcore-blend",
  "solidcore-deform",
  "solidcore-faceted",
+ "solidcore-forms",
  "solidcore-kernel",
  "solidcore-numerics",
  "solidcore-offset",
@@ -6193,6 +6194,14 @@ dependencies = [
 [[package]]
 name = "solidcore-failure"
 version = "0.1.0"
+
+[[package]]
+name = "solidcore-forms"
+version = "1.0.1"
+dependencies = [
+ "cad-geom",
+ "solidcore-kernel",
+]
 
 [[package]]
 name = "solidcore-kernel"
@@ -6758,6 +6767,7 @@ dependencies = [
 name = "solidcraft-gpu"
 version = "0.58.3"
 dependencies = [
+ "cad-geom",
  "image",
  "log",
  "naga",
