@@ -806,6 +806,7 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     let key = |id: &str| crate::ui_kit::chord_label(&crate::keymap::effective(app, id).unwrap_or_default());
     rows.push(row("save_as", &format!("{}…", tr!(app, "ui.save_as")), &key("file.save_as"), "save", shown));
     rows.push(row("save_all", tr!(app, "cmd.file.save_all"), &key("file.save_all"), "save", shown));
+    rows.push(row("file.copy_with_links", &format!("{}…", tr!(app, "cmd.file_copy_with_links")), "", "copy", shown && app.session.path.is_some()));
     rows.push(row("revert", tr!(app, "ui.revert_to_saved"), "", "open", shown && app.session.path.is_some()));
     // Package writes a new file on disk; the browser build has no folder to write it in.
     if !cfg!(target_arch = "wasm32") {
@@ -949,6 +950,7 @@ pub(crate) fn file_menu_row(id: &str) -> Option<&'static str> {
         "file.export_obj" => "file.export_obj",
         "file.export_urdf" => "file.export_urdf",
         "file.save_as" => "save_as",
+        "file.copy_with_links" => "file.copy_with_links",
         "file.package" => "package",
         "doc.open" => "open",
         _ => return None,
@@ -1005,6 +1007,7 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
         "pointcloud.insert" | "file.send_to_slicer" => app.start(id),
         "save" => FileAction::Save.run(app),
         "save_as" => FileAction::SaveAs.run(app),
+        "file.copy_with_links" => crate::copy_links_dialog::open(app),
         "package" => crate::dialogs_package::open(app),
         "save_all" => FileAction::SaveAll.run(app),
         "revert" => FileAction::Revert.run(app),
@@ -3527,6 +3530,9 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         }
     }
     if crate::params_dialog::cancel_on_escape(app, ctx) {
+        return;
+    }
+    if crate::copy_links_dialog::cancel_on_escape(app, ctx) {
         return;
     }
     if crate::view_tiles::cancel_placement_on_escape(app, ctx) {
@@ -7743,9 +7749,10 @@ mod app_bar_tests {
         // plugin's row at its foot is on screen without scrolling the menu.
         h.call("ui.resize", json!({"width":1600,"height":1600}));
         h.frames(3);
-        // The plugin slot is the File menu's last row, and Revert to Saved made the menu one row taller:
-        // in the default 1600 x 1000 window it would sit below the fold, so give the window room.
-        h.call("ui.resize", json!({"width":1600,"height":1200}));
+        // The plugin slot is the File menu's last row, and Revert to Saved and Copy Design with Links
+        // made the menu taller: in the default 1600 x 1000 window it would sit below the fold, so give
+        // the window room.
+        h.call("ui.resize", json!({"width":1600,"height":1300}));
         h.frames(3);
         h.step(&json!({"click":{"handle":"appbar:file"}})).unwrap();
         h.step(&json!({"widget":"Workshop helper · measure"})).unwrap();

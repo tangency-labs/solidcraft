@@ -111,6 +111,7 @@ pub mod fastener_rationalize;
 pub mod features;
 pub mod features_more;
 pub mod file;
+pub mod file_copy_links;
 pub mod file_library;
 pub mod file_locks;
 pub mod forms_prototype;
