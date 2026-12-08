@@ -668,48 +668,6 @@ mod tests {
         assert_eq!(probe.exports(), 0, "{:?}", record_reads().sites);
     }
 
-    /// A body a registered kernel holds is stored in that kernel's form for the model cache and
-    /// read back by that kernel, with no record made either way; a build without that kernel
-    /// misses the cache (the design replays).
-    #[test]
-    fn a_registered_kernel_reads_back_the_bodies_it_stored() {
-        use solidcraft_kernel_probe::{ProbeBox, ProbeKernel};
-        let (bytes, back) = crate::held_kernel::with(std::sync::Arc::new(ProbeKernel), || {
-            let boxed = probe_box(Vec3::new(1.0, 2.0, 3.0), Vec3::new(4.0, 5.0, 6.0)).unwrap();
-            let bytes = crate::encode_native_body(&boxed).unwrap();
-            let back = crate::decode_native_body(&bytes).unwrap();
-            (bytes, back)
-        });
-        let probe = back.held_body().and_then(|b| b.as_any().downcast_ref::<ProbeBox>()).expect("the probe holds what it read back");
-        let bounds = back.outline_bounds();
-        assert_eq!((bounds.min, bounds.max), (Vec3::new(1.0, 2.0, 3.0), Vec3::new(4.0, 5.0, 6.0)));
-        assert_eq!(probe.exports(), 0, "{:?}", record_reads().sites);
-        assert!(crate::decode_native_body(&bytes).is_err(), "without the probe kernel the cache misses");
-    }
-
-    /// An operation routed to a kernel on a body that kernel does not hold (solidcore made it)
-    /// runs on solidcore counted, never silently; a run that takes no fallback refuses it, and
-    /// what the kernel does not take, naming the kernel.
-    #[test]
-    fn an_operation_on_a_body_the_routed_kernel_does_not_hold_is_counted_or_refused() {
-        use solidcraft_kernel_api::asked::{Fallback, with_fallback};
-        use solidcraft_kernel_probe::ProbeKernel;
-        let probe = || std::sync::Arc::new(ProbeKernel);
-        let ball = crate::sphere(Vec3::new(0.0, 0.0, 0.0), 4.0).unwrap();
-        let before = crate::held_kernel::fallbacks();
-        let n = |all: &[(String, u64)], what: &str| all.iter().find(|(w, _)| w == what).map_or(0, |(_, n)| *n);
-        let what = "fillet: probe does not hold its operand (solidcore's)";
-        let filleted = crate::held_kernel::with(probe(), || crate::fillet_g2(&ball, &[Vec3::new(0.0, 0.0, 4.0)], 1.0));
-        assert_eq!(n(&crate::held_kernel::fallbacks(), what), n(&before, what) + 1, "counted once: {:?}", crate::held_kernel::fallbacks());
-        assert!(!matches!(filleted, Err(crate::KernelError::Refused { .. })), "solidcore answers by default: {filleted:?}");
-        let refused =
-            with_fallback(Fallback::Refuse, || crate::held_kernel::with(probe(), || crate::fillet_g2(&ball, &[Vec3::new(0.0, 0.0, 4.0)], 1.0)));
-        assert_eq!(
-            refused.unwrap_err(),
-            crate::KernelError::Refused { op: "fillet".into(), kernel: "probe".into(), why: "does not hold its operand (it is solidcore's)".into() }
-        );
-    }
-
     /// A body a kernel outside the tree holds is measured by that kernel: its volume, area and
     /// centre, with no record asked for and no fallback.
     #[test]

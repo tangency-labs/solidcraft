@@ -58,6 +58,8 @@ pub(crate) mod tests;
 pub mod align;
 pub mod annotation;
 pub mod appearance;
+pub mod assemble_mode;
+pub mod bend_notes;
 pub mod board_import;
 pub mod bom;
 pub mod browser;

@@ -21,12 +21,16 @@ macro_rules! planned {
 }
 
 pub(crate) mod annotation;
+pub(crate) mod annotation_check;
 pub(crate) mod annotation_mode;
+pub(crate) mod assemble_mode;
 pub mod assembly_stability;
+mod bend_notes;
 mod board_import;
 mod board_layers;
 mod bom;
 pub(crate) mod browser;
+pub use browser::camera_of as named_view_camera;
 mod cam;
 #[cfg(test)]
 mod cam_tests;
@@ -279,7 +283,7 @@ pub(crate) mod motion;
 mod motion_simulate;
 mod named_selection;
 mod notes;
-mod open_saved_model;
+pub(crate) mod open_saved_model;
 mod parts;
 mod plugin;
 #[cfg(test)]
@@ -849,8 +853,11 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(browser::COMMANDS.iter());
     v.extend(remove_history::COMMANDS.iter());
     v.extend(notes::COMMANDS.iter());
+    v.extend(bend_notes::COMMANDS.iter());
     v.extend(annotation::COMMANDS.iter());
+    v.extend(annotation_check::COMMANDS.iter());
     v.extend(annotation_mode::COMMANDS.iter());
+    v.extend(assemble_mode::COMMANDS.iter());
     v.extend(markups::COMMANDS.iter());
     v.extend(delete::COMMANDS.iter());
     v.extend(edit::COMMANDS.iter());

@@ -35,17 +35,25 @@ pub use solidcore_record as record;
 
 pub mod affine;
 pub mod asked;
+pub mod assembly;
+pub mod body_values;
+pub mod brep_values;
 pub mod continuity;
 pub mod curves;
 pub mod developables;
 pub mod dxf;
+pub mod error;
+pub mod eval;
 pub mod exact;
 pub mod exchange;
 pub mod face_sources;
+pub mod face_surface;
 pub mod faces;
+pub mod fit;
 pub mod foot_blend;
 pub mod hatch;
 pub mod held;
+pub mod history;
 pub mod lines;
 pub mod modelling;
 pub mod nets;
@@ -71,6 +79,7 @@ pub use continuity::{Construction, Continuity, ContinuityLevels, NotBuilt, Shipp
 pub use curves::{CurveAt, CurveOrder, CurveRefused, CurveSample, Curves};
 pub use developables::{DevelopRefused, Developables, FlatEdge};
 pub use dxf::Dxf;
+pub use error::KernelError;
 pub use exact::{ExactAssembled, ExactBody, ExactBound, ExactEdge, ExactExported, ExactFace, ExactHistory, ExactKind, ExactUse};
 pub use exchange::{Exchange, StepRefused};
 pub use foot_blend::FootBlends;
@@ -191,6 +200,8 @@ pub enum OpKind {
     Profiles,
     /// A face's control net read for a client to show ([`ControlNets`]).
     ControlNets,
+    /// A body built face by face from a record taken apart ([`assembly`]).
+    Assemble,
 }
 
 impl OpKind {
@@ -230,6 +241,7 @@ impl OpKind {
         OpKind::Runtime,
         OpKind::Profiles,
         OpKind::ControlNets,
+        OpKind::Assemble,
     ];
 
     /// The operation's stable name, as the support matrix and route files spell it.
@@ -269,6 +281,7 @@ impl OpKind {
             OpKind::Runtime => "runtime",
             OpKind::Profiles => "profiles",
             OpKind::ControlNets => "control_nets",
+            OpKind::Assemble => "assemble",
         }
     }
 
