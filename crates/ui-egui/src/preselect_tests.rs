@@ -5542,10 +5542,7 @@ fn every_axis_kind_reopens_its_form_and_ok_keeps_its_references() {
 fn axis_through_two_points_edit_replaces_only_the_picked_point() {
     let mut h = crate::scenario::Harness::new();
     h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
-    let made = h
-        .app
-        .run("construct.axis.two_points", json!({"a": {"vertex": [0, 0, 0]}, "b": {"point": [40, 30, 20]}, "name": "Brace"}))
-        .unwrap();
+    let made = h.app.run("construct.axis.two_points", json!({"a": {"vertex": [0, 0, 0]}, "b": {"point": [40, 30, 20]}, "name": "Brace"})).unwrap();
     h.app.edit_feature(made["feature"].as_u64().unwrap());
     h.frames(1);
     {
@@ -5570,10 +5567,7 @@ fn axis_through_two_points_edit_in_a_moved_component_keeps_its_points() {
     let mut h = crate::scenario::Harness::new();
     h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
     h.app.run("occurrence.move", json!({"occurrence": "Part:1", "translate": [50, 20, 0]})).unwrap();
-    let made = h
-        .app
-        .run("construct.axis.two_points", json!({"a": {"point": [50, 20, 0]}, "b": {"point": [60, 20, 10]}, "name": "Brace"}))
-        .unwrap();
+    let made = h.app.run("construct.axis.two_points", json!({"a": {"point": [50, 20, 0]}, "b": {"point": [60, 20, 10]}, "name": "Brace"})).unwrap();
     let before = h.app.session.doc.to_json();
     h.app.edit_feature(made["feature"].as_u64().unwrap());
     h.frames(1);
