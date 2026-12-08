@@ -98,7 +98,9 @@ fn a_list_unions_level_by_level() {
 /// #26689: the join of 40 patterned thread coils. Its first 12 bodies meet at the last level
 /// of `union_all` as these two bodies (96 and 36 faces), whose coils cross. `boolean` unites
 /// them; `union_all` refused them with "the end vertex given has no shell in the region given".
-/// Both must build the same body.
+/// Both must build the same body. The list in the other order copies faces the other way and
+/// builds other faces, so it must enclose the same volume; that volume lies between the larger
+/// body's and the sum of both, as the coils overlap.
 #[test]
 fn union_all_unites_two_crossing_coil_stacks_as_boolean_does() {
     all_fixes();
@@ -116,6 +118,7 @@ fn union_all_unites_two_crossing_coil_stacks_as_boolean_does() {
         ]
     };
     let [a, b] = pair();
+    let (va, vb) = (volume(&a), volume(&b));
     let by_boolean = boolean(a, b, BooleanOp::Union).unwrap().unwrap();
     let by_list = union_all(pair().into()).unwrap_or_else(|e| panic!("union_all: {e:?}"));
     assert_eq!(by_list.solid_count().unwrap(), 1);
@@ -123,6 +126,12 @@ fn union_all_unites_two_crossing_coil_stacks_as_boolean_does() {
     assert!(report.is_valid(), "{}", report.text);
     assert_eq!(by_list.counts().unwrap(), by_boolean.counts().unwrap());
     assert!(near(volume(&by_list), volume(&by_boolean)));
+    let v = volume(&by_list);
+    assert!(va.max(vb) < v && v < va + vb, "{v} against {va} and {vb}");
+    let [a, b] = pair();
+    let reversed = union_all(vec![b, a]).unwrap_or_else(|e| panic!("union_all b, a: {e:?}"));
+    assert_eq!(reversed.solid_count().unwrap(), 1);
+    assert!(near(volume(&reversed), v));
 }
 
 /// #27212: a torus of radii 300 and 80 about z cut by a box over y > -1e-5, whose face passes
