@@ -2670,7 +2670,7 @@ fn loop_groups(tree: &Tree, closing: &[u64], asm: &Assembly, linked: &BTreeSet<(
 /// loop. The newest loop stands for its group: each value leads to the first loop that touched it
 /// and each loop to a later one of its group, so a loop finds the groups it shares a value with
 /// without testing every group, and each loop's sets join its group's once, at the end (#27953).
-fn group_loops(mut loops: Vec<(u64, BTreeSet<u64>, BTreeSet<(u64, usize)>)>) -> Vec<Group> {
+fn group_loops(loops: Vec<(u64, BTreeSet<u64>, BTreeSet<(u64, usize)>)>) -> Vec<Group> {
     /// The newest loop of `k`'s group, pointing each loop on the way two steps further.
     fn newest(up: &mut [usize], mut k: usize) -> usize {
         while let Some(&next) = up.get(k).filter(|&&next| next != k) {
@@ -2719,12 +2719,14 @@ fn group_loops(mut loops: Vec<(u64, BTreeSet<u64>, BTreeSet<(u64, usize)>)>) -> 
         let (mut members, mut around, mut touches) = (Vec::new(), BTreeSet::new(), BTreeSet::new());
         let mut stack = vec![k];
         while let Some(m) = stack.pop() {
-            let Some((id, a, t)) = loops.get_mut(m) else { continue };
+            let Some((id, a, t)) = loops.get(m) else { continue };
             #[cfg(test)]
             tests::COPIES.with(|n| n.set(n.get() + 1 + a.len() + t.len()));
             members.push(*id);
-            around.append(a);
-            touches.append(t);
+            // Each element inserted on its own: `append` would rebuild the group's growing sets
+            // for every loop of a long chain.
+            around.extend(a.iter().copied());
+            touches.extend(t.iter().copied());
             if let Some(next) = joined.get(m) {
                 stack.extend(next.iter().rev());
             }
