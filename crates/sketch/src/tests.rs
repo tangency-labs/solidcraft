@@ -1214,7 +1214,8 @@ fn issue_28810_sketch(side_x: Option<f64>) -> Sketch {
     line(&mut sk, 11, 12, false);
     line(&mut sk, 1, 12, false);
     line(&mut sk, 11, 2, false);
-    for (a, apex, b, rho) in [(13, 15, 14, 0.4186404614567351), (14, 17, 16, 0.4186404614567351), (16, 19, 18, 0.4186404614567351), (20, 22, 21, 0.4270509831238194)]
+    for (a, apex, b, rho) in
+        [(13, 15, 14, 0.4186404614567351), (14, 17, 16, 0.4186404614567351), (16, 19, 18, 0.4186404614567351), (20, 22, 21, 0.4270509831238194)]
     {
         sk.add_curve(CurveKind::Conic { a: id[a], b: id[b], apex: id[apex], rho }, None).unwrap();
     }
