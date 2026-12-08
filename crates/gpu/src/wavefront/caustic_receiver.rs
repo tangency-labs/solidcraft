@@ -316,16 +316,15 @@ impl Fixture {
     }
 
     pub(super) fn validate(&self, scene: &ProductScene, request: &ImageRequest, opts: JobOptions) -> Result<()> {
-        if let Some((step, _)) = &self.adaptive {
-            if request.width != 408
+        if let Some((step, _)) = &self.adaptive
+            && (request.width != 408
                 || request.height != 312
                 || opts.samples != 96
                 || ![587, 1091].contains(&opts.seed)
                 || opts.lens.is_some()
-                || adaptive_pilot_camera(*step) != Some(request.camera)
-            {
-                return Err(invalid("adaptive fixture requires its exact pilot camera and a disjoint production seed"));
-            }
+                || adaptive_pilot_camera(*step) != Some(request.camera))
+        {
+            return Err(invalid("adaptive fixture requires its exact pilot camera and a disjoint production seed"));
         }
         let opus = !matches!(self.screen, Screen::LegacyX);
         if opus
@@ -342,9 +341,9 @@ impl Fixture {
         let body = match (self.screen, scene.meshes.as_slice()) {
             (Screen::OpusPairedY { geometry }, [receiver, rotor]) => {
                 let t = solidcraft_render::transmission::Transmission::new(super::Vec3::new(0.0008, 0.0008, 0.0008), None)
-                    .expect("constant valid transmission");
+                    .map_err(|e| scene_error(format!("invalid calibrated rotor transmission: {e}")))?;
                 let surface = solidcraft_viewport::surface::OpaqueSurface::new(super::Vec3::new(0., 0., 0.), 0., 0.5, 1.52)
-                    .expect("constant valid glass surface");
+                    .map_err(|e| scene_error(format!("invalid calibrated rotor surface: {e}")))?;
                 if rotor.name != "Rotor - twelve facet convex glass"
                     || rotor.opacity != 1.0
                     || rotor.surface != Some(surface)
