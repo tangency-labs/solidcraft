@@ -207,7 +207,7 @@ pub fn chosen_line_colours(prefs: &crate::prefs::Prefs) -> LineColours {
 pub fn line_colours(prefs: &crate::prefs::Prefs, t: &Tokens, colour: SheetColour, dark: bool) -> Option<[Color32; 4]> {
     let [hidden, centre, line, text, _note] = colour.lines(t, dark)?.map(|c| [c.r(), c.g(), c.b()]);
     let theme = SheetLines { hidden, centre, line, text };
-    Some(theme.with(chosen_line_colours(prefs).all()).all().map(|[r, g, b]| Color32::from_rgb(r, g, b)))
+    Some(theme.with(chosen_line_colours(prefs).all()).all().map(crate::theme::model_color))
 }
 
 /// Points per paper millimetre at 100 %: (96 / 25.4) × `calibration` / `zoom_factor` (the UI scale),
