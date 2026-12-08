@@ -75,6 +75,12 @@ impl<'a> Query<'a> {
         None
     }
 
+    /// How far `p` is from edge `e`, from its points: none, in the stub build.
+    #[must_use]
+    pub fn edge_distance_from(&self, _e: usize, _points: &[(f64, Vec3)], _p: Vec3) -> Option<f64> {
+        None
+    }
+
     /// The parameters of `p` on face `f`: none, in the stub build.
     #[must_use]
     pub fn face_uv(&self, _f: usize, _p: Vec3, _accept: f64) -> Option<[f64; 2]> {

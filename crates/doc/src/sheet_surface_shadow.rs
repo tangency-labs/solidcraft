@@ -23,6 +23,7 @@
 //! the sheet's outline, and walls whose shapes in the flat overlap.
 
 use solidcraft_geom::prelude::*;
+use std::cell::OnceCell;
 use std::collections::BTreeSet;
 use std::f64::consts::{PI, TAU};
 
@@ -330,6 +331,12 @@ fn same_surface(a: (Option<FaceSurface>, &RecordFace), b: (Option<FaceSurface>, 
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many outline edges [`walls`] has sampled on this thread.
+    static SAMPLED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The faces of `now` a cut made: those not within the faces of `was` on their surface. A cut only
 /// takes material away, so a face it left lies within a face it was part of; a face it made may
 /// lie on a surface `was` has (a slot beside an earlier one, its end on the same plane), but not
@@ -366,10 +373,21 @@ pub(crate) fn walls(was: &Body, now: &Body, tol: f64) -> Vec<usize> {
                 return true;
             }
             let outline: Vec<usize> = under.iter().flat_map(|(_, loops)| edges_of(loops)).collect();
+            // Each outline edge is sampled once, when first measured from, not once per edge of
+            // `face`: the points `edge_distance` would take, so the same distances.
+            let sampled: Vec<OnceCell<Option<Vec<(f64, Vec3)>>>> = outline.iter().map(|_| OnceCell::new()).collect();
+            let near = |o: usize, points: &OnceCell<Option<Vec<(f64, Vec3)>>>, p: Vec3| {
+                let points = points.get_or_init(|| {
+                    #[cfg(test)]
+                    SAMPLED.with(|n| n.set(n.get() + 1));
+                    qa.edge_points(o, sag)
+                });
+                points.as_deref().and_then(|points| qa.edge_distance_from(o, points, p)).is_some_and(|d| d <= sag)
+            };
             edges_of(&face.loops).into_iter().any(|e| {
                 let Some([t0, t1]) = qb.edge_interval(e) else { return false };
                 let Some((middle, _)) = qb.edge_at(e, 0.5 * (t0 + t1)) else { return false };
-                if outline.iter().any(|o| qa.edge_distance(*o, middle, sag).is_some_and(|d| d <= sag)) {
+                if outline.iter().zip(&sampled).any(|(o, points)| near(*o, points, middle)) {
                     return false;
                 }
                 let points = qb.edge_points(e, sag).unwrap_or_default();
@@ -1263,5 +1281,80 @@ mod tests {
         let groups = components(&q, &all).expect("faces of the record");
         assert_eq!(groups.len(), 1, "a box's faces all meet: {groups:?}");
         assert_eq!(groups.iter().map(Vec::len).sum::<usize>(), all.len());
+    }
+
+    /// The walls a cut leaves, each outline edge sampled once per face, not once per edge of the
+    /// face measured from it (#28830).
+    mod sampled_once {
+        use super::super::{SAMPLED, same_surface, walls};
+        use cad_values::Vec3;
+        use solidcraft_feature_sheet_metal::Query;
+        use solidcraft_kernel::api::record::brep::{Loop as Bounds, Surface};
+        use solidcraft_kernel::{Body, BoolOp, boolean, box_solid, cylinder, face_surface};
+
+        /// [`walls`] before #28830, every distance sampling its outline edge again; with how many
+        /// edges it sampled.
+        fn walls_before(was: &Body, now: &Body, tol: f64) -> (Vec<usize>, usize) {
+            let (qa, qb) = (Query::of(was), Query::of(now));
+            let (sag, accept) = ((was.size() * 1e-4).max(1e-4), tol * 10.0);
+            let bounds = |b: &Body| b.exact_bounds().unwrap_or_else(|_| b.outline_bounds());
+            let region = bounds(was).union(&bounds(now));
+            let edges_of = |loops: &[Bounds]| -> Vec<usize> {
+                let edges = loops.iter().filter_map(|l| if let Bounds::Edges { edges } = l { Some(edges) } else { None });
+                edges.flatten().map(|oe| oe.edge as usize).collect()
+            };
+            let old: Vec<_> = qa.record().faces.iter().enumerate().map(|(f, face)| (face_surface(was, f), face)).collect();
+            let sampled = std::cell::Cell::new(0);
+            let made = qb.record().faces.iter().enumerate().filter(|(f, face)| {
+                let here = (face_surface(now, *f), *face);
+                let under: Vec<usize> = (0..old.len()).filter(|o| same_surface(here, old[*o], tol, &region)).collect();
+                if under.is_empty() {
+                    return true;
+                }
+                let outline: Vec<usize> = under.iter().flat_map(|o| edges_of(&old[*o].1.loops)).collect();
+                edges_of(&face.loops).into_iter().any(|e| {
+                    let Some([t0, t1]) = qb.edge_interval(e) else { return false };
+                    let Some((middle, _)) = qb.edge_at(e, 0.5 * (t0 + t1)) else { return false };
+                    let near = |o: &usize| {
+                        sampled.set(sampled.get() + 1);
+                        qa.edge_distance(*o, middle, sag).is_some_and(|d| d <= sag)
+                    };
+                    if outline.iter().any(near) {
+                        return false;
+                    }
+                    let points = qb.edge_points(e, sag).unwrap_or_default();
+                    let inner: Vec<Vec3> = match points.get(1..points.len().saturating_sub(1)) {
+                        Some(inner) if !inner.is_empty() => inner.iter().map(|(_, p)| *p).collect(),
+                        _ => vec![middle],
+                    };
+                    !inner.iter().all(|p| under.iter().any(|o| qa.face_contains(*o, *p, accept)))
+                })
+            });
+            (made.map(|(f, _)| f).collect(), sampled.get())
+        }
+
+        /// A 2 mm plate with a row of eight holes, then eight more beside them: the walls found are
+        /// the ones found before, the new holes' and no others, for a fraction of the samplings.
+        #[test]
+        fn walls_sample_each_outline_edge_once() {
+            let cut = |a: Body, x: f64, y: f64| {
+                let tool = cylinder(Vec3::new(x, y, -1.0), Vec3::Z, 2.0, 4.0).expect("a hole");
+                boolean(&a, &tool, BoolOp::Cut).expect("the cut").expect("a plate is left")
+            };
+            let xs: Vec<f64> = (1..=8).map(|i| f64::from(i) * 10.0).collect();
+            let plate = box_solid(Vec3::ZERO, Vec3::new(90.0, 20.0, 2.0)).expect("plate");
+            let was = xs.iter().fold(plate, |b, x| cut(b, *x, 6.0));
+            let now = xs.iter().fold(was.clone(), |b, x| cut(b, *x, 14.0));
+            let tol = (was.size() * 1e-7).clamp(1e-7, 1e-3);
+            let (before, sampled_before) = walls_before(&was, &now, tol);
+            SAMPLED.with(|n| n.set(0));
+            let found = walls(&was, &now, tol);
+            let sampled = SAMPLED.with(std::cell::Cell::get);
+            assert_eq!(found, before);
+            let plane = |f: &usize| matches!(now.record().faces[*f].surface, Surface::Plane { .. } | Surface::PlaneThrough { .. });
+            assert!(!found.is_empty() && !found.iter().any(plane), "{found:?}");
+            println!("walls: {sampled} outline edges sampled, {sampled_before} before");
+            assert!(sampled * 3 <= sampled_before, "sampled {sampled}, before {sampled_before}");
+        }
     }
 }

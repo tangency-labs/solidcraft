@@ -163,6 +163,14 @@ impl<'a> Query<'a> {
         self.inner.edge_distance(e, vec3(p), sag)
     }
 
+    /// As [`Query::edge_distance`], from `points`, the edge's own [`Query::edge_points`] taken
+    /// once by a caller measuring many points from one edge: the same answer, bit for bit.
+    #[must_use]
+    pub fn edge_distance_from(&self, e: usize, points: &[(f64, Vec3)], p: Vec3) -> Option<f64> {
+        self.inner
+            .edge_distance_from(e, points.iter().map(|(t, q)| (*t, vec3(*q))), vec3(p))
+    }
+
     /// The parameters on face `f` of `p`, a point within `accept` mm of its surface.
     #[must_use]
     pub fn face_uv(&self, f: usize, p: Vec3, accept: f64) -> Option<[f64; 2]> {

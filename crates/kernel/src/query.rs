@@ -106,6 +106,13 @@ impl<'a> Query<'a> {
         kernel().query_edge_distance(&self.form, e, p, sag)
     }
 
+    /// As [`Query::edge_distance`], from `points`, the edge's own [`Query::edge_points`] taken
+    /// once by a caller measuring many points from one edge: the same answer, bit for bit.
+    #[must_use]
+    pub fn edge_distance_from(&self, e: usize, points: &[(f64, Vec3)], p: Vec3) -> Option<f64> {
+        kernel().query_edge_distance_from(&self.form, e, points, p)
+    }
+
     /// The parameters on face `f` of `p`, a point within `accept` mm of its surface.
     #[must_use]
     pub fn face_uv(&self, f: usize, p: Vec3, accept: f64) -> Option<[f64; 2]> {
