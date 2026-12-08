@@ -325,7 +325,7 @@ pub(super) fn pack_lights(studio: Option<&Studio>) -> Result<Vec<u8>> {
                     }
                     (position, radiance, half_u, half_v, area)
                 }
-                Light::Punctual { .. } => unreachable!("already packed punctual emitter"),
+                Light::Punctual { .. } => return Err("punctual emitter reached the area light packing".into()),
             };
             if !bounded(pos) || !nonnegative(rgb) {
                 return Err("invalid light position, intensity or radiance".into());
@@ -362,7 +362,10 @@ impl Device {
         Self::open_with_storage_buffers(6)
     }
     pub(super) fn open_normal() -> Result<Self> {
-        Self::open_device(8, 6)
+        Self::open_device(8, 6, false)
+    }
+    pub(super) fn open_tiled_final() -> Result<Self> {
+        Self::open_device(8, 6, true)
     }
     pub(super) fn open_importance_lights() -> Result<Self> {
         let mut engine = Self::open_normal()?;
@@ -380,14 +383,22 @@ impl Device {
         Self::open_with_storage_buffers(7)
     }
     fn open_with_storage_buffers(storage_buffers: u32) -> Result<Self> {
-        Self::open_device(storage_buffers, storage_buffers)
+        Self::open_device(storage_buffers, storage_buffers, false)
     }
-    fn open_device(preferred: u32, minimum: u32) -> Result<Self> {
+    fn open_device(preferred: u32, minimum: u32, tiled_final: bool) -> Result<Self> {
         let policy = crate::env::policy()?;
         let (adapter, _) =
             solidcraft_viewport_gpu::select::pick_path(policy, |_| true).ok_or("no Vulkan or Metal device satisfies SOLIDCRAFT_GPU policy")?;
         let mut limits = wgpu::Limits::downlevel_defaults();
         limits.max_storage_buffers_per_shader_stage = preferred.min(adapter.limits().max_storage_buffers_per_shader_stage).max(minimum);
+        if tiled_final {
+            // Request a larger binding envelope only on the experimental Final
+            // device; this request does not allocate or relax job admission.
+            let supported = adapter.limits();
+            let binding = supported.max_storage_buffer_binding_size.min(supported.max_buffer_size).min(256 << 20);
+            limits.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size.max(binding);
+            limits.max_buffer_size = limits.max_buffer_size.max(binding);
+        }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("SolidCraft experimental wavefront"),
             required_limits: limits,
@@ -495,7 +506,11 @@ impl Device {
         let mut result = Vec::new();
         result.try_reserve_exact(rays.len())?;
         for p in mapped.as_chunks::<32>().0 {
-            let word = |i: usize| u32::from_le_bytes(p[i * 4..(i + 1) * 4].try_into().unwrap());
+            let mut words = [0u32; 8];
+            for (w, b) in words.iter_mut().zip(p.as_chunks::<4>().0) {
+                *w = u32::from_le_bytes(*b);
+            }
+            let word = |i: usize| words[i];
             let point = [0, 1, 2].map(|i| f32::from_bits(word(i)));
             let ordinal = word(5);
             if word(6) != 0 || ordinal == 0 || point.into_iter().any(|v| !v.is_finite()) {
