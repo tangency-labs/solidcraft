@@ -1,5 +1,6 @@
 //! A drawing tool as its own card: the tool's icon and name at the top, its fields through the
-//! shared form renderer, Cancel and OK at the bottom. It floats on the side the drawing's panel
+//! shared form renderer, its actions at the bottom (D08: an editor's Cancel, Apply and OK, a placing
+//! tool's Finish). It floats on the side the drawing's panel
 //! docks to and can be dragged, as Redefine Sketch Plane's card does
 //! (`sketch_attachment_ui::panel`). Escape and the close button are Cancel. A carded tool
 //! ([`super::panels::Tool::carded`]) is not shown in the drawing's docked panel as well.
@@ -16,12 +17,12 @@ pub(crate) struct Card<'a> {
     /// The command whose icon heads the card.
     pub(crate) command: &'a str,
     pub(crate) title: &'a str,
-    /// Whether OK can be pressed.
-    pub(crate) valid: bool,
+    /// The buttons at the bottom, and whether the accepting one can be pressed.
+    pub(crate) actions: ToolActions<'a>,
 }
 
-/// Draws `card` this frame, with `body` filling its fields. The answer: OK or Cancel, or none
-/// while the card stays open.
+/// Draws `card` this frame, with `body` filling its fields. The answer: the button pressed (OK,
+/// Apply or Cancel), or none while the card stays open.
 pub(crate) fn show(
     app: &mut SolveApp,
     ctx: &egui::Context,
@@ -42,7 +43,7 @@ pub(crate) fn show(
     let panel = ui_kit::Panel::new(card.title, egui::Id::unique(card.key), anchor, drag_bounds, side, frame);
     let spec = solidcraft_engine::find_command(card.command);
     let header = ToolHeader { icon: spec.as_ref().map_or("", |s| s.icon), title: card.title };
-    let host = ToolHost::new(panel, header, ToolActions::confirm(card.valid), card.key, moved, docked);
+    let host = ToolHost::new(panel, header, card.actions, card.key, moved, docked);
     let mut answer = None;
     let mut painted = false;
     let response = host.panel.window(ctx).show(ctx, |ui| {
@@ -51,11 +52,7 @@ pub(crate) fn show(
             desktop_fields(ui, |fields| body(app, fields));
             ui_kit::ComputeStatus { text: None, busy: false, applying: false }
         });
-        if closed || action == ui_kit::Action::Cancel {
-            answer = Some(ui_kit::Action::Cancel);
-        } else if action == ui_kit::Action::Ok {
-            answer = Some(ui_kit::Action::Ok);
-        }
+        answer = if closed { Some(ui_kit::Action::Cancel) } else { Some(action).filter(|action| *action != ui_kit::Action::None) };
     });
     // The card covers the sheet under it, as a model tool's card covers the view.
     app.viewport.dialog_rect = response.filter(|_| painted).map(|r| r.response.rect);
