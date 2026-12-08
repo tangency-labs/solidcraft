@@ -2174,7 +2174,8 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
     let to_object = p.get("to").is_some();
     let (to, to_ref) = object_param(s, p.get("to"), cmd, "to", "on the face, vertex or point to extrude to")?;
     let (from, from_ref) = object_param(s, p.get("from"), cmd, "from", "on the face or point to start from")?;
-    let distance = if through_all || to_object || to_next_given(p) { expr(p, "distance").unwrap_or_else(|| "0".into()) } else { req_expr(cmd, p, "distance")? };
+    let distance =
+        if through_all || to_object || to_next_given(p) { expr(p, "distance").unwrap_or_else(|| "0".into()) } else { req_expr(cmd, p, "distance")? };
     check_expr(s, &distance, Kind::Length, cmd, "distance")?;
     let taper = expr(p, "taper");
     if let Some(t) = &taper {

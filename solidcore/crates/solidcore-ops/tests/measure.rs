@@ -1686,7 +1686,10 @@ fn a_face_normal_angle_interval_holds_every_normal_s_angle() {
     let tilt = 0.463_647_609_000_806_1;
     for (whole, want) in [
         (make_cylinder([0.0; 3], 5.0, 20.0).unwrap(), PI / 2.0),
-        (solidcore_ops::make_cone([0.0; 3], 10.0, 5.0, 10.0).unwrap(), PI / 2.0 - tilt),
+        (
+            solidcore_ops::make_cone([0.0; 3], 10.0, 5.0, 10.0).unwrap(),
+            PI / 2.0 - tilt,
+        ),
     ] {
         let (_, order) = whole.to_record().unwrap();
         let side = (0..order.faces.len())
@@ -1697,13 +1700,21 @@ fn a_face_normal_angle_interval_holds_every_normal_s_angle() {
                 .face_normal_angle_interval(&order, side, d)
                 .unwrap()
                 .unwrap();
-            assert!(lo <= want && want <= hi && hi - lo < 1e-9, "{lo} {hi} {want}");
+            assert!(
+                lo <= want && want <= hi && hi - lo < 1e-9,
+                "{lo} {hi} {want}"
+            );
         }
     }
     // A pointed tip, (r, z) from (10, 10) to the apex (0, 20): from down its normals are
     // all three eighths of a turn.
     use solidcore_ops::sweep::{revolve, Curve};
-    let pts = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 0.0, 10.0], [0.0, 0.0, 20.0]];
+    let pts = [
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, 0.0, 10.0],
+        [0.0, 0.0, 20.0],
+    ];
     let lines: Vec<Curve> = (0..pts.len())
         .map(|i| Curve::Line {
             start: pts[i],
@@ -1720,7 +1731,8 @@ fn a_face_normal_angle_interval_holds_every_normal_s_angle() {
         .collect();
     let want = 0.75 * PI;
     assert!(
-        got.iter().any(|&[lo, hi]| lo <= want && want <= hi && hi - lo < 1e-9),
+        got.iter()
+            .any(|&[lo, hi]| lo <= want && want <= hi && hi - lo < 1e-9),
         "{got:?}"
     );
 }

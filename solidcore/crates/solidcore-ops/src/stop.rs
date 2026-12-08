@@ -820,17 +820,16 @@ pub fn extrude_to_next(
     let inside = intersect_copies(&cur, &material)?;
     let air = air.map(starting).transpose()?.flatten();
     let inside = inside.map(starting).transpose()?.flatten();
-    let (kept, is_inside) = match (air, inside) {
-        (Some(_), Some(_)) => return Ok(ToNext::Mixed),
-        (Some(k), None) => (k, false),
-        (None, Some(k)) => (k, true),
-        (None, None) => {
-            return Err(Error::Internal(
+    let (kept, is_inside) =
+        match (air, inside) {
+            (Some(_), Some(_)) => return Ok(ToNext::Mixed),
+            (Some(k), None) => (k, false),
+            (None, Some(k)) => (k, true),
+            (None, None) => return Err(Error::Internal(
                 "extrude_to_next: no piece of the prism's start cap is left in air or in material"
                     .into(),
-            ))
-        }
-    };
+            )),
+        };
     let Kept {
         body,
         record,
@@ -855,7 +854,9 @@ pub fn extrude_to_next(
     let mut hit = BTreeSet::new();
     for &f in &faces {
         let origin = origins.get(f).ok_or_else(|| {
-            Error::Internal("extrude_to_next: a face comes from neither the prism nor a body".into())
+            Error::Internal(
+                "extrude_to_next: a face comes from neither the prism nor a body".into(),
+            )
         })?;
         if origin.start || (!origin.prism.is_empty() && origin.body.is_empty()) {
             continue;
@@ -893,7 +894,9 @@ pub fn extrude_to_next(
         })
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| {
-            Error::Internal("extrude_to_next: a face comes from neither the prism nor a body".into())
+            Error::Internal(
+                "extrude_to_next: a face comes from neither the prism nor a body".into(),
+            )
         })?;
     Ok(ToNext::Stopped(Next {
         record: part.brep,
@@ -954,7 +957,6 @@ fn starting(body: Body) -> Result<Option<Kept>> {
         faces,
     }))
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -1401,7 +1403,10 @@ mod tests {
         let round = make_cylinder([0.0, 0.0, -20.0], 7.0, 50.0).unwrap();
         let cone = make_cone([0.0; 3], 10.0, 5.0, 10.0).unwrap();
         let (v, hit, _) = kept(next_of(&round, &[&cone], down));
-        assert!(close(v, 3092.0 * std::f64::consts::PI / 3.0) && hit == [0], "{v}");
+        assert!(
+            close(v, 3092.0 * std::f64::consts::PI / 3.0) && hit == [0],
+            "{v}"
+        );
         // The prism and the bodies are unchanged.
         assert_eq!(slab.counts().unwrap()[0], 6);
     }
@@ -1439,8 +1444,15 @@ mod tests {
         match next_of(&column, &[&half, &lid], up) {
             ToNext::RunsOnPast { body, face } => {
                 assert_eq!(body, 0);
-                let angle = half.face_normal_angle_interval(&order, face, up).unwrap().unwrap();
-                assert!(angle[0] < std::f64::consts::FRAC_PI_2, "{angle:?} {}", record.faces.len());
+                let angle = half
+                    .face_normal_angle_interval(&order, face, up)
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    angle[0] < std::f64::consts::FRAC_PI_2,
+                    "{angle:?} {}",
+                    record.faces.len()
+                );
             }
             t => panic!("{t:?}"),
         }

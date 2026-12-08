@@ -164,7 +164,13 @@ pub(super) fn local_geometry(f: &Feature, components: &HashMap<u64, u64>) -> boo
                 to_snapped_face: _,
                 to_next,
             } = extent;
-            to.is_none() && from.is_none() && !through_all && !through_all2 && !to_next && to2.is_none() && components.get(&sketch.0) == Some(&f.component)
+            to.is_none()
+                && from.is_none()
+                && !through_all
+                && !through_all2
+                && !to_next
+                && to2.is_none()
+                && components.get(&sketch.0) == Some(&f.component)
         }
         _ => false,
     }
