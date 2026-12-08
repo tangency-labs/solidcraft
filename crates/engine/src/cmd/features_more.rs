@@ -1006,7 +1006,7 @@ fn edge_mid(st: &solidcraft_doc::ModelState, at: Vec3) -> Option<Vec3> {
         let Some(b) = st.bodies.get(i) else { continue };
         let Ok(edges) = b.body.edges((b.body.size() * 2e-3).max(1e-3)) else { continue };
         #[cfg(test)]
-        snap_tests::count_sampled(edges.len());
+        tests::count_sampled(edges.len());
         for (k, e) in edges.iter().enumerate() {
             let de = d(e);
             if best.is_none_or(|(near, bi, bk, _)| de.total_cmp(&near).then((i, k).cmp(&(bi, bk))).is_lt()) {
@@ -1055,10 +1055,6 @@ fn box_floor(b: &solidcraft_geom::Aabb3, at: Vec3) -> Option<f64> {
     let (x, y, z) = (gap(b.min.x, b.max.x, at.x), gap(b.min.y, b.max.y, at.y), gap(b.min.z, b.max.z, at.z));
     Some((x * x + y * y + z * z).sqrt() - (scale * 1e-6 + 1e-9))
 }
-
-#[cfg(test)]
-#[path = "features_more_snap_tests.rs"]
-mod snap_tests;
 
 fn boundary_fill(s: &mut Session, p: &Value) -> Result<Value> {
     super::extrude_component::construct(s, p, "solid.boundary_fill", boundary_fill_body)
