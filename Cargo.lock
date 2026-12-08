@@ -6402,6 +6402,7 @@ version = "0.58.2"
 name = "solidcraft-doc"
 version = "0.58.2"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "log",
  "serde",
@@ -6449,6 +6450,7 @@ name = "solidcraft-engine"
 version = "0.58.2"
 dependencies = [
  "backtrace",
+ "cad-geom",
  "cad-values",
  "craft-plugin",
  "craft-plugin-wasm",
@@ -6843,6 +6845,7 @@ dependencies = [
 name = "solidcraft-kernel-services"
 version = "0.58.2"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "solidcore-ops",
  "solidcore-record",
@@ -7182,6 +7185,7 @@ dependencies = [
 name = "solidcraft-viewport"
 version = "0.58.2"
 dependencies = [
+ "cad-geom",
  "cad-mesh",
  "cad-values",
  "image",
