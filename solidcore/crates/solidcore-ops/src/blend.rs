@@ -584,6 +584,8 @@ pub enum Refusal {
         at: Option<[f64; 3]>,
         /// Whether a setback of `least` builds the corner.
         builds: bool,
+        /// [`Error::SetbackTooShort::rails_cross`].
+        rails_cross: Option<f64>,
     },
     /// [`Error::NoRoom`]: larger than its faces allow, unsized.
     NoRoom,
@@ -619,11 +621,13 @@ impl From<Refusal> for Error {
                 least,
                 at,
                 builds,
+                rails_cross,
             } => Error::SetbackTooShort {
                 vertex,
                 least,
                 at,
                 builds,
+                rails_cross,
             },
             Refusal::NoRoom => Error::NoRoom,
             Refusal::CornerUnsupported { why, at } => Error::CornerUnsupported { why, at },
@@ -727,6 +731,7 @@ fn session_refusal_in(
             least,
             at: info.location.map(|p| [p.x, p.y, p.z]),
             builds: fill && !call.patches,
+            rails_cross: (why == SetbackTooShortWhy::RailsCross).then_some(least),
         };
         return Ok(SessionRefusal {
             refusal,

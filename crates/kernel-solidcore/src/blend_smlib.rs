@@ -51,6 +51,13 @@ pub(crate) fn fillet_setback(body: &Body, edges: &[Vec3], radius: f64, setbacks:
     imp::blend_setback(body, edges, &vec![radius; edges.len()], setbacks)
 }
 
+/// Where the rounds' contact lines meet at the corner nearest `corner` with rounds of `radius`
+/// on `edges` (its edges), as solidcore names it refusing a setback short of that
+/// ([`crate::fillet_least_setback`]). `None` where solidcore names none.
+pub(crate) fn least_setback(body: &Body, edges: &[Vec3], radius: f64, corner: Vec3) -> Result<Option<f64>> {
+    imp::least_setback(body, edges, radius, corner)
+}
+
 /// A set-back blend whose corners SMLib leaves open ([`fillet_setback_open`]): the sheet, its
 /// history over the body it was made from, and per corner the edges round its hole in order,
 /// each its index in the sheet's edge order with whether the face beside it runs it forwards
@@ -458,6 +465,31 @@ mod imp {
         .map_err(|e| crate::blend::noting_continuation(e, body, &picked.edges, &picked.hidden))
     }
 
+    /// [`super::least_setback`]: the set-back blend asked with a setback of a thousandth of the
+    /// radius, which stops short of where any corner's rounds meet; its refusal names where they
+    /// do, before any fill is made.
+    pub(super) fn least_setback(body: &Body, edges: &[Vec3], radius: f64, corner: Vec3) -> Result<Option<f64>> {
+        let what = "fillet with corner setbacks";
+        body.require_brep(what)?;
+        sizes_ok(what, &[radius])?;
+        let picked = resolve(body, edges)?;
+        let corners = corner_vertices(body, std::iter::once(corner))?;
+        let tol = pick_tolerance(body);
+        let sizes = vec![radius; picked.points.len()];
+        let distances = [radius * 1e-3];
+        let (sb, order) = smlib_body_ordered(body)?;
+        let edge_ids = smlib_edges_for_blend(&picked.edges, order.as_ref());
+        let tagged = sb.tagged(0).map_err(|e| failed(what, "tag", e))?;
+        let made = match edge_ids {
+            Some(edge_ids) => tagged.blend_setback_edges(Blend::Round, &edge_ids, &sizes, &corners, &distances, tol),
+            None => tagged.blend_setback(Blend::Round, &picked.points, &sizes, &corners, &distances, tol),
+        };
+        Ok(match made {
+            Err(SmError::SetbackTooShort { rails_cross, .. }) => rails_cross,
+            _ => None,
+        })
+    }
+
     /// [`blend_setback`] with the set-back corners left open (`super::OpenCorners`).
     pub(super) fn blend_setback_open(body: &Body, kind: Kind, edges: &[Vec3], sizes: &[f64], setbacks: &[(Vec3, f64)]) -> Result<super::OpenCorners> {
         let what = "fillet with open setback corners";
@@ -708,13 +740,23 @@ mod imp {
                 // Not too large: a longer setback. Named as building only where solidcore's fill
                 // is the corner; where another patch replaces it (a G2 corner) it is what
                 // solidcore's corner needs, which that patch may not fit.
-                SmError::SetbackTooShort { least, at, builds } => {
+                // Short of where the rounds' contact lines meet (solidcore's `RailsCross`): that
+                // point (solidcore names no setback that builds there).
+                SmError::SetbackTooShort { at, rails_cross: Some(cross), .. } => {
+                    let corner = at.map(|[x, y, z]| format!(" at the corner ({x:.3}, {y:.3}, {z:.3})")).unwrap_or_default();
+                    let cross = crate::blend::trimmed_mm(cross);
+                    KernelError::Invalid(format!(
+                        "the setback must be more than {cross} mm{corner}: the rounds' contact lines meet {cross} mm from it along its edges, \
+                         and the corner's patch starts past that"
+                    ))
+                }
+                SmError::SetbackTooShort { least, at, builds, rails_cross: None } => {
                     let at = at.map(|[x, y, z]| format!(" at ({x:.3}, {y:.3}, {z:.3})")).unwrap_or_default();
-                    let least = crate::blend::trimmed_mm(least);
+                    let shown = crate::blend::trimmed_mm(least);
                     KernelError::Invalid(if builds {
-                        format!("the setback{at} of the {what} is too short for its corner's fill; {}{least} mm", crate::blend::SETBACK_AT_LEAST)
+                        format!("the setback{at} of the {what} is too short for its corner's fill; {}{shown} mm", crate::blend::SETBACK_AT_LEAST)
                     } else {
-                        format!("the setback{at} of the {what} is too short for its corner's fill: solidcore's corner needs a setback of at least {least} mm")
+                        format!("the setback{at} of the {what} is too short for its corner's fill: solidcore's corner needs a setback of at least {shown} mm")
                     })
                 }
                 e => failed(what, "operation", e),
