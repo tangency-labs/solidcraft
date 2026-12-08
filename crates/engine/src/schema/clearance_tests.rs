@@ -94,8 +94,31 @@ fn unchecked_distance_and_exact_conform_to_output_schema() {
         truncated: false,
         ms: 1.0,
         elapsed_ms: 1.0,
+        note: None,
         param_warnings: Vec::new(),
     };
     let v = serde_json::to_value(&reply).unwrap();
     assert!(conforms(schema, schema, &v), "{v} doesn't match {schema}");
+}
+
+/// #26389: one body and no `against` makes no pair; the reply says so rather than looking clear.
+#[test]
+fn one_body_alone_says_nothing_was_checked() {
+    let mut s = crate::Session::default();
+    for (name, corner) in [("A", [0, 0, 0]), ("B", [15, 0, 0])] {
+        let p = serde_json::json!({"length":10,"width":10,"height":10,"corner":corner,"operation":"new_body","body_name":name});
+        s.execute("solid.box", &p).unwrap();
+    }
+    let mut check = |p: serde_json::Value| s.execute("inspect.clearance", &p).unwrap();
+    let alone = check(serde_json::json!({"bodies": ["A"], "clearance": 10}));
+    assert_eq!(alone["pairs_checked"], 0, "{alone}");
+    assert!(alone["note"].as_str().is_some_and(|n| n.contains("nothing was checked")), "{alone}");
+    for paired in [
+        serde_json::json!({"bodies": ["A", "B"], "clearance": 10}),
+        serde_json::json!({"bodies": ["A"], "against": "B", "clearance": 10}),
+        serde_json::json!({}),
+    ] {
+        let r = check(paired);
+        assert!(r.get("note").is_none(), "{r}");
+    }
 }

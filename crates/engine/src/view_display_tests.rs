@@ -337,3 +337,82 @@ fn cycling_component_color_is_saved_undoable_and_shared_by_instances() {
     assert!(s.execute("component.cycle_color", &json!({"component":"missing"})).is_err());
     assert!(s.execute("component.cycle_color", &json!({"component":0})).is_err());
 }
+
+/// #16677: a component takes a colour of its own, or goes back to the automatic one, without the
+/// Component Colors switch moving either way.
+#[test]
+fn a_components_own_color_is_set_and_cleared_and_leaves_the_colored_components_switch_alone() {
+    let mut s = Session::default();
+    let component = s.execute("component.create", &json!({"name":"Part"})).unwrap()["component"].as_u64().unwrap();
+    s.execute("solid.box", &json!({"length":10,"width":10,"height":10})).unwrap();
+    let own = |s: &Session| s.doc.components.iter().find(|c| c.id == component).and_then(|c| c.identification_color);
+    let result = s.execute("component.set_color", &json!({"component":component,"color":[12,34,56]})).unwrap();
+    assert_eq!((&result["color"], &result["own"]), (&json!([12, 34, 56]), &json!(true)));
+    assert_eq!(own(&s), Some([12, 34, 56]));
+    assert!(s.colored_components.is_none(), "a colour of its own leaves the 3D view as it was");
+    assert_eq!(component_color(&s, component), None, "so the view tints nothing");
+    // The colour is the component's, so every instance shares it and the design keeps it.
+    s.execute("occurrence.copy", &json!({"component":component,"translate":[20,0,0]})).unwrap();
+    let loaded = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(loaded.doc.component_identification_color(component), [12, 34, 56]);
+    // "#rrggbb" says the same as [r, g, b].
+    s.execute("component.set_color", &json!({"component":component,"color":"#0c2238"})).unwrap();
+    assert_eq!(own(&s), Some([12, 34, 56]));
+    // No colour: the automatic one, which only Component Colors shows. Undo brings its own back.
+    let result = s.execute("component.set_color", &json!({"component":component})).unwrap();
+    assert_eq!(own(&s), None);
+    assert_eq!((&result["color"], &result["own"]), (&json!(s.doc.component_identification_color(component)), &json!(false)));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(own(&s), Some([12, 34, 56]));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(own(&s), None);
+    s.execute("edit.undo", &json!({})).unwrap();
+    for refused in [
+        json!({"component":component,"color":[300,0,0]}),
+        json!({"component":component,"color":[0,0]}),
+        json!({"component":component,"color":"not a colour"}),
+        json!({"component":component,"color":{"r":1}}),
+        json!({"component":"missing","color":[1,2,3]}),
+        json!({"component":0,"color":[1,2,3]}),
+    ] {
+        assert!(s.execute("component.set_color", &refused).is_err(), "{refused} is refused");
+    }
+    assert_eq!(own(&s), Some([12, 34, 56]), "a refused call changes nothing");
+}
+
+/// #18115: a finished sketch with its own colour draws its curves in it; without one, in the
+/// finished-sketch colour.
+#[test]
+fn a_sketch_colour_draws_the_finished_sketch_in_it() {
+    let mut sk = Sketch::new();
+    line(&mut sk, 1.);
+    let determined = vec![false; sk.curves.len()];
+    let sample = |_: &Sketch, i: usize, _: &Plane| vec![vec![Vec3::new(0., i as f64, 0.), Vec3::new(2., i as f64, 0.)]];
+    let own = [92, 161, 230];
+    let drawn = |color| sketch_lines_in_own_color(&sk, &Plane::XY, false, &determined, color, sample);
+    assert!(drawn(Some(own)).iter().all(|l| l.1 == Rgb(own[0], own[1], own[2])));
+    assert!(drawn(None).iter().all(|l| l.1 == colors::SKETCH_DONE));
+}
+
+/// #18115: `sketch.set_color` gives a sketch a colour and takes it away; undo and redo step
+/// through both.
+#[test]
+fn a_sketch_colour_is_set_cleared_undone_and_redone() {
+    let mut s = Session::default();
+    s.execute("sketch.create", &json!({"name":"Layout"})).unwrap();
+    s.execute("sketch.line", &json!({"points":[[0,0],[10,0]]})).unwrap();
+    let sketch = s.active_sketch.unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    let own = [230, 92, 161];
+
+    s.execute("sketch.set_color", &json!({"sketch":"Layout","color":"#e65ca1"})).unwrap();
+    assert_eq!(s.doc.sketch_color(sketch), Some(own));
+    s.execute("sketch.set_color", &json!({"sketch":"Layout"})).unwrap();
+    assert_eq!(s.doc.sketch_color(sketch), None);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.sketch_color(sketch), Some(own));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.sketch_color(sketch), None);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.doc.sketch_color(sketch), Some(own));
+}

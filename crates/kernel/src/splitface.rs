@@ -798,6 +798,19 @@ pub fn split_faces_with_map(body: &Body, faces: &[usize], tool: &SplitTool) -> R
     Ok((b, map))
 }
 
+/// [`split_faces_with_map`], except that a listed face the tool misses is left whole rather than
+/// refusing the split: the third value lists those faces (#15583). A tool that misses every
+/// listed face is still refused.
+pub fn split_faces_where_crossed(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<usize>, Vec<usize>)> {
+    let _span = solidcraft_profile::span("kernel", "split_faces_where_crossed");
+    let (b, map, made) = split(body, faces, tool)?;
+    let missed: Vec<usize> = faces.iter().zip(&made).filter(|(_, m)| **m == 0).map(|(f, _)| *f).collect();
+    if missed.len() == faces.len() {
+        return Err(invalid("the tool does not cross the selected faces"));
+    }
+    Ok((b, map, missed))
+}
+
 /// Split where the tool meets the listed faces (missing some is fine; missing all is an error,
 /// and so is stopping inside them without cutting any through), with the body face each face of
 /// the result came from.

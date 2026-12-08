@@ -1,11 +1,14 @@
 //! Opt-in offline companion export; not registered with CAD or installed UI.
+#[cfg(unix)]
 #[path = "penumbra_caustic_camera/oidn_preview_backend.rs"]
 #[allow(dead_code)]
 mod oidn;
+#[cfg(unix)]
 use solidcraft_render::job::{
     CancelToken, ErrorCode, JobError,
     master_derivative::{MAX_DERIVATIVE_PIXELS, filter_native_master},
 };
+#[cfg(unix)]
 use std::{
     error::Error,
     fs::{self, OpenOptions},
@@ -13,6 +16,7 @@ use std::{
     path::Path,
 };
 
+#[cfg(unix)]
 fn publish(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let temporary = parent.join(format!(".penumbra-derivative-{}", std::process::id()));
@@ -26,6 +30,7 @@ fn publish(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let _ = fs::remove_file(temporary);
     result
 }
+#[cfg(unix)]
 fn main() -> Result<(), Box<dyn Error>> {
     let a: Vec<_> = std::env::args_os().collect();
     if a.len() != 6 {
@@ -55,4 +60,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     publish(out, result.exr())?;
     println!("native companion; {w}x{h}; protected pixels={}; unmodified raw master", result.protected_pixels());
     Ok(())
+}
+
+#[cfg(not(unix))]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    Err("The offline OIDN derivative tool is supported only on Unix.".into())
 }

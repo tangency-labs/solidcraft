@@ -42,14 +42,13 @@
 //! chart: each piece folds and lies flat where the panel does. A cut that leaves the sheet in
 //! several pieces says nothing of it: every piece is as much the sheet as any other.
 
-use solidcraft_develop::prelude::*;
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use solidcore_record::brep::Loop as Bounds;
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
-use solidcraft_develop::{Cut, Development, EdgeFrom, Fold, Joint, JointKind, Query, Rigid2, Rigid3, Surface, curve_through};
+use solidcraft_feature_sheet_metal::{Cut, Development, EdgeFrom, Fold, Joint, JointKind, Query, Rigid2, Rigid3, Surface, curve_through};
 use solidcraft_kernel::{Body, BoolOp, FaceSurface, face_surface, planar_regions_boolean};
 
 use crate::sheet::FlatWork;
@@ -2270,7 +2269,7 @@ fn given_back(
 #[allow(clippy::too_many_arguments)]
 fn held(
     dev: &Development,
-    zone: &solidcraft_develop::Zone,
+    zone: &solidcraft_feature_sheet_metal::Zone,
     zr: &Region2,
     pieces: &[(Piece, Region2)],
     gone: &[(usize, Vec<Region2>)],

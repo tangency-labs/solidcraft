@@ -1,0 +1,327 @@
+//! Contracts and reply types for Route Check in `cmd/route_check.rs` (part of #24253). A route is
+//! the ordered anchors a cable, hose or wire runs between; the check reports what the motion asks
+//! of it: the length the route needs at every pose, the turn at each anchor the route bends
+//! through, the slack loop a fixed cut length leaves, and the tube around the route's clearance
+//! to chosen parts.
+//!
+//! The anchors and the motion read as Motion Trace's point and motion, and whether an occurrence,
+//! study or joint exists stays the handler's to check, as `motion_trace.rs` explains.
+
+use schemars::{JsonSchema, Schema, SchemaGenerator};
+use serde::de::Error as _;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::motion::PartRef;
+use super::motion::require;
+use super::motion_play::{ContactStop, LoopStop};
+use super::motion_trace::{TraceMotionParams, occurrence_schema, point_schema, some_occurrence, some_point};
+use super::types::present;
+
+/// The most anchors a route lists, as `cmd/route_check.rs` checks.
+pub const MAX_ANCHORS: usize = 64;
+
+fn occurrence_and_point_required(schema: &mut Schema) {
+    require(schema, "occurrence");
+    require(schema, "point");
+}
+
+/// `route`: an id or a name, with the handler's message for anything else, `null` included.
+pub(super) fn route_key<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    match Value::deserialize(d)? {
+        v @ (Value::Number(_) | Value::String(_)) => Ok(Some(v)),
+        _ => Err(D::Error::custom("`route` must be an id or a name")),
+    }
+}
+
+pub(super) fn route_schema(_: &mut SchemaGenerator) -> Schema {
+    schemars::json_schema!({"description": "A saved route, by id (a number) or name.", "type": ["number", "string"]})
+}
+
+fn anchor_occurrence_schema(generator: &mut SchemaGenerator) -> Schema {
+    let mut schema = occurrence_schema(generator);
+    schema.insert("description".into(), json!("An occurrence or component id or name (0 or \"root\": root), or the full occurrence path (up to 64 ids; [] is root). When saving an anchor, the reference must resolve to one placement; use an occurrence id or full path to resolve ambiguity. An ad-hoc check uses the first placement."));
+    schema
+}
+
+/// One anchor of a route: a point on a part, as Motion Trace's `occurrence` and `point`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = occurrence_and_point_required)]
+pub struct RouteAnchorParam {
+    // `occurrence` and `point` are optional in the type and required in the schema, as Motion
+    // Trace's: left out, the handler refuses the call with its own message.
+    #[serde(default, deserialize_with = "some_occurrence", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "anchor_occurrence_schema")]
+    pub occurrence: Option<Value>,
+    #[serde(default, deserialize_with = "some_point", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "point_schema")]
+    pub point: Option<Value>,
+    /// The smallest bend radius this anchor's bend allows, in mm (above 0). A saved rounded
+    /// corner needs its own radius. In an ad-hoc check, this defaults to the call's `radius`.
+    #[serde(default)]
+    pub radius: Option<f64>,
+    /// Whether the cable may round past this corner at its radius, instead of passing through
+    /// it. Only a corner between two spans can be rounded: the first and last anchors are the
+    /// cable's ends. Default: the cable passes through.
+    #[serde(default)]
+    pub round: bool,
+}
+
+/// Check a cable, hose or wire route along a motion, on a copy: the design is not changed.
+/// The route is either `anchors` given here, or a saved `route` by id or name — exactly one
+/// of the two.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = anchors_or_route)]
+pub struct RouteCheckParams {
+    /// The route's anchors, in order along it: 2 to 64. Give these, or a saved `route` —
+    /// not both, and not neither.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchors: Option<Vec<RouteAnchorParam>>,
+    /// A saved route to check, by id or name. Give this, or `anchors` — not both, and not
+    /// neither. With `against`, the route's own outside diameter stands in when `od` is left out.
+    #[serde(default, deserialize_with = "route_key", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "route_schema")]
+    pub route: Option<Value>,
+    /// The smallest bend radius every anchor without its own allows, in mm (above 0).
+    #[serde(default)]
+    pub radius: Option<f64>,
+    /// The cable's outside diameter, in mm (above 0). An explicit `od` requires `against`.
+    /// The tube around the route is checked against these parts. The parts the route's anchors sit on usually
+    /// stay out of that list: the cable passes through their glands.
+    #[serde(default)]
+    pub od: Option<f64>,
+    /// Check clearance against these parts and their descendants. Give `od` or use the saved
+    /// route's outside diameter. Leave `against` out to skip clearance.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<PartRef>")]
+    pub against: Option<Vec<PartRef>>,
+    /// The length the cable is cut to, in mm (above 0). With it, the spare length at every pose
+    /// is reported, and the deepest slack loop a span forms with it.
+    #[serde(default)]
+    pub cut_length: Option<f64>,
+    /// With `against`: seconds the clearance check runs for, at most a day. Past them it stops with
+    /// what it found, and the reply says where. Default: a work budget.
+    #[serde(default)]
+    pub budget_s: Option<f64>,
+    #[serde(flatten)]
+    pub motion: TraceMotionParams,
+}
+
+fn anchors_or_route(schema: &mut Schema) {
+    // `anchors: null` is treated as omitted for compatibility with existing callers.
+    schema.insert(
+        "oneOf".into(),
+        json!([
+            {"required": ["anchors"], "properties": {"anchors": {"type": "array"}}},
+            {"required": ["route"]}
+        ]),
+    );
+}
+
+/// The route's length over the motion.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteLength {
+    /// The smallest length the route needs, in mm.
+    pub min_mm: f64,
+    /// The largest length the route needs, in mm.
+    pub max_mm: f64,
+    /// How much the needed length changes over the motion, in mm: max − min, what every cycle
+    /// flexes the cable by.
+    pub swing_mm: f64,
+}
+
+/// A pose of the motion, by its sample, with the route's length there.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RoutePose {
+    /// The sample, 0 first.
+    pub sample: usize,
+    /// The route's length there, in mm.
+    pub length_mm: f64,
+}
+
+/// The turn at one anchor the route bends through.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteTurn {
+    /// The anchor, by its place in `anchors` (0 first).
+    pub anchor: usize,
+    /// The largest turn the route makes at the anchor over the motion, in degrees: the change of
+    /// travel direction, 0 for a route that runs straight through, 180 for one that folds back.
+    pub max_deg: f64,
+    /// The sample where that largest turn is.
+    pub at_sample: usize,
+    /// The bend radius the anchor allows, in mm, or `null`: none was given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub radius_mm: Option<f64>,
+    /// The length of the bend's arc at `radius_mm`, in mm, or `null` with it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arc_mm: Option<f64>,
+    /// The bend's sagitta: how far the arc dips from the chord joining its ends, in mm — how
+    /// much the bend cuts inside the polyline corner — or `null` with it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bulge_mm: Option<f64>,
+}
+
+/// The deepest slack loop the spare length of a `cut_length` cable can form.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteSlackLoop {
+    /// The span the loop is deepest on: the anchors `span` and `span` + 1.
+    pub span: usize,
+    /// The pose the loop is deepest at.
+    pub at_sample: usize,
+    /// How far the loop reaches from the span's line, in mm.
+    pub depth_mm: f64,
+}
+
+/// The corners `round` marks, at every pose the motion reached: whether their tangent arcs
+/// fit on the spans, and the centreline length with them rounded. The samples cover the
+/// poses the motion reached: one that stopped short ends at the pose where it stopped, which
+/// is not necessarily the pose asked for.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteRounded {
+    /// The anchors marked `round`, by their place in `anchors`.
+    pub corners: Vec<usize>,
+    /// One entry per pose the motion reached, in order.
+    pub samples: Vec<RouteRoundedSample>,
+    /// The rounded length's envelope, present only when the arcs fit at every pose reached.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub length: Option<RouteLength>,
+}
+
+/// One pose's rounding of the corners `round` marks.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum RouteRoundedSample {
+    /// The arcs fit. `length_mm` is the centreline length with the corners rounded, at the
+    /// radii given: not the cable's required cut length, and not a promise that the whole
+    /// cable meets its bend limit where a corner is left unrounded.
+    Fits {
+        /// The pose, as `lengths_mm` numbers them.
+        sample: usize,
+        /// The centreline length with the rounded corners, in mm.
+        length_mm: f64,
+    },
+    /// A span is short of the straight the arcs take from its two ends.
+    ShortSpan {
+        sample: usize,
+        /// The span: the anchors `span` and `span` + 1.
+        span: usize,
+        /// How much the span is short, in mm.
+        deficit_mm: f64,
+    },
+    /// A corner cannot be rounded at all.
+    UnroundedCorner {
+        sample: usize,
+        /// The anchor, by its place in `anchors`.
+        corner: usize,
+        reason: RouteUnrounded,
+    },
+    /// The numbers cannot settle a span: its straight is within their tolerance of what the
+    /// arcs need, so the arcs may just fit, or be short by less than that.
+    UnresolvedSpan {
+        sample: usize,
+        /// The span: the anchors `span` and `span` + 1.
+        span: usize,
+        /// How close the span's straight is to what the arcs need, at most: the tolerance
+        /// the numbers settle the span at — the lengths' rounding, plus the arcs' own
+        /// error where a turn near a fold-back magnifies it — in mm.
+        within_mm: f64,
+    },
+    /// The numbers cannot settle a corner's turn.
+    UnresolvedCorner {
+        sample: usize,
+        /// The anchor, by its place in `anchors`.
+        corner: usize,
+        reason: RouteUnresolved,
+    },
+}
+
+/// Why a corner cannot be rounded.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteUnrounded {
+    /// The route folds straight back at the anchor: no arc rounds a reversal.
+    FoldBack,
+    /// The anchor sits on its neighbour: there is no span to round.
+    Coincident,
+}
+
+/// Why a corner's turn cannot be settled.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteUnresolved {
+    /// The turn is too close to a fold-back for the numbers to read.
+    Reversal,
+    /// The anchors are too close, at the pose's size, to tell a short span from none.
+    Coincident,
+}
+
+/// Sampled clearance between the straight-span tube and the chosen parts. With `against`
+/// given the report is always present. Without a measurement it omits the gap, pose, part and point.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteClearance {
+    /// The smallest sampled surface gap in mm, less the tube and part chord tolerances and
+    /// clamped to zero. A positive gap does not rule out a clash between samples, at a rounded
+    /// bend or slack loop, or when one closed surface lies entirely inside the other.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_mm: Option<f64>,
+    /// The pose of the smallest gap.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at_sample: Option<usize>,
+    /// The part the tube came nearest to, by name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
+    /// The nearest point on that part, world, in mm.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<[f64; 3]>,
+    /// The first sample skipped due to the work or time budget, if the budget ran out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stopped_at: Option<usize>,
+}
+
+/// What `route.check` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteChecked {
+    /// How many anchors the route lists.
+    pub anchors: usize,
+    /// How many samples were taken.
+    pub samples: usize,
+    /// The route's length at every sample, in mm.
+    pub lengths_mm: Vec<f64>,
+    /// The route's length envelope over the motion.
+    pub length: RouteLength,
+    /// The pose where the route is longest.
+    pub worst: RoutePose,
+    /// The pose where the route is shortest.
+    pub shortest: RoutePose,
+    /// The turn at each anchor the route bends through: every anchor but the first and last.
+    pub turns: Vec<RouteTurn>,
+    /// The sample where the motion stopped short, or `null`: the check ends there.
+    pub stopped_at: Option<usize>,
+    /// Where a loop stopped the joints, or `null`.
+    pub stopped_by_loop: Option<LoopStop>,
+    /// Where contact stopped the joints, or `null`.
+    pub stopped_by_contact: Option<ContactStop>,
+    /// With `cut_length`: the spare length at every sample, in mm (negative: the cable cannot
+    /// reach that far).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub excess_mm: Option<Vec<f64>>,
+    /// With `cut_length`: the deepest slack loop any span forms at any pose, every span checked
+    /// as if it held all the spare length (the worst case), or `null`: no spare length anywhere.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slack_loop: Option<RouteSlackLoop>,
+    /// With a `round` anchor: the corners it marks, at every pose the motion reached —
+    /// whether their arcs fit on the spans, and the centreline length with them rounded. The
+    /// polyline report above is unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rounded: Option<RouteRounded>,
+    /// With `against`: the tube's clearance to the parts listed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clearance: Option<RouteClearance>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+#[cfg(test)]
+#[path = "route_check_tests.rs"]
+mod tests;

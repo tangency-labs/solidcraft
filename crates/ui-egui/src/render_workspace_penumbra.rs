@@ -25,7 +25,8 @@ fn request(app: &SolveApp, manual: bool) -> Result<Value, String> {
     // camera, lighting, bindings and job options. Other launches retain the
     // existing transient draft path rather than silently discarding edits.
     use solidcraft_engine::doc::render_settings::RenderJob;
-    if !manual
+    if std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_PENUMBRA_SAVED_SHOT").as_deref() == Some(std::ffi::OsStr::new("1"))
+        && !manual
         && !v.dirty
         && v.clean_persisted
         && app.session.doc.render.setups.get(&v.name).is_some_and(|s| matches!(s.job, Some(RenderJob::GpuPath { .. })))

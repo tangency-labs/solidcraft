@@ -16,6 +16,7 @@
 //! | [`create_box`]                     | `SmApiCreateBox`                                      |
 //! | [`create_sphere`]                  | `SmApiCreateSphere`                                   |
 //! | [`create_cylinder`]                | `SmApiCreateCylinder` (`SmBrep*&` overload)           |
+//! | [`create_cylinder_on`]             | (none: `CreateCylinder` on a given frame)             |
 //! | [`create_cylinder_surface`]        | `SmApiCreateCylinder` (`SmSurface*&` overload)        |
 //! | [`create_cone`]                    | `SmApiCreateCone` (`SmBrep*&` overload)               |
 //! | [`create_cone_surface`]            | `SmApiCreateCone` (`SmSurface*&` overload)            |
@@ -283,6 +284,33 @@ pub fn create_cylinder(k: &mut Kernel, origin: Point3, radius: f64, height: f64)
     let frame = xy_frame(origin);
     let (mut pc, mut brep) = new_primitive(k)?;
     pc.create_cylinder(k, &mut brep, height, radius, &frame)?;
+    // (not upstream: the port's cached topology fields, true for the caller)
+    brep.refresh_cached_topology();
+    Ok(brep)
+}
+
+/// Not upstream: the solid cylinder of `radius` and `height` on `frame`, its base circle
+/// about the frame's origin in its x-y plane and its axis along the frame's z axis, its seam
+/// at the frame's x axis (`CreateCylinder(height, radius, frame)`, as [`create_cylinder`]
+/// with the frame given).
+///
+/// # Errors
+///
+/// As [`create_cylinder`].
+pub fn create_cylinder_on(
+    k: &mut Kernel,
+    frame: &Axis2Placement,
+    radius: f64,
+    height: f64,
+) -> Result<Brep> {
+    if !is_positive_dim(radius) || !is_positive_dim(height) {
+        return Err(SolidError::invalid_input(
+            OP_CYLINDER_SOLID,
+            "non-positive radius or height",
+        ));
+    }
+    let (mut pc, mut brep) = new_primitive(k)?;
+    pc.create_cylinder(k, &mut brep, height, radius, frame)?;
     // (not upstream: the port's cached topology fields, true for the caller)
     brep.refresh_cached_topology();
     Ok(brep)

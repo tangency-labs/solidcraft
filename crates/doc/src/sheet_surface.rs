@@ -1,12 +1,12 @@
 //! The flat of a sheet made from surfaces (#6748). The sheet, its panels on their surfaces where
 //! they lie folded and the joints between them, is the master; its flat is derived from it by
-//! `solidcraft_develop::develop`. Here are the pieces the development lays out (each placed panel
+//! `solidcraft_feature_sheet_metal::develop`. Here are the pieces the development lays out (each placed panel
 //! less its trims, the bend zones, and the tabs cuts leave), and the planar booleans they are cut
 //! and joined by. The flat pattern is made of these pieces, and the folded solid of the same
 //! pieces carried back onto the panels' surfaces, edge for edge.
 
 use solidcore_record::{Loop2, Region2, Seg2, Vec2};
-use solidcraft_develop::{Development, Zone, crossings, overlap_across, shared_edge_ways, zone_middle, zones_cross};
+use solidcraft_feature_sheet_metal::{Development, Zone, crossings, overlap_across, shared_edge_ways, zone_middle, zones_cross};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, Ring};
 use solidcraft_kernel::BoolOp;
@@ -72,7 +72,7 @@ impl RegionOrigins {
     }
 
     /// Follow a development's own recorded parent segment or the source of a generated rip.
-    fn developed(flat: &solidcraft_develop::FlatPanel, own: Option<&Self>, rips: &[Option<ConvertedEdge>], work: &mut FlatWork) -> Self {
+    fn developed(flat: &solidcraft_feature_sheet_metal::FlatPanel, own: Option<&Self>, rips: &[Option<ConvertedEdge>], work: &mut FlatWork) -> Self {
         let cost = (|| {
             let mut count = 0usize;
             for lp in std::iter::once(&flat.region.outer).chain(&flat.region.holes) {
@@ -89,10 +89,10 @@ impl RegionOrigins {
                 .iter()
                 .enumerate()
                 .map(|(si, _)| match flat.origins.get(li).and_then(|l| l.get(si)) {
-                    Some(solidcraft_develop::EdgeFrom::Own(k)) => {
+                    Some(solidcraft_feature_sheet_metal::EdgeFrom::Own(k)) => {
                         split_sources(own.and_then(|o| o.loop_at(li)).and_then(|l| l.get(*k)).unwrap_or(&None))
                     }
-                    Some(solidcraft_develop::EdgeFrom::Rip(j)) => rips.get(*j).copied().flatten().map(|e| vec![e]),
+                    Some(solidcraft_feature_sheet_metal::EdgeFrom::Rip(j)) => rips.get(*j).copied().flatten().map(|e| vec![e]),
                     None => None,
                 })
                 .collect::<Vec<_>>()
@@ -662,21 +662,22 @@ enum Meets {
 /// fold's zone runs past a slanted slit onto the sheet, a collar's tab, #11903's Fold route, what
 /// is left of it there stays with the sheet: see [`sort_zones`]).
 pub(crate) fn refuse_overlaps(
-    sheet: &solidcraft_develop::Sheet,
+    sheet: &solidcraft_feature_sheet_metal::Sheet,
     junctions: &[[usize; 2]],
     dev: &Development,
     pieces: &[(Piece, Region2)],
     work: &mut FlatWork,
 ) -> Result<()> {
-    use solidcraft_develop::JointKind;
+    use solidcraft_feature_sheet_metal::JointKind;
     use std::collections::{BTreeMap, BTreeSet};
 
     // A point of panel `q` as laid out before its trims and the flat's cuts: its outline's
-    // corners' mean, where the panel holds it.
+    // corners' centroid, as the kernel reads it, where the panel holds it.
     let inner = |q: usize| {
         let region = &dev.panels.get(q).and_then(Option::as_ref)?.region;
-        let corners = &region.outer.segs;
-        let mean = corners.iter().fold(Vec2::new(0.0, 0.0), |sum, s| sum + s.start()) * (1.0 / corners.len().max(1) as f64);
+        let corners: Vec<[f64; 2]> = region.outer.segs.iter().map(|s| [s.start().x, s.start().y]).collect();
+        let [x, y] = solidcraft_kernel::points::centroid_and_mean_radius(&corners).ok()?.centroid;
+        let mean = Vec2::new(x, y);
         region_holds(region, mean).then_some(mean)
     };
     // The bends laid out in a hole of a panel they bend from (the zone's middle in the hole, or
@@ -771,7 +772,8 @@ pub(crate) fn refuse_overlaps(
     for &(z, parent, child) in &tongues {
         let Some(j) = dev.zones.get(z).map(|zone| zone.joint) else { continue };
         let hang = beyond(j, child, z);
-        // A ring of bends back to the panel: the layout refuses it (`Development::loops`).
+        // A ring of bends back to the panel (strips side by side, laid out only where the ring
+        // closes, `Development::loops`): no flange hanging in the hole.
         if !hang.contains_key(&parent) {
             laid.push((z, j, parent, riding(&hang, z)));
         }

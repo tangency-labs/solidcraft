@@ -101,33 +101,57 @@ fn a_round_on_an_edge_a_boss_stands_across_ends_at_the_boss() {
 }
 
 /// A 6 mm round on the circle where a 120 mm tube stands on its 180 mm flange, picked across
-/// from a 22 mm pipe that straddles the tube's wall: with the tangent chain on it is the same
-/// round as with it off, since the base circle meets the pipe's at sharp corners and has no
-/// tangent neighbour to add. Today the chain makes it "larger than the faces beside its edges
-/// allow" at every radius, while `tangent_chain: false` builds
+/// from a 22 mm pipe that straddles the tube's wall. The round follows the tube's rim across
+/// its seam with the tangent chain on. Both rounds stop at the pipe's sharp crossings
 /// ([T-96](https://tickets.solidcraft.io/t/96), #17591).
 #[test]
-fn a_tube_to_flange_round_beside_a_crossing_pipe_is_the_same_with_the_tangent_chain() {
-    let part = |s: &mut Session| {
+fn a_tube_to_flange_round_crosses_the_tube_seam_with_the_tangent_chain() {
+    use std::f64::consts::{FRAC_PI_2, TAU};
+
+    let (tube_radius, pipe_radius, pipe_offset, round_radius) = (60.0_f64, 11.0_f64, 66.0_f64, 6.0);
+    // The cylinder's seam is 0.6131 radians from +X. At radius r, the pipe covers angles
+    // within acos((r² + offset² − pipe_radius²) / (2 · r · offset)) of +X.
+    let seam = 0.6131;
+    let steps = 20_000;
+    let step = FRAC_PI_2 / f64::from(steps);
+
+    for tangent_chain in [false, true] {
+        let mut session = Session::default();
+        let s = &mut session;
         run(s, "solid.cylinder", json!({"diameter": 180, "height": 6, "body_name": "Flange"}));
         run(s, "solid.cylinder", json!({"diameter": 120, "height": 80, "operation": "join", "targets": ["Flange"]}));
         run(s, "solid.cylinder", json!({"diameter": 22, "height": 74, "base": [66, 0, 6], "operation": "join", "targets": ["Flange"]}));
-    };
-    let mut without = Session::default();
-    part(&mut without);
-    run(&mut without, "solid.fillet", json!({"edges": [[-60, 0, 6]], "radius": 6, "tangent_chain": false}));
-    let want = valid_volume(&mut without, "Flange");
-    let mut with = Session::default();
-    part(&mut with);
-    run(&mut with, "solid.fillet", json!({"edges": [[-60, 0, 6]], "radius": 6}));
-    let got = valid_volume(&mut with, "Flange");
-    assert!((got - want).abs() < 1e-6 * want, "{got} vs {want}");
+        let before = valid_volume(s, "Flange");
+        let mut fillet = json!({"edges": [[-60, 0, 6]], "radius": 6});
+        if !tangent_chain {
+            fillet["tangent_chain"] = Value::Bool(false);
+        }
+        run(s, "solid.fillet", fillet);
+        let added = valid_volume(s, "Flange") - before;
+
+        // The circular section adds height R(1 − sin t) at r = tube_radius + R(1 − cos t).
+        // Integrate height × r × angular span × dr, where dr = R sin t dt.
+        let expected = (0..steps)
+            .map(|i| {
+                let t = (f64::from(i) + 0.5) * step;
+                let r = tube_radius + round_radius * (1.0 - t.cos());
+                let blocked = ((r * r + pipe_offset * pipe_offset - pipe_radius * pipe_radius) / (2.0 * r * pipe_offset)).acos();
+                let end = if tangent_chain { blocked } else { seam };
+                let span = TAU - blocked - end;
+                r * span * round_radius * (1.0 - t.sin()) * round_radius * t.sin()
+            })
+            .sum::<f64>()
+            * step;
+        assert!((added - expected).abs() < 1e-3, "tangent_chain = {tangent_chain}: {added} vs {expected}");
+    }
 }
 
 /// A 1.5 mm round on the vertical edge of a shallow (about 176°) outline corner where a pocket's
 /// wall starts, so the edge ends on the pocket's floor, runs up to that floor. Without the pocket
-/// it builds; with it SMLib's corner fails ("Fillet Corner Error: Unable to Make Topology",
-/// status 1001) ([T-103](https://tickets.solidcraft.io/t/103), #17600).
+/// it builds. With it the tangent chain takes the pocket wall's edge above the floor too, and the
+/// two rounds meet at the floor in a step, which the kernel does not build yet: it is refused in
+/// words (it failed with "Fillet Corner Error: Unable to Make Topology", status 1001)
+/// ([T-103](https://tickets.solidcraft.io/t/103), #17600).
 #[test]
 fn a_round_on_an_outline_edge_ending_at_a_pocket_floor_builds() {
     let mut s = outline_with_pocket();
@@ -361,4 +385,126 @@ fn bottom_notch_edges_fillet_at_matching_radius_between_outline_fillets() {
     run(&mut s, "solid.fillet", json!({"body": "Block", "edges": [[0.0, 8.0, 0.0], [16.0, 8.0, 0.0]], "radius": 1}));
     let after = volume(&mut s);
     assert!(after < before, "expected fillet material removal: {after} < {before}");
+}
+
+/// #26082: cutting a target with a tab whose rounded rod tongue carries an exact-round cylinder
+/// support rotated 90° from the recogniser's x-axis must certify on boolean re-import (`12` faces,
+/// closed) and match its `solid.mirror` image's volume.
+#[test]
+fn combine_cut_with_rounded_rod_tongue_tab_certifies_and_matches_mirror() {
+    let build_and_cut = |use_mirror: bool| -> (f64, u64, bool) {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 4.6, "width": 6.4, "height": 3.0, "corner": [16.5, 5.55, 0.0], "body_name": "Tab"}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 1.7, "width": 0.85, "height": 1.7, "corner": [17.95, 4.7, 0.9], "operation": "join", "targets": ["Tab"]}),
+        );
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({
+                "edges": [[19.65, 5.125, 2.6], [17.95, 5.125, 2.6], [17.95, 5.125, 0.9], [19.65, 5.125, 0.9]],
+                "radius": "0.85 mm",
+                "body": "Tab",
+            }),
+        );
+        run(&mut s, "solid.fillet", json!({"edges": [[18.8, 4.7, 2.6]], "radius": "0.85 mm", "body": "Tab"}));
+        let tool_name = if use_mirror {
+            let mirrored = run(&mut s, "solid.mirror", json!({"bodies": ["Tab"], "plane": "XZ", "operation": "new_body"}));
+            mirrored["created_bodies"][0].as_str().unwrap().to_owned()
+        } else {
+            "Tab".to_owned()
+        };
+        run(&mut s, "solid.cylinder", json!({"radius": 14.0, "height": 4.0, "body_name": "Disc"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Ear"}));
+        run(
+            &mut s,
+            "sketch.line",
+            json!({
+                "points": [
+                    [8.018636363540313, 11.476126126411692],
+                    [16.5, 5.55],
+                    [21.1, 5.55],
+                    [21.1, -5.55],
+                    [16.5, -5.55],
+                    [8.018636363540313, -11.476126126411692],
+                ],
+                "closed": true,
+            }),
+        );
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Ear", "profiles": [0], "operation": "join", "targets": ["Disc"], "distance": "4 mm"}));
+        run(&mut s, "solid.combine", json!({"target": "Disc", "tools": [tool_name], "operation": "cut", "keep_tools": true}));
+        let m = run(&mut s, "inspect.measure", json!({"bodies": ["Disc"]}));
+        let body = &m["bodies"][0];
+        (body["volume_mm3"].as_f64().unwrap(), body["faces"].as_u64().unwrap(), body["closed"].as_bool().unwrap())
+    };
+
+    solidcraft_kernel::rigor::following_designs(|| {
+        let (vol, faces, closed) = build_and_cut(false);
+        let (mir_vol, mir_faces, mir_closed) = build_and_cut(true);
+        assert!(closed, "cut result must be closed");
+        assert!(mir_closed, "mirrored cut result must be closed");
+        assert_eq!(faces, 12, "cut result face count");
+        assert_eq!(mir_faces, 9, "mirrored cut result face count");
+        assert!((vol - 2858.306).abs() < 1e-2, "expected ~2858.306 mm³, got {vol}");
+        assert!((vol - mir_vol).abs() < 1e-4, "original volume {vol} must match mirrored volume {mir_vol}");
+    });
+}
+
+/// #26081: a revolved stepped shaft whose outer circular shoulder edge is rounded with a radius
+/// (`0.6 mm`) that exceeds the narrow planar annulus (`0.59975 mm`) left by an inner concave
+/// round (`1.8 mm`) rolls cleanly onto the concave torus instead of failing with a corner
+/// geometry error.
+#[test]
+fn revolved_shaft_shoulder_round_rolls_over_narrow_annulus_onto_torus() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 0], [10, 2.095], [0, 2.095], [0, 4.49475], [-6, 4.49475], [-6, 0]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "x", "angle": "360 deg", "name": "Rev", "body_name": "Shaft"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0.0, 2.095, 0.0]], "radius": 1.8, "name": "F1", "turn": "mitre"}));
+    let before = valid_volume(&mut s, "Shaft");
+    run(&mut s, "solid.fillet", json!({"edges": [[0.0, 4.49475, 0.0]], "radius": 0.6, "name": "F2", "turn": "mitre"}));
+    let after = valid_volume(&mut s, "Shaft");
+    assert!(after < before, "expected material removal: {after} < {before}");
+    // Analytic Pappus volume for r_small=2.095, h_small=10, r_big=4.49475, h_big=6, r1=1.8, r2=0.6.
+    assert!((after - 527.490_965_506_658).abs() < 1e-6, "volume {after}");
+}
+
+/// [T-4536](https://tickets.solidcraft.io/t/4536): a rim that is one tangent chain with a sliver
+/// edge in it, as a spline rim built over a rounded one was left with an edge 0.15 µm long. Here a
+/// stadium, two half circles of radius 5 joined by straight sides 0.1 µm long, extruded 10. A
+/// sliver's middle, which is all an app can record for it (the Fillet dialog's tangent chain lists
+/// every edge of the chain), lies within the pick's reach of both its ends, where the arcs carry on,
+/// so the pick was refused as a point where 2 edges meet. A fillet or chamfer with tangent
+/// propagation rounds the whole rim whichever of those edges the pick is, so it stands; without
+/// propagation it is still ambiguous, and so is a variable radius, which starts from the picked edge.
+#[test]
+fn a_pick_on_a_sliver_edge_of_a_tangent_rim_stands_for_that_rim() {
+    let side = 1e-4;
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [0, 5], "through": [-5, 0], "end": [0, -5]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, -5], [side, -5]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [side, -5], "through": [5.0 + side, 0], "end": [side, 5]}));
+    run(&mut s, "sketch.line", json!({"points": [[side, 5], [0, 5]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "body_name": "Stadium"}));
+    let sliver = json!([side / 2.0, 5, 10]);
+    let edges = s.model.state().body("Stadium").map(|b| b.mesh().edges.iter().filter(|e| e.iter().all(|p| (p.z - 10.0).abs() < 1e-9)).count());
+    assert_eq!(edges, Some(4), "the top rim is two arcs and two slivers");
+    for (cmd, size) in [("solid.fillet", "radius"), ("solid.chamfer", "distance")] {
+        let picks = super::edge_points(&s, &json!({"edges": [sliver], size: 0.5}), cmd).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+        assert_eq!(picks.points.len(), 1, "{cmd}");
+        for apart in [json!({"tangent_chain": false}), json!({"type": "variable", "radius2": 1, "start": [-5, 0, 10]})] {
+            let mut p = json!({"edges": [sliver], size: 0.5});
+            for (k, v) in apart.as_object().into_iter().flatten() {
+                p[k] = v.clone();
+            }
+            let Err(e) = super::edge_points(&s, &p, cmd) else { panic!("{cmd} {apart}: the pick is taken") };
+            assert!(e.to_string().contains("edges meet"), "{cmd} {apart}: {e}");
+        }
+    }
 }
