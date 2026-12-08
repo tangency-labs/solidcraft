@@ -31,6 +31,10 @@ const SHEET_IMAGE_PIXELS: u64 = 4 * WINDOW_PICTURE_PIXELS;
 /// About the pixels a band makes: some milliseconds' work, so a step stays within its budget.
 const BAND_PIXELS: u64 = 1 << 16;
 
+/// About the pixels of its file a band reads. An image far finer than its place on the page has few
+/// pixels to make and many to average, so its bands are sized by what they read as well.
+const BAND_SOURCE_PIXELS: u64 = 1 << 20;
+
 /// Each image's pixels on the sheet shown, by source.
 pub(super) type Images = BTreeMap<u64, ImagePixels>;
 
@@ -220,7 +224,10 @@ pub(super) fn step(s: &mut Session, spent: &mut dyn FnMut() -> bool) {
     let cache = &mut s.drawing_scenes;
     let Some(imaging) = cache.imaging.as_mut() else { return };
     let (width, height) = (imaging.grid.width, imaging.grid.height);
-    let band = u32::try_from((BAND_PIXELS / u64::from(width).max(1)).max(1)).unwrap_or(u32::MAX);
+    let [file_width, file_height] = imaging.image.size();
+    let read_a_row = (u64::from(file_width) * u64::from(file_height) / u64::from(height).max(1)).max(1);
+    let band = (BAND_PIXELS / u64::from(width).max(1)).min(BAND_SOURCE_PIXELS / read_a_row).max(1);
+    let band = u32::try_from(band).unwrap_or(u32::MAX);
     let made = loop {
         let y0 = u32::try_from(imaging.rows.len() / 4 / (width.max(1) as usize)).unwrap_or(u32::MAX);
         if y0 >= height {
@@ -243,13 +250,17 @@ pub(super) fn step(s: &mut Session, spent: &mut dyn FnMut() -> bool) {
 
 /// The page's pictures of the images of the sheet shown, and whether one waits for its pixels: not
 /// while a deferred drawing holds (`held`), as nothing is drawn then. The pixels of images no longer
-/// shown are let go.
+/// shown, or refused their pixels now, are let go.
 pub(super) fn pictures(s: &mut Session, d: &Drawing, held: bool) -> (Vec<SheetPicture>, bool) {
     let Some(sheet) = s.drawing_scenes.sheet else { return (Vec::new(), false) };
     let now = wanted(d, sheet, dpi_now(s));
     let shown: BTreeSet<u64> = now.iter().map(|w| w.source).collect();
     let images = &mut s.drawing_scenes.images;
     images.retain(|source, _| shown.contains(source));
+    // An image refused its pixels keeps none from before either: they would stand outside the cap.
+    for refused in now.iter().filter(|w| w.grid.is_err()) {
+        images.remove(&refused.source);
+    }
     let (mut pictures, mut waiting) = (Vec::with_capacity(now.len()), false);
     for w in now {
         let kept = images.get(&w.source);

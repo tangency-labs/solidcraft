@@ -9522,6 +9522,28 @@ fn a_sheets_image_pixels_are_capped_together() {
     assert!(answer.pictures.iter().all(|p| p.rows.is_none()) && !answer.drawing_pictures);
 }
 
+/// An image refused its pixels keeps none from before either: once the sheet's files are over the
+/// export's limit together, the pixels made for an image while they were under it are let go, so
+/// what the page keeps never stands outside its limits.
+#[test]
+fn an_image_refused_its_pixels_keeps_none_from_before() {
+    let folder = crate::tests::Folder::new("page-image-refused");
+    let (mut s, sheet, _) = front_and_top();
+    let first = place_image(&mut s, &folder, &crate::drawing_pictures::tests::red_blue(), sheet, [10.0, 20.0, 60.0, 45.0]);
+    assert!(picture_of(&settled(&mut s, sheet), first).rows.is_some() && !s.drawing_scenes.images.is_empty());
+    // Two more files whose headers take the sheet's files past the limit together.
+    let more = [6000, 6001].map(|width| {
+        let header = crate::drawing_pictures::tests::png(width, 6000);
+        place_image(&mut s, &folder, &header, sheet, [100.0, 20.0, 150.0, 45.0])
+    });
+    let answer = settled(&mut s, sheet);
+    for id in [first, more[0], more[1]] {
+        let picture = picture_of(&answer, id);
+        assert!(picture.rows.is_none() && picture.why.as_deref().is_some_and(|why| why.contains("pixels between them")), "{:?}", picture.why);
+    }
+    assert!(s.drawing_scenes.images.is_empty(), "the first image's pixels are let go");
+}
+
 /// A file that won't decode hands the page why, naming the placement, and isn't tried again.
 #[test]
 fn an_image_that_wont_decode_hands_the_page_why() {
