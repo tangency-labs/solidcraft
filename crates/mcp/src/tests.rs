@@ -2273,6 +2273,67 @@ fn execute_checks_its_expect_like_batch() {
     assert!(rel(volume(&mut s), 23000.0) < 1e-9);
 }
 
+/// Step mode: `delta` says what one command did. A 40 x 30 x 10 box is one new body of
+/// 12,000 mm³ with 6 faces and 12 edges. A Ø5 hole through its 10 mm takes π·2.5²·10 mm³ away
+/// and adds one cylindrical wall and three edges: the two circles where it meets the top and the
+/// bottom, and the wall's one seam line (a closed cylinder face carries a seam). A
+/// parameter change that makes the hole deeper than the box fails the hole, which the delta
+/// names. Reads keep no undo step and get no delta.
+#[test]
+fn execute_delta_reports_what_each_step_did() {
+    let mut s = server();
+    tool(&mut s, "set_parameter", json!({"name": "depth", "value": "10 mm"}));
+    let r = tool(
+        &mut s,
+        "execute",
+        json!({"command": "solid.box", "params": {"length": 40, "width": 30, "height": 10, "corner": [0, 0, 0]}, "verbose": false, "delta": true}),
+    );
+    let d = &r["delta"];
+    assert_eq!(d["valid"], true, "{d}");
+    assert_eq!(d["problems"], json!([]), "{d}");
+    assert_eq!(d["bodies"]["removed"], json!([]), "{d}");
+    assert_eq!(d["bodies"]["changed"], json!([]), "{d}");
+    let added = &d["bodies"]["added"][0];
+    assert_eq!(added["name"], "Body1", "{d}");
+    assert_eq!(added["closed"], true, "{d}");
+    assert!(rel(added["volume_mm3"].as_f64().unwrap(), 12000.0) < 1e-9, "{d}");
+    assert!(rel(added["area_mm2"].as_f64().unwrap(), 2.0 * (40.0 * 30.0 + 40.0 * 10.0 + 30.0 * 10.0)) < 1e-9, "{d}");
+    assert_eq!((added["faces"].as_u64(), added["edges"].as_u64()), (Some(6), Some(12)), "{d}");
+    assert_eq!(added["bbox"], json!({"min": [0.0, 0.0, 0.0], "max": [40.0, 30.0, 10.0]}), "{d}");
+    assert_eq!(d["total"]["bodies"], 1, "{d}");
+    assert!(rel(d["total"]["volume_change_mm3"].as_f64().unwrap(), 12000.0) < 1e-9, "{d}");
+
+    let hole = std::f64::consts::PI * 2.5 * 2.5 * 10.0;
+    let r = tool(
+        &mut s,
+        "call_command",
+        json!({"id": "solid.hole", "params": {"position": [10, 10, 10], "diameter": 5, "depth": "depth"}, "delta": true}),
+    );
+    let d = &r["delta"];
+    assert_eq!(d["valid"], true, "{d}");
+    assert_eq!(d["bodies"]["added"], json!([]), "{d}");
+    let changed = &d["bodies"]["changed"][0];
+    assert_eq!(changed["name"], "Body1", "{d}");
+    assert!(rel(changed["volume_change_mm3"].as_f64().unwrap(), -hole) < 1e-6, "{d}");
+    assert!(rel(changed["volume_mm3"].as_f64().unwrap(), 12000.0 - hole) < 1e-6, "{d}");
+    assert_eq!((changed["faces_change"].as_i64(), changed["edges_change"].as_i64()), (Some(1), Some(3)), "{d}");
+    assert!(changed.get("bbox").is_none(), "the box is where it was: {d}");
+    assert!(rel(d["total"]["volume_mm3"].as_f64().unwrap(), 12000.0 - hole) < 1e-6, "{d}");
+
+    let r = tool(&mut s, "execute", json!({"command": "inspect.measure", "params": {}, "delta": true}));
+    assert!(r.get("delta").is_none(), "a read keeps no undo step and gets no delta: {r}");
+
+    let r = tool(&mut s, "execute", json!({"command": "parameters.change", "params": {"name": "depth", "value": "0 mm"}, "delta": true}));
+    let d = &r["delta"];
+    assert_eq!(d["valid"], false, "{d}");
+    assert!(d["problems"].as_array().unwrap().iter().any(|p| p.as_str().unwrap().starts_with("Hole1 fails")), "{d}");
+
+    let before = volume(&mut s);
+    let r = raw_tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 1, "width": 1, "height": 1}, "delta": "yes"}));
+    assert!(r["error"]["message"].as_str().unwrap().contains("`delta` must be of type \"boolean\""), "{r}");
+    assert!(rel(volume(&mut s), before) < 1e-12, "a refused delta runs nothing");
+}
+
 #[test]
 fn helper_sketches_can_be_hidden() {
     let mut s = server();
@@ -8379,6 +8440,346 @@ fn document_argument_targets_remote_calls_and_guards_headless() {
     };
     let ok = raw_tool(&mut headless, "inspect_design", json!({"document": matching_id, "measure": false, "sketches": false}));
     assert_ne!(ok["result"]["isError"], true, "{ok}");
+}
+
+#[test]
+fn remote_control_subscribe_pushes_changes_without_idle_revision_polling() {
+    use std::io::{BufRead, Write};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let app_rev = Arc::new(AtomicU64::new(1));
+    let rev_calls = Arc::new(AtomicUsize::new(0));
+    let sub_calls = Arc::new(AtomicUsize::new(0));
+    let sub_stream: Arc<Mutex<Option<std::net::TcpStream>>> = Arc::new(Mutex::new(None));
+
+    let srv_rev = Arc::clone(&app_rev);
+    let srv_rev_calls = Arc::clone(&rev_calls);
+    let srv_sub_calls = Arc::clone(&sub_calls);
+    let srv_sub_stream = Arc::clone(&sub_stream);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let rev = Arc::clone(&srv_rev);
+            let rev_calls = Arc::clone(&srv_rev_calls);
+            let sub_calls = Arc::clone(&srv_sub_calls);
+            let sub_stream = Arc::clone(&srv_sub_stream);
+            std::thread::spawn(move || {
+                let mut out = stream.try_clone().unwrap();
+                let mut reader = std::io::BufReader::new(stream);
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
+                    let req: Value = serde_json::from_str(&line).unwrap();
+                    let reply = match req["method"].as_str() {
+                        Some("control.subscribe") => {
+                            sub_calls.fetch_add(1, Ordering::SeqCst);
+                            let r = json!({
+                                "id": req["id"],
+                                "ok": true,
+                                "result": {"document_id": "sub-doc-1", "revision": rev.load(Ordering::SeqCst)}
+                            });
+                            writeln!(out, "{r}").unwrap();
+                            out.flush().unwrap();
+                            *sub_stream.lock().unwrap() = Some(out.try_clone().unwrap());
+                            line.clear();
+                            continue;
+                        }
+                        Some("document.revision") => {
+                            rev_calls.fetch_add(1, Ordering::SeqCst);
+                            json!({"id": req["id"], "ok": true, "result": {"document_id": "sub-doc-1", "revision": rev.load(Ordering::SeqCst)}})
+                        }
+                        Some("mcp.options") => json!({"id": req["id"], "ok": true, "result": {"compact": false}}),
+                        Some("document.selection") => json!({"id": req["id"], "ok": true, "result": {"selection": null}}),
+                        _ => json!({"id": req["id"], "ok": true, "result": {}}),
+                    };
+                    if writeln!(out, "{reply}").is_err() || out.flush().is_err() {
+                        return;
+                    }
+                    line.clear();
+                }
+            });
+        }
+    });
+
+    let (stdin, mut to_server) = std::io::pipe().unwrap();
+    let (from_server, stdout) = std::io::pipe().unwrap();
+    let handle = std::thread::spawn(move || {
+        let remote = crate::Remote::connect_with_token(&addr, Some("0123456789abcdef0123456789abcdef")).unwrap();
+        let mut s = Server::new(Box::new(remote)).with_poll_interval(Duration::from_millis(10));
+        s.serve(std::io::BufReader::new(stdin), stdout).unwrap();
+    });
+
+    writeln!(to_server, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"{PROTOCOL_VERSION}"}}}}"#).unwrap();
+    writeln!(to_server, r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#).unwrap();
+    writeln!(to_server, r#"{{"jsonrpc":"2.0","id":2,"method":"resources/subscribe","params":{{"uri":"solidcraft://design"}}}}"#).unwrap();
+    to_server.flush().unwrap();
+
+    let mut replies = std::io::BufReader::new(from_server);
+    let mut read_msg = || {
+        let mut line = String::new();
+        replies.read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    assert_eq!(read_msg()["id"], 1);
+    assert_eq!(read_msg(), json!({"jsonrpc": "2.0", "id": 2, "result": {}}));
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while sub_stream.lock().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(sub_calls.load(Ordering::SeqCst), 1, "server must open one control.subscribe stream");
+
+    // Wait well past multiple poll_interval cycles (10 ms) while idle: zero document.revision polls.
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(rev_calls.load(Ordering::SeqCst), 0, "idle subscribed server must not poll document.revision");
+
+    let push = |event: Value| {
+        let mut guard = sub_stream.lock().unwrap();
+        let sock = guard.as_mut().unwrap();
+        writeln!(sock, "{event}").unwrap();
+        sock.flush().unwrap();
+    };
+
+    // Push external change to revision 2, then a duplicate revision 2 (no extra notifications), then revision 3.
+    push(json!({"event": "design.changed", "params": {"document_id": "sub-doc-1", "revision": 2}}));
+    assert_eq!(read_msg(), json!({"jsonrpc": "2.0", "method": "notifications/resources/list_changed"}));
+    assert_eq!(read_msg(), json!({"jsonrpc": "2.0", "method": "notifications/resources/updated", "params": {"uri": "solidcraft://design"}}));
+
+    push(json!({"event": "design.changed", "params": {"document_id": "sub-doc-1", "revision": 2}}));
+    push(json!({"event": "design.changed", "params": {"document_id": "sub-doc-1", "revision": 3}}));
+    assert_eq!(read_msg(), json!({"jsonrpc": "2.0", "method": "notifications/resources/list_changed"}));
+    assert_eq!(read_msg(), json!({"jsonrpc": "2.0", "method": "notifications/resources/updated", "params": {"uri": "solidcraft://design"}}));
+    assert_eq!(rev_calls.load(Ordering::SeqCst), 0, "pushed design.changed events must avoid document.revision calls");
+
+    // events.dropped triggers one document.revision resync.
+    app_rev.store(4, Ordering::SeqCst);
+    push(json!({"event": "events.dropped", "params": {"count": 5}}));
+    assert_eq!(read_msg(), json!({"jsonrpc": "2.0", "method": "notifications/resources/list_changed"}));
+    assert_eq!(read_msg(), json!({"jsonrpc": "2.0", "method": "notifications/resources/updated", "params": {"uri": "solidcraft://design"}}));
+    assert_eq!(rev_calls.load(Ordering::SeqCst), 1, "events.dropped must trigger one resync poll");
+
+    drop(to_server);
+    handle.join().unwrap();
+}
+
+#[test]
+fn local_and_read_only_tools_skip_document_revision_polling() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let app_rev = Arc::new(AtomicU64::new(1));
+    let calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let srv_rev = Arc::clone(&app_rev);
+    let srv_calls = Arc::clone(&calls);
+
+    let (addr, _) = scripted_app(move |req| {
+        let method = req["method"].as_str().unwrap_or("").to_string();
+        let entry = match req["params"]["command"].as_str() {
+            Some(cmd) => format!("{method} {cmd}"),
+            None => method.clone(),
+        };
+        srv_calls.lock().unwrap().push(entry);
+        match method.as_str() {
+            "document.revision" => json!({"ok": true, "result": {"document_id": "local-doc-1", "revision": srv_rev.load(Ordering::SeqCst)}}),
+            "mcp.options" => json!({"ok": true, "result": {"compact": false}}),
+            "document.selection" => json!({"ok": true, "result": {"selection": null}}),
+            "ui.help" => json!({"ok": true, "result": {"version": "0.52.0", "commit": "abc1234"}}),
+            "engine.commands" => json!({"ok": true, "result": []}),
+            "document.inspect" => {
+                json!({"ok": true, "result": {"name": "Design", "revision": srv_rev.load(Ordering::SeqCst), "bodies": [], "sketches": [], "timeline": []}})
+            }
+            "engine.execute" => match req["params"]["command"].as_str() {
+                Some("document.revision") => {
+                    json!({"ok": true, "result": {"document_id": "local-doc-1", "revision": srv_rev.load(Ordering::SeqCst)}})
+                }
+                Some("engine.describe") => json!({"ok": true, "result": {"id": "solid.box", "params": ""}}),
+                Some("diagnostics.crash_reports") => json!({"ok": true, "result": {"reports": []}}),
+                Some("inspect.measure") => json!({"ok": true, "result": {"body_count": 0, "bodies": []}}),
+                Some("model.edges") => json!({"ok": true, "result": {"edges": []}}),
+                Some("model.faces") => json!({"ok": true, "result": {"faces": []}}),
+                Some("solid.box") => json!({"ok": true, "result": {"feature": 1}}),
+                _ => json!({"ok": true, "result": {}}),
+            },
+            _ => json!({"ok": true, "result": {}}),
+        }
+    });
+
+    let remote = crate::Remote::connect_with_token(&addr, Some("0123456789abcdef0123456789abcdef")).unwrap();
+    let mut s = Server::new(Box::new(remote));
+    assert!(s.handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
+    assert_eq!(call(&mut s, 1, "resources/subscribe", json!({"uri": "solidcraft://design"}))["result"], json!({}));
+    let _ = s.take_notifications();
+
+    let count_revisions = |calls: &Arc<Mutex<Vec<String>>>| calls.lock().unwrap().iter().filter(|m| *m == "document.revision").count();
+    let baseline_revs = count_revisions(&calls);
+
+    // Purely local tools and read-only calls must emit zero extra `document.revision` calls.
+    tool(&mut s, "find_commands", json!({"query": "box"}));
+    tool(&mut s, "skill_reference", json!({"skill": "solidcraft-modeling"}));
+    tool(&mut s, "list_commands", json!({"filter": "fillet", "compact": true}));
+    tool(&mut s, "describe_command", json!({"id": "solid.box"}));
+    tool(&mut s, "version", json!({}));
+    tool(&mut s, "crash_reports", json!({"limit": 1}));
+    tool(&mut s, "inspect_design", json!({"measure": false, "sketches": false}));
+    tool(&mut s, "measure", json!({}));
+    tool(&mut s, "body_topology", json!({"body": "Box1"}));
+    assert_eq!(count_revisions(&calls), baseline_revs, "local and read-only tools must not poll document.revision: {:?}", *calls.lock().unwrap());
+
+    // Calling document.revision via execute reuses the reply instead of polling document.revision twice.
+    app_rev.store(2, Ordering::SeqCst);
+    tool(&mut s, "execute", json!({"command": "document.revision", "params": {}}));
+    assert_eq!(count_revisions(&calls), baseline_revs, "execute document.revision must not trigger a duplicate document.revision RPC");
+    assert_eq!(
+        s.take_notifications(),
+        vec![
+            json!({"jsonrpc": "2.0", "method": "notifications/resources/list_changed"}),
+            json!({"jsonrpc": "2.0", "method": "notifications/resources/updated", "params": {"uri": "solidcraft://design"}}),
+        ]
+    );
+
+    // Mutating tools still detect design changes immediately after execution.
+    app_rev.store(3, Ordering::SeqCst);
+    tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}}));
+    assert_eq!(count_revisions(&calls), baseline_revs + 1);
+    assert_eq!(
+        s.take_notifications(),
+        vec![
+            json!({"jsonrpc": "2.0", "method": "notifications/resources/list_changed"}),
+            json!({"jsonrpc": "2.0", "method": "notifications/resources/updated", "params": {"uri": "solidcraft://design"}}),
+        ]
+    );
+}
+
+#[test]
+fn custom_backend_subscribe_changes_and_closed_fallback_work_in_serve() {
+    use std::io::{BufRead, Write};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::time::{Duration, Instant};
+
+    struct SubscribableBackend {
+        rev: Arc<AtomicU64>,
+        design_state_calls: Arc<AtomicUsize>,
+        sub_attempts: Arc<AtomicUsize>,
+        allow_subscribe: Arc<AtomicBool>,
+        sink_tx: mpsc::Sender<Box<dyn FnMut(crate::ChangeEvent) + Send>>,
+    }
+
+    impl crate::Backend for SubscribableBackend {
+        fn call(&mut self, method: &str, _params: Value) -> Result<Value, String> {
+            match method {
+                "document.selection" => Ok(json!({
+                    "selection": null,
+                    "document_id": "custom-1",
+                    "revision": self.rev.load(Ordering::SeqCst),
+                })),
+                "engine.execute" => Ok(json!({"feature": 1})),
+                _ => Ok(json!({})),
+            }
+        }
+        fn has_ui(&self) -> bool {
+            true
+        }
+        fn describe(&self) -> String {
+            "subscribable mock backend".into()
+        }
+        fn design_state(&mut self) -> Option<crate::DesignState> {
+            self.design_state_calls.fetch_add(1, Ordering::SeqCst);
+            Some(crate::DesignState { document_id: "custom-1".into(), revision: self.rev.load(Ordering::SeqCst), structure: None })
+        }
+        fn subscribe_changes(&mut self, on_event: Box<dyn FnMut(crate::ChangeEvent) + Send>) -> crate::SubscribeOutcome {
+            let attempt = self.sub_attempts.fetch_add(1, Ordering::SeqCst);
+            if !self.allow_subscribe.load(Ordering::SeqCst) || attempt > 0 {
+                return crate::SubscribeOutcome::Unsupported;
+            }
+            let _ = self.sink_tx.send(on_event);
+            crate::SubscribeOutcome::Subscribed {
+                initial: Some(crate::DesignState { document_id: "custom-1".into(), revision: self.rev.load(Ordering::SeqCst), structure: None }),
+                guard: Box::new(()),
+            }
+        }
+    }
+
+    let rev = Arc::new(AtomicU64::new(1));
+    let design_state_calls = Arc::new(AtomicUsize::new(0));
+    let sub_attempts = Arc::new(AtomicUsize::new(0));
+    let allow_subscribe = Arc::new(AtomicBool::new(true));
+    let (sink_tx, sink_rx) = mpsc::channel::<Box<dyn FnMut(crate::ChangeEvent) + Send>>();
+
+    let backend = SubscribableBackend {
+        rev: Arc::clone(&rev),
+        design_state_calls: Arc::clone(&design_state_calls),
+        sub_attempts: Arc::clone(&sub_attempts),
+        allow_subscribe: Arc::clone(&allow_subscribe),
+        sink_tx,
+    };
+
+    let (stdin, mut to_server) = std::io::pipe().unwrap();
+    let (from_server, stdout) = std::io::pipe().unwrap();
+    let handle = std::thread::spawn(move || {
+        let mut s = Server::new(Box::new(backend)).with_poll_interval(Duration::from_millis(10));
+        s.serve(std::io::BufReader::new(stdin), stdout).unwrap();
+    });
+
+    writeln!(to_server, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"{PROTOCOL_VERSION}"}}}}"#).unwrap();
+    writeln!(to_server, r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#).unwrap();
+    writeln!(to_server, r#"{{"jsonrpc":"2.0","id":2,"method":"resources/subscribe","params":{{"uri":"solidcraft://design"}}}}"#).unwrap();
+    to_server.flush().unwrap();
+
+    let mut replies = std::io::BufReader::new(from_server);
+    let mut read_msg = || {
+        let mut line = String::new();
+        replies.read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    assert_eq!(read_msg()["id"], 1);
+    assert_eq!(read_msg(), json!({"jsonrpc": "2.0", "id": 2, "result": {}}));
+
+    let mut on_event = sink_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(design_state_calls.load(Ordering::SeqCst), 0, "idle subscription must not poll design_state()");
+
+    // Local tool call while subscribed: zero design_state() calls.
+    writeln!(to_server, r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"find_commands","arguments":{{"query":"box"}}}}}}"#)
+        .unwrap();
+    to_server.flush().unwrap();
+    assert_eq!(read_msg()["id"], 3);
+    assert_eq!(design_state_calls.load(Ordering::SeqCst), 0);
+
+    // Mutating tool call when document.selection piggybacks {document_id, revision}: zero design_state() calls.
+    rev.store(2, Ordering::SeqCst);
+    writeln!(
+        to_server,
+        r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"execute","arguments":{{"command":"solid.box","params":{{"length":5,"width":5,"height":5}}}}}}}}"#
+    )
+    .unwrap();
+    to_server.flush().unwrap();
+    assert_eq!(read_msg()["id"], 4);
+    assert_eq!(read_msg(), json!({"jsonrpc": "2.0", "method": "notifications/resources/list_changed"}));
+    assert_eq!(read_msg(), json!({"jsonrpc": "2.0", "method": "notifications/resources/updated", "params": {"uri": "solidcraft://design"}}));
+    assert_eq!(design_state_calls.load(Ordering::SeqCst), 0, "piggybacked revision from document.selection avoids design_state()");
+
+    // Pushed ChangeEvent::Changed wakes serve() immediately without polling.
+    on_event(crate::ChangeEvent::Changed(crate::DesignState { document_id: "custom-1".into(), revision: 3, structure: None }));
+    assert_eq!(read_msg(), json!({"jsonrpc": "2.0", "method": "notifications/resources/list_changed"}));
+    assert_eq!(read_msg(), json!({"jsonrpc": "2.0", "method": "notifications/resources/updated", "params": {"uri": "solidcraft://design"}}));
+    assert_eq!(design_state_calls.load(Ordering::SeqCst), 0);
+
+    // Closing the subscription falls back (after backoff) to polling design_state().
+    rev.store(4, Ordering::SeqCst);
+    on_event(crate::ChangeEvent::Closed);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let note1 = read_msg();
+    let note2 = read_msg();
+    assert!(Instant::now() < deadline);
+    assert_eq!(note1, json!({"jsonrpc": "2.0", "method": "notifications/resources/list_changed"}));
+    assert_eq!(note2, json!({"jsonrpc": "2.0", "method": "notifications/resources/updated", "params": {"uri": "solidcraft://design"}}));
+    assert!(design_state_calls.load(Ordering::SeqCst) >= 1);
+
+    drop(to_server);
+    handle.join().unwrap();
 }
 
 #[test]

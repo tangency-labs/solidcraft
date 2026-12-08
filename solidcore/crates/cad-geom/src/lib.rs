@@ -16,15 +16,22 @@ pub mod chain;
 pub mod constraint;
 pub mod cylinder;
 pub mod det;
+pub mod drawing_break;
 pub mod eigen;
 pub mod exact;
 pub mod forms;
 pub mod frame;
 pub mod interval;
 pub mod mass;
+pub mod mesh_qualification;
+pub mod numbered;
 pub mod path;
 pub mod planar;
+pub mod plane_geom;
+pub mod profile;
 pub mod ray_frame;
+pub mod retained_triangle;
+pub mod rigid;
 pub mod ring;
 pub mod run;
 pub mod sketch;
@@ -38,6 +45,8 @@ mod unit_vec3_tests;
 
 /// The vector maths traits ([`vec_geom`]), for a glob import.
 pub mod prelude {
+    pub use crate::plane_geom::PlaneGeom as _;
+    pub use crate::profile::{Loop2Geom as _, Region2Geom as _, Seg2Geom as _};
     pub use crate::vec_geom::Vec2Geom as _;
     pub use crate::vec_geom::Vec3Geom as _;
 }
