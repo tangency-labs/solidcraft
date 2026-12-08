@@ -5,7 +5,7 @@
 //! joint between parts [`angle_between`]). The parts are only read.
 //! Edges and faces are named by their indices in the body's record, as every other pick is.
 
-pub use solidcore_ops::bead::{Between, CutShort, End, JointRead, Meet, MeetRead, Placed, Run, Size, legs_and_throat, stretches};
+pub use solidcore_ops::bead::{Between, CutShort, End, HoleUnder, JointRead, Meet, MeetRead, Placed, Run, Size, legs_and_throat, stretches};
 use solidcore_record::Vec3;
 
 use crate::body::Body;
@@ -142,6 +142,18 @@ pub fn meet_read(parts: &[&Body], meet: &Meet) -> Result<Option<MeetRead>> {
     let forms = forms_of(parts)?;
     let pairs: Vec<(&solidcore_ops::Body, &solidcore_ops::Order)> = forms.iter().map(|f| (&f.0, &f.1)).collect();
     guard(WHAT, || solidcore_ops::bead::meet_read(&pairs, meet).map_err(kernel_error))
+}
+
+/// Which toes of the beads [`weld_among`] would build for `joints` among `parts` over `spans`
+/// lie over a hole of their face (#24180 W19 item 2): one [`HoleUnder`] for each joint and part
+/// ([`solidcore_ops::bead::holes_under`]). The weld is built over such a hole and says so.
+///
+/// # Errors
+/// An index past its record, a span or size not usable, a mesh part, the kernel's errors.
+pub fn holes_under(parts: &[&Body], joints: &[Placed], sagitta: f64, spans: &[[f64; 2]]) -> Result<Vec<HoleUnder>> {
+    let forms = forms_of(parts)?;
+    let pairs: Vec<(&solidcore_ops::Body, &solidcore_ops::Order)> = forms.iter().map(|f| (&f.0, &f.1)).collect();
+    guard(WHAT, || solidcore_ops::bead::holes_under(&pairs, joints, sagitta, spans).map_err(kernel_error))
 }
 
 /// Whether face `faces[0]` of `parts[bodies[0]]` and face `faces[1]` of `parts[bodies[1]]` (record
