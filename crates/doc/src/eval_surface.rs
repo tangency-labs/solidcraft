@@ -613,14 +613,14 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let base_body = in_dest(&base_mb)?;
             let control_body = in_dest(&control_mb)?;
 
-            let opts = kernel::services::morph::MorphOptions {
+            let opts = kernel::MorphOptions {
                 projection: match *projection {
-                    crate::MorphProjection::Normal => kernel::services::morph::MorphProjection::Normal,
-                    crate::MorphProjection::Direction { dir } => kernel::services::morph::MorphProjection::Direction(dir),
+                    crate::MorphProjection::Normal => kernel::MorphProjection::Normal,
+                    crate::MorphProjection::Direction { dir } => kernel::MorphProjection::Direction(dir),
                 },
                 map_mode: match *map_mode {
-                    crate::MorphMapMode::NormalToNormal => kernel::services::morph::MorphMapMode::NormalToNormal,
-                    crate::MorphMapMode::Translate => kernel::services::morph::MorphMapMode::Translate,
+                    crate::MorphMapMode::NormalToNormal => kernel::MorphMapMode::NormalToNormal,
+                    crate::MorphMapMode::Translate => kernel::MorphMapMode::Translate,
                 },
                 scale: scale_val,
                 flip_u: *flip_u,

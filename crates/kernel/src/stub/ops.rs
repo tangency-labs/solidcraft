@@ -1936,3 +1936,18 @@ pub fn has_rectangular_trim(_body: &Body, _face: usize, _span: [[f64; 2]; 2]) ->
 pub fn edge_wire_plane(_body: &Body, _edges: &[usize]) -> Result<Option<Plane>> {
     refused("edge wire plane")
 }
+
+/// `target` morphed by mapping `base`'s face `base_face` onto `control`'s face `control_face`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn morph_surface(
+    _target: &Body,
+    _base: &Body,
+    _base_face: usize,
+    _control: &Body,
+    _control_face: usize,
+    _options: &solidcraft_kernel_api::op_values::MorphOptions,
+) -> Result<Body> {
+    refused("morph")
+}

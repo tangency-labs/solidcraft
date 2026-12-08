@@ -55,8 +55,8 @@ pub fn made_of(made: Arc<dyn HeldBody>, bodies: &[&Body]) -> Result<Body> {
 
 /// A morph's options as the kernel interface spells them, `faces` the kernel's ids of the target
 /// faces it moves (none: every face).
-pub fn held_morph(options: &solidcore_ops::morph::MorphOptions, faces: Option<Vec<u64>>) -> solidcraft_kernel_api::HeldMorph {
-    use solidcore_ops::morph::{MorphMapMode, MorphProjection};
+pub fn held_morph(options: &solidcraft_kernel_api::op_values::MorphOptions, faces: Option<Vec<u64>>) -> solidcraft_kernel_api::HeldMorph {
+    use solidcraft_kernel_api::op_values::{MorphMapMode, MorphProjection};
     solidcraft_kernel_api::HeldMorph {
         along: match options.projection {
             MorphProjection::Normal => None,

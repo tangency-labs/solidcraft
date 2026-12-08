@@ -559,7 +559,7 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         control_face: u64,
         options: &solidcraft_kernel_api::HeldMorph,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
-        use solidcore_ops::morph::{MorphMapMode, MorphOptions, MorphProjection};
+        use solidcraft_kernel_api::op_values::{MorphMapMode, MorphOptions, MorphProjection};
         let options = MorphOptions {
             projection: options.along.map_or(MorphProjection::Normal, MorphProjection::Direction),
             map_mode: if options.translate { MorphMapMode::Translate } else { MorphMapMode::NormalToNormal },

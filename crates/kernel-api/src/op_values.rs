@@ -1454,3 +1454,57 @@ pub struct PrismSection {
     /// How far the levels and section may be off the body's caps, including frame conversion.
     pub tolerance: f64,
 }
+
+/// How points of the target body are projected onto the base surface.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MorphProjection {
+    /// Closest-point (normal) projection onto the base surface.
+    Normal,
+    /// Parallel projection along a fixed direction vector.
+    Direction([f64; 3]),
+}
+
+/// How offsets from the base surface are carried onto the target surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MorphMapMode {
+    /// Preserve signed normal distance along the target surface's unit normal.
+    NormalToNormal,
+    /// Preserve the 3D offset vector directly (`P + (S_target - S_base)`).
+    Translate,
+}
+
+/// Options for a morph (the adapter's `morph_surface`, solidcore's `morph_by_surface`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MorphOptions {
+    /// Projection onto the base surface.
+    pub projection: MorphProjection,
+    /// Mapping from the base surface to the target surface.
+    pub map_mode: MorphMapMode,
+    /// Deformation scale factor (`1.0` = full target, `0.0` = identity).
+    pub scale: f64,
+    /// Reverse the normalized `u` parameter between base and target surfaces.
+    pub flip_u: bool,
+    /// Reverse the normalized `v` parameter between base and target surfaces.
+    pub flip_v: bool,
+    /// Swap normalized `(u, v)` between base and target surfaces.
+    pub swap_uv: bool,
+    /// Refitting tolerance in millimetres.
+    pub tolerance: f64,
+    /// Optional subset of target face record indices to deform. `None` or empty deforms the whole body.
+    pub faces: Option<Vec<usize>>,
+}
+
+impl Default for MorphOptions {
+    fn default() -> Self {
+        Self {
+            projection: MorphProjection::Normal,
+            map_mode: MorphMapMode::NormalToNormal,
+            scale: 1.0,
+            flip_u: false,
+            flip_v: false,
+            swap_uv: false,
+            tolerance: 1e-2,
+            faces: None,
+        }
+    }
+}
