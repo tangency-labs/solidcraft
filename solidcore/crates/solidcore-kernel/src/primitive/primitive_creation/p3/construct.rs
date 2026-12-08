@@ -150,6 +150,106 @@ fn linear_section_centroid(
     Ok(Some(centroid))
 }
 
+/// The share of a curved section's size its centroid's enclosure is narrowed to
+/// ([`curved_section_centroid`]): the skin takes only sides of planes from the centroid, and
+/// a side the enclosure leaves open is decided on the integrated centroids instead.
+const CENTROID_SHARE: f64 = 1e-4;
+
+/// Not upstream: the centroid of a planar section whose loops are curved (any degree, rational
+/// or not), from the certified enclosure of its area and first moments
+/// ([`crate::mass::loop_moments::projected_centroid`]: Green's theorem over each loop's joined
+/// B-spline, Taylor models on its knot spans, rounding counted) seen along the axis its normal is
+/// nearest, narrowed to [`CENTROID_SHARE`] of the section's size each way, and carried back onto
+/// the section's plane through the first loop's start (a parallel projection keeps the
+/// centroid), with the distance from it the centroid lies within. The skin takes only sides of
+/// the sections' planes from it, each decided only where that distance leaves no doubt
+/// (`create_skin_from_faces_traced`); integrating the face took a millisecond and more per
+/// section of arcs. `None` for a loop that does not close, a section of no area, or an
+/// enclosure that does not narrow that far within its budget: the face is then integrated.
+fn curved_section_centroid(
+    k: &crate::kernel::Kernel,
+    loops: &[(CompositeCurve, Vec<crate::topology::EdgeId>)],
+    normal: Vec3,
+) -> Result<Option<(Point3, f64)>> {
+    use crate::blend::fillet_section::certificate::NurbsCurve;
+    use crate::mass::loop_moments::{projected_centroid, CoordinatePlane, LoopPiece};
+
+    let n = [normal.x, normal.y, normal.z];
+    let Some(plane) = CoordinatePlane::facing(n) else {
+        return Ok(None);
+    };
+    let mut curves = Vec::new();
+    let mut start: Option<Point3> = None;
+    let (mut lo, mut hi) = (
+        Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
+        Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+    );
+    for (composite, _) in loops {
+        let curve = composite.clone().make_composite_nurb()?;
+        let domain = curve.natural_interval();
+        let first = curve.evaluate_point(domain.min())?;
+        let last = curve.evaluate_point(domain.max())?;
+        let size = 1.0 + first.length();
+        if (first - last).length() > EFF_ZERO_SQRT * size {
+            return Ok(None);
+        }
+        start.get_or_insert(first);
+        let (points, _) = curve.control_polygon()?;
+        for p in points {
+            lo = Point3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+            hi = Point3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+        }
+        let Ok(cn) = NurbsCurve::of(&curve) else {
+            return Ok(None);
+        };
+        curves.push((cn, [domain.min(), domain.max()]));
+    }
+    let Some(start) = start else {
+        return Ok(None);
+    };
+    let size = (hi - lo).length();
+    if !(size.is_finite() && size > 0.0) {
+        return Ok(None);
+    }
+    let pieces: Vec<Vec<LoopPiece<'_>>> = curves
+        .iter()
+        .map(|(curve, range)| {
+            vec![LoopPiece {
+                curve,
+                forwards: true,
+                range: *range,
+            }]
+        })
+        .collect();
+    let Some(([cx, cy], radius)) = projected_centroid(k, &pieces, plane, CENTROID_SHARE * size)?
+    else {
+        return Ok(None);
+    };
+    // the third coordinate from the plane through the first loop's start
+    let ([sx, sy], sz) = plane.split([start.x, start.y, start.z]);
+    let ([nx, ny], nz) = plane.split(n);
+    let cz = sz - (nx * (cx - sx) + ny * (cy - sy)) / nz;
+    let [x, y, z] = plane.place([cx, cy], cz);
+    let centroid = Point3::new(x, y, z);
+    // the lifted coordinate moves by at most twice as much (|n_x|, |n_y| <= |n_z|): within
+    // three times the plane's distance in all, the lift's rounding with it
+    let radius = 3.0 * radius + 4.0 * f64::EPSILON * (x.abs() + y.abs() + z.abs());
+    Ok(
+        ([x, y, z].iter().all(|v| v.is_finite()) && radius.is_finite())
+            .then_some((centroid, radius)),
+    )
+}
+
+/// The centroid of section `face` by integrating the face, as upstream takes it.
+fn integrated_centroid(a: &mut impl PrimitiveAccess, face: FaceRef) -> Result<Point3> {
+    Ok(a.with_primitive_brep(face.0, |k, b| {
+        // Integration accuracy is independent of the skin's zero
+        // approximation tolerance for exact section interpolation.
+        crate::mass::integrator::properties::face_centroid(k, b, face.1, 1e-9)
+    })?
+    .1)
+}
+
 /// Carry the winding through a turn before joining the section's constituent curves.
 /// Reorder the edge provenance with the curves, so skin history follows the new seam.
 fn align_section_loop(
@@ -763,6 +863,10 @@ impl PrimitiveCreation {
         let mut previous_loops: Vec<BSplineCurve> = Vec::new();
         // (the ends: each section's plane as its faces give it, before any turning)
         let mut section_planes: Vec<Option<(Point3, Vec3)>> = Vec::new();
+        // (not upstream: how far each section's centroid may be from its point, 0 where it is
+        // integrated or a polygon's)
+        let mut section_radii: Vec<f64> = Vec::new();
+        let mut previous_radius = 0.0;
         for (i, &face) in faces.iter().enumerate() {
             let domain = crate::topology::face::p2::uv_domain(a.brep(face.0)?, face.1)?;
             let normal = section_surface(a, face)?.evaluate_normal(
@@ -776,31 +880,62 @@ impl PrimitiveCreation {
                 crate::surface::surface::SurfaceKind::Plane(_)
             );
             let composites = a.face_composites_with_edges(face)?;
+            let mut radius = 0.0;
             let mut section = if planar {
-                let centroid = match linear_section_centroid(&composites, normal)? {
-                    Some(centroid) => centroid,
-                    None => {
-                        a.with_primitive_brep(face.0, |k, b| {
-                            // Integration accuracy is independent of the skin's zero
-                            // approximation tolerance for exact section interpolation.
-                            crate::mass::integrator::properties::face_centroid(k, b, face.1, 1e-9)
-                        })?
-                        .1
+                let found = match linear_section_centroid(&composites, normal)? {
+                    Some(c) => Some((c, 0.0)),
+                    None => curved_section_centroid(a.kernel(brep)?, &composites, normal)?,
+                };
+                let centroid = match found {
+                    Some((c, r)) => {
+                        radius = r;
+                        c
                     }
+                    None => integrated_centroid(a, face)?,
                 };
                 Some((centroid, normal))
             } else {
                 None
             };
             section_planes.push(section);
+            section_radii.push(radius);
             let mut reverse = false;
             let mut align = false;
-            if let (Some((point, previous_normal)), Some((centroid, normal))) =
+            if let (Some((mut point, previous_normal)), Some((mut centroid, normal))) =
                 (previous_section, section)
             {
-                let direction = centroid - point;
-                let before = previous_normal.dot(direction);
-                let after = normal.dot(direction);
+                let mut direction = centroid - point;
+                let mut before = previous_normal.dot(direction);
+                let mut after = normal.dot(direction);
+                // (not upstream) a side either centroid's enclosure leaves open (the step's
+                // height over either plane within their distances): both centroids
+                // integrated, as upstream takes them
+                let margin = radius + previous_radius;
+                if margin > 0.0 && !(before.abs() > margin && after.abs() > margin) {
+                    if let Some(&previous_face) = i.checked_sub(1).and_then(|j| faces.get(j)) {
+                        point = integrated_centroid(a, previous_face)?;
+                        if let Some(Some(plane)) =
+                            i.checked_sub(1).and_then(|j| section_planes.get_mut(j))
+                        {
+                            plane.0 = point;
+                        }
+                        if let Some(r) = i.checked_sub(1).and_then(|j| section_radii.get_mut(j)) {
+                            *r = 0.0;
+                        }
+                    }
+                    centroid = integrated_centroid(a, face)?;
+                    radius = 0.0;
+                    if let Some(Some(plane)) = section_planes.last_mut() {
+                        plane.0 = centroid;
+                    }
+                    if let Some(r) = section_radii.last_mut() {
+                        *r = 0.0;
+                    }
+                    section = Some((centroid, normal));
+                    direction = centroid - point;
+                    before = previous_normal.dot(direction);
+                    after = normal.dot(direction);
+                }
                 reverse = (before < 0.0 && after > 0.0) || (before > 0.0 && after < 0.0);
                 // Preserve the caller's correspondence byte for byte on ordinary
                 // parallel sections. Turns need a new seam as well as winding.
@@ -845,6 +980,7 @@ impl PrimitiveCreation {
                 layers.push(j);
             }
             previous_section = section;
+            previous_radius = radius;
             previous_loops = current_loops;
         }
         if faces.is_empty() {
@@ -869,6 +1005,23 @@ impl PrimitiveCreation {
         let end_tangents = if ends == [SkinEnd::Free; 2] {
             [None, None]
         } else {
+            // (not upstream) the end sections and their neighbours with their integrated
+            // centroids, as upstream takes them: a square end compares a centre's height with
+            // the tolerance
+            let last = section_planes.len().saturating_sub(1);
+            for j in [0, 1, last.saturating_sub(1), last] {
+                if section_radii.get(j).is_some_and(|&r| r > 0.0) {
+                    if let Some(&face) = faces.get(j) {
+                        let centroid = integrated_centroid(a, face)?;
+                        if let Some(Some(plane)) = section_planes.get_mut(j) {
+                            plane.0 = centroid;
+                        }
+                        if let Some(r) = section_radii.get_mut(j) {
+                            *r = 0.0;
+                        }
+                    }
+                }
+            }
             end_tangents_of(&section_planes, ends, a.brep(brep)?.tolerance())?
         };
         // Not upstream: a drafted end leans outward from one loop's inside; a hole's inside is
