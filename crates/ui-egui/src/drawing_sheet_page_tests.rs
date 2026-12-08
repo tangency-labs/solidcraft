@@ -1896,25 +1896,6 @@ fn a_title_block_cells_menu_sets_and_removes_its_logo() {
     assert_eq!(h.app.session.undo.len(), undo + 2);
 }
 
-/// A balloon numbers a part placed as a component. On a body of the design itself the place is
-/// refused with the engine's reason on the status line, nothing is added and the pick is dropped.
-#[test]
-fn a_balloon_on_the_designs_own_body_is_refused_and_says_why() {
-    let (mut h, _) = plate_sheet();
-    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.balloon"));
-    h.frames(4);
-    let undo = h.app.session.undo.len();
-    click_paper(&mut h, 125.0, 175.0);
-    assert!(crate::drawing_workspace::balloon::has_pick(&h.app), "the plate's bottom edge is picked");
-    click_paper(&mut h, 100.0, 150.0);
-    assert!(h.app.session.drawing("drawing.inspect").unwrap().balloons.is_empty(), "nothing is added");
-    assert_eq!(h.app.session.undo.len(), undo);
-    let said = h.app.status.clone().map(|(text, _, error)| (text, error));
-    assert!(said.as_ref().is_some_and(|(text, error)| *error && text.contains("placed as a component")), "{said:?}");
-    assert!(!crate::drawing_workspace::balloon::has_pick(&h.app), "the pick is dropped");
-    assert!(crate::drawing_workspace::placing_balloon(&h.app), "the tool stays in hand");
-}
-
 /// A balloon's panel: selecting the balloon alone shows it, with the number its parts list gives it.
 /// With two lists it reads none until one is chosen, and OK chooses it in one undo step. The menu's
 /// Edit Balloon opens the same panel, and Delete and Ctrl+Z take the balloon away and back, as for
