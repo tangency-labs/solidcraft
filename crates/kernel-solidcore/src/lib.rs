@@ -202,6 +202,7 @@ mod ray_pick;
 pub mod record;
 #[cfg(test)]
 mod record_eval_tests;
+pub mod record_geometry;
 mod repair;
 pub mod route;
 #[cfg(test)]
@@ -678,8 +679,15 @@ pub use step_out::ExportBody;
 pub use step_out::ExportProduct;
 pub use step_out::PmiDatum;
 pub use step_out::PmiDatumRef;
+pub use step_out::PmiDimension;
+pub use step_out::PmiEdge;
 pub use step_out::PmiFace;
+pub use step_out::PmiFit;
+pub use step_out::PmiItem;
 pub use step_out::PmiMaterial;
+pub use step_out::PmiMeasured;
+pub use step_out::PmiQualifier;
+pub use step_out::PmiSize;
 pub use step_out::PmiTolerance;
 pub use step_out::PmiToleranceKind;
 pub use step_out::PmiZone;

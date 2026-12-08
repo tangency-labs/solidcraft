@@ -507,7 +507,7 @@ fn a_rail_of_pieces_that_do_not_meet_is_refused() {
 /// is one face; it was three, meeting at 10.5° and 16.7°.
 #[test]
 fn a_hull_through_one_spline_a_section_is_one_face() {
-    let script: Value = serde_json::from_str(include_str!("../../../../tests/loft/hull-loft.json")).unwrap();
+    let script: Value = serde_json::from_str(include_str!("../../../../../tests/loft/hull-loft.json")).unwrap();
     let mut s = Session::default();
     s.run_script(&script).unwrap();
     assert_eq!(s.world_state().unwrap().body("Body1").unwrap().body.face_count(), 1);
