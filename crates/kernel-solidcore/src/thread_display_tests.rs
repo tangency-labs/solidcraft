@@ -1,10 +1,10 @@
 //! Issue 1289: the display mesh of a modelled screw thread (helical B-spline flanks).
 
 use solidcore_record::Vec3;
+use solidcore_tess::TessPlan;
 use solidcraft_geom::Mesh;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::tess::EvaluateMesh as _;
-use solidcraft_geom::tess::TessPlan;
 
 use std::f64::consts::{PI, TAU};
 
@@ -139,7 +139,7 @@ fn thread_display_mesh_stays_on_its_surfaces() {
         let plan =
             b.mesh_plan(&crate::MeshTolerance { chord: tol, angle: Some(DISPLAY_ANGLE) }).unwrap_or_else(|e| panic!("{name}: no display plan: {e}"));
         let mesh = plan.evaluate_mesh();
-        let q = quality(&plan, &mesh);
+        let q = quality(&TessPlan::from_data(&plan), &mesh);
         assert!(q.worst_sag <= 1.5 * tol, "{name}: a triangle lies {} mm off its surface (tolerance {tol})", q.worst_sag);
         // Every vertex of the cylinders on its cylinder, every triangle centre within the
         // tolerance inside it.
@@ -181,7 +181,7 @@ fn thread_display_mesh_has_no_degenerate_or_flipped_triangles() {
             .mesh_plan(&crate::MeshTolerance { chord: tol(&b), angle: Some(DISPLAY_ANGLE) })
             .unwrap_or_else(|e| panic!("{name}: no display plan: {e}"));
         let mesh = plan.evaluate_mesh();
-        let q = quality(&plan, &mesh);
+        let q = quality(&TessPlan::from_data(&plan), &mesh);
         assert!(q.tris > 1000, "{name}: {} triangles", q.tris);
         assert_eq!(q.slivers, 0, "{name}: degenerate triangles");
         assert_eq!(q.flipped, 0, "{name}: triangles facing against their normals");
