@@ -165,20 +165,13 @@ impl LoopbackKernel {
     /// The result crosses as any body does ([`Loopback::of`]), but what solidcore knows of its
     /// own results and no interface carries stays on the loopback's form, as another kernel keeps
     /// its own state on the bodies it made: the rounds a later round re-blends at a corner where
-    /// they meet, the faces built fast and not proved yet, and the lines faces were split along on
-    /// purpose, which keep solidcore from merging the coplanar pieces back (another kernel keeps
-    /// such faces apart by itself).
+    /// they meet, and the lines faces were split along on purpose, which keep solidcore from
+    /// merging the coplanar pieces back (another kernel keeps such faces apart by itself). The
+    /// faces built fast and not proved yet cross with the record ([`round_trip`]).
     fn hold_made(body: Body) -> Arc<dyn HeldBody> {
         let made = unhold(body);
         let Loopback { body: form } = Loopback::of(&made);
-        let form = Body {
-            rounds: made.rounds,
-            unchecked: made.unchecked,
-            splits: made.splits,
-            regularization_protected: made.regularization_protected,
-            ..form
-        };
-        Arc::new(Loopback { body: form })
+        Arc::new(Loopback { body: Body { rounds: made.rounds, splits: made.splits, regularization_protected: made.regularization_protected, ..form } })
     }
 }
 
@@ -762,14 +755,17 @@ impl Loopback {
     }
 }
 
-/// `body` exported by solidcore's adapter and imported again ([`Loopback::of`]).
+/// `body` exported by solidcore's adapter and imported again ([`Loopback::of`]), with the faces
+/// it was built with and has not proved yet ([`Body::unchecked_faces`]): the application hands
+/// those to the kernel with the record whenever it goes in again, so the form's proof
+/// ([`HeldBody::prove`]) proves them rather than finding none to prove.
 fn round_trip(body: &Body) -> crate::Result<Body> {
     use solidcraft_kernel_api::Backend as _;
     let Exported { record, history } = crate::backend::Solidcore.export(body)?;
     // `Backend::import`, unheld: in this build `Body::from_record` holds what it makes, and the
     // form is solidcore's own body.
     let form = Body::from_record_unheld(record)?;
-    Ok(Body { history: history.map(Arc::new), ..form })
+    Ok(Body { history: history.map(Arc::new), ..form }.with_unchecked_faces(body.unchecked_faces()))
 }
 
 impl HeldBody for Loopback {
@@ -1466,6 +1462,19 @@ mod tests {
         let want_moved = crate::offset_faces(&want, &[piece], 2.0).unwrap();
         assert_eq!(want_moved.face_count(), 8, "the piece stands 2 mm above the rest of the top");
         assert_eq!(LoopbackKernel::own(&*moved).unwrap().record(), want_moved.record());
+    }
+
+    /// The faces a body was built with and has not proved yet cross with its record: the
+    /// loopback's form proves them as solidcore proves its own body, never an empty list.
+    #[test]
+    fn a_held_body_proves_the_faces_built_fast() {
+        let made = boxed().with_unchecked_faces(vec![0, 2]);
+        let want: Vec<(u64, solidcraft_kernel_api::Certainty)> = made.prove(None).unwrap().faces.into_iter().map(|(f, c)| (f as u64, c)).collect();
+        assert_eq!(want.iter().map(|(f, _)| *f).collect::<Vec<_>>(), [0, 2]);
+        let held = hold(made.clone());
+        assert_eq!(own(&held).unwrap().unchecked_faces(), [0, 2]);
+        let handed = LoopbackKernel::hold_made(made);
+        assert_eq!(handed.prove(None).unwrap().unwrap(), want);
     }
 
     #[test]
