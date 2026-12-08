@@ -10,7 +10,12 @@ use solidcraft_render::{
     transmission::Transmission,
 };
 use solidcraft_viewport::surface::OpaqueSurface;
-use std::{error::Error, fs, path::Path, time::{Duration,Instant}};
+use std::{
+    error::Error,
+    fs,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let a: Vec<_> = std::env::args_os().collect();
@@ -48,8 +53,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         let row = candidates[0];
         let count = row["triangles"].as_u64().ok_or("triangle count")?;
-        let name=row["name"].as_str().ok_or("name")?;
-        if !["Glass - smoked rounded toroid","Glass - clear calibration sphere","S2 - amber solid ellipsoid"].contains(&name) {
+        let name = row["name"].as_str().ok_or("name")?;
+        if !["Glass - smoked rounded toroid", "Glass - clear calibration sphere", "S2 - amber solid ellipsoid"].contains(&name) {
             continue;
         }
         assert!((3968..=5120).contains(&count));
@@ -94,42 +99,54 @@ fn main() -> Result<(), Box<dyn Error>> {
             .err()
             .ok_or("authored path unexpectedly accepted shadow proxy")?;
         assert!(original_block.to_string().contains("straight transparent shadows"), "{original_block}");
-        let mut stage=Session::default();
-        stage.execute("solid.box",&json!({"length":4.2*biggest,"width":4.2*biggest,"height":2.0,
+        let mut stage = Session::default();
+        stage.execute(
+            "solid.box",
+            &json!({"length":4.2*biggest,"width":4.2*biggest,"height":2.0,
             "corner":[target.x-2.1*biggest,target.y-2.1*biggest,bounds.min.z-biggest*0.055-2.0],
-            "body_name":"Slate stage","operation":"new"}))?;
-        stage.execute("appearance.assign",&json!({"bodies":["Slate stage"],"color":"#546a88","opacity":1}))?;
-        let mut staged=product_scene::extract(&stage)?;
-        let shell_studio=ProductScene{bounds:bounds.union(&staged.bounds),meshes:vec![body.clone(),staged.meshes.remove(0)]};
-        let prep = |s:ProductScene, req:ImageRequest, opt:JobOptions| host.prepare_submission(s,req,opt,None,CancelToken::default());
-        let ordinary=standard.prepare_submission(shell_studio.clone(),request.clone(),options,None,CancelToken::default())
-            .err().ok_or("ordinary host unexpectedly admitted large optical mesh")?.to_string();
+            "body_name":"Slate stage","operation":"new"}),
+        )?;
+        stage.execute("appearance.assign", &json!({"bodies":["Slate stage"],"color":"#546a88","opacity":1}))?;
+        let mut staged = product_scene::extract(&stage)?;
+        let shell_studio = ProductScene { bounds: bounds.union(&staged.bounds), meshes: vec![body.clone(), staged.meshes.remove(0)] };
+        let prep = |s: ProductScene, req: ImageRequest, opt: JobOptions| host.prepare_submission(s, req, opt, None, CancelToken::default());
+        let ordinary = standard
+            .prepare_submission(shell_studio.clone(), request.clone(), options, None, CancelToken::default())
+            .err()
+            .ok_or("ordinary host unexpectedly admitted large optical mesh")?
+            .to_string();
         assert!(ordinary.contains("certified cuboid"), "{ordinary}");
-        if count==5120 {
-            let denied = |label:&str, s:ProductScene, req:ImageRequest, opt:JobOptions, expect:&str| {
-                let err=prep(s,req,opt).err().unwrap().to_string();
+        if count == 5120 {
+            let denied = |label: &str, s: ProductScene, req: ImageRequest, opt: JobOptions, expect: &str| {
+                let err = prep(s, req, opt).err().unwrap().to_string();
                 assert!(err.contains(expect), "{label}: {err}");
-                json!([label,err])
+                json!([label, err])
             };
-            let mut off=shell_studio.clone(); off.meshes[0].transmission=None;
-            guards.push(denied("no optics",off,request.clone(),options,"exactly one optical"));
-            let mut two=shell_studio.clone(); two.meshes[1].transmission=body.transmission;
-            guards.push(denied("two media",two,request.clone(),options,"exactly one optical"));
-            let mut over=shell_studio.clone();
-            let m=std::sync::Arc::make_mut(&mut over.meshes[0].mesh);
+            let mut off = shell_studio.clone();
+            off.meshes[0].transmission = None;
+            guards.push(denied("no optics", off, request.clone(), options, "exactly one optical"));
+            let mut two = shell_studio.clone();
+            two.meshes[1].transmission = body.transmission;
+            guards.push(denied("two media", two, request.clone(), options, "exactly one optical"));
+            let mut over = shell_studio.clone();
+            let m = std::sync::Arc::make_mut(&mut over.meshes[0].mesh);
             m.triangles.push(m.triangles[0]);
-            guards.push(denied("5121 faces",over,request.clone(),options,"129..5120"));
-            let mut opt=options; opt.samples=49;
-            guards.push(denied("49 samples",shell_studio.clone(),request.clone(),opt,"48 samples"));
-            let mut req=request.clone(); req.width=512;
-            guards.push(denied("over film",shell_studio.clone(),req,options,"131072 pixels"));
-            let mut contact=shell_studio.clone();
-            let m=std::sync::Arc::make_mut(&mut contact.meshes[1].mesh);
-            for p in &mut m.positions { p.z+=biggest*0.055+1.0; }
-            guards.push(denied("touching or overlapping bounds",contact,request.clone(),options,"touching or overlapping"));
+            guards.push(denied("5121 faces", over, request.clone(), options, "129..5120"));
+            let mut opt = options;
+            opt.samples = 49;
+            guards.push(denied("49 samples", shell_studio.clone(), request.clone(), opt, "48 samples"));
+            let mut req = request.clone();
+            req.width = 512;
+            guards.push(denied("over film", shell_studio.clone(), req, options, "131072 pixels"));
+            let mut contact = shell_studio.clone();
+            let m = std::sync::Arc::make_mut(&mut contact.meshes[1].mesh);
+            for p in &mut m.positions {
+                p.z += biggest * 0.055 + 1.0;
+            }
+            guards.push(denied("touching or overlapping bounds", contact, request.clone(), options, "touching or overlapping"));
         }
         let captured = shell_studio;
-        let before=Instant::now();
+        let before = Instant::now();
         let key = format!("optical-{ordinal}");
         let mut report = json!({"name":row["name"],"triangles":count,"original_shadow_proxy":true,
             "fixture_shadow_proxy":false,"isolated_optical_mesh":true,"synthetic_opaque_studio_floor":true,"standard_host_explicitly_refused":ordinary,"saved_setup_explicitly_refused":original_block.to_string(),
@@ -139,9 +156,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 report["preflight_refused"] = json!(e.to_string());
             }
             Ok(p) => {
-                report["checked_admission"]=json!(p.admission());
-                report["check_wall_ms"]=json!(before.elapsed().as_secs_f64()*1000.);
-                let render_started=Instant::now();
+                report["checked_admission"] = json!(p.admission());
+                report["check_wall_ms"] = json!(before.elapsed().as_secs_f64() * 1000.);
+                let render_started = Instant::now();
                 let id = JobId { session: 1, serial: ordinal as u64 + 1, generation: 1 };
                 let h = host.submit_prepared(id, 1, p)?;
                 let status = h.wait_timeout(Duration::from_secs(60))?;
@@ -151,7 +168,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     fs::write(out.join(format!("{key}.exr")), f.linear_exr().ok_or("missing EXR")?)?;
                     fs::write(out.join(format!("{key}.json")), serde_json::to_vec_pretty(&status)?)?;
                     report["rendered"] = json!(key);
-                    report["start_through_frame_wall_ms"]=json!(render_started.elapsed().as_secs_f64()*1000.);
+                    report["start_through_frame_wall_ms"] = json!(render_started.elapsed().as_secs_f64() * 1000.);
                 } else {
                     report["render_failed"] = json!(status.error);
                 }
@@ -160,9 +177,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         reports.push(report);
     }
     assert_eq!(scene.doc.to_json(), original_design);
-    assert_eq!(reports.len(),3);
+    assert_eq!(reports.len(), 3);
     fs::write(out.join("guards.json"), serde_json::to_vec_pretty(&guards)?)?;
-    assert_eq!(reports.iter().filter(|r|r.get("rendered").is_some()).count(),3,"{reports:?}");
+    assert_eq!(reports.iter().filter(|r| r.get("rendered").is_some()).count(), 3, "{reports:?}");
     fs::write(out.join("receipts.json"), serde_json::to_vec_pretty(&reports)?)?;
     println!("{}", serde_json::to_string_pretty(&reports)?);
     Ok(())
