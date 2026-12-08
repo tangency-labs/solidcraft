@@ -15,8 +15,8 @@ use crate::bound::{self, Bend};
 use crate::outline::Point;
 use crate::teeth_error::{TeethFailure, Why};
 use solidcraft_kernel::curves::{self, Spline as KernelSpline};
-use solidcraft_math::interval::Ivl;
-use solidcraft_math::interval::gamma;
+use cad_geom::interval::Ivl;
+use cad_geom::interval::gamma;
 
 /// The highest degree accepted.
 pub const MAX_DEGREE: usize = 9;
