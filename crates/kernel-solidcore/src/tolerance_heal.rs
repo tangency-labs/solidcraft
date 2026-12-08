@@ -211,7 +211,7 @@ pub(crate) fn heal_given_check(body: &Body, own: Option<&CheckFailure>) -> Resul
         e => KernelError::Heal(HealFailure::CouldNotRun(e.to_string())),
     })?;
     let Some(healed) = healed else {
-        log::debug!(target: "repair", "tolerance heal not kept: {:?}", report.why_not);
+        log::debug!(target: "repair", "tolerance heal not kept: {:?} ({} refused: {:?})", report.why_not, report.refused.len(), report.refused);
         return Ok(None);
     };
     // A healed body comes with the check that decided it (solidcore-ops checks the body only
