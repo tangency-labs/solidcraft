@@ -225,7 +225,7 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         (
             "frame_trim",
             json!({"type": "frame_trim", "members": [{"feature": 3, "line": "l1"}],
-                "to": [{"type": "member", "member": {"feature": "F", "line": "l2"}, "side": "left"}, {"type": "plane", "plane": plane("frame_trim")}],
+                "to": [{"type": "member", "member": {"feature": 3, "line": "l2"}, "side": "left"}, {"type": "plane", "plane": plane("frame_trim")}],
                 "end": "start", "gap": "frame_trim.gap"}),
         ),
         (

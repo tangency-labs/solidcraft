@@ -4387,6 +4387,23 @@ fn json_strings<'a>(v: &'a serde_json::Value, out: &mut std::collections::BTreeS
     }
 }
 
+/// The feature ids of the construction points, axes and planes that sketch links in `v` name
+/// (#28953): `{"type": "construction_axis", "feature": 7}` and the like.
+fn json_construction_ids(v: &serde_json::Value, out: &mut std::collections::BTreeSet<u64>) {
+    match v {
+        serde_json::Value::Array(a) => a.iter().for_each(|x| json_construction_ids(x, out)),
+        serde_json::Value::Object(o) => {
+            if let (Some(serde_json::Value::String(kind)), Some(id)) = (o.get("type"), o.get("feature").and_then(serde_json::Value::as_u64))
+                && matches!(kind.as_str(), "construction_point" | "construction_axis" | "construction_plane")
+            {
+                out.insert(id);
+            }
+            o.values().for_each(|x| json_construction_ids(x, out));
+        }
+        _ => {}
+    }
+}
+
 /// The construction planes, axes and points feature `f` names (#6183), and those they are built
 /// on in turn, as `st` holds them (or by their definitions, for one not evaluated by then). A
 /// pattern or mirror also reads those its replayed features name. Taking any string in the
@@ -4432,6 +4449,8 @@ fn construct_digest(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature,
                 ids.insert(id.0);
             }
         });
+        // A sketch's links to construction geometry carry plain feature ids (#28953).
+        json_construction_ids(&json, &mut ids);
         for c in constructions
             .iter()
             .filter_map(|&idx| doc.features.get(idx))
@@ -4442,7 +4461,7 @@ fn construct_digest(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature,
             }
             named = true;
             c.name.hash(&mut h);
-            match st.map(|st| st.construct.iter().filter(|x| x.name == c.name).collect::<Vec<_>>()).filter(|v| !v.is_empty()) {
+            match st.map(|st| st.construct.iter().filter(|x| x.feature == c.id).collect::<Vec<_>>()).filter(|v| !v.is_empty()) {
                 // Evaluated already: as it came out (it may stand on faces and edges).
                 Some(done) => serde_json::to_string(&done).unwrap_or_default().hash(&mut h),
                 None => {

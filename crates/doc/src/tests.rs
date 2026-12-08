@@ -3869,7 +3869,7 @@ fn frame_member_pairs_default_to_none_and_round_trip() {
     assert_eq!(*next_pair, 0);
     assert_eq!(serde_json::to_value(&kind).unwrap(), old);
     let with_pairs = serde_json::json!({"type": "frame_member", "profile": profile, "pairs": [
-        {"id": "pair1", "a": {"type": "vertex", "at": [0.0, 0.0, 0.0]}, "b": {"type": "construct_point", "name": "Top"}},
+        {"id": "pair1", "a": {"type": "vertex", "at": [0.0, 0.0, 0.0]}, "b": {"type": "construct_point", "feature": 7}},
         {"id": "pair3", "a": {"type": "sketch_point", "sketch": 3, "point": "p1"}, "b": {"type": "origin"}}
     ], "next_pair": 4});
     let kind: FeatureKind = serde_json::from_value(with_pairs.clone()).unwrap();
