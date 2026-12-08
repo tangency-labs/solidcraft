@@ -1,3 +1,4 @@
+use solidcraft_math::det::DetMath;
 use super::*;
 
 mod native_tests {
@@ -88,7 +89,7 @@ mod native_tests {
         let check = back.check(CheckLevel::All).unwrap();
         assert!(check.is_valid(), "{check}");
         let b = a - 2.0 * r;
-        let want = b.powi(3) + 6.0 * b * b * r + 3.0 * PI * r * r * b + 4.0 / 3.0 * PI * r.powi(3);
+        let want = b.det_powi(3) + 6.0 * b * b * r + 3.0 * PI * r * r * b + 4.0 / 3.0 * PI * r.det_powi(3);
         for (name, body) in [("as built", &f), ("through the record", &back)] {
             let got = body.mass_properties(MEASURE_ACCURACY).unwrap().volume;
             assert!((got - want).abs() < 1e-6 * want, "{name}: volume {got} vs {want}");
@@ -150,7 +151,7 @@ mod native_tests {
         // The narrowing cone keeps SMLib's negative half angle.
         let cone = Brep::make_cone([0.0; 3], 5.0, 0.0, 10.0).unwrap().to_native().unwrap();
         let half = cone.faces.iter().find_map(|f| if let b::Surface::Cone { half_angle, .. } = f.surface { Some(half_angle) } else { None });
-        assert!((half.unwrap() + 0.5f64.atan()).abs() < 1e-12);
+        assert!((half.unwrap() + 0.5f64.det_atan()).abs() < 1e-12);
     }
 
     /// A cone whose half angle is within rounding of zero (a52's thread bosses: 1e-13) is exported as
@@ -608,7 +609,7 @@ mod mapped_tests {
         assert!((k0 + edge[1]) - edge[1] < k0, "the rounding this case is about");
         let edge_eval = solidcore_ops::pcurve::EdgePointEval::new(&curve).unwrap();
         let on_edge = |s: f64, t: f64| match (edge_eval.point(s), edge_eval.point(t)) {
-            (Some(p), Some(q)) => (0..3).map(|c| (p[c] - q[c]).powi(2)).sum::<f64>().sqrt() <= 2.5e-3,
+            (Some(p), Some(q)) => (0..3).map(|c| (p[c] - q[c]).det_powi(2)).sum::<f64>().sqrt() <= 2.5e-3,
             _ => false,
         };
         // The trim along the use (against the edge), as the arrays carry it (t ↦ −t): from the
@@ -657,11 +658,11 @@ mod mapped_tests {
         let edge_eval = solidcore_ops::pcurve::EdgePointEval::new(&circle).unwrap();
         let (p, q) = (edge_eval.point(1.0).unwrap(), edge_eval.point(end).unwrap());
         assert!(((p[0] - 0.0).abs() + (p[1] - r).abs()) < 1e-9, "{p:?}");
-        let gap = (0..3).map(|c| (p[c] - q[c]).powi(2)).sum::<f64>().sqrt();
+        let gap = (0..3).map(|c| (p[c] - q[c]).det_powi(2)).sum::<f64>().sqrt();
         assert!(gap > 1e-9 && gap < 1e-4, "{gap}");
         let tolerance = 1e-3;
         let on_edge = |s: f64, t: f64| match (edge_eval.point(s), edge_eval.point(t)) {
-            (Some(p), Some(q)) => (0..3).map(|c| (p[c] - q[c]).powi(2)).sum::<f64>().sqrt() <= tolerance,
+            (Some(p), Some(q)) => (0..3).map(|c| (p[c] - q[c]).det_powi(2)).sum::<f64>().sqrt() <= tolerance,
             _ => false,
         };
         // SMLib's trim of the quarter arc in the face's (u, v), on [0, 1].
@@ -790,7 +791,7 @@ mod spline_point_tests {
         for p in [1usize, 2, 3, 16, 17] {
             let n = p + 6;
             let k = knots(n, p);
-            let p3: Vec<[f64; 3]> = (0..n).map(|i| [i as f64, (i as f64).sin(), (i as f64 * 0.7).cos()]).collect();
+            let p3: Vec<[f64; 3]> = (0..n).map(|i| [i as f64, (i as f64).det_sin(), (i as f64 * 0.7).det_cos()]).collect();
             let h4: Vec<[f64; 4]> = p3
                 .iter()
                 .enumerate()
@@ -839,8 +840,8 @@ mod long_spline_tests {
         let at = |t: f64| {
             let u = (t - t0) / (t1 - t0);
             (
-                [3.0 * (w * u).cos(), 3.0 * (w * u).sin(), 20.0 * u],
-                [-3.0 * w * (w * u).sin() / (t1 - t0), 3.0 * w * (w * u).cos() / (t1 - t0), 20.0 / (t1 - t0)],
+                [3.0 * (w * u).det_cos(), 3.0 * (w * u).det_sin(), 20.0 * u],
+                [-3.0 * w * (w * u).det_sin() / (t1 - t0), 3.0 * w * (w * u).det_cos() / (t1 - t0), 20.0 / (t1 - t0)],
             )
         };
         let h = (t1 - t0) / (m - 1) as f64;
@@ -924,7 +925,7 @@ mod long_spline_tests {
             .map(|i| {
                 let t = t0 + (t1 - t0) * f64::from(i) / 2000.0;
                 let (p, q) = (point(a, t), point(z, t));
-                (0..3).map(|c| (p[c] - q[c]).powi(2)).sum::<f64>().sqrt()
+                (0..3).map(|c| (p[c] - q[c]).det_powi(2)).sum::<f64>().sqrt()
             })
             .fold(0.0, f64::max)
     }
@@ -952,7 +953,7 @@ mod long_spline_tests {
         assert!(count(&r.curve) <= long_spline::MAX_POINTS);
         for t in [-0.2, 0.0, 1.0, 1.2] {
             let (p, q) = (point(&curve, t), point(&r.curve, t));
-            let moved = (0..3).map(|c| (p[c] - q[c]).powi(2)).sum::<f64>().sqrt();
+            let moved = (0..3).map(|c| (p[c] - q[c]).det_powi(2)).sum::<f64>().sqrt();
             assert!(moved < 1e-11, "at {t}: {moved}");
         }
     }

@@ -21,6 +21,7 @@
 //! URDF export's links, and each placement of such a component is a rigid body, joined or not.
 //! The design's own bodies get none: they never move.
 
+use solidcraft_math::det::DetMath;
 use std::collections::HashMap;
 
 use cadmpeg_ir::features::FinitePoint3;
@@ -497,7 +498,7 @@ mod tests {
     #[test]
     fn a_turned_tensor_gives_its_moments_and_axes() {
         let (ixx, iyy, izz) = (5.0, 13.0, 10.0);
-        let (s, c) = 30f64.to_radians().sin_cos();
+        let (s, c) = 30f64.to_radians().det_sin_cos();
         let t = [[c * c * ixx + s * s * iyy, c * s * (ixx - iyy), 0.0], [c * s * (ixx - iyy), s * s * ixx + c * c * iyy, 0.0], [0.0, 0.0, izz]];
         let (moments, axes) = principal(t).unwrap();
         let mut sorted = moments;

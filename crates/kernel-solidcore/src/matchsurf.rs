@@ -16,6 +16,7 @@
 //! of the target meet, with shapes that part company, is a seam the target itself does not hold
 //! beyond that order, and no surface can be told to carry a condition the target has not got.
 
+use solidcraft_math::det::DetMath;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b};
 use solidcraft_geom::prelude::*;
@@ -547,7 +548,7 @@ fn angle_deg(a: Vec3, b: Vec3) -> f64 {
     if !d.is_finite() {
         return f64::NAN;
     }
-    d.abs().clamp(0.0, 1.0).acos().to_degrees()
+    d.abs().clamp(0.0, 1.0).det_acos().to_degrees()
 }
 
 /// The geometric shape of a surface curve at a point from its first three derivatives along the
@@ -563,7 +564,7 @@ fn shape(d1: Vec3, d2: Vec3, d3: Vec3) -> Result<(Vec3, Vec3, Vec3)> {
     let nn = d2 - t * d2.dot(t);
     let np = d3 - t * d3.dot(t) - tp * d2.dot(t) - t * d2.dot(tp);
     let kappa = np * (sigma * sigma) - nn * (2.0 * d1.dot(d2));
-    let change = kappa * (1.0 / (sigma.powi(5)));
+    let change = kappa * (1.0 / (sigma.det_powi(5)));
     if ![t, nn, change].into_iter().all(Vec3::is_finite) {
         return Err(KernelError::Failed("match: the seam's shape is not finite".into()));
     }

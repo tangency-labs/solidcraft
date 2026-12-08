@@ -7,6 +7,7 @@
 //! finished when it runs out are listed as not checked rather than holding the call. The shared
 //! part is measured as `solidcraft_kernel::measure` measures it (its mass properties alone).
 
+use solidcraft_math::det::DetMath;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
@@ -314,7 +315,7 @@ fn check_pair(
     masses: &[MassSlot],
     should_stop: impl Fn() -> bool,
 ) -> Outcome {
-    let threshold = 1e-9 * size.max(1.0).powi(3);
+    let threshold = 1e-9 * size.max(1.0).det_powi(3);
     let m = match measure_overlap(
         a,
         b,
@@ -790,7 +791,7 @@ fn unchecked_overlap_out_of_bounds(m: &solidcraft_kernel::MassMeasure, (va, ba):
 fn overlap_out_of_bounds(volume: f64, bbox: &Aabb3, (va, ba): (f64, &Aabb3), (vb, bb): (f64, &Aabb3)) -> Option<String> {
     let smaller = va.abs().min(vb.abs());
     let size = ba.diagonal().max(bb.diagonal()).max(1.0);
-    if volume > smaller * (1.0 + 1e-6) + 1e-9 * size.powi(3) {
+    if volume > smaller * (1.0 + 1e-6) + 1e-9 * size.det_powi(3) {
         return Some(format!(
             "not checked: the shared part measured {volume:.3} mm³, more than the smaller body's {smaller:.3} mm³; the boolean misread this pair"
         ));

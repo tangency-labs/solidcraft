@@ -1,3 +1,4 @@
+use solidcraft_math::det::DetMath;
 use solidcraft_geom::MeshGeom;
 use std::f64::consts::PI;
 
@@ -434,7 +435,7 @@ fn a_later_round_at_a_mitred_corner_is_blended_with_the_rounds_there() {
     let want = 8000.0
         - 20.0 * big_r * big_r * spandrel
         - 2.0 * (20.0 - big_r) * small_r * small_r * spandrel
-        - 0.5 * PI * (big_r * small_r * small_r * spandrel - small_r.powi(3) * (5.0 / 6.0 - 0.25 * PI));
+        - 0.5 * PI * (big_r * small_r * small_r * spandrel - small_r.det_powi(3) * (5.0 / 6.0 - 0.25 * PI));
     assert!((v - want).abs() < 1e-6, "{v} vs {want}");
     let faces = run(&mut s, "model.faces", json!({"body": "Box"}))["faces"].as_array().cloned().unwrap_or_default();
     assert_eq!(faces.len(), 10);
@@ -703,8 +704,8 @@ fn disc_overlap(r1: f64, r2: f64, d: f64) -> f64 {
     if d <= (r1 - r2).abs() {
         return PI * r1.min(r2) * r1.min(r2);
     }
-    let a = ((d * d + r1 * r1 - r2 * r2) / (2.0 * d * r1)).acos();
-    let b = ((d * d + r2 * r2 - r1 * r1) / (2.0 * d * r2)).acos();
+    let a = ((d * d + r1 * r1 - r2 * r2) / (2.0 * d * r1)).det_acos();
+    let b = ((d * d + r2 * r2 - r1 * r1) / (2.0 * d * r2)).det_acos();
     r1 * r1 * a + r2 * r2 * b - 0.5 * ((-d + r1 + r2) * (d + r1 - r2) * (d - r1 + r2) * (d + r1 + r2)).sqrt()
 }
 
@@ -792,7 +793,7 @@ mod xz_plane;
 /// (c2, r2) cross: the triangle of its contacts and the corner, less the three circular segments.
 fn round_gap(c1: [f64; 2], r1: f64, c2: [f64; 2], r2: f64, x: [f64; 2], r: f64) -> f64 {
     let (a, b) = (r1 + r, r2 + r);
-    let d = (c2[0] - c1[0]).hypot(c2[1] - c1[1]);
+    let d = (c2[0] - c1[0]).det_hypot(c2[1] - c1[1]);
     let u = [(c2[0] - c1[0]) / d, (c2[1] - c1[1]) / d];
     let along = (a * a - b * b + d * d) / (2.0 * d);
     let side = if (x[0] - c1[0]) * -u[1] + (x[1] - c1[1]) * u[0] < 0.0 { -1.0 } else { 1.0 };
@@ -802,9 +803,9 @@ fn round_gap(c1: [f64; 2], r1: f64, c2: [f64; 2], r2: f64, x: [f64; 2], r: f64) 
     let t2 = [c2[0] + (f[0] - c2[0]) * r2 / b, c2[1] + (f[1] - c2[1]) * r2 / b];
     let angle = |c: [f64; 2], p: [f64; 2], q: [f64; 2]| {
         let (v, w) = ([p[0] - c[0], p[1] - c[1]], [q[0] - c[0], q[1] - c[1]]);
-        ((v[0] * w[0] + v[1] * w[1]) / (v[0].hypot(v[1]) * w[0].hypot(w[1]))).clamp(-1.0, 1.0).acos()
+        ((v[0] * w[0] + v[1] * w[1]) / (v[0].det_hypot(v[1]) * w[0].det_hypot(w[1]))).clamp(-1.0, 1.0).det_acos()
     };
-    let segment = |r: f64, t: f64| r * r * (t - t.sin()) / 2.0;
+    let segment = |r: f64, t: f64| r * r * (t - t.det_sin()) / 2.0;
     let triangle = ((x[0] - t1[0]) * (t2[1] - t1[1]) - (t2[0] - t1[0]) * (x[1] - t1[1])).abs() / 2.0;
     triangle - segment(r1, angle(c1, t1, x)) - segment(r2, angle(c2, x, t2)) - segment(r, angle(f, t2, t1))
 }
@@ -972,9 +973,9 @@ fn fillet_and_chamfer_the_top_loop_of_rounded_overlapping_cylinders() {
     // Plan view: ball centres at x = −12.5, |y| = yb; each round's arc turns by th, each big arc by
     // TAU − 2·a1, and the loop turns by TAU in all.
     let half = big / 2.0;
-    let yb = ((big + round).powi(2) - half * half).sqrt();
+    let yb = ((big + round).det_powi(2) - half * half).sqrt();
     run(&mut s, "solid.fillet", json!({"edges": [[-half, half * 3f64.sqrt(), 5], [-half, -half * 3f64.sqrt(), 5]], "radius": round}));
-    let (a1, th) = (yb.atan2(half), 2.0 * (half / (big + round)).asin());
+    let (a1, th) = (yb.det_atan2(half), 2.0 * (half / (big + round)).det_asin());
     let base = volume(&mut s);
     let top = [[big, 0.0, h], [-2.0 * big, 0.0, h], [-half, yb - round, h], [-half, round - yb, h]];
     // Removed volume by Pappus: the corner's section swept along the loop at its centroid's offset.
@@ -1007,7 +1008,7 @@ fn a_closed_control_point_spline_s_extrusion_rounds_its_top_edge() {
         let poles: Vec<[f64; 2]> = (0..n)
             .map(|i| {
                 let t = TAU * i as f64 / n as f64;
-                let (c, s) = (t.cos(), t.sin());
+                let (c, s) = (t.det_cos(), t.det_sin());
                 [round5(a * c.signum() * c.abs().sqrt()), round5(b * s.signum() * s.abs().sqrt())]
             })
             .collect();
@@ -1022,14 +1023,14 @@ fn a_closed_control_point_spline_s_extrusion_rounds_its_top_edge() {
         // The outline's length: each span of the uniform cubic B-spline by Simpson's rule.
         let pole = |i: usize| poles[i % n];
         let speed = |i: usize, t: f64| {
-            let w = [-3.0 * (1.0 - t).powi(2), 9.0 * t * t - 12.0 * t, -9.0 * t * t + 6.0 * t + 3.0, 3.0 * t * t];
+            let w = [-3.0 * (1.0 - t).det_powi(2), 9.0 * t * t - 12.0 * t, -9.0 * t * t + 6.0 * t + 3.0, 3.0 * t * t];
             let (mut x, mut y) = (0.0, 0.0);
             for (j, wj) in w.iter().enumerate() {
                 let p = pole(i + n - 1 + j);
                 x += wj * p[0] / 6.0;
                 y += wj * p[1] / 6.0;
             }
-            x.hypot(y)
+            x.det_hypot(y)
         };
         let steps = 400;
         let length: f64 = (0..n)
@@ -1150,7 +1151,7 @@ fn revolved_planar_faces_come_out_whole() {
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.revolve", json!({"axis": "Z", "angle": angle}));
         // Picks at 170°, in the last patch, which 240° covers whichever way it turns.
-        let at = |r: f64, z: f64| json!([r * 170f64.to_radians().cos(), r * 170f64.to_radians().sin(), z]);
+        let at = |r: f64, z: f64| json!([r * 170f64.to_radians().det_cos(), r * 170f64.to_radians().det_sin(), z]);
         // The flange's top annulus (z = 6, r 18…30), well inside it.
         let sk = run(&mut s, "sketch.create", json!({"plane": {"face": at(24.0, 6.0)}}));
         assert_eq!(sk["attachment"], "exact_face", "{angle}°: {sk}");
@@ -1275,7 +1276,7 @@ fn revolve_a_spherical_shell_off_the_origin() {
             .clone();
         run(&mut s, "solid.revolve", json!({"sketch": "Ring", "profiles": [ring], "axis": "l1", "body_name": "Shell"}));
         let m = run(&mut s, "inspect.measure", json!({"bodies": ["Shell"]}));
-        let want = 4.0 / 3.0 * PI * (40.0f64.powi(3) - 18.5f64.powi(3));
+        let want = 4.0 / 3.0 * PI * (40.0f64.det_powi(3) - 18.5f64.det_powi(3));
         let v = m["total"]["volume_mm3"].as_f64().unwrap();
         assert!(rel(v, want) < 5e-4, "plane at z {z}: {v} vs {want}");
         let b = &m["bodies"][0]["bbox"];
@@ -1313,7 +1314,7 @@ fn a_revolved_arc_split_by_a_handle_path_keeps_one_face_and_takes_its_round() {
     assert_eq!(names.len(), 2, "one spherical face and the bottom plane: {names:?}");
     assert!(names.contains(&"F2:side:round") && names.contains(&"F2:side:base"), "{names:?}");
     // Sphere R100 minus its bottom cap of height 25.
-    let want = 4.0 / 3.0 * PI * 100.0f64.powi(3) - PI * 25.0f64.powi(2) * (100.0 - 25.0 / 3.0);
+    let want = 4.0 / 3.0 * PI * 100.0f64.det_powi(3) - PI * 25.0f64.det_powi(2) * (100.0 - 25.0 / 3.0);
     assert!(rel(volume(&mut s), want) < 5e-4);
     run(&mut s, "sketch.create", json!({"plane": "YZ", "flip": "y", "name": "Handle"}));
     run(&mut s, "sketch.circle.center", json!({"center": [0, 250], "radius": 17.5}));
@@ -2275,7 +2276,7 @@ fn join_onto_a_finely_faceted_import() {
     std::fs::create_dir_all(&dir).unwrap();
     let n = 4000;
     let mut pts: Vec<[f64; 2]> =
-        (0..n).map(|i| std::f64::consts::TAU * f64::from(i) / f64::from(n)).map(|a| [20.0 * a.cos(), 20.0 * a.sin()]).collect();
+        (0..n).map(|i| std::f64::consts::TAU * f64::from(i) / f64::from(n)).map(|a| [20.0 * a.det_cos(), 20.0 * a.det_sin()]).collect();
     pts.push(pts[0]);
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
@@ -2777,7 +2778,7 @@ fn a_hole_position_of_expressions_follows_the_parameters() {
     // The middle hole is at y = 20 now (the plate's middle); the fixed one stays at y = 10. With
     // the middle hole left at y = 15 the centre would sit lower still.
     let plate = 100.0 * 40.0 * 4.0;
-    let hole_v = std::f64::consts::PI * (5.5f64 / 2.0).powi(2) * 4.0;
+    let hole_v = std::f64::consts::PI * (5.5f64 / 2.0).det_powi(2) * 4.0;
     let want = (plate * 20.0 - hole_v * 20.0 - hole_v * 10.0) / (plate - 2.0 * hole_v);
     assert!((after - want).abs() < 1e-3, "centre y {after}, want {want} (was {before})");
     // A bad expression is refused.
@@ -3058,7 +3059,7 @@ fn measure_items_reports_a_bolt_circle() {
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Bolts"}));
     let at = |k: u32| {
         let t = (f64::from(k) * 60.0).to_radians();
-        (30.0 * t.cos(), 30.0 * t.sin())
+        (30.0 * t.det_cos(), 30.0 * t.det_sin())
     };
     for k in 0..6 {
         let (x, y) = at(k);
@@ -3704,7 +3705,7 @@ fn section_index_cuts_like_every_triangle() {
         // A tilt drag: the normal turns a little every frame.
         normals.extend((0..30).map(|k| {
             let a = (5.0 + 3.0 * k as f64).to_radians();
-            Vec3::new(0.1, a.sin(), a.cos()).normalized().unwrap()
+            Vec3::new(0.1, a.det_sin(), a.det_cos()).normalized().unwrap()
         }));
         for n in normals {
             let heights: Vec<f64> = m.positions.iter().map(|p| n.dot(*p)).filter(|h| h.is_finite()).collect();
@@ -3855,7 +3856,7 @@ fn threemf_export_open_insert() {
     let mut inch = Session::default();
     let r = run(&mut inch, "file.insert_mesh", json!({"path": stl.to_string_lossy(), "units": "in"}));
     assert_eq!(r["units"], "in", "{r}");
-    assert!(rel(volume(&mut inch), want * 25.4f64.powi(3)) < 2e-3);
+    assert!(rel(volume(&mut inch), want * 25.4f64.det_powi(3)) < 2e-3);
     for bad_units in [json!("furlong"), json!(7), json!("")] {
         assert!(inch.execute("file.insert_mesh", &json!({"path": stl.to_string_lossy(), "units": bad_units})).is_err());
     }
@@ -3889,7 +3890,7 @@ fn stl_cube_of_one_unit_comes_in_as_that_many_millimetres() {
             let (lo, hi) = (along.iter().cloned().fold(f64::MAX, f64::min), along.iter().cloned().fold(f64::MIN, f64::max));
             assert!(((hi - lo) - edge).abs() <= edge * 1e-12, "{units}: edge {} along axis {axis}, want {edge}", hi - lo);
         }
-        assert!(rel(volume(&mut t), edge.powi(3)) < 1e-9, "{units}: volume {}", volume(&mut t));
+        assert!(rel(volume(&mut t), edge.det_powi(3)) < 1e-9, "{units}: volume {}", volume(&mut t));
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -3947,7 +3948,7 @@ fn a_unit_on_import_matches_importing_in_millimetres_then_scaling() {
             }
             let (va, vb) = (volume(&mut with_unit), volume(&mut scaled));
             assert!(rel(va, vb) < 1e-9, "{extension} {units}: volume {va} against {vb}");
-            assert!(rel(va, mm.powi(3)) < 1e-9, "{extension} {units}: volume {va}, want {}", mm.powi(3));
+            assert!(rel(va, mm.det_powi(3)) < 1e-9, "{extension} {units}: volume {va}, want {}", mm.det_powi(3));
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -4942,7 +4943,7 @@ fn split_body_by_sketch_curves() {
         .to_string();
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.split_body", json!({"body": "Block", "sketch": sk, "line": id}));
-    let cap = 20.0 * (625.0 * 0.6_f64.asin() - 300.0);
+    let cap = 20.0 * (625.0 * 0.6_f64.det_asin() - 300.0);
     check(volumes_of(&s, "Block"), [cap, 24000.0 - cap]);
 
     // A closed curve inside the box cuts out its core.
@@ -6197,7 +6198,7 @@ fn a_hole_just_inside_the_rim_of_a_small_flat_on_a_large_sphere_shells() {
     run(&mut s, "solid.shell", json!({"faces": [], "thickness": 0.06, "body": "Part"}));
     let cut = |r: f64, z: f64| {
         let h = r - z;
-        4.0 / 3.0 * PI * r.powi(3) - PI * h * h * (3.0 * r - h) / 3.0
+        4.0 / 3.0 * PI * r.det_powi(3) - PI * h * h * (3.0 * r - h) / 3.0
     };
     let body = cut(500.0, 499.99975) - PI * 0.06 * 0.06 * 0.5;
     let hollow = cut(499.94, 499.93975) - PI * 0.12 * 0.12 * 0.5;
@@ -6242,7 +6243,7 @@ fn press_pull_on_a_chamfer_face_edits_the_chamfer() {
     // An unequal chamfer's first distance changes and its second stays; an angle chamfer keeps
     // its angle.
     // Each chamfer's face crosses the corner's bisector at legs a, b: (40 - u, u), u = ab / (a + b).
-    let tan30 = (PI / 6.0).tan();
+    let tan30 = (PI / 6.0).det_tan();
     for (extra, u) in [(json!({"distance2": 4}), 8.0 / 6.0), (json!({"angle": "30 deg"}), 2.0 * tan30 / (1.0 + tan30))] {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
@@ -6336,7 +6337,7 @@ fn chamfer_sloped_basin_rim_recomputes() {
     run(&mut s, "solid.chamfer", json!({"edges": [[50, 4, 30]], "distance": "rim_chamfer"}));
     let expected = |size: f64| {
         let wall_slope: f64 = (20.0 - 4.0) / (30.0 - 10.0); // horizontal run / vertical drop
-        let drop = size / (1.0 + wall_slope.powi(2)).sqrt();
+        let drop = size / (1.0 + wall_slope.det_powi(2)).sqrt();
         base - 0.5 * size * drop * (60.0 - drop / 3.0)
     };
     assert!(rel(volume(&mut s), expected(1.0)) < 1e-8);
@@ -6359,7 +6360,7 @@ fn unequal_chamfers() {
     assert!(rel(volume(&mut s), 24000.0 - 0.5 * 2.0 * 4.0 * 40.0) < 1e-6, "{}", volume(&mut s));
     // Bottom back edge: 3 along the bottom, at 30° from it (down the back face 3·tan 30°).
     run(&mut s, "solid.chamfer", json!({"edges": [[20, 30, 0]], "distance": 3, "angle": "30 deg", "flip": true}));
-    let d2 = 3.0 * (30f64).to_radians().tan();
+    let d2 = 3.0 * (30f64).to_radians().det_tan();
     assert!(rel(volume(&mut s), 24000.0 - 160.0 - 0.5 * 3.0 * d2 * 40.0) < 1e-6, "{}", volume(&mut s));
     assert!(s.execute("solid.chamfer", &json!({"edges": [[0, 15, 20]], "distance": 1, "distance2": 2, "angle": "30 deg"})).is_err());
 }
@@ -6381,7 +6382,7 @@ fn unequal_chamfers_on_circular_rims() {
     assert!(rel(full - volume(&mut s), top) < 5e-3, "{} vs {top}", full - volume(&mut s));
     // Bottom rim: 2 along the bottom at 30° from it (flipped: the wall would be first).
     run(&mut s, "solid.chamfer", json!({"edges": [[10, 0, 0]], "distance": 2, "angle": "30 deg", "flip": true}));
-    let d2 = 2.0 * 30f64.to_radians().tan();
+    let d2 = 2.0 * 30f64.to_radians().det_tan();
     let bottom = ring([10.0, 8.0, 10.0], (2.0, d2));
     assert!(rel(full - volume(&mut s), top + bottom) < 5e-3, "{} vs {}", full - volume(&mut s), top + bottom);
     // Flipped on the top rim instead: 2 down the wall, 3 across the top (a different solid).
@@ -6478,7 +6479,7 @@ fn hole_as_deep_as_the_plate() {
     // 10 long. The 8.5 at (12, 6) overlaps the 5 at (10, 10) (√20 apart, under 2.5 + 4.25), so
     // it takes its bore less the lens they share, 10 long.
     let (r, q, d) = (2.5f64, 4.25f64, 20f64.sqrt());
-    let lens = r * r * ((d * d + r * r - q * q) / (2.0 * d * r)).acos() + q * q * ((d * d + q * q - r * r) / (2.0 * d * q)).acos()
+    let lens = r * r * ((d * d + r * r - q * q) / (2.0 * d * r)).det_acos() + q * q * ((d * d + q * q - r * r) / (2.0 * d * q)).det_acos()
         - 0.5 * ((-d + r + q) * (d + r - q) * (d - r + q) * (d + r + q)).sqrt();
     for (i, (p, cut)) in [
         (json!({"position": [10, 10, 10], "diameter": 5, "depth": 10, "type": "drilled"}), PI * 6.25 * 10.0),
@@ -6800,7 +6801,7 @@ fn extrude_from_a_cylinder_sweeps_the_surface_at_both_ends() {
     assert!((lo - 11.0).abs() < 1e-6, "{lo}");
     assert!((hi - (23.0 - 45.0_f64.sqrt())).abs() < 1e-6, "{hi}");
     assert!((volume - 60.0).abs() < 1e-5, "{volume}");
-    let angle = (2.0_f64 / 7.0).asin();
+    let angle = (2.0_f64 / 7.0).det_asin();
     let expected_area = 42.0 * angle;
     let faces = run(&mut s, "model.faces", json!({"body": "Probe"}));
     let curved = faces["faces"].as_array().unwrap().iter().filter(|f| f["area"].as_f64().is_some_and(|a| (a - expected_area).abs() < 1e-5)).count();
@@ -7814,13 +7815,13 @@ fn combine_cut_offset_leaves_a_clearance() {
     run(&mut s, "solid.box", json!({"corner": [15, 15, 5], "length": 10, "width": 10, "height": 10, "body_name": "Pin"}));
     run(&mut s, "solid.combine", json!({"target": "Block", "tools": ["Pin"], "operation": "cut", "keep_tools": true, "offset": "gap"}));
     let vol = |s: &Session, name: &str| solidcraft_kernel::measure(&s.model.state().body(name).unwrap().body).unwrap().volume;
-    assert!(rel(vol(&s, "Block"), 32000.0 - 11.0f64.powi(3)) < 1e-9, "{}", vol(&s, "Block"));
+    assert!(rel(vol(&s, "Block"), 32000.0 - 11.0f64.det_powi(3)) < 1e-9, "{}", vol(&s, "Block"));
     assert!(rel(vol(&s, "Pin"), 1000.0) < 1e-9, "the tool is not grown: {}", vol(&s, "Pin"));
     run(&mut s, "parameters.change", json!({"name": "gap", "expression": "1 mm"}));
-    assert!(rel(vol(&s, "Block"), 32000.0 - 12.0f64.powi(3)) < 1e-9, "{}", vol(&s, "Block"));
+    assert!(rel(vol(&s, "Block"), 32000.0 - 12.0f64.det_powi(3)) < 1e-9, "{}", vol(&s, "Block"));
     // Shrunk 1 mm, for a press fit: the cube 8³.
     run(&mut s, "parameters.change", json!({"name": "gap", "expression": "-1 mm"}));
-    assert!(rel(vol(&s, "Block"), 32000.0 - 8.0f64.powi(3)) < 1e-9, "{}", vol(&s, "Block"));
+    assert!(rel(vol(&s, "Block"), 32000.0 - 8.0f64.det_powi(3)) < 1e-9, "{}", vol(&s, "Block"));
 }
 
 /// With `offset_edges: round` the grown cube's edges and corners are rounded with the offset
@@ -7835,7 +7836,7 @@ fn combine_cut_offset_round_edges() {
     let st = s.model.state();
     assert!(st.body("Pin").is_none(), "the cut uses the tool up");
     let (a, d) = (10.0f64, 1.0f64);
-    let grown = a.powi(3) + 6.0 * a * a * d + 3.0 * PI * a * d * d + 4.0 / 3.0 * PI * d.powi(3);
+    let grown = a.det_powi(3) + 6.0 * a * a * d + 3.0 * PI * a * d * d + 4.0 / 3.0 * PI * d.det_powi(3);
     let v = solidcraft_kernel::measure(&st.body("Block").unwrap().body).unwrap().volume;
     assert!(rel(v, 32000.0 - grown) < 1e-9, "{v} vs {}", 32000.0 - grown);
     let saved = serde_json::to_value(&s.doc.features.last().unwrap().kind).unwrap();
@@ -8109,7 +8110,7 @@ fn combine_cut_offset_of_picked_faces_rounds_the_edge_between_them() {
 fn combine_cut_offset_with_its_own_rounding_radius() {
     let (_, v) = pin_pocket(&[], json!({"tools": ["Pin"], "offset": 1, "offset_edges": "round", "offset_radius": "0.5 mm"}));
     let r: f64 = 0.5;
-    let bottom = 11.0 * 11.0 * r + 22.0 * PI * r * r / 2.0 + 2.0 / 3.0 * PI * r.powi(3);
+    let bottom = 11.0 * 11.0 * r + 22.0 * PI * r * r / 2.0 + 2.0 / 3.0 * PI * r.det_powi(3);
     let rest = 15.5 * (144.0 - (4.0 - PI) * r * r);
     assert!(rel(v, 32000.0 - bottom - rest) < 1e-6, "{v} vs {}", 32000.0 - bottom - rest);
 }
@@ -9248,7 +9249,7 @@ fn an_exact_pick_of_a_region_cut_by_the_face_outline_takes_only_that_region() {
     run(&mut s, "sketch.finish", json!({}));
     // The two circles' lens, and the rest of the drawn circle past the face.
     let (r1, r2, d) = (10.0_f64, 6.0_f64, 10.0_f64);
-    let lens = r1 * r1 * ((d * d + r1 * r1 - r2 * r2) / (2.0 * d * r1)).acos() + r2 * r2 * ((d * d + r2 * r2 - r1 * r1) / (2.0 * d * r2)).acos()
+    let lens = r1 * r1 * ((d * d + r1 * r1 - r2 * r2) / (2.0 * d * r1)).det_acos() + r2 * r2 * ((d * d + r2 * r2 - r1 * r1) / (2.0 * d * r2)).det_acos()
         - 0.5 * ((-d + r1 + r2) * (d + r1 - r2) * (d - r1 + r2) * (d + r1 + r2)).sqrt();
     let disc = PI * r2 * r2;
     let crescent = disc - lens;
@@ -9350,7 +9351,7 @@ fn every_pattern_tooth_touching_a_ring_at_points_extrudes_beside_it() {
     run(&mut s, "sketch.rectangle.three_point", json!({"p0": [-3, 90], "p1": [3, 90], "p2": [3, 120]}));
     run(&mut s, "sketch.pattern.circular", json!({"entities": ["l1", "l2", "l3", "l4"], "center": [0, 0], "count": 40}));
     run(&mut s, "sketch.finish", json!({}));
-    let sliver = 3.0 * 120.0 - (1.5 * (120.0f64 * 120.0 - 9.0).sqrt() + 7200.0 * (3.0f64 / 120.0).asin());
+    let sliver = 3.0 * 120.0 - (1.5 * (120.0f64 * 120.0 - 9.0).sqrt() + 7200.0 * (3.0f64 / 120.0).det_asin());
     let ring_area = PI * (124.0 * 124.0 - 120.0 * 120.0) - 80.0 * sliver;
     let tooth_area = 180.0 - 2.0 * sliver;
     let state = s.model.state();
@@ -9675,7 +9676,7 @@ fn fillet_edge_removed_by_a_larger_overflowing_round_is_noted() {
     run(&mut s, "solid.box", json!({"length": 50, "width": 50, "height": 20}));
     let out = run(&mut s, "solid.fillet", json!({"edges": [[25, 0, 0], [0, 0, 10]], "radius": 21, "tangent_chain": false, "name": "Round"}));
     let w = 440f64.sqrt();
-    let f = 0.5 * (w * (441.0 - w * w).sqrt() + 441.0 * (w / 21.0).asin());
+    let f = 0.5 * (w * (441.0 - w * w).sqrt() + 441.0 * (w / 21.0).det_asin());
     let lost = 20.0 * (21.0 - w) + 21.0 * w - f;
     let want = 50.0 * 50.0 * 20.0 - 50.0 * lost;
     assert!(rel(volume(&mut s), want) < 1e-9, "{} vs {want}", volume(&mut s));
@@ -10018,7 +10019,7 @@ fn fillet_fit_taper_follows_the_room_along_the_edge() {
     let mut s = tapering_plate(2.0, false);
     let out = run(&mut s, "solid.fillet", json!({"edges": edge, "radius": 3, "fit": "taper"}));
     assert_eq!(warning(&s, &out), None);
-    let f = |v: f64| 0.5 * (v * (9.0 - v * v).max(0.0).sqrt() + 9.0 * (v / 3.0).asin());
+    let f = |v: f64| 0.5 * (v * (9.0 - v * v).max(0.0).sqrt() + 9.0 * (v / 3.0).det_asin());
     let n = 20000;
     let taken: f64 = (0..n)
         .map(|i| {
@@ -10180,7 +10181,7 @@ fn fillet_fit_reduce_keeps_a_round_over_a_cliff() {
     assert_eq!(out["radius_applied"].as_f64(), None, "{out}");
     let id = out["feature"].as_u64().unwrap();
     assert_eq!(s.model.result(id).and_then(|r| r.warning.clone()), None);
-    let disc = |a: f64| 0.5 * (a * (16.0 - a * a).max(0.0).sqrt() + 16.0 * (a / 4.0).asin());
+    let disc = |a: f64| 0.5 * (a * (16.0 - a * a).max(0.0).sqrt() + 16.0 * (a / 4.0).det_asin());
     let removed = (2.0 * 4.0 - (disc(4.0) - disc(2.0))) * 30.0 + (1.0 - PI / 4.0) * 16.0 * 20.0;
     let want = 40.0 * 30.0 * 20.0 + 2.0 * 30.0 * 10.0 - removed;
     assert!(rel(volume(&mut s), want) < 1e-6, "{} vs {want}", volume(&mut s));
@@ -10219,7 +10220,7 @@ fn extrude_taper_sign_sets_far_face_size() {
         run(&mut s, "solid.extrude", json!({"distance": 10, "taper": format!("{angle} deg"), "body_name": "Tapered"}));
         let faces = run(&mut s, "model.faces", json!({"body": "Tapered"}));
         let far = faces["faces"].as_array().unwrap().iter().find(|f| (f["centroid"][2].as_f64().unwrap() - 10.0).abs() < 1e-6).unwrap();
-        let width = 10.0 + 20.0 * angle.to_radians().tan();
+        let width = 10.0 + 20.0 * angle.to_radians().det_tan();
         let area = far["area"].as_f64().unwrap();
         assert!((area - width * width).abs() < 1e-6, "{angle} deg: {far}");
         assert_eq!(area > 100.0, angle > 0.0);
@@ -10237,9 +10238,9 @@ fn tapered_extrude_of_a_profile_mixing_lines_and_an_arc() {
     run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [0, -4.6], "end": [0, 4.6]}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch": "D", "distance": 10, "taper": "5 deg"}));
-    let (t, h) = (5f64.to_radians().tan(), 10.0);
+    let (t, h) = (5f64.to_radians().det_tan(), 10.0);
     let (a0, p, k) = (7.4 * 9.2 + PI * 4.6 * 4.6 / 2.0, 2.0 * 7.4 + 9.2 + PI * 4.6, 2.0 + PI / 2.0);
-    let expect = a0 * h + p * t * h * h / 2.0 + k * t * t * h.powi(3) / 3.0;
+    let expect = a0 * h + p * t * h * h / 2.0 + k * t * t * h.det_powi(3) / 3.0;
     assert!(rel(volume(&mut s), expect) < 1e-3, "{} vs {expect}", volume(&mut s));
 }
 
@@ -10360,7 +10361,7 @@ fn draft_on_a_cylinder_side_makes_a_frustum() {
     run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20}));
     run(&mut s, "solid.draft", json!({"faces": [[10, 0, 10]], "angle": "5 deg", "neutral": "XY"}));
     let (big, h) = (10.0, 20.0);
-    let small = big - h * 5f64.to_radians().tan();
+    let small = big - h * 5f64.to_radians().det_tan();
     let expect = PI * h / 3.0 * (big * big + big * small + small * small);
     assert!(rel(volume(&mut s), expect) < 1e-3, "{} vs {expect}", volume(&mut s));
 }
@@ -11323,11 +11324,11 @@ fn head_counterbore_is_the_head_plus_the_default_gap() {
 fn a_notched_half_torus_rounds_its_flat_face_loops() {
     let (cx, cy): (f64, f64) = (37.9881251185, 0.949921038509);
     // The notch's innermost point on the flat face, 0.95 in from the rim along its centre's ray.
-    let a = cy.atan2(cx);
-    let notch_in = cx.hypot(cy) - 0.95;
-    let at = |s: f64, a: f64, z: f64| cad_values::Vec3::new(s * a.cos(), s * a.sin(), z);
+    let a = cy.det_atan2(cx);
+    let notch_in = cx.det_hypot(cy) - 0.95;
+    let at = |s: f64, a: f64, z: f64| cad_values::Vec3::new(s * a.det_cos(), s * a.det_sin(), z);
     let rims = [[-20.6732376573, -7.52444315316, 0.0], [-35.7083195899, -12.9967654464, 0.0]];
-    let notch_arc = [notch_in * a.cos(), notch_in * a.sin(), 0.0];
+    let notch_arc = [notch_in * a.det_cos(), notch_in * a.det_sin(), 0.0];
     for (with_notch, want) in [(false, 18885.45), (true, 18885.04)] {
         let mut s = Session::default();
         run(&mut s, "solid.torus", json!({"major": 30, "minor": 8, "operation": "new", "body_name": "Base"}));

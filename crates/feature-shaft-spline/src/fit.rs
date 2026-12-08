@@ -56,6 +56,7 @@
 //! condition is: the kernel's fitters through the ends fix an end derivative, length and all,
 //! where a smooth join here fixes only the direction and leaves its length to the fit.
 
+use solidcraft_math::det::DetMath;
 use crate::Refused;
 use crate::bound::{self, exact};
 use crate::bspline::{self, MAX_DEGREE};
@@ -295,7 +296,7 @@ pub(super) fn side(piece: &Piece, at_end: bool) -> Option<Side> {
             let angle = if at_end { start + sweep } else { *start };
             let s = sweep.signum();
             let at = if at_end { piece.end()? } else { piece.start()? };
-            if *radius > 0.0 && *sweep != 0.0 { exact([-angle.sin() * s, angle.cos() * s], at) } else { None }
+            if *radius > 0.0 && *sweep != 0.0 { exact([-angle.det_sin() * s, angle.det_cos() * s], at) } else { None }
         }
         Piece::Line { from, to, .. } => {
             exact((Vec2::from(*to) - Vec2::from(*from)).unit_above(0.0).map(Point::from)?, if at_end { *to } else { *from })

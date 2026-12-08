@@ -3,6 +3,7 @@
 //! can't pick that as a circle. This finds the chains of visible lines that are a tessellated
 //! circle or arc and writes them as `CIRCLE` and `ARC` entities; every other line stays a line.
 
+use solidcraft_math::det::DetMath;
 use std::collections::{BTreeMap, HashMap};
 
 use solidcraft_geom::prelude::*;
@@ -171,7 +172,7 @@ pub(super) fn fit(points: &[Vec2], closed: bool, tolerance: f64) -> Option<DxfSh
     }
     // Consecutive points go the same way round, and each chord sags from the circle by no more than
     // the drawing's own chord tolerance (twice it, for rounding): a polygon's sides sag far more.
-    let angle = |p: Vec2| (p.y - c.y).atan2(p.x - c.x);
+    let angle = |p: Vec2| (p.y - c.y).det_atan2(p.x - c.x);
     let mut sweep = 0.0;
     let mut direction = 0.0_f64;
     for w in points.windows(2) {

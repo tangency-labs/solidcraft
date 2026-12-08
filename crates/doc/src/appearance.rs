@@ -3,6 +3,7 @@
 //! a component's over the physical material's look; a body with none of these keeps the colour
 //! it was imported with.
 
+use solidcraft_math::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -1101,7 +1102,7 @@ mod tests {
         let pts: Vec<Vec2> = (0..sides)
             .map(|i| {
                 let angle = std::f64::consts::TAU * (i as f64) / (sides as f64);
-                Vec2::new(radius * angle.cos(), radius * angle.sin())
+                Vec2::new(radius * angle.det_cos(), radius * angle.det_sin())
             })
             .collect();
         let region = Region2 { outer: Loop2::polygon(&pts), holes: Vec::new() };
@@ -1497,7 +1498,7 @@ mod tests {
                 assert_eq!(preset.requirements, &[Requirement::Refraction, Requirement::CertifiedThinOrClosed]);
                 // Compatibility of illustrative values only: the real optics adapter must
                 // derive and admit these absorption values after geometry certification.
-                assert!(recipe.transmission_linear_rgb.iter().all(|t| (-t.ln() / recipe.reference_path_mm) <= 100.0));
+                assert!(recipe.transmission_linear_rgb.iter().all(|t| (-t.det_ln() / recipe.reference_path_mm) <= 100.0));
                 for channel in [0.0, -1.0, 1.01, f64::NAN, f64::INFINITY] {
                     let mut bad = recipe;
                     bad.transmission_linear_rgb[0] = channel;

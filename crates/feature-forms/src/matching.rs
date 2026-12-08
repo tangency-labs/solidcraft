@@ -1,4 +1,5 @@
 //! Bounded matching of an opening, with analytic CAD jets and independent seam checks.
+use solidcraft_math::det::DetMath;
 use super::{
     Cage, Result, bad,
     fitting::{Fit, RootBasis},
@@ -350,12 +351,12 @@ fn qualifies(r: &Report, c: &Config) -> bool {
         && (c.order < 2 || r.curvature_relative <= c.tolerances.curvature_relative)
 }
 fn score(r: &Report, c: &Config) -> f64 {
-    let mut score = (r.position_mm / c.tolerances.position_mm).powi(2);
+    let mut score = (r.position_mm / c.tolerances.position_mm).det_powi(2);
     if c.order > 0 {
-        score += (r.tangent_deg / c.tolerances.tangent_deg).powi(2);
+        score += (r.tangent_deg / c.tolerances.tangent_deg).det_powi(2);
     }
     if c.order > 1 {
-        score += (r.curvature_relative / c.tolerances.curvature_relative).powi(2);
+        score += (r.curvature_relative / c.tolerances.curvature_relative).det_powi(2);
     }
     score.sqrt()
 }

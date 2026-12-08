@@ -1,3 +1,4 @@
+use solidcraft_math::det::DetMath;
 use super::*;
 
 /// A chamfer refused for room is told about its offset, not a fillet's rolling ball (#12128);
@@ -735,7 +736,7 @@ fn bodies_move_between_kernels_and_calls_run_side_by_side() {
                     let cut = shared.boolean(&tool, BooleanOp::Subtract).unwrap().unwrap();
                     let rounded = Brep::make_box([0.0; 3], [10.0; 3]).unwrap().fillet(&[[5.0, 0.0, 0.0]], 1e-6, 1.0).unwrap();
                     let lost = (1.0 - std::f64::consts::FRAC_PI_4) * 10.0;
-                    assert!((cut.volume(1e-7).unwrap() - (1000.0 - side.powi(3))).abs() < 1e-5);
+                    assert!((cut.volume(1e-7).unwrap() - (1000.0 - side.det_powi(3))).abs() < 1e-5);
                     assert!((rounded.volume(1e-7).unwrap() - (1000.0 - lost)).abs() < 1e-4);
                 }
             })

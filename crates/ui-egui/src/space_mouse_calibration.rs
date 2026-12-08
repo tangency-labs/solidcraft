@@ -4,6 +4,7 @@
 //! (`solidcraft_space_mouse::Wizard`), and saves what it found for the device it started with.
 //! The window closes with Preferences, and when another device (or none) is read instead.
 
+use solidcraft_math::det::DetMath;
 use crate::ui_kit::BackingTooltipExt as _;
 use solidcraft_space_mouse::{Calibration, Kind, Problem, Stage, Wizard};
 
@@ -94,7 +95,7 @@ pub(crate) fn dead_zone_pads(ui: &mut egui::Ui, calibration: &Calibration, raw: 
                 let side = |axis: usize, way: f32, screen: f32| shares[axis][usize::from(way * screen > 0.0)];
                 let zone: Vec<egui::Pos2> = (0..64)
                     .map(|i| {
-                        let (sin, cos) = (i as f32 / 64.0 * std::f32::consts::TAU).sin_cos();
+                        let (sin, cos) = (i as f32 / 64.0 * std::f32::consts::TAU).det_sin_cos();
                         let (x, y) = (side(h, h_way, cos) * cos, side(v, v_way, sin) * sin);
                         centre + egui::vec2(x, y) * radius
                     })

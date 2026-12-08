@@ -4,6 +4,7 @@
 //! takes two points along an edge of the image the same way and turns the image so that edge is
 //! horizontal, vertical or at a typed angle (#11989).
 
+use solidcraft_math::det::DetMath;
 use cad_values::{Plane, Vec2};
 use egui::{Pos2, Stroke, vec2};
 use serde_json::{Value, json};
@@ -2154,7 +2155,7 @@ mod tests {
         assert_eq!(super::hint(h.app.tree.canvas_panel.as_ref().unwrap()), "browser.straighten_choose");
         assert_eq!(status(&h), crate::i18n::tr_diagnostic(solidcraft_ui_text::tr_by_id("browser.straighten_choose")));
         let picked = h.app.tree.canvas_panel.clone().unwrap();
-        let rise = (picked.b[1] - picked.a[1]).atan2(picked.b[0] - picked.a[0]).to_degrees();
+        let rise = (picked.b[1] - picked.a[1]).det_atan2(picked.b[0] - picked.a[0]).to_degrees();
         assert!((rise - 18.43).abs() < 1.0, "{picked:?}");
         // Vertical: the image turns by 90 - rise about Point A, in one undo step.
         let undo = h.app.session.undo.len();

@@ -7,6 +7,7 @@
 //! the last frame it finished. While the screen has the keys, every key goes to it; Escape takes
 //! them back and pauses it, and so does a click on empty space.
 
+use solidcraft_math::det::DetMath;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -942,7 +943,7 @@ mod tests {
         assert_eq!(placement.tiles.len(), super::CURVED_TILES[0] * super::CURVED_TILES[1]);
         for (corners, _) in &placement.tiles {
             for [x, y, _] in corners {
-                let r = x.hypot(*y);
+                let r = x.det_hypot(*y);
                 assert!((50.0..50.5).contains(&r), "a corner {r} mm from the axis, not on the side");
             }
         }

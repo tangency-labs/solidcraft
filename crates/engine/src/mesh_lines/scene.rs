@@ -2,6 +2,7 @@
 //! triangle hierarchy per shared mesh. Per-placement node bounds are small; projected
 //! triangle coordinates are evaluated only in visited leaves. Covered line intervals prune
 //! subsequent nodes and instances, including the entire query once coverage is complete.
+use solidcraft_math::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -1005,8 +1006,8 @@ mod tests {
             for a in angles {
                 let a = a * std::f64::consts::PI / N as f64;
                 row.push((a, mesh.positions.len() as u32));
-                mesh.positions.push(Vec3::new(5. * a.cos(), y, 5. * a.sin()));
-                mesh.normals.push(Vec3::new(a.cos(), 0., a.sin()));
+                mesh.positions.push(Vec3::new(5. * a.det_cos(), y, 5. * a.det_sin()));
+                mesh.normals.push(Vec3::new(a.det_cos(), 0., a.det_sin()));
             }
             rows.push(row);
         }

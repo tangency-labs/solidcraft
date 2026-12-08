@@ -16,6 +16,7 @@
 //! preparing doesn't depend on the view, so each body is prepared once for the sheet, and both of a
 //! view's `hlr` calls use it.
 
+use solidcraft_math::det::DetMath;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -1027,8 +1028,8 @@ fn circular(a: Vec2, apex: Vec2, b: Vec2, w: f64) -> Option<Seg2> {
     }
     // Half the turn is the angle between a leg and the chord, and the centre lies along the normal
     // to the leg at `a`, on the chord's side.
-    let half = w.acos();
-    let radius = length / half.tan();
+    let half = w.det_acos();
+    let radius = length / half.det_tan();
     let side = if leg.perp().dot(chord) >= 0.0 { 1.0 } else { -1.0 };
     let center = a + leg.perp() * (side * radius / length);
     let arc = Seg2::Arc { center, radius, start: (a - center).angle(), sweep: side * 2.0 * half };

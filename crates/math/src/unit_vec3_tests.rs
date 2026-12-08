@@ -1,6 +1,7 @@
 //! The unit vector's tests, kept with the maths crate that re-exports it from `cad-geom`: its
 //! reading as a vector, and that `cad-geom`'s normalisation is this crate's, bit for bit.
 
+use crate::det::DetMath;
 use crate::UnitVec3;
 use crate::prelude::*;
 use cad_values::Vec3;
@@ -40,7 +41,7 @@ fn the_unit_vector_is_this_crates_normalisation_bit_for_bit() {
     for _ in 0..20_000 {
         let mantissa = (next() >> 11) as f64 / (1u64 << 53) as f64 - 0.5;
         let exponent = (next() % 40) as i32 - 20;
-        values.push(mantissa * 10f64.powi(exponent));
+        values.push(mantissa * 10f64.det_powi(exponent));
     }
     let bits = |v: Option<Vec3>| v.map(|v| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()]);
     for w in values.windows(3) {

@@ -2,6 +2,7 @@
 //! it, the way across it, the points beside its middle a face pick is looked for at, and runs
 //! joined end to end.
 
+use solidcraft_math::det::DetMath;
 use cad_values::Vec3;
 use solidcraft_math::prelude::*;
 
@@ -166,13 +167,13 @@ mod tests {
         let base = [x, y];
         for degrees in [90.0_f64, 60.0, 120.0] {
             let half = (degrees / 2.0).to_radians();
-            let air = [0.0, -half.cos(), half.sin()];
+            let air = [0.0, -half.det_cos(), half.det_sin()];
             // the rising face: along the run, and up from it at α to the base
-            let rising = Some([x, [0.0, -(2.0 * half).cos(), (2.0 * half).sin()]]);
+            let rising = Some([x, [0.0, -(2.0 * half).det_cos(), (2.0 * half).det_sin()]]);
             for gap in [0.0, 0.5, -4.0] {
                 let d = corner_standoff(air, base, rising, [gap, gap], 5.0).unwrap();
                 // off the rising face: the rise along air; off the face: the run's gap and the rise
-                let rise = d * half.sin();
+                let rise = d * half.det_sin();
                 close(rise, 5.0 + (-gap).max(0.0));
                 assert!(gap + rise >= 5.0 - 1e-9, "{degrees}° gap {gap}: {d}");
             }

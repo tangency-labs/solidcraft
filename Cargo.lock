@@ -6328,6 +6328,7 @@ dependencies = [
  "solidcraft-doc",
  "solidcraft-geom",
  "solidcraft-kernel",
+ "solidcraft-math",
  "solidcraft-profile",
  "thiserror 2.0.21",
 ]
@@ -6347,6 +6348,7 @@ dependencies = [
  "solidcraft-gpu",
  "solidcraft-kernel",
  "solidcraft-kernel-probe",
+ "solidcraft-math",
  "solidcraft-mcp",
  "solidcraft-viewport",
  "solidcraft-viewport-gpu",
@@ -6425,6 +6427,7 @@ dependencies = [
  "solidcraft-format",
  "solidcraft-geom",
  "solidcraft-kernel",
+ "solidcraft-math",
  "solidcraft-profile",
  "solidcraft-render",
  "solidcraft-sketch",
@@ -6441,6 +6444,7 @@ dependencies = [
  "serde_json",
  "solidcraft-geom",
  "solidcraft-kernel-api",
+ "solidcraft-math",
  "thiserror 2.0.21",
 ]
 
@@ -6492,6 +6496,7 @@ dependencies = [
  "solidcraft-icon-svg",
  "solidcraft-io",
  "solidcraft-kernel",
+ "solidcraft-math",
  "solidcraft-panel-layout",
  "solidcraft-profile",
  "solidcraft-render",
@@ -6521,6 +6526,7 @@ dependencies = [
  "solidcraft-geom",
  "solidcraft-io",
  "solidcraft-kernel",
+ "solidcraft-math",
  "thiserror 2.0.21",
  "zip",
 ]
@@ -6529,6 +6535,7 @@ dependencies = [
 name = "solidcraft-feature-cam"
 version = "0.58.1"
 dependencies = [
+ "solidcraft-math",
  "thiserror 2.0.21",
 ]
 
@@ -6588,6 +6595,7 @@ dependencies = [
  "serde",
  "serde_json",
  "solidcraft-geom",
+ "solidcraft-math",
  "thiserror 2.0.21",
 ]
 
@@ -6794,6 +6802,7 @@ dependencies = [
  "solidcraft-format",
  "solidcraft-geom",
  "solidcraft-kernel",
+ "solidcraft-math",
  "solidcraft-profile",
  "solidcraft-sketch",
  "solidcraft-testkit",
@@ -6815,6 +6824,7 @@ dependencies = [
  "solidcraft-kernel-api",
  "solidcraft-kernel-probe",
  "solidcraft-kernel-solidcore",
+ "solidcraft-math",
 ]
 
 [[package]]
@@ -6870,6 +6880,7 @@ dependencies = [
  "solidcraft-kernel-api",
  "solidcraft-kernel-probe",
  "solidcraft-kernel-services",
+ "solidcraft-math",
  "solidcraft-profile",
  "solidcraft-smlib",
  "spade",
@@ -6915,6 +6926,7 @@ dependencies = [
  "solidcraft-control",
  "solidcraft-engine",
  "solidcraft-gpu",
+ "solidcraft-math",
  "solidcraft-mcp-server",
  "solidcraft-viewport",
  "solidcraft-viewport-gpu",
@@ -6999,6 +7011,7 @@ dependencies = [
  "sha2 0.10.9",
  "solidcraft-geom",
  "solidcraft-kernel",
+ "solidcraft-math",
  "solidcraft-testkit",
  "thiserror 2.0.21",
  "ttf-parser",
@@ -7018,6 +7031,7 @@ dependencies = [
  "solidcore-record",
  "solidcraft-geom",
  "solidcraft-kernel-services",
+ "solidcraft-math",
  "solidcraft-profile",
 ]
 
@@ -7087,6 +7101,7 @@ dependencies = [
  "solidcraft-io",
  "solidcraft-kernel",
  "solidcraft-look",
+ "solidcraft-math",
  "solidcraft-panel-layout",
  "solidcraft-space-mouse",
  "solidcraft-theme",

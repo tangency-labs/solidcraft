@@ -1,6 +1,7 @@
 //! Booleans of bodies with faces in a common plane. Every expected volume is what the two bodies
 //! define.
 #![allow(clippy::unwrap_used, clippy::panic)]
+use solidcraft_math::det::DetMath;
 use crate::*;
 use solidcore_record::Vec3;
 
@@ -100,7 +101,7 @@ fn a_block_flush_with_the_flat_face_of_a_hemisphere_joins_exactly() {
     let block = box_solid(Vec3::new(x0, -30.0, 0.0), Vec3::new(35.0, 30.0, 25.0)).unwrap();
     let dome = hemisphere(r);
     let h = r - x0;
-    let expected = 2.0 / 3.0 * std::f64::consts::PI * r.powi(3) - std::f64::consts::PI * h * h * (3.0 * r - h) / 6.0 + 30.0 * 60.0 * 25.0;
+    let expected = 2.0 / 3.0 * std::f64::consts::PI * r.det_powi(3) - std::f64::consts::PI * h * h * (3.0 * r - h) / 6.0 + 30.0 * 60.0 * 25.0;
     for (a, b) in [(&dome, &block), (&block, &dome)] {
         let joined = boolean(a, b, BoolOp::Union).unwrap().unwrap();
         let v = measure(&joined).unwrap().volume;

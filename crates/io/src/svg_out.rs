@@ -7,6 +7,7 @@
 //! is the sketch as it looks on screen), and a closed profile is one `<path>` ending in `Z` with
 //! its holes as further sub-paths, so the receiving program sees a closed contour.
 
+use solidcraft_math::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::fmt::Write as _;
 
@@ -466,8 +467,8 @@ mod tests {
     #[test]
     fn a_turned_ellipse_is_four_elliptical_arcs_that_read_back_on_it() {
         let (center, turn) = (Vec2::new(50.0, 30.0), 30f64.to_radians());
-        let u = Vec2::new(turn.cos(), turn.sin()) * 20.0;
-        let v = Vec2::new(-turn.sin(), turn.cos()) * 10.0;
+        let u = Vec2::new(turn.det_cos(), turn.det_sin()) * 20.0;
+        let v = Vec2::new(-turn.det_sin(), turn.det_cos()) * 10.0;
         let axes = [u, v, -u, -v];
         let quarters: Vec<Seg2> = (0..4)
             .map(|i| Seg2::Conic {

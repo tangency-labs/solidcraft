@@ -10,6 +10,7 @@
 //! like a linked offset; a corner's arc is exact. Every pair of fitted spans is proven
 //! apart except at the nodes they share. The result is ordinary curves: it is not linked
 //! to its source.
+use solidcraft_math::det::DetMath;
 use super::{Certificate, H, MAX_OFFSET_WORK, MAX_PIECES, OFFSET_TOLERANCE, Result, bad, certify, certify_hermite, normal_point};
 use crate::{CurveKind, Sketch, fit_beziers_mode};
 use cad_values::{Seg2, Vec2};
@@ -58,7 +59,7 @@ enum Src {
 }
 
 fn rotate(v: Vec2, angle: f64) -> Vec2 {
-    v * angle.cos() + v.perp() * angle.sin()
+    v * angle.det_cos() + v.perp() * angle.det_sin()
 }
 
 /// The plain offset of a chain, by a global parameter `u = piece index + local parameter`.
@@ -130,7 +131,7 @@ impl Raw {
         if !(speed > 1e-12) || !speed.is_finite() {
             return Err(bad("offset source has a stationary tangent"));
         }
-        Ok(Some((v, v.cross(a) / speed.powi(3))))
+        Ok(Some((v, v.cross(a) / speed.det_powi(3))))
     }
     /// Velocity of the plain offset. On a piece it is the source velocity scaled by
     /// `1 - d·k`, negative where the offset runs backwards inside a fold.
@@ -250,9 +251,9 @@ fn exact_pieces(seg: Seg2) -> Result<Vec<Seg2>> {
                     let half = step / 2.0;
                     Seg2::Conic {
                         a: center + Vec2::from_angle(a0) * radius,
-                        apex: center + Vec2::from_angle(a0 + half) * (radius / half.cos()),
+                        apex: center + Vec2::from_angle(a0 + half) * (radius / half.det_cos()),
                         b: center + Vec2::from_angle(a0 + step) * radius,
-                        w: half.cos(),
+                        w: half.det_cos(),
                     }
                 })
                 .collect())
@@ -316,11 +317,11 @@ fn corner(a: &Seg2, b: &Seg2, d: f64) -> Result<Option<Src>> {
     let at = a.point_at(1.0);
     let ta = a.derivative(1.0).normalized().ok_or_else(|| bad("offset source has a stationary tangent"))?;
     let tb = b.derivative(0.0).normalized().ok_or_else(|| bad("offset source has a stationary tangent"))?;
-    let sweep = ta.cross(tb).atan2(ta.dot(tb));
+    let sweep = ta.cross(tb).det_atan2(ta.dot(tb));
     if sweep.abs() > std::f64::consts::PI - 1e-6 {
         return Err(bad("the offset source turns back on itself at a joint"));
     }
-    let step = d.abs() * 2.0 * (sweep.abs() / 2.0).sin();
+    let step = d.abs() * 2.0 * (sweep.abs() / 2.0).det_sin();
     if step <= KINK {
         return Ok(None);
     }
@@ -995,7 +996,7 @@ fn hermite_run(raw: &Raw, run: &[(usize, f64, f64)], first: Vec2, last: Vec2, wo
         if !(speed > 1e-12) || !speed.is_finite() {
             return Err(bad("offset source has a stationary tangent"));
         }
-        let curvature = v.cross(a) / speed.powi(3);
+        let curvature = v.cross(a) / speed.det_powi(3);
         let velocity = v * (1.0 - raw.d * curvature);
         // A span the offset runs backwards over (inside a fold) is not a span of this curve.
         if !(1.0 - raw.d * curvature > 0.0) {
@@ -1206,7 +1207,7 @@ fn exact_run(raw: &Raw, run: &[(usize, f64, f64)], first: Vec2, last: Vec2) -> O
                 return None;
             }
             let (u, v) = (first - center, last - center);
-            let mut sweep = u.cross(v).atan2(u.dot(v));
+            let mut sweep = u.cross(v).det_atan2(u.dot(v));
             if ccw && sweep <= 0.0 {
                 sweep += std::f64::consts::TAU;
             } else if !ccw && sweep >= 0.0 {
@@ -1218,7 +1219,7 @@ fn exact_run(raw: &Raw, run: &[(usize, f64, f64)], first: Vec2, last: Vec2) -> O
                 .filter_map(|(i, from, to)| match raw.piece(*i) {
                     Ok(Src::Seg(Seg2::Conic { a, b, .. })) => {
                         let (p, q) = (*a - center, *b - center);
-                        Some(p.cross(q).atan2(p.dot(q)).abs() * (to - from))
+                        Some(p.cross(q).det_atan2(p.dot(q)).abs() * (to - from))
                     }
                     _ => None,
                 })
@@ -1365,7 +1366,7 @@ impl Prim {
                 // The tangents at the ends meet at the apex; a little slack covers the
                 // nodes' rounding off the exact circle.
                 let half = sweep / 2.0;
-                let apex = center + Vec2::from_angle(start_angle + half) * (radius / half.cos() * (1.0 + 1e-9) + 1e-9);
+                let apex = center + Vec2::from_angle(start_angle + half) * (radius / half.det_cos() * (1.0 + 1e-9) + 1e-9);
                 vec![p0, apex, p1]
             }
         }
@@ -1557,7 +1558,7 @@ fn samples(raw: &Raw) -> Vec<f64> {
         let mut stack = vec![(a, b, 0u8)];
         while let Some((lo, hi, depth)) = stack.pop() {
             let turn = match (direction(lo), direction(hi)) {
-                (Some(p), Some(q)) => p.cross(q).atan2(p.dot(q)).abs(),
+                (Some(p), Some(q)) => p.cross(q).det_atan2(p.dot(q)).abs(),
                 _ => f64::INFINITY,
             };
             if turn <= 0.35 || depth >= 16 || budget == 0 {

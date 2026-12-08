@@ -8,6 +8,7 @@
 //! from the words that designation comes to on each rebuild until it is edited (its
 //! `series_from_designation`, [`crate::thread_forms::formless_series`]).
 
+use solidcraft_math::det::DetMath;
 use super::*;
 use crate::thread_forms::{self as forms, ScrewThread, SteepFlank, ThreadGroove, ThreadGroup, ThreadHand, ThreadItem, ThreadTip};
 use solidcraft_kernel::threads::TipStandard;
@@ -979,7 +980,7 @@ fn thread_grooves(
             // Start j is the first turned a j-th of a turn on: the same helix a j-th of the
             // lead along.
             let a = std::f64::consts::TAU * f64::from(j) / f64::from(n);
-            let x = u * a.cos() + k.cross(u) * a.sin();
+            let x = u * a.det_cos() + k.cross(u) * a.det_sin();
             // A left-handed groove: turning the same way about the reversed axis while rising
             // along it (the screw motion about −k rising −lead per turn).
             let (axis, pitch) = if h > 0.0 { (k, lead) } else { (-k, -lead) };
@@ -1823,7 +1824,7 @@ fn tip_cones(
     let k = *t.axis;
     let u = k.cross(if k.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) });
     let u = u.normalized().ok_or_else(|| DocError::Invalid("thread axis".into()))?;
-    let slope = a.tan();
+    let slope = a.det_tan();
     // Past the end only the radii the groove's overrun already reaches (r >= d_f / 2), so
     // nothing past a free end beyond the thread is touched.
     let e = 0.5 * t.pitch;
@@ -2016,7 +2017,7 @@ mod tests {
         assert_eq!(note, None, "the groove reaches the bottom");
         // The last turn or two of the groove more: at most the groove's ring (out to M10's major
         // radius) over two pitches, so nothing is cut under the bottom.
-        let ring = std::f64::consts::PI * (5.0_f64.powi(2) - 4.25_f64.powi(2)) * 2.0 * 1.5;
+        let ring = std::f64::consts::PI * (5.0_f64.det_powi(2) - 4.25_f64.det_powi(2)) * 2.0 * 1.5;
         let more = stops_clear - to_bottom;
         assert!(more > 1e-3 && more < ring, "{more} mm³ more cut (at most {ring})");
     }

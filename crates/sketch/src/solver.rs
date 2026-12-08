@@ -13,6 +13,7 @@
 //! the dense matrices: values the constructive seed placed stay constants for LM, and the rank
 //! analysis runs only on what remains.
 
+use solidcraft_math::det::DetMath;
 use cad_values::{Seg2, Vec2};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
@@ -390,7 +391,7 @@ impl State<'_> {
                 let delta = q - center;
                 let x = delta.dot(u) / (a * a);
                 let y = delta.cross(u) / (a * r);
-                return (x.hypot(y) - 1.0) * a.min(r);
+                return (x.det_hypot(y) - 1.0) * a.min(r);
             }
             Some(CurveKind::Spline { pts, control, periodic, degree, nurbs, .. }) => {
                 let p = self.spline_points(pts, *periodic && !*control);
@@ -732,7 +733,7 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
             }
             let c = center.map(|c| s.p(c)).unwrap_or(Vec2::ZERO);
             let d = s.p(p) - c;
-            let (sin, cos) = angle.sin_cos();
+            let (sin, cos) = angle.det_sin_cos();
             let delta = s.p(q) - c - Vec2::new(d.x * cos - d.y * sin, d.x * sin + d.y * cos) - offset;
             out.extend([delta.x, delta.y]);
         }
@@ -942,7 +943,7 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
             let (a0, a1) = s.line(a);
             let (b0, b1) = s.line(b);
             let (da, db) = (a1 - a0, b1 - b0);
-            let ang = da.cross(db).atan2(da.dot(db));
+            let ang = da.cross(db).det_atan2(da.dot(db));
             let scale = 0.5 * (da.len() + db.len());
             let target = if flip { value + std::f64::consts::PI } else { value };
             out.push(wrap_angle(ang - target) * scale.max(1e-6));
@@ -1008,7 +1009,7 @@ fn measure(s: &State, k: &ConstraintKind) -> Option<f64> {
             let (a0, a1) = s.line(a);
             let (b0, b1) = s.line(b);
             let (da, db) = (a1 - a0, b1 - b0);
-            let ang = da.cross(db).atan2(da.dot(db)) - if flip { std::f64::consts::PI } else { 0.0 };
+            let ang = da.cross(db).det_atan2(da.dot(db)) - if flip { std::f64::consts::PI } else { 0.0 };
             ang.rem_euclid(std::f64::consts::TAU)
         }
         ArcLength { c, .. } => s.arc_length(c),
@@ -2558,7 +2559,7 @@ fn full_rank(gram: [f64; 3], width: usize) -> bool {
     let (min, max) = if width == 1 {
         (a, a)
     } else {
-        let max = 0.5 * (a + c + ((a - c).powi(2) + 4.0 * b * b).sqrt());
+        let max = 0.5 * (a + c + ((a - c).det_powi(2) + 4.0 * b * b).sqrt());
         (if max > 0.0 { (a * c - b * b) / max } else { 0.0 }, max)
     };
     min.is_finite() && max.is_finite() && min >= PIN_RANK && min >= PIN_CONDITION * max
@@ -5388,7 +5389,7 @@ mod typed_dimension_tests {
             sk.add_constraint(ConstraintKind::Midpoint { p, l: arc }, None).unwrap();
             let rep = solve(&mut sk);
             assert!(rep.ok(), "{rep:?}");
-            let want = Vec2::new(r * middle_angle.to_radians().cos(), r * middle_angle.to_radians().sin());
+            let want = Vec2::new(r * middle_angle.to_radians().det_cos(), r * middle_angle.to_radians().det_sin());
             assert!(sk.points[p].pos.dist(want) < 1e-6, "{:?} should be {want:?}", sk.points[p].pos);
             assert!(rep.point_determined[p], "{rep:?}");
             assert_eq!(rep.dof, 0, "{rep:?}");
@@ -5414,7 +5415,7 @@ mod typed_dimension_tests {
             sweep += std::f64::consts::TAU;
         }
         let half = (start - centre).angle() + sweep / 2.0;
-        let want = centre + Vec2::new(20.0 * half.cos(), 20.0 * half.sin());
+        let want = centre + Vec2::new(20.0 * half.det_cos(), 20.0 * half.det_sin());
         assert!(sk.points[p].pos.dist(want) < 1e-5, "{:?} should be {want:?}", sk.points[p].pos);
     }
 
@@ -5498,7 +5499,7 @@ mod touch_gap_tests {
     /// A crossing's zero, with a bigger extremum beside it, is not a touch.
     #[test]
     fn a_crossing_is_not_a_touch() {
-        let gaps: Vec<f64> = (0..=100).map(|i| (f64::from(i) / 100.0 - 0.5) * 4.0 + 0.2 * (f64::from(i) / 8.0).sin()).collect();
+        let gaps: Vec<f64> = (0..=100).map(|i| (f64::from(i) / 100.0 - 0.5) * 4.0 + 0.2 * (f64::from(i) / 8.0).det_sin()).collect();
         assert!(touch_gap(&gaps, false).abs() > 0.5);
     }
 }

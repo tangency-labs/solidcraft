@@ -2,6 +2,7 @@
 //! its middle or the file's origin goes, its size in millimetres or as a factor, and an angle)
 //! with a live preview, and OK adds it (#2605, #3443, #22057).
 
+use solidcraft_math::det::DetMath;
 use crate::dialogs::tool_body::ToolBody;
 use crate::tool_form::{Accessory, Field, Numeric};
 use cad_values::{Seg2, Vec2};
@@ -485,7 +486,7 @@ mod tests {
         let mut path = String::from("M 10 0");
         for k in 1..=n {
             let a = std::f64::consts::PI * k as f64 / n as f64;
-            path.push_str(&format!(" L {:.5} {:.5}", 10.0 * a.cos(), 10.0 * a.sin()));
+            path.push_str(&format!(" L {:.5} {:.5}", 10.0 * a.det_cos(), 10.0 * a.det_sin()));
         }
         svg_text_file(
             name,

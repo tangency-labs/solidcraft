@@ -11,6 +11,8 @@
 //! pivot that loses nearly all of its diagonal to cancellation (a system on the edge of
 //! singular) gets no answer here: the caller then solves it densely, as before.
 
+use solidcraft_math::det::DetMath;
+
 /// The structure of a symmetric matrix's Cholesky factor in a fill-reducing order.
 #[derive(Clone, Debug)]
 pub(crate) struct Pattern {
@@ -350,7 +352,7 @@ mod tests {
                 a.set(i + 1, i, -1.0);
             }
         }
-        let b: Vec<f64> = (0..n).map(|i| (i as f64).sin()).collect();
+        let b: Vec<f64> = (0..n).map(|i| (i as f64).det_sin()).collect();
         let shift = vec![1e-3; n];
         let x = p.solve(&|i, j| a.get(i, j), &shift, &b, &|| false).unwrap();
         let mut m = a.clone();

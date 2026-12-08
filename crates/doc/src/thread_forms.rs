@@ -23,6 +23,7 @@
 //! extents at a radius, its section for the sweep and its place along a taper are the service's
 //! (`solidcraft_kernel::threads::groove_width`, `groove_section`, `groove_at_major`, ...).
 
+use solidcraft_math::det::DetMath;
 use serde::{Deserialize, Serialize};
 use solidcraft_kernel::threads as kernel_threads;
 use solidcraft_kernel::threads::{CatalogueThread, TapDrillFrom, ThreadClass, ThreadDimensions, ThreadRefusal};
@@ -1547,7 +1548,7 @@ mod tests {
         assert!(close(square.crest_r, 10.0) && close(square.root_r, 8.0) && close(square.crest_flat, 2.0), "{square:?}");
         assert!(close(square.flank_lo, 0.0) && close(square.flank_hi, 0.0) && close(kernel_threads::groove_width(&square, 9.0), 2.0), "{square:?}");
         // H = P / (2 tan 30°), so D1 = d - 5 P / (8 tan 30°).
-        let d1 = 10.0 - 5.0 * 1.5 / (8.0 * 30f64.to_radians().tan());
+        let d1 = 10.0 - 5.0 * 1.5 / (8.0 * 30f64.to_radians().det_tan());
         let t = read_thread("Custom 10x1.5x60").unwrap();
         assert!(close(t.modelled_crest_diameter(false, None).unwrap(), 10.0) && close(t.modelled_crest_diameter(true, None).unwrap(), d1));
         let tapped = tapped_thread("Custom 10x1.5x60").unwrap();

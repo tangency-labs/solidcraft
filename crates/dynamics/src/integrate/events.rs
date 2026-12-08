@@ -10,6 +10,7 @@
 //! an element can still pass unseen when none is near at its start; keep the step short against
 //! the quickest approach.
 
+use solidcraft_math::det::DetMath;
 use super::{Pending, Run, at_time};
 use crate::endstop::{Impact, ImpactOn, MAX_IMPACTS, StopLaw};
 use crate::model::Integrator;
@@ -61,7 +62,7 @@ impl Run<'_> {
             };
             let (mut state, err) = self.raw_step(*t, y, h)?;
             // The usual controller: 0.9·err^(−1/5), within [0.2, 5].
-            let factor = if err > 0.0 { (0.9 * err.powf(-0.2)).clamp(0.2, 5.0) } else { 5.0 };
+            let factor = if err > 0.0 { (0.9 * err.det_powf(-0.2)).clamp(0.2, 5.0) } else { 5.0 };
             // A step the error control rejects is shrunk, unless it carries a value past an element:
             // the force that starts there is what makes its error large, and no shorter step is
             // needed once the step is cut back to the instant the element is reached (below).

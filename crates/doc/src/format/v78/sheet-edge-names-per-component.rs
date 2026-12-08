@@ -16,6 +16,7 @@
 //! release opens a design saved with this change with its notice that a newer SolidCraft saved it,
 //! reads all features as usual, and preserves any unknown fields (`crates/doc/src/newer_file.rs`).
 
+use solidcraft_math::det::DetMath;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
@@ -330,7 +331,7 @@ fn dist_to_segment_2d(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
     let len_sq = dx * dx + dy * dy;
     let t = if len_sq > 1e-18 { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len_sq).clamp(0.0, 1.0) } else { 0.0 };
-    (p[0] - (a[0] + t * dx)).hypot(p[1] - (a[1] + t * dy))
+    (p[0] - (a[0] + t * dx)).det_hypot(p[1] - (a[1] + t * dy))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -711,7 +712,7 @@ impl<'a> FeatureIndex<'a> {
 /// How far `p` lies off the line through `s` and `e`.
 fn off(p: [f64; 2], s: [f64; 2], e: [f64; 2]) -> f64 {
     let (tx, ty) = (e[0] - s[0], e[1] - s[1]);
-    ((p[0] - s[0]) * ty - (p[1] - s[1]) * tx).abs() / tx.hypot(ty)
+    ((p[0] - s[0]) * ty - (p[1] - s[1]) * tx).abs() / tx.det_hypot(ty)
 }
 
 fn along(p: [f64; 2], q: [f64; 2], s: [f64; 2], e: [f64; 2]) -> bool {
@@ -798,7 +799,7 @@ impl SketchLines {
             if finite {
                 max_coord = max_coord.max(a[0].abs() + a[1].abs()).max(b[0].abs() + b[1].abs());
             }
-            let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+            let len = (b[0] - a[0]).det_hypot(b[1] - a[1]);
             if finite && len >= LONG_LINE {
                 let (t, d) = line_key(*a, *b, len);
                 if t.is_finite() && d.is_finite() {
@@ -821,7 +822,7 @@ impl SketchLines {
             return Alone::No;
         };
         let (a, b) = (*a, *b);
-        let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+        let len = (b[0] - a[0]).det_hypot(b[1] - a[1]);
         if !(len > 1e-9) {
             self.alone_cache.insert(idx, false);
             return Alone::No;

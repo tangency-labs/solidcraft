@@ -14,6 +14,7 @@
 //! indistinguishable definitions are refused. Centre view-plane coordinates
 //! near the geometry: the input caps are not a numerical-accuracy certificate.
 
+use solidcraft_math::det::DetMath;
 use serde::{Deserialize, Serialize};
 
 use crate::EPS;
@@ -84,7 +85,7 @@ impl BreakMap {
             return Err(Invalid("shortening axis must have finite magnitude greater than 1e-9"));
         }
         let axis = shortening_axis * (1.0 / length);
-        let (sin, cos) = line_angle.sin_cos();
+        let (sin, cos) = line_angle.det_sin_cos();
         let normal = Vec2::new(-sin, cos);
         let projection = normal.dot(axis);
         if projection.abs() < 1e-6 {

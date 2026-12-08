@@ -28,6 +28,7 @@
 //! When none of that applies, SMLib's full check (the one operations run on their results)
 //! decides the answer: "nothing to repair" only when it passes, else the tests it fails.
 
+use solidcraft_math::det::DetMath;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b, Brep};
 use solidcraft_geom::prelude::*;
@@ -1488,7 +1489,7 @@ mod tests {
                 let iy = k / cols;
                 let x = ix as f64 * 10.0 + (iy % 5) as f64 * 0.3;
                 let y = iy as f64 * 10.0 + (ix % 7) as f64 * 0.3;
-                let z = 2.0 * (ix as f64 * 0.1).sin() + 1.5 * (iy as f64 * 0.1).cos();
+                let z = 2.0 * (ix as f64 * 0.1).det_sin() + 1.5 * (iy as f64 * 0.1).det_cos();
                 if k.is_multiple_of(16) && k + 1 < n {
                     // Genuine gap pair within 0.1 mm across two distinct faces.
                     edges.push(line_edge([x, y, z], [x + 6.0, y, z], Some(k as u32)));
@@ -1626,7 +1627,7 @@ mod tests {
                     face.domain = [[u0, u1], [v0, v1]];
                     let uv0 = project(a);
                     let uv1 = project(b);
-                    let len = ((uv1[0] - uv0[0]).powi(2) + (uv1[1] - uv0[1]).powi(2)).sqrt();
+                    let len = ((uv1[0] - uv0[0]).det_powi(2) + (uv1[1] - uv0[1]).det_powi(2)).sqrt();
                     let nu = [-(uv1[1] - uv0[1]) / len, (uv1[0] - uv0[0]) / len];
                     let lerp = |s: f64| [uv0[0] + s * (uv1[0] - uv0[0]), uv0[1] + s * (uv1[1] - uv0[1])];
                     let spike = |s: f64, d: f64| {

@@ -2,6 +2,7 @@
 //! are analytic: a gear train turns by the ratio of its radii, a rack travels r·θ, a screw
 //! advances its pitch per turn.
 
+use solidcraft_math::det::DetMath;
 use super::*;
 use solidcraft_derive::json;
 use solidcraft_doc::joints::{Coupling, Size};
@@ -63,7 +64,7 @@ fn rim(s: &Session, name: &str, x: f64, r: f64) -> Vec3 {
 
 fn turned(x: f64, r: f64, deg: f64) -> Vec3 {
     let a = deg.to_radians();
-    Vec3::new(x + r * a.cos(), r * a.sin(), 2.5)
+    Vec3::new(x + r * a.det_cos(), r * a.det_sin(), 2.5)
 }
 
 #[test]

@@ -1,4 +1,5 @@
 //! Raw, clamped native tensor charts and closed raw pcurve trims.
+use solidcraft_math::det::DetMath;
 use super::tensor::{self as ray, Control, Interval as I, MAX_DEGREE, ProofError, RayProof};
 use crate::ray_spline::{Axis, Grid, MAX_CONTROLS, MAX_SPANS, Span, SplineError, reserved, trim_parity};
 use solidcore_record::brep::blend::BlendDefinition;
@@ -331,7 +332,7 @@ pub(super) fn world_bounds(face: &Face, work: &mut usize) -> Result<[I; 3]> {
         Surface::RationalSpline { u_knots, v_knots, homogeneous } => tensor_bounds([u_knots, v_knots], homogeneous, |p| p, domain, work),
         Surface::Cylinder { frame, radius } => revolved_bounds(frame, domain[1], I::point(*radius)),
         Surface::Cone { frame, radius_at_origin, half_angle } => {
-            let tangent = half_angle.tan();
+            let tangent = half_angle.det_tan();
             let slope = I { lo: tangent.next_down(), hi: tangent.next_up() };
             let height = I { lo: domain[1][0], hi: domain[1][1] };
             revolved_bounds(frame, domain[1], I::point(*radius_at_origin).add(height.mul(slope)))

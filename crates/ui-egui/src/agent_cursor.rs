@@ -19,6 +19,7 @@
 //! settings on the navigation bar, or `ui.agent_cursor {show, speed, follow_camera}`); a call
 //! with `"animate": false` skips it.
 
+use solidcraft_math::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -714,7 +715,7 @@ mod tests {
         (0..n)
             .map(|i| {
                 let t = i as f64 / n as f64 * std::f64::consts::TAU;
-                [20.0 + 12.0 * t.cos(), 15.0 + 12.0 * t.sin()]
+                [20.0 + 12.0 * t.det_cos(), 15.0 + 12.0 * t.det_sin()]
             })
             .collect()
     }

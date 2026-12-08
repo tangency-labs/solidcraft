@@ -1,3 +1,4 @@
+use solidcraft_math::det::DetMath;
 use super::*;
 use crate::cmd::{Part, command_specs, find_command};
 use crate::tests::Folder;
@@ -2236,7 +2237,7 @@ fn sheet_hatch_dots_are_eighty_real_disks_and_never_zero_length_strokes() {
         let Item::Fill { region } = item else { panic!("dot became a stroke: {item:?}") };
         assert!(region.holes.is_empty());
         let area = region.outer.signed_area().abs();
-        assert!((area - std::f64::consts::PI * 0.125_f64.powi(2)).abs() < 1e-10, "dot area {area}");
+        assert!((area - std::f64::consts::PI * 0.125_f64.det_powi(2)).abs() < 1e-10, "dot area {area}");
     }
     let prepared = built.scene.prepare().unwrap();
     let (svg, _) = solidcraft_io::paper::paper_svg(&prepared, &solidcraft_geom::paper::NoPictures, 300.0).unwrap();

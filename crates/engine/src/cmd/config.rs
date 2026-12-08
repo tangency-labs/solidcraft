@@ -1,6 +1,7 @@
 //! Configurations: the design's configuration table (rows of parameter values and feature
 //! suppressions) and switching between its rows.
 
+use solidcraft_math::det::DetMath;
 use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
@@ -2347,7 +2348,7 @@ mod tests {
 
     fn arm_angle_deg(s: &Session, arm_occ: u64) -> f64 {
         let m = solidcraft_doc::joints::occurrence_world(&s.doc, arm_occ);
-        m[0][1].atan2(m[0][0]).to_degrees().rem_euclid(360.0)
+        m[0][1].det_atan2(m[0][0]).to_degrees().rem_euclid(360.0)
     }
 
     #[test]

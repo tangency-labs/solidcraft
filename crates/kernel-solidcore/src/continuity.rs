@@ -19,6 +19,7 @@
 //! [`crate::smooth_edges`] decides whether a join needs a *display* line; this module measures
 //! the join, and backs the engine's `inspect.continuity`.
 
+use solidcraft_math::det::DetMath;
 use serde::Serialize;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b};
@@ -439,7 +440,7 @@ fn station(at: Vec3, tangent: Vec3, on_a: &mut FaceSurface, on_b: &mut FaceSurfa
     };
     let [ka, ca, ra] = ja.values();
     let [kb, cb, rb] = jb.values();
-    Some([qa.dist(qb), na.dot(nb).clamp(-1.0, 1.0).acos().to_degrees(), jump(0, ka, kb), jump(1, ca, cb), jump(2, ra, rb)])
+    Some([qa.dist(qb), na.dot(nb).clamp(-1.0, 1.0).det_acos().to_degrees(), jump(0, ka, kb), jump(1, ca, cb), jump(2, ra, rb)])
 }
 
 /// The direction in which a face's curvature is read at a seam: across the edge, square to it,

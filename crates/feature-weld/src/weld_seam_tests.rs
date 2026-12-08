@@ -7,6 +7,7 @@
 //! (T343): a seam along a tube's axis against its closed form, near the tube's end, and round
 //! most of it.
 
+use solidcraft_math::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use solidcraft_kernel::api::record::Vec3;
@@ -148,7 +149,7 @@ fn spots_apart_are_a_disc_each() {
 fn overlapping_spots_are_their_union() {
     let got = seam_weld(&seam(vec![to(2.0, 0.0)], SeamLook::Spots { pitch: 2.0 })).unwrap();
     let d: f64 = 2.0;
-    let lens = |r: f64| 2.0 * r * r * (d / (2.0 * r)).acos() - d / 2.0 * (4.0 * r * r - d * d).sqrt();
+    let lens = |r: f64| 2.0 * r * r * (d / (2.0 * r)).det_acos() - d / 2.0 * (4.0 * r * r - d * d).sqrt();
     zones_are(&got, |r| 2.0 * PI * r * r - lens(r), "overlapping");
 }
 
@@ -162,7 +163,7 @@ fn nugget_volume(length: f64, depths: [f64; 2]) -> f64 {
         .iter()
         .map(|&h| {
             let r = (a * a + h * h) / (2.0 * h);
-            let segment = r * r * ((r - h) / r).acos() - (r - h) * a;
+            let segment = r * r * ((r - h) / r).det_acos() - (r - h) * a;
             length * segment + PI * h * h * (3.0 * r - h) / 3.0
         })
         .sum()
@@ -413,7 +414,7 @@ fn shell(ri: f64, ro: f64, angle: f64) -> Body {
 
 /// The point at radius `r`, azimuth `phi`, height `z`.
 fn at(r: f64, phi: f64, z: f64) -> [f64; 3] {
-    [r * phi.cos(), r * phi.sin(), z]
+    [r * phi.det_cos(), r * phi.det_sin(), z]
 }
 
 /// The two shells lapped (lower 50 to 51.5, upper 51.5 to 52.5, a radian round), and the site of a
@@ -452,7 +453,7 @@ fn simpson(f: impl Fn(f64) -> f64) -> f64 {
 /// cylinders lie `√(b² - y²) - √(a² - y²)` apart along the line of sight.
 fn shell_strip(a: f64, b: f64, r: f64, length: f64) -> f64 {
     let g = |y: f64| (b * b - y * y).sqrt() - (a * a - y * y).sqrt();
-    simpson(|t| g(r * t.sin()) * (length * r * t.cos() + 2.0 * r * r * t.cos() * t.cos()))
+    simpson(|t| g(r * t.det_sin()) * (length * r * t.det_cos() + 2.0 * r * r * t.det_cos() * t.det_cos()))
 }
 
 /// T343: a seam 20 mm along the axis of two lapped cylinder shells: the line is the picked face's

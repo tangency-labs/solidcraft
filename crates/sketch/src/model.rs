@@ -1,3 +1,5 @@
+use solidcraft_math::det::DetMath;
+
 /// The sketch's 2D point type, for the crate's other modules to take from here.
 pub(crate) use cad_values::Vec2;
 use cad_values::{Plane, Seg2, Vec3};
@@ -334,7 +336,7 @@ fn arc_extension(p: Vec2, center: Vec2, radius: f64, start: f64, sweep: f64) -> 
     let pieces = (span.abs() / 5f64.to_radians()).ceil().clamp(1.0, 72.0) as usize;
     let at = |k: usize| {
         let a = from + span * k as f64 / pieces as f64;
-        center + Vec2::new(a.cos(), a.sin()) * radius
+        center + Vec2::new(a.det_cos(), a.det_sin()) * radius
     };
     (0..pieces).map(|k| (if k == 0 { p } else { at(k) }, at(k + 1))).collect()
 }

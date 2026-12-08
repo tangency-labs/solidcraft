@@ -1,4 +1,5 @@
 //! Dense ports of the common feature forms. Commands and parameter construction stay in dialogs.
+use solidcraft_math::det::DetMath;
 use super::tool_body::{PickLayout, ToolBody, picks_range, render};
 use super::*;
 use crate::tool_form::Field;
@@ -3079,7 +3080,7 @@ mod tests {
         assert!(!ids.is_empty(), "{ids:?}");
         for (body, i) in &ids {
             let mid = polyline_mid(&world.body(body).unwrap().mesh().edges[*i]);
-            assert!(((mid.x - 5.0).hypot(mid.y - 5.0) - 1.0).abs() < 1e-3, "an edge off the hole's rim: {mid:?}");
+            assert!(((mid.x - 5.0).det_hypot(mid.y - 5.0) - 1.0).abs() < 1e-3, "an edge off the hole's rim: {mid:?}");
         }
         // Fillet refuses a round's smooth joins, so this builds only if the rebuild leaves them out too.
         h.app.run("solid.fillet", p).unwrap();
@@ -3090,7 +3091,7 @@ mod tests {
     fn a_face_pick_keeps_a_one_degree_crease() {
         let mut h = Harness::new();
         h.call("ui.resize", json!({"width":1400,"height":1000}));
-        let rise = 10.0 * 1f64.to_radians().tan();
+        let rise = 10.0 * 1f64.to_radians().det_tan();
         h.app.run("sketch.create", json!({"plane":"XY","name":"Crease"})).unwrap();
         let outline = [[0.0, 0.0], [20.0, 0.0], [20.0, 5.0 + rise], [10.0, 5.0], [0.0, 5.0]];
         for (i, a) in outline.iter().enumerate() {

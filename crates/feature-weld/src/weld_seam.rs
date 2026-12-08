@@ -59,6 +59,7 @@
 //! spots at a pitch, are not built yet; a seam whose faces turn past a quarter turn from the
 //! start's line (round most of a tube, say) is refused: split it where the sheet curves away.
 
+use solidcraft_math::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
@@ -345,7 +346,7 @@ impl Lens {
         let r = (self.a * self.a + h * h) / (2.0 * h);
         let toward = scale(self.n, sense);
         let center = add(p, scale(toward, h - r));
-        let half = self.a.atan2(r - h);
+        let half = self.a.det_atan2(r - h);
         // about n x e, from the rim at -e over the depth to the rim at e, so the depth side is
         // reached from the reference turning towards e
         let axis = affine::apply_point(&self.quarter, e);

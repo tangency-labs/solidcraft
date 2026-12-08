@@ -2,6 +2,7 @@
 
 #![allow(dead_code)]
 
+use solidcraft_math::det::DetMath;
 use crate::Refused;
 use crate::outline::rotated;
 use crate::teeth_error::{TeethFailure, Why};
@@ -9,7 +10,7 @@ use crate::{Gaps, Outline, Pair, Piece, Point};
 
 /// The distance between two points.
 pub fn dist(a: Point, b: Point) -> f64 {
-    (a[0] - b[0]).hypot(a[1] - b[1])
+    (a[0] - b[0]).det_hypot(a[1] - b[1])
 }
 
 /// An outline's own promise, checked from outside: the pieces of the tooth join, the tooth closes
@@ -52,7 +53,7 @@ pub fn assert_gap(name: &str, pair: &Pair, steps: u32, reach: f64, expected: f64
 
 /// The angle between two directions, 0 to pi.
 pub fn angle_between(a: Point, b: Point) -> f64 {
-    (a[0] * b[1] - a[1] * b[0]).atan2(a[0] * b[0] + a[1] * b[1]).abs()
+    (a[0] * b[1] - a[1] * b[0]).det_atan2(a[0] * b[0] + a[1] * b[1]).abs()
 }
 
 /// A small generator of the same numbers every run, for sweeps.

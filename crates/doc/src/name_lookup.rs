@@ -22,6 +22,7 @@
 //! again that 0.30.1 saved as a numbered piece (`F2:side#2`) or under a later index
 //! (`F4:bore:side:1`): see [`locate_thread_face_on_body`] (#16602).
 
+use solidcraft_math::det::DetMath;
 use std::borrow::{Borrow, Cow};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -3229,7 +3230,7 @@ mod tests {
 
             let edge = "F1:+x|F2:face:4";
             // Intersect x = 375 and z = 260 with the sphere, on the near side of the box.
-            let edge_pick = Vec3::new(375., 1400. - (1428_f64.powi(2) - 165_f64.powi(2)).sqrt(), 260.);
+            let edge_pick = Vec3::new(375., 1400. - (1428_f64.det_powi(2) - 165_f64.det_powi(2)).sqrt(), 260.);
             let hit = locate_edge(body, edge, edge_pick).unwrap();
             assert_eq!(edge_name_index(body).names[hit.edge], "F1:+x|F2:side");
             assert!(hit.on_point && !hit.verified);
@@ -3240,7 +3241,7 @@ mod tests {
             assert!(locate_projected_edge(body, "F1:-x|F2:face:4~1", shared).is_err());
 
             let vertex = "F1:+x|F1:+z|F2:face:4";
-            let corner = Vec3::new(375., 1400. - (1428_f64.powi(2) - 165_f64.powi(2) - 140_f64.powi(2)).sqrt(), 400.);
+            let corner = Vec3::new(375., 1400. - (1428_f64.det_powi(2) - 165_f64.det_powi(2) - 140_f64.det_powi(2)).sqrt(), 400.);
             let hit = locate_projected_vertex(body, vertex, corner).unwrap();
             assert_eq!(vertex_name_index(body).names[hit.vertex], "F1:+x|F1:+z|F2:side");
             assert!(hit.on_point && !hit.verified);

@@ -6,6 +6,7 @@
 //! close up make a solid. An offset SMLib cannot make (one that would fold a face over) is its
 //! error, never a fitted surface.
 
+use solidcraft_math::det::DetMath;
 use crate::body::Body;
 use crate::{KernelError, Result};
 
@@ -153,7 +154,7 @@ mod tests {
         let fit: Vec<Vec3> = (0..=8)
             .map(|i| {
                 let t = std::f64::consts::TAU * (i % 8) as f64 / 8.0;
-                Vec3::new(25.0 * t.cos(), 25.0 * t.sin(), if i % 2 == 0 { 10.0 } else { 6.0 })
+                Vec3::new(25.0 * t.det_cos(), 25.0 * t.det_sin(), if i % 2 == 0 { 10.0 } else { 6.0 })
             })
             .collect();
         let path = PointPath { pieces: vec![PathPiece::Spline { fit, reversed: false }] };

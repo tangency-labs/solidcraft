@@ -12,6 +12,7 @@
 //! group by connected group with Levenberg–Marquardt, each constraint's exact Jacobian coming
 //! from the same formula as its residuals ([`dual`]).
 
+use solidcraft_math::det::DetMath;
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
@@ -492,7 +493,7 @@ impl WireConstraintKind {
             }
             WireConstraintKind::Angle { a_reversed, b_reversed, .. } => {
                 let (u, v) = (directed(p(0), p(1), *a_reversed), directed(p(2), p(3), *b_reversed));
-                u.cross(v).len().atan2(u.dot(v))
+                u.cross(v).len().det_atan2(u.dot(v))
             }
             WireConstraintKind::Radius { .. } => {
                 let (a, b, c) = (p(0), p(1), p(2));
@@ -552,7 +553,7 @@ impl WireConstraintKind {
                 } else {
                     // The angle itself: smooth everywhere but where the lines are parallel, which
                     // this value is not (a solve that starts there is nudged off it).
-                    out.push((u.cross(v).len().atan2(u.dot(v)) - T::num(*value)) * w);
+                    out.push((u.cross(v).len().det_atan2(u.dot(v)) - T::num(*value)) * w);
                 }
             }
             WireConstraintKind::Radius { value, .. } => {

@@ -2,6 +2,7 @@
 //! surfaces rather than a tessellation; the exact box; how far an edge lies from a face's surface;
 //! where a point lies against a body.
 
+use solidcraft_math::det::DetMath;
 use crate::{Brep, Result, core};
 
 /// The accuracy [`Brep::mass_properties`] and [`Brep::area`] use unless told otherwise: the
@@ -168,7 +169,7 @@ pub(crate) mod closed {
         }
         let zc = mz / v;
         let ixx = izz / 2.0 + zz - v * zc * zc;
-        let s = ((rb - rt).powi(2) + h * h).sqrt();
+        let s = ((rb - rt).det_powi(2) + h * h).sqrt();
         let m = rb.max(rt);
         Closed {
             area: PI * (rb * rb + rt * rt + (rb + rt) * s),

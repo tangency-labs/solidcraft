@@ -10,6 +10,9 @@
 //! Input is hostile: a file browser hands over whatever file has the extension. Every read is
 //! bounded, and any problem (not a container, a missing or oversized part, a malformed picture or
 //! mesh) is `None`: the file browser then shows its generic icon or the picture alone.
+// Display only: drawing, colour and interaction maths that never reaches a design, so the
+// platform's libm is fine here (the workspace bans it elsewhere, #13866).
+#![allow(clippy::disallowed_methods)]
 
 use std::fs::File;
 use std::io::{Read, Seek};

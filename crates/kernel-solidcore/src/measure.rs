@@ -1,3 +1,4 @@
+use solidcraft_math::det::DetMath;
 use serde::Serialize;
 use solidcore_record::Vec3;
 use solidcraft_geom::Aabb3;
@@ -401,7 +402,7 @@ mod tests {
         assert!(!af.is_empty() && !bf.is_empty());
         let c = crate::faces_closest(&a, &af, &b, &bf).unwrap().unwrap();
         assert!(c.exact && (c.distance - 15.0).abs() < 1e-9, "{c:?}");
-        assert!((c.from.x.hypot(c.from.y) - 20.0).abs() < 1e-9 && (c.to.x.hypot(c.to.y) - 35.0).abs() < 1e-9, "{c:?}");
+        assert!((c.from.x.det_hypot(c.from.y) - 20.0).abs() < 1e-9 && (c.to.x.det_hypot(c.to.y) - 35.0).abs() < 1e-9, "{c:?}");
     }
 
     /// The mass properties alone are [`measure`]'s, to the bit; and on a curved intersection
@@ -418,7 +419,7 @@ mod tests {
             assert_eq!(full.centroid, mass.centroid);
             assert_eq!((full.bbox.min, full.bbox.max), (mass.bbox.min, mass.bbox.max));
         }
-        let want = 2.0 * std::f64::consts::PI.powi(2) * 10.0 * 4.0;
+        let want = 2.0 * std::f64::consts::PI.det_powi(2) * 10.0 * 4.0;
         let got = measure_mass(&ring).unwrap().volume;
         assert!((got - want).abs() < 1e-3 * want, "{got} against {want}");
         assert!(measure(&ring).unwrap().merged.faces > 0);

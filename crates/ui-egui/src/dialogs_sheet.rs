@@ -3,6 +3,7 @@
 //! Sheet Metal Rules (the rule manager) and Create Flat Pattern (a flat view of the part with
 //! its bend lines, the bend table and DXF export).
 
+use solidcraft_math::det::DetMath;
 use crate::dialogs::put;
 use crate::dialogs::tool_body::{ToolBody, render};
 use crate::tool_form::{Accessory, Content, Control, Field, Report};
@@ -3114,7 +3115,7 @@ pub fn arrow(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
     let turn =
         crate::length_input::eval(&app.session.doc, angle, ValueKind::Angle).ok().filter(|a| a.is_finite()).unwrap_or(std::f64::consts::FRAC_PI_2);
     let side = if flip { -n } else { n };
-    Some(side * turn.sin() + end * turn.cos())
+    Some(side * turn.det_sin() + end * turn.det_cos())
 }
 
 /// The sheet at the dialog's first picked edge: the unit normal of the larger neighbouring face

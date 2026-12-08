@@ -6,6 +6,7 @@
 //! is sharp when the cosine of its angle is below the caller's bound; where two points coincide
 //! the turn has no angle and counts as sharp.
 
+use solidcraft_math::det::DetMath;
 use std::borrow::Cow;
 
 use cad_values::Vec2;
@@ -113,7 +114,7 @@ mod tests {
         (0..n)
             .map(|i| {
                 let a = std::f64::consts::TAU * i as f64 / n as f64;
-                [50.0 + 5.0 * a.cos(), 50.0 + 5.0 * a.sin()]
+                [50.0 + 5.0 * a.det_cos(), 50.0 + 5.0 * a.det_sin()]
             })
             .collect()
     }
@@ -121,7 +122,7 @@ mod tests {
     #[test]
     fn an_open_line_is_cut_at_its_sharp_turns_only() {
         // A right angle at (10, 0), then a 10 degree bend at (10, 10).
-        let bend = [10.0 + 10.0 * (10f64.to_radians()).sin(), 10.0 + 10.0 * (10f64.to_radians()).cos()];
+        let bend = [10.0 + 10.0 * (10f64.to_radians()).det_sin(), 10.0 + 10.0 * (10f64.to_radians()).det_cos()];
         let line = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], bend];
         assert_eq!(
             runs(&line, false, 1e-3, COS_30),
@@ -161,10 +162,10 @@ mod tests {
         let mut drop_: Vec<[f64; 2]> = (0..=40)
             .map(|i| {
                 let a = (30.0 + 7.5 * f64::from(i)).to_radians();
-                [5.0 * a.cos(), 5.0 * a.sin()]
+                [5.0 * a.det_cos(), 5.0 * a.det_sin()]
             })
             .collect();
-        let tip = [5.0 / (30f64.to_radians()).cos(), 0.0];
+        let tip = [5.0 / (30f64.to_radians()).det_cos(), 0.0];
         drop_.push(tip);
         let round = runs(&drop_, true, 1e-3, COS_30);
         assert_eq!(round.len(), 1);

@@ -1,4 +1,5 @@
 //! Review the real Move overlay and its readouts over the app's headless model render.
+use solidcraft_math::det::DetMath;
 use crate::raster;
 use cad_values::Vec3;
 use egui::{ColorImage, Event, PointerButton, Pos2, Rect, TextureId, vec2};
@@ -136,7 +137,7 @@ fn joint_move_has_readable_rotation_and_translation_in_both_themes() {
                 let (o, d) = proj.ray(from);
                 let q = o + d * ((origin - o).dot(axis) / d.dot(axis)) - origin;
                 let angle = 27.0_f64.to_radians();
-                proj.to_screen(origin + q * angle.cos() + axis.cross(q) * angle.sin()).unwrap()
+                proj.to_screen(origin + q * angle.det_cos() + axis.cross(q) * angle.det_sin()).unwrap()
             } else {
                 from + (proj.to_screen(Vec3::Y * 18.75).unwrap() - proj.to_screen(Vec3::ZERO).unwrap())
             };

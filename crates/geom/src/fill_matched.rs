@@ -46,6 +46,7 @@
 //! stands along the plane's normal, is refused, never filled with wrong geometry. Input is
 //! hostile: sizes are capped and every evaluation checked; nothing here panics.
 
+use solidcraft_math::det::DetMath;
 use crate::bspline::{SplineError, SplineResult, invalid};
 use crate::fill::{Grid, LoopFill, LoopFrame, MAX_LOOP_POINTS, SMOOTHNESS, check_projectable, loop_frame};
 use crate::fill_general::Station;
@@ -398,7 +399,7 @@ fn achieved(grid: &Grid, heights: &[f64], rows: &[Row], f: &LoopFrame) -> Spline
         let up = (1.0 + hu * hu + hv * hv).sqrt();
         let normal = (f.n - f.x * hu - f.y * hv) * (1.0 / up);
         if let Some((_, nn)) = row.gradient {
-            let a = normal.dot(nn).clamp(-1.0, 1.0).acos();
+            let a = normal.dot(nn).clamp(-1.0, 1.0).det_acos();
             ang_all = ang_all.max(a);
             if row.to_clash >= reach {
                 ang = ang.max(a);

@@ -14,6 +14,7 @@
 //! whose chords cannot be cut to [`CHORD`] is refused ([`Edge::of`] is `None`). Lines and arcs
 //! are measured in closed form, from the nearer end of a segment so that large coordinates keep
 //! their clearance.
+use solidcraft_math::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 use cad_values::Seg2;
@@ -56,7 +57,7 @@ pub(crate) enum Edge {
 /// The segment `seg` moved as the planner moves the field into the lattice frame: turned by
 /// `turn` about the origin, then shifted.
 pub(crate) fn moved_seg(seg: &Seg2, turn: f64, shift: Vec2) -> Seg2 {
-    let (s, c) = turn.sin_cos();
+    let (s, c) = turn.det_sin_cos();
     let f = |p: Vec2| Vec2::new(c * p.x - s * p.y, s * p.x + c * p.y) + shift;
     match *seg {
         Seg2::Line { a, b } => Seg2::Line { a: f(a), b: f(b) },
@@ -74,7 +75,7 @@ pub(crate) fn moved_seg(seg: &Seg2, turn: f64, shift: Vec2) -> Seg2 {
 }
 
 fn unit(a: f64) -> Vec2 {
-    Vec2::new(a.cos(), a.sin())
+    Vec2::new(a.det_cos(), a.det_sin())
 }
 
 fn perp(v: Vec2) -> Vec2 {
@@ -197,7 +198,7 @@ impl Edge {
             Edge::Line(a, b) => !(to_segment(p, a, b) > limit),
             Edge::Arc { center, radius, start, sweep } => {
                 let v = p - center;
-                let d = if sweeps(start, sweep, v.y.atan2(v.x)) {
+                let d = if sweeps(start, sweep, v.y.det_atan2(v.x)) {
                     (v.length() - radius).abs()
                 } else {
                     p.distance(self.start()).min(p.distance(self.end()))
@@ -253,14 +254,14 @@ impl Edge {
             for place in [foot_at - half, foot_at + half] {
                 if place >= -tol_t && place <= len + tol_t {
                     let q = foot + u * (place - foot_at);
-                    if sweeps(start, sweep, q.y.atan2(q.x)) {
+                    if sweeps(start, sweep, q.y.det_atan2(q.x)) {
                         return 0.0;
                     }
                 }
             }
         }
         // Nearest where the segment comes nearest the circle's centre.
-        if h > 1e-300 && foot_at > 0.0 && foot_at < len && sweeps(start, sweep, foot.y.atan2(foot.x)) {
+        if h > 1e-300 && foot_at > 0.0 && foot_at < len && sweeps(start, sweep, foot.y.det_atan2(foot.x)) {
             m = m.min((h - radius).abs());
         }
         m
@@ -273,7 +274,7 @@ impl Edge {
             return f64::NAN;
         };
         let v = p - center;
-        if sweeps(start, sweep, v.y.atan2(v.x)) { (v.length() - radius).abs() } else { p.distance(self.start()).min(p.distance(self.end())) }
+        if sweeps(start, sweep, v.y.det_atan2(v.x)) { (v.length() - radius).abs() } else { p.distance(self.start()).min(p.distance(self.end())) }
     }
 }
 

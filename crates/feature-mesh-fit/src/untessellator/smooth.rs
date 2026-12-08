@@ -9,6 +9,7 @@
 //! length, the perimeter (each edge between two groups once: half the sum of the groups' perimeters), is the other
 //! measure: shorter is better.
 
+use solidcraft_math::det::DetMath;
 use super::geom::*;
 use super::mesh::{Mesh, exact_key};
 use std::collections::HashMap;
@@ -55,7 +56,7 @@ pub fn turning_at(v: V3, a: V3, b: V3) -> f64 {
     if !(nx > 0.0 && ny > 0.0) {
         return 0.0;
     }
-    std::f64::consts::PI - (dot(x, y) / (nx * ny)).clamp(-1.0, 1.0).acos()
+    std::f64::consts::PI - (dot(x, y) / (nx * ny)).clamp(-1.0, 1.0).det_acos()
 }
 
 /// The groups' outlines: their total turning (in turns) and length.

@@ -1,4 +1,5 @@
 #![allow(clippy::unwrap_used)]
+use solidcraft_math::det::DetMath;
 use crate::Session;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -211,7 +212,7 @@ fn reassigned_join_fillet_copy_preserves_external_and_owned_faces() {
         run(&mut s, "solid.fillet", json!({"edges":[[25,15,5]],"radius":1}));
         let check = |session: &mut Session, component: u64, radius: f64| {
             // Revolve the square-minus-quarter-disk fillet section around the R5 boss.
-            let added = std::f64::consts::TAU * ((5.0 + radius) * radius * radius * (1.0 - std::f64::consts::FRAC_PI_4) - radius.powi(3) / 6.0);
+            let added = std::f64::consts::TAU * ((5.0 + radius) * radius * radius * (1.0 - std::f64::consts::FRAC_PI_4) - radius.det_powi(3) / 6.0);
             near(volume(session, component), 6000.0 + std::f64::consts::PI * 125.0 + added);
         };
         check(&mut s, part, 1.0);

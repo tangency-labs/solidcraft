@@ -6,6 +6,7 @@
 //! its surface (or the part's tolerance, Mesh::on_rel); up to DOUBT_DEV (1e-3), or twice the tolerance when that is
 //! more, doubtful; past that likely wrong. A group with no surface (freeform) has none.
 
+use solidcraft_math::det::DetMath;
 use super::geom::{V3, cmp_f64};
 use super::mesh::{Mesh, exact_key};
 use super::paint::Painted;
@@ -119,7 +120,7 @@ pub fn measure(mesh: &Mesh, painted: &Painted) -> Deviation {
                     dist = f64::INFINITY; // a NaN distance counts as far
                 }
                 let rel = dist / diag;
-                levels[t * 3 + k] = rel.log10().clamp(LEVEL_RANGE.0, LEVEL_RANGE.1) as f32;
+                levels[t * 3 + k] = rel.det_log10().clamp(LEVEL_RANGE.0, LEVEL_RANGE.1) as f32;
                 tw = tw.max(rel);
                 if seen.insert(exact_key(q)) {
                     d.push(dist);

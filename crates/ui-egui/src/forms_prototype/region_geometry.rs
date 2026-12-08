@@ -1,4 +1,5 @@
 //! Exact Forms region selection. Capture is read-only; preparation and queries run off-thread.
+use solidcraft_math::det::DetMath;
 use super::*;
 use solidcraft_engine::doc::forms::SelectionGuides;
 use solidcraft_engine::geom::bspline::HPoint;
@@ -326,7 +327,7 @@ impl Query {
             );
             if matches!(edge, [59, 75] | [157, 158] | [155, 158]) {
                 for depth in [4_i32, 12, 20, 24] {
-                    let width = 0.5_f64.powi(depth);
+                    let width = 0.5_f64.det_powi(depth);
                     for start in [0.0, 0.5, 1.0 - width] {
                         let restriction = solidcraft_engine::geom::bspline::bezier_segment(controls, start, start + width);
                         let detail = restriction.map_or_else(|error| error.to_string(), |controls| self.visibility.certificate_diagnostic(&controls));

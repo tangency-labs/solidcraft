@@ -16,6 +16,8 @@
 //! last bits of a double), and is counted again when it is also above 1e-12.
 
 // The adapter's own tests and examples, written against the router's name for it.
+use solidcraft_math::det::DetMath;
+
 extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
 
 use std::f64::consts::PI;
@@ -401,7 +403,7 @@ fn cases() -> Vec<Case> {
             name: "a side of a 10 cube tilted 0.1 rad in going up from z 0",
             build: || some(solidcraft_kernel::draft(&cube(0.0, 10.0)?, &[v(10.0, 5.0, 5.0)], &Plane::XY, v(0.0, 0.0, 1.0), 0.1)),
             // The cube less a wedge of section 10 · 10 tan(0.1) / 2, 10 deep (area not derived).
-            answer: Answer::Solid { volume: 1000.0 - 500.0 * 0.1_f64.tan(), area: None },
+            answer: Answer::Solid { volume: 1000.0 - 500.0 * 0.1_f64.det_tan(), area: None },
         },
         Case {
             op: "loft",

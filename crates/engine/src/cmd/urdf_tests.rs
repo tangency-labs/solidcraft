@@ -1,6 +1,7 @@
 //! URDF export (#719, docs/urdf.md): files, names, limits, mass and forward kinematics against
 //! the joint solver.
 
+use solidcraft_math::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::path::PathBuf;
 
@@ -464,7 +465,7 @@ fn urdf_inertial_is_mass_weighted() {
     let Some(i) = l.inertial else { panic!("no inertial") };
     let m = 0.0027;
     assert!((i.mass - m).abs() < 1e-12, "{}", i.mass);
-    let ixx = m * (0.01f64.powi(2) * 2.0) / 12.0;
+    let ixx = m * (0.01f64.det_powi(2) * 2.0) / 12.0;
     for k in 0..3 {
         assert!((i.inertia[k][k] - ixx).abs() < 1e-12 * ixx.max(1.0) + 1e-15, "{:?}", i.inertia);
     }
@@ -1756,7 +1757,7 @@ fn file_export_urdf_takes_the_mesh_chord() {
     run(&mut s, "solid.cylinder", json!({"diameter": 3, "height": 14, "body_name": "Screw"}));
     run(&mut s, "solid.cylinder", json!({"diameter": 5.5, "height": 1.65, "base": [0, 0, 14], "operation": "join", "targets": ["Screw"]}));
     s.param_check = crate::schema::ParamCheck::Strict;
-    let exact = std::f64::consts::PI * (1.5f64.powi(2) * 14.0 + 2.75f64.powi(2) * 1.65);
+    let exact = std::f64::consts::PI * (1.5f64.det_powi(2) * 14.0 + 2.75f64.det_powi(2) * 1.65);
     let export = |s: &mut Session, tag: &str, extra: Value| {
         let dir = temp(tag);
         let mut p = json!({"path": dir.join("screw.urdf").to_string_lossy()});
@@ -1776,7 +1777,7 @@ fn file_export_urdf_takes_the_mesh_chord() {
     assert!(fine > standard, "fine: {fine} triangles, standard {standard}");
     // Facets stand at most 0.05 mm inside the round faces: the volume lost is under that much
     // all over the area of the round faces (and the head's ring).
-    let round = std::f64::consts::PI * (3.0 * 14.0 + 5.5 * 1.65 + 2.75f64.powi(2) - 1.5f64.powi(2));
+    let round = std::f64::consts::PI * (3.0 * 14.0 + 5.5 * 1.65 + 2.75f64.det_powi(2) - 1.5f64.det_powi(2));
     for (what, v) in [("standard", standard_volume), ("chord 0.05", coarse_volume)] {
         assert!(v <= exact * (1.0 + 1e-6) && v > exact - 0.05 * round, "{what}: {v} mm³, exact {exact}");
     }
@@ -1832,7 +1833,7 @@ pub(super) fn m4_shift(v: [f64; 3]) -> M4 {
 /// Rotation by `angle` about the unit `axis` (Rodrigues).
 pub(super) fn m4_rot(axis: [f64; 3], angle: f64) -> M4 {
     let [x, y, z] = axis;
-    let (s, c) = angle.sin_cos();
+    let (s, c) = angle.det_sin_cos();
     let t = 1.0 - c;
     [
         [t * x * x + c, t * x * y - s * z, t * x * z + s * y, 0.0],
@@ -2135,7 +2136,7 @@ fn cubes_with(kind: &str, name: &str) -> Vec<(&'static str, Value)> {
 
 /// The angle a rotation turns by.
 fn turn_of(r: &M4) -> f64 {
-    ((r[0][0] + r[1][1] + r[2][2] - 1.0) / 2.0).clamp(-1.0, 1.0).acos()
+    ((r[0][0] + r[1][1] + r[2][2] - 1.0) / 2.0).clamp(-1.0, 1.0).det_acos()
 }
 
 /// The rotation from the link's rest pose to its pose at `q`.
@@ -2330,7 +2331,7 @@ fn drop_height(robot: &XRobot, dir: &std::path::Path, xy: [f64; 2], r: f64) -> O
                 Some(XGeom::Sphere(radius)) => {
                     let h = norm(sub([xy[0], xy[1], 0.0], [centre[0], centre[1], 0.0]));
                     if h <= radius + r {
-                        keep(centre[2] + ((radius + r).powi(2) - h * h).sqrt());
+                        keep(centre[2] + ((radius + r).det_powi(2) - h * h).sqrt());
                     }
                 }
                 Some(XGeom::Box(size)) => {
@@ -2349,7 +2350,7 @@ fn drop_height(robot: &XRobot, dir: &std::path::Path, xy: [f64; 2], r: f64) -> O
                         for k in 0..64 {
                             let p = |k: usize| {
                                 let t = k as f64 * std::f64::consts::TAU / 64.0;
-                                [radius * t.cos(), radius * t.sin(), z]
+                                [radius * t.det_cos(), radius * t.det_sin(), z]
                             };
                             tris.push([[0.0, 0.0, z], p(k), p(k + 1)].map(|p| m4_apply(&frame, p)));
                         }

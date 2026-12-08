@@ -9,6 +9,7 @@
 //! (also following the shells turned, moved and read back), with a dimple refused as not built yet,
 //! and an edge zone held to a hair past the band left out.
 
+use solidcraft_math::det::DetMath;
 use std::f64::consts::PI;
 
 use solidcraft_kernel::api::record::Vec3;
@@ -55,14 +56,14 @@ impl Dish {
 
     /// The area under the dish from `a` to `b` across (`0 <= a < b <= ro`).
     fn area(&self, a: f64, b: f64) -> f64 {
-        let f = |s: f64| s / 2.0 * (self.rs * self.rs - s * s).sqrt() + self.rs * self.rs / 2.0 * (s / self.rs).asin();
+        let f = |s: f64| s / 2.0 * (self.rs * self.rs - s * s).sqrt() + self.rs * self.rs / 2.0 * (s / self.rs).det_asin();
         self.zc * (b - a) - (f(b) - f(a))
     }
 
     /// The volume under the dish turned a whole turn about its centre, between radii `a` and `b`.
     fn turned(&self, a: f64, b: f64) -> f64 {
         let (rs, zc) = (self.rs, self.zc);
-        PI * zc * (b * b - a * a) + 2.0 * PI / 3.0 * ((rs * rs - b * b).powf(1.5) - (rs * rs - a * a).powf(1.5))
+        PI * zc * (b * b - a * a) + 2.0 * PI / 3.0 * ((rs * rs - b * b).det_powf(1.5) - (rs * rs - a * a).det_powf(1.5))
     }
 }
 

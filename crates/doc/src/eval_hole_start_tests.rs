@@ -2,6 +2,7 @@
 //! it (#27943). A body whose exact box, grown by `mouth_reach`, is nowhere near the spot is not
 //! classified: only the bodies the spot is near are, and the answer is the old scan's.
 
+use solidcraft_math::det::DetMath;
 use super::*;
 use crate::{Document, FeatureKind};
 use std::cell::Cell;
@@ -91,7 +92,7 @@ fn the_box_test_never_changes_the_mouth_answer_at_random_points() {
     // Points in the bore's mouth plane over the bore are over a mouth: the answer is not always no.
     for _ in 0..50 {
         let (a, r) = (rng.unit() * std::f64::consts::TAU, rng.unit() * 9.0);
-        over += usize::from(assert_parity(&model, &doc, id, Vec3::new(50.0 + r * a.cos(), 50.0 + r * a.sin(), 10.0)));
+        over += usize::from(assert_parity(&model, &doc, id, Vec3::new(50.0 + r * a.det_cos(), 50.0 + r * a.det_sin(), 10.0)));
     }
     assert!(over > 0, "some points are over the bore");
 }

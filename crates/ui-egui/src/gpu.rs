@@ -3,6 +3,8 @@
 //! (`solidcraft-cli snapshot`, MCP screenshots, `ui.render`) use the same pipelines; this is the
 //! glue that hands them egui's device and render pass.
 
+use solidcraft_math::det::DetMath;
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use std::sync::{Arc, Mutex};
 
@@ -1210,13 +1212,13 @@ mod tests {
             let (actual, offset) = schedule(radius).unwrap();
             assert_eq!(actual, steps);
             assert!(offset.is_finite() && offset > 0.0);
-            let variance = (35.0 / 18.0) * (4.0_f32.powi(steps as i32) - 1.0);
+            let variance = (35.0 / 18.0) * (4.0_f32.det_powi(steps as i32) - 1.0);
             assert!((offset * variance.sqrt() - radius / 2.0).abs() < 0.0001);
         }
         for cap in 2..=5 {
             let (steps, offset) = crate::blur::schedule_capped(40.0, cap).unwrap();
             assert_eq!(steps, cap);
-            let variance = (35.0 / 18.0) * (4.0_f32.powi(steps as i32) - 1.0);
+            let variance = (35.0 / 18.0) * (4.0_f32.det_powi(steps as i32) - 1.0);
             assert!((offset * variance.sqrt() - 20.0).abs() < 0.0001, "tier cap must preserve target radius");
         }
     }

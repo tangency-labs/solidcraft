@@ -86,7 +86,7 @@ impl FaceSurface {
                 let w = p - apex;
                 let out = normalized(w - axis * dot(w, axis.vec()))?;
                 // The cone's line through the apex that p is nearest, in the plane of the axis and p.
-                let line = axis * half_angle.cos() + out * half_angle.sin();
+                let line = axis * cad_geom::det::cos(half_angle) + out * cad_geom::det::sin(half_angle);
                 Some(apex + line * dot(w, line).max(0.0))
             }
             FaceSurface::Sphere { center, radius } => Some(center + normalized(p - center)? * radius),

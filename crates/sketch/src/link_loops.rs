@@ -1,5 +1,6 @@
 //! Conservative analytic boundary roles for associative face identity.
 //! Endpoint walks exclude support centres. Crossings/touches refuse before nesting.
+use solidcraft_math::det::DetMath;
 use super::{LCurve, curve_points};
 use crate::{Shape, intersections};
 use cad_values::Vec2;
@@ -156,11 +157,11 @@ fn contains(boundary: &Boundary, p: Vec2, tol: f64) -> Option<bool> {
                     return None;
                 }
                 if y.abs() < 1.0 {
-                    let angle = y.asin();
+                    let angle = y.det_asin();
                     for theta in [angle, std::f64::consts::PI - angle] {
                         let off = (theta - start).rem_euclid(TAU);
                         if seam_only || off < sweep {
-                            let x = c.x + r * theta.cos();
+                            let x = c.x + r * theta.det_cos();
                             if (x - p.x).abs() <= tol {
                                 return None;
                             }

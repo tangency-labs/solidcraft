@@ -16,6 +16,7 @@
 //! given, and the cells take the pieces in order (`certified_cut`). The span is cut first where
 //! the curve meets the biarc's joint, so most cells lie along one piece and few are needed.
 
+use solidcraft_math::det::DetMath;
 use crate::prelude::*;
 use std::f64::consts::{PI, TAU};
 
@@ -418,7 +419,7 @@ fn bound(c: &[H], piece: &Seg2) -> Option<f64> {
     if !w_min.is_finite() || w_min <= 0.0 {
         return None;
     }
-    let slack = 2f64.powi(-40);
+    let slack = 2f64.det_powi(-40);
     match *piece {
         Seg2::Arc { center, radius, start, sweep } => {
             let p = Few::of(c.iter().map(|h| h[0] - center.x * h[2]));

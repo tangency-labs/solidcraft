@@ -1,4 +1,5 @@
 //! Host rendering for the analytical weld dimension diagram and appearance specimens.
+use solidcraft_math::det::DetMath;
 use crate::tool_form::{Field, render};
 use crate::ui_kit as kit;
 use crate::weld_figures::paint_size_figure;
@@ -100,7 +101,7 @@ fn texture(ui: &mut Ui, texture: Option<usize>, t: &Tokens) {
             .map(|i| {
                 let phase = i as f32 / 8.0;
                 pos2(
-                    x + if texture == Some(3) { 0.0 } else { (phase * std::f32::consts::PI).sin() * t.space_3 },
+                    x + if texture == Some(3) { 0.0 } else { (phase * std::f32::consts::PI).det_sin() * t.space_3 },
                     bead.top() + t.space_2 + phase * (bead.height() - t.space_4),
                 )
             })
@@ -168,7 +169,7 @@ fn spot_thumbnail(ui: &Ui, rect: Rect, index: usize, t: &Tokens) {
         let mut points: Vec<_> = (0..=16)
             .map(|i| {
                 let q = i as f32 / 16.0;
-                at(left + (right - left) * q, (1.0 - q).powi(2) * y + 2.0 * (1.0 - q) * q * control_y + q.powi(2) * y)
+                at(left + (right - left) * q, (1.0 - q).det_powi(2) * y + 2.0 * (1.0 - q) * q * control_y + q.det_powi(2) * y)
             })
             .collect();
         points.push(at(left, y));

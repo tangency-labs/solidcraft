@@ -10,6 +10,7 @@
 //! of the line of sight (Front 0°, Left 90°, Right −90°, Back 180°), pitch the eye's elevation
 //! (Top 90°, Bottom −90°), and a positive roll turns the model clockwise on screen.
 
+use solidcraft_math::det::DetMath;
 use crate::ui_kit::BackingTooltipExt as _;
 use egui::{Align2, FontId, Rect, Sense, pos2, vec2};
 use serde_json::json;
@@ -46,7 +47,7 @@ fn set_readout_rect(ui: &egui::Ui, viewport: Rect, rect: Option<Rect>) {
 /// An angle as the readout prints it: Preferences' angle decimals, and never "-0".
 pub(crate) fn degrees(value: f64, decimals: u8) -> String {
     let decimals = usize::from(decimals.min(6));
-    let k = 10f64.powi(i32::try_from(decimals).unwrap_or(6));
+    let k = 10f64.det_powi(i32::try_from(decimals).unwrap_or(6));
     let rounded = if value.is_finite() { (value * k).round() / k + 0.0 } else { 0.0 };
     format!("{rounded:.decimals$}°")
 }

@@ -3,6 +3,7 @@
 //! Moving faces along their normals (offset faces, shell, draft) is SMLib's
 //! (`crate::offset_backend`).
 
+use solidcraft_math::det::DetMath;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Brep, Frame, Loop, Surface};
 use solidcraft_geom::prelude::*;
@@ -71,7 +72,7 @@ pub(crate) fn surf_from(surface: &Surface, out: bool) -> Option<Surf> {
         Surface::BallPatch { center, radius } => Surf::Sphere { c: Vec3::from(*center), r: *radius, convex: out },
         Surface::Cone { frame, radius_at_origin, half_angle } => {
             let (o, z) = axes(frame)?;
-            let apex = o + z * (-radius_at_origin / half_angle.tan());
+            let apex = o + z * (-radius_at_origin / half_angle.det_tan());
             let a = if *half_angle > 0.0 { z } else { -z };
             Surf::Cone { v: apex, a, half: half_angle.abs(), convex: out }
         }

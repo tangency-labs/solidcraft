@@ -4,6 +4,7 @@
 //! A round origin's end is kept by the name of the face across the rim at that end, so it is the
 //! same end after the design changes; an x reference keeps the origin's turn about its axis.
 
+use solidcraft_math::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeMap;
 
@@ -230,7 +231,7 @@ impl RoundFace {
 
     fn radius_at(&self, at: f64) -> f64 {
         match self.cone_half_angle {
-            Some(h) => (at * h.tan()).abs(),
+            Some(h) => (at * h.det_tan()).abs(),
             None => self.cyl.radius,
         }
     }
@@ -248,7 +249,7 @@ impl RoundFace {
             return ends(&self.cyl).to_vec();
         };
         let tol = (body_size * 1e-6).max(1e-6);
-        let tan_h = h.tan();
+        let tan_h = h.det_tan();
         let mut out = Vec::new();
         if self.cyl.start * tan_h > tol && (self.cyl.end - self.cyl.start).abs() > tol {
             out.push((self.cyl.start, -1.0));
@@ -584,7 +585,7 @@ pub(super) fn cone_round_at(doc: &Document, st: &ModelState, component: u64, pic
                 continue;
             }
             let Some(q) = surf.nearest(p) else { continue };
-            let sq = q.dist(cyl.axis_point) * half_angle.cos();
+            let sq = q.dist(cyl.axis_point) * half_angle.det_cos();
             let off = if sq >= cyl.start && sq <= cyl.end {
                 q.dist(p)
             } else {
@@ -857,7 +858,7 @@ pub fn face_name_at(doc: &Document, st: &ModelState, component: u64, pick: Vec3,
                                     q.dist(p)
                                 } else {
                                     let clamped = sq.clamp(c.start, c.end);
-                                    let dr = radial - clamped * half_angle.tan();
+                                    let dr = radial - clamped * half_angle.det_tan();
                                     let ds = along - clamped;
                                     (dr * dr + ds * ds).sqrt()
                                 }

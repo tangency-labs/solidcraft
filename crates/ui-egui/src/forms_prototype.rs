@@ -1,4 +1,5 @@
 //! Opt-in local Forms editing experiment, inside SolidCraft's normal viewport shell.
+use solidcraft_math::det::DetMath;
 use crate::gpu::{Frame, GpuScene, SceneSlot};
 use crate::{SolveApp, viewport::Proj};
 use egui::{Pos2, Sense, Stroke};
@@ -1986,7 +1987,7 @@ mod tests {
                     }
                     transform_feedback::Value::Rotate { angle, .. } => {
                         let p = original - drag.anchor;
-                        let (sin, cos) = angle.sin_cos();
+                        let (sin, cos) = angle.det_sin_cos();
                         drag.anchor + Vec3::new(p.x * cos - p.y * sin, p.x * sin + p.y * cos, p.z)
                     }
                     transform_feedback::Value::Move(_) => panic!("scale and rotation fixtures must not report a move request"),

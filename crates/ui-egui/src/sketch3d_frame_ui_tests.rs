@@ -1,5 +1,6 @@
 //! Real 3D drawing and triad input in a rotated second component occurrence.
 
+use solidcraft_math::det::DetMath;
 use cad_values::Vec3;
 use serde_json::json;
 use solidcraft_engine::geom::prelude::*;
@@ -476,7 +477,7 @@ fn move_copy_shows_the_triad_for_a_picked_3d_line() {
         }
         let ball = h.at(&json!({"handle":"move_ball"})).unwrap();
         let middle = h.at(&json!({"world":[10,5,7.5]})).unwrap();
-        assert!((ball[0] - middle[0]).hypot(ball[1] - middle[1]) < 1.0, "{ball:?} {middle:?}");
+        assert!((ball[0] - middle[0]).det_hypot(ball[1] - middle[1]) < 1.0, "{ball:?} {middle:?}");
         h.step(&json!({"key":"Escape"})).unwrap();
     }
 }
@@ -954,11 +955,11 @@ fn a_3d_line_end_keeps_its_height_until_the_view_is_nearly_edge_on() {
     drag(&mut h, steep, [30.0, 0.0, 20.0], [30.0, 6.0, 20.0]);
     let kept = end(&h);
     assert!(kept.dist(Vec3::new(30.0, 6.0, 20.0)) < 1e-5, "{kept:?}");
-    assert!(kept.dist(Vec3::new(30.0, 0.0, 20.0)) <= 4.0 * 6.0 * steep.sin(), "{kept:?}");
+    assert!(kept.dist(Vec3::new(30.0, 0.0, 20.0)) <= 4.0 * 6.0 * steep.det_sin(), "{kept:?}");
     // Just below it (sin 0.24 = 0.238): the plane of the view. The view direction is
     // (0, cos pitch, -sin pitch), so a move of dz in Z with dy = dz tan(pitch) in Y lies in it.
     let flat = 0.24_f64;
-    let to = [26.0, 6.0 - 6.0 * flat.tan(), 14.0];
+    let to = [26.0, 6.0 - 6.0 * flat.det_tan(), 14.0];
     drag(&mut h, flat, [30.0, 6.0, 20.0], to);
     let free = end(&h);
     assert!(free.dist(Vec3::new(to[0], to[1], to[2])) < 1e-5, "{free:?}");

@@ -2,6 +2,7 @@
 //! its seam, its far boundary and its interior are measured, and what cannot be matched is
 //! refused.
 
+use solidcraft_math::det::DetMath;
 use super::*;
 use crate::bridge::{Continuity, Frame};
 use crate::build::SEAM_ANGLE;
@@ -17,16 +18,16 @@ const SPAN: f64 = 0.6;
 
 /// A point on the vertical line at radius `r`, angle `a`, height `z` (Z up).
 fn at(a: f64, r: f64, z: f64) -> Vec3 {
-    Vec3::new(r * a.cos(), r * a.sin(), z)
+    Vec3::new(r * a.det_cos(), r * a.det_sin(), z)
 }
 
 /// The outward radial and the circumferential unit directions at the angle `a`.
 fn radial(a: f64) -> Vec3 {
-    Vec3::new(a.cos(), a.sin(), 0.0)
+    Vec3::new(a.det_cos(), a.det_sin(), 0.0)
 }
 
 fn circ(a: f64) -> Vec3 {
-    Vec3::new(-a.sin(), a.cos(), 0.0)
+    Vec3::new(-a.det_sin(), a.det_cos(), 0.0)
 }
 
 /// A cylindrical sheet of radius `r` between the angles `a0` and `a1`, `stations` high: the body

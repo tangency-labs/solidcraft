@@ -1,5 +1,6 @@
 //! The geometry of vectors and points ([`Vec2`], [`Vec3`], plain data in the record): dot and
 //! cross products, lengths, distances, directions and interpolation.
+use crate::det::DetMath;
 use cad_values::{Vec2, Vec3};
 
 use crate::UnitVec3;
@@ -45,7 +46,7 @@ impl Vec2Geom for Vec2 {
         self.x * o.y - self.y * o.x
     }
     fn len(self) -> f64 {
-        self.x.hypot(self.y)
+        self.x.det_hypot(self.y)
     }
     fn len2(self) -> f64 {
         self.dot(self)
@@ -61,10 +62,10 @@ impl Vec2Geom for Vec2 {
         Vec2::new(-self.y, self.x)
     }
     fn angle(self) -> f64 {
-        self.y.atan2(self.x)
+        self.y.det_atan2(self.x)
     }
     fn from_angle(a: f64) -> Vec2 {
-        Vec2::new(a.cos(), a.sin())
+        Vec2::new(a.det_cos(), a.det_sin())
     }
     fn lerp(self, o: Vec2, t: f64) -> Vec2 {
         self + (o - self) * t
@@ -91,7 +92,7 @@ impl Vec2Geom for Vec2 {
         (l.is_finite() && l > min_len).then(|| Vec2::new(self.x / l, self.y / l))
     }
     fn angle_between(self, o: Vec2) -> f64 {
-        self.cross(o).atan2(self.dot(o)).abs()
+        self.cross(o).det_atan2(self.dot(o)).abs()
     }
 }
 

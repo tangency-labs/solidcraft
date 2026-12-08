@@ -1,5 +1,6 @@
 //! SolidCraft native, versioned binary geometry. No STEP conversion or display meshes.
 //! Exact: a decoded body is the encoded one, number for number, for the same producer.
+use solidcraft_math::det::DetMath;
 use crate::{Body, KernelError, Result, guard};
 use solidcore_record::native::{self as file, Runtime, Saved};
 
@@ -433,7 +434,7 @@ fn same_numbering(a: &solidcore_record::brep::Brep, b: &solidcore_record::brep::
     });
     let at_same_place = a.vertices.iter().zip(vertices).all(|(x, y)| {
         let Some(y) = y.and_then(|i| b.vertices.get(i as usize)) else { return false };
-        let d = (0..3).map(|k| (x.point[k] - y.point[k]).powi(2)).sum::<f64>().sqrt();
+        let d = (0..3).map(|k| (x.point[k] - y.point[k]).det_powi(2)).sum::<f64>().sqrt();
         d <= x.tolerance + y.tolerance + a.tolerance + b.tolerance
     });
     loops_alike && at_same_place

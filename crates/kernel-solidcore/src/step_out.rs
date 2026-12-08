@@ -2,6 +2,7 @@
 //! colours and layers, written by solidcore-step ([`solidcore_step::write::product`]) from each body's
 //! record and paint.
 
+use solidcraft_math::det::DetMath;
 use solidcore_step::write::product::{self, Colour, ExportError};
 
 use crate::body::{Body, colour_name};
@@ -315,7 +316,7 @@ mod tests {
 
         let r = 5.0_f64;
         let side = 40.0_f64;
-        let expected = side.powi(3) - 2.0 * PI * r * r * side + 16.0 * r.powi(3) / 3.0;
+        let expected = side.det_powi(3) - 2.0 * PI * r * r * side + 16.0 * r.det_powi(3) / 3.0;
 
         // Case 1: primitive cylinders along Z and X through the block centre.
         let block = crate::box_solid(Vec3::ZERO, Vec3::new(side, side, side)).unwrap();

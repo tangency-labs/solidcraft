@@ -25,6 +25,7 @@
 //! of its members' middle. [`Moments`] gives the axis ends' columns the damping the members'
 //! moves added.
 
+use solidcraft_math::det::DetMath;
 use super::{Block, Layout, State, Vec2, max_abs, set_point, system};
 use crate::linalg::Reduced;
 use crate::model::Sketch;
@@ -74,7 +75,7 @@ impl Frame {
     fn moments(&self) -> Moments {
         let mut m = Moments { o: self.o, x: self.x, outer: 0.0, inner: 0.0, cross: [0.0; 2], radii: 0.0, reach: 1.0 };
         for &(_, u, v) in &self.points {
-            m.reach = m.reach.max((1.0 - u).hypot(v) + u.hypot(v));
+            m.reach = m.reach.max((1.0 - u).det_hypot(v) + u.det_hypot(v));
             // conj(1 − w)·w = (1 − u + iv)(u + iv) = u − u² − v² + iv.
             m.outer += (1.0 - u) * (1.0 - u) + v * v;
             m.inner += u * u + v * v;

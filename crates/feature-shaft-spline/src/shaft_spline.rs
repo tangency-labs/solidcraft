@@ -17,6 +17,7 @@
 //! any client could use (docs/layers.md §1). No recursion. Inputs are hostile: every number is
 //! checked before it is used.
 
+use solidcraft_math::det::DetMath;
 use crate::Refused;
 use crate::involute::{self, External};
 use crate::master_spline::{self, Form};
@@ -721,7 +722,7 @@ fn chamfer_size(
     };
     let radial = match (distance2, angle) {
         (Some(across), _) => across,
-        (None, Some(degrees)) => size * degrees.to_radians().tan(),
+        (None, Some(degrees)) => size * degrees.to_radians().det_tan(),
         (None, None) => size,
     };
     Ok(Some(ChamferSize { axial: size, radial }))

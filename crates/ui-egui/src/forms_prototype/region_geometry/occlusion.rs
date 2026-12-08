@@ -1,5 +1,6 @@
 //! Frozen display occlusion only. No triangle identity leaves this helper.
 //! False means no hull certificate; it never means that a hull is visible.
+use solidcraft_math::det::DetMath;
 use super::super::{context, controls, live_cad};
 use crate::{SolveApp, viewport::Proj};
 use solidcraft_engine::geom::{Mesh, MeshIndex, Vec3Geom as _, bspline::HPoint};
@@ -2586,7 +2587,7 @@ mod tests {
             .into_iter()
             .map(|step| {
                 let angle = std::f64::consts::TAU * f64::from(step) / 5.0;
-                let (y, x) = angle.sin_cos();
+                let (y, x) = angle.det_sin_cos();
                 Vertex { id: vertex_key(0, Vec3::new(x, -2.0, y)), point: [I::at(x), I::at(y)], world: Vec3::new(x, -2.0, y) }
             })
             .collect();

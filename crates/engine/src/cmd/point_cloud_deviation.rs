@@ -7,6 +7,7 @@
 //! how finely the body is drawn. A sign comes from the kernel's exact point classification
 //! ([`solidcraft_kernel::Body::classify_points`]), and only for a body that encloses a volume.
 
+use solidcraft_math::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_kernel::{Members, PointClass};
@@ -394,7 +395,7 @@ mod tests {
         // Points stored as 32-bit floats: compare with the stored values' own error.
         assert!(close(f(&r, "mean_abs_mm"), (0.05 + 0.1 + 0.3 + 0.2) / 4.0));
         assert!(close(f(&r, "mean_signed_mm"), (0.05 + 0.1 + 0.3 - 0.2) / 4.0));
-        assert!(close(f(&r, "rms_mm"), ((0.05f64.powi(2) + 0.01 + 0.09 + 0.04) / 4.0).sqrt()));
+        assert!(close(f(&r, "rms_mm"), ((0.05f64.det_powi(2) + 0.01 + 0.09 + 0.04) / 4.0).sqrt()));
         assert!(close(f(&r, "max_abs_mm"), 0.3));
         assert_eq!((r["outside"].as_u64(), r["inside"].as_u64()), (Some(3), Some(1)));
         assert_eq!(r["worst"][0]["index"], json!(2));

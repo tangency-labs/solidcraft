@@ -3,6 +3,7 @@
 //! once as the body's line and once as the sketch's. A cutting service reads the second copy as
 //! another kind of line (#19507), so the body's line draws that stretch and the sketch's is
 //! left out.
+use solidcraft_math::det::DetMath;
 use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
 
@@ -321,7 +322,7 @@ mod tests {
     #[test]
     fn a_sketch_arc_under_the_bodys_arc_goes() {
         let arc =
-            |n: usize, r: f64| (0..=n).map(|i| (i as f64 / n as f64) * std::f64::consts::PI).map(|t| (r * t.cos(), r * t.sin())).collect::<Vec<_>>();
+            |n: usize, r: f64| (0..=n).map(|i| (i as f64 / n as f64) * std::f64::consts::PI).map(|t| (r * t.det_cos(), r * t.det_sin())).collect::<Vec<_>>();
         let body = arc(24, 5.);
         let lines: Vec<Line> = body.windows(2).map(|w| line(w[0], w[1], false)).collect();
         let kept = sketch_off_lines(vec![path(&arc(37, 5.), false)], &lines, 0.02);

@@ -52,6 +52,7 @@
 //! `component.properties`); `report` costs two of those, unless `document.inspect`'s `revision` is
 //! the same after the batch, when the second pass is skipped and the first one reused.
 
+use solidcraft_math::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
@@ -667,7 +668,7 @@ mod tests {
             closed: true,
             volume: Some(volume),
             mass_g: Some(volume * 0.0078),
-            area: Some(volume.cbrt().powi(2) * 6.0),
+            area: Some(volume.det_cbrt().det_powi(2) * 6.0),
             com: Some(com),
             bbox: Some(bbox),
             faces: Some(6),

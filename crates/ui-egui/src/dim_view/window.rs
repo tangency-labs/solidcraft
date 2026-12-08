@@ -28,6 +28,7 @@
 //! place-first flow), and the window opens on the placed text: a window following the pointer
 //! could never be reached.
 
+use solidcraft_math::det::DetMath;
 use super::*;
 use crate::prefs::{DIMENSION_STEP_DEG, DIMENSION_STEP_MM, DimensionInput};
 use solidcraft_engine::doc::expr::{Kind, unit_info};
@@ -92,7 +93,7 @@ fn places(amount: f64) -> usize {
     let a = amount.abs();
     (0..6)
         .find(|p| {
-            let scale = 10f64.powi(*p);
+            let scale = 10f64.det_powi(*p);
             ((a * scale).round() / scale - a).abs() <= a * 1e-9
         })
         .map_or(6, |p| p as usize)

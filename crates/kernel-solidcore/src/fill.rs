@@ -14,6 +14,7 @@
 //! order asked: the neighbour as a height over its tangent plane to that order
 //! (`solidcraft_geom::linkage`).
 
+use solidcraft_math::det::DetMath;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b, Curve2};
 use solidcraft_geom::bspline::{HPoint, SplineError};
@@ -364,7 +365,7 @@ pub(crate) fn matched_patch(body: &Body, chain: &[(usize, bool)], curvature_tol:
         let prev = (k + n - 1) % n;
         let (Some(a), Some(b)) = (sides.get(prev), sides.get(k)) else { continue };
         let (Some(arrive), Some(leave)) = (a.direction(1.0), b.direction(0.0)) else { continue };
-        *slot = arrive.dot(leave) < CORNER_TURN_DEG.to_radians().cos();
+        *slot = arrive.dot(leave) < CORNER_TURN_DEG.to_radians().det_cos();
     }
     let mut stations = |k: usize, ts: &[f64]| -> std::result::Result<Vec<Station>, String> {
         let (Some(side), Some(face)) = (sides.get_mut(k), beside.get(k)) else { return Err("no such edge".into()) };
@@ -1343,7 +1344,7 @@ mod tests {
         }
         let q = s.point([u, v])?;
         *start = Some((u, v));
-        ((q.x - x).hypot(q.y - y) < 1e-9).then_some(q.z)
+        ((q.x - x).det_hypot(q.y - y) < 1e-9).then_some(q.z)
     }
 
     /// The volume the cut prism gains with the fill for its top: the fill's height above the
@@ -1542,7 +1543,7 @@ mod tests {
         let ax = Vec3::new(1.0, 2.0, 3.0).normalized().unwrap();
         let turn = |p: Vec3| {
             // Rodrigues' rotation by 0.7 about `ax`, then the shift.
-            let (c, s) = (0.7f64.cos(), 0.7f64.sin());
+            let (c, s) = (0.7f64.det_cos(), 0.7f64.det_sin());
             p * c + ax.cross(p) * s + ax * (ax.dot(p) * (1.0 - c)) + Vec3::new(130.0, -70.0, 40.0)
         };
         let moved_rim: Vec<Vec3> = rim.iter().map(|p| turn(*p)).collect();
@@ -1563,7 +1564,7 @@ mod tests {
         let open = copy_faces(&solid, &[&[Vec3::ZERO][..], &sides].concat()).unwrap();
         let rim: Vec<Vec3> = [-0.98, 2.18]
             .map(|a: f64| {
-                let (x, y) = (10.0 * a.cos(), 10.0 * a.sin());
+                let (x, y) = (10.0 * a.det_cos(), 10.0 * a.det_sin());
                 Vec3::new(x, y, cut_height(x))
             })
             .to_vec();
@@ -1720,7 +1721,7 @@ mod tests {
             let rim: Vec<Vec3> = (0..12)
                 .map(|k| {
                     let a = k as f64 * std::f64::consts::TAU / 12.0 + 0.2;
-                    let (x, y) = (10.0 * a.cos(), 10.0 * a.sin());
+                    let (x, y) = (10.0 * a.det_cos(), 10.0 * a.det_sin());
                     Vec3::new(x, y, height(x, y))
                 })
                 .collect();
@@ -1793,7 +1794,7 @@ mod tests {
             let ends = |k: &[f64]| [k[0], k[k.len() - 1]];
             let ([bu0, bu1], [bv0, bv1]) = (ends(u_knots), ends(v_knots));
             let (uc, vc) = ((bu0 + bu1) / 2.0, (bv0 + bv1) / 2.0);
-            let size = (bu1 - bu0).hypot(bv1 - bv0);
+            let size = (bu1 - bu0).det_hypot(bv1 - bv0);
             let bump = a.point([uc, vc]).unwrap().dist(b.point([uc, vc]).unwrap());
             let want = (crown * size).abs();
             eprintln!("crown {crown}: the middle moved {bump:.6}, wanted {want:.6}");

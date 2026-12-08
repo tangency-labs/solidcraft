@@ -1,6 +1,7 @@
 //! The smallest ball holding a set of points (Welzl's algorithm): a measure of a point set's size
 //! that does not move with the points, whatever rigid motion carries them.
 
+use solidcraft_math::det::DetMath;
 use crate::prelude::*;
 use cad_values::Vec3;
 
@@ -223,7 +224,7 @@ mod tests {
     fn the_size_does_not_move_with_the_points_or_their_crowding() {
         let p = cloud(200, 7);
         let d = Ball::enclosing(&p).unwrap().diameter();
-        let (c, s) = (0.7f64.cos(), 0.7f64.sin());
+        let (c, s) = (0.7f64.det_cos(), 0.7f64.det_sin());
         let moved: Vec<Vec3> = p.iter().map(|q| Vec3::new(c * q.x - s * q.y + 30.0, s * q.x + c * q.y - 12.0, q.z + 5.0)).collect();
         assert!((Ball::enclosing(&moved).unwrap().diameter() - d).abs() <= 1e-12 * d);
         let mut crowded = vec![Vec3::ZERO; 99];

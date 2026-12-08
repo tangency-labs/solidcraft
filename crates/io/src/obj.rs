@@ -5,6 +5,7 @@
 //! are retained. Texture coordinates and materials are not consumed. The file is
 //! untrusted: counts are capped and bad lines become warnings.
 
+use solidcraft_math::det::DetMath;
 use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
 
@@ -234,7 +235,7 @@ mod tests {
         assert_eq!(object.triangles.len(), 3);
         assert_eq!(object.corner_normals.len(), 3);
         let theta = 15f64.to_radians();
-        let shared = Vec3::new(0., theta.sin(), theta.cos());
+        let shared = Vec3::new(0., theta.det_sin(), theta.det_cos());
         assert!((object.corner_normals[0][0] - shared).len() < 1e-12);
         assert_eq!(object.corner_normals[0][0], object.corner_normals[2][1]);
         assert!(object.corner_normals[1].iter().all(|n| n.is_finite() && (n.len() - 1.).abs() < 1e-12));

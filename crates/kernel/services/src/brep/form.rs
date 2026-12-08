@@ -18,6 +18,7 @@
 //! axis; a sphere the arcs times arcs of latitude (from `−π/2` to `π/2`); a torus the arcs times
 //! the arcs of its tube. A line is the degree-1 B-spline on its own parameter.
 
+use solidcraft_math::det::DetMath;
 use super::{Curve, Frame, Surface};
 use cad_values::Vec3;
 use solidcraft_math::prelude::*;
@@ -30,11 +31,11 @@ const SLACK: f64 = 1e-12;
 /// arc with ends `±π/4` from its bisector and middle weight `cos π/4` has
 /// `tan((ψ − π/4)/2) = tan(π/8)(2u − 1)`.
 fn quarter_u(psi: f64) -> f64 {
-    0.5 * (1.0 + (0.5 * psi - FRAC_PI_8).tan() / FRAC_PI_8.tan())
+    0.5 * (1.0 + (0.5 * psi - FRAC_PI_8).det_tan() / FRAC_PI_8.det_tan())
 }
 
 fn quarter_psi(u: f64) -> f64 {
-    2.0 * (((2.0 * u - 1.0) * FRAC_PI_8.tan()).atan() + FRAC_PI_8)
+    2.0 * (((2.0 * u - 1.0) * FRAC_PI_8.det_tan()).det_atan() + FRAC_PI_8)
 }
 
 /// The quarter an angle lies in (an angle on a quarter's end lies in the one after it).
@@ -109,8 +110,8 @@ fn arcs_between(a0: f64, a1: f64) -> Option<(Vec<f64>, Vec<([f64; 2], f64)>)> {
     }
     let n = ((span / FRAC_PI_2) - 1e-9).ceil().max(1.0) as usize;
     let phi = span / n as f64;
-    let w = (0.5 * phi).cos();
-    let at = |a: f64| [a.cos(), a.sin()];
+    let w = (0.5 * phi).det_cos();
+    let at = |a: f64| [a.det_cos(), a.det_sin()];
     let mut pts = Vec::with_capacity(2 * n + 1);
     let mut knots = vec![0.0; 3];
     for k in 0..n {
@@ -144,7 +145,7 @@ fn face_arcs(a: [f64; 2], reach: f64, own: bool) -> Option<((Vec<f64>, Vec<([f64
         let at = |t: f64| {
             let k = ((t - a0) / phi).floor().clamp(0.0, n - 1.0);
             let psi = (t - a0 - k * phi).clamp(0.0, phi);
-            k + 0.5 * (1.0 + (0.5 * psi - 0.25 * phi).tan() / (0.25 * phi).tan())
+            k + 0.5 * (1.0 + (0.5 * psi - 0.25 * phi).det_tan() / (0.25 * phi).det_tan())
         };
         return Some((made, [at(a[0]), at(a[1])]));
     }
@@ -155,7 +156,7 @@ fn face_arcs(a: [f64; 2], reach: f64, own: bool) -> Option<((Vec<f64>, Vec<([f64
 /// Quarter arcs from quarter `q0`, `n` of them: their knot vector (in form parameter) and their
 /// control points (as `(cos, sin)` factors on the unit circle's plane) with weights.
 fn arcs(q0: f64, n: usize) -> (Vec<f64>, Vec<([f64; 2], f64)>) {
-    let at = |a: f64| [a.cos(), a.sin()];
+    let at = |a: f64| [a.det_cos(), a.det_sin()];
     let mut pts = Vec::with_capacity(2 * n + 1);
     let mut knots = vec![q0; 3];
     for k in 0..n {
@@ -224,7 +225,7 @@ fn reaches(s: &Surface, v: [f64; 2], tolerance: f64) -> (f64, f64) {
     match s {
         Surface::Cylinder { radius, .. } => (reach(radius.abs()), 0.0),
         Surface::Cone { radius_at_origin, half_angle, .. } => {
-            let slope = half_angle.tan();
+            let slope = half_angle.det_tan();
             (reach(v.iter().map(|h| (radius_at_origin + h * slope).abs()).fold(0.0, f64::max)), 0.0)
         }
         Surface::Sphere { radius, .. } => (reach(radius.abs()), reach(radius.abs())),
@@ -253,7 +254,7 @@ pub fn turn_quarters(s: &Surface, [u, v]: [[f64; 2]; 2], tolerance: f64) -> Opti
 pub fn turned(s: &Surface, angle: f64) -> Option<Surface> {
     let turn = |f: &Frame| -> Option<Frame> {
         let (o, x, _, z) = axes(f)?;
-        let (sin, cos) = angle.sin_cos();
+        let (sin, cos) = angle.det_sin_cos();
         let nx = x * cos + z.cross(x) * sin;
         let ny = z.cross(nx);
         Some(Frame { origin: [o.x, o.y, o.z], x_axis: [nx.x, nx.y, nx.z], y_axis: [ny.x, ny.y, ny.z] })
@@ -361,7 +362,7 @@ fn surface_on(s: &Surface, [u, v]: [[f64; 2]; 2], tolerance: f64, own: bool) -> 
             Some((Surface::RationalSpline { u_knots, v_knots: vec![v[0], v[0], v[1], v[1]], homogeneous }, [fu, v]))
         }
         Surface::Cone { frame, radius_at_origin, half_angle } => {
-            let slope = half_angle.tan();
+            let slope = half_angle.det_tan();
             let homogeneous = net(frame, &line, &|[h, _]| (radius_at_origin + h * slope, h))?;
             Some((Surface::RationalSpline { u_knots, v_knots: vec![v[0], v[0], v[1], v[1]], homogeneous }, [fu, v]))
         }
@@ -374,7 +375,7 @@ fn surface_on(s: &Surface, [u, v]: [[f64; 2]; 2], tolerance: f64, own: bool) -> 
         Surface::Torus { frame, major_radius, minor_radius, tube_start } => {
             let ((v_knots, tube), fv) = face_arcs(v, reach_v, own)?;
             // The tube's arcs turned on by its start (a rotation of the control points, exact).
-            let (ts, tc) = tube_start.sin_cos();
+            let (ts, tc) = tube_start.det_sin_cos();
             let homogeneous = net(frame, &tube, &|[c, s]| (major_radius + minor_radius * (c * tc - s * ts), minor_radius * (s * tc + c * ts)))?;
             Some((Surface::RationalSpline { u_knots, v_knots, homogeneous }, [fu, fv]))
         }
@@ -431,7 +432,7 @@ pub fn on_frame(c: &Curve, [t0, t1]: [f64; 2], frame: &Frame, tol: f64) -> Optio
     }
     let nx = (fx - z * fx.dot(z)).normalized()?;
     let ny = z.cross(nx);
-    let shift = x.dot(ny).atan2(x.dot(nx));
+    let shift = x.dot(ny).det_atan2(x.dot(nx));
     let relabel = Frame { origin: [o.x, o.y, o.z], x_axis: [nx.x, nx.y, nx.z], y_axis: [ny.x, ny.y, ny.z] };
     Some((Curve::Circle { frame: relabel, radius: *radius }, [t0 + shift, t1 + shift]))
 }
@@ -454,10 +455,10 @@ pub fn on_tube(c: &Curve, [t0, t1]: [f64; 2], torus: &Surface, tol: f64) -> Opti
     if !(on_ring && (radius - minor_radius).abs() <= tol && z.dot(fz).abs() <= 1e-9 && z.dot(radial).abs() <= 1e-9) {
         return None;
     }
-    let (s, cs) = tube_start.sin_cos();
+    let (s, cs) = tube_start.det_sin_cos();
     let nx = (radial * cs + fz * s).normalized()?;
     let ny = z.cross(nx);
-    let shift = x.dot(ny).atan2(x.dot(nx));
+    let shift = x.dot(ny).det_atan2(x.dot(nx));
     let relabel = Frame { origin: [o.x, o.y, o.z], x_axis: [nx.x, nx.y, nx.z], y_axis: [ny.x, ny.y, ny.z] };
     Some((Curve::Circle { frame: relabel, radius: *radius }, [t0 + shift, t1 + shift]))
 }
@@ -471,7 +472,7 @@ pub fn tube_on_grid(c: &Curve, interval: [f64; 2], frame: &Frame, torus: &Surfac
     let (Curve::Circle { frame: b, .. }, _) = on_tube(c, interval, torus, tol)? else { return None };
     let (_, ax, _, _) = axes(&a)?;
     let (_, bx, by, _) = axes(&b)?;
-    let turn = ax.dot(by).atan2(ax.dot(bx));
+    let turn = ax.dot(by).det_atan2(ax.dot(bx));
     let off = turn - (turn / FRAC_PI_2).round() * FRAC_PI_2;
     Some(off.abs() <= 1e-9)
 }

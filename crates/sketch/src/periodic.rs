@@ -1,4 +1,5 @@
 //! Explicit cyclic C2 fit splines. Missing periodic markers retain natural interpolation.
+use solidcraft_math::det::DetMath;
 use crate::{MAX_SPLINE_POINTS, Sketch, SketchError};
 use cad_values::Vec2;
 #[cfg(test)]
@@ -226,7 +227,7 @@ mod tests {
             let Seg2::Cubic { p0, p1, p2, p3 } = *s else { panic!("a cubic closed spline gives cubic pieces") };
             for step in 0..=20 {
                 let t = step as f64 / 20.0;
-                let exact = p0 * (1.0 - t).powi(3) + p1 * (3.0 * t * (1.0 - t).powi(2)) + p2 * (3.0 * t * t * (1.0 - t)) + p3 * t.powi(3);
+                let exact = p0 * (1.0 - t).det_powi(3) + p1 * (3.0 * t * (1.0 - t).det_powi(2)) + p2 * (3.0 * t * t * (1.0 - t)) + p3 * t.det_powi(3);
                 assert!((exact - cyclic_cubic(&cv, (k + 1) % cv.len(), t)).len() < 1e-9, "piece {k} at t = {t}");
             }
         }

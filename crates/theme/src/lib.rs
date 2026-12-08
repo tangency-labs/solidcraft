@@ -4,6 +4,9 @@
 //! sets. With nothing set, components draw with the built-in dark tokens. It holds no data files and knows no theme
 //! file format: a host's theme system resolves its own palettes and hands them over ([`set_custom`],
 //! [`scoped_panel_tokens`], [`set_published`]).
+// Display only: drawing, colour and interaction maths that never reaches a design, so the
+// platform's libm is fine here (the workspace bans it elsewhere, #13866).
+#![allow(clippy::disallowed_methods)]
 
 use std::cell::Cell;
 

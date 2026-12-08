@@ -1,5 +1,6 @@
 //! Overhang measurements from a body's trimmed CAD surfaces.
 
+use solidcraft_math::det::DetMath;
 use solidcraft_kernel::{FaceSurface, KernelError, Result, body::Body, face_surface};
 use solidcraft_kernel_api::TrimmedFace;
 use solidcraft_math::{Vec3, Vec3Geom};
@@ -84,7 +85,7 @@ struct Cut {
 impl Cut {
     fn angle(self, normal: [f64; 3]) -> f64 {
         let n = Vec3::new(normal[0], normal[1], normal[2]);
-        (-n.dot(self.direction)).atan2(n.cross(self.direction).len())
+        (-n.dot(self.direction)).det_atan2(n.cross(self.direction).len())
     }
 
     fn above_plate(self, height: f64) -> bool {
@@ -107,7 +108,7 @@ fn report_face(body: &Body, face: usize, cut: Cut) -> std::result::Result<Option
         && let Some(FaceSurface::Cylinder { axis, .. }) = face_surface(body, face)
     {
         let axis = axis.vec();
-        let tilt = axis.cross(cut.direction).len().atan2(axis.dot(cut.direction).abs());
+        let tilt = axis.cross(cut.direction).len().det_atan2(axis.dot(cut.direction).abs());
         if tilt <= cut.limit + ANGLE_ROUNDOFF {
             return Ok(None);
         }
@@ -306,7 +307,7 @@ mod tests {
     fn angle_limit_and_optional_allowance_are_inclusive() -> Result<()> {
         let base = box_solid(Vec3::ZERO, Vec3::new(12.0, 10.0, 8.0))?;
         for (slope, tolerance, expected) in [(45.0_f64, 0.0, 0), (45.01, 0.0, 1), (45.01, 0.05, 0), (45.05, 0.05, 0), (45.06, 0.05, 1)] {
-            let (s, c) = slope.to_radians().sin_cos();
+            let (s, c) = slope.to_radians().det_sin_cos();
             let body = transform_matrix(&base, [[1.0, 0.0, 0.0, 0.0], [0.0, c, s, 0.0], [0.0, -s, c, 0.0], [0.0, 0.0, 5.0, 1.0]])?;
             let report = report_body(&body, Settings { angle_tolerance_deg: tolerance, ..DEFAULTS }, 0.0)?;
             assert!(report.unchecked_faces.is_empty(), "{report:?}");
@@ -343,7 +344,7 @@ mod tests {
         assert!(block.face_plane_normal(row.face)?.is_none(), "expected a curved face: {row:?}");
         // Half the quarter-round is steeper than 45°. The plate band removes the arc
         // within radius * (1 - cos(angle)) of the contact point.
-        let plate_angle = (1.0 - PLATE_TOLERANCE_MM / radius).acos();
+        let plate_angle = (1.0 - PLATE_TOLERANCE_MM / radius).det_acos();
         let expected = width * radius * (std::f64::consts::FRAC_PI_4 - plate_angle);
         assert!((row.area_mm2 - expected).abs() < 0.1, "{row:?}, expected {expected}");
 
@@ -365,7 +366,7 @@ mod tests {
         let bend = boolean(&tube, &quadrant, BoolOp::Intersect)?.expect("quarter tube");
 
         let inner_area = inner_radius * length * std::f64::consts::FRAC_PI_4;
-        let plate_angle = (1.0 - PLATE_TOLERANCE_MM / outer_radius).acos();
+        let plate_angle = (1.0 - PLATE_TOLERANCE_MM / outer_radius).det_acos();
         let outer_area = outer_radius * length * (std::f64::consts::FRAC_PI_4 - plate_angle);
         for (direction, plate_level, count, expected_area) in
             [(Vec3::Z, 0.0, 1, inner_area), (Vec3::Y, 0.0, 2, inner_area), (-Vec3::Z, -outer_radius, 1, outer_area)]
@@ -381,7 +382,7 @@ mod tests {
 
     #[test]
     fn area_integration_excludes_a_hole_in_a_tilted_face() -> Result<()> {
-        let (s, c) = 30.0_f64.to_radians().sin_cos();
+        let (s, c) = 30.0_f64.to_radians().det_sin_cos();
         let plane = Plane { origin: Vec3::new(0.0, 0.0, 5.0), x: Vec3::X, y: Vec3::new(0.0, c, s) };
         let corners = [Vec2::new(-5.0, -5.0), Vec2::new(5.0, -5.0), Vec2::new(5.0, 5.0), Vec2::new(-5.0, 5.0)];
         let region = Region2 {

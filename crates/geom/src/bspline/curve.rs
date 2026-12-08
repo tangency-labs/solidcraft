@@ -13,6 +13,7 @@
 //! So what the pieces stand for is exactly the curve as given, whatever rounding happened on the
 //! way; their `f64` control points are numbers inside those intervals.
 
+use solidcraft_math::det::DetMath;
 use super::interval::{HInterval, Interval};
 use super::{Blend, HPoint, MAX_KNOTS, MAX_SPLINE_DEGREE, SplineError, SplineResult, check_knots, clamp_row, invalid};
 
@@ -322,8 +323,8 @@ mod tests {
         let (curve, def) = homogeneous(3, &[0.0, 0.0, 0.0, 0.0, 0.3, 0.3, 0.5, 0.9, 1.0, 1.0, 1.0, 1.0], &rational);
         assert_pieces_trace(&curve.unwrap(), &def, 4);
         // A long one: 5000 points, uneven knots, one piece per span.
-        let long = plain(&(0..5000).map(|i| (i as f64, (i as f64 / 7.0).sin())).collect::<Vec<_>>());
-        let knots: Vec<f64> = (0..5004).map(|i| ((i.clamp(3, 5000) - 3) as f64).powf(1.3)).collect();
+        let long = plain(&(0..5000).map(|i| (i as f64, (i as f64 / 7.0).det_sin())).collect::<Vec<_>>());
+        let knots: Vec<f64> = (0..5004).map(|i| ((i.clamp(3, 5000) - 3) as f64).det_powf(1.3)).collect();
         assert_eq!(cartesian(3, &knots, &long, None).0.pieces().unwrap().len(), 4997);
     }
 
@@ -410,7 +411,7 @@ mod tests {
     /// 8·10⁻⁴ mm. Both factors from knot differences, in intervals, keep it on the curve.
     #[test]
     fn a_knot_inserted_beside_a_heavy_weight_keeps_the_piece_on_the_curve() {
-        let ub = 1.5 - 2f64.powi(-52);
+        let ub = 1.5 - 2f64.det_powi(-52);
         let pts = plain(&[(0.0, 0.0), (10.0, 20.0), (20.0, 0.0), (30.0, 10.0)]);
         let (curve, def) = cartesian(2, &[0.0, 0.0, 0.0, ub, 1.5, 1.5, 1.5], &pts, Some(&[1.0, 1e12, 1.0, 1.0]));
         let first = &curve.pieces().unwrap()[0];
@@ -429,8 +430,8 @@ mod tests {
     fn random_curve(rng: &mut Lcg) -> (usize, Vec<f64>, Vec<HPoint>) {
         let p = if rng.unit() < 0.05 { 16 } else { 1 + (rng.unit() * 9.0) as usize };
         let n = p + 1 + (rng.unit() * 12.0) as usize;
-        let scale = 10f64.powf(-3.0 + rng.unit() * 11.0);
-        let spread = 10f64.powf(rng.unit() * 8.0);
+        let scale = 10f64.det_powf(-3.0 + rng.unit() * 11.0);
+        let spread = 10f64.det_powf(rng.unit() * 8.0);
         let offset = if rng.unit() < 0.2 { 1e9 } else { 0.0 };
         let gap = if rng.unit() < 0.2 { 1e-6 } else { 1.0 };
         let mut knots = Vec::with_capacity(n + p + 1);
@@ -446,7 +447,7 @@ mod tests {
         }
         let ctrl = (0..n)
             .map(|_| {
-                let w = spread.powf(rng.unit() - 0.5);
+                let w = spread.det_powf(rng.unit() - 0.5);
                 HPoint::weighted(Vec3::new(rng.unit() - 0.5, rng.unit() - 0.5, if rng.unit() < 0.3 { rng.unit() } else { 0.0 }) * scale, w)
             })
             .collect();

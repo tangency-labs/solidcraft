@@ -1,3 +1,4 @@
+use solidcraft_math::det::DetMath;
 use super::*;
 use solidcraft_engine::geom::prelude::*;
 
@@ -7,8 +8,8 @@ fn sphere(n: u32) -> Arc<Mesh> {
     let at = |i: u32, j: u32| {
         let (t, p) = (std::f64::consts::PI * f64::from(i) / f64::from(n), std::f64::consts::TAU * f64::from(j) / f64::from(2 * n));
         let (st, sp, cp) =
-            (if i == 0 || i == n { 0.0 } else { t.sin() }, if j == 2 * n { 0.0 } else { p.sin() }, if j == 2 * n { 1.0 } else { p.cos() });
-        Vec3::new(50.0 * st * cp, 50.0 * st * sp, 50.0 * t.cos())
+            (if i == 0 || i == n { 0.0 } else { t.det_sin() }, if j == 2 * n { 0.0 } else { p.det_sin() }, if j == 2 * n { 1.0 } else { p.det_cos() });
+        Vec3::new(50.0 * st * cp, 50.0 * st * sp, 50.0 * t.det_cos())
     };
     let mut m = Mesh::default();
     for i in 0..n {

@@ -7,6 +7,7 @@
 //! A relation is made where the parts are: its values start as the nearest that meet it, so B
 //! moves no further than the relation needs.
 
+use solidcraft_math::det::DetMath;
 use super::{Joint, component_bodies, component_of, least_squares, link_of, occurrence_world, resolve_origin};
 use crate::{Document, IDENTITY, Mat, ModelState, mat_inverse, mat_mul};
 
@@ -127,7 +128,7 @@ mod tests {
         // Perpendicular: z square to A's.
         assert!(z_of(&at(JointKind::Perpendicular)).z.abs() < 1e-12);
         // Angle: 0.6 from mated.
-        assert!((z_of(&at(JointKind::Angle)).z + 0.6f64.cos()).abs() < 1e-12);
+        assert!((z_of(&at(JointKind::Angle)).z + 0.6f64.det_cos()).abs() < 1e-12);
         // Point on plane: the origin on A's plane.
         assert!(at(JointKind::PointOnPlane)[3][2].abs() < 1e-12);
         // Point on line: on A's z axis.

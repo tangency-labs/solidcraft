@@ -20,6 +20,7 @@
 //!
 //! No recursion.
 
+use solidcraft_math::det::DetMath;
 use super::Anchor;
 use cad_values::{Loop2, Vec2, Vec3};
 use solidcraft_math::prelude::*;
@@ -30,7 +31,7 @@ use solidcraft_math::prelude::*;
 /// sheet's `thickness`.
 #[must_use]
 pub fn anchor_past_outer_sharp(toward_material: bool, angle: f64, thickness: f64) -> f64 {
-    if toward_material { 0.0 } else { thickness * (angle / 2.0).tan() }
+    if toward_material { 0.0 } else { thickness * (angle / 2.0).det_tan() }
 }
 
 /// The frame a flange's profile sketch is drawn in, in the chart of the flange's panel
@@ -153,7 +154,7 @@ mod tests {
         assert_eq!(profile_tilt(z, z), 0.0);
         assert_eq!(profile_tilt(Vec3::new(0.0, 0.0, -1.0), z), 0.0);
         assert_eq!(profile_tilt(Vec3::new(1.0, 0.0, 0.0), z), 1.0);
-        let (s, c) = (PI / 6.0).sin_cos();
+        let (s, c) = (PI / 6.0).det_sin_cos();
         assert!(close(profile_tilt(Vec3::new(s, 0.0, c), z), 0.5));
     }
 

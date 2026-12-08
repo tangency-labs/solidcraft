@@ -1,3 +1,4 @@
+use solidcraft_math::det::DetMath;
 use crate::display_units::{
     AlternatePlacement, AlternateUnit, AngleFormat, AngleToleranceRuns, DecimalMarker, DeviationSign, DimensionPresentation, DimensionStyle,
     DimensionValue, NumberFormat, PresentedPrimary, Ties, format_angle_dimension_runs, format_dimension, format_presented_dimension,
@@ -1123,13 +1124,13 @@ fn general_tolerance_seeded_never_panics_and_is_deterministic() {
         };
         let block = if random(&mut seed).is_multiple_of(2) {
             let linear: Vec<(u8, f64)> = (0..rows)
-                .map(|i| if tidy { (i as u8, 0.5 / 10f64.powi(i as i32)) } else { ((random(&mut seed) % 11) as u8, any(&mut seed, &hostile)) })
+                .map(|i| if tidy { (i as u8, 0.5 / 10f64.det_powi(i as i32)) } else { ((random(&mut seed) % 11) as u8, any(&mut seed, &hostile)) })
                 .collect();
             decimals_block(unit, &linear, angle)
         } else {
             let ranges: Vec<(Option<f64>, f64)> = (0..rows)
                 .map(|i| match tidy {
-                    true => ((i + 1 < rows || random(&mut seed).is_multiple_of(2)).then(|| 100.0 * 10f64.powi(i as i32)), 1.0 + i as f64),
+                    true => ((i + 1 < rows || random(&mut seed).is_multiple_of(2)).then(|| 100.0 * 10f64.det_powi(i as i32)), 1.0 + i as f64),
                     false => ((!random(&mut seed).is_multiple_of(4)).then(|| any(&mut seed, &hostile)), any(&mut seed, &hostile)),
                 })
                 .collect();
