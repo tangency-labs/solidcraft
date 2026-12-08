@@ -844,7 +844,7 @@ impl Curve {
 
     /// Finds an arc-length parameter using the owning edge's resolved zone
     /// tolerance for each temporary length cache.
-    pub(crate) fn find_parameter_at_arc_length_with_zone_tol(
+    pub fn find_parameter_at_arc_length_with_zone_tol(
         &self,
         k: &Kernel,
         start_param: f64,

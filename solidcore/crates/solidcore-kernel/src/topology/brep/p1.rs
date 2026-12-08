@@ -161,7 +161,7 @@ use crate::topology::topology_traverser::{Entity, Marks};
 use crate::topology::vertex;
 use crate::topology::vertexuse;
 use crate::topology::{
-    Brep, EdgeId, EdgeuseId, FaceId, LoopId, RegionId, ShellId, VertexId, VertexuseId,
+    Brep, BrepEdit, EdgeId, EdgeuseId, FaceId, LoopId, RegionId, ShellId, VertexId, VertexuseId,
 };
 
 // `SmBoolean` `TRUE` / `FALSE`.
@@ -687,7 +687,7 @@ impl core::fmt::Debug for GeometryAttributeFilter<'_> {
 
 /// The default expected owner of `f`'s surface: its identity in `b`'s recorded naming
 /// scheme ([`Brep::owner_identity`]), falling back to a proven owner recorded on `b`.
-pub(crate) fn default_face_owner(b: &Brep, f: FaceId) -> ObjectRef {
+pub fn default_face_owner(b: &Brep, f: FaceId) -> ObjectRef {
     let entity = EntityRef::Face(f);
     let expected = b.owner_identity(entity);
     let actual = b.face(f).ok().and_then(|x| x.surface.as_ref()?.owner());
@@ -703,7 +703,7 @@ pub(crate) fn default_face_owner(b: &Brep, f: FaceId) -> ObjectRef {
 
 /// The default expected owner of `e`'s curve: its identity in `b`'s recorded naming
 /// scheme ([`Brep::owner_identity`]), falling back to a proven owner recorded on `b`.
-pub(crate) fn default_edge_owner(b: &Brep, e: EdgeId) -> ObjectRef {
+pub fn default_edge_owner(b: &Brep, e: EdgeId) -> ObjectRef {
     let entity = EntityRef::Edge(e);
     let expected = b.owner_identity(entity);
     let actual = b.edge(e).ok().and_then(|x| x.curve.as_ref()?.owner());
@@ -741,7 +741,7 @@ pub fn surfaces<'b>(
 }
 
 /// The same native geometry collection with caller-supplied owner identities.
-pub(crate) fn surface_owners(
+pub fn surface_owners(
     b: &Brep,
     attribute: Option<&GeometryAttributeFilter<'_>>,
     owner: &dyn Fn(FaceId) -> ObjectRef,
@@ -1998,17 +1998,21 @@ fn face_surface(b: &Brep, face: FaceId) -> Result<&Surface> {
 /// the surface evaluations and solves. Without a guess the face's surface cache is
 /// fetched (`smsurf_GetSurfaceCache`, which makes the face's trimmed cache and its UV
 /// trim curves on `b`) and checked out with its point test off around the
-/// `GlobalPointSolve`, so every solution is kept unclassified, as upstream.
-pub fn find_sector_of_face(
+/// `GlobalPointSolve`, so every solution is kept unclassified, as upstream. That fetch is
+/// the only write: `b` is written through [`BrepEdit::edit`] there alone, so a B-rep lent
+/// copy on write ([`Brep::with_rollback_on_write`]) is not copied for a sector found from a
+/// guess.
+pub fn find_sector_of_face<'e>(
     k: &Kernel,
-    b: &mut Brep,
+    b: impl Into<BrepEdit<'e>>,
     face: FaceId,
     uv_guess: Option<Point2>,
     test_point: Point3,
     test_dir: Vec3,
 ) -> Result<(f64, Option<RegionId>)> {
+    let mut b = b.into();
     // (an exact evaluation copy: the cache lookup below changes the B-rep)
-    let surface = &face_surface(b, face)?.clone_for_evaluation()?;
+    let surface = &face_surface(&b, face)?.clone_for_evaluation()?;
     let eval = |uv: Point2| -> Result<(Point3, Vec3)> {
         // found Surface Point, Found Surface Point Normal
         let p = surface.evaluate_point(k, uv)?;
@@ -2033,7 +2037,7 @@ pub fn find_sector_of_face(
                 // with cpUVGuess do a cheap local solve
                 let solve = surface.local_point_solve::<NoObject>(
                     k,
-                    &face2::uv_domain(b, face)?,
+                    &face2::uv_domain(&b, face)?,
                     SolverOperation::Minimize,
                     test_point,
                     guess,
@@ -2057,7 +2061,7 @@ pub fn find_sector_of_face(
             let lease = if surface.trim_cache_in_use() {
                 None
             } else {
-                match crate::query::face::p2::face_surface_cache(k, b, face) {
+                match crate::query::face::p2::face_surface_cache(k, b.edit()?, face) {
                     Ok(lease) => Some(lease),
                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
                     Err(e) => {
@@ -2070,7 +2074,7 @@ pub fn find_sector_of_face(
             // Turn off point testing so GlobalPointSolve() will keep all point
             // solutions without classifying the solution point against the trim
             // boundaries.
-            let solved = face2::uv_domain(b, face).and_then(|domain| {
+            let solved = face2::uv_domain(&b, face).and_then(|domain| {
                 surface.global_point_solve_point_test_off::<NoObject>(
                     k,
                     Some(NoObject),
@@ -2104,17 +2108,17 @@ pub fn find_sector_of_face(
     }
 
     // classify testPoint based on angle between FacePointNormal and TestVec
-    let mut fu = face2::upward_faceuse(b, face)?
+    let mut fu = face2::upward_faceuse(&b, face)?
         .ok_or_else(|| null("sm_FindSectorOfFace: face without face use"))?;
     // (upstream: `if (dot > 0.0) up else mate`, so a NaN dot product takes the mate)
     let up = norm.dot(test_vec) > 0.0;
     if !up {
-        fu = eu1::faceuse_mate(b, fu)?
+        fu = eu1::faceuse_mate(&b, fu)?
             .ok_or_else(|| null("sm_FindSectorOfFace: face use without mate"))?;
     }
-    let shell = eu1::faceuse_shell(b, fu)?
+    let shell = eu1::faceuse_shell(&b, fu)?
         .ok_or_else(|| null("sm_FindSectorOfFace: face use without shell"))?;
-    let region = eu1::shell_region(b, shell)?;
+    let region = eu1::shell_region(&b, shell)?;
     let _ = surf_pnt;
     Ok((distance, region))
 }
@@ -4259,14 +4263,15 @@ mod tests {
 
     #[test]
     fn seam_redistribution_preserves_trims_after_failed_projection() {
-        use crate::surface::surface::p2::DropCurveFail;
+        use crate::error::topology::DropStop;
+        use crate::surface::surface::p2::{DropCurveFail, DropOutcome};
 
         for failed_previous in 0..2 {
             let (mut b, edge, uses, previous) = seam_fixture();
             b.edgeuse_mut(previous[failed_previous])
                 .unwrap()
                 .drop_curve_fail = Some(Box::new(DropCurveFail {
-                fail_status: SM_ERR_INVALID_INPUT,
+                outcome: DropOutcome::Stopped(DropStop::Step(SM_ERR_INVALID_INPUT)),
                 ..DropCurveFail::default()
             }));
             // a neighbour whose trim curve cannot be created swaps nothing (fork 60a8a51)
