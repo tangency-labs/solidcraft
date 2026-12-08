@@ -667,7 +667,31 @@ fn a_line_chain_that_closes_on_its_first_point_ends_the_tool() {
     let (Some(a), Some(b)) = (sk.resolve_point(&format!("{}.start", sk.curves[0].id)), sk.resolve_point(&format!("{}.end", sk.curves[2].id))) else {
         panic!("the ends")
     };
-    assert!((sk.point(a).unwrap() - sk.point(b).unwrap()).len() < 1e-9, "the last line ends on the first point");
+    assert_eq!(a, b, "the last line ends on the first point");
+}
+
+/// A line back onto the chain's start only retraces the first line: the tool stays on.
+#[test]
+fn a_line_back_onto_the_start_of_a_one_line_chain_keeps_the_tool() {
+    let mut h = harness("sketch.line");
+    for at in [[-20.0, -10.0], [20.0, -10.0], [-20.0, -10.0]] {
+        click_at(&mut h, at);
+    }
+    assert_eq!(curves(&h), 2, "{:?}", h.app.status);
+    assert_eq!(tool(&h), Some("sketch.line"));
+}
+
+/// A tangent arc dragged from the chain's last point and let go on its first point closes the
+/// outline too, and ends the tool.
+#[test]
+fn a_dragged_tangent_arc_that_closes_the_chain_ends_the_tool() {
+    let mut h = chain_with_a_line(false);
+    click_at(&mut h, [0.0, 20.0]);
+    assert_eq!(curves(&h), 2);
+    drag_on(&mut h, [0.0, 20.0], [-20.0, 0.0]);
+    assert_eq!(curves(&h), 3, "{:?}", h.app.status);
+    assert!(matches!(sketch(&h).curves[2].kind, CurveKind::Arc { .. }));
+    assert_eq!(tool(&h), None, "the closed outline ends the tool");
 }
 
 /// The same when the closing segment is a tangent arc drawn in the Line tool (#9489).

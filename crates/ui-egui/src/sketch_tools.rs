@@ -1695,14 +1695,14 @@ fn hole_under_cursor(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<Vec<Value
 }
 
 /// A model reference for a hit (for Project and friends).
-/// This click ends its tool: the job is done.
-pub(crate) fn end_tool() {
-    ENDED.with(|e| e.set(true));
-}
-
 /// Did the last click end its tool (the job is done)? Reading it resets it.
 pub(crate) fn take_ended() -> bool {
     ENDED.with(|e| e.replace(false))
+}
+
+/// This click ends its tool: the job is done.
+pub(crate) fn end_tool() {
+    ENDED.with(|e| e.set(true));
 }
 
 /// Start Repair Link for `link` of the sketch being edited: the next model reference clicked

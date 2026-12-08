@@ -298,8 +298,18 @@ pub fn closed(app: &SolveApp, t: &Tool) -> bool {
     let (Some(first), Some(last)) = (t.chain.back.get(1).and_then(|b| b.1.as_deref()), t.chain.curve.as_deref()) else { return false };
     let state = crate::open_meshing::session_world(&app.session);
     let Some(sketch) = app.session.active_sketch.and_then(|s| state.sketch(s)).map(|ss| &ss.sketch) else { return false };
-    let at = |id: String| sketch.resolve_point(&id).and_then(|i| sketch.point(i));
-    matches!((at(format!("{first}.start")), at(format!("{last}.end"))), (Some(a), Some(b)) if a.dist(b) < 1e-9)
+    let (Some(start), Some(end)) = (sketch.resolve_point(&format!("{first}.start")), sketch.resolve_point(&format!("{last}.end"))) else {
+        return false;
+    };
+    // Two lines back onto the start only retrace the first: an outline of lines takes three.
+    let segments = t.chain.back.iter().skip(1).filter_map(|b| b.1.as_deref()).chain([last]);
+    let arc = segments.clone().any(|id| {
+        sketch
+            .curve_index(id)
+            .and_then(|i| sketch.curves.get(i))
+            .is_some_and(|c| !matches!(c.kind, solidcraft_engine::sketch::CurveKind::Line { .. }))
+    });
+    start == end && (arc || segments.count() >= 3)
 }
 
 /// A click while drawing tangent arcs: the arc, by the tangent arc command, tangent to the chain's
