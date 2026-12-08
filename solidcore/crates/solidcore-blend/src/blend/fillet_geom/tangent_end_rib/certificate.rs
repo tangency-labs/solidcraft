@@ -679,7 +679,6 @@ impl Rib<'_, '_> {
     /// ([`Self::path_about`]). `None` also where an end's box ([`End::root`]) is not inside
     /// the path there: its errors are then not proved to be the path's.
     fn path_over(&self, a: &End, b: &End, mid: [f64; 3]) -> Result<Option<Path>> {
-        let tm = 0.5 * (a.t + b.t);
         let h = 0.5 * (b.t - a.t);
         // c(t) = mid + beta (t − t_m) + gamma (t − t_m)², per unknown
         let quad = |ya: f64, ym: f64, yb: f64| {
