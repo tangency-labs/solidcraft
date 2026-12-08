@@ -1388,7 +1388,7 @@ fn own_process_helper_cuts_the_head_on_a_character_after_an_invalid_byte() {
 /// budgets are its own work's, not other tests'.
 #[test]
 fn press_pull_on_the_enclosure_lid_is_prompt() {
-    let Some(own) = in_own_process("boolean_regression_tests::press_pull_on_the_enclosure_lid_is_prompt") else { return };
+    let Some(own) = in_own_process("unit::boolean_regression_tests::press_pull_on_the_enclosure_lid_is_prompt") else { return };
     let mut s = Session::default();
     let script: Value =
         serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/examples/acceptance/sensor_enclosure.json"))).unwrap();
@@ -3784,7 +3784,7 @@ fn vm_kib_bytes(status: &str, key: &str) -> u64 {
 #[test]
 fn own_process_probe_is_isolated() {
     println!("probe-outer {}", std::process::id());
-    let Some(own) = in_own_process("boolean_regression_tests::own_process_probe_is_isolated") else {
+    let Some(own) = in_own_process("unit::boolean_regression_tests::own_process_probe_is_isolated") else {
         println!("probe-parent {}", std::process::id());
         return;
     };
@@ -3796,7 +3796,7 @@ fn own_process_probe_is_isolated() {
 /// any leaked value, including empty, takes the child branch. An open stdin hangs; `/dev/null` skips isolation.
 #[test]
 fn own_process_leaked_env_does_not_hang_or_drop_isolation() {
-    let probe = "boolean_regression_tests::own_process_probe_is_isolated";
+    let probe = "unit::boolean_regression_tests::own_process_probe_is_isolated";
     let spawn = |value: &str, stdin: std::process::Stdio| {
         std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", probe, "--nocapture", "--test-threads=1"])
@@ -3825,7 +3825,7 @@ fn own_process_leaked_env_does_not_hang_or_drop_isolation() {
 #[test]
 #[ignore]
 fn own_process_probe_when_ignored() {
-    let Some(own) = in_own_process("boolean_regression_tests::own_process_probe_when_ignored") else {
+    let Some(own) = in_own_process("unit::boolean_regression_tests::own_process_probe_when_ignored") else {
         println!("ignored-parent");
         return;
     };
@@ -3836,7 +3836,7 @@ fn own_process_probe_when_ignored() {
 /// an ignored test's child is spawned without `--ignored` or `--include-ignored`.
 #[test]
 fn own_process_ignored_child_runs() {
-    let name = "boolean_regression_tests::own_process_probe_when_ignored";
+    let name = "unit::boolean_regression_tests::own_process_probe_when_ignored";
     for flag in ["--ignored", "--include-ignored"] {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([flag, "--exact", name, "--nocapture", "--test-threads=1"])
@@ -3856,7 +3856,7 @@ fn own_process_ignored_child_runs() {
 /// a ~300 MiB high-water gap keeps the 1.1 GiB neighbour from raising the peak by a full gibibyte.
 #[test]
 fn own_process_neighbour_clears_a_high_water_gap() {
-    let name = "boolean_regression_tests::own_process_neighbour_clears_a_high_water_gap";
+    let name = "unit::boolean_regression_tests::own_process_neighbour_clears_a_high_water_gap";
     if std::env::var_os("SOLIDCRAFT_GAP_INNER").is_none() {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name, "--nocapture", "--test-threads=1"])
@@ -3908,7 +3908,7 @@ fn own_process_memory_bound_counts_resident_growth() {
     assert!(own_work_memory_error(0, 0, 1 << 30, 0).is_some());
 }
 
-const PROBE: &str = "boolean_regression_tests::own_process_probe_is_isolated";
+const PROBE: &str = "unit::boolean_regression_tests::own_process_probe_is_isolated";
 
 /// The helper reads both pipes while the child runs: a child that writes far more than a pipe holds
 /// (64 KiB), bytes that are not UTF-8 included, to both of them, neither blocks nor loses output.
@@ -3916,7 +3916,7 @@ const PROBE: &str = "boolean_regression_tests::own_process_probe_is_isolated";
 /// kills it. The limit is only how a hang is noticed.
 #[test]
 fn own_process_helper_drains_large_and_non_utf8_output() {
-    let name = "boolean_regression_tests::own_process_helper_drains_large_and_non_utf8_output";
+    let name = "unit::boolean_regression_tests::own_process_helper_drains_large_and_non_utf8_output";
     if std::env::var_os("SOLIDCRAFT_LARGE_PIPE_PROBE").is_some() {
         use std::io::Write;
         let payload = vec![b'a'; 256 * 1024];
@@ -4078,7 +4078,7 @@ fn own_process_child_with_an_unreadable_proof_fails_and_does_not_respawn() {
 /// 2.1 GiB: the first one's freed neighbour is not counted again in the peak-minus-resident gap.
 #[test]
 fn own_process_second_neighbour_does_not_grow() {
-    let name = "boolean_regression_tests::own_process_second_neighbour_does_not_grow";
+    let name = "unit::boolean_regression_tests::own_process_second_neighbour_does_not_grow";
     if std::env::var_os("SOLIDCRAFT_NEIGHBOUR_INNER").is_none() {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name, "--nocapture", "--test-threads=1"])
