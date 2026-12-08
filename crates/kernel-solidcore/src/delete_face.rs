@@ -586,12 +586,12 @@ pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<Grown> {
         Ok(body) => return Ok(Grown { body, added: Vec::new(), growth: None }),
         Err(e) => e,
     };
-    let Ok(rec) = crate::native::brep_record(body) else { return Err(refused) };
+    let Ok(rec) = crate::native::brep_record_ref(body) else { return Err(refused) };
     let del: BTreeSet<usize> = faces.iter().copied().collect();
     if del.iter().any(|f| *f >= rec.faces.len()) {
         return Err(refused);
     }
-    let rules: [(Growth, &dyn Fn() -> Vec<usize>); 1] = [(Growth::Enclosed, &|| enclosed_faces(&rec, &del))];
+    let rules: [(Growth, &dyn Fn() -> Vec<usize>); 1] = [(Growth::Enclosed, &|| enclosed_faces(rec, &del))];
     for (growth, more) in rules {
         let added = more();
         if added.is_empty() {
@@ -632,10 +632,10 @@ const OPEN_GAP: &str = "the neighbouring faces do not close the gap";
 /// the rest heals. A face is named only once the heal with it has been tried and works; Delete
 /// Face never takes away a face that was not picked. `None` keeps the plain refusal.
 fn open_gap_with_faces_to_add(body: &Body, faces: &[usize]) -> Option<KernelError> {
-    let rec = crate::native::brep_record(body).ok()?;
+    let rec = crate::native::brep_record_ref(body).ok()?;
     let del: BTreeSet<usize> = faces.iter().copied().collect();
     let mut edge_faces: HashMap<u32, Vec<usize>> = HashMap::new();
-    let face_edges: Vec<Vec<u32>> = (0..rec.faces.len()).map(|f| crate::offset::face_edges(&rec, f)).collect();
+    let face_edges: Vec<Vec<u32>> = (0..rec.faces.len()).map(|f| crate::offset::face_edges(rec, f)).collect();
     for (f, edges) in face_edges.iter().enumerate() {
         for e in edges {
             edge_faces.entry(*e).or_default().push(f);
@@ -668,7 +668,7 @@ fn open_gap_with_faces_to_add(body: &Body, faces: &[usize]) -> Option<KernelErro
 
 fn heal_selection(body: &Body, faces: &[usize]) -> Result<Body> {
     body.require_brep("Delete Face")?;
-    let rec = crate::native::brep_record(body)?;
+    let rec = crate::native::brep_record_ref(body)?;
     let n = rec.faces.len();
     if faces.is_empty() {
         return Err(fail("no faces given"));
@@ -684,24 +684,24 @@ fn heal_selection(body: &Body, faces: &[usize]) -> Result<Body> {
     // Classified before any healing: a curved neighbour the healer cannot take goes to fillet
     // removal. A record the healer cannot assemble takes none, so its error stands only when
     // every neighbour is planar.
-    let gap = guard("delete face", || Gap::new(&rec, &del, size, body));
+    let gap = guard("delete face", || Gap::new(rec, &del, size, body));
     // Gap::new fails only where main's healer failed before its first feature heal (no
     // assembly, or no neighbours), so these keep main's order.
     if let Ok(g) = &gap
-        && let Some(healed) = guard("delete face", || heal_features(body, &rec, &del, g))?
+        && let Some(healed) = guard("delete face", || heal_features(body, rec, &del, g))?
     {
         return Ok(healed);
     }
     let takes = |f: usize| gap.as_ref().is_ok_and(|g| g.takes(f));
-    if let Some((f, by)) = curved_neighbour(&rec, &del, takes) {
-        let refused = curved_refusal(&rec, by, f);
-        if del.iter().any(|&g| matches!(surf_of(&rec, g), Some(Surf::Plane { .. }))) {
-            return guard("delete face", || heal_extending_curved(body, &rec, &del))?.ok_or(refused);
+    if let Some((f, by)) = curved_neighbour(rec, &del, takes) {
+        let refused = curved_refusal(rec, by, f);
+        if del.iter().any(|&g| matches!(surf_of(rec, g), Some(Surf::Plane { .. }))) {
+            return guard("delete face", || heal_extending_curved(body, rec, &del))?.ok_or(refused);
         }
         return delete_rounds(body, &del, refused);
     }
-    match guard("delete face", || heal(gap?, &rec, &del, size, body)) {
-        Err(e @ KernelError::Invalid(_)) if round_chain(&rec, &del) => delete_fillet_chain(body, &del)?.ok_or(e),
+    match guard("delete face", || heal(gap?, rec, &del, size, body)) {
+        Err(e @ KernelError::Invalid(_)) if round_chain(rec, &del) => delete_fillet_chain(body, &del)?.ok_or(e),
         outcome => outcome?,
     }
 }
