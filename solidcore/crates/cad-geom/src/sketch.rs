@@ -1,0 +1,302 @@
+//! The maths of a sketch segment ([`Seg2`]) and its plane ([`Plane`]) that a sweep path needs on
+//! plain values: a segment's ends, points, end directions, reversal and polyline, and a plane's
+//! normal and its map of sketch points and directions into space.
+//!
+//! One implementation: the applications' maths crate calls these for the same operations, and the
+//! code moved here unchanged, operation for operation, so results are bit-identical.
+
+use cad_values::{MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Plane, Seg2, Vec2, Vec3};
+
+/// Below this length a vector has no direction (the applications' shared `EPS`, 1e-9 mm).
+pub const DIRECTION_EPS: f64 = 1e-9;
+
+fn len2d(v: Vec2) -> f64 {
+    crate::det::hypot(v.x, v.y)
+}
+
+fn unit2(v: Vec2) -> Option<Vec2> {
+    let l = len2d(v);
+    (l > DIRECTION_EPS && l.is_finite()).then(|| v / l)
+}
+
+fn from_angle(a: f64) -> Vec2 {
+    Vec2::new(crate::det::cos(a), crate::det::sin(a))
+}
+
+fn perp(v: Vec2) -> Vec2 {
+    Vec2::new(-v.y, v.x)
+}
+
+fn lerp2(a: Vec2, b: Vec2, t: f64) -> Vec2 {
+    a + (b - a) * t
+}
+
+pub(crate) fn cross3(a: Vec3, o: Vec3) -> Vec3 {
+    Vec3::new(
+        a.y * o.z - a.z * o.y,
+        a.z * o.x - a.x * o.z,
+        a.x * o.y - a.y * o.x,
+    )
+}
+
+/// The length of `v`, as the square root of its dot product with itself.
+pub(crate) fn len3(v: Vec3) -> f64 {
+    crate::vector::dot(v.into(), v.into()).sqrt()
+}
+
+/// `v` scaled to length one; `None` for a length at or below [`DIRECTION_EPS`] or not finite.
+pub(crate) fn unit3(v: Vec3) -> Option<Vec3> {
+    let l = len3(v);
+    (l > DIRECTION_EPS && l.is_finite()).then(|| v / l)
+}
+
+/// The control points a Bézier segment of degree `n` uses (`p[0..=n]`, `n` held to
+/// 1…[`MAX_BEZIER_DEGREE`]).
+pub fn bezier_controls(n: u8, p: &[Vec2; MAX_BEZIER_CTRL]) -> &[Vec2] {
+    // The clamp keeps the range inside the array, so the whole array is never the answer.
+    p.get(..=(n as usize).clamp(1, MAX_BEZIER_DEGREE))
+        .unwrap_or(p)
+}
+
+/// De Casteljau on plane control points at `t`: the point, and the control points of the parts
+/// before and after it.
+pub fn casteljau(c: &[Vec2], t: f64) -> (Vec2, Vec<Vec2>, Vec<Vec2>) {
+    let mut w = c.to_vec();
+    let mut left = Vec::with_capacity(c.len());
+    let mut right = Vec::with_capacity(c.len());
+    while let Some(first) = w.first().copied() {
+        left.push(first);
+        if let Some(last) = w.last().copied() {
+            right.push(last);
+        }
+        if w.len() == 1 {
+            break;
+        }
+        w = w
+            .windows(2)
+            .map(|x| {
+                if let [a, b] = x {
+                    lerp2(*a, *b, t)
+                } else {
+                    Vec2::ZERO
+                }
+            })
+            .collect();
+    }
+    right.reverse();
+    (left.last().copied().unwrap_or(Vec2::ZERO), left, right)
+}
+
+/// Where the segment starts.
+pub fn seg_start(s: &Seg2) -> Vec2 {
+    match *s {
+        Seg2::Line { a, .. } | Seg2::Conic { a, .. } => a,
+        Seg2::Cubic { p0, .. } => p0,
+        Seg2::Bezier { p, .. } => p[0],
+        Seg2::Arc {
+            center,
+            radius,
+            start,
+            ..
+        } => center + from_angle(start) * radius,
+    }
+}
+
+/// Where the segment ends.
+pub fn seg_end(s: &Seg2) -> Vec2 {
+    match *s {
+        Seg2::Line { b, .. } | Seg2::Conic { b, .. } => b,
+        Seg2::Cubic { p3, .. } => p3,
+        Seg2::Bezier { n, ref p } => bezier_controls(n, p).last().copied().unwrap_or(p[0]),
+        Seg2::Arc {
+            center,
+            radius,
+            start,
+            sweep,
+        } => center + from_angle(start + sweep) * radius,
+    }
+}
+
+/// The point at parameter `t` (0…1).
+pub fn seg_point_at(s: &Seg2, t: f64) -> Vec2 {
+    match *s {
+        Seg2::Line { a, b } => lerp2(a, b, t),
+        Seg2::Arc {
+            center,
+            radius,
+            start,
+            sweep,
+        } => center + from_angle(start + sweep * t) * radius,
+        Seg2::Cubic { p0, p1, p2, p3 } => {
+            let u = 1.0 - t;
+            p0 * (u * u * u) + p1 * (3.0 * u * u * t) + p2 * (3.0 * u * t * t) + p3 * (t * t * t)
+        }
+        Seg2::Conic { a, apex, b, w } => {
+            let u = 1.0 - t;
+            let d = u * u + 2.0 * w * u * t + t * t;
+            (a * (u * u) + apex * (2.0 * w * u * t) + b * (t * t)) / d.max(1e-300)
+        }
+        Seg2::Bezier { n, ref p } => casteljau(bezier_controls(n, p), t).0,
+    }
+}
+
+/// The unit direction the segment leaves its start in (x for a segment with none).
+pub fn seg_start_tangent(s: &Seg2) -> Vec2 {
+    match *s {
+        Seg2::Line { a, b } => unit2(b - a).unwrap_or(Vec2::X),
+        Seg2::Arc { start, sweep, .. } => perp(from_angle(start)) * sweep.signum(),
+        Seg2::Cubic { p0, p1, p2, .. } => {
+            unit2(p1 - p0).or_else(|| unit2(p2 - p0)).unwrap_or(Vec2::X)
+        }
+        Seg2::Conic { a, apex, b, .. } => {
+            unit2(apex - a).or_else(|| unit2(b - a)).unwrap_or(Vec2::X)
+        }
+        Seg2::Bezier { n, ref p } => {
+            let c = bezier_controls(n, p);
+            let first = c.first().copied().unwrap_or(p[0]);
+            c.iter()
+                .skip(1)
+                .find_map(|q| unit2(*q - first))
+                .unwrap_or(Vec2::X)
+        }
+    }
+}
+
+/// The unit direction the segment arrives at its end in (x for a segment with none).
+pub fn seg_end_tangent(s: &Seg2) -> Vec2 {
+    match *s {
+        Seg2::Line { a, b } => unit2(b - a).unwrap_or(Vec2::X),
+        Seg2::Arc { start, sweep, .. } => perp(from_angle(start + sweep)) * sweep.signum(),
+        Seg2::Cubic { p1, p2, p3, .. } => {
+            unit2(p3 - p2).or_else(|| unit2(p3 - p1)).unwrap_or(Vec2::X)
+        }
+        Seg2::Conic { a, apex, b, .. } => {
+            unit2(b - apex).or_else(|| unit2(b - a)).unwrap_or(Vec2::X)
+        }
+        Seg2::Bezier { n, ref p } => {
+            let c = bezier_controls(n, p);
+            let last = c.last().copied().unwrap_or(p[0]);
+            c.iter()
+                .rev()
+                .skip(1)
+                .find_map(|q| unit2(last - *q))
+                .unwrap_or(Vec2::X)
+        }
+    }
+}
+
+/// The segment the other way round.
+pub fn seg_reversed(s: &Seg2) -> Seg2 {
+    match *s {
+        Seg2::Line { a, b } => Seg2::Line { a: b, b: a },
+        Seg2::Arc {
+            center,
+            radius,
+            start,
+            sweep,
+        } => Seg2::Arc {
+            center,
+            radius,
+            start: start + sweep,
+            sweep: -sweep,
+        },
+        Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic {
+            p0: p3,
+            p1: p2,
+            p2: p1,
+            p3: p0,
+        },
+        Seg2::Conic { a, apex, b, w } => Seg2::Conic {
+            a: b,
+            apex,
+            b: a,
+            w,
+        },
+        Seg2::Bezier { n, ref p } => {
+            let mut q = *p;
+            let k = (n as usize).clamp(1, MAX_BEZIER_DEGREE);
+            if let Some(r) = q.get_mut(..=k) {
+                r.reverse();
+            }
+            Seg2::Bezier { n, p: q }
+        }
+    }
+}
+
+/// How many chords (fractional) keep a polyline of the segment within `tol` of it.
+pub fn seg_chords(s: &Seg2, tol: f64) -> f64 {
+    // A chord over 1/k of t strays at most an eighth of the second derivative's bound over k².
+    let bound = |d2: f64| (d2 / (8.0 * tol)).sqrt();
+    match *s {
+        Seg2::Line { .. } => 1.0,
+        Seg2::Arc { radius, sweep, .. } => {
+            sweep.abs()
+                / if tol < radius {
+                    2.0 * crate::det::acos((1.0 - tol / radius).clamp(-1.0, 1.0))
+                } else {
+                    std::f64::consts::TAU / 8.0
+                }
+        }
+        Seg2::Cubic { p0, p1, p2, p3 } => {
+            bound(len2d(p0 - p1 * 2.0 + p2).max(len2d(p1 - p2 * 2.0 + p3)) * 6.0)
+        }
+        Seg2::Conic { a, apex, b, w } => bound(len2d(a - apex * 2.0 + b) * 2.0 * w.max(1.0)),
+        Seg2::Bezier { n, ref p } => {
+            // Second derivative ≤ n(n−1) × the largest second difference of the controls.
+            let c = bezier_controls(n, p);
+            bound(
+                c.windows(3)
+                    .map(|w| {
+                        if let [a, b, c] = w {
+                            len2d(*a - *b * 2.0 + *c)
+                        } else {
+                            0.0
+                        }
+                    })
+                    .fold(0.0, f64::max)
+                    * f64::from(n)
+                    * (f64::from(n) - 1.0),
+            )
+        }
+    }
+}
+
+/// Points along the segment from its start to its end, every chord within `tol` of it.
+pub fn seg_polyline(s: &Seg2, tol: f64) -> Vec<Vec2> {
+    if let Seg2::Line { a, b } = *s {
+        return vec![a, b];
+    }
+    let tol = if let Seg2::Arc { radius, .. } = *s {
+        tol.max(radius.abs() * 1e-6)
+    } else {
+        tol
+    }
+    .max(1e-9);
+    let n = (seg_chords(s, tol).ceil() as usize).clamp(2, 4096);
+    (0..=n)
+        .map(|i| seg_point_at(s, i as f64 / n as f64))
+        .collect()
+}
+
+/// The plane through `origin` with the given axes, re-orthonormalised; `None` if degenerate.
+pub fn plane_new(origin: Vec3, x: Vec3, y: Vec3) -> Option<Plane> {
+    let x = unit3(x)?;
+    let n = unit3(cross3(x, y))?;
+    let y = unit3(cross3(n, x))?;
+    origin.is_finite().then_some(Plane { origin, x, y })
+}
+
+/// The plane's normal, x × y.
+pub fn plane_normal(p: &Plane) -> Vec3 {
+    cross3(p.x, p.y)
+}
+
+/// The sketch point `q` in space.
+pub fn plane_to_world(p: &Plane, q: Vec2) -> Vec3 {
+    p.origin + p.x * q.x + p.y * q.y
+}
+
+/// The sketch direction `d` in space.
+pub fn plane_dir_to_world(p: &Plane, d: Vec2) -> Vec3 {
+    p.x * d.x + p.y * d.y
+}

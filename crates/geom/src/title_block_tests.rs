@@ -63,7 +63,7 @@ fn text_of(cell: &Cell) -> &TextCell {
 fn the_default_geometry_validates_and_its_cells_tile_the_block() {
     let block = default_block();
     block.validate().unwrap();
-    assert_eq!(block.cells.len(), 18);
+    assert_eq!(block.cells.len(), 19);
     let area: f64 = block.cells.iter().map(|c| c.rect(Vec2::ZERO).size()).map(|s| s.x * s.y).sum();
     assert_eq!((area, 180.0 * 61.0), (10980.0, 10980.0));
     // Each text cell's value box holds one line of its cap height, centred, its descenders above the
@@ -130,26 +130,27 @@ fn the_default_block_has_the_iso_7200_cells_above_the_rest() {
     assert_eq!(content("scale"), [field(Source::Sheet, "scale")]);
     assert_eq!(content("language"), [field(Source::Drawing, "language")]);
     assert_eq!(content("revision"), [field(Source::Revision, "revision")]);
+    assert_eq!(content("units"), [field(Source::Drawing, "units")]);
     for typed in ["document_type", "document_status", "department"] {
         assert!(content(typed).is_empty(), "{typed}");
     }
-    let labels: Vec<_> = ["scale", "document_type", "document_status", "language", "revision", "department"]
+    let labels: Vec<_> = ["scale", "document_type", "document_status", "language", "revision", "units", "department"]
         .map(|name| block.cells.iter().find(|c| c.name == name).and_then(|c| c.label.as_ref()).map(|l| l.text.clone()))
         .into_iter()
         .collect();
-    let expected = ["Scale", "Document type", "Document status", "Language", "Revision", "Department"].map(|t| Some(t.to_string()));
+    let expected = ["Scale", "Document type", "Document status", "Language", "Revision", "Dimensions in", "Department"].map(|t| Some(t.to_string()));
     assert_eq!(labels, expected);
-    // All six lie in the row from 49 to 61 mm, side by side across the block.
+    // All seven lie in the row from 49 to 61 mm, side by side across the block.
     let mut row: Vec<[f64; 4]> = block.cells.iter().filter(|c| c.rect_mm[1] == 49.0).map(|c| c.rect_mm).collect();
     row.sort_by(|a, b| a[0].total_cmp(&b[0]));
-    assert_eq!(row.len(), 6);
+    assert_eq!(row.len(), 7);
     assert!(row.iter().all(|r| r[3] == 61.0));
-    assert_eq!((row[0][0], row[5][2]), (-180.0, 0.0));
+    assert_eq!((row[0][0], row[6][2]), (-180.0, 0.0));
     assert!(row.windows(2).all(|w| w[0][2] == w[1][0]));
     // Each lays out on A4 upright and A3 flat, with its label above a value box of its own.
     for sheet in [iso(PaperSize::A4, Orientation::Portrait), iso(PaperSize::A3, Orientation::Landscape)] {
         let layout = block.layout(&sheet).unwrap();
-        for name in ["scale", "document_type", "document_status", "language", "revision", "department"] {
+        for name in ["scale", "document_type", "document_status", "language", "revision", "units", "department"] {
             let placed = cell_named(&block, &layout, name);
             assert!(placed.label_at.is_some() && placed.value_box.size().x >= 8.0, "{name}: {placed:?}");
         }
@@ -163,7 +164,7 @@ fn on_a3_landscape_the_block_sits_on_the_drawing_borders_lower_right_corner() {
     assert_eq!(layout.outline, rect(230.0, 10.0, 410.0, 71.0));
     assert_eq!(layout.outline.size().x, 180.0);
     assert_eq!((layout.outline_line_mm, layout.cell_line_mm), (0.7, 0.35));
-    assert_eq!(layout.cells.len(), 18);
+    assert_eq!(layout.cells.len(), 19);
     // The title cell, on the outline at its left and bottom (0.35 mm in), a cell line at its right
     // and top (0.175 in): its label's baseline 1 + 2.5 mm below its top's inner edge, its value box
     // 1 mm in from the lines' inner edges and 1 mm under the label.
@@ -641,6 +642,7 @@ fn the_built_in_blocks_cells() {
         "document_status",
         "language",
         "revision",
+        "units",
         "department",
     ];
     assert_eq!(names, expected);
@@ -665,7 +667,7 @@ fn the_built_in_blocks_lines_on_a3() {
     let drawn: Vec<(Vec<[f64; 4]>, bool, f64)> = group
         .items
         .iter()
-        .take(15)
+        .take(16)
         .map(|item| match item {
             Item::Stroke { path, closed, width_mm, .. } => {
                 (path.iter().map(|s| [s.start().x, s.start().y, s.end().x, s.end().y]).collect(), *closed, *width_mm)
@@ -691,9 +693,10 @@ fn the_built_in_blocks_lines_on_a3() {
         line(348.0, 24.0, 348.0, 34.0),
         line(362.0, 59.0, 362.0, 71.0),
         line(380.0, 24.0, 380.0, 59.0),
+        line(388.0, 59.0, 388.0, 71.0),
     ];
     assert_eq!(drawn, expected);
-    assert_eq!(group.records(), 34);
+    assert_eq!(group.records(), 36);
     let size_mm = Vec2::new(420.0, 297.0);
     crate::paper::Scene::new(size_mm, vec![group]).validate().unwrap();
 }
@@ -753,8 +756,8 @@ fn the_built_in_blocks_projection_cell_holds_the_3_5_mm_symbol() {
     assert!(near(cell.value_box, rect(381.175, 45.175, 408.65, 54.325)), "{:?}", cell.value_box);
     assert_eq!(cell.symbol_mm, Some(3.5));
     assert_eq!(layout.cells.iter().filter(|c| c.symbol_mm.is_some()).count(), 1);
-    // The layout draws only the block's lines: the outline and fourteen more. The symbol is the drawing's.
-    assert_eq!(layout.paper(7).items.len(), 15);
+    // The layout draws only the block's lines: the outline and fifteen more. The symbol is the drawing's.
+    assert_eq!(layout.paper(7).items.len(), 16);
     assert_eq!(serde_json::to_value(&block.cells[11].kind).unwrap(), json!("projection_symbol"));
     for fixed in [json!("first_angle_symbol"), json!({"projection_symbol": "first"})] {
         assert!(serde_json::from_value::<CellKind>(fixed.clone()).is_err(), "{fixed}");

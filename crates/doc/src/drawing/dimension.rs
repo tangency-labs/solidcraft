@@ -78,7 +78,7 @@ use serde::{Deserialize, Serialize};
 use solidcraft_geom::drawing_view::{Invalid, is_paper_coordinate};
 use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::brep::{Curve, Frame, Loop};
+use solidcraft_kernel::api::record::brep::{Curve, Frame};
 
 use super::coverage::{edge_makers, face_maker};
 use super::length_format::{LengthFormat, fractional_inches};
@@ -769,14 +769,12 @@ impl Document {
         let b = picker.state.bodies.get(body).ok_or_else(|| DocError::Invalid("the body picked no longer exists".into()))?;
         let not_straight = || DocError::Invalid(format!("edge {edge} of `{}` isn't straight: give a straight edge", b.name));
         // The model's edges are listed in the record's order, so the pick's index is the record's.
-        let record = b.body.record();
-        let line = record
-            .edges
-            .get(edge)
-            .filter(|e| matches!(e.curve, solidcraft_kernel::api::record::brep::Curve::Line { .. }))
-            .ok_or_else(not_straight)?;
-        let vertex = |v: u32| usize::try_from(v).ok().and_then(|v| record.vertices.get(v)).map(|v| Vec3::from(v.point));
-        let [Some(start), Some(end)] = line.vertices.map(vertex) else { return Err(not_straight()) };
+        if !b.body.edge_exact(edge).is_some_and(|e| matches!(e.curve, solidcraft_kernel::api::record::brep::Curve::Line { .. })) {
+            return Err(not_straight());
+        }
+        let ends = b.body.topology().edge_vertices(edge).ok_or_else(not_straight)?;
+        let vertex = |v: u32| usize::try_from(v).ok().and_then(|v| b.body.vertex_point(v));
+        let [Some(start), Some(end)] = ends.map(vertex) else { return Err(not_straight()) };
         let frame = self.body_frame_at(b, path)?;
         Ok([apply_point(&frame, start), apply_point(&frame, end)])
     }
@@ -788,14 +786,14 @@ impl Document {
         let (body, edge) = picker.edge(pick)?;
         let (body_name, candidates) = {
             let b = picker.state.bodies.get(body).ok_or_else(|| DocError::Invalid("the body picked no longer exists".into()))?;
-            let record = b.body.record();
-            let ends = record.edges.get(edge).ok_or_else(|| DocError::Invalid(format!("edge {edge} of `{}` no longer exists", b.name)))?.vertices;
+            let topology = b.body.topology();
+            let ends = topology.edge_vertices(edge).ok_or_else(|| DocError::Invalid(format!("edge {edge} of `{}` no longer exists", b.name)))?;
             if ends[0] == ends[1] {
                 return Err(DocError::Invalid(format!("edge {edge} of `{}` is closed and has no ends", b.name)));
             }
             let named = BodyEdges::new(b);
             let candidates: [Vec<usize>; 2] = ends.map(|v| {
-                record.edges.iter().enumerate().filter(|(i, e)| e.vertices.contains(&v) && named.name(*i).is_some()).map(|(i, _)| i).collect()
+                (0..topology.edge_count()).filter(|&i| topology.edge_vertices(i).is_some_and(|e| e.contains(&v)) && named.name(i).is_some()).collect()
             });
             (b.name.clone(), candidates)
         };
@@ -2317,7 +2315,7 @@ fn axis_refusal(why: solidcraft_kernel::affine::AxisRefusal) -> DocError {
 
 /// The faces of `b` that `name` finds: the ones with that name, else the pieces of it; and whether
 /// it found one face by exact history.
-fn faces_named(b: &ModelBody, name: &str) -> (Vec<usize>, bool) {
+pub(crate) fn faces_named(b: &ModelBody, name: &str) -> (Vec<usize>, bool) {
     let named: Vec<usize> = (0..b.body.face_count()).filter(|f| face_has_name(b, *f, name)).collect();
     match named.as_slice() {
         [f] => {
@@ -2357,14 +2355,10 @@ fn surface_tolerance(b: &ModelBody) -> f64 {
 /// each once. None when the faces close up on their own, as a whole sphere's do: its seam's and
 /// its poles' uses are all its own. Read off the record's topology, so exact.
 fn rim(b: &ModelBody, faces: &[usize]) -> Vec<usize> {
-    let record = b.body.record();
-    let edges = faces.iter().filter_map(|f| record.faces.get(*f)).flat_map(|f| &f.loops).flat_map(|l| match l {
-        Loop::Edges { edges } => edges.as_slice(),
-        Loop::Vertex { .. } => [].as_slice(),
-    });
-    let bounds =
-        |e: &usize| record.edges.get(*e).is_some_and(|edge| edge.uses.len() < 2 || edge.uses.iter().any(|u| !faces.contains(&(u.face as usize))));
-    let mut rim: Vec<usize> = edges.map(|u| u.edge as usize).filter(bounds).collect();
+    let topology = b.body.topology();
+    let edges = faces.iter().filter_map(|f| topology.face_edge_loops(*f)).flatten().flatten();
+    let bounds = |e: &usize| topology.edge_uses(*e).is_some_and(|mut uses| uses.len() < 2 || uses.any(|u| !faces.contains(&(u.face as usize))));
+    let mut rim: Vec<usize> = edges.map(|(edge, _)| edge as usize).filter(bounds).collect();
     rim.sort_unstable();
     rim.dedup();
     rim
