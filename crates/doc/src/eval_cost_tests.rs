@@ -44,6 +44,8 @@ pub(crate) struct Counts {
     pub mesh_digested: usize,
     pub joint_faces: usize,
     pub faces_at: usize,
+    /// Kernel asks [`ModelBody::smooth_edges`] made for the edges it did not know yet.
+    pub smooth_edges: usize,
     pub measures: usize,
     pub body_searches: usize,
     pub feature_searches: usize,
@@ -102,6 +104,7 @@ thread_local! {
             mesh_digested: 0,
             joint_faces: 0,
             faces_at: 0,
+            smooth_edges: 0,
             measures: 0,
             body_searches: 0,
             feature_searches: 0,
@@ -236,6 +239,7 @@ pub(crate) fn add(delta: Counts) {
         mesh_digested,
         joint_faces,
         faces_at,
+        smooth_edges,
         measures,
         body_searches,
         feature_searches,
@@ -280,6 +284,7 @@ pub(crate) fn add(delta: Counts) {
         c.mesh_digested += mesh_digested;
         c.joint_faces += joint_faces;
         c.faces_at += faces_at;
+        c.smooth_edges += smooth_edges;
         c.measures += measures;
         c.body_searches += body_searches;
         c.feature_searches += feature_searches;
@@ -512,6 +517,66 @@ fn face_measurements_are_bounded_and_take_any_tolerance() {
         assert!((measured_area(&body, 1e-3) - 2200.0).abs() < 1e-6);
     });
     assert_eq!(work.faces_at, 1, "a dropped measurement is made again, once: {work:?}");
+}
+
+/// A point inside display edge `edge` of `body`: halfway along a straight edge, or a middle
+/// vertex of a curved one (its polyline's vertices lie on the curve).
+fn inside_edge(body: &ModelBody, edge: usize) -> Vec3 {
+    let mesh = body.mesh();
+    match mesh.edges.get(edge).map(Vec::as_slice) {
+        Some([a, b]) => a.lerp(*b, 0.5),
+        Some(points) => points.get(points.len() / 2).copied().unwrap_or_default(),
+        None => Vec3::ZERO,
+    }
+}
+
+/// A Fillet dialog with a picked face asks which of the face's edges are smooth joins at every
+/// frame it draws: the kernel is asked once per edge, snapshots share the answers, and a replaced
+/// body never answers with the old one's.
+#[test]
+fn smooth_edges_are_worked_out_once_per_body() {
+    let block = kernel::box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 20.0)).unwrap();
+    let rounded = kernel::fillet(&block, &[Vec3::new(20.0, 20.0, 10.0)], 5.0).unwrap();
+    let mut state = ModelState::default();
+    state.bodies.push(ModelBody::new("Block".into(), rounded.clone(), 0));
+    let snapshot = state.clone();
+    let body = &state.bodies[0];
+    let edges: Vec<usize> = (0..body.mesh().edges.len()).collect();
+    let direct = kernel::smooth_picks(&rounded, &edges.iter().map(|&e| inside_edge(body, e)).collect::<Vec<_>>()).unwrap();
+    assert!(direct.contains(&true) && direct.contains(&false), "the round meets its sides smoothly and the rest sharply: {direct:?}");
+
+    let (first, half) = edges.split_at(edges.len() / 2);
+    let work = counted(|| {
+        assert_eq!(body.smooth_edges(first, |e| inside_edge(body, e)).as_deref(), Some(&direct[..first.len()]));
+        for _ in 0..8 {
+            assert_eq!(body.smooth_edges(first, |e| inside_edge(body, e)).as_deref(), Some(&direct[..first.len()]));
+            let shared = &snapshot.bodies[0];
+            assert_eq!(shared.smooth_edges(first, |e| inside_edge(shared, e)).as_deref(), Some(&direct[..first.len()]));
+        }
+    });
+    assert_eq!(work.smooth_edges, 1, "every frame and every snapshot shares one ask: {work:?}");
+
+    // Edges not asked about yet are the only ones the kernel is asked for.
+    let work = counted(|| {
+        for _ in 0..3 {
+            assert_eq!(body.smooth_edges(&edges, |e| inside_edge(body, e)), Some(direct.clone()));
+            assert_eq!(body.smooth_edges(half, |e| inside_edge(body, e)).as_deref(), Some(&direct[first.len()..]));
+        }
+    });
+    assert_eq!(work.smooth_edges, 1, "{work:?}");
+
+    // Body is public; a clone's old answers must never mask a direct replacement.
+    state.bodies[0].body = block.clone();
+    let replaced = &state.bodies[0];
+    let sharp = kernel::smooth_picks(&block, &[Vec3::new(20.0, 20.0, 10.0)]).unwrap();
+    let work = counted(|| {
+        for _ in 0..3 {
+            assert_eq!(replaced.smooth_edges(&[0], |_| Vec3::new(20.0, 20.0, 10.0)), Some(sharp.clone()));
+            let shared = &snapshot.bodies[0];
+            assert_eq!(shared.smooth_edges(&edges, |e| inside_edge(shared, e)), Some(direct.clone()));
+        }
+    });
+    assert_eq!(work.smooth_edges, 1, "only the replaced body is asked again, and the snapshot keeps its own: {work:?}");
 }
 
 /// `parts` imported files of two boxes each, every one in its own component placed away from
@@ -2025,6 +2090,7 @@ fn a_revolve_to_its_own_part_keeps_its_result_when_another_part_moves() {
         symmetric: false,
         convention: Default::default(),
         join_profile_arcs: false,
+        join_profile_curves: false,
         to: Some(serde_json::from_value(serde_json::json!([5.0, 5.0, 4.0])).unwrap()),
     };
     let revolve = add_named(&mut doc, kind);
@@ -4500,6 +4566,7 @@ fn a_flange_lays_its_sheet_out_once() {
         corner_relief_shape: None,
         corner_relief: None,
         height_from: None,
+        profile: None,
         bend_relief_shape: None,
         corners: Vec::new(),
         offset: None,
@@ -7636,6 +7703,7 @@ fn editing_external_sketch_line_axis_invalidates_revolve_and_pattern_cache() {
                 symmetric: false,
                 convention: Default::default(),
                 join_profile_arcs: false,
+                join_profile_curves: false,
                 to: None,
             },
             Some("RevB"),
@@ -7705,6 +7773,7 @@ fn editing_external_sketch_line_axis_invalidates_revolve_and_pattern_cache() {
                 symmetric: false,
                 convention: Default::default(),
                 join_profile_arcs: false,
+                join_profile_curves: false,
                 to: None,
             },
             Some("RevC"),
@@ -9908,6 +9977,7 @@ fn capture_position_flushes_joints_for_foreign_revolve_axis_in_adopt() {
                 symmetric: false,
                 convention: Default::default(),
                 join_profile_arcs: false,
+                join_profile_curves: false,
                 to: None,
             },
             Some("RevRoot"),
@@ -11664,7 +11734,13 @@ fn cross_component_thin_extrude_recomputes_and_matches_fresh() {
                 extent: serde_json::from_value(serde_json::json!({"distance": "5"})).unwrap(),
                 operation: Operation::NewBody,
                 targets: Vec::new(),
-                thin: Some(ThinWall { curves: vec!["l".into()], thickness: "2".into(), side: ThinSide::Center, thickness2: None }),
+                thin: Some(ThinWall {
+                    curves: vec!["l".into()],
+                    thickness: "2".into(),
+                    side: ThinSide::Center,
+                    thickness2: None,
+                    whole_curves: false,
+                }),
             },
             None,
         )

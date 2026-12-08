@@ -91,8 +91,8 @@ use crate::blend::blend_corner::{BlendCorner, BlendCornerEvent};
 use crate::blend::blend_refusal::{BlendRefusal, SetbackTooLongWhy, SetbackTooShortWhy};
 use crate::blend::blend_setback::{
     bisect_thousandths, certified_scale, containment_kept, distances, fill_hole_counted,
-    fill_hole_probe, model_end_reversal, model_rounds, spring_curve, unequal_radii, Edge, Face,
-    FaceKind, FacePlane, Fill, FillStats, Probe, Round, SpringCurve,
+    fill_hole_probe, model_end_reversal, model_rounds, past_crossing, same_nurb_form, spring_curve,
+    unequal_radii, Edge, Face, FaceKind, FacePlane, Fill, FillStats, Probe, Round, SpringCurve,
 };
 use crate::blend::fillet_corner::p1::{face_by_two_edgeuses, test_g1_continuity};
 use crate::blend::fillet_corner::p3::{CornerPatchEnv, FilletCorner, FilletCornerKind};
@@ -206,6 +206,12 @@ pub struct SetbackCorner {
     /// so that its vertices can be placed), and [`build_setback_fill`] refuses it once the far
     /// corners' cuts on the rounds' rails are seen, naming the lesser bound.
     pub asked_overlap: Option<f64>,
+    /// Not the fork: a setback asked at a planar G1 corner that its model's rounds
+    /// (`certified_scale`) certify only grown. The corner is made at the grown setbacks, and
+    /// [`build_setback_fill`] refuses the one asked, naming the setback its real rounds' fill
+    /// certifies (the model's, or its next thousandth, or the growth's), so that the setback
+    /// named builds when asked for.
+    pub model_named: Option<f64>,
     /// Not the fork (solidcore#2343 (d)): beside a curved face, the spring curves the corner
     /// checked against its faces' other edges, one per face, at the setbacks it is built
     /// with (`corner_springs`, made again where the fill is kept, from the same vertices);
@@ -234,6 +240,7 @@ impl Default for SetbackCorner {
             room: Vec::new(),
             least: Vec::new(),
             asked_overlap: None,
+            model_named: None,
             springs: Vec::new(),
             fill: None,
             open: false,
@@ -1197,7 +1204,10 @@ fn set_backs(
             if a.setback + a.ease >= r - tol {
                 fits = false;
             }
-            if a.setback < least_i - tol {
+            // planar, the least is where the rails cross (`distances`' closed form, to its
+            // rounding), and a setback there leaves no corner region between them: it must be
+            // past it (`past_crossing`)
+            if a.setback < least_i - tol || (!curved && a.setback < past_crossing(least_i)) {
                 short = true;
             }
             *sb = a.setback;
@@ -1552,7 +1562,7 @@ pub fn make_setback_topology(
                 most = smax(most, l);
             }
             return Ok(Err(SetbackRefusal::not_built(format!(
-                "Fillet Error: a setback of {} stops short of where the rails of the rounds beside an edge cross it, {} from the vertex",
+                "Fillet Error: a setback of {} does not reach past where the rails of the rounds beside an edge cross it, {} from the vertex",
                 fmt_g(a.setback),
                 fmt_g(most)
             ))
@@ -1571,8 +1581,10 @@ pub fn make_setback_topology(
     // a G1 fill is taken only certified convex: the least scale of the setbacks at which it
     // is (CertifiedScale). The rule's grow to it, each held at its room less the rule's
     // quarter radius (the others growing on); refused, naming them, where none within the
-    // rooms certifies. One asked for that is too short is refused, naming the setback that
-    // builds (or that none does, where that one does not fit with its ease). Beside a curved
+    // rooms certifies. One asked for that is too short is made at the grown setbacks and
+    // refused once their fill on the real rounds names the setback that builds
+    // (`SetbackCorner::model_named`); where that one does not fit with its ease, refused
+    // here, naming none. Beside a curved
     // face they grow with the real rounds instead (build_setback_fill). A corner left open
     // is not filled: its fill is not certified, nor its setbacks grown (the fork's ef57570).
     if sb.fill_order == 1
@@ -1623,36 +1635,22 @@ pub fn make_setback_topology(
                     fits_room = false;
                 }
             }
-            let builds = if fits_room {
-                scale.scale * a.setback
-            } else {
-                0.0
-            };
-            let why = if fits_room {
-                format!(
-                    "Fillet Error: a setback of {} is too short for the setback corner's fill to stay convex: a setback of {} builds it",
-                    fmt_g(a.setback),
-                    fmt_g(builds)
-                )
-            } else {
-                format!(
-                    "Fillet Error: a setback of {} is too short for the setback corner's fill to stay convex, and the {} that would be does not fit on its edges",
-                    fmt_g(a.setback),
-                    fmt_g(scale.scale * a.setback)
-                )
-            };
-            let refusal = SetbackRefusal::no_room(why, Some(builds));
-            // as data where a setback builds: the least one (none fits otherwise, so none
-            // is named)
-            return Ok(Err(if fits_room {
-                refusal.typed(BlendRefusal::SetbackTooShort {
-                    vertex: vtx,
-                    least: builds,
-                    why: SetbackTooShortWhy::ConvexFill,
-                })
-            } else {
-                refusal
-            }));
+            // none that would build fits: refused here, naming none
+            if !fits_room {
+                return Ok(Err(SetbackRefusal::no_room(
+                    format!(
+                        "Fillet Error: a setback of {} is too short for the setback corner's fill to stay convex, and the {} that would be does not fit on its edges",
+                        fmt_g(a.setback),
+                        fmt_g(scale.scale * a.setback)
+                    ),
+                    Some(0.0),
+                )));
+            }
+            // the corner is made at the grown setbacks, and refused once their fill on the
+            // real rounds names the setback that builds (`build_setback_fill`): the model's
+            // certificate alone named setbacks the real fill is not certified at (the r5 box
+            // corner's 5.935005935, asked 5.000005)
+            sb.model_named = Some(a.setback);
         }
         for (s, &m) in sbs.iter_mut().zip(&most) {
             *s = smin(scale.scale * *s, m);
@@ -2119,6 +2117,10 @@ struct Growth<'a> {
     planes: &'a CornerPlanes,
     tol: f64,
     ordered_planar_g1: bool,
+    /// The planar G1 corner's whose setbacks were grown on the model's rounds
+    /// (`certified_scale`) before its fill (equal radii, or one asked,
+    /// [`SetbackCorner::model_named`]), so `grow_curved` asks its next thousandth first.
+    model_grown: bool,
     /// The setbacks it grows from (the rule's, or the one asked for).
     base: Vec<f64>,
     /// The most each may grow to: for rule setbacks, the lesser of its room less the rule's
@@ -2194,8 +2196,10 @@ impl Growth<'_> {
         }
     }
 
-    /// The fork's `trial`: the fill at `scale` times the base (`FillHoleProbe`, from the
-    /// least degree up); `None` where its vertices are not placed or it is refused. A failing
+    /// The fork's `trial`: whether the fill at `scale` times the base is certified
+    /// (`FillHoleProbe`); false where its vertices are not placed or it is refused. Between
+    /// planes it stops at the first certified degree (`Probe::certify_only`): the growth
+    /// reads only the verdict and fills the hole once at the setbacks it names. A failing
     /// call within it is that call's error.
     fn trial<S: SetbackSolvers>(
         &self,
@@ -2203,9 +2207,9 @@ impl Growth<'_> {
         corner: &mut FilletCorner,
         solvers: &mut S,
         scale: f64,
-    ) -> Result<Option<Fill>> {
+    ) -> Result<bool> {
         let Some((surfaces, sides)) = self.place(pseudo, corner, solvers, scale)? else {
-            return Ok(None);
+            return Ok(false);
         };
         let rounds = rounds_of(&surfaces, &sides);
         // certified by more than its rounding, so that the setback the growth names builds
@@ -2213,6 +2217,7 @@ impl Growth<'_> {
         let mut probe = Probe {
             fill: true,
             rounding_margin: true,
+            certify_only: true,
             ..Probe::default()
         };
         match fill_hole_probe(
@@ -2223,8 +2228,8 @@ impl Growth<'_> {
             &mut probe,
             &mut FillStats::default(),
         ) {
-            Ok(fill) => Ok(Some(fill)),
-            Err(refusal) if refusal.reason.is_some() => Ok(None),
+            Ok(_) => Ok(true),
+            Err(refusal) if refusal.reason.is_some() => Ok(false),
             Err(refusal) => Err(refusal.error),
         }
     }
@@ -2235,10 +2240,12 @@ impl Growth<'_> {
 /// the fill is certified, with the real rounds: each trial moves the setback vertices
 /// ([`SetbackSolvers::calc_set_back_vert`] at the scaled setbacks, each held at its `most`:
 /// its room less a quarter radius, and its rails' certified reach less the ease where a far
-/// corner cuts them, #13647) and fills the hole from the least degree up. Twice them first,
-/// then the planar search's bisection on the grid of thousandths (`certified_scale`, the
-/// fork's 20b1c01, where 37c9e1d bisected to `1e-2`): the smallest certifying scale whose
-/// neighbour below fails, in at most 11 trials. A trial is certified only by more than its
+/// corner cuts them, #13647) and fills the hole from the least degree up. Where the model's
+/// rounds grew them already (`Growth::model_grown`), their next thousandth first, the answer
+/// where it certifies. Else twice them, then the planar search's bisection on the grid of
+/// thousandths (`certified_scale`, the fork's 20b1c01, where 37c9e1d bisected to `1e-2`): the
+/// smallest certifying scale whose neighbour below fails, in at most 11 trials (12 where the
+/// next thousandth was asked first). A trial is certified only by more than its
 /// certificate's rounding bound (`Probe::rounding_margin`, #2243), so that the corner built
 /// afresh there, as the caller builds it or a caller asking that setback would, is certified
 /// too. None up to twice them: refused, naming none; where the rails' reach
@@ -2256,7 +2263,13 @@ fn grow_curved<S: SetbackSolvers>(
     curved: bool,
     hi_scale: f64,
 ) -> Result<core::result::Result<Ends, SetbackRefusal>> {
-    if growth.trial(pseudo, corner, solvers, 2.0)?.is_none() {
+    // The equal-radius planar G1 corner's setbacks were grown on the model's rounds
+    // (`certified_scale`) before its fill: the fill on its real rounds is asked first at the
+    // grid's next thousandth (1, the setbacks themselves, was refused). Certified there, that
+    // is the search's answer (the smallest certifying scale whose neighbour below fails), in
+    // one trial instead of eleven (the r5 box corner's grew 2.6 s to 5.9409, at 1.001).
+    let next = growth.model_grown && growth.trial(pseudo, corner, solvers, 1.001)?;
+    if !next && !growth.trial(pseudo, corner, solvers, 2.0)? {
         if let Some(reach) = growth.rail_bound {
             let why = if let Some(a) = asked {
                 format!(
@@ -2300,10 +2313,13 @@ fn grow_curved<S: SetbackSolvers>(
     // from 1 (the fill at the setbacks themselves, refused) and 2. Each trial holds every
     // setback at its `most`, so a scale past the rails' reach tries the fill at that reach.
     let top = (hi_scale * 1000.0) as i32;
-    let hi = bisect_thousandths(1000, top, |i| {
-        let at = growth.trial(pseudo, corner, solvers, f64::from(i) / 1000.0)?;
-        Ok::<bool, SolidError>(at.is_some())
-    })?;
+    let hi = if next {
+        1001
+    } else {
+        bisect_thousandths(1000, top, |i| {
+            growth.trial(pseudo, corner, solvers, f64::from(i) / 1000.0)
+        })?
+    };
     let hi = f64::from(hi) / 1000.0;
     let Some(ends) = growth.place(pseudo, corner, solvers, hi)? else {
         return Err(unbuildable(OP_FILL, CornerStep::SetbackGrowthUnplaced));
@@ -2344,19 +2360,31 @@ fn grow_curved<S: SetbackSolvers>(
             .as_ref()
             .ok_or_else(|| defect(OP_FILL, WHY_CHECKED))?
             .room;
-        // the setback the trial at `hi` placed: held at its `most`, the rails' reach (#13647)
-        let grown = growth.most.iter().fold(hi * a.setback, |g, &m| smin(g, m));
+        // the setback the trial at `hi` placed: held at its `most`, the rails' reach (#13647);
+        // grown from the one asked, or from the model's grown one (`SetbackCorner::model_named`)
+        let from = growth.base.iter().copied().fold(0.0, smax);
+        let grown = growth.most.iter().fold(hi * from, |g, &m| smin(g, m));
         let fits_room = room.iter().all(|&r| grown + a.ease < r);
         let builds = if fits_room { grown } else { 0.0 };
+        // between planes the certificate is the G1 fill's convexity (graph_g1); beside a
+        // curved face, no more concave than its faces (ruling (a))
+        let (stay, why_kind) = if curved {
+            (
+                "stay no more concave than its faces",
+                SetbackTooShortWhy::ConcaveFill,
+            )
+        } else {
+            ("stay convex", SetbackTooShortWhy::ConvexFill)
+        };
         let why = if fits_room {
             format!(
-                "Fillet Error: a setback of {} is too short for the setback corner's fill to stay no more concave than its faces: a setback of {} builds it",
+                "Fillet Error: a setback of {} is too short for the setback corner's fill to {stay}: a setback of {} builds it",
                 fmt_g(a.setback),
                 fmt_g(builds)
             )
         } else {
             format!(
-                "Fillet Error: a setback of {} is too short for the setback corner's fill to stay no more concave than its faces, and the {} that would be does not fit on its edges",
+                "Fillet Error: a setback of {} is too short for the setback corner's fill to {stay}, and the {} that would be does not fit on its edges",
                 fmt_g(a.setback),
                 fmt_g(grown)
             )
@@ -2368,7 +2396,7 @@ fn grow_curved<S: SetbackSolvers>(
             Some(vertex) => refusal.typed(BlendRefusal::SetbackTooShort {
                 vertex,
                 least: builds,
-                why: SetbackTooShortWhy::ConcaveFill,
+                why: why_kind,
             }),
             None => refusal,
         }));
@@ -2912,6 +2940,7 @@ fn springs_refusal<S: SetbackSolvers>(
         most: vec![BIG_DOUBLE; base.len()],
         base,
         ordered_planar_g1: false,
+        model_grown: false,
         rail_bound: None,
     };
     let fit = largest_clear_scale(&growth, least_scale, |scale| {
@@ -3123,16 +3152,37 @@ pub fn build_setback_fill<S: SetbackSolvers>(
     );
     // whether the fill that builds is certified convex
     let mut certified = false;
+    let model_named = corner.setback.as_ref().and_then(|sb| sb.model_named);
+    // asked too short by the model's certificate, and its fill on the real rounds is
+    // certified at the setback the model named: refused naming that one
+    if let (Ok(_), Some(asked)) = (&first, model_named) {
+        let builds = corner.set_back_dist;
+        let refusal = SetbackRefusal::no_room(
+            format!(
+                "Fillet Error: a setback of {} is too short for the setback corner's fill to stay convex: a setback of {} builds it",
+                fmt_g(asked),
+                fmt_g(builds)
+            ),
+            Some(builds),
+        );
+        return Ok(Err(refusal.typed(BlendRefusal::SetbackTooShort {
+            vertex: vtx,
+            least: builds,
+            why: SetbackTooShortWhy::ConvexFill,
+        })));
+    }
     let fill = match first {
         Ok(fill) => {
             certified = true;
             fill
         }
         // an uncertified fill grows its setbacks to the least that certifies, with the
-        // real rounds: beside a curved face (its ruling (a) certificate) and for the G2
-        // planar corner (its convexity certificate, #13775); the G1 planar corner's
-        // setbacks were grown before the fill (certified_scale)
-        Err(refusal) if !stats.uncertified || (!curved && order == 1 && !mixed_planar_g1) => {
+        // real rounds: beside a curved face (its ruling (a) certificate), for the G2
+        // planar corner (its convexity certificate, #13775), and for the G1 planar corner
+        // whose setbacks were grown before the fill on the model's rounds (certified_scale)
+        // where its real rounds' fill is not certified there (the r5 box corner asked
+        // 5.935005935, the least the model certifies past its rails' crossing)
+        Err(refusal) if !stats.uncertified => {
             return Ok(Err(SetbackRefusal::not_built(refusal.reason.unwrap_or(
                 "Fillet Error: the setback corner's hole cannot be filled",
             ))))
@@ -3187,7 +3237,7 @@ pub fn build_setback_fill<S: SetbackSolvers>(
                     room_scale = room_scale.min(m / b);
                 }
             }
-            let hi_scale = if curved || mixed_planar_g1 {
+            let hi_scale = if curved || order == 1 {
                 2.0
             } else {
                 room_scale
@@ -3200,10 +3250,12 @@ pub fn build_setback_fill<S: SetbackSolvers>(
             // its reach, so the growth's range starts there.
             let mut rail_bound: Option<f64> = None;
             if ease.is_finite() {
-                if let Some(a) = asked {
+                if asked.is_some() {
+                    // the setback it grows from: the one asked, or the model's grown one
+                    let from = base.iter().copied().fold(0.0, smax);
                     let reach = rail_reaches.iter().copied().fold(BIG_DOUBLE, smin);
-                    let cap = smax(a.setback, reach - ease);
-                    if reach < BIG_DOUBLE && cap < hi_scale * a.setback {
+                    let cap = smax(from, reach - ease);
+                    if reach < BIG_DOUBLE && cap < hi_scale * from {
                         rail_bound = Some(cap);
                         most.fill(cap);
                     }
@@ -3225,6 +3277,7 @@ pub fn build_setback_fill<S: SetbackSolvers>(
                 planes: &planes,
                 tol,
                 ordered_planar_g1: mixed_planar_g1,
+                model_grown: !curved && order == 1 && (!mixed_planar_g1 || model_named.is_some()),
                 base,
                 most,
                 rail_bound,
@@ -3542,9 +3595,10 @@ fn one_weight_polynomial(curve: &mut BSplineCurve) -> Result<()> {
 
 /// Not the fork (#2488): the fill's definition
 /// ([`SetbackFill`]: the faces' planes, the rounds at their end sections, the rule's order
-/// and tolerance, the corner's convexity and its containment), certified at once: the rule
-/// run again from the definition makes this fill, number for number, with its
-/// certificates ([`SetbackFill::refill`]). Beside a curved face (#2343) its faces are the
+/// and tolerance, the corner's convexity and its containment), certified at once: it holds
+/// the very numbers the rule made this fill from ([`SetbackFill::holds`]), or the rule run
+/// again from it makes this fill, number for number, with its certificates
+/// ([`SetbackFill::refill`]). Beside a curved face (#2343) its faces are the
 /// quadrics they are, and after a growth its rounds are where the grown setbacks put them.
 ///
 /// # Errors
@@ -3564,7 +3618,13 @@ fn keep_definition(
     certified: bool,
 ) -> Result<Arc<SetbackFill>> {
     let definition = SetbackFill::create(k, faces, rounds, order, tol, convex, worst, certified)?;
-    if !definition.is_fill(&definition.refill(k, certified)?, &fill.patches) {
+    // `fill` is the rule run on `faces` and `rounds` at `certified` (the caller fills with
+    // the certificate exactly where it keeps the fill as certified), and its containment
+    // `worst` is certified already: where the definition holds those inputs number for
+    // number, its refill is that same call, so it is not run a second time
+    if !definition.holds(faces, rounds, |a, b| same_nurb_form(k, a, b))?
+        && !definition.is_fill(&definition.refill(k, certified)?, &fill.patches)
+    {
         return Err(defect(
             OP_FILL,
             "the fill's definition, run again, rebuilds the fill's own patches",

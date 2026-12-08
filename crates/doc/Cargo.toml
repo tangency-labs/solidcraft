@@ -36,6 +36,7 @@ solidcraft-viewport = { workspace = true }
 solidcore-record = { workspace = true }
 solidcraft-color = { workspace = true }
 solidcraft-geom = { workspace = true }
+solidcraft-feature-forms = { workspace = true }
 solidcraft-feature-sheet-metal = { workspace = true }
 solidcraft-sketch = { workspace = true }
 cad-values = { workspace = true }
