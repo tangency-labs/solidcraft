@@ -946,7 +946,7 @@ impl<O: ClassObject> CurveClassification<O> {
                     working.evaluate_point(k, ivl.min())?,
                     working.evaluate_point(k, ivl.max())?,
                 ];
-                let mut kept = Vec::with_capacity(solutions.len());
+                let mut kept = Vec::new();
                 for s in solutions {
                     if s.solution_type == SolutionType::SingleValue {
                         let at = working.evaluate_point(k, s.start.param(0)?)?;
