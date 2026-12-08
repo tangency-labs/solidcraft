@@ -1324,7 +1324,7 @@ mod tests {
             assert!(
                 got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3),
                 "{got:?} {want:?}"
-            )
+            );
         };
         let arc = |start: f64, sweep: f64| Seg2::Arc {
             center: v(10.0, 20.0),
