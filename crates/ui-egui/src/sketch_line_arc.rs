@@ -93,14 +93,6 @@ pub(crate) fn follow_pen(app: &mut SolveApp, replay: &[crate::input_sources::Poi
     for e in replay.iter().chain(&app.pointers.frame().events) {
         detected += app.viewport.pen_line_wiggle.switches(e);
     }
-    // A normal press-drag can already be previewing main's temporary tangent arc.
-    // Shake toggles the persistent mode the drag started in, regardless of whether
-    // reported samples arrived in one frame or several.
-    if detected > 0
-        && let Some(drag) = app.tool.as_mut().and_then(|tool| tool.chain.drag.take())
-    {
-        after_drag(app, drag);
-    }
     for _ in 0..detected {
         switch(app);
         app.viewport.pen_line_wiggle.switched = true;

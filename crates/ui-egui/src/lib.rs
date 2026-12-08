@@ -5810,34 +5810,23 @@ impl SolveApp {
         self.pen_line_input(&taps);
     }
 
-    /// A lost stroke is discarded before painting: its owning tile may be hidden.
+    /// A lost stroke is discarded before painting: its owning tile may be hidden. It cancels
+    /// whichever path owns it, the one-segment line or the draw-on-a-face stroke.
     fn pen_line_input(&mut self, taps: &pencil::PlatformTaps) {
-        let owner = self.viewport.pen_line_stroke.as_ref().and_then(|(view, _)| *view);
-        let hidden = owner.is_some_and(|view| {
-            if self.docs.views.get(view).is_some() {
-                self.docs.views.active().id != view
-                    && !(self.docs.views.is_tiled() && self.docs.views.tiles().is_some_and(|tiles| tiles.contains(view)))
-            } else {
-                !crate::view_windows::layout_views(self).iter().any(|(_, shown)| shown.id == view)
-            }
-        });
-        self.viewport.pen_line_lost = false;
-        if taps.lost || hidden {
+        if taps.lost {
+            pencil::cancel_sketch_stroke(self);
             self.viewport.pen_line_press = None;
             self.held_pen_line_press = None;
-            let switched = self.viewport.pen_line_wiggle.switched;
-            let stroke = self.viewport.pen_line_stroke.take();
-            self.viewport.pen_line_lost = switched && stroke.is_some();
-            if switched {
-                self.pen_release = None;
-                if let Some((_, previous)) = stroke
-                    && self.tool.as_ref().is_some_and(|t| (t.cmd == "sketch.line" || crate::sketch_line_arc::in_arc_mode(t)) && t.pts.len() == 1)
-                {
-                    self.tool = Some(previous);
-                }
-            }
             self.viewport.pen_line_wiggle = Default::default();
-            pencil::cancel_sketch_stroke(self);
+        }
+        self.viewport.pen_line_lost = taps.lost && self.viewport.pen_line_stroke.is_some();
+        if self.viewport.pen_line_lost {
+            self.pen_release = None;
+            if let Some((_, _, previous)) = self.viewport.pen_line_stroke.take()
+                && self.tool.as_ref().is_some_and(|t| (t.cmd == "sketch.line" || crate::sketch_line_arc::in_arc_mode(t)) && t.pts.len() == 1)
+            {
+                self.tool = Some(previous);
+            }
         }
     }
 
@@ -5853,7 +5842,6 @@ impl SolveApp {
         pen_press: Option<egui::Pos2>,
         lost: bool,
     ) {
-        select_other::area_chip_input(self, raw);
         if lost && self.held_pen_line_press.take().is_some() {
             // The held frame may also carry keys or text; only its pointer contact is invalid.
             self.held_click.retain(|event| {
@@ -5864,6 +5852,7 @@ impl SolveApp {
             });
             self.held_pen_release = None;
         }
+        select_other::area_chip_input(self, raw);
         self.pen_release = pen_release;
         self.viewport.pen_line_press = pen_press.map(|p| (p, Vec::new()));
         self.viewport.pen_line_lost = false;

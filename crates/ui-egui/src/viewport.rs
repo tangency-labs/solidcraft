@@ -218,12 +218,6 @@ pub struct ViewportState {
     pub(crate) draw_drag: Option<Pos2>,
     /// A pen stroke can open a sketch on the plane picked at its press.
     pub(crate) pen_sketch_stroke: Option<crate::pencil::SketchStroke>,
-    /// Reported pen-down and any samples held while egui commits a typed value.
-    pub(crate) pen_line_press: Option<(Pos2, Vec<crate::input_sources::PointerEvent>)>,
-    pub(crate) pen_line_wiggle: crate::sketch_line_arc::PenWiggle,
-    pub(crate) pen_line_lost: bool,
-    /// Monitor a continued chain; ordinary contacts retain main's drawing behavior.
-    pub(crate) pen_line_stroke: Option<(Option<u64>, crate::tools::Tool)>,
     /// The draw-drag release above already placed or kept the tool's point this frame: ignore
     /// egui's ordinary `clicked` for the same release so a second on-click cannot finish the
     /// shape (or wipe its Diameter box) when the centre is an existing sketch point (#8899).
@@ -231,6 +225,14 @@ pub struct ViewportState {
     /// A tool's click moved on the way (#2448): egui takes a press that moves past its
     /// click distance, or is held past its click time, as a drag, so its release is the click.
     pub(crate) tool_click: bool,
+    /// The platform identified this frame's tip press, with any samples held while egui commits a typed value.
+    pub(crate) pen_line_press: Option<(Pos2, Vec<crate::input_sources::PointerEvent>)>,
+    /// Watches the owned stroke for a deliberate shake between line and tangent arc.
+    pub(crate) pen_line_wiggle: crate::sketch_line_arc::PenWiggle,
+    /// A lost stroke's release is ignored in this frame, including after its draft is discarded.
+    pub(crate) pen_line_lost: bool,
+    /// The owner, tool before a tap, and tool to restore if the unfinished stroke is cancelled.
+    pub(crate) pen_line_stroke: Option<(Option<u64>, crate::tools::Tool, crate::tools::Tool)>,
     /// A Trim drag is drawing its path (`sketch_tools::trim_drag_*`).
     pub(crate) trim_drag: bool,
     /// Per-body boxes of one world state, held (not just its address, which a later state can
@@ -1567,6 +1569,9 @@ fn sketch_scene_keys(app: &SolveApp, proj: &Proj, model_key: u64) -> (u64, Optio
     preview_plane.map(|p| [p.origin, p.x, p.y].map(|v| [v.x, v.y, v.z].map(f64::to_bits))).hash(&mut h);
     // Conflicting curves in their own colour, or as before (#7244).
     app.preferences.sketch_conflict_colour.hash(&mut h);
+    // A sketch's own colour gives way while it is edited, in any view (#18115): the view that does
+    // not edit it sees which one is.
+    app.session.active_sketch.hash(&mut h);
     (std::sync::Arc::as_ptr(&st) as usize).hash(&mut h);
     // The open sketch follows a dimension's typed value.
     crate::dim_view::preview_solve(app).hash(&mut h);
@@ -11386,6 +11391,79 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // Pencil mode: a finger double-tap sketches on a planar face or zooms to a curved face.
     let finger_double_tap =
         app.viewport.fingers.double_tap.take().is_some_and(|p| app.preferences.pencil_mode && crate::pencil::finger_double_tap(app, &proj, p));
+    // Pen strokes use the same snapped picks and inference as clicks. Keep the old tool for
+    // a still tap, which must retain the ordinary tap-to-finish-chain behavior.
+    let mut pen_replay = Vec::new();
+    let pen_press = app.viewport.pen_line_press.take_if(|(p, _)| rect.contains(*p));
+    if let Some((p, replay)) = pen_press.filter(|(p, _)| inside && rect.contains(*p))
+        && ui.input(|i| i.pointer.primary_pressed())
+        && !held
+        && primary_nav.is_none()
+        && mode.is_none()
+        && !app.viewport.touch.owned()
+        && !crate::dim_view::consumed_outside_press()
+        && !crate::sketch3d::active(app)
+        && let Some(previous) = app.tool.as_ref().filter(|t| t.cmd == "sketch.line" || crate::sketch_line_arc::in_arc_mode(t)).cloned()
+        // A chain shaken into Tangent Arc carries on only from its last point.
+        && (previous.cmd == "sketch.line"
+            || sketch_point_at(app, &proj, p).as_ref().zip(previous.pts.last()).is_some_and(|(start, last)| start.0 == last.0))
+    {
+        app.viewport.pen_line_wiggle = Default::default();
+        pen_replay = replay;
+        let start = sketch_point_at(app, &proj, p);
+        let continues = previous.pts.last().zip(start.as_ref()).is_some_and(|(last, start)| last.0 == start.0);
+        let mut cancelled = previous.clone();
+        if !continues {
+            if !previous.pts.is_empty() {
+                crate::tools::finish(app);
+            }
+            cancelled = app.tool.as_ref().unwrap_or(&previous).clone();
+            crate::tools::on_hover(app, &proj, p, mods.shift);
+            crate::tools::on_click(app, &proj, p, mods.shift);
+        }
+        app.viewport.pen_line_stroke = Some((app.viewport.tile, previous, cancelled));
+    }
+    let mut pen_line_handled =
+        app.viewport.pen_line_lost || app.viewport.pen_line_stroke.as_ref().is_some_and(|(view, _, _)| *view == app.viewport.tile);
+    if pen_line_handled
+        && let Some((view, previous, cancelled)) = app.viewport.pen_line_stroke.take()
+        && app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line" || crate::sketch_line_arc::in_arc_mode(t))
+    {
+        // A deliberate shake while the tip is down switches the segment between line and tangent arc.
+        if !held && primary_nav.is_none() && mode.is_none() {
+            crate::sketch_line_arc::follow_pen(app, &pen_replay);
+        }
+        let at = app.pen_release.or_else(|| ui.input(|i| i.pointer.latest_pos())).filter(|p| rect.contains(*p) && !crate::shell::covered(app, *p));
+        if app.tool.as_ref().is_some_and(|t| t.pts.len() != 1) {
+            // Esc cleared the draft while the tip was down: consume the rest of this contact.
+            if primary_down {
+                app.viewport.pen_line_stroke = Some((view, previous, cancelled));
+            }
+        } else if held || primary_nav.is_some() || mode.is_some() {
+            app.tool = Some(cancelled);
+        } else if !primary_down {
+            if let Some(p) = at.filter(|p| crate::pencil::is_pen_release(app.pen_release, *p)) {
+                // A shake can stay inside the tap allowance; it is still a stroke, not a tap.
+                if ui.input(|i| i.pointer.could_any_button_be_click()) && !app.viewport.pen_line_wiggle.switched {
+                    app.tool = Some(previous);
+                    pen_line_handled = false;
+                } else {
+                    crate::tools::on_hover(app, &proj, p, mods.shift);
+                    crate::tools::on_click(app, &proj, p, mods.shift);
+                }
+            } else {
+                // Lost contact or a lift outside the view cancels the preview.
+                app.tool = Some(cancelled);
+            }
+        } else {
+            if let Some(p) = at {
+                crate::tools::on_hover(app, &proj, p, mods.shift);
+            }
+            app.viewport.pen_line_stroke = Some((view, previous, cancelled));
+        }
+    }
+    // Neither path's start can claim the other's stroke: the one-segment line needs the Line tool
+    // at pen-down, drawing on a face needs no tool and no open sketch.
     let pen_drawing = app.viewport.pen_sketch_stroke.as_ref().is_some_and(|s| s.facing.is_some());
     if let Some(from) = crate::pencil::sketch_stroke(
         app,
@@ -11404,67 +11482,6 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::tools::on_hover(app, &proj, from, mods.shift);
         crate::tools::on_click(app, &proj, from, mods.shift);
         app.viewport.draw_drag = Some(from);
-    }
-    // A continued pen contact observes reported motion first. Main's ordinary drag
-    // path remains in charge until the user deliberately shakes.
-    let stroke_view = app.viewport.compass_view.unwrap_or_else(|| app.docs.views.active().id);
-    let mut pen_replay = Vec::new();
-    let pen_press = app.viewport.pen_line_press.take_if(|(p, _)| rect.contains(*p));
-    if let Some((p, replay)) = pen_press.filter(|(p, _)| inside && rect.contains(*p))
-        && ui.input(|i| i.pointer.primary_pressed())
-        && ui.is_enabled()
-        && !crate::ui_kit::input_blocked()
-        && !held
-        && primary_nav.is_none()
-        && mode.is_none()
-        && !navigating
-        && !manipulator_dragging
-        && !joint_handle_pointer
-        && !app.viewport.touch.owned()
-        && !crate::dim_view::consumed_outside_press()
-        && !crate::dim_view::editing()
-        && app.dialog.is_none()
-        && !crate::sketch3d::active(app)
-        && let Some(previous) = app.tool.as_ref().filter(|t| crate::sketch_line_arc::can_switch(t)).cloned()
-        && sketch_point_at(app, &proj, p).as_ref().zip(previous.pts.last()).is_some_and(|(start, last)| start.0 == last.0)
-    {
-        app.viewport.pen_line_wiggle = Default::default();
-        pen_replay = replay;
-        app.viewport.pen_line_stroke = Some((Some(stroke_view), previous));
-    }
-    let owns_pen = app.viewport.pen_line_stroke.as_ref().is_some_and(|(view, _)| *view == Some(stroke_view));
-    if owns_pen && !held && primary_nav.is_none() && mode.is_none() {
-        crate::sketch_line_arc::follow_pen(app, &pen_replay);
-    }
-    let pen_line_handled = app.viewport.pen_line_lost || (owns_pen && app.viewport.pen_line_wiggle.switched);
-    if owns_pen && let Some((view, previous)) = app.viewport.pen_line_stroke.take() {
-        if pen_line_handled {
-            app.viewport.tool_click = false;
-            app.viewport.draw_drag = None;
-            let at =
-                app.pen_release.or_else(|| ui.input(|i| i.pointer.latest_pos())).filter(|p| rect.contains(*p) && !crate::shell::covered(app, *p));
-            if app.tool.as_ref().is_some_and(|t| t.pts.len() != 1) {
-                if primary_down {
-                    app.viewport.pen_line_stroke = Some((view, previous));
-                }
-            } else if held || primary_nav.is_some() || mode.is_some() {
-                app.tool = Some(previous);
-            } else if !primary_down {
-                if let Some(p) = at.filter(|p| crate::pencil::is_pen_release(app.pen_release, *p)) {
-                    crate::tools::on_hover(app, &proj, p, mods.shift);
-                    crate::tools::on_click(app, &proj, p, mods.shift);
-                } else {
-                    app.tool = Some(previous);
-                }
-            } else {
-                if let Some(p) = at {
-                    crate::tools::on_hover(app, &proj, p, mods.shift);
-                }
-                app.viewport.pen_line_stroke = Some((view, previous));
-            }
-        } else if primary_down {
-            app.viewport.pen_line_stroke = Some((view, previous));
-        }
     }
     // A tool's click that moved on the way (#2448) clicks where the button is let go.
     if app.viewport.tool_click && resp.drag_stopped() {
@@ -11487,7 +11504,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // A tangent arc dragged out of the Line chain's last point follows the pointer, and the
     // release places it.
     let mut arc_dragged = false;
-    if !pen_line_handled && crate::sketch_line_arc::dragging(app) {
+    if crate::sketch_line_arc::dragging(app) {
         let at = ui.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p) && !crate::shell::covered(app, *p));
         if resp.drag_stopped() || !primary_down {
             crate::sketch_line_arc::end_drag(app, &proj, at, mods.shift);
@@ -11593,8 +11610,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary))
         && let Some(p) = hover.filter(|p| rect.contains(*p))
         && crate::sketch_dims::over_tool_boxes(app, ui.ctx(), p)
-        && !arc_dragged
         && !pen_line_handled
+        && !arc_dragged
         && sketch_point_at(app, &proj, p).is_some_and(|(_, id)| id.is_some())
     {
         crate::tools::on_hover(app, &proj, p, mods.shift);
@@ -11685,6 +11702,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // view: its press is not the tool's, even before the drag has picked Orbit or Pan.
         let finger_navigates = app.viewport.touch.owned();
         if two_point_start
+            && !pen_line_handled
             && !held
             && !finger_navigates
             && primary_nav.is_none()
@@ -15753,6 +15771,41 @@ mod tests {
         assert!(h.app.session.world_state().unwrap().sketch(sid).unwrap().sketch.curves.iter().all(|curve| curve.link.is_some()));
         assert!(h.app.viewport.pen_sketch_stroke.is_none());
         assert!(h.app.viewport.draw_drag.is_none());
+    }
+
+    #[test]
+    fn a_pen_stroke_without_the_line_tool_belongs_to_drawing_on_a_face() {
+        use crate::input_sources::Phase;
+        let mut h = pencil_box();
+        let from = screen(&mut h, [3.0, 4.0, 10.0]);
+        let to = screen(&mut h, [7.0, 4.0, 10.0]);
+        idle_pen_frame(&mut h, Phase::Down, from);
+        assert!(h.app.viewport.pen_sketch_stroke.is_some(), "drawing on a face owns the stroke from pen-down");
+        idle_pen_frame(&mut h, Phase::Move, to);
+        assert_eq!(h.app.tool.as_ref().unwrap().cmd, "sketch.line");
+        assert!(h.app.viewport.pen_line_stroke.is_none(), "the Line tool the stroke opened does not hand it to the one-segment path");
+        idle_pen_frame(&mut h, Phase::Up, to);
+        assert!(h.app.viewport.pen_line_stroke.is_none());
+    }
+
+    #[test]
+    fn a_lost_draw_on_a_face_stroke_is_cancelled() {
+        use crate::input_sources::Phase;
+        let mut h = pencil_box();
+        let from = screen(&mut h, [3.0, 4.0, 10.0]);
+        let to = screen(&mut h, [7.0, 4.0, 10.0]);
+        idle_pen_frame(&mut h, Phase::Down, from);
+        idle_pen_frame(&mut h, Phase::Move, to);
+        let sid = h.app.session.active_sketch.expect("the stroke is drawing");
+        h.frame_with_taps(
+            vec![egui::Event::WindowFocused(false), egui::Event::PointerGone],
+            crate::pencil::PlatformTaps { lost: true, ..Default::default() },
+        );
+        h.frames(2);
+        assert!(h.app.viewport.pen_sketch_stroke.is_none());
+        assert!(h.app.viewport.draw_drag.is_none());
+        assert!(h.app.tool.as_ref().is_none_or(|t| t.pts.is_empty()));
+        assert!(h.app.session.world_state().unwrap().sketch(sid).unwrap().sketch.curves.iter().all(|curve| curve.link.is_some()));
     }
 
     #[test]
