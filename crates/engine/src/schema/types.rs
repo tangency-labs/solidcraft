@@ -4,11 +4,11 @@
 
 use std::borrow::Cow;
 
+use cad_values::{Vec2, Vec3};
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_doc::{Expr, OffsetEdges, Operation, ThinSide, Touching};
 
 use super::check::{keyed, whole};
@@ -2074,12 +2074,20 @@ impl JsonSchema for PlaneAxis {
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let axis = generator.subschema_for::<AxisLine>();
         let sketch = generator.subschema_for::<SketchRef>();
-        let model = json!({"anyOf": [{"required": ["edge"]}, {"required": ["face"]}]});
+        let vertex = generator.subschema_for::<Point3>();
+        // The forms `geo_form` reads before a sketch's curve.
+        let earlier = json!({"anyOf": [
+            {"required": ["type"]},
+            {"required": ["edge"]},
+            {"required": ["face"]},
+            {"properties": {"vertex": vertex}, "required": ["vertex"]},
+            {"properties": {"point": {"type": "string"}}, "required": ["point"]}
+        ]});
         json_schema!({
             "description": "An axis as AxisLine reads it, or a line of a sketch ({\"sketch\": id or name, \"curve\": its id}, or as saved: {\"type\": \"sketch_curve\", \"sketch\", \"curve\"}), which the plane goes through when no `base` is given.",
             "anyOf": [
                 axis,
-                {"type": "object", "properties": {"sketch": sketch, "curve": {"type": "string"}}, "required": ["sketch", "curve"], "not": model},
+                {"type": "object", "properties": {"sketch": sketch, "curve": {"type": "string"}}, "required": ["sketch", "curve"], "not": earlier},
                 {"type": "object", "properties": {"type": {"enum": ["sketch_curve"]}}, "required": ["type"]}
             ]
         })

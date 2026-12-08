@@ -11,8 +11,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
+use cad_values::Vec2;
 use serde_json::Value;
-use solidcore_record::Vec2;
 use solidcraft_doc::bom::Tree;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::coverage;
@@ -112,6 +112,7 @@ fn on_sheet(d: &Drawing, sheet: u64, shown: SheetScene) -> Result<Vec<Finding>> 
             ObjectKind::CentreLine => CheckedKind::CentreLine,
             ObjectKind::CentreMark if failure.object == failure.view => CheckedKind::View,
             ObjectKind::CentreMark => CheckedKind::CentreMark,
+            ObjectKind::PlacedSymbol => CheckedKind::Symbol,
             _ => return None,
         };
         Some(finding(FindingKind::Failed, sheet, object(kind, failure.object), failure.reason))
@@ -241,6 +242,8 @@ fn checked_kind(kind: ObjectKind) -> Option<CheckedKind> {
         ObjectKind::CentreMark => Some(CheckedKind::CentreMark),
         ObjectKind::Sketch => Some(CheckedKind::Sketch),
         ObjectKind::Fill => Some(CheckedKind::Fill),
+        // A placed symbol isn't a sheet object: its failures are reported as the scene gives them.
+        ObjectKind::PlacedSymbol => None,
         ObjectKind::Note => Some(CheckedKind::Note),
         ObjectKind::ViewLabel => Some(CheckedKind::ViewLabel),
         ObjectKind::Balloon => Some(CheckedKind::Balloon),

@@ -18,3 +18,9 @@ solidcraft-feature-sheet-metal = { workspace = true }
 solidcraft-geom = { workspace = true }
 solidcraft-math = { workspace = true }
 solidcraft-kernel = { workspace = true }
+
+[features]
+default = ["solidcore"]
+# solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
+# (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
+solidcore = ["solidcraft-kernel/solidcore"]
