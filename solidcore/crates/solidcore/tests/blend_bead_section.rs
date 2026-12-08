@@ -3977,6 +3977,8 @@ fn a_face_narrower_than_the_body_s_resolution_leaves_no_room() {
                 matches!(planar.blend_failure(), Some(BlendFailure::NoRoom(_))),
                 "{leg} along {face:?}, planar: {planar:?}"
             );
+            // no leg builds: no fit, as no size is one
+            assert_eq!(planar.fit(), None, "{leg} along {face:?}, planar: {planar:?}");
             // the whole edge named: the foot blend's
             let err = weld_bead_body(
                 &mut k,
