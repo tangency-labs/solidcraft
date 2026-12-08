@@ -89,7 +89,7 @@ pub fn capture_matched_matte_preview(
     {
         return Err(invalid("matched guide preview needs a bounded matte pinhole request"));
     }
-    let tris = scene.meshes.iter().fold(0usize, |n, m| n.saturating_add(m.mesh.triangles.len()));
+    let tris = scene.meshes.iter().fold(0usize, |n, m| n.saturating_add(m.mesh.triangle_count()));
     if !(1..=25_000).contains(&tris) {
         return Err(invalid("matched guide preview requires 1..25000 triangles"));
     }

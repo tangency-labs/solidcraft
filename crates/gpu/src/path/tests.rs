@@ -396,8 +396,10 @@ fn optical_hard_light_specialization_ignores_identity_models_and_refuses_nonfini
     assert_eq!(glass_tile_bytes(&identity, &request(1024)), 0);
     let rough = rough_glass_fixture(false, 0.4, Vec3::ZERO, 0.0);
     assert_eq!(glass_tile_bytes(&rough, &request(1)), 128);
-    assert_eq!(glass_tile_bytes(&rough, &request(128)), 128 * u64::from(dispatch::MAX_PATHS));
-    assert_eq!(glass_tile_bytes(&rough, &request(1024)), 128 * u64::from(dispatch::MAX_PATHS));
+    assert_eq!(glass_tile_bytes(&rough, &request(128)), 128 * 128 * 128);
+    assert_eq!(glass_tile_bytes(&rough, &request(1024)), 128 * u64::from(dispatch::MAX_OPTICAL_TILE_PATHS));
+    // The optical scratch never follows the (much larger) ordinary tile ceiling.
+    const { assert!(dispatch::MAX_OPTICAL_TILE_PATHS < dispatch::MAX_PATHS) };
     assert!(needs_glass_lighting(&rough_glass_fixture(false, 0.4, Vec3::ZERO, 0.0)));
     assert!(needs_glass_lighting(&rough_glass_fixture(false, 0.0, Vec3::ZERO, 0.5)));
     let representable = rough_glass_fixture(false, 1e-9, Vec3::ZERO, 0.0);
@@ -597,6 +599,8 @@ fn rough_optical_two_phase_tiles_preserve_adaptive_strata_and_converged_film() {
     let scratch = glass_tile_bytes(&scene, &image);
     let mut task = Task::new(executor.context, scene, image, options, CancelToken::default()).unwrap();
     assert_eq!(task.accumulation.size(), pixels * 48 + scratch);
+    // Start cold: a warm quantum would cover this 323-pixel image in one tile.
+    task.dispatch_budget = dispatch::Budget::default();
     let mut offset_seen = false;
     while task.sample < 32 {
         task.dispatch().unwrap();
@@ -6603,13 +6607,18 @@ fn failed_resource_creation_unwinds_gpu_error_scopes() {
 }
 
 #[test]
-fn actual_first_gpu_quantum_is_small_and_cancellation_retains_no_completed_image() {
+fn actual_first_gpu_quantum_follows_the_device_warm_start_and_cancellation_retains_no_completed_image() {
     let Some(executor) = executor() else { return };
     let token = CancelToken::default();
+    // A device that was never measured starts small; a discrete GPU starts at its warm estimate.
+    let expected = executor.context.warm.budget_for_depth(dispatch::Kind::Path, dispatch::MAX_PATHS, JobOptions::default().max_depth).count(u32::MAX);
+    let discrete = executor.context.device.adapter_info().device_type == wgpu::DeviceType::DiscreteGpu;
+    assert_eq!(expected, if discrete { 8_192 * dispatch::REFERENCE_DEPTH / JobOptions::default().max_depth } else { dispatch::MIN_PATHS });
     let mut task = Task::new(executor.context.clone(), sphere(white()), request(64), JobOptions::default(), token.clone()).unwrap();
     task.dispatch().unwrap();
-    assert_eq!(task.offset, dispatch::MIN_PATHS);
-    assert_eq!(task.sample, 0);
+    // A quantum covering the whole 64x64 image completes the pass and wraps the offset.
+    let (sample, offset) = if expected >= 64 * 64 { (1, 0) } else { (0, expected) };
+    assert_eq!((task.sample, task.offset), (sample, offset));
     token.cancel();
     assert_eq!(task.step(4096).err().unwrap().code, ErrorCode::Cancelled);
     assert!(task.png.is_none());
@@ -8198,7 +8207,7 @@ fn image_page_capacity_prepays_optical_and_adaptive_planes_and_rejects_only_infe
     let mut limits = wgpu::Limits::downlevel_defaults();
     limits.max_storage_buffer_binding_size = 128 << 20;
     limits.max_buffer_size = 256 << 20;
-    let optical = u64::from(dispatch::MAX_PATHS) * 128;
+    let optical = u64::from(dispatch::MAX_OPTICAL_TILE_PATHS) * 128;
     let layout = image_pages::Layout::new(15360, 8640, options, optical, &limits).unwrap();
     assert_eq!(layout.planes, 3);
     assert_eq!(layout.buffer_bytes(layout.max_core_pixels()).unwrap(), u64::from(layout.max_core_pixels()) * 48 + optical);
@@ -8415,4 +8424,170 @@ fn gpu_scene_preparation_cache_reuses_buffers_and_preserves_bit_identical_output
     // Explicit eviction clears the single-entry cache cleanly.
     executor.context.clear_scene_cache();
     assert!(executor.context.scene_cache.lock().unwrap().is_empty());
+}
+
+#[test]
+fn quantum_size_never_changes_the_film_or_the_filtered_image() {
+    let Some(executor) = executor() else { return };
+    let mut image = request(1);
+    image.width = 96;
+    image.height = 70;
+    let options = JobOptions { samples: 3, max_depth: 3, seed: 77, denoise: true, ..Default::default() };
+    let render = |budget: dispatch::Budget| {
+        let mut task = Task::new(executor.context.clone(), sphere(white()), image.clone(), options, CancelToken::default()).unwrap();
+        task.dispatch_budget = budget;
+        while task.sample < options.samples {
+            task.dispatch().unwrap();
+        }
+        let raw = task.read_linear().unwrap();
+        let filtered = task.denoiser.as_ref().unwrap().read_filtered(&task, false).unwrap();
+        (raw, filtered)
+    };
+    // 64-path tiles (the denoise kernels still follow their own device estimate) against one tile.
+    let small = render(dispatch::Budget::default());
+    let whole = render(dispatch::Budget::starting_at(dispatch::MAX_PATHS, dispatch::MAX_PATHS));
+    assert!(small == whole, "tile size changed the image");
+}
+
+#[test]
+fn batched_samples_render_the_same_film_bit_for_bit_as_one_submission_per_sample() {
+    use solidcraft_render::job::{PunctualLightOptions, PunctualLights, StudioLighting};
+    let Some(executor) = executor() else { return };
+    let lighting = StudioLighting {
+        punctual_lights: PunctualLights::new(&[PunctualLightOptions {
+            position_mm: [2.0, -3.0, 4.0],
+            color: [1.0; 3],
+            intensity: 30.0,
+            reference_distance_mm: 1.0,
+            minimum_distance_mm: 0.001,
+            cone: None,
+        }])
+        .unwrap(),
+        ..Default::default()
+    };
+    let mut image = request(40);
+    image.camera.distance = 5.0;
+    image.camera.fov = 0.7;
+    image.camera.yaw = 0.6;
+    image.camera.pitch = 0.4;
+    let options = JobOptions { samples: 21, max_depth: 3, seed: 5, ..Default::default() };
+    let lit = JobOptions { lighting: Some(lighting), ..options };
+    let adaptive = JobOptions {
+        samples: 16,
+        adaptive: Some(solidcraft_render::job::adaptive::AdaptiveSampling { pilot_samples: 16, min_samples: 16, ..Default::default() }),
+        ..options
+    };
+    // The pilot is one stratum per sample, the samples after it are split into `transmission_samples`
+    // strata: a batch must stop at the pilot's end (a batch of 15..23 once encoded the rest with one).
+    let strata_after_pilot = JobOptions {
+        samples: 16,
+        transmission_samples: 4,
+        adaptive: Some(solidcraft_render::job::adaptive::AdaptiveSampling { pilot_samples: 16, min_samples: 16, ..Default::default() }),
+        ..options
+    };
+    let cases = [
+        ("sphere", sphere(white()), image.clone(), options),
+        ("punctual sphere", sphere(white()), image.clone(), lit),
+        ("rough glass with optical resolve", rough_shadow_overlap_scene(true), image.clone(), lit),
+        ("adaptive pilot", sphere(white()), image.clone(), adaptive),
+        ("adaptive pilot then strata", sphere(white()), image, strata_after_pilot),
+    ];
+    for (name, scene, image, options) in cases {
+        let mut single = Task::new(executor.context.clone(), scene.clone(), image.clone(), options, CancelToken::default()).unwrap();
+        let target = single.target_samples();
+        while single.sample < target {
+            single.complete_sample().unwrap();
+        }
+        let expected = single.read_linear().unwrap();
+        let mut batched = Task::new(executor.context.clone(), scene.clone(), image, options, CancelToken::default()).unwrap();
+        let (mut steps, mut widest) = (0, 1);
+        while batched.sample < target {
+            let before = batched.sample;
+            // Batching follows measured cost, which a loaded GPU inflates: once a sample has been
+            // measured, pin it cheap and the quantum wide so the batches do not depend on timing.
+            // The film must not depend on them either, which is what this test checks.
+            if batched.sample_cost.is_some() {
+                let tile_limit = if batched.optical_resolve.is_some() { dispatch::MAX_OPTICAL_TILE_PATHS } else { dispatch::MAX_PATHS };
+                batched.sample_cost = Some(Duration::from_nanos(1));
+                batched.dispatch_budget = dispatch::Budget::starting_at(tile_limit, tile_limit);
+            }
+            batched.dispatch_batch(MAX_BATCH_SAMPLES).unwrap();
+            widest = widest.max(batched.sample - before);
+            steps += 1;
+            // One dispatch per stratum and tile at the very most; a batch only makes it fewer.
+            let tiles = (batched.request.width * batched.request.height).div_ceil(dispatch::MIN_PATHS);
+            assert!(steps <= target * options.transmission_samples * tiles, "{name}: a dispatch must make progress");
+        }
+        assert_eq!(batched.sample, target, "{name}: a batch never overshoots the target");
+        assert!(widest > 1, "{name}: a cheap sample must have been batched");
+        assert!(widest <= MAX_BATCH_SAMPLES);
+        let got = batched.read_linear().unwrap();
+        let bits = |film: &[[f32; 4]]| film.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&got), bits(&expected), "{name}: batched film must equal the one-submission-per-sample film exactly");
+        // `complete_samples` is the same capability, asked for a count.
+        let mut counted = Task::new(executor.context.clone(), scene, batched.request.clone(), options, CancelToken::default()).unwrap();
+        counted.complete_samples(target).unwrap();
+        assert_eq!(counted.sample, target);
+        assert_eq!(bits(&counted.read_linear().unwrap()), bits(&expected), "{name}: complete_samples must match too");
+    }
+}
+
+/// Explicit micro-benchmark: one submission per sample against batched submissions, same film.
+#[test]
+#[ignore = "manual GPU measurement of multi-sample submissions"]
+fn sample_batching_benchmark() {
+    let executor = executor().expect("benchmark requires an adapter");
+    let samples = std::env::var("SOLIDCRAFT_PATH_BENCH_SAMPLES").ok().map(|s| s.parse::<u32>().unwrap()).unwrap_or(64);
+    let options = JobOptions { samples, max_depth: 3, seed: 3, ..Default::default() };
+    for (width, height) in [(512, 512), (1440, 810)] {
+        let mut image = request(width);
+        image.height = height;
+        let mut rates = Vec::new();
+        for batched in [false, true, false, true] {
+            let mut task = Task::new(executor.context.clone(), sphere(white()), image.clone(), options, CancelToken::default()).unwrap();
+            let (mut submissions, mut widest) = (0_u32, 1_u32);
+            let started = Instant::now();
+            while task.sample < samples {
+                let before = task.sample;
+                if batched {
+                    task.dispatch_batch(MAX_BATCH_SAMPLES).unwrap();
+                } else {
+                    task.complete_sample().unwrap();
+                }
+                widest = widest.max(task.sample - before);
+                submissions += 1;
+            }
+            let seconds = started.elapsed().as_secs_f64();
+            drop(task.read_linear().unwrap());
+            rates.push((batched, seconds * 1000.0 / f64::from(samples), submissions, widest));
+        }
+        for (batched, ms, submissions, widest) in rates {
+            eprintln!("BATCH_BENCH {width}x{height} batched={batched} ms_per_spp={ms:.3} dispatch_calls={submissions} widest_batch={widest}");
+        }
+    }
+}
+
+/// Every film page is dispatched under error scopes once, its first time, and never again: a
+/// paged film validates its later pages too, and a sample costs no scope push or pop.
+#[test]
+fn error_scopes_cover_each_film_page_once_per_job() {
+    let Some(executor) = executor() else { return };
+    let scene = sphere(white());
+    let image = request(40);
+    let options = JobOptions { samples: 5, max_depth: 2, seed: 3, ..Default::default() };
+    let mut paged =
+        Task::new_with_page_rows(executor.context.clone(), scene.clone(), image.clone(), options, CancelToken::default(), Some(16)).unwrap();
+    assert_eq!(paged.pages.len(), 3);
+    for _ in 0..options.samples {
+        paged.complete_sample().unwrap();
+    }
+    assert_eq!(paged.scoped_submissions, 3, "one scoped dispatch per page, none per sample");
+    assert!(paged.validated_pages.iter().all(|&validated| validated));
+
+    let mut single = Task::new(executor.context.clone(), scene, image, options, CancelToken::default()).unwrap();
+    single.complete_sample().unwrap();
+    while single.sample < options.samples {
+        single.dispatch_batch(MAX_BATCH_SAMPLES).unwrap();
+    }
+    assert_eq!(single.scoped_submissions, 2, "the first dispatch and the first batch, then nothing");
 }

@@ -22,10 +22,17 @@ fn click(h: &mut Harness, handle: &str) {
 }
 
 fn escape(h: &mut Harness) {
-    h.step(&json!({"key":"Escape"})).unwrap();
-    // What `ui.menu {"close":true}` does, without the frames a control call settles with: the
-    // Escape step has just run them, and the next surface runs its own. This test closes about
-    // 2,500 surfaces, so those frames took about 40 s of its 5 minutes (#25666).
+    // The Escape that `ui.key` queues, without the 4 frames a control call settles with after
+    // it: the next surface draws its own frames before it is collected, and this test closes
+    // about 2,500 surfaces (#25666).
+    let none = egui::Modifiers::NONE;
+    let key = |pressed| egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed, repeat: false, modifiers: none };
+    h.app.synthetic.extend([egui::Event::ModifiersChanged(none), key(true), key(false), egui::Event::ModifiersChanged(none)]);
+    while !h.app.synthetic.is_empty() {
+        h.frames(1);
+    }
+    h.frames(1);
+    // What `ui.menu {"close":true}` does, without the frames a control call settles with.
     solidcraft_ui_egui::context_menu::close(&mut h.app);
     h.app.params = None;
     h.app.design_properties = None;
@@ -383,8 +390,10 @@ fn panels(h: &mut Harness, requested: &mut BTreeMap<String, bool>) {
         }
         let info = command.info(&h.app.session);
         let surface = format!("tool panel:{} enabled={} reason={:?}", command.id, info.enabled, info.disabled_reason);
-        // The call settles: its frames draw the panel, so it needs none of its own here.
-        assert_eq!(h.call("ui.start", json!({"command":command.id}))["ok"], true, "{}", command.id);
+        // What `ui.start` does for a command with no parameters, with 2 frames to draw the panel
+        // instead of the 4 a control call settles with.
+        h.app.start(command.id);
+        h.frames(2);
         collect(h, &surface, requested);
         escape(h);
     }
@@ -682,10 +691,12 @@ fn requested_menu_icons_have_artwork_and_match_manifest() {
         let by_label = solidcraft_ui_egui::shortcut_box::search(&h.app, command.label).iter().any(|row| row.0 == command.id);
         solidcraft_ui_egui::shortcut_box::open(&mut h.app, None);
         h.app.sbox.text = if by_label { command.label } else { command.id }.to_owned();
-        h.frames(2);
+        // The box stays open from the last search, so the first frame draws the new rows.
+        h.frames(1);
         collect(&mut h, command.id, &mut requested);
-        escape(&mut h);
+        // The next search opens the box afresh (`open` clears it), so it needs no Escape between.
     }
+    escape(&mut h);
     // Every registered command is also started through its interactive entry point. Some
     // require geometry or an active sketch; the second pass supplies sketch context.
     for sketching in [false, true] {

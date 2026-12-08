@@ -12,7 +12,8 @@ pub fn navigation_popup_frame() -> egui::Frame {
 pub fn navigation_tooltip(response: &Response, along: Rect, edge: NavigationEdge, label: &str, shortcut: Option<&str>) {
     let ctx = &response.ctx;
     let id = response.id.with("nav_tooltip_delay");
-    if !response.hovered() {
+    let other_drag = ctx.dragged_id().is_some_and(|drag| drag != response.id) || ctx.drag_stopped_id().is_some_and(|drag| drag != response.id);
+    if !response.hovered() || other_drag {
         ctx.data_mut(|data| data.remove::<f64>(id));
         return;
     }
