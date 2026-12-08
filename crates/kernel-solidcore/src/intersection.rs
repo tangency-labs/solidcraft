@@ -5,22 +5,10 @@
 //! tolerance, or the line, circle or ellipse it is) on its interval. Which edges are new comes from
 //! the imprint's own history: an edge no edge of either operand became.
 
-use solidcore_record::Vec3;
-use solidcore_record::brep::Curve;
-
 use crate::body::{Body, MeshTolerance};
 use crate::{KernelError, Result};
 
-/// One edge where two bodies meet.
-#[derive(Clone, Debug, PartialEq)]
-pub struct MeetingEdge {
-    /// The edge's record curve, exactly as SMLib made it.
-    pub curve: Curve,
-    /// Its interval on `curve`.
-    pub interval: [f64; 2],
-    /// Its points at the chord tolerance asked for, from its start to its end.
-    pub points: Vec<Vec3>,
-}
+pub use solidcraft_kernel_api::op_values::MeetingEdge;
 
 fn failed(what: &str, e: impl crate::Cause) -> KernelError {
     crate::smlib_error(format!("SMLib intersection curve: {what}"), e)

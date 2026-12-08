@@ -62,21 +62,7 @@ const REACH: f64 = 50.0;
 /// Samples along an edge that find the edge nearest a pick.
 const PICK_SAMPLES: usize = 32;
 
-/// How a surface continues past its edge.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ExtendMode {
-    /// The surface itself, continued.
-    #[default]
-    Natural,
-    /// Continued tangent to the surface across the edge (G1).
-    Tangent,
-    /// Continued keeping the surface's curvature across the edge (G2).
-    Curvature,
-    /// A strip built from the picked edges themselves, ruled by straight lines leaving each edge
-    /// at [`ExtendOptions::angle`] to the surface (0: tangent to it, square to the edge), so a
-    /// trimmed edge extends too.
-    Law,
-}
+pub use solidcraft_kernel_api::op_values::ExtendMode;
 
 /// The largest law-extension angle (radians, either way) short of a right angle: at 90° the
 /// strip would stand along the surface's normal, no longer an extension of it

@@ -1312,3 +1312,35 @@ pub fn offset_faces(_b: &Body, _at: &[Vec3], _distance: f64) -> Result<Body> {
 pub fn shell(_b: &Body, _open: &[Vec3], _thickness: f64) -> Result<Body> {
     refused("shell")
 }
+
+/// The isoparametric curves of face `face` of `body` for Isocurve Analysis, `count` each way.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn iso_grid(_body: &Body, _face: usize, _count: usize, _chord: f64) -> Result<Vec<solidcraft_kernel_api::op_values::IsoLine>> {
+    refused("iso grid")
+}
+
+/// Where `a` (or its faces `a_face`) meets `b` (or its faces `b_face`): the edges where they meet,
+/// their points at `chord` mm.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn meeting_edges(
+    _a: &Body,
+    _a_face: Option<&[usize]>,
+    _b: &Body,
+    _b_face: Option<&[usize]>,
+    _chord: f64,
+) -> Result<Vec<solidcraft_kernel_api::op_values::MeetingEdge>> {
+    refused("meeting edges")
+}
+
+/// A ruled surface along the picked edges, with the interior control points of free strips' far
+/// curves given.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn ruled_surface_with(_body: &Body, _at: &[Vec3], _r: &solidcraft_kernel_api::op_values::Ruled, _handles: &[Option<Vec<Vec3>>]) -> Result<Body> {
+    refused("ruled surface with")
+}

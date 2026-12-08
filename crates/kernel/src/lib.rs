@@ -139,6 +139,8 @@ pub use solidcraft_kernel_api::heal_preference::{
     HealPreferenceForTests, heal_preference_for_tests, heals_tolerance_defects, set_heals_tolerance_defects,
 };
 pub use solidcraft_kernel_api::hlr::OUTLINE_TRIM_SAMPLES;
+/// The values of operations kernel-api's families do not hold yet, in every build.
+pub use solidcraft_kernel_api::op_values::{ExtendMode, FaceOffset, Growth, IsoLine, MeetingEdge, RepairOptions, Ruled, RuledCorners, RuledMode};
 /// The record's planar region boundaries and their history, as solidcore's adapter names them.
 pub use solidcraft_kernel_api::record::{BoundaryLoop, InputBoundary, RegionWithHistory};
 pub use solidcraft_kernel_api::validation::{Recorded, Validation};

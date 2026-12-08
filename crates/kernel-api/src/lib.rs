@@ -79,6 +79,8 @@ pub mod look;
 pub mod measure;
 pub mod modelling;
 pub mod nets;
+/// The values of the operations kernel-api's families do not hold yet, in every build.
+pub mod op_values;
 pub mod picks;
 pub mod planar;
 pub mod points;
