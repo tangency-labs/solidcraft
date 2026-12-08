@@ -965,6 +965,51 @@ fn offset_takes_two_separate_rectangles_and_a_circle_into_one_offset() {
     assert_eq!(chains, [(4, true), (4, true), (1, true)], "each shape is one closed chain");
 }
 
+/// Exercise the real viewport picker on closed curved boundaries, both before opening
+/// Offset and while its Curves input is active. Slot caps must be curves, just like circles.
+#[test]
+fn offset_accepts_circles_and_slot_caps_before_and_after_opening() {
+    for slot in [false, true] {
+        for preselect in [false, true] {
+            let mut h = Harness::new();
+            h.app.home.open = false;
+            h.app.preferences.look_at_anim = false;
+            h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+            let (command, params, at, count) = if slot {
+                ("sketch.slot.center_to_center", json!({"p0": [-40, 0], "p1": [-20, 0], "width": 10}), [-45, 0], 4)
+            } else {
+                ("sketch.circle.center", json!({"center": [-30, 0], "radius": 5}), [-35, 0], 1)
+            };
+            h.app.run(command, params).unwrap();
+            h.call("ui.view", json!({"view": "top"}));
+            h.call("ui.camera", json!({"target": [-40, 0, 0], "distance": 150}));
+            h.settle();
+            if preselect {
+                h.step(&json!({"click": {"sketch": at}})).unwrap();
+                assert!(matches!(h.app.session.selection.as_slice(), [Sel::SketchCurve { .. }]));
+            }
+            h.step(&json!({"start": "sketch.offset"})).unwrap();
+            if !preselect {
+                h.step(&json!({"click": {"sketch": at}})).unwrap();
+            }
+            if let Kind::SketchModify(Mod::Offset { distance, .. }) = &mut h.app.dialog.as_mut().unwrap().kind {
+                *distance = "1 mm".into();
+            }
+            let d = h.app.dialog.as_ref().unwrap();
+            assert_eq!(d.inputs[0].items.len(), 1, "slot={slot}, preselect={preselect}");
+            assert!(apply_commands(&h.app, d).is_ok(), "a curved pick enables Offset");
+            h.step(&json!({"key": "Enter"})).unwrap();
+            h.settle();
+            assert!(h.app.dialog.is_none(), "slot={slot}, preselect={preselect}: {:?}", h.app.status);
+            let state = h.app.session.model.state();
+            let sk = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+            assert_eq!(sk.offsets.len(), 1);
+            assert_eq!(sk.offsets[0].sources.len(), count, "Chain includes the whole closed boundary");
+            assert!(sk.offsets[0].closed);
+        }
+    }
+}
+
 /// A circle closes a shape of its own with no corner, so it keeps nothing out of the Offset.
 #[test]
 fn offset_takes_other_curves_after_a_circle_or_with_chain_off() {
@@ -1411,6 +1456,54 @@ fn circ(h: &mut crate::scenario::Harness, count: &str, angle: &str) {
 }
 
 #[test]
+fn an_empty_pen_or_finger_tap_places_a_circular_pattern_centre() {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+    use egui::{Event, PointerButton, Pos2};
+    for source in [Source::Pen, Source::Touch] {
+        let (mut h, _) = open_circ();
+        let sid = h.app.session.active_sketch.unwrap();
+        {
+            let d = h.app.dialog.as_mut().unwrap();
+            d.inputs[1].items.clear();
+            d.active = 1;
+        }
+        h.app.cam.set_view(solidcraft_viewport::StandardView::Top);
+        h.app.cam.distance = 120.0;
+        h.app.cam_anim = None;
+        h.frames(3);
+        let p = h.call("ui.at", json!({"sketch": [10.0, 25.0]}))["result"].clone();
+        let at = Pos2::new(p[0].as_f64().unwrap() as f32, p[1].as_f64().unwrap() as f32);
+        let tap = |h: &mut Harness, at| {
+            for phase in [Phase::Down, Phase::Up] {
+                let pressed = phase == Phase::Down;
+                let mut event = PointerEvent::new(source, 9, phase, at, if pressed { 0.0 } else { 0.1 });
+                event.button = Some(0);
+                event.buttons = u16::from(pressed);
+                let events = vec![
+                    Event::PointerMoved(at),
+                    Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() },
+                ];
+                h.frame_with_input(events, PointerFrame { events: vec![event], ..Default::default() });
+            }
+        };
+        tap(&mut h, at);
+        let d = h.app.dialog.as_ref().expect("placing a centre leaves the pattern window open");
+        assert!(
+            matches!(d.inputs[1].items.as_slice(), [Sel::Vertex { point, .. }] if point.dist(solidcraft_engine::kernel::api::Vec3::new(10.0, 25.0, 0.0)) < 1e-4),
+            "an empty tap places the circular pattern centre"
+        );
+        assert!(!d.confirm);
+        h.app.dialog.as_mut().unwrap().active = 0;
+        h.frames(30);
+        let p = h.call("ui.at", json!({"sketch": [10.0, 35.0]}))["result"].clone();
+        tap(&mut h, Pos2::new(p[0].as_f64().unwrap() as f32, p[1].as_f64().unwrap() as f32));
+        h.settle();
+        assert!(h.app.dialog.is_none(), "an empty tap still finishes the completed pattern");
+        assert_eq!(h.app.session.model.state().sketch(sid).unwrap().sketch.patterns.len(), 1);
+    }
+}
+
+#[test]
 fn circular_pattern_window_opens_instead_of_a_click_tool() {
     let mut h = crate::scenario::Harness::new();
     h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
@@ -1625,6 +1718,412 @@ fn construction_switches_a_selected_point_and_the_menu_offers_it() {
     assert!(!items.iter().any(|i| i.id == "sketch.construction"), "the origin is not offered Normal / Construction");
 }
 
+/// Sketch groups (#4069): Make Group from the ribbon or the right-click menu takes the selected
+/// curves; a member's menu, the group's glyph and its Browser row open Group Properties, which sends
+/// only what changed; the glyph's label names the group; the glyph is picked like a constraint
+/// glyph (a click selects the members, a right-click opens the group's menu); a click on the glyph
+/// or the row then Delete deletes the group whole, as the row's Delete Group does.
+#[test]
+fn groups_are_made_edited_ungrouped_and_deleted_from_the_ribbon_menu_glyph_and_browser() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Groups"})).unwrap();
+    let sid = h.app.session.active_sketch.unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[20,0],[20,10],[0,10],[0,0]],"ids":["b1","b2","b3","b4"]})).unwrap();
+    h.call("ui.view", json!({"view": "top"}));
+    h.call("ui.view", json!({"view": "fit"}));
+    let curves = ["b1", "b2", "b3", "b4"];
+    h.app.session.selection = curves.iter().map(|id| Sel::SketchCurve { id: (*id).into(), sketch: None }).collect();
+    h.app.session.selection.push(Sel::SketchPoint { id: "b3.start".into() });
+    let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    let make = menu.iter().find(|item| item.id == "sketch.group.make").expect("two curves in no group offer Make Group");
+    assert!(make.enabled && make.params.is_none() && make.icon == "c_group", "{make:?}");
+    crate::context_menu::run_item(&mut h.app, make, egui::pos2(0.0, 0.0));
+    let d = h.app.dialog.as_mut().expect("Make Group opens its window");
+    assert_eq!(d.inputs[0].items.len(), 4, "the selected curves are the members");
+    assert_eq!(d.inputs[1].items.len(), 1, "the selected point is the origin");
+    match &mut d.kind {
+        Kind::SketchModify(Mod::Group { name, free, show: false, editing: false }) => {
+            *name = " Dove ".into();
+            *free = true;
+        }
+        other => panic!("not Make Group: {other:?}"),
+    }
+    let d = h.app.dialog.clone().unwrap();
+    let cmds = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(cmds[0].0, "sketch.group.make");
+    assert_eq!(cmds[0].1["curves"], json!(curves));
+    assert_eq!((&cmds[0].1["scale"], &cmds[0].1["name"]), (&json!("free"), &json!("Dove")));
+    assert!(cmds[0].1["origin"].is_string(), "{}", cmds[0].1);
+    let made = h.app.run(&cmds[0].0, cmds[0].1.clone()).unwrap();
+    let group = made["group"].as_str().unwrap().to_string();
+    let corner = {
+        let sk = h.app.session.doc.sketch(sid).unwrap();
+        let at = |id: &str| sk.resolve_point(id).and_then(|i| sk.point(i)).unwrap();
+        (at(made["origin"].as_str().unwrap()), at("b3.start"))
+    };
+    assert!(corner.0.dist(corner.1) < 1e-9, "the group's origin is on the picked point: {corner:?}");
+    h.app.dialog = None;
+
+    // A member's menu: Edit, Select and Ungroup, and no Make Group while a selected curve
+    // is a member or the axis, nor for one curve.
+    h.app.run("sketch.line", json!({"points":[[30,0],[30,10]],"ids":["lone"]})).unwrap();
+    let axis = made["axis"].as_str().unwrap().to_string();
+    for picked in [vec!["b2", "lone"], vec![axis.as_str(), "lone"], vec!["lone"]] {
+        h.app.session.selection = picked.iter().map(|id| Sel::SketchCurve { id: (*id).into(), sketch: None }).collect();
+        let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+        assert!(!menu.iter().any(|item| item.id == "sketch.group.make"), "no Make Group for {picked:?}");
+    }
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.app.session.selection = vec![Sel::SketchCurve { id: "b2".into(), sketch: None }];
+    h.settle();
+    let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    for id in ["ui.groupProperties", "ui.selectGroup", "sketch.group.ungroup"] {
+        assert!(menu.iter().any(|item| item.id == id && item.enabled), "{id} in {:?}", menu.iter().map(|i| &i.id).collect::<Vec<_>>());
+    }
+    let select = menu.iter().find(|item| item.id == "ui.selectGroup").unwrap();
+    crate::context_menu::run_item(&mut h.app, select, egui::pos2(0.0, 0.0));
+    assert_eq!(h.app.session.selection.len(), 4, "Select Group selects every member");
+    let edit = menu.iter().find(|item| item.id == "ui.groupProperties").unwrap();
+    let before = h.app.session.doc.to_json();
+    crate::context_menu::run_item(&mut h.app, edit, egui::pos2(0.0, 0.0));
+    assert_eq!(h.app.session.doc.to_json(), before, "opening Group Properties commits nothing");
+    let d = h.app.dialog.as_mut().expect("Group Properties opens its window");
+    assert!(matches!(&d.kind, Kind::SketchModify(Mod::Group { name, free: true, show: false, editing: true }) if name == "Dove"), "{:?}", d.kind);
+    assert_eq!(d.extra["group"], json!(group));
+    d.inputs[0].items.retain(|sel| !matches!(sel, Sel::SketchCurve { id, .. } if id == "b4"));
+    let d = h.app.dialog.clone().unwrap();
+    let cmds = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(cmds[0].0, "sketch.group.properties");
+    assert_eq!((&cmds[0].1["group"], &cmds[0].1["remove"], &cmds[0].1["add"]), (&json!(group), &json!(["b4"]), &json!([])));
+    // Applied, b4 stays in the sketch, no longer a member.
+    h.app.run(&cmds[0].0, cmds[0].1.clone()).unwrap();
+    {
+        let sk = h.app.session.doc.sketch(sid).unwrap();
+        let b = sk.groups.iter().find(|b| b.id == group).unwrap();
+        assert!(sk.curve_index("b4").is_some() && !b.curves.iter().any(|c| c == "b4"), "{:?}", b.curves);
+    }
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.settle();
+    // A member added while the window is open is not removed by its OK: only what it showed is.
+    let mut d = h.app.dialog.clone().unwrap();
+    d.extra.insert("members".into(), json!(["b1", "b2", "b3"]));
+    let cmds = apply_commands(&h.app, &d).unwrap();
+    assert_eq!((&cmds[0].1["remove"], &cmds[0].1["add"]), (&json!([]), &json!([])), "b4 was added elsewhere and stays");
+    h.app.dialog = None;
+
+    // The glyph beside the group's origin opens Group Properties on a double-click.
+    h.app.session.selection.clear();
+    h.settle();
+    let at = crate::scenario::handle_at(&format!("sketch:group-glyph:{group}")).expect("the group has a glyph");
+    assert!(crate::sketch_group_canvas::double_click(&mut h.app, at));
+    assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(Kind::SketchModify(Mod::Group { editing: true, .. }))));
+    h.app.dialog = None;
+
+    // Over the glyph, the label constraint glyphs show names the group, its scale and its curves.
+    h.step(&json!({"move":{"handle":format!("sketch:group-glyph:{group}")}})).unwrap();
+    h.frames(2);
+    let chip = crate::scenario::rect_of("sketch:glyph_label").expect("the glyph shows its label");
+    assert!(chip.width() > 0.0 && !chip.contains(at), "{chip:?} beside the glyph at {at:?}");
+    let b = h.app.session.doc.sketch(sid).unwrap().groups.iter().find(|b| b.id == group).cloned().unwrap();
+    {
+        let _en = solidcraft_ui_text::scope("en");
+        assert_eq!(crate::sketch_group_canvas::label(&b), "Dove (Free scale, 4 curves), double-click to edit");
+    }
+
+    // The glyph is picked like a constraint glyph: a click selects the members, a right-click
+    // opens the group's menu, and with constraints filtered out of picking it is passed over.
+    let glyph = format!("sketch:group-glyph:{group}");
+    let members_selected = |h: &Harness| {
+        h.app.session.selection.len() == curves.len()
+            && h.app.session.selection.iter().all(|s| matches!(s, Sel::SketchCurve { id, .. } if curves.contains(&id.as_str())))
+    };
+    h.app.session.selection.clear();
+    h.step(&json!({"click":{"handle":glyph}})).unwrap();
+    assert!(members_selected(&h), "a click on the glyph selects the members: {:?}", h.app.session.selection);
+    h.app.session.selection.clear();
+    h.step(&json!({"click":{"handle":glyph},"button":"right"})).unwrap();
+    let target = crate::context_menu::Target::SketchGroup { sketch: sid, group: group.clone() };
+    assert!(h.app.viewport.context_menu.is_some() && h.app.menu.target == target, "the glyph opens the group's menu: {:?}", h.app.menu.target);
+    crate::context_menu::close(&mut h.app);
+    h.app.ui.pick_off = vec!["constraints".into()];
+    h.step(&json!({"click":{"handle":glyph}})).unwrap();
+    assert!(!members_selected(&h), "the pick filter for constraints passes the glyph over");
+    h.app.ui.pick_off.clear();
+
+    // A click on the glyph or on the Browser row selects the members, and Delete then deletes
+    // the group with them and its axis, in one undoable step.
+    h.frames(6);
+    let row = format!("browser:sketch-group:{sid}:{group}");
+    assert!(crate::scenario::handle_at(&row).is_some(), "the group is listed under its sketch");
+    for handle in [&glyph, &row] {
+        h.app.session.selection.clear();
+        h.frames(3);
+        h.step(&json!({"click":{"handle":handle}})).unwrap();
+        assert!(members_selected(&h), "a click on {handle} selects the members");
+        h.step(&json!({"key":"Delete"})).unwrap();
+        h.frames(3);
+        let sk = h.app.session.doc.sketch(sid).unwrap();
+        assert!(sk.groups.is_empty(), "Delete after a click on {handle} deletes the group: {:?}", h.app.status);
+        assert!(curves.iter().all(|c| sk.curve_index(c).is_none()), "and its members");
+        assert!(sk.curve_index(&axis).is_none(), "and its axis");
+        h.app.run("edit.undo", json!({})).unwrap();
+        let sk = h.app.session.doc.sketch(sid).unwrap();
+        assert_eq!(sk.groups.len(), 1, "undo brings the group back");
+        assert!(curves.iter().chain([&axis.as_str()]).all(|c| sk.curve_index(c).is_some()), "with its members and axis");
+    }
+
+    // Members of two groups selected: the menu offers the first one's items once.
+    h.app.run("sketch.line", json!({"points":[[40,0],[50,0]],"ids":["o1"]})).unwrap();
+    h.app.run("sketch.group.make", json!({"curves":["o1"]})).unwrap();
+    h.app.session.selection = ["b2", "o1"].iter().map(|id| Sel::SketchCurve { id: (*id).into(), sketch: None }).collect();
+    let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    let edits: Vec<_> = menu.iter().filter(|item| item.id == "ui.groupProperties").collect();
+    assert_eq!(edits.len(), 1, "one Group Properties");
+    assert_eq!(edits[0].params.as_ref().unwrap()["group"], json!(group));
+    h.app.session.selection.clear();
+
+    // The row's Delete Group deletes the group with its members and its axis.
+    let target = crate::context_menu::Target::SketchGroup { sketch: sid, group: group.clone() };
+    let items = crate::context_menu::items(&h.app, &target);
+    let delete = items.iter().find(|item| item.id == "sketch.delete").expect("Delete Group");
+    assert_eq!(delete.label, "Delete Group");
+    crate::context_menu::run_item(&mut h.app, delete, egui::pos2(0.0, 0.0));
+    let sk = h.app.session.doc.sketch(sid).unwrap();
+    assert!(sk.groups.iter().all(|b| b.id != group), "Delete Group removes the group");
+    assert!(curves.iter().all(|c| sk.curve_index(c).is_none()), "and its members");
+    assert!(sk.curve_index(made["axis"].as_str().unwrap()).is_none(), "and its axis");
+    assert_eq!(sk.groups.len(), 1, "the other group stays");
+}
+
+/// Sketch groups (#4069): a closed group is selected whole. A click on any of its curves or
+/// points selects all its members; a window takes it when it takes every member and a crossing
+/// box when it touches one. With a constraint tool running, a member's point is picked on its own,
+/// as a reference to geometry outside the group; a constraint wholly inside the group is refused.
+/// Edit Group Contents opens it from a member's menu, its Browser row's menu and a double-click on a
+/// member; while it is open the Sketch Palette names it and its Close Group button closes it.
+#[test]
+fn a_closed_group_is_selected_whole_and_its_contents_are_edited_from_each_menu() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Groups"})).unwrap();
+    let sid = h.app.session.active_sketch.unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[20,0],[20,10],[0,10],[0,0]],"ids":["b1","b2","b3","b4"],"infer":false})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[40,0],[40,10]],"ids":["lone"],"infer":false})).unwrap();
+    let group = h.app.run("sketch.group.make", json!({"curves":["b1","b2","b3","b4"],"name":"Dove"})).unwrap()["group"].as_str().unwrap().to_string();
+    h.call("ui.view", json!({"view": "top"}));
+    h.call("ui.view", json!({"view": "fit"}));
+    h.settle();
+    let members = ["b1", "b2", "b3", "b4"];
+    let picked = |h: &Harness| -> Vec<String> {
+        h.app
+            .session
+            .selection
+            .iter()
+            .filter_map(|s| match s {
+                Sel::SketchCurve { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let whole = |h: &Harness| members.iter().all(|m| picked(h).iter().any(|p| p == m)) && h.app.session.selection.len() == members.len();
+
+    // A click on a member curve, or on a member point, selects the whole group.
+    for at in [[5.0, 0.0, 0.0], [20.0, 10.0, 0.0], [10.0, 0.0, 0.0]] {
+        h.app.session.selection.clear();
+        h.step(&json!({"click":{"world":at}})).unwrap();
+        assert!(whole(&h), "a click at {at:?} selects the whole group: {:?}", h.app.session.selection);
+    }
+    h.app.session.selection.clear();
+    h.step(&json!({"click":{"world":[40, 3, 0]}})).unwrap();
+    assert_eq!(picked(&h), ["lone"], "a curve outside the group is picked alone");
+
+    // A window takes the group only with every member inside it; a crossing box takes it whole.
+    h.app.session.selection.clear();
+    h.step(&json!({"drag":[{"world":[-5,-5,0]},{"world":[12,15,0]}]})).unwrap();
+    assert!(!picked(&h).iter().any(|p| members.contains(&p.as_str())), "a window over part of the group takes none of it: {:?}", picked(&h));
+    h.app.session.selection.clear();
+    h.step(&json!({"drag":[{"world":[-5,-5,0]},{"world":[25,15,0]}]})).unwrap();
+    assert!(members.iter().all(|m| picked(&h).iter().any(|p| p == m)), "a window round it takes it: {:?}", picked(&h));
+    h.app.session.selection.clear();
+    h.step(&json!({"drag":[{"world":[15,15,0]},{"world":[5,-5,0]}]})).unwrap();
+    assert!(members.iter().all(|m| picked(&h).iter().any(|p| p == m)), "a crossing box over part of it takes it whole: {:?}", picked(&h));
+    h.app.session.selection.clear();
+
+    // With Coincident running, a member's point is picked on its own: the group's corner goes onto
+    // the line outside it.
+    h.app.start("sketch.constraint.coincident");
+    h.step(&json!({"click":{"world":[20, 10, 0]}})).unwrap();
+    h.step(&json!({"click":{"world":[40, 3, 0]}})).unwrap();
+    {
+        let sk = h.app.session.doc.sketch(sid).unwrap();
+        let corners: Vec<usize> = sk.groups[0].points.iter().filter_map(|(p, _)| sk.point_index(p)).collect();
+        assert!(
+            sk.constraints.iter().any(|c| c.kind.indices().0.iter().any(|p| corners.contains(p)) && !sk.is_held(&c.id)),
+            "a constraint from a member point to the line outside: {:?} ({:?})",
+            sk.constraints,
+            h.app.status
+        );
+    }
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.app.tool = None;
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.settle();
+    let inside = h.app.run("sketch.constraint.parallel", json!({"a":"b1","b":"b3"})).unwrap_err();
+    assert!(inside.contains("Edit Group Contents"), "{inside}");
+
+    let open = |h: &Harness| h.app.session.doc.sketch(sid).unwrap().groups.iter().find(|b| b.id == group).is_some_and(|b| b.is_open());
+    // A member's menu: Edit Group Contents, then Close Group while it is open.
+    h.app.session.selection = members.iter().map(|id| Sel::SketchCurve { id: (*id).into(), sketch: None }).collect();
+    let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    let contents = menu.iter().find(|i| i.id == "ui.editContents" && i.enabled).expect("a member's menu offers Edit Group Contents");
+    crate::context_menu::run_item(&mut h.app, contents, egui::pos2(0.0, 0.0));
+    assert!(open(&h), "{:?}", h.app.status);
+    h.app.session.selection = vec![Sel::SketchCurve { id: "b1".into(), sketch: None }];
+    let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    assert!(menu.iter().any(|i| i.id == "ui.groupProperties" && !i.enabled), "Group Properties waits for the group to close");
+    let close = menu.iter().find(|i| i.id == "ui.closeGroup" && i.enabled).expect("Close Group while it is open");
+    crate::context_menu::run_item(&mut h.app, close, egui::pos2(0.0, 0.0));
+    assert!(!open(&h), "{:?}", h.app.status);
+
+    // The Browser row's menu opens it; the Sketch Palette names it, and its button closes it.
+    let row = crate::context_menu::items(&h.app, &crate::context_menu::Target::SketchGroup { sketch: sid, group: group.clone() });
+    let contents = row.iter().find(|i| i.id == "ui.editContents" && i.enabled).expect("the row's menu offers Edit Group Contents");
+    crate::context_menu::run_item(&mut h.app, contents, egui::pos2(0.0, 0.0));
+    assert!(open(&h));
+    h.frames(4);
+    assert!(crate::scenario::rect_of("sketch_palette:open_group").is_some_and(|r| r.width() > 0.0), "the palette names the open group");
+    // A double-click on the open group's glyph opens nothing: Group Properties waits for Close Group.
+    if let Some(at) = crate::scenario::handle_at(&format!("sketch:group-glyph:{group}")) {
+        crate::sketch_group_canvas::double_click(&mut h.app, at);
+    }
+    assert!(h.app.dialog.is_none(), "no Group Properties while the group is open");
+    // While it is open, a member is picked on its own.
+    h.app.session.selection.clear();
+    h.step(&json!({"click":{"world":[5, 0, 0]}})).unwrap();
+    assert_eq!(picked(&h), ["b1"], "a member of the open group is picked alone");
+    h.step(&json!({"click":{"handle":"sketch_palette:close_group"}})).unwrap();
+    assert!(!open(&h), "Close Group in the palette closes it: {:?}", h.app.status);
+
+    // A double-click on a member opens it.
+    h.app.session.selection.clear();
+    h.frames(30);
+    h.step(&json!({"click":{"world":[5, 0, 0]},"double":true})).unwrap();
+    assert!(open(&h), "a double-click on a member opens Edit Group Contents: {:?}", h.app.status);
+    h.app.run("sketch.group.close", json!({})).unwrap();
+}
+
+/// Sketch groups (#4069): a closed group hides the constraints and dimensions it holds by
+/// default, so a held dimension's text and a held constraint's glyph are neither drawn nor picked
+/// and leave their places free. The group's menu shows them (faded) and hides them again, in
+/// undoable steps; Group Properties's checkbox sets the same choice, and Make Group's is off unless
+/// ticked. An open group's constraints drive, and show whatever the choice.
+#[test]
+fn a_closed_group_hides_its_constraints_and_dimensions_until_shown() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Groups"})).unwrap();
+    let sid = h.app.session.active_sketch.unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[40,0],[40,20],[0,20],[0,0]],"ids":["b1","b2","b3","b4"],"infer":false})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[60,0],[60,20]],"ids":["lone"],"infer":false})).unwrap();
+    let dimension = |h: &mut Harness, line: &str, value: f64| {
+        let param = h.app.run("sketch.dimension", json!({"entities":[line],"value":value})).unwrap()["param"].as_str().unwrap().to_string();
+        let sk = h.app.session.doc.sketch(sid).unwrap();
+        sk.constraints.iter().find(|c| c.param.as_deref() == Some(param.as_str())).unwrap().id.clone()
+    };
+    let held_dim = dimension(&mut h, "b1", 40.0);
+    let lone_dim = dimension(&mut h, "lone", 20.0);
+    let held_glyph = h.app.run("sketch.constraint.horizontal_vertical", json!({"line":"b3","mode":"horizontal"})).unwrap()["constraint"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    h.call("ui.view", json!({"view": "top"}));
+    h.call("ui.view", json!({"view": "fit"}));
+    h.settle();
+    h.frames(3);
+    let text_of = |id: &str| crate::dim_view::text_rects().into_iter().find(|(d, _)| d == id).map(|(_, r)| r.center());
+    let glyph_of = |id: &str| crate::sketch_tools::glyph_positions().into_iter().find(|(g, _)| g == id).map(|(_, p)| p);
+    let text = text_of(&held_dim).expect("the dimension shows before the group is made");
+    let glyph = glyph_of(&held_glyph).expect("the horizontal shows before the group is made");
+
+    // Make Group's checkbox is off unless ticked.
+    h.app.session.selection = ["b1", "b2", "b3", "b4"].iter().map(|id| Sel::SketchCurve { id: (*id).into(), sketch: None }).collect();
+    h.app.start("sketch.group.make");
+    let d = h.app.dialog.clone().expect("Make Group opens its window");
+    assert!(matches!(&d.kind, Kind::SketchModify(Mod::Group { show: false, editing: false, .. })), "{:?}", d.kind);
+    let cmds = apply_commands(&h.app, &d).unwrap();
+    assert!(cmds[0].1.get("show_constraints").is_none(), "{}", cmds[0].1);
+    let group = h.app.run(&cmds[0].0, cmds[0].1.clone()).unwrap()["group"].as_str().unwrap().to_string();
+    h.app.dialog = None;
+    h.app.tool = None;
+    h.app.session.selection.clear();
+    let shows = |h: &Harness| h.app.session.doc.sketch(sid).unwrap().groups.iter().find(|b| b.id == group).map(|b| b.show_held);
+    let hidden = |h: &mut Harness| {
+        h.frames(3);
+        assert!(text_of(&held_dim).is_none() && crate::dim_view::hit(text) != Some(held_dim.clone()), "the held dimension is not drawn or picked");
+        assert!(glyph_of(&held_glyph).is_none() && crate::sketch_tools::glyph_at(glyph).is_none(), "the held glyph is not drawn or picked");
+        assert!(text_of(&lone_dim).is_some(), "a dimension outside the group still shows");
+    };
+    let shown = |h: &mut Harness| {
+        h.frames(3);
+        assert!(text_of(&held_dim).is_some(), "the held dimension shows");
+        assert!(glyph_of(&held_glyph).is_some(), "the held glyph shows");
+    };
+    assert_eq!(shows(&h), Some(false));
+    hidden(&mut h);
+
+    // The group's menu (its Browser row's and its glyph's; a member's has the same items) shows
+    // them and hides them again.
+    let target = crate::context_menu::Target::SketchGroup { sketch: sid, group: group.clone() };
+    let toggle = |h: &Harness| {
+        crate::context_menu::items(&h.app, &target).into_iter().find(|i| i.id == "sketch.group.properties").expect("the group's menu has the toggle")
+    };
+    let show = toggle(&h);
+    assert!(show.enabled && show.label == "Show Constraints and Dimensions", "{show:?}");
+    assert_eq!(show.params, Some(json!({"sketch": sid, "group": group, "show_constraints": true})));
+    h.app.session.selection = vec![Sel::SketchCurve { id: "b2".into(), sketch: None }];
+    let member = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    assert!(member.iter().any(|i| i.id == "sketch.group.properties" && i.params == show.params), "a member's menu has it too");
+    h.app.session.selection.clear();
+    crate::context_menu::run_item(&mut h.app, &show, egui::pos2(0.0, 0.0));
+    assert_eq!(shows(&h), Some(true), "{:?}", h.app.status);
+    shown(&mut h);
+    let hide = toggle(&h);
+    assert_eq!(hide.label, "Hide Constraints and Dimensions");
+    crate::context_menu::run_item(&mut h.app, &hide, egui::pos2(0.0, 0.0));
+    assert_eq!(shows(&h), Some(false));
+    hidden(&mut h);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(shows(&h), Some(true), "undo shows them again");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(shows(&h), Some(false));
+
+    // Group Properties's checkbox.
+    assert!(crate::sketch_modify_ui::edit_group(&mut h.app, &group));
+    h.frames(3);
+    let label = solidcraft_ui_text::tr("ui.group_show_constraints");
+    h.step(&json!({"click":{"handle":format!("dialog:{label}")}})).unwrap();
+    let d = h.app.dialog.clone().expect("Group Properties is open");
+    assert!(matches!(&d.kind, Kind::SketchModify(Mod::Group { show: true, editing: true, .. })), "the checkbox ticks: {:?}", d.kind);
+    let cmds = apply_commands(&h.app, &d).unwrap();
+    assert_eq!((cmds[0].0.as_str(), &cmds[0].1["show_constraints"]), ("sketch.group.properties", &json!(true)));
+    h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
+    h.settle();
+    assert_eq!(shows(&h), Some(true), "OK shows them: {:?}", h.app.status);
+    shown(&mut h);
+    h.app.run("sketch.group.properties", json!({"group": group, "show_constraints": false})).unwrap();
+    hidden(&mut h);
+
+    // An open group's constraints drive and show, hidden or not once it closes.
+    h.app.run("sketch.group.open", json!({"group": group})).unwrap();
+    shown(&mut h);
+    assert_eq!(shows(&h), Some(false));
+    h.app.run("sketch.group.close", json!({})).unwrap();
+    hidden(&mut h);
+}
+
 /// A drawing tool started over an open sketch window closes it: the window kept the keyboard,
 /// so typing a size did nothing and Tab walked the window's buttons instead of the boxes.
 #[test]
@@ -1651,4 +2150,87 @@ fn starting_a_drawing_tool_closes_the_open_sketch_window() {
     let span = |values: Vec<f64>| values.iter().copied().fold(f64::MIN, f64::max) - values.iter().copied().fold(f64::MAX, f64::min);
     let (x, y) = (span(ends.iter().map(|p| p.x).collect()), span(ends.iter().map(|p| p.y).collect()));
     assert!((x - 20.0).abs() < 1e-6 && (y - 30.0).abs() < 1e-6, "typed 20 by 30, drawn {x} by {y}");
+}
+
+/// #25647: with Direction or Direction 2 active in Sketch Rectangular Pattern, clicking a
+/// straight sketch line (even near a point or adjacent arc) or an origin axis (even inside a
+/// closed profile) fills Direction / Direction 2 instead of adding to Entities, and an explicit
+/// Direction activation never silently diverts rejected clicks into Entities.
+#[test]
+fn rectangular_pattern_direction_picks_never_fall_into_entities() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    // Closed rectangle straddling the Y axis, with a straight line on y = 0 and a straight right
+    // edge at x = 15, plus an arc ending on that right edge and a circle on the left to pattern.
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [-15, 0], "p1": [15, 30]})).unwrap();
+    let arc = h.app.run("sketch.arc.three_point", json!({"start": [15, 25], "end": [15, 5], "through": [11, 15]})).unwrap()["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let circle = h.app.run("sketch.circle.center", json!({"center": [-28, 15], "radius": 4})).unwrap()["curves"][0].as_str().unwrap().to_owned();
+    h.settle();
+    let sketch = h.app.session.active_sketch.unwrap();
+    let line_id = |h: &Harness, check: fn((f64, f64), (f64, f64)) -> bool| {
+        let st = h.app.session.model.state();
+        let sk = &st.sketch(sketch).unwrap().sketch;
+        sk.curves
+            .iter()
+            .find(|c| {
+                matches!(
+                    c.kind,
+                    solidcraft_engine::sketch::CurveKind::Line { a, b }
+                        if check((sk.points[a].pos.x, sk.points[a].pos.y), (sk.points[b].pos.x, sk.points[b].pos.y))
+                )
+            })
+            .unwrap()
+            .id
+            .clone()
+    };
+    let right_line = line_id(&h, |a, b| (a.0 - 15.0).abs() < 1e-6 && (b.0 - 15.0).abs() < 1e-6);
+    let bottom_line = line_id(&h, |a, b| a.1.abs() < 1e-6 && b.1.abs() < 1e-6);
+
+    h.step(&json!({"start": "sketch.pattern.rectangular"})).unwrap();
+    h.step(&json!({"click": {"sketch": [-32, 15]}})).unwrap();
+    let entity = Sel::SketchCurve { id: circle.clone(), sketch: None };
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![entity.clone()]);
+
+    // Explicitly click the Direction field.
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:Direction"}})).unwrap();
+    assert_eq!(h.app.dialog.as_ref().unwrap().active, 1);
+    assert!(h.app.dialog.as_ref().unwrap().awaiting_pick);
+
+    // While Direction explicitly awaits a pick, clicking a non-straight curve or profile must not
+    // silently add it to Entities.
+    h.step(&json!({"click": {"sketch": [11, 15]}})).unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].items, vec![entity.clone()], "arc {arc} must not be added to Entities while awaiting Direction");
+    assert!(d.inputs[1].items.is_empty());
+    assert_eq!(d.active, 1);
+
+    // Clicking the right line right at the arc's endpoint (where a SketchPoint, the arc, and
+    // the straight line are all under the cursor) fills Direction with the straight line.
+    h.step(&json!({"click": {"sketch": [15, 5]}})).unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].items, vec![entity.clone()], "Entities must remain unchanged");
+    assert_eq!(d.inputs[1].items, vec![Sel::SketchCurve { id: right_line, sketch: None }]);
+    assert_eq!(d.active, 2, "picking Direction advances to Direction 2");
+
+    // Direction 2 is now active (without awaiting_pick): clicking the Y origin axis inside the
+    // closed rectangle profile must pick the Y axis for Direction 2 instead of adding the profile
+    // to Entities.
+    h.step(&json!({"click": {"sketch": [0, 15]}})).unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].items, vec![entity.clone()], "profile under origin axis must not be added to Entities");
+    assert_eq!(d.inputs[2].items, vec![Sel::Axis { name: "Y".into() }]);
+
+    // Explicitly activate Direction 2 and click the bottom sketch line right at the origin point:
+    // Direction 2 updates to that line and Entities stays untouched.
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:Direction 2"}})).unwrap();
+    assert_eq!(h.app.dialog.as_ref().unwrap().active, 2);
+    h.step(&json!({"click": {"sketch": [0, 0]}})).unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].items, vec![entity], "origin point on line must not be added to Entities");
+    assert_eq!(d.inputs[2].items, vec![Sel::SketchCurve { id: bottom_line, sketch: None }]);
 }

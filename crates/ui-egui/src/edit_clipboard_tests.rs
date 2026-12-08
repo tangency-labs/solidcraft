@@ -53,7 +53,11 @@ fn start(h: &Harness, id: &str) -> Vec2 {
 }
 
 fn clipboard_frame(h: &mut Harness, ctx: &egui::Context, events: Vec<egui::Event>) {
-    ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| super::handle(&mut h.app, ui.ctx())).textures_delta.clear();
+    ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+        let _ = super::handle(&mut h.app, ui.ctx());
+    })
+    .textures_delta
+    .clear();
 }
 
 fn middle_button(pressed: bool) -> egui::Event {
@@ -1087,4 +1091,259 @@ fn a_second_placements_body_copies_but_is_not_cut() {
     let world = app.session.world_state().unwrap();
     let (there, copy) = (world.body(&seen).unwrap().mesh().bounds(), world.body("Cube (2)").expect("the copy").mesh().bounds());
     assert!(there.min.dist(copy.min) < 1e-6 && there.max.dist(copy.max) < 1e-6, "{there:?} vs {copy:?}");
+}
+
+/// #26078: a control request between painted frames runs `SolveApp::logic` inside
+/// `egui::Context::run_logic`, which leaves the last painted pass's `InputState` in place.
+/// One Ctrl+Shift+V (Paste New) of a part inside a linked subassembly must paste once even when
+/// followed by many logic-only passes, and a subsequent painted Ctrl+Shift+V must still paste.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn paste_new_from_linked_subassembly_does_not_replay_across_logic_passes() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-paste-new-logic-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let part_path = dir.join("part.sc");
+    let sub_path = dir.join("subassembly.sc");
+
+    // Build and save a linked subassembly containing a child part with a box body.
+    let mut part = plain_app();
+    part.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
+    part.run("file.save", json!({"path": part_path.to_string_lossy()})).unwrap();
+    let mut sub = plain_app();
+    sub.run("component.insert_design", json!({"path": part_path.to_string_lossy(), "name": "SubPart"})).unwrap();
+    sub.run("file.save", json!({"path": sub_path.to_string_lossy()})).unwrap();
+
+    for use_paste_event in [false, true] {
+        let mut h = Harness::new();
+        crate::install_logic_input_guard(&h.ctx);
+        let inserted =
+            h.app.run("component.insert_design", json!({"path": sub_path.to_string_lossy(), "name": "LinkedSub", "structure": true})).unwrap();
+        let sub_occ = inserted["occurrence"].as_u64().unwrap();
+        let sub_comp = inserted["component"].as_u64().unwrap();
+        let child_occ = h
+            .app
+            .session
+            .doc
+            .occurrences
+            .iter()
+            .find(|occ| occ.parent == sub_comp)
+            .expect("linked subassembly must contain its child part occurrence")
+            .id;
+
+        // Copy the part inside the linked subassembly via Ctrl+C in a painted pass.
+        select(&mut h.app, json!({"type": "occurrence", "path": [sub_occ, child_occ]}));
+        h.frames(1);
+        let copy_events = if use_paste_event {
+            vec![egui::Event::Copy]
+        } else {
+            vec![egui::Event::Key { key: egui::Key::C, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND }]
+        };
+        h.ctx
+            .run_ui(egui::RawInput { events: copy_events, ..Default::default() }, |ui| {
+                h.app.logic(ui.ctx());
+                h.app.ui(ui);
+            })
+            .drop_without_applying_deltas();
+        for _ in 0..5 {
+            let _ = h.ctx.run_logic(&egui::RawInput::default(), |ctx| h.app.logic(ctx));
+        }
+
+        // Switch to the top component and trigger Paste New (Ctrl+Shift+V) in one painted pass.
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        h.app.run("select.clear", json!({})).unwrap();
+        let components_before = h.app.session.doc.components.len();
+        let occurrences_before = h.app.session.doc.occurrences.len();
+        let undo_before = h.app.session.undo.len();
+
+        let paste_new_events = if use_paste_event {
+            vec![egui::Event::ModifiersChanged(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT), egui::Event::Paste("SubPart:1".into())]
+        } else {
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT),
+                egui::Event::Key {
+                    key: egui::Key::V,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                },
+            ]
+        };
+        h.ctx
+            .run_ui(egui::RawInput { events: paste_new_events.clone(), ..Default::default() }, |ui| {
+                h.app.logic(ui.ctx());
+                h.app.ui(ui);
+            })
+            .drop_without_applying_deltas();
+        assert_eq!(h.app.session.doc.components.len(), components_before + 1, "one painted Paste New makes one copy (paste_event={use_paste_event})");
+        assert_eq!(h.app.session.doc.occurrences.len(), occurrences_before + 1);
+        let undo_after_first = h.app.session.undo.len();
+        assert!(undo_after_first > undo_before);
+
+        // Many logic-only passes (as an AI agent's control requests trigger) must not paste again.
+        for _ in 0..25 {
+            let _ = h.ctx.run_logic(&egui::RawInput::default(), |ctx| h.app.logic(ctx));
+        }
+        assert_eq!(
+            h.app.session.doc.components.len(),
+            components_before + 1,
+            "logic-only passes must not replay Ctrl+Shift+V (paste_event={use_paste_event})"
+        );
+        assert_eq!(h.app.session.doc.occurrences.len(), occurrences_before + 1);
+        assert_eq!(h.app.session.undo.len(), undo_after_first);
+        assert!(h.ctx.input(|i| i.events.is_empty() && i.raw.events.is_empty() && i.raw.dropped_files.is_empty()));
+
+        // A second genuine painted frame with Ctrl+Shift+V still pastes a second copy.
+        h.ctx
+            .run_ui(egui::RawInput { events: paste_new_events, ..Default::default() }, |ui| {
+                h.app.logic(ui.ctx());
+                h.app.ui(ui);
+            })
+            .drop_without_applying_deltas();
+        assert_eq!(
+            h.app.session.doc.components.len(),
+            components_before + 2,
+            "a later painted Paste New still works (paste_event={use_paste_event})"
+        );
+        for _ in 0..10 {
+            let _ = h.ctx.run_logic(&egui::RawInput::default(), |ctx| h.app.logic(ctx));
+        }
+        assert_eq!(h.app.session.doc.components.len(), components_before + 2);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #26078: shortcuts (like Undo) and dropped files read on a painted pass must not replay during
+/// logic-only passes, while clipboard text queued for flush still goes out on a logic pass.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn logic_passes_do_not_replay_shortcuts_or_dropped_files_between_painted_frames() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-logic-input-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dropped_path = dir.join("dropped.sc");
+    let mut seed = plain_app();
+    seed.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Seed"})).unwrap();
+    seed.run("file.save", json!({"path": dropped_path.to_string_lossy()})).unwrap();
+
+    let mut h = Harness::new();
+    crate::install_logic_input_guard(&h.ctx);
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box1"})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Box2"})).unwrap();
+    assert_eq!(h.app.session.doc.features.len(), 2);
+
+    // One painted Ctrl+Z undoes Box2 once; subsequent logic passes must not undo Box1.
+    let undo_event = egui::Event::Key { key: egui::Key::Z, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND };
+    h.ctx
+        .run_ui(egui::RawInput { events: vec![egui::Event::ModifiersChanged(egui::Modifiers::COMMAND), undo_event], ..Default::default() }, |ui| {
+            h.app.logic(ui.ctx());
+            h.app.ui(ui);
+        })
+        .drop_without_applying_deltas();
+    assert_eq!(h.app.session.doc.features.len(), 1);
+    for _ in 0..10 {
+        let _ = h.ctx.run_logic(&egui::RawInput::default(), |ctx| h.app.logic(ctx));
+    }
+    assert_eq!(h.app.session.doc.features.len(), 1, "logic-only passes must not replay Ctrl+Z");
+
+    // Queued clipboard text still flushes during a logic-only pass.
+    super::leave_text(&mut h.app, "from-logic-pass".into());
+    let logic_out = h.ctx.run_logic(&egui::RawInput::default(), |ctx| h.app.logic(ctx));
+    assert!(
+        logic_out.platform_output.commands.contains(&egui::OutputCommand::CopyText("from-logic-pass".into())),
+        "a logic pass must still flush pending clipboard text"
+    );
+
+    // A dropped file is consumed once on its painted pass and not replayed on logic passes.
+    #[derive(Debug)]
+    struct Dropped(std::path::PathBuf);
+    impl egui::DroppedFile for Dropped {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            std::fs::read(&self.0).map_err(|e| e.to_string())
+        }
+    }
+    let dropped = std::sync::Arc::new(Dropped(dropped_path.clone()));
+    h.ctx
+        .run_ui(egui::RawInput { dropped_files: vec![dropped], ..Default::default() }, |ui| {
+            h.app.logic(ui.ctx());
+        })
+        .drop_without_applying_deltas();
+    assert!(h.ctx.input(|i| i.raw.dropped_files.is_empty()), "dropped_files must be cleared once logic reads them");
+    let docs_after_drop = h.app.docs.count();
+    for _ in 0..10 {
+        let _ = h.ctx.run_logic(&egui::RawInput::default(), |ctx| h.app.logic(ctx));
+    }
+    assert_eq!(h.app.docs.count(), docs_after_drop, "logic-only passes must not reopen dropped files");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn clipboard_shortcut_between_two_escapes_does_not_finish_sketch() {
+    let (mut h, _) = rectangle();
+    crate::install_logic_input_guard(&h.ctx);
+    assert!(super::copy(&mut h.app));
+    h.app.run("select.clear", json!({})).unwrap();
+    assert!(h.app.session.active_sketch.is_some());
+
+    let press = |h: &mut Harness, time: f64, events: Vec<egui::Event>| {
+        h.ctx
+            .run_ui(egui::RawInput { time: Some(time), events, ..Default::default() }, |ui| {
+                h.app.logic(ui.ctx());
+                h.app.ui(ui);
+            })
+            .drop_without_applying_deltas();
+    };
+    let esc = vec![
+        egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+        egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+        egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE },
+    ];
+    let paste = vec![
+        egui::Event::ModifiersChanged(egui::Modifiers::COMMAND),
+        egui::Event::Key { key: egui::Key::V, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND },
+        egui::Event::Key { key: egui::Key::V, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::COMMAND },
+    ];
+
+    // Escape, then Ctrl+V, then Escape across separate frames within 0.4s must not finish sketch.
+    press(&mut h, 10.0, esc.clone());
+    assert!(h.app.last_escape.is_some());
+    press(&mut h, 10.1, paste.clone());
+    assert!(h.app.last_escape.is_none(), "handled Ctrl+V must reset last_escape");
+    h.app.run("select.clear", json!({})).unwrap();
+    press(&mut h, 10.2, esc.clone());
+    assert!(h.app.session.active_sketch.is_some(), "Ctrl+V between two Escapes must not finish the sketch");
+
+    // Batched in one pass: Escape followed by Ctrl+V must reset last_escape AFTER Escape so a
+    // following Escape within 0.4s does not finish the sketch.
+    let mut esc_then_paste = esc.clone();
+    esc_then_paste.extend(paste.clone());
+    press(&mut h, 12.0, esc_then_paste);
+    assert!(h.app.last_escape.is_none(), "Ctrl+V after Escape in the same pass must reset last_escape");
+    h.app.run("select.clear", json!({})).unwrap();
+    press(&mut h, 12.1, esc.clone());
+    assert!(h.app.session.active_sketch.is_some(), "Escape after batched [Escape, Ctrl+V] must not finish the sketch");
+
+    // Batched in one pass: Escape, Ctrl+V, Escape all in one pass must not finish the sketch.
+    let mut esc_paste_esc = esc.clone();
+    esc_paste_esc.extend(paste.clone());
+    esc_paste_esc.extend(esc.clone());
+    press(&mut h, 14.0, esc_paste_esc);
+    assert!(h.app.session.active_sketch.is_some(), "[Escape, Ctrl+V, Escape] in one pass must not finish the sketch");
+
+    // Batched in one pass: Ctrl+V BEFORE Escape keeps Escape's timestamp so a following Escape
+    // within 0.4s still finishes the sketch.
+    let mut paste_then_esc = paste;
+    paste_then_esc.extend(esc.clone());
+    h.app.run("select.clear", json!({})).unwrap();
+    press(&mut h, 16.0, paste_then_esc);
+    assert!(h.app.last_escape.is_some(), "Escape after Ctrl+V in the same pass must keep last_escape");
+    h.app.run("select.clear", json!({})).unwrap();
+    press(&mut h, 16.1, esc);
+    assert!(h.app.session.active_sketch.is_none(), "two consecutive Escapes after Ctrl+V must finish the sketch");
 }

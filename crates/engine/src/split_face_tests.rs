@@ -91,6 +91,26 @@ fn a_tool_that_misses_is_refused() {
     assert_eq!(s.doc.features.len(), n);
 }
 
+/// #15583: with several faces picked, the faces the tool crosses are split and those it misses
+/// (here the box's ends, parallel to the plane) are left whole, with a warning naming them; a
+/// tool that misses every picked face is still refused.
+#[test]
+fn faces_the_tool_misses_are_left_whole_beside_those_it_splits() {
+    let mut s = boxed();
+    let plane = json!({"origin": [20, 0, 0], "normal": [1, 0, 0]});
+    let r = run(&mut s, "solid.split_face", json!({"faces": [[10, 15, 20], [40, 15, 10], [0, 15, 10]], "body": "B", "plane": plane}));
+    let warning = r["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains("does not cross 2 of the 3 picked faces"), "{r}");
+    assert!(warning.contains("(40.000, 15.000, 10.000)") && warning.contains("(0.000, 15.000, 10.000)"), "{warning}");
+    let (f, v) = faces_volume(&mut s, "B");
+    assert_eq!(f, 7, "only the top is split");
+    assert!((v - 24000.0).abs() < 1e-6 * 24000.0, "{v}");
+    let n = s.doc.features.len();
+    let ends = json!({"faces": [[40, 15, 10], [0, 15, 10]], "body": "B", "plane": {"origin": [20, 0, 0], "normal": [1, 0, 0]}});
+    assert!(s.execute("solid.split_face", &ends).is_err_and(|e| e.to_string().contains("does not cross")));
+    assert_eq!(s.doc.features.len(), n);
+}
+
 #[test]
 fn export_keeps_split_faces_through_later_features() {
     let mut s = boxed();
@@ -490,4 +510,57 @@ fn split_face_by_a_3d_line_follows_its_body_offset() {
     assert_eq!(s.model.last_recomputed, 0, "an unchanged placement of B reuses the split");
     let a = body_faces(&mut s, "B");
     assert!(close(a[0], 240.0) && close(a[5], 960.0), "{a:?}");
+}
+
+/// A canopy-like boundary surface from a 5 × 4 network of 3D sketch splines, its top split by a
+/// closed 3D spline of 23 points swept along +Y. Each boundary curve of a strip of the tool's sheet
+/// meets the face through a copy of the face's cache tree, and each copy used to compute again the
+/// polar boxes (a pass over the whole control net each) its first copy had: 636 of them. The count
+/// is the check, not the time, so the test holds under any load. A box depends only on the surface, its patch and the box asked for, so the copies
+/// share the ones computed: 173 distinct boxes. The pieces are the same: 234 388.72 and
+/// 1 807 848.90 mm² (measured before the change; the split's geometry is not touched by it).
+#[test]
+fn a_canopy_split_by_a_closed_3d_spline_computes_each_polar_box_once() {
+    let surface = |s: f64, t: f64| [550.0 * s * (1.0 - 0.05 * t), 1780.0 * t, 1200.0 - 70.0 * s * s - 20.0 * t - 390.0 * t.powi(5)];
+    let (nu, nv) = (5, 4);
+    let ts: Vec<f64> = (0..nu).map(|i| 1.0 - (1.0 - f64::from(i) / f64::from(nu - 1)).powf(1.6)).collect();
+    let ss: Vec<f64> = (0..nv).map(|j| -1.0 + 2.0 * f64::from(j) / f64::from(nv - 1)).collect();
+    let mut s = Session::default();
+    run(&mut s, "sketch.create3d", json!({"name": "Net"}));
+    for &t in &ts {
+        run(&mut s, "sketch.spline3d", json!({"points": ss.iter().map(|&u| surface(u, t)).collect::<Vec<_>>()}));
+    }
+    for &u in &ss {
+        run(&mut s, "sketch.spline3d", json!({"points": ts.iter().map(|&t| surface(u, t)).collect::<Vec<_>>()}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let curve = |k: i32| json!({"sketch": "Net", "curves": [format!("w{}", k + 1)]});
+    let u: Vec<Value> = (0..nu).map(curve).collect();
+    let v: Vec<Value> = (0..nv).map(|j| curve(nu + j)).collect();
+    run(&mut s, "surface.boundary", json!({"u": u, "v": v, "body_name": "Canopy"}));
+    run(&mut s, "sketch.create3d", json!({"name": "Window"}));
+    let n = 23;
+    let mut pts: Vec<[f64; 3]> = (0..n)
+        .map(|k| {
+            let a = 2.0 * std::f64::consts::PI * f64::from(k) / f64::from(n);
+            let (c, sn) = (a.cos(), a.sin());
+            [380.0 * c.abs().sqrt().copysign(c), 1900.0, 950.0 + 90.0 * sn.abs().sqrt().copysign(sn)]
+        })
+        .collect();
+    pts.push(pts[0]);
+    run(&mut s, "sketch.spline3d", json!({"points": pts}));
+    run(&mut s, "sketch.finish", json!({}));
+    let built = solidcraft_kernel::polar_boxes_built();
+    run(
+        &mut s,
+        "solid.split_face",
+        json!({"faces": [[0.0, 890.0, 1200.0 - 10.0 - 390.0 / 32.0]], "body": "Canopy", "sketch": "Window", "loops": true, "direction": [0, 1, 0]}),
+    );
+    let boxes = solidcraft_kernel::polar_boxes_built() - built;
+    let f = run(&mut s, "model.faces", json!({"body": "Canopy"}));
+    let mut a: Vec<f64> = f["faces"].as_array().cloned().unwrap_or_default().iter().map(|x| x["area"].as_f64().unwrap_or(f64::NAN)).collect();
+    a.sort_by(f64::total_cmp);
+    assert_eq!(a.len(), 2, "{a:?}");
+    assert!((a[0] - 234_388.724).abs() < 1e-2 && (a[1] - 1_807_848.896).abs() < 1e-2, "{a:?}");
+    assert!(boxes <= 173, "the split computed {boxes} polar boxes, 173 are distinct");
 }

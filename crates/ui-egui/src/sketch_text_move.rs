@@ -1,4 +1,5 @@
 //! Move/Copy changes the text source, never independent generated outlines.
+use crate::dialogs::tool_body::ToolBody;
 use crate::{SolveApp, dialogs::Kind, selection::SelInput};
 use serde_json::{Value, json};
 use solidcraft_engine::{Sel, doc::expr::Kind as ValueKind, sketch::LinkKind};
@@ -28,12 +29,21 @@ pub(crate) fn valid(app: &SolveApp, k: &TextMove) -> bool {
         && app.session.doc.sketch(k.sketch).ok().and_then(|sk| sk.link(&k.link)).is_some_and(|l| l.kind == LinkKind::Text)
 }
 
-pub(crate) fn rows(ui: &mut egui::Ui, k: &mut TextMove) -> bool {
+pub(crate) fn rows(host: &mut impl ToolBody, k: &mut TextMove) -> bool {
     let [x, y, angle] = &mut k.values;
-    let mut enter = crate::ui_kit::value_pair(ui, "Position", [x, y], ["X", "Y"], Some(["Distance X", "Distance Y"]));
-    enter |= crate::ui_kit::row(ui, "Angle", |ui| crate::ui_kit::field(ui, angle));
-    crate::ui_kit::options(ui, "text_move_options", &mut [("Create Copy", &mut k.copy)]);
-    enter
+    use crate::dialogs::tool_body::render;
+    use crate::tool_form::{Control, Field};
+    render(
+        host,
+        [
+            Field::control(
+                "position",
+                Control::Pair { label: "Position", values: [x, y], axes: ["X", "Y"], names: Some(["Distance X", "Distance Y"]) },
+            ),
+            Field::expr("angle", "Angle", angle, ""),
+            Field::section("text_move_options", "Options", true, vec![Field::toggle("copy", "Create Copy", &mut k.copy)]),
+        ],
+    )
 }
 
 pub(crate) fn commands(app: &SolveApp, k: &TextMove) -> Result<Vec<(String, Value)>, String> {

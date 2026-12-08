@@ -33,6 +33,7 @@ pub use measure::PointClass;
 pub use ops::Blend;
 pub use ops::BooleanOp;
 pub use ops::ChamferSecond;
+pub use ops::EdgeTurn;
 pub use ops::Hole;
 pub use ops::HoleEdge;
 pub use ops::MAX_POINTS;
@@ -82,8 +83,9 @@ pub enum Error {
     SetbackTooShort { least: f64, at: Option<[f64; 3]>, builds: bool },
     /// A shell, offset or thicken whose wall is thicker than a face curves: the face's offset
     /// folds (solidcore's `OffsetFailure::Folds`). The largest wall that works,
-    /// when solidcore names one.
-    WallFolds { largest: Option<f64> },
+    /// when solidcore names one, and a point of the face where the fold is proved, when it
+    /// gives one.
+    WallFolds { largest: Option<f64>, at: Option<[f64; 3]> },
     /// SMLib cannot build this operation exactly.
     Unsupported,
     /// A draft refused by the kernel whose drafted face would cut through a face it does not
@@ -212,7 +214,7 @@ impl std::fmt::Display for Error {
                     write!(f, ": solidcore's corner needs a setback of at least {least}")
                 }
             }
-            Error::WallFolds { largest } => {
+            Error::WallFolds { largest, .. } => {
                 write!(f, "the wall is thicker than a face curves, so the face's offset folds")?;
                 match largest {
                     Some(w) => write!(f, "; the largest wall that works is {w}"),
@@ -273,6 +275,8 @@ impl std::fmt::Display for Error {
             Error::Solidcore(e) => write!(f, "solidcore: {e}"),
             Error::Refused(e) => write!(f, "{e}"),
             Error::Rejected { operation, reason } => write!(f, "SMLib rejected the input: {reason} ({operation})"),
+            // (#26460) a refusal with no kernel detail is said alone, with no separator after it
+            Error::RefusedWithDiagnostic { refusal, diagnostic } if diagnostic.is_empty() => write!(f, "{refusal}"),
             Error::RefusedWithDiagnostic { refusal, diagnostic } => write!(f, "{refusal}: {diagnostic}"),
             Error::Internal(e) => write!(f, "solidcore failed internally in {e}"),
             Error::Unported(what) => write!(f, "not supported yet: {what}"),

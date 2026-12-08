@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="940" height="470" viewBox="0 0 940 470">
+  <title>knot-corner</title>
+  <g id="Layer_1" data-name="Layer 1">
+    <rect x="0" y="0" width="940" height="470" fill="#ffffff"/>
+    <text transform="matrix(1 0 0 1 30 40)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="20" font-weight="bold" fill="#000000"><tspan x="0" y="0">A trace that stalls at a C0 knot line of a degree-1 profile</tspan></text>
+    <text transform="matrix(1 0 0 1 30 62)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">The extrusion&apos;s (u, v) domain near the line (not to scale). Every step past the line is solved with the derivatives of the side it comes from.</tspan></text>
+    <text transform="matrix(1 0 0 1 30 96)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">Before: two curves, each ending a rounding error before the line</tspan></text>
+    <rect x="30" y="110" width="420" height="320" fill="#f0f0f0"/>
+    <line x1="240" y1="110" x2="240" y2="430" fill="none" stroke="#999999" stroke-width="1.5" stroke-linejoin="round" stroke-dasharray="6 4"/>
+    <text transform="matrix(1 0 0 1 248 128)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">knot line u = u_k</tspan></text>
+    <polyline points="60,380 130,330 180,294 210,273 226,261 233,256 236,254" fill="none" stroke="#1f6fb2" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="63,380 62.77,381.15 62.12,382.12 61.15,382.77 60,383 58.85,382.77 57.88,382.12 57.23,381.15 57,380 57.23,378.85 57.88,377.88 58.85,377.23 60,377 61.15,377.23 62.12,377.88 62.77,378.85" fill="#000000"/>
+    <polygon points="133,330 132.77,331.15 132.12,332.12 131.15,332.77 130,333 128.85,332.77 127.88,332.12 127.23,331.15 127,330 127.23,328.85 127.88,327.88 128.85,327.23 130,327 131.15,327.23 132.12,327.88 132.77,328.85" fill="#000000"/>
+    <polygon points="183,294 182.77,295.15 182.12,296.12 181.15,296.77 180,297 178.85,296.77 177.88,296.12 177.23,295.15 177,294 177.23,292.85 177.88,291.88 178.85,291.23 180,291 181.15,291.23 182.12,291.88 182.77,292.85" fill="#000000"/>
+    <polygon points="213,273 212.77,274.15 212.12,275.12 211.15,275.77 210,276 208.85,275.77 207.88,275.12 207.23,274.15 207,273 207.23,271.85 207.88,270.88 208.85,270.23 210,270 211.15,270.23 212.12,270.88 212.77,271.85" fill="#000000"/>
+    <polygon points="229,261 228.77,262.15 228.12,263.12 227.15,263.77 226,264 224.85,263.77 223.88,263.12 223.23,262.15 223,261 223.23,259.85 223.88,258.88 224.85,258.23 226,258 227.15,258.23 228.12,258.88 228.77,259.85" fill="#000000"/>
+    <polygon points="236,256 235.77,257.15 235.12,258.12 234.15,258.77 233,259 231.85,258.77 230.88,258.12 230.23,257.15 230,256 230.23,254.85 230.88,253.88 231.85,253.23 233,253 234.15,253.23 235.12,253.88 235.77,254.85" fill="#000000"/>
+    <polygon points="239,254 238.77,255.15 238.12,256.12 237.15,256.77 236,257 234.85,256.77 233.88,256.12 233.23,255.15 233,254 233.23,252.85 233.88,251.88 234.85,251.23 236,251 237.15,251.23 238.12,251.88 238.77,252.85" fill="#000000"/>
+    <polyline points="244,251 290,240 350,222 430,200" fill="none" stroke="#1f6fb2" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="247,251 246.77,252.15 246.12,253.12 245.15,253.77 244,254 242.85,253.77 241.88,253.12 241.23,252.15 241,251 241.23,249.85 241.88,248.88 242.85,248.23 244,248 245.15,248.23 246.12,248.88 246.77,249.85" fill="#000000"/>
+    <polygon points="293,240 292.77,241.15 292.12,242.12 291.15,242.77 290,243 288.85,242.77 287.88,242.12 287.23,241.15 287,240 287.23,238.85 287.88,237.88 288.85,237.23 290,237 291.15,237.23 292.12,237.88 292.77,238.85" fill="#000000"/>
+    <polygon points="353,222 352.77,223.15 352.12,224.12 351.15,224.77 350,225 348.85,224.77 347.88,224.12 347.23,223.15 347,222 347.23,220.85 347.88,219.88 348.85,219.23 350,219 351.15,219.23 352.12,219.88 352.77,220.85" fill="#000000"/>
+    <polygon points="433,200 432.77,201.15 432.12,202.12 431.15,202.77 430,203 428.85,202.77 427.88,202.12 427.23,201.15 427,200 427.23,198.85 427.88,197.88 428.85,197.23 430,197 431.15,197.23 432.12,197.88 432.77,198.85" fill="#000000"/>
+    <polygon points="356,222 355.54,224.3 354.24,226.24 352.3,227.54 350,228 347.7,227.54 345.76,226.24 344.46,224.3 344,222 344.46,219.7 345.76,217.76 347.7,216.46 350,216 352.3,216.46 354.24,217.76 355.54,219.7" fill="#555555"/>
+    <line x1="350" y1="222" x2="350" y2="252" fill="none" stroke="#555555" stroke-linecap="round" stroke-linejoin="round"/>
+    <text transform="matrix(1 0 0 1 300 266)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">start point of curve 2</tspan></text>
+    <text transform="matrix(1 0 0 1 60 405)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">curve 1</tspan></text>
+    <text transform="matrix(1 0 0 1 375 196)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">curve 2</tspan></text>
+    <line x1="236" y1="254" x2="180" y2="230" fill="none" stroke="#555555" stroke-linecap="round" stroke-linejoin="round"/>
+    <text transform="matrix(1 0 0 1 50 225)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">stalls ~1e-10 before the line</tspan></text>
+    <text transform="matrix(1 0 0 1 490 96)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">After: one curve with a corner on the line</tspan></text>
+    <rect x="490" y="110" width="420" height="320" fill="#f0f0f0"/>
+    <line x1="700" y1="110" x2="700" y2="430" fill="none" stroke="#999999" stroke-width="1.5" stroke-linejoin="round" stroke-dasharray="6 4"/>
+    <text transform="matrix(1 0 0 1 708 128)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">knot line u = u_k</tspan></text>
+    <polyline points="520,380 590,330 640,294 670,273 686,261 693,256 700,252 750,240 810,222 890,200" fill="none" stroke="#1f6fb2" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <polygon points="523,380 522.77,381.15 522.12,382.12 521.15,382.77 520,383 518.85,382.77 517.88,382.12 517.23,381.15 517,380 517.23,378.85 517.88,377.88 518.85,377.23 520,377 521.15,377.23 522.12,377.88 522.77,378.85" fill="#000000"/>
+    <polygon points="593,330 592.77,331.15 592.12,332.12 591.15,332.77 590,333 588.85,332.77 587.88,332.12 587.23,331.15 587,330 587.23,328.85 587.88,327.88 588.85,327.23 590,327 591.15,327.23 592.12,327.88 592.77,328.85" fill="#000000"/>
+    <polygon points="643,294 642.77,295.15 642.12,296.12 641.15,296.77 640,297 638.85,296.77 637.88,296.12 637.23,295.15 637,294 637.23,292.85 637.88,291.88 638.85,291.23 640,291 641.15,291.23 642.12,291.88 642.77,292.85" fill="#000000"/>
+    <polygon points="673,273 672.77,274.15 672.12,275.12 671.15,275.77 670,276 668.85,275.77 667.88,275.12 667.23,274.15 667,273 667.23,271.85 667.88,270.88 668.85,270.23 670,270 671.15,270.23 672.12,270.88 672.77,271.85" fill="#000000"/>
+    <polygon points="689,261 688.77,262.15 688.12,263.12 687.15,263.77 686,264 684.85,263.77 683.88,263.12 683.23,262.15 683,261 683.23,259.85 683.88,258.88 684.85,258.23 686,258 687.15,258.23 688.12,258.88 688.77,259.85" fill="#000000"/>
+    <polygon points="696,256 695.77,257.15 695.12,258.12 694.15,258.77 693,259 691.85,258.77 690.88,258.12 690.23,257.15 690,256 690.23,254.85 690.88,253.88 691.85,253.23 693,253 694.15,253.23 695.12,253.88 695.77,254.85" fill="#000000"/>
+    <polygon points="703,252 702.77,253.15 702.12,254.12 701.15,254.77 700,255 698.85,254.77 697.88,254.12 697.23,253.15 697,252 697.23,250.85 697.88,249.88 698.85,249.23 700,249 701.15,249.23 702.12,249.88 702.77,250.85" fill="#000000"/>
+    <polygon points="753,240 752.77,241.15 752.12,242.12 751.15,242.77 750,243 748.85,242.77 747.88,242.12 747.23,241.15 747,240 747.23,238.85 747.88,237.88 748.85,237.23 750,237 751.15,237.23 752.12,237.88 752.77,238.85" fill="#000000"/>
+    <polygon points="813,222 812.77,223.15 812.12,224.12 811.15,224.77 810,225 808.85,224.77 807.88,224.12 807.23,223.15 807,222 807.23,220.85 807.88,219.88 808.85,219.23 810,219 811.15,219.23 812.12,219.88 812.77,220.85" fill="#000000"/>
+    <polygon points="893,200 892.77,201.15 892.12,202.12 891.15,202.77 890,203 888.85,202.77 887.88,202.12 887.23,201.15 887,200 887.23,198.85 887.88,197.88 888.85,197.23 890,197 891.15,197.23 892.12,197.88 892.77,198.85" fill="#000000"/>
+    <polygon points="706,252 705.54,254.3 704.24,256.24 702.3,257.54 700,258 697.7,257.54 695.76,256.24 694.46,254.3 694,252 694.46,249.7 695.76,247.76 697.7,246.46 700,246 702.3,246.46 704.24,247.76 705.54,249.7" fill="#555555"/>
+    <line x1="700" y1="252" x2="718" y2="292" fill="none" stroke="#555555" stroke-linecap="round" stroke-linejoin="round"/>
+    <text transform="matrix(1 0 0 1 718 306)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">on the line, evaluated from the left,</tspan></text>
+    <text transform="matrix(1 0 0 1 718 322)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">then from the right side</tspan></text>
+    <text transform="matrix(1 0 0 1 718 338)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">at the same curve parameter</tspan></text>
+    <text transform="matrix(1 0 0 1 520 405)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">one curve</tspan></text>
+  </g>
+</svg>

@@ -6,7 +6,7 @@ mod core { pub(super) type V3=[f32;3]; }
 #[path = "../src/wavefront/closed_mesh.rs"]
 mod closed_mesh;
 use solidcraft_kernel_api::Vec3;
-use optical_components::{Triangle, component_membership};
+use optical_components::{MembershipBudget, Triangle, component_membership};
 use solidcraft_render::job::CancelToken;
 use std::{error::Error, fs, path::Path};
 
@@ -64,7 +64,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     if width != other_width {
         return Err("precision must match between meshes".into());
     }
-    let result = component_membership(&shell, &subject, &CancelToken::default())?;
+    let result = component_membership(&shell, &subject, &mut MembershipBudget::default(), &CancelToken::default())?;
     println!(
         "{}\t{}\t{}\t{}\t{}",
         if width { "f32" } else { "f64" },

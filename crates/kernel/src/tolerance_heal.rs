@@ -1,6 +1,7 @@
 //! Healing a part's tolerance-scale defects, the ones SMLib's full check fails on an imported
 //! part (edges shorter than their tolerance, the sliver faces between two edges that lie
-//! within tolerance of each other, curve pieces of no length): solidcore-ops' heal, which
+//! within tolerance of each other, curve pieces of no length, or over-wide edge and vertex
+//! tolerances): solidcore-ops' heal, which
 //! decides every edit on a certified bound, grows no tolerance, and keeps its result only
 //! when the check of it fails fewer tests and no new kind ([`solidcore_ops::heal`]). Run when
 //! a STEP part is read and by Repair.
@@ -110,6 +111,10 @@ pub(crate) fn within_held<R>(held: Option<bool>, f: impl FnOnce() -> R) -> R {
 /// What [`heal_tolerance_defects`] did.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ToleranceHeal {
+    /// Edges whose tolerance tightened around their original curves.
+    pub tightened_edges: usize,
+    /// Vertices whose tolerance tightened around their original points.
+    pub tightened_vertices: usize,
     /// Edges squeezed into one of their vertices.
     pub squeezed_edges: usize,
     /// Edges re-ended at a vertex a squeeze kept.
@@ -135,6 +140,9 @@ impl ToleranceHeal {
     /// The heal in a line, for an import note or a repair report.
     pub fn summary(&self) -> String {
         let mut done = Vec::new();
+        if self.tightened_edges > 0 {
+            done.push(format!("tolerances tightened on {} edges and {} vertices", self.tightened_edges, self.tightened_vertices));
+        }
         if self.squeezed_edges > 0 {
             done.push(format!("{} edges shorter than their tolerance collapsed into their vertices", self.squeezed_edges));
         }
@@ -260,6 +268,8 @@ pub(crate) fn heal_given_check(body: &Body, own: Option<&CheckFailure>) -> Resul
         }
     }
     let heal = ToleranceHeal {
+        tightened_edges: report.tightened_edges,
+        tightened_vertices: report.tightened_vertices,
         squeezed_edges: report.squeezed_edges,
         re_ended_edges: report.re_ended_edges,
         collapsed_faces: report.collapsed_faces,

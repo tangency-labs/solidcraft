@@ -513,7 +513,7 @@ impl TiledWork {
         )?;
         self.run
             .as_mut()
-            .expect("tile Run still owned")
+            .ok_or_else(|| JobError::new(ErrorCode::Internal, "missing Penumbra tile run during reset"))?
             .reset_tile(&camera, self.tile.width * self.tile.height)
             .map_err(device_error)
     }
@@ -572,7 +572,10 @@ impl ImageWork for TiledWork {
             }
             return Ok(self.trace_progress(0));
         }
-        let run = self.run.as_mut().expect("tile Run still owned");
+        let run = self
+            .run
+            .as_mut()
+            .ok_or_else(|| JobError::new(ErrorCode::Internal, "missing Penumbra tile run during tracing"))?;
         if run.sample < self.options.samples {
             run.pass().map_err(device_error)?;
             let s = run.sample;

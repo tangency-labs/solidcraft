@@ -2182,7 +2182,9 @@ pub(crate) struct Polygons {
 /// loop from pole to pole and back along one seam opened, and holes moved by whole periods
 /// beside the outer loop; and at a pole (within `reach`, [`Boundary::reach`]) the free parameter
 /// split into the previous node's value and the next one's, so the polygon runs along the
-/// collapsed side. Why not, where the boundary winds round the surface and cannot be cut.
+/// collapsed side. A node only within the reach of a pole, next to a node exactly at it, keeps
+/// its own value on that side: the exact pole's value is free and is no place of the boundary.
+/// Why not, where the boundary winds round the surface and cannot be cut.
 pub(crate) fn polygons(
     s: &poles::Face,
     loops: &[seam::Loop],
@@ -2257,7 +2259,12 @@ pub(crate) fn polygons(
                 continue;
             }
             // At a pole the parameter along the degenerate direction is free: one copy with
-            // the previous node's value, one with the next node's.
+            // the previous node's value, one with the next node's. A node that is a pole only
+            // within the reach (where the face narrows toward a collapsed side) lies on its own
+            // edge and has a parameter of its own: it takes a neighbour's value, but not that of
+            // a neighbour exactly at the pole, whose value there is free and says nothing of
+            // where the boundary runs. Beside the pole it keeps its own, so the polygon runs
+            // along its edge to the pole and does not cross the face to the pole's free value.
             let (prev, next) = (
                 luv.get((k + n - 1) % n).copied(),
                 luv.get((k + 1) % n).copied(),
@@ -2267,10 +2274,12 @@ pub(crate) fn polygons(
                 (Some(d), Some(a), Some(b)) => {
                     let mut qa = *q;
                     let mut qb = *q;
-                    if let Some(x) = qa.get_mut(d) {
+                    let exact = s.pole(*q, d, 0.0);
+                    let free = |n: &[f64; 2]| !exact && s.pole(*n, d, 0.0);
+                    if let Some(x) = qa.get_mut(d).filter(|_| !free(&a)) {
                         *x = comp(&a, d);
                     }
-                    if let Some(x) = qb.get_mut(d) {
+                    if let Some(x) = qb.get_mut(d).filter(|_| !free(&b)) {
                         *x = comp(&b, d);
                     }
                     uvs.push(qa);
@@ -3364,7 +3373,12 @@ fn plan_face(
                 // nodes alone, refined where the surface leaves them: patches and grid lines
                 // across it would only crowd it (the butterfly's cuts run lengthwise through a
                 // long strip, seeded the whole way). A strip curved across (a fillet narrower
-                // than a side) keeps the layouts that follow its curvature.
+                // than a side) keeps the layouts that follow its curvature, but not the
+                // patches: with no room for a point of its own a face is narrower than a side
+                // everywhere, and the butterfly's square and wings cut lengthwise through it,
+                // seeded at the spacing across (a thread's crest 0.7 mm wide and 600 mm long,
+                // over two turns: two wings of 106 000 nodes each, their Coons grids folded); it
+                // takes the trimmed grid, else Delaunay.
                 let face = Region {
                     s,
                     uvs: &uvs,
@@ -3376,9 +3390,8 @@ fn plan_face(
                     us: &us,
                     vs: &vs,
                 };
-                let strip = !planar
-                    && (us.len() <= 2 || vs.len() <= 2)
-                    && !cdt::has_room(bbox, step, &polys, speed);
+                let room = cdt::has_room(bbox, step, &polys, speed);
+                let strip = !planar && (us.len() <= 2 || vs.len() <= 2) && !room;
                 let trimmed = if seamed || strip {
                     None
                 } else if planar {
@@ -3388,7 +3401,7 @@ fn plan_face(
                         None
                     }
                 } else {
-                    plan_pieces(&face).or_else(|| {
+                    room.then(|| plan_pieces(&face)).flatten().or_else(|| {
                         let traces = motorcycle::traces(&uvs, &ranges, speed, 0.25 * h);
                         cutgrid::cut_grid(&uvs, &ranges, &us, &vs, &traces, speed)
                     })

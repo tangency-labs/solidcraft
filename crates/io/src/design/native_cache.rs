@@ -784,6 +784,17 @@ thread_local! {
     pub(super) static ENCODED_UNIQUE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Who computes the converted STEP imports this build keeps ([`super::ImportCache`]'s
+/// [`solidcraft_kernel::ImportStore`]): the model cache's key, but the document. `None` when this
+/// build trusts no cache (its source could not be hashed) or its kernel keeps none.
+pub(super) fn import_store_identity() -> Option<String> {
+    let kernel = solidcraft_kernel::persistent_cache_backend()?;
+    if !source_trusted(env!("SOLIDCRAFT_EVALUATION_SOURCE"), cfg!(any(test, feature = "trust-unknown-source"))) {
+        return None;
+    }
+    Some(json!([FORMAT, PRODUCER, kernel, evaluation()]).to_string())
+}
+
 /// A build whose evaluation source could not be hashed (`"unknown"`) never trusts a cache,
 /// unless `in_tests` (the `trust-unknown-source` feature is only enabled by dev-dependencies).
 pub(super) fn source_trusted(source: &str, in_tests: bool) -> bool {
