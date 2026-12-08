@@ -14,7 +14,9 @@ use solidcraft_kernel_api::topology::{BodyTopology, Numbering, Topology, canonic
 use solidcraft_kernel_api::{FaceHit, HeldBody, HeldCurve, MembersClosest, PlanarFaceOn, PlaneDirection, SquareFaceLevel};
 
 pub use solidcraft_kernel_api::BoolOp;
-pub use solidcraft_kernel_api::body_values::{BodyDistance, EdgeInfo, FaceInfo, FaceLabel, MaterialSides, Members, PointClass};
+pub use solidcraft_kernel_api::body_values::{
+    BodyDistance, EdgeCurveKind, EdgeInfo, FaceInfo, FaceLabel, MaterialSides, Members, PointClass, UsePcurve,
+};
 pub use solidcraft_kernel_api::face_surface::FaceSurface;
 use solidcraft_kernel_api::history::History;
 pub use solidcraft_kernel_api::look::{COLOUR_NAME_MAX, FacePaint, Paint, colour_name};
@@ -48,7 +50,8 @@ pub struct Body {
 }
 
 /// The topology of a body whose kernel gives none: no faces, edges or vertices.
-static NO_TOPOLOGY: Topology = Topology { faces: Vec::new(), edges: Vec::new(), vertices: 0, material_regions: 0, shells: 0, face_shells: 0 };
+static NO_TOPOLOGY: Topology =
+    Topology { faces: Vec::new(), edges: Vec::new(), vertices: 0, material_regions: 0, shells: 0, face_shells: 0, shell_members: Vec::new() };
 
 /// An edge's curve, as the kernel holding its body gives it.
 #[derive(Debug)]
@@ -71,6 +74,12 @@ impl EdgeCurve {
     #[must_use]
     pub fn tangent(&self, t: f64) -> Option<Vec3> {
         self.0.tangent(t).map(Vec3::from)
+    }
+
+    /// What kind of curve it is, as its kernel gives it ([`EdgeCurveKind`]).
+    #[must_use]
+    pub fn kind(&self) -> EdgeCurveKind {
+        EdgeCurveKind::from_held(self.0.kind())
     }
 }
 
@@ -538,6 +547,22 @@ impl Body {
             }
             None => unanswered("Body::edge_exact", None),
         }
+    }
+
+    /// What kind of curve edge `edge` (canonical index) runs on, as its kernel gives it;
+    /// [`EdgeCurveKind::Other`] past the edges, or (counted) where its kernel gives no curve.
+    #[must_use]
+    pub fn edge_curve_kind(&self, edge: usize) -> EdgeCurveKind {
+        self.edge_curve(edge).map_or_else(|| unanswered("Body::edge_curve_kind", EdgeCurveKind::Other), |c| c.kind())
+    }
+
+    /// Face `face`'s loops with each use's pcurve: no kernel gives pcurves, so the stub build
+    /// refuses.
+    ///
+    /// # Errors
+    /// Always, in the stub's words.
+    pub fn face_pcurves(&self, _face: usize) -> Result<Vec<Vec<UsePcurve>>> {
+        refused("a face's pcurves")
     }
 
     /// Edge `edge`'s tolerance: none in the stub build.

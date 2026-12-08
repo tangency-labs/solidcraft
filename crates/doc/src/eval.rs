@@ -3103,6 +3103,18 @@ pub struct FeatureResult {
 }
 
 impl FeatureResult {
+    /// The digest of the feature's inputs: its definition, the values it reads and every feature
+    /// before it. A saved result is taken only by a feature with the same fingerprint.
+    pub fn fingerprint(&self) -> u64 {
+        self.fingerprint
+    }
+
+    /// The kernel families evaluating the feature used, with this build's number for each: the tag
+    /// its saved result keeps ([`kernel::result_versions::tag`]). `None` when that is not known.
+    pub fn result_tag(&self) -> Option<Vec<(&'static str, u32)>> {
+        self.results.map(kernel::result_versions::tag)
+    }
+
     /// Whether this result's state was omitted from a thinned model cache and has not been
     /// reconstructed by [`Model::evaluate`] yet.
     pub fn is_unkept(&self) -> bool {

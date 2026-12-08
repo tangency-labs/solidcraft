@@ -395,7 +395,7 @@ fn face_chart(b: &Body, q: &Query, shape: &Shape, f: usize, sag: f64, tol: f64) 
             let mean = |l: &Loop2| l.segs.iter().map(|s| s.start().y).sum::<f64>() / l.segs.len().max(1) as f64;
             let shift = ((mean(&outer) - mean(&hole)) / tau).round() * tau;
             if shift != 0.0 {
-                hole = solidcraft_feature_sheet_metal::Rigid2 { cos: 1.0, sin: 0.0, shift: Vec2::new(0.0, shift) }.loop2(&hole);
+                hole = solidcraft_feature_sheet_metal::Rigid2::shifted(Vec2::new(0.0, shift)).loop2(&hole);
                 for u in &mut hole_uses {
                     for c in &mut u.chart {
                         c.y += shift;
@@ -1520,11 +1520,11 @@ fn read_surfaces(
         let (twin, shift) = charted_on(&sf, &sg)?;
         let (rg, _) = face_chart(b, &q, &twin, g, sag, tol).ok()?;
         if !sf.angular() {
-            return Some(Rigid2 { cos: 1.0, sin: 0.0, shift }.region(&rg));
+            return Some(Rigid2::shifted(shift).region(&rg));
         }
         [0.0, -std::f64::consts::TAU, std::f64::consts::TAU]
             .iter()
-            .map(|k| Rigid2 { cos: 1.0, sin: 0.0, shift: shift + Vec2::new(0.0, *k) }.region(&rg))
+            .map(|k| Rigid2::shifted(shift + Vec2::new(0.0, *k)).region(&rg))
             .map(|r| {
                 let on = cut(std::slice::from_ref(rf), std::slice::from_ref(&r), solidcraft_kernel::BoolOp::Intersect).map_or(0.0, |x| area(&x));
                 (on, r)
@@ -2116,7 +2116,7 @@ fn read_surfaces(
                     Some((depth, true)) if depth > near && depth < t => {
                         let (twin, shift) = charted_on(sf, &sg).ok_or_else(|| unread("no chart on the face's plane".into()))?;
                         let (floor, _) = face_chart(b, &q, &twin, g, sag, tol).map_err(unread)?;
-                        floors.push((depth, Rigid2 { cos: 1.0, sin: 0.0, shift }.region(&floor)));
+                        floors.push((depth, Rigid2::shifted(shift).region(&floor)));
                     }
                     Some((depth, true)) if depth > near => {
                         return err(format!(
@@ -3976,7 +3976,8 @@ pub(crate) fn flat_anchors(sheet: &Sheet, places: &[Option<Rigid3>], flat: &Rigi
             let m = at.then(&back);
             let level = m.z.dist(Vec3::Z) <= IN_FLAT && m.shift.z.abs() <= IN_FLAT * reach();
             let turn = Vec2::new(m.x.x, m.x.y).normalized()?;
-            level.then_some((i, Rigid2 { cos: turn.x, sin: turn.y, shift: Vec2::new(m.shift.x, m.shift.y) }))
+            let place = Rigid2::along_unit(turn, Vec2::new(m.shift.x, m.shift.y));
+            level.then_some((i, place))
         })
         .collect()
 }
