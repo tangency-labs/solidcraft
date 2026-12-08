@@ -2608,6 +2608,35 @@ fn cancelling_a_sketch_at_the_undo_limit_puts_the_design_back() {
         assert_eq!(s.doc.sketch(id).unwrap().curves.len(), 4 + lines);
     }
 
+    // A worker that enters the open sketch cancels back to where it entered, also when the limit
+    // has counted the entry's place in the history down to nothing.
+    let (mut s, id) = sketch_below_a_solid();
+    for i in 0..crate::MAX_UNDO {
+        run(&mut s, "browser.visibility", json!({"items": ["Body1"], "visible": i % 2 != 0}));
+    }
+    run(&mut s, "sketch.edit", json!({"sketch": id}));
+    let mut worker = s.scratch();
+    for i in 0..crate::MAX_UNDO + 3 {
+        run(&mut worker, "sketch.line", json!({"points": [[0, 20 + i], [10, 20 + i]]}));
+    }
+    s.accept_computed(worker).unwrap();
+    let entry = s.sketch_entry.as_ref().unwrap();
+    assert!(entry.undo_len == 0 && entry.undo_top.is_some());
+    for reenter in [true, false] {
+        let mut worker = s.scratch();
+        if reenter {
+            run(&mut worker, "sketch.edit", json!({"sketch": id}));
+        }
+        run(&mut worker, "sketch.line", json!({"points": [[30, 0], [40, 0]]}));
+        match worker.execute("sketch.cancel", &json!({})) {
+            Ok(_) => assert!(reenter, "a worker that did not enter the sketch has no place to cancel to"),
+            Err(e) => assert!(!reenter && e.to_string().contains("no longer leads back"), "{e}"),
+        }
+        if reenter {
+            assert_eq!(worker.doc.sketch(id).unwrap(), s.doc.sketch(id).unwrap(), "Cancel keeps the lines drawn before the worker entered");
+        }
+    }
+
     // A history that no longer holds the step the sketch was opened after, with other steps in
     // it, is still refused.
     let (mut s, id) = sketch_below_a_solid();
