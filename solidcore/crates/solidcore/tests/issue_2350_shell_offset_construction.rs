@@ -247,6 +247,65 @@ fn parabola_fold_is_refused_naming_its_apex_radius() {
     }
 }
 
+/// Two disjoint parabolic strips in one sheet, of heights `heights`: the first at z 0 to 20,
+/// the second at z 40 to 60. Each is the quadratic Bezier with control points (-10, 0),
+/// (0, 2 h), (10, 0), swept 20 along z: y = h (1 - x^2 / 100), whose apex radius is 50 / h.
+fn two_parabola_sheet(k: &mut Kernel, heights: [f64; 2]) -> Brep {
+    let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT).unwrap();
+    for (i, h) in heights.into_iter().enumerate() {
+        let z0 = 40.0 * i as f64;
+        let pts = [(-10.0, 0.0), (0.0, 2.0 * h), (10.0, 0.0)];
+        let pw: Vec<Vec<CPoint>> = pts
+            .iter()
+            .map(|&(x, y)| {
+                vec![
+                    CPoint::new(x, y, z0, 1.0),
+                    CPoint::new(x, y, z0 + 20.0, 1.0),
+                ]
+            })
+            .collect();
+        let uk = [0., 0., 0., 1., 1., 1.];
+        let s = Surface::from(
+            BSplineSurface::from_data(2, 1, 2, 1, uk.len() - 1, 3, &pw, &uk, &[0., 0., 1., 1.])
+                .unwrap(),
+        );
+        let d = s.natural_uv_domain_with_nurb(k).unwrap();
+        let this_face = |f: FaceId| -> ObjectRef { notify_ref(EntityRef::Face(f)) };
+        let mut state = ArenaNotifyState::new(&b);
+        let mut env = state.env(None);
+        let mut marks = Marks::default();
+        let mut fenv = FaceBuildEnv {
+            env: &mut env,
+            marks: &mut marks,
+            this_face: &this_face,
+        };
+        create_face_from_surface(k, &mut b, Some(s), &d, &mut fenv).unwrap();
+    }
+    b.refresh_cached_topology();
+    b
+}
+
+/// T-5017: a fold refusal names the first folding face's own least radius as the bound the wall
+/// must be under, a true bound however loose, without searching the other faces for a smaller
+/// one. Two strips fold at t11 towards their centres: the first found (apex radius 10, the
+/// `parabola_fold` test's) and the one after it (apex radius 50 / 20 = 2.5). The refusal names the
+/// first, 10: every wall at or past 2.5 folds on the second, so "thinner than 10" holds.
+#[test]
+fn a_fold_names_the_first_folding_faces_bound() {
+    let mut k = Kernel::default();
+    let sheet = two_parabola_sheet(&mut k, [5.0, 20.0]);
+    let faces = sheet.face_list().to_vec();
+    assert_eq!(faces.len(), 2);
+    let err = thicken(&mut k, sheet, 11.0).unwrap_err();
+    let Some(&Reason::Offset(OffsetFailure::Folds { face, largest, .. })) =
+        err.failure().map(|f| &f.reason)
+    else {
+        panic!("t11 towards the centres: {err:?}");
+    };
+    assert!((largest - 10.0).abs() < 1e-9, "{largest}");
+    assert_eq!(face, faces[0]);
+}
+
 /// §3.1's closed-form shells on analytic faces, which S1 leaves to their exact offsets:
 /// with every opt-in fix on they keep their closed forms.
 #[test]

@@ -12,7 +12,10 @@
 //!   throat's legs come from the angle between the faces, read by the kernel (Q279).
 //! - The face is flat, convex or concave by its height `h` (Q282); a convex face higher than ISO
 //!   5817 or AWS D1.1 allow for the weld's size still builds, with a notice.
-//! - Spans and end shapes as the kernel lays them (Q280).
+//! - Spans and end shapes as the kernel lays them (Q280). A saved weld's intermittent lengths in
+//!   millimetres ([`Row`], T345) start at the end of the joint its saved start touches, else at
+//!   the joint's start, and are built on a weld along one edge; lengths past the joint's end are
+//!   cut there, with a notice.
 //! - The bead follows the real faces at any angle between them under 180 degrees, very sharp
 //!   (20 degrees) or very open (160 degrees) as at a right angle (T207); a joint whose faces meet
 //!   outside the fusion faces' 60 to 120 degrees builds with a notice ([`FUSION_FACES`]), and a
@@ -100,11 +103,31 @@ pub struct FilletWeld<'a> {
     /// The spans of each edge, as fractions of its length from its start, in order; none: the
     /// whole edge.
     pub spans: Vec<[f64; 2]>,
+    /// Intermittent lengths in millimetres, as a saved weld gives them (T345), in place of
+    /// `spans`: built on a weld along one edge ([`Row`]).
+    pub row: Option<Row>,
+    /// Where the row starts, as the weld saves it: a face of a part, the end of the joint it
+    /// touches (T345). None, or a face touching neither end alone: the joint's start, chosen
+    /// afresh ([`Fillet::start`]).
+    pub start: Option<(&'a Body, usize)>,
     /// The ends of each span: at its start and at its end.
     pub ends: [End; 2],
     /// The document's standard family and the weld's quality level, for the notices.
     pub family: Family,
     pub level: Level,
+}
+
+/// An intermittent fillet weld's lengths, as a saved weld gives them in millimetres (T345,
+/// [`crate::weld::WeldSpans`]): `count` lengths of `length`, `pitch` apart centre to centre, the
+/// first starting at the joint's start, at the exact pitch (layout A): the end the weld's saved
+/// start touches ([`FilletWeld::start`]), else the start of the joint's curve as the kernel's
+/// spans count it.
+/// Lengths past the joint's end are cut there, with a notice ([`FilletNotice::RowPastJoint`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Row {
+    pub count: u32,
+    pub length: f64,
+    pub pitch: f64,
 }
 
 /// What a fillet weld says while it builds.
@@ -128,6 +151,10 @@ pub enum FilletNotice {
     /// part ends, `length` of the edge's `edge_length` (T208). Given only where the weld's spans
     /// reach that end (spans are fractions of the joint, the stretch the faces meet along).
     StopsAtPartEnd { joint: usize, length: f64, edge_length: f64 },
+    /// The intermittent lengths ([`Row`]) reach past the end of joint `joint`, `length` long
+    /// (T345): `built` of the `saved` lengths are built, the last one cut at the joint's end where
+    /// it runs past.
+    RowPastJoint { joint: usize, length: f64, built: usize, saved: usize },
 }
 
 /// Why a fillet weld is refused.
@@ -145,6 +172,17 @@ pub enum FilletRefusal {
     /// The two faces of joint `joint` share no edge.
     #[error("the two faces of joint {joint} meet at no edge: pick two faces that touch")]
     FacesApart { joint: usize },
+    /// Intermittent lengths ([`Row`]) are built on a weld along one edge for now (T345); this
+    /// weld runs along `edges`.
+    #[error("intermittent lengths are built on a weld along one edge for now; this weld runs along {edges} edges: weld each edge on its own")]
+    RowOnSeveralEdges { edges: usize },
+    /// Intermittent lengths ([`Row`]) are built on two parts' faces that meet along one joint for
+    /// now (T345); these meet along `joints` (an opening in one part under the other, or several
+    /// edges).
+    #[error(
+        "intermittent lengths are built where two faces meet along one stretch for now; these faces meet along {joints} stretches: weld each stretch on its own"
+    )]
+    RowOnSeveralJoints { joints: usize },
     #[error(transparent)]
     Profile(#[from] profiles::ProfileRefused),
     #[error(transparent)]
@@ -158,6 +196,18 @@ type Result<T> = std::result::Result<T, FilletRefusal>;
 pub struct Fillet {
     pub body: Body,
     pub notices: Vec<FilletNotice>,
+    /// The start a row chose afresh, for the weld to save (T345); none where the saved start
+    /// held, or the weld has no row.
+    pub start: Option<RowStart>,
+}
+
+/// Where a row starts: face `face` of the weld's part `part` (0 its part, then its others in
+/// order) touches the joint's end `at` there, and not its other end.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RowStart {
+    pub part: usize,
+    pub face: usize,
+    pub at: [f64; 3],
 }
 
 fn positive(v: f64) -> bool {
@@ -187,6 +237,9 @@ pub fn fillet_weld(weld: &FilletWeld) -> Result<Fillet> {
     };
     if !weld.spans.iter().all(|&[from, to]| from.is_finite() && to.is_finite() && from < to) {
         return Err(FilletRefusal::Invalid("a fillet weld span whose ends are not finite and in order"));
+    }
+    if weld.row.is_some() && !weld.spans.is_empty() {
+        return Err(FilletRefusal::Invalid("a fillet weld with both spans and intermittent lengths"));
     }
     if !weld.others.is_empty() {
         return among(weld, size, sagitta);
@@ -231,8 +284,92 @@ pub fn fillet_weld(weld: &FilletWeld) -> Result<Fillet> {
         angles.push(JointAngle { angle, joint, tee });
     }
     angle_notices(weld, size, sagitta, &angles, &mut notices);
-    let body = bead::weld(weld.part, &runs, sagitta, &weld.spans, weld.ends)?;
-    Ok(Fillet { body, notices })
+    let (spans, start) = match weld.row {
+        None => (weld.spans.clone(), None),
+        Some(row) => {
+            let ([run], [joint]) = (runs.as_slice(), joints.as_slice()) else {
+                return Err(FilletRefusal::RowOnSeveralEdges { edges: runs.len() });
+            };
+            let spans = row_spans(row, edge_length(weld.part, run.edge)?, *joint, &mut notices)?;
+            let ends =
+                edge_ends(weld.part, run.edge).ok_or(FilletRefusal::Invalid("the joint's edge has no ends to start intermittent lengths from"))?;
+            from_start(weld, &[weld.part], spans, ends)?
+        }
+    };
+    let body = bead::weld(weld.part, &runs, sagitta, &spans, weld.ends)?;
+    Ok(Fillet { body, notices, start })
+}
+
+/// `spans`, fractions of a joint with ends `ends` from its first, laid from the end the weld's
+/// saved start touches ([`FilletWeld::start`]): turned round when that is the joint's last end.
+/// A start that touches neither end alone is chosen afresh at the first end, with a face of
+/// `parts` touching it and not the other end, for the weld to save.
+fn from_start(weld: &FilletWeld, parts: &[&Body], spans: Vec<[f64; 2]>, ends: [Vec3; 2]) -> Result<(Vec<[f64; 2]>, Option<RowStart>)> {
+    let reach = profiles::zone_tolerance()?;
+    if let Some((part, face)) = weld.start {
+        let touches = |p: Vec3| -> Result<bool> { Ok(part.point_lies_on_face(face, p, reach)?.is_some()) };
+        match (touches(ends[0])?, touches(ends[1])?) {
+            (true, false) => return Ok((spans, None)),
+            (false, true) => return Ok((spans.iter().rev().map(|&[from, to]| [1.0 - to, 1.0 - from]).collect(), None)),
+            _ => {}
+        }
+    }
+    let [at, far] = ends;
+    for (place, part) in parts.iter().enumerate() {
+        for (face, _) in part.faces_within(at, reach)? {
+            if part.point_lies_on_face(face, far, reach)?.is_none() {
+                return Ok((spans, Some(RowStart { part: place, face, at: [at.x, at.y, at.z] })));
+            }
+        }
+    }
+    Ok((spans, None))
+}
+
+/// The spans of `row` along a joint `length` long, as fractions of it from its start (T345):
+/// lengths starting at or past its end are left out, one running past it is cut there, with
+/// [`FilletNotice::RowPastJoint`].
+fn row_spans(row: Row, length: f64, joint: usize, notices: &mut Vec<FilletNotice>) -> Result<Vec<[f64; 2]>> {
+    if row.count == 0 || !positive(row.length) || !positive(row.pitch) || !positive(length) {
+        return Err(FilletRefusal::Invalid("intermittent lengths need a count, a length and a pitch, finite and positive"));
+    }
+    if row.pitch <= row.length {
+        return Err(FilletRefusal::Invalid("intermittent lengths whose pitch is no longer than they are leave no gap: weld the joint whole"));
+    }
+    // a length ending within a hair of the joint's end ends there
+    let slack = length * 1e-9;
+    let mut spans = Vec::new();
+    let mut cut = false;
+    for i in 0..row.count {
+        let from = f64::from(i) * row.pitch;
+        if from >= length - slack {
+            cut = true;
+            break;
+        }
+        let to = from + row.length;
+        cut |= to > length + slack;
+        spans.push([from / length, to.min(length) / length]);
+    }
+    if cut {
+        notices.push(FilletNotice::RowPastJoint { joint, length, built: spans.len(), saved: row.count as usize });
+    }
+    Ok(spans)
+}
+
+/// The exact length of record edge `edge` of `part`, along its own curve.
+fn edge_length(part: &Body, edge: usize) -> Result<f64> {
+    let record = part.record();
+    let e = record.edges.get(edge).ok_or(FilletRefusal::Invalid("the joint's edge is not in the part"))?;
+    solidcraft_kernel::curves::arc_length(e.parameters(), Some(e.interval))
+        .ok()
+        .filter(|l| positive(*l))
+        .ok_or(FilletRefusal::Invalid("the joint's edge has no length to lay intermittent lengths along"))
+}
+
+/// The two ends of record edge `edge` of `part` on its exact curve, start first.
+fn edge_ends(part: &Body, edge: usize) -> Option<[Vec3; 2]> {
+    let curve = part.edge_curve(edge)?;
+    let [t0, t1] = curve.interval();
+    Some([curve.point(t0)?, curve.point(t1)?])
 }
 
 /// The corner a bead on `edge` of `part` lies in: the only one, or on a T of sheets the first
@@ -355,6 +492,11 @@ fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
     // each joint, its pick, and the faces' angle where the pick's resolution read it
     let mut placed: Vec<(Placed, usize, Option<f64>)> = Vec::new();
     let mut notices = Vec::new();
+    // the ends a part cuts on each meet's joints, told where the bead reaches them
+    let mut cut_ends: Vec<([bool; 2], FilletNotice)> = Vec::new();
+    // the last meet's first joint as the kernel reads it (its count of joints, its length and
+    // its ends), which a row's spans are laid along
+    let mut meet_joint = None;
     for (i, pick) in weld.picks.iter().enumerate() {
         let joint = i + 1;
         match *pick {
@@ -405,13 +547,10 @@ fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
                 let Some(read) = bead::meet_read(&parts, &meet)? else {
                     return Err(FilletRefusal::FacesApart { joint });
                 };
-                // only where the bead reaches the end the part cuts: spans are fractions of the joint
-                let reaches = |[start, end]: [bool; 2]| {
-                    weld.spans.is_empty() || weld.spans.iter().any(|&[from, to]| (start && from <= 0.0) || (end && to >= 1.0))
-                };
-                for cut in read.cut_short.iter().filter(|cut| reaches(cut.ends)) {
-                    notices.push(FilletNotice::StopsAtPartEnd { joint, length: cut.length, edge_length: cut.edge_length });
+                for cut in &read.cut_short {
+                    cut_ends.push((cut.ends, FilletNotice::StopsAtPartEnd { joint, length: cut.length, edge_length: cut.edge_length }));
                 }
+                meet_joint = Some((read.joints, read.length, read.ends.map(Vec3::from)));
                 placed.push((Placed::Meet(meet), joint, Some(read.angle)));
             }
         }
@@ -429,9 +568,36 @@ fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
         angles.push(JointAngle { angle, joint: *joint, tee });
     }
     angle_notices(weld, size, sagitta, &angles, &mut notices);
+    let (spans, start) = match weld.row {
+        None => (weld.spans.clone(), None),
+        Some(row) => {
+            let [(only, joint, _)] = placed.as_slice() else {
+                return Err(FilletRefusal::RowOnSeveralEdges { edges: placed.len() });
+            };
+            let no_ends = FilletRefusal::Invalid("the joint has no ends to start intermittent lengths from");
+            let (length, ends) = match only {
+                Placed::Run { part, run } => (edge_length(parts[*part], run.edge)?, edge_ends(parts[*part], run.edge).ok_or(no_ends)?),
+                // the joint the kernel found, its length where a part ends first only the stretch
+                // the faces meet along; faces meeting along several stretches or edges are refused,
+                // not laid out by one stretch's length
+                Placed::Meet(_) => match meet_joint {
+                    Some((1, length, ends)) => (length, ends),
+                    Some((joints, ..)) => return Err(FilletRefusal::RowOnSeveralJoints { joints }),
+                    None => return Err(no_ends),
+                },
+                _ => return Err(FilletRefusal::Invalid("intermittent lengths on a joint of this kind")),
+            };
+            let spans = row_spans(row, length, *joint, &mut notices)?;
+            from_start(weld, &parts, spans, ends)?
+        }
+    };
+    // only where the bead reaches the end the part cuts: spans are fractions of the joint
+    let reaches = |[start, end]: [bool; 2]| spans.is_empty() || spans.iter().any(|&[from, to]| (start && from <= 0.0) || (end && to >= 1.0));
+    let told: Vec<FilletNotice> = cut_ends.into_iter().filter(|(ends, _)| reaches(*ends)).map(|(_, n)| n).collect();
+    notices.splice(0..0, told);
     let joints: Vec<Placed> = placed.into_iter().map(|(j, _, _)| j).collect();
-    let body = bead::weld_among(&parts, &joints, sagitta, &weld.spans, weld.ends)?;
-    Ok(Fillet { body, notices })
+    let body = bead::weld_among(&parts, &joints, sagitta, &spans, weld.ends)?;
+    Ok(Fillet { body, notices, start })
 }
 
 /// The width of a fillet's face, between its toes, at the angle `angle` (radians) between its
@@ -450,10 +616,12 @@ fn face_width(size: Size, angle: f64) -> f64 {
 /// - ISO documents: ISO 5817 Table 1, excess convexity of a fillet weld (reference 503 of ISO
 ///   6520-1): level B `1 + 0.1 b`, at most 3 mm; C `1 + 0.15 b`, at most 4 mm; D `1 + 0.25 b`, at
 ///   most 5 mm;
-/// - AWS documents: AWS D1.1 fillet weld convexity, by face width W (D1.1:2006 5.24.3, as AWS
-///   Inspection Trends, July 2010, tabulates it): W up to and at 5/16 in (8 mm) 1/16 in (1.6 mm);
-///   W past 5/16 in and under 1 in (25 mm) 1/8 in (3.2 mm); W of 1 in and more 3/16 in (4.8 mm).
-///   So a face exactly 25 mm wide is in the widest band.
+/// - ISO documents whose weld names ISO 10042 (aluminium): ISO 10042:2018 Table 1 row 1.12 (503):
+///   B `1.5 + 0.1 b`, at most 3 mm; C `1.5 + 0.15 b`, at most 4 mm; D `1.5 + 0.3 b`, at most 5 mm;
+/// - AWS documents: AWS D1.1:2025 7.23.1, Table 7.9 Schedule C (2000: 5.24.3), by face width W:
+///   W up to and at 5/16 in (8 mm) 1/16 in (1.6 mm); W past 5/16 in and under 1 in (25 mm) 1/8 in
+///   (3.2 mm); W of 1 in and more 3/16 in (4.8 mm). So a face exactly 25 mm wide is in the widest
+///   band.
 fn convexity_limit(family: Family, level: Level, width: f64) -> (f64, &'static str) {
     match family {
         Family::Iso => {
@@ -464,6 +632,14 @@ fn convexity_limit(family: Family, level: Level, width: f64) -> (f64, &'static s
             };
             ((1.0 + k * width).min(max), source)
         }
+        Family::IsoAluminium => {
+            let (k, max, source) = match level {
+                Level::B => (0.1, 3.0, "ISO 10042 level B (excess convexity, 503)"),
+                Level::C => (0.15, 4.0, "ISO 10042 level C (excess convexity, 503)"),
+                Level::D => (0.3, 5.0, "ISO 10042 level D (excess convexity, 503)"),
+            };
+            ((1.5 + k * width).min(max), source)
+        }
         Family::Aws => {
             let limit = if width <= 8.0 {
                 1.6
@@ -472,7 +648,7 @@ fn convexity_limit(family: Family, level: Level, width: f64) -> (f64, &'static s
             } else {
                 4.8
             };
-            (limit, "AWS D1.1 (fillet weld convexity)")
+            (limit, "AWS D1.1:2025 7.23.1, Table 7.9 Schedule C (fillet weld convexity)")
         }
     }
 }
@@ -500,6 +676,8 @@ mod tests {
             face,
             other_side: false,
             spans: Vec::new(),
+            row: None,
+            start: None,
             ends: [End::Square; 2],
             family: Family::Iso,
             level: Level::C,
@@ -960,5 +1138,9 @@ mod tests {
             let got = aws(w);
             assert!((got - want).abs() < 1e-12, "W {w}: {got}, want {want}");
         }
+        // ISO 10042 row 1.12: 1.5 mm + k b (C 0.15, D 0.3), named in the notice
+        let (limit, source) = convexity_limit(Family::IsoAluminium, Level::C, 10.0);
+        assert!((limit - 3.0).abs() < 1e-12 && source.starts_with("ISO 10042"), "{limit} {source}");
+        assert!((convexity_limit(Family::IsoAluminium, Level::D, 10.0).0 - 4.5).abs() < 1e-12);
     }
 }

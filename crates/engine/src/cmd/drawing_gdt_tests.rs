@@ -281,6 +281,50 @@ fn model_datums_and_a_position_frame_attach_to_faces_by_name_save_reopen_and_und
     assert_eq!(s.doc.annotations, before);
 }
 
+/// Annotate mode: what is done in it is one undo step at Finish; Cancel puts the design back as
+/// it was when the mode began, in one step Undo brings back; another edit finishes it first.
+#[test]
+fn annotate_mode_finishes_as_one_undo_step_cancels_back_and_ends_for_another_edit() {
+    let mut s = model_fixture();
+    let before = s.doc.annotations.clone();
+    let steps = s.undo.len();
+    assert!(refused(&mut s, "annotation.finish", json!({})).contains("not in Annotate mode"));
+    let entered = run(&mut s, "annotation.begin", json!({}));
+    assert_eq!((entered["annotating"].as_bool(), entered["plane"].as_u64()), (Some(true), None));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    assert_eq!(run(&mut s, "annotation.begin", json!({"plane": plane}))["plane"].as_u64(), Some(plane), "the active plane");
+    assert!(refused(&mut s, "annotation.begin", json!({"plane": 99999})).contains("no annotation plane"));
+    run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [40, 20, 0]}, "at": [0, -10]}));
+    run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [0, 20, 15]}, "at": [20, -10]}));
+    let finished = run(&mut s, "annotation.finish", json!({}));
+    assert_eq!((finished["annotating"].as_bool(), finished["steps"].as_u64()), (Some(false), Some(3)));
+    assert_eq!(s.undo.len(), steps + 1, "one step for the whole mode");
+    assert_eq!(s.undo.last().map(|step| step.label.as_str()), Some("Annotate"));
+    let kept = s.doc.annotations.clone();
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.annotations, before, "one Undo takes it all back");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.annotations, kept);
+
+    // Cancel: back to the entry, and Undo brings the cancelled work back.
+    run(&mut s, "annotation.begin", json!({"plane": plane}));
+    run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [40, 40, 25]}, "at": [40, -10]}));
+    let cancelled = run(&mut s, "annotation.cancel", json!({}));
+    assert_eq!((cancelled["annotating"].as_bool(), cancelled["steps"].as_u64()), (Some(false), Some(1)));
+    assert_eq!(s.doc.annotations, kept);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.annotations.planes[0].datums.len(), 3, "Undo brings the cancelled datum back");
+
+    // Another edit finishes the mode first, keeping what it did.
+    run(&mut s, "annotation.begin", json!({}));
+    let third = s.doc.annotations.planes[0].datums[2].id;
+    run(&mut s, "annotation.datum.delete", json!({"datum": third}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    assert!(!s.annotating(), "Create Sketch ends Annotate mode");
+    assert_eq!(s.doc.annotations.planes[0].datums.len(), 2);
+    assert!(refused(&mut s, "annotation.cancel", json!({})).contains("not in Annotate mode"));
+}
+
 #[test]
 fn a_model_frame_whose_face_is_lost_is_kept_and_marked_lost_and_a_deleted_datum_leaves_it_needing_attention() {
     let mut s = model_fixture();
@@ -310,6 +354,54 @@ fn a_model_frame_whose_face_is_lost_is_kept_and_marked_lost_and_a_deleted_datum_
     assert!(s.doc.annotations.planes.is_empty());
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc.annotations.planes.len(), 1);
+}
+
+/// `annotation.check` (RFC 0025, S5): every finding with its fix, and nothing refused or changed.
+#[test]
+fn annotation_check_lists_what_breaks_each_rule_with_its_fix_and_changes_nothing() {
+    let mut s = model_fixture();
+    let plate = run(&mut s, "component.create", json!({"name": "Plate"}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 40, "width": 20, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let a = run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [40, 20, 0]}, "at": [0, -10]}))["id"].as_u64().unwrap();
+    let frame = run(
+        &mut s,
+        "annotation.frame.add",
+        json!({"plane": plane, "controls": {"face": [46, 20, 15]}, "at": [50, 20], "characteristic": "surface_profile", "tolerance_mm": 0.1, "datums": [{"letters": "A"}]}),
+    )["id"]
+        .as_u64()
+        .unwrap();
+    let clean = run(&mut s, "annotation.check", json!({}));
+    assert_eq!((clean["findings"].clone(), clean["counts"].clone()), (json!([]), json!([])), "{clean}");
+
+    // A datum of the root on the plate's face; the hole gone; datum A deleted.
+    let b = run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [120, 0, 5]}, "at": [20, -10]}))["id"].as_u64().unwrap();
+    run(&mut s, "timeline.delete", json!({"feature": "Hole"}));
+    run(&mut s, "annotation.datum.delete", json!({"datum": a}));
+    let before = s.doc.annotations.clone();
+    let steps = s.undo.len();
+    let checked = run(&mut s, "annotation.check", json!({}));
+    let found: Vec<(&str, &str, u64)> = checked["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| (f["kind"].as_str().unwrap(), f["object"]["kind"].as_str().unwrap(), f["object"]["id"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(found, vec![("other_component", "datum", b), ("lost", "frame", frame), ("missing_datum", "frame", frame)], "{checked}");
+    let findings = checked["findings"].as_array().unwrap();
+    assert!(findings.iter().all(|f| f["plane"] == plane && f["component"] == 0 && !f["why"].as_str().unwrap().is_empty()), "{checked}");
+    assert!(findings[0]["why"].as_str().unwrap().contains(&format!("component {plate}")), "{checked}");
+    assert!(findings[1]["fix"].as_str().unwrap().contains("annotation.frame.edit"), "{checked}");
+    assert!(findings[2]["fix"].as_str().unwrap().contains("annotation.datum.add"), "{checked}");
+    assert_eq!(
+        checked["counts"],
+        json!([{"kind": "lost", "count": 1}, {"kind": "missing_datum", "count": 1}, {"kind": "other_component", "count": 1}])
+    );
+    // Read-only: nothing changed, no undo step; one component's check lists only its own.
+    assert_eq!((s.doc.annotations.clone(), s.undo.len()), (before, steps));
+    assert_eq!(run(&mut s, "annotation.check", json!({"component": plate}))["findings"], json!([]));
+    assert!(refused(&mut s, "annotation.check", json!({"sheet": 1})).contains("sheet"));
 }
 
 #[test]
@@ -451,7 +543,10 @@ fn the_annotations_type_filter_hides_one_kind_by_its_key() {
     assert!(!s.folder_hidden("c0/annotations"), "the folder keeps its own state");
     run(&mut s, "edit.undo", json!({}));
     assert!(!s.folder_hidden("c0/annotations/frames"));
-    for key in ["c0/annotations/welds", "c0/annotations/frames/x", "o:4/annotations/frames"] {
+    // Weld symbols are a kind of the folder too (RFC 0025 §4.6), so their key is taken.
+    run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/annotations/welds"], "visible": false}));
+    assert!(s.folder_hidden("c0/annotations/welds"));
+    for key in ["c0/annotations/widgets", "c0/annotations/frames/x", "o:4/annotations/frames"] {
         refused(&mut s, "browser.visibility", json!({"tree_folders": [key], "visible": false}));
     }
 }

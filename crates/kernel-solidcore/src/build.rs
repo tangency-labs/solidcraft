@@ -87,7 +87,7 @@ pub fn extrude_whole_sides(plane: &Plane, regions: &[Region2], start: f64, end: 
 }
 
 /// The degree of a free-form segment (a conic or a Bézier), none for a line or an arc.
-fn free_form_degree(s: &Seg2) -> Option<u8> {
+pub(crate) fn free_form_degree(s: &Seg2) -> Option<u8> {
     match *s {
         Seg2::Conic { .. } => Some(2),
         Seg2::Cubic { .. } => Some(3),
@@ -143,25 +143,32 @@ pub(crate) fn extrusion_plans<'a, T>(
             let Some(one_curve) = one_curve else {
                 return each(plan(crate::smlib_sweeps::region_pieces(&pieces, &pieces)));
             };
-            // Pieces of one curve: free-form segments of one degree that the caller says are one
-            // curve. Each loop starts where such a run starts, so no run wraps round its end.
-            let joins = |s: &Seg2, t: &Seg2| free_form_degree(s).is_some_and(|d| free_form_degree(t) == Some(d)) && one_curve(s, t);
-            let numbered = pieces.map_loops(|l| l.merged_lines(continues_straight).starting_a_run(joins));
-            let mut swept = crate::smlib_sweeps::region_pieces(&numbered, &pieces);
-            let mut k = 0;
-            for l in numbered.loops() {
-                for i in 1..l.lp.segs.len() {
-                    if let (Some(s), Some(t)) = (l.lp.segs.get(i - 1), l.lp.segs.get(i))
-                        && let Some(x) = swept.get_mut(k + i)
-                    {
-                        x.joins_previous = joins(s, t);
-                    }
-                }
-                k += l.lp.segs.len();
-            }
-            each(plan(swept))
+            each(plan(whole_side_pieces(&pieces, one_curve)))
         })
         .collect()
+}
+
+/// The pieces of the oriented region `pieces` for walls that follow whole sides: each run of
+/// lines that carry on one another in a straight line one piece, and each run of free-form
+/// segments of one degree that `one_curve` says are pieces of one curve marked to go in as one
+/// curve ([`crate::smlib_sweeps::Piece::joins_previous`]). Each loop starts where such a run
+/// starts, so no run wraps round its end.
+fn whole_side_pieces(pieces: &NumberedRegion, one_curve: &dyn Fn(&Seg2, &Seg2) -> bool) -> Vec<crate::smlib_sweeps::Piece> {
+    let joins = |s: &Seg2, t: &Seg2| free_form_degree(s).is_some_and(|d| free_form_degree(t) == Some(d)) && one_curve(s, t);
+    let numbered = pieces.map_loops(|l| l.merged_lines(continues_straight).starting_a_run(joins));
+    let mut swept = crate::smlib_sweeps::region_pieces(&numbered, pieces);
+    let mut k = 0;
+    for l in numbered.loops() {
+        for i in 1..l.lp.segs.len() {
+            if let (Some(s), Some(t)) = (l.lp.segs.get(i - 1), l.lp.segs.get(i))
+                && let Some(x) = swept.get_mut(k + i)
+            {
+                x.joins_previous = joins(s, t);
+            }
+        }
+        k += l.lp.segs.len();
+    }
+    swept
 }
 
 /// `t` carries on from `s` in the same straight line: the turn at their meeting point is within
@@ -1004,6 +1011,12 @@ fn with_start(s: &Seg2, x: Vec2) -> Seg2 {
 /// Points a free curve is sampled at by [`meet`].
 const MEET_SAMPLES: usize = 48;
 
+/// `region` extruded `length` along `dir_sign` × the plane's normal with its sides sloping by
+/// `taper` (radians), sharp corners closed as `corner` says: [`extrude_tapered_between`] from 0.
+pub fn extrude_tapered(plane: &Plane, region: &Region2, length: f64, dir_sign: f64, taper: f64, corner: DraftCorner) -> Result<Body> {
+    extrude_tapered_between(plane, region, 0.0, length, 0.0, dir_sign, taper, corner)
+}
+
 /// One region extruded with a taper angle (radians; positive grows the profile), its sharp
 /// corners closed by `corner` ([`crate::draft_corners`] says what each rule gives at each corner),
 /// from `from` to `to` along `dir_sign` × the plane normal, the region
@@ -1291,13 +1304,7 @@ pub fn loft_with_rails_joined(sections: &[(Plane, Loop2)], joins: &[bool], rails
 /// the sections, and its ends leave as it says (refused with rails). With one or two rails, each
 /// rail's point on a section pairs with its point on the next: the rails turn the pairing of
 /// smooth sections without cutting any.
-pub(crate) fn loft_with_rails_shaped(
-    sections: &[(Plane, Loop2)],
-    joins: &[bool],
-    rails: &[Vec<Vec3>],
-    fit: RailFit,
-    shape: &LoftShape,
-) -> Result<Body> {
+pub fn loft_with_rails_shaped(sections: &[(Plane, Loop2)], joins: &[bool], rails: &[Vec<Vec3>], fit: RailFit, shape: &LoftShape) -> Result<Body> {
     loft_with_rails_by(sections, Some(joins), rails, fit, shape)
 }
 
@@ -1354,7 +1361,7 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
 /// The end frames of the loft [`loft_with_rails_shaped`] builds through `sections` without rails
 /// ([`crate::loft_end_frames`]): planned and skinned through the same curves, the frames turned
 /// back into the order the sections are given.
-pub(crate) fn loft_end_frames(sections: &[(Plane, Loop2)], joins: &[bool], shape: &LoftShape) -> Result<[crate::LoftEndFrame; 2]> {
+pub fn loft_end_frames(sections: &[(Plane, Loop2)], joins: &[bool], shape: &LoftShape) -> Result<[crate::LoftEndFrame; 2]> {
     let pins = Pins { connectors: &shape.connectors, guides: &[] };
     let (pieces, first) = loft_plan_by(sections, Some(joins), pins)?;
     // The loft is built from the section given last when its first section is not the first given.
@@ -1388,7 +1395,7 @@ pub fn loft_regions_joined(sections: &[(Plane, Region2)], joins: &[bool]) -> Res
 
 /// [`loft_regions_joined`] with its shape control (#16528), as [`loft_with_rails_shaped`] takes
 /// it: connectors on sections with holes are refused.
-pub(crate) fn loft_regions_shaped(sections: &[(Plane, Region2)], joins: &[bool], shape: &LoftShape) -> Result<Body> {
+pub fn loft_regions_shaped(sections: &[(Plane, Region2)], joins: &[bool], shape: &LoftShape) -> Result<Body> {
     loft_regions_by(sections, Some(joins), shape)
 }
 
@@ -2018,7 +2025,13 @@ pub(crate) fn rotate_about(p: Vec3, center: Vec3, k: Vec3, angle: f64) -> Vec3 {
 /// moving along it (orientation parallel), the walls meeting in mitres at the path's corners; a
 /// twist, an end scale, guide rails or an orientation direction place the profile at stations
 /// along a path without corners ([`crate::smlib_sweeps::sweep_controlled`]).
-fn smlib_sweep(plane: &Plane, region: &Region2, path: &[PathSeg], ctl: &crate::SweepControl) -> Result<Body> {
+fn smlib_sweep(
+    plane: &Plane,
+    region: &Region2,
+    path: &[PathSeg],
+    ctl: &crate::SweepControl,
+    one_curve: Option<&dyn Fn(&Seg2, &Seg2) -> bool>,
+) -> Result<Body> {
     ctl.check()?;
     region_ok(region)?;
     if path.is_empty() || path.len() > 1000 {
@@ -2033,7 +2046,12 @@ fn smlib_sweep(plane: &Plane, region: &Region2, path: &[PathSeg], ctl: &crate::S
         crate::SweepOrientation::Parallel => true,
         crate::SweepOrientation::Direction(_) => return crate::smlib_sweeps::sweep_controlled(plane, &oriented(region)?, path, ctl),
     };
-    crate::smlib_sweeps::sweep(plane, &crate::smlib_sweeps::pieces(oriented(region)?.loops()), path, translate)
+    let pieces = oriented(region)?;
+    let pieces = match one_curve {
+        Some(one_curve) => whole_side_pieces(&pieces, one_curve),
+        None => crate::smlib_sweeps::pieces(pieces.loops()),
+    };
+    crate::smlib_sweeps::sweep(plane, &pieces, path, translate)
 }
 
 /// The path as a polyline: its first point, then each segment's points (arcs within 0.01 mm of
@@ -2048,11 +2066,33 @@ pub fn path_polyline(path: &[PathSeg]) -> Result<Vec<Vec3>> {
 }
 
 /// Sweep a planar region along a chain of path segments, keeping the profile perpendicular to
+/// the path; at sharp corners the walls meet in mitres. [`sweep_with`] with the default options.
+pub fn sweep(plane: &Plane, region: &Region2, path: &[PathSeg]) -> Result<Body> {
+    sweep_with(plane, region, path, &crate::SweepControl::default())
+}
+
+/// Sweep a planar region along a chain of path segments, keeping the profile perpendicular to
 /// the path (at sharp corners the walls meet in mitres), with sweep options: a twist, an end
 /// scale, guide rails or an orientation direction place the profile at stations along the path.
 pub fn sweep_with(plane: &Plane, region: &Region2, path: &[PathSeg], ctl: &crate::SweepControl) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "sweep_with");
-    smlib_sweep(plane, region, path, ctl)
+    smlib_sweep(plane, region, path, ctl, None)
+}
+
+/// [`sweep_with`] with whole walls, as [`extrude_whole_sides`] makes an extrusion's: each run of
+/// lines that carry on one another in a straight line, and each run of free-form segments that
+/// `one_curve` says are pieces of one curve (the spans of one spline or ellipse), swept into one
+/// wall. A twist, an end scale, guide rails or an orientation direction place the profile at
+/// stations along the path, as [`sweep_with`] does, whatever `one_curve` says.
+pub fn sweep_whole_sides(
+    plane: &Plane,
+    region: &Region2,
+    path: &[PathSeg],
+    ctl: &crate::SweepControl,
+    one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
+) -> Result<Body> {
+    let _span = solidcraft_profile::span("kernel", "sweep_whole_sides");
+    smlib_sweep(plane, region, path, ctl, Some(one_curve))
 }
 
 /// Where the line along `sketch`'s normal through `point` meets `plane`, as a level along that

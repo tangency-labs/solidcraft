@@ -27,11 +27,6 @@ pub(crate) fn active_backend_for(op: &str) -> Option<solidcraft_kernel_api::Back
     solidcraft_kernel_api::asked::active_for(op).map(|k| k.backend())
 }
 
-/// The continuity orders the active kernel builds for `by`; `None` when solidcore is the kernel.
-pub(crate) fn active_continuity_levels(by: solidcraft_kernel_api::Construction) -> Option<solidcraft_kernel_api::ContinuityLevels> {
-    solidcraft_kernel_api::asked::active().map(|k| k.continuity_levels(by))
-}
-
 /// The answer to `ask` of the kernel the route asks first for `what` (the operation's name), asked only where the
 /// operation is the kernel's to make (its own bodies, or none). `None` when no kernel is active;
 /// when it does not take the operation, or fails or panics (logged), solidcore runs it and the
@@ -136,21 +131,20 @@ mod tests {
         }
     }
 
-    /// The orders a construction offers come from the active kernel. A kernel that says nothing
-    /// builds up to tangent (G1), so a dialog offers G0 and G1. A saved order it does not build
-    /// goes to solidcore, counted as a fallback; one solidcore does not build either is refused,
-    /// naming the kernel and the order. With no kernel active it is solidcore's table.
+    /// solidcore's own entry checks ask the active kernel first. A kernel that says nothing
+    /// builds up to tangent (G1); a saved order it does not build goes to solidcore, counted as a
+    /// fallback, and one solidcore does not build either is refused, naming the kernel and the
+    /// order. (What a dialog offers is the router's query, `solidcraft_kernel::continuity`.)
     #[test]
-    fn continuity_levels_come_from_the_active_kernel() {
-        use crate::{Builds, Construction, Continuity};
-        assert_eq!(Construction::Bridge.offered().last(), Some(&Continuity::G3), "solidcore's table");
+    fn solidcores_entry_checks_ask_the_active_kernel_first() {
+        use crate::continuity_order::built_by;
+        use crate::{Construction, Continuity};
         with(Arc::new(Named("probe")), || {
-            assert_eq!(Construction::Bridge.offered(), [Continuity::G0, Continuity::G1]);
-            assert_eq!(Construction::Match.offered(), [Continuity::G1]);
-            assert!(Continuity::G1.built_by(Construction::Bridge).is_ok());
-            assert!(Continuity::G3.built_by(Construction::Bridge).is_ok(), "solidcore builds it");
+            assert!(built_by(Continuity::G1, Construction::Bridge).is_ok());
+            assert!(built_by(Continuity::G3, Construction::Bridge).is_ok(), "solidcore builds it");
+            assert!(built_by(Continuity::G3, Construction::LoftEnds).is_ok(), "solidcore builds a loft's G3 ends");
             assert!(fallbacks().iter().any(|(what, _)| what.contains("at g3: probe does not build it")), "{:?}", fallbacks());
-            let refused = Continuity::G4.built_by(Construction::Bridge).err().map(|e| e.to_string()).unwrap_or_default();
+            let refused = built_by(Continuity::G4, Construction::Bridge).err().map(|e| e.to_string()).unwrap_or_default();
             assert!(refused.contains("probe") && refused.contains("g4") && refused.contains("not supported yet"), "{refused}");
         });
     }

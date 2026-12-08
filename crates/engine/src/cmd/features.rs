@@ -139,6 +139,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "scale?: expr (the profile's scale at the end, linear along the path; 0.01…100); ",
             "rails?: [{sketch?: sketch (default path_sketch), curves: [curve ids in order]}] (guide rails, one or two, each meeting every plane square to the path once along it, from the end nearest the path's start: one rail turns the profile so its point where the rail starts stays on the rail and scales it with the rail's distance from the path; two rails carry it between them, its points where they start staying on both; rails take the default orientation, no twist and no scale, and a path without sharp corners); ",
             "rail_fit?: scale (default: the profile grows and shrinks evenly) | stretch (only across to the rail, between the rails); ",
+            "whole_curves?: bool (default true: each run of spans of one spline or ellipse, and of lines in one straight line, is one wall, as solid.extrude's walls are; false: a wall per segment, as sweeps saved before it keep; a twist, scale, rails or a direction sweep as before either way); ",
             "operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, targets?, name?, body_name?",
         )),
     CommandSpec::new("solid.loft", "Loft", loft).begins_edit().at("SOLID", "CREATE").icon("loft").params(concat!(
@@ -512,7 +513,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
             "body: name; ",
-            "plane: XY|XZ|YZ|plane name|{origin, normal} — or tool: {body, point} (a face of a body, its surface extended), tool_plane?: bool (default false; true uses only that face's infinite plane and follows the face) — or sketch: id, line?: curve id, curves?: [curve ids] (sketch curves joined end to end into one chain, swept along the sketch's normal through the body, open ends continued along their tangents past it; one straight line splits as its plane), extend?: bool (default true; false cuts with the curves as drawn, refused where they do not cut through)",
+            "plane: XY|XZ|YZ|plane name|{origin, normal} — or tool: {body, point} (a face of a body, its surface extended), tool_plane?: bool (default false; true uses only that face's infinite plane and follows the face) — or sketch: id, line?: curve id, curves?: [curve ids] (sketch curves joined end to end into one chain, swept along the sketch's normal through the body, open ends continued along their tangents past it; one straight line splits as its plane), extend?: bool (default true; false cuts with the curves as drawn, refused where they do not cut through), whole_curves?: bool (default true: each run of spans of one spline or ellipse cuts as one face; false: a face per span, as splits saved before it keep)",
         )),
     CommandSpec::new("solid.press_pull", "Press Pull", crate::checked!("solid.press_pull", press_pull)).begins_edit()
         .contract(&PRESS_PULL_CONTRACT)
@@ -915,9 +916,9 @@ pub(super) fn stable_profiles(s: &Session, kind: &mut FeatureKind, exact: bool) 
                 // when a change makes a twin bounded by the same curves (#23291). Offset roles are
                 // renamed by their offset, so loops with them keep their curves alone.
                 if found.len() == count
-                    && let ProfileSel::Curves { sides, .. } = &mut selection
+                    && let ProfileSel::Curves { loops, sides } = &mut selection
                 {
-                    *sides = solidcraft_doc::picked_sides(ss, &found, &dynamic_loops);
+                    *sides = solidcraft_doc::picked_sides(ss, &found, loops, &dynamic_loops);
                 }
                 *sel = selection;
                 continue;
@@ -3630,7 +3631,7 @@ fn separate_placements(
             "`{from}` was one of several placements of a part. Combining it made it independent: a copy at its placement, `{to}`, unlinked from the part. The other placements keep their link and places."
         );
         let id = s.doc_mut().allocate_id()?;
-        s.doc_mut().notes.push(solidcraft_doc::notes::Note { id, anchor: *anchor, text, hidden: false });
+        s.doc_mut().notes.push(solidcraft_doc::notes::Note { id, anchor: *anchor, text, hidden: false, component: 0, plane: None });
     }
     Ok((target, tools, done))
 }
@@ -5966,6 +5967,10 @@ fn split_body(s: &mut Session, p: &Value) -> Result<Value> {
             None => true,
             Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`extend` must be true or false"))?,
         };
+        let whole_curves = match p.get("whole_curves").filter(|v| !v.is_null()) {
+            None => true,
+            Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`whole_curves` must be true or false"))?,
+        };
         let sketch = p.get("sketch").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "`sketch` must be a sketch feature id"))?;
         // One form saved: the chain's first curve is `line`, the rest `curves`, so Split Body's
         // dialog finds the tool again however the call gave it.
@@ -6003,6 +6008,7 @@ fn split_body(s: &mut Session, p: &Value) -> Result<Value> {
                 line: Some(line),
                 curves,
                 extend,
+                whole_curves,
             },
         );
     }
@@ -6103,6 +6109,7 @@ fn split_body(s: &mut Session, p: &Value) -> Result<Value> {
                 line: None,
                 curves: Vec::new(),
                 extend: true,
+                whole_curves: false,
             },
         );
     }
@@ -6122,6 +6129,7 @@ fn split_body(s: &mut Session, p: &Value) -> Result<Value> {
             line: None,
             curves: Vec::new(),
             extend: true,
+            whole_curves: false,
         },
     )
 }
@@ -7246,6 +7254,10 @@ fn sweep_body(s: &mut Session, p: &Value) -> Result<Value> {
         Some(f) => f,
         None => profiles_or_default(s, p, sketch, cmd)?,
     };
+    let whole_curves = match p.get("whole_curves") {
+        None | Some(Value::Null) => true,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`whole_curves` must be true or false"))?,
+    };
     let mut kind = FeatureKind::Sweep {
         sketch: SketchId(sketch),
         profiles,
@@ -7260,6 +7272,7 @@ fn sweep_body(s: &mut Session, p: &Value) -> Result<Value> {
         rail_fit,
         operation,
         targets,
+        whole_curves,
     };
     // The path's points on a body's edges and the direction the profile follows are given in the
     // world: they go into the active component's frame, as `frames` maps the face pick.
@@ -7556,7 +7569,7 @@ pub(crate) fn loft_leave_form(v: &Value) -> std::result::Result<[Option<LoftEndL
 }
 
 /// A loft's `continuity` (#20545): one word for each end, the first section's first, `g0` to
-/// `g3` (`Construction::Bridge`); both `g0` without it. `null` is refused, as Surface Loft always
+/// `g3` in solidcore (`Construction::LoftEnds`); both `g0` without it. `null` is refused, as Surface Loft always
 /// refused it.
 pub(crate) fn loft_continuity_param(p: &Value, cmd: &str) -> Result<[solidcraft_kernel::Continuity; 2]> {
     use solidcraft_kernel::{Construction, Continuity};
@@ -7564,7 +7577,7 @@ pub(crate) fn loft_continuity_param(p: &Value, cmd: &str) -> Result<[solidcraft_
         None => Ok([Continuity::G0, Continuity::G0]),
         Some(v) => {
             let list = v.as_array().filter(|a| a.len() == 2).ok_or_else(|| bad(cmd, "`continuity` must be two words, one per end"))?;
-            let word = |x: Option<&Value>| crate::params::continuity(cmd, x, "a `continuity` entry", Construction::Bridge);
+            let word = |x: Option<&Value>| crate::params::continuity(cmd, x, "a `continuity` entry", Construction::LoftEnds);
             Ok([word(list.first())?, word(list.get(1))?])
         }
     }
@@ -8872,3 +8885,7 @@ mod fillet_connected_rounds_tests;
 #[cfg(test)]
 #[path = "offset_chain_tangent_tests.rs"]
 mod offset_chain_tangent_tests;
+
+#[cfg(test)]
+#[path = "stable_profiles_sides_tests.rs"]
+mod stable_profiles_sides_tests;

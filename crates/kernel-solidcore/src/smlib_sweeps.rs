@@ -81,16 +81,17 @@ pub(crate) struct Draft {
 pub(crate) use imp::{
     body_from_record, curve, curve_tolerance, cylinder, extrude, extrude_drafted_with_holes, extrusion_sources, face_section, loft, loft_centerline,
     loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails,
-    nearest_on_chain, path_curve, project_onto_face, rail_curves, railed_skin, revolve, screw, screw_holds_axis, screw_radial, skin_sections, sphere,
-    sweep, sweep_controlled, torus,
+    nearest_on_chain, path_curve, project_onto_face, rail_curves, railed_skin, revolve, screw, screw_holds_axis, screw_radial, sheet_curves,
+    skin_sections, sphere, sweep, sweep_controlled, torus,
 };
 #[cfg(feature = "backend-occt")]
 pub(crate) use imp::{
-    cylinder_circle, extrusion_curves, loft_curves_of, name_cylinder, name_extrusion, name_loft, name_loft_to_point, name_revolution,
-    name_revolved_primitive, revolution_curves, section_curves,
+    cylinder_circle, extrusion_curves, loft_curves_of, name_extrusion, name_loft, name_loft_to_point, name_revolution, revolution_curves,
+    section_curves,
 };
 #[cfg(test)]
 pub(crate) use imp::{loft_joined_turns_back, loft_piece_by_piece};
+pub(crate) use imp::{name_cylinder, name_revolved_primitive};
 
 /// `parts` joined in order in a balanced tree: each part with its neighbour, then each pair with
 /// the next pair, and so on, a part left over at the end of a level carried up as it is. Every
@@ -206,6 +207,14 @@ mod imp {
             out.push(joined(run)?);
         }
         Ok(out)
+    }
+
+    /// The curves a sheet sweeps for `pieces` on `plane` ([`curves`]: one B-spline for each run
+    /// of pieces of one curve), each closed run that turns back at its own start broken half-way
+    /// round as an extrusion's is ([`broken_at_seams`]), with the pieces as they are swept.
+    pub(crate) fn sheet_curves(plane: &Plane, pieces: &[Piece]) -> Result<(Vec<Curve>, Vec<Piece>)> {
+        let pieces = broken_at_seams(plane, pieces)?;
+        Ok((curves(plane, &pieces)?, pieces))
     }
 
     /// How sharply a Bézier piece's control polygon may turn back between neighbouring steps

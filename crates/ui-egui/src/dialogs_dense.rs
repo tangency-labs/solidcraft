@@ -119,7 +119,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::Pulley(_) => Some("pulley.insert"),
         Kind::Generator(_) => Some("generator.insert"),
         Kind::Note(_) => Some(crate::model_notes::ADD),
-        Kind::ModelGdt(k) => Some(k.command()),
+        Kind::ModelGdt(k) => k.dialog_command(),
         Kind::Plastic(k) => match k {
             crate::dialogs_plastic::Pl::SnapFit { .. } => Some("plastic.snap_fit"),
             crate::dialogs_plastic::Pl::Assign { .. } => Some("plastic.assign_rule"),
@@ -163,9 +163,12 @@ const FILLET_CURVATURE: usize = 3;
 /// curvature continuous round, which is Constant radius at Curvature (G2).
 const FILLET_SHOWN_TYPES: [usize; 5] = [0, 1, 2, 4, 5];
 
-/// The continuity levels of a constant round: Tangent (G1), the circular round (the default, not
-/// sent), and Curvature (G2), `type: curvature`.
-const FILLET_LEVELS: solidcraft_panel_layout::continuity::Levels = solidcraft_panel_layout::continuity::Levels::new(1, 2);
+/// The continuity levels of a constant round, as the active kernel builds them
+/// (`Construction::Fillet`): Tangent (G1), the circular round (the default, not sent), and
+/// Curvature (G2), `type: curvature`, in solidcore. `saved` stays shown.
+fn fillet_levels(saved: usize) -> solidcraft_panel_layout::continuity::Levels {
+    crate::dialogs_surface::offered_keeping(solidcraft_engine::kernel::Construction::Fillet, Some(saved))
+}
 
 /// The type `rtype` as the Type row lists it: the curvature continuous round as Constant radius.
 fn shown_type_index(rtype: usize) -> usize {
@@ -190,10 +193,22 @@ fn setback_factor() -> String {
     solidcraft_engine::doc::kernel::DEFAULT_SETBACK_FACTOR.to_string()
 }
 
-/// The Corners row's hover text: a line for each choice.
-fn fillet_corner_tip() -> String {
+/// The Corners row's levels, as the active kernel builds a fillet's corners
+/// (`Construction::FilletCorner`): Tangent (G1) and Curvature (G2) in solidcore. `saved` stays
+/// shown.
+fn fillet_corner_levels(saved: usize) -> solidcraft_panel_layout::continuity::Levels {
+    crate::dialogs_surface::offered_keeping(solidcraft_engine::kernel::Construction::FilletCorner, Some(saved))
+}
+
+/// The Corners row's hover text: a line for each choice `levels` offers.
+fn fillet_corner_tip(levels: solidcraft_panel_layout::continuity::Levels) -> String {
     let factor = setback_factor();
-    FILLET_CORNERS.map(|(_, tip)| solidcraft_ui_text::format(tip, &[("factor", &factor)])).join("\n")
+    let lines: Vec<String> = FILLET_CORNERS
+        .iter()
+        .filter(|(g, _)| levels.contains(g.order()))
+        .map(|(_, tip)| solidcraft_ui_text::format(tip, &[("factor", &factor)]))
+        .collect();
+    lines.join("\n")
 }
 
 /// What `solid.fillet` does with a radius too large for the faces beside an edge (`fit`): stop
@@ -257,11 +272,12 @@ fn fillet_corner_rows(
     }
     let mut enter = false;
     let available = fillet_option_applies(extra, "corner");
-    // The continuity picker over Tangent (G1), a rolling ball, and Curvature (G2), a smooth patch.
+    // The continuity picker over what the active kernel builds at a corner: Tangent (G1), a
+    // rolling ball, and Curvature (G2), a smooth patch.
     let mut level = if patch { Continuity::G2 } else { Continuity::G1 }.order();
-    let levels = crate::dialogs_surface::levels(&FILLET_CORNERS.map(|(g, _)| g));
+    let levels = fillet_corner_levels(level);
     // Its hover text says what each level builds at a corner, naming the codes as the labels do.
-    solidcraft_panel_layout::continuity::field("fi_corner", "ui.corners", &mut level, levels, &fillet_corner_tip(), |field| {
+    solidcraft_panel_layout::continuity::field("fi_corner", "ui.corners", &mut level, levels, &fillet_corner_tip(levels), |field| {
         render(host, [field.enabled(available)])
     });
     let smooth = level == Continuity::G2.order();
@@ -929,13 +945,6 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let project = project_tool;
             let mut selected = usize::from(*bodies);
             let mut fields = Vec::new();
-            if project {
-                fields.push(
-                    Field::toggle("link_tools", tr!("ui.project_link_tools"), &mut app.ui.project_link_tools)
-                        .with_help(tr!("ui.project_link_tools_note"))
-                        .target("project:link-tools"),
-                );
-            }
             fields.extend([
                 Field::segments("filter", tr!("ui.sketch_intersect_selection_filter"), &mut selected, &["Geometry", "Bodies"], &[]),
                 Field::toggle("projection_link", tr!("ui.sketch_intersect_projection_link"), projection_link),
@@ -1184,8 +1193,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 if matches!(rtype, FILLET_CONSTANT | FILLET_CURVATURE) {
                     let mut level = if rtype == FILLET_CURVATURE { 2 } else { 1 };
                     let note = tr!("ui.fillet_continuity_curvature_note");
-                    let help = crate::dialogs_surface::continuity_help(FILLET_LEVELS, Some(note));
-                    solidcraft_panel_layout::continuity::field("fi_continuity", "Continuity", &mut level, FILLET_LEVELS, &help, |field| {
+                    let levels = fillet_levels(level);
+                    let help = crate::dialogs_surface::continuity_help(levels, Some(note));
+                    solidcraft_panel_layout::continuity::field("fi_continuity", "Continuity", &mut level, levels, &help, |field| {
                         render(host, [field])
                     });
                     rtype = if level >= 2 { FILLET_CURVATURE } else { FILLET_CONSTANT };
@@ -3562,7 +3572,7 @@ mod tests {
         assert!(flagged(), "1.5 mm is not past the least, the 2 mm radius");
         let mut copy = solidcraft_engine::Session::new((*h.app.session.doc).clone());
         let refused = copy.execute("solid.fillet", &parameters(&h)).unwrap_err().to_string();
-        assert!(refused.contains("setback must be more than the radius (2 mm)"), "the kernel refuses what the field flags: {refused}");
+        assert!(refused.contains("setback must be more than 2 mm"), "the kernel refuses what the field flags: {refused}");
         assert_eq!(
             crate::dialogs::fillet_plain_error(&refused, true),
             Some(crate::dialogs::FilletRefusal::InField),
@@ -3598,11 +3608,13 @@ mod tests {
         crate::i18n::install();
         let shown_types: Vec<&str> = FILLET_SHOWN_TYPES.iter().map(|k| FILLET_TYPES[*k].0).collect();
         assert!(!shown_types.contains(&FILLET_TYPES[FILLET_CURVATURE].0), "{shown_types:?}");
-        assert_eq!(FILLET_LEVELS.labels(), &["Tangent (G1)", "Curvature (G2)"]);
+        // solidcore's levels (the default kernel): the round's and the corners' alike.
+        assert_eq!(fillet_levels(1).labels(), &["Tangent (G1)", "Curvature (G2)"]);
+        assert_eq!(fillet_corner_levels(1).labels(), &["Tangent (G1)", "Curvature (G2)"]);
         for (g, tip) in FILLET_CORNERS {
             assert!(solidcraft_ui_text::tr_by_id(tip).contains(g.code()), "the hover text keeps the code: {tip}");
         }
-        let tip = fillet_corner_tip();
+        let tip = fillet_corner_tip(fillet_corner_levels(1));
         assert!(tip.contains("rolling") && tip.contains("1.5") && tip.contains("Setback"), "what each corner builds: {tip}");
         let mut h = fillet_harness();
         set_edges(&mut h, 3);
@@ -3690,7 +3702,8 @@ mod tests {
         }
         let mut copy = solidcraft_engine::Session::new((*h.app.session.doc).clone());
         let refused = copy.execute("solid.fillet", &parameters(&h)).unwrap_err().to_string();
-        assert!(refused.contains("the largest radius that fits is 3 mm"), "{refused}");
+        // the two rounds on each 6 mm end face meet at r = 3 (a full round): solidcore built that size before naming it
+        assert!(refused.contains("it builds at a radius of 3 mm"), "{refused}");
         let mut dialog = h.app.dialog.take().unwrap();
         dialog.refuse(&h.app, refused);
         h.app.dialog = Some(dialog);
