@@ -974,7 +974,7 @@ fn tangent_chain_with_index(mesh: &Mesh, index: &CachedMeshIndex, e: usize, max_
         // The edges with an end near one of `cur`'s, in edge order (as a scan of every edge
         // meets them).
         let mut near: Vec<usize> = Vec::new();
-        let indexed = at_end.as_ref().is_some_and(|grid| ce.iter().all(|(p, _)| grid.for_each_near(*p, |&i| near.push(i))));
+        let indexed = Option::as_ref(&at_end).is_some_and(|grid| ce.iter().all(|(p, _)| grid.for_each_near(*p, |&i| near.push(i))));
         if indexed {
             near.sort_unstable();
             near.dedup();
