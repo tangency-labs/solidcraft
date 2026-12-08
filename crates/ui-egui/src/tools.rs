@@ -1313,10 +1313,6 @@ pub(crate) fn sketch_axis_of(app: &SolveApp, name: &str) -> Option<&'static str>
     solidcraft_engine::sketch_selection::sketch_axis(st.sketch(app.session.active_sketch?)?, name)
 }
 
-fn symmetry_args(picks: &[Value], sketch: Option<&solidcraft_engine::sketch::Sketch>) -> Option<Value> {
-    solidcraft_engine::sketch_selection::symmetry_args(picks, sketch)
-}
-
 /// An origin axis as a pick of `tool`, or None when the tool does not take it. Any pick of
 /// Symmetry may be an axis along the sketch's own x or y (#1075), which the command names `x` /
 /// `y`: an axis can only be the line the other two mirror about, whenever it is picked (#24226).
@@ -1519,7 +1515,12 @@ fn run_pick(app: &mut SolveApp, t: &Tool) -> bool {
         "sketch.constraint.symmetry" => {
             let params = {
                 let state = crate::open_meshing::session_world(&app.session);
-                symmetry_args(&k, app.session.active_sketch.and_then(|id| state.sketch(id)).map(|ss| &ss.sketch))
+                // Another sketch's curve went in as its reference: its kind chooses the roles too.
+                solidcraft_engine::sketch_selection::symmetry_args_with(
+                    &k,
+                    app.session.active_sketch.and_then(|id| state.sketch(id)).map(|ss| &ss.sketch),
+                    &|id| state.sketch(id).map(|ss| &ss.sketch),
+                )
             };
             let Some(params) = params else {
                 app.set_status("Symmetry: pick two points or two curves and the line between them", true);
