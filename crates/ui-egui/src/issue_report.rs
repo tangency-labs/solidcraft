@@ -796,15 +796,15 @@ fn window_draft(app: &SolveApp, ctx: &egui::Context, dialog: Option<&dialogs::Di
     draft
 }
 
-/// Retake: a draft whose design, dialog, selection or preview changed since it was made gets its
-/// technical details rebuilt for the current view first, and keeps what was typed (#7350). Edited
-/// details stay as edited; a crash draft's come from its crash report and stay too.
+/// Retake: the technical details are rebuilt for the current view first, camera included
+/// (#27496), and what was typed is kept (#7350). Edited details stay as edited; a crash draft's
+/// come from its crash report and stay too.
 fn retake(app: &mut SolveApp, ctx: &egui::Context, dialog: Option<&dialogs::Dialog>) {
     let current = source_signature(app, dialog);
     let Some(draft) = app.issue_report.draft.as_ref() else { return };
     let changed = draft.source_signature != current;
     let fresh = match &draft.origin {
-        Origin::View { error } if changed => Some(window_draft(app, ctx, dialog, error.as_deref())),
+        Origin::View { error } => Some(window_draft(app, ctx, dialog, error.as_deref())),
         _ => None,
     };
     let Some(draft) = app.issue_report.draft.as_mut() else { return };
@@ -812,7 +812,7 @@ fn retake(app: &mut SolveApp, ctx: &egui::Context, dialog: Option<&dialogs::Dial
     if changed {
         draft.source_signature = current;
     }
-    if let Some(fresh) = fresh {
+    if let Some(fresh) = fresh.filter(|fresh| fresh.body != draft.built_body) {
         if draft.body == draft.built_body {
             draft.body.clone_from(&fresh.body);
             draft.rebuilt = Some(NOTE_DETAILS_UPDATED);
@@ -2677,6 +2677,11 @@ mod tests {
         let (ctx, dialog) = (h.ctx.clone(), h.app.dialog.clone());
         retake(&mut h.app, &ctx, dialog.as_ref());
         assert!(pending(&h.app) && h.app.issue_report.draft.as_ref().unwrap().body.contains("ThirdBox"));
+        // A view-only change reaches the details too (#27496).
+        h.app.cam.yaw += 0.5;
+        retake(&mut h.app, &ctx, dialog.as_ref());
+        let camera = block(&debug(&h.app.cam, 1500));
+        assert!(h.app.issue_report.draft.as_ref().unwrap().body.contains(&camera), "{camera}");
     }
 
     /// Technical details edited by hand are the user's: Retake keeps them, and says so.
